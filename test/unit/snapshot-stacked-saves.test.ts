@@ -697,6 +697,176 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		);
 	}, 180_000);
 
+	test("a release save whose image path is replaced with a FIFO refuses promptly without blocking", async () => {
+		const t = await setUp("atomic-stack-release-fifo-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "release-fifo");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		const first = await t.a.save(wt, "release-fifo");
+		const marker = (await readChainMarker(await t.a.stateDir(wt)))!;
+		const imagePath = marker.imagePath;
+		const movedPath = `${imagePath}.orig`;
+		writeFileSync(join(wt, "b.txt"), "b\n");
+		let fifoMade = false;
+		const savePromise = saveSnapshotInternal({
+			cwd: wt,
+			chain: "release-fifo",
+			reason: "release",
+			onDetached: () => {
+				renameSync(imagePath, movedPath);
+				const ran = spawnSync(systemProgram("mkfifo"), [imagePath], { stdio: ["ignore", "pipe", "pipe"] });
+				assert.equal(ran.status, 0, `mkfifo: ${ran.stderr?.toString()}`);
+				fifoMade = true;
+			},
+			...t.a.common,
+		});
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			const refused = await Promise.race([
+				savePromise,
+				new Promise<never>((_, reject) => {
+					timer = setTimeout(() => reject(new Error("BLOCKED_ON_FIFO")), 5_000);
+				}),
+			]);
+			assert.equal(refused.saved, false, "refuses when image path was replaced with a FIFO");
+			if (refused.saved) throw new Error("unreachable");
+			assert.equal(refused.error.code, "io");
+			assert.match(refused.error.message, /left detached instead of mounting an unverified image/u);
+			const mountInfo = readFileSync("/proc/self/mountinfo", "utf8");
+			assert.equal(
+				mountInfo.split("\n").some((line) => line.split(" ")[4] === wt),
+				false,
+				"worktree stays detached",
+			);
+			assert.equal((await t.store.getHead("release-fifo"))?.head.snapshotId, first.snapshotId);
+		} finally {
+			if (timer !== undefined) clearTimeout(timer);
+			if (fifoMade && existsSync(imagePath)) {
+				// Unblock any reader that opened the FIFO without O_NONBLOCK before cleaning up.
+				try {
+					const fd = openSync(imagePath, fsConstants.O_RDWR | fsConstants.O_NONBLOCK);
+					closeSync(fd);
+				} catch {}
+				unlinkSync(imagePath);
+			}
+			await savePromise.catch(() => {});
+		}
+	}, 60_000);
+
+	test("renaming the image's parent directory away and back during a release diff still reads and saves the verified inode", async () => {
+		const t = await setUp("atomic-stack-release-parent-swap-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "release-parent-swap");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		await t.a.save(wt, "release-parent-swap");
+		const marker = (await readChainMarker(await t.a.stateDir(wt)))!;
+		const imagePath = marker.imagePath;
+		const parentDir = dirname(imagePath);
+		const movedParent = `${parentDir}.moved`;
+		writeFileSync(join(wt, "original.txt"), "from-original-inode\n");
+		let swapped = false;
+		const restoreParent = () => {
+			if (!swapped) return;
+			const movedTmp = join(movedParent, ".atomic-save-tmp");
+			const fakeTmp = join(parentDir, ".atomic-save-tmp");
+			if (existsSync(fakeTmp) && !existsSync(movedTmp)) renameSync(fakeTmp, movedTmp);
+			rmSync(parentDir, { recursive: true, force: true });
+			renameSync(movedParent, parentDir);
+			swapped = false;
+		};
+		const unregister = registerSnapshotObjectStoreProvider("file", (parsed) => {
+			if (parsed.storageType !== "local") throw new Error(`expected file storage, got ${parsed.storageType}`);
+			const store = new LocalSnapshotObjectStore(parsed.rootDir, parsed.canonicalUrl);
+			const origPutIfAbsent = store.putIfAbsent.bind(store);
+			return Object.assign(store, {
+				putIfAbsent: async (...args: Parameters<typeof origPutIfAbsent>) => {
+					restoreParent();
+					return await origPutIfAbsent(...args);
+				},
+			});
+		});
+		try {
+			const saved = await saveSnapshotInternal({
+				cwd: wt,
+				chain: "release-parent-swap",
+				reason: "release",
+				verifyTarget: true,
+				onEvent: (event) => {
+					if (event.type === "checkpoint-captured") {
+						renameSync(parentDir, movedParent);
+						mkdirSync(parentDir, { mode: 0o700 });
+						const movedTmp = join(movedParent, ".atomic-save-tmp");
+						if (existsSync(movedTmp)) renameSync(movedTmp, join(parentDir, ".atomic-save-tmp"));
+						writeFileSync(imagePath, Buffer.alloc(1024 * 1024, 0xee));
+						swapped = true;
+					}
+				},
+				...t.a.common,
+			});
+			assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+			const woken = t.mount("wt-woken");
+			const woke = await restoreSnapshot({ cwd: woken, chain: "release-parent-swap", ...t.a.common });
+			assert.equal(woke.status, "restored", JSON.stringify(woke));
+			assert.equal(
+				readFileSync(join(woken, "original.txt"), "utf8"),
+				"from-original-inode\n",
+				"saved bytes came from the verified open inode despite parent-directory swap during diff",
+			);
+		} finally {
+			restoreParent();
+			unregister();
+		}
+	}, 180_000);
+
+	test("a late upload failure after release diff never mounts an image replaced on disk", async () => {
+		const t = await setUp("atomic-stack-release-late-replace-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "release-late-replace");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		const first = await t.a.save(wt, "release-late-replace");
+		const marker = (await readChainMarker(await t.a.stateDir(wt)))!;
+		const imagePath = marker.imagePath;
+		const movedPath = `${imagePath}.orig`;
+		writeFileSync(join(wt, "b.txt"), "b\n");
+		let replaced = false;
+		const unregister = registerSnapshotObjectStoreProvider("file", (parsed) => {
+			if (parsed.storageType !== "local") throw new Error(`expected file storage, got ${parsed.storageType}`);
+			const store = new LocalSnapshotObjectStore(parsed.rootDir, parsed.canonicalUrl);
+			return Object.assign(store, {
+				putIfAbsent: async () => {
+					if (!replaced) {
+						renameSync(imagePath, movedPath);
+						copyFileSync(movedPath, imagePath);
+						replaced = true;
+					}
+					throw new Error("simulated upload failure after diff");
+				},
+			});
+		});
+		try {
+			const refused = await saveSnapshot({
+				cwd: wt,
+				chain: "release-late-replace",
+				reason: "release",
+				...t.a.common,
+			});
+			assert.equal(refused.saved, false, "save fails on upload error");
+			assert.equal(replaced, true, "upload hook replaced imagePath before failing");
+			const mountInfo = readFileSync("/proc/self/mountinfo", "utf8");
+			assert.equal(
+				mountInfo.split("\n").some((line) => line.split(" ")[4] === wt),
+				false,
+				"late recovery leaves worktree detached instead of mounting the unverified replacement",
+			);
+			if (!refused.saved) {
+				assert.match(refused.error.message, /left the worktree detached instead of mounting an unverified image/u);
+			}
+			assert.equal((await t.store.getHead("release-late-replace"))?.head.snapshotId, first.snapshotId);
+		} finally {
+			unregister();
+		}
+	}, 180_000);
+
 	test("a release of a worktree unmounted here refuses, changing nothing, while another mount namespace still holds its file system", async () => {
 		const t = await setUp("atomic-stack-release-unmounted-xfs-");
 		const wt = t.mount("wt");

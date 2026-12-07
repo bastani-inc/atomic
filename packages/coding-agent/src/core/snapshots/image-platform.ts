@@ -3813,6 +3813,9 @@ async function linuxLoopDevicesOf(imagePath: string): Promise<readonly string[]>
 	return devices;
 }
 
+/** Verified `/proc/<pid>/fd/<fd>` mount source bound to a built-in Linux remount context so `mount` never reopens by pathname. */
+const verifiedLinuxMountSource = new WeakMap<SnapshotMountContext, string>();
+
 /** The mount controllers Atomic itself made for Linux, whose worktrees a detach flushes first (see `detachForDiff`). */
 const builtInLinuxControllers = new WeakSet<SnapshotMountController>();
 
@@ -3866,16 +3869,18 @@ function createLinuxMountController(): SnapshotMountController {
 			}
 		},
 
-		async mount({ imagePath, mountPoint, signal }) {
+		async mount(mountContext) {
+			const { imagePath, mountPoint, signal } = mountContext;
+			const mountSource = verifiedLinuxMountSource.get(mountContext) ?? imagePath;
 			await assertLinuxCanMount();
 			// Linux would mount the same file system twice while a read-only check of the image is still mounted.
-			await assertNoReadOnlyCheckMounted(imagePath, signal);
+			await assertNoReadOnlyCheckMounted(mountSource, signal);
 			await mkdir(mountPoint, { recursive: true });
 			// Read-write or not at all: `mount -o loop` would otherwise mount the worktree read-only on a read-only loop
 			// device of the image that is still there.
 			await runLinuxPrivileged(
 				"mount",
-				["-w", "-o", "loop,nouuid,nosuid,nodev,noatime", imagePath, mountPoint],
+				["-w", "-o", "loop,nouuid,nosuid,nodev,noatime", mountSource, mountPoint],
 				`mount "${imagePath}" at "${mountPoint}"`,
 				signal,
 			);
@@ -6531,6 +6536,7 @@ async function mountKeepingDetachedWrites(
 	context: SnapshotCheckpointContext,
 	bareFolder: boolean,
 	afterMount?: (mountDelta: WindowsMountAttemptDelta | undefined) => Promise<void>,
+	expectedIdentity?: FileIdentity,
 ): Promise<SnapshotWrittenWhileDetached | undefined> {
 	const bare =
 		bareFolder && typeof controller.isMounted === "function" && !(await controller.isMounted(context.mountPoint));
@@ -6550,8 +6556,18 @@ async function mountKeepingDetachedWrites(
 					return undefined;
 				})
 			: undefined;
+	let verifiedMountHandle: FileHandle | undefined;
 	try {
 		const mountCtx: SnapshotMountContext = { ...context, signal: undefined };
+		if (expectedIdentity !== undefined && process.platform === "linux" && builtInLinuxControllers.has(controller)) {
+			verifiedMountHandle = await openVerifiedLinuxImage(
+				context.imagePath,
+				expectedIdentity,
+				context.mountPoint,
+				fsConstants.O_RDWR,
+			);
+			verifiedLinuxMountSource.set(mountCtx, `/proc/${process.pid}/fd/${verifiedMountHandle.fd}`);
+		}
 		if (afterMount !== undefined) deferWindowsMountCwdRestore(mountCtx);
 		await controller.mount(mountCtx);
 		await afterMount?.(getWindowsMountReceipt(mountCtx));
@@ -6570,6 +6586,7 @@ async function mountKeepingDetachedWrites(
 		if (written !== undefined && error instanceof Error) writtenBeforeFailedMount.set(error, written);
 		throw error;
 	} finally {
+		await verifiedMountHandle?.close().catch(() => {});
 		await under?.close();
 	}
 	return reportTakenOut(taken, context.mountPoint);
@@ -9072,6 +9089,11 @@ export interface QuiescedImageTarget {
 	readonly fd?: number;
 	/** File path when obtained via unmount/freeze or Windows read-only `clonePath` checkpoint. */
 	readonly path?: string;
+	/**
+	 * Linux-only open read-only fd pinned by `detachForDiff` after `O_NOFOLLOW | O_NONBLOCK` + `fstat` `(dev, ino)`
+	 * verification, so diff/stage/scan/hash consumers read the verified inode directly instead of reopening `path`.
+	 */
+	readonly verifiedFd?: number;
 	/** Verified `(dev, ino)` identity of the detached image file when pinned by `detachForDiff`. */
 	readonly expectedIdentity?: FileIdentity;
 	/** Optional opaque host attestation returned by `mountController.checkpoint`. */
@@ -9125,6 +9147,8 @@ export interface QuiescedImageOutcome<T> {
 	readonly checkpointCopy?: boolean;
 	/** The host's content digest of the image, taken right after the save detached it, before the diff read it. */
 	readonly detachedDigest?: string;
+	/** Verified `(dev, ino)` identity of the Linux image detached by `detachForDiff` (carried into late recovery remounts). */
+	readonly verifiedIdentity?: FileIdentity;
 	/**
 	 * Whether the diff read a frozen reflink copy on a filesystem verified to support `metadata-only` extent-map
 	 * measurement (`blockdiffProbe().recommendedEngine === "metadata-only"`, Linux XFS `reflink=1` or btrfs).
@@ -9194,9 +9218,10 @@ export async function withQuiescedImage<T>(
 	},
 	fn: (target: QuiescedImageTarget) => Promise<T>,
 ): Promise<QuiescedImageOutcome<T>> {
-	const remountOptions = (bareFolder: boolean) => ({
+	const remountOptions = (bareFolder: boolean, expectedIdentity?: FileIdentity) => ({
 		bareFolder,
 		...(options.afterMount ? { afterMount: options.afterMount } : {}),
+		...(expectedIdentity ? { expectedIdentity } : {}),
 	});
 	if (options.strictCheckpoint && typeof controller.checkpoint === "function") {
 		// The host's copy happens inside `checkpoint`; a stamp read first may only make a later restore
@@ -9213,10 +9238,15 @@ export async function withQuiescedImage<T>(
 		try {
 			const detachedDigest =
 				detached && options.hostDigestOnDetach !== undefined ? await options.hostDigestOnDetach() : undefined;
-			await checkImageCopy(controller, context, { path: context.imagePath });
+			await checkImageCopy(
+				controller,
+				context,
+				verifiedHandle !== undefined ? { fd: verifiedHandle.fd } : { path: context.imagePath },
+			);
 			return {
 				value: await fn({
 					path: context.imagePath,
+					...(verifiedHandle !== undefined ? { verifiedFd: verifiedHandle.fd } : {}),
 					...(verifiedIdentity ? { expectedIdentity: verifiedIdentity } : {}),
 				}),
 				liveStillMounted: false,
@@ -9225,14 +9255,17 @@ export async function withQuiescedImage<T>(
 				detachedForDiff: detached,
 				bareFolder,
 				...(detachedDigest !== undefined ? { detachedDigest } : {}),
+				...(verifiedIdentity ? { verifiedIdentity } : {}),
 			};
 		} catch (error) {
 			if (error instanceof SnapshotError && imageIdentityChangedErrors.has(error)) throw error;
-			if (verifiedIdentity !== undefined && !(await imagePathMatchesIdentity(context.imagePath, verifiedIdentity))) {
-				throw imageIdentityChangedError(context.imagePath, context.mountPoint);
-			}
 			if (!detached) throw toQuiesceError(error);
-			throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), remountOptions(bareFolder));
+			throw await remountAfterFailedRelease(
+				controller,
+				context,
+				toQuiesceError(error),
+				remountOptions(bareFolder, verifiedIdentity),
+			);
 		} finally {
 			await verifiedHandle?.close().catch(() => {});
 		}
@@ -9325,14 +9358,11 @@ export async function withQuiescedImage<T>(
 		clonePath = await cloneDetachedImage(context);
 	} catch (error) {
 		await verifiedHandle?.close().catch(() => {});
-		if (verifiedIdentity !== undefined && !(await imagePathMatchesIdentity(context.imagePath, verifiedIdentity))) {
-			throw imageIdentityChangedError(context.imagePath, context.mountPoint);
-		}
 		throw await remountAfterFailedRelease(
 			controller,
 			context,
 			cloneRefusal(context, error),
-			remountOptions(bareFolder),
+			remountOptions(bareFolder, verifiedIdentity),
 		);
 	}
 	if (clonePath !== undefined) {
@@ -9345,6 +9375,7 @@ export async function withQuiescedImage<T>(
 				bareFolder,
 				"clone",
 				options.afterMount,
+				verifiedIdentity,
 			);
 		} catch (error) {
 			await unlink(clonePath).catch(() => {});
@@ -9377,9 +9408,14 @@ export async function withQuiescedImage<T>(
 	try {
 		detachedDigest =
 			detached.detached && options.hostDigestOnDetach !== undefined ? await options.hostDigestOnDetach() : undefined;
-		await checkImageCopy(controller, context, { path: context.imagePath });
+		await checkImageCopy(
+			controller,
+			context,
+			verifiedHandle !== undefined ? { fd: verifiedHandle.fd } : { path: context.imagePath },
+		);
 		value = await fn({
 			path: context.imagePath,
+			...(verifiedHandle !== undefined ? { verifiedFd: verifiedHandle.fd } : {}),
 			...(verifiedIdentity ? { expectedIdentity: verifiedIdentity } : {}),
 		});
 		// The saved content's listing, read while the image is still detached: nothing can write it until it is
@@ -9398,15 +9434,14 @@ export async function withQuiescedImage<T>(
 			);
 		}
 		if (error instanceof SnapshotError && imageIdentityChangedErrors.has(error)) throw error;
-		if (verifiedIdentity !== undefined && !(await imagePathMatchesIdentity(context.imagePath, verifiedIdentity))) {
-			throw imageIdentityChangedError(context.imagePath, context.mountPoint);
-		}
-		throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), remountOptions(bareFolder));
+		throw await remountAfterFailedRelease(
+			controller,
+			context,
+			toQuiesceError(error),
+			remountOptions(bareFolder, verifiedIdentity),
+		);
 	} finally {
 		await verifiedHandle?.close().catch(() => {});
-	}
-	if (verifiedIdentity !== undefined && !(await imagePathMatchesIdentity(context.imagePath, verifiedIdentity))) {
-		throw imageIdentityChangedError(context.imagePath, context.mountPoint);
 	}
 	const writtenWhileDetached = await mountAgainAfterDetach(
 		controller,
@@ -9414,6 +9449,7 @@ export async function withQuiescedImage<T>(
 		bareFolder,
 		"diff",
 		options.afterMount,
+		verifiedIdentity,
 	);
 	return {
 		value,
@@ -9682,11 +9718,13 @@ async function mountAgainAfterDetach(
 	bareFolder: boolean,
 	after: "diff" | "clone",
 	afterMount?: (mountDelta: WindowsMountAttemptDelta | undefined) => Promise<void>,
+	expectedIdentity?: FileIdentity,
 ): Promise<SnapshotWrittenWhileDetached | undefined> {
 	let written: SnapshotWrittenWhileDetached | undefined;
 	try {
-		written = await mountKeepingDetachedWrites(controller, context, bareFolder, afterMount);
+		written = await mountKeepingDetachedWrites(controller, context, bareFolder, afterMount, expectedIdentity);
 	} catch (error) {
+		if (error instanceof SnapshotError && imageIdentityChangedErrors.has(error)) throw error;
 		if (error instanceof SnapshotError && folderInUseRefusals.has(error)) {
 			throw new SnapshotError({
 				code: "not-mounted",
@@ -9923,21 +9961,30 @@ function imageIdentityChangedError(imagePath: string, mountPoint: string): Snaps
 	return error;
 }
 
-async function imagePathMatchesIdentity(imagePath: string, expected: FileIdentity): Promise<boolean> {
-	const st = await lstat(imagePath, { bigint: true }).catch(() => undefined);
-	return st?.isFile() === true && st.dev === expected.dev && st.ino === expected.ino;
-}
-
 async function openVerifiedLinuxImage(
 	imagePath: string,
 	expected: FileIdentity,
 	mountPoint: string,
+	accessMode: number = fsConstants.O_RDONLY,
 ): Promise<FileHandle> {
-	const handle = await open(imagePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW).catch((error: unknown) => {
-		const code = errorCodeOf(error);
-		if (code === "ELOOP" || code === "ENOENT") throw imageIdentityChangedError(imagePath, mountPoint);
-		throw error;
-	});
+	// Node's libuv `uv_fs_open` always sets O_CLOEXEC on POSIX; O_NOFOLLOW refuses symlinks and O_NONBLOCK keeps a
+	// replaced FIFO or device from blocking before `fstat` verifies S_ISREG and `(dev, ino)`.
+	const handle = await open(imagePath, accessMode | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK).catch(
+		(error: unknown) => {
+			const code = errorCodeOf(error);
+			if (
+				code === "ELOOP" ||
+				code === "ENOENT" ||
+				code === "EISDIR" ||
+				code === "ENXIO" ||
+				code === "EACCES" ||
+				code === "EPERM"
+			) {
+				throw imageIdentityChangedError(imagePath, mountPoint);
+			}
+			throw error;
+		},
+	);
 	try {
 		const st = await handle.stat({ bigint: true });
 		if (!st.isFile() || st.dev !== expected.dev || st.ino !== expected.ino) {
@@ -10003,7 +10050,15 @@ async function detachForDiff(
 		// A detach that refused before running any detach command (the folder showed another volume, or Atomic couldn't
 		// tell what it shows) left everything as it was: nothing is mounted over the folder.
 		if (error instanceof SnapshotError && detachIdentityRefusals.has(error)) throw error;
-		throw await failedDetachError(controller, context, toQuiesceError(error), mountedFolder, onDetached, afterMount);
+		throw await failedDetachError(
+			controller,
+			context,
+			toQuiesceError(error),
+			mountedFolder,
+			onDetached,
+			afterMount,
+			flushed?.image,
+		);
 	}
 	onDetached?.();
 	let bareFolder = false;
@@ -10029,19 +10084,17 @@ async function detachForDiff(
 	if (flushed !== undefined) {
 		const letGo = await linuxLoopDeviceLetGo(flushed.device, flushed.image);
 		if (letGo !== true) {
-			if (!(await imagePathMatchesIdentity(context.imagePath, flushed.image))) {
-				throw imageIdentityChangedError(context.imagePath, context.mountPoint);
-			}
 			const holders = letGo === false ? await linuxNamespacesHoldingDevice(flushed.device).catch(() => []) : [];
 			const refusal = mountedElsewhereError(context.mountPoint, holders, letGo === false ? "held" : "unconfirmed");
 			throw await remountAfterFailedRelease(controller, context, refusal, {
 				bareFolder,
 				...(afterMount ? { afterMount } : {}),
+				expectedIdentity: flushed.image,
 			});
 		}
 	}
-	// From here on the worktree is detached: a failure mounts it again only when the image path still matches its
-	// verified pre-detach `(dev, ino)`, never mounting an unverified replacement.
+	// From here on the worktree is detached: a failure mounts it again only from an `O_NOFOLLOW | O_NONBLOCK` handle
+	// verified against the pre-detach `(dev, ino)`, never mounting an unverified replacement.
 	let cleanImageStamp: BackingFileStatStamp;
 	let verifiedHandle: FileHandle | undefined;
 	if (flushed !== undefined) {
@@ -10053,13 +10106,11 @@ async function detachForDiff(
 			cleanImageStamp = await readFdStatStamp(verifiedHandle.fd);
 		} catch (error) {
 			await verifiedHandle.close().catch(() => {});
-			if (!(await imagePathMatchesIdentity(context.imagePath, flushed.image))) {
-				throw imageIdentityChangedError(context.imagePath, context.mountPoint);
-			}
 			if (!wasMounted) throw toQuiesceError(error);
 			throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), {
 				bareFolder,
 				...(afterMount ? { afterMount } : {}),
+				expectedIdentity: flushed.image,
 			});
 		}
 	} else {
@@ -10098,6 +10149,7 @@ async function failedDetachError(
 	mountedFolder: BigIntStats | undefined,
 	onDetached?: () => void,
 	afterMount?: (mountDelta: WindowsMountAttemptDelta | undefined) => Promise<void>,
+	expectedIdentity?: FileIdentity,
 ): Promise<SnapshotError> {
 	if (typeof controller.isMounted !== "function") return error;
 	const stillMounted = await controller.isMounted(context.mountPoint).catch(() => undefined);
@@ -10111,6 +10163,7 @@ async function failedDetachError(
 	return await remountAfterFailedRelease(controller, context, error, {
 		bareFolder,
 		...(afterMount ? { afterMount } : {}),
+		...(expectedIdentity ? { expectedIdentity } : {}),
 	});
 }
 
@@ -10151,6 +10204,7 @@ export async function remountAfterFailedRelease(
 	options: {
 		readonly bareFolder?: boolean;
 		readonly afterMount?: (mountDelta: WindowsMountAttemptDelta | undefined) => Promise<void>;
+		readonly expectedIdentity?: FileIdentity;
 	} = {},
 ): Promise<SnapshotError> {
 	try {
@@ -10158,9 +10212,23 @@ export async function remountAfterFailedRelease(
 			typeof controller.isMounted === "function" ? await controller.isMounted(context.mountPoint) : false;
 		const written = mounted
 			? undefined
-			: await mountKeepingDetachedWrites(controller, context, options.bareFolder === true, options.afterMount);
+			: await mountKeepingDetachedWrites(
+					controller,
+					context,
+					options.bareFolder === true,
+					options.afterMount,
+					options.expectedIdentity,
+				);
 		return written ? withMoreMessage(error, writtenWhileDetachedNotice(written)) : error;
 	} catch (mountError) {
+		if (mountError instanceof SnapshotError && imageIdentityChangedErrors.has(mountError)) {
+			const written = writtenBeforeFailedMount.get(mountError);
+			return withMoreMessage(
+				error,
+				`The worktree image "${context.imagePath}" changed or could not be verified after detaching "${context.mountPoint}", so Atomic left the worktree detached instead of mounting an unverified image. ${written !== undefined ? `${writtenWhileDetachedNotice(written)} ` : ""}${notMountedAdvice(context)}`,
+				mountError,
+			);
+		}
 		if (mountError instanceof SnapshotError && folderInUseRefusals.has(mountError)) {
 			return withMoreMessage(error, mountError.message, mountError);
 		}
