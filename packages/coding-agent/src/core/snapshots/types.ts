@@ -621,9 +621,13 @@ export interface BlockdiffImageManifestV3 {
  * (the base for the first layer). Its chunks reassemble one upstream-readable `BDIFFv1` file, as a v3 `diff` does.
  */
 export interface BlockdiffManifestLayer {
-	/** The generation whose save wrote this layer, on the chain that wrote it. */
+	/**
+	 * The generation whose save wrote this layer, on the chain that wrote it. With `snapshotId`, it labels the layer for
+	 * `against` links and for people reading the manifest; a fork carries its source chain's labels. Readers never look
+	 * stored bytes up by it: a layer's bytes are its chunks, checked against their digests.
+	 */
 	readonly generation: number;
-	/** That generation's snapshot. */
+	/** That generation's snapshot; distinct across one manifest's layers. */
 	readonly snapshotId: string;
 	/** The image this layer applies to: the base, or the image the layer before it rebuilds. */
 	readonly against: "base" | { readonly generation: number; readonly snapshotId: string };

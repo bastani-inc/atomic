@@ -14,7 +14,6 @@ import { constants as fsConstants } from "node:fs";
 import { access, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, unlink } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isDeepStrictEqual } from "node:util";
 import type { BlockdiffActiveEngine } from "@bastani/atomic-natives";
 import { getAgentDir, getProjectConfigPaths } from "../../config.js";
 import { parseJsonFileContent } from "../../utils/json.ts";
@@ -185,19 +184,34 @@ const ALLOWED_MANIFEST_V3_KEYS = new Set<string>([
 	"blobs",
 ]);
 const ALLOWED_MANIFEST_V4_KEYS = new Set<string>([...ALLOWED_MANIFEST_V3_KEYS, "layers"]);
-const ALLOWED_MANIFEST_LAYER_KEYS = new Set<string>([
-	"generation",
-	"snapshotId",
-	"against",
+// A v4 manifest names only known fields at every level, so the last layer can be compared with `diff` field by field.
+const ALLOWED_MANIFEST_DIFF_KEYS = new Set<string>([
 	"chunkSizeBytes",
 	"chunks",
 	"rangeCount",
 	"diffDataBytes",
 	"storedBytes",
 	"rawBdiffSha256",
-	"imageBytes",
 	"targetRawSha256",
 ]);
+const ALLOWED_MANIFEST_LAYER_KEYS = new Set<string>([
+	...ALLOWED_MANIFEST_DIFF_KEYS,
+	"generation",
+	"snapshotId",
+	"against",
+	"imageBytes",
+]);
+const ALLOWED_MANIFEST_CHUNK_KEYS = new Set<string>([
+	"bucket",
+	"ranges",
+	"dataKey",
+	"dataSha256",
+	"dataBytes",
+	"encoding",
+	"rawSha256",
+	"rawBytes",
+]);
+const ALLOWED_MANIFEST_RANGE_KEYS = new Set<string>(["offset", "length"]);
 
 export function assertValidSnapshotId(snapshotId: string): string {
 	if (
@@ -884,30 +898,30 @@ function validateImageManifest(
 		manifest.base.imageBytes,
 	);
 	if (segmentStatesProblem !== undefined) failCorrupt(`base.${segmentStatesProblem}`);
-	const chunkDataKeys = validateManifestDiffBlock(manifest.diff, manifest.imageBytes, failCorrupt);
+	if (manifest.version === 4) {
+		for (const key of Object.keys(manifest.diff)) {
+			if (!ALLOWED_MANIFEST_DIFF_KEYS.has(key)) failCorrupt(`unexpected diff field "${key}"`);
+		}
+	}
+	const diffChunkKeys = validateManifestDiffBlock(
+		manifest.diff,
+		manifest.imageBytes,
+		failCorrupt,
+		manifest.version === 4,
+	);
+	// Every layer stays stored while this generation is kept, so a stack's blobs name the chunks of all its layers.
+	const chunkDataKeys = manifest.version === 4 ? validateManifestLayers(manifest, failCorrupt) : diffChunkKeys;
 	if (!Array.isArray(manifest.blobs) || !manifest.blobs.every((b) => typeof b === "string")) {
 		failCorrupt("blobs must be an array of canonical data keys");
 	}
 	const declaredBlobs = new Set(manifest.blobs);
-	if (manifest.version === 4) {
-		// Every layer stays stored while this generation is kept, so its blobs name every layer's chunks and the base.
-		const expected = new Set<string>([manifest.base.compactKey, ...validateManifestLayers(manifest, failCorrupt)]);
-		if (
-			manifest.blobs.length !== declaredBlobs.size ||
-			declaredBlobs.size !== expected.size ||
-			![...expected].every((k) => declaredBlobs.has(k))
-		) {
-			failCorrupt("blobs must list exactly the base compact key and every layer's chunk keys");
-		}
-	} else {
-		const expectedWithBase = new Set<string>([manifest.base.compactKey, ...chunkDataKeys]);
-		const matchesChunksOnly =
-			declaredBlobs.size === chunkDataKeys.size && [...chunkDataKeys].every((k) => declaredBlobs.has(k));
-		const matchesWithBase =
-			declaredBlobs.size === expectedWithBase.size && [...expectedWithBase].every((k) => declaredBlobs.has(k));
-		if (manifest.blobs.length !== declaredBlobs.size || (!matchesWithBase && !matchesChunksOnly)) {
-			failCorrupt("blobs must list exactly the referenced chunk keys (and optional base compact key)");
-		}
+	const expectedWithBase = new Set<string>([manifest.base.compactKey, ...chunkDataKeys]);
+	const matchesChunksOnly =
+		declaredBlobs.size === chunkDataKeys.size && [...chunkDataKeys].every((k) => declaredBlobs.has(k));
+	const matchesWithBase =
+		declaredBlobs.size === expectedWithBase.size && [...expectedWithBase].every((k) => declaredBlobs.has(k));
+	if (manifest.blobs.length !== declaredBlobs.size || (!matchesWithBase && !matchesChunksOnly)) {
+		failCorrupt("blobs must list exactly the referenced chunk keys (and optional base compact key)");
 	}
 	if (manifest.rolledBackFromGeneration !== undefined) {
 		if (
@@ -993,11 +1007,15 @@ function validateImageManifest(
 	return manifest;
 }
 
-/** Checks one diff (a v3 `diff` or one layer of a v4 stack) against the size of the image it produces; returns its chunk keys. */
+/**
+ * Checks one diff (a v3 `diff` or one layer of a v4 stack) against the size of the image it produces; returns its chunk
+ * keys. With `knownKeysOnly` (v4), a chunk or range naming any field this build doesn't know is refused.
+ */
 function validateManifestDiffBlock(
 	diff: BlockdiffImageManifestV3["diff"],
 	imageBytes: number,
 	failCorrupt: (detail: string) => never,
+	knownKeysOnly: boolean,
 ): Set<string> {
 	if (
 		typeof diff.chunkSizeBytes !== "number" ||
@@ -1058,6 +1076,11 @@ function validateManifestDiffBlock(
 		) {
 			failCorrupt("chunk entry has invalid bucket, digest, key namespace, encoding, or size bounds");
 		}
+		if (knownKeysOnly) {
+			for (const key of Object.keys(chunk)) {
+				if (!ALLOWED_MANIFEST_CHUNK_KEYS.has(key)) failCorrupt(`unexpected chunk field "${key}"`);
+			}
+		}
 		prevBucket = chunk.bucket;
 		chunkDataKeys.add(chunk.dataKey);
 		const bucketStart = chunk.bucket * diff.chunkSizeBytes;
@@ -1084,6 +1107,11 @@ function validateManifestDiffBlock(
 			) {
 				failCorrupt("chunk range is misaligned, overlapping, or out of bucket/image bounds");
 			}
+			if (knownKeysOnly) {
+				for (const key of Object.keys(r)) {
+					if (!ALLOWED_MANIFEST_RANGE_KEYS.has(key)) failCorrupt(`unexpected range field "${key}"`);
+				}
+			}
 			prevEnd = r.offset + r.length;
 			sumRangeBytes += r.length;
 			totalRangeCount += 1;
@@ -1105,9 +1133,10 @@ function validateManifestDiffBlock(
 }
 
 /**
- * Checks that a v4 manifest's layers form one stack on its base: 2 to MAX_STACK_LAYERS layers, the first against the
- * base, each later one against the layer before it, generations rising, and the last layer this manifest's `diff`.
- * Returns every layer's chunk keys.
+ * Checks that a v4 manifest's layers form one stack on its base: 2 to MAX_STACK_LAYERS layers with distinct snapshots,
+ * the first against the base, each later one against the layer before it, and the last layer this manifest's `diff`.
+ * Layer generations are labels from the chain that wrote each layer (a fork carries its source chain's), so their
+ * order isn't checked. Returns every layer's chunk keys.
  */
 function validateManifestLayers(
 	manifest: BlockdiffImageManifestV4,
@@ -1118,6 +1147,7 @@ function validateManifestLayers(
 		failCorrupt(`layers must be a list of 2 to ${MAX_STACK_LAYERS} layers`);
 	}
 	const keys = new Set<string>();
+	const snapshotIds = new Set<string>();
 	let previous: BlockdiffManifestLayer | undefined;
 	for (const [index, layer] of layers.entries()) {
 		const failLayer = (detail: string): never => failCorrupt(`layer ${index + 1}: ${detail}`);
@@ -1127,13 +1157,8 @@ function validateManifestLayers(
 		for (const key of Object.keys(layer)) {
 			if (!ALLOWED_MANIFEST_LAYER_KEYS.has(key)) failLayer(`unexpected field "${key}"`);
 		}
-		if (
-			typeof layer.generation !== "number" ||
-			!Number.isSafeInteger(layer.generation) ||
-			layer.generation < 1 ||
-			(previous !== undefined && layer.generation <= previous.generation)
-		) {
-			failLayer("generation must be an integer above the previous layer's");
+		if (typeof layer.generation !== "number" || !Number.isSafeInteger(layer.generation) || layer.generation < 1) {
+			failLayer("generation must be a positive integer");
 		}
 		if (
 			typeof layer.snapshotId !== "string" ||
@@ -1142,6 +1167,8 @@ function validateManifestLayers(
 		) {
 			failLayer("snapshotId is invalid");
 		}
+		if (snapshotIds.has(layer.snapshotId)) failLayer("snapshotId repeats an earlier layer's");
+		snapshotIds.add(layer.snapshotId);
 		const against = layer.against as unknown;
 		if (previous === undefined) {
 			if (against !== "base") failLayer('the first layer must apply against "base"');
@@ -1168,7 +1195,7 @@ function validateManifestLayers(
 			);
 		}
 		if (!Array.isArray(layer.chunks)) failLayer("chunks must be a list");
-		for (const key of validateManifestDiffBlock(layer, layer.imageBytes, failLayer)) keys.add(key);
+		for (const key of validateManifestDiffBlock(layer, layer.imageBytes, failLayer, true)) keys.add(key);
 		previous = layer;
 	}
 	const last = layers[layers.length - 1]!;
@@ -1181,11 +1208,32 @@ function validateManifestLayers(
 		last.storedBytes !== diff.storedBytes ||
 		last.rawBdiffSha256 !== diff.rawBdiffSha256 ||
 		last.targetRawSha256 !== diff.targetRawSha256 ||
-		!isDeepStrictEqual(last.chunks, diff.chunks)
+		!sameChunks(last.chunks, diff.chunks)
 	) {
 		failCorrupt("the last layer must be this generation's diff and image size");
 	}
 	return keys;
+}
+
+/** Compares two chunk lists already checked to hold only known fields. */
+function sameChunks(a: readonly BlockdiffManifestChunk[], b: readonly BlockdiffManifestChunk[]): boolean {
+	return (
+		a.length === b.length &&
+		a.every((chunk, i) => {
+			const other = b[i]!;
+			return (
+				chunk.bucket === other.bucket &&
+				chunk.dataKey === other.dataKey &&
+				chunk.dataSha256 === other.dataSha256 &&
+				chunk.dataBytes === other.dataBytes &&
+				chunk.encoding === other.encoding &&
+				chunk.rawSha256 === other.rawSha256 &&
+				chunk.rawBytes === other.rawBytes &&
+				chunk.ranges.length === other.ranges.length &&
+				chunk.ranges.every((r, j) => r.offset === other.ranges[j]!.offset && r.length === other.ranges[j]!.length)
+			);
+		})
+	);
 }
 
 /** Normalizes chronological chain history records, falling back to the head itself if absent. */

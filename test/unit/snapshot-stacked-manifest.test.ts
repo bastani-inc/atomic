@@ -116,10 +116,14 @@ function withLayers(manifest: Json, layers: Json[]): Json {
 }
 
 let counter = 0;
-async function put(store: SnapshotObjectStore, manifest: Json): Promise<{ id: string; sha: string }> {
+async function put(
+	store: SnapshotObjectStore,
+	manifest: Json,
+	edit: (json: string) => string = (json) => json,
+): Promise<{ id: string; sha: string }> {
 	counter += 1;
 	const id = `snap-stack-${counter}`;
-	const bytes = new TextEncoder().encode(JSON.stringify({ ...manifest, snapshotId: id }));
+	const bytes = new TextEncoder().encode(edit(JSON.stringify({ ...manifest, snapshotId: id })));
 	const sha = sha256Bytes(bytes);
 	await store.putIfAbsent(manifestObjectKey(id), bytes, { sha256: sha, size: bytes.byteLength });
 	return { id, sha };
@@ -233,21 +237,11 @@ describe("stacked snapshot manifests", () => {
 				"layer 2: against must name the generation and snapshotId of the layer before it",
 			],
 			[
-				"generations out of order",
-				{
-					...stack,
-					layers: [
-						{ ...lower, generation: 3 },
-						{ ...upper, against: { generation: 3, snapshotId: first.snapshotId } },
-					],
-				},
-				"layer 2: generation must be an integer above the previous layer's",
+				"repeated layer snapshot",
+				withUpper({ snapshotId: first.snapshotId }),
+				"layer 2: snapshotId repeats an earlier layer's",
 			],
-			[
-				"layer generation zero",
-				withLower({ generation: 0 }),
-				"layer 1: generation must be an integer above the previous layer's",
-			],
+			["layer generation zero", withLower({ generation: 0 }), "layer 1: generation must be a positive integer"],
 			["layer snapshot id", withLower({ snapshotId: "../x" }), "layer 1: snapshotId is invalid"],
 			["layer image size", withLower({ imageBytes: 0 }), "layer 1: imageBytes must be a bounded positive integer"],
 			["layer chunks not a list", withLower({ chunks: {} }), "layer 1: chunks must be a list"],
@@ -284,17 +278,12 @@ describe("stacked snapshot manifests", () => {
 			[
 				"blobs missing a lower layer's chunks",
 				{ ...stack, blobs: [baseKey, ...chunkKeys(upper)] },
-				"blobs must list exactly the base compact key and every layer's chunk keys",
-			],
-			[
-				"blobs without the base",
-				{ ...stack, blobs: [...new Set([...chunkKeys(lower), ...chunkKeys(upper)])] },
-				"blobs must list exactly the base compact key and every layer's chunk keys",
+				"blobs must list exactly the referenced chunk keys (and optional base compact key)",
 			],
 			[
 				"blobs repeated",
 				{ ...stack, blobs: [...(stack.blobs as string[]), baseKey] },
-				"blobs must list exactly the base compact key and every layer's chunk keys",
+				"blobs must list exactly the referenced chunk keys (and optional base compact key)",
 			],
 			["version", { ...stack, version: 5 }, 'unexpected top-level field "layers"'],
 		];
@@ -303,4 +292,99 @@ describe("stacked snapshot manifests", () => {
 			await assert.rejects(loadImageManifest(store, id), corrupt(problem), label);
 		}
 	});
+
+	test("refuse fields a stack's diff, chunks or ranges don't define, even when both copies of the last layer carry them", async () => {
+		const { store, first, second } = await twoSavedGenerations();
+		const stack = stackOf(first, second);
+		const [lower, upper] = stack.layers as [Json, Json];
+		const diff = stack.diff as Json;
+		const withChunk0 = (owner: Json, changes: Json): Json => {
+			const chunks = owner.chunks as Json[];
+			return { ...owner, chunks: [{ ...chunks[0], ...changes }, ...chunks.slice(1)] };
+		};
+		const withRange0 = (owner: Json, changes: Json): Json => {
+			const chunk = (owner.chunks as Json[])[0]!;
+			const ranges = chunk.ranges as Json[];
+			return withChunk0(owner, { ranges: [{ ...ranges[0], ...changes }, ...ranges.slice(1)] });
+		};
+		const cases: [string, Json, string][] = [
+			["diff field", { ...stack, diff: { ...diff, note: 1 } }, 'unexpected diff field "note"'],
+			[
+				"same chunk field in the diff and its layer",
+				{
+					...stack,
+					diff: withChunk0(diff, { meta: { a: [1] } }),
+					layers: [lower, withChunk0(upper, { meta: { a: [1] } })],
+				},
+				'unexpected chunk field "meta"',
+			],
+			[
+				"prototype-looking chunk field in a lower layer",
+				{ ...stack, layers: [withChunk0(lower, { ["__proto__"]: { polluted: true } }), upper] },
+				'layer 1: unexpected chunk field "__proto__"',
+			],
+			[
+				"range field in a lower layer",
+				{ ...stack, layers: [withRange0(lower, { zero: true }), upper] },
+				'layer 1: unexpected range field "zero"',
+			],
+		];
+		for (const [label, variant, problem] of cases) {
+			const { id } = await put(store, variant);
+			await assert.rejects(loadImageManifest(store, id), corrupt(problem), label);
+		}
+		// Nested past what a recursive comparison could walk, and refused as corrupt before anything walks it.
+		const deep = `${"[".repeat(100_000)}${"]".repeat(100_000)}`;
+		const nested = await put(
+			store,
+			{ ...stack, diff: withChunk0(diff, { meta: "DEEP" }), layers: [lower, withChunk0(upper, { meta: "DEEP" })] },
+			(json) => json.replaceAll('"DEEP"', deep),
+		);
+		await assert.rejects(loadImageManifest(store, nested.id), corrupt('unexpected chunk field "meta"'));
+	});
+
+	test("accept a fork's carried layer labels, a rollback's copied stack, and blobs without the base", async () => {
+		const { store, first, second } = await twoSavedGenerations();
+		const stack = stackOf(first, second);
+		const [lower, upper] = stack.layers as [Json, Json];
+		// A fork's generation 1 carried its source chain's layers up to generation 5; the new chain's generation 2
+		// then stacked its own layer on them.
+		const carried = {
+			...lower,
+			generation: 5,
+			snapshotId: "snap-source-5",
+			against: { generation: 1, snapshotId: first.snapshotId },
+		};
+		const forkThenSave = withLayers(second, [
+			lower,
+			carried,
+			{ ...upper, against: { generation: 5, snapshotId: "snap-source-5" } },
+		]);
+		// Rolling that chain back to its generation 1 publishes generation 4 with those carried layers.
+		const rollbackCopy = {
+			...withLayers(second, [lower, { ...carried, ...pickDiff(upper) }]),
+			generation: 4,
+			rolledBackFromGeneration: 1,
+		};
+		const withoutBase = { ...stack, blobs: [...new Set([...chunkKeys(lower), ...chunkKeys(upper)])] };
+		for (const [label, variant, labels] of [
+			["fork then save", forkThenSave, [1, 5, 2]],
+			["rollback copy", rollbackCopy, [1, 5]],
+			["blobs without the base", withoutBase, [1, 2]],
+		] as const) {
+			const { id } = await put(store, variant);
+			const loaded = await loadImageManifest(store, id);
+			assert.deepEqual(
+				manifestLayers(loaded).map((layer) => layer.generation),
+				labels,
+				label,
+			);
+		}
+	});
 });
+
+/** The fields that make a layer this generation's diff. */
+function pickDiff(layer: Json): Json {
+	const { chunkSizeBytes, chunks, rangeCount, diffDataBytes, storedBytes, rawBdiffSha256, targetRawSha256 } = layer;
+	return { chunkSizeBytes, chunks, rangeCount, diffDataBytes, storedBytes, rawBdiffSha256, targetRawSha256 };
+}
