@@ -78,8 +78,9 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", asyn
 	};
 });
 
-const { assertUnmountedFolder, attachImageReadOnly, attachPrivateLinuxCopyReadOnly, detachLeftoverReadOnlyCopy } =
-	await import("../../packages/coding-agent/src/core/snapshots/image-platform.js");
+const { assertUnmountedFolder, attachPrivateLinuxCopyReadOnly, detachLeftoverReadOnlyCopy } = await import(
+	"../../packages/coding-agent/src/core/snapshots/image-platform.js"
+);
 
 import {
 	readRestoreFilesMarker,
@@ -619,7 +620,7 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 			}),
 		);
 		copyFileSync(join(stateDir, "worktree.img"), join(mounted, "elsewhere.img"));
-		await attachImageReadOnly(join(mounted, "elsewhere.img"), "xfs-raw", join(mounted, "files"));
+		await attachPrivateLinuxCopyReadOnly(join(mounted, "elsewhere.img"), join(mounted, "files"));
 		cleanups.push(() => unmount(join(mounted, "files")));
 
 		const leftovers = await detachLeftoverRestoreCopies(lookup);
@@ -765,7 +766,11 @@ describe("a copy a killed restore left", () => {
 			cleanups.push(() => chmodSync(join(root, "target"), 0o755));
 
 			await assert.rejects(
-				detachLeftoverReadOnlyCopy(join(root, "target", "files"), join(root, "target", "generation.img")),
+				detachLeftoverReadOnlyCopy(
+					join(root, "target", "files"),
+					join(root, "target", "generation.img"),
+					"xfs-raw",
+				),
 				(error: NodeJS.ErrnoException) => error.code === "EACCES",
 			);
 		},
@@ -961,7 +966,7 @@ describe("detaching a read-only copy a killed restore left attached", () => {
 		mountAt(twice.folder, ["-t", "tmpfs", "atomic-test"]);
 		refusals.push(["two mounts", twice, /has more than one file system mounted on it/u]);
 		const noFile = copyOf("no-file");
-		await attachImageReadOnly(noFile.image, "xfs-raw", noFile.folder);
+		await attachPrivateLinuxCopyReadOnly(noFile.image, noFile.folder);
 		cleanups.push(() => unmount(noFile.folder));
 		refusals.push([
 			"no copy file beside it",
@@ -985,7 +990,7 @@ describe("detaching a read-only copy a killed restore left attached", () => {
 		const image = join(stateDir, "replaced", "generation.img");
 		mkdirSync(folder, { recursive: true });
 		copyFileSync(join(stateDir, "worktree.img"), image);
-		await attachImageReadOnly(image, "xfs-raw", folder);
+		await attachPrivateLinuxCopyReadOnly(image, folder);
 		cleanups.push(() => unmount(folder));
 		// The attached file is unlinked and another one takes its name: the kernel shows the backing file as "(deleted)".
 		rmSync(image);
@@ -1099,7 +1104,7 @@ describe("detaching a read-only copy a killed restore left attached", () => {
 			join(copyDir, "copy.json"),
 			JSON.stringify({ version: 1, format: "xfs-raw", imagePath: outside, folder: join(copyDir, "files") }),
 		);
-		await attachImageReadOnly(outside, "xfs-raw", join(copyDir, "files"));
+		await attachPrivateLinuxCopyReadOnly(outside, join(copyDir, "files"));
 		cleanups.push(() => unmount(join(copyDir, "files")));
 
 		const leftovers = await detachLeftoverRestoreCopies({
