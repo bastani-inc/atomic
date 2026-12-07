@@ -78,3 +78,12 @@ export function storeOpenDelayMs(): number {
 	const value = Number(process.env[BROKER_STORE_OPEN_DELAY_ENV]);
 	return Number.isFinite(value) && value > 0 ? value : 0;
 }
+
+/** A test can lower how many bytes of frames the broker holds while it opens those files, from its default. */
+export const BROKER_HELD_INPUT_MAX_BYTES_ENV = "ATOMIC_INTERCOM_BROKER_HELD_INPUT_MAX_BYTES";
+
+/** The bound on held frames' bytes: `fallback`, or a test's lower one. */
+export function heldInputMaxBytes(fallback: number): number {
+	const value = Number(process.env[BROKER_HELD_INPUT_MAX_BYTES_ENV]);
+	return Number.isFinite(value) && value > 0 && value < fallback ? value : fallback;
+}

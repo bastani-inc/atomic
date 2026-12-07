@@ -892,11 +892,11 @@ test.each(["restored", "dropped", "fresh refusal", "legacy broker", "opaque forw
 		const legacy =
 			scenario === "legacy broker"
 				? vi.spyOn(framing, "createMessageReader").mockImplementation((receive, fail) =>
-						read((frame) => {
+						read((frame, bytes) => {
 							if (frame && typeof frame === "object" && !Array.isArray(frame) && frame.type === "registered") {
 								const { stampsReleasedChildren: _omitted, ...registration } = frame;
-								receive(registration);
-							} else receive(frame);
+								receive(registration, bytes);
+							} else receive(frame, bytes);
 						}, fail),
 					)
 				: undefined;

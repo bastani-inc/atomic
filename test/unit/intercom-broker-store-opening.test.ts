@@ -6,7 +6,10 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, test, vi } from "vitest";
-import { BROKER_STORE_OPEN_DELAY_ENV } from "../../packages/intercom/broker/crash-points.js";
+import {
+	BROKER_HELD_INPUT_MAX_BYTES_ENV,
+	BROKER_STORE_OPEN_DELAY_ENV,
+} from "../../packages/intercom/broker/crash-points.js";
 import { createMessageReader, writeMessage } from "../../packages/intercom/broker/framing.js";
 import { getBrokerAwayAsksPath, getBrokerSocketPath } from "../../packages/intercom/broker/paths.js";
 import { getJitiCliPath } from "../../packages/intercom/broker/spawn.js";
@@ -77,7 +80,9 @@ async function healthAnswerMs(socket: net.Socket, seen: { readonly received: Fra
 	return performance.now() - started;
 }
 
-async function startBroker(): Promise<{ root: string; agentDir: string; socketPath: string; broker: ChildProcess }> {
+async function startBroker(
+	extraEnv: Record<string, string> = {},
+): Promise<{ root: string; agentDir: string; socketPath: string; broker: ChildProcess }> {
 	// Short root: a Unix socket path must fit in about 104 bytes.
 	const root = mkdtempSync(join(tmpdir(), "icso-"));
 	roots.push(root);
@@ -95,6 +100,7 @@ async function startBroker(): Promise<{ root: string; agentDir: string; socketPa
 				PI_CODING_AGENT_DIR: undefined,
 				ATOMIC_STORAGE: undefined,
 				[BROKER_STORE_OPEN_DELAY_ENV]: String(OPEN_DELAY_MS),
+				...extraEnv,
 			},
 			stdio: "ignore",
 		},
@@ -259,6 +265,46 @@ test(
 		);
 		assert.equal(firstFrames.closed, false);
 		first.destroy();
+	},
+	SCENARIO_TIMEOUT_MS,
+);
+
+test(
+	"a frame that would take what the broker holds while the files open past its bound ends its connection, and the others go on",
+	async () => {
+		const { root, socketPath } = await startBroker({ [BROKER_HELD_INPUT_MAX_BYTES_ENV]: String(1024 * 1024) });
+		const register = (socket: net.Socket, name: string, pad?: string) => {
+			const now = Date.now();
+			writeMessage(socket, {
+				type: "register",
+				session: { name, cwd: root, model: "test/model", pid: process.pid, startedAt: now, lastActivity: now },
+				...(pad === undefined ? {} : { pad }),
+			});
+		};
+		const first = await connected(socketPath);
+		const firstFrames = frames(first);
+		register(first, "first");
+		await new Promise((resolveWait) => setTimeout(resolveWait, 300));
+		// 2 MiB: past the 1 MiB this broker holds while its files open.
+		const large = await connected(socketPath);
+		const largeFrames = frames(large);
+		register(large, "large", "x".repeat(2 * 1024 * 1024));
+		const last = await connected(socketPath);
+		const lastFrames = frames(last);
+		register(last, "last");
+
+		await vi.waitFor(() => assert.equal(largeFrames.closed, true, "the frame past the bound ended its connection"), {
+			timeout: OPEN_DELAY_MS - 1_000,
+			interval: 20,
+		});
+		assert.deepEqual(largeFrames.received, [], "it was never registered");
+		for (const held of [firstFrames, lastFrames])
+			await vi.waitFor(() => assert.ok(held.received.some((frame) => frame.type === "registered")), {
+				timeout: BROKER_WAIT_MS,
+				interval: 20,
+			});
+		first.destroy();
+		last.destroy();
 	},
 	SCENARIO_TIMEOUT_MS,
 );

@@ -9,7 +9,7 @@ import { access } from "fs/promises";
 import { hostname } from "os";
 import { dirname } from "path";
 import { createHash, randomUUID } from "crypto";
-import { createMessageReader, type JsonWireValue } from "./framing.js";
+import { createMessageReader, INTERCOM_MAX_FRAME_BYTES, type JsonWireValue } from "./framing.js";
 import {
   clientHostsSessions,
   discardHeldWrites,
@@ -173,6 +173,7 @@ import {
   ENDED_QUEUE_HANDED_OVER,
   ENDED_QUEUE_KEPT,
   ENDED_QUEUE_RECEIVED,
+  heldInputMaxBytes,
   storeOpenDelayMs,
 } from "./crash-points.js";
 import { releasedAskerReplyRefusal } from "./released-asker-remote-replies.js";
@@ -226,6 +227,12 @@ const LISTEN_ATTEMPTS = 5;
 const LISTEN_RETRY_DELAY_MS = 100;
 const SOCKET_OWNERSHIP_CHECK_MS = 1_000;
 const SHUTDOWN_CLOSE_BOUND_MS = 2_000;
+/**
+ * The most the broker holds, across every connection, of the frames that wait while the first registration's files are
+ * made ready: two of the largest frames it takes. Each connection is read no further once it has a frame held.
+ */
+const HELD_INPUT_MAX_BYTES = 2 * INTERCOM_MAX_FRAME_BYTES;
+
 /** What a registration is answered with once this broker is closing: the client spawns the replacement and registers again. */
 const RETIRING_REFUSAL = {
   type: "registration_failed",
@@ -448,7 +455,9 @@ class IntercomBroker {
   /** Whether those files are ready (or will be opened as before): frames that need them are handled at once. */
   private storesReady = false;
   /** Frames that arrived while the files were made ready: handled in arrival order once they are. */
-  private heldInput: Array<() => void> | undefined;
+  private heldInput: Array<{ readonly socket: net.Socket; readonly bytes: number; readonly handle: () => void }> | undefined;
+  /** The held frames' size on the wire, across every connection. */
+  private heldInputBytes = 0;
   /**
    * The connections a held frame came on: they are read no further until the frames are released, so a client that
    * keeps writing meanwhile waits on its own socket, and what is held stays within what one read brought in.
@@ -482,8 +491,16 @@ class IntercomBroker {
    * Handles a frame now, or, while the first registration's files are made ready, once they are, in arrival order with
    * every other frame that came meanwhile: a connection's frames are never handled out of the order it sent them. A
    * health request needs no file and is answered at once, so a broker waiting on its disk is not taken for a hung one.
+   * What is held across every connection stays under {@link HELD_INPUT_MAX_BYTES}: a frame past it ends its connection,
+   * whose client connects again, as after any lost connection.
    */
-  private receive(socket: net.Socket, msg: JsonWireValue, handle: () => void, fail: (error: Error) => void): void {
+  private receive(
+    socket: net.Socket,
+    msg: JsonWireValue,
+    bytes: number,
+    handle: () => void,
+    fail: (error: Error) => void,
+  ): void {
     const health = typeof msg === "object" && msg !== null && !Array.isArray(msg) && msg.type === "health";
     const registration =
       typeof msg === "object" && msg !== null && !Array.isArray(msg) && (msg.type === "register" || msg.type === "register_verified");
@@ -491,8 +508,12 @@ class IntercomBroker {
       handle();
       return;
     }
-    if (this.heldInput !== undefined && health) {
+    if (this.heldInput !== undefined && health && !this.pausedForHeldInput.has(socket)) {
       handle();
+      return;
+    }
+    if (this.heldInputBytes + bytes > heldInputMaxBytes(HELD_INPUT_MAX_BYTES)) {
+      fail(new Error("Intercom broker holds too much input while it opens its files; connect again"));
       return;
     }
     socket.pause();
@@ -506,12 +527,24 @@ class IntercomBroker {
         fail(new Error(`Failed to handle intercom message: ${message}`, { cause: error }));
       }
     };
+    this.heldInputBytes += bytes;
     if (this.heldInput !== undefined) {
-      this.heldInput.push(held);
+      this.heldInput.push({ socket, bytes, handle: held });
       return;
     }
-    this.heldInput = [held];
+    this.heldInput = [{ socket, bytes, handle: held }];
     void this.prepareStores().then(() => this.releaseHeldInput());
+  }
+
+  /** A connection that closed while its frames were held: they are dropped now, and no longer count. */
+  private forgetHeldInput(socket: net.Socket): void {
+    this.pausedForHeldInput.delete(socket);
+    if (this.heldInput === undefined || !this.heldInput.some((entry) => entry.socket === socket)) return;
+    this.heldInput = this.heldInput.filter((entry) => {
+      if (entry.socket !== socket) return true;
+      this.heldInputBytes -= entry.bytes;
+      return false;
+    });
   }
 
   /**
@@ -522,7 +555,8 @@ class IntercomBroker {
     this.storesReady = true;
     const held = this.heldInput ?? [];
     this.heldInput = undefined;
-    for (const handle of held) handle();
+    this.heldInputBytes = 0;
+    for (const { handle } of held) handle();
     const paused = [...this.pausedForHeldInput];
     this.pausedForHeldInput.clear();
     for (const socket of paused) if (!socket.destroyed) socket.resume();
@@ -844,7 +878,7 @@ class IntercomBroker {
       this.restartShutdownCheck();
     };
 
-    const reader = createMessageReader((msg) => {
+    const reader = createMessageReader((msg, bytes) => {
       if (socket.destroyed || socket.writableEnded) return;
       if (this.unclassifiedConnections.delete(socket)) {
         const health = typeof msg === "object" && msg !== null && !Array.isArray(msg) && msg.type === "health";
@@ -853,6 +887,7 @@ class IntercomBroker {
       this.receive(
         socket,
         msg,
+        bytes,
         () =>
           this.handleMessage(socket, msg, sessionId, (id) => {
             sessionId = id;
@@ -864,6 +899,7 @@ class IntercomBroker {
     });
 
     socket.on("data", reader);
+    socket.once("close", () => this.forgetHeldInput(socket));
 
     // Retire the session as soon as its socket stops being able to accept a
     // frame, not only on 'close'. A peer that half-closes -- or one whose
