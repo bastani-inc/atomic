@@ -70,7 +70,7 @@ const ENTRY = object({
 		message: protocolMessage,
 		historyOnly: exact,
 		completionId: exact,
-		completionIds: strings,
+		completionIds: { kind: "array", item: exact },
 	}),
 	promptVersion: exact,
 	deletedTargets: leaf,

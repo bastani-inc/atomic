@@ -33,7 +33,10 @@ export async function launchSetupError(
 		params.cwd === undefined ? params : { ...params, cwd: resolveRequestedCwd(ctx.cwd, params.cwd) };
 	const directoryError = await launchDirectoryError(launchParams, ctx.cwd);
 	if (directoryError) return directoryError;
-	const normalized = normalizeRepeatedParallelCounts(launchParams);
+	const normalized = normalizeRepeatedParallelCounts(
+		launchParams,
+		resolveTopLevelParallelMaxTasks(deps.config.parallel?.maxTasks),
+	);
 	if (normalized.error) return normalized.error;
 	const launch = normalized.params!;
 	const effectiveCwd = launch.cwd ?? ctx.cwd;
@@ -61,6 +64,6 @@ export async function launchSetupError(
 		paramsCwd: effectiveCwd,
 		ctxCwd: ctx.cwd,
 		worktreeSetup: undefined,
-		unresolvedCwd: preparedTasks ? undefined : (task) => Boolean(launch.worktree || task.worktree),
+		unresolvedCwd: preparedTasks ? undefined : (task) => launch.worktree === true || Boolean(task.worktree),
 	});
 }

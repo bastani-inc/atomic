@@ -237,15 +237,34 @@ export async function runForegroundParallelTasks(input: ForegroundParallelRunInp
 			input.sharedAutoIntercomGroup,
 			input.ctx.intercomPolicy,
 		);
-		// Sends to the child wait for it to register, before its first turn, instead of finding no session.
-		const startHold = await holdStartingChild({
-			events: input.intercomEvents,
-			intercomTarget: childIntercomTarget,
-			authorization: supervisorAuthorization,
-			group: childIntercomGroup,
-			holdMs: subagentStartHoldMs(input.sessionStartTimeoutMs),
-		});
-		startHolds.set(index, startHold);
+		// For task-hosted launches, acquire the Intercom starting hold when the child actually dispatches
+		// (immediately if a slot is open, or on dequeue if queued behind machine capacity) so queued children
+		// neither flood the broker at launch nor stall `subagents:*` broadcasts while waiting for a slot.
+		let startHold: StartingChildHold = { renew: () => Promise.resolve(), settle() {} };
+		let holdAcquired = false;
+		let holdPromise: Promise<void> | undefined;
+		let settledBeforeHold = false;
+		let settledChild: { readonly status: string; readonly error?: string } | undefined;
+		const acquireStartHold = () => {
+			if (holdAcquired || settledBeforeHold) return Promise.resolve();
+			holdAcquired = true;
+			const pending = holdStartingChild({
+				events: input.intercomEvents,
+				intercomTarget: childIntercomTarget,
+				authorization: supervisorAuthorization,
+				group: childIntercomGroup,
+				holdMs: subagentStartHoldMs(input.sessionStartTimeoutMs),
+			}).then((held) => {
+				startHold = held;
+				startHolds.set(index, held);
+				if (settledBeforeHold) held.settle(settledChild);
+			});
+			holdPromise = pending;
+			return pending;
+		};
+		if (!host) {
+			await acquireStartHold();
+		}
 		const interruptController = new AbortController();
 		if (input.foregroundControl) {
 			input.foregroundControl.currentAgent = task.agent;
@@ -386,7 +405,7 @@ export async function runForegroundParallelTasks(input: ForegroundParallelRunInp
 				...(input.forked === undefined ? {} : { forked: input.forked }),
 				openSessionManager: () => input.sessionManagerForIndex(index),
 				onDispatched: () => {
-					void startHold.renew();
+					void (holdAcquired ? startHold.renew() : acquireStartHold());
 				},
 				...((task.heartbeatMs ?? input.heartbeatMs) === undefined
 					? {}
@@ -395,11 +414,18 @@ export async function runForegroundParallelTasks(input: ForegroundParallelRunInp
 				schedule: childSchedule,
 				onTerminal: (child) => {
 					terminalChild = child;
+					settledBeforeHold = true;
+					settledChild = child;
 					startHold.settle(child);
 				},
 				recordChild: input.recordChild,
 			});
-			if (response.kind === "unstarted") startHold.settle();
+			if (response.kind === "unstarted") {
+				settledBeforeHold = true;
+				startHold.settle();
+			} else if (holdPromise !== undefined) {
+				await holdPromise;
+			}
 			if (terminalChild) return { ...terminalChild, taskResponse: response };
 			return {
 				agent: task.agent,

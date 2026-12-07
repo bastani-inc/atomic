@@ -697,7 +697,9 @@ export async function runAgentTask(input: {
 	forked?: boolean;
 	/** Lazily open the child's forked SessionManager when it leaves the queue and starts, rather than while queued. */
 	openSessionManager?: () => Promise<import("@bastani/atomic").SessionManager | undefined>;
-	/** Called when a queued task leaves the queue and starts executing (for renewing starting holds). */
+	/** Whether to await ticket.admitted before returning (parallel batches keep launch order; single relaunches skip). */
+	awaitTicketAdmission?: boolean;
+	/** Called when a child task leaves the queue or starts executing (for acquiring/renewing starting holds). */
 	onDispatched?: () => void;
 	/** Launch operation id; a resumed child needs a fresh one, since the host replays a repeated operation. */
 	operation?: string;
@@ -918,10 +920,8 @@ export async function runAgentTask(input: {
 				const elapsedSpan: TaskElapsedSpan = { dispatchedAt: Date.now() };
 				recordSpan = elapsedSpan;
 				dispatched = true;
-				if (queuedChildren.delete(context.ref.taskId)) {
-					recordChildTask(context.ref.taskId, "running");
-					input.onDispatched?.();
-				}
+				if (queuedChildren.delete(context.ref.taskId)) recordChildTask(context.ref.taskId, "running");
+				input.onDispatched?.();
 				// This execution owns the child's worktree now; a stopped child's worktree was kept for it until here.
 				claimRunWorktree(runId, index);
 				const cleaned = Promise.withResolvers<Cleanup>();
@@ -1329,7 +1329,7 @@ export async function runAgentTask(input: {
 	const observation = input.host.observeAgentLaunch(started.value.taskId, undefined, register);
 	register();
 	ticket?.onObserved();
-	if (ticket) await ticket.admitted;
+	if (ticket && input.awaitTicketAdmission !== false) await ticket.admitted;
 	const observed = await observation;
 	if (!observed.ok) throw new Error(`${observed.error.code}: ${observed.error.message}`);
 	// The child's durable id, and the one Intercom target and group it registers under, so neither has to be guessed.

@@ -23,7 +23,6 @@ const SUBAGENTS_PER_CPU = 2;
 const RAM_BYTES_PER_SUBAGENT = 64 * 1024 * 1024;
 const HEAP_BYTES_PER_SUBAGENT = 32 * 1024 * 1024;
 const OPEN_FILES_PER_SUBAGENT = 16;
-const MIN_START_CONCURRENCY = 2;
 const MAX_START_CONCURRENCY = 8;
 
 const EVENT_LOOP_LAG_THRESHOLD_MS = 150;
@@ -92,10 +91,7 @@ export function thisMachineSubagentLimit(): number {
 /** Maximum simultaneous session initializations for an active slot ceiling. */
 export function machineSubagentStartLimit(activeLimit: number): number {
 	const safe = Number.isFinite(activeLimit) && activeLimit >= 1 ? Math.floor(activeLimit) : MIN_MACHINE_SUBAGENTS;
-	return Math.max(
-		1,
-		Math.min(safe, Math.max(MIN_START_CONCURRENCY, Math.min(MAX_START_CONCURRENCY, Math.ceil(safe / 4)))),
-	);
+	return Math.max(1, Math.min(safe, MAX_START_CONCURRENCY));
 }
 
 export interface SubagentSlotQueueOptions {

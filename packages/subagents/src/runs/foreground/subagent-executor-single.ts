@@ -324,6 +324,7 @@ export async function runSinglePath(
 						void startHold?.renew();
 					},
 					...(ticket || machineSchedule ? { schedule: ticket ?? machineSchedule } : {}),
+					awaitTicketAdmission: false,
 					runtime: deps.runtime,
 					recordChild: createSubagentChildRecordSink(deps.pi, ctx),
 					onTerminal: (child) => {

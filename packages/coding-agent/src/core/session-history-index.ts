@@ -135,7 +135,7 @@ export class SessionHistoryIndex {
 						const details = entry.details as { completionId?: unknown; completionIds?: unknown } | undefined;
 						scan.completionNotices.add(details?.completionId);
 						if (Array.isArray(details?.completionIds)) {
-							for (const id of details.completionIds) scan.completionNotices.add(id);
+							for (const id of details.completionIds) if (typeof id === "string") scan.completionNotices.add(id);
 						}
 					}
 				}

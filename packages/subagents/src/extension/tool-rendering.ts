@@ -409,29 +409,47 @@ export function formatAgentBlockArgs(agent: string | undefined, task: string | u
 	return shortTitle && shortTitle !== cleanAgent ? `${cleanAgent} · ${shortTitle}` : cleanAgent;
 }
 
-function expandParallelTasks(
+/** Maximum per-task cards expanded in one tool-call or tool-result UI block; larger batches summarize the tail. */
+const MAX_RENDERED_PARALLEL_TASKS = 50;
+
+function expandParallelTasksBounded(
 	args: SubagentParamsLike | undefined,
 	burstCount?: number,
-): Array<{ agent: string; task: string }> {
+	maxItems = MAX_RENDERED_PARALLEL_TASKS,
+): { readonly items: Array<{ agent: string; task: string }>; readonly total: number } {
+	const cap = Math.max(0, maxItems);
 	if (!args) {
-		return Array.from({ length: Math.max(1, burstCount ?? 1) }, () => ({ agent: "agent", task: "" }));
+		const total = Math.max(1, burstCount ?? 1);
+		return {
+			items: Array.from({ length: Math.min(total, cap) }, () => ({ agent: "agent", task: "" })),
+			total,
+		};
 	}
 	if ((args.tasks?.length ?? 0) > 0) {
-		return (args.tasks ?? []).flatMap((task) => {
+		const items: Array<{ agent: string; task: string }> = [];
+		let total = 0;
+		for (const task of args.tasks ?? []) {
 			const count =
-				typeof task.count === "number" && Number.isInteger(task.count) && task.count >= 1 ? task.count : 1;
-			return Array.from({ length: count }, () => ({ agent: task.agent || "agent", task: task.task ?? "" }));
-		});
+				typeof task.count === "number" && Number.isSafeInteger(task.count) && task.count >= 1 ? task.count : 1;
+			total = count > Number.MAX_SAFE_INTEGER - total ? Number.MAX_SAFE_INTEGER : total + count;
+			const take = Math.min(count, Math.max(0, cap - items.length));
+			for (let i = 0; i < take; i++) items.push({ agent: task.agent || "agent", task: task.task ?? "" });
+		}
+		return { items, total };
 	}
 	if (burstCount !== undefined && burstCount > 1) {
-		return Array.from({ length: burstCount }, (_, index) =>
-			index === 0
-				? { agent: args.agent || "agent", task: args.task ?? "" }
-				: { agent: args.agent || "agent", task: "" },
-		);
+		const total = Number.isSafeInteger(burstCount) ? burstCount : MAX_RENDERED_PARALLEL_TASKS;
+		return {
+			items: Array.from({ length: Math.min(total, cap) }, (_, index) =>
+				index === 0
+					? { agent: args.agent || "agent", task: args.task ?? "" }
+					: { agent: args.agent || "agent", task: "" },
+			),
+			total,
+		};
 	}
-	if (args.agent) return [{ agent: args.agent, task: args.task ?? "" }];
-	return [];
+	if (args.agent) return { items: cap > 0 ? [{ agent: args.agent, task: args.task ?? "" }] : [], total: 1 };
+	return { items: [], total: 0 };
 }
 
 function hasPanelRow(task: TaskRecord | undefined, observation?: Pick<WaitOutcome, "kind">): boolean {
@@ -1400,19 +1418,28 @@ export function renderSubagentToolCall(args: SubagentParamsLike, theme: Theme, c
 			0,
 		);
 	}
-	const tasks = expandParallelTasks(args, burst?.taskCount);
-	if (tasks.length > 1 || (args.tasks?.length ?? 0) > 0 || burst) {
-		return new ToolBlockGroup(
-			tasks.map(
-				(task) =>
-					new ToolBlock({
-						status: "running",
-						title: "Agent",
-						args: formatAgentBlockArgs(task.agent, task.task),
-						outputPad: context.outputPad,
-					}),
-			),
+	const { items: tasks, total } = expandParallelTasksBounded(args, burst?.taskCount);
+	if (total > 1 || (args.tasks?.length ?? 0) > 0 || burst) {
+		const blocks = tasks.map(
+			(task) =>
+				new ToolBlock({
+					status: "running",
+					title: "Agent",
+					args: formatAgentBlockArgs(task.agent, task.task),
+					outputPad: context.outputPad,
+				}),
 		);
+		if (total > tasks.length) {
+			blocks.push(
+				new ToolBlock({
+					status: "running",
+					title: "Agent",
+					args: `+${total - tasks.length} more queued (${total} total)`,
+					outputPad: context.outputPad,
+				}),
+			);
+		}
+		return new ToolBlockGroup(blocks);
 	}
 	return new ToolBlock({
 		status: "running",
@@ -1580,8 +1607,9 @@ export function renderSubagentToolResult(
 			return output;
 		}
 		const outcomes = response.kind === "parallel" ? response.slots.map((slot) => slot.outcome) : [response];
-		const labels = request && !burst ? expandParallelTasks(request) : [];
-		const blocks = outcomes.map((outcome, index) =>
+		const shownCount = Math.min(outcomes.length, MAX_RENDERED_PARALLEL_TASKS);
+		const labels = request && !burst ? expandParallelTasksBounded(request, undefined, shownCount).items : [];
+		const blocks: Array<ToolBlock | DynamicToolBlock> = outcomes.slice(0, shownCount).map((outcome, index) =>
 			buildOutcomeToolBlock({
 				slot: index,
 				outcome,
@@ -1592,6 +1620,16 @@ export function renderSubagentToolResult(
 				context,
 			}),
 		);
+		if (outcomes.length > shownCount) {
+			blocks.push(
+				new ToolBlock({
+					status: "running",
+					title: "Agent",
+					args: `+${outcomes.length - shownCount} more tasks (${outcomes.length} total; inspect with /tasks)`,
+					outputPad: context.outputPad,
+				}),
+			);
+		}
 		return blocks.length === 1 ? blocks[0]! : new DynamicToolBlockGroup(blocks);
 	}
 	const text = result.content.find((part) => part.type === "text");
@@ -1617,12 +1655,14 @@ export function renderSubagentToolResult(
 	}
 	const d = result.details;
 	if (!request?.action && (d?.mode === "single" || d?.mode === "parallel") && !d.statusGroups) {
-		const labels = request && !burst ? expandParallelTasks(request) : [];
-		const count = Math.max(
+		const expandedLabels = request && !burst ? expandParallelTasksBounded(request) : { items: [], total: 0 };
+		const labels = expandedLabels.items;
+		const totalCount = Math.max(
 			d.results.length,
 			d.progress?.length ? Math.max(...d.progress.map((p) => p.index + 1)) : 0,
-			d.mode === "parallel" ? (d.totalSteps ?? labels.length) : 0,
+			d.mode === "parallel" ? (d.totalSteps ?? expandedLabels.total) : 0,
 		);
+		const count = Math.min(totalCount, MAX_RENDERED_PARALLEL_TASKS);
 		// A call that failed before any child started has only its error to show, not a card per requested task.
 		const failedBeforeStart =
 			(context.isError || (result as { isError?: boolean }).isError) &&
@@ -1631,7 +1671,7 @@ export function renderSubagentToolResult(
 		if (count > 0 && !failedBeforeStart) {
 			const children = new Map(d.results.map((child, i) => [d.resultIndices?.[i] ?? i, child]));
 			const progressBySlot = new Map(d.progress?.map((p) => [p.index, p]));
-			const blocks = Array.from({ length: count }, (_, index) => {
+			const blocks: Array<ToolBlock | DynamicToolBlock> = Array.from({ length: count }, (_, index) => {
 				const child = children.get(index);
 				const progress = progressBySlot.get(index);
 				if (d.rejectedWorktrees?.[index] && child?.taskResponse?.kind === "unstarted") {
@@ -1671,6 +1711,16 @@ export function renderSubagentToolResult(
 					context,
 				});
 			});
+			if (totalCount > count) {
+				blocks.push(
+					new ToolBlock({
+						status: "running",
+						title: "Agent",
+						args: `+${totalCount - count} more tasks (${totalCount} total; inspect with /tasks)`,
+						outputPad: context.outputPad,
+					}),
+				);
+			}
 			return blocks.length === 1 ? blocks[0]! : new DynamicToolBlockGroup(blocks);
 		}
 		if (context.isError || (result as { isError?: boolean }).isError) {

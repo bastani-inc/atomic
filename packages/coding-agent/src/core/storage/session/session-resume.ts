@@ -690,9 +690,8 @@ class ResumeProtocols {
 				: [];
 			const ownId = text(data.completionId);
 			if (ownId) covered.push(ownId);
-			for (const id of covered) {
-				if (branchActive) this.admissions.add(id);
-				if (this.intents.has(id)) this.keepPending(`notice:${id}`, seq);
+			if (branchActive) {
+				for (const id of covered) this.admissions.add(id);
 			}
 		}
 		if (branchActive && entry.customType === "blueprint-context") this.keepLatest("blueprint-context", seq);

@@ -2,17 +2,31 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionContext, SessionManager } from "@bastani/atomic";
+import type { ExtensionAPI, ExtensionContext } from "@bastani/atomic";
 import { afterEach, describe, test } from "vitest";
+import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
+import { MemorySessionStore } from "../../packages/coding-agent/src/core/storage/session/memory-session-store.js";
 import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
 import type { TaskId } from "../../packages/coding-agent/src/core/tasks/contracts.js";
 import type { AgentConfig } from "../../packages/subagents/src/agents/agents.js";
+import { renderSubagentToolCall } from "../../packages/subagents/src/extension/tool-rendering.js";
+import { listSubagentIntercomChildren } from "../../packages/subagents/src/runs/foreground/intercom-children.js";
+import { bindSubagentChildOwner } from "../../packages/subagents/src/runs/foreground/subagent-child-owner.js";
 import { subagentChildId } from "../../packages/subagents/src/runs/foreground/subagent-child-records.js";
-import { restoreSubagentChildren } from "../../packages/subagents/src/runs/foreground/subagent-child-restore.js";
+import {
+	restoreSubagentChild,
+	restoreSubagentChildren,
+} from "../../packages/subagents/src/runs/foreground/subagent-child-restore.js";
 import { createSubagentExecutor } from "../../packages/subagents/src/runs/foreground/subagent-executor.js";
+import {
+	MAX_EAGER_WORKTREE_TASKS,
+	MAX_EXPANDED_TASKS_PER_CALL,
+	normalizeRepeatedParallelCounts,
+} from "../../packages/subagents/src/runs/foreground/subagent-executor-input.js";
 import {
 	runAgentTask,
 	stopQueuedSubagentChild,
+	subagentRunSchedule,
 	takeStoppedQueuedSubagentChild,
 } from "../../packages/subagents/src/runs/foreground/task-execution.js";
 import {
@@ -164,9 +178,10 @@ describe("machineSubagentLimit and SubagentSlotQueue", () => {
 			machineSubagentLimit({ cpus: 32, totalMemoryBytes: 128 * GiB, heapLimitBytes: 4 * GiB, openFiles: 128 }),
 			8,
 		);
-		// Startup wave concurrency stays bounded
-		assert.equal(machineSubagentStartLimit(8), 2);
-		assert.equal(machineSubagentStartLimit(16), 4);
+		// Startup wave concurrency stays bounded up to 8 while never starving small batches
+		assert.equal(machineSubagentStartLimit(4), 4);
+		assert.equal(machineSubagentStartLimit(8), 8);
+		assert.equal(machineSubagentStartLimit(16), 8);
 		assert.equal(machineSubagentStartLimit(48), 8);
 	});
 
@@ -566,29 +581,36 @@ describe("automatic subagent admission without fixed default cap", () => {
 		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
 		setSharedSubagentSlotPoolForTests({ activeLimit: 2, startLimit: 2 });
 
-		const { ctx } = makeHostContext(cwd, "owner-restore-pool");
-		const entries = ctx.sessionManager.getEntries() as unknown[];
+		const store = new MemorySessionStore();
+		const parent = await SessionManager.create(store, cwd);
+		const ownerSessionId = parent.getSessionId();
+		const { host } = makeHostContext(cwd, ownerSessionId);
+		const ctx = {
+			cwd,
+			sessionManager: parent,
+			model: { provider: "openai", id: "gpt-5" },
+			thinkingLevel: "medium",
+			modelRegistry: { getAvailable: () => [{ provider: "openai", id: "gpt-5" }] },
+			getAgentTaskHost: () => host,
+		} as unknown as ExtensionContext;
+
 		for (let i = 0; i < 4; i++) {
-			entries.push({
-				type: "custom",
-				id: `rec-${i}`,
-				parentId: i === 0 ? null : `rec-${i - 1}`,
-				timestamp: new Date().toISOString(),
-				customType: "subagent-child",
-				data: {
-					version: 1,
-					childId: `restored-run-${i}:0`,
-					runId: `restored-run-${i}`,
-					index: 0,
-					agent: "worker",
-					state: "running",
-					cwd,
-					owner: { kind: "session", sessionId: "owner-restore-pool" },
-					task: `restore-${i}`,
-					title: `restore-${i}`,
-					launch: { task: `restore-${i}` },
-					inherited: {},
-				},
+			const childSession = await SessionManager.create(store, cwd);
+			await childSession.appendMessage({ role: "user", content: `restore-${i}`, timestamp: Date.now() });
+			await parent.appendCustomEntry("subagent-child", {
+				version: 1,
+				childId: `restored-run-${i}:0`,
+				runId: `restored-run-${i}`,
+				index: 0,
+				agent: "worker",
+				state: "running",
+				cwd,
+				childSessionId: childSession.getSessionId(),
+				owner: { kind: "session", sessionId: ownerSessionId },
+				task: `restore-${i}`,
+				title: `restore-${i}`,
+				launch: { task: `restore-${i}` },
+				inherited: {},
 			});
 		}
 		let active = 0;
@@ -626,5 +648,267 @@ describe("automatic subagent admission without fixed default cap", () => {
 		await allDone.promise;
 		assert.equal(completed, 4);
 		assert.ok(peak <= 2, `restored children respected machine pool cap 2 (peak=${peak})`);
+	});
+
+	test("woken children with outsideWakeSlot release startup wave slots on first turn and do not leak wake closures into runSchedules", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "atomic-engine-scale-wake-start-slot-"));
+		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
+		setSharedSubagentSlotPoolForTests({ activeLimit: 3, startLimit: 1 });
+
+		const { ctx } = makeHostContext(cwd, "owner-wake-start");
+		const gate = Promise.withResolvers<void>();
+		const started: string[] = [];
+		const allStarted = Promise.withResolvers<void>();
+		const pi = {
+			events: { on: () => () => {}, emit: () => {} },
+			getSessionName: () => "parent",
+			getSettings: () => ({}),
+			appendEntry: () => {},
+			sendMessage: () => {},
+		} as unknown as ExtensionAPI;
+
+		const wakeDeps: Parameters<typeof restoreSubagentChild>[0] = {
+			pi,
+			config: { intercomBridge: { mode: "off" as const } },
+			discoverAgents: () => ({ agents: [makeAgent("worker")] }),
+			runtime: {
+				runSync: async (_cwd, _agents, agent, task, opts) => {
+					// Simulate first turn starting: releases startup wave token while child stays running on gate.
+					opts?.taskExecution?.reportStart?.(undefined);
+					started.push(task);
+					if (started.length === 3) allStarted.resolve();
+					await gate.promise;
+					return makeOkResult(agent, task);
+				},
+			},
+		};
+
+		let wakeClosureCalls = 0;
+		const outsideWakeSlot = async <T>(wait: Promise<T>): Promise<T> => {
+			wakeClosureCalls += 1;
+			return wait;
+		};
+
+		const entries = ctx.sessionManager.getEntries() as unknown[];
+		for (let i = 0; i < 3; i++) {
+			entries.push({
+				type: "custom",
+				id: `wake-rec-${i}`,
+				parentId: i === 0 ? null : `wake-rec-${i - 1}`,
+				timestamp: new Date().toISOString(),
+				customType: "subagent-child",
+				data: {
+					version: 1 as const,
+					childId: `wake-run:${i}`,
+					runId: "wake-run",
+					index: i,
+					agent: "worker",
+					state: "terminal" as const,
+					terminalStatus: "released",
+					cwd,
+					owner: { kind: "session" as const, sessionId: "owner-wake-start" },
+					task: `wake-${i}`,
+					title: `wake-${i}`,
+					launch: { task: `wake-${i}` },
+					inherited: {},
+				},
+			});
+		}
+
+		const outcomes = await Promise.all(
+			[0, 1, 2].map((i) =>
+				restoreSubagentChild(wakeDeps, ctx, `wake-run:${i}`, {
+					prompt: `continue-${i}`,
+					outsideWakeSlot,
+				}),
+			),
+		);
+		for (const o of outcomes) assert.equal(o.kind, "restored");
+		// With startLimit=1 and activeLimit=3, all 3 children must start concurrently once each finishes startup.
+		await allStarted.promise;
+		assert.equal(started.length, 3);
+		// Remembered run schedule must NOT invoke the earlier wake's outsideWakeSlot closure on subsequent dispatches.
+		const savedSchedule = subagentRunSchedule("wake-run");
+		assert.ok(savedSchedule);
+		const callsBefore = wakeClosureCalls;
+		let ranLater = false;
+		const laterDone = Promise.withResolvers<void>();
+		savedSchedule!(async () => {
+			ranLater = true;
+			laterDone.resolve();
+		});
+		gate.resolve();
+		await laterDone.promise;
+		assert.equal(ranLater, true);
+		assert.equal(wakeClosureCalls, callsBefore, "remembered run scheduler does not retain a wake's outsideWakeSlot");
+	});
+
+	test("rejects oversized count expansion before allocating objects and renders bounded call summaries", () => {
+		const t0 = performance.now();
+		// Explicit maxTasks rejects 100M count in O(1) memory before allocation
+		const explicit = normalizeRepeatedParallelCounts(
+			{ tasks: [{ agent: "worker", task: "x", count: 100_000_000 }] },
+			100,
+		);
+		assert.equal(explicit.error?.isError, true);
+		assert.match(
+			explicit.error?.content[0]?.type === "text" ? explicit.error.content[0].text : "",
+			/Too many parallel tasks \(100000000 after count expansion\)\. Maximum is 100/,
+		);
+
+		// Unbounded default still protects heap against absurd single-call count bombs
+		const unbounded = normalizeRepeatedParallelCounts(
+			{ tasks: [{ agent: "worker", task: "x", count: MAX_EXPANDED_TASKS_PER_CALL + 1 }] },
+			Number.POSITIVE_INFINITY,
+		);
+		assert.equal(unbounded.error?.isError, true);
+		assert.match(
+			unbounded.error?.content[0]?.type === "text" ? unbounded.error.content[0].text : "",
+			/Too many parallel tasks in a single call/,
+		);
+
+		// Safe integer overflow check
+		const overflow = normalizeRepeatedParallelCounts(
+			{
+				tasks: [
+					{ agent: "worker", task: "a", count: Number.MAX_SAFE_INTEGER },
+					{ agent: "worker", task: "b", count: 1 },
+				],
+			},
+			Number.POSITIVE_INFINITY,
+		);
+		assert.equal(overflow.error?.isError, true);
+
+		// Eager worktree: true cap rejects > MAX_EAGER_WORKTREE_TASKS before creating any worktree
+		const tooManyWorktrees = normalizeRepeatedParallelCounts(
+			{
+				worktree: true,
+				tasks: [{ agent: "worker", task: "wt", count: MAX_EAGER_WORKTREE_TASKS + 1 }],
+			},
+			Number.POSITIVE_INFINITY,
+		);
+		assert.equal(tooManyWorktrees.error?.isError, true);
+		assert.match(
+			tooManyWorktrees.error?.content[0]?.type === "text" ? tooManyWorktrees.error.content[0].text : "",
+			/Too many parallel tasks for worktree: true/,
+		);
+
+		// Renderer stays fast and bounded for count: 100_000_000
+		const theme = {
+			fg: (_c: string, text: string) => text,
+			bold: (text: string) => text,
+		};
+		const rendered = renderSubagentToolCall(
+			{ tasks: [{ agent: "worker", task: "huge", count: 100_000_000 }] },
+			theme as never,
+			{ toolCallId: "tc-huge", state: {}, invalidate: () => {} } as never,
+		);
+		const lines = rendered.render(120);
+		assert.ok(lines.length < 200, `bounded render lines (${lines.length}) for 100M count`);
+		assert.ok(
+			lines.some((line) => line.includes("100000000 total")),
+			"summary mentions total count",
+		);
+		assert.ok(performance.now() - t0 < 500, "count rejection + bounded rendering stays O(1)");
+	});
+
+	test("executor rejects oversized count before named worktree setup and subagents:* omits queued children", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "atomic-engine-scale-prealloc-intercom-"));
+		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
+		setSharedSubagentSlotPoolForTests({ activeLimit: 2, startLimit: 2 });
+
+		const store = new MemorySessionStore();
+		const parent = await SessionManager.create(store, cwd);
+		const ownerSessionId = parent.getSessionId();
+		const { host } = makeHostContext(cwd, ownerSessionId);
+		const ctx = {
+			cwd,
+			sessionManager: parent,
+			model: { provider: "openai", id: "gpt-5" },
+			thinkingLevel: "medium",
+			modelRegistry: { getAvailable: () => [{ provider: "openai", id: "gpt-5" }] },
+			getAgentTaskHost: () => host,
+		} as unknown as ExtensionContext;
+
+		const gate = Promise.withResolvers<void>();
+		let started = 0;
+		const pi = {
+			events: { on: () => () => {}, emit: () => {} },
+			getSessionName: () => "parent-session",
+			getSettings: () => ({}),
+			appendEntry: (customType: string, data: unknown) => {
+				void parent.appendCustomEntry(customType, data);
+			},
+			sendMessage: () => {},
+		} as unknown as ExtensionAPI;
+		const retireOwner = bindSubagentChildOwner(pi, ctx);
+		cleanups.push(retireOwner);
+
+		const executor = createSubagentExecutor({
+			pi,
+			state: {
+				baseCwd: cwd,
+				currentSessionId: ownerSessionId,
+				lastUiContext: null,
+				foregroundControls: new Map(),
+				lastForegroundControlId: null,
+				subagentInProgress: false,
+			},
+			config: { intercomBridge: { mode: "off" } },
+			discoverAgents: () => ({ agents: [makeAgent("worker")] }),
+			tempArtifactsDir: join(cwd, "artifacts"),
+			getSubagentSessionRoot: () => join(cwd, "sessions"),
+			expandTilde: (p) => p,
+			runtime: {
+				runSync: async (_c, _a, agent, task) => {
+					started += 1;
+					await gate.promise;
+					return makeOkResult(agent, task);
+				},
+			},
+		});
+
+		// Oversized count with a named worktree on a non-git directory rejects by count BEFORE named worktree setup runs.
+		const rejected = await executor.execute(
+			"call-prealloc-wt",
+			{
+				worktree: { branch: "should-not-run" },
+				tasks: [{ agent: "worker", task: "bomb", count: MAX_EXPANDED_TASKS_PER_CALL + 1 }],
+			},
+			new AbortController().signal,
+			undefined,
+			ctx,
+		);
+		assert.equal(rejected.isError, true);
+		assert.match(
+			rejected.content[0]?.type === "text" ? rejected.content[0].text : "",
+			/Too many parallel tasks in a single call/,
+		);
+
+		// Launch 5 children against machine activeLimit=2: 2 dispatch, 3 wait queued.
+		const launched = await executor.execute(
+			"call-queued-intercom",
+			{
+				tasks: Array.from({ length: 5 }, (_, i) => ({ agent: "worker", task: `q-${i}` })),
+			},
+			new AbortController().signal,
+			undefined,
+			ctx,
+		);
+		assert.notEqual(launched.isError, true);
+		assert.equal(started, 2);
+		// Record intercomTarget for all 5 children as if Intercom were enabled; listSubagentIntercomChildren must omit the 3 queued ones.
+		const records = parent.getEntries().filter((e) => e.type === "custom" && e.customType === "subagent-child");
+		for (let i = 0; i < records.length; i++) {
+			const data = (records[i] as { data: Record<string, unknown> }).data;
+			data.intercomTarget = `child-target-${i + 1}`;
+		}
+		const liveTargets = await listSubagentIntercomChildren(ownerSessionId);
+		assert.equal(
+			liveTargets.length,
+			2,
+			`only dispatched children are addressable while queued (${liveTargets.length})`,
+		);
+		gate.resolve();
 	});
 });

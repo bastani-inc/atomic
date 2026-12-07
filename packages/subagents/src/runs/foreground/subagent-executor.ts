@@ -17,6 +17,7 @@ import { SUBAGENT_WAIT_ACTION } from "../../extension/schemas.js";
 import {
 	REMOVED_SUBAGENT_ACTIONS,
 	removedSubagentActionMessage,
+	resolveTopLevelParallelMaxTasks,
 	SUBAGENT_ACTIONS,
 	SUBAGENT_RUN_CONTROL_ACTIONS,
 	type SubagentRunControlAction,
@@ -37,7 +38,7 @@ import { subagentChildOwner } from "./subagent-child-records.js";
 import { createExecutionBurstDispatcher } from "./subagent-executor-burst.js";
 import { prepareExecutionContext, refuseSubagentChildDelegation } from "./subagent-executor-context.js";
 import { resolveRequestedCwd } from "./subagent-executor-cwd.js";
-import { toExecutionErrorResult, withForkContext } from "./subagent-executor-input.js";
+import { checkParallelTaskCountLimit, toExecutionErrorResult, withForkContext } from "./subagent-executor-input.js";
 import { launchSetupError } from "./subagent-executor-launch-check.js";
 import { runParallelPath } from "./subagent-executor-parallel.js";
 import { resolveSubagentExecutorRuntimeDeps } from "./subagent-executor-runtime.js";
@@ -458,6 +459,12 @@ export function createSubagentExecutor(rawDeps: ExecutorDeps): {
 
 		const childRefusal = refuseSubagentChildDelegation(ctx, inferExecutionMode(params));
 		if (childRefusal) return childRefusal;
+
+		const preAdmissionLimitError = checkParallelTaskCountLimit(
+			paramsWithResolvedCwd,
+			resolveTopLevelParallelMaxTasks(deps.config.parallel?.maxTasks),
+		);
+		if (preAdmissionLimitError) return preAdmissionLimitError;
 
 		const named = await prepareNamedWorktrees(paramsWithResolvedCwd, ctx.cwd, {
 			signal,

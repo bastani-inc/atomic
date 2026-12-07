@@ -129,7 +129,7 @@ The following table lists every supported `config.json` key:
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `parallel.maxTasks` | Unbounded | Optional maximum tasks allowed in one parallel launch (counted after `tasks[].count` expansion). When omitted, any number of tasks can be launched and excess tasks wait in FIFO order. |
+| `parallel.maxTasks` | Unbounded | Optional maximum tasks allowed in one parallel launch (counted after `tasks[].count` expansion). When omitted, excess tasks wait in FIFO order (single calls cap eager expansion at 10,000 tasks, or 64 when `worktree: true`; split larger swarms across multiple calls). |
 | `parallel.concurrency` | Automatic | Optional maximum concurrent tasks per parallel launch. Overridden by per-call `concurrency`. When omitted, tasks share the process-wide machine-bounded slot pool. |
 | `parallel.runningCapacity` | Automatic (machine-sized) | Optional override for simultaneously running subagents across this session (also caps concurrent released-subagent wakes). When omitted, Atomic automatically bounds active subagents and startup waves to the machine's CPU, memory, heap, and file-descriptor limits and queues extra subagents in FIFO order. |
 | `resumeInFlight` | `"never"` | Controls how startup and `/resume` handle paused or quit subagents awaiting resume: `"never"`, `"ask"` (one confirmation prompt; falls back to `"never"` without a UI), or `"auto"`. |

@@ -88,28 +88,108 @@ function buildRequestedModeError(params: SubagentParamsLike, message: string): S
 	);
 }
 
-function expandTopLevelTaskCounts(tasks: TaskParam[]): { tasks?: TaskParam[]; error?: string } {
-	const expanded: TaskParam[] = [];
+/**
+ * Per-call memory guard on eager task expansion when no explicit `parallel.maxTasks` is configured.
+ * A session still has no cap on total subagents across calls; this prevents a single malformed `count`
+ * (for example `count: 100000000`) from exhausting engine heap before admission.
+ */
+export const MAX_EXPANDED_TASKS_PER_CALL = 10_000;
+
+/**
+ * Per-call bound on eager `worktree: true` checkouts created on disk before any child starts.
+ * Larger isolated swarms should run in batches or omit `worktree: true`.
+ */
+export const MAX_EAGER_WORKTREE_TASKS = 64;
+
+/**
+ * Counts expanded tasks arithmetically in O(tasks.length) time and O(1) memory, checking validity and
+ * overflow before allocating any expanded task objects.
+ */
+export function countExpandedParallelTasks(tasks: TaskParam[]): { total?: number; error?: string } {
+	let total = 0;
 	for (let taskIndex = 0; taskIndex < tasks.length; taskIndex++) {
 		const task = tasks[taskIndex]!;
 		const rawCount = (task as TaskParam & { count?: unknown }).count;
-		if (rawCount !== undefined && (typeof rawCount !== "number" || !Number.isInteger(rawCount) || rawCount < 1)) {
+		if (rawCount !== undefined && (typeof rawCount !== "number" || !Number.isSafeInteger(rawCount) || rawCount < 1)) {
 			return { error: `tasks[${task[BURST_TASK_INPUT_INDEX] ?? taskIndex}].count must be an integer >= 1` };
 		}
-		const { count: _count, ...concreteTask } = task;
-		for (let repeat = 0; repeat < (rawCount ?? 1); repeat++) expanded.push({ ...concreteTask });
+		const count = rawCount ?? 1;
+		if (count > Number.MAX_SAFE_INTEGER - total) {
+			return { error: `tasks[${task[BURST_TASK_INPUT_INDEX] ?? taskIndex}].count exceeds maximum safe task count` };
+		}
+		total += count;
 	}
-	return { tasks: expanded };
+	return { total };
 }
 
-export function normalizeRepeatedParallelCounts(params: SubagentParamsLike): {
+/**
+ * Validates parallel task counts and pre-admission bounds (`parallel.maxTasks`, single-call expansion guard,
+ * and eager `worktree: true` checkout bound) without materializing expanded task objects or creating worktrees.
+ */
+export function checkParallelTaskCountLimit(
+	params: SubagentParamsLike,
+	maxParallelTasks: number = Number.POSITIVE_INFINITY,
+): SubagentToolResult | undefined {
+	if (!params.tasks) return undefined;
+	const counted = countExpandedParallelTasks(params.tasks);
+	if (counted.error !== undefined) return buildRequestedModeError(params, counted.error);
+	const total = counted.total!;
+	if (Number.isFinite(maxParallelTasks) && total > maxParallelTasks) {
+		return {
+			content: [
+				{
+					type: "text",
+					text: `Too many parallel tasks (${total} after count expansion). Maximum is ${maxParallelTasks} (configure parallel.maxTasks in ~/.atomic/agent/extensions/subagent/config.json).`,
+				},
+			],
+			isError: true,
+			details: { mode: "parallel" as const, results: [] },
+		};
+	}
+	if (!Number.isFinite(maxParallelTasks) && total > MAX_EXPANDED_TASKS_PER_CALL) {
+		return {
+			content: [
+				{
+					type: "text",
+					text: `Too many parallel tasks in a single call (${total} after count expansion). Split swarms above ${MAX_EXPANDED_TASKS_PER_CALL} tasks across multiple parallel calls (or configure parallel.maxTasks in ~/.atomic/agent/extensions/subagent/config.json).`,
+				},
+			],
+			isError: true,
+			details: { mode: "parallel" as const, results: [] },
+		};
+	}
+	if (params.worktree === true && total > MAX_EAGER_WORKTREE_TASKS) {
+		return {
+			content: [
+				{
+					type: "text",
+					text: `Too many parallel tasks for worktree: true in a single call (${total} after count expansion). Maximum eager worktrees per call is ${MAX_EAGER_WORKTREE_TASKS}; split isolated worktree runs into smaller batches or omit worktree: true.`,
+				},
+			],
+			isError: true,
+			details: { mode: "parallel" as const, results: [] },
+		};
+	}
+	return undefined;
+}
+
+export function normalizeRepeatedParallelCounts(
+	params: SubagentParamsLike,
+	maxParallelTasks: number = Number.POSITIVE_INFINITY,
+): {
 	params?: SubagentParamsLike;
 	error?: SubagentToolResult;
 } {
 	if (!params.tasks) return { params };
-	const expandedTasks = expandTopLevelTaskCounts(params.tasks);
-	if (expandedTasks.error) return { error: buildRequestedModeError(params, expandedTasks.error) };
-	return { params: { ...params, tasks: expandedTasks.tasks } };
+	const limitError = checkParallelTaskCountLimit(params, maxParallelTasks);
+	if (limitError) return { error: limitError };
+	const expanded: TaskParam[] = [];
+	for (const task of params.tasks) {
+		const rawCount = (task as TaskParam & { count?: unknown }).count as number | undefined;
+		const { count: _count, ...concreteTask } = task;
+		for (let repeat = 0; repeat < (rawCount ?? 1); repeat++) expanded.push({ ...concreteTask });
+	}
+	return { params: { ...params, tasks: expanded } };
 }
 
 export function withForkContext(
