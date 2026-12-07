@@ -50,7 +50,7 @@ function refusal(path: string, conflict: OpenFileConflict, use: "read" | "write"
 			: `Atomic can't tell whether ${name} is open in this process while it has a SQLite database open`;
 	return new Error(
 		use === "read"
-			? `${why}, and reading it here could end the locks the process holds on it. Read it from another process instead, for example with \`sqlite3 -readonly\` on the database or \`cat\` through the bash tool, or read Atomic's own sessions through \`history://sessions\`.`
+			? `${why}, and reading it here could end the locks the process holds on it. Read it from another process instead, for example with \`sqlite3 -readonly\` on the database (\`atomic storage status\` shows where Atomic's session store is) or \`cat\` through the bash tool, or read Atomic's own sessions through \`history://sessions\`.`
 			: `${why}, and writing it here could end the locks the process holds on it or corrupt a database's shared memory.`,
 	);
 }

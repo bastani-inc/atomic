@@ -239,6 +239,10 @@ test.runIf(posixLocks)(
 				(error: Error) => error.message,
 			);
 		assert.match(refusal, /store\.sqlite-shm is open in this Atomic process while it has a SQLite database open/);
+		assert.match(
+			refusal,
+			/`sqlite3 -readonly` on the database \(`atomic storage status` shows where Atomic's session store is\)/,
+		);
 		assert.doesNotMatch(refusal, /sqlite3[^`]*'/);
 		assert.equal(refusal.includes(dir), false, "a refusal names no path of the store's");
 	},
