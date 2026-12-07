@@ -14,9 +14,14 @@ const SECOND_SIGTERM = {
 		"Stopped by a second SIGTERM, before it finished and before it released any checkpoint it held: the mount helper keeps that copy until it lets it go. If it got as far as updating the chain head, `atomic snapshots head` shows it.",
 	retryable: true,
 };
-const STARTUP_TIMEOUT_MS = 20_000;
+/** How long the whole run may take, from start to exit, before the child is killed and the test fails. */
+const RUN_DEADLINE_MS = 30_000;
 
-/** A program that runs `atomic snapshots` with this process's signals, on file storage whose write check never ends. */
+/**
+ * A program that runs `atomic snapshots` with this process's signals, on file storage whose write check never ends. It
+ * says on stderr when the check starts and when each SIGTERM arrives, so the test sends the second signal only after
+ * the first was delivered.
+ */
 function stalledStatusScript(dir: string): string {
 	const script = join(dir, "stalled-status.ts");
 	const source = (path: string) => JSON.stringify(pathToFileURL(join(REPO, path)).href);
@@ -24,6 +29,11 @@ function stalledStatusScript(dir: string): string {
 		script,
 		`import { registerSnapshotObjectStoreProvider } from ${source("packages/coding-agent/src/core/snapshot-storage/index.ts")};
 import { runSnapshotsCommand } from ${source("packages/coding-agent/src/cli/snapshots-command.ts")};
+let terms = 0;
+process.on("SIGTERM", () => {
+	terms += 1;
+	process.stderr.write(\`SIGTERM \${terms}\\n\`);
+});
 const stall = () => {
 	process.stderr.write("CHECKING\\n");
 	return new Promise<never>(() => {});
@@ -47,29 +57,44 @@ interface Finished {
 	readonly stderr: string;
 }
 
+/**
+ * Sends SIGTERM once the check has started and a second SIGTERM once the child says the first arrived, then waits for
+ * it to exit. A child that hasn't exited by the deadline is killed, and the test fails once it has been reaped.
+ */
 function stopTwiceOnceChecking(child: ChildProcess): Promise<Finished> {
 	return new Promise((resolveFinished, reject) => {
 		let stdout = "";
 		let stderr = "";
-		let signalled = false;
-		const timer = setTimeout(() => {
+		let sent = 0;
+		let timedOut = false;
+		const deadline = setTimeout(() => {
+			timedOut = true;
 			child.kill("SIGKILL");
-			reject(new Error(`the check never started: ${stderr}`));
-		}, STARTUP_TIMEOUT_MS);
+		}, RUN_DEADLINE_MS);
 		child.stdout!.on("data", (chunk) => {
 			stdout += String(chunk);
 		});
 		child.stderr!.on("data", (chunk) => {
 			stderr += String(chunk);
-			if (!signalled && stderr.includes("CHECKING\n")) {
-				signalled = true;
-				clearTimeout(timer);
+			if (sent === 0 && stderr.includes("CHECKING\n")) {
+				sent = 1;
 				child.kill("SIGTERM");
-				setTimeout(() => child.kill("SIGTERM"), 100);
+			} else if (sent === 1 && stderr.includes("SIGTERM 1\n")) {
+				sent = 2;
+				child.kill("SIGTERM");
 			}
 		});
-		child.on("error", reject);
-		child.on("close", (code) => resolveFinished({ code, stdout, stderr }));
+		child.on("error", (error) => {
+			clearTimeout(deadline);
+			child.kill("SIGKILL");
+			reject(error);
+		});
+		child.on("close", (code) => {
+			clearTimeout(deadline);
+			if (timedOut)
+				reject(new Error(`the run didn't exit within ${RUN_DEADLINE_MS} ms after ${sent} SIGTERM(s): ${stderr}`));
+			else resolveFinished({ code, stdout, stderr });
+		});
 	});
 }
 
@@ -103,17 +128,25 @@ describe.skipIf(process.platform === "win32")(
 			return stopTwiceOnceChecking(child);
 		};
 
-		it("exits 143 at once, with the one report a run prints, saying the checkpoint wasn't released", async () => {
-			const finished = await run([]);
-			assert.equal(finished.code, 143, finished.stderr);
-			assert.equal(finished.stdout, "");
-			assert.equal(finished.stderr.trimEnd().split("\n").at(-1), `Error (aborted): ${SECOND_SIGTERM.message}`);
-		});
+		it(
+			"exits 143 at once, with the one report a run prints, saying the checkpoint wasn't released",
+			async () => {
+				const finished = await run([]);
+				assert.equal(finished.code, 143, finished.stderr);
+				assert.equal(finished.stdout, "");
+				assert.equal(finished.stderr.trimEnd().split("\n").at(-1), `Error (aborted): ${SECOND_SIGTERM.message}`);
+			},
+			RUN_DEADLINE_MS + 10_000,
+		);
 
-		it("prints that report as JSON with --json", async () => {
-			const finished = await run(["--json"]);
-			assert.equal(finished.code, 143, finished.stderr);
-			assert.deepEqual(JSON.parse(finished.stdout), { error: SECOND_SIGTERM });
-		});
+		it(
+			"prints that report as JSON with --json",
+			async () => {
+				const finished = await run(["--json"]);
+				assert.equal(finished.code, 143, finished.stderr);
+				assert.deepEqual(JSON.parse(finished.stdout), { error: SECOND_SIGTERM });
+			},
+			RUN_DEADLINE_MS + 10_000,
+		);
 	},
 );

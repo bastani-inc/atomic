@@ -912,5 +912,17 @@ describe("atomic snapshots fork, restore, detach and collect: what they pass and
 			assert.equal(callsTo("collect").length, 0);
 			assert.match(result.err[0] ?? "", /^Error \(no-storage\): /u);
 		});
+
+		it("reports an unusable engine or base storage setting before the missing storage", async () => {
+			for (const [env, code] of [
+				[{ ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_ENGINE: "invalid-engine" }, "invalid-setting"],
+				[{ ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_BASE_STORAGE: "ftp://example.com/bases" }, "bad-storage-url"],
+			] as const) {
+				const result = await run(["collect", "--json"], env);
+				assert.equal(result.code, 1);
+				assert.equal((JSON.parse(result.out.join("\n")) as { error: { code: string } }).error.code, code);
+			}
+			assert.equal(callsTo("collect").length, 0);
+		});
 	});
 });
