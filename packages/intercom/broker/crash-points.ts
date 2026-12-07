@@ -96,23 +96,3 @@ export function heldInputMaxBytes(fallback: number): number {
 	const value = Number(process.env[BROKER_HELD_INPUT_MAX_BYTES_ENV]);
 	return Number.isFinite(value) && value > 0 && value < fallback ? value : fallback;
 }
-
-/**
- * A test can make each sync of the delivery records' log take this many milliseconds, as a disk busy with other work
- * makes it. With the variable unset, as outside tests, it takes what the disk takes.
- */
-export const BROKER_RECORD_SYNC_DELAY_ENV = "ATOMIC_INTERCOM_BROKER_RECORD_SYNC_DELAY_MS";
-
-/** The sync delay a test asked for, in milliseconds; 0 outside tests. */
-export function recordSyncDelayMs(): number {
-	const value = Number(process.env[BROKER_RECORD_SYNC_DELAY_ENV]);
-	return Number.isFinite(value) && value > 0 ? value : 0;
-}
-
-/** A test can make every sync of the delivery records' log fail, as a failing disk would (`1`). */
-export const BROKER_RECORD_SYNC_FAILS_ENV = "ATOMIC_INTERCOM_BROKER_RECORD_SYNC_FAILS";
-
-/** Whether a test asked for the syncs to fail. */
-export function recordSyncFails(): boolean {
-	return process.env[BROKER_RECORD_SYNC_FAILS_ENV] === "1";
-}
