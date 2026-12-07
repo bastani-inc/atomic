@@ -67,7 +67,8 @@ const CHECKPOINT_COMMITS = 250;
  */
 export interface RecordSyncer {
 	/**
-	 * Resolves once everything committed before this call is durable; rejects when the sync failed or cannot run. `wal`:
+	 * Resolves once everything committed before this call is durable; rejects when the sync failed or cannot run, and
+	 * after any sync failed, as nothing committed since that failure is known to be durable. `wal`:
 	 * the descriptor of the log, opened once by the cache that writes it (worker threads share the process's
 	 * descriptors), so the sync never takes a file that only has the log's name.
 	 */
@@ -110,9 +111,16 @@ export function startRecordSyncer(
 		ended ??= error;
 		settleThrough(Number.POSITIVE_INFINITY, ended);
 	};
-	worker.on("message", (answer: { through: number; ok: boolean; message?: string }) =>
-		settleThrough(answer.through, answer.ok ? undefined : new Error(answer.message ?? "the log could not be synced")),
-	);
+	worker.on("message", (answer: { through: number; ok: boolean; message?: string }) => {
+		if (answer.ok) {
+			settleThrough(answer.through);
+			return;
+		}
+		// A sync that failed may have lost what it was to make durable, and a later sync that succeeds does not show it was
+		// written (a failed write-back is not retried): every sync from here on is refused, as when the thread ended.
+		end(new Error(answer.message ?? "the log could not be synced"));
+		void worker.terminate();
+	});
 	worker.on("error", (error) => end(error));
 	worker.on("exit", (code) => end(new Error(`the thread syncing the log exited with code ${code}`)));
 	return {

@@ -854,7 +854,10 @@ export class DeliveredMessageCache {
 		};
 		syncer.sync(wal).then(
 			() => {
-				if (settled()) batch.resolve();
+				if (!settled()) return;
+				// A batch whose sync answers after another one failed is not durable either: the cache answers for nothing now.
+				if (this.storageInvalid) batch.reject(new Error("an earlier sync of the delivery records failed"));
+				else batch.resolve();
 			},
 			(error: unknown) => {
 				// Closing settled it already, from its own sync.
