@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
 import {
 	probeQuickImageCopy,
+	runCommandAsync,
 	withQuiescedImage,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
@@ -16,13 +18,24 @@ import {
 
 /**
  * Every `mount` and `umount` Atomic runs (directly or through `sudo`) is recorded and fails as on a file that holds no
- * XFS file system, instead of reaching the system; other commands run as they are.
+ * XFS file system, instead of reaching the system; other commands run as they are unless `missingStreamsError` is set
+ * to simulate a spawn failure such as `EMFILE` where Node returns before assigning `stdout` and `stderr`.
  */
-const mounts = vi.hoisted(() => ({ runs: [] as string[][] }));
+const mounts = vi.hoisted(() => ({
+	runs: [] as string[][],
+	missingStreamsError: undefined as NodeJS.ErrnoException | undefined,
+}));
 
 vi.mock("node:child_process", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:child_process")>();
 	const spawn = ((command: string, args: readonly string[], options: Parameters<typeof actual.spawn>[2]) => {
+		if (mounts.missingStreamsError !== undefined) {
+			const err = mounts.missingStreamsError;
+			mounts.missingStreamsError = undefined;
+			const child = new EventEmitter();
+			queueMicrotask(() => child.emit("error", err));
+			return child as unknown as ReturnType<typeof actual.spawn>;
+		}
 		if (![command, ...args].some((word) => /(?:^|\/)u?mount$/u.test(word))) {
 			return actual.spawn(command, args, options);
 		}
@@ -39,6 +52,7 @@ vi.mock("node:child_process", async (importOriginal) => {
 const tempDirs: string[] = [];
 afterEach(() => {
 	mounts.runs.length = 0;
+	mounts.missingStreamsError = undefined;
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
@@ -158,6 +172,22 @@ describe.skipIf(process.platform !== "linux")("a full copy of a busy worktree's 
 				error.retryable === false &&
 				error.message ===
 					`The worktree at "${w.context.mountPoint}" may still be paused: the mount controller's thaw failed (stuck).`,
+		);
+	});
+});
+
+describe("running a command when spawn fails before creating pipe streams", () => {
+	test("turns an EMFILE spawn error without stdout or stderr streams into a non-retryable io refusal instead of TypeError", async () => {
+		const emfile = Object.assign(new Error("spawn EMFILE"), { code: "EMFILE" });
+		mounts.missingStreamsError = emfile;
+
+		await assert.rejects(
+			runCommandAsync(process.execPath, ["--version"]),
+			(error) =>
+				error instanceof SnapshotError &&
+				error.code === "io" &&
+				error.retryable === false &&
+				error.cause === emfile,
 		);
 	});
 });
