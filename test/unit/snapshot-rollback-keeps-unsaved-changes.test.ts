@@ -110,8 +110,9 @@ describe("a rollback over unsaved changes of a worktree at the head", () => {
 		assert.equal(byGen.conflict, undefined);
 		assert.equal(
 			byGen.message,
-			`"${env.mountA}" already holds generation 2 of chain "${CHAIN}", and it has unsaved changes; nothing was restored. ` +
-				`Run \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(env.mountA)}\` to keep them on a new chain, ` +
+			`"${env.mountA}" already holds generation 2 of chain "${CHAIN}", and it has unsaved changes; nothing was restored, ` +
+				`and its files are as they were. Run \`atomic snapshots save --worktree ${quoteShellWord(env.mountA)} --chain ${CHAIN}\` to keep ` +
+				`them in this chain, \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(env.mountA)}\` to keep them on a new chain, ` +
 				`or \`atomic snapshots rollback --chain ${CHAIN} --generation 2 --worktree ${quoteShellWord(env.mountA)} --force\` ` +
 				"(force: true) to discard them and restore generation 2.",
 		);
@@ -123,8 +124,9 @@ describe("a rollback over unsaved changes of a worktree at the head", () => {
 		assert.equal(bySnap.conflict, undefined);
 		assert.equal(
 			bySnap.message,
-			`"${env.mountA}" already holds generation 2 of chain "${CHAIN}", and it has unsaved changes; nothing was restored. ` +
-				`Run \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(env.mountA)}\` to keep them on a new chain, ` +
+			`"${env.mountA}" already holds generation 2 of chain "${CHAIN}", and it has unsaved changes; nothing was restored, ` +
+				`and its files are as they were. Run \`atomic snapshots save --worktree ${quoteShellWord(env.mountA)} --chain ${CHAIN}\` to keep ` +
+				`them in this chain, \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(env.mountA)}\` to keep them on a new chain, ` +
 				`or \`atomic snapshots rollback --chain ${CHAIN} --snapshot ${env.generation2} --worktree ${quoteShellWord(env.mountA)} --force\` ` +
 				"(force: true) to discard them and restore generation 2.",
 		);
@@ -430,12 +432,21 @@ describe("a restore or fork over unsaved changes", () => {
 		assert.equal(error.conflict, undefined);
 		assert.equal(error.headGeneration, undefined);
 		assert.equal(error.expectedGeneration, undefined);
+		// The new chain is published before its files go in the folder, so the refusal names it.
+		const forked =
+			/^Forked chain keep-local generation 1 to the new chain forked-target \((snap-[0-9a-f]+)\), /u.exec(
+				error.message,
+			)?.[1];
+		assert.ok(forked !== undefined, error.message);
 		assert.equal(
 			error.message,
-			`Local worktree image "${foreign}" has unsaved changes or belongs to another state; keeping local files unchanged. ` +
+			`Forked chain ${CHAIN} generation 1 to the new chain forked-target (${forked}), but its files couldn't be put in ${mountB}: ` +
+				`Local worktree image "${foreign}" has unsaved changes or belongs to another state; keeping local files unchanged. ` +
 				`Run \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(mountB)}\` to save local edits on a new chain, ` +
 				`or \`atomic snapshots restore --chain forked-target --into ${quoteShellWord(mountB)} --force\` ` +
-				"(force: true) to discard local edits and restore.",
+				"(force: true) to discard local edits and restore. " +
+				`Fix that, then run \`atomic snapshots restore --snapshots --chain forked-target --into ${quoteShellWord(mountB)} ` +
+				`--image ${quoteShellWord(foreign)}\`.`,
 		);
 	});
 });

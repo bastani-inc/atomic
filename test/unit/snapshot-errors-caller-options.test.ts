@@ -195,12 +195,21 @@ describe("snapshot errors name the options of the surface that called", () => {
 		const snapshots = { ...env.snapshots, mountController: controller };
 		const busy = `"${mountB}" already has another disk image mounted ("${otherImage}"); restoring here would hide or detach it. Unmount it first`;
 		const asked = { cwd: mountB, fromChain: CHAIN, ...env.common, snapshots };
+		// The fork published its new chain before the restore refused, so the refusal names that chain and the command that
+		// restores it there, a whole command, which reads the same from any surface.
+		const forked = (message: string, why: string): string => {
+			const [, chain, snapshot] =
+				/^Forked chain \S+ generation 1 to the new chain (\S+) \((snap-[0-9a-f]+)\), /u.exec(message) ?? [];
+			return (
+				`Forked chain ${CHAIN} generation 1 to the new chain ${chain} (${snapshot}), but its files couldn't be put in ${mountB}: ` +
+				`${why} Fix that, then run \`atomic snapshots restore --snapshots --chain ${chain} --into ${quoteShellWord(mountB)}\`.`
+			);
+		};
 		// The RPC fork takes its settings from RPC's own layer, and its restore must still speak RPC: no `into` to offer.
-		assert.equal(await refusal(() => forkSnapshotInternal({ ...asked, surface: "rpc", rpc: {} })), `${busy}.`);
-		assert.equal(
-			await refusal(() => forkSnapshotInternal(asked)),
-			`${busy}, or restore into another directory with \`into\`.`,
-		);
+		const rpc = await refusal(() => forkSnapshotInternal({ ...asked, surface: "rpc", rpc: {} }));
+		assert.equal(rpc, forked(rpc, `${busy}.`));
+		const sdk = await refusal(() => forkSnapshotInternal(asked));
+		assert.equal(sdk, forked(sdk, `${busy}, or restore into another directory with \`into\`.`));
 	});
 
 	test("an interrupted restore that left two images offers force only where the caller can force", async () => {

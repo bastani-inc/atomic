@@ -66,6 +66,29 @@ describe("fork --new-chain on a busy worktree", () => {
 			`Error (busy): Cannot detach macOS worktree image at "${worktree}" because it is busy (tried 3 times over 2 seconds). Close shells or editors inside the worktree or run \`${fromFolder(root, `atomic snapshots fork --new-chain --worktree ${worktree}`)}\` and retry. (Resource busy)`,
 		]);
 
+		// The fork to run from outside gives a typed storage URL only in its canonical form, and leaves out one without it.
+		const typedStorage = await fork(
+			[
+				"fork",
+				"--new-chain",
+				"--worktree",
+				worktree,
+				"--storage",
+				"s3://team-bucket/snaps",
+				"--from-storage",
+				"https://user:topsecret@example.com/store?sig=LEAKME",
+			],
+			root,
+			mac,
+		);
+		assert.ok(
+			typedStorage.err[0]!.includes(
+				`\`${fromFolder(root, `atomic snapshots fork --new-chain --storage s3://team-bucket/snaps --worktree ${worktree}`)}\``,
+			),
+			typedStorage.err[0],
+		);
+		assert.doesNotMatch(typedStorage.err[0]!, /topsecret|LEAKME|--from-storage/u);
+
 		const linux =
 			"Programs are using the worktree: sleep (pid 7). Stop them (or leave the folder and close them), then save again. To detach anyway, run `atomic snapshots save --force`: they lose their open files.";
 		const linuxRun = await fork(["fork", "--new-chain", "--worktree", worktree], root, linux);

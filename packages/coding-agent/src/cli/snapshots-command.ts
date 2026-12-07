@@ -620,14 +620,24 @@ function errorLine(code: string, message: string): string {
  * Any other message is shown as it is.
  */
 function humanMessage(error: unknown, message: string): string {
+	const passed = passedThrough(error, message);
+	if (passed === undefined) return message;
+	return passed.hint === "" ? `${passed.summary}.` : `${passed.summary}. ${passed.hint}`;
+}
+
+/** The storage or settings error behind `error` whose message is `message`: one that reached the command unchanged. */
+function passedThrough(
+	error: unknown,
+	message: string,
+): { readonly summary: string; readonly hint: string } | undefined {
 	let current: unknown = error;
 	for (let depth = 0; current instanceof Error && depth < 8; depth++) {
 		if ((isSnapshotStoreError(current) || isSnapshotConfigError(current)) && current.message === message) {
-			return current.hint === "" ? `${current.summary}.` : `${current.summary}. ${current.hint}`;
+			return current;
 		}
 		current = current.cause;
 	}
-	return message;
+	return undefined;
 }
 
 function errorPayload(error: unknown): Record<string, unknown> & { readonly code: string; readonly message: string } {
@@ -641,6 +651,39 @@ function errorPayload(error: unknown): Record<string, unknown> & { readonly code
 		// Whether running the command again may succeed, as a save's report says: true for a worktree another command holds.
 		...(isSnapshotError(error) ? { retryable: error.retryable } : {}),
 	};
+}
+
+/** What a command had done when the storage throttled it until Atomic gave up. */
+const THROTTLED_OUTCOME: Readonly<Partial<Record<string, string>>> = {
+	save: "Nothing was saved.",
+	restore: "Nothing was restored.",
+	rollback: "Nothing was restored.",
+	fork: "No new chain was made.",
+	cleanup: "Cleanup stopped before it finished.",
+};
+
+/**
+ * `failure`, when the storage throttled the command `subcommand` until Atomic gave up, with what the command had done
+ * and to run it again after a short wait. It keeps the code `throttled` and `retryable`, so a script runs it again too.
+ * Only the storage's own error, as it reached the command, gets them: a command that wrote its own words for the
+ * failure, such as a save that can't tell whether the storage took its head update, already says what happened.
+ */
+function withThrottledAdvice<T>(failure: T, subcommand: string | undefined): T | SnapshotError {
+	if (
+		!(isSnapshotError(failure) || isSnapshotStoreError(failure)) ||
+		failure.code !== "throttled" ||
+		!failure.retryable
+	) {
+		return failure;
+	}
+	if (passedThrough(failure, failure.message) === undefined) return failure;
+	const outcome = THROTTLED_OUTCOME[subcommand ?? ""];
+	return new SnapshotError({
+		code: "throttled",
+		message: `${humanMessage(failure, failure.message)} ${outcome !== undefined ? `${outcome} ` : ""}Wait a minute, then run the command again.`,
+		retryable: true,
+		cause: failure,
+	});
 }
 
 function isUnusableStorageCode(code: string | undefined): code is SnapshotErrorCode {
@@ -1055,7 +1098,12 @@ export function endQuietlyWhenReaderCloses(stream: NodeJS.WritableStream & { des
  * `atomic snapshots restore --force`. On the command line, name only the flag, and only for a command that takes it,
  * and suggest the command that was run, with `--force`.
  */
-function commandLineText(message: string, typedArgs: readonly string[]): string {
+function commandLineText(
+	message: string,
+	typedArgs: readonly string[],
+	ranIn: string,
+	env: NodeJS.ProcessEnv | undefined,
+): string {
 	// A host command is spelled `host VERB`.
 	const subcommand = (typedArgs[0] === "host" ? typedArgs[1] : typedArgs[0]) ?? "";
 	let text =
@@ -1090,7 +1138,10 @@ function commandLineText(message: string, typedArgs: readonly string[]): string 
 		const forced = typedArgs.includes("--force") ? typedArgs : [...typedArgs, "--force"];
 		const rerun = [
 			`${APP_NAME} snapshots`,
-			...forced.filter((arg) => arg !== "--json").map((arg) => quoteShellWord(arg)),
+			...suggestedArgs(
+				forced.filter((arg) => arg !== "--json"),
+				env,
+			).map((arg) => quoteShellWord(arg)),
 		];
 		// A callback keeps `$` sequences in the suggested command literal.
 		const suggested = `\`${rerun.join(" ")}\``;
@@ -1103,7 +1154,240 @@ function commandLineText(message: string, typedArgs: readonly string[]): string 
 			() => suggested,
 		);
 	}
-	return text;
+	return withTypedStorageOptions(text, typedArgs, ranIn, env);
+}
+
+/**
+ * The options that pick the storage and mount helper a command works with, as a command without `host` takes them: the
+ * key file and mount helper folder options are a host's own.
+ */
+const STORAGE_OPTIONS = [
+	"--storage",
+	"--credential-file",
+	"--base-storage",
+	"--base-credential-file",
+	"--mount-helper",
+] as const;
+
+/** Of the storage options and `--snapshots`, the ones each command a message suggests takes. */
+const SUGGESTED_COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
+	save: [...STORAGE_OPTIONS, "--snapshots"],
+	restore: [...STORAGE_OPTIONS, "--snapshots"],
+	fork: STORAGE_OPTIONS,
+	list: ["--storage", "--credential-file"],
+};
+
+/** Whether the options typed on the command line are used: `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` doesn't leave them out. */
+function typedOptionsUsed(env: NodeJS.ProcessEnv | undefined): boolean {
+	try {
+		return parseAllowedSettingsSources(env ?? process.env)?.has("cli") ?? true;
+	} catch {
+		return false;
+	}
+}
+
+/** The longest suggested command `rewriteSuggestedCommands` reads; text past it is left as it is. */
+const MAX_SUGGESTED_COMMAND_LENGTH = 8192;
+
+/**
+ * `text` with each `atomic snapshots save`, `restore`, `fork` or `list` command it suggests (between backticks) replaced
+ * by what `rewrite` returns for it, given its verb and its words as the engine quotes them (`quoteShellWord`). It reads
+ * the text once, forward, a word at a time, so its time grows only with the text's length.
+ */
+function rewriteSuggestedCommands(
+	text: string,
+	rewrite: (command: string, verb: string, words: readonly string[]) => string,
+): string {
+	const prefix = "\x60atomic snapshots ";
+	let out = "";
+	let from = 0;
+	for (let at = text.indexOf(prefix); at !== -1; at = text.indexOf(prefix, at + 1)) {
+		if (at < from) continue;
+		const verb = ["save", "restore", "fork", "list"].find((name) => {
+			const after = text[at + prefix.length + name.length];
+			return text.startsWith(name, at + prefix.length) && (after === " " || after === "\x60");
+		});
+		if (verb === undefined) continue;
+		const limit = Math.min(text.length, at + MAX_SUGGESTED_COMMAND_LENGTH);
+		const words: string[] = [];
+		let i = at + prefix.length + verb.length;
+		while (i < limit && text[i] === " ") {
+			const end = engineWordEnd(text, i + 1, limit);
+			if (end === undefined) break;
+			words.push(text.slice(i + 1, end));
+			i = end;
+		}
+		if (i >= limit || text[i] !== "\x60") continue;
+		out += text.slice(from, at) + rewrite(text.slice(at, i + 1), verb, words);
+		from = i + 1;
+	}
+	return out + text.slice(from);
+}
+
+/**
+ * Where the word starting at `start` ends, as `quoteShellWord` writes one: single-quoted (a POSIX `'\''` or a
+ * PowerShell `''` inside), double-quoted (with backslash escapes), or bare. `undefined` when there is no word there, or
+ * it doesn't end before `limit`.
+ */
+function engineWordEnd(text: string, start: number, limit: number): number | undefined {
+	const first = text[start];
+	if (first === "'") {
+		for (let i = start + 1; i < limit; i++) {
+			if (text[i] !== "'") continue;
+			if (text.startsWith("\\''", i + 1)) i += 3;
+			else if (text[i + 1] === "'") i += 1;
+			else return i + 1;
+		}
+		return undefined;
+	}
+	if (first === '"') {
+		for (let i = start + 1; i < limit; i++) {
+			if (text[i] === "\\") i += 1;
+			else if (text[i] === '"') return i + 1;
+		}
+		return undefined;
+	}
+	let i = start;
+	while (i < limit && !/[\s\x60'"]/u.test(text[i]!)) i += 1;
+	return i > start ? i : undefined;
+}
+
+/**
+ * The storage URL `value` of `--storage` or `--base-storage` as a command a message suggests may name it: its canonical
+ * form, which never holds the credentials a typed URL can carry, or `undefined` when it has none.
+ */
+function suggestedStorageUrl(option: string, value: string): string | undefined {
+	try {
+		return parseSnapshotStorageUrl(
+			value,
+			"cli",
+			option === "--base-storage" ? "snapshots.baseStorage" : "snapshots.storage",
+		).canonicalUrl;
+	} catch {
+		return undefined;
+	}
+}
+
+/** The options that set a snapshot setting from the command line, each with whether it takes a value. */
+const CLI_SETTING_OPTIONS: ReadonlyMap<string, boolean> = new Map([
+	["--snapshots", false],
+	["--no-snapshots", false],
+	["--storage", true],
+	["--credential-file", true],
+	["--base-storage", true],
+	["--base-credential-file", true],
+	["--from-storage", true],
+	["--from-credential-file", true],
+	["--encryption-key-file", true],
+	["--base-encryption-key-file", true],
+	["--mount-helper", true],
+	["--mount-helper-image-dir", true],
+	["--mount-helper-slot-dir", true],
+]);
+
+/**
+ * `args`, typed on the command line, as a command a message suggests may give them: without the setting options when
+ * `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` leaves the command line out (`env`), since the command never used them, and with
+ * each storage URL in its canonical form, or left out when it has none. Every other word stays.
+ */
+function suggestedArgs(args: readonly string[], env: NodeJS.ProcessEnv | undefined): string[] {
+	const used = typedOptionsUsed(env);
+	const shown: string[] = [];
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i]!;
+		const takesValue = CLI_SETTING_OPTIONS.get(arg);
+		if (takesValue === undefined) {
+			shown.push(arg);
+			continue;
+		}
+		const value = takesValue ? args[i + 1] : undefined;
+		if (takesValue) i += 1;
+		if (!used) continue;
+		if (arg === "--storage" || arg === "--base-storage" || arg === "--from-storage") {
+			const url = value === undefined ? undefined : suggestedStorageUrl(arg, value);
+			if (url !== undefined) shown.push(arg, url);
+		} else shown.push(arg, ...(value !== undefined ? [value] : []));
+	}
+	return shown;
+}
+
+/**
+ * `text` with each `atomic snapshots save`, `restore`, `fork` or `list` command it suggests given the storage options
+ * the person typed (`typedArgs`) that the command takes, so it works with the same storage from any folder. A path is
+ * given in full, as the command that ran used it: with `--worktree`, relative to `ranIn`, the folder the command ran
+ * in; otherwise a credential file from the folder whose settings it read (the `--into` folder when there is one, else
+ * `ranIn`), and the mount helper from this process's folder. An option the suggested command already names keeps its
+ * value there. A key file option, which only a host command takes, is said after them: the setting that names the same
+ * file, or that only a host command reads a base encrypted with it.
+ */
+function withTypedStorageOptions(
+	text: string,
+	typedArgs: readonly string[],
+	ranIn: string,
+	env: NodeJS.ProcessEnv | undefined,
+): string {
+	// Options typed on the command line that `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` leaves out were never used: no suggested
+	// command repeats them.
+	if (!typedOptionsUsed(env)) return text;
+	const host = typedArgs[0] === "host";
+	const subcommand = (host ? HOST_VERBS.get(typedArgs[1] ?? "")?.[0] : typedArgs[0]) ?? "";
+	// The last of a repeated option is the one the command parsed.
+	const typedValue = (option: string): string | undefined => {
+		const at = typedArgs.lastIndexOf(option);
+		return at > 0 ? typedArgs[at + 1] : undefined;
+	};
+	const worktreeNamed = WORKTREE_SUBCOMMANDS.has(subcommand) && typedValue("--worktree") !== undefined;
+	const into = typedValue("--into");
+	const settingsFolder = into !== undefined ? resolve(into) : ranIn;
+	const asUsed = (option: string, value: string): string | undefined =>
+		option === "--storage" || option === "--base-storage"
+			? suggestedStorageUrl(option, value)
+			: worktreeNamed && PATH_VALUED_OPTIONS.has(option)
+				? resolve(ranIn, value)
+				: option === "--mount-helper"
+					? resolve(value)
+					: resolveSnapshotLocalPath(value, settingsFolder);
+	const typed: string[][] = [];
+	for (let i = 0; i < typedArgs.length; i++) {
+		const arg = typedArgs[i]!;
+		const value = typedArgs[i + 1];
+		if (arg === "--snapshots") typed.push([arg]);
+		else if ((STORAGE_OPTIONS as readonly string[]).includes(arg) && value !== undefined) {
+			const used = asUsed(arg, value);
+			if (used !== undefined) typed.push([arg, used]);
+			i += 1;
+		}
+	}
+	const keyFile = typedValue("--encryption-key-file");
+	const baseKeyFile = typedValue("--base-encryption-key-file");
+	if (typed.length === 0 && keyFile === undefined && baseKeyFile === undefined) return text;
+	let suggested = 0;
+	const withOptions = rewriteSuggestedCommands(text, (command, verb, words) => {
+		suggested += 1;
+		const takes = SUGGESTED_COMMAND_OPTIONS[verb]!;
+		// A quoted word is a value, never an option, whatever it holds.
+		const added = typed.filter(([option]) => takes.includes(option!) && !words.includes(option!)).flat();
+		if (added.length === 0) return command;
+		return `${command.slice(0, -1)} ${added.map((word) => quoteShellWord(word)).join(" ")}\``;
+	});
+	if (suggested === 0) return withOptions;
+	// The key options are a host's own, so a suggested command reads the key from the settings instead: never the key.
+	const subject = suggested === 1 ? "That command doesn't" : "Those commands don't";
+	const notes = [
+		...(keyFile !== undefined
+			? [
+					`${subject} take --encryption-key-file: first set snapshots.encryption to ` +
+						`${JSON.stringify({ mode: "aes-256-gcm", keyFile: resolve(ranIn, keyFile) })} in your settings.`,
+				]
+			: []),
+		...(baseKeyFile !== undefined
+			? [
+					`${subject} take --base-encryption-key-file: only \`atomic snapshots host\` commands read a base ` +
+						"encrypted with it.",
+				]
+			: []),
+	].filter((note) => !withOptions.includes(note));
+	return notes.length === 0 ? withOptions : `${withOptions} ${notes.join(" ")}`;
 }
 
 /** The file `--expect RAW` names, relative to `ranIn`, the folder the command ran in; `undefined` when there is none. */
@@ -1235,12 +1519,21 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 			else errOut(`Error: ${message}`);
 			return 2;
 		}
-		const failure = stoppedBy !== undefined ? stoppedError(stoppedBy) : error;
+		const failure =
+			stoppedBy !== undefined
+				? stoppedError(stoppedBy)
+				: withThrottledAdvice(error, hostVerb !== undefined ? HOST_VERBS.get(hostVerb)?.[0] : args[0]);
 		const payload = errorPayload(failure);
-		const message = commandLineText(payload.message, args);
+		const message = commandLineText(payload.message, args, context.cwd, context.env);
 		if (args.includes("--json-events")) out(JSON.stringify({ type: "result", error: { ...payload, message } }));
 		else if (args.includes("--json")) out(JSON.stringify({ error: { ...payload, message } }, null, 2));
-		else errOut(errorLine(payload.code, commandLineText(humanMessage(failure, payload.message), args)));
+		else
+			errOut(
+				errorLine(
+					payload.code,
+					commandLineText(humanMessage(failure, payload.message), args, context.cwd, context.env),
+				),
+			);
 		return stoppedBy !== undefined ? STOP_EXIT_CODE[stoppedBy] : 1;
 	} finally {
 		signals.off("SIGTERM", onStopSignal);
@@ -1264,7 +1557,7 @@ async function runSnapshotsSubcommand(
 	const out = context.stdout ?? ((line: string) => console.log(line));
 	const errOut = context.stderr ?? ((line: string) => console.error(line));
 	const subcommand = args[0];
-	const cliText = (message: string): string => commandLineText(message, typedArgs);
+	const cliText = (message: string): string => commandLineText(message, typedArgs, ranIn, context.env);
 	/** JSON output, with every `message` in command-line words. */
 	const cliJson = (value: unknown): string =>
 		JSON.stringify(
@@ -1273,7 +1566,8 @@ async function runSnapshotsSubcommand(
 			2,
 		);
 	/** Prints `failure` as this run's error and returns the exit code `1`. */
-	const printFailure = (failure: unknown, asJson: boolean): number => {
+	const printFailure = (error: unknown, asJson: boolean): number => {
+		const failure = withThrottledAdvice(error, subcommand);
 		const payload = errorPayload(failure);
 		if (asJson) out(cliJson({ error: payload }));
 		else errOut(errorLine(payload.code, cliText(humanMessage(failure, payload.message))));
@@ -1322,9 +1616,14 @@ async function runSnapshotsSubcommand(
 			forked.chain,
 			"--into",
 			worktree,
-			...(mountOptions.storage !== undefined ? ["--storage", mountOptions.storage] : []),
-			...(mountOptions.baseStorage !== undefined ? ["--base-storage", mountOptions.baseStorage] : []),
-			...paths,
+			...suggestedArgs(
+				[
+					...(mountOptions.storage !== undefined ? ["--storage", mountOptions.storage] : []),
+					...(mountOptions.baseStorage !== undefined ? ["--base-storage", mountOptions.baseStorage] : []),
+					...paths,
+				],
+				context.env,
+			),
 			...(mountOptions.verifyBase === true ? ["--verify-base"] : []),
 		];
 		const mount = commandInFolder(
@@ -1593,8 +1892,12 @@ async function runSnapshotsSubcommand(
 			if (shown.on && shown.quickCopyNote !== undefined) out(shown.quickCopyNote);
 			if (shown.mountHelper) out(`Mount helper: ${shown.mountHelper}`);
 			if (shown.behind) {
+				const folder = quoteShellWord(context.cwd);
+				const restore = `${APP_NAME} snapshots restore ${shown.chain !== undefined ? `--chain ${quoteShellWord(shown.chain)} ` : ""}--into ${folder}`;
 				out(
-					`Warning: this worktree is behind the store head (local generation ${shown.behind.localGeneration}, store head generation ${shown.behind.headGeneration} updated ${shown.behind.headUpdatedAt}). Run \`${APP_NAME} snapshots restore\` to pull the newer head, or \`${APP_NAME} snapshots fork --new-chain\` to keep local work separately.`,
+					cliText(
+						`Warning: this worktree is behind the store head (local generation ${shown.behind.localGeneration}, store head generation ${shown.behind.headGeneration} updated ${shown.behind.headUpdatedAt}). Run \`${restore}\` to pull the newer head, or \`${APP_NAME} snapshots fork --new-chain --worktree ${folder}\` to keep local work separately.`,
+					),
 				);
 			}
 			for (const removed of shown.removedSettings ?? []) {
@@ -2554,20 +2857,26 @@ async function runSnapshotsSubcommand(
 					...saved,
 					error: new SnapshotError({
 						code: "busy",
-						message: `${saved.error.message} Your shell is inside the worktree; to save it from outside instead, run \`${commandFromOutside(named("save"), args, "--worktree", shellInside, ranIn)}\`.`,
+						message: `${saved.error.message} Your shell is inside the worktree; to save it from outside instead, run \`${commandFromOutside(named("save"), suggestedArgs(args, context.env), "--worktree", shellInside, ranIn)}\`.`,
 						retryable: saved.error.retryable,
 						cause: saved.error,
 					}),
 				};
 			}
 		}
+		if (!saved.saved) saved = { ...saved, error: withThrottledAdvice(saved.error, subcommand) };
 		// A stopped save never reports success: a head update that already committed stays, and `head` shows it.
 		const report: SnapshotSaveReport =
 			context.signal.aborted && !(saved.saved === false && saved.error.code === "aborted")
 				? { saved: false, omitted: [], error: toSnapshotError(context.signal.reason), ms: saved.ms }
 				: saved;
 		if (jsonEvents) {
-			out(JSON.stringify({ type: "result", ...(JSON.parse(JSON.stringify(report)) as object) }));
+			out(
+				JSON.stringify(
+					{ type: "result", ...(JSON.parse(JSON.stringify(report)) as object) },
+					(key, field: unknown) => (key === "message" && typeof field === "string" ? cliText(field) : field),
+				),
+			);
 			return report.saved ? 0 : 1;
 		}
 		if (asJson) {
@@ -2927,7 +3236,7 @@ async function runSnapshotsSubcommand(
 			return reportFailure(
 				shellInsideWorktreeError(
 					named("rollback"),
-					intoDir === undefined ? args : withoutFlag(args, "--into"),
+					suggestedArgs(intoDir === undefined ? args : withoutFlag(args, "--into"), context.env),
 					intoDir === undefined ? "--worktree" : "--into",
 					rollbackTarget,
 					ranIn,
@@ -3125,7 +3434,10 @@ async function runSnapshotsSubcommand(
 			);
 		} catch (error) {
 			if (newChainFlag && isSnapshotError(error) && error.code === "busy") {
-				return reportFailure(forkBusyError(error, args, intoDir ?? context.cwd, ranIn), asJson);
+				return reportFailure(
+					forkBusyError(error, suggestedArgs(args, context.env), intoDir ?? context.cwd, ranIn),
+					asJson,
+				);
 			}
 			return reportFailure(error, asJson);
 		}
@@ -3308,7 +3620,13 @@ async function runSnapshotsSubcommand(
 		const restoreTarget = resolve(intoDir ?? context.cwd);
 		if (mountCoversShell(restoreTarget) !== undefined && (await isMountPoint(restoreTarget))) {
 			return reportFailure(
-				shellInsideWorktreeError(named("restore"), withoutFlag(args, "--into"), "--into", restoreTarget, ranIn),
+				shellInsideWorktreeError(
+					named("restore"),
+					suggestedArgs(withoutFlag(args, "--into"), context.env),
+					"--into",
+					restoreTarget,
+					ranIn,
+				),
 				asJson,
 			);
 		}
@@ -3384,8 +3702,13 @@ async function runSnapshotsSubcommand(
 			// The storage options the restore was given, so the command reads the same storage.
 			const list = [
 				`${APP_NAME} snapshots list --chain ${quoteShellWord(chain)}`,
-				...(storageOverride !== undefined ? [`--storage ${quoteShellWord(storageOverride)}`] : []),
-				...(credFileOverride !== undefined ? [`--credential-file ${quoteShellWord(credFileOverride)}`] : []),
+				...suggestedArgs(
+					[
+						...(storageOverride !== undefined ? ["--storage", storageOverride] : []),
+						...(credFileOverride !== undefined ? ["--credential-file", credFileOverride] : []),
+					],
+					context.env,
+				).map((word) => quoteShellWord(word)),
 			].join(" ");
 			return reportFailure(
 				new SnapshotError({
@@ -3573,8 +3896,13 @@ async function runSnapshotsSubcommand(
 		// Suggested commands keep the storage, credential file and worktree this run used.
 		const targetArgs = [
 			...(worktreeDir !== undefined ? ["--worktree", quoteShellWord(worktreeDir)] : []),
-			...(storageOverride !== undefined ? ["--storage", quoteShellWord(storageOverride)] : []),
-			...(credFileOverride !== undefined ? ["--credential-file", quoteShellWord(credFileOverride)] : []),
+			...suggestedArgs(
+				[
+					...(storageOverride !== undefined ? ["--storage", storageOverride] : []),
+					...(credFileOverride !== undefined ? ["--credential-file", credFileOverride] : []),
+				],
+				context.env,
+			).map((word) => quoteShellWord(word)),
 		].join(" ");
 		const withTarget = (command: string) => (targetArgs === "" ? command : `${command} ${targetArgs}`);
 		/** The report of a removal stopped before it deleted anything: the stop, saying that nothing was removed. */
@@ -3780,7 +4108,7 @@ async function runSnapshotsSubcommand(
 			) {
 				const command = [
 					`${APP_NAME} snapshots cleanup`,
-					...args.slice(1).map((arg) => quoteShellWord(arg)),
+					...suggestedArgs(args.slice(1), context.env).map((arg) => quoteShellWord(arg)),
 					"--no-active-writers",
 				].join(" ");
 				if (error.code === "conditional-delete-unsupported") {

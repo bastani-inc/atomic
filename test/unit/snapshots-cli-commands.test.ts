@@ -23,9 +23,13 @@ import {
 	dataObjectKey,
 	gcLockObjectKey,
 	openSnapshotObjectStore,
+	registerSnapshotObjectStoreProvider,
 	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
+	type SnapshotObjectStore,
+	SnapshotStoreError,
 	sha256Bytes,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
+import { LocalSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/local.js";
 import {
 	initSnapshotWorktree,
 	platformImageFormat,
@@ -228,6 +232,48 @@ function inProcessMountController(): SnapshotMountController {
 			return mounted.has(mountPoint);
 		},
 	};
+}
+
+/** The words of a read that file storage throttles after a head update, as `throttleReadsAfterHeadUpdate` makes it. */
+const READS_THROTTLED =
+	"The storage throttled the read. Atomic gave up after 3 tries, waiting between them; the last one was throttled too.";
+
+/**
+ * File storage that, from the next head update on, throttles every read until `on` is set to false, as a cloud store
+ * that starts throttling right after a fork publishes its chain does.
+ */
+function throttleReadsAfterHeadUpdate(): { on: boolean } {
+	const reads = { on: true, headUpdated: false };
+	const unregister = registerSnapshotObjectStoreProvider("file", (parsed) => {
+		const local = new LocalSnapshotObjectStore((parsed as { readonly rootDir: string }).rootDir, parsed.canonicalUrl);
+		return new Proxy(local, {
+			get(target, property) {
+				if (property === "compareAndSwapHead") {
+					return async (...args: Parameters<SnapshotObjectStore["compareAndSwapHead"]>) => {
+						const swapped = await target.compareAndSwapHead(...args);
+						reads.headUpdated = true;
+						return swapped;
+					};
+				}
+				if (reads.on && reads.headUpdated && ["getHead", "get", "head", "getToFile"].includes(String(property))) {
+					return async () => {
+						throw new SnapshotStoreError({
+							code: "throttled",
+							storageUrl: local.url,
+							operation: String(property),
+							summary: "The storage throttled the read",
+							hint: "Atomic gave up after 3 tries, waiting between them; the last one was throttled too.",
+							retryable: true,
+						});
+					};
+				}
+				const value = Reflect.get(target, property, target) as unknown;
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		}) as SnapshotObjectStore;
+	});
+	cleanups.push(async () => unregister());
+	return reads;
 }
 
 /** The stand-in mount helper for a workspace made for one: its images and slots are the workspace's helper folders. */
@@ -1007,7 +1053,7 @@ describe("atomic snapshots status", () => {
 		const behindText = await cli(ws, ["status"], { env });
 		assert.ok(
 			behindText.out.includes(
-				`Warning: this worktree is behind the store head (local generation 1, store head generation 2 updated ${behindInfo.headUpdatedAt}). Run \`${APP_NAME} snapshots restore\` to pull the newer head, or \`${APP_NAME} snapshots fork --new-chain\` to keep local work separately.`,
+				`Warning: this worktree is behind the store head (local generation 1, store head generation 2 updated ${behindInfo.headUpdatedAt}). Run \`${APP_NAME} snapshots restore --chain c1 --into ${quoteShellWord(ws.cwd)}\` to pull the newer head, or \`${APP_NAME} snapshots fork --new-chain --worktree ${quoteShellWord(ws.cwd)}\` to keep local work separately.`,
 			),
 			behindText.out.join("\n"),
 		);
@@ -1290,6 +1336,86 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 		const rolled = await cli(ws, ["rollback", "--generation", "1", "--worktree", ws.cwd, "--force"], { env });
 		assert.equal(rolled.code, 0, rolled.err.join("\n"));
 		assert.deepEqual(await generations(), [1, 2, 3]);
+	});
+
+	test("a save another worktree moved the head past names the folder in the fork it suggests, which runs from the folder above", async () => {
+		const ws = newWorkspace("atomic-cli-head-moved-", { forMountHelper: true });
+		const helper = await startMountHelper(ws);
+		const env = {
+			...ws.env,
+			ATOMIC_SNAPSHOTS: "1",
+			ATOMIC_SNAPSHOTS_STORAGE: ws.storageUrl,
+			ATOMIC_SNAPSHOTS_MOUNT_HELPER: helper.path,
+		};
+		const a = await initWorktree(ws, ws.cwd, "c1", helper);
+		writeImageBlock(a.imagePath, 4096 * 2, 0x81);
+		assert.equal((await cli(ws, ["save"], { env })).code, 0);
+		const cwdB = ws.worktree("wt-b");
+		const restored = await cli(ws, ["restore", "--json", "--chain", "c1"], { cwd: cwdB, env });
+		writeImageBlock(json<{ imagePath: string }>(restored).imagePath, 4096 * 5, 0x82);
+		assert.equal((await cli(ws, ["save"], { cwd: cwdB, env })).code, 0);
+		writeImageBlock(a.imagePath, 4096 * 6, 0x83);
+
+		// Run from the folder above the worktree, as a person who names it with --worktree does.
+		const above = ws.slotDir;
+		const refused = await cli(ws, ["save", "--worktree", ws.cwd], { cwd: above, env });
+		assert.equal(refused.code, 1);
+		assert.deepEqual(refused.out, []);
+		const folder = quoteShellWord(ws.cwd);
+		assert.ok(
+			refused.err[0]!.endsWith(
+				`Run \`atomic snapshots fork --new-chain --worktree ${folder}\` to save this worktree as generation 1 of a new chain, ` +
+					`or move your local changes aside and run \`atomic snapshots restore --chain c1 --into ${folder}\` to switch to generation 2.`,
+			),
+			refused.err.join("\n"),
+		);
+
+		const forked = await cli(ws, ["fork", "--new-chain", "--worktree", ws.cwd], { cwd: above, env });
+		assert.equal(forked.code, 0, forked.err.join("\n"));
+		const chain = /as generation 1 of the new chain (\S+) /u.exec(forked.out[0] ?? "")?.[1];
+		assert.ok(chain !== undefined && chain !== "c1", forked.out.join("\n"));
+		assert.deepEqual(
+			json<{ generations: { generation: number }[] }>(
+				await cli(ws, ["list", "--json", "--chain", chain], { env }),
+			).generations.map((g) => g.generation),
+			[1],
+		);
+	});
+
+	test("a fork whose new chain is published but whose files can't then be read names the chain, and the restore it suggests runs", async () => {
+		const ws = newWorkspace("atomic-cli-fork-published-", { forMountHelper: true });
+		const helper = await startMountHelper(ws);
+		const env = { ...ws.env, ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_MOUNT_HELPER: helper.path };
+		const storage = ["--storage", ws.storageUrl];
+		const a = await initWorktree(ws, ws.cwd, "c1", helper);
+		writeImageBlock(a.imagePath, 4096 * 2, 0x91);
+		assert.equal((await cli(ws, ["save", ...storage], { env })).code, 0);
+		const reads = throttleReadsAfterHeadUpdate();
+
+		const into = ws.worktree("wt-b");
+		const refused = await cli(ws, ["fork", "--from-chain", "c1", "--chain", "c2", "--into", into, ...storage], {
+			env,
+		});
+		assert.equal(refused.code, 1);
+		assert.deepEqual(refused.out, []);
+		const restore = `atomic snapshots restore --snapshots --chain c2 --into ${quoteShellWord(into)} --storage ${quoteShellWord(ws.storageUrl)}`;
+		assert.match(
+			refused.err[0]!,
+			exactly(
+				`${escapeRegExp("Error (throttled): Forked chain c1 generation 1 to the new chain c2 (")}snap-[0-9a-f]+` +
+					`${escapeRegExp(`), but its files couldn't be put in ${into}: ${READS_THROTTLED} Fix that, then run \`${restore}\`.`)}`,
+			),
+		);
+
+		reads.on = false;
+		const restored = await cli(ws, ["restore", "--snapshots", "--chain", "c2", "--into", into, ...storage], { env });
+		assert.equal(restored.code, 0, restored.err.join("\n"));
+		assert.deepEqual(
+			json<{ generations: { generation: number }[] }>(
+				await cli(ws, ["list", "--json", "--chain", "c2", ...storage], { env }),
+			).generations.map((g) => g.generation),
+			[1],
+		);
 	});
 
 	test("with snapshots off, save, state, restore and rollback fail with the reason and change nothing", async () => {

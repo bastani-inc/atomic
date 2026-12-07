@@ -32,6 +32,7 @@ import {
 	WORKTREE_NOT_SET_UP,
 	writeChainMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { quoteShellWord } from "../../packages/coding-agent/src/utils/shell-word.ts";
 import {
 	BLOCK,
 	createMockMount,
@@ -299,8 +300,9 @@ describe("a worktree behind a head that moved on this machine", () => {
 		const headUpdatedAt = (await listSnapshots({ cwd: r1, chain: CHAIN, ...env.common })).head?.updatedAt;
 		const tail = (head: number) =>
 			`Your local changes are untouched in this worktree and were not saved to "${CHAIN}". Run ` +
-			"`atomic snapshots fork --new-chain` to save this worktree as generation 1 of a new chain, or move your local " +
-			`changes aside and run \`atomic snapshots restore\` to switch to generation ${head}.`;
+			`\`atomic snapshots fork --new-chain --worktree ${quoteShellWord(env.mountA)}\` to save this worktree as generation 1 ` +
+			"of a new chain, or move your local changes aside and run " +
+			`\`atomic snapshots restore --chain ${CHAIN} --into ${quoteShellWord(env.mountA)}\` to switch to generation ${head}.`;
 
 		writeImageBlock(env.imageA, BLOCK * 6, 0xcc);
 		const behind = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });

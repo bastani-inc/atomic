@@ -4,11 +4,15 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
+import { parseSnapshotStorageUrl } from "../../packages/coding-agent/src/core/snapshot-storage/url.ts";
 
 type Call = Record<string, unknown>;
 
 // collect checks its storage flag as a URL, so it must name an absolute folder on this platform (with a drive on Windows).
 const STORE = pathToFileURL(resolve("/srv/store")).href;
+/** A local storage URL as the settings resolver writes it, on this platform: what a suggested command names. */
+const SRV_STORE = parseSnapshotStorageUrl(pathToFileURL(resolve("/srv/store")).href).canonicalUrl;
+const SRV_BASES = parseSnapshotStorageUrl(pathToFileURL(resolve("/srv/bases")).href).canonicalUrl;
 
 const stubs = vi.hoisted(() => ({
 	calls: [] as [string, Record<string, unknown>][],
@@ -299,9 +303,9 @@ describe("atomic snapshots fork, restore, detach and cleanup: what they pass and
 				"--into",
 				into,
 				"--storage",
-				"file:///srv/store",
+				SRV_STORE,
 				"--base-storage",
-				"file:///srv/bases",
+				SRV_BASES,
 				"--image",
 				"/img/wt.img",
 				"--verify-base",
@@ -315,9 +319,9 @@ describe("atomic snapshots fork, restore, detach and cleanup: what they pass and
 					"--into",
 					into,
 					"--storage",
-					"file:///srv/store",
+					SRV_STORE,
 					"--base-storage",
-					"file:///srv/bases",
+					SRV_BASES,
 					"--image",
 					resolve("/img/wt.img"),
 					"--verify-base",
@@ -367,12 +371,12 @@ describe("atomic snapshots fork, restore, detach and cleanup: what they pass and
 						"--into",
 						into,
 						"--storage",
-						"file:///srv/store",
+						SRV_STORE,
 						"--base-storage",
-						"file:///srv/bases",
+						SRV_BASES,
 					])
 				).err,
-				said(mountWith("--storage", "file:///srv/store", "--base-storage", "file:///srv/bases")),
+				said(mountWith("--storage", SRV_STORE, "--base-storage", SRV_BASES)),
 			);
 		});
 	});
@@ -630,22 +634,14 @@ describe("atomic snapshots fork, restore, detach and cleanup: what they pass and
 			stubs.results.restore = [{ status: "none" }];
 			assert.deepEqual(await run(["restore"]), { code: 0, out: ["no snapshots found"], err: [] });
 
-			stubs.results.restore = [{ status: "none", storage: "file:///srv/store" }];
+			stubs.results.restore = [{ status: "none", storage: SRV_STORE }];
 			assert.deepEqual(
-				await run([
-					"restore",
-					"--chain",
-					"c1",
-					"--storage",
-					"file:///srv/store",
-					"--credential-file",
-					"/creds/x.json",
-				]),
+				await run(["restore", "--chain", "c1", "--storage", SRV_STORE, "--credential-file", "/creds/x.json"]),
 				{
 					code: 1,
 					out: [],
 					err: [
-						"Error (no-chain): Chain c1 has no snapshots in file:///srv/store, so nothing was restored. Check the chain ID (`atomic snapshots list --chain c1 --storage file:///srv/store --credential-file /creds/x.json`) and snapshots.storage.",
+						`Error (no-chain): Chain c1 has no snapshots in ${SRV_STORE}, so nothing was restored. Check the chain ID (\`atomic snapshots list --chain c1 --storage ${quoteShellWord(SRV_STORE)} --credential-file /creds/x.json\`) and snapshots.storage.`,
 					],
 				},
 			);
@@ -908,6 +904,19 @@ describe("atomic snapshots fork, restore, detach and cleanup: what they pass and
 			const refusedWithShortGrace = await run(["cleanup", ...storage, "--grace", "60"]);
 			assert.equal(refusedWithShortGrace.code, 1);
 			assert.ok(!refusedWithShortGrace.err[0]?.includes("is shorter than"), refusedWithShortGrace.err[0]);
+
+			// With the command line left out of the settings sources, cleanup used the storage from the environment, so the
+			// command it suggests gives neither typed storage option.
+			stubs.results.collect = [storeError("invalid-setting", "collectGarbage")];
+			const envOnly = await run(
+				["cleanup", "--storage", "file:///srv/ignored", "--credential-file", "c.json", "--grace", "60"],
+				{ ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env", ATOMIC_SNAPSHOTS_STORAGE: STORE },
+			);
+			assert.equal(envOnly.code, 1);
+			assert.ok(
+				envOnly.err[0]?.endsWith("run `atomic snapshots cleanup --grace 60 --no-active-writers`."),
+				envOnly.err[0],
+			);
 		});
 
 		it("needs storage even while snapshots are turned on without one", async () => {

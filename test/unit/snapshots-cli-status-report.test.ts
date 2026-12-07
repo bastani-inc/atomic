@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
+import { quoteShellWord } from "../../packages/coding-agent/src/utils/shell-word.ts";
 
 // A storage flag is checked as a URL, so it must name an absolute folder on this platform (with a drive on Windows).
 const STORE = pathToFileURL(resolve("/srv/store")).href;
@@ -185,7 +186,7 @@ describe("atomic snapshots status prints each part of the report", () => {
 				"Turn-end snapshots: on (after each turn that writes files, and after a reply that runs no tool unless an earlier turn of that reply saved)",
 				"Quick copies: off on this file system.",
 				"Mount helper: /usr/local/bin/mount-helper",
-				"Warning: this worktree is behind the store head (local generation 2, store head generation 4 updated 2026-12-06T10:00:00.000Z). Run `atomic snapshots restore` to pull the newer head, or `atomic snapshots fork --new-chain` to keep local work separately.",
+				`Warning: this worktree is behind the store head (local generation 2, store head generation 4 updated 2026-12-06T10:00:00.000Z). Run \`atomic snapshots restore --chain chain-1 --into ${quoteShellWord(cwd)}\` to pull the newer head, or \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(cwd)}\` to keep local work separately.`,
 				"Removed setting (snapshots.legacy, global): Removed in 0.11.",
 				"Last snapshot: snap-2 (generation 2, engine clone-base, base base-1, saved 2026-12-06T09:00:00.000Z)",
 				"Chain: chain-1 (CLI flag)",

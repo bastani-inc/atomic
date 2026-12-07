@@ -185,7 +185,7 @@ export class AmbientTokenSource<T> {
 				code: "throttled",
 				storageUrl,
 				summary: `The ${cloud} token request for ${storageUrl} was throttled`,
-				hint: "Atomic retries throttled requests automatically with jittered backoff.",
+				hint: "The identity service is limiting how many requests it takes.",
 				retryable: true,
 				cause: error,
 			});
@@ -195,7 +195,7 @@ export class AmbientTokenSource<T> {
 				code: "unreachable",
 				storageUrl,
 				summary: `The ${cloud} token request for ${storageUrl} failed with a temporary error`,
-				hint: `Atomic retries automatically. If this keeps happening, check that this machine can reach its identity endpoint${this.options.reachHint ?? ""}.`,
+				hint: `If this keeps happening, check that this machine can reach its identity endpoint${this.options.reachHint ?? ""}.`,
 				retryable: true,
 				cause: error,
 			});
@@ -231,7 +231,7 @@ export class AmbientTokenSource<T> {
 			code: "unreachable",
 			storageUrl,
 			summary: `The ${cloud} token request for ${storageUrl} timed out after ${formatDurationText(timeoutMs)}`,
-			hint: `Atomic retries automatically. If this keeps happening, check that this machine can reach its identity endpoint${this.options.reachHint ?? ""}, or raise snapshots.tuning.requestTimeoutMs.`,
+			hint: `If this keeps happening, check that this machine can reach its identity endpoint${this.options.reachHint ?? ""}, or raise snapshots.tuning.requestTimeoutMs.`,
 			retryable: true,
 			cause: error,
 		});

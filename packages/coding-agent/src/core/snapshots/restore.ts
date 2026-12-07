@@ -46,7 +46,9 @@ import {
 	assertValidChainHead,
 	assertWorktreeImagePathOption,
 	callerSurface,
+	DEFINITE_REFUSAL_CODES,
 	extractChainHistory,
+	failureText,
 	formatHeadAdvancedMessage,
 	loadImageManifest,
 	manifestLayers,
@@ -60,6 +62,7 @@ import {
 	type SnapshotCliLayerOptions,
 	type SnapshotSessionChainOptions,
 	saveSnapshotInternal,
+	unconfirmedHeadUpdateError,
 	validateImageManifestV3,
 	validateImageManifestV4,
 } from "./capture.js";
@@ -1943,8 +1946,8 @@ async function restoreSnapshotAttempt(
 				throw new SnapshotError({
 					code: "chain-conflict",
 					message:
-						`"${mountPoint}" already holds generation ${headState.head.generation} of chain "${chain}", and it has unsaved changes; nothing was restored. ` +
-						`Run \`atomic snapshots fork --new-chain --worktree ${folder}\` to keep them on a new chain, or \`${forced}\` (force: true) to discard them and restore generation ${headState.head.generation}.`,
+						`"${mountPoint}" already holds generation ${headState.head.generation} of chain "${chain}", and it has unsaved changes; nothing was restored, and its files are as they were. ` +
+						`Run \`atomic snapshots save --worktree ${folder} --chain ${quoteShellWord(chain)}\` to keep them in this chain, \`atomic snapshots fork --new-chain --worktree ${folder}\` to keep them on a new chain, or \`${forced}\` (force: true) to discard them and restore generation ${headState.head.generation}.`,
 					retryable: false,
 				});
 			}
@@ -2739,6 +2742,7 @@ async function restoreSnapshotAttempt(
 					const halfGraceMs = Math.floor((DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) / 2);
 					let manifestTimeMs: number | undefined;
 
+					let headSwapSent = false;
 					const guardedStore: SnapshotObjectStore = {
 						storageType: storeRef.storageType,
 						url: storeRef.url,
@@ -2796,6 +2800,7 @@ async function restoreSnapshotAttempt(
 									options.signal,
 								);
 							}
+							headSwapSent = true;
 							return storeRef.compareAndSwapHead(c, headVal, opts);
 						},
 						close: () => storeRef.close(),
@@ -2843,7 +2848,9 @@ async function restoreSnapshotAttempt(
 								cause: casErr,
 							});
 						}
-						throw casErr;
+						throw headSwapSent && !DEFINITE_REFUSAL_CODES.has(mapped.code)
+							? unconfirmedHeadUpdateError(casErr, chain, newGen, mountPoint)
+							: casErr;
 					}
 				}
 			} catch (mountOrCasErr) {
@@ -3403,6 +3410,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 		const halfGraceMs = Math.floor((DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) / 2);
 		let manifestTimeMs: number | undefined;
 
+		let headSwapSent = false;
 		const guardedTargetStore: SnapshotObjectStore = {
 			storageType: targetStore.storageType,
 			url: targetStore.url,
@@ -3457,25 +3465,34 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 						options.signal,
 					);
 				}
+				headSwapSent = true;
 				return targetStore.compareAndSwapHead(c, headVal, opts);
 			},
 			close: () => targetStore.close(),
 		};
 
-		await publishSnapshot(guardedTargetStore, {
-			snapshotId: forkedSnapshotId,
-			blobs: blobsToPublish,
-			manifestBytes: forkedManifestBytes,
-			chain: {
-				chainId: targetChain,
-				writerId: defaultWriterId(),
-				baseFingerprint: sourceManifest.base.rawSha256,
-				expectedHeadGeneration: 0,
-				updatedAt: createdAt,
-			},
-			signal: options.signal,
-		});
+		try {
+			await publishSnapshot(guardedTargetStore, {
+				snapshotId: forkedSnapshotId,
+				blobs: blobsToPublish,
+				manifestBytes: forkedManifestBytes,
+				chain: {
+					chainId: targetChain,
+					writerId: defaultWriterId(),
+					baseFingerprint: sourceManifest.base.rawSha256,
+					expectedHeadGeneration: 0,
+					updatedAt: createdAt,
+				},
+				signal: options.signal,
+			});
+		} catch (publishErr) {
+			const code = toSnapshotError(publishErr).code;
+			if (!headSwapSent || code === "chain-conflict" || DEFINITE_REFUSAL_CODES.has(code)) throw publishErr;
+			throw unconfirmedHeadUpdateError(publishErr, targetChain, 1, cwd);
+		}
 
+		// The new chain is published now: a restore into the folder that then fails names it, so the caller learns the
+		// chain it made and can restore it there later, never takes it for a fork that made nothing.
 		let restored: SnapshotRestoreReport | undefined;
 		if (options.cwd !== undefined || options.into !== undefined) {
 			restored = await restoreSnapshotInternal({
@@ -3491,6 +3508,26 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 				env: options.env,
 				onProgress: options.onProgress,
 				signal: options.signal,
+			}).catch((error: unknown): never => {
+				if (options.signal?.aborted) throw error;
+				const failure = toSnapshotError(error);
+				const folder = resolve(options.into ?? options.cwd ?? cwd);
+				throw new SnapshotError({
+					code: failure.code,
+					...(failure.conflict !== undefined ? { conflict: failure.conflict } : {}),
+					...(failure.headGeneration !== undefined ? { headGeneration: failure.headGeneration } : {}),
+					...(failure.expectedGeneration !== undefined ? { expectedGeneration: failure.expectedGeneration } : {}),
+					...(failure.headUpdatedAt !== undefined ? { headUpdatedAt: failure.headUpdatedAt } : {}),
+					...(failure.helperCode !== undefined ? { helperCode: failure.helperCode } : {}),
+					message:
+						`Forked chain ${forkedFrom.chain} generation ${forkedFrom.generation} to the new chain ${targetChain} ` +
+						`(${forkedSnapshotId}), but its files couldn't be put in ${folder}: ${failureText(failure)} Fix that, then run ` +
+						`\`atomic snapshots restore --snapshots --chain ${quoteShellWord(targetChain)} --into ${quoteShellWord(folder)}` +
+						`${options.imagePath !== undefined ? ` --image ${quoteShellWord(resolve(options.imagePath))}` : ""}` +
+						`${options.verifyBase === true ? " --verify-base" : ""}\`.`,
+					retryable: failure.retryable,
+					cause: error,
+				});
 			});
 		}
 

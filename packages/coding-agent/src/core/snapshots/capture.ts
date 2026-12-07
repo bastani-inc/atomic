@@ -740,6 +740,8 @@ export interface ManifestLoadContext {
 	readonly generation?: number;
 	/** True when the chain head names this manifest: its history is the only list of the chain's earlier generations. */
 	readonly isHead?: boolean;
+	/** The worktree whose files are still there to save, when the load is for a save of it. */
+	readonly worktree?: string;
 }
 
 function corruptManifestError(
@@ -756,10 +758,12 @@ function corruptManifestError(
 				? `Snapshot "${snapshotId}" on chain "${chain}"`
 				: `Snapshot "${snapshotId}"`;
 	const chainFlag = chain !== undefined ? chain : "<chain>";
+	const worktree = context?.worktree !== undefined ? quoteShellWord(context.worktree) : "<worktree>";
 	const advice = context?.isHead
 		? `This is the chain's head, and its earlier generations are listed only in it, so none of them can be restored through this chain. ` +
-			`From a worktree that still has the files, save them as a new chain with \`atomic snapshots save --new-chain\` ` +
-			`(or \`atomic snapshots fork --new-chain\`), or start over with \`--chain <new id>\`.`
+			`${context.worktree !== undefined ? "Save this worktree's files" : "From a worktree that still has the files, save them"} ` +
+			`as a new chain with \`atomic snapshots save --new-chain --worktree ${worktree}\` ` +
+			`(or \`atomic snapshots fork --new-chain --worktree ${worktree}\`), or start over with \`--chain <new id>\`.`
 		: `Run \`atomic snapshots list --chain ${chainFlag}\` to see its other generations, then restore a good one with ` +
 			`\`atomic snapshots rollback --chain ${chainFlag} --generation N\`, or continue from it on a new chain with ` +
 			`\`atomic snapshots fork --from-chain ${chainFlag} --generation N\`.`;
@@ -1535,14 +1539,51 @@ export function formatHeadAdvancedMessage(options: {
 	readonly headUpdatedAt?: string;
 }): string {
 	const when = options.headUpdatedAt ? ` (updated ${options.headUpdatedAt})` : "";
+	const folder = quoteShellWord(options.worktree);
 	return (
 		`The head of chain "${options.chain}" is generation ${options.headGeneration}${when}, but the worktree at ` +
 		`${options.worktree} is at generation ${options.expectedGeneration}: another save, restore or rollback of the ` +
 		"chain, on this machine or another, moved the head since. " +
 		`Your local changes are untouched in this worktree and were not saved to "${options.chain}". ` +
-		`Run \`atomic snapshots fork --new-chain\` to save this worktree as generation 1 of a new chain, ` +
-		`or move your local changes aside and run \`atomic snapshots restore\` to switch to generation ${options.headGeneration}.`
+		`Run \`atomic snapshots fork --new-chain --worktree ${folder}\` to save this worktree as generation 1 of a new chain, ` +
+		`or move your local changes aside and run \`atomic snapshots restore --chain ${quoteShellWord(options.chain)} --into ${folder}\` ` +
+		`to switch to generation ${options.headGeneration}.`
 	);
+}
+
+/**
+ * The words of `failure` for a message that goes on after them: a storage error's summary and hint, without the code
+ * its own message carries, or else the failure's message.
+ */
+export function failureText(failure: SnapshotError): string {
+	const store =
+		isSnapshotStoreError(failure.cause) && failure.cause.message === failure.message ? failure.cause : undefined;
+	if (store === undefined) return failure.message;
+	return store.hint === "" ? `${store.summary}.` : `${store.summary}. ${store.hint}`;
+}
+
+/**
+ * The failure of a save or fork after it sent the update that makes generation `generation` the head of chain `chain`,
+ * when nothing says whether the storage took it: a reply can be lost after the storage took the update, and the tries
+ * after it can then fail. It keeps the failure's code and `retryable`, and says to look at the chain before running
+ * the command again, with the settings of `folder`, the one the command read its settings in.
+ */
+export function unconfirmedHeadUpdateError(
+	error: unknown,
+	chain: string,
+	generation: number,
+	folder: string,
+): SnapshotError {
+	const failure = toSnapshotError(error);
+	return new SnapshotError({
+		code: failure.code,
+		message:
+			`${failureText(failure)} Atomic sent the update that makes generation ${generation} the head of chain "${chain}", but can't tell ` +
+			`whether the storage took it. Run \`atomic snapshots list --chain ${quoteShellWord(chain)} --worktree ${quoteShellWord(folder)}\` ` +
+			"to see, before you run the command again.",
+		retryable: failure.retryable,
+		cause: error,
+	});
 }
 
 /** Appends a new generation record and applies optional `keepGenerations` retention cap. */
@@ -1681,7 +1722,8 @@ export async function listSnapshotsInternal(
  * Builds, uploads, and locally caches a prepared repository disk-image base (`atomic snapshots base create`).
  */
 /** Store errors that mean a request was refused, so it changed nothing. */
-const DEFINITE_REFUSAL_CODES: ReadonlySet<string> = new Set([
+/** Codes of a refusal that says the storage didn't take the request: a head update refused so left the head as it was. */
+export const DEFINITE_REFUSAL_CODES: ReadonlySet<string> = new Set([
 	"access-denied",
 	"credentials-missing",
 	"credentials-invalid",
@@ -2516,7 +2558,13 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 				headState.head.snapshotId,
 				headState.head.manifestSha256,
 				options.signal,
-				{ chain, generation: headState.head.generation, isHead: true },
+				// A worktree of this chain still has the files the advice tells how to save.
+				{
+					chain,
+					generation: headState.head.generation,
+					isHead: true,
+					...(localMarker?.chain === chain ? { worktree: mountPoint } : {}),
+				},
 			).catch((error: unknown) => {
 				headManifestError = toSnapshotError(error);
 				return undefined;
@@ -2972,7 +3020,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					headState.head.snapshotId,
 					headState.head.manifestSha256,
 					options.signal,
-					{ chain, generation: headState.head.generation, isHead: true },
+					{ chain, generation: headState.head.generation, isHead: true, worktree: mountPoint },
 				);
 			} catch (loadErr) {
 				const mapped = toSnapshotError(loadErr);
@@ -4437,7 +4485,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					cause: publishErr,
 				});
 			}
-			throw publishErr;
+			throw headUntouched ? publishErr : unconfirmedHeadUpdateError(publishErr, chain, nextGenNumber, mountPoint);
 		}
 
 		const nextGeneration = published.headGeneration ?? nextGenNumber;
