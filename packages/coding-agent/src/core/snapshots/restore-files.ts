@@ -30,6 +30,7 @@ import {
 	attachPrivateLinuxCopyReadOnly,
 	commandInFolder,
 	detachLeftoverReadOnlyCopy,
+	imageMayBeAttached,
 	programsUsingWorktree,
 	quoteShellWord,
 } from "./image-platform.js";
@@ -226,9 +227,10 @@ interface SyncResult {
 }
 
 /**
- * Whether anything may still be mounted at a copy's folder in `stagingDir`: its folder is on another device than the
- * folder holding it, or that can't be checked. A copy whose attach or detach failed part way can still be attached
- * without a detacher for it, so the staging folder is removed only once this says no.
+ * Whether anything may still be attached in `stagingDir`: a copy's folder is on another device than the folder holding
+ * it, a copy's image is attached as an image whatever its folder shows (`imageMayBeAttached`: an attach that failed
+ * part way can leave it so), or that can't be checked. A copy whose attach or detach failed part way can still be
+ * attached without a detacher for it, so the staging folder is removed only once this says no.
  */
 async function mayHoldMount(stagingDir: string): Promise<boolean> {
 	for (const copy of STAGED_COPIES) {
@@ -241,6 +243,14 @@ async function mayHoldMount(stagingDir: string): Promise<boolean> {
 		]);
 		if (folder === undefined || parent === undefined) return true;
 		if (folder !== null && parent !== null && folder.dev !== parent.dev) return true;
+		const names = await readdir(copyDir).catch((error: NodeJS.ErrnoException) =>
+			error.code === "ENOENT" ? [] : undefined,
+		);
+		if (names === undefined) return true;
+		for (const name of names) {
+			if (/^generation\.(?!bdiff$)[^.]+$/u.test(name) && (await imageMayBeAttached(join(copyDir, name))))
+				return true;
+		}
 	}
 	return false;
 }

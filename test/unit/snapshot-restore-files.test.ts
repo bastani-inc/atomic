@@ -31,8 +31,12 @@ import {
 } from "@bastani/atomic";
 import { afterEach, describe, test, vi } from "vitest";
 
-/** When set, attaching a staged copy mounts it read-write and then fails as a remount and a detach that both failed do. */
-const attachFault = vi.hoisted(() => ({ remountAndDetachFail: false }));
+/**
+ * `remountAndDetachFail`: attaching a staged copy mounts it read-write and then fails as a remount and a detach that both
+ * failed do. `loopWithoutMount`: attaching it sets up a loop device for the copy and then fails before mounting it, so the
+ * copy is attached as an image with nothing at its folder; `loops` are those devices, detached after the test.
+ */
+const attachFault = vi.hoisted(() => ({ remountAndDetachFail: false, loopWithoutMount: false, loops: [] as string[] }));
 
 vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", async (importOriginal) => {
 	const actual =
@@ -40,9 +44,18 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", asyn
 	return {
 		...actual,
 		attachPrivateLinuxCopyReadOnly: async (...args: Parameters<typeof actual.attachPrivateLinuxCopyReadOnly>) => {
-			if (!attachFault.remountAndDetachFail) return await actual.attachPrivateLinuxCopyReadOnly(...args);
 			const [copyPath, folder] = args;
 			const root = typeof process.getuid === "function" && process.getuid() === 0;
+			if (attachFault.loopWithoutMount) {
+				const setup = ["losetup", "-f", "--show", copyPath];
+				const made = spawnSync(root ? setup[0]! : "sudo", root ? setup.slice(1) : ["-n", ...setup], {
+					encoding: "utf8",
+				});
+				assert.equal(made.status, 0, made.stderr);
+				attachFault.loops.push(made.stdout.trim());
+				throw new Error(`a loop device was set up for "${copyPath}", but mounting it at "${folder}" failed`);
+			}
+			if (!attachFault.remountAndDetachFail) return await actual.attachPrivateLinuxCopyReadOnly(...args);
 			const mount = ["mount", "-o", "loop,nouuid", copyPath, folder];
 			const mounted = spawnSync(root ? mount[0]! : "sudo", root ? mount.slice(1) : ["-n", ...mount], {
 				encoding: "utf8",
@@ -74,8 +87,20 @@ const IMAGE_BYTES = 512 * 1024 * 1024;
 const cleanups: Array<() => void> = [];
 const tempDirs: string[] = [];
 
+/** Detaches the loop devices `attachFault.loopWithoutMount` set up. */
+function detachFaultLoops(): void {
+	const root = typeof process.getuid === "function" && process.getuid() === 0;
+	for (const device of attachFault.loops.splice(0)) {
+		spawnSync(root ? "losetup" : "sudo", root ? ["-d", device] : ["-n", "losetup", "-d", device], {
+			stdio: "ignore",
+		});
+	}
+}
+
 afterEach(() => {
 	attachFault.remountAndDetachFail = false;
+	attachFault.loopWithoutMount = false;
+	detachFaultLoops();
 	while (cleanups.length > 0) cleanups.pop()!();
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
@@ -438,6 +463,38 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 		assert.equal(existsSync(linked), true);
 		assert.equal(readFileSync(join(outside, "keep.txt"), "utf8"), "outside\n");
 		if (unprivileged) assert.equal(existsSync(join(locked, "target")), true, "a folder it can't look into stays");
+	});
+
+	test("a staged copy attached as an image with nothing at its folder keeps its folder, until a sweep finds it detached", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		const restore = (generation = 1) =>
+			restoreFilesInPlace({
+				cwd: wt.cwd,
+				generation,
+				snapshots: wt.snapshots,
+				agentDir: wt.agentDir,
+				env: {},
+				saveCurrent: wt.save,
+				saveResult: wt.save,
+			});
+		attachFault.loopWithoutMount = true;
+
+		await assert.rejects(restore(), /a loop device was set up/u);
+		attachFault.loopWithoutMount = false;
+		const left = readdirSync(stateDir).filter((name) => name.startsWith(".atomic-restore-files-"));
+		assert.equal(left.length, 1, "the failed restore keeps its folder while its copy is attached");
+		// As if the process that left it had ended: a later restore's sweep looks at it.
+		const killed = join(stateDir, `.atomic-restore-files-2147483642-${await tempOwnerTag()}-LoopAb`);
+		renameSync(join(stateDir, left[0]!), killed);
+
+		assert.equal((await restore()).status, "restored");
+		assert.equal(existsSync(join(killed, "target", "generation.img")), true, "the sweep leaves an attached copy");
+		detachFaultLoops();
+		assert.equal((await restore(2)).status, "restored");
+		assert.equal(existsSync(killed), false, "once detached, the sweep removes it");
 	});
 
 	test("a file a running program writes after the first save is kept and reported, never overwritten", async (context) => {

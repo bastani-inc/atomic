@@ -4233,6 +4233,41 @@ export async function macImageAttached(
 	return unknown ? undefined : false;
 }
 
+/**
+ * Whether the image file at `imagePath` may be attached, whatever a folder shows: an attach that failed part way can
+ * leave it attached with nothing mounted where it was to show. Linux: a loop device is backed by it. macOS: `hdiutil
+ * info` lists it (`macImageAttached`). Windows: `Get-DiskImage` doesn't say plainly that it is detached. `true` when
+ * that can't be read.
+ */
+export async function imageMayBeAttached(imagePath: string): Promise<boolean> {
+	if (process.platform === "darwin") return (await macImageAttached(imagePath)) !== false;
+	if (process.platform === "win32") {
+		const state = await runCommandAsync("powershell.exe", [
+			"-NoProfile",
+			"-NonInteractive",
+			"-ExecutionPolicy",
+			"Bypass",
+			"-Command",
+			`$ErrorActionPreference = 'Stop'; $a = (Get-DiskImage -ImagePath ${psEscapeSingle(imagePath)}).Attached; if ($a -is [bool]) { if ($a) { 'ATTACHED' } else { 'DETACHED' } } else { 'UNKNOWN' }`,
+		]).catch(() => undefined);
+		return state?.exitCode !== 0 || state.stdout.trim().split(/\r?\n/u).at(-1) !== "DETACHED";
+	}
+	const real = await realpath(imagePath).catch(() => imagePath);
+	const devices = await readdir("/sys/block").catch(() => undefined);
+	if (devices === undefined) return true;
+	for (const device of devices) {
+		if (!/^loop\d+$/u.test(device)) continue;
+		// A loop device not in use has no backing file.
+		const backing = await readFile(`/sys/block/${device}/loop/backing_file`, "utf8").catch(
+			(error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? "" : undefined),
+		);
+		if (backing === undefined) return true;
+		const file = backing.trim();
+		if (file === real || file === `${real} (deleted)` || file === imagePath) return true;
+	}
+	return false;
+}
+
 function isPlistDict(value: unknown): value is Readonly<Record<string, unknown>> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
