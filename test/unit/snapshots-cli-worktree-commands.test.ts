@@ -325,8 +325,6 @@ describe("atomic snapshots worktree commands: what they pass and what they print
 				"2",
 				"--scan-secrets-file",
 				"scan.json",
-				"--engine",
-				"content",
 				"--snapshots",
 			]);
 			assert.equal(result.code, 0, result.err.join("\n"));
@@ -353,7 +351,6 @@ describe("atomic snapshots worktree commands: what they pass and what they print
 					mountHelper: "/run/helper.sock",
 					mountHelperImageDir: join(cwd, "images"),
 					mountHelperSlotDir: join(cwd, "slots"),
-					engine: "content",
 				},
 				reason: "manual",
 			});
@@ -374,21 +371,6 @@ describe("atomic snapshots worktree commands: what they pass and what they print
 				reason: "manual",
 			});
 			assert.equal("onEvent" in callsTo("save")[1]!, false);
-		});
-
-		it("takes only auto, metadata-only or content as the engine", async () => {
-			stubs.results.save = [SAVED];
-			for (const engine of ["auto", "metadata-only", "content"]) {
-				await run(["save", "--engine", engine]);
-			}
-			assert.deepEqual(
-				callsTo("save").map((options) => (options.cli as Call).engine),
-				["auto", "metadata-only", "content"],
-			);
-			assert.deepEqual(
-				await run(["save", "--snapshots-engine", "fast"]),
-				usage('Invalid --snapshots-engine value "fast": expected auto, metadata-only, or content'),
-			);
 		});
 
 		it("without a quick copy, saves again keeping the worktree mounted", async () => {

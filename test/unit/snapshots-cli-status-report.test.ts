@@ -70,7 +70,6 @@ const OFF_REPORT = {
 	on: false,
 	active: false,
 	source: "default",
-	engine: "auto",
 	imageFormat: "raw",
 	turnEndSupported: false,
 };
@@ -119,12 +118,7 @@ describe("atomic snapshots status prints each part of the report", () => {
 		stubs.report = OFF_REPORT;
 		assert.deepEqual(await status(), {
 			code: 0,
-			out: [
-				"Snapshots: off (default)",
-				"Snapshot storage: not configured",
-				"Image format: raw | Engine: auto (default)",
-				NOT_A_WORKTREE,
-			],
+			out: ["Snapshots: off (default)", "Snapshot storage: not configured", "Image format: raw", NOT_A_WORKTREE],
 			err: [],
 		});
 		assert.deepEqual(stubs.statusCalls, [{ cwd, agentDir, env: {}, cli: {} }]);
@@ -145,8 +139,6 @@ describe("atomic snapshots status prints each part of the report", () => {
 			baseStorageSource: "cli",
 			chain: "chain-1",
 			chainSource: "cli",
-			engine: "auto",
-			engineSource: "global",
 			availableEngine: "reflink",
 			fsType: "xfs",
 			imageFormat: "raw",
@@ -182,9 +174,7 @@ describe("atomic snapshots status prints each part of the report", () => {
 				"Snapshots: on (global settings: " + join(agentDir, "settings.json") + ")",
 				"Snapshot storage: file:///srv/store (local, from environment variable)",
 				"Base storage: file:///srv/bases (local, from CLI flag)",
-				"Image format: raw | Engine: auto (global settings: " +
-					join(agentDir, "settings.json") +
-					", on xfs: reflink) | Compression: zstd",
+				"Image format: raw | Engine: reflink (on xfs) | Compression: zstd",
 				"Limits: imageSizeBytes 16 GiB (global settings: " +
 					join(agentDir, "settings.json") +
 					"), maxDiffBytes 1 GiB (environment variable)",
@@ -213,7 +203,6 @@ describe("atomic snapshots status prints each part of the report", () => {
 			storageType: "local",
 			chain: "chain-1",
 			chainSource: "default",
-			engine: "copy",
 			availableEngine: "copy",
 			imageFormat: "raw",
 			imageSizeBytes: 16 * GIB,
@@ -225,7 +214,7 @@ describe("atomic snapshots status prints each part of the report", () => {
 		assert.deepEqual((await status()).out, [
 			"Snapshots: on (environment variable)",
 			"Snapshot storage: file:///srv/store (local, from default)",
-			"Image format: raw | Engine: copy (default, on file system: copy)",
+			"Image format: raw | Engine: copy (on this file system)",
 			"Turn-end snapshots: off on this file system: saves happen when the session ends.",
 			"Last snapshot: snap-1 (generation 1, saved 2026-12-06T08:00:00.000Z)",
 			"Chain: chain-1 (this worktree's saved chain; restore elsewhere with --chain chain-1)",
@@ -525,8 +514,6 @@ describe("atomic snapshots status prints each part of the report", () => {
 			baseStorageSource: null,
 			chain: null,
 			chainSource: null,
-			engine: "auto",
-			engineSource: null,
 			availableEngine: null,
 			fsType: null,
 			imageFormat: "raw",
