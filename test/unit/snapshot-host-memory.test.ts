@@ -366,6 +366,7 @@ describe.skipIf(memoryFilesRoot === undefined)("a host sleep save and a wake wit
 			assert.equal(saved.saved, false);
 			if (saved.saved) throw new Error("unreachable");
 			assert.equal(saved.error.code, "io");
+			if (answer === "surplus-fds") assert.equal(saved.error.retryable, false);
 			assert.match(saved.error.message, why);
 			assert.deepEqual(await headOf(host), before);
 			assert.deepEqual(filesUnder(host.sandbox.storeDir), storeBefore);

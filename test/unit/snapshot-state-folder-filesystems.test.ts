@@ -318,6 +318,26 @@ describe.skipIf(process.platform !== "linux")("snapshot state folders on Linux f
 		);
 	});
 
+	test("a private counterpart inside a sticky 1777 ancestor folder of an overlay layer is accepted", async () => {
+		const base = tempRoot();
+		for (const layer of ["lower", "upper", "work"]) mkdirSync(join(base, layer), { mode: 0o700 });
+		mkdirSync(join(base, "lower", "tmp"));
+		chmodSync(join(base, "lower", "tmp"), 0o1777);
+		mkdirSync(join(base, "lower", "tmp", "images"), { mode: 0o700 });
+		mkdirSync(join(base, "upper", "tmp", "images"), { recursive: true, mode: 0o700 });
+		const merged = overlayAt(base, { lower: join(base, "lower"), upper: join(base, "upper") });
+		mkdirSync(join(merged, "tmp"));
+		chmodSync(join(merged, "tmp"), 0o1777);
+		fileSystemTypes.set(join(merged, "tmp"), OVERLAYFS);
+		const imageDir = join(merged, "tmp", "images");
+		mkdirSync(imageDir, { mode: 0o700 });
+		fileSystemTypes.set(imageDir, OVERLAYFS);
+		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+		await writeChainMarker(stateDir, marker(imageDir));
+		fileSystemTypes.set(stateDir, OVERLAYFS);
+		assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+	});
+
 	test("a layer folder whose name holds a colon is checked under its full name", async () => {
 		const base = tempRoot();
 		for (const layer of ["lo:w", "upper", "work"]) mkdirSync(join(base, layer), { mode: 0o700 });
@@ -502,6 +522,29 @@ describe.skipIf(process.platform !== "linux")("snapshot state folders on Linux f
 				const message = await refusalFrom(readChainMarker(stateDir), stateDir);
 				assert.match(message, /because it has an NFSv4 access control list, which its permissions don't describe/u);
 			}
+		} finally {
+			natives.hasExtendedAttribute = original;
+		}
+	});
+
+	test("a ZFS folder is refused with a reinstall message when the native extended-attribute check is missing", async () => {
+		const natives = createRequire(import.meta.url)("@bastani/atomic-natives") as {
+			hasExtendedAttribute?: (path: string, name: string) => Promise<boolean>;
+		};
+		const original = natives.hasExtendedAttribute;
+		try {
+			const imageDir = join(tempRoot(), "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			await writeChainMarker(stateDir, marker(imageDir));
+			fileSystemTypes.set(stateDir, ZFS);
+			natives.hasExtendedAttribute = undefined;
+			const message = await refusalFrom(readChainMarker(stateDir), stateDir);
+			assert.ok(
+				message.includes(
+					"because it can't be checked (Error: this build of Atomic can't read extended attributes; reinstall Atomic)",
+				),
+				message,
+			);
 		} finally {
 			natives.hasExtendedAttribute = original;
 		}

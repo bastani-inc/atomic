@@ -103,7 +103,9 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 		const real = await actual.stat(...args);
 		const volume = imageDisk.volumeAt;
 		if (volume === undefined || !String(args[0]).startsWith(volume)) return real;
-		return Object.assign(Object.create(Object.getPrototypeOf(real)), real, { dev: 424242 });
+		return Object.assign(Object.create(Object.getPrototypeOf(real)), real, {
+			dev: typeof real.dev === "bigint" ? 424242n : 424242,
+		});
 	}) as typeof actual.stat;
 	const readFile = (async (...args: Parameters<typeof actual.readFile>) => {
 		const loop = imageDisk.loopBacked;
@@ -673,6 +675,82 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 			error.message.includes(`Free space on the disk that holds ${imageFolder}, then mount the worktree again`),
 			error.message,
 		);
+	});
+
+	test("on Windows, a full disk refusal names Windows as what detached the image", async () => {
+		const root = realpathSync(mkdtempSync(join(tmpdir(), "atomic-detach-remount-")));
+		tempDirs.push(root);
+		const imageFolder = join(root, "images", "wt");
+		mkdirSync(imageFolder, { recursive: true });
+		imageDisk.fullUnder = join(root, "images");
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+		let error: unknown;
+		try {
+			error = await withQuiescedImage(
+				fakeMounts().controller,
+				{
+					imagePath: join(imageFolder, "worktree.vhdx"),
+					mountPoint: join(root, "my work"),
+					format: "vhdx-ntfs",
+					chain: "doc",
+					generation: 1,
+					baseId: "base",
+				},
+				{ releaseMount: false, keepMountedAfterSave: true },
+				async () => 1,
+			).then(
+				() => undefined,
+				(e: unknown) => e,
+			);
+		} finally {
+			Object.defineProperty(process, "platform", platform);
+		}
+		assert.ok(error instanceof Error, String(error));
+		assert.ok(
+			error.message.includes("so writes to the worktree failed and Windows detached the image."),
+			error.message,
+		);
+	});
+
+	test("after a failed detach whose underlying folder shares the same inode on a different device, sets aside entries written there before mounting again", async () => {
+		const root = realpathSync(mkdtempSync(join(tmpdir(), "atomic-detach-remount-")));
+		tempDirs.push(root);
+		const mountPoint = join(root, "wt");
+		mkdirSync(mountPoint);
+		const imagePath = join(root, "worktree.vhdx");
+		writeFileSync(imagePath, "image");
+		imageDisk.volumeAt = mountPoint;
+		let mounted = true;
+		const controller: SnapshotMountController = {
+			async mount() {
+				imageDisk.volumeAt = mountPoint;
+				mounted = true;
+			},
+			async unmount() {
+				imageDisk.volumeAt = undefined;
+				mounted = false;
+				writeFileSync(join(mountPoint, "written.txt"), "during detach");
+				throw new SnapshotError({ code: "busy", message: "detach failed", retryable: true });
+			},
+			async isMounted() {
+				return mounted;
+			},
+		};
+
+		await assert.rejects(
+			withQuiescedImage(
+				controller,
+				{ imagePath, mountPoint, format: "vhdx-ntfs", chain: "doc", generation: 1, baseId: "base" },
+				{ releaseMount: false, keepMountedAfterSave: true, allowDetach: true },
+				async () => 1,
+			),
+			(error) => error instanceof SnapshotError && error.code === "busy",
+		);
+
+		assert.deepEqual(readdirSync(mountPoint), [], "the entry under the mount was taken out before mounting again");
+		const kept = readdirSync(root).find((name) => name.startsWith(".wt.written-while-detached-"));
+		assert.ok(kept, "a side folder holds what was written under the mount");
 	});
 
 	test("a full disk that is a whole drive is named by its root", async () => {

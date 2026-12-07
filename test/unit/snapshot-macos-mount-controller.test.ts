@@ -533,6 +533,22 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 		);
 	});
 
+	test("reports busy without crashing when lsof can't be started", async () => {
+		const dir = makeTempDir();
+		const { mountPoint } = context(dir);
+		fakes.respond("hdiutil", { code: 16, stderr: BUSY });
+		writeFileSync(join(fakes.dir, "lsof"), "#!/nonexistent/atomic-test-interp\n");
+		chmodSync(join(fakes.dir, "lsof"), 0o755);
+
+		const error = await rejection(createDefaultMountController("darwin").unmount(context(dir)));
+
+		assert.equal(error.code, "busy");
+		assert.equal(
+			error.message,
+			`Cannot detach macOS worktree image at "${mountPoint}" because it is busy (tried 4 times over 7 seconds). ${advice(mountPoint)} (${BUSY})`,
+		);
+	});
+
 	test("with force, forces the detach only once, even when only the processes the caller lets go hold it", async () => {
 		const dir = makeTempDir();
 		queueDetaches([{ code: 16, stderr: BUSY }, { code: 16, stderr: BUSY }, { code: 0 }]);

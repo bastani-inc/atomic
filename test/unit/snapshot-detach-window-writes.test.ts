@@ -47,6 +47,7 @@ import {
 const listing = vi.hoisted(() => ({
 	folder: undefined as string | undefined,
 	listed: undefined as ((count: number) => void) | undefined,
+	reverse: false,
 	count: 0,
 }));
 
@@ -54,7 +55,16 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>();
 	const readdir = (async (path: Parameters<typeof actual.readdir>[0], ...rest: unknown[]) => {
 		if (listing.folder !== undefined && String(path) === listing.folder) listing.listed?.(++listing.count);
-		return await (actual.readdir as (...args: unknown[]) => Promise<unknown>)(path, ...rest);
+		const entries = await (actual.readdir as (...args: unknown[]) => Promise<unknown>)(path, ...rest);
+		if (
+			listing.reverse &&
+			listing.folder !== undefined &&
+			String(path) === listing.folder &&
+			Array.isArray(entries)
+		) {
+			return [...entries].sort().reverse();
+		}
+		return entries;
 	}) as typeof actual.readdir;
 	return { ...actual, readdir };
 });
@@ -64,6 +74,7 @@ const tempDirs: string[] = [];
 afterEach(() => {
 	listing.folder = undefined;
 	listing.listed = undefined;
+	listing.reverse = false;
 	listing.count = 0;
 	removeSnapshotSandboxes();
 	while (tempDirs.length > 0) {
@@ -435,6 +446,24 @@ describe("files written into a worktree's folder while a save has its image deta
 				0o550,
 				"the folder under the mount keeps its mode",
 			);
+		},
+	);
+
+	test.runIf(process.platform === "linux" && !asRoot)(
+		"entries written while detached that can't be taken out are named in the same order whatever order the file system lists them",
+		async () => {
+			const w = worktree();
+			await w.mount();
+			listing.folder = w.mountPoint;
+			listing.reverse = true;
+			const outcome = await saveDetaching(w, () => {
+				writeUnmovable(w.mountPoint, "\uFF21-locked", { readable: true });
+				writeUnmovable(w.mountPoint, "\u{1F600}-locked", { readable: true });
+			});
+			assert.deepEqual(outcome.writtenWhileDetached?.leftUnderMount, {
+				folder: w.mountPoint,
+				entries: ["\u{1F600}-locked", "\uFF21-locked"],
+			});
 		},
 	);
 

@@ -1636,6 +1636,7 @@ describe("quiescing an image for a save", () => {
 				(error) =>
 					isSnapshotError(error) &&
 					error.code === "io" &&
+					error.retryable === false &&
 					error.message ===
 						`The worktree at "${context.mountPoint}" may still be paused: the mount controller's thaw failed (stuck).`,
 			);
