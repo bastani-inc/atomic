@@ -1,6 +1,10 @@
 import { dirname } from "node:path";
 import type { SessionManager } from "./session-manager.ts";
-import { bindSessionFile, JsonlSessionStore } from "./storage/session/jsonl-session-store.js";
+import {
+	bindSessionFile,
+	disableJsonlIndexPersistence,
+	JsonlSessionStore,
+} from "./storage/session/jsonl-session-store.js";
 import { readSessionRange } from "./storage/session/session-resume.js";
 import type { SessionStore } from "./storage/session/types.js";
 
@@ -111,8 +115,8 @@ export async function findQueuedMessagesInFile(
 			exactDirectory: true,
 			scanExisting: false,
 			createDirectory: false,
-			persistIndexes: false,
 		});
+		disableJsonlIndexPersistence(store);
 		if ((await store.readHeaderFile(sessionFile)).id !== sessionId) return { saved: [], absent: [] };
 		store[bindSessionFile](sessionId, sessionFile);
 		return await findQueuedMessagesInStore(store, sessionId, query);
