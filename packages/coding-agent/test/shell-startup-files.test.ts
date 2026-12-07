@@ -566,6 +566,17 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		await files.dispose();
 	});
 
+	test("a command under set -u whose `builtin` does nothing gets a failed helper call, not a stopped shell", async () => {
+		bashrc(['_h_helper() { echo "deferred ran"; }', 'run() { "_$1_helper"; }', ""].join("\n"));
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, 'set -u; builtin() { :; }; run h; echo "status $?"');
+
+		assert.equal(result.output, "status 1\n");
+		await files.dispose();
+	});
+
 	test("what startup files print never reaches a command's output", async () => {
 		bashrc('echo "rc stdout SECRET-MARKER"\necho "rc stderr SECRET-MARKER" >&2\nalias hi="echo hi"\n');
 		const files = startupFiles();
