@@ -30,6 +30,7 @@ import {
 	withQuiescedImage,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
+	hostForkSnapshot,
 	initSnapshotWorktree,
 	prepareSnapshotBase,
 	restoreSnapshot,
@@ -1985,6 +1986,194 @@ describe("Windows leftover attached chain-image reclaim", () => {
 				assert.ok(!rendered.includes(leaked), `CLI ${asJson ? "--json" : "text"} leaked ${leaked}: ${rendered}`);
 			}
 		}
+	});
+});
+
+describe("a host fork into a folder Atomic mounts itself on Windows", () => {
+	const ownedReceiptLine = "MOUNTED\t1\t1\t3\t{D3}\t{P3}\t\\\\?\\Volume{11111111-aaaa-bbbb-cccc-000000000001}\\\n";
+
+	/** Generation 1 of chain "src" in a store, saved with a stand-in mount, and the settings a fork into chain "dest" uses. */
+	async function forkSource() {
+		const root = mkdtempSync(join(tmpdir(), "atomic-win-host-fork-"));
+		tempDirs.push(root);
+		const agentDir = join(root, "agent");
+		mkdirSync(agentDir, { recursive: true });
+		const imageSizeBytes = 16 * 1024 * 1024;
+		const snapshots = {
+			on: true,
+			storage: pathToFileURL(join(root, "store")).href,
+			baseCacheDir: join(root, "bases"),
+			imageDir: join(root, "images"),
+			imageSizeBytes,
+		};
+		const mounted = new Set<string>();
+		const setupController: SnapshotMountController = {
+			async createImage({ imagePath, sizeBytes }) {
+				writeFileSync(imagePath, Buffer.alloc(4096, 1));
+				truncateSync(imagePath, sizeBytes);
+			},
+			async mount({ mountPoint }) {
+				mkdirSync(mountPoint, { recursive: true });
+				mounted.add(mountPoint);
+			},
+			async unmount({ mountPoint }) {
+				mounted.delete(mountPoint);
+			},
+			async isMounted(mountPoint) {
+				return mounted.has(mountPoint);
+			},
+		};
+		// Saved as a Windows image, through the stand-in mount.
+		psMock.win32Restore = { mountStdout: () => ownedReceiptLine, unmountCalls: 0 };
+		const setupCommon = { snapshots, agentDir, env: {}, mountController: setupController };
+		const prepared = await prepareSnapshotBase({
+			imageSizeBytes,
+			setup: (mp) => writeFileSync(join(mp, "a.txt"), "base\n"),
+			...setupCommon,
+		});
+		const source = join(root, "source");
+		await initSnapshotWorktree({ cwd: source, baseId: prepared.base.baseId, chain: "src", ...setupCommon });
+		const saved = await saveSnapshot({ cwd: source, chain: "src", reason: "release", ...setupCommon });
+		assert.equal(saved.saved, true);
+		const fork = (into: string) =>
+			hostForkSnapshot({
+				into,
+				fromChain: "src",
+				from: { storage: snapshots.storage },
+				snapshots: { ...snapshots, chain: "dest" },
+				agentDir,
+				env: {},
+			});
+		/** The worktree's image path and record after a fork into `into`. */
+		const state = async (into: string) => {
+			const { stateDir } = await resolveWorktreeStateDir(snapshots.imageDir, into);
+			return { image: join(stateDir, "worktree.vhdx"), record: await readChainMarker(stateDir) };
+		};
+		return { root, imageDir: snapshots.imageDir, fork, state };
+	}
+
+	test("removes a dangling mount point of another worktree of its chain once it mounts, and records the fork", async () => {
+		const t = await forkSource();
+		// A worktree of chain "dest" whose image was detached without a release: its folder is still a mount point, which
+		// Windows binds to the fork's volume too, since the two images share the chain's disk identity.
+		const dangling = await makeRecordedWorktree(t.root, "dest", "wt-old");
+		const into = join(t.root, "wt-fork");
+		psMock.win32Restore = { mountStdout: () => ownedReceiptLine, unmountCalls: 0 };
+		let removed: string | undefined;
+		psMock.handler = (script, options) => {
+			if (script.includes("Write-Output 'DONE'")) return { exitCode: 0, stdout: "DONE\n", stderr: "" };
+			if (script.includes("Write-Output ('ACCESS'")) {
+				return {
+					exitCode: 0,
+					stdout: `ACCESS\t2\t${dangling.mountPoint}\\\nACCESS\t2\t${into}\\\nCHECKED\n`,
+					stderr: "",
+				};
+			}
+			if (script.includes("Write-Output 'True'")) return { exitCode: 0, stdout: "False\n", stderr: "" };
+			if (script.includes("Write-Output 'REMOVED'")) {
+				removed = options?.env?.ATOMIC_EXTRA_PATH;
+				return { exitCode: 0, stdout: "REMOVED\n", stderr: "" };
+			}
+			assert.fail(`unexpected script: ${script.slice(0, 120)}`);
+		};
+		const forked = await t.fork(into);
+		assert.equal(forked.chain, "dest");
+		assert.equal(forked.generation, 0);
+		assert.equal(
+			removed,
+			`${dangling.mountPoint}\\`,
+			"the dangling mount point of the chain's other worktree is removed",
+		);
+		assert.equal((await t.state(into)).record?.chain, "dest", "the fork is recorded");
+	});
+
+	test("refuses, keeping its image and writing no record, when its volume shows a folder it can't account for", async () => {
+		const t = await forkSource();
+		const unknownPath = join(t.root, "someone-else");
+		const volumeShows = (into: string) => (script: string) => {
+			if (script.includes("Write-Output 'DONE'")) return { exitCode: 0, stdout: "DONE\n", stderr: "" };
+			if (script.includes("Write-Output ('ACCESS'")) {
+				return {
+					exitCode: 0,
+					stdout: `ACCESS\t2\t${unknownPath}\\\nACCESS\t2\t${into}\\\nCHECKED\n`,
+					stderr: "",
+				};
+			}
+			return undefined;
+		};
+
+		// The check undoes the fork's own attach, and Windows confirms the image detached.
+		const confirmed = join(t.root, "wt-confirmed");
+		psMock.win32Restore = { mountStdout: () => ownedReceiptLine, unmountCalls: 0 };
+		psMock.handler = (script) => {
+			const answer = volumeShows(confirmed)(script);
+			if (answer !== undefined) return answer;
+			if (script.includes("Dismount-DiskImage")) return { exitCode: 0, stdout: "ROLLED_BACK\t1\t1\n", stderr: "" };
+			assert.fail(`unexpected script: ${script.slice(0, 120)}`);
+		};
+		const detached = await t.fork(confirmed).then(
+			() => assert.fail("expected the fork to refuse"),
+			(e: unknown) => e,
+		);
+		assert.ok(isSnapshotError(detached) && detached.code === "mount-mismatch", String(detached));
+		const confirmedState = await t.state(confirmed);
+		assert.ok(
+			detached.message.endsWith(
+				"Windows confirmed that the fork detached the image, which shows only that this fork doesn't hold it: Atomic left " +
+					`it at "${confirmedState.image}" and wrote no record of the worktree. Check that nothing else holds it before you ` +
+					"delete it and fork again, or fork to another image path.",
+			),
+			detached.message,
+		);
+		assert.ok(existsSync(confirmedState.image), "the fork's image stays");
+		assert.equal(confirmedState.record, undefined, "no record of the worktree");
+
+		// Windows can't confirm the image detached: it may be attached all the same.
+		const unconfirmed = join(t.root, "wt-unconfirmed");
+		psMock.win32Restore = { mountStdout: () => ownedReceiptLine, unmountCalls: 0 };
+		psMock.handler = (script) => {
+			const answer = volumeShows(unconfirmed)(script);
+			if (answer !== undefined) return answer;
+			if (script.includes("Dismount-DiskImage")) return { exitCode: 1, stdout: "", stderr: "Volume is in use" };
+			assert.fail(`unexpected script: ${script.slice(0, 120)}`);
+		};
+		const kept = await t.fork(unconfirmed).then(
+			() => assert.fail("expected the fork to refuse"),
+			(e: unknown) => e,
+		);
+		assert.ok(isSnapshotError(kept) && kept.code === "mount-mismatch", String(kept));
+		const unconfirmedState = await t.state(unconfirmed);
+		assert.match(
+			kept.message,
+			/The fork's image may be attached all the same, so Atomic left it at .* and wrote no record of the worktree\./u,
+		);
+		assert.ok(existsSync(unconfirmedState.image), "the fork's image stays");
+		assert.equal(unconfirmedState.record, undefined, "no record of the worktree");
+		assert.equal(psMock.win32Restore.unmountCalls, 0, "the fork never unmounts on top of the check's own undo");
+	});
+
+	test("refuses before it places anything while an image of its chain is attached that Atomic can't reclaim", async () => {
+		const t = await forkSource();
+		const foreignImage = join(t.root, "foreign.vhdx");
+		writeFileSync(foreignImage, Buffer.alloc(4096, 2));
+		const into = join(t.root, "wt-fork");
+		psMock.win32Restore = { mountStdout: () => ownedReceiptLine, unmountCalls: 0 };
+		psMock.handler = (script) => {
+			if (script.includes("Dismount-DiskImage")) assert.fail("must not dismount an image Atomic didn't record");
+			if (script.includes("Write-Output 'DONE'")) {
+				return { exitCode: 0, stdout: `DISK\t7\t${foreignImage}\nDONE\n`, stderr: "" };
+			}
+			assert.fail(`unexpected script: ${script.slice(0, 120)}`);
+		};
+		await assert.rejects(
+			t.fork(into),
+			(e: unknown) => isSnapshotError(e) && e.code === "mount-mismatch" && /not recorded by Atomic/u.test(e.message),
+		);
+		const after = await t.state(into);
+		assert.equal(existsSync(after.image), false, "no image placed");
+		assert.equal(after.record, undefined, "no record");
+		assert.equal(psMock.win32Restore.mounted, undefined, "nothing mounted");
+		assert.equal(existsSync(into), false, "the folder isn't made");
 	});
 });
 
