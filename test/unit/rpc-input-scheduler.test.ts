@@ -215,6 +215,27 @@ test("a command for a subagent shown on the host's screen never holds the host's
 	delivery.resolve();
 });
 
+test("a replacement engine says which lost queued messages a store holds while a slow command holds the ordinary lane", async () => {
+	const stats = deferred();
+	const handled: string[] = [];
+	const dispatch = createRpcInputScheduler(async (line) => {
+		const type = (JSON.parse(line) as { type: string }).type;
+		handled.push(type);
+		if (type === "get_session_stats") await stats.promise;
+	});
+
+	// The host's resync after the restart, then its lookup of the receipts the lost engine left.
+	dispatch('{"type":"get_session_stats"}');
+	dispatch('{"type":"get_messages"}');
+	dispatch('{"type":"find_queued_messages","ids":["r1"],"after":7}');
+	await sleep(0);
+
+	assert.deepEqual(handled, ["get_session_stats", "find_queued_messages"]);
+	stats.resolve();
+	await sleep(0);
+	assert.deepEqual(handled, ["get_session_stats", "find_queued_messages", "get_messages"]);
+});
+
 test("a rejected ordinary command drains the next ordinary frame", async () => {
 	const compact = deferred();
 	const calls: string[] = [];
