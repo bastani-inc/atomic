@@ -289,6 +289,13 @@ export {
 	type TaskSlashCommand,
 } from "./core/tasks/supervisor.js";
 export { bindTaskResumer, type TaskResumer } from "./core/tasks/task-resumer.ts";
+/** @internal For Atomic's own task pages and the subagents extension, which build a transcript page's fragments. */
+export {
+	bindTaskTranscriptFragments,
+	type TaskTranscriptFragments,
+	taskTranscriptFragments,
+	withTaskTranscriptArchive,
+} from "./core/tasks/task-transcript-internal-exports.js";
 export {
 	ownerTaskViewSource,
 	type TaskCommandCatalog,
@@ -299,17 +306,6 @@ export {
 	type TaskViewResult,
 	type TaskViewSource,
 } from "./core/tasks/task-view-source.js";
-/**
- * @internal For Atomic's own task pages and the subagents extension, which build a transcript page's fragments. A
- * statement of their own (its `.ts` specifier keeps formatting from merging it into the one above), since the published
- * declarations leave out a whole export statement marked internal.
- */
-export {
-	bindTaskTranscriptFragments,
-	type TaskTranscriptFragments,
-	taskTranscriptFragments,
-	withTaskTranscriptArchive,
-} from "./core/tasks/task-view-source.ts";
 export { formatReadLineRange, formatToolCallWithArgs } from "./core/tools/render-utils.ts";
 export {
 	normalizeWaitActionBudget,
