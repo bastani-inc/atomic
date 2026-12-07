@@ -946,6 +946,53 @@ describe("fetching the base a host expects", () => {
 		},
 	);
 
+	/** Listens on a Unix socket at `path`, as another program's socket there would be. */
+	async function socketAt(path: string): Promise<void> {
+		const server = createServer();
+		servers.push(server);
+		await new Promise<void>((resolve) => server.listen(path, () => resolve()));
+	}
+
+	test.skipIf(!canPlaceFetchedBase)(
+		"a socket at the output, there from the start or put there while a fetch downloads, is refused and kept",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
+			const { base } = await published(sandbox);
+			const out = join(realpathSync(sandbox.root), "out");
+			mkdirSync(out, { mode: 0o755 });
+			chmodSync(out, 0o755);
+			const refused = (output: string) => (error: unknown) =>
+				isSnapshotError(error) &&
+				error.code === "path-collision" &&
+				error.retryable === false &&
+				error.message ===
+					`"${output}" already exists, and Atomic can't read it to check whether it's a read-only copy of base "${base.baseId}"; Atomic never overwrites it. Move it away, or choose another output path.`;
+			const early = join(out, "early.sock");
+			await socketAt(early);
+			await assert.rejects(
+				fetchSnapshotBase({
+					...settings(sandbox),
+					output: early,
+					expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+				}),
+				refused(early),
+			);
+			const late = join(out, "late.sock");
+			const hold = holdFirstDownload();
+			const fetching = fetchSnapshotBase({
+				...settings(sandbox),
+				output: late,
+				expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+			});
+			await hold.reached;
+			await socketAt(late);
+			hold.release();
+			await assert.rejects(fetching, refused(late));
+			assert.deepEqual([lstatSync(early).isSocket(), lstatSync(late).isSocket()], [true, true]);
+			assert.deepEqual(readdirSync(out).sort(), ["early.sock", "late.sock"]);
+		},
+	);
+
 	test.skipIf(!canPlaceFetchedBase)(
 		"a file that isn't the base, put at the output while a fetch downloads, is kept and the fetch refused",
 		async () => {
