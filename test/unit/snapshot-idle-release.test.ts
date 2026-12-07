@@ -44,6 +44,8 @@ const image = vi.hoisted(() => ({
 	 * names no controller, so it takes the path of a worktree Atomic mounts itself.
 	 */
 	builtIn: undefined as SnapshotMountController | undefined,
+	/** The image format a Linux host gets here: a macOS image, unless a test asks for its own (a Linux one). */
+	linuxFormat: "apfs-sparseimage" as "apfs-sparseimage" | "xfs-raw",
 }));
 
 vi.mock("../../packages/coding-agent/src/core/snapshots/detached-image.js", async (importOriginal) => {
@@ -68,7 +70,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", asyn
 	return {
 		...real,
 		platformImageFormat: (os: NodeJS.Platform = process.platform) =>
-			os === "linux" ? "apfs-sparseimage" : real.platformImageFormat(os),
+			os === "linux" ? image.linuxFormat : real.platformImageFormat(os),
 		unprotectedWorktreeFolder: (mountPoint: string) =>
 			image.unprotected ?? real.unprotectedWorktreeFolder(mountPoint),
 		createDefaultMountController: (os?: NodeJS.Platform) => image.builtIn ?? real.createDefaultMountController(os),
@@ -90,6 +92,7 @@ afterEach(() => {
 		unprotected: undefined,
 		checks: 0,
 		builtIn: undefined,
+		linuxFormat: "apfs-sparseimage",
 	});
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
@@ -221,6 +224,20 @@ describe("a release save", () => {
 		assert.equal(image.checks, 0, "no read-only check of the host's image");
 		assert.equal(w.mounted.has(w.cwd), false, "the release still detaches the worktree");
 	});
+
+	test.skipIf(process.platform !== "linux")(
+		"of a Linux worktree saves as before and never checks the detached image",
+		async () => {
+			image.linuxFormat = "xfs-raw";
+			const w = await savedWorktree();
+
+			const released = await w.save({ reason: "release" });
+
+			assert.equal(released.saved && released.unchanged, false, released.saved ? "" : released.error.message);
+			assert.deepEqual(await w.generations(), [1, 2]);
+			assert.equal(image.checks, 0, "no read-only check of a Linux image");
+		},
+	);
 
 	test("of a worktree nobody changed detaches it and makes no new generation", async () => {
 		const w = await savedWorktree();

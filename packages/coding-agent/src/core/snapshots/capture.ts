@@ -72,7 +72,6 @@ import {
 	assertNoWorktreeWriteErrorSinceMount,
 	assertSaveRoom,
 	assignWorktreeImageIdentity,
-	attachesReadOnly,
 	backingFileUnchanged,
 	cloneImageReflinkOrCopy,
 	closeMountHelperDescriptor,
@@ -3016,13 +3015,13 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// nothing: detaching alone rewrites the image's own bookkeeping, which would otherwise make a new generation.
 		// The mounted listing is only the first sign. The proof is the detached image itself, attached read-only: a
 		// write that lands before the detach shows there, and then the save diffs and publishes as before. So this
-		// can only skip work, never lose a write. Only for a worktree Atomic mounts itself: a host's mount controller
-		// or mount helper owns its image, and Atomic neither attaches it nor stops the host's writers, so such a
-		// release saves in full.
+		// can only skip work, never lose a write. Only on macOS and Windows (a Linux release takes the usual save path),
+		// and only for a worktree Atomic mounts itself: a host's mount controller or mount helper owns its image, and
+		// Atomic neither attaches it nor stops the host's writers, so such a release saves in full.
+		const checksIdleRelease =
+			releaseMount && usesBuiltInMount && (format === "apfs-sparseimage" || format === "vhdx-ntfs");
 		const idleCandidate =
-			releaseMount &&
-			usesBuiltInMount &&
-			attachesReadOnly(format) &&
+			checksIdleRelease &&
 			headState &&
 			headManifest &&
 			!hasExplicitCheckpointHost &&
@@ -3064,15 +3063,15 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			await waitOutChangeTimeMargin(started);
 			fixedAt = await readClock();
 		}
-		// A release that detaches a worktree Atomic mounts itself reads its files once, just before the detach and after
-		// `fixedAt`. The listing tells whether they are still the head generation's (only a sign; see above), and is what
-		// the release records with a generation it saves (a later write to any file changes what it shows), so that once
-		// the worktree is mounted again, the next save or release of the same files finds nothing changed. A write
-		// between this read and the detach is saved with the generation but not recorded, and only makes the next save
-		// run in full. It doesn't ask the controller whether the folder is the mounted worktree (a PowerShell call on
-		// Windows): a folder that isn't shows other files, so at worst the next save runs in full.
+		// A macOS or Windows release that detaches a worktree Atomic mounts itself reads its files once, just before the
+		// detach and after `fixedAt`. The listing tells whether they are still the head generation's (only a sign; see
+		// above), and is what the release records with a generation it saves (a later write to any file changes what it
+		// shows), so that once the worktree is mounted again, the next save or release of the same files finds nothing
+		// changed. A write between this read and the detach is saved with the generation but not recorded, and only
+		// makes the next save run in full. It doesn't ask the controller whether the folder is the mounted worktree (a
+		// PowerShell call on Windows): a folder that isn't shows other files, so at worst the next save runs in full.
 		const listing =
-			releaseMount && usesBuiltInMount && fixedAt !== undefined && !hasExplicitCheckpointHost
+			checksIdleRelease && fixedAt !== undefined && !hasExplicitCheckpointHost
 				? await readListingAt(mountPoint, fixedAt, { signal: options.signal }).catch(() => undefined)
 				: undefined;
 		const idleRelease =
@@ -3155,7 +3154,6 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						keepMountedAfterSave,
 						strictCheckpoint: hasExplicitCheckpointHost,
 						allowDetach: options.reason === "release",
-						...(idleRelease !== undefined ? { skipTrim: true } : {}),
 						...(options.onDetached ? { onDetached: options.onDetached } : {}),
 					},
 					async (target) => {
