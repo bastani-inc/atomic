@@ -116,7 +116,7 @@ Make sure you have:
     Confirm that Atomic reads your checkout and lists real directories from your repository. From there, try these features:
 
     - Run `/tasks` to inspect background subagents and shells.
-    - Run `/skill:<name>` (for example `/skill:tdd`) to run a reusable skill directly (see [Top skills to invoke directly](/getting-started/first-session#top-skills-to-invoke-directly)).
+    - Run `/skill:SKILL_NAME` (for example `/skill:tdd`) to run a reusable skill directly (see [Top skills to invoke directly](/getting-started/first-session#top-skills-to-invoke-directly)).
     - Ask Atomic to split independent work across subagents (see [Delegate a larger task](/getting-started/first-session#delegate-a-larger-task)).
 
     See [Run your first session](/getting-started/first-session) for the full walkthrough and [Built-in tools](/getting-started/first-session#built-in-tools).
@@ -196,7 +196,7 @@ Use `--mode json` for a JSON event stream or `--mode rpc` to drive Atomic over s
 If something goes wrong on your first run, check these common causes:
 
 - **`atomic: command not found` after installing:** Open a new terminal or run the `PATH` command printed by the installer. On macOS and Linux, the default launcher is `~/.local/bin/atomic`.
-- **Empty `/model` list:** Confirm you completed `/login` or exported the provider's API key in the same shell. Run `atomic auth check --provider <provider>` (for example `anthropic` or `openai`) to confirm credentials are ready.
+- **Empty `/model` list:** Confirm you completed `/login` or exported the provider's API key in the same shell. Run `atomic auth check --provider PROVIDER_ID` (replacing `PROVIDER_ID` with a provider such as `anthropic` or `openai`) to confirm credentials are ready.
 - **Project `AGENTS.md` ignored:** Atomic skips repository instructions until you trust the project. Run `/trust` inside Atomic or pass `--approve` (`-a`) in non-interactive runs. See [Security](/security).
 
 ## Next steps
