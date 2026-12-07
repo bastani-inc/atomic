@@ -89,6 +89,8 @@ export function registerIntercomOverlay(atomic: ExtensionAPI, deps: OverlayDeps)
         timestamp: Date.now(),
       });
       deps.notifyIfLive(ctx, `Message sent to ${targetLabel}`, "info", overlayGeneration);
+    } else if (result?.unconfirmed) {
+      deps.notifyIfLive(ctx, result.unconfirmed, "warning", overlayGeneration);
     }
   }
 

@@ -2,6 +2,7 @@ import type { Component, TUI } from "@bastani/atomic-tui";
 import { clickableKeysHint, type KeyId, truncateToWidth, visibleWidth } from "@bastani/atomic-tui";
 import type { KeybindingsManager, Theme } from "@bastani/atomic";
 import type { IntercomClient } from "../broker/client.js";
+import { outcomeUnknownResult, undeliveredText } from "../send-outcome-text.js";
 import type { SessionInfo } from "../types.js";
 import { terminalSafeLabel } from "./terminal-text.js";
 
@@ -31,6 +32,8 @@ export interface ComposeResult {
   sent: boolean;
   messageId?: string;
   text?: string;
+  /** The message may have reached its recipient, which Intercom could not confirm: what to tell the user. */
+  unconfirmed?: string;
 }
 
 export class ComposeOverlay implements Component {
@@ -115,6 +118,15 @@ export class ComposeOverlay implements Component {
       });
 
       if (!result.delivered) {
+        // It may have arrived: the overlay closes with that said, instead of offering the same text to send again.
+        if (outcomeUnknownResult(result)) {
+          const unconfirmed = {
+            sent: false,
+            unconfirmed: undeliveredText("Message", this.targetLabel, result.reason ?? "", true),
+          };
+          this.done(unconfirmed);
+          return unconfirmed;
+        }
         this.error = result.reason ?? "Message not delivered. Session may not exist or has disconnected.";
         this.sending = false;
         this.tui.requestRender();

@@ -264,7 +264,7 @@ When an expand hint appears after resuming a subagent, press `Ctrl+O` (or your c
 
 #### Messages that resume a finished subagent
 
-Any session allowed to message a subagent under Intercom group and reach rules can wake it. A single-target `intercom` `send` or `ask` to a completed or failed subagent returns immediately with `queued: true`, and the launching session resumes the subagent to handle the message. Calling `subagent({ action: "resume", id: "<intercom-name>", message })` for a subagent launched by another session sends `message` through that same wake queue.
+Any session allowed to message a subagent under Intercom group and reach rules can wake it. A single-target `intercom` `send` or `ask` to a completed or failed subagent returns immediately with `queued: true`, and the launching session resumes the subagent to handle the message. Calling `subagent({ action: "resume", id: "<intercom-name>", message })` for a subagent launched by another session sends `message` through that same wake queue. If Intercom can't confirm that the message reached the subagent, the result says the message may still arrive and resume it. Check with the subagent before resuming it again, because a new resume sends the message again.
 
 Messages to a paused or quit subagent wait in a durable queue without resuming it until the launching session continues it. Message-triggered resumes are capped at six resumes in 10 minutes and chain depth 4 (see [Messages that resume a finished subagent](/intercom/reference#messages-that-resume-a-finished-subagent)).
 

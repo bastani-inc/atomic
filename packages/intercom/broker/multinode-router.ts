@@ -3863,15 +3863,16 @@ export class MultiNodeRouter {
 		} catch (error) {
 			this.report(error);
 			if (this.closed) return;
+			// A row that may deliver the message may have been saved: whether it arrives is unknown, not "nothing was sent",
+			// and delivering it here as well could deliver it twice.
+			if (this.mayHaveSaved.has(request.clientMessage)) {
+				this.failOutcomeUnknown(request, SAVED_SEND_STORAGE_UNAVAILABLE_REASON);
+				return;
+			}
 			// Local delivery does not depend on the shared database (spec §8).
 			if (request.localTarget !== undefined) {
 				const remainingMs = Math.max(0, startedAt + LOCAL_RETRY_LOOKUP_BOUND_MS - performance.now());
 				await this.deliverLocally(request, request.localTarget, ticket, remainingMs, openingDeadlineAt);
-				return;
-			}
-			// A row that may deliver the message may have been saved: whether it arrives is unknown, not "nothing was sent".
-			if (this.mayHaveSaved.has(request.clientMessage)) {
-				this.failOutcomeUnknown(request, SAVED_SEND_STORAGE_UNAVAILABLE_REASON);
 				return;
 			}
 			this.fail(request, SHARED_STORAGE_UNAVAILABLE_REASON, request.requirePendingReply ? "session_not_found" : undefined);

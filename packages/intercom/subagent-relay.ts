@@ -16,6 +16,7 @@ import {
 import { InMemoryDeliveredMessageCache } from "./broker/delivered-message-cache.js";
 import { buildSendSignature } from "./broker/send-signature.js";
 import { emitGlobalTerminalOrderingBarrier } from "./terminal-ordering-barrier.js";
+import { outcomeUnknownResult, undeliveredText } from "./send-outcome-text.js";
 
 interface SubagentRelayDeps {
   runtimeGeneration(): number;
@@ -284,13 +285,17 @@ export function registerSubagentRelay(atomic: ExtensionAPI, deps: SubagentRelayD
           ...(parsed.requestId ? { messageId: parsed.requestId } : {}),
         });
         if (!relayStillLive()) {
-          acknowledgeResult(options, parsed.requestId, result.delivered);
+          acknowledgeResult(options, parsed.requestId, result.delivered, undefined, outcomeUnknownResult(result));
           return;
         }
         if (!result.delivered) {
-          const error = new Error(result.reason ?? "Session may not exist or has disconnected.");
+          // A send whose outcome is unknown may have reached its recipient: acknowledged unconfirmed, so its caller
+          // does not also return the result inline.
+          const unknown = outcomeUnknownResult(result);
+          const reason = result.reason ?? "Session may not exist or has disconnected.";
+          const error = new Error(unknown ? undeliveredText("Message", parsed.to, reason, true) : reason);
           await recordSubagentDeliveryErrorSafely(options.errorEntryType, parsed.to, parsed.message, error);
-          acknowledgeResult(options, parsed.requestId, false, error);
+          acknowledgeResult(options, parsed.requestId, false, error, unknown);
           return;
         }
         acknowledgeResult(options, parsed.requestId, true);

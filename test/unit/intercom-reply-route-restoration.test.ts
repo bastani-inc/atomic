@@ -221,6 +221,61 @@ test("a client resolves a send whose message may have reached its recipient as o
 	});
 });
 
+test("a client resolves a send that may have reached its recipient as outcome_unknown, whatever refusal the answer also names", async () => {
+	const { client, frames, receive } = connectedClient();
+	const forwarded = client.send("asker", { text: "port 8080", messageId: "maybe-conflict" });
+	const rerouted = client.send("asker", { text: "port 8080", messageId: "maybe-route", replyTo: "question" });
+	const reason = "Intercom could not durably confirm the forwarded operation; refusing a possibly unsafe retry";
+	receive({
+		type: "delivery_failed",
+		messageId: "maybe-conflict",
+		attemptId: frames[0]?.attemptId,
+		reason,
+		outcomeUnknown: true,
+		reasonCode: "message_id_conflict",
+	});
+	receive({
+		type: "delivery_failed",
+		messageId: "maybe-route",
+		attemptId: frames[1]?.attemptId,
+		reason,
+		outcomeUnknown: true,
+		routeUnavailable: true,
+	});
+	assert.deepEqual(await forwarded, { id: "maybe-conflict", delivered: false, reason, reasonCode: "outcome_unknown" });
+	assert.deepEqual(await rerouted, { id: "maybe-route", delivered: false, reason, reasonCode: "outcome_unknown" });
+});
+
+test("a message the broker forwarded before another send took its id is reported as outcome unknown, not as a conflict", async () => {
+	const recipient = session("asker");
+	const sender = session("replier");
+	const sessions = new Map([
+		[recipient.info.id, recipient],
+		[sender.info.id, sender],
+	]);
+	const cache = new DeliveredMessageCache();
+	// Another send took the message's id while the broker was forwarding it.
+	vi.spyOn(cache, "accept").mockReturnValueOnce("conflict");
+	const { client, frames, receive } = connectedClient();
+	const sent = client.send("asker", { text: "port 8080", messageId: "forwarded-1" });
+	const writes: Array<{ to: net.Socket; frame: BrokerMessage }> = [];
+	handleBrokerSend(sender.socket, frames[0] as never, sender.info.id, sessions, cache, (to, frame) => {
+		writes.push({ to, frame });
+		return true;
+	});
+	assert.deepEqual(
+		writes.filter(({ to }) => to === recipient.socket).map(({ frame }) => frame.type),
+		["message"],
+		"the message reached its recipient",
+	);
+	const answer = writes.find(({ to }) => to === sender.socket)?.frame;
+	assert.ok(answer?.type === "delivery_failed");
+	receive(answer);
+	const result = await sent;
+	assert.equal(result.delivered, false);
+	assert.equal(result.reasonCode, "outcome_unknown", `reported as refused: ${result.reasonCode}`);
+});
+
 test("a client resolves an ordinary refusal without a reason code (#5101)", async () => {
 	const { client, frames, receive } = connectedClient();
 	const sent = client.send("asker", { text: "port 8080", messageId: "reply-1", replyTo: "question" });
