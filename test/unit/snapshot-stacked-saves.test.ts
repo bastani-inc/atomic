@@ -11,6 +11,7 @@ import {
 	rmSync,
 	statSync,
 	unlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,6 +26,8 @@ import {
 } from "@bastani/atomic";
 import { afterEach, describe, test } from "vitest";
 import {
+	collectSnapshotStoreGarbage,
+	dataObjectKey,
 	openSnapshotObjectStore,
 	type SnapshotObjectStore,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
@@ -50,6 +53,11 @@ const canMountXfs =
 	spawnSync("which", ["fsfreeze"], { stdio: "ignore" }).status === 0;
 
 const IMAGE_BYTES = 512 * 1024 * 1024;
+/** A folder on another file system than the XFS one, for a base cache the image can't share blocks with. */
+const otherFileSystemRoot =
+	xfsRoot === undefined
+		? undefined
+		: [tmpdir(), "/dev/shm"].find((dir) => existsSync(dir) && statSync(dir).dev !== statSync(xfsRoot).dev);
 const tempDirs: string[] = [];
 const mounts: string[] = [];
 const stores: SnapshotObjectStore[] = [];
@@ -69,7 +77,7 @@ function machine(
 	root: string,
 	name: string,
 	storeDir: string,
-	settings: { readonly baseCacheDir?: string; readonly maxDiffBytes?: number } = {},
+	settings: { readonly baseCacheDir?: string; readonly maxDiffBytes?: number; readonly keepGenerations?: number } = {},
 ) {
 	const agentDir = join(root, name, "agent");
 	mkdirSync(agentDir, { recursive: true });
@@ -80,6 +88,7 @@ function machine(
 		imageDir: join(root, name, "images"),
 		imageSizeBytes: IMAGE_BYTES,
 		...(settings.maxDiffBytes !== undefined ? { maxDiffBytes: settings.maxDiffBytes } : {}),
+		...(settings.keepGenerations !== undefined ? { keepGenerations: settings.keepGenerations } : {}),
 	};
 	const common = { snapshots, agentDir, env: {} };
 	return {
@@ -289,6 +298,20 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		const wt = t.mount("wt-b");
 		const woke = await restoreSnapshot({ cwd: wt, chain: "wake-write", ...t.a.common });
 		assert.equal(woke.status, "restored", JSON.stringify(woke));
+		// The wake keeps only the copy it took before mounting: exactly the head's image. A copy taken after the mount
+		// could hold a write made before it, which then would never count as unsaved.
+		const stateDir = await t.a.stateDir(wt);
+		const binding = JSON.parse(readFileSync(join(stateDir, CHECKPOINT_BINDING_FILENAME), "utf8")) as {
+			parent?: string;
+			idle?: string;
+		};
+		assert.equal(binding.idle, undefined, "no copy of the mounted image");
+		assert.ok(binding.parent);
+		assert.equal(
+			sha256File(join(stateDir, binding.parent)),
+			(await manifestOf(t.store, saved.snapshotId)).diff.targetRawSha256,
+			"the kept copy is the head's image byte for byte",
+		);
 		writeFileSync(join(wt, "right-after-wake.txt"), "written as the wake finished\n");
 		const head = await snapshotHead({ cwd: wt, chain: "wake-write", ...t.a.common });
 		assert.equal(head.saved, false, "the write is unsaved");
@@ -315,20 +338,87 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		await assertGenerationsRebuild(t.store, ids, t.prepared.localBasePath, join(t.root, "rebuilt"));
 	}, 180_000);
 
-	test("with the base cache on another file system, every save stores one diff against the base", async () => {
-		const otherFileSystem = mkdtempSync(join(tmpdir(), "atomic-stack-bases-"));
-		tempDirs.push(otherFileSystem);
-		const t = await setUp("atomic-stack-bases-xfs-", { baseCacheDir: otherFileSystem });
+	test.skipIf(otherFileSystemRoot === undefined)(
+		"with the base cache on another file system, every save stores one diff against the base",
+		async () => {
+			const otherFileSystem = mkdtempSync(join(otherFileSystemRoot!, "atomic-stack-bases-"));
+			tempDirs.push(otherFileSystem);
+			const t = await setUp("atomic-stack-bases-xfs-", { baseCacheDir: otherFileSystem });
+			const wt = t.mount("wt");
+			await t.init(wt, "bases");
+			const ids: string[] = [];
+			for (const name of ["a.txt", "b.txt", "c.txt"]) {
+				writeFileSync(join(wt, name), `${name}\n`);
+				const saved = await t.a.save(wt, "bases");
+				ids.push(saved.snapshotId);
+				assert.equal((await manifestOf(t.store, saved.snapshotId)).version, 3, name);
+			}
+			await assertGenerationsRebuild(t.store, ids, t.prepared.localBasePath, join(t.root, "rebuilt"));
+		},
+		180_000,
+	);
+
+	test("a collection that runs while a save stacks on layers retention dropped keeps every layer", async () => {
+		const t = await setUp("atomic-stack-gc-xfs-", { keepGenerations: 2 });
 		const wt = t.mount("wt");
-		await t.init(wt, "bases");
-		const ids: string[] = [];
+		await t.init(wt, "gc");
 		for (const name of ["a.txt", "b.txt", "c.txt"]) {
 			writeFileSync(join(wt, name), `${name}\n`);
-			const saved = await t.a.save(wt, "bases");
-			ids.push(saved.snapshotId);
-			assert.equal((await manifestOf(t.store, saved.snapshotId)).version, 3, name);
+			await t.a.save(wt, "gc");
 		}
-		await assertGenerationsRebuild(t.store, ids, t.prepared.localBasePath, join(t.root, "rebuilt"));
+		// Every object is past the grace period, and one no generation names gives the collection something to delete.
+		const orphan = Buffer.from("named by no generation\n");
+		const orphanSha = createHash("sha256").update(orphan).digest("hex");
+		await t.store.putIfAbsent(dataObjectKey(orphanSha), orphan, { sha256: orphanSha, size: orphan.byteLength });
+		const longAgo = new Date(Date.now() - 4 * 3600 * 1000);
+		const backdate = (dir: string): void => {
+			for (const entry of readdirSync(dir, { withFileTypes: true })) {
+				const path = join(dir, entry.name);
+				if (entry.isDirectory()) backdate(path);
+				else utimesSync(path, longAgo, longAgo);
+			}
+		};
+		backdate(join(t.storeDir, "data"));
+
+		// The collection marks, then waits before it deletes anything while the save publishes generation 4.
+		let reachedDelete!: () => void;
+		const atDelete = new Promise<void>((resolveReached) => {
+			reachedDelete = resolveReached;
+		});
+		let release!: () => void;
+		const released = new Promise<void>((resolveReleased) => {
+			release = resolveReleased;
+		});
+		const pausing = new Proxy(t.store, {
+			get(target, property, receiver) {
+				if (property === "deleteMany") {
+					return async (...args: Parameters<SnapshotObjectStore["deleteMany"]>) => {
+						reachedDelete();
+						await released;
+						return target.deleteMany(...args);
+					};
+				}
+				const value = Reflect.get(target, property, receiver);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const collecting = collectSnapshotStoreGarbage(pausing, { graceSeconds: 1800 });
+		await atDelete;
+		writeFileSync(join(wt, "d.txt"), "d\n");
+		const saved = await t.a.save(wt, "gc");
+		release();
+		const collected = await collecting;
+
+		assert.ok(collected.deleted.includes(dataObjectKey(orphanSha)), "the collection deleted what nothing names");
+		const layers = manifestLayers(await manifestOf(t.store, saved.snapshotId));
+		assert.equal(layers.length, 4);
+		for (const chunk of layers.flatMap((layer) => layer.chunks)) {
+			assert.ok(!collected.deleted.includes(chunk.dataKey), `${chunk.dataKey} was kept`);
+			assert.ok(await t.store.head(chunk.dataKey), `${chunk.dataKey} is still stored`);
+		}
+		await assertGenerationsRebuild(t.store, [saved.snapshotId], t.prepared.localBasePath, join(t.root, "rebuilt"));
+		const woke = await restoreSnapshot({ cwd: t.mount("wt-woken"), chain: "gc", ...t.a.common });
+		assert.equal(woke.status, "restored", JSON.stringify(woke));
 	}, 180_000);
 
 	test("a kept copy bound to another snapshot of the head's generation is never stacked on", async () => {
