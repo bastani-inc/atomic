@@ -160,7 +160,6 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 	readonly url: string;
 	readonly cacheNamespace?: string;
 	readonly usesHostCredential?: boolean;
-	readonly ownKeySetting?: string;
 	readonly dataObjectPrefix?: string;
 	/** Present only when the wrapped store has one, so probes fall back to put/get/delete otherwise. */
 	readonly writeProbe?: (payload: Uint8Array, signal?: AbortSignal) => Promise<void>;
@@ -183,7 +182,6 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		this.url = inner.url;
 		this.cacheNamespace = inner.cacheNamespace;
 		this.usesHostCredential = inner.usesHostCredential;
-		this.ownKeySetting = inner.ownKeySetting;
 		this.dataObjectPrefix = inner.dataObjectPrefix;
 		const innerWriteProbe = inner.writeProbe;
 		if (typeof innerWriteProbe === "function") {

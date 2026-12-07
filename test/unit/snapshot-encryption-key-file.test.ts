@@ -53,7 +53,7 @@ describe.skipIf(process.platform === "win32")("the snapshots.encryption.keyFile 
 			const error = await refusal(path);
 			assert.equal(
 				error.summary,
-				`Snapshot encryption key file "${path}", given as snapshots.encryption.keyFile, has mode ${mode.toString(8)}; it must be 600`,
+				`Snapshot encryption key file "${path}" has mode ${mode.toString(8)}; it must be 600`,
 			);
 			assert.equal(error.hint, `Run \`chmod 600 ${path}\`.`);
 		});
@@ -72,10 +72,7 @@ describe.skipIf(process.platform === "win32")("the snapshots.encryption.keyFile 
 		const link = join(dir, "link.key");
 		symlinkSync(target, link);
 		const error = await refusal(link);
-		assert.equal(
-			error.summary,
-			`Snapshot encryption key file "${link}", given as snapshots.encryption.keyFile, is a symbolic link`,
-		);
+		assert.equal(error.summary, `Snapshot encryption key file "${link}" is a symbolic link`);
 		// The hint names the file the link resolves to: on macOS that is under /private/var, since /var is a link.
 		assert.equal(error.hint, `Set snapshots.encryption.keyFile to the file itself: ${realpathSync(target)}`);
 	});
@@ -83,29 +80,20 @@ describe.skipIf(process.platform === "win32")("the snapshots.encryption.keyFile 
 	test("refuses a folder", async () => {
 		const dir = folder();
 		const error = await refusal(dir);
-		assert.equal(
-			error.summary,
-			`Snapshot encryption key file "${dir}", given as snapshots.encryption.keyFile, is not a regular file`,
-		);
+		assert.equal(error.summary, `Snapshot encryption key file "${dir}" is not a regular file`);
 	});
 
 	// /proc/self/mem is a regular 0600 file this process owns that opens, then fails every read from offset 0.
 	test.skipIf(process.platform !== "linux")("refuses a key file that opens but can't be read", async () => {
 		const error = await refusal("/proc/self/mem");
-		assert.equal(
-			error.summary,
-			'Snapshot encryption key file "/proc/self/mem", given as snapshots.encryption.keyFile, could not be read',
-		);
+		assert.equal(error.summary, 'Snapshot encryption key file "/proc/self/mem" could not be read');
 	});
 
 	test("refuses a key file another user owns, naming the chown that fixes it", async () => {
 		const path = keyFile(folder());
 		vi.spyOn(process, "getuid").mockReturnValue(statSync(path).uid + 1);
 		const error = await refusal(path);
-		assert.equal(
-			error.summary,
-			`Snapshot encryption key file "${path}", given as snapshots.encryption.keyFile, is owned by another user`,
-		);
+		assert.equal(error.summary, `Snapshot encryption key file "${path}" is owned by another user`);
 		assert.equal(error.hint, `Run \`sudo chown ${userInfo().username} ${path}\` so that it is yours.`);
 	});
 });
