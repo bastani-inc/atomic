@@ -36,6 +36,16 @@ on:
           - linux-x64
           - windows-x64
           - darwin-arm64
+      block_ms:
+        description: Atomic logs each event-loop stall of this many ms or more (10-1000)
+        required: true
+        default: 50
+        type: number
+      stacks:
+        description: Also sample each stall's stack with Atomic's CPU profiler (slows Atomic a little)
+        required: false
+        default: false
+        type: boolean
       release:
         description: A published release's tag, such as 0.11.0, to test its archives instead of building this ref's
         required: false
@@ -78,6 +88,7 @@ jobs:
           CHILDREN: ${{ inputs.children }}
           MINUTES: ${{ inputs.minutes }}
           CONTEXT_WINDOW: ${{ inputs.context_window }}
+          BLOCK_MS: ${{ inputs.block_ms }}
         run: |
           if [[ "$RELEASE" == v[0-9]* ]]; then
             echo "::error::Atomic's release tags have no leading v: use release=${RELEASE#v}"
@@ -87,16 +98,22 @@ jobs:
             echo "::error::release must be a release tag such as 0.11.0 or 0.11.1-alpha.1, not $RELEASE"
             exit 1
           fi
-          if ! [[ "$CHILDREN" =~ ^[0-9]+$ ]] || (( CHILDREN < 1 || CHILDREN > 200 )); then
+          # Each pattern bounds the digits before bash compares the number: no leading zero, which bash reads as octal,
+          # and no more digits than the largest value has, so the arithmetic can't wrap.
+          if ! [[ "$CHILDREN" =~ ^[1-9][0-9]{0,2}$ ]] || (( CHILDREN < 1 || CHILDREN > 200 )); then
             echo "::error::children must be a whole number from 1 to 200, not $CHILDREN"
             exit 1
           fi
-          if ! [[ "$MINUTES" =~ ^[0-9]+$ ]] || (( MINUTES < 6 || MINUTES > 120 )); then
+          if ! [[ "$MINUTES" =~ ^[1-9][0-9]{0,2}$ ]] || (( MINUTES < 6 || MINUTES > 120 )); then
             echo "::error::minutes must be a whole number from 6 to 120 in CI, not $MINUTES: the job stops after 150 minutes, build included"
             exit 1
           fi
-          if ! [[ "$CONTEXT_WINDOW" =~ ^[0-9]+$ ]] || (( CONTEXT_WINDOW < 32768 || CONTEXT_WINDOW > 10000000 )); then
+          if ! [[ "$CONTEXT_WINDOW" =~ ^[1-9][0-9]{0,7}$ ]] || (( CONTEXT_WINDOW < 32768 || CONTEXT_WINDOW > 10000000 )); then
             echo "::error::context_window must be a whole number from 32768 to 10000000, not $CONTEXT_WINDOW"
+            exit 1
+          fi
+          if ! [[ "$BLOCK_MS" =~ ^[1-9][0-9]{0,3}$ ]] || (( BLOCK_MS < 10 || BLOCK_MS > 1000 )); then
+            echo "::error::block_ms must be a whole number from 10 to 1000, not $BLOCK_MS"
             exit 1
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -297,14 +314,18 @@ jobs:
           CHILDREN: ${{ inputs.children || 20 }}
           MINUTES: ${{ inputs.minutes || 10 }}
           CONTEXT_WINDOW: ${{ inputs.context_window || 65536 }}
+          BLOCK_MS: ${{ inputs.block_ms || 50 }}
+          STACKS: ${{ inputs.stacks && '--stacks' || '' }}
           BIN: ${{ steps.unpack.outputs.bin || steps.unpack-windows.outputs.bin }}
           HEAP_HISTORY: ${{ github.event_name == 'schedule' && format('{0}/delivery-smoke-heap-history.jsonl', runner.temp) || '' }}
         run: |
           history=()
           if [ -n "$HEAP_HISTORY" ]; then history=(--heap-history "$HEAP_HISTORY"); fi
+          stacks=()
+          if [ "$STACKS" = "--stacks" ]; then stacks=(--stacks); fi
           bun run scripts/perf/delivery-smoke/smoke.ts --bin "$BIN" \
             --out "$RUNNER_TEMP/delivery-smoke-out" --children "$CHILDREN" --minutes "$MINUTES" \
-            --context-window "$CONTEXT_WINDOW" "${history[@]}"
+            --context-window "$CONTEXT_WINDOW" --block-ms "$BLOCK_MS" "${history[@]}" "${stacks[@]}"
       - name: Check the nightly heap history
         id: heap-history
         if: ${{ always() && github.event_name == 'schedule' }}
