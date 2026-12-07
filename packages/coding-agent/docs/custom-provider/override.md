@@ -8,7 +8,7 @@ Use this guide when you want an Atomic extension to route a built-in provider th
 
 ## Before you begin
 
-- Create an extension file under `~/.atomic/agent/extensions/<name>/` or `.atomic/extensions/`, or prepare an inline SDK `extensionFactories` entry (see [Author extensions](/extensions/authoring)).
+- Create an extension file under `~/.atomic/agent/extensions/EXTENSION_NAME/` or `.atomic/extensions/`, or prepare an inline SDK `extensionFactories` entry (see [Author extensions](/extensions/authoring)).
 
 ## Proxy or attach headers {#override-existing-provider}
 
