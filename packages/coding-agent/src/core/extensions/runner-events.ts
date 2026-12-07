@@ -8,6 +8,7 @@ import {
 	type NormalizedBuildSystemPromptOptions,
 	normalizeBuildSystemPromptOptions,
 } from "../system-prompt.ts";
+import { runInputHookCallback } from "../user-message-origin.js";
 import { startupRegistrationTokens } from "./loader-bindings.ts";
 import type {
 	AgentBeforeSettleEvent,
@@ -731,7 +732,7 @@ export async function runInputHandlers(
 					streamingBehavior,
 				};
 				const result = (await runCallback({ kind: "extension.hook", name: event.type, sourcePath: ext.path }, () =>
-					handler(event, ctx),
+					runInputHookCallback(() => handler(event, ctx)),
 				)) as InputEventResult | undefined;
 				if (result?.action === "handled") return result;
 				if (result?.action === "transform") {

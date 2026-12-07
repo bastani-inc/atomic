@@ -1,4 +1,5 @@
 import { asyncScope } from "./async-scope.ts";
+import { runInputHooksOf } from "./user-message-origin.js";
 
 export type QueuedInputLane = "steer" | "followUp";
 
@@ -73,8 +74,12 @@ export function reserveQueuedInputAdmission(
 	};
 }
 
-export function runInputHook<T>(hook: () => Promise<T>): Promise<T> {
-	return insideInputHook.run(true, hook);
+/**
+ * Runs the input hooks of a prompt, or of queued input, that was sent as `originSendId` (none: no prompt's): each runs
+ * with its own prompt scope, so what a hook sends belongs to that input, never to a prompt whose hook sent it.
+ */
+export function runInputHook<T>(originSendId: string | undefined, hook: () => Promise<T>): Promise<T> {
+	return insideInputHook.run(true, () => runInputHooksOf(originSendId, hook));
 }
 
 /** Whether the caller runs inside an input hook, which may await the input it submits. */

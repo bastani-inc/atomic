@@ -322,6 +322,8 @@ export interface AgentSessionMethodSurface extends AgentSessionQueuePauseControl
 	_enqueueInterruptCustomMessage<T>(message: CustomMessage<T>, options?: SendMessageOptions): Promise<void>;
 	_sendInterruptCustomMessageNow<T>(message: CustomMessage<T>, options?: SendMessageOptions): Promise<void>;
 	_ensureActiveInterruptQueueHold(): InterruptQueueHold;
+	/** Pause the queue for good: a host that takes no more turns, such as a print run whose prompts are done. */
+	_sealQueuedMessages(): void;
 	_restoreAndClearActiveInterruptQueueHold(): void;
 	_queueAgentMessage(message: AgentMessage, delivery: "steer" | "followUp" | "interrupt"): void;
 	_drainQueuedAgentMessages(): DrainedAgentQueues;
@@ -676,6 +678,7 @@ export interface AgentSessionInternalSurface extends AgentSessionMethodSurface, 
 	_cacheWarmer?: import("./cache-warmer.ts").CacheWarmer;
 	_activeInterruptQueueHold: InterruptQueueHold | undefined;
 	_queuedMessagesPaused: boolean;
+	_queuedMessagesSealed: boolean;
 	_queuedMessagesPauseAbortBoundary: Promise<void> | undefined;
 	_admittedQueuedMessageAwaitingReply: string | undefined;
 	_admittedRecoveryTurn: Promise<void> | undefined;
