@@ -305,11 +305,9 @@ export async function fetchSnapshotBase(
 				retryable: false,
 			});
 		}
-		// The cache folder as it really is. Atomic makes the folders it writes in there itself (one per store, and `.tmp`),
-		// and won't follow a link among them, so everything the cache writes stays inside this one folder.
-		const cacheDir = await realBaseCacheDir(config.baseCacheDir);
-		await refuseLinksInBaseCache(cacheDir, [storeBaseCacheDir(cacheDir, store), join(cacheDir, ".tmp")]);
-		const placed = await ownerOnlyOutputPath(output, cacheDir);
+		const uid = linuxUserOrRefuse(output);
+		const cacheDir = await ownerOnlyBaseCache(config.baseCacheDir, store, uid);
+		const placed = await ownerOnlyOutputPath(output, cacheDir, uid);
 		if (await holdsExactReadOnlyBase(placed, base, options.signal)) {
 			return { base, path: placed, cacheHit: true, alreadyPresent: true };
 		}
@@ -327,24 +325,22 @@ export async function fetchSnapshotBase(
 }
 
 /**
- * The base cache folder with the links in the part of it that exists resolved: the real path of its longest existing
- * prefix, then the rest as given. Refuses a link on the way to something that doesn't exist: making a folder could
- * bring it to life and move the base cache somewhere this path doesn't show.
+ * The base cache folder as it really is, once it is known that everything the cache writes stays inside it and that no
+ * one but this user or root can change where that is. The part of the folder that exists, with its links resolved, and
+ * each folder above it, must let no one else rename entries in them, on a file system whose modes show every grant; the
+ * rest of the path, and the folders Atomic makes in the cache itself (one per storage, and `.tmp`), must not be links,
+ * and those that exist are checked the same way. Refuses before anything is made in the cache.
  */
-async function realBaseCacheDir(baseCacheDir: string): Promise<string> {
+async function ownerOnlyBaseCache(baseCacheDir: string, store: SnapshotObjectStore, uid: number): Promise<string> {
 	const rest: string[] = [];
-	for (let at = resolve(baseCacheDir); ; at = dirname(at)) {
+	let existing: string | undefined;
+	for (let at = resolve(baseCacheDir); existing === undefined; at = dirname(at)) {
 		try {
-			return join(await realpath(at), ...rest);
+			existing = await realpath(at);
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			if ((code !== "ENOENT" && code !== "ENOTDIR") || dirname(at) === at) throw error;
-			if (
-				await lstat(at).then(
-					(st) => st.isSymbolicLink(),
-					() => false,
-				)
-			) {
+			if (await isLink(at)) {
 				throw new SnapshotError({
 					code: "invalid-setting",
 					message:
@@ -357,27 +353,47 @@ async function realBaseCacheDir(baseCacheDir: string): Promise<string> {
 			rest.unshift(basename(at));
 		}
 	}
-}
-
-/** Refuses a link at any of `folders`, the folders Atomic makes in the base cache itself. */
-async function refuseLinksInBaseCache(baseCacheDir: string, folders: readonly string[]): Promise<void> {
-	for (const folder of folders) {
-		if (
-			await lstat(folder).then(
-				(st) => st.isSymbolicLink(),
-				() => false,
-			)
-		) {
+	const cacheDir = join(existing, ...rest);
+	const refuse = cachingIn(cacheDir);
+	for (let current = existing; ; current = dirname(current)) {
+		assertOnlyOwnerRenamesIn(current, await lstat(current), uid, refuse);
+		const fileSystem = (await statfs(current)).type;
+		if (!MODE_ONLY_FILE_SYSTEMS.has(fileSystem)) {
+			throw refuse(
+				`"${current}" is on a file system (type 0x${fileSystem.toString(16)}) whose permissions its mode may not show; ` +
+					`Atomic keeps a base cache it vouches for only on ${[...MODE_ONLY_FILE_SYSTEMS.values()].join(", ")}`,
+			);
+		}
+		if (dirname(current) === current) break;
+	}
+	for (const folder of [cacheDir, storeBaseCacheDir(cacheDir, store), join(cacheDir, ".tmp")]) {
+		const st = await lstat(folder).catch((error: NodeJS.ErrnoException) => {
+			if (error.code === "ENOENT") return undefined;
+			throw error;
+		});
+		if (st === undefined) continue;
+		if (st.isSymbolicLink()) {
 			throw new SnapshotError({
 				code: "invalid-setting",
 				message:
-					`"${folder}" in the base cache folder "${baseCacheDir}" is a link. Atomic makes the folders in the base ` +
+					`"${folder}" in the base cache folder "${cacheDir}" is a link. Atomic makes the folders in the base ` +
 					"cache itself and doesn't follow a link among them, so it can't tell where the cache would write. " +
-					`Remove the link; Atomic makes the folder again when it needs it.`,
+					"Remove the link; Atomic makes the folder again when it needs it.",
 				retryable: false,
 			});
 		}
+		assertOnlyOwnerRenamesIn(folder, st, uid, refuse);
 	}
+	return cacheDir;
+}
+
+/** Whether `path` is a link. Only a path that can't be there (`ENOENT`, `ENOTDIR`) counts as no link; any other error is thrown. */
+async function isLink(path: string): Promise<boolean> {
+	return lstat(path).then(
+		(st) => st.isSymbolicLink(),
+		(error: NodeJS.ErrnoException) =>
+			error.code === "ENOENT" || error.code === "ENOTDIR" ? false : Promise.reject(error),
+	);
 }
 
 /**
@@ -448,19 +464,58 @@ function assertOnlyOwnerRenamesIn(
 	folder: string,
 	st: { readonly uid: number; readonly mode: number; isDirectory(): boolean },
 	uid: number,
-	placedIn: string,
+	refuse: FolderRefusal,
 ): void {
-	if (!st.isDirectory()) throw unsafeFetchFolder(placedIn, `"${folder}" is not a folder`);
-	if (st.uid !== uid && st.uid !== 0) {
-		throw unsafeFetchFolder(placedIn, `"${folder}" belongs to another user, who can rename files in it`);
-	}
+	if (!st.isDirectory()) throw refuse(`"${folder}" is not a folder`);
+	if (st.uid !== uid && st.uid !== 0) throw refuse(`"${folder}" belongs to another user, who can rename files in it`);
 	if ((st.mode & 0o022) !== 0 && (st.mode & 0o1000) === 0) {
+		throw refuse(`Other users can rename files in "${folder}" (its group or others can write to it)`, folder);
+	}
+}
+
+/** Builds the refusal for a folder Atomic can't vouch for; `writable` names a folder `chmod go-w` would fix. */
+type FolderRefusal = (reason: string, writable?: string) => SnapshotError;
+
+/** The refusals for a folder on the way to the output. */
+function placingIn(placedIn: string): FolderRefusal {
+	return (reason, writable) =>
+		writable === undefined
+			? unsafeFetchFolder(placedIn, reason)
+			: unsafeFetchFolder(
+					placedIn,
+					reason,
+					`Run \`chmod go-w -- ${shellWord(writable)}\` or use a folder that only you (or root) can change`,
+				);
+}
+
+/** The refusals for a folder of the base cache, or one above it. */
+function cachingIn(baseCacheDir: string): FolderRefusal {
+	return (reason, writable) =>
+		new SnapshotError({
+			code: "invalid-setting",
+			message:
+				`${reason}, so Atomic can't vouch for what it writes in the base cache folder "${baseCacheDir}". ` +
+				(writable === undefined
+					? "Use a base cache folder that only you (or root) can change."
+					: `Run \`chmod go-w -- ${shellWord(writable)}\` or use a base cache folder that only you (or root) can change.`),
+			retryable: false,
+		});
+}
+
+/**
+ * This user's ID, on Linux. Elsewhere refuses: macOS ACLs and Windows ACLs can grant renames that a folder's mode
+ * doesn't show, so Atomic can't vouch for a folder there.
+ */
+function linuxUserOrRefuse(output: string): number {
+	const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+	// On Linux a folder's mode shows every grant (a POSIX ACL's mask shows in the group bits).
+	if (process.platform !== "linux" || uid === undefined) {
 		throw unsafeFetchFolder(
-			placedIn,
-			`Other users can rename files in "${folder}" (its group or others can write to it)`,
-			`Run \`chmod go-w -- ${shellWord(folder)}\` or use a folder that only you (or root) can change`,
+			dirname(output),
+			"Atomic checks who may change a folder only on Linux, where its mode shows every grant",
 		);
 	}
+	return uid;
 }
 
 /**
@@ -468,19 +523,9 @@ function assertOnlyOwnerRenamesIn(
  * once that folder and each folder above it are known to let no one but this user or root rename entries in them.
  * Missing folders are made one at a time, each inside a folder that passed that check, and are checked in turn. Every
  * later step uses the path returned here, so no link along the given spelling can redirect it. An output that leads
- * into `baseCacheDir` (resolved by `realBaseCacheDir`) is refused before any folder is made. Other systems
- * refuse: their ACLs can grant renames that a folder's mode doesn't show.
+ * into `baseCacheDir` (as `ownerOnlyBaseCache` resolved it) is refused before any folder is made.
  */
-async function ownerOnlyOutputPath(output: string, baseCacheDir: string): Promise<string> {
-	const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
-	// On Linux a folder's mode shows every grant (a POSIX ACL's mask shows in the group bits). macOS ACLs and Windows
-	// ACLs can grant renames the mode doesn't show, so there Atomic can't vouch for the folder.
-	if (process.platform !== "linux" || uid === undefined) {
-		throw unsafeFetchFolder(
-			dirname(output),
-			"Atomic checks who may change a folder only on Linux, where its mode shows every grant",
-		);
-	}
+async function ownerOnlyOutputPath(output: string, baseCacheDir: string, uid: number): Promise<string> {
 	const missing: string[] = [];
 	let existing = dirname(output);
 	let real: string | undefined;
@@ -499,7 +544,7 @@ async function ownerOnlyOutputPath(output: string, baseCacheDir: string): Promis
 	// Before any folder is made: with links resolved, the output must not lead into the base cache.
 	refuseOutputInBaseCache(join(real, ...missing, basename(output)), baseCacheDir);
 	for (let current = real; ; current = dirname(current)) {
-		assertOnlyOwnerRenamesIn(current, await lstat(current), uid, real);
+		assertOnlyOwnerRenamesIn(current, await lstat(current), uid, placingIn(real));
 		const fileSystem = (await statfs(current)).type;
 		if (!MODE_ONLY_FILE_SYSTEMS.has(fileSystem)) {
 			throw unsafeFetchFolder(
@@ -516,7 +561,7 @@ async function ownerOnlyOutputPath(output: string, baseCacheDir: string): Promis
 		await mkdir(folder, { mode: 0o755 }).catch((error: NodeJS.ErrnoException) => {
 			if (error.code !== "EEXIST") throw error;
 		});
-		assertOnlyOwnerRenamesIn(folder, await lstat(folder), uid, folder);
+		assertOnlyOwnerRenamesIn(folder, await lstat(folder), uid, placingIn(folder));
 	}
 	return join(folder, basename(output));
 }

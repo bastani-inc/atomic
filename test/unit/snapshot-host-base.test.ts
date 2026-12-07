@@ -1066,6 +1066,118 @@ describe("fetching the base a host expects", () => {
 	);
 
 	test.skipIf(!canPlaceFetchedBase)(
+		"refuses a base cache folder others could change, or a folder of its own in it, before it makes or downloads anything",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
+			const { base, store } = await published(sandbox);
+			const root = realpathSync(sandbox.root);
+			const out = join(root, "out");
+			const fetchWith = (baseCacheDir: string) =>
+				fetchSnapshotBase({
+					snapshots: { storage: sandbox.storeUrl, baseCacheDir },
+					agentDir: sandbox.agentDir,
+					env: {},
+					output: join(out, "b.img"),
+					expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+				});
+			const refused = (message: string) => (error: unknown) =>
+				isSnapshotError(error) &&
+				error.code === "invalid-setting" &&
+				error.retryable === false &&
+				error.message === message;
+			// The cache folder, and the folder for this storage in it, each writable by its group.
+			const shared = join(root, "shared-cache");
+			mkdirSync(shared);
+			chmodSync(shared, 0o775);
+			const sharedStore = join(root, "shared-store-cache");
+			mkdirSync(sharedStore, { mode: 0o755 });
+			chmodSync(sharedStore, 0o755);
+			const storeFolder = baseCacheDirForStore(sharedStore, store.url);
+			mkdirSync(storeFolder);
+			chmodSync(storeFolder, 0o775);
+			for (const [cacheDir, writable] of [
+				[shared, shared],
+				[sharedStore, storeFolder],
+			]) {
+				await assert.rejects(
+					fetchWith(cacheDir),
+					refused(
+						`Other users can rename files in "${writable}" (its group or others can write to it), so Atomic can't vouch for what it writes in the base cache folder "${cacheDir}". Run \`chmod go-w -- '${writable}'\` or use a base cache folder that only you (or root) can change.`,
+					),
+				);
+			}
+			// A cache folder on a file system whose permissions its mode may not show.
+			await assert.rejects(
+				fetchWith(join("/proc", "atomic-base-cache")),
+				refused(
+					'"/proc" is on a file system (type 0x9fa0) whose permissions its mode may not show; Atomic keeps a base cache it vouches for only on ext2, ext3 or ext4, XFS, btrfs, tmpfs, so Atomic can\'t vouch for what it writes in the base cache folder "/proc/atomic-base-cache". Use a base cache folder that only you (or root) can change.',
+				),
+			);
+			assert.deepEqual([readdirSync(shared), readdirSync(storeFolder), existsSync(out)], [[], [], false]);
+		},
+	);
+
+	test.skipIf(!canPlaceFetchedBase)(
+		"makes the base cache's folders 0755 less the umask, so a umask that lets the group write doesn't refuse them",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
+			const { base, store } = await published(sandbox);
+			const root = realpathSync(sandbox.root);
+			const baseCacheDir = join(root, "fresh-cache");
+			const fetchTo = (output: string) =>
+				fetchSnapshotBase({
+					snapshots: { storage: sandbox.storeUrl, baseCacheDir },
+					agentDir: sandbox.agentDir,
+					env: {},
+					output,
+					expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+				});
+			const previous = process.umask(0o002);
+			try {
+				await fetchTo(join(root, "first", "b.img"));
+				// A second fetch checks the folders the first one made.
+				assert.equal((await fetchTo(join(root, "second", "b.img"))).cacheHit, true);
+			} finally {
+				process.umask(previous);
+			}
+			const modes = [baseCacheDir, baseCacheDirForStore(baseCacheDir, store.url), join(baseCacheDir, ".tmp")].map(
+				(folder) => statSync(folder).mode & 0o7777,
+			);
+			assert.deepEqual(modes, [0o755, 0o755, 0o755]);
+		},
+	);
+
+	test.skipIf(!canPlaceFetchedBase || runsAsRoot)(
+		"reports the error it gets looking for the base cache's own folders as it is, before it makes or downloads anything",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
+			const { base } = await published(sandbox);
+			const root = realpathSync(sandbox.root);
+			const sealed = join(root, "sealed-cache");
+			mkdirSync(sealed);
+			chmodSync(sealed, 0o600);
+			try {
+				await assert.rejects(
+					fetchSnapshotBase({
+						snapshots: { storage: sandbox.storeUrl, baseCacheDir: sealed },
+						agentDir: sandbox.agentDir,
+						env: {},
+						output: join(root, "out", "b.img"),
+						expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+					}),
+					(error) => {
+						const failed = error as NodeJS.ErrnoException;
+						return !isSnapshotError(error) && failed.code === "EACCES" && failed.syscall === "lstat";
+					},
+				);
+			} finally {
+				chmodSync(sealed, 0o755);
+			}
+			assert.deepEqual([readdirSync(sealed), existsSync(join(root, "out"))], [[], false]);
+		},
+	);
+
+	test.skipIf(!canPlaceFetchedBase)(
 		"a socket at the output, there from the start or put there while a fetch downloads, is refused and kept",
 		async () => {
 			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
