@@ -13,13 +13,15 @@ import { SESSION_WORK_DRAIN_MS, SessionWorkUnsettledError } from "../src/core/se
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import type { ChatRecord, SessionChatRecords } from "../src/core/storage/session/chat-records.ts";
+import { waitForWindowsDirectorySecurityReadsForTesting } from "../src/core/tools/windows-directory-security.ts";
 import { createHarness } from "./suite/harness.js";
 import { createTestResourceLoader } from "./utilities.ts";
 
 const NO_BUILTINS = { subagents: false, mcp: false, "web-access": false, intercom: false } as const;
 /**
  * Event-loop turns given to disposal before its bound passes. Every shutdown step before the wait for display records
- * settles without file access here, so this only lets the I/O of a later step finish in a revision that does not wait.
+ * settles without file access here (the session loads no shell startup files, and its Windows folder checks end
+ * before the clock is faked), so this only lets the I/O of a later step finish in a revision that does not wait.
  */
 const UNTIL_WAITING_TURNS = 1_000;
 
@@ -162,6 +164,9 @@ async function stoppedDuringRetry(hold: () => Promise<void>) {
 
 /** Disposes `session` with its shutdown bound on a fake clock, passes the bound, and returns how disposal ended. */
 async function disposeAcrossTheBound(session: AgentSession): Promise<unknown> {
+	// On Windows a new session checks who owns its temporary folder in the background, and disposal waits for that
+	// check before the notice lines: it ends in real time first.
+	await waitForWindowsDirectorySecurityReadsForTesting();
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
 	try {
 		const outcome = session.dispose().then(
