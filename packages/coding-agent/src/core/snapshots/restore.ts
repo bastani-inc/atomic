@@ -396,8 +396,8 @@ export interface InternalRestoreSnapshotOptions extends RestoreSnapshotOptions {
 	 */
 	readonly attachDisk?: boolean;
 	/**
-	 * Set for an RPC command (`rollback_snapshot`, `fork_snapshot`): RPC takes no `force`, so a refusal that a detached
-	 * worktree would avoid names the RPC step that detaches it.
+	 * Set for RPC `rollback_snapshot`: RPC takes no `force`, so a refusal that a detached worktree would avoid names the
+	 * RPC step that detaches it.
 	 */
 	readonly overRpc?: boolean;
 	/**
@@ -655,7 +655,7 @@ export async function rollbackSnapshotInternal(
 	options: RollbackSnapshotOptions &
 		SnapshotCliLayerOptions &
 		SnapshotSessionChainOptions & {
-			/** Asked for by an RPC command (see `InternalRestoreSnapshotOptions.overRpc`). */
+			/** Asked for by RPC `rollback_snapshot` (see `InternalRestoreSnapshotOptions.overRpc`). */
 			readonly overRpc?: boolean;
 		},
 ): Promise<SnapshotRestoreReport> {
@@ -2551,8 +2551,6 @@ async function restoreSnapshotAttempt(
 export interface InternalForkSnapshotOptions extends ForkSnapshotOptions, SnapshotCliLayerOptions {
 	/** A session's RPC layer, apart from its SDK options, for a fork an RPC command asks for. */
 	readonly rpc?: SnapshotSdkOptions;
-	/** Asked for by an RPC command (see `InternalRestoreSnapshotOptions.overRpc`). */
-	readonly overRpc?: boolean;
 	/** The folder whose settings the fork reads when it puts the fork in no folder (`cwd` and `into` put it in theirs). */
 	readonly configCwd?: string;
 	/**
@@ -3019,7 +3017,6 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 				env: options.env,
 				onProgress: options.onProgress,
 				signal: options.signal,
-				...(options.overRpc ? { overRpc: true } : {}),
 			});
 		}
 
