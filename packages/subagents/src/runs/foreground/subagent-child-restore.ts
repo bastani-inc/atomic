@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { BigIntStats } from "node:fs";
 import { lstat, mkdtemp, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -711,7 +712,6 @@ function recordedWorktreeRootMappings(
 	);
 }
 
-const UNSAFE_TERMINAL_CHARS = /[\p{Cc}\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
 const UNSAFE_TERMINAL_CHARS_GLOBAL = /[\p{Cc}\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 const POOL_WORKTREE_NAME = /^[0-9a-f]+-[0-9]+$/;
 
@@ -730,12 +730,56 @@ function pathKey(value: string): string {
 	return process.platform === "win32" ? value.toLowerCase() : value;
 }
 
+function sameDirectoryIdentity(a: BigIntStats, b: BigIntStats): boolean {
+	return (
+		a.isDirectory() &&
+		!a.isSymbolicLink() &&
+		b.isDirectory() &&
+		!b.isSymbolicLink() &&
+		a.dev === b.dev &&
+		a.ino === b.ino
+	);
+}
+
+interface VerifiedWorktreePool {
+	readonly pool: string;
+	readonly realPool: string;
+	readonly poolStat: BigIntStats;
+}
+
+async function resolveVerifiedWorktreePool(
+	agentDir: string,
+	signal?: AbortSignal,
+): Promise<VerifiedWorktreePool | undefined> {
+	const snapshotsDir = resolve(agentDir, "worktree-snapshots");
+	const pool = join(snapshotsDir, "worktrees");
+	const snapshotsStat = await lstat(snapshotsDir, { bigint: true }).catch(() => undefined);
+	if (!snapshotsStat?.isDirectory() || snapshotsStat.isSymbolicLink() || signal?.aborted) return undefined;
+	const poolStat = await lstat(pool, { bigint: true }).catch(() => undefined);
+	if (!poolStat?.isDirectory() || poolStat.isSymbolicLink() || signal?.aborted) return undefined;
+	const realPool = await realpath(pool).catch(() => undefined);
+	if (realPool === undefined || signal?.aborted) return undefined;
+	if (pathKey(basename(realPool)) !== "worktrees" || pathKey(basename(dirname(realPool))) !== "worktree-snapshots") {
+		return undefined;
+	}
+	const realSnapshotsStat = await lstat(dirname(realPool), { bigint: true }).catch(() => undefined);
+	if (realSnapshotsStat === undefined || !sameDirectoryIdentity(snapshotsStat, realSnapshotsStat) || signal?.aborted) {
+		return undefined;
+	}
+	const realPoolStat = await lstat(realPool, { bigint: true }).catch(() => undefined);
+	if (realPoolStat === undefined || !sameDirectoryIdentity(poolStat, realPoolStat) || signal?.aborted) {
+		return undefined;
+	}
+	return { pool, realPool, poolStat: realPoolStat };
+}
+
 /**
  * Atomic before 0.11.0 restored a checkout a resumed session no longer had into a worktree of its own pool, and sent
  * the session's file tools there but never its shell, also after the checkout was back. A child now continues where its
  * records say it worked, as a resumed session does. Each such pool worktree its record names that is still on disk is
- * named once, with how to inspect it, for whatever the child's file tools wrote there. Only a folder directly in this
- * machine's pool is looked at, and never through a link: a record names other paths too, which are not looked up.
+ * named once in an informational warning, for whatever the child's file tools wrote there. Only a folder directly in
+ * this machine's verified canonical pool is looked at, and never through a link: a record names other paths too, which
+ * are not looked up.
  */
 async function noticeEarlierRestores(
 	ctx: ExtensionContext,
@@ -745,16 +789,9 @@ async function noticeEarlierRestores(
 	const restores = recordedWorktreeRootMappings(record);
 	if (restores.length === 0 || signal?.aborted) return;
 	const agentDir = ctx.getChildSessionOptions?.({})?.agentDir ?? getAgentDir();
-	const snapshotsDir = resolve(agentDir, "worktree-snapshots");
-	const pool = join(snapshotsDir, "worktrees");
-	const snapshotsStat = await lstat(snapshotsDir).catch(() => undefined);
-	if (!snapshotsStat?.isDirectory() || signal?.aborted) return;
-	const poolStat = await lstat(pool).catch(() => undefined);
-	if (!poolStat?.isDirectory() || signal?.aborted) return;
-	const realPool = await realpath(pool).catch(() => pool);
-	if (signal?.aborted) return;
-	const poolKeys = new Map<string, string>([[pathKey(pool), pool]]);
-	if (!poolKeys.has(pathKey(realPool))) poolKeys.set(pathKey(realPool), realPool);
+	const verified = await resolveVerifiedWorktreePool(agentDir, signal);
+	if (verified === undefined || signal?.aborted) return;
+	const allowedParents = new Set<string>([pathKey(verified.pool), pathKey(verified.realPool)]);
 	const seen = new Set<string>();
 	const label = escapeUnsafeTerminalChars(childLabel(record, record.childId));
 	for (const restore of restores) {
@@ -762,33 +799,26 @@ async function noticeEarlierRestores(
 		if (!isAbsolute(restore.to)) continue;
 		const resolved = resolve(restore.to);
 		const name = basename(resolved);
-		const matchedPool = poolKeys.get(pathKey(dirname(resolved)));
-		if (matchedPool === undefined || !POOL_WORKTREE_NAME.test(name) || seen.has(name)) continue;
+		if (!allowedParents.has(pathKey(dirname(resolved))) || !POOL_WORKTREE_NAME.test(name) || seen.has(name)) continue;
 		seen.add(name);
-		const folder = join(matchedPool, name);
-		const kept = await lstat(folder).then(
-			(found) => found.isDirectory(),
-			() => false,
-		);
-		if (!kept || signal?.aborted) continue;
-		const inspect = shellWord(folder);
+		const folder = join(verified.realPool, name);
+		const entryStat = await lstat(folder, { bigint: true }).catch(() => undefined);
+		if (!entryStat?.isDirectory() || entryStat.isSymbolicLink() || signal?.aborted) continue;
+		const currentPoolStat = await lstat(verified.realPool, { bigint: true }).catch(() => undefined);
+		if (
+			currentPoolStat === undefined ||
+			!sameDirectoryIdentity(verified.poolStat, currentPoolStat) ||
+			signal?.aborted
+		) {
+			return;
+		}
 		const fromText = singleLineQuoted(restore.from);
 		const folderText = singleLineQuoted(folder);
 		noticeForUser(
-			`atomic-subagents: an earlier Atomic version restored the checkout ${fromText} of ${label} into ${folderText}, and sent the subagent's file edits under that checkout there. It now edits the checkout itself; anything it wrote before is still in ${folderText}.${inspect === undefined ? "" : ` Inspect it with: git -C ${inspect} status`}`,
+			`atomic-subagents: an earlier Atomic version restored the checkout ${fromText} of ${label} into ${folderText}, and sent the subagent's file edits under that checkout there. It now edits the checkout itself; inspect anything it wrote before in ${folderText}.`,
 			"warning",
 		);
 	}
-}
-
-/**
- * `value` as one word of the shell Atomic runs commands in here, PowerShell on Windows and a POSIX shell elsewhere: a
- * single-quoted string, which neither expands. Undefined for a value with a control, line-separator, or bidi character.
- */
-function shellWord(value: string): string | undefined {
-	if (UNSAFE_TERMINAL_CHARS.test(value)) return undefined;
-	if (process.platform === "win32") return `'${value.replace(/['\u2018-\u201b]/gu, "$&$&")}'`;
-	return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 /**

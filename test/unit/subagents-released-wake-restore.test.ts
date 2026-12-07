@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import type * as FsPromises from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import {
@@ -140,9 +141,46 @@ interface Harness {
 	waitForLatest(childId: string, accept: (record: SubagentChildRecord) => boolean): Promise<SubagentChildRecord>;
 }
 
+const fsHooks = vi.hoisted(() => ({
+	lstat: undefined as
+		| ((
+				target: Parameters<typeof FsPromises.lstat>[0],
+				options: Parameters<typeof FsPromises.lstat>[1],
+				actual: typeof FsPromises.lstat,
+		  ) => ReturnType<typeof FsPromises.lstat>)
+		| undefined,
+	realpath: undefined as
+		| ((
+				target: Parameters<typeof FsPromises.realpath>[0],
+				options: Parameters<typeof FsPromises.realpath>[1],
+				actual: typeof FsPromises.realpath,
+		  ) => ReturnType<typeof FsPromises.realpath>)
+		| undefined,
+}));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const actual = await importOriginal<typeof FsPromises>();
+	return {
+		...actual,
+		lstat: ((target: Parameters<typeof FsPromises.lstat>[0], options?: Parameters<typeof FsPromises.lstat>[1]) =>
+			fsHooks.lstat
+				? fsHooks.lstat(target, options, actual.lstat)
+				: actual.lstat(target, options)) as typeof FsPromises.lstat,
+		realpath: ((
+			target: Parameters<typeof FsPromises.realpath>[0],
+			options?: Parameters<typeof FsPromises.realpath>[1],
+		) =>
+			fsHooks.realpath
+				? fsHooks.realpath(target, options, actual.realpath)
+				: actual.realpath(target, options)) as typeof FsPromises.realpath,
+	};
+});
+
 const cleanups: Array<() => Promise<void> | void> = [];
 
 afterEach(async () => {
+	fsHooks.lstat = undefined;
+	fsHooks.realpath = undefined;
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 	vi.unstubAllEnvs();
 });
@@ -1395,12 +1433,13 @@ test("an edit a woken child makes after an earlier version restored its checkout
 		await restored(h, record.childId, MESSAGE_WAKE);
 	});
 
+	const canonicalRestoredInto = realpathSync(restoredInto);
 	assert.equal(read, bytes);
 	assert.equal(existsSync(join(restoredInto, "edit-after-resume.txt")), false, "nothing went to the earlier restore");
 	assert.equal(h.runs.at(-1)?.options.cwd, record.cwd, "the child continues where its record says it worked");
 	assert.deepEqual(h.runs.at(-1)?.scope, []);
 	assert.deepEqual(notices, [
-		`atomic-subagents: an earlier Atomic version restored the checkout ${JSON.stringify(h.cwd)} of Background subagent \`${record.intercomTarget}\` (worker) into ${JSON.stringify(restoredInto)}, and sent the subagent's file edits under that checkout there. It now edits the checkout itself; anything it wrote before is still in ${JSON.stringify(restoredInto)}. Inspect it with: git -C '${restoredInto}' status`,
+		`atomic-subagents: an earlier Atomic version restored the checkout ${JSON.stringify(h.cwd)} of Background subagent \`${record.intercomTarget}\` (worker) into ${JSON.stringify(canonicalRestoredInto)}, and sent the subagent's file edits under that checkout there. It now edits the checkout itself; inspect anything it wrote before in ${JSON.stringify(canonicalRestoredInto)}.`,
 	]);
 });
 
@@ -1460,10 +1499,12 @@ test("a woken child names only well-formed earlier restores into its machine's p
 		await restored(h, record.childId, MESSAGE_WAKE);
 	});
 
+	const canonicalKept = realpathSync(kept);
 	assert.deepEqual(h.runs.at(-1)?.scope, []);
 	assert.equal(notices.length, 1, notices.join("\n"));
 	assert.ok(notices[0]?.includes(`restored the checkout "/node-a/repo" of`), notices[0]);
-	assert.ok(notices[0]?.includes(`into ${JSON.stringify(kept)},`), notices[0]);
+	assert.ok(notices[0]?.includes(`into ${JSON.stringify(canonicalKept)},`), notices[0]);
+	assert.equal(notices[0]?.includes("git -C"), false, notices[0]);
 });
 
 test("a woken child skips earlier-restore notices when the worktree pool itself is a link", async () => {
@@ -1493,64 +1534,138 @@ test("a woken child skips earlier-restore notices when the worktree pool itself 
 	assert.deepEqual(notices, []);
 });
 
-test("an earlier-restore warning escapes control and bidi characters, quotes quotes for this platform, and omits unsafe commands", async () => {
+test("an earlier-restore warning is purely informational and escapes control, line-separator, and bidi characters", async () => {
 	const unsafePattern = /[\p{Cc}\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
+	const h = harness();
+	const record = await releasedChild(h, "wake-escaped");
+	const folder = earlierPoolWorktree("0e2b9e19de72d07752cd4968-29", "agent\u202e it's \u2019dir");
+	await appendRecord(h, {
+		...record,
+		intercomTarget: `${record.intercomTarget}\u009b31m\n\u202e`,
+		worktreeRootMappings: [restoreOf("/repo\u001b[31m\u009b32m\u007f\u2028\u2029\u202e", folder)],
+	});
+
+	const notices = await userNotices(async () => {
+		await restored(h, record.childId, MESSAGE_WAKE);
+	});
+
+	assert.equal(notices.length, 1, notices.join("\n"));
+	const line = notices[0]!;
+	assert.equal(unsafePattern.test(line), false, line);
+	assert.ok(line.includes('"/repo\\u001b[31m\\u009b32m\\u007f\\u2028\\u2029\\u202e"'), line);
+	assert.ok(line.includes("\\u009b31m\\u000a\\u202e"), line);
+	assert.ok(line.includes("agent\\u202e it's \u2019dir"), line);
+	assert.equal(line.includes("git -C"), false, line);
+	assert.equal(line.includes("git status"), false, line);
+});
+
+test("an earlier-restore check refuses an unresolved or swapped pool and probes only beneath the verified canonical parent", async () => {
+	const idA = 175_000_000_000_000_001n;
+	const idB = 175_000_000_000_000_002n;
+
+	// 1. Unresolved realpath(pool): must refuse without falling back to the unverified spelling or probing children.
 	{
 		const h = harness();
-		const record = await releasedChild(h, "wake-quotes");
-		const quotedFolder = earlierPoolWorktree("0e2b9e19de72d07752cd4968-29", "agent it's \u2018\u2019\u201a\u201b");
-		await appendRecord(h, {
-			...record,
-			intercomTarget: `${record.intercomTarget}\u009b31m\n\u202e`,
-			worktreeRootMappings: [restoreOf("/repo\u001b[31m\u009b32m\u007f\u2028\u2029\u202e", quotedFolder)],
-		});
+		const record = await releasedChild(h, "wake-realpath-fails");
+		const kept = earlierPoolWorktree("0e2b9e19de72d07752cd4968-31");
+		const pool = dirname(kept);
+		const probed: string[] = [];
+		fsHooks.lstat = (target, options, actual) => {
+			probed.push(String(target));
+			return actual(target, options);
+		};
+		fsHooks.realpath = async (target, options, actual) => {
+			if (String(target) === pool) throw new Error("EIO");
+			return actual(target, options);
+		};
+		await appendRecord(h, { ...record, worktreeRootMappings: [restoreOf(h.cwd, kept)] });
 
 		const notices = await userNotices(async () => {
 			await restored(h, record.childId, MESSAGE_WAKE);
 		});
 
-		assert.equal(notices.length, 1, notices.join("\n"));
-		const line = notices[0]!;
-		assert.equal(unsafePattern.test(line), false, line);
-		assert.ok(line.includes('"/repo\\u001b[31m\\u009b32m\\u007f\\u2028\\u2029\\u202e"'), line);
-		assert.ok(line.includes("\\u009b31m\\u000a\\u202e"), line);
-		const commandMarker = "Inspect it with: git -C ";
-		const markerAt = line.indexOf(commandMarker);
-		assert.ok(markerAt !== -1, line);
-		assert.ok(line.endsWith(" status"), line);
-		const word = line.slice(markerAt + commandMarker.length, -" status".length);
-		if (process.platform === "win32") {
-			assert.ok(
-				word.endsWith(
-					"agent it''s \u2018\u2018\u2019\u2019\u201a\u201a\u201b\u201b\\worktree-snapshots\\worktrees\\0e2b9e19de72d07752cd4968-29'",
-				),
-				word,
-			);
-		} else {
-			assert.ok(
-				word.endsWith(
-					"agent it'\\''s \u2018\u2019\u201a\u201b/worktree-snapshots/worktrees/0e2b9e19de72d07752cd4968-29'",
-				),
-				word,
-			);
-			const roundTripped = execFileSync("/bin/sh", ["-c", `printf %s ${word}`], { encoding: "utf8" });
-			assert.equal(roundTripped, quotedFolder);
-		}
+		assert.deepEqual(notices, []);
+		assert.equal(
+			probed.some((path) => path.endsWith("0e2b9e19de72d07752cd4968-31")),
+			false,
+			probed.join("\n"),
+		);
+		fsHooks.lstat = undefined;
+		fsHooks.realpath = undefined;
 	}
+
+	// 2. Pool directory swapped across realpath with a 64-bit inode colliding as Number: must refuse and never probe children.
 	{
 		const h = harness();
-		const record = await releasedChild(h, "wake-unsafe-folder");
-		const unsafeFolder = earlierPoolWorktree("0e2b9e19de72d07752cd4968-30", "agent\u202edir");
-		await appendRecord(h, { ...record, worktreeRootMappings: [restoreOf(h.cwd, unsafeFolder)] });
+		const record = await releasedChild(h, "wake-pool-swapped");
+		const kept = earlierPoolWorktree("0e2b9e19de72d07752cd4968-32");
+		const pool = dirname(kept);
+		const realPool = realpathSync(pool);
+		const probed: string[] = [];
+		let poolCalls = 0;
+		fsHooks.lstat = async (target, options, actual) => {
+			const text = String(target);
+			probed.push(text);
+			const result = await actual(target, options);
+			if ((text === pool || text === realPool) && (options as { bigint?: boolean } | undefined)?.bigint === true) {
+				poolCalls += 1;
+				const ino = poolCalls === 1 ? idA : idB;
+				return new Proxy(result, {
+					get(obj, prop, receiver) {
+						if (prop === "ino") return ino;
+						const value = Reflect.get(obj, prop, receiver);
+						return typeof value === "function" ? value.bind(obj) : value;
+					},
+				});
+			}
+			return result;
+		};
+		await appendRecord(h, { ...record, worktreeRootMappings: [restoreOf(h.cwd, kept)] });
+
+		const notices = await userNotices(async () => {
+			await restored(h, record.childId, MESSAGE_WAKE);
+		});
+
+		assert.deepEqual(notices, []);
+		assert.equal(
+			probed.some((path) => path.endsWith("0e2b9e19de72d07752cd4968-32")),
+			false,
+			probed.join("\n"),
+		);
+		fsHooks.lstat = undefined;
+	}
+
+	// 3. When agentDir sits under a symlinked ancestor, matching a lexical record probes only beneath the verified canonical parent.
+	{
+		const h = harness();
+		const record = await releasedChild(h, "wake-canonical-parent");
+		const root = makeTempDirectory("subagent-wake-canonical-");
+		cleanups.push(() => removeTempDirectory(root));
+		const realAgent = join(root, "real-agent");
+		const name = "0e2b9e19de72d07752cd4968-33";
+		const realFolder = join(realAgent, "worktree-snapshots", "worktrees", name);
+		mkdirSync(realFolder, { recursive: true });
+		const aliasAgent = join(root, "alias-agent");
+		symlinkSync(realAgent, aliasAgent, "junction");
+		vi.stubEnv("ATOMIC_CODING_AGENT_DIR", aliasAgent);
+		const lexicalFolder = join(aliasAgent, "worktree-snapshots", "worktrees", name);
+		const canonicalFolder = realpathSync(realFolder);
+		const probed: string[] = [];
+		fsHooks.lstat = (target, options, actual) => {
+			probed.push(String(target));
+			return actual(target, options);
+		};
+		await appendRecord(h, { ...record, worktreeRootMappings: [restoreOf(h.cwd, lexicalFolder)] });
 
 		const notices = await userNotices(async () => {
 			await restored(h, record.childId, MESSAGE_WAKE);
 		});
 
 		assert.equal(notices.length, 1, notices.join("\n"));
-		const line = notices[0]!;
-		assert.equal(unsafePattern.test(line), false, line);
-		assert.equal(line.includes("git -C"), false, line);
+		assert.ok(notices[0]?.includes(`into ${JSON.stringify(canonicalFolder)},`), notices[0]);
+		assert.equal(probed.includes(lexicalFolder), false, probed.join("\n"));
+		assert.equal(probed.includes(canonicalFolder), true, probed.join("\n"));
+		fsHooks.lstat = undefined;
 	}
 });
 
