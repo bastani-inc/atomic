@@ -10,7 +10,8 @@ language js
 // `// biome-ignore lint/plugin/text-file-read: <one-line reason>`.
 //
 // Product code here is what the packages ship: files under packages/ outside test, scripts, examples and fixtures
-// folders, and not *.test files. A call through a renamed import of readFileSync is not recognized.
+// folders, and not *.test files; paths match with either separator, so the check runs the same on Windows. A call
+// through a renamed import of readFileSync is not recognized.
 or {
 	`$read($path, $encoding)` where {
 		$read <: or { `readFileSync`, `$fs.readFileSync` },
@@ -23,11 +24,17 @@ or {
 		}
 	}
 } as $call where {
-	$filename <: r".*packages/.*",
-	not $filename <: or { r".*/test/.*", r".*/scripts/.*", r".*/examples/.*", r".*/fixtures/.*", r".*[.]test[.][cm]?[jt]s" },
+	$filename <: r".*packages[/\\].*",
+	not $filename <: or {
+		r".*[/\\]test[/\\].*",
+		r".*[/\\]scripts[/\\].*",
+		r".*[/\\]examples[/\\].*",
+		r".*[/\\]fixtures[/\\].*",
+		r".*[.]test[.][cm]?[jt]s"
+	},
 	or {
 		and {
-			$filename <: r".*packages/coding-agent/src/.*",
+			$filename <: r".*packages[/\\]coding-agent[/\\]src[/\\].*",
 			register_diagnostic(
 				span = $call,
 				message = "readFileSync with a UTF-8 encoding can abort the process while another process rewrites the file (Node 24.21 to 24.23, nodejs/node#66341). Use readTextFileSync from src/utils/read-text-file.ts. A read that may keep this fast path says why on the line above it: // biome-ignore lint/plugin/text-file-read: <reason>"
