@@ -905,8 +905,8 @@ export function handleBrokerSend(
 	}
 	// Another attempt's reservation for a recipient that doesn't confirm saves: this copy is refused as possibly delivered,
 	// but only once that reservation's commit has ended, as every answer decided on a record waits. When the commit failed,
-	// this copy's connection ends too, so a send behind it there is not handled ahead of it: its client sends both again,
-	// in order, on a new connection.
+	// this copy is told its outcome is unknown (its call settles on that) and its connection ends too, so a send behind it
+	// there is not handled ahead of it: the calls on that connection still unanswered go again, in order, on a new one.
 	const refuseReserved = (): void =>
 		afterDurable(
 			() =>
