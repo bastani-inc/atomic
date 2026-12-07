@@ -1,7 +1,7 @@
 import type { PromptDisposition } from "../../core/agent-session-types.js";
 import type { AgentViewPort } from "../interactive/agent-view/contracts.ts";
 import type { EngineAgentViewContext } from "./agent-view-rpc.ts";
-import type { AgentViewRpcCommand } from "./agent-view-rpc-types.ts";
+import type { AgentViewRpcCommand, TakenBackStatus } from "./agent-view-rpc-types.ts";
 import { engineAgentViews } from "./agent-view-rpc-view.ts";
 import { createRpcErrorResponse, createRpcSuccessResponse, formatRpcErrorMessage } from "./rpc-responses.ts";
 import type { RpcResponse } from "./rpc-types.ts";
@@ -62,12 +62,23 @@ export function handleAgentViewResume(
 	});
 }
 
+/**
+ * What a take-back answers, with the view's status read as it answers: after the messages left the queue (and after
+ * Esc's wait for the turn's end), with nothing awaited between that read and the answer's output. The host takes it as
+ * the view's status where the answer arrives, so the queue it holds neither still lists what came back nor misses a
+ * message queued meanwhile. The engine's own status events still follow, each read when it is sent.
+ */
+function withStatusNow<T extends object>(port: AgentViewPort, answer: T): T & TakenBackStatus {
+	const status = port.readStatusNow?.();
+	return status === undefined ? answer : { ...answer, status };
+}
+
 /** Take every message back from the viewed subagent's queue, in its own answer. */
 export function handleAgentViewClearQueue(
 	command: Command<"agent_view_clear_queue">,
 	context: EngineAgentViewContext,
 ): Promise<RpcResponse> {
-	return onPort(command, context, async (port) => port.steering.clearQueue());
+	return onPort(command, context, async (port) => withStatusNow(port, await port.steering.clearQueue()));
 }
 
 /** Esc on the host: pause the viewed subagent; the answer carries what came back from its queue. */
@@ -75,5 +86,5 @@ export function handleAgentViewPause(
 	command: Command<"agent_view_pause">,
 	context: EngineAgentViewContext,
 ): Promise<RpcResponse> {
-	return onPort(command, context, async (port) => port.pause());
+	return onPort(command, context, async (port) => withStatusNow(port, await port.pause()));
 }
