@@ -289,19 +289,22 @@ export {
 	type TaskSlashCommand,
 } from "./core/tasks/supervisor.js";
 export { bindTaskResumer, type TaskResumer } from "./core/tasks/task-resumer.ts";
+/** @internal For Atomic's own task pages and the subagents extension, which build a transcript page's fragments. */
 export {
 	bindTaskTranscriptFragments,
+	type TaskTranscriptFragments,
+	taskTranscriptFragments,
+	withTaskTranscriptArchive,
+} from "./core/tasks/task-transcript-internal-exports.js";
+export {
 	ownerTaskViewSource,
 	type TaskCommandCatalog,
 	type TaskDetailText,
 	type TaskOutputView,
 	type TaskTranscriptFollow,
-	type TaskTranscriptFragments,
 	type TaskTranscriptView,
 	type TaskViewResult,
 	type TaskViewSource,
-	taskTranscriptFragments,
-	withTaskTranscriptArchive,
 } from "./core/tasks/task-view-source.js";
 export { formatReadLineRange, formatToolCallWithArgs } from "./core/tools/render-utils.ts";
 export {

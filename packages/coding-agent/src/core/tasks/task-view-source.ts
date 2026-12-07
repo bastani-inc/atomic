@@ -74,7 +74,7 @@ export interface TaskTranscriptView {
 	readonly activeToolStarts?: readonly ToolExecutionStart[];
 }
 
-/** Only split assistants with a standalone provider error participate. No tool data or error text is sent. */
+/** @internal Only split assistants with a standalone provider error participate. No tool data or error text is sent. */
 export interface TaskTranscriptFragments {
 	readonly notices: readonly NoticePosition[];
 }
@@ -120,7 +120,7 @@ export function taskTranscriptUnsavedAnswer(source: TaskTranscriptSource): Entri
 	return archiveReader(source) ? (unsavedAnswers.get(source) ?? fileArchives.get(source)?.unsaved) : undefined;
 }
 
-/** A first-party archive reader supplies the identity of the records it returned. */
+/** @internal A first-party archive reader supplies the identity of the records it returned. */
 export function withTaskTranscriptArchive<T extends TaskTranscriptSource>(
 	source: T,
 	reader: ArchiveReader | TaskTranscriptSource,
@@ -156,7 +156,7 @@ export function plainNoticeBlock(block: object): boolean {
 
 const fragmentsByResult = new WeakMap<TaskViewResult<TaskTranscriptView>, TaskTranscriptFragments>();
 
-/** Only the page producer and its worker transport know which durable entries the window cuts. */
+/** @internal Only the page producer and its worker transport know which durable entries the window cuts. */
 export function bindTaskTranscriptFragments(
 	result: TaskViewResult<TaskTranscriptView>,
 	fragments: TaskTranscriptFragments,
@@ -164,7 +164,7 @@ export function bindTaskTranscriptFragments(
 	fragmentsByResult.set(result, fragments);
 }
 
-/** Foreign SDK page objects keep their existing contract, without property probes. */
+/** @internal Foreign SDK page objects keep their existing contract, without property probes. */
 export function taskTranscriptFragments(
 	result: TaskViewResult<TaskTranscriptView>,
 ): TaskTranscriptFragments | undefined {

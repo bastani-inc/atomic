@@ -17,7 +17,12 @@ export function yieldSessionTurn(): Promise<void> {
 	});
 }
 
-/** Platform-owned stores inject filesystem identity without coupling portable adapters to it. */
+/**
+ * How a session store tells whether a session belongs to a working folder when it lists sessions by folder: given the
+ * folder `cwd`, it returns a test for a session's recorded folder `candidate`. Without one, a store compares the two
+ * strings exactly; Atomic's own stores pass one that compares the folders with links resolved, so a path through a
+ * link to the same folder matches too.
+ */
 export type SessionCwdMatcher = (cwd: string) => (candidate: string | undefined) => boolean | Promise<boolean>;
 
 export interface StorageDescriptor {
