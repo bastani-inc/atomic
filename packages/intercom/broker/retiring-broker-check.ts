@@ -1,5 +1,5 @@
-import { constants as fsConstants } from "node:fs";
-import { type FileHandle, open, readFile, stat } from "node:fs/promises";
+import { type BigIntStats, constants as fsConstants } from "node:fs";
+import { type FileHandle, lstat, open, readFile, stat } from "node:fs/promises";
 import { nativeProcessCreationTime, readProcessStartToken, wroteFileAt } from "./broker-process.js";
 import { isProcessAlive } from "./broker-stop.js";
 import { getBrokerPidPath, getBrokerRetiringPath, getBrokerSpawnLockPath } from "./paths.js";
@@ -49,17 +49,41 @@ function parseStrictPositiveTimestampMs(value: string): number | undefined {
 	return Number.isSafeInteger(ms) && ms > 0 ? ms : undefined;
 }
 
+function needsPostOpenSymlinkCheck(): boolean {
+	return process.platform === "win32" || typeof fsConstants.O_NOFOLLOW !== "number" || fsConstants.O_NOFOLLOW === 0;
+}
+
+function openNoFollowNonBlockFlags(): number {
+	const noFollow =
+		process.platform !== "win32" && typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+	const nonBlock =
+		process.platform !== "win32" && typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0;
+	return fsConstants.O_RDONLY | noFollow | nonBlock;
+}
+
+async function isSameRegularFileEntry(path: string, fdStat: BigIntStats): Promise<boolean> {
+	try {
+		const linkStat = await lstat(path, { bigint: true });
+		return (
+			!linkStat.isSymbolicLink() && linkStat.isFile() && linkStat.dev === fdStat.dev && linkStat.ino === fdStat.ino
+		);
+	} catch {
+		return false;
+	}
+}
+
 /**
- * Read a small regular file on one descriptor without following symlinks on POSIX. Unreadable, empty,
- * non-regular, or oversized files return `undefined` rather than stalling or becoming positive evidence.
+ * Read a small regular file on one descriptor without following symlinks or blocking on FIFOs (`O_NOFOLLOW | O_NONBLOCK`
+ * on POSIX, post-open `lstat` `(dev, ino)` identity check on Windows). Unreadable, empty, non-regular, or oversized
+ * files return `undefined` rather than stalling or becoming positive evidence.
  */
 async function readSmallRegularFileUtf8(path: string, maxBytes: number): Promise<string | undefined> {
-	const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
 	let handle: FileHandle | undefined;
 	try {
-		handle = await open(path, flags);
-		const info = await handle.stat();
-		if (!info.isFile() || info.size <= 0 || info.size > maxBytes) return undefined;
+		handle = await open(path, openNoFollowNonBlockFlags());
+		const info = await handle.stat({ bigint: true });
+		if (!info.isFile() || info.size <= 0n || info.size > BigInt(maxBytes)) return undefined;
+		if (needsPostOpenSymlinkCheck() && !(await isSameRegularFileEntry(path, info))) return undefined;
 		const buffer = Buffer.alloc(maxBytes + 1);
 		let offset = 0;
 		while (offset < buffer.length) {

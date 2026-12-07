@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -295,21 +296,49 @@ describe("registering with the routing a session verified (#4320)", () => {
 		assert.ok(isIntercomRoutingUnavailableError(dirError), String(dirError));
 		assert.deepEqual([dirError.reason, dirError.phase], ["unsupported", "register"]);
 
-		if (process.platform !== "win32") {
-			rmSync(getBrokerRetiringPath(agentDir), { recursive: true, force: true });
-			const target = join(getIntercomDirPath(agentDir), "retiring-target.txt");
-			writeFileSync(target, `${validPidLine}\n${now}\n`);
+		rmSync(getBrokerRetiringPath(agentDir), { recursive: true, force: true });
+		const target = join(getIntercomDirPath(agentDir), "retiring-target.txt");
+		writeFileSync(target, `${validPidLine}\n${now}\n`);
+		let symlinkCreated = false;
+		try {
 			symlinkSync(target, getBrokerRetiringPath(agentDir));
-			try {
+			symlinkCreated = true;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (process.platform !== "win32" || (code !== "EPERM" && code !== "EACCES")) throw error;
+		}
+		try {
+			if (symlinkCreated) {
 				const linkError = await connectFailure(false);
 				assert.ok(isIntercomRoutingUnavailableError(linkError), String(linkError));
 				assert.deepEqual([linkError.reason, linkError.phase], ["unsupported", "register"]);
-			} finally {
-				rmSync(target, { force: true });
+			}
+		} finally {
+			rmSync(getBrokerRetiringPath(agentDir), { force: true });
+			rmSync(target, { force: true });
+		}
+
+		if (process.platform !== "win32") {
+			if (spawnSync("mkfifo", [getBrokerRetiringPath(agentDir)], { stdio: "ignore" }).status === 0) {
+				try {
+					let fifoTimer: ReturnType<typeof setTimeout> | undefined;
+					const fifoError = await Promise.race([
+						connectFailure(false),
+						new Promise<never>((_, reject) => {
+							fifoTimer = setTimeout(
+								() => reject(new Error("retiring marker FIFO blocked classification")),
+								2_000,
+							);
+						}),
+					]).finally(() => clearTimeout(fifoTimer));
+					assert.ok(isIntercomRoutingUnavailableError(fifoError), String(fifoError));
+					assert.deepEqual([fifoError.reason, fifoError.phase], ["unsupported", "register"]);
+				} finally {
+					rmSync(getBrokerRetiringPath(agentDir), { force: true });
+				}
 			}
 
 			if (process.getuid?.() !== 0) {
-				rmSync(getBrokerRetiringPath(agentDir), { force: true });
 				writeFileSync(getBrokerRetiringPath(agentDir), `${validPidLine}\n${now}\n`, { mode: 0o000 });
 				try {
 					const unreadableError = await connectFailure(false);
