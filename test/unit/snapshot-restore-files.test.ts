@@ -399,7 +399,7 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 		const wt = await realWorktreeWithTwoVersions(xfsRoot);
 		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
 		let staging: string | undefined;
-		let holder: ChildProcess | undefined;
+		let held: number | undefined;
 
 		const report = await restoreFilesInPlace({
 			cwd: wt.cwd,
@@ -411,14 +411,14 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 			saveResult: wt.save,
 			onProgress: (progress) => {
 				if (progress.phase !== "checking" || staging !== undefined) return;
-				// A program sits in the copy being restored from, so detaching it fails.
+				// A file of the copy being restored from is open, so detaching that copy fails. This process holds it, from
+				// before this returns, so the copy is busy whatever else runs on the machine.
 				staging = join(stateDir, readdirSync(stateDir).find((name) => name.startsWith(".atomic-restore-files-"))!);
-				holder = spawn("sleep", ["300"], { cwd: join(staging, "target", "files"), stdio: "ignore" });
+				held = openSync(join(staging, "target", "files", "app.js"), "r");
 			},
 		});
 		cleanups.push(() => {
-			holder?.kill("SIGKILL");
-			spawnSync("sleep", ["0.5"]);
+			if (held !== undefined) closeSync(held);
 			unmount(join(staging!, "target", "files"));
 		});
 
