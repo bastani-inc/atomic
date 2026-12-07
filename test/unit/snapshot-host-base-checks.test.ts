@@ -533,29 +533,36 @@ describe.skipIf(process.platform !== "linux")("fetching a base", () => {
 		assert.equal(existsSync(output), false);
 	});
 
-	test("says to delete a stored record whose object builds another image than it names", async () => {
-		const sandbox = createSnapshotSandbox("atomic-host-checks-");
-		const { base } = await published(sandbox);
-		const other = (await published(sandbox, { name: "other.img", fill: 0x44 })).base;
-		const { compactKey, compactSha256, compactBytes, compactEncoding, compactRawSha256, compactRawBytes } = other;
-		rewriteBaseRecord(sandbox, base.baseId, {
-			compactKey,
-			compactSha256,
-			compactBytes,
-			compactEncoding,
-			compactRawSha256,
-			compactRawBytes,
-		});
-		const error = await refusal(() =>
-			fetchSnapshotBase({
-				...settings(sandbox),
-				output: join(sandbox.root, "out", "b.img"),
-				expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
-			}),
-		);
-		assert.equal(error.code, "corrupt");
-		assert.match(error.message, new RegExp(`Delete "bases/${base.baseId}\\.json" from the storage that holds`, "u"));
-	});
+	// The fetch checks where the base may be placed before it reads the record, so where it may not, it refuses for that.
+	test.skipIf(!canPlaceFetchedBase)(
+		"says to delete a stored record whose object builds another image than it names",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-checks-");
+			const { base } = await published(sandbox);
+			const other = (await published(sandbox, { name: "other.img", fill: 0x44 })).base;
+			const { compactKey, compactSha256, compactBytes, compactEncoding, compactRawSha256, compactRawBytes } = other;
+			rewriteBaseRecord(sandbox, base.baseId, {
+				compactKey,
+				compactSha256,
+				compactBytes,
+				compactEncoding,
+				compactRawSha256,
+				compactRawBytes,
+			});
+			const error = await refusal(() =>
+				fetchSnapshotBase({
+					...settings(sandbox),
+					output: join(sandbox.root, "out", "b.img"),
+					expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+				}),
+			);
+			assert.equal(error.code, "corrupt");
+			assert.match(
+				error.message,
+				new RegExp(`Delete "bases/${base.baseId}\\.json" from the storage that holds`, "u"),
+			);
+		},
+	);
 
 	test.skipIf(!canPlaceFetchedBase)("reports a copy already there as a cache hit", async () => {
 		const sandbox = createSnapshotSandbox("atomic-host-checks-");
