@@ -121,7 +121,9 @@ export interface CodemodeSandboxBaseOptions {
 	/**
 	 * Names of tools the host offers only as direct calls, never to scripts. In a script `execute()` runs, reading
 	 * `tools.<name>` for one of them throws `<name> can't be called from a script; call it directly as a tool.` instead
-	 * of saying it does not exist. They are not callable, not `in tools`, and not listed in `ALL_TOOLS`. Default: none.
+	 * of saying it does not exist. A name that is also a built-in object property or a promise or JSON hook
+	 * (`toString`, `then`, `toJSON`) reads as usual instead. They are not callable, not `in tools`, and not listed in
+	 * `ALL_TOOLS`. Default: none.
 	 */
 	directOnlyTools?: readonly string[];
 	/**
