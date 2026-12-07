@@ -11,6 +11,7 @@ import {
 	type SnapshotError,
 	type SnapshotMountController,
 	saveSnapshot,
+	snapshotHead,
 	writeChainMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import {
@@ -196,5 +197,53 @@ describe("built-in Windows and macOS restore listing guard", () => {
 		assert.equal(error.code, "chain-conflict");
 		assert.equal(env.counts.mount, mountsBefore, "must not mount when live identity is unreadable");
 		assert.equal(env.counts.unmount, unmountsBefore, "must not unmount");
+	});
+
+	test("snapshotHead detects an unflushed mounted edit even when the backing image stamp has not moved, and fails closed if isMounted throws", async () => {
+		for (const format of ["vhdx-ntfs", "apfs-sparseimage"] as const) {
+			const env = await twoGenerationWorktree(format, `atomic-head-mounted-${format}-`);
+			const clean = await snapshotHead({ cwd: env.mountA, chain: CHAIN, ...env.common });
+			assert.equal(clean.saved, true, `${format}: clean mounted worktree reports saved`);
+
+			// Write a file inside the mounted folder WITHOUT touching the backing image file's stamp
+			// (modelling a dirty write sitting in the OS page cache before writeback).
+			writeFileSync(join(env.mountA, "unflushed.txt"), "dirty in page cache\n");
+			const dirty = await snapshotHead({ cwd: env.mountA, chain: CHAIN, ...env.common });
+			assert.equal(
+				dirty.saved,
+				false,
+				`${format}: snapshotHead must not report saved: true over an unflushed mounted edit`,
+			);
+
+			// Restore clean files, then make isMounted throw: unknown mount state on a built-in mount must fail closed
+			// as unverified rather than trusting an unsynced backing image stamp.
+			rmSync(join(env.mountA, "unflushed.txt"), { force: true });
+			const originalIsMounted = hooks.defaultController!.isMounted;
+			hooks.defaultController = {
+				...hooks.defaultController!,
+				isMounted: async () => {
+					throw new Error("mount table unreadable");
+				},
+			};
+			try {
+				const unknown = await snapshotHead({ cwd: env.mountA, chain: CHAIN, ...env.common });
+				assert.equal(unknown.saved, false, `${format}: unknown mount state must fail closed`);
+				assert.equal(unknown.omitted?.[0]?.reason, "unverified", JSON.stringify(unknown));
+				assert.deepEqual(unknown.changedPaths, []);
+			} finally {
+				hooks.defaultController = { ...hooks.defaultController!, isMounted: originalIsMounted };
+			}
+
+			// Drop worktreeListingDigest while mounted: without a listing, snapshotHead must report unverified rather
+			// than trusting the unsynced backing image stamp.
+			const { stateDir } = await resolveWorktreeStateDir(env.common.snapshots.imageDir, env.mountA);
+			const marker = (await readChainMarker(stateDir))!;
+			const { worktreeListingDigest: _d, worktreeListingFixedAt: _f, ...withoutListing } = marker;
+			await writeChainMarker(stateDir, withoutListing);
+			const noBaseline = await snapshotHead({ cwd: env.mountA, chain: CHAIN, ...env.common });
+			assert.equal(noBaseline.saved, false, `${format}: missing listing while mounted must not trust imageStamp`);
+			assert.equal(noBaseline.omitted?.[0]?.reason, "unverified", JSON.stringify(noBaseline));
+			assert.deepEqual(noBaseline.changedPaths, []);
+		}
 	});
 });

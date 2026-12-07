@@ -63,9 +63,20 @@ function aliasOptions<TModel extends AnyModel, T extends ProviderRequestOptions<
 	model: TModel,
 ): T | undefined {
 	if (!options) return undefined;
+	let wrappedOnPayload: T["onPayload"];
+	if (options.onPayload) {
+		const inner = options.onPayload;
+		const fn = ((payload: unknown) => inner(payload, model)) as NonNullable<T["onPayload"]>;
+		const readonlyKey = Symbol.for("atomic.ai.readonly-payload-hook@1");
+		const innerPredicate = (inner as unknown as Record<symbol, unknown>)[readonlyKey];
+		if (typeof innerPredicate === "function") {
+			(fn as unknown as Record<symbol, unknown>)[readonlyKey] = innerPredicate;
+		}
+		wrappedOnPayload = fn;
+	}
 	return {
 		...options,
-		onPayload: options.onPayload ? (payload) => options.onPayload!(payload, model) : undefined,
+		onPayload: wrappedOnPayload,
 		onResponse: options.onResponse ? (response) => options.onResponse!(response, model) : undefined,
 	};
 }

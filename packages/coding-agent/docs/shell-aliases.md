@@ -18,7 +18,9 @@ print("hello")
 PY
 ```
 
-Once a model turn has run for a quarter of a second, your shell starts reading its startup files, if it hasn't already this session, so they usually load while the model answers. A command that runs before they finish waits for the rest. PowerShell profiles are the exception: PowerShell reads them at the session's first PowerShell command, whether the model uses the `powershell` tool or you run `!` or `!!` on native Windows. On Windows an antivirus can make starting PowerShell hold the answer for a second. If your shell takes longer than 10 seconds, Atomic stops it and runs commands without your definitions. Atomic reads the files once per session, so a change to a startup file applies after you start a new session with `/new` or restart Atomic.
+After a model turn has run for a quarter of a second, your shell starts reading its startup files if it hasn't already this session, so they usually load while the model answers (a command that runs sooner waits for the rest). PowerShell profiles are the exception: PowerShell reads them at the session's first PowerShell command (`powershell` tool or `!` / `!!` on native Windows) so Windows antivirus scanning doesn't pause the first answer for about a second.
+
+If your shell takes longer than 10 seconds to start, Atomic stops it and runs commands without your definitions. Atomic reads startup files once per session, so changes apply after `/new` or restarting Atomic.
 
 ### Sessions that start together
 
@@ -44,7 +46,9 @@ Each session also reads the startup files itself in these cases:
 
 Commands get the following definitions from your startup files:
 
-- **Aliases and functions:** every alias and function your startup files define, except aliases that would prompt (see [An alias would prompt or behaves differently than you expect](#an-alias-would-prompt-or-behaves-differently-than-you-expect)) and Tab completion's own functions, the ones `complete -F` names, when no other function or alias names them. Functions whose names start with `_` that no alias and no function without a leading `_` calls by name, such as completion and prompt helpers, are defined on their first call, unless they read the call stack (`FUNCNAME`, `caller`) or call a function that does; until then `type` and `declare -f` show a short stub for them. A function that reads the call stack and is reached only by a computed name (`"_${name}_helper"`) can see one extra frame on that first call.
+- **Aliases and functions:**
+  - Every alias and function your startup files define loads, except aliases that would prompt (see [An alias would prompt or behaves differently than you expect](#an-alias-would-prompt-or-behaves-differently-than-you-expect)) and Tab completion functions (`complete -F`) that no other function or alias calls.
+  - Functions starting with `_` that no alias or non-`_` function calls by name (such as completion and prompt helpers) load lazily on first call unless they inspect the call stack (`FUNCNAME`, `caller`) or call a function that does; until then, `type` and `declare -f` show a short stub. A call-stack function reached only through a computed name (`"_${name}_helper"`) can see one extra frame on that first call.
 - **Shell options:** options that change how bash reads a command, such as `extglob`, `globstar`, or `nullglob`, and builtins turned off with `enable -n`. From zsh, every option your startup files change, except options about how the shell started, job control, line editing, and tracing (`xtrace`, `verbose`). bash commands don't get a `set -x` from your startup files either.
 - **`PATH`:** the directories your startup files put on `PATH` come first, followed by the directories already on the command's `PATH`, so Atomic's own tools stay reachable. In PowerShell, `PSModulePath` is merged the same way.
 - **Environment variables:** variables your startup files set, change, or remove, such as `NVM_DIR` or `JAVA_HOME`, so functions that need them work as in your terminal. On native Windows, the `bash` tool takes only `PATH` from Git Bash.
@@ -172,7 +176,7 @@ Each command runs in this order: your startup files' record, then `shellCommandP
 
 Keep `shellCommandPrefix` silent and error-free. A syntax error or `exit` in it stops every command, and anything it prints appears at the top of every command's output.
 
-## Troubleshooting
+## Troubleshoot shell startup {#troubleshooting}
 
 Use the following checks when commands don't get your definitions or behave differently than in your terminal.
 

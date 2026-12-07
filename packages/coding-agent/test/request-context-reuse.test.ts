@@ -707,3 +707,135 @@ describe("a per-message transform applied to one list after another", () => {
 		expect(text(run.apply([saved, pending], shout, new Set([pending])))).toEqual(["saved!", "changed!"]);
 	});
 });
+
+describe("provider conversion cache read-only payload hook predicate in createAgentSession", () => {
+	it("marks sdk onPayload read-only only when no before_provider_request extension handler is registered", async () => {
+		const { createAgentSession } = await import("../src/core/sdk.ts");
+		const { AuthStorage } = await import("../src/core/auth-storage.ts");
+		const { SettingsManager } = await import("../src/core/settings-manager.ts");
+		const { createTestExtensionsResult, createTestResourceLoader } = await import("./utilities.ts");
+		const readonlyKey = Symbol.for("atomic.ai.readonly-payload-hook@1");
+		const cwd = process.cwd();
+
+		const plain = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			sessionManager: SessionManager.inMemory(cwd),
+			settingsManager: SettingsManager.inMemory(),
+			authStorage: AuthStorage.inMemory(),
+			resourceLoader: createTestResourceLoader(),
+			builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
+			noTools: "builtin",
+		});
+		try {
+			const hook = plain.session.agent.onPayload as unknown as Record<symbol, (() => boolean) | undefined>;
+			expect(typeof hook?.[readonlyKey]).toBe("function");
+			expect(hook[readonlyKey]!()).toBe(true);
+		} finally {
+			plain.session.dispose();
+		}
+
+		const extensionsResult = await createTestExtensionsResult(
+			[
+				(api) => {
+					api.on("before_provider_request", (event) => event.payload);
+				},
+			],
+			cwd,
+		);
+		const withExt = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			sessionManager: SessionManager.inMemory(cwd),
+			settingsManager: SettingsManager.inMemory(),
+			authStorage: AuthStorage.inMemory(),
+			resourceLoader: createTestResourceLoader({ extensionsResult }),
+			builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
+			noTools: "builtin",
+		});
+		try {
+			const hook = withExt.session.agent.onPayload as unknown as Record<symbol, (() => boolean) | undefined>;
+			expect(typeof hook?.[readonlyKey]).toBe("function");
+			expect(hook[readonlyKey]!()).toBe(false);
+		} finally {
+			withExt.session.dispose();
+		}
+
+		const contextExtResult = await createTestExtensionsResult(
+			[
+				(api) => {
+					api.on("context", (event) => ({ messages: event.messages }));
+				},
+			],
+			cwd,
+		);
+		const withContextExt = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			sessionManager: SessionManager.inMemory(cwd),
+			settingsManager: SettingsManager.inMemory(),
+			authStorage: AuthStorage.inMemory(),
+			resourceLoader: createTestResourceLoader({ extensionsResult: contextExtResult }),
+			builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
+			noTools: "builtin",
+		});
+		try {
+			const hook = withContextExt.session.agent.onPayload as unknown as Record<symbol, (() => boolean) | undefined>;
+			expect(typeof hook?.[readonlyKey]).toBe("function");
+			expect(hook[readonlyKey]!()).toBe(false);
+		} finally {
+			withContextExt.session.dispose();
+		}
+
+		const contextWithSystemExtResult = await createTestExtensionsResult(
+			[
+				(api) => {
+					api.on("context_with_system", (event) => ({ messages: event.messages }));
+				},
+			],
+			cwd,
+		);
+		const withContextWithSystemExt = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			sessionManager: SessionManager.inMemory(cwd),
+			settingsManager: SettingsManager.inMemory(),
+			authStorage: AuthStorage.inMemory(),
+			resourceLoader: createTestResourceLoader({ extensionsResult: contextWithSystemExtResult }),
+			builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
+			noTools: "builtin",
+		});
+		try {
+			const hook = withContextWithSystemExt.session.agent.onPayload as unknown as Record<
+				symbol,
+				(() => boolean) | undefined
+			>;
+			expect(typeof hook?.[readonlyKey]).toBe("function");
+			expect(hook[readonlyKey]!()).toBe(false);
+		} finally {
+			withContextWithSystemExt.session.dispose();
+		}
+
+		const withCustomTransform = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			sessionManager: SessionManager.inMemory(cwd),
+			settingsManager: SettingsManager.inMemory(),
+			authStorage: AuthStorage.inMemory(),
+			resourceLoader: createTestResourceLoader(),
+			initialContextTransform: (messages) => messages,
+			builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
+			noTools: "builtin",
+		});
+		try {
+			const hook = withCustomTransform.session.agent.onPayload as unknown as Record<
+				symbol,
+				(() => boolean) | undefined
+			>;
+			expect(typeof hook?.[readonlyKey]).toBe("function");
+			expect(hook[readonlyKey]!()).toBe(false);
+		} finally {
+			withCustomTransform.session.dispose();
+		}
+	});
+});

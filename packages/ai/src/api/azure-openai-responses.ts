@@ -1,5 +1,6 @@
 import { AzureOpenAI } from "openai";
 import type { ResponseCreateParamsStreaming } from "openai/resources/responses/responses.js";
+import { isReadonlyPayloadHook, markUseConversionCache } from "../internal/conversion-cache.ts";
 import { clampThinkingLevel } from "../models.ts";
 import type { Api, AssistantMessage, Model, SimpleStreamOptions, StreamFunction, TranscriptContext } from "../types.ts";
 import {
@@ -21,7 +22,7 @@ import { createStreamDeadline } from "../utils/stream-deadline.ts";
 import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
 import { recordThinkingOffFallback } from "../utils/thinking-off.ts";
 import { recordTlsCertificateRefusal, transportFetch } from "../utils/tls-certificate.ts";
-import { getDeclaredTools, resolveRequestTranscript, resolveTranscriptTools } from "../utils/transcript.ts";
+import { getCurrentTools, getDeclaredTools, resolveTranscriptTools } from "../utils/transcript.ts";
 import { type AzureEndpointOptions, resolveAzureConfig, resolveDeploymentName } from "./azure-openai-config.ts";
 import { createGrammarToolInputProperties } from "./constrained-sampling.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
@@ -65,7 +66,6 @@ export const stream: StreamFunction<"azure-openai-responses", AzureOpenAIRespons
 	options?: AzureOpenAIResponsesOptions,
 ): AssistantMessageEventStream => {
 	const stream = new AssistantMessageEventStream();
-	const normalizedContext = resolveRequestTranscript(context, model.compat?.supportsMidConvoSystemMessages);
 
 	// Start async processing
 	(async () => {
@@ -108,17 +108,16 @@ export const stream: StreamFunction<"azure-openai-responses", AzureOpenAIRespons
 				apiKey,
 				retryTransport ? { ...options, fetch: retryTransport.fetch } : options,
 			);
-			const grammarToolInputProperties = createGrammarToolInputProperties(
-				getDeclaredTools(normalizedContext.messages),
-				model.compat?.supportsOpenAIGrammarTools ?? false,
-			);
-			let params = buildParams(
-				model,
-				normalizedContext,
-				reasoningOptions,
-				deploymentName,
-				grammarToolInputProperties,
-			);
+			const grammarToolInputProperties =
+				model.compat?.supportsOpenAIGrammarTools === true
+					? createGrammarToolInputProperties(
+							model.compat?.supportsMidConvoSystemMessages
+								? getDeclaredTools(context.messages)
+								: getCurrentTools(context.messages),
+							true,
+						)
+					: new Map<string, string>();
+			let params = buildParams(model, context, reasoningOptions, deploymentName, grammarToolInputProperties);
 			const nextParams = await options?.onPayload?.(params, model);
 			if (nextParams !== undefined) {
 				params = nextParams as ResponseCreateParamsStreaming;
@@ -241,7 +240,7 @@ function buildParams(
 			supportsToolSearch,
 		}),
 	);
-	const messages = convertResponsesMessages(model, context, AZURE_TOOL_CALL_PROVIDERS, {
+	const convertOptions = {
 		grammarToolInputProperties,
 		supportsMidConvoSystemMessages: model.compat?.supportsMidConvoSystemMessages ?? false,
 		supportsAdditionalTools,
@@ -250,7 +249,13 @@ function buildParams(
 			supportsStrictMode: model.compat?.supportsStrictMode ?? true,
 			supportsOpenAIGrammarTools: model.compat?.supportsOpenAIGrammarTools ?? false,
 		},
-	});
+	};
+	const messages = convertResponsesMessages(
+		model,
+		context,
+		AZURE_TOOL_CALL_PROVIDERS,
+		isReadonlyPayloadHook(options?.onPayload) ? markUseConversionCache(convertOptions) : convertOptions,
+	);
 
 	const params: ResponseCreateParamsStreaming = {
 		model: deploymentName,

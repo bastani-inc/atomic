@@ -3,6 +3,7 @@ import { azureOpenAIResponsesApi } from "../api/azure-openai-responses.lazy.ts";
 import { lazyStream } from "../api/lazy.ts";
 import { openAICompletionsApi } from "../api/openai-completions.lazy.ts";
 import { envApiKeyAuth } from "../auth/helpers.ts";
+import { preserveReadonlyPayloadHook } from "../internal/conversion-cache.ts";
 import { createProvider, type Provider } from "../models.ts";
 import type { Api, Model, ProviderStreams, StreamOptions } from "../types.ts";
 import { AZURE_MODELS } from "./azure.models.ts";
@@ -14,12 +15,13 @@ function resolveAzureModel(model: Model<Api>, options: StreamOptions | undefined
 function withDeploymentName<T extends StreamOptions>(model: Model<Api>, options: T | undefined): T | undefined {
 	const deploymentName = resolveDeploymentName(model, options);
 	if (deploymentName === model.id) return options;
+	const wrappedPayload: NonNullable<StreamOptions["onPayload"]> = async (payload, payloadModel) => {
+		const params = { ...(payload as object), model: deploymentName };
+		return (await options?.onPayload?.(params, payloadModel)) ?? params;
+	};
 	return {
 		...options,
-		onPayload: async (payload, payloadModel) => {
-			const params = { ...(payload as object), model: deploymentName };
-			return (await options?.onPayload?.(params, payloadModel)) ?? params;
-		},
+		onPayload: preserveReadonlyPayloadHook(wrappedPayload, options?.onPayload),
 	} as T;
 }
 

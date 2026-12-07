@@ -69,7 +69,7 @@ For example, to turn off a global server in one project, add the following to `.
 
 ### Stdio servers
 
-Configure `command`, `args`, `env`, and `cwd`. `command` must be one executable, not a shell command string. A `command` with a path runs as written; Atomic searches a bare command name in the absolute directories on `PATH` from `env` (and on Windows first in `cwd` when `cwd` is outside the project folder; the project folder counts only if `PATH` lists it). On Windows, variables in `env` (such as `PATH`) replace inherited variables case-insensitively both when locating `command` and inside the spawned server. A missing executable fails with `spawn <command> ENOENT`. Relative `cwd` values resolve against the session directory.
+Configure `command`, `args`, `env`, and `cwd`. `command` must be one executable, not a shell command string. A `command` with a path runs as written; Atomic searches a bare command name in the absolute directories on `PATH` from `env` (and on Windows first in `cwd` when `cwd` is outside the project folder; the project folder counts only if `PATH` lists it). On Windows, variables in `env` (such as `PATH`) replace inherited variables case-insensitively both when locating `command` and inside the spawned server. A missing executable fails with `spawn COMMAND ENOENT`. Relative `cwd` values resolve against the session directory.
 
 ### Choose which variables local servers get
 
@@ -92,7 +92,9 @@ To pass less, set the top-level `environmentPolicy` in `mcp.json`. It takes the 
 
 A server that reads other variables from your environment needs them back: set them in its `env` (for example `"AWS_PROFILE": "${AWS_PROFILE}"`), or keep `inherit` at `"all"` and list every variable to pass in `includeOnly`, which keeps only names that match its patterns.
 
-A project's `environmentPolicy` can only narrow the global one. The project's file comes with the repository, which someone else may have written, so its policy can't let a server inherit a variable your own `~/.atomic/agent/mcp.json` keeps out. Atomic applies the global `environmentPolicy` first and the project's second, to what the global one passed, so a server inherits a variable only when both policies let it through. A project's `set` can still add fixed values. The policies cover only what a server inherits. A server's own `env` is added afterwards and reads your whole environment, so a server in a trusted project can still set a variable explicitly, such as `"GITHUB_TOKEN": "${GITHUB_TOKEN}"`. For example, with this global `~/.atomic/agent/mcp.json`:
+A project's `environmentPolicy` can only narrow the global policy. Because `.atomic/mcp.json` comes from the repository, which someone else might have written, it can't let a server inherit a variable your global `~/.atomic/agent/mcp.json` excludes. Atomic applies the global `environmentPolicy` first and the project's second, so a server inherits a variable only when both policies permit it (a project's `set` can still add fixed values).
+
+These policies govern only inherited environment variables. A server's own `env` block is applied afterward against your full environment, so a server in a trusted project can still pass a variable explicitly (for example `"GITHUB_TOKEN": "${GITHUB_TOKEN}"`). For example, with this global `~/.atomic/agent/mcp.json`:
 
 ```json
 {
@@ -173,7 +175,7 @@ An extension can call a tool of a server it registered, or that its package decl
 
 ### Let an extension call a server you configured
 
-By default, no extension can call a server defined in `mcp.json`, because the entry holds your own configuration and credentials. To let one extension package call specific servers, add `extensionAccess` to the global `~/.atomic/agent/mcp.json`. It maps a package to the servers that package may call. Write the package exactly as `atomic list` shows it under `User packages`, which is its entry in `packages` of your user settings, including any version or ref. For a package you installed with `atomic install npm:@example/docs-tools`:
+By default, no extension can call a server defined in `mcp.json`, because the entry holds your own configuration and credentials. To let one extension package call specific servers, add `extensionAccess` to the global `~/.atomic/agent/mcp.json`. It maps a package to the servers that package can call. Write the package exactly as `atomic list` shows it under `User packages`, which is its entry in `packages` of your user settings, including any version or ref. For a package you installed with `atomic install npm:@example/docs-tools`:
 
 ```json
 {
@@ -205,11 +207,11 @@ The following table lists every `/mcp` slash command:
 | Command | Action |
 | --- | --- |
 | `/mcp` | Opens the manager in the terminal user interface (TUI), or prints status outside the TUI. |
-| `/mcp login [server]` | Signs in with OAuth. |
-| `/mcp logout [server]` | Revokes the OAuth sign-in at the authorization server when it offers revocation, then removes the stored credentials. See [Sign out of an MCP server](#sign-out-of-an-mcp-server). |
-| `/mcp reconnect [server]` | Reconnects a server and refreshes its tools. |
+| `/mcp login [SERVER_NAME]` | Signs in with OAuth. |
+| `/mcp logout [SERVER_NAME]` | Revokes the OAuth sign-in at the authorization server when it offers revocation, then removes the stored credentials. See [Sign out of an MCP server](#sign-out-of-an-mcp-server). |
+| `/mcp reconnect [SERVER_NAME]` | Reconnects a server and refreshes its tools. |
 
-Tab completion suggests subcommands and eligible server names. When you omit `<server>`, Atomic selects the only eligible server automatically or prompts you to choose. `/mcp login` requires an interactive UI; run `atomic mcp login` in your shell before unattended runs.
+Tab completion suggests subcommands and eligible server names. When you omit `SERVER_NAME`, Atomic selects the only eligible server automatically or prompts you to choose. `/mcp login` requires an interactive UI; run `atomic mcp login` in your shell before unattended runs.
 
 ### Connection lifecycle, retries, and resume
 
@@ -217,7 +219,9 @@ Atomic manages MCP connections across startup, transient failures, server replac
 
 - **Background startup:** Enabled servers connect in the background at startup. The first prompt waits up to 10 seconds for servers with `direct` tools, while codemode, `tool_search`, and resource calls wait for the servers they need.
 - **Automatic retries and session recovery:** Streamable HTTP connections retry transient failures (`408`, `429`, `5xx` except `501`, network errors, and transient OAuth failures) twice after 250 ms and 1,000 ms. Read-only resource calls retry once after 250 ms; tool calls never retry automatically, except once after a `401` when resolving headers again changed them (see [Rotate a header credential](#rotate-a-header-credential)). Dropped connections reconnect on the next call, expired HTTP sessions re-initialize once automatically, and server-announced tool list changes apply automatically.
-- **Replaced servers:** When an extension registers a server again under the same name, Atomic closes the old connection and hides its tools until the new server lists its tools. Calls started after replacement never reach the old server: they run on the new one after it connects, or fail saying the server is still starting. Each tool listed again with the same exposure keeps its prior activation, even mid-run, so a tool you turned off stays off; a tool listed again with another exposure isn't turned back on. Tools the new server no longer lists are removed, and newly added tools activate like other new tools. Tools also regain their prior activation when a server stops listing a tool and lists it again, when `/mcp` disables and re-enables a server, or when `/mcp reconnect` restores a server that failed to connect (for example after a resume).
+- **Replaced servers:**
+  - When an extension registers a server again under the same name, Atomic closes the old connection and hides its tools until the new server connects and lists its tools. Calls started after replacement never reach the old server (they run on the new server after connection, or fail reporting that the server is starting).
+  - Tools listed again with the same exposure keep their prior activation (even mid-run, so disabled tools stay off), while tools whose exposure changed aren't re-enabled automatically. Removed tools disappear, newly added tools activate normally, and tools also regain prior activation after temporary unlisted states, `/mcp` disable/enable cycles, or `/mcp reconnect`.
 - **Session resume:** Previously used MCP tools stay available and keep their summaries while servers reconnect, as long as the server stays defined in the same scope with the same command and `cwd` (or the same URL scheme, host, port, and path; argument and query changes don't invalidate it). Calls wait for reconnect and run only if the tool still exists. Tools from servers that fail to reconnect, require sign-in, or removed them update on the next turn.
 
 ### Shell commands
@@ -227,26 +231,26 @@ Atomic manages MCP connections across startup, transient failures, server replac
 The following usage syntax covers all `atomic mcp` subcommands (matching `atomic mcp --help`):
 
 ```bash
-atomic mcp add <server> [options] -- <command> [args...]
-atomic mcp add <server> [options] --url <url>
-atomic mcp remove <server> [-l]
+atomic mcp add SERVER_NAME [options] -- COMMAND [ARGS...]
+atomic mcp add SERVER_NAME [options] --url SERVER_URL
+atomic mcp remove SERVER_NAME [-l]
 atomic mcp list [--json]
-atomic mcp login <server> [-l] [--timeout <seconds>]
-atomic mcp logout <server> [-l]
+atomic mcp login SERVER_NAME [-l] [--timeout SECONDS]
+atomic mcp logout SERVER_NAME [-l]
 ```
 
 Use the following options with `atomic mcp`:
 
 - `add` replaces an existing entry with the same name. `add` and `remove` accept `--local` (`-l`) to edit `.atomic/mcp.json`; `login` and `logout` accept `-l` to require a project-defined server (otherwise they search both files).
-- For stdio servers, pass repeatable `--env <KEY=VALUE>` and `--cwd <dir>`. For HTTP servers, pass repeatable `--header <KEY=VALUE>`, `--bearer-token-env-var <NAME>`, and `--oauth-client-id <id>`, `--oauth-client-secret <secret>`, `--oauth-callback-port <port>`, `--oauth-client-name <name>`, or `--oauth-scope <scopes>`. Both transports accept `--exposure <mode>`, repeatable `--tool-exposure <TOOL=MODE>`, and `--description <text>`.
+- For stdio servers, pass repeatable `--env KEY=VALUE` and `--cwd DIR`. For HTTP servers, pass repeatable `--header KEY=VALUE`, `--bearer-token-env-var VAR_NAME`, and `--oauth-client-id CLIENT_ID`, `--oauth-client-secret CLIENT_SECRET`, `--oauth-callback-port PORT`, `--oauth-client-name CLIENT_NAME`, or `--oauth-scope SCOPES`. Both transports accept `--exposure MODE`, repeatable `--tool-exposure TOOL=MODE`, and `--description DESCRIPTION`.
 - Edit `mcp.json` directly for options without CLI flags (`timeout`, `enabled`, `autoEnableCodemode`, `auth.provider`, `oauth.callbackUrl`, `oauth.authServerMetadataUrl`, and, in the global `mcp.json` only, `extensionAccess`). Passing `--help` or `-h` after `--` (for example `atomic mcp add srv -- cmd --help`) or as a flag value passes through instead of printing MCP help. Run `atomic mcp --help` for full usage.
 - `list` connects to enabled servers and reports state, tools, and errors, exiting `1` on invalid config or any disconnected enabled server. A server that a package declares shows `package` as its scope and a `from package` line with the package's entry in `packages`. `list` reads the packages already installed and never installs a missing one. An untrusted `.atomic/mcp.json` is skipped with a note without causing `list` to exit nonzero. Pass `--json` for machine-readable output. Resource-capable servers show `offers resources` rather than counts (`resources: true` in `--json` output); use the following resource tools to list resources on demand.
 - `login` times out after 300 seconds by default (`--timeout` caps the entire sign-in flow, including authorization-server requests, not MCP request timeouts). Running sessions pick up fresh credentials on their next turn. For a server that a package declares, `login` asks for the `oauth.scope` that the package's manifest sets, as a session's sign-in does.
-- `remove` refuses a server that a package declares, because `mcp.json` doesn't hold it. To stop using such a server, remove its package with `atomic remove <source>` (add `-l` for a project package), or add a server of the same name to `mcp.json`, which takes its place.
+- `remove` refuses a server that a package declares, because `mcp.json` doesn't hold it. To stop using such a server, remove its package with `atomic remove PACKAGE_SOURCE` (add `-l` for a project package), or add a server of the same name to `mcp.json`, which takes its place.
 
 ## Find and call tools
 
-MCP tools register as `mcp__<server>__<tool>` with punctuation replaced by `_`. Atomic shortens names longer than 64 characters, or names that collide after normalization, to at most 64 characters with an 8-hex SHA-256 hash suffix (`_xxxxxxxx`). Always use the names returned by discovery instead of constructing them by hand.
+MCP tools register as `mcp__SERVER__TOOL` with punctuation replaced by `_`. Atomic shortens names longer than 64 characters, or names that collide after normalization, to at most 64 characters with an 8-hex SHA-256 hash suffix (`_xxxxxxxx`). Always use the names returned by discovery instead of constructing them by hand.
 
 ### Control tool exposure
 
@@ -261,7 +265,7 @@ The following table lists each exposure mode and how it presents MCP tools to th
 
 Atomic accepts `codemode-deferred` as an alias for `codemode`. Atomic activates `codemode` for codemode servers and `tool_search` for deferred servers automatically (in subagents, `autoEnableCodemode` is always `false`). An explicit `-codemode` in `defaultTools` or `--tools` takes precedence so MCP leaves codemode off (merely omitting `codemode` from `defaultTools` doesn't block MCP activation). To turn off automatic codemode activation without changing ordinary defaults, set `"autoEnableCodemode": false` beside `mcpServers`; a project setting overrides the global setting in `~/.atomic/agent/mcp.json`.
 
-`toolExposure` overrides exposure for individual tools. Keys match the original server tool name (case-sensitive) before `mcp__<server>__` prefixing. `*` is the only wildcard (`?`, `[...]`, and regex syntax match literally). Exact matches win first, followed by wildcard patterns in JSON key order (first match wins).
+`toolExposure` overrides exposure for individual tools. Keys match the original server tool name (case-sensitive) before `mcp__SERVER__` prefixing. `*` is the only wildcard (`?`, `[...]`, and regex syntax match literally). Exact matches win first, followed by wildcard patterns in JSON key order (first match wins).
 
 The following example exposes one GitHub MCP tool directly, puts read tools in codemode, and hides destructive tools:
 
@@ -312,7 +316,7 @@ Follow these steps to sign in to an OAuth-protected MCP server:
     Add the server's `url` (and optional `oauth` settings if using a pre-registered client) in `mcp.json` or with `atomic mcp add`.
   </Step>
   <Step title="Start sign-in">
-    Run `/mcp login <server>` inside Atomic (or choose **Sign in** in `/mcp`), or run `atomic mcp login <server>` in your shell before unattended runs. Atomic opens the authorization page in your browser and prints a clickable URL.
+    Run `/mcp login SERVER_NAME` inside Atomic (or choose **Sign in** in `/mcp`), or run `atomic mcp login SERVER_NAME` in your shell before unattended runs. Atomic opens the authorization page in your browser and prints a clickable URL.
   </Step>
   <Step title="Complete browser or headless redirect">
     Approve access in your browser. If your browser runs on another machine, paste the full redirected URL into the waiting sign-in prompt (press `Esc` to cancel at any step). Atomic exchanges the code, saves the token, and reconnects the server.
@@ -354,7 +358,7 @@ Replace the following:
 Configure pre-registered OAuth fields as follows:
 
 - `clientSecret`: optional; supports `${NAME}`, `$NAME`, and `!command` expansion (escape literal `$` as `$$`). When the authorization server takes the client secret in an HTTP `Basic` header (`client_secret_basic`), Atomic form-encodes `clientId` and `clientSecret` before joining them, as [RFC 6749 §2.3.1](https://www.rfc-editor.org/rfc/rfc6749#section-2.3.1) requires. If either value holds a character the encoding changes, such as `:`, `+`, `&`, `=`, `/`, or a space, and the server answers `invalid_client`, Atomic sends that request once more with the values as you set them, for servers that don't decode them.
-- `callbackPort`: integer `1`–`65535`; uses `http://127.0.0.1:<port>/callback`.
+- `callbackPort`: integer `1`–`65535`; uses `http://127.0.0.1:PORT/callback`.
 - `callbackUrl`: specifies another registered redirect URI (HTTP on `localhost`, `127.0.0.1`, or `[::1]`, with no `?` query string or `#` fragment). If `callbackUrl` omits a port, Atomic adds `callbackPort` or picks a free port; if both specify ports, they must match.
 - `oauth.clientName`: use when a server requires a specific dynamic client registration name (sign out before signing in again after changing it).
 - `oauth.scope`: use when a server doesn't advertise required scopes; later scope requests merge with it.
@@ -365,25 +369,25 @@ Signing out also revokes the sign-in at the authorization server when that serve
 
 To sign out of an MCP server:
 
-1. Run `/mcp logout <server>` inside Atomic, choose **Sign out** for the server in `/mcp`, or run `atomic mcp logout <server>` in your shell.
+1. Run `/mcp logout SERVER_NAME` inside Atomic, choose **Sign out** for the server in `/mcp`, or run `atomic mcp logout SERVER_NAME` in your shell.
 2. Read the message. Atomic deletes the stored credentials, and then revokes the refresh token and then the access token. It revokes them only at the authorization server that issued them, at the revocation endpoint that server's own metadata names (or, when it publishes no metadata, the one its metadata named when you signed in), and only with the OAuth client they were issued to:
 
    ```text
    Signed out of MCP server "example" and revoked its sign-in at https://auth.example.com.
    ```
 
-Atomic deletes the stored credentials in every case. When it can't revoke the sign-in, the message says why and the sign-in may stay valid at the authorization server until it expires:
+Atomic deletes the stored credentials in every case. When it can't revoke the sign-in, the message says why and the sign-in might stay valid at the authorization server until it expires:
 
 | Message says | What happened | What you can do |
 | --- | --- | --- |
 | `doesn't offer token revocation` | The authorization server's metadata advertises no `revocation_endpoint`. | Revoke Atomic's access in your account settings at the authorization server. |
-| `revoked its refresh token` and `may keep working until it expires` | The authorization server revoked the refresh token but doesn't revoke access tokens, so the last access token may work until it expires. | Wait for the access token to expire, or revoke Atomic's access in your account settings at the authorization server. |
+| `revoked its refresh token` and `may keep working until it expires` | The authorization server revoked the refresh token but doesn't revoke access tokens, so the last access token might work until it expires. | Wait for the access token to expire, or revoke Atomic's access in your account settings at the authorization server. |
 | `didn't revoke the sign-in (REASON)` | The revocation request failed, for example with an HTTP error, a timeout, or a redirect, which Atomic doesn't follow. | Revoke Atomic's access in your account settings at the authorization server. |
 | `now names another token endpoint (NEW)` | The authorization server's metadata no longer names the token endpoint that issued the sign-in, so Atomic sent the tokens nowhere. | Revoke Atomic's access in your account settings at the authorization server. |
 | `can't confirm that the OAuth client set for this server is the one the sign-in was issued to` | The server is set up with `oauth.clientId`, and it now names another client than the one the sign-in was issued to, so Atomic sent the tokens nowhere. A sign-in that registered its own client is revoked with that client, whatever `oauth.clientId` says now. | Revoke Atomic's access in your account settings at the authorization server. |
 | `An older version of Atomic saved this sign-in` | The sign-in doesn't record which authorization server issued it, so Atomic sent it nowhere. | Revoke Atomic's access in your account settings with the server's provider. |
 
-Because the stored credentials are gone before the first revocation request, stopping a sign-out (for example with `Ctrl+C`) or a revocation endpoint that never answers leaves nothing stored on this machine; each revocation request gives up after 15 seconds. `atomic mcp logout` exits `0` once the stored credentials are deleted and prints these warnings on standard error. A metadata document that you set in `oauth.authServerMetadataUrl` after you signed in has no say in where the sign-in is revoked, even after it was used for a refresh. Confirm that `atomic mcp list` shows the server as `needs sign-in`.
+Because the stored credentials are gone before the first revocation request, stopping a sign-out (for example with `Ctrl+C`) or a revocation endpoint that never answers leaves nothing stored on this machine; each revocation request gives up after 15 seconds. `atomic mcp logout` exits `0` after the stored credentials are deleted and prints these warnings on standard error. A metadata document that you set in `oauth.authServerMetadataUrl` after you signed in has no say in where the sign-in is revoked, even after it was used for a refresh. Confirm that `atomic mcp list` shows the server as `needs sign-in`.
 
 ### Sign in again after the authorization server changes
 
@@ -406,7 +410,7 @@ Atomic asks you to sign in to an MCP server again when it can't send your saved 
 To sign in to the new authorization server:
 
 1. If the message names a new authorization server, check that you trust it, for example that the MCP server's provider documents it. If you don't trust it, don't sign in, and contact the MCP server's owner.
-2. Run `/mcp login <server>` inside Atomic, or `atomic mcp login <server>` in your shell. Atomic opens the new server's sign-in page in your browser.
+2. Run `/mcp login SERVER_NAME` inside Atomic, or `atomic mcp login SERVER_NAME` in your shell. Atomic opens the new server's sign-in page in your browser.
 3. Approve access in your browser.
 
 Confirm that `atomic mcp list` reports the server as connected. The new sign-in records its authorization server, so later refreshes need no other sign-in until the server names another one.
@@ -521,15 +525,15 @@ Built-in MCP support covers the following scope and limits:
 - **Transports and message limit:** Supports stdio and streamable HTTP with a 16 MiB maximum per MCP message or SSE event. Legacy SSE endpoints aren't supported.
 - **Protocol features:** Atomic advertises MCP `roots` (the session working directory) and handles server `ping`, `notifications/tools/list_changed`, `notifications/message`, and progress notifications. MCP prompts, sampling, elicitation, and MCP Apps (`ui://`) rendering aren't supported.
 
-## Troubleshooting
+## Troubleshoot MCP servers {#troubleshooting}
 
 Use the following checks when an MCP server fails to connect or tools don't appear:
 
 - **Inspect connection state and logs:** Run `/mcp` or `atomic mcp list` to view connection errors, available tools, and the tail of a failed stdio server's stderr. `~/.atomic/agent/mcp.log` records server-sent `notifications/message` log notifications (and CLI provider-token warnings), truncating entries at 64 KiB and rotating to `mcp.log.1` at 5 MiB—it doesn't log connection handshakes or raw JSON-RPC frames.
-- **Reload after config edits:** Run `/reload` or restart Atomic after editing `mcp.json`. Run `/mcp reconnect <server>` to reconnect and refresh tools.
+- **Reload after config edits:** Run `/reload` or restart Atomic after editing `mcp.json`. Run `/mcp reconnect SERVER_NAME` to reconnect and refresh tools.
 - **Missing tools:** Check both server-level `exposure` and per-tool `toolExposure`. The model can't call `hidden` tools; `codemode` and `deferred` tools need codemode or `tool_search` enabled.
 - **OAuth redirect failures:** Verify `callbackPort` and `callbackUrl` match the registered redirect URI with no query string or fragment. Over SSH, paste the complete redirected URL into the waiting sign-in prompt.
-- **Temporary authorization server outage:** Stored tokens stay intact and Atomic retries automatically; run `/mcp reconnect <server>` after the authorization server recovers. Atomic prompts you to sign in again only when the server rejects or revokes credentials.
+- **Temporary authorization server outage:** Stored tokens stay intact and Atomic retries automatically; run `/mcp reconnect SERVER_NAME` after the authorization server recovers. Atomic prompts you to sign in again only when the server rejects or revokes credentials.
 - **Issuer mismatch:** Verify the authorization server's metadata and callback configuration before retrying instead of bypassing issuer validation.
 - **`Sign in to MCP server "NAME" again`:** The MCP server names another authorization server than the one that issued your sign-in, or an older version of Atomic saved the sign-in. See [Sign in again after the authorization server changes](#sign-in-again-after-the-authorization-server-changes).
 - **`Refusing to use OAuth endpoint`:** The authorization server uses HTTP on a host other than this machine. Ask the server's owner for an HTTPS endpoint, or set `oauth.authServerMetadataUrl` to an HTTPS metadata document.
@@ -548,6 +552,6 @@ Use the following checks when an MCP server fails to connect or tools don't appe
     Register dynamic MCP servers at runtime with `atomic.registerMcpServer()`.
   </Card>
   <Card title="Subagent allowlists" href="/subagents/authoring#tool-and-mcp-allowlists">
-    Grant `mcp:<server>` and `mcp:<server>/<tool>` access in custom subagents.
+    Grant `mcp:SERVER` and `mcp:SERVER/TOOL` access in custom subagents.
   </Card>
 </Columns>

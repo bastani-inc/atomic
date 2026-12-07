@@ -4,7 +4,8 @@ import type { Settings } from "./settings-types.ts";
 import type { SqliteDatabase } from "./storage/database.js";
 import { UsageObservationStore, usageObservationStore } from "./storage/session/usage-observations.js";
 
-const STORAGE_OPEN_MS = 1_000;
+const STORAGE_OPEN_MS = 5_000;
+const STORAGE_CLOSE_MS = 1_000;
 
 /** Standalone reports use the selected database without opening or creating a chat session. */
 export async function withSelectedUsageStore<T>(
@@ -46,7 +47,7 @@ export async function withSelectedUsageStore<T>(
 		return await run(store);
 	} finally {
 		if (owned)
-			await withProviderTimeout(STORAGE_OPEN_MS, undefined, () => owned!.close(), "Usage storage close").catch(
+			await withProviderTimeout(STORAGE_CLOSE_MS, undefined, () => owned!.close(), "Usage storage close").catch(
 				() => {},
 			);
 	}

@@ -50,6 +50,7 @@ import {
 import * as builtinProviderCatalog from "@bastani/atomic-ai/providers/all";
 import { discoverGitHubCopilotModels } from "@bastani/atomic-ai/providers/github-copilot";
 import { personalizeOpenRouterCatalog } from "@bastani/atomic-ai/providers/openrouter";
+import { withProviderTimeout } from "@bastani/atomic-ai/utils/provider-waits/timeout";
 import { ENV_MODEL_CATALOG_URL, getAgentDir, getEnvValue } from "../config.js";
 import { operationSignal, raceWithAbortSignal } from "../utils/abort.js";
 import { normalizePath } from "../utils/paths.ts";
@@ -205,6 +206,9 @@ export interface SaveCredentialOptions {
 	refreshCatalog?: boolean;
 }
 
+/** How long a background usage write waits to read or stamp an opaque login's account key, matching close drain. */
+const USAGE_ACCOUNT_KEY_WAIT_MS = 5_000;
+
 /** Configured pi-ai Models collection used by coding-agent and SDK consumers. */
 export class ModelRuntime implements Models {
 	private readonly models: MutableModels;
@@ -297,7 +301,13 @@ export class ModelRuntime implements Models {
 							: undefined;
 					store.enqueue(captured ?? provider, async () => {
 						const key =
-							captured ?? (await this[readUsageAccountKey](provider, kind, AbortSignal.timeout(500), token));
+							captured ??
+							(await withProviderTimeout(
+								USAGE_ACCOUNT_KEY_WAIT_MS,
+								undefined,
+								(signal) => this[readUsageAccountKey](provider, kind, signal, token),
+								"Usage account key",
+							));
 						if (!key) return undefined;
 						return [
 							key,
