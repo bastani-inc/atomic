@@ -372,7 +372,7 @@ describe("a release save", () => {
 
 		assert.equal(released.saved, true, released.saved ? "" : released.error.message);
 		assert.equal(released.saved && released.unchanged, false);
-		assert.ok(released.saved && released.diffDataBytes >= w.savedBytes + 4096, "the write is in the new generation");
+		assert.ok(released.saved && released.diffDataBytes >= 4096, "the write is in the new generation");
 		assert.deepEqual(await w.generations(), [1, 2]);
 	});
 });

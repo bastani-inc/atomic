@@ -41,7 +41,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/worktree-changes.js", as
 			recordedDigest: string | undefined,
 			options?: Parameters<typeof real.worktreeMatchesRecordedListing>[2],
 		) =>
-			hooks.sourceMountDir !== undefined && mountPoint.includes("atomic-restore-check-")
+			hooks.sourceMountDir !== undefined && mountPoint.includes(".atomic-image-check-")
 				? real.worktreeMatchesRecordedListing(hooks.sourceMountDir, recordedDigest, options)
 				: real.worktreeMatchesRecordedListing(mountPoint, recordedDigest, options),
 	};
@@ -76,7 +76,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", asyn
 			signal: AbortSignal | undefined,
 		) => {
 			if (hooks.sourceMountDir !== undefined) {
-				return async () => {};
+				return { root: mountPoint, detach: async () => {} };
 			}
 			return real.attachImageReadOnly(imagePath, format, mountPoint, signal);
 		},
