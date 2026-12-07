@@ -58,6 +58,7 @@ import {
 	splitBdiffIntoAlignedChunks,
 } from "./bdiff-chunks.js";
 import { sha256FdStreaming, sha256FileStreaming } from "./compression.js";
+import { checkStillAttached, detachedImageShowsListing } from "./detached-image.js";
 import {
 	assertExpectedSnapshotBase,
 	assertGenerationOption,
@@ -71,6 +72,7 @@ import {
 	assertNoWorktreeWriteErrorSinceMount,
 	assertSaveRoom,
 	assignWorktreeImageIdentity,
+	attachesReadOnly,
 	backingFileUnchanged,
 	cloneImageReflinkOrCopy,
 	closeMountHelperDescriptor,
@@ -94,6 +96,7 @@ import {
 	resolveMountController,
 	supportsTurnEndSnapshots,
 	unprotectedWorktreeFolder,
+	WindowsReadOnlyCheckSession,
 	withQuiescedImage,
 	worktreeNotMountedMessage,
 } from "./image-platform.js";
@@ -166,6 +169,7 @@ import {
 } from "./types.js";
 import {
 	readClock,
+	readListingAt,
 	readListingToRecord,
 	waitOutChangeTimeMargin,
 	worktreeMatchesRecordedListing,
@@ -2560,6 +2564,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 	let baseStore: SnapshotObjectStore | undefined;
 	let tempDir: string | undefined;
 	let releaseDismount: SnapshotCheckpointContext | undefined;
+	// The PowerShell session of an idle release's read-only check on Windows, started before the detach.
+	let windowsCheck: WindowsReadOnlyCheckSession | undefined;
 	let releaseBareFolder = false;
 	let worktreeLock: RestoreSlotLock | undefined;
 
@@ -3006,6 +3012,38 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			}
 		}
 
+		// A release save of a worktree that still holds its head generation's files still detaches it, but publishes
+		// nothing: detaching alone rewrites the image's own bookkeeping, which would otherwise make a new generation.
+		// The mounted listing is only the first sign. The proof is the detached image itself, attached read-only: a
+		// write that lands before the detach shows there, and then the save diffs and publishes as before. So this
+		// can only skip work, never lose a write. On Linux, which lets the same file be mounted more than once, only
+		// with the built-in mount, whose detach this save confirms.
+		const idleCandidate =
+			releaseMount &&
+			attachesReadOnly(format) &&
+			(format !== "xfs-raw" || usesBuiltInMount) &&
+			headState &&
+			headManifest &&
+			!hasExplicitCheckpointHost &&
+			localMarker !== undefined &&
+			localMarker.worktreeListingDigest !== undefined &&
+			localMarker.chain === chain &&
+			localMarker.generation === headState.head.generation &&
+			localMarker.snapshotId === headState.head.snapshotId &&
+			resolve(localMarker.imagePath) === imagePath &&
+			headManifest.base.rawSha256 === baseRef.rawSha256
+				? {
+						digest: localMarker.worktreeListingDigest,
+						marker: localMarker,
+						head: headState.head,
+						manifest: headManifest,
+					}
+				: undefined;
+		// On Windows, PowerShell and its Storage module load while the release reads the files and detaches the worktree.
+		if (idleCandidate !== undefined && format === "vhdx-ntfs") {
+			windowsCheck = WindowsReadOnlyCheckSession.start(imagePath);
+		}
+
 		const rawBdiffPath = join(tempDir, `diff-${randomUUID()}.bdiff`);
 		const native = loadNativeBlockdiff();
 		const nextGenNumber = expectedHeadGeneration + 1;
@@ -3025,6 +3063,44 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			await waitOutChangeTimeMargin(started);
 			fixedAt = await readClock();
 		}
+		// A release that detaches the worktree reads its files once, just before the detach and after `fixedAt`. The
+		// listing tells whether they are still the head generation's (only a sign; see above), and is what the release
+		// records with a generation it saves (a later write to any file changes what it shows), so that once the
+		// worktree is mounted again, the next save or release of the same files finds nothing changed. A write between
+		// this read and the detach is saved with the generation but not recorded, and only makes the next save run in
+		// full. It doesn't ask the controller whether the folder is the mounted worktree (a PowerShell call on
+		// Windows): a folder that isn't shows other files, so at worst the next save runs in full.
+		const listing =
+			releaseMount && fixedAt !== undefined && !hasExplicitCheckpointHost
+				? await readListingAt(mountPoint, fixedAt, { signal: options.signal }).catch(() => undefined)
+				: undefined;
+		const idleRelease =
+			idleCandidate !== undefined && listing?.digest === idleCandidate.digest
+				? { ...idleCandidate, file: await readBackingFileStamp(imagePath).catch(() => undefined) }
+				: undefined;
+		if (idleRelease === undefined) {
+			windowsCheck?.close();
+			windowsCheck = undefined;
+		}
+		// A release whose files show nothing changed records the listing already recorded: the files the check below
+		// confirms, or, when a write lands first, a listing the next save finds stale and so runs in full.
+		const listingBeforeDetach = idleRelease !== undefined ? idleRelease.digest : listing?.toRecord;
+		const headStore = store;
+		/** Whether the chain head is still the generation the release started from, and its base is still stored. */
+		const headAndBaseCurrent = async (head: NonNullable<typeof idleRelease>["head"]): Promise<boolean> => {
+			const liveHead = await headStore.getHead(chain, { signal: options.signal });
+			return (
+				liveHead !== undefined &&
+				liveHead.head.generation === head.generation &&
+				liveHead.head.snapshotId === head.snapshotId &&
+				liveHead.head.manifestSha256 === head.manifestSha256 &&
+				(hasExternalBaseStore ||
+					(await headStore.touch(baseRef.compactKey, {
+						expectedSha256: baseRef.compactSha256,
+						signal: options.signal,
+					})))
+			);
+		};
 		const quiescedOutcome = await (preMountedRawOnly
 			? (async () => {
 					await fdatasyncFile(imagePath);
@@ -3050,7 +3126,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						? (await sha256FileStreaming(imagePath, options.signal)).sha256
 						: undefined;
 					return {
-						value: { created, targetRawSha256, attestation: undefined as unknown },
+						value: { kind: "diffed" as const, created, targetRawSha256, attestation: undefined as unknown },
 						liveStillMounted: false,
 						cleanImageStamp: pre,
 					};
@@ -3078,9 +3154,38 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						keepMountedAfterSave,
 						strictCheckpoint: hasExplicitCheckpointHost,
 						allowDetach: options.reason === "release",
+						...(idleRelease !== undefined ? { skipTrim: true } : {}),
 						...(options.onDetached ? { onDetached: options.onDetached } : {}),
 					},
 					async (target) => {
+						// The release detached the worktree: confirm on the image it leaves behind that nothing changed.
+						if (
+							idleRelease !== undefined &&
+							target.fd === undefined &&
+							(target.path ?? imagePath) === imagePath
+						) {
+							// Rejects when stopped, and when the image may still be attached (its own check left it attached,
+							// or another program attached it): then the release stops, and leaves the worktree detached
+							// instead of mounting an image that may still be attached a second time.
+							let shown: Awaited<ReturnType<typeof detachedImageShowsListing>>;
+							try {
+								shown = await detachedImageShowsListing(
+									imagePath,
+									format,
+									idleRelease.digest,
+									idleRelease.file,
+									options.signal,
+									windowsCheck,
+								);
+							} catch (error) {
+								const stopped = checkStillAttached(error);
+								if (stopped === undefined) throw error;
+								return { kind: "check-stopped" as const, error: stopped };
+							}
+							if (shown !== undefined && (await headAndBaseCurrent(idleRelease.head).catch(() => false))) {
+								return { kind: "unchanged-release" as const, imageStamp: shown, idle: idleRelease };
+							}
+						}
 						reportCheckpoint(nextGenNumber, target.attestation);
 						if (target.fd !== undefined) {
 							const pre = await readFdStatStamp(target.fd);
@@ -3103,7 +3208,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 							const targetRawSha256 = options.verifyTarget
 								? (await sha256FdStreaming(target.fd, options.signal)).sha256
 								: undefined;
-							return { created, targetRawSha256, attestation: target.attestation };
+							return { kind: "diffed" as const, created, targetRawSha256, attestation: target.attestation };
 						}
 						const targetPath = target.path ?? imagePath;
 						const pre = await readBackingFileStamp(targetPath);
@@ -3126,26 +3231,67 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						const targetRawSha256 = options.verifyTarget
 							? (await sha256FileStreaming(targetPath, options.signal)).sha256
 							: undefined;
-						return { created, targetRawSha256, attestation: target.attestation };
+						return { kind: "diffed" as const, created, targetRawSha256, attestation: target.attestation };
 					},
 				));
 
-		const { created, targetRawSha256, attestation } = quiescedOutcome.value;
+		const quiescedValue = quiescedOutcome.value;
+		if (quiescedValue.kind === "check-stopped") {
+			// The image may still be attached: the worktree stays detached, and the error says how to mount it again.
+			throw new SnapshotError({
+				code: quiescedValue.error.code,
+				message:
+					`${quiescedValue.error.message} The worktree stays detached; once the image is detached, mount it again ` +
+					`with \`atomic snapshots restore --chain ${quoteShellWord(chain)} --into ${quoteShellWord(mountPoint)}\`.`,
+				retryable: false,
+				cause: quiescedValue.error,
+			});
+		}
+		// From here on a failure mounts the worktree again if this save detached it.
+		if (releaseMount && "detachedForDiff" in quiescedOutcome && quiescedOutcome.detachedForDiff === true) {
+			releaseDismount = { imagePath, mountPoint, format, chain, generation: nextGenNumber, baseId: baseRef.baseId };
+			releaseBareFolder = quiescedOutcome.bareFolder === true;
+		}
+		if (quiescedValue.kind === "unchanged-release") {
+			const { imageStamp, idle } = quiescedValue;
+			// The detached image shows the head generation's files: nothing to publish. The marker keeps the listing it
+			// was shown to hold and takes the image's stamp after the detach.
+			await writeChainMarker(stateDir, { ...idle.marker, imageStamp });
+			const forcedWhileInUse = "forcedWhileInUse" in quiescedOutcome ? quiescedOutcome.forcedWhileInUse : undefined;
+			return {
+				saved: true,
+				partial: false,
+				snapshotId: idle.head.snapshotId,
+				chain,
+				generation: idle.head.generation,
+				baseId: baseRef.baseId,
+				engine: idle.manifest.engine,
+				compression: config.compression,
+				diffDataBytes: idle.manifest.diff.diffDataBytes,
+				uploadedBytes: 0,
+				totalBytes: idle.manifest.imageBytes,
+				unchanged: true,
+				...(idle.manifest.attestation !== undefined ? { attestation: idle.manifest.attestation } : {}),
+				omitted: [],
+				notPreserved: [],
+				...(forcedWhileInUse?.length ? { forcedWhileInUse } : {}),
+				...(await lowDiskSpaceOf(imagePath)),
+				ms: Math.round(performance.now() - started),
+			};
+		}
+		const { created, targetRawSha256, attestation } = quiescedValue;
 		// The clean stamp is the image's stamp when the diffed content was fixed (see withQuiescedImage), so
 		// a write made while the snapshot uploads still counts as unsaved, also when a restart adopts the
 		// pending save below.
 		const cleanImageStamp = quiescedOutcome.cleanImageStamp;
 		const liveStillMounted = quiescedOutcome.liveStillMounted;
 		// The listing of the worktree the snapshot was taken from, read now that it runs again and recorded
-		// with the generation; it reads only file metadata, so it runs while the diff is split and uploaded.
+		// with the generation; it reads only file metadata, so it runs while the diff is split and uploaded. A
+		// release that left it detached records the listing read before the detach.
 		const listingToRecord =
 			fixedAt !== undefined && liveStillMounted && !usesMountHelper
 				? readListingToRecord(mountPoint, fixedAt, { signal: options.signal }).catch(() => undefined)
-				: Promise.resolve(undefined);
-		if (releaseMount && "detachedForDiff" in quiescedOutcome && quiescedOutcome.detachedForDiff === true) {
-			releaseDismount = { imagePath, mountPoint, format, chain, generation: nextGenNumber, baseId: baseRef.baseId };
-			releaseBareFolder = quiescedOutcome.bareFolder === true;
-		}
+				: Promise.resolve(liveStillMounted ? undefined : listingBeforeDetach);
 		// A mount helper's copy is read through its descriptor, which has no folder to probe for shared extents: changes
 		// are found by reading the image, which is the expected way here, not a fallback from a folder's limits.
 		const fallbackReason =
@@ -3739,6 +3885,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
 		if (baseStore && baseStore !== store) await baseStore.close().catch(() => {});
 		if (store) await store.close().catch(() => {});
+		windowsCheck?.close();
 		await worktreeLock?.release();
 	}
 }

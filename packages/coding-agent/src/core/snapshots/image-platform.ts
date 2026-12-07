@@ -57,6 +57,7 @@ import {
 	MOUNT_HELPER_ID,
 	mountHelperSlotIn,
 	readLinuxMountPoints,
+	sweepStalePidTempEntries,
 	tempOwnerName,
 } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
@@ -1691,8 +1692,8 @@ async function assertLinuxCanMount(): Promise<void> {
 	if (blocker) throw blocker;
 }
 
-/** The file behind the loop device mounted at `mountPoint` (the last mount there), or `undefined`. */
-async function linuxLoopBackingFile(mountPoint: string): Promise<string | undefined> {
+/** The loop device (`/dev/loopN`) mounted at `mountPoint` (the last mount there), or `undefined`. */
+async function linuxLoopDeviceAt(mountPoint: string): Promise<string | undefined> {
 	const target = await realpath(mountPoint).catch(() => resolve(mountPoint));
 	const mountInfo = await readFile("/proc/self/mountinfo", "utf8").catch(() => "");
 	let device: string | undefined;
@@ -1702,7 +1703,12 @@ async function linuxLoopBackingFile(mountPoint: string): Promise<string | undefi
 		const separator = parts.indexOf("-");
 		device = separator >= 0 ? parts[separator + 2] : undefined;
 	}
-	const loop = device?.match(/^\/dev\/(loop\d+)$/u)?.[1];
+	return device !== undefined && /^\/dev\/loop\d+$/u.test(device) ? device : undefined;
+}
+
+/** The file behind the loop device mounted at `mountPoint` (the last mount there), or `undefined`. */
+async function linuxLoopBackingFile(mountPoint: string): Promise<string | undefined> {
+	const loop = (await linuxLoopDeviceAt(mountPoint))?.slice("/dev/".length);
 	if (loop === undefined) return undefined;
 	const backing = (await readFile(`/sys/block/${loop}/loop/backing_file`, "utf8").catch(() => "")).trim();
 	return backing === "" ? undefined : backing;
@@ -2527,6 +2533,8 @@ function createLinuxMountController(): SnapshotMountController {
 
 		async mount({ imagePath, mountPoint, signal }) {
 			await assertLinuxCanMount();
+			// Linux would mount the same file system twice while a read-only check of the image is still mounted.
+			await assertNoReadOnlyCheckMounted(imagePath);
 			await mkdir(mountPoint, { recursive: true });
 			await runLinuxPrivileged(
 				"mount",
@@ -2836,52 +2844,669 @@ export function windowsMountImageScript(
 }
 
 /**
- * PowerShell that attaches the VHDX at `imagePath` read-only (`Mount-DiskImage -Access ReadOnly`, no drive letter) and
- * shows its data partition at the empty folder `folder`. Refuses (throws) when the image is already attached or its disk
- * comes up offline (as one whose identity clashes with an attached disk does), so it never asks Windows to change the
- * disk. Anything it attached is detached again when it fails.
+ * PowerShell for one read-only check of the VHDX named by `ATOMIC_CHECK_IMAGE` in its environment, as one session that
+ * `WindowsReadOnlyCheckSession` drives through its input and output lines. It loads the Storage module and prints
+ * `ATOMIC_CHECK_READY`; reads the folder to show the image at, as Base64 of its UTF-8 bytes (an empty input, or the end
+ * of its input, ends it with nothing attached); attaches the image read-only (`Mount-DiskImage -Access ReadOnly`, no
+ * drive letter) and shows its data partition at that folder. It never asks Windows to change the disk: an image already
+ * attached, or a disk that comes up offline (as one whose identity clashes with an attached disk does), is refused.
+ * It goes on only from an attachment state Windows reports explicitly (`Attached` true or false). It prints the
+ * attach's outcome: `ATOMIC_CHECK_ATTACHED`; `ATOMIC_CHECK_ATTACHED_ELSEWHERE` when the image was attached before it
+ * (left as it is); after a later failure `ATOMIC_CHECK_NOT_ATTACHED` only when `Mount-DiskImage` returned (so this
+ * check owns the attachment) and Windows then reports the image detached. A query that fails or reports nothing, or a
+ * `Mount-DiskImage` that failed itself (it may still have attached the image, and nothing shows whose that attachment
+ * is), ends it with no outcome. Once attached, it waits for the next input line, or the end of its input when Atomic
+ * stopped, removes the folder's access path, detaches the image, and prints what Windows then reports:
+ * `ATOMIC_CHECK_DETACHED`, `ATOMIC_CHECK_LEFT_ATTACHED`, or `ATOMIC_CHECK_DETACH_UNKNOWN` when it reports no state.
  */
-export function windowsAttachReadOnlyScript(imagePath: string, folder: string): string {
+export function windowsReadOnlyCheckSessionScript(): string {
 	return [
 		"$ErrorActionPreference = 'Stop'",
-		`$img = ${psEscapeSingle(imagePath)}`,
-		`$mp = ${psEscapeSingle(windowsFolder(folder))}`,
-		"$pre = Get-DiskImage -ImagePath $img -ErrorAction SilentlyContinue",
-		"if ($pre -and $pre.Attached) { throw ('The image is attached already: ' + $img) }",
-		"$ok = $false",
-		"$mine = $false; try { Mount-DiskImage -ImagePath $img -Access ReadOnly -NoDriveLetter | Out-Null; $mine = $true; $disk = Get-DiskImage -ImagePath $img | Get-Disk; if ($disk.IsOffline) { throw ('Windows attached the image offline: ' + $img) }; $part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -eq 'Basic' } | Select-Object -Last 1; if (-not $part) { $part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -ne 'Reserved' -and $_.Size -gt 0 } | Select-Object -First 1 }; if (-not $part) { throw 'No data partition found in VHDX' }; Add-PartitionAccessPath -InputObject $part -AccessPath $mp; $ok = $true } finally { if ($mine -and -not $ok) { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null } }",
+		"$img = $env:ATOMIC_CHECK_IMAGE",
+		"function Say([string]$line) { [Console]::Out.WriteLine($line); [Console]::Out.Flush() }",
+		"function Get-AttachedState { try { $s = Get-DiskImage -ImagePath $img } catch { return 'unknown' }; if ($null -eq $s -or $s.Attached -isnot [bool]) { return 'unknown' }; if ($s.Attached) { return 'attached' }; return 'detached' }",
+		"Import-Module Storage",
+		"Say 'ATOMIC_CHECK_READY'",
+		"$line = [Console]::In.ReadLine()",
+		"if (-not $line) { exit 0 }",
+		"$folder = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line))",
+		"$mp = if ($folder.EndsWith([string][char]92)) { $folder } else { $folder + [char]92 }",
+		"$phase = 'query'",
+		"try { $before = Get-AttachedState; if ($before -eq 'unknown') { throw ('Windows reported no attachment state for ' + $img) }; if ($before -eq 'attached') { $phase = 'elsewhere'; throw ('The image is attached already: ' + $img) }; $phase = 'mounting'; Mount-DiskImage -ImagePath $img -Access ReadOnly -NoDriveLetter | Out-Null; $phase = 'mine'; $disk = Get-DiskImage -ImagePath $img | Get-Disk; if ($disk.IsOffline) { throw ('Windows attached the image offline: ' + $img) }; $part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -eq 'Basic' } | Select-Object -Last 1; if (-not $part) { $part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -ne 'Reserved' -and $_.Size -gt 0 } | Select-Object -First 1 }; if (-not $part) { throw 'No data partition found in VHDX' }; Add-PartitionAccessPath -InputObject $part -AccessPath $mp } catch { [Console]::Error.WriteLine($_.Exception.Message); if ($phase -eq 'elsewhere') { Say 'ATOMIC_CHECK_ATTACHED_ELSEWHERE' } elseif ($phase -eq 'mine') { try { Dismount-DiskImage -ImagePath $img | Out-Null } catch { [Console]::Error.WriteLine($_.Exception.Message) }; if ((Get-AttachedState) -eq 'detached') { Say 'ATOMIC_CHECK_NOT_ATTACHED' } }; exit 1 }",
+		"Say 'ATOMIC_CHECK_ATTACHED'",
+		"$null = [Console]::In.ReadLine()",
+		"try { $disk = Get-DiskImage -ImagePath $img | Get-Disk; foreach ($p in @(Get-Partition -DiskNumber $disk.Number)) { if (@($p.AccessPaths) -icontains $mp) { Remove-PartitionAccessPath -InputObject $p -AccessPath $mp } } } catch { [Console]::Error.WriteLine($_.Exception.Message) }",
+		"try { Dismount-DiskImage -ImagePath $img | Out-Null } catch { [Console]::Error.WriteLine($_.Exception.Message) }",
+		"$after = Get-AttachedState",
+		"if ($after -eq 'detached') { Say 'ATOMIC_CHECK_DETACHED' } elseif ($after -eq 'attached') { Say 'ATOMIC_CHECK_LEFT_ATTACHED'; exit 1 } else { Say 'ATOMIC_CHECK_DETACH_UNKNOWN'; exit 1 }",
 	].join("; ");
 }
 
-/** PowerShell that undoes `windowsAttachReadOnlyScript`: removes the folder path, then detaches the image. */
-export function windowsDetachReadOnlyScript(imagePath: string, folder: string): string {
+const WINDOWS_CHECK_SESSION_FLAGS = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"];
+
+/**
+ * One read-only check of a Windows worktree image, run by one PowerShell session (see
+ * `windowsReadOnlyCheckSessionScript`). Starting it early lets PowerShell and its Storage module load while the release
+ * still detaches the worktree; the attach, the walk and the detach then take a fraction of a second. If Atomic stops
+ * while the image is attached, the session's input ends and it detaches the image by itself.
+ */
+export class WindowsReadOnlyCheckSession {
+	private readonly lines: string[] = [];
+	private readonly waiters = new Set<() => void>();
+	private ended = false;
+	private stderr = "";
+	private stdinEnded = false;
+	private readonly child: ReturnType<typeof spawn>;
+
+	private constructor(child: ReturnType<typeof spawn>) {
+		this.child = child;
+		let pending = "";
+		child.stdout?.setEncoding("utf8");
+		child.stdout?.on("data", (chunk: string) => {
+			pending += chunk;
+			const parts = pending.split(/\r?\n/u);
+			pending = parts.pop() ?? "";
+			for (const line of parts) this.lines.push(line.trim());
+			this.wake();
+		});
+		child.stderr?.setEncoding("utf8");
+		child.stderr?.on("data", (chunk: string) => {
+			this.stderr += chunk;
+		});
+		child.stdin?.on("error", () => {});
+		const end = () => {
+			this.ended = true;
+			this.wake();
+		};
+		child.once("error", end);
+		child.once("close", end);
+	}
+
+	/** Starts the session for the image at `imagePath`; it waits, without attaching anything, until `attach`. */
+	static start(imagePath: string): WindowsReadOnlyCheckSession {
+		const options = {
+			env: { ...createChildProcessEnvironment(), ATOMIC_CHECK_IMAGE: imagePath },
+			stdio: ["pipe", "pipe", "pipe"] as ["pipe", "pipe", "pipe"],
+			windowsHide: true,
+		};
+		const script = windowsReadOnlyCheckSessionScript();
+		if (process.platform !== "win32") {
+			return new WindowsReadOnlyCheckSession(
+				spawn("powershell.exe", [...WINDOWS_CHECK_SESSION_FLAGS, "-Command", script], options),
+			);
+		}
+		// The session must outlive Atomic long enough to read the end of its input and detach the image. Node and Bun
+		// put each process they start in a job object that ends it when Atomic ends, but not the processes that one
+		// starts: so `cmd.exe` starts the session. A session started detached instead gets no console, and
+		// `powershell.exe` then exits without running its script.
+		const system32 = join(process.env.SystemRoot || process.env.windir || "C:\\Windows", "System32");
+		const powershell = join(system32, "WindowsPowerShell", "v1.0", "powershell.exe");
+		// cmd reads the line inside quotes as it is: the script has no double quote or percent sign, and the image
+		// path reaches it through the environment.
+		const line = `"${powershell}" ${WINDOWS_CHECK_SESSION_FLAGS.join(" ")} -Command "${script}"`;
+		return new WindowsReadOnlyCheckSession(
+			spawn(join(system32, "cmd.exe"), ["/d", "/v:off", "/s", "/c", `"${line}"`], {
+				...options,
+				cwd: system32,
+				windowsVerbatimArguments: true,
+			}),
+		);
+	}
+
+	/** What the session wrote to its error output. */
+	get errorText(): string {
+		return this.stderr.trim();
+	}
+
+	private wake(): void {
+		for (const waiter of this.waiters) waiter();
+		this.waiters.clear();
+	}
+
+	/** The next line among `markers`, skipping others; `undefined` when the session ended first. */
+	private async next(markers: readonly string[]): Promise<string | undefined> {
+		for (;;) {
+			const index = this.lines.findIndex((line) => markers.includes(line));
+			if (index >= 0) return this.lines.splice(0, index + 1).at(-1);
+			if (this.ended) return undefined;
+			await new Promise<void>((resolve) => this.waiters.add(resolve));
+		}
+	}
+
+	private send(line: string): void {
+		if (this.stdinEnded || this.ended) return;
+		this.child.stdin?.write(`${line}\n`);
+	}
+
+	/** Attaches the image read-only at `folder`; resolves with the session's outcome line, `undefined` if it gave none. */
+	async attach(folder: string): Promise<string | undefined> {
+		if ((await this.next(["ATOMIC_CHECK_READY"])) === undefined) return undefined;
+		// As Base64 of its UTF-8 bytes: PowerShell reads its input in the console's code page, which may not be UTF-8.
+		this.send(Buffer.from(folder, "utf8").toString("base64"));
+		return await this.next(["ATOMIC_CHECK_ATTACHED", "ATOMIC_CHECK_ATTACHED_ELSEWHERE", "ATOMIC_CHECK_NOT_ATTACHED"]);
+	}
+
+	/**
+	 * Detaches what `attach` attached; resolves with what Windows then reported (`ATOMIC_CHECK_DETACHED`,
+	 * `ATOMIC_CHECK_LEFT_ATTACHED` or `ATOMIC_CHECK_DETACH_UNKNOWN`), `undefined` if the session ended without saying.
+	 */
+	async detach(): Promise<string | undefined> {
+		this.send("detach");
+		return await this.next(["ATOMIC_CHECK_DETACHED", "ATOMIC_CHECK_LEFT_ATTACHED", "ATOMIC_CHECK_DETACH_UNKNOWN"]);
+	}
+
+	/** Ends the session's input: before `attach` it ends with nothing attached, after it, it detaches by itself. */
+	close(): void {
+		if (this.stdinEnded) return;
+		this.stdinEnded = true;
+		this.child.stdin?.end();
+	}
+}
+
+/**
+ * PowerShell that reclaims a check folder a killed process left. It prints `BARE` when the folder shows no volume
+ * (neither the volume the folder itself names nor any partition's access path, and it isn't a mount point), or once it
+ * detached `imagePath` from there and confirmed both are gone; `OTHER` when the volume there isn't `imagePath`'s disk;
+ * `UNKNOWN` when the folder and the partitions disagree; `LEFT` when `imagePath` is still attached after the detach.
+ * Only `BARE` lets the folder be removed.
+ */
+export function windowsReclaimReadOnlyCheckScript(imagePath: string, folder: string): string {
 	return [
 		"$ErrorActionPreference = 'Stop'",
 		`$img = ${psEscapeSingle(imagePath)}`,
 		`$mp = ${psEscapeSingle(windowsFolder(folder))}`,
-		"$disk = Get-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Get-Disk -ErrorAction SilentlyContinue",
-		"if ($disk) { foreach ($part in @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue)) { if (@($part.AccessPaths) -icontains $mp) { Remove-PartitionAccessPath -InputObject $part -AccessPath $mp -ErrorAction SilentlyContinue } } }",
+		`Add-Type -TypeDefinition ${psEscapeSingle(WINDOWS_MOUNT_POINT_HELPER_SOURCE)}`,
+		"$shown = [AtomicMountPoint]::VolumeAt($mp)",
+		"$at = @(Get-Partition | Where-Object { @($_.AccessPaths) -icontains $mp })",
+		"$linked = [bool]((Get-Item -LiteralPath $mp -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint)",
+		"if (-not $shown -and $at.Count -eq 0 -and -not $linked) { Write-Output 'BARE'; exit 0 }",
+		"if (-not $shown -or $at.Count -eq 0) { Write-Output 'UNKNOWN'; exit 0 }",
+		"$part = Get-Partition | Where-Object { @($_.AccessPaths) -icontains $shown } | Select-Object -First 1",
+		"$location = if ($part) { (Get-Disk -Number $part.DiskNumber).Location } else { '' }",
+		"if (-not $location -or [System.IO.Path]::GetFullPath($location) -ine [System.IO.Path]::GetFullPath($img) -or @($at | Where-Object { $_.DiskNumber -ne $part.DiskNumber }).Count -gt 0) { Write-Output 'OTHER'; exit 0 }",
+		"foreach ($p in $at) { Remove-PartitionAccessPath -InputObject $p -AccessPath $mp }",
 		"Dismount-DiskImage -ImagePath $img | Out-Null",
+		"$after = Get-DiskImage -ImagePath $img",
+		"if ($null -eq $after -or $after.Attached -isnot [bool] -or $after.Attached -or [AtomicMountPoint]::VolumeAt($mp)) { Write-Output 'LEFT'; exit 0 }",
+		"Write-Output 'BARE'",
 	].join("; ");
+}
+
+/** Whether this machine can attach a detached worktree image of `format` read-only (see `attachImageReadOnly`). */
+export function attachesReadOnly(format: WorktreeImageFormat): boolean {
+	return (
+		format === "apfs-sparseimage" || format === "vhdx-ntfs" || (format === "xfs-raw" && process.platform === "linux")
+	);
+}
+
+/**
+ * A read-only check attached `imagePath` at `folder` and couldn't detach it again: whoever asked for the check stops
+ * instead of going on as if nothing were attached, and the message says how to detach it.
+ */
+export class ReadOnlyCheckLeftAttached extends SnapshotError {
+	/**
+	 * `attached`: the check attached the image there and couldn't detach it. `unknown`: Atomic can't tell whether the
+	 * image is attached (an attach that failed part way, or a state the system didn't report), so it stops instead.
+	 */
+	constructor(
+		imagePath: string,
+		format: WorktreeImageFormat,
+		folder: string,
+		cause: unknown,
+		state: "attached" | "unknown" = "attached",
+	) {
+		const detail = (cause instanceof Error ? cause.message : String(cause)).trim().replace(/\.?$/u, ".");
+		// On macOS a state that couldn't be read doesn't show where the image is attached: `hdiutil info` lists its device.
+		const detach =
+			format === "vhdx-ntfs"
+				? `Dismount-DiskImage -ImagePath ${quoteShellWord(imagePath, "win32")}`
+				: format === "apfs-sparseimage"
+					? state === "unknown"
+						? "hdiutil detach DEVICE"
+						: `hdiutil detach -force ${quoteShellWord(folder)}`
+					: `sudo umount ${quoteShellWord(folder)}`;
+		const where = format === "vhdx-ntfs" ? "" : ` at "${folder}"`;
+		const look =
+			format === "vhdx-ntfs"
+				? `Get-DiskImage -ImagePath ${quoteShellWord(imagePath, "win32")}`
+				: format === "apfs-sparseimage"
+					? "hdiutil info"
+					: `findmnt ${quoteShellWord(folder)}`;
+		super({
+			code: "busy",
+			message:
+				state === "attached"
+					? `Atomic attached the worktree image "${imagePath}" read-only${where} to check its files, and couldn't ` +
+						`detach it again: ${detail} Close any program using it, detach it with \`${detach}\`, then run the ` +
+						"command again."
+					: `Atomic couldn't tell whether the worktree image "${imagePath}" is attached, while checking its files ` +
+						`read-only${where}: ${detail} See whether it is attached with \`${look}\`; if it is, detach it with ` +
+						`\`${detach}\`${format === "apfs-sparseimage" ? ", DEVICE being the one that command lists for the image" : ""}. ` +
+						"Then run the command again.",
+			retryable: false,
+			cause,
+		});
+	}
+}
+
+/**
+ * The image a read-only check was asked to attach is attached already, by another program, though the caller expected
+ * it detached: the caller stops instead of reading an image something else may be writing.
+ */
+export class ImageAttachedElsewhere extends SnapshotError {
+	constructor(imagePath: string, format: WorktreeImageFormat) {
+		const detach =
+			format === "vhdx-ntfs"
+				? `with \`Dismount-DiskImage -ImagePath ${quoteShellWord(imagePath, "win32")}\``
+				: "with `hdiutil detach DEVICE` (`hdiutil info` lists the device it is attached as)";
+		super({
+			code: "busy",
+			message:
+				`The worktree image "${imagePath}" is attached by another program, so Atomic can't check or read it. Close ` +
+				`that program or detach the image ${detach}, then run the command again.`,
+			retryable: false,
+		});
+	}
+}
+
+/** Detaches a macOS or Linux read-only check of `imagePath` at `folder`; throws unless the detach is confirmed. */
+export async function detachReadOnlyCheck(
+	imagePath: string,
+	format: WorktreeImageFormat,
+	folder: string,
+): Promise<void> {
+	if (format === "apfs-sparseimage") {
+		const detached = await runCommandAsync("hdiutil", ["detach", folder]);
+		if (detached.exitCode === 0) return;
+		const forced = await runCommandAsync("hdiutil", ["detach", "-force", folder]);
+		if (forced.exitCode !== 0) {
+			throw new Error(`hdiutil detach -force failed: ${forced.stderr.trim() || forced.stdout.trim()}`);
+		}
+		return;
+	}
+	await runLinuxPrivileged("umount", [folder], `detach the read-only check of "${imagePath}"`, undefined, "/");
+}
+
+/**
+ * What a read-only check's folder shows on macOS and Linux: `bare` when it is a plain folder on the volume that holds
+ * it, `mounted` when it shows another volume, `unknown` when that can't be read. Only `bare` lets a caller go on.
+ */
+export async function readOnlyCheckFolderState(folder: string): Promise<"bare" | "mounted" | "unknown"> {
+	try {
+		const [shown, holder] = await Promise.all([
+			lstat(folder, { bigint: true }),
+			stat(dirname(folder), { bigint: true }),
+		]);
+		if (!shown.isDirectory()) return "unknown";
+		return shown.dev === holder.dev ? "bare" : "mounted";
+	} catch {
+		return "unknown";
+	}
+}
+
+/**
+ * Detaches and removes a check folder a killed process left beside `imagePath`, when what it shows is that image's
+ * check: on macOS and Linux whatever is mounted at the folder (only a check mounts there), on Windows only when the
+ * volume mounted there is `imagePath`'s disk. Removes the folder only once it is confirmed to show no volume, and only
+ * when empty; anything else is left as it is. Returns whether the folder is gone.
+ */
+export async function reclaimReadOnlyCheck(
+	imagePath: string,
+	format: WorktreeImageFormat,
+	folder: string,
+): Promise<boolean> {
+	let state: "bare" | "mounted" | "unknown" | "other";
+	if (format === "vhdx-ntfs") {
+		const res = await runCommandAsync("powershell.exe", [
+			"-NoProfile",
+			"-NonInteractive",
+			"-ExecutionPolicy",
+			"Bypass",
+			"-Command",
+			`${windowsReclaimReadOnlyCheckScript(imagePath, folder)}; exit 0`,
+		]).catch(() => undefined);
+		const answer = res?.exitCode === 0 ? res.stdout.trim().split(/\r?\n/u).at(-1) : undefined;
+		state = answer === "BARE" ? "bare" : answer === "OTHER" ? "other" : "unknown";
+	} else {
+		state = await readOnlyCheckFolderState(folder);
+		if (state === "mounted") {
+			await detachReadOnlyCheck(imagePath, format, folder).catch(() => undefined);
+			state = await readOnlyCheckFolderState(folder);
+		}
+	}
+	if (state !== "bare") return false;
+	return await rmdir(folder).then(
+		() => true,
+		() => false,
+	);
+}
+
+/**
+ * The folders a read-only check attaches an image at, beside the image and named for the process that made them, so
+ * a later check, or a mount of the image, finds what a process killed during its check left.
+ */
+export const READ_ONLY_CHECK_FOLDER_PREFIX = ".atomic-image-check-";
+
+/**
+ * Detaches and removes the check folders of `imagePath` that a process killed during its check left beside it. Each
+ * is removed only once it is confirmed to show no volume (see `reclaimReadOnlyCheck`); anything else stays as it is.
+ */
+export async function reclaimStaleReadOnlyChecks(imagePath: string, format: WorktreeImageFormat): Promise<void> {
+	await sweepStalePidTempEntries(dirname(imagePath), READ_ONLY_CHECK_FOLDER_PREFIX, {
+		// The sweep itself never removes a check folder: the reclaim removes it, or it stays.
+		keep: async (folder) => {
+			await reclaimReadOnlyCheck(imagePath, format, folder).catch(() => false);
+			return true;
+		},
+	});
+}
+
+/**
+ * Refuses to mount the Linux worktree image at `imagePath` while a read-only check of it may still be mounted beside
+ * it (`ReadOnlyCheckLeftAttached`): Linux would mount the same file system a second time, writable. A check that a
+ * killed process left is reclaimed first.
+ */
+export async function assertNoReadOnlyCheckMounted(imagePath: string): Promise<void> {
+	await reclaimStaleReadOnlyChecks(imagePath, "xfs-raw");
+	const dir = dirname(imagePath);
+	// Only a folder that is confirmed gone, or confirmed to show nothing, lets the mount go on.
+	const cantTell = (folder: string, error: unknown) =>
+		new ReadOnlyCheckLeftAttached(
+			imagePath,
+			"xfs-raw",
+			folder,
+			new Error("Atomic can't read whether a read-only check of the image is still mounted there.", {
+				cause: error,
+			}),
+			"unknown",
+		);
+	let names: string[];
+	try {
+		names = await readdir(dir);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return;
+		throw cantTell(join(dir, `${READ_ONLY_CHECK_FOLDER_PREFIX}*`), error);
+	}
+	for (const name of names) {
+		if (!name.startsWith(READ_ONLY_CHECK_FOLDER_PREFIX)) continue;
+		const folder = join(dir, name);
+		let entry: Stats;
+		try {
+			entry = await lstat(folder);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code === "ENOENT") continue;
+			throw cantTell(folder, error);
+		}
+		if (!entry.isDirectory()) continue;
+		const state = await readOnlyCheckFolderState(folder);
+		if (state === "bare") continue;
+		throw new ReadOnlyCheckLeftAttached(
+			imagePath,
+			"xfs-raw",
+			folder,
+			new Error("A read-only check of the image may still be mounted there, so Atomic won't mount the image again."),
+			state === "mounted" ? "attached" : "unknown",
+		);
+	}
+}
+
+/**
+ * Whether macOS has the image at `imagePath` attached, from `hdiutil info -plist`: `true` when a listed image is that
+ * file (same device and inode as `file`, or as the file at `imagePath` now), `false` when every listed image is
+ * another file, and `undefined` when that can't be shown (the listing can't be read, or a listed image can't be).
+ */
+export async function macImageAttached(
+	imagePath: string,
+	file?: Pick<BackingFileStatStamp, "dev" | "ino">,
+): Promise<boolean | undefined> {
+	const target = file ?? (await readBackingFileStamp(imagePath).catch(() => undefined));
+	if (target === undefined) return undefined;
+	const info = await runCommandAsync("hdiutil", ["info", "-plist"]).catch(() => undefined);
+	if (info === undefined || info.exitCode !== 0) return undefined;
+	const listing = parsePlistXml(info.stdout);
+	const images = isPlistDict(listing) && Object.hasOwn(listing, "images") ? listing.images : undefined;
+	if (!Array.isArray(images)) return undefined;
+	let unknown = false;
+	for (const image of images) {
+		const path = isPlistDict(image) && Object.hasOwn(image, "image-path") ? image["image-path"] : undefined;
+		// A record that doesn't name its file could be this image.
+		if (typeof path !== "string" || path === "") return undefined;
+		const listedFile = await stat(path, { bigint: true }).catch(() => undefined);
+		if (listedFile === undefined) {
+			unknown = true;
+			continue;
+		}
+		if (listedFile.dev.toString() === target.dev && listedFile.ino.toString() === target.ino) return true;
+	}
+	return unknown ? undefined : false;
+}
+
+function isPlistDict(value: unknown): value is Readonly<Record<string, unknown>> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * The value of an XML property list (`<plist>` with `dict`, `array`, `key`, `string`, `data`, `date`, `integer`,
+ * `real`, `true` and `false`), or `undefined` when it isn't one, in whole: an unknown element, a stray text or tag, a
+ * key given twice in one dictionary, or a document that ends early. Dictionaries have no prototype.
+ */
+export function parsePlistXml(xml: string): unknown {
+	const body = xml.replace(/^\s*<\?xml[^>]*\?>/u, "").replace(/<!DOCTYPE[^>]*>/u, "");
+	const tokens = [...body.matchAll(/<(\/?)([A-Za-z]+)(?:\s[^>]*?)?(\/?)>|([^<]+)/gu)];
+	if (tokens.map((token) => token[0]).join("") !== body) return undefined;
+	let at = 0;
+	const isText = (index: number) => tokens[index]?.[4] !== undefined;
+	const skipSpace = () => {
+		while (isText(at) && tokens[at]![4]!.trim() === "") at += 1;
+	};
+	const decode = (text: string) =>
+		text
+			.replace(/&#x([0-9a-fA-F]+);/gu, (_, hex: string) => String.fromCodePoint(Number.parseInt(hex, 16)))
+			.replace(/&#([0-9]+);/gu, (_, dec: string) => String.fromCodePoint(Number.parseInt(dec, 10)))
+			.replaceAll("&lt;", "<")
+			.replaceAll("&gt;", ">")
+			.replaceAll("&quot;", '"')
+			.replaceAll("&apos;", "'")
+			.replaceAll("&amp;", "&");
+	const textUntil = (name: string): string => {
+		let text = "";
+		if (isText(at)) {
+			text = decode(tokens[at]![4]!);
+			at += 1;
+		}
+		const close = tokens[at];
+		if (close === undefined || close[1] !== "/" || close[2] !== name) throw new Error(`no </${name}>`);
+		at += 1;
+		return text;
+	};
+	const value = (): unknown => {
+		skipSpace();
+		const open = tokens[at];
+		if (open === undefined || isText(at) || open[1] === "/") throw new Error("expected a value");
+		at += 1;
+		const name = open[2]!;
+		const empty = open[3] === "/";
+		switch (name) {
+			case "plist": {
+				const inner = value();
+				skipSpace();
+				textUntil("plist");
+				return inner;
+			}
+			case "dict": {
+				const dict: Record<string, unknown> = Object.create(null);
+				if (empty) return dict;
+				for (;;) {
+					skipSpace();
+					const next = tokens[at];
+					if (next !== undefined && next[1] === "/" && next[2] === "dict") {
+						at += 1;
+						return dict;
+					}
+					if (next === undefined || isText(at) || next[1] === "/" || next[2] !== "key" || next[3] === "/") {
+						throw new Error("expected a key");
+					}
+					at += 1;
+					const key = textUntil("key");
+					// A key given twice makes the dictionary ambiguous: the whole list is unusable.
+					if (Object.hasOwn(dict, key)) throw new Error(`key "${key}" given twice`);
+					dict[key] = value();
+				}
+			}
+			case "array": {
+				const array: unknown[] = [];
+				if (empty) return array;
+				for (;;) {
+					skipSpace();
+					const next = tokens[at];
+					if (next !== undefined && next[1] === "/" && next[2] === "array") {
+						at += 1;
+						return array;
+					}
+					array.push(value());
+				}
+			}
+			case "string":
+			case "data":
+			case "date":
+				return empty ? "" : textUntil(name);
+			case "integer":
+			case "real": {
+				const number = Number(empty ? Number.NaN : textUntil(name));
+				if (!Number.isFinite(number)) throw new Error(`bad <${name}>`);
+				return number;
+			}
+			case "true":
+			case "false":
+				if (!empty) textUntil(name);
+				return name === "true";
+			default:
+				throw new Error(`unknown <${name}>`);
+		}
+	};
+	try {
+		const result = value();
+		skipSpace();
+		return at === tokens.length ? result : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** A read-only attach of a detached worktree image: where its files show, and how to detach it again. */
+export interface ReadOnlyAttach {
+	/** The folder its files show at. */
+	readonly root: string;
+	/** Detaches the image; throws `ReadOnlyCheckLeftAttached` unless the detach is confirmed. */
+	readonly detach: () => Promise<void>;
 }
 
 /**
  * Attaches the detached worktree image at `imagePath` read-only at `folder` (an empty folder only this process uses),
  * with the operating system's own tools: `hdiutil attach -readonly` on macOS, `Mount-DiskImage -Access ReadOnly` on
- * Windows. Returns the function that detaches it again, which throws unless the detach is confirmed. Nothing is written
- * to the image file. Throws when the image can't be attached read-only (already attached, refused, the tool is missing,
- * or a Linux image), so a caller that needs this to prove something falls back to its stricter rule.
+ * Windows, and on Linux a read-only loop mount (`mount -o loop,ro,norecovery`, as root or through `sudo -n`). Returns
+ * where its files show and the function that detaches it again, which throws `ReadOnlyCheckLeftAttached` unless the
+ * detach is confirmed. Nothing is written to the image file: on Linux the loop device itself is read-only and XFS
+ * doesn't replay its log. Throws when the image can't be attached read-only (already attached on macOS or Windows,
+ * refused, the tool or the privileges are missing), so a caller that needs this to prove something falls back to its
+ * stricter rule; and throws `ReadOnlyCheckLeftAttached` when an attach that failed or was stopped part way may have
+ * left something attached that couldn't be detached.
+ *
+ * On Windows, `windowsSession` is a session the caller started early (see `WindowsReadOnlyCheckSession`); without it
+ * the check starts its own.
+ *
+ * On Linux, `expectedFile` is the file the caller checked: the image is held open while it is attached, and the attach
+ * counts only when the loop device reads that open file (same device and inode), since `mount` opens the image by its
+ * name again. Linux lets the same file be mounted more than once, so there only a caller that has just detached the
+ * image itself can take what this shows as the image's files.
  */
 export async function attachImageReadOnly(
 	imagePath: string,
 	format: WorktreeImageFormat,
 	folder: string,
 	signal?: AbortSignal,
-): Promise<() => Promise<void>> {
+	expectedFile?: Pick<BackingFileStatStamp, "dev" | "ino">,
+	windowsSession?: WindowsReadOnlyCheckSession,
+): Promise<ReadOnlyAttach> {
+	// On macOS and Linux a detach counts once the folder shows no volume (the Windows script checks the image itself).
+	const confirmBare = async (cause: unknown): Promise<void> => {
+		if (format === "vhdx-ntfs") return;
+		const state = await readOnlyCheckFolderState(folder);
+		if (state === "mounted") throw new ReadOnlyCheckLeftAttached(imagePath, format, folder, cause);
+		if (state !== "bare") {
+			throw new ReadOnlyCheckLeftAttached(
+				imagePath,
+				format,
+				folder,
+				new Error(`What "${folder}" shows can't be read.`, { cause }),
+				"unknown",
+			);
+		}
+	};
+	const detach = async (): Promise<void> => {
+		await detachReadOnlyCheck(imagePath, format, folder).catch((error: unknown) => {
+			throw new ReadOnlyCheckLeftAttached(imagePath, format, folder, error);
+		});
+		await confirmBare(new Error("The detach left a volume there."));
+	};
+	// An attach that failed or was stopped part way may still have attached: detach whatever this private folder shows,
+	// not tied to the caller's signal, and stop the caller unless the folder is confirmed to show no volume.
+	const undoPartialAttach = async (error: unknown): Promise<never> => {
+		await detachReadOnlyCheck(imagePath, format, folder).catch(() => undefined);
+		await confirmBare(error);
+		throw error;
+	};
+	if (format === "xfs-raw" && process.platform === "linux") {
+		// Held open while attached, so its inode can't be freed and handed to another file before the check is done.
+		const held = await open(imagePath, "r");
+		let attached = false;
+		try {
+			const opened = await readFdStatStamp(held.fd);
+			if (expectedFile !== undefined && (opened.dev !== expectedFile.dev || opened.ino !== expectedFile.ino)) {
+				throw new Error(`"${imagePath}" is no longer the image that was detached.`);
+			}
+			// One privileged call mounts the image and reports which file its loop device reads.
+			let reads: string;
+			try {
+				reads = (
+					await runLinuxPrivileged(
+						"sh",
+						[
+							"-c",
+							'mount -o loop,ro,norecovery,nouuid,nosuid,nodev,noexec "$1" "$2" && losetup --list --noheadings --raw --output BACK-MAJ:MIN,BACK-INO,RO "$(findmnt -n -o SOURCE --mountpoint "$2")"',
+							"sh",
+							imagePath,
+							folder,
+						],
+						`attach "${imagePath}" read-only`,
+						signal,
+						"/",
+					)
+				).stdout;
+			} catch (error) {
+				return await undoPartialAttach(error);
+			}
+			attached = true;
+			if (!loopReads(reads, opened)) {
+				attached = false;
+				await detach();
+				throw new Error(`The read-only loop device at "${folder}" doesn't read "${imagePath}" as it was opened.`);
+			}
+			return {
+				root: folder,
+				detach: async () => {
+					try {
+						await detach();
+					} finally {
+						await held.close().catch(() => {});
+					}
+				},
+			};
+		} finally {
+			if (!attached) await held.close().catch(() => {});
+		}
+	}
 	if (format === "apfs-sparseimage") {
-		// An attach that failed or was stopped part way (an abort kills the command) may still have attached: detach
-		// whatever this private folder shows, not tied to the caller's signal, before reporting the failure.
-		const undoPartialAttach = () => runCommandAsync("hdiutil", ["detach", "-force", folder]).catch(() => undefined);
 		let res: CommandResult;
 		try {
 			res = await runCommandAsync(
@@ -2890,54 +3515,73 @@ export async function attachImageReadOnly(
 				{ signal },
 			);
 		} catch (error) {
-			await undoPartialAttach();
-			throw error;
+			return await undoPartialAttach(error);
 		}
 		if (res.exitCode !== 0) {
-			await undoPartialAttach();
-			throw new Error(
+			const error = new Error(
 				`hdiutil attach -readonly failed for "${imagePath}": ${res.stderr.trim() || res.stdout.trim()}`,
 			);
+			// Nothing of this check is attached any more (or it stops above): an image still attached is someone else's.
+			await undoPartialAttach(error).catch(async (undone: unknown) => {
+				if (undone !== error) throw undone;
+				const attached = await macImageAttached(imagePath, expectedFile);
+				if (attached === true) throw new ImageAttachedElsewhere(imagePath, format);
+				if (attached === undefined) {
+					throw new ReadOnlyCheckLeftAttached(
+						imagePath,
+						format,
+						folder,
+						new Error("hdiutil info doesn't show whether the image is attached.", { cause: error }),
+						"unknown",
+					);
+				}
+				throw error;
+			});
 		}
-		return async () => {
-			const detached = await runCommandAsync("hdiutil", ["detach", folder]);
-			if (detached.exitCode === 0) return;
-			const forced = await runCommandAsync("hdiutil", ["detach", "-force", folder]);
-			if (forced.exitCode !== 0) {
-				throw new Error(
-					`hdiutil could not detach the read-only check of "${imagePath}" at "${folder}": ${forced.stderr.trim() || forced.stdout.trim()}`,
+		return { root: folder, detach };
+	}
+	if (format === "vhdx-ntfs") {
+		// The attach runs to its end even when the caller stops: killing it part way could leave an attach nobody can
+		// tell apart from someone else's. An attach that succeeded after the caller stopped is detached below before
+		// the abort stands.
+		if (signal?.aborted) {
+			windowsSession?.close();
+			signal.throwIfAborted();
+		}
+		const session = windowsSession ?? WindowsReadOnlyCheckSession.start(imagePath);
+		const outcome = await session.attach(folder);
+		if (outcome !== "ATOMIC_CHECK_ATTACHED") {
+			session.close();
+			// Another program attached the image after the caller detached it: nothing here can tell what it writes.
+			if (outcome === "ATOMIC_CHECK_ATTACHED_ELSEWHERE") throw new ImageAttachedElsewhere(imagePath, format);
+			const error = new Error(
+				`Read-only attach failed for "${imagePath}": ${powershellErrorText(session.errorText) || "PowerShell gave no outcome."}`,
+			);
+			// Only a failure that confirmed nothing of this check is attached lets the caller go on.
+			if (outcome !== "ATOMIC_CHECK_NOT_ATTACHED") {
+				throw new ReadOnlyCheckLeftAttached(imagePath, format, folder, error, "unknown");
+			}
+			throw error;
+		}
+		const detachSession = async (): Promise<void> => {
+			const done = await session.detach();
+			session.close();
+			if (done !== "ATOMIC_CHECK_DETACHED") {
+				throw new ReadOnlyCheckLeftAttached(
+					imagePath,
+					format,
+					folder,
+					new Error(powershellErrorText(session.errorText) || "PowerShell didn't confirm the detach."),
+					// The session reported a detach it couldn't finish, or ended without saying.
+					done === "ATOMIC_CHECK_LEFT_ATTACHED" ? "attached" : "unknown",
 				);
 			}
 		};
-	}
-	if (format === "vhdx-ntfs") {
-		const powershell = (script: string, abort?: AbortSignal): Promise<CommandResult> =>
-			runCommandAsync(
-				"powershell.exe",
-				["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", `${script}; exit 0`],
-				{ signal: abort },
-			);
-		// The attach runs to its end even when the caller stops: killing it part way could leave an attach nobody can
-		// tell apart from someone else's. The script detaches only what it attached itself when it fails, and an attach
-		// that succeeded after the caller stopped is detached below before the abort stands.
-		signal?.throwIfAborted();
-		const res = await powershell(windowsAttachReadOnlyScript(imagePath, folder));
-		if (res.exitCode !== 0) {
-			throw new Error(
-				`Read-only attach failed for "${imagePath}": ${powershellErrorText(res.stderr.trim() || res.stdout.trim())}`,
-			);
-		}
-		const detach = async (): Promise<void> => {
-			const detached = await powershell(windowsDetachReadOnlyScript(imagePath, folder));
-			if (detached.exitCode !== 0) {
-				throw new Error(`Detaching "${imagePath}" failed: ${detached.stderr.trim() || detached.stdout.trim()}`);
-			}
-		};
 		if (signal?.aborted) {
-			await detach();
+			await detachSession();
 			signal.throwIfAborted();
 		}
-		return detach;
+		return { root: folder, detach: detachSession };
 	}
 	throw new Error(`Atomic has no read-only attach for "${format}" images.`);
 }
@@ -3058,6 +3702,28 @@ async function mayStillRun(pid: number, started: string): Promise<boolean> {
 	// answer remembered for an earlier process with that id); a start that can't be read counts as the maker's.
 	const now = await processStartTokenAsync(pid, { fresh: pid !== process.pid }).catch(() => undefined);
 	return now === undefined || now === started;
+}
+
+/** The `MAJ:MIN` form of a Linux device number as `stat` reports it. */
+function linuxDeviceNumber(dev: string): string {
+	const number = BigInt(dev);
+	const major = ((number >> 8n) & 0xfffn) | ((number >> 32n) & ~0xfffn);
+	const minor = (number & 0xffn) | ((number >> 12n) & ~0xffn);
+	return `${major}:${minor}`;
+}
+
+/**
+ * Whether `losetup`'s `BACK-MAJ:MIN BACK-INO RO` line for a loop device says it reads exactly `file` (same device and
+ * inode), read-only.
+ */
+function loopReads(losetupLine: string, file: Pick<BackingFileStatStamp, "dev" | "ino">): boolean {
+	const [backingDevice, backingInode, readOnly, ...rest] = losetupLine.trim().split(/\s+/u);
+	return (
+		rest.length === 0 &&
+		backingDevice === linuxDeviceNumber(file.dev) &&
+		backingInode === file.ino &&
+		readOnly === "1"
+	);
 }
 
 /** `name (pid N)` for each `HOLDER<tab><pid><tab><name>` line, one per process (the first name found for it). */
@@ -4711,6 +5377,11 @@ export async function withQuiescedImage<T>(
 		readonly strictCheckpoint?: boolean;
 		/** Whether a save that keeps the worktree mounted may detach it when no quick copy is possible. */
 		readonly allowDetach?: boolean;
+		/**
+		 * Whether a release that leaves the worktree detached skips trimming it first: its files showed nothing changed,
+		 * so it most likely won't diff the image at all.
+		 */
+		readonly skipTrim?: boolean;
 		/** Called as soon as the save has detached the worktree (before it mounts it again, or fails to). */
 		readonly onDetached?: () => void;
 	},
@@ -4725,7 +5396,7 @@ export async function withQuiescedImage<T>(
 	}
 
 	if (options.releaseMount || !options.keepMountedAfterSave) {
-		await trimLinuxWorktree(context);
+		if (options.skipTrim !== true) await trimLinuxWorktree(context);
 		const { cleanImageStamp, forcedWhileInUse, detached, bareFolder } = await detachForDiff(
 			controller,
 			context,

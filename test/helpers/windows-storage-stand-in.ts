@@ -342,6 +342,8 @@ const SCRIPT_REWRITES: readonly (readonly [string, string])[] = [
 	[ADMIN_CHECK, "((Read-FakeState).admin)"],
 	[CURRENT_SID, `'${STAND_IN_SID}'`],
 	["[System.IO.File]::GetAttributes(", "(Get-FakeAttributes "],
+	// The stand-in defines the Storage commands itself.
+	["Import-Module Storage", "$null = $null"],
 ];
 
 /** Rewrites what the model answers in place of Windows (`SCRIPT_REWRITES`); the rest runs as written. */
@@ -367,8 +369,12 @@ export interface WindowsStorageStandIn {
 	calls(): string[][];
 	/** The calls to one command, as their arguments. */
 	callsTo(name: string): string[][];
-	/** Runs `script` (as the snapshot code builds it) against the model. */
-	run(script: string, extraEnv?: Record<string, string>): { exitCode: number; stdout: string; stderr: string };
+	/** Runs `script` (as the snapshot code builds it) against the model, with `input` as its standard input. */
+	run(
+		script: string,
+		extraEnv?: Record<string, string>,
+		input?: string,
+	): { exitCode: number; stdout: string; stderr: string };
 	dispose(): void;
 }
 
@@ -409,12 +415,17 @@ export function createWindowsStorageStandIn(model: WindowsStorageModel = emptyMo
 				.calls()
 				.filter(([command]) => command === name)
 				.map(([, ...args]) => args),
-		run: (script, extraEnv = {}) => {
+		run: (script, extraEnv = {}, input = "") => {
 			if (pwshExecutable === undefined) throw new Error("PowerShell 7 (pwsh) is not on PATH");
 			const res = spawnSync(
 				pwshExecutable,
 				["-NoProfile", "-NonInteractive", "-Command", `. '${preludeFile}'; ${standInScript(script)}`],
-				{ encoding: "utf8", env: { ...process.env, ...env, ...extraEnv }, timeout: POWERSHELL_RUN_TIMEOUT_MS },
+				{
+					encoding: "utf8",
+					env: { ...process.env, ...env, ...extraEnv },
+					input,
+					timeout: POWERSHELL_RUN_TIMEOUT_MS,
+				},
 			);
 			if (res.error !== undefined) {
 				throw new Error(

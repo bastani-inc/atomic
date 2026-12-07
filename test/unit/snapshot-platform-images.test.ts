@@ -29,17 +29,18 @@ import {
 	saveSnapshot,
 } from "@bastani/atomic";
 import { afterEach, describe, test, vi } from "vitest";
+import { detachedImageShowsListing } from "../../packages/coding-agent/src/core/snapshots/detached-image.js";
 import {
 	assignWorktreeImageIdentity,
 	attachImageReadOnly,
 	quoteShellWord,
 	readBackingFileStamp,
 	windowsAttachmentScript,
-	windowsAttachReadOnlyScript,
 	windowsCreateImageScript,
-	windowsDetachReadOnlyScript,
 	windowsMountImageScript,
 	windowsPrepareMountPointScript,
+	windowsReadOnlyCheckSessionScript,
+	windowsReclaimReadOnlyCheckScript,
 	windowsUnmountImageScript,
 	windowsVerifyMountScript,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
@@ -52,7 +53,6 @@ import {
 	readRestoreMarker,
 	resolveWorktreeStateDir,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
-import { detachedImageShowsListing } from "../../packages/coding-agent/src/core/snapshots/restore.js";
 import { windowsPowerShellEnvironment } from "../../packages/coding-agent/src/utils/windows-powershell.ts";
 
 /** Set to make the source build's listing comparison answer without a real mounted volume behind it. */
@@ -637,8 +637,17 @@ describe("detaching a macOS worktree image", () => {
 					detach: "exit 7",
 					calls: ["detach", "detach -force"],
 					untouched: false,
+					leftAttached: true,
 				},
-				{ name: "attach refused", attach: "exit 1", detach: "exit 0", calls: ["detach -force"], untouched: false },
+				// A refused attach may still have attached: what the folder shows is detached before the refusal stands.
+				// ... and `hdiutil info` shows whether another program has it attached.
+				{
+					name: "attach refused",
+					attach: "exit 1",
+					detach: "exit 0",
+					calls: ["detach", "info -plist"],
+					untouched: false,
+				},
 			];
 			// What the volume shows is taken as the recorded listing: only the attach and the detach decide here.
 			listingMatches.value = true;
@@ -650,17 +659,27 @@ describe("detaching a macOS worktree image", () => {
 				await withFakeTools(
 					root,
 					{
-						hdiutil: `echo "$*" >> "${calls}"; if [ "$1" = attach ]; then ${testCase.attach}; fi; if [ "$1" = detach ]; then ${testCase.detach}; fi; exit 0`,
+						hdiutil: `echo "$*" >> "${calls}"; if [ "$1" = attach ]; then ${testCase.attach}; fi; if [ "$1" = detach ]; then ${testCase.detach}; fi; if [ "$1" = info ]; then echo '<plist><dict><key>images</key><array/></dict></plist>'; fi; exit 0`,
 					},
 					async () => {
-						const shown = await detachedImageShowsListing(
+						const checked = detachedImageShowsListing(
 							imagePath,
 							"apfs-sparseimage",
 							marker.worktreeListingDigest,
 							marker.imageStamp,
 							undefined,
 						);
-						assert.deepEqual(shown, testCase.untouched ? imageStamp : undefined, testCase.name);
+						if (testCase.leftAttached) {
+							// An image the check attached and couldn't detach stops the caller, naming the folder and the fix.
+							await assert.rejects(checked, (error: SnapshotError) => {
+								assert.equal(error.code, "busy");
+								assert.match(error.message, /couldn't detach it again/u);
+								assert.match(error.message, /`hdiutil detach -force [^`]*atomic-image-check-[^`]*`/u);
+								return true;
+							});
+							return;
+						}
+						assert.deepEqual(await checked, testCase.untouched ? imageStamp : undefined, testCase.name);
 					},
 				);
 				const lines = readFileSync(calls, "utf8").trim().split("\n");
@@ -670,12 +689,28 @@ describe("detaching a macOS worktree image", () => {
 				assert.equal(attached[6], imagePath);
 				assert.deepEqual(
 					lines.slice(1),
-					testCase.calls.map((call) => `${call} ${folder}`),
+					testCase.calls.map((call) => (call.startsWith("info") ? call : `${call} ${folder}`)),
 					testCase.name,
 				);
 				if (testCase.detach === "exit 0") assert.equal(existsSync(folder), false, testCase.name);
 				assert.deepEqual(await readBackingFileStamp(imagePath), imageStamp);
 			}
+
+			// Another file at the image's path (one that replaced the image after the detach): never attached, never shown.
+			writeFileSync(calls, "");
+			await withFakeTools(root, { hdiutil: `echo "$*" >> "${calls}"; exit 0` }, async () => {
+				assert.equal(
+					await detachedImageShowsListing(
+						imagePath,
+						"apfs-sparseimage",
+						marker.worktreeListingDigest,
+						{ ...marker.imageStamp, ino: String(BigInt(marker.imageStamp.ino) + 1n) },
+						undefined,
+					),
+					undefined,
+				);
+			});
+			assert.equal(readFileSync(calls, "utf8"), "");
 
 			writeFileSync(calls, "");
 			const stopped = new AbortController();
@@ -699,7 +734,9 @@ describe("detaching a macOS worktree image", () => {
 			const midway = new AbortController();
 			await withFakeTools(
 				root,
-				{ hdiutil: `echo "$*" >> "${calls}"; if [ "$1" = attach ]; then sleep 5; fi; exit 0` },
+				{
+					hdiutil: `echo "$*" >> "${calls}"; if [ "$1" = attach ]; then sleep 5; fi; if [ "$1" = info ]; then echo '<plist><dict><key>images</key><array/></dict></plist>'; fi; exit 0`,
+				},
 				async () => {
 					setTimeout(() => midway.abort(new Error("caller stopped midway")), 300);
 					await assert.rejects(
@@ -716,19 +753,22 @@ describe("detaching a macOS worktree image", () => {
 			);
 			const stoppedCalls = readFileSync(calls, "utf8").trim().split("\n");
 			const stoppedFolder = stoppedCalls[0]!.split(" ")[5]!;
-			assert.deepEqual(stoppedCalls.slice(1), [`detach -force ${stoppedFolder}`]);
+			assert.deepEqual(stoppedCalls.slice(1), [`detach ${stoppedFolder}`]);
 			assert.equal(existsSync(stoppedFolder), false);
 
-			assert.equal(
-				await detachedImageShowsListing(
-					imagePath,
-					"xfs-raw",
-					marker.worktreeListingDigest,
-					marker.imageStamp,
+			// Only Linux attaches a Linux image (read-only loop mount, tested on real images in the loopback XFS job).
+			if (process.platform !== "linux") {
+				assert.equal(
+					await detachedImageShowsListing(
+						imagePath,
+						"xfs-raw",
+						marker.worktreeListingDigest,
+						marker.imageStamp,
+						undefined,
+					),
 					undefined,
-				),
-				undefined,
-			);
+				);
+			}
 		},
 	);
 
@@ -802,6 +842,15 @@ describe("worktree images on Windows", () => {
 		return res.stdout.trim();
 	};
 
+	test("the check session's PowerShell reaches powershell.exe through cmd.exe unchanged", () => {
+		// cmd.exe expands %NAME% even inside quotes, and a double quote ends the quoted script; its line holds 8191
+		// characters, the path to powershell.exe and its flags included.
+		const script = windowsReadOnlyCheckSessionScript();
+
+		assert.doesNotMatch(script, /["%]/u);
+		assert.ok(script.length < 7_500, `the script has ${script.length} characters`);
+	});
+
 	test.skipIf(powershell === undefined)("the PowerShell that creates and detaches a worktree image parses", () => {
 		const imagePath = "C:\\Users\\O'Brien\\atomic images\\wt-1.vhdx";
 		const createScript = windowsCreateImageScript(imagePath, 20 * 1024 ** 3);
@@ -810,8 +859,8 @@ describe("worktree images on Windows", () => {
 		assert.equal(parseErrors(windowsUnmountImageScript(imagePath, "C:\\Users\\O'Brien\\wt")), "");
 		assert.equal(parseErrors(windowsUnmountImageScript(imagePath, "C:\\Users\\O'Brien\\wt", { force: true })), "");
 		assert.equal(parseErrors(windowsMountImageScript(imagePath, "C:\\Users\\O'Brien\\wt")), "");
-		assert.equal(parseErrors(windowsAttachReadOnlyScript(imagePath, "C:\\Users\\O'Brien\\check")), "");
-		assert.equal(parseErrors(windowsDetachReadOnlyScript(imagePath, "C:\\Users\\O'Brien\\check")), "");
+		assert.equal(parseErrors(windowsReadOnlyCheckSessionScript()), "");
+		assert.equal(parseErrors(windowsReclaimReadOnlyCheckScript(imagePath, "C:\\Users\\O'Brien\\check")), "");
 		assert.equal(parseErrors(windowsAttachmentScript(imagePath, "C:\\Users\\O'Brien\\wt\\")), "");
 		assert.match(createScript, /maximum=20480 type=expandable/u);
 	});
@@ -895,7 +944,8 @@ describe("worktree images on Windows", () => {
 			await controller.mount({ imagePath, mountPoint: worktree, format: "vhdx-ntfs" });
 			unmountLater(imagePath, worktree);
 			writeFileSync(join(worktree, "work.txt"), "unsaved work");
-			await assert.rejects(attachImageReadOnly(imagePath, "vhdx-ntfs", probe), /attached already/u);
+			// Attached by someone else: the check stops its caller (`busy`), and leaves the image as it is.
+			await assert.rejects(attachImageReadOnly(imagePath, "vhdx-ntfs", probe), /is attached by another program/u);
 			await assert.rejects(attachImageReadOnly(imagePath, "vhdx-ntfs", probe, stopped.signal), /caller stopped/u);
 			assert.equal(readFileSync(join(worktree, "work.txt"), "utf8"), "unsaved work");
 			assert.equal(attached(), "True");
@@ -909,9 +959,73 @@ describe("worktree images on Windows", () => {
 			cleanups.push(async () => {
 				powershell("Dismount-DiskImage -ImagePath $env:ATOMIC_TEST_IMAGE | Out-Null");
 			});
-			await assert.rejects(attachImageReadOnly(imagePath, "vhdx-ntfs", probe), /attached already/u);
+			await assert.rejects(attachImageReadOnly(imagePath, "vhdx-ntfs", probe), /is attached by another program/u);
 			await assert.rejects(attachImageReadOnly(imagePath, "vhdx-ntfs", probe, stopped.signal), /caller stopped/u);
 			assert.equal(attached(), "True");
+		},
+	);
+
+	test.skipIf(!isElevatedWindows())(
+		"a read-only check whose process is killed while the image is attached leaves it detached",
+		{ timeout: 180_000 },
+		async () => {
+			const root = makeTempDir("atomic-windows-ro-killed-");
+			const imagePath = join(root, "worktree.vhdx");
+			await createDefaultMountController("win32").createImage!({
+				imagePath,
+				sizeBytes: 1024 ** 3,
+				format: "vhdx-ntfs",
+			});
+			// Bounded: a PowerShell call that hangs ends after 60 s instead of holding the test past its own timeout.
+			const powershell = (command: string) =>
+				spawnSync("powershell.exe", ["-NoProfile", "-Command", command], {
+					encoding: "utf8",
+					env: windowsPowerShellEnvironment({ ...process.env, ATOMIC_TEST_IMAGE: imagePath }),
+					timeout: 60_000,
+				});
+			const attached = () =>
+				powershell("[string](Get-DiskImage -ImagePath $env:ATOMIC_TEST_IMAGE).Attached").stdout.trim();
+			cleanups.push(async () => {
+				powershell("Dismount-DiskImage -ImagePath $env:ATOMIC_TEST_IMAGE | Out-Null");
+			});
+			const script = join(root, "start-check.ts");
+			const folder = join(root, "check");
+			mkdirSync(folder);
+			writeFileSync(
+				script,
+				[
+					`import { WindowsReadOnlyCheckSession } from ${JSON.stringify(pathToFileURL(join(process.cwd(), "packages/coding-agent/src/core/snapshots/image-platform.ts")).href)};`,
+					`const session = WindowsReadOnlyCheckSession.start(${JSON.stringify(imagePath)});`,
+					`void session.attach(${JSON.stringify(folder)}).then((outcome) => console.log(outcome));`,
+					"setInterval(() => {}, 1000);",
+					"",
+				].join("\n"),
+			);
+
+			// Atomic, here a process of its own, is killed while its check has the image attached.
+			const checker = spawn(process.execPath, ["--import", "jiti/register", script], {
+				stdio: ["ignore", "pipe", "inherit"],
+			});
+			const exited = new Promise<number | null>((resolve) => checker.once("exit", resolve));
+			// Runs before the detach above (cleanups run last first), whatever stopped the test.
+			cleanups.push(async () => {
+				if (checker.exitCode === null && checker.signalCode === null) checker.kill("SIGKILL");
+				await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 10_000))]);
+			});
+			const said = await Promise.race([
+				new Promise<string>((resolve) => checker.stdout.once("data", (chunk) => resolve(String(chunk).trim()))),
+				exited.then((code) => `exited with ${code}`),
+			]);
+			assert.equal(said, "ATOMIC_CHECK_ATTACHED");
+			assert.equal(attached(), "True");
+			checker.kill("SIGKILL");
+			await exited;
+
+			// The check's session outlives it, sees its input end, and detaches the image.
+			const deadline = Date.now() + 60_000;
+			while (attached() !== "False" && Date.now() < deadline)
+				await new Promise((resolve) => setTimeout(resolve, 500));
+			assert.equal(attached(), "False");
 		},
 	);
 
@@ -929,6 +1043,65 @@ describe("worktree images on Windows", () => {
 			]);
 		},
 		300_000,
+	);
+
+	test.skipIf(!isElevatedWindows())(
+		"a release of a worktree nobody changed since its last save detaches it and makes no new generation",
+		{ timeout: 300_000 },
+		async () => {
+			const root = makeTempDir("atomic-windows-idle-release-");
+			const snapshots = snapshotSettings(root);
+			const agentDir = join(root, "agent");
+			mkdirSync(agentDir, { recursive: true });
+			const env = {};
+			const prepared = await prepareSnapshotBase({
+				imageSizeBytes: snapshots.imageSizeBytes,
+				envHash: "sha256:idle-release-windows-test",
+				snapshots,
+				agentDir,
+				env,
+			});
+			const worktree = join(root, "worktree");
+			const init = await initSnapshotWorktree({
+				cwd: worktree,
+				baseId: prepared.base.baseId,
+				chain: "doc",
+				snapshots,
+				agentDir,
+				env,
+			});
+			unmountLater(init.imagePath, worktree);
+			const release = (keepMounted?: true) =>
+				saveSnapshot({ cwd: worktree, chain: "doc", reason: "release", keepMounted, snapshots, agentDir, env });
+			const attached = () =>
+				spawnSync(
+					"powershell.exe",
+					["-NoProfile", "-Command", "[string](Get-DiskImage -ImagePath $env:ATOMIC_TEST_IMAGE).Attached"],
+					{
+						encoding: "utf8",
+						env: windowsPowerShellEnvironment({ ...process.env, ATOMIC_TEST_IMAGE: init.imagePath }),
+						timeout: 60_000,
+					},
+				).stdout.trim();
+			writeFileSync(join(worktree, "a.txt"), "first");
+			const first = await release(true);
+			assert.equal(first.saved && first.generation, 1, first.saved ? "" : first.error.message);
+
+			// The read-only check of the detached image shows the files the save recorded from the worktree folder.
+			const idle = await release();
+			assert.equal(idle.saved && idle.unchanged, true, idle.saved ? JSON.stringify(idle) : idle.error.message);
+			assert.equal(idle.saved && idle.generation, 1);
+			assert.equal(idle.saved && idle.uploadedBytes, 0);
+			assert.equal(attached(), "False", "the release leaves the image detached, the check's attach included");
+
+			// A file written after the worktree is mounted again makes a new generation.
+			const woke = await restoreSnapshot({ cwd: worktree, chain: "doc", snapshots, agentDir, env });
+			assert.equal(woke.status, "current", JSON.stringify(woke));
+			writeFileSync(join(worktree, "b.txt"), "changed");
+			const changed = await release();
+			assert.equal(changed.saved && changed.unchanged, false, changed.saved ? "" : changed.error.message);
+			assert.equal(changed.saved && changed.generation, 2);
+		},
 	);
 
 	test.skipIf(!isElevatedWindows())(
