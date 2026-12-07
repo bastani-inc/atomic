@@ -1401,7 +1401,13 @@ describe("quiescing an image for a save", () => {
 				return "saved";
 			},
 		);
-		assert.deepEqual(result, { value: "saved", liveStillMounted: true, cleanImageStamp: before });
+		// The diff read the controller's copy with the worktree mounted, so no detached image's listing comes back.
+		assert.deepEqual(result, {
+			value: "saved",
+			liveStillMounted: true,
+			checkpointCopy: true,
+			cleanImageStamp: before,
+		});
 		assert.deepEqual(calls, [
 			["checkpoint", "chain-a", 5, "base-a"],
 			["diff", { path: "/images/.atomic-checkpoint-1.sparseimage" }],

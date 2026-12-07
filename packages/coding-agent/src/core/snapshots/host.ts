@@ -78,6 +78,7 @@ import {
 import {
 	clearPendingSaveMarker,
 	diskStateDir,
+	listingMarkerFields,
 	mountHelperSocketAsReached,
 	readChainMarker,
 	readDiskAttachment,
@@ -1220,7 +1221,7 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 		}
 		const imageStamp = await readBackingFileStamp(imagePath).catch(() => undefined);
 		// A helper's slot is the helper's: the host never walks it, so it keeps no listing of it.
-		const worktreeListingDigest = usesMountHelper
+		const recordedListing = usesMountHelper
 			? undefined
 			: await readListingToRecord(mountPoint, mountedAt, { signal: options.signal }).catch(() => undefined);
 		// `host init`'s record on the forked generation's base: generation 0, with no copy of a save to stack on and no
@@ -1242,7 +1243,7 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 			imageFormat: format,
 			imageBytes: manifest.imageBytes,
 			...(imageStamp ? { imageStamp } : {}),
-			...(worktreeListingDigest ? { worktreeListingDigest } : {}),
+			...listingMarkerFields(recordedListing),
 			imageGeneration: 0,
 			updatedAt: new Date().toISOString(),
 		});

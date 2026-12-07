@@ -98,6 +98,7 @@ import {
 	type VhdxIdentity,
 	type VhdxLogState,
 } from "./vhdx-identity.js";
+import type { WorktreeListing } from "./worktree-changes.js";
 
 export { quoteShellWord };
 
@@ -3765,6 +3766,8 @@ export class WindowsReadOnlyCheckSession {
 	private ended = false;
 	private stderr = "";
 	private stdinEnded = false;
+	/** Whether the folder to attach at was sent: only then can the session have attached anything. */
+	private attachSent = false;
 	private readonly child: ReturnType<typeof spawn> | undefined;
 
 	/** A session for `child`; without one, a session that has ended, with `unavailable` as its error output. */
@@ -3877,6 +3880,7 @@ export class WindowsReadOnlyCheckSession {
 	async attach(folder: string): Promise<string | undefined> {
 		if ((await this.next(["ATOMIC_CHECK_READY"])) === undefined) return "ATOMIC_CHECK_NOT_ATTACHED";
 		// As Base64 of its UTF-8 bytes: PowerShell reads its input in the console's code page, which may not be UTF-8.
+		if (!this.stdinEnded && !this.ended) this.attachSent = true;
 		this.send(Buffer.from(folder, "utf8").toString("base64"));
 		return await this.next(["ATOMIC_CHECK_ATTACHED", "ATOMIC_CHECK_ATTACHED_ELSEWHERE", "ATOMIC_CHECK_NOT_ATTACHED"]);
 	}
@@ -3890,11 +3894,21 @@ export class WindowsReadOnlyCheckSession {
 		return await this.next(["ATOMIC_CHECK_DETACHED", "ATOMIC_CHECK_LEFT_ATTACHED", "ATOMIC_CHECK_DETACH_UNKNOWN"]);
 	}
 
-	/** Ends the session's input: before `attach` it ends with nothing attached, after it, it detaches by itself. */
+	/**
+	 * Ends the session's input: before `attach` it ends with nothing attached, after it, it detaches by itself. A session
+	 * that was never sent a folder can't have attached anything, so Atomic stops waiting for it: it may still be loading
+	 * PowerShell, and Atomic would otherwise stay alive until it has, to read output nobody needs.
+	 */
 	close(): void {
 		if (this.stdinEnded) return;
 		this.stdinEnded = true;
 		this.child?.stdin?.end();
+		if (!this.attachSent) {
+			// Its output is still read, so it ends as it would have, but no longer holds Atomic open.
+			for (const stream of [this.child?.stdout, this.child?.stderr])
+				(stream as { unref?: () => void } | null)?.unref?.();
+			this.child?.unref();
+		}
 	}
 }
 
@@ -4018,6 +4032,42 @@ export class ImageAttachedElsewhere extends SnapshotError {
 	}
 }
 
+/**
+ * PowerShell that prints whether Windows has the image at `imagePath` attached anywhere: `ATTACHED`, `DETACHED`, or
+ * `UNKNOWN` when Windows doesn't say.
+ */
+export function windowsImageAttachedScript(imagePath: string): string {
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		`$img = ${powershellLiteral(imagePath)}`,
+		"try { $s = Get-DiskImage -ImagePath $img } catch { Write-Output 'UNKNOWN'; exit 0 }",
+		"if ($null -eq $s -or $s.Attached -isnot [bool]) { Write-Output 'UNKNOWN' } elseif ($s.Attached) { Write-Output 'ATTACHED' } else { Write-Output 'DETACHED' }",
+	].join("; ");
+}
+
+/**
+ * Whether the macOS or Windows image at `imagePath` is attached anywhere, at a worktree or at a read-only check's
+ * private folder: `false` only when the system confirms it isn't, `undefined` when that can't be told. `undefined` for
+ * other formats.
+ */
+export async function imageAttachedAnywhere(
+	imagePath: string,
+	format: WorktreeImageFormat,
+): Promise<boolean | undefined> {
+	if (format === "apfs-sparseimage") return await macImageAttached(imagePath);
+	if (format !== "vhdx-ntfs") return undefined;
+	const res = await runCommandAsync("powershell.exe", [
+		"-NoProfile",
+		"-NonInteractive",
+		"-ExecutionPolicy",
+		"Bypass",
+		"-Command",
+		windowsImageAttachedScript(imagePath),
+	]).catch(() => undefined);
+	const answer = res?.exitCode === 0 ? res.stdout.trim().split(/\r?\n/u).at(-1) : undefined;
+	return answer === "ATTACHED" ? true : answer === "DETACHED" ? false : undefined;
+}
+
 /** Detaches a macOS or Linux read-only check of `imagePath` at `folder`; throws unless the detach is confirmed. */
 export async function detachReadOnlyCheck(
 	imagePath: string,
@@ -4082,17 +4132,49 @@ async function linuxMountsAt(
 
 /**
  * Detaches and removes a check folder a killed process left beside `imagePath`, when what it shows is that image's
- * check: on macOS whatever is mounted at the folder (only a check mounts there), on Linux only a read-only loop mount
- * that reads the file at `imagePath` (see `linuxCheckMountReads`), on Windows only when the volume mounted there is
- * `imagePath`'s disk. Removes the folder only once it is confirmed to show no volume, and only when empty; anything
- * else is left as it is. Returns whether the folder is gone.
+ * check: on Linux only a read-only loop mount that reads the file at `imagePath` (see `linuxCheckMountReads`), on macOS
+ * only when `hdiutil` lists that image file (same device and inode) mounted there, and on Windows only when the volume
+ * mounted there is `imagePath`'s disk. The folder itself decides first: a folder an earlier version of Atomic left has
+ * the volume at the folder itself, and then a `mnt` in it is the worktree's own folder. Only a folder that shows no
+ * volume is looked into, for the volume at its `mnt`, and a `mnt` that can't be read leaves the folder as it is.
+ * Removes the folders only once they are confirmed to show no volume, and only when empty; anything else is left as it
+ * is. Returns whether the folder is gone.
  */
 export async function reclaimReadOnlyCheck(
 	imagePath: string,
 	format: WorktreeImageFormat,
 	folder: string,
 ): Promise<boolean> {
-	let state: "bare" | "mounted" | "unknown" | "other";
+	let target = folder;
+	let state = await reclaimReadOnlyCheckAt(imagePath, format, folder);
+	const mnt = readOnlyCheckMountFolder(folder);
+	if (state === "bare") {
+		const inner = await mountFolderKind(mnt);
+		if (inner === "unknown") return false;
+		if (inner === "folder") {
+			target = mnt;
+			state = await reclaimReadOnlyCheckAt(imagePath, format, mnt);
+		}
+	}
+	if (state !== "bare") return false;
+	const removed = (path: string) =>
+		rmdir(path).then(
+			() => true,
+			() => false,
+		);
+	if (target !== folder && !(await removed(target))) return false;
+	return await removed(folder);
+}
+
+/**
+ * Detaches `imagePath`'s read-only check from `target` when that is what `target` shows (see reclaimReadOnlyCheck),
+ * and says what `target` shows then: `bare` only when it is confirmed to show no volume.
+ */
+async function reclaimReadOnlyCheckAt(
+	imagePath: string,
+	format: WorktreeImageFormat,
+	target: string,
+): Promise<"bare" | "mounted" | "unknown" | "other"> {
 	if (format === "vhdx-ntfs") {
 		const res = await runCommandAsync("powershell.exe", [
 			"-NoProfile",
@@ -4100,22 +4182,89 @@ export async function reclaimReadOnlyCheck(
 			"-ExecutionPolicy",
 			"Bypass",
 			"-Command",
-			`${windowsReclaimReadOnlyCheckScript(imagePath, folder)}; exit 0`,
+			`${windowsReclaimReadOnlyCheckScript(imagePath, target)}; exit 0`,
 		]).catch(() => undefined);
 		const answer = res?.exitCode === 0 ? res.stdout.trim().split(/\r?\n/u).at(-1) : undefined;
-		state = answer === "BARE" ? "bare" : answer === "OTHER" ? "other" : "unknown";
-	} else {
-		state = await readOnlyCheckFolderState(folder);
-		if (state === "mounted" && (format !== "xfs-raw" || (await linuxCheckMountReads(folder, imagePath)))) {
-			await detachReadOnlyCheck(imagePath, format, folder).catch(() => undefined);
-			state = await readOnlyCheckFolderState(folder);
-		}
+		return answer === "BARE" ? "bare" : answer === "OTHER" ? "other" : "unknown";
 	}
-	if (state !== "bare") return false;
-	return await rmdir(folder).then(
-		() => true,
-		() => false,
-	);
+	const state = await readOnlyCheckFolderState(target);
+	if (
+		state !== "mounted" ||
+		(format === "apfs-sparseimage" && !(await macImageMountedAt(imagePath, target))) ||
+		(format === "xfs-raw" && !(await linuxCheckMountReads(target, imagePath)))
+	) {
+		return state;
+	}
+	await detachReadOnlyCheck(imagePath, format, target).catch(() => undefined);
+	return await readOnlyCheckFolderState(target);
+}
+
+/** Whether `path` is a folder itself, not a link to one. */
+/**
+ * What is at a check folder's `mnt`: `absent` only when it is confirmed not there, `folder` when it is a folder itself
+ * (not a link to one), and `unknown` for anything else or when it can't be read, which keeps the check fenced.
+ */
+async function mountFolderKind(path: string): Promise<"absent" | "folder" | "unknown"> {
+	try {
+		const entry = await lstat(path);
+		return entry.isDirectory() ? "folder" : "unknown";
+	} catch (error) {
+		return (error as NodeJS.ErrnoException)?.code === "ENOENT" ? "absent" : "unknown";
+	}
+}
+
+/**
+ * The folder a read-only check attaches the image at inside the private check folder `folder`: its `mnt`, so other
+ * accounts can't reach the volume's files whatever the volume's own permissions say.
+ */
+export function readOnlyCheckMountFolder(folder: string): string {
+	return join(folder, "mnt");
+}
+
+/**
+ * What a check folder shows on macOS and Linux (see readOnlyCheckFolderState), decided by the folder first: a folder an
+ * earlier version of Atomic left has the volume at the folder itself. Only a folder that shows no volume is looked
+ * into, for a volume at its `mnt`; `unknown` when its `mnt` can't be read or isn't a folder.
+ */
+async function readOnlyCheckState(
+	folder: string,
+): Promise<{ readonly state: "bare" | "mounted" | "unknown"; readonly at: string }> {
+	const state = await readOnlyCheckFolderState(folder);
+	if (state !== "bare") return { state, at: folder };
+	const mnt = readOnlyCheckMountFolder(folder);
+	const inner = await mountFolderKind(mnt);
+	if (inner === "absent") return { state: "bare", at: folder };
+	return inner === "folder" ? { state: await readOnlyCheckFolderState(mnt), at: mnt } : { state: "unknown", at: mnt };
+}
+
+/**
+ * Whether `hdiutil info -plist` lists the image file at `imagePath` (same device and inode) with a volume mounted at
+ * `mountPoint`. `false` whenever that can't be shown.
+ */
+async function macImageMountedAt(imagePath: string, mountPoint: string): Promise<boolean> {
+	const target = await readBackingFileStamp(imagePath).catch(() => undefined);
+	const at = await realpath(mountPoint).catch(() => undefined);
+	if (target === undefined || at === undefined) return false;
+	const info = await runCommandAsync("hdiutil", ["info", "-plist"]).catch(() => undefined);
+	if (info === undefined || info.exitCode !== 0) return false;
+	const listing = parsePlistXml(info.stdout);
+	const images = isPlistDict(listing) && Object.hasOwn(listing, "images") ? listing.images : undefined;
+	if (!Array.isArray(images)) return false;
+	for (const image of images) {
+		if (!isPlistDict(image)) continue;
+		const entities = Object.hasOwn(image, "system-entities") ? image["system-entities"] : undefined;
+		const mountedHere =
+			Array.isArray(entities) &&
+			entities.some(
+				(entity) => isPlistDict(entity) && Object.hasOwn(entity, "mount-point") && entity["mount-point"] === at,
+			);
+		if (!mountedHere) continue;
+		const path = Object.hasOwn(image, "image-path") ? image["image-path"] : undefined;
+		if (typeof path !== "string" || path === "") return false;
+		const listed = await stat(path, { bigint: true }).catch(() => undefined);
+		return listed !== undefined && listed.dev.toString() === target.dev && listed.ino.toString() === target.ino;
+	}
+	return false;
 }
 
 /**
@@ -4234,13 +4383,14 @@ export async function assertNoReadOnlyCheckMounted(imagePath: string, signal?: A
 			throw cantTell(folder, error);
 		}
 		if (!entry.isDirectory()) continue;
-		const state = await readOnlyCheckFolderState(folder);
+		// The folder the volume is at: the check folder's `mnt`, or the folder itself in an earlier version's layout.
+		const { state, at } = await readOnlyCheckState(folder);
 		if (state === "bare") continue;
-		if (state === "mounted" && !(await linuxCheckMountReads(folder, imagePath))) {
+		if (state === "mounted" && !(await linuxCheckMountReads(at, imagePath))) {
 			throw new ReadOnlyCheckLeftAttached(
 				imagePath,
 				"xfs-raw",
-				folder,
+				at,
 				new Error("Atomic won't mount the image while something is mounted there."),
 				"other",
 			);
@@ -4248,7 +4398,7 @@ export async function assertNoReadOnlyCheckMounted(imagePath: string, signal?: A
 		throw new ReadOnlyCheckLeftAttached(
 			imagePath,
 			"xfs-raw",
-			folder,
+			at,
 			new Error("A read-only check of the image may still be mounted there, so Atomic won't mount the image again."),
 			state === "mounted" ? "attached" : "unknown",
 		);
@@ -8054,6 +8204,15 @@ export interface QuiescedImageTarget {
 	readonly attestation?: unknown;
 }
 
+/** How a save reads the listing of the content it saved (see withQuiescedImage). */
+export interface SavedContentListing {
+	/**
+	 * The listing of the detached image at `imagePath` while it is still the file the save diffed (`diffed`), unchanged;
+	 * `undefined` when it can't be read or isn't; throws only while it may still be attached.
+	 */
+	readonly detached: (imagePath: string, diffed: BackingFileStatStamp) => Promise<WorktreeListing | undefined>;
+}
+
 /** What `withQuiescedImage` hands back besides the diff callback's value. */
 export interface QuiescedImageOutcome<T> {
 	readonly value: T;
@@ -8078,6 +8237,17 @@ export interface QuiescedImageOutcome<T> {
 	 * on, so what was written there meanwhile is kept next to the worktree instead of being hidden.
 	 */
 	readonly bareFolder?: boolean;
+	/**
+	 * The listing of the content the diff was taken from, read with `listingOf` from the detached image before it is
+	 * mounted again, which nothing could write. Absent, or `undefined`, when it couldn't be read that way.
+	 */
+	readonly listing?: WorktreeListing;
+	/**
+	 * Whether the diff read a copy of the image and the worktree was mounted before the diff: Windows' shadow copy of the
+	 * drive holding the image, made while the worktree stayed mounted, or a block clone of the detached image (ReFS, Dev
+	 * Drive) made before the worktree was mounted again. No detached image was there to read a listing from.
+	 */
+	readonly checkpointCopy?: boolean;
 }
 
 /**
@@ -8125,6 +8295,12 @@ export async function withQuiescedImage<T>(
 		readonly allowDetach?: boolean;
 		/** Called as soon as the save has detached the worktree (before it mounts it again, or fails to). */
 		readonly onDetached?: () => void;
+		/**
+		 * Reads the listing of the saved content from the detached image file, which nothing writes (see
+		 * image-listing.ts). Given only for macOS and Windows images Atomic mounts itself, so the outcome carries that
+		 * listing when the save detached the worktree and mounts it again.
+		 */
+		readonly listingOf?: SavedContentListing;
 		/** Optional post-mount verification run immediately after remounting the worktree image. */
 		readonly afterMount?: (mountDelta: WindowsMountAttemptDelta | undefined) => Promise<void>;
 	},
@@ -8206,7 +8382,14 @@ export async function withQuiescedImage<T>(
 			noCopy = toQuiesceError(error);
 			return undefined;
 		});
-		if (copied) return { value: value as T, liveStillMounted: true, ...(cleanImageStamp ? { cleanImageStamp } : {}) };
+		if (copied) {
+			return {
+				value: value as T,
+				liveStillMounted: true,
+				checkpointCopy: true,
+				...(cleanImageStamp ? { cleanImageStamp } : {}),
+			};
+		}
 	}
 
 	if (!options.allowDetach) await trimLinuxWorktree(context);
@@ -8272,16 +8455,32 @@ export async function withQuiescedImage<T>(
 		return {
 			value,
 			liveStillMounted: true,
+			checkpointCopy: true,
 			cleanImageStamp,
 			...(forcedWhileInUse ? { forcedWhileInUse } : {}),
 			...(writtenWhileDetached ? { writtenWhileDetached } : {}),
 		};
 	}
 	let value: T;
+	let listing: WorktreeListing | undefined;
 	try {
 		await checkImageCopy(controller, context, { path: context.imagePath });
 		value = await fn({ path: context.imagePath });
+		// The saved content's listing, read while the image is still detached: nothing can write it until it is
+		// mounted again below.
+		if (options.listingOf !== undefined) {
+			listing = await options.listingOf.detached(context.imagePath, cleanImageStamp);
+		}
 	} catch (error) {
+		// An image a read-only check may have left attached, or another program has attached, is never mounted again:
+		// the error says how to detach it, and how to mount the worktree again then.
+		if (error instanceof ReadOnlyCheckLeftAttached || error instanceof ImageAttachedElsewhere) {
+			throw withMoreMessage(
+				error,
+				`The worktree stays detached; once the image is detached, mount it again with ${mountAgainCommand(context)}.`,
+				error,
+			);
+		}
 		throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), remountOptions(bareFolder));
 	}
 	const writtenWhileDetached = await mountAgainAfterDetach(
@@ -8297,6 +8496,7 @@ export async function withQuiescedImage<T>(
 		cleanImageStamp,
 		...(forcedWhileInUse ? { forcedWhileInUse } : {}),
 		...(writtenWhileDetached ? { writtenWhileDetached } : {}),
+		...(listing !== undefined ? { listing } : {}),
 	};
 }
 

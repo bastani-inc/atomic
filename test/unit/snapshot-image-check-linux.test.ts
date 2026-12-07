@@ -31,7 +31,11 @@ import {
 	assertNoReadOnlyCheckMounted,
 	readBackingFileStamp,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
-import { readChainMarker, tempOwnerName } from "../../packages/coding-agent/src/core/snapshots/markers.js";
+import {
+	readChainMarker,
+	recordedListingOf,
+	tempOwnerName,
+} from "../../packages/coding-agent/src/core/snapshots/markers.js";
 
 /** Whether the programs Atomic runs as root are looked up on PATH, as any other program is (see the mock below). */
 const lookup = vi.hoisted(() => ({ onPath: true }));
@@ -127,12 +131,13 @@ async function savedWorktree() {
 	const marker = await readChainMarker(join(snapshots.imageDir, folder));
 	assert.ok(marker !== undefined, "the worktree's chain marker");
 	const image = marker.imagePath;
-	assert.ok(marker.worktreeListingDigest !== undefined, "the save recorded the worktree's files");
+	const recorded = recordedListingOf(marker);
+	assert.ok(recorded !== undefined, "the save recorded the worktree's files");
 	return {
 		root,
 		cwd,
 		image,
-		recorded: marker.worktreeListingDigest,
+		recorded,
 		mountAgain: () => restoreSnapshot({ cwd, chain: "doc", snapshots, agentDir, env }),
 	};
 }

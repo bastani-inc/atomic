@@ -929,6 +929,7 @@ module.exports.HostProcessEventKind = nativeBinding.HostProcessEventKind
 module.exports.invalidateFsScanCache = nativeBinding.invalidateFsScanCache
 module.exports.killSupervisedProcessTrees = nativeBinding.killSupervisedProcessTrees
 module.exports.makeFolderPrivate = nativeBinding.makeFolderPrivate
+module.exports.monotonicClockMs = nativeBinding.monotonicClockMs
 module.exports.mountHelperRequest = nativeBinding.mountHelperRequest
 module.exports.nativeVersion = nativeBinding.nativeVersion
 module.exports.openWorktreeFolder = nativeBinding.openWorktreeFolder

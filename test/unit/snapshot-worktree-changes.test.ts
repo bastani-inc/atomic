@@ -19,10 +19,11 @@ import { join, sep } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
 import {
 	CHANGE_TIME_MARGIN_MS,
+	type RecordedListing,
 	readClock,
-	readListingToRecord,
 	readWorktreeListing,
 	readWorktreeListingInProcess,
+	recordableListing,
 	waitOutChangeTimeMargin,
 	worktreeMatchesRecordedListing,
 } from "../../packages/coding-agent/src/core/snapshots/worktree-changes.js";
@@ -44,10 +45,29 @@ vi.mock("node:fs/promises", async (original) => {
 	};
 });
 
+/** What the system's monotonic clock reads, in milliseconds, in place of the real one while set. */
+const monotonic = vi.hoisted(() => ({ ms: undefined as number | undefined }));
+vi.mock("../../packages/coding-agent/src/utils/module-require.js", async (original) => {
+	const real = await original<typeof import("../../packages/coding-agent/src/utils/module-require.js")>();
+	return {
+		...real,
+		createModuleRequire: (moduleUrl: string) => {
+			const load = real.createModuleRequire(moduleUrl);
+			return Object.assign((id: string) => {
+				const loaded = load(id) as { monotonicClockMs?: () => number };
+				if (id !== "@bastani/atomic-natives" || typeof loaded.monotonicClockMs !== "function") return loaded;
+				const clock = loaded.monotonicClockMs;
+				return { ...loaded, monotonicClockMs: () => monotonic.ms ?? clock() };
+			}, load);
+		},
+	};
+});
+
 const tempDirs: string[] = [];
 
 afterEach(() => {
 	changeTime.of = undefined;
+	monotonic.ms = undefined;
 	vi.restoreAllMocks();
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
@@ -72,9 +92,9 @@ function makeWorktree(): string {
 	return root;
 }
 
-async function settledListing(root: string, os: NodeJS.Platform = process.platform): Promise<string> {
+async function settledListing(root: string, os: NodeJS.Platform = process.platform): Promise<RecordedListing> {
 	await sleep(SETTLE_MS);
-	return (await readWorktreeListing(root, { os })).digest;
+	return { digest: (await readWorktreeListing(root, { os })).digest, fixedAt: await readClock() };
 }
 
 describe("what counts as a change to a mounted worktree", () => {
@@ -85,6 +105,18 @@ describe("what counts as a change to a mounted worktree", () => {
 		readFileSync(join(root, "README.md"));
 		assert.equal(await worktreeMatchesRecordedListing(root, recorded), true);
 		assert.equal(await worktreeMatchesRecordedListing(root, recorded), true);
+	});
+
+	test("a listing recorded in one process is compared in the next one, whose own clocks start at its start", async () => {
+		const root = makeWorktree();
+		const recorded = await settledListing(root);
+		// What the next process sees under Bun: process.hrtime and performance.now count from that process's start.
+		const freshProcess = vi.spyOn(process.hrtime, "bigint").mockReturnValue(5_000_000n);
+		try {
+			assert.equal(await worktreeMatchesRecordedListing(root, recorded), true);
+		} finally {
+			freshProcess.mockRestore();
+		}
 	});
 
 	const edits: ReadonlyArray<{ readonly name: string; readonly edit: (root: string) => void; readonly posix?: true }> =
@@ -159,10 +191,11 @@ describe("what counts as a change to a mounted worktree", () => {
 		const root = makeWorktree();
 		await sleep(SETTLE_MS);
 		const fixedAt = await readClock();
-		assert.equal(await readListingToRecord(root, fixedAt), (await readWorktreeListing(root)).digest);
+		const listing = await readWorktreeListing(root);
+		assert.deepEqual(await recordableListing(listing, fixedAt), { digest: listing.digest, fixedAt });
 
 		writeFileSync(join(root, "src", "deep", "a.txt"), "late\n");
-		assert.equal(await readListingToRecord(root, await readClock()), undefined);
+		assert.equal(await recordableListing(await readWorktreeListing(root), await readClock()), undefined);
 	});
 
 	test("a file written right before a save starts never keeps that save from recording its listing", async () => {
@@ -173,7 +206,11 @@ describe("what counts as a change to a mounted worktree", () => {
 			const startedAt = performance.now();
 			await waitOutChangeTimeMargin(startedAt);
 			const fixedAt = await readClock();
-			assert.notEqual(await readListingToRecord(root, fixedAt), undefined, `write ${write}`);
+			assert.notEqual(
+				await recordableListing(await readWorktreeListing(root), fixedAt),
+				undefined,
+				`write ${write}`,
+			);
 		}
 	});
 
@@ -182,7 +219,7 @@ describe("what counts as a change to a mounted worktree", () => {
 		await sleep(SETTLE_MS);
 		const now = await readClock();
 		const readBeforeAStepBack = { ...now, wallMs: now.wallMs + 30_000 };
-		assert.equal(await readListingToRecord(root, readBeforeAStepBack), undefined);
+		assert.equal(await recordableListing(await readWorktreeListing(root), readBeforeAStepBack), undefined);
 		assert.ok(CHANGE_TIME_MARGIN_MS < 30_000);
 	});
 
@@ -190,22 +227,23 @@ describe("what counts as a change to a mounted worktree", () => {
 		const root = makeWorktree();
 		await sleep(SETTLE_MS);
 		const now = await readClock();
-		assert.equal(await readListingToRecord(root, { ...now, bootId: "an earlier boot" }), undefined);
-		assert.equal(await readListingToRecord(root, { ...now, monotonicMs: now.monotonicMs + 60_000 }), undefined);
+		const listing = await readWorktreeListing(root);
+		assert.equal(await recordableListing(listing, { ...now, bootId: "an earlier boot" }), undefined);
+		assert.equal(await recordableListing(listing, { ...now, monotonicMs: now.monotonicMs + 60_000 }), undefined);
 	});
 
 	test("a wall clock that fell behind the monotonic clock by at most 20 ms still records the listing", async () => {
 		const root = makeWorktree();
 		await sleep(SETTLE_MS);
+		const listing = await readWorktreeListing(root);
 		// Both clocks stand still: the wall clock an hour ahead, so every entry is older than the content.
 		const wallMs = Date.now() + 60 * 60 * 1000;
 		vi.spyOn(Date, "now").mockReturnValue(wallMs);
-		vi.spyOn(process.hrtime, "bigint").mockReturnValue(5_000_000_000n);
-		// Read with the clocks standing still: elsewhere than Linux the boot is named from the wall clock.
+		monotonic.ms = 5_000;
 		const { bootId } = await readClock();
 		const fixedAt = (behindMs: number) => ({ wallMs, monotonicMs: 5_000 - behindMs, bootId });
-		assert.equal(await readListingToRecord(root, fixedAt(20)), (await readWorktreeListing(root)).digest);
-		assert.equal(await readListingToRecord(root, fixedAt(21)), undefined);
+		assert.equal((await recordableListing(listing, fixedAt(20)))?.digest, listing.digest);
+		assert.equal(await recordableListing(listing, fixedAt(21)), undefined);
 	});
 
 	test("an entry whose change time is exactly the margin before the content was fixed is too recent to record", async () => {
@@ -218,10 +256,11 @@ describe("what counts as a change to a mounted worktree", () => {
 		changeTime.of = { path: mountPoint, ctimeNs: BigInt(changedAtMs) * 1_000_000n };
 		const clock = await readClock();
 		const fixedAt = (wallMs: number) => ({ ...clock, wallMs });
-		assert.equal(await readListingToRecord(mountPoint, fixedAt(changedAtMs + CHANGE_TIME_MARGIN_MS)), undefined);
+		const listing = await readWorktreeListing(mountPoint);
+		assert.equal(await recordableListing(listing, fixedAt(changedAtMs + CHANGE_TIME_MARGIN_MS)), undefined);
 		assert.equal(
-			await readListingToRecord(mountPoint, fixedAt(changedAtMs + CHANGE_TIME_MARGIN_MS + 1)),
-			(await readWorktreeListing(mountPoint)).digest,
+			(await recordableListing(listing, fixedAt(changedAtMs + CHANGE_TIME_MARGIN_MS + 1)))?.digest,
+			listing.digest,
 		);
 	});
 

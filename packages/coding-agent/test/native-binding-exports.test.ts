@@ -67,6 +67,7 @@ const EXPECTED_NATIVE_EXPORTS = [
 	"invalidateFsScanCache",
 	"killSupervisedProcessTrees",
 	"makeFolderPrivate",
+	"monotonicClockMs",
 	"mountHelperRequest",
 	"nativeVersion",
 	"openWorktreeFolder",

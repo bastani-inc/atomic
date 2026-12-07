@@ -6,6 +6,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -14,11 +15,14 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
+import { flushDebugLog } from "../../packages/coding-agent/src/core/debug.js";
 import {
 	checkLeftAttached,
 	detachedImageShowsListing,
+	readDetachedImageListing,
 } from "../../packages/coding-agent/src/core/snapshots/detached-image.js";
 import {
+	assertNoReadOnlyCheckMounted,
 	ImageAttachedElsewhere,
 	ReadOnlyCheckLeftAttached,
 	readBackingFileStamp,
@@ -26,21 +30,27 @@ import {
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import { tempOwnerName } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import type { WorktreeImageFormat } from "../../packages/coding-agent/src/core/snapshots/types.js";
+import { readClock } from "../../packages/coding-agent/src/core/snapshots/worktree-changes.js";
 
 /**
- * What a folder shows, at the file system's boundary: another volume while it holds a `.volume` file (the fake
- * `hdiutil` below makes and removes it as it attaches and detaches), and nothing readable while it holds `.unreadable`.
+ * What a folder shows, at the file system's boundary: another volume while it, or a folder above it, holds a `.volume`
+ * file (the fake `hdiutil` below makes it as it attaches, and a detach takes away everything the volume showed), and
+ * nothing readable while it holds `.unreadable`.
  */
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>();
 	const { existsSync: exists } = await import("node:fs");
+	const { dirname: parentOf } = await import("node:path");
+	/** Whether `path` is on a volume a `.volume` file marks: at `path` itself or a folder above it. */
+	const onVolume = (path: string): boolean =>
+		exists(`${path}/.volume`) || (parentOf(path) !== path && onVolume(parentOf(path)));
 	/** What `read` answers for `path`, as the folder's markers say it shows. */
 	const shown = async <S extends { dev: number | bigint }>(path: string, read: () => Promise<S>): Promise<S> => {
 		if (exists(`${path}/.unreadable`)) {
 			throw Object.assign(new Error(`EACCES: permission denied, stat '${path}'`), { code: "EACCES" });
 		}
 		const real = await read();
-		if (!exists(`${path}/.volume`)) return real;
+		if (!onVolume(path)) return real;
 		const dev = typeof real.dev === "bigint" ? real.dev + 1n : real.dev + 1;
 		return Object.assign(Object.create(Object.getPrototypeOf(real)), real, { dev });
 	};
@@ -86,7 +96,8 @@ async function detachedImage(format: WorktreeImageFormat = "apfs-sparseimage") {
 	const imagePath = join(root, "images", format === "vhdx-ntfs" ? "worktree.vhdx" : "worktree.sparseimage");
 	writeFileSync(imagePath, "image");
 	const stamp = await readBackingFileStamp(imagePath);
-	const check = () => detachedImageShowsListing(imagePath, format, "d".repeat(64), stamp, undefined);
+	const recorded = { digest: "d".repeat(64), fixedAt: await readClock() };
+	const check = () => detachedImageShowsListing(imagePath, format, recorded, stamp, undefined);
 	const calls = () =>
 		existsSync(join(root, "calls")) ? readFileSync(join(root, "calls"), "utf8").trim().split("\n") : [];
 	/** A check folder beside the image, as a process with ID `pid` names it. */
@@ -110,10 +121,20 @@ const deadPid = () => spawnSync(process.execPath, ["-e", "process.exit(0)"]).pid
 
 // `$6` is the folder `hdiutil attach ... -mountpoint FOLDER IMAGE` attaches at; `$2` the one `hdiutil detach FOLDER` names.
 const attachesThenFails = 'if [ "$1" = attach ]; then touch "$6/.volume"; exit 1; fi';
-const detachRemovesVolume = 'if [ "$1" = detach ]; then rm -f "$2/.volume"; fi';
-/** `hdiutil info -plist` listing `paths` as attached images. */
-const infoListing = (...paths: string[]) =>
-	`if [ "$1" = info ]; then printf '%s' '<plist><dict><key>images</key><array>${paths.map((path) => `<dict><key>image-path</key><string>${path}</string></dict>`).join("")}</array></dict></plist>'; fi`;
+const detachRemovesVolume = 'if [ "$1" = detach ]; then find "$2" -mindepth 1 -delete; fi';
+/**
+ * `hdiutil info -plist` listing attached images: each a path, or a path and the folder its volume is mounted at, listed
+ * only while that folder shows a volume.
+ */
+const infoListing = (...images: (string | readonly [path: string, mountPoint: string])[]) =>
+	`if [ "$1" = info ]; then printf '%s' '<plist><dict><key>images</key><array>'; ${images
+		.map((image) =>
+			typeof image === "string"
+				? `printf '%s' '<dict><key>image-path</key><string>${image}</string></dict>'`
+				: `if [ -e '${image[1]}/.volume' ]; then printf '%s' '<dict><key>image-path</key><string>${image[0]}</string><key>system-entities</key><array><dict><key>mount-point</key><string>${image[1]}</string></dict></array></dict>'; fi`,
+		)
+		.concat("printf '%s' '</array></dict></plist>'")
+		.join("; ")}; fi`;
 
 describe.skipIf(process.platform === "win32")("a read-only check of a detached image", () => {
 	test("whose attach failed but left a volume it can't detach stops the caller and says how to detach it", async () => {
@@ -147,6 +168,33 @@ describe.skipIf(process.platform === "win32")("a read-only check of a detached i
 		const folder = image.calls()[0]!.split(" ")[5]!;
 		assert.deepEqual(image.calls().slice(1), [`detach ${folder}`, "info -plist"]);
 		assert.equal(existsSync(folder), false);
+	});
+
+	test("that reads nothing names why in Atomic's debug log", async () => {
+		const image = await detachedImage();
+		const agentDir = join(image.root, "agent");
+		vi.stubEnv("ATOMIC_CODING_AGENT_DIR", agentDir);
+		vi.stubEnv("ATOMIC_DEBUG", "1");
+		try {
+			await withFakeTools(
+				image.root,
+				{ hdiutil: `${attachesThenFails}; ${detachRemovesVolume}; ${infoListing()}; exit 0` },
+				async () => {
+					assert.equal(await readDetachedImageListing(image.imagePath, "apfs-sparseimage"), undefined);
+				},
+			);
+			await flushDebugLog();
+		} finally {
+			vi.unstubAllEnvs();
+		}
+
+		const records = readFileSync(join(agentDir, "atomic-debug.log"), "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line) as { event?: string; data?: Record<string, unknown> });
+		const failure = records.find((record) => record.event === "snapshot-read-only-check-failed");
+		assert.equal(failure?.data?.imagePath, image.imagePath);
+		assert.match(String(failure?.data?.message), /hdiutil attach -readonly failed/u);
 	});
 
 	test("whose attach failed because another program has the image attached, under any spelling, stops the caller", async () => {
@@ -236,25 +284,116 @@ describe.skipIf(process.platform === "win32")("a read-only check of a detached i
 
 	test("first detaches and removes the check folders a killed process left, and leaves any it can't confirm", async () => {
 		const image = await detachedImage();
+		// A check that attaches at its private folder's `mnt`, and one an earlier version attached at the folder itself.
 		const left = await image.checkFolder(deadPid(), "abc123");
-		writeFileSync(join(left, ".volume"), "");
+		mkdirSync(join(left, "mnt"));
+		writeFileSync(join(left, "mnt", ".volume"), "");
+		// The earlier check's volume has a top-level `mnt` folder of its own, which is not where a check attaches.
+		const earlier = await image.checkFolder(deadPid(), "jkl012");
+		writeFileSync(join(earlier, ".volume"), "");
+		mkdirSync(join(earlier, "mnt"));
+		// A volume of another image file at a killed process's check folder: not this image's check.
+		const otherImage = join(image.root, "other.sparseimage");
+		writeFileSync(otherImage, "other");
+		const other = await image.checkFolder(deadPid(), "mno345");
+		mkdirSync(join(other, "mnt"));
+		writeFileSync(join(other, "mnt", ".volume"), "");
 		const unreadable = await image.checkFolder(deadPid(), "ghi789");
 		writeFileSync(join(unreadable, ".unreadable"), "");
 		const live = await image.checkFolder(process.pid, "def456");
 		writeFileSync(join(live, ".volume"), "");
+		const listed = infoListing(
+			[image.imagePath, realpathSync(join(left, "mnt"))],
+			[image.imagePath, realpathSync(earlier)],
+			[otherImage, realpathSync(join(other, "mnt"))],
+		);
 
 		await withFakeTools(
 			image.root,
-			{ hdiutil: `if [ "$1" = attach ]; then exit 1; fi; ${detachRemovesVolume}; ${infoListing()}; exit 0` },
+			{ hdiutil: `if [ "$1" = attach ]; then exit 1; fi; ${detachRemovesVolume}; ${listed}; exit 0` },
 			async () => {
 				assert.equal(await image.check(), undefined);
 			},
 		);
 
-		assert.equal(image.calls()[0], `detach ${left}`);
+		const detaches = image.calls().filter((call) => call.startsWith("detach"));
+		assert.ok(detaches.includes(`detach ${join(left, "mnt")}`), detaches.join("\n"));
+		assert.ok(detaches.includes(`detach ${earlier}`), detaches.join("\n"));
 		assert.equal(existsSync(left), false, "the killed process's check is detached and removed");
+		assert.equal(existsSync(earlier), false, "a check an earlier version left at the folder itself is reclaimed too");
+		assert.ok(!detaches.some((call) => call.includes(other)), "another image's volume is never detached");
+		assert.ok(existsSync(join(other, "mnt", ".volume")), "and its folder stays");
 		assert.ok(existsSync(join(unreadable, ".unreadable")), "a check folder whose state can't be read stays");
 		assert.ok(existsSync(join(live, ".volume")), "a running process's check stays attached");
+	});
+
+	test("on Linux keeps the image from being mounted while a running check shows it, in either folder layout", async () => {
+		const image = await detachedImage("xfs-raw");
+		// A check attached at its private folder's `mnt` holds the image: the mount stops.
+		const current = await image.checkFolder(process.pid, "cur111");
+		mkdirSync(join(current, "mnt"));
+		writeFileSync(join(current, "mnt", ".volume"), "");
+		await assert.rejects(assertNoReadOnlyCheckMounted(image.imagePath), ReadOnlyCheckLeftAttached);
+		rmSync(current, { recursive: true });
+
+		// One an earlier version attached at the folder itself, whose volume has a top-level `mnt` of its own, holds it too.
+		const earlier = await image.checkFolder(process.pid, "old111");
+		writeFileSync(join(earlier, ".volume"), "");
+		mkdirSync(join(earlier, "mnt"));
+		await assert.rejects(assertNoReadOnlyCheckMounted(image.imagePath), (error: unknown) => {
+			assert.ok(error instanceof ReadOnlyCheckLeftAttached);
+			assert.match(error.message, new RegExp(`"${earlier.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&")}"`, "u"));
+			return true;
+		});
+
+		// Once the volume is gone, a check folder with an empty `mnt` lets the mount go on.
+		rmSync(join(earlier, ".volume"));
+		await assertNoReadOnlyCheckMounted(image.imagePath);
+	});
+
+	test("reads a detached image's listing for a save only while it is the file the save diffed, unchanged", async () => {
+		const image = await detachedImage();
+		const diffed = await readBackingFileStamp(image.imagePath);
+		const attach = 'if [ "$1" = attach ]; then touch "$6/.volume"; exit 0; fi';
+		// Written to since the diff.
+		writeFileSync(image.imagePath, "written after the diff");
+		await withFakeTools(image.root, { hdiutil: `${attach}; ${detachRemovesVolume}; exit 0` }, async () => {
+			assert.equal(
+				await readDetachedImageListing(image.imagePath, "apfs-sparseimage", undefined, diffed),
+				undefined,
+			);
+		});
+		// Another file put at the image's name since the diff.
+		const written = await readBackingFileStamp(image.imagePath);
+		rmSync(image.imagePath);
+		writeFileSync(image.imagePath, "written after the diff");
+		await withFakeTools(image.root, { hdiutil: `${attach}; ${detachRemovesVolume}; exit 0` }, async () => {
+			assert.equal(
+				await readDetachedImageListing(image.imagePath, "apfs-sparseimage", undefined, written),
+				undefined,
+			);
+		});
+		assert.deepEqual(image.calls(), [], "nothing was attached");
+	});
+
+	test("never takes a check whose mnt can't be read for one that shows nothing", async () => {
+		const image = await detachedImage("xfs-raw");
+		// A running check's folder shows nothing itself, but what is at its `mnt` can't be read.
+		const unreadable = await image.checkFolder(process.pid, "unr111");
+		mkdirSync(join(unreadable, "mnt"));
+		writeFileSync(join(unreadable, "mnt", ".unreadable"), "");
+		await assert.rejects(assertNoReadOnlyCheckMounted(image.imagePath), ReadOnlyCheckLeftAttached);
+
+		// A killed check left the same: it stays, never detached or removed.
+		const left = await image.checkFolder(deadPid(), "unr222");
+		mkdirSync(join(left, "mnt"));
+		writeFileSync(join(left, "mnt", ".unreadable"), "");
+		rmSync(unreadable, { recursive: true });
+		await withFakeTools(image.root, { hdiutil: `${detachRemovesVolume}; ${infoListing()}; exit 0` }, async () => {
+			await assert.rejects(assertNoReadOnlyCheckMounted(image.imagePath), ReadOnlyCheckLeftAttached);
+		});
+		assert.ok(existsSync(join(left, "mnt", ".unreadable")), "the folder stays as it is");
+		assert.deepEqual(image.calls(), [], "nothing was detached");
 	});
 
 	/**
@@ -283,6 +422,12 @@ describe.skipIf(process.platform === "win32")("a read-only check of a detached i
 			].join("\n"),
 		};
 	};
+	/**
+	 * A stand-in for the reclaim's PowerShell: it answers as the line of `answers` naming the folder it was asked about
+	 * (`FOLDER ANSWER [GONE]`; `GONE` is what the reclaim's detach takes away with the volume), or fails.
+	 */
+	const reclaimFromAnswers = (root: string) =>
+		`while read -r folder answer gone; do case "$*" in *"$folder"*) [ -n "$gone" ] && rm -rf "$gone"; echo "$answer"; exit 0 ;; esac; done < "${join(root, "answers")}"; exit 1`;
 	const sessionLog = (root: string) =>
 		existsSync(join(root, "session-log")) ? readFileSync(join(root, "session-log"), "utf8").trim().split("\n") : [];
 
@@ -368,7 +513,7 @@ describe.skipIf(process.platform === "win32")("a read-only check of a detached i
 					await detachedImageShowsListing(
 						image.imagePath,
 						"vhdx-ntfs",
-						"d".repeat(64),
+						{ digest: "d".repeat(64), fixedAt: await readClock() },
 						image.stamp,
 						undefined,
 						early,
@@ -389,6 +534,51 @@ describe.skipIf(process.platform === "win32")("a read-only check of a detached i
 		assert.equal(log.filter((line) => line === "started").length, 2, "no session besides the two started early");
 		assert.equal(log.at(-1), "ended before attaching");
 	});
+
+	test.skipIf(has("bun") === "")(
+		"on Windows a session ended before it was asked to attach lets Atomic exit while PowerShell still loads",
+		async () => {
+			const image = await detachedImage("vhdx-ntfs");
+			const gate = join(image.root, "gate");
+			const script = join(image.root, "start-unused-check.ts");
+			writeFileSync(
+				script,
+				[
+					`import { WindowsReadOnlyCheckSession } from ${JSON.stringify(imagePlatformSource)};`,
+					`const session = await WindowsReadOnlyCheckSession.start(${JSON.stringify(image.imagePath)});`,
+					"session.close();",
+					'console.log("closed");',
+					"",
+				].join("\n"),
+			);
+			// PowerShell that is still loading its modules: it says it is ready only once the gate opens.
+			const loading = {
+				"powershell.exe": [
+					`while [ ! -e "${gate}" ]; do sleep 0.1; done`,
+					"echo ATOMIC_CHECK_READY",
+					"IFS= read -r line",
+					"exit 0",
+				].join("\n"),
+			};
+
+			let exited: number | null | undefined;
+			try {
+				await withFakeTools(image.root, loading, async () => {
+					const parent = spawn("bun", [script], { stdio: ["ignore", "pipe", "inherit"] });
+					exited = await Promise.race([
+						new Promise<number | null>((resolve) => parent.once("exit", (code) => resolve(code))),
+						new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 10_000)),
+					]);
+					if (exited === undefined) parent.kill("SIGKILL");
+				});
+			} finally {
+				writeFileSync(gate, "");
+			}
+
+			assert.equal(exited, 0, "the process that ended its unused session exits without waiting for PowerShell");
+		},
+		30_000,
+	);
 
 	test.skipIf(has("bun") === "")(
 		"on Windows detaches the image by itself when the process that started the check dies while it is attached",
@@ -445,12 +635,7 @@ describe.skipIf(process.platform === "win32")("a read-only check of a detached i
 
 		await withFakeTools(
 			image.root,
-			windowsTools(
-				image.root,
-				"echo ATOMIC_CHECK_NOT_ATTACHED; exit 1",
-				"",
-				`while read -r folder answer; do case "$*" in *"$folder"*) echo "$answer"; exit 0 ;; esac; done < "${join(image.root, "answers")}"; exit 1`,
-			),
+			windowsTools(image.root, "echo ATOMIC_CHECK_NOT_ATTACHED; exit 1", "", reclaimFromAnswers(image.root)),
 			async () => {
 				assert.equal(await image.check(), undefined);
 			},
@@ -459,5 +644,47 @@ describe.skipIf(process.platform === "win32")("a read-only check of a detached i
 		assert.ok(existsSync(other), "another image's check folder stays");
 		assert.ok(existsSync(unsure), "a check folder whose volume isn't known stays");
 		assert.equal(existsSync(own), false, "this image's check folder, confirmed bare, is removed");
+	});
+
+	test("on Windows a killed process's check the reclaim can't detach stays, and the next check stops with how to detach it", async () => {
+		const image = await detachedImage("vhdx-ntfs");
+		// The reclaim's detach ran, but Windows still has the image attached: the folder stays, never skipped silently.
+		const stuck = await image.checkFolder(deadPid(), "stuck1");
+		mkdirSync(join(stuck, "mnt"));
+		writeFileSync(join(image.root, "answers"), `${stuck}\\ BARE\n${join(stuck, "mnt")}\\ LEFT\n`);
+
+		await withFakeTools(
+			image.root,
+			windowsTools(image.root, "echo ATOMIC_CHECK_ATTACHED_ELSEWHERE; exit 1", "", reclaimFromAnswers(image.root)),
+			async () => {
+				await assert.rejects(image.check(), (error: unknown) => {
+					assert.ok(error instanceof ImageAttachedElsewhere);
+					assert.equal(error.code, "busy");
+					assert.match(error.message, /Dismount-DiskImage/u);
+					return true;
+				});
+			},
+		);
+
+		assert.ok(existsSync(join(stuck, "mnt")), "the folder the image may still be attached at stays");
+	});
+
+	test("on Windows asks about a killed process's check folder itself first, so an earlier version's check is reclaimed", async () => {
+		const image = await detachedImage("vhdx-ntfs");
+		// An earlier version attached the image at the folder itself; its volume has a top-level `mnt` of its own, which
+		// goes away with the volume once the reclaim detaches the image from the folder.
+		const earlier = await image.checkFolder(deadPid(), "early1");
+		mkdirSync(join(earlier, "mnt"));
+		writeFileSync(join(image.root, "answers"), `${earlier}\\ BARE ${join(earlier, "mnt")}\n`);
+
+		await withFakeTools(
+			image.root,
+			windowsTools(image.root, "echo ATOMIC_CHECK_NOT_ATTACHED; exit 1", "", reclaimFromAnswers(image.root)),
+			async () => {
+				assert.equal(await image.check(), undefined);
+			},
+		);
+
+		assert.equal(existsSync(earlier), false, "the earlier version's check is detached and removed");
 	});
 });

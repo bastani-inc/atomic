@@ -70,7 +70,7 @@ import {
 } from "./capture.js";
 import { bindStackParentBeforeMount } from "./checkpoint-clone.js";
 import { sha256FileStreaming } from "./compression.js";
-import { checkLeftAttached, detachedImageShowsListing } from "./detached-image.js";
+import { checkLeftAttached, checkStillAttached, detachedImageShowsListing } from "./detached-image.js";
 import {
 	assertExpectedGeneration,
 	assertExpectedSnapshotBase,
@@ -78,6 +78,7 @@ import {
 	assertHeadIsExpected,
 	assertMountHelperRecord,
 } from "./host-guards.js";
+import { readListingBeforeMount, recordsListing } from "./image-listing.js";
 import {
 	assertImageHostRoom,
 	assertMountHelperTarget,
@@ -92,6 +93,8 @@ import {
 	deferWindowsMountCwdRestore,
 	detachStaleLogReplayCopy,
 	getWindowsMountReceipt,
+	ImageAttachedElsewhere,
+	imageAttachedAnywhere,
 	imageExtensionForFormat,
 	isBuiltInWindowsController,
 	isMountHelperRefusal,
@@ -107,17 +110,20 @@ import {
 	resolveMountController,
 	sameBackingFile,
 	type WindowsMountAttemptDelta,
+	WindowsReadOnlyCheckSession,
 } from "./image-platform.js";
 import {
 	canonicalWorktreePath,
 	clearPendingSaveMarker,
 	clearRestoreMarker,
 	diskStateDir,
+	listingMarkerFields,
 	mountHelperSocketAsReached,
 	readChainMarker,
 	readDiskAttachment,
 	readPendingSaveMarker,
 	readRestoreMarker,
+	recordedListingOf,
 	registerMountBinding,
 	removeDiskAttachment,
 	resolveWorktreeStateDir,
@@ -177,7 +183,12 @@ import {
 	verifyAndCleanWindowsAttachedAccessPaths,
 	type WindowsMountRollbackOutcome,
 } from "./windows-leftover-reclaim.js";
-import { readClock, readListingToRecord, worktreeMatchesRecordedListing } from "./worktree-changes.js";
+import {
+	type RecordedListing,
+	readClock,
+	readListingToRecord,
+	worktreeMatchesRecordedListing,
+} from "./worktree-changes.js";
 
 /**
  * Whether the image file at a worktree's path is still the one `recorded` describes, with nothing written to it
@@ -1439,6 +1450,52 @@ async function attachedDiskTarget(
 	return { into: join(config.mountHelperSlotDir!, `${imageId}.root`), config };
 }
 
+/**
+ * Deletes the worktree image at `imagePath` once it is proven to be the file `proof` describes (same file, same size
+ * and modification time). It is first moved to a private holding name next to it that no sweep of leftovers ever
+ * deletes (`.atomic-restore-hold-`), so an image moved there that isn't proven yet, as after a kill right after the
+ * move, is kept. `true` once the proven image is gone from `imagePath`; `false`, with the image back at `imagePath`,
+ * when it can't be moved or isn't that file. Throws `chain-conflict` naming both when it isn't that file and can't be
+ * put back, because another file took `imagePath` meanwhile or the move back failed: it stays at the holding name, and
+ * nothing goes on to replace or delete either.
+ */
+async function deleteProvenImage(imagePath: string, proof: BackingFileStatStamp): Promise<boolean> {
+	const holdPath = join(dirname(imagePath), `.atomic-restore-hold-${randomUUID()}${extname(imagePath)}`);
+	try {
+		await rename(imagePath, holdPath);
+	} catch {
+		return false;
+	}
+	const held = await readBackingFileStamp(holdPath).catch(() => undefined);
+	if (held !== undefined && sameBackingFile(proof, held) && held.mtimeNs === proof.mtimeNs) {
+		// A proven image that can't be deleted stays at the holding name, out of the way.
+		await unlink(holdPath).catch(() => {});
+		return true;
+	}
+	let notBack: string;
+	let cause: unknown;
+	try {
+		if (await moveNoReplace(holdPath, imagePath)) return false;
+		notBack = `another file is at "${imagePath}" now. Both are kept: the image moved aside is at "${holdPath}"`;
+	} catch (error) {
+		cause = error;
+		// The file system's own reason: the move's advice to force a replace doesn't apply, as this stops forced restores
+		// too.
+		const reason = error instanceof Error && error.cause instanceof Error ? error.cause : error;
+		notBack =
+			`Atomic couldn't move it back safely (${reason instanceof Error ? reason.message : String(reason)}). It is kept ` +
+			`at "${holdPath}"`;
+	}
+	throw new SnapshotError({
+		code: "chain-conflict",
+		message:
+			`The worktree image Atomic moved aside from "${imagePath}" to delete it isn't the image a restore placed there, ` +
+			`and ${notBack}. Keep the image that holds your work at "${imagePath}", then restore again.`,
+		retryable: false,
+		...(cause !== undefined ? { cause } : {}),
+	});
+}
+
 async function restoreSnapshotAttempt(
 	options: InternalRestoreSnapshotOptions,
 	allowStaleHeadRetry: boolean,
@@ -1556,8 +1613,10 @@ async function restoreSnapshotAttempt(
 	let worktreeLock: RestoreSlotLock | undefined;
 	let slotLock: RestoreSlotLock | undefined;
 	let heartbeat: ReturnType<typeof setInterval> | undefined;
-	let mountedAt: Awaited<ReturnType<typeof readClock>> | undefined;
-	let mountedListing: string | undefined;
+	// On Windows, the session of the read-only check before the mount, started before the download (see below).
+	let windowsCheck: WindowsReadOnlyCheckSession | undefined;
+	// The listing of the restored generation as it was mounted.
+	let mountedListing: RecordedListing | undefined;
 	const filesCheck = {
 		...(typeof controller.isMounted === "function" ? { isMounted: controller.isMounted.bind(controller) } : {}),
 		signal: options.signal,
@@ -2023,17 +2082,51 @@ async function restoreSnapshotAttempt(
 				let ownReplacement =
 					installedStamp !== undefined &&
 					backingFileUnchanged(installedStamp, await readBackingFileStamp(targetImagePath));
-				if (ownReplacement && installedStamp !== undefined) {
+				// On macOS and Windows, the read-only check of the image the interrupted restore placed may still hold it
+				// privately (on Linux the gate above refuses then). Nothing that would delete or replace that image runs until
+				// Windows or macOS confirms it is attached nowhere, whatever its stamp says: both images and the restore record
+				// stay.
+				const fencedByAttach =
+					options.mountController === undefined &&
+					options.snapshots?.mountController === undefined &&
+					!config.mountHelper &&
+					recordsListing(localFormat) &&
+					(ownReplacement || options.force === true);
+				if ((ownReplacement && installedStamp !== undefined) || fencedByAttach) {
 					// Unmounting can flush writes into the image, so it counts as untouched only if it still is after. A
 					// virtual machine's disk never gets here: the branch above refuses any interrupted restore that placed an
 					// image when this restore or the interrupted one attaches a disk, so this never detaches one by name.
 					await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat });
-					ownReplacement = backingFileUnchanged(installedStamp, await readBackingFileStamp(targetImagePath));
+					if (ownReplacement && installedStamp !== undefined) {
+						ownReplacement = backingFileUnchanged(installedStamp, await readBackingFileStamp(targetImagePath));
+					}
 				}
-				if (ownReplacement) {
-					await unlink(targetImagePath);
-					targetImageExists = false;
-				} else if (backupPath) {
+				if (fencedByAttach && (await imageAttachedAnywhere(targetImagePath, localFormat)) !== false) {
+					const attached = new ImageAttachedElsewhere(targetImagePath, localFormat);
+					throw new SnapshotError({
+						code: attached.code,
+						message:
+							`${attached.message} An earlier restore into it was interrupted, and nothing was undone: the image it ` +
+							`placed stays at "${targetImagePath}"${backupPath ? `, your previous image stays at "${backupPath}"` : ""}.`,
+						retryable: false,
+						cause: attached,
+					});
+				}
+				if (ownReplacement && installedStamp !== undefined) {
+					// Deleted only once it is proven to be the untouched image: a write, or another file put there, while the
+					// system was asked whether it is attached keeps it.
+					const before = await readBackingFileStamp(targetImagePath).catch(() => undefined);
+					if (
+						before !== undefined &&
+						backingFileUnchanged(installedStamp, before) &&
+						(await deleteProvenImage(targetImagePath, before))
+					) {
+						targetImageExists = false;
+					} else {
+						ownReplacement = false;
+					}
+				}
+				if (!ownReplacement && backupPath) {
 					if (options.force !== true) {
 						const kept = interruptedRestoreKept(
 							targetImagePath,
@@ -2168,7 +2261,7 @@ async function restoreSnapshotAttempt(
 			} else if (typeof controller.isMounted === "function") {
 				confirmedMounted = await controller.isMounted(mountPoint, targetImagePath);
 			}
-			const recordedListing = localMarker?.worktreeListingDigest;
+			const recordedListing = recordedListingOf(localMarker);
 			const controllerTells =
 				typeof controller.mountedImagePath === "function" || typeof controller.isMounted === "function";
 			if (!confirmedMounted) {
@@ -2281,7 +2374,7 @@ async function restoreSnapshotAttempt(
 				if (
 					hasUnsavedLocalEdits &&
 					identityMatchesForListing &&
-					(await worktreeMatchesRecordedListing(mountPoint, localMarker.worktreeListingDigest, filesCheck))
+					(await worktreeMatchesRecordedListing(mountPoint, recordedListingOf(localMarker), filesCheck))
 				) {
 					hasUnsavedLocalEdits = false;
 				}
@@ -2297,7 +2390,7 @@ async function restoreSnapshotAttempt(
 					(await detachedImageShowsListing(
 						targetImagePath,
 						localFormat,
-						localMarker.worktreeListingDigest,
+						recordedListingOf(localMarker),
 						localMarker.imageStamp,
 						options.signal,
 					)) !== undefined
@@ -2481,6 +2574,16 @@ async function restoreSnapshotAttempt(
 				filesTotal: 1,
 			});
 		};
+		// On Windows the image is read read-only before the mount (see below) through a PowerShell session, which takes a
+		// second or two to load: started now, it loads while the restore downloads and applies the generation.
+		if (
+			localFormat === "vhdx-ntfs" &&
+			options.mountController === undefined &&
+			options.snapshots?.mountController === undefined &&
+			!config.mountHelper
+		) {
+			windowsCheck = await WindowsReadOnlyCheckSession.start(targetImagePath);
+		}
 		emitProgress({ phase: "base-download", bytesDone: 0, bytesTotal: manifestToApply.base.compactBytes });
 		if (options.onProgress) {
 			heartbeat = setInterval(() => emitProgress(), PROGRESS_HEARTBEAT_MS);
@@ -2735,7 +2838,7 @@ async function restoreSnapshotAttempt(
 							? await detachedImageShowsListing(
 									targetImagePath,
 									localFormat,
-									localMarker.worktreeListingDigest,
+									recordedListingOf(localMarker),
 									localMarker.imageStamp,
 									options.signal,
 								).catch((error: unknown) => {
@@ -2922,6 +3025,8 @@ async function restoreSnapshotAttempt(
 			let keptRestoredPath: string | undefined;
 			// The previous image is back, but couldn't be mounted again where it was: restore.json stays.
 			let previousLeftUnmounted = false;
+			// Set when the read-only check of the placed image, before its mount, may still hold it: then nothing is undone.
+			let heldByCheck: SnapshotError | undefined;
 			const rollbackLocalSwap = async (clearFreshRefusal = false): Promise<boolean> => {
 				const installedStamp = installedMarker.installedStamp!;
 				if (isWindowsBuiltIn) {
@@ -3046,24 +3151,8 @@ async function restoreSnapshotAttempt(
 							checkedFile = shown;
 						}
 					}
-					if (keptRestoredPath === undefined) {
-						// Move it aside under a private name and delete it only once that name holds the checked file.
-						const discardPath = join(
-							dirname(targetImagePath),
-							`.atomic-restore-discard-${await tempOwnerName()}-${randomUUID()}${imageExtensionForFormat(localFormat)}`,
-						);
-						try {
-							await rename(targetImagePath, discardPath);
-						} catch {
-							return false;
-						}
-						const discarded = await readBackingFileStamp(discardPath).catch(() => undefined);
-						if (discarded === undefined || !sameBackingFile(checkedFile, discarded)) {
-							await moveNoReplace(discardPath, targetImagePath).catch(() => false);
-							return false;
-						}
-						await unlink(discardPath).catch(() => {});
-					}
+					if (keptRestoredPath === undefined && !(await deleteProvenImage(targetImagePath, checkedFile)))
+						return false;
 				}
 				if (!backupImagePath) {
 					if (clearFreshRefusal) {
@@ -3117,7 +3206,33 @@ async function restoreSnapshotAttempt(
 					mountPointExistedBefore = (await lstat(mountPoint).catch(() => undefined)) !== undefined;
 					await prepareMountFolder(controller, mountPoint);
 				}
-				mountedAt = await readClock();
+				// On macOS and Windows the restored generation's listing comes from the image as it is before the mount,
+				// which nothing writes: a write that lands after the mount (while a rollback publishes, say) is never taken
+				// for the generation. Only Atomic's own mount there: a host's controller or mount helper owns its image.
+				if (usesBuiltInMount) {
+					try {
+						const session = windowsCheck;
+						windowsCheck = undefined;
+						mountedListing = await readListingBeforeMount(targetImagePath, localFormat, options.signal, session);
+					} catch (error) {
+						const attached = checkStillAttached(error);
+						if (attached === undefined) throw error;
+						// Undoing the swap would rename or delete an image the check may still hold, and mount the previous one
+						// over the worktree while it can't be told apart: both images and the restore record stay as they are,
+						// and the next restore finishes or undoes this one once the image is detached.
+						heldByCheck = new SnapshotError({
+							code: attached.code,
+							message:
+								`${attached.message} Nothing was undone: the restored image stays at "${targetImagePath}"` +
+								(backupImagePath ? `, your previous image stays at "${backupImagePath}"` : "") +
+								", and the worktree stays unmounted. Once the image is detached, run the restore again: it finishes or undoes this one.",
+							retryable: false,
+							cause: attached,
+						});
+						throw heldByCheck;
+					}
+				}
+				const mountedAt = usesBuiltInMount && recordsListing(localFormat) ? undefined : await readClock();
 				await mountAndVerifyWindows(
 					{
 						imagePath: targetImagePath,
@@ -3133,12 +3248,15 @@ async function restoreSnapshotAttempt(
 					},
 				);
 				mountedHere = true;
-				// The restored generation's files, read before anything below waits on storage: a write that lands
-				// while a rollback publishes is not part of the generation, so it must not become the baseline.
+				// Otherwise (Linux, or a host's controller) the restored generation's files, read before anything below
+				// waits on storage: a write that lands while a rollback publishes is not part of the generation, so it
+				// must not become the baseline.
 				// A helper's slot is the helper's: the host never walks it, so it keeps no listing of it.
-				mountedListing = usesMountHelper
-					? undefined
-					: await readListingToRecord(mountPoint, mountedAt, { signal: options.signal }).catch(() => undefined);
+				if (mountedAt !== undefined && !usesMountHelper) {
+					mountedListing = await readListingToRecord(mountPoint, mountedAt, { signal: options.signal }).catch(
+						() => undefined,
+					);
+				}
 
 				// Step 5: ONLY AFTER `mount` succeeds, if restoring an explicit older generation (`head > G`),
 				// publish `G`'s content as new head `head + 1` via `publishSnapshot` + CAS.
@@ -3276,8 +3394,18 @@ async function restoreSnapshotAttempt(
 							: {}),
 					});
 				}
+				if (heldByCheck !== undefined) throw heldByCheck;
 				const clearFreshRefusal = toSnapshotError(mountOrCasErr).code === "mount-mismatch";
-				const rolledBack = await rollbackLocalSwap(clearFreshRefusal);
+				const rolledBack = await rollbackLocalSwap(clearFreshRefusal).catch((kept: unknown) => {
+					const failure = toSnapshotError(mountOrCasErr);
+					const keptError = toSnapshotError(kept);
+					throw new SnapshotError({
+						code: keptError.code,
+						message: `${failure.message} ${keptError.message}`,
+						retryable: false,
+						cause: mountOrCasErr,
+					});
+				});
 				const stillAttached = rollbackLeftAttached !== undefined ? ` ${rollbackLeftAttached}` : "";
 				if (keptRestoredPath !== undefined) {
 					const failure = toSnapshotError(mountOrCasErr);
@@ -3356,9 +3484,8 @@ async function restoreSnapshotAttempt(
 			}
 
 			// The clean stamp is the one taken before the mount, while nothing could write the image; the mount's
-			// bookkeeping moves it, and the listing read right after the mount tells that from a write.
+			// bookkeeping moves it, and the listing of the image as it was mounted tells that from a write.
 			const restoredStamp = installedMarker.installedStamp;
-			const worktreeListingDigest = mountedListing;
 			await writeChainMarker(stateDir, {
 				version: 2,
 				worktreeId,
@@ -3376,7 +3503,7 @@ async function restoreSnapshotAttempt(
 				engine: manifestToApply.engine,
 				lastRawBdiffSha256: manifestToApply.diff.rawBdiffSha256,
 				...(restoredStamp ? { imageStamp: restoredStamp } : {}),
-				...(worktreeListingDigest ? { worktreeListingDigest } : {}),
+				...listingMarkerFields(mountedListing),
 				imageGeneration: finalGeneration,
 				savedWhileMounted: true,
 				updatedAt: isOlderThanHead ? restoreTimeIso : manifestToApply.createdAt,
@@ -3453,6 +3580,8 @@ async function restoreSnapshotAttempt(
 		};
 	} finally {
 		if (heartbeat) clearInterval(heartbeat);
+		// A session the restore started and never used ends with nothing attached.
+		windowsCheck?.close();
 		if (stagedImagePath) await unlink(stagedImagePath).catch(() => {});
 		await slotLock?.release();
 		await worktreeLock?.release();
