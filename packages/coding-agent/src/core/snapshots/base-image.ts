@@ -50,7 +50,7 @@ import { checkoutBaseRepository, displayedRepoUrl } from "./repo-checkout.js";
 import {
 	type BlockdiffImageBaseRef,
 	baseMetadataObjectKey,
-	type PrepareSnapshotBaseResult,
+	type PreparedSnapshotBase,
 	type SnapshotBaseProgress,
 	type SnapshotBlobEncoding,
 	type SnapshotCompressionMode,
@@ -1100,7 +1100,7 @@ export async function buildAndUploadSnapshotBase(
 		readonly onProgress?: (progress: SnapshotBaseProgress) => void;
 		readonly signal?: AbortSignal;
 	},
-): Promise<PrepareSnapshotBaseResult> {
+): Promise<PreparedSnapshotBase> {
 	const format = platformImageFormat();
 	const progress = (step: SnapshotBaseProgress) => options.onProgress?.(step);
 	const effectiveMaxImageBytes = Math.min(options.maxImageBytes ?? MAX_BASE_IMAGE_BYTES, MAX_BASE_IMAGE_BYTES);

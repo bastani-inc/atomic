@@ -38,7 +38,7 @@ import {
 	ensureLocalBaseImage,
 	isSnapshotError,
 	loadBaseRefFromStore,
-	prepareSnapshotBase,
+	prepareSnapshotBaseInternal as prepareSnapshotBase,
 	reverifyCachedBaseIfDue,
 	type SnapshotBaseProgress,
 	type SnapshotRestoreProgress,

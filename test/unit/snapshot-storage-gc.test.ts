@@ -41,7 +41,7 @@ import {
 	type BlockdiffImageBaseRef,
 	initSnapshotWorktree,
 	platformImageFormat,
-	prepareSnapshotBase,
+	prepareSnapshotBaseInternal as prepareSnapshotBase,
 	restoreSnapshot,
 	SnapshotError,
 	type SnapshotMountController,

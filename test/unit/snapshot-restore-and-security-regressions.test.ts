@@ -28,7 +28,7 @@ import {
 	forkSnapshot,
 	initSnapshotWorktree,
 	listSnapshotGenerations,
-	prepareSnapshotBase,
+	prepareSnapshotBaseInternal as prepareSnapshotBase,
 	restoreSnapshot,
 	rollbackSnapshot,
 	SnapshotError,

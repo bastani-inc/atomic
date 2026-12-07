@@ -128,9 +128,11 @@ import {
 	type InitSnapshotWorktreeOptions,
 	isSnapshotError,
 	type ListSnapshotGenerationsOptions,
+	type PreparedSnapshotBase,
 	type PrepareSnapshotBaseOptions,
 	type PrepareSnapshotBaseResult,
 	type SaveSnapshotOptions,
+	type SnapshotBaseSummary,
 	type SnapshotCheckpointContext,
 	SnapshotError,
 	type SnapshotGenerationRecord,
@@ -144,6 +146,7 @@ import {
 	type SnapshotSdkOptions,
 	type SnapshotStatusOptions,
 	type SnapshotStatusReport,
+	snapshotBaseSummary,
 	toSnapshotError,
 } from "./types.js";
 import {
@@ -1395,12 +1398,13 @@ async function storageChangedHeadMissing(where: {
 }
 
 export async function prepareSnapshotBase(options: PrepareSnapshotBaseOptions): Promise<PrepareSnapshotBaseResult> {
-	return prepareSnapshotBaseInternal(options);
+	const prepared = await prepareSnapshotBaseInternal(options);
+	return { ...prepared, base: snapshotBaseSummary(prepared.base) };
 }
 
 export async function prepareSnapshotBaseInternal(
 	options: PrepareSnapshotBaseOptions & SnapshotCliLayerOptions,
-): Promise<PrepareSnapshotBaseResult> {
+): Promise<PreparedSnapshotBase> {
 	if (
 		options.rebuild === true &&
 		(!options.repoUrl ||
@@ -1528,13 +1532,14 @@ export async function ensureSnapshotBaseInternal(
  */
 export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions): Promise<{
 	readonly chain: string;
-	readonly base: BlockdiffImageBaseRef;
+	readonly base: SnapshotBaseSummary;
 	readonly imagePath: string;
 	readonly mountPoint: string;
 	readonly usedReflink: boolean;
 	readonly baseCacheHit: boolean;
 }> {
-	return initSnapshotWorktreeInternal(options);
+	const initialized = await initSnapshotWorktreeInternal(options);
+	return { ...initialized, base: snapshotBaseSummary(initialized.base) };
 }
 
 export async function initSnapshotWorktreeInternal(

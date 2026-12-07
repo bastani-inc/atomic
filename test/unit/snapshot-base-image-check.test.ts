@@ -24,7 +24,7 @@ import {
 	ensureSnapshotBase,
 	initSnapshotWorktree,
 	isSnapshotError,
-	prepareSnapshotBase,
+	prepareSnapshotBaseInternal as prepareSnapshotBase,
 	restoreSnapshot,
 	saveSnapshot,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";

@@ -1549,7 +1549,7 @@ On Windows, the native module reads directory ownership and access lists directl
     saveSnapshot, restoreSnapshot, rollbackSnapshot, forkSnapshot
     listSnapshotGenerations, snapshotHead, snapshotStatus
     SnapshotError, isSnapshotError
-    type PrepareSnapshotBaseResult, type SnapshotBasePhase, type SnapshotBaseProgress
+    type PrepareSnapshotBaseResult, type SnapshotBaseSummary, type SnapshotBasePhase, type SnapshotBaseProgress
 
     // Intercom policies and errors
     IntercomPolicyError, MAX_INTERCOM_REACHABLE_GROUPS
