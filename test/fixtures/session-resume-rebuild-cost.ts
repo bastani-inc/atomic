@@ -54,6 +54,11 @@ function readLinuxVmHwmKiB(): number | undefined {
 	return match === null ? undefined : Number(match[1]);
 }
 
+type PeakMeasurement = {
+	readonly source: "vmhwm" | "maxrss";
+	readonly finish: () => number;
+};
+
 /**
  * Measures this process's own peak resident memory growth for the operation.
  *
@@ -62,11 +67,6 @@ function readLinuxVmHwmKiB(): number | undefined {
  * Resetting `/proc/self/clear_refs` (mode 5) and reading `/proc/self/status` `VmHWM` isolates this process's own
  * address space from both. Falls back to `resourceUsage().maxRSS` off Linux or when `/proc/self` is unavailable.
  */
-type PeakMeasurement = {
-	readonly source: "vmhwm" | "maxrss";
-	readonly finish: () => number;
-};
-
 function startPeakBytesMeasurement(): PeakMeasurement {
 	if (process.platform === "linux") {
 		let beforeKiB: number | undefined;
