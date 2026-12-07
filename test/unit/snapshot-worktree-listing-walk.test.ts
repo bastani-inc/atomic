@@ -1,8 +1,8 @@
 /**
  * The worktree listing as the in-process walk reads it, which Windows uses and which the native walk on Linux and
  * macOS must match: the newest change time is the newest of any entry, however deep; a folder that can't be read
- * fails the walk even when it is the last one read; and the wait before a save fixes its content is skipped once
- * the margin has already passed.
+ * fails the walk even when it is the last one read; the wait before a save fixes its content is skipped once the
+ * margin has already passed; and a worktree with no recorded listing never matches one.
  */
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -14,6 +14,7 @@ import {
 	readWorktreeListing,
 	readWorktreeListingInProcess,
 	waitOutChangeTimeMargin,
+	worktreeMatchesRecordedListing,
 } from "../../packages/coding-agent/src/core/snapshots/worktree-changes.js";
 
 const roots: string[] = [];
@@ -80,5 +81,13 @@ describe("the wait before a save fixes its content", () => {
 			new Promise<string>((resolve) => setImmediate(() => resolve("a timer ran first"))),
 		]);
 		assert.equal(first, "returned");
+	});
+});
+
+describe("whether a worktree still has its recorded listing", () => {
+	test("is no for a worktree with no recorded listing, even where the worktree can't be read", async () => {
+		const missing = join(worktree(), "not-mounted");
+		assert.equal(await worktreeMatchesRecordedListing(missing, undefined), false);
+		assert.equal(await worktreeMatchesRecordedListing(missing, "not a digest"), false);
 	});
 });

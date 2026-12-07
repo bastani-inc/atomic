@@ -5,7 +5,8 @@
  * These cases pin what follows from that: a session with more old entries than one transaction replaces is cleared in
  * the same pass; a first look another process recorded isn't this process's look; the look interval counts from this
  * process's first look; a walk resumes only from a place it recorded itself; the first looks go once a walk leaves no
- * old entry; and a pass that didn't reach the end of its walk never says it is done.
+ * old entry; a pass that didn't reach the end of its walk never says it is done; and the mark a first look records
+ * is the number every Atomic build computes for the session, which every reader gets back exactly.
  */
 import assert from "node:assert/strict";
 import { join } from "node:path";
@@ -250,5 +251,26 @@ describe("a background pass that stops before its walk reaches the end", () => {
 		};
 		const result = await sweepLegacySnapshotsBackgroundInSql(adapter, { maxScanPages: 1, pauseFactor: 0 });
 		assert.equal(result.done, false);
+	});
+});
+
+describe("the mark a first look records for a session", () => {
+	test("is the number every Atomic build computes for that session as it is, and fits a JavaScript number exactly", async () => {
+		const { store } = await openStore();
+		await store.session("u", T);
+		await store.entry("u", 1, message("u-m1", null, T));
+		await store.entry("u", 2, legacySnapshot("u-w2", "u-m1", T));
+
+		await pass(createLegacySqlSweepAdapter(store.db, {}), { nowMs: Date.now() });
+		const [look] = await store.rows<SqliteRow & { backfilled_through: number | string }>(
+			"sources",
+			"source = ?",
+			"atomic-legacy-sweep:quiet:u",
+		);
+		const mark = Number(look?.backfilled_through);
+		assert.ok(Number.isSafeInteger(mark) && mark >= 0 && mark < 2 ** 52, `mark ${mark}`);
+		// Every process sharing the database, whatever its Atomic build, compares the marks others recorded with its own:
+		// a build that computed them differently would restart the quiet window of every session another build looked at.
+		assert.equal(mark, 2_193_458_607_137_106);
 	});
 });
