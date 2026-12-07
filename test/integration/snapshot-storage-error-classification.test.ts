@@ -2161,4 +2161,43 @@ describe("a refusal for this machine's clock while a host credential expires", (
 			assert.equal(credential.mock.calls.length, 1);
 		},
 	);
+	it("still rereads a host SAS on an Azure 401 whose detail mentions the request date, which is not a clock refusal", async () => {
+		let requests = 0;
+		const srv = await startHttpServer(async (req, res) => {
+			await drain(req);
+			requests += 1;
+			if (requests === 1) {
+				res.writeHead(401, { "x-ms-error-code": "AuthenticationFailed", "content-type": "application/xml" });
+				res.end(
+					"<Error><Code>AuthenticationFailed</Code><Message>Server failed to authenticate the request.</Message><AuthenticationErrorDetail>Request date header too old</AuthenticationErrorDetail></Error>",
+				);
+				return;
+			}
+			res.writeHead(200);
+			res.end("ok");
+		});
+		const credential = vi.fn(
+			async (): Promise<SnapshotCredential> => ({
+				type: "azure-sas",
+				sas: "sv=2025-01-05&se=2099-01-01T00%3A00%3A00Z&sp=rcw&sig=OK",
+				expiresAt: "2099-01-01T00:00:00Z",
+			}),
+		);
+		try {
+			const store = await openSnapshotObjectStore({
+				url: "az://devstoreaccount1/snapshots/prefix",
+				azure: { endpoint: srv.url },
+				credential,
+			});
+			try {
+				assert.equal(new TextDecoder().decode(await store.get("manifests/a.json")), "ok");
+			} finally {
+				await store.close();
+			}
+		} finally {
+			await srv.close();
+		}
+		assert.equal(requests, 2);
+		assert.equal(credential.mock.calls.length, 2);
+	});
 });
