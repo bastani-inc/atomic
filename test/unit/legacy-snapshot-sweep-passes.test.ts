@@ -1,12 +1,24 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
+import { JsonlSessionStore, SessionManager } from "@bastani/atomic";
 import { afterEach, beforeEach, describe, test } from "vitest";
-import { LEGACY_SNAPSHOT_TOMBSTONE_TYPE } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import {
+	LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
+	sweepLegacySnapshotsBackgroundInSql,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
 import {
 	cancelPendingLegacySweep,
 	runLegacySweepAfterFirstPrompt,
 	setLegacyBackgroundSweepTimingForTesting,
 } from "../../packages/coding-agent/src/core/snapshots/legacy-sweep-scheduler.js";
-import { sleep } from "../helpers/runtime.js";
+import {
+	currentLegacyBackgroundSweepSignal,
+	existingStoreSweepState,
+	runWithLegacyBackgroundSweepSignal,
+} from "../../packages/coding-agent/src/core/snapshots/legacy-sweep-stores.js";
+import { LegacySessionStore } from "../../packages/coding-agent/src/core/storage/session/legacy-session-store.js";
+import { areaRecords, withDebugLog } from "../helpers/debug-mode.js";
+import { makeTempDirectory, removeTempDirectory, sleep } from "../helpers/runtime.js";
 import {
 	cleanups,
 	DELAY_MS,
@@ -151,7 +163,7 @@ describe("when pre-0.11 snapshot entries are cleared", () => {
 		hold.open();
 		await waitFor(() => observed.backgroundPasses.finished === 1, "the first pass to end");
 		runLegacySweepAfterFirstPrompt(surface(c));
-		await waitFor(() => observed.backgroundPasses.started === 2, "the next pass");
+		await waitFor(() => observed.backgroundPasses.finished === 2, "the next pass to end");
 	});
 
 	test("repeats the background pass while it reports more to do, and stops once it reports done", async () => {
@@ -243,5 +255,168 @@ describe("when pre-0.11 snapshot entries are cleared", () => {
 		hold.open();
 		await disposing;
 		assert.equal(observed.backgroundPasses.finished, 1);
+	});
+
+	test("closing a SQL store aborts and waits for a running background pass before resolving, suppressing close-time error logs and reschedules", async () => {
+		await withDebugLog("ATOMIC_DEBUG", async (log) => {
+			const observed = await observedStore();
+			await seedSession(observed, "a", new Date().toISOString(), { legacy: false });
+			const a = await openSession(observed, "a");
+			const hold = gate();
+			observed.holdBackgroundPasses = hold;
+			observed.backgroundResults.push({ tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0, done: false });
+
+			runLegacySweepAfterFirstPrompt(surface(a));
+			await waitFor(() => observed.backgroundPasses.started === 1, "the background pass");
+
+			const closing = observed.store.close();
+			observed.storeClosed = true;
+			const closed = settledFlag(closing);
+			await sleep(50);
+			assert.equal(closed.settled, false, "store.close() must wait for the running background pass");
+
+			observed.backgroundFailure = new Error("Storage closed: node-sqlite");
+			hold.open();
+			await closing;
+			assert.equal(observed.backgroundPasses.finished, 1);
+			await sleep(SETTLE_MS);
+
+			assert.equal(observed.backgroundPasses.started, 1, "no pass may reschedule after close");
+			assert.equal(existingStoreSweepState(observed.store)?.timer, undefined);
+			const records = (await areaRecords(log, "storage")).filter((r) => r.event.startsWith("legacy-snapshot-"));
+			assert.deepEqual(records, [], "close-induced failure must not log legacy-snapshot-background-sweep-failed");
+		});
+	});
+
+	test("closing a store before any background pass is scheduled prevents an in-flight session sweep from arming one later", async () => {
+		const observed = await observedStore();
+		await seedSession(observed, "a", new Date().toISOString(), { legacy: false });
+		const a = await openSession(observed, "a");
+		const hold = gate();
+		observed.holdSessionSweeps = hold;
+
+		runLegacySweepAfterFirstPrompt(surface(a));
+		await waitFor(() => observed.sessionSweeps.length === 1, "the session sweep");
+		// Close BEFORE the session sweep ends, so scheduleStoreBackgroundSweep has never been called yet.
+		await observed.store.close();
+		observed.storeClosed = true;
+		hold.open();
+		await sweptOnce(observed, "a");
+		await sleep(SETTLE_MS);
+
+		assert.equal(observed.backgroundPasses.started, 0);
+		assert.equal(existingStoreSweepState(observed.store)?.timer, undefined);
+	});
+
+	test("an aborted signal wakes a SQL background pass from pause() promptly and skips post-scan database reads", async () => {
+		const controller = new AbortController();
+		let readStateCalls = 0;
+		const adapter = {
+			dialect: "sqlite" as const,
+			transaction: async <T>(fn: (tx: never) => Promise<T>) => fn({} as never),
+			scanCyclePage: async () => {
+				await sleep(25);
+				return {
+					scannedRows: 1,
+					tombstonedEntries: 0,
+					skippedEntries: 0,
+					touchedSessionIds: [],
+					tombstonedSessionIds: [],
+					cycleEnded: true,
+					clean: true,
+				};
+			},
+			readState: async () => {
+				readStateCalls += 1;
+				return { leftovers: false, persisted: true };
+			},
+			deleteUnreferencedBlobs: async () => 0,
+			clearLeftoversWhenNoOldEntries: async () => false,
+		};
+		const startedAt = performance.now();
+		setTimeout(() => controller.abort(), 60);
+		await runWithLegacyBackgroundSweepSignal(controller.signal, () =>
+			sweepLegacySnapshotsBackgroundInSql(adapter, {
+				pauseFactor: 400, // 25 ms * 400 = 10 s pause unless aborted
+			}),
+		);
+		const elapsedMs = performance.now() - startedAt;
+		assert.ok(elapsedMs < 1_000, `expected abort to wake pause() promptly, took ${Math.round(elapsedMs)} ms`);
+		assert.equal(readStateCalls, 0, "aborted pass must not read database state after waking");
+	});
+
+	test("closing a JsonlSessionStore waits for a running background pass without deadlocking", async () => {
+		const dir = makeTempDirectory("atomic-legacy-jsonl-close-");
+		const store = await JsonlSessionStore.open(dir, { exactDirectory: true });
+		cleanups.push(async () => {
+			removeTempDirectory(dir);
+		});
+		const manager = await SessionManager.create(store, dir);
+		const hold = gate();
+		let started = 0;
+		let finished = 0;
+		let receivedSignal: AbortSignal | undefined;
+		store.sweepLegacyBackground = async () => {
+			started += 1;
+			receivedSignal = currentLegacyBackgroundSweepSignal();
+			await hold.opened;
+			finished += 1;
+			return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0, done: true };
+		};
+
+		runLegacySweepAfterFirstPrompt(surface({ _disposed: false, sessionManager: manager }));
+		await waitFor(() => started === 1, "the jsonl background pass");
+
+		const closing = store.close();
+		const closed = settledFlag(closing);
+		await sleep(50);
+		assert.equal(closed.settled, false, "JsonlSessionStore.close() must wait for the running background pass");
+		assert.equal(receivedSignal?.aborted, true, "JsonlSessionStore.close() must abort the pass signal");
+
+		hold.open();
+		await closing;
+		assert.equal(finished, 1);
+	});
+
+	test("closing a LegacySessionStore waits for a running background pass before closing its inner store", async () => {
+		const observed = await observedStore();
+		const legacyDir = makeTempDirectory("atomic-legacy-wrapper-close-");
+		const wrapper = new LegacySessionStore(observed.store, {
+			legacyDirectory: legacyDir,
+			databasePath: join(legacyDir, "deletions.sqlite"),
+		});
+		cleanups.push(async () => {
+			removeTempDirectory(legacyDir);
+		});
+		await seedSession(observed, "w", new Date().toISOString(), { legacy: false });
+		const manager = await SessionManager.open(wrapper, "w");
+		const hold = gate();
+		let innerClosedAtPassEnd: boolean | undefined;
+		const origInnerClose = observed.store.close.bind(observed.store);
+		let innerClosed = false;
+		observed.store.close = async () => {
+			innerClosed = true;
+			return origInnerClose();
+		};
+		let started = 0;
+		observed.store.sweepLegacyBackground = async () => {
+			started += 1;
+			await hold.opened;
+			innerClosedAtPassEnd = innerClosed;
+			return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0, done: true };
+		};
+
+		runLegacySweepAfterFirstPrompt(surface({ _disposed: false, sessionManager: manager }));
+		await waitFor(() => started === 1, "the wrapper background pass");
+
+		const closing = wrapper.close();
+		observed.storeClosed = true;
+		const closed = settledFlag(closing);
+		await sleep(50);
+		assert.equal(closed.settled, false, "LegacySessionStore.close() must wait for the running background pass");
+
+		hold.open();
+		await closing;
+		assert.equal(innerClosedAtPassEnd, false, "inner store must not close until background pass finishes");
 	});
 });
