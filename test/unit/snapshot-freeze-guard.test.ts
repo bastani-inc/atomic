@@ -116,17 +116,6 @@ describe.skipIf(process.platform !== "linux")("the guard that pauses a worktree 
 		assert.deepEqual(fake.calls().slice(2), [`--unfreeze ${fake.mountPoint}`, `--unfreeze ${fake.mountPoint} done`]);
 	});
 
-	test("starts no pause when the save stops while the pause's program is still being looked up", async () => {
-		const fake = fakeFsfreeze();
-		const stop = new AbortController();
-		const pausing = freezeUnderGuard(fake.rootFd, [fake.command], stop.signal);
-		stop.abort(new Error("the save stopped"));
-		await assert.rejects(pausing, /the save stopped/u);
-
-		await new Promise((resolve) => setTimeout(resolve, 300));
-		assert.deepEqual(fake.calls(), [], "the pause never started");
-	});
-
 	test("resumes the worktree once its pause is done when the save stops while the pause is still running", async () => {
 		const fake = fakeFsfreeze({ slow: true });
 		const stop = new AbortController();

@@ -51,7 +51,7 @@ import { createChildProcessEnvironment } from "../../utils/child-process.ts";
 import { quoteShellWord } from "../../utils/shell-word.ts";
 import { removeAtomicCredentials } from "../atomic-credential-variables.ts";
 import { processStartTokenAsync } from "../process-start-token.js";
-import { findPrivilegedProgram, findProgram, missingToolsError } from "./host-tools.js";
+import { missingToolsError } from "./host-tools.js";
 import {
 	isPathConfinedUnder,
 	MOUNT_HELPER_ID,
@@ -329,11 +329,6 @@ async function spawnFailure(
 	});
 }
 
-/**
- * Runs `command` with `args` and collects its output. A command named without a folder is the program of that name in
- * an absolute folder on PATH, found before it starts (`findProgram`): never one in the folder it runs in or the one
- * Atomic runs in, and on Windows PowerShell is Windows' own. One that isn't there fails with `missing-tool`.
- */
 export async function runCommandAsync(
 	command: string,
 	args: readonly string[],
@@ -345,18 +340,14 @@ export async function runCommandAsync(
 		readonly inheritFds?: readonly number[];
 	} = {},
 ): Promise<CommandResult> {
-	if (options.signal?.aborted) throw options.signal.reason ?? new Error("Aborted");
-	const env = options.env === undefined ? createChildProcessEnvironment() : removeAtomicCredentials(options.env);
-	const program = await findProgram(command, env);
-	if (program === undefined) throw await missingToolsError([command]);
 	return new Promise((resolvePromise, rejectPromise) => {
 		if (options.signal?.aborted) {
 			rejectPromise(options.signal.reason ?? new Error("Aborted"));
 			return;
 		}
-		const child = spawn(program, args, {
+		const child = spawn(command, args, {
 			cwd: options.cwd,
-			env,
+			env: options.env === undefined ? createChildProcessEnvironment() : removeAtomicCredentials(options.env),
 			stdio: ["ignore", "pipe", "pipe", ...(options.inheritFds ?? [])],
 			windowsHide: true,
 		});
@@ -1242,25 +1233,21 @@ export function createSocketMountController(
 	};
 }
 
-/** Whether the system's sudo runs root's programs without asking for a password. */
 let cachedLinuxSudoAvailable: boolean | undefined;
 
 async function linuxNeedsPrivilegePrefix(): Promise<readonly string[] | null> {
 	if (typeof process.getuid === "function" && process.getuid() === 0) {
 		return [];
 	}
-	// sudo, and the program it is asked to run, both come from the system's own folders.
-	const sudo = await findPrivilegedProgram("sudo");
-	if (sudo === undefined) return null;
 	if (cachedLinuxSudoAvailable === undefined) {
 		try {
-			const yes = await findPrivilegedProgram("true");
-			cachedLinuxSudoAvailable = yes !== undefined && (await runCommandAsync(sudo, ["-n", yes])).exitCode === 0;
+			const res = await runCommandAsync("sudo", ["-n", "true"]);
+			cachedLinuxSudoAvailable = res.exitCode === 0;
 		} catch {
 			cachedLinuxSudoAvailable = false;
 		}
 	}
-	return cachedLinuxSudoAvailable ? [sudo, "-n"] : null;
+	return cachedLinuxSudoAvailable ? ["sudo", "-n"] : null;
 }
 
 function linuxPrivilegesError(action: string, detail?: string): SnapshotError {
@@ -1334,11 +1321,8 @@ async function runLinuxPrivileged(
 	if (prefix === null) {
 		throw linuxPrivilegesError(action);
 	}
-	// The program comes from the system's own folders, and sudo is given its path, never a name to look up itself.
-	const program = await findPrivilegedProgram(command);
-	if (program === undefined) throw await missingToolsError([command]);
-	const cmd = prefix.length > 0 ? prefix[0]! : program;
-	const fullArgs = prefix.length > 0 ? [...prefix.slice(1), program, ...args] : [...args];
+	const cmd = prefix.length > 0 ? prefix[0]! : command;
+	const fullArgs = prefix.length > 0 ? [...prefix.slice(1), command, ...args] : [...args];
 	const res = await runCommandAsync(cmd, fullArgs, { signal, ...(cwd ? { cwd } : {}) });
 	if (res.exitCode !== 0) {
 		throw await linuxCommandFailure(action, res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`);
@@ -1348,8 +1332,8 @@ async function runLinuxPrivileged(
 
 /** The error for a privileged Linux command that failed with `detail`. */
 async function linuxCommandFailure(action: string, detail: string, cause?: unknown): Promise<SnapshotError> {
-	// `sudo -n TOOL` reports a tool that isn't installed (or is gone from its path) this way rather than with ENOENT.
-	const notFound = /^sudo: ([\w./+-]+): command not found/mu.exec(detail)?.[1];
+	// `sudo -n TOOL` reports a tool that isn't installed this way rather than with ENOENT.
+	const notFound = /^sudo: ([\w.+-]+): command not found/mu.exec(detail)?.[1];
 	if (notFound !== undefined) return await missingToolsError([notFound], cause);
 	const containerRefusal = await containerLoopMountRefusal(detail);
 	if (containerRefusal !== undefined) return containerRefusal;
@@ -1781,13 +1765,7 @@ export async function freezeUnderGuard(
 	signal?: AbortSignal,
 ): Promise<FreezeGuard> {
 	signal?.throwIfAborted();
-	// The guard's shell would look the program up on PATH itself, an empty or relative entry included.
-	const [name, ...rest] = command;
-	const program = name === undefined ? undefined : await findProgram(name, process.env);
-	if (program === undefined) throw await missingToolsError(name === undefined ? [] : [name]);
-	// A stop that came while the program was looked up: nothing is started.
-	signal?.throwIfAborted();
-	const child = spawn("/bin/sh", ["-c", FREEZE_GUARD_SCRIPT, "atomic-freeze-guard", program, ...rest], {
+	const child = spawn("/bin/sh", ["-c", FREEZE_GUARD_SCRIPT, "atomic-freeze-guard", ...command], {
 		cwd: "/",
 		env: removeAtomicCredentials(process.env),
 		detached: true,
@@ -1850,14 +1828,11 @@ async function freezeLinuxMount(mountPoint: string, imagePath: string, signal?: 
 	const prefix = await linuxNeedsPrivilegePrefix();
 	const action = `freeze "${mountPoint}"`;
 	if (prefix === null) throw linuxPrivilegesError(action);
-	// fsfreeze comes from the system's own folders, and sudo is given its path, never a name to look up itself.
-	const fsfreeze = await findPrivilegedProgram("fsfreeze");
-	if (fsfreeze === undefined) throw await missingToolsError(["fsfreeze"]);
 	// The pause acts through the folder opened and verified right here, so it can only reach the worktree's own image.
 	const root = await openWorktreeImageRootOrRefuse(mountPoint, imagePath);
 	let guard: FreezeGuard;
 	try {
-		guard = await freezeUnderGuard(root.fd, [...prefix, fsfreeze], signal);
+		guard = await freezeUnderGuard(root.fd, [...prefix, "fsfreeze"], signal);
 	} catch (error) {
 		if (signal?.aborted) throw error;
 		const detail = error instanceof Error ? error.message : String(error);
@@ -2444,13 +2419,7 @@ async function stopXfsOnFullDisk(mountPoint: string, signal?: AbortSignal): Prom
 	const loop = mounted?.source.match(/^\/dev\/(loop\d+)$/u)?.[1];
 	if (!loop) return;
 	const setting = `/sys/fs/xfs/${loop}/error/metadata/ENOSPC/max_retries`;
-	// printf is the shell's own command; PATH is set anyway, so the script looks nothing up where sudo left it.
-	await runLinuxPrivileged(
-		"sh",
-		["-c", 'PATH=/usr/bin:/bin; printf 0 > "$1"', "sh", setting],
-		`set ${setting}`,
-		signal,
-	).catch(() => {});
+	await runLinuxPrivileged("sh", ["-c", 'printf 0 > "$1"', "sh", setting], `set ${setting}`, signal).catch(() => {});
 }
 
 /**

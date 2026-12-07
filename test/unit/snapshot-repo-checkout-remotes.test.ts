@@ -4,25 +4,12 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, test, vi } from "vitest";
+import { afterEach, describe, test } from "vitest";
 import {
 	checkoutBaseRepository,
 	findPathCollisions,
 } from "../../packages/coding-agent/src/core/snapshots/repo-checkout.js";
 import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.js";
-
-/** This machine's own platform, before a test reports it as darwin. */
-const host = vi.hoisted(() => ({ platform: process.platform }));
-
-// A test that runs the checkout as on macOS (the platform reads darwin) still runs this machine's own git, found the
-// way this machine finds programs: on Windows, macOS's rules would take no folder of this machine's PATH.
-vi.mock("../../packages/coding-agent/src/core/snapshots/host-tools.js", async (importOriginal) => {
-	const real = await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/host-tools.js")>();
-	return {
-		...real,
-		findProgram: (command: string, env?: NodeJS.ProcessEnv) => real.findProgram(command, env, host.platform),
-	};
-});
 
 const tempDirs: string[] = [];
 

@@ -77,13 +77,6 @@ const waits = vi.hoisted(() => ({
 	onWait: undefined as (() => void) | undefined,
 }));
 
-// Root's programs come only from the system's own folders, where these tests can't put their stand-ins; here they
-// come from PATH, where the stand-ins (and the stand-in sudo) are.
-vi.mock("../../packages/coding-agent/src/core/snapshots/host-tools.js", async (importOriginal) => {
-	const real = await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/host-tools.js")>();
-	return { ...real, findPrivilegedProgram: (command: string) => real.findProgram(command) };
-});
-
 vi.mock("@bastani/atomic-timers", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("@bastani/atomic-timers")>();
 	return {
@@ -427,20 +420,9 @@ describe.skipIf(process.platform !== "linux")("mounting a worktree with the buil
 
 		assert.deepEqual(fakes.calls(), [
 			["mount", "-o", "loop,nouuid,nosuid,nodev,noatime", worktree.imagePath, worktree.mountPoint],
-			[
-				"sh",
-				"-c",
-				'PATH=/usr/bin:/bin; printf 0 > "$1"',
-				"sh",
-				"/sys/fs/xfs/loop12/error/metadata/ENOSPC/max_retries",
-			],
+			["sh", "-c", 'printf 0 > "$1"', "sh", "/sys/fs/xfs/loop12/error/metadata/ENOSPC/max_retries"],
 			["chown", `${process.getuid!()}:${process.getgid!()}`, worktree.mountPoint],
 		]);
-		// sudo is given each program's path, never a name it would look up on PATH itself.
-		assert.deepEqual(
-			fakes.sudoTargets().filter((target) => basename(target) !== "true"),
-			[join(fakes.dir, "mount"), join(fakes.dir, "sh"), join(fakes.dir, "chown")],
-		);
 	});
 
 	test("hands over a root folder whose group alone isn't the user's, and leaves one the user owns alone", async () => {
@@ -867,7 +849,7 @@ describe.skipIf(process.platform !== "linux")("what the Linux controller reads f
 		assert.equal(await controller.isMounted!(mountPoint), true);
 		await controller.mount(context(worktree));
 		assert.deepEqual(fakes.callsTo("sh"), [
-			["-c", 'PATH=/usr/bin:/bin; printf 0 > "$1"', "sh", "/sys/fs/xfs/loop9/error/metadata/ENOSPC/max_retries"],
+			["-c", 'printf 0 > "$1"', "sh", "/sys/fs/xfs/loop9/error/metadata/ENOSPC/max_retries"],
 		]);
 		await controller.unmount(context(worktree));
 		assert.deepEqual(fakes.callsTo("umount"), [[mountPoint]]);
