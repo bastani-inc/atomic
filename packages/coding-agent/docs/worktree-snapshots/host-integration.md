@@ -391,6 +391,6 @@ const report = await saveSnapshot({
 if (!report.saved) console.error(report.error.code);
 ```
 
-Replace `/usr/local/sbin/pool-disk` with your disk tool's path. A save that succeeds returns `saved: true` and the new generation, and leaves the worktree mounted.
+Replace `/usr/local/sbin/pool-disk` with your disk tool's path. A save that succeeds returns `saved: true` and the generation it saved, and leaves the worktree mounted. When nothing changed since the last save, it reports `unchanged: true` and returns the existing generation.
 
 With only `mount`, `unmount`, and `isMounted`, a save detaches the worktree while it reads the image, and turn-end saves stay off. To save after every turn, also implement `checkpoint`: it pauses writes, copies the image to a read-only copy, resumes writes, and returns the copy, so a save never detaches or pauses the worktree while it diffs and uploads. Add `release` to delete each copy once Atomic has read it; without it, Atomic closes the copy's descriptor and leaves the copy where it is. Every member and what Atomic passes it are in [In-process `SnapshotMountController`](/worktree-snapshots/reference#in-process-snapshotmountcontroller).
