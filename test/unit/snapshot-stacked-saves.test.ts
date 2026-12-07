@@ -32,6 +32,7 @@ import {
 	snapshotHead,
 } from "@bastani/atomic";
 import { afterEach, describe, test, vi } from "vitest";
+import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import {
 	collectSnapshotStoreGarbage,
 	dataObjectKey,
@@ -1053,4 +1054,159 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		assert.equal((await manifestOf(t.store, third.snapshotId)).version, 3);
 		await assertGenerationsRebuild(t.store, [third.snapshotId], t.prepared.localBasePath, join(t.root, "rebuilt"));
 	}, 180_000);
+
+	test("on real XFS, head reports unverified after umount of a mounted save (edited or not) while release saves stay saved", async () => {
+		const t = await setUp("atomic-head-umount-xfs-");
+		const umount = (mountPoint: string) => {
+			const res =
+				typeof process.getuid === "function" && process.getuid() === 0
+					? spawnSync("umount", [mountPoint], { encoding: "utf8" })
+					: spawnSync("sudo", ["-n", "umount", mountPoint], { encoding: "utf8" });
+			assert.equal(res.status, 0, res.stderr);
+		};
+		const cliHead = async (mountPoint: string, chain: string) => {
+			const out: string[] = [];
+			const err: string[] = [];
+			const code = await runSnapshotsCommand(["head", "--chain", chain], {
+				cwd: mountPoint,
+				agentDir: t.a.common.agentDir,
+				env: {
+					...process.env,
+					ATOMIC_SNAPSHOTS: "1",
+					ATOMIC_SNAPSHOTS_STORAGE: t.a.common.snapshots.storage,
+					ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: t.a.common.snapshots.baseCacheDir,
+					ATOMIC_SNAPSHOTS_IMAGE_DIR: t.a.common.snapshots.imageDir,
+				},
+				stdout: (line) => out.push(line),
+				stderr: (line) => err.push(line),
+			});
+			return { code, out, err };
+		};
+
+		// 1. Mounted save, then umount without editing: head reports honest can't-tell (unverified) and exits 1,
+		// and from an outside folder with no default storage the printed restore + save commands both work verbatim.
+		const wtA = t.mount("work tree's clean");
+		const outside = join(t.root, "outside");
+		mkdirSync(outside, { recursive: true });
+		await t.init(wtA, "umount-clean");
+		writeFileSync(join(wtA, "a.txt"), "a\n");
+		await t.a.save(wtA, "umount-clean");
+		umount(wtA);
+		const cleanReport = await snapshotHead({ cwd: wtA, chain: "umount-clean", ...t.a.common });
+		assert.equal(cleanReport.saved, false);
+		assert.ok(!cleanReport.saved);
+		assert.deepEqual(cleanReport.changedPaths, []);
+		assert.equal(cleanReport.changedCount, 0);
+		assert.equal(cleanReport.omitted[0]?.reason, "unverified");
+		assert.match(cleanReport.omitted[0]?.message ?? "", /unmounted since the last save/u);
+		assert.doesNotMatch(cleanReport.omitted[0]?.message ?? "", /nothing changed/iu);
+
+		const bareEnv: NodeJS.ProcessEnv = {
+			...process.env,
+			ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: t.a.common.snapshots.baseCacheDir,
+			ATOMIC_SNAPSHOTS_IMAGE_DIR: t.a.common.snapshots.imageDir,
+		};
+		delete bareEnv.ATOMIC_SNAPSHOTS;
+		delete bareEnv.ATOMIC_SNAPSHOTS_STORAGE;
+		const outsideOut: string[] = [];
+		const outsideErr: string[] = [];
+		const outsideCode = await runSnapshotsCommand(
+			[
+				"head",
+				"--worktree",
+				wtA,
+				"--snapshots",
+				"--chain",
+				"umount-clean",
+				"--storage",
+				t.a.common.snapshots.storage,
+			],
+			{
+				cwd: outside,
+				agentDir: t.a.common.agentDir,
+				env: bareEnv,
+				stdout: (line) => outsideOut.push(line),
+				stderr: (line) => outsideErr.push(line),
+			},
+		);
+		assert.equal(outsideCode, 1);
+		assert.equal(outsideErr.length, 0);
+		const line = outsideOut[0] ?? "";
+		assert.match(
+			line,
+			/^head: unknown \(chain umount-clean, store head gen 1\): The worktree image was unmounted since the last save/u,
+		);
+		assert.ok(line.includes("atomic snapshots restore --snapshots --chain umount-clean --storage "), line);
+		assert.ok(line.includes("atomic snapshots save --snapshots --chain umount-clean --storage "), line);
+		assert.ok(line.includes("--into "), line);
+		assert.ok(line.includes("--worktree "), line);
+		// Running the suggested restore and save from the outside folder with bareEnv succeeds end-to-end.
+		const restoreCode = await runSnapshotsCommand(
+			[
+				"restore",
+				"--snapshots",
+				"--chain",
+				"umount-clean",
+				"--storage",
+				t.a.common.snapshots.storage,
+				"--into",
+				wtA,
+			],
+			{ cwd: outside, agentDir: t.a.common.agentDir, env: bareEnv, stdout: () => {}, stderr: () => {} },
+		);
+		assert.equal(restoreCode, 0);
+		const saveCode = await runSnapshotsCommand(
+			[
+				"save",
+				"--snapshots",
+				"--chain",
+				"umount-clean",
+				"--storage",
+				t.a.common.snapshots.storage,
+				"--worktree",
+				wtA,
+			],
+			{ cwd: outside, agentDir: t.a.common.agentDir, env: bareEnv, stdout: () => {}, stderr: () => {} },
+		);
+		assert.equal(saveCode, 0);
+		const afterRecover = await snapshotHead({ cwd: wtA, chain: "umount-clean", ...t.a.common });
+		assert.equal(afterRecover.saved, true);
+
+		// 2. Mounted save, file edit: unsaved with changedPaths while mounted; still unverified (never saved) after umount.
+		const wtB = t.mount("wt-umount-edited");
+		await t.init(wtB, "umount-edited");
+		writeFileSync(join(wtB, "b.txt"), "b\n");
+		await t.a.save(wtB, "umount-edited");
+		const markerB = (await readChainMarker(await t.a.stateDir(wtB)))!;
+		writeFileSync(join(wtB, "edited.txt"), "dirty\n");
+		const mountedDirty = await snapshotHead({ cwd: wtB, chain: "umount-edited", ...t.a.common });
+		assert.equal(mountedDirty.saved, false);
+		assert.ok(!mountedDirty.saved);
+		assert.deepEqual(mountedDirty.omitted, []);
+		assert.deepEqual(mountedDirty.changedPaths, [markerB.imagePath]);
+		umount(wtB);
+		const unmountedDirty = await snapshotHead({ cwd: wtB, chain: "umount-edited", ...t.a.common });
+		assert.equal(unmountedDirty.saved, false);
+		assert.ok(!unmountedDirty.saved);
+		assert.equal(unmountedDirty.omitted[0]?.reason, "unverified");
+		assert.deepEqual(unmountedDirty.changedPaths, []);
+
+		// 3. Release save: head reports saved: true (exit 0); tampering with the detached image reports unsaved.
+		const wtC = t.mount("wt-release");
+		await t.init(wtC, "release-clean");
+		writeFileSync(join(wtC, "c.txt"), "c\n");
+		await t.a.save(wtC, "release-clean", "release");
+		const releaseClean = await snapshotHead({ cwd: wtC, chain: "release-clean", ...t.a.common });
+		assert.equal(releaseClean.saved, true);
+		const releaseCli = await cliHead(wtC, "release-clean");
+		assert.equal(releaseCli.code, 0);
+		const markerC = (await readChainMarker(await t.a.stateDir(wtC)))!;
+		const later = new Date(Date.now() + 10_000);
+		utimesSync(markerC.imagePath, later, later);
+		const releaseDirty = await snapshotHead({ cwd: wtC, chain: "release-clean", ...t.a.common });
+		assert.equal(releaseDirty.saved, false);
+		assert.ok(!releaseDirty.saved);
+		assert.deepEqual(releaseDirty.omitted, []);
+		assert.deepEqual(releaseDirty.changedPaths, [markerC.imagePath]);
+	}, 240_000);
 });

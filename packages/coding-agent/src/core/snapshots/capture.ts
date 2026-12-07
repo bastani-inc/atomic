@@ -89,6 +89,7 @@ import {
 	assertNoWorktreeWriteErrorSinceMount,
 	assertSaveRoom,
 	assignWorktreeImageIdentity,
+	type BackingFileStatStamp,
 	type BuiltInCheckpointContext,
 	backingFileUnchanged,
 	cloneImageReflinkOrCopy,
@@ -2285,6 +2286,10 @@ export async function initSnapshotWorktreeInternal(
 export const WORKTREE_NOT_SET_UP =
 	"Atomic has no record of this folder's files on this chain, because `atomic snapshots init`, `restore` or a save didn't set it up here for it, so it can't tell whether they're saved.";
 
+/** Why `snapshotHead` can't tell whether a worktree unmounted since a mounted save changed. */
+export const WORKTREE_UNMOUNTED_SINCE_SAVE =
+	"The worktree image was unmounted since the last save (by `umount`, detaching, a restart, or a crash), which rewrites part of it, so Atomic can't tell whether its files changed. Mount it again and save it, which stores only what changed.";
+
 /**
  * Checks whether the worktree's chain marker matches the remote chain head without creating a diff.
  * Returns a report rather than throwing on `snapshots-off` or configuration errors.
@@ -2361,14 +2366,32 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 		/** A folder `init`, a restore or a save never set up here: there is nothing to compare its files with. */
 		const notSetUp: SnapshotOmission = { reason: "unverified", message: WORKTREE_NOT_SET_UP };
 		/**
-		 * Whether the worktree holds what `marker` recorded. With the built-in Linux mount and a copy of the image kept
-		 * for the marker's generation, the image's extent maps against that copy decide (see checkpoint-clone.ts).
-		 * Otherwise: its backing image is untouched since, or (when the image file moved, as a pause, a detach and mount,
-		 * or the file system's own writes move it, or when the marker recorded no stamp) its files match the listing it
-		 * recorded. With neither, it isn't known to be unchanged.
+		 * A worktree that was left mounted by a save or restore and then unmounted outside a save (`umount`, detaching,
+		 * a restart, or a crash): unmounting rewrites part of the image, so Atomic can't tell whether its files changed
+		 * from the moved stamp alone.
 		 */
-		const unchangedSince = async (marker: WorktreeChainMarker): Promise<boolean> => {
-			if (options.snapshots?.mountController === undefined && config.mountHelper === undefined) {
+		const unmountedSinceSave: SnapshotOmission = {
+			reason: "unverified",
+			message: WORKTREE_UNMOUNTED_SINCE_SAVE,
+		};
+		/**
+		 * Whether the worktree holds what `marker` recorded. With the built-in Linux mount and a copy of the image kept
+		 * for the marker's generation, the image's extent maps against that copy decide while mounted (see
+		 * checkpoint-clone.ts). Otherwise: its backing image is untouched since, or (when still mounted and the image
+		 * file moved, or when the marker recorded no stamp) its files match the listing it recorded. When the worktree
+		 * was saved/set up while mounted and is now unmounted with the same backing image file whose stamp moved,
+		 * Atomic cannot distinguish unmount bookkeeping from unsaved edits and reports `"unmounted-after-mounted-save"`.
+		 */
+		const checkWorktreeState = async (
+			marker: WorktreeChainMarker,
+		): Promise<"unchanged" | "changed" | "unmounted-after-mounted-save"> => {
+			const controller = resolveMountController({
+				mountController: options.snapshots?.mountController,
+				mountHelper: config.mountHelper,
+			});
+			const hasIsMounted = typeof controller.isMounted === "function";
+			const mounted = hasIsMounted ? await controller.isMounted!(mountPoint).catch(() => undefined) : undefined;
+			if (mounted === true && options.snapshots?.mountController === undefined && config.mountHelper === undefined) {
 				const byCheckpoint = await mountedImageUnchangedSinceCheckpoint({
 					stateDir,
 					imagePath: marker.imagePath,
@@ -2377,21 +2400,48 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 					head: marker,
 					signal: options.signal,
 				});
-				if (byCheckpoint !== undefined) return byCheckpoint;
+				if (byCheckpoint !== undefined) return byCheckpoint ? "unchanged" : "changed";
 			}
 			// A marker that recorded no image stamp proves nothing by itself: only a matching listing says unchanged.
-			if (marker.imageStamp !== undefined) {
-				const liveStamp = await readBackingFileStamp(marker.imagePath).catch(() => undefined);
-				if (liveStamp !== undefined && backingFileUnchanged(marker.imageStamp, liveStamp)) return true;
+			const liveStamp: BackingFileStatStamp | undefined = await readBackingFileStamp(marker.imagePath).catch(
+				() => undefined,
+			);
+			if (
+				marker.imageStamp !== undefined &&
+				liveStamp !== undefined &&
+				backingFileUnchanged(marker.imageStamp, liveStamp)
+			) {
+				return "unchanged";
 			}
-			const controller = resolveMountController({
-				mountController: options.snapshots?.mountController,
-				mountHelper: config.mountHelper,
-			});
-			return worktreeMatchesRecordedListing(mountPoint, marker.worktreeListingDigest, {
-				...(typeof controller.isMounted === "function" ? { isMounted: controller.isMounted.bind(controller) } : {}),
+			if (hasIsMounted) {
+				if (mounted === true) {
+					return (await worktreeMatchesRecordedListing(mountPoint, marker.worktreeListingDigest, {
+						signal: options.signal,
+					}))
+						? "unchanged"
+						: "changed";
+				}
+				if (mounted === false) {
+					const stampTakenWhileMounted =
+						typeof marker.savedWhileMounted === "boolean"
+							? marker.savedWhileMounted
+							: marker.worktreeListingDigest !== undefined;
+					const sameFile =
+						liveStamp !== undefined &&
+						marker.imageStamp !== undefined &&
+						liveStamp.dev === marker.imageStamp.dev &&
+						liveStamp.ino === marker.imageStamp.ino &&
+						(marker.imageFormat !== "xfs-raw" || liveStamp.size === marker.imageStamp.size);
+					if (stampTakenWhileMounted && sameFile) return "unmounted-after-mounted-save";
+					return "changed";
+				}
+				return "changed";
+			}
+			return (await worktreeMatchesRecordedListing(mountPoint, marker.worktreeListingDigest, {
 				signal: options.signal,
-			});
+			}))
+				? "unchanged"
+				: "changed";
 		};
 
 		const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, options.env));
@@ -2422,7 +2472,7 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 							changedCount: 0,
 						};
 					}
-					if (!(await unchangedSince(localMarker))) {
+					if ((await checkWorktreeState(localMarker)) !== "unchanged") {
 						return {
 							saved: false,
 							snapshotId: null,
@@ -2499,8 +2549,8 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 			if (matchesHead && effectiveMarker) {
 				// Verify the local backing image has not been modified since the marker's last save/restore
 				// so hosts never treat an image with unsaved local edits as already saved.
-				const imageClean = await unchangedSince(effectiveMarker);
-				if (imageClean && !headManifestError) {
+				const state = await checkWorktreeState(effectiveMarker);
+				if (state === "unchanged" && !headManifestError) {
 					return {
 						saved: true,
 						snapshotId: headState.head.snapshotId,
@@ -2510,6 +2560,19 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 						...(headSummary ? { head: headSummary } : {}),
 					};
 				}
+				if (state === "unmounted-after-mounted-save") {
+					return {
+						saved: false,
+						snapshotId: headState.head.snapshotId,
+						chain,
+						baseId: effectiveMarker.baseId,
+						...(headSummary ? { head: headSummary } : {}),
+						omitted: [unmountedSinceSave],
+						changedPaths: [],
+						changedCount: 0,
+						...(headManifestError ? { error: headManifestError } : {}),
+					};
+				}
 				return {
 					saved: false,
 					snapshotId: headState.head.snapshotId,
@@ -2517,8 +2580,8 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 					baseId: effectiveMarker.baseId,
 					...(headSummary ? { head: headSummary } : {}),
 					omitted: [],
-					changedPaths: imageClean ? [] : [effectiveMarker.imagePath],
-					changedCount: imageClean ? 0 : 1,
+					changedPaths: state === "unchanged" ? [] : [effectiveMarker.imagePath],
+					changedCount: state === "unchanged" ? 0 : 1,
 					...(headManifestError ? { error: headManifestError } : {}),
 				};
 			}
@@ -3694,7 +3757,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			const { imageStamp, idle } = quiescedValue;
 			// The detached image shows the head generation's files: nothing to publish. The marker keeps the listing it
 			// was shown to hold and takes the image's stamp after the detach.
-			await writeChainMarker(stateDir, { ...idle.marker, imageStamp });
+			await writeChainMarker(stateDir, { ...idle.marker, imageStamp, savedWhileMounted: false });
 			const forcedWhileInUse = "forcedWhileInUse" in quiescedOutcome ? quiescedOutcome.forcedWhileInUse : undefined;
 			return {
 				saved: true,
@@ -3827,6 +3890,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						...markerFields,
 						...(quiescedOutcome.cleanImageStamp ? { imageStamp: quiescedOutcome.cleanImageStamp } : {}),
 						...(worktreeListingDigest ? { worktreeListingDigest } : {}),
+						savedWhileMounted: liveStillMounted && !releaseMount,
 					});
 				}
 				const detached =
@@ -4186,6 +4250,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			...(cleanImageStamp ? { imageStamp: cleanImageStamp } : {}),
 			...(worktreeListingDigest ? { worktreeListingDigest } : {}),
 			...imageGenerationAfterSave(nextGenNumber),
+			savedWhileMounted: liveStillMounted && !releaseMount,
 			updatedAt: createdAt,
 		});
 
@@ -4337,6 +4402,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			...(cleanImageStamp ? { imageStamp: cleanImageStamp } : {}),
 			...(worktreeListingDigest ? { worktreeListingDigest } : {}),
 			...imageGenerationAfterSave(nextGeneration),
+			savedWhileMounted: liveStillMounted && !releaseMount,
 			updatedAt: createdAt,
 		});
 		await clearPendingSaveMarker(stateDir);

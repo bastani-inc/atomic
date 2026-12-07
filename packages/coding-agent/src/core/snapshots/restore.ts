@@ -1032,7 +1032,11 @@ async function readoptCleanOriginal(
 		return localMarker;
 	}
 	if (!sameFileContentStamp(await readBackingFileStamp(targetImagePath), marker.originalStamp)) return localMarker;
-	const readopted: WorktreeChainMarker = { ...localMarker, imageStamp: await markImageClean(targetImagePath) };
+	const readopted: WorktreeChainMarker = {
+		...localMarker,
+		imageStamp: await markImageClean(targetImagePath),
+		savedWhileMounted: true,
+	};
 	await writeChainMarker(stateDir, readopted);
 	return readopted;
 }
@@ -2797,6 +2801,7 @@ async function restoreSnapshotAttempt(
 				...(restoredStamp ? { imageStamp: restoredStamp } : {}),
 				...(worktreeListingDigest ? { worktreeListingDigest } : {}),
 				imageGeneration: finalGeneration,
+				savedWhileMounted: true,
 				updatedAt: isOlderThanHead ? restoreTimeIso : manifestToApply.createdAt,
 			});
 			await registerMountBinding(config.imageDir, mountPoint, worktreeId, config);

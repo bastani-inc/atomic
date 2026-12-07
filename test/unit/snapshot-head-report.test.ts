@@ -19,6 +19,7 @@ import {
 	saveSnapshot,
 	snapshotHead,
 	snapshotHeadInternal,
+	WORKTREE_UNMOUNTED_SINCE_SAVE,
 	writeChainMarker,
 	writeRestoreMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
@@ -213,14 +214,95 @@ describe("the head report", () => {
 		assert.equal((await snapshotHead({ cwd: env.mountA, chain: CHAIN, ...env.common })).saved, true);
 	});
 
-	test("doesn't count a worktree that is no longer mounted as saved, though its folder lists the same files", async () => {
+	test("reports unverified (not changed) when a mounted save is later unmounted and its stamp moves, and keeps unsaved for mounted edits, release edits, or replaced/deleted images", async () => {
+		// (a) Mounted save, then external unmount that moves the image stamp -> honest can't-tell (unverified, exit 1).
 		const env = await savedChain();
 		await env.mock.controller.unmount({ imagePath: env.imageA, mountPoint: env.mountA, format: "xfs-raw" });
 		touchImage(env.imageA);
-		const report = await snapshotHead({ cwd: env.mountA, chain: CHAIN, ...env.common });
-		assert.equal(report.saved, false);
-		assert.ok(!report.saved);
-		assert.deepEqual(report.changedPaths, [env.imageA]);
+		const unmounted = await snapshotHead({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(unmounted.saved, false);
+		assert.ok(!unmounted.saved);
+		assert.deepEqual(unmounted.changedPaths, []);
+		assert.equal(unmounted.changedCount, 0);
+		assert.equal(unmounted.omitted.length, 1);
+		assert.equal(unmounted.omitted[0]!.reason, "unverified");
+		assert.equal(unmounted.omitted[0]!.message, WORKTREE_UNMOUNTED_SINCE_SAVE);
+		assert.doesNotMatch(unmounted.omitted[0]!.message ?? "", /nothing changed/iu);
+
+		// Backward compatibility: an earlier marker lacking savedWhileMounted (with worktreeListingDigest) behaves the same.
+		const savedMarker = (await readChainMarker(env.stateDir))!;
+		const { savedWhileMounted: _swm, ...legacyMarker } = savedMarker;
+		await writeChainMarker(env.stateDir, legacyMarker);
+		const legacyReport = await snapshotHead({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.ok(!legacyReport.saved);
+		assert.equal(legacyReport.omitted[0]?.reason, "unverified");
+		assert.deepEqual(legacyReport.changedPaths, []);
+
+		// Without a recorded imageStamp, Atomic cannot verify it is the same backing file, so it does not claim unmount.
+		const { imageStamp: _missingStamp, ...stamplessMarker } = savedMarker;
+		await writeChainMarker(env.stateDir, stamplessMarker);
+		const stamplessReport = await snapshotHead({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.ok(!stamplessReport.saved);
+		assert.deepEqual(stamplessReport.omitted, []);
+		assert.deepEqual(stamplessReport.changedPaths, [env.imageA]);
+		assert.equal(stamplessReport.changedCount, 1);
+		await writeChainMarker(env.stateDir, savedMarker);
+
+		// Replacing the image with another inode or deleting it while unmounted still reports changed, not unmounted.
+		const replacement = `${env.imageA}.other`;
+		writeFileSync(replacement, Buffer.alloc(16 * 1024 * 1024));
+		renameSync(replacement, env.imageA);
+		const replaced = await snapshotHead({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.ok(!replaced.saved);
+		assert.deepEqual(replaced.omitted, []);
+		assert.deepEqual(replaced.changedPaths, [env.imageA]);
+		assert.equal(replaced.changedCount, 1);
+
+		rmSync(env.imageA);
+		const deleted = await snapshotHead({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.ok(!deleted.saved);
+		assert.deepEqual(deleted.omitted, []);
+		assert.deepEqual(deleted.changedPaths, [env.imageA]);
+		assert.equal(deleted.changedCount, 1);
+
+		// (b) Mounted save, a file edit (unsaved while still mounted), then unmount -> stays unverified (never saved).
+		const editedEnv = await savedChain();
+		writeFileSync(join(editedEnv.mountA, "edited.txt"), "edited");
+		touchImage(editedEnv.imageA);
+		const whileMounted = await snapshotHead({ cwd: editedEnv.mountA, chain: CHAIN, ...editedEnv.common });
+		assert.ok(!whileMounted.saved);
+		assert.deepEqual(whileMounted.omitted, []);
+		assert.deepEqual(whileMounted.changedPaths, [editedEnv.imageA]);
+		assert.equal(whileMounted.changedCount, 1);
+
+		await editedEnv.mock.controller.unmount({
+			imagePath: editedEnv.imageA,
+			mountPoint: editedEnv.mountA,
+			format: "xfs-raw",
+		});
+		const afterUnmount = await snapshotHead({ cwd: editedEnv.mountA, chain: CHAIN, ...editedEnv.common });
+		assert.ok(!afterUnmount.saved);
+		assert.equal(afterUnmount.omitted[0]?.reason, "unverified");
+		assert.deepEqual(afterUnmount.changedPaths, []);
+
+		// (d) Release save: untouched detached image is saved: true; editing the detached image reports unsaved.
+		const relEnv = await initialized();
+		writeImageBlock(relEnv.imageA, BLOCK * 4, 0x33);
+		const released = await saveSnapshot({
+			cwd: relEnv.mountA,
+			chain: CHAIN,
+			reason: "release",
+			...relEnv.common,
+		});
+		assert.equal(released.saved, true);
+		const relClean = await snapshotHead({ cwd: relEnv.mountA, chain: CHAIN, ...relEnv.common });
+		assert.equal(relClean.saved, true);
+		touchImage(relEnv.imageA);
+		const relDirty = await snapshotHead({ cwd: relEnv.mountA, chain: CHAIN, ...relEnv.common });
+		assert.ok(!relDirty.saved);
+		assert.deepEqual(relDirty.omitted, []);
+		assert.deepEqual(relDirty.changedPaths, [relEnv.imageA]);
+		assert.equal(relDirty.changedCount, 1);
 	});
 
 	test("with a controller that can't say what is mounted, decides by the worktree's files", async () => {

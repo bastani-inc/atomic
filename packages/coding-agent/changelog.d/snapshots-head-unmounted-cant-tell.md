@@ -1,0 +1,3 @@
+### Fixed
+
+- `snapshotHead` and `atomic snapshots head` now report an honest `unverified` (`head: unknown`, exit `1`, `saved: false`, `changedPaths: []`) instead of claiming the image was edited when a worktree saved while mounted was later unmounted outside a release save (by `umount`, detaching, a restart, or a crash), which rewrites filesystem bookkeeping and moves the image stamp. Release saves whose detached image is untouched continue to report `saved: true` (exit `0`), and edits made while mounted or to a detached release image continue to report `head: unsaved` with `changedPaths: [imagePath]`.
