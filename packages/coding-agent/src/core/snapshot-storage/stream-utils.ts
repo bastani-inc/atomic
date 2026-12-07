@@ -653,16 +653,21 @@ function assertValidByteRange(
 	}
 }
 
-async function openRegularFileReadOnly(
+const MAX_OPEN_IDENTITY_ATTEMPTS = 5;
+
+async function tryOpenRegularFileReadOnlyOnce(
 	filePath: string,
 	storageUrl: string,
 	key: string,
-): Promise<{ readonly handle: Awaited<ReturnType<typeof open>>; readonly size: number }> {
+): Promise<
+	| { readonly kind: "ok"; readonly handle: Awaited<ReturnType<typeof open>>; readonly size: number }
+	| { readonly kind: "changed" }
+> {
 	const noFollow = process.platform !== "win32" && typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
 	const nonBlock = process.platform !== "win32" && typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0;
 	const handle = await open(filePath, constants.O_RDONLY | noFollow | nonBlock);
 	try {
-		const info = await handle.stat();
+		const info = await handle.stat({ bigint: true });
 		if (!info.isFile()) {
 			throw new SnapshotStoreError({
 				code: "invalid-key",
@@ -675,29 +680,50 @@ async function openRegularFileReadOnly(
 			});
 		}
 		if (process.platform === "win32") {
-			let listed: Awaited<ReturnType<typeof lstat>> | undefined;
-			try {
-				listed = await lstat(filePath);
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") throw error;
-			}
-			if (listed?.isSymbolicLink()) {
+			const listed = await lstat(filePath, { bigint: true });
+			if (listed.isSymbolicLink() || !listed.isFile()) {
 				throw new SnapshotStoreError({
 					code: "invalid-key",
 					storageUrl,
 					key,
 					operation: "get",
-					summary: `Refusing to read snapshot object "${key}": path is a symbolic link`,
+					summary: `Refusing to read snapshot object "${key}": path is a symbolic link or not a regular file`,
 					hint: "Snapshot storage objects must be regular files, not links.",
 					retryable: false,
 				});
 			}
+			if (listed.dev !== info.dev || listed.ino !== info.ino) {
+				await handle.close();
+				return { kind: "changed" };
+			}
 		}
-		return { handle, size: info.size };
+		return { kind: "ok", handle, size: Number(info.size) };
 	} catch (error) {
 		await handle.close().catch(() => {});
 		throw error;
 	}
+}
+
+async function openRegularFileReadOnly(
+	filePath: string,
+	storageUrl: string,
+	key: string,
+	signal?: AbortSignal,
+): Promise<{ readonly handle: Awaited<ReturnType<typeof open>>; readonly size: number }> {
+	for (let attempt = 0; attempt < MAX_OPEN_IDENTITY_ATTEMPTS; attempt += 1) {
+		signal?.throwIfAborted();
+		const opened = await tryOpenRegularFileReadOnlyOnce(filePath, storageUrl, key);
+		if (opened.kind === "ok") return opened;
+	}
+	throw new SnapshotStoreError({
+		code: "unreachable",
+		storageUrl,
+		key,
+		operation: "get",
+		summary: `Snapshot object "${key}" changed repeatedly while it was being opened`,
+		hint: "Retry reading the snapshot object.",
+		retryable: true,
+	});
 }
 
 /**
@@ -716,7 +742,7 @@ export async function readFileRangeVerified(
 	assertValidByteRange(range, storageUrl, key);
 	assertSha256Hex(expectedSha256, storageUrl, key);
 	signal?.throwIfAborted();
-	const { handle, size } = await openRegularFileReadOnly(filePath, storageUrl, key);
+	const { handle, size } = await openRegularFileReadOnly(filePath, storageUrl, key, signal);
 	try {
 		const start = Math.min(range.start, size);
 		const end = Math.min(range.endInclusive + 1, size);
@@ -762,7 +788,7 @@ export async function readFileByteRange(
 ): Promise<Uint8Array> {
 	assertValidByteRange(range, storageUrl, key);
 	signal?.throwIfAborted();
-	const { handle, size } = await openRegularFileReadOnly(filePath, storageUrl, key);
+	const { handle, size } = await openRegularFileReadOnly(filePath, storageUrl, key, signal);
 	try {
 		if (size === 0 || range.start >= size) {
 			return new Uint8Array(0);

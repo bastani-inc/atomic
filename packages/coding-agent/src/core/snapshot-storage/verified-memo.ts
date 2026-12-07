@@ -182,15 +182,20 @@ export class SnapshotVerifiedMemo {
 		if (memoDir === undefined) return;
 		const target = join(memoDir, memoFileName(this.location, key));
 		const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
-		let handle: Awaited<ReturnType<typeof open>> | undefined;
+		let handle: Awaited<ReturnType<typeof open>>;
 		try {
 			handle = await open(tmp, "wx", 0o600);
+		} catch {
+			return;
+		}
+		let closed = false;
+		try {
 			await handle.writeFile(JSON.stringify(rec), "utf8");
 			await handle.close();
-			handle = undefined;
+			closed = true;
 			await rename(tmp, target);
 		} catch {
-			if (handle !== undefined) await handle.close().catch(() => {});
+			if (!closed) await handle.close().catch(() => {});
 			await unlink(tmp).catch(() => {});
 		}
 	}
