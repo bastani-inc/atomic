@@ -10,6 +10,10 @@ import type { BrokerMessage } from "../types.js";
 export const UNCERTAIN_RECEIPT_REASON =
 	"The recipient did not confirm that it saved the message in time, so whether it arrived is uncertain: it may still save and show it. Check with the recipient before sending it again, because a new send is a new message.";
 
+/** The sender is told this when the recipient left, to come back or for good, before it confirmed a save. */
+export const RECIPIENT_LEFT_RECEIPT_REASON =
+	"The recipient left before it confirmed that it saved the message, so whether it arrived is uncertain. Check with the recipient before sending it again, because a new send is a new message.";
+
 export interface ReceiptSender {
 	readonly socket: net.Socket;
 	readonly attemptId?: string;
@@ -26,8 +30,8 @@ export interface AwaitedReceipt<Recipient> {
 	 * the recipient keeps the message until its paused turn is continued.
 	 */
 	readonly complete: (recipient: Recipient, sender: ReceiptSender | undefined, paused?: true) => void;
-	/** Runs when the sender's wait ends before the recipient confirms. */
-	readonly expire: (sender: ReceiptSender) => void;
+	/** Runs when the sender's wait ends before the recipient confirms; `reason` says why, when it is not the timeout. */
+	readonly expire: (sender: ReceiptSender, reason?: string) => void;
 	/**
 	 * Runs when a recipient still saving the message extends the sender's wait: tells the sender to keep waiting
 	 * for up to `timeoutMs` more (a `send_held` frame).
@@ -101,6 +105,22 @@ export class RecipientReceipts<Recipient> {
 		this.armSenderWait(entry, timeoutMs);
 		entry.hold?.(entry.sender, timeoutMs);
 		return true;
+	}
+
+	/**
+	 * The recipient `targetIdentity` names left before it confirmed these messages: each sender still waiting hears now
+	 * that the outcome is uncertain, instead of at the end of its wait. The messages stay held, so a recipient that comes
+	 * back under the same identity still gets them and can confirm them.
+	 */
+	endSenderWaitsFor(targetIdentity: string, reason: string): void {
+		for (const entry of this.pending.values()) {
+			if (entry.targetIdentity !== targetIdentity || entry.sender === undefined) continue;
+			if (entry.senderTimer !== undefined) clearTimeout(entry.senderTimer);
+			entry.senderTimer = undefined;
+			const waiting = entry.sender;
+			entry.sender = undefined;
+			entry.expire(waiting, reason);
+		}
 	}
 
 	/** Settle a held message when the confirming recipient is the one it was written to. */

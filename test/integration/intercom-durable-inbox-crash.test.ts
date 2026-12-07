@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import type net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { SessionEntry } from "@bastani/atomic";
@@ -320,7 +321,7 @@ test(
 );
 
 test(
-	"the real broker sends an unconfirmed message again when its recipient registers again, and delivered waits for the save (#3761)",
+	"the real broker sends an unconfirmed message again when its crashed recipient registers again, and delivered waits for the save (#3761)",
 	async () => {
 		const registration = (name: string) => ({
 			name,
@@ -347,7 +348,8 @@ test(
 				settled = true;
 			});
 			assert.equal(await firstCopy.promise, "redelivered-1");
-			await first.disconnect();
+			// The recipient's process dies before it confirms the save: its connection drops without saying it leaves.
+			(first as unknown as { socket: net.Socket | null }).socket?.destroy();
 			assert.equal(settled, false, "a written but unsaved message is not delivered");
 
 			const secondCopy = Promise.withResolvers<string>();
