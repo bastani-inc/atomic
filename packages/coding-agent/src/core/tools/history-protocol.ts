@@ -348,6 +348,16 @@ function searchedEntriesText(from: number, resume: SearchResume, lastSeq: number
 	return `searched no entries from entry ${from}${total}`;
 }
 
+/** Whether a search stopped at `resume` has nothing left: it is past the session's last entry or the asked ranges. */
+function resumesPastEnd(resume: SearchResume, lastSeq: number, ranges: readonly SeqRange[] | undefined): boolean {
+	return (
+		(resume.lineOffset ?? 0) === 0 &&
+		resume.matchIndex === 0 &&
+		(resume.seq > lastSeq ||
+			(ranges !== undefined && !mergeSeqRanges(ranges).some((range) => range.end >= resume.seq)))
+	);
+}
+
 function linesBytes(lines: readonly string[]): number {
 	return lines.reduce((sum, line) => sum + lineBytes(line), 0);
 }
@@ -1276,10 +1286,13 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 			const cursor = formatSearchCursor(resume);
 			const searched = searchedEntriesText(result.coveredFromSeq, resume, result.lastSeq);
 			const reason = stopText(result.stopped.reason);
+			const continuation =
+				result.skipped !== undefined && resumesPastEnd(resume, result.lastSeq, request.ranges)
+					? ""
+					: `; continue with ${sessionUrl(id, target, cursor, remainingRanges)}`;
 			const stopLine = (room: number) =>
 				fittingLine(
-					(clause) =>
-						`${label}:0: [${searched}; ${reason}${clause}; continue with ${sessionUrl(id, target, cursor, remainingRanges)}]`,
+					(clause) => `${label}:0: [${searched}; ${reason}${clause}${continuation}]`,
 					skippedClauses(result.skipped),
 					room,
 				);
@@ -1346,6 +1359,10 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 			readonly complete: boolean;
 		}[] = [];
 		const totalText = (lastSeq: number) => (Number.isFinite(lastSeq) && lastSeq > 0 ? ` of ${lastSeq}` : "");
+		/**
+		 * The line that ends a search stopped in a session at `next`. A search that gave up on the session's last entry to
+		 * search names that entry, and continues only while sessions remain after it.
+		 */
 		const stopFooter = (
 			index: number,
 			id: string,
@@ -1354,6 +1371,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 			reason: BudgetStop,
 			unreadableBefore: number,
 			clause = "",
+			gaveUpOnLast?: number,
 		) =>
 			stoppedCoverage(
 				scope,
@@ -1361,8 +1379,10 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 				window[index]!.place + 1 - scope.offset,
 				unreadableBefore,
 				reason,
-				pageUrl(scope, window[index]!.place, formatSearchCursor(next), request.ranges, id, positionOf(index)),
-				` at entry ${next.seq}${totalText(lastSeq)} in ${sessionUrl(id, target)}${clause}`,
+				gaveUpOnLast !== undefined && index + 1 >= window.length && chosen.end >= total
+					? undefined
+					: pageUrl(scope, window[index]!.place, formatSearchCursor(next), request.ranges, id, positionOf(index)),
+				` at entry ${gaveUpOnLast ?? next.seq}${totalText(lastSeq)} in ${sessionUrl(id, target)}${clause}`,
 				detail(index + 1, window[index]!.place + 1),
 			);
 		const nextSessionFooter = (index: number, reason: BudgetStop, unreadableAfter: number): string => {
@@ -1391,11 +1411,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 						detail(window.length, chosen.end),
 					)
 				: [nextSessionFooter(index, reason, unreadableAfter)];
-		const pastEnd = (next: SearchResume, lastSeq: number) =>
-			(next.lineOffset ?? 0) === 0 &&
-			next.matchIndex === 0 &&
-			(next.seq > lastSeq ||
-				(request.ranges !== undefined && !mergeSeqRanges(request.ranges).some((range) => range.end >= next.seq)));
+		const pastEnd = (next: SearchResume, lastSeq: number) => resumesPastEnd(next, lastSeq, request.ranges);
 		let ending: (room: number) => string[] = () => afterFooter(window.length - 1, "byte", unreadable);
 		for (const [index, session] of window.entries()) {
 			const spent = budget.spent();
@@ -1435,6 +1451,8 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 						pastEnd(stopped.resume, result.lastSeq));
 				searched.push({ index, session, start, unreadable: unreadableBefore, result, complete });
 				if (stopped && !complete) {
+					const gaveUpOnLast =
+						result.skipped !== undefined && pastEnd(stopped.resume, result.lastSeq) ? result.skipped : undefined;
 					ending = (room) => [
 						fittingLine(
 							(clause) =>
@@ -1446,6 +1464,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 									stopped.reason,
 									unreadableBefore,
 									clause,
+									gaveUpOnLast,
 								),
 							skippedClauses(result.skipped),
 							room - linesBytes(fixedLines()) - linesBytes(out),
