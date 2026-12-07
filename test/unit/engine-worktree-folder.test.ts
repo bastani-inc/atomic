@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
 import { AgentSessionRuntime } from "../../packages/coding-agent/src/core/agent-session-runtime.ts";
@@ -18,6 +18,10 @@ const state = vi.hoisted(() => ({
 	engine: false,
 	marker: undefined as { readonly imagePath: string; readonly chain: string } | undefined,
 	mountedImage: undefined as string | undefined,
+	/** While set, the next question what is mounted waits for it before it answers. */
+	mountCheckWaits: undefined as Promise<void> | undefined,
+	/** Called when the next question what is mounted is asked. */
+	onMountCheck: undefined as (() => void) | undefined,
 }));
 
 vi.mock("../../packages/coding-agent/src/utils/interactive-engine-env.ts", async (importOriginal) => ({
@@ -56,6 +60,8 @@ afterEach(async () => {
 	state.engine = false;
 	state.marker = undefined;
 	state.mountedImage = undefined;
+	state.mountCheckWaits = undefined;
+	state.onMountCheck = undefined;
 });
 
 function tempDir(prefix: string): string {
@@ -74,7 +80,14 @@ function worktree(): { readonly parent: string; readonly folder: string; readonl
 
 /** A worktree whose folder shows its own image while `mounted()` says so. */
 function standIn(folder: string, mounted: () => boolean = () => true): SessionWorktreeFolder {
-	return { folder, chain: "c", saveMayDetach: true, showsWorktreeImage: async () => mounted() };
+	return {
+		folder,
+		chain: "c",
+		saveMayDetach: true,
+		mayDetach: { save: true, restore: true },
+		tellsMount: true,
+		showsWorktreeImage: async () => mounted(),
+	};
 }
 
 describe("the terminal UI's engine stepping out of the worktree for the last save", () => {
@@ -97,6 +110,8 @@ describe("the terminal UI's engine stepping out of the worktree for the last sav
 			folder,
 			chain: "c",
 			saveMayDetach: true,
+			mayDetach: { save: true, restore: true },
+			tellsMount: true,
 			showsWorktreeImage: async () => {
 				checkedFrom.push(process.cwd());
 				return true;
@@ -197,9 +212,13 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 	 * extension that counts the times its shutdown hook runs.
 	 */
 	/** How the session sees what is mounted: a controller that reports the image mounted at a folder, or one with no way to check. */
-	type Mounts = "controller" | "controller-without-check";
+	type Mounts = "controller" | "controller-without-check" | "atomic-own";
 
-	async function handlerFor(cwd: string, mounts: Mounts = "controller", withGitWatching = true) {
+	async function handlerFor(
+		cwd: string,
+		mounts: Mounts = "controller",
+		options: { readonly duringAddedShutdown?: () => Promise<void>; readonly withGitWatching?: boolean } = {},
+	) {
 		const imageDir = tempDir("atomic-engine-folder-images-");
 		const agentDir = tempDir("atomic-engine-folder-agent-");
 		const mountController: SnapshotMountController = {
@@ -207,7 +226,15 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 			unmount: async () => assert.fail("not detached here"),
 			...(mounts === "controller"
 				? {
-						mountedImagePath: async (mountPoint: string) => (mountPoint === cwd ? state.mountedImage : undefined),
+						mountedImagePath: async (mountPoint: string) => {
+							const asked = state.onMountCheck;
+							state.onMountCheck = undefined;
+							asked?.();
+							const wait = state.mountCheckWaits;
+							state.mountCheckWaits = undefined;
+							if (wait !== undefined) await wait;
+							return mountPoint === cwd ? state.mountedImage : undefined;
+						},
 					}
 				: {}),
 		};
@@ -227,9 +254,10 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 				},
 			},
 			(atomic) => {
-				atomic.on("session_shutdown", () => {
+				atomic.on("session_shutdown", async () => {
 					hooks.push("added");
 					addedRanIn.push(process.cwd());
+					await options.duringAddedShutdown?.();
 				});
 			},
 		];
@@ -253,7 +281,7 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 				on: true,
 				storage: pathToFileURL(tempDir("atomic-engine-folder-store-")).href,
 				imageDir,
-				mountController,
+				...(mounts === "atomic-own" ? {} : { mountController }),
 			},
 		});
 		// The lines the session keeps for the person: a chat record needs a conversation to anchor to.
@@ -282,7 +310,7 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 			getSession: () => session,
 			rebindSession: async () => {},
 			output: () => {},
-			...(withGitWatching
+			...((options.withGitWatching ?? true)
 				? { gitWatching: { pause: () => watching.push("pause"), resume: () => watching.push("resume") } }
 				: {}),
 		});
@@ -340,6 +368,30 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 		assert.deepEqual([...hooks].sort(), ["added", "own"]);
 	});
 
+	test("after a restore from a shell put the worktree on another image, the engine comes back into it, but never into another image", async () => {
+		state.engine = true;
+		const { parent, folder, inside } = worktree();
+		const { handle, watching, imagePath } = await handlerFor(folder);
+		state.marker = { imagePath, chain: "c" };
+		state.mountedImage = imagePath;
+		process.chdir(inside);
+		assert.deepEqual(dataOf(await handle({ id: "l", type: "leave_worktree_folder" })), { left: true });
+
+		// An image the worktree's record doesn't name is mounted at its folder: not the worktree.
+		const elsewhere = join(dirname(imagePath), "restored-elsewhere.img");
+		writeFileSync(elsewhere, "");
+		state.mountedImage = elsewhere;
+		assert.deepEqual(dataOf(await handle({ id: "r1", type: "return_to_worktree_folder" })), { returned: false });
+		assert.equal(process.cwd(), parent);
+		assert.deepEqual(watching, ["pause"]);
+
+		// A restore into the folder onto that image: its record now names it.
+		state.marker = { imagePath: elsewhere, chain: "c" };
+		assert.deepEqual(dataOf(await handle({ id: "r2", type: "return_to_worktree_folder" })), { returned: true });
+		assert.equal(process.cwd(), inside);
+		assert.deepEqual(watching, ["pause", "resume"]);
+	});
+
 	test("after a save that couldn't mount the worktree again, the engine stays out and runs only Atomic's own shutdown hooks", async () => {
 		state.engine = true;
 		const { parent, folder, inside } = worktree();
@@ -394,6 +446,139 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 		assert.deepEqual(hooks, ["own"]);
 		assert.equal(process.cwd(), parent);
 		assert.equal(lines().length, 1);
+	});
+
+	test.skipIf(process.platform !== "linux")(
+		"on Linux, an RPC save with Atomic's own controller stops git watching while it may detach the worktree",
+		async () => {
+			const { folder } = worktree();
+			const { handle, watching, imagePath } = await handlerFor(folder, "atomic-own");
+			state.marker = { imagePath, chain: "c" };
+
+			// A manual save where the image folder can't make a quick copy detaches the worktree on Linux too. Here the
+			// folder isn't a mounted worktree, so the save stops there, and watching waits until it is mounted.
+			await handle({ id: "s", type: "save_snapshot" });
+
+			assert.deepEqual(watching, ["pause"]);
+		},
+	);
+
+	test("once a quit has started, the engine takes no more snapshot commands, so none detaches the worktree under its shutdown hooks", async () => {
+		state.engine = true;
+		const { folder, inside } = worktree();
+		const sent: { handle?: (command: never) => Promise<unknown>; answer?: unknown } = {};
+		const { handle, hooks, quit, imagePath } = await handlerFor(folder, "controller", {
+			duringAddedShutdown: async () => {
+				sent.answer = await sent.handle?.({ id: "s", type: "save_snapshot" } as never);
+			},
+		});
+		sent.handle = handle as never;
+		state.marker = { imagePath, chain: "c" };
+		state.mountedImage = imagePath;
+		process.chdir(inside);
+		assert.deepEqual(dataOf(await handle({ id: "l", type: "leave_worktree_folder" })), { left: true });
+
+		await quit();
+
+		assert.deepEqual([...hooks].sort(), ["added", "own"]);
+		const answer = sent.answer as { readonly success?: boolean; readonly error?: string } | undefined;
+		assert.equal(answer?.success, false, JSON.stringify(answer));
+		assert.match(String(answer?.error), /quitting/u);
+	});
+
+	test("a step back still checking the mount when a quit starts leaves the quit's decision alone", async () => {
+		state.engine = true;
+		const { parent, folder, inside } = worktree();
+		const { handle, hooks, watching, quit, imagePath } = await handlerFor(folder);
+		state.marker = { imagePath, chain: "c" };
+		state.mountedImage = imagePath;
+		process.chdir(inside);
+		assert.deepEqual(dataOf(await handle({ id: "l", type: "leave_worktree_folder" })), { left: true });
+		let answer = () => {};
+		state.mountCheckWaits = new Promise<void>((resolve) => {
+			answer = resolve;
+		});
+		const asked = new Promise<void>((resolve) => {
+			state.onMountCheck = resolve;
+		});
+		const back = handle({ id: "r", type: "return_to_worktree_folder" });
+		await asked;
+
+		// The quit finds the step back under way, so the engine stays out and only Atomic's own hooks run.
+		await quit();
+		answer();
+
+		assert.deepEqual(dataOf(await back), { returned: false });
+		assert.equal(process.cwd(), parent, "the engine left the folder again");
+		assert.deepEqual(hooks, ["own"]);
+		assert.deepEqual(watching, ["pause"]);
+	});
+
+	test("a step back whose mount check never gets an answer gives up, stays out, and lets the next one through", async () => {
+		state.engine = true;
+		const { parent, folder, inside } = worktree();
+		const { handle, watching, imagePath } = await handlerFor(folder);
+		state.marker = { imagePath, chain: "c" };
+		state.mountedImage = imagePath;
+		process.chdir(inside);
+		assert.deepEqual(dataOf(await handle({ id: "l", type: "leave_worktree_folder" })), { left: true });
+		// The 10 seconds Atomic waits for that answer pass at once here.
+		const realSetTimeout = globalThis.setTimeout;
+		const waits = vi
+			.spyOn(globalThis, "setTimeout")
+			.mockImplementation(((callback: () => void, ms?: number) =>
+				realSetTimeout(callback, ms === 10_000 ? 20 : ms)) as typeof setTimeout);
+		try {
+			state.mountCheckWaits = new Promise<void>(() => {});
+			const first = await Promise.race([
+				handle({ id: "r1", type: "return_to_worktree_folder" }),
+				new Promise((resolve) => realSetTimeout(() => resolve("no answer"), 5_000)),
+			]);
+			assert.deepEqual(dataOf(first), { returned: false });
+			assert.equal(process.cwd(), parent);
+
+			assert.deepEqual(dataOf(await handle({ id: "r2", type: "return_to_worktree_folder" })), { returned: true });
+			assert.equal(process.cwd(), inside);
+			assert.deepEqual(watching, ["pause", "resume"]);
+		} finally {
+			waits.mockRestore();
+		}
+	});
+
+	test("a step out that arrives while a step back is still checking the mount waits for it, so the step back can't undo it", async () => {
+		state.engine = true;
+		const { parent, folder, inside } = worktree();
+		const { handle, watching, imagePath } = await handlerFor(folder);
+		state.marker = { imagePath, chain: "c" };
+		state.mountedImage = imagePath;
+		process.chdir(inside);
+		assert.deepEqual(dataOf(await handle({ id: "l1", type: "leave_worktree_folder" })), { left: true });
+		let answer = () => {};
+		state.mountCheckWaits = new Promise<void>((resolve) => {
+			answer = resolve;
+		});
+		const asked = new Promise<void>((resolve) => {
+			state.onMountCheck = resolve;
+		});
+		const back = handle({ id: "r1", type: "return_to_worktree_folder" });
+		await asked;
+
+		// The host steps the engine out again while the step back still waits for the mount: the step out waits too.
+		const leftAgain = handle({ id: "l2", type: "leave_worktree_folder" });
+		const leftFirst = await Promise.race([
+			leftAgain.then(() => true),
+			new Promise((resolve) => setTimeout(() => resolve(false), 200)),
+		]);
+		assert.equal(leftFirst, false, "the step out waited for the step back");
+		answer();
+
+		assert.deepEqual(dataOf(await back), { returned: true });
+		assert.deepEqual(dataOf(await leftAgain), { left: true });
+		assert.equal(process.cwd(), parent);
+		assert.deepEqual(watching, ["pause", "resume", "pause"]);
+		// The second step out is the one in force: the next step back brings the engine in again.
+		assert.deepEqual(dataOf(await handle({ id: "r2", type: "return_to_worktree_folder" })), { returned: true });
+		assert.equal(process.cwd(), inside);
 	});
 
 	test('an engine whose "come back" request never arrives gets back into the worktree itself before the hooks run', async () => {
@@ -494,7 +679,7 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 	test("an engine with no git watching to stop still steps out of the worktree and back", async () => {
 		state.engine = true;
 		const { parent, folder, inside } = worktree();
-		const { handle, imagePath } = await handlerFor(folder, "controller", false);
+		const { handle, imagePath } = await handlerFor(folder, "controller", { withGitWatching: false });
 		state.marker = { imagePath, chain: "c" };
 		state.mountedImage = imagePath;
 		process.chdir(inside);

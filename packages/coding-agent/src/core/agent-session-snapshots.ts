@@ -706,15 +706,34 @@ export interface SessionWorktreeFolder {
 	 * instead; a mount helper or a host checkpoint copies it without detaching it.
 	 */
 	readonly saveMayDetach: boolean;
-	/** Whether the worktree's own image is seen mounted at its folder: `false` too when that can't be told. */
+	/**
+	 * Which snapshot commands may detach the worktree. A save may with Atomic's own controller on every platform (a
+	 * manual save where the image folder can't make a quick copy detaches it) and with an SDK controller without a
+	 * checkpoint; a restore or rollback may with Atomic's own controller or any SDK controller. A mount helper's saves
+	 * never detach the worktree, and a restore into its slot refuses before asking it for anything.
+	 */
+	readonly mayDetach: { readonly save: boolean; readonly restore: boolean };
+	/**
+	 * Whether the controller can say what is mounted at the folder: Atomic's own can, an SDK controller can when it has
+	 * `mountedImagePath` or `isMounted`, and a mount helper can't.
+	 */
+	readonly tellsMount: boolean;
+	/**
+	 * Whether the worktree's own image, the one its record names when asked, is seen mounted at its folder: `false` too
+	 * when that can't be told.
+	 */
 	showsWorktreeImage(): Promise<boolean>;
 }
 
 /**
  * The snapshot worktree this session saves: the session's folder while snapshots are active and the folder is a snapshot
- * worktree, `undefined` otherwise.
+ * worktree, `undefined` otherwise. With `whenOff`, also while automatic snapshots are off, as for an explicit fork,
+ * which runs with them on.
  */
-export async function sessionSnapshotWorktree(session: AgentSession): Promise<SessionWorktreeFolder | undefined> {
+export async function sessionSnapshotWorktree(
+	session: AgentSession,
+	options: { readonly whenOff?: boolean } = {},
+): Promise<SessionWorktreeFolder | undefined> {
 	const internal = session as unknown as AgentSessionInternalSurface;
 	const folder = resolve(internal._cwd);
 	try {
@@ -722,12 +741,13 @@ export async function sessionSnapshotWorktree(session: AgentSession): Promise<Se
 			cwd: folder,
 			agentDir: internal._storageAgentDir,
 			sdk: internal._snapshotsOptions,
-			rpc: internal._rpcSnapshotsOverride,
+			rpc: options.whenOff ? { ...internal._rpcSnapshotsOverride, on: true } : internal._rpcSnapshotsOverride,
 			requireStorageWhenEnabled: false,
 		});
 		if (!config.active) return undefined;
 		// With a mount helper the worktree's state is kept under its slot's name, and the slot's folder is never resolved.
-		const marker = await readChainMarker((await resolveWorktreeStateDir(config.imageDir, folder, config)).stateDir);
+		const { stateDir } = await resolveWorktreeStateDir(config.imageDir, folder, config);
+		const marker = await readChainMarker(stateDir);
 		if (marker === undefined) return undefined;
 		const sdkController = internal._snapshotsOptions?.mountController;
 		const mountHelper = config.mountHelper;
@@ -739,10 +759,21 @@ export async function sessionSnapshotWorktree(session: AgentSession): Promise<Se
 				sdkController !== undefined
 					? typeof sdkController.checkpoint !== "function"
 					: !mountHelper && (process.platform === "darwin" || process.platform === "win32"),
+			mayDetach: {
+				save: sdkController !== undefined ? typeof sdkController.checkpoint !== "function" : !mountHelper,
+				restore: sdkController !== undefined || !mountHelper,
+			},
+			tellsMount:
+				sdkController !== undefined
+					? typeof sdkController.mountedImagePath === "function" || typeof sdkController.isMounted === "function"
+					: !mountHelper,
 			showsWorktreeImage: async () => {
-				// An image path outside the image folder is no image of this worktree. A mount helper can't say whether it is
-				// mounted; its saves never detach the worktree, so nothing asks.
-				const imagePath = await assertConfinedImagePath(config.imageDir, marker.imagePath);
+				// The image the worktree's record names when asked: a restore into the folder from a shell may have put it on
+				// another image since. An image path outside the image folder is no image of this worktree. A mount helper
+				// can't say whether it is mounted; its saves never detach the worktree, so nothing asks.
+				const current = await readChainMarker(stateDir);
+				if (current === undefined) return false;
+				const imagePath = await assertConfinedImagePath(config.imageDir, current.imagePath);
 				return await isImageMountedAt(controller, folder, imagePath);
 			},
 		};

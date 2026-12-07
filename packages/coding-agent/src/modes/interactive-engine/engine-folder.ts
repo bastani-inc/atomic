@@ -20,6 +20,21 @@ function isSameOrInside(folder: string, path: string): boolean {
 }
 
 /**
+ * Whether `worktree`'s own image is seen mounted at its folder, as its controller says within 10 seconds: `false` after
+ * that, whatever it answers later, so a controller that never answers leaves the engine outside.
+ */
+function showsWorktreeImageSoon(worktree: SessionWorktreeFolder): Promise<boolean> {
+	return new Promise<boolean>((resolve) => {
+		const timer = setTimeout(() => resolve(false), 10_000);
+		timer.unref?.();
+		worktree
+			.showsWorktreeImage()
+			.then(resolve, () => resolve(false))
+			.finally(() => clearTimeout(timer));
+	});
+}
+
+/**
  * Moves this process's current folder to the folder that holds `worktree`, when it is the worktree's folder or inside
  * it, and remembers where it was. Returns whether it moved.
  */
@@ -39,6 +54,11 @@ export function leaveWorktreeFolder(worktree: SessionWorktreeFolder | undefined)
  */
 export async function returnToWorktreeFolder(options: {
 	readonly checkMount: boolean;
+	/**
+	 * Called once this process is seen back in the worktree, in the same step as it settles there: `false` leaves again
+	 * for the folder that holds the worktree. What it starts again, it starts with nothing in between.
+	 */
+	readonly commitBack?: () => boolean;
 }): Promise<"back" | "outside" | "never-left"> {
 	const left = away;
 	if (left === undefined) return "never-left";
@@ -51,8 +71,8 @@ export async function returnToWorktreeFolder(options: {
 		}
 		const inWorktree =
 			isSameOrInside(left.worktree.folder, process.cwd()) &&
-			(!options.checkMount || (await left.worktree.showsWorktreeImage().catch(() => false)));
-		if (inWorktree) {
+			(!options.checkMount || (await showsWorktreeImageSoon(left.worktree)));
+		if (inWorktree && (options.commitBack?.() ?? true)) {
 			away = undefined;
 			return "back";
 		}
