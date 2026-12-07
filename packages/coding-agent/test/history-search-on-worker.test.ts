@@ -367,25 +367,26 @@ describe("history:// searches parse, render and match entries on a pattern worke
 			assert.equal((await router.search!("history://sessions/long", request)) ?? "", "");
 			return cpuMs() - started;
 		};
-		// Each round runs both paths back to back, so both meet the same load, and compares them there: the middle of the
-		// rounds' ratios is the worker path's share. A thread's CPU clock can read low as well as high (Windows charges a
-		// thread whole 15.6 ms ticks, by whether it runs as each tick lands), so the fastest round of each path alone can
-		// pair one path's low reading with the other's ordinary one. Measured at about a third; the bound leaves room for
-		// slow, shared CI machines.
+		// Each round runs both paths back to back, so both meet the same load. The worker path's share is its engine-thread
+		// work over all rounds against the engine-thread path's: a thread's CPU clock can read low as well as high (Windows
+		// charges a thread whole 15.6 ms ticks, by whether it runs as each tick lands), and whole totals even that out where
+		// one round's ratio does not. A first round of both, not counted, warms both paths up. The engine thread still reads
+		// the entries and hands them over, which costs more of the whole on some machines than on others: the share
+		// measured 0.3 to 0.45 on Windows, about 0.45 on Linux and 0.6 on GitHub's Linux runners, and 0.9 to 1.15 when the
+		// worker path matches on the engine thread too.
+		await engineMs(parsedReads(store, false));
+		await engineMs(withoutIndex(store));
 		const onThread: number[] = [];
 		const onWorker: number[] = [];
-		const ratios: number[] = [];
 		for (let round = 0; round < 7; round++) {
-			const thread = await engineMs(parsedReads(store, false));
-			const worker = await engineMs(withoutIndex(store));
-			onThread.push(thread);
-			onWorker.push(worker);
-			ratios.push(worker / thread);
+			onThread.push(await engineMs(parsedReads(store, false)));
+			onWorker.push(await engineMs(withoutIndex(store)));
 		}
-		const share = [...ratios].sort((a, b) => a - b)[Math.floor(ratios.length / 2)]!;
+		const total = (values: readonly number[]) => values.reduce((sum, value) => sum + value, 0);
+		const share = total(onWorker) / total(onThread);
 		assert.ok(
-			share < 0.6,
-			`the engine thread worked ${share.toFixed(2)} of its work without a worker, in the middle round (rounds ${onWorker.map(Math.round).join(", ")} with a worker and ${onThread.map(Math.round).join(", ")} without)`,
+			share < 0.8,
+			`the engine thread worked ${share.toFixed(2)} of its work without a worker (rounds ${onWorker.map(Math.round).join(", ")} with a worker and ${onThread.map(Math.round).join(", ")} without)`,
 		);
 	}, 120_000);
 
