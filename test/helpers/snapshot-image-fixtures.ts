@@ -99,9 +99,11 @@ export interface MockMount {
 }
 
 /**
- * Mount controller that works on plain sparse files: mounting records the image, checkpoints
+ * Mount controller that works on plain files: mounting records the image, checkpoints
  * copy the image and hand back a read-only descriptor, so the real diff and apply code runs
- * without privileges on every OS.
+ * without privileges on every OS. An image is written only at its first block and its last bytes,
+ * so it is sparse where the file system keeps unwritten ranges as holes (Linux, macOS); NTFS
+ * allocates and zero-fills the whole image, since nothing marks the file sparse.
  */
 export function createMockMount(options: MockMountOptions = {}): MockMount {
 	const mounted = new Map<string, string>();

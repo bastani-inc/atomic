@@ -95,7 +95,7 @@ describe("restore re-checks the worktree right before replacing it", () => {
 		assert.equal(kept.status, "conversation-only");
 		if (kept.status !== "conversation-only") throw new Error("unreachable");
 		assert.equal(kept.why, "kept");
-	}, 120_000);
+	});
 
 	test("keeps the restore's record when the worktree with flushed writes can't be mounted again", async () => {
 		let refuseMounts = false;
@@ -149,7 +149,7 @@ describe("restore re-checks the worktree right before replacing it", () => {
 		assert.equal(degraded.why, "error");
 		assert.equal(degraded.error?.code, "chain-conflict");
 		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 8), Buffer.alloc(BLOCK, 0xd8));
-	}, 120_000);
+	});
 
 	for (const [surface, fix] of [
 		["sdk", " Pass `force: true` to replace it."],
@@ -187,6 +187,6 @@ describe("restore re-checks the worktree right before replacing it", () => {
 				readdirSync(stateDir).filter((name) => name.startsWith(".atomic-restore-stage-")),
 				[],
 			);
-		}, 120_000);
+		});
 	}
 });
