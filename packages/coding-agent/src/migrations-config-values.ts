@@ -1,8 +1,9 @@
-import { chmodSync, writeFileSync } from "fs";
-import { chmod, readFile, writeFile } from "fs/promises";
+import { chmodSync } from "fs";
+import { chmod, readFile } from "fs/promises";
 import { join } from "path";
 import { FileAuthStorageBackend } from "./core/auth-storage-backends.ts";
 import { isLegacyEnvVarNameConfigValue } from "./core/resolve-config-value.ts";
+import { writeSettingsFile, writeSettingsFileAsync } from "./core/settings-storage.ts";
 import { stripJsonComments } from "./utils/json.ts";
 import { readTextFileSync } from "./utils/read-text-file.ts";
 import { stripBom } from "./utils/text.ts";
@@ -353,7 +354,7 @@ export function migrateModelsJsonConfigValues(agentDir: string): ConfigValueMigr
 		const content = readTextFileSync(modelsPath);
 		const { migrations, nextContent } = transformModelsJsonContent(content);
 		if (nextContent === undefined) return [];
-		writeFileSync(modelsPath, nextContent, "utf-8");
+		writeSettingsFile(modelsPath, nextContent);
 		return migrations;
 	} catch {
 		return [];
@@ -366,7 +367,7 @@ export async function migrateModelsJsonConfigValuesAsync(agentDir: string): Prom
 		const content = await readFile(modelsPath, "utf-8");
 		const { migrations, nextContent } = transformModelsJsonContent(content);
 		if (nextContent === undefined) return [];
-		await writeFile(modelsPath, nextContent, "utf-8");
+		await writeSettingsFileAsync(modelsPath, nextContent);
 		return migrations;
 	} catch {
 		return [];

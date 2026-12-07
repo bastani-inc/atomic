@@ -530,7 +530,7 @@ function takeDirectoryMutex(
 			return undefined;
 		}
 		try {
-			writeFileSync(mutexOwnerPath(path), JSON.stringify(owner));
+			writeMutexOwnerSync(path, owner);
 		} catch {
 			// A mutex that names no owner is not owned: this process moves nothing, and it goes stale by its age.
 		}
@@ -575,11 +575,39 @@ async function takeDirectoryMutexAsync(
 			return undefined;
 		}
 		try {
-			await writeFile(mutexOwnerPath(path), JSON.stringify(owner));
+			await writeMutexOwner(path, owner);
 		} catch {}
 		return mutex;
 	};
 	return (await take()) ?? ((await removeStaleMutexAsync(path)) ? take() : undefined);
+}
+
+/**
+ * Writes the owner file into the directory mutex at `path` whole: written under a name of its own and renamed into
+ * place, so another process reading it sees no owner or the whole owner, never part of one.
+ */
+function writeMutexOwnerSync(path: string, owner: MutexOwner): void {
+	const target = mutexOwnerPath(path);
+	const temporary = `${target}.${process.pid}.tmp`;
+	writeFileSync(temporary, JSON.stringify(owner));
+	try {
+		renameSync(temporary, target);
+	} catch (error) {
+		rmSync(temporary, { force: true });
+		throw error;
+	}
+}
+
+async function writeMutexOwner(path: string, owner: MutexOwner): Promise<void> {
+	const target = mutexOwnerPath(path);
+	const temporary = `${target}.${process.pid}.tmp`;
+	await writeFile(temporary, JSON.stringify(owner));
+	try {
+		await rename(temporary, target);
+	} catch (error) {
+		await rm(temporary, { force: true });
+		throw error;
+	}
 }
 
 /** A name beside the directory mutex at `path` for one being made or removed by a process holding the advisory lock. */
