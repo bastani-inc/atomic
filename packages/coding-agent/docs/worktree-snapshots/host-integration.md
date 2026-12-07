@@ -90,7 +90,7 @@ Replace the following:
 - `RECORD_FILE`: a file holding the signed record your helper checks for the generation it attaches.
 - `TURN_ID`: your host's ID for the turn the save records.
 - `GENERATION`: the chain head your host last saw (`0` before the first save).
-- `SCAN_FILE`: a file holding `{"values": ["..."]}`, the values that must never be uploaded (mode `0600` on Linux and macOS).
+- `SCAN_FILE`: a file holding `{"values": ["..."]}`, the values that must never be uploaded in a disk image (mode `0600` on Linux and macOS). A sleep save's memory image isn't scanned; see [Scan a save for secrets](#scan-a-save-for-secrets).
 
 ## Host commands
 
