@@ -661,6 +661,30 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 		},
 	);
 
+	test("a restore whose previous image aside was replaced before it finished keeps that file and its record", async () => {
+		let armed = false;
+		let replacedAside = "";
+		const env = await behindHeadWorktree({
+			afterMount: (imagePath) => {
+				if (!armed) return;
+				armed = false;
+				const [name] = backupsBeside(imagePath);
+				replacedAside = join(dirname(imagePath), name!);
+				const bytes = readFileSync(replacedAside);
+				rmSync(replacedAside);
+				writeFileSync(replacedAside, bytes);
+			},
+		});
+		const original = readFileSync(env.imageB);
+		armed = true;
+
+		const outcome = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+
+		assert.equal(outcome.status, "restored", JSON.stringify(outcome));
+		assert.ok(readFileSync(replacedAside).equals(original), "the file that took the previous image's place stays");
+		assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, replacedAside);
+	});
+
 	test("a restore that can't detach the image after a failed mount removes nothing", async () => {
 		let failing = false;
 		let mountFailed = false;
