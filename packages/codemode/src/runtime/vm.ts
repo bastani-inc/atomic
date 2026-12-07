@@ -318,7 +318,7 @@ export async function startVm(options: StartVmOptions): Promise<VmSession> {
 					vm.newString(JSON.stringify(data.tools)),
 					vm.newString(JSON.stringify(data.globals)),
 					vm.newString(JSON.stringify(data.store)),
-					vm.newString(JSON.stringify(data.directOnly ?? [])),
+					vm.newString(JSON.stringify(data.modelOnly ?? [])),
 				),
 			),
 		);
