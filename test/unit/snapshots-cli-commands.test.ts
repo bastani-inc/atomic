@@ -311,7 +311,7 @@ const SUBCOMMANDS_WITH_HELP = [
 	"rollback",
 	"fork",
 	"restore",
-	"collect",
+	"cleanup",
 ] as const;
 
 describe("atomic snapshots usage and argument errors", () => {
@@ -323,8 +323,8 @@ describe("atomic snapshots usage and argument errors", () => {
 		assert.equal(usage.out.length, 1);
 		const text = usage.out[0]!;
 		assert.ok(text.startsWith(`Usage:\n  ${APP_NAME} snapshots status [--check] [--json]`), text);
-		assert.ok(text.includes(`  ${APP_NAME} snapshots collect [--dry-run]`));
-		assert.ok(text.includes("objects older than --grace seconds (default 3600, at least 1800)"));
+		assert.ok(text.includes(`  ${APP_NAME} snapshots cleanup [-n | --dry-run]`));
+		assert.ok(text.includes("they are older than --grace seconds (default 3600, at least 1800)"));
 		assert.ok(text.includes("--no-active-writers"));
 		assert.ok(!text.endsWith("\n"));
 
@@ -353,6 +353,11 @@ describe("atomic snapshots usage and argument errors", () => {
 			code: 2,
 			out: [],
 			err: [usageError('Unknown snapshots subcommand "frobnicate".')],
+		});
+		assert.deepEqual(await cli(ws, ["collect", "--grace", "0", "--no-active-writers"]), {
+			code: 2,
+			out: [],
+			err: [usageError('Unknown snapshots subcommand "collect".')],
 		});
 		assert.deepEqual(await cli(ws, ["base", "frob"]), {
 			code: 2,
@@ -414,9 +419,9 @@ describe("atomic snapshots usage and argument errors", () => {
 			[["rollback", "--generation", "x1"], badGeneration("x1")],
 			[["restore", "--generation", "1x"], badGeneration("1x")],
 			[["restore", "--new-chain"], "--new-chain on restore needs --from-chain <chain-id>."],
-			[["collect", "--grace", "x1"], badGrace("x1")],
-			[["collect", "--grace", "1x"], badGrace("1x")],
-			[["collect", "--grace", "1.5"], badGrace("1.5")],
+			[["cleanup", "--grace", "x1"], badGrace("x1")],
+			[["cleanup", "--grace", "1x"], badGrace("1x")],
+			[["cleanup", "--grace", "1.5"], badGrace("1.5")],
 		];
 		for (const [args, message] of cases) {
 			const refusal = (args[0] === "host" ? hostUsageError : usageError)(message);
@@ -942,7 +947,7 @@ describe("atomic snapshots status", () => {
 		);
 		assert.ok(
 			status.out.includes(
-				"Removed setting (snapshots.graceSeconds, global): `snapshots.graceSeconds` was removed in 0.11.0; pass `--grace <seconds>` to `atomic snapshots collect`.",
+				"Removed setting (snapshots.graceSeconds, global): `snapshots.graceSeconds` was removed in 0.11.0; pass `--grace <seconds>` to `atomic snapshots cleanup`.",
 			),
 			status.out.join("\n"),
 		);
@@ -1372,13 +1377,13 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 			assert.ok("error" in json(asJson), args.join(" "));
 		}
 
-		const collect = await cli(ws, ["collect"], { env });
-		assert.equal(collect.code, 1);
-		assert.deepEqual(collect.out, []);
-		assert.match(collect.err[0]!, /no-storage/);
-		const collectJson = await cli(ws, ["collect", "--json"], { env });
-		assert.equal(collectJson.code, 1);
-		assert.equal((json(collectJson).error as { code: string }).code, "no-storage");
+		const cleanup = await cli(ws, ["cleanup"], { env });
+		assert.equal(cleanup.code, 1);
+		assert.deepEqual(cleanup.out, []);
+		assert.match(cleanup.err[0]!, /no-storage/);
+		const cleanupJson = await cli(ws, ["cleanup", "--json"], { env });
+		assert.equal(cleanupJson.code, 1);
+		assert.equal((json(cleanupJson).error as { code: string }).code, "no-storage");
 		assert.equal(existsSync(ws.imageDir), false);
 	});
 });
@@ -1543,9 +1548,9 @@ describe("atomic snapshots base and init", () => {
 	});
 });
 
-describe("atomic snapshots collect", () => {
+describe("atomic snapshots cleanup", () => {
 	test("previews and then deletes storage objects that no snapshot references", async () => {
-		const ws = newWorkspace("atomic-cli-collect-", { forMountHelper: true });
+		const ws = newWorkspace("atomic-cli-cleanup-", { forMountHelper: true });
 		const env = { ...ws.env };
 		const helper = await startMountHelper(ws);
 		const a = await initWorktree(ws, ws.cwd, "c1", helper);
@@ -1572,9 +1577,13 @@ describe("atomic snapshots collect", () => {
 			liveObjects: number;
 			candidateObjects: string[];
 			bytesReclaimed: number;
-		}>(await cli(ws, ["collect", "--dry-run", "--grace", "0", "--json", "--storage", ws.storageUrl], { env }));
+		}>(await cli(ws, ["cleanup", "--dry-run", "--grace", "0", "--json", "--storage", ws.storageUrl], { env }));
 		assert.deepEqual(previewJson.candidateObjects, [dataObjectKey(orphanHash)]);
-		const preview = await cli(ws, ["collect", "--dry-run", "--grace", "0", "--storage", ws.storageUrl], { env });
+		const short = await cli(ws, ["cleanup", "-n", "--grace", "0", "--json", "--storage", ws.storageUrl], { env });
+		assert.equal(short.code, 0);
+		assert.deepEqual(json(short).candidateObjects, [dataObjectKey(orphanHash)]);
+		assert.equal(json(short).dryRun, true);
+		const preview = await cli(ws, ["cleanup", "-n", "--grace", "0", "--storage", ws.storageUrl], { env });
 		assert.deepEqual(preview, {
 			code: 0,
 			out: [
@@ -1585,22 +1594,22 @@ describe("atomic snapshots collect", () => {
 			err: [],
 		});
 
-		const tooShort = await cli(ws, ["collect", "--grace", "10", "--storage", ws.storageUrl], { env });
+		const tooShort = await cli(ws, ["cleanup", "--grace", "10", "--storage", ws.storageUrl], { env });
 		assert.equal(tooShort.code, 1);
 		assert.deepEqual(tooShort.out, []);
 		assert.match(tooShort.err.join("\n"), /\(invalid-setting\)/);
 		assert.match(tooShort.err.join("\n"), /--no-active-writers/);
-		const graceKept = await cli(ws, ["collect", "--grace", "1800", "--json", "--storage", ws.storageUrl], { env });
+		const graceKept = await cli(ws, ["cleanup", "--grace", "1800", "--json", "--storage", ws.storageUrl], { env });
 		assert.equal(graceKept.code, 0, graceKept.out.join("\n"));
 		assert.deepEqual(json(graceKept).deleted, []);
 
-		const collected = await cli(ws, ["collect", "--grace", "0", "--no-active-writers", "--storage", ws.storageUrl], {
+		const collected = await cli(ws, ["cleanup", "--grace", "0", "--no-active-writers", "--storage", ws.storageUrl], {
 			env,
 		});
 		assert.deepEqual(collected, {
 			code: 0,
 			out: [
-				`Collected 1 unreferenced object(s) (${previewJson.bytesReclaimed} bytes) from ${ws.storageUrl} ` +
+				`Deleted 1 unreferenced object(s) (${previewJson.bytesReclaimed} bytes) from ${ws.storageUrl} ` +
 					`(${previewJson.liveObjects} live retained, 0 kept because a save was using them, 0 failed).`,
 			],
 			err: [],
@@ -2470,8 +2479,8 @@ describe("atomic snapshots output defaults and storage housekeeping", () => {
 		assert.ok(text.out.includes(`Read-through cache: ${cacheDir} (limit 1 MiB)`), text.out.join("\n"));
 	});
 
-	test("collect steps aside while another collection holds the storage lock", async () => {
-		const ws = newWorkspace("atomic-cli-collect-busy-");
+	test("cleanup deletes nothing and exits 3 while another cleanup holds the storage lock", async () => {
+		const ws = newWorkspace("atomic-cli-cleanup-busy-");
 		const store = await openSnapshotObjectStore({ url: ws.storageUrl });
 		const now = Date.now();
 		const lock = new TextEncoder().encode(
@@ -2488,14 +2497,19 @@ describe("atomic snapshots output defaults and storage housekeeping", () => {
 		});
 		await store.close();
 
-		assert.deepEqual(await cli(ws, ["collect", "--storage", ws.storageUrl], { env: {} }), {
-			code: 0,
-			out: [`Snapshot collection skipped (active-gc) on ${ws.storageUrl}.`],
+		assert.deepEqual(await cli(ws, ["cleanup", "--storage", ws.storageUrl], { env: {} }), {
+			code: 3,
+			out: [
+				`No snapshot data was deleted by this run: another cleanup holds the lock on ${ws.storageUrl}. ` +
+					"Run this command again after it finishes.",
+			],
 			err: [],
 		});
-		const asJson = await cli(ws, ["collect", "--json", "--storage", ws.storageUrl], { env: {} });
-		assert.equal(asJson.code, 0);
+		const asJson = await cli(ws, ["cleanup", "--json", "--storage", ws.storageUrl], { env: {} });
+		assert.equal(asJson.code, 3);
 		assert.equal(json(asJson).status, "skipped");
+		assert.equal(json(asJson).skipReason, "another-cleanup-running");
+		assert.deepEqual(json(asJson).deleted, []);
 	});
 });
 

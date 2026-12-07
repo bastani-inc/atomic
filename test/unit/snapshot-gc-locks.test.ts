@@ -66,7 +66,7 @@ describe("garbage collection and other collectors' locks", () => {
 		const { root, store } = newStore();
 		await putObject(store, root, gcLockObjectKey(EARLIER), lockOf(3600), 60);
 		const result = await collectSnapshotStoreGarbage(store, { graceSeconds: 0, noActiveWriters: true });
-		assert.deepEqual([result.status, result.skipReason], ["skipped", "active-gc"]);
+		assert.deepEqual([result.status, result.skipReason], ["skipped", "another-cleanup-running"]);
 		assert.deepEqual(locksLeft(root), [`gc-${EARLIER}.json`], "the earlier lock is kept, and this one removed");
 	});
 

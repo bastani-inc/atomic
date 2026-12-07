@@ -149,7 +149,7 @@ describe("a command stopped by a signal", () => {
 		});
 	});
 
-	it("while collect fails, finishes, or closes the store reports the stop, not the failure's own advice or the result", async () => {
+	it("while cleanup fails, finishes, or closes the store reports the stop, not the failure's own advice or the result", async () => {
 		stubs.after.collect = new SnapshotStoreError({
 			code: "invalid-setting",
 			storageUrl: STORAGE,
@@ -158,7 +158,7 @@ describe("a command stopped by a signal", () => {
 			hint: "Use a longer grace.",
 			retryable: false,
 		});
-		assert.deepEqual(await run(["collect", "--grace", "10", "--json"]), { code: 143, out: [STOPPED_JSON], err: [] });
+		assert.deepEqual(await run(["cleanup", "--grace", "10", "--json"]), { code: 143, out: [STOPPED_JSON], err: [] });
 		stubs.after.collect = new SnapshotStoreError({
 			code: "conditional-delete-unsupported",
 			storageUrl: STORAGE,
@@ -167,7 +167,7 @@ describe("a command stopped by a signal", () => {
 			hint: "Pass --no-active-writers.",
 			retryable: false,
 		});
-		assert.deepEqual(await run(["collect", "--json"]), { code: 143, out: [STOPPED_JSON], err: [] });
+		assert.deepEqual(await run(["cleanup", "--json"]), { code: 143, out: [STOPPED_JSON], err: [] });
 		stubs.after.collect = {
 			status: "collected",
 			dryRun: false,
@@ -181,10 +181,10 @@ describe("a command stopped by a signal", () => {
 			failed: [],
 			bytesReclaimed: 0,
 		};
-		assert.deepEqual(await run(["collect"]), { code: 143, out: [], err: [`Error (aborted): ${STOPPED}`] });
+		assert.deepEqual(await run(["cleanup"]), { code: 143, out: [], err: [`Error (aborted): ${STOPPED}`] });
 
 		stubs.after.stopOnClose = true;
-		assert.deepEqual(await run(["collect", "--dry-run", "--json"]), { code: 143, out: [STOPPED_JSON], err: [] });
+		assert.deepEqual(await run(["cleanup", "--dry-run", "--json"]), { code: 143, out: [STOPPED_JSON], err: [] });
 	});
 
 	it("after list, head or a host base fetch finishes reports the stop, not the result", async () => {

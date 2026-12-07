@@ -1572,8 +1572,8 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 				summary: `The disk that holds snapshot storage ${this.url} is full (${errno}), so nothing was saved`,
 				hint:
 					"Free space on that disk, then save again. A save that stopped partway leaves the chunks it already stored; " +
-					"`atomic snapshots collect` deletes them once they are older than its grace period (1 hour by default), or right " +
-					"away with `atomic snapshots collect --grace 0 --no-active-writers` while nothing else saves to this storage.",
+					"`atomic snapshots cleanup` deletes them once they are older than its grace period (1 hour by default), or right " +
+					"away with `atomic snapshots cleanup --grace 0 --no-active-writers` while nothing else saves to this storage.",
 				retryable: false,
 				cause: error,
 			});

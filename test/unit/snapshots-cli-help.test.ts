@@ -143,7 +143,7 @@ describe.each(SURFACES)("$name --help, the parser and its reference page agree",
 			return;
 		}
 		assert.match(text, /\nExit codes:\n {2}0 {2}Done, a dry run included\.\n {2}1 {2}Failed/u);
-		assert.match(text, /\n {2}2 {2}Usage mistake[^\n]*\n {2}3 {2}collect deleted nothing/u);
+		assert.match(text, /\n {2}2 {2}Usage mistake[^\n]*\n {2}3 {2}cleanup deleted nothing/u);
 	});
 });
 

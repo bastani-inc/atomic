@@ -42,7 +42,7 @@ import {
 } from "./types.js";
 
 export const DEFAULT_SNAPSHOT_GRACE_SECONDS = 3600;
-/** Shortest grace `collect` accepts without `noActiveWriters`: the age past which writers re-stamp reused objects. */
+/** Shortest grace `cleanup` accepts without `noActiveWriters`: the age past which writers re-stamp reused objects. */
 export const MIN_SAFE_SNAPSHOT_GRACE_SECONDS = DEFAULT_SNAPSHOT_GRACE_SECONDS / 2;
 export const DEFAULT_PUBLISH_CONCURRENCY = 32;
 const DEFAULT_GC_LOCK_TTL_SECONDS = 900;
@@ -602,7 +602,7 @@ export interface CollectSnapshotStoreGarbageOptions {
 
 export interface CollectSnapshotStoreGarbageResult {
 	readonly status: "collected" | "dry-run" | "skipped";
-	readonly skipReason?: "active-gc";
+	readonly skipReason?: "another-cleanup-running";
 	readonly dryRun: boolean;
 	readonly manifestsScanned: number;
 	readonly headsScanned: number;
@@ -935,7 +935,7 @@ export async function collectSnapshotStoreGarbage(
 			if (competingLock !== undefined) {
 				return {
 					status: "skipped",
-					skipReason: "active-gc",
+					skipReason: "another-cleanup-running",
 					dryRun: false,
 					manifestsScanned: 0,
 					headsScanned: 0,
@@ -979,7 +979,7 @@ export async function collectSnapshotStoreGarbage(
 					storageUrl: store.url,
 					operation: "collectGarbage",
 					summary: `Nothing was deleted: this ${storeKindLabel(store.url)} can't refuse a delete while a save reuses the same object, so garbage collection won't delete while saves might run`,
-					hint: "When nothing is saving snapshots to this storage, run `atomic snapshots collect --no-active-writers` (SDK: `noActiveWriters: true`).",
+					hint: "When nothing is saving snapshots to this storage, run `atomic snapshots cleanup --no-active-writers` (SDK: `noActiveWriters: true`).",
 					retryable: false,
 					// What the check observed, for diagnosis; the summary stays in plain words.
 					cause: new Error(`Delete check on ${store.url}: ${verdict.reason}`),
