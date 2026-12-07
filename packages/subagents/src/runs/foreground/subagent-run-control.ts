@@ -1145,6 +1145,11 @@ async function resumePeerChild(
 			);
 		case "unknown":
 			return unknown;
+		case "unconfirmed":
+			return controlResult(
+				`Intercom could not confirm that your message reached ${target}: it may still arrive and resume it. ${outcome.reason ? `${outcome.reason} ` : ""}Check with ${target} before resuming it again, because a new resume sends your message again.`,
+				{ action, children: [], ...(message ? { message } : {}) },
+			);
 		default:
 			return errorResult(action, `${target} was not resumed: ${outcome.reason}`);
 	}

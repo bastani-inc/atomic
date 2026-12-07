@@ -90,6 +90,7 @@ import { routeIncomingReply } from "./reply-routing.js";
 import { routePeerDisconnect, type PeerDisconnectNotice } from "./peer-disconnect-routing.js";
 import { BUSY_SESSION_WAIT_BOUND_MS, INBOUND_FLUSH_DELAY_MS, INBOUND_IDLE_RETRY_MS, type InboundMessageEntry, buildPresenceIdentity, formatAttachments, readChildOrchestratorMetadata, toError } from "./intercom-utils.js";
 import { boundReceivedMessage, receivedMessageExceedsBound } from "./received-message-bound.js";
+import { outcomeUnknownResult } from "./send-outcome-text.js";
 import { readSubagentMessageSource } from "./source-ownership.js";
 import {
   buildIncomingCustomMessage,
@@ -1737,6 +1738,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
             ? { kind: "paused" }
             : { kind: "queued" };
       if (result.delivered) return { kind: "delivered" };
+      if (outcomeUnknownResult(result)) return { kind: "unconfirmed", reason: result.reason ?? "" };
       // A subagent that is gone says why; anything else is a target no session or subagent here answers to.
       if (result.error === undefined || !isIntercomRecipientGoneError(result.error)) return { kind: "unknown" };
       return { kind: "refused", reason: result.reason ?? result.error.message };

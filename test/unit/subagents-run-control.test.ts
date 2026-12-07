@@ -930,6 +930,21 @@ test("resume of a subagent another session launched is a message to it that asks
 	assert.equal(h.runs.length, 0, "this session runs nothing: the session that launched it does");
 });
 
+test("resume of another session's subagent whose message may have reached it says so, not that the id is unknown", async () => {
+	const h = harness();
+	answerPeerResumes(h, {
+		kind: "unconfirmed",
+		reason: "The recipient did not confirm that it saved the message in time.",
+	});
+	const answer = await h.call({ action: "resume", id: "reviewer-sibling", message: "check the edge case" });
+	assert.notEqual(answer.isError, true, text(answer));
+	assert.equal(
+		text(answer),
+		"Intercom could not confirm that your message reached reviewer-sibling: it may still arrive and resume it. The recipient did not confirm that it saved the message in time. Check with reviewer-sibling before resuming it again, because a new resume sends your message again.",
+	);
+	assert.equal(h.runs.length, 0);
+});
+
 test("resume of another session's subagent keeps resume's refusals for an unknown or a running one (#5999)", async () => {
 	const unknown = harness();
 	answerPeerResumes(unknown, { kind: "unknown" });

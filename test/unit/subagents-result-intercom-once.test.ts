@@ -27,6 +27,8 @@ interface OrchestratorOptions {
 	connectMs?: number;
 	/** The broker send hands the message over, then fails as if its connection dropped. */
 	sendDropsAfterHandoff?: boolean;
+	/** The broker answers that the message may have reached the orchestrator: its outcome is unknown. */
+	sendOutcomeUnknown?: boolean;
 	/** The connected broker resolves the orchestrator target to this session, so the relay delivers locally. */
 	resolvesToSelf?: boolean;
 }
@@ -36,7 +38,7 @@ async function runForegroundResult(options: OrchestratorOptions) {
 	const listeners = new Map<string, Array<(payload: unknown) => void>>();
 	const inbox: string[] = [];
 	const acknowledged = Promise.withResolvers<{ delivered?: boolean }>();
-	const local = options.connectMs === undefined && !options.sendDropsAfterHandoff;
+	const local = options.connectMs === undefined && !options.sendDropsAfterHandoff && !options.sendOutcomeUnknown;
 	const pi = {
 		async appendEntry() {},
 		getSessionName: () => "orchestrator",
@@ -62,6 +64,13 @@ async function runForegroundResult(options: OrchestratorOptions) {
 		async send(_target: string, input: { text: string }) {
 			inbox.push(input.text);
 			if (options.sendDropsAfterHandoff) throw new Error("connection dropped before the broker replied");
+			if (options.sendOutcomeUnknown)
+				return {
+					id: "result-message",
+					delivered: false,
+					reason: "The recipient did not confirm that it saved the message in time.",
+					reasonCode: "outcome_unknown",
+				};
 			return { delivered: true };
 		},
 	} as never;
@@ -147,6 +156,13 @@ test("an unconfirmed result relay reaches the orchestrator exactly once (#5018)"
 		outcome.receipt?.text ?? "",
 		/Full grouped output was sent over intercom; if it does not arrive, read the artifacts or sessions above\.$/,
 	);
+});
+
+test("a result relay whose send's outcome is unknown reaches the orchestrator exactly once, not also inline", async () => {
+	const outcome = await runForegroundResult({ connectMs: 0, sendOutcomeUnknown: true });
+	assert.equal(outcome.total, 1, `inline=${outcome.inline} intercom=${outcome.intercom}`);
+	assert.equal(outcome.inline, 0);
+	assert.match(outcome.receipt?.text ?? "", /^Sent single subagent result via intercom; delivery was not confirmed\./);
 });
 
 test("a result relay acknowledged within 500 ms is still delivered over intercom with a receipt (#5018)", async () => {

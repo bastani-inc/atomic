@@ -31,6 +31,8 @@ interface RelayHarnessOptions {
 	appendCommit?: Promise<void>;
 	/** The broker client's send rejects with this, as after its connection dropped. */
 	sendFailure?: Error;
+	/** The broker client's send answers with this instead of delivered. */
+	sendAnswer?: object;
 }
 
 function createRelayHarness(options: RelayHarnessOptions) {
@@ -49,7 +51,7 @@ function createRelayHarness(options: RelayHarnessOptions) {
 			sendCalls += 1;
 			sentMessageIds.push(input.messageId);
 			if (options.sendFailure) throw options.sendFailure;
-			return { delivered: true };
+			return options.sendAnswer ?? { delivered: true };
 		},
 	} as never;
 	const pi = {
@@ -247,6 +249,26 @@ describe("subagent result relay lifecycle acknowledgements", () => {
 		assert.deepEqual(retired.deliveries, [
 			{ requestId: "request-1", delivered: false, error: "connection closed", unconfirmed: true },
 		]);
+	});
+
+	test("a broker send answered outcome unknown is acknowledged as unconfirmed, not refused", async () => {
+		const sendAnswer = {
+			id: "request-1",
+			delivered: false,
+			reason: "The recipient did not confirm that it saved the message in time.",
+			reasonCode: "outcome_unknown",
+		};
+		const harness = createRelayHarness({ liveChecks: [true, true, true], sendAnswer });
+		harness.emitResult();
+		await settleRelay();
+		assert.equal(harness.deliveries.length, 1);
+		assert.equal(harness.deliveries[0]?.delivered, false);
+		assert.equal(harness.deliveries[0]?.unconfirmed, true, "acknowledged as refused");
+		assert.match(harness.deliveries[0]?.error ?? "", /outcome unknown, it may still arrive/);
+		const retired = createRelayHarness({ liveChecks: [true, true, false], sendAnswer });
+		retired.emitResult();
+		await settleRelay();
+		assert.deepEqual(retired.deliveries, [{ requestId: "request-1", delivered: false, unconfirmed: true }]);
 	});
 
 	test("negatively acknowledges once when the relay retires while connecting", async () => {
