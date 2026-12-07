@@ -3721,6 +3721,10 @@ $grant$`);
 		// this store started before it, or, with `writesAwaited`, every one but the appends started since the reader's
 		// earlier read that waited for them.
 		const database = await this.readerFor(sessionId, query.writesAwaited !== true);
+		// A raw read on SQLite takes each entry's JSON as the bytes SQLite stores, so this thread neither decodes nor
+		// encodes it: the bytes go to the reader that parses them, such as a pattern worker.
+		const entryJson =
+			query.raw === true && this.dialect.name === "sqlite" ? "CAST(e.entry_json AS BLOB)" : "e.entry_json";
 		// The session's watermark and the page up to it, in one statement and so one snapshot: a read each, in turn, cost
 		// a search a second round trip for every page it reads (#6560). The session's row, joined to a page that may be
 		// empty, is a row with no entry; no row at all is a session that does not exist. The page reads the session's
@@ -3734,7 +3738,7 @@ $grant$`);
 						forked?: number;
 						last_seq: number | bigint;
 						seq: number | bigint | null;
-						entry_json: string | null;
+						entry_json: string | Uint8Array | null;
 						entry_head: string;
 						chunks: number | bigint;
 						remaining: number | bigint;
@@ -3755,7 +3759,7 @@ $grant$`);
 				FROM sized
 			),
 			page AS (
-				SELECT p.seq, CASE WHEN p.chunks = 0 AND p.raw_bytes <= ? THEN e.entry_json END AS entry_json,
+				SELECT p.seq, CASE WHEN p.chunks = 0 AND p.raw_bytes <= ? THEN ${entryJson} END AS entry_json,
 					substr(e.entry_json, 1, 64) AS entry_head, p.chunks, p.remaining,
 					CASE WHEN p.chunks = 0 AND p.raw_bytes > ? AND substr(e.entry_json, 1, 8) <> '{"type":'
 						THEN ${this.dialect.jsonText("e.entry_json", "type")} END AS entry_type
@@ -3817,9 +3821,12 @@ $grant$`);
 				const rawChunks = await this.readInlineEntryBytes(database, sessionId, seq);
 				entries.push({ seq, entry: STUB_ENTRY, rawChunks });
 			} else if (query.raw === true) {
-				entries.push({ seq, entry: STUB_ENTRY, rawChunks: [rawEntryEncoder.encode(row.entry_json)] });
+				const bytes = typeof row.entry_json === "string" ? rawEntryEncoder.encode(row.entry_json) : row.entry_json;
+				entries.push({ seq, entry: STUB_ENTRY, rawChunks: [bytes] });
 			} else {
-				const parsed = JSON.parse(row.entry_json) as SessionEntry;
+				const parsed = JSON.parse(
+					typeof row.entry_json === "string" ? row.entry_json : Buffer.from(row.entry_json).toString("utf8"),
+				) as SessionEntry;
 				if (!skippedSet?.has(parsed.type)) entries.push({ seq, entry: parsed });
 			}
 		}

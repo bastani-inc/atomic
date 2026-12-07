@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { afterEach, beforeEach, describe, it } from "vitest";
+import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import type { SessionEntry } from "../src/core/session-manager-types.js";
 import type { SqliteDatabase } from "../src/core/storage/database.js";
 import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.js";
@@ -154,6 +154,46 @@ describe("SQL session entry ranges that skip entry kinds (#5250)", () => {
 				),
 			);
 		} finally {
+			await store.close();
+			await database.close();
+		}
+	});
+});
+
+describe("SQL session entry ranges read as stored JSON", () => {
+	it("hands each entry over as the bytes SQLite stores, encoding no text on the reading thread", async () => {
+		const database = await openNodeSqliteDatabase(":memory:");
+		const store = await SqlSessionStore.open(database);
+		const entries = [
+			message("accents", "größe café"),
+			message("wide", "日本語のテキスト 🙂"),
+			message("separators", 'line\u2028para\u2029tab\tquote"'),
+		];
+		const encode = vi.spyOn(TextEncoder.prototype, "encode");
+		try {
+			await store.create(header("s"), entries);
+			encode.mockClear();
+			const page = await store.readEntryRange("s", { fromSeq: 1, toSeq: 3, raw: true });
+			assert.equal(encode.mock.calls.length, 0, "the page's entries were not encoded from text");
+			assert.deepEqual(
+				page.entries.map((item) => ({ seq: item.seq, json: Buffer.concat(item.rawChunks ?? []).toString("utf8") })),
+				[
+					{
+						seq: 1,
+						json: '{"type":"message","id":"accents","parentId":null,"timestamp":"2026-11-01T00:00:00.000Z","message":{"role":"user","content":"größe café","timestamp":0}}',
+					},
+					{
+						seq: 2,
+						json: '{"type":"message","id":"wide","parentId":null,"timestamp":"2026-11-01T00:00:00.000Z","message":{"role":"user","content":"日本語のテキスト 🙂","timestamp":0}}',
+					},
+					{
+						seq: 3,
+						json: '{"type":"message","id":"separators","parentId":null,"timestamp":"2026-11-01T00:00:00.000Z","message":{"role":"user","content":"line\u2028para\u2029tab\\tquote\\"","timestamp":0}}',
+					},
+				],
+			);
+		} finally {
+			encode.mockRestore();
 			await store.close();
 			await database.close();
 		}
