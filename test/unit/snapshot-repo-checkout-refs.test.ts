@@ -92,16 +92,24 @@ function makeSourceRepo(): SourceRepo {
 	return { root, env, bare, url: pathToFileURL(bare).href, firstCommit };
 }
 
-/** A folder holding a `git` that deletes `ref` from the `bare` repository before it fetches, then runs this host's git. */
-function gitDeletingBeforeFetch(bare: string, ref: string): string {
+/**
+ * `env` with a `git` first on PATH that deletes `ref` from the `bare` repository before it fetches, the way a push
+ * between listing the remote and fetching it would, then runs this host's git. The paths reach it as variables.
+ */
+function withPushBeforeFetch(env: NodeJS.ProcessEnv, bare: string, ref: string): NodeJS.ProcessEnv {
 	const folder = makeTempDir("atomic-git-push-between-");
-	const realGit = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
 	writeFileSync(
 		join(folder, "git"),
-		`#!/bin/sh\nfor arg in "$@"; do\n\tif [ "$arg" = fetch ]; then\n\t\t'${realGit}' --git-dir='${bare}' update-ref -d '${ref}' || exit 1\n\t\tbreak\n\tfi\ndone\nexec '${realGit}' "$@"\n`,
+		'#!/bin/sh\nfor arg in "$@"; do\n\tif [ "$arg" = fetch ]; then\n\t\t"$STAND_IN_GIT" --git-dir="$STAND_IN_BARE" update-ref -d "$STAND_IN_REF" || exit 1\n\t\tbreak\n\tfi\ndone\nexec "$STAND_IN_GIT" "$@"\n',
 		{ mode: 0o755 },
 	);
-	return folder;
+	return {
+		...env,
+		PATH: `${folder}${delimiter}${env.PATH}`,
+		STAND_IN_GIT: spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim(),
+		STAND_IN_BARE: bare,
+		STAND_IN_REF: ref,
+	};
 }
 
 /** A bare repository whose one commit holds exactly `files`, written with plumbing so any host can hold it. */
@@ -282,10 +290,7 @@ describe("which commit a base checkout picks", () => {
 				dir,
 				repoUrl: source.url,
 				originUrl: source.url,
-				env: {
-					...source.env,
-					PATH: `${gitDeletingBeforeFetch(source.bare, defaultBranch)}${delimiter}${source.env.PATH}`,
-				},
+				env: withPushBeforeFetch(source.env, source.bare, defaultBranch),
 			});
 
 			assert.deepEqual(result, { head, branch: undefined });
