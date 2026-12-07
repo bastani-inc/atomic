@@ -99,3 +99,16 @@ describe("a client-side encryption key given as bytes", () => {
 		}
 	});
 });
+
+describe("ATOMIC_SNAPSHOTS_ENCRYPTION_KEY", () => {
+	it("leaves client-side encryption off when it is empty or blank, and turns it on when it holds a key", () => {
+		for (const blank of ["", "   ", "\n", " \t "]) {
+			const config = resolveSnapshotStorageConfig({ env: { ATOMIC_SNAPSHOTS_ENCRYPTION_KEY: blank } });
+			assert.equal(config.encryption, undefined, JSON.stringify(blank));
+		}
+
+		const key = Buffer.alloc(32, 7).toString("base64");
+		const config = resolveSnapshotStorageConfig({ env: { ATOMIC_SNAPSHOTS_ENCRYPTION_KEY: `  ${key}\n` } });
+		assert.deepEqual(config.encryption, { mode: "aes-256-gcm" });
+	});
+});
