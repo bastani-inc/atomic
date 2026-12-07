@@ -15,7 +15,7 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir, uptime } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
 import {
 	CHANGE_TIME_MARGIN_MS,
@@ -27,9 +27,27 @@ import {
 	worktreeMatchesRecordedListing,
 } from "../../packages/coding-agent/src/core/snapshots/worktree-changes.js";
 
+/** A change time, in nanoseconds, that the next `lstat`s of `path` report in place of the real one. */
+const changeTime = vi.hoisted(() => ({
+	of: undefined as { readonly path: string; readonly ctimeNs: bigint } | undefined,
+}));
+vi.mock("node:fs/promises", async (original) => {
+	const fs = await original<typeof import("node:fs/promises")>();
+	return {
+		...fs,
+		lstat: (async (path: string, options?: unknown) => {
+			const stats = await fs.lstat(path, options as never);
+			const set = changeTime.of;
+			if (set === undefined || String(path) !== set.path) return stats;
+			return Object.assign(Object.create(Object.getPrototypeOf(stats)), stats, { ctimeNs: set.ctimeNs });
+		}) as typeof fs.lstat,
+	};
+});
+
 const tempDirs: string[] = [];
 
 afterEach(() => {
+	changeTime.of = undefined;
 	vi.restoreAllMocks();
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
@@ -188,6 +206,23 @@ describe("what counts as a change to a mounted worktree", () => {
 		const fixedAt = (behindMs: number) => ({ wallMs, monotonicMs: 5_000 - behindMs, bootId });
 		assert.equal(await readListingToRecord(root, fixedAt(20)), (await readWorktreeListing(root)).digest);
 		assert.equal(await readListingToRecord(root, fixedAt(21)), undefined);
+	});
+
+	test("an entry whose change time is exactly the margin before the content was fixed is too recent to record", async () => {
+		// An empty worktree spelled with a trailing separator, so its listing is read on this thread, where the change
+		// time of its only entry, the folder itself, is set to a whole millisecond ten seconds ago.
+		const root = mkdtempSync(join(tmpdir(), "atomic-worktree-changes-"));
+		tempDirs.push(root);
+		const mountPoint = `${root}${sep}`;
+		const changedAtMs = Date.now() - 10_000;
+		changeTime.of = { path: mountPoint, ctimeNs: BigInt(changedAtMs) * 1_000_000n };
+		const clock = await readClock();
+		const fixedAt = (wallMs: number) => ({ ...clock, wallMs });
+		assert.equal(await readListingToRecord(mountPoint, fixedAt(changedAtMs + CHANGE_TIME_MARGIN_MS)), undefined);
+		assert.equal(
+			await readListingToRecord(mountPoint, fixedAt(changedAtMs + CHANGE_TIME_MARGIN_MS + 1)),
+			(await readWorktreeListing(mountPoint)).digest,
+		);
 	});
 
 	test("the boot a clock reading names is this boot of the machine", async () => {

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -25,6 +25,8 @@ const io = vi.hoisted(() => ({
 		| { readonly matches: (path: string) => boolean; readonly code: string; readonly before?: (path: string) => void }
 		| undefined,
 	refused: [] as string[],
+	/** Runs right before each `lstat` of `path`. */
+	lstatOf: undefined as { readonly path: string; readonly run: () => void } | undefined,
 }));
 vi.mock("node:fs/promises", async (original) => {
 	const fs = await original<typeof import("node:fs/promises")>();
@@ -39,6 +41,11 @@ vi.mock("node:fs/promises", async (original) => {
 			}
 			return fs.link(from, to);
 		}) as typeof fs.link,
+		lstat: ((path: string, options?: unknown) => {
+			const hook = io.lstatOf;
+			if (hook && String(path) === hook.path) hook.run();
+			return fs.lstat(path, options as never);
+		}) as typeof fs.lstat,
 	};
 });
 
@@ -49,6 +56,7 @@ const roots: string[] = [];
 
 afterEach(() => {
 	io.linkInto = undefined;
+	io.lstatOf = undefined;
 	io.refused.length = 0;
 	for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
@@ -167,6 +175,34 @@ describe("a restore installs the new image only where nothing else is at its pat
 				`file took its place at "${env.imageB}". Nothing was mounted or deleted. Check the files at both names: keep ` +
 				`the one that holds your work at "${env.imageB}", then retry.`,
 		);
+	});
+
+	test("an image aside that another file replaced is never moved into the image's path, even for a moment", async () => {
+		const env = await behindHead();
+		let aside = "";
+		let replacement = Buffer.alloc(0);
+		io.linkInto = {
+			matches: (path) => path === env.imageB,
+			code: "ENOTSUP",
+			before: () => {
+				aside = join(dirname(env.imageB), asideNames(env.imageB)[0]!);
+				replacement = readFileSync(aside);
+				rmSync(aside);
+				writeFileSync(aside, replacement);
+				// Were the restore to move that file to the image's path and look at it there, another program would take
+				// the name aside first, so the file could not go back.
+				io.lstatOf = {
+					path: env.imageB,
+					run: () => {
+						if (!existsSync(aside)) writeFileSync(aside, "another program's file\n");
+					},
+				};
+			},
+		};
+		const error = await refusal(restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }));
+		assert.equal(error.code, "chain-conflict");
+		assert.equal(existsSync(env.imageB), false, "nothing was put at the image's path");
+		assert.deepEqual(readFileSync(aside), replacement, "the file aside is where it was");
 	});
 
 	test("a folder that has another disk image mounted is refused, naming the image", async () => {
