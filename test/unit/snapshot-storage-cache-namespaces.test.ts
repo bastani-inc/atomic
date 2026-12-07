@@ -280,6 +280,87 @@ describe("snapshot read-through cache keys and per-location namespaces", () => {
 		);
 	});
 
+	it("trims trailing slashes on Azure and GCS endpoints identically and in linear time", async () => {
+		const plain = await openSnapshotObjectStore({
+			url: "az://account1/snapshots/team",
+			env: {},
+			azure: { endpoint: "http://127.0.0.1:10000/account1" },
+		});
+		const trailing = await openSnapshotObjectStore({
+			url: "az://account1/snapshots/team",
+			env: {},
+			azure: { endpoint: "http://127.0.0.1:10000/account1///" },
+		});
+		const fromConn = await openSnapshotObjectStore({
+			url: "az://account1/snapshots/team",
+			env: {
+				AZURE_STORAGE_CONNECTION_STRING:
+					"AccountName=account1;BlobEndpoint=http://127.0.0.1:10000/account1///;SharedAccessSignature=sv=2023-11-03",
+			},
+		});
+		const gcsPlain = await openSnapshotObjectStore({
+			url: "gs://snapshots/team",
+			env: {},
+			gcs: { endpoint: "http://127.0.0.1:4443" },
+		});
+		const gcsTrailing = await openSnapshotObjectStore({
+			url: "gs://snapshots/team",
+			env: { STORAGE_EMULATOR_HOST: "http://127.0.0.1:4443///" },
+		});
+		try {
+			assert.equal(plain.cacheNamespace, "http://127.0.0.1:10000/account1");
+			assert.equal(trailing.cacheNamespace, "http://127.0.0.1:10000/account1");
+			assert.equal(fromConn.cacheNamespace, "http://127.0.0.1:10000/account1");
+			assert.equal(gcsPlain.cacheNamespace, "http://127.0.0.1:4443");
+			assert.equal(gcsTrailing.cacheNamespace, "http://127.0.0.1:4443");
+		} finally {
+			await plain.close();
+			await trailing.close();
+			await fromConn.close();
+			await gcsPlain.close();
+			await gcsTrailing.close();
+		}
+
+		const adversarial = `https://example.invalid/${"/".repeat(80_000)}x`;
+		const LINEAR_ENDPOINT_CPU_BUDGET_US = 250_000;
+
+		const azureCpuStart = process.cpuUsage();
+		const azureStore = await openSnapshotObjectStore({
+			url: "az://account1/snapshots/team",
+			env: {},
+			azure: { endpoint: adversarial },
+		});
+		const azureCpu = process.cpuUsage(azureCpuStart);
+		const azureCpuUs = azureCpu.user + azureCpu.system;
+		try {
+			assert.equal(azureStore.cacheNamespace, adversarial);
+		} finally {
+			await azureStore.close();
+		}
+		assert.ok(
+			azureCpuUs < LINEAR_ENDPOINT_CPU_BUDGET_US,
+			`Expected linear-time Azure endpoint normalization (< ${LINEAR_ENDPOINT_CPU_BUDGET_US} us CPU), took ${azureCpuUs} us`,
+		);
+
+		const gcsCpuStart = process.cpuUsage();
+		const gcsStore = await openSnapshotObjectStore({
+			url: "gs://snapshots/team",
+			env: {},
+			gcs: { endpoint: adversarial },
+		});
+		const gcsCpu = process.cpuUsage(gcsCpuStart);
+		const gcsCpuUs = gcsCpu.user + gcsCpu.system;
+		try {
+			assert.equal(gcsStore.cacheNamespace, adversarial);
+		} finally {
+			await gcsStore.close();
+		}
+		assert.ok(
+			gcsCpuUs < LINEAR_ENDPOINT_CPU_BUDGET_US,
+			`Expected linear-time GCS endpoint normalization (< ${LINEAR_ENDPOINT_CPU_BUDGET_US} us CPU), took ${gcsCpuUs} us`,
+		);
+	});
+
 	it("does not serve cached plaintext to a configuration without the client-side encryption key", async () => {
 		const cacheDir = join(tempDir, "shared-cache");
 		const origin = new LocalSnapshotObjectStore(join(tempDir, "origin"));

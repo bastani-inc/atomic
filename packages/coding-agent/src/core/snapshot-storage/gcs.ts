@@ -206,6 +206,12 @@ function parseGcsErrorMessage(text: string, status: number): string {
 	return text.trim() || `GCS returned HTTP ${status}`;
 }
 
+function trimTrailingSlashes(value: string): string {
+	let end = value.length;
+	while (end > 0 && value.charCodeAt(end - 1) === 0x2f) end -= 1;
+	return end === value.length ? value : value.slice(0, end);
+}
+
 export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 	readonly storageType = "gcs" as const;
 	readonly url: string;
@@ -249,7 +255,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 		const env = options.env ?? process.env;
 		const emulatorHost = env.STORAGE_EMULATOR_HOST?.trim();
 		const explicitEndpoint = options.gcs?.endpoint?.trim();
-		this.apiBaseUrl = (explicitEndpoint || emulatorHost || GCS_DEFAULT_ENDPOINT).replace(/\/+$/u, "");
+		this.apiBaseUrl = trimTrailingSlashes(explicitEndpoint || emulatorHost || GCS_DEFAULT_ENDPOINT);
 		this.isEmulator = Boolean(emulatorHost) || Boolean(explicitEndpoint?.startsWith("http://"));
 		this.proxy = resolveSnapshotProxy(this.apiBaseUrl, { proxyUrl: options.proxyUrl, env });
 		this.cacheNamespace = this.apiBaseUrl;
