@@ -372,7 +372,7 @@ Keep the following PowerShell-specific details in mind:
 - A shell command started by `bash` or `powershell`, including one that yielded to the background after the default wait.
 - A slow `history://` `read` or `search` task (with an ID such as `history-3`).
 
-Pass the task ID returned by the tool, not an OS process ID. `kill` never stops subagents or another session's tasks. Stopping a history task replies `History search <id> was stopped; it no longer reads the session store.` and sends no completion notice.
+Pass the task ID returned by the tool, not an OS process ID. `kill` never stops subagents or another session's tasks. Stopping a history task replies `History search <id> was stopped; its result won't be delivered.` and sends no completion notice. A search stuck on a store that stopped answering may go on waiting for it after that, but nothing it finds is delivered.
 
 For a shell task, `kill` returns the cancellation decision plus execution and cleanup state. A cancellation request doesn't guarantee immediate exit; repeated calls preserve the first decision, finished tasks keep their outcome, and cleanup errors are reported explicitly. See [Background tasks](/background-tasks).
 

@@ -366,7 +366,7 @@ export class HistoryTaskRegistry {
 		task.controller.abort(new Error("Stopped by kill"));
 		const outcome = await task.settled;
 		return outcome.kind === "cancelled"
-			? `History ${task.kind} ${id} was stopped; it no longer reads the session store.`
+			? `History ${task.kind} ${id} was stopped; its result won't be delivered.`
 			: `History ${task.kind} ${id} ${outcomePhrase(outcome)} before it could be stopped.`;
 	}
 
