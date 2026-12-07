@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, sep } from "node:path";
+import { basename, join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
 import {
@@ -45,18 +45,34 @@ import {
 
 /** Edges of storing a diff in layers that the round-trip and save tests don't reach. */
 
-/** While `opened` is set, every file opened through node:fs/promises, and whether it was closed. */
-const files = vi.hoisted(() => ({ opened: undefined as { path: string; closed: boolean }[] | undefined }));
+type FileHandle = Awaited<ReturnType<typeof import("node:fs/promises").open>>;
+/**
+ * While `opened` is set, every file opened through node:fs/promises, and whether it was closed. While `reads` is set,
+ * it answers every positional read of a file opened then, given the file's path and its real handle.
+ */
+const files = vi.hoisted(() => ({
+	opened: undefined as { path: string; closed: boolean }[] | undefined,
+	reads: undefined as
+		| ((
+				path: string,
+				handle: FileHandle,
+				buffer: Buffer,
+				offset: number,
+				length: number,
+				position: number,
+		  ) => Promise<{ bytesRead: number; buffer: Buffer }>)
+		| undefined,
+}));
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const original = await importOriginal<typeof import("node:fs/promises")>();
 	return {
 		...original,
 		open: async (...args: Parameters<typeof original.open>) => {
 			const handle = await original.open(...args);
-			const opened = files.opened;
-			if (opened === undefined) return handle;
+			const { opened, reads } = files;
+			if (opened === undefined && reads === undefined) return handle;
 			const entry = { path: String(args[0]), closed: false };
-			opened.push(entry);
+			opened?.push(entry);
 			return new Proxy(handle, {
 				get(target, property) {
 					if (property === "close") {
@@ -64,6 +80,10 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 							entry.closed = true;
 							await target.close();
 						};
+					}
+					if (property === "read" && reads !== undefined) {
+						return (buffer: Buffer, offset: number, length: number, position: number) =>
+							reads(entry.path, target, buffer, offset, length, position);
 					}
 					const value = Reflect.get(target, property, target);
 					return typeof value === "function" ? value.bind(target) : value;
@@ -413,6 +433,80 @@ describe("flattening a bucket for another storage location", () => {
 						`Snapshot bucket 0 SHA-256 mismatch after applying its layers (expected ${sha(base)}, got ${sha(expected)}).`,
 			);
 		} finally {
+			await store.close();
+		}
+	});
+
+	test("refuses the bucket's bytes when reading them back stops early or gives other bytes, even where the rest would be zeros", async () => {
+		const dir = tempDir();
+		const store = await openSnapshotObjectStore({ url: pathToFileURL(join(dir, "store")).toString() });
+		try {
+			// One layer holding the whole bucket, whose second block is zeros: a read back that stops after the first block
+			// and leaves the rest of the buffer zero-filled would give the bucket's own bytes.
+			const bytes = Buffer.concat([Buffer.alloc(BLOCK, 5), Buffer.alloc(BLOCK, 0)]);
+			const dataKey = `data/sha256/${sha(bytes).slice(0, 2)}/${sha(bytes)}`;
+			await store.putIfAbsent(dataKey, bytes, { sha256: sha(bytes), size: bytes.byteLength });
+			const ranges = [{ offset: 0, length: 2 * BLOCK }];
+			const bucket: BlockdiffManifestBucket = {
+				bucket: 0,
+				ranges,
+				rawSha256: sha(bytes),
+				rawBytes: 2 * BLOCK,
+				layers: [
+					{
+						ranges,
+						dataKey,
+						dataSha256: sha(bytes),
+						dataBytes: bytes.byteLength,
+						encoding: "none",
+						rawSha256: sha(bytes),
+						rawBytes: bytes.byteLength,
+						generation: 1,
+					},
+				],
+			};
+			const flatten = () => flattenBucket(store, bucket, { tempDir: dir, compression: "none", generation: 1 });
+			const combined = (path: string) => basename(path).startsWith(`flatten-${bucket.bucket}-`);
+			const flatLayers = () => readdirSync(dir).filter((name) => name.startsWith("layer-flat-"));
+
+			files.reads = (path, handle, buffer, offset, length, position) =>
+				handle.read(
+					buffer,
+					offset,
+					combined(path) ? Math.max(0, Math.min(length, BLOCK - position)) : length,
+					position,
+				);
+			await assert.rejects(
+				flatten(),
+				(error) =>
+					isSnapshotError(error) &&
+					error.code === "corrupt" &&
+					error.message ===
+						`Snapshot bucket 0 ended after ${BLOCK} of its ${2 * BLOCK} bytes while its layers were being combined.`,
+			);
+			assert.deepEqual(flatLayers(), []);
+
+			files.reads = async (path, handle, buffer, offset, length, position) => {
+				const read = await handle.read(buffer, offset, length, position);
+				if (combined(path) && read.bytesRead > 0) buffer[offset] = 6;
+				return read;
+			};
+			const changed = Buffer.from(bytes);
+			changed[0] = 6;
+			await assert.rejects(
+				flatten(),
+				(error) =>
+					isSnapshotError(error) &&
+					error.code === "corrupt" &&
+					error.message ===
+						`Snapshot bucket 0 SHA-256 mismatch after combining its layers (expected ${sha(bytes)}, got ${sha(changed)}).`,
+			);
+			assert.deepEqual(flatLayers(), []);
+
+			files.reads = undefined;
+			assert.deepEqual(readFileSync((await flatten()).filePath), bytes);
+		} finally {
+			files.reads = undefined;
 			await store.close();
 		}
 	});
