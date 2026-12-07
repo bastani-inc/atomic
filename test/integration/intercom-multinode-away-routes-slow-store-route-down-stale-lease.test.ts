@@ -49,13 +49,19 @@ test(
 		assert.deepEqual(log.outcomes, []);
 
 		await harness.startBroker("b");
+		let permanentRefusal: string | undefined;
 		await vi.waitFor(
 			async () => {
 				const replied = await reply(recipientOnA, ids.asker, askId);
+				if (!replied.delivered && replied.reasonCode !== "route_unavailable") {
+					permanentRefusal = replied.reason ?? "permanent refusal";
+					return;
+				}
 				assert.equal(replied.delivered, true, replied.reason);
 			},
 			{ timeout: WAIT.timeout, interval: 500 },
 		);
+		assert.equal(permanentRefusal, undefined, permanentRefusal);
 		await vi.waitFor(() => assert.deepEqual(log.outcomes, ["reply"]), WAIT);
 		// With every broker up, a reply no route authorizes is refused for good.
 		const bystander = await harness.connect("a", unique("bystander"), { group: asker.group });
