@@ -42,17 +42,25 @@ import {
 
 /**
  * What the file system answers differently in a test: a folder whose write check answers as a read-only file system
- * does, and folders that can't be looked at.
+ * does, and folders that can't be looked at. `opened`, while set, collects every file read or opened.
  */
 const fsFaults = vi.hoisted(() => ({
 	readOnlyFolder: undefined as string | undefined,
 	unreadable: undefined as ((path: string) => boolean) | undefined,
+	opened: undefined as string[] | undefined,
 }));
 
-vi.mock("node:fs/promises", async (importOriginal) => {
-	const actual = await importOriginal<typeof import("node:fs/promises")>();
+async function fsPromisesWithFaults(actual: typeof import("node:fs/promises")) {
 	return {
 		...actual,
+		readFile: (async (path: Parameters<typeof actual.readFile>[0], ...rest: unknown[]) => {
+			fsFaults.opened?.push(resolve(String(path)));
+			return (actual.readFile as (...args: unknown[]) => unknown)(path, ...rest);
+		}) as typeof actual.readFile,
+		open: (async (path: Parameters<typeof actual.open>[0], ...rest: unknown[]) => {
+			fsFaults.opened?.push(resolve(String(path)));
+			return (actual.open as (...args: unknown[]) => unknown)(path, ...rest);
+		}) as typeof actual.open,
 		access: (async (path: Parameters<typeof actual.access>[0], mode?: number) => {
 			if (resolve(String(path)) === fsFaults.readOnlyFolder && mode === actual.constants.W_OK) {
 				throw Object.assign(new Error(`EROFS: read-only file system, access '${String(path)}'`), {
@@ -75,11 +83,19 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 			return (actual.stat as (...args: unknown[]) => unknown)(path, ...rest);
 		}) as typeof actual.stat,
 	};
-});
+}
+
+vi.mock("node:fs/promises", async (importOriginal) =>
+	fsPromisesWithFaults(await importOriginal<typeof import("node:fs/promises")>()),
+);
+vi.mock("fs/promises", async (importOriginal) =>
+	fsPromisesWithFaults(await importOriginal<typeof import("node:fs/promises")>()),
+);
 
 afterEach(() => {
 	fsFaults.readOnlyFolder = undefined;
 	fsFaults.unreadable = undefined;
+	fsFaults.opened = undefined;
 	setCliSnapshotFlags(undefined);
 	vi.unstubAllEnvs();
 	removeSnapshotSandboxes();
@@ -638,6 +654,28 @@ describe("resolving snapshot settings", () => {
 		assert.equal(config.chainSource, "cli");
 	});
 
+	test("opens no settings file when the settings sources leave out the global and the project settings", async () => {
+		const sandbox = createSnapshotSandbox("atomic-settings-");
+		const cwd = sandbox.mount("work");
+		writeJson(join(sandbox.agentDir, "settings.json"), { snapshots: { chain: "global-chain" } });
+		writeJson(join(cwd, ".atomic", "settings.json"), { snapshots: { chain: "project-chain" } });
+		new ProjectTrustStore(sandbox.agentDir).set(cwd, true);
+		fsFaults.opened = [];
+		const config = await resolveEffectiveSnapshotConfig({
+			cwd,
+			agentDir: sandbox.agentDir,
+			env: { [SOURCES]: "env,flags" },
+			requireStorageWhenEnabled: false,
+		});
+		const opened = fsFaults.opened;
+		fsFaults.opened = undefined;
+		assert.equal(config.chainSource, "default");
+		assert.deepEqual(
+			opened.filter((path) => path.endsWith("settings.json")),
+			[],
+		);
+	});
+
 	describe("of a project", () => {
 		function project(sandbox: SnapshotSandbox) {
 			const cwd = sandbox.mount("work");
@@ -689,6 +727,14 @@ describe("resolving snapshot settings", () => {
 			const cwd = project(sandbox);
 			new ProjectTrustStore(sandbox.agentDir).set(cwd, true);
 			assert.equal(await chainOf(sandbox, cwd, { [SOURCES]: "project" }), "project-chain");
+		});
+
+		test("take the settings sources from the environment given, not the process's", async () => {
+			const sandbox = createSnapshotSandbox("atomic-settings-");
+			const cwd = project(sandbox);
+			new ProjectTrustStore(sandbox.agentDir).set(cwd, true);
+			vi.stubEnv(SOURCES, "global");
+			assert.equal(await chainOf(sandbox, cwd, {}), "project-chain");
 		});
 
 		test("the global settings count when only they are allowed", async () => {

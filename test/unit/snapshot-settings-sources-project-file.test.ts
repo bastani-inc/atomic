@@ -94,3 +94,28 @@ describe.skipIf(process.platform === "win32")(
 		);
 	},
 );
+
+describe.skipIf(process.platform === "win32")(
+	"a global settings file the settings sources leave out, with the project's (needs named pipes)",
+	() => {
+		it(
+			"isn't opened",
+			async () => {
+				const root = mkdtempSync(join(tmpdir(), "atomic-sources-global-file-"));
+				dirs.push(root);
+				const cwd = join(root, "project");
+				const agentDir = join(root, "agent");
+				mkdirSync(cwd, { recursive: true });
+				mkdirSync(agentDir, { recursive: true });
+				const made = spawnSync("mkfifo", [join(agentDir, "settings.json")]);
+				assert.equal(made.status, 0, String(made.stderr));
+
+				const finished = await status(root, cwd, agentDir, "env,flags");
+				assert.equal(finished.code, 0, finished.stderr);
+				const report = JSON.parse(finished.stdout) as Record<string, unknown>;
+				assert.deepEqual([report.on, report.source, report.configError], [false, "default", null]);
+			},
+			DEADLINE_MS + 10_000,
+		);
+	},
+);

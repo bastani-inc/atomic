@@ -19,6 +19,7 @@ import {
 	prepareSnapshotBaseInternal as prepareSnapshotBase,
 	readChainMarker,
 	resolveWorktreeStateDir,
+	type SnapshotCheckpointContext,
 	type SnapshotMountContext,
 	type SnapshotMountController,
 	type SnapshotSaveEvent,
@@ -240,6 +241,44 @@ describe("a save whose new chunks share their bytes", () => {
 		assert.equal(manifest.diff.chunks.length, 2);
 		assert.equal(second!.dataKey, first!.dataKey, "one object holds both chunks");
 		assert.equal(saved.uploadedBytes, first!.dataBytes);
+	});
+});
+
+describe("what a save records and tells the mount controller", () => {
+	test("records that the image file holds the generation it saved", async () => {
+		const env = await savedChain();
+		assert.equal((await readChainMarker(env.stateDir))?.imageGeneration, 1);
+		writeImageBlock(env.imageA, BLOCK * 6, 0xb1);
+		const gen2 = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		if (!gen2.saved) throw gen2.error;
+		assert.equal((await readChainMarker(env.stateDir))?.imageGeneration, 2);
+	});
+
+	test("names the chain the worktree holds only for a save that writes another chain", async () => {
+		const mock = createMockMount();
+		const checkpoints: SnapshotCheckpointContext[] = [];
+		const controller: SnapshotMountController = {
+			...mock.controller,
+			checkpoint: async (context) => {
+				checkpoints.push(context);
+				return mock.controller.checkpoint!(context);
+			},
+		};
+		const env = await savedChain(controller);
+		writeImageBlock(env.imageA, BLOCK * 6, 0xb2);
+		const own = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		if (!own.saved) throw own.error;
+		writeImageBlock(env.imageA, BLOCK * 7, 0xb3);
+		const fork = await saveSnapshot({ cwd: env.mountA, chain: "paths-fork", newChain: true, ...env.common });
+		if (!fork.saved) throw fork.error;
+		assert.deepEqual(
+			checkpoints.map((context) => [context.chain, context.restoreChain]),
+			[
+				[CHAIN, undefined],
+				[CHAIN, undefined],
+				["paths-fork", CHAIN],
+			],
+		);
 	});
 });
 
