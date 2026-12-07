@@ -4975,8 +4975,9 @@ export function detachCopyCommand(
 /**
  * PowerShell that detaches a read-only copy a restore of files attached at `folder` on Windows: checks again that the
  * image has one record, attached, on one disk Windows reports read-only (`WRITABLE`, exit 3, or `UNVERIFIED`, exit 4,
- * otherwise, and nothing changes), removes the folder's mount of that disk, detaches the image, and fails unless
- * Windows then reports the image detached. Only the copy's own disk is touched.
+ * otherwise, and nothing changes; any other failure of that check fails before `VERIFIED` is printed), prints
+ * `VERIFIED`, removes the folder's mount of that disk, detaches the image, and fails unless Windows then reports the
+ * image detached. Only the copy's own disk is touched.
  */
 function windowsDetachCopyScript(imagePath: string, folder: string): string {
 	return [
@@ -4990,6 +4991,8 @@ function windowsDetachCopyScript(imagePath: string, folder: string): string {
 		"$disks = @($imgs[0] | Get-Disk)",
 		"if ($disks.Count -ne 1 -or $disks[0].IsReadOnly -isnot [bool]) { Write-Output 'UNVERIFIED'; exit 4 }",
 		"if (-not $disks[0].IsReadOnly) { Write-Output 'WRITABLE'; exit 3 }",
+		// From here on it is the copy, attached read-only: a failure says so with `VERIFIED` before it.
+		"Write-Output 'VERIFIED'",
 		"foreach ($part in @(Get-Partition -DiskNumber $disks[0].Number -ErrorAction SilentlyContinue)) { if (@($part.AccessPaths) -icontains $mp) { Remove-PartitionAccessPath -InputObject $part -AccessPath $mp -ErrorAction SilentlyContinue } }",
 		"Dismount-DiskImage -ImagePath $img | Out-Null",
 		// Detached only when Windows says so of the image itself.
@@ -5076,10 +5079,14 @@ export async function detachLeftoverReadOnlyCopy(
 		}
 		if (answer !== "ATTACHED") return false;
 		const detached = await powershell(windowsDetachCopyScript(imagePath, folder));
-		const said = detached.stdout.trim().split(/\r?\n/u).at(-1);
-		if (detached.exitCode === 3 && said === "WRITABLE") refuse("is attached writable, not as a read-only copy");
-		if (detached.exitCode === 4 && said === "UNVERIFIED") {
-			refuse("can't be checked (Windows doesn't say plainly that it is the copy, attached read-only)");
+		const said = detached.stdout.trim().split(/\r?\n/u);
+		if (detached.exitCode === 3 && said.at(-1) === "WRITABLE")
+			refuse("is attached writable, not as a read-only copy");
+		if (detached.exitCode !== 0 && !said.includes("VERIFIED")) {
+			// The check before anything changed didn't finish: nothing is known to be the copy.
+			refuse(
+				`can't be checked (${detached.exitCode === 4 ? "Windows doesn't say plainly that it is the copy, attached read-only" : detached.stderr.trim() || detached.stdout.trim() || `exit ${detached.exitCode}`})`,
+			);
 		}
 		if (detached.exitCode !== 0) {
 			refuse(`couldn't be detached (${detached.stderr.trim() || detached.stdout.trim()})`, true);

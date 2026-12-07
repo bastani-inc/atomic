@@ -253,7 +253,7 @@ async function detachLeftoverStaging(stateDir: string): Promise<LeftoverRestoreC
 				// Only the restore's own copy, identified as such, is to be detached by hand; anything else is to be looked at.
 				const advice =
 					error instanceof LeftoverCopyRefusal && error.detachable
-						? `To detach it, run \`${detachCopyCommand(folder, imagePath)}\`, then remove "${staging}".`
+						? `To detach it, run \`${detachCopyCommand(folder, imagePath)}\`. Leave the folder in place: the next session here, or \`atomic snapshots status\`, checks it again and removes it only when that is safe.`
 						: `To see what is attached there, run \`${inspectCopyCommand(folder, imagePath)}\`.`;
 				leftovers.push({
 					folder,
