@@ -1,3 +1,0 @@
-### Fixed
-
-- Indexing what a session just saved for history searches now runs only the index merges that the saved text itself owes. It used to go on merging the index's older segments for up to 16 more transactions after every save, which on a large index wrote megabytes to the database for each small save. With 30 subagents saving and searching at once on a 2.8 GB indexed store, the 95th percentile of a search went from 23-48 s to 13 s over 16 minutes. The background catch-up and `atomic storage index` still merge the older segments, at their own pace ([#7436](https://github.com/bastani-inc/atomic/issues/7436)).

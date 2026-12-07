@@ -1,4 +1,0 @@
-### Fixed
-
-- A case-insensitive `search` for a literal pattern folds case as the same search for a regular expression does, by Unicode's simple case folding, as ripgrep does, in `history://` sessions and in other searchable text such as `tool-output://`: the Kelvin sign matches `k`, the long s matches `s`, a final sigma matches sigma, and a dotted capital I no longer matches `i`. It lowered case instead, so a literal search could miss what the regular expression found, or find what the history search index rules out ([#7116](https://github.com/bastani-inc/atomic/issues/7116))
-- A `search` of `tool-output://` and other searchable text reads past a NUL character. The native search treated text with a NUL as a binary file and stopped there, so matches after it were missing ([#7116](https://github.com/bastani-inc/atomic/issues/7116))

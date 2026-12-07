@@ -1,3 +1,0 @@
-### Fixed
-
-- A `history://` search no longer gets slower with the search index when its text is in most entries. Where the index names more than a tenth of a stretch of entries as possible matches, the search reads that stretch in order, as it reads entries the index doesn't cover, and asks the index again after 1,024 entries. Before, it read each of them by name: with 8 searches at a time across 200 indexed sessions, for two words that most tool outputs held, each search took 11% longer at p50, and 14% at p95, than the same search without the index. A search for text in a few entries still reads only those ([#7116](https://github.com/bastani-inc/atomic/issues/7116))

@@ -1,3 +1,0 @@
-### Changed
-
-- Behavior change: Intercom messages that arrive while an interactive main session is busy now reach it as one steering batch at its next step, after at most 30 s, the same way task notices do, not only when the session next becomes idle. The session checks its waiting messages every half second. A session that stays busy, for example one answering notices from many subagents, used to save such messages and never show them; in a smoke test with 100 subagents for 20 minutes, 844 of 963 saved progress updates never reached the model ([#7328](https://github.com/bastani-inc/atomic/pull/7328))

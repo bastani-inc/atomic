@@ -1,3 +1,0 @@
-### Fixed
-
-- `subagent({ action: "wait", id })`, from a tool call or a codemode script, takes the ids `resume` takes: the subagent's child id `<runId>:<index>`, its Intercom name, or the id of a run that launched only that subagent. A task id still waits for that exact task; a child id, Intercom name or run id waits for the latest task the subagent ran as, a resumed one that already finished too. A subagent with no task to wait for, such as a paused one after its session reopens, is reported with how to resume it, and an id that names no task or subagent says which ids a wait takes, instead of a bare `UnknownTask` ([#7405](https://github.com/bastani-inc/atomic/pull/7405))

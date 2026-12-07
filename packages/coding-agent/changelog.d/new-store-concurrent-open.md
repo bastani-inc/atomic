@@ -1,3 +1,0 @@
-### Fixed
-
-- On macOS, Atomic processes that open a new session store at the same moment, such as several `atomic --import` runs or a first launch, no longer fail with `Storage unavailable: … disk I/O error`. Resolving the database file's path opened the file and closed it again, which on macOS ended every SQLite lock that process held on the store, so another process could delete the journal of a write in progress. Atomic now resolves the path without opening the file. A process that opens its store again, for example to read it on a second connection, also keeps its hold on the store, so offline chunk maintenance can no longer start while that process still uses it ([#7391](https://github.com/bastani-inc/atomic/pull/7391))

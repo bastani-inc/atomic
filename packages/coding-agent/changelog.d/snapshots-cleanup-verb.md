@@ -1,0 +1,3 @@
+### Breaking Changes
+
+- `atomic snapshots collect`, from 0.11.0-alpha.1 and 0.11.0-alpha.2, is now `atomic snapshots cleanup`, with the same options plus `-n` for `--dry-run`, as `atomic storage cleanup` has. `atomic snapshots collect` is an unknown command that runs nothing and exits `2`. When another cleanup holds the storage lock, `cleanup` exits `3` and says that no snapshot data was deleted, where `collect` exited `0`; with `--json`, its `skipReason` is `another-cleanup-running`. In the SDK, `RemoveSnapshotChainReport.collectCommand` is now `cleanupCommand` ([#7553](https://github.com/bastani-inc/atomic/pull/7553))

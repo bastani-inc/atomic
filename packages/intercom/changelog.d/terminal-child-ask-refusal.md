@@ -1,3 +1,0 @@
-### Fixed
-
-- An `ask` to a subagent whose run ended, in a session that can't wake it for one (such as a subagent of an `atomic -p` run), now says when the subagent finished, when the broker saw it end, that its result reaches the session that launched it as its completion notice, and the call that session can make to ask it more: `subagent({ action: "resume", id, message })`, with the subagent's Intercom name as `id`. It used to say only `Target noninteractive child is terminal and cannot reply; launch a fresh child with explicit context` ([#7310](https://github.com/bastani-inc/atomic/pull/7310))
