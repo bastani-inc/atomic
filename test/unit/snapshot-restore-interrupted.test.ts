@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
+	chmodSync,
 	copyFileSync,
 	existsSync,
 	mkdirSync,
@@ -21,6 +22,7 @@ import {
 	initSnapshotWorktree,
 	prepareSnapshotBaseInternal as prepareSnapshotBase,
 	restoreSnapshot,
+	restoreSnapshotInternal,
 	SnapshotError,
 	type SnapshotMountController,
 	saveSnapshot,
@@ -204,7 +206,7 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 
 		await assert.rejects(
 			restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
-			(error) => error instanceof SnapshotError && error.code === "chain-conflict",
+			(error) => error instanceof SnapshotError && error.code === "chain-conflict" && error.retryable === false,
 		);
 		assert.deepEqual(blockOf(env.imageB, BLOCK * 3), Buffer.alloc(BLOCK, 0x77));
 	});
@@ -236,11 +238,82 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 			(error) =>
 				error instanceof SnapshotError &&
 				error.code === "chain-conflict" &&
-				error.message.includes(`The image at that path is the restored generation 2 of chain "${CHAIN}"`) &&
-				error.message.includes(`your previous image is kept at "${backup}"`),
+				error.retryable === false &&
+				error.message ===
+					`An earlier restore into "${env.imageB}" was interrupted. The image at that path is the restored generation 2 ` +
+						`of chain "${CHAIN}", changed since that restore placed it; your previous image is kept at "${backup}". Keep ` +
+						`the one you want at "${env.imageB}", delete the other, then retry, or pass --force (force: true) to restore ` +
+						`over "${env.imageB}" and delete "${backup}".`,
 		);
 		assert.deepEqual(blockOf(env.imageB, BLOCK * 5), Buffer.alloc(BLOCK, 0x55));
 		assert.deepEqual(readFileSync(backup), backupBytes);
+		assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, backup);
+
+		// Opening a session keeps both and says so, without refusing.
+		const kept = await restoreSnapshotInternal({
+			cwd: env.workB,
+			chain: CHAIN,
+			allowOverwrite: false,
+			...env.common,
+		});
+		assert.equal(kept.status, "conversation-only");
+		if (kept.status !== "conversation-only") return;
+		assert.equal(kept.why, "kept");
+		assert.ok(kept.message.startsWith(`An earlier restore into "${env.imageB}" was interrupted.`), kept.message);
+		assert.deepEqual(readFileSync(backup), backupBytes);
+	});
+
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"an image an earlier restore names aside that can't be looked at is neither moved nor deleted, and the refusal says why",
+		async () => {
+			const env = await behindHeadWorktree();
+			const locked = join(env.root, "locked");
+			mkdirSync(locked);
+			const backup = join(locked, `.atomic-restore-prev-1-${randomUUID()}${extname(env.imageB)}`);
+			writeFileSync(backup, "an image");
+			await writeRestoreMarker(env.stateDir, {
+				version: 2,
+				chain: CHAIN,
+				snapshotId: "snap-locked",
+				generation: 2,
+				targetImagePath: env.imageB,
+				backupImagePath: backup,
+				phase: "swapping",
+				startedAt: new Date().toISOString(),
+			});
+			chmodSync(locked, 0o000);
+			try {
+				await assert.rejects(
+					restoreSnapshot({ cwd: env.workB, chain: CHAIN, force: true, ...env.common }),
+					(error) =>
+						error instanceof SnapshotError &&
+						error.code === "chain-conflict" &&
+						error.message.startsWith(
+							`An earlier restore into "${env.imageB}" names "${backup}" as the image it moved aside, but it can't be inspected (EACCES`,
+						),
+				);
+			} finally {
+				chmodSync(locked, 0o700);
+			}
+			assert.equal(readFileSync(backup, "utf8"), "an image");
+		},
+	);
+
+	test("a forced retry that fails before it swaps keeps the image aside named by the earlier restore's record", async () => {
+		const env = await behindHeadWorktree();
+		const backup = await crashAfterInstall(env);
+		writeBlock(env.imageB, BLOCK * 5, 0x55);
+		// The data of the head the retry restores is gone, so it fails while downloading.
+		const store = join(env.root, "store");
+		const head = JSON.parse(readFileSync(join(store, "heads", `${CHAIN}.json`), "utf8")) as { manifestKey: string };
+		const manifest = JSON.parse(readFileSync(join(store, head.manifestKey), "utf8")) as {
+			diff: { chunks: { dataKey: string }[] };
+		};
+		for (const chunk of manifest.diff.chunks) rmSync(join(store, chunk.dataKey), { force: true });
+
+		await assert.rejects(restoreSnapshot({ cwd: env.workB, chain: CHAIN, force: true, ...env.common }));
+
+		assert.equal(existsSync(backup), true);
 		assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, backup);
 	});
 
@@ -290,6 +363,99 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 		assert.equal(await readRestoreMarker(env.stateDir), undefined);
 	});
 
+	/** Leaves worktree B as a restore that crashed right after moving its image aside, the marker given `fields`. */
+	async function crashAfterMoveAside(
+		env: Awaited<ReturnType<typeof behindHeadWorktree>>,
+		fields: { readonly originalClean?: boolean } = {},
+	): Promise<Buffer> {
+		await env.mount.controller.unmount({ imagePath: env.imageB, mountPoint: env.workB, format: "xfs-raw" });
+		const original = readFileSync(env.imageB);
+		const originalStamp = await readBackingFileStamp(env.imageB);
+		const backup = join(dirname(env.imageB), `.atomic-restore-prev-1-${randomUUID()}${extname(env.imageB)}`);
+		renameSync(env.imageB, backup);
+		await writeRestoreMarker(env.stateDir, {
+			version: 2,
+			chain: CHAIN,
+			snapshotId: "snap-crashed",
+			generation: 2,
+			targetImagePath: env.imageB,
+			backupImagePath: backup,
+			phase: "swapping",
+			originalStamp,
+			originalClean: fields.originalClean ?? true,
+			startedAt: new Date().toISOString(),
+		});
+		// The worktree's record keeps no listing of its files, so only its record of the image can count it as saved.
+		const marker = JSON.parse(readFileSync(join(env.stateDir, "chain.json"), "utf8")) as Record<string, unknown>;
+		delete marker.worktreeListingDigest;
+		writeFileSync(join(env.stateDir, "chain.json"), JSON.stringify(marker));
+		return original;
+	}
+
+	test("a file that appeared where an image was moved aside is kept with that image, and both are named", async () => {
+		const env = await behindHeadWorktree();
+		const original = await crashAfterMoveAside(env);
+		writeFileSync(env.imageB, "another program's file\n");
+		const backup = join(dirname(env.imageB), backupsBeside(env.imageB)[0]!);
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+			(error) =>
+				error instanceof SnapshotError &&
+				error.code === "chain-conflict" &&
+				error.message ===
+					`An earlier restore into "${env.imageB}" was interrupted. The image at that path is the restored generation 2 ` +
+						`of chain "${CHAIN}", or a file that appeared there; your previous image is kept at "${backup}". Keep ` +
+						`the one you want at "${env.imageB}", delete the other, then retry, or pass --force (force: true) to restore ` +
+						`over "${env.imageB}" and delete "${backup}".`,
+		);
+		assert.equal(readFileSync(env.imageB, "utf8"), "another program's file\n");
+		assert.deepEqual(readFileSync(backup), original);
+	});
+
+	test("an original that wasn't saved clean is put back, and the retry refuses to replace it", async () => {
+		const env = await behindHeadWorktree();
+		const original = await crashAfterMoveAside(env, { originalClean: false });
+		const recorded = readFileSync(join(env.stateDir, "chain.json"));
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+			(error) => error instanceof SnapshotError && error.code === "chain-conflict" && error.retryable === false,
+		);
+		assert.deepEqual(readFileSync(env.imageB), original);
+		assert.deepEqual(backupsBeside(env.imageB), []);
+		assert.deepEqual(readFileSync(join(env.stateDir, "chain.json")), recorded);
+	});
+
+	test("an original put back into an image the worktree's record doesn't name leaves that record as it is", async () => {
+		const env = await behindHeadWorktree();
+		await crashAfterMoveAside(env);
+		const marker = JSON.parse(readFileSync(join(env.stateDir, "chain.json"), "utf8")) as { imagePath: string };
+		writeFileSync(
+			join(env.stateDir, "chain.json"),
+			JSON.stringify({ ...marker, imagePath: join(env.root, "another.img") }),
+		);
+		const recorded = readFileSync(join(env.stateDir, "chain.json"));
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, imagePath: env.imageB, ...env.common }),
+			(error) => error instanceof SnapshotError && error.code === "chain-conflict" && error.retryable === false,
+		);
+		assert.deepEqual(readFileSync(join(env.stateDir, "chain.json")), recorded);
+	});
+
+	test("an original put back for a worktree with no record of its own is kept, and the retry refuses to replace it", async () => {
+		const env = await behindHeadWorktree();
+		const original = await crashAfterMoveAside(env);
+		rmSync(join(env.stateDir, "chain.json"));
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+			(error) => error instanceof SnapshotError && error.code === "chain-conflict" && error.retryable === false,
+		);
+		assert.deepEqual(readFileSync(env.imageB), original);
+	});
+
 	test("an image aside that changed since it was moved is neither moved nor deleted", async () => {
 		const env = await behindHeadWorktree();
 		await env.mount.controller.unmount({ imagePath: env.imageB, mountPoint: env.workB, format: "xfs-raw" });
@@ -316,6 +482,7 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 			(error) =>
 				error instanceof SnapshotError &&
 				error.code === "chain-conflict" &&
+				error.retryable === false &&
 				error.message.includes(`"${backup}"`) &&
 				error.message.includes("nothing was moved or deleted"),
 		);
@@ -344,8 +511,62 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 		assert.equal(aside.length, 1);
 		assert.deepEqual(readFileSync(aside[0]!), original);
 		assert.deepEqual(blockOf(env.imageB, BLOCK * 7), Buffer.alloc(BLOCK, 0x7e));
-		assert.match(outcome.message, /your previous image is kept at/u);
+		assert.equal(outcome.error?.retryable, false);
+		assert.ok(
+			outcome.message.endsWith(
+				` The restored image stays at "${env.imageB}" because it may have been written to while mounted; your ` +
+					`previous image is kept at "${aside[0]}". Keep the one you want at "${env.imageB}", delete the other, then retry.`,
+			),
+			outcome.message,
+		);
 		assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, aside[0]);
+	});
+
+	test("a previous image put back that can't be mounted again keeps the record of the restore", async () => {
+		let failMounts = false;
+		const env = await behindHeadWorktree({ failMount: () => failMounts });
+		const original = readFileSync(env.imageB);
+		failMounts = true;
+
+		const outcome = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+
+		assert.equal(outcome.status, "conversation-only");
+		assert.deepEqual(readFileSync(env.imageB), original);
+		assert.deepEqual(backupsBeside(env.imageB), []);
+		assert.equal(env.mount.mounted.has(resolve(env.workB)), false);
+		assert.equal((await readRestoreMarker(env.stateDir))?.targetImagePath, env.imageB);
+	});
+
+	test("a restore that can't detach the image after a mount that failed without writing keeps both images and names both", async () => {
+		let failing = false;
+		let mountFailed = false;
+		const env = await behindHeadWorktree({
+			failMount: () => {
+				if (!failing) return false;
+				mountFailed = true;
+				return true;
+			},
+			failUnmount: () => mountFailed,
+		});
+		const original = readFileSync(env.imageB);
+		await env.mount.controller.unmount({ imagePath: env.imageB, mountPoint: env.workB, format: "xfs-raw" });
+		failing = true;
+
+		const outcome = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+
+		assert.equal(outcome.status, "conversation-only");
+		if (outcome.status !== "conversation-only") throw new Error("unreachable");
+		const aside = backupsBeside(env.imageB).map((name) => join(dirname(env.imageB), name));
+		assert.equal(aside.length, 1);
+		assert.deepEqual(readFileSync(aside[0]!), original);
+		assert.notDeepEqual(readFileSync(env.imageB), original);
+		assert.ok(
+			outcome.message.endsWith(
+				` The restored image stays at "${env.imageB}" because it may have been written to while mounted; your ` +
+					`previous image is kept at "${aside[0]}". Keep the one you want at "${env.imageB}", delete the other, then retry.`,
+			),
+			outcome.message,
+		);
 	});
 
 	test("a restore that can't detach the image after a failed mount removes nothing", async () => {
@@ -370,6 +591,72 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 		assert.deepEqual(blockOf(env.imageB, BLOCK * 7), Buffer.alloc(BLOCK, 0x7e));
 		assert.equal(aside.length, 1);
 		assert.deepEqual(readFileSync(aside[0]!), original);
+	});
+
+	test("a restore that recorded its image with nothing aside finishes on the next open", async () => {
+		const env = await behindHeadWorktree();
+		const done = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+		assert.equal(done.status, "restored");
+		await writeRestoreMarker(env.stateDir, {
+			version: 2,
+			chain: CHAIN,
+			snapshotId: "snap-finished",
+			generation: 2,
+			targetImagePath: env.imageB,
+			phase: "installed",
+			installedStamp: await readBackingFileStamp(env.imageB),
+			startedAt: new Date().toISOString(),
+		});
+
+		const reopened = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+
+		assert.equal(reopened.status, "current");
+		assert.equal(await readRestoreMarker(env.stateDir), undefined);
+	});
+
+	test("an image an earlier restore left aside is kept unless that restore finished with this worktree's record of the image", async () => {
+		const variants: [string, (marker: Record<string, unknown>) => Record<string, unknown> | undefined, string?][] = [
+			["the restore had not placed its image", (marker) => marker, "swapping"],
+			["the record is of another chain", (marker) => ({ ...marker, chain: "another-chain" })],
+			["the record is of another generation", (marker) => ({ ...marker, generation: 1 })],
+			[
+				"the record names another image",
+				(marker) => ({ ...marker, imagePath: `${String(marker.imagePath)}.other` }),
+			],
+			["the record keeps no stamp of the image", ({ imageStamp: _stamp, ...marker }) => marker],
+			["there is no record", () => undefined],
+		];
+		for (const [what, recordOf, phase] of variants) {
+			const env = await behindHeadWorktree();
+			const done = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+			assert.equal(done.status, "restored", what);
+			const leftover = join(dirname(env.imageB), `.atomic-restore-prev-1-${randomUUID()}${extname(env.imageB)}`);
+			copyFileSync(env.imageB, leftover);
+			await writeRestoreMarker(env.stateDir, {
+				version: 2,
+				chain: CHAIN,
+				snapshotId: "snap-finished",
+				generation: 2,
+				targetImagePath: env.imageB,
+				backupImagePath: leftover,
+				phase: phase === "swapping" ? "swapping" : "installed",
+				originalStamp: await readBackingFileStamp(leftover),
+				originalClean: false,
+				installedStamp: await readBackingFileStamp(leftover),
+				startedAt: new Date().toISOString(),
+			});
+			const chainMarker = join(env.stateDir, "chain.json");
+			const record = recordOf(JSON.parse(readFileSync(chainMarker, "utf8")) as Record<string, unknown>);
+			if (record === undefined) rmSync(chainMarker);
+			else writeFileSync(chainMarker, JSON.stringify(record));
+
+			await assert.rejects(
+				restoreSnapshot({ cwd: env.workB, chain: CHAIN, imagePath: env.imageB, ...env.common }),
+				(error) => error instanceof SnapshotError && error.code === "chain-conflict",
+				what,
+			);
+			assert.equal(existsSync(leftover), true, what);
+		}
 	});
 
 	test("a restore that recorded its image but crashed before cleaning up finishes the cleanup on the next open", async () => {
@@ -420,6 +707,32 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 		assert.equal(existsSync(stray), true);
 		assert.deepEqual(readFileSync(stray), strayBytes);
 	});
+
+	test("a marker that names another image as its target never moves the image it names aside", async () => {
+		const env = await behindHeadWorktree();
+		await env.mount.controller.unmount({ imagePath: env.imageB, mountPoint: env.workB, format: "xfs-raw" });
+		const originalStamp = await readBackingFileStamp(env.imageB);
+		const backup = join(dirname(env.imageB), `.atomic-restore-prev-1-${randomUUID()}${extname(env.imageB)}`);
+		renameSync(env.imageB, backup);
+		const backupBytes = readFileSync(backup);
+		await writeRestoreMarker(env.stateDir, {
+			version: 2,
+			chain: CHAIN,
+			snapshotId: "snap-elsewhere",
+			generation: 2,
+			targetImagePath: join(dirname(env.imageB), `elsewhere${extname(env.imageB)}`),
+			backupImagePath: backup,
+			phase: "swapping",
+			originalStamp,
+			originalClean: true,
+			startedAt: new Date().toISOString(),
+		});
+
+		await restoreSnapshot({ cwd: env.workB, chain: CHAIN, force: true, ...env.common }).catch(() => undefined);
+
+		assert.equal(existsSync(backup), true);
+		assert.deepEqual(readFileSync(backup), backupBytes);
+	});
 });
 
 describe("a restore never moves an image an earlier restore names aside unless it is that restore's own, unchanged", () => {
@@ -460,6 +773,7 @@ describe("a restore never moves an image an earlier restore names aside unless i
 			(caught: unknown) => caught,
 		);
 		assert.ok(error instanceof SnapshotError && error.code === "chain-conflict", String(error));
+		assert.equal(error.retryable, false);
 		return error.message;
 	}
 
@@ -524,7 +838,7 @@ describe("a restore records as saved only what the restored generation holds", (
 
 		await assert.rejects(
 			restoreSnapshot({ cwd: workC, chain: CHAIN, generation: 1, ...env.common }),
-			(error) => error instanceof SnapshotError && error.code === "chain-conflict",
+			(error) => error instanceof SnapshotError && error.code === "chain-conflict" && error.retryable === false,
 		);
 		assert.deepEqual(blockOf(woke.imagePath, BLOCK * 9), Buffer.alloc(BLOCK, 0x99), "the write is still there");
 	});
@@ -547,7 +861,7 @@ describe("a restore records as saved only what the restored generation holds", (
 
 		await assert.rejects(
 			restoreSnapshot({ cwd: workC, chain: CHAIN, generation: 1, ...env.common }),
-			(error) => error instanceof SnapshotError && error.code === "chain-conflict",
+			(error) => error instanceof SnapshotError && error.code === "chain-conflict" && error.retryable === false,
 		);
 		assert.deepEqual(blockOf(woke.imagePath, BLOCK * 10), Buffer.alloc(BLOCK, 0xaa), "the write is still there");
 	});

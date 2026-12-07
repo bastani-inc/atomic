@@ -7,6 +7,7 @@ import {
 	initSnapshotWorktreeInternal,
 	isSnapshotError,
 	listSnapshots,
+	quoteShellWord,
 	restoreSnapshotInternal,
 	rollbackSnapshot,
 	type SnapshotError,
@@ -115,6 +116,8 @@ describe("restore with --head-must-be", () => {
 			}),
 		);
 		assert.equal(error.code, "chain-conflict");
+		assert.equal(error.conflict, "head-advanced");
+		assert.equal(error.retryable, false);
 		assert.equal(error.headGeneration, 2);
 		assert.match(error.message, /would publish it over head generation 2.*--skip-unacknowledged/u);
 		assert.deepEqual(env.mock.calls.slice(callsBefore), []);
@@ -151,12 +154,40 @@ describe("restore with --head-must-be", () => {
 		});
 		assert.equal(report.status, "conversation-only");
 		if (report.status !== "conversation-only") return;
+		assert.equal(report.why, "error");
 		assert.equal(report.error?.code, "invalid-setting");
+		assert.equal(report.error?.retryable, false);
+		assert.equal(
+			report.error?.message,
+			"skipUnacknowledged needs headMustBe: name the unacknowledged head you expect, so no other head is replaced.",
+		);
 		assert.equal((await head(env)).head?.generation, 2);
 	});
 });
 
 describe("restore with --expect-generation", () => {
+	test("a rollback whose record names another generation, or another base, is refused before it mounts anything", async () => {
+		const env = await twoGenerations();
+		const callsBefore = env.mock.calls.length;
+		const wrongGeneration = await refusal(() =>
+			rollbackSnapshot({ cwd: env.mountA, chain: CHAIN, generation: 1, expectGeneration: 2, ...env.common }),
+		);
+		assert.equal(wrongGeneration.code, "chain-conflict");
+		assert.match(wrongGeneration.message, /names generation 2 .* would mount generation 1/u);
+		const wrongBase = await refusal(() =>
+			rollbackSnapshot({
+				cwd: env.mountA,
+				chain: CHAIN,
+				generation: 1,
+				expectBase: { baseId: env.prepared.base.baseId, rawSha256: "0".repeat(64) },
+				...env.common,
+			}),
+		);
+		assert.equal(wrongBase.code, "wrong-base");
+		assert.deepEqual(env.mock.calls.slice(callsBefore), []);
+		assert.equal((await head(env)).head?.generation, 2);
+	});
+
 	test("refuses before mounting when the record names another generation", async () => {
 		const env = await twoGenerations();
 		const callsBefore = env.mock.calls.length;
@@ -212,6 +243,30 @@ describe("the expected record with a mount helper", () => {
 		});
 		assert.equal(report.status, "restored");
 		assert.deepEqual(env.mock.expects.at(-1), record);
+	});
+});
+
+describe("a restore asked to bring back only the head", () => {
+	const olderThanHead = (worktree: string) =>
+		`Generation 1 is older than the head of chain ${CHAIN} (generation 2), and restore only brings back the head; ` +
+		"nothing was restored and the chain was not changed. To look at generation 1, or keep working from it on a new " +
+		`chain, run \`atomic snapshots fork --from-chain ${CHAIN} --generation 1 --into <empty-folder>\`. To move chain ` +
+		`${CHAIN} back to it on purpose, run \`atomic snapshots rollback --generation 1 --worktree ${worktree}\`.`;
+
+	test("refuses an older generation, naming a folder to fork into and the worktree to roll back", async () => {
+		const env = await twoGenerations();
+		for (const [cwd, worktree] of [
+			[env.sandbox.mount("b"), "<worktree>"],
+			[env.mountA, quoteShellWord(env.mountA)],
+		] as const) {
+			const error = await refusal(() =>
+				restoreSnapshotInternal({ cwd, chain: CHAIN, generation: 1, refuseOlderGeneration: true, ...env.common }),
+			);
+			assert.equal(error.code, "generation-not-head");
+			assert.equal(error.retryable, false);
+			assert.equal(error.message, olderThanHead(worktree));
+		}
+		assert.equal((await head(env)).head?.generation, 2);
 	});
 });
 
@@ -339,6 +394,11 @@ describe("the base a host expects", () => {
 			}),
 		);
 		assert.equal(error.code, "wrong-base");
+		assert.equal(
+			error.message,
+			`Generation 2 of chain "${CHAIN}" names compact SHA-256 ${env.prepared.base.compactSha256}, not ${OTHER_SHA}, ` +
+				"so Atomic won't use it. Check which base the host recorded for this document.",
+		);
 		assert.equal(existsSync(imageB), false);
 		assert.equal(existsSync(mountB), false);
 		assert.deepEqual(env.mock.calls.slice(callsBefore), []);
