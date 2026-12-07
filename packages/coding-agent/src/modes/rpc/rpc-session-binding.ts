@@ -141,10 +141,22 @@ export class RpcSessionBinding {
 		};
 	}
 
+	/**
+	 * Whether the RPC commands stopped the session's git watching and haven't started it again: a session bound meanwhile,
+	 * such as the one a fork that restores files starts, starts with its watching stopped too.
+	 */
+	private gitWatchingStopped = false;
+
 	/** Stops and restarts the session's git watching in its folder (see {@link FooterDataProvider.pauseGitWatching}). */
 	readonly gitWatching = {
-		pause: () => this.footerDataProvider?.pauseGitWatching(),
-		resume: () => this.footerDataProvider?.resumeGitWatching(),
+		pause: () => {
+			this.gitWatchingStopped = true;
+			this.footerDataProvider?.pauseGitWatching();
+		},
+		resume: () => {
+			this.gitWatchingStopped = false;
+			this.footerDataProvider?.resumeGitWatching();
+		},
 	};
 
 	get currentSession(): AgentSession {
@@ -244,6 +256,7 @@ export class RpcSessionBinding {
 				},
 			});
 			footerDataProvider.startGitWatcher();
+			if (this.gitWatchingStopped) footerDataProvider.pauseGitWatching();
 		} catch (error) {
 			// Leave no partially-initialized footer state behind if extension
 			// binding fails. A concurrent rebind may already own the binding's

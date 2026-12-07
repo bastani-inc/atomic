@@ -312,9 +312,11 @@ async function handlerFor(
 	}) as AgentSessionRuntime;
 	/** What happened to the session's git watching in its folder. */
 	const watching: string[] = [];
+	/** The session the handler runs commands in: a fork binds another. */
+	let bound: typeof session = session;
 	const handle = createRpcCommandHandler({
 		runtimeHost,
-		getSession: () => session,
+		getSession: () => bound,
 		rebindSession: async () => {},
 		output: () => {},
 		...((options.withGitWatching ?? true)
@@ -330,6 +332,9 @@ async function handlerFor(
 		quit,
 		session,
 		runtimeHost,
+		bindSession: (next: typeof session) => {
+			bound = next;
+		},
 		imagePath: join(imageDir, "worktree.img"),
 	};
 }
@@ -691,6 +696,42 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 		});
 		await handle({ id: "6", type: "restore_files", generation: 1 });
 		assert.deepEqual(watching, ["pause"]);
+	});
+
+	test("a fork that restores files and leaves the worktree unmounted keeps watching stopped for the new session until it is mounted", async () => {
+		const { folder } = worktree();
+		const { handle, watching, session, runtimeHost, bindSession, imagePath } = await handlerFor(folder);
+		state.marker = { imagePath, chain: "c" };
+		state.mountedImage = imagePath;
+		Object.defineProperty(runtimeHost, "fork", {
+			value: async () => {
+				// The fork's own session, in the same worktree, takes over; the restore's last save couldn't mount it again.
+				bindSession(Object.create(session) as typeof session);
+				state.mountedImage = undefined;
+				return {
+					cancelled: false,
+					filesRestoreError: { code: "not-mounted", message: "The worktree isn't mounted again." },
+				};
+			},
+		});
+
+		const forked = await handle({ id: "f", type: "fork", entryId: "e", restoreFiles: true });
+		assert.equal((forked as { success?: boolean } | undefined)?.success, true);
+		assert.deepEqual(watching, ["pause"]);
+
+		// The next command asks whether the worktree, as the new session sees it, is mounted: it isn't.
+		const asked = new Promise<void>((resolve) => {
+			state.onMountCheck = resolve;
+		});
+		await handle({ id: "1", type: "leave_worktree_folder" });
+		await Promise.race([asked, new Promise((resolve) => setTimeout(resolve, 2_000))]);
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		assert.deepEqual(watching, ["pause"], "watching stays stopped while the worktree is unmounted");
+
+		// Mounted again (from a shell, say): the next command starts watching.
+		state.mountedImage = imagePath;
+		await handle({ id: "2", type: "leave_worktree_folder" });
+		await vi.waitFor(() => assert.deepEqual(watching, ["pause", "resume"]), { timeout: 10_000 });
 	});
 
 	test("a process that isn't the terminal UI's engine says why it refuses each", async () => {

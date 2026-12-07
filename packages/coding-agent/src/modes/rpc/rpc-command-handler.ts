@@ -410,10 +410,13 @@ export function createRpcCommandHandler({
 			succeeded = worked(result);
 			return { ran: true, result };
 		} finally {
+			// A fork that restores files replaced the session with one in the same worktree: the worktree as that session
+			// sees it decides, and a worktree left unmounted holds watching stopped for it.
+			const current = getSession();
 			const mounted = worktree.tellsMount
-				? await seesWorktreeMountedSoon(session)
+				? await seesWorktreeMountedSoon(current)
 				: command !== "release" && succeeded;
-			if (!mounted) unmountedWithGitWatchingPaused = { session };
+			if (!mounted) unmountedWithGitWatchingPaused = { session: current };
 			snapshotCommandsPausing -= 1;
 			resumeGitWatchingIfFree();
 		}
