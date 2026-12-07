@@ -138,16 +138,26 @@ describe("the thread that matches a history search's batches (#7111)", () => {
 				`${index + 1 === 30 ? "dolor 98765 found\n" : ""}${"lorem ipsum dolor 12345 sit amet\n".repeat(120)}`,
 			),
 		);
-		await withSession(entries, 0.05, async (search, counts) => {
-			// The pattern is built once, by a first search; the window of the engine thread's share then starts over.
-			await search("dolor 98765");
-			await new Promise((resolve) => setTimeout(resolve, 1_100));
-			const before = counts();
-			assert.equal(await search("dolor 98765"), "history://sessions/s:30: dolor 98765 found");
-			const after = counts();
-			assert.ok(after.onEngineThread - before.onEngineThread >= 2, "the search matched more than one batch");
-			assert.equal(after.onWorker - before.onWorker, 0, "no batch went to a worker");
-		});
+		await withSession(
+			entries,
+			0.05,
+			async (search, counts, setClock) => {
+				// The clock moves only by each match's 0.05 ms, so no batch looks slow however busy this machine is. It runs
+				// before the set times the next test starts from, so that test's window of the share starts at its own first
+				// batch.
+				const start = SET_CLOCK_START - 10_000;
+				setClock(start);
+				// The pattern is built once, by a first search; the window of the engine thread's share then starts over.
+				await search("dolor 98765");
+				setClock(start + 1_100);
+				const before = counts();
+				assert.equal(await search("dolor 98765"), "history://sessions/s:30: dolor 98765 found");
+				const after = counts();
+				assert.ok(after.onEngineThread - before.onEngineThread >= 2, "the search matched more than one batch");
+				assert.equal(after.onWorker - before.onWorker, 0, "no batch went to a worker");
+			},
+			"set",
+		);
 	}, 60_000);
 
 	it("keeps searches on the engine thread until their matching takes a tenth of a second, and again a second after its first", async () => {
