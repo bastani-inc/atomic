@@ -2336,28 +2336,41 @@ export async function loopBackingFile(dir: string): Promise<string | undefined> 
 
 /**
  * What holds `dir` (see `loopBackingFile`): `{ file }` when its file system is the loop file `file`, `{}` when it isn't
- * on a loop device (or not on Linux), and undefined when that can't be told: the mount table or the loop device's
- * backing file can't be read.
+ * on a loop device (or not on Linux), and undefined when that can't be told: no mount in the mount table holds it, or
+ * the mount table or the loop device's backing file can't be read. A mount is on a loop device when its source is one
+ * (`/dev/loopN`, which btrfs shows though its device number is its own) or when its device number is one.
  */
 async function readLoopBacking(dir: string): Promise<{ readonly file?: string } | undefined> {
 	if (process.platform !== "linux") return {};
 	try {
 		const target = await realpath(dir).catch(() => resolve(dir));
-		let holder: { readonly mountPoint: string; readonly source: string } | undefined;
+		let holder: { readonly mountPoint: string; readonly device: string; readonly source: string } | undefined;
 		for (const line of (await readFile("/proc/self/mountinfo", "utf8")).split("\n")) {
 			const separator = line.indexOf(" - ");
 			if (separator < 0) continue;
-			const mountPoint = mountInfoPath(line.slice(0, separator).split(" ")[4] ?? "");
+			const fields = line.slice(0, separator).split(" ");
+			const mountPoint = mountInfoPath(fields[4] ?? "");
 			if (!mountPoint.startsWith("/") || !(target === mountPoint || isPathConfinedUnder(mountPoint, target)))
 				continue;
 			// The deepest mount holds `dir`; of mounts at one folder, the one listed last is on top.
 			if (holder !== undefined && holder.mountPoint.length > mountPoint.length) continue;
-			holder = { mountPoint, source: line.slice(separator + 3).split(" ")[1] ?? "" };
+			holder = { mountPoint, device: fields[2] ?? "", source: line.slice(separator + 3).split(" ")[1] ?? "" };
 		}
-		const loop = holder?.source.match(/^\/dev\/(loop\d+)$/u);
-		if (!loop) return {};
-		const backing = (await readFile(`/sys/block/${loop[1]}/loop/backing_file`, "utf8")).trim();
-		return backing.length > 0 ? { file: backing } : undefined;
+		if (holder === undefined) return undefined;
+		const loop = holder.source.match(/^\/dev\/(loop\d+)$/u);
+		const backingPath = loop
+			? `/sys/block/${loop[1]}/loop/backing_file`
+			: /^\d+:\d+$/u.test(holder.device)
+				? `/sys/dev/block/${holder.device}/loop/backing_file`
+				: undefined;
+		if (backingPath === undefined) return undefined;
+		const backing = await readFile(backingPath, "utf8").catch((error: unknown) => {
+			// A device number with no loop entry is a device of another kind.
+			if (!loop && (error as NodeJS.ErrnoException).code === "ENOENT") return null;
+			throw error;
+		});
+		if (backing === null) return {};
+		return backing.trim().length > 0 ? { file: backing.trim() } : undefined;
 	} catch {
 		return undefined;
 	}
@@ -2479,23 +2492,30 @@ export async function assertSaveRoom(
 /**
  * How large a save's diff may grow when it merges nearby changes, writing the unchanged bytes between them into
  * `scratchDir`: no more than `measuredWrites`, what `assertSaveRoom` measured the save may write, and no more than
- * leaves `IMAGE_HOST_SPARE_BYTES` free on the disk holding `scratchDir` (and on the disk holding the file that folder's
- * file system is kept in, if it is). Undefined when either disk can't be measured, when it can't be told whether the
- * folder's file system is kept in a file, or when there's no such room: the diff isn't merged then.
+ * leaves `IMAGE_HOST_SPARE_BYTES` free on the disk holding `scratchDir`, and on every disk holding a loop file that
+ * folder's file system is kept in, however deep. Undefined when a disk can't be measured, when it can't be told
+ * whether a file system is kept in a file, or when there's no such room: the diff isn't merged then.
  */
 export async function mergedDiffRoom(scratchDir: string, measuredWrites: number): Promise<number | undefined> {
-	const dir = await nearestExistingDir(scratchDir);
-	const [own, loop] = await Promise.all([statfs(dir).catch(() => undefined), readLoopBacking(dir)]);
-	if (own === undefined || loop === undefined) return undefined;
-	let freeBytes = Number(own.bavail) * Number(own.bsize);
-	if (loop.file !== undefined) {
-		const behind = await statfs(await nearestExistingDir(dirname(loop.file))).catch(() => undefined);
-		if (behind === undefined) return undefined;
-		freeBytes = Math.min(freeBytes, Number(behind.bavail) * Number(behind.bsize));
+	let dir = await nearestExistingDir(scratchDir);
+	let freeBytes = Number.POSITIVE_INFINITY;
+	// The folder's own disk, then the disk holding each loop file behind it in turn, until one isn't kept in a file.
+	const seen = new Set<string>();
+	for (;;) {
+		if (seen.has(dir) || seen.size >= MAX_LOOP_HOPS) return undefined;
+		seen.add(dir);
+		const [st, loop] = await Promise.all([statfs(dir).catch(() => undefined), readLoopBacking(dir)]);
+		if (st === undefined || loop === undefined) return undefined;
+		freeBytes = Math.min(freeBytes, Number(st.bavail) * Number(st.bsize));
+		if (loop.file === undefined) break;
+		dir = await nearestExistingDir(dirname(loop.file));
 	}
 	const room = Math.min(measuredWrites, freeBytes - IMAGE_HOST_SPARE_BYTES);
 	return room > 0 ? room : undefined;
 }
+
+/** Most file systems kept in files inside each other that `mergedDiffRoom` follows before it gives up. */
+const MAX_LOOP_HOPS = 8;
 
 /** A write error the worktree's file system reported, recorded so later saves of the same mount see it too. */
 export interface WorktreeWriteErrorRecord {
