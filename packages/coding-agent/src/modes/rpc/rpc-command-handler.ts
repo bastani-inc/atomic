@@ -1358,7 +1358,8 @@ export function createRpcCommandHandler({
 			}
 			case "restore_files": {
 				try {
-					const report = await session.snapshots.restoreFiles({ generation: command.generation });
+					// A refused save names what an RPC client can send.
+					const report = await session.snapshots.restoreFiles({ generation: command.generation, surface: "rpc" });
 					return createRpcSuccessResponse(id, "restore_files", report);
 				} catch (error) {
 					return createRpcErrorResponse(id, "restore_files", formatRpcErrorMessage(error), error);
@@ -1531,7 +1532,7 @@ export function createRpcCommandHandler({
 			case "fork": {
 				const result = await runtimeHost.fork(
 					command.entryId,
-					command.restoreFiles === true ? { restoreFiles: true } : undefined,
+					command.restoreFiles === true ? { restoreFiles: true, surface: "rpc" } : undefined,
 				);
 				if (!result.cancelled) {
 					await rebindSession();
@@ -1698,7 +1699,10 @@ export function createRpcCommandHandler({
 			}
 
 			case "navigate_tree": {
-				const result = await session.navigateTree(command.targetId, command.options);
+				const result = await session.navigateTree(
+					command.targetId,
+					command.options?.restoreFiles === true ? { ...command.options, surface: "rpc" } : command.options,
+				);
 				return createRpcSuccessResponse(id, "navigate_tree", {
 					cancelled: result.cancelled,
 					aborted: result.aborted,

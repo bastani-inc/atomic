@@ -11,7 +11,12 @@ import { onSessionClose } from "./agent-session-release.ts";
 import { type AtomicOAuthLoginCallbacks, loginRuntimeOAuthProvider } from "./agent-session-runtime-auth.ts";
 import type { AgentSessionRuntimeDiagnostic, AgentSessionServices } from "./agent-session-services.ts";
 import { saveRestoredFiles } from "./agent-session-snapshots.js";
-import { finishFilesRestore, type NavigateTreeResult, prepareFilesRestore } from "./agent-session-tree.ts";
+import {
+	finishFilesRestore,
+	type NavigateTreeOptions,
+	type NavigateTreeResult,
+	prepareFilesRestore,
+} from "./agent-session-tree.ts";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-types.js";
 import { asyncScope } from "./async-scope.ts";
 import { reportDebugAsync } from "./debug.ts";
@@ -931,6 +936,8 @@ export class AgentSessionRuntime {
 			 * files to that point, after saving the current files in this session. If false or absent, no file changes.
 			 */
 			restoreFiles?: boolean;
+			/** @internal As {@link NavigateTreeOptions.surface}. */
+			surface?: NavigateTreeOptions["surface"];
 		},
 	): Promise<
 		{ cancelled: boolean; selectedText?: string } & Pick<NavigateTreeResult, "filesRestored" | "filesRestoreError">
@@ -947,6 +954,7 @@ export class AgentSessionRuntime {
 				this.session as unknown as AgentSessionInternalSurface,
 				entryId,
 				options?.restoreFiles,
+				options?.surface,
 			);
 			phase(position === "at" ? "Cloning session" : "Forking session");
 			let targetLeafId: string | null;

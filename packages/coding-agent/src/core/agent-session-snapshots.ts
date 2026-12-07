@@ -695,6 +695,8 @@ export async function beginSessionRestoreFiles(
 		readonly generation: number;
 		readonly signal?: AbortSignal;
 		readonly onProgress?: (progress: RestoreFilesProgress) => void;
+		/** The surface that asked, when it isn't the SDK: the RPC host passes "rpc", so a refused save names its options. */
+		readonly surface?: SnapshotCallerSurface;
 	},
 ): Promise<PendingRestoreFiles> {
 	if (session.isStreaming) {
@@ -718,6 +720,7 @@ export async function beginSessionRestoreFiles(
 				stopBackgroundWork: true,
 				keepMounted: true,
 				signal: options.signal,
+				...(options.surface !== undefined ? { surface: options.surface } : {}),
 			});
 			if (!saved.saved) throw saved.error;
 			return saved.generation;

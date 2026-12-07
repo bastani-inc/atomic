@@ -14,20 +14,38 @@ import {
 	type SnapshotSdkOptions,
 } from "@bastani/atomic";
 import { registerFauxProvider } from "@bastani/atomic-ai/compat";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import { announceSessionSnapshots } from "../../packages/coding-agent/src/core/agent-session-snapshots.js";
+import { chainHeadObjectKey } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
 import { SNAPSHOT_POINTER_CUSTOM_TYPE } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import {
 	readChainMarker,
 	resolveWorktreeStateDir,
 	writeRestoreFilesMarker,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
+import { createRpcCommandHandler } from "../../packages/coding-agent/src/modes/rpc/rpc-command-handler.js";
 
 const IMAGE_BYTES = 512 * 1024 * 1024;
+
+/** Runs once after the next check that a version is in storage, as a change another machine makes then would. */
+const afterGenerationCheck = vi.hoisted(() => ({ run: undefined as (() => void) | undefined }));
+vi.mock("../../packages/coding-agent/src/core/snapshots/restore.js", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/restore.js")>();
+	return {
+		...actual,
+		assertGenerationStored: async (options: Parameters<typeof actual.assertGenerationStored>[0]) => {
+			await actual.assertGenerationStored(options);
+			const run = afterGenerationCheck.run;
+			afterGenerationCheck.run = undefined;
+			run?.();
+		},
+	};
+});
 const cleanups: Array<() => void | Promise<void>> = [];
 const tempDirs: string[] = [];
 
 afterEach(async () => {
+	afterGenerationCheck.run = undefined;
 	while (cleanups.length > 0) await cleanups.pop()!();
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
@@ -276,5 +294,49 @@ describe("going back in a conversation and restoring that point's files", () => 
 			`the conversation stays where it is; only the saves are recorded after it: ${addedSince.join(", ")}`,
 		);
 		assert.equal((await reopened.snapshots.savedFilesAt(after))?.isCurrent, true);
+	});
+
+	test("over RPC, a restore whose save first is refused names what an RPC client sends, not the SDK's options", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const ws = await snapshotWorktree(xfsRoot);
+		const { session, secondPrompt } = await sessionWithTwoSavedTurns(ws);
+		const { stateDir } = await resolveWorktreeStateDir(ws.snapshots.imageDir!, ws.cwd);
+		const chain = (await readChainMarker(stateDir))!.chain;
+		const headPath = join(ws.root, "store", ...chainHeadObjectKey(chain).split("/"));
+		const head = readFileSync(headPath);
+		// The chain's head goes from storage (another machine, say) once the restore has found the version it asked for, so
+		// the save the restore makes first is refused.
+		const headGoesAfterTheCheck = () => {
+			writeFileSync(headPath, head);
+			afterGenerationCheck.run = () => rmSync(headPath);
+		};
+		writeFileSync(join(ws.cwd, "app.js"), "v3\n");
+		const handle = createRpcCommandHandler({
+			runtimeHost: { services: { agentDir: ws.agentDir, cwd: ws.cwd } } as never,
+			getSession: () => session as never,
+			rebindSession: async () => {},
+			output: () => {},
+		});
+		const rpcAdvice = "send set_snapshots with a new `chain`, then save_snapshot again";
+
+		headGoesAfterTheCheck();
+		const restored = await handle({ id: "r", type: "restore_files", generation: 1 });
+		assert.ok(restored !== undefined && !restored.success, JSON.stringify(restored));
+		assert.ok(restored.error.includes(rpcAdvice), restored.error);
+		assert.ok(!restored.error.includes("with the same options"), restored.error);
+
+		headGoesAfterTheCheck();
+		const moved = await handle({
+			id: "n",
+			type: "navigate_tree",
+			targetId: secondPrompt,
+			options: { restoreFiles: true },
+		});
+		assert.ok(moved?.success && moved.command === "navigate_tree", JSON.stringify(moved));
+		const error = (moved.data as { filesRestoreError?: { message: string } }).filesRestoreError?.message ?? "";
+		assert.ok(error.includes(rpcAdvice), error);
+		assert.ok(!error.includes("with the same options"), error);
+		assert.equal(readFileSync(join(ws.cwd, "app.js"), "utf8"), "v3\n", "no file changed");
 	});
 });

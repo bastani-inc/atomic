@@ -7,6 +7,7 @@ import { redactSessionErrorText } from "./request-secret-redaction.ts";
 import { assertSessionOpen } from "./session-lifecycle-work.ts";
 import type { BranchSummaryEntry } from "./session-manager.ts";
 import { SessionHistoryNotLoadedError } from "./session-manager-errors.js";
+import type { SnapshotCallerSurface } from "./snapshot-storage/errors.js";
 import {
 	type PendingRestoreFiles,
 	type RestoreFilesReport,
@@ -67,6 +68,11 @@ export interface NavigateTreeOptions {
 	 * files where the conversation was. If false or absent, no file changes.
 	 */
 	restoreFiles?: boolean;
+	/**
+	 * @internal The surface that asked, when it isn't the SDK: the RPC host passes "rpc", so a refused save before a
+	 * restore of files names the options an RPC client sends.
+	 */
+	surface?: SnapshotCallerSurface;
 }
 
 /** Why restoring files with a move failed. */
@@ -103,12 +109,18 @@ export async function prepareFilesRestore(
 	session: AgentSession,
 	entryId: string,
 	restoreFiles: boolean | undefined,
+	surface?: SnapshotCallerSurface,
 ): Promise<{ readonly pending?: PendingRestoreFiles; readonly error?: FilesRestoreError }> {
 	if (restoreFiles !== true) return {};
 	try {
 		const saved = await session.snapshots.savedFilesAt(entryId);
 		if (saved === undefined || saved.isCurrent) return {};
-		return { pending: await beginSessionRestoreFiles(session, { generation: saved.generation }) };
+		return {
+			pending: await beginSessionRestoreFiles(session, {
+				generation: saved.generation,
+				...(surface !== undefined ? { surface } : {}),
+			}),
+		};
 	} catch (error) {
 		const err = toSnapshotError(error);
 		return { error: { code: err.code, message: err.message } };
@@ -153,7 +165,7 @@ export async function navigateTree(
 	}
 
 	// The current files are saved where the conversation is now, before it moves.
-	const filesRestore = await prepareFilesRestore(this, targetId, options.restoreFiles);
+	const filesRestore = await prepareFilesRestore(this, targetId, options.restoreFiles, options.surface);
 	const oldLeafId = this.sessionManager.getLeafId();
 
 	// Already at the target: only the files can change (a restore that stopped part way here is finished).

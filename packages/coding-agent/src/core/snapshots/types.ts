@@ -4,6 +4,7 @@
  */
 
 import type { BlockdiffActiveEngine, BlockdiffEngine } from "@bastani/atomic-natives";
+import type { SnapshotCallerSurface } from "../snapshot-storage/errors.js";
 import {
 	type AzureSnapshotStorageOptions,
 	type GcsSnapshotStorageOptions,
@@ -1432,6 +1433,11 @@ export interface AgentSessionSnapshotsHandle {
 		readonly generation: number;
 		readonly signal?: AbortSignal;
 		readonly onProgress?: (progress: RestoreFilesProgress) => void;
+		/**
+		 * @internal The surface that asked, when it isn't the SDK: the RPC host passes "rpc", so a refused save names the
+		 * options an RPC client sends.
+		 */
+		readonly surface?: SnapshotCallerSurface;
 	}): Promise<RestoreFilesReport>;
 	/**
 	 * Gets the saved version of the files at a conversation entry: the last version saved at or before the point a move
