@@ -89,24 +89,33 @@ type StoredState = Record<string, unknown> & {
 	windowResume?: Record<string, unknown>;
 	epoch?: string;
 };
-async function summaryState(database: SqliteDatabase): Promise<StoredState> {
-	const row = await database.get<SqliteRow & { summary_state: string }>(
-		"SELECT summary_state FROM session_sessions WHERE id = ?",
+/** The row's summary state, with the index of its `resume_index` column, where it has one, as `stored`. */
+async function summaryState(database: SqliteDatabase): Promise<StoredState & { stored?: Record<string, unknown> }> {
+	const row = await database.get<SqliteRow & { summary_state: string; resume_index: string | null }>(
+		"SELECT summary_state, resume_index FROM session_sessions WHERE id = ?",
 		header.id,
 	);
-	return JSON.parse(row!.summary_state) as StoredState;
+	const state = JSON.parse(row!.summary_state) as StoredState;
+	return row!.resume_index === null ? state : { ...state, stored: JSON.parse(row!.resume_index) };
 }
 
-/** Leave in summary_state only `older`, as main would have saved it, or no index at all. */
+/** Leave in summary_state only `older`, as main would have saved it, or no index at all; none in `resume_index`. */
 async function keepOnly(
 	database: SqliteDatabase,
 	older: Record<string, unknown> | undefined,
 	count = entries.length,
 ): Promise<void> {
-	const { resume: _resume, windowResume: _window, ...state } = await summaryState(database);
+	const {
+		resume: _resume,
+		windowResume: _window,
+		resumeAt: _at,
+		resumeBytes: _bytes,
+		stored: _stored,
+		...state
+	} = await summaryState(database);
 	const resume = older && { ...older, epoch: state.epoch, seq: count };
 	await database.run(
-		"UPDATE session_sessions SET summary_state = ? WHERE id = ?",
+		"UPDATE session_sessions SET summary_state = ?, resume_index = NULL WHERE id = ?",
 		JSON.stringify(resume ? { ...state, resume } : state),
 		header.id,
 	);
@@ -119,7 +128,7 @@ async function firstResume(open: () => Promise<SqliteDatabase>) {
 	try {
 		const resume = await store.readResume(header.id, undefined, { deferChildRecords: true });
 		const state = await summaryState(database);
-		return { resume, index: state.windowResume ?? state.resume, older: state.resume, rows: rows() };
+		return { resume, index: state.stored ?? state.windowResume ?? state.resume, older: state.resume, rows: rows() };
 	} finally {
 		await store.close();
 	}
@@ -263,7 +272,7 @@ describe("first resume after an upgrade from a version-5 index (#5554)", () => {
 			assert.equal(resume.lastSeq, entries.length + 1);
 			assert.equal(resume.lastEntryId, extra.id);
 			const state = await summaryState(setup);
-			assert.equal((state.windowResume ?? state.resume)?.seq, entries.length + 1);
+			assert.equal((state.stored ?? state.windowResume ?? state.resume)?.seq, entries.length + 1);
 
 			await keepOnly(setup, undefined);
 			const rebuilt = await firstResume(open);
