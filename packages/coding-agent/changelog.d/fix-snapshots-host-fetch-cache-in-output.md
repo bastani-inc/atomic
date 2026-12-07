@@ -1,0 +1,3 @@
+### Fixed
+
+- When nothing is at its `--output` path yet, `atomic snapshots host fetch` refuses a base cache folder (`snapshots.baseCacheDir`) inside that path, by its path or through a link, with `invalid-setting` before it makes a folder or downloads the base image, and the message names both paths. It used to make the output a folder to hold the cache, download the base, and then refuse that folder with `path-collision` as something already there. An exact read-only copy of the base already at the output is still kept (`alreadyPresent: true`), since it needs no cache ([#7788](https://github.com/bastani-inc/atomic/pull/7788)).

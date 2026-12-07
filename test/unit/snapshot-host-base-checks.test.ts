@@ -1054,6 +1054,154 @@ describe.skipIf(!canPlaceFetchedBase)(
 	},
 );
 
+describe.skipIf(!canPlaceFetchedBase)("the base cache a fetch uses", () => {
+	function fetchWith(
+		sandbox: SnapshotSandbox,
+		base: { baseId: string; rawSha256: string },
+		baseCacheDir: string,
+		output: string,
+	) {
+		return fetchSnapshotBase({
+			snapshots: { storage: sandbox.storeUrl, baseCacheDir },
+			agentDir: sandbox.agentDir,
+			env: {},
+			output,
+			expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+		});
+	}
+
+	test("refuses a base cache folder under a file, naming the file", async () => {
+		const sandbox = createSnapshotSandbox("atomic-host-checks-");
+		const { base } = await published(sandbox);
+		const root = realpathSync(sandbox.root);
+		const plain = join(root, "plain");
+		writeFileSync(plain, "a file");
+		const baseCacheDir = join(plain, "cache");
+		const error = await refusal(() => fetchWith(sandbox, base, baseCacheDir, join(root, "out", "b.img")));
+		assert.deepEqual(parts(error), {
+			code: "invalid-setting",
+			retryable: false,
+			message: `"${plain}" is not a folder, so Atomic can't vouch for what it writes in the base cache folder "${baseCacheDir}". Use a base cache folder that only you (or root) can change.`,
+		});
+		assert.equal(existsSync(join(root, "out")), false);
+	});
+
+	test.skipIf(runsAsRoot)(
+		"reports the error it gets resolving a base cache folder it can't look into, as it is",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-checks-");
+			const { base } = await published(sandbox);
+			const root = realpathSync(sandbox.root);
+			const sealed = join(root, "sealed");
+			mkdirSync(join(sealed, "cache"), { recursive: true });
+			chmodSync(sealed, 0o600);
+			try {
+				await assert.rejects(
+					fetchWith(sandbox, base, join(sealed, "cache"), join(root, "out", "b.img")),
+					(error) => {
+						const failed = error as NodeJS.ErrnoException;
+						return !isSnapshotError(error) && failed.code === "EACCES" && failed.syscall === "realpath";
+					},
+				);
+			} finally {
+				chmodSync(sealed, 0o755);
+			}
+		},
+	);
+
+	test("checks every folder above the base cache folder, not only its own", async () => {
+		const sandbox = createSnapshotSandbox("atomic-host-checks-");
+		const { base } = await published(sandbox);
+		const root = realpathSync(sandbox.root);
+		const shared = join(root, "shared");
+		const baseCacheDir = join(shared, "cache");
+		mkdirSync(baseCacheDir, { recursive: true });
+		chmodSync(baseCacheDir, 0o700);
+		chmodSync(shared, 0o775);
+		const error = await refusal(() => fetchWith(sandbox, base, baseCacheDir, join(root, "out", "b.img")));
+		assert.deepEqual(parts(error), {
+			code: "invalid-setting",
+			retryable: false,
+			message: `Other users can rename files in "${shared}" (its group or others can write to it), so Atomic can't vouch for what it writes in the base cache folder "${baseCacheDir}". Run \`chmod go-w -- '${shared}'\` or use a base cache folder that only you (or root) can change.`,
+		});
+		assert.deepEqual(readdirSync(baseCacheDir), []);
+	});
+
+	test("refuses the base cache folder itself as the output", async () => {
+		const sandbox = createSnapshotSandbox("atomic-host-checks-");
+		const { base } = await published(sandbox);
+		const baseCacheDir = join(realpathSync(sandbox.root), "cache");
+		mkdirSync(baseCacheDir, { mode: 0o700 });
+		const error = await refusal(() => fetchWith(sandbox, base, baseCacheDir, baseCacheDir));
+		assert.deepEqual(parts(error), {
+			code: "invalid-setting",
+			retryable: false,
+			message: `"${baseCacheDir}" is in the base cache folder "${baseCacheDir}", where Atomic keeps and replaces its own copies of bases, so Atomic won't place a fetched base there. Choose an output outside it.`,
+		});
+		assert.deepEqual(readdirSync(baseCacheDir), []);
+	});
+
+	test("makes nothing in the folder it runs from", async () => {
+		const sandbox = createSnapshotSandbox("atomic-host-checks-");
+		const { base } = await published(sandbox);
+		const root = realpathSync(sandbox.root);
+		const here = join(root, "here");
+		mkdirSync(here);
+		const previous = process.cwd();
+		process.chdir(here);
+		try {
+			await fetchWith(sandbox, base, join(root, "cache"), join(root, "out", "b.img"));
+		} finally {
+			process.chdir(previous);
+		}
+		assert.deepEqual(readdirSync(here), []);
+	});
+
+	test("keeps an exact copy at the output without the base cache, even when the base cache folder is set inside the output", async () => {
+		const sandbox = createSnapshotSandbox("atomic-host-checks-");
+		const { base } = await published(sandbox);
+		const root = realpathSync(sandbox.root);
+		const output = join(root, "out", "b.img");
+		await fetchWith(sandbox, base, join(root, "cache"), output);
+
+		const kept = await fetchWith(sandbox, base, join(output, "cache"), output);
+
+		assert.deepEqual([kept.path, kept.alreadyPresent], [output, true]);
+		assert.equal(statSync(output).isFile(), true);
+	});
+
+	test("refuses a base cache folder inside the output before making anything", async () => {
+		const sandbox = createSnapshotSandbox("atomic-host-checks-");
+		const { base } = await published(sandbox);
+		const root = realpathSync(sandbox.root);
+		const output = join(root, "out", "b.img");
+		const error = await refusal(() => fetchWith(sandbox, base, join(output, "cache"), output));
+		assert.deepEqual(parts(error), {
+			code: "invalid-setting",
+			retryable: false,
+			message: `The base cache folder "${output}/cache" is in "${output}", where Atomic would place the fetched base, so Atomic won't make the base cache there. Set snapshots.baseCacheDir to a folder outside "${output}", or choose an output that doesn't hold the base cache folder.`,
+		});
+		assert.equal(existsSync(join(root, "out")), false);
+	});
+
+	test("refuses a base cache folder that reaches inside the output through a link", async () => {
+		const sandbox = createSnapshotSandbox("atomic-host-checks-");
+		const { base } = await published(sandbox);
+		const root = realpathSync(sandbox.root);
+		const out = join(root, "out");
+		mkdirSync(out);
+		symlinkSync(out, join(root, "link"));
+		const output = join(out, "b.img");
+		const error = await refusal(() => fetchWith(sandbox, base, join(root, "link", "b.img", "cache"), output));
+		assert.deepEqual(parts(error), {
+			code: "invalid-setting",
+			retryable: false,
+			message: `The base cache folder "${output}/cache" is in "${output}", where Atomic would place the fetched base, so Atomic won't make the base cache there. Set snapshots.baseCacheDir to a folder outside "${output}", or choose an output that doesn't hold the base cache folder.`,
+		});
+		assert.deepEqual(readdirSync(out), []);
+	});
+});
+
 describe.skipIf(process.platform === "linux")("fetching a base where a folder's mode doesn't show every grant", () => {
 	test("refuses before writing anything, since ACLs could let others rename files in the folder", async () => {
 		const sandbox = createSnapshotSandbox("atomic-host-checks-");

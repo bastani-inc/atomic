@@ -318,6 +318,7 @@ export async function fetchSnapshotBase(
 				return { base, path: there, cacheHit: true, alreadyPresent: true };
 			}
 		}
+		refuseBaseCacheInOutput(join(plan.real, ...plan.missing, plan.name), cacheDir.path);
 		await makeOwnerOnlyBaseCache(cacheDir, store, uid);
 		const placed = await makeOutputFolders(plan, uid);
 		const ensured = await ensureLocalBaseImage(store, base, {
@@ -441,8 +442,7 @@ async function isLink(path: string): Promise<boolean> {
  * vouch that a base it placed there is the file it checked, or that it wrote over nothing.
  */
 function refuseOutputInBaseCache(output: string, baseCacheDir: string): void {
-	const inside = relative(baseCacheDir, output);
-	if (inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside)) return;
+	if (!isInFolder(output, baseCacheDir)) return;
 	throw new SnapshotError({
 		code: "invalid-setting",
 		message:
@@ -450,6 +450,28 @@ function refuseOutputInBaseCache(output: string, baseCacheDir: string): void {
 			"bases, so Atomic won't place a fetched base there. Choose an output outside it.",
 		retryable: false,
 	});
+}
+
+/**
+ * Refuses a base cache folder inside the output. Making the cache would make the output a folder, so the fetch would
+ * then refuse its own folder at the output as something it never overwrites.
+ */
+function refuseBaseCacheInOutput(output: string, baseCacheDir: string): void {
+	if (!isInFolder(baseCacheDir, output)) return;
+	throw new SnapshotError({
+		code: "invalid-setting",
+		message:
+			`The base cache folder "${baseCacheDir}" is in "${output}", where Atomic would place the fetched base, so Atomic ` +
+			`won't make the base cache there. Set snapshots.baseCacheDir to a folder outside "${output}", or choose an ` +
+			"output that doesn't hold the base cache folder.",
+		retryable: false,
+	});
+}
+
+/** Whether `path` is `folder` or inside it, by their spelling. */
+function isInFolder(path: string, folder: string): boolean {
+	const inside = relative(folder, path);
+	return !(inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside));
 }
 
 function notThisBase(output: string, base: Pick<BlockdiffImageBaseRef, "baseId">): SnapshotError {
