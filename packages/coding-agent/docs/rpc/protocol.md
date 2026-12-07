@@ -447,7 +447,7 @@ For example, to roll back to generation 1, send these two requests:
 
 ```json
 { "type": "save_snapshot", "reason": "release" }
-{ "type": "rollback_snapshot", "to": 1 }
+{ "type": "rollback_snapshot", "generation": 1 }
 ```
 
 If `snapshots.keepGenerations` caps the chain, a release that saves changes adds a generation and can drop the one you're rolling back to. The refusal then says so, and names the least `snapshots.keepGenerations` that keeps it. Raise the setting to that first, then release and roll back.

@@ -1268,7 +1268,7 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 				inProcessMountController(),
 			);
 
-			const refused = await handler({ id: "r1", type: "rollback_snapshot", to: 1 } as never);
+			const refused = await handler({ id: "r1", type: "rollback_snapshot", generation: 1 } as never);
 			assert.ok(refused !== undefined && !refused.success, JSON.stringify(refused));
 			assert.ok(
 				refused.error.includes(
@@ -1281,7 +1281,7 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 			// The steps the refusal gives.
 			const released = await handler({ id: "s", type: "save_snapshot", reason: "release" } as never);
 			assert.ok(released?.success, JSON.stringify(released));
-			const rolledBack = await handler({ id: "r2", type: "rollback_snapshot", to: 1 } as never);
+			const rolledBack = await handler({ id: "r2", type: "rollback_snapshot", generation: 1 } as never);
 			assert.ok(rolledBack?.success && rolledBack.command === "rollback_snapshot", JSON.stringify(rolledBack));
 			assert.equal((rolledBack.data as { status: string }).status, "restored");
 		},
@@ -1296,7 +1296,7 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 				{ keepGenerations: 2 },
 			);
 
-			const refused = await handler({ id: "r1", type: "rollback_snapshot", to: 1 } as never);
+			const refused = await handler({ id: "r1", type: "rollback_snapshot", generation: 1 } as never);
 
 			assert.ok(refused !== undefined && !refused.success, JSON.stringify(refused));
 			assert.ok(
@@ -1322,7 +1322,7 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 				id: "r1",
 				type: "rollback_snapshot",
 				chain: "chain-of-the-worktree",
-				to: 1,
+				generation: 1,
 			} as never);
 
 			assert.ok(refused !== undefined && !refused.success, JSON.stringify(refused));
@@ -1345,7 +1345,7 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 				assert.ok(marker !== undefined && marker.generation === 2, JSON.stringify(marker));
 				await writeChainMarker(stateDir, { ...marker, ...behind });
 
-				const refused = await handler({ id: "r1", type: "rollback_snapshot", to: 1 } as never);
+				const refused = await handler({ id: "r1", type: "rollback_snapshot", generation: 1 } as never);
 
 				assert.ok(refused !== undefined && !refused.success, JSON.stringify(refused));
 				assert.ok(!refused.error.includes("release"), JSON.stringify({ behind, error: refused.error }));
@@ -1374,7 +1374,7 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 				id: "r1",
 				type: "rollback_snapshot",
 				chain: "chain-of-the-worktree",
-				to: 1,
+				generation: 1,
 			} as never);
 
 			assert.ok(refused !== undefined && !refused.success, JSON.stringify(refused));
@@ -1402,7 +1402,7 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 				cannotSay,
 			);
 
-			const refused = await handler({ id: "r1", type: "rollback_snapshot", to: 1 } as never);
+			const refused = await handler({ id: "r1", type: "rollback_snapshot", generation: 1 } as never);
 
 			assert.ok(refused !== undefined && !refused.success, JSON.stringify(refused));
 			assert.ok(!refused.error.includes("release"), refused.error);
@@ -1444,7 +1444,7 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 				env: {},
 			});
 
-			const refused = await handler({ id: "r1", type: "rollback_snapshot", chain: "other", to: 1 } as never);
+			const refused = await handler({ id: "r1", type: "rollback_snapshot", chain: "other", generation: 1 } as never);
 
 			assert.ok(refused !== undefined && !refused.success, JSON.stringify(refused));
 			assert.ok(!refused.error.includes("release"), refused.error);
