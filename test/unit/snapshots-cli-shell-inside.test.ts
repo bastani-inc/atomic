@@ -71,11 +71,39 @@ describe.skipIf(process.platform !== "linux")("restore and rollback from a shell
 			!notMounted.err.some((line) => line.includes("Your shell is inside the worktree")),
 			notMounted.err.join("\n"),
 		);
+		const gone = await runInside(["rollback", "--generation", "2", "--chain", "c1"], join(agentRoot, "gone"));
+		assert.ok(!gone.err.some((line) => line.includes("Your shell is inside the worktree")), gone.err.join("\n"));
 		vi.restoreAllMocks();
 		const outside = await runInside(["restore", "--into", "/proc", "--chain", "c1"], agentRoot);
 		assert.ok(
 			!outside.err.some((line) => line.includes("Your shell is inside the worktree")),
 			outside.err.join("\n"),
 		);
+		vi.restoreAllMocks();
+		const rollbackOutside = await runInside(["rollback", "--generation", "2", "--worktree", "/proc"], agentRoot);
+		assert.ok(
+			!rollbackOutside.err.some((line) => line.includes("Your shell is inside the worktree")),
+			rollbackOutside.err.join("\n"),
+		);
+	});
+
+	test("with --json the refusal is a busy error that running again won't fix", async () => {
+		const run = await runInside(["rollback", "--generation", "2", "--json"], "/proc");
+		assert.equal(run.code, 1);
+		assert.deepEqual(JSON.parse(run.out.join("\n")), {
+			error: {
+				code: "busy",
+				message:
+					"Your shell is inside the worktree /proc, so its image can't be detached for this. Run it from outside instead: `cd / && atomic snapshots rollback --generation 2 --json --worktree /proc`.",
+				retryable: false,
+			},
+		});
+	});
+
+	test("a value that names a file in the shell's folder, after an option that isn't a path, is kept as typed", async () => {
+		const run = await runInside(["rollback", "--generation", "2", "--chain", "version"], "/proc");
+		assert.deepEqual(run.err, [
+			inside("cd / && atomic snapshots rollback --generation 2 --chain version --worktree /proc"),
+		]);
 	});
 });
