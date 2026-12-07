@@ -1091,6 +1091,8 @@ async function runSnapshotsSubcommand(
 						...(liveStatus.mountHelper ? { mountHelper: liveStatus.mountHelper } : {}),
 					})
 				: undefined;
+		const stoppedDuringChecks = reportIfStopped(asJson);
+		if (stoppedDuringChecks !== undefined) return stoppedDuringChecks;
 
 		// A check that finds the storage unusable (missing container, refused credentials) means nothing is saved.
 		const checkCode = checkError?.code ?? (probe?.ok === false ? probe.errorCode : undefined);
@@ -1303,6 +1305,8 @@ async function runSnapshotsSubcommand(
 			} catch (error) {
 				problem = errorPayload(error).message;
 			}
+			const stoppedDuringProbe = reportIfStopped(false);
+			if (stoppedDuringProbe !== undefined) return stoppedDuringProbe;
 			if (problem !== undefined) {
 				errOut(
 					`Warning: Atomic can't use this storage yet, so nothing is saved until it can: ${problem} Check again with \`${APP_NAME} snapshots status --check\`.`,
@@ -1314,6 +1318,8 @@ async function runSnapshotsSubcommand(
 			imageDir: effective.imageDir,
 			...(effective.mountHelper ? { mountHelper: effective.mountHelper } : {}),
 		});
+		const stoppedDuringMountCheck = reportIfStopped(false);
+		if (stoppedDuringMountCheck !== undefined) return stoppedDuringMountCheck;
 		if (mountCheck.ok === false) {
 			errOut(
 				`Warning: ${mountCheck.message} Until then, Atomic can't make, restore or save worktrees. Check again with \`${APP_NAME} snapshots status --check\`.`,
@@ -2839,6 +2845,8 @@ async function runSnapshotsSubcommand(
 			const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, context.env));
 			try {
 				const result = await collectSnapshotStoreGarbage(store, { graceSeconds, dryRun, noActiveWriters });
+				const stopped = reportIfStopped(asJson);
+				if (stopped !== undefined) return stopped;
 				if (asJson) {
 					out(JSON.stringify(result, null, 2));
 				} else if (result.status === "skipped") {
@@ -2860,7 +2868,12 @@ async function runSnapshotsSubcommand(
 				await store.close();
 			}
 		} catch (error) {
-			if (!noActiveWriters && isSnapshotStoreError(error) && error.operation === "collectGarbage") {
+			if (
+				!context.signal.aborted &&
+				!noActiveWriters &&
+				isSnapshotStoreError(error) &&
+				error.operation === "collectGarbage"
+			) {
 				const command = [
 					`${APP_NAME} snapshots collect`,
 					...args.slice(1).map((arg) => quoteShellWord(arg)),
