@@ -58,6 +58,7 @@ import {
 } from "./retry.js";
 import {
 	assertObjectSize,
+	assertReportedSize,
 	assertResponseSize,
 	Crc32cHasher,
 	checkRangedResponse,
@@ -1726,6 +1727,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 		if (!readsWholeInOneGet(options?.sizeBytes, this.tuning.multipartThresholdBytes, concurrency)) {
 			raw = await this.headRaw(key, options?.signal);
 			if (raw === undefined) return false;
+			assertReportedSize(raw.size, this.url, key);
 			if (options?.sizeBytes !== undefined && raw.size !== options.sizeBytes) {
 				throw objectSizeMismatch(this.url, key, options.sizeBytes, raw.size);
 			}
