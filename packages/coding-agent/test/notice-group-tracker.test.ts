@@ -506,6 +506,50 @@ describe("classifyBurstNotice", () => {
 			"revoked proxy content array must not throw during wake text extraction",
 		);
 
+		// Deeply nested throwing getter on content.text and throwing display property must fail closed standalone
+		const throwingBody: Record<string, unknown> = {};
+		Object.defineProperty(throwingBody, "text", {
+			enumerable: true,
+			get() {
+				throw new Error("nested getter explosion");
+			},
+		});
+		assert.equal(
+			classifyBurstNotice({
+				role: "custom",
+				customType: "intercom_message",
+				content: "fallback",
+				display: true,
+				details: {
+					from: { id: "s1", name: "peer" },
+					message: { id: "m1", timestamp: 1, content: throwingBody },
+				},
+				timestamp: 1011,
+			}).kind,
+			"attention",
+			"nested throwing getter must fail closed to attention without throwing",
+		);
+
+		const tracker = new NoticeGroupTracker();
+		let roleAfterThrow: NoticeGroupRole | undefined;
+		const throwingDisplay = Object.defineProperty(
+			{ role: "custom", customType: "intercom_message", content: "hi", timestamp: 1 },
+			"display",
+			{
+				enumerable: true,
+				get() {
+					throw new Error("display getter explosion");
+				},
+			},
+		) as unknown as CustomMessage;
+		assert.equal(
+			tracker.append(throwingDisplay, (role) => {
+				roleAfterThrow = role;
+			}).kind,
+			"attention",
+		);
+		assert.equal(roleAfterThrow?.kind, "standalone");
+
 		assert.equal(
 			classifyBurstNotice(intercomMessage({ replyTo: "ask-1", replyError: "" })).kind,
 			"attention",

@@ -599,40 +599,44 @@ function classifyIntercom(content: unknown, details: unknown): BurstNoticeClassi
 }
 
 export function classifyBurstNotice(message: CustomMessage<unknown>): BurstNoticeClassification {
-	if (!isPlainObject(message)) return { kind: "other" };
-	const typeRes = readOwnData(message, "customType");
-	const detailsRes = readOwnData(message, "details");
-	const contentRes = readOwnData(message, "content");
-	if (!typeRes.ok || typeof typeRes.value !== "string") return { kind: "other" };
-	const customType = typeRes.value;
-	if (!detailsRes.ok || !contentRes.ok) {
+	try {
+		if (!isPlainObject(message)) return { kind: "other" };
+		const typeRes = readOwnData(message, "customType");
+		const detailsRes = readOwnData(message, "details");
+		const contentRes = readOwnData(message, "content");
+		if (!typeRes.ok || typeof typeRes.value !== "string") return { kind: "other" };
+		const customType = typeRes.value;
+		if (!detailsRes.ok || !contentRes.ok) {
+			switch (customType) {
+				case INTERCOM_WAKE_TYPE:
+				case SUBAGENT_ATTEMPT_TYPE:
+				case TASK_COMPLETION_MESSAGE_TYPE:
+				case TASK_HEARTBEAT_MESSAGE_TYPE:
+				case INTERCOM_MESSAGE_TYPE:
+				case SUBAGENT_CONTROL_TYPE:
+					return { kind: "attention", reason: "uncertain-message-accessor" };
+				default:
+					return { kind: "other" };
+			}
+		}
 		switch (customType) {
 			case INTERCOM_WAKE_TYPE:
+				return classifyWake(contentRes.value, detailsRes.value);
 			case SUBAGENT_ATTEMPT_TYPE:
+				return classifyAttempt(contentRes.value, detailsRes.value);
 			case TASK_COMPLETION_MESSAGE_TYPE:
+				return classifyCompletion(detailsRes.value);
 			case TASK_HEARTBEAT_MESSAGE_TYPE:
+				return classifyHeartbeat(detailsRes.value);
 			case INTERCOM_MESSAGE_TYPE:
+				return classifyIntercom(contentRes.value, detailsRes.value);
 			case SUBAGENT_CONTROL_TYPE:
-				return { kind: "attention", reason: "uncertain-message-accessor" };
+				return { kind: "attention", reason: "subagent-control-attention" };
 			default:
 				return { kind: "other" };
 		}
-	}
-	switch (customType) {
-		case INTERCOM_WAKE_TYPE:
-			return classifyWake(contentRes.value, detailsRes.value);
-		case SUBAGENT_ATTEMPT_TYPE:
-			return classifyAttempt(contentRes.value, detailsRes.value);
-		case TASK_COMPLETION_MESSAGE_TYPE:
-			return classifyCompletion(detailsRes.value);
-		case TASK_HEARTBEAT_MESSAGE_TYPE:
-			return classifyHeartbeat(detailsRes.value);
-		case INTERCOM_MESSAGE_TYPE:
-			return classifyIntercom(contentRes.value, detailsRes.value);
-		case SUBAGENT_CONTROL_TYPE:
-			return { kind: "attention", reason: "subagent-control-attention" };
-		default:
-			return { kind: "other" };
+	} catch {
+		return { kind: "attention", reason: "classification-error" };
 	}
 }
 
@@ -826,7 +830,15 @@ export class NoticeGroupTracker {
 		handle?: object,
 		initialExpanded?: boolean,
 	): BurstNoticeClassification {
-		if (!message.display) return { kind: "other" };
+		let display = false;
+		try {
+			display = Boolean(message.display);
+		} catch {
+			this.break();
+			sink(STANDALONE, undefined);
+			return { kind: "attention", reason: "classification-error" };
+		}
+		if (!display) return { kind: "other" };
 		const classification = classifyBurstNotice(message);
 		if (classification.kind !== "groupable") {
 			this.break();
