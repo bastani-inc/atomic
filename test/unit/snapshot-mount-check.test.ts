@@ -537,14 +537,12 @@ describe.skipIf(process.platform === "win32")("checking that this machine can mo
 			assert.deepEqual(steps, ["mount", "unmount", "unmount"], `${shows}: detached once more before it gave up`);
 			assert.equal(leftovers(dir).length, 1, shows);
 			const folder = join(dir, leftovers(dir)[0]!);
-			assert.match(
-				result.message,
-				new RegExp(
-					`^Atomic can't detach worktree images here: the test image stayed in use after it was detached\\. The test image is still mounted at "${escapeRegExp(join(folder, "mnt"))}", so Atomic left "${escapeRegExp(folder)}" as it is\\. `,
-					"u",
-				),
-				shows,
-			);
+			const mnt = join(folder, "mnt");
+			const said =
+				shows === "another device"
+					? `Atomic can't detach worktree images here: the test image stayed in use after it was detached. The test image is still mounted at "${mnt}"`
+					: `Atomic can't tell whether worktree images detach here. The test image may still be mounted at "${mnt}" (Atomic couldn't read the folder)`;
+			assert.ok(result.message.startsWith(`${said}, so Atomic left "${folder}" as it is. `), result.message);
 		}
 	});
 
@@ -561,9 +559,12 @@ describe.skipIf(process.platform === "win32")("checking that this machine can mo
 		assert.equal(kept.ok, false);
 		assert.deepEqual(stillThere.steps, ["createImage", "mount", "unmount", "unmount"]);
 		assert.equal(leftovers(dir).length, 1);
-		assert.match(
+		const keptFolder = join(dir, leftovers(dir)[0]!);
+		assert.ok(
+			kept.message.startsWith(
+				`Atomic can't tell whether worktree images detach here. The test image may still be mounted at "${join(keptFolder, "mnt")}" (Atomic couldn't ask the mount controller whether it is), so Atomic left "${keptFolder}" as it is. `,
+			),
 			kept.message,
-			/^Atomic can't detach worktree images here: the test image stayed in use after it was detached\. The test image is still mounted at /u,
 		);
 
 		const takenAway = recordingController();
@@ -861,7 +862,7 @@ describe.skipIf(process.platform !== "win32")("checking mounting on Windows", ()
 			message.includes(
 				leftOnWindows(
 					withFolder.folder,
-					`is still mounted at "${withFolder.mountPoint}"`,
+					`may still be mounted at "${withFolder.mountPoint}" (Atomic couldn't ask Windows whether it is)`,
 					dismountCommand(withFolder.imagePath),
 				),
 			),
