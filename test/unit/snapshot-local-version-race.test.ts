@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
@@ -128,6 +129,19 @@ describe("LocalSnapshotObjectStore readLocalVersion single-open and consistency"
 			await rm(targetPath, { force: true });
 			execFileSync("mkfifo", [targetPath]);
 			assert.equal(await store.head(key), undefined);
+
+			// Replace FIFO with a Unix domain socket and verify head() returns undefined (not unreachable/ENXIO).
+			await rm(targetPath, { force: true });
+			const sockServer = createServer();
+			await new Promise<void>((resolve, reject) => {
+				sockServer.once("error", reject);
+				sockServer.listen(targetPath, () => resolve());
+			});
+			try {
+				assert.equal(await store.head(key), undefined);
+			} finally {
+				await new Promise<void>((resolve) => sockServer.close(() => resolve()));
+			}
 		},
 	);
 

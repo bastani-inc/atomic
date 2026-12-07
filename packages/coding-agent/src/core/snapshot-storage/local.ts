@@ -135,6 +135,13 @@ async function tryReadNonDataLocalVersionOnce(
 		handle = await open(path, constants.O_RDONLY | noFollow | nonBlock);
 	} catch (error) {
 		if (isErrno(error, "ENOENT", "ENOTDIR", "EISDIR", "ELOOP")) return { kind: "missing" };
+		if (isErrno(error, "ENXIO", "EOPNOTSUPP", "ENOTSUP")) {
+			const failed = await lstat(path).catch((statError: unknown) => {
+				if (isErrno(statError, "ENOENT", "ENOTDIR")) return undefined;
+				throw error;
+			});
+			if (!failed?.isFile()) return { kind: "missing" };
+		}
 		throw error;
 	}
 	try {
@@ -158,7 +165,7 @@ async function tryReadNonDataLocalVersionOnce(
 			position += bytesRead;
 		}
 		const st = await handle.stat({ bigint: true });
-		if (localFileStamp(opened) !== localFileStamp(st)) return { kind: "changed" };
+		if (localFileStamp(opened) !== localFileStamp(st) || opened.ctimeNs !== st.ctimeNs) return { kind: "changed" };
 		return { kind: "ok", st, etag: localVersion(key, st, hash.digest("hex")) };
 	} finally {
 		await handle.close();
