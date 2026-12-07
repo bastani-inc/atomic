@@ -517,13 +517,16 @@ describe("a restore installs the new image only where nothing else is at its pat
 	});
 
 	/** Restores the chain into a new folder, with the install of its image failing with `code`. */
-	async function intoNewFolder(code: string, before?: (path: string) => void) {
+	async function intoNewFolder(code: string, before?: (path: string) => void, force?: false) {
 		const env = await behindHead();
 		const workC = join(env.root, "work-c");
 		await mountFolderOlderThanRestore(workC);
 		const images = resolve(env.common.snapshots.imageDir);
+		io.refused.length = 0;
 		io.linkInto = { matches: (path) => path.startsWith(images), code, ...(before ? { before } : {}) };
-		const error = await refusal(restoreSnapshot({ cwd: workC, chain: CHAIN, ...env.common }));
+		const error = await refusal(
+			restoreSnapshot({ cwd: workC, chain: CHAIN, ...(force !== undefined ? { force } : {}), ...env.common }),
+		);
 		const [target] = io.refused;
 		assert.ok(target, "the install was tried");
 		return { error, target };
@@ -538,6 +541,22 @@ describe("a restore installs the new image only where nothing else is at its pat
 			`A local file appeared at "${target}" right before install; keeping it unchanged. Pass --force (force: true) to replace it.`,
 		);
 		assert.equal(readFileSync(target, "utf8"), "someone else's file");
+	});
+
+	test("into a folder with no image yet, force: false installs only where nothing is at the path, as no force does", async () => {
+		const appeared = await intoNewFolder("EEXIST", (path) => writeFileSync(path, "someone else's file"), false);
+		assert.equal(
+			appeared.error.message,
+			`A local file appeared at "${appeared.target}" right before install; keeping it unchanged. Pass --force (force: true) to replace it.`,
+		);
+		assert.equal(readFileSync(appeared.target, "utf8"), "someone else's file");
+		const unsupported = await intoNewFolder("EPERM", undefined, false);
+		assert.equal(
+			unsupported.error.message,
+			`Filesystem for "${unsupported.target}" does not support atomic no-replace install (EPERM); refusing to clobber ` +
+				`"${unsupported.target}". Pass --force (force: true) to allow overwrite.`,
+		);
+		assert.equal(existsSync(unsupported.target), false);
 	});
 
 	test("into a folder with no image yet, on a file system that can't install without replacing, nothing is installed", async () => {
