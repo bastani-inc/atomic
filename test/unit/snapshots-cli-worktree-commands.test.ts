@@ -33,7 +33,9 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 });
 
 const { runSnapshotsCommand } = await import("../../packages/coding-agent/src/cli/snapshots-command.js");
-const { SnapshotError } = await import("../../packages/coding-agent/src/core/snapshots/index.js");
+const { SnapshotError, lowDiskSpaceNotice, writtenWhileDetachedNotice } = await import(
+	"../../packages/coding-agent/src/core/snapshots/index.js"
+);
 
 const USAGE = 'Run "atomic snapshots --help" for usage.';
 const HOST_USAGE = 'Run "atomic snapshots host --help" for usage.';
@@ -47,6 +49,28 @@ function withoutFunctions(options: Call): Call {
 		Object.entries(options).filter(([, value]) => typeof value !== "function" && !(value instanceof AbortSignal)),
 	);
 }
+
+describe("atomic snapshots without its own output functions", () => {
+	it("prints to the console", async () => {
+		const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+		const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+		try {
+			const context = { cwd: tmpdir(), agentDir: join(tmpdir(), "atomic-no-agent"), env: {} };
+			assert.equal(await runSnapshotsCommand(["host"], context), 0);
+			assert.equal(await runSnapshotsCommand(["--help"], context), 0);
+			assert.equal(await runSnapshotsCommand(["bogus"], context), 2);
+			assert.equal(log.mock.calls.length, 2);
+			assert.ok(String(log.mock.calls[0]![0]).includes("atomic snapshots host checkpoint"));
+			assert.ok(String(log.mock.calls[1]![0]).startsWith("Usage:"));
+			assert.deepEqual(error.mock.calls, [
+				['Error: Unknown snapshots subcommand "bogus". Run "atomic snapshots --help" for usage.'],
+			]);
+		} finally {
+			log.mockRestore();
+			error.mockRestore();
+		}
+	});
+});
 
 describe("atomic snapshots worktree commands: what they pass and what they print", () => {
 	let root: string;
@@ -399,6 +423,14 @@ describe("atomic snapshots worktree commands: what they pass and what they print
 			]);
 			stubs.results.save = [{ ...SAVED, forcedWhileInUse: [] }];
 			assert.deepEqual((await run(["save"])).err, []);
+
+			const lowDiskSpace = { dir: "/srv", freeBytes: 1024, neededBytes: 4096 };
+			const writtenWhileDetached = { keptIn: { folder: "/srv/wt.kept", entries: ["notes.md"] } };
+			stubs.results.save = [{ ...SAVED, lowDiskSpace, writtenWhileDetached }];
+			assert.deepEqual((await run(["save"])).err, [
+				`Warning: ${lowDiskSpaceNotice(lowDiskSpace)}`,
+				`Warning: ${writtenWhileDetachedNotice(writtenWhileDetached)}`,
+			]);
 		});
 
 		it("--json prints the report, --json-events prints each event and then the result, and a failure exits 1", async () => {
@@ -410,6 +442,7 @@ describe("atomic snapshots worktree commands: what they pass and what they print
 			};
 			stubs.results.save = [failure];
 			assert.deepEqual(await run(["save"]), { code: 1, out: [], err: ["Error (io): the disk is full"] });
+			assert.equal(callsTo("save").length, 1);
 			const json = await run(["save", "--json"]);
 			assert.equal(json.code, 1);
 			assert.deepEqual(JSON.parse(json.out.join("\n")), {
@@ -442,18 +475,89 @@ describe("atomic snapshots worktree commands: what they pass and what they print
 			});
 		});
 
-		it("a save stopped by a signal reports it was stopped even when the save finished", async () => {
-			stubs.results.save = [SAVED];
+		it("a save stopped by a signal reports it was stopped even when the save finished, keeping a stop it reported itself", async () => {
+			const stopped = {
+				code: "aborted",
+				message:
+					"Stopped by SIGTERM before it finished. Any checkpoint it held was released and nothing was reported as done; if it got as far as updating the chain head, `atomic snapshots head` shows it.",
+				name: "SnapshotError",
+				retryable: true,
+			};
 			stubs.during = () => {
 				for (const listener of listeners) listener("SIGTERM");
 			};
-			const result = await run(["save", "--json"]);
-			assert.equal(result.code, 143);
-			assert.deepEqual(
-				(JSON.parse(result.out.join("\n")) as { saved: boolean; error: { code: string } }).error.code,
-				"aborted",
-			);
+			const cases: [unknown, unknown][] = [
+				[SAVED, { saved: false, omitted: [], error: stopped, ms: 10 }],
+				[
+					{
+						saved: false,
+						omitted: [],
+						error: new SnapshotError({ code: "io", message: "io", retryable: false }),
+						ms: 4,
+					},
+					{ saved: false, omitted: [], error: stopped, ms: 4 },
+				],
+				[
+					{
+						saved: false,
+						omitted: ["x"],
+						error: new SnapshotError({ code: "aborted", message: "stopped while copying", retryable: true }),
+						ms: 5,
+					},
+					{
+						saved: false,
+						omitted: ["x"],
+						error: { code: "aborted", message: "stopped while copying", name: "SnapshotError", retryable: true },
+						ms: 5,
+					},
+				],
+			];
+			for (const [report, shown] of cases) {
+				stubs.results.save = [report];
+				const result = await run(["save", "--json"]);
+				assert.equal(result.code, 143);
+				assert.deepEqual(JSON.parse(result.out.join("\n")), shown);
+			}
 		});
+
+		it.skipIf(process.platform === "win32")(
+			"a save that can't detach while the shell is inside the worktree says how to save it from outside (a Windows shell doesn't keep a covered folder)",
+			async () => {
+				const noQuickCopy = {
+					saved: false,
+					omitted: [],
+					error: new SnapshotError({ code: "no-quick-copy", message: "no quick copy", retryable: false }),
+					ms: 1,
+				};
+				const busy = {
+					saved: false,
+					omitted: [],
+					error: new SnapshotError({ code: "busy", message: "The worktree is busy.", retryable: true }),
+					ms: 1,
+				};
+				stubs.results.save = [noQuickCopy, busy];
+				const before = process.cwd();
+				process.chdir(cwd);
+				let inside: Awaited<ReturnType<typeof run>>;
+				try {
+					inside = await run(["save"]);
+				} finally {
+					process.chdir(before);
+				}
+				assert.equal(inside.code, 1);
+				assert.equal(inside.err.length, 1);
+				assert.ok(
+					inside.err[0]!.startsWith(
+						"Error (busy): The worktree is busy. Your shell is inside the worktree; to save it from outside instead, run `",
+					),
+					inside.err[0],
+				);
+				assert.ok(inside.err[0]!.includes("atomic snapshots save --worktree "), inside.err[0]);
+
+				stubs.results.save = [noQuickCopy, busy];
+				assert.deepEqual((await run(["save"])).err, ["Error (busy): The worktree is busy."]);
+			},
+		);
 	});
 
 	describe("head", () => {
@@ -721,7 +825,7 @@ describe("atomic snapshots worktree commands: what they pass and what they print
 				"--base-credential-file",
 				"/creds/bases.json",
 				"--head-must-be",
-				"4",
+				"12",
 				"--expect-generation",
 				"2",
 				"--expect-base",
@@ -740,7 +844,7 @@ describe("atomic snapshots worktree commands: what they pass and what they print
 				force: true,
 				agentDir,
 				env: {},
-				headMustBe: 4,
+				headMustBe: 12,
 				expectGeneration: 2,
 				expectBase: { baseId: "b1", rawSha256: RAW },
 				cli: {
@@ -824,6 +928,18 @@ describe("atomic snapshots worktree commands: what they pass and what they print
 				out: [],
 				err: ["Error (no-chain): No chain here."],
 			});
+		});
+
+		it("rolls back a folder the shell is in when it isn't mounted there", async () => {
+			stubs.results.rollback = [RESTORED];
+			const before = process.cwd();
+			process.chdir(cwd);
+			try {
+				assert.equal((await run(["rollback", "--generation", "2"])).code, 0);
+			} finally {
+				process.chdir(before);
+			}
+			assert.equal(callsTo("rollback").length, 1);
 		});
 	});
 });
