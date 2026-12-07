@@ -1,0 +1,3 @@
+### Security
+
+- `getPiUserAgent` now validates both the configured product name (`APP_NAME`) and version token against bounded ASCII header-token allowlists (1–64 characters: `[A-Za-z0-9._-]` for product names, `[A-Za-z0-9._+-]` for versions), falling back to `pi` and `0.0.0` on malformed values across all outbound requests that use the formatter. Downstream distributions that customize the package product name should keep it within `[A-Za-z0-9._-]` (up to 64 characters) so it is preserved in `User-Agent` headers. Version-adoption telemetry pings also require strict SemVer 2.0.0 release versions ([#7813](https://github.com/bastani-inc/atomic/pull/7813)).
