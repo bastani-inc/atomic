@@ -8243,9 +8243,10 @@ export interface QuiescedImageOutcome<T> {
 	 */
 	readonly listing?: WorktreeListing;
 	/**
-	 * Whether the diff read a copy of the image and the worktree was mounted before the diff: Windows' shadow copy of the
-	 * drive holding the image, made while the worktree stayed mounted, or a block clone of the detached image (ReFS, Dev
-	 * Drive) made before the worktree was mounted again. No detached image was there to read a listing from.
+	 * Whether the diff read a copy of the image and the worktree was mounted before the diff: a copy the controller made
+	 * while the worktree stayed mounted (macOS's APFS clone of the mounted image, Windows' shadow copy of the drive
+	 * holding the image), or a block clone of the detached image (ReFS, Dev Drive) made before the worktree was mounted
+	 * again. No detached image was there to read a listing from.
 	 */
 	readonly checkpointCopy?: boolean;
 }

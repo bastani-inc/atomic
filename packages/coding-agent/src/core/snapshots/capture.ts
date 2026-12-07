@@ -4044,10 +4044,11 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		const liveStillMounted = quiescedOutcome.liveStillMounted;
 		// The listing recorded with the generation. With Atomic's own mount on macOS and Windows, a save that detached the
 		// worktree to diff it and mounted it again records the listing of the content it saved, read from the detached
-		// image, which nothing writes (see withQuiescedImage). Otherwise (Linux, a host's controller, or a Windows save
-		// that diffed a copy of the image while the worktree was mounted: a shadow copy of the drive holding the image, or
-		// a block clone of the detached image on ReFS or a Dev Drive, which no read of the worktree's files can attach
-		// beside it) the listing of the worktree the snapshot was taken from, read now that it runs again: recorded only
+		// image, which nothing writes (see withQuiescedImage). Otherwise (Linux, a host's controller, or a macOS or Windows
+		// save that diffed a copy of the image while the worktree was mounted: macOS's APFS clone of the mounted image,
+		// Windows' shadow copy of the drive holding the image, or a block clone of the detached image on ReFS or a Dev
+		// Drive, none of which a read of the worktree's files can attach beside it) the listing of the worktree the
+		// snapshot was taken from, read now that it runs again: recorded only
 		// when no entry in it changed since just before `fixedAt`, so it holds nothing written after the copy. It reads
 		// only file metadata, so it runs while the diff is split and uploaded. A release that left the worktree detached
 		// records the listing read just before the detach (see above).
