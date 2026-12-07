@@ -6,13 +6,14 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	openSync,
+	readdirSync,
 	readFileSync,
 	readSync,
 	rmSync,
 	writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
 import {
@@ -250,6 +251,65 @@ describe("restoring or rolling back to one generation of a chain that keeps seve
 				"--new-chain` to save this worktree as generation 1 of a new chain, or move your local changes aside and run " +
 				"`atomic snapshots restore` to switch to generation 4.",
 		);
+	}, 120_000);
+
+	test("a rollback raced by another save that can't undo its swap keeps both images and says why, naming the new head", async () => {
+		const root = mkdtempSync(join(tmpdir(), "snap-generation-raced-kept-"));
+		roots.push(root);
+		const store = join(root, "store");
+		mkdirSync(store, { recursive: true });
+		const a = machineIn(root, store, "a");
+		const prepared = await prepareSnapshotBase({ imageSizeBytes: IMAGE, envHash: "sha256:test", ...a });
+		const init = await initSnapshotWorktree({ ...a, baseId: prepared.base.baseId, chain: "c1" });
+		for (let generation = 1; generation <= 2; generation += 1) {
+			writeBlock(init.imagePath, generation, 0x10 + generation);
+			const saved = await saveSnapshot({ ...a, chain: "c1" });
+			assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+		}
+		const b = machineIn(root, store, "b");
+		const current = await restoreSnapshot({ ...b, chain: "c1" });
+		assert.ok(current.status === "restored", JSON.stringify(current));
+
+		// While B mounts generation 1 to publish it as the head, A saves generations 3 and 4, and B's image is written.
+		const controller = b.snapshots.mountController;
+		const mount = controller.mount.bind(controller);
+		let raced = false;
+		controller.mount = async (request) => {
+			await mount(request);
+			if (raced) return;
+			raced = true;
+			writeBlock(request.imagePath, 6, 0x66);
+			for (let generation = 3; generation <= 4; generation += 1) {
+				writeBlock(init.imagePath, generation, 0x10 + generation);
+				const saved = await saveSnapshot({ ...a, chain: "c1" });
+				assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+			}
+		};
+		const error = await restoreSnapshot({ ...b, chain: "c1", generation: 1, force: true }).then(
+			() => assert.fail("the restore published over the new head"),
+			(caught: unknown) => caught,
+		);
+		const listed = await listSnapshotGenerations({ ...a, chain: "c1" });
+		const folder = dirname(current.imagePath);
+		const [aside] = readdirSync(folder).filter((name) => name.startsWith(".atomic-restore-prev-"));
+		assert.ok(aside, "the image moved aside is kept");
+		const backup = join(folder, aside);
+		assert.ok(error instanceof SnapshotError, String(error));
+		assert.equal(error.code, "chain-conflict");
+		assert.equal(error.conflict, "head-advanced");
+		assert.deepEqual([error.headGeneration, error.expectedGeneration], [4, 2]);
+		assert.equal(error.headUpdatedAt, listed.head?.updatedAt);
+		assert.equal(error.retryable, false);
+		assert.ok(
+			error.message.endsWith(
+				"`atomic snapshots restore` to switch to generation 4. " +
+					`The restored image stays at "${current.imagePath}" because it may have been written to while mounted; your ` +
+					`previous image is kept at "${backup}". Keep the one you want at "${current.imagePath}", delete the other, then retry.`,
+			),
+			error.message,
+		);
+		assert.equal(blockBytes(current.imagePath, 7)[6], 0x66);
+		assert.equal(blockBytes(backup, 3)[2], 0x12);
 	}, 120_000);
 
 	test("while it runs, a restore repeats its latest progress on a timer", async () => {
