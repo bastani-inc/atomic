@@ -648,197 +648,212 @@ function assertKeptWhileAttached(
 	}
 }
 
+/** The image formats a worktree here gets: on Linux whichever a test asks for, on macOS and Windows the host's own. */
+const formatsHere: readonly string[] =
+	process.platform === "linux"
+		? ["apfs-sparseimage", "vhdx-ntfs"]
+		: [process.platform === "win32" ? "vhdx-ntfs" : "apfs-sparseimage"];
+
 describe("a restore whose read-only check of the placed image may leave it attached", () => {
 	for (const format of ["apfs-sparseimage", "vhdx-ntfs"] as const) {
-		test(`undoes nothing, keeps both images and the restore record, and the next restore finishes it (${format})`, async () => {
-			const { ReadOnlyCheckLeftAttached } = await import(
-				"../../packages/coding-agent/src/core/snapshots/image-platform.js"
-			);
-			image.linuxFormat = format;
-			const w = await savedWorktree();
-			w.edit(12288, 0xb0);
-			const second = await w.release();
-			assert.equal(second.saved && second.generation, 2, second.saved ? "" : second.error.message);
-			image.saved = image.writes;
-			await w.controller.mount({ imagePath: "", mountPoint: w.cwd, format });
-			image.onListingRead = (imagePath) => {
-				throw new ReadOnlyCheckLeftAttached(imagePath, format, "FOLDER", new Error("busy"));
-			};
+		test.skipIf(!formatsHere.includes(format))(
+			`undoes nothing, keeps both images and the restore record, and the next restore finishes it (${format})`,
+			async () => {
+				const { ReadOnlyCheckLeftAttached } = await import(
+					"../../packages/coding-agent/src/core/snapshots/image-platform.js"
+				);
+				image.linuxFormat = format;
+				const w = await savedWorktree();
+				w.edit(12288, 0xb0);
+				const second = await w.release();
+				assert.equal(second.saved && second.generation, 2, second.saved ? "" : second.error.message);
+				image.saved = image.writes;
+				await w.controller.mount({ imagePath: "", mountPoint: w.cwd, format });
+				image.onListingRead = (imagePath) => {
+					throw new ReadOnlyCheckLeftAttached(imagePath, format, "FOLDER", new Error("busy"));
+				};
 
-			// Going back to generation 1 places its image, then checks it read-only before the mount.
-			const failed = await w.restore(1).then(
-				() => assert.fail("the restore went ahead"),
-				(error: unknown) => error as { readonly code?: string; readonly message?: string },
-			);
-
-			assert.equal(failed.code, "busy");
-			assert.match(String(failed.message), /Nothing was undone: the restored image stays at "/u);
-			assert.equal(w.mounted.has(w.cwd), false, "nothing is mounted over an image the check may hold");
-			const folder = dirname(w.imagePath);
-			const aside = () => readdirSync(folder).filter((name) => name.startsWith(".atomic-restore-prev-"));
-			assert.equal(aside().length, 1, "the previous image is kept aside");
-			// Generation 2's write is in the image kept aside, not in generation 1's image placed at the worktree's path.
-			assert.equal(
-				readFileSync(join(folder, aside()[0]!))[12288],
-				0xb0,
-				"the previous image keeps generation 2's write",
-			);
-			assert.notEqual(readFileSync(w.imagePath)[12288], 0xb0, "the placed generation 1 image stays at the path");
-			assert.ok(readdirSync(join(w.stateDir())).includes("restore.json"), "the restore record stays");
-
-			// While the worktree is detached its folder shows none of the image's files.
-			const shelf = join(w.root, "shelf");
-			mkdirSync(shelf);
-			for (const name of readdirSync(w.cwd)) renameSync(join(w.cwd, name), join(shelf, name));
-
-			// A restore right away, while the check still holds the placed image privately (or the system can't tell),
-			// deletes nothing and mounts nothing.
-			image.onListingRead = undefined;
-			for (const attached of [true, undefined]) {
-				image.attachedAnywhere = attached;
-				const retry = await w.restore(1).then(
-					() => assert.fail("the restore went ahead while the image may still be attached"),
+				// Going back to generation 1 places its image, then checks it read-only before the mount.
+				const failed = await w.restore(1).then(
+					() => assert.fail("the restore went ahead"),
 					(error: unknown) => error as { readonly code?: string; readonly message?: string },
 				);
-				assertKeptWhileAttached(format, retry);
-				assert.equal(w.mounted.has(w.cwd), false);
-				assert.ok(readFileSync(w.imagePath).length > 0, "the placed image is still there");
-				assert.equal(aside().length, 1, "and so is the previous one");
+
+				assert.equal(failed.code, "busy");
+				assert.match(String(failed.message), /Nothing was undone: the restored image stays at "/u);
+				assert.equal(w.mounted.has(w.cwd), false, "nothing is mounted over an image the check may hold");
+				const folder = dirname(w.imagePath);
+				const aside = () => readdirSync(folder).filter((name) => name.startsWith(".atomic-restore-prev-"));
+				assert.equal(aside().length, 1, "the previous image is kept aside");
+				// Generation 2's write is in the image kept aside, not in generation 1's image placed at the worktree's path.
+				assert.equal(
+					readFileSync(join(folder, aside()[0]!))[12288],
+					0xb0,
+					"the previous image keeps generation 2's write",
+				);
+				assert.notEqual(readFileSync(w.imagePath)[12288], 0xb0, "the placed generation 1 image stays at the path");
+				assert.ok(readdirSync(join(w.stateDir())).includes("restore.json"), "the restore record stays");
+
+				// While the worktree is detached its folder shows none of the image's files.
+				const shelf = join(w.root, "shelf");
+				mkdirSync(shelf);
+				for (const name of readdirSync(w.cwd)) renameSync(join(w.cwd, name), join(shelf, name));
+
+				// A restore right away, while the check still holds the placed image privately (or the system can't tell),
+				// deletes nothing and mounts nothing.
+				image.onListingRead = undefined;
+				for (const attached of [true, undefined]) {
+					image.attachedAnywhere = attached;
+					const retry = await w.restore(1).then(
+						() => assert.fail("the restore went ahead while the image may still be attached"),
+						(error: unknown) => error as { readonly code?: string; readonly message?: string },
+					);
+					assertKeptWhileAttached(format, retry);
+					assert.equal(w.mounted.has(w.cwd), false);
+					assert.ok(readFileSync(w.imagePath).length > 0, "the placed image is still there");
+					assert.equal(aside().length, 1, "and so is the previous one");
+					assert.equal(readFileSync(join(folder, aside()[0]!))[12288], 0xb0);
+					assert.ok(readdirSync(join(w.stateDir())).includes("restore.json"), "the restore record stays");
+				}
+
+				// Once the system confirms the image is detached, the next restore finishes or undoes this one and mounts the
+				// worktree.
+				image.attachedAnywhere = false;
+				const again = await w.restore(1);
+				assert.equal(again.status, "restored", JSON.stringify(again));
+				assert.ok(w.mounted.has(w.cwd));
+				assert.equal(readdirSync(join(w.stateDir())).includes("restore.json"), false);
+			},
+		);
+
+		test.skipIf(!formatsHere.includes(format))(
+			`whose placed image is written to while the system is asked about it deletes nothing, forced or not (${format})`,
+			async () => {
+				const { ReadOnlyCheckLeftAttached } = await import(
+					"../../packages/coding-agent/src/core/snapshots/image-platform.js"
+				);
+				image.linuxFormat = format;
+				const w = await savedWorktree();
+				w.edit(12288, 0xb0);
+				const second = await w.release();
+				assert.equal(second.saved && second.generation, 2, second.saved ? "" : second.error.message);
+				image.saved = image.writes;
+				await w.controller.mount({ imagePath: "", mountPoint: w.cwd, format });
+				image.onListingRead = (imagePath) => {
+					throw new ReadOnlyCheckLeftAttached(imagePath, format, "FOLDER", new Error("busy"));
+				};
+				await assert.rejects(w.restore(1), (error: unknown) => (error as { code?: string }).code === "busy");
+				image.onListingRead = undefined;
+				const folder = dirname(w.imagePath);
+				const aside = () => readdirSync(folder).filter((name) => name.startsWith(".atomic-restore-prev-"));
+				const shelf = join(w.root, "shelf");
+				mkdirSync(shelf);
+				for (const name of readdirSync(w.cwd)) renameSync(join(w.cwd, name), join(shelf, name));
+
+				// The system says the image is attached nowhere, but a write reaches it while it is asked.
+				image.attachedAnywhere = false;
+				image.onAttachedProbe = (imagePath) => {
+					image.onAttachedProbe = undefined;
+					const fd = openSync(imagePath, "r+");
+					try {
+						writeSync(fd, Buffer.alloc(4096, 0xc1), 0, 4096, 20480);
+					} finally {
+						closeSync(fd);
+					}
+				};
+				const changed = await w.restore(1).then(
+					() => assert.fail("the restore went ahead over an image written while it was asked about"),
+					(error: unknown) => error as { readonly code?: string; readonly message?: string },
+				);
+
+				assert.equal(changed.code, "chain-conflict", String(changed.message));
+				assert.equal(readFileSync(w.imagePath)[20480], 0xc1, "the placed image, written to, stays");
+				assert.equal(aside().length, 1, "and so does the previous one");
 				assert.equal(readFileSync(join(folder, aside()[0]!))[12288], 0xb0);
 				assert.ok(readdirSync(join(w.stateDir())).includes("restore.json"), "the restore record stays");
-			}
+				assert.equal(w.mounted.has(w.cwd), false);
 
-			// Once the system confirms the image is detached, the next restore finishes or undoes this one and mounts the
-			// worktree.
-			image.attachedAnywhere = false;
-			const again = await w.restore(1);
-			assert.equal(again.status, "restored", JSON.stringify(again));
-			assert.ok(w.mounted.has(w.cwd));
-			assert.equal(readdirSync(join(w.stateDir())).includes("restore.json"), false);
-		});
+				// A forced restore replaces that changed image only once the system confirms it is attached nowhere.
+				image.attachedAnywhere = true;
+				const forced = await w.restore(1, true).then(
+					() => assert.fail("the forced restore replaced an image that may still be attached"),
+					(error: unknown) => error as { readonly code?: string; readonly message?: string },
+				);
+				assertKeptWhileAttached(format, forced);
+				assert.equal(readFileSync(w.imagePath)[20480], 0xc1, "the placed image stays");
+				assert.equal(aside().length, 1, "and so does the previous one");
+				assert.ok(readdirSync(join(w.stateDir())).includes("restore.json"), "the restore record stays");
+				assert.equal(w.mounted.has(w.cwd), false);
+			},
+		);
+	}
 
-		test(`whose placed image is written to while the system is asked about it deletes nothing, forced or not (${format})`, async () => {
+	// macOS detaches whatever volume the worktree's folder shows: the detach names the folder, not the image.
+	test.skipIf(!formatsHere.includes("apfs-sparseimage"))(
+		"whose worktree folder shows a volume macOS can't identify detaches nothing there, forced or not",
+		async () => {
 			const { ReadOnlyCheckLeftAttached } = await import(
 				"../../packages/coding-agent/src/core/snapshots/image-platform.js"
 			);
-			image.linuxFormat = format;
 			const w = await savedWorktree();
 			w.edit(12288, 0xb0);
 			const second = await w.release();
 			assert.equal(second.saved && second.generation, 2, second.saved ? "" : second.error.message);
 			image.saved = image.writes;
-			await w.controller.mount({ imagePath: "", mountPoint: w.cwd, format });
+			await w.controller.mount({ imagePath: "", mountPoint: w.cwd, format: "apfs-sparseimage" });
 			image.onListingRead = (imagePath) => {
-				throw new ReadOnlyCheckLeftAttached(imagePath, format, "FOLDER", new Error("busy"));
+				throw new ReadOnlyCheckLeftAttached(imagePath, "apfs-sparseimage", "FOLDER", new Error("busy"));
 			};
 			await assert.rejects(w.restore(1), (error: unknown) => (error as { code?: string }).code === "busy");
 			image.onListingRead = undefined;
 			const folder = dirname(w.imagePath);
 			const aside = () => readdirSync(folder).filter((name) => name.startsWith(".atomic-restore-prev-"));
+			const placed = readFileSync(w.imagePath);
+
+			// The folder shows a volume again, and macOS can't tell which one.
+			await w.controller.mount({ imagePath: "", mountPoint: w.cwd, format: "apfs-sparseimage" });
+			const events: string[] = [];
+			w.hooks.beforeDetach = () => events.push("detach");
+			w.controller.verifyMountIdentity = async ({ mountPoint }) => {
+				events.push("folder checked");
+				throw new SnapshotError({
+					code: "io",
+					message: `Atomic couldn't tell what "${mountPoint}" shows (hdiutil info failed), so it didn't detach or save anything there. Run the command again.`,
+					retryable: true,
+				});
+			};
+			for (const force of [undefined, true] as const) {
+				// Atomic's refusal when it can't tell what the folder shows may pass on a retry: the restore reports it and the
+				// conversation goes on.
+				const refused = await w.restore(1, force);
+				if (refused.status !== "conversation-only" || refused.why !== "error") {
+					assert.fail(
+						`the restore went ahead over a folder showing a volume macOS can't identify: ${JSON.stringify(refused)}`,
+					);
+				}
+				assert.equal(refused.error?.code, "io", refused.message);
+				assert.match(refused.message, /couldn't tell what ".*" shows/u);
+				assert.match(refused.message, /nothing was undone/u);
+			}
+			assert.deepEqual(events, ["folder checked", "folder checked"], "no detach ran");
+			assert.ok(w.mounted.has(w.cwd), "the folder still shows its volume");
+			assert.deepEqual(readFileSync(w.imagePath), placed, "the placed image is untouched");
+			assert.equal(aside().length, 1, "and so is the previous one");
+			assert.ok(readdirSync(join(w.stateDir())).includes("restore.json"), "the restore record stays");
+
+			// Once the folder shows the placed image's volume, it detaches after that check, and a forced restore replaces the
+			// image the detach wrote to.
+			w.controller.verifyMountIdentity = async () => {
+				events.push("folder checked");
+			};
 			const shelf = join(w.root, "shelf");
 			mkdirSync(shelf);
 			for (const name of readdirSync(w.cwd)) renameSync(join(w.cwd, name), join(shelf, name));
-
-			// The system says the image is attached nowhere, but a write reaches it while it is asked.
-			image.attachedAnywhere = false;
-			image.onAttachedProbe = (imagePath) => {
-				image.onAttachedProbe = undefined;
-				const fd = openSync(imagePath, "r+");
-				try {
-					writeSync(fd, Buffer.alloc(4096, 0xc1), 0, 4096, 20480);
-				} finally {
-					closeSync(fd);
-				}
-			};
-			const changed = await w.restore(1).then(
-				() => assert.fail("the restore went ahead over an image written while it was asked about"),
-				(error: unknown) => error as { readonly code?: string; readonly message?: string },
-			);
-
-			assert.equal(changed.code, "chain-conflict", String(changed.message));
-			assert.equal(readFileSync(w.imagePath)[20480], 0xc1, "the placed image, written to, stays");
-			assert.equal(aside().length, 1, "and so does the previous one");
-			assert.equal(readFileSync(join(folder, aside()[0]!))[12288], 0xb0);
-			assert.ok(readdirSync(join(w.stateDir())).includes("restore.json"), "the restore record stays");
-			assert.equal(w.mounted.has(w.cwd), false);
-
-			// A forced restore replaces that changed image only once the system confirms it is attached nowhere.
-			image.attachedAnywhere = true;
-			const forced = await w.restore(1, true).then(
-				() => assert.fail("the forced restore replaced an image that may still be attached"),
-				(error: unknown) => error as { readonly code?: string; readonly message?: string },
-			);
-			assertKeptWhileAttached(format, forced);
-			assert.equal(readFileSync(w.imagePath)[20480], 0xc1, "the placed image stays");
-			assert.equal(aside().length, 1, "and so does the previous one");
-			assert.ok(readdirSync(join(w.stateDir())).includes("restore.json"), "the restore record stays");
-			assert.equal(w.mounted.has(w.cwd), false);
-		});
-	}
-
-	// macOS detaches whatever volume the worktree's folder shows: the detach names the folder, not the image.
-	test("whose worktree folder shows a volume macOS can't identify detaches nothing there, forced or not", async () => {
-		const { ReadOnlyCheckLeftAttached } = await import(
-			"../../packages/coding-agent/src/core/snapshots/image-platform.js"
-		);
-		const w = await savedWorktree();
-		w.edit(12288, 0xb0);
-		const second = await w.release();
-		assert.equal(second.saved && second.generation, 2, second.saved ? "" : second.error.message);
-		image.saved = image.writes;
-		await w.controller.mount({ imagePath: "", mountPoint: w.cwd, format: "apfs-sparseimage" });
-		image.onListingRead = (imagePath) => {
-			throw new ReadOnlyCheckLeftAttached(imagePath, "apfs-sparseimage", "FOLDER", new Error("busy"));
-		};
-		await assert.rejects(w.restore(1), (error: unknown) => (error as { code?: string }).code === "busy");
-		image.onListingRead = undefined;
-		const folder = dirname(w.imagePath);
-		const aside = () => readdirSync(folder).filter((name) => name.startsWith(".atomic-restore-prev-"));
-		const placed = readFileSync(w.imagePath);
-
-		// The folder shows a volume again, and macOS can't tell which one.
-		await w.controller.mount({ imagePath: "", mountPoint: w.cwd, format: "apfs-sparseimage" });
-		const events: string[] = [];
-		w.hooks.beforeDetach = () => events.push("detach");
-		w.controller.verifyMountIdentity = async ({ mountPoint }) => {
-			events.push("folder checked");
-			throw new SnapshotError({
-				code: "io",
-				message: `Atomic couldn't tell what "${mountPoint}" shows (hdiutil info failed), so it didn't detach or save anything there. Run the command again.`,
-				retryable: true,
-			});
-		};
-		for (const force of [undefined, true] as const) {
-			// Atomic's refusal when it can't tell what the folder shows may pass on a retry: the restore reports it and the
-			// conversation goes on.
-			const refused = await w.restore(1, force);
-			if (refused.status !== "conversation-only" || refused.why !== "error") {
-				assert.fail(
-					`the restore went ahead over a folder showing a volume macOS can't identify: ${JSON.stringify(refused)}`,
-				);
-			}
-			assert.equal(refused.error?.code, "io", refused.message);
-			assert.match(refused.message, /couldn't tell what ".*" shows/u);
-			assert.match(refused.message, /nothing was undone/u);
-		}
-		assert.deepEqual(events, ["folder checked", "folder checked"], "no detach ran");
-		assert.ok(w.mounted.has(w.cwd), "the folder still shows its volume");
-		assert.deepEqual(readFileSync(w.imagePath), placed, "the placed image is untouched");
-		assert.equal(aside().length, 1, "and so is the previous one");
-		assert.ok(readdirSync(join(w.stateDir())).includes("restore.json"), "the restore record stays");
-
-		// Once the folder shows the placed image's volume, it detaches after that check, and a forced restore replaces the
-		// image the detach wrote to.
-		w.controller.verifyMountIdentity = async () => {
-			events.push("folder checked");
-		};
-		const shelf = join(w.root, "shelf");
-		mkdirSync(shelf);
-		for (const name of readdirSync(w.cwd)) renameSync(join(w.cwd, name), join(shelf, name));
-		const again = await w.restore(1, true);
-		assert.equal(again.status, "restored", JSON.stringify(again));
-		assert.deepEqual(events.slice(2, 4), ["folder checked", "detach"]);
-	});
+			const again = await w.restore(1, true);
+			assert.equal(again.status, "restored", JSON.stringify(again));
+			assert.deepEqual(events.slice(2, 4), ["folder checked", "detach"]);
+		},
+	);
 });
 
 // On a macOS host the worktrees here are the host's own images, not Windows ones: these run on Linux and Windows.

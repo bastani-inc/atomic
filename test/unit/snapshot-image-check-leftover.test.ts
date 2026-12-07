@@ -327,29 +327,32 @@ describe.skipIf(process.platform === "win32")("a read-only check of a detached i
 		assert.ok(existsSync(join(live, ".volume")), "a running process's check stays attached");
 	});
 
-	test("on Linux keeps the image from being mounted while a running check shows it, in either folder layout", async () => {
-		const image = await detachedImage("xfs-raw");
-		// A check attached at its private folder's `mnt` holds the image: the mount stops.
-		const current = await image.checkFolder(process.pid, "cur111");
-		mkdirSync(join(current, "mnt"));
-		writeFileSync(join(current, "mnt", ".volume"), "");
-		await assert.rejects(assertNoReadOnlyCheckMounted(image.imagePath), ReadOnlyCheckLeftAttached);
-		rmSync(current, { recursive: true });
+	test.runIf(process.platform === "linux")(
+		"on Linux keeps the image from being mounted while a running check shows it, in either folder layout",
+		async () => {
+			const image = await detachedImage("xfs-raw");
+			// A check attached at its private folder's `mnt` holds the image: the mount stops.
+			const current = await image.checkFolder(process.pid, "cur111");
+			mkdirSync(join(current, "mnt"));
+			writeFileSync(join(current, "mnt", ".volume"), "");
+			await assert.rejects(assertNoReadOnlyCheckMounted(image.imagePath), ReadOnlyCheckLeftAttached);
+			rmSync(current, { recursive: true });
 
-		// One an earlier version attached at the folder itself, whose volume has a top-level `mnt` of its own, holds it too.
-		const earlier = await image.checkFolder(process.pid, "old111");
-		writeFileSync(join(earlier, ".volume"), "");
-		mkdirSync(join(earlier, "mnt"));
-		await assert.rejects(assertNoReadOnlyCheckMounted(image.imagePath), (error: unknown) => {
-			assert.ok(error instanceof ReadOnlyCheckLeftAttached);
-			assert.match(error.message, new RegExp(`"${earlier.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&")}"`, "u"));
-			return true;
-		});
+			// One an earlier version attached at the folder itself, whose volume has a top-level `mnt` of its own, holds it too.
+			const earlier = await image.checkFolder(process.pid, "old111");
+			writeFileSync(join(earlier, ".volume"), "");
+			mkdirSync(join(earlier, "mnt"));
+			await assert.rejects(assertNoReadOnlyCheckMounted(image.imagePath), (error: unknown) => {
+				assert.ok(error instanceof ReadOnlyCheckLeftAttached);
+				assert.match(error.message, new RegExp(`"${earlier.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&")}"`, "u"));
+				return true;
+			});
 
-		// Once the volume is gone, a check folder with an empty `mnt` lets the mount go on.
-		rmSync(join(earlier, ".volume"));
-		await assertNoReadOnlyCheckMounted(image.imagePath);
-	});
+			// Once the volume is gone, a check folder with an empty `mnt` lets the mount go on.
+			rmSync(join(earlier, ".volume"));
+			await assertNoReadOnlyCheckMounted(image.imagePath);
+		},
+	);
 
 	test("reads a detached image's listing for a save only while it is the file the save diffed, unchanged", async () => {
 		const image = await detachedImage();
@@ -582,8 +585,10 @@ describe.skipIf(process.platform === "win32")("a read-only check of a detached i
 			}
 
 			assert.equal(exited, 0, "the process that ended its unused session exits without waiting for PowerShell");
+			// The note is the last line: macOS's /bin/sh (bash 3.2) keeps the ready line it couldn't write once Atomic was
+			// gone, and writes it into the next file the stand-in writes to.
 			assert.equal(
-				readFileSync(ended, "utf8").trim(),
+				readFileSync(ended, "utf8").trim().split("\n").at(-1),
 				"read the end of its input",
 				"and the session attached nothing",
 			);
