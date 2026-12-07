@@ -501,17 +501,21 @@ describe("the catch-up of older sessions", () => {
 		const released = deferred<void>();
 		fake.release = () => released.promise;
 		const running = start(fake, { backfill: true });
-		await advance(5_000);
-		for (let waited = 0; fake.releases.length === 0; waited += 100) {
-			assert.ok(waited < 60_000, "the first pass ended");
-			await advance(100);
+		try {
+			await advance(5_000);
+			for (let waited = 0; fake.releases.length === 0; waited += 100) {
+				assert.ok(waited < 60_000, "the first pass ended");
+				await advance(100);
+			}
+			assert.equal(fake.sessions.get("older")!.indexedSeq, 2);
+			// A session is asked for after the pass last looked for one, and before it gives up its lease.
+			fake.add("asked", 2);
+			assert.equal(running.prioritize("asked"), true);
+			await settle();
+		} finally {
+			// A failed check above still lets the pass give up its lease, so the indexing can stop.
+			released.resolve();
 		}
-		assert.equal(fake.sessions.get("older")!.indexedSeq, 2);
-		// A session is asked for after the pass last looked for one, and before it gives up its lease.
-		fake.add("asked", 2);
-		assert.equal(running.prioritize("asked"), true);
-		await settle();
-		released.resolve();
 		await advance(1_000);
 		assert.equal(fake.claims.length, 2, "a second pass started");
 		assert.ok(fake.claims[1]! < 60_000, `the second pass started at ${fake.claims[1]} ms`);
