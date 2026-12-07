@@ -3,6 +3,7 @@ import type { ChildProcess } from "node:child_process";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
+import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -16,6 +17,8 @@ brokerFixture.overrideAgentDir();
 const { getBrokerSocketPath } = await import("../../packages/intercom/broker/paths.js");
 const { getJitiCliPath } = await import("../../packages/intercom/broker/spawn.js");
 const { IntercomClient } = await import("../../packages/intercom/broker/client.js");
+const { createMessageReader } = await import("../../packages/intercom/broker/framing.js");
+const { RECIPIENT_RECEIPT_TIMEOUT_MS } = await import("../../packages/intercom/retry-policy.js");
 
 type Client = InstanceType<typeof IntercomClient>;
 type Message = import("../../packages/intercom/types.js").Message;
@@ -440,6 +443,64 @@ test(
 		assert.equal(await outcome(released.wait), "rejected:Cancelled");
 	},
 	STALLED_OWNER_TEST_TIMEOUT_MS,
+);
+
+test(
+	"a reply handed to a released subagent's owner tells its sender the broker answers within the owner's confirmation wait, so a late answer still settles the call (#4326)",
+	async () => {
+		let replierClient: Client | undefined;
+		const released = await releaseAsker(
+			"held-answer",
+			peerAsk("replier-held-answer"),
+			async () => {
+				const made = await peerReplier("replier-held-answer")();
+				replierClient = made.client;
+				return made;
+			},
+			"reserve-first",
+		);
+		assert.ok(replierClient);
+		// What the broker writes to the replier's connection, as its client reads it.
+		const frames: Array<Record<string, unknown>> = [];
+		(replierClient as unknown as { socket: net.Socket }).socket.on(
+			"data",
+			createMessageReader(
+				(message) => {
+					if (typeof message === "object" && message !== null && !Array.isArray(message))
+						frames.push(message as Record<string, unknown>);
+				},
+				() => undefined,
+			),
+		);
+		const handed: ReleasedChildReply[] = [];
+		released.owner.on("released_child_reply", (notice: ReleasedChildReply) => handed.push(notice));
+		const messageId = randomUUID();
+		const reply = replierClient.send(released.childSessionId, {
+			text: "held answer",
+			messageId,
+			replyTo: released.questionId,
+			requirePendingReply: true,
+			expectedRecipientId: released.childSessionId,
+		});
+		await vi.waitFor(() => assert.equal(handed.length, 1), WAIT);
+		// The owner has RECIPIENT_RECEIPT_TIMEOUT_MS to confirm, so the call waits that long, and more, for the broker's
+		// answer rather than its own shorter deadline: a broker slowed past that deadline still settles it.
+		await vi.waitFor(
+			() =>
+				assert.deepEqual(
+					frames
+						.filter((frame) => frame.type === "send_held" && frame.messageId === messageId)
+						.map((frame) => frame.timeoutMs),
+					[RECIPIENT_RECEIPT_TIMEOUT_MS],
+				),
+			WAIT,
+		);
+		assert.equal(released.owner.acknowledgeReleasedChildReply(handoffAt(handed, 0), true), true);
+		const settled = await reply;
+		assert.equal(settled.delivered, true, settled.reason);
+		released.call.abort();
+	},
+	REAL_BROKER_TEST_TIMEOUT_MS,
 );
 
 test(
