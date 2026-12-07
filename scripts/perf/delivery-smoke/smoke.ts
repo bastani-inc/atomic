@@ -200,7 +200,7 @@ log(
 	`delivery smoke: ${options.bin} (${version}), ${options.children} subagents, ${options.minutes} minutes, seed ${options.seed}`,
 );
 
-/** Imports the saved sessions the subagents search: the first alone, then 8 at a time. */
+/** Imports the saved sessions the subagents search, 8 at a time: the first 8 open the new session store at once. */
 async function importSessions(files: readonly string[]): Promise<{ imported: number; failed: number }> {
 	let next = 0;
 	let imported = 0;
@@ -220,13 +220,6 @@ async function importSessions(files: readonly string[]): Promise<{ imported: num
 				done(code);
 			});
 		});
-	// The first import creates the session store alone. Eight first opens of a new store at once have failed on macOS
-	// with a SQLite disk I/O error, a race in creating the store that this smoke doesn't measure.
-	const first = files[next++];
-	if (first !== undefined) {
-		if ((await one(first)) === 0) imported++;
-		else failed++;
-	}
 	await Promise.all(
 		Array.from({ length: 8 }, async () => {
 			while (next < files.length) {
