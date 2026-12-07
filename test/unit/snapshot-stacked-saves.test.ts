@@ -24,7 +24,7 @@ import {
 	saveSnapshot,
 	snapshotHead,
 } from "@bastani/atomic";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import {
 	collectSnapshotStoreGarbage,
 	dataObjectKey,
@@ -42,6 +42,18 @@ import {
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import { loadNativeBlockdiff } from "../../packages/coding-agent/src/core/snapshots/native-blockdiff.js";
 import { MAX_STACK_LAYERS_WRITTEN } from "../../packages/coding-agent/src/core/snapshots/types.js";
+
+/** What a save may write as one manifest, which a test lowers instead of writing 16 MiB of chunk records. */
+const manifestWriteLimit = vi.hoisted(() => ({ bytes: undefined as number | undefined }));
+vi.mock("../../packages/coding-agent/src/core/snapshots/types.js", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/types.js")>();
+	return {
+		...actual,
+		get MAX_MANIFEST_WRITE_BYTES() {
+			return manifestWriteLimit.bytes ?? actual.MAX_MANIFEST_WRITE_BYTES;
+		},
+	};
+});
 
 const xfsRoot = process.env.ATOMIC_BLOCKDIFF_XFS_DIR;
 const canMountXfs =
@@ -63,6 +75,7 @@ const mounts: string[] = [];
 const stores: SnapshotObjectStore[] = [];
 
 afterEach(async () => {
+	manifestWriteLimit.bytes = undefined;
 	while (stores.length > 0) await stores.pop()!.close();
 	while (mounts.length > 0) spawnSync("sudo", ["-n", "umount", mounts.pop()!], { stdio: "ignore" });
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
@@ -428,6 +441,51 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		await assertGenerationsRebuild(t.store, [saved.snapshotId], t.prepared.localBasePath, join(t.root, "rebuilt"));
 		const woke = await restoreSnapshot({ cwd: t.mount("wt-woken"), chain: "gc", ...t.a.common });
 		assert.equal(woke.status, "restored", JSON.stringify(woke));
+	}, 180_000);
+
+	test("a layer that would make the manifest bigger than a save writes is stored as one diff, which restores", async () => {
+		const t = await setUp("atomic-stack-manifest-limit-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "limit");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		await t.a.save(wt, "limit");
+		writeFileSync(join(wt, "b.txt"), "b\n");
+		const stacked = await t.a.save(wt, "limit");
+		const stackedBytes = statSync(join(t.storeDir, "manifests", `${stacked.snapshotId}.json`)).size;
+		assert.equal((await manifestOf(t.store, stacked.snapshotId)).version, 4);
+		// Room for the head's manifest, but not for what one more layer could add to it.
+		manifestWriteLimit.bytes = stackedBytes + 2048;
+		writeFileSync(join(wt, "c.txt"), "c\n");
+		const reset = await t.a.save(wt, "limit");
+		assert.equal((await manifestOf(t.store, reset.snapshotId)).version, 3, "one diff against the base");
+		assert.ok(statSync(join(t.storeDir, "manifests", `${reset.snapshotId}.json`)).size <= manifestWriteLimit.bytes);
+		await assertGenerationsRebuild(t.store, [reset.snapshotId], t.prepared.localBasePath, join(t.root, "rebuilt"));
+		const woken = t.mount("wt-woken");
+		const woke = await restoreSnapshot({ cwd: woken, chain: "limit", ...t.a.common });
+		assert.equal(woke.status, "restored", JSON.stringify(woke));
+		assert.equal(readFileSync(join(woken, "c.txt"), "utf8"), "c\n");
+	}, 180_000);
+
+	test("a save whose one diff would make a manifest bigger than a save writes is refused, and the head stays", async () => {
+		const t = await setUp("atomic-stack-manifest-refused-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "refused");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		const first = await t.a.save(wt, "refused");
+		const manifests = readdirSync(join(t.storeDir, "manifests")).sort();
+		manifestWriteLimit.bytes = 1024;
+		writeFileSync(join(wt, "b.txt"), "b\n");
+		const refused = await saveSnapshot({ cwd: wt, chain: "refused", reason: "turn-end", ...t.a.common });
+		assert.equal(refused.saved, false);
+		if (refused.saved) throw new Error("unreachable");
+		assert.equal(refused.error.code, "image-too-large");
+		assert.equal(refused.error.retryable, false);
+		assert.match(refused.error.message, /Nothing was saved, and the last saved generation is unchanged/u);
+		assert.equal((await t.store.getHead("refused"))?.head.snapshotId, first.snapshotId, "the head didn't move");
+		assert.deepEqual(readdirSync(join(t.storeDir, "manifests")).sort(), manifests, "no manifest was stored");
+		manifestWriteLimit.bytes = undefined;
+		const saved = await t.a.save(wt, "refused");
+		assert.equal(saved.generation, first.generation + 1);
 	}, 180_000);
 
 	test("a kept copy bound to another snapshot of the head's generation is never stacked on", async () => {

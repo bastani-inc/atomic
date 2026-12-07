@@ -151,6 +151,8 @@ import {
 	type InitSnapshotWorktreeOptions,
 	isSnapshotError,
 	type ListSnapshotsOptions,
+	MAX_MANIFEST_JSON_BYTES,
+	MAX_MANIFEST_WRITE_BYTES,
 	MAX_STACK_BYTES_PER_FULL_DIFF,
 	MAX_STACK_LAYERS,
 	MAX_STACK_LAYERS_WRITTEN,
@@ -185,7 +187,6 @@ import {
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/u;
 const SAFE_SNAPSHOT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 const MAX_MANIFEST_IMAGE_BYTES = 1024 * 1024 * 1024 * 1024; // 1 TiB upper bound against hostile manifests
-const MAX_MANIFEST_JSON_BYTES = 16 * 1024 * 1024; // 16 MiB upper bound before buffering a manifest into memory
 const ALLOWED_MANIFEST_V3_KEYS = new Set<string>([
 	"version",
 	"chain",
@@ -1349,6 +1350,21 @@ function sameChunks(a: readonly BlockdiffManifestChunk[], b: readonly BlockdiffM
 			);
 		})
 	);
+}
+
+/**
+ * At most how many bytes a stacked manifest grows by when a layer of `rangeCount` ranges holding `dataBytes` is added:
+ * every range entry and chunk record twice (in the layer and in the manifest's own `diff`), every chunk's key in
+ * `blobs`, and the generation's history record. A range splits once per bucket it crosses, and a layer has at most
+ * one chunk per bucket it touches.
+ */
+function stackedManifestGrowthBound(rangeCount: number, dataBytes: number, chunkSizeBytes: number): number {
+	const chunks = 2 * rangeCount + Math.ceil(dataBytes / chunkSizeBytes);
+	const rangeEntries = rangeCount + chunks;
+	const rangeEntryBytes = 64; // {"offset":1099511627776,"length":8388608}, at most 42
+	const chunkRecordBytes = 512; // a chunk's keys, two SHA-256s, its object key and sizes, at most about 340
+	const blobKeyBytes = 128; // "data/sha256/xx/<64 hex>", 81 quoted
+	return 2 * (rangeEntries * rangeEntryBytes + chunks * chunkRecordBytes + 1024) + chunks * blobKeyBytes + 4096;
 }
 
 /**
@@ -3128,12 +3144,21 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					headLayers.reduce((sum, layer) => sum + layer.diffDataBytes, 0) + (delta?.diffDataBytes ?? 0);
 				const stackStoredBytes =
 					headLayers.reduce((sum, layer) => sum + layer.storedBytes, 0) + (delta?.diffDataBytes ?? 0);
+				// A reader refuses a manifest over MAX_MANIFEST_JSON_BYTES, and a stacked manifest holds every layer's chunk
+				// records: the save stacks only while the head's manifest, grown by at most what the new layer can add,
+				// stays within what a save writes.
+				const stackManifestFits =
+					delta !== undefined &&
+					Buffer.byteLength(JSON.stringify(headManifest)) +
+						stackedManifestGrowthBound(delta.rangeCount, delta.diffDataBytes, config.chunkSizeBytes) <=
+						MAX_MANIFEST_WRITE_BYTES;
 				if (
 					delta !== undefined &&
 					full?.sharedExtentsFound === true &&
 					stackBytes <= MAX_STACK_BYTES_PER_FULL_DIFF * full.diffDataBytes &&
 					stackBytes <= config.maxDiffBytes &&
-					stackStoredBytes <= config.maxDiffBytes
+					stackStoredBytes <= config.maxDiffBytes &&
+					stackManifestFits
 				) {
 					const created = await native
 						.blockdiffCreate({
@@ -3680,6 +3705,32 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				: manifestV3;
 		if (manifest.version === 4) validateImageManifestV4(manifest, snapshotId);
 		else validateImageManifestV3(manifest, snapshotId);
+		const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
+		// A head whose manifest a reader refuses would stop every later save and wake of the chain: nothing is published
+		// with one. A stacked save plans its layer to fit (see stackedManifestGrowthBound), so a stack over it is a
+		// misestimate: the next save stores one diff against the base.
+		if (manifestBytes.byteLength > MAX_MANIFEST_WRITE_BYTES) {
+			if (manifest.version === 4) {
+				await forgetCheckpointClones(stateDir);
+				throw new SnapshotError({
+					code: "image-too-large",
+					message:
+						`Generation ${nextGenNumber}'s record of its layers would be ${formatBytesHuman(manifestBytes.byteLength)}, ` +
+						`over the ${formatBytesHuman(MAX_MANIFEST_WRITE_BYTES)} a save writes, so it can't be stored as one more layer. ` +
+						"Nothing was saved. Save again to store the worktree as one diff against its base.",
+					retryable: true,
+				});
+			}
+			throw new SnapshotError({
+				code: "image-too-large",
+				message:
+					`This save changed the worktree in ${ownDiff.rangeCount} separate places, so its record would be ` +
+					`${formatBytesHuman(manifestBytes.byteLength)}, over the ${formatBytesHuman(MAX_MANIFEST_WRITE_BYTES)} a save writes. ` +
+					"Nothing was saved, and the last saved generation is unchanged. Files rewritten in many small places at once " +
+					"(large databases, caches, disk images) cause this: delete them, or move them out of the worktree, then save again.",
+				retryable: false,
+			});
+		}
 		// The memory image goes up before any disk object of this save, and is complete before the head can move.
 		if (memoryToSave !== undefined && memoryFiles === undefined) {
 			throw new SnapshotError({
@@ -3701,7 +3752,6 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						tempDir,
 						...(options.signal ? { signal: options.signal } : {}),
 					});
-		const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
 		const expectedManifestSha256 = sha256Bytes(manifestBytes);
 		// Record pending save intent BEFORE head CAS so a crash or lost reply after CAS succeeds
 		// is recognized as this worktree's own write and repairs chain.json idempotently on restart.

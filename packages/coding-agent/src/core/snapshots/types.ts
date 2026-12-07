@@ -664,10 +664,19 @@ export interface BlockdiffImageManifestV4 extends Omit<BlockdiffImageManifestV3,
 /** Most layers one generation's image may stack on its base; a save past it writes one diff against the base instead. */
 export const MAX_STACK_LAYERS = 16;
 
+/** Most bytes of a stored manifest a reader accepts, a bound on what it buffers into memory. */
+export const MAX_MANIFEST_JSON_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Most bytes of JSON a save writes as one manifest: what every reader accepts, less room for what storing it adds (the
+ * framing of client-side encryption), so no reader ever refuses a head a save published.
+ */
+export const MAX_MANIFEST_WRITE_BYTES = MAX_MANIFEST_JSON_BYTES - 64 * 1024;
+
 /**
  * Most layers a save stacks before it writes one diff against the base again; builds read up to MAX_STACK_LAYERS, so
  * this can rise to it without breaking older readers. 4 while a wake applies each layer after the first through a copy
- * of the whole image it rebuilt so far, which makes a wake's apply grow with the square of the depth on XFS (P5: 1.0,
+ * of the whole image it rebuilt so far, which makes a wake's apply grow with the square of the depth on XFS (1.0,
  * 3.9, 13.6 and 36 s at depths 1, 2, 4 and 8).
  */
 export const MAX_STACK_LAYERS_WRITTEN = 4;
