@@ -299,8 +299,10 @@ export function createLocalBashOperations(options?: {
 				throw error;
 			});
 			const { child } = shellProcess;
-			// Cancelled while the shell started: it never gets the command.
+			// Cancelled while the shell started: it never gets the command. A start that failed reports it later as `error`,
+			// which the cancel answers.
 			if (signal?.aborted) {
+				child.on("error", () => {});
 				shellProcess.stop();
 				shellProcess.finish();
 				throw new Error("aborted");

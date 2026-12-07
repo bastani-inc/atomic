@@ -231,6 +231,7 @@ export async function spawnContainedProcess(
 	}
 	const start = loadNativeStart();
 	if (start === null) return undefined;
+	options.signal?.throwIfAborted();
 	const startAsync = loadNativeStartAsync();
 	if (startAsync !== null) {
 		const child = await startContainedOnce(file, args, options, (startOptions, onEvent) =>
