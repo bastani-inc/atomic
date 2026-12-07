@@ -103,8 +103,14 @@ function mountAt(pid: number | "self", mountPoint: string): { readonly mount: Mo
 function loopBackingFile(device: string): string | undefined {
 	const backing = `/sys/dev/block/${device}/loop/backing_file`;
 	if (!existsSync(backing)) return undefined;
-	const size = readFileSync(`/sys/dev/block/${device}/size`, "utf8").trim();
-	return size === "0" ? undefined : readFileSync(backing, "utf8").trim();
+	try {
+		const size = readFileSync(`/sys/dev/block/${device}/size`, "utf8").trim();
+		return size === "0" ? undefined : readFileSync(backing, "utf8").trim();
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENODEV" || code === "ENXIO") return undefined;
+		throw error;
+	}
 }
 
 /**

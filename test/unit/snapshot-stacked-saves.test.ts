@@ -7,6 +7,7 @@ import {
 	copyFileSync,
 	existsSync,
 	constants as fsConstants,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	openSync,
@@ -45,6 +46,7 @@ import {
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import { reassembleBdiffFromChunks } from "../../packages/coding-agent/src/core/snapshots/bdiff-chunks.js";
 import { loadImageManifest, manifestLayers } from "../../packages/coding-agent/src/core/snapshots/capture.js";
+import { linuxLoopDeviceLetGo } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	CHECKPOINT_BINDING_FILENAME,
 	readChainMarker,
@@ -505,6 +507,128 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 			256 * 1024,
 			"the write made before the release is saved",
 		);
+	}, 180_000);
+
+	test("linuxLoopDeviceLetGo confirms a reused real loop device immediately and still refuses a path-swapped held image", async () => {
+		const t = await setUp("atomic-stack-loop-let-go-real-");
+		const imgA = join(t.root, "image-a.img");
+		const imgB = join(t.root, "image-b.img");
+		writeFileSync(imgA, Buffer.alloc(1024 * 1024));
+		writeFileSync(imgB, Buffer.alloc(1024 * 1024));
+		const imgAStat = statSync(imgA, { bigint: true });
+		const sudoRun = (...args: string[]) =>
+			spawnSync(systemProgram("sudo"), ["-n", ...args], { stdio: ["ignore", "pipe", "pipe"] });
+		const sudo = (...args: string[]) => {
+			const ran = sudoRun(...args);
+			assert.equal(ran.status, 0, `${args.join(" ")}: ${ran.stderr?.toString()}`);
+			return ran.stdout.toString().trim();
+		};
+		let loopDev = "";
+		let boundByUs = false;
+		const detachOwned = () => {
+			if (boundByUs && loopDev !== "") {
+				sudoRun(systemProgram("losetup"), "--detach", loopDev);
+				boundByUs = false;
+			}
+		};
+		try {
+			// 1. Bind imgA, detach it, and rebind the exact same loop device to imgB (retrying if a parallel test grabs
+			//    the freed slot in between): linuxLoopDeviceLetGo must confirm let-go immediately without waiting 10 s.
+			for (let attempt = 0; attempt < 5; attempt += 1) {
+				loopDev = sudo(systemProgram("losetup"), "--find", "--show", imgA);
+				boundByUs = true;
+				detachOwned();
+				if (sudoRun(systemProgram("losetup"), loopDev, imgB).status === 0) {
+					boundByUs = true;
+					break;
+				}
+				loopDev = "";
+			}
+			assert.ok(boundByUs && loopDev !== "", "rebound the freed loop device to image-b");
+			const rdev = lstatSync(loopDev, { bigint: true }).rdev;
+			const reuseStart = performance.now();
+			const reusedResult = await linuxLoopDeviceLetGo(rdev, {
+				dev: imgAStat.dev,
+				ino: imgAStat.ino,
+				offset: 0n,
+			});
+			assert.equal(reusedResult, true, "reused loop device is confirmed detached");
+			assert.ok(
+				performance.now() - reuseStart < 5_000,
+				`confirmed loop reuse without 10 s stall (took ${Math.round(performance.now() - reuseStart)} ms)`,
+			);
+			detachOwned();
+
+			// 2. Bind imgA on a loop device, then replace imgA's path on disk with another inode while the loop device
+			//    still holds imgA: must never confirm detached, and must classify as held (false).
+			loopDev = sudo(systemProgram("losetup"), "--find", "--show", imgA);
+			boundByUs = true;
+			const heldRdev = lstatSync(loopDev, { bigint: true }).rdev;
+			unlinkSync(imgA);
+			writeFileSync(imgA, Buffer.alloc(1024 * 1024));
+			const swappedResult = await linuxLoopDeviceLetGo(heldRdev, {
+				dev: imgAStat.dev,
+				ino: imgAStat.ino,
+				offset: 0n,
+			});
+			assert.equal(swappedResult, false, "still-held unlinked/replaced image is classified as held, never detached");
+		} finally {
+			detachOwned();
+		}
+	}, 180_000);
+
+	test("a release save succeeds without stalling when another process reuses the freed loop device", async () => {
+		const t = await setUp("atomic-stack-release-reused-loop-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "release-reused");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		await t.a.save(wt, "release-reused");
+		const dev = statSync(wt, { bigint: true }).dev;
+		const minor = (dev & 0xffn) | ((dev >> 12n) & 0xfff00n);
+		const loopDev = `/dev/loop${minor}`;
+		const otherImage = join(t.root, "other.img");
+		const stopFile = join(t.root, "stop-reuser");
+		writeFileSync(otherImage, Buffer.alloc(1024 * 1024));
+		const data = randomBytes(256 * 1024);
+		writeFileSync(join(wt, "late.bin"), data);
+		const reuser = spawn(
+			systemProgram("sudo"),
+			[
+				"-n",
+				systemProgram("sh"),
+				"-c",
+				[
+					'while [ ! -f "$3" ]; do',
+					'  if "$0" "$1" "$2" 2>/dev/null; then',
+					"    echo rebound",
+					"    read line",
+					'    "$0" --detach "$1" 2>/dev/null || true',
+					"    exit 0",
+					"  fi",
+					"done",
+				].join("\n"),
+				systemProgram("losetup"),
+				loopDev,
+				otherImage,
+				stopFile,
+			],
+			{ stdio: ["pipe", "pipe", "pipe"] },
+		);
+		const startedAt = performance.now();
+		try {
+			const released = await saveSnapshot({ cwd: wt, chain: "release-reused", reason: "release", ...t.a.common });
+			const elapsedMs = performance.now() - startedAt;
+			assert.equal(released.saved, true, released.saved ? "" : released.error.message);
+			assert.ok(elapsedMs < 8_000, `release save did not stall for 10 s (took ${Math.round(elapsedMs)} ms)`);
+		} finally {
+			writeFileSync(stopFile, "stop\n");
+			reuser.stdin.end();
+			await new Promise<void>((resolve) => reuser.once("close", () => resolve()));
+		}
+		const woken = t.mount("wt-woken");
+		const woke = await restoreSnapshot({ cwd: woken, chain: "release-reused", ...t.a.common });
+		assert.equal(woke.status, "restored", JSON.stringify(woke));
+		assert.ok(readFileSync(join(woken, "late.bin")).equals(data), "the write made before the release is saved");
 	}, 180_000);
 
 	test("a release of a worktree unmounted here refuses, changing nothing, while another mount namespace still holds its file system", async () => {

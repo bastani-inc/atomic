@@ -3051,10 +3051,10 @@ async function linuxWorktreeMountedForDetach(mountPoint: string): Promise<boolea
 	return mountInfo.split("\n").some((line) => mountInfoPath(line.split(" ")[4] ?? "") === target);
 }
 
-/** The worktree file system a release flushed: its device and the image file that device was backed by. */
+/** The worktree file system a release flushed: its device and the image file (and loop offset) that device was backed by. */
 interface FlushedLinuxWorktree {
 	readonly device: bigint;
-	readonly image: { readonly dev: bigint; readonly ino: bigint };
+	readonly image: { readonly dev: bigint; readonly ino: bigint; readonly offset?: bigint };
 }
 
 /**
@@ -3086,7 +3086,14 @@ async function flushLinuxWorktreeBeforeDetach(
 		});
 	}
 	const [shown, image] = identity;
-	const flushed: FlushedLinuxWorktree = { device: shown.dev, image: { dev: image.dev, ino: image.ino } };
+	const { major, minor } = deviceNumbers(shown.dev);
+	const rawOffset = await readFile(`/sys/dev/block/${major}:${minor}/loop/offset`, "utf8").catch(() => undefined);
+	const offsetText = rawOffset?.trim();
+	const offset = offsetText !== undefined && /^\d+$/u.test(offsetText) ? BigInt(offsetText) : undefined;
+	const flushed: FlushedLinuxWorktree = {
+		device: shown.dev,
+		image: { dev: image.dev, ino: image.ino, ...(offset !== undefined ? { offset } : {}) },
+	};
 	// Only advice, so a scan that fails finds nothing: the check after the unmount still decides.
 	const holders = await linuxNamespacesHoldingDevice(shown.dev).catch(() => []);
 	if (holders.length > 0) {
@@ -3131,36 +3138,125 @@ const LINUX_LOOP_LET_GO_WAIT_MS = 10_000;
 /** The pause between two looks at whether the worktree's loop device let go of the image. */
 const LINUX_LOOP_LET_GO_PAUSE_MS = 50;
 
+/** Minimum pause between privileged `losetup` queries while waiting on a loop device whose sysfs path disagrees. */
+const LINUX_LOOP_LET_GO_LOSETUP_INTERVAL_MS = 500;
+
+type SysfsRecordRead =
+	| { readonly kind: "value"; readonly text: string }
+	| { readonly kind: "missing" }
+	| { readonly kind: "transient" }
+	| { readonly kind: "error" };
+
+async function readLinuxLoopSysfsRecord(record: string, name: string): Promise<SysfsRecordRead> {
+	try {
+		return { kind: "value", text: await readFile(`${record}/${name}`, "utf8") };
+	} catch (error: unknown) {
+		const code = errorCodeOf(error);
+		if (code === "ENOENT") return { kind: "missing" };
+		// Kernel kernfs/loop teardown and concurrent attach transiently fail reads with ENODEV or ENXIO.
+		if (code === "ENODEV" || code === "ENXIO") return { kind: "transient" };
+		return { kind: "error" };
+	}
+}
+
 /**
- * Whether the loop device `device` let go of the worktree image `image` after the unmount, from the kernel's record in
- * sysfs. `true` only when the device holds no file any more: it has no `loop` record and no size, or it is gone. Linux
- * frees it only once nothing has it open, so the file system on it ended, and ending it wrote all of it to the image.
- * While the device still holds a file it is looked at again, for up to `LINUX_LOOP_LET_GO_WAIT_MS`. Then `false` when
- * the file it names is the image (same device and inode), and `undefined` when that can't be told: a record that can't
- * be read, or a device that holds another file now. The name sysfs gives counts only as a sign that the device still
- * holds the image, never as proof that it let go.
+ * Asks the kernel (via system `losetup` after checking that `/dev/loopN` is a non-symlink block device whose `rdev`
+ * matches `device`) whether `device` still backs `image` (`(dev, ino)` and, when recorded, `offset`). Returns `"same"`
+ * when it still backs `image`, `"other"` when it holds a valid non-zero backing identity distinct from `image`
+ * (proving `device` already cleared `image`), and `undefined` when the device cannot be verified or `losetup` returns
+ * blank, zeroed, malformed, or failed output.
  */
-async function linuxLoopDeviceLetGo(
+async function linuxLoopDeviceBinding(
 	device: bigint,
-	image: { readonly dev: bigint; readonly ino: bigint },
+	image: { readonly dev: bigint; readonly ino: bigint; readonly offset?: bigint },
+): Promise<"same" | "other" | undefined> {
+	const { major, minor } = deviceNumbers(device);
+	if (String(major) !== LOOP_MAJOR) return undefined;
+	const sysBlock = await realpath(`/sys/dev/block/${major}:${minor}`).catch(() => undefined);
+	if (sysBlock === undefined) return undefined;
+	const loopName = basename(sysBlock);
+	if (!/^loop\d+$/u.test(loopName)) return undefined;
+	const devPath = `/dev/${loopName}`;
+	const devStat = await lstat(devPath, { bigint: true }).catch(() => undefined);
+	if (devStat === undefined || !devStat.isBlockDevice()) return undefined;
+	const devNums = deviceNumbers(devStat.rdev);
+	if (devNums.major !== major || devNums.minor !== minor) return undefined;
+	const listed = await runLinuxSystemTool(
+		"losetup",
+		["--list", "--noheadings", "--raw", "--output", "BACK-MAJ:MIN,BACK-INO,OFFSET", devPath],
+		`read backing identity of "${devPath}"`,
+	).catch(() => undefined);
+	if (listed === undefined) return undefined;
+	const match = /^(\d+:\d+)\s+(\d+)\s+(\d+)$/u.exec(listed.stdout.trim());
+	if (match === null) return undefined;
+	const [, backMajMin, backIno, backOffset] = match;
+	if (backMajMin === "0:0" || backIno === "0") return undefined;
+	const imageNums = deviceNumbers(image.dev);
+	const expectedMajMin = `${imageNums.major}:${imageNums.minor}`;
+	const expectedIno = image.ino.toString();
+	if (
+		backMajMin === expectedMajMin &&
+		backIno === expectedIno &&
+		(image.offset === undefined || BigInt(backOffset!) === image.offset)
+	) {
+		return "same";
+	}
+	return "other";
+}
+
+/**
+ * Whether the loop device `device` let go of the worktree image `image` after the unmount.
+ *
+ * Fast path (no subprocess): sysfs shows `loop/backing_file` missing and `size` missing or `"0"`, which means Linux
+ * freed the device after its last opener closed (ending the file system and flushing its writes to the image).
+ *
+ * Concurrent teardown/reattach races (`ENODEV`/`ENXIO` while kernfs removes or populates `loop/`, or `backing_file`
+ * missing while `size` is transiently non-zero) are retried within `LINUX_LOOP_LET_GO_WAIT_MS`. When another process
+ * reuses the freed loop device for a different image before sysfs is observed unbound, `stat(backing_file)` serves
+ * only as a hint that the device may have changed; kernel-verified `losetup` (`BACK-MAJ:MIN`, `BACK-INO`, `OFFSET`)
+ * on the verified block device `/dev/loopN` is required to confirm that `device` now holds a different backing file
+ * (returning `true`) or still holds `image` despite a rename, unlink, or path swap (returning `false` at deadline).
+ * Blank, zeroed, malformed, or inaccessible records fail closed as `undefined`.
+ */
+export async function linuxLoopDeviceLetGo(
+	device: bigint,
+	image: { readonly dev: bigint; readonly ino: bigint; readonly offset?: bigint },
 ): Promise<boolean | undefined> {
 	const { major, minor } = deviceNumbers(device);
 	const record = `/sys/dev/block/${major}:${minor}`;
 	const deadline = performance.now() + LINUX_LOOP_LET_GO_WAIT_MS;
-	const readRecord = (name: string) =>
-		readFile(`${record}/${name}`, "utf8").catch((error: unknown) =>
-			errorCodeOf(error) === "ENOENT" ? null : undefined,
-		);
+	let nextLosetupAt = 0;
+	let lastCheckedPath: string | undefined;
 	for (;;) {
-		const backing = await readRecord("loop/backing_file");
-		if (backing === undefined) return undefined;
-		if (backing === null) {
-			const size = await readRecord("size");
-			return size === null || size?.trim() === "0" ? true : undefined;
+		const backing = await readLinuxLoopSysfsRecord(record, "loop/backing_file");
+		if (backing.kind === "error") return undefined;
+		if (backing.kind === "missing") {
+			const size = await readLinuxLoopSysfsRecord(record, "size");
+			if (size.kind === "missing" || (size.kind === "value" && size.text.trim() === "0")) return true;
+			if (size.kind === "error") return undefined;
+			// Transient ENODEV/ENXIO or non-zero size (concurrent reattach / loop_configure): retry until deadline.
+		} else if (backing.kind === "value") {
+			const backingPath = backing.text.trim();
+			const named =
+				backingPath === "" ? undefined : await stat(backingPath, { bigint: true }).catch(() => undefined);
+			const sameByPath = named !== undefined && named.dev === image.dev && named.ino === image.ino;
+			if (sameByPath) {
+				if (performance.now() >= deadline) return false;
+			} else {
+				const now = performance.now();
+				if (now >= deadline || now >= nextLosetupAt || backingPath !== lastCheckedPath) {
+					const binding = await linuxLoopDeviceBinding(device, image);
+					lastCheckedPath = backingPath;
+					nextLosetupAt = performance.now() + LINUX_LOOP_LET_GO_LOSETUP_INTERVAL_MS;
+					if (binding === "other") return true;
+					if (now >= deadline) return binding === "same" ? false : undefined;
+				}
+			}
 		}
 		if (performance.now() >= deadline) {
-			const named = await stat(backing.trim(), { bigint: true }).catch(() => undefined);
-			return named !== undefined && named.dev === image.dev && named.ino === image.ino ? false : undefined;
+			const binding = await linuxLoopDeviceBinding(device, image);
+			if (binding === "other") return true;
+			return binding === "same" ? false : undefined;
 		}
 		await sleepFor(LINUX_LOOP_LET_GO_PAUSE_MS);
 	}
@@ -3594,14 +3690,25 @@ async function linuxLoopDevicesOf(imagePath: string): Promise<readonly string[]>
 	const devices: string[] = [];
 	for (const name of await readdir("/sys/block")) {
 		if (!/^loop\d+$/u.test(name)) continue;
-		const backing = (
-			await readFile(`/sys/block/${name}/loop/backing_file`, "utf8").catch((error: NodeJS.ErrnoException) => {
-				if (error.code === "ENOENT") return "";
+		let rawBacking = "";
+		for (let attempt = 0; attempt < 5; attempt += 1) {
+			try {
+				rawBacking = await readFile(`/sys/block/${name}/loop/backing_file`, "utf8");
+				break;
+			} catch (error: unknown) {
+				const code = errorCodeOf(error);
+				if (code === "ENOENT") {
+					rawBacking = "";
+					break;
+				}
+				if ((code === "ENODEV" || code === "ENXIO") && attempt + 1 < 5) {
+					await sleepFor(LINUX_LOOP_LET_GO_PAUSE_MS);
+					continue;
+				}
 				throw error;
-			})
-		)
-			.trim()
-			.replace(/ \(deleted\)$/u, "");
+			}
+		}
+		const backing = rawBacking.trim().replace(/ \(deleted\)$/u, "");
 		if (backing === target || backing === resolve(imagePath)) devices.push(`/dev/${name}`);
 	}
 	return devices;
@@ -5014,40 +5121,47 @@ export async function imageMayBeAttached(imagePath: string): Promise<boolean> {
 	// and only a reading that leaves no device in use undescribed says the image isn't attached.
 	for (let reading = 0; reading < 5; reading += 1) {
 		const found = await loopDevicesNotDescribed(identity);
-		if (found === true) return true;
-		if (found.size === 0) return false;
+		if (found === "attached") return true;
+		if (found !== "retry" && found.size === 0) return false;
+		if (reading + 1 < 5) await sleepFor(LINUX_LOOP_LET_GO_PAUSE_MS);
 	}
 	return true;
 }
 
 /**
- * One reading of the loop devices: `true` when losetup lists one whose backing file has `identity` (its device and
- * inode, as losetup writes them) or the devices can't be read; otherwise the loop devices sysfs shows in use that
- * losetup didn't describe.
+ * One reading of the loop devices: `"attached"` when losetup lists one whose backing file has `identity` (its device
+ * and inode, as losetup writes them) or sysfs fails permanently; `"retry"` when `losetup --list` transiently failed as
+ * a device disappeared; otherwise the loop devices sysfs shows in use (or transiently tearing down with `ENODEV`/
+ * `ENXIO`) that losetup didn't describe.
  */
-async function loopDevicesNotDescribed(identity: string): Promise<true | Set<string>> {
+async function loopDevicesNotDescribed(identity: string): Promise<"attached" | "retry" | Set<string>> {
 	const listed = await runLinuxSystemTool(
 		"losetup",
 		["--list", "--noheadings", "--raw", "--output", "NAME,BACK-MAJ:MIN,BACK-INO"],
 		"list the loop devices",
 	).catch(() => undefined);
-	if (listed === undefined) return true;
+	if (listed === undefined) return "retry";
 	const described = new Set<string>();
 	for (const line of listed.stdout.split("\n")) {
 		const [name = "", ...backing] = line.trim().split(/\s+/u);
 		if (name === "") continue;
-		if (backing.join(" ") === identity) return true;
+		if (backing.join(" ") === identity) return "attached";
 		if (backing.length === 2) described.add(basename(name));
 	}
 	const devices = await readdir("/sys/block").catch(() => undefined);
-	if (devices === undefined) return true;
+	if (devices === undefined) return "attached";
 	const undescribed = new Set<string>();
 	for (const device of devices) {
 		if (!/^loop\d+$/u.test(device) || described.has(device)) continue;
 		const backing = await readFile(`/sys/block/${device}/loop/backing_file`, "utf8").catch(
-			(error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? "" : undefined),
+			(error: NodeJS.ErrnoException) =>
+				error.code === "ENOENT" ? "" : error.code === "ENODEV" || error.code === "ENXIO" ? null : undefined,
 		);
-		if (backing === undefined) return true;
+		if (backing === undefined) return "attached";
+		if (backing === null) {
+			undescribed.add(device);
+			continue;
+		}
 		// A device not in use has no backing file.
 		if (backing.trim() !== "") undescribed.add(device);
 	}
