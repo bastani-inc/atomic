@@ -5,11 +5,12 @@ export type ChildOwnerAPI = Pick<
 	ExtensionAPI,
 	"appendEntry" | "events" | "getSessionName" | "getResourceLoaderInheritanceSnapshot"
 > &
-	Partial<Pick<ExtensionAPI, "getSettings">>;
+	Partial<Pick<ExtensionAPI, "getSettings" | "appendEntries">>;
 
 type Manager = ExtensionContext["sessionManager"];
 const ownerSealed = Symbol.for("@bastani/subagents/child-record-owner-sealed@1");
-type Writer = Pick<ExtensionAPI, "appendEntry"> & { readonly [ownerSealed]?: () => boolean };
+type Writer = Pick<ExtensionAPI, "appendEntry"> &
+	Partial<Pick<ExtensionAPI, "appendEntries">> & { readonly [ownerSealed]?: () => boolean };
 interface HostWriter {
 	readonly scope: object;
 	writable(): boolean;
@@ -47,7 +48,23 @@ function createOwnerBinding(sessionId: string): OwnerBinding {
 	};
 	const binding: OwnerBinding = {
 		sessionId,
-		writer: { appendEntry: append, [ownerSealed]: () => binding.sealed?.() === true },
+		writer: {
+			appendEntry: append,
+			/**
+			 * Several entries in one write of the session's, while the owner's live API can write them so: read when a write
+			 * starts, and absent otherwise, as on the sealed fallback, where a caller writes each with `appendEntry` and keeps
+			 * each one's outcome.
+			 */
+			get appendEntries() {
+				const active = binding.current;
+				const appendEntries = active?.pi.appendEntries;
+				if (active === undefined || active.hostWriter?.writable() === false || appendEntries === undefined)
+					return undefined;
+				return (entries: ReadonlyArray<{ readonly customType: string; readonly data?: unknown }>) =>
+					appendEntries.call(active.pi, entries);
+			},
+			[ownerSealed]: () => binding.sealed?.() === true,
+		},
 	};
 	return binding;
 }
@@ -117,6 +134,10 @@ export function subagentChildOwnerOperations(
 		ctx: new Proxy({} as ExtensionContext, { get: (_, key) => Reflect.get(live().ctx, key) }),
 		pi: {
 			...binding.writer,
+			// Read when a write starts, from the owner's live generation, never kept from when these operations were made.
+			get appendEntries() {
+				return binding.writer.appendEntries;
+			},
 			events,
 			getSessionName: () => live().pi.getSessionName(),
 			get getResourceLoaderInheritanceSnapshot() {

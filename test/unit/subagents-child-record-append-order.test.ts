@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, test } from "vitest";
+import type { ExtensionContext } from "../../packages/coding-agent/src/core/extensions/index.js";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
+import {
+	bindSubagentChildOwner,
+	type ChildOwnerAPI,
+} from "../../packages/subagents/src/runs/foreground/subagent-child-owner.js";
 import {
 	createSubagentChildRecordSink,
 	subagentChildRecordFailures,
@@ -80,6 +85,113 @@ describe("appending child records of one owner", () => {
 		gates[0]?.resolve();
 		await settle();
 		assert.equal(appended, true);
+	});
+});
+
+describe("records observed while their owner writes", () => {
+	function batchingOwner() {
+		const sessionManager = SessionManager.inMemory("/repo");
+		const writes: string[][] = [];
+		const first = Promise.withResolvers<void>();
+		let failing = false;
+		const sink = createSubagentChildRecordSink(
+			{
+				appendEntry: async (_type, data) => {
+					writes.push([(data as { childId: string }).childId]);
+					if (writes.length === 1) await first.promise;
+					if (failing) throw new Error("disk full");
+				},
+				appendEntries: async (entries) => {
+					writes.push(entries.map((entry) => (entry.data as { childId: string }).childId));
+					if (failing) throw new Error("disk full");
+				},
+			},
+			{ sessionManager },
+		);
+		return {
+			sink,
+			writes,
+			first,
+			fail: () => {
+				failing = true;
+			},
+			ownerSessionId: sessionManager.getSessionId(),
+		};
+	}
+
+	test("are written together in the next write, in the order observed, not one write each", async () => {
+		const { sink, writes, first, ownerSessionId } = batchingOwner();
+
+		sink.record(input("busy-a", { state: "running" }));
+		await settle();
+		for (const runId of ["busy-b", "busy-c", "busy-d"]) sink.record(input(runId, { state: "running" }));
+		await settle();
+		assert.deepEqual(writes, [["busy-a:0"]], "the later records wait for the write under way");
+		first.resolve();
+		await subagentChildRecordsAppended(ownerSessionId);
+
+		assert.deepEqual(writes, [["busy-a:0"], ["busy-b:0", "busy-c:0", "busy-d:0"]]);
+		assert.equal(await sink.saved?.(), true);
+	});
+
+	test("whose write fails are each reported as their own child's failure", async () => {
+		const { sink, first, fail, ownerSessionId } = batchingOwner();
+		const before = subagentChildRecordFailures.count;
+
+		sink.record(input("lost-a", { state: "running" }));
+		await settle();
+		sink.record(input("lost-b", { state: "running" }));
+		sink.record(input("lost-c", { state: "running" }));
+		fail();
+		first.resolve();
+		await subagentChildRecordsAppended(ownerSessionId);
+		await settle();
+
+		assert.equal(subagentChildRecordFailures.count, before + 3);
+		assert.equal(subagentChildRecordFailures.last?.fields.childId, "lost-c:0");
+		assert.equal(await sink.saved?.(), false);
+	});
+
+	test("written through their owner's binding, which can't write them together, are each tried and keep their own outcome", async () => {
+		const sessionManager = SessionManager.inMemory("/repo");
+		const ctx = { sessionManager } as unknown as ExtensionContext;
+		const tried: string[] = [];
+		const first = Promise.withResolvers<void>();
+		// An owner API with no batch write, as an earlier Atomic's, behind the binding a session's records go through.
+		const pi = {
+			appendEntry: async (_type: string, data: unknown) => {
+				const childId = (data as { childId: string }).childId;
+				tried.push(childId);
+				if (tried.length === 1) await first.promise;
+				if (childId === "mid-b:0") throw new Error("disk full");
+			},
+			events: { emit: () => {}, on: () => () => {} },
+			getSessionName: () => undefined,
+			getResourceLoaderInheritanceSnapshot: undefined,
+		} as unknown as ChildOwnerAPI;
+		const unbind = bindSubagentChildOwner(pi, ctx);
+		try {
+			const sink = createSubagentChildRecordSink(pi, ctx);
+			const before = subagentChildRecordFailures.count;
+
+			sink.record(input("mid-x", { state: "running" }));
+			await settle();
+			for (const runId of ["mid-a", "mid-b", "mid-c"]) sink.record(input(runId, { state: "running" }));
+			first.resolve();
+			await subagentChildRecordsAppended(sessionManager.getSessionId());
+			await settle();
+
+			assert.deepEqual(
+				tried,
+				["mid-x:0", "mid-a:0", "mid-b:0", "mid-c:0"],
+				"a failed record never stops the ones after it",
+			);
+			assert.equal(subagentChildRecordFailures.count, before + 1, "only the record that failed is reported");
+			assert.equal(subagentChildRecordFailures.last?.fields.childId, "mid-b:0");
+			assert.equal(await sink.saved?.(), true, "the last one was saved");
+		} finally {
+			unbind();
+		}
 	});
 });
 
