@@ -147,6 +147,13 @@ export type WakeBudgetVerdict =
 	| { readonly ok: true; readonly depth: number; readonly deferMs?: number }
 	| { readonly ok: false; readonly why: string };
 
+/** Chain evidence captured when a message is admitted, independent of later runs of the same logical sender. */
+export interface WakeChainEvidence {
+	readonly depth: number;
+	/** Monotonic timestamp (`now()`) when the sender's wake chain window expires; absent for depth 1. */
+	readonly expiresAt?: number;
+}
+
 /**
  * Durable wake queue: where the wake bounds write what they count, so a restart does not reset them. Times are wall
  * clock (`Date.now()`); the bounds count in `performance.now()`, which is per process.
@@ -214,35 +221,34 @@ export class EndedChildWakeBudget {
 		}
 	}
 
+	/** Capture `senderKey`'s wake chain evidence at admission time so later runs of that logical sender cannot change it. */
+	captureChain(senderKey: string | undefined): WakeChainEvidence {
+		const now = this.now();
+		if (senderKey === undefined) return { depth: 1 };
+		const awake = this.awake.get(senderKey);
+		if (awake === undefined) return { depth: 1 };
+		if (now - awake.at > this.windowMs) {
+			this.awake.delete(senderKey);
+			return { depth: 1 };
+		}
+		return { depth: awake.depth + 1, expiresAt: awake.at + this.windowMs };
+	}
+
 	/**
-	 * Whether `childKey` may be woken by a message from `senderKey` now or after coalescing deferral, and how deep.
+	 * Whether `childKey` may be woken now or after coalescing deferral, and how deep.
+	 * Accepts either a live `senderKey` or previously captured {@link WakeChainEvidence}.
 	 * Anti-loop chain depth fails closed; rolling rate limits coalesce by returning `deferMs` instead of refusing.
 	 */
-	check(childKey: string, senderKey: string | undefined): WakeBudgetVerdict {
+	check(childKey: string, sender: string | WakeChainEvidence | undefined): WakeBudgetVerdict {
 		const now = this.now();
-		const depth = this.depthOf(senderKey, now) + 1;
+		const depth = this.resolveDepth(sender, now);
 		if (depth > this.chainMax)
 			return {
 				ok: false,
 				why: `the message came from a chain of ${depth - 1} subagents each woken by the one before, and wakes stop at ${this.chainMax} in a row so agents cannot wake each other without end`,
 			};
-		const recent = this.recentWakes(childKey, now);
-		let deferUntil = 0;
-		if (recent.length >= this.perWindow) {
-			const blocking = recent[recent.length - this.perWindow]!;
-			deferUntil = Math.max(deferUntil, blocking + this.windowMs);
-		}
-		if (this.burstWindowMs > 0 && this.perBurstWindow > 0) {
-			const recentBurst = recent.filter((at) => now - at < this.burstWindowMs);
-			if (recentBurst.length >= this.perBurstWindow) {
-				const blocking = recentBurst[recentBurst.length - this.perBurstWindow]!;
-				deferUntil = Math.max(deferUntil, blocking + this.burstWindowMs);
-			}
-		}
-		if (deferUntil > now) {
-			return { ok: true, depth, deferMs: Math.max(1, Math.ceil(deferUntil - now)) };
-		}
-		return { ok: true, depth };
+		const deferMs = this.rateDeferMs(childKey, now);
+		return deferMs === undefined ? { ok: true, depth } : { ok: true, depth, deferMs };
 	}
 
 	/** Count a wake of `childKey`, `depth` down its chain. */
@@ -272,6 +278,30 @@ export class EndedChildWakeBudget {
 
 	sizes(): { readonly wakes: number; readonly awake: number } {
 		return { wakes: this.wakes.size, awake: this.awake.size };
+	}
+
+	private resolveDepth(sender: string | WakeChainEvidence | undefined, now: number): number {
+		if (sender === undefined) return 1;
+		if (typeof sender === "string") return this.depthOf(sender, now) + 1;
+		if (sender.expiresAt !== undefined && now > sender.expiresAt) return 1;
+		return sender.depth;
+	}
+
+	private rateDeferMs(childKey: string, now: number): number | undefined {
+		const recent = this.recentWakes(childKey, now);
+		let deferUntil = 0;
+		if (recent.length >= this.perWindow) {
+			const blocking = recent[recent.length - this.perWindow]!;
+			deferUntil = Math.max(deferUntil, blocking + this.windowMs);
+		}
+		if (this.burstWindowMs > 0 && this.perBurstWindow > 0) {
+			const recentBurst = recent.filter((at) => now - at < this.burstWindowMs);
+			if (recentBurst.length >= this.perBurstWindow) {
+				const blocking = recentBurst[recentBurst.length - this.perBurstWindow]!;
+				deferUntil = Math.max(deferUntil, blocking + this.burstWindowMs);
+			}
+		}
+		return deferUntil > now ? Math.max(1, Math.ceil(deferUntil - now)) : undefined;
 	}
 
 	private depthOf(senderKey: string | undefined, now: number): number {

@@ -595,7 +595,7 @@ test(
 );
 
 test(
-	"a child crashing mid-wake before registering triggers a fresh wake and redelivers all queued messages once in FIFO order",
+	"a duplicate mark after accept preserves the in-flight wake, while a restoring hold ending without registration triggers a fresh wake on mark",
 	async () => {
 		const { owner, childName } = await endedChild("crash-mid-wake");
 		const sender = await connect("crash-mid-wake-sender");
@@ -609,7 +609,19 @@ test(
 		const firstWake = owner.wakes[0]!;
 		assert.equal(owner.client.answerEndedChildWake(childName, firstWake.wakeId, true), true);
 
-		// Resumed child crashes before registering; owner reports it ended as failed with wake.
+		// A replayed/duplicate ended mark while the accepted wake is still in flight must NOT trigger a second wake.
+		await owner.client.markEndedChildren([
+			{ childName, childId: "crash-mid-wake:0", outcome: "completed", aliases: [], messages: "wake" },
+		]);
+		await sleep(SETTLE_MS);
+		assert.equal(owner.wakes.length, 1, "duplicate mark preserves accepted in-flight wake");
+
+		// Owner starts restoring the child (holds target), then the child crashes before registering and releases the hold.
+		const authorization = await owner.client.authorizeSupervisorChild(childName);
+		await owner.client.reserveRestoringRecipient(authorization.capability, { holdMs: 60_000 });
+		await owner.client.releaseRestoringRecipient(authorization.capability);
+
+		// Owner reports the failed attempt ended: broker has exact attempt evidence and issues one fresh recovery wake.
 		await owner.client.markEndedChildren([
 			{ childName, childId: "crash-mid-wake:0", outcome: "failed", aliases: [], messages: "wake" },
 		]);

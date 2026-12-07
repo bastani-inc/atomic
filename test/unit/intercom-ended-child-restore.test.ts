@@ -401,6 +401,8 @@ test("a restored accepted wake re-wakes when a restarted owner reports the child
 	assert.equal(marked.wakes.length, 1, "restarted owner reporting child ended triggers a fresh wake");
 	assert.notEqual(marked.wakes[0]!.wakeId, "pre-crash-wake");
 	assert.equal(departed.answerWake(OWNER, CHILD, marked.wakes[0]!.wakeId, true), true);
+	// A subsequent duplicate mark on the fresh accepted wake must not trigger another wake.
+	assert.equal(mark(departed, "completed").wakes.length, 0, "duplicate mark after fresh accept preserves wake");
 	assert.deepEqual(
 		departed.registered(CHILD, new Set(["default"]), OWNER).map((h) => h.messageId),
 		["m1", "m2"],

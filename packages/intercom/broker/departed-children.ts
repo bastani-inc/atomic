@@ -21,6 +21,7 @@ import {
 	PAUSED_RECIPIENT_TARGET,
 	RESUMING_RECIPIENT_TARGET,
 	sendWakesEndedRecipient,
+	type WakeChainEvidence,
 } from "./ended-child-wakes.js";
 import type { JsonWireValue } from "./framing.js";
 import { type HoldSender, holdAdmitsSender } from "./group-membership.js";
@@ -285,6 +286,12 @@ interface PendingWake {
 	readonly id: string;
 	readonly depth: number;
 	accepted: boolean;
+	/** Restored from a prior broker process (`acceptedAt`); cleared if the live owner reports the child ended. */
+	readonly restored?: true;
+	/** The owner reserved a restoring hold (`supersede(..., true)`) for this wake attempt. */
+	restoring?: boolean;
+	/** That restoring hold ended without registration (`holdEnded` with no gone/refusal), proving the attempt ended. */
+	attemptEnded?: boolean;
 }
 
 /** The verdict of a subagent nobody said anything about before its wait ended. */
@@ -358,6 +365,8 @@ export class DepartedChildren {
 	private queuedBytesTotal = 0;
 	/** #5999: who sent each held send that asks to wake its subagent, for when the owner's verdict lets it. */
 	private readonly wakeSenders = new WeakMap<HeldSend, WakeSender>();
+	/** Chain evidence captured at admission for each wake candidate, independent of later runs of the same sender. */
+	private readonly wakeChains = new WeakMap<HeldSend, WakeChainEvidence>();
 	/** Durable wake queue: the departure each queued message waits in, by message id, so a retry finds it. */
 	private readonly queuedIds = new Map<string, Departure>();
 
@@ -479,9 +488,10 @@ export class DepartedChildren {
 				if (messages === "hold") {
 					this.disarmDeferredWake(departure);
 				} else if (messages === "wake") {
-					// If an earlier accepted wake never produced a registration (the child crashed mid-wake before registering,
-					// or the owner restarted after a crash), clear the stale wake and schedule a fresh coalesced wake.
-					if (departure.wake !== undefined && departure.wake.accepted) {
+					// Clear an accepted wake only with evidence that its attempt is no longer live: either it was restored
+					// from a prior broker process (`restored`) or its live restoring hold already ended without registration
+					// (`attemptEnded`). Duplicate/replayed marks on reconnect preserve an active accepted wake.
+					if (departure.wake !== undefined && (departure.wake.restored === true || departure.wake.attemptEnded === true)) {
 						departure.wake = undefined;
 						this.disarmQueueTimer(departure);
 						this.wakes?.journal?.wake(this.journalDeparture(departure), undefined);
@@ -536,7 +546,10 @@ export class DepartedChildren {
 			return { kind: "refused", error: this.disconnectedError(departure, target) };
 		departure.held.push(held);
 		this.heldTotal += 1;
-		if (wakeSender !== undefined) this.wakeSenders.set(held, wakeSender);
+		if (wakeSender !== undefined) {
+			this.wakeSenders.set(held, wakeSender);
+			this.captureWakeChain(held, wakeSender);
+		}
 		return { kind: "held", timeoutMs: Math.max(1, (departure.deadline ?? performance.now()) - performance.now()) };
 	}
 
@@ -567,8 +580,15 @@ export class DepartedChildren {
 	 */
 	holdEnded(ownerSessionId: string, childName: string, outcome: { readonly gone?: string; readonly refusal?: string }): void {
 		const departure = this.byKey.get(keyOf(ownerSessionId, childName));
+		if (departure === undefined) return;
 		const reason = outcome.gone ?? outcome.refusal;
-		if (departure === undefined || reason === undefined) return;
+		if (reason === undefined) {
+			if (departure.wake?.accepted && departure.wake.restoring) {
+				departure.wake.restoring = false;
+				departure.wake.attemptEnded = true;
+			}
+			return;
+		}
 		this.failQueued(departure, () => reason);
 		if (outcome.gone !== undefined) this.forget(departure);
 	}
@@ -618,6 +638,10 @@ export class DepartedChildren {
 			(departure.verdict?.kind === "ended" && departure.verdict.messages !== undefined) ||
 			(departure.verdict === undefined && departure.restored !== undefined);
 		if (restoring && resumable) {
+			if (departure.wake?.accepted) {
+				departure.wake.restoring = true;
+				departure.wake.attemptEnded = false;
+			}
 			if (departure.deferredWakeTimer !== undefined) {
 				this.disarmDeferredWake(departure);
 				const messages = departure.verdict?.kind === "ended" ? departure.verdict.messages : departure.restored?.messages;
@@ -809,6 +833,7 @@ export class DepartedChildren {
 				reason: `${error.message} The message was not queued for it: Intercom is still counting the messages it keeps for subagents that ended; send it again shortly.`,
 			};
 		}
+		this.captureWakeChain(held, sender);
 		let wake: EndedChildWakeRequest | undefined;
 		// A child stopped on purpose is not woken: the message waits for its owner to continue it. Nor is one whose owner is
 		// away, or has not reported it since a restart: its owner is asked once it is back and has. While a wake is pending
@@ -856,12 +881,19 @@ export class DepartedChildren {
 	private enqueue(departure: Departure, held: HeldSend, sender: WakeSender, messages: EndedChildMessages): void {
 		markQueuedForWake(held, messages);
 		this.wakeSenders.set(held, sender);
+		this.captureWakeChain(held, sender);
 		departure.queued.push(held);
 		const bytes = queuedMessageBytes(held);
 		departure.queuedBytes += bytes;
 		this.queuedBytesTotal += bytes;
 		this.heldTotal += 1;
 		this.queuedIds.set(held.messageId, departure);
+	}
+
+	/** Capture the sender's chain evidence once at admission so later runs of the same logical sender cannot alter it. */
+	private captureWakeChain(held: HeldSend, sender: WakeSender): void {
+		if (this.wakeChains.has(held) || this.wakes?.budget === undefined) return;
+		this.wakeChains.set(held, this.wakes.budget.captureChain(sender.wakeKey));
 	}
 
 	/**
@@ -877,7 +909,8 @@ export class DepartedChildren {
 		| { readonly kind: "wake"; readonly wake: EndedChildWakeRequest }
 		| { readonly kind: "deferred"; readonly deferMs: number }
 		| { readonly kind: "refused"; readonly why: string } {
-		const budget = this.wakes?.budget?.check(departure.key, sender.wakeKey) ?? { ok: true as const, depth: 1 };
+		const chain = this.wakeChains.get(held) ?? sender.wakeKey;
+		const budget = this.wakes?.budget?.check(departure.key, chain) ?? { ok: true as const, depth: 1 };
 		if (!budget.ok) return { kind: "refused", why: budget.why };
 		if (budget.deferMs !== undefined && budget.deferMs > 0) {
 			this.armDeferredWake(departure, budget.deferMs);
@@ -989,7 +1022,7 @@ export class DepartedChildren {
 				accepted !== undefined &&
 				this.firstWaker(departure) !== undefined
 			) {
-				departure.wake = { id: restored.wake.id, depth: restored.wake.depth, accepted: true };
+				departure.wake = { id: restored.wake.id, depth: restored.wake.depth, accepted: true, restored: true };
 				this.armQueueTimer(
 					departure,
 					Math.max(1, ENDED_CHILD_WAKE_START_MAX_MS - Math.max(0, now - accepted)),

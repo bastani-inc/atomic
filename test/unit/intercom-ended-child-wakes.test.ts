@@ -568,7 +568,7 @@ test("past the 6 wakes / 10 min window, arriving messages coalesce into one defe
 	assert.equal(departed.sizes().timers, 0);
 });
 
-test("a child crashing mid-wake after accept before registering triggers a fresh wake and redelivers queued messages once in order", () => {
+test("a duplicate mark after accept preserves the in-flight wake; a restoring hold ending without registration triggers a fresh wake on mark", () => {
 	vi.useFakeTimers();
 	const woken: EndedChildWakeRequest[] = [];
 	const budget = new EndedChildWakeBudget(() => Date.now());
@@ -581,13 +581,35 @@ test("a child crashing mid-wake after accept before registering triggers a fresh
 	assert.equal(departed.admitWake(CHILD, wakeSender(), send("m3")).kind, "queued");
 	assert.equal(departed.answerWake(OWNER, CHILD, first.wake.wakeId, true), true);
 
-	// The resumed child crashes before registering; the owner reports it ended as failed with wake.
+	// Replayed/duplicate marks on reconnect while the accepted wake is in flight must NOT issue a second wake.
+	assert.equal(
+		ended(departed, "completed", "wake").wakes.length,
+		0,
+		"duplicate completed mark preserves accepted wake",
+	);
+	assert.equal(
+		ended(departed, "failed", "wake").wakes.length,
+		0,
+		"mark without ended restoring attempt preserves wake",
+	);
+	// Even while a restoring hold is still active, a replayed mark must NOT issue a duplicate wake.
+	assert.deepEqual(departed.supersede(OWNER, CHILD, true), []);
+	assert.equal(
+		ended(departed, "completed", "wake").wakes.length,
+		0,
+		"replayed mark during active restoring hold preserves wake",
+	);
+
+	// Now the restoring attempt ends without registration (crash mid-wake), then the owner reports the child ended as failed.
+	departed.holdEnded(OWNER, CHILD, {});
 	const crashed = ended(departed, "failed", "wake");
-	assert.equal(crashed.wakes.length, 1, "a fresh wake starts immediately instead of stalling 60 min");
+	assert.equal(crashed.wakes.length, 1, "ended restoring attempt + failed mark starts one fresh wake");
 	assert.notEqual(crashed.wakes[0]!.wakeId, first.wake.wakeId);
 	assert.equal(departed.answerWake(OWNER, CHILD, crashed.wakes[0]!.wakeId, true), true);
 
 	// Even if a second crash happens immediately, the 3rd recovery wake is rate-paced (no spin loop).
+	assert.deepEqual(departed.supersede(OWNER, CHILD, true), []);
+	departed.holdEnded(OWNER, CHILD, {});
 	const crashedAgain = ended(departed, "failed", "wake");
 	assert.equal(crashedAgain.wakes.length, 0, "crash loop is paced by the rolling window");
 	assert.equal(departed.sizes().timers, 1);
@@ -709,6 +731,161 @@ test("early setTimeout jitter re-arms the deferred wake timer instead of exceedi
 	assert.deepEqual(
 		departed.registered(CHILD, new Set(["default"]), OWNER).map((h) => h.messageId),
 		["m1"],
+	);
+	assert.equal(failed.length, 0);
+	assert.equal(departed.sizes().timers, 0);
+});
+
+test("a separate run of the same logical sender while a wake is deferred cannot lower or raise the queued wake's chain depth", () => {
+	vi.useFakeTimers();
+	let mono = 1_000;
+	const woken: EndedChildWakeRequest[] = [];
+	const budget = new EndedChildWakeBudget(() => mono);
+	const { departed, failed } = children(true, budget, (wake) => woken.push(wake));
+	const senderAKey = `${OWNER}\0subagent-a`;
+
+	// Case 1 (lower replacement must not extend chain past 4 within the same chain window):
+	// Sender A woke at depth 3 at t=1_000 (chain window expires at t=601_000); child B already hit 2 wakes in 1 min.
+	budget.awoke(senderAKey, 3);
+	budget.commit(`${OWNER}\0${CHILD}`);
+	budget.commit(`${OWNER}\0${CHILD}`);
+	ended(departed, "completed", "wake");
+
+	mono = 11_000;
+	const deferredFromDeep = departed.admitWake(CHILD, wakeSender("sender-a", { wakeKey: senderAKey }), send("m-deep"));
+	assert.equal(deferredFromDeep.kind, "queued");
+	assert.equal(deferredFromDeep.kind === "queued" ? deferredFromDeep.wake : undefined, undefined);
+
+	// Before B's deferred timer fires, A is resumed by its owner (resetting A's live depth to 0).
+	mono = 21_000;
+	budget.resumedByOwner(senderAKey);
+
+	// B's deferred timer fires at t=61_000 (still inside A's original 10-minute chain window):
+	// B must wake at the captured depth 4, not depth 1.
+	mono = 61_000;
+	vi.advanceTimersByTime(60_000);
+	assert.equal(woken.length, 1);
+	assert.equal(woken[0]!.depth, 4, "deferred wake preserves original depth 4 within the chain window");
+	assert.equal(departed.answerWake(OWNER, CHILD, woken[0]!.wakeId, true), true);
+	assert.deepEqual(
+		departed.registered(CHILD, new Set(["default"]), OWNER).map((h) => h.messageId),
+		["m-deep"],
+	);
+	// Now B is awake at depth 4, so if B tries to wake A within the window, chain depth 5 > 4 refuses.
+	const loopBack = budget.check(senderAKey, `${OWNER}\0${CHILD}`);
+	assert.equal(loopBack.ok, false, "original chain still stops at depth 4");
+
+	// Case 2 (higher replacement must not fail an already-deferred wake or unrelated coalesced messages):
+	mono = 700_000;
+	budget.resumedByOwner(senderAKey);
+	budget.commit(`${OWNER}\0${CHILD}`);
+	budget.commit(`${OWNER}\0${CHILD}`);
+	ended(departed, "completed", "wake");
+
+	// Sender A (depth 0 -> wake depth 1) sends m-clean, followed by unrelated peer sending m-peer.
+	mono = 710_000;
+	assert.equal(
+		departed.admitWake(CHILD, wakeSender("sender-a", { wakeKey: senderAKey }), send("m-clean")).kind,
+		"queued",
+	);
+	assert.equal(departed.admitWake(CHILD, wakeSender("peer-p"), send("m-peer")).kind, "queued");
+
+	// Before B's deferred timer fires, an unrelated run of sender A wakes at depth 4.
+	mono = 720_000;
+	budget.awoke(senderAKey, ENDED_CHILD_WAKE_CHAIN_MAX);
+
+	// B's deferred timer fires: m-clean's original depth 1 still applies; neither m-clean nor m-peer fails.
+	mono = 760_000;
+	vi.advanceTimersByTime(60_000);
+	assert.equal(woken.length, 2, "later deeper run of same sender does not poison deferred queue");
+	assert.equal(woken[1]!.depth, 1);
+	assert.equal(failed.length, 0);
+	assert.equal(departed.answerWake(OWNER, CHILD, woken[1]!.wakeId, true), true);
+	assert.deepEqual(
+		departed.registered(CHILD, new Set(["default"]), OWNER).map((h) => h.messageId),
+		["m-clean", "m-peer"],
+	);
+
+	// Case 3 (chain window expiry while deferred):
+	// Sender A woke at depth 3 at t=760_000 (expires at t=1_360_000). At t=1_350_000, B is deferred 50s past expiry.
+	mono = 760_000;
+	budget.awoke(senderAKey, 3);
+	mono = 1_340_000;
+	budget.commit(`${OWNER}\0${CHILD}`);
+	budget.commit(`${OWNER}\0${CHILD}`);
+	ended(departed, "completed", "wake");
+	mono = 1_350_000;
+	assert.equal(
+		departed.admitWake(CHILD, wakeSender("sender-a", { wakeKey: senderAKey }), send("m-expired-chain")).kind,
+		"queued",
+	);
+	// Timer fires at t=1_400_000 (> 1_360_000): the original chain window expired, so depth returns to 1.
+	mono = 1_400_000;
+	vi.advanceTimersByTime(60_000);
+	assert.equal(woken.length, 3);
+	assert.equal(woken[2]!.depth, 1, "expired chain window counts no more");
+	assert.equal(departed.answerWake(OWNER, CHILD, woken[2]!.wakeId, true), true);
+	assert.deepEqual(
+		departed.registered(CHILD, new Set(["default"]), OWNER).map((h) => h.messageId),
+		["m-expired-chain"],
+	);
+	assert.equal(failed.length, 0);
+	assert.equal(departed.sizes().timers, 0);
+});
+
+test("pre-verdict holds and unqueue-promoted messages retain the chain evidence captured at admission", () => {
+	vi.useFakeTimers();
+	let mono = 1_000;
+	const woken: EndedChildWakeRequest[] = [];
+	const budget = new EndedChildWakeBudget(() => mono);
+	const { departed, failed } = children(true, budget, (wake) => woken.push(wake));
+	const senderAKey = `${OWNER}\0subagent-a`;
+
+	// Pre-verdict hold: sender A at depth 3 sends while verdict is pending, then owner resumes A before mark().
+	budget.awoke(senderAKey, 3);
+	departed.depart({ ownerSessionId: OWNER, childName: CHILD, group: "default", aliases: [] });
+	assert.equal(
+		departed.admit(
+			CHILD,
+			wakeSender("sender-a"),
+			send("m-held"),
+			true,
+			wakeSender("sender-a", { wakeKey: senderAKey }),
+		).kind,
+		"held",
+	);
+	mono = 5_000;
+	budget.resumedByOwner(senderAKey);
+	const marked = ended(departed, "completed", "wake");
+	assert.equal(marked.wakes.length, 1);
+	assert.equal(marked.wakes[0]!.depth, 4, "pre-verdict hold keeps admission-time chain depth");
+	assert.equal(departed.answerWake(OWNER, CHILD, marked.wakes[0]!.wakeId, true), true);
+	assert.deepEqual(
+		departed.registered(CHILD, new Set(["default"]), OWNER).map((h) => h.messageId),
+		["m-held"],
+	);
+
+	// Unqueue promotion: m1 (peer, depth 1) defers B; m2 (sender A at depth 3) joins; A resets; m1 is unqueued.
+	mono = 100_000;
+	budget.awoke(senderAKey, 3);
+	budget.commit(`${OWNER}\0${CHILD}`);
+	budget.commit(`${OWNER}\0${CHILD}`);
+	ended(departed, "completed", "wake");
+	const m1 = send("m1");
+	const m2 = send("m2");
+	assert.equal(departed.admitWake(CHILD, wakeSender("peer-p"), m1).kind, "queued");
+	assert.equal(departed.admitWake(CHILD, wakeSender("sender-a", { wakeKey: senderAKey }), m2).kind, "queued");
+	mono = 110_000;
+	budget.resumedByOwner(senderAKey);
+	assert.equal(departed.unqueue(m1), true);
+	mono = 160_000;
+	vi.advanceTimersByTime(60_000);
+	assert.equal(woken.length, 1);
+	assert.equal(woken[0]!.depth, 4, "promoted message retains its admission-time chain depth");
+	assert.equal(departed.answerWake(OWNER, CHILD, woken[0]!.wakeId, true), true);
+	assert.deepEqual(
+		departed.registered(CHILD, new Set(["default"]), OWNER).map((h) => h.messageId),
+		["m2"],
 	);
 	assert.equal(failed.length, 0);
 	assert.equal(departed.sizes().timers, 0);
