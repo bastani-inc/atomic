@@ -791,3 +791,59 @@ test.skipIf(process.platform !== "linux")(
 		}
 	},
 );
+
+test.skipIf(process.platform !== "linux")(
+	"a queued sweep of a relative agentDir stays bound to the directory resolved at enqueue across process.chdir",
+	async () => {
+		const dirA = join(root, "chdir-a");
+		const dirB = join(root, "chdir-b");
+		const agentA = join(dirA, "rel-agent");
+		const agentB = join(dirB, "rel-agent");
+		fs.mkdirSync(agentA, { recursive: true });
+		fs.mkdirSync(agentB, { recursive: true });
+		vi.mocked(os.hostname).mockReturnValue("chdir-host");
+		const module = await owner("701");
+		const actual = await vi.importActual<typeof fsPromises>("node:fs/promises");
+		let bgEntered!: () => void;
+		const bgInReaddir = new Promise<void>((resolve) => {
+			bgEntered = resolve;
+		});
+		let releaseBg!: () => void;
+		const holdBg = new Promise<void>((resolve) => {
+			releaseBg = resolve;
+		});
+		let readdirCalls = 0;
+		fs.mkdirSync(join(agentA, "released-history", "chdir-host-a"), { recursive: true });
+		fs.mkdirSync(join(agentA, "released-history", "chdir-host-b"), { recursive: true });
+		vi.mocked(fsPromises.readdir).mockImplementation((async (...args: Parameters<typeof fsPromises.readdir>) => {
+			readdirCalls += 1;
+			if (readdirCalls === 1) {
+				bgEntered();
+				await holdBg;
+			}
+			return actual.readdir(...args);
+		}) as typeof fsPromises.readdir);
+		const originalCwd = process.cwd();
+		try {
+			const directory = await module.releasedHistoryFiles(agentA).createDirectory();
+			assert.ok(!(directory instanceof Error));
+			const hostName = basename(dirname(dirname(directory.path)));
+			const deadInA = join(agentA, "released-history", hostName, "2147483647-1");
+			const deadInB = join(agentB, "released-history", hostName, "2147483647-1");
+			fs.mkdirSync(deadInB, { recursive: true });
+			await bgInReaddir;
+			fs.mkdirSync(deadInA, { recursive: true });
+			process.chdir(dirA);
+			const explicit = module.sweepReleasedHistory("rel-agent");
+			process.chdir(dirB);
+			releaseBg();
+			await explicit;
+			assert.equal(fs.existsSync(deadInA), false, "original relative target was swept");
+			assert.equal(fs.existsSync(deadInB), true, "directory under new cwd was never swept");
+			await directory.remove();
+		} finally {
+			releaseBg();
+			process.chdir(originalCwd);
+		}
+	},
+);

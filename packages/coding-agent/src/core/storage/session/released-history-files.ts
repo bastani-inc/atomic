@@ -351,23 +351,23 @@ const swept = new Set<string>();
 const inFlightSweeps = new Map<string, Promise<void>>();
 
 function runSweep(agentDir: string): Promise<void> {
-	const key = resolve(agentDir);
-	const previous = inFlightSweeps.get(key);
-	const current = (previous ?? Promise.resolve()).then(() => sweep(agentDir));
+	const target = resolve(agentDir);
+	const previous = inFlightSweeps.get(target);
+	const current = (previous ?? Promise.resolve()).then(() => sweep(target));
 	const settled = current.catch(() => {});
-	inFlightSweeps.set(key, settled);
+	inFlightSweeps.set(target, settled);
 	void settled.then(() => {
-		if (inFlightSweeps.get(key) === settled) inFlightSweeps.delete(key);
+		if (inFlightSweeps.get(target) === settled) inFlightSweeps.delete(target);
 	});
 	return current;
 }
 
-/** Sweeps `agentDir` in the background, once for this process; see {@link sweepReleasedHistory}. */
+/** Sweeps `agentDir` in the background, once for this thread; see {@link sweepReleasedHistory}. */
 export function sweepReleasedHistoryOnce(agentDir: string): void {
-	const key = resolve(agentDir);
-	if (swept.has(key)) return;
-	swept.add(key);
-	void runSweep(agentDir).catch(() => {});
+	const target = resolve(agentDir);
+	if (swept.has(target)) return;
+	swept.add(target);
+	void runSweep(target).catch(() => {});
 }
 
 /** Each agent directory's process directory, once this thread has created it. */
