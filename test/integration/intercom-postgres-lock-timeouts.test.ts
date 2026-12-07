@@ -28,6 +28,8 @@ import {
 const LOCK_TIMEOUT_MS = 300;
 /** A statement timeout past a lease write's own lock wait (2 s), so the lock timeout ends a renewal's wait. */
 const LEASE_STATEMENT_TIMEOUT_MS = 4_000;
+/** The lock domain of target-a's sends, in the adapter's default schema. */
+const SEND_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtextextended('atomic:intercom_outbox:target-a', 0))";
 
 const from = { id: "s", name: "s", cwd: "/", model: "m", pid: 1, startedAt: 1, lastActivity: 1 };
 
@@ -117,9 +119,17 @@ async function withBroker<T>(
 	statementTimeoutMs = LOCK_TIMEOUT_MS,
 ) {
 	const { state, bus } = await openIntercomBrokerState({ openDatabase: () => scope.open({ statementTimeoutMs }) });
+	// A busy database, as on a loaded machine: as the test sets up, another session holds target-a's send lock past the
+	// lock timeout, so a setup write to target-a waits that long too.
+	const busy = await holder(scope);
+	await busy.hold(SEND_LOCK_SQL);
+	const idle = new Promise((resolve) => setTimeout(resolve, 2 * LOCK_TIMEOUT_MS))
+		.then(() => busy.release())
+		.finally(() => busy.end());
 	try {
 		return await body(state);
 	} finally {
+		await idle;
 		await bus.close();
 		await state.close();
 	}
@@ -133,7 +143,7 @@ describe.skipIf(postgresSkipReason !== undefined)("Intercom on PostgreSQL outliv
 				const { answer, failure } = await outlivingLockTimeout(
 					scope,
 					// The lock domain of the recipient's sends, in the adapter's default schema.
-					{ sql: "SELECT pg_advisory_xact_lock(hashtextextended('atomic:intercom_outbox:target-a', 0))" },
+					{ sql: SEND_LOCK_SQL },
 					() => state.reserveAndEnqueue!(...send("m-1")),
 				);
 				assert.deepEqual([failure.code, failure.outcome], ["lock-conflict", "not-applied"]);
