@@ -15,7 +15,7 @@
  *   replaces it and the other is refused.
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import {
 	copyFile,
@@ -90,10 +90,15 @@ type LocalFileStat = import("node:fs").BigIntStats;
 /**
  * A local file's state: its exact file id, size and modification time in nanoseconds. Not its change time: a
  * conditional delete renames the file into `.trash/` before it checks the version, and a rename moves the change time.
+ * The `local2-` prefix keeps it from ever equalling a version an earlier Atomic recorded (`local-<ino>-<size>-<µs>`),
+ * which has the same fields and, for a file stamped at the epoch, the same values.
  */
 function localFileStamp(st: LocalFileStat): string {
-	return `local-${st.ino}-${st.size}-${st.mtimeNs}`;
+	return `local2-${st.ino}-${st.size}-${st.mtimeNs}`;
 }
+
+/** How much of a file at a time its digest is read in, so hashing an object of any size takes bounded memory. */
+const VERSION_HASH_READ_BYTES = 1024 * 1024;
 
 /** A data object (`data/...`) is stored once and never replaced by other bytes under its key. */
 function isDataObjectKey(key: string): boolean {
@@ -115,32 +120,39 @@ function localVersion(key: string, st: LocalFileStat, contentSha256: string | un
 
 /**
  * The state and version of the regular file at `path`, which holds object `key`, or undefined when it is missing or isn't
- * a regular file. For an object other than a data object, its bytes are read and hashed through the same handle as
- * its state, so both describe one file: a writer replaces an object by renaming a new file into place.
+ * a regular file. For an object other than a data object, its bytes are hashed through one handle, in pieces, and its
+ * state is read from that handle, so both describe one file: a writer replaces an object by renaming a new file into
+ * place. The file type is checked before the file is opened, and the open never waits on a named pipe put there since.
  */
 async function readLocalVersion(
 	key: string,
 	path: string,
 ): Promise<{ readonly st: LocalFileStat; readonly etag: string } | undefined> {
-	if (isDataObjectKey(key)) {
-		const st = await stat(path, { bigint: true }).catch((error: unknown) => {
-			if (isErrno(error, "ENOENT", "ENOTDIR")) return undefined;
-			throw error;
-		});
-		return st?.isFile() ? { st, etag: localVersion(key, st, undefined) } : undefined;
-	}
+	const found = await stat(path, { bigint: true }).catch((error: unknown) => {
+		if (isErrno(error, "ENOENT", "ENOTDIR")) return undefined;
+		throw error;
+	});
+	if (!found?.isFile()) return undefined;
+	if (isDataObjectKey(key)) return { st: found, etag: localVersion(key, found, undefined) };
 	let handle: Awaited<ReturnType<typeof open>>;
 	try {
-		handle = await open(path, "r");
+		handle = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
 	} catch (error) {
 		if (isErrno(error, "ENOENT", "ENOTDIR", "EISDIR")) return undefined;
 		throw error;
 	}
 	try {
 		if (!(await handle.stat()).isFile()) return undefined;
-		const bytes = await handle.readFile();
+		const hash = createHash("sha256");
+		const buffer = Buffer.alloc(VERSION_HASH_READ_BYTES);
+		for (let position = 0; ; ) {
+			const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
+			if (bytesRead === 0) break;
+			hash.update(buffer.subarray(0, bytesRead));
+			position += bytesRead;
+		}
 		const st = await handle.stat({ bigint: true });
-		return { st, etag: localVersion(key, st, sha256Bytes(bytes)) };
+		return { st, etag: localVersion(key, st, hash.digest("hex")) };
 	} finally {
 		await handle.close();
 	}

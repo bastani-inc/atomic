@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
@@ -134,8 +135,10 @@ describe("local snapshot store versions", () => {
 			return record.token;
 		};
 
-		// Other bytes of the same size, recorded as read: the earlier version describes this file, but isn't trusted.
+		// Other bytes of the same size, stamped at the epoch, recorded as read: the earlier version describes this file
+		// with the same fields and, at the epoch, the same values as a version of this format, but isn't trusted.
 		await writeFile(objectPath, new TextEncoder().encode("compact base BYTES"));
+		await utimes(objectPath, 0, 0);
 		await recordEarlierVersion();
 		await assert.rejects(
 			assertRemoteBaseIntact(store, base, options),
@@ -149,4 +152,29 @@ describe("local snapshot store versions", () => {
 		const recorded = JSON.parse(await readFile(recordPath, "utf8")) as { token: string };
 		assert.notEqual(recorded.token, earlier);
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"never wait on a named pipe in an object's place, and don't count it as an object",
+		async () => {
+			const root = join(tempDir, "store");
+			const store = new LocalSnapshotObjectStore(root);
+			await mkdir(join(root, "manifests"), { recursive: true });
+			execFileSync("mkfifo", [join(root, "manifests", "pipe.json")]);
+			const within = <T>(promise: Promise<T>) =>
+				Promise.race([
+					promise,
+					new Promise<never>((_, reject) =>
+						setTimeout(() => reject(new Error("waited on the named pipe")), 5000).unref(),
+					),
+				]);
+			assert.equal(await within(store.head("manifests/pipe.json")), undefined);
+			const listed: string[] = [];
+			await within(
+				(async () => {
+					for await (const meta of store.list("manifests/")) listed.push(meta.key);
+				})(),
+			);
+			assert.deepEqual(listed, []);
+		},
+	);
 });
