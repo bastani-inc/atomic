@@ -39,6 +39,7 @@ export function processStartTokenNow(pid: number): string | null | undefined {
 	}
 	if (process.platform === "darwin") return darwinStartTokenNow(pid);
 	try {
+		// biome-ignore lint/plugin/text-file-read: /proc/<pid>/stat and /proc/sys/kernel/random/boot_id are made by the kernel at each read; no process rewrites them in place
 		return linuxStartToken(readFileSync(`/proc/${pid}/stat`, "utf8"), readFileSync(BOOT_ID, "utf8"));
 	} catch {
 		return undefined;
@@ -121,6 +122,7 @@ export function processStartTokenForSynchronousTakeover(pid: number): string | u
 function procStartToken(pid: number): string | undefined {
 	if (process.platform === "darwin") return darwinStartTokenNow(pid) ?? undefined;
 	try {
+		// biome-ignore lint/plugin/text-file-read: /proc/<pid>/stat and /proc/sys/kernel/random/boot_id are made by the kernel at each read; no process rewrites them in place
 		return linuxStartToken(readFileSync(`/proc/${pid}/stat`, "utf8"), readFileSync(BOOT_ID, "utf8"));
 	} catch {
 		return undefined;

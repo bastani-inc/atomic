@@ -19,6 +19,7 @@ export function restoreSandboxEnv(): void {
 	if (Object.keys(process.env).length > 0) return;
 
 	try {
+		// biome-ignore lint/plugin/text-file-read: /proc/self/environ is this process's own start environment, made by the kernel at each read; nothing rewrites it
 		const data = readFileSync("/proc/self/environ", "utf-8");
 		for (const entry of data.split("\0")) {
 			const idx = entry.indexOf("=");

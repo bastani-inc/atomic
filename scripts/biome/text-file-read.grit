@@ -1,0 +1,41 @@
+language js
+
+// Node 24.21 to 24.23 abort the whole process when `readFileSync(path, "utf8")` reads a file another process is
+// rewriting in place (nodejs/node#66341). Product code reads a file's text as bytes and decodes them: in
+// packages/coding-agent/src through `readTextFileSync` (src/utils/read-text-file.ts), elsewhere as
+// `readFileSync(path).toString("utf8")`.
+//
+// A read that may keep the fast path (a /proc file, which the kernel makes at each read, or a file only this process
+// writes) says why on the line above it, which is this check's allowlist:
+// `// biome-ignore lint/plugin/text-file-read: <one-line reason>`.
+//
+// Product code here is what the packages ship: files under packages/ outside test, scripts, examples and fixtures
+// folders, and not *.test files. A call through a renamed import of readFileSync is not recognized.
+or {
+	`$read($path, $encoding)` where {
+		$read <: or { `readFileSync`, `$fs.readFileSync` },
+		$encoding <: or { `"utf8"`, `"utf-8"`, `"UTF8"`, `"UTF-8"`, `'utf8'`, `'utf-8'`, `'UTF8'`, `'UTF-8'` }
+	},
+	`$read($path, { $options })` where {
+		$read <: or { `readFileSync`, `$fs.readFileSync` },
+		$options <: contains `encoding: $encoding` where {
+			$encoding <: or { `"utf8"`, `"utf-8"`, `"UTF8"`, `"UTF-8"`, `'utf8'`, `'utf-8'`, `'UTF8'`, `'UTF-8'` }
+		}
+	}
+} as $call where {
+	$filename <: r".*packages/.*",
+	not $filename <: or { r".*/test/.*", r".*/scripts/.*", r".*/examples/.*", r".*/fixtures/.*", r".*[.]test[.][cm]?[jt]s" },
+	or {
+		and {
+			$filename <: r".*packages/coding-agent/src/.*",
+			register_diagnostic(
+				span = $call,
+				message = "readFileSync with a UTF-8 encoding can abort the process while another process rewrites the file (Node 24.21 to 24.23, nodejs/node#66341). Use readTextFileSync from src/utils/read-text-file.ts. A read that may keep this fast path says why on the line above it: // biome-ignore lint/plugin/text-file-read: <reason>"
+			)
+		},
+		register_diagnostic(
+			span = $call,
+			message = "readFileSync with a UTF-8 encoding can abort the process while another process rewrites the file (Node 24.21 to 24.23, nodejs/node#66341). Read the bytes and decode them: readFileSync(path).toString('utf8'). A read that may keep this fast path says why on the line above it: // biome-ignore lint/plugin/text-file-read: <reason>"
+		)
+	}
+}

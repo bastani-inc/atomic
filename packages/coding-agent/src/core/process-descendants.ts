@@ -51,6 +51,7 @@ async function linuxProcess(pid: number): Promise<ProcessRow | undefined> {
 /** {@link linuxProcess}, read at once, with the process's state. */
 function linuxProcessNow(pid: number): (ProcessRow & { readonly state: string }) | undefined {
 	try {
+		// biome-ignore lint/plugin/text-file-read: /proc/<pid>/stat is made by the kernel at each read; no process rewrites it in place
 		return linuxProcessRow(readFileSync(`/proc/${pid}/stat`, "utf8"));
 	} catch {
 		return undefined;
@@ -278,6 +279,7 @@ function linuxChildrenNow(pid: number): number[] | undefined {
 	const children: number[] = [];
 	for (const thread of threads) {
 		try {
+			// biome-ignore lint/plugin/text-file-read: /proc/<pid>/task/<tid>/children is made by the kernel at each read; no process rewrites it in place
 			children.push(...words(readFileSync(`/proc/${pid}/task/${thread}/children`, "utf8")).map(Number));
 		} catch {
 			return undefined;

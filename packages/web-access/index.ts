@@ -144,7 +144,7 @@ function getInitialShortcutConfig(): { curate: string; activity: string } {
 	for (const configPath of getUserConfigPaths("web-search.json")) {
 		let raw: string;
 		try {
-			raw = readFileSync(configPath, "utf8");
+			raw = readFileSync(configPath).toString("utf8");
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
 			if (!reportOwnedWebDiagnostic()) console.error(`[pi-web-access] Failed to inspect shortcuts in ${configPath}:`, error);

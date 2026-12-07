@@ -26,6 +26,9 @@
 	"files": {
 		"includes": [
 			"packages/*/src/**/*.ts",
+			"packages/intercom/**/*.ts",
+			"packages/web-access/**/*.ts",
+			"packages/mcp/**/*.ts",
 			"packages/*/test/**/*.ts",
 			"packages/coding-agent/examples/**/*.ts",
 			"test/**/*.ts",
@@ -44,5 +47,13 @@
 			"!!.atomic"
 		]
 	},
-	"plugins": ["./scripts/biome/model-type-comparison.grit"]
+	"overrides": [
+		{
+			"includes": ["packages/intercom/**", "packages/web-access/**", "packages/mcp/**"],
+			"linter": { "rules": { "preset": "none", "style": { "useConst": "off" } } },
+			"formatter": { "enabled": false },
+			"assist": { "enabled": false }
+		}
+	],
+	"plugins": ["./scripts/biome/model-type-comparison.grit", "./scripts/biome/text-file-read.grit"]
 }

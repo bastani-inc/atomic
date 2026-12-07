@@ -5,6 +5,7 @@ import { createGitEnvironment } from "../utils/git-env.ts";
 
 function readProcessStartEnvironment(): NodeJS.ProcessEnv | undefined {
 	try {
+		// biome-ignore lint/plugin/text-file-read: /proc/self/environ is this process's own start environment, made by the kernel at each read; nothing rewrites it
 		const data = readFileSync("/proc/self/environ", "utf-8");
 		const env: NodeJS.ProcessEnv = {};
 		for (const entry of data.split("\0")) {
