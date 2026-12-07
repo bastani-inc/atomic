@@ -331,7 +331,7 @@ describe("whether an image file may be attached", () => {
 		assert.equal(await imageMayBeAttached(image), false, "detached");
 	});
 
-	test("a loop device another program sets up while the devices are read doesn't count", async (context) => {
+	test("the devices are read again until a reading leaves none in use undescribed, and the last reading decides", async (context) => {
 		const xfsRoot = privilegedXfsRoot();
 		const bun = spawnSync("sh", ["-c", "command -v bun"], { encoding: "utf8" }).stdout.trim();
 		if (xfsRoot === undefined || bun === "" || spawnSync("sh", ["-c", "command -v unshare"]).status !== 0) {
@@ -355,40 +355,74 @@ describe("whether an image file may be attached", () => {
 		const losetup = String(found.stdout).trim();
 		assert.ok(losetup !== "", String(found.stderr));
 		const realCopy = join(root, "real-losetup");
-		const setUp = join(root, "set-up.txt");
-		// A stand-in losetup: it lists the devices, then sets up a new one for another image before it exits, as another
-		// program can between losetup's listing and Atomic's look at sysfs.
-		const standIn = join(root, "losetup");
-		writeFileSync(
-			standIn,
-			`#!/bin/sh\n${quoteShellWord(realCopy)} "$@"\nstatus=$?\n${quoteShellWord(realCopy)} -f --show ${quoteShellWord(other)} >> ${quoteShellWord(setUp)}\nexit $status\n`,
-		);
-		chmodSync(standIn, 0o755);
 		const copied = asRoot(["cp", losetup, realCopy]);
 		assert.equal(copied.status, 0, String(copied.stderr));
+		// The devices the cases set up, written by root into this file this process owns.
+		const setUp = join(root, "set-up.txt");
+		writeFileSync(setUp, "");
+		const setUpFor = (file: string, more = "") =>
+			`dev=$(${quoteShellWord(realCopy)} -f --show ${quoteShellWord(file)}) && echo "$dev" >> ${quoteShellWord(setUp)}${more}`;
+		// What another program does right after the stand-in's listing number n, before Atomic looks at sysfs.
+		const cases = [
+			{ what: "another image's device, set up once", after: { 1: setUpFor(other) }, attached: "false" },
+			{
+				what: "another image's device after the first listing, then this image's after the second",
+				after: { 1: setUpFor(other), 2: setUpFor(image) },
+				attached: "true",
+			},
+			{
+				what: "another image's device after the first listing, then one losetup can't describe after the second",
+				after: { 1: setUpFor(other), 2: setUpFor(other, ' && mount --bind /dev/null "$dev"') },
+				attached: "true",
+			},
+		] as const;
 		try {
-			const run = asRoot([
-				"unshare",
-				"-m",
-				"sh",
-				"-c",
-				'mount --bind "$1" "$2" && cd "$3" && exec "$4" "$5" "$6"',
-				"sh",
-				standIn,
-				losetup,
-				process.cwd(),
-				bun,
-				script,
-				image,
-			]);
-			assert.equal(String(run.stdout).trim().split("\n").at(-1), "false", String(run.stderr));
-			assert.ok(
-				readFileSync(setUp, "utf8").trim().split("\n").length >= 2,
-				"a device was set up after each listing",
-			);
+			for (const { what, after, attached } of cases) {
+				const count = join(root, `count-${cases.findIndex((each) => each.what === what)}`);
+				// A stand-in losetup: it lists the devices as losetup does, then does what this case's other program does.
+				const standIn = join(root, "losetup");
+				writeFileSync(
+					standIn,
+					[
+						"#!/bin/sh",
+						`n=$(( $(cat ${quoteShellWord(count)} 2>/dev/null || echo 0) + 1 ))`,
+						`echo "$n" > ${quoteShellWord(count)}`,
+						`${quoteShellWord(realCopy)} "$@"`,
+						"status=$?",
+						'case "$n" in',
+						...Object.entries(after).map(([n, action]) => `${n}) ${action} ;;`),
+						"esac",
+						"exit $status",
+						"",
+					].join("\n"),
+				);
+				chmodSync(standIn, 0o755);
+				const run = asRoot([
+					"unshare",
+					"-m",
+					"sh",
+					"-c",
+					'mount --bind "$1" "$2" && cd "$3" && exec "$4" "$5" "$6"',
+					"sh",
+					standIn,
+					losetup,
+					process.cwd(),
+					bun,
+					script,
+					image,
+				]);
+				const devices = readFileSync(setUp, "utf8")
+					.trim()
+					.split("\n")
+					.filter((line) => line !== "");
+				assert.equal(devices.length, Object.keys(after).length, `${what}: every device was set up`);
+				assert.equal(String(run.stdout).trim().split("\n").at(-1), attached, `${what}: ${String(run.stderr)}`);
+				for (const device of devices) asRoot(["losetup", "-d", device]);
+				writeFileSync(setUp, "");
+			}
 		} finally {
-			const devices = existsSync(setUp) ? readFileSync(setUp, "utf8").trim().split("\n") : [];
-			for (const device of devices.filter((line) => line !== "")) asRoot(["losetup", "-d", device]);
+			const left = existsSync(setUp) ? readFileSync(setUp, "utf8").trim().split("\n") : [];
+			for (const device of left.filter((line) => line !== "")) asRoot(["losetup", "-d", device]);
 		}
 	});
 });

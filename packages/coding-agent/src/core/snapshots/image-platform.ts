@@ -4267,14 +4267,13 @@ export async function imageMayBeAttached(imagePath: string): Promise<boolean> {
 	const identity = `${linuxDeviceNumber(image.dev.toString())} ${image.ino}`;
 	// losetup can leave out a device it can't open (one a container wasn't given). A loop device sysfs shows in use that
 	// losetup didn't describe may read this image: the path sysfs gives can't rule that out (it can name another file
-	// now, or a deleted name of this one), so it counts. A device another program sets up between losetup's listing and
-	// sysfs's is left out of that reading only: a device counts when every one of three readings leaves it out.
-	let undescribed: Set<string> | undefined;
-	for (let reading = 0; reading < 3; reading += 1) {
+	// now, or a deleted name of this one), so it counts. One set up between losetup's listing and sysfs's look is left
+	// out of that reading only, and the next listing says what it reads: the devices are read again, up to five times,
+	// and only a reading that leaves no device in use undescribed says the image isn't attached.
+	for (let reading = 0; reading < 5; reading += 1) {
 		const found = await loopDevicesNotDescribed(identity);
 		if (found === true) return true;
-		undescribed = new Set(undescribed === undefined ? found : [...undescribed].filter((device) => found.has(device)));
-		if (undescribed.size === 0) return false;
+		if (found.size === 0) return false;
 	}
 	return true;
 }
