@@ -39,8 +39,10 @@ checksum() { shasum -a 256 "$1" | cut -d ' ' -f 1; }
 
 part=""
 work=""
+out_part=""
 cleanup() {
     [[ -n "$part" ]] && rm -f "$part"
+    [[ -n "$out_part" ]] && rm -f "$out_part"
     [[ -n "$work" ]] && rm -rf "$work"
 }
 trap cleanup EXIT
@@ -84,4 +86,7 @@ clang -dynamiclib -arch "$clang_arch" -O2 -mmacosx-version-min=13.0 \
     -DSQLITE_ENABLE_RTREE \
     -DSQLITE_ENABLE_SESSION \
     "$source_dir/sqlite3.c" -o "$work/libsqlite3.dylib"
-mv "$work/libsqlite3.dylib" "$output"
+out_part="$(mktemp "$output.part.XXXXXX")"
+cp "$work/libsqlite3.dylib" "$out_part"
+mv -f "$out_part" "$output"
+out_part=""
