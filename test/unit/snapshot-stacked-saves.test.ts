@@ -739,6 +739,52 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		assert.ok(readFileSync(join(woken, "table.db")).equals(readFileSync(join(wt, "table.db"))));
 	}, 240_000);
 
+	test("the earlier generations keepGenerations drops leave a save's record room to merge its ranges", async () => {
+		// The base holds a 64 MiB file; a chain of small saves lists 9 KiB of earlier generations.
+		const t = await setUp("atomic-stack-merge-kept-xfs-", {}, (mp) =>
+			writeFileSync(join(mp, "table.db"), Buffer.alloc(64 * 1024 * 1024, 0x20)),
+		);
+		const wt = t.mount("wt");
+		await t.init(wt, "kept");
+		let head = await t.a.save(wt, "kept");
+		for (
+			let i = 0;
+			Buffer.byteLength(JSON.stringify((await manifestOf(t.store, head.snapshotId)).history ?? [])) < 9 * 1024;
+			i += 1
+		) {
+			assert.ok(i < 60, "the history grows with each save");
+			writeFileSync(join(wt, "note.txt"), `${i}\n`);
+			head = await t.a.save(wt, "kept");
+		}
+		const fd = openSync(join(wt, "table.db"), "r+");
+		try {
+			for (let i = 0; i < 4000; i += 1) {
+				writeSync(fd, Buffer.alloc(4096, (i % 250) + 1), 0, 4096, ((i * 7919) % 8192) * 2 * 4096);
+			}
+		} finally {
+			closeSync(fd);
+		}
+		// Too little room for the 4,000 ranges, and none left beside the earlier generations; keeping only the newest
+		// generation lists none of them.
+		manifestWriteLimit.bytes = 72 * 1024;
+		const saved = await saveSnapshot({
+			cwd: wt,
+			chain: "kept",
+			reason: "turn-end",
+			verifyTarget: true,
+			...t.a.common,
+			snapshots: { ...t.a.snapshots, keepGenerations: 1 },
+		});
+		assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+		if (!saved.saved) throw new Error("unreachable");
+		const manifest = await manifestOf(t.store, saved.snapshotId);
+		assert.equal(manifest.version, 3);
+		assert.equal(manifest.history, undefined);
+		assert.ok(manifest.diff.rangeCount < 4000, `${manifest.diff.rangeCount} ranges, merged`);
+		assert.ok(statSync(join(t.storeDir, "manifests", `${saved.snapshotId}.json`)).size <= manifestWriteLimit.bytes);
+		await assertGenerationsRebuild(t.store, [saved.snapshotId], t.prepared.localBasePath, join(t.root, "rebuilt"));
+	}, 300_000);
+
 	test("one diff whose record fits keeps every range, however many chunks the rest of the image has", async () => {
 		// The base holds a 16 MiB file; the worktree rewrites 1,500 single blocks of it, no two adjacent, within two or
 		// three of the image's 64 chunks.

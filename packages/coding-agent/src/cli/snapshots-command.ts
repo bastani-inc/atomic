@@ -178,7 +178,8 @@ Options:
   --from-storage <url>  (fork) Read the source chain from other storage.
   --from-credential-file <path>  (fork) Credential file for --from-storage; it needs --from-storage.
   --full                (save) Store everything that changed since the base, not only what changed since the last
-                        save (to stop older saves keeping data you've since deleted).
+                        save, so cleanup can then drop older saves that hold data you've since deleted. It erases
+                        nothing itself.
   --mount-helper <path> Program that mounts and unmounts worktree images (default: snapshots.mountHelper).
   --snapshots, --no-snapshots  Turn snapshots on or off for this command only, as they do for an \`${APP_NAME}\`
                         session. Only the commands that refuse while snapshots are off take them: status, save,

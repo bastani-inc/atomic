@@ -112,6 +112,7 @@ import {
 	remountAfterFailedRelease,
 	renameNewFile,
 	resolveMountController,
+	saveWriteBytes,
 	supportsTurnEndSnapshots,
 	unprotectedWorktreeFolder,
 	WindowsReadOnlyCheckSession,
@@ -1426,16 +1427,17 @@ function stackedManifestGrowthBound(
 
 /**
  * What the record of one diff against the base's ranges may take in its manifest, within MAX_MANIFEST_WRITE_BYTES: what
- * is left after the fixed fields and the chain's history, at 48 bytes a range piece (a range is split at every chunk
- * boundary it crosses) and 640 a chunk (its record and blob key). Its `.bdiff` stays within `maxDiffBytes`. Undefined when
- * that leaves nothing: merging can't help then, and the save refuses as it would anyway.
+ * is left after the fixed fields and the earlier generations the manifest lists (`historyBytes`), at 48 bytes a range
+ * piece (a range is split at every chunk boundary it crosses) and 640 a chunk (its record and blob key). Its `.bdiff`
+ * stays within `maxDiffBytes`. Undefined when that leaves nothing: merging can't help then, and the save refuses as it
+ * would anyway.
  */
 function rangeBudgetForOneDiff(options: {
 	readonly historyBytes: number;
 	readonly chunkSizeBytes: number;
 	readonly maxDiffBytes: number;
 }): BlockdiffRangeBudget | undefined {
-	const maxRecordBytes = MAX_MANIFEST_WRITE_BYTES - 64 * 1024 - 2 * options.historyBytes;
+	const maxRecordBytes = MAX_MANIFEST_WRITE_BYTES - 64 * 1024 - options.historyBytes;
 	return maxRecordBytes > 0
 		? {
 				bucketSize: options.chunkSizeBytes,
@@ -3329,17 +3331,26 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				.catch(() => undefined);
 			advanceKeptCopyAfterPublish = stagedCheckpoint === undefined;
 		};
-		// When the record of one diff against the base wouldn't fit in what a save writes, the diff merges nearby ranges
-		// within a chunk, writing the unchanged bytes between them, as far as the record needs and its data stays within
-		// snapshots.maxDiffBytes: a worktree changed in more separate places than one record can list still saves,
-		// uploading a little more. Not with a separate base storage: the bytes between changes are the base's, which
-		// that storage keeps under its own access.
+		// The earlier generations the new manifest lists: every one before it, or the last keepGenerations - 1 of them.
+		const priorHistory =
+			headState && headManifest
+				? extractChainHistory(headManifest, headState.head.generation, headState.head.manifestSha256)
+				: [];
+		const keptHistory =
+			config.keepGenerations !== undefined
+				? priorHistory.slice(Math.max(0, priorHistory.length - Math.max(0, config.keepGenerations - 1)))
+				: priorHistory;
+		// When the record of one diff against the base wouldn't fit in what a save writes beside that list, the diff
+		// merges nearby ranges within a chunk, writing the unchanged bytes between them, as far as the record needs and
+		// while the diff stays within what the room check reserved for it: a worktree changed in more separate places
+		// than one record can list still saves, uploading a little more. Not with a separate base storage: the bytes
+		// between changes are the base's, which that storage keeps under its own access.
 		const fullDiffRangeBudget = hasExternalBaseStore
 			? undefined
 			: rangeBudgetForOneDiff({
-					historyBytes: Buffer.byteLength(JSON.stringify(headManifest?.history ?? [])),
+					historyBytes: Buffer.byteLength(JSON.stringify(keptHistory)),
 					chunkSizeBytes: config.chunkSizeBytes,
-					maxDiffBytes: config.maxDiffBytes,
+					maxDiffBytes: (await saveWriteBytes(imagePath, config.maxDiffBytes)) ?? config.maxDiffBytes,
 				});
 		/** Diffs the image at `targetPath` against the kept parent when stacking is right, else against the base. */
 		const diffAgainstParentOrBase = async (
@@ -4017,19 +4028,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		const manifestBlobs = hasExternalBaseStore
 			? [...new Set(finalChunks.map((c) => c.dataKey))].sort()
 			: [...new Set([effectiveBase.compactKey, ...finalChunks.map((c) => c.dataKey)])].sort();
-		const priorHistory =
-			headState && headManifest
-				? extractChainHistory(headManifest, headState.head.generation, headState.head.manifestSha256)
-				: [];
-
 		const snapshotId = `snap-${sha256Bytes(new TextEncoder().encode(`${createdAt}\0${rawBdiffSha256}\0${randomUUID()}`)).slice(0, 32)}`;
 		const manifestKey = manifestObjectKey(snapshotId);
-
-		// History stores all prior generations with their verified manifestSha256; current generation is read from head.
-		const keptHistory =
-			config.keepGenerations !== undefined
-				? priorHistory.slice(Math.max(0, priorHistory.length - Math.max(0, config.keepGenerations - 1)))
-				: priorHistory;
 
 		const totalStoredBytes = finalChunks.reduce((sum, c) => sum + c.dataBytes, 0);
 		// What the manifest records is what a wake downloads: the stored bytes after any reused chunk that was missing

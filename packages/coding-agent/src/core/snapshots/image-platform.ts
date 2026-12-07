@@ -2420,6 +2420,18 @@ export async function assertImageHostRoom(dir: string, imageBytes: number): Prom
 }
 
 /**
+ * What a save of the image at `imagePath` may write beside it, as `assertSaveRoom` reserves it: the diff of the image
+ * against its base, at most as large as the image's used blocks and never larger than `maxDiffBytes`. Undefined when
+ * there's no image to measure.
+ */
+export async function saveWriteBytes(imagePath: string, maxDiffBytes: number): Promise<number | undefined> {
+	const image = await lstat(imagePath).catch(() => undefined);
+	if (image === undefined) return undefined;
+	const usedBytes = image.blocks > 0 ? image.blocks * 512 : image.size;
+	return Math.min(usedBytes, maxDiffBytes);
+}
+
+/**
  * Refuses a save on macOS or Windows before it detaches the worktree when the disk that holds its image can't take what
  * the save writes there: the diff of the image against its base, at most as large as the image's used blocks and
  * never larger than `maxDiffBytes`, plus `IMAGE_HOST_SPARE_BYTES`. Those images grow as the worktree fills, and a
@@ -2434,10 +2446,8 @@ export async function assertSaveRoom(
 ): Promise<void> {
 	const detaches = platform === "darwin" || platform === "win32";
 	if (!detaches && platform !== "linux") return;
-	const image = await lstat(imagePath).catch(() => undefined);
-	if (image === undefined) return;
-	const usedBytes = image.blocks > 0 ? image.blocks * 512 : image.size;
-	const writes = Math.min(usedBytes, maxDiffBytes);
+	const writes = await saveWriteBytes(imagePath, maxDiffBytes);
+	if (writes === undefined) return;
 	const space = detaches
 		? await measureImageHostSpace(dirname(imagePath), writes)
 		: await measureLoopBackingSpace(dirname(imagePath), writes + IMAGE_HOST_SPARE_BYTES);

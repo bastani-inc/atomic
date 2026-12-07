@@ -1,6 +1,6 @@
 ### Added
 
-- `atomic snapshots save --full` (SDK `saveSnapshot({ full: true })`, `session.snapshots.save({ full: true })`, RPC `save_snapshot` with `full`) stores everything that changed since the base as one diff against it, not only what changed since the last save, and starts the chain's stack of layers over, even when nothing changed since the last save: once cleanup drops the older generations, no stored layer keeps data you've deleted since. It stores the image as it is, so trim the worktree's free space first (`sudo fstrim DIR` on Linux); other kept generations and chains keep their own copies.
+- `atomic snapshots save --full` (SDK `saveSnapshot({ full: true })`, `session.snapshots.save({ full: true })`, RPC `save_snapshot` with `full`) stores everything that changed since the base as one diff against it, not only what changed since the last save, and starts the chain's stack of layers over, even when nothing changed since the last save, so cleanup can then drop the older generations whose layers hold data you've deleted since. It erases nothing itself, and it stores the image as it is, so trim the worktree's free space first (`sudo fstrim DIR` on Linux); other kept generations and chains keep their own copies.
 
 ### Fixed
 
