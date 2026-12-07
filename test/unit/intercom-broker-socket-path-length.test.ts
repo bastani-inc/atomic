@@ -149,22 +149,27 @@ function runtimeDirWithSocketPathBytes(socketPathBytes: number): string {
 	assert.ok(remaining >= 0, "the temp directory leaves no room for this length");
 	const dir = join(base, `r${"r".repeat(remaining)}`);
 	makeDirectorySync(dir, { recursive: true });
+	// A folder its group can write must be sticky, so this one is not group-writable whatever the umask.
+	chmodSync(dir, 0o755);
 	return dir;
 }
 
-unixOnly("a per-user socket path at the limit is used, and one past it is refused, naming both paths (#5040)", () => {
+unixOnly("a per-user socket path at the limit is used, and one past it moves under /tmp (#5040)", () => {
 	const agentDir = agentDirWithSocketPathBytes(maxUnixSocketPathBytes("linux") + 1);
-	process.env.XDG_RUNTIME_DIR = runtimeDirWithSocketPathBytes(maxUnixSocketPathBytes("linux"));
+	const fitting = runtimeDirWithSocketPathBytes(maxUnixSocketPathBytes("linux"));
+	process.env.XDG_RUNTIME_DIR = fitting;
 	const atLimit = getBrokerSocketPath("linux", agentDir);
 	process.env.XDG_RUNTIME_DIR = runtimeDirWithSocketPathBytes(maxUnixSocketPathBytes("linux") + 1);
+	const pastLimit = getBrokerSocketPath("linux", agentDir);
 
 	assert.equal(Buffer.byteLength(atLimit), maxUnixSocketPathBytes("linux"));
-	assert.throws(
-		() => getBrokerSocketPath("linux", agentDir),
-		(error: Error) =>
-			error.message.includes(join(agentDir, "intercom", "broker.sock")) &&
-			error.message.includes(process.env.XDG_RUNTIME_DIR ?? "") &&
-			error.message.includes("107 bytes"),
+	assert.equal(dirname(atLimit), join(fitting, `atomic-intercom-${process.getuid?.()}`));
+	assert.equal(dirname(pastLimit), join("/tmp", `atomic-intercom-${process.getuid?.()}`));
+	assert.equal(basename(pastLimit), basename(atLimit), "named after the same agent directory");
+	const directory = lstatSync(dirname(pastLimit));
+	assert.deepEqual(
+		{ directory: directory.isDirectory(), uid: directory.uid, mode: directory.mode & 0o777 },
+		{ directory: true, uid: process.getuid?.(), mode: 0o700 },
 	);
 });
 
@@ -193,6 +198,30 @@ unixOnly("a per-user socket directory another user could enter is refused, namin
 	);
 });
 
+unixOnly(
+	"a per-user socket directory in a folder others can write is refused unless the folder is sticky, as /tmp is (#5040)",
+	() => {
+		const agentDir = agentDirWithSocketPathBytes(maxUnixSocketPathBytes("linux") + 1);
+		const shared = tempDir("5040-shared-");
+		process.env.XDG_RUNTIME_DIR = shared;
+		const refusal = (error: Error) =>
+			error.message.includes(`its folder ${shared}`) && error.message.includes("sticky");
+		try {
+			chmodSync(shared, 0o777);
+			assert.throws(() => getBrokerSocketPath("linux", agentDir), refusal, "every user can write it");
+			chmodSync(shared, 0o770);
+			assert.throws(() => getBrokerSocketPath("linux", agentDir), refusal, "its group can write it");
+			chmodSync(shared, 0o1777);
+			assert.equal(
+				dirname(getBrokerSocketPath("linux", agentDir)),
+				join(shared, `atomic-intercom-${process.getuid?.()}`),
+			);
+		} finally {
+			chmodSync(shared, 0o700);
+		}
+	},
+);
+
 unixOnly("a per-user socket directory that is a symbolic link is refused, naming it (#5040)", () => {
 	const agentDir = agentDirWithSocketPathBytes(maxUnixSocketPathBytes("linux") + 1);
 	const directory = join(runtimeDir, `atomic-intercom-${process.getuid?.()}`);
@@ -208,6 +237,25 @@ unixOnly("a per-user socket directory that is a symbolic link is refused, naming
 
 // Only root can give a directory to another user.
 const rootOnly = process.getuid?.() === 0 ? test : test.skip;
+// Root writes into a directory whatever its mode.
+const nonRootUnix = process.platform === "win32" || process.getuid?.() === 0 ? test.skip : test;
+
+nonRootUnix("a per-user socket directory that cannot be made is named with the system's reason (#5040)", () => {
+	const agentDir = agentDirWithSocketPathBytes(maxUnixSocketPathBytes("linux") + 1);
+	const readOnly = tempDir("5040-ro-");
+	chmodSync(readOnly, 0o500);
+	process.env.XDG_RUNTIME_DIR = readOnly;
+	try {
+		assert.throws(
+			() => getBrokerSocketPath("linux", agentDir),
+			(error: Error) =>
+				error.message.includes(join(readOnly, `atomic-intercom-${process.getuid?.()}`)) &&
+				error.message.includes("EACCES"),
+		);
+	} finally {
+		chmodSync(readOnly, 0o700);
+	}
+});
 
 rootOnly("a per-user socket directory another user owns is refused, naming it (#5040)", () => {
 	const agentDir = agentDirWithSocketPathBytes(maxUnixSocketPathBytes("linux") + 1);
@@ -297,6 +345,34 @@ unixOnly(
 
 		assert.equal(client.isConnected(), true);
 		assert.equal(broker.exitCode, null, "the broker must stay up");
+	},
+);
+
+/**
+ * A pool runner's: the agent, runtime and temp directories are all too deep for a socket path. The broker listens under
+ * /tmp, and a session finds it there.
+ */
+unixOnly(
+	"a broker starts and a session connects when its agent, runtime and temp directories are all too deep for a socket path",
+	async () => {
+		const agentDir = agentDirWithSocketPathBytes(maxUnixSocketPathBytes(process.platform) + 20);
+		const deep = runtimeDirWithSocketPathBytes(maxUnixSocketPathBytes(process.platform) + 20);
+		const directories: ProcessDirectories = { XDG_RUNTIME_DIR: deep, TMPDIR: deep };
+		const { broker, stderr } = spawnBroker(agentDir, undefined, { ...directories });
+		const socketPath = withDirectories(directories, () => chooseBrokerSocketPath(process.platform, agentDir));
+		try {
+			await waitUntilAnswering(broker, socketPath, stderr);
+			const session = await connectFrom(agentDir, directories, "pool-session");
+
+			assert.equal(dirname(socketPath), join("/tmp", `atomic-intercom-${process.getuid?.()}`));
+			assert.ok(Buffer.byteLength(socketPath) <= maxUnixSocketPathBytes(process.platform), socketPath);
+			assert.equal(session.isConnected(), true);
+			assert.equal(broker.exitCode, null, "the broker must stay up");
+		} finally {
+			// A broker that retires removes its socket, so /tmp keeps nothing of this test's.
+			broker.kill("SIGTERM");
+			await broker.exited;
+		}
 	},
 );
 
@@ -510,6 +586,10 @@ unixOnly(
 			chmodSync(terminalDirectory, 0o755);
 			ignored.openDirectory = resolvedFromService();
 			chmodSync(terminalDirectory, 0o700);
+			// A folder others can write without the sticky bit lets them replace the directory after it was checked.
+			chmodSync(dirname(terminalDirectory), 0o777);
+			ignored.openParent = resolvedFromService();
+			chmodSync(dirname(terminalDirectory), 0o700);
 			await new Promise<void>((resolve) => terminalServer.close(() => resolve()));
 			writeTextSync(terminalSocket, "");
 			ignored.notASocket = resolvedFromService();
@@ -524,6 +604,7 @@ unixOnly(
 				otherAgentDir: serviceSocket,
 				missingDirectory: serviceSocket,
 				openDirectory: serviceSocket,
+				openParent: serviceSocket,
 				notASocket: serviceSocket,
 			});
 		} finally {
