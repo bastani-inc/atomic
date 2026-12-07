@@ -15,6 +15,7 @@ import {
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { CHECKPOINT_BINDING_FILENAME } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import { loadNativeBlockdiff } from "../../packages/coding-agent/src/core/snapshots/native-blockdiff.js";
+import { MAX_STACK_LAYERS_WRITTEN } from "../../packages/coding-agent/src/core/snapshots/types.js";
 import { spawnSyncCollect } from "../helpers/runtime.js";
 import {
 	BLOCK,
@@ -131,32 +132,53 @@ const punchOrZero = (imagePath: string, offset: number) => {
 	if (punched.exitCode !== 0) writeImageBlock(imagePath, offset, 0);
 };
 
-describe.skipIf(process.platform !== "linux")("saves where the image folder can't clone files", () => {
-	test("store each save after the first as a layer against the copy the worktree keeps, and rebuild every generation", async (context) => {
-		const layers = await saveEachEdit(context, [
-			(image) => writeImageBlock(image, 40 * BLOCK, 0xa1, 3 * BLOCK),
-			(image) => writeImageBlock(image, 100 * BLOCK, 0xa2),
-			(image) => {
-				punchOrZero(image, 40 * BLOCK);
-				writeImageBlock(image, 2000 * BLOCK, 0xa3);
-			},
-			// Rewriting what the stack already holds grows it past twice its first layer: the save starts a new stack.
-			(image) => writeImageBlock(image, 100 * BLOCK, 0xa4),
-		]);
-		assert.deepEqual(layers, [1, 2, 3, 1]);
-	});
+// H-640: stacked saves are off in 0.11.0 (MAX_STACK_LAYERS_WRITTEN = 1); skip tests that assert stack depth > 1.
+const STACKING_DISABLED_H640 = MAX_STACK_LAYERS_WRITTEN < 2;
 
-	test("start a new stack when the stack would no longer fit in snapshots.maxDiffBytes", async (context) => {
-		// Each save rewrites a block the first one wrote: a full diff stays at three blocks, the stack grows by one each time.
-		const layers = await saveEachEdit(
-			context,
-			[
-				(image) => writeImageBlock(image, 40 * BLOCK, 0xb1, 3 * BLOCK),
-				(image) => writeImageBlock(image, 40 * BLOCK, 0xb2),
-				(image) => writeImageBlock(image, 41 * BLOCK, 0xb3),
-			],
-			{ maxDiffBytes: 4.5 * BLOCK },
-		);
-		assert.deepEqual(layers, [1, 2, 1]);
-	});
+describe.skipIf(process.platform !== "linux")("saves where the image folder can't clone files", () => {
+	test.skipIf(STACKING_DISABLED_H640)(
+		"store each save after the first as a layer against the copy the worktree keeps, and rebuild every generation",
+		async (context) => {
+			const layers = await saveEachEdit(context, [
+				(image) => writeImageBlock(image, 40 * BLOCK, 0xa1, 3 * BLOCK),
+				(image) => writeImageBlock(image, 100 * BLOCK, 0xa2),
+				(image) => {
+					punchOrZero(image, 40 * BLOCK);
+					writeImageBlock(image, 2000 * BLOCK, 0xa3);
+				},
+				// Rewriting what the stack already holds grows it past twice its first layer: the save starts a new stack.
+				(image) => writeImageBlock(image, 100 * BLOCK, 0xa4),
+			]);
+			assert.deepEqual(layers, [1, 2, 3, 1]);
+		},
+	);
+
+	test.skipIf(STACKING_DISABLED_H640)(
+		"start a new stack when the stack would no longer fit in snapshots.maxDiffBytes",
+		async (context) => {
+			// Each save rewrites a block the first one wrote: a full diff stays at three blocks, the stack grows by one each time.
+			const layers = await saveEachEdit(
+				context,
+				[
+					(image) => writeImageBlock(image, 40 * BLOCK, 0xb1, 3 * BLOCK),
+					(image) => writeImageBlock(image, 40 * BLOCK, 0xb2),
+					(image) => writeImageBlock(image, 41 * BLOCK, 0xb3),
+				],
+				{ maxDiffBytes: 4.5 * BLOCK },
+			);
+			assert.deepEqual(layers, [1, 2, 1]);
+		},
+	);
+
+	test.skipIf(!STACKING_DISABLED_H640)(
+		"store each save, including a second save, as one full diff against the base and rebuild every generation",
+		async (context) => {
+			const layers = await saveEachEdit(context, [
+				(image) => writeImageBlock(image, 40 * BLOCK, 0xc1, 3 * BLOCK),
+				(image) => writeImageBlock(image, 100 * BLOCK, 0xc2),
+				(image) => writeImageBlock(image, 200 * BLOCK, 0xc3),
+			]);
+			assert.deepEqual(layers, [1, 1, 1]);
+		},
+	);
 });

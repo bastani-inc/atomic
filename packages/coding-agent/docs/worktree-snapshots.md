@@ -49,6 +49,8 @@ Running `atomic snapshots status` in a folder that isn't a snapshot worktree yet
 
 ### How saves stack {#how-saves-stack}
 
+Stacked saves are off in 0.11.0: each save stores what changed since the base. Saving in layers returns in a later release.
+
 The following table shows the generations that six saves make in a new worktree on Linux with an XFS (`reflink=1`) image folder. Before each save, a 300 KB file of random bytes was added, so each layer holds about 300 KB. The **Stored** column is what `atomic snapshots list` prints for each generation: the stored size of the layer its own save wrote. A save can upload less, because a chunk that's already stored isn't uploaded again.
 
 | Generation | What its save wrote | Layers the generation is made of | Stored |

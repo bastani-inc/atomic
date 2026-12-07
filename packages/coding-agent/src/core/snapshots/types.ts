@@ -702,12 +702,11 @@ export const MAX_MANIFEST_JSON_BYTES = 16 * 1024 * 1024;
 export const MAX_MANIFEST_WRITE_BYTES = MAX_MANIFEST_JSON_BYTES - 64 * 1024;
 
 /**
- * Most layers a save stacks before it writes one diff against the base again; builds read up to MAX_STACK_LAYERS, so
- * this can rise to it without breaking older readers. 4 while a wake applies each layer after the first through a copy
- * of the whole image it rebuilt so far, which makes a wake's apply grow with the square of the depth on XFS (1.0,
- * 3.9, 13.6 and 36 s at depths 1, 2, 4 and 8).
+ * Most layers a save stacks before it writes one diff against the base again; builds read up to MAX_STACK_LAYERS (16),
+ * so existing stacked generations still restore. Set to 1 in this release so every save stores one diff against its
+ * base; saving in layers returns in a later release.
  */
-export const MAX_STACK_LAYERS_WRITTEN = 4;
+export const MAX_STACK_LAYERS_WRITTEN = 1;
 
 /**
  * Chunk size of a stacked save's own layer when its writes are scattered: the largest a reader accepts. A wake requests

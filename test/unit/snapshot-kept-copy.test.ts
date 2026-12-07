@@ -38,6 +38,7 @@ import {
 	resolveWorktreeStateDir,
 	saveSnapshot,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { MAX_STACK_LAYERS_WRITTEN } from "../../packages/coding-agent/src/core/snapshots/types.js";
 import { spawnSyncCollect } from "../helpers/runtime.js";
 import {
 	BLOCK,
@@ -635,7 +636,8 @@ describe("the copy a worktree keeps where its folder can't clone", () => {
 		assert.deepEqual(keptFiles(stateDir), []);
 	});
 
-	test.skipIf(process.platform === "win32")(
+	// H-640: stacked saves are off in 0.11.0 (MAX_STACK_LAYERS_WRITTEN = 1).
+	test.skipIf(process.platform === "win32" || MAX_STACK_LAYERS_WRITTEN < 2)(
 		"saveSnapshot falls back to a full diff without stacking when the kept parent changes mid-save",
 		async () => {
 			const sandbox = createSnapshotSandbox("atomic-parent-mid-save-");

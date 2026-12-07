@@ -597,7 +597,7 @@ If your `settings.json` contains snapshot or resume settings removed in 0.11.0, 
 - **`snapshots.maxFileBytes`, `snapshots.maxSnapshotBytes`:** Set `snapshots.imageSizeBytes` and `snapshots.maxDiffBytes`.
 - **`snapshots.exclude`:** Disk-image snapshots capture the entire image. Keep credentials outside the mounted image and optionally enable `snapshots.encryption`.
 - **`snapshots.baseFrom`:** Use `atomic snapshots base create`, `ensure`, or `seed` and `snapshots.baseCacheDir`.
-- **`snapshots.fullEvery`:** With Atomic's own mount on Linux and macOS, a save usually adds a layer on the last save and starts a new diff against the base automatically (see [How saves stack](/worktree-snapshots#how-saves-stack)); pass `--full` on `atomic snapshots save` to store one `.bdiff` against the base.
+- **`snapshots.fullEvery`:** Stacked saves are off in 0.11.0, so each save stores one `.bdiff` against its prepared base (saving in layers returns in a later release; see [How saves stack](/worktree-snapshots#how-saves-stack), and pass `--full` on `atomic snapshots save` when stacking is on).
 - **`snapshots.pool` (`maxIdlePerRepository`):** Worktree images live under `snapshots.imageDir`.
 - **`snapshots.autoCollect`, `snapshots.collectIntervalSeconds`:** Run `atomic snapshots cleanup` on an external schedule.
 - **`snapshots.graceSeconds`:** Pass `--grace SECONDS` to `atomic snapshots cleanup`.
