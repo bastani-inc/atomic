@@ -421,10 +421,159 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		const result = runWith(setup, 'run a; echo "status $?"; run a; echo "status $?"');
 
 		// The stub that calls the gone loader is in the replay file, which bash's message names.
-		const replay = setup?.prefix?.match(/^\. '([^']+)'/)?.[1];
+		const replay = setup?.prefix?.match(/'([^']+)'/)?.[1];
 		assert.ok(replay !== undefined, setup?.prefix);
 		assert.match(result.output, /^status 1\nstatus 127\n.+: line \d+: __atomic_load_functions: command not found\n$/);
 		assert.ok(result.output.includes(`\n${replay}: line `), result.output);
+		await files.dispose();
+	});
+
+	// root reads a file whatever its mode.
+	test.skipIf(process.getuid?.() === 0)(
+		"a deferred helper whose definitions can't be read fails once, without calling itself again",
+		async () => {
+			bashrc(["unset -f command_not_found_handle", "_a() { echo a; }", 'run() { "_$1"; }', ""].join("\n"));
+			const files = startupFiles();
+			const setup = await files.prepare("bash", undefined);
+			for (const name of readdirSync(sessionTemp))
+				if (name.startsWith("shell-startup-functions.sh")) chmodSync(join(sessionTemp, name), 0o000);
+
+			const result = runWith(setup, 'run a; echo "status $?"; run a; echo "status $?"');
+
+			assert.match(
+				result.output,
+				/^status 1\nstatus 127\n.+: line \d+: __atomic_load_functions: command not found\n$/,
+			);
+			await files.dispose();
+		},
+	);
+
+	test("startup files' own shopt, unset and . functions don't stop their definitions from loading or print into commands", async () => {
+		bashrc(
+			[
+				"shopt -s nullglob",
+				"shopt() { echo USER-SHOPT; }",
+				"unset() { echo USER-UNSET; }",
+				".() { echo USER-DOT; }",
+				"alias hi='echo hi'",
+				'_h_helper() { echo "deferred ran"; }',
+				'run() { "_$1_helper"; }',
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, "hi; run h");
+
+		assert.equal(setup?.notice, undefined);
+		assert.equal(result.output, "hi\ndeferred ran\n");
+		await files.dispose();
+	});
+
+	test("a command traced from its first line traces none of the definitions it loads, and stays traced", async () => {
+		bashrc(
+			[
+				"unset -f command_not_found_handle",
+				"alias quiet='echo ALIAS-MARKER'",
+				"never() { echo TOP-MARKER; }",
+				'_h_helper() { echo "deferred ran"; }',
+				"_unused_helper() { echo DEFERRED-MARKER; }",
+				'run() { "_$1_helper"; }',
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+		const env = environment();
+		setup?.applyEnvironment(env);
+		// The trace goes to stdout, past the stderr each load silences.
+		Object.assign(env, { SHELLOPTS: "xtrace", BASH_XTRACEFD: "1" });
+
+		const result = spawnSync("/bin/bash", ["-c", `${setup?.prefix}\ntrue; run h`], {
+			env,
+			cwd: sandbox,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+
+		assert.equal(result.status, 0, `${result.stdout}${result.stderr}`);
+		for (const marker of ["ALIAS-MARKER", "TOP-MARKER", "DEFERRED-MARKER"])
+			assert.ok(!result.stdout.includes(marker), `${marker} traced:\n${result.stdout}`);
+		assert.match(result.stdout, /^\+ true$/m);
+		assert.match(result.stdout, /^deferred ran$/m);
+		assert.match(result.stdout, /^\++ echo 'deferred ran'$/m);
+		// The loader's own steps stay out of the trace too: only the stub's call, the test and `set +x` that stop tracing.
+		for (const step of ["_ran=1", "unset -f", "builtin . ", "[[ 0 == 0 ]]"])
+			assert.ok(!result.stdout.includes(step), `${step} traced:\n${result.stdout}`);
+		await files.dispose();
+	});
+
+	test("a `set` function of the startup files doesn't keep a traced command tracing what it loads", async () => {
+		bashrc(
+			[
+				"set() { :; }",
+				'_h_helper() { echo "deferred ran"; }',
+				"_unused_helper() { echo DEFERRED-MARKER; }",
+				'run() { "_$1_helper"; }',
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+		const env = environment();
+		setup?.applyEnvironment(env);
+		Object.assign(env, { SHELLOPTS: "xtrace", BASH_XTRACEFD: "1" });
+
+		const result = spawnSync("/bin/bash", ["-c", `${setup?.prefix}\nrun h`], {
+			env,
+			cwd: sandbox,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+
+		assert.equal(result.status, 0, `${result.stdout}${result.stderr}`);
+		assert.ok(!result.stdout.includes("DEFERRED-MARKER"), result.stdout);
+		assert.match(result.stdout, /^deferred ran$/m);
+		await files.dispose();
+	});
+
+	test("a traced command whose `builtin` can't stop tracing loads no deferred definitions", async () => {
+		bashrc(
+			[
+				'_h_helper() { echo "deferred ran"; }',
+				"_unused_helper() { echo DEFERRED-MARKER; }",
+				'run() { "_$1_helper"; }',
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+		const env = environment();
+		setup?.applyEnvironment(env);
+		// The trace goes to stdout, past the stderr each load silences.
+		env.BASH_XTRACEFD = "1";
+
+		const result = spawnSync(
+			"/bin/bash",
+			["-c", `${setup?.prefix}\nbuiltin() { :; }; set -x; run h; echo "status $?"`],
+			{ env, cwd: sandbox, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+		);
+
+		assert.ok(!`${result.stdout}${result.stderr}`.includes("DEFERRED-MARKER"), result.stderr);
+		assert.ok(!result.stdout.includes("deferred ran"), result.stdout);
+		assert.match(result.stdout, /^status 1$/m);
+		await files.dispose();
+	});
+
+	test("a command under set -u whose `builtin` does nothing gets a failed helper call, not a stopped shell", async () => {
+		bashrc(['_h_helper() { echo "deferred ran"; }', 'run() { "_$1_helper"; }', ""].join("\n"));
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, 'set -u; builtin() { :; }; run h; echo "status $?"');
+
+		assert.equal(result.output, "status 1\n");
 		await files.dispose();
 	});
 
