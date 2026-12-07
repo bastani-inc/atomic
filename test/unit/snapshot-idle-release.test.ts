@@ -166,12 +166,14 @@ async function worktree(controller: SnapshotMountController, { host = false }: {
 		compression: "none" as const,
 		...(host ? { mountController: controller } : {}),
 	};
+	// The stand-in makes the base image, as Atomic's own controller here: named to the build, it needs no mkfs.xfs.
 	const prepared = await prepareSnapshotBase({
 		imageSizeBytes: snapshots.imageSizeBytes,
 		envHash: "sha256:idle-release-test",
 		snapshots,
 		agentDir,
 		env: {},
+		mountController: controller,
 	});
 	const cwd = join(root, "work");
 	const init = await initSnapshotWorktree({
