@@ -382,6 +382,15 @@ describe("zstd file compression", () => {
 				feeder.once("exit", (code) => reject(new Error(`the feeder exited (${code}) before it wrote`)));
 			});
 			try {
+				// A feeder that never started would leave the decompression waiting to open the pipe.
+				await within(
+					new Promise<void>((resolve, reject) => {
+						feeder.once("spawn", resolve);
+						feeder.once("error", reject);
+					}),
+					10_000,
+					"the feeder's start",
+				);
 				const outDir = join(dir, "out");
 				mkdirSync(outDir);
 				const stop = new AbortController();
