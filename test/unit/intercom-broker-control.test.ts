@@ -18,6 +18,7 @@ import { openNodeSqliteDatabase } from "@bastani/atomic/storage";
 import { afterAll, beforeAll, describe, onTestFinished, test, vi } from "vitest";
 import { IntercomClient } from "../../packages/intercom/broker/client.js";
 import {
+	BROKER_STOP_TIMEOUT_MS,
 	expectedBrokerStorage,
 	queryIntercomBroker,
 	readLiveBrokers,
@@ -54,6 +55,14 @@ const BROKER_WAIT_MS = 60_000;
 const BROKER_SCENARIO_TIMEOUT_MS = 180_000;
 /** How long a status that came back without the peer count waits before it is asked again. */
 const STATUS_RETRY_INTERVAL_MS = 200;
+/**
+ * How many brokers a scenario starts, at most, before one registers its session. A broker that has had no session for its
+ * idle window retires, so a broker that this process or the broker itself was too busy to register the session on in time
+ * is gone, and the scenario starts another, as a session that finds no broker does.
+ */
+const BROKER_STARTS = 3;
+/** What a broker logs as it retires for want of a session (`scheduleShutdownCheck` in `broker/broker.ts`). */
+const IDLE_RETIREMENT = /No sessions connected for \d+ms since the last connection, shutting down/;
 
 const repoRoot = resolve(import.meta.dirname, "../..");
 const extensionDir = join(repoRoot, "packages/intercom");
@@ -93,7 +102,7 @@ function socketAnswers(agentDir: string): Promise<boolean> {
 	});
 }
 
-/** Start the real broker for `agentDir`, its stderr in the agent directory's `broker.log`, as a session spawns it. */
+/** Start the real broker for `agentDir`, its output in the agent directory's `broker.log`, as a session spawns it. */
 async function startBroker(fixture: IntercomBrokerFixture): Promise<ChildProcess> {
 	const logFd = openSync(join(fixture.agentDir, "intercom", "broker.log"), "w");
 	let broker: ChildProcess;
@@ -105,7 +114,7 @@ async function startBroker(fixture: IntercomBrokerFixture): Promise<ChildProcess
 				PI_CODING_AGENT_DIR: undefined,
 				ATOMIC_STORAGE: undefined,
 			},
-			stdio: ["ignore", "ignore", logFd],
+			stdio: ["ignore", logFd, logFd],
 		});
 		fixture.trackBroker(broker);
 	} finally {
@@ -119,6 +128,38 @@ async function startBroker(fixture: IntercomBrokerFixture): Promise<ChildProcess
 		{ timeout: BROKER_WAIT_MS, interval: 20 },
 	);
 	return broker;
+}
+
+/**
+ * Start the real broker and register session `name` on it. The broker retires once it has had no session for its idle
+ * window since its last connection, here the start's own check that it answers. A broker that retired before it
+ * registered the session is replaced, as a session that finds no broker starts one; any other failure fails the scenario.
+ */
+async function startBrokerWithSession(
+	fixture: IntercomBrokerFixture,
+	name: string,
+): Promise<{ readonly broker: ChildProcess; readonly session: net.Socket }> {
+	for (let start = 1; ; start += 1) {
+		const broker = await startBroker(fixture);
+		try {
+			return { broker, session: await connectSession(fixture.agentDir, name) };
+		} catch (error) {
+			if (start === BROKER_STARTS || !(await retiredIdle(broker, fixture.agentDir))) throw error;
+		}
+	}
+}
+
+/** Whether `broker` exited, within a stop's bound, because it had no session for its idle window. */
+async function retiredIdle(broker: ChildProcess, agentDir: string): Promise<boolean> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	await Promise.race([
+		exited(broker),
+		new Promise<void>((resolveWait) => {
+			timer = setTimeout(resolveWait, BROKER_STOP_TIMEOUT_MS);
+		}),
+	]);
+	clearTimeout(timer);
+	return broker.exitCode === 0 && IDLE_RETIREMENT.test(brokerLog(agentDir));
 }
 
 /**
@@ -145,27 +186,46 @@ function startLegacyBroker(fixture: IntercomBrokerFixture): ChildProcess {
 	return legacy;
 }
 
-/** A registered session over the raw protocol; it keeps an idle broker from retiring until it closes. */
+/**
+ * A registered session over the raw protocol; it keeps an idle broker from retiring until it closes. It fails when the
+ * connection fails, closes or is refused before the broker registers it, or the broker doesn't answer within
+ * {@link BROKER_WAIT_MS}.
+ */
 async function connectSession(agentDir: string, name: string): Promise<net.Socket> {
 	const socket = net.connect(getBrokerSocketPath(process.platform, agentDir));
 	socket.on("error", () => {});
-	const registered = new Promise<void>((resolveRegistered, reject) => {
-		socket.on(
-			"data",
-			createMessageReader((message) => {
-				if (typeof message === "object" && message !== null && !Array.isArray(message)) {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		await new Promise<void>((resolveRegistered, reject) => {
+			timer = setTimeout(
+				() => reject(new Error(`The broker did not register session ${name} within ${BROKER_WAIT_MS} ms`)),
+				BROKER_WAIT_MS,
+			);
+			socket.once("error", reject);
+			socket.once("close", () => reject(new Error(`The broker closed session ${name} before registering it`)));
+			socket.on(
+				"data",
+				createMessageReader((message) => {
+					if (typeof message !== "object" || message === null || Array.isArray(message)) return;
 					if (message.type === "registered") resolveRegistered();
-				}
-			}, reject),
-		);
-	});
-	await new Promise<void>((resolveConnected) => socket.once("connect", () => resolveConnected()));
-	const now = Date.now();
-	writeMessage(socket, {
-		type: "register",
-		session: { name, cwd: root, model: "control-test", pid: process.pid, startedAt: now, lastActivity: now },
-	});
-	await registered;
+					else if (message.type === "registration_failed")
+						reject(new Error(`The broker refused session ${name}: ${JSON.stringify(message)}`));
+				}, reject),
+			);
+			socket.once("connect", () => {
+				const now = Date.now();
+				writeMessage(socket, {
+					type: "register",
+					session: { name, cwd: root, model: "control-test", pid: process.pid, startedAt: now, lastActivity: now },
+				});
+			});
+		});
+	} catch (error) {
+		socket.destroy();
+		throw error;
+	} finally {
+		clearTimeout(timer);
+	}
 	return socket;
 }
 
@@ -183,8 +243,7 @@ test(
 	"a broker without shared storage logs and reports multi-node routing off (#3856)",
 	async () => {
 		const fixture = fixtureFor(agentDirectory("single"));
-		await startBroker(fixture);
-		const keeper = await connectSession(fixture.agentDir, "keeper");
+		const { session: keeper } = await startBrokerWithSession(fixture, "keeper");
 		fixture.onCleanup(() => {
 			keeper.destroy();
 		});
@@ -212,8 +271,7 @@ describe("brokers sharing a SQLite selection", () => {
 		first = fixtureFor(agentDirectory("first", settings));
 		second = fixtureFor(agentDirectory("second", settings));
 		for (const fixture of [first, second]) {
-			await startBroker(fixture);
-			const keeper = await connectSession(fixture.agentDir, `keeper-${fixture === first ? "a" : "b"}`);
+			const { session: keeper } = await startBrokerWithSession(fixture, `keeper-${fixture === first ? "a" : "b"}`);
 			fixture.onCleanup(() => {
 				keeper.destroy();
 			});
@@ -356,11 +414,10 @@ test(
 	"restart stops a broker without sessions and reports that none restarted it (#3857)",
 	async () => {
 		const fixture = fixtureFor(agentDirectory("idle"));
-		const broker = await startBroker(fixture);
-		assert.ok(broker.pid !== undefined);
 		// A broker without sessions retires a few seconds after its last connection, and keeping its pid can take longer
 		// than that on a loaded Windows machine: a session keeps it running meanwhile.
-		const keeper = await connectSession(fixture.agentDir, "keeper");
+		const { broker, session: keeper } = await startBrokerWithSession(fixture, "keeper");
+		assert.ok(broker.pid !== undefined);
 		fixture.onCleanup(() => {
 			keeper.destroy();
 		});
@@ -388,10 +445,9 @@ test(
 	"restart waits for a reconnecting session to start a new broker and reports it (#3857)",
 	async () => {
 		const fixture = fixtureFor(agentDirectory("restart"));
-		const before = await startBroker(fixture);
-		assert.ok(before.pid !== undefined);
 		// Connected first, so the broker does not retire for want of a session while its pid is being kept.
-		const session = await connectSession(fixture.agentDir, "reconnecting");
+		const { broker: before, session } = await startBrokerWithSession(fixture, "reconnecting");
+		assert.ok(before.pid !== undefined);
 		onTestFinished(await keepProcessPid(before));
 		// A real session reconnects through `spawnBrokerIfNeeded` once its broker is gone; this one starts the broker itself.
 		let after: Promise<ChildProcess> | undefined;
@@ -421,9 +477,8 @@ test(
 	"restart waits its default time for a session to start a new broker (#3857)",
 	async () => {
 		const fixture = fixtureFor(agentDirectory("restart-default"));
-		const before = await startBroker(fixture);
+		const { broker: before, session } = await startBrokerWithSession(fixture, "reconnecting");
 		assert.ok(before.pid !== undefined);
-		const session = await connectSession(fixture.agentDir, "reconnecting");
 		onTestFinished(await keepProcessPid(before));
 		// A stand-in that starts in a moment once a real session would first reconnect, so the restart's own default wait
 		// decides, not the time a broker start takes.
