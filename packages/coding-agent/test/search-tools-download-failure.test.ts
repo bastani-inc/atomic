@@ -73,19 +73,28 @@ describe("search tools when their managed tool cannot be downloaded (#4389)", ()
 	});
 
 	it.each([
-		["grep", "ripgrep (rg) is not available and could not be downloaded"],
-		["find", "fd is not available and could not be downloaded"],
-	] as const)("%s keeps its plain error when no download was tried", async (toolName, message) => {
-		vi.stubEnv(ENV_OFFLINE, "1");
-		const call =
-			toolName === "grep"
-				? grep.execute("grep-offline", { pattern: "needle", path: workDir, literal: true })
-				: find.execute("find-offline", { paths: ["**/*.txt"] });
+		[
+			"grep",
+			"Atomic runs this search with ripgrep (`rg`), which isn't installed, and Atomic didn't download it (ripgrep not found. Offline mode enabled, skipping download). Install ripgrep so `rg` is on PATH, for example with `brew install ripgrep` on macOS or `sudo apt install ripgrep` on Debian and Ubuntu, then search again.",
+		],
+		[
+			"find",
+			"Atomic runs this search with `fd`, which isn't installed, and Atomic didn't download it (fd not found. Offline mode enabled, skipping download). Install fd so `fd` or `fdfind` is on PATH, for example with `brew install fd` on macOS or `sudo apt install fd-find` on Debian and Ubuntu, then search again.",
+		],
+	] as const)(
+		"%s keeps its plain error, with how to install the tool, when no download was tried",
+		async (toolName, message) => {
+			vi.stubEnv(ENV_OFFLINE, "1");
+			const call =
+				toolName === "grep"
+					? grep.execute("grep-offline", { pattern: "needle", path: workDir, literal: true })
+					: find.execute("find-offline", { paths: ["**/*.txt"] });
 
-		const error = await call.catch((caught: Error) => caught);
+			const error = await call.catch((caught: Error) => caught);
 
-		assert.ok(!isManagedToolError(error));
-		assert.equal(error.message, message);
-		assert.equal(vi.mocked(fetch).mock.calls.length, 0);
-	});
+			assert.ok(!isManagedToolError(error));
+			assert.equal(error.message, message);
+			assert.equal(vi.mocked(fetch).mock.calls.length, 0);
+		},
+	);
 });

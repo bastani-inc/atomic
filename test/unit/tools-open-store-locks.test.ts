@@ -1,12 +1,26 @@
 import assert from "node:assert/strict";
-import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	linkSync,
+	mkdirSync,
+	readFileSync,
+	renameSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { open } from "node:fs/promises";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, test } from "vitest";
 import type { SqliteDatabase } from "../../packages/coding-agent/src/core/storage/database.js";
 import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
 import { createEditToolDefinition } from "../../packages/coding-agent/src/core/tools/edit.js";
+import { createFindToolDefinition } from "../../packages/coding-agent/src/core/tools/find.js";
 import { createGrepToolDefinition } from "../../packages/coding-agent/src/core/tools/grep.js";
+import { PersistedOutputFile } from "../../packages/coding-agent/src/core/tools/persisted-output-file.js";
 import { createReadToolDefinition } from "../../packages/coding-agent/src/core/tools/read.js";
+import { createSearchToolDefinition } from "../../packages/coding-agent/src/core/tools/search.js";
 import { createWriteToolDefinition } from "../../packages/coding-agent/src/core/tools/write.js";
 import { makeTempDirectory, removeTempDirectory, spawnSyncCollect } from "../helpers/runtime.js";
 
@@ -116,6 +130,56 @@ test.runIf(posixLocks)(
 	},
 );
 
+/**
+ * A git repository beside the store's folder, holding a text file with a match, a `.gitignore` that is a symbolic link
+ * to the store's `-shm` and, in a folder below, an `.ignore` that is a hard link to it: files a search walker reads by
+ * itself.
+ */
+function repositoryWithIgnoreFilesLinkingStore(storeDir: string): string {
+	const repository = join(storeDir, "..", "repository");
+	mkdirSync(join(repository, ".git"), { recursive: true });
+	mkdirSync(join(repository, "nested"));
+	writeFileSync(join(repository, "notes.txt"), "a needle in the notes\n");
+	writeFileSync(join(repository, "nested", "more.txt"), "a needle further down\n");
+	symlinkSync(join(storeDir, "store.sqlite-shm"), join(repository, ".gitignore"));
+	linkSync(join(storeDir, "store.sqlite-shm"), join(repository, "nested", ".ignore"));
+	return repository;
+}
+
+test.runIf(posixLocks)("grep and find keep the store's locks when ignore files link to its -shm (#7493)", async () => {
+	const { dir, database } = await folderWithOpenStore();
+	const repository = repositoryWithIgnoreFilesLinkingStore(dir);
+	let found = "";
+	let paths = "";
+	await database.transaction(async (transaction) => {
+		await transaction.run("INSERT INTO items VALUES (?)", 2);
+		found = text(
+			await createGrepToolDefinition(repository).execute(
+				"open-store-ignore-grep",
+				{ pattern: "needle", path: repository },
+				undefined,
+				undefined,
+				{} as never,
+			),
+		);
+		paths = text(
+			await createFindToolDefinition(repository).execute(
+				"open-store-ignore-find",
+				{ paths: ["**/*.txt"] },
+				undefined,
+				undefined,
+				{} as never,
+			),
+		);
+		assert.equal(writeWaitsForLock(join(dir, "store.sqlite")), true);
+		if (process.platform === "linux") assert.equal(holdsLockOn(join(dir, "store.sqlite-shm")), true);
+	});
+	assert.match(found, /notes\.txt:1: a needle in the notes/);
+	assert.match(found, /more\.txt:1: a needle further down/);
+	assert.match(paths, /notes\.txt/);
+	assert.match(paths, /more\.txt/);
+});
+
 test.runIf(posixLocks)(
 	"reading a hard link to this process's open store's -shm named like a database is refused and keeps the store's locks (#7493)",
 	async () => {
@@ -155,7 +219,7 @@ test.runIf(posixLocks)(
 				undefined,
 				{} as never,
 			),
-			/renamed\.bin is the file of a SQLite database that this Atomic process has open, .*`sqlite3 -readonly '.*renamed\.bin'` in bash/,
+			/^(?!.*sqlite3).*renamed\.bin is open in this Atomic process while it has SQLite databases open/,
 		);
 		const output = text(
 			await createGrepToolDefinition(dir).execute(
@@ -174,10 +238,7 @@ test.runIf(posixLocks)(
 				() => assert.fail("reading the -shm was not refused"),
 				(error: Error) => error.message,
 			);
-		assert.match(
-			refusal,
-			/store\.sqlite-shm is the -shm file of a SQLite database that this Atomic process has open/,
-		);
+		assert.match(refusal, /store\.sqlite-shm is open in this Atomic process while it has SQLite databases open/);
 		assert.doesNotMatch(refusal, /store\.sqlite[^-]/);
 	},
 );
@@ -219,7 +280,7 @@ test.runIf(posixLocks)(
 				undefined,
 				{} as never,
 			),
-			/moved\.bin is open in this Atomic process/,
+			/^(?!.*bash).*moved\.bin is open in this Atomic process/,
 		);
 		const replacement = text(
 			await createReadToolDefinition(dir).execute(
@@ -245,6 +306,110 @@ test.runIf(posixLocks)(
 			assert.equal(lockedBefore, true);
 			assert.equal(holdsLockOn(join(dir, "moved.bin")), true);
 		}
+	},
+);
+
+test.runIf(posixLocks)(
+	"a renamed -shm stays protected when a file this process holds open is linked at its old name (#7493)",
+	async () => {
+		const { dir } = await folderWithOpenStore();
+		renameSync(join(dir, "store.sqlite-shm"), join(dir, "moved.bin"));
+		const held = await open(join(dir, "held.txt"), "w+");
+		cleanups.push(() => held.close());
+		linkSync(join(dir, "held.txt"), join(dir, "store.sqlite-shm"));
+		await assert.rejects(
+			createReadToolDefinition(dir).execute(
+				"open-store-moved-held",
+				{ path: "moved.bin" },
+				undefined,
+				undefined,
+				{} as never,
+			),
+			/moved\.bin is open in this Atomic process/,
+		);
+		if (process.platform === "linux") assert.equal(holdsLockOn(join(dir, "moved.bin")), true);
+	},
+);
+
+test.runIf(posixLocks)(
+	"the output file of a command still running reads as usual while a store is open (#7493)",
+	async () => {
+		const { dir } = await folderWithOpenStore();
+		const output = await PersistedOutputFile.create(join(dir, "command-output.txt"));
+		cleanups.push(() => output.close());
+		await createReadToolDefinition(dir).execute(
+			"open-store-output",
+			{ path: "command-output.txt" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+	},
+);
+
+test.runIf(posixLocks)(
+	"a SQLite selector on this process's open store is refused with a sqlite3 command on the store (#7493)",
+	async () => {
+		const { dir } = await folderWithOpenStore();
+		for (const path of ["store.sqlite:items", "store.sqlite"])
+			await assert.rejects(
+				createReadToolDefinition(dir).execute("open-store-selector", { path }, undefined, undefined, {} as never),
+				/store\.sqlite is the file of the SQLite database .*store\.sqlite that this Atomic process has open, .*`sqlite3 -readonly '.*store\.sqlite'` in bash/,
+				path,
+			);
+	},
+);
+
+test.runIf(posixLocks)(
+	"reading a database outside the workspace names a sqlite3 command: on the open store's own path, or none for another database (#7493)",
+	async () => {
+		const { dir } = await folderWithOpenStore();
+		const workspace = join(dir, "..", "elsewhere");
+		mkdirSync(workspace);
+		const other = new DatabaseSync(join(dir, "..", "other.sqlite"));
+		other.exec("CREATE TABLE t (n INTEGER)");
+		other.close();
+		const read = (path: string) =>
+			createReadToolDefinition(workspace).execute("open-store-outside", { path }, undefined, undefined, {} as never);
+		await assert.rejects(
+			read(join(dir, "store.sqlite")),
+			/store\.sqlite is the file of the SQLite database .*store\.sqlite that this Atomic process has open, .*`sqlite3 -readonly '.*store\.sqlite'` in bash/,
+		);
+		await assert.rejects(
+			read(join(dir, "..", "other.sqlite")),
+			/^Error: SQLite selector escapes the workspace: .*other\.sqlite\. Read a database outside the workspace from another process instead, such as `sqlite3 -readonly` through the bash tool, or read Atomic's own sessions through `history:\/\/sessions`\.$/,
+		);
+	},
+);
+
+test.runIf(posixLocks)(
+	"reading the store's -shm through local:// or a search of its lines is refused and keeps the store's locks (#7493)",
+	async () => {
+		const { dir, database } = await folderWithOpenStore();
+		await database.transaction(async (transaction) => {
+			await transaction.run("INSERT INTO items VALUES (?)", 2);
+			await assert.rejects(
+				createReadToolDefinition(dir).execute(
+					"open-store-local",
+					{ path: "local://store.sqlite-shm" },
+					undefined,
+					undefined,
+					{} as never,
+				),
+				/store\.sqlite-shm is the -shm file of the SQLite database .*store\.sqlite that this Atomic process has open/,
+			);
+			await assert.rejects(
+				createSearchToolDefinition(dir).execute(
+					"open-store-search-lines",
+					{ pattern: "a", paths: "store.sqlite-shm:1-3" },
+					undefined,
+					undefined,
+					{} as never,
+				),
+				/store\.sqlite-shm is the -shm file of the SQLite database .*store\.sqlite that this Atomic process has open/,
+			);
+			assert.equal(writeWaitsForLock(join(dir, "store.sqlite")), true);
+		});
 	},
 );
 
