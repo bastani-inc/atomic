@@ -489,7 +489,7 @@ async function holdsExactReadOnlyBase(
 			throw unsafeFetchFolder(
 				dirname(output),
 				`Atomic may not look inside "${dirname(output)}" to see whether "${basename(output)}" is there`,
-				`Give yourself search permission on it (\`chmod u+x -- ${shellWord(dirname(output))}\`), or use another folder`,
+				`If you own it, give yourself search permission on it (\`chmod u+x -- ${shellWord(dirname(output))}\`); otherwise use a folder you can search`,
 			);
 		}
 		throw error;

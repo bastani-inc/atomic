@@ -523,7 +523,7 @@ describe("fetching the base a host expects", () => {
 			mkdirSync(sealed);
 			chmodSync(sealed, 0o600);
 			const output = join(sealed, "b.img");
-			const refusal = `Atomic may not look inside "${sealed}" to see whether "b.img" is there, so Atomic can't place a fetched base in "${sealed}" and vouch for it. Give yourself search permission on it (\`chmod u+x -- '${sealed}'\`), or use another folder.`;
+			const refusal = `Atomic may not look inside "${sealed}" to see whether "b.img" is there, so Atomic can't place a fetched base in "${sealed}" and vouch for it. If you own it, give yourself search permission on it (\`chmod u+x -- '${sealed}'\`); otherwise use a folder you can search.`;
 			try {
 				await assert.rejects(
 					fetchSnapshotBase({
