@@ -154,8 +154,9 @@ async function headReadJustBeforeASave() {
 	const generations = (await listSnapshotGenerations({ ...a, chain: "c1" })).generations;
 	const second = generations.find((g) => g.generation === 2);
 	assert.ok(second, "generation 2 is listed");
+	const secondManifest = readFileSync(join(store, second.manifestKey), "utf8");
 	rmSync(join(store, second.manifestKey));
-	return { root, store, headPath, staleHead, secondSnapshot: second.snapshotId };
+	return { root, store, headPath, staleHead, secondSnapshot: second.snapshotId, secondManifest };
 }
 
 describe("a restore whose head read was overtaken by a save and a cleanup", () => {
@@ -199,6 +200,35 @@ describe("a restore whose head read was overtaken by a save and a cleanup", () =
 		assert.ok(error instanceof SnapshotError, String(error));
 		assert.equal(error.code, "corrupt");
 		assert.match(error.message, /its manifest is missing from storage/u);
+	}, 120_000);
+
+	test("reads it again too when the head's manifest is there but a chunk of it is gone", async () => {
+		const env = await headReadJustBeforeASave();
+		// Put generation 2's manifest back, so only a chunk it names is missing.
+		writeFileSync(join(env.store, "manifests", `${env.secondSnapshot}.json`), env.secondManifest);
+		const manifest = JSON.parse(env.secondManifest) as { diff: { chunks: { dataKey: string }[] } };
+		for (const chunk of manifest.diff.chunks) rmSync(join(env.store, chunk.dataKey), { force: true });
+		staleRead.of = { path: env.headPath, from: env.staleHead, reads: [true] };
+		const restored = await restoreSnapshot({ ...machineIn(env.root, env.store, "b"), chain: "c1" });
+		assert.equal(restored.status, "restored", JSON.stringify(restored));
+		if (restored.status !== "restored") return;
+		assert.equal(restored.generation, 3);
+		assert.equal(blockByte(restored.imagePath, 1), 0x13);
+	}, 120_000);
+
+	test("reads it again once only when a chunk is gone: a second read still behind is reported as the missing chunk", async () => {
+		const env = await headReadJustBeforeASave();
+		writeFileSync(join(env.store, "manifests", `${env.secondSnapshot}.json`), env.secondManifest);
+		const manifest = JSON.parse(env.secondManifest) as { diff: { chunks: { dataKey: string }[] } };
+		for (const chunk of manifest.diff.chunks) rmSync(join(env.store, chunk.dataKey), { force: true });
+		staleRead.of = { path: env.headPath, from: env.staleHead, reads: [true, false, true] };
+		const error = await restoreSnapshot({ ...machineIn(env.root, env.store, "b"), chain: "c1" }).then(
+			() => assert.fail("the restore went ahead"),
+			(caught: unknown) => caught,
+		);
+		assert.ok(error instanceof SnapshotError, String(error));
+		assert.equal(error.code, "corrupt");
+		assert.match(error.message, /is missing from storage/u);
 	}, 120_000);
 
 	test("reads it again once only: a second read still behind is reported as the missing manifest", async () => {
