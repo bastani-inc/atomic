@@ -521,13 +521,15 @@ function deferredLoaderName(definitions: ShellDefinitions): string {
 /**
  * The file a command reads when it first calls a deferred function: their definitions, read with extglob on as the
  * other functions are, which replace the stubs. It runs after the startup files' functions and aliases are defined, so
- * its own commands go through `\builtin`.
+ * its own commands go through `\builtin`. Its last line sets the loader's guard to 0, which is how the loader learns
+ * the whole file ran.
  */
 export function renderDeferredBashFunctions(definitions: ShellDefinitions, options: { isolate: boolean }): string {
 	return [
 		"\\builtin shopt -q extglob || { __atomic_extglob_off=1; \\builtin shopt -s extglob; }",
 		...deferredBashFunctions(definitions).map((fn) => definitionLine(fn.definition, options.isolate)),
 		`[[ -z $\{__atomic_extglob_off-} ]] || \\builtin shopt -u extglob; \\builtin unset __atomic_extglob_off`,
+		`${deferredLoaderName(definitions)}_ran=0`,
 		"",
 	].join("\n");
 }
@@ -552,18 +554,20 @@ export function renderBashReplay(definitions: ShellDefinitions, options: BashRep
 		// The loader runs once and removes itself: a stub its file does not replace then fails, instead of calling itself.
 		// It turns tracing off first and reads its file only once tracing is off (see {@link bashUntraced}). A traced
 		// command then shows the stub's call, bash's `case` before `builtin set +x` and that command, and after a failed
-		// load its final `[[ ]]`; a load that succeeds turns tracing back on as its last step. It keeps its state in its
-		// own positional parameters, which nothing outside it sees: the trace flag, the status, and the text of its file.
-		// It reads and evaluates that text only when {@link bashEvalIsOwn} holds where it runs, so no function gets the
-		// text; otherwise, as when the startup files or the command disabled `eval`, it sources the file with `.`. Startup
-		// files can define `eval`, `.`, `unset` or `set` functions, so it calls those through `builtin`; its once-only guard
-		// and its status come from an assignment and `[[ ]]`, which no function can replace.
+		// load its final `[[ ]]`; a load that succeeds turns tracing back on as its last step. Which branch of its `case`
+		// runs records whether tracing was on. Its state is its guard variable, set only by assignments: 1 while it loads,
+		// 0 once its file's last line ran, and 2 once a call has returned that success, so a later call fails. A `builtin`
+		// function that passes `set` on would set its own positional parameters, not the loader's, so it keeps none. It
+		// reads and evaluates its file only when {@link bashEvalIsOwn} holds where it runs, so no function gets the text;
+		// otherwise, as when the startup files or the command disabled `eval`, it sources the file with `.`. Startup files
+		// can define `eval`, `.`, `unset` or `set` functions, so it calls those through `builtin`; its status comes from
+		// `[[ ]]`, which no function can replace.
 		if (file !== undefined && deferred.size > 0) {
 			const ran = `${loader}_ran`;
 			const path = posixQuote(file);
-			const read = `if ${bashEvalIsOwn("builtin", loader)}; then { builtin set -- "$\{1-}" 1 "$(< ${path})"; } 2>/dev/null; if [[ -n $\{3-} ]]; then { builtin eval "$3"; } 2>/dev/null; builtin set -- "$\{1-}" "$?"; fi; else builtin . ${path} 2>/dev/null; builtin set -- "$\{1-}" "$?"; fi`;
+			const load = `[[ -n $\{${ran}-} ]] || { ${ran}=1; builtin unset -f ${loader}; if ${bashEvalIsOwn("builtin", loader)}; then { builtin eval "$(< ${path})"; } 2>/dev/null; else builtin . ${path} 2>/dev/null; fi; }`;
 			lines.push(
-				`${loader}() { case $- in *x*) builtin set +x; builtin set -- x 1 ;; *) builtin set -- '' 1 ;; esac; case $- in *x*) ;; *) [[ -n $\{${ran}-} ]] || { ${ran}=1; builtin unset -f ${loader}; ${read}; } ;; esac; if [[ $\{2-} == 0 ]]; then [[ $\{1-} != x ]] || builtin set -x; else [[ $\{1-} != x ]] || builtin set -x; [[ $\{2-} == 0 ]]; fi; }`,
+				`${loader}() { case $- in *x*) builtin set +x; case $- in *x*) ;; *) ${load} ;; esac; if [[ $\{${ran}-} == 0 ]]; then ${ran}=2; builtin set -x; else builtin set -x; [[ $\{${ran}-} == 0 ]]; fi ;; *) ${load}; [[ $\{${ran}-} == 0 ]] && ${ran}=2 ;; esac; }`,
 			);
 		}
 		// The startup files' functions are defined from here on, so Atomic's own commands go through `\builtin`.

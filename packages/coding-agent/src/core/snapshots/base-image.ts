@@ -526,30 +526,6 @@ export async function loadBaseRefFromStore(
 	return base;
 }
 
-/**
- * Why a base's image object isn't in `store`. An encrypted store names data objects by its key, so under another key it
- * looks for another name. When that key can't read the base's record either, the refusal says so, naming the key the
- * base was written with and the setting to pass it in. Otherwise the object is missing from the store.
- */
-async function missingBaseObject(
-	store: SnapshotObjectStore,
-	base: Pick<BlockdiffImageBaseRef, "baseId" | "compactKey">,
-	signal: AbortSignal | undefined,
-): Promise<Error> {
-	try {
-		await readBaseRefFromStore(store, base.baseId, signal);
-	} catch (error) {
-		if ((isSnapshotStoreError(error) || error instanceof SnapshotError) && error.code === "invalid-setting") {
-			return error;
-		}
-	}
-	return new SnapshotError({
-		code: "base-unavailable",
-		message: `Base image object "${base.compactKey}" for base "${base.baseId}" is missing from ${store.url}.`,
-		retryable: false,
-	});
-}
-
 /** Reads and validates `bases/<baseId>.json`, or returns `undefined` when the store has no such record. */
 async function readBaseRefFromStore(
 	store: SnapshotObjectStore,
@@ -579,7 +555,7 @@ async function readBaseRefFromStore(
 		throw error;
 	}
 	if (!raw) return undefined;
-	const withoutKey = readWithoutKeyRefusal(raw, store.url, store.ownKeySetting);
+	const withoutKey = readWithoutKeyRefusal(raw, store.url);
 	if (withoutKey !== undefined) {
 		throw new SnapshotError({
 			code: "invalid-setting",
@@ -837,7 +813,13 @@ export async function ensureLocalBaseImage(
 	const authorizeCacheHit = async (): Promise<void> => {
 		if (!store.usesHostCredential) return;
 		const remoteMeta = await store.head(base.compactKey, { signal: options.signal });
-		if (!remoteMeta) throw await missingBaseObject(store, base, options.signal);
+		if (!remoteMeta) {
+			throw new SnapshotError({
+				code: "base-unavailable",
+				message: `Base image object "${base.compactKey}" for base "${base.baseId}" is missing from snapshot storage.`,
+				retryable: false,
+			});
+		}
 		if (remoteMeta.size !== base.compactBytes || (remoteMeta.sha256 && remoteMeta.sha256 !== base.compactSha256)) {
 			throw corruptBase(
 				`Base image object "${base.compactKey}" for base "${base.baseId}" does not match its recorded size or checksum in storage.`,
@@ -926,7 +908,13 @@ export async function ensureLocalBaseImage(
 					`with SHA-256 ${base.compactSha256} its record names: ${error.summary}`,
 			);
 		}
-		if (!found) throw await missingBaseObject(store, base, options.signal);
+		if (!found) {
+			throw new SnapshotError({
+				code: "base-unavailable",
+				message: `Base image object "${base.compactKey}" for base "${base.baseId}" is missing from snapshot storage.`,
+				retryable: false,
+			});
+		}
 		// The store checked the bytes against `compactSha256`; the record's length is checked here, before decoding.
 		const downloadedBytes = (await stat(downloadedPath)).size;
 		if (downloadedBytes !== base.compactBytes) {

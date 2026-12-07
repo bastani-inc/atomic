@@ -50,6 +50,7 @@ function makeState(overrides: Partial<ChatSessionHostOpts> = {}): ChatSessionHos
 	};
 	return new ChatSessionHostState(opts, {
 		renderEntry: (): Component => new Text("", 0, 0),
+		redrawKept: () => {},
 		transcriptCacheKey: () => "",
 	});
 }

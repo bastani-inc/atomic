@@ -60,6 +60,7 @@ test("chat-session paste separates Finder file paths from adjacent text", async 
 		{ style, editorTheme, isStreaming: () => false },
 		{
 			renderEntry: (): Component => ({ render: () => [], invalidate: () => {} }),
+			redrawKept: () => {},
 			transcriptCacheKey: () => "",
 		},
 	);

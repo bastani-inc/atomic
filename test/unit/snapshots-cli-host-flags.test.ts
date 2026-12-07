@@ -277,35 +277,6 @@ describe("atomic snapshots host: the flags a host passes", () => {
 		assert.deepEqual(calls.restore, []);
 	});
 
-	it("init, save, restore and rollback take the document's and the base store's key files, given in full from where they ran", async () => {
-		for (const command of [
-			["init", "--base", "b1", "--worktree", join(tempDir, "slot")],
-			["save", "--worktree", join(tempDir, "slot")],
-			["restore", "--into", join(tempDir, "slot")],
-			["rollback", "--generation", "1", "--worktree", join(tempDir, "slot")],
-		]) {
-			const result = await run([
-				...command,
-				"--encryption-key-file",
-				"keys/snapshot.key",
-				"--base-encryption-key-file",
-				"keys/base.key",
-			]);
-			const recorded = calls[command[0] as keyof typeof calls].at(-1) as { cli?: Record<string, unknown> };
-			assert.ok(recorded, `${command[0]} ran: ${result.stderr}`);
-			assert.deepEqual(
-				recorded.cli?.encryption,
-				{ mode: "aes-256-gcm", keyFile: resolve(tempDir, "keys/snapshot.key") },
-				command[0],
-			);
-			assert.deepEqual(
-				recorded.cli?.baseEncryption,
-				{ mode: "aes-256-gcm", keyFile: resolve(tempDir, "keys/base.key") },
-				command[0],
-			);
-		}
-	});
-
 	for (const flag of ["--head-must-be", "--expect-generation"]) {
 		it(`init ${flag} other than 0 is a usage error`, async () => {
 			const result = await run(["init", "--base", "b1", "--worktree", join(tempDir, "slot"), flag, "2"]);
@@ -433,8 +404,6 @@ describe("atomic snapshots without host: the user commands", () => {
 		["--expect-raw-sha256", "a".repeat(64)],
 		["--expect-compact-sha256", "b".repeat(64)],
 		["--scan-secrets-file", "scan.json"],
-		["--encryption-key-file", "snapshot.key"],
-		["--base-encryption-key-file", "base.key"],
 		["--json-events"],
 		["--turn", "t1"],
 		["--helper-base-id", "hb1"],

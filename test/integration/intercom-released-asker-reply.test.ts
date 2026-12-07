@@ -3,6 +3,7 @@ import type { ChildProcess } from "node:child_process";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
+import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -16,6 +17,10 @@ brokerFixture.overrideAgentDir();
 const { getBrokerSocketPath } = await import("../../packages/intercom/broker/paths.js");
 const { getJitiCliPath } = await import("../../packages/intercom/broker/spawn.js");
 const { IntercomClient } = await import("../../packages/intercom/broker/client.js");
+const { createMessageReader } = await import("../../packages/intercom/broker/framing.js");
+const { RECIPIENT_RECEIPT_TIMEOUT_MS, SEND_RESPONSE_TIMEOUT_MS } = await import(
+	"../../packages/intercom/retry-policy.js"
+);
 
 type Client = InstanceType<typeof IntercomClient>;
 type Message = import("../../packages/intercom/types.js").Message;
@@ -438,6 +443,120 @@ test(
 		assert.equal((await released.owner.brokerStatus())?.heldSends, 0, "a late confirmation leaves nothing behind");
 		released.call.abort();
 		assert.equal(await outcome(released.wait), "rejected:Cancelled");
+	},
+	STALLED_OWNER_TEST_TIMEOUT_MS,
+);
+
+test(
+	"a reply handed to a released subagent's owner tells its sender the broker answers within the owner's confirmation wait, so a late answer still settles the call (#4326)",
+	async () => {
+		let replierClient: Client | undefined;
+		const released = await releaseAsker(
+			"held-answer",
+			peerAsk("replier-held-answer"),
+			async () => {
+				const made = await peerReplier("replier-held-answer")();
+				replierClient = made.client;
+				return made;
+			},
+			"reserve-first",
+		);
+		assert.ok(replierClient);
+		// What the broker writes to the replier's connection, as its client reads it.
+		const frames: Array<Record<string, unknown>> = [];
+		(replierClient as unknown as { socket: net.Socket }).socket.on(
+			"data",
+			createMessageReader(
+				(message) => {
+					if (typeof message === "object" && message !== null && !Array.isArray(message))
+						frames.push(message as Record<string, unknown>);
+				},
+				() => undefined,
+			),
+		);
+		const handed: ReleasedChildReply[] = [];
+		released.owner.on("released_child_reply", (notice: ReleasedChildReply) => handed.push(notice));
+		const messageId = randomUUID();
+		const reply = replierClient.send(released.childSessionId, {
+			text: "held answer",
+			messageId,
+			replyTo: released.questionId,
+			requirePendingReply: true,
+			expectedRecipientId: released.childSessionId,
+		});
+		await vi.waitFor(() => assert.equal(handed.length, 1), WAIT);
+		// The owner has RECIPIENT_RECEIPT_TIMEOUT_MS to confirm, so the call waits that long, and more, for the broker's
+		// answer rather than its own shorter deadline: a broker slowed past that deadline still settles it.
+		await vi.waitFor(
+			() =>
+				assert.deepEqual(
+					frames
+						.filter((frame) => frame.type === "send_held" && frame.messageId === messageId)
+						.map((frame) => frame.timeoutMs),
+					[RECIPIENT_RECEIPT_TIMEOUT_MS],
+				),
+			WAIT,
+		);
+		assert.equal(released.owner.acknowledgeReleasedChildReply(handoffAt(handed, 0), true), true);
+		const settled = await reply;
+		assert.equal(settled.delivered, true, settled.reason);
+		released.call.abort();
+	},
+	REAL_BROKER_TEST_TIMEOUT_MS,
+);
+
+// Windows can't stop a process and let it go on later.
+test.skipIf(process.platform === "win32")(
+	"a reply whose owner never confirms it is answered uncertain even when the broker is held up past the call's own deadline (#4326)",
+	async () => {
+		let replierClient: Client | undefined;
+		const released = await releaseAsker(
+			"held-up-broker",
+			peerAsk("replier-held-up-broker"),
+			async () => {
+				const made = await peerReplier("replier-held-up-broker")();
+				replierClient = made.client;
+				return made;
+			},
+			"reserve-first",
+		);
+		assert.ok(replierClient);
+		const brokerPid = broker?.pid;
+		assert.ok(brokerPid !== undefined);
+		const handed: ReleasedChildReply[] = [];
+		released.owner.on("released_child_reply", (notice: ReleasedChildReply) => handed.push(notice));
+		const sent = performance.now();
+		// Observed from the start, so a call that fails while the broker is stopped is seen as failed, not as unhandled.
+		const outcome = replierClient
+			.send(released.childSessionId, {
+				text: "never confirmed",
+				replyTo: released.questionId,
+				requirePendingReply: true,
+				expectedRecipientId: released.childSessionId,
+			})
+			.then(
+				(result) => ({ result }),
+				(error: unknown) => ({ error }),
+			);
+		await vi.waitFor(() => assert.equal(handed.length, 1), WAIT);
+		// A busy machine holds the broker up from before the owner's confirmation wait ends until after the call's own
+		// deadline: the broker's "uncertain" comes only then.
+		await sleep(Math.max(0, RECIPIENT_RECEIPT_TIMEOUT_MS - 2_000 - (performance.now() - sent)));
+		const stoppedAt = performance.now() - sent;
+		// The broker armed its confirmation timer after the reply was sent, so it can't have fired yet.
+		assert.ok(stoppedAt < RECIPIENT_RECEIPT_TIMEOUT_MS - 500, `stopped ${Math.round(stoppedAt)} ms after the reply`);
+		process.kill(brokerPid, "SIGSTOP");
+		try {
+			await sleep(Math.max(0, SEND_RESPONSE_TIMEOUT_MS + 1_000 - (performance.now() - sent)));
+		} finally {
+			process.kill(brokerPid, "SIGCONT");
+		}
+		assert.ok(performance.now() - sent > SEND_RESPONSE_TIMEOUT_MS, "held up past the call's own deadline");
+		const settled = await outcome;
+		assert.ok("result" in settled, `the call failed: ${"error" in settled ? String(settled.error) : ""}`);
+		assert.equal(settled.result.delivered, false);
+		assert.match(settled.result.reason ?? "", /uncertain/);
+		released.call.abort();
 	},
 	STALLED_OWNER_TEST_TIMEOUT_MS,
 );
