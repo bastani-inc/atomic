@@ -13,8 +13,9 @@ import type { SessionEntry } from "../src/core/session-manager-types.ts";
 import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.ts";
 import { completeSessionForkStream } from "../src/core/storage/session/branch-fork-source.ts";
 import { sessionResumeOf } from "../src/core/storage/session/session-resume.ts";
-import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.ts";
+import { SESSION_ENTRY_CHUNK_BYTES, SqlSessionStore } from "../src/core/storage/session/sql-session-store.ts";
 import type { SessionRecordHeader } from "../src/core/storage/session/types.ts";
+import type { SqliteDatabase } from "../src/core/storage/sqlite.ts";
 
 /** The most appends an index of a few kilobytes falls behind before an append writes it again. */
 const SMALL_INDEX_LAG = 16;
@@ -43,7 +44,8 @@ function normalized(value: unknown): string {
 
 async function session() {
 	const directory = mkdtempSync(join(tmpdir(), "atomic-resume-index-column-"));
-	const database = await openNodeSqliteDatabase(join(directory, "sessions.sqlite"));
+	const path = join(directory, "sessions.sqlite");
+	const database = await openNodeSqliteDatabase(path);
 	const store = await SqlSessionStore.open(database);
 	cleanups.push(async () => {
 		await store.close();
@@ -142,13 +144,19 @@ async function session() {
 		cleanups.push(() => opened.close());
 		return opened;
 	};
+	/** Another connection to the same file, as another process has. */
+	const connect = async (options?: { readonly readOnly: true }) => {
+		const connection = await openNodeSqliteDatabase(path, options);
+		cleanups.push(() => connection.close());
+		return connection;
+	};
 	/** Drops the stored index, so the next resume rebuilds it from every entry. */
 	const dropIndex = () =>
 		database.run(
 			"UPDATE session_sessions SET resume_index = NULL, summary_state = json_remove(summary_state, '$.resumeAt', '$.resumeBytes') WHERE id = ?",
 			header.id,
 		);
-	return { database, store, header, entries, kinds, append, row, reader, dropIndex };
+	return { database, store, header, entries, kinds, append, row, reader, connect, dropIndex };
 }
 
 /** Appends `steps` random batches of every kind of entry the resume index folds, calling `check` after each. */
@@ -288,4 +296,128 @@ test("a row whose summary state names no seq for the column is read without the 
 		header.id,
 	);
 	assert.equal(normalized(await (await reader()).readResume(header.id)), normalized(sessionResumeOf(header, entries)));
+}, 60_000);
+
+test("a column whose index is not the one the summary state names is read as no index (#7111)", async () => {
+	const fixture = await session();
+	const { database, header, entries, kinds, append, row, reader } = fixture;
+	await append([kinds.child(1, "running")]);
+	const at = (await row()).state.resumeAt as number;
+	assert.equal(at, entries.length - 1, "the stored index is one append behind");
+	// The column claims to fold the entry after the seq the state names, which it doesn't.
+	await database.run(
+		"UPDATE session_sessions SET resume_index = json_set(resume_index, '$.seq', ?) WHERE id = ?",
+		at + 1,
+		header.id,
+	);
+	assert.equal(normalized(await (await reader()).readResume(header.id)), normalized(sessionResumeOf(header, entries)));
+}, 60_000);
+
+test("a resume read outside a transaction never folds entries of a session that replaced the one it read (#7111)", async () => {
+	const fixture = await session();
+	const { store, header, entries, kinds, append, row, connect, dropIndex } = fixture;
+	await append([kinds.child(1, "running")]);
+	// A rebuild saves an index that holds the first child, which the next append leaves one entry behind.
+	await dropIndex();
+	await (await fixture.reader()).readResume(header.id);
+	await append([kinds.child(2, "running")]);
+	assert.equal((await row()).state.resumeAt, entries.length - 1, "the stored index is one append behind");
+	const connection = await connect();
+	const resumer = await SqlSessionStore.open(connection);
+	cleanups.push(() => resumer.close());
+	// Another process replaces the session with as many entries, right after the resume read its row: the same first
+	// entry, a message under the second entry's ID where the first child was, and a child after it, as an append after
+	// the second would add. Its only child is the third entry.
+	const [start, second] = entries as [SessionEntry, SessionEntry];
+	const replacement = [
+		start,
+		{ ...kinds.user(100), id: second.id, parentId: start.id },
+		{ ...kinds.child(6, "running"), parentId: second.id },
+	];
+	const get = connection.get.bind(connection);
+	let replaced = false;
+	connection.get = (async (sql: string, ...params: never[]) => {
+		const found = await get(sql, ...params);
+		if (!replaced && sql.startsWith("SELECT header_json,last_seq,summary_state,revision")) {
+			replaced = true;
+			await store.replace(header.id, header, replacement, { expectSeq: entries.length });
+		}
+		return found;
+	}) as typeof connection.get;
+	const cut = await resumer.readChildCatalogCut(header.id);
+	assert.ok(replaced, "the session was replaced during the read");
+	const fresh = await SqlSessionStore.open(await connect());
+	cleanups.push(() => fresh.close());
+	const expected = await fresh.readChildCatalogCut(header.id);
+	assert.deepEqual(expected.seqs, [3], "the replacement's only child");
+	assert.equal(normalized(cut), normalized(expected));
+}, 60_000);
+
+test("an append by another store past an entry stored in chunks folds the stored index as a fresh read does (#7111)", async () => {
+	const fixture = await session();
+	const { header, entries, kinds, append, row, connect } = fixture;
+	const long = kinds.user(1);
+	(long as { message: { content: { text: string }[] } }).message.content[0]!.text = "x".repeat(
+		3 * SESSION_ENTRY_CHUNK_BYTES,
+	);
+	await append([long, kinds.child(1, "running")]);
+	assert.ok(
+		entries.length - ((await row()).state.resumeAt as number) >= 2,
+		"the long entry is after the stored index",
+	);
+	const other = await SqlSessionStore.open(await connect());
+	cleanups.push(() => other.close());
+	const next = [kinds.child(2, "running")];
+	await other.append(header.id, next, { expectSeq: entries.length });
+	entries.push(...next);
+	const fresh = await SqlSessionStore.open(await connect());
+	cleanups.push(() => fresh.close());
+	const expected = normalized(sessionResumeOf(header, entries));
+	assert.equal(normalized(await other.readResume(header.id)), expected, "the store that appended");
+	assert.equal(normalized(await fresh.readResume(header.id)), expected, "a fresh store");
+}, 60_000);
+
+/** Leaves the database as an earlier build set it up: no `resume_index` column, and no seq of one in any state. */
+async function asEarlierBuildLeftIt(database: SqliteDatabase): Promise<void> {
+	await database.run(
+		"UPDATE session_sessions SET summary_state = json_remove(summary_state, '$.resumeAt', '$.resumeBytes')",
+	);
+	await database.exec("ALTER TABLE session_sessions DROP COLUMN resume_index");
+}
+
+async function hasResumeIndexColumn(database: SqliteDatabase): Promise<boolean> {
+	return (
+		(await database.get("SELECT name FROM pragma_table_info('session_sessions') WHERE name = 'resume_index'")) !==
+		undefined
+	);
+}
+
+test("stores that open a database an earlier build set up at the same time each add or find the column, and resume its sessions (#7111)", async () => {
+	const fixture = await session();
+	const { database, header, entries, kinds, append, connect } = fixture;
+	for (let n = 0; n < 5; n++) await append([kinds.user(n), kinds.child(n, "running")]);
+	await asEarlierBuildLeftIt(database);
+	const [first, second] = await Promise.all([connect(), connect()]);
+	const stores = await Promise.all([SqlSessionStore.open(first), SqlSessionStore.open(second)]);
+	for (const opened of stores) cleanups.push(() => opened.close());
+	assert.ok(await hasResumeIndexColumn(first), "the column was added");
+	for (const [n, opened] of stores.entries()) {
+		const next = [kinds.child(10 + n, "running")];
+		await opened.append(header.id, next, { expectSeq: entries.length });
+		entries.push(...next);
+	}
+	const expected = normalized(sessionResumeOf(header, entries));
+	for (const opened of stores) assert.equal(normalized(await opened.readResume(header.id)), expected);
+}, 60_000);
+
+test("a read-only store on a database an earlier build set up resumes its sessions without the column (#7111)", async () => {
+	const fixture = await session();
+	const { database, header, entries, kinds, append, connect } = fixture;
+	for (let n = 0; n < 5; n++) await append([kinds.user(n), kinds.child(n, "running")]);
+	await asEarlierBuildLeftIt(database);
+	const connection = await connect({ readOnly: true });
+	const readOnly = await SqlSessionStore.open(connection);
+	cleanups.push(() => readOnly.close());
+	assert.equal(normalized(await readOnly.readResume(header.id)), normalized(sessionResumeOf(header, entries)));
+	assert.equal(await hasResumeIndexColumn(database), false, "a read-only open adds no column");
 }, 60_000);

@@ -456,8 +456,8 @@ function resumeIndexLag(bytes: number | undefined): number {
 
 /**
  * The newest resume index stored for a session whose last entry is `lastSeq`: one current in its summary state, as an
- * older build keeps it, else the one in its `resume_index` column, folded through an earlier seq, when that index is of
- * the session's generation `epoch`. Undefined when neither is.
+ * older build keeps it, else the one in its `resume_index` column, folded through an earlier seq, when that index is the
+ * one the state names (`resumeAt`), of the session's generation `epoch`. Undefined when neither is.
  */
 function storedResumeIndex(
 	state: StoredSummaryState,
@@ -473,7 +473,8 @@ function storedResumeIndex(
 		return undefined;
 	}
 	const seq = (parsed as { readonly seq?: unknown } | null)?.seq;
-	if (typeof seq !== "number" || seq > lastSeq || !isSessionResumeIndex(parsed, seq)) return undefined;
+	if (typeof seq !== "number" || seq !== state.resumeAt || seq > lastSeq || !isSessionResumeIndex(parsed, seq))
+		return undefined;
 	return state.epoch === undefined || parsed.epoch === state.epoch ? parsed : undefined;
 }
 
@@ -5379,13 +5380,16 @@ $grant$`);
 	/**
 	 * The resume index of `row`, `sessionId`'s row as read in transaction `tx`, as of its last entry: the one this store
 	 * holds for the row's revision, else the stored one, folded forward over the entries after it where the
-	 * `resume_index` column holds an earlier fold (#7111). Undefined when only a rebuild gives it.
+	 * `resume_index` column holds an earlier fold (#7111). Undefined when only a rebuild gives it. With `outsideSnapshot`,
+	 * where `tx` reads each statement in a snapshot of its own, a folded index counts only once the row is found as it was
+	 * after the entries were read: a session replaced meanwhile could have had them read from its next generation.
 	 */
 	private async currentResumeIndex(
 		tx: SqliteExecutor,
 		sessionId: string,
 		row: ResumeRow,
 		state: StoredSummaryState,
+		outsideSnapshot = false,
 	): Promise<SessionResumeIndex | undefined> {
 		const lastSeq = Number(row.last_seq);
 		// The row is the one this store's last write left, unless another writer rewrote its state in place since.
@@ -5412,7 +5416,15 @@ $grant$`);
 		);
 		if (stored === undefined || stored.seq === lastSeq) return stored;
 		const folded = await this.foldForward(tx, sessionId, stored, lastSeq);
-		if (folded !== undefined) this.cacheResumeIndex(sessionId, row.revision, folded);
+		if (folded === undefined) return undefined;
+		if (outsideSnapshot) {
+			const now = await tx.get<SqliteRow & { revision: string; last_seq: number }>(
+				`SELECT revision,last_seq FROM ${this.tables.sessions} WHERE id = ?`,
+				sessionId,
+			);
+			if (now?.revision !== row.revision || Number(now.last_seq) !== lastSeq) return undefined;
+		}
+		this.cacheResumeIndex(sessionId, row.revision, folded);
 		return folded;
 	}
 
@@ -5609,7 +5621,7 @@ $grant$`);
 			this.noteForked(undefined, sessionId, row.forked);
 			const lastSeq = Number(row.last_seq);
 			const state = JSON.parse(row.summary_state) as StoredSummaryState;
-			const currentIndex = await this.currentResumeIndex(this.database, sessionId, row, state);
+			const currentIndex = await this.currentResumeIndex(this.database, sessionId, row, state, true);
 			const limit = throughSeq ?? lastSeq;
 			if (limit > lastSeq) throw new SessionConflictError(sessionId, limit, lastSeq);
 			const selected =
