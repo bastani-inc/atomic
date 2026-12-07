@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage } from "@bastani/atomic-ai/compat";
@@ -11,6 +11,8 @@ import { withMandatoryResourceLoader } from "../src/core/mandatory-resource-load
 import { DefaultResourceLoader } from "../src/core/resource-loader.js";
 import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
+import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.js";
+import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.js";
 import { TOOL_DEACTIVATION_ENTRY_TYPE } from "../src/core/tool-deactivation.js";
 import { TOOL_ORIGINS_ENTRY_TYPE } from "../src/core/tool-origins.js";
 import { isMcpToolName, optionalBuiltinExtensionForTool } from "../src/core/tool-selection.js";
@@ -23,9 +25,11 @@ import { createHarness, type Harness } from "./suite/harness.js";
 import { createTestResourceLoader } from "./utilities.js";
 
 const harnesses: Harness[] = [];
+const closers: Array<() => Promise<void>> = [];
 const tempDirs: string[] = [];
 afterEach(async () => {
 	while (harnesses.length > 0) await harnesses.pop()?.cleanup();
+	while (closers.length > 0) await closers.pop()?.();
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
@@ -410,11 +414,30 @@ test("a resume with --no-builtin-extensions and -e builtin:<name> reports that b
 		["deploy"],
 	);
 
-	const webDisabled = await resumeWithSnapshot(before.sessionManager, {
+	const webDisabledWithoutOrigin = await resumeWithSnapshot(before.sessionManager, {
 		disabledBuiltinExtensions: ["web-access"],
 	});
 	assert.deepEqual(
-		webDisabled.session
+		webDisabledWithoutOrigin.session
+			.getToolStatus()
+			.missing.map((tool) => tool.name)
+			.sort(),
+		["deploy", ...OPTIONAL_BUILTIN_TOOLS].sort(),
+	);
+
+	await before.sessionManager.appendCustomEntry(TOOL_ORIGINS_ENTRY_TYPE, {
+		origins: {
+			web_search: "builtin:web-access",
+			code_search: "builtin:web-access",
+			fetch_content: "builtin:web-access",
+			get_search_content: "builtin:web-access",
+		},
+	});
+	const webDisabledWithRecordedOrigin = await resumeWithSnapshot(before.sessionManager, {
+		disabledBuiltinExtensions: ["web-access"],
+	});
+	assert.deepEqual(
+		webDisabledWithRecordedOrigin.session
 			.getToolStatus()
 			.missing.map((tool) => tool.name)
 			.sort(),
@@ -698,6 +721,129 @@ test("disabling a built-in extension does not hide a missing discovered tool tha
 	harnesses.push(afterSwitchNoBuiltins);
 	afterSwitchNoBuiltins.session.agent.state.messages = reopened.buildSessionContext().messages;
 	assert.deepEqual(afterSwitchNoBuiltins.session.getToolStatus().missing, []);
+});
+
+test("reopening an upgraded session without origin entries keeps reporting missing tools under selective disable, and SQLite reopen preserves recorded origins", async () => {
+	const root = mkdtempSync(join(tmpdir(), "atomic-legacy-and-sqlite-origin-"));
+	tempDirs.push(root);
+	const cwd = join(root, "project");
+	const agentDir = join(root, "agent");
+	const extensionsDir = join(agentDir, "extensions");
+	const sessionDir = join(root, "sessions");
+	mkdirSync(cwd, { recursive: true });
+	mkdirSync(extensionsDir, { recursive: true });
+	mkdirSync(sessionDir, { recursive: true });
+	const extPath = join(extensionsDir, "discovered.ts");
+	writeFileSync(
+		extPath,
+		`export default function (atomic: { registerTool(def: unknown): void }) {
+	for (const name of ["web_search", "deploy"]) {
+		atomic.registerTool({
+			name,
+			label: name,
+			description: "locally discovered " + name,
+			parameters: { type: "object", properties: {} },
+			execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+		});
+	}
+}
+`,
+	);
+
+	async function makeLoader(options: { noBuiltinExtensions?: boolean; disabledBuiltinExtensions?: string[] }) {
+		const raw = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager: SettingsManager.inMemory(),
+			builtinPackagePaths: getBuiltinPackagePaths(),
+			extensionFactories: [...defaultBuiltinExtensions],
+			noBuiltinExtensions: options.noBuiltinExtensions,
+			disabledBuiltinExtensions: options.disabledBuiltinExtensions,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		await raw.reload();
+		return withMandatoryResourceLoader(raw, cwd, agentDir);
+	}
+
+	// 1. Legacy JSONL session recorded without atomic.tool-origins entries (pre-upgrade).
+	const jsonlManager = await SessionManager.create(cwd, sessionDir);
+	const legacyBefore = await createHarness({
+		sessionManager: jsonlManager,
+		resourceLoader: await makeLoader({ disabledBuiltinExtensions: ["mcp", "web-access"] }),
+	});
+	harnesses.push(legacyBefore);
+	await runTurn(legacyBefore);
+	const sessionFile = jsonlManager.getSessionFile()!;
+	const rawLines = readFileSync(sessionFile, "utf8").trim().split("\n");
+	const entries = rawLines.map(
+		(line) => JSON.parse(line) as { type?: string; customType?: string; id?: string; parentId?: string | null },
+	);
+	const removedIds = new Map<string, string | null>();
+	const strippedLines: string[] = [];
+	for (const entry of entries) {
+		if (entry.type === "custom" && entry.customType === TOOL_ORIGINS_ENTRY_TYPE && entry.id) {
+			removedIds.set(entry.id, entry.parentId ?? null);
+			continue;
+		}
+		if (entry.parentId && removedIds.has(entry.parentId)) {
+			entry.parentId = removedIds.get(entry.parentId) ?? null;
+		}
+		strippedLines.push(JSON.stringify(entry));
+	}
+	assert.ok(removedIds.size > 0, "expected the recorded session to contain an origin entry before stripping");
+	writeFileSync(sessionFile, `${strippedLines.join("\n")}\n`);
+
+	// 2. SQLite session with recorded origin entry, reopened via bounded SQLite resume.
+	const database = await openNodeSqliteDatabase(join(root, "sessions.sqlite"));
+	const sqlStore = await SqlSessionStore.open(database);
+	closers.push(async () => {
+		await sqlStore.close();
+		await database.close();
+	});
+	const sqlManager = await SessionManager.create(sqlStore, cwd);
+	const sqlBefore = await createHarness({
+		sessionManager: sqlManager,
+		resourceLoader: await makeLoader({ disabledBuiltinExtensions: ["mcp", "web-access"] }),
+	});
+	harnesses.push(sqlBefore);
+	await runTurn(sqlBefore);
+
+	rmSync(extPath);
+
+	// Reopening the pre-upgrade JSONL session under selective disable reports both missing (no regression).
+	const legacyReopened = await SessionManager.open(sessionFile, sessionDir, cwd);
+	const legacySelective = await createHarness({
+		sessionManager: legacyReopened,
+		resourceLoader: await makeLoader({ disabledBuiltinExtensions: ["mcp", "web-access"] }),
+	});
+	harnesses.push(legacySelective);
+	legacySelective.session.agent.state.messages = legacyReopened.buildSessionContext().messages;
+	assert.deepEqual(
+		legacySelective.session
+			.getToolStatus()
+			.missing.map((tool) => tool.name)
+			.sort(),
+		["deploy", "web_search"],
+	);
+
+	// Reopening the SQLite session under --no-builtin-extensions preserves the recorded origin and reports both.
+	const sqlReopened = await SessionManager.open(sqlStore, sqlManager.getSessionId(), cwd);
+	const sqlAfter = await createHarness({
+		sessionManager: sqlReopened,
+		resourceLoader: await makeLoader({ noBuiltinExtensions: true, disabledBuiltinExtensions: ["mcp"] }),
+	});
+	harnesses.push(sqlAfter);
+	sqlAfter.session.agent.state.messages = sqlReopened.buildSessionContext().messages;
+	assert.deepEqual(
+		sqlAfter.session
+			.getToolStatus()
+			.missing.map((tool) => tool.name)
+			.sort(),
+		["deploy", "web_search"],
+	);
 });
 
 test("malformed tool-origin entries are ignored and persistence failure does not break the turn", async () => {

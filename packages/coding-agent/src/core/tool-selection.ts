@@ -76,10 +76,16 @@ export interface ExtensionLoadFlagsSnapshot {
 	readonly additionalExtensionPaths?: readonly string[];
 }
 
-function isOptionalBuiltinLeftOut(builtinExtension: string, snapshot: ExtensionLoadFlagsSnapshot): boolean {
-	if (snapshot.disabledBuiltinExtensions?.includes(builtinExtension)) return true;
-	if (snapshot.noBuiltinExtensions !== true) return false;
-	return !(snapshot.additionalExtensionPaths?.includes(`${BUILTIN_PATH_PREFIX}${builtinExtension}`) ?? false);
+function isOptionalBuiltinLeftOut(
+	builtinExtension: string,
+	snapshot: ExtensionLoadFlagsSnapshot,
+	knownBuiltinOrigin: boolean,
+): boolean {
+	if (snapshot.noBuiltinExtensions === true) {
+		if (snapshot.disabledBuiltinExtensions?.includes(builtinExtension)) return true;
+		return !(snapshot.additionalExtensionPaths?.includes(`${BUILTIN_PATH_PREFIX}${builtinExtension}`) ?? false);
+	}
+	return knownBuiltinOrigin && (snapshot.disabledBuiltinExtensions?.includes(builtinExtension) ?? false);
 }
 
 export function isLeftOutByExtensionFlags(
@@ -92,11 +98,11 @@ export function isLeftOutByExtensionFlags(
 	if (recordedOrigin !== undefined) {
 		if (recordedOrigin === "core" || recordedOrigin === "mandatory") return false;
 		if (recordedOrigin === "extension") return snapshot.noExtensions === true;
-		return isOptionalBuiltinLeftOut(recordedOrigin.slice(BUILTIN_PATH_PREFIX.length), snapshot);
+		return isOptionalBuiltinLeftOut(recordedOrigin.slice(BUILTIN_PATH_PREFIX.length), snapshot, true);
 	}
 	const builtinExtension = OPTIONAL_BUILTIN_EXTENSION_TOOLS.get(name);
 	if (builtinExtension !== undefined) {
-		return isOptionalBuiltinLeftOut(builtinExtension, snapshot);
+		return isOptionalBuiltinLeftOut(builtinExtension, snapshot, false);
 	}
 	return snapshot.noExtensions === true;
 }
