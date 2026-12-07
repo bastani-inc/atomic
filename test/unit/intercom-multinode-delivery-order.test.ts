@@ -2094,6 +2094,9 @@ test("mixed burst with two serialized shared-route local replies preserves FIFO 
 		await ask2ReleaseStarted.promise;
 		// Advance past LOCAL_RETRY_LOOKUP_BOUND_MS while ask2's releaseRoute is still finishing: local-seq-6..15 must NOT overtake local-seq-5!
 		await vi.advanceTimersByTimeAsync(LOCAL_RETRY_LOOKUP_BOUND_MS + 50);
+		// Each delivery waits for its record's sync, made on a thread of its own on the real clock: once every record
+		// written so far is durable, a send that could overtake local-seq-5 would have been delivered.
+		await waitImmediate(() => assert.equal(a.deliveredMessages.durable(), undefined, "records still syncing"));
 		await flushImmediate(3);
 		assert.deepEqual(
 			receivedTexts(target),
