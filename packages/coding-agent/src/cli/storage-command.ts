@@ -155,6 +155,7 @@ Commands:
 
 Options:
   --json                status, index: print the result as JSON; cleanup: print the report as one JSON object
+  --db <url>            migrate: target a PostgreSQL database URL explicitly instead of the configured shared store
   --token-file <path>   A password or token file another process keeps fresh (a Vault agent, a
                         workload-identity sidecar); its path is saved and it is read for every new connection
   --password-file <path>
@@ -180,7 +181,19 @@ Options:
                         A shared database named this way is exported from and imported into: use it to
                         move sessions between stores
   --storage-file <path> export, import, index, cleanup: as --storage, from a JSON file, for example the \`storage\`
-                        value of another machine's settings`;
+                        value of another machine's settings
+
+Examples:
+  ${APP_NAME} storage status
+  ${APP_NAME} storage cleanup --dry-run
+  ${APP_NAME} storage export ./backup --since 2026-11-01
+
+Exit codes:
+  0    The command succeeded (including dry runs).
+  1    The command failed (invalid storage setting, adapter or DB failure, or unfinished cleanup).
+  2    An option or argument was invalid or missing.
+  3    cleanup refused with nothing changed (store in use, low disk, or unsafe folder).
+  130  index was stopped with Ctrl+C after saving completed work.`;
 
 const HELP_HINT = `Use "${APP_NAME} storage --help" for usage.`;
 

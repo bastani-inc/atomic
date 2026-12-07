@@ -63,7 +63,7 @@ Commands:
   remove <server>         Remove a server from mcp.json
   list                    Show state, tools, and errors (exits 1 on failure)
   login <server>          Sign in through the browser
-  logout <server>         Revoke the OAuth sign-in at the server, if it offers that, and delete it
+  logout <server>         Delete stored OAuth credentials, then try to revoke the grant at its authorization server
 
 Options for add, remove, login, and logout:
   -l, --local             Use ${CONFIG_DIR_NAME}/mcp.json in the current project instead of the global file
@@ -75,9 +75,9 @@ Options for add:
   --header <KEY=VALUE>    HTTP header (repeatable)
   --bearer-token-env-var <NAME>
                           Send "Authorization: Bearer \${NAME}"
-  --oauth-client-id <id>  Pre-registered OAuth client id
+  --oauth-client-id <id>  Pre-registered OAuth client ID
   --oauth-client-secret <secret>
-                          OAuth client secret (may be \${NAME} or !command)
+                          OAuth client secret (can be \${NAME} or !command)
   --oauth-callback-port <port>
                           Fixed OAuth callback port
   --oauth-client-name <name>
@@ -90,7 +90,7 @@ Options for add:
 
 Other options:
   --json                  Print the list as JSON
-  --timeout <seconds>     How long login may take in total (default: 300)
+  --timeout <seconds>     Maximum time for login in total (default: 300)
 
 Examples:
   ${APP_NAME} mcp add docs --url https://mcp.example.com/mcp

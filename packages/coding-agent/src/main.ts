@@ -346,14 +346,15 @@ export async function main(argv: string[], options?: MainOptions) {
 	}
 	const usageCommand = args[0] === "usage";
 	if (usageCommand) {
-		const usageHelp = "Usage: atomic usage [--json] [--offline]\n";
 		if (args.includes("--help") || args.includes("-h")) {
+			const { USAGE_COMMAND_HELP: usageHelp } = await import("./cli/usage-help.js");
 			writeRawStdout(usageHelp);
 			await exitAfterCommand();
 			return;
 		}
 		if (args.slice(1).some((arg) => arg !== "--json" && arg !== "--offline")) {
-			process.stderr.write(usageHelp);
+			const { USAGE_COMMAND_USAGE } = await import("./cli/usage-help.js");
+			process.stderr.write(USAGE_COMMAND_USAGE);
 			process.exitCode = 2;
 			await exitAfterCommand();
 			return;

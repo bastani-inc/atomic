@@ -461,7 +461,7 @@ ${chalk.bold("Options:")}
   --name, -n <name>              Set session display name
   --models <patterns>            Comma-separated model patterns for ctrl+p cycling
                                  Supports globs (anthropic/*, *sonnet*) and fuzzy matching
-  --fallback-models <models>     Comma-separated provider/model[:thinking] IDs this run may fall back to,
+  --fallback-models <models>     Comma-separated provider/model[:thinking] IDs this run can fall back to,
                                  in order. Replaces the fallbackModels setting for this run
   --no-fallback                  Never fall back to another model in this run. A run with --model
                                  falls back only to --fallback-models
@@ -499,7 +499,7 @@ ${chalk.bold("Options:")}
   --help, -h                     Show this help
   --version, -v                  Show version number
 
-Extensions can register additional flags (e.g., --plan from plan-mode extension).${extensionFlagsText}
+Extensions can register additional flags (for example, --plan from plan-mode extension).${extensionFlagsText}
 
 ${chalk.bold("Examples:")}
   # Print a provider API key for an external client
@@ -575,7 +575,7 @@ ${chalk.bold("Environment Variables:")}
   ANTHROPIC_OAUTH_TOKEN            - Anthropic OAuth token (alternative to API key)
   OPENAI_API_KEY                   - OpenAI GPT API key
   AZURE_OPENAI_API_KEY             - Azure OpenAI API key
-  AZURE_OPENAI_BASE_URL            - Azure OpenAI/Cognitive Services base URL (e.g. https://{resource}.openai.azure.com)
+  AZURE_OPENAI_BASE_URL            - Azure OpenAI/Cognitive Services base URL (such as https://{resource}.openai.azure.com)
   AZURE_OPENAI_RESOURCE_NAME       - Azure OpenAI resource name (alternative to base URL)
   AZURE_OPENAI_API_VERSION         - Azure OpenAI API version (default: v1)
   AZURE_OPENAI_DEPLOYMENT_NAME_MAP - Azure OpenAI model=deployment map (comma-separated)
@@ -597,7 +597,7 @@ ${chalk.bold("Environment Variables:")}
   KIMI_API_KEY                     - Kimi For Coding API key
   META_API_KEY                     - Meta Model API key
   CLOUDFLARE_API_KEY               - Cloudflare API token (Workers AI and AI Gateway)
-  CLOUDFLARE_ACCOUNT_ID            - Cloudflare account id (required for both)
+  CLOUDFLARE_ACCOUNT_ID            - Cloudflare account ID (required for both)
   CLOUDFLARE_GATEWAY_ID            - Cloudflare AI Gateway slug (required for AI Gateway)
   QWEN_TOKEN_PLAN_TEAM_API_KEY     - Qwen Token Plan Team API key (international region)
   QWEN_TOKEN_PLAN_TEAM_CN_API_KEY  - Qwen Token Plan Team API key (China region)
@@ -611,7 +611,7 @@ ${chalk.bold("Environment Variables:")}
   AWS_ACCESS_KEY_ID                - AWS access key for Amazon Bedrock
   AWS_SECRET_ACCESS_KEY            - AWS secret key for Amazon Bedrock
   AWS_BEARER_TOKEN_BEDROCK         - Bedrock API key (bearer token)
-  AWS_REGION                       - AWS region for Amazon Bedrock (e.g., us-east-1)
+  AWS_REGION                       - AWS region for Amazon Bedrock (for example, us-east-1)
   ${ENV_AGENT_DIR.padEnd(32)} - Config directory (default: ~/${CONFIG_DIR_NAME}/agent)
   ${ENV_SESSION_DIR.padEnd(32)} - Select JSONL session directory (overridden by --session-dir)
   ${ENV_PACKAGE_DIR.padEnd(32)} - Override package directory (for Nix/Guix store paths)
@@ -620,7 +620,7 @@ ${chalk.bold("Environment Variables:")}
   ${ENV_SELF_UPDATE_COMMAND.padEnd(32)} - Command ${APP_NAME} update runs to update ${APP_NAME} itself ({packageName}, {version}, {installSpec})
   ${ENV_TELEMETRY.padEnd(32)} - Override install telemetry when set to 1/true/yes or 0/false/no
   ${ENV_SHARE_VIEWER_URL.padEnd(32)} - Base URL for /share command (default: https://bastani.ai/session/)
-  PI_* aliases are also supported for app-specific variables above.
+  PI_* aliases are also supported for the preceding app-specific variables.
   ATOMIC_STORAGE                   - Shared session storage selection JSON for sessions and Intercom (overridden by --storage)
   ATOMIC_SESSIONS_STORAGE          - Session-only storage selection JSON (cannot be combined with ${ENV_SESSION_DIR})
   ATOMIC_SNAPSHOTS                 - Turn worktree snapshots on (1) or off (0) (default off; nothing is saved without storage)
@@ -640,8 +640,8 @@ ${chalk.bold("Environment Variables:")}
                                    - The mount helper's slots folder (worktrees mount at <folder>/<slot>.root)
   ATOMIC_SNAPSHOTS_EXPECT          - Expected attestation a mount helper checks before mounting a restored image
   ATOMIC_SNAPSHOTS_SETTINGS_SOURCES
-                                   - Comma-separated snapshot setting layers to read, e.g. env,flags to ignore
-                                     project and user settings.json for snapshots
+                                   - Comma-separated snapshot setting layers to read (for example, env,flags to ignore
+                                     project and user settings.json for snapshots)
   ATOMIC_SNAPSHOTS_ENCRYPTION_KEY  - Base64 or hex 32-byte key for optional client-side AES-256-GCM snapshot encryption
 
 ${chalk.bold("Built-in Tool Names:")}
