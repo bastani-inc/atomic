@@ -991,7 +991,12 @@ class IntercomBroker {
 
     this.shutdownTimer = setTimeout(() => {
       this.shutdownTimer = null;
-      if (this.sessions.size === 0) {
+      if (this.sessions.size !== 0) return;
+      // Decided after the next poll for I/O: a loop held up past the window runs this timer before it accepts a
+      // connection that already waits, which would otherwise be refused as the broker retires. A check armed meanwhile
+      // decides instead.
+      setImmediate(() => {
+        if (this.shutdownTimer || this.sessions.size !== 0) return;
         const now = performance.now();
         const awaitingFirstFrame = [...this.unclassifiedConnections.values()]
           .some((acceptedAt) => now - acceptedAt < BROKER_IDLE_TIMEOUT_MS);
@@ -1002,7 +1007,7 @@ class IntercomBroker {
         const idleMs = Math.round(performance.now() - this.lastConnectionAt);
         console.log(`No sessions connected for ${idleMs}ms since the last connection, shutting down`);
         this.shutdown();
-      }
+      });
     }, delayMs);
   }
 
