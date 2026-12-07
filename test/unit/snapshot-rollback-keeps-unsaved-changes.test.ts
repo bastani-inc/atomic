@@ -22,6 +22,7 @@ import {
 	createSnapshotSandbox,
 	mountFolderOlderThanRestore,
 	prepareTestBase,
+	recordImageDigestOf,
 	removeSnapshotSandboxes,
 	snapshotSettings,
 	writeImageBlock,
@@ -151,6 +152,7 @@ describe("a rollback over unsaved changes of a worktree at the head", () => {
 		assert.equal((await saveSnapshot({ cwd: mountA, chain: CHAIN, ...common })).saved, true);
 		writeImageBlock(init.imagePath, BLOCK * 5, 0xbb);
 		assert.equal((await saveSnapshot({ cwd: mountA, chain: CHAIN, ...common })).saved, true);
+		recordImageDigestOf((await resolveWorktreeStateDir(common.snapshots.imageDir, mountA)).stateDir);
 		const forkAdvice = `Run \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(mountA)}\` to save local edits on a new chain, `;
 
 		const error = await refusal(rollbackSnapshot({ cwd: mountA, chain: CHAIN, generation: 1, ...common }));

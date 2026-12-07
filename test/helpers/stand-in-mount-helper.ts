@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
@@ -108,7 +108,7 @@ export async function startStandInMountHelper(options: StandInMountHelperOptions
 }
 
 const PYTHON_HELPER = String.raw`
-import array, base64, json, os, re, secrets, shutil, socket, sys
+import array, base64, hashlib, json, os, re, secrets, shutil, socket, sys
 
 sock_path, log_path, images, slots, make_slots, attest, root, copy_attach, disk_memory, sleep_answer, extra_fd, memory_root, legacy_disks = sys.argv[1:14]
 # What refuse() asked the helper to refuse: op -> {code, message}, next to the request log.
@@ -258,6 +258,16 @@ while True:
                 os.chmod(kept[0], 0o600)
                 os.unlink(kept[0])
                 answer(conn, {"ok": True, "op": "release"})
+        elif op == "image-digest":
+            # A digest of every byte of the image, only while nothing has it attached.
+            if req.get("imageId") in attached:
+                answer(conn, {"ok": False, "code": "attached", "message": "The image %s is attached." % req.get("imageId")})
+            else:
+                digest = hashlib.sha256()
+                with open(os.path.join(images, req["imageId"] + ".img"), "rb") as image:
+                    for chunk in iter(lambda: image.read(1 << 20), b""):
+                        digest.update(chunk)
+                answer(conn, {"ok": True, "op": "image-digest", "digest": digest.hexdigest()})
         elif op == "detach" and ("attachment" in req or req.get("imageId") in disks):
             # A virtual machine's disk detaches only with the token of the attach that holds it.
             token = req.get("attachment")
@@ -406,6 +416,17 @@ async function startPipeHelper(options: StandInMountHelperOptions, name: string)
 					disks.set(request.imageId!, attachment);
 					response = { ...response, attachment };
 				}
+			} else if (request.op === "image-digest") {
+				// A digest of every byte of the image, only while nothing has it attached.
+				response = attached.has(request.imageId!)
+					? { ok: false, code: "attached", message: `The image ${request.imageId} is attached.` }
+					: {
+							ok: true,
+							op: "image-digest",
+							digest: createHash("sha256")
+								.update(readFileSync(join(options.images, `${request.imageId}.img`)))
+								.digest("hex"),
+						};
 			} else if (request.op === "detach" && ("attachment" in request || disks.has(request.imageId!))) {
 				// A virtual machine's disk detaches only with the token of the attach that holds it.
 				const token: unknown = request.attachment;

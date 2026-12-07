@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
 	chmodSync,
@@ -31,6 +32,7 @@ import {
 	sha256Bytes,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import { LocalSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/local.js";
+import { createSocketMountController } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	initSnapshotWorktree,
 	platformImageFormat,
@@ -1154,6 +1156,26 @@ describe("atomic snapshots status", () => {
 	});
 });
 
+describe("a mount helper's content digest of an image", () => {
+	test("is the digest it answers while the image is detached, and none while it is attached", async () => {
+		const ws = newWorkspace("atomic-helper-digest-", { forMountHelper: true });
+		const helper = await startMountHelper(ws);
+		const controller = createSocketMountController(helper.path, { imageDir: ws.helperImageDir, slotDir: ws.slotDir });
+		const imagePath = join(ws.helperImageDir, "wt.img");
+		writeSparseImage(imagePath);
+		const mountPoint = join(ws.slotDir, "wt.root");
+		const bytes = createHash("sha256").update(readFileSync(imagePath)).digest("hex");
+
+		// The helper is sent the image's ID, never a path.
+		assert.equal(await controller.imageDigest?.({ imagePath, mountPoint }), bytes);
+		assert.deepEqual(helper.requests.at(-1), { op: "image-digest", imageId: "wt" });
+		await controller.mount({ imagePath, mountPoint, format: platformImageFormat() });
+		await assert.rejects(controller.imageDigest!({ imagePath, mountPoint }), /attached/u);
+		await controller.unmount({ imagePath, mountPoint, format: platformImageFormat() });
+		assert.equal(await controller.imageDigest?.({ imagePath, mountPoint }), bytes);
+	});
+});
+
 describe("atomic snapshots save, state, list, restore, rollback and fork", () => {
 	test("save, state and list report a worktree's chain as it grows", async () => {
 		const ws = newWorkspace("atomic-cli-save-", { forMountHelper: true });
@@ -1271,7 +1293,7 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 			code: 1,
 			out: [],
 			err: [
-				`Error (chain-conflict): "${cwdB}" holds a worktree of chain "c1" that Atomic set up, and Atomic can't tell whether it has unsaved changes: it keeps no record of the files in a mount helper's slot, and the helper may keep them in a copy of the image. Nothing was restored. To keep any changes, save the worktree first; to discard them and restore generation 2, run \`atomic snapshots restore --chain c1 --force\`.`,
+				`Error (chain-conflict): "${cwdB}" holds a worktree of chain "c1" that Atomic set up, and Atomic can't tell whether it has unsaved changes: it keeps no record of the files in a mount helper's slot, and the helper may keep them in a copy of the image. Nothing was restored. To keep any changes, save them first (\`atomic snapshots save --worktree ${cwdB}\`, or \`atomic snapshots fork --new-chain --worktree ${cwdB}\` when the chain's head has moved on); then, or right away to discard them, restore generation 2 with \`atomic snapshots restore --chain c1 --force\`.`,
 			],
 		});
 		const refusedJson = await cli(ws, ["restore", "--json", "--chain", "c1"], { cwd: cwdB, env });
@@ -2268,7 +2290,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 			code: 1,
 			out: [],
 			err: [
-				`Error (chain-conflict): "${intoD}" holds a worktree of chain "c1" that Atomic set up, and Atomic can't tell whether it has unsaved changes: it keeps no record of the files in a mount helper's slot, and the helper may keep them in a copy of the image. Nothing was restored. To keep any changes, save the worktree first; to discard them and restore generation 13, run \`atomic snapshots rollback --chain c1 --generation 13 --into ${intoD} --mount-helper ${flagged.path} --storage ${ws.storageUrl} --force\`.`,
+				`Error (chain-conflict): "${intoD}" holds a worktree of chain "c1" that Atomic set up, and Atomic can't tell whether it has unsaved changes: it keeps no record of the files in a mount helper's slot, and the helper may keep them in a copy of the image. Nothing was restored. To keep any changes, save them first (\`atomic snapshots save --worktree ${intoD} --mount-helper ${flagged.path} --storage ${ws.storageUrl}\`, or \`atomic snapshots fork --new-chain --worktree ${intoD} --mount-helper ${flagged.path} --storage ${ws.storageUrl}\` when the chain's head has moved on); then, or right away to discard them, restore generation 13 with \`atomic snapshots rollback --chain c1 --generation 13 --into ${intoD} --mount-helper ${flagged.path} --storage ${ws.storageUrl} --force\`.`,
 			],
 		});
 

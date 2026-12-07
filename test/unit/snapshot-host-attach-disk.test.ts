@@ -249,7 +249,7 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 		assert.ok(isSnapshotError(refused), String(refused));
 		assert.equal(refused.code, "busy");
 		assert.equal(refused.helperCode, "attached");
-		assert.deepEqual(vm.helper.ops, ["attach-disk"]);
+		assert.deepEqual(vm.helper.ops, ["image-digest", "attach-disk", "image-digest"]);
 		assert.equal(readFileSync(image, "utf8"), "the kept disk");
 	});
 
@@ -306,7 +306,7 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 		const aside = readdirSync(vm.images).filter((name) => name.startsWith(".atomic-restore-prev-"));
 		assert.equal(aside.length, 1, readdirSync(vm.images).join(", "));
 		assert.equal(readFileSync(join(vm.images, aside[0]!), "utf8"), "the previous disk");
-		assert.deepEqual(vm.helper.ops, ["attach-disk"]);
+		assert.deepEqual(vm.helper.ops, ["image-digest", "attach-disk"]);
 
 		// The retry, through the other helper, finds the interrupted restore's record and touches nothing, even forced.
 		vm.helper.clear();
@@ -408,7 +408,7 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 			...vm.host,
 		});
 		assert.equal(settled.status, "restored", settled.status === "conversation-only" ? settled.message : "");
-		assert.deepEqual(vm.helper.ops, ["attach-disk"]);
+		assert.deepEqual(vm.helper.ops, ["image-digest", "attach-disk"]);
 		assert.ok(readFileSync(join(keptCopies, "restored.img")).equals(restored));
 		assert.equal(readFileSync(join(keptCopies, "previous.img"), "utf8"), "the previous disk");
 	});
@@ -446,7 +446,7 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 			(error: unknown) => error,
 		);
 		assert.ok(isSnapshotError(lost), String(lost));
-		assert.deepEqual(vm.helper.ops, ["attach-disk"]);
+		assert.deepEqual(vm.helper.ops, ["image-digest", "attach-disk"]);
 		assert.deepEqual(decoy.ops, []);
 		const command = /`(atomic snapshots host detach [^`]+)`/u.exec(lost.message)?.[1];
 		assert.ok(command?.includes(`--mount-helper ${named} `), lost.message);
@@ -459,7 +459,7 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 			stderr: (line) => lines.push(line),
 		});
 		assert.equal(code, 0, lines.join("\n"));
-		assert.deepEqual(vm.helper.ops, ["attach-disk", "detach"]);
+		assert.deepEqual(vm.helper.ops, ["image-digest", "attach-disk", "detach"]);
 		assert.deepEqual(decoy.ops, []);
 	});
 
@@ -482,7 +482,7 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 		assert.match(lost.message, /may have mounted the restored image at ".*disk-1\.img" all the same/u);
 		assert.match(lost.message, /whether it holds that image/u);
 		assert.doesNotMatch(lost.message, /--attach-disk|that disk/u);
-		assert.deepEqual(vm.helper.ops, ["detach", "attach"]);
+		assert.deepEqual(vm.helper.ops, ["detach", "image-digest", "attach"]);
 	});
 
 	test("a disk restore over a slot's interrupted restore of the same image detaches nothing, even forced", async () => {
@@ -557,7 +557,7 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 
 		const retried = await restore();
 		assert.equal(retried.status, "restored", retried.status === "conversation-only" ? retried.message : "");
-		assert.deepEqual(vm.helper.ops, ["attach-disk"]);
+		assert.deepEqual(vm.helper.ops, ["image-digest", "attach-disk"]);
 	});
 
 	test("a refused attach of a slot sends the helper no detach after it; the detach before the swap stays", async () => {
@@ -577,7 +577,7 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 		);
 		assert.ok(isSnapshotError(refused), String(refused));
 		assert.equal(refused.helperCode, "attached");
-		assert.deepEqual(vm.helper.ops, ["detach", "attach"]);
+		assert.deepEqual(vm.helper.ops, ["detach", "image-digest", "attach", "image-digest"]);
 	});
 
 	test("a refusal of a save's checkpoint keeps the helper's own code, beside the code Atomic maps it to", async () => {
@@ -840,8 +840,8 @@ describe.skipIf(process.platform === "win32")("the token of a virtual machine's 
 		const message = isSnapshotError(refused) ? refused.message : JSON.stringify(refused);
 		assert.match(message, /so it detached the disk again/u);
 		// The detach carries the token of that attach, and the helper took it. No copy of the token is left behind.
-		assert.deepEqual(vm.helper.ops, ["attach-disk", "detach"]);
-		const token = String(vm.helper.requests[1]?.attachment);
+		assert.deepEqual(vm.helper.ops, ["image-digest", "attach-disk", "detach", "image-digest"]);
+		const token = String(vm.helper.requests.find((request) => request.op === "detach")?.attachment);
 		assert.match(token, /^[0-9a-f]{32}$/u);
 		assert.deepEqual(filesHolding(vm.host.snapshots.imageDir, token), []);
 		assert.equal(readFileSync(image, "utf8"), "the previous disk");

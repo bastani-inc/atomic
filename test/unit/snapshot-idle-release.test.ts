@@ -619,11 +619,24 @@ describe("a release save", () => {
 			w.hooks.afterMount = undefined;
 			for (const name of readdirSync(shelf)) renameSync(join(shelf, name), join(w.cwd, name));
 		};
-		// The next open undoes the interrupted restore: generation 2's image, with the late write, goes back.
+		// Without --force, an interrupted built-in restore never deletes the placed image on its timestamps alone:
+		// both images and restore.json stay until the user removes the unwanted one (or passes --force).
+		await assert.rejects(
+			w.restore(),
+			(error: unknown) =>
+				(error as { code?: string }).code === "chain-conflict" &&
+				String((error as { message?: string }).message).includes(backup),
+		);
+		assert.deepEqual(readFileSync(backup), secondImage);
+		assert.ok(readdirSync(stateDir).includes("restore.json"));
+
+		// Once the user deletes the unwanted placed image and retries, generation 2's image (with the late write)
+		// goes back, and its files differ from the ones generation 2 recorded so the next release saves rather than
+		// skipping.
+		rmSync(w.imagePath);
 		const reopened = await w.restore();
 		assert.notEqual(reopened.status, "conversation-only", JSON.stringify(reopened));
 		assert.deepEqual(readFileSync(w.imagePath), secondImage);
-		// Its files differ from the ones generation 2 recorded, so the next release saves them rather than skipping.
 		const after = await w.release();
 		assert.equal(after.saved && after.unchanged, false, after.saved ? "" : after.error.message);
 		assert.deepEqual(await w.generations(), [1, 2, 3]);
@@ -716,10 +729,17 @@ describe("a restore whose read-only check of the placed image may leave it attac
 					assert.ok(readdirSync(join(w.stateDir())).includes("restore.json"), "the restore record stays");
 				}
 
-				// Once the system confirms the image is detached, the next restore finishes or undoes this one and mounts the
-				// worktree.
+				// Once the system confirms the image is detached, an unforced retry still preserves both images and
+				// restore.json (detachment alone is not content proof), and --force finishes the restore cleanly.
 				image.attachedAnywhere = false;
-				const again = await w.restore(1);
+				await assert.rejects(
+					w.restore(1),
+					(error: unknown) => (error as { code?: string }).code === "chain-conflict",
+				);
+				assert.equal(aside().length, 1, "previous image stays without --force");
+				assert.ok(readdirSync(join(w.stateDir())).includes("restore.json"), "restore.json stays without --force");
+
+				const again = await w.restore(1, true);
 				assert.equal(again.status, "restored", JSON.stringify(again));
 				assert.ok(w.mounted.has(w.cwd));
 				assert.equal(readdirSync(join(w.stateDir())).includes("restore.json"), false);

@@ -11,6 +11,8 @@ import {
 	readFileSync,
 	renameSync,
 	rmSync,
+	statSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -39,7 +41,7 @@ import {
 	restoreSlotLockPath,
 	restoreWorktreeLockPath,
 } from "../../packages/coding-agent/src/core/snapshots/restore-slot.js";
-import { mountFolderOlderThanRestore } from "../helpers/snapshot-image-fixtures.js";
+import { mountFolderOlderThanRestore, sha256OfFile } from "../helpers/snapshot-image-fixtures.js";
 
 const IMAGE_BYTES = 16 * 1024 * 1024;
 const BLOCK = 4096;
@@ -84,6 +86,10 @@ interface MountHooks {
 	onUnmount?: (imagePath: string) => void;
 	/** Runs as the mount returns, like a program that writes to the worktree as soon as it appears. */
 	afterMount?: (imagePath: string, mountPoint: string) => void;
+	/** A host that reports no content digest for its images. */
+	withoutImageDigest?: boolean;
+	/** A host that also returns its digest before unmount, to test that recovery re-checks after unmount. */
+	digestWhileMounted?: boolean;
 }
 
 function mountController(hooks: MountHooks = {}) {
@@ -110,6 +116,16 @@ function mountController(hooks: MountHooks = {}) {
 		async mountedImagePath(mountPoint) {
 			return mounted.get(resolve(mountPoint));
 		},
+		// The digest of an image's bytes, while nothing has it mounted.
+		...(hooks.withoutImageDigest
+			? {}
+			: {
+					async imageDigest({ imagePath }: { readonly imagePath: string }) {
+						return !hooks.digestWhileMounted && [...mounted.values()].includes(resolve(imagePath))
+							? undefined
+							: sha256OfFile(imagePath);
+					},
+				}),
 	};
 	return { controller, mounted };
 }
@@ -188,6 +204,7 @@ async function crashAfterInstall(env: Awaited<ReturnType<typeof behindHeadWorktr
 		originalStamp,
 		originalClean: true,
 		installedStamp: await markImageClean(env.imageB),
+		installedDigest: sha256OfFile(env.imageB),
 		startedAt: new Date().toISOString(),
 	});
 	return backup;
@@ -231,6 +248,70 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 		assert.equal((await readChainMarker(env.stateDir))?.generation, 2);
 	});
 
+	test("a crash after the replacement was placed keeps both images when its host reports no content digest", async () => {
+		const env = await behindHeadWorktree({ withoutImageDigest: true });
+		const backup = await crashAfterInstall(env);
+		const placed = readFileSync(env.imageB);
+		const backupBytes = readFileSync(backup);
+
+		// Its times are exactly as the restore recorded them, and still prove nothing.
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+			(error) =>
+				error instanceof SnapshotError &&
+				error.code === "chain-conflict" &&
+				error.message.includes(`your previous image is kept at "${backup}"`),
+		);
+		assert.deepEqual(readFileSync(env.imageB), placed);
+		assert.deepEqual(readFileSync(backup), backupBytes);
+		assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, backup);
+	});
+
+	test("a crash after the replacement was placed keeps both images when another file with the same bytes replaced the path or installedStamp is missing", async () => {
+		// Case 1: different inode at targetImagePath with identical bytes (same host imageDigest!).
+		{
+			const env = await behindHeadWorktree();
+			const backup = await crashAfterInstall(env);
+			const placed = readFileSync(env.imageB);
+			const backupBytes = readFileSync(backup);
+			const replacement = join(dirname(env.imageB), `same-bytes-${randomUUID()}.img`);
+			writeFileSync(replacement, placed);
+			renameSync(replacement, env.imageB);
+
+			await assert.rejects(
+				restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+				(error) =>
+					error instanceof SnapshotError &&
+					error.code === "chain-conflict" &&
+					error.message.includes(`your previous image is kept at "${backup}"`),
+			);
+			assert.deepEqual(readFileSync(env.imageB), placed);
+			assert.deepEqual(readFileSync(backup), backupBytes);
+			assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, backup);
+		}
+		// Case 2: installedDigest matches, but installedStamp is missing from restore.json.
+		{
+			const env = await behindHeadWorktree();
+			const backup = await crashAfterInstall(env);
+			const placed = readFileSync(env.imageB);
+			const backupBytes = readFileSync(backup);
+			const existing = (await readRestoreMarker(env.stateDir))!;
+			const { installedStamp: _omit, ...withoutStamp } = existing;
+			await writeRestoreMarker(env.stateDir, withoutStamp);
+
+			await assert.rejects(
+				restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+				(error) =>
+					error instanceof SnapshotError &&
+					error.code === "chain-conflict" &&
+					error.message.includes(`your previous image is kept at "${backup}"`),
+			);
+			assert.deepEqual(readFileSync(env.imageB), placed);
+			assert.deepEqual(readFileSync(backup), backupBytes);
+			assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, backup);
+		}
+	});
+
 	test("a placed replacement that is mounted and changed is kept mounted, with both images named", async () => {
 		const env = await behindHeadWorktree();
 		const backup = await crashAfterInstall(env);
@@ -249,6 +330,7 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 	test("a placed replacement that a write flushed as it was detached is kept, with both images named", async () => {
 		let flushes = false;
 		const env = await behindHeadWorktree({
+			digestWhileMounted: true,
 			onUnmount: (imagePath) => {
 				if (flushes) writeBlock(imagePath, BLOCK * 6, 0x66);
 			},
@@ -391,6 +473,7 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 			phase: "swapping",
 			originalStamp,
 			originalClean: true,
+			originalDigest: sha256OfFile(backup),
 			startedAt: new Date().toISOString(),
 		});
 
@@ -424,9 +507,10 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 			originalClean: fields.originalClean ?? true,
 			startedAt: new Date().toISOString(),
 		});
-		// The worktree's record keeps no listing of its files, so only its record of the image can count it as saved.
+		// The worktree's record keeps no listing or digest of its image, so only its record of the image can count it as saved.
 		const marker = JSON.parse(readFileSync(join(env.stateDir, "chain.json"), "utf8")) as Record<string, unknown>;
 		delete marker.worktreeListingDigest;
+		delete marker.imageDigest;
 		writeFileSync(join(env.stateDir, "chain.json"), JSON.stringify(marker));
 		return original;
 	}
@@ -820,6 +904,7 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 			targetImagePath: env.imageB,
 			backupImagePath: leftover,
 			phase: "installed",
+			forced: true,
 			originalStamp: await readBackingFileStamp(leftover),
 			originalClean: false,
 			installedStamp: await readBackingFileStamp(leftover),
@@ -831,6 +916,94 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 		assert.equal(reopened.status, "current");
 		assert.equal(existsSync(leftover), false);
 		assert.equal(await readRestoreMarker(env.stateDir), undefined);
+	});
+
+	test("an unforced restore that recorded its image keeps a backup whose content proof no longer holds on retry", async () => {
+		// Case 1: unforced retry where the backup was modified (digest changed) even with originalStamp matching.
+		{
+			const env = await behindHeadWorktree();
+			const done = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+			assert.equal(done.status, "restored");
+			const leftover = join(dirname(env.imageB), `.atomic-restore-prev-1-${randomUUID()}${extname(env.imageB)}`);
+			copyFileSync(env.imageB, leftover);
+			const originalDigest = sha256OfFile(leftover);
+			writeBlock(leftover, BLOCK * 4, 0x99);
+			const modifiedBytes = readFileSync(leftover);
+			await writeRestoreMarker(env.stateDir, {
+				version: 2,
+				chain: CHAIN,
+				snapshotId: "snap-finished",
+				generation: 2,
+				targetImagePath: env.imageB,
+				backupImagePath: leftover,
+				phase: "installed",
+				originalStamp: await readBackingFileStamp(leftover),
+				originalClean: true,
+				originalDigest,
+				installedStamp: await readBackingFileStamp(env.imageB),
+				startedAt: new Date().toISOString(),
+			});
+
+			await assert.rejects(
+				restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+				(error) =>
+					error instanceof SnapshotError && error.code === "chain-conflict" && error.message.includes(leftover),
+			);
+			assert.equal(existsSync(leftover), true, "modified backup is preserved");
+			assert.deepEqual(readFileSync(leftover), modifiedBytes);
+			assert.notEqual(await readRestoreMarker(env.stateDir), undefined);
+		}
+		// Case 2: unforced restore where a writer modifies the held backup AFTER rename and before final cleanup.
+		{
+			let tamperedBackup = "";
+			const env = await behindHeadWorktree({
+				afterMount: (imagePath) => {
+					const prev = backupsBeside(imagePath);
+					if (prev.length === 1) {
+						tamperedBackup = join(dirname(imagePath), prev[0]!);
+						const before = statSync(tamperedBackup);
+						writeBlock(tamperedBackup, BLOCK * 3, 0x77);
+						// Even if mtime is restored (clock stepped back), re-proving content catches the write!
+						utimesSync(tamperedBackup, before.atime, before.mtime);
+					}
+				},
+			});
+			const restored = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+			assert.equal(restored.status, "restored");
+			assert.ok(tamperedBackup !== "", "backup existed during mount");
+			assert.equal(existsSync(tamperedBackup), true, "backup modified after swap is preserved");
+			assert.deepEqual(blockOf(tamperedBackup, BLOCK * 3), Buffer.alloc(BLOCK, 0x77));
+			assert.notEqual(
+				await readRestoreMarker(env.stateDir),
+				undefined,
+				"restore.json stays naming preserved backup",
+			);
+		}
+		// Case 3: keep-local never remounts a newcomer file that replaced targetImagePath during detach.
+		{
+			let swapPhase = false;
+			let newcomer = "";
+			const env = await behindHeadWorktree({
+				onUnmount: (imagePath) => {
+					if (!swapPhase) return;
+					const tmp = join(dirname(imagePath), `newcomer-${randomUUID()}.img`);
+					writeFileSync(tmp, Buffer.alloc(IMAGE_BYTES, 0xee));
+					renameSync(tmp, imagePath);
+					newcomer = imagePath;
+				},
+			});
+			swapPhase = true;
+			await assert.rejects(
+				restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+				(error) =>
+					error instanceof SnapshotError &&
+					error.code === "chain-conflict" &&
+					error.message.includes("isn't mounted again, because"),
+			);
+			assert.ok(newcomer !== "");
+			assert.equal(env.mount.mounted.has(resolve(env.workB)), false, "newcomer file must not be mounted");
+			assert.notEqual(await readRestoreMarker(env.stateDir), undefined, "restore.json stays");
+		}
 	});
 
 	test("a marker that doesn't name this target never moves the backup it names", async () => {
@@ -1260,22 +1433,33 @@ describe("a matching file listing never vouches for another file at the image's 
 	const recorded = { dev: "64", ino: "1001", size: "16777216", mtimeNs: "100", ctimeNs: "200", mode: 0o100600 };
 
 	test("with the files unchanged, mount bookkeeping that moved the times still counts as untouched", () => {
-		assert.equal(localImageUntouched(recorded, { ...recorded, mtimeNs: "900", ctimeNs: "950" }, true), true);
+		for (const hostDigestUnchanged of [true, false]) {
+			assert.equal(
+				localImageUntouched(recorded, { ...recorded, mtimeNs: "900", ctimeNs: "950" }, true, hostDigestUnchanged),
+				true,
+			);
+		}
 	});
 
 	test("with the files unchanged, a different file now at the path is not the image that was checked", () => {
-		assert.equal(localImageUntouched(recorded, { ...recorded, ino: "2002" }, true), false);
-		assert.equal(localImageUntouched(recorded, { ...recorded, dev: "65" }, true), false);
-		assert.equal(localImageUntouched(recorded, { ...recorded, size: "4096" }, true), false);
+		assert.equal(localImageUntouched(recorded, { ...recorded, ino: "2002" }, true, true), false);
+		assert.equal(localImageUntouched(recorded, { ...recorded, dev: "65" }, true, true), false);
+		assert.equal(localImageUntouched(recorded, { ...recorded, size: "4096" }, true, true), false);
 	});
 
-	test("without a file listing, any write the times show counts as a change", () => {
-		assert.equal(localImageUntouched(recorded, { ...recorded }, false), true);
-		assert.equal(localImageUntouched(recorded, { ...recorded, mtimeNs: "900", ctimeNs: "950" }, false), false);
+	test("without a file listing, an image a host owns counts as untouched only when its host's digest says so", () => {
+		assert.equal(localImageUntouched(recorded, { ...recorded, mtimeNs: "900", ctimeNs: "950" }, false, true), true);
+		// Times exactly as recorded prove nothing: a write made while the clock was set back can leave them so.
+		assert.equal(localImageUntouched(recorded, { ...recorded }, false, false), false);
+		assert.equal(localImageUntouched(recorded, undefined, false, true), false);
+	});
+
+	test("without a file listing, Atomic's own image never counts as untouched, whatever its times say", () => {
+		assert.equal(localImageUntouched(recorded, { ...recorded }, false, false), false);
 	});
 
 	test("an image it can't stat, or one with no recorded stamp, is never untouched", () => {
-		assert.equal(localImageUntouched(undefined, recorded, true), false);
-		assert.equal(localImageUntouched(recorded, undefined, true), false);
+		assert.equal(localImageUntouched(undefined, recorded, true, true), false);
+		assert.equal(localImageUntouched(recorded, undefined, true, true), false);
 	});
 });

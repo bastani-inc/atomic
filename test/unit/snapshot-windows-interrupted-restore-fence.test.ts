@@ -47,6 +47,11 @@ import {
 	writeRestoreMarker,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import {
+	readWorktreeListing,
+	worktreeMatchesRecordedListing,
+} from "../../packages/coding-agent/src/core/snapshots/worktree-changes.js";
+import { mountFolderOlderThanRestore } from "../helpers/snapshot-image-fixtures.js";
+import {
 	createWindowsStorageStandIn,
 	emptyModel,
 	imageDisk,
@@ -62,6 +67,8 @@ const mockState = vi.hoisted(() => ({
 	unmountCalls: 0,
 	/** When set, the stand-in controller reports what it has mounted, as Windows' does. */
 	mounted: undefined as Set<string> | undefined,
+	/** When set in win32Mode, stand-in read-only image checks walk this folder's real files. */
+	readOnlyRoot: undefined as string | undefined,
 }));
 
 vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", async (importOriginal) => {
@@ -122,8 +129,19 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/detached-image.js", asyn
 		...actual,
 		readDetachedImageListing: (async (...args: Parameters<typeof actual.readDetachedImageListing>) =>
 			mockState.win32Mode
-				? undefined
+				? mockState.readOnlyRoot !== undefined
+					? await readWorktreeListing(mockState.readOnlyRoot)
+					: undefined
 				: await actual.readDetachedImageListing(...args)) as typeof actual.readDetachedImageListing,
+		detachedImageShowsListing: (async (...args: Parameters<typeof actual.detachedImageShowsListing>) => {
+			if (!mockState.win32Mode) return await actual.detachedImageShowsListing(...args);
+			if (mockState.readOnlyRoot === undefined) return undefined;
+			const [imagePath, _format, expectedListing, expectedFile] = args;
+			if (expectedListing === undefined || expectedFile === undefined) return undefined;
+			const stamp = await readBackingFileStamp(imagePath).catch(() => undefined);
+			if (stamp === undefined || stamp.dev !== expectedFile.dev || stamp.ino !== expectedFile.ino) return undefined;
+			return (await worktreeMatchesRecordedListing(mockState.readOnlyRoot, expectedListing)) ? stamp : undefined;
+		}) as typeof actual.detachedImageShowsListing,
 	};
 });
 
@@ -139,6 +157,7 @@ afterEach(async () => {
 	mockState.unmountHook = undefined;
 	mockState.unmountCalls = 0;
 	mockState.mounted = undefined;
+	mockState.readOnlyRoot = undefined;
 	vi.useRealTimers();
 	vi.restoreAllMocks();
 	while (standIns.length > 0) standIns.pop()!.dispose();
@@ -406,11 +425,24 @@ describe("Windows interrupted-restore attachment ownership fence", () => {
 		assert.equal(existsSync(wt2Image), true);
 		assert.ok(await readRestoreMarker(wt2State));
 
-		// Retry 5 (positive DETACHED readback): removes the untouched interrupted replacement WITHOUT calling
-		// controller.unmount during interrupted-restore cleanup, and restores cleanly!
+		// Retry 5a (positive DETACHED readback, WITHOUT --force): positive detachment says where the VHDX is, not
+		// whether it was edited, so without detached content evidence an unforced retry still refuses and preserves
+		// both the installed image and restore.json without calling controller.unmount.
 		mockState.unmountCalls = 0;
 		mockState.attachmentAnswer = "detached";
-		const recovered = await restoreSnapshot({ cwd: wt2, chain: "c-fence", ...winCommon });
+		const retryDetachedUnforced = await restoreSnapshot({ cwd: wt2, chain: "c-fence", ...winCommon }).then(
+			() => assert.fail("expected refusal without --force when detached without content proof"),
+			(e: unknown) => e,
+		);
+		assert.ok(isSnapshotError(retryDetachedUnforced) && retryDetachedUnforced.code === "chain-conflict");
+		assert.equal(mockState.unmountCalls, 0);
+		assert.equal(existsSync(wt2Image), true, "image preserved without --force");
+		assert.ok(await readRestoreMarker(wt2State), "restore.json preserved without --force");
+
+		// Retry 5b (positive DETACHED readback WITH --force): restores cleanly without calling controller.unmount
+		// during interrupted-restore cleanup!
+		mockState.unmountCalls = 0;
+		const recovered = await restoreSnapshot({ cwd: wt2, chain: "c-fence", force: true, ...winCommon });
 		assert.equal(recovered.status, "restored");
 		assert.equal(await readRestoreMarker(wt2State), undefined, "restore.json cleared once recovered");
 	});
@@ -694,9 +726,15 @@ describe("a Windows rollback whose publish fails after its mount", () => {
 
 	test("with the store unreachable, mounts the previous image again and deletes the rolled-back one it shows untouched", async () => {
 		const { common, wt2, stateDir, image } = await rolledForward();
+		await mountFolderOlderThanRestore(wt2);
+		mockState.readOnlyRoot = wt2;
 		const mounts: string[] = [];
 		mockState.mountHook = (ctx) => {
 			mounts.push(ctx.imagePath);
+			// Even when Windows' attach moves the image file's times, genuine read-only file listing verification
+			// proves the rolled-back image is untouched.
+			const later = new Date(Date.now() + 60_000);
+			utimesSync(ctx.imagePath, later, later);
 		};
 		manifestRefused(new Error("connect ECONNREFUSED 127.0.0.1:9000"));
 
@@ -822,7 +860,16 @@ describe.runIf(elevatedWindows)("Windows real VHDX interrupted-restore attachmen
 		assert.equal(detach.exitCode, 0, detach.stderr);
 		assert.equal(detach.stdout.trim(), "False");
 
-		const recovered = await restoreSnapshot({ cwd: wt2, chain: "real-fence", ...common });
+		// Positive DETACHED readback without --force still preserves the installed VHDX and restore.json
+		// because detachment alone is not detached content evidence; --force then recovers wt2 cleanly.
+		await assert.rejects(
+			restoreSnapshot({ cwd: wt2, chain: "real-fence", ...common }),
+			(e: unknown) => isSnapshotError(e) && e.code === "chain-conflict",
+		);
+		assert.equal(existsSync(wt2Image), true);
+		assert.ok(await readRestoreMarker(wt2State));
+
+		const recovered = await restoreSnapshot({ cwd: wt2, chain: "real-fence", force: true, ...common });
 		assert.equal(recovered.status, "restored");
 		assert.equal(readFileSync(join(wt2, "file.txt"), "utf8"), "saved-from-wt1\n");
 		assert.equal(await readRestoreMarker(wt2State), undefined);

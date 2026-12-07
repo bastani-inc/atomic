@@ -62,7 +62,12 @@ import {
 import { tempOwnerTag } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import { assertRpcSuccess } from "../../packages/coding-agent/src/modes/rpc/rpc-error-decoding.js";
 import { createRpcErrorResponse } from "../../packages/coding-agent/src/modes/rpc/rpc-responses.js";
-import { checkpointOfCopy, releaseCheckpointCopy } from "../helpers/snapshot-image-fixtures.js";
+import {
+	checkpointOfCopy,
+	recordImageDigestOf,
+	releaseCheckpointCopy,
+	sha256OfFile,
+} from "../helpers/snapshot-image-fixtures.js";
 
 const XFS_SLEEP_PERF_BUDGET_MS = 5_000;
 
@@ -141,6 +146,9 @@ function createMockMountController(
 		},
 		async isMounted(mountPoint) {
 			return mounted.has(mountPoint);
+		},
+		async imageDigest({ imagePath }) {
+			return [...mounted.values()].includes(imagePath) ? undefined : sha256OfFile(imagePath);
 		},
 	};
 	return { controller, mounted, calls, lastExpects };
@@ -1065,6 +1073,9 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		assert.equal(cliListCode, 0);
 		assert.equal((JSON.parse(cliListOut.join("\n")) as { generations: unknown[] }).generations.length, 2);
 
+		// A stand-in host's checkpoint save keeps the image attached so records no detached digest; record one as a
+		// detached save does so rollback can verify the detached image before replacing it.
+		recordImageDigestOf((await resolveWorktreeStateDir(imageDir, mountA)).stateDir);
 		// Rollback to gen 1 -> publishes NEW head gen 3 equal to gen 1, without deleting gen 2!
 		const rolledBack = await rollbackSnapshot({
 			cwd: mountA,

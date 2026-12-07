@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import {
 	closeSync,
-	copyFileSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -35,6 +34,7 @@ import { LocalSnapshotObjectStore } from "../../packages/coding-agent/src/core/s
 import { registerSnapshotObjectStoreProvider } from "../../packages/coding-agent/src/core/snapshot-storage/registry.ts";
 import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.ts";
 import { createRpcCommandHandler } from "../../packages/coding-agent/src/modes/rpc/rpc-command-handler.js";
+import { sha256OfFile } from "../helpers/snapshot-image-fixtures.js";
 
 // Nothing here mounts a real image: a storage check needs no mount.
 vi.mock("../../packages/coding-agent/src/core/snapshots/mount-check.ts", () => ({
@@ -611,7 +611,6 @@ describe("RPC list_snapshots and rollback_snapshot without a chain anywhere", ()
 
 function fileMountController(): SnapshotMountController {
 	const mounted = new Set<string>();
-	let clones = 0;
 	return {
 		async createImage({ imagePath, sizeBytes }) {
 			const fd = openSync(imagePath, "w");
@@ -629,17 +628,11 @@ function fileMountController(): SnapshotMountController {
 		async unmount({ mountPoint }) {
 			mounted.delete(mountPoint);
 		},
-		async checkpoint({ imagePath }) {
-			clones += 1;
-			const clonePath = `${imagePath}.checkpoint-${clones}`;
-			copyFileSync(imagePath, clonePath);
-			return { clonePath, handle: clonePath };
-		},
-		async release({ handle }) {
-			rmSync(String(handle), { force: true });
-		},
 		async isMounted(mountPoint) {
 			return mounted.has(mountPoint);
+		},
+		async imageDigest({ imagePath, mountPoint }) {
+			return mounted.has(mountPoint) ? undefined : sha256OfFile(imagePath);
 		},
 	};
 }
@@ -669,6 +662,7 @@ async function snapshotWorktree(ws: Workspace) {
 	const init = await initSnapshotWorktree({ ...machine, baseId: prepared.base.baseId, chain: "c1" });
 	const save = async (byte: number) => {
 		writeBlock(init.imagePath, 4096 * byte, byte);
+		writeFileSync(join(ws.cwd, `change-${byte}.txt`), `${byte}\n`);
 		const saved = await saveSnapshot({ ...machine, chain: "c1" });
 		assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
 		return saved;

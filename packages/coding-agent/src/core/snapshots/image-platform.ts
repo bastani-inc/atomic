@@ -887,6 +887,7 @@ interface HelperWireResponse {
 	readonly position?: unknown;
 	readonly clonePath?: string;
 	readonly mounted?: boolean;
+	readonly digest?: unknown;
 	/** `attach-disk`: whether the helper verified a memory snapshot for the disk it attached. */
 	readonly memory?: unknown;
 	/** `attach-disk`: the token a later detach of that disk must send. */
@@ -1615,7 +1616,36 @@ export function createSocketMountController(
 			closeMountHelperDescriptor(fd);
 			if (handle !== undefined) await mountHelperCall(socketPath, { op: "release", handle }, signal);
 		},
+
+		async imageDigest({ imagePath, signal }) {
+			// A helper that can't tell (the image is attached, or it doesn't know the request) answers with an error.
+			const { data, fd } = await mountHelperCall(
+				socketPath,
+				{ op: "image-digest", imageId: mountHelperImageId(imagePath, folders) },
+				signal,
+			);
+			closeMountHelperDescriptor(fd);
+			return typeof data.digest === "string" ? data.digest : undefined;
+		},
 	};
+}
+
+/**
+ * The content digest the host's controller gives for the image it owns at `imagePath`, now (see
+ * SnapshotMountController.imageDigest): `undefined` when it gives none, can't tell, or fails.
+ */
+export async function hostImageDigest(
+	controller: SnapshotMountController,
+	context: { readonly imagePath: string; readonly mountPoint: string; readonly signal?: AbortSignal },
+): Promise<string | undefined> {
+	if (typeof controller.imageDigest !== "function") return undefined;
+	const digest = await controller.imageDigest(context).catch(() => undefined);
+	return typeof digest === "string" && digest.length > 0 && digest.length <= 1024 ? digest : undefined;
+}
+
+/** Whether a host's digest recorded earlier and one it gives now both exist and are equal. */
+export function sameHostDigest(recorded: string | undefined, now: string | undefined): boolean {
+	return recorded !== undefined && now !== undefined && recorded === now;
 }
 
 /** Whether the system's sudo runs root's programs without asking for a password. */
@@ -2410,7 +2440,7 @@ async function loopBackingFileOfDevice(dev: bigint): Promise<string | undefined>
  * A privileged pause or trim then acts through this open folder (`/proc/<pid>/fd/<fd>`), so it reaches that file
  * system only, whatever is mounted at the folder afterwards.
  */
-async function openWorktreeImageRoot(mountPoint: string, imagePath: string): Promise<FileHandle | undefined> {
+export async function openWorktreeImageRoot(mountPoint: string, imagePath: string): Promise<FileHandle | undefined> {
 	const root = await open(mountPoint, "r").catch(() => undefined);
 	if (root === undefined) return undefined;
 	try {
@@ -8478,6 +8508,8 @@ export interface QuiescedImageOutcome<T> {
 	 * again. No detached image was there to read a listing from.
 	 */
 	readonly checkpointCopy?: boolean;
+	/** The host's content digest of the image, taken right after the save detached it, before the diff read it. */
+	readonly detachedDigest?: string;
 }
 
 /**
@@ -8533,6 +8565,11 @@ export async function withQuiescedImage<T>(
 		readonly listingOf?: SavedContentListing;
 		/** Optional post-mount verification run immediately after remounting the worktree image. */
 		readonly afterMount?: (mountDelta: WindowsMountAttemptDelta | undefined) => Promise<void>;
+		/**
+		 * For an image a host owns: its content digest, asked right after a save detached it and before the diff reads it,
+		 * so it describes the bytes the save stores (see SnapshotMountController.imageDigest).
+		 */
+		readonly hostDigestOnDetach?: () => Promise<string | undefined>;
 	},
 	fn: (target: QuiescedImageTarget) => Promise<T>,
 ): Promise<QuiescedImageOutcome<T>> {
@@ -8557,6 +8594,8 @@ export async function withQuiescedImage<T>(
 			options.afterMount,
 		);
 		try {
+			const detachedDigest =
+				detached && options.hostDigestOnDetach !== undefined ? await options.hostDigestOnDetach() : undefined;
 			await checkImageCopy(controller, context, { path: context.imagePath });
 			return {
 				value: await fn({ path: context.imagePath }),
@@ -8565,6 +8604,7 @@ export async function withQuiescedImage<T>(
 				...(forcedWhileInUse ? { forcedWhileInUse } : {}),
 				detachedForDiff: detached,
 				bareFolder,
+				...(detachedDigest !== undefined ? { detachedDigest } : {}),
 			};
 		} catch (error) {
 			if (!detached) throw toQuiesceError(error);
@@ -8700,7 +8740,10 @@ export async function withQuiescedImage<T>(
 	}
 	let value: T;
 	let listing: WorktreeListing | undefined;
+	let detachedDigest: string | undefined;
 	try {
+		detachedDigest =
+			detached.detached && options.hostDigestOnDetach !== undefined ? await options.hostDigestOnDetach() : undefined;
 		await checkImageCopy(controller, context, { path: context.imagePath });
 		value = await fn({ path: context.imagePath });
 		// The saved content's listing, read while the image is still detached: nothing can write it until it is
@@ -8734,6 +8777,7 @@ export async function withQuiescedImage<T>(
 		...(forcedWhileInUse ? { forcedWhileInUse } : {}),
 		...(writtenWhileDetached ? { writtenWhileDetached } : {}),
 		...(listing !== undefined ? { listing } : {}),
+		...(detachedDigest !== undefined ? { detachedDigest } : {}),
 	};
 }
 
