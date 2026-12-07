@@ -283,7 +283,10 @@ export async function fetchSnapshotBase(
 	readonly base: BlockdiffImageBaseRef;
 	readonly path: string;
 	readonly cacheHit: boolean;
-	/** True when `output` already held exactly this base, read-only, and was left untouched. */
+	/**
+	 * True when `output` already held exactly this base, read-only, and was left untouched: found at the start, or placed
+	 * there by another fetch of this base while this one ran.
+	 */
 	readonly alreadyPresent: boolean;
 }> {
 	const config = await hostConfig(options);
@@ -310,8 +313,8 @@ export async function fetchSnapshotBase(
 			fromBaseRecord: true,
 			...(options.signal !== undefined ? { signal: options.signal } : {}),
 		});
-		await writeVerifiedReadOnlyCopy(ensured.filePath, placed, base, options.signal);
-		return { base, path: placed, cacheHit: ensured.cacheHit, alreadyPresent: false };
+		const written = await writeVerifiedReadOnlyCopy(ensured.filePath, placed, base, options.signal);
+		return { base, path: placed, cacheHit: ensured.cacheHit, alreadyPresent: written === "found" };
 	} finally {
 		await store.close();
 	}
@@ -462,13 +465,15 @@ async function assertStillNames(
 	base: Pick<BlockdiffImageBaseRef, "baseId">,
 ): Promise<void> {
 	const named = await lstat(path).catch(() => undefined);
-	if (named === undefined || named.dev !== checked.dev || named.ino !== checked.ino) {
-		throw new SnapshotError({
-			code: "path-collision",
-			message: `"${path}" was replaced while base "${base.baseId}" was checked or written there, so Atomic doesn't vouch for it.`,
-			retryable: false,
-		});
-	}
+	if (named === undefined || named.dev !== checked.dev || named.ino !== checked.ino) throw replacedOutput(path, base);
+}
+
+function replacedOutput(path: string, base: Pick<BlockdiffImageBaseRef, "baseId">): SnapshotError {
+	return new SnapshotError({
+		code: "path-collision",
+		message: `"${path}" was replaced while base "${base.baseId}" was checked or written there, so Atomic doesn't vouch for it.`,
+		retryable: false,
+	});
 }
 
 /**
@@ -528,15 +533,17 @@ async function holdsExactReadOnlyBase(
 /**
  * Copies `source` into a private folder beside `output` (in a folder only this user or root can change, see
  * `ownerOnlyOutputPath`), checks the copy's size and SHA-256 and makes it read-only through one descriptor, and
- * links that file into place without replacing anything. `output` then either does not exist or names exactly the
- * verified file.
+ * links that file into place without replacing anything. Returns `"placed"` once `output` names exactly the verified
+ * file. When something was linked at `output` first (another fetch of the same base, most often), returns `"found"`
+ * only if that is an exact read-only copy of the base, checked the way `holdsExactReadOnlyBase` checks it up front;
+ * anything else there is refused and left as it is.
  */
 async function writeVerifiedReadOnlyCopy(
 	source: string,
 	output: string,
 	base: Pick<BlockdiffImageBaseRef, "baseId" | "rawSha256" | "imageBytes">,
 	signal: AbortSignal | undefined,
-): Promise<void> {
+): Promise<"placed" | "found"> {
 	const staging = await mkdtemp(join(dirname(output), `.atomic-base-fetch-${process.pid}-`));
 	const staged = join(staging, "base.img");
 	try {
@@ -556,17 +563,13 @@ async function writeVerifiedReadOnlyCopy(
 			try {
 				await link(staged, output);
 			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-					throw new SnapshotError({
-						code: "path-collision",
-						message: `"${output}" already exists; Atomic writes a fetched base only where no file is.`,
-						retryable: false,
-						cause: error,
-					});
-				}
-				throw error;
+				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+				// Linked there since the check up front: keep it if it is this base, and refuse anything else.
+				if (await holdsExactReadOnlyBase(output, base, signal)) return "found";
+				throw replacedOutput(output, base);
 			}
 			await assertStillNames(output, st, base);
+			return "placed";
 		} finally {
 			await handle.close();
 		}

@@ -27,7 +27,9 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import {
+	LocalSnapshotObjectStore,
 	openSnapshotObjectStore,
+	registerSnapshotObjectStoreProvider,
 	type SnapshotObjectStore,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import {
@@ -848,6 +850,128 @@ describe("fetching the base a host expects", () => {
 			} finally {
 				chmodSync(locked, 0o755);
 			}
+		},
+	);
+
+	/**
+	 * Has file storage hold the first download of a stored object until the test releases it, so a second fetch, or
+	 * another program, can act while this fetch waits.
+	 */
+	function holdFirstDownload() {
+		const reached = Promise.withResolvers<void>();
+		const released = Promise.withResolvers<void>();
+		let held = false;
+		const unregister = registerSnapshotObjectStoreProvider("file", (parsed) => {
+			if (parsed.storageType !== "local") throw new Error(`expected file storage, got ${parsed.storageType}`);
+			const store = new LocalSnapshotObjectStore(parsed.rootDir, parsed.canonicalUrl);
+			return new Proxy(store, {
+				get(target, property) {
+					const value: unknown = Reflect.get(target, property, target);
+					if (typeof value !== "function") return value;
+					if (property !== "getToFile") return value.bind(target);
+					return async (key: string, ...rest: unknown[]) => {
+						if (!held && key.startsWith("data/")) {
+							held = true;
+							reached.resolve();
+							await released.promise;
+						}
+						return value.call(target, key, ...rest);
+					};
+				},
+			});
+		});
+		cleanups.push(() => {
+			released.resolve();
+			unregister();
+		});
+		return { reached: reached.promise, release: () => released.resolve() };
+	}
+
+	/** `atomic snapshots host fetch` run in this process, with what it printed. */
+	async function hostFetchPrinted(
+		sandbox: SnapshotSandbox,
+		base: { baseId: string; rawSha256: string },
+		output: string,
+	) {
+		const out: string[] = [];
+		const err: string[] = [];
+		const code = await runSnapshotsCommand(
+			[
+				"host",
+				"fetch",
+				base.baseId,
+				"--expect-raw-sha256",
+				base.rawSha256,
+				"--output",
+				output,
+				"--storage",
+				sandbox.storeUrl,
+			],
+			{
+				cwd: sandbox.root,
+				agentDir: sandbox.agentDir,
+				env: { ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: sandbox.baseCacheDir },
+				stdout: (line) => out.push(line),
+				stderr: (line) => err.push(line),
+			},
+		);
+		return { code, out, err };
+	}
+
+	test.skipIf(!canPlaceFetchedBase)(
+		"two fetches to one output both succeed: one places the base, and the other finds it in place",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
+			const { base } = await published(sandbox);
+			const output = join(realpathSync(sandbox.root), "out", "b.img");
+			const hold = holdFirstDownload();
+			// The command waits on its download, after it found nothing at the output.
+			const command = hostFetchPrinted(sandbox, base, output);
+			await hold.reached;
+			const placed = await fetchSnapshotBase({
+				...settings(sandbox),
+				output,
+				expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+			});
+			assert.deepEqual([placed.alreadyPresent, placed.path], [false, output]);
+			hold.release();
+			assert.deepEqual(await command, {
+				code: 0,
+				out: [`already in place base ${base.baseId} at ${output}`],
+				err: [],
+			});
+			assert.equal(statSync(output).mode & 0o777, 0o444);
+			assert.equal(createHash("sha256").update(readFileSync(output)).digest("hex"), base.rawSha256);
+			assert.deepEqual(readdirSync(dirname(output)), ["b.img"]);
+		},
+	);
+
+	test.skipIf(!canPlaceFetchedBase)(
+		"a file that isn't the base, put at the output while a fetch downloads, is kept and the fetch refused",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
+			const { base } = await published(sandbox);
+			const output = join(realpathSync(sandbox.root), "out", "b.img");
+			const hold = holdFirstDownload();
+			const fetching = fetchSnapshotBase({
+				...settings(sandbox),
+				output,
+				expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+			});
+			await hold.reached;
+			writeFileSync(output, "another program's file");
+			hold.release();
+			await assert.rejects(
+				fetching,
+				(error) =>
+					isSnapshotError(error) &&
+					error.code === "path-collision" &&
+					error.retryable === false &&
+					error.message ===
+						`"${output}" already exists and is not a read-only copy of base "${base.baseId}"; Atomic never overwrites it.`,
+			);
+			assert.equal(readFileSync(output, "utf8"), "another program's file");
+			assert.deepEqual(readdirSync(dirname(output)), ["b.img"]);
 		},
 	);
 });
