@@ -610,6 +610,25 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		await files.dispose();
 	});
 
+	test("a `builtin` function that passes its arguments on still runs a helper on its first call", async () => {
+		const wrapper = 'builtin() { command builtin "$@"; }';
+		const helpers = ['_h_helper() { echo "deferred ran"; }', 'run() { "_$1_helper"; }', ""];
+		bashrc(helpers.join("\n"));
+		const plain = startupFiles();
+		const plainSetup = await plain.prepare("bash", undefined);
+		bashrc([wrapper, ...helpers].join("\n"));
+		const wrapped = startupFiles();
+		const wrappedSetup = await wrapped.prepare("bash", undefined);
+
+		const fromCommand = runWith(plainSetup, `${wrapper}; run h; echo "status $?"`);
+		const fromStartupFiles = runWith(wrappedSetup, 'run h; echo "status $?"');
+
+		assert.equal(fromCommand.output, "deferred ran\nstatus 0\n");
+		assert.equal(fromStartupFiles.output, "deferred ran\nstatus 0\n");
+		await plain.dispose();
+		await wrapped.dispose();
+	});
+
 	test("a command whose `builtin` only prints its arguments never gets the text of the deferred definitions", async () => {
 		bashrc(
 			[
