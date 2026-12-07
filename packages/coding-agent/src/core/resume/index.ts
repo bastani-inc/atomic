@@ -143,7 +143,6 @@ export {
 	mapPathForCwdAsync,
 	mapRestoredPath,
 	mapRestoredPathAsync,
-	type PathContinuation,
 	type WorktreeRootMapping,
 	withWorktreeRestoreNotices,
 	withWorktreeRootMappings,
