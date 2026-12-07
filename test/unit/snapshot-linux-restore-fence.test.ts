@@ -164,15 +164,27 @@ describe.runIf(runsHere)("a restore with the built-in Linux mount controller", (
 			const heads = join(at.root, "store", "heads");
 			let held: number | undefined;
 			let watching = false;
+			let watchError: unknown;
+			// The watch ends with the restore, or after a minute without a mount, and never throws: what went wrong is
+			// asserted below, and the cleanup never meets a watch still running.
+			let watchEnded = false;
+			const watchDeadline = Date.now() + 60_000;
 			const holdOnceMounted = (): void => {
-				if (statSync(at.worktree).dev !== folderDevice) {
-					held = openSync(join(at.worktree, "package.json"), "r");
-					chmodSync(heads, 0o555);
+				if (watchEnded) return;
+				try {
+					if (statSync(at.worktree).dev !== folderDevice) {
+						held = openSync(join(at.worktree, "package.json"), "r");
+						chmodSync(heads, 0o555);
+						return;
+					}
+				} catch (error) {
+					watchError = error;
 					return;
 				}
-				setImmediate(holdOnceMounted);
+				if (Date.now() < watchDeadline) setImmediate(holdOnceMounted);
 			};
 			cleanups.push(() => {
+				watchEnded = true;
 				if (held !== undefined) closeSync(held);
 			});
 			let outcome: { readonly status: string };
@@ -191,8 +203,10 @@ describe.runIf(runsHere)("a restore with the built-in Linux mount controller", (
 					},
 				}).catch((error: unknown) => ({ status: "threw" as const, error }));
 			} finally {
+				watchEnded = true;
 				chmodSync(heads, 0o755);
 			}
+			assert.equal(watchError, undefined);
 			assert.notEqual(outcome.status, "restored");
 			assert.ok(held !== undefined, "the restored worktree was held open before the restore ended");
 			// The rollback couldn't detach the restored generation: it is still what the worktree shows, and the restore
