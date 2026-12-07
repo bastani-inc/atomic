@@ -6,6 +6,7 @@ change what the collector or a save does, with the reason.
 
 ## Checks whose other side never happens
 
+- canonicalManifestKey: emptying the `catch` block can't change behaviour because the function then returns `undefined` either way.
 - extractBaseCompactKey: changing the default `storageUrl` or `key` to other text can't change behaviour because its only caller passes both.
 - extractBaseCompactKey: changing `typeof compactKey !== "string"` to `false` can't change behaviour because a `compactKey` that isn't text never equals the text `dataObjectKey(compactSha256)`, so the next check refuses the record anyway.
 - manifestStoreClockMs: changing `lastModifiedMs !== undefined` to `true` can't change behaviour because `undefined > 0` is false, so an unknown time still gives `+Infinity`.
@@ -13,6 +14,7 @@ change what the collector or a save does, with the reason.
 - deleteCollectedObjects: changing `kept.length === 0 ? res : …` to always build the second form can't change behaviour because adding no kept keys gives the same lists.
 - latestDate: changing `>` to `>=` can't change behaviour because two dates with the same time are the same time.
 - collectSnapshotStoreGarbage (check objects): changing `storeNowMs !== undefined` to `true` in the clean-up of other collectors' check objects can't change behaviour because without a store clock the cutoff is `NaN`, and the comparison with it is false either way.
+- historyManifests: emptying the `catch` block of the manifest's JSON parse can't change behaviour because `parsed` then stays `undefined`, and the version check after it returns no history anyway.
 - parseHead and historyManifests: changing `typeof … generation !== "number"` to `false` can't change behaviour because `Number.isSafeInteger` is false for anything that isn't a number.
 - readManifestCached: changing `typeof parsed?.version === "number"` to `true` can't change behaviour because the version is only compared with `3`, which only the number 3 equals. Changing `typeof parsed?.generation === "number"` to `true` can't change behaviour because `Number.isSafeInteger` is false for anything that isn't a number.
 - readManifestCached: dropping the `?.` from `parsed?.version`, `parsed?.chain` or `parsed?.generation` can't change behaviour because `parsed` is `null` only for a manifest that is the JSON `null`. The `TypeError` that then throws is caught like a parse error, and the manifest is refused as not an object when it is marked.
@@ -20,7 +22,7 @@ change what the collector or a save does, with the reason.
 - readReachableManifest: changing `entry === undefined` to `false` in the refusal check can't change behaviour because a missing manifest has already set `problem` to "is missing".
 - historyManifests: changing `typeof entry.generation === "number" ? { generation } : {}` to always add `generation` can't change behaviour because its caller passes the generation on only when it isn't `undefined`. The same holds for changing `record.generation !== undefined ? { generation } : {}` in markManifestsAndHeads, because readReachableManifest checks the generation only when it isn't `undefined`.
 - markManifestsAndHeads: changing `processedManifests.has(manifestKey)` to `false` in step 2 can't change behaviour because marking a manifest again adds the same keys to the same sets.
-- markManifestsAndHeads: changing `entry === undefined` to `false` in step 2, or the text of the error it throws, can't change behaviour because readReachableManifest has already read and cached every manifest step 2 reads, and the cache keeps it for the whole run.
+- markManifestsAndHeads: changing `entry === undefined` to `false` in step 2, emptying the block that throws there, or changing the text of the error it throws, can't change behaviour because readReachableManifest has already read and cached every manifest step 2 reads, and the cache keeps it for the whole run.
 - markManifestsAndHeads: changing `entry.chain !== undefined ? … : undefined` to always look the chain up, `liveChainHeadGen !== undefined` to `true`, or `entry.generation !== undefined` to `true` can't change behaviour because looking up `undefined` finds nothing, and comparing a number with `undefined` is false.
 - collectSnapshotStoreGarbage: changing `noActiveWriters: options.noActiveWriters === true` to `true` can't change behaviour because collection stops before the delete step unless the delete check found the store's fence or the caller said no save runs, and with the fence the delete step doesn't read `noActiveWriters`.
 
