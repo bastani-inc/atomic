@@ -917,9 +917,18 @@ function diskAttachmentsKeptIn(imageDir: string, route: MountHelperRoute): Mount
 			writeDiskAttachment(diskStateDir(imageDir, imageId), { version: 1, imageId, attachment, mountHelper: route }),
 		find: async (imageId) => {
 			const record = await readDiskAttachment(diskStateDir(imageDir, imageId));
-			return record !== undefined && record.imageId === imageId && record.mountHelper.socket === route.socket
-				? record.attachment
-				: undefined;
+			if (record === undefined) return undefined;
+			// A record of another disk, or from another helper, is no "no record": nothing is detached by name instead.
+			if (record.imageId !== imageId || record.mountHelper.socket !== route.socket) {
+				throw new SnapshotError({
+					code: "corrupt",
+					message:
+						`Atomic's record of the disk "${imageId}" names the image ID "${record.imageId}" and the mount helper at ` +
+						`"${record.mountHelper.socket}", not this restore's "${route.socket}", so Atomic detaches nothing.`,
+					retryable: false,
+				});
+			}
+			return record.attachment;
 		},
 		forget: (imageId) => removeDiskAttachment(diskStateDir(imageDir, imageId)),
 	};
@@ -1247,7 +1256,8 @@ async function restoreSnapshotAttempt(
 			: undefined;
 	const resolvedController = resolveMountController({
 		mountController: explicitController,
-		mountHelper: config.mountHelper,
+		// The socket as its records name it, so the helper asked is the one recorded even if the working folder changes.
+		mountHelper: mountHelperRoute?.socket ?? config.mountHelper,
 		mountHelperImageDir: config.mountHelperImageDir,
 		mountHelperSlotDir: config.mountHelperSlotDir,
 		...(attachedDisk !== undefined ? { attachDisk: attachedDisk.onAnswer } : {}),

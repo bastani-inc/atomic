@@ -54,6 +54,7 @@ import {
 } from "./image-platform.js";
 import { diskStateDir, mountHelperSocketAsReached, readDiskAttachment, removeDiskAttachment } from "./markers.js";
 import { shellWord } from "./private-state.js";
+import { lockWorktreeIfSetUp } from "./restore-slot.js";
 import { readSecretScanValues } from "./secret-scan.js";
 import {
 	type BlockdiffImageBaseRef,
@@ -259,9 +260,36 @@ export async function detachSnapshotImage(
 	const config = await hostConfig(options);
 	const socketPath = requireMountHelper(config);
 	const folders = mountHelperFoldersOf(config);
-	const stateDir = diskStateDir(config.imageDir, mountHelperImageId(options.imagePath, folders));
+	const imageId = mountHelperImageId(options.imagePath, folders);
+	const stateDir = diskStateDir(config.imageDir, imageId);
+	// The disk's lock, which a restore holds while it attaches the disk and keeps its token: the record read here is the
+	// one deleted after the detach, never a later restore's.
+	const lock = await lockWorktreeIfSetUp(options.imagePath, stateDir, "detach");
+	try {
+		// The socket as Atomic's records spell it, so the helper checked against the record is the one asked.
+		return await detachDisk(mountHelperSocketAsReached(socketPath), folders, imageId, stateDir, options);
+	} finally {
+		await lock?.release();
+	}
+}
+
+async function detachDisk(
+	socketPath: string,
+	folders: ReturnType<typeof mountHelperFoldersOf>,
+	imageId: string,
+	stateDir: string,
+	options: InternalSnapshotHostOptions & { readonly imagePath: string },
+): Promise<{ readonly detached: true; readonly alreadyDetached: boolean }> {
 	const record = await readDiskAttachment(stateDir);
-	if (record !== undefined && record.mountHelper.socket !== mountHelperSocketAsReached(socketPath)) {
+	if (record !== undefined && record.imageId !== imageId) {
+		// A record copied or moved from another disk's folder holds that disk's token: it is never sent for this one.
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `Atomic's record of the disk "${options.imagePath}" names the image ID "${record.imageId}", not "${imageId}", so Atomic sends no token for it.`,
+			retryable: false,
+		});
+	}
+	if (record !== undefined && record.mountHelper.socket !== socketPath) {
 		// The token is the helper's that gave it: it is never sent to another one.
 		throw new SnapshotError({
 			code: "invalid-setting",

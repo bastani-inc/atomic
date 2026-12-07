@@ -14,7 +14,10 @@ export interface StandInMountHelper {
 	readonly ops: string[];
 	/** Forgets the requests received so far. */
 	clear(): void;
-	/** Has every later `op` request refused with `{ ok: false, code, message }`, as a helper refuses it. */
+	/**
+	 * Has every later `op` request refused with `{ ok: false, code, message }`, as a helper refuses it. `{attachment}` in
+	 * either stands for the request's attachment token, as a helper that echoes it would send.
+	 */
 	refuse(op: string, code: string, message: string): void;
 	/**
 	 * Has every later `op` request answered with a line that isn't JSON, as when an answer is lost or garbled: the
@@ -59,7 +62,8 @@ export interface StandInMountHelperOptions {
 	 * helpers did before attachment tokens (default `false`). Otherwise, as the pool's helper does, each `attach-disk`
 	 * answers a fresh token (`"attachment"`, 32 lowercase hex characters), and a detach of that disk must send it: a
 	 * missing or different token is refused `other-owner`, one that isn't 32 lowercase hex `malformed`, and a token for
-	 * an image with no disk `not-attached`.
+	 * an image with no disk `not-attached`; and `attach-disk` of an image already attached, as a disk or a slot, is
+	 * refused `attached`, keeping that attach and its token.
 	 */
 	readonly legacyDisks?: boolean;
 	/**
@@ -166,7 +170,8 @@ while True:
         if op in refusals and refusals[op].get("garble"):
             conn.sendall(b"{garbled\n")
         elif op in refusals:
-            answer(conn, {"ok": False, "code": refusals[op]["code"], "message": refusals[op]["message"]})
+            echo = lambda text: text.replace("{attachment}", str(req.get("attachment", "")))
+            answer(conn, {"ok": False, "code": echo(refusals[op]["code"]), "message": echo(refusals[op]["message"])})
         elif op == "attach":
             if make_slots == "1":
                 os.makedirs(os.path.join(slots, req["slot"] + ".root"), exist_ok=True)
@@ -185,6 +190,9 @@ while True:
                 answer(conn, {"ok": False, "code": "malformed", "message": "attach-disk takes exactly imageId, generation and record"})
             elif not os.path.exists(os.path.join(images, req["imageId"] + ".img")):
                 answer(conn, {"ok": False, "code": "not-found", "message": "no such image"})
+            elif legacy_disks != "1" and req["imageId"] in attached:
+                # As the pool's helper does: a held disk or slot keeps its attach, and no new token is given.
+                answer(conn, {"ok": False, "code": "attached", "message": "The image %s is attached." % req["imageId"]})
             else:
                 attached.add(req["imageId"])
                 memory_dir = os.path.join(images, req["imageId"] + ".memory")
@@ -381,11 +389,15 @@ async function startPipeHelper(options: StandInMountHelperOptions, name: string)
 				return;
 			}
 			if (refused !== undefined) {
-				response = { ok: false, ...refused };
+				const echo = (text: string) => text.replaceAll("{attachment}", String(request.attachment ?? ""));
+				response = { ok: false, code: echo(refused.code), message: echo(refused.message) };
 			} else if (request.op === "attach") {
 				if (options.makeSlots !== false)
 					mkdirSync(join(options.slots, `${request.slot}.root`), { recursive: true });
 				attached.add(request.imageId!);
+			} else if (request.op === "attach-disk" && options.legacyDisks !== true && attached.has(request.imageId!)) {
+				// As the pool's helper does: a held disk or slot keeps its attach, and no new token is given.
+				response = { ok: false, code: "attached", message: `The image ${request.imageId} is attached.` };
 			} else if (request.op === "attach-disk") {
 				attached.add(request.imageId!);
 				response = { ok: true, op: "attach-disk", memory: options.diskMemory === true };

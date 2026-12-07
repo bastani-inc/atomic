@@ -158,7 +158,13 @@ async function writeJsonAtomic(filePath: string, payload: unknown): Promise<void
 		throw error;
 	}
 	await handle.close();
-	await rename(tmp, filePath);
+	try {
+		await rename(tmp, filePath);
+	} catch (error) {
+		// What didn't take its place goes: it may hold a secret, such as a disk's attachment token.
+		await unlink(tmp).catch(() => {});
+		throw error;
+	}
 }
 
 function withoutWindowsDevicePrefix(path: string): string {

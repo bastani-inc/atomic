@@ -1317,7 +1317,7 @@ export async function detachMountHelperImage(
 		return { alreadyDetached: false };
 	} catch (error) {
 		if (error instanceof SnapshotError && error.code === "not-mounted") return { alreadyDetached: true };
-		throw error;
+		throw attachment !== undefined ? withoutReplyText(error, attachment, imageId) : error;
 	}
 }
 
@@ -1341,6 +1341,26 @@ export interface MountHelperDiskAttach extends MountHelperAttachedDisk {
 
 /** What a mount helper's attachment token looks like. */
 const ATTACHMENT_PATTERN = /^[0-9a-f]{32}$/u;
+
+/**
+ * The error of a detach that carried the attachment token of the disk `imageId`, without anything the helper sent back
+ * in words: its message, a code that is the token, or a cause from reading its answer could echo the token. Atomic's
+ * code for it, the helper's other code, and whether it was the helper's own refusal stay as they were.
+ */
+function withoutReplyText(error: unknown, token: string, imageId: string): SnapshotError {
+	const known = toSnapshotError(error);
+	const helperCode = known.helperCode !== undefined && known.helperCode !== token ? known.helperCode : undefined;
+	const safe = new SnapshotError({
+		code: known.code,
+		message:
+			`The detach of "${imageId}" through the mount helper failed${helperCode !== undefined ? ` (${helperCode})` : ""}. ` +
+			"What the helper sent back isn't shown, since the request carried the disk's attachment token.",
+		retryable: known.retryable,
+		...(helperCode !== undefined ? { helperCode } : {}),
+	});
+	if (isMountHelperRefusal(error)) mountHelperRefusals.add(safe);
+	return safe;
+}
 
 /**
  * Where Atomic keeps the token a mount helper gives for each virtual machine's disk it attaches (`attach-disk`): a later
@@ -1436,10 +1456,13 @@ export function createSocketMountController(
 					} catch (error) {
 						// A disk whose token Atomic can't keep, Atomic could never detach again: it lets it go now. Once the helper
 						// has, the attach came to nothing, as if the helper had refused it.
-						const detached = await mountHelperCall(
+						// Not under the caller's signal, which may be what stopped the restore: the helper's own time limit bounds it.
+						const detached = await detachMountHelperImage(
 							socketPath,
-							{ op: "detach", imageId, attachment: answer.attachment },
-							signal,
+							folders,
+							imagePath,
+							undefined,
+							answer.attachment,
 						).then(
 							() => true,
 							() => false,
