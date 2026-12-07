@@ -215,7 +215,6 @@ afterEach(async () => {
 			}
 		}
 	}
-	liveChildren.clear();
 
 	while (cleanups.length > 0) {
 		try {
@@ -224,7 +223,7 @@ afterEach(async () => {
 			errors.push(error instanceof Error ? error.message : String(error));
 		}
 	}
-	if (unclosed.length === 0) {
+	if (unclosed.length === 0 && liveChildren.size === 0) {
 		removeSnapshotSandboxes();
 	}
 	while (xfsRoots.length > 0) {
@@ -342,6 +341,12 @@ function runProcess(
 			finish(timedOut ? timeoutError() : error);
 		});
 		child.once("close", (status, signal) => {
+			if (signal !== null) {
+				// Any signaled exit (including external SIGKILL / OOM kill) does not confirm privileged descendants exited.
+				options.xfsFixture?.unsafeReasons.push(
+					`one-shot child exited by signal ${signal} (does not confirm descendant exit)`,
+				);
+			}
 			markClosed();
 			if (timedOut) finish(timeoutError());
 			else finish(undefined, { status, signal, stdout, stderr });
