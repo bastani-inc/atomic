@@ -1,3 +1,0 @@
-### Fixed
-
-- A `history://` search of a session that keeps saving, such as a parent session many subagents report to, no longer waits for the session's newest save before every page it reads. The first read of the session's entries in a call waits for every save in flight, as before. Later reads in that call skip waiting for appends started since, which only add entries after the ones read, but still wait for any other write in flight, such as a replace. The search index's candidate reads also skip waiting for appends, which don't change the index. When each save of a session took a quarter of a second, a search that read 27 pages of it took 7.5 s before and under 1 s after ([#7436](https://github.com/bastani-inc/atomic/issues/7436)).

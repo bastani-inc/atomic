@@ -1,3 +1,0 @@
-### Fixed
-
-- The engine no longer keeps a renderer for every custom message row the main chat ever showed, such as task completion notices. With 100 subagents it added about 15 KB for each notice, thousands an hour; now only the 200 message rows drawn last keep one. An older row keeps only a note of the renderer that drew it, so an extension that changes that renderer still gets the row redrawn, and an older row the host draws again gets a new renderer. A lazily loaded built-in extension also no longer keeps every event subscription it released until it unloads ([#7297](https://github.com/bastani-inc/atomic/pull/7297))

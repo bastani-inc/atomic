@@ -4,6 +4,18 @@ This package is Atomic's fork of `@earendil-works/pi-tui`. Its history up to the
 
 ## [Unreleased]
 
+## [0.11.0-alpha.1] - 2026-12-07
+
+### Added
+
+- `Component.renderOffscreen?(width)` gives the rows a `WindowedContainer` measures a component with while it is out of view, without asking for new content. The background sweep uses it when a child has it; a child in view is always drawn with `render()` ([#7320](https://github.com/bastani-inc/atomic/pull/7320)).
+- `Component.selectionRows?()` lets a component that scrolls rows of its own report which document rows its last render drew. `TuiAltScreen` holds a selection over it in document rows, so the highlight follows the text as the component scrolls and a copy reads rows scrolled out of view ([#7379](https://github.com/bastani-inc/atomic/issues/7379)).
+
+### Fixed
+
+- An overlay opened with `showOverlay` now hides each Kitty or iTerm2 image whose rows it covers, including an image another overlay draws, until the overlay closes. Before, the image's own row stayed on screen in place of the overlay's row, and a Kitty image was drawn over the overlay's text below it ([#7538](https://github.com/bastani-inc/atomic/pull/7538)).
+- `TuiAltScreen` anchors a selection made in a `ScrollView` outside every overlay to the scroll view's rows even while an overlay is open elsewhere, and no longer draws a selection's highlight over an overlay above it ([#7379](https://github.com/bastani-inc/atomic/issues/7379)).
+
 ## [0.10.27] - 2026-12-02
 
 ### Added

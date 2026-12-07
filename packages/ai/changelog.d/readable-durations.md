@@ -1,4 +1,0 @@
-### Changed
-
-- Timeout and retry-delay errors give durations in words instead of raw milliseconds or seconds. A stalled stream now reads `Provider stream timed out after 5 minutes without progress (stream deadline exceeded; raise streamDeadlineMs to wait longer)`, and a server wait over the retry limit reads `Server requested a retry delay of 5d 11h (max: 1 minute)`. A requested wait is rounded up and a configured limit is rounded down, so a wait over its limit never reads as equal to it. The same applies to request, response-header, error-body, WebSocket connect and idle, image generation and ChatGPT usage-limit messages ([#7467](https://github.com/bastani-inc/atomic/issues/7467)).
-- A failed attempt that its stream deadline ended now carries a `provider_stream_deadline` diagnostic, and `isRetryableAssistantError()` retries it by that diagnostic instead of by its message text ([#7467](https://github.com/bastani-inc/atomic/issues/7467)).
