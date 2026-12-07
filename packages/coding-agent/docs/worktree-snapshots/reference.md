@@ -30,6 +30,8 @@ Every worktree snapshot operation is exposed consistently across the CLI, TypeSc
 | Fork a stored generation or local edits | `fork (--from-chain SRC_CHAIN_ID \| --new-chain)` | `forkSnapshot` | `fork_snapshot` |
 | Collect unreferenced storage objects | `collect [--dry-run] [--grace SECONDS] [--no-active-writers]` | None (CLI) | None (CLI) |
 
+`head` (SDK `snapshotHead`) is the check to run before letting a worktree go, such as before releasing a machine. It says saved (`atomic snapshots head` exits `0`, and the SDK reports `saved: true`) only when Atomic compared the worktree with what it recorded when `init`, a restore, or a save last set it up on this machine and found nothing changed. Every other case is `saved: false` and exit `1`, including a folder that nothing set up, a mount helper's slot, and no snapshot chain. Atomic compares what it recorded (the image file's stamp, or the worktree's file listing), not the files' contents. `status` reports how snapshots are set up and the last save, but doesn't check the worktree's files.
+
 ## Standalone SDK functions
 
 Hosts that manage worktree disk images outside or before creating an `AgentSession` (for example, preparing repository bases, waking a worktree before opening the first turn, or saving after closing a session) import the standalone snapshot functions from `@bastani/atomic`.

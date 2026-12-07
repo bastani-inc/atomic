@@ -66,6 +66,7 @@ import {
 	toSnapshotError,
 	unprotectedFolderNotice,
 	unprotectedWorktreeFolder,
+	WORKTREE_NOT_SET_UP,
 	writtenWhileDetachedNotice,
 } from "../core/snapshots/index.js";
 import { checkSnapshotMounting, type SnapshotMountCheck } from "../core/snapshots/mount-check.js";
@@ -128,6 +129,9 @@ Commands:
            at it, or roll back to it (rollback --generation <n>) to move the chain back.
            Pass --force to replace a local image that has unsaved changes.
   head     Show whether this worktree matches the stored chain head, with the head's metadata (including attestation).
+           It exits 0 only when Atomic compared the worktree with what it recorded when init, a restore or a save
+           last set it up here and found nothing changed, and 1 otherwise: a script can check it before letting the
+           worktree go. status doesn't check the worktree's files.
   list     List every retained generation on a chain (plus store head summary and attestation).
   rollback Publish a new generation equal to an earlier generation (after mount succeeds) under the usual fence.
   fork     Start a new chain (generation 1) from a stored generation (--from-chain) or this worktree (--new-chain).
@@ -172,7 +176,7 @@ Options:
 
 Exit codes:
   0  Done, a dry run included.
-  1  Failed, or you answered no when remove asked to confirm.
+  1  Failed, you answered no when remove asked to confirm, or head didn't find the worktree saved.
   2  Usage mistake, including remove without --yes where there is no terminal to confirm on.
   3  collect deleted nothing because saves might be running.
 
@@ -2377,9 +2381,14 @@ async function runSnapshotsSubcommand(
 		const stopped = reportIfStopped(asJson);
 		if (stopped !== undefined) return stopped;
 		if (!report.saved && !report.chain) {
-			out(asJson ? "null" : "No snapshot chain for this worktree yet.");
-			return 0;
+			out(
+				asJson
+					? cliJson(report)
+					: `head: unknown (no snapshot chain)${report.error ? `: ${cliText(report.error.message)}` : "."}`,
+			);
+			return 1;
 		}
+		const unverified = report.saved ? undefined : report.omitted.find((omission) => omission.reason === "unverified");
 		if (asJson) {
 			out(cliJson(report));
 		} else if (report.saved && report.snapshotId === null) {
@@ -2390,11 +2399,13 @@ async function runSnapshotsSubcommand(
 			out(
 				`head: saved (chain ${report.chain}, generation ${report.generation}, snapshot ${report.snapshotId ?? "none"})`,
 			);
-		} else if (report.omitted.some((omission) => omission.reason === "unverified") && report.error === undefined) {
+		} else if (unverified !== undefined && report.error === undefined) {
 			const stored = report.head ? `store head gen ${report.head.generation}` : "nothing saved yet";
-			out(
-				`head: unknown (chain ${report.chain}, ${stored}): Atomic keeps no record of the files in a mount helper's slot, so it can't tell whether this worktree changed. Save it to be sure.`,
-			);
+			const why =
+				unverified.message === WORKTREE_NOT_SET_UP
+					? WORKTREE_NOT_SET_UP
+					: "Atomic keeps no record of the files in a mount helper's slot, so it can't tell whether this worktree changed. Save it to be sure.";
+			out(`head: unknown (chain ${report.chain}, ${stored}): ${why}`);
 		} else if (report.snapshotId === null && report.head === undefined && report.error === undefined) {
 			out(
 				`head: unsaved (chain ${report.chain}, nothing saved yet): files changed since \`${APP_NAME} snapshots init\` set this worktree up from base ${report.baseId ?? "its base"}. Run \`${APP_NAME} snapshots save\` to save them as generation 1.`,

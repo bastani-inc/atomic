@@ -54,6 +54,7 @@ export {
 	snapshotStatus,
 	snapshotStatusInternal,
 	turnEndSnapshotSupport,
+	WORKTREE_NOT_SET_UP,
 	type WorktreeImageInOtherFolder,
 	worktreeImageInOtherFolder,
 	worktreeInOtherImageFolderMessage,
