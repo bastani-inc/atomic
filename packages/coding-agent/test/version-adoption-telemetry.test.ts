@@ -11,7 +11,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import { VERSION, VERSION_ADOPTION_ENDPOINT } from "../src/config.js";
 import { FileSettingsStorage, SettingsManager } from "../src/core/settings-manager.js";
@@ -29,8 +29,9 @@ const renameHook = vi.hoisted(() => ({ afterRename: undefined as (() => void) | 
 const boundReleaseHook = vi.hoisted(() => ({
 	wrapRelease: undefined as ((release: () => Promise<void>) => () => Promise<void>) | undefined,
 }));
-// Each launch's state work, and each answered ping's, binds the agent's cache folder once and releases it when done.
-const stateFolders = vi.hoisted(() => ({ bound: 0, released: 0 }));
+// Each launch's state work, and each answered ping's, starts by making sure the agent's cache folder exists. It ends
+// when that folder or the agent folder is refused before it is bound, or when its binding is released.
+const stateWork = vi.hoisted(() => ({ started: 0, ended: 0 }));
 
 vi.mock("../src/core/rename-retry.ts", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("../src/core/rename-retry.ts")>();
@@ -43,18 +44,54 @@ vi.mock("../src/core/rename-retry.ts", async (importOriginal) => {
 	};
 });
 
+vi.mock("../src/core/snapshots/private-state.js", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../src/core/snapshots/private-state.js")>();
+	return {
+		...actual,
+		ensurePrivateStateFolder: async (folder: string) => {
+			stateWork.started += 1;
+			try {
+				await actual.ensurePrivateStateFolder(folder);
+			} catch (error) {
+				stateWork.ended += 1;
+				throw error;
+			}
+		},
+		assertPrivateStateFolder: async (folder: string) => {
+			// The cache folder is checked again once it is bound; a refusal then releases the binding.
+			const beforeBinding = basename(folder) !== "cache";
+			try {
+				const trusted = await actual.assertPrivateStateFolder(folder);
+				if (!trusted && beforeBinding) stateWork.ended += 1;
+				return trusted;
+			} catch (error) {
+				if (beforeBinding) stateWork.ended += 1;
+				throw error;
+			}
+		},
+	};
+});
+
 vi.mock("../src/core/snapshot-storage/bound-directory.js", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("../src/core/snapshot-storage/bound-directory.js")>();
 	return {
 		...actual,
 		bindDirectory: async (...args: Parameters<typeof actual.bindDirectory>) => {
-			const bound = await actual.bindDirectory(...args);
-			if (!bound) return bound;
-			stateFolders.bound += 1;
+			let bound: Awaited<ReturnType<typeof actual.bindDirectory>>;
+			try {
+				bound = await actual.bindDirectory(...args);
+			} catch (error) {
+				stateWork.ended += 1;
+				throw error;
+			}
+			if (!bound) {
+				stateWork.ended += 1;
+				return bound;
+			}
 			let released: Promise<void> | undefined;
 			const release = () =>
 				(released ??= bound.release().finally(() => {
-					stateFolders.released += 1;
+					stateWork.ended += 1;
 				}));
 			return { ...bound, release: boundReleaseHook.wrapRelease ? boundReleaseHook.wrapRelease(release) : release };
 		},
@@ -120,15 +157,16 @@ function writeChangelog(content: string): void {
 }
 
 /**
- * Waits until `count` launches or answered pings started after `mark` (a `stateFolders.bound` reading) have finished
+ * Waits until `count` launches or answered pings started after `mark` (a `stateWork.started` reading) have finished
  * their state work, and every earlier one too. A fixed sleep instead lets a launch that a slow runner hasn't finished
- * read the state the test writes for its next step, or outlive the test.
+ * read the state the test writes for its next step, or outlive the test. Work queued behind other work, or started by
+ * an answered ping, starts in the same turn of the event loop that ends the work before it, so it is never missed.
  */
 async function stateWorkDone(mark: number, count: number): Promise<void> {
 	await vi.waitFor(
 		() => {
-			assert.ok(stateFolders.bound - mark >= count, `${stateFolders.bound - mark} of ${count} state folders bound`);
-			assert.equal(stateFolders.released, stateFolders.bound, "a state folder is still bound");
+			assert.ok(stateWork.started - mark >= count, `${stateWork.started - mark} of ${count} state work started`);
+			assert.equal(stateWork.ended, stateWork.started, "state work still running");
 		},
 		{ timeout: 20_000, interval: 5 },
 	);
@@ -151,19 +189,22 @@ beforeEach(() => {
 
 afterEach(async () => {
 	vi.useRealTimers();
-	await stateWorkDone(stateFolders.bound, 0);
-	vi.unstubAllEnvs();
-	vi.restoreAllMocks();
-	changelogFixture.path = "";
-	renameHook.afterRename = undefined;
-	boundReleaseHook.wrapRelease = undefined;
-	if (tempDir) {
-		rmSync(tempDir, { recursive: true, force: true });
-		tempDir = undefined;
-	}
-	for (const key of SAVED_ENV_KEYS) {
-		if (savedEnv[key] === undefined) delete process.env[key];
-		else process.env[key] = savedEnv[key];
+	try {
+		await stateWorkDone(stateWork.started, 0);
+	} finally {
+		vi.unstubAllEnvs();
+		vi.restoreAllMocks();
+		changelogFixture.path = "";
+		renameHook.afterRename = undefined;
+		boundReleaseHook.wrapRelease = undefined;
+		if (tempDir) {
+			rmSync(tempDir, { recursive: true, force: true });
+			tempDir = undefined;
+		}
+		for (const key of SAVED_ENV_KEYS) {
+			if (savedEnv[key] === undefined) delete process.env[key];
+			else process.env[key] = savedEnv[key];
+		}
 	}
 });
 
@@ -719,7 +760,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
 
 		const firstManager = SettingsManager.create(cwd, agentDir);
-		let mark = stateFolders.bound;
+		let mark = stateWork.started;
 		reportInstallTelemetry({ settingsManager: firstManager }, "4.0.1");
 		await stateWorkDone(mark, 2);
 		await vi.waitFor(() => {
@@ -734,7 +775,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 		});
 
 		const secondManager = SettingsManager.create(cwd, agentDir);
-		mark = stateFolders.bound;
+		mark = stateWork.started;
 		reportInstallTelemetry({ settingsManager: secondManager }, "4.0.2");
 		await stateWorkDone(mark, 1);
 		assert.equal(fetchMock.mock.calls.length, 1);
@@ -747,7 +788,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 			}),
 		);
 		const thirdManager = SettingsManager.create(cwd, agentDir);
-		mark = stateFolders.bound;
+		mark = stateWork.started;
 		reportInstallTelemetry({ settingsManager: thirdManager }, "4.0.3");
 		await stateWorkDone(mark, 2);
 		await vi.waitFor(() => {
@@ -766,7 +807,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 
 		writeFileSync(statePath, "x".repeat(5000));
 		const fourthManager = SettingsManager.create(cwd, agentDir);
-		mark = stateFolders.bound;
+		mark = stateWork.started;
 		reportInstallTelemetry({ settingsManager: fourthManager }, "4.0.4");
 		await stateWorkDone(mark, 2);
 		await vi.waitFor(() => {
@@ -793,7 +834,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 			const symlinkFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
 			vi.spyOn(globalThis, "fetch").mockImplementation(symlinkFetch);
 			const symlinkManager = SettingsManager.create(cwd, symlinkAgentDir);
-			mark = stateFolders.bound;
+			mark = stateWork.started;
 			reportInstallTelemetry({ settingsManager: symlinkManager }, "4.0.5");
 			await stateWorkDone(mark, 1);
 			assert.equal(symlinkFetch.mock.calls.length, 0);
@@ -808,8 +849,9 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 			const cacheLinkFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
 			vi.spyOn(globalThis, "fetch").mockImplementation(cacheLinkFetch);
 			const cacheLinkManager = SettingsManager.create(cwd, symlinkCacheAgentDir);
+			mark = stateWork.started;
 			reportInstallTelemetry({ settingsManager: cacheLinkManager }, "4.0.6");
-			await new Promise((resolve) => setTimeout(resolve, 40));
+			await stateWorkDone(mark, 1);
 			assert.equal(cacheLinkFetch.mock.calls.length, 0);
 			assert.equal(existsSync(join(outsideCacheDir, "version-adoption-state.json")), false);
 
@@ -819,8 +861,9 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 			const writableFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
 			vi.spyOn(globalThis, "fetch").mockImplementation(writableFetch);
 			const writableManager = SettingsManager.create(cwd, writableAgentDir);
+			mark = stateWork.started;
 			reportInstallTelemetry({ settingsManager: writableManager }, "4.0.7");
-			await new Promise((resolve) => setTimeout(resolve, 40));
+			await stateWorkDone(mark, 1);
 			assert.equal(writableFetch.mock.calls.length, 0);
 			chmodSync(writableAgentDir, 0o700);
 
@@ -832,7 +875,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 			const writableStateFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
 			vi.spyOn(globalThis, "fetch").mockImplementation(writableStateFetch);
 			const writableStateManager = SettingsManager.create(cwd, writableStateAgentDir);
-			mark = stateFolders.bound;
+			mark = stateWork.started;
 			reportInstallTelemetry({ settingsManager: writableStateManager }, "4.0.8");
 			await stateWorkDone(mark, 1);
 			assert.equal(writableStateFetch.mock.calls.length, 0);
@@ -846,7 +889,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 			const writableSettingsFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
 			vi.spyOn(globalThis, "fetch").mockImplementation(writableSettingsFetch);
 			const writableSettingsManager = SettingsManager.create(cwd, writableSettingsAgentDir);
-			mark = stateFolders.bound;
+			mark = stateWork.started;
 			reportInstallTelemetry({ settingsManager: writableSettingsManager }, "4.0.9");
 			await stateWorkDone(mark, 1);
 			assert.equal(writableSettingsFetch.mock.calls.length, 0);
@@ -879,7 +922,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 
 		const directFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
 		vi.spyOn(globalThis, "fetch").mockImplementation(directFetch);
-		const mark = stateFolders.bound;
+		const mark = stateWork.started;
 		reportInstallTelemetry({ settingsManager: staleManager }, "5.0.1");
 		await stateWorkDone(mark, 1);
 		assert.equal(directFetch.mock.calls.length, 0);
@@ -915,7 +958,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ enableInstallTelemetry: false }, null, 2));
 		};
 		const manager = SettingsManager.create(cwd, agentDir);
-		let mark = stateFolders.bound;
+		let mark = stateWork.started;
 		reportInstallTelemetry({ settingsManager: manager }, "5.1.1");
 		await stateWorkDone(mark, 1);
 		assert.equal(renameRan, true);
@@ -931,7 +974,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 			overrideRenameRan = true;
 			delete process.env.ATOMIC_TELEMETRY;
 		};
-		mark = stateFolders.bound;
+		mark = stateWork.started;
 		reportInstallTelemetry({ settingsManager: overrideDropManager }, "5.1.2");
 		await stateWorkDone(mark, 1);
 		assert.equal(overrideRenameRan, true);
@@ -945,7 +988,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 			offlineRenameRan = true;
 			vi.stubEnv("ATOMIC_OFFLINE", "1");
 		};
-		mark = stateFolders.bound;
+		mark = stateWork.started;
 		reportInstallTelemetry({ settingsManager: offlineCancelManager }, "5.1.3");
 		await stateWorkDone(mark, 1);
 		assert.equal(offlineRenameRan, true);
@@ -972,12 +1015,15 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 			await origRelease();
 		};
 		const releaseOrderManager = SettingsManager.create(cwd, releaseOrderDir);
-		mark = stateFolders.bound;
+		mark = stateWork.started;
 		reportInstallTelemetry({ settingsManager: releaseOrderManager }, "5.1.4");
-		await vi.waitFor(() => {
-			assert.deepEqual(events, ["fetch", "release-start"]);
-		});
-		finishRelease();
+		try {
+			await vi.waitFor(() => {
+				assert.deepEqual(events, ["fetch", "release-start"]);
+			});
+		} finally {
+			finishRelease();
+		}
 		await stateWorkDone(mark, 2);
 	});
 
@@ -1025,7 +1071,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 		vi.spyOn(globalThis, "fetch").mockImplementation(fileFetch);
 
 		const fileManager = SettingsManager.create(cwd, agentDir);
-		let mark = stateFolders.bound;
+		let mark = stateWork.started;
 		reportInstallTelemetry({ settingsManager: fileManager }, "6.1.1");
 		reportInstallTelemetry({ settingsManager: fileManager }, "6.1.2");
 		await stateWorkDone(mark, 3);
@@ -1035,7 +1081,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 			assert.equal(saved.backoff?.failures, 1);
 		});
 
-		mark = stateFolders.bound;
+		mark = stateWork.started;
 		resolveFileFirst(new Response(null, { status: 204 }));
 		await stateWorkDone(mark, 1);
 
@@ -1047,7 +1093,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 		assert.ok((afterLateSuccess.backoff?.backoffUntilMs ?? 0) > Date.now());
 
 		const nextManager = SettingsManager.create(cwd, agentDir);
-		mark = stateFolders.bound;
+		mark = stateWork.started;
 		reportInstallTelemetry({ settingsManager: nextManager }, "6.1.3");
 		await stateWorkDone(mark, 1);
 		assert.equal(fileFetch.mock.calls.length, 2);
@@ -1102,7 +1148,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 		};
 
 		const statePath = join(agentDir, "cache", "version-adoption-state.json");
-		let mark = stateFolders.bound;
+		let mark = stateWork.started;
 		assert.equal(await runFreshProcess("1.2.4", "## [1.2.4]\n\n- newer\n\n## [1.2.3]\n\n- older\n"), "1.2.4");
 		await stateWorkDone(mark, 2);
 		await vi.waitFor(() => {
@@ -1114,12 +1160,12 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 		assert.deepEqual(pingedVersions, ["1.2.4"]);
 
 		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ lastChangelogVersion: "1.2.3" }, null, 2));
-		mark = stateFolders.bound;
+		mark = stateWork.started;
 		assert.equal(await runFreshProcess("1.2.4", "## [1.2.4]\n\n- newer\n\n## [1.2.3]\n\n- older\n"), "1.2.4");
 		await stateWorkDone(mark, 1);
 		assert.deepEqual(pingedVersions, ["1.2.4"]);
 
-		mark = stateFolders.bound;
+		mark = stateWork.started;
 		assert.equal(await runFreshProcess("1.2.5", "## [1.2.5]\n\n- newest\n\n## [1.2.4]\n\n- newer\n"), "1.2.5");
 		await stateWorkDone(mark, 2);
 		await vi.waitFor(() => {
