@@ -1920,12 +1920,13 @@ describe.skipIf(process.platform !== "linux")(
 			assert.equal(await builtInWorktreeMountState(wt, controller), "mounted");
 			assert.equal(await controller.mountedImagePath!(wt), imagePath);
 
-			// 4. Unresolvable leaf (dangling symlink / ELOOP) absent from mountinfo: must report "unknown" (never "detached")
-			//    and fail closed in snapshotHead even when an unchanged imageStamp exists for its lexical path.
+			// 4. Unresolvable leaf (dangling symlink, dangling-symlink ancestor, or ELOOP) absent from mountinfo:
+			//    must report "unknown" (never "detached") and fail closed in snapshotHead even with untouched imageStamp.
 			host.mountinfo = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n";
 			const danglingLeaf = join(root, "dangling-wt");
 			symlinkSync(join(root, "no-such-target"), danglingLeaf);
 			assert.equal(await builtInWorktreeMountState(danglingLeaf, controller), "unknown");
+			assert.equal(await builtInWorktreeMountState(join(danglingLeaf, "child"), controller), "unknown");
 			const loopA = join(root, "loop-a");
 			const loopB = join(root, "loop-b");
 			symlinkSync(loopB, loopA);

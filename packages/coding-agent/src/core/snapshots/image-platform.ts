@@ -2455,12 +2455,10 @@ async function resolvePosixMountLookupTarget(
 		const missing: string[] = [];
 		let cur = abs;
 		for (;;) {
+			let curExists = false;
 			try {
 				await lstat(cur);
-				// `cur` exists: if it is the original leaf, it is a dangling symlink (lstat succeeded while realpath failed).
-				if (missing.length === 0) return { target: abs, resolved: false, reason };
-				const canonicalAncestor = await realpath(cur);
-				return { target: join(canonicalAncestor, ...missing), resolved: true };
+				curExists = true;
 			} catch (lstatErr) {
 				const lstatCode = (lstatErr as NodeJS.ErrnoException | undefined)?.code;
 				if (lstatCode !== "ENOENT") {
@@ -2470,11 +2468,27 @@ async function resolvePosixMountLookupTarget(
 						reason: lstatErr instanceof Error ? lstatErr.message : String(lstatErr),
 					};
 				}
-				const parent = dirname(cur);
-				if (parent === cur) return { target: abs, resolved: false, reason };
-				missing.unshift(basename(cur));
-				cur = parent;
 			}
+			if (curExists) {
+				// `cur` exists: if it is the original leaf, it is a dangling symlink (lstat succeeded while realpath failed).
+				// If it is an ancestor, `realpath(cur)` must succeed: any failure (including ENOENT on a dangling-symlink
+				// ancestor or transient race) stays unresolved (`resolved: false`).
+				if (missing.length === 0) return { target: abs, resolved: false, reason };
+				try {
+					const canonicalAncestor = await realpath(cur);
+					return { target: join(canonicalAncestor, ...missing), resolved: true };
+				} catch (ancestorErr) {
+					return {
+						target: abs,
+						resolved: false,
+						reason: ancestorErr instanceof Error ? ancestorErr.message : String(ancestorErr),
+					};
+				}
+			}
+			const parent = dirname(cur);
+			if (parent === cur) return { target: abs, resolved: false, reason };
+			missing.unshift(basename(cur));
+			cur = parent;
 		}
 	}
 }
@@ -7661,38 +7675,78 @@ function macOsUnreadableError(
 	return new SnapshotError({ code: "io", message, retryable: false });
 }
 
-function macOsMountPathsEqual(a: string, b: string): boolean {
-	return a === b || a.normalize("NFD").toUpperCase() === b.normalize("NFD").toUpperCase();
+function macOsFoldedKey(path: string): string {
+	return path.normalize("NFD").toUpperCase();
 }
 
 /**
- * Matches one line of macOS `mount` output (`<device> on <mountpoint> (<options>)`) against `target` without a greedy
- * regex, handling mount paths containing `" on "` or `" ("` as well as macOS case/NFD equivalence.
+ * Matches one line of macOS `mount` output (`<device> on <mountpoint> (<options>)`) against exact `target` without a
+ * greedy regex, rejecting carriage returns and handling mount paths containing `" on "` or `" ("`.
  */
-function matchMacOsMountLine(line: string, target: string): string | undefined {
+function matchMacOsMountLineExact(line: string, target: string): string | undefined {
 	if (line.includes("\r")) return undefined;
 	const optsStart = line.lastIndexOf(" (");
 	if (optsStart <= 0 || !line.endsWith(")")) return undefined;
 	const head = line.slice(0, optsStart);
-	const normalizedTarget = target.normalize("NFD").toUpperCase();
+	const suffix = ` on ${target}`;
+	if (!head.endsWith(suffix) || head.length <= suffix.length) return undefined;
+	return head.slice(0, head.length - suffix.length);
+}
+
+/**
+ * Extracts a case/NFD-similar `(device, mountPoint)` candidate from a macOS `mount` line for filesystem-identity
+ * verification when no exact match was found.
+ */
+function matchMacOsMountLineSimilar(
+	line: string,
+	normalizedTarget: string,
+): { readonly volume: string; readonly mountPoint: string } | undefined {
+	if (line.includes("\r")) return undefined;
+	const optsStart = line.lastIndexOf(" (");
+	if (optsStart <= 0 || !line.endsWith(")")) return undefined;
+	const head = line.slice(0, optsStart);
 	const suffix = ` ON ${normalizedTarget}`;
-	const normalizedHead = head.normalize("NFD").toUpperCase();
+	const normalizedHead = macOsFoldedKey(head);
 	if (!normalizedHead.endsWith(suffix) || normalizedHead.length <= suffix.length) return undefined;
 	for (let pos = head.indexOf(" on "); pos > 0; pos = head.indexOf(" on ", pos + 1)) {
-		if (
-			head
-				.slice(pos + 4)
-				.normalize("NFD")
-				.toUpperCase() === normalizedTarget
-		) {
-			return head.slice(0, pos);
+		const candidateMp = head.slice(pos + 4);
+		if (macOsFoldedKey(candidateMp) === normalizedTarget) {
+			return { volume: head.slice(0, pos), mountPoint: candidateMp };
 		}
 	}
 	return undefined;
 }
 
+/**
+ * Whether `candidate` and `target` are proven by the filesystem to be the exact same non-symlink directory (`dev` + `ino`).
+ * Returns `"same"`, `"different"`, or `"unknown"` when either path cannot be verified cleanly.
+ */
+async function sameMacOsMountDirectory(candidate: string, target: string): Promise<"same" | "different" | "unknown"> {
+	try {
+		const [candStat, targetStat] = await Promise.all([
+			lstat(candidate, { bigint: true }),
+			lstat(target, { bigint: true }),
+		]);
+		return candStat.isDirectory() &&
+			targetStat.isDirectory() &&
+			candStat.dev === targetStat.dev &&
+			candStat.ino === targetStat.ino
+			? "same"
+			: "different";
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException | undefined)?.code;
+		return code === "ENOENT" ? "different" : "unknown";
+	}
+}
+
 async function macOsFolderShows(mountPoint: string, signal?: AbortSignal): Promise<MacOsFolderShows> {
 	const { target, resolved, reason: resolveReason } = await resolvePosixMountLookupTarget(mountPoint);
+	const normalizedTarget = macOsFoldedKey(target);
+	const similarHdiutilCandidates: {
+		readonly mp: string;
+		readonly image: string;
+		readonly blockProcess: number | undefined;
+	}[] = [];
 	try {
 		const info = await runCommandAsync("hdiutil", ["info"], signal ? { signal } : {});
 		if (info.exitCode === 0) {
@@ -7721,19 +7775,47 @@ async function macOsFolderShows(mountPoint: string, signal?: AbortSignal): Promi
 				}
 				const cols = line.split("\t");
 				const mp = cols[cols.length - 1]?.trim();
-				if (mp && macOsMountPathsEqual(mp, target) && currentImagePath) {
-					const image = currentImagePath;
-					const volume = await realpath(image).catch(() => resolve(image));
-					const unreadable = macOsImageServerGone(blockProcess) ?? (await macOsUnreadableRoot(target));
+				if (mp && currentImagePath) {
+					if (mp === target) {
+						const image = currentImagePath;
+						const volume = await realpath(image).catch(() => resolve(image));
+						const unreadable = macOsImageServerGone(blockProcess) ?? (await macOsUnreadableRoot(target));
+						return unreadable
+							? {
+									kind: "unreadable",
+									volume,
+									// Only a hint for the message: failing to find it never changes what the folder shows.
+									...(await macOsWorktreeChain(image, target).catch(() => ({}))),
+									...unreadable,
+								}
+							: { kind: "volume", volume };
+					}
+					if (macOsFoldedKey(mp) === normalizedTarget) {
+						similarHdiutilCandidates.push({ mp, image: currentImagePath, blockProcess });
+					}
+				}
+			}
+			// Only after checking all exact rows: check any case/NFD-similar row by filesystem directory identity
+			// so distinct `work` and `WORK` folders on case-sensitive APFS are never conflated.
+			for (const cand of similarHdiutilCandidates) {
+				const relation = await sameMacOsMountDirectory(cand.mp, target);
+				if (relation === "same") {
+					const volume = await realpath(cand.image).catch(() => resolve(cand.image));
+					const unreadable = macOsImageServerGone(cand.blockProcess) ?? (await macOsUnreadableRoot(target));
 					return unreadable
 						? {
 								kind: "unreadable",
 								volume,
-								// Only a hint for the message: failing to find it never changes what the folder shows.
-								...(await macOsWorktreeChain(image, target).catch(() => ({}))),
+								...(await macOsWorktreeChain(cand.image, target).catch(() => ({}))),
 								...unreadable,
 							}
 						: { kind: "volume", volume };
+				}
+				if (relation === "unknown") {
+					return {
+						kind: "unknown",
+						reason: `cannot confirm whether "${cand.mp}" and "${target}" are the same folder`,
+					};
 				}
 			}
 		}
@@ -7749,9 +7831,22 @@ async function macOsFolderShows(mountPoint: string, signal?: AbortSignal): Promi
 		return { kind: "unknown", reason: error instanceof Error ? error.message : String(error) };
 	}
 	if (res.exitCode !== 0) return { kind: "unknown", reason: res.stderr.trim() || `mount exited ${res.exitCode}` };
+	const similarMountCandidates: { readonly volume: string; readonly mountPoint: string }[] = [];
 	for (const line of res.stdout.split("\n")) {
-		const volume = matchMacOsMountLine(line, target);
-		if (volume !== undefined) return { kind: "volume", volume };
+		const exactVolume = matchMacOsMountLineExact(line, target);
+		if (exactVolume !== undefined) return { kind: "volume", volume: exactVolume };
+		const similar = matchMacOsMountLineSimilar(line, normalizedTarget);
+		if (similar !== undefined) similarMountCandidates.push(similar);
+	}
+	for (const cand of similarMountCandidates) {
+		const relation = await sameMacOsMountDirectory(cand.mountPoint, target);
+		if (relation === "same") return { kind: "volume", volume: cand.volume };
+		if (relation === "unknown") {
+			return {
+				kind: "unknown",
+				reason: `cannot confirm whether "${cand.mountPoint}" and "${target}" are the same folder`,
+			};
+		}
 	}
 	if (!resolved) {
 		return { kind: "unknown", reason: resolveReason ?? `cannot resolve canonical path for "${mountPoint}"` };

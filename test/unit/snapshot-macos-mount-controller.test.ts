@@ -1707,16 +1707,75 @@ posixDescribe("attaching a macOS worktree image read-only to check it", () => {
 		fakes.queue("mount", [{ code: 0, stdout: `/dev/disk8s1 on ${parenOnDir} (apfs, local)\n` }]);
 		assert.equal(await builtInWorktreeMountState(parenOnDir, controller), "mounted");
 
-		// Case-variant spelling in fallback `mount` still matches on macOS.
-		fakes.queue("hdiutil", [{ code: 0, stdout: "" }]);
-		fakes.queue("mount", [{ code: 0, stdout: `/dev/disk9s1 on ${wt.toUpperCase()} (apfs, local)\n` }]);
-		assert.equal(await builtInWorktreeMountState(wt, controller), "mounted");
+		// Distinct case-differing sibling directories (case-sensitive APFS) must NOT be conflated:
+		// an exact row for `work` wins even if a `WORK` row appears earlier, and mounting only `WORK` leaves `work` detached.
+		const lowerWork = join(dir, "work");
+		const upperWork = join(dir, "WORK");
+		mkdirSync(lowerWork);
+		let caseSensitiveDir = false;
+		try {
+			mkdirSync(upperWork);
+			caseSensitiveDir = true;
+		} catch {
+			// Running on a case-insensitive volume (standard macOS APFS): `lowerWork` and `upperWork` are the same inode.
+		}
+		if (caseSensitiveDir) {
+			const upperImg = join(dir, "upper.sparseimage");
+			const lowerImg = join(dir, "lower.sparseimage");
+			writeFileSync(upperImg, "u");
+			writeFileSync(lowerImg, "l");
+			const hdiBoth = [
+				"================================================",
+				`image-path      : ${upperImg}`,
+				`/dev/disk8s1\tApple_APFS\t${upperWork}`,
+				"================================================",
+				`image-path      : ${lowerImg}`,
+				`/dev/disk9s1\tApple_APFS\t${lowerWork}`,
+				"",
+			].join("\n");
+			const hdiUpperOnly = [
+				"================================================",
+				`image-path      : ${upperImg}`,
+				`/dev/disk8s1\tApple_APFS\t${upperWork}`,
+				"",
+			].join("\n");
+			fakes.queue("hdiutil", [
+				{ code: 0, stdout: hdiBoth },
+				{ code: 0, stdout: hdiUpperOnly },
+				{ code: 0, stdout: "" },
+				{ code: 0, stdout: "" },
+			]);
+			fakes.queue("mount", [
+				{ code: 0, stdout: `/dev/disk8s1 on ${upperWork} (apfs, local)\n` },
+				{
+					code: 0,
+					stdout: `/dev/disk8s1 on ${upperWork} (apfs, local)\n/dev/disk9s1 on ${lowerWork} (apfs, local)\n`,
+				},
+				{ code: 0, stdout: `/dev/disk8s1 on ${upperWork} (apfs, local)\n` },
+			]);
+			assert.equal(await controller.mountedImagePath!(lowerWork), lowerImg);
+			assert.equal(await controller.mountedImagePath!(lowerWork), undefined);
+			assert.equal(await controller.mountedImagePath!(lowerWork), "/dev/disk9s1");
+			assert.equal(await builtInWorktreeMountState(lowerWork, controller), "detached");
+		} else {
+			// On a case-insensitive filesystem, `upperWork` and `lowerWork` share dev/ino, so filesystem identity matches.
+			fakes.queue("hdiutil", [{ code: 0, stdout: "" }]);
+			fakes.queue("mount", [{ code: 0, stdout: `/dev/disk9s1 on ${upperWork} (apfs, local)\n` }]);
+			assert.equal(await builtInWorktreeMountState(lowerWork, controller), "mounted");
+		}
 
-		// Unresolvable leaf (dangling symlink) absent from `mount` must report "unknown", never "detached".
+		// Unresolvable leaf or dangling-symlink ancestor absent from `mount` must report "unknown", never "detached".
 		const dangling = join(dir, "dangling-wt");
 		symlinkSync(join(dir, "missing-target"), dangling);
-		fakes.queue("hdiutil", [{ code: 0, stdout: "" }]);
-		fakes.queue("mount", [{ code: 0, stdout: "/dev/disk3s1 on / (apfs, local)\n" }]);
+		fakes.queue("hdiutil", [
+			{ code: 0, stdout: "" },
+			{ code: 0, stdout: "" },
+		]);
+		fakes.queue("mount", [
+			{ code: 0, stdout: "/dev/disk3s1 on / (apfs, local)\n" },
+			{ code: 0, stdout: "/dev/disk3s1 on / (apfs, local)\n" },
+		]);
 		assert.equal(await builtInWorktreeMountState(dangling, controller), "unknown");
+		assert.equal(await builtInWorktreeMountState(join(dangling, "child"), controller), "unknown");
 	});
 });
