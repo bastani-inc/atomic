@@ -637,7 +637,7 @@ describe("adopting a prewarmed engine child", () => {
 		const script = join(dir, "engine.mjs");
 		writeFileSync(
 			script,
-			`import { renameSync, writeFileSync } from "node:fs";\n` +
+			`import { closeSync, renameSync, writeFileSync } from "node:fs";\n` +
 				`import { join } from "node:path";\n` +
 				`const publish = (name) => { const target = join(${JSON.stringify(dir)}, name); writeFileSync(target + ".tmp", String(process.pid)); renameSync(target + ".tmp", target); };\n` +
 				`if (process.argv.includes(${JSON.stringify(INTERACTIVE_ENGINE_PREWARM_FLAG)})) {\n` +
@@ -651,11 +651,15 @@ describe("adopting a prewarmed engine child", () => {
 		return { script, dir };
 	}
 
+	// Run by Node from a directory the test does not remove (Windows keeps a process's working directory in use).
+	const twoRoleLaunch = (script: string) =>
+		engineLaunch({ runtimeExecutable: process.execPath, cliPath: script, cwd: tmpdir(), interactiveEngine: true });
+
 	/** Prewarms `script` as `spawnRpcClientProcess` would start it fresh, and returns the prewarmed child's pid. */
 	async function prewarmTwoRole(script: string, dir: string): Promise<number> {
 		prewarmInteractiveEngine([], {
 			host: terminal,
-			launch: engineLaunch({ runtimeExecutable: "bun", cliPath: script, cwd: dir, interactiveEngine: true }),
+			launch: twoRoleLaunch(script),
 			buildIdentity: "v1:0.0.0:host-build",
 		});
 		const pidFile = join(dir, "prewarmed-pid");
@@ -664,12 +668,12 @@ describe("adopting a prewarmed engine child", () => {
 	}
 
 	/** Starts the host's engine as the host does after its wait, and returns the child it runs. */
-	function startEngineAfterWait(script: string, dir: string): ChildProcess {
+	function startEngineAfterWait(script: string): ChildProcess {
 		const child = spawnRpcClientProcess({
 			cliPath: script,
 			cliArgs: ["--mode", "rpc"],
-			cwd: dir,
-			runtimeExecutable: "bun",
+			cwd: tmpdir(),
+			runtimeExecutable: process.execPath,
 			interactiveEngine: true,
 		});
 		children.push(child);
@@ -703,7 +707,11 @@ describe("adopting a prewarmed engine child", () => {
 
 	test.each([
 		{ how: "exits", body: "process.exit(0);" },
-		{ how: "closes its stdout", body: '(await import("node:fs")).closeSync(1); process.stdin.resume();' },
+		// A Node or Bun process on Windows can't close the stdout pipe it was started with while it keeps running:
+		// closing file descriptor 1, the stream, or its handle leaves the pipe open, so its parent sees no end there.
+		...(process.platform === "win32"
+			? []
+			: [{ how: "closes its stdout", body: "closeSync(1); process.stdin.resume();" }]),
 	])(
 		"a prewarmed child that $how without announcing ends the host's wait at once, and exactly one fresh engine starts",
 		async ({ body }) => {
@@ -714,7 +722,7 @@ describe("adopting a prewarmed engine child", () => {
 			const waitedMs = performance.now() - startedAt;
 			try {
 				assert.ok(waitedMs < ENGINE_START_OR_EXIT_WAIT_MS / 3, `the host waited ${Math.round(waitedMs)} ms`);
-				const child = startEngineAfterWait(script, dir);
+				const child = startEngineAfterWait(script);
 				await vi.waitFor(() => assert.ok(existsSync(join(dir, "fresh-pid"))), {
 					timeout: ENGINE_START_OR_EXIT_WAIT_MS,
 				});
@@ -723,13 +731,7 @@ describe("adopting a prewarmed engine child", () => {
 				await vi.waitFor(() => assert.equal(running(prewarmedPid), false), {
 					timeout: ENGINE_START_OR_EXIT_WAIT_MS,
 				});
-				assert.equal(
-					adoptPrewarmedEngine(
-						engineLaunch({ runtimeExecutable: "bun", cliPath: script, cwd: dir, interactiveEngine: true }),
-						[],
-					),
-					undefined,
-				);
+				assert.equal(adoptPrewarmedEngine(twoRoleLaunch(script), []), undefined);
 			} finally {
 				await removePreparedRpcClientBootstrapAsync(prepared);
 			}
@@ -762,7 +764,7 @@ describe("adopting a prewarmed engine child", () => {
 			assert.equal(silent.length, 1, JSON.stringify(records));
 			assert.equal(silent[0]!.data.childPid, prewarmedPid);
 			assert.ok((silent[0]!.data.waitedMs ?? 0) >= 290, JSON.stringify(silent[0]));
-			const child = startEngineAfterWait(script, dir);
+			const child = startEngineAfterWait(script);
 			await vi.waitFor(() => assert.ok(existsSync(join(dir, "fresh-pid"))), {
 				timeout: ENGINE_START_OR_EXIT_WAIT_MS,
 			});
@@ -795,7 +797,7 @@ describe("adopting a prewarmed engine child", () => {
 			writeFileSync(
 				host,
 				`import { prewarmInteractiveEngine, waitForPrewarmedEngineReady } from ${JSON.stringify(prewarmModule)};\n` +
-					`prewarmInteractiveEngine([], { host: { stdinIsTTY: true, stdoutIsTTY: true, cpus: 8 }, launch: { command: "bun", args: [${JSON.stringify(script)}], cwd: ${JSON.stringify(dir)}, env: { ...process.env }, detached: ${JSON.stringify(process.platform !== "win32")} }, buildIdentity: "v1:0.0.0:host-build" });\n` +
+					`prewarmInteractiveEngine([], { host: { stdinIsTTY: true, stdoutIsTTY: true, cpus: 8 }, launch: { command: "bun", args: [${JSON.stringify(script)}], cwd: ${JSON.stringify(tmpdir())}, env: { ...process.env }, detached: ${JSON.stringify(process.platform !== "win32")} }, buildIdentity: "v1:0.0.0:host-build" });\n` +
 					`void waitForPrewarmedEngineReady(${ENGINE_START_OR_EXIT_WAIT_MS});\n` +
 					`setInterval(() => {}, 1000);\n` +
 					`if (${JSON.stringify(ending === "exits")}) setTimeout(() => process.exit(0), 300);\n`,
