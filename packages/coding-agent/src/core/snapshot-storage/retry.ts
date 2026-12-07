@@ -177,17 +177,37 @@ export function isIdleTimeoutError(error: unknown): boolean {
 	return collectErrorChain(error).codes.some((code) => IDLE_TIMEOUT_CODES.has(code));
 }
 
+/** The most of an error response's body that is read for its error code. */
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
+
 /**
  * Reads an error response's body for its error code. When the body is cut off by an idle timeout or an abort, the
  * failure is rethrown so the attempt is classified by it, not by a status code whose body never arrived.
  */
 export async function readErrorResponseText(res: Response, signal?: AbortSignal): Promise<string> {
+	if (res.body === null) return "";
+	const reader = res.body.getReader();
+	const parts: Uint8Array[] = [];
+	let total = 0;
 	try {
-		return await res.text();
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			parts.push(value);
+			total += value.byteLength;
+			// An error's code is in its first few hundred bytes: the rest of a longer body is never downloaded.
+			if (total >= MAX_ERROR_BODY_BYTES) {
+				await reader.cancel().catch(() => {});
+				break;
+			}
+		}
 	} catch (error) {
 		if (isIdleTimeoutError(error) || signal?.aborted) throw error;
 		return "";
+	} finally {
+		reader.releaseLock();
 	}
+	return new TextDecoder().decode(Buffer.concat(parts).subarray(0, MAX_ERROR_BODY_BYTES));
 }
 
 /**

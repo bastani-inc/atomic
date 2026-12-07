@@ -41,7 +41,13 @@ import {
 	SnapshotStoreError,
 } from "./errors.js";
 import { LocalSnapshotObjectStore } from "./local.js";
-import { objectStored, readByteSourceToBuffer, sha256Bytes, writeStreamToFileAtomic } from "./stream-utils.js";
+import {
+	assertObjectSize,
+	objectStored,
+	readByteSourceToBuffer,
+	sha256Bytes,
+	writeStreamToFileAtomic,
+} from "./stream-utils.js";
 import {
 	assertSha256Hex,
 	type CompareAndSwapHeadOptions,
@@ -1001,6 +1007,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 
 	async get(key: string, options?: SnapshotGetOptions): Promise<Uint8Array | undefined> {
 		this.refuseStoredName(key, "get");
+		assertObjectSize(options?.sizeBytes, this.url, key);
 		if (!shouldEncryptKey(key)) {
 			return this.inner.get(key, options);
 		}
@@ -1044,6 +1051,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 
 	async getToFile(key: string, destPath: string, options?: SnapshotGetToFileOptions): Promise<boolean> {
 		this.refuseStoredName(key, "getToFile");
+		assertObjectSize(options?.sizeBytes, this.url, key);
 		if (!shouldEncryptKey(key)) {
 			return this.inner.getToFile(key, destPath, options);
 		}

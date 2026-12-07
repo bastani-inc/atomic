@@ -58,11 +58,13 @@ import {
 	withSnapshotRetry,
 } from "./retry.js";
 import {
+	assertObjectSize,
 	assertResponseSize,
 	boundedTransferConcurrency,
 	checkRangedResponse,
 	collectStreamVerified,
 	computeAdaptivePartBytes,
+	consumeBody,
 	downloadRangesToFileAtomic,
 	isReplayableByteSource,
 	iterateSourceChunks,
@@ -73,11 +75,11 @@ import {
 	RangeDownloadUnsupportedError,
 	readByteSourceToBuffer,
 	readRangedBody,
+	readRangePart,
 	type SourceChunk,
 	sha256Bytes,
 	storedByFirstByte,
 	stripEtagQuotes,
-	webStreamToAsyncIterable,
 	writeStreamToFileAtomic,
 } from "./stream-utils.js";
 import {
@@ -3065,6 +3067,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	private async getOperation(key: string, options?: SnapshotGetOptions): Promise<Uint8Array | undefined> {
+		assertObjectSize(options?.sizeBytes, this.url, key);
 		const fullKey = this.fullKey(key);
 		const rangeHeader =
 			options?.range === undefined ? undefined : `bytes=${options.range.start}-${options.range.endInclusive}`;
@@ -3082,13 +3085,15 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				if (range === undefined) assertResponseSize(res, options?.sizeBytes, this.url, key);
 				const bytes =
 					range === undefined
-						? await collectStreamVerified(webStreamToAsyncIterable(res.body), {
-								expectedSha256,
-								expectedSize: options?.sizeBytes,
-								storageUrl: this.url,
-								key,
-								signal: reqSignal,
-							})
+						? await consumeBody(res.body, (chunks) =>
+								collectStreamVerified(chunks, {
+									expectedSha256,
+									expectedSize: options?.sizeBytes,
+									storageUrl: this.url,
+									key,
+									signal: reqSignal,
+								}),
+							)
 						: await readRangedBody(
 								res.body,
 								checkRangedResponse(res, range, this.url, key),
@@ -3137,6 +3142,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		destPath: string,
 		options?: SnapshotGetToFileOptions,
 	): Promise<boolean> {
+		assertObjectSize(options?.sizeBytes, this.url, key);
 		const fullKey = this.fullKey(key);
 		const expectedSha256 =
 			options?.expectedSha256 === null ? undefined : (options?.expectedSha256 ?? sha256FromDataObjectKey(key));
@@ -3176,15 +3182,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 							};
 							const consume = async (res: Response, bodySignal: AbortSignal) => {
 								if (res.headers.get("etag") !== raw.etag) rangesFromHeadVersion = false;
-								return {
-									status: res.status,
-									bytes: await collectStreamVerified(webStreamToAsyncIterable(res.body), {
-										maxBytes: raw.size,
-										storageUrl: this.url,
-										key,
-										signal: bodySignal,
-									}),
-								};
+								return readRangePart(res, { start, endInclusive }, this.url, key, bodySignal);
 							};
 							return presign !== undefined
 								? this.sendPresignedRequestWithBody(
@@ -3214,14 +3212,16 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		try {
 			const consume = async (res: Response, reqSignal: AbortSignal) => {
 				assertResponseSize(res, options?.sizeBytes, this.url, key);
-				const written = await writeStreamToFileAtomic(webStreamToAsyncIterable(res.body), destPath, {
-					expectedSha256,
-					expectedSize: options?.sizeBytes,
-					storageUrl: this.url,
-					key,
-					sync: options?.sync,
-					signal: reqSignal,
-				});
+				const written = await consumeBody(res.body, (chunks) =>
+					writeStreamToFileAtomic(chunks, destPath, {
+						expectedSha256,
+						expectedSize: options?.sizeBytes,
+						storageUrl: this.url,
+						key,
+						sync: options?.sync,
+						signal: reqSignal,
+					}),
+				);
 				return { written, etag: res.headers.get("etag") ?? undefined };
 			};
 			const { written, etag } =

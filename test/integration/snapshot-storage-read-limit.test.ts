@@ -26,19 +26,32 @@ afterEach(async () => {
 /**
  * How the server lies about the one object it holds: `head` reports it larger, `content-length` sends it with a larger
  * Content-Length and that many bytes, and `endless` sends it without a Content-Length and never stops after it. Ranged
- * GETs get the same answer as whole ones.
+ * GETs get the same answer as whole ones, except under `range-endless`, which answers one with the right
+ * Content-Range and then never stops, and `range-ignored`, which answers it with the whole object. `error-endless`
+ * answers every GET with an error whose body never ends.
  */
-type Lie = "none" | "head" | "content-length" | "endless";
+type Lie = "none" | "head" | "content-length" | "endless" | "range-endless" | "range-ignored" | "error-endless";
 
 async function objectServer(
 	body: Buffer,
 	lie: Lie,
-): Promise<{ readonly url: string; readonly gets: () => number; readonly setLie: (next: Lie) => void }> {
+): Promise<{
+	readonly url: string;
+	readonly gets: () => number;
+	readonly requests: () => number;
+	readonly setLie: (next: Lie) => void;
+}> {
 	let gets = 0;
+	let requests = 0;
 	let current = lie;
 	const extra = Buffer.alloc(64 * 1024, 0x5a);
+	const endless = (res: ServerResponse) => {
+		const timer = setInterval(() => res.write(extra), 5);
+		res.on("close", () => clearInterval(timer));
+	};
 	const server = createServer((req: IncomingMessage, res: ServerResponse) => {
 		req.resume();
+		requests += 1;
 		const url = new URL(req.url ?? "/", "http://localhost");
 		const reportedSize = current === "head" ? body.length + 1 : body.length;
 		// GCS reads an object's metadata with a GET of its JSON resource, and its bytes with `alt=media`.
@@ -53,6 +66,26 @@ async function objectServer(
 			return;
 		}
 		gets += 1;
+		if (current === "error-endless") {
+			res.writeHead(503, { "content-type": "application/xml" });
+			res.write("<Error><Code>ServerBusy</Code>");
+			endless(res);
+			return;
+		}
+		const range = /^bytes=(\d+)-(\d+)$/u.exec(String(req.headers["x-ms-range"] ?? req.headers.range ?? ""));
+		if (range !== null && current === "range-endless") {
+			const start = Number(range[1]);
+			const end = Math.min(Number(range[2]), body.length - 1);
+			res.writeHead(206, { etag: '"v1"', "content-range": `bytes ${start}-${end}/${body.length}` });
+			res.write(body.subarray(start, end + 1));
+			endless(res);
+			return;
+		}
+		if (current === "range-ignored") {
+			res.writeHead(200, { etag: '"v1"', "content-length": String(body.length) });
+			res.end(body);
+			return;
+		}
 		if (current === "content-length") {
 			res.writeHead(200, { etag: '"v1"', "content-length": String(body.length + extra.length) });
 			res.end(Buffer.concat([body, extra]));
@@ -61,8 +94,7 @@ async function objectServer(
 		if (current === "endless") {
 			res.writeHead(200, { etag: '"v1"' });
 			res.write(body);
-			const timer = setInterval(() => res.write(extra), 5);
-			res.on("close", () => clearInterval(timer));
+			endless(res);
 			return;
 		}
 		res.writeHead(200, { etag: '"v1"', "content-length": String(body.length) });
@@ -81,6 +113,7 @@ async function objectServer(
 	return {
 		url: `http://127.0.0.1:${address.port}`,
 		gets: () => gets,
+		requests: () => requests,
 		setLie: (next) => {
 			current = next;
 		},
@@ -189,4 +222,64 @@ describe("a read that names the object's size", () => {
 		);
 		assert.deepEqual(await readdir(dir), [], "no file is left behind");
 	});
+
+	test("Azure Blob Storage: a download in ranges stops reading a part that runs on past its range", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "atomic-read-limit-"));
+		closers.push(() => rm(dir, { recursive: true, force: true }));
+		const server = await objectServer(body, "range-endless");
+		const store = await services[1]!.open(server.url, true);
+		closers.push(() => store.close());
+
+		await assert.rejects(
+			store.getToFile(key, join(dir, "object"), { expectedSha256: sha, sizeBytes: body.length }),
+			(error: unknown) =>
+				error instanceof SnapshotStoreError &&
+				error.code === "corrupt" &&
+				/returned more than 1024 bytes/u.test(error.message),
+		);
+		assert.deepEqual(await readdir(dir), [], "no file is left behind");
+	});
+
+	test("Azure Blob Storage: a download in ranges the service answers whole reads the object in one streamed GET", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "atomic-read-limit-"));
+		closers.push(() => rm(dir, { recursive: true, force: true }));
+		const server = await objectServer(body, "range-ignored");
+		const store = await services[1]!.open(server.url, true);
+		closers.push(() => store.close());
+		const dest = join(dir, "object");
+
+		assert.equal(await store.getToFile(key, dest, { expectedSha256: sha, sizeBytes: body.length }), true);
+		assert.deepEqual(await readFile(dest), body);
+	});
+
+	for (const service of services) {
+		test(`${service.name}: reads only the start of an error's body, and asks for nothing with a size that isn't a count of bytes`, async () => {
+			const dir = await mkdtemp(join(tmpdir(), "atomic-read-limit-"));
+			closers.push(() => rm(dir, { recursive: true, force: true }));
+			const server = await objectServer(body, "error-endless");
+			const store = await service.open(server.url, false);
+			closers.push(() => store.close());
+			const dest = join(dir, "object");
+
+			await assert.rejects(store.getToFile(key, dest, { expectedSha256: sha, sizeBytes: body.length }));
+			await assert.rejects(store.get(key, { expectedSha256: sha, sizeBytes: body.length }));
+			assert.deepEqual(await readdir(dir), [], "no file is left behind");
+
+			server.setLie("endless");
+			const before = server.requests();
+			for (const sizeBytes of [Number.NaN, Number.POSITIVE_INFINITY, -1, 1.5]) {
+				const isRefusal = (error: unknown) =>
+					error instanceof SnapshotStoreError &&
+					error.code === "corrupt" &&
+					error.message.includes("whole number of bytes");
+				await assert.rejects(
+					store.getToFile(key, dest, { expectedSha256: sha, sizeBytes }),
+					isRefusal,
+					String(sizeBytes),
+				);
+				await assert.rejects(store.get(key, { expectedSha256: sha, sizeBytes }), isRefusal, String(sizeBytes));
+			}
+			assert.equal(server.requests(), before, "nothing is asked of the service");
+		});
+	}
 });

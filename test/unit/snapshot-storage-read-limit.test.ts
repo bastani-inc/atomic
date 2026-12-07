@@ -5,10 +5,10 @@
  */
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { appendFile, mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import { CachedSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/cache.js";
 import { EncryptedSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/encryption.js";
 import { SnapshotStoreError } from "../../packages/coding-agent/src/core/snapshot-storage/errors.js";
@@ -16,9 +16,25 @@ import { LocalSnapshotObjectStore } from "../../packages/coding-agent/src/core/s
 import { sha256Bytes } from "../../packages/coding-agent/src/core/snapshot-storage/stream-utils.js";
 import { dataObjectKey } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
 
+/** Runs once a `stat` of a path has answered, before the caller goes on. */
+const fsHooks = vi.hoisted(() => ({ afterStat: undefined as ((path: string) => Promise<void>) | undefined }));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:fs/promises")>();
+	return {
+		...actual,
+		stat: (async (...args: Parameters<typeof actual.stat>) => {
+			const answer = await actual.stat(...args);
+			await fsHooks.afterStat?.(String(args[0]));
+			return answer;
+		}) as typeof actual.stat,
+	};
+});
+
 const dirs: string[] = [];
 
 afterEach(async () => {
+	fsHooks.afterStat = undefined;
 	while (dirs.length > 0) await rm(dirs.pop()!, { recursive: true, force: true });
 });
 
@@ -129,5 +145,59 @@ describe("a read that names the object's size", () => {
 			sizeRefusal(key, bytes.length - 1, bytes.length),
 		);
 		assert.deepEqual(await readdir(out), [], "no file is left behind");
+	});
+
+	test("the local store refuses a file that grew after it was first looked at, instead of reading the old length of it", async () => {
+		const { store, bytes, sha, key, out } = await storedObject();
+		const dest = join(out, "object");
+		let grown = false;
+		fsHooks.afterStat = async (path) => {
+			if (grown || !path.endsWith(sha)) return;
+			grown = true;
+			// Replace the object with a longer file that starts with the same bytes.
+			await rm(path);
+			await writeFile(path, Buffer.concat([bytes, Buffer.alloc(100, 1)]));
+		};
+		await assert.rejects(store.getToFile(key, dest, { expectedSha256: sha }), (error: unknown) => {
+			return error instanceof SnapshotStoreError && error.code === "corrupt";
+		});
+		assert.equal(grown, true);
+		assert.deepEqual(await readdir(out), [], "no file is left behind");
+	});
+
+	test("the object cache drops a kept copy of another size and reads the object again", async () => {
+		const { dir, store, bytes, sha, key, out } = await storedObject();
+		const cacheDir = join(dir, "cache");
+		const cached = new CachedSnapshotObjectStore(store, { cacheDir, cacheMaxBytes: 1024 * 1024 });
+		assert.deepEqual(await cached.get(key, { expectedSha256: sha, sizeBytes: bytes.length }), new Uint8Array(bytes));
+		const stores = join(cacheDir, "stores");
+		const kept = join(stores, (await readdir(stores))[0]!, sha.slice(0, 2), sha);
+		await appendFile(kept, Buffer.alloc(1024, 1));
+
+		assert.deepEqual(await cached.get(key, { expectedSha256: sha, sizeBytes: bytes.length }), new Uint8Array(bytes));
+		assert.deepEqual(await readFile(kept), bytes, "the kept copy is the object again");
+		await appendFile(kept, Buffer.alloc(1024, 1));
+		const dest = join(out, "object");
+		assert.equal(await cached.getToFile(key, dest, { expectedSha256: sha, sizeBytes: bytes.length }), true);
+		assert.deepEqual(await readFile(dest), bytes);
+	});
+
+	test("every store refuses a size that isn't a whole number of bytes before reading anything", async () => {
+		const { dir, store, sha, key, out } = await storedObject();
+		const encrypted = new EncryptedSnapshotObjectStore(store, new Uint8Array(randomBytes(32)));
+		const cached = new CachedSnapshotObjectStore(store, { cacheDir: join(dir, "cache"), cacheMaxBytes: 1024 * 1024 });
+		const dest = join(out, "object");
+		for (const target of [store, encrypted, cached]) {
+			for (const sizeBytes of [Number.NaN, Number.POSITIVE_INFINITY, -1, 1.5]) {
+				const isRefusal = (error: unknown) =>
+					error instanceof SnapshotStoreError &&
+					error.code === "corrupt" &&
+					error.message.includes("whole number of bytes");
+				await assert.rejects(target.getToFile(key, dest, { expectedSha256: sha, sizeBytes }), isRefusal);
+				await assert.rejects(target.get(key, { expectedSha256: sha, sizeBytes }), isRefusal);
+			}
+		}
+		assert.deepEqual(await readdir(out), []);
+		assert.equal((await cached.cacheStats()).files, 0, "nothing was read into the cache");
 	});
 });

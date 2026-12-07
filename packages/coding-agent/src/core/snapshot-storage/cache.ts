@@ -32,9 +32,11 @@ import { dirname, join, resolve } from "node:path";
 import { boundCacheRoot } from "./cache-root.js";
 import { SnapshotStoreError } from "./errors.js";
 import {
+	assertObjectSize,
 	iterateSourceChunks,
 	objectSizeMismatch,
 	objectStored,
+	readExactSize,
 	readFileRangeVerified,
 	sha256Bytes,
 	syncDirectoryBestEffort,
@@ -109,7 +111,11 @@ const STALE_STAGING_MS = 24 * 60 * 60 * 1000;
 class CacheDirectoryState {
 	/** Files a reader is still using: eviction leaves them alone. */
 	readonly pins = new Map<string, number>();
-	readonly inFlightFills = new Map<string, { readonly staging: string; readonly done: Promise<FillOutcome> }>();
+	/** Downloads into the cache under way, with the size each was asked to hold to, if any. */
+	readonly inFlightFills = new Map<
+		string,
+		{ readonly staging: string; readonly done: Promise<FillOutcome>; readonly sizeBytes: number | undefined }
+	>();
 	estimatedBytes: number | undefined;
 	bytesAddedSinceScan = 0;
 	/** Bytes ever added in this process; a scan compares it before and after to catch fills it didn't list. */
@@ -360,6 +366,16 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		}
 	}
 
+	/** Reads a kept entry that must be `sizeBytes` long, never holding more of it than that and one byte. */
+	private async readKept(path: string, key: string, sizeBytes: number): Promise<Buffer> {
+		const handle = await open(path, "r");
+		try {
+			return await readExactSize(handle, sizeBytes, this.url, key);
+		} finally {
+			await handle.close();
+		}
+	}
+
 	private async dropEntry(path: string): Promise<void> {
 		const size = (await lstat(path).catch(() => undefined))?.size ?? 0;
 		await unlink(path).catch(() => {});
@@ -379,8 +395,11 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		signal: AbortSignal | undefined,
 		sizeBytes: number | undefined,
 	): { readonly staging: string; readonly done: Promise<FillOutcome>; readonly joined: boolean } {
+		// A read that names a size joins only a download held to that same size.
 		const existing = this.shared.inFlightFills.get(path);
-		if (existing !== undefined) return { ...existing, joined: true };
+		if (existing !== undefined && (sizeBytes === undefined || existing.sizeBytes === sizeBytes)) {
+			return { ...existing, joined: true };
+		}
 		const staging = join(dirname(path), `${STAGING_PREFIXES[0]}${randomUUID()}`);
 		const done = (async (): Promise<FillOutcome> => {
 			const found = await this.inner.getToFile(key, staging, {
@@ -405,7 +424,7 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 				this.shared.inFlightFills.delete(path);
 			}
 		});
-		this.shared.inFlightFills.set(path, { staging, done });
+		this.shared.inFlightFills.set(path, { staging, done, sizeBytes });
 		return { staging, done, joined: false };
 	}
 
@@ -471,6 +490,7 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async get(key: string, options?: SnapshotGetOptions): Promise<Uint8Array | undefined> {
+		assertObjectSize(options?.sizeBytes, this.url, key);
 		const digest = this.requestDigest(key, options?.expectedSha256);
 		options?.signal?.throwIfAborted();
 		if (!this.usesCache(key, digest)) {
@@ -481,10 +501,10 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 			if (options?.range !== undefined) {
 				return readFileRangeVerified(path, options.range, digest, this.url, key, options.signal);
 			}
-			const raw = await readFile(path, { signal: options?.signal });
-			if (sizeBytes !== undefined && raw.byteLength !== sizeBytes) {
-				throw objectSizeMismatch(this.url, key, sizeBytes, raw.byteLength);
-			}
+			const raw =
+				sizeBytes === undefined
+					? await readFile(path, { signal: options?.signal })
+					: await this.readKept(path, key, sizeBytes);
 			const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
 			if (sha256Bytes(bytes) !== digest) {
 				throw new SnapshotStoreError({
@@ -505,6 +525,7 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async getToFile(key: string, destPath: string, options?: SnapshotGetToFileOptions): Promise<boolean> {
+		assertObjectSize(options?.sizeBytes, this.url, key);
 		const digest = this.requestDigest(key, options?.expectedSha256);
 		options?.signal?.throwIfAborted();
 		if (!this.usesCache(key, digest) || (options?.sizeBytes ?? 0) > this.cacheMaxBytes) {
@@ -514,6 +535,11 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		const result = await this.withCachedFile(key, digest, options?.signal, options?.sizeBytes, async (path) => {
 			const destDir = dirname(destPath);
 			await mkdir(destDir, { recursive: true });
+			const sizeBytes = options?.sizeBytes;
+			if (sizeBytes !== undefined) {
+				const kept = (await lstat(path)).size;
+				if (kept !== sizeBytes) throw objectSizeMismatch(this.url, key, sizeBytes, kept);
+			}
 			// Reflink or copy beside destPath, verify the copy itself, then rename: destPath only ever holds verified bytes.
 			const tempDest = join(destDir, `.atomic-cache-copy-${randomUUID()}`);
 			try {

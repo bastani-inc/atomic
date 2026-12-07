@@ -63,11 +63,13 @@ import {
 	withSnapshotRetry,
 } from "./retry.js";
 import {
+	assertObjectSize,
 	assertResponseSize,
 	boundedTransferConcurrency,
 	checkRangedResponse,
 	collectStreamVerified,
 	computeAdaptivePartBytes,
+	consumeBody,
 	downloadRangesToFileAtomic,
 	isReplayableByteSource,
 	iterateSourceChunks,
@@ -77,9 +79,9 @@ import {
 	RangeDownloadUnsupportedError,
 	readByteSourceToBuffer,
 	readRangedBody,
+	readRangePart,
 	sha256Bytes,
 	storedByFirstByte,
-	webStreamToAsyncIterable,
 	writeStreamToFileAtomic,
 } from "./stream-utils.js";
 import {
@@ -1926,6 +1928,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async get(key: string, options?: SnapshotGetOptions): Promise<Uint8Array | undefined> {
+		assertObjectSize(options?.sizeBytes, this.url, key);
 		const blobName = this.fullBlobName(key);
 		const expectedSha256 =
 			options?.range !== undefined
@@ -1947,13 +1950,15 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 					if (range === undefined) assertResponseSize(res, options?.sizeBytes, this.url, key);
 					const bytes =
 						range === undefined
-							? await collectStreamVerified(webStreamToAsyncIterable(res.body), {
-									expectedSha256,
-									expectedSize: options?.sizeBytes,
-									storageUrl: this.url,
-									key,
-									signal: reqSignal,
-								})
+							? await consumeBody(res.body, (chunks) =>
+									collectStreamVerified(chunks, {
+										expectedSha256,
+										expectedSize: options?.sizeBytes,
+										storageUrl: this.url,
+										key,
+										signal: reqSignal,
+									}),
+								)
 							: await readRangedBody(
 									res.body,
 									checkRangedResponse(res, range, this.url, key),
@@ -1981,6 +1986,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async getToFile(key: string, destPath: string, options?: SnapshotGetToFileOptions): Promise<boolean> {
+		assertObjectSize(options?.sizeBytes, this.url, key);
 		const blobName = this.fullBlobName(key);
 		const expectedSha256 =
 			options?.expectedSha256 === null ? undefined : (options?.expectedSha256 ?? sha256FromDataObjectKey(key));
@@ -2023,15 +2029,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 								this.blobUrl(blobName),
 								async (res, bodySignal) => {
 									noteRangeEtag(res.headers.get("etag"));
-									return {
-										status: res.status,
-										bytes: await collectStreamVerified(webStreamToAsyncIterable(res.body), {
-											maxBytes: raw.size,
-											storageUrl: this.url,
-											key,
-											signal: bodySignal,
-										}),
-									};
+									return readRangePart(res, { start, endInclusive }, this.url, key, bodySignal);
 								},
 								{
 									headers: {
@@ -2066,14 +2064,16 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				async (res, reqSignal) => {
 					assertResponseSize(res, options?.sizeBytes, this.url, key);
 					return {
-						written: await writeStreamToFileAtomic(webStreamToAsyncIterable(res.body), destPath, {
-							expectedSha256,
-							expectedSize: options?.sizeBytes,
-							storageUrl: this.url,
-							key,
-							sync: options?.sync,
-							signal: reqSignal,
-						}),
+						written: await consumeBody(res.body, (chunks) =>
+							writeStreamToFileAtomic(chunks, destPath, {
+								expectedSha256,
+								expectedSize: options?.sizeBytes,
+								storageUrl: this.url,
+								key,
+								sync: options?.sync,
+								signal: reqSignal,
+							}),
+						),
 						etag: res.headers.get("etag") ?? undefined,
 					};
 				},

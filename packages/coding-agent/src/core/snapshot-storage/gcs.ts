@@ -57,11 +57,13 @@ import {
 	withSnapshotRetry,
 } from "./retry.js";
 import {
+	assertObjectSize,
 	assertResponseSize,
 	Crc32cHasher,
 	checkRangedResponse,
 	collectStreamVerified,
 	computeAdaptivePartBytes,
+	consumeBody,
 	crc32cBase64Bytes,
 	downloadRangesToFileAtomic,
 	isReplayableByteSource,
@@ -72,9 +74,9 @@ import {
 	RangeDownloadUnsupportedError,
 	readByteSourceToBuffer,
 	readRangedBody,
+	readRangePart,
 	sha256Bytes,
 	storedByFirstByte,
-	webStreamToAsyncIterable,
 	writeStreamToFileAtomic,
 } from "./stream-utils.js";
 import {
@@ -1654,6 +1656,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async get(key: string, options?: SnapshotGetOptions): Promise<Uint8Array | undefined> {
+		assertObjectSize(options?.sizeBytes, this.url, key);
 		const fullName = this.fullName(key);
 		const expectedSha256 =
 			options?.range !== undefined
@@ -1674,13 +1677,15 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 					if (range === undefined) assertResponseSize(res, options?.sizeBytes, this.url, key);
 					const bytes =
 						range === undefined
-							? await collectStreamVerified(webStreamToAsyncIterable(res.body), {
-									expectedSha256,
-									expectedSize: options?.sizeBytes,
-									storageUrl: this.url,
-									key,
-									signal: reqSignal,
-								})
+							? await consumeBody(res.body, (chunks) =>
+									collectStreamVerified(chunks, {
+										expectedSha256,
+										expectedSize: options?.sizeBytes,
+										storageUrl: this.url,
+										key,
+										signal: reqSignal,
+									}),
+								)
 							: await readRangedBody(
 									res.body,
 									checkRangedResponse(res, range, this.url, key),
@@ -1708,6 +1713,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	async getToFile(key: string, destPath: string, options?: SnapshotGetToFileOptions): Promise<boolean> {
+		assertObjectSize(options?.sizeBytes, this.url, key);
 		const fullName = this.fullName(key);
 		const expectedSha256 =
 			options?.expectedSha256 === null ? undefined : (options?.expectedSha256 ?? sha256FromDataObjectKey(key));
@@ -1742,15 +1748,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 								key,
 								"GET",
 								this.objectJsonUrl(fullName, query),
-								async (res, bodySignal) => ({
-									status: res.status,
-									bytes: await collectStreamVerified(webStreamToAsyncIterable(res.body), {
-										maxBytes: raw.size,
-										storageUrl: this.url,
-										key,
-										signal: bodySignal,
-									}),
-								}),
+								(res, bodySignal) => readRangePart(res, { start, endInclusive }, this.url, key, bodySignal),
 								{
 									headers: { range: `bytes=${start}-${endInclusive}` },
 									signal: reqSignal,
@@ -1777,14 +1775,16 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				async (res, reqSignal) => {
 					assertResponseSize(res, options?.sizeBytes, this.url, key);
 					return {
-						written: await writeStreamToFileAtomic(webStreamToAsyncIterable(res.body), destPath, {
-							expectedSha256,
-							expectedSize: options?.sizeBytes,
-							storageUrl: this.url,
-							key,
-							sync: options?.sync,
-							signal: reqSignal,
-						}),
+						written: await consumeBody(res.body, (chunks) =>
+							writeStreamToFileAtomic(chunks, destPath, {
+								expectedSha256,
+								expectedSize: options?.sizeBytes,
+								storageUrl: this.url,
+								key,
+								sync: options?.sync,
+								signal: reqSignal,
+							}),
+						),
 						generation: res.headers.get("x-goog-generation") ?? undefined,
 					};
 				},
