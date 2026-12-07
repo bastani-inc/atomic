@@ -179,11 +179,12 @@ describe("restoring or rolling back to one generation of a chain that keeps seve
 		const first = (await listSnapshotGenerations({ ...a, chain: "c1" })).generations.find((g) => g.generation === 1);
 		assert.ok(first, "generation 1 is listed");
 		const manifest = JSON.parse(readFileSync(join(store, first.manifestKey), "utf8")) as {
-			diff: { chunks: { dataKey: string }[] };
+			diff: { buckets: { layers: { dataKey: string }[] }[] };
 		};
-		const [chunk] = manifest.diff.chunks;
-		assert.ok(chunk && manifest.diff.chunks.length === 1, "generation 1 keeps its one changed block in one object");
-		rmSync(join(store, chunk.dataKey));
+		const layers = manifest.diff.buckets.flatMap((bucket) => bucket.layers);
+		const [layer] = layers;
+		assert.ok(layer && layers.length === 1, "generation 1 keeps its one changed block in one object");
+		rmSync(join(store, layer.dataKey));
 
 		const b = machineIn(root, store, "b");
 		const error = await restoreSnapshot({ ...b, chain: "c1", generation: 1 }).then(
@@ -194,7 +195,7 @@ describe("restoring or rolling back to one generation of a chain that keeps seve
 		assert.equal(error.code, "base-unavailable");
 		assert.equal(
 			error.message,
-			`Cannot restore chain "c1" generation 1: object "${chunk.dataKey}" is no longer in storage.`,
+			`Cannot restore chain "c1" generation 1: object "${layer.dataKey}" is no longer in storage.`,
 		);
 		assert.equal(error.retryable, false);
 		assert.equal((await listSnapshotGenerations({ ...b, chain: "c1" })).head?.generation, 2);
