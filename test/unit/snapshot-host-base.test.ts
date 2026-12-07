@@ -1135,7 +1135,7 @@ describe("fetching the base a host expects", () => {
 	);
 
 	test.skipIf(!canPlaceFetchedBase)(
-		"makes the base cache's folders private (0700) whatever the umask, so a umask that lets the group write doesn't refuse them",
+		"makes the base cache's folders 0700 less the umask, so a umask that lets the group write doesn't refuse them",
 		async () => {
 			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
 			const { base, store } = await published(sandbox);
