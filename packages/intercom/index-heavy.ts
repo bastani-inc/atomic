@@ -881,6 +881,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     const place = inboundOrder.reserve();
     // Until it is saved and handed over, the arrival is in flight: a starting subagent's first turn waits for it.
     const arrived = Promise.withResolvers<void>();
+    console.error(`HSTRACE ${Date.now()} arrival ${String(message.content?.text ?? "").slice(0, 12)} session=${receiver.sessionId}`);
     arrivalsInFlight.add(arrived.promise);
     void arrived.promise.finally(() => arrivalsInFlight.delete(arrived.promise));
     // #4907: a message too large for the context is saved and shown bounded; unconfirmed, the broker sends it again.
@@ -1918,8 +1919,10 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
       );
       // The sends the broker held for it follow its registration on the same connection: wait for the startup
       // barrier only when deliveries may be pending, and wait for any in-flight arrivals before the first turn.
+      console.error(`HSTRACE ${Date.now()} registered session=${registered.sessionId} startupDeliveries=${registered.hasStartupDeliveries} firstTurnPending=${startup?.firstTurnPending()}`);
       if (startup?.firstTurnPending() === true) {
-        await registered.syncStartupBarrier().catch(() => undefined);
+        await registered.syncStartupBarrier().catch((error) => console.error(`HSTRACE ${Date.now()} barrier failed ${error}`));
+        console.error(`HSTRACE ${Date.now()} barrier done session=${registered.sessionId} inFlight=${arrivalsInFlight.size} startup=${startupDeliveries.size}`);
         if (arrivalsInFlight.size > 0 || startupDeliveries.size > 0) {
           await settledWithin(
             Promise.allSettled([...arrivalsInFlight, ...startupDeliveries]),
