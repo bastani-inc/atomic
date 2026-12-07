@@ -335,4 +335,80 @@ describe("live completion notice coalescing", () => {
 		assert.equal(details.completionId, "proj-0");
 		assert.deepEqual(details.completionIds, ids);
 	});
+
+	test("interleaved agent and command completions preserve exact order without reordering across kinds", async () => {
+		const store = new MemorySessionStore();
+		const seed = await SessionManager.create(store, process.cwd());
+		const id = seed.getSessionId();
+		await seed.appendCustomEntries([
+			{
+				customType: "task-completion-intent",
+				data: { ...makeEnvelope(0), completionId: "ord-a0", taskKind: "agent" },
+			},
+			{
+				customType: "task-completion-intent",
+				data: { ...makeEnvelope(1), completionId: "ord-c1", taskKind: "command" },
+			},
+			{
+				customType: "task-completion-intent",
+				data: { ...makeEnvelope(2), completionId: "ord-a2", taskKind: "agent" },
+			},
+			{
+				customType: "task-completion-intent",
+				data: { ...makeEnvelope(3), completionId: "ord-c3", taskKind: "command" },
+			},
+		]);
+
+		const reopened = await SessionManager.open(store, id);
+		const h = await createHarness({ sessionManager: reopened });
+		harnesses.push(h);
+		await h.session.startPendingRecovery("resume");
+		const cards = reopened
+			.getEntries()
+			.filter((e) => e.type === "custom_message" && e.customType === TASK_COMPLETION_MESSAGE_TYPE);
+		assert.deepEqual(
+			cards.map((e) => (e.type === "custom_message" ? (e.details as { completionId?: string }).completionId : "")),
+			["ord-a0", "ord-c1", "ord-a2", "ord-c3"],
+			"below-threshold mixed agent/command notices stay in exact completion order",
+		);
+
+		// Also verify an over-threshold contiguous agent burst followed by command + agent never pulls the trailing agent ahead of the command.
+		const store2 = new MemorySessionStore();
+		const seed2 = await SessionManager.create(store2, process.cwd());
+		const id2 = seed2.getSessionId();
+		await seed2.appendCustomEntries([
+			...Array.from({ length: LIVE_NOTICE_COALESCE_THRESHOLD + 2 }, (_, i) => ({
+				customType: "task-completion-intent",
+				data: { ...makeEnvelope(i), completionId: `mix-a${i}`, taskKind: "agent" },
+			})),
+			{
+				customType: "task-completion-intent",
+				data: { ...makeEnvelope(90), completionId: "mix-cmd", taskKind: "command" },
+			},
+			{
+				customType: "task-completion-intent",
+				data: { ...makeEnvelope(91), completionId: "mix-a-tail", taskKind: "agent" },
+			},
+		]);
+		const reopened2 = await SessionManager.open(store2, id2);
+		const h2 = await createHarness({ sessionManager: reopened2 });
+		harnesses.push(h2);
+		await h2.session.startPendingRecovery("resume");
+		const cards2 = reopened2
+			.getEntries()
+			.filter((e) => e.type === "custom_message" && e.customType === TASK_COMPLETION_MESSAGE_TYPE);
+		assert.equal(cards2.length, 3, "contiguous agent burst coalesces while trailing command and agent stay in order");
+		assert.deepEqual(
+			cards2.map((e) => {
+				if (e.type !== "custom_message") return [];
+				const d = e.details as { completionId?: string; completionIds?: string[] };
+				return d.completionIds ?? [d.completionId];
+			}),
+			[
+				Array.from({ length: LIVE_NOTICE_COALESCE_THRESHOLD + 2 }, (_, i) => `mix-a${i}`),
+				["mix-cmd"],
+				["mix-a-tail"],
+			],
+		);
+	});
 });

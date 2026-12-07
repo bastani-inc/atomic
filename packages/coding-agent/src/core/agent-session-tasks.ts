@@ -227,29 +227,32 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 				...(live ? { persistWhenStreaming: true } : {}),
 				stageAdmissionKey: key,
 			};
-			// Partition by task kind (agent vs command/other) so a background shell finishing alongside a
-			// subagent burst keeps its own card and output instead of folding into the subagent summary.
-			const buckets = new Map<string, (typeof own)[number][]>();
+			// Partition into contiguous runs by task kind (agent vs command/other) so coalescing merges only
+			// adjacent same-kind bursts and never reorders a notice past one of another kind.
+			const runs: Array<(typeof own)[number][]> = [];
 			for (const notice of own) {
-				const bucketKey = notice.envelope.taskKind === "agent" ? "agent" : "command";
-				const list = buckets.get(bucketKey);
-				if (list) list.push(notice);
-				else buckets.set(bucketKey, [notice]);
+				const kind = notice.envelope.taskKind === "agent" ? "agent" : "command";
+				const prev = runs.at(-1);
+				if (prev && (prev[0]!.envelope.taskKind === "agent" ? "agent" : "command") === kind) {
+					prev.push(notice);
+				} else {
+					runs.push([notice]);
+				}
 			}
 			const groups: Array<{
 				readonly key: string;
 				readonly members: readonly (typeof own)[number][];
 				readonly message: (typeof own)[number]["message"];
 			}> = [];
-			for (const bucket of buckets.values()) {
-				if (bucket.length > LIVE_NOTICE_COALESCE_THRESHOLD) {
+			for (const run of runs) {
+				if (run.length > LIVE_NOTICE_COALESCE_THRESHOLD) {
 					groups.push({
-						key: bucket[0]!.envelope.completionId,
-						members: bucket,
-						message: coalesceTaskCompletionMessages(bucket),
+						key: run[0]!.envelope.completionId,
+						members: run,
+						message: coalesceTaskCompletionMessages(run),
 					});
 				} else {
-					for (const notice of bucket) {
+					for (const notice of run) {
 						groups.push({
 							key: notice.envelope.completionId,
 							members: [notice],
