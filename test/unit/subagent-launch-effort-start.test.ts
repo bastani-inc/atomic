@@ -42,6 +42,8 @@ import { createCandidateModelResolver } from "../../packages/subagents/src/share
 const WEDGED_START_BUDGET_MS = 10_000;
 /** How long a red run waits for a child that never starts before it gives up on it; past any start budget here. */
 const STUCK_CHILD_GIVE_UP_MS = 3 * WEDGED_START_BUDGET_MS;
+/** A stalled start's time as the failure prints it: `10 seconds`, `9.8 seconds`, `1 minute`, `1m 5s`. */
+const STALL_TIME = String.raw`(?:\d+(?:\.\d)? seconds?|\d+ minutes?|\d+m \d+s)`;
 
 /**
  * Structural cost, not a slow test: each case builds a real parent AgentSession and a real child AgentSession with
@@ -342,12 +344,16 @@ test(
 		// A stalled start is retried once; the retry stalled too, and the failure names both.
 		assert.match(
 			outcome.result.error ?? "",
-			/^Subagent did not start: its start stalled waiting for a resource-admission permit after \d+s and was retried once; the retry stalled waiting for a resource-admission permit after \d+s\./,
+			new RegExp(
+				`^Subagent did not start: its start stalled waiting for a resource-admission permit after ${STALL_TIME} and was retried once; the retry stalled waiting for a resource-admission permit after ${STALL_TIME}\\.`,
+			),
 		);
 		assert.deepEqual(fixture.requests, [], "its task never reached the provider");
 		assert.match(
 			statusWhileWaiting,
-			/worker_2 — error \((?:loaded|cold)\) · id effort-wedged:0 · Subagent did not start: its start stalled waiting for a resource-admission permit after \d+s and was retried once/,
+			new RegExp(
+				`worker_2 — error \\((?:loaded|cold)\\) · id effort-wedged:0 · Subagent did not start: its start stalled waiting for a resource-admission permit after ${STALL_TIME} and was retried once`,
+			),
 		);
 		assert.doesNotMatch(statusWhileWaiting, /running/);
 		assert.doesNotMatch(statusWhileWaiting, /worker_1/, "the stalled start is not listed beside its retry");

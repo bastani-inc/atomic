@@ -195,9 +195,6 @@ test("a backgrounded command's receipt names the timeout that will stop it, with
 		{} as never,
 	);
 	const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-	assert.equal(
-		text,
-		"(no output)\n\nCommand is still running (task task-9). Its timeout stops it after 86400 seconds.",
-	);
+	assert.equal(text, "(no output)\n\nCommand is still running (task task-9). Its timeout stops it after 1 day.");
 	assert.equal(result.details?.timeoutSeconds, 86400);
 });

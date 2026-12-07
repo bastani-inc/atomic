@@ -22,7 +22,7 @@ const OWNER_CLOSE_TEXT: Record<OwnerCloseCause | "stage-close", string> = {
 	"app-shutdown": "Atomic shut down",
 };
 
-/** A timeout in milliseconds as whole or fractional seconds: `300 seconds`, `1 second`. */
+/** A timeout in milliseconds, in words: `5 minutes`, `1 second`. */
 export function formatTimeoutSeconds(timeoutMs: number): string {
 	return formatDurationText(timeoutMs);
 }
@@ -30,7 +30,7 @@ export function formatTimeoutSeconds(timeoutMs: number): string {
 /**
  * Why a cancelled task stopped, in plain words. It names the close of the task's owner that ended it and the length
  * of the execution timeout that stopped it when the result records them (#4639): `session closed`,
- * `timed out after 300 seconds`.
+ * `timed out after 5 minutes`.
  */
 export function cancelReasonText(result: CancelledTaskResult): string {
 	if (result.cause === "owner-close" && result.reload === true) return "session reloaded";
