@@ -18,6 +18,7 @@ const BLOCKDIFF_FUNCTIONS = [
 	"blockdiffCloneFile",
 	"blockdiffHashSegments",
 	"blockdiffVerifySegmentHashes",
+	"secretScanFind",
 	"mountHelperRequest",
 	"closeNativeFd",
 ] as const;

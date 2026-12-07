@@ -68,6 +68,7 @@ const EXPECTED_NATIVE_EXPORTS = [
 	"processCreationTime",
 	"removeWindowsFileOlderThan",
 	"pinWindowsFile",
+	"secretScanFind",
 	"windowsClockTick",
 	"readWindowsClockProbe",
 	"renameNoReplace",

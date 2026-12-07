@@ -937,6 +937,7 @@ module.exports.renameNoReplace = nativeBinding.renameNoReplace
 module.exports.renameNoReplaceAsync = nativeBinding.renameNoReplaceAsync
 module.exports.renameReplacingAsync = nativeBinding.renameReplacingAsync
 module.exports.search = nativeBinding.search
+module.exports.secretScanFind = nativeBinding.secretScanFind
 module.exports.setPanicOutput = nativeBinding.setPanicOutput
 module.exports.signalIgnored = nativeBinding.signalIgnored
 module.exports.startHostProcess = nativeBinding.startHostProcess

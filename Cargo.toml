@@ -15,6 +15,7 @@ codegen-units = 1
 strip = "symbols"
 
 [workspace.dependencies]
+aho-corasick = "1.1.4"
 blockdiff = { path = "crates/blockdiff" }
 dashmap = "6.1"
 globset = "0.4.19"
