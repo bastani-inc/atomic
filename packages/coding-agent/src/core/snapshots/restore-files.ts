@@ -302,7 +302,7 @@ async function syncFromGeneration(options: {
 			detachers.push(
 				staged.format === "xfs-raw" && process.platform === "linux"
 					? await attachPrivateLinuxCopyReadOnly(staged.imagePath, folder, options.signal)
-					: await attachImageReadOnly(staged.imagePath, staged.format, folder, options.signal),
+					: (await attachImageReadOnly(staged.imagePath, staged.format, folder, options.signal)).detach,
 			);
 			return folder;
 		};

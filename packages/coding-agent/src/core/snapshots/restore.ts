@@ -157,6 +157,7 @@ import {
 	type SnapshotRestoreReport,
 	type SnapshotSdkOptions,
 	toSnapshotError,
+	type WorktreeImageFormat,
 } from "./types.js";
 import { readClock, readListingToRecord, worktreeMatchesRecordedListing } from "./worktree-changes.js";
 
