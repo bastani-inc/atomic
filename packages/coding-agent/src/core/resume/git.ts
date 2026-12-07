@@ -371,6 +371,8 @@ export async function runGit(args: readonly string[], options: GitRunOptions): P
 	if (options.nonInteractive && !env.GIT_SSH_COMMAND && !env.GIT_SSH && !(await configuresSshCommand(options))) {
 		env.GIT_SSH_COMMAND = `ssh -o BatchMode=yes -o ConnectTimeout=${NON_INTERACTIVE_SSH_CONNECT_TIMEOUT_SECONDS}`;
 	}
+	// The lookup of the user's ssh command takes its own turns: a cancel that came after it ended is not listened for yet.
+	options.signal?.throwIfAborted();
 	const publishing = options.onPublicationChild !== undefined;
 	const watched = publishing && processTreeContainment.canWatchProcessUntilHostDies();
 	// A new session has no controlling terminal and puts the publishing process in its own watched group.

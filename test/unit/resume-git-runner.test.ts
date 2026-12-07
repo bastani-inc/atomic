@@ -241,6 +241,35 @@ describe.skipIf(process.platform === "win32")("snapshot Git commands", () => {
 		assert.ok(Date.now() - started < 10_000, "the command was ended, not waited for");
 	});
 
+	test("a remote command cancelled after the lookup of the user's ssh command is not started", async () => {
+		const cwd = tempDir();
+		useFakeGit("printf started > started; exec sleep 30");
+		const cancel = new AbortController();
+		const stopListening = cancel.signal.removeEventListener.bind(cancel.signal);
+		// The lookup stops listening for the cancel once it has its answer: the cancel comes right then.
+		cancel.signal.removeEventListener = ((...args: Parameters<AbortSignal["removeEventListener"]>) => {
+			stopListening(...args);
+			if (args[0] === "abort" && !cancel.signal.aborted) cancel.abort(new Error("cancelled after the lookup"));
+		}) as AbortSignal["removeEventListener"];
+		const started = Date.now();
+		assert.equal(
+			(
+				(await rejection(
+					// No ssh setting of the caller's own, so runGit looks up the user's.
+					runGit(["fetch"], {
+						cwd,
+						nonInteractive: true,
+						env: { GIT_SSH_COMMAND: "", GIT_SSH: "" },
+						signal: cancel.signal,
+					}),
+				)) as Error
+			).message,
+			"cancelled after the lookup",
+		);
+		assert.ok(Date.now() - started < 10_000, "the command was refused, not waited for");
+		assert.equal(existsSync(join(cwd, "started")), false, "the cancelled fetch never started");
+	}, 40_000);
+
 	test("end the running Git process before reporting the cancel, and for a remote command the helpers it started", async () => {
 		const cwd = tempDir();
 		const pids = join(cwd, "pids");
