@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
+import type { SnapshotStatusReport } from "../../packages/coding-agent/src/core/snapshots/types.js";
 import { InteractiveModeBase } from "../../packages/coding-agent/src/modes/interactive/interactive-mode-base.ts";
 import "../../packages/coding-agent/src/modes/interactive/interactive-slash-commands.ts";
 import { initTheme } from "../../packages/coding-agent/src/modes/interactive/theme/theme.ts";
@@ -13,7 +14,7 @@ interface StatusShape {
 	readonly source: string;
 	readonly storage?: string;
 	/** The engine the file system of this machine's images gives saves. */
-	readonly availableEngine?: string;
+	readonly availableEngine?: SnapshotStatusReport["availableEngine"];
 	readonly configError?: { readonly code: string; readonly message: string };
 	readonly last?: { readonly snapshotId: string; readonly savedAt: string };
 }
@@ -69,14 +70,14 @@ test("/snapshot shows whether snapshots are on, the storage, the engine and the 
 			active: true,
 			source: "cli",
 			storage: "s3://bucket/prefix",
-			availableEngine: "reflink",
+			availableEngine: "metadata-only",
 			last: { snapshotId: "0123456789abcdef0123", savedAt: "2026-12-06T10:00:00.000Z" },
 		}),
 		[
 			" Worktree Snapshots",
 			"   snapshots: on (cli)",
 			"   storage: s3://bucket/prefix",
-			"   engine: reflink",
+			"   engine: metadata-only",
 			"   last snapshot: 0123456789ab (2026-12-06T10:00:00.000Z)",
 		],
 	);
