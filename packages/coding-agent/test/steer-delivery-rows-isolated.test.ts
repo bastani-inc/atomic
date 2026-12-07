@@ -144,17 +144,21 @@ async function isolatedSubagent(child: Harness) {
 			customUi.handleLine(serializeInteractiveEngineFrame(command));
 		},
 		getGeneration: () => 1,
-		async requestAgentView<T>(command: AgentViewRpcCommandBody): Promise<T> {
+		async requestAgentView<T>(
+			command: AgentViewRpcCommandBody,
+			options?: { readonly onAnswer?: (data: T) => void },
+		): Promise<T> {
 			const response = await handleAgentViewCommand(command, session);
 			// An answer the engine would send after it was lost never comes.
 			if (engineLost) throw asAcceptedRequestFailure(new Error("The engine was lost"));
-			if (command.type === cut?.type) {
+			if (command.type === cut?.type && cut.answer === "before") {
 				engineLost = true;
-				if (cut.answer === "before") {
-					cut.lost();
-					throw asAcceptedRequestFailure(new Error("The engine was lost"));
-				}
+				cut.lost();
+				throw asAcceptedRequestFailure(new Error("The engine was lost"));
 			}
+			// As the RPC client reports it: where the answer arrives among the engine's messages.
+			if (response.success) options?.onAnswer?.((response as { data?: unknown }).data as T);
+			if (command.type === cut?.type) engineLost = true;
 			if (!response.success) throw new Error(response.error);
 			return (response as { data?: unknown }).data as T;
 		},

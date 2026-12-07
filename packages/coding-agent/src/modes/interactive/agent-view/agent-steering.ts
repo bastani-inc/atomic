@@ -161,14 +161,25 @@ export function createRemoteAgentSteering(ctx: RemoteAgentContext): AgentSteerin
 		queued: () => ctx.status().queued,
 		prompt: async (text, options) => {
 			const lane: SteeringLane | undefined = options?.streamingBehavior;
-			const answer = await runtime.requestAgentView<{ readonly disposition?: PromptDisposition } | undefined>({
-				type: "agent_view_prompt",
-				viewId,
-				message: text,
-				...(lane === undefined ? {} : { streamingBehavior: lane }),
-			});
-			// How the subagent took it, when its session said: the queued copy settles as the main chat's does.
-			if (answer?.disposition !== undefined) options?.preflightResult?.(true, answer.disposition);
+			let settled = false;
+			// The answer settles the queued copy where it arrives among the engine's messages: a view status sent after it,
+			// which takes over from the copy, is read after it, also when both arrive in one read.
+			const settle = (answer: { readonly disposition?: PromptDisposition } | undefined) => {
+				if (settled) return;
+				settled = true;
+				options?.preflightResult?.(true, answer?.disposition ?? "queued");
+			};
+			const answer = await runtime.requestAgentView<{ readonly disposition?: PromptDisposition } | undefined>(
+				{
+					type: "agent_view_prompt",
+					viewId,
+					message: text,
+					...(lane === undefined ? {} : { streamingBehavior: lane }),
+				},
+				{ onAnswer: settle },
+			);
+			// A runtime that reports no answer in place: how the subagent took it, when its session said, settles it here.
+			if (!settled && answer?.disposition !== undefined) settle(answer);
 		},
 		resume: async (text, lane) => {
 			await runtime.requestAgentView({ type: "agent_view_resume", viewId, message: text, lane });

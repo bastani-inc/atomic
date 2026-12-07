@@ -634,8 +634,17 @@ export class RpcClient extends RpcClientApi {
 		await this.waitForInteractiveEngineBound();
 	}
 
-	async requestInternal<T>(command: RpcCommandBody, onRequestId?: (id: string) => void): Promise<T> {
-		return this.data<T>(await this.request(command, onRequestId));
+	/**
+	 * Send `command` and answer its response's data. `onResponse`, when given, sees the response where it arrives among the
+	 * engine's lines, before any later line reaches its listeners and before the returned promise settles: a caller
+	 * that must take the answer in order with the engine's messages, even when both arrive in one read, uses it.
+	 */
+	async requestInternal<T>(
+		command: RpcCommandBody,
+		onRequestId?: (id: string) => void,
+		onResponse?: (response: RpcResponse) => void,
+	): Promise<T> {
+		return this.data<T>(await this.request(command, onRequestId, onResponse));
 	}
 	userBashWithUpdates(
 		command: string,
@@ -905,7 +914,11 @@ export class RpcClient extends RpcClientApi {
 			});
 		});
 	}
-	protected async request(command: RpcCommandBody, onRequestId?: (id: string) => void): Promise<RpcResponse> {
+	protected async request(
+		command: RpcCommandBody,
+		onRequestId?: (id: string) => void,
+		onResponse?: (response: RpcResponse) => void,
+	): Promise<RpcResponse> {
 		const childProcess = this.process;
 		if (!childProcess) throw rpcTransportError("Client not started");
 		if (this.exitError) throw this.exitError;
@@ -924,6 +937,13 @@ export class RpcClient extends RpcClientApi {
 			this.pendingRequests.add(id, {
 				resolve: (value) => {
 					timeout?.clear();
+					if (onResponse !== undefined) {
+						try {
+							onResponse(value);
+						} catch {
+							// The caller's hook never stops the engine's later lines; the response still settles the call.
+						}
+					}
 					resolve(value);
 				},
 				reject: (error) => {
