@@ -120,8 +120,9 @@ Commands:
            later creates return it (unless another create recorded one meanwhile); it names the base it replaced.
   init     Clone a prepared base image into an empty worktree folder and mount it ready for snapshots. Run it
            from outside that folder (--worktree <dir>), then cd into it.
-  save     Quiesce the worktree image, compute chunked .bdiff against its base, upload durably, and
-           advance the fenced chain head. Pass --new-chain to recover when a head is missing.
+  save     Quiesce the worktree image, compute one .bdiff of what changed since the last save (or against its
+           base, when a new stack starts), upload durably, and advance the fenced chain head.
+           Pass --new-chain to recover when a head is missing.
            On macOS a save clones the mounted image (APFS) and diffs the clone, so the worktree stays mounted.
            On Windows a save copies the image through a shadow copy (Volume Shadow Copy) when Windows can make one,
            so the worktree stays mounted too. That needs Atomic running elevated, the Volume Shadow Copy service on,
@@ -132,7 +133,8 @@ Commands:
            On Linux without quick copies (ext4, XFS without reflink) a save detaches the image and mounts it
            again; while your shell or another program is inside the worktree it pauses the worktree instead,
            for at most 10 seconds, to copy its image.
-  restore  Download the verified base + chunks, apply onto a reflink clone of the base, and mount.
+  restore  Download the verified base and the generation's layers, apply them in order onto a writable copy of
+           the base (a reflink clone where supported), and mount.
            Pass --generation <n> or --snapshot <id> to name the head explicitly; an older generation is refused,
            and the chain isn't changed: fork it (fork --from-chain <chain-id> --generation <n> --into <dir>) to look
            at it, or roll back to it (rollback --generation <n>) to move the chain back.
