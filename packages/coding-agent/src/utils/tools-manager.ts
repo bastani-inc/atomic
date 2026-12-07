@@ -55,6 +55,7 @@ import {
 import { fetchWithRetry } from "./management-http.ts";
 import { pathExists } from "./path-exists.ts";
 import { getPiUserAgent } from "./pi-user-agent.ts";
+import { runVersionProbe } from "./version-probe.ts";
 import { windowsPowerShellEnvironment } from "./windows-powershell.ts";
 
 const TOOLS_DIR = getBinDir();
@@ -114,11 +115,7 @@ async function systemCommandPath(cmd: string): Promise<string | null> {
 	const env = createChildProcessEnvironment();
 	const file = await findHelperExecutableAsync(cmd, { env });
 	if (file === undefined) return null;
-	return new Promise((resolvePromise) => {
-		execFile(file, ["--version"], { env }, (error) => {
-			resolvePromise(error === null || error === undefined ? file : null);
-		});
-	});
+	return (await runVersionProbe(file, { env })).ok ? file : null;
 }
 
 // Get the path to a tool (system-wide or in our tools dir)
@@ -1064,27 +1061,15 @@ function probeGitVersion(executable: string, overrides: Record<string, string> |
 	return result.status === 0 ? parseGitVersion(String(result.stdout)) : undefined;
 }
 
-function probeGitVersionAsync(
+async function probeGitVersionAsync(
 	executable: string,
 	overrides: Record<string, string> | undefined,
 ): Promise<string | undefined> {
-	return new Promise((resolvePromise) => {
-		execFile(
-			executable,
-			["--version"],
-			{
-				timeout: GIT_PROBE_TIMEOUT_MS,
-				env: createGitEnvironment(overrides, createChildProcessEnvironment()),
-			},
-			(error, stdout) => {
-				if (error !== null) {
-					resolvePromise(undefined);
-					return;
-				}
-				resolvePromise(parseGitVersion(String(stdout)));
-			},
-		);
+	const probe = await runVersionProbe(executable, {
+		timeoutMs: GIT_PROBE_TIMEOUT_MS,
+		env: createGitEnvironment(overrides, createChildProcessEnvironment()),
 	});
+	return probe.ok ? parseGitVersion(probe.stdout) : undefined;
 }
 
 /** Undefined when no git is on PATH. */

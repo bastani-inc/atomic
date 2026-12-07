@@ -54,6 +54,7 @@ const SPAWN_SITES: Record<string, "tool" | "atomic" | "types"> = {
 	"coding-agent/src/utils/shell.ts": "tool",
 	"coding-agent/src/utils/startup-prefetch.ts": "tool",
 	"coding-agent/src/utils/tools-manager.ts": "tool",
+	"coding-agent/src/utils/version-probe.ts": "tool",
 	"subagents/src/agents/skills-paths.ts": "tool",
 	"subagents/src/intercom/intercom-bridge.ts": "tool",
 	"subagents/src/runs/shared/worktree.ts": "tool",

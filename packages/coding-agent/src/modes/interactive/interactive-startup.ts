@@ -17,6 +17,7 @@ import { shortenHomePath } from "../../utils/paths.ts";
 import { loadAllHighlightLanguages } from "../../utils/syntax-highlight.ts";
 import { terminalDisplayText } from "../../utils/terminal-text.ts";
 import type { ToolStatus } from "../../utils/tools-manager.ts";
+import { probeVersionsOffThisThread } from "../../utils/version-probe.ts";
 import { engineHeapRuntimeArgsForHost } from "../interactive-engine/engine-heap.ts";
 import {
 	onInteractiveEngineProjectTrustChanged,
@@ -203,6 +204,8 @@ InteractiveModeBase.prototype.startManagedToolReadiness = function (this: Intera
 
 /** Bring fd, rg, and git to readiness, reporting progress into the transcript. */
 InteractiveModeBase.prototype.ensureManagedToolsReady = function (this: InteractiveModeBase): Promise<void> {
+	// The checks below start `fd`, `rg` and `git` to read their versions, as the user starts typing.
+	probeVersionsOffThisThread();
 	const statusGeneration = ++this.managedToolStatusGeneration;
 	const reportStatus = (status: ToolStatus): void => {
 		if (this.managedToolStatusGeneration === statusGeneration) this.showManagedToolStatus(status);
