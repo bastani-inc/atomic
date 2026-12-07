@@ -1,4 +1,5 @@
 import type { ExtensionContext } from "@bastani/atomic";
+import { InboundAdmissionRefusal } from "./inbound-delivery-failure.js";
 
 /**
  * An active subagent admits an arriving message through its own FIFO, with native steering, never through the
@@ -11,7 +12,7 @@ export function admitActiveSessionInbound(
 	const executionEnded = ctx.subagentPolicy?.executionEnded;
 	if (executionEnded === undefined) return false;
 	if (executionEnded.aborted || ctx.subagentPolicy?.messageAdmission?.isOpen() === false) {
-		return Promise.reject(new Error("Subagent execution is terminal and cannot accept messages"));
+		return Promise.reject(new InboundAdmissionRefusal("Subagent execution is terminal and cannot accept messages"));
 	}
 	try {
 		return ctx.subagentPolicy?.messageAdmission?.run(deliver) ?? Promise.resolve(deliver());

@@ -6,10 +6,12 @@
  * - `pi --mode json "prompt"` - JSON event stream
  */
 
+import { randomUUID } from "node:crypto";
 import type { AgentMessage } from "@bastani/atomic-agent-core";
 import type { AssistantMessage, ImageContent, ToolResultMessage } from "@bastani/atomic-ai/compat";
 import { sessionConflictMessage } from "../cli/settings-startup.ts";
 import type { AgentSession, AgentSessionEvent } from "../core/agent-session.js";
+import type { AgentSessionInternalSurface } from "../core/agent-session-methods.ts";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.ts";
 import { announceSessionSnapshots, saveSnapshotAtSessionEnd } from "../core/agent-session-snapshots.js";
 import { type CommandAnswer, CommandDeliveries, collectCommandDeliveries } from "../core/command-deliveries.ts";
@@ -30,6 +32,7 @@ import { serviceTierWarnings } from "../core/service-tier-warnings.ts";
 import { formatAppendRecoveryNotice } from "../core/session-append-recovery.js";
 import { isSessionLoadEvent, subscribeToLiveSessionLoads } from "../core/session-load-events.js";
 import { ranOnModelLine, TASK_COMPLETION_MESSAGE_TYPE } from "../core/tasks/completion.js";
+import { userMessageOrigin } from "../core/user-message-origin.js";
 import { reportDiagnostics } from "../main-stdio.ts";
 import { stripTerminalControls } from "../utils/ansi.js";
 import { startedWithHangupIgnored } from "../utils/inherited-hangup.js";
@@ -91,6 +94,55 @@ function withoutTrailingNotices(messages: readonly AgentMessage[], runStart: num
 	}
 	if (end === messages.length || end <= runStart || messages[end - 1]?.role !== "assistant") return messages;
 	return messages.slice(0, end);
+}
+
+/** A run of the agent the session is showing: what it took and showed so far. */
+interface ShownRun {
+	/** Whether the session said, before this run started, that it continues the run before it. */
+	readonly continues: boolean;
+	/**
+	 * Where in `messages` a message of one of this invocation's prompts is, once the run took one: the prompt's own, or
+	 * one its input hook sent.
+	 */
+	promptAt: number | undefined;
+	/** Whether, before its first reply, the run took another user message, such as a steer an extension queued. */
+	tookUserMessage: boolean;
+	/**
+	 * Whether, before its first reply, the run took a message another sender delivered: an Intercom message, a task
+	 * notice, an interrupt. Those are custom messages.
+	 */
+	tookDeliveredMessage: boolean;
+	replied: boolean;
+	readonly messages: AgentMessage[];
+}
+
+function lastAssistant(messages: readonly AgentMessage[]): AssistantMessage | undefined {
+	return [...messages].reverse().find((message) => message.role === "assistant") as AssistantMessage | undefined;
+}
+
+/** How often the end of a print run looks again for a turn that is still being prepared. */
+const TURN_PREPARATION_POLL_MS = 10;
+
+/**
+ * Resolves once no turn of `session` runs or is being prepared, no interrupt is still on its way, and the session has
+ * shown every event of the turns that ran. A turn's preparation (saving its card, recording its prompt) and an
+ * interrupt's delivery are not part of the agent's run, so the agent being idle does not mean nothing is about to
+ * start; once the queue is sealed, each of them is held instead.
+ */
+async function untilNoTurnRuns(session: AgentSession): Promise<void> {
+	const internals = session as unknown as {
+		readonly _activePromptCount?: number;
+		readonly _pendingInterruptDeliveries?: number;
+		readonly _agentEventQueue?: Promise<void>;
+	};
+	for (;;) {
+		await session.agent.waitForIdle();
+		await internals._agentEventQueue?.catch(() => {});
+		const prompting = internals._activePromptCount ?? 0;
+		const interrupting = internals._pendingInterruptDeliveries ?? 0;
+		if (!session.isStreaming && prompting === 0 && interrupting === 0) return;
+		await new Promise((resolve) => setTimeout(resolve, TURN_PREPARATION_POLL_MS));
+	}
 }
 
 /** Whether `message` is a model reply that failed or was aborted. */
@@ -196,6 +248,43 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 	let commandAnswers: WeakMap<object, CommandAnswer> | undefined;
 	/** Whether a model reply ended during this run: the session's last reply is then possibly this run's own. */
 	let repliedThisRun = false;
+	/** Marks the messages of this invocation's prompts, which tells their runs from runs another sender's message starts. */
+	const promptOrigin = randomUUID();
+	/**
+	 * The messages that answer this invocation's prompts, in the order the session showed them: those of each run that
+	 * took a prompt's message (from that message on), and those of each run that continued such a run, which the session
+	 * announced as its retry or model fallback, or which no message of another sender started; and a message a prompt's
+	 * input hook sent while it handled the prompt. A run that an Intercom message, a task notice or an interrupt started
+	 * on its own is not part of the answer, nor is another card shown outside a run; a command's own answer comes from
+	 * its deliveries.
+	 */
+	let answerMessages: AgentMessage[] = [];
+	/** Every message the session showed: the JSON stream's exit status follows the last one. */
+	let shownMessages: AgentMessage[] = [];
+	let shownRun: ShownRun | undefined;
+	/** Whether the last run that ended answered this invocation's prompts. */
+	let lastRunAnswered = false;
+	/**
+	 * Whether the session announced that its next run continues the last one, as a retry or on a fallback model, and has
+	 * not called that off since.
+	 */
+	let nextRunContinues = false;
+	/**
+	 * Ends the run the session is showing: its messages join the answer when it answered this invocation's prompts.
+	 * `ended` is what the run's end lists, which also holds a reply the session could not save and so never showed
+	 * (#4226); without it, what the run showed.
+	 */
+	const endShownRun = (ended?: readonly AgentMessage[]): void => {
+		const run = shownRun;
+		if (run === undefined) return;
+		shownRun = undefined;
+		const startedByDelivery = run.tookDeliveredMessage && !run.tookUserMessage;
+		lastRunAnswered = run.promptAt !== undefined || (lastRunAnswered && (run.continues || !startedByDelivery));
+		if (!lastRunAnswered) return;
+		const messages = ended ?? run.messages;
+		const promptAt = messages.findIndex((message) => userMessageOrigin(message) === promptOrigin);
+		answerMessages.push(...messages.slice(Math.max(promptAt, 0)));
+	};
 	let session = runtimeHost.session;
 	let unsubscribe: (() => void) | undefined;
 	const stopSessionLoads =
@@ -264,7 +353,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 			const deliveries = new CommandDeliveries();
 			const promptSession = session;
 			await collectCommandDeliveries(deliveries, promptSession, () =>
-				promptOptions === undefined ? promptSession.prompt(text) : promptSession.prompt(text, promptOptions),
+				promptSession.prompt(text, { ...promptOptions, originSendId: promptOrigin }),
 			).catch((error: unknown) => {
 				deliveries.close();
 				throw error;
@@ -335,12 +424,52 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		enablePrintModelSelection(session);
 
 		unsubscribe?.();
+		// The answer comes from the session the run ends in.
+		answerMessages = [];
+		shownMessages = [];
+		shownRun = undefined;
+		lastRunAnswered = false;
+		nextRunContinues = false;
 		unsubscribe = session.subscribe((event) => {
 			if (isSessionLoadEvent(event)) return;
 			if (isTerminatingStructuredOutputEvent(event, (name) => session.getToolDefinition(name))) {
 				terminatingStructuredOutputCallIds.add(event.toolCallId);
 			}
 			if (event.type === "message_end" && event.message.role === "assistant") repliedThisRun = true;
+			if (event.type === "agent_start") {
+				shownRun = {
+					continues: nextRunContinues,
+					promptAt: undefined,
+					tookUserMessage: false,
+					tookDeliveredMessage: false,
+					replied: false,
+					messages: [],
+				};
+				nextRunContinues = false;
+			} else if (event.type === "auto_retry_start" || event.type === "model_fallback_start") {
+				nextRunContinues = true;
+			} else if ((event.type === "auto_retry_end" || event.type === "model_fallback_end") && !event.success) {
+				// The retry or fallback was cancelled or gave up: a run that starts now does not continue the last one.
+				nextRunContinues = false;
+			} else if (event.type === "message_start" && shownRun !== undefined) {
+				const { message } = event;
+				if (userMessageOrigin(message) === promptOrigin) {
+					shownRun.promptAt ??= shownRun.messages.length;
+				} else if (message.role === "assistant") {
+					shownRun.replied = true;
+				} else if (!shownRun.replied && message.role === "user") {
+					shownRun.tookUserMessage = true;
+				} else if (!shownRun.replied && message.role === "custom") {
+					shownRun.tookDeliveredMessage = true;
+				}
+			} else if (event.type === "message_end") {
+				shownMessages.push(event.message);
+				if (shownRun !== undefined) shownRun.messages.push(event.message);
+				// Outside a run, only what a prompt's input hook sent while it handled the prompt answers it.
+				else if (userMessageOrigin(event.message) === promptOrigin) answerMessages.push(event.message);
+			} else if (event.type === "agent_end") {
+				endShownRun(event.messages);
+			}
 			if (event.type === "session_storage_reconnect") {
 				reportDiagnostics([
 					{ type: event.state === "waiting" ? "warning" : "info", message: formatAppendRecoveryNotice(event) },
@@ -423,22 +552,33 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 			await promptWithScopedCommandSuppression(message);
 		}
 
-		const state = session.state;
-		const finalMessages = messagesBeforeTrailingBoundary(session, runStart);
+		// The run's prompts are done: a message that arrives from now on, such as an Intercom message, a task notice or a
+		// heartbeat, starts no turn after this run printed its answer and is kept for a resume; nothing resumes the hold.
+		// A turn one started before this point, also one still being prepared, ends first.
+		(session as unknown as AgentSessionInternalSurface)._sealQueuedMessages();
+		await untilNoTurnRuns(session);
+		// A run that stopped on a message it could not save (#4226) shows no end: what it showed still counts.
+		endShownRun();
+
+		// The answer is what the prompts' own runs showed. A session that showed no message answers with what it holds.
+		// The JSON stream showed every message, so its exit status follows the last one it showed.
+		const showedMessages = shownMessages.length > 0;
+		const finalMessages = showedMessages
+			? withoutTrailingNotices(answerMessages, 0)
+			: messagesBeforeTrailingBoundary(session, runStart);
+		const streamedLast = (showedMessages ? withoutTrailingNotices(shownMessages, 0) : finalMessages).at(-1);
 		const sessionLast = finalMessages[finalMessages.length - 1];
 		// A command's own answer in the session the run ends in is what its messages and their turns saved there, not a
 		// message another sender saved after it.
 		const commandAnswer = commandAnswers?.get(session);
 		const ownAnswer = commandAnswer !== undefined;
 		const lastMessage = commandAnswer?.answer ?? sessionLast;
-		const lastAssistantMessage = (
-			ownAnswer ? commandAnswer.reply : [...finalMessages].reverse().find((message) => message.role === "assistant")
-		) as AssistantMessage | undefined;
+		const lastAssistantMessage = (ownAnswer ? commandAnswer.reply : lastAssistant(finalMessages)) as
+			| AssistantMessage
+			| undefined;
 		const runAnswer =
 			fellBack && session === runSession
-				? ([...state.messages.slice(runStart)].reverse().find((message) => message.role === "assistant") as
-						| AssistantMessage
-						| undefined)
+				? lastAssistant(showedMessages ? answerMessages : session.state.messages.slice(runStart))
 				: undefined;
 		const answerModel = runAnswer === undefined ? undefined : `${runAnswer.provider}/${runAnswer.model}`;
 		const ranOn =
@@ -465,7 +605,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		}
 
 		// The JSON event stream showed the session's final message as it is: a failed reply there still fails the run.
-		if (mode === "json" && ownAnswer && failedReply(sessionLast)) exitCode = 1;
+		if (mode === "json" && failedReply(streamedLast)) exitCode = 1;
 		if (lastMessage?.role === "assistant") {
 			const assistantMsg = lastMessage as AssistantMessage;
 			if (assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") {

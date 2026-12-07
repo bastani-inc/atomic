@@ -407,7 +407,7 @@ async function promptInternal(this: AgentSession, text: string, options?: Prompt
 			let pausedText = text;
 			let pausedImages = options?.images;
 			if (this._extensionRunner.hasHandlers("input")) {
-				const inputResult = await runInputHook(() =>
+				const inputResult = await runInputHook(options?.originSendId, () =>
 					this._extensionRunner.emitInput(
 						text,
 						pausedImages,
@@ -460,7 +460,7 @@ async function promptInternal(this: AgentSession, text: string, options?: Prompt
 		let currentText = text;
 		let currentImages = options?.images;
 		if (this._extensionRunner.hasHandlers("input")) {
-			const inputResult = await runInputHook(() =>
+			const inputResult = await runInputHook(options?.originSendId, () =>
 				this._extensionRunner.emitInput(
 					currentText,
 					currentImages,
@@ -1379,7 +1379,7 @@ async function admittedQueueUserInput(
 	const typed = text;
 	try {
 		if (session._extensionRunner?.hasHandlers("input")) {
-			const result = await runInputHook(() =>
+			const result = await runInputHook(undefined, () =>
 				session._extensionRunner.emitInput(text, images, source, session.isStreaming ? behavior : undefined),
 			);
 			assertSessionOpen(session);

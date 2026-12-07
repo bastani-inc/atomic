@@ -38,9 +38,18 @@ export function pauseQueuedMessages(this: AgentSession): void {
 	this._ensureActiveInterruptQueueHold();
 }
 
+/**
+ * Pause the queue for good, for a host that takes no more turns, such as a print run whose prompts are done: what
+ * arrives later is held for a resume of the session, and no resume of the pause, such as a heartbeat's, releases it.
+ */
+export function _sealQueuedMessages(this: AgentSession): void {
+	this.pauseQueuedMessages();
+	this._queuedMessagesSealed = true;
+}
+
 /** Release a pause hold without starting a turn; report whether raw work was released. */
 export async function resumeQueuedMessages(this: AgentSession, beforeRelease?: () => void): Promise<boolean> {
-	if (!this._queuedMessagesPaused) return false;
+	if (!this._queuedMessagesPaused || this._queuedMessagesSealed) return false;
 	const abortBoundary = this._queuedMessagesPauseAbortBoundary;
 	if (abortBoundary !== undefined) {
 		try {
@@ -60,7 +69,8 @@ export async function resumeQueuedMessages(this: AgentSession, beforeRelease?: (
 	// caller's follow-on prompt hit the streaming guard (issue #2362).
 	const recoveryTurn = this._admittedRecoveryTurn;
 	if (recoveryTurn !== undefined) await recoveryTurn;
-	if (!this._queuedMessagesPaused) return false;
+	// A seal that came while this resume waited holds as well: nothing releases a sealed queue.
+	if (!this._queuedMessagesPaused || this._queuedMessagesSealed) return false;
 	beforeRelease?.();
 	const hold = this._activeInterruptQueueHold;
 	const released = hold !== undefined && (hold.steering.length > 0 || hold.followUp.length > 0);

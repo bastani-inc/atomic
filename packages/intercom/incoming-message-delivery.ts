@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@bastani/atomic";
+import { InboundAdmissionRefusal } from "./inbound-delivery-failure.js";
 import { type InboundMessageEntry, mayStartTurn, maySupplyReplyContext } from "./intercom-utils.js";
 import type { IntercomContext } from "./reply-tracker.js";
 import type { Message } from "./types.js";
@@ -25,7 +26,7 @@ export function createIncomingMessageSender(input: {
 }): IncomingMessageSender {
   return (entry, requested, generation = input.currentGeneration(), trackReplyContext = true, turnContext) => {
     if (!input.canDeliver(generation)) {
-      return Promise.reject(new Error("Intercom session retired before inbound delivery"));
+      return Promise.reject(new InboundAdmissionRefusal("Intercom session retired before inbound delivery"));
     }
     // #3761: a history-only card is written without a turn and never becomes a reply target, whatever was requested.
     const startsTurn = requested === "trigger" || requested === "triggerFollowUp" || requested === "interrupt";
