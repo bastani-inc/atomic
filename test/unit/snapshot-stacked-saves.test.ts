@@ -82,25 +82,31 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", asyn
 	};
 });
 
+/** A system program by its full path in the system folders, never one found through PATH or the current folder. */
+function foundSystemProgram(name: string): string | undefined {
+	return ["/usr/sbin", "/sbin", "/usr/bin", "/bin"].map((dir) => join(dir, name)).find((path) => existsSync(path));
+}
+
+/** {@link foundSystemProgram}, for a program the test needs. */
+function systemProgram(name: string): string {
+	const found = foundSystemProgram(name);
+	if (found === undefined) throw new Error(`${name} isn't in the system folders`);
+	return found;
+}
+
 const xfsRoot = process.env.ATOMIC_BLOCKDIFF_XFS_DIR;
+const sudoProgram = foundSystemProgram("sudo");
+const trueProgram = foundSystemProgram("true");
 const canMountXfs =
 	process.platform === "linux" &&
 	xfsRoot !== undefined &&
 	((typeof process.getuid === "function" && process.getuid() === 0) ||
-		spawnSync("sudo", ["-n", "true"], { stdio: "ignore" }).status === 0) &&
-	spawnSync("which", ["mkfs.xfs"], { stdio: "ignore" }).status === 0 &&
-	spawnSync("which", ["fsfreeze"], { stdio: "ignore" }).status === 0;
+		(sudoProgram !== undefined &&
+			trueProgram !== undefined &&
+			spawnSync(sudoProgram, ["-n", trueProgram], { stdio: "ignore" }).status === 0)) &&
+	["mkfs.xfs", "fsfreeze"].every((name) => foundSystemProgram(name) !== undefined);
 
 const IMAGE_BYTES = 512 * 1024 * 1024;
-
-/** A system program by its full path in the system folders, never one found through PATH or the current folder. */
-function systemProgram(name: string): string {
-	const found = ["/usr/sbin", "/sbin", "/usr/bin", "/bin"]
-		.map((dir) => join(dir, name))
-		.find((path) => existsSync(path));
-	if (found === undefined) throw new Error(`${name} isn't in the system folders`);
-	return found;
-}
 
 /** Trims the free space of the mounted worktree, which punches holes in its image where deleted files were. */
 function trimWorktree(mountPoint: string): void {
@@ -1465,8 +1471,8 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		const umount = (mountPoint: string) => {
 			const res =
 				typeof process.getuid === "function" && process.getuid() === 0
-					? spawnSync("umount", [mountPoint], { encoding: "utf8" })
-					: spawnSync("sudo", ["-n", "umount", mountPoint], { encoding: "utf8" });
+					? spawnSync(systemProgram("umount"), [mountPoint], { encoding: "utf8" })
+					: spawnSync(systemProgram("sudo"), ["-n", systemProgram("umount"), mountPoint], { encoding: "utf8" });
 			assert.equal(res.status, 0, res.stderr);
 		};
 		const cliHead = async (mountPoint: string, chain: string) => {
