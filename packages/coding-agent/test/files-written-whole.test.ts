@@ -152,4 +152,20 @@ describe("files Atomic rewrites while other processes may read them", () => {
 
 		assert.equal(await findSessionOpenHolder("session-1", { agentDir }), undefined);
 	});
+
+	// Root may write a read-only file, and Windows refuses a rename over one by itself.
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"a read-only file is refused, as writing it in place was",
+		async () => {
+			const dir = temporaryDirectory();
+			const path = join(dir, "0123abcd.md");
+			writeFileSync(path, "old");
+			chmodSync(path, 0o444);
+
+			await assert.rejects(writeFileWhole(path, "new"), { code: "EACCES" });
+
+			assert.equal(readFileSync(path).toString("utf8"), "old");
+			assert.deepEqual(readdirSync(dir), ["0123abcd.md"]);
+		},
+	);
 });

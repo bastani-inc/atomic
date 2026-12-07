@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { chmod, lstat, open, readlink, rm, stat, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, chmod, lstat, open, readlink, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, sep } from "node:path";
 import { realPathAsync } from "../utils/real-path.ts";
 import { renameReplacingAsync } from "./rename-retry.ts";
@@ -22,9 +23,10 @@ export interface WriteFileWholeOptions {
  * Writes `content` to `path` whole: under a name of its own beside the file (`<file>.<pid>.<random>.tmp`), then renamed
  * over it, so another process reading it at that moment finds the old content or the new, never an empty or
  * half-written file. A symbolic link stays a link: the file it names is replaced, or created when it does not exist
- * yet. A write that cannot be staged fails and leaves the file as it was. The file is written in place instead, as
- * before, only when the rename cannot replace it (a single file mounted into a container) or Windows keeps refusing
- * the rename because another program holds the file.
+ * yet. A file this process may not write is refused, as writing it in place was, and a write that cannot be staged
+ * fails; both leave the file as it was. The file is written in place instead, as before, only when the rename cannot
+ * replace it (a single file mounted into a container) or Windows keeps refusing the rename because another program
+ * holds the file.
  */
 export async function writeFileWhole(
 	path: string,
@@ -32,7 +34,9 @@ export async function writeFileWhole(
 	options: WriteFileWholeOptions = {},
 ): Promise<void> {
 	const target = await fileTarget(path);
-	const mode = (await modeIfPresent(target)) ?? options.mode;
+	const existingMode = await modeIfPresent(target);
+	if (existingMode !== undefined) await access(target, constants.W_OK);
+	const mode = existingMode ?? options.mode;
 	const temporary = `${target}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
 	try {
 		const handle = await open(temporary, "wx", mode);

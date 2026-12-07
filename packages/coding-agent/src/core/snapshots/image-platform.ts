@@ -7076,7 +7076,13 @@ function createWindowsMountController(): SnapshotMountController {
 				});
 			}
 			const shadowId = shadow[1].trim();
-			await writeFileWhole(marker, JSON.stringify({ ...owner, shadowId }), { durable: true });
+			try {
+				await writeFileWhole(marker, JSON.stringify({ ...owner, shadowId }), { durable: true });
+			} catch (error) {
+				// The caller never gets a handle to release this shadow copy with, so it goes now.
+				await deleteOwnShadow(marker, signal);
+				throw error;
+			}
 			await fdatasyncFile(marker).catch(() => {});
 			return { clonePath: shadow[2].trim(), handle: { shadowId, marker } };
 		},
