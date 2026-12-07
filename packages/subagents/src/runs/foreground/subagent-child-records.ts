@@ -635,9 +635,14 @@ async function appendObservedTogether(atomic: RecordWriter, batch: RecordBatch):
 	const { records } = batch;
 	for (const record of records) pendingSubagentChildWrites.add(record);
 	try {
-		if (records.length > 1 && atomic.appendEntries !== undefined) {
+		// Read once, as the write starts: a writer that can't write them together now writes each, keeping each one's outcome.
+		const appendEntries = atomic.appendEntries;
+		if (records.length > 1 && appendEntries !== undefined) {
 			try {
-				await atomic.appendEntries(records.map((data) => ({ customType: SUBAGENT_CHILD_RECORD_TYPE, data })));
+				await appendEntries.call(
+					atomic,
+					records.map((data) => ({ customType: SUBAGENT_CHILD_RECORD_TYPE, data })),
+				);
 			} catch (error) {
 				for (const record of records) batch.failed.set(record, error as Error);
 			}
