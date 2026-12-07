@@ -237,7 +237,7 @@ Reports never include prompts or model output. Status messages cap at 2,048 UTF-
 
 Atomic sends reports only after the terminal answers its support query; tmux and GNU Screen don't forward OSC 7501. Set `ATOMIC_PROGRAM_STATUS=1` to force reports without querying, or `ATOMIC_PROGRAM_STATUS=0` to disable them (`PI_PROGRAM_STATUS` is a legacy alias). Any other value queries the terminal normally.
 
-## Troubleshooting
+## Troubleshoot terminal setup {#troubleshooting}
 
 Use the following checks when terminal input, clipboard, or display behaves unexpectedly:
 
