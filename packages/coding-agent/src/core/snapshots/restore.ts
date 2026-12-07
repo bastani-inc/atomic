@@ -2317,6 +2317,7 @@ async function restoreSnapshotAttempt(
 							? { expectedGeneration: failure.expectedGeneration }
 							: {}),
 						...(failure.headUpdatedAt !== undefined ? { headUpdatedAt: failure.headUpdatedAt } : {}),
+						...(failure.helperCode !== undefined ? { helperCode: failure.helperCode } : {}),
 						message:
 							`${failure.message} The restored image stays at "${targetImagePath}" because it may have been written to while mounted; ` +
 							`your previous image is kept at "${backupImagePath}". Keep the one you want at "${targetImagePath}", delete the other, then retry.`,

@@ -4997,6 +4997,7 @@ async function diffBoundedFullCopy<T>(
 			code: "busy",
 			message: `${busy.message} Saving it without detaching it failed too: ${why}`,
 			retryable: true,
+			...(busy.helperCode !== undefined ? { helperCode: busy.helperCode } : {}),
 			cause: cause ?? busy,
 		});
 	const usedBytes = (await lstat(context.imagePath)).blocks * 512;
@@ -5124,6 +5125,7 @@ async function mountAgainAfterDetach(
 				after,
 			),
 			retryable: false,
+			...(error instanceof SnapshotError && error.helperCode !== undefined ? { helperCode: error.helperCode } : {}),
 			cause: error,
 		});
 	}
