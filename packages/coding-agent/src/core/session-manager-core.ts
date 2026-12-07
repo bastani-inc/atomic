@@ -1187,7 +1187,12 @@ export class SessionManager {
 			admissionDigests: this.admissionKeys.serialize(),
 		});
 	}
-	/** Body-free terminal child headings. A newer resident observation supersedes its archived heading. */
+	/**
+	 * The subagent children whose records this session's history archived: one summary each
+	 * (`ArchivedChildCatalogEntry`: ids, agent, folder, state and task ids), without the child's launch, held messages
+	 * or results. `coveredBy` names a later entry that already holds everything the archived record does. Read a
+	 * child's full record with `readArchivedChildRecord`.
+	 */
 	getArchivedChildCatalog() {
 		return this.childArchive.rows();
 	}
@@ -1198,7 +1203,11 @@ export class SessionManager {
 	getArchivedSubagentCaptures() {
 		return this.childArchive.archivedCaptures();
 	}
-	/** An explicit terminal action obtains one logical child record, including legacy partial observations. */
+	/**
+	 * The full record of the archived subagent child whose `entryId` `getArchivedChildCatalog` gives, read from the
+	 * session's history, with a record an older version saved in parts put together; `undefined` when the catalog has no
+	 * such entry. Throws `SessionConflictError` when the history changed since this manager read it.
+	 */
 	async readArchivedChildRecord(entryId: string): Promise<SessionEntry | undefined> {
 		const seqs = this.childArchive.positions(entryId);
 		if (!seqs) return;

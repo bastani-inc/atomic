@@ -3,7 +3,7 @@ import { getMandatoryBuiltinExtensionPaths, getMandatoryBuiltinPackagePaths } fr
 import { getExtensionRuntimeEventBus, instantiateExtensions, loadExtensions } from "./extensions/loader.ts";
 import type { Extension, LoadExtensionsResult } from "./extensions/types.ts";
 import { isTrustedMandatoryRuntimeTool, markTrustedMandatoryRuntimeExtension } from "./mandatory-runtime-tools.ts";
-import { canCloneDefaultResourceDiscovery } from "./resource-loader.ts";
+import { canCloneDefaultResourceDiscovery } from "./resource-loader-core.ts";
 import type { DeferredStartupSettingsSnapshot } from "./resource-loader-internals.ts";
 import type {
 	ResourceExtensionPaths,

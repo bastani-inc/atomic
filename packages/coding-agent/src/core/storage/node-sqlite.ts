@@ -3044,24 +3044,18 @@ async function openOnOwnThread(
 
 export async function openNodeSqliteDatabase(
 	path: string,
-	{
-		busyTimeoutMs = 5000,
-		lockWaitMs = DEFAULT_NODE_SQLITE_LOCK_WAIT_MS,
-		readOnly = false,
-		groupCommitHoldMs,
-		openLockHeld,
-		expectedFile,
-	}: {
+	// Not destructured here: the published declaration would name the @internal options in its parameter pattern.
+	options: {
 		busyTimeoutMs?: number;
 		lockWaitMs?: number;
 		readOnly?: boolean;
 		/**
-		 * The file's open lock, which the caller holds exclusively (`takeExclusiveSqliteOpenLock`): this open
+		 * @internal The file's open lock, which the caller holds exclusively (`takeExclusiveSqliteOpenLock`): this open
 		 * takes none of its own, fails unless the file it opens is the one that lock is for, and leaves the lock alone.
 		 */
 		openLockHeld?: ExclusiveSqliteOpenLock;
 		/**
-		 * The file this open must reach: its path with links resolved (`target`) and its identity when the
+		 * @internal The file this open must reach: its path with links resolved (`target`) and its identity when the
 		 * caller chose it (`file`, as `fileIdentity` gives it). The open configures nothing until it has confirmed that
 		 * file, and fails otherwise, as when another file was put at the path meanwhile.
 		 */
@@ -3074,6 +3068,14 @@ export async function openNodeSqliteDatabase(
 		groupCommitHoldMs?: number;
 	} = {},
 ): Promise<SqliteDatabase> {
+	const {
+		busyTimeoutMs = 5000,
+		lockWaitMs = DEFAULT_NODE_SQLITE_LOCK_WAIT_MS,
+		readOnly = false,
+		groupCommitHoldMs,
+		openLockHeld,
+		expectedFile,
+	} = options;
 	const holdMs = groupCommitHold(groupCommitHoldMs);
 	const descriptor = { adapter: "node-sqlite", location: path };
 	// Load node:sqlite on first open: importing it prints Node's experimental warning, which every importer of the

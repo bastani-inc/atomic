@@ -882,7 +882,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	}
 }
 
-/** Only unmodified concrete discovery can be recreated without losing caller policy. */
+/** @internal Only unmodified concrete discovery can be recreated without losing caller policy. */
 export function canCloneDefaultResourceDiscovery(loader: ResourceLoader | undefined): loader is DefaultResourceLoader {
 	return (
 		loader instanceof DefaultResourceLoader &&

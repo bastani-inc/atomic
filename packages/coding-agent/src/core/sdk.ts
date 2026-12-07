@@ -85,8 +85,12 @@ import { providerAdmissionTimeout } from "./provider-request-admission.js";
 import { notifySessionProviderRequestDispatched } from "./provider-request-dispatch.ts";
 import { rememberRequestSecrets, requestSecrets } from "./request-secret-redaction.ts";
 import { currentResourceAdmission } from "./resource-admission-scope.ts";
-import { canCloneDefaultResourceDiscovery, DefaultResourceLoader } from "./resource-loader.ts";
-import { adoptDedicatedSessionLoader, defaultLoaderCoversBuiltins } from "./resource-loader-core.ts";
+import { DefaultResourceLoader } from "./resource-loader.ts";
+import {
+	adoptDedicatedSessionLoader,
+	canCloneDefaultResourceDiscovery,
+	defaultLoaderCoversBuiltins,
+} from "./resource-loader-core.ts";
 import { restoredCacheCheckpoint, restoredThinkingBudgets, withCacheCheckpoint } from "./resume-cache-checkpoint.ts";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult, ResourceAdmission } from "./sdk-types.ts";
 import { sessionAccountCheckpoint } from "./session-account-model.ts";

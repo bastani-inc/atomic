@@ -1,6 +1,6 @@
 export type { ResourceCollision, ResourceDiagnostic } from "./diagnostics.ts";
 export { loadProjectContextFiles } from "./resource-loader-context-files.ts";
-export { canCloneDefaultResourceDiscovery, DefaultResourceLoader } from "./resource-loader-core.ts";
+export { DefaultResourceLoader } from "./resource-loader-core.ts";
 export type {
 	DefaultResourceLoaderInheritanceSnapshot,
 	DefaultResourceLoaderOptions,
