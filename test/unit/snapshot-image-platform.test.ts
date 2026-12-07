@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { pbkdf2 } from "node:crypto";
 import {
 	chmodSync,
@@ -28,6 +28,7 @@ import {
 	ancestorProcessIds,
 	heldOnlyBy,
 	holdersOutside,
+	imageMayBeAttached,
 	noQuickCopyError,
 	noQuickCopyStatusNote,
 	quoteShellWord,
@@ -196,6 +197,51 @@ describe("platform image formats", () => {
 			assert.equal(existsSync(join(dir, os)), false);
 		}
 	});
+});
+
+/** Runs `args` as root: directly when this process is root, else through `sudo -n`; `undefined` when neither can. */
+function asRoot(args: readonly string[]): ReturnType<typeof spawnSync> | undefined {
+	if (typeof process.getuid === "function" && process.getuid() === 0) {
+		return spawnSync(args[0]!, args.slice(1), { encoding: "utf8" });
+	}
+	if (spawnSync("sudo", ["-n", "true"], { stdio: "ignore" }).status !== 0) return undefined;
+	return spawnSync("sudo", ["-n", ...args], { encoding: "utf8" });
+}
+
+describe("whether an image file may be attached", () => {
+	test.skipIf(process.platform !== "linux")(
+		"a loop device backed by the image counts, by its path and through another path to the same file",
+		async (context) => {
+			const root = makeTempDir();
+			const folder = join(root, "images");
+			const alias = join(root, "alias");
+			mkdirSync(folder);
+			mkdirSync(alias);
+			const image = join(folder, "generation.img");
+			writeFileSync(image, Buffer.alloc(1024 * 1024));
+			if (asRoot(["true"]) === undefined) return context.skip();
+			const bound = asRoot(["mount", "--bind", folder, alias])!;
+			assert.equal(bound.status, 0, String(bound.stderr));
+			const loop = asRoot(["losetup", "-f", "--show", image])!;
+			try {
+				assert.equal(loop.status, 0, String(loop.stderr));
+				assert.equal(await imageMayBeAttached(image), true, "by its path");
+				// The loop device names the image by the path it was set up with; through the bind mount the same file has
+				// another path, and only its device and inode say it is that file.
+				assert.notEqual(realpathSync(join(alias, "generation.img")), image);
+				assert.equal(await imageMayBeAttached(join(alias, "generation.img")), true, "through another path");
+			} finally {
+				if (loop.status === 0) asRoot(["losetup", "-d", String(loop.stdout).trim()]);
+				asRoot(["umount", alias]);
+			}
+			assert.equal(await imageMayBeAttached(image), false, "detached");
+			assert.equal(
+				await imageMayBeAttached(join(alias, "generation.img")),
+				false,
+				"detached, through the other path",
+			);
+		},
+	);
 });
 
 describe("byte formatting", () => {

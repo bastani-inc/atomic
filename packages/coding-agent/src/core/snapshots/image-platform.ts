@@ -4235,7 +4235,8 @@ export async function macImageAttached(
 
 /**
  * Whether the image file at `imagePath` may be attached, whatever a folder shows: an attach that failed part way can
- * leave it attached with nothing mounted where it was to show. Linux: a loop device is backed by it. macOS: `hdiutil
+ * leave it attached with nothing mounted where it was to show. Linux: a loop device is backed by it, by its path or by
+ * the device and inode of the file its backing path names. macOS: `hdiutil
  * info` lists it (`macImageAttached`). Windows: `Get-DiskImage` doesn't say plainly that it is detached. `true` when
  * that can't be read.
  */
@@ -4253,6 +4254,7 @@ export async function imageMayBeAttached(imagePath: string): Promise<boolean> {
 		return state?.exitCode !== 0 || state.stdout.trim().split(/\r?\n/u).at(-1) !== "DETACHED";
 	}
 	const real = await realpath(imagePath).catch(() => imagePath);
+	const image = await stat(imagePath, { bigint: true }).catch(() => undefined);
 	const devices = await readdir("/sys/block").catch(() => undefined);
 	if (devices === undefined) return true;
 	for (const device of devices) {
@@ -4263,7 +4265,15 @@ export async function imageMayBeAttached(imagePath: string): Promise<boolean> {
 		);
 		if (backing === undefined) return true;
 		const file = backing.trim();
+		if (file === "") continue;
 		if (file === real || file === `${real} (deleted)` || file === imagePath) return true;
+		// The same file can have another path (a bind mount of its folder): its device and inode say so.
+		const backed = file.endsWith(" (deleted)")
+			? undefined
+			: await stat(file, { bigint: true }).catch(() => undefined);
+		if (image !== undefined && backed !== undefined && backed.dev === image.dev && backed.ino === image.ino) {
+			return true;
+		}
 	}
 	return false;
 }
