@@ -325,6 +325,11 @@ function takenReceipt(session: AgentSession, occurrence: QueuedOccurrence): Queu
 	};
 }
 
+/** The most cards one turn takes from a backlog of them; see `installQueuedMessageTaking`. */
+const QUEUED_CARDS_PER_TURN = 25;
+/** Turns that steering starts while a follow-up waits before the follow-up goes first; see `installQueuedMessageTaking`. */
+const FOLLOW_UP_AFTER_STEERED_TURNS = 3;
+
 /**
  * Tell the session when a run takes queued messages: from then on they are under way, shown as being delivered and
  * never given back to the editor, since the run delivers them whatever is cleared meanwhile. What the user queued is
@@ -334,6 +339,12 @@ export function installQueuedMessageTaking(session: AgentSession): void {
 	session.agent.prioritizeQueuedMessage = (message) => message.role === "user";
 	// The hidden turns of cards queued back to back are taken together: one model request for them all (#7111).
 	session.agent.queuedMessageBatch = protectedReconciliationBatch;
+	// Each card a turn takes is saved before its request goes, which a busy store makes slow: a turn takes at most this
+	// many, so a backlog of cards costs several turns, and input queued meanwhile waits for one of them, not all.
+	session.agent.queuedBatchLimit = QUEUED_CARDS_PER_TURN;
+	// A follow-up that is not the user's goes after this many turns that steering started while it waited, not only once
+	// the run would stop: steady cards keep a run going for as long as they come.
+	session.agent.followUpAfterSteeredTurns = FOLLOW_UP_AFTER_STEERED_TURNS;
 	session.agent.onQueuedMessagesTaken = (messages) => {
 		const taken: QueuedOccurrence[] = [];
 		for (const message of messages) {
