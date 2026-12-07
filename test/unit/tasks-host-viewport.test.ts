@@ -329,9 +329,13 @@ describe("/tasks list a host scrolls", () => {
 				await sleep(30);
 			}
 			assert.equal(tasks.inputs(), 0, "every Down was the host's");
-			// Racing past the window's edge, faster than the engine moves it, still lands on the next row.
+			// Racing past the window's edge, faster than the engine moves it, still lands on the next row. The Downs come in
+			// one turn, as keys that arrive together do: one turn per Down would let the engine's paced paint (16 ms) move
+			// the window between them whenever the machine is slow, and no Down would reach the edge.
 			const before = tasks.commands.length;
-			for (let press = 0; press < 60; press++) await tasks.key(DOWN);
+			const list = tasks.mounts.at(-1)!.component;
+			const presses = Array.from({ length: 60 }, () => list.handleInput(DOWN));
+			await Promise.all(presses);
 			assert.ok(tasks.inputs() >= 1, "a Down past the window's edge went to the engine");
 			assert.ok(tasks.commands.length > before);
 		} finally {
