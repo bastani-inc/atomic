@@ -152,18 +152,32 @@ async function objectServer(
 
 const fastRetries = { maxRetries: 0, retryBaseDelayMs: 5, retryMaxDelayMs: 10, requestTimeoutMs: 20_000 };
 
+/**
+ * A store asks for the size of an object larger than 1 KiB with a HEAD first, to read it in ranges, when `ranged`
+ * (`partBytes` sets the range's size where the store allows one that small); otherwise it reads it with one GET.
+ */
+function tuningFor(ranged: boolean, partBytes?: number) {
+	return ranged
+		? {
+				...fastRetries,
+				multipartThresholdBytes: 1024,
+				...(partBytes !== undefined ? { multipartPartBytes: partBytes } : {}),
+			}
+		: { ...fastRetries, multipartThresholdBytes: 64 * 1024 * 1024 };
+}
+
 const services: readonly {
 	readonly name: string;
 	readonly open: (endpoint: string, ranged: boolean) => Promise<SnapshotObjectStore>;
 }[] = [
 	{
 		name: "S3",
-		open: (endpoint) =>
+		open: (endpoint, ranged) =>
 			openSnapshotObjectStore({
 				url: "s3://limit-bucket/prefix",
 				s3: { endpoint, region: "us-east-1", forcePathStyle: true },
 				env: { AWS_ACCESS_KEY_ID: "testkey", AWS_SECRET_ACCESS_KEY: "testsecret", AWS_REGION: "us-east-1" },
-				tuning: { ...fastRetries, multipartThresholdBytes: 64 * 1024 * 1024 },
+				tuning: tuningFor(ranged),
 			}),
 	},
 	{
@@ -177,19 +191,17 @@ const services: readonly {
 					sas: "sv=2025-01-05&se=2099-01-01T00%3A00%3A00Z&sp=rcw&sig=OK",
 					expiresAt: "2099-01-01T00:00:00Z",
 				},
-				tuning: ranged
-					? { ...fastRetries, multipartThresholdBytes: 1024, multipartPartBytes: 1024 }
-					: { ...fastRetries, multipartThresholdBytes: 64 * 1024 * 1024 },
+				tuning: tuningFor(ranged, 1024),
 			}),
 	},
 	{
 		name: "Google Cloud Storage",
-		open: (endpoint) =>
+		open: (endpoint, ranged) =>
 			openSnapshotObjectStore({
 				url: "gs://limit-bucket/prefix",
 				gcs: { endpoint },
 				credential: { type: "gcs-token", accessToken: "token", expiresAt: "2099-01-01T00:00:00Z" },
-				tuning: { ...fastRetries, multipartThresholdBytes: 64 * 1024 * 1024 },
+				tuning: tuningFor(ranged),
 			}),
 	},
 ];
@@ -217,7 +229,14 @@ describe("a read that names the object's size", () => {
 			const dest = join(dir, "object");
 			const read = () => store.getToFile(key, dest, { expectedSha256: sha, sizeBytes: body.length });
 
-			await assert.rejects(read(), isSizeRefusal(key, body.length), "a larger HEAD");
+			// A HEAD comes first only for an object read in ranges.
+			const inRanges = await service.open(server.url, true);
+			closers.push(() => inRanges.close());
+			await assert.rejects(
+				inRanges.getToFile(key, dest, { expectedSha256: sha, sizeBytes: body.length }),
+				isSizeRefusal(key, body.length),
+				"a larger HEAD",
+			);
 			assert.equal(server.gets(), 0, "nothing is downloaded once the HEAD gives another size");
 
 			for (const lie of ["content-length", "endless"] as const) {
@@ -230,6 +249,11 @@ describe("a read that names the object's size", () => {
 					`${lie}: a whole-object get`,
 				);
 			}
+
+			// A small object is read with one GET, which checks the size itself: the HEAD isn't asked.
+			server.setLie("head");
+			assert.equal(await read(), true);
+			assert.deepEqual(await readFile(dest), body);
 
 			server.setLie("none");
 			assert.equal(await read(), true);
