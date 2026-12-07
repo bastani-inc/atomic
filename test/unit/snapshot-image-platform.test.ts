@@ -301,9 +301,13 @@ describe("whether an image file may be attached", () => {
 		try {
 			assert.equal(loop.status, 0, String(loop.stderr));
 			const check = (masks: string) =>
+				// Its mounts stay slaves of these: a private copy would hold every worktree mounted now, and a release save
+				// of one would refuse.
 				asRoot([
 					"unshare",
 					"-m",
+					"--propagation",
+					"slave",
 					"sh",
 					"-c",
 					`${masks} && cd "$2" && exec "$3" "$4" "$5"`,

@@ -2776,19 +2776,32 @@ async function linuxWorktreeMountedForDetach(mountPoint: string): Promise<boolea
 	return mountInfo.split("\n").some((line) => mountInfoPath(line.split(" ")[4] ?? "") === target);
 }
 
+/** The worktree file system a release flushed: its device and the image file that device was backed by. */
+interface FlushedLinuxWorktree {
+	readonly device: bigint;
+	readonly image: { readonly dev: bigint; readonly ino: bigint };
+}
+
 /**
  * Writes every change of the mounted worktree's file system to its image before a detach: a sync of it, then a freeze
  * and thaw (the freeze writes everything first, and fails when it can't), through the system's own programs. The thaw
- * always runs, and no stop skips it. Any failure refuses the save, which hasn't changed anything yet.
+ * always runs, and no stop skips it. Any failure refuses the save, which hasn't changed anything yet; so does another
+ * mount namespace that holds the file system (see `linuxNamespacesHoldingDevice`), naming its programs.
  */
 async function flushLinuxWorktreeBeforeDetach(
 	controller: SnapshotMountController,
 	context: SnapshotCheckpointContext,
-): Promise<void> {
+): Promise<FlushedLinuxWorktree> {
 	// Only the worktree's own image: through its root, opened and verified here, never another file system that is (or
 	// becomes) mounted at the folder, as a trim does.
 	const root = await openWorktreeImageRoot(context.mountPoint, context.imagePath).catch(() => undefined);
-	if (root === undefined) {
+	const identity =
+		root &&
+		(await Promise.all([root.stat({ bigint: true }), stat(context.imagePath, { bigint: true })]).catch(
+			() => undefined,
+		));
+	if (root === undefined || identity === undefined) {
+		await root?.close().catch(() => {});
 		throw new SnapshotError({
 			code: "io",
 			message:
@@ -2796,6 +2809,14 @@ async function flushLinuxWorktreeBeforeDetach(
 				"before detaching it. Nothing was saved and nothing was changed. Run the command again.",
 			retryable: true,
 		});
+	}
+	const [shown, image] = identity;
+	const flushed: FlushedLinuxWorktree = { device: shown.dev, image: { dev: image.dev, ino: image.ino } };
+	// Only advice, so a scan that fails finds nothing: the check after the unmount still decides.
+	const holders = await linuxNamespacesHoldingDevice(shown.dev).catch(() => []);
+	if (holders.length > 0) {
+		await root.close().catch(() => {});
+		throw mountedElsewhereError(context.mountPoint, holders, "before");
 	}
 	try {
 		// Through the write-error record, so an error reported only to this sync still stops every later save.
@@ -2826,6 +2847,211 @@ async function flushLinuxWorktreeBeforeDetach(
 	} finally {
 		await root.close().catch(() => {});
 	}
+	return flushed;
+}
+
+/** How long a release save waits, after its unmount, for the worktree's loop device to let go of the image. */
+const LINUX_LOOP_LET_GO_WAIT_MS = 10_000;
+
+/** The pause between two looks at whether the worktree's loop device let go of the image. */
+const LINUX_LOOP_LET_GO_PAUSE_MS = 50;
+
+/**
+ * Whether the loop device `device` let go of the worktree image `image` after the unmount, from the kernel's record in
+ * sysfs. `true` only when the device holds no file any more: it has no `loop` record and no size, or it is gone. Linux
+ * frees it only once nothing has it open, so the file system on it ended, and ending it wrote all of it to the image.
+ * While the device still holds a file it is looked at again, for up to `LINUX_LOOP_LET_GO_WAIT_MS`. Then `false` when
+ * the file it names is the image (same device and inode), and `undefined` when that can't be told: a record that can't
+ * be read, or a device that holds another file now. The name sysfs gives counts only as a sign that the device still
+ * holds the image, never as proof that it let go.
+ */
+async function linuxLoopDeviceLetGo(
+	device: bigint,
+	image: { readonly dev: bigint; readonly ino: bigint },
+): Promise<boolean | undefined> {
+	const { major, minor } = deviceNumbers(device);
+	const record = `/sys/dev/block/${major}:${minor}`;
+	const deadline = performance.now() + LINUX_LOOP_LET_GO_WAIT_MS;
+	const readRecord = (name: string) =>
+		readFile(`${record}/${name}`, "utf8").catch((error: unknown) =>
+			errorCodeOf(error) === "ENOENT" ? null : undefined,
+		);
+	for (;;) {
+		const backing = await readRecord("loop/backing_file");
+		if (backing === undefined) return undefined;
+		if (backing === null) {
+			const size = await readRecord("size");
+			return size === null || size?.trim() === "0" ? true : undefined;
+		}
+		if (performance.now() >= deadline) {
+			const named = await stat(backing.trim(), { bigint: true }).catch(() => undefined);
+			return named !== undefined && named.dev === image.dev && named.ino === image.ino ? false : undefined;
+		}
+		await sleepFor(LINUX_LOOP_LET_GO_PAUSE_MS);
+	}
+}
+
+/** How many processes' mount tables the look for other mount namespaces reads at once. */
+const LINUX_MOUNT_TABLE_READS = 16;
+
+/**
+ * One line of a `/proc/<pid>/mountinfo` table: a mount, the mount it is on, its device, where it is mounted and its
+ * propagation groups.
+ */
+interface TableMount {
+	readonly id: string;
+	readonly parent: string;
+	/** The block device, as `major:minor`. */
+	readonly device: string;
+	/** Where it is mounted, as the table shows it. */
+	readonly mountPoint: string;
+	readonly shared: readonly string[];
+	readonly master: readonly string[];
+}
+
+/** The mounts the mount table `table` lists. */
+function parseMountTable(table: string): TableMount[] {
+	return table.split("\n").flatMap((line) => {
+		const separator = line.indexOf(" - ");
+		if (separator < 0) return [];
+		const fields = line.slice(0, separator).split(" ");
+		const optional = fields.slice(6);
+		const groups = (kind: string) =>
+			optional.filter((field) => field.startsWith(`${kind}:`)).map((field) => field.slice(kind.length + 1));
+		return [
+			{
+				id: fields[0] ?? "",
+				parent: fields[1] ?? "",
+				device: fields[2] ?? "",
+				mountPoint: fields[4] ?? "",
+				shared: groups("shared"),
+				master: groups("master"),
+			},
+		];
+	});
+}
+
+/** The ID of the first mount the mount table of process `pid` lists; `undefined` when it can't be read. */
+async function firstMountIdOf(pid: string): Promise<string | undefined> {
+	const table = await open(`/proc/${pid}/mountinfo`, "r").catch(() => undefined);
+	if (table === undefined) return undefined;
+	try {
+		const start = Buffer.alloc(32);
+		const { bytesRead } = await table.read(start, 0, start.length, null);
+		const id = start.toString("latin1", 0, bytesRead).split(" ")[0];
+		return id === "" ? undefined : id;
+	} catch {
+		return undefined;
+	} finally {
+		await table.close().catch(() => {});
+	}
+}
+
+/**
+ * The programs, as `name (pid N)`, that keep the file system on the block device `device` mounted in another mount
+ * namespace, where unmounting it here doesn't reach. An unmount here also removes a mount of it there only when the
+ * mount it is on receives this namespace's mounts and unmounts (a peer or a slave, however deep, of the mount it is on
+ * here, as the copies systemd's services keep are), and nothing is mounted inside it: one mount that covers it whole
+ * (at its own mount point) Linux moves onto the mount below. Any other mount of it there holds it. One program per namespace, up to `limit`. Only advice: a process whose mount table can't be read, a
+ * namespace no process is in, and one made after the look aren't seen. The check after the unmount
+ * (`linuxLoopDeviceLetGo`) is what proves the file system ended.
+ */
+async function linuxNamespacesHoldingDevice(device: bigint, limit = 6): Promise<string[]> {
+	const { major, minor } = deviceNumbers(device);
+	const number = `${major}:${minor}`;
+	const own = parseMountTable(await readFile("/proc/self/mountinfo", "utf8"));
+	const ownIds = new Set(own.map((mount) => mount.id));
+	// Processes by the first mount their table lists. A mount is in one namespace only, so a process whose first mount
+	// is in this table shares this namespace, and processes with the same first mount share theirs.
+	const byFirstMount = new Map<string, string[]>();
+	const pids = (await readdir("/proc")).filter((name) => /^\d+$/u.test(name) && name !== String(process.pid));
+	let next = 0;
+	await Promise.all(
+		Array.from({ length: LINUX_MOUNT_TABLE_READS }, async () => {
+			while (next < pids.length) {
+				const pid = pids[next++]!;
+				const first = await firstMountIdOf(pid);
+				if (first === undefined || ownIds.has(first)) continue;
+				const sharing = byFirstMount.get(first);
+				if (sharing === undefined) byFirstMount.set(first, [pid]);
+				else sharing.push(pid);
+			}
+		}),
+	);
+	const elsewhere: Array<{ readonly pid: string; readonly mounts: readonly TableMount[] }> = [];
+	for (const sharing of byFirstMount.values()) {
+		for (const pid of sharing) {
+			// One that ended meanwhile, or can't be read: the next process of the same namespace.
+			const table = await readFile(`/proc/${pid}/mountinfo`, "utf8").catch(() => undefined);
+			if (table === undefined) continue;
+			const mounts = parseMountTable(table);
+			if (mounts.some((mount) => mount.device === number)) elsewhere.push({ pid, mounts });
+			break;
+		}
+	}
+	// The peer groups an unmount here reaches: those of the mounts the device is mounted on here, then every group of a
+	// mount that is a slave of one.
+	const ownById = new Map(own.map((mount) => [mount.id, mount]));
+	const reached = new Set(
+		own.filter((mount) => mount.device === number).flatMap((mount) => ownById.get(mount.parent)?.shared ?? []),
+	);
+	for (let grew = true; grew; ) {
+		grew = false;
+		for (const mounts of [own, ...elsewhere.map((table) => table.mounts)]) {
+			for (const mount of mounts) {
+				if (!mount.master.some((group) => reached.has(group))) continue;
+				for (const group of mount.shared) {
+					if (!reached.has(group)) {
+						reached.add(group);
+						grew = true;
+					}
+				}
+			}
+		}
+	}
+	const found: string[] = [];
+	for (const { pid, mounts } of elsewhere) {
+		const byId = new Map(mounts.map((mount) => [mount.id, mount]));
+		const holds = mounts.some((mount) => {
+			if (mount.device !== number) return false;
+			const inside = mounts.filter((child) => child.parent === mount.id);
+			if (inside.length > 1 || (inside.length === 1 && inside[0]!.mountPoint !== mount.mountPoint)) return true;
+			// A mount on one this table doesn't list (outside the process's root) can't be told: the check after decides.
+			const on = byId.get(mount.parent);
+			return on !== undefined && ![...on.shared, ...on.master].some((group) => reached.has(group));
+		});
+		if (!holds) continue;
+		const name = await readFile(`/proc/${pid}/comm`, "utf8").catch(() => "unknown");
+		found.push(`${holderName(name)} (pid ${pid})`);
+		if (found.length >= limit) break;
+	}
+	return found;
+}
+
+/**
+ * The refusal of a release save whose worktree's file system lives on in another mount namespace, found before the
+ * save changed anything (`before`: the worktree is still mounted), or after its unmount here: still held there
+ * (`held`), or not shown to have ended (`unconfirmed`). After the unmount, the caller mounts the worktree again.
+ */
+function mountedElsewhereError(
+	mountPoint: string,
+	holders: readonly string[],
+	when: "before" | "held" | "unconfirmed",
+): SnapshotError {
+	const heldBy = holders.length > 0 ? `, held by ${holders.join(", ")}` : "";
+	const message =
+		when === "before"
+			? `The worktree at "${mountPoint}" is also mounted in another mount namespace${heldBy}, so detaching it here ` +
+				"wouldn't end its file system and the save could miss what is written there. Nothing was saved and the " +
+				"worktree is still mounted. Stop those programs, then run the command again."
+			: when === "held"
+				? `Detaching the worktree at "${mountPoint}" didn't end its file system: it is still mounted in another ` +
+					`mount namespace or folder${heldBy}, so its image can still change. Nothing was saved. Stop the programs ` +
+					"that hold it (such as a container or sandbox started while the worktree was mounted), then run the " +
+					"command again."
+				: `Atomic couldn't confirm that detaching the worktree at "${mountPoint}" ended its file system, so its ` +
+					"image could still change. Nothing was saved. Run the command again.";
+	return new SnapshotError({ code: "busy", message, retryable: true });
 }
 
 /** A write error the worktree's file system reported, recorded so later saves of the same mount see it too. */
@@ -8966,9 +9192,11 @@ async function detachForDiff(
 	// one too: the file system would stay alive with its latest writes in memory, and the save would read an image
 	// without them. So the worktree's file system (one, whatever namespaces hold it) is flushed and frozen first, which
 	// puts every write made before the save in the image. Any failure refuses the save with the worktree still mounted.
+	let flushed: FlushedLinuxWorktree | undefined;
 	if (process.platform === "linux" && builtInLinuxControllers.has(controller)) {
-		if (await linuxWorktreeMountedForDetach(context.mountPoint))
-			await flushLinuxWorktreeBeforeDetach(controller, context);
+		if (await linuxWorktreeMountedForDetach(context.mountPoint)) {
+			flushed = await flushLinuxWorktreeBeforeDetach(controller, context);
+		}
 	}
 	let detached: Awaited<ReturnType<SnapshotMountController["unmount"]>>;
 	try {
@@ -8996,6 +9224,20 @@ async function detachForDiff(
 			(shown.dev !== mountedFolder.dev || shown.ino !== mountedFolder.ino);
 		// The folder under the mount shows now: from here on it refuses new files, so nothing lands under the mount.
 		if (bareFolder) await keepBareFolderUnwritable(controller, context.mountPoint);
+	}
+	// Only proof that the file system ended lets the save read the image: one that another mount namespace still holds
+	// can still change it. Mounting the worktree again then takes the loop device that still holds the image (`mount -o
+	// loop` uses it, not a second one), so the file system is never mounted twice.
+	if (flushed !== undefined) {
+		const letGo = await linuxLoopDeviceLetGo(flushed.device, flushed.image);
+		if (letGo !== true) {
+			const holders = letGo === false ? await linuxNamespacesHoldingDevice(flushed.device).catch(() => []) : [];
+			const refusal = mountedElsewhereError(context.mountPoint, holders, letGo === false ? "held" : "unconfirmed");
+			throw await remountAfterFailedRelease(controller, context, refusal, {
+				bareFolder,
+				...(afterMount ? { afterMount } : {}),
+			});
+		}
 	}
 	// From here on the worktree is detached: a failure mounts it again, or says that it couldn't.
 	let cleanImageStamp: BackingFileStatStamp;

@@ -368,15 +368,17 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		assert.ok(readFileSync(join(woken, "late.bin")).equals(data), "the write made just before the release is saved");
 	}, 180_000);
 
-	test("a release save keeps the writes made just before it while another mount namespace holds the worktree too", async () => {
+	test("a release refuses, changing nothing, while another mount namespace holds the worktree, and saves once it lets go", async () => {
 		const t = await setUp("atomic-stack-release-ns-xfs-");
 		const wt = t.mount("wt");
 		await t.init(wt, "release-ns");
 		writeFileSync(join(wt, "a.txt"), "a\n");
-		await t.a.save(wt, "release-ns");
-		// A process in a mount namespace of its own keeps a private copy of the worktree's mount: the unmount here no
-		// longer ends its file system, so only a flush before it puts the latest writes in the image.
-		// It runs until the test closes the pipe it reads from: nothing is ever stopped by a remembered pid.
+		const first = await t.a.save(wt, "release-ns");
+		// A process in a mount namespace of its own mounts the worktree's file system again, on a private folder, where
+		// the unmount here doesn't reach. Its other mounts stay slaves of these, so it holds no other test's worktree. It
+		// runs until the test closes the pipe it reads from: nothing is stopped by a remembered pid.
+		const hold = join(t.root, "hold");
+		mkdirSync(hold);
 		const holder = spawn(
 			systemProgram("sudo"),
 			[
@@ -384,33 +386,153 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 				systemProgram("unshare"),
 				"--mount",
 				"--propagation",
-				"private",
+				"slave",
 				systemProgram("sh"),
 				"-c",
-				"echo ready; read line",
+				'"$0" --bind "$1" "$1" && "$0" --make-private "$1" && "$0" --bind "$2" "$1" && echo ready && read line',
+				systemProgram("mount"),
+				hold,
+				wt,
 			],
 			{ stdio: ["pipe", "pipe", "ignore"] },
 		);
 		const ended = new Promise<void>((done) => holder.once("exit", () => done()));
+		const data = randomBytes(256 * 1024);
 		try {
 			await new Promise<void>((ready, reject) => {
 				holder.stdout!.once("data", () => ready());
 				holder.once("exit", () => reject(new Error("the namespace holder ended early")));
 			});
-			const data = randomBytes(256 * 1024);
 			writeFileSync(join(wt, "late.bin"), data);
-			await t.a.save(wt, "release-ns", "release");
-			const woken = t.mount("wt-woken");
-			const woke = await restoreSnapshot({ cwd: woken, chain: "release-ns", ...t.a.common });
-			assert.equal(woke.status, "restored", JSON.stringify(woke));
-			assert.ok(
-				readFileSync(join(woken, "late.bin")).equals(data),
-				"the write made just before the release is saved",
+			const refused = await saveSnapshot({ cwd: wt, chain: "release-ns", reason: "release", ...t.a.common });
+			assert.equal(refused.saved, false, "a detach here wouldn't end the file system");
+			if (refused.saved) throw new Error("unreachable");
+			assert.equal(refused.error.code, "busy");
+			assert.equal(
+				refused.error.message.replace(/\(pid \d+\)/u, "(pid N)"),
+				`The worktree at "${wt}" is also mounted in another mount namespace, held by sh (pid N), so detaching it ` +
+					"here wouldn't end its file system and the save could miss what is written there. Nothing was saved and " +
+					"the worktree is still mounted. Stop those programs, then run the command again.",
 			);
+			assert.ok(readFileSync(join(wt, "late.bin")).equals(data), "the worktree is still mounted, its data intact");
+			assert.equal((await t.store.getHead("release-ns"))?.head.snapshotId, first.snapshotId, "the head didn't move");
 		} finally {
 			holder.stdin!.end();
 			await ended;
 		}
+		// Once the namespace lets go, the release saves the write.
+		await t.a.save(wt, "release-ns", "release");
+		const woken = t.mount("wt-woken");
+		const woke = await restoreSnapshot({ cwd: woken, chain: "release-ns", ...t.a.common });
+		assert.equal(woke.status, "restored", JSON.stringify(woke));
+		assert.ok(readFileSync(join(woken, "late.bin")).equals(data), "the write made just before the release is saved");
+	}, 180_000);
+
+	test("a release whose unmount leaves the file system alive in a namespace no program is in refuses and mounts the worktree again", async () => {
+		const t = await setUp("atomic-stack-release-hidden-ns-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "release-hidden");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		const first = await t.a.save(wt, "release-hidden");
+		// A mount namespace kept by a file, with no process in it, where the worktree's file system is mounted again on a
+		// private folder: no look at the processes finds it. The file must be in a private mount.
+		const nsDir = join(t.root, "ns");
+		const hold = join(t.root, "hold");
+		mkdirSync(nsDir);
+		mkdirSync(hold);
+		const sudo = (...args: string[]) => {
+			const ran = spawnSync(systemProgram("sudo"), ["-n", ...args], { stdio: ["ignore", "ignore", "pipe"] });
+			assert.equal(ran.status, 0, `${args.join(" ")}: ${ran.stderr?.toString()}`);
+		};
+		sudo(systemProgram("mount"), "--bind", nsDir, nsDir);
+		const namespaceFile = join(nsDir, "mnt");
+		let kept = false;
+		try {
+			sudo(systemProgram("mount"), "--make-private", nsDir);
+			writeFileSync(namespaceFile, "");
+			sudo(
+				systemProgram("unshare"),
+				`--mount=${namespaceFile}`,
+				"--propagation",
+				"slave",
+				systemProgram("sh"),
+				"-c",
+				'"$0" --bind "$1" "$1" && "$0" --make-private "$1" && "$0" --bind "$2" "$1"',
+				systemProgram("mount"),
+				hold,
+				wt,
+			);
+			kept = true;
+			const device = statSync(wt).dev;
+			const data = randomBytes(256 * 1024);
+			writeFileSync(join(wt, "late.bin"), data);
+			const refused = await saveSnapshot({ cwd: wt, chain: "release-hidden", reason: "release", ...t.a.common });
+			assert.equal(refused.saved, false, "the image could still change");
+			if (refused.saved) throw new Error("unreachable");
+			assert.equal(refused.error.code, "busy");
+			assert.equal(
+				refused.error.message,
+				`Detaching the worktree at "${wt}" didn't end its file system: it is still mounted in another mount ` +
+					"namespace or folder, so its image can still change. Nothing was saved. Stop the programs that hold it (such as a " +
+					"container or sandbox started while the worktree was mounted), then run the command again.",
+			);
+			assert.equal(statSync(wt).dev, device, "mounted again on the loop device that still held the image");
+			assert.ok(readFileSync(join(wt, "late.bin")).equals(data), "the worktree is mounted again, its data intact");
+			assert.equal(
+				(await t.store.getHead("release-hidden"))?.head.snapshotId,
+				first.snapshotId,
+				"the head didn't move",
+			);
+		} finally {
+			if (kept) sudo(systemProgram("umount"), namespaceFile);
+			sudo(systemProgram("umount"), nsDir);
+		}
+		// Once that namespace is gone, the release saves.
+		await t.a.save(wt, "release-hidden", "release");
+		const woken = t.mount("wt-woken");
+		const woke = await restoreSnapshot({ cwd: woken, chain: "release-hidden", ...t.a.common });
+		assert.equal(woke.status, "restored", JSON.stringify(woke));
+		assert.equal(
+			readFileSync(join(woken, "late.bin")).length,
+			256 * 1024,
+			"the write made before the release is saved",
+		);
+	}, 180_000);
+
+	test("a release whose flush fails refuses, changing nothing", async () => {
+		const t = await setUp("atomic-stack-release-flush-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "release-flush");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		const first = await t.a.save(wt, "release-flush");
+		writeFileSync(join(wt, "late.txt"), "late\n");
+		// A file system that is already frozen can't be frozen again: the flush's freeze fails.
+		const frozen = spawnSync(systemProgram("sudo"), ["-n", systemProgram("fsfreeze"), "-f", wt]);
+		assert.equal(frozen.status, 0, frozen.stderr?.toString());
+		let refused: Awaited<ReturnType<typeof saveSnapshot>>;
+		try {
+			refused = await saveSnapshot({ cwd: wt, chain: "release-flush", reason: "release", ...t.a.common });
+		} finally {
+			spawnSync(systemProgram("sudo"), ["-n", systemProgram("fsfreeze"), "-u", wt], { stdio: "ignore" });
+		}
+		assert.equal(refused.saved, false);
+		if (refused.saved) throw new Error("unreachable");
+		assert.equal(refused.error.code, "io");
+		const message = refused.error.message;
+		assert.ok(
+			message.startsWith(
+				`Atomic couldn't write the worktree's latest changes at "${wt}" to its image before detaching it (`,
+			),
+			message,
+		);
+		assert.ok(
+			message.endsWith(". Nothing was saved and the worktree is still mounted. Run the command again."),
+			message,
+		);
+		assert.equal(readFileSync(join(wt, "late.txt"), "utf8"), "late\n", "the worktree is still mounted");
+		assert.equal((await t.store.getHead("release-flush"))?.head.snapshotId, first.snapshotId, "the head didn't move");
+		// Nothing was left frozen or detached: the next release saves.
+		await t.a.save(wt, "release-flush", "release");
 	}, 180_000);
 
 	test("a process that only saves ends once its saves are stored, a turn-end save and then a release", async () => {
