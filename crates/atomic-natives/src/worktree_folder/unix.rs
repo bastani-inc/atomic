@@ -220,17 +220,19 @@ impl Folder {
 
 	pub fn move_into(&self, name: &str, to: &Folder, to_name: &str) -> FolderResult<()> {
 		let (name, to_name) = (c_name(name)?, c_name(to_name)?);
-		// SAFETY: both names are valid C strings and both descriptors open folders.
+		// SAFETY: both names are valid C strings and both descriptors open folders. `renameat2` is called through
+		// `syscall`, as in `advisory_lock.rs`, because musl libc has no `renameat2` function to link against.
 		#[cfg(target_os = "linux")]
 		let result = unsafe {
-			libc::renameat2(
+			libc::syscall(
+				libc::SYS_renameat2,
 				self.raw(),
 				name.as_ptr(),
 				to.raw(),
 				to_name.as_ptr(),
 				libc::RENAME_NOREPLACE,
 			)
-		};
+		} as libc::c_int;
 		// SAFETY: as above.
 		#[cfg(target_os = "macos")]
 		let result = unsafe {
