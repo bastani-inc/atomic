@@ -57,7 +57,7 @@ test.runIf(process.platform !== "win32")(
 			const { supervisor, owner } = host.ownerBinding;
 			const started = await supervisor.startCommandTask(
 				owner,
-				{ kind: "command", command: "read value", description: "Paused shell", terminal: { kind: "pipe" } },
+				{ kind: "command", command: "sleep 600", description: "Paused shell", terminal: { kind: "pipe" } },
 				randomUUID() as OperationId,
 			);
 			assert.ok(started.ok);

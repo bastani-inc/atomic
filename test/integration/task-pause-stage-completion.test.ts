@@ -8,6 +8,7 @@ import type { AgentSession } from "../../packages/coding-agent/src/core/agent-se
 import type { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
 import type { OperationId, TaskResult } from "../../packages/coding-agent/src/core/tasks/contracts.js";
 import type { TaskLease, TaskSupervisor } from "../../packages/coding-agent/src/core/tasks/supervisor.js";
+import { type ShellGate, shellGate } from "../../packages/coding-agent/test/helpers/shell-gate.js";
 import { createHarness } from "../../packages/coding-agent/test/suite/harness.js";
 
 /** Only a stranded notice reaches this bound; a queued notice starts its turn immediately. */
@@ -65,17 +66,8 @@ async function startBackgroundShell(session: AgentSession, command: string, desc
 	return { host, supervisor, lease: started.value, taskId: observation.value.taskId };
 }
 
-async function completeShell(supervisor: TaskSupervisor, lease: TaskLease): Promise<TaskResult> {
-	const stdin = supervisor.taskStdin(lease);
-	assert.ok(stdin.ok);
-	assert.ok(
-		(
-			await supervisor.writeTaskInput(stdin.value, randomUUID() as OperationId, {
-				kind: "bytes",
-				bytes: Buffer.from("go\n"),
-			})
-		).ok,
-	);
+async function completeShell(supervisor: TaskSupervisor, lease: TaskLease, gate: ShellGate): Promise<TaskResult> {
+	gate.open();
 	const settled = await supervisor.waitForTask(lease);
 	assert.ok(settled.ok && settled.value.kind === "settled", JSON.stringify(settled));
 	return settled.value.result;
@@ -99,9 +91,10 @@ test.runIf(process.platform !== "win32")(
 		const agentResult = Promise.withResolvers<TaskResult>();
 		const host = harness.session.getAgentTaskHost();
 		try {
+			const gate = shellGate("bash", "printf 'MAIN PAUSE SURVIVED\\n'");
 			const shell = await startBackgroundShell(
 				harness.session,
-				`printf $$ > ${quote(pidFile)}; read value; printf 'MAIN PAUSE SURVIVED\\n'`,
+				`printf $$ > ${quote(pidFile)}; ${gate.command}`,
 				"Main pause shell",
 			);
 			const pid = await waitPid(pidFile);
@@ -121,7 +114,7 @@ test.runIf(process.platform !== "win32")(
 			assert.equal(alive(pid), true, "paused main chat must not kill the background shell");
 			assert.equal(executionKind(host, shell.taskId), "running");
 			assert.equal(executionKind(host, agent.value.taskId), "running");
-			const result = await completeShell(shell.supervisor, shell.lease);
+			const result = await completeShell(shell.supervisor, shell.lease, gate);
 			assert.equal(result.kind, "completed");
 			assert.equal(alive(pid), false);
 			const output = host.ownerBinding.supervisor.taskReference(shell.lease);
@@ -162,15 +155,16 @@ test.runIf(process.platform !== "win32")(
 		const pidFile = join(harness.tempDir, "paused-dispose.pid");
 		const host = harness.session.getAgentTaskHost();
 		try {
+			const gate = shellGate("bash", "printf 'PAUSED COMPLETE\\n'");
 			const shell = await startBackgroundShell(
 				harness.session,
-				`printf $$ > ${quote(pidFile)}; read value; printf 'PAUSED COMPLETE\\n'`,
+				`printf $$ > ${quote(pidFile)}; ${gate.command}`,
 				"Paused main completion",
 			);
 			await waitPid(pidFile);
 			harness.session.pauseQueuedMessages();
 			await harness.session.abort();
-			const result = await completeShell(shell.supervisor, shell.lease);
+			const result = await completeShell(shell.supervisor, shell.lease, gate);
 			assert.equal(result.kind, "completed");
 			assert.equal(harness.session.queuedMessagesPaused, true);
 			await host.close("session-close");

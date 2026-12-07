@@ -8,6 +8,7 @@ import {
 	TaskSupervisor,
 	type WaitLease,
 } from "../../packages/coding-agent/src/core/tasks/supervisor.js";
+import { shellGate } from "../../packages/coding-agent/test/helpers/shell-gate.js";
 import { sleep } from "../helpers/runtime.js";
 
 function value<T, E>(result: C.Result<T, E>): T {
@@ -45,16 +46,16 @@ test.runIf(process.platform !== "win32")(
 	"background command notifies its trusted host once with the native terminal receipt without another observation or execution",
 	async () => {
 		const h = harness();
+		const gate = shellGate("bash", "printf done");
 		const intent: C.CommandIntent = {
 			kind: "command",
-			command: "read line; printf '%s' \"$line\"",
+			command: gate.command,
 			terminal: { kind: "pipe" },
 		};
 		const op = operation();
 		try {
 			const task = value(await h.supervisor.startCommandTask(h.owner, intent, op));
 			const ref = h.supervisor.taskReference(task);
-			const input = value(h.supervisor.taskStdin(task));
 			const watch = value(h.supervisor.watchOwnerTasks(h.owner));
 			assert.deepEqual(watch.snapshot.tasks[0].observation, { kind: "background", reason: "not-observed" });
 			assert.equal(value(await h.supervisor.initialObservation(task, { kind: "background" })).kind, "yielded");
@@ -62,12 +63,7 @@ test.runIf(process.platform !== "win32")(
 			assert.deepEqual(watch.snapshot.tasks[0].observation, { kind: "background", reason: "explicit" });
 			assert.equal(watch.snapshot.tasks[0].wasBackground, true);
 			assert.equal(h.settlements.length, 0);
-			value(
-				await h.supervisor.writeTaskInput(input, operation(), {
-					kind: "bytes",
-					bytes: new TextEncoder().encode("done\n"),
-				}),
-			);
+			gate.open();
 			await eventually(() => h.settlements.length === 1);
 			watch.drain();
 			assert.equal(
@@ -120,7 +116,7 @@ test.runIf(process.platform !== "win32").each(["user", "owner-close", "execution
 					h.owner,
 					{
 						kind: "command",
-						command: "read line",
+						command: "sleep 600",
 						terminal: { kind: "pipe" },
 						...(cause === "execution-timeout" ? { executionTimeoutMs: 25 } : {}),
 					},
@@ -176,7 +172,7 @@ test.runIf(process.platform !== "win32").each(["session-close", "app-shutdown"] 
 			const task = value(
 				await h.supervisor.startCommandTask(
 					h.owner,
-					{ kind: "command", command: "read line", terminal: { kind: "pipe" } },
+					{ kind: "command", command: "sleep 600", terminal: { kind: "pipe" } },
 					operation(),
 				),
 			);
@@ -212,7 +208,7 @@ test.runIf(process.platform !== "win32")(
 			const task = value(
 				await h.supervisor.startCommandTask(
 					h.owner,
-					{ kind: "command", command: "read line", terminal: { kind: "pipe" }, executionTimeoutMs: 300 },
+					{ kind: "command", command: "sleep 600", terminal: { kind: "pipe" }, executionTimeoutMs: 300 },
 					operation(),
 				),
 			);
@@ -258,7 +254,7 @@ test.runIf(process.platform !== "win32")(
 			const task = value(
 				await h.supervisor.startCommandTask(
 					h.owner,
-					{ kind: "command", command: "read line", terminal: { kind: "pipe" }, executionTimeoutMs: 60_000 },
+					{ kind: "command", command: "sleep 600", terminal: { kind: "pipe" }, executionTimeoutMs: 60_000 },
 					operation(),
 				),
 			);
@@ -371,12 +367,13 @@ test.runIf(process.platform !== "win32").each(["completed", "cancelled"] as cons
 		);
 		const runner = value(h.actor.claimTaskRunner(noise));
 		try {
+			const gate = shellGate("bash", "printf done");
 			const task = value(
 				await h.supervisor.startCommandTask(
 					h.owner,
 					{
 						kind: "command",
-						command: "read line; printf '%s' \"$line\"",
+						command: gate.command,
 						terminal: { kind: "pipe" },
 					},
 					operation(),
@@ -385,13 +382,9 @@ test.runIf(process.platform !== "win32").each(["completed", "cancelled"] as cons
 			const ref = h.supervisor.taskReference(task);
 			const nativeTask = value(h.actor.lookupTask(h.nativeOwner, ref.taskId));
 			value(await h.supervisor.initialObservation(task, { kind: "background" }));
-			const released =
-				resultKind === "cancelled"
-					? h.supervisor.cancelTask(task, "user")
-					: h.supervisor.writeTaskInput(value(h.supervisor.taskStdin(task)), operation(), {
-							kind: "bytes",
-							bytes: new TextEncoder().encode("done\n"),
-						});
+			let released: Promise<{ readonly ok: boolean }> | undefined;
+			if (resultKind === "cancelled") released = h.supervisor.cancelTask(task, "user");
+			else gate.open();
 			const receipt = nativeSettlementWhileJsPaused(h, nativeTask);
 			assert.equal(receipt.result.kind, resultKind);
 			value(
@@ -406,7 +399,7 @@ test.runIf(process.platform !== "win32").each(["completed", "cancelled"] as cons
 			assert.ok(reset.snapshot);
 			assert.ok(BigInt(reset.snapshot.cursor.sequence) > BigInt(receipt.cursor.sequence));
 			assert.equal(h.settlements.length, 0, "no JS callback can run before the journal is evicted");
-			assert.ok((await released).ok);
+			if (released) assert.ok((await released).ok);
 			await eventually(() => h.settlements.length === 1);
 			assert.deepEqual(h.settlements, [{ ref, receipt }]);
 			assert.deepEqual(value(h.actor.taskSettlement(nativeTask)), receipt);

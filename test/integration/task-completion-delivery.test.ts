@@ -16,6 +16,7 @@ import {
 } from "../../packages/coding-agent/src/modes/interactive/components/task-completion-message.js";
 import { TaskInspector } from "../../packages/coding-agent/src/modes/interactive/components/task-inspector.js";
 import { initTheme } from "../../packages/coding-agent/src/modes/interactive/theme/theme.js";
+import { shellGate } from "../../packages/coding-agent/test/helpers/shell-gate.js";
 
 // RFC PR #2884: task settlement is separate from persisted model delivery.
 test("completion intent precedes admission and retries a lost acknowledgement with the same identity", async () => {
@@ -426,11 +427,12 @@ test.runIf(process.platform !== "win32")(
 		const { supervisor, owner } = host.ownerBinding;
 		try {
 			for (const exitCode of [0, 2]) {
+				const gate = shellGate("bash", `printf 'Shell result preview\\n'; exit ${exitCode}`);
 				const started = await supervisor.startCommandTask(
 					owner,
 					{
 						kind: "command",
-						command: `read value; printf 'Shell result preview\\n'; exit ${exitCode}`,
+						command: gate.command,
 						description: "Verify background shell",
 						terminal: { kind: "pipe" },
 						executionTimeoutMs: 5000,
@@ -440,16 +442,7 @@ test.runIf(process.platform !== "win32")(
 				assert.ok(started.ok);
 				const observation = await supervisor.initialObservation(started.value, { kind: "background" });
 				assert.ok(observation.ok && observation.value.kind === "yielded");
-				const stdin = supervisor.taskStdin(started.value);
-				assert.ok(stdin.ok);
-				assert.ok(
-					(
-						await supervisor.writeTaskInput(stdin.value, randomUUID() as OperationId, {
-							kind: "bytes",
-							bytes: Buffer.from("go\n"),
-						})
-					).ok,
-				);
+				gate.open();
 				await supervisor.waitForTask(started.value);
 				const expectedCount = exitCode === 0 ? 1 : 2;
 				await vi.waitFor(() => assert.equal(sendCustomMessage.mock.calls.length, expectedCount));
@@ -481,7 +474,7 @@ test.runIf(process.platform !== "win32")(
 				owner,
 				{
 					kind: "command",
-					command: "read value",
+					command: "sleep 600",
 					description: "Stopped background shell",
 					terminal: { kind: "pipe" },
 					executionTimeoutMs: 5000,

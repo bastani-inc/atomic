@@ -16,6 +16,7 @@ import type {
 	TaskResult,
 } from "../../packages/coding-agent/src/core/tasks/contracts.js";
 import { FINISHED_TASK_RETENTION } from "../../packages/coding-agent/src/core/tasks/eviction-error.js";
+import { shellGate } from "../../packages/coding-agent/test/helpers/shell-gate.js";
 import { createHarness, type Harness } from "../../packages/coding-agent/test/suite/harness.js";
 
 /** More than twice the retention, so without holds most records go before their notices are built. */
@@ -186,40 +187,25 @@ test.runIf(process.platform !== "win32")(
 		try {
 			const host = harness.session.getAgentTaskHost();
 			const { supervisor, owner } = host.ownerBinding;
-			const shell = async (operation: string) => {
+			const shell = async (operation: string, text: string) => {
+				const gate = shellGate("bash", `printf '%s' '${text}'`);
 				const started = await supervisor.startCommandTask(
 					owner,
-					{ kind: "command", command: "cat", terminal: { kind: "pipe" } },
+					{ kind: "command", command: gate.command, description: operation, terminal: { kind: "pipe" } },
 					operation as OperationId,
 				);
 				assert.ok(started.ok);
-				const stdin = supervisor.taskStdin(started.value);
-				assert.ok(stdin.ok);
-				return { task: started.value, stdin: stdin.value, id: supervisor.taskReference(started.value).taskId };
+				return { task: started.value, gate, id: supervisor.taskReference(started.value).taskId };
 			};
-			const foreground = await shell("foreground");
-			const background = await shell("background");
+			const foreground = await shell("foreground", "kept-fg");
+			const background = await shell("background", "kept-bg");
 			const foregroundWait = supervisor.initialObservation(foreground.task);
 			assert.ok((await supervisor.initialObservation(background.task, { kind: "background" })).ok);
 			const before = await startAgents(harness, 0, AGENTS / 2);
 			const after = await startAgents(harness, AGENTS / 2, AGENTS / 2);
 			finishAgents(before, 0);
-			for (const [command, text] of [
-				[foreground, "kept-fg"],
-				[background, "kept-bg"],
-			] as const) {
-				assert.ok(
-					(
-						await supervisor.writeTaskInput(command.stdin, `${text}-bytes` as OperationId, {
-							kind: "bytes",
-							bytes: Buffer.from(text),
-						})
-					).ok,
-				);
-				assert.ok(
-					(await supervisor.writeTaskInput(command.stdin, `${text}-eof` as OperationId, { kind: "eof" })).ok,
-				);
-			}
+			foreground.gate.open();
+			background.gate.open();
 			const settled = await foregroundWait;
 			assert.ok(settled.ok && settled.value.kind === "settled");
 			assert.equal((await supervisor.waitForTask(background.task, DELIVERY_TIMEOUT_MS)).ok, true);
@@ -231,7 +217,7 @@ test.runIf(process.platform !== "win32")(
 				false,
 				"a foreground shell's result already returned through its call",
 			);
-			assert.match(byTask.get(background.id) ?? "", /^Background shell completed: cat\n[\s\S]*\nkept-bg/);
+			assert.match(byTask.get(background.id) ?? "", /^Background shell completed: background\n[\s\S]*\nkept-bg/);
 			assertAgentCards(byTask, before, 0);
 			assertAgentCards(byTask, after, AGENTS / 2);
 			assert.equal(byTask.size, AGENTS + 1);
