@@ -393,7 +393,7 @@ async function makeOwnerOnlyBaseCache(
 	const holdingFiles = [storeBaseCacheDir(cacheDir.path, store), join(cacheDir.path, ".tmp")];
 	folders.push(...holdingFiles);
 	for (const made of folders) {
-		await mkdir(made, { mode: 0o755 }).catch((error: NodeJS.ErrnoException) => {
+		await mkdir(made, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
 			if (error.code !== "EEXIST") throw error;
 		});
 		const st = await lstat(made);

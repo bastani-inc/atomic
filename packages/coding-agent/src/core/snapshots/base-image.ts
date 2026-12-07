@@ -637,7 +637,7 @@ export async function admitLocalBaseImage(
 	format: WorktreeImageFormat,
 	expected: { readonly rawSha256: string; readonly imageBytes: number },
 ): Promise<string> {
-	await mkdir(baseCacheDir, { recursive: true, mode: 0o755 });
+	await mkdir(baseCacheDir, { recursive: true, mode: 0o700 });
 	const destPath = cachedBaseImagePath(baseCacheDir, expected.rawSha256, format);
 	const stampPath = cachedBaseStampPath(baseCacheDir, expected.rawSha256);
 
@@ -664,7 +664,7 @@ async function installHashedBaseImage(
 	format: WorktreeImageFormat,
 	expected: { readonly rawSha256: string; readonly imageBytes: number },
 ): Promise<string> {
-	await mkdir(baseCacheDir, { recursive: true, mode: 0o755 });
+	await mkdir(baseCacheDir, { recursive: true, mode: 0o700 });
 	const destPath = cachedBaseImagePath(baseCacheDir, expected.rawSha256, format);
 	if (process.platform !== "win32") {
 		await chmod(privateImagePath, 0o444);
@@ -904,7 +904,7 @@ export async function ensureLocalBaseImage(
 	// sparse image after checking its header against `imageBytes`, and admit the image only once SHA-256 of every
 	// byte of it is `rawSha256`: checked a GiB per thread from the recorded segment states.
 	const tmpRoot = join(options.baseCacheDir, ".tmp");
-	await mkdir(tmpRoot, { recursive: true, mode: 0o755 });
+	await mkdir(tmpRoot, { recursive: true, mode: 0o700 });
 	const workDir = await mkdtemp(join(tmpRoot, `base-dl-${await tempOwnerName()}-`));
 	try {
 		options.onProgress?.({
@@ -960,7 +960,7 @@ export async function ensureLocalBaseImage(
 				maxRawBytes: base.compactRawBytes,
 				source: `Base image object "${base.compactKey}" for base "${base.baseId}"`,
 				prepare: async () => {
-					await mkdir(cacheDir, { recursive: true, mode: 0o755 });
+					await mkdir(cacheDir, { recursive: true, mode: 0o700 });
 				},
 				signal: options.signal,
 			});
@@ -1134,7 +1134,7 @@ export async function buildAndUploadSnapshotBase(
 	const controller = options.mountController ?? createDefaultMountController();
 	await sweepDeadBaseCacheTemps(options.baseCacheDir, baseCacheDirForStore(options.baseCacheDir, store.url));
 	const tmpRoot = join(options.baseCacheDir, ".tmp");
-	await mkdir(tmpRoot, { recursive: true, mode: 0o755 });
+	await mkdir(tmpRoot, { recursive: true, mode: 0o700 });
 	const workDir = await mkdtemp(join(tmpRoot, `base-build-${await tempOwnerName()}-`));
 
 	let head: string | undefined;
