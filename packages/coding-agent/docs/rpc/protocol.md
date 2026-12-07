@@ -431,6 +431,37 @@ Supported options and response:
 - `chain` (optional string): chain identifier (defaults to the active session chain).
 - Returns `data` matching `SnapshotRestoreReport`.
 
+RPC rollback takes no `force`. Atomic keeps a record of a worktree's files to tell unsaved changes from none. In a worktree that a host's mount controller keeps mounted, without that record, the rollback refuses with `chain-conflict` and changes nothing. If all of these hold, release the worktree first:
+
+- The host's controller says the worktree is mounted.
+- The rollback reads the worktree's own chain, in the storage the worktree was saved to.
+- The session saves to that chain.
+- No other save has moved that chain's head past the worktree's last save.
+
+To release and roll back:
+
+1. Send `save_snapshot` with `"reason": "release"`. It saves any changes and detaches the worktree.
+2. Send `rollback_snapshot` again. It mounts the worktree on the generation you asked for.
+
+For example, to roll back to generation 1, send these two requests:
+
+```json
+{ "type": "save_snapshot", "reason": "release" }
+{ "type": "rollback_snapshot", "generation": 1 }
+```
+
+If `snapshots.keepGenerations` caps the chain, a release that saves changes adds a generation and can drop the one you're rolling back to. The refusal then says so, and names the least `snapshots.keepGenerations` that keeps it. Raise the setting to that first, then release and roll back.
+
+In any other case, releasing doesn't reliably help: a release saves the session's own chain, and a save refuses once another save has moved the chain's head. To keep any changes, the refusal says to send `fork_snapshot` with `"newChain": true` first, which saves the worktree as it is onto a new chain. A fork saves to the session's storage and needs the worktree's base, either in that storage or in the configured `snapshots.baseStorage`. The worktree's record says where the worktree last saved. When the session uses other storage than that, the refusal first says to send `set_snapshots` with that `storage` and, if it needs one, its `credential`. A base kept in separate storage is set with `snapshots.baseStorage` in the environment, the settings, or the SDK, because `set_snapshots` doesn't take it. Check that the fork saved before you run the forced rollback, which discards changes no save holds. The refusal also names that forced CLI rollback, to run from a shell:
+
+```bash
+atomic snapshots rollback --snapshot SNAPSHOT_ID --chain CHAIN --storage STORAGE_URL --worktree WORKTREE_DIR --force
+```
+
+`SNAPSHOT_ID` is the snapshot of the generation you asked for, `CHAIN` is the chain the rollback names, and `WORKTREE_DIR` is the worktree's folder. Because the command names the snapshot itself, it either restores that very snapshot or refuses. That holds even when the shell's settings choose another chain or storage, for example when `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` leaves out command-line flags. `--storage STORAGE_URL` appears only when the session's own settings name the storage, which a shell doesn't see. It is never a secret: when the address carries one, the refusal shows `SESSION_STORAGE_URL` for you to fill in. A credential that only the session holds isn't passed on either, so give the shell the same storage credential, for example with `--credential-file`. The forced rollback discards changes no save holds.
+
+When Atomic can't name the snapshot to restore, such as in a mount helper's slot, the refusal gives no shell command. It says to keep changes with `fork_snapshot`, and to discard them with a forced rollback that uses this session's settings, from the SDK or the CLI.
+
 #### fork_snapshot
 
 Create generation 1 of a new chain from a stored generation (`fromChain`) or from the active worktree's current local state (`newChain: true`). Refuses with `chain-conflict` if the target chain already has a live head.

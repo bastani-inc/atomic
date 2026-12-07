@@ -979,6 +979,39 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 		}
 	});
 
+	test("an RPC step back sent right after a rollback waits for the rollback, from before it looks up the session's chain", async () => {
+		const mock = fakeMounts({ checkpoint: true });
+		const { cwd, edit, root, snapshots, agentDir } = await worktree(mock.controller);
+		const { handler, dispose } = await rpcSession({ root, cwd, agentDir, snapshots, calls: mock.calls });
+		try {
+			edit(8192, 0xe9);
+			assert.ok((await handler({ id: "s1", type: "save_snapshot" } as never))?.success);
+			// The host releases the worktree, as on sleep, so the rollback mounts it again.
+			edit(12288, 0xea);
+			assert.ok((await handler({ id: "s2", type: "save_snapshot", reason: "release" } as never))?.success);
+			for (const name of readdirSync(cwd)) rmSync(join(cwd, name), { recursive: true, force: true });
+			engine.child = true;
+			process.chdir(cwd);
+			const left = await handler({ id: "l", type: "leave_worktree_folder" } as never);
+			assert.deepEqual((left as { readonly data?: unknown } | undefined)?.data, { left: true });
+			const before = mock.calls.length;
+
+			const [rolledBack, back] = await Promise.all([
+				handler({ id: "r", type: "rollback_snapshot", generation: 1 } as never),
+				handler({ id: "b", type: "return_to_worktree_folder" } as never),
+			]);
+
+			const calls = mock.calls.slice(before);
+			assert.ok(rolledBack?.success, JSON.stringify(rolledBack));
+			assert.equal(calls[0], "pause git", JSON.stringify(calls));
+			// The step back waited for the rollback, which mounted the worktree again: the engine is back in its folder.
+			assert.deepEqual((back as { readonly data?: unknown } | undefined)?.data, { returned: true });
+			assert.equal(process.cwd(), cwd);
+		} finally {
+			await dispose();
+		}
+	});
+
 	test("an RPC save refused because snapshots are off leaves git watching alone", async () => {
 		const mock = fakeMounts({ noMountQuery: true });
 		const { cwd, root, snapshots, agentDir } = await worktree(mock.controller);
