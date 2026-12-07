@@ -116,7 +116,12 @@ export function finalizeProjectedMessages(
 		repairTrailing: !session.isStreaming,
 		inFlightToolCallIds: session._reissuedToolCallIds,
 		transform: each
-			? (repaired) => session._contextTransformRun.apply(repaired, each)
+			? (repaired) =>
+					session._contextTransformRun.apply(
+						repaired,
+						each,
+						settled === undefined || settled >= messages.length ? undefined : new Set(messages.slice(settled)),
+					)
 			: (requestTransform ?? sessionProjectionTransform(session)),
 		pairing,
 		settled,

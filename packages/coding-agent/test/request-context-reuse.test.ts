@@ -3,6 +3,8 @@ import type { AgentMessage } from "@bastani/atomic-agent-core";
 import type { Message } from "@bastani/atomic-ai/compat";
 import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { describe, expect, it } from "vitest";
+import { finalizeProjectedMessages } from "../src/core/agent-session-boundaries.ts";
+import type { AgentSessionInternalSurface } from "../src/core/agent-session-methods.ts";
 import type { VerbatimCompactionDetails } from "../src/core/compaction/index.ts";
 import { uniquifyToolCallIds } from "../src/core/context-tool-pairing.ts";
 import {
@@ -10,6 +12,7 @@ import {
 	deferMessagesInterleavedWithToolBatch,
 	LlmConversion,
 	PER_MESSAGE_CONTEXT_TRANSFORM,
+	PerMessageTransformRun,
 	repairOrphanToolResults,
 	type ToolCallPairRepairOptions,
 	ToolPairing,
@@ -618,5 +621,77 @@ describe("a session whose context transform has a per-message form", () => {
 		} finally {
 			await harness.cleanup();
 		}
+	});
+});
+
+describe("a session's context with a message not saved yet", () => {
+	it("goes through the per-message transform anew, so a change made to the message in place shows", async () => {
+		const each = (message: AgentMessage): AgentMessage =>
+			message.role === "user" && typeof message.content === "string"
+				? { ...message, content: message.content.toUpperCase() }
+				: message;
+		const list = (messages: AgentMessage[]) => messages.map(each);
+		const harness = await createHarness({
+			initialContextTransform: Object.assign(list, { [PER_MESSAGE_CONTEXT_TRANSFORM]: each }),
+		});
+		try {
+			await harness.sessionManager.appendMessage({ role: "user", content: "saved", timestamp: 1 });
+			const session = harness.session as unknown as AgentSessionInternalSurface;
+			const projected = session._projectFinalizedMessages();
+			const pending = { role: "user" as const, content: "before", timestamp: 2 };
+			const finalize = () =>
+				finalizeProjectedMessages(
+					session,
+					[...projected, pending],
+					undefined,
+					session._requestToolPairing,
+					projected.length,
+				).map((message) => (message as { content: string }).content);
+			expect(finalize()).toEqual(["SAVED", "BEFORE"]);
+			pending.content = "after";
+			expect(finalize()).toEqual(["SAVED", "AFTER"]);
+		} finally {
+			await harness.cleanup();
+		}
+	});
+});
+
+describe("a per-message transform applied to one list after another", () => {
+	const user = (content: string): AgentMessage => ({ role: "user", content, timestamp: 0 });
+	const text = (messages: AgentMessage[]) => messages.map((message) => (message as { content: string }).content);
+	const shout = (message: AgentMessage): AgentMessage => ({
+		...message,
+		content: `${(message as { content: string }).content}!`,
+	});
+
+	it("keeps each message's result from one call to the next", () => {
+		const run = new PerMessageTransformRun();
+		const [a, b] = [user("a"), user("b")];
+		const first = run.apply([a], shout);
+		const second = run.apply([a, b], shout);
+		expect(text(second)).toEqual(["a!", "b!"]);
+		expect(second[0]).toBe(first[0]);
+	});
+
+	it("keeps nothing for a message the transform threw on, so the next call transforms it", () => {
+		const run = new PerMessageTransformRun();
+		const [a, b] = [user("a"), user("b")];
+		let fail = true;
+		const each = (message: AgentMessage) => {
+			if (message === b && fail) throw new Error("not now");
+			return shout(message);
+		};
+		expect(() => run.apply([a, b], each)).toThrow("not now");
+		fail = false;
+		expect(text(run.apply([a, b], each))).toEqual(["a!", "b!"]);
+	});
+
+	it("transforms a message not saved yet anew on every call, so a change made to it in place shows", () => {
+		const run = new PerMessageTransformRun();
+		const saved = user("saved");
+		const pending = user("pending") as { content: string } & AgentMessage;
+		run.apply([saved, pending], shout, new Set([pending]));
+		pending.content = "changed";
+		expect(text(run.apply([saved, pending], shout, new Set([pending])))).toEqual(["saved!", "changed!"]);
 	});
 });

@@ -682,14 +682,20 @@ export function perMessageContextTransform(
 /**
  * A per-message transform applied to one list after another, reusing what it made of the messages the list shares with
  * the previous one from the start: a session's context grows by appends, and transforming all of it again on every
- * update grew with its history. Each message keeps the same result from one call to the next.
+ * update grew with its history. Each message keeps the same result from one call to the next. Messages in `unsettled`
+ * (not saved yet, so they can still change in place) and every message after the first of them are transformed anew on
+ * every call and never kept.
  */
 export class PerMessageTransformRun {
 	private transform: PerMessageContextTransform | undefined;
 	private input: AgentMessage[] = [];
 	private output: (AgentMessage | undefined)[] = [];
 
-	apply(messages: readonly AgentMessage[], transform: PerMessageContextTransform): AgentMessage[] {
+	apply(
+		messages: readonly AgentMessage[],
+		transform: PerMessageContextTransform,
+		unsettled?: ReadonlySet<AgentMessage>,
+	): AgentMessage[] {
 		if (transform !== this.transform) {
 			this.transform = transform;
 			this.input = [];
@@ -700,13 +706,21 @@ export class PerMessageTransformRun {
 		while (kept < shared && this.input[kept] === messages[kept]) kept++;
 		this.input.length = kept;
 		this.output.length = kept;
-		for (let index = kept; index < messages.length; index++) {
+		let index = kept;
+		for (; index < messages.length; index++) {
 			const message = messages[index]!;
+			if (unsettled?.has(message)) break;
+			// Kept only once the transform made it: one that throws leaves nothing behind for the next call to trust.
+			const made = transform(message);
 			this.input.push(message);
-			this.output.push(transform(message));
+			this.output.push(made);
 		}
 		const result: AgentMessage[] = [];
 		for (const message of this.output) if (message !== undefined) result.push(message);
+		for (; index < messages.length; index++) {
+			const made = transform(messages[index]!);
+			if (made !== undefined) result.push(made);
+		}
 		return result;
 	}
 }
