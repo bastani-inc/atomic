@@ -1392,8 +1392,19 @@ async function restoreSnapshotAttempt(
 		// that THIS exact backing image is mounted (or mount it now if unmounted). With a mount helper, only when the file
 		// itself holds the head: the helper may attach a copy and its saves read that copy, so after one the file here
 		// can still hold the generation restored into it. Otherwise the image is built again from storage.
+		const willRebuildWithoutListing =
+			options.force === true &&
+			options.allowOverwrite !== false &&
+			(usesMountHelper || localMarker?.worktreeListingDigest === undefined);
 		const imageHoldsHead = !usesMountHelper || localMarker?.imageGeneration === headState.head.generation;
-		if (!isOlderThanHead && !pendingRestoreMarker && markerMatchesHead && targetImageExists && imageHoldsHead) {
+		if (
+			!isOlderThanHead &&
+			!pendingRestoreMarker &&
+			markerMatchesHead &&
+			targetImageExists &&
+			imageHoldsHead &&
+			!willRebuildWithoutListing
+		) {
 			let confirmedMounted = false;
 			let mountedAgain = false;
 			if (typeof controller.mountedImagePath === "function") {
@@ -1491,21 +1502,36 @@ async function restoreSnapshotAttempt(
 		// No restore marker, in any phase, stands in for this check.
 		if (targetImageExists && options.force !== true) {
 			const ownedByMarker = localMarker !== undefined && resolve(localMarker.imagePath) === resolve(targetImagePath);
+			const usesBuiltInImageCheck =
+				options.mountController === undefined &&
+				options.snapshots?.mountController === undefined &&
+				!config.mountHelper &&
+				(localFormat === "apfs-sparseimage" || localFormat === "vhdx-ntfs");
+			const hasRecordedDeviceInode = (stamp: BackingFileStatStamp | undefined): boolean =>
+				stamp !== undefined &&
+				localMarker?.imageStamp !== undefined &&
+				stamp.dev === localMarker.imageStamp.dev &&
+				stamp.ino === localMarker.imageStamp.ino;
+			let liveStamp: BackingFileStatStamp | undefined;
 			let hasUnsavedLocalEdits = false;
 			if (!ownedByMarker || !localMarker || localMarker.chain !== chain) {
 				hasUnsavedLocalEdits = true;
 			} else {
-				const liveStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
+				liveStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
 				if (liveStamp && localMarker.imageStamp) {
 					hasUnsavedLocalEdits = !backingFileUnchanged(localMarker.imageStamp, liveStamp);
-				} else if (!markerMatchesHead && localMarker.generation > 0) {
-					// Behind-head worktree with no recorded clean stamp: treat conservatively as potentially dirty.
+				} else {
 					hasUnsavedLocalEdits = true;
 				}
-				// The image file also moves when the worktree is only paused, detached and mounted again, so for a
-				// mounted worktree the files decide (see worktree-changes.ts).
+				const identityMatchesForListing =
+					liveStamp !== undefined &&
+					localMarker.imageStamp !== undefined &&
+					(usesBuiltInImageCheck
+						? hasRecordedDeviceInode(liveStamp)
+						: sameBackingFile(localMarker.imageStamp, liveStamp));
 				if (
 					hasUnsavedLocalEdits &&
+					identityMatchesForListing &&
 					(await worktreeMatchesRecordedListing(mountPoint, localMarker.worktreeListingDigest, filesCheck))
 				) {
 					hasUnsavedLocalEdits = false;
@@ -1514,9 +1540,7 @@ async function restoreSnapshotAttempt(
 				// read from a private read-only attach.
 				if (
 					hasUnsavedLocalEdits &&
-					options.mountController === undefined &&
-					options.snapshots?.mountController === undefined &&
-					!config.mountHelper &&
+					usesBuiltInImageCheck &&
 					!(
 						typeof controller.isMounted === "function" &&
 						(await controller.isMounted(mountPoint, targetImagePath))
@@ -1542,19 +1566,23 @@ async function restoreSnapshotAttempt(
 					ownedByMarker &&
 					localMarker?.chain === chain &&
 					!pendingRestoreMarker &&
+					hasRecordedDeviceInode(liveStamp) &&
 					(typeof controller.mountedImagePath === "function"
 						? (await controller.mountedImagePath(mountPoint)) === undefined
 						: typeof controller.isMounted === "function" && !(await controller.isMounted(mountPoint)))
 				) {
 					await prepareMountFolder(controller, mountPoint);
-					await controller.mount({
-						imagePath: targetImagePath,
-						mountPoint,
-						format: localFormat,
-						...(expectPayload !== undefined ? { expect: expectPayload } : {}),
-						signal: options.signal,
-					});
-					mountedAgain = true;
+					const currentStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
+					if (hasRecordedDeviceInode(currentStamp)) {
+						await controller.mount({
+							imagePath: targetImagePath,
+							mountPoint,
+							format: localFormat,
+							...(expectPayload !== undefined ? { expect: expectPayload } : {}),
+							signal: options.signal,
+						});
+						mountedAgain = true;
+					}
 				}
 				const headMoved =
 					localMarker?.chain === chain && localMarker.generation !== headState.head.generation
