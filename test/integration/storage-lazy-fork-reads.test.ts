@@ -344,20 +344,37 @@ async function ownSeqs(scope: { connect(): Promise<SqliteDatabase> }, prefix: st
 	return rows.map((row) => Number(row.seq));
 }
 
-/** The median of `runs` timings of `read`, in milliseconds. */
-async function medianMs(runs: number, read: () => Promise<unknown>): Promise<number> {
-	const times: number[] = [];
-	for (let run = 0; run < runs; run++) {
-		const start = performance.now();
-		await read();
-		times.push(performance.now() - start);
+/**
+ * Times `own` and then `fork`, one right after the other, in each of `rounds` rounds, and counts the rounds where the
+ * fork's read took more than {@link FORK_READ_SLACK} times the read of the session of its own, plus 5 ms. The two
+ * reads of a round run back to back, so a stretch of load on the host slows both of them; reads timed in separate
+ * batches compare whichever batch the load fell on.
+ */
+async function slowerForkRounds(
+	rounds: number,
+	own: () => Promise<unknown>,
+	fork: () => Promise<unknown>,
+): Promise<{ slower: number; ownMs: number[]; forkMs: number[] }> {
+	const ownMs: number[] = [];
+	const forkMs: number[] = [];
+	let slower = 0;
+	for (let round = 0; round < rounds; round++) {
+		let start = performance.now();
+		await own();
+		ownMs.push(performance.now() - start);
+		start = performance.now();
+		await fork();
+		forkMs.push(performance.now() - start);
+		if (forkMs[round]! > ownMs[round]! * FORK_READ_SLACK + 5) slower++;
 	}
-	return times.sort((a, b) => a - b)[Math.floor(runs / 2)]!;
+	return { slower, ownMs, forkMs };
 }
 
 const SEEDS = [11, 12, 13];
 /** How much slower than a session of its own a fork's read may be on a loaded test host. */
 const FORK_READ_SLACK = 1.5;
+/** Rounds of a session of its own's read and then the fork's: odd, so a majority of them is never a tie. */
+const FORK_READ_ROUNDS = 15;
 
 for (const backend of storageBackends) {
 	const name = backend.skipReason === undefined ? backend.name : `${backend.name} (skipped: ${backend.skipReason})`;
@@ -549,19 +566,24 @@ for (const backend of storageBackends) {
 						const entries = (await store.load("d50")).entries;
 						assert.deepEqual(entries, made);
 						await store.create(header("own"), entries);
-						const runs = 7;
-						const timings = {
-							loadOwn: await medianMs(runs, () => store.load("own")),
-							loadFork: await medianMs(runs, () => store.load("d50")),
-							tailOwn: await medianMs(runs, () => store.readTail("own", 491)),
-							tailFork: await medianMs(runs, () => store.readTail("d50", 491)),
-						};
-						const report = `${backend.name}: load own ${timings.loadOwn.toFixed(1)} ms, fork ${timings.loadFork.toFixed(1)} ms; tail own ${timings.tailOwn.toFixed(1)} ms, fork ${timings.tailFork.toFixed(1)} ms`;
+						const load = await slowerForkRounds(
+							FORK_READ_ROUNDS,
+							() => store.load("own"),
+							() => store.load("d50"),
+						);
+						const tail = await slowerForkRounds(
+							FORK_READ_ROUNDS,
+							() => store.readTail("own", 491),
+							() => store.readTail("d50", 491),
+						);
+						const ms = (times: number[]) => times.map((time) => time.toFixed(1)).join(", ");
+						const report = `${backend.name}: load own ${ms(load.ownMs)} ms, fork ${ms(load.forkMs)} ms; tail own ${ms(tail.ownMs)} ms, fork ${ms(tail.forkMs)} ms`;
 						if (process.env.ATOMIC_TEST_LAZY_FORK_TIMINGS)
 							appendFileSync(process.env.ATOMIC_TEST_LAZY_FORK_TIMINGS, `${report}\n`);
-						// Measured within about 10% when the machine is idle; the bound leaves room for a loaded test host.
-						assert.ok(timings.loadFork <= timings.loadOwn * FORK_READ_SLACK + 5, report);
-						assert.ok(timings.tailFork <= timings.tailOwn * FORK_READ_SLACK + 5, report);
+						// Measured within about 10% when the machine is idle. A fork that reads slower by its depth is slower in
+						// most rounds; load on the test host slows a round's two reads alike, and the bound leaves room for it.
+						assert.ok(load.slower * 2 < FORK_READ_ROUNDS, `${load.slower} rounds slower: ${report}`);
+						assert.ok(tail.slower * 2 < FORK_READ_ROUNDS, `${tail.slower} rounds slower: ${report}`);
 					}),
 				SERVER_TIMEOUT_MS,
 			);
