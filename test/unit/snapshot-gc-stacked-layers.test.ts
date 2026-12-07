@@ -6,6 +6,7 @@ import { afterEach, describe, test } from "vitest";
 import {
 	collectSnapshotStoreGarbage,
 	dataObjectKey,
+	keptLayersStoredBytes,
 	LocalSnapshotObjectStore,
 	manifestObjectKey,
 	publishSnapshot,
@@ -415,6 +416,45 @@ describe("collecting stacked generations", () => {
 			},
 		].sort((a, b) => a.rawBdiffSha256.localeCompare(b.rawBdiffSha256));
 		assert.deepEqual(result.keptLayers, expected);
+	});
+
+	test("counts a chunk shared across distinct kept layers once in keptLayersStoredBytes while keeping per-layer storedBytes", async () => {
+		const store = newStore();
+		const next = random(17);
+		const chain = new Chain(store, "c1", chunkOf(randomBytes(next, 64)));
+		const sharedChunk = chunkOf(randomBytes(next, 48));
+		const uniqueA = chunkOf(randomBytes(next, 32));
+		const uniqueB = chunkOf(randomBytes(next, 40));
+		const layerA: Layer = {
+			generation: 1,
+			snapshotId: "snap-shared-1",
+			against: "base",
+			chunks: [sharedChunk, uniqueA],
+			rawBdiffSha256: sha256Bytes(concat([sharedChunk, uniqueA])),
+		};
+		const layerB: Layer = {
+			generation: 2,
+			snapshotId: "snap-shared-2",
+			against: { generation: 1, snapshotId: "snap-shared-1" },
+			chunks: [sharedChunk, uniqueB],
+			rawBdiffSha256: sha256Bytes(concat([sharedChunk, uniqueB])),
+		};
+		await chain.publish([layerA], "snap-shared-1");
+		await chain.publish([layerA, layerB], "snap-shared-2");
+		chain.keepGenerations = 1;
+		await chain.publish([layerA, layerB], "snap-shared-3");
+
+		const result = await collect(store);
+
+		assert.equal(result.keptLayers?.length, 2);
+		assert.deepEqual(
+			result.keptLayers?.map((l) => l.storedBytes).sort((a, b) => a - b),
+			[sharedChunk.dataBytes + uniqueA.dataBytes, sharedChunk.dataBytes + uniqueB.dataBytes],
+		);
+		assert.equal(
+			keptLayersStoredBytes(result.keptLayers ?? []),
+			sharedChunk.dataBytes + uniqueA.dataBytes + uniqueB.dataBytes,
+		);
 	});
 
 	test("keeps an uploading save's layer until its manifest is published, inside the grace period", async () => {

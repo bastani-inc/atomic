@@ -619,6 +619,31 @@ export interface SnapshotKeptLayer {
 	readonly keptBy: readonly SnapshotGenerationRef[];
 }
 
+/** Per-layer stored chunk sizes, used to sum distinct stored bytes across reported layers without double-counting shared chunks. */
+const keptLayerChunkSizes = new WeakMap<SnapshotKeptLayer, ReadonlyMap<string, number>>();
+
+/**
+ * Total bytes of the distinct stored chunk objects referenced across `layers`, counting a chunk shared by multiple
+ * layers once. Falls back to `layer.storedBytes` for synthetic layer objects not produced by `collectSnapshotStoreGarbage`.
+ */
+export function keptLayersStoredBytes(layers: readonly SnapshotKeptLayer[]): number {
+	const seenChunks = new Map<string, number>();
+	let unattributed = 0;
+	for (const layer of layers) {
+		const chunks = keptLayerChunkSizes.get(layer);
+		if (chunks === undefined) {
+			unattributed += layer.storedBytes;
+			continue;
+		}
+		for (const [key, size] of chunks) {
+			seenChunks.set(key, size);
+		}
+	}
+	let total = unattributed;
+	for (const size of seenChunks.values()) total += size;
+	return total;
+}
+
 export interface CollectSnapshotStoreGarbageResult {
 	readonly status: "collected" | "dry-run" | "skipped";
 	readonly skipReason?: "another-cleanup-running";
@@ -1439,11 +1464,16 @@ export async function collectSnapshotStoreGarbage(
 					const named = keptBy.get(layer.rawBdiffSha256);
 					if (named === undefined || kept.has(layer.rawBdiffSha256)) continue;
 					const dataKeys = keptDataKeys.get(layer.rawBdiffSha256) ?? new Set(layer.dataKeys);
+					const chunkSizes = new Map<string, number>();
 					let storedBytes = 0;
 					for (const dataKey of dataKeys) {
-						storedBytes += dataObjectSizes.get(storedName(dataKey)) ?? 0;
+						const key = storedName(dataKey);
+						if (chunkSizes.has(key)) continue;
+						const size = dataObjectSizes.get(key) ?? 0;
+						chunkSizes.set(key, size);
+						storedBytes += size;
 					}
-					kept.set(layer.rawBdiffSha256, {
+					const entry: SnapshotKeptLayer = {
 						rawBdiffSha256: layer.rawBdiffSha256,
 						storedBytes,
 						keptBy: [...named.values()].sort(
@@ -1452,7 +1482,9 @@ export async function collectSnapshotStoreGarbage(
 								a.generation - b.generation ||
 								a.snapshotId.localeCompare(b.snapshotId),
 						),
-					});
+					};
+					keptLayerChunkSizes.set(entry, chunkSizes);
+					kept.set(layer.rawBdiffSha256, entry);
 				}
 			}
 			return [...kept.values()].sort((a, b) => a.rawBdiffSha256.localeCompare(b.rawBdiffSha256));

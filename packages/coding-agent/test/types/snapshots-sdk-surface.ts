@@ -121,5 +121,7 @@ export type Checkpoint = atomic.SnapshotBaseCheckpoint;
 export type HostOptions = atomic.SnapshotHostOptions;
 // @ts-expect-error internal manifest layer helper
 export const layerRefsInternal = atomic.manifestLayerRefs;
+// @ts-expect-error internal kept-layer byte union helper
+export const keptLayerBytesInternal = atomic.keptLayersStoredBytes;
 // @ts-expect-error the engine's runtime override, which only the RPC handler sets
 export const runtimeOverride: atomic.AgentSession["_setRuntimeSnapshotsOverride"] = () => {};

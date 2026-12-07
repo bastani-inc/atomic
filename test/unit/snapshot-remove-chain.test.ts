@@ -692,6 +692,10 @@ describe("atomic snapshots remove", () => {
 		const removed = await cli(env, ["--chain", SOURCE], async () => true);
 		assert.equal(removed.code, 0);
 		assert.match(removed.stdout, /Removed chain source-chain/u);
+		assert.match(
+			removed.stdout,
+			/1 of its layer\(s\) \(.+\) stay, because generations of other chains stack on them\./u,
+		);
 		assert.match(removed.stdout, /To delete its stored objects, run: atomic snapshots cleanup --storage file:\/\//u);
 		const again = await cli(env, ["--chain", SOURCE, "--yes", "--json"]);
 		assert.equal(again.code, 1);
@@ -766,7 +770,7 @@ describe("atomic snapshots remove", () => {
 		assert.equal(collectCode, 0, collectStderr);
 		assert.match(
 			collectStdout,
-			/2 layer\(s\) \(\d+ bytes\) of the generations it drops stay, because kept generations stack on them\./u,
+			/2 layer\(s\) \(\d+ bytes\) of the generations a real run drops would stay stored, because kept generations stack on them\./u,
 		);
 		let collectJsonOut = "";
 		const collectJsonCode = await runSnapshotsCommand(
@@ -787,5 +791,35 @@ describe("atomic snapshots remove", () => {
 		};
 		assert.equal(collectParsed.keptLayers.length, 2);
 		assert.ok(collectParsed.keptLayers.every((layer) => layer.storedBytes > 0));
+
+		const realRemove = await cli(env, ["--chain", SOURCE, "--yes"]);
+		assert.equal(realRemove.code, 0, realRemove.stderr);
+		assert.match(realRemove.stdout, /^Removed chain source-chain/mu);
+		assert.match(
+			realRemove.stdout,
+			/1 of its layer\(s\) \(.+\) stay, because generations of other chains stack on them\./u,
+		);
+
+		let realCleanupStdout = "";
+		let realCleanupStderr = "";
+		const realCleanupCode = await runSnapshotsCommand(
+			["cleanup", "--grace", "0", "--no-active-writers", "--storage", env.common.snapshots.storage as string],
+			{
+				cwd: env.outside,
+				agentDir: env.common.agentDir,
+				env: {},
+				stdout: (line) => {
+					realCleanupStdout += `${line}\n`;
+				},
+				stderr: (line) => {
+					realCleanupStderr += `${line}\n`;
+				},
+			},
+		);
+		assert.equal(realCleanupCode, 0, realCleanupStderr);
+		assert.match(
+			realCleanupStdout,
+			/1 layer\(s\) \(\d+ bytes\) of the dropped generations stay stored, because kept generations stack on them\./u,
+		);
 	});
 });

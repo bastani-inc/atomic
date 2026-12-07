@@ -20,6 +20,7 @@ import {
 	formatSnapshotSettingSource,
 	isSnapshotConfigError,
 	isSnapshotStoreError,
+	keptLayersStoredBytes,
 	MIN_SAFE_SNAPSHOT_GRACE_SECONDS,
 	openSnapshotObjectStore,
 	parseAllowedSettingsSources,
@@ -551,11 +552,6 @@ export async function confirmOnTerminal(
 	}
 }
 
-/** The bytes the stored chunks of `layers` take. */
-function keptLayerBytes(layers: readonly { readonly storedBytes: number }[]): number {
-	return layers.reduce((sum, layer) => sum + layer.storedBytes, 0);
-}
-
 /** What `atomic snapshots remove` shows before it removes anything, or after a dry run. */
 function describeChainRemoval(report: RemoveSnapshotChainReport): string[] {
 	const lines = [
@@ -566,7 +562,7 @@ function describeChainRemoval(report: RemoveSnapshotChainReport): string[] {
 	];
 	if (report.keptLayers.length > 0) {
 		lines.push(
-			`${report.keptLayers.length} of its layer(s) (${formatBytesHuman(keptLayerBytes(report.keptLayers))}) stay, because generations of other chains stack on them.`,
+			`${report.keptLayers.length} of its layer(s) (${formatBytesHuman(keptLayersStoredBytes(report.keptLayers))}) stay, because generations of other chains stack on them.`,
 		);
 	}
 	if (report.worktreeChain === "yes") {
@@ -3541,6 +3537,11 @@ async function runSnapshotsSubcommand(
 			out(
 				`Removed chain ${report.chain} from ${report.storage}: ${report.head ? `its head (generation ${report.head.generation}) and ` : ""}${report.manifestKeys.length} manifest(s).${report.worktreeChain === "yes" && report.head ? " This worktree's next save starts the chain afresh at generation 1." : ""}${report.worktreeChain === "unknown" ? ` This worktree's marker was left as it is: if its next save stops with head-missing, run \`${APP_NAME} snapshots save --new-chain\` in it.` : ""}`,
 			);
+			if (report.keptLayers.length > 0) {
+				out(
+					`${report.keptLayers.length} of its layer(s) (${formatBytesHuman(keptLayersStoredBytes(report.keptLayers))}) stay, because generations of other chains stack on them.`,
+				);
+			}
 			out(
 				`To delete its stored objects, run: ${APP_NAME} snapshots cleanup --storage ${quoteShellWord(report.storage)}${credFileOverride !== undefined ? ` --credential-file ${quoteShellWord(credFileOverride)}` : ""}`,
 			);
@@ -3683,7 +3684,9 @@ async function runSnapshotsSubcommand(
 			const keptLayersNote =
 				keptLayers.length === 0
 					? ""
-					: ` ${keptLayers.length} layer(s) (${keptLayerBytes(keptLayers)} bytes) of the generations it drops stay, because kept generations stack on them.`;
+					: result.dryRun
+						? ` ${keptLayers.length} layer(s) (${keptLayersStoredBytes(keptLayers)} bytes) of the generations a real run drops would stay stored, because kept generations stack on them.`
+						: ` ${keptLayers.length} layer(s) (${keptLayersStoredBytes(keptLayers)} bytes) of the dropped generations stay stored, because kept generations stack on them.`;
 			if (asJson) {
 				out(JSON.stringify(result, null, 2));
 			} else if (result.status === "skipped") {
