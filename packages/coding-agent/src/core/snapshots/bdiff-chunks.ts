@@ -673,19 +673,34 @@ export async function flattenBucket(
 		let readTotal = 0;
 		while (readTotal < bucket.rawBytes) {
 			const { bytesRead } = await handle.read(rawBuf, readTotal, bucket.rawBytes - readTotal, readTotal);
-			if (bytesRead === 0) break;
+			if (bytesRead === 0) {
+				throw new SnapshotError({
+					code: "corrupt",
+					message: `Snapshot bucket ${bucket.bucket} ended after ${readTotal} of its ${bucket.rawBytes} bytes while its layers were being combined.`,
+					retryable: false,
+				});
+			}
 			readTotal += bytesRead;
 		}
 	} finally {
 		await handle.close();
 		await unlink(composedPath).catch(() => {});
 	}
-	return await storeLayer(rawBuf, bucket.ranges, {
+	const flattened = await storeLayer(rawBuf, bucket.ranges, {
 		tempDir: options.tempDir,
 		compression: options.compression,
 		label: `flat-${bucket.bucket}`,
 		generation: options.generation,
 	});
+	if (flattened.layer.rawSha256 !== bucket.rawSha256) {
+		await unlink(flattened.filePath).catch(() => {});
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `Snapshot bucket ${bucket.bucket} SHA-256 mismatch after combining its layers (expected ${bucket.rawSha256}, got ${flattened.layer.rawSha256}).`,
+			retryable: false,
+		});
+	}
+	return flattened;
 }
 
 /** A Manifest v3 chunk of the manifest of `generation`, read as a bucket with one layer. */
