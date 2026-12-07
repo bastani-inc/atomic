@@ -691,6 +691,14 @@ describe("resolving snapshot settings", () => {
 			assert.equal(await chainOf(sandbox, cwd, { [SOURCES]: "project" }), "project-chain");
 		});
 
+		test("take the settings sources from the environment given, not the process's", async () => {
+			const sandbox = createSnapshotSandbox("atomic-settings-");
+			const cwd = project(sandbox);
+			new ProjectTrustStore(sandbox.agentDir).set(cwd, true);
+			vi.stubEnv(SOURCES, "global");
+			assert.equal(await chainOf(sandbox, cwd, {}), "project-chain");
+		});
+
 		test("the global settings count when only they are allowed", async () => {
 			const sandbox = createSnapshotSandbox("atomic-settings-");
 			const cwd = project(sandbox);

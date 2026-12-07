@@ -248,6 +248,27 @@ describe("a history record checked against the manifest it names", () => {
 });
 
 describe("a chain's history", () => {
+	test("keeps an earlier record of the head's snapshot that has another generation", () => {
+		const manifest = {
+			snapshotId: "snap-2",
+			createdAt: "2026-03-03T00:00:00Z",
+			base: { baseId: "base-x" },
+			diff: { storedBytes: 10, diffDataBytes: 20 },
+			history: [
+				{ generation: 1, snapshotId: "snap-1" },
+				{ generation: 2, snapshotId: "snap-2" },
+			],
+		} as unknown as BlockdiffImageManifestV3;
+		assert.deepEqual(
+			extractChainHistory(manifest, 3, "a".repeat(64)).map((record) => [record.generation, record.snapshotId]),
+			[
+				[1, "snap-1"],
+				[2, "snap-2"],
+				[3, "snap-2"],
+			],
+		);
+	});
+
 	test("keeps an earlier record that has the head's generation but another snapshot", () => {
 		const manifest = {
 			snapshotId: "snap-3",
