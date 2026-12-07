@@ -17,21 +17,19 @@ const defaultTestTimeoutMs = process.platform === "win32" ? 90_000 : 30_000;
 const defaultHookTimeoutMs = process.platform === "win32" ? 30_000 : 10_000;
 
 /**
- * The `exclude` list is preserved verbatim from before the migration. Narrowing
- * it is a separate change and must not ride along in a toolchain migration.
+ * Split-suite barrel files whose `*.suite.ts` parts the `agent` project's
+ * `include` runs directly. Excluding the barrels avoids running those suites
+ * twice; `test/ci/coding-agent-skipped-suites-contract.test.ts` verifies that
+ * every excluded file exists and only imports existing `*.suite.ts` parts.
  */
 const skippedSuites = [
 	"test/agent-session-auto-compaction-queue.test.ts",
 	"test/agent-session-concurrent.test.ts",
 	"test/auth-storage.test.ts",
-	"test/context-compaction-deletion-tool.test.ts",
-	"test/context-compaction.test.ts",
-	"test/context-window-session.test.ts",
 	"test/extensions-runner.test.ts",
 	"test/interactive-mode-status.test.ts",
 	"test/model-registry.test.ts",
 	"test/package-command-paths.test.ts",
-	"test/package-manager-extra-suites.test.ts",
 	"test/package-manager.test.ts",
 	"test/resource-loader.test.ts",
 	"test/session-manager/build-context.test.ts",
