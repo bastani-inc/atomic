@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setLongInterval, setLongTimeout, sleepFor } from "@bastani/atomic-timers";
 import { reportDebugAsync } from "../debug.ts";
 import { SessionNotFoundError, StoreClosedError } from "../storage/session/errors.js";
+import { type SqlSearchExtendOptions, SqlSessionSearchIndex } from "../storage/session/session-search-index.js";
 import type {
 	SessionEntryAt,
 	SessionSearchBacklogItem,
@@ -60,6 +61,8 @@ export interface HistoryIndexOptions {
 	readonly afterWrite?: (entries: number, elapsedMs: number, chars: number) => Promise<void> | void;
 	/** Indexes no further than this entry, as when the session held only this many: a list of sessions taken earlier. */
 	readonly untilSeq?: number;
+	/** Merges the index's older segments after each write too: see `SqlSearchExtendOptions.mergeBacklog`. */
+	readonly mergeBacklog?: boolean;
 }
 
 /** The characters of search text `texts` holds, in all their parts. */
@@ -151,12 +154,24 @@ export async function indexSessionHistory(
 			const texts = await searchTextsInWorker(page.entries.map(rawItem), SKIPPED_TYPES, options.signal);
 			if (!worthIndexing(page.lastSeq, texts)) return result("skipped", indexedSeq, page.lastSeq);
 			const throughSeq = page.throughSeq;
-			const extended = await index.extend(sessionId, HISTORY_TEXT_FORMAT, indexedSeq, throughSeq, texts, {
+			// `mergeBacklog` is the built-in index's own option: another store's index gets the options every index takes.
+			const extendOptions: SqlSearchExtendOptions = {
 				generation: coverage.generation,
 				revision: coverage.revision,
 				...(options.signal === undefined ? {} : { signal: options.signal }),
 				...(options.lease === undefined ? {} : { lease: options.lease }),
-			});
+				...(options.mergeBacklog === undefined || !(index instanceof SqlSessionSearchIndex)
+					? {}
+					: { mergeBacklog: options.mergeBacklog }),
+			};
+			const extended = await index.extend(
+				sessionId,
+				HISTORY_TEXT_FORMAT,
+				indexedSeq,
+				throughSeq,
+				texts,
+				extendOptions,
+			);
 			if (extended) {
 				const entries = throughSeq - indexedSeq;
 				addedEntries += entries;
@@ -458,9 +473,12 @@ export class HistoryIndexing {
 			try {
 				const coverage = await this.index.coverage(sessionId, HISTORY_TEXT_FORMAT);
 				if (coverage === undefined) continue;
+				// Only the merges the saved text owes: the catch-up, which paces itself, and `atomic storage index` merge the
+				// index's older segments, which on a large index would add megabytes to every save.
 				const ended = await indexSessionHistory(this.store, sessionId, {
 					signal: this.controller.signal,
 					untilSeq: coverage.indexedSeq + WRITE_TURN_ENTRIES,
+					mergeBacklog: false,
 				});
 				if (ended.outcome === "complete" && ended.indexedSeq < coverage.lastSeq) this.written.add(sessionId);
 			} catch (error) {
