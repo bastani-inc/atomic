@@ -503,18 +503,24 @@ const WINDOWS_HELD_FILE_RETRY_DELAYS_MS = [100, 200, 500, 1_000, 2_000, 3_000] a
 const WINDOWS_UNNAMED_HOLDER_WAIT_MS = 7_000;
 
 /**
+ * Whether a try of a Windows detach that something Windows doesn't name holds, run as long as the last one
+ * (`lastRunMs`), still ends within `WINDOWS_UNNAMED_HOLDER_WAIT_MS` of the first refusal, `elapsedMs` ago.
+ */
+export function windowsUnnamedHolderTryFits(elapsedMs: number, lastRunMs: number): boolean {
+	return elapsedMs + lastRunMs <= WINDOWS_UNNAMED_HOLDER_WAIT_MS;
+}
+
+/**
  * How long to wait before trying again a Windows detach that something Windows doesn't name holds, or `undefined` to
  * refuse it: `retry` counts the tries again so far, `elapsedMs` is the time since the first refusal and `lastRunMs` how
- * long the last try ran. The waits are those of a held rename, shortened so that a try that runs as long as the last
- * one ends within `WINDOWS_UNNAMED_HOLDER_WAIT_MS` of the first refusal; when even an immediate one wouldn't, the
- * detach is refused.
+ * long the last try ran. The waits are those of a held rename, shortened so that the next try still fits
+ * ({@link windowsUnnamedHolderTryFits}); when even an immediate one wouldn't, the detach is refused.
  */
 export function windowsUnnamedHolderRetryWait(retry: number, elapsedMs: number, lastRunMs: number): number | undefined {
-	const left = WINDOWS_UNNAMED_HOLDER_WAIT_MS - elapsedMs - lastRunMs;
-	if (left < 0) return undefined;
+	if (!windowsUnnamedHolderTryFits(elapsedMs, lastRunMs)) return undefined;
 	return Math.min(
 		WINDOWS_HELD_FILE_RETRY_DELAYS_MS[Math.min(retry, WINDOWS_HELD_FILE_RETRY_DELAYS_MS.length - 1)]!,
-		left,
+		WINDOWS_UNNAMED_HOLDER_WAIT_MS - elapsedMs - lastRunMs,
 	);
 }
 
@@ -4084,6 +4090,8 @@ function createWindowsMountController(): SnapshotMountController {
 					const wait = windowsUnnamedHolderRetryWait(retry, performance.now() - refusedAt, lastRunMs);
 					if (wait === undefined) break;
 					await sleepFor(wait, signal ? { signal } : undefined);
+					// A timer can wake late: no try starts once it no longer fits.
+					if (!windowsUnnamedHolderTryFits(performance.now() - refusedAt, lastRunMs)) break;
 					res = await detach();
 				}
 			} catch (error) {

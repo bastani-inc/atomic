@@ -12,11 +12,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import {
 	assignWorktreeImageIdentity,
 	attachImageReadOnly,
 	windowsUnnamedHolderRetryWait,
+	windowsUnnamedHolderTryFits,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
 import {
 	createDefaultMountController,
@@ -38,6 +39,24 @@ import {
 	type WindowsStorageModel,
 	type WindowsStorageStandIn,
 } from "../helpers/windows-storage-stand-in.ts";
+
+/**
+ * A late timer: while `lateByMs` is set, the next wait doesn't sleep but moves the clock `performance.now()` reads ahead
+ * by what it asked for plus `lateByMs`, as a timer that wakes that much late does. Every other wait sleeps as usual.
+ */
+const lateTimer = vi.hoisted(() => ({ lateByMs: 0, clockAheadMs: 0 }));
+
+vi.mock("@bastani/atomic-timers", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("@bastani/atomic-timers")>();
+	return {
+		...actual,
+		sleepFor: async (delayMs: number, options?: { readonly signal?: AbortSignal }) => {
+			if (lateTimer.lateByMs === 0) return await actual.sleepFor(delayMs, options);
+			lateTimer.clockAheadMs += delayMs + lateTimer.lateByMs;
+			lateTimer.lateByMs = 0;
+		},
+	};
+});
 
 // The built-in Windows controller runs here as it runs on Windows, except that `powershell.exe` is PowerShell 7 with a
 // stand-in for the storage commands (see the helper). Windows itself runs the elevated tests in
@@ -587,6 +606,30 @@ controllerTest("detaching a worktree image with the built-in Windows controller"
 		assert.equal(scriptsRun(w, "AtomicWorktreeVolume"), 1, "no forced detach");
 	});
 
+	test("starts no try once a late timer wakes past the 7 seconds, though a try then would detach", async () => {
+		// The first detach finds the volume held; the next would detach it, but the wait before it wakes 7.2 s late.
+		const w = await attached((model) => {
+			model.refusedDetaches[LOCKED] = 1;
+		});
+		const now = performance.now.bind(performance);
+		const clock = vi.spyOn(performance, "now").mockImplementation(() => now() + lateTimer.clockAheadMs);
+		lateTimer.lateByMs = 7_200;
+		try {
+			const error = await rejection(
+				w.controller.unmount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" }),
+			);
+			assert.ok(isSnapshotError(error));
+			assert.equal(error.code, "busy");
+			assert.equal(isUnnamedHolderRefusal(error), true);
+		} finally {
+			clock.mockRestore();
+			lateTimer.lateByMs = 0;
+			lateTimer.clockAheadMs = 0;
+		}
+		assert.equal(scriptsRun(w, "AtomicWorktreeVolume"), 1, "no try after the late wake");
+		assert.deepEqual(w.standIn.read().attached, [w.image]);
+	}, 60_000);
+
 	test("detaches once something Windows doesn't name lets go of the worktree", async () => {
 		// As an antivirus scan or the search indexer holds a volume that was just written: the first detach finds it held.
 		const w = await attached((model) => {
@@ -713,6 +756,19 @@ describe("when a Windows detach that something unnamed holds is tried again", ()
 				wait,
 				`${retry}, ${elapsedMs}, ${lastRunMs}`,
 			);
+		}
+	});
+
+	test("starts a try only while one as long as the last ends within 7 s of the first refusal, also after a late timer", () => {
+		// [ms since the first refusal, ms the last try ran] → whether a try may start now.
+		for (const [elapsedMs, lastRunMs, fits] of [
+			[6_700, 300, true],
+			[6_701, 300, false],
+			[7_000, 0, true],
+			[7_200, 0, false],
+			[0, 7_001, false],
+		] as const) {
+			assert.equal(windowsUnnamedHolderTryFits(elapsedMs, lastRunMs), fits, `${elapsedMs}, ${lastRunMs}`);
 		}
 	});
 });
