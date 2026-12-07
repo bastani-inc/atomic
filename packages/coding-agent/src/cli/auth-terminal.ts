@@ -117,8 +117,9 @@ function readSecret(message: string, signal: AbortSignal, onInterrupt: () => voi
 					heldEsc = false;
 				}, HELD_ESC_MS);
 			}
-			// StdinBuffer keeps a bracketed paste until its end arrives; Ctrl+C or Ctrl+D while one is unfinished still cancels.
-			if (keys.pasting && PROMPT_CANCELS.test(read)) interrupt();
+			// StdinBuffer keeps a bracketed paste, or a terminal report it recognizes, until its end arrives. Ctrl+C or Ctrl+D
+			// in the read cancels all the same: one that StdinBuffer handed on has ended the prompt already.
+			if (PROMPT_CANCELS.test(read)) interrupt();
 		};
 		stdin.setRawMode(true);
 		stdin.on("data", onData);

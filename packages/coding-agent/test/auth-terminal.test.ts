@@ -281,21 +281,26 @@ describe("auth terminal secrets", () => {
 		assert.equal(outcome, "sk-paste");
 	});
 
-	test("Ctrl+C during a bracketed paste whose end has not arrived still interrupts the login", async () => {
-		const { input, controller, interrupt, terminal } = setup();
-		const secret = terminal.secret("API key: ", controller.signal);
-		input.write("\u001b[200~sk-");
-		input.write("\u0003");
-		const outcome = await Promise.race([
-			secret.then(
-				() => "resolved",
-				(error) => (error === controller.signal.reason ? "interrupted" : error),
-			),
-			new Promise((resolve) => setTimeout(() => resolve("still waiting"), 1_000)),
-		]);
-		assert.equal(outcome, "interrupted");
-		assert.equal(interrupt.mock.calls.length, 1);
-	});
+	for (const [what, opener] of [
+		["a bracketed paste", "\u001b[200~sk-"],
+		["a terminal report", "sk-\u001b]11;rgb:00/00/00"],
+	] as const) {
+		test(`Ctrl+C during ${what} whose end has not arrived still interrupts the login`, async () => {
+			const { input, controller, interrupt, terminal } = setup();
+			const secret = terminal.secret("API key: ", controller.signal);
+			input.write(opener);
+			input.write("\u0003");
+			const outcome = await Promise.race([
+				secret.then(
+					() => "resolved",
+					(error) => (error === controller.signal.reason ? "interrupted" : error),
+				),
+				new Promise((resolve) => setTimeout(() => resolve("still waiting"), 1_000)),
+			]);
+			assert.equal(outcome, "interrupted");
+			assert.equal(interrupt.mock.calls.length, 1);
+		});
+	}
 
 	test("Ctrl+C after an unfinished key sequence still interrupts the login", async () => {
 		const { input, controller, interrupt, terminal } = setup();
