@@ -10,19 +10,11 @@ changes that no test can catch because they can't change what Atomic does, with 
   behaviour because the key `on` then holds `undefined`, and every settings layer skips a key whose value is
   `undefined`, the same as a key left out.
 
-## Session tree (`core/session-manager-core.ts`, `core/session-history-index.ts`)
+## Session tree (`core/session-manager-core.ts`)
 
-- session-manager-core.ts sweepLegacySnapshots (the check before the mutation is queued): dropping it, or any part of
-  it, can't change behaviour because the queued mutation checks the same things again on the store current then and
-  returns `undefined`, as the early return does.
 - session-manager-core.ts sweepLegacySnapshots: changing `entry.type !== "session"` to `true`, or `"session"` to `""`,
-  can't change behaviour because the session's header is never a 0.10.31 snapshot entry, so the next test skips it
-  anyway.
-- session-manager-core.ts sweepLegacySnapshots: changing `this.byId.get(entry.id) === entry` to `true` can't change
-  behaviour because a session holds one entry per id: a load keeps the last line with an id, and every append adds the
-  same object to both the entries and the map.
-- session-history-index.ts (the scan for completion intents): changing `entry.type === "custom"` to `true` can't
-  change behaviour because only custom entries are written with the completion intent's custom type.
+  can't change behaviour because `isLegacySnapshotEntry` is true only for an entry whose type is `worktree_snapshot`,
+  so it is false for the session's header either way.
 
 ## Interactive screen (`modes/interactive/interactive-agent-events.ts`)
 

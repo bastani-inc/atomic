@@ -26,7 +26,7 @@ interface Opened {
  */
 async function openWithLegacyEntry(
 	result: LegacySqlSweepResult,
-	options: { readonly withoutLegacyEntry?: boolean } = {},
+	options: { readonly withoutLegacyEntry?: boolean; readonly thenMessageWithItsId?: boolean } = {},
 ): Promise<Opened> {
 	const root = makeTempDirectory("atomic-legacy-sweep-session-");
 	cleanups.push(() => removeTempDirectory(root));
@@ -49,8 +49,25 @@ async function openWithLegacyEntry(
 				snapshotId: "snap-legacy-1",
 			})}\n`,
 		);
+	if (options.thenMessageWithItsId)
+		appendFileSync(
+			file,
+			`${JSON.stringify({
+				type: "message",
+				id: legacyId,
+				parentId: first,
+				timestamp: new Date(2).toISOString(),
+				message: { role: "user", content: "again", timestamp: 2 },
+			})}\n`,
+		);
 	const sessionId = created.getSessionId();
-	const manager = await SessionManager.open(store, sessionId);
+	// Opened whole, so the session holds both lines with that id.
+	const manager = await SessionManager.open(
+		store,
+		sessionId,
+		undefined,
+		options.thenMessageWithItsId ? { history: "full" } : undefined,
+	);
 	await manager.appendMessage({ role: "user", content: "after", timestamp: 3 });
 	const sweeps: string[] = [];
 	store.sweepLegacySession = async (swept: string): Promise<LegacySqlSweepResult> => {
@@ -155,6 +172,31 @@ describe("sweeping a session's snapshot entries from 0.10.31", () => {
 		assert.deepEqual(sweeps, []);
 	});
 
+	test("a sweep asked of a store that has no sweep does nothing, also while the session moves to one that has", async () => {
+		const { manager, store } = await openWithLegacyEntry({
+			tombstonedEntries: 1,
+			sessionsTouched: 1,
+			deletedBlobs: 0,
+		});
+		Object.defineProperty(store, "sweepLegacySession", { value: undefined });
+		const root = makeTempDirectory("atomic-legacy-sweep-sweeping-store-");
+		cleanups.push(() => removeTempDirectory(root));
+		const sweeping = await JsonlSessionStore.open(join(root, "sessions"), { exactDirectory: true });
+		cleanups.push(() => sweeping.close());
+		const sweptThere: string[] = [];
+		sweeping.sweepLegacySession = async (swept: string): Promise<LegacySqlSweepResult> => {
+			sweptThere.push(swept);
+			return { tombstonedEntries: 1, sessionsTouched: 1, deletedBlobs: 0 };
+		};
+
+		const moved = manager.rebindStore(sweeping, false);
+		const swept = manager.sweepLegacySnapshots();
+		await moved;
+
+		assert.equal(await swept, undefined);
+		assert.deepEqual(sweptThere, [], "the sweep was asked of the store the session had then");
+	});
+
 	test("leaves the session's view as it is when the store swept entries the view doesn't hold", async () => {
 		const { manager } = await openWithLegacyEntry(
 			{ tombstonedEntries: 2, sessionsTouched: 1, deletedBlobs: 0, epoch: "after-the-sweep" },
@@ -167,5 +209,19 @@ describe("sweeping a session's snapshot entries from 0.10.31", () => {
 		assert.deepEqual(entryTypes(manager), ["message", "message"]);
 		assert.equal(changeVersion(manager), versionBefore);
 		assert.equal(manager.getHistoryEpoch(), "after-the-sweep");
+	});
+
+	test("in a session whose file gives a later entry the snapshot entry's id, the id still names the later entry", async () => {
+		const { manager, legacyId } = await openWithLegacyEntry(
+			{ tombstonedEntries: 1, sessionsTouched: 1, deletedBlobs: 0 },
+			{ thenMessageWithItsId: true },
+		);
+		assert.deepEqual(entryTypes(manager), ["message", "worktree_snapshot", "message", "message"]);
+		assert.equal(manager.getEntry(legacyId)?.type, "message");
+
+		await manager.sweepLegacySnapshots();
+
+		assert.deepEqual(entryTypes(manager), ["message", "custom:atomic.snapshot.removed", "message", "message"]);
+		assert.equal(manager.getEntry(legacyId)?.type, "message", "the tombstone replaces only the snapshot entry");
 	});
 });
