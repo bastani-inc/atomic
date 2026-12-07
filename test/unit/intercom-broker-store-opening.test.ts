@@ -12,6 +12,7 @@ import {
 	BROKER_STORE_OPEN_DELAY_ENV,
 	BROKER_STORE_PREPARATION_WAIT_ENV,
 } from "../../packages/intercom/broker/crash-points.js";
+import { ENDED_QUEUE_OPEN_WAIT_ENV } from "../../packages/intercom/broker/durable-ended-queue.js";
 import { createMessageReader, writeMessage } from "../../packages/intercom/broker/framing.js";
 import {
 	getBrokerAwayAsksPath,
@@ -388,6 +389,10 @@ test(
 		const { root, agentDir, socketPath } = await startBroker({
 			[BROKER_STORE_OPEN_DELAY_ENV]: "0",
 			[BROKER_STORE_PREPARATION_WAIT_ENV]: String(preparationWaitMs),
+			// The first registration also waits for the wake queue's store to open, a file of its own with its own bound
+			// (ENDED_QUEUE_OPEN_WAIT_MS): on a busy Windows machine creating it took up to 1.5 s. Given up at once here, so
+			// the registration's time is the wait this test is about.
+			[ENDED_QUEUE_OPEN_WAIT_ENV]: "1",
 		});
 		// Another process holds the away-ask file, so the thread's schema write waits for it, in SQLite, for 2 s.
 		const other = new DatabaseSync(getBrokerAwayAsksPath(agentDir));
