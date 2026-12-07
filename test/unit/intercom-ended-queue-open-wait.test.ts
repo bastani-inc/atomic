@@ -4,7 +4,6 @@ import { afterEach, test, vi } from "vitest";
 import {
 	DurableEndedQueue,
 	type DurableEndedQueueHost,
-	ENDED_QUEUE_MARKER_WAIT_MS,
 	ENDED_QUEUE_OPEN_WAIT_ENV,
 	ENDED_QUEUE_OPEN_WAIT_MS,
 	ENDED_QUEUE_TOTAL_WAIT_MS,
@@ -238,7 +237,7 @@ test("a store that opens while the broker writes the marker that gives it up is 
 	assert.notEqual(queue.storeId, "late-store");
 });
 
-test("a marker the disk never finishes writing holds the decision for a bounded time, then the queue is kept in memory", async () => {
+test("a marker the disk never finishes writing holds the decision no longer than its whole wait, then the queue is kept in memory", async () => {
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 	cleanups.push(() => {
 		vi.useRealTimers();
@@ -261,13 +260,13 @@ test("a marker the disk never finishes writing holds the decision for a bounded 
 			decided = true;
 		});
 
-	await vi.advanceTimersByTimeAsync(ENDED_QUEUE_OPEN_WAIT_MS + ENDED_QUEUE_MARKER_WAIT_MS - 1);
-	assert.equal(decided, false, "the decision waits for the marker within the bound");
+	await vi.advanceTimersByTimeAsync(ENDED_QUEUE_TOTAL_WAIT_MS - 1);
+	assert.equal(decided, false, "the decision waits for the marker within the decision's whole wait");
 	await vi.advanceTimersByTimeAsync(1);
-	assert.equal(decided, true, "and no longer");
+	assert.equal(decided, true, "and no longer: the registration's bound holds");
 	assert.equal(queue.durable, false);
 	assert.ok(
-		logs.some((line) => line.includes("marking their store as given up took longer")),
+		logs.some((line) => line.includes("did not finish within its wait")),
 		logs.join("\n"),
 	);
 });

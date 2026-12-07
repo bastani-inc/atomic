@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, test, vi } from "vitest";
@@ -219,6 +219,48 @@ test(
 				),
 			WAIT,
 		);
+	},
+	RESTART_TEST_TIMEOUT_MS,
+);
+
+test(
+	"a broker that keeps the queue in memory without managing to write the marker that says so still has the next broker drop what the store kept: never delivered (#5999)",
+	async () => {
+		const host = new Host();
+		await host.start();
+		const memory = new EndedQueueMemory();
+		const { ownerSession, childName, sender, messageId } = await heldMessage(host, "unmarked", memory);
+		await host.kill();
+		// The next broker can neither open the store (a directory stands where its file was) nor put its marker in place
+		// (a directory stands there too): it keeps the queue in memory, and no marker is written.
+		const store = getBrokerEndedChildQueuePath(host.agentDir);
+		const files = [store, `${store}-wal`, `${store}-shm`].filter((file) => existsSync(file));
+		for (const file of files) renameSync(file, `${file}.saved`);
+		mkdirSync(store);
+		mkdirSync(`${store}.retired`);
+		await host.start();
+		const senderBack = await again(host, "unmarked-sender", sender, { memory });
+		await vi.waitFor(
+			() =>
+				assert.deepEqual(
+					senderBack.lost.map((lost) => lost.messageId),
+					[messageId],
+				),
+			WAIT,
+		);
+		assert.equal(statSync(`${store}.retired`).isDirectory(), true, "no marker was written");
+		await host.kill();
+		// The store is back as the first broker left it, and nothing marks it given up: only the record of which broker
+		// held it last, against the broker that served since, tells the next broker its rows were reported lost.
+		rmSync(store, { recursive: true, force: true });
+		rmSync(`${store}.retired`, { recursive: true, force: true });
+		for (const file of files) renameSync(`${file}.saved`, file);
+		await host.start();
+		const ownerBack = await owner(host, "unmarked", ownerSession);
+		await markEnded(ownerBack, childName, "stopped");
+		const continued = await resume(host, ownerBack, childName);
+		await sleep(SETTLE_MS);
+		assert.deepEqual(continued.received, [], "what its sender was told was lost is never delivered");
 	},
 	RESTART_TEST_TIMEOUT_MS,
 );

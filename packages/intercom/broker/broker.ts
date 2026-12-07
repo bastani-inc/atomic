@@ -2620,16 +2620,17 @@ class IntercomBroker {
       store = await open({ home: router.durableHome, holder: router.brokerId, retire, ...continuity });
     }
     // Too late: this broker gave the store up while it opened, and told (or is telling) its sessions their messages are
-    // kept in memory. Closed before it touches the marker or the holder record, so those still say what was decided.
-    if (this.endedQueueGivenUp) {
+    // kept in memory. Closed before it touches the marker or the holder record, so those still say what was decided. A
+    // broker that no longer owns its directory's records (the directory is gone, or a newer broker took it over) does not
+    // hold the store either: the next broker could not tell it held it.
+    if (this.endedQueueGivenUp || !this.ownsEndedQueueRecords()) {
       await store.close().catch(() => {});
       return undefined;
     }
-    if (retire && this.ownsEndedQueueRecords()) rmSync(marker, { force: true });
+    if (retire) rmSync(marker, { force: true });
     // This broker holds the store now: recorded at once, without the store's write lock, so the next broker can tell it
     // replaced this one (a write to the store can wait on another process's lock, or fail).
     try {
-      if (!this.ownsEndedQueueRecords()) throw new Error("its Intercom directory is no longer this broker's");
       writeFileSync(this.endedQueueHolderRecord(), JSON.stringify({ storeId: store.id, pid: String(process.pid) }), {
         mode: 0o600,
       });
