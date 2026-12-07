@@ -45,11 +45,3 @@ These changes leave every link as it was, but write a row again with the values 
 
 - `relinkSessionEntries`: changing `Number(link.children) !== children` to `true` updates every relinked row's count of children, including a count that is already right.
 - `linkThrough`: changing `first?.seq === null || first?.seq === undefined` to `&&` relinks, from seq 0, a session whose rows through `seq` are all linked. Each row it writes gets the values it holds, and the forks it relinks get theirs.
-
-## Same schema, more DDL
-
-These changes in the setup that runs when the catalog lacks a links object (`buildStatements`, `schemaSetup`) issue a statement for an object that already exists. On SQLite every such statement is `CREATE … IF NOT EXISTS` or `DROP … IF EXISTS`, so nothing changes. On PostgreSQL that setup runs only when the ledger has no record of it, and each trigger comes back with `CREATE OR REPLACE` and the same definition. It is the same schema, but the trigger's DDL takes a lock on the entries table. A test could tell them apart only by watching the DDL.
-
-- `buildStatements`: changing `!existingTables.has(t.sources)` to `true`.
-- `buildStatements`: changing `!existingObjects.has(…)` to `true` for any of the three triggers, or the trigger's name in it to `""`.
-- `schemaSetup`: changing `found.has(legacyTrigger)` to `true` adds `DROP TRIGGER IF EXISTS` for a trigger that isn't there.

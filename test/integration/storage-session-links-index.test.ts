@@ -775,6 +775,25 @@ describe.skipIf(postgresSkipReason !== undefined)("the session links' anchored i
 		});
 	});
 
+	test("a role that may not change the schema sets up a complete links schema the ledger has no record of, without DDL", async () => {
+		await withPostgresDatabase(async (scope) => {
+			const database = await scope.open();
+			await saveSession(database);
+			// As a release before the ledger recorded the links' setup left a complete schema.
+			await database.run("DELETE FROM atomic_migrations WHERE domain = ?", "schema:session-entry-links");
+			await withNonOwner(scope, async (writer) => {
+				const statements: string[] = [];
+				await ensureSessionEntryLinksSchema(recording(writer, statements));
+				assert.deepEqual(
+					statements.filter((sql) => /^\s*(CREATE|DROP|ALTER)\b/i.test(sql)),
+					[],
+					"no DDL for objects that are there",
+				);
+			});
+			assert.ok((await steps(database)).includes("schema:session-entry-links"));
+		});
+	});
+
 	test("building the index answers absent where no session was stored, and not-owner for a role that does not own the table", async () => {
 		await withPostgresDatabase(async (scope) => {
 			assert.equal(await buildHotSessionLinksIndex(await scope.open()), "absent");
