@@ -1,5 +1,7 @@
-import { existsSync, readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { basename, join } from "node:path";
+import { nativeSourcesDigest } from "../packages/natives/scripts/binding-record.ts";
 import { npmSpawnPrefix, spawnSyncCollect } from "./helpers/runtime.js";
 
 /**
@@ -26,12 +28,13 @@ import { npmSpawnPrefix, spawnSyncCollect } from "./helpers/runtime.js";
  * the correct instruction has to live here.
  *
  * Shape borrowed from `can1357/oh-my-pi`'s `packages/natives/native/
- * loader-state.js`: report what was tried, give the exact command for the
- * context you are in, and let a dev tree keep running on a stale binding rather
- * than hard-failing while a rebuild is pending. Two deliberate differences —
- * this runs at test setup rather than load time, so it can repair the missing
- * case instead of only describing it, and staleness is a timestamp comparison
- * because our `.node` carries no embedded version sentinel.
+ * loader-state.js`: report what was tried and give the exact command for the
+ * context you are in. Two deliberate differences — this runs at test setup
+ * rather than load time, so it can repair the missing case instead of only
+ * describing it, and when `<binding>.build.json` shows the loaded `.node` was
+ * built from different sources than this checkout's, setup stops the run up
+ * front with the rebuild command (falling back to a timestamp warning only
+ * when no valid build record matches the binary on disk).
  */
 
 const REPO_ROOT = join(import.meta.dirname, "..");
@@ -39,14 +42,25 @@ const NATIVE_DIR = join(REPO_ROOT, "packages", "natives", "native");
 const NATIVE_ENTRY = join(NATIVE_DIR, "index.js");
 const BUILD_COMMAND = "npm run build --workspace=@bastani/atomic-natives";
 /** Sources whose edit invalidates a compiled binding. */
-const SOURCE_ROOTS = [join(REPO_ROOT, "crates"), join(REPO_ROOT, "packages", "natives", "src")];
+const SOURCE_ROOTS = [join(REPO_ROOT, "crates"), join(REPO_ROOT, "packages", "natives", "scripts")];
 
 function note(lines: readonly string[]): void {
 	process.stderr.write(`\n${lines.join("\n")}\n\n`);
 }
 
+export type LoadedBindingProbe =
+	| { readonly status: "missing" }
+	| {
+			readonly status: "loaded";
+			readonly path: string | null;
+			readonly missing: readonly string[];
+	  };
+
+const SHA256_HEX = /^[0-9a-f]{64}$/u;
+
 /**
- * Whether a binding usable *by this host* is present.
+ * Inspects the binding usable *by this host*: whether it loads, which `.node`
+ * file `index.js` loaded, and which declared exports are missing.
  *
  * Deliberately a load attempt rather than a filename scan. napi-rs resolves a
  * platform-arch-libc triple through roughly seven hundred lines that also cover
@@ -68,22 +82,14 @@ function note(lines: readonly string[]): void {
  *
  * A child pays one short spawn on a path that already spawns a Rust build when
  * the binding is missing, and the orchestrator never touches the addon.
+ *
+ * Probe output is framed with a per-call random marker on its own line so
+ * unrelated stdout from `NODE_OPTIONS` preloads cannot corrupt it, and a probe
+ * that exited 0 is never misread as a load failure.
  */
-function bindingLoads(): boolean {
-	if (!existsSync(NATIVE_ENTRY)) return false;
-	const probe = spawnSyncCollect([process.execPath, "-e", "require(process.argv[1])", NATIVE_ENTRY], {
-		cwd: REPO_ROOT,
-	});
-	return probe.success;
-}
-
-/**
- * Names the generated declarations (`index.d.ts`) promise that the loaded binding doesn't provide: a binding built from
- * older sources (a worktree that kept an old `.node` after new native functions landed). Strong evidence, unlike a
- * timestamp: the product then fails closed on every call to a missing function with messages about the feature, not
- * the build. Checked in a child process for the same reason as `bindingLoads`.
- */
-function missingExports(): string[] {
+export function inspectLoadedBinding(entry = NATIVE_ENTRY, env: NodeJS.ProcessEnv = process.env): LoadedBindingProbe {
+	if (!existsSync(entry)) return { status: "missing" };
+	const marker = `__ATOMIC_NATIVES_PROBE_${randomBytes(8).toString("hex")}__`;
 	const probe = spawnSyncCollect(
 		[
 			process.execPath,
@@ -91,22 +97,97 @@ function missingExports(): string[] {
 			[
 				"const fs = require('node:fs');",
 				"const entry = process.argv[1];",
+				"const marker = process.argv[2];",
 				"const binding = require(entry);",
-				// The declarations name what the binding itself must export; `export type` aliases have no runtime value.
+				"const nodes = [];",
+				"const seen = new Set();",
+				"const collectNodes = (mod) => {",
+				"  if (!mod || seen.has(mod)) return;",
+				"  seen.add(mod);",
+				"  if (typeof mod.filename === 'string' && mod.filename.toLowerCase().endsWith('.node')) nodes.push(mod);",
+				"  for (const child of mod.children || []) collectNodes(child);",
+				"};",
+				"collectNodes(require.cache[require.resolve(entry)]);",
+				"const exact = nodes.filter((mod) => mod.exports === binding);",
+				"let loaded = null;",
+				"if (exact.length === 1) {",
+				"  loaded = exact[0].filename;",
+				"} else if (exact.length === 0 && binding !== null && typeof binding === 'object') {",
+				"  const refKeys = Object.keys(binding).filter((k) => { const v = binding[k]; return typeof v === 'function' || (typeof v === 'object' && v !== null); });",
+				"  if (refKeys.length > 0) {",
+				"    const copied = nodes.filter((mod) => mod.exports !== null && typeof mod.exports === 'object' && refKeys.every((k) => mod.exports[k] === binding[k]));",
+				"    if (copied.length === 1) loaded = copied[0].filename;",
+				"  }",
+				"}",
 				"const typings = entry.replace(/\\.js$/u, '.d.ts');",
-				"const names = [...fs.readFileSync(typings, 'utf8').matchAll(/^export declare (?:function|class|const enum|enum) (\\w+)/gmu)].map((m) => m[1]);",
-				"process.stdout.write(JSON.stringify(names.filter((name) => binding[name] === undefined)));",
+				"const names = fs.existsSync(typings) ? [...fs.readFileSync(typings, 'utf8').matchAll(/^export declare (?:function|class|const enum|enum) (\\w+)/gmu)].map((m) => m[1]) : [];",
+				"fs.writeSync(1, '\\n' + marker + JSON.stringify({ path: loaded, missing: names.filter((name) => binding[name] === undefined) }) + '\\n');",
 			].join(" "),
-			NATIVE_ENTRY,
+			entry,
+			marker,
 		],
-		{ cwd: REPO_ROOT },
+		{ cwd: REPO_ROOT, env },
 	);
-	if (!probe.success) return [];
+	if (!probe.success) return { status: "missing" };
+	const framed = probe.stdout
+		.toString()
+		.split(/\r?\n/u)
+		.find((line) => line.startsWith(marker));
+	if (framed === undefined) return { status: "loaded", path: null, missing: [] };
 	try {
-		return JSON.parse(probe.stdout.toString()) as string[];
+		const parsed = JSON.parse(framed.slice(marker.length)) as { path?: unknown; missing?: unknown };
+		if (
+			(parsed.path !== null && typeof parsed.path !== "string") ||
+			!Array.isArray(parsed.missing) ||
+			!parsed.missing.every((name) => typeof name === "string")
+		) {
+			return { status: "loaded", path: null, missing: [] };
+		}
+		return { status: "loaded", path: parsed.path, missing: parsed.missing };
 	} catch {
-		return [];
+		return { status: "loaded", path: null, missing: [] };
 	}
+}
+
+export type RecordedSources = "these" | "others" | "unknown";
+
+function fileSha256(file: string): string | undefined {
+	try {
+		return createHash("sha256").update(readFileSync(file)).digest("hex");
+	} catch {
+		return undefined;
+	}
+}
+
+export function recordedSources(bindingPath: string, sourcesDigest: () => string): RecordedSources {
+	const name = basename(bindingPath);
+	let parsed: { binding?: unknown; sha256?: unknown; sources?: unknown };
+	try {
+		parsed = JSON.parse(readFileSync(`${bindingPath}.build.json`, "utf8")) as {
+			binding?: unknown;
+			sha256?: unknown;
+			sources?: unknown;
+		};
+	} catch {
+		return "unknown";
+	}
+	if (
+		parsed === null ||
+		typeof parsed !== "object" ||
+		parsed.binding !== name ||
+		typeof parsed.sha256 !== "string" ||
+		!SHA256_HEX.test(parsed.sha256) ||
+		typeof parsed.sources !== "string" ||
+		!SHA256_HEX.test(parsed.sources)
+	) {
+		return "unknown";
+	}
+	if (fileSha256(bindingPath) !== parsed.sha256) return "unknown";
+	return parsed.sources === sourcesDigest() ? "these" : "others";
+}
+
+export function otherSourcesMessage(name: string): string {
+	return `The native addon ${name} was built from other sources than this checkout's, so the tests would run old native code. Rebuild it, then run the tests again: ${BUILD_COMMAND}`;
 }
 
 /** Newest mtime across Rust sources, or 0 when none can be read. */
@@ -150,18 +231,20 @@ function bindingFiles(): string[] {
 }
 
 export default function setup(): void {
-	if (bindingLoads()) {
-		const missing = missingExports();
-		if (missing.length > 0) {
+	const loaded = inspectLoadedBinding();
+	if (loaded.status === "loaded") {
+		if (loaded.missing.length > 0) {
 			throw new Error(
-				`The native addon is older than the sources: it lacks ${missing.join(", ")}, which the code calls. ` +
+				`The native addon is older than the sources: it lacks ${loaded.missing.join(", ")}, which the code calls. ` +
 					`Rebuild it, then run the tests again: ${BUILD_COMMAND}`,
 			);
 		}
-		// Stale is a warning, never a rebuild and never a failure. A timestamp is
-		// weaker evidence than a version sentinel -- `git checkout` rewrites
-		// mtimes, so this can cry wolf after a branch switch -- and blocking a
-		// suite on weak evidence is worse than running one build too few.
+		if (loaded.path !== null) {
+			const sources = recordedSources(loaded.path, () => nativeSourcesDigest(REPO_ROOT));
+			if (sources === "others") throw new Error(otherSourcesMessage(basename(loaded.path)));
+			if (sources === "these") return;
+		}
+		// Without a matching build record, fall back to the timestamp warning.
 		const newestSource = newestSourceMtime();
 		const stale = bindingFiles().filter((binding) => {
 			try {
@@ -226,7 +309,7 @@ export default function setup(): void {
 		);
 	}
 
-	if (!bindingLoads()) {
+	if (inspectLoadedBinding().status !== "loaded") {
 		throw new Error(
 			`${BUILD_COMMAND} reported success but produced no binding this host can load in ${NATIVE_DIR}. Run it directly to see why.`,
 		);
