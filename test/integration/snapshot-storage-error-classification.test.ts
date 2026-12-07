@@ -1292,6 +1292,22 @@ describe("snapshot storage error classification", () => {
 			await store.close();
 		});
 
+		it("doesn't take another authentication refusal that only mentions the request date for this machine's clock", async () => {
+			const srv = await startHttpServer(async (req, res) => {
+				await drain(req);
+				res.writeHead(403, { "content-type": "application/xml", "x-ms-error-code": "AuthenticationFailed" });
+				res.end(
+					'<?xml version="1.0" encoding="utf-8"?><Error><Code>AuthenticationFailed</Code><Message>Server failed to authenticate the request.</Message><AuthenticationErrorDetail>Signature did not match. String to sign used was GET Request date header too old x-ms-date.</AuthenticationErrorDetail></Error>',
+				);
+			});
+			closers.push(srv.close);
+			const store = await openAzure(srv.url);
+			const refusal = await rejection(() => store.get("manifests/a.json"));
+			assert.ok(isStoreError("credentials-invalid", false)(refusal), shown(refusal));
+			assert.doesNotMatch(shown(refusal), /clock/u);
+			await store.close();
+		});
+
 		it("keeps Azure's authentication detail out of a refusal and an expiry, and their causes", async () => {
 			const detailed = (code: string, message: string, detail: string) =>
 				startHttpServer(async (req, res) => {

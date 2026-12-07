@@ -332,14 +332,15 @@ function isExplicitlyExpiredAzureError(error: unknown): boolean {
 	);
 }
 
-/** Azure's answer to a request whose date is too far from the server's clock ("Request date header too old"). */
+/**
+ * Azure's answer to a request whose date is too far from the server's clock: a 403 `AuthenticationFailed` whose
+ * AuthenticationErrorDetail starts with "Request date header too old". The phrase elsewhere, such as in the string to
+ * sign that a signature refusal echoes, doesn't count.
+ */
 function isClockSkewAzureError(error: unknown): boolean {
 	const err = error as AzureHttpError | undefined;
-	return (
-		err?.statusCode === 403 &&
-		err.errorCode === "AuthenticationFailed" &&
-		azureAnswerText(err).includes("request date header too old")
-	);
+	if (err?.statusCode !== 403 || err.errorCode !== "AuthenticationFailed") return false;
+	return /^request date header too old(?::|$)/iu.test((azureAuthDetails.get(err) ?? "").trim());
 }
 
 /** Azure's answer to a SAS whose signature or fields are wrong, as opposed to an expired one. */
