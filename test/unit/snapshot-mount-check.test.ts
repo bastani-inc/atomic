@@ -130,15 +130,23 @@ describe.skipIf(process.platform === "win32")("checking that this machine can mo
 	it("reports ok only after it made, mounted and detached a test image, and leaves nothing behind", async () => {
 		const dir = imageDir();
 		const { controller, steps, mounted } = recordingController();
+		let deviceReads = 0;
+		const counted: SnapshotMountController = {
+			...controller,
+			async attachedDevices(imagePath) {
+				deviceReads += 1;
+				return controller.attachedDevices!(imagePath);
+			},
+		};
 		const started = performance.now();
-		const result = await checkSnapshotMounting({ imageDir: dir, mountController: controller });
+		const result = await checkSnapshotMounting({ imageDir: dir, mountController: counted });
 		const elapsed = performance.now() - started;
 		assert.deepEqual(steps, ["createImage", "mount", "unmount"]);
 		assert.equal(result.ok, true);
 		assert.equal(result.message, `Made, mounted and detached a test disk image in "${dir}".`);
 		assert.equal(result.code, undefined);
 		assert.ok(result.ms >= 0 && result.ms <= Math.ceil(elapsed), `took ${result.ms} ms of the ${elapsed} ms it ran`);
-		assert.ok(result.ms < 1500, `waited ${result.ms} ms though no device lingered`);
+		assert.equal(deviceReads, 1, "no device lingered, so it didn't wait for one");
 		assert.equal(mounted.size, 0);
 		assert.deepEqual(leftovers(dir), []);
 		assert.equal((statSync(dir).mode & 0o777).toString(8), "700", "the image folder it made is private");
@@ -514,14 +522,12 @@ describe.skipIf(process.platform === "win32")("checking that this machine can mo
 			assert.deepEqual(steps, ["mount", "unmount", "unmount"], `${shows}: detached once more before it gave up`);
 			assert.equal(leftovers(dir).length, 1, shows);
 			const folder = join(dir, leftovers(dir)[0]!);
-			assert.match(
-				result.message,
-				new RegExp(
-					`^Atomic can't detach worktree images here: the test image stayed in use after it was detached\\. The test image is still mounted at "${escapeRegExp(join(folder, "mnt"))}", so Atomic left "${escapeRegExp(folder)}" as it is\\. `,
-					"u",
-				),
-				shows,
-			);
+			const mnt = join(folder, "mnt");
+			const said =
+				shows === "another device"
+					? `Atomic can't detach worktree images here: the test image stayed in use after it was detached. The test image is still mounted at "${mnt}"`
+					: `Atomic can't tell whether worktree images detach here. The test image may still be mounted at "${mnt}" (Atomic couldn't read the folder)`;
+			assert.ok(result.message.startsWith(`${said}, so Atomic left "${folder}" as it is. `), result.message);
 		}
 	});
 
@@ -538,9 +544,12 @@ describe.skipIf(process.platform === "win32")("checking that this machine can mo
 		assert.equal(kept.ok, false);
 		assert.deepEqual(stillThere.steps, ["createImage", "mount", "unmount", "unmount"]);
 		assert.equal(leftovers(dir).length, 1);
-		assert.match(
+		const keptFolder = join(dir, leftovers(dir)[0]!);
+		assert.ok(
+			kept.message.startsWith(
+				`Atomic can't tell whether worktree images detach here. The test image may still be mounted at "${join(keptFolder, "mnt")}" (Atomic couldn't ask the mount controller whether it is), so Atomic left "${keptFolder}" as it is. `,
+			),
 			kept.message,
-			/^Atomic can't detach worktree images here: the test image stayed in use after it was detached\. The test image is still mounted at /u,
 		);
 
 		const takenAway = recordingController();
@@ -839,7 +848,7 @@ describe.skipIf(process.platform !== "win32")("checking mounting on Windows", ()
 			message.includes(
 				leftOnWindows(
 					withFolder.folder,
-					`is still mounted at "${withFolder.mountPoint}"`,
+					`may still be mounted at "${withFolder.mountPoint}" (Atomic couldn't ask Windows whether it is)`,
 					dismountCommand(withFolder.imagePath),
 				),
 			),

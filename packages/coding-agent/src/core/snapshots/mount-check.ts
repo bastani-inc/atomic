@@ -39,33 +39,46 @@ const REFUSAL_CODES: ReadonlySet<string> = new Set(["state-folder-not-private", 
 /** The size of the test image: sparse, so it takes almost no disk space, and large enough for every format's minimum. */
 const CHECK_IMAGE_BYTES = 512 * 1024 * 1024;
 
+/** A folder Atomic couldn't read counts as one a volume may be mounted at. */
+const UNREADABLE_FOLDER = { folderMounted: true, guess: "Atomic couldn't read the folder" } as const;
+
 /**
  * Whether a volume may be mounted at `mountPoint`: the folder is on another device than the one that holds it, or the
- * controller says so. When neither can be read, it answers yes, so nothing is removed from under a mounted volume.
+ * controller says so. A folder that can't be read, or a controller that can't answer, counts as mounted, so nothing is
+ * removed from under a mounted volume, and `guess` says why it is only a guess.
  */
-async function mayBeMounted(controller: SnapshotMountController, mountPoint: string): Promise<boolean> {
+async function mayBeMounted(
+	controller: SnapshotMountController,
+	mountPoint: string,
+): Promise<Pick<Attachment, "folderMounted" | "guess">> {
 	const shown = await folderDevice(mountPoint);
-	if (shown !== "same") return shown === "other";
-	if (typeof controller.isMounted !== "function") return false;
-	return await controller.isMounted(mountPoint).catch(() => true);
+	if (shown === "unreadable") return UNREADABLE_FOLDER;
+	if (shown !== "same") return { folderMounted: shown === "other" };
+	if (typeof controller.isMounted !== "function") return { folderMounted: false };
+	return await controller.isMounted(mountPoint).then(
+		(folderMounted) => ({ folderMounted }),
+		() => ({ folderMounted: true, guess: "Atomic couldn't ask the mount controller whether it is" }),
+	);
 }
 
 /**
- * What the folder itself says: it's on another device than the folder that holds it, or can't be read (`other`, as
- * good as mounted), it's gone (`missing`), or it's on the same device (`same`, which settles nothing).
+ * What the folder itself says: it's on another device than the folder that holds it (`other`), it can't be read
+ * (`unreadable`), it's gone (`missing`), or it's on the same device (`same`, which settles nothing).
  */
-async function folderDevice(mountPoint: string): Promise<"other" | "missing" | "same"> {
+async function folderDevice(mountPoint: string): Promise<"other" | "unreadable" | "missing" | "same"> {
 	try {
 		const [folder, holder] = await Promise.all([stat(mountPoint), stat(dirname(mountPoint))]);
 		return folder.dev !== holder.dev ? "other" : "same";
 	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "other";
+		return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable";
 	}
 }
 
 /** Where a test image may still be in use: mounted at its folder, and the devices it is attached as. */
 interface Attachment {
 	readonly folderMounted: boolean;
+	/** Why `folderMounted` is only a guess: what Atomic couldn't read or ask, in words for a person. */
+	readonly guess?: string;
 	/** The devices the image is attached as; `undefined` when that can't be told. */
 	readonly devices: readonly string[] | undefined;
 }
@@ -80,14 +93,14 @@ async function attachmentOf(
 	mountPoint: string,
 	detached: boolean,
 ): Promise<Attachment> {
-	const folderMounted = await mayBeMounted(controller, mountPoint);
+	const folder = await mayBeMounted(controller, mountPoint);
 	const devices =
 		typeof controller.attachedDevices === "function"
 			? await controller.attachedDevices(imagePath).catch(() => undefined)
 			: detached
 				? []
 				: undefined;
-	return { folderMounted, devices };
+	return { ...folder, devices };
 }
 
 type AttachmentReader = (imagePath: string, mountPoint: string, detached: boolean) => Promise<Attachment>;
@@ -95,14 +108,15 @@ type AttachmentReader = (imagePath: string, mountPoint: string, detached: boolea
 /**
  * `attachmentOf` for the built-in Windows controller, with its two PowerShell questions (`isMounted` and
  * `attachedDevices`) asked in one run, since each run takes seconds. A question PowerShell couldn't answer counts as
- * it does there: a folder that may show a volume, and devices that can't be told.
+ * it does there: a folder that may show a volume (Windows couldn't be asked), and devices that can't be told.
  */
 async function windowsAttachmentOf(imagePath: string, mountPoint: string): Promise<Attachment> {
 	const [shown, state] = await Promise.all([folderDevice(mountPoint), readWindowsAttachment(imagePath, mountPoint)]);
-	return {
-		folderMounted: shown === "same" ? state.folderMounted !== false : shown === "other",
-		devices: state.devices,
-	};
+	if (shown === "unreadable") return { ...UNREADABLE_FOLDER, devices: state.devices };
+	if (shown !== "same") return { folderMounted: shown === "other", devices: state.devices };
+	return state.folderMounted === undefined
+		? { folderMounted: true, guess: "Atomic couldn't ask Windows whether it is", devices: state.devices }
+		: { folderMounted: state.folderMounted, devices: state.devices };
 }
 
 const inUse = (attachment: Attachment): boolean =>
@@ -141,7 +155,10 @@ function leftAttachedText(staging: Staging, attachment: Attachment, which = "The
 	let where: string;
 	let fix: string;
 	if (attachment.folderMounted) {
-		where = `is still mounted at "${mountPoint}"`;
+		where =
+			attachment.guess === undefined
+				? `is still mounted at "${mountPoint}"`
+				: `may still be mounted at "${mountPoint}" (${attachment.guess})`;
 		fix =
 			process.platform === "win32"
 				? `Detach it with \`Dismount-DiskImage -ImagePath ${quoteShellWord(imagePath, "win32")}\``
@@ -263,23 +280,24 @@ export async function checkSnapshotMounting(options: {
 	}
 	if (staging !== undefined && left === undefined)
 		await rm(staging.folder, { recursive: true, force: true }).catch(() => {});
-	const stillMounted = left !== undefined;
 
 	const earlierText = earlierLeft.map((text) => ` ${text}`).join("");
-	if (failure === undefined && !stillMounted) {
-		return {
-			ok: true,
-			ms: ms(),
-			message: `Made, mounted and detached a test disk image in "${options.imageDir}".${earlierText}`,
-		};
-	}
 	const leftText = (left !== undefined && staging !== undefined ? leftAttachedText(staging, left) : "") + earlierText;
 	if (failure === undefined) {
+		if (left === undefined) {
+			return {
+				ok: true,
+				ms: ms(),
+				message: `Made, mounted and detached a test disk image in "${options.imageDir}".${earlierText}`,
+			};
+		}
+		// It says the image stayed in use only when a folder or a device showed it; a guess says it can't tell.
+		const seenInUse = (left.folderMounted && left.guess === undefined) || (left.devices?.length ?? 0) > 0;
 		return {
 			ok: false,
 			ms: ms(),
 			code: "io",
-			message: `Atomic can't detach worktree images here: the test image stayed in use after it was detached. ${leftText.trim()}`,
+			message: `${seenInUse ? "Atomic can't detach worktree images here: the test image stayed in use after it was detached." : "Atomic can't tell whether worktree images detach here."} ${leftText.trim()}`,
 		};
 	}
 	// A refusal already gives its own fix; a container's flags only help a mount command's own error.

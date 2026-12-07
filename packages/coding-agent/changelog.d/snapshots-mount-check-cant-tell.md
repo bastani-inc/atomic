@@ -1,0 +1,3 @@
+### Fixed
+
+- The mount check that `atomic snapshots on` and `atomic snapshots status --check` run no longer says a test image "is still mounted" when it only couldn't find out. When Windows (PowerShell) or a mount controller can't say whether a volume shows at the test image's folder, or the folder can't be read, it says the image "may still be mounted at …" and why ("Atomic couldn't ask Windows whether it is"), keeps the folder and gives the same detach command. A check whose own test image is only possibly still mounted starts with "Atomic can't tell whether worktree images detach here." instead of saying the image stayed in use.
