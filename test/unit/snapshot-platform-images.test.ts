@@ -966,7 +966,7 @@ describe("worktree images on Windows", () => {
 	);
 
 	test.skipIf(!isElevatedWindows())(
-		"a read-only check whose process is killed while the image is attached leaves it detached",
+		"a read-only check whose process is killed while the image is attached leaves it detached, and the worktree mounts writable",
 		{ timeout: 180_000 },
 		async () => {
 			const root = makeTempDir("atomic-windows-ro-killed-");
@@ -1026,6 +1026,14 @@ describe("worktree images on Windows", () => {
 			while (attached() !== "False" && Date.now() < deadline)
 				await new Promise((resolve) => setTimeout(resolve, 500));
 			assert.equal(attached(), "False");
+
+			// So the worktree mounts again writable, not on the read-only attach a killed check would have left.
+			const controller = createDefaultMountController("win32");
+			const worktree = join(root, "worktree");
+			await controller.mount({ imagePath, mountPoint: worktree, format: "vhdx-ntfs" });
+			unmountLater(imagePath, worktree);
+			writeFileSync(join(worktree, "after-the-kill.txt"), "written");
+			assert.equal(readFileSync(join(worktree, "after-the-kill.txt"), "utf8"), "written");
 		},
 	);
 
