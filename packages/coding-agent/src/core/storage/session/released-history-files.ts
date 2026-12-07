@@ -350,8 +350,17 @@ const swept = new Set<string>();
 /** In-flight sweeps by resolved agent directory, so an explicit sweep waits for and follows an earlier background one. */
 const inFlightSweeps = new Map<string, Promise<void>>();
 
+function resolveSweepTarget(agentDir: string): string | undefined {
+	try {
+		return resolve(agentDir);
+	} catch {
+		return undefined;
+	}
+}
+
 function runSweep(agentDir: string): Promise<void> {
-	const target = resolve(agentDir);
+	const target = resolveSweepTarget(agentDir);
+	if (target === undefined) return Promise.resolve();
 	const previous = inFlightSweeps.get(target);
 	const current = (previous ?? Promise.resolve()).then(() => sweep(target));
 	const settled = current.catch(() => {});
@@ -364,8 +373,8 @@ function runSweep(agentDir: string): Promise<void> {
 
 /** Sweeps `agentDir` in the background, once for this thread; see {@link sweepReleasedHistory}. */
 export function sweepReleasedHistoryOnce(agentDir: string): void {
-	const target = resolve(agentDir);
-	if (swept.has(target)) return;
+	const target = resolveSweepTarget(agentDir);
+	if (target === undefined || swept.has(target)) return;
 	swept.add(target);
 	void runSweep(target).catch(() => {});
 }

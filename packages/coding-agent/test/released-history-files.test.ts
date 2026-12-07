@@ -847,3 +847,21 @@ test.skipIf(process.platform !== "linux")(
 		}
 	},
 );
+
+test.skipIf(process.platform === "win32")(
+	"relative agentDir sweeps skip cleanly without throwing or rejecting when cwd was deleted",
+	async () => {
+		const gone = join(root, "deleted-cwd");
+		fs.mkdirSync(gone, { recursive: true });
+		const module = await owner("702");
+		const originalCwd = process.cwd();
+		try {
+			process.chdir(gone);
+			fs.rmdirSync(gone);
+			assert.doesNotThrow(() => module.sweepReleasedHistoryOnce("rel-agent"));
+			await assert.doesNotReject(module.sweepReleasedHistory("rel-agent"));
+		} finally {
+			process.chdir(originalCwd);
+		}
+	},
+);
