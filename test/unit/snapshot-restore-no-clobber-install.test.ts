@@ -1,5 +1,14 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -132,6 +141,17 @@ async function refusal(run: Promise<unknown>): Promise<SnapshotError> {
 	return error;
 }
 
+/**
+ * Puts another file with the same bytes at `path` and returns them. The original is kept at `keepAt`, so the new file
+ * can't be given its inode.
+ */
+function replaceWithCopy(path: string, keepAt: string) {
+	const bytes = readFileSync(path);
+	renameSync(path, keepAt);
+	writeFileSync(path, bytes);
+	return bytes;
+}
+
 const asideNames = (imagePath: string) =>
 	readdirSync(dirname(imagePath)).filter((name) => name.startsWith(".atomic-restore-prev-"));
 
@@ -158,10 +178,7 @@ describe("a restore installs the new image only where nothing else is at its pat
 			code: "ENOTSUP",
 			before: () => {
 				const [aside] = asideNames(env.imageB);
-				const path = join(dirname(env.imageB), aside!);
-				const bytes = readFileSync(path);
-				rmSync(path);
-				writeFileSync(path, bytes);
+				replaceWithCopy(join(dirname(env.imageB), aside!), join(env.root, "original-aside.img"));
 			},
 		};
 		const error = await refusal(restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }));
@@ -186,9 +203,7 @@ describe("a restore installs the new image only where nothing else is at its pat
 			code: "ENOTSUP",
 			before: () => {
 				aside = join(dirname(env.imageB), asideNames(env.imageB)[0]!);
-				replacement = readFileSync(aside);
-				rmSync(aside);
-				writeFileSync(aside, replacement);
+				replacement = replaceWithCopy(aside, join(env.root, "original-aside.img"));
 				// Were the restore to move that file to the image's path and look at it there, another program would take
 				// the name aside first, so the file could not go back.
 				io.lstatOf = {
