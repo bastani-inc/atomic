@@ -304,6 +304,28 @@ interface BucketSlice {
 const MAX_SPLIT_IN_FLIGHT_BYTES = 256 * 1024 * 1024;
 
 /**
+ * Waits until `bytes` more fit within MAX_SPLIT_IN_FLIGHT_BYTES held by chunk rebuilds in this process, counting them
+ * held until the returned release is called. One request larger than the cap runs alone.
+ */
+const holdRebuildBytes = (() => {
+	let held = 0;
+	const waiting: Array<() => void> = [];
+	const wake = (): void => {
+		while (waiting.length > 0) waiting.shift()!();
+	};
+	return async (bytes: number): Promise<() => void> => {
+		while (held > 0 && held + bytes > MAX_SPLIT_IN_FLIGHT_BYTES) {
+			await new Promise<void>((resolve) => waiting.push(resolve));
+		}
+		held += bytes;
+		return () => {
+			held -= bytes;
+			wake();
+		};
+	};
+})();
+
+/**
  * Splits a raw `BDIFFv1\0` file into fixed logical `chunkSizeBytes` bucket chunks, reusing
  * already-stored chunks from `previousChunks` whenever `(rawSha256, encoding)` matches so
  * unchanged regions are neither re-compressed nor re-uploaded across generations.
@@ -493,26 +515,32 @@ export async function materializeSingleChunkFromBdiff(
 			rem -= take;
 		}
 	}
-	const rawBuf = Buffer.alloc(chunk.rawBytes);
-	const handle = await open(rawBdiffPath, "r");
+	// The chunk's bytes and their compressed copy are held until written: as many rebuilds at once as a split runs.
+	const release = await holdRebuildBytes(2 * chunk.rawBytes + 1024 * 1024);
 	try {
-		let dstPos = 0;
-		for (const s of slices) {
-			await readFully(handle, rawBuf, dstPos, s.range.length, s.srcFileOffset, BDIFF_RANGE_EOF);
-			dstPos += s.range.length;
+		const rawBuf = Buffer.alloc(chunk.rawBytes);
+		const handle = await open(rawBdiffPath, "r");
+		try {
+			let dstPos = 0;
+			for (const s of slices) {
+				await readFully(handle, rawBuf, dstPos, s.range.length, s.srcFileOffset, BDIFF_RANGE_EOF);
+				dstPos += s.range.length;
+			}
+		} finally {
+			await handle.close();
 		}
+		const storedBuf =
+			chunk.encoding === "zstd"
+				? ((await zstdCompressAsync(rawBuf, {
+						params: { [zlibConstants.ZSTD_c_compressionLevel]: DEFAULT_ZSTD_LEVEL },
+					})) as Buffer)
+				: rawBuf;
+		const outPath = join(tempDir, `rebuilt-chunk-${chunk.bucket}-${randomUUID()}.bin`);
+		await writeFile(outPath, storedBuf, { mode: 0o600 });
+		return outPath;
 	} finally {
-		await handle.close();
+		release();
 	}
-	const storedBuf =
-		chunk.encoding === "zstd"
-			? ((await zstdCompressAsync(rawBuf, {
-					params: { [zlibConstants.ZSTD_c_compressionLevel]: DEFAULT_ZSTD_LEVEL },
-				})) as Buffer)
-			: rawBuf;
-	const outPath = join(tempDir, `rebuilt-chunk-${chunk.bucket}-${randomUUID()}.bin`);
-	await writeFile(outPath, storedBuf, { mode: 0o600 });
-	return outPath;
 }
 
 /** Most buckets downloaded at once: from a cloud VM, 16 parallel requests reach about 0.5 GB/s and 64 about 1.4 GB/s. */
