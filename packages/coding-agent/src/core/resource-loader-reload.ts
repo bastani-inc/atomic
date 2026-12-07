@@ -2,10 +2,10 @@ import { stat } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { yieldToEventLoopIfSlow } from "../utils/event-loop.ts";
 import { pathExists as exists } from "../utils/path-exists.ts";
-import { isLocalPath, resolvePath } from "../utils/paths.ts";
+import { canonicalizePathAsync, isLocalPath, resolvePath } from "../utils/paths.ts";
 import { BUILTIN_PACKAGE_DIR_NAMES } from "./builtin-install-layout.ts";
 import { getAllBuiltinPackageLocations, getMandatoryBuiltinExtensionPaths } from "./builtin-packages.ts";
-import { canonicalizeBuiltinOrPathAsync, getOrMapBuiltinSkillPath } from "./builtin-resource-cache.ts";
+import { getOrMapBuiltinSkillPath } from "./builtin-resource-cache.ts";
 import type { ResourceDiagnostic } from "./diagnostics.ts";
 import { filterSupersededHerdrIntegrationPaths } from "./extensions/herdr-file-integration.ts";
 import { clearExtensionCache, createExtensionRuntime, setExtensionRuntimeEventBus } from "./extensions/loader.ts";
@@ -66,7 +66,7 @@ async function resolveDisabledBuiltinRoots(disabled: Set<string>): Promise<strin
 	return Promise.all(
 		getAllBuiltinPackageLocations()
 			.filter((location) => disabled.has(location.distDirName))
-			.map((location) => canonicalizeBuiltinOrPathAsync(location.packageDir)),
+			.map((location) => canonicalizePathAsync(location.packageDir)),
 	);
 }
 
@@ -81,7 +81,7 @@ export async function filterDisabledBuiltinPaths(
 		paths.map(async (path) => {
 			if (path.startsWith(BUILTIN_PATH_PREFIX)) return !disabled.has(path.slice(BUILTIN_PATH_PREFIX.length));
 			if (resolvedRoots.length === 0) return true;
-			const canonicalPath = await canonicalizeBuiltinOrPathAsync(path);
+			const canonicalPath = await canonicalizePathAsync(path);
 			return !resolvedRoots.some((root) => isInside(root, canonicalPath));
 		}),
 	);
@@ -170,11 +170,11 @@ async function insideRequestedPackages<T>(
 	const requestedRoots = await Promise.all(
 		getAllBuiltinPackageLocations()
 			.filter((location) => requestedPackages.has(location.distDirName))
-			.map((location) => canonicalizeBuiltinOrPathAsync(location.packageDir)),
+			.map((location) => canonicalizePathAsync(location.packageDir)),
 	);
 	const kept = await Promise.all(
 		items.map(async (item) => {
-			const canonicalPath = await canonicalizeBuiltinOrPathAsync(pathOf(item));
+			const canonicalPath = await canonicalizePathAsync(pathOf(item));
 			return requestedRoots.some((root) => isInside(root, canonicalPath));
 		}),
 	);
@@ -473,6 +473,7 @@ export async function prepareDefaultResourceLoaderReload(
 			state.appendSystemPromptSourcePaths = appendSystemPromptSourcePaths;
 			state.loaded = true;
 			state.deferredInitialLoad = true;
+			state.deferredExtensions = options.deferExtensions === true;
 			state.deferredInitialSettings = {
 				projectTrusted: state.settingsManager.isProjectTrusted(),
 				globalSettings: state.settingsManager.getGlobalSettings(),
@@ -837,6 +838,7 @@ export async function prepareDefaultResourceLoaderReload(
 		state.appendSystemPromptSourcePaths = promptFilesIoRes.value.appendSystemPromptSourcePaths;
 		state.loaded = true;
 		state.deferredInitialLoad = false;
+		state.deferredExtensions = options?.deferExtensions === true;
 		state.deferredInitialSettings = undefined;
 		await yieldToEventLoopIfSlow(assetsStartedAt);
 	};

@@ -220,6 +220,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	private lastThemePaths: string[];
 	private loaded: boolean;
 	private deferredInitialLoad: boolean;
+	private deferredExtensions: boolean;
 	private deferredInitialSettings?: DeferredStartupSettingsSnapshot;
 	private loadOptions?: ResourceLoaderReloadOptions;
 
@@ -319,6 +320,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.lastThemePaths = [];
 		this.loaded = false;
 		this.deferredInitialLoad = false;
+		this.deferredExtensions = false;
 		this.touchInternalFieldsForSplit();
 		if (Object.getOwnPropertyDescriptor(options, dedicatedSessionLoader)?.value === true) {
 			sessionLifecycleScopes.set(this, {});
@@ -583,7 +585,8 @@ export class DefaultResourceLoader implements ResourceLoader {
 
 	/** @internal Whether this loaded default loader already contains the exact builtin packages for `builtins`. */
 	coversLoadedBuiltins(builtins: Partial<Record<AtomicBuiltin, boolean>> | undefined): boolean {
-		if (!this.loaded || this.deferredInitialLoad) return false;
+		if (!this.loaded || this.deferredInitialLoad || this.deferredExtensions) return false;
+		if (this.loadOptions?.deferProjectTrust !== undefined) return false;
 		if (this.noExtensions || this.noBuiltinExtensions || this.noSkills || this.noPromptTemplates || this.noThemes) {
 			return false;
 		}
@@ -853,6 +856,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.lastThemePaths = candidate.lastThemePaths;
 		this.loaded = candidate.loaded;
 		this.deferredInitialLoad = candidate.deferredInitialLoad;
+		this.deferredExtensions = candidate.deferredExtensions;
 		this.deferredInitialSettings = candidate.deferredInitialSettings;
 	}
 
@@ -873,6 +877,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		void this.extensionThemeSourceInfos;
 		void this.loaded;
 		void this.deferredInitialLoad;
+		void this.deferredExtensions;
 		void this.deferredInitialSettings;
 	}
 }

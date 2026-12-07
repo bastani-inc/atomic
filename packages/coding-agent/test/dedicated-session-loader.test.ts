@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it, vi } from "vitest";
 import { getFixtureModel } from "../../../test/helpers/catalog-model-fixtures.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { getBuiltinPackagePaths } from "../src/core/builtin-packages.ts";
+import { canonicalizeBuiltinOrPathAsync } from "../src/core/builtin-resource-cache.ts";
 import { clearExtensionCache } from "../src/core/extensions/loader.ts";
 import type { ExtensionFactory } from "../src/core/extensions/types.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
@@ -19,6 +20,7 @@ import { createAgentSession } from "../src/core/sdk.ts";
 import { sessionLifecycleCreation, sessionLifecycleScopes } from "../src/core/session-lifecycle-scope.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import { loadSkillsAsync } from "../src/core/skills-async.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -541,4 +543,131 @@ describe("dedicated session resource loader reuse and bundled asset cache", () =
 		await third.reload({ useLoadedSettings: true });
 		assert.equal(resolveSourcesSpy.mock.calls.length, callsAfterFirst + 1);
 	}, 60_000);
+
+	it("does not claim coversLoadedBuiltins after reload({ deferExtensions: true })", async () => {
+		const { cwd, agentDir } = makeTempDirs();
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager: SettingsManager.inMemory(),
+			builtinPackagePaths: getBuiltinPackagePaths({ intercom: false }),
+			disabledBuiltinExtensions: ["intercom"],
+		});
+		await loader.reload({ deferExtensions: true });
+		assert.equal(loader.coversLoadedBuiltins({ intercom: false }), false);
+	});
+
+	it("never process-caches linked project or user skills that resolve outside shipped builtin roots", async () => {
+		const { root, cwd, agentDir } = makeTempDirs();
+		const pkgDir = join(root, "override-pkg");
+		const intercomRoot = join(pkgDir, "dist", "builtin", "intercom");
+		const builtinSkillsDir = join(intercomRoot, "skills");
+		const projectDirSkill = join(cwd, "linked-project-skill-dir");
+		const projectFileSkillDir = join(cwd, "linked-project-file-skill");
+		mkdirSync(builtinSkillsDir, { recursive: true });
+		mkdirSync(projectDirSkill, { recursive: true });
+		mkdirSync(projectFileSkillDir, { recursive: true });
+		writeFileSync(
+			join(intercomRoot, "package.json"),
+			JSON.stringify({ name: "@bastani/intercom", atomic: { skills: ["./skills"] } }),
+		);
+		writeFileSync(join(intercomRoot, "index.bundle.mjs"), "export default () => {};\n");
+		const dirSkillFile = join(projectDirSkill, "SKILL.md");
+		writeFileSync(dirSkillFile, "---\nname: linked-dir-skill\ndescription: v1-dir\n---\nbody\n");
+		const fileSkillTarget = join(projectFileSkillDir, "SKILL.md");
+		writeFileSync(fileSkillTarget, "---\nname: linked-file-skill\ndescription: v1-file\n---\nbody\n");
+
+		// Link a project directory inside the builtin package's skills dir (junction on Windows, dir symlink on POSIX).
+		symlinkSync(
+			projectDirSkill,
+			join(builtinSkillsDir, "linked-dir-skill"),
+			process.platform === "win32" ? "junction" : "dir",
+		);
+		let fileSymlinkCreated = false;
+		const linkedFileDir = join(builtinSkillsDir, "linked-file-skill");
+		mkdirSync(linkedFileDir, { recursive: true });
+		try {
+			symlinkSync(fileSkillTarget, join(linkedFileDir, "SKILL.md"), "file");
+			fileSymlinkCreated = true;
+		} catch (error) {
+			if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+		}
+
+		const prevAtomicPackageDir = process.env.ATOMIC_PACKAGE_DIR;
+		const prevPiPackageDir = process.env.PI_PACKAGE_DIR;
+		process.env.ATOMIC_PACKAGE_DIR = pkgDir;
+		delete process.env.PI_PACKAGE_DIR;
+		cleanups.push(() => {
+			if (prevAtomicPackageDir === undefined) delete process.env.ATOMIC_PACKAGE_DIR;
+			else process.env.ATOMIC_PACKAGE_DIR = prevAtomicPackageDir;
+			if (prevPiPackageDir === undefined) delete process.env.PI_PACKAGE_DIR;
+			else process.env.PI_PACKAGE_DIR = prevPiPackageDir;
+		});
+
+		const linkedDirAlias = join(builtinSkillsDir, "linked-dir-skill");
+		const linkedFileAlias = join(linkedFileDir, "SKILL.md");
+
+		clearExtensionCache();
+		const first = await loadSkillsAsync({
+			cwd,
+			agentDir,
+			skillPaths: [builtinSkillsDir],
+			includeDefaults: false,
+		});
+		const firstAlias = await loadSkillsAsync({
+			cwd,
+			agentDir,
+			skillPaths: fileSymlinkCreated ? [linkedDirAlias, linkedFileAlias] : [linkedDirAlias],
+			includeDefaults: false,
+		});
+		assert.equal(first.skills.find((s) => s.name === "linked-dir-skill")?.description, "v1-dir");
+		assert.equal(firstAlias.skills.find((s) => s.name === "linked-dir-skill")?.description, "v1-dir");
+		if (fileSymlinkCreated) {
+			assert.equal(first.skills.find((s) => s.name === "linked-file-skill")?.description, "v1-file");
+			assert.equal(firstAlias.skills.find((s) => s.name === "linked-file-skill")?.description, "v1-file");
+		}
+		assert.equal(
+			await canonicalizeBuiltinOrPathAsync(linkedDirAlias),
+			await canonicalizeBuiltinOrPathAsync(projectDirSkill),
+		);
+
+		// Edit the external project targets without clearing the extension cache.
+		writeFileSync(dirSkillFile, "---\nname: linked-dir-skill\ndescription: v2-dir\n---\nbody\n");
+		writeFileSync(fileSkillTarget, "---\nname: linked-file-skill\ndescription: v2-file\n---\nbody\n");
+
+		const second = await loadSkillsAsync({
+			cwd,
+			agentDir,
+			skillPaths: [builtinSkillsDir],
+			includeDefaults: false,
+		});
+		const secondAlias = await loadSkillsAsync({
+			cwd,
+			agentDir,
+			skillPaths: fileSymlinkCreated ? [linkedDirAlias, linkedFileAlias] : [linkedDirAlias],
+			includeDefaults: false,
+		});
+		assert.equal(
+			second.skills.find((s) => s.name === "linked-dir-skill")?.description,
+			"v2-dir",
+			"symlinked external skill directory must not be served from stale builtin cache",
+		);
+		assert.equal(
+			secondAlias.skills.find((s) => s.name === "linked-dir-skill")?.description,
+			"v2-dir",
+			"direct load of symlinked external skill directory must not be served from stale builtin cache",
+		);
+		if (fileSymlinkCreated) {
+			assert.equal(
+				second.skills.find((s) => s.name === "linked-file-skill")?.description,
+				"v2-file",
+				"symlinked external SKILL.md must not be served from stale builtin cache",
+			);
+			assert.equal(
+				secondAlias.skills.find((s) => s.name === "linked-file-skill")?.description,
+				"v2-file",
+				"direct load of symlinked external SKILL.md must not be served from stale builtin cache",
+			);
+		}
+	});
 });
