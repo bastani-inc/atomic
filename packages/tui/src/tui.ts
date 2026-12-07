@@ -539,18 +539,17 @@ const HINT_SEGMENT_RESET = SEGMENT_RESET + HINT_CLOSE;
 
 /**
  * An image cannot be drawn under part of an overlay: the terminal draws it over the overlay's text. Each image whose
- * rows meet a row an overlay covers is left out of the frame, so the renderer removes it, and it comes back in the
- * first frame no overlay covers it.
+ * rows meet rows `first` to `last` is left out of the frame, so the renderer removes it, and it comes back in the first
+ * frame no overlay covers it. `screenTop` is the line on the screen's top row, where an image drawn from below stops.
  */
-function hideImagesUnder(lines: string[], overlays: readonly { first: number; last: number }[]): void {
-	if (overlays.length === 0) return;
+function hideImagesUnder(lines: string[], first: number, last: number, screenTop: number): void {
 	for (let row = 0; row < lines.length; row++) {
 		const line = lines[row]!;
 		if (!isImageLine(line)) continue;
-		const { above, below } = getImageLineRows(line);
-		const first = row - above;
-		const last = below === undefined ? lines.length - 1 : row + below;
-		if (overlays.some((overlay) => overlay.first <= last && overlay.last >= first)) lines[row] = "";
+		const { above, rows } = getImageLineRows(line);
+		const start = row >= screenTop ? Math.max(row - above, screenTop) : row - above;
+		const end = rows === undefined ? lines.length - 1 : start + rows - 1;
+		if (first <= end && last >= start) lines[row] = "";
 	}
 }
 
@@ -1760,16 +1759,13 @@ export abstract class TuiBase extends Container implements TUI {
 		}
 
 		const viewportStart = Math.max(0, workingHeight - termHeight);
-		hideImagesUnder(
-			result,
-			rendered.map(({ row, overlayLines }) => ({
-				first: viewportStart + row,
-				last: viewportStart + row + overlayLines.length - 1,
-			})),
-		);
 
 		// Composite each overlay
 		for (const { overlayLines, row, col, w } of rendered) {
+			if (overlayLines.length > 0) {
+				const first = viewportStart + row;
+				hideImagesUnder(result, first, first + overlayLines.length - 1, viewportStart);
+			}
 			for (let i = 0; i < overlayLines.length; i++) {
 				const idx = viewportStart + row + i;
 				if (idx >= 0 && idx < result.length) {
