@@ -1535,14 +1535,14 @@ test("a woken child skips earlier-restore notices when the worktree pool itself 
 });
 
 test("an earlier-restore warning is purely informational and escapes control, line-separator, and bidi characters", async () => {
-	const unsafePattern = /[\p{Cc}\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
+	const unsafePattern = /[\p{Cc}\u061c\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
 	const h = harness();
 	const record = await releasedChild(h, "wake-escaped");
 	const folder = earlierPoolWorktree("0e2b9e19de72d07752cd4968-29", "agent\u202e it's \u2019dir");
 	await appendRecord(h, {
 		...record,
 		intercomTarget: `${record.intercomTarget}\u009b31m\n\u202e`,
-		worktreeRootMappings: [restoreOf("/repo\u001b[31m\u009b32m\u007f\u2028\u2029\u202e", folder)],
+		worktreeRootMappings: [restoreOf("/repo\u001b[31m\u009b32m\u007f\u061c\u2028\u2029\u202e", folder)],
 	});
 
 	const notices = await userNotices(async () => {
@@ -1552,7 +1552,7 @@ test("an earlier-restore warning is purely informational and escapes control, li
 	assert.equal(notices.length, 1, notices.join("\n"));
 	const line = notices[0]!;
 	assert.equal(unsafePattern.test(line), false, line);
-	assert.ok(line.includes('"/repo\\u001b[31m\\u009b32m\\u007f\\u2028\\u2029\\u202e"'), line);
+	assert.ok(line.includes('"/repo\\u001b[31m\\u009b32m\\u007f\\u061c\\u2028\\u2029\\u202e"'), line);
 	assert.ok(line.includes("\\u009b31m\\u000a\\u202e"), line);
 	assert.ok(line.includes("agent\\u202e it's \u2019dir"), line);
 	assert.equal(line.includes("git -C"), false, line);
@@ -1665,6 +1665,102 @@ test("an earlier-restore check refuses an unresolved or swapped pool and probes 
 		assert.ok(notices[0]?.includes(`into ${JSON.stringify(canonicalFolder)},`), notices[0]);
 		assert.equal(probed.includes(lexicalFolder), false, probed.join("\n"));
 		assert.equal(probed.includes(canonicalFolder), true, probed.join("\n"));
+		fsHooks.lstat = undefined;
+	}
+
+	// 4. Pool replaced after initial verification and before probing the first child: child must never be probed.
+	{
+		const h = harness();
+		const record = await releasedChild(h, "wake-pre-probe-swap");
+		const kept = earlierPoolWorktree("0e2b9e19de72d07752cd4968-34");
+		const pool = dirname(kept);
+		const realPool = realpathSync(pool);
+		const initPoolLstats = process.platform === "win32" ? 2 : 3;
+		const probed: string[] = [];
+		let poolCalls = 0;
+		fsHooks.lstat = async (target, options, actual) => {
+			const text = String(target);
+			probed.push(text);
+			const result = await actual(target, options);
+			if ((text === pool || text === realPool) && (options as { bigint?: boolean } | undefined)?.bigint === true) {
+				poolCalls += 1;
+				if (poolCalls > initPoolLstats) {
+					return new Proxy(result, {
+						get(obj, prop, receiver) {
+							if (prop === "ino") return idB;
+							const value = Reflect.get(obj, prop, receiver);
+							return typeof value === "function" ? value.bind(obj) : value;
+						},
+					});
+				}
+			}
+			return result;
+		};
+		await appendRecord(h, { ...record, worktreeRootMappings: [restoreOf(h.cwd, kept)] });
+
+		const notices = await userNotices(async () => {
+			await restored(h, record.childId, MESSAGE_WAKE);
+		});
+
+		assert.deepEqual(notices, []);
+		assert.equal(
+			probed.some((path) => path.endsWith("0e2b9e19de72d07752cd4968-34")),
+			false,
+			probed.join("\n"),
+		);
+		fsHooks.lstat = undefined;
+	}
+
+	// 5. Pool replaced during a missing child's lstat: post-probe recheck must stop even on a miss and never probe later children.
+	{
+		const h = harness();
+		const record = await releasedChild(h, "wake-miss-swap");
+		const kept = earlierPoolWorktree("0e2b9e19de72d07752cd4968-36");
+		const pool = dirname(kept);
+		const realPool = realpathSync(pool);
+		const missing = join(pool, "0e2b9e19de72d07752cd4968-35");
+		const probed: string[] = [];
+		let sawMissingProbe = false;
+		fsHooks.lstat = async (target, options, actual) => {
+			const text = String(target);
+			probed.push(text);
+			if (text.endsWith("0e2b9e19de72d07752cd4968-35")) sawMissingProbe = true;
+			const result = await actual(target, options);
+			if (
+				sawMissingProbe &&
+				(text === pool || text === realPool) &&
+				(options as { bigint?: boolean } | undefined)?.bigint === true
+			) {
+				return new Proxy(result, {
+					get(obj, prop, receiver) {
+						if (prop === "ino") return idB;
+						const value = Reflect.get(obj, prop, receiver);
+						return typeof value === "function" ? value.bind(obj) : value;
+					},
+				});
+			}
+			return result;
+		};
+		await appendRecord(h, {
+			...record,
+			worktreeRootMappings: [restoreOf(h.cwd, missing), restoreOf(h.cwd, kept)],
+		});
+
+		const notices = await userNotices(async () => {
+			await restored(h, record.childId, MESSAGE_WAKE);
+		});
+
+		assert.deepEqual(notices, []);
+		assert.equal(
+			probed.some((path) => path.endsWith("0e2b9e19de72d07752cd4968-35")),
+			true,
+			probed.join("\n"),
+		);
+		assert.equal(
+			probed.some((path) => path.endsWith("0e2b9e19de72d07752cd4968-36")),
+			false,
+			probed.join("\n"),
+		);
 		fsHooks.lstat = undefined;
 	}
 });

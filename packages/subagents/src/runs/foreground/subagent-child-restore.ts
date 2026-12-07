@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import type { BigIntStats } from "node:fs";
+import { type BigIntStats, close, constants, fstat, open } from "node:fs";
 import { lstat, mkdtemp, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { promisify } from "node:util";
 import {
 	type AgentTaskHost,
 	continueSessionWhereItWorked,
@@ -712,7 +713,7 @@ function recordedWorktreeRootMappings(
 	);
 }
 
-const UNSAFE_TERMINAL_CHARS_GLOBAL = /[\p{Cc}\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
+const UNSAFE_TERMINAL_CHARS_GLOBAL = /[\p{Cc}\u061c\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 const POOL_WORKTREE_NAME = /^[0-9a-f]+-[0-9]+$/;
 
 function escapeUnsafeTerminalChars(text: string): string {
@@ -741,10 +742,16 @@ function sameDirectoryIdentity(a: BigIntStats, b: BigIntStats): boolean {
 	);
 }
 
+const openDirectory = promisify(open);
+const closeDirectory = promisify(close);
+const statOpenDirectory = promisify(fstat) as (fd: number, options: { bigint: true }) => Promise<BigIntStats>;
+
 interface VerifiedWorktreePool {
 	readonly pool: string;
 	readonly realPool: string;
+	readonly snapshotsStat: BigIntStats;
 	readonly poolStat: BigIntStats;
+	release(): Promise<void>;
 }
 
 async function resolveVerifiedWorktreePool(
@@ -770,7 +777,57 @@ async function resolveVerifiedWorktreePool(
 	if (realPoolStat === undefined || !sameDirectoryIdentity(poolStat, realPoolStat) || signal?.aborted) {
 		return undefined;
 	}
-	return { pool, realPool, poolStat: realPoolStat };
+	if (process.platform === "win32") {
+		return {
+			pool,
+			realPool,
+			snapshotsStat: realSnapshotsStat,
+			poolStat: realPoolStat,
+			release: () => Promise.resolve(),
+		};
+	}
+	const fd = await openDirectory(realPool, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW).catch(
+		() => undefined,
+	);
+	if (fd === undefined) return undefined;
+	const closeHeld = () => closeDirectory(fd).catch(() => undefined);
+	const heldStat = await statOpenDirectory(fd, { bigint: true }).catch(() => undefined);
+	if (heldStat === undefined || !sameDirectoryIdentity(realPoolStat, heldStat) || signal?.aborted) {
+		await closeHeld();
+		return undefined;
+	}
+	const confirmedPoolStat = await lstat(realPool, { bigint: true }).catch(() => undefined);
+	if (confirmedPoolStat === undefined || !sameDirectoryIdentity(heldStat, confirmedPoolStat) || signal?.aborted) {
+		await closeHeld();
+		return undefined;
+	}
+	let closing: Promise<void> | undefined;
+	return {
+		pool,
+		realPool,
+		snapshotsStat: realSnapshotsStat,
+		poolStat: heldStat,
+		release() {
+			closing ??= closeHeld();
+			return closing;
+		},
+	};
+}
+
+async function verifiedPoolStillMatches(verified: VerifiedWorktreePool, signal?: AbortSignal): Promise<boolean> {
+	if (signal?.aborted) return false;
+	const currentSnapshotsStat = await lstat(dirname(verified.realPool), { bigint: true }).catch(() => undefined);
+	if (
+		currentSnapshotsStat === undefined ||
+		!sameDirectoryIdentity(verified.snapshotsStat, currentSnapshotsStat) ||
+		signal?.aborted
+	) {
+		return false;
+	}
+	const currentPoolStat = await lstat(verified.realPool, { bigint: true }).catch(() => undefined);
+	return (
+		currentPoolStat !== undefined && sameDirectoryIdentity(verified.poolStat, currentPoolStat) && !signal?.aborted
+	);
 }
 
 /**
@@ -790,34 +847,36 @@ async function noticeEarlierRestores(
 	if (restores.length === 0 || signal?.aborted) return;
 	const agentDir = ctx.getChildSessionOptions?.({})?.agentDir ?? getAgentDir();
 	const verified = await resolveVerifiedWorktreePool(agentDir, signal);
-	if (verified === undefined || signal?.aborted) return;
-	const allowedParents = new Set<string>([pathKey(verified.pool), pathKey(verified.realPool)]);
-	const seen = new Set<string>();
-	const label = escapeUnsafeTerminalChars(childLabel(record, record.childId));
-	for (const restore of restores) {
-		if (signal?.aborted) return;
-		if (!isAbsolute(restore.to)) continue;
-		const resolved = resolve(restore.to);
-		const name = basename(resolved);
-		if (!allowedParents.has(pathKey(dirname(resolved))) || !POOL_WORKTREE_NAME.test(name) || seen.has(name)) continue;
-		seen.add(name);
-		const folder = join(verified.realPool, name);
-		const entryStat = await lstat(folder, { bigint: true }).catch(() => undefined);
-		if (!entryStat?.isDirectory() || entryStat.isSymbolicLink() || signal?.aborted) continue;
-		const currentPoolStat = await lstat(verified.realPool, { bigint: true }).catch(() => undefined);
-		if (
-			currentPoolStat === undefined ||
-			!sameDirectoryIdentity(verified.poolStat, currentPoolStat) ||
-			signal?.aborted
-		) {
-			return;
+	if (verified === undefined || signal?.aborted) {
+		await verified?.release();
+		return;
+	}
+	try {
+		const allowedParents = new Set<string>([pathKey(verified.pool), pathKey(verified.realPool)]);
+		const seen = new Set<string>();
+		const label = escapeUnsafeTerminalChars(childLabel(record, record.childId));
+		for (const restore of restores) {
+			if (signal?.aborted) return;
+			if (!isAbsolute(restore.to)) continue;
+			const resolved = resolve(restore.to);
+			const name = basename(resolved);
+			if (!allowedParents.has(pathKey(dirname(resolved))) || !POOL_WORKTREE_NAME.test(name) || seen.has(name))
+				continue;
+			seen.add(name);
+			if (!(await verifiedPoolStillMatches(verified, signal))) return;
+			const folder = join(verified.realPool, name);
+			const entryStat = await lstat(folder, { bigint: true }).catch(() => undefined);
+			if (!(await verifiedPoolStillMatches(verified, signal))) return;
+			if (!entryStat?.isDirectory() || entryStat.isSymbolicLink() || signal?.aborted) continue;
+			const fromText = singleLineQuoted(restore.from);
+			const folderText = singleLineQuoted(folder);
+			noticeForUser(
+				`atomic-subagents: an earlier Atomic version restored the checkout ${fromText} of ${label} into ${folderText}, and sent the subagent's file edits under that checkout there. It now edits the checkout itself; inspect anything it wrote before in ${folderText}.`,
+				"warning",
+			);
 		}
-		const fromText = singleLineQuoted(restore.from);
-		const folderText = singleLineQuoted(folder);
-		noticeForUser(
-			`atomic-subagents: an earlier Atomic version restored the checkout ${fromText} of ${label} into ${folderText}, and sent the subagent's file edits under that checkout there. It now edits the checkout itself; inspect anything it wrote before in ${folderText}.`,
-			"warning",
-		);
+	} finally {
+		await verified.release();
 	}
 }
 
