@@ -779,6 +779,8 @@ const WRITTEN_ROWS = 64;
  * several times their text's bytes in memory.
  */
 const WRITTEN_STATE_BYTES = 8 * 1024 * 1024;
+/** A kept state and index of fewer bytes than this, as text, takes little to read back: such states are forgotten first. */
+const WRITTEN_STATE_SHORT_BYTES = 64 * 1024;
 /** Larger sessions use the existing database indexes rather than retaining their IDs in the writer. */
 const WRITTEN_PARENT_POSITIONS = 16_384;
 
@@ -3569,13 +3571,26 @@ export class SqlSessionStore implements SessionStore {
 					cost,
 				});
 				this.writtenStateBytes += cost;
-				while (this.writtenStateBytes > WRITTEN_STATE_BYTES || this.writtenStates.size > WRITTEN_ROWS)
-					this.forgetWrittenState(this.writtenStates.keys().next().value!);
+				// Past the count, the oldest short session's state goes first: one that takes little to read back. A long
+				// session's, which takes a reread of megabytes, stays while a hundred subagents' sessions are written.
+				while (this.writtenStates.size > WRITTEN_ROWS) this.forgetWrittenState(this.oldestWrittenState(true));
+				while (this.writtenStateBytes > WRITTEN_STATE_BYTES)
+					this.forgetWrittenState(this.oldestWrittenState(false));
 			}
 		}
 		if (this.appendFunction === undefined || !throughFunction) return;
 		this.writtenRows.set(sessionId, row);
 		while (this.writtenRows.size > WRITTEN_ROWS) this.writtenRows.delete(this.writtenRows.keys().next().value!);
+	}
+
+	/**
+	 * The session whose kept state was written longest ago, of those whose state and index take less than
+	 * {@link WRITTEN_STATE_SHORT_BYTES} where `short` is set and there is one.
+	 */
+	private oldestWrittenState(short: boolean): string {
+		if (short)
+			for (const [sessionId, { cost }] of this.writtenStates) if (cost < WRITTEN_STATE_SHORT_BYTES) return sessionId;
+		return this.writtenStates.keys().next().value!;
 	}
 
 	/** Forgets the row and the summary state this store's last write of `sessionId` left. */
