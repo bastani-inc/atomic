@@ -761,6 +761,17 @@ export class DeliveredMessageCache {
 		return this.batch?.committed ?? this.unsynced.at(-1)?.committed;
 	}
 
+	/**
+	 * Settles once the writes this cache is waiting on have settled, durable or not; undefined when none is outstanding.
+	 * A reply that must not overtake what those writes decide (the startup barrier) waits for it.
+	 */
+	settled(): Promise<void> | undefined {
+		return this.durable()?.then(
+			() => undefined,
+			() => undefined,
+		);
+	}
+
 	close(): void {
 		this.commitBatch();
 		this.closing = true;

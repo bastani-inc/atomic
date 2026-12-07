@@ -1716,9 +1716,9 @@ class IntercomBroker {
         };
         // Held startup sends wait on the open delivery-authority batch before writing to the child's socket, so wait
         // for any open batch first so `barrier_ack` never overtakes a startup delivery on the wire.
-        const pendingDelivery = this.deliveredMessages.durable();
+        const pendingDelivery = this.deliveredMessages.settled();
         if (pendingDelivery === undefined) reply();
-        else void pendingDelivery.then(reply, reply);
+        else void pendingDelivery.then(reply);
         break;
       }
 
