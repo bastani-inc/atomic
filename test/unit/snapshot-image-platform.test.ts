@@ -2074,6 +2074,30 @@ describe("quick copy probe", () => {
 });
 
 describe("command spawning and pre-aborted runs", () => {
+	test('rejects with Error("Aborted") when the signal is aborted with null before start or after program lookup', async () => {
+		const beforeStart = new AbortController();
+		beforeStart.abort(null);
+		await assert.rejects(
+			runCommandAsync(process.execPath, ["-e", "process.exit(0)"], { signal: beforeStart.signal }),
+			(error) => error instanceof Error && error.message === "Aborted",
+		);
+
+		const afterLookup = new AbortController();
+		const startSignal = {
+			aborted: false,
+			throwIfAborted() {
+				afterLookup.abort(null);
+			},
+		} as unknown as AbortSignal;
+		await assert.rejects(
+			runCommandAsync(process.execPath, ["-e", "process.exit(0)"], {
+				signal: afterLookup.signal,
+				startSignal,
+			}),
+			(error) => error instanceof Error && error.message === "Aborted",
+		);
+	});
+
 	test("rejects with the caller's abort reason without spawning when the signal aborts after program lookup", async () => {
 		const dir = realpathSync(mkdtempSync(join(tmpdir(), "atomic-pre-spawn-abort-")));
 		tempDirs.push(dir);
