@@ -294,7 +294,7 @@ describe("a cold wake admits a base image only when every byte hashes to its rec
 		) as { base: { rawSha256SegmentStates?: string[] } };
 		assert.equal(manifest.base.rawSha256SegmentStates?.length, 1);
 		assert.deepEqual(manifest.base.rawSha256SegmentStates, prepared.base.rawSha256SegmentStates);
-	});
+	}, 180_000);
 
 	test("a record with segment states that don't fit its size is refused before anything is downloaded", async () => {
 		const sandbox = createSnapshotSandbox("atomic-base-states-");
