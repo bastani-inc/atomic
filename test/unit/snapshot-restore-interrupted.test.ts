@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
+	chmodSync,
 	copyFileSync,
 	existsSync,
 	mkdirSync,
@@ -260,6 +261,60 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 		assert.equal(kept.why, "kept");
 		assert.ok(kept.message.startsWith(`An earlier restore into "${env.imageB}" was interrupted.`), kept.message);
 		assert.deepEqual(readFileSync(backup), backupBytes);
+	});
+
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"an image an earlier restore names aside that can't be looked at is neither moved nor deleted, and the refusal says why",
+		async () => {
+			const env = await behindHeadWorktree();
+			const locked = join(env.root, "locked");
+			mkdirSync(locked);
+			const backup = join(locked, `.atomic-restore-prev-1-${randomUUID()}${extname(env.imageB)}`);
+			writeFileSync(backup, "an image");
+			await writeRestoreMarker(env.stateDir, {
+				version: 2,
+				chain: CHAIN,
+				snapshotId: "snap-locked",
+				generation: 2,
+				targetImagePath: env.imageB,
+				backupImagePath: backup,
+				phase: "swapping",
+				startedAt: new Date().toISOString(),
+			});
+			chmodSync(locked, 0o000);
+			try {
+				await assert.rejects(
+					restoreSnapshot({ cwd: env.workB, chain: CHAIN, force: true, ...env.common }),
+					(error) =>
+						error instanceof SnapshotError &&
+						error.code === "chain-conflict" &&
+						error.message.startsWith(
+							`An earlier restore into "${env.imageB}" names "${backup}" as the image it moved aside, but it can't be inspected (EACCES`,
+						),
+				);
+			} finally {
+				chmodSync(locked, 0o700);
+			}
+			assert.equal(readFileSync(backup, "utf8"), "an image");
+		},
+	);
+
+	test("a forced retry that fails before it swaps keeps the image aside named by the earlier restore's record", async () => {
+		const env = await behindHeadWorktree();
+		const backup = await crashAfterInstall(env);
+		writeBlock(env.imageB, BLOCK * 5, 0x55);
+		// The data of the head the retry restores is gone, so it fails while downloading.
+		const store = join(env.root, "store");
+		const head = JSON.parse(readFileSync(join(store, "heads", `${CHAIN}.json`), "utf8")) as { manifestKey: string };
+		const manifest = JSON.parse(readFileSync(join(store, head.manifestKey), "utf8")) as {
+			diff: { chunks: { dataKey: string }[] };
+		};
+		for (const chunk of manifest.diff.chunks) rmSync(join(store, chunk.dataKey), { force: true });
+
+		await assert.rejects(restoreSnapshot({ cwd: env.workB, chain: CHAIN, force: true, ...env.common }));
+
+		assert.equal(existsSync(backup), true);
+		assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, backup);
 	});
 
 	test("a forced retry that fails to mount leaves no image aside that no marker names", async () => {
