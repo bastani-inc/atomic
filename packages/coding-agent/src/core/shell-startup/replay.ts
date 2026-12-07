@@ -120,14 +120,15 @@ function evalCheckName(file: string): string {
  * shell's path as the command's own do (`/bin/bash: line 7: cd: …`), or with `environment:` in bash 5.1 and 5.2. The
  * deferred loader reads its file with `eval` too.
  *
- * The text is an argument of `builtin`, so it is read only when {@link bashEvalIsOwn} holds in a function of its own.
+ * The text is an argument of `builtin`, so it is read only when {@link bashEvalIsOwn} holds in a function of its own,
+ * which must also be defined: a function of that name the environment made read-only stays, and fails the read too.
  * Otherwise, as when the environment brings a `builtin` function or BASH_ENV disables `eval`, the file is sourced with
  * `.`, which hands `builtin` only its path, and errors name it again.
  */
 export function bashReadFile(file: string): string {
 	const path = posixQuote(file);
 	const check = evalCheckName(file);
-	return `${check}() { \\builtin unset -f ${check}; ${bashEvalIsOwn("\\builtin", check)}; }; if ${check}; then \\builtin eval "$(< ${path})"; else \\builtin . ${path}; fi`;
+	return `if ${check}() { \\builtin unset -f ${check}; ${bashEvalIsOwn("\\builtin", check)}; } && ${check}; then \\builtin eval "$(< ${path})"; else \\builtin . ${path}; fi`;
 }
 
 function definitionLine(definition: string, isolate: boolean): string {

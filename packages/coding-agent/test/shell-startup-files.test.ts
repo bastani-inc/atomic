@@ -685,7 +685,7 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		await files.dispose();
 	});
 
-	test("a `builtin` function that passes its arguments on never gets the text, even with `declare` disabled or FUNCNAME unset", async () => {
+	test("a `builtin` function that passes its arguments on never gets the text, even with `declare` disabled, FUNCNAME unset or a read-only check", async () => {
 		bashrc(
 			[
 				"alias hi='echo hi'",
@@ -703,10 +703,16 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		const noFuncname = join(sandbox, "no-funcname.sh");
 		writeFileSync(noFuncname, "unset FUNCNAME\n");
 		const forward = '() { echo "builtin $*"; command builtin "$@"; }';
+		// A read-only function with the check's name, which says yes without checking anything.
+		const check = setup?.prefix?.match(/__atomic_eval_check_[0-9a-f]+/)?.[0];
+		assert.ok(check !== undefined, setup?.prefix);
+		const fakeCheck = join(sandbox, "fake-check.sh");
+		writeFileSync(fakeCheck, `${check}() { return 0; }; readonly -f ${check}\n`);
 
 		const results = [
 			runWith(setup, "hi", { BASH_ENV: noDeclare, "BASH_FUNC_builtin%%": forward }),
 			runWith(setup, "hi", { BASH_ENV: noFuncname, "BASH_FUNC_builtin%%": forward }),
+			runWith(setup, "hi", { BASH_ENV: fakeCheck, "BASH_FUNC_builtin%%": forward }),
 			runWith(setup, `enable -n declare; builtin${forward}; run h`),
 			runWith(setup, `unset FUNCNAME; builtin${forward}; run h`),
 		];
@@ -716,6 +722,7 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 				assert.ok(!result.output.includes(marker), result.output);
 		assert.match(results[0].output, /^hi$/m);
 		assert.match(results[1].output, /^hi$/m);
+		assert.match(results[2].output, /^hi$/m);
 		await files.dispose();
 	});
 
