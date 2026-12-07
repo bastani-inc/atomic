@@ -8,6 +8,7 @@ import {
 	createDefaultMountController,
 	isSnapshotError,
 	quoteShellWord,
+	withQuiescedImage,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { type FakeCommands, installFakeCommands } from "../helpers/fake-commands.ts";
 
@@ -740,25 +741,30 @@ posixDescribe("what the built-in macOS controller says is mounted", () => {
 		assert.ok(!fakes.callsTo("hdiutil").some(([op]) => op === "detach"));
 	});
 
-	test("a save's detach checks before each retry that the folder still shows the image it checked", async () => {
+	test("a save's detach checks before each attempt that the folder still shows the image it checked", async () => {
 		const { image, other, folder, ctx } = worktree();
 		const controller = createDefaultMountController("darwin");
-		fakes.queue("hdiutil", [
-			{ stdout: hdiutilInfo([{ path: image, mountPoint: folder }]) },
-			{ code: 16, stderr: BUSY },
-			{ stdout: hdiutilInfo([{ path: other, mountPoint: folder }]) },
-		]);
+		const shown = { stdout: hdiutilInfo([{ path: image, mountPoint: folder }]) };
+		const another = { stdout: hdiutilInfo([{ path: other, mountPoint: folder }]) };
+		const anotherMessage = `The folder "${folder}" showed "${image}" when Atomic checked it before detaching, but shows another volume (${other}) now. Atomic didn't detach it or save anything. Check that volume for edits made in the folder, then run the command again.`;
 
+		// Another volume mounted between the check and the first detach command: nothing is detached.
+		fakes.queue("hdiutil", [shown, another]);
 		await controller.verifyMountIdentity!(ctx);
-		const error = await rejection(controller.unmount(ctx));
+		const first = await rejection(controller.unmount(ctx));
+		assert.ok(isSnapshotError(first));
+		assert.equal(first.code, "mount-mismatch");
+		assert.equal(first.message, anotherMessage);
+		assert.deepEqual(fakes.callsTo("hdiutil"), [["info"], ["info"]]);
 
-		assert.ok(isSnapshotError(error));
-		assert.equal(error.code, "mount-mismatch");
-		assert.equal(
-			error.message,
-			`The folder "${folder}" showed "${image}" when Atomic started detaching it, but shows another volume (${other}) now. Atomic didn't detach it or save anything. Check that volume for edits made in the folder, then run the command again.`,
-		);
-		assert.deepEqual(fakes.callsTo("hdiutil"), [["info"], ["detach", folder], ["info"]]);
+		// ... or between a busy attempt and the retry after it.
+		fakes.clearCalls();
+		fakes.queue("hdiutil", [shown, shown, { code: 16, stderr: BUSY }, another]);
+		await controller.verifyMountIdentity!(ctx);
+		const retry = await rejection(controller.unmount(ctx));
+		assert.ok(isSnapshotError(retry));
+		assert.equal(retry.message, anotherMessage);
+		assert.deepEqual(fakes.callsTo("hdiutil"), [["info"], ["info"], ["detach", folder], ["info"]]);
 		assert.deepEqual(waits.delays, [1000]);
 	});
 
@@ -768,6 +774,7 @@ posixDescribe("what the built-in macOS controller says is mounted", () => {
 		const detachingBusy = () =>
 			fakes.queue("hdiutil", [
 				{ stdout: hdiutilInfo([{ path: image, mountPoint: folder }]) },
+				{ stdout: hdiutilInfo([{ path: image, mountPoint: folder }]) },
 				{ code: 16, stderr: BUSY },
 				{ stdout: hdiutilInfo([]) },
 			]);
@@ -776,7 +783,7 @@ posixDescribe("what the built-in macOS controller says is mounted", () => {
 		fakes.respond("mount", { stdout: "/dev/disk1s1 on / (apfs, local)\n" });
 		await controller.verifyMountIdentity!(ctx);
 		assert.equal(await controller.unmount(ctx), undefined);
-		assert.deepEqual(fakes.callsTo("hdiutil"), [["info"], ["detach", folder], ["info"]]);
+		assert.deepEqual(fakes.callsTo("hdiutil"), [["info"], ["info"], ["detach", folder], ["info"]]);
 
 		fakes.clearCalls();
 		detachingBusy();
@@ -785,13 +792,37 @@ posixDescribe("what the built-in macOS controller says is mounted", () => {
 		const error = await rejection(controller.unmount(ctx));
 		assert.ok(isSnapshotError(error));
 		assert.equal(error.code, "io");
-		assert.deepEqual(fakes.callsTo("hdiutil"), [["info"], ["detach", folder], ["info"]]);
+		assert.deepEqual(fakes.callsTo("hdiutil"), [["info"], ["info"], ["detach", folder], ["info"]]);
+	});
+
+	test("a save that found the folder showing no volume runs no detach, and refuses one mounted there since", async () => {
+		const { other, folder, ctx } = worktree();
+		const controller = createDefaultMountController("darwin");
+		fakes.respond("hdiutil", { stdout: hdiutilInfo([]) });
+		fakes.respond("mount", { stdout: "/dev/disk1s1 on / (apfs, local)\n" });
+
+		await controller.verifyMountIdentity!(ctx);
+		assert.equal(await controller.unmount(ctx), undefined);
+		assert.deepEqual(fakes.callsTo("hdiutil"), [["info"], ["info"]]);
+
+		fakes.clearCalls();
+		await controller.verifyMountIdentity!(ctx);
+		fakes.queue("hdiutil", [{ stdout: hdiutilInfo([{ path: other, mountPoint: folder }]) }]);
+		const error = await rejection(controller.unmount(ctx));
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "mount-mismatch");
+		assert.equal(
+			error.message,
+			`The folder "${folder}" showed no volume when Atomic checked it before detaching, but shows another volume (${other}) now. Atomic didn't detach it or save anything. Check that volume for edits made in the folder, then run the command again.`,
+		);
+		assert.deepEqual(fakes.callsTo("hdiutil"), [["info"], ["info"]]);
 	});
 
 	test("a save's forced detach checks the folder again after looking for the programs that use it", async () => {
 		const { image, other, folder, ctx } = worktree();
 		const controller = createDefaultMountController("darwin");
 		fakes.queue("hdiutil", [
+			{ stdout: hdiutilInfo([{ path: image, mountPoint: folder }]) },
 			{ stdout: hdiutilInfo([{ path: image, mountPoint: folder }]) },
 			{ code: 16, stderr: BUSY },
 			{ stdout: hdiutilInfo([{ path: other, mountPoint: folder }]) },
@@ -804,6 +835,50 @@ posixDescribe("what the built-in macOS controller says is mounted", () => {
 		assert.ok(isSnapshotError(error));
 		assert.equal(error.code, "mount-mismatch");
 		assert.ok(!fakes.callsTo("hdiutil").some((args) => args.includes("-force")));
+	});
+
+	test("a session-end save that falls back to detaching leaves the folder alone when its check refuses", async () => {
+		const { image, other, folder, ctx } = worktree();
+		const darwin = createDefaultMountController("darwin");
+		const calls: string[] = [];
+		const controller = {
+			async mount() {
+				calls.push("mount");
+			},
+			unmount: darwin.unmount.bind(darwin),
+			isMounted: darwin.isMounted!.bind(darwin),
+			mountedImagePath: darwin.mountedImagePath!.bind(darwin),
+			verifyMountIdentity: darwin.verifyMountIdentity!.bind(darwin),
+			async checkpoint(): Promise<never> {
+				calls.push("checkpoint");
+				throw new Error("clone failed");
+			},
+		};
+		const context = { ...ctx, chain: "c1", generation: 2, baseId: "base-1" };
+		const shown = { stdout: hdiutilInfo([{ path: image, mountPoint: folder }]) };
+		for (const [name, atDetach] of [
+			["another volume", { stdout: hdiutilInfo([{ path: other, mountPoint: folder }]) }],
+			["an unreadable mount table", { stdout: hdiutilInfo([]) }],
+		] as const) {
+			fakes.clearCalls();
+			calls.length = 0;
+			// isMounted before the save, the check before the detach, isMounted in the detach, then the folder at the detach.
+			fakes.queue("hdiutil", [shown, shown, shown, atDetach]);
+			fakes.respond("mount", { code: 1, stderr: "mount: sysctl failed\n" });
+			const error = await rejection(
+				withQuiescedImage(
+					controller,
+					context,
+					{ releaseMount: false, keepMountedAfterSave: true, allowDetach: true },
+					async () => 0,
+				),
+			);
+			assert.ok(isSnapshotError(error), name);
+			assert.equal(error.code, name === "another volume" ? "mount-mismatch" : "io", name);
+			// Nothing was detached, so nothing is mounted over the folder.
+			assert.deepEqual(calls, ["checkpoint"], name);
+			assert.ok(!fakes.callsTo("hdiutil").some(([op]) => op === "detach"), name);
+		}
 	});
 });
 

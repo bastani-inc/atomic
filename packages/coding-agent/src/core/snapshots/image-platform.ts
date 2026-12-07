@@ -4191,6 +4191,12 @@ function macOsFolderUnknownError(mountPoint: string, reason: string): SnapshotEr
 }
 
 /**
+ * Refusals of a detach attempt whose check of the folder failed (another volume, or one Atomic can't identify): the
+ * attempt ran no detach command, so a save only reports them and never mounts anything over the folder.
+ */
+const detachIdentityRefusals = new WeakSet<SnapshotError>();
+
+/**
  * Whether `holders` (`name (pid N)` entries, as a detach lists the programs using a worktree) name at least one
  * process and only processes in `pids`. An entry without a process ID never counts as one of them.
  */
@@ -4267,9 +4273,9 @@ interface MacOsCheckpointHandle {
 
 function createMacOsMountController(): SnapshotMountController {
 	const escapedCwdByMount = new Map<string, string>();
-	// The volume `verifyMountIdentity` found at a folder, for the detach that follows it: each of that detach's later
-	// attempts first checks that the folder still shows that volume.
-	const verifiedVolumeByMount = new Map<string, string>();
+	// The volume `verifyMountIdentity` found at a folder (null: confirmed to show none), for the detach that follows it:
+	// each of that detach's attempts first checks that the folder still shows that volume.
+	const verifiedVolumeByMount = new Map<string, string | null>();
 	return {
 		async createImage({ imagePath, sizeBytes, format, signal }) {
 			if (format !== "apfs-sparseimage") {
@@ -4391,25 +4397,31 @@ function createMacOsMountController(): SnapshotMountController {
 					// Best-effort restore.
 				}
 			};
-			// A detach that follows `verifyMountIdentity` (a save's) checks before each later attempt, which may come after
-			// waiting or after looking for the programs that use the folder, that the folder still shows the volume that
-			// check found: one detached meanwhile is done, and another volume, or one Atomic can't identify, is left alone.
+			// A detach that follows `verifyMountIdentity` (a save's) checks before each attempt, which may come after waiting
+			// or after looking for the programs that use the folder, that the folder still shows what that check found: a
+			// volume detached meanwhile (or still none) is done, and another volume, or one Atomic can't identify, is left
+			// alone.
+			const checked = verifiedVolumeByMount.has(mountKey);
 			const verified = verifiedVolumeByMount.get(mountKey);
 			verifiedVolumeByMount.delete(mountKey);
 			const stillShowsVerified = async (): Promise<boolean> => {
-				if (verified === undefined) return true;
+				if (!checked) return true;
 				const shows = await macOsFolderShows(mountPoint);
 				if (shows.kind === "nothing") return false;
 				if (shows.kind === "volume" && shows.volume === verified) return true;
 				restoreEscapedCwd();
-				if (shows.kind === "unknown") throw macOsFolderUnknownError(mountPoint, shows.reason);
-				throw new SnapshotError({
-					code: "mount-mismatch",
-					message:
-						`The folder "${mountPoint}" showed "${verified}" when Atomic started detaching it, but shows another volume (${shows.volume}) now. ` +
-						"Atomic didn't detach it or save anything. Check that volume for edits made in the folder, then run the command again.",
-					retryable: false,
-				});
+				const refusal =
+					shows.kind === "unknown"
+						? macOsFolderUnknownError(mountPoint, shows.reason)
+						: new SnapshotError({
+								code: "mount-mismatch",
+								message:
+									`The folder "${mountPoint}" showed ${verified === null || verified === undefined ? "no volume" : `"${verified}"`} when Atomic checked it before detaching, but shows another volume (${shows.volume}) now. ` +
+									"Atomic didn't detach it or save anything. Check that volume for edits made in the folder, then run the command again.",
+								retryable: false,
+							});
+				detachIdentityRefusals.add(refusal);
+				throw refusal;
 			};
 
 			// Retry transient Spotlight/fseventsd/mds busy holds with backoff (1, 2, 4 s). Only `force` uses -force, after
@@ -4418,7 +4430,7 @@ function createMacOsMountController(): SnapshotMountController {
 			let attempts = 0;
 			const isBusy = (detail: string): boolean => /resource busy|couldn't unmount|busy/iu.test(detail);
 			for (;;) {
-				if (attempts > 0 && !(await stillShowsVerified())) return;
+				if (!(await stillShowsVerified())) return;
 				res = await runCommandAsync("hdiutil", ["detach", mountPoint], { signal });
 				attempts += 1;
 				if (res.exitCode === 0 || /no such file|not mounted/iu.test(res.stderr)) {
@@ -4622,7 +4634,10 @@ function createMacOsMountController(): SnapshotMountController {
 			// image is never detached, however long ago the save last checked it, and neither is one Atomic can't identify.
 			// One confirmed to show no volume (a worktree already detached) is left to the save.
 			const shows = await macOsFolderShows(mountPoint);
-			if (shows.kind === "nothing") return;
+			if (shows.kind === "nothing") {
+				verifiedVolumeByMount.set(resolve(mountPoint), null);
+				return;
+			}
 			if (shows.kind === "unknown") throw macOsFolderUnknownError(mountPoint, shows.reason);
 			const expected = await realpath(imagePath).catch(() => resolve(imagePath));
 			if (shows.volume === expected) {
@@ -5414,6 +5429,9 @@ async function detachForDiff(
 	try {
 		detached = await controller.unmount(context);
 	} catch (error) {
+		// A detach that refused before running any detach command (the folder showed another volume, or Atomic couldn't
+		// tell what it shows) left everything as it was: nothing is mounted over the folder.
+		if (error instanceof SnapshotError && detachIdentityRefusals.has(error)) throw error;
 		throw await failedDetachError(controller, context, toQuiesceError(error), mountedFolder, onDetached);
 	}
 	onDetached?.();
