@@ -196,7 +196,7 @@ test.runIf(posixLocks)(
 						undefined,
 						{} as never,
 					),
-					/(?:alias\.sqlite|shared-memory\.bin|alias\.zip) is the -shm file of the SQLite database .*store\.sqlite that this Atomic process has open, .*`sqlite3 -readonly '.*store\.sqlite'` in bash/,
+					/(?:alias\.sqlite|shared-memory\.bin|alias\.zip) is open in this Atomic process while it has a SQLite database open/,
 					path,
 				);
 			assert.equal(writeWaitsForLock(join(dir, "store.sqlite")), true);
@@ -219,7 +219,7 @@ test.runIf(posixLocks)(
 				undefined,
 				{} as never,
 			),
-			/^(?!.*sqlite3).*renamed\.bin is open in this Atomic process while it has SQLite databases open/,
+			/^(?!.*sqlite3[^`]*').*renamed\.bin is open in this Atomic process while it has a SQLite database open/,
 		);
 		const output = text(
 			await createGrepToolDefinition(dir).execute(
@@ -238,8 +238,9 @@ test.runIf(posixLocks)(
 				() => assert.fail("reading the -shm was not refused"),
 				(error: Error) => error.message,
 			);
-		assert.match(refusal, /store\.sqlite-shm is open in this Atomic process while it has SQLite databases open/);
-		assert.doesNotMatch(refusal, /store\.sqlite[^-]/);
+		assert.match(refusal, /store\.sqlite-shm is open in this Atomic process while it has a SQLite database open/);
+		assert.doesNotMatch(refusal, /sqlite3[^`]*'/);
+		assert.equal(refusal.includes(dir), false, "a refusal names no path of the store's");
 	},
 );
 
@@ -348,20 +349,20 @@ test.runIf(posixLocks)(
 );
 
 test.runIf(posixLocks)(
-	"a SQLite selector on this process's open store is refused with a sqlite3 command on the store (#7493)",
+	"a SQLite selector on this process's open store, or a plain read of it, is refused (#7493)",
 	async () => {
 		const { dir } = await folderWithOpenStore();
 		for (const path of ["store.sqlite:items", "store.sqlite"])
 			await assert.rejects(
 				createReadToolDefinition(dir).execute("open-store-selector", { path }, undefined, undefined, {} as never),
-				/store\.sqlite is the file of the SQLite database .*store\.sqlite that this Atomic process has open, .*`sqlite3 -readonly '.*store\.sqlite'` in bash/,
+				/store\.sqlite is open in this Atomic process while it has a SQLite database open/,
 				path,
 			);
 	},
 );
 
 test.runIf(posixLocks)(
-	"reading a database outside the workspace names a sqlite3 command: on the open store's own path, or none for another database (#7493)",
+	"reading a database outside the workspace, the open store included, names sqlite3 -readonly and history://sessions and says nothing about the file (#7493)",
 	async () => {
 		const { dir } = await folderWithOpenStore();
 		const workspace = join(dir, "..", "elsewhere");
@@ -369,16 +370,18 @@ test.runIf(posixLocks)(
 		const other = new DatabaseSync(join(dir, "..", "other.sqlite"));
 		other.exec("CREATE TABLE t (n INTEGER)");
 		other.close();
-		const read = (path: string) =>
-			createReadToolDefinition(workspace).execute("open-store-outside", { path }, undefined, undefined, {} as never);
-		await assert.rejects(
-			read(join(dir, "store.sqlite")),
-			/store\.sqlite is the file of the SQLite database .*store\.sqlite that this Atomic process has open, .*`sqlite3 -readonly '.*store\.sqlite'` in bash/,
-		);
-		await assert.rejects(
-			read(join(dir, "..", "other.sqlite")),
-			/^Error: SQLite selector escapes the workspace: .*other\.sqlite\. Read a database outside the workspace from another process instead, such as `sqlite3 -readonly` through the bash tool, or read Atomic's own sessions through `history:\/\/sessions`\.$/,
-		);
+		for (const path of [join(dir, "store.sqlite"), join(dir, "..", "other.sqlite")])
+			await assert.rejects(
+				createReadToolDefinition(workspace).execute(
+					"open-store-outside",
+					{ path },
+					undefined,
+					undefined,
+					{} as never,
+				),
+				/^Error: SQLite selector escapes the workspace: .*(?:store|other)\.sqlite\. Read a database outside the workspace from another process instead, such as `sqlite3 -readonly` through the bash tool, or read Atomic's own sessions through `history:\/\/sessions`\.$/,
+				path,
+			);
 	},
 );
 
@@ -396,7 +399,7 @@ test.runIf(posixLocks)(
 					undefined,
 					{} as never,
 				),
-				/store\.sqlite-shm is the -shm file of the SQLite database .*store\.sqlite that this Atomic process has open/,
+				/store\.sqlite-shm is open in this Atomic process while it has a SQLite database open/,
 			);
 			await assert.rejects(
 				createSearchToolDefinition(dir).execute(
@@ -406,7 +409,7 @@ test.runIf(posixLocks)(
 					undefined,
 					{} as never,
 				),
-				/store\.sqlite-shm is the -shm file of the SQLite database .*store\.sqlite that this Atomic process has open/,
+				/store\.sqlite-shm is open in this Atomic process while it has a SQLite database open/,
 			);
 			assert.equal(writeWaitsForLock(join(dir, "store.sqlite")), true);
 		});
@@ -427,7 +430,7 @@ test.runIf(posixLocks)(
 					undefined,
 					{} as never,
 				),
-				/store\.sqlite-shm is the -shm file of the SQLite database .*store\.sqlite that this Atomic process has open/,
+				/store\.sqlite-shm is open in this Atomic process while it has a SQLite database open/,
 			);
 			assert.equal(writeWaitsForLock(join(dir, "store.sqlite")), true);
 		});
@@ -448,7 +451,7 @@ test.runIf(posixLocks)(
 				undefined,
 				{} as never,
 			),
-			/store\.sqlite-shm is the -shm file of the SQLite database .*store\.sqlite that this Atomic process has open/,
+			/store\.sqlite-shm is open in this Atomic process while it has a SQLite database open/,
 		);
 		await assert.rejects(
 			createEditToolDefinition(dir).execute(
@@ -458,7 +461,7 @@ test.runIf(posixLocks)(
 				undefined,
 				{} as never,
 			),
-			/store\.sqlite-shm is the -shm file of the SQLite database .*store\.sqlite that this Atomic process has open/,
+			/store\.sqlite-shm is open in this Atomic process while it has a SQLite database open/,
 		);
 		assert.deepEqual(readFileSync(shm), before);
 	},

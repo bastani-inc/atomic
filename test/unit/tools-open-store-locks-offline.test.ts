@@ -124,3 +124,35 @@ test.runIf(process.platform !== "win32")(
 		assert.match(paths, /more\.txt/);
 	},
 );
+
+test.runIf(process.platform !== "win32")(
+	"without rg, a native search whose child process exits before it reads the request fails with the child's exit (#7493)",
+	async () => {
+		const root = makeTempDirectory("atomic-open-store-offline-exit-");
+		cleanups.push(() => removeTempDirectory(root));
+		mkdirSync(join(root, "store"));
+		const database = await openNodeSqliteDatabase(join(root, "store", "store.sqlite"));
+		cleanups.push(() => database.close());
+		await database.exec("CREATE TABLE items (n INTEGER NOT NULL)");
+		writeFileSync(join(root, "notes.txt"), "a needle in the notes\n");
+		const exit = join(root, "exit.cjs");
+		writeFileSync(exit, "process.stderr.write('stopped before the request'); process.exit(3);\n");
+		const nodeOptions = process.env.NODE_OPTIONS;
+		process.env.NODE_OPTIONS = `--require ${exit}`;
+		try {
+			await assert.rejects(
+				createGrepToolDefinition(root).execute(
+					"offline-early-exit",
+					{ pattern: "needle", path: root },
+					undefined,
+					undefined,
+					{} as never,
+				),
+				/The native search process exited with code 3: stopped before the request/,
+			);
+		} finally {
+			if (nodeOptions === undefined) delete process.env.NODE_OPTIONS;
+			else process.env.NODE_OPTIONS = nodeOptions;
+		}
+	},
+);
