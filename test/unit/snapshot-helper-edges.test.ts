@@ -124,13 +124,14 @@ describe.skipIf(process.platform === "win32")("a worktree the mount helper mount
 		const marker = await readChainMarker(stateDir);
 		assert.equal(marker?.generation, 1);
 		assert.equal(marker?.imageGeneration, 0);
-		// Only Linux's diff reads changes from shared extents, so only there does reading the copy replace it.
-		assert.equal(
-			saved.fallbackReason,
-			process.platform === "linux"
-				? "the mount helper's copy is read through its descriptor, which has no folder to probe for shared extents; using content diffing"
-				: undefined,
-		);
+		// Where the diff reads changes from shared extents (Linux XFS or btrfs) it needs no fallback; where it falls back to
+		// reading the image, the reason it gives is the helper's, never a folder's limits.
+		if (saved.fallbackReason !== undefined) {
+			assert.equal(
+				saved.fallbackReason,
+				"the mount helper's copy is read through its descriptor, which has no folder to probe for shared extents; using content diffing",
+			);
+		}
 	});
 
 	test("a save removes the image copies a killed save left in the worktree's state folder", async () => {
