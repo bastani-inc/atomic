@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getAgentConfigPaths, sliceHead } from "@bastani/atomic";
+import { writeFileWhole } from "../../shared/write-whole.js";
 
 export interface RunEntry {
 	agent: string;
@@ -54,7 +55,7 @@ export async function loadRunsForAgent(agent: string): Promise<RunEntry[]> {
 	if (lines.length > ROTATE_READ_THRESHOLD) {
 		lines = lines.slice(-ROTATE_KEEP);
 		try {
-			await fs.writeFile(HISTORY_PATH, `${lines.join("\n")}\n`, "utf-8");
+			await writeFileWhole(HISTORY_PATH, `${lines.join("\n")}\n`);
 		} catch {}
 	}
 

@@ -5,6 +5,7 @@ import { appendToActiveEventWriter } from "./event-jsonl-writer.js";
 import { publishFileExclusive, unlinkIfPresent } from "./exclusive-file-publication.js";
 import { pathExists as exists } from "./path-exists.js";
 import type { ArtifactPaths } from "./types.js";
+import { writeFileWhole } from "./write-whole.js";
 
 const CLEANUP_MARKER_FILE = ".last-cleanup";
 const CLEANUP_LOCK_FILE = ".cleanup.lock";
@@ -94,7 +95,7 @@ export async function cleanupOldArtifacts(dir: string, maxAgeDays: number): Prom
 		await cleanupOldArtifactEntry(path.join(dir, file), cutoff);
 	}
 
-	await fs.writeFile(markerPath, String(now));
+	await writeFileWhole(markerPath, String(now));
 }
 
 async function markerIsFresh(markerPath: string, now: number): Promise<boolean> {
@@ -229,7 +230,7 @@ async function cleanupSessionsRoot(sessionsBase: string, maxAgeDays: number): Pr
 		}
 
 		try {
-			if (await ownsCleanupLock(lockPath, lockToken)) await fs.writeFile(markerPath, String(now));
+			if (await ownsCleanupLock(lockPath, lockToken)) await writeFileWhole(markerPath, String(now));
 		} catch {
 			// Failing to record the marker only means the scan may repeat sooner.
 		}

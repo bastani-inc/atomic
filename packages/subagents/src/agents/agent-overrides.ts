@@ -1,7 +1,8 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { pathExists } from "../shared/path-exists.js";
 import { warnRemovedRoutingOption } from "../shared/removed-routing-warning.js";
+import { writeFileWhole } from "../shared/write-whole.js";
 import { getProjectAgentSettingsPath, getUserAgentSettingsPath } from "./agent-paths.js";
 import {
 	type AgentConfig,
@@ -111,7 +112,7 @@ async function readSettingsFileStrict(filePath: string): Promise<Record<string, 
 
 async function writeSettingsFile(filePath: string, settings: Record<string, unknown>): Promise<void> {
 	await mkdir(path.dirname(filePath), { recursive: true });
-	await writeFile(filePath, `${JSON.stringify(settings, null, 2)}\n`, "utf-8");
+	await writeFileWhole(filePath, `${JSON.stringify(settings, null, 2)}\n`);
 }
 
 function parseOverrideStringArrayOrFalse(
