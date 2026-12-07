@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
 	chmodSync,
 	existsSync,
@@ -165,6 +165,53 @@ function mutexOf(owner: Record<string, unknown> | undefined, ageMs = 0): void {
 
 describe("the directory takeover mutex, without the native lock (#5161)", () => {
 	beforeEach(() => setNativeLocksForTesting(null));
+
+	it("is never seen by another process with its owner empty or half written", async () => {
+		const mutexPath = takeoverMutexPath(lockPath);
+		const stop = join(directory, "stop");
+		// Reads the owner as fast as it can until `stop` exists: a missing owner is fine, an unreadable one is torn.
+		const reader = spawn(
+			process.execPath,
+			[
+				"-e",
+				`const fs = require("node:fs");
+				const [owner, stop] = process.argv.slice(1);
+				let owners = 0, torn = 0;
+				while (!fs.existsSync(stop)) {
+					let text;
+					try { text = fs.readFileSync(owner).toString("utf8"); } catch { continue; }
+					try { JSON.parse(text); owners++; } catch { torn++; }
+				}
+				console.log(JSON.stringify({ owners, torn }));`,
+				join(mutexPath, "owner"),
+				stop,
+			],
+			{ stdio: ["ignore", "pipe", "inherit"] },
+		);
+		let output = "";
+		reader.stdout.on("data", (chunk: Buffer) => {
+			output += chunk.toString("utf8");
+		});
+		const exited = new Promise<number | null>((resolve) => reader.once("exit", resolve));
+		let taken = 0;
+		try {
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			for (const end = Date.now() + 2_000; Date.now() < end; ) {
+				const mutex = takeTakeoverMutex(lockPath);
+				if (mutex === undefined) continue;
+				taken++;
+				mutex.release();
+			}
+		} finally {
+			// The reader stops by itself once `stop` exists, also when the loop above throws.
+			writeFileSync(stop, "");
+		}
+		assert.equal(await exited, 0);
+		const seen = JSON.parse(output) as { owners: number; torn: number };
+		assert.ok(taken > 100, `took the mutex ${taken} times`);
+		assert.ok(seen.owners > 0, "the reader saw an owner");
+		assert.equal(seen.torn, 0, `the reader found the owner empty or half written ${seen.torn} times`);
+	}, 30_000);
 
 	it("is judged by its age only when it names no owner (#5161)", () => {
 		mutexOf(undefined);

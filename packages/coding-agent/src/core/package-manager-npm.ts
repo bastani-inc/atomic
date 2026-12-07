@@ -1,5 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { gt, maxSatisfying, rcompare, satisfies } from "semver";
 import { APP_NAME, CONFIG_DIR_NAME, getProjectConfigDirs } from "../config.js";
@@ -182,7 +183,7 @@ async function ensureNpmProject(installRoot: string): Promise<void> {
 	const packageJsonPath = join(installRoot, "package.json");
 	if (!(await exists(packageJsonPath))) {
 		const pkgJson = { name: `${APP_NAME}-extensions`, private: true };
-		await writeFile(packageJsonPath, JSON.stringify(pkgJson, null, 2), "utf-8");
+		await writeFileWhole(packageJsonPath, JSON.stringify(pkgJson, null, 2));
 	}
 }
 
@@ -192,7 +193,19 @@ export async function ensureGitIgnore(dir: string): Promise<void> {
 	}
 	const ignorePath = join(dir, ".gitignore");
 	if (!(await exists(ignorePath))) {
-		await writeFile(ignorePath, "*\n!.gitignore\n", "utf-8");
+		await writeFileWhole(ignorePath, "*\n!.gitignore\n");
+	}
+}
+
+/** Writes `content` to `path` under a name of its own and renames it into place, so no reader sees part of it. */
+async function writeFileWhole(path: string, content: string): Promise<void> {
+	const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
+	try {
+		await writeFile(temporary, content, "utf-8");
+		await rename(temporary, path);
+	} catch (error) {
+		await rm(temporary, { force: true });
+		throw error;
 	}
 }
 

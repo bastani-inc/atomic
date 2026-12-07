@@ -9,7 +9,7 @@ import { dirname, join } from "path";
 import { CONFIG_DIR_NAME, getAgentConfigPaths, getAgentDir, getBinDir } from "./config.js";
 import { migrateKeybindingsConfig } from "./core/keybindings.ts";
 import { getDefaultSessionDirPath } from "./core/session-manager-paths.ts";
-import { FileSettingsStorage } from "./core/settings-storage.ts";
+import { FileSettingsStorage, writeSettingsFile, writeSettingsFileAsync } from "./core/settings-storage.ts";
 import type { SettingsScope } from "./core/settings-types.ts";
 import {
 	applyEarlyInputChunk,
@@ -95,7 +95,7 @@ export function migrateAuthToAuthJson(): string[] {
 
 	if (updatedSettings !== undefined) {
 		try {
-			writeFileSync(settingsPath, updatedSettings);
+			writeSettingsFile(settingsPath, updatedSettings);
 		} catch {}
 	}
 
@@ -155,7 +155,7 @@ export async function migrateAuthToAuthJsonAsync(): Promise<string[]> {
 
 	if (updatedSettings !== undefined) {
 		try {
-			await writeFile(settingsPath, updatedSettings);
+			await writeSettingsFileAsync(settingsPath, updatedSettings);
 		} catch {}
 	}
 
@@ -350,7 +350,7 @@ function migrateKeybindingsConfigFile(): void {
 		}
 		const { config, migrated } = migrateKeybindingsConfig(parsed as Record<string, unknown>);
 		if (!migrated) return;
-		writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf-8");
+		writeSettingsFile(configPath, `${JSON.stringify(config, null, 2)}\n`);
 	} catch {}
 }
 
@@ -364,7 +364,7 @@ async function migrateKeybindingsConfigFileAsync(): Promise<void> {
 		}
 		const { config, migrated } = migrateKeybindingsConfig(parsed as Record<string, unknown>);
 		if (!migrated) return;
-		await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf-8");
+		await writeSettingsFileAsync(configPath, `${JSON.stringify(config, null, 2)}\n`);
 	} catch {}
 }
 
