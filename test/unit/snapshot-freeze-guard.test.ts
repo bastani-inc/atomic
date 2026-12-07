@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
 	chmodSync,
 	closeSync,
@@ -13,14 +14,36 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, describe, test } from "vitest";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { afterEach, describe, test, vi } from "vitest";
 import { freezeUnderGuard } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
+import { NODE_TS_SOURCE_ARGS } from "../helpers/node-ts-sources.js";
+
+const IMAGE_PLATFORM = fileURLToPath(
+	new URL("../../packages/coding-agent/src/core/snapshots/image-platform.ts", import.meta.url),
+);
+
+/** When set, the guard's shell is started from a path where no shell is, as when the system can't start one. */
+const noShell = vi.hoisted(() => ({ on: false }));
+
+vi.mock("node:child_process", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:child_process")>();
+	return {
+		...actual,
+		spawn: ((command: string, ...rest: unknown[]) =>
+			(actual.spawn as (...args: unknown[]) => unknown)(
+				noShell.on && command === "/bin/sh" ? "/nonexistent/atomic-test/sh" : command,
+				...rest,
+			)) as typeof actual.spawn,
+	};
+});
 
 const tempDirs: string[] = [];
 const openFds: number[] = [];
 
 afterEach(() => {
+	noShell.on = false;
 	while (openFds.length > 0) closeSync(openFds.pop()!);
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
@@ -165,5 +188,71 @@ describe.skipIf(process.platform !== "linux")("the guard that pauses a worktree 
 		} finally {
 			guard.disarm();
 		}
+	});
+
+	test("a pause command that prints and then fails without a word is reported by its exit code, not taken for paused", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "atomic-freeze-guard-quiet-"));
+		tempDirs.push(dir);
+		const command = join(dir, "fsfreeze");
+		writeFileSync(command, "#!/bin/sh\necho working\nexit 3\n");
+		chmodSync(command, 0o755);
+		const rootFd = openSync(dir, "r");
+		openFds.push(rootFd);
+		await assert.rejects(
+			freezeUnderGuard(rootFd, [command]),
+			(error) => error instanceof Error && error.message === "exit 3",
+		);
+	});
+
+	test("a pause command that can't be run is reported in the guard's own words, naming the guard", async () => {
+		const fake = fakeFsfreeze();
+		await assert.rejects(
+			freezeUnderGuard(fake.rootFd, [join(tmpdir(), "atomic-test-no-such-command")]),
+			(error) =>
+				error instanceof Error &&
+				/^atomic-freeze-guard: .*atomic-test-no-such-command: not found$/mu.test(error.message),
+		);
+	});
+
+	test("a guard whose shell can't be started is reported with the system's error", async () => {
+		const fake = fakeFsfreeze();
+		noShell.on = true;
+		await assert.rejects(freezeUnderGuard(fake.rootFd, [fake.command]), { code: "ENOENT" });
+		assert.deepEqual(fake.calls(), []);
+	});
+
+	test("a process that paused the worktree can end while it is paused, and the guard resumes it then", async () => {
+		const fake = fakeFsfreeze();
+		const script = join(dirname(fake.command), "pause-and-end.mjs");
+		writeFileSync(
+			script,
+			[
+				'import { openSync } from "node:fs";',
+				`const { freezeUnderGuard } = await import(${JSON.stringify(pathToFileURL(IMAGE_PLATFORM).href)});`,
+				`await freezeUnderGuard(openSync(${JSON.stringify(fake.mountPoint)}, "r"), [${JSON.stringify(fake.command)}]);`,
+				'console.log("paused");',
+			].join("\n"),
+		);
+		const child = spawnSync(process.execPath, [...NODE_TS_SOURCE_ARGS, script], {
+			encoding: "utf8",
+			timeout: 60_000,
+			env: { ...process.env, ATOMIC_CODING_AGENT_DIR: join(dirname(fake.command), "agent") },
+		});
+		assert.equal(child.signal, null, `the pausing process didn't end by itself: ${child.stderr}`);
+		assert.equal(child.status, 0, child.stderr);
+		assert.equal(child.stdout.trim(), "paused");
+		assert.ok(await until(() => fake.calls().length === 4), fake.calls().join("\n"));
+		assert.deepEqual(fake.calls().slice(2), [`--unfreeze ${fake.mountPoint}`, `--unfreeze ${fake.mountPoint} done`]);
+	});
+
+	test("resuming or firing a guard that has already ended is harmless", async () => {
+		const fake = fakeFsfreeze();
+		const guard = await freezeUnderGuard(fake.rootFd, [fake.command]);
+		process.kill(guard.pid, "SIGKILL");
+		assert.ok(await until(() => !running(guard.pid)), "the guard ended");
+		guard.disarm();
+		guard.fire();
+		// A write to the ended guard fails later, on its own; it must not surface as an error of this process.
+		await new Promise((resolve) => setTimeout(resolve, 200));
 	});
 });
