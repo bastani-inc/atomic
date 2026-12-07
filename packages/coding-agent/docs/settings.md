@@ -599,8 +599,8 @@ If your `settings.json` contains snapshot or resume settings removed in 0.11.0, 
 - **`snapshots.baseFrom`:** Use `atomic snapshots base create`, `ensure`, or `seed` and `snapshots.baseCacheDir`.
 - **`snapshots.fullEvery`:** Every disk-image snapshot diffs directly against its prepared base.
 - **`snapshots.pool` (`maxIdlePerRepository`):** Worktree images live under `snapshots.imageDir`.
-- **`snapshots.autoCollect`, `snapshots.collectIntervalSeconds`:** Run `atomic snapshots collect` on an external schedule.
-- **`snapshots.graceSeconds`:** Pass `--grace SECONDS` to `atomic snapshots collect`.
+- **`snapshots.autoCollect`, `snapshots.collectIntervalSeconds`:** Run `atomic snapshots cleanup` on an external schedule.
+- **`snapshots.graceSeconds`:** Pass `--grace SECONDS` to `atomic snapshots cleanup`.
 - **`snapshots.engine`:** Atomic picks how a save finds changed blocks for each file system; `atomic snapshots status` shows the one it uses.
 - **`resume.setupCommand`:** Move setup commands into `.atomic/blueprint.yaml` under `maintenance`.
 

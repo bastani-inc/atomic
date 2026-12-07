@@ -99,7 +99,7 @@ const HELP = `Usage:
   ${APP_NAME} snapshots rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--force] [--mount-helper <path>] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots fork (--from-chain <chain-id> [--generation <n> | --snapshot <id>] | --new-chain) [--worktree <dir>] [--chain <new-chain-id>] [--from-storage <url>] [--from-credential-file <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--into <dir>] [--image <path>] [--verify-base] [--json]
   ${APP_NAME} snapshots remove --chain <chain-id> [--dry-run] [--yes] [--force] [--no-active-writers] [--worktree <dir>] [--storage <url>] [--credential-file <path>] [--json]
-  ${APP_NAME} snapshots collect [--dry-run] [--grace <seconds>] [--no-active-writers] [--storage <url>] [--credential-file <path>] [--json]
+  ${APP_NAME} snapshots cleanup [-n | --dry-run] [--grace <seconds>] [--no-active-writers] [--storage <url>] [--credential-file <path>] [--json]
 
 Commands:
   status   Show whether worktree snapshots are turned on and whether they are being saved, the storage URL, the
@@ -143,18 +143,19 @@ Commands:
   rollback Publish a new generation equal to an earlier generation (after mount succeeds) under the usual fence.
   fork     Start a new chain (generation 1) from a stored generation (--from-chain) or this worktree (--new-chain).
   remove   Remove a chain from snapshot storage: its head and the manifests of its generations. Then
-           \`${APP_NAME} snapshots collect\` deletes the stored objects no other chain uses. Pass --dry-run to see the
-           head, the generations and about how many bytes collect would free. It can't be undone: on a terminal it
+           \`${APP_NAME} snapshots cleanup\` deletes the stored objects no other chain uses. Pass --dry-run to see the
+           head, the generations and about how many bytes cleanup would free. It can't be undone: on a terminal it
            asks first; elsewhere it needs --yes. It refuses the chain this worktree saves to unless you pass --force;
            that worktree's next save then starts the chain afresh. When it can't tell whether this worktree saves to
            the chain in this storage, it refuses too and says what to run. --no-active-writers: you assert that nothing
            saves to this storage, for storage that can't refuse deleting a head a save just changed.
-  collect  Run mark-and-sweep garbage collection on snapshot storage, deleting unreferenced data
-           objects older than --grace seconds (default ${DEFAULT_SNAPSHOT_GRACE_SECONDS}, at least ${MIN_SAFE_SNAPSHOT_GRACE_SECONDS}). Pass --dry-run to preview.
-           --no-active-writers: you assert that no save runs against this storage while collect runs; it allows
+  cleanup  Delete stored objects that no chain head, kept generation or prepared base uses any more, once
+           they are older than --grace seconds (default ${DEFAULT_SNAPSHOT_GRACE_SECONDS}, at least ${MIN_SAFE_SNAPSHOT_GRACE_SECONDS}). Pass -n or --dry-run to preview.
+           --no-active-writers: you assert that no save runs against this storage while cleanup runs; it allows
            a shorter --grace and stores that can't refuse a stale delete.
            It exits 3 when it deleted nothing because saves might be running (run it again with
-           --no-active-writers when nothing saves to this storage).
+           --no-active-writers when nothing saves to this storage) or another cleanup holds its lock.
+           It frees snapshot storage only; \`${APP_NAME} storage cleanup\` frees the session store.
 
 Examples:
   Save a worktree; it prints how to restore it:
@@ -183,7 +184,7 @@ Exit codes:
   0  Done, a dry run included.
   1  Failed, you answered no when remove asked to confirm, or head didn't find the worktree saved.
   2  Usage mistake, including remove without --yes where there is no terminal to confirm on.
-  3  collect deleted nothing because saves might be running.
+  3  cleanup deleted nothing because saves or another cleanup might be running.
 
 SIGTERM or SIGINT stops a running command cleanly: it releases any checkpoint it holds, reports code "aborted", and
 exits 143 (SIGTERM) or 130 (SIGINT). It stops when the step it is in ends, which on a large save can take as long
@@ -214,7 +215,8 @@ Commands for a program that runs worktrees for others (a pool host), usually wit
               whole image and refuses if a listed value appears.
   release     Have the helper delete its kept copy (--handle). Running it again is safe.
   fetch       Write a prepared base read-only at --output, only when its ID and SHA-256s are the expected ones and
-              only in a folder no one but you or root can change (Linux only).
+              only in a folder no one but you or root can change (Linux only). --output must be outside
+              snapshots.baseCacheDir, where Atomic keeps and replaces its own copies of bases.
   ensure      Download and verify a prepared base into snapshots.baseCacheDir.
   seed        Add a prepared base file (or a base already in storage) to snapshots.baseCacheDir.
   verify      Re-hash the cached bases that are due (all of them with --all) and remove any that no longer match.
@@ -251,8 +253,8 @@ Host options (only these commands take them; the same commands without \`host\` 
                         is exactly this one.
   --skip-unacknowledged  (restore, with --head-must-be) Restore an older --generation over that newer head: its
                         files become the next generation. Without it, restore refuses rather than replace the head.
-  --scan-secrets-file <path>  (save, publish) A file listing values that must never be uploaded: JSON
-                        {"values": ["..."]}; each value at least 8 bytes in every form scanned. On Linux and macOS it
+  --scan-secrets-file <path>  (save, publish) A file listing values that must never be uploaded in a disk image:
+                        JSON {"values": ["..."]}; each value at least 8 bytes in every form scanned. On Linux and macOS it
                         must be a regular file with mode 0600, owned by you, and not a link; on Windows only that it is
                         a regular file is checked. Before uploading, save reads every changed part of the disk image,
                         and publish reads the whole base image; either refuses with secret-in-diff if a listed value
@@ -551,7 +553,7 @@ function describeChainRemoval(report: RemoveSnapshotChainReport): string[] {
 		report.head
 			? `Chain ${report.chain} in ${report.storage}: head generation ${report.head.generation} (snapshot ${report.head.snapshotId}, saved ${report.head.updatedAt}), ${report.generations.length} generation(s) kept (${report.generations[0]?.generation ?? report.head.generation}–${report.head.generation}).`
 			: `Chain ${report.chain} in ${report.storage} has no head; an earlier removal left ${report.manifestKeys.length} of its manifest(s).`,
-		`Removing it deletes ${report.head ? "its head and " : ""}its ${report.manifestKeys.length} manifest(s). \`${APP_NAME} snapshots collect\` then deletes about ${formatBytesHuman(report.reclaimableBytes)} of stored objects that no other chain or prepared base uses.`,
+		`Removing it deletes ${report.head ? "its head and " : ""}its ${report.manifestKeys.length} manifest(s). \`${APP_NAME} snapshots cleanup\` then deletes about ${formatBytesHuman(report.reclaimableBytes)} of stored objects that no other chain or prepared base uses.`,
 	];
 	if (report.worktreeChain === "yes") {
 		lines.push(
@@ -3432,7 +3434,7 @@ async function runSnapshotsSubcommand(
 				`Removed chain ${report.chain} from ${report.storage}: ${report.head ? `its head (generation ${report.head.generation}) and ` : ""}${report.manifestKeys.length} manifest(s).${report.worktreeChain === "yes" && report.head ? " This worktree's next save starts the chain afresh at generation 1." : ""}${report.worktreeChain === "unknown" ? ` This worktree's marker was left as it is: if its next save stops with head-missing, run \`${APP_NAME} snapshots save --new-chain\` in it.` : ""}`,
 			);
 			out(
-				`To delete its stored objects, run: ${APP_NAME} snapshots collect --storage ${quoteShellWord(report.storage)}${credFileOverride !== undefined ? ` --credential-file ${quoteShellWord(credFileOverride)}` : ""}`,
+				`To delete its stored objects, run: ${APP_NAME} snapshots cleanup --storage ${quoteShellWord(report.storage)}${credFileOverride !== undefined ? ` --credential-file ${quoteShellWord(credFileOverride)}` : ""}`,
 			);
 		};
 		const request = {
@@ -3509,7 +3511,7 @@ async function runSnapshotsSubcommand(
 		}
 	}
 
-	if (subcommand === "collect") {
+	if (subcommand === "cleanup") {
 		let dryRun = false;
 		let noActiveWriters = false;
 		let asJson = false;
@@ -3518,7 +3520,7 @@ async function runSnapshotsSubcommand(
 		let credFileOverride: string | undefined;
 		for (let i = 1; i < args.length; i++) {
 			const arg = args[i]!;
-			if (arg === "--dry-run") dryRun = true;
+			if (arg === "--dry-run" || arg === "-n") dryRun = true;
 			else if (arg === "--no-active-writers") noActiveWriters = true;
 			else if (arg === "--json") asJson = true;
 			else if (arg === "--grace") {
@@ -3541,7 +3543,7 @@ async function runSnapshotsSubcommand(
 				out(help);
 				return 0;
 			} else {
-				throw new SnapshotsUsageError(`Unknown option for "${APP_NAME} snapshots collect": ${arg}`);
+				throw new SnapshotsUsageError(`Unknown option for "${APP_NAME} snapshots cleanup": ${arg}`);
 			}
 		}
 
@@ -3572,7 +3574,10 @@ async function runSnapshotsSubcommand(
 			if (asJson) {
 				out(JSON.stringify(result, null, 2));
 			} else if (result.status === "skipped") {
-				out(`Snapshot collection skipped (${result.skipReason ?? "busy"}) on ${storeUrl}.`);
+				out(
+					`No snapshot data was deleted by this run: another cleanup holds the lock on ${storeUrl}. ` +
+						"Run this command again after it finishes.",
+				);
 			} else if (result.dryRun) {
 				out(
 					`Dry run on ${storeUrl}: scanned ${result.manifestsScanned} manifest(s) and ${result.dataObjectsScanned} data object(s); ` +
@@ -3581,10 +3586,11 @@ async function runSnapshotsSubcommand(
 				);
 			} else {
 				out(
-					`Collected ${result.deleted.length} unreferenced object(s) (${result.bytesReclaimed} bytes) from ${storeUrl} ` +
+					`Deleted ${result.deleted.length} unreferenced object(s) (${result.bytesReclaimed} bytes) from ${storeUrl} ` +
 						`(${result.liveObjects} live retained, ${result.skippedPrecondition.length} kept because a save was using them, ${result.failed.length} failed).`,
 				);
 			}
+			if (result.status === "skipped") return 3;
 			return result.failed.length > 0 ? 1 : 0;
 		} catch (error) {
 			if (
@@ -3594,7 +3600,7 @@ async function runSnapshotsSubcommand(
 				error.operation === "collectGarbage"
 			) {
 				const command = [
-					`${APP_NAME} snapshots collect`,
+					`${APP_NAME} snapshots cleanup`,
 					...args.slice(1).map((arg) => quoteShellWord(arg)),
 					"--no-active-writers",
 				].join(" ");
@@ -3602,7 +3608,7 @@ async function runSnapshotsSubcommand(
 					// Refused safely: a scheduled job can tell this from a failure by its exit status.
 					const message =
 						`Nothing was deleted. ${error.storageUrl} can't refuse a delete that happens while a save reuses the same object, ` +
-						`so collect won't delete while saves might run (${error.code}). ` +
+						`so cleanup won't delete while saves might run (${error.code}). ` +
 						`When no machine is saving snapshots to this storage, run \`${command}\`.`;
 					out(asJson ? JSON.stringify({ error: { code: error.code, message } }, null, 2) : message);
 					return 3;

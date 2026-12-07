@@ -90,7 +90,7 @@ Replace the following:
 - `RECORD_FILE`: a file holding the signed record your helper checks for the generation it attaches.
 - `TURN_ID`: your host's ID for the turn the save records.
 - `GENERATION`: the chain head your host last saw (`0` before the first save).
-- `SCAN_FILE`: a file holding `{"values": ["..."]}`, the values that must never be uploaded (mode `0600` on Linux and macOS).
+- `SCAN_FILE`: a file holding `{"values": ["..."]}`, the values that must never be uploaded in a disk image (mode `0600` on Linux and macOS). A sleep save's memory image isn't scanned; see [Scan a save for secrets](#scan-a-save-for-secrets).
 
 ## Host commands
 
@@ -134,7 +134,7 @@ A relative `--expect` file, `--scan-secrets-file`, `--encryption-key-file`, `--b
 
 ### Fetch a base for the helper
 
-`host fetch BASE_ID --expect-raw-sha256 HEX --output PATH` writes a base read-only (`0444`) at `PATH`. It does so only when the base's record names exactly that ID and those SHA-256s (otherwise `wrong-base`) and the downloaded image hashes to them. An exact read-only copy of that base already at `PATH` is kept. It never writes over anything else at `PATH`: another file, a file it can't read, or a link there is refused with `path-collision`. A part of `PATH`'s folder that is a file, or a folder it may not look inside, is refused with `invalid-setting`.
+`host fetch BASE_ID --expect-raw-sha256 HEX --output PATH` writes a base read-only (`0444`) at `PATH`. It does so only when the base's record names exactly that ID and those SHA-256s (otherwise `wrong-base`) and the downloaded image hashes to them. An exact read-only copy of that base already at `PATH` is kept, and it prints `already in place base BASE_ID at PATH` (`alreadyPresent: true` with `--json`). That includes a copy another `host fetch` of the same base placed there while this one ran, so two fetches to one `PATH` both succeed. It never writes over anything else at `PATH`: another file, a file it can't read, a socket, or a link there is refused with `path-collision`. A part of `PATH`'s folder that is a file, or a folder it may not look inside, is refused with `invalid-setting`. `PATH` must be outside the base cache folder (`snapshots.baseCacheDir`), where Atomic keeps and replaces its own copies of bases: a `PATH` in it, by its path or through a link, is refused with `invalid-setting` before anything is downloaded. So is a `snapshots.baseCacheDir` that leads through a link that doesn't lead to an existing folder, since making a folder could move the cache there; point that link at an existing folder, or set `snapshots.baseCacheDir` to one that exists. Atomic makes the folders it writes in inside the base cache itself (one per storage, and `.tmp`), so a link in place of one of them is refused too: remove it, and Atomic makes the folder again. The base cache folder, each folder above it, and the folders Atomic makes in it are checked the way the output's folders are, before anything is downloaded. One that anyone but you or root could rename files in is refused with `invalid-setting`, naming that folder and, when its group or others can write to it, the `chmod go-w -- FOLDER` that fixes it. So is one on another file system than those below. The folder for the storage and `.tmp`, which hold the cache's files, may not let anyone else add files at all, sticky bit or not. Atomic makes its cache folders itself, `0700` (less what your umask removes), and refuses a folder someone else made at one of those names first.
 
 It checks a copy in a private folder through one descriptor, then links that file into place. It never replaces an existing file, and never follows a link at `PATH` itself. Links in the folders above `PATH` are resolved first; it makes missing folders `0755` (less what your umask removes) and prints where it placed the file.
 
@@ -147,6 +147,8 @@ It works on Linux only, and only on ext4, XFS, btrfs, or tmpfs, for the output f
 `host ensure BASE_ID` downloads a base and caches it read-only (`0444`) in `snapshots.baseCacheDir`, scoped per storage URL. It checks the SHA-256 of every byte against `rawSha256` first (in parallel, one GiB per CPU core, when the base records segment hashes). `--verify-base` hashes a cached base again.
 
 `host seed FILE_OR_BASE_ID` packages a local image file as a base, or ensures an existing base.
+
+`host fetch` uses the same cache, and first checks that no one but you or root can change it: see [Fetch a base for the helper](#fetch-a-base-for-the-helper).
 
 `host verify` checks the cached bases not checked in the last 24 hours and removes any that no longer match. It prints how many it checked and how many aren't due yet; `--all` checks every cached base. A restore downloads and checks the base it needs by itself, so these commands are for warming a cache or an idle-time check.
 
@@ -342,7 +344,7 @@ Replace the following:
 
 **The key:** `--memory-encryption-key-file` holds the image's own 32-byte key, and Atomic reads it like the other key files (see [Pass encryption keys in files](#pass-encryption-keys-in-files)). It can't be the storage's key, and a command refuses it next to `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`. Atomic encrypts each object with AES-256-GCM under a key derived from it with HKDF-SHA256 (label "atomic memory image contents v1"), with a fresh random nonce. The object's authenticated data binds the key ID (label "atomic memory image key id v1", 8 bytes), the object's full name, and the SHA-256 of its contents, so no one can read an object under another key or move it to another name. Only the image's encrypted manifest keeps the SHA-256 of its contents.
 
-**In storage:** an image is `memory/MEMORY_ID/manifest.json` and `memory/MEMORY_ID/chunks/000000`, `000001`, and so on, next to the disk chain. The chunks hold each file's data, compressed and encrypted, 8 MiB each before compression. A save writes nothing else, an image shares nothing with another image or with the disk chain, and `atomic snapshots collect` never reads or deletes it. To drop an image, delete every object whose name starts with `memory/MEMORY_ID/` (with the slash): that removes all of it and nothing else. Removing a chain doesn't remove its generations' memory images either: delete their prefixes the same way.
+**In storage:** an image is `memory/MEMORY_ID/manifest.json` and `memory/MEMORY_ID/chunks/000000`, `000001`, and so on, next to the disk chain. The chunks hold each file's data, compressed and encrypted, 8 MiB each before compression. A save writes nothing else, an image shares nothing with another image or with the disk chain, and `atomic snapshots cleanup` never reads or deletes it. To drop an image, delete every object whose name starts with `memory/MEMORY_ID/` (with the slash): that removes all of it and nothing else. Removing a chain doesn't remove its generations' memory images either: delete their prefixes the same way.
 
 What these rules guarantee:
 

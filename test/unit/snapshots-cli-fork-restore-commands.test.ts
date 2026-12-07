@@ -76,7 +76,7 @@ function withoutFunctions(options: Call): Call {
 	);
 }
 
-describe("atomic snapshots fork, restore, detach and collect: what they pass and what they print", () => {
+describe("atomic snapshots fork, restore, detach and cleanup: what they pass and what they print", () => {
 	let root: string;
 	let cwd: string;
 	let agentDir: string;
@@ -762,7 +762,7 @@ describe("atomic snapshots fork, restore, detach and collect: what they pass and
 		});
 	});
 
-	describe("collect", () => {
+	describe("cleanup", () => {
 		const COLLECTED = {
 			status: "collected",
 			dryRun: false,
@@ -778,16 +778,16 @@ describe("atomic snapshots fork, restore, detach and collect: what they pass and
 
 		it("reads --grace as a whole number of seconds, and passes it with the run's options", async () => {
 			stubs.results.collect = [COLLECTED];
-			assert.deepEqual(await run(["collect", "--grace"]), usage("--grace requires a value"));
+			assert.deepEqual(await run(["cleanup", "--grace"]), usage("--grace requires a value"));
 			for (const raw of ["-1", "1.5", "x", " 60"]) {
 				assert.deepEqual(
-					await run(["collect", "--grace", raw]),
+					await run(["cleanup", "--grace", raw]),
 					usage(`Invalid --grace value "${raw}": expected a non-negative integer number of seconds`),
 					raw,
 				);
 			}
 			await run([
-				"collect",
+				"cleanup",
 				"--grace",
 				"7200",
 				"--dry-run",
@@ -797,7 +797,7 @@ describe("atomic snapshots fork, restore, detach and collect: what they pass and
 				"--credential-file",
 				"/creds/store.json",
 			]);
-			await run(["collect", "--storage", STORE]);
+			await run(["cleanup", "--storage", STORE]);
 			assert.deepEqual(callsTo("collect"), [
 				{ graceSeconds: 7200, dryRun: true, noActiveWriters: true },
 				{ graceSeconds: 3600, dryRun: false, noActiveWriters: false },
@@ -811,45 +811,45 @@ describe("atomic snapshots fork, restore, detach and collect: what they pass and
 			);
 			assert.equal(stubs.closed, 2);
 			assert.deepEqual(
-				await run(["collect", "--bogus"]),
-				usage('Unknown option for "atomic snapshots collect": --bogus'),
+				await run(["cleanup", "--bogus"]),
+				usage('Unknown option for "atomic snapshots cleanup": --bogus'),
 			);
 		});
 
 		it("works with snapshots on in settings and the storage given on the command line", async () => {
 			stubs.results.collect = [COLLECTED];
-			const result = await run(["collect", "--storage", STORE], { ATOMIC_SNAPSHOTS: "1" });
+			const result = await run(["cleanup", "--storage", STORE], { ATOMIC_SNAPSHOTS: "1" });
 			assert.deepEqual([result.code, result.err], [0, []]);
 		});
 
 		it("says what it collected, skipped or would collect, and exits 1 when a delete failed", async () => {
 			stubs.results.collect = [COLLECTED];
 			const storage = ["--storage", STORE];
-			assert.deepEqual(await run(["collect", ...storage]), {
+			assert.deepEqual(await run(["cleanup", ...storage]), {
 				code: 0,
 				out: [
-					"Collected 2 unreferenced object(s) (2048 bytes) from file:///srv/store (7 live retained, 1 kept because a save was using them, 0 failed).",
+					"Deleted 2 unreferenced object(s) (2048 bytes) from file:///srv/store (7 live retained, 1 kept because a save was using them, 0 failed).",
 				],
 				err: [],
 			});
 			stubs.results.collect = [{ ...COLLECTED, failed: ["d"] }];
-			assert.equal((await run(["collect", ...storage])).code, 1);
+			assert.equal((await run(["cleanup", ...storage])).code, 1);
 			stubs.results.collect = [{ ...COLLECTED, dryRun: true }];
-			assert.deepEqual((await run(["collect", ...storage])).out, [
+			assert.deepEqual((await run(["cleanup", ...storage])).out, [
 				"Dry run on file:///srv/store: scanned 4 manifest(s) and 10 data object(s); 7 live, 2 eligible for deletion (2048 bytes) with grace 3600s. A real run checks whether this storage needs --no-active-writers.",
 			]);
-			assert.deepEqual((await run(["collect", ...storage, "--no-active-writers"])).out, [
+			assert.deepEqual((await run(["cleanup", ...storage, "--no-active-writers"])).out, [
 				"Dry run on file:///srv/store: scanned 4 manifest(s) and 10 data object(s); 7 live, 2 eligible for deletion (2048 bytes) with grace 3600s.",
 			]);
 			stubs.results.collect = [{ ...COLLECTED, status: "skipped", skipReason: "another collect holds the lock" }];
-			assert.deepEqual((await run(["collect", ...storage])).out, [
-				"Snapshot collection skipped (another collect holds the lock) on file:///srv/store.",
+			assert.deepEqual((await run(["cleanup", ...storage])).out, [
+				"No snapshot data was deleted by this run: another cleanup holds the lock on file:///srv/store. Run this command again after it finishes.",
 			]);
 			stubs.results.collect = [{ ...COLLECTED, status: "skipped" }];
-			assert.deepEqual((await run(["collect", ...storage])).out, [
-				"Snapshot collection skipped (busy) on file:///srv/store.",
+			assert.deepEqual((await run(["cleanup", ...storage])).out, [
+				"No snapshot data was deleted by this run: another cleanup holds the lock on file:///srv/store. Run this command again after it finishes.",
 			]);
-			assert.deepEqual(JSON.parse((await run(["collect", ...storage, "--json"])).out.join("\n")), {
+			assert.deepEqual(JSON.parse((await run(["cleanup", ...storage, "--json"])).out.join("\n")), {
 				...COLLECTED,
 				status: "skipped",
 			});
@@ -866,28 +866,28 @@ describe("atomic snapshots fork, restore, detach and collect: what they pass and
 					retryable: false,
 				});
 			const storage = ["--storage", STORE];
-			const command = `atomic snapshots collect --storage ${quoteShellWord(STORE)} --no-active-writers`;
+			const command = `atomic snapshots cleanup --storage ${quoteShellWord(STORE)} --no-active-writers`;
 
 			stubs.results.collect = [storeError("conditional-delete-unsupported", "collectGarbage")];
-			const unsupported = `Nothing was deleted. file:///srv/store can't refuse a delete that happens while a save reuses the same object, so collect won't delete while saves might run (conditional-delete-unsupported). When no machine is saving snapshots to this storage, run \`${command}\`.`;
-			assert.deepEqual(await run(["collect", ...storage]), { code: 3, out: [unsupported], err: [] });
-			assert.deepEqual(JSON.parse((await run(["collect", ...storage, "--json"])).out.join("\n")), {
+			const unsupported = `Nothing was deleted. file:///srv/store can't refuse a delete that happens while a save reuses the same object, so cleanup won't delete while saves might run (conditional-delete-unsupported). When no machine is saving snapshots to this storage, run \`${command}\`.`;
+			assert.deepEqual(await run(["cleanup", ...storage]), { code: 3, out: [unsupported], err: [] });
+			assert.deepEqual(JSON.parse((await run(["cleanup", ...storage, "--json"])).out.join("\n")), {
 				error: {
 					code: "conditional-delete-unsupported",
-					message: `Nothing was deleted. file:///srv/store can't refuse a delete that happens while a save reuses the same object, so collect won't delete while saves might run (conditional-delete-unsupported). When no machine is saving snapshots to this storage, run \`atomic snapshots collect --storage ${quoteShellWord(STORE)} --json --no-active-writers\`.`,
+					message: `Nothing was deleted. file:///srv/store can't refuse a delete that happens while a save reuses the same object, so cleanup won't delete while saves might run (conditional-delete-unsupported). When no machine is saving snapshots to this storage, run \`atomic snapshots cleanup --storage ${quoteShellWord(STORE)} --json --no-active-writers\`.`,
 				},
 			});
 
 			stubs.results.collect = [storeError("invalid-setting", "collectGarbage")];
-			const short = await run(["collect", ...storage, "--grace", "60"]);
+			const short = await run(["cleanup", ...storage, "--grace", "60"]);
 			assert.deepEqual(short, {
 				code: 1,
 				out: [],
 				err: [
-					`Error: --grace 60 is shorter than 1800 seconds, the shortest grace that is safe while saves might run (invalid-setting). Nothing was deleted. Use --grace 1800 or longer, or, when no machine is saving snapshots to this storage, run \`atomic snapshots collect --storage ${quoteShellWord(STORE)} --grace 60 --no-active-writers\`.`,
+					`Error: --grace 60 is shorter than 1800 seconds, the shortest grace that is safe while saves might run (invalid-setting). Nothing was deleted. Use --grace 1800 or longer, or, when no machine is saving snapshots to this storage, run \`atomic snapshots cleanup --storage ${quoteShellWord(STORE)} --grace 60 --no-active-writers\`.`,
 				],
 			});
-			const longEnough = await run(["collect", ...storage, "--grace", "1800"]);
+			const longEnough = await run(["cleanup", ...storage, "--grace", "1800"]);
 			assert.equal(longEnough.code, 1);
 			assert.ok(!longEnough.err[0]?.includes("is shorter than"), longEnough.err[0]);
 
@@ -897,21 +897,21 @@ describe("atomic snapshots fork, restore, detach and collect: what they pass and
 				["access-denied", "collectGarbage", []],
 			] as const) {
 				stubs.results.collect = [storeError(code, operation)];
-				const result = await run(["collect", ...storage, ...flags]);
+				const result = await run(["cleanup", ...storage, ...flags]);
 				assert.equal(result.code, 1, `${code} ${operation}`);
 				assert.deepEqual(result.out, [], `${code} ${operation}`);
 			}
 			stubs.results.collect = [new Error("collectGarbage failed")];
-			assert.deepEqual((await run(["collect", ...storage])).err, ["Error: collectGarbage failed"]);
+			assert.deepEqual((await run(["cleanup", ...storage])).err, ["Error: collectGarbage failed"]);
 
 			stubs.results.collect = [storeError("access-denied", "collectGarbage")];
-			const refusedWithShortGrace = await run(["collect", ...storage, "--grace", "60"]);
+			const refusedWithShortGrace = await run(["cleanup", ...storage, "--grace", "60"]);
 			assert.equal(refusedWithShortGrace.code, 1);
 			assert.ok(!refusedWithShortGrace.err[0]?.includes("is shorter than"), refusedWithShortGrace.err[0]);
 		});
 
 		it("needs storage even while snapshots are turned on without one", async () => {
-			const result = await run(["collect"], { ATOMIC_SNAPSHOTS: "1" });
+			const result = await run(["cleanup"], { ATOMIC_SNAPSHOTS: "1" });
 			assert.equal(result.code, 1);
 			assert.equal(callsTo("collect").length, 0);
 			assert.match(result.err[0] ?? "", /^Error \(no-storage\): /u);
@@ -922,7 +922,7 @@ describe("atomic snapshots fork, restore, detach and collect: what they pass and
 				[{ ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_COMPRESSION: "fast" }, "invalid-setting"],
 				[{ ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_BASE_STORAGE: "ftp://example.com/bases" }, "bad-storage-url"],
 			] as const) {
-				const result = await run(["collect", "--json"], env);
+				const result = await run(["cleanup", "--json"], env);
 				assert.equal(result.code, 1);
 				assert.equal((JSON.parse(result.out.join("\n")) as { error: { code: string } }).error.code, code);
 			}

@@ -408,9 +408,9 @@ export function storageFullError(init: {
 			`${init.key === undefined ? "" : ` "${init.key}"`}`,
 		hint:
 			"Free space in that storage or raise its quota, then save again; until then, trying again fails the same way. " +
-			"A save that stopped partway leaves the chunks it already stored; `atomic snapshots collect` deletes them once they " +
+			"A save that stopped partway leaves the chunks it already stored; `atomic snapshots cleanup` deletes them once they " +
 			"are older than its grace period (1 hour by default), or right away with " +
-			"`atomic snapshots collect --grace 0 --no-active-writers` while nothing else saves to this storage.",
+			"`atomic snapshots cleanup --grace 0 --no-active-writers` while nothing else saves to this storage.",
 		retryable: false,
 		cause: refusalCause(init.service, init.statusCode, init.errorCode),
 	});

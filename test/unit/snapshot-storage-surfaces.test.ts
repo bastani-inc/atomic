@@ -31,7 +31,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/mount-check.ts", () => (
 	}),
 }));
 
-describe("Snapshot storage configuration surfaces (settings, env, CLI, status, collect)", () => {
+describe("Snapshot storage configuration surfaces (settings, env, CLI, status, cleanup)", () => {
 	let tempDir: string;
 
 	beforeEach(async () => {
@@ -170,7 +170,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 		assert.equal(disabled.snapshotsEnabled, false);
 	});
 
-	it("drives atomic snapshots on|off|storage|status --check|collect end-to-end against file:// storage", async () => {
+	it("drives atomic snapshots on|off|storage|status --check|cleanup end-to-end against file:// storage", async () => {
 		const agentDir = join(tempDir, "agent");
 		const cwd = join(tempDir, "project");
 		const storeDir = join(tempDir, "snap-store");
@@ -237,7 +237,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 		assert.equal(checkedJson.check.canRead, true);
 		assert.equal(checkedJson.check.canWrite, true);
 
-		// 6. Seed one live manifest + one orphan blob, run `atomic snapshots collect --dry-run` and real `collect --grace 0`
+		// 6. Seed one live manifest + one orphan blob, run `atomic snapshots cleanup --dry-run` and real `cleanup --grace 0`
 		const store = await openSnapshotObjectStore({ url: storeUrl });
 		const liveData = new TextEncoder().encode("live-cli-blob");
 		const liveHash = sha256Bytes(liveData);
@@ -254,15 +254,15 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 		});
 		await store.close();
 
-		const dry = await run(["collect", "--dry-run", "--grace", "0", "--json"]);
+		const dry = await run(["cleanup", "--dry-run", "--grace", "0", "--json"]);
 		assert.equal(dry.code, 0, dry.stderr);
 		assert.equal(JSON.parse(dry.stdout).candidateObjects.length, 1);
 
-		const shortRefused = await run(["collect", "--grace", "0", "--json"]);
+		const shortRefused = await run(["cleanup", "--grace", "0", "--json"]);
 		assert.equal(shortRefused.code, 1);
 		assert.match(shortRefused.stdout, /1800/);
 
-		const swept = await run(["collect", "--grace", "0", "--no-active-writers", "--json"]);
+		const swept = await run(["cleanup", "--grace", "0", "--no-active-writers", "--json"]);
 		assert.equal(swept.code, 0, swept.stderr);
 		const sweptJson = JSON.parse(swept.stdout);
 		assert.deepEqual(sweptJson.deleted, [dataObjectKey(orphanHash)]);

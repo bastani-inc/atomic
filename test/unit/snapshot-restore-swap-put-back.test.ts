@@ -253,6 +253,7 @@ describe("a restore that must put the worktree's image back only puts back and m
 			(error) =>
 				error instanceof SnapshotError &&
 				error.code === "chain-conflict" &&
+				error.retryable === false &&
 				error.message ===
 					`A file appeared at "${env.imageB}" while putting back the image an interrupted restore had moved aside; ` +
 						`both are kept. Your previous image is at "${backup}".`,

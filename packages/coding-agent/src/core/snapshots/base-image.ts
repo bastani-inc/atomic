@@ -251,6 +251,14 @@ export function baseCacheDirForStore(baseCacheDir: string, storeUrl: string): st
 	return join(baseCacheDir, createHash("sha256").update(storeUrl).digest("hex").slice(0, 16));
 }
 
+/** The cache folder `ensureLocalBaseImage` keeps the bases it reads from `store` in. */
+export function storeBaseCacheDir(baseCacheDir: string, store: SnapshotObjectStore): string {
+	return baseCacheDirForStore(
+		baseCacheDir,
+		(store as { readonly cacheNamespace?: string }).cacheNamespace ?? store.url,
+	);
+}
+
 /**
  * Removes what a killed process left in the base cache: a half-written base image or stamp in the store's folder, and
  * its download or build folder under `.tmp` (a full image copy). Only entries whose process ID is no longer running.
@@ -827,8 +835,7 @@ export async function ensureLocalBaseImage(
 			retryable: false,
 		});
 	}
-	const storeNamespace = (store as { readonly cacheNamespace?: string }).cacheNamespace ?? store.url;
-	const cacheDir = baseCacheDirForStore(options.baseCacheDir, storeNamespace);
+	const cacheDir = storeBaseCacheDir(options.baseCacheDir, store);
 	await sweepDeadBaseCacheTemps(options.baseCacheDir, cacheDir);
 	const destPath = cachedBaseImagePath(cacheDir, base.rawSha256, base.imageFormat);
 	const stampPath = cachedBaseStampPath(cacheDir, base.rawSha256);

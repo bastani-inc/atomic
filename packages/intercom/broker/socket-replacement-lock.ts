@@ -1,7 +1,8 @@
 import { randomUUID } from "crypto";
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "fs";
+import { mkdir, rm, writeFile } from "fs/promises";
 import { basename, dirname, join } from "path";
-import { renameWithRetry } from "./rename-retry.js";
+import { renameCheckedWithRetry, renameWithRetry } from "./rename-retry.js";
 import {
   createLockFile,
   type HolderState,
@@ -30,6 +31,11 @@ export interface SocketReplacementLockOptions {
 export interface SocketReplacementLock {
   (): void;
   held(): boolean;
+  /**
+   * Releases the lock as the call does, with the directory renames that hand it on made off the caller's thread: for a
+   * broker that already serves its sessions. Settles once the lock is released (or was already).
+   */
+  releaseAsync(): Promise<void>;
 }
 
 export class SocketLockHolderUnknownError extends Error {
@@ -84,6 +90,22 @@ function removeDirectory(path: string): void {
   try {
     rmSync(path, { recursive: true, force: true });
   } catch {}
+}
+
+/**
+ * A generation's directory made ready off the caller's thread, under a staging name no broker takes for a generation:
+ * the caller publishes it, or removes it, itself.
+ */
+async function stageGenerationAsync(lockPath: string, record: string): Promise<string | undefined> {
+  const staging = join(dirname(lockPath), `${stagingPrefix(lockPath)}${ownIdentity()}-${randomUUID()}`);
+  try {
+    await mkdir(staging);
+    await writeFile(join(staging, "owner"), record);
+    return staging;
+  } catch {
+    await rm(staging, { recursive: true, force: true }).catch(() => {});
+    return undefined;
+  }
 }
 
 function trashPrefix(lockPath: string): string {
@@ -257,5 +279,33 @@ export async function acquireSocketReplacementLock(
     if (!holdsGeneration()) return;
     if (createGeneration(lockPath, generation + 1, RELEASED)) removeGeneration(lockPath, generation);
   };
-  return Object.assign(release, { held });
+  let releasing: Promise<void> | undefined;
+  const releaseAsync = (): Promise<void> => {
+    if (releasing !== undefined) return releasing;
+    if (released) return Promise.resolve();
+    released = true;
+    releasing = (async () => {
+      removeFileIfUnchanged(lockPath, record);
+      if (!holdsGeneration()) return;
+      // The released generation's directory is written off the caller's thread. It is published, and this broker's
+      // generation retired, by renames each made right after the lock is checked again, so both act on this lock's own
+      // directory, as the synchronous release's do; Windows' retries between attempts wait off the thread.
+      const staging = await stageGenerationAsync(lockPath, RELEASED);
+      if (staging === undefined) return;
+      let trash: string | undefined;
+      try {
+        if (!(await renameCheckedWithRetry(staging, generationPath(lockPath, generation + 1), holdsGeneration))) return;
+        trash = join(dirname(lockPath), `${trashPrefix(lockPath)}${randomUUID()}`);
+        const ownGeneration = () => generationRecord(lockPath, generation) === record;
+        if (!(await renameCheckedWithRetry(generationPath(lockPath, generation), trash, ownGeneration))) trash = undefined;
+      } catch {
+        // Not handed on: a broker that starts later finds this generation's holder gone, as after a crash.
+      } finally {
+        await rm(staging, { recursive: true, force: true }).catch(() => {});
+        if (trash !== undefined) await rm(trash, { recursive: true, force: true }).catch(() => {});
+      }
+    })().catch(() => {});
+    return releasing;
+  };
+  return Object.assign(release, { held, releaseAsync });
 }

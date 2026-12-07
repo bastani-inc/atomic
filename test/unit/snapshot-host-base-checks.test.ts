@@ -732,7 +732,7 @@ describe.skipIf(!canPlaceFetchedBase)("where a fetched base may be placed", () =
 		assert.equal(readFileSync(plain, "utf8"), "a file");
 	});
 
-	test("reports a socket at the output as the open's own error, and leaves it there", async () => {
+	test("refuses a socket at the output, saying it can't check it, and leaves it there", async () => {
 		const sandbox = createSnapshotSandbox("atomic-host-checks-");
 		const { base } = await published(sandbox);
 		const out = join(realpathSync(sandbox.root), "out");
@@ -742,9 +742,11 @@ describe.skipIf(!canPlaceFetchedBase)("where a fetched base may be placed", () =
 		const server = createServer();
 		servers.push(server);
 		await new Promise<void>((resolve) => server.listen(socket, () => resolve()));
-		await assert.rejects(fetchTo(sandbox, base, socket), (error) => {
-			const failed = error as NodeJS.ErrnoException;
-			return !isSnapshotError(error) && failed.code === "ENXIO" && failed.syscall === "open";
+		const error = await refusal(() => fetchTo(sandbox, base, socket));
+		assert.deepEqual(parts(error), {
+			code: "path-collision",
+			retryable: false,
+			message: `"${socket}" already exists, and Atomic can't read it to check whether it's a read-only copy of base "${base.baseId}"; Atomic never overwrites it. Move it away, or choose another output path.`,
 		});
 		assert.equal(lstatSync(socket).isSocket(), true);
 	});
@@ -829,10 +831,11 @@ describe.skipIf(!canPlaceFetchedBase)(
 			controller.abort(stopped);
 			hold.release();
 			await assert.rejects(fetching, (error) => error === stopped);
-			assert.deepEqual(
-				readdirSync(sandbox.baseCacheDir).filter((name) => name !== ".tmp"),
-				[],
+			// The cache keeps its own folders, which the fetch makes first, but no base and no part of one.
+			const cached = readdirSync(sandbox.baseCacheDir, { recursive: true, encoding: "utf8" }).filter(
+				(name) => !statSync(join(sandbox.baseCacheDir, name)).isDirectory(),
 			);
+			assert.deepEqual(cached, []);
 			assert.deepEqual(readdirSync(dirname(output)), []);
 		});
 
@@ -849,7 +852,7 @@ describe.skipIf(!canPlaceFetchedBase)(
 			assert.deepEqual(parts(error), {
 				code: "path-collision",
 				retryable: false,
-				message: `"${output}" already exists; Atomic writes a fetched base only where no file is.`,
+				message: `"${output}" already exists and is not a read-only copy of base "${base.baseId}"; Atomic never overwrites it.`,
 			});
 			assert.equal(readFileSync(output, "utf8"), "another program's file");
 			assert.deepEqual(readdirSync(dirname(output)), ["b.img"]);

@@ -71,7 +71,7 @@ async function withoutStorageUrl(env: Awaited<ReturnType<typeof twoChains>>) {
 }
 
 describe("removing a chain", () => {
-	test("a dry run reports the head, the generations and the bytes collect would reclaim, and removes nothing", async () => {
+	test("a dry run reports the head, the generations and the bytes cleanup would reclaim, and removes nothing", async () => {
 		const env = await twoChains();
 		const report = await removeSnapshotChain({ chain: SOURCE, cwd: env.outside, dryRun: true, ...env.common });
 		assert.equal(report.removed, false);
@@ -84,12 +84,12 @@ describe("removing a chain", () => {
 		);
 		// Generation 2's block 5 is named by no other chain; generation 1's objects are shared with the fork.
 		assert.ok(report.reclaimableBytes > 0, `reclaimable ${report.reclaimableBytes}`);
-		assert.match(report.collectCommand, /^atomic snapshots collect --storage file:\/\//u);
+		assert.match(report.cleanupCommand, /^atomic snapshots cleanup --storage file:\/\//u);
 		const listed = await listSnapshots({ cwd: env.outside, chain: SOURCE, ...env.common });
 		assert.equal(listed.head?.generation, 2);
 	});
 
-	test("removes only the head; after collect the other chain still restores, and the removed one is gone", async () => {
+	test("removes only the head; after cleanup the other chain still restores, and the removed one is gone", async () => {
 		const env = await twoChains();
 		const report = await removeSnapshotChain({ chain: SOURCE, cwd: env.outside, ...env.common });
 		assert.equal(report.removed, true);
@@ -678,7 +678,7 @@ describe("atomic snapshots remove", () => {
 		assert.equal(await confirmOnTerminal("Remove chain source-chain?", { input, output }, stop.signal), false);
 	});
 
-	test("asks before removing; no keeps the chain, yes removes it and names the collect command", async () => {
+	test("asks before removing; no keeps the chain, yes removes it and names the cleanup command", async () => {
 		const env = await twoChains();
 		const declined = await cli(env, ["--chain", SOURCE], async () => false);
 		assert.equal(declined.code, 1);
@@ -686,7 +686,7 @@ describe("atomic snapshots remove", () => {
 		const removed = await cli(env, ["--chain", SOURCE], async () => true);
 		assert.equal(removed.code, 0);
 		assert.match(removed.stdout, /Removed chain source-chain/u);
-		assert.match(removed.stdout, /To delete its stored objects, run: atomic snapshots collect --storage file:\/\//u);
+		assert.match(removed.stdout, /To delete its stored objects, run: atomic snapshots cleanup --storage file:\/\//u);
 		const again = await cli(env, ["--chain", SOURCE, "--yes", "--json"]);
 		assert.equal(again.code, 1);
 		assert.equal((JSON.parse(again.stdout) as { error: { code: string } }).error.code, "no-chain");

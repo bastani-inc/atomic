@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, cpSync, existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
@@ -13,6 +13,7 @@ import {
 	saveSnapshot,
 	writeRestoreMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { forkSnapshotInternal } from "../../packages/coding-agent/src/core/snapshots/restore.js";
 import {
 	BLOCK,
 	createMockMount,
@@ -108,6 +109,23 @@ describe("forking a stored generation", () => {
 		assert.equal(byId.restored?.status, "restored");
 	});
 
+	test("restores the fork into a folder even with snapshots turned off in settings, and reports how long it took", async () => {
+		const env = await twoGenerations();
+		const before = performance.now();
+		const forked = await forkSnapshot({
+			fromChain: SOURCE,
+			chain: "restored-while-off",
+			into: env.sandbox.mount("off"),
+			...env.common,
+			snapshots: { ...env.snapshots, on: false },
+		});
+		const took = performance.now() - before;
+		assert.equal(forked.restored?.status, "restored", JSON.stringify(forked.restored));
+		if (forked.restored?.status !== "restored") return;
+		assert.deepEqual(readImageSlice(forked.restored.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xa2));
+		assert.ok(forked.ms >= 0 && forked.ms <= Math.ceil(took), `${forked.ms} ms of ${took}`);
+	});
+
 	test("mints a chain name when none is given", async () => {
 		const env = await twoGenerations();
 		const forked = await forkSnapshot({
@@ -160,7 +178,12 @@ describe("forking a stored generation", () => {
 				...env.common,
 				snapshots: { ...env.snapshots, storage: undefined },
 			}),
-			(error) => isSnapshotError(error) && error.code === "no-storage",
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "no-storage" &&
+				error.message.startsWith(
+					"Snapshots are turned on by the SDK option snapshots.on, but no snapshot storage is set, so no snapshots are being saved (no-storage).",
+				),
 		);
 		await assert.rejects(
 			forkSnapshot({
@@ -169,7 +192,12 @@ describe("forking a stored generation", () => {
 				fromSnapshots: { ...env.snapshots, storage: undefined },
 				...env.common,
 			}),
-			(error) => isSnapshotError(error) && error.code === "no-storage",
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "no-storage" &&
+				error.message.startsWith(
+					"Snapshots are turned on by the SDK option snapshots.on, but no snapshot storage is set, so no snapshots are being saved (no-storage).",
+				),
 		);
 	});
 
@@ -199,6 +227,43 @@ describe("forking a stored generation", () => {
 		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
 		assert.equal(woke.baseCacheHit, false);
 		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xa2));
+	});
+
+	test("refuses to copy a source object whose bytes no longer match its address, and publishes nothing", async () => {
+		const env = await twoGenerations();
+		const manifest = JSON.parse(
+			readFileSync(join(env.sandbox.storeDir, "manifests", `${env.gen2.snapshotId}.json`), "utf8"),
+		) as { diff: { chunks: { dataKey: string }[] } };
+		const chunk = join(env.sandbox.storeDir, ...manifest.diff.chunks[0]!.dataKey.split("/"));
+		const bytes = readFileSync(chunk);
+		bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 0xff;
+		writeFileSync(chunk, bytes);
+		const otherDir = join(env.sandbox.root, "damaged-copy-store");
+		const other = { ...env.snapshots, storage: pathToFileURL(otherDir).toString() };
+
+		await assert.rejects(
+			forkSnapshot({
+				fromChain: SOURCE,
+				chain: "damaged",
+				fromSnapshots: env.snapshots,
+				snapshots: other,
+				agentDir: env.sandbox.agentDir,
+				env: {},
+			}),
+			(error) =>
+				(error as { code?: unknown }).code === "corrupt" &&
+				String((error as Error).message).startsWith(
+					`Checksum mismatch reading snapshot object "${manifest.diff.chunks[0]!.dataKey}"`,
+				),
+		);
+		const listed = await listSnapshots({
+			cwd: env.mountA,
+			chain: "damaged",
+			snapshots: other,
+			agentDir: env.sandbox.agentDir,
+			env: {},
+		});
+		assert.deepEqual(listed.generations, []);
 	});
 
 	test("re-uses objects already in the target store and reports a missing source object", async () => {
@@ -345,6 +410,64 @@ describe("forking local worktree edits", () => {
 		});
 		assert.deepEqual(forked.forkedFrom, { chain: "local", generation: 0, snapshotId: "" });
 		assert.equal(forked.generation, 1);
+	});
+
+	test("saves even with snapshots turned off in settings, and reports how long it took", async () => {
+		const env = await twoGenerations();
+		writeImageBlock(env.imageA, BLOCK * 8, 0xb8);
+		const before = performance.now();
+		const forked = await forkSnapshot({
+			newChain: true,
+			cwd: env.mountA,
+			chain: "while-off",
+			...env.common,
+			snapshots: { ...env.snapshots, on: false },
+		});
+		const took = performance.now() - before;
+		assert.equal(forked.chain, "while-off");
+		assert.equal(forked.generation, 1);
+		assert.ok(forked.ms >= 0 && forked.ms <= Math.ceil(took), `${forked.ms} ms of ${took}`);
+	});
+
+	test("sets what it needs in the settings layer its caller's settings came in, so a filter of layers keeps both", async () => {
+		const env = await twoGenerations();
+		writeImageBlock(env.imageA, BLOCK * 8, 0xb8);
+		// An SDK caller allowing only SDK settings: the fork's own settings come in that layer too.
+		const fromSdk = await forkSnapshot({
+			newChain: true,
+			cwd: env.mountA,
+			chain: "sdk-only",
+			agentDir: env.sandbox.agentDir,
+			env: { ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "sdk" },
+			snapshots: { ...env.snapshots, on: false },
+		});
+		assert.equal(fromSdk.chain, "sdk-only");
+		// Atomic's CLI: its flags carry the fork's settings, and the SDK settings it was given still apply.
+		const fromCli = await forkSnapshotInternal({
+			newChain: true,
+			cwd: env.mountA,
+			chain: "from-flags",
+			agentDir: env.sandbox.agentDir,
+			env: {},
+			cli: {},
+			snapshots: env.snapshots,
+		});
+		assert.equal(fromCli.chain, "from-flags");
+	});
+
+	test("refuses to fork local changes onto a chain that already exists, and leaves that chain as it was", async () => {
+		const env = await twoGenerations();
+		writeImageBlock(env.imageA, BLOCK * 8, 0xb8);
+		await assert.rejects(
+			forkSnapshot({ newChain: true, cwd: env.mountA, chain: SOURCE, ...env.common }),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "chain-conflict" &&
+				error.message.startsWith(`Chain "${SOURCE}" already has a live head in storage (generation 2,`) &&
+				error.message.endsWith("newChain refuses to overwrite an existing chain."),
+		);
+		const source = await listSnapshots({ cwd: env.mountA, chain: SOURCE, ...env.common });
+		assert.equal(source.head?.generation, 2);
 	});
 
 	test("passes on the reason a local fork could not be saved", async () => {

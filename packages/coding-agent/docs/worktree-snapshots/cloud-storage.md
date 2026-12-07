@@ -161,7 +161,7 @@ Amazon S3 turns on AES-256 server-side encryption (SSE-S3) by default for every 
 
    Replace `BUCKET_NAME` with your S3 bucket name.
 
-   Optional: For an operator identity that runs `atomic snapshots collect`, attach a policy that adds `s3:DeleteObject` on the prefix and `s3:ListBucket` restricted to the prefix:
+   Optional: For an operator identity that runs `atomic snapshots cleanup`, attach a policy that adds `s3:DeleteObject` on the prefix and `s3:ListBucket` restricted to the prefix:
 
    ```json
    {
@@ -308,7 +308,7 @@ Google Cloud Storage turns on Google-managed AES-256 server-side encryption on e
 
    Replace `BUCKET_NAME` with your Google Cloud Storage bucket name.
 
-2. Grant `roles/storage.objectUser` (or `roles/storage.objectAdmin` for machines that run `atomic snapshots collect`) scoped with an IAM condition to your prefix:
+2. Grant `roles/storage.objectUser` (or `roles/storage.objectAdmin` for machines that run `atomic snapshots cleanup`) scoped with an IAM condition to your prefix:
 
    ```bash
    PREFIX_EXPR="resource.name.startsWith("
@@ -669,13 +669,13 @@ To remove unreferenced data objects and superseded manifests from your bucket or
 
 ```bash
 # Preview what would be deleted without modifying storage
-atomic snapshots collect --dry-run
+atomic snapshots cleanup --dry-run
 
 # Delete unreferenced objects and superseded manifests older than 1 hour (default 3600 s)
-atomic snapshots collect
+atomic snapshots cleanup
 
 # Use a shorter grace window (values under 1800 s require --no-active-writers)
-atomic snapshots collect --grace 600 --no-active-writers
+atomic snapshots cleanup --grace 600 --no-active-writers
 ```
 
 Garbage collection follows these safety rules:
@@ -683,23 +683,23 @@ Garbage collection follows these safety rules:
 - **Marks all live references:** Collection scans all chain heads, every retained generation in each chain's history, and every published prepared base (`bases/BASE_ID.json`), keeping every referenced chunk and compact base object alive.
 - **Prunes superseded manifests:** Collection removes superseded version-3 manifests past the grace window when their chain's live head is newer, while preserving every active generation's manifest.
 - **Respects server clocks and the grace window:** Object ages, re-stamps, and collection locks use the storage service's clock, not the local machine's clock. Passing `--grace` under `1800` seconds (including `0`, half the 3600-second default) requires `--no-active-writers` (SDK `noActiveWriters: true`), an assertion by the caller that no snapshot save runs against this storage during collection (`--dry-run` doesn't require `--no-active-writers`).
-- **Retiring unused prepared bases:** Because published bases in `bases/` are kept live even before any snapshot uses them, retire an old prepared base by deleting its `bases/BASE_ID.json` metadata object (replace `BASE_ID` with the base identifier). The next `collect` run removes its compact data object after no manifest references it.
+- **Retiring unused prepared bases:** Because published bases in `bases/` are kept live even before any snapshot uses them, retire an old prepared base by deleting its `bases/BASE_ID.json` metadata object (replace `BASE_ID` with the base identifier). The next `cleanup` run removes its compact data object after no manifest references it.
 
 ### Stores that can't refuse a stale delete
 
-Garbage collection deletes snapshot data only when the storage can refuse to delete an object that a running save just reused. Where it can't, `atomic snapshots collect` deletes nothing, prints `Nothing was deleted.` with the reason and the exact `atomic snapshots collect ... --no-active-writers` command repeating your options, and exits `3` so a scheduled job can tell this safe refusal from a failure (exit `1`). When `--grace` is below `1800` seconds without `--dry-run`, it also deletes nothing and exits `1`, naming `--grace 1800` and the same command. Pass `--no-active-writers` (SDK `noActiveWriters: true`) only after stopping every writer saving snapshots to that storage.
+Garbage collection deletes snapshot data only when the storage can refuse to delete an object that a running save just reused. Where it can't, `atomic snapshots cleanup` deletes nothing, prints `Nothing was deleted.` with the reason and the exact `atomic snapshots cleanup ... --no-active-writers` command repeating your options, and exits `3` so a scheduled job can tell this safe refusal from a failure (exit `1`). When `--grace` is below `1800` seconds without `--dry-run`, it also deletes nothing and exits `1`, naming `--grace 1800` and the same command. Pass `--no-active-writers` (SDK `noActiveWriters: true`) only after stopping every writer saving snapshots to that storage.
 
-The following table shows which stores support collecting while sessions save:
+The following table shows which stores support cleanup while sessions save:
 
 | Store | Collects while sessions save | What to do |
 | --- | --- | --- |
 | Azure Blob Storage and ADLS Gen2 (all tiers) | Yes | Nothing. |
 | Local folder (`file://`) | Yes | Nothing. |
 | Amazon S3 directory buckets | Yes | Nothing. |
-| Amazon S3 general-purpose buckets | No (S3 doesn't support the delete condition) | Run `atomic snapshots collect --no-active-writers` while nothing saves. |
-| MinIO | No | Run `atomic snapshots collect --no-active-writers` while nothing saves. |
-| Google Cloud Storage | Yes when Atomic's check passes | If `collect` refuses, run `atomic snapshots collect --no-active-writers` while nothing saves. |
-| `fake-gcs-server` (testing) | No | Run `atomic snapshots collect --no-active-writers` while nothing saves. |
+| Amazon S3 general-purpose buckets | No (S3 doesn't support the delete condition) | Run `atomic snapshots cleanup --no-active-writers` while nothing saves. |
+| MinIO | No | Run `atomic snapshots cleanup --no-active-writers` while nothing saves. |
+| Google Cloud Storage | Yes when Atomic's check passes | If `cleanup` refuses, run `atomic snapshots cleanup --no-active-writers` while nothing saves. |
+| `fake-gcs-server` (testing) | No | Run `atomic snapshots cleanup --no-active-writers` while nothing saves. |
 
 A host that sleeps sessions and wakes them on fresh machines runs collection while no machine is saving to that storage, and passes `--no-active-writers` only then. No setting or environment variable turns it on.
 
@@ -787,7 +787,7 @@ Because snapshots store only changed 8 MiB chunks compressed with zstd and dedup
 Follow these practices to keep storage and transfer costs low:
 
 - **Put snapshot storage in the same cloud region as your machines.** Same-region transfers between VMs and object storage are free on Azure, AWS, and Google Cloud; cross-region or internet egress incurs per-GB transfer charges.
-- **Run `atomic snapshots collect` periodically** (for example, daily or weekly) and set `snapshots.keepGenerations` if you want a cap on retained generations per chain.
+- **Run `atomic snapshots cleanup` periodically** (for example, daily or weekly) and set `snapshots.keepGenerations` if you want a cap on retained generations per chain.
 - **Keep `snapshots.baseCacheDir` and `snapshots.cacheDir` enabled** so repeated wakes reuse verified local copies instead of redownloading objects.
 
 ## Troubleshoot storage errors
@@ -811,12 +811,12 @@ Every snapshot storage failure returns a stable error code, describes what happe
 | `corrupt` | No | A downloaded object, uploaded payload, manifest, base record, or client-side decryption check failed SHA-256 or AES-GCM verification. | Check storage integrity and (if using client-side encryption) verify that every machine uses the same 32-byte key. |
 | `invalid-key` | No | An object key or identifier contained `..`, a leading `/`, a backslash, a NUL byte, or a symlink escaping local storage. | Keep keys and chain or base IDs strictly within allowed identifier characters and the configured prefix. |
 | `storage-not-found` | No | The configured bucket or container doesn't exist in the storage service. | Create the bucket or container named in `snapshots.storage` before turning snapshots on. |
-| `no-space` | No | The disk that holds `file://` snapshot storage is full, or a cloud store answered that it's full or over its quota: HTTP `507` (Insufficient Storage) from any provider, or an S3-compatible server's `XMinioStorageFull`, `XMinioAdminBucketQuotaExceeded` (MinIO), `InsufficientCapacity` or `QuotaExceeded` (Ceph). The message names the storage. Nothing was saved, but a save that stopped partway leaves the chunks it already stored. | Free space on that disk or in that storage, or raise its quota, then save again; Atomic doesn't retry, because the same request fails until then. `atomic snapshots collect` deletes a stopped save's chunks after they are older than the grace period (1 hour by default), or right away with `atomic snapshots collect --grace 0 --no-active-writers` while nothing else saves to this storage. |
+| `no-space` | No | The disk that holds `file://` snapshot storage is full, or a cloud store answered that it's full or over its quota: HTTP `507` (Insufficient Storage) from any provider, or an S3-compatible server's `XMinioStorageFull`, `XMinioAdminBucketQuotaExceeded` (MinIO), `InsufficientCapacity` or `QuotaExceeded` (Ceph). The message names the storage. Nothing was saved, but a save that stopped partway leaves the chunks it already stored. | Free space on that disk or in that storage, or raise its quota, then save again; Atomic doesn't retry, because the same request fails until then. `atomic snapshots cleanup` deletes a stopped save's chunks after they are older than the grace period (1 hour by default), or right away with `atomic snapshots cleanup --grace 0 --no-active-writers` while nothing else saves to this storage. |
 | `request-rejected` | No | The storage service rejected the request as malformed or disallowed by bucket or container configuration (HTTP `501` or another `4xx` not covered by a more specific code). | Check bucket configuration, custom endpoint settings, and request parameters, then run `atomic snapshots status --check`. |
 | `not-found` | No | The requested snapshot object doesn't exist in storage. | Verify the chain ID, base ID, and storage prefix; if a base was retired or deleted, recreate it with `atomic snapshots base create`. |
 | `precondition-failed` | No | A conditional write or delete encountered a concurrent modification (`HTTP 412`). | Handled internally by deduplication and garbage collection; retry if invoked directly through the SDK. |
-| `conditional-delete-unsupported` | No | The storage backend can't refuse a stale-precondition delete (such as Amazon S3 general-purpose buckets, MinIO, or `fake-gcs-server`), so `collect` deleted nothing. | Stop all active writers saving to this storage, then run `atomic snapshots collect --no-active-writers` (SDK `noActiveWriters: true`); see [Stores that can't refuse a stale delete](#stores-that-cant-refuse-a-stale-delete). |
-| `gc-active` | Yes | Another collector holds a non-expired garbage collection lock on this prefix. | Wait for the active `atomic snapshots collect` run to finish before starting another. |
+| `conditional-delete-unsupported` | No | The storage backend can't refuse a stale-precondition delete (such as Amazon S3 general-purpose buckets, MinIO, or `fake-gcs-server`), so `cleanup` deleted nothing. | Stop all active writers saving to this storage, then run `atomic snapshots cleanup --no-active-writers` (SDK `noActiveWriters: true`); see [Stores that can't refuse a stale delete](#stores-that-cant-refuse-a-stale-delete). |
+| `gc-active` | Yes | Another collector holds a non-expired garbage collection lock on this prefix. | Wait for the active `atomic snapshots cleanup` run to finish before starting another. |
 | `writer-expired` | No | A writer lease expired before commit. | Refresh the writer session and retry the save. |
 | `aborted` | No | The operation was canceled through an `AbortSignal`. | Retry when ready. |
 
