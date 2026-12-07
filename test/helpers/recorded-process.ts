@@ -32,18 +32,29 @@ export interface RecordedProcess {
 	readonly started: string | undefined;
 }
 
+/** Largest positive 32-bit signed pid_t; higher integers can wrap negative in POSIX kill(2). */
+const MAX_TARGET_PID = 0x7fffffff;
+
+/** Only a real target pid in (1, 0x7fffffff] may be probed or signalled; 0, 1, negative, > int32, and non-integers are refused. */
+function isValidTargetPid(pid: number): boolean {
+	return Number.isInteger(pid) && pid > 1 && pid <= MAX_TARGET_PID;
+}
+
 /** When process `pid` started, read now; undefined once it is gone, or where starts cannot be read. */
 export function currentProcessStart(pid: number): Promise<string | undefined> {
+	if (!isValidTargetPid(pid)) return Promise.resolve(undefined);
 	if (process.platform === "darwin") return Promise.resolve(macOSProcessStart(pid));
 	return process.platform === "win32" ? readProcessCreationTime(pid) : readProcessStartToken(pid);
 }
 
 /** Records `pid` and when it started. Call it while the process certainly runs, such as while it waits to be released. */
 export async function recordProcess(pid: number): Promise<RecordedProcess> {
+	if (!isValidTargetPid(pid)) return { pid, started: undefined };
 	return { pid, started: await currentProcessStart(pid) };
 }
 
 function pidInUse(pid: number): boolean {
+	if (!isValidTargetPid(pid)) return false;
 	try {
 		process.kill(pid, 0);
 		return true;
@@ -57,6 +68,7 @@ function pidInUse(pid: number): boolean {
  * read, whether its pid is in use. Where they can, a process recorded without a start is never taken for a running one.
  */
 export async function stillRuns(recorded: RecordedProcess): Promise<boolean> {
+	if (!isValidTargetPid(recorded.pid)) return false;
 	if (!READS_PROCESS_STARTS) return pidInUse(recorded.pid);
 	return recorded.started !== undefined && (await currentProcessStart(recorded.pid)) === recorded.started;
 }
@@ -70,6 +82,7 @@ export async function signalRecordedProcess(
 	signal: NodeJS.Signals = "SIGKILL",
 	{ group = false }: { readonly group?: boolean } = {},
 ): Promise<boolean> {
+	if (!isValidTargetPid(recorded.pid) || recorded.pid === process.pid) return false;
 	if (!(await stillRuns(recorded))) return false;
 	try {
 		process.kill(group ? -recorded.pid : recorded.pid, signal);
@@ -85,6 +98,7 @@ export async function signalRecordedProcess(
  * allowed to signal a pid is no proof that its process ended.
  */
 export async function isGone(recorded: RecordedProcess): Promise<boolean> {
+	if (!isValidTargetPid(recorded.pid)) return false;
 	if (!pidInUse(recorded.pid)) return true;
 	if (!READS_PROCESS_STARTS || recorded.started === undefined) return false;
 	const current = await currentProcessStart(recorded.pid);
