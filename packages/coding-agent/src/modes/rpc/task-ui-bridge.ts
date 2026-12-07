@@ -180,6 +180,12 @@ export async function showTaskInspector(
 		: undefined;
 	/** The agent panel this view takes the place of: hidden once the view is mounted, back in the step it closes. */
 	const panel = hideAgentPanelFor(panelTarget);
+	// The store reads the task journal when it is woken or polled, so it can be a read behind: a subagent that finished a
+	// moment ago would be missing from the list's first frame. Read the journal now; a read that fails leaves the list
+	// as the store has it, and the next one catches up.
+	try {
+		store.drain();
+	} catch {}
 	const inspector = new TaskInspector(
 		options.source ?? store,
 		() => {
