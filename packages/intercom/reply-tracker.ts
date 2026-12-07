@@ -1,4 +1,5 @@
-import type { SessionEntry } from "@bastani/atomic";
+import type { ExtensionContext, SessionEntry } from "@bastani/atomic";
+import { IncrementalBranchState, type TrackedBranchSession } from "./branch-tracker.js";
 import { isMessage, isSessionInfo } from "./broker/client-message-validation.js";
 import { INTERCOM_SESSION_IDENTITY_ENTRY } from "./session-identity.js";
 import type { Message, SessionInfo } from "./types.js";
@@ -181,8 +182,81 @@ export class ReplyTracker {
     }
   }
 
+  /** Remove every active ask/context whose message id is in `closed`, in time proportional to active items. */
+  markRepliedAll(closed: ReadonlySet<string>): void {
+    if (closed.size === 0) return;
+    if (this.pendingAsks.size > 0) {
+      for (const id of this.pendingAsks.keys()) {
+        if (closed.has(id)) this.pendingAsks.delete(id);
+      }
+    }
+    for (let index = this.pendingTurnContexts.length - 1; index >= 0; index -= 1) {
+      if (closed.has(this.pendingTurnContexts[index]!.message.id)) this.pendingTurnContexts.splice(index, 1);
+    }
+    if (this.currentTurnContext !== null && closed.has(this.currentTurnContext.message.id)) {
+      this.currentTurnContext = null;
+    }
+  }
+
   listPending(): IntercomContext[] {
     return Array.from(this.pendingAsks.values()).sort((a, b) => a.receivedAt - b.receivedAt);
+  }
+}
+
+interface PendingInboundAsksState {
+  registered: boolean;
+  hasAnyAsk: boolean;
+  readonly openAsks: Map<string, IntercomContext>;
+  readonly answered: Set<string>;
+  readonly closed: Set<string>;
+}
+
+function createPendingInboundAsksState(): PendingInboundAsksState {
+  return {
+    registered: false,
+    hasAnyAsk: false,
+    openAsks: new Map(),
+    answered: new Set(),
+    closed: new Set(),
+  };
+}
+
+function applyPendingInboundAskEntry(
+  state: PendingInboundAsksState,
+  entry: SessionEntry,
+  sessionId: string | undefined,
+): void {
+  if (entry.type === "custom" && entry.customType === INTERCOM_ASK_CLOSED_ENTRY) {
+    for (const messageId of closedAskIds(entry.data)) {
+      state.closed.add(messageId);
+      state.openAsks.delete(messageId);
+    }
+    return;
+  }
+  if (!state.registered) {
+    state.registered = entry.type === "custom" && entry.customType === INTERCOM_SESSION_IDENTITY_ENTRY &&
+      (entry.data as { sessionId?: unknown } | undefined)?.sessionId === sessionId;
+    return;
+  }
+  if (entry.type === "custom_message" && entry.customType === "intercom_message") {
+    const details = entry.details as { from?: unknown; message?: unknown } | undefined;
+    if (!isSessionInfo(details?.from) || !isMessage(details.message) || details.message.expectsReply !== true) return;
+    if ((details as { historyOnly?: unknown }).historyOnly === true) return;
+    state.hasAnyAsk = true;
+    const id = details.message.id;
+    if (!state.answered.has(id) && !state.closed.has(id)) {
+      state.openAsks.set(id, {
+        from: details.from,
+        message: details.message,
+        receivedAt: Date.parse(entry.timestamp) || Date.now(),
+      });
+    }
+  } else if (entry.type === "custom" && entry.customType === "intercom_sent") {
+    const replyTo = (entry.data as { message?: { replyTo?: unknown } } | undefined)?.message?.replyTo;
+    if (typeof replyTo === "string") {
+      state.answered.add(replyTo);
+      state.openAsks.delete(replyTo);
+    }
   }
 }
 
@@ -199,34 +273,55 @@ export function restorePendingInboundAsks(
   sessionId: string,
   answeredOutsideWindow: () => Iterable<string> | undefined = () => undefined,
 ): void {
-  const asks = new Map<string, IntercomContext>();
-  const answered = new Set<string>();
-  const closed = new Set<string>();
-  let registered = false;
-  for (const entry of entries) {
-    if (entry.type === "custom" && entry.customType === INTERCOM_ASK_CLOSED_ENTRY) {
-      for (const messageId of closedAskIds(entry.data)) closed.add(messageId);
-      continue;
-    }
-    if (!registered) {
-      registered = entry.type === "custom" && entry.customType === INTERCOM_SESSION_IDENTITY_ENTRY &&
-        (entry.data as { sessionId?: unknown } | undefined)?.sessionId === sessionId;
-      continue;
-    }
-    if (entry.type === "custom_message" && entry.customType === "intercom_message") {
-      const details = entry.details as { from?: unknown; message?: unknown } | undefined;
-      if (!isSessionInfo(details?.from) || !isMessage(details.message) || details.message.expectsReply !== true) continue;
-      if ((details as { historyOnly?: unknown }).historyOnly === true) continue;
-      asks.set(details.message.id, { from: details.from, message: details.message, receivedAt: Date.parse(entry.timestamp) || Date.now() });
-    } else if (entry.type === "custom" && entry.customType === "intercom_sent") {
-      const replyTo = (entry.data as { message?: { replyTo?: unknown } } | undefined)?.message?.replyTo;
-      if (typeof replyTo === "string") answered.add(replyTo);
+  const state = createPendingInboundAsksState();
+  for (const entry of entries) applyPendingInboundAskEntry(state, entry, sessionId);
+  if (state.hasAnyAsk) {
+    for (const id of answeredOutsideWindow() ?? []) {
+      state.answered.add(id);
+      state.openAsks.delete(id);
     }
   }
-  if (asks.size > 0) for (const id of answeredOutsideWindow() ?? []) answered.add(id);
-  for (const [id, context] of asks) {
-    if (!answered.has(id) && !closed.has(id)) tracker.recordIncomingMessage(context.from, context.message, context.receivedAt);
+  for (const context of state.openAsks.values()) {
+    tracker.recordIncomingMessage(context.from, context.message, context.receivedAt);
   }
   // A tracker that already held an ask this session closed since lets it go.
-  for (const id of closed) tracker.markReplied(id);
+  tracker.markRepliedAll(state.closed);
+}
+
+/** What {@link PendingInboundAsks} reads of a session manager. */
+export type PendingInboundAsksSession = TrackedBranchSession &
+  Pick<ExtensionContext["sessionManager"], "getSessionId"> &
+  Partial<Pick<ExtensionContext["sessionManager"], "getSessionRecoveryState">>;
+
+/**
+ * Incremental form of {@link restorePendingInboundAsks} that follows a session's active branch across turns instead
+ * of re-scanning the entire branch on every `turn_start`.
+ */
+export class PendingInboundAsks {
+  private readonly branch = new IncrementalBranchState<PendingInboundAsksState>(
+    createPendingInboundAsksState,
+    applyPendingInboundAskEntry,
+  );
+
+  reset(): void {
+    this.branch.reset();
+  }
+
+  restore(
+    tracker: ReplyTracker,
+    session: PendingInboundAsksSession,
+    answeredOutsideWindow: () => Iterable<string> | undefined = () =>
+      session.getSessionRecoveryState?.().answeredInboundIds,
+  ): void {
+    const state = this.branch.read(session);
+    if (state.openAsks.size > 0) {
+      const outside = answeredOutsideWindow();
+      const outsideAnswered = outside === undefined ? undefined : new Set(outside);
+      for (const [id, context] of state.openAsks) {
+        if (outsideAnswered?.has(id)) continue;
+        tracker.recordIncomingMessage(context.from, context.message, context.receivedAt);
+      }
+    }
+    tracker.markRepliedAll(state.closed);
+  }
 }

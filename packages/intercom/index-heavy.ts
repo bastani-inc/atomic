@@ -76,7 +76,7 @@ import { renderIntercomCustomMessage } from "./ui/inline-message.js";
 import { ENDED_CHILD_WAKE_MESSAGE_TYPE, renderIntercomWakeMessage } from "./ui/wake-notice.js";
 import { defaultConfig, loadConfigAsync, type IntercomConfig } from "./config.js";
 import type { SessionInfo, Message } from "./types.js";
-import { ReplyTracker, restorePendingInboundAsks } from "./reply-tracker.js";
+import { PendingInboundAsks, ReplyTracker } from "./reply-tracker.js";
 import { DEFAULT_REPLY_TIMEOUT_MS, ReplyWaiterRegistry } from "./reply-waiter.ts";
 import { frameOutboundAskReply, OutboundAsks, type OutboundAskRecord, recipientClosedAskEntry } from "./outbound-asks.js";
 import { RELEASED_CHILD_REPLY_EVENT, type ReleasedChildReplyRequest, replyWaitGates } from "./released-reply-wait.js";
@@ -108,6 +108,7 @@ import {
   INTERCOM_INBOX_HANDLED_ENTRY,
   INTERCOM_INBOX_REPLAY_EVENT,
   type IntercomInboxReplayRequest,
+  SavedIntercomMessages,
   showsOwnArrival,
   unconsumedIntercomInbox,
 } from "./durable-inbox.js";
@@ -384,6 +385,8 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
   // #3761: a message counts as shown once its `intercom_message` card is on the session branch. Asked for every arriving
   // message, so the branch is followed as it grows instead of read whole each time.
   const shownMessages = new ConsumedIntercomMessages(() => runtimeContext?.sessionManager);
+  const savedMessages = new SavedIntercomMessages(() => runtimeContext?.sessionManager);
+  const pendingInboundAsks = new PendingInboundAsks();
   const pendingIdleMessages = new InboundIdleQueue(() => shownMessages.ids());
   /** Every path that writes an arriving message to the session takes its place here, in arrival order. */
   const inboundOrder = new InboundAdmissionOrder();
@@ -398,6 +401,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
   const durableInbox = new DurableInbox({
     durable: sessionIsSaved,
     entries: sessionBranch,
+    savedIds: () => savedMessages.ids(),
     // Messages that arrive while a save is under way are saved together, in one write (#7111).
     append: (records) => atomic.appendEntries(records.map((record) => ({ customType: INTERCOM_INBOX_ENTRY, data: record }))),
     appendHandled: (messageId) => atomic.appendEntry(INTERCOM_INBOX_HANDLED_ENTRY, { messageId }),
@@ -1833,6 +1837,9 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
       terminalHomeGroupError = null;
       runtimeContext = value;
       if (value === null) {
+        shownMessages.reset();
+        savedMessages.reset();
+        pendingInboundAsks.reset();
         selectedSharedStorage = false;
         releaseJoinedGroups();
         sessionHomeGroup = null;
@@ -1868,12 +1875,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     bindReplyTracker: (ctx) => {
       // #4751: a restarted recipient can still answer the asks it was sent before the restart.
       try {
-        restorePendingInboundAsks(
-          replyTracker,
-          ctx.sessionManager.getBranch(),
-          ctx.sessionManager.getSessionId(),
-          () => ctx.sessionManager.getSessionRecoveryState?.().answeredInboundIds,
-        );
+        pendingInboundAsks.restore(replyTracker, ctx.sessionManager);
       } catch {
         // A session without a readable branch has no earlier asks to restore.
       }
