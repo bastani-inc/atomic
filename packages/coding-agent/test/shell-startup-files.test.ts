@@ -503,8 +503,8 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		assert.match(result.stdout, /^\+ true$/m);
 		assert.match(result.stdout, /^deferred ran$/m);
 		assert.match(result.stdout, /^\++ echo 'deferred ran'$/m);
-		// The loader's own steps stay out of the trace too, apart from the `set +x` that stops it and its final test.
-		for (const step of ["_ran=1", "unset -f", "builtin . "])
+		// The loader's own steps stay out of the trace too: only the stub's call, the test and `set +x` that stop tracing.
+		for (const step of ["_ran=1", "unset -f", "builtin . ", "[[ 0 == 0 ]]"])
 			assert.ok(!result.stdout.includes(step), `${step} traced:\n${result.stdout}`);
 		await files.dispose();
 	});

@@ -510,15 +510,16 @@ export function renderBashReplay(definitions: ShellDefinitions, options: BashRep
 					: definitionLine(fn.definition, options.isolate),
 			);
 		// The loader runs once and removes itself: a stub its file does not replace then fails, instead of calling itself.
-		// It turns tracing off before anything else, so a traced command shows only that `builtin set +x` and the final
-		// `[[ ]]`, and reads its file only once tracing is off (see {@link bashUntraced}). It keeps its state in its own
-		// positional parameters, which nothing outside it sees. Startup files can define `.`, `unset` or `set` functions,
-		// so it calls those through `builtin`; its once-only guard and its status come from an assignment and `[[ ]]`,
-		// which no function can replace.
+		// It turns tracing off first and reads its file only once tracing is off (see {@link bashUntraced}). A traced
+		// command then shows the stub's call, bash's `case` before `builtin set +x` and that command, and after a failed
+		// load its final `[[ ]]`; a load that succeeds turns tracing back on as its last step. It keeps its state in its
+		// own positional parameters, which nothing outside it sees. Startup files can define `.`, `unset` or `set`
+		// functions, so it calls those through `builtin`; its once-only guard and its status come from an assignment and
+		// `[[ ]]`, which no function can replace.
 		if (file !== undefined && deferred.size > 0) {
 			const ran = `${loader}_ran`;
 			lines.push(
-				`${loader}() { case $- in *x*) builtin set +x; builtin set -- x 1 ;; *) builtin set -- '' 1 ;; esac; case $- in *x*) ;; *) [[ -n $\{${ran}-} ]] || { ${ran}=1; builtin unset -f ${loader}; builtin . ${posixQuote(file)} 2>/dev/null; builtin set -- "$1" "$?"; } ;; esac; [[ $1 != x ]] || builtin set -x; [[ $2 == 0 ]]; }`,
+				`${loader}() { case $- in *x*) builtin set +x; builtin set -- x 1 ;; *) builtin set -- '' 1 ;; esac; case $- in *x*) ;; *) [[ -n $\{${ran}-} ]] || { ${ran}=1; builtin unset -f ${loader}; builtin . ${posixQuote(file)} 2>/dev/null; builtin set -- "$1" "$?"; } ;; esac; if [[ $2 == 0 ]]; then [[ $1 != x ]] || builtin set -x; else [[ $1 != x ]] || builtin set -x; [[ $2 == 0 ]]; fi; }`,
 			);
 		}
 		// The startup files' functions are defined from here on, so Atomic's own commands go through `\builtin`.
