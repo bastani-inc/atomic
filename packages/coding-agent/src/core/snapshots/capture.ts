@@ -335,7 +335,7 @@ export function assertValidChainHead(
 export function assertHeadMatchesManifest(
 	chain: string,
 	head: { readonly generation: number; readonly snapshotId: string },
-	manifest: BlockdiffImageManifestV3,
+	manifest: BlockdiffImageManifestV3 | BlockdiffImageManifestV4,
 ): void {
 	if (manifest.generation !== head.generation) {
 		throw new SnapshotError({
@@ -356,7 +356,7 @@ export function assertHeadMatchesManifest(
 export function assertHistoryRecordMatchesManifest(
 	chain: string,
 	record: Pick<SnapshotGenerationRecord, "generation" | "snapshotId" | "baseId">,
-	manifest: BlockdiffImageManifestV3,
+	manifest: BlockdiffImageManifestV3 | BlockdiffImageManifestV4,
 ): void {
 	if (manifest.snapshotId !== record.snapshotId) {
 		throw new SnapshotError({
@@ -1342,7 +1342,7 @@ function sameChunks(a: readonly BlockdiffManifestChunk[], b: readonly BlockdiffM
 
 /** Normalizes chronological chain history records, falling back to the head itself if absent. */
 export function extractChainHistory(
-	headManifest: BlockdiffImageManifestV3,
+	headManifest: BlockdiffImageManifestV3 | BlockdiffImageManifestV4,
 	headGeneration: number,
 	headManifestSha256: string,
 ): readonly SnapshotGenerationRecord[] {
@@ -1378,7 +1378,7 @@ export function buildHeadSummary(
 			readonly updatedAt: string;
 		};
 	},
-	headManifest: BlockdiffImageManifestV3,
+	headManifest: BlockdiffImageManifestV3 | BlockdiffImageManifestV4,
 ): SnapshotHeadSummary {
 	return {
 		generation: headState.head.generation,
@@ -1500,7 +1500,7 @@ export async function listSnapshotsInternal(
 			return { chain, generations: [] };
 		}
 		assertValidChainHead(headState.head, chain);
-		const headManifest = await loadImageManifestV3(
+		const headManifest = await loadImageManifest(
 			store,
 			headState.head.snapshotId,
 			headState.head.manifestSha256,
@@ -2269,7 +2269,7 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 				};
 			}
 			let headManifestError: SnapshotError | undefined;
-			const headManifest = await loadImageManifestV3(
+			const headManifest = await loadImageManifest(
 				store,
 				headState.head.snapshotId,
 				headState.head.manifestSha256,
