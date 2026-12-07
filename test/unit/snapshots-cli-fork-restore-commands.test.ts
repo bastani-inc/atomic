@@ -446,6 +446,8 @@ describe("atomic snapshots fork, restore, detach and cleanup: what they pass and
 				into,
 				imagePath: "/img/wt.img",
 				expect: { slot: "s1" },
+				expectCliValue: '{"slot":"s1"}',
+				hostSurface: true,
 				verifyBase: true,
 				force: true,
 				agentDir,

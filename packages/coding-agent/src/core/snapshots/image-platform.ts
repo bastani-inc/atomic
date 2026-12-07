@@ -1665,7 +1665,7 @@ const MOUNT_PERMISSIONS_DOCS_URL = "https://docs.bastani.ai/worktree-snapshots#b
  * attaches anything: Windows lets only an Administrator attach a VHDX, and a refusal part way through comes back as a
  * CIM error that doesn't say so.
  */
-const WINDOWS_ADMINISTRATOR_GUARD =
+export const WINDOWS_ADMINISTRATOR_GUARD =
 	"if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { Write-Output 'NOTADMIN'; exit 9 }";
 
 /** The refusal for a process that isn't elevated, as `WINDOWS_ADMINISTRATOR_GUARD` reports it. */
@@ -1688,7 +1688,7 @@ function powershellErrorText(text: string): string {
 }
 
 /** The error for a PowerShell script that failed doing `action`. */
-function windowsCommandFailure(
+export function windowsCommandFailure(
 	action: string,
 	res: CommandResult,
 	options: {
@@ -3475,8 +3475,8 @@ export class NewImageLeftAttached extends Error {
 }
 
 /** C# for the Windows detach check: an exclusive volume lock, and the programs Restart Manager finds using files. */
-const WINDOWS_VOLUME_HELPER_SOURCE =
-	'using System; using System.Collections.Generic; using System.ComponentModel; using System.IO; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles; public static class AtomicWorktreeVolume { [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template); [DllImport("kernel32.dll", SetLastError = true)] static extern bool DeviceIoControl(SafeFileHandle handle, uint code, IntPtr inBuffer, uint inSize, IntPtr outBuffer, uint outSize, out uint returned, IntPtr overlapped); public static SafeFileHandle LockAndDismount(string volume) { SafeFileHandle handle = CreateFileW(volume, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error()); uint returned; if (!DeviceIoControl(handle, 0x00090018, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero)) { handle.Dispose(); return null; } if (!DeviceIoControl(handle, 0x00090020, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero)) { int error = Marshal.GetLastWin32Error(); handle.Dispose(); throw new Win32Exception(error); } return handle; } [StructLayout(LayoutKind.Sequential)] struct RM_UNIQUE_PROCESS { public int dwProcessId; public System.Runtime.InteropServices.ComTypes.FILETIME ProcessStartTime; } [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct RM_PROCESS_INFO { public RM_UNIQUE_PROCESS Process; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string strAppName; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string strServiceShortName; public int ApplicationType; public uint AppStatus; public uint TSSessionId; [MarshalAs(UnmanagedType.Bool)] public bool bRestartable; } [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmStartSession(out uint session, int flags, string key); [DllImport("rstrtmgr.dll")] static extern int RmEndSession(uint session); [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmRegisterResources(uint session, uint fileCount, string[] files, uint appCount, RM_UNIQUE_PROCESS[] apps, uint serviceCount, string[] services); [DllImport("rstrtmgr.dll")] static extern int RmGetList(uint session, out uint needed, ref uint count, [In, Out] RM_PROCESS_INFO[] info, ref uint reasons); public static string[] RecentFiles(string root, int limit) { var files = new List<FileInfo>(); var folders = new Queue<DirectoryInfo>(); folders.Enqueue(new DirectoryInfo(root)); int visited = 0; while (folders.Count > 0 && visited < 50000) { DirectoryInfo folder = folders.Dequeue(); FileSystemInfo[] entries; try { entries = folder.GetFileSystemInfos(); } catch (Exception) { continue; } foreach (FileSystemInfo entry in entries) { visited++; if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) continue; DirectoryInfo sub = entry as DirectoryInfo; if (sub != null) { if (sub.Name != ".git" && sub.Name != "node_modules" && sub.Name != "System Volume Information" && sub.Name != "$RECYCLE.BIN") folders.Enqueue(sub); } else files.Add((FileInfo)entry); } } files.Sort((a, b) => b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc)); var names = new List<string>(); for (int i = 0; i < files.Count && i < limit; i++) names.Add(files[i].FullName); return names.ToArray(); } public static string[] Holders(string[] files) { var found = new List<string>(); uint session; if (files.Length == 0 || RmStartSession(out session, 0, Guid.NewGuid().ToString()) != 0) return found.ToArray(); try { if (RmRegisterResources(session, (uint)files.Length, files, 0, null, 0, null) != 0) return found.ToArray(); uint needed = 0, count = 0, reasons = 0; if (RmGetList(session, out needed, ref count, null, ref reasons) == 234 && needed > 0) { var info = new RM_PROCESS_INFO[needed]; count = needed; if (RmGetList(session, out needed, ref count, info, ref reasons) == 0) for (int i = 0; i < count; i++) found.Add(info[i].Process.dwProcessId + "\\t" + info[i].strAppName + "\\t" + ((((long)(uint)info[i].Process.ProcessStartTime.dwHighDateTime) << 32) | (long)(uint)info[i].Process.ProcessStartTime.dwLowDateTime)); } } finally { RmEndSession(session); } return found.ToArray(); } }';
+export const WINDOWS_VOLUME_HELPER_SOURCE =
+	'using System; using System.Collections.Generic; using System.ComponentModel; using System.IO; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles; public static class AtomicWorktreeVolume { [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template); [DllImport("kernel32.dll", SetLastError = true)] static extern bool DeviceIoControl(SafeFileHandle handle, uint code, IntPtr inBuffer, uint inSize, IntPtr outBuffer, uint outSize, out uint returned, IntPtr overlapped); public static SafeFileHandle LockOnly(string volume) { SafeFileHandle handle = CreateFileW(volume, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error()); uint returned; if (!DeviceIoControl(handle, 0x00090018, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero)) { handle.Dispose(); return null; } return handle; } public static void DismountLocked(SafeFileHandle handle) { uint returned; if (!DeviceIoControl(handle, 0x00090020, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero)) { throw new Win32Exception(Marshal.GetLastWin32Error()); } } public static SafeFileHandle LockAndDismount(string volume) { SafeFileHandle handle = LockOnly(volume); if (handle == null) return null; try { DismountLocked(handle); return handle; } catch { handle.Dispose(); throw; } } [StructLayout(LayoutKind.Sequential)] struct RM_UNIQUE_PROCESS { public int dwProcessId; public System.Runtime.InteropServices.ComTypes.FILETIME ProcessStartTime; } [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct RM_PROCESS_INFO { public RM_UNIQUE_PROCESS Process; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string strAppName; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string strServiceShortName; public int ApplicationType; public uint AppStatus; public uint TSSessionId; [MarshalAs(UnmanagedType.Bool)] public bool bRestartable; } [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmStartSession(out uint session, int flags, string key); [DllImport("rstrtmgr.dll")] static extern int RmEndSession(uint session); [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmRegisterResources(uint session, uint fileCount, string[] files, uint appCount, RM_UNIQUE_PROCESS[] apps, uint serviceCount, string[] services); [DllImport("rstrtmgr.dll")] static extern int RmGetList(uint session, out uint needed, ref uint count, [In, Out] RM_PROCESS_INFO[] info, ref uint reasons); public static string[] RecentFiles(string root, int limit) { var files = new List<FileInfo>(); var folders = new Queue<DirectoryInfo>(); folders.Enqueue(new DirectoryInfo(root)); int visited = 0; while (folders.Count > 0 && visited < 50000) { DirectoryInfo folder = folders.Dequeue(); FileSystemInfo[] entries; try { entries = folder.GetFileSystemInfos(); } catch (Exception) { continue; } foreach (FileSystemInfo entry in entries) { visited++; if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) continue; DirectoryInfo sub = entry as DirectoryInfo; if (sub != null) { if (sub.Name != ".git" && sub.Name != "node_modules" && sub.Name != "System Volume Information" && sub.Name != "$RECYCLE.BIN") folders.Enqueue(sub); } else files.Add((FileInfo)entry); } } files.Sort((a, b) => b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc)); var names = new List<string>(); for (int i = 0; i < files.Count && i < limit; i++) names.Add(files[i].FullName); return names.ToArray(); } public static string[] Holders(string[] files) { var found = new List<string>(); uint session; if (files.Length == 0 || RmStartSession(out session, 0, Guid.NewGuid().ToString()) != 0) return found.ToArray(); try { if (RmRegisterResources(session, (uint)files.Length, files, 0, null, 0, null) != 0) return found.ToArray(); uint needed = 0, count = 0, reasons = 0; if (RmGetList(session, out needed, ref count, null, ref reasons) == 234 && needed > 0) { var info = new RM_PROCESS_INFO[needed]; count = needed; if (RmGetList(session, out needed, ref count, info, ref reasons) == 0) for (int i = 0; i < count; i++) found.Add(info[i].Process.dwProcessId + "\\t" + info[i].strAppName + "\\t" + ((((long)(uint)info[i].Process.ProcessStartTime.dwHighDateTime) << 32) | (long)(uint)info[i].Process.ProcessStartTime.dwLowDateTime)); } } finally { RmEndSession(session); } return found.ToArray(); } }';
 
 /** Exit code of the Windows unmount script when another program opened the image file while it was being detached. */
 const WINDOWS_UNMOUNT_IMAGE_IN_USE = 9;
@@ -3516,7 +3516,7 @@ export function windowsUnmountImageScript(
 }
 
 /** C# for Windows folder mount points: the volume a folder shows, its reparse target, and removing one. */
-const WINDOWS_MOUNT_POINT_HELPER_SOURCE =
+export const WINDOWS_MOUNT_POINT_HELPER_SOURCE =
 	'using System; using System.Runtime.InteropServices; using System.Text; using Microsoft.Win32.SafeHandles; public static class AtomicMountPoint { [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool GetVolumeNameForVolumeMountPointW(string mountPoint, StringBuilder name, uint size); [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool DeleteVolumeMountPointW(string mountPoint); [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template); [DllImport("kernel32.dll", SetLastError = true)] static extern bool DeviceIoControl(SafeFileHandle handle, uint code, IntPtr inBuffer, uint inSize, byte[] outBuffer, uint outSize, out uint returned, IntPtr overlapped); public static string VolumeAt(string folder) { var name = new StringBuilder(64); return GetVolumeNameForVolumeMountPointW(folder, name, 64) ? name.ToString() : null; } public static bool Remove(string folder) { return DeleteVolumeMountPointW(folder); } public static string ReparseTarget(string folder) { using (SafeFileHandle handle = CreateFileW(folder.TrimEnd(new char[] { (char)92 }), 0x80, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) { if (handle.IsInvalid) return null; var buffer = new byte[16384]; uint returned; if (!DeviceIoControl(handle, 0x000900A8, IntPtr.Zero, 0, buffer, (uint)buffer.Length, out returned, IntPtr.Zero)) return null; uint tag = BitConverter.ToUInt32(buffer, 0); if (tag != 0xA0000003) return "tag 0x" + tag.ToString("x8"); int offset = BitConverter.ToUInt16(buffer, 8); int length = BitConverter.ToUInt16(buffer, 10); return Encoding.Unicode.GetString(buffer, 16 + offset, length); } } }';
 
 /** Exit codes of the Windows mount scripts when the folder or another disk would show the wrong volume. */
@@ -3558,11 +3558,11 @@ export interface WindowsExpectedIdentity {
  * - Before attaching, it gives the image file an explicit access list (SYSTEM and Administrators full control, the
  *   user running Atomic Modify): Windows gives the attached disk the image file's security, so a folder default such
  *   as Users read-only would make the worktree read-only.
- * - After attaching, refuses (exit 6) when the data partition isn't the one the file holds; removes every other
- *   folder of this volume (left by a crash or power cut); when the folder shows another volume that is also mounted
- *   elsewhere, takes the folder back from it, and otherwise refuses (exit 7); and checks the folder now shows this
- *   volume (exit 7). Any refusal or error after attaching removes the folder path it added and detaches what it
- *   attached.
+ * - After attaching, refuses (exit 6) when the data partition isn't the one the file holds; when the folder shows
+ *   another volume that is also mounted elsewhere, takes the folder back from it, and otherwise refuses (exit 7); and
+ *   checks the folder now shows this volume (exit 7). Any other folder Windows mounted this volume at is left intact for
+ *   the caller's ownership check. Any refusal or error after attaching removes the folder path it added and detaches
+ *   what it attached.
  */
 export function windowsMountImageScript(
 	imagePath: string,
@@ -3571,7 +3571,7 @@ export function windowsMountImageScript(
 ): string {
 	const guids = (expected?.partitionGuids ?? []).map((g) => powershellLiteral(`{${g}}`)).join(", ");
 	const attachAndCheck = [
-		"if (-not $attachedHere) { $attachedNow = $true; Mount-DiskImage -ImagePath $img -NoDriveLetter | Out-Null }",
+		"if (-not $attachedHere) { Mount-DiskImage -ImagePath $img -NoDriveLetter | Out-Null; $attachedNow = $true }",
 		"$disk = Get-DiskImage -ImagePath $img | Get-Disk",
 		"if ($disk.IsOffline) { Set-Disk -Number $disk.Number -IsOffline $false }",
 		"$part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -eq 'Basic' } | Select-Object -Last 1",
@@ -3584,12 +3584,12 @@ export function windowsMountImageScript(
 		"if (-not $ourVolume) { throw ('Windows gave the worktree volume no volume name: ' + $img) }",
 		"$shown = [AtomicMountPoint]::VolumeAt($mp)",
 		"if ($shown -and $shown -ine $ourVolume) { $other = Get-Partition | Where-Object { $_.AccessPaths -icontains $shown } | Select-Object -First 1; $elsewhere = @(if ($other) { $other.AccessPaths | Where-Object { $_ -notlike '\\\\?\\Volume{*' -and $_.TrimEnd('\\') -ine $mp.TrimEnd('\\') } }); if ($other -and $elsewhere.Count -gt 0) { Remove-PartitionAccessPath -InputObject $other -AccessPath $mp } else { $what = if ($other) { (Get-Disk -Number $other.DiskNumber).Location } else { $shown }; Write-Output ('FOREIGN' + [char]9 + $what); exit 7 } }",
-		"foreach ($path in @($part.AccessPaths | Where-Object { $_ -notlike '\\\\?\\Volume{*' -and $_.TrimEnd('\\') -ine $mp.TrimEnd('\\') })) { Remove-PartitionAccessPath -InputObject $part -AccessPath $path -ErrorAction SilentlyContinue }",
-		"$existing = @((Get-Partition -DiskNumber $disk.Number -PartitionNumber $part.PartitionNumber).AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $mp.TrimEnd('\\') })",
+		"$existing = @((Get-Partition -DiskNumber $disk.Number -PartitionNumber $part.PartitionNumber).AccessPaths | Where-Object { $_ -and $_.TrimEnd('\\') -ieq $mp.TrimEnd('\\') })",
 		"if ($existing.Count -eq 0) { Add-PartitionAccessPath -InputObject $part -AccessPath $mp; $addedPath = $true }",
 		"$now = [AtomicMountPoint]::VolumeAt($mp)",
 		"if ($now -ine $ourVolume) { Write-Output ('FOREIGN' + [char]9 + $now); exit 7 }",
 		"$ok = $true",
+		"Write-Output ('MOUNTED' + [char]9 + $(if ($attachedNow) { '1' } else { '0' }) + [char]9 + $(if ($addedPath) { '1' } else { '0' }) + [char]9 + [string]$disk.Number + [char]9 + [string]$disk.Guid + [char]9 + [string]$part.Guid + [char]9 + [string]$ourVolume)",
 	];
 	return [
 		"$ErrorActionPreference = 'Stop'",
@@ -3600,8 +3600,9 @@ export function windowsMountImageScript(
 		`$wantParts = @(${guids})`,
 		`Add-Type -TypeDefinition ${powershellLiteral(WINDOWS_MOUNT_POINT_HELPER_SOURCE)}`,
 		"$ok = $false; $attachedNow = $false; $addedPath = $false; $part = $null",
-		"$pre = Get-DiskImage -ImagePath $img -ErrorAction SilentlyContinue",
-		"$attachedHere = [bool]($pre -and $pre.Attached)",
+		"$preRecs = @(Get-DiskImage -ImagePath $img)",
+		"if ($preRecs.Count -ne 1 -or $null -eq $preRecs[0] -or -not ($preRecs[0].Attached -is [bool])) { throw ('Could not determine boolean attach state for: ' + $img) }",
+		"$attachedHere = $preRecs[0].Attached",
 		"if (-not $attachedHere) { $clash = $null; if ($wantDisk) { $clash = Get-Disk | Where-Object { $_.Guid -and $_.Guid -ieq $wantDisk } | Select-Object -First 1 }; if (-not $clash -and $wantParts.Count -gt 0) { $p = Get-Partition | Where-Object { $_.Guid -and ($wantParts -icontains $_.Guid) } | Select-Object -First 1; if ($p) { $clash = Get-Disk -Number $p.DiskNumber } }; if ($clash) { Write-Output ('CLASH' + [char]9 + $clash.Location); exit 5 } }",
 		"if (-not $attachedHere) { $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $acl = (& icacls.exe $img /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' ('*' + $sid + ':(M)') 2>&1 | Out-String); if ($LASTEXITCODE -ne 0) { throw ('icacls could not set the access list of ' + $img + ': ' + $acl.Trim()) } }",
 		`try { ${attachAndCheck.join("; ")} } finally { if (-not $ok) { if ($addedPath -and $part) { try { Remove-PartitionAccessPath -InputObject $part -AccessPath $mp -ErrorAction SilentlyContinue } catch { } }; if ($attachedNow) { try { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null } catch { } } } }`,
@@ -5318,6 +5319,7 @@ async function mountKeepingDetachedWrites(
 	controller: SnapshotMountController,
 	context: SnapshotCheckpointContext,
 	bareFolder: boolean,
+	afterMount?: (mountDelta: WindowsMountAttemptDelta | undefined) => Promise<void>,
 ): Promise<SnapshotWrittenWhileDetached | undefined> {
 	const bare =
 		bareFolder && typeof controller.isMounted === "function" && !(await controller.isMounted(context.mountPoint));
@@ -5338,7 +5340,11 @@ async function mountKeepingDetachedWrites(
 				})
 			: undefined;
 	try {
-		await controller.mount({ ...context, signal: undefined });
+		const mountCtx: SnapshotMountContext = { ...context, signal: undefined };
+		if (afterMount !== undefined) deferWindowsMountCwdRestore(mountCtx);
+		await controller.mount(mountCtx);
+		await afterMount?.(getWindowsMountReceipt(mountCtx));
+		if (afterMount !== undefined) completeWindowsMountCwdRestore(mountCtx);
 		if (under !== undefined && (await controller.isMounted?.(context.mountPoint))) {
 			taken = await setAsideLateEntries(`/proc/self/fd/${under.fd}`, context.mountPoint, taken);
 		}
@@ -5810,9 +5816,20 @@ export async function mountFolderKindRefusal(mountPoint: string): Promise<Snapsh
 	const st = await lstat(mountPoint).catch(() => undefined);
 	if (st === undefined || st.isDirectory()) return undefined;
 	if (st.isSymbolicLink()) {
-		const pointsAt = await readlink(mountPoint)
-			.then((target) => target.replace(/^\\\\\?\\/u, "").replace(/(?<=[^:\\/])[\\/]+$/u, ""))
-			.catch(() => "another folder");
+		const rawTarget = await readlink(mountPoint).catch(() => undefined);
+		// A Windows volume mount point (live or dangling) points at \\?\Volume{GUID}\ or \??\Volume{GUID}\; let
+		// windowsPrepareMountPointScript clear a dangling one rather than refusing it as a user link.
+		if (
+			process.platform === "win32" &&
+			rawTarget !== undefined &&
+			/^(?:\\\\\?\\|\\\?\?\\)Volume\{[^}]+\}[\\/]?$/iu.test(rawTarget)
+		) {
+			return undefined;
+		}
+		const pointsAt =
+			rawTarget !== undefined
+				? rawTarget.replace(/^\\\\\?\\/u, "").replace(/(?<=[^:\\/])[\\/]+$/u, "")
+				: "another folder";
 		const removeLink = removeLinkCommand(mountPoint);
 		return new SnapshotError({
 			code: "target-not-empty",
@@ -6101,6 +6118,77 @@ async function playBackStagedImageLog(imagePath: string, signal?: AbortSignal): 
 	});
 }
 
+export interface WindowsMountAttemptDelta {
+	readonly attachedNow: boolean;
+	readonly addedPath: boolean;
+	/** Observed attachment identity from this mount attempt, rechecked before rollback mutations. */
+	readonly diskNumber: number;
+	readonly diskGuid: string;
+	readonly partitionGuid: string;
+	readonly volumePath: string;
+}
+
+const windowsMountReceipts = new WeakMap<SnapshotMountContext, WindowsMountAttemptDelta>();
+const deferredCwdRestoreContexts = new WeakSet<SnapshotMountContext>();
+const windowsDeferredMountCwd = new WeakMap<SnapshotMountContext, string>();
+const ownWindowsControllers = new WeakSet<SnapshotMountController>();
+
+/** True only for a controller returned by {@link createDefaultMountController} on Windows. */
+export function isBuiltInWindowsController(controller: SnapshotMountController): boolean {
+	return ownWindowsControllers.has(controller);
+}
+
+export function parseWindowsMountAttemptDelta(stdout: string): WindowsMountAttemptDelta | undefined {
+	for (const rawLine of stdout.split(/\r?\n/u).reverse()) {
+		const line = rawLine.trim();
+		if (!line.startsWith("MOUNTED\t")) continue;
+		const [, attachedFlag, addedFlag, diskNumText = "", diskGuid = "", partitionGuid = "", volumePath = ""] =
+			line.split("\t");
+		if (
+			(attachedFlag === "0" || attachedFlag === "1") &&
+			(addedFlag === "0" || addedFlag === "1") &&
+			/^\d+$/u.test(diskNumText) &&
+			diskGuid.length > 0 &&
+			partitionGuid.length > 0 &&
+			volumePath.startsWith("\\\\?\\Volume{")
+		) {
+			const diskNumber = Number(diskNumText);
+			if (Number.isSafeInteger(diskNumber)) {
+				return {
+					attachedNow: attachedFlag === "1",
+					addedPath: addedFlag === "1",
+					diskNumber,
+					diskGuid,
+					partitionGuid,
+					volumePath,
+				};
+			}
+		}
+	}
+	return undefined;
+}
+
+/** Per-call mount receipt recorded for the exact `SnapshotMountContext` object passed to the Windows controller. */
+export function getWindowsMountReceipt(context: SnapshotMountContext): WindowsMountAttemptDelta | undefined {
+	return windowsMountReceipts.get(context);
+}
+
+/** Keeps Atomic's process CWD off the mounted volume until post-mount access-path audit completes. */
+export function deferWindowsMountCwdRestore(context: SnapshotMountContext): void {
+	deferredCwdRestoreContexts.add(context);
+}
+
+/** Restores any CWD deferred by {@link deferWindowsMountCwdRestore} after post-mount verification passes. */
+export function completeWindowsMountCwdRestore(context: SnapshotMountContext): void {
+	const previousCwd = windowsDeferredMountCwd.get(context);
+	if (previousCwd === undefined) return;
+	windowsDeferredMountCwd.delete(context);
+	try {
+		process.chdir(previousCwd);
+	} catch {
+		// The process keeps its current folder.
+	}
+}
 function createWindowsMountController(): SnapshotMountController {
 	const cwdToRestoreByMount = new Map<string, string>();
 	const runPsRaw = runWindowsPowerShell;
@@ -6322,7 +6410,8 @@ function createWindowsMountController(): SnapshotMountController {
 			});
 		},
 
-		async mount({ imagePath, mountPoint, chain, signal }) {
+		async mount(mountContext) {
+			const { imagePath, mountPoint, chain, signal } = mountContext;
 			await prepareMountPoint(mountPoint);
 			await playBackPendingLog(imagePath, mountPoint, chain, signal);
 			// A file whose log wasn't written back can't be read before attaching; the checks after attaching still run.
@@ -6343,13 +6432,26 @@ function createWindowsMountController(): SnapshotMountController {
 			if (res.exitCode !== 0) {
 				throw windowsCommandFailure(`mount VHDX "${imagePath}" at "${mountPoint}"`, res, { elevated: true });
 			}
+			const delta = parseWindowsMountAttemptDelta(res.stdout);
+			if (delta === undefined) {
+				throw new SnapshotError({
+					code: "io",
+					message: `Mounting VHDX "${imagePath}" at "${mountPoint}" succeeded without reporting its mount receipt; refusing to proceed with unknown attachment ownership.`,
+					retryable: false,
+				});
+			}
+			windowsMountReceipts.set(mountContext, delta);
 			const previousCwd = cwdToRestoreByMount.get(resolve(mountPoint).toUpperCase());
 			if (previousCwd !== undefined) {
 				cwdToRestoreByMount.delete(resolve(mountPoint).toUpperCase());
-				try {
-					process.chdir(previousCwd);
-				} catch {
-					// The process keeps its current folder.
+				if (deferredCwdRestoreContexts.has(mountContext)) {
+					windowsDeferredMountCwd.set(mountContext, previousCwd);
+				} else {
+					try {
+						process.chdir(previousCwd);
+					} catch {
+						// The process keeps its current folder.
+					}
 				}
 			}
 		},
@@ -7499,6 +7601,7 @@ export function createDefaultMountController(os: NodeJS.Platform = process.platf
 					: undefined;
 	if (controller !== undefined) {
 		ownControllers.add(controller);
+		if (os === "win32") ownWindowsControllers.add(controller);
 		return controller;
 	}
 	throw new SnapshotError({
@@ -7624,9 +7727,15 @@ export async function withQuiescedImage<T>(
 		readonly allowDetach?: boolean;
 		/** Called as soon as the save has detached the worktree (before it mounts it again, or fails to). */
 		readonly onDetached?: () => void;
+		/** Optional post-mount verification run immediately after remounting the worktree image. */
+		readonly afterMount?: (mountDelta: WindowsMountAttemptDelta | undefined) => Promise<void>;
 	},
 	fn: (target: QuiescedImageTarget) => Promise<T>,
 ): Promise<QuiescedImageOutcome<T>> {
+	const remountOptions = (bareFolder: boolean) => ({
+		bareFolder,
+		...(options.afterMount ? { afterMount: options.afterMount } : {}),
+	});
 	if (options.strictCheckpoint && typeof controller.checkpoint === "function") {
 		// The host's copy happens inside `checkpoint`; a stamp read first may only make a later restore
 		// treat the image as changed, never as unchanged when it is not.
@@ -7641,6 +7750,7 @@ export async function withQuiescedImage<T>(
 			controller,
 			context,
 			options.onDetached,
+			options.afterMount,
 		);
 		try {
 			await checkImageCopy(controller, context, { path: context.imagePath });
@@ -7654,7 +7764,7 @@ export async function withQuiescedImage<T>(
 			};
 		} catch (error) {
 			if (!detached) throw toQuiesceError(error);
-			throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), { bareFolder });
+			throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), remountOptions(bareFolder));
 		}
 	}
 
@@ -7704,7 +7814,7 @@ export async function withQuiescedImage<T>(
 	if (!options.allowDetach) await trimLinuxWorktree(context);
 	let detached: Awaited<ReturnType<typeof detachForDiff>>;
 	try {
-		detached = await detachForDiff(controller, context, options.onDetached);
+		detached = await detachForDiff(controller, context, options.onDetached, options.afterMount);
 	} catch (error) {
 		if (hasFreeze && error instanceof SnapshotError && error.code === "busy") {
 			return await diffBoundedFullCopy(controller, context, fn, error, quickCopy);
@@ -7728,12 +7838,23 @@ export async function withQuiescedImage<T>(
 	try {
 		clonePath = await cloneDetachedImage(context);
 	} catch (error) {
-		throw await remountAfterFailedRelease(controller, context, cloneRefusal(context, error), { bareFolder });
+		throw await remountAfterFailedRelease(
+			controller,
+			context,
+			cloneRefusal(context, error),
+			remountOptions(bareFolder),
+		);
 	}
 	if (clonePath !== undefined) {
 		let writtenWhileDetached: SnapshotWrittenWhileDetached | undefined;
 		try {
-			writtenWhileDetached = await mountAgainAfterDetach(controller, context, bareFolder, "clone");
+			writtenWhileDetached = await mountAgainAfterDetach(
+				controller,
+				context,
+				bareFolder,
+				"clone",
+				options.afterMount,
+			);
 		} catch (error) {
 			await unlink(clonePath).catch(() => {});
 			throw error;
@@ -7763,9 +7884,15 @@ export async function withQuiescedImage<T>(
 		await checkImageCopy(controller, context, { path: context.imagePath });
 		value = await fn({ path: context.imagePath });
 	} catch (error) {
-		throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), { bareFolder });
+		throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), remountOptions(bareFolder));
 	}
-	const writtenWhileDetached = await mountAgainAfterDetach(controller, context, bareFolder, "diff");
+	const writtenWhileDetached = await mountAgainAfterDetach(
+		controller,
+		context,
+		bareFolder,
+		"diff",
+		options.afterMount,
+	);
 	return {
 		value,
 		liveStillMounted: true,
@@ -8030,10 +8157,11 @@ async function mountAgainAfterDetach(
 	context: SnapshotCheckpointContext,
 	bareFolder: boolean,
 	after: "diff" | "clone",
+	afterMount?: (mountDelta: WindowsMountAttemptDelta | undefined) => Promise<void>,
 ): Promise<SnapshotWrittenWhileDetached | undefined> {
 	let written: SnapshotWrittenWhileDetached | undefined;
 	try {
-		written = await mountKeepingDetachedWrites(controller, context, bareFolder);
+		written = await mountKeepingDetachedWrites(controller, context, bareFolder, afterMount);
 	} catch (error) {
 		if (error instanceof SnapshotError && folderInUseRefusals.has(error)) {
 			throw new SnapshotError({
@@ -8253,6 +8381,7 @@ async function detachForDiff(
 	controller: SnapshotMountController,
 	context: SnapshotCheckpointContext,
 	onDetached?: () => void,
+	afterMount?: (mountDelta: WindowsMountAttemptDelta | undefined) => Promise<void>,
 ): Promise<{
 	readonly cleanImageStamp: BackingFileStatStamp;
 	readonly forcedWhileInUse?: readonly string[];
@@ -8276,7 +8405,7 @@ async function detachForDiff(
 		// A detach that refused before running any detach command (the folder showed another volume, or Atomic couldn't
 		// tell what it shows) left everything as it was: nothing is mounted over the folder.
 		if (error instanceof SnapshotError && detachIdentityRefusals.has(error)) throw error;
-		throw await failedDetachError(controller, context, toQuiesceError(error), mountedFolder, onDetached);
+		throw await failedDetachError(controller, context, toQuiesceError(error), mountedFolder, onDetached, afterMount);
 	}
 	onDetached?.();
 	let bareFolder = false;
@@ -8303,7 +8432,10 @@ async function detachForDiff(
 		cleanImageStamp = await markImageClean(context.imagePath);
 	} catch (error) {
 		if (!wasMounted) throw toQuiesceError(error);
-		throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), { bareFolder });
+		throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), {
+			bareFolder,
+			...(afterMount ? { afterMount } : {}),
+		});
 	}
 	const forcedWhileInUse = detached?.forcedWhileInUse;
 	return {
@@ -8325,6 +8457,7 @@ async function failedDetachError(
 	error: SnapshotError,
 	mountedFolder: BigIntStats | undefined,
 	onDetached?: () => void,
+	afterMount?: (mountDelta: WindowsMountAttemptDelta | undefined) => Promise<void>,
 ): Promise<SnapshotError> {
 	if (typeof controller.isMounted !== "function") return error;
 	const stillMounted = await controller.isMounted(context.mountPoint).catch(() => undefined);
@@ -8335,7 +8468,10 @@ async function failedDetachError(
 		mountedFolder !== undefined &&
 		shown !== undefined &&
 		(shown.dev !== mountedFolder.dev || shown.ino !== mountedFolder.ino);
-	return await remountAfterFailedRelease(controller, context, error, { bareFolder });
+	return await remountAfterFailedRelease(controller, context, error, {
+		bareFolder,
+		...(afterMount ? { afterMount } : {}),
+	});
 }
 
 /**
@@ -8372,14 +8508,17 @@ export async function remountAfterFailedRelease(
 	controller: SnapshotMountController,
 	context: SnapshotCheckpointContext,
 	error: SnapshotError,
-	options: { readonly bareFolder?: boolean } = {},
+	options: {
+		readonly bareFolder?: boolean;
+		readonly afterMount?: (mountDelta: WindowsMountAttemptDelta | undefined) => Promise<void>;
+	} = {},
 ): Promise<SnapshotError> {
 	try {
 		const mounted =
 			typeof controller.isMounted === "function" ? await controller.isMounted(context.mountPoint) : false;
 		const written = mounted
 			? undefined
-			: await mountKeepingDetachedWrites(controller, context, options.bareFolder === true);
+			: await mountKeepingDetachedWrites(controller, context, options.bareFolder === true, options.afterMount);
 		return written ? withMoreMessage(error, writtenWhileDetachedNotice(written)) : error;
 	} catch (mountError) {
 		if (mountError instanceof SnapshotError && folderInUseRefusals.has(mountError)) {

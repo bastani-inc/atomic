@@ -3162,6 +3162,7 @@ async function runSnapshotsSubcommand(
 		let intoDir: string | undefined;
 		let imagePath: string | undefined;
 		let expectValue: unknown;
+		let expectCliValue: string | undefined;
 		let mountHelperOverride: string | undefined;
 		const helperDirs: { mountHelperImageDir?: string; mountHelperSlotDir?: string } = {};
 		let storageOverride: string | undefined;
@@ -3193,7 +3194,9 @@ async function runSnapshotsSubcommand(
 				imagePath = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--expect") {
-				expectValue = parseExpectArg(parseFlagValue(args, i, arg), ranIn);
+				const rawExpect = parseFlagValue(args, i, arg);
+				expectValue = parseExpectArg(rawExpect, ranIn);
+				expectCliValue = expectFileAt(rawExpect, ranIn) ?? rawExpect;
 				i += 1;
 			} else if (arg === "--mount-helper") {
 				mountHelperOverride = parseFlagValue(args, i, arg);
@@ -3267,6 +3270,8 @@ async function runSnapshotsSubcommand(
 				into: intoDir,
 				imagePath,
 				expect: expectValue,
+				...(expectCliValue !== undefined ? { expectCliValue } : {}),
+				...(context.hostVerb !== undefined ? { hostSurface: true } : {}),
 				verifyBase,
 				force,
 				agentDir: context.agentDir,
@@ -3476,6 +3481,7 @@ async function runSnapshotsSubcommand(
 		let intoDir: string | undefined;
 		let imagePath: string | undefined;
 		let expectValue: unknown;
+		let expectCliValue: string | undefined;
 		let mountHelperOverride: string | undefined;
 		const helperDirs: { mountHelperImageDir?: string; mountHelperSlotDir?: string } = {};
 		let storageOverride: string | undefined;
@@ -3522,7 +3528,9 @@ async function runSnapshotsSubcommand(
 				imagePath = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--expect") {
-				expectValue = parseExpectArg(parseFlagValue(args, i, arg), ranIn);
+				const rawExpect = parseFlagValue(args, i, arg);
+				expectValue = parseExpectArg(rawExpect, ranIn);
+				expectCliValue = expectFileAt(rawExpect, ranIn) ?? rawExpect;
 				i += 1;
 			} else if (arg === "--mount-helper") {
 				mountHelperOverride = parseFlagValue(args, i, arg);
@@ -3674,10 +3682,11 @@ async function runSnapshotsSubcommand(
 			generation: generationNum,
 			snapshotId,
 			// A person's restore brings back only the head; a host's wake may publish an older generation it names.
-			...(context.hostVerb === undefined ? { refuseOlderGeneration: true } : {}),
+			...(context.hostVerb === undefined ? { refuseOlderGeneration: true } : { hostSurface: true }),
 			into: intoDir,
 			imagePath,
 			expect: expectValue,
+			...(expectCliValue !== undefined ? { expectCliValue } : {}),
 			...(attachDisk ? { attachDisk: true } : {}),
 			verifyBase,
 			force,

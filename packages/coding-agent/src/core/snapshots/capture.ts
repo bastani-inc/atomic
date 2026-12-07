@@ -101,11 +101,15 @@ import {
 	backingFileUnchanged,
 	cloneImageReflinkOrCopy,
 	closeMountHelperDescriptor,
+	completeWindowsMountCwdRestore,
 	defaultMountHelperImagePath,
+	deferWindowsMountCwdRestore,
 	detachStaleLogReplayCopy,
 	fdatasyncFile,
 	formatBytesHuman,
+	getWindowsMountReceipt,
 	imageExtensionForFormat,
+	isBuiltInWindowsController,
 	linuxImageUnchangedSince,
 	type MountHelperMemoryFile,
 	measureImageHostSpace,
@@ -123,6 +127,7 @@ import {
 	resolveMountController,
 	supportsTurnEndSnapshots,
 	unprotectedWorktreeFolder,
+	type WindowsMountAttemptDelta,
 	WindowsReadOnlyCheckSession,
 	withQuiescedImage,
 	worktreeNotMountedMessage,
@@ -199,6 +204,10 @@ import {
 	snapshotBaseSummary,
 	toSnapshotError,
 } from "./types.js";
+import {
+	reclaimOrRefuseWindowsAttachedChainImage,
+	verifyAndCleanWindowsAttachedAccessPaths,
+} from "./windows-leftover-reclaim.js";
 import {
 	readClock,
 	readListingAt,
@@ -2273,10 +2282,22 @@ export async function initSnapshotWorktreeInternal(
 		if (!alreadyMounted && options.force !== true && !usesMountHelper) {
 			await assertMountPointEmptyBeforeFreshMount(mountPoint, { surface: callerSurface(options) });
 		}
-		await ensurePrivateStateFolder(stateDir);
 		const imagePath = namedImagePath
 			? resolve(namedImagePath)
 			: join(stateDir, `worktree${imageExtensionForFormat(format)}`);
+		// Only images Atomic's own controller attaches get the chain's disk identity: a host's controller or mount
+		// helper owns its image bytes.
+		const isWindowsBuiltIn = isBuiltInWindowsController(controller) && format === "vhdx-ntfs";
+		if (isWindowsBuiltIn) {
+			await reclaimOrRefuseWindowsAttachedChainImage({
+				imageDir: config.imageDir,
+				chain,
+				targetImagePath: imagePath,
+				targetMountPoint: mountPoint,
+				signal: options.signal,
+			});
+		}
+		await ensurePrivateStateFolder(stateDir);
 		await assertImageHostRoom(dirname(imagePath), base.imageBytes);
 		// The chain's disk identity goes into a staged copy, so the worktree's image path only ever holds a whole image.
 		const stagedImagePath = join(dirname(imagePath), `.atomic-clone-${await tempOwnerName()}-${randomUUID()}.tmp`);
@@ -2316,7 +2337,7 @@ export async function initSnapshotWorktreeInternal(
 		}
 		if (!usesMountHelper) await prepareMountFolder(controller, mountPoint);
 		const mountedAt = await readClock();
-		await controller.mount({
+		const initMountCtx: Parameters<typeof controller.mount>[0] = {
 			imagePath,
 			mountPoint,
 			format,
@@ -2325,7 +2346,21 @@ export async function initSnapshotWorktreeInternal(
 				? { expect: options.expect, generation: options.expectGeneration ?? 0, chain }
 				: {}),
 			signal: options.signal,
-		});
+		};
+		const checkInitWindows = isWindowsBuiltIn;
+		if (checkInitWindows) deferWindowsMountCwdRestore(initMountCtx);
+		await controller.mount(initMountCtx);
+		if (checkInitWindows) {
+			await verifyAndCleanWindowsAttachedAccessPaths({
+				imageDir: config.imageDir,
+				chain,
+				targetImagePath: imagePath,
+				targetMountPoint: mountPoint,
+				signal: options.signal,
+				mountDelta: getWindowsMountReceipt(initMountCtx),
+			});
+			completeWindowsMountCwdRestore(initMountCtx);
+		}
 		const imageStamp = await readBackingFileStamp(imagePath).catch(() => undefined);
 		// A helper's slot is the helper's: the host never walks it, so it keeps no listing of it.
 		const worktreeListingDigest = usesMountHelper
@@ -2904,6 +2939,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 	// The PowerShell session of an idle release's read-only check on Windows, started before the detach.
 	let windowsCheck: WindowsReadOnlyCheckSession | undefined;
 	let releaseBareFolder = false;
+	let releaseAfterMount: ((mountDelta: WindowsMountAttemptDelta | undefined) => Promise<void>) | undefined;
 	let worktreeLock: RestoreSlotLock | undefined;
 
 	try {
@@ -3719,6 +3755,17 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					})))
 			);
 		};
+		const verifyWindowsRemountAccessPaths =
+			isBuiltInWindowsController(controller) && format === "vhdx-ntfs"
+				? (mountDelta: WindowsMountAttemptDelta | undefined) =>
+						verifyAndCleanWindowsAttachedAccessPaths({
+							imageDir: config.imageDir,
+							chain,
+							targetImagePath: imagePath,
+							targetMountPoint: mountPoint,
+							mountDelta,
+						})
+				: undefined;
 		const quiescedOutcome = await (preMountedRawOnly
 			? (async () => {
 					await fdatasyncFile(imagePath);
@@ -3784,6 +3831,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						strictCheckpoint: hasExplicitCheckpointHost,
 						allowDetach: options.reason === "release",
 						...(options.onDetached ? { onDetached: options.onDetached } : {}),
+						...(verifyWindowsRemountAccessPaths ? { afterMount: verifyWindowsRemountAccessPaths } : {}),
 					},
 					async (target) => {
 						// The release detached the worktree: confirm on the image it leaves behind that nothing changed.
@@ -3894,6 +3942,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		if (releaseMount && "detachedForDiff" in quiescedOutcome && quiescedOutcome.detachedForDiff === true) {
 			releaseDismount = { imagePath, mountPoint, format, chain, generation: nextGenNumber, baseId: baseRef.baseId };
 			releaseBareFolder = quiescedOutcome.bareFolder === true;
+			releaseAfterMount = verifyWindowsRemountAccessPaths;
 		}
 		if (quiescedValue.kind === "unchanged-release") {
 			const { imageStamp, idle } = quiescedValue;
@@ -4636,6 +4685,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		const err = releaseDismount
 			? await remountAfterFailedRelease(controller, releaseDismount, toSnapshotError(error), {
 					bareFolder: releaseBareFolder,
+					...(releaseAfterMount ? { afterMount: releaseAfterMount } : {}),
 				})
 			: toSnapshotError(error);
 		return {
