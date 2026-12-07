@@ -43,6 +43,7 @@ export class NoticeGroupComponent implements ClickExpandableBlock {
 	private memberSpans: Array<{ readonly start: number; readonly end: number }> = [];
 	private spansWidth = -1;
 	private spansRevision = -1;
+	private paintedRows = 0;
 	private renderRevision = 0;
 
 	constructor(
@@ -154,7 +155,10 @@ export class NoticeGroupComponent implements ClickExpandableBlock {
 	}
 
 	clickArea(width: number): RowRange | undefined {
-		return rowsFrom(1, this.render(width).length);
+		if (this.disposed || width < 1) return undefined;
+		if (!this.group.groupExpanded) return rowsFrom(1, 2);
+		if (this.spansWidth !== width || this.spansRevision !== this.renderRevision) return undefined;
+		return rowsFrom(1, this.paintedRows);
 	}
 
 	rendererClickTargetAtRow(
@@ -288,6 +292,7 @@ export class NoticeGroupComponent implements ClickExpandableBlock {
 		this.memberSpans = spans;
 		this.spansWidth = width;
 		this.spansRevision = this.renderRevision;
+		this.paintedRows = rows.length;
 		return blockRows(rows);
 	}
 

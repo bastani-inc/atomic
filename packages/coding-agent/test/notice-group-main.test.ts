@@ -892,60 +892,113 @@ describe("InteractiveMode collapsed burst notice groups", () => {
 		mainSecondClick?.whenSingleClick?.();
 		assert.deepEqual(mainToolInvoked, ["MainAction second"]);
 
-		// Main NoticeGroupComponent suppresses click dispatch when member spans are stale (unpainted change)
+		// Main StartupChatContainer suppresses click dispatch (and never refreshes stale spans via clickArea)
+		// after a member shift that has not been painted yet.
 		const staleInvoked: string[] = [];
+		const staleBox = new StartupChatContainer();
+		staleBox.releaseStartupOutput();
+		const makeStaleItem = (id: string) => ({
+			component: new CustomMessageComponent(
+				{
+					role: "custom",
+					customType: "intercom_message",
+					display: true,
+					content: id,
+					timestamp: 1,
+					details: { from: { id: "s", name: "peer" }, message: { id, timestamp: 1, content: { text: id } } },
+				},
+				() =>
+					Object.assign(new Text(`stale-${id}`, 1, 0), {
+						handleMouse: () => ({ handled: true, whenSingleClick: () => staleInvoked.push(`stale-${id}`) }),
+					}),
+			),
+			summary: {
+				category: "messages" as const,
+				headline: id,
+				glyph: "›",
+				glyphColor: "muted" as const,
+				compactLabel: id,
+			},
+		});
 		const staleGroup = new NoticeGroupComponent(
 			{
 				counts: { finished: 0, resumed: 0, messages: 2, heartbeats: 0 },
 				total: 2,
-				latestHeadline: "m2",
+				latestHeadline: "m1",
 				groupExpanded: true,
 				collapseEpoch: 0,
 				version: 1,
 			},
-			[0, 1].map((i) => ({
-				component: Object.assign(new Text(`stale-${i}`, 1, 0), {
-					handleMouse: () => ({ handled: true, whenSingleClick: () => staleInvoked.push(`stale-${i}`) }),
-				}),
-				summary: {
-					category: "messages" as const,
-					headline: `m${i}`,
-					glyph: "›",
-					glyphColor: "muted" as const,
-					compactLabel: `m${i}`,
-				},
-			})),
+			[makeStaleItem("m0"), makeStaleItem("m1")],
 			1,
 			() => {},
 			true,
 		);
-		staleGroup.render(100);
-		staleGroup.appendMember(new Text("stale-2", 1, 0), {
-			category: "messages",
-			headline: "m2",
-			glyph: "›",
-			glyphColor: "muted",
-			compactLabel: "m2",
+		staleBox.addChild(staleGroup);
+		const paintedBeforeShift = renderLines(staleBox, 100);
+		const m0Row = paintedBeforeShift.findIndex((line) => line.includes("stale-m0"));
+		assert.ok(m0Row >= 0, paintedBeforeShift.join("\n"));
+
+		// Shift painted member positions by prepending a new member WITHOUT repainting staleBox.
+		staleGroup.prependMember(makeStaleItem("prepended").component, makeStaleItem("prepended").summary);
+		const staleClick1 = staleBox.handleMouse({
+			type: "click",
+			button: "left",
+			clicks: 1,
+			x: 3,
+			y: m0Row,
+			screenX: 3,
+			screenY: m0Row,
+			width: 100,
+			height: paintedBeforeShift.length,
+			shift: false,
+			alt: false,
+			ctrl: false,
 		});
-		assert.equal(staleGroup.rendererClickTargetAtRow(2, 100), null);
 		assert.equal(
-			staleGroup.handleMouse({
-				type: "click",
-				button: "left",
-				clicks: 1,
-				x: 3,
-				y: 2,
-				screenX: 3,
-				screenY: 2,
-				width: 100,
-				height: 10,
-				shift: false,
-				alt: false,
-				ctrl: false,
-			}),
+			staleClick1,
 			undefined,
+			"first click through StartupChatContainer must be suppressed on stale spans",
 		);
+		// A second click before repaint must STILL be suppressed (clickArea must not have refreshed spans).
+		const staleClick2 = staleBox.handleMouse({
+			type: "click",
+			button: "left",
+			clicks: 1,
+			x: 3,
+			y: m0Row,
+			screenX: 3,
+			screenY: m0Row,
+			width: 100,
+			height: paintedBeforeShift.length,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		assert.equal(staleClick2, undefined, "subsequent clicks before repaint must stay suppressed");
 		assert.deepEqual(staleInvoked, []);
+
+		// Once the shifted layout IS painted, clicking the new row invokes the exact painted member.
+		const paintedAfterShift = renderLines(staleBox, 100);
+		const prependedRow = paintedAfterShift.findIndex((line) => line.includes("stale-prepended"));
+		assert.ok(prependedRow >= 0, paintedAfterShift.join("\n"));
+		const freshClick = staleBox.handleMouse({
+			type: "click",
+			button: "left",
+			clicks: 1,
+			x: 3,
+			y: prependedRow,
+			screenX: 3,
+			screenY: prependedRow,
+			width: 100,
+			height: paintedAfterShift.length,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		assert.ok(freshClick?.handled);
+		freshClick?.whenSingleClick?.();
+		assert.deepEqual(staleInvoked, ["stale-prepended"]);
 	});
 });
 
