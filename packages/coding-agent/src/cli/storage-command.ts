@@ -81,8 +81,10 @@ Commands:
   status   Show, for sessions and Intercom, the selected storage and where the
            selection comes from (environment variable, project or global settings, or default),
            whether its adapter loads, whether its database answers a SELECT 1, and what the running
-           Intercom broker uses. Exits 1 when a selection is invalid, an adapter cannot load, or a
-           database does not answer. Nothing is created or changed.
+           Intercom broker uses. For sessions on SQLite or PostgreSQL it also shows how much of the
+           history the search index covers, for example "search index: 348 of 71,201 sessions
+           complete, ... (10.8%); background indexing running". Exits 1 when a selection is invalid,
+           an adapter cannot load, or a database does not answer. Nothing is created or changed.
   join     Use a shared PostgreSQL database (postgres:// or postgresql://) on this machine through
            ${POSTGRES_ADAPTER_PACKAGE}. Checks the credential
            and the connection (SELECT 1, within 15 seconds), then writes only the global \`storage\`
