@@ -103,6 +103,24 @@ export type RpcEventListener = (event: RpcEvent) => void;
 /** Longest an explicit quit waits for the child to acknowledge it before stopping an unresponsive engine anyway. */
 const EXPLICIT_QUIT_ACK_TIMEOUT_MS = 1000;
 
+/** Per command sent with {@link requestAnsweredInPlace}, what sees its response in place. */
+const responsesInPlace = new WeakMap<object, (response: RpcResponse) => void>();
+
+/**
+ * Send `command` through `client`, as `requestInternal` does, and also hand its response to `onResponse` where it arrives
+ * among the engine's lines: before any later line reaches its listeners, and before the returned promise settles. A
+ * caller that must take the answer in order with the engine's messages, also when both arrive in one read, uses it.
+ * Internal to the host's runtime; the package does not export it.
+ */
+export function requestAnsweredInPlace<T>(
+	client: Pick<RpcClient, "requestInternal">,
+	command: RpcCommandBody,
+	onResponse: (response: RpcResponse) => void,
+): Promise<T> {
+	responsesInPlace.set(command, onResponse);
+	return client.requestInternal<T>(command);
+}
+
 export class RpcClient extends RpcClientApi {
 	private process: ChildProcess | null = null;
 	private stopReadingStdout: (() => void) | null = null;
@@ -906,6 +924,8 @@ export class RpcClient extends RpcClientApi {
 		});
 	}
 	protected async request(command: RpcCommandBody, onRequestId?: (id: string) => void): Promise<RpcResponse> {
+		const onResponse = responsesInPlace.get(command);
+		responsesInPlace.delete(command);
 		const childProcess = this.process;
 		if (!childProcess) throw rpcTransportError("Client not started");
 		if (this.exitError) throw this.exitError;
@@ -924,6 +944,13 @@ export class RpcClient extends RpcClientApi {
 			this.pendingRequests.add(id, {
 				resolve: (value) => {
 					timeout?.clear();
+					if (onResponse !== undefined) {
+						try {
+							onResponse(value);
+						} catch {
+							// The caller's hook never stops the engine's later lines; the response still settles the call.
+						}
+					}
 					resolve(value);
 				},
 				reject: (error) => {

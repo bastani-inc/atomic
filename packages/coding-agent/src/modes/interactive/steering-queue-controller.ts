@@ -60,6 +60,13 @@ export interface SteeringTarget {
 	 * the target accepted until a listing shows it.
 	 */
 	readonly canBeLost?: boolean;
+	/**
+	 * Whether every listing the target sends after answering a submission accounts for it: still queued, taken and being
+	 * delivered (each such message reported with what it took, as a subagent's view status does), or done. A message the
+	 * target accepted is then remembered only until the next listing, which takes over from it, so a loss before that
+	 * listing gives it back and none is kept after (see {@link canBeLost}).
+	 */
+	readonly listsAfterEachAnswer?: boolean;
 	/** The target's queue as it last listed it. */
 	queued(): SteeringQueueLists;
 	/** Send `text`: queued in `streamingBehavior`'s lane, or starting a turn without one. */
@@ -239,7 +246,11 @@ export class SteeringQueueController {
 			followUp: addedMessages(previous.followUp, queue.followUp),
 		};
 		this.unconfirmed = this.unconfirmed.filter((message) => !takeCopy(added[message.mode], message.text));
-		this.acceptedUnlisted = this.acceptedUnlisted.filter((message) => !takeCopy(added[message.mode], message.text));
+		// A listing after the answer accounts for every message accepted until now, listed or not.
+		this.acceptedUnlisted =
+			this.target.listsAfterEachAnswer === true
+				? []
+				: this.acceptedUnlisted.filter((message) => !takeCopy(added[message.mode], message.text));
 	}
 
 	/**
