@@ -146,7 +146,7 @@ describe.runIf(process.platform !== "win32")("sessions that start together share
 		assert.equal(reads(), 2);
 	});
 
-	test("startup files that record the session's id are read for each session", async () => {
+	test("startup files that put the session's id in what they define are read with each session's own id", async () => {
 		bashrc('export SESSION_LOG="/tmp/log-$ATOMIC_SESSION_ID"\n');
 
 		const [first, second] = await Promise.all([
@@ -154,10 +154,66 @@ describe.runIf(process.platform !== "win32")("sessions that start together share
 			session("s2").prepare("bash", undefined),
 		]);
 
-		assert.equal(reads(), 2);
 		assert.equal(runWith("s1", first, 'echo "$SESSION_LOG"').trim(), "/tmp/log-s1");
 		assert.equal(runWith("s2", second, 'echo "$SESSION_LOG"').trim(), "/tmp/log-s2");
 	});
+
+	test("startup files that check whether ATOMIC_SESSION_ID is set see it set in a shared read", async () => {
+		bashrc(
+			"if [ -n \"$ATOMIC_SESSION_ID\" ]; then alias where='echo atomic'; else alias where='echo terminal'; fi\n",
+		);
+
+		const setups = await Promise.all(["s1", "s2"].map((id) => session(id).prepare("bash", undefined)));
+
+		assert.equal(reads(), 1);
+		assert.equal(runWith("s1", setups[0], "where").trim(), "atomic");
+		assert.equal(runWith("s2", setups[1], "where").trim(), "atomic");
+	});
+
+	test("no session's own id reaches a read that another session uses", async () => {
+		bashrc(
+			'case "$ATOMIC_SESSION_ID" in s1) alias who="echo s1" ;; s2) alias who="echo s2" ;; *) alias who="echo neither" ;; esac\n',
+		);
+
+		const setups = await Promise.all(["s1", "s2"].map((id) => session(id).prepare("bash", undefined)));
+
+		assert.equal(reads(), 1);
+		assert.equal(runWith("s1", setups[0], "who").trim(), "neither");
+		assert.equal(runWith("s2", setups[1], "who").trim(), "neither");
+	});
+
+	test("a pipe in place of a startup file doesn't hold the load, and each session reads the files itself", async () => {
+		bashrc("alias greet='echo no pipe read'\n");
+		spawnSync("mkfifo", [join(home, ".bash_login")]);
+
+		const setups = await Promise.all(["s1", "s2"].map((id) => session(id).prepare("bash", undefined)));
+
+		assert.equal(reads(), 2);
+		assert.equal(runWith("s2", setups[1], "greet").trim(), "no pipe read");
+	});
+
+	test("a startup file over 1 MiB makes each session read the files itself", async () => {
+		bashrc("alias greet='echo large'\n");
+		writeFileSync(join(home, ".bash_aliases"), `${"# padding\n".repeat(120_000)}`);
+
+		const setups = await Promise.all(["s1", "s2"].map((id) => session(id).prepare("bash", undefined)));
+
+		assert.equal(reads(), 2);
+		assert.equal(runWith("s2", setups[1], "greet").trim(), "large");
+	});
+
+	test("a session that reads the startup files itself after waiting gets the full time limit", async () => {
+		bashrc(
+			'n=$(wc -l < "$HOME/reads")\n[ "$n" -eq 1 ] && { sleep 8; exit 1; }\n[ "$n" -eq 2 ] && sleep 3\nalias greet=\'echo own read\'\n',
+		);
+		const first = session("s1").prepare("bash", undefined);
+		await vi.waitFor(() => assert.equal(reads(), 1));
+
+		const [, second] = await Promise.all([first, session("s2").prepare("bash", undefined)]);
+
+		assert.equal(second?.notice, undefined);
+		assert.equal(runWith("s2", second, "greet").trim(), "own read");
+	}, 30_000);
 
 	test("a read that fails is not shared: the session waiting on it reads the startup files itself", async () => {
 		// The first read exits halfway, as a startup file that runs `exit` does; later ones finish.
