@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import {
@@ -144,6 +144,7 @@ const cleanups: Array<() => Promise<void> | void> = [];
 
 afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+	vi.unstubAllEnvs();
 });
 
 function newHost(): AgentTaskHost {
@@ -1354,13 +1355,23 @@ async function userNotices(work: () => Promise<void>): Promise<string[]> {
 	return notices;
 }
 
+const READ_FILE = "process.stdout.write(require('node:fs').readFileSync(process.argv[1], 'utf8'))";
+
+/** A worktree in the pool an earlier Atomic version restored checkouts into, under a fresh agent folder. */
+function earlierPoolWorktree(h: Harness, name = "0e2b9e19de72d07752cd4968-28"): string {
+	const agentDir = join(h.cwd, "..", `agent-${randomUUID()}`);
+	vi.stubEnv("ATOMIC_CODING_AGENT_DIR", agentDir);
+	const folder = join(agentDir, "worktree-snapshots", "worktrees", name);
+	mkdirSync(folder, { recursive: true });
+	return folder;
+}
+
 test("an edit a woken child makes after an earlier version restored its checkout elsewhere is what its shell reads, byte for byte", async () => {
 	const h = harness();
 	const record = await releasedChild(h, "wake-earlier-restore");
 	// Atomic before 0.11.0 recorded, with a child launched in a session it had restored elsewhere, a restore of the
-	// child's checkout into a worktree of its own. That worktree is still on disk.
-	const restoredInto = join(h.cwd, "..", `earlier-restore-${randomUUID()}`);
-	mkdirSync(restoredInto, { recursive: true });
+	// child's checkout into a worktree of its pool. That worktree is still on disk.
+	const restoredInto = earlierPoolWorktree(h);
 	await appendRecord(h, { ...record, worktreeRootMappings: [restoreOf(h.cwd, restoredInto)] });
 	const edited = join(h.cwd, "edit-after-resume.txt");
 	const bytes = "line one\nline two: ' \" é\n";
@@ -1371,7 +1382,11 @@ test("an edit a woken child makes after an earlier version restored its checkout
 		const write = createWriteToolDefinition(cwd);
 		const toolContext = { cwd } as unknown as Parameters<typeof write.execute>[4];
 		await write.execute("w", { path: edited, content: bytes }, undefined, undefined, toolContext);
-		read = execFileSync("bash", ["-c", 'cat -- "$0"', edited], { encoding: "utf8" });
+		// Another process reads it at the path the model named, as the shell does: bash, or a plain process on Windows.
+		read =
+			process.platform === "win32"
+				? execFileSync(process.execPath, ["-e", READ_FILE, edited], { encoding: "utf8" })
+				: execFileSync("bash", ["-c", 'cat -- "$0"', edited], { encoding: "utf8" });
 	};
 
 	const notices = await userNotices(async () => {
@@ -1383,7 +1398,7 @@ test("an edit a woken child makes after an earlier version restored its checkout
 	assert.equal(h.runs.at(-1)?.options.cwd, record.cwd, "the child continues where its record says it worked");
 	assert.deepEqual(h.runs.at(-1)?.scope, []);
 	assert.deepEqual(notices, [
-		`atomic-subagents: Background subagent \`${record.intercomTarget}\` (worker) continues in ${h.cwd}. An earlier Atomic version restored that checkout into ${restoredInto} and sent the subagent's file edits there, not to ${h.cwd}. Compare the two with: git -C '${restoredInto}' status`,
+		`atomic-subagents: an earlier Atomic version restored the checkout ${JSON.stringify(h.cwd)} of Background subagent \`${record.intercomTarget}\` (worker) into ${JSON.stringify(restoredInto)}, and sent the subagent's file edits under that checkout there. It now edits the checkout itself; anything it wrote before is still in ${JSON.stringify(restoredInto)}. Compare the two with: git -C '${restoredInto}' status`,
 	]);
 });
 
@@ -1401,19 +1416,29 @@ test("a woken child whose record holds no restores is woken as before, with no n
 	assert.deepEqual(notices, []);
 });
 
-test("a woken child names only the well-formed earlier restores its record holds that are still on disk", async () => {
+test("a woken child names only well-formed earlier restores into its machine's pool that are still there, never a link", async () => {
 	const h = harness();
 	const record = await releasedChild(h, "wake-damaged");
-	const kept = join(h.cwd, "..", `earlier-restore-${randomUUID()}`);
-	mkdirSync(kept, { recursive: true });
-	const gone = join(h.cwd, "..", `earlier-restore-${randomUUID()}`);
+	const kept = earlierPoolWorktree(h, "d07f8c3f0a49dbc7a0e72d62-5");
+	const pool = dirname(kept);
+	const gone = join(pool, "d07f8c3f0a49dbc7a0e72d62-6");
+	// A folder that exists but is not in the pool, and a link in the pool, are never looked at as earlier restores.
+	const outside = join(h.cwd, "..", `outside-${randomUUID()}`, "d07f8c3f0a49dbc7a0e72d62-8");
+	mkdirSync(outside, { recursive: true });
+	const linked = join(pool, "d07f8c3f0a49dbc7a0e72d62-7");
+	symlinkSync(outside, linked, "junction");
+	const unnamed = join(pool, "not-a-pool-name");
+	mkdirSync(unnamed);
 	const { restoredAt: _a, ...withoutRestoredAt } = restoreOf("/a", kept);
 	const { tree: _b, ...withoutTree } = restoreOf("/c", kept);
 	const { snapshotId: _c, ...withoutSnapshot } = restoreOf("/e", kept);
 	const { to: _d, ...withoutTo } = restoreOf("/g", "/h");
 	const damaged = [
 		restoreOf("/node-a/repo", kept),
-		restoreOf("/node-a/other", gone),
+		restoreOf("/node-a/gone", gone),
+		restoreOf("/node-a/outside", outside),
+		restoreOf("/node-a/linked", linked),
+		restoreOf("/node-a/unnamed", unnamed),
 		null,
 		{ ...restoreOf("/i", kept), from: 42 },
 		withoutTo,
@@ -1428,8 +1453,9 @@ test("a woken child names only the well-formed earlier restores its record holds
 	});
 
 	assert.deepEqual(h.runs.at(-1)?.scope, []);
-	assert.equal(notices.length, 1);
-	assert.match(notices[0] ?? "", new RegExp(`continues in /node-a/repo\\. .* restored that checkout into ${kept} `));
+	assert.equal(notices.length, 1, notices.join("\n"));
+	assert.ok(notices[0]?.includes(`restored the checkout "/node-a/repo" of`), notices[0]);
+	assert.ok(notices[0]?.includes(`into ${JSON.stringify(kept)},`), notices[0]);
 });
 
 test("a woken child whose record holds something other than a list of restores is woken in place, with no notice", async () => {

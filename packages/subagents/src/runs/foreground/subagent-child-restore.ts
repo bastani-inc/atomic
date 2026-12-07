@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, stat } from "node:fs/promises";
+import { lstat, mkdtemp, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import {
 	type AgentTaskHost,
 	continueSessionWhereItWorked,
@@ -712,28 +712,41 @@ function recordedWorktreeRootMappings(
 }
 
 /**
- * Atomic before 0.11.0 restored a checkout a resumed session no longer had into a worktree of its own, and sent the
- * session's file tools there but never its shell, also after the checkout was back. A child now continues where its
- * records say it worked, as a resumed session does. Each such worktree its record names that is still on disk is named
- * once, with how to compare it, for whatever the child's file tools wrote there.
+ * Atomic before 0.11.0 restored a checkout a resumed session no longer had into a worktree of its own pool, and sent
+ * the session's file tools there but never its shell, also after the checkout was back. A child now continues where its
+ * records say it worked, as a resumed session does. Each such pool worktree its record names that is still on disk is
+ * named once, with how to compare it, for whatever the child's file tools wrote there. Only a folder directly in this
+ * machine's pool is looked at, and never through a link: a record names other paths too, which are not looked up.
  */
-async function noticeEarlierRestores(record: SubagentChildRecord): Promise<void> {
-	for (const restore of recordedWorktreeRootMappings(record)) {
-		const kept = await stat(restore.to).then(
+async function noticeEarlierRestores(ctx: ExtensionContext, record: SubagentChildRecord): Promise<void> {
+	const restores = recordedWorktreeRootMappings(record);
+	if (restores.length === 0) return;
+	const agentDir = ctx.getChildSessionOptions?.({})?.agentDir ?? getAgentDir();
+	const pool = resolve(agentDir, "worktree-snapshots", "worktrees");
+	const pools = new Set([pool, await realpath(pool).catch(() => pool)]);
+	for (const restore of restores) {
+		const folder = resolve(restore.to);
+		if (!pools.has(dirname(folder)) || !/^[0-9a-f]+-[0-9]+$/.test(basename(folder))) continue;
+		const kept = await lstat(folder).then(
 			(found) => found.isDirectory(),
 			() => false,
 		);
 		if (!kept) continue;
+		const compare = shellWord(folder);
 		noticeForUser(
-			`atomic-subagents: ${childLabel(record, record.childId)} continues in ${restore.from}. An earlier Atomic version restored that checkout into ${restore.to} and sent the subagent's file edits there, not to ${restore.from}. Compare the two with: git -C ${shellQuoted(restore.to)} status`,
+			`atomic-subagents: an earlier Atomic version restored the checkout ${JSON.stringify(restore.from)} of ${childLabel(record, record.childId)} into ${JSON.stringify(folder)}, and sent the subagent's file edits under that checkout there. It now edits the checkout itself; anything it wrote before is still in ${JSON.stringify(folder)}.${compare === undefined ? "" : ` Compare the two with: git -C ${compare} status`}`,
 			"warning",
 		);
 	}
 }
 
-/** `value` as one POSIX shell word. */
-function shellQuoted(value: string): string {
-	return `'${value.replaceAll("'", "'\\''")}'`;
+/**
+ * `value` as one word of the shell Atomic runs commands in here, PowerShell on Windows and a POSIX shell elsewhere: a
+ * single-quoted string, which neither expands. Undefined for a value with a control character, which no one line shows.
+ */
+function shellWord(value: string): string | undefined {
+	if (/\p{Cc}/u.test(value)) return undefined;
+	return process.platform === "win32" ? `'${value.replaceAll("'", "''")}'` : `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 /**
@@ -1697,7 +1710,7 @@ export async function restoreSubagentChild(
 			);
 		}
 		if (signal?.aborted) throw new RestoreAbortedError();
-		await noticeEarlierRestores(record);
+		await noticeEarlierRestores(ctx, record);
 		return relaunchChild(deps, ctx, record, hold, release, onReopened, resume, refuseRelaunch, onAdmitted);
 	})().then(
 		async (outcome) => {
