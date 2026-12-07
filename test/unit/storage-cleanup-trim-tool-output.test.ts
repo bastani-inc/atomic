@@ -309,6 +309,33 @@ describe("atomic storage cleanup --trim-tool-output", () => {
 		});
 	});
 
+	test("trims nothing of a session rewritten while the question waits, even where the preview counted an entry", async () => {
+		await withStore((store) => saveSession(store, "moved"));
+		const result = await cleanup(["--trim-tool-output", "90", "--json"], async () => {
+			// The session is rewritten while the question is on the screen: other tool results now sit at the same seqs.
+			await withStore(async (store) => {
+				const now = new Date().toISOString();
+				await store.replace(
+					"moved",
+					{ id: "moved", version: 4, createdAt: OLD, cwd: "/repo" },
+					[
+						user("other-u", null, OLD, "another question"),
+						toolResult("other-long", "other-u", OLD, output(60_000)),
+						toolResult("other-chunked", "other-long", OLD, output(1_500_000)),
+						toolResult("other-short", "other-chunked", OLD, output(10_000)),
+						toolResult("other-recent", "other-short", now, output(60_000)),
+					],
+					{ expectSeq: 5 },
+				);
+			});
+			return true;
+		});
+		assert.equal(result.code, 0, result.err);
+		await withStore(async (store) => {
+			for (const entry of (await store.load("moved")).entries) assert.doesNotMatch(textOf(entry), NOTE, entry.id);
+		});
+	});
+
 	test("leaves a fork that shares a trimmed session's entries finding the trimmed text too", async () => {
 		await withStore(async (store) => {
 			await saveSession(store, "parent");
@@ -332,6 +359,58 @@ describe("atomic storage cleanup --trim-tool-output", () => {
 			});
 			assert.match(found ?? "", /fork:2: /);
 		});
+	});
+
+	test("keeps an index write of text read before the trim out of the trimmed session's index", async () => {
+		const database = await openNodeSqliteDatabase(path);
+		const store = await SqlSessionStore.open(database);
+		try {
+			await saveSession(store, "old");
+			// An indexer that has read the session's entries, from before the trim, and waits to write them.
+			let reached!: () => void;
+			let release!: () => void;
+			const read = new Promise<void>((resolve) => {
+				reached = resolve;
+			});
+			const go = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			let held = false;
+			const indexer = new Proxy(store, {
+				get(target, key) {
+					if (key === "readEntryRange")
+						return async (...args: Parameters<NonNullable<SqlSessionStore["readEntryRange"]>>) => {
+							const page = await target.readEntryRange(...args);
+							if (!held) {
+								held = true;
+								reached();
+								await go;
+							}
+							return page;
+						};
+					const value = Reflect.get(target, key, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+			const indexing = indexSessionHistory(indexer, "old");
+			await read;
+			assert.equal((await cleanup(["--trim-tool-output", "90", "--yes"])).code, 0);
+			release();
+			await indexing;
+			await indexSessionHistory(store, "old");
+			const history = createHistoryRouter({ cwd: "/repo", sessionStore: () => store });
+			const found = await history.search?.("history://sessions/old", {
+				pattern: "characters of this tool output were removed",
+				ignoreCase: false,
+				literal: true,
+				contextBefore: 0,
+				contextAfter: 0,
+			});
+			assert.match(found ?? "", /old:2: /);
+		} finally {
+			await store.close();
+			await database.close();
+		}
 	});
 
 	test("asks before trimming on a terminal, and changes nothing when the answer is no", async () => {

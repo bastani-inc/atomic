@@ -16,8 +16,11 @@ const TRIM_BATCH_ENTRIES = 32;
 const TRIM_BATCH_BYTES = 16 * 1024 * 1024;
 
 type Tables = ReturnType<typeof tablesOf>;
-/** Entries by session: each session's seqs. */
-export type TrimSelection = Map<string, Set<number>>;
+/**
+ * The entries a dry run counted, by session: each session's seqs, and the session's revision when they were counted,
+ * which every write of the session changes.
+ */
+export type TrimSelection = Map<string, { revision: string; readonly seqs: Set<number> }>;
 type StoredEntry = ReturnType<typeof storedEntry>;
 
 /**
@@ -95,13 +98,13 @@ export function toolOutputTrimStep(
 		for (const { id } of sessions) {
 			const only = options.only?.get(id);
 			if (options.only !== undefined && only === undefined) continue;
-			let counted: Set<number> | undefined;
+			let counted: { revision: string; readonly seqs: Set<number> } | undefined;
 			if (!write && options.counted !== undefined) {
-				counted = new Set();
+				counted = { revision: "", seqs: new Set() };
 				options.counted.set(id, counted);
 			}
 			const trim = await trimSession(database, place, id, cutoffMs, write, only, counted);
-			if (counted?.size === 0) options.counted?.delete(id);
+			if (counted?.seqs.size === 0) options.counted?.delete(id);
 			if (trim.inUse) inUse++;
 			if (trim.results === 0) continue;
 			results += trim.results;
@@ -163,8 +166,8 @@ async function trimSession(
 	sessionId: string,
 	cutoffMs: number,
 	write: boolean,
-	only: ReadonlySet<number> | undefined,
-	counted: Set<number> | undefined,
+	only: { readonly revision: string; readonly seqs: ReadonlySet<number> } | undefined,
+	counted: { revision: string; readonly seqs: Set<number> } | undefined,
 ): Promise<SessionTrim> {
 	let afterSeq = 0;
 	let results = 0;
@@ -200,10 +203,18 @@ async function trimBatch(
 	afterSeq: number,
 	cutoffMs: number,
 	write: boolean,
-	only: ReadonlySet<number> | undefined,
-	counted: Set<number> | undefined,
+	only: { readonly revision: string; readonly seqs: ReadonlySet<number> } | undefined,
+	counted: { revision: string; readonly seqs: Set<number> } | undefined,
 ): Promise<{ readonly results: number; readonly bytesFreed: number; readonly throughSeq?: number }> {
 	const { tables, dialect } = place;
+	// A trim someone agreed to after a preview reaches only a session that hasn't changed since: a rewrite may have put
+	// other entries at the seqs the preview counted.
+	const revision = (
+		await tx.get<SqliteRow & { revision: string }>(`SELECT revision FROM ${tables.sessions} WHERE id = ?`, sessionId)
+	)?.revision;
+	if (revision === undefined || (only !== undefined && revision !== only.revision))
+		return { results: 0, bytesFreed: 0 };
+	if (counted !== undefined) counted.revision = revision;
 	// An inline entry that can't hold a text long enough to trim, or isn't a tool result, is never read: its UTF-8 bytes
 	// are at least its UTF-16 code units. A message stored in chunks is read whole, since only its JSON says its role.
 	const rows = await tx.all<CandidateRow>(
@@ -233,7 +244,7 @@ async function trimBatch(
 		read += bytes;
 		const seq = Number(row.seq);
 		throughSeq = seq;
-		if (only !== undefined && !only.has(seq)) continue;
+		if (only !== undefined && !only.seqs.has(seq)) continue;
 		const entry = await readEntry(tx, tables, sessionId, seq, Number(row.chunks));
 		if (!(Date.parse(entry.timestamp) < cutoffMs)) continue;
 		const trimmed = trimToolResultEntry(entry);
@@ -241,7 +252,7 @@ async function trimBatch(
 		const stored = storedEntry(trimmed, JSON.stringify(trimmed));
 		results++;
 		bytesFreed += bytes - storedBytes(stored);
-		counted?.add(seq);
+		counted?.seqs.add(seq);
 		if (write) await writeEntry(tx, tables, sessionId, seq, stored);
 	}
 	// The index no longer matches the trimmed entries: it would miss the note's text. The index of the session, and of
@@ -255,7 +266,12 @@ async function trimBatch(
 					sessionId,
 				)
 			: [];
-		for (const id of [sessionId, ...readers.map((row) => row.session_id)]) await place.searchIndex.forget(tx, id);
+		for (const id of [sessionId, ...readers.map((row) => row.session_id)]) {
+			await place.searchIndex.forget(tx, id);
+			// A new revision, as any write of the session gives it: an indexer that read the session before this trim
+			// names the old one when it writes, and is refused, so it can't write the text from before the trim.
+			await tx.run(`UPDATE ${tables.sessions} SET revision = lower(hex(randomblob(16))) WHERE id = ?`, id);
+		}
 	}
 	return { results, bytesFreed, ...(full && throughSeq !== undefined ? { throughSeq } : {}) };
 }
