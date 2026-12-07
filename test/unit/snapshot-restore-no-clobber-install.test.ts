@@ -549,3 +549,66 @@ describe("a restore installs the new image only where nothing else is at its pat
 		);
 	});
 });
+
+describe("a restore whose mount fails puts the previous image back only over the restored image it checked", () => {
+	/** Worktree B with a restore of the head into it about to fail to mount, and `beforeDiscard` run as that restore moves its image away. */
+	async function failingMount(beforeDiscard: (imagePath: string) => void) {
+		const env = await behindHead();
+		const original = readFileSync(env.imageB);
+		env.common.snapshots.mountController.mount = async () => {
+			throw new Error("mount failed");
+		};
+		// The first move from the image's path puts the original aside; the second is the restored image's.
+		io.renameFrom = {
+			path: env.imageB,
+			run: () => {
+				io.renameFrom = { path: env.imageB, run: () => beforeDiscard(env.imageB) };
+			},
+		};
+		const outcome = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+		assert.equal(outcome.status, "conversation-only");
+		if (outcome.status !== "conversation-only") throw new Error("unreachable");
+		const aside = asideNames(env.imageB).map((name) => join(dirname(env.imageB), name));
+		return { env, original, outcome, aside };
+	}
+
+	const keptBoth = (imagePath: string, aside: string) =>
+		` The restored image stays at "${imagePath}" because it may have been written to while mounted; your previous ` +
+		`image is kept at "${aside}". Keep the one you want at "${imagePath}", delete the other, then retry.`;
+
+	test("when the previous image aside was replaced while the mount failed, it isn't put back, and both stay", async () => {
+		const env = await behindHead();
+		env.common.snapshots.mountController.mount = async () => {
+			const [aside] = asideNames(env.imageB);
+			replaceWithCopy(join(dirname(env.imageB), aside!), join(env.root, "original-aside.img"));
+			throw new Error("mount failed");
+		};
+		const outcome = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+		assert.equal(outcome.status, "conversation-only");
+		if (outcome.status !== "conversation-only") throw new Error("unreachable");
+		const aside = asideNames(env.imageB).map((name) => join(dirname(env.imageB), name));
+		assert.equal(aside.length, 1);
+		assert.ok(outcome.message.endsWith(keptBoth(env.imageB, aside[0]!)), outcome.message);
+	});
+
+	test("when the restored image can't be moved away, both stay and both are named", async () => {
+		const { env, original, outcome, aside } = await failingMount(() => {
+			throw Object.assign(new Error("EBUSY: resource busy"), { code: "EBUSY" });
+		});
+		assert.equal(aside.length, 1);
+		assert.ok(readFileSync(aside[0]!).equals(original), "the previous image stays aside");
+		assert.ok(!readFileSync(env.imageB).equals(original), "the restored image stays at the path");
+		assert.ok(outcome.message.endsWith(keptBoth(env.imageB, aside[0]!)), outcome.message);
+	});
+
+	test("when another file took the restored image's place, that file is kept at the path and the previous image stays aside", async () => {
+		let other = Buffer.alloc(0);
+		const { env, original, outcome, aside } = await failingMount((imagePath) => {
+			other = replaceWithCopy(imagePath, `${imagePath}.restored`);
+		});
+		assert.equal(aside.length, 1);
+		assert.ok(readFileSync(aside[0]!).equals(original), "the previous image stays aside");
+		assert.ok(other.length > 0 && readFileSync(env.imageB).equals(other), "the other file stays at the path");
+		assert.ok(outcome.message.endsWith(keptBoth(env.imageB, aside[0]!)), outcome.message);
+	});
+});
