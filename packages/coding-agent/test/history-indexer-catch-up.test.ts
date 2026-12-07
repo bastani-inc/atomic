@@ -494,6 +494,34 @@ describe("the catch-up of older sessions", () => {
 		]);
 	});
 
+	it("goes on at once, not 10 minutes later, when a session is asked for while its pass ends", async () => {
+		const fake = new FakeStore();
+		fake.add("older", 2);
+		// The pass gives up its lease only when the test says so.
+		const released = deferred<void>();
+		fake.release = () => released.promise;
+		const running = start(fake, { backfill: true });
+		try {
+			await advance(5_000);
+			for (let waited = 0; fake.releases.length === 0; waited += 100) {
+				assert.ok(waited < 60_000, "the first pass ended");
+				await advance(100);
+			}
+			assert.equal(fake.sessions.get("older")!.indexedSeq, 2);
+			// A session is asked for after the pass last looked for one, and before it gives up its lease.
+			fake.add("asked", 2);
+			assert.equal(running.prioritize("asked"), true);
+			await settle();
+		} finally {
+			// A failed check above still lets the pass give up its lease, so the indexing can stop.
+			released.resolve();
+		}
+		await advance(1_000);
+		assert.equal(fake.claims.length, 2, "a second pass started");
+		assert.ok(fake.claims[1]! < 60_000, `the second pass started at ${fake.claims[1]} ms`);
+		assert.equal(fake.sessions.get("asked")!.indexedSeq, 2, "the session asked for is indexed");
+	});
+
 	it("reports a lease it cannot take, and looks again in 10 minutes without catching up", async () => {
 		const fake = new FakeStore();
 		fake.add("a", 2);
