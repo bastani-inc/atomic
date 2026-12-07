@@ -443,7 +443,7 @@ impl NapiTaskSupervisor {
 	pub fn task_process_group(&self, env: Env, task: &TaskLease) -> DoorValue<Option<i32>> {
 		DoorValue(self.check(&env, "UnknownTask").and_then(|()| self.actor.process_group(task)))
 	}
-	/// Read-only identity of a Unix background command's own open output spool file.
+	/// Identity of a Unix background command's own private output spool file (initializing the spool if unspilled).
 	#[napi(ts_return_type = "{ok:true,value:SpoolProvenance|null}|{ok:false,error:TaskFailure}")]
 	pub fn task_spool_provenance(
 		&self,

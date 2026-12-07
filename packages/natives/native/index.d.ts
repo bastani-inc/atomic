@@ -164,7 +164,7 @@ export declare class TaskSupervisor {
   taskReference(task: TaskLease): {ok:true,value:NativeTaskRef}|{ok:false,error:TaskFailure}
   /** Read-only identity of a Unix command's process group. It grants no signal authority. */
   taskProcessGroup(task: TaskLease): {ok:true,value:number|null}|{ok:false,error:TaskFailure}
-  /** Read-only identity of a Unix background command's own open output spool file. */
+  /** Identity of a Unix background command's own private output spool file (initializing the spool if unspilled). */
   taskSpoolProvenance(task: TaskLease): {ok:true,value:SpoolProvenance|null}|{ok:false,error:TaskFailure}
   /** Read the retained terminal receipt without registering an observation or replaying execution. */
   taskSettlement(task: TaskLease): {ok:true,value:SettlementReceipt}|{ok:false,error:TaskFailure}

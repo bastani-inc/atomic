@@ -1822,6 +1822,9 @@ export async function restoreSubagentChild(
 			reason: note ? `${reason.replace(/\.$/, "")}. ${note.replace(/\.$/, "")}` : reason,
 		};
 	};
+	const worktreeSetupHook = deps.config.worktreeSetupHook
+		? { hookPath: deps.config.worktreeSetupHook, timeoutMs: deps.config.worktreeSetupHookTimeoutMs }
+		: undefined;
 	const restoration: Promise<SubagentChildRestoreOutcome> = (async (): Promise<SubagentChildRestoreOutcome> => {
 		// Automatic recovery/wake paths check crash-loop guard + recorded child session identity BEFORE worktree effects.
 		if (automatic) {
@@ -1867,17 +1870,11 @@ export async function restoreSubagentChild(
 				};
 			}
 		}
-		releaseWorktree = await resumeRunWorktree(
-			record,
-			deps.config.worktreeSetupHook
-				? { hookPath: deps.config.worktreeSetupHook, timeoutMs: deps.config.worktreeSetupHookTimeoutMs }
-				: undefined,
-			{
-				onWaiting: (message) => {
-					if (ctx.hasUI) ctx.ui.setStatus(`subagent-worktree-${record.childId}`, message);
-				},
+		releaseWorktree = await resumeRunWorktree(record, worktreeSetupHook, {
+			onWaiting: (message) => {
+				if (ctx.hasUI) ctx.ui.setStatus(`subagent-worktree-${record.childId}`, message);
 			},
-		);
+		});
 		if (signal?.aborted) throw new RestoreAbortedError();
 		// Hold sends to the child before anything can fail, so no sender is told `Session not found` meanwhile.
 		// When the session already holds them since it started, that hold carries on under the same capability:

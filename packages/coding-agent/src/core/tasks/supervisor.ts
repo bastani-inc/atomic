@@ -2513,8 +2513,9 @@ export class TaskSupervisor {
 		return settled.ok ? settled.value : undefined;
 	}
 	/**
-	 * Reads the exact basename and kernel `(dev, ino)` directly from this command task's own open output spool file
-	 * handle on POSIX; returns `undefined` on Windows, for non-command tasks, or before a spool file is opened.
+	 * Returns the exact basename and kernel `(dev, ino)` directly from this Unix background command's own output spool
+	 * handle (initializing the private spool file if not yet spilled); returns `undefined` on Windows, for non-command
+	 * tasks, or after settlement releases the file handle.
 	 */
 	taskSpoolProvenance(
 		task: TaskLease,
