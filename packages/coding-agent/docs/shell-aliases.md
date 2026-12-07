@@ -189,6 +189,20 @@ Note: Atomic skipped these aliases from your bash startup files because they wou
 
 Every other alias applies to Atomic's commands, as in your terminal. For example, with `alias ls=eza`, `ls` prints `eza`'s format. To run the command itself instead of an alias or function, put `command` in front of it, such as `command ls -la`, or define the alias only for your terminal with an `ATOMIC_SESSION_ID` check.
 
+### An error names a file in Atomic's temporary folder
+
+When a function from your bash startup files fails, its error starts with the file that holds Atomic's record of your definitions and a line in that file, where your terminal prints `bash:`. For example, with nvm's `cd` recipe (`alias cd=cdnvm`), a `cd` to a missing folder prints:
+
+```text
+/tmp/atomic-1000/SESSION_ID/shell-startup.sh-07ff90459bb6687d: line 6998: cd: /tmp/missing: No such file or directory
+```
+
+Your terminal prints `bash: cd: /tmp/missing: No such file or directory` for the same command. In the path, `SESSION_ID` is your session's ID. The text after the line number is the same, and the line number counts lines in the record, not in your startup file. A helper whose name starts with `_`, which Atomic defines on its first call (see [What commands get](#what-commands-get)), names `shell-startup-functions.sh-…` instead.
+
+bash puts the file it read a function from at the start of every error that function raises, unless the shell is interactive. Atomic runs each command in a new non-interactive shell, and loading the record in a way that names no file would make every command start more slowly.
+
+To find the function behind an error, run `!type NAME`. Replace `NAME` with the first word of the command that failed, such as `cd`. The output says whether `NAME` is an alias, and for a function it prints the function's body. For example, `!type cd` prints ``cd is aliased to `cdnvm'``, and `!type cdnvm` prints the `cdnvm` function.
+
 ### Your PowerShell profile doesn't load
 
 Windows PowerShell's default execution policy, `Restricted`, runs no scripts, your profile included. Atomic runs your profile under the same policy as your terminal, so when the policy refuses it, the first command ends with a note that says so. To let your own scripts run:
