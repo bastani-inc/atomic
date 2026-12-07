@@ -1,0 +1,3 @@
+### Fixed
+
+- History searches no longer stall while many subagents save at once to a store whose history is indexed. After each write that indexes what a session just saved, the indexing now rests seven times as long as the write took, so the write-ahead log fills more slowly and the store answers saves and searches first. With 30 subagents saving and searching at once on a 2.8 GB indexed store, over 16 minutes, the 95th percentile of a search went from 12-17 s to 5.5 s, and the slowest from 41-52 s to 6.2 s, against 5.3 s and 5.8 s for the same store without an index. During a burst, new entries can wait longer to be indexed, and searches meanwhile read the entries the index doesn't cover yet ([#7436](https://github.com/bastani-inc/atomic/issues/7436)).

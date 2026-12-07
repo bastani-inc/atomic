@@ -2372,6 +2372,63 @@ describe("the history search indexer", () => {
 				assert.ok(["generation", "revision", "signal", "lease"].includes(key), `passed ${key}`);
 	});
 
+	it("rests after each write of what this process saved, seven times as long as the write took", async () => {
+		const next = random(83);
+		await store.create(header("rest-a", BASE), randomSession(next, "rest-a", 5, BASE));
+		await store.create(header("rest-b", BASE), randomSession(next, "rest-b", 5, BASE));
+		assert.equal((await indexSessionHistory(store, "rest-a")).outcome, "complete");
+		assert.equal((await indexSessionHistory(store, "rest-b")).outcome, "complete");
+		const index = store.searchIndex!;
+		// Each write of text takes at least WRITE_MS, as on a store busy with other writes.
+		const WRITE_MS = 200;
+		const writes: { start: number; end: number }[] = [];
+		const slowed: SessionStore = new Proxy(store, {
+			get(target, key) {
+				if (key === "searchIndex")
+					return new Proxy(index, {
+						get(inner, name) {
+							if (name === "extend")
+								return async (...args: Parameters<SessionSearchIndex["extend"]>) => {
+									const start = performance.now();
+									await sleep(WRITE_MS);
+									const written = await inner.extend(...args);
+									if (args[4].length > 0) writes.push({ start, end: performance.now() });
+									return written;
+								};
+							const value = Reflect.get(inner, name, inner);
+							return typeof value === "function" ? value.bind(inner) : value;
+						},
+					});
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const indexing = startHistoryIndexing(slowed)!;
+		try {
+			await store.append("rest-a", randomSession(next, "rest-a-more", 2, BASE + 10_000), { expectSeq: 5 });
+			await store.append("rest-b", randomSession(next, "rest-b-more", 2, BASE + 10_000), { expectSeq: 5 });
+			const started = performance.now();
+			while (
+				(await coverageOf(store, "rest-a"))!.indexedSeq < 7 ||
+				(await coverageOf(store, "rest-b"))!.indexedSeq < 7
+			) {
+				assert.ok(performance.now() - started < 20_000, "both saves were indexed");
+				await sleep(20);
+			}
+		} finally {
+			await indexing.stop();
+		}
+		assert.ok(writes.length >= 2, `${writes.length} writes of text`);
+		// The rest after a write of at least WRITE_MS is at least seven times that; allow for timer slack.
+		for (let write = 1; write < writes.length; write++) {
+			const gap = writes[write]!.start - writes[write - 1]!.end;
+			assert.ok(
+				gap >= 5 * WRITE_MS,
+				`the indexing rested ${Math.round(gap)} ms after a write of ${WRITE_MS} ms or more`,
+			);
+		}
+	});
+
 	it("indexes again from the start after the text format changes", async () => {
 		const next = random(41);
 		await store.create(header("format", BASE), randomSession(next, "format", 400, BASE));
