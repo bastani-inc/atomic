@@ -6,5 +6,4 @@
   - from `status --check`, its report;
   - from `on`, a warning about the storage check that the stop interrupted;
   - from `list`, `head`, `off`, `storage`, `base create`, and the host `ensure`, `seed`, `verify`, `release`, `publish` and `fetch` steps, their result when the step finished after the signal.
-
-  `on`, `off` and `storage` still say what they saved, because they saved the setting before the stop. A `host checkpoint` that finished still prints its handle, because only that handle lets the mount helper release the copy it keeps.
+- A stopped `on`, `off` or `storage` still says what it saved before it reports the stop, because it saved the setting first. A `host checkpoint` that finished still prints its handle, because only that handle lets the mount helper release the copy it keeps.
