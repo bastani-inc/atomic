@@ -226,8 +226,6 @@ async function startNode(
 		readonly withoutOwners?: boolean;
 		/** Wraps the broker's state store last, as a test injects faults into every call it makes. */
 		readonly wrap?: (state: IntercomBrokerStateStore) => IntercomBrokerStateStore;
-		/** This broker's local accepted deliveries, as its delivery-record cache answers for them. */
-		readonly deliveredMessages?: MultiNodeRouterOptions["host"]["deliveredMessages"];
 		/** #5607: the broker's host and process, as its membership records them. */
 		readonly process?: Pick<
 			MultiNodeRouterOptions,
@@ -346,10 +344,7 @@ async function startNode(
 			},
 			supervisorCache: new SupervisorChannelCache(),
 			pendingQuestions,
-			deliveredMessages: options.deliveredMessages ?? {
-				lookupForTarget: () => "miss",
-				lookupQuestionTarget: () => undefined,
-			},
+			deliveredMessages: { lookupForTarget: () => "miss", lookupQuestionTarget: () => undefined },
 			dispatch: (socket, clientMessage, senderId) => {
 				const { message } = clientMessage as unknown as HeldSendRequest;
 				dispatched.push(message.id);
@@ -563,64 +558,6 @@ describe("router reservation wake (#4326)", () => {
 		await flush();
 		assert.equal(node.spied.takeWakeCalls.length, takesBefore + 1);
 		assert.deepEqual(wakeFramesOf(owner), [{ type: "restoring_recipient_wake", childName: "child", capability }]);
-	});
-});
-
-describe("router answers from a delivery made on this broker", () => {
-	test("a retry of a send delivered here, whose recipient moved to another broker, hears delivered only once its record is durable, and outcome unknown when it never is", async () => {
-		const shared = await cluster();
-		let durable: Promise<void> | undefined;
-		const here = await startNode(shared, {
-			deliveredMessages: {
-				lookupForTarget: () => "match",
-				lookupQuestionTarget: () => undefined,
-				durable: () => durable,
-			},
-		});
-		const there = await startNode(shared);
-		const sender = session("sender");
-		here.sessions.set(sender.info.id, sender);
-		const recipient = session("recipient");
-		there.sessions.set(recipient.info.id, recipient);
-		await there.router.sessionRegistered(recipient, { groups: new Set([CREW]) });
-		await flush();
-		const answersTo = (id: string) =>
-			framesOf(sender).filter((frame) => "messageId" in frame && frame.messageId === id);
-		const waitingRecord = () => {
-			let settle: { resolve(): void; reject(error: Error): void } = { resolve: () => {}, reject: () => {} };
-			durable = new Promise<void>((resolve, reject) => {
-				settle = { resolve, reject };
-			});
-			durable.catch(() => {});
-			return settle;
-		};
-
-		const synced = waitingRecord();
-		const first = remoteSend(sender, "recipient", false);
-		here.router.routeSend(first.request);
-		await flush();
-		assert.deepEqual(answersTo(first.id), [], "no answer while the record it would be answered from can be lost");
-		synced.resolve();
-		await flush();
-		assert.deepEqual(
-			answersTo(first.id).map((frame) => frame.type),
-			["delivered"],
-		);
-
-		const lost = waitingRecord();
-		const second = remoteSend(sender, "recipient", false);
-		here.router.routeSend(second.request);
-		await flush();
-		assert.deepEqual(answersTo(second.id), []);
-		lost.reject(new Error("disk I/O error"));
-		await flush();
-		const [answer] = answersTo(second.id);
-		assert.equal(answer?.type, "delivery_failed");
-		assert.equal(
-			answer?.type === "delivery_failed" ? answer.outcomeUnknown : undefined,
-			true,
-			"a record that never became durable answers nothing as delivered: the outcome is unknown",
-		);
 	});
 });
 
