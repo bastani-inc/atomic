@@ -1111,6 +1111,34 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 			]);
 		});
 
+		test("a shadow copy whose record can't be rewritten is deleted by the id Windows returned, and the save fails with the write's error", async () => {
+			assert.equal(await fakesAnswer(), true);
+			const dir = makeTempDir();
+			const controller = createDefaultMountController("win32");
+			const imagePath = join(dir, "image.vhdx");
+			// The stand-in makes the shadow copy and leaves its record unreadable and unwritable, as a scanner holding it
+			// or a permission change can.
+			writeFileSync(
+				join(fakeBin, "powershell.exe"),
+				FAKE_TOOL.replace(
+					"#!/bin/sh\n",
+					`#!/bin/sh\ncase "$6" in *"MethodName Create"*) chmod 000 '${dir}'/.image.vhdx.shadow.*.json;; esac\n`,
+				),
+			);
+			respond("powershell.exe", { stdout: `SHADOW\t${firstId}\t${join(dir, "copy.vhdx")}\n` });
+
+			await assert.rejects(
+				controller.checkpoint!({ imagePath, mountPoint: join(dir, "m"), format: "vhdx-ntfs" } as never),
+				{ code: "EACCES" },
+			);
+			assert.deepEqual(cleaned(), [firstId]);
+			assert.deepEqual(
+				readdirSync(dir).filter((name) => name.startsWith(".image.vhdx.shadow.")),
+				[],
+				"the record of a deleted shadow copy goes with it",
+			);
+		});
+
 		test("a detach the folder didn't refuse new files through sets the refusal again before it deletes leftover shadow copies", async () => {
 			assert.equal(await fakesAnswer(), true);
 			const dir = makeTempDir();
