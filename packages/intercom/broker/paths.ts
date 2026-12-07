@@ -215,6 +215,28 @@ function inspectSocketParentStats(stats: Stats | BigIntStats, uid: number | unde
   return undefined;
 }
 
+function socketParentProblem(parent: string, uid: number | undefined): string | undefined {
+  let parentStats: Stats;
+  try {
+    parentStats = statSync(parent);
+  } catch {
+    return `its folder ${parent} cannot be read`;
+  }
+  const parentProblem = inspectSocketParentStats(parentStats, uid);
+  return parentProblem === undefined ? undefined : `its folder ${parent}: ${parentProblem}`;
+}
+
+async function socketParentProblemAsync(parent: string, uid: number | undefined): Promise<string | undefined> {
+  let parentStats: Stats;
+  try {
+    parentStats = await stat(parent);
+  } catch {
+    return `its folder ${parent} cannot be read`;
+  }
+  const parentProblem = inspectSocketParentStats(parentStats, uid);
+  return parentProblem === undefined ? undefined : `its folder ${parent}: ${parentProblem}`;
+}
+
 function privateDirectoryProblem(directory: string, uid: number | undefined): string | undefined {
   let stats: Stats;
   try {
@@ -224,15 +246,7 @@ function privateDirectoryProblem(directory: string, uid: number | undefined): st
   }
   const problem = inspectPrivateDirectoryStats(stats, uid);
   if (problem !== undefined) return problem;
-  const parent = dirname(directory);
-  let parentStats: Stats;
-  try {
-    parentStats = statSync(parent);
-  } catch {
-    return `its folder ${parent} cannot be read`;
-  }
-  const parentProblem = inspectSocketParentStats(parentStats, uid);
-  return parentProblem === undefined ? undefined : `its folder ${parent}: ${parentProblem}`;
+  return socketParentProblem(dirname(directory), uid);
 }
 
 async function privateDirectoryProblemAsync(directory: string, uid: number | undefined): Promise<string | undefined> {
@@ -244,59 +258,95 @@ async function privateDirectoryProblemAsync(directory: string, uid: number | und
   }
   const problem = inspectPrivateDirectoryStats(stats, uid);
   if (problem !== undefined) return problem;
-  const parent = dirname(directory);
-  let parentStats: Stats;
-  try {
-    parentStats = await stat(parent);
-  } catch {
-    return `its folder ${parent} cannot be read`;
-  }
-  const parentProblem = inspectSocketParentStats(parentStats, uid);
-  return parentProblem === undefined ? undefined : `its folder ${parent}: ${parentProblem}`;
+  return socketParentProblemAsync(dirname(directory), uid);
 }
 
-/**
- * The socket paths a too-long one can move to, in order: in a per-user directory under `$XDG_RUNTIME_DIR` when set, else
- * under the temp directory, and then under /tmp, which stays short where those are deep (a pool runner's, say). Each is
- * named after a digest of the agent directory.
- */
-function privateSocketPathCandidates(agentDir: string): string[] {
-  // Only Unix sockets move here, and only Unix has uids.
+interface SocketPathCandidate {
+  readonly path: string;
+  readonly skipIfParentUnusable: boolean;
+}
+
+function absoluteDirectory(value: string | undefined): string | undefined {
+  return typeof value === "string" && isAbsolute(value) ? value : undefined;
+}
+
+function isReadOnlyMkdirError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "EACCES" || code === "EROFS";
+}
+
+function privateSocketPathCandidates(agentDir: string): SocketPathCandidate[] {
   const uid = process.getuid?.();
   const name = `${agentDirDigest(agentDir)}.sock`;
-  const bases = [process.env.XDG_RUNTIME_DIR || tmpdir(), "/tmp"];
-  return [...new Set(bases.map((base) => join(base, `atomic-intercom-${uid}`, name)))];
+  const candidates: SocketPathCandidate[] = [];
+  const seen = new Set<string>();
+  const add = (base: string, skipIfParentUnusable: boolean) => {
+    const candidate = join(base, `atomic-intercom-${uid}`, name);
+    if (seen.has(candidate)) return;
+    seen.add(candidate);
+    candidates.push({ path: candidate, skipIfParentUnusable });
+  };
+  const xdg = absoluteDirectory(process.env.XDG_RUNTIME_DIR);
+  if (xdg !== undefined) {
+    add(xdg, false);
+  } else {
+    const temp = absoluteDirectory(tmpdir());
+    if (temp !== undefined && resolve(temp) !== "/tmp") {
+      add(temp, true);
+    }
+  }
+  add("/tmp", false);
+  return candidates;
 }
 
-/**
- * Makes `directory`, a per-user socket directory, owner-only. It is used only while it is a real directory owned by this
- * user that no one else can enter. A directory it cannot make is named with the system's reason, so a refused /tmp is
- * not mistaken for a length problem.
- */
-function ensurePrivateSocketDirectory(directory: string): void {
+function socketDirectoryCreateError(directory: string, uid: number | undefined, error: unknown): Error {
+  return new Error(
+    `Intercom cannot make the broker socket directory ${directory} (uid ${uid}): ${(error as Error).message}. Set XDG_RUNTIME_DIR to a writable, owner-only (0700) directory or shorten ATOMIC_CODING_AGENT_DIR.`,
+  );
+}
+
+function socketDirectoryRefusalError(directory: string, problem: string): Error {
+  return new Error(
+    `Intercom refuses the broker socket directory ${directory}: ${problem}. Fix its permissions (chmod 0700 on the socket directory, or chmod +t on a shared folder) or set XDG_RUNTIME_DIR to an owner-only (0700) directory.`,
+  );
+}
+
+function prepareSocketCandidate(candidate: SocketPathCandidate): boolean {
   const uid = process.getuid?.();
+  const directory = dirname(candidate.path);
+  if (candidate.skipIfParentUnusable && socketParentProblem(dirname(directory), uid) !== undefined) {
+    return false;
+  }
   try {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
   } catch (error) {
-    throw new Error(`Intercom cannot make the broker socket directory ${directory} (uid ${uid}): ${(error as Error).message}`);
+    if (candidate.skipIfParentUnusable && isReadOnlyMkdirError(error)) return false;
+    throw socketDirectoryCreateError(directory, uid, error);
   }
   const problem = privateDirectoryProblem(directory, uid);
   if (problem !== undefined) {
-    throw new Error(`Intercom refuses the broker socket directory ${directory}: ${problem}`);
+    throw socketDirectoryRefusalError(directory, problem);
   }
+  return true;
 }
 
-async function ensurePrivateSocketDirectoryAsync(directory: string): Promise<void> {
+async function prepareSocketCandidateAsync(candidate: SocketPathCandidate): Promise<boolean> {
   const uid = process.getuid?.();
+  const directory = dirname(candidate.path);
+  if (candidate.skipIfParentUnusable && (await socketParentProblemAsync(dirname(directory), uid)) !== undefined) {
+    return false;
+  }
   try {
     await mkdir(directory, { recursive: true, mode: 0o700 });
   } catch (error) {
-    throw new Error(`Intercom cannot make the broker socket directory ${directory} (uid ${uid}): ${(error as Error).message}`);
+    if (candidate.skipIfParentUnusable && isReadOnlyMkdirError(error)) return false;
+    throw socketDirectoryCreateError(directory, uid, error);
   }
   const problem = await privateDirectoryProblemAsync(directory, uid);
   if (problem !== undefined) {
-    throw new Error(`Intercom refuses the broker socket directory ${directory}: ${problem}`);
+    throw socketDirectoryRefusalError(directory, problem);
   }
+  return true;
 }
 
 function inDirectorySocketPath(agentDir: string): string {
@@ -323,12 +373,22 @@ export function directBrokerSocketPath(
   return fitsUnixSocketPath(absoluteSocketPath(socketPath), platform) ? socketPath : undefined;
 }
 
-/**
- * The socket path a broker records, while it is one this user's broker for this agent directory could have chosen: an
- * absolute, normalized path `<runtime or temp directory>/atomic-intercom-<uid>/<digest>.sock` whose directory is this
- * user's alone and which is a socket this user owns. Anything else is ignored.
- */
-function recordedSocketPath(agentDir: string): string | undefined {
+function isWellFormedRecordedSocketPath(
+  recorded: string,
+  agentDir: string,
+  uid: number | undefined,
+  platform: NodeJS.Platform,
+): boolean {
+  const directory = dirname(recorded);
+  return (
+    resolve(recorded) === recorded &&
+    fitsUnixSocketPath(recorded, platform) &&
+    basename(recorded) === `${agentDirDigest(agentDir)}.sock` &&
+    basename(directory) === `atomic-intercom-${uid}`
+  );
+}
+
+function recordedSocketPath(agentDir: string, platform: NodeJS.Platform): string | undefined {
   let recorded: string;
   try {
     recorded = readFileSync(getBrokerSocketPathRecordPath(agentDir), "utf-8").trim();
@@ -336,12 +396,8 @@ function recordedSocketPath(agentDir: string): string | undefined {
     return undefined;
   }
   const uid = process.getuid?.();
-  const directory = dirname(recorded);
-  const wellFormed =
-    resolve(recorded) === recorded &&
-    basename(recorded) === `${agentDirDigest(agentDir)}.sock` &&
-    basename(directory) === `atomic-intercom-${uid}`;
-  if (!wellFormed || privateDirectoryProblem(directory, uid) !== undefined) return undefined;
+  if (!isWellFormedRecordedSocketPath(recorded, agentDir, uid, platform)) return undefined;
+  if (privateDirectoryProblem(dirname(recorded), uid) !== undefined) return undefined;
   try {
     const stats = lstatSync(recorded);
     return stats.isSocket() && stats.uid === uid ? recorded : undefined;
@@ -350,7 +406,7 @@ function recordedSocketPath(agentDir: string): string | undefined {
   }
 }
 
-async function recordedSocketPathAsync(agentDir: string): Promise<string | undefined> {
+async function recordedSocketPathAsync(agentDir: string, platform: NodeJS.Platform): Promise<string | undefined> {
   let recorded: string;
   try {
     recorded = (await readFile(getBrokerSocketPathRecordPath(agentDir), "utf-8")).trim();
@@ -358,12 +414,8 @@ async function recordedSocketPathAsync(agentDir: string): Promise<string | undef
     return undefined;
   }
   const uid = process.getuid?.();
-  const directory = dirname(recorded);
-  const wellFormed =
-    resolve(recorded) === recorded &&
-    basename(recorded) === `${agentDirDigest(agentDir)}.sock` &&
-    basename(directory) === `atomic-intercom-${uid}`;
-  if (!wellFormed || (await privateDirectoryProblemAsync(directory, uid)) !== undefined) return undefined;
+  if (!isWellFormedRecordedSocketPath(recorded, agentDir, uid, platform)) return undefined;
+  if ((await privateDirectoryProblemAsync(dirname(recorded), uid)) !== undefined) return undefined;
   try {
     const stats = await lstat(recorded);
     return stats.isSocket() && stats.uid === uid ? recorded : undefined;
@@ -372,35 +424,26 @@ async function recordedSocketPathAsync(agentDir: string): Promise<string | undef
   }
 }
 
-/**
- * The first of the short socket paths for `agentDir` that fits, or an error naming every path, the limit, and the runtime
- * and temp directories the paths came from.
- */
-function shortSocketPath(platform: NodeJS.Platform, agentDir: string): string {
-  const candidates = privateSocketPathCandidates(agentDir);
-  const fitting = candidates.find((candidate) => fitsUnixSocketPath(candidate, platform));
-  if (fitting !== undefined) return fitting;
-  const paths = [absoluteSocketPath(inDirectorySocketPath(agentDir)), ...candidates].join(", ");
+function socketPathLengthError(platform: NodeJS.Platform, agentDir: string, candidates: SocketPathCandidate[]): Error {
+  const paths = [absoluteSocketPath(inDirectorySocketPath(agentDir)), ...candidates.map((c) => c.path)].join(", ");
   const sources = `uid ${process.getuid?.()}, XDG_RUNTIME_DIR=${process.env.XDG_RUNTIME_DIR ?? "(unset)"}, temp directory ${tmpdir()}`;
-  throw new Error(
-    `Intercom broker socket paths ${paths} are all longer than the ${maxUnixSocketPathBytes(platform)} bytes a Unix socket path allows (${sources})`,
+  return new Error(
+    `Intercom broker socket paths ${paths} are all longer than the ${maxUnixSocketPathBytes(platform)} bytes a Unix socket path allows (${sources}). Set ATOMIC_CODING_AGENT_DIR or XDG_RUNTIME_DIR to a shorter directory.`,
   );
 }
 
-/**
- * The socket path a broker started by this process chooses. A path in the agent directory longer than the platform
- * allows moves to the first per-user directory whose path fits: under this process's runtime or temp directory, else
- * under /tmp.
- */
 export function chooseBrokerSocketPath(
   platform: NodeJS.Platform = process.platform,
   agentDir: string = getAgentDir(),
 ): string {
   const direct = directBrokerSocketPath(platform, agentDir);
   if (direct !== undefined) return direct;
-  const shortPath = shortSocketPath(platform, agentDir);
-  ensurePrivateSocketDirectory(dirname(shortPath));
-  return shortPath;
+  const candidates = privateSocketPathCandidates(agentDir);
+  const fitting = candidates.filter((candidate) => fitsUnixSocketPath(candidate.path, platform));
+  for (const candidate of fitting) {
+    if (prepareSocketCandidate(candidate)) return candidate.path;
+  }
+  throw socketPathLengthError(platform, agentDir, candidates);
 }
 
 export async function chooseBrokerSocketPathAsync(
@@ -409,24 +452,21 @@ export async function chooseBrokerSocketPathAsync(
 ): Promise<string> {
   const direct = directBrokerSocketPath(platform, agentDir);
   if (direct !== undefined) return direct;
-  const shortPath = shortSocketPath(platform, agentDir);
-  await ensurePrivateSocketDirectoryAsync(dirname(shortPath));
-  return shortPath;
+  const candidates = privateSocketPathCandidates(agentDir);
+  const fitting = candidates.filter((candidate) => fitsUnixSocketPath(candidate.path, platform));
+  for (const candidate of fitting) {
+    if (await prepareSocketCandidateAsync(candidate)) return candidate.path;
+  }
+  throw socketPathLengthError(platform, agentDir, candidates);
 }
 
-/**
- * Where clients connect to the broker for an agent directory. Each caller derives it here, so they always agree. When
- * the path in the agent directory is too long, it is the path the running broker recorded (#5040), so sessions with
- * different runtime or temp directories reach the same broker; without a usable record, it is the path a broker this
- * process starts would choose.
- */
 export function getBrokerSocketPath(
   platform: NodeJS.Platform = process.platform,
   agentDir: string = getAgentDir(),
 ): string {
   const direct = directBrokerSocketPath(platform, agentDir);
   if (direct !== undefined) return direct;
-  const recorded = recordedSocketPath(agentDir);
+  const recorded = recordedSocketPath(agentDir, platform);
   if (recorded !== undefined) return recorded;
   return chooseBrokerSocketPath(platform, agentDir);
 }
@@ -437,7 +477,7 @@ export async function getBrokerSocketPathAsync(
 ): Promise<string> {
   const direct = directBrokerSocketPath(platform, agentDir);
   if (direct !== undefined) return direct;
-  const recorded = await recordedSocketPathAsync(agentDir);
+  const recorded = await recordedSocketPathAsync(agentDir, platform);
   if (recorded !== undefined) return recorded;
   return chooseBrokerSocketPathAsync(platform, agentDir);
 }

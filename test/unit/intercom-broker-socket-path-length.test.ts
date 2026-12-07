@@ -10,8 +10,10 @@ import { afterEach, beforeEach, test } from "vitest";
 import { IntercomClient } from "../../packages/intercom/broker/client.js";
 import {
 	chooseBrokerSocketPath,
+	chooseBrokerSocketPathAsync,
 	getBrokerPidPath,
 	getBrokerSocketPath,
+	getBrokerSocketPathAsync,
 	getBrokerSocketPathRecordPath,
 	getBrokerSocketReplacementLockPath,
 	getIntercomDirPath,
@@ -705,4 +707,253 @@ unixOnly("a broker that cannot record its socket path still starts, and says why
 
 	assert.equal(connected, true);
 	assert.match(await stderr, new RegExp(`could not record its socket path ${socketPath}`, "u"));
+});
+
+async function withDirectoriesAsync<T>(directories: ProcessDirectories, fn: () => Promise<T>): Promise<T> {
+	const previous = {
+		XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR,
+		TMPDIR: process.env.TMPDIR,
+		TMP: process.env.TMP,
+		TEMP: process.env.TEMP,
+	};
+	const set = (name: keyof typeof previous, value: string | undefined) => {
+		if (value === undefined) delete process.env[name];
+		else process.env[name] = value;
+	};
+	set("XDG_RUNTIME_DIR", directories.XDG_RUNTIME_DIR);
+	set("TMPDIR", directories.TMPDIR);
+	set("TMP", undefined);
+	set("TEMP", undefined);
+	try {
+		return await fn();
+	} finally {
+		set("XDG_RUNTIME_DIR", previous.XDG_RUNTIME_DIR);
+		set("TMPDIR", previous.TMPDIR);
+		set("TMP", previous.TMP);
+		set("TEMP", previous.TEMP);
+	}
+}
+
+const linuxOnly = process.platform === "linux" ? test : test.skip;
+
+unixOnly(
+	"relative or blank XDG_RUNTIME_DIR and TMPDIR are ignored instead of creating directories in cwd or failing broker startup",
+	async () => {
+		const agentDir = agentDirWithSocketPathBytes(maxUnixSocketPathBytes(process.platform) + 20);
+		const safeTmp = tempDir("5040-safe-tmp-");
+		chmodSync(safeTmp, 0o700);
+		const scratchCwd = tempDir("5040-rel-cwd-");
+		const previousCwd = process.cwd();
+		const expectedUidDir = `atomic-intercom-${process.getuid?.()}`;
+
+		process.chdir(scratchCwd);
+		try {
+			for (const badXdg of ["", "rt", "./rt", "   "]) {
+				const syncPath = withDirectories({ XDG_RUNTIME_DIR: badXdg, TMPDIR: safeTmp }, () =>
+					chooseBrokerSocketPath(process.platform, agentDir),
+				);
+				const asyncPath = await withDirectoriesAsync({ XDG_RUNTIME_DIR: badXdg, TMPDIR: safeTmp }, () =>
+					chooseBrokerSocketPathAsync(process.platform, agentDir),
+				);
+				assert.equal(dirname(syncPath), join(safeTmp, expectedUidDir));
+				assert.equal(asyncPath, syncPath);
+				if (badXdg.length > 0) {
+					assert.equal(
+						existsSync(join(scratchCwd, badXdg)),
+						false,
+						`must not create ${JSON.stringify(badXdg)} in cwd`,
+					);
+				}
+			}
+
+			const relTmpSync = withDirectories({ XDG_RUNTIME_DIR: undefined, TMPDIR: "reltmp" }, () =>
+				chooseBrokerSocketPath(process.platform, agentDir),
+			);
+			const relTmpAsync = await withDirectoriesAsync({ XDG_RUNTIME_DIR: undefined, TMPDIR: "reltmp" }, () =>
+				chooseBrokerSocketPathAsync(process.platform, agentDir),
+			);
+			assert.equal(dirname(relTmpSync), join("/tmp", expectedUidDir));
+			assert.equal(relTmpAsync, relTmpSync);
+			assert.equal(existsSync(join(scratchCwd, "reltmp")), false, "must not create relative TMPDIR in cwd");
+
+			const brokerEnv: ProcessDirectories = { XDG_RUNTIME_DIR: "rt", TMPDIR: "reltmp" };
+			const broker = spawnProcess(
+				[process.execPath, getJitiCliPath(extensionDir), join(extensionDir, "broker/broker.ts")],
+				{
+					cwd: "/",
+					env: {
+						...process.env,
+						ATOMIC_CODING_AGENT_DIR: agentDir,
+						PI_CODING_AGENT_DIR: undefined,
+						TMP: undefined,
+						TEMP: undefined,
+						...brokerEnv,
+					},
+					stdout: "ignore",
+					stderr: "pipe",
+				},
+			);
+			brokers.push(broker);
+			const stderr = readStreamText(broker.stderr);
+			try {
+				await waitUntilAnswering(broker, relTmpSync, stderr);
+				const session = await connectFrom(agentDir, brokerEnv, "rel-env-session");
+				assert.equal(session.isConnected(), true);
+				assert.equal(broker.exitCode, null);
+			} finally {
+				broker.kill("SIGTERM");
+				await broker.exited;
+			}
+		} finally {
+			process.chdir(previousCwd);
+		}
+	},
+);
+
+unixOnly(
+	"a custom TMPDIR whose folder is group-writable without sticky, missing, or read-only falls back to /tmp without creating inside it",
+	async () => {
+		const agentDir = agentDirWithSocketPathBytes(maxUnixSocketPathBytes(process.platform) + 20);
+		const expectedTmpDir = join("/tmp", `atomic-intercom-${process.getuid?.()}`);
+
+		const groupWritable = tempDir("5040-0775-");
+		chmodSync(groupWritable, 0o775);
+		const worldWritable = tempDir("5040-0777-");
+		chmodSync(worldWritable, 0o777);
+		const missingTmp = join(tempDir("5040-missing-"), "does-not-exist");
+
+		try {
+			for (const candidate of [groupWritable, worldWritable, missingTmp]) {
+				const dirs: ProcessDirectories = { XDG_RUNTIME_DIR: undefined, TMPDIR: candidate };
+				const syncPath = withDirectories(dirs, () => chooseBrokerSocketPath(process.platform, agentDir));
+				const asyncPath = await withDirectoriesAsync(dirs, () =>
+					chooseBrokerSocketPathAsync(process.platform, agentDir),
+				);
+				assert.equal(dirname(syncPath), expectedTmpDir);
+				assert.equal(asyncPath, syncPath);
+				assert.equal(
+					existsSync(join(candidate, `atomic-intercom-${process.getuid?.()}`)),
+					false,
+					`must not create inside unusable TMPDIR ${candidate}`,
+				);
+			}
+			assert.equal(existsSync(missingTmp), false, "must not create a missing TMPDIR");
+
+			if (process.getuid?.() !== 0) {
+				const readOnlyTmp = tempDir("5040-rotmp-");
+				chmodSync(readOnlyTmp, 0o500);
+				try {
+					const dirs: ProcessDirectories = { XDG_RUNTIME_DIR: undefined, TMPDIR: readOnlyTmp };
+					const syncPath = withDirectories(dirs, () => chooseBrokerSocketPath(process.platform, agentDir));
+					const asyncPath = await withDirectoriesAsync(dirs, () =>
+						chooseBrokerSocketPathAsync(process.platform, agentDir),
+					);
+					assert.equal(dirname(syncPath), expectedTmpDir);
+					assert.equal(asyncPath, syncPath);
+				} finally {
+					chmodSync(readOnlyTmp, 0o700);
+				}
+			}
+
+			const buildDirs: ProcessDirectories = { XDG_RUNTIME_DIR: undefined, TMPDIR: groupWritable };
+			const { broker, stderr } = spawnBroker(agentDir, undefined, { ...buildDirs });
+			const socketPath = withDirectories(buildDirs, () => chooseBrokerSocketPath(process.platform, agentDir));
+			try {
+				await waitUntilAnswering(broker, socketPath, stderr);
+				const session = await connectFrom(agentDir, buildDirs, "umask-0002-session");
+				assert.equal(dirname(socketPath), expectedTmpDir);
+				assert.equal(session.isConnected(), true);
+				assert.equal(readTextSync(getBrokerSocketPathRecordPath(agentDir), "utf8").trim(), socketPath);
+			} finally {
+				broker.kill("SIGTERM");
+				await broker.exited;
+			}
+		} finally {
+			chmodSync(groupWritable, 0o700);
+			chmodSync(worldWritable, 0o700);
+		}
+	},
+);
+
+unixOnly(
+	"a tampered per-user socket directory inside a safe custom TMPDIR still fails closed and names a fix",
+	async () => {
+		const agentDir = agentDirWithSocketPathBytes(maxUnixSocketPathBytes("linux") + 1);
+		const uidDir = `atomic-intercom-${process.getuid?.()}`;
+
+		const openLeafBase = tempDir("5040-tmp-openleaf-");
+		chmodSync(openLeafBase, 0o700);
+		const openLeaf = join(openLeafBase, uidDir);
+		makeDirectorySync(openLeaf, { recursive: true });
+		chmodSync(openLeaf, 0o755);
+		const openDirs: ProcessDirectories = { XDG_RUNTIME_DIR: undefined, TMPDIR: openLeafBase };
+		assert.throws(
+			() => withDirectories(openDirs, () => getBrokerSocketPath("linux", agentDir)),
+			(error: Error) =>
+				error.message.includes(openLeaf) &&
+				error.message.includes("mode 755") &&
+				error.message.includes("chmod 0700"),
+		);
+		await assert.rejects(
+			() => withDirectoriesAsync(openDirs, () => getBrokerSocketPathAsync("linux", agentDir)),
+			(error: Error) =>
+				error.message.includes(openLeaf) &&
+				error.message.includes("mode 755") &&
+				error.message.includes("chmod 0700"),
+		);
+
+		const symlinkBase = tempDir("5040-tmp-symleaf-");
+		chmodSync(symlinkBase, 0o700);
+		const elsewhere = tempDir("5040-tmp-elsewhere-");
+		chmodSync(elsewhere, 0o700);
+		const symlinkLeaf = join(symlinkBase, uidDir);
+		symlinkSync(elsewhere, symlinkLeaf);
+		const symlinkDirs: ProcessDirectories = { XDG_RUNTIME_DIR: undefined, TMPDIR: symlinkBase };
+		assert.throws(
+			() => withDirectories(symlinkDirs, () => getBrokerSocketPath("linux", agentDir)),
+			(error: Error) => error.message.includes(symlinkLeaf) && error.message.includes("symbolic link"),
+		);
+		await assert.rejects(
+			() => withDirectoriesAsync(symlinkDirs, () => getBrokerSocketPathAsync("linux", agentDir)),
+			(error: Error) => error.message.includes(symlinkLeaf) && error.message.includes("symbolic link"),
+		);
+
+		const fileBase = tempDir("5040-tmp-fileleaf-");
+		chmodSync(fileBase, 0o700);
+		const fileLeaf = join(fileBase, uidDir);
+		writeTextSync(fileLeaf, "not a directory");
+		const fileDirs: ProcessDirectories = { XDG_RUNTIME_DIR: undefined, TMPDIR: fileBase };
+		assert.throws(
+			() => withDirectories(fileDirs, () => getBrokerSocketPath("linux", agentDir)),
+			(error: Error) => error.message.includes(fileLeaf),
+		);
+		await assert.rejects(
+			() => withDirectoriesAsync(fileDirs, () => getBrokerSocketPathAsync("linux", agentDir)),
+			(error: Error) => error.message.includes(fileLeaf),
+		);
+	},
+);
+
+linuxOnly("a recorded socket path longer than the platform limit is ignored", async () => {
+	const agentDir = agentDirWithSocketPathBytes(maxUnixSocketPathBytes("linux") + 1);
+	makeDirectorySync(getIntercomDirPath(agentDir), { recursive: true });
+	const rt104 = runtimeDirWithSocketPathBytes(maxUnixSocketPathBytes("darwin") + 1);
+	const socket104 = withDirectories({ XDG_RUNTIME_DIR: rt104, TMPDIR: rt104 }, () =>
+		chooseBrokerSocketPath("linux", agentDir),
+	);
+	assert.equal(Buffer.byteLength(socket104), maxUnixSocketPathBytes("darwin") + 1);
+	const server = await listen(socket104);
+	try {
+		recordBrokerSocketPath(socket104, agentDir);
+		assert.equal(getBrokerSocketPath("linux", agentDir), socket104);
+		assert.equal(await getBrokerSocketPathAsync("linux", agentDir), socket104);
+
+		const darwinSync = getBrokerSocketPath("darwin", agentDir);
+		const darwinAsync = await getBrokerSocketPathAsync("darwin", agentDir);
+		assert.notEqual(darwinSync, socket104);
+		assert.ok(Buffer.byteLength(darwinSync) <= maxUnixSocketPathBytes("darwin"), darwinSync);
+		assert.equal(darwinAsync, darwinSync);
+	} finally {
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+	}
 });
