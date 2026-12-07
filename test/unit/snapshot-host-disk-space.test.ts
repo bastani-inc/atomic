@@ -194,6 +194,23 @@ describe("a save warns when the disk under the worktree image is running out", (
 		if (!report.saved) return;
 		assert.equal(report.lowDiskSpace, undefined);
 	});
+
+	test("says nothing when what is free is exactly what the image may still take", async (context) => {
+		const env = await savedWorktree();
+		writeImageBlock(env.imageA, BLOCK * 8, 0xb4);
+		const image = statSync(env.imageA);
+		const used = image.blocks > 0 ? image.blocks * 512 : image.size;
+		const mayStillTake = Math.max(0, image.size - used) + GIB;
+		if (process.platform !== "linux" && used + GIB > mayStillTake) {
+			context.skip("on this file system a save needs more room than the image may still take");
+		}
+		disk.freeBytes = mayStillTake;
+
+		const report = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(report.saved, true, report.saved ? "" : report.error.message);
+		if (!report.saved) return;
+		assert.equal(report.lowDiskSpace, undefined);
+	});
 });
 
 describe("a session warns once that the disk under its worktree image is running out", () => {
