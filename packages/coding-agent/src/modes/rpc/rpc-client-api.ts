@@ -297,6 +297,10 @@ export abstract class RpcClientApi {
 			}),
 		);
 	}
+	/** @deprecated Use `listSnapshots`, the same request. Leaves the RPC client in 0.12.0. */
+	listSnapshotGenerations(options: { readonly chain?: string } = {}): ReturnType<RpcClientApi["listSnapshots"]> {
+		return this.listSnapshots(options);
+	}
 	async rollbackSnapshot(
 		options: { readonly chain?: string } & import("../../core/snapshots/types.js").SnapshotRollbackTarget,
 	): Promise<import("../../core/snapshots/types.js").SnapshotRestoreReport> {
