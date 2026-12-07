@@ -197,9 +197,6 @@ describe("atomic snapshots base and its host steps", () => {
 		});
 
 		stubs.prepared.length = 0;
-		await run(["base", "create", "--snapshots-base-storage", "file:///b", "--snapshots-base-credential-file", "x"]);
-		assert.deepEqual(stubs.prepared[0]?.cli, { baseStorage: "file:///b", baseCredentialFile: "x" });
-		stubs.prepared.length = 0;
 		await run(["base", "create"]);
 		assert.deepEqual(withoutFunctions(stubs.prepared[0]!), {
 			repoUrl: undefined,

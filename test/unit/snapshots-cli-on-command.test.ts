@@ -146,7 +146,7 @@ describe("atomic snapshots on", () => {
 			code: 1,
 			out: [],
 			err: [
-				"Snapshots weren't turned on. No snapshot storage is set (no-storage). Set an az://, s3://, gs://, or file:// URL with ATOMIC_SNAPSHOTS_STORAGE=<url>. Other ways to set it: `atomic snapshots on --storage <url>` (snapshots.storage in settings.json); --snapshots-storage <url>; the SDK option snapshots.storage; or the RPC command set_snapshots. See https://docs.bastani.ai/worktree-snapshots/cloud-storage",
+				"Snapshots weren't turned on. No snapshot storage is set (no-storage). Set an az://, s3://, gs://, or file:// URL with ATOMIC_SNAPSHOTS_STORAGE=<url>. Other ways to set it: `atomic snapshots on --storage <url>` (snapshots.storage in settings.json); the SDK option snapshots.storage; or the RPC command set_snapshots. See https://docs.bastani.ai/worktree-snapshots/cloud-storage",
 			],
 		});
 		assert.equal(globalSnapshots(), undefined);

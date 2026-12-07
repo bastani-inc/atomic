@@ -797,7 +797,7 @@ describe("atomic snapshots fork, restore, detach and collect: what they pass and
 				"--credential-file",
 				"/creds/store.json",
 			]);
-			await run(["collect", "--snapshots-storage", STORE]);
+			await run(["collect", "--storage", STORE]);
 			assert.deepEqual(callsTo("collect"), [
 				{ graceSeconds: 7200, dryRun: true, noActiveWriters: true },
 				{ graceSeconds: 3600, dryRun: false, noActiveWriters: false },
