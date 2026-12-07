@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { pbkdf2 } from "node:crypto";
+import { getEventListeners } from "node:events";
 import {
+	accessSync,
 	chmodSync,
 	closeSync,
 	existsSync,
+	constants as fsConstants,
 	fstatSync,
 	ftruncateSync,
 	mkdirSync,
@@ -12,6 +15,7 @@ import {
 	openSync,
 	readdirSync,
 	readFileSync,
+	readlinkSync,
 	realpathSync,
 	renameSync,
 	rmSync,
@@ -59,6 +63,7 @@ import {
 	supportsTurnEndSnapshots,
 	withQuiescedImage,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { installFakeCommands } from "../helpers/fake-commands.ts";
 
 const pbkdf2Async = promisify(pbkdf2);
 
@@ -2065,5 +2070,144 @@ describe("quick copy probe", () => {
 			`Image folder: /img (ext4) ${rest}`,
 		);
 		assert.equal(noQuickCopyStatusNote({ supported: false, dir: "/img" }, "linux"), `Image folder: /img ${rest}`);
+	});
+});
+
+describe("command spawning and pre-aborted runs", () => {
+	test('rejects with Error("Aborted") when the signal is aborted with null before start or after program lookup', async () => {
+		const beforeStart = new AbortController();
+		beforeStart.abort(null);
+		await assert.rejects(
+			runCommandAsync(process.execPath, ["-e", "process.exit(0)"], { signal: beforeStart.signal }),
+			(error) => error instanceof Error && error.message === "Aborted",
+		);
+
+		const afterLookup = new AbortController();
+		const startSignal = {
+			aborted: false,
+			throwIfAborted() {
+				afterLookup.abort(null);
+			},
+		} as unknown as AbortSignal;
+		await assert.rejects(
+			runCommandAsync(process.execPath, ["-e", "process.exit(0)"], {
+				signal: afterLookup.signal,
+				startSignal,
+			}),
+			(error) => error instanceof Error && error.message === "Aborted",
+		);
+	});
+
+	test("rejects with the caller's abort reason without spawning when the signal aborts after program lookup", async () => {
+		const dir = realpathSync(mkdtempSync(join(tmpdir(), "atomic-pre-spawn-abort-")));
+		tempDirs.push(dir);
+		const marker = join(dir, "ran");
+		const controller = new AbortController();
+		const reason = new Error("caller stopped during lookup");
+		const startSignal = {
+			aborted: false,
+			throwIfAborted() {
+				controller.abort(reason);
+			},
+		} as unknown as AbortSignal;
+
+		await assert.rejects(
+			runCommandAsync(process.execPath, ["-e", "require('node:fs').writeFileSync(process.argv[1], 'ran')", marker], {
+				signal: controller.signal,
+				startSignal,
+			}),
+			(error) => error === reason,
+		);
+		assert.equal(existsSync(marker), false);
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"reports missing-tool when an executable fails with ENOENT in an existing or omitted cwd, io when cwd is missing, and clears its abort listener",
+		async () => {
+			const dir = realpathSync(mkdtempSync(join(tmpdir(), "atomic-spawn-enoent-")));
+			tempDirs.push(dir);
+			const badShebang = join(dir, "broken-tool");
+			writeFileSync(badShebang, "#!/nonexistent-atomic-interpreter-xyz\n");
+			chmodSync(badShebang, 0o755);
+
+			const controller = new AbortController();
+			const noCwdErr = await runCommandAsync(badShebang, [], { signal: controller.signal }).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			assert.ok(isSnapshotError(noCwdErr), String(noCwdErr));
+			assert.equal(noCwdErr.code, "missing-tool");
+			assert.ok(noCwdErr.message.includes("broken-tool"), noCwdErr.message);
+			assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+
+			const existingCwdErr = await runCommandAsync(badShebang, [], { cwd: dir }).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			assert.ok(isSnapshotError(existingCwdErr), String(existingCwdErr));
+			assert.equal(existingCwdErr.code, "missing-tool");
+			assert.ok(existingCwdErr.message.includes("broken-tool"), existingCwdErr.message);
+
+			const missingCwdErr = await runCommandAsync(process.execPath, ["-e", ""], {
+				cwd: join(dir, "does-not-exist"),
+			}).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			assert.ok(isSnapshotError(missingCwdErr), String(missingCwdErr));
+			assert.equal(missingCwdErr.code, "io");
+			assert.equal(missingCwdErr.retryable, false);
+		},
+	);
+});
+
+const hasDistinctShmDevice =
+	process.platform === "linux" && existsSync("/dev/shm") && statSync("/dev/shm").dev !== statSync(tmpdir()).dev;
+
+describe.skipIf(!hasDistinctShmDevice)("sparse portable copy closes its source descriptor", () => {
+	test("closes the source descriptor after portable sparse copy when reflink and cp fail", async () => {
+		const srcDir = realpathSync(mkdtempSync(join("/dev/shm", "atomic-sparse-src-")));
+		tempDirs.push(srcDir);
+		const destDir = realpathSync(mkdtempSync(join(tmpdir(), "atomic-sparse-dst-")));
+		chmodSync(destDir, 0o700);
+		tempDirs.push(destDir);
+		const srcPath = join(srcDir, "source.img");
+		const destPath = join(destDir, "dest.img");
+		const payload = Buffer.alloc(8192, 0);
+		payload.fill(0x5a, 0, 4096);
+		writeFileSync(srcPath, payload);
+
+		const fakes = installFakeCommands(["cp"]);
+		try {
+			fakes.queue("cp", [{ code: 1, stderr: "cp failed" }]);
+			const res = await cloneImageReflinkOrCopy(srcPath, destPath, { mode: 0o600 });
+			assert.equal(res.usedReflink, false);
+		} finally {
+			fakes.dispose();
+		}
+
+		assert.deepEqual(readFileSync(destPath), payload);
+		const leaked = readdirSync("/proc/self/fd").filter((fd) => {
+			try {
+				return readlinkSync(join("/proc/self/fd", fd)) === srcPath;
+			} catch {
+				return false;
+			}
+		});
+		assert.deepEqual(leaked, []);
+	});
+});
+
+describe.skipIf(process.platform !== "win32")("cloneImageReflinkOrCopy skips POSIX chmod on Windows", () => {
+	test("leaves the copied image writable on Windows even when a read-only POSIX mode is passed", async () => {
+		const dir = realpathSync(mkdtempSync(join(tmpdir(), "atomic-win-clone-mode-")));
+		tempDirs.push(dir);
+		const srcPath = join(dir, "source.img");
+		const destPath = join(dir, "dest.img");
+		writeFileSync(srcPath, Buffer.alloc(4096, 0x5a));
+
+		await cloneImageReflinkOrCopy(srcPath, destPath, { mode: 0o400 });
+
+		accessSync(destPath, fsConstants.W_OK);
 	});
 });

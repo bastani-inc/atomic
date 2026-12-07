@@ -13,6 +13,7 @@ import {
 	mountHelperFoldersOf,
 	mountHelperImageId,
 	mountHelperSlot,
+	openMountHelperCheckpoint,
 	releaseMountHelperCheckpoint,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
 import { isSnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.ts";
@@ -106,7 +107,15 @@ describe("what a worktree must be for a mount helper to attach it", () => {
 				},
 			);
 		}
-		assert.equal(refusal(() => mountHelperImageId("/srv/helper/images/a.img", {})).retryable, false);
+		assert.deepEqual(
+			refusal(() => mountHelperImageId("/srv/helper/images/a.img", {})),
+			{
+				code: "invalid-setting",
+				message:
+					"A mount helper names images by ID, so Atomic needs the helper's images folder. Set snapshots.mountHelperImageDir (or ATOMIC_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR) to it.",
+				retryable: false,
+			},
+		);
 	});
 
 	test("a worktree in a slot uses the slot's image when none is named, and others use none", () => {
@@ -170,6 +179,9 @@ describe("descriptors and clones a mount helper hands over", () => {
 
 			const checkpoint = await controller.checkpoint!(context);
 			assert.ok(checkpoint.fd !== undefined);
+			assert.equal("clonePath" in checkpoint, false);
+			assert.equal("attestation" in checkpoint, false);
+			assert.equal("position" in checkpoint, false);
 			await controller.release!({ fd: checkpoint.fd, handle: checkpoint.handle });
 
 			assert.throws(() => fstatSync(checkpoint.fd!), { code: "EBADF" });
@@ -344,6 +356,146 @@ describe("descriptors and clones a mount helper hands over", () => {
 			assert.equal(error.code, "corrupt");
 			assert.equal(error.retryable, false);
 			assert.equal(error.message, `Mount helper "${socket}" returned invalid JSON.`);
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"refuses checkpoint and open answers that carry neither a file descriptor nor a clonePath, naming the operation",
+		async () => {
+			const dir = realpathSync(mkdtempSync(join(tmpdir(), "atomic-helper-no-source-")));
+			dirs.push(dir);
+			const socket = join(dir, "helper.sock");
+			const server = createServer((connection) => {
+				connection.once("data", (line) => {
+					const request = JSON.parse(String(line)) as Record<string, unknown>;
+					// Delay past the native 100 ms minimum clamp so a broken sub-second checkpoint timeout fails.
+					setTimeout(() => {
+						connection.end(`${JSON.stringify({ ok: true, op: request.op, handle: "h1" })}\n`);
+					}, 250);
+				});
+			});
+			await new Promise<void>((resolve) => server.listen(socket, resolve));
+			cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+			const ckptErr = await checkpointMountHelperImage(
+				socket,
+				{ imageDir: dir, slotDir: dir },
+				join(dir, "a.img"),
+			).then(
+				() => undefined,
+				(e: unknown) => e,
+			);
+			assert.ok(isSnapshotError(ckptErr), String(ckptErr));
+			assert.equal(ckptErr.code, "io");
+			assert.equal(ckptErr.retryable, false);
+			assert.equal(
+				ckptErr.message,
+				`Mount helper "${socket}" checkpoint returned neither a file descriptor nor a clonePath.`,
+			);
+
+			const openErr = await openMountHelperCheckpoint(socket, "h1").then(
+				() => undefined,
+				(e: unknown) => e,
+			);
+			assert.ok(isSnapshotError(openErr), String(openErr));
+			assert.equal(openErr.code, "io");
+			assert.equal(openErr.retryable, false);
+			assert.equal(
+				openErr.message,
+				`Mount helper "${socket}" open returned neither a file descriptor nor a clonePath.`,
+			);
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"on Windows, socket checkpoint accepts a clonePath without an fd, omits absent optional fields, and refuses when both are missing",
+		async () => {
+			const dir = realpathSync(mkdtempSync(join(tmpdir(), "atomic-helper-win-ckpt-")));
+			dirs.push(dir);
+			const socket = join(dir, "helper.sock");
+			const replies = [
+				{ ok: true, op: "checkpoint", clonePath: join(dir, "clone.vhdx") },
+				{ ok: true, op: "checkpoint", handle: "h1" },
+			];
+			const server = createServer((connection) => {
+				connection.once("data", () => {
+					connection.end(`${JSON.stringify(replies.shift())}\n`);
+				});
+			});
+			await new Promise<void>((resolve) => server.listen(socket, resolve));
+			cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+			const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			try {
+				const controller = createSocketMountController(socket, { imageDir: dir, slotDir: dir });
+				const context = {
+					imagePath: join(dir, "a.img"),
+					mountPoint: join(dir, "a.root"),
+					format: "vhdx-ntfs" as const,
+					chain: "chain-a",
+					generation: 1,
+					baseId: "base-1",
+				};
+
+				const ckpt = await controller.checkpoint!(context);
+				assert.deepEqual(ckpt, { clonePath: join(dir, "clone.vhdx") });
+				assert.deepEqual(Object.keys(ckpt), ["clonePath"]);
+
+				const missingErr = await controller.checkpoint!(context).then(
+					() => undefined,
+					(e: unknown) => e,
+				);
+				assert.ok(isSnapshotError(missingErr), String(missingErr));
+				assert.equal(missingErr.code, "io");
+				assert.equal(missingErr.retryable, false);
+				assert.equal(
+					missingErr.message,
+					`Mount helper "${socket}" checkpoint returned neither a file descriptor nor a clonePath.`,
+				);
+			} finally {
+				if (originalPlatform !== undefined) Object.defineProperty(process, "platform", originalPlatform);
+			}
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"a silent release helper times out under the 5-second release budget rather than waiting a minute",
+		{ timeout: 15_000 },
+		async () => {
+			const dir = realpathSync(mkdtempSync(join(tmpdir(), "atomic-helper-release-timeout-")));
+			dirs.push(dir);
+			const socket = join(dir, "helper.sock");
+			const openConnections = new Set<import("node:net").Socket>();
+			let receivedOp: string | undefined;
+			const server = createServer((connection) => {
+				openConnections.add(connection);
+				connection.on("close", () => openConnections.delete(connection));
+				connection.once("data", (chunk) => {
+					receivedOp = (JSON.parse(String(chunk)) as { op?: string }).op;
+				});
+			});
+			await new Promise<void>((resolve) => server.listen(socket, resolve));
+			cleanups.push(async () => {
+				for (const conn of openConnections) conn.destroy();
+				await new Promise<void>((resolve) => server.close(() => resolve()));
+			});
+
+			const startedAt = performance.now();
+			const error = await releaseMountHelperCheckpoint(socket, "handle-1").then(
+				() => undefined,
+				(e: unknown) => e,
+			);
+			const elapsedMs = performance.now() - startedAt;
+
+			assert.equal(receivedOp, "release");
+			assert.ok(isSnapshotError(error), String(error));
+			assert.equal(error.code, "io");
+			assert.match(error.message, /timed out|Resource temporarily unavailable|EAGAIN/iu);
+			assert.ok(
+				elapsedMs >= 4_000 && elapsedMs < 14_000,
+				`expected ~5s release read timeout, got ${Math.round(elapsedMs)}ms`,
+			);
 		},
 	);
 });
