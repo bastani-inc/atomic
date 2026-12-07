@@ -221,30 +221,38 @@ async function privateDirectoryProblemAsync(directory: string, uid: number | und
 }
 
 /**
- * The per-user directory a too-long socket path moves to: under `$XDG_RUNTIME_DIR` when set, else the temp directory.
- * It is created owner-only, and used only while it is a real directory owned by this user that no one else can enter.
+ * The socket paths a too-long one can move to, in order: in a per-user directory under `$XDG_RUNTIME_DIR` when set, else
+ * under the temp directory, and then under /tmp, which stays short where those are deep (a pool runner's, say). Each is
+ * named after a digest of the agent directory.
  */
-function privateSocketDirectory(): string {
+function privateSocketPathCandidates(agentDir: string): string[] {
   // Only Unix sockets move here, and only Unix has uids.
   const uid = process.getuid?.();
-  const directory = join(process.env.XDG_RUNTIME_DIR || tmpdir(), `atomic-intercom-${uid}`);
+  const name = `${agentDirDigest(agentDir)}.sock`;
+  const bases = [process.env.XDG_RUNTIME_DIR || tmpdir(), "/tmp"];
+  return [...new Set(bases.map((base) => join(base, `atomic-intercom-${uid}`, name)))];
+}
+
+/**
+ * Makes `directory`, a per-user socket directory, owner-only. It is used only while it is a real directory owned by this
+ * user that no one else can enter.
+ */
+function ensurePrivateSocketDirectory(directory: string): void {
+  const uid = process.getuid?.();
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const problem = privateDirectoryProblem(directory, uid);
   if (problem !== undefined) {
     throw new Error(`Intercom refuses the broker socket directory ${directory}: ${problem}`);
   }
-  return directory;
 }
 
-async function privateSocketDirectoryAsync(): Promise<string> {
+async function ensurePrivateSocketDirectoryAsync(directory: string): Promise<void> {
   const uid = process.getuid?.();
-  const directory = join(process.env.XDG_RUNTIME_DIR || tmpdir(), `atomic-intercom-${uid}`);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const problem = await privateDirectoryProblemAsync(directory, uid);
   if (problem !== undefined) {
     throw new Error(`Intercom refuses the broker socket directory ${directory}: ${problem}`);
   }
-  return directory;
 }
 
 function inDirectorySocketPath(agentDir: string): string {
@@ -321,8 +329,24 @@ async function recordedSocketPathAsync(agentDir: string): Promise<string | undef
 }
 
 /**
+ * The first of the short socket paths for `agentDir` that fits, or an error naming every path, the limit, and the runtime
+ * and temp directories the paths came from.
+ */
+function shortSocketPath(platform: NodeJS.Platform, agentDir: string): string {
+  const candidates = privateSocketPathCandidates(agentDir);
+  const fitting = candidates.find((candidate) => fitsUnixSocketPath(candidate, platform));
+  if (fitting !== undefined) return fitting;
+  const paths = [absoluteSocketPath(inDirectorySocketPath(agentDir)), ...candidates].join(", ");
+  const sources = `XDG_RUNTIME_DIR=${process.env.XDG_RUNTIME_DIR ?? "(unset)"}, temp directory ${tmpdir()}`;
+  throw new Error(
+    `Intercom broker socket paths ${paths} are all longer than the ${maxUnixSocketPathBytes(platform)} bytes a Unix socket path allows (${sources})`,
+  );
+}
+
+/**
  * The socket path a broker started by this process chooses. A path in the agent directory longer than the platform
- * allows moves to this process's per-user runtime or temp directory, named after a digest of the agent directory.
+ * allows moves to the first per-user directory whose path fits: under this process's runtime or temp directory, else
+ * under /tmp.
  */
 export function chooseBrokerSocketPath(
   platform: NodeJS.Platform = process.platform,
@@ -330,14 +354,8 @@ export function chooseBrokerSocketPath(
 ): string {
   const direct = directBrokerSocketPath(platform, agentDir);
   if (direct !== undefined) return direct;
-
-  const socketPath = absoluteSocketPath(inDirectorySocketPath(agentDir));
-  const shortPath = join(privateSocketDirectory(), `${agentDirDigest(agentDir)}.sock`);
-  if (!fitsUnixSocketPath(shortPath, platform)) {
-    throw new Error(
-      `Intercom broker socket paths ${socketPath} and ${shortPath} are both longer than the ${maxUnixSocketPathBytes(platform)} bytes a Unix socket path allows`,
-    );
-  }
+  const shortPath = shortSocketPath(platform, agentDir);
+  ensurePrivateSocketDirectory(dirname(shortPath));
   return shortPath;
 }
 
@@ -347,14 +365,8 @@ export async function chooseBrokerSocketPathAsync(
 ): Promise<string> {
   const direct = directBrokerSocketPath(platform, agentDir);
   if (direct !== undefined) return direct;
-
-  const socketPath = absoluteSocketPath(inDirectorySocketPath(agentDir));
-  const shortPath = join(await privateSocketDirectoryAsync(), `${agentDirDigest(agentDir)}.sock`);
-  if (!fitsUnixSocketPath(shortPath, platform)) {
-    throw new Error(
-      `Intercom broker socket paths ${socketPath} and ${shortPath} are both longer than the ${maxUnixSocketPathBytes(platform)} bytes a Unix socket path allows`,
-    );
-  }
+  const shortPath = shortSocketPath(platform, agentDir);
+  await ensurePrivateSocketDirectoryAsync(dirname(shortPath));
   return shortPath;
 }
 

@@ -152,19 +152,22 @@ function runtimeDirWithSocketPathBytes(socketPathBytes: number): string {
 	return dir;
 }
 
-unixOnly("a per-user socket path at the limit is used, and one past it is refused, naming both paths (#5040)", () => {
+unixOnly("a per-user socket path at the limit is used, and one past it moves under /tmp (#5040)", () => {
 	const agentDir = agentDirWithSocketPathBytes(maxUnixSocketPathBytes("linux") + 1);
-	process.env.XDG_RUNTIME_DIR = runtimeDirWithSocketPathBytes(maxUnixSocketPathBytes("linux"));
+	const fitting = runtimeDirWithSocketPathBytes(maxUnixSocketPathBytes("linux"));
+	process.env.XDG_RUNTIME_DIR = fitting;
 	const atLimit = getBrokerSocketPath("linux", agentDir);
 	process.env.XDG_RUNTIME_DIR = runtimeDirWithSocketPathBytes(maxUnixSocketPathBytes("linux") + 1);
+	const pastLimit = getBrokerSocketPath("linux", agentDir);
 
 	assert.equal(Buffer.byteLength(atLimit), maxUnixSocketPathBytes("linux"));
-	assert.throws(
-		() => getBrokerSocketPath("linux", agentDir),
-		(error: Error) =>
-			error.message.includes(join(agentDir, "intercom", "broker.sock")) &&
-			error.message.includes(process.env.XDG_RUNTIME_DIR ?? "") &&
-			error.message.includes("107 bytes"),
+	assert.equal(dirname(atLimit), join(fitting, `atomic-intercom-${process.getuid?.()}`));
+	assert.equal(dirname(pastLimit), join("/tmp", `atomic-intercom-${process.getuid?.()}`));
+	assert.equal(basename(pastLimit), basename(atLimit), "named after the same agent directory");
+	const directory = lstatSync(dirname(pastLimit));
+	assert.deepEqual(
+		{ directory: directory.isDirectory(), uid: directory.uid, mode: directory.mode & 0o777 },
+		{ directory: true, uid: process.getuid?.(), mode: 0o700 },
 	);
 });
 
@@ -297,6 +300,34 @@ unixOnly(
 
 		assert.equal(client.isConnected(), true);
 		assert.equal(broker.exitCode, null, "the broker must stay up");
+	},
+);
+
+/**
+ * A pool runner's: the agent, runtime and temp directories are all too deep for a socket path. The broker listens under
+ * /tmp, and a session finds it there.
+ */
+unixOnly(
+	"a broker starts and a session connects when its agent, runtime and temp directories are all too deep for a socket path",
+	async () => {
+		const agentDir = agentDirWithSocketPathBytes(maxUnixSocketPathBytes(process.platform) + 20);
+		const deep = runtimeDirWithSocketPathBytes(maxUnixSocketPathBytes(process.platform) + 20);
+		const directories: ProcessDirectories = { XDG_RUNTIME_DIR: deep, TMPDIR: deep };
+		const { broker, stderr } = spawnBroker(agentDir, undefined, { ...directories });
+		const socketPath = withDirectories(directories, () => chooseBrokerSocketPath(process.platform, agentDir));
+		try {
+			await waitUntilAnswering(broker, socketPath, stderr);
+			const session = await connectFrom(agentDir, directories, "pool-session");
+
+			assert.equal(dirname(socketPath), join("/tmp", `atomic-intercom-${process.getuid?.()}`));
+			assert.ok(Buffer.byteLength(socketPath) <= maxUnixSocketPathBytes(process.platform), socketPath);
+			assert.equal(session.isConnected(), true);
+			assert.equal(broker.exitCode, null, "the broker must stay up");
+		} finally {
+			// A broker that retires removes its socket, so /tmp keeps nothing of this test's.
+			broker.kill("SIGTERM");
+			await broker.exited;
+		}
 	},
 );
 
