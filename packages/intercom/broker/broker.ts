@@ -989,14 +989,20 @@ class IntercomBroker {
   private scheduleShutdownCheck(delayMs = BROKER_IDLE_TIMEOUT_MS): void {
     if (this.shutdownTimer) return;
 
-    this.shutdownTimer = setTimeout(() => {
-      this.shutdownTimer = null;
-      if (this.sessions.size !== 0) return;
+    const timer = setTimeout(() => {
+      if (this.shutdownTimer !== timer) return;
+      if (this.sessions.size !== 0) {
+        this.shutdownTimer = null;
+        return;
+      }
       // Decided after the next poll for I/O: a loop held up past the window runs this timer before it accepts a
-      // connection that already waits, which would otherwise be refused as the broker retires. A check armed meanwhile
-      // decides instead.
+      // connection that already waits, or reads a first frame that already arrived, which would otherwise be refused as
+      // the broker retires. Until then the fired timer stays the pending check, so activity meanwhile restarts the window
+      // as it would before the timer fired, and the check armed in its place decides instead.
       setImmediate(() => {
-        if (this.shutdownTimer || this.sessions.size !== 0) return;
+        if (this.shutdownTimer !== timer) return;
+        this.shutdownTimer = null;
+        if (this.sessions.size !== 0) return;
         const now = performance.now();
         const awaitingFirstFrame = [...this.unclassifiedConnections.values()]
           .some((acceptedAt) => now - acceptedAt < BROKER_IDLE_TIMEOUT_MS);
@@ -1009,6 +1015,7 @@ class IntercomBroker {
         this.shutdown();
       });
     }, delayMs);
+    this.shutdownTimer = timer;
   }
 
   private restartShutdownCheck(): void {
