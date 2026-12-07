@@ -156,6 +156,14 @@ It works on Linux only, and only on ext4, XFS, btrfs, or tmpfs, for the output f
 
 `host detach --image PATH` asks the mount helper to detach one image, for example after a host run was killed. The image must be in the helper's images folder. When the helper has nothing attached for the image, it exits `0` and `--json` reports `"alreadyDetached": true`, so running it again is safe. Without a mount helper it fails with `invalid-setting`.
 
+A virtual machine's disk detaches only with its attachment token:
+
+- **Where the token comes from:** a helper that hands out attachment tokens answers each `attach-disk` with a fresh `attachment`, and refuses to detach that disk without it (`other-owner`).
+- **Where Atomic keeps it:** in its private record of the disk, in its state folder (`snapshots.imageDir`, or `ATOMIC_SNAPSHOTS_IMAGE_DIR`), readable only by you. Atomic never prints it, in the report or in any message.
+- **Detaching:** `host detach` sends the token for a disk a restore here attached, and deletes the record once the helper has let the disk go. It sends the token only to the helper that gave it. A detach through another helper fails with `invalid-setting` and names the right one.
+- **Without a record:** when Atomic holds no record of the disk, for example because the helper's answer to `attach-disk` was lost, the helper refuses the detach with `other-owner` and Atomic says it has no token to send. The helper then keeps the disk until it is detached with that token, or released on the helper itself.
+- **Older helpers:** with a helper that gives no tokens, disks detach by image ID as before.
+
 ### Start, save, restore, and roll back with checks
 
 `host init`, `host save`, `host restore`, and `host rollback` run the commands of the same name with the host options in the following table. The same commands without `host` refuse a host option with exit `2`, for example `Error: --head-must-be is a host option. Use "atomic snapshots host save …"`, before anything runs. Environment variables (`ATOMIC_SNAPSHOTS_*`) apply to both.
@@ -253,7 +261,8 @@ What the restore does:
   - Ask the helper whether it holds the disk. If it does, the machine can use it as it is.
   - To restore again, first detach the disk through the helper the restore that placed it went through. The restore's record names that helper, and the error gives the command with its socket and images folder: `atomic snapshots host detach --image HELPER_IMAGE_DIR/IMAGE_ID.img --mount-helper PATH --mount-helper-image-dir HELPER_IMAGE_DIR`. Run it where `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` is unset or includes `flags`, so its flags choose the helper, and go on only once that helper reports the image detached or not attached. Another helper's "not attached" says nothing about this disk. When the record doesn't name the helper, the error gives no ready-made command: find that helper and name it yourself.
   - Then move the images and the memory folder out of the way to keep them, or give the next restore a new `--memory-into` folder, and delete the record the error names. The next restore builds the generation from storage.
-- The report (`--json`) carries `attachedDisk: { resumesFromMemory }`: whether the helper also verified a memory snapshot of the virtual machine, so it resumes its running programs rather than booting the disk.
+- The report (`--json`) carries `attachedDisk: { resumesFromMemory }`: whether the helper also verified a memory snapshot of the virtual machine, so it resumes its running programs rather than booting the disk. The helper's attachment token stays in Atomic's private record of the disk, never in the report (see [Detach an image](#detach-an-image)).
+- When Atomic can't keep the attachment token, it detaches the disk again with that token, and the restore puts the previous image back, as after a refusal.
 - With `--memory-into`, Atomic writes the memory image the generation names before it builds the disk. `attach-disk` names only the disk, its generation, and the record, not that image, so `resumesFromMemory` doesn't confirm that the helper found the image Atomic wrote: give `--memory-into` the folder your helper starts the machine from. See [Save and restore a memory image](#save-and-restore-a-memory-image).
 
 ### Pass encryption keys in files

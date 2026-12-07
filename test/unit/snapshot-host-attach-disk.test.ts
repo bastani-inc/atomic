@@ -6,12 +6,14 @@ import {
 	readFileSync,
 	renameSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
+import { createSocketMountController } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	initSnapshotWorktree,
 	isSnapshotError,
@@ -19,6 +21,7 @@ import {
 	saveSnapshot,
 	saveSnapshotInternal,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { DISK_ATTACHMENT_FILENAME, diskStateDir } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import { ProjectTrustStore } from "../../packages/coding-agent/src/core/trust-manager.js";
 import {
 	BLOCK,
@@ -50,7 +53,9 @@ const CHAIN = "vm-disk";
 const RECORD = { v: 1, keyId: "0123456789abcdef", payload: "eyJnIjoxfQ", signature: "c2ln" };
 
 /** A chain saved at generation 1 on another machine, and a host whose mount helper attaches virtual machines' disks. */
-async function vmHost(options: { readonly diskMemory?: boolean; readonly slots?: boolean } = {}) {
+async function vmHost(
+	options: { readonly diskMemory?: boolean; readonly slots?: boolean; readonly legacyDisks?: boolean } = {},
+) {
 	const sandbox = createSnapshotSandbox("atomic-attach-disk-");
 	const mock = createMockMount();
 	const elsewhere = { snapshots: snapshotSettings(sandbox, mock.controller), agentDir: sandbox.agentDir, env: {} };
@@ -76,6 +81,7 @@ async function vmHost(options: { readonly diskMemory?: boolean; readonly slots?:
 		makeSlots: false,
 		attest: true,
 		...(options.diskMemory === true ? { diskMemory: true } : {}),
+		...(options.legacyDisks === true ? { legacyDisks: true } : {}),
 		onCleanup: (cleanup) => cleanups.push(cleanup),
 	});
 	const host = {
@@ -604,5 +610,181 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 		if (report.status !== "conversation-only") throw new Error("unreachable");
 		assert.match(report.message, /set --mount-helper-slot-dir/u);
 		assert.deepEqual(vm.helper.ops, []);
+	});
+});
+
+/** Every file under `dir` whose bytes include `text`. */
+function filesHolding(dir: string, text: string): string[] {
+	return readdirSync(dir, { recursive: true, encoding: "utf8" })
+		.map((name) => join(dir, name))
+		.filter((path) => statSync(path).isFile() && readFileSync(path, "utf8").includes(text));
+}
+
+describe.skipIf(process.platform === "win32")("the token of a virtual machine's disk the helper attached", () => {
+	/** Runs `atomic snapshots host detach --image <image>` with the host's helper settings in the environment. */
+	async function hostDetach(vm: Awaited<ReturnType<typeof vmHost>>, image: string, mountHelper = vm.helper.path) {
+		const lines: string[] = [];
+		const code = await runSnapshotsCommand(["host", "detach", "--image", image], {
+			cwd: vm.sandbox.root,
+			agentDir: vm.sandbox.agentDir,
+			env: {
+				ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env,flags",
+				ATOMIC_SNAPSHOTS_IMAGE_DIR: vm.host.snapshots.imageDir,
+				ATOMIC_SNAPSHOTS_MOUNT_HELPER: mountHelper,
+				ATOMIC_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR: vm.images,
+			},
+			stdout: (line) => lines.push(line),
+			stderr: (line) => lines.push(line),
+		});
+		return { code, out: lines.join("\n") };
+	}
+
+	async function attachDisk(vm: Awaited<ReturnType<typeof vmHost>>, image: string, force = false) {
+		return await restoreSnapshotInternal({
+			cwd: vm.sandbox.root,
+			chain: CHAIN,
+			imagePath: image,
+			attachDisk: true,
+			expect: RECORD,
+			expectGeneration: 1,
+			force,
+			...vm.host,
+		});
+	}
+
+	test("stays in Atomic's private record, never in the report, and host detach sends it, then forgets it", async () => {
+		const vm = await vmHost();
+		const image = join(vm.images, "disk-1.img");
+		const report = await attachDisk(vm, image);
+		assert.equal(report.status, "restored", report.status === "conversation-only" ? report.message : "");
+
+		vm.helper.clear();
+		const detached = await hostDetach(vm, image);
+		assert.equal(detached.code, 0, detached.out);
+		const [request] = vm.helper.requests;
+		assert.equal(request?.op, "detach");
+		assert.equal(request?.imageId, "disk-1");
+		const token = request?.attachment;
+		assert.ok(typeof token === "string" && /^[0-9a-f]{32}$/u.test(token), JSON.stringify(request));
+		// The helper took it: it was the token of the attach that holds the disk. Nothing printed it.
+		assert.doesNotMatch(JSON.stringify(report), new RegExp(token, "u"));
+		assert.doesNotMatch(detached.out, new RegExp(token, "u"));
+		assert.deepEqual(filesHolding(vm.host.snapshots.imageDir, token), [], "the record goes with the disk");
+
+		// The disk is gone, and so is the record: a second detach has nothing to send and nothing to detach.
+		vm.helper.clear();
+		const again = await hostDetach(vm, image);
+		assert.equal(again.code, 0, again.out);
+		assert.match(again.out, /was not attached; nothing to detach/u);
+		assert.deepEqual(vm.helper.requests, [{ op: "detach", imageId: "disk-1" }]);
+	});
+
+	test("is kept where only this user can read it", async () => {
+		const vm = await vmHost();
+		const image = join(vm.images, "disk-1.img");
+		assert.equal((await attachDisk(vm, image)).status, "restored");
+		const records = readdirSync(vm.host.snapshots.imageDir, { recursive: true, encoding: "utf8" })
+			.map((name) => join(vm.host.snapshots.imageDir, name))
+			.filter((path) => statSync(path).isFile() && /"attachment": "[0-9a-f]{32}"/u.test(readFileSync(path, "utf8")));
+		assert.equal(records.length, 1, records.join(", "));
+		assert.equal(statSync(records[0]!).mode & 0o077, 0);
+		assert.equal(statSync(dirname(records[0]!)).mode & 0o077, 0);
+	});
+
+	test("is sent only to the helper that gave it: host detach through another refuses and asks nobody", async () => {
+		const vm = await vmHost();
+		const image = join(vm.images, "disk-1.img");
+		assert.equal((await attachDisk(vm, image)).status, "restored");
+		const other = await startStandInMountHelper({
+			root: join(vm.sandbox.root, "other-helper"),
+			images: vm.images,
+			slots: vm.slots,
+			name: "other",
+			makeSlots: false,
+			onCleanup: (cleanup) => cleanups.push(cleanup),
+		});
+		vm.helper.clear();
+		const refused = await hostDetach(vm, image, other.path);
+		assert.equal(refused.code, 1);
+		assert.match(refused.out, /only that helper can detach it\. Run the detach with --mount-helper /u);
+		assert.ok(refused.out.includes(vm.helper.path), refused.out);
+		assert.deepEqual(other.ops, []);
+		assert.deepEqual(vm.helper.ops, []);
+	});
+
+	test("without Atomic's record, host detach says it holds no token, and the helper keeps the disk", async () => {
+		const vm = await vmHost();
+		const image = join(vm.images, "disk-1.img");
+		assert.equal((await attachDisk(vm, image)).status, "restored");
+		const records = readdirSync(vm.host.snapshots.imageDir, { recursive: true, encoding: "utf8" })
+			.map((name) => join(vm.host.snapshots.imageDir, name))
+			.filter((path) => statSync(path).isFile() && /"attachment"/u.test(readFileSync(path, "utf8")));
+		assert.equal(records.length, 1);
+		rmSync(records[0]!);
+		vm.helper.clear();
+		const refused = await hostDetach(vm, image);
+		assert.equal(refused.code, 1);
+		assert.match(refused.out, /Atomic holds no record of attaching it here, so it has no token to send/u);
+		assert.deepEqual(vm.helper.requests, [{ op: "detach", imageId: "disk-1" }]);
+	});
+
+	test("that Atomic can't keep makes the restore detach the disk again and go back to the previous image", async () => {
+		const vm = await vmHost();
+		const image = join(vm.images, "disk-1.img");
+		writeFileSync(image, "the previous disk");
+		// Something stands where the record goes, so the token can't be kept.
+		const recordAt = join(diskStateDir(vm.host.snapshots.imageDir, "disk-1"), DISK_ATTACHMENT_FILENAME);
+		mkdirSync(recordAt, { recursive: true });
+		const refused = await attachDisk(vm, image, true).then(
+			(report) => report,
+			(error: unknown) => error,
+		);
+		const message = isSnapshotError(refused) ? refused.message : JSON.stringify(refused);
+		assert.match(message, /so it detached the disk again/u);
+		// The detach carries the token of that attach, and the helper took it.
+		assert.deepEqual(vm.helper.ops, ["attach-disk", "detach"]);
+		assert.match(String(vm.helper.requests[1]?.attachment), /^[0-9a-f]{32}$/u);
+		assert.equal(readFileSync(image, "utf8"), "the previous disk");
+	});
+
+	test("goes back with the restore's own detach of a disk it attached, and is forgotten after", async () => {
+		const vm = await vmHost();
+		const image = join(vm.images, "disk-1.img");
+		writeFileSync(image, "a disk");
+		const kept = new Map<string, string>();
+		const controller = createSocketMountController(
+			vm.helper.path,
+			{ imageDir: vm.images, slotDir: vm.slots },
+			{
+				attachDisk: () => {},
+				diskAttachments: {
+					keep: async (imageId, attachment) => {
+						kept.set(imageId, attachment);
+					},
+					find: async (imageId) => kept.get(imageId),
+					forget: async (imageId) => {
+						kept.delete(imageId);
+					},
+				},
+			},
+		);
+		const mountPoint = join(vm.slots, "disk-1.root");
+		await controller.mount({ imagePath: image, mountPoint, format: "xfs-raw", expect: RECORD, generation: 1 });
+		const token = kept.get("disk-1");
+		assert.match(String(token), /^[0-9a-f]{32}$/u);
+		await controller.unmount({ imagePath: image, mountPoint, format: "xfs-raw" });
+		assert.deepEqual(vm.helper.requests.at(-1), { op: "detach", imageId: "disk-1", attachment: token });
+		assert.equal(kept.size, 0);
+	});
+
+	test("isn't asked of a helper that gives none: the restore keeps no record, and host detach names the image alone", async () => {
+		const vm = await vmHost({ legacyDisks: true });
+		const image = join(vm.images, "disk-1.img");
+		assert.equal((await attachDisk(vm, image)).status, "restored");
+		assert.deepEqual(filesHolding(vm.host.snapshots.imageDir, '"attachment"'), []);
+		vm.helper.clear();
+		const detached = await hostDetach(vm, image);
+		assert.equal(detached.code, 0, detached.out);
+		assert.deepEqual(vm.helper.requests, [{ op: "detach", imageId: "disk-1" }]);
 	});
 });

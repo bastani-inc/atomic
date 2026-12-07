@@ -47,10 +47,12 @@ import {
 	detachMountHelperImage,
 	type MountHelperCheckpoint,
 	mountHelperFoldersOf,
+	mountHelperImageId,
 	openMountHelperCheckpoint,
 	platformImageFormat,
 	releaseMountHelperCheckpoint,
 } from "./image-platform.js";
+import { diskStateDir, mountHelperSocketAsReached, readDiskAttachment, removeDiskAttachment } from "./markers.js";
 import { shellWord } from "./private-state.js";
 import { readSecretScanValues } from "./secret-scan.js";
 import {
@@ -246,20 +248,54 @@ export async function releaseSnapshotBaseCheckpoint(
 
 /**
  * Asks the mount helper to detach the image `imagePath` (`<mountHelperImageDir>/<imageId>.img`), for example to clean
- * up after a host run that was killed. `alreadyDetached` is true when the helper had nothing attached for it, so
- * running it again is safe.
+ * up after a host run that was killed. A virtual machine's disk that a restore here attached (`--attach-disk`) is
+ * detached with the token the helper gave for that attach, kept in Atomic's record of the disk, and only through the
+ * helper that gave it; the record goes once the helper has let the disk go. `alreadyDetached` is true when the helper
+ * had nothing attached for it, so running it again is safe.
  */
 export async function detachSnapshotImage(
 	options: InternalSnapshotHostOptions & { readonly imagePath: string },
 ): Promise<{ readonly detached: true; readonly alreadyDetached: boolean }> {
 	const config = await hostConfig(options);
 	const socketPath = requireMountHelper(config);
-	const { alreadyDetached } = await detachMountHelperImage(
-		socketPath,
-		mountHelperFoldersOf(config),
-		options.imagePath,
-		options.signal,
-	);
+	const folders = mountHelperFoldersOf(config);
+	const stateDir = diskStateDir(config.imageDir, mountHelperImageId(options.imagePath, folders));
+	const record = await readDiskAttachment(stateDir);
+	if (record !== undefined && record.mountHelper.socket !== mountHelperSocketAsReached(socketPath)) {
+		// The token is the helper's that gave it: it is never sent to another one.
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message:
+				`Atomic attached "${options.imagePath}" as a virtual machine's disk through the mount helper at "${record.mountHelper.socket}", ` +
+				`and only that helper can detach it. Run the detach with --mount-helper ${shellWord(record.mountHelper.socket)}.`,
+			retryable: false,
+		});
+	}
+	let alreadyDetached: boolean;
+	try {
+		({ alreadyDetached } = await detachMountHelperImage(
+			socketPath,
+			folders,
+			options.imagePath,
+			options.signal,
+			record?.attachment,
+		));
+	} catch (error) {
+		if (record === undefined && error instanceof SnapshotError && error.helperCode === "other-owner") {
+			throw new SnapshotError({
+				code: error.code,
+				helperCode: error.helperCode,
+				message:
+					`The mount helper detaches "${options.imagePath}" only with the token of the attach that holds it (other-owner), and ` +
+					`Atomic holds no record of attaching it here, so it has no token to send. The helper keeps the disk until it is ` +
+					`detached with that token, or released on the helper itself.`,
+				retryable: false,
+				cause: error,
+			});
+		}
+		throw error;
+	}
+	if (record !== undefined) await removeDiskAttachment(stateDir);
 	return { detached: true, alreadyDetached };
 }
 
