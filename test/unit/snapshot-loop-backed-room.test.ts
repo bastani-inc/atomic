@@ -210,6 +210,12 @@ describe.runIf(process.platform === "linux")("room checks for an image folder st
 		stub.mountInfo = "22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw";
 		stub.backing.set("/sys/dev/block/8:1/dev", "8:1");
 		assert.equal(await mergedDiffRoom(folder, measured), measured, "a disk of its own");
+		// btrfs can span devices its mount doesn't name: a folder on btrfs isn't merged into, though its room checks
+		// still count the loop file the mount names.
+		stub.mountInfo = `22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n98 22 0:51 / ${folder} rw - btrfs /dev/loop7 rw`;
+		stub.backing.set("/sys/block/loop7/loop/backing_file", join(disk, "images.btrfs"));
+		assert.equal(await mergedDiffRoom(folder, measured), undefined, "btrfs");
+		assert.equal((await measureImageHostSpace(folder, 8 * GiB)).loopFile, join(disk, "images.btrfs"));
 		// A disk whose entry can't be seen may be a loop device under another name.
 		stub.backing.delete("/sys/dev/block/8:1/dev");
 		assert.equal(await mergedDiffRoom(folder, measured), undefined, "a disk whose entry can't be seen");

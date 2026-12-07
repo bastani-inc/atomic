@@ -2340,13 +2340,15 @@ export async function loopBackingFile(dir: string): Promise<string | undefined> 
  * the mount table or the loop device's backing file can't be read. A mount is on a loop device, or a partition of one,
  * when its source names one (`/dev/loopN` or `/dev/loopNpM`, which btrfs shows though its device number is its own),
  * when its device number is a loop device's (major 7), or when the device behind its number is one. A block device
- * whose entry under `/sys/dev/block` can't be read is unknown.
+ * whose entry under `/sys/dev/block` can't be read is unknown. `fsType` is the mount's file system type.
  */
-async function readLoopBacking(dir: string): Promise<{ readonly file?: string } | undefined> {
+async function readLoopBacking(dir: string): Promise<{ readonly file?: string; readonly fsType?: string } | undefined> {
 	if (process.platform !== "linux") return {};
 	try {
 		const target = await realpath(dir).catch(() => resolve(dir));
-		let holder: { readonly mountPoint: string; readonly device: string; readonly source: string } | undefined;
+		let holder:
+			| { readonly mountPoint: string; readonly device: string; readonly fsType: string; readonly source: string }
+			| undefined;
 		for (const line of (await readFile("/proc/self/mountinfo", "utf8")).split("\n")) {
 			const separator = line.indexOf(" - ");
 			if (separator < 0) continue;
@@ -2356,7 +2358,8 @@ async function readLoopBacking(dir: string): Promise<{ readonly file?: string } 
 				continue;
 			// The deepest mount holds `dir`; of mounts at one folder, the one listed last is on top.
 			if (holder !== undefined && holder.mountPoint.length > mountPoint.length) continue;
-			holder = { mountPoint, device: fields[2] ?? "", source: line.slice(separator + 3).split(" ")[1] ?? "" };
+			const [fsType = "", source = ""] = line.slice(separator + 3).split(" ");
+			holder = { mountPoint, device: fields[2] ?? "", fsType, source };
 		}
 		if (holder === undefined) return undefined;
 		const named = holder.source.match(/^\/dev\/(loop\d+)(?:p\d+)?$/u);
@@ -2367,7 +2370,7 @@ async function readLoopBacking(dir: string): Promise<{ readonly file?: string } 
 			const device = holder.device.match(/^(\d+):\d+$/u);
 			if (!device) return undefined;
 			// Device number 0 is no block device (tmpfs, overlay; btrfs, whose loop device its source names).
-			if (device[1] === "0") return {};
+			if (device[1] === "0") return { fsType: holder.fsType };
 			const node = `/sys/dev/block/${holder.device}`;
 			const missing = (error: unknown) => {
 				if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
@@ -2383,10 +2386,10 @@ async function readLoopBacking(dir: string): Promise<{ readonly file?: string } 
 				if (device[1] === LOOP_MAJOR) return undefined;
 				// A partition whose disk is a loop device, though no loop entry says which file holds it.
 				const disk = await readFile(`${node}/../dev`, "utf8").catch(missing);
-				return disk?.trim().startsWith(`${LOOP_MAJOR}:`) ? undefined : {};
+				return disk?.trim().startsWith(`${LOOP_MAJOR}:`) ? undefined : { fsType: holder.fsType };
 			}
 		}
-		return backing.trim().length > 0 ? { file: backing.trim() } : undefined;
+		return backing.trim().length > 0 ? { file: backing.trim(), fsType: holder.fsType } : undefined;
 	} catch {
 		return undefined;
 	}
@@ -2510,7 +2513,8 @@ export async function assertSaveRoom(
  * `scratchDir`: no more than `measuredWrites`, what `assertSaveRoom` measured the save may write, and no more than
  * leaves `IMAGE_HOST_SPARE_BYTES` free on the disk holding `scratchDir`, and on every disk holding a loop file that
  * folder's file system is kept in, however deep. Undefined when a disk can't be measured, when it can't be told
- * whether a file system is kept in a file, or when there's no such room: the diff isn't merged then.
+ * whether a file system is kept in a file, when one of them is btrfs (which can span devices its mount doesn't name),
+ * or when there's no such room: the diff isn't merged then.
  */
 export async function mergedDiffRoom(scratchDir: string, measuredWrites: number): Promise<number | undefined> {
 	let dir = await nearestExistingDir(scratchDir);
@@ -2522,6 +2526,8 @@ export async function mergedDiffRoom(scratchDir: string, measuredWrites: number)
 		seen.add(dir);
 		const [st, loop] = await Promise.all([statfs(dir).catch(() => undefined), readLoopBacking(dir)]);
 		if (st === undefined || loop === undefined) return undefined;
+		// The mount table names one device of a btrfs file system, which can span others it doesn't name.
+		if (loop.fsType === "btrfs") return undefined;
 		freeBytes = Math.min(freeBytes, Number(st.bavail) * Number(st.bsize));
 		if (loop.file === undefined) break;
 		// The folder that holds the loop file itself: one that's gone can't be measured, and its parent may be another disk.
