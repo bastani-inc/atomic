@@ -759,12 +759,12 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 
 	test("waits for Git, and forces past the caller's own shells, when only standard output says busy", async () => {
 		const dir = makeTempDir();
-		fakes.queue("hdiutil", [...Array.from({ length: 5 }, () => BUSY_ON_STDOUT), { code: 0 }]);
+		queueDetaches([...Array.from({ length: 5 }, () => BUSY_ON_STDOUT), { code: 0 }]);
 		fakes.respond("lsof", { stdout: lsofListing([[300, "git"]]) });
 		assert.equal(await createDefaultMountController("darwin").unmount(context(dir)), undefined);
 		assert.deepEqual(waits.delays, [1000, 2000, 4000, 2000, 2000]);
 
-		fakes.queue("hdiutil", [...Array.from({ length: 4 }, () => BUSY_ON_STDOUT), { code: 0 }]);
+		queueDetaches([...Array.from({ length: 4 }, () => BUSY_ON_STDOUT), { code: 0 }]);
 		fakes.respond("lsof", { stdout: lsofListing([[101, "zsh"]]) });
 		assert.deepEqual(
 			await createDefaultMountController("darwin").unmount({ ...context(dir), forceWhenOnlyHeldBy: [101] }),
@@ -841,7 +841,7 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 		test(`stops ${what} as soon as it is stopped`, { timeout: 20_000 }, async () => {
 			const dir = makeTempDir();
 			const stop = new AbortController();
-			fakes.queue("hdiutil", [...replies, { sleepSeconds: 30 }]);
+			queueDetaches([...replies, { sleepSeconds: 30 }]);
 			fakes.respond("lsof", { stdout: lsofListing([[300, holder]]) });
 			const unmounting = rejection(
 				createDefaultMountController("darwin").unmount({ ...context(dir), ...options, signal: stop.signal }),
@@ -849,7 +849,7 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 			// The fake records a run before it starts to wait.
 			await vi.waitFor(
 				() => {
-					const calls = fakes.callsTo("hdiutil");
+					const calls = detachRuns();
 					assert.equal(calls.length, replies.length + 1);
 					assert.equal(calls.at(-1)!.includes("-force"), forced);
 				},
@@ -870,10 +870,8 @@ posixDescribe("the working folder of Atomic around a macOS detach", () => {
 		process.chdir(started);
 	});
 
-	// On macOS a process can't read its own working folder while it can't enter the folder above it (`process.cwd()`
-	// fails with EACCES), so only the fake hdiutil elsewhere can set this up.
-	test.skipIf(process.getuid?.() === 0 || process.platform === "darwin")(
-		`leaves a worktree whose parent folder it can't enter for the temporary folder, and goes back in on the next mount${process.platform === "darwin" ? " (skipped on macOS, where a process can't read its working folder then)" : ""}`,
+	test.skipIf(process.getuid?.() === 0)(
+		"leaves a worktree whose parent folder it can't enter for the temporary folder, and goes back in on the next mount; on macOS, where it can't read its working folder then, detaches where it is",
 		async () => {
 			const dir = makeTempDir();
 			const parent = join(dir, "locked");
@@ -884,7 +882,12 @@ posixDescribe("the working folder of Atomic around a macOS detach", () => {
 			const controller = createDefaultMountController("darwin");
 			try {
 				await controller.unmount({ ...context(dir), mountPoint });
-				assert.equal(process.cwd(), realpathSync(tmpdir()));
+				if (process.platform === "darwin") {
+					// process.cwd() fails with EACCES (uv_cwd) there: the detach went ahead without moving.
+					assert.throws(() => process.cwd(), { code: "EACCES" });
+				} else {
+					assert.equal(process.cwd(), realpathSync(tmpdir()));
+				}
 			} finally {
 				chmodSync(parent, 0o700);
 			}
