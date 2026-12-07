@@ -756,17 +756,19 @@ describe("detaching a macOS worktree image", () => {
 			assert.deepEqual(stoppedCalls.slice(1), [`detach ${stoppedFolder}`]);
 			assert.equal(existsSync(stoppedFolder), false);
 
-			// A Linux image isn't checked this way.
-			assert.equal(
-				await detachedImageShowsListing(
-					imagePath,
-					"xfs-raw",
-					marker.worktreeListingDigest,
-					marker.imageStamp,
+			// Only Linux attaches a Linux image (read-only loop mount, tested on real images in the loopback XFS job).
+			if (process.platform !== "linux") {
+				assert.equal(
+					await detachedImageShowsListing(
+						imagePath,
+						"xfs-raw",
+						marker.worktreeListingDigest,
+						marker.imageStamp,
+						undefined,
+					),
 					undefined,
-				),
-				undefined,
-			);
+				);
+			}
 		},
 	);
 

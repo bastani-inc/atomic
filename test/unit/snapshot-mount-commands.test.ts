@@ -227,7 +227,7 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 		await controller.mount({ imagePath, mountPoint, format: "xfs-raw" });
 
 		assert.ok(statSync(mountPoint).isDirectory());
-		assert.deepEqual(calls(), [["mount", "-o", "loop,nouuid,nosuid,nodev,noatime", imagePath, mountPoint]]);
+		assert.deepEqual(calls(), [["mount", "-w", "-o", "loop,nouuid,nosuid,nodev,noatime", imagePath, mountPoint]]);
 	});
 
 	test("reports refused privileged commands as privilege errors, a tool sudo can't find as missing-tool, and other failures as io", async () => {

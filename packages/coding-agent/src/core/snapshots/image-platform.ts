@@ -55,6 +55,7 @@ import { processStartTokenAsync } from "../process-start-token.js";
 import {
 	findPrivilegedProgram,
 	findProgram,
+	LINUX_SYSTEM_FOLDERS,
 	missingToolsError,
 	windowsPowerShell,
 	windowsSystem32,
@@ -1367,6 +1368,21 @@ async function runLinuxPrivileged(
 	signal?: AbortSignal,
 	cwd?: string,
 ): Promise<CommandResult> {
+	const res = await runLinuxPrivilegedCommand(command, args, action, signal, cwd);
+	if (res.exitCode !== 0) {
+		throw await linuxCommandFailure(action, res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`);
+	}
+	return res;
+}
+
+/** Runs `command` as root, as `runLinuxPrivileged` does, and returns what it did whatever its exit status. */
+async function runLinuxPrivilegedCommand(
+	command: string,
+	args: readonly string[],
+	action: string,
+	signal?: AbortSignal,
+	cwd?: string,
+): Promise<CommandResult> {
 	const prefix = await linuxNeedsPrivilegePrefix();
 	if (prefix === null) {
 		throw linuxPrivilegesError(action);
@@ -1376,11 +1392,7 @@ async function runLinuxPrivileged(
 	if (program === undefined) throw await missingToolsError([command]);
 	const cmd = prefix.length > 0 ? prefix[0]! : program;
 	const fullArgs = prefix.length > 0 ? [...prefix.slice(1), program, ...args] : [...args];
-	const res = await runCommandAsync(cmd, fullArgs, { signal, ...(cwd ? { cwd } : {}) });
-	if (res.exitCode !== 0) {
-		throw await linuxCommandFailure(action, res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`);
-	}
-	return res;
+	return await runCommandAsync(cmd, fullArgs, { signal, ...(cwd ? { cwd } : {}) });
 }
 
 /** The error for a privileged Linux command that failed with `detail`. */
@@ -1794,52 +1806,6 @@ async function assertLinuxCanMount(): Promise<void> {
 	})();
 	const blocker = await linuxMountCheck;
 	if (blocker) throw blocker;
-}
-
-/** The file behind the loop device mounted at `mountPoint` (the last mount there), or `undefined`. */
-async function linuxLoopBackingFile(mountPoint: string): Promise<string | undefined> {
-	const target = await realpath(mountPoint).catch(() => resolve(mountPoint));
-	const mountInfo = await readFile("/proc/self/mountinfo", "utf8").catch(() => "");
-	let device: string | undefined;
-	for (const line of mountInfo.split("\n")) {
-		const parts = line.split(" ");
-		if (parts[4]?.replace(/\\040/gu, " ") !== target) continue;
-		const separator = parts.indexOf("-");
-		device = separator >= 0 ? parts[separator + 2] : undefined;
-	}
-	const loop = device?.match(/^\/dev\/(loop\d+)$/u)?.[1];
-	if (loop === undefined) return undefined;
-	const backing = (await readFile(`/sys/block/${loop}/loop/backing_file`, "utf8").catch(() => "")).trim();
-	return backing === "" ? undefined : backing;
-}
-
-/**
- * Makes the built-in Linux mount of `imagePath` at `mountPoint` read-only, so nothing can write the
- * worktree until it is detached. Returns false when that image isn't what is mounted there, this isn't
- * Linux, or a program holds a file open for writing (the kernel then refuses and the mount stays writable).
- */
-export async function remountLinuxReadOnly(
-	mountPoint: string,
-	imagePath: string,
-	signal?: AbortSignal,
-): Promise<boolean> {
-	if (process.platform !== "linux") return false;
-	const [backing, image] = await Promise.all([
-		linuxLoopBackingFile(mountPoint),
-		realpath(imagePath).catch(() => undefined),
-	]);
-	if (backing === undefined || backing !== image) return false;
-	try {
-		await runLinuxPrivileged("mount", ["-o", "remount,ro", mountPoint], `make "${mountPoint}" read-only`, signal);
-		return true;
-	} catch {
-		return false;
-	}
-}
-
-/** Makes a built-in Linux mount that `remountLinuxReadOnly` made read-only writable again. */
-export async function remountLinuxReadWrite(mountPoint: string): Promise<void> {
-	await runLinuxPrivileged("mount", ["-o", "remount,rw", mountPoint], `make "${mountPoint}" writable again`);
 }
 
 const LINUX_THAW_TIMEOUT_MS = 30_000;
@@ -2645,10 +2611,14 @@ function createLinuxMountController(): SnapshotMountController {
 
 		async mount({ imagePath, mountPoint, signal }) {
 			await assertLinuxCanMount();
+			// Linux would mount the same file system twice while a read-only check of the image is still mounted.
+			await assertNoReadOnlyCheckMounted(imagePath, signal);
 			await mkdir(mountPoint, { recursive: true });
+			// Read-write or not at all: `mount -o loop` would otherwise mount the worktree read-only on a read-only loop
+			// device of the image that is still there.
 			await runLinuxPrivileged(
 				"mount",
-				["-o", "loop,nouuid,nosuid,nodev,noatime", imagePath, mountPoint],
+				["-w", "-o", "loop,nouuid,nosuid,nodev,noatime", imagePath, mountPoint],
 				`mount "${imagePath}" at "${mountPoint}"`,
 				signal,
 			);
@@ -3323,7 +3293,9 @@ export function windowsReclaimReadOnlyCheckScript(imagePath: string, folder: str
 
 /** Whether this machine can attach a detached worktree image of `format` read-only (see `attachImageReadOnly`). */
 export function attachesReadOnly(format: WorktreeImageFormat): boolean {
-	return format === "apfs-sparseimage" || format === "vhdx-ntfs";
+	return (
+		format === "apfs-sparseimage" || format === "vhdx-ntfs" || (format === "xfs-raw" && process.platform === "linux")
+	);
 }
 
 /**
@@ -3331,42 +3303,62 @@ export function attachesReadOnly(format: WorktreeImageFormat): boolean {
  * instead of going on as if nothing were attached, and the message says how to detach it.
  */
 export class ReadOnlyCheckLeftAttached extends SnapshotError {
+	readonly state: "attached" | "unknown" | "other" | "loop";
+
 	/**
 	 * `attached`: the check attached the image there and couldn't detach it. `unknown`: Atomic can't tell whether the
 	 * image is attached (an attach that failed part way, or a state the system didn't report), so it stops instead.
+	 * `other` (Linux): something that isn't a read-only check of the image is mounted at the check's folder. `loop`
+	 * (Linux): the check set up the loop device `device` for the image and couldn't free it; nothing is mounted.
 	 */
 	constructor(
 		imagePath: string,
 		format: WorktreeImageFormat,
 		folder: string,
 		cause: unknown,
-		state: "attached" | "unknown" = "attached",
+		state: "attached" | "unknown" | "other" | "loop" = "attached",
+		device?: string,
 	) {
 		const detail = (cause instanceof Error ? cause.message : String(cause)).trim().replace(/\.?$/u, ".");
 		// On macOS a state that couldn't be read doesn't show where the image is attached: `hdiutil info` lists its device.
 		const detach =
 			format === "vhdx-ntfs"
 				? `Dismount-DiskImage -ImagePath ${quoteShellWord(imagePath, "win32")}`
-				: state === "unknown"
-					? "hdiutil detach DEVICE"
-					: `hdiutil detach -force ${quoteShellWord(folder)}`;
+				: format === "apfs-sparseimage"
+					? state === "unknown"
+						? "hdiutil detach DEVICE"
+						: `hdiutil detach -force ${quoteShellWord(folder)}`
+					: `sudo umount ${quoteShellWord(folder)}`;
 		const where = format === "vhdx-ntfs" ? "" : ` at "${folder}"`;
 		const look =
-			format === "vhdx-ntfs" ? `Get-DiskImage -ImagePath ${quoteShellWord(imagePath, "win32")}` : "hdiutil info";
+			format === "vhdx-ntfs"
+				? `Get-DiskImage -ImagePath ${quoteShellWord(imagePath, "win32")}`
+				: format === "apfs-sparseimage"
+					? "hdiutil info"
+					: `findmnt ${quoteShellWord(folder)}`;
 		super({
 			code: "busy",
 			message:
-				state === "attached"
-					? `Atomic attached the worktree image "${imagePath}" read-only${where} to check its files, and couldn't ` +
-						`detach it again: ${detail} Close any program using it, detach it with \`${detach}\`, then run the ` +
-						"command again."
-					: `Atomic couldn't tell whether the worktree image "${imagePath}" is attached, while checking its files ` +
-						`read-only${where}: ${detail} See whether it is attached with \`${look}\`; if it is, detach it with ` +
-						`\`${detach}\`${format === "apfs-sparseimage" ? ", DEVICE being the one that command lists for the image" : ""}. ` +
-						"Then run the command again.",
+				state === "loop"
+					? `Atomic set up the loop device ${device ?? "DEVICE"} to check the worktree image "${imagePath}" ` +
+						`read-only, and couldn't free it again: ${detail} Free it with \`sudo losetup --detach ` +
+						`${quoteShellWord(device ?? "DEVICE")}\`, then run the command again.`
+					: state === "other"
+						? `Something is mounted at "${folder}", a folder Atomic checks the worktree image "${imagePath}" in, ` +
+							`and it isn't a read-only check of that image: ${detail} See what it is with \`${look}\`, unmount ` +
+							`it with \`${detach}\` once nothing needs it, then run the command again.`
+						: state === "attached"
+							? `Atomic attached the worktree image "${imagePath}" read-only${where} to check its files, and couldn't ` +
+								`detach it again: ${detail} Close any program using it, detach it with \`${detach}\`, then run the ` +
+								"command again."
+							: `Atomic couldn't tell whether the worktree image "${imagePath}" is attached, while checking its files ` +
+								`read-only${where}: ${detail} See whether it is attached with \`${look}\`; if it is, detach it with ` +
+								`\`${detach}\`${format === "apfs-sparseimage" ? ", DEVICE being the one that command lists for the image" : ""}. ` +
+								"Then run the command again.",
 			retryable: false,
 			cause,
 		});
+		this.state = state;
 	}
 }
 
@@ -3390,7 +3382,7 @@ export class ImageAttachedElsewhere extends SnapshotError {
 	}
 }
 
-/** Detaches a macOS read-only check of `imagePath` at `folder`; throws unless the detach is confirmed. */
+/** Detaches a macOS or Linux read-only check of `imagePath` at `folder`; throws unless the detach is confirmed. */
 export async function detachReadOnlyCheck(
 	imagePath: string,
 	format: WorktreeImageFormat,
@@ -3405,31 +3397,59 @@ export async function detachReadOnlyCheck(
 		}
 		return;
 	}
-	throw new Error(`Atomic has no read-only check of the ${format} image "${imagePath}" to detach at "${folder}".`);
+	await runLinuxSystemTool("umount", [folder], `detach the read-only check of "${imagePath}"`);
 }
 
 /**
- * What a macOS read-only check's folder shows: `bare` when it is a plain folder on the volume that holds
- * it, `mounted` when it shows another volume, `unknown` when that can't be read. Only `bare` lets a caller go on.
+ * What a read-only check's folder shows on macOS and Linux: `bare` when it is a plain folder on the volume that holds
+ * it, `mounted` when it shows another volume (on Linux also when anything is mounted at it, such as a bind mount of a
+ * folder on the same volume), `unknown` when that can't be read. Only `bare` lets a caller go on.
  */
 export async function readOnlyCheckFolderState(folder: string): Promise<"bare" | "mounted" | "unknown"> {
 	try {
-		const [shown, holder] = await Promise.all([
+		const [shown, holder, mounts] = await Promise.all([
 			lstat(folder, { bigint: true }),
 			stat(dirname(folder), { bigint: true }),
+			process.platform === "linux" ? linuxMountsAt(folder) : [],
 		]);
-		if (!shown.isDirectory()) return "unknown";
-		return shown.dev === holder.dev ? "bare" : "mounted";
+		if (!shown.isDirectory() || mounts === undefined) return "unknown";
+		return shown.dev === holder.dev && mounts.length === 0 ? "bare" : "mounted";
 	} catch {
 		return "unknown";
 	}
 }
 
 /**
+ * The mounts at `folder` in this process's Linux mount table (`/proc/self/mountinfo`), each with its options, file
+ * system type and source; `undefined` when the table or the folder's path can't be read.
+ */
+async function linuxMountsAt(
+	folder: string,
+): Promise<{ readonly options: string; readonly fsType: string; readonly source: string }[] | undefined> {
+	const [at, mountInfo] = await Promise.all([
+		realpath(folder).catch(() => undefined),
+		readFile("/proc/self/mountinfo", "utf8").catch(() => undefined),
+	]);
+	if (at === undefined || mountInfo === undefined) return undefined;
+	return mountInfo.split("\n").flatMap((line) => {
+		const separator = line.indexOf(" - ");
+		if (separator < 0) return [];
+		const fields = line.slice(0, separator).split(" ");
+		const mountPoint = fields[4]?.replace(/\\([0-7]{3})/gu, (_, octal: string) =>
+			String.fromCharCode(Number.parseInt(octal, 8)),
+		);
+		if (mountPoint !== at) return [];
+		const [fsType = "", source = ""] = line.slice(separator + 3).split(" ");
+		return [{ options: fields[5] ?? "", fsType, source }];
+	});
+}
+
+/**
  * Detaches and removes a check folder a killed process left beside `imagePath`, when what it shows is that image's
- * check: on macOS whatever is mounted at the folder (only a check mounts there), on Windows only when the
- * volume mounted there is `imagePath`'s disk. Removes the folder only once it is confirmed to show no volume, and only
- * when empty; anything else is left as it is. Returns whether the folder is gone.
+ * check: on macOS whatever is mounted at the folder (only a check mounts there), on Linux only a read-only loop mount
+ * that reads the file at `imagePath` (see `linuxCheckMountReads`), on Windows only when the volume mounted there is
+ * `imagePath`'s disk. Removes the folder only once it is confirmed to show no volume, and only when empty; anything
+ * else is left as it is. Returns whether the folder is gone.
  */
 export async function reclaimReadOnlyCheck(
 	imagePath: string,
@@ -3450,7 +3470,7 @@ export async function reclaimReadOnlyCheck(
 		state = answer === "BARE" ? "bare" : answer === "OTHER" ? "other" : "unknown";
 	} else {
 		state = await readOnlyCheckFolderState(folder);
-		if (state === "mounted") {
+		if (state === "mounted" && (format !== "xfs-raw" || (await linuxCheckMountReads(folder, imagePath)))) {
 			await detachReadOnlyCheck(imagePath, format, folder).catch(() => undefined);
 			state = await readOnlyCheckFolderState(folder);
 		}
@@ -3460,6 +3480,29 @@ export async function reclaimReadOnlyCheck(
 		() => true,
 		() => false,
 	);
+}
+
+/**
+ * Whether the only mount at the Linux check folder `folder` is what a read-only check of `imagePath` attaches there: a
+ * read-only XFS mount of a loop device that reads the file at `imagePath` (same device and inode), read-only. `false`
+ * whenever that can't be shown.
+ */
+async function linuxCheckMountReads(folder: string, imagePath: string): Promise<boolean> {
+	const [mounts, file] = await Promise.all([
+		linuxMountsAt(folder),
+		readBackingFileStamp(imagePath).catch(() => undefined),
+	]);
+	if (mounts?.length !== 1 || file === undefined) return false;
+	const mount = mounts[0]!;
+	if (!mount.options.split(",").includes("ro") || mount.fsType !== "xfs" || !/^\/dev\/loop\d+$/u.test(mount.source)) {
+		return false;
+	}
+	const reads = await runLinuxSystemTool(
+		"losetup",
+		["--list", "--noheadings", "--raw", "--output", "BACK-MAJ:MIN,BACK-INO,RO", mount.source],
+		`read which file "${mount.source}" reads`,
+	).catch(() => undefined);
+	return reads !== undefined && loopReads(reads.stdout, file);
 }
 
 /**
@@ -3480,6 +3523,152 @@ export async function reclaimStaleReadOnlyChecks(imagePath: string, format: Work
 			return true;
 		},
 	});
+}
+
+/** How long a mount of a Linux worktree image waits for a read-only loop device of it to go away. */
+const LINUX_READ_ONLY_LOOP_WAIT_MS = 10_000;
+
+/** The least time one listing of the loop devices gets to answer, also as the wait runs out. */
+const LINUX_LOOP_LISTING_MS = 2_000;
+
+/**
+ * The read-only loop devices that read the file at `imagePath` (same device and inode, whatever name they were set up
+ * with, such as another hard link), as `/dev/loopN`, from the system's `losetup`. None when there is no file there.
+ */
+async function linuxReadOnlyLoopDevicesOf(imagePath: string, signal?: AbortSignal): Promise<readonly string[]> {
+	let file: BackingFileStatStamp;
+	try {
+		file = await readBackingFileStamp(imagePath);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return [];
+		throw error;
+	}
+	const listed = await runLinuxSystemTool(
+		"losetup",
+		["--list", "--noheadings", "--raw", "--output", "NAME,BACK-MAJ:MIN,BACK-INO,RO"],
+		`list the loop devices that read "${imagePath}"`,
+		signal,
+	);
+	return listed.stdout.split("\n").flatMap((line) => {
+		const [name = "", ...identity] = line.trim().split(/\s+/u);
+		return name !== "" && loopReads(identity.join(" "), file) ? [name] : [];
+	});
+}
+
+/**
+ * Refuses to mount the Linux worktree image at `imagePath` while a read-only check of it may still be mounted beside
+ * it (`ReadOnlyCheckLeftAttached`): Linux would mount the same file system a second time, writable. A check that a
+ * killed process left is reclaimed first. It also waits, for up to `LINUX_READ_ONLY_LOOP_WAIT_MS`, while a read-only
+ * loop device still reads the image file (by device and inode): Linux frees a check's loop device in the background a moment after the check ends,
+ * and until then `mount -o loop` takes that device and mounts the worktree read-only. One that stays is refused with
+ * `busy`. A stop of `signal` ends the wait.
+ */
+export async function assertNoReadOnlyCheckMounted(imagePath: string, signal?: AbortSignal): Promise<void> {
+	await reclaimStaleReadOnlyChecks(imagePath, "xfs-raw");
+	const dir = dirname(imagePath);
+	// Only a folder that is confirmed gone, or confirmed to show nothing, lets the mount go on.
+	const cantTell = (folder: string, error: unknown) =>
+		new ReadOnlyCheckLeftAttached(
+			imagePath,
+			"xfs-raw",
+			folder,
+			new Error("Atomic can't read whether a read-only check of the image is still mounted there.", {
+				cause: error,
+			}),
+			"unknown",
+		);
+	let names: string[];
+	try {
+		names = await readdir(dir);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return;
+		throw cantTell(join(dir, `${READ_ONLY_CHECK_FOLDER_PREFIX}*`), error);
+	}
+	for (const name of names) {
+		if (!name.startsWith(READ_ONLY_CHECK_FOLDER_PREFIX)) continue;
+		const folder = join(dir, name);
+		let entry: Stats;
+		try {
+			entry = await lstat(folder);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code === "ENOENT") continue;
+			throw cantTell(folder, error);
+		}
+		if (!entry.isDirectory()) continue;
+		const state = await readOnlyCheckFolderState(folder);
+		if (state === "bare") continue;
+		if (state === "mounted" && !(await linuxCheckMountReads(folder, imagePath))) {
+			throw new ReadOnlyCheckLeftAttached(
+				imagePath,
+				"xfs-raw",
+				folder,
+				new Error("Atomic won't mount the image while something is mounted there."),
+				"other",
+			);
+		}
+		throw new ReadOnlyCheckLeftAttached(
+			imagePath,
+			"xfs-raw",
+			folder,
+			new Error("A read-only check of the image may still be mounted there, so Atomic won't mount the image again."),
+			state === "mounted" ? "attached" : "unknown",
+		);
+	}
+	const deadline = performance.now() + LINUX_READ_ONLY_LOOP_WAIT_MS;
+	// The devices the last listing that went through found.
+	let seen: readonly string[] | undefined;
+	for (;;) {
+		// Loop devices that other processes set up or free while they are listed can make one listing fail (a device
+		// gone mid-read answers ENODEV): it is read again until the wait runs out. A listing that hangs ends then too,
+		// with at least LINUX_LOOP_LISTING_MS to answer.
+		signal?.throwIfAborted();
+		let readOnly: readonly string[] | undefined;
+		let unreadable: unknown;
+		const listingDeadline = createTimeoutSignal(
+			Math.max(LINUX_LOOP_LISTING_MS, Math.ceil(deadline - performance.now())),
+		);
+		try {
+			readOnly = await linuxReadOnlyLoopDevicesOf(
+				imagePath,
+				signal ? AbortSignal.any([signal, listingDeadline.signal]) : listingDeadline.signal,
+			);
+		} catch (error) {
+			signal?.throwIfAborted();
+			unreadable = error ?? new Error("losetup gave no answer.");
+		} finally {
+			listingDeadline.clear();
+		}
+		signal?.throwIfAborted();
+		if (readOnly?.length === 0) return;
+		if (readOnly !== undefined) seen = readOnly;
+		if (performance.now() >= deadline) {
+			// Loop devices that can't be listed at all may hold the image: nothing goes on, neither a mount nor what a
+			// restore does before it.
+			if (seen === undefined) {
+				const detail = (unreadable instanceof Error ? unreadable.message : String(unreadable)).trim();
+				throw new SnapshotError({
+					code: "busy",
+					message:
+						`Atomic couldn't list the loop devices that read the worktree image "${imagePath}" (${detail}), so it ` +
+						"won't mount the image: a read-only one would get it mounted read-only. Check with " +
+						`\`sudo losetup -j ${quoteShellWord(imagePath)}\`, then run the command again.`,
+					retryable: true,
+					cause: unreadable,
+				});
+			}
+			// What was seen, not a device to detach: by the time anyone reads this, that number may name another device.
+			throw new SnapshotError({
+				code: "busy",
+				message:
+					`A read-only loop device of the worktree image "${imagePath}" is still set up (${seen.join(", ")} when ` +
+					`Atomic looked), so Atomic won't mount the image: it would be mounted read-only. See which devices read it ` +
+					`now with \`sudo losetup -j ${quoteShellWord(imagePath)}\`, detach any that nothing uses with ` +
+					"`sudo losetup --detach`, then run the command again.",
+				retryable: true,
+			});
+		}
+		await sleepFor(100, signal ? { signal } : undefined);
+	}
 }
 
 /**
@@ -3636,15 +3825,24 @@ export interface ReadOnlyAttach {
 /**
  * Attaches the detached worktree image at `imagePath` read-only at `folder` (an empty folder only this process uses),
  * with the operating system's own tools: `hdiutil attach -readonly` on macOS, `Mount-DiskImage -Access ReadOnly` on
- * Windows. Returns where its files show and the function that detaches it again, which throws
- * `ReadOnlyCheckLeftAttached` unless the detach is confirmed. Throws when the image can't be attached read-only (already
- * attached, refused, the tool or the privileges are missing), so a caller that needs this to prove something falls
- * back to its stricter rule; and throws `ReadOnlyCheckLeftAttached` when an attach that failed or was stopped part way
- * may have left something attached that couldn't be detached.
+ * Windows, and on Linux a read-only loop device mounted read-only (`losetup --read-only`, then `mount -t xfs -o ro`, as
+ * root or through `sudo -n`; see `LINUX_READ_ONLY_CHECK_ATTACH`). Returns where its files show and the function that
+ * detaches it again, which throws `ReadOnlyCheckLeftAttached` unless the detach is confirmed. Nothing is written to the
+ * image file: on Linux the loop device itself is read-only, and an XFS image whose log still holds writes (one detached
+ * by a crash) doesn't mount read-only, since replaying the log would write to it: then the check can't run, instead of
+ * showing the files as they were before those writes. Throws when the image can't be attached read-only (already
+ * attached on macOS or Windows, refused, the tool or the privileges are missing), so a caller that needs this to prove
+ * something falls back to its stricter rule; and throws `ReadOnlyCheckLeftAttached` when an attach that failed or was
+ * stopped part way may have left something attached that couldn't be detached.
  *
  * On Windows, `windowsSession` is a session the caller started early (see `WindowsReadOnlyCheckSession`); without it
  * the check starts its own. On macOS, `expectedFile` is the file the caller checked: when the attach fails, an image
  * `hdiutil` lists as attached is this image only when it is that file.
+ *
+ * On Linux, `expectedFile` is the file the caller checked: the image is held open while it is attached, and the loop
+ * device is mounted only once it reads that open file (same device and inode), since `losetup` opens the image by its
+ * name again. Linux lets the same file be mounted more than once, so there only a caller that has just detached the
+ * image itself can take what this shows as the image's files.
  */
 export async function attachImageReadOnly(
 	imagePath: string,
@@ -3654,7 +3852,7 @@ export async function attachImageReadOnly(
 	expectedFile?: Pick<BackingFileStatStamp, "dev" | "ino">,
 	windowsSession?: WindowsReadOnlyCheckSession,
 ): Promise<ReadOnlyAttach> {
-	// On macOS a detach counts once the folder shows no volume (the Windows script checks the image itself).
+	// On macOS and Linux a detach counts once the folder shows no volume (the Windows script checks the image itself).
 	const confirmBare = async (cause: unknown): Promise<void> => {
 		if (format === "vhdx-ntfs") return;
 		const state = await readOnlyCheckFolderState(folder);
@@ -3682,6 +3880,73 @@ export async function attachImageReadOnly(
 		await confirmBare(error);
 		throw error;
 	};
+	if (format === "xfs-raw" && process.platform === "linux") {
+		// Held open while attached, so its inode can't be freed and handed to another file before the check is done.
+		const held = await open(imagePath, "r");
+		let attached = false;
+		try {
+			const opened = await readFdStatStamp(held.fd);
+			if (expectedFile !== undefined && (opened.dev !== expectedFile.dev || opened.ino !== expectedFile.ino)) {
+				throw new Error(`"${imagePath}" is no longer the image that was detached.`);
+			}
+			// One privileged call sets up a read-only loop device for the image and mounts it only once that device reads
+			// the file opened here (same device and inode): the name may lead to another file by then, and mounting that
+			// would show its files at this folder. The device frees itself when the call ends without mounting it, and with
+			// the unmount when it is mounted. The call ignores stop signals, so a stop is acted on once it has ended.
+			const action = `attach "${imagePath}" read-only`;
+			let ran: CommandResult;
+			try {
+				ran = await runLinuxPrivilegedCommand(
+					LINUX_SYSTEM_SHELL,
+					["-c", LINUX_READ_ONLY_CHECK_ATTACH, "sh", imagePath, folder, loopIdentity(opened)],
+					action,
+					undefined,
+					"/",
+				);
+			} catch (error) {
+				return await undoPartialAttach(error);
+			}
+			const reads = ran.stdout;
+			if (ran.exitCode === LINUX_CHECK_LOOP_LEFT) {
+				throw new ReadOnlyCheckLeftAttached(
+					imagePath,
+					format,
+					folder,
+					new Error(ran.stderr.trim() || `exit ${ran.exitCode}`),
+					"loop",
+					reads.trim(),
+				);
+			}
+			if (ran.exitCode !== 0) {
+				return await undoPartialAttach(
+					await linuxCommandFailure(action, ran.stderr.trim() || reads.trim() || `exit ${ran.exitCode}`),
+				);
+			}
+			attached = true;
+			if (signal?.aborted) {
+				attached = false;
+				await detach();
+				throw signal.reason ?? new Error("Aborted");
+			}
+			if (!loopReads(reads, opened)) {
+				attached = false;
+				await detach();
+				throw new Error(`The read-only loop device at "${folder}" doesn't read "${imagePath}" as it was opened.`);
+			}
+			return {
+				root: folder,
+				detach: async () => {
+					try {
+						await detach();
+					} finally {
+						await held.close().catch(() => {});
+					}
+				},
+			};
+		} finally {
+			if (!attached) await held.close().catch(() => {});
+		}
+	}
 	if (format === "apfs-sparseimage") {
 		let res: CommandResult;
 		try {
@@ -3879,6 +4144,92 @@ async function mayStillRun(pid: number, started: string): Promise<boolean> {
 	const now = await processStartTokenAsync(pid, { fresh: pid !== process.pid }).catch(() => undefined);
 	return now === undefined || now === started;
 }
+
+/** The `MAJ:MIN` form of a Linux device number as `stat` reports it. */
+function linuxDeviceNumber(dev: string): string {
+	const number = BigInt(dev);
+	const major = ((number >> 8n) & 0xfffn) | ((number >> 32n) & ~0xfffn);
+	const minor = (number & 0xffn) | ((number >> 12n) & ~0xffn);
+	return `${major}:${minor}`;
+}
+
+/** `losetup`'s `BACK-MAJ:MIN BACK-INO RO` line for a read-only loop device that reads exactly `file`. */
+function loopIdentity(file: Pick<BackingFileStatStamp, "dev" | "ino">): string {
+	return `${linuxDeviceNumber(file.dev)} ${file.ino} 1`;
+}
+
+/**
+ * Whether `losetup`'s `BACK-MAJ:MIN BACK-INO RO` line for a loop device says it reads exactly `file` (same device and
+ * inode), read-only.
+ */
+function loopReads(losetupLine: string, file: Pick<BackingFileStatStamp, "dev" | "ino">): boolean {
+	return losetupLine.trim().split(/\s+/u).join(" ") === loopIdentity(file);
+}
+
+/**
+ * The PATH the Linux read-only check runs its root programs with (`losetup`, `mount`, `umount`): the system's own
+ * folders (`LINUX_SYSTEM_FOLDERS`), which only root can change, so a folder on the PATH Atomic or its root shell was
+ * started with can't put another program in their place.
+ */
+const LINUX_SYSTEM_PATH = LINUX_SYSTEM_FOLDERS.join(":");
+
+/**
+ * The shell the read-only check runs as root, by its path: neither sudo nor a root Atomic looks it up on a PATH. POSIX
+ * systems keep a shell there, NixOS included.
+ */
+const LINUX_SYSTEM_SHELL = "/bin/sh";
+
+/**
+ * Runs the program `name` as root (see `runLinuxPrivileged`), found only in `LINUX_SYSTEM_PATH`: `LINUX_SYSTEM_SHELL`
+ * sets that PATH and runs it, so neither the PATH Atomic was started with nor sudo's own lookup chooses it.
+ */
+async function runLinuxSystemTool(
+	name: string,
+	args: readonly string[],
+	action: string,
+	signal?: AbortSignal,
+): Promise<CommandResult> {
+	return await runLinuxPrivileged(
+		LINUX_SYSTEM_SHELL,
+		["-c", `PATH=${LINUX_SYSTEM_PATH}; export PATH; exec "$0" "$@"`, name, ...args],
+		action,
+		signal,
+		"/",
+	);
+}
+
+/** The exit status of the check's root shell when it set up a loop device and couldn't free it; it prints the device. */
+const LINUX_CHECK_LOOP_LEFT = 5;
+
+/**
+ * The privileged shell of a Linux read-only check, given the image (`$1`), the folder (`$2`) and the loop identity the
+ * image must have (`$3`, see `loopIdentity`). It sets up a read-only loop device for the image and, while it holds the
+ * device open, asks Linux to free it (`losetup --detach` on a device in use only marks it to be freed once the last
+ * user lets go): from then on, the device goes away when the shell ends unless it is mounted, and with the unmount
+ * when it is. Only then does the shell mount it read-only as XFS (without `norecovery`), and only when it reads that
+ * file. It prints the device's identity; it fails when the device reads another file, when the mount fails, or when
+ * Linux won't free the device later, which it then frees at once, or prints and exits with `LINUX_CHECK_LOOP_LEFT`
+ * when it can't. Stop signals are ignored throughout, here and in the tools it runs, so a stop can't leave a device set
+ * up with nothing to free it: the caller undoes the mount when it was stopped. Its tools come only from
+ * `LINUX_SYSTEM_PATH`.
+ */
+const LINUX_READ_ONLY_CHECK_ATTACH = [
+	"trap '' HUP INT TERM",
+	`PATH=${LINUX_SYSTEM_PATH}`,
+	"export PATH",
+	'dev=$(losetup --find --show --read-only -- "$1") || exit 1',
+	'if ! command exec 4<"$dev" || ! losetup --detach "$dev"; then',
+	"\texec 4<&-",
+	'\tlosetup --detach "$dev" && { echo "Linux would not free the loop device $dev once the check ends, so it was freed at once." >&2; exit 4; }',
+	'\techo "Neither request to free it went through." >&2',
+	'\techo "$dev"',
+	`\texit ${LINUX_CHECK_LOOP_LEFT}`,
+	"fi",
+	'id=$(losetup --list --noheadings --raw --output BACK-MAJ:MIN,BACK-INO,RO "$dev")',
+	'if [ "$(echo $id)" != "$3" ]; then echo "The loop device reads another file: $id" >&2; exit 3; fi',
+	'mount -t xfs -o ro,nouuid,nosuid,nodev,noexec "$dev" "$2" || exit',
+	'echo "$id"',
+].join("\n");
 
 /** `name (pid N)` for each `HOLDER<tab><pid><tab><name>` line, one per process (the first name found for it). */
 function windowsHolders(stdout: string): string[] {

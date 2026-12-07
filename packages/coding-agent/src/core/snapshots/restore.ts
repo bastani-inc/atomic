@@ -75,6 +75,7 @@ import {
 import {
 	assertImageHostRoom,
 	assertMountHelperTarget,
+	assertNoReadOnlyCheckMounted,
 	assignWorktreeImageIdentity,
 	type BackingFileStatStamp,
 	backingFileUnchanged,
@@ -89,8 +90,6 @@ import {
 	prepareMountFolder,
 	quoteShellWord,
 	readBackingFileStamp,
-	remountLinuxReadOnly,
-	remountLinuxReadWrite,
 	resolveMountController,
 	sameBackingFile,
 } from "./image-platform.js";
@@ -1439,6 +1438,16 @@ async function restoreSnapshotAttempt(
 			targetImagePath,
 			snapshotOptionWords(callerSurface(options)).into,
 		);
+		// While a read-only check of this Linux image may still be mounted beside it, nothing below runs: no recovery of
+		// an interrupted restore, no staging or swap, and no mount (that would mount one file system twice).
+		if (
+			localFormat === "xfs-raw" &&
+			options.mountController === undefined &&
+			options.snapshots?.mountController === undefined &&
+			!config.mountHelper
+		) {
+			await assertNoReadOnlyCheckMounted(targetImagePath, options.signal);
+		}
 		let pendingRestoreMarker = await readRestoreMarker(stateDir);
 		let targetImageStat: Awaited<ReturnType<typeof lstat>> | undefined;
 		try {
@@ -2027,38 +2036,20 @@ async function restoreSnapshotAttempt(
 					? await controller.isMounted(mountPoint, targetImagePath)
 					: false;
 			// Unmounting rewrites file system bookkeeping in the image, so the stamp check below can't tell those
-			// writes from unsaved edits, while the files can. The files only count when nothing can write them
-			// between the check and the detach: the built-in Linux mount is made read-only first (refused while a
-			// file is open for writing). Other mounts keep the stamp check.
+			// writes from unsaved edits, while the files can: with the built-in mount, the detached image's own files
+			// decide, read through a private read-only attach after the unmount, so a write that lands before the
+			// unmount is in what the check reads. The mounted worktree itself is never made read-only. Other mounts
+			// keep the stamp check.
 			const usesBuiltInMount =
 				options.mountController === undefined &&
 				options.snapshots?.mountController === undefined &&
 				!config.mountHelper;
-			const madeReadOnly =
-				wasMounted &&
-				usesBuiltInMount &&
-				options.force !== true &&
-				localMarker !== undefined &&
-				localMarker.chain === chain &&
-				localMarker.worktreeListingDigest !== undefined &&
-				(await remountLinuxReadOnly(mountPoint, targetImagePath, options.signal));
-			// Every way out that doesn't detach the worktree leaves it writable again.
-			let filesUnchangedAtUnmount = false;
-			try {
-				filesUnchangedAtUnmount =
-					madeReadOnly &&
-					(await worktreeMatchesRecordedListing(mountPoint, localMarker?.worktreeListingDigest, filesCheck));
-				if (madeReadOnly && !filesUnchangedAtUnmount) await remountLinuxReadWrite(mountPoint);
-				await controller.unmount({
-					imagePath: targetImagePath,
-					mountPoint,
-					format: localFormat,
-					signal: options.signal,
-				});
-			} catch (error) {
-				if (madeReadOnly) await remountLinuxReadWrite(mountPoint).catch(() => {});
-				throw error;
-			}
+			await controller.unmount({
+				imagePath: targetImagePath,
+				mountPoint,
+				format: localFormat,
+				signal: options.signal,
+			});
 
 			// Post-unmount live re-check: unmounting flushes any mounted filesystem page-cache writes
 			// into the backing image, and a concurrent actor may have created or modified targetImagePath
@@ -2094,9 +2085,17 @@ async function restoreSnapshotAttempt(
 			let checkedStamp: BackingFileStatStamp | undefined;
 			// Set when the image's own files, not its stamp, showed it holds the worktree's recorded generation.
 			let filesShowedCleanStamp: BackingFileStatStamp | undefined;
-			const abortKeepLocal = async (keepMessage: string): Promise<SnapshotRestoreReport> => {
+			const abortKeepLocal = async (
+				keepMessage: string,
+				options_: { readonly mountAgain?: boolean } = {},
+			): Promise<SnapshotRestoreReport> => {
 				let remountOk = true;
-				if (wasMounted && liveTargetExists) {
+				if (options_.mountAgain === false) {
+					// A read-only check of the image may still have it attached: mounting it writable now could put two views
+					// of one file system on it. Everything stays, restore.json too, until the check is detached by hand.
+					remountOk = false;
+					keepMessage += ` "${mountPoint}" isn't mounted again until the image is detached as above.`;
+				} else if (wasMounted && liveTargetExists) {
 					const atPath = await readBackingFileStamp(targetImagePath).catch(() => undefined);
 					if (checkedStamp === undefined || atPath === undefined || !sameBackingFile(checkedStamp, atPath)) {
 						// restore.json stays, so a save refuses until a restore settles what is at the path.
@@ -2132,13 +2131,12 @@ async function restoreSnapshotAttempt(
 				}
 				const flushedStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
 				checkedStamp = flushedStamp;
-				if (!localImageUntouched(localMarker?.imageStamp, flushedStamp, filesUnchangedAtUnmount)) {
-					// Detaching on Windows and macOS rewrites the image's own bookkeeping, so there the files decide, read
-					// from a private read-only attach of the detached image.
+				if (!localImageUntouched(localMarker?.imageStamp, flushedStamp, false)) {
+					// Detaching rewrites the image's own bookkeeping, so the files decide, read from a private read-only
+					// attach of the detached image.
 					let leftAttached: string | undefined;
 					const shownUntouched =
 						usesBuiltInMount &&
-						localFormat !== "xfs-raw" &&
 						localMarker !== undefined &&
 						localMarker.chain === chain &&
 						resolve(localMarker.imagePath) === resolve(targetImagePath)
@@ -2156,12 +2154,11 @@ async function restoreSnapshotAttempt(
 					if (shownUntouched === undefined) {
 						return await abortKeepLocal(
 							`Local worktree image "${targetImagePath}" had uncommitted writes flushed on unmount or changed during staging; keeping local files unchanged. ${leftAttached !== undefined ? `${leftAttached} ` : ""}${keepLocalAdvice(chain, mountPoint, options)}`,
+							{ mountAgain: leftAttached === undefined },
 						);
 					}
 					checkedStamp = shownUntouched;
 					filesShowedCleanStamp = shownUntouched;
-				} else if (filesUnchangedAtUnmount) {
-					filesShowedCleanStamp = flushedStamp;
 				}
 			}
 
@@ -2322,19 +2319,9 @@ async function restoreSnapshotAttempt(
 			let rollbackLeftAttached: string | undefined;
 			const rollbackLocalSwap = async (): Promise<boolean> => {
 				const installedStamp = installedMarker.installedStamp!;
-				// Mounting writes bookkeeping into the image, so on the built-in Linux mount the files decide, under the
-				// same read-only fence as the check before the swap; elsewhere the image's own stamp does.
-				const fenced =
-					usesBuiltInMount &&
-					mountedListing !== undefined &&
-					(await remountLinuxReadOnly(mountPoint, targetImagePath).catch(() => false));
-				let filesUntouched = false;
 				try {
-					filesUntouched =
-						fenced && (await worktreeMatchesRecordedListing(mountPoint, mountedListing, filesCheck));
 					await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat });
 				} catch {
-					if (fenced) await remountLinuxReadWrite(mountPoint).catch(() => {});
 					return false;
 				}
 				let liveStamp: BackingFileStatStamp | undefined;
@@ -2346,22 +2333,22 @@ async function restoreSnapshotAttempt(
 				if (liveStamp !== undefined) {
 					// The restored image's file, as checked: its installed stamp, or what a read-only attach showed.
 					let checkedFile = installedStamp;
-					if (!localImageUntouched(installedStamp, liveStamp, filesUntouched)) {
-						// Detaching on Windows and macOS rewrites the image's own bookkeeping: there its files decide, read
-						// from a private read-only attach, against the listing read right after it was mounted.
-						const shown =
-							usesBuiltInMount && localFormat !== "xfs-raw" && !fenced
-								? await detachedImageShowsListing(
-										targetImagePath,
-										localFormat,
-										mountedListing,
-										installedStamp,
-										options.signal,
-									).catch((error: unknown) => {
-										rollbackLeftAttached = checkLeftAttached(error);
-										return undefined;
-									})
-								: undefined;
+					if (!localImageUntouched(installedStamp, liveStamp, false)) {
+						// Mounting and detaching rewrite the image's own bookkeeping: with the built-in mount its files decide,
+						// read from a private read-only attach after the unmount, against the listing read right after it was
+						// mounted.
+						const shown = usesBuiltInMount
+							? await detachedImageShowsListing(
+									targetImagePath,
+									localFormat,
+									mountedListing,
+									installedStamp,
+									options.signal,
+								).catch((error: unknown) => {
+									rollbackLeftAttached = checkLeftAttached(error);
+									return undefined;
+								})
+							: undefined;
 						if (shown === undefined) return false;
 						checkedFile = shown;
 					}
