@@ -30,6 +30,7 @@ export {
 	type ResolvedSnapshotStorageConfig,
 	requireSnapshotStorage,
 	resolveSnapshotStorageConfig,
+	resolveSnapshotStorageRequest,
 	resolveSnapshotsOnRequest,
 	type SnapshotConfigResolutionInput,
 	type SnapshotRemovedSettingNotice,
