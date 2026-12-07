@@ -182,6 +182,16 @@ describe.runIf(process.platform !== "win32")("sessions that start together share
 		assert.equal(runWith("s2", setups[1], "who").trim(), "neither");
 	});
 
+	test("commands after a shared read get their own session's id", async () => {
+		bashrc("alias greet='echo hi'\n");
+
+		const setups = await Promise.all(["s1", "s2"].map((id) => session(id).prepare("bash", undefined)));
+
+		assert.equal(reads(), 1);
+		assert.equal(runWith("s1", setups[0], 'echo "$ATOMIC_SESSION_ID $PI_SESSION_ID"').trim(), "s1 s1");
+		assert.equal(runWith("s2", setups[1], 'echo "$ATOMIC_SESSION_ID $PI_SESSION_ID"').trim(), "s2 s2");
+	});
+
 	test("a pipe in place of a startup file doesn't hold the load, and each session reads the files itself", async () => {
 		bashrc("alias greet='echo no pipe read'\n");
 		spawnSync("mkfifo", [join(home, ".bash_login")]);
