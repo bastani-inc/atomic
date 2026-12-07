@@ -17,6 +17,7 @@ import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import {
 	attachImageReadOnly,
 	type BackingFileStatStamp,
+	builtInWorktreeMountState,
 	readBackingFileStamp,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
 import {
@@ -1663,5 +1664,27 @@ posixDescribe("attaching a macOS worktree image read-only to check it", () => {
 			busy.message.includes(": hdiutil detach -force failed: hdiutil: detach failed - Resource busy."),
 			busy.message,
 		);
+	});
+
+	test("builtInWorktreeMountState reports unknown (not detached) when macOsFolderShows returns unknown", async () => {
+		const dir = makeTempDir();
+		const wt = join(dir, "wt");
+		mkdirSync(wt);
+		const controller = createDefaultMountController("darwin");
+
+		// hdiutil info fails/misses and fallback `mount` exits nonzero -> macOsFolderShows().kind === "unknown".
+		fakes.queue("hdiutil", [{ code: 1, stderr: "hdiutil: info failed\n" }]);
+		fakes.queue("mount", [{ code: 1, stderr: "mount: permission denied\n" }]);
+		assert.equal(await builtInWorktreeMountState(wt, controller), "unknown");
+
+		// hdiutil info misses and fallback `mount` exits 0 without listing `wt` -> confirmed detached.
+		fakes.queue("hdiutil", [{ code: 0, stdout: "" }]);
+		fakes.queue("mount", [{ code: 0, stdout: "/dev/disk3s1 on / (apfs, local)\n" }]);
+		assert.equal(await builtInWorktreeMountState(wt, controller), "detached");
+
+		// Fallback `mount` lists `wt` -> confirmed mounted.
+		fakes.queue("hdiutil", [{ code: 0, stdout: "" }]);
+		fakes.queue("mount", [{ code: 0, stdout: `/dev/disk7s1 on ${wt} (apfs, local)\n` }]);
+		assert.equal(await builtInWorktreeMountState(wt, controller), "mounted");
 	});
 });

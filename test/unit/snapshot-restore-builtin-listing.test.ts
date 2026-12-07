@@ -216,7 +216,7 @@ describe("built-in Windows and macOS restore listing guard", () => {
 			);
 
 			// Restore clean files, then make isMounted throw: unknown mount state on a built-in mount must fail closed
-			// rather than trusting an unsynced backing image stamp.
+			// as unverified rather than trusting an unsynced backing image stamp.
 			rmSync(join(env.mountA, "unflushed.txt"), { force: true });
 			const originalIsMounted = hooks.defaultController!.isMounted;
 			hooks.defaultController = {
@@ -228,9 +228,22 @@ describe("built-in Windows and macOS restore listing guard", () => {
 			try {
 				const unknown = await snapshotHead({ cwd: env.mountA, chain: CHAIN, ...env.common });
 				assert.equal(unknown.saved, false, `${format}: unknown mount state must fail closed`);
+				assert.equal(unknown.omitted?.[0]?.reason, "unverified", JSON.stringify(unknown));
+				assert.deepEqual(unknown.changedPaths, []);
 			} finally {
 				hooks.defaultController = { ...hooks.defaultController!, isMounted: originalIsMounted };
 			}
+
+			// Drop worktreeListingDigest while mounted: without a listing, snapshotHead must report unverified rather
+			// than trusting the unsynced backing image stamp.
+			const { stateDir } = await resolveWorktreeStateDir(env.common.snapshots.imageDir, env.mountA);
+			const marker = (await readChainMarker(stateDir))!;
+			const { worktreeListingDigest: _d, worktreeListingFixedAt: _f, ...withoutListing } = marker;
+			await writeChainMarker(stateDir, withoutListing);
+			const noBaseline = await snapshotHead({ cwd: env.mountA, chain: CHAIN, ...env.common });
+			assert.equal(noBaseline.saved, false, `${format}: missing listing while mounted must not trust imageStamp`);
+			assert.equal(noBaseline.omitted?.[0]?.reason, "unverified", JSON.stringify(noBaseline));
+			assert.deepEqual(noBaseline.changedPaths, []);
 		}
 	});
 });

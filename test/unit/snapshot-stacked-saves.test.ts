@@ -1621,7 +1621,7 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		assert.deepEqual(releaseDirty.changedPaths, [markerC.imagePath]);
 	}, 240_000);
 
-	test("snapshotHead flushes a mounted Linux worktree before checking its image stamp when no checkpoint clone is bound", async () => {
+	test("snapshotHead never trusts an unsynced image stamp on a mounted Linux worktree when no checkpoint clone is bound", async () => {
 		const t = await setUp("atomic-head-unflushed-xfs-");
 		const wt = t.mount("wt-head-unflushed");
 		await t.init(wt, "head-unflushed");
@@ -1629,18 +1629,29 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		await t.a.save(wt, "head-unflushed");
 
 		// Drop checkpoint.json (as after a crash/tamper or on a non-reflink image folder) while keeping the worktree
-		// mounted with a clean recorded imageStamp.
+		// mounted with a clean recorded imageStamp and recorded listing.
 		const stateDir = await t.a.stateDir(wt);
 		rmSync(join(stateDir, CHECKPOINT_BINDING_FILENAME), { force: true });
 
-		// Unedited mounted worktree with a clean stamp still reports saved: true after flushing.
+		// 1. Clean mounted worktree with a recorded listing reports saved: true from the files themselves.
 		const clean = await snapshotHead({ cwd: wt, chain: "head-unflushed", ...t.a.common });
 		assert.equal(clean.saved, true, JSON.stringify(clean));
 
-		// Write to the mounted worktree WITHOUT syncing: snapshotHead must flush before reading imagePath's stamp
-		// and report saved: false (never falsely returning saved: true from stale page-cache mtime).
+		// 2. Write to the mounted worktree WITHOUT syncing: snapshotHead must check the mounted files and report
+		//    saved: false immediately (never returning saved: true from stale page-cache imageStamp).
 		writeFileSync(join(wt, "unflushed.txt"), "dirty-in-page-cache\n");
 		const dirty = await snapshotHead({ cwd: wt, chain: "head-unflushed", ...t.a.common });
 		assert.equal(dirty.saved, false, "unflushed mounted write must report saved: false without checkpoint.json");
+
+		// 3. Remove the unflushed file, then also drop worktreeListingDigest: with neither a verified checkpoint clone
+		//    nor a recorded listing, snapshotHead must report unverified rather than trusting imageStamp alone.
+		rmSync(join(wt, "unflushed.txt"), { force: true });
+		const marker = (await readChainMarker(stateDir))!;
+		const { worktreeListingDigest: _d, worktreeListingFixedAt: _f, ...withoutListing } = marker;
+		await writeChainMarker(stateDir, withoutListing);
+		const noBaseline = await snapshotHead({ cwd: wt, chain: "head-unflushed", ...t.a.common });
+		assert.equal(noBaseline.saved, false, "mounted worktree without checkpoint or listing must not trust imageStamp");
+		assert.equal(noBaseline.omitted?.[0]?.reason, "unverified", JSON.stringify(noBaseline));
+		assert.deepEqual(noBaseline.changedPaths, []);
 	}, 180_000);
 });

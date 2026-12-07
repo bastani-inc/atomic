@@ -2399,7 +2399,7 @@ async function getLinuxMountedBackingImage(mountPoint: string): Promise<string |
 			const sep = line.indexOf(" - ");
 			if (sep < 0) continue;
 			const left = line.slice(0, sep).split(" ");
-			const mp = left[4]?.replace(/\\040/gu, " ");
+			const mp = left[4] === undefined ? undefined : mountInfoPath(left[4]);
 			if (mp !== target) continue;
 			const right = line.slice(sep + 3).split(" ");
 			matchedSource = right[1];
@@ -2425,6 +2425,31 @@ async function getLinuxMountedBackingImage(mountPoint: string): Promise<string |
 
 async function isLinuxMountPointMounted(mountPoint: string): Promise<boolean> {
 	return (await getLinuxMountedBackingImage(mountPoint)) !== undefined;
+}
+
+/** Tri-state mount status of a worktree folder for Atomic's built-in mount controllers: never conflates lookup failure with detached. */
+export type BuiltInMountState = "mounted" | "detached" | "unknown";
+
+async function readLinuxWorktreeMountState(mountPoint: string): Promise<BuiltInMountState> {
+	let target: string;
+	try {
+		target = await realpath(mountPoint);
+	} catch {
+		target = resolve(mountPoint);
+	}
+	try {
+		const mountInfo = await readFile("/proc/self/mountinfo", "utf8");
+		for (const line of mountInfo.split("\n")) {
+			if (!line) continue;
+			const sep = line.indexOf(" - ");
+			if (sep < 0) continue;
+			const left = line.slice(0, sep).split(" ");
+			if (left[4] !== undefined && mountInfoPath(left[4]) === target) return "mounted";
+		}
+		return "detached";
+	} catch {
+		return "unknown";
+	}
 }
 
 /** The backing file of the loop device whose device number is `dev` (an `st_dev`), or `undefined` for any other device. */
@@ -6886,6 +6911,8 @@ const windowsMountReceipts = new WeakMap<SnapshotMountContext, WindowsMountAttem
 const deferredCwdRestoreContexts = new WeakSet<SnapshotMountContext>();
 const windowsDeferredMountCwd = new WeakMap<SnapshotMountContext, string>();
 const ownWindowsControllers = new WeakSet<SnapshotMountController>();
+const ownLinuxControllers = new WeakSet<SnapshotMountController>();
+const ownMacOsControllers = new WeakSet<SnapshotMountController>();
 
 /** True only for a controller returned by {@link createDefaultMountController} on Windows. */
 export function isBuiltInWindowsController(controller: SnapshotMountController): boolean {
@@ -8409,6 +8436,8 @@ export function createDefaultMountController(os: NodeJS.Platform = process.platf
 	if (controller !== undefined) {
 		ownControllers.add(controller);
 		if (os === "win32") ownWindowsControllers.add(controller);
+		else if (os === "linux") ownLinuxControllers.add(controller);
+		else if (os === "darwin") ownMacOsControllers.add(controller);
 		return controller;
 	}
 	throw new SnapshotError({
@@ -8416,6 +8445,47 @@ export function createDefaultMountController(os: NodeJS.Platform = process.platf
 		message: `No disk-image mount controller available for platform "${os}".`,
 		retryable: false,
 	});
+}
+
+/**
+ * Whether `mountPoint` is confirmed mounted, confirmed detached, or unknown on Atomic's built-in mount controller.
+ * Unlike `isMounted` (which maps Linux `/proc/self/mountinfo` read errors and macOS `mount` fallback failures to
+ * `false`), this preserves `"unknown"` separately so callers never treat a failed probe as confirmed detached.
+ */
+export async function builtInWorktreeMountState(
+	mountPoint: string,
+	controller: SnapshotMountController,
+	signal?: AbortSignal,
+): Promise<BuiltInMountState> {
+	if (ownControllers.has(controller)) {
+		if (ownWindowsControllers.has(controller)) {
+			try {
+				return (await controller.isMounted!(mountPoint)) ? "mounted" : "detached";
+			} catch {
+				return "unknown";
+			}
+		}
+		if (ownMacOsControllers.has(controller)) {
+			try {
+				const shows = await macOsFolderShows(mountPoint, signal);
+				if (shows.kind === "volume") return "mounted";
+				if (shows.kind === "nothing") return "detached";
+				return "unknown";
+			} catch (error) {
+				if (signal?.aborted) throw error;
+				return "unknown";
+			}
+		}
+		if (ownLinuxControllers.has(controller)) {
+			return await readLinuxWorktreeMountState(mountPoint);
+		}
+	}
+	if (typeof controller.isMounted !== "function") return "unknown";
+	try {
+		return (await controller.isMounted(mountPoint)) ? "mounted" : "detached";
+	} catch {
+		return "unknown";
+	}
 }
 
 /** The mount helper folders a resolved configuration names. */
@@ -9409,19 +9479,9 @@ export async function linuxImageUnchangedSince(
 	) {
 		return false;
 	}
-	const root = await openWorktreeImageRoot(context.mountPoint, context.imagePath).catch(() => undefined);
-	if (root === undefined) return false;
-	try {
-		if (!(await syncLinuxWorktree(context, `/proc/${process.pid}/fd/${root.fd}`))) return false;
-	} finally {
-		await root.close().catch(() => {});
-	}
-	try {
-		await fdatasyncFile(context.imagePath);
-		return backingFileUnchanged(stamp, await readBackingFileStamp(context.imagePath));
-	} catch {
-		return false;
-	}
+	if (!(await syncLinuxWorktree(context))) return false;
+	await fdatasyncFile(context.imagePath);
+	return backingFileUnchanged(stamp, await readBackingFileStamp(context.imagePath));
 }
 
 /**

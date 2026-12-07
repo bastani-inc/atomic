@@ -18,15 +18,18 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import {
 	assertImageHostRoom,
 	assertNoWorktreeWriteErrorSinceMount,
 	assertSaveRoom,
+	builtInWorktreeMountState,
 	CONTAINER_MOUNT_FIX,
 	linuxMountBlocker,
 	loopBackingFile,
 	persistWorktreeWriteError,
+	readBackingFileStamp,
 	withQuiescedImage,
 	worktreeWriteErrorDirs,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
@@ -34,6 +37,9 @@ import {
 	createDefaultMountController,
 	isSnapshotError,
 	quoteShellWord,
+	resolveWorktreeStateDir,
+	snapshotHead,
+	writeChainMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { type FakeCommands, type FakeReply, installFakeCommands } from "../helpers/fake-commands.js";
 
@@ -1839,3 +1845,80 @@ describe("the disk an image folder is on", () => {
 		);
 	});
 });
+
+describe.skipIf(process.platform !== "linux")(
+	"built-in Linux tri-state mount lookup and /proc/self/mountinfo escape handling",
+	() => {
+		test("reports unknown (not detached) on /proc/self/mountinfo read failure, decodes backslash escapes, and fails closed in snapshotHead", async () => {
+			const root = makeTempDir();
+			const wt = join(root, "dir a\\b");
+			mkdirSync(wt, { recursive: true });
+			const imageDir = join(root, "images");
+			const storeDir = join(root, "store");
+			const agentDir = join(root, "agent");
+			mkdirSync(imageDir, { recursive: true });
+			mkdirSync(storeDir, { recursive: true });
+			mkdirSync(agentDir, { recursive: true });
+			const { worktreeId, stateDir } = await resolveWorktreeStateDir(imageDir, wt);
+			mkdirSync(stateDir, { recursive: true });
+			const imagePath = join(stateDir, "worktree.img");
+			writeFileSync(imagePath, Buffer.alloc(4096, 1));
+			const stamp = await readBackingFileStamp(imagePath);
+			await writeChainMarker(stateDir, {
+				version: 2,
+				worktreeId,
+				chain: "linux-probe",
+				storageUrl: pathToFileURL(storeDir).href,
+				generation: 0,
+				snapshotId: "",
+				manifestSha256: "",
+				baseId: "base-test",
+				baseRawSha256: "0".repeat(64),
+				imagePath,
+				mountPoint: wt,
+				imageFormat: "xfs-raw",
+				imageBytes: 4096,
+				engine: "content",
+				lastRawBdiffSha256: "0".repeat(64),
+				imageStamp: stamp,
+				imageGeneration: 0,
+				savedWhileMounted: false,
+				updatedAt: new Date().toISOString(),
+			});
+
+			const controller = createDefaultMountController("linux");
+			const headOptions = {
+				cwd: wt,
+				chain: "linux-probe",
+				snapshots: { on: true, storage: pathToFileURL(storeDir).href, imageDir },
+				agentDir,
+				env: {},
+			};
+
+			// 1. Unreadable /proc/self/mountinfo: must report "unknown" (never "detached") and fail closed in snapshotHead.
+			host.absent.add("/proc/self/mountinfo");
+			try {
+				assert.equal(await builtInWorktreeMountState(wt, controller), "unknown");
+				const unknownHead = await snapshotHead(headOptions);
+				assert.equal(unknownHead.saved, false, "unreadable mountinfo must not trust detached imageStamp");
+				assert.equal(unknownHead.omitted?.[0]?.reason, "unverified", JSON.stringify(unknownHead));
+				assert.deepEqual(unknownHead.changedPaths, []);
+			} finally {
+				host.absent.delete("/proc/self/mountinfo");
+			}
+
+			// 2. Readable /proc/self/mountinfo with no matching mount: confirmed detached preserves clean-stamp head check.
+			host.mountinfo = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n";
+			assert.equal(await builtInWorktreeMountState(wt, controller), "detached");
+			const detachedHead = await snapshotHead(headOptions);
+			assert.equal(detachedHead.saved, true, JSON.stringify(detachedHead));
+
+			// 3. Readable /proc/self/mountinfo containing space (\040) and backslash (\134) escapes: recognized as mounted.
+			const escapedWt = wt.replaceAll("\\", "\\134").replaceAll(" ", "\\040");
+			host.mountinfo = `22 1 8:1 / / rw - ext4 /dev/sda1 rw\n401 22 7:9 / ${escapedWt} rw - xfs /dev/loop9 rw\n`;
+			host.loops = { loop9: `${imagePath}\n` };
+			assert.equal(await builtInWorktreeMountState(wt, controller), "mounted");
+			assert.equal(await controller.mountedImagePath!(wt), imagePath);
+		});
+	},
+);
