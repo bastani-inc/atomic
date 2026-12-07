@@ -497,10 +497,26 @@ export function sameBackingFile(recorded: BackingFileStatStamp, live: BackingFil
 const WINDOWS_HELD_FILE_RETRY_DELAYS_MS = [100, 200, 500, 1_000, 2_000, 3_000] as const;
 
 /**
- * How long a Windows detach is tried again while something Windows doesn't name holds the worktree, the same bound as a
- * rename of a new file another program holds.
+ * How long after its first refusal a Windows detach is tried again while something Windows doesn't name holds the
+ * worktree, the same bound as a rename of a new file another program holds.
  */
 const WINDOWS_UNNAMED_HOLDER_WAIT_MS = 7_000;
+
+/**
+ * How long to wait before trying again a Windows detach that something Windows doesn't name holds, or `undefined` to
+ * refuse it: `retry` counts the tries again so far, `elapsedMs` is the time since the first refusal and `lastRunMs` how
+ * long the last try ran. The waits are those of a held rename, shortened so that a try that runs as long as the last
+ * one ends within `WINDOWS_UNNAMED_HOLDER_WAIT_MS` of the first refusal; when even an immediate one wouldn't, the
+ * detach is refused.
+ */
+export function windowsUnnamedHolderRetryWait(retry: number, elapsedMs: number, lastRunMs: number): number | undefined {
+	const left = WINDOWS_UNNAMED_HOLDER_WAIT_MS - elapsedMs - lastRunMs;
+	if (left < 0) return undefined;
+	return Math.min(
+		WINDOWS_HELD_FILE_RETRY_DELAYS_MS[Math.min(retry, WINDOWS_HELD_FILE_RETRY_DELAYS_MS.length - 1)]!,
+		left,
+	);
+}
 
 /** The errno of `error` or its cause when it says Windows refused a file another program has open, else `undefined`. */
 function windowsHeldFileCode(error: unknown): string | undefined {
@@ -4049,22 +4065,24 @@ function createWindowsMountController(): SnapshotMountController {
 			};
 			let res: CommandResult;
 			try {
-				const detach = () => runPsRaw(windowsUnmountImageScript(imagePath, mountPoint, { force }), signal);
+				let lastRunMs = 0;
+				const detach = async (): Promise<CommandResult> => {
+					const startedAt = performance.now();
+					try {
+						return await runPsRaw(windowsUnmountImageScript(imagePath, mountPoint, { force }), signal);
+					} finally {
+						lastRunMs = performance.now() - startedAt;
+					}
+				};
 				res = await detach();
 				// Something Windows can't name, usually an antivirus scan or the search indexer reading a volume that was just
-				// written, can hold it for a few seconds: the detach is tried again for about 7 seconds before it is refused. A
-				// program Windows names refuses it at once.
-				const deadline = Date.now() + WINDOWS_UNNAMED_HOLDER_WAIT_MS;
-				for (
-					let attempt = 0;
-					!force && res.exitCode === 3 && windowsHolders(res.stdout).length === 0;
-					attempt += 1
-				) {
-					const wait = Math.min(
-						WINDOWS_HELD_FILE_RETRY_DELAYS_MS[Math.min(attempt, WINDOWS_HELD_FILE_RETRY_DELAYS_MS.length - 1)]!,
-						deadline - Date.now(),
-					);
-					if (wait <= 0) break;
+				// written, can hold it for a few seconds: the detach is tried again for up to about 7 seconds after it was first
+				// refused, timed on a clock that changes to the time of day don't move (see windowsUnnamedHolderRetryWait),
+				// before it is refused. A program Windows names refuses it at once.
+				const refusedAt = performance.now();
+				for (let retry = 0; !force && res.exitCode === 3 && windowsHolders(res.stdout).length === 0; retry += 1) {
+					const wait = windowsUnnamedHolderRetryWait(retry, performance.now() - refusedAt, lastRunMs);
+					if (wait === undefined) break;
 					await sleepFor(wait, signal ? { signal } : undefined);
 					res = await detach();
 				}

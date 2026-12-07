@@ -16,6 +16,7 @@ import { afterEach, describe, test } from "vitest";
 import {
 	assignWorktreeImageIdentity,
 	attachImageReadOnly,
+	windowsUnnamedHolderRetryWait,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
 import {
 	createDefaultMountController,
@@ -586,27 +587,24 @@ controllerTest("detaching a worktree image with the built-in Windows controller"
 		assert.equal(scriptsRun(w, "AtomicWorktreeVolume"), 1, "no forced detach");
 	});
 
-	test("detaches once something Windows doesn't name lets go of the worktree within about 7 seconds", async () => {
-		// As an antivirus scan or the search indexer holds a volume that was just written, for 2 seconds.
-		const started = Date.now();
+	test("detaches once something Windows doesn't name lets go of the worktree", async () => {
+		// As an antivirus scan or the search indexer holds a volume that was just written: the first detach finds it held.
 		const w = await attached((model) => {
-			model.lockHeldUntil[LOCKED] = Date.now() + 2_000;
+			model.refusedDetaches[LOCKED] = 1;
 		});
 
 		const outcome = await w.controller.unmount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" });
 
 		assert.equal(outcome, undefined);
-		assert.ok(Date.now() - started >= 2_000);
 		assert.deepEqual(w.standIn.read().attached, []);
-		assert.ok(scriptsRun(w, "AtomicWorktreeVolume") > 1, "the detach was tried again");
+		assert.equal(scriptsRun(w, "AtomicWorktreeVolume"), 2, "the detach was tried again, once");
 	}, 60_000);
 
-	test("refuses when Windows names nobody for about 7 seconds, even with processes the caller lets go", async () => {
+	test("refuses when Windows names nobody until the retries run out, even with processes the caller lets go", async () => {
 		const w = await attached((model) => {
-			model.lockHeldUntil[LOCKED] = Date.now() + 10 * 60_000;
+			model.refusedDetaches[LOCKED] = -1;
 		});
 
-		const started = Date.now();
 		const error = await rejection(
 			w.controller.unmount({
 				imagePath: w.image,
@@ -615,7 +613,7 @@ controllerTest("detaching a worktree image with the built-in Windows controller"
 				forceWhenOnlyHeldBy: [31],
 			}),
 		);
-		assert.ok(Date.now() - started >= 7_000, "it waited about 7 seconds");
+		assert.ok(scriptsRun(w, "AtomicWorktreeVolume") > 1, "the detach was tried again");
 		assert.ok(isSnapshotError(error));
 		assert.equal(error.code, "busy");
 		assert.equal(isUnnamedHolderRefusal(error), true);
@@ -692,6 +690,30 @@ controllerTest("detaching a worktree image with the built-in Windows controller"
 		assert.equal(error.code, "io");
 		assert.ok(error.message.startsWith(`Failed to dismount VHDX "${w.image}": `), error.message);
 		assert.ok(error.message.endsWith("The device is not ready."), error.message);
+	});
+});
+
+describe("when a Windows detach that something unnamed holds is tried again", () => {
+	test("waits as a held rename does, shortened so a try as long as the last one ends within 7 s of the first refusal", () => {
+		// [retry, ms since the first refusal, ms the last try ran] → ms to wait, or undefined to refuse.
+		for (const [retry, elapsedMs, lastRunMs, wait] of [
+			[0, 0, 300, 100],
+			[1, 400, 300, 200],
+			[5, 3_000, 300, 3_000],
+			[9, 3_000, 300, 3_000],
+			[2, 6_500, 300, 200],
+			[1, 6_700, 300, 0],
+			[0, 6_800, 300, undefined],
+			[0, 0, 7_001, undefined],
+			[0, 7_000, 0, 0],
+			[0, 7_001, 0, undefined],
+		] as const) {
+			assert.equal(
+				windowsUnnamedHolderRetryWait(retry, elapsedMs, lastRunMs),
+				wait,
+				`${retry}, ${elapsedMs}, ${lastRunMs}`,
+			);
+		}
 	});
 });
 
