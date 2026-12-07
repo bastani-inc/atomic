@@ -24,6 +24,7 @@ import {
 import { afterEach, describe, test } from "vitest";
 import {
 	canonicalWorktreePath,
+	mountHelperSlotIn,
 	resolveWorktreeStateDir,
 	worktreeIdForMountPoint,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
@@ -164,4 +165,44 @@ describe("one worktree per folder, whatever path reaches it", () => {
 
 		assert.equal(viaTmp.worktreeId, viaPrivate.worktreeId);
 	});
+});
+
+describe("how a worktree folder's spelling names it", () => {
+	test("a mount helper's slot is named only by a folder directly in its slots folder whose name ends in .root", () => {
+		const slots = join(tmpdir(), "atomic-slots");
+		assert.equal(mountHelperSlotIn(slots, join(slots, "slot-1.root")), "slot-1");
+		assert.equal(mountHelperSlotIn(slots, join(tmpdir(), "elsewhere", "slot-1.root")), undefined);
+		assert.equal(mountHelperSlotIn(slots, join(slots, "inner", "slot-1.root")), undefined);
+		assert.equal(mountHelperSlotIn(slots, join(slots, "slot-1-without-the-ending")), undefined);
+		assert.equal(mountHelperSlotIn(slots, join(slots, "Slot_1.root")), undefined);
+		assert.equal(mountHelperSlotIn(undefined, join(slots, "slot-1.root")), undefined);
+	});
+
+	test.skipIf(process.platform !== "win32")(
+		"on Windows, letter case and the \\\\?\\ prefix don't change which worktree a folder is",
+		async () => {
+			const id = worktreeIdForMountPoint("C:\\Work\\Tree");
+			assert.equal(worktreeIdForMountPoint("c:\\work\\tree"), id);
+			assert.equal(worktreeIdForMountPoint("\\\\?\\C:\\Work\\Tree"), id);
+			assert.equal(
+				worktreeIdForMountPoint("\\\\?\\UNC\\server\\share\\tree"),
+				worktreeIdForMountPoint("\\\\server\\share\\tree"),
+			);
+			assert.notEqual(worktreeIdForMountPoint("C:\\Work\\Other"), id);
+			const parent = realpathSync.native(makeTempDir("atomic-identity-"));
+			const missing = join(parent, "Not-Created-Yet");
+			assert.equal(await canonicalWorktreePath(missing), missing);
+			assert.equal(await canonicalWorktreePath(`\\\\?\\${missing}`), missing);
+		},
+	);
+
+	test.skipIf(process.platform !== "darwin")(
+		"on macOS, letter case and how an accented letter is composed don't change which worktree a folder is",
+		() => {
+			const id = worktreeIdForMountPoint("/Work/Caf\u00e9");
+			assert.equal(worktreeIdForMountPoint("/work/cafe\u0301"), id);
+			assert.equal(worktreeIdForMountPoint("/WORK/CAF\u00c9"), id);
+			assert.notEqual(worktreeIdForMountPoint("/work/cafe"), id);
+		},
+	);
 });

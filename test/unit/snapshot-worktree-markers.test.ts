@@ -529,3 +529,13 @@ describe("stale temporary entries", () => {
 		},
 	);
 });
+
+describe("stale temporary entries this process made", () => {
+	test("are kept while this process runs, since it may still be writing them", async () => {
+		const dir = makeTempDir();
+		const name = `save-${process.pid}-${await tempOwnerTag()}-mine`;
+		mkdirSync(join(dir, name));
+		await sweepStalePidTempEntries(dir, "save-");
+		assert.deepEqual(readdirSync(dir), [name]);
+	});
+});
