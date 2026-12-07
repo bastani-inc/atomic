@@ -13,16 +13,18 @@ import {
 	openSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	renameSync,
 	rmSync,
 	statfsSync,
 	statSync,
+	truncateSync,
 	utimesSync,
 	writeFileSync,
 	writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
 	initSnapshotWorktree,
@@ -39,6 +41,7 @@ import {
 	detachedLinuxImageUnchangedAfterUnmount,
 	mountedImageUnchangedSinceCheckpoint,
 } from "../../packages/coding-agent/src/core/snapshots/checkpoint-clone.js";
+import { LINUX_SYSTEM_FOLDERS } from "../../packages/coding-agent/src/core/snapshots/host-tools.js";
 import {
 	createDefaultMountController,
 	detachStaleLogReplayCopy,
@@ -49,6 +52,7 @@ import {
 import {
 	isSnapshotError,
 	readBackingFileStamp,
+	readChainMarker,
 	readRestoreMarker,
 	resolveWorktreeStateDir,
 	restoreSnapshotInternal,
@@ -58,14 +62,102 @@ import {
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import {
 	CHECKPOINT_BINDING_FILENAME,
+	decodeMountInfoField,
+	recordedListingOf,
 	sweepStaleImageTempFiles,
 	tempOwnerTag,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 
+/** Absolute path to a trusted system binary resolved once at load, independent of test-modified PATH. */
+function systemTool(name: string): string {
+	for (const folder of LINUX_SYSTEM_FOLDERS) {
+		const candidate = join(folder, name);
+		if (existsSync(candidate)) return candidate;
+	}
+	return `/usr/bin/${name}`;
+}
+
+const SYSTEM_SUDO = systemTool("sudo");
+const SYSTEM_MOUNT = systemTool("mount");
+const SYSTEM_UMOUNT = systemTool("umount");
+const SYSTEM_MKFS_EXT4 = systemTool("mkfs.ext4");
+
+function runSystemMountSync(args: readonly string[]) {
+	return process.getuid?.() === 0
+		? spawnSync(SYSTEM_MOUNT, args)
+		: spawnSync(SYSTEM_SUDO, ["-n", SYSTEM_MOUNT, ...args]);
+}
+
+function runSystemUnmountSync(mountPoint: string): void {
+	if (process.getuid?.() === 0) {
+		spawnSync(SYSTEM_UMOUNT, [mountPoint], { stdio: "ignore" });
+	} else {
+		spawnSync(SYSTEM_SUDO, ["-n", SYSTEM_UMOUNT, mountPoint], { stdio: "ignore" });
+	}
+}
+
+/** Decoded mount points from `/proc/self/mountinfo`, or `undefined` when it cannot be read. */
+function linuxMountPointsSync(): string[] | undefined {
+	try {
+		const text = readFileSync("/proc/self/mountinfo", "utf8");
+		const points: string[] = [];
+		for (const line of text.split("\n")) {
+			const marker = line.indexOf(" - ");
+			if (marker < 0) continue;
+			const field = line.slice(0, marker).split(" ")[4];
+			if (field !== undefined) points.push(decodeMountInfoField(field));
+		}
+		return points;
+	} catch {
+		return undefined;
+	}
+}
+
+function isMountedSync(target: string): boolean {
+	const points = linuxMountPointsSync();
+	if (points === undefined) throw new Error("could not read /proc/self/mountinfo");
+	let real: string;
+	try {
+		real = realpathSync(target);
+	} catch {
+		real = resolve(target);
+	}
+	return points.includes(real);
+}
+
+/**
+ * True when any mount point is at or under canonical `dir`, or when `/proc/self/mountinfo` or `dir` cannot be checked:
+ * `afterEach` retains the fixture instead of recursively removing into a live mount.
+ */
+function hasNestedMountOrUnreadableSync(dir: string): boolean {
+	if (process.platform !== "linux") return false;
+	let real: string;
+	try {
+		real = realpathSync(dir);
+	} catch (error) {
+		return (error as NodeJS.ErrnoException)?.code !== "ENOENT";
+	}
+	const points = linuxMountPointsSync();
+	if (points === undefined) return true;
+	return points.some((mp) => mp === real || mp.startsWith(`${real}${sep}`));
+}
+
 const tempDirs: string[] = [];
+const activeMounts: string[] = [];
+
+/** Registers a mount point before its first possible attach so teardown always unmounts it first. */
+function registerMount(mountPoint: string): string {
+	activeMounts.push(mountPoint);
+	return mountPoint;
+}
 
 afterEach(() => {
-	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+	while (activeMounts.length > 0) runSystemUnmountSync(activeMounts.pop()!);
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop()!;
+		if (hasNestedMountOrUnreadableSync(dir)) continue;
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 function makeTempDir(prefix: string, baseDir = tmpdir()): string {
@@ -728,20 +820,17 @@ describe("cleaning up after a save that was killed while a copy was mounted", ()
 			const root = makeTempDir("atomic-sweep-mounted-", xfsRoot);
 			const tag = await tempOwnerTag();
 			const leftover = join(root, `.atomic-logclean-4194399-${tag}-x`);
-			const mountPoint = join(leftover, "mnt");
+			const mountPoint = registerMount(join(leftover, "mnt"));
 			mkdirSync(mountPoint, { recursive: true });
 			// Private, as `mkdtemp` makes it.
 			chmodSync(leftover, 0o700);
-			assert.equal(
-				spawnSync("sudo", ["-n", "mount", "-t", "tmpfs", "-o", "size=1m", "tmpfs", mountPoint]).status,
-				0,
-			);
 			try {
+				assert.equal(runSystemMountSync(["-t", "tmpfs", "-o", "size=1m", "tmpfs", mountPoint]).status, 0);
 				writeFileSync(join(mountPoint, "inside-the-copy"), "x");
 				await sweepStaleImageTempFiles([root]);
 				assert.ok(existsSync(join(mountPoint, "inside-the-copy")), "nothing inside the mounted copy is removed");
 			} finally {
-				spawnSync("sudo", ["-n", "umount", mountPoint]);
+				runSystemUnmountSync(mountPoint);
 			}
 			await sweepStaleImageTempFiles([root]);
 			assert.equal(existsSync(leftover), false);
@@ -749,7 +838,7 @@ describe("cleaning up after a save that was killed while a copy was mounted", ()
 	);
 
 	test.skipIf(!canMountXfs)(
-		"detaches the copy its folder names, then removes the copy and its folder; a mount of another file stays",
+		"detaches the copy its folder names, then removes the copy and its folder; a mount of another file or file system stays",
 		async () => {
 			// A folder whose name /proc/self/mountinfo has to escape: a space, a tab and a backslash.
 			const root = join(makeTempDir("atomic-sweep-logclean-", xfsRoot), "images a\tb\\c");
@@ -757,40 +846,57 @@ describe("cleaning up after a save that was killed while a copy was mounted", ()
 			const tag = await tempOwnerTag();
 			const controller = createDefaultMountController("linux");
 			const leftovers: string[] = [];
+			const savedPath = process.env.PATH;
 			/** A log-replay folder a killed save left, with `copy` mounted at its `mnt` and `named` in its record. */
 			const leftBehind = async (suffix: string, named?: string) => {
 				const staging = join(root, `.atomic-logclean-4194399-${tag}-${suffix}`);
-				mkdirSync(join(staging, "mnt"), { recursive: true, mode: 0o700 });
+				const mnt = registerMount(join(staging, "mnt"));
+				leftovers.push(mnt);
+				mkdirSync(mnt, { recursive: true, mode: 0o700 });
 				chmodSync(staging, 0o700);
 				const copy = join(root, `.atomic-checkpoint-4194399-${tag}-${suffix}.img`);
 				await controller.createImage!({ imagePath: copy, sizeBytes: 512 * 1024 * 1024, format: "xfs-raw" });
 				const options = "loop,nouuid,nosuid,nodev,noexec,noatime";
-				assert.equal(spawnSync("sudo", ["-n", "mount", "-o", options, copy, join(staging, "mnt")]).status, 0);
-				leftovers.push(join(staging, "mnt"));
+				assert.equal(runSystemMountSync(["-o", options, copy, mnt]).status, 0);
 				writeFileSync(join(staging, "image"), named ?? copy);
-				return { staging, copy };
+				return { staging, copy, mnt };
 			};
-			const own = await leftBehind("own");
-			// A folder whose record names another file: what is mounted there isn't what it says, so it stays.
-			const other = await leftBehind("other", join(root, "some-other.img"));
-			const earlyBin = makeTempDir("atomic-sweep-early-bin-");
-			const impostorMarker = join(earlyBin, "impostor-ran");
-			for (const tool of ["sudo", "umount"]) {
-				const script = join(earlyBin, tool);
-				writeFileSync(script, `#!/bin/sh\nprintf '%s\\n' '${tool}' >> '${impostorMarker}'\nexit 0\n`);
-				chmodSync(script, 0o755);
-			}
-			const savedPath = process.env.PATH;
-			process.env.PATH = `${earlyBin}:${savedPath ?? ""}`;
 			try {
+				const own = await leftBehind("own");
+				// A folder whose record names another file: what is mounted there isn't what it says, so it stays.
+				const other = await leftBehind("other", join(root, "some-other.img"));
+				// Its own copy, but holding another file system than a worktree image's.
+				const otherFsStaging = join(root, `.atomic-logclean-4194399-${tag}-ext4`);
+				const otherFsMnt = registerMount(join(otherFsStaging, "mnt"));
+				leftovers.push(otherFsMnt);
+				mkdirSync(otherFsMnt, { recursive: true, mode: 0o700 });
+				chmodSync(otherFsStaging, 0o700);
+				const ext4 = join(root, `.atomic-checkpoint-4194399-${tag}-ext4.img`);
+				writeFileSync(ext4, "");
+				truncateSync(ext4, 64 * 1024 * 1024);
+				assert.equal(spawnSync(SYSTEM_MKFS_EXT4, ["-q", "-F", ext4]).status, 0);
+				assert.equal(runSystemMountSync(["-o", "loop,nosuid,nodev,noexec,noatime", ext4, otherFsMnt]).status, 0);
+				writeFileSync(join(otherFsStaging, "image"), ext4);
+
+				const earlyBin = makeTempDir("atomic-sweep-early-bin-");
+				const impostorMarker = join(earlyBin, "impostor-ran");
+				for (const tool of ["sudo", "umount"]) {
+					const script = join(earlyBin, tool);
+					writeFileSync(script, `#!/bin/sh\nprintf '%s\\n' '${tool}' >> '${impostorMarker}'\nexit 0\n`);
+					chmodSync(script, 0o755);
+				}
+				process.env.PATH = `${earlyBin}:${savedPath ?? ""}`;
+
 				await sweepStaleImageTempFiles([root], { reclaimStaleMount: detachStaleLogReplayCopy });
 				assert.equal(existsSync(impostorMarker), false, "a planted sudo or umount on PATH was executed");
-				assert.equal(existsSync(own.staging), false, "the copy was detached and its folder removed");
+				assert.equal(isMountedSync(own.mnt), false, "the copy was detached");
+				assert.equal(existsSync(own.staging), false, "the folder was removed");
 				assert.equal(existsSync(own.copy), false, "the copy was removed");
-				assert.ok(existsSync(join(other.staging, "mnt")), "a mount of another file stays, with its folder");
+				assert.equal(isMountedSync(other.mnt), true, "a mount of another file stays mounted");
+				assert.equal(isMountedSync(otherFsMnt), true, "a copy holding another file system stays mounted");
 			} finally {
 				process.env.PATH = savedPath;
-				for (const mountPoint of leftovers) spawnSync("sudo", ["-n", "umount", mountPoint], { stdio: "ignore" });
+				for (const mountPoint of [...leftovers].reverse()) runSystemUnmountSync(mountPoint);
 			}
 		},
 	);
@@ -1175,7 +1281,7 @@ describe("what counts as a change on a real XFS mount", () => {
 		const root = makeTempDir(prefix, xfsRoot);
 		const agentDir = join(root, "agent");
 		mkdirSync(agentDir, { recursive: true });
-		const mountA = join(root, "mnt-a");
+		const mountA = registerMount(join(root, "mnt-a"));
 		const snapshots = {
 			on: true,
 			storage: pathToFileURL(join(root, "store")).toString(),
@@ -1202,10 +1308,22 @@ describe("what counts as a change on a real XFS mount", () => {
 			saveSnapshot({ cwd, chain: "xfs", reason: "turn-end", snapshots, agentDir, env: {} });
 		const mounts = [mountA];
 		const unmountAll = (): void => {
-			for (const mount of mounts) spawnSync("sudo", ["-n", "umount", mount], { stdio: "ignore" });
+			for (const mount of mounts) runSystemUnmountSync(mount);
 		};
 		return { root, agentDir, mountA, snapshots, save, mounts, unmountAll };
 	}
+
+	test.skipIf(!canMountXfs)("init with Atomic's own mount records the listing of the base it set up", async () => {
+		const wt = await xfsWorktree("atomic-init-listing-xfs-");
+		try {
+			const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir, wt.mountA);
+			const marker = await readChainMarker(stateDir);
+			const listing = recordedListingOf(marker);
+			assert.match(listing?.digest ?? "", /^[0-9a-f]{64}$/u, "init recorded no listing a check can use");
+		} finally {
+			wt.unmountAll();
+		}
+	});
 
 	test.skipIf(!canMountXfs)("a save right after a wake on another folder is unchanged", async () => {
 		const wt = await xfsWorktree("atomic-wake-xfs-");
@@ -1927,4 +2045,54 @@ describe("what counts as a change on a real XFS mount", () => {
 			}
 		},
 	);
+});
+
+describe("a save that detaches the worktree where the folder can't make a quick copy", () => {
+	test.skipIf(!canMountXfs || plainFolder === undefined)("records a usable listing with the generation", async () => {
+		const root = makeTempDir("atomic-detach-listing-", plainFolder);
+		const agentDir = join(root, "agent");
+		mkdirSync(agentDir, { recursive: true });
+		const mountA = registerMount(join(root, "mnt-a"));
+		const snapshots = {
+			on: true,
+			storage: pathToFileURL(join(root, "store")).toString(),
+			baseCacheDir: join(root, "bases"),
+			imageDir: join(root, "images"),
+			imageSizeBytes: 512 * 1024 * 1024,
+		};
+		try {
+			const prepared = await prepareSnapshotBase({
+				imageSizeBytes: snapshots.imageSizeBytes,
+				setup: (mp) => writeFileSync(join(mp, "README.md"), "base\n"),
+				snapshots,
+				agentDir,
+				env: {},
+			});
+			await initSnapshotWorktree({
+				cwd: mountA,
+				baseId: prepared.base.baseId,
+				chain: "detach",
+				snapshots,
+				agentDir,
+				env: {},
+			});
+			writeFileSync(join(mountA, "work.txt"), "first\n");
+			const saved = await saveSnapshot({
+				cwd: mountA,
+				chain: "detach",
+				reason: "release",
+				keepMounted: true,
+				snapshots,
+				agentDir,
+				env: {},
+			});
+			assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+			const { stateDir } = await resolveWorktreeStateDir(snapshots.imageDir, mountA);
+			const marker = await readChainMarker(stateDir);
+			const listing = recordedListingOf(marker);
+			assert.match(listing?.digest ?? "", /^[0-9a-f]{64}$/u);
+		} finally {
+			runSystemUnmountSync(mountA);
+		}
+	});
 });

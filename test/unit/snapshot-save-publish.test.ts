@@ -32,6 +32,7 @@ import {
 	WORKTREE_NOT_SET_UP,
 	writeChainMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { tempOwnerTag } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import { quoteShellWord } from "../../packages/coding-agent/src/utils/shell-word.ts";
 import {
 	BLOCK,
@@ -818,6 +819,33 @@ describe("a worktree image path outside snapshots.imageDir", () => {
 		if (restored.status !== "restored") throw new Error("unreachable");
 		assert.equal(dirname(dirname(restored.imagePath)), env.sandbox.imageDir);
 		assert.deepEqual(readImageSlice(restored.imagePath, BLOCK * 6), Buffer.alloc(BLOCK, 0xcd));
+	});
+
+	test("a save of an image named outside removes what crashed saves left beside it", async () => {
+		const env = await savedChain();
+		const outside = join(env.sandbox.root, "outside", "wt.img");
+		mkdirSync(dirname(outside), { recursive: true, mode: 0o700 });
+		const { stateDir } = await resolveWorktreeStateDir(env.sandbox.imageDir, env.mountA);
+		const marker = await readChainMarker(stateDir);
+		if (marker === undefined) throw new Error("no marker");
+		copyFileSync(env.imageA, outside);
+		env.mock.mounted.set(env.mountA, outside);
+		await writeChainMarker(stateDir, { ...marker, imagePath: outside });
+		const tag = await tempOwnerTag();
+		const deadPid = 4194399;
+		const leftovers = [`.atomic-checkpoint-${deadPid}-${tag}-a.img`, `.atomic-copy-probe-${deadPid}-${tag}-b`].map(
+			(name) => join(dirname(outside), name),
+		);
+		const ownCopy = join(dirname(outside), `.atomic-checkpoint-${process.pid}-${tag}-in-use.img`);
+		for (const path of [...leftovers, ownCopy]) writeFileSync(path, "x");
+
+		const saved = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, imagePath: outside, ...env.common });
+		assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+		assert.deepEqual(
+			leftovers.filter((path) => existsSync(path)),
+			[],
+		);
+		assert.ok(existsSync(ownCopy), "a copy that belongs to a running process is kept");
 	});
 });
 
