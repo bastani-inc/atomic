@@ -84,6 +84,12 @@ describe("removing a chain", () => {
 		);
 		// Generation 2's block 5 is named by no other chain; generation 1's objects are shared with the fork.
 		assert.ok(report.reclaimableBytes > 0, `reclaimable ${report.reclaimableBytes}`);
+		// Generation 1's layer stays: the fork's generation 1 names it.
+		assert.deepEqual(
+			report.keptLayers.map((layer) => layer.keptBy),
+			[[{ chain: "kept", generation: 1, snapshotId: report.keptLayers[0]?.keptBy[0]?.snapshotId }]],
+		);
+		assert.ok((report.keptLayers[0]?.storedBytes ?? 0) > 0);
 		assert.match(report.cleanupCommand, /^atomic snapshots cleanup --storage file:\/\//u);
 		const listed = await listSnapshots({ cwd: env.outside, chain: SOURCE, ...env.common });
 		assert.equal(listed.head?.generation, 2);
@@ -690,5 +696,96 @@ describe("atomic snapshots remove", () => {
 		const again = await cli(env, ["--chain", SOURCE, "--yes", "--json"]);
 		assert.equal(again.code, 1);
 		assert.equal((JSON.parse(again.stdout) as { error: { code: string } }).error.code, "no-chain");
+	});
+
+	test("reports a shared layer even when the removed chain already dropped an older generation naming it, omits unrelated chains, and prints the layer count", async () => {
+		const sandbox = createSnapshotSandbox("atomic-remove-superseded-");
+		const mock = createMockMount();
+		const snapshots = { ...snapshotSettings(sandbox, mock.controller), keepGenerations: 1 };
+		const common = { snapshots, agentDir: sandbox.agentDir, env: {} };
+		const prepared = await prepareTestBase(sandbox, mock.controller);
+		const mountA = sandbox.mount("a");
+		const initA = await initSnapshotWorktree({ cwd: mountA, baseId: prepared.base.baseId, chain: SOURCE, ...common });
+		writeImageBlock(initA.imagePath, BLOCK * 4, 0xb1);
+		const gen1 = await saveSnapshot({ cwd: mountA, chain: SOURCE, ...common });
+		if (!gen1.saved) throw gen1.error;
+		await forkSnapshot({ fromChain: SOURCE, chain: "kept", generation: 1, ...common });
+		writeImageBlock(initA.imagePath, BLOCK * 5, 0xb2);
+		const gen2 = await saveSnapshot({ cwd: mountA, chain: SOURCE, ...common });
+		if (!gen2.saved) throw gen2.error;
+
+		const mountU = sandbox.mount("u");
+		const initU = await initSnapshotWorktree({
+			cwd: mountU,
+			baseId: prepared.base.baseId,
+			chain: "unrelated",
+			...common,
+		});
+		writeImageBlock(initU.imagePath, BLOCK * 6, 0xc1);
+		const u1 = await saveSnapshot({ cwd: mountU, chain: "unrelated", ...common });
+		if (!u1.saved) throw u1.error;
+		await forkSnapshot({ fromChain: "unrelated", chain: "unrelated-kept", generation: 1, ...common });
+		writeImageBlock(initU.imagePath, BLOCK * 7, 0xc2);
+		const u2 = await saveSnapshot({ cwd: mountU, chain: "unrelated", ...common });
+		if (!u2.saved) throw u2.error;
+
+		const report = await removeSnapshotChain({ chain: SOURCE, cwd: sandbox.root, dryRun: true, ...common });
+		assert.equal(report.keptLayers.length, 1);
+		assert.deepEqual(
+			report.keptLayers.map((layer) => layer.keptBy),
+			[[{ chain: "kept", generation: 1, snapshotId: report.keptLayers[0]?.keptBy[0]?.snapshotId }]],
+		);
+		assert.ok((report.keptLayers[0]?.storedBytes ?? 0) > 0);
+
+		const env = { sandbox, common, mountA, imageA: initA.imagePath, outside: sandbox.root };
+		const dry = await cli(env, ["--chain", SOURCE, "--dry-run"]);
+		assert.equal(dry.code, 0);
+		assert.match(dry.stdout, /1 of its layer\(s\) \(.+\) stay, because generations of other chains stack on them\./u);
+		const json = await cli(env, ["--chain", SOURCE, "--dry-run", "--json"]);
+		assert.equal(json.code, 0);
+		const parsed = JSON.parse(json.stdout) as { keptLayers: readonly { keptBy: readonly { chain: string }[] }[] };
+		assert.equal(parsed.keptLayers.length, 1);
+		assert.equal(parsed.keptLayers[0]?.keptBy[0]?.chain, "kept");
+
+		let collectStdout = "";
+		let collectStderr = "";
+		const collectCode = await runSnapshotsCommand(
+			["cleanup", "-n", "--grace", "0", "--storage", env.common.snapshots.storage as string],
+			{
+				cwd: env.outside,
+				agentDir: env.common.agentDir,
+				env: {},
+				stdout: (line) => {
+					collectStdout += `${line}\n`;
+				},
+				stderr: (line) => {
+					collectStderr += `${line}\n`;
+				},
+			},
+		);
+		assert.equal(collectCode, 0, collectStderr);
+		assert.match(
+			collectStdout,
+			/2 layer\(s\) \(\d+ bytes\) of the generations it drops stay, because kept generations stack on them\./u,
+		);
+		let collectJsonOut = "";
+		const collectJsonCode = await runSnapshotsCommand(
+			["cleanup", "--dry-run", "--grace", "0", "--json", "--storage", env.common.snapshots.storage as string],
+			{
+				cwd: env.outside,
+				agentDir: env.common.agentDir,
+				env: {},
+				stdout: (line) => {
+					collectJsonOut += `${line}\n`;
+				},
+				stderr: () => {},
+			},
+		);
+		assert.equal(collectJsonCode, 0);
+		const collectParsed = JSON.parse(collectJsonOut) as {
+			keptLayers: readonly { rawBdiffSha256: string; storedBytes: number; keptBy: readonly { chain: string }[] }[];
+		};
+		assert.equal(collectParsed.keptLayers.length, 2);
+		assert.ok(collectParsed.keptLayers.every((layer) => layer.storedBytes > 0));
 	});
 });

@@ -551,6 +551,11 @@ export async function confirmOnTerminal(
 	}
 }
 
+/** The bytes the stored chunks of `layers` take. */
+function keptLayerBytes(layers: readonly { readonly storedBytes: number }[]): number {
+	return layers.reduce((sum, layer) => sum + layer.storedBytes, 0);
+}
+
 /** What `atomic snapshots remove` shows before it removes anything, or after a dry run. */
 function describeChainRemoval(report: RemoveSnapshotChainReport): string[] {
 	const lines = [
@@ -559,6 +564,11 @@ function describeChainRemoval(report: RemoveSnapshotChainReport): string[] {
 			: `Chain ${report.chain} in ${report.storage} has no head; an earlier removal left ${report.manifestKeys.length} of its manifest(s).`,
 		`Removing it deletes ${report.head ? "its head and " : ""}its ${report.manifestKeys.length} manifest(s). \`${APP_NAME} snapshots cleanup\` then deletes about ${formatBytesHuman(report.reclaimableBytes)} of stored objects that no other chain or prepared base uses.`,
 	];
+	if (report.keptLayers.length > 0) {
+		lines.push(
+			`${report.keptLayers.length} of its layer(s) (${formatBytesHuman(keptLayerBytes(report.keptLayers))}) stay, because generations of other chains stack on them.`,
+		);
+	}
 	if (report.worktreeChain === "yes") {
 		lines.push(
 			`This worktree saves to this chain: removing it needs --force, and the worktree's next save then starts the chain afresh at generation 1.`,
@@ -3669,6 +3679,11 @@ async function runSnapshotsSubcommand(
 			// After the store is closed, so a signal during the close is reported too.
 			const stopped = reportIfStopped(asJson);
 			if (stopped !== undefined) return stopped;
+			const keptLayers = result.keptLayers ?? [];
+			const keptLayersNote =
+				keptLayers.length === 0
+					? ""
+					: ` ${keptLayers.length} layer(s) (${keptLayerBytes(keptLayers)} bytes) of the generations it drops stay, because kept generations stack on them.`;
 			if (asJson) {
 				out(JSON.stringify(result, null, 2));
 			} else if (result.status === "skipped") {
@@ -3680,12 +3695,14 @@ async function runSnapshotsSubcommand(
 				out(
 					`Dry run on ${storeUrl}: scanned ${result.manifestsScanned} manifest(s) and ${result.dataObjectsScanned} data object(s); ` +
 						`${result.liveObjects} live, ${result.candidateObjects.length} eligible for deletion (${result.bytesReclaimed} bytes) with grace ${graceSeconds}s.` +
+						keptLayersNote +
 						(noActiveWriters ? "" : " A real run checks whether this storage needs --no-active-writers."),
 				);
 			} else {
 				out(
 					`Deleted ${result.deleted.length} unreferenced object(s) (${result.bytesReclaimed} bytes) from ${storeUrl} ` +
-						`(${result.liveObjects} live retained, ${result.skippedPrecondition.length} kept because a save was using them, ${result.failed.length} failed).`,
+						`(${result.liveObjects} live retained, ${result.skippedPrecondition.length} kept because a save was using them, ${result.failed.length} failed).` +
+						keptLayersNote,
 				);
 			}
 			if (result.status === "skipped") return 3;

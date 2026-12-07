@@ -289,6 +289,24 @@ describe("collecting stacked generations", () => {
 		);
 		for (const generation of kept) await assertRestorable(store, generation, chain.base);
 		assert.deepEqual(result.deleted, [], "generations 3 and 4 still stack on the layers generations 1 and 2 wrote");
+		const keptBy = kept.map((generation) => ({
+			chain: "c1",
+			generation: generation.generation,
+			snapshotId: generation.snapshotId,
+		}));
+		const byLayer = (a: { readonly rawBdiffSha256: string }, b: { readonly rawBdiffSha256: string }) =>
+			a.rawBdiffSha256.localeCompare(b.rawBdiffSha256);
+		assert.deepEqual(
+			[...(result.keptLayers ?? [])].sort(byLayer),
+			dropped
+				.map((generation) => ({
+					rawBdiffSha256: generation.stack.at(-1)!.rawBdiffSha256,
+					storedBytes: generation.stack.at(-1)!.chunks.reduce((sum, chunk) => sum + chunk.bytes.byteLength, 0),
+					keptBy,
+				}))
+				.sort(byLayer),
+			"each layer the dropped generations' manifests name, once, with the kept generations that stack on it",
+		);
 		// A save that starts a new stack against the base, and one on top of it: no retained generation names the old
 		// stack's layers any more, so they go.
 		const fresh = [await chain.save(next, true), await chain.save(next)];
@@ -324,6 +342,79 @@ describe("collecting stacked generations", () => {
 				.sort(),
 		);
 		await assertRestorable(store, forked, base);
+		// The source's layers the fork names stay, each reported once with the fork's generation that names it.
+		assert.deepEqual(
+			[...(result.keptLayers ?? [])].sort((a, b) => a.rawBdiffSha256.localeCompare(b.rawBdiffSha256)),
+			forkedFrom.stack
+				.map((layer) => ({
+					rawBdiffSha256: layer.rawBdiffSha256,
+					storedBytes: layer.chunks.reduce((sum, chunk) => sum + chunk.bytes.byteLength, 0),
+					keptBy: [{ chain: "fork", generation: 1, snapshotId: "snap-fork-1" }],
+				}))
+				.sort((a, b) => a.rawBdiffSha256.localeCompare(b.rawBdiffSha256)),
+		);
+	});
+
+	test("reports a layer a dropped rollback only copied once, by the kept generations that name it", async () => {
+		const store = newStore();
+		const next = random(8);
+		const chain = new Chain(store, "c1", chunkOf(randomBytes(next, 64)));
+		const first = await chain.save(next);
+		await chain.save(next, true);
+		// A rollback to generation 1 publishes its one layer again, as a single-diff generation of its own.
+		await chain.publish(first.stack, "snap-c1-rollback");
+		chain.keepGenerations = 1;
+		// A save stacked on the rollback: the only generation kept, and it names generation 1's layer.
+		const top = await chain.save(next);
+
+		const result = await collect(store);
+
+		assert.equal(result.prunedManifests?.length, 3, "generations 1 to 3 are dropped");
+		assert.deepEqual(result.keptLayers, [
+			{
+				rawBdiffSha256: first.stack[0]!.rawBdiffSha256,
+				storedBytes: first.stack[0]!.chunks.reduce((sum, chunk) => sum + chunk.bytes.byteLength, 0),
+				keptBy: [{ chain: "c1", generation: 4, snapshotId: top.snapshotId }],
+			},
+		]);
+	});
+
+	test("counts a repeated chunk once in storedBytes, lists a kept generation once in keptBy, and orders keptLayers by digest", async () => {
+		const store = newStore();
+		const next = random(11);
+		const chain = new Chain(store, "c1", chunkOf(randomBytes(next, 64)));
+		const repeatedChunk = chunkOf(randomBytes(next, 48));
+		const dupLayer: Layer = {
+			generation: 1,
+			snapshotId: "snap-dup-1",
+			against: "base",
+			chunks: [repeatedChunk, repeatedChunk],
+			rawBdiffSha256: sha256Bytes(concat([repeatedChunk, repeatedChunk])),
+		};
+		const secondLayer = layerOf(next, 2, "snap-dup-2", { generation: 1, snapshotId: "snap-dup-1" });
+		await chain.publish([dupLayer], "snap-dup-1");
+		await chain.publish([dupLayer, secondLayer], "snap-dup-2");
+		chain.keepGenerations = 1;
+		const keptGen = await chain.publish([dupLayer, dupLayer, secondLayer], "snap-dup-3");
+
+		const result = await collect(store);
+
+		const expected = [
+			{
+				rawBdiffSha256: dupLayer.rawBdiffSha256,
+				storedBytes: repeatedChunk.dataBytes,
+				keptBy: [{ chain: "c1", generation: 3, snapshotId: keptGen.snapshotId }],
+			},
+			{
+				rawBdiffSha256: secondLayer.rawBdiffSha256,
+				storedBytes: [...new Set(secondLayer.chunks.map((c) => c.dataKey))].reduce(
+					(sum, k) => sum + secondLayer.chunks.find((c) => c.dataKey === k)!.dataBytes,
+					0,
+				),
+				keptBy: [{ chain: "c1", generation: 3, snapshotId: keptGen.snapshotId }],
+			},
+		].sort((a, b) => a.rawBdiffSha256.localeCompare(b.rawBdiffSha256));
+		assert.deepEqual(result.keptLayers, expected);
 	});
 
 	test("keeps an uploading save's layer until its manifest is published, inside the grace period", async () => {

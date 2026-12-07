@@ -1,3 +1,4 @@
+export type { SnapshotGenerationRef, SnapshotKeptLayer } from "../snapshot-storage/index.js";
 export {
 	admitLocalBaseImage,
 	baseCacheDirForStore,

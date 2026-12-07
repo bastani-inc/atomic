@@ -14,12 +14,15 @@ import {
 	isSnapshotError,
 	listSnapshots,
 	prepareSnapshotBase,
+	type RemoveSnapshotChainReport,
 	type RestoreSnapshotOptions,
 	restoreSnapshot,
 	rollbackSnapshot,
 	SnapshotError,
 	type SnapshotErrorCode,
+	type SnapshotGenerationRef,
 	type SnapshotHeadReport,
+	type SnapshotKeptLayer,
 	type SnapshotMemoryImageReport,
 	type SnapshotMountController,
 	type SnapshotRestoreReport,
@@ -62,6 +65,8 @@ export type Reports = SnapshotSaveReport | SnapshotRestoreReport | SnapshotHeadR
 export const memoryImageOf = (
 	report: Extract<SnapshotSaveReport, { saved: true }>,
 ): SnapshotMemoryImageReport | undefined => report.memory;
+export const keptLayersOf = (report: RemoveSnapshotChainReport): readonly SnapshotKeptLayer[] => report.keptLayers;
+export const keptByOf = (layer: SnapshotKeptLayer): readonly SnapshotGenerationRef[] => layer.keptBy;
 export type Handle = Pick<AgentSessionSnapshotsHandle, "save" | "status" | "head">;
 export type RestoreForce = NonNullable<RestoreSnapshotOptions["force"]>;
 export type Controller = SnapshotMountController;
@@ -114,5 +119,7 @@ export type Published = atomic.PublishedSnapshotBase;
 export type Checkpoint = atomic.SnapshotBaseCheckpoint;
 // @ts-expect-error host base step types
 export type HostOptions = atomic.SnapshotHostOptions;
+// @ts-expect-error internal manifest layer helper
+export const layerRefsInternal = atomic.manifestLayerRefs;
 // @ts-expect-error the engine's runtime override, which only the RPC handler sets
 export const runtimeOverride: atomic.AgentSession["_setRuntimeSnapshotsOverride"] = () => {};
