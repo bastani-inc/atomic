@@ -1825,8 +1825,9 @@ async function restoreSnapshotAttempt(
 			layerBdiffPaths,
 			stagedImagePath,
 			scratchDir: tempDir,
-			// A mount helper's images folder is the host's: other accounts may rename or link files in it.
-			inPlace: !usesMountHelper,
+			// Only the worktree's private state folder, checked above, is known to be renamed and linked in by no other
+			// account: a mount helper's images folder is the host's, and another folder isn't checked.
+			inPlace: !usesMountHelper && resolve(dirname(stagedImagePath)) === resolve(stateDir),
 			verify: Boolean(manifestToApply.diff.targetRawSha256),
 			onLayerApplied: (index) => {
 				appliedDiffBytes += layers[index]!.diffDataBytes;

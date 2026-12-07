@@ -295,6 +295,33 @@ describe("restoring a generation stacked from layers", () => {
 		);
 	});
 
+	test("an image named in a folder other than the worktree's checked state folder takes each later layer in a new file", async () => {
+		const chain = await stackedChain();
+		const { sandbox, snapshots } = chain;
+		const native = loadNativeBlockdiff();
+		const apply = native.blockdiffApply.bind(native);
+		const layerApplies: string[] = [];
+		vi.spyOn(native, "blockdiffApply").mockImplementation(async (options) => {
+			if (/layer-\d+\.bdiff$/u.test(options.bdiffInput)) layerApplies.push(options.bdiffInput);
+			return { ...(await apply(options)), usedReflink: true };
+		});
+		const imagePath = join(sandbox.imageDir, "elsewhere", "named.img");
+		const head = await restoreSnapshot({
+			cwd: sandbox.mount("named"),
+			chain: STACK,
+			imagePath,
+			snapshots,
+			agentDir: sandbox.agentDir,
+			env: {},
+		});
+		assert.ok(head.status === "restored", JSON.stringify(head));
+		assert.ok(readFileSync(imagePath).equals(readFileSync(chain.images[4]!)));
+		assert.deepEqual(
+			layerApplies.map((path) => path.split(/[\\/]/u).at(-1)),
+			["layer-1.bdiff", "layer-2.bdiff", "layer-3.bdiff"],
+		);
+	});
+
 	test.skipIf(process.platform !== "linux")(
 		"in a mount helper's images folder, which other programs may write, each later layer goes into a new file",
 		async () => {
