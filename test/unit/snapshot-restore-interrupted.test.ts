@@ -607,6 +607,60 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 		);
 	});
 
+	/** Worktree B, mounted, with a restore of the head into it whose mount fails, and `afterDetach` run as that restore detaches the new image. */
+	async function failedMountThen(afterDetach: (imagePath: string) => void) {
+		let failing = false;
+		let failed = false;
+		const env = await behindHeadWorktree({
+			failMount: () => {
+				if (!failing || failed) return false;
+				failed = true;
+				return true;
+			},
+			onUnmount: (imagePath) => {
+				if (failed) afterDetach(imagePath);
+			},
+		});
+		const original = readFileSync(env.imageB);
+		failing = true;
+		const outcome = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+		return { env, original, outcome };
+	}
+
+	test("a failed mount whose new image is gone once detached puts the previous image back and mounts it", async () => {
+		const { env, original, outcome } = await failedMountThen((imagePath) => rmSync(imagePath));
+		assert.equal(outcome.status, "conversation-only");
+		if (outcome.status !== "conversation-only") throw new Error("unreachable");
+		assert.equal(outcome.message, "mount failed");
+		assert.ok(readFileSync(env.imageB).equals(original), "the previous image is back at its path");
+		assert.deepEqual(backupsBeside(env.imageB), []);
+		assert.equal(env.mount.mounted.get(resolve(env.workB)), resolve(env.imageB));
+	});
+
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"a failed mount whose new image can't be looked at once detached keeps both images and names both",
+		async () => {
+			let locked = "";
+			const { env, original, outcome } = await failedMountThen((imagePath) => {
+				locked = dirname(imagePath);
+				chmodSync(locked, 0o000);
+			});
+			chmodSync(locked, 0o700);
+			assert.equal(outcome.status, "conversation-only");
+			if (outcome.status !== "conversation-only") throw new Error("unreachable");
+			const aside = backupsBeside(env.imageB).map((name) => join(dirname(env.imageB), name));
+			assert.equal(aside.length, 1);
+			assert.ok(readFileSync(aside[0]!).equals(original), "the previous image stays aside");
+			assert.ok(
+				outcome.message.endsWith(
+					` The restored image stays at "${env.imageB}" because it may have been written to while mounted; your ` +
+						`previous image is kept at "${aside[0]}". Keep the one you want at "${env.imageB}", delete the other, then retry.`,
+				),
+				outcome.message,
+			);
+		},
+	);
+
 	test("a restore that can't detach the image after a failed mount removes nothing", async () => {
 		let failing = false;
 		let mountFailed = false;
