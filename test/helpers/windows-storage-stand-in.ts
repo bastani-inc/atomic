@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 
@@ -184,7 +184,7 @@ const PRELUDE = String.raw`
 $global:FakeStateFile = $env:ATOMIC_TEST_WINSTORE
 $global:FakeLogFile = $env:ATOMIC_TEST_WINSTORE_LOG
 function global:Read-FakeState { Get-Content -Raw -LiteralPath $global:FakeStateFile | ConvertFrom-Json -AsHashtable }
-function global:Save-FakeState($s) { $s | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $global:FakeStateFile }
+function global:Save-FakeState($s) { $tmp = $global:FakeStateFile + '.' + $PID + '.tmp'; $s | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $tmp; [System.IO.File]::Move($tmp, $global:FakeStateFile, $true) }
 function global:Write-FakeCall([string]$name, [object[]]$parts) { $line = (@($name) + @($parts | ForEach-Object { [string]$_ })) -join [char]31; Add-Content -LiteralPath $global:FakeLogFile -Value $line }
 function global:Assert-FakeOk([string]$name, $cmdlet) {
   $s = Read-FakeState
@@ -614,7 +614,12 @@ export function createWindowsStorageStandIn(model: WindowsStorageModel = emptyMo
 		preludeFile,
 		env,
 		read: () => JSON.parse(readFileSync(stateFile, "utf8")) as WindowsStorageModel,
-		write: (next) => writeFileSync(stateFile, JSON.stringify(next, null, 2)),
+		// A whole new file renamed over the old one, as the stand-in's own saves do: a reader never sees half of it.
+		write: (next) => {
+			const temporary = `${stateFile}.${process.pid}.tmp`;
+			writeFileSync(temporary, JSON.stringify(next, null, 2));
+			renameSync(temporary, stateFile);
+		},
 		update: (change) => {
 			const next = standIn.read();
 			change(next);
