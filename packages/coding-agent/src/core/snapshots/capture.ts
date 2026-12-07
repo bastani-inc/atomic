@@ -3275,6 +3275,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				omitted: [],
 				notPreserved: [],
 				...(forcedWhileInUse?.length ? { forcedWhileInUse } : {}),
+				...unprotectedFolderOf(mountPoint),
 				...(await lowDiskSpaceOf(imagePath)),
 				ms: Math.round(performance.now() - started),
 			};

@@ -35,6 +35,8 @@ const image = vi.hoisted(() => ({
 	atDetach: -2,
 	/** Runs as the check answers; what it throws, the check rejects with. */
 	onCheck: undefined as ((imagePath: string) => void) | undefined,
+	/** Why Windows wouldn't make the worktree's folder refuse new files while the release had it detached. */
+	unprotected: undefined as string | undefined,
 }));
 
 vi.mock("../../packages/coding-agent/src/core/snapshots/detached-image.js", async (importOriginal) => {
@@ -59,13 +61,15 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", asyn
 		...real,
 		platformImageFormat: (os: NodeJS.Platform = process.platform) =>
 			os === "linux" ? "apfs-sparseimage" : real.platformImageFormat(os),
+		unprotectedWorktreeFolder: (mountPoint: string) =>
+			image.unprotected ?? real.unprotectedWorktreeFolder(mountPoint),
 	};
 });
 
 const tempDirs: string[] = [];
 
 afterEach(() => {
-	Object.assign(image, { writes: 0, saved: -1, atDetach: -2, onCheck: undefined });
+	Object.assign(image, { writes: 0, saved: -1, atDetach: -2, onCheck: undefined, unprotected: undefined });
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
@@ -195,6 +199,19 @@ describe("a release save", () => {
 		assert.equal(released.saved && released.uploadedBytes, 0);
 		assert.deepEqual(await w.generations(), [1]);
 		assert.equal(w.mounted.has(w.cwd), false, "the release still detaches the worktree");
+	});
+
+	test("of a worktree nobody changed still reports a folder Windows wouldn't protect while it was detached", async () => {
+		const w = await savedWorktree();
+		image.unprotected = "icacls exited 5: Access is denied.";
+
+		const released = await w.save({ reason: "release" });
+
+		assert.equal(released.saved && released.unchanged, true, released.saved ? "" : released.error.message);
+		assert.deepEqual(released.saved && released.unprotectedFolder, {
+			folder: w.cwd,
+			reason: "icacls exited 5: Access is denied.",
+		});
 	});
 
 	test("four times in a row, mounting the worktree again between them, leaves the chain where it was", async () => {
