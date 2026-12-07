@@ -340,7 +340,7 @@ For the exact cost-based pacing constants and backoff schedule, see [`docs/histo
 A search adds one `:0:` note line when the index couldn't narrow results (omitted when no matches exist across full coverage, or when the byte budget is too small):
 
 - **Unindexed entries:** Appears when a search scans 256 or more unindexed entries (noting if the current session is being indexed now, or pointing to `atomic storage index` and `atomic storage index status`).
-- **Unindexable patterns:** Appears when every match alternative doesn't require a literal substring of at least 3 characters (for example `q\d{4}` or `invoice|q\d{4}`, whereas `invoice|receipt` narrows), suggesting adding literal text so the index can narrow candidates.
+- **Unindexable patterns:** Appears when at least one match alternative lacks a required literal substring of at least 3 characters (for example `q\d{4}`, `(?:invoice)?q\d{4}`, or `invoice|q\d{4}`, whereas `invoice|receipt` narrows), suggesting adding literal text so the index can narrow candidates.
 
 #### Check and complete the index {#check-the-index}
 
