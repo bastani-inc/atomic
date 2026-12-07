@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
 import { getKeybindings, setKeybindings } from "@bastani/atomic-tui";
-import { afterEach, beforeEach, test } from "vitest";
+import { afterEach, beforeEach, test, vi } from "vitest";
 import { KeybindingsManager } from "../../packages/coding-agent/src/core/keybindings.js";
 import type { OperationId } from "../../packages/coding-agent/src/core/tasks/contracts.js";
 import { initTheme, theme } from "../../packages/coding-agent/src/modes/interactive/theme/theme.js";
@@ -47,6 +47,9 @@ function firstFrameOf(view: (ui: TaskInspectorUi) => Promise<unknown>): Promise<
 }
 
 test("/tasks lists, from its first frame, a subagent started after the task store last read the task journal", async () => {
+	// A wake within 200 ms of a drain waits for that much time to pass: with the clock stopped, the store reads the
+	// journal only when something drains it, as it is a read behind in the instant /tasks opens.
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
 	const fixture = taskFixture();
 	try {
 		await fixture.start("earlier subagent");
@@ -69,5 +72,6 @@ test("/tasks lists, from its first frame, a subagent started after the task stor
 		assert.match(selected, /newest subagent/, "and selects it, the first row");
 	} finally {
 		await fixture.dispose();
+		vi.useRealTimers();
 	}
 });
