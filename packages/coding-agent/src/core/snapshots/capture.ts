@@ -768,7 +768,7 @@ export function validateImageManifestV4(
 
 /**
  * The layers that rebuild a generation's image from its base, oldest first. A v3 manifest is one layer: its `diff`
- * against the base.
+ * against the base, with only the chunk and range fields a v4 layer may hold, so a writer can stack on it as is.
  */
 export function manifestLayers(
 	manifest: BlockdiffImageManifestV3 | BlockdiffImageManifestV4,
@@ -781,7 +781,16 @@ export function manifestLayers(
 			snapshotId: manifest.snapshotId,
 			against: "base",
 			chunkSizeBytes: diff.chunkSizeBytes,
-			chunks: diff.chunks,
+			chunks: diff.chunks.map((chunk) => ({
+				bucket: chunk.bucket,
+				ranges: chunk.ranges.map((range) => ({ offset: range.offset, length: range.length })),
+				dataKey: chunk.dataKey,
+				dataSha256: chunk.dataSha256,
+				dataBytes: chunk.dataBytes,
+				encoding: chunk.encoding,
+				rawSha256: chunk.rawSha256,
+				rawBytes: chunk.rawBytes,
+			})),
 			rangeCount: diff.rangeCount,
 			diffDataBytes: diff.diffDataBytes,
 			storedBytes: diff.storedBytes,

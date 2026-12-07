@@ -168,6 +168,30 @@ describe("stacked snapshot manifests", () => {
 		assert.match(String(diff.targetRawSha256), /^[0-9a-f]{64}$/u);
 	});
 
+	test("a single-diff generation with fields a stack doesn't define reads as a layer a stack can build on", async () => {
+		const { store, first, second } = await twoSavedGenerations();
+		const diff = first.diff as Json;
+		const [chunk0, ...rest] = diff.chunks as Json[];
+		const [range0, ...otherRanges] = chunk0!.ranges as Json[];
+		const extended = {
+			...first,
+			diff: {
+				...diff,
+				chunks: [{ ...chunk0, note: "kept by v3", ranges: [{ ...range0, zero: false }, ...otherRanges] }, ...rest],
+			},
+		};
+		const single = await put(store, extended);
+		const [lower] = manifestLayers(await loadImageManifest(store, single.id));
+		const stacked = await put(
+			store,
+			withLayers(second, [lower as unknown as Json, layerOf(second, { generation: 1, snapshotId: single.id })]),
+		);
+		assert.deepEqual(
+			manifestLayers(await loadImageManifest(store, stacked.id)).map((layer) => layer.chunks),
+			[(first.diff as Json).chunks, (second.diff as Json).chunks],
+		);
+	});
+
 	test("the single-diff reader refuses a stacked generation instead of applying its last layer alone", async () => {
 		const { store, first, second } = await twoSavedGenerations();
 		const { id } = await put(store, stackOf(first, second));
