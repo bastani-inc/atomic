@@ -52,12 +52,15 @@ import {
 	type SnapshotSandbox,
 	writeImageBlock,
 } from "../helpers/snapshot-image-fixtures.js";
+import { startStandInMountHelper } from "../helpers/stand-in-mount-helper.js";
 
 const stores: SnapshotObjectStore[] = [];
 const servers: Server[] = [];
 const fds: number[] = [];
+const cleanups: (() => Promise<void> | void)[] = [];
 
 afterEach(async () => {
+	while (cleanups.length > 0) await cleanups.pop()!();
 	while (stores.length > 0) await stores.pop()!.close();
 	while (servers.length > 0) {
 		const server = servers.pop()!;
@@ -966,6 +969,63 @@ describe.skipIf(process.platform === "win32")("base checkpoints kept by the moun
 			`Error (invalid-setting): The secrets file "${join(sandbox.root, "scan.json")}" can't be used: it doesn't exist. Nothing was published.`,
 		);
 		assert.deepEqual(helper.requests, []);
+	});
+
+	test("host publish --scan-secrets-file refuses a base the helper hands over by descriptor when a listed value is in it, and stores nothing", async () => {
+		const sandbox = createSnapshotSandbox("atomic-host-helper-");
+		const images = join(sandbox.root, "helper-images");
+		const slots = join(sandbox.root, "helper-slots");
+		mkdirSync(images, { recursive: true });
+		mkdirSync(slots, { recursive: true });
+		// A real helper's answer to open: the kept copy as a read-only descriptor, by SCM_RIGHTS.
+		const helper = await startStandInMountHelper({
+			root: join(sandbox.root, "helper"),
+			images,
+			slots,
+			onCleanup: (cleanup) => cleanups.push(cleanup),
+		});
+		const imageBytes = 2 * 1024 * 1024;
+		const image = join(images, "base-job-3.img");
+		writeFileSync(image, Buffer.alloc(imageBytes));
+		writeAt(image, imageBytes - TOKEN.length, TOKEN);
+		const scan = writeSecretsFile(sandbox, [TOKEN]);
+		const lines: string[] = [];
+		const run = (args: string[]) =>
+			runSnapshotsCommand(args, {
+				cwd: sandbox.root,
+				agentDir: sandbox.agentDir,
+				env: { ATOMIC_SNAPSHOTS_MOUNT_HELPER: helper.path, ATOMIC_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR: images },
+				stdout: (line) => lines.push(line),
+				stderr: (line) => lines.push(line),
+			});
+		assert.equal(await run(["host", "checkpoint", "--image", image, "--json"]), 0);
+		const { handle } = JSON.parse(lines.pop()!) as { handle: unknown };
+		const published = await run([
+			"host",
+			"publish",
+			"--handle",
+			JSON.stringify(handle),
+			"--scan-secrets-file",
+			scan,
+			"--storage",
+			sandbox.storeUrl,
+			"--json",
+		]);
+		assert.equal(published, 1);
+		const said = lines.join("\n");
+		assert.match(said, /"code": "secret-in-diff"/u);
+		assert.match(
+			said,
+			new RegExp(
+				`The publish found listed secret value #1 \\(UTF-8\\) at byte ${imageBytes - TOKEN.length} of the base image, so nothing was published or recorded\\.`,
+				"u",
+			),
+		);
+		assert.ok(!said.includes(TOKEN), "the value is never printed");
+		assert.deepEqual(filesUnder(sandbox.storeDir), [], "nothing is stored: no object and no base record");
+		assert.deepEqual(helper.ops, ["checkpoint", "open"]);
+		lines.length = 0;
+		assert.equal(await run(["host", "release", "--handle", JSON.stringify(handle), "--json"]), 0);
 	});
 
 	test("prints the helper's handle as JSON and takes it back with --handle", async () => {
