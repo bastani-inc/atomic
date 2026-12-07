@@ -9,6 +9,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { SETTINGS_DEFAULTS } from "../settings-defaults.ts";
 import { DEFAULT_SNAPSHOT_CACHE_MAX_BYTES } from "./cache.js";
+import { assertCredentialObject } from "./credentials.js";
 import { assertSnapshotEncryptionKey, SNAPSHOT_ENCRYPTION_KEY_ENV } from "./encryption.js";
 import {
 	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
@@ -152,6 +153,19 @@ function settingsFileLayer(raw: RawSnapshotSettingsInput | undefined): RawSnapsh
 	if (raw === undefined) return undefined;
 	const { enabled: _legacyEnabled, ...rest } = raw;
 	return rest;
+}
+
+/**
+ * A credential an RPC or SDK caller passes is a credential object or a callback that returns one; anything else is
+ * refused here, before a reader of its fields trips over it.
+ */
+function refuseCredentialThatIsNotAnObject(
+	picked: { readonly value: unknown; readonly source: SnapshotSettingLayer },
+	what: string,
+	storageUrl: string | undefined,
+): void {
+	if (picked.value === undefined || typeof picked.value === "function") return;
+	assertCredentialObject(picked.value, storageUrl ?? "", `${picked.source === "rpc" ? "RPC" : "SDK"} ${what}`);
 }
 
 /** RPC, SDK and CLI options are new in 0.11 and never had `enabled`: refuse it instead of ignoring it. */
@@ -599,6 +613,8 @@ export function resolveSnapshotStorageConfig(
 	const credPicked = pick("credential");
 	const baseCredFilePicked = pick("baseCredentialFile");
 	const baseCredPicked = pick("baseCredential");
+	refuseCredentialThatIsNotAnObject(credPicked, "snapshot credential", canonicalStorage);
+	refuseCredentialThatIsNotAnObject(baseCredPicked, "base storage credential", canonicalBaseStorage);
 
 	const cacheDirPicked = pick("cacheDir");
 	const cacheDir =
