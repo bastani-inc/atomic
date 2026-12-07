@@ -151,9 +151,13 @@ test("a record for a session no manager of this process holds is written by open
 	);
 	const append = store.append.bind(store);
 	const writing = gate();
+	let openedByTheWrite: Promise<SessionManager> | undefined;
 	store.append = async (...args) => {
-		if (args[1].some((entry) => entry.type === "custom" && entry.customType === "task-completion-intent"))
+		if (args[1].some((entry) => entry.type === "custom" && entry.customType === "task-completion-intent")) {
+			// Started from inside the write, after its own open: like any other open, it waits for the record.
+			openedByTheWrite = SessionManager.open(store, id, root, { history: "full" });
 			await writing.hold();
+		}
 		return append(...args);
 	};
 	// The write opens the session through SessionManager.open, which every release has: a process an in-place update
@@ -162,6 +166,8 @@ test("a record for a session no manager of this process holds is written by open
 	try {
 		const write = childSessionNoticeRecords(store, id, { agentDir: root }).appendCustomEntries([intent]);
 		await writing.entered;
+		assert.ok(openedByTheWrite);
+		assert.equal(await settled(openedByTheWrite), false, "an open the write starts waits for the record");
 		assert.ok(
 			opens.mock.calls.some(([from, sessionId]) => from === store && sessionId === id),
 			"the write opened the session with SessionManager.open",
@@ -171,6 +177,7 @@ test("a record for a session no manager of this process holds is written by open
 		writing.release();
 		await write;
 		assert.equal(intents((await opening).getEntries()), 1);
+		assert.equal(intents((await openedByTheWrite).getEntries()), 1);
 	} finally {
 		opens.mockRestore();
 	}

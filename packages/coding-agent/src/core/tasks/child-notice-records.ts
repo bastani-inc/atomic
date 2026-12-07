@@ -61,9 +61,13 @@ export function childSessionNoticeRecords(
 						store,
 						childId,
 						(manager) => claimed(() => append(manager)),
-						() =>
+						(openForWrite) =>
 							claimed(async () =>
-								append(await SessionManager.open(store, childId, undefined, { history: "tail" })),
+								append(
+									await openForWrite(() =>
+										SessionManager.open(store, childId, undefined, { history: "tail" }),
+									),
+								),
 							),
 					);
 			} catch (error) {

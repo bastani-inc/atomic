@@ -10,7 +10,10 @@ import type { SessionStore } from "./storage/session/types.js";
 const opened = new Map<string, WeakRef<object>[]>();
 const opening = new Map<string, Set<Promise<unknown>>>();
 const writing = new Map<string, Promise<unknown>>();
-/** The sessions the current async context writes to on its own ({@link writeInProcess}'s `alone`). */
+/**
+ * The sessions whose own write is opening them in the current async context: only the open {@link writeInProcess}'s
+ * `alone` runs through `openForWrite`, never what the write starts after it.
+ */
 const writingAlone = asyncScope<ReadonlySet<string>>();
 /** Forgets a manager once it is collected, so a session opened once and never again leaves nothing behind. */
 const collected = new FinalizationRegistry<{ readonly id: string; readonly manager: WeakRef<object> }>(
@@ -83,13 +86,14 @@ function held(id: string): WeakRef<object>[] {
 /**
  * Writes to `sessionId` of `store` once no manager of this process is being opened on it and no other such write runs:
  * through the manager last opened on it while one is held (`through`), or else on its own (`alone`), which opens the
- * session itself with `SessionManager.open`. A manager opened meanwhile reads the session after the write.
+ * session itself with `SessionManager.open` inside `openForWrite`: that open, and only it, does not wait for the write.
+ * Any other manager opened meanwhile, also one the write starts, reads the session after the write.
  */
 export async function writeInProcess<M extends object, T>(
 	store: SessionStore,
 	sessionId: string,
 	through: (manager: M) => Promise<T>,
-	alone: () => Promise<T>,
+	alone: (openForWrite: <R>(open: () => Promise<R>) => Promise<R>) => Promise<T>,
 ): Promise<T> {
 	const id = key(store, sessionId);
 	for (;;) {
@@ -106,7 +110,7 @@ export async function writeInProcess<M extends object, T>(
 		const manager = held(id).at(-1)?.deref() as M | undefined;
 		const run =
 			manager === undefined
-				? writingAlone.run(new Set([...(writingAlone.getStore() ?? []), id]), alone)
+				? alone((open) => writingAlone.run(new Set([...(writingAlone.getStore() ?? []), id]), open))
 				: through(manager);
 		writing.set(id, run);
 		try {
