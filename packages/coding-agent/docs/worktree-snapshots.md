@@ -402,7 +402,7 @@ Keeping fewer generations alone doesn't remove the file: once saves stack, the g
 
 The full save still builds on the worktree's prepared base. If the file was in the repository when that base was prepared, the base holds it too: follow [Start a fresh chain and remove the old one](#start-a-fresh-chain-and-remove-the-old-one) with a new base instead.
 
-1. In `~/.atomic/agent/settings.json`, add `"keepGenerations": 1` to the `snapshots` object, next to any snapshot settings you already have, so the next save keeps only its own generation. Set it before the save in step 3: a generation's record of the earlier generations it keeps is written when it's saved.
+1. In `~/.atomic/agent/settings.json`, add `"keepGenerations": 1` to the `snapshots` object, next to any snapshot settings you already have, so the next save keeps only its own generation. Set it before the save in step 3: a generation's record of the earlier generations it keeps is written when it's saved. The setting applies to every worktree that saves from this machine until you remove it in step 3.
 2. Delete the file. Then check that the worktree folder is the mounted worktree:
 
    ```bash
@@ -417,7 +417,7 @@ The full save still builds on the worktree's prepared base. If the file was in t
    sudo fstrim WORKTREE_DIR && atomic snapshots save --full --worktree WORKTREE_DIR
    ```
 
-   If it prints `Nothing changed since generation N` instead of a `saved` line, the generation it would build on is already one `.bdiff` against the base, and the save found no change since it: the trim alone doesn't always count as one. Create any file in the worktree, for example with `touch WORKTREE_DIR/.snapshot-prune`, and run the same `save --full` command again. Then confirm that `atomic snapshots list --worktree WORKTREE_DIR` shows only the generation that save made.
+   If it prints `Nothing changed since generation N` instead of a `saved` line, the generation it would build on is already one `.bdiff` against the base, and the save found no change since it: the trim alone doesn't always count as one. Create any file in the worktree, for example with `touch WORKTREE_DIR/.snapshot-prune`, and run the same `save --full` command again. Then confirm that `atomic snapshots list --worktree WORKTREE_DIR` shows only the generation that save made, and remove `"keepGenerations": 1` from `settings.json` again (or set it back to the value you had), so other worktrees keep their generations.
 
 4. Change into the worktree (`cd WORKTREE_DIR`) and delete the objects no kept generation refers to any more, as described in [Delete what removed generations and chains leave](#delete-what-removed-generations-and-chains-leave). Inside the worktree, those commands use the worktree's snapshot storage, credentials, and client-side encryption key, including those set in a project's `.atomic/settings.json` there. To run them from another folder or machine instead, give them the same storage (`--storage URL`), the same credentials (`--credential-file PATH`, if the storage needs one), and the same client-side encryption key, if the storage uses one (see [Opt in to client-side encryption](/worktree-snapshots/cloud-storage#opt-in-to-client-side-encryption)).
 
