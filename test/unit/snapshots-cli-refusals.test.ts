@@ -484,7 +484,11 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			restore.outcome = refusal;
 			const refused = await run(json ? [...typed, "--json"] : typed);
 			assert.equal(refused.code, 1);
-			const shown = `${refused.stdout}\n${refused.stderr}`;
+			// Nothing printed, raw or decoded, holds the credentials.
+			assert.doesNotMatch(`${refused.stdout}\n${refused.stderr}`, /topsecret|LEAKME|BASELEAK/u);
+			const shown = json
+				? (JSON.parse(refused.stdout) as { error: { message: string } }).error.message
+				: refused.stderr;
 			// A storage URL the settings resolver can't read has no canonical form, so the suggested commands leave it out.
 			assert.ok(shown.includes(`atomic snapshots save --worktree ${folder} --chain a\``), shown);
 			assert.ok(shown.includes(`atomic snapshots fork --new-chain --worktree ${folder}\``), shown);

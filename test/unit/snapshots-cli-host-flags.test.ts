@@ -4,10 +4,15 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import { resolveSnapshotLocalPath } from "../../packages/coding-agent/src/core/snapshot-storage/config.js";
+import { parseSnapshotStorageUrl } from "../../packages/coding-agent/src/core/snapshot-storage/url.ts";
 import { commandInFolder, quoteShellWord } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import { bunExecutable } from "../helpers/runtime.ts";
+
+/** A local storage URL as the settings resolver writes it, on this platform: what a suggested command names. */
+const SRV_STORE = parseSnapshotStorageUrl(pathToFileURL(resolve("/srv/store")).href).canonicalUrl;
 
 const calls = vi.hoisted(() => ({
 	restore: [] as unknown[],
@@ -777,13 +782,13 @@ describe("atomic snapshots fork and restore --from-chain: a fork that can't be m
 	it("fails with exit 1, says the chain was published, and how to mount it", async () => {
 		const into = join(tempDir, "copy");
 		for (const args of [
-			["fork", "--from-chain", "c1", "--into", into, "--storage", "file:///srv/store"],
-			["restore", "--from-chain", "c1", "--new-chain", "--into", into, "--storage", "file:///srv/store"],
+			["fork", "--from-chain", "c1", "--into", into, "--storage", SRV_STORE],
+			["restore", "--from-chain", "c1", "--new-chain", "--into", into, "--storage", SRV_STORE],
 		]) {
 			const text = await run(args);
 			assert.equal(text.code, 1, args.join(" "));
 			assert.equal(text.stdout, "");
-			const words = ["--snapshots", "--chain", "c2", "--into", into, "--storage", "file:///srv/store"];
+			const words = ["--snapshots", "--chain", "c2", "--into", into, "--storage", SRV_STORE];
 			const mount = commandInFolder(
 				tempDir,
 				`atomic snapshots restore ${words.map((word) => quoteShellWord(word)).join(" ")}`,
