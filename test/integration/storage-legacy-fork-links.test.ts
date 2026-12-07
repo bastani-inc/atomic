@@ -189,6 +189,10 @@ async function forksOfUnlinkedRows(
 		await store.append("reader", [messageEntry("reader", rootEntries[unlinkedFrom - 1]!.id)], {
 			expectSeq: reader.lastSeq,
 		});
+		// A fork that reads every row and stores none: none of its links depend on them.
+		assert.ok(
+			await store.createFork(sessionHeader("whole"), completeSessionForkStream("root", root.epoch, 6), source),
+		);
 		const before6 = messageEntry("tail", null);
 		await seedLegacyHistory(
 			database,
@@ -257,6 +261,50 @@ for (const backend of storageBackends.filter((candidate) => ["SQLite file", "Pos
 			withScope(backend, (database, prefix) =>
 				forksOfUnlinkedRows(database, prefix, { unlinkedFrom: 3, unlinkedTo: 3, legacyShares: 6 }),
 			));
+
+		test("a fork's unlinked rows are linked after the unlinked rows its own segments read (#6560)", () =>
+			withScope(backend, async (database, prefix) => {
+				const store = await SqlSessionStore.open(database, { prefix });
+				try {
+					const grandEntries = chain("grand", 4, null);
+					const grand = await store.create(sessionHeader("grand"), grandEntries);
+					const source = { store, sessionId: "grand", epoch: grand.epoch, hashes: [], receipts: new Map() };
+					const root = await store.createFork(
+						sessionHeader("root"),
+						completeSessionForkStream("grand", grand.epoch, 4),
+						source,
+					);
+					assert.ok(root);
+					const own = chain("root", 2, grandEntries[3]!);
+					await store.append("root", own, { expectSeq: root.lastSeq });
+					// As though an older build had stored the grand session's last two rows, and the root's own rows, unlinked.
+					const links = sessionLinkTables(prefix).sessionLinks;
+					await database.run(
+						`UPDATE ${links} SET children = children - 1 WHERE session_id = ? AND seq = 2`,
+						"grand",
+					);
+					await database.run(`DELETE FROM ${links} WHERE session_id = ? AND seq >= 3`, "grand");
+					await database.run(`DELETE FROM ${links} WHERE session_id = ?`, "root");
+					// A fork reading the grand session's first row and the root's last row, under each of which it stores a row.
+					await seedLegacyHistory(
+						database,
+						prefix,
+						store,
+						"legacy",
+						[
+							grandEntries[0]!,
+							messageEntry("legacy", grandEntries[0]!.id),
+							own[1]!,
+							messageEntry("legacy", own[1]!.id),
+						],
+						{ donor: "root" },
+					);
+					await assertLinkedAsSaved(database, prefix, store, "grand");
+					await assertLinkedAsSaved(database, prefix, store, "root");
+				} finally {
+					await store.close();
+				}
+			}));
 
 		for (const ranges of [false, true])
 			test(`a fork whose copied rows hold a child stored before its parent, or a row naming itself, counts only the children after each row, ${ranges ? "one segment naming the run" : "a segment per row"} (#6560)`, () =>
