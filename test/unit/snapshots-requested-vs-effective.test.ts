@@ -1215,7 +1215,11 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 	 * A worktree a host's controller mounted, on chain-of-the-worktree with two generations, whose record keeps no
 	 * listing of its files, as when Atomic couldn't read them: Atomic can't tell its unsaved changes from none.
 	 */
-	async function hostMountedWorktreeWithoutListing(prefix: string, controller: SnapshotMountController) {
+	async function hostMountedWorktreeWithoutListing(
+		prefix: string,
+		controller: SnapshotMountController,
+		settings: { readonly keepGenerations?: number } = {},
+	) {
 		const ws = newWorkspace(prefix);
 		const snapshots = {
 			on: true,
@@ -1224,6 +1228,7 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 			baseCacheDir: join(ws.root, "bases"),
 			imageSizeBytes: IMAGE_BYTES,
 			mountController: controller,
+			...settings,
 		} as unknown as SnapshotSdkOptions;
 		const prepared = await prepareSnapshotBase({
 			imageSizeBytes: IMAGE_BYTES,
@@ -1277,6 +1282,27 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 			const rolledBack = await handler({ id: "r2", type: "rollback_snapshot", to: 1 } as never);
 			assert.ok(rolledBack?.success && rolledBack.command === "rollback_snapshot", JSON.stringify(rolledBack));
 			assert.equal((rolledBack.data as { status: string }).status, "restored");
+		},
+	);
+	test.skipIf(process.platform === "win32")(
+		"an RPC rollback whose target a release would let keepGenerations drop says to raise the cap first",
+		async () => {
+			// Two generations kept: a release that saves changes adds a third, and generation 1 goes.
+			const { handler } = await hostMountedWorktreeWithoutListing(
+				"atomic-rpc-rollback-host-kept-",
+				inProcessMountController(),
+				{ keepGenerations: 2 },
+			);
+
+			const refused = await handler({ id: "r1", type: "rollback_snapshot", to: 1 } as never);
+
+			assert.ok(refused !== undefined && !refused.success, JSON.stringify(refused));
+			assert.ok(
+				refused.error.includes(
+					"with `snapshots.keepGenerations` at 2 that drops generation 1: raise `snapshots.keepGenerations` to at least 3, then send `save_snapshot`",
+				),
+				refused.error,
+			);
 		},
 	);
 	test.skipIf(process.platform === "win32")(

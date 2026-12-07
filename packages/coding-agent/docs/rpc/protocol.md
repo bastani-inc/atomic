@@ -443,7 +443,9 @@ For example, to roll back to generation 1, send these two requests:
 { "type": "rollback_snapshot", "to": 1 }
 ```
 
-When the controller can't say what it has mounted, releasing doesn't help. The refusal then names the forced CLI rollback to run from a shell, `atomic snapshots rollback --generation GENERATION --worktree WORKTREE_DIR --force`, where `GENERATION` is the generation to roll back to and `WORKTREE_DIR` is the worktree's folder. The forced rollback discards changes no save holds.
+If `snapshots.keepGenerations` caps the chain, a release that saves changes adds a generation and can drop the one you're rolling back to. The refusal then says so, and names the least `snapshots.keepGenerations` that keeps it. Raise the setting to that first, then release and roll back.
+
+When the controller can't say what it has mounted, releasing alone may not help. The refusal then names the forced CLI rollback to run from a shell, `atomic snapshots rollback --generation GENERATION --worktree WORKTREE_DIR --force`, where `GENERATION` is the generation to roll back to and `WORKTREE_DIR` is the worktree's folder. The forced rollback discards changes no save holds.
 
 #### fork_snapshot
 

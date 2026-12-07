@@ -506,18 +506,29 @@ export function unconfirmedWorktreeError(
 	},
 	/**
 	 * For a worktree a host's controller mounted: whether the controller says it is mounted, which a detach would
-	 * change, or can't say, which a detach wouldn't.
+	 * change, or can't say. `keepAtLeast` is set when a release that saves changes would add a generation that the
+	 * `keepGenerations` cap makes drop the one asked for: the cap now, and the least that keeps it.
 	 */
-	hostMount?: "mounted" | "unknown",
+	host?: {
+		readonly mount: "mounted" | "unknown";
+		readonly keepAtLeast?: { readonly now: number; readonly needed: number };
+	},
 ): SnapshotError {
 	const refused = `"${mountPoint}" holds a worktree of chain "${chain}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ${why} Nothing was restored.`;
 	// An RPC rollback takes no force. Once its host's controller reports the worktree detached, Atomic rolls back into it.
-	if (asked.overRpc === true && asked.rollback === true && hostMount === "mounted") {
+	if (asked.overRpc === true && asked.rollback === true && host?.mount === "mounted") {
+		const release = `\`save_snapshot\` with \`"reason": "release"\``;
+		const keep = host.keepAtLeast;
 		return new SnapshotError({
 			code: "chain-conflict",
 			message:
-				`${refused} Its host's controller keeps it mounted, and Atomic rolls back into it once it is detached: send ` +
-				`\`save_snapshot\` with \`"reason": "release"\`, which saves any changes and detaches it, then send \`rollback_snapshot\` again.`,
+				keep === undefined
+					? `${refused} Its host's controller keeps it mounted, and Atomic rolls back into it once it is detached: send ` +
+						`${release}, which saves any changes and detaches it, then send \`rollback_snapshot\` again.`
+					: `${refused} Its host's controller keeps it mounted, and Atomic rolls back into it once it is detached. ` +
+						`A release that saves changes adds a generation, and with \`snapshots.keepGenerations\` at ${keep.now} that drops ` +
+						`generation ${generation}: raise \`snapshots.keepGenerations\` to at least ${keep.needed}, then send ${release}, ` +
+						`which saves any changes and detaches it, and send \`rollback_snapshot\` again.`,
 			retryable: false,
 		});
 	}
@@ -1328,7 +1339,19 @@ async function restoreSnapshotAttempt(
 					targetGenNumber,
 					"Atomic has no record of its files to compare with.",
 					options,
-					live === true ? "mounted" : "unknown",
+					{
+						mount: live === true ? "mounted" : "unknown",
+						// A release that saves changes publishes the head's next generation; the cap then keeps the newest ones.
+						...(config.keepGenerations !== undefined &&
+						targetGenNumber < headState.head.generation - config.keepGenerations + 2
+							? {
+									keepAtLeast: {
+										now: config.keepGenerations,
+										needed: headState.head.generation - targetGenNumber + 2,
+									},
+								}
+							: {}),
+					},
 				);
 			}
 		}
