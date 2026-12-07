@@ -626,6 +626,27 @@ describe("a restore whose mount fails puts the previous image back only over the
 		assert.ok(outcome.message.endsWith(keptBoth(env.imageB, aside[0]!)), outcome.message);
 	});
 
+	test("a mount helper's refusal code stays on the error that says both images stay", async () => {
+		const env = await behindHead();
+		env.common.snapshots.mountController.mount = async () => {
+			const [aside] = asideNames(env.imageB);
+			replaceWithCopy(join(dirname(env.imageB), aside!), join(env.root, "original-aside.img"));
+			throw new SnapshotError({
+				code: "io",
+				message: "The disk belongs to another document.",
+				retryable: false,
+				helperCode: "other-document",
+			});
+		};
+		const outcome = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+		assert.equal(outcome.status, "conversation-only");
+		if (outcome.status !== "conversation-only") throw new Error("unreachable");
+		const aside = asideNames(env.imageB).map((name) => join(dirname(env.imageB), name));
+		assert.ok(outcome.message.endsWith(keptBoth(env.imageB, aside[0]!)), outcome.message);
+		assert.equal(outcome.error?.code, "io");
+		assert.equal(outcome.error?.helperCode, "other-document");
+	});
+
 	test("when the restored image can't be moved away, both stay and both are named", async () => {
 		const { env, original, outcome, aside } = await failingMount(() => {
 			throw Object.assign(new Error("EBUSY: resource busy"), { code: "EBUSY" });

@@ -95,7 +95,7 @@ function fakeMounts(
 	/** The image mounted at each folder. */
 	const images = new Map<string, string>();
 	const calls: string[] = [];
-	const mountFails = { next: false };
+	const mountFails = { next: false as boolean | Error };
 	const busy = { holders: undefined as string | undefined };
 	/** While set, the next unmount waits for it before it detaches anything. */
 	const unmountWaits = { next: undefined as Promise<void> | undefined };
@@ -115,6 +115,7 @@ function fakeMounts(
 		},
 		async mount({ mountPoint, imagePath }: SnapshotMountContext) {
 			calls.push("mount");
+			if (mountFails.next instanceof Error) throw mountFails.next;
 			if (mountFails.next) throw new Error("mount: wrong fs type");
 			mkdirSync(mountPoint, { recursive: true });
 			mounted.add(mountPoint);
@@ -323,6 +324,24 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 			report.error.message,
 		);
 		assert.deepEqual(await generations(), [], "nothing is stored while the worktree is left unmounted");
+	});
+
+	test("keeps a mount helper's refusal code when mounting the worktree again fails", async (context) => {
+		const mock = fakeMounts();
+		const { edit, save, quickCopy } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		edit(8192, 0xbc);
+		mock.mountFails.next = new SnapshotError({
+			code: "io",
+			message: "The slot belongs to another document.",
+			retryable: false,
+			helperCode: "other-document",
+		});
+
+		const report = await save({ reason: "release", keepMounted: true });
+		if (report.saved) throw new Error("a save that could not mount the worktree again reported success");
+		assert.equal(report.error.code, "not-mounted");
+		assert.equal(report.error.helperCode, "other-document");
 	});
 
 	test("a save onto a new chain while the folder is not the mounted worktree gives the worktree's own chain to mount it again", async (context) => {

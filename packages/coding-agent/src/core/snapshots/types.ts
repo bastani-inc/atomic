@@ -100,6 +100,8 @@ export interface SnapshotErrorInit {
 	readonly expectedGeneration?: number;
 	/** Remote chain head timestamp observed on `chain-conflict`. */
 	readonly headUpdatedAt?: string;
+	/** The mount helper's own refusal code, when the helper refused (see {@link SnapshotError.helperCode}). */
+	readonly helperCode?: string;
 	readonly cause?: unknown;
 }
 
@@ -110,6 +112,21 @@ export class SnapshotError extends Error {
 	readonly headGeneration?: number;
 	readonly expectedGeneration?: number;
 	readonly headUpdatedAt?: string;
+	/**
+	 * When the mount helper refused the request, the code it answered with, exactly as it sent it: lowercase letters,
+	 * digits and dashes, at most 64. `code` maps the known ones onto Atomic's own codes and the rest onto `"io"`;
+	 * `helperCode` keeps the helper's code either way. It's absent when the error didn't come from a helper's refusal, or
+	 * the helper sent no code or one of another form.
+	 *
+	 * @example
+	 * ```typescript
+	 * const report = await saveSnapshot({ cwd: "/srv/pool/slots/planner-1.root" });
+	 * if (!report.saved && report.error.helperCode === "save-too-large") {
+	 *   // report.error.code is "io": the helper's own code says which refusal it was.
+	 * }
+	 * ```
+	 */
+	readonly helperCode?: string;
 
 	constructor(init: SnapshotErrorInit) {
 		super(init.message, init.cause !== undefined ? { cause: init.cause } : undefined);
@@ -128,6 +145,9 @@ export class SnapshotError extends Error {
 		if (init.headUpdatedAt !== undefined) {
 			this.headUpdatedAt = init.headUpdatedAt;
 		}
+		if (init.helperCode !== undefined) {
+			this.helperCode = init.helperCode;
+		}
 	}
 
 	toJSON(): {
@@ -139,6 +159,7 @@ export class SnapshotError extends Error {
 		readonly headGeneration?: number;
 		readonly expectedGeneration?: number;
 		readonly headUpdatedAt?: string;
+		readonly helperCode?: string;
 	} {
 		return {
 			name: this.name,
@@ -149,6 +170,7 @@ export class SnapshotError extends Error {
 			...(this.headGeneration !== undefined ? { headGeneration: this.headGeneration } : {}),
 			...(this.expectedGeneration !== undefined ? { expectedGeneration: this.expectedGeneration } : {}),
 			...(this.headUpdatedAt !== undefined ? { headUpdatedAt: this.headUpdatedAt } : {}),
+			...(this.helperCode !== undefined ? { helperCode: this.helperCode } : {}),
 		};
 	}
 }

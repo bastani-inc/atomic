@@ -183,6 +183,21 @@ A host re-restoring the head into a worktree it already holds passes `--force` (
 
 A usage mistake exits `2`. With `--json-events` alone it prints one line on stderr, with `--json` alone a JSON error on stdout, and with both one `{"type":"result","error":{"code":"usage",...}}` line on stdout.
 
+A failure exits `1`. With `--json`, or in the `--json-events` result line, the command prints the error as JSON. When the mount helper refuses the request, the error also has `helperCode`, the helper's own code, beside `code`, Atomic's code for it. Atomic's code is `io` for a helper code it doesn't know. For example, for a helper that refuses with `save-too-large`:
+
+```json
+{
+  "error": {
+    "code": "io",
+    "message": "The save is over the document's 2 GiB limit.",
+    "retryable": false,
+    "helperCode": "save-too-large"
+  }
+}
+```
+
+In text mode, without `--json` or `--json-events`, the command prints only Atomic's code and the helper's message. See [`SnapshotError` codes](/worktree-snapshots/reference#errors).
+
 ### Scan a save for secrets
 
 `--scan-secrets-file PATH` names a file holding `{"values": ["..."]}`. On Linux and macOS it must be a regular file with mode `0600`, owned by you, and not a link. On Windows, Atomic checks only that it is a regular file, not its permissions, its owner, or whether it is a link. Each value must be valid Unicode text, with no half of a surrogate pair (as `\ud800` alone in JSON), and at least 8 bytes in every form the scan looks for, since a shorter one would match ordinary data. Text outside ASCII can be shorter in UTF-16 than in UTF-8: three Chinese characters are 9 bytes in UTF-8 but 6 in UTF-16, and refuse. Otherwise the save refuses with `invalid-setting` before anything is paused. List whole credentials: long, random values (16 bytes or more) rarely appear in ordinary data, while an 8-byte value's base64 forms are only 8 characters long.
