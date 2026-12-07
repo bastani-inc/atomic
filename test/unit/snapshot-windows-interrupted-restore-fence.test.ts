@@ -141,9 +141,10 @@ describe("Windows interrupted-restore attachment ownership fence", () => {
 			fakePs,
 			[
 				"#!/bin/sh",
-				`printf '%s\\0%s' "$ATOMIC_CHECK_IMAGE" "$6" > '${recordFile}'`,
-				`if [ -f '${outFile}' ]; then cat '${outFile}'; fi`,
-				`if [ -f '${codeFile}' ]; then exit "$(cat '${codeFile}')"; fi`,
+				'd=$(dirname "$0")',
+				'printf \'%s\\0%s\' "$ATOMIC_CHECK_IMAGE" "$6" > "$d/captured.txt"',
+				'if [ -f "$d/reply.out" ]; then cat "$d/reply.out"; fi',
+				'if [ -f "$d/reply.code" ]; then exit "$(cat "$d/reply.code")"; fi',
 				"exit 0",
 			].join("\n"),
 		);
