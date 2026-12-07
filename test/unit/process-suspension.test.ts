@@ -88,28 +88,43 @@ test.runIf(process.platform === "win32")(
 			'fs.writeFileSync(process.argv[1], "ran");',
 		].join(" ");
 		const suspender = await createProcessSuspender();
-		const child = spawn(process.execPath, ["-e", script, afterWriteFile], {
-			stdio: ["pipe", "pipe", "inherit"],
-		});
-		const exited = new Promise((resolve) => child.once("exit", resolve));
+		let child: ReturnType<typeof spawn> | undefined;
+		let closed: Promise<{ kind: "close" | "error"; detail: string }> | undefined;
 		try {
-			const pid = child.pid;
+			const spawned = spawn(process.execPath, ["-e", script, afterWriteFile], {
+				stdio: ["pipe", "pipe", "inherit"],
+			});
+			child = spawned;
+			closed = new Promise<{ kind: "close" | "error"; detail: string }>((resolve) => {
+				spawned.once("close", (code, signal) =>
+					resolve({ kind: "close", detail: `code=${code} signal=${signal}` }),
+				);
+				spawned.once("error", (error) => resolve({ kind: "error", detail: error.message }));
+			});
+			const pid = spawned.pid;
 			assert.ok(pid !== undefined);
 			// Wait until the first chunk arrives without draining so the child is confirmed inside writeSync.
-			await new Promise<void>((resolve) => child.stdout.once("readable", () => resolve()));
+			const ready = new Promise<"ready">((resolve) => spawned.stdout.once("readable", () => resolve("ready")));
+			const startOutcome = await Promise.race([
+				ready,
+				closed.then((end) => `ended:${end.kind}:${end.detail}` as const),
+				sleep(5_000).then(() => "timeout" as const),
+			]);
+			assert.equal(startOutcome, "ready", `child did not enter blocking pipe write (${startOutcome})`);
 
 			await suspender.suspend(pid);
 			assert.equal(await suspender.isSuspended(pid), true, "a suspended process is reported suspended");
 
 			let received = 0;
 			const drained = new Promise<void>((resolve) => {
-				child.stdout.on("data", (chunk: Buffer) => {
+				spawned.stdout.on("data", (chunk: Buffer) => {
 					received += chunk.length;
 					if (received >= payloadBytes) resolve();
 				});
 			});
 			await Promise.race([
 				drained,
+				closed.then((end) => assert.fail(`child ended before pipe drained (${end.kind}: ${end.detail})`)),
 				sleep(5_000).then(() =>
 					assert.fail(`in-flight pipe write only delivered ${received}/${payloadBytes} bytes`),
 				),
@@ -126,11 +141,11 @@ test.runIf(process.platform === "win32")(
 			while (!existsSync(afterWriteFile) && Date.now() < deadline) await sleep(20);
 			assert.equal(existsSync(afterWriteFile), true, "the resumed process did not continue after its write");
 		} finally {
-			if (child.exitCode === null && child.signalCode === null) {
-				if (child.pid !== undefined) await suspender.resume(child.pid).catch(() => undefined);
-				child.kill("SIGKILL");
+			if (child !== undefined) {
+				if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+				child.stdout?.destroy();
+				await closed;
 			}
-			await exited;
 			await suspender.close();
 			removeTempDirectory(directory);
 		}
