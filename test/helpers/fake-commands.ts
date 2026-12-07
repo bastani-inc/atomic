@@ -60,8 +60,15 @@ next=""
 if [ -d "$d/$n.queue" ]; then next=$(ls "$d/$n.queue" | sort -n | head -n 1); fi
 if [ -n "$next" ]; then r="$d/$n.queue/$next/reply"; fi
 if [ -f "$r.sleep" ]; then
+  s=$(cat "$r.sleep")
+  if [ ! -f "$r.stdout" ] && [ ! -f "$r.stderr" ] && [ ! -f "$r.code" ]; then
+    # A run that only waits becomes the wait itself: stopping it stops the process the caller started, with no shell
+    # or child left holding the caller's pipes. Its reply is used up first, as a run that answers uses it up.
+    [ -n "$next" ] && rm -rf "$d/$n.queue/$next"
+    exec sleep "$s"
+  fi
   trap 'kill $! 2>/dev/null; exit 143' TERM
-  sleep "$(cat "$r.sleep")" & wait $!
+  sleep "$s" </dev/null >/dev/null 2>&1 & wait $!
   trap - TERM
 fi
 [ -f "$r.stdout" ] && cat "$r.stdout"
