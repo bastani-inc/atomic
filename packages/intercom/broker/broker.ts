@@ -4,12 +4,12 @@ import "./bounded-stderr-install.js";
 // MUST stay second: it announces the broker's pid before the rest of the module graph loads (see start-announcement.ts).
 import "./announce-on-import.js";
 import net from "net";
-import { chmodSync, existsSync, writeFileSync, unlinkSync, mkdirSync, readFileSync, rmSync } from "fs";
-import { access } from "fs/promises";
+import { chmodSync, existsSync, writeFileSync, unlinkSync, mkdirSync, readFileSync, renameSync, rmSync } from "fs";
+import { access, rm, writeFile } from "fs/promises";
 import { hostname } from "os";
 import { dirname } from "path";
 import { createHash, randomUUID } from "crypto";
-import { createMessageReader, type JsonWireValue } from "./framing.js";
+import { createMessageReader, INTERCOM_MAX_FRAME_BYTES, type JsonWireValue } from "./framing.js";
 import {
   clientHostsSessions,
   discardHeldWrites,
@@ -33,6 +33,7 @@ import {
 import { type BrokerWatchdog, startBrokerWatchdog } from "./watchdog.js";
 import { retractBrokerStartAnnouncement } from "./start-announcement.js";
 import { type HeldDirectory, holdDirectory, socketPathIdentity } from "./directory-hold.js";
+import { newStartIdentity, pidPublication, readPidPublication } from "./pid-publication.js";
 import { createBrokerHostIdentityReader, systemSources } from "./broker-instance.js";
 import {
 	chooseBrokerSocketPath,
@@ -64,6 +65,7 @@ import {
   DELIVERED_MESSAGE_MAX_ENTRIES,
   DELIVERY_NOT_CONFIRMED_REASON,
   DeliveredMessageCache,
+  prepareDeliveredMessagesFile,
 } from "./delivered-message-cache.js";
 import { isMessage, isSessionRegistration } from "./client-message-validation.js";
 import {
@@ -172,6 +174,9 @@ import {
   ENDED_QUEUE_HANDED_OVER,
   ENDED_QUEUE_KEPT,
   ENDED_QUEUE_RECEIVED,
+  heldInputMaxBytes,
+  storeOpenDelayMs,
+  storePreparationWaitMs,
 } from "./crash-points.js";
 import { releasedAskerReplyRefusal } from "./released-asker-remote-replies.js";
 import { normalizeGroup, normalizeGroups } from "../group.js";
@@ -196,7 +201,8 @@ import {
 	reachPolicyError,
 } from "../reach-policy.js";
 import { type PendingQuestion, PendingQuestionIndex } from "./pending-question-index.js";
-import { AwayAsks, awayQueueFullReason } from "./away-asks.js";
+import { AwayAsks, awayQueueFullReason, prepareAwayAsksFile } from "./away-asks.js";
+import { STORE_PREPARATION_WAIT_MS, StoreFilesNotReadyInTime } from "./store-preparation.js";
 import { terminalChildAskRefusal } from "../recipient-purpose.js";
 import { RecipientReceipts, UNCERTAIN_RECEIPT_REASON } from "./recipient-receipts.js";
 import { deliverAskFailure, deliverHeldToAsker, failLostReply } from "./ask-failures.js";
@@ -218,12 +224,19 @@ let SOCKET_PATH = BROKER_SOCKET_PATH_OVERRIDE ?? getBrokerSocketPath();
 const BROKER_IDLE_TIMEOUT_MS = 5_000;
 const UNCLASSIFIED_CONNECTION_RECHECK_MS = 100;
 const PID_PATH = getBrokerPidPath();
+
 const SOCKET_REPLACEMENT_LOCK_PATH = getBrokerSocketReplacementLockPath();
 
 const LISTEN_ATTEMPTS = 5;
 const LISTEN_RETRY_DELAY_MS = 100;
 const SOCKET_OWNERSHIP_CHECK_MS = 1_000;
 const SHUTDOWN_CLOSE_BOUND_MS = 2_000;
+/**
+ * The most the broker holds, across every connection, of the frames that wait while the first registration's files are
+ * made ready: two of the largest frames it takes. Each connection is read no further once it has a frame held.
+ */
+const HELD_INPUT_MAX_BYTES = 2 * INTERCOM_MAX_FRAME_BYTES;
+
 /** What a registration is answered with once this broker is closing: the client spawns the replacement and registers again. */
 const RETIRING_REFUSAL = {
   type: "registration_failed",
@@ -412,16 +425,18 @@ class IntercomBroker {
 
   private openDeliveredMessages(): DeliveredMessageCache {
     if (this.deliveredMessageCache !== undefined) return this.deliveredMessageCache;
-    // Kept in memory once the directory this broker created is gone: it never creates a removed directory again.
-    const durable = this.holdsIntercomDirectory();
+    // Kept in memory once the directory this broker created is gone: it never creates a removed directory again. Kept
+    // in memory too once making the files ready outlasted its wait, or while it runs: the thread may hold them.
+    const busy = this.storeFilesPreparing ? "the threads making its files ready still run" : this.storeFilesNotReady;
+    const durable = this.holdsIntercomDirectory() && busy === undefined;
     if (!durable)
       console.error(
-        "Intercom broker keeps delivered messages and away asks in memory only: its Intercom directory was removed",
+        `Intercom broker keeps delivered messages and away asks in memory only: ${busy ?? "its Intercom directory was removed"}`,
       );
     // #4751: what waits for away sessions is kept with the same lifetime as the delivered-message authority.
     try {
       // #4829: live asks are written to it too, with their peers' return addresses, so they outlive this broker.
-      const awayAsks = new AwayAsks(durable ? getBrokerAwayAsksPath() : undefined);
+      const awayAsks = new AwayAsks(durable ? getBrokerAwayAsksPath() : undefined, undefined, undefined, durable);
       this.awayAsks = awayAsks;
       this.pendingQuestions.useAwayStore(
         awayAsks,
@@ -435,8 +450,150 @@ class IntercomBroker {
       DELIVERED_MESSAGE_TTL_MS,
       DELIVERED_MESSAGE_MAX_ENTRIES,
       durable ? getBrokerDeliveredMessagesPath() : undefined,
+      undefined,
+      durable,
     );
     return this.deliveredMessageCache;
+  }
+
+  /** Settles once the files the first registration opens were made ready off the event loop, however that ended. */
+  private storesPrepared: Promise<void> | undefined;
+  /** Why the files were not ready in time, once making them ready outlasted its wait: they are then never opened. */
+  private storeFilesNotReady: string | undefined;
+  /** Whether threads are making the files ready now: nothing opens them meanwhile. */
+  private storeFilesPreparing = false;
+  /** Whether those files are ready (or will be opened as before): frames that need them are handled at once. */
+  private storesReady = false;
+  /** Frames that arrived while the files were made ready: handled in arrival order once they are. */
+  private heldInput: Array<{ readonly socket: net.Socket; readonly bytes: number; readonly handle: () => void }> | undefined;
+  /** The held frames' size on the wire, across every connection. */
+  private heldInputBytes = 0;
+  /**
+   * The connections a held frame came on: they are read no further until the frames are released, so a client that
+   * keeps writing meanwhile waits on its own socket, and what is held stays within what one read brought in.
+   */
+  private readonly pausedForHeldInput = new Set<net.Socket>();
+
+  /**
+   * Makes the files the broker keeps for sessions ready on threads of their own, before the first registration opens
+   * them: on a busy disk, writing their schema there would hold every client's request for seconds. The threads write
+   * only while the Intercom directory is still the one this broker holds. A file that could not be made ready is opened
+   * as before, which makes it ready or keeps its store in memory. Once the wait for a thread passed (counted from when it
+   * started), the registrations held meanwhile go on, with both stores in memory: a thread that has not ended may hold
+   * the files still.
+   */
+  private prepareStores(): Promise<void> {
+    if (this.storesPrepared !== undefined) return this.storesPrepared;
+    const directory = this.intercomDirectory;
+    if (this.deliveredMessageCache !== undefined || directory === undefined || !this.holdsIntercomDirectory()) {
+      this.storesPrepared = Promise.resolve();
+      return this.storesPrepared;
+    }
+    const options = {
+      delayMs: storeOpenDelayMs(),
+      waitMs: storePreparationWaitMs(STORE_PREPARATION_WAIT_MS),
+      directory: { path: directory.path, identity: directory.identity },
+    };
+    const report = (store: string) => (error: unknown) => {
+      const why = error instanceof Error ? error.message : String(error);
+      if (error instanceof StoreFilesNotReadyInTime) {
+        this.storeFilesNotReady ??= `its ${store} file was not ready within ${options.waitMs} ms, and the thread making it ready may still hold it`;
+        return;
+      }
+      console.error(`Intercom broker could not make its ${store} file ready off its event loop, so it opens it there: ${why}`);
+    };
+    this.storeFilesPreparing = true;
+    this.storesPrepared = Promise.all([
+      prepareAwayAsksFile(getBrokerAwayAsksPath(), options).catch(report("away-ask")),
+      prepareDeliveredMessagesFile(getBrokerDeliveredMessagesPath(), true, options).catch(report("delivery-record")),
+    ]).then(() => {
+      // Every caller that opens the files (the first registration, multi-node routing's start) waits for this promise,
+      // so each opens them after this one decision.
+      this.storeFilesPreparing = false;
+    });
+    return this.storesPrepared;
+  }
+
+  /**
+   * Handles a frame now, or, while the first registration's files are made ready, once they are, in arrival order with
+   * every other frame that came meanwhile: a connection's frames are never handled out of the order it sent them. A
+   * health or control request needs no file and is answered at once (on a connection with no frame held), so a broker
+   * waiting on its disk is not taken for a hung one, and one told to stop stops.
+   * What is held across every connection stays under {@link HELD_INPUT_MAX_BYTES}: a frame past it ends its connection,
+   * whose client connects again, as after any lost connection.
+   */
+  private receive(
+    socket: net.Socket,
+    msg: JsonWireValue,
+    bytes: number,
+    handle: () => void,
+    fail: (error: Error) => void,
+  ): void {
+    const health = typeof msg === "object" && msg !== null && !Array.isArray(msg) && msg.type === "health";
+    // Control requests (`atomic intercom restart`, `atomic storage status`) read no store either: like a health request,
+    // they are answered at once, so a broker told to stop while it waits stops then.
+    const control =
+      health ||
+      (typeof msg === "object" && msg !== null && !Array.isArray(msg) && (msg.type === "broker_status" || msg.type === "shutdown"));
+    const registration =
+      typeof msg === "object" && msg !== null && !Array.isArray(msg) && (msg.type === "register" || msg.type === "register_verified");
+    if (this.heldInput === undefined && (this.storesReady || !registration || this.shuttingDown)) {
+      handle();
+      return;
+    }
+    if (this.heldInput !== undefined && control && !this.pausedForHeldInput.has(socket)) {
+      handle();
+      return;
+    }
+    if (this.heldInputBytes + bytes > heldInputMaxBytes(HELD_INPUT_MAX_BYTES)) {
+      fail(new Error("Intercom broker holds too much input while it opens its files; connect again"));
+      return;
+    }
+    socket.pause();
+    this.pausedForHeldInput.add(socket);
+    const held = (): void => {
+      if (socket.destroyed || socket.writableEnded) return;
+      try {
+        handle();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        fail(new Error(`Failed to handle intercom message: ${message}`, { cause: error }));
+      }
+    };
+    this.heldInputBytes += bytes;
+    if (this.heldInput !== undefined) {
+      this.heldInput.push({ socket, bytes, handle: held });
+      return;
+    }
+    this.heldInput = [{ socket, bytes, handle: held }];
+    void this.prepareStores().then(() => this.releaseHeldInput());
+  }
+
+  /** A connection that closed while its frames were held: they are dropped now, and no longer count. */
+  private forgetHeldInput(socket: net.Socket): void {
+    this.pausedForHeldInput.delete(socket);
+    if (this.heldInput === undefined || !this.heldInput.some((entry) => entry.socket === socket)) return;
+    this.heldInput = this.heldInput.filter((entry) => {
+      if (entry.socket !== socket) return true;
+      this.heldInputBytes -= entry.bytes;
+      return false;
+    });
+  }
+
+  /**
+   * The files are ready: the frames held meanwhile are handled now, in one go, before any frame that comes later, and
+   * the connections they came on are read again.
+   */
+  private releaseHeldInput(): void {
+    this.storesReady = true;
+    const held = this.heldInput ?? [];
+    this.heldInput = undefined;
+    this.heldInputBytes = 0;
+    for (const { handle } of held) handle();
+    const paused = [...this.pausedForHeldInput];
+    this.pausedForHeldInput.clear();
+    for (const socket of paused) if (!socket.destroyed) socket.resume();
+    this.scheduleShutdownCheck();
   }
 
   /**
@@ -483,8 +640,16 @@ class IntercomBroker {
     delivered: (held) => this.queuedMessageState(held),
     log: (text) => console.error(text),
   });
-  /** #5999 durable wake queue: the broker before this one: the pid it recorded, and the socket lock generation it left. */
-  private predecessor: { readonly pid?: string; readonly generationBefore?: number } = {};
+  /**
+   * #5999 durable wake queue: the broker before this one: the pid its pid file names and the start identity that file
+   * carries (none from an earlier version), and the socket lock generation it left.
+   */
+  private predecessor: { readonly pid?: string; readonly identity?: string; readonly generationBefore?: number } = {};
+  /**
+   * #5999 durable wake queue: this broker's start identity, published in its pid file and recorded with the store it
+   * holds: every broker writes the pid file as it starts, so a later one that gets the same pid replaces it.
+   */
+  private readonly startIdentity = newStartIdentity();
   /** Multi-node: opens the durable wake queue in the shared database, once routing is on. */
   private openSharedEndedQueue:
     | ((owner: { readonly home: string; readonly holder: string; readonly retire?: boolean }) => Promise<EndedChildQueueStore>)
@@ -533,6 +698,9 @@ class IntercomBroker {
   private shuttingDown = false;
   /** Held from before this broker writes its pid file until it listens or gives up starting. */
   private releaseStartupLock: () => void = () => {};
+  private releaseStartupLockAsync: () => Promise<void> = async () => {};
+  /** Settles once the lock taken to start is released after the broker listens. */
+  private startupLockReleased: Promise<void> = Promise.resolve();
   private holdsStartupLock: () => boolean = () => false;
 
   constructor() {
@@ -590,6 +758,7 @@ class IntercomBroker {
       process.exit(1);
     }
     this.releaseStartupLock = startupLock;
+    this.releaseStartupLockAsync = startupLock.releaseAsync;
     this.holdsStartupLock = startupLock.held;
     // Read again under the lock: a broker that started meanwhile may have recorded a socket of its own.
     SOCKET_PATH = BROKER_SOCKET_PATH_OVERRIDE ?? getBrokerSocketPath();
@@ -598,14 +767,14 @@ class IntercomBroker {
       exitBecauseLiveBrokerOwnsSocket();
     }
     SOCKET_PATH = BROKER_SOCKET_PATH_OVERRIDE ?? chooseBrokerSocketPath();
-    // #5999 durable wake queue: which broker served before this one, as every version leaves it: the pid it recorded
+    // #5999 durable wake queue: which broker served before this one, as every version leaves it: the pid file it wrote
     // (kept when it crashed), and the socket lock generation before the one this broker took.
     const taken = latestSocketReplacementGeneration(SOCKET_REPLACEMENT_LOCK_PATH);
     this.predecessor = {
-      pid: this.readPidRecord(),
+      ...this.readPidRecord(),
       ...(taken === undefined ? {} : { generationBefore: taken - 1 }),
     };
-    writeFileSync(PID_PATH, String(process.pid));
+    writeFileSync(PID_PATH, pidPublication(process.pid, this.startIdentity));
     this.recordSocketPath();
     this.listen(1);
     if (this.sharedStorageSetting !== undefined) this.startMultiNode(this.sharedStorageSetting);
@@ -633,7 +802,9 @@ class IntercomBroker {
         }
         this.boundSocketIdentity = identity;
       }
-      this.releaseStartupLock();
+      // Released off the broker's thread: it already serves its sessions, and handing the lock on renames directories,
+      // which a busy disk can make slow. Shutdown waits for it before it takes the lock again.
+      this.startupLockReleased = this.releaseStartupLockAsync();
       // The pid file takes over from the start-up announcement the moment the broker answers.
       retractBrokerStartAnnouncement();
       console.log(`Intercom broker started (pid: ${process.pid})`);
@@ -754,20 +925,28 @@ class IntercomBroker {
       this.restartShutdownCheck();
     };
 
-    const reader = createMessageReader((msg) => {
+    const reader = createMessageReader((msg, bytes) => {
       if (socket.destroyed || socket.writableEnded) return;
       if (this.unclassifiedConnections.delete(socket)) {
         const health = typeof msg === "object" && msg !== null && !Array.isArray(msg) && msg.type === "health";
         if (!health) recordActivity();
       }
-      this.handleMessage(socket, msg, sessionId, (id) => {
-        sessionId = id;
-      });
+      this.receive(
+        socket,
+        msg,
+        bytes,
+        () =>
+          this.handleMessage(socket, msg, sessionId, (id) => {
+            sessionId = id;
+          }),
+        (error) => socket.destroy(error),
+      );
     }, (error) => {
       socket.destroy(error);
     });
 
     socket.on("data", reader);
+    socket.once("close", () => this.forgetHeldInput(socket));
 
     // Retire the session as soon as its socket stops being able to accept a
     // frame, not only on 'close'. A peer that half-closes -- or one whose
@@ -816,7 +995,7 @@ class IntercomBroker {
         const now = performance.now();
         const awaitingFirstFrame = [...this.unclassifiedConnections.values()]
           .some((acceptedAt) => now - acceptedAt < BROKER_IDLE_TIMEOUT_MS);
-        if (awaitingFirstFrame || this.settlingRegistrations.size > 0) {
+        if (awaitingFirstFrame || this.settlingRegistrations.size > 0 || this.heldInput !== undefined) {
           this.scheduleShutdownCheck(UNCLASSIFIED_CONNECTION_RECHECK_MS);
           return;
         }
@@ -2322,6 +2501,10 @@ class IntercomBroker {
       const { opener, source } = startup;
       for (let attempt = 0; !this.shuttingDown; attempt++) {
         try {
+          // The files opened below with the delivered-message authority (the away store) are made ready off the event
+          // loop first, as for the first registration: awaited here, before the router starts, so that the reservations
+          // mirrored below and the router's installation still follow each other with no wait between them.
+          await this.prepareStores();
           const opened = await opener.openIntercomBrokerState(source);
           this.openSharedEndedQueue = opened.state.openEndedChildQueue;
           let router: MultiNodeRouter;
@@ -2606,6 +2789,8 @@ class IntercomBroker {
     const retire = existsSync(marker);
     const continuity = {
       servedSinceLastHolder: (storeId: string) => this.servedSinceLastHolder(storeId),
+      // The store drops what it kept only while this broker still owns its directory's records.
+      stillOwned: () => this.ownsEndedQueueRecords(),
       pid: String(process.pid),
     };
     let store: EndedChildQueueStore | undefined;
@@ -2623,12 +2808,26 @@ class IntercomBroker {
       if (router === undefined || open === undefined) return undefined;
       store = await open({ home: router.durableHome, holder: router.brokerId, retire, ...continuity });
     }
-    if (retire && this.holdsIntercomDirectory()) rmSync(marker, { force: true });
+    // Too late: this broker gave the store up while it opened, and told (or is telling) its sessions their messages are
+    // kept in memory. Closed before it touches the marker or the holder record, so those still say what was decided. A
+    // broker that no longer owns its directory's records (the directory is gone, or a newer broker took it over) does not
+    // hold the store either: the next broker could not tell it held it.
+    if (this.endedQueueGivenUp || !this.ownsEndedQueueRecords()) {
+      await store.close().catch(() => {});
+      return undefined;
+    }
+    if (retire) rmSync(marker, { force: true });
     // This broker holds the store now: recorded at once, without the store's write lock, so the next broker can tell it
     // replaced this one (a write to the store can wait on another process's lock, or fail).
     try {
-      if (!this.holdsIntercomDirectory()) throw new Error("its Intercom directory was removed");
-      writeFileSync(this.endedQueueHolderRecord(), JSON.stringify({ storeId: store.id, pid: String(process.pid) }), {
+      writeFileSync(
+        this.endedQueueHolderRecord(),
+        JSON.stringify({
+          storeId: store.id,
+          pid: String(process.pid),
+          start: this.startIdentity,
+        }),
+        {
         mode: 0o600,
       });
     } catch (error) {
@@ -2647,20 +2846,32 @@ class IntercomBroker {
   /**
    * Durable wake queue: whether a broker other than the store's last holder (its holder record names it) may have served
    * this agent directory since: an earlier version keeps no such queue, and told its sessions their messages were lost.
-   * Proven not when the last holder crashed (the pid file still names it), or exited in order with nothing started since
-   * (its exit record names it and the socket lock generation it left is the one before this broker's).
+   * Proven not when the last holder crashed (the pid file is still the one it published: its pid and start identity),
+   * or exited in order with nothing started since (its exit record names it and the socket lock generation it left is
+   * the one before this broker's). Every broker writes the pid file as it starts, so a later one that got the holder's
+   * pid replaced the identity; a broker that only tried to start, found one answering and left, wrote nothing.
+   * A holder of an earlier version recorded no identity, so its crash proves nothing: a pid alone may be another
+   * broker's. Unproven, it may have served.
    */
   private servedSinceLastHolder(storeId: string): boolean {
     let lastHolderPid: string | undefined;
+    let lastHolderStart: string | undefined;
     try {
-      const holder = JSON.parse(readFileSync(this.endedQueueHolderRecord(), "utf-8")) as { storeId?: unknown; pid?: unknown };
-      if (holder.storeId === storeId && typeof holder.pid === "string") lastHolderPid = holder.pid;
+      const holder = JSON.parse(readFileSync(this.endedQueueHolderRecord(), "utf-8")) as {
+        storeId?: unknown;
+        pid?: unknown;
+        start?: unknown;
+      };
+      if (holder.storeId === storeId && typeof holder.pid === "string") {
+        lastHolderPid = holder.pid;
+        if (typeof holder.start === "string") lastHolderStart = holder.start;
+      }
     } catch {
       // No record: nothing proves which broker held the store last.
     }
     if (lastHolderPid === undefined) return true;
-    const { pid, generationBefore } = this.predecessor;
-    if (pid !== undefined) return pid !== lastHolderPid;
+    const { pid, identity, generationBefore } = this.predecessor;
+    if (pid !== undefined) return lastHolderStart === undefined || pid !== lastHolderPid || identity !== lastHolderStart;
     try {
       const exit = JSON.parse(readFileSync(this.endedQueueCleanExitMarker(), "utf-8")) as {
         readonly pid?: unknown;
@@ -2698,18 +2909,44 @@ class IntercomBroker {
 
   /**
    * Durable wake queue: this broker keeps the queue in memory and names itself as what keeps it, so its sessions are
-   * told what an earlier broker's store kept was lost; the next broker that opens the store drops it.
+   * told what an earlier broker's store kept was lost; the next broker that opens the store drops it. Written off the
+   * broker's thread, while the sessions are told: until it is in place, or if it never is, the next broker drops what
+   * the store kept all the same (see servedSinceLastHolder).
    */
-  private retireEndedQueueStore(): void {
+  private async retireEndedQueueStore(): Promise<void> {
+    // From here on a store that opens late is closed before it changes the marker or the holder record.
+    this.endedQueueGivenUp = true;
     // A directory removed while this broker ran held nothing to retire, and one created since is another broker's.
-    if (!this.holdsIntercomDirectory()) return;
+    if (!this.ownsEndedQueueRecords()) return;
+    const marker = this.endedQueueRetiredMarker();
+    // Written off the broker's thread under a name no broker reads, then put in place on it only while the directory is
+    // still this broker's and this broker still serves it: a directory replaced during the write, or one a newer broker
+    // took over meanwhile, never gets a marker that would drop its store.
+    const staged = `${marker}.${process.pid}.${randomUUID()}.staged`;
     try {
-      writeFileSync(this.endedQueueRetiredMarker(), "retired\n", { mode: 0o600 });
+      await writeFile(staged, "retired\n", { mode: 0o600, flag: "wx" });
+      if (!this.ownsEndedQueueRecords()) {
+        await rm(staged, { force: true }).catch(() => {});
+        return;
+      }
+      renameSync(staged, marker);
     } catch (error) {
+      await rm(staged, { force: true }).catch(() => {});
       console.error(
         `Intercom broker could not mark its store of messages for subagents that ended as retired: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+  }
+
+  /** Set once this broker gave up the store of messages for subagents that ended and keeps that queue in memory. */
+  private endedQueueGivenUp = false;
+
+  /**
+   * Whether this broker may still write the ended-child queue's marker and holder record: its Intercom directory is the
+   * one it created, and its pid file still names it (no newer broker took the directory over).
+   */
+  private ownsEndedQueueRecords(): boolean {
+    return this.holdsIntercomDirectory() && this.readPidFile() === process.pid;
   }
 
   /**
@@ -3477,11 +3714,12 @@ class IntercomBroker {
     }
   }
 
-  private readPidRecord(): string | undefined {
+  /** The pid file as the broker before this one left it: the pid it names, and the start identity it carries. */
+  private readPidRecord(): { readonly pid?: string; readonly identity?: string } {
     try {
-      return readFileSync(PID_PATH, "utf-8").trim();
+      return readPidPublication(readFileSync(PID_PATH, "utf-8"));
     } catch {
-      return undefined;
+      return {};
     }
   }
 
@@ -3508,6 +3746,9 @@ class IntercomBroker {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
     console.log("Broker shutting down");
+    // Registrations held while the first one's files are made ready are refused now, as one arriving now is, so their
+    // clients register with the replacement instead of waiting for this broker to exit.
+    if (this.heldInput !== undefined) this.releaseHeldInput();
 
     for (const session of this.sessions.values()) {
       // A registration still waiting for its presence write has been taken but not answered, and its frames are held
@@ -3556,6 +3797,13 @@ class IntercomBroker {
     // Node unlinks a Unix socket path on server.close() even after a successor rebound that path. The close happens
     // only under the socket lock every starting broker holds until it listens, and only while the pid file and the
     // socket inode are still this broker's (#5040); otherwise process.exit closes the fd without unlinking the path.
+    // The lock this broker took to start is handed on first, so it never waits for itself; within the shutdown bound, or
+    // the broker exits without taking the lock again or unlinking anything, as one whose directory is gone does.
+    const handedOn = await Promise.race([
+      this.startupLockReleased.then(() => true),
+      new Promise<false>((resolve) => setTimeout(() => resolve(false), SHUTDOWN_CLOSE_BOUND_MS).unref()),
+    ]);
+    if (!handedOn) process.exit(0);
     const release = await acquireSocketLockWithin(SHUTDOWN_CLOSE_BOUND_MS);
     const ownsRuntime = this.readPidFile() === process.pid;
     this.unlinkRuntimeFilesIfOwned();

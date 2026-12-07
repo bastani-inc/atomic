@@ -620,6 +620,7 @@ export async function openSqlEndedChildQueueStore(
 		retire: retiring = false,
 		lockWaitMs = ENDED_QUEUE_LOCK_WAIT_MS,
 		servedSinceLastHolder,
+		stillOwned,
 		pid,
 		compact = false,
 	}: {
@@ -634,6 +635,11 @@ export async function openSqlEndedChildQueueStore(
 		 * Unproven, a store with messages is retired. Absent: never retired so.
 		 */
 		readonly servedSinceLastHolder?: (storeId: string) => boolean;
+		/**
+		 * Whether the broker opening the store still owns its directory's records: checked right before it drops what the
+		 * store kept, so a broker that lost its directory to a newer one never drops rows the newer one serves.
+		 */
+		readonly stillOwned?: () => boolean;
 		/** This broker's process id, recorded as the store's holder. */
 		readonly pid?: string;
 		/** A broker that kept the queue in memory told its sessions what this store kept was lost: drop it. */
@@ -684,7 +690,10 @@ export async function openSqlEndedChildQueueStore(
 		id = await database.transaction(async (tx) => {
 			// A broker that could not use the store told its sessions their messages were lost: what the store kept for this
 			// home before is never delivered (the rows of an earlier keeper are dropped when they are taken up).
-			if (retire) await tx.run(`DELETE FROM ${meta} WHERE home = ?`, home);
+			if (retire) {
+				if (stillOwned?.() === false) throw new Error("its Intercom directory is no longer this broker's");
+				await tx.run(`DELETE FROM ${meta} WHERE home = ?`, home);
+			}
 			await tx.run(`INSERT INTO ${meta}(home, store_id) VALUES (?, ?) ON CONFLICT DO NOTHING`, home, randomUUID());
 			const row = await tx.get<SqliteRow & { store_id: string }>(`SELECT store_id FROM ${meta} WHERE home = ?`, home);
 			return row?.store_id as string;
@@ -1352,6 +1361,7 @@ export async function openLocalEndedChildQueueStore(
 	retire = false,
 	continuity: {
 		readonly servedSinceLastHolder?: (storeId: string) => boolean;
+		readonly stillOwned?: () => boolean;
 		readonly pid?: string;
 	} = {},
 	directoryHeld?: () => boolean,
