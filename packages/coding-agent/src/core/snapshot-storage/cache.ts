@@ -48,6 +48,7 @@ import {
 	type SnapshotChainHeadState,
 	type SnapshotDeleteManyResult,
 	type SnapshotDeleteTarget,
+	type SnapshotFolderId,
 	type SnapshotGetOptions,
 	type SnapshotGetToFileOptions,
 	type SnapshotListOptions,
@@ -164,6 +165,8 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 	readonly writeProbe?: (payload: Uint8Array, signal?: AbortSignal) => Promise<void>;
 	/** Present only when the wrapped store renames objects (client-side encryption). */
 	readonly storedObjectKey?: (key: string) => string;
+	/** Present only when the wrapped store has one: the folder of a local store. */
+	readonly rootFolderId?: () => Promise<SnapshotFolderId>;
 	private readonly inner: SnapshotObjectStore;
 	private readonly cacheDir: string;
 	private readonly namespace: string;
@@ -187,6 +190,10 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		const innerStoredObjectKey = inner.storedObjectKey;
 		if (typeof innerStoredObjectKey === "function") {
 			this.storedObjectKey = (key) => innerStoredObjectKey.call(inner, key);
+		}
+		const innerRootFolderId = inner.rootFolderId;
+		if (typeof innerRootFolderId === "function") {
+			this.rootFolderId = () => innerRootFolderId.call(inner);
 		}
 		this.cacheDir = resolve(options.cacheDir);
 		this.namespace = snapshotCacheNamespace(inner);
