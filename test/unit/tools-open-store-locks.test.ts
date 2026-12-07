@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, linkSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, test } from "vitest";
 import type { SqliteDatabase } from "../../packages/coding-agent/src/core/storage/database.js";
@@ -137,6 +137,36 @@ test.runIf(posixLocks)(
 				);
 			assert.equal(writeWaitsForLock(join(dir, "store.sqlite")), true);
 		});
+	},
+);
+
+test.runIf(posixLocks)(
+	"the files the store holds stay protected under a new name after the store's file is renamed (#7493)",
+	async () => {
+		const { dir, database } = await folderWithOpenStore();
+		await database.run("INSERT INTO items VALUES (?)", "needle-in-store");
+		await database.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+		renameSync(join(dir, "store.sqlite"), join(dir, "renamed.bin"));
+		await assert.rejects(
+			createReadToolDefinition(dir).execute(
+				"open-store-renamed",
+				{ path: "renamed.bin" },
+				undefined,
+				undefined,
+				{} as never,
+			),
+			/renamed\.bin belongs to the SQLite database .*store\.sqlite that this Atomic process has open/,
+		);
+		const output = text(
+			await createGrepToolDefinition(dir).execute(
+				"open-store-renamed-grep",
+				{ pattern: "needle-in-store", path: dir },
+				undefined,
+				undefined,
+				{} as never,
+			),
+		);
+		assert.equal(output, "No matches found");
 	},
 );
 
