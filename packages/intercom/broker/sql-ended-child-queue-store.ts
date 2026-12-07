@@ -665,19 +665,24 @@ export async function openSqlEndedChildQueueStore(
 		withBrokerSchemaCatalog(database, prefix, () => ensureEndedChildQueueSchema({ database, prefix }));
 	// The identity of a store already set up is read without a write, so a broker's start never waits for another
 	// process's write lock on it (a reader of a write-ahead log is not blocked by a writer). A new one is set up first.
-	const readMeta = async (): Promise<{ readonly id: string; readonly holderPid?: string } | undefined> => {
+	const readMeta = async (): Promise<
+		| { readonly kind: "found"; readonly id: string; readonly holderPid?: string }
+		| { readonly kind: "empty" }
+		| { readonly kind: "missing" }
+	> => {
 		try {
 			const row = await database.get<SqliteRow & { store_id: string; holder_pid: string | null }>(
 				`SELECT store_id, holder_pid FROM ${meta} WHERE home = ?`,
 				home,
 			);
-			if (row === undefined) return undefined;
-			return { id: row.store_id, ...(row.holder_pid === null ? {} : { holderPid: row.holder_pid }) };
+			if (row === undefined) return { kind: "empty" };
+			return { kind: "found", id: row.store_id, ...(row.holder_pid === null ? {} : { holderPid: row.holder_pid }) };
 		} catch {
-			return undefined;
+			return { kind: "missing" };
 		}
 	};
-	const known = await readMeta();
+	const metaStatus = await readMeta();
+	const known = metaStatus.kind === "found" ? metaStatus : undefined;
 	// Another broker (an earlier version, which keeps no such queue) served this home since the store's last holder: its
 	// sessions were told what the store kept was lost, so it is retired rather than delivered after all.
 	if (!retire && known !== undefined && servedSinceLastHolder?.(known.id) === true) {
@@ -686,7 +691,7 @@ export async function openSqlEndedChildQueueStore(
 	}
 	let id = retire ? undefined : known?.id;
 	if (id === undefined) {
-		await createSchema();
+		if (metaStatus.kind === "missing") await createSchema();
 		id = await database.transaction(async (tx) => {
 			// A broker that could not use the store told its sessions their messages were lost: what the store kept for this
 			// home before is never delivered (the rows of an earlier keeper are dropped when they are taken up).
@@ -793,7 +798,6 @@ export async function openSqlEndedChildQueueStore(
 		// a file from before was converted: it cannot be set below the file's size then.
 		const pageSize = Math.max(512, await pragmaOf(database, "page_size"));
 		await database.exec(`PRAGMA max_page_count = ${Math.ceil(ENDED_QUEUE_FILE_BYTES_MAX / pageSize)}`);
-		compactSoon();
 	}
 	// Every row of the store, read whole a page at a time, for a recount: its key, the size it recorded when it was
 	// written (its sender and its message as written), and whether an earlier keeper wrote it. One statement a page,
@@ -876,6 +880,7 @@ export async function openSqlEndedChildQueueStore(
 		takingOver = false;
 		ledger.releaseEarlier();
 		if (loadCounted && !closing) finishCounting();
+		if (!closing) compactSoon();
 	};
 	let recounting: Promise<void> | undefined;
 	let recountAgain = false;

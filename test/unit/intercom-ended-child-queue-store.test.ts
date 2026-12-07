@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import { openNodeSqliteDatabase } from "@bastani/atomic/storage";
 import { afterEach, test, vi } from "vitest";
+import { openIntercomBrokerState } from "../../packages/intercom/broker/open-broker-state.js";
 import {
 	ENDED_QUEUE_LOCK_WAIT_MS,
 	type EndedChildQueueStore,
@@ -730,3 +731,78 @@ test("opening a store reads none of the rows it kept: a broker decides on a full
 	// On a cold disk, reading a full store's rows before deciding on it outlasted the broker's open wait.
 	assert.equal(await statementsToOpen(full), await statementsToOpen(empty));
 }, 60_000);
+
+test("openIntercomBrokerState precreates the ended-child queue schema so opening a new home runs zero DDL inside openWaitMs", async () => {
+	const path = join(directory(), "shared.sqlite");
+	const prefix = "pre_";
+	let recordSql = false;
+	const sqlAfterStateOpen: string[] = [];
+	const { state, bus } = await openIntercomBrokerState({
+		prefix,
+		openDatabase: async () => {
+			const db = await openNodeSqliteDatabase(path);
+			for (const method of ["all", "get", "run", "exec"] as const) {
+				const orig = db[method].bind(db) as (...args: unknown[]) => Promise<unknown>;
+				(db as unknown as Record<string, unknown>)[method] = (...args: unknown[]) => {
+					if (recordSql && typeof args[0] === "string") sqlAfterStateOpen.push(args[0]);
+					return orig(...args);
+				};
+			}
+			const origTx = db.transaction.bind(db);
+			db.transaction = (callback, options) =>
+				origTx(
+					(tx) =>
+						callback({
+							exec: (sql) => {
+								if (recordSql) sqlAfterStateOpen.push(sql);
+								return tx.exec(sql);
+							},
+							run: (sql, ...params) => {
+								if (recordSql) sqlAfterStateOpen.push(sql);
+								return tx.run(sql, ...params);
+							},
+							get: (sql, ...params) => {
+								if (recordSql) sqlAfterStateOpen.push(sql);
+								return tx.get(sql, ...params);
+							},
+							all: (sql, ...params) => {
+								if (recordSql) sqlAfterStateOpen.push(sql);
+								return tx.all(sql, ...params);
+							},
+						}),
+					options,
+				);
+			return db;
+		},
+	});
+	try {
+		// Tables exist immediately after openIntercomBrokerState, before openEndedChildQueue is called.
+		const probe = await openNodeSqliteDatabase(path);
+		try {
+			const tables = await probe.all<{ name: string }>(
+				"SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'pre_intercom_ended_child_%' ORDER BY name",
+			);
+			assert.deepEqual(
+				tables.map((t) => t.name),
+				[
+					"pre_intercom_ended_child_bodies",
+					"pre_intercom_ended_child_meta",
+					"pre_intercom_ended_child_queue",
+					"pre_intercom_ended_child_wakes",
+				],
+			);
+		} finally {
+			await probe.close();
+		}
+
+		// Opening the ended-child queue for a brand-new home must run zero DDL or sqlite_master schema scans.
+		recordSql = true;
+		const store = await state.openEndedChildQueue!({ home: "home-brand-new", holder: "broker-1" });
+		opened.push(store);
+		const ddl = sqlAfterStateOpen.filter((sql) => /\b(CREATE|sqlite_master)\b/i.test(sql));
+		assert.deepEqual(ddl, [], `expected zero DDL statements on openEndedChildQueue, saw:\n${ddl.join("\n")}`);
+	} finally {
+		await bus.close().catch(() => {});
+		await state.close().catch(() => {});
+	}
+});

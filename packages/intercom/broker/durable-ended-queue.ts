@@ -61,6 +61,15 @@ export function endedQueueOpenWaitMs(env: NodeJS.ProcessEnv = process.env): numb
  * store's code, which on a busy machine can take longer than the open wait itself (#6126).
  */
 export const ENDED_QUEUE_TOTAL_WAIT_MS = PRESENCE_REGISTRATION_BOUND_MS;
+/** Test-only override of {@link ENDED_QUEUE_TOTAL_WAIT_MS} for slow-start integration tests, in milliseconds. */
+export const ENDED_QUEUE_TOTAL_WAIT_ENV = "ATOMIC_INTERCOM_ENDED_QUEUE_TOTAL_WAIT_MS";
+
+/** The total wait a broker gives its store and prerequisites: the default, unless a test overrides it. */
+export function endedQueueTotalWaitMs(env: NodeJS.ProcessEnv = process.env): number {
+	const value = env[ENDED_QUEUE_TOTAL_WAIT_ENV];
+	const parsed = value === undefined || value.trim() === "" ? Number.NaN : Number(value);
+	return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= MAX_TIMER_MS ? parsed : ENDED_QUEUE_TOTAL_WAIT_MS;
+}
 /** How long a send that may join a restored queue waits for the restored rows, at most. */
 export const ENDED_QUEUE_LOAD_WAIT_MS = 5_000;
 /** Test-only override of {@link ENDED_QUEUE_LOAD_WAIT_MS} for deterministic restore-barrier tests, in milliseconds. */
@@ -455,7 +464,7 @@ export class DurableEndedQueue {
 		const before = this.host.routingStarted() ?? this.host.storeCodeLoaded?.();
 		if (before === undefined) wait(openWaitMs);
 		else {
-			wait(Math.max(ENDED_QUEUE_TOTAL_WAIT_MS, openWaitMs));
+			wait(Math.max(endedQueueTotalWaitMs(), openWaitMs));
 			void before.then(waitToOpen, waitToOpen);
 		}
 		void (async () => {
@@ -622,7 +631,7 @@ export class DurableEndedQueue {
 		return Promise.race([
 			store.whenCounted(),
 			new Promise<void>((resolve) => {
-				timer = setTimeout(resolve, ENDED_QUEUE_OPEN_WAIT_MS);
+				timer = setTimeout(resolve, endedQueueOpenWaitMs());
 				timer.unref();
 			}),
 		]).finally(() => clearTimeout(timer));
