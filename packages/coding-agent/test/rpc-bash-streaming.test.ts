@@ -11,11 +11,7 @@ import { createRpcInputScheduler } from "../src/modes/rpc/rpc-input-scheduler.ts
 import { RpcSessionBinding } from "../src/modes/rpc/rpc-session-binding.ts";
 import type { RpcResponse } from "../src/modes/rpc/rpc-types.ts";
 import { delayedOutputCommand, gatedOutputCommand, outputCommand } from "./helpers/rpc-shell-commands.js";
-import { createHarness as createSuiteHarness } from "./suite/harness.ts";
-
-/** These tests check exact command output, so the runner's own shell startup files, and how long its shell takes to start, stay out of it. */
-const createHarness: typeof createSuiteHarness = (options = {}) =>
-	createSuiteHarness({ ...options, settings: { loadShellStartupFiles: false, ...options.settings } });
+import { createHarness } from "./suite/harness.ts";
 
 function runtimeFor(session: Awaited<ReturnType<typeof createHarness>>["session"]): AgentSessionRuntime {
 	return { session, services: { agentDir: "/tmp/unused" } } as AgentSessionRuntime;

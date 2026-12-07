@@ -65,7 +65,7 @@ describe.runIf(process.platform !== "win32")("a session's commands and the user'
 		fakePython3();
 		writeFileSync(join(home, ".bash_aliases"), "alias python=test-python3\n");
 		bashrc("[ -f ~/.bash_aliases ] && . ~/.bash_aliases\n");
-		harness = await createHarness({ cwd: sandbox });
+		harness = await createHarness({ cwd: sandbox, settings: { loadShellStartupFiles: true } });
 
 		const fromTool = await bashTool(harness.session).execute("heredoc", { command: HEREDOC });
 		const fromUser = await harness.session.executeBash(HEREDOC);
@@ -88,7 +88,7 @@ describe.runIf(process.platform !== "win32")("a session's commands and the user'
 	test("a name the alias can't reach gets one line saying what it stands for", async () => {
 		fakePython3();
 		bashrc("alias testpy=test-python3\n");
-		harness = await createHarness({ cwd: sandbox });
+		harness = await createHarness({ cwd: sandbox, settings: { loadShellStartupFiles: true } });
 
 		const result = await bashTool(harness.session).execute("launched", { command: "env testpy -V" });
 
@@ -101,7 +101,7 @@ describe.runIf(process.platform !== "win32")("a session's commands and the user'
 	test("! adds the line about a name its command couldn't run to the output and its stream", async () => {
 		fakePython3();
 		bashrc("alias testpy=test-python3\n");
-		harness = await createHarness({ cwd: sandbox });
+		harness = await createHarness({ cwd: sandbox, settings: { loadShellStartupFiles: true } });
 		const streamed: string[] = [];
 
 		const result = await harness.session.executeBash("env testpy -V", (chunk, channel) => {
@@ -117,7 +117,7 @@ describe.runIf(process.platform !== "win32")("a session's commands and the user'
 
 	test("! says once per session why its commands run without the startup files", async () => {
 		bashrc("alias hi='echo hi'\n");
-		harness = await createHarness({ cwd: sandbox, settings: { shellPath: "/bin/sh" } });
+		harness = await createHarness({ cwd: sandbox, settings: { shellPath: "/bin/sh", loadShellStartupFiles: true } });
 		const streamed: string[] = [];
 
 		const first = await harness.session.executeBash("printf ok", (chunk, channel) => {
@@ -134,7 +134,7 @@ describe.runIf(process.platform !== "win32")("a session's commands and the user'
 
 	test("what a startup file prints reaches neither the result nor the session's history", async () => {
 		bashrc("echo SECRET-MARKER-$((6*7))\necho SECRET-MARKER-err >&2\nalias hi='echo hi'\n");
-		harness = await createHarness({ cwd: sandbox });
+		harness = await createHarness({ cwd: sandbox, settings: { loadShellStartupFiles: true } });
 
 		const fromTool = await bashTool(harness.session).execute("hi", { command: "hi" });
 		const fromUser = await harness.session.executeBash("hi");
@@ -146,7 +146,7 @@ describe.runIf(process.platform !== "win32")("a session's commands and the user'
 
 	test("closing the session deletes its copies of the startup files", async () => {
 		bashrc("alias hi='echo hi'\n");
-		harness = await createHarness({ cwd: sandbox });
+		harness = await createHarness({ cwd: sandbox, settings: { loadShellStartupFiles: true } });
 		await harness.session.executeBash("hi");
 		const sessionDir = resolveSessionTempDirPath(harness.sessionManager.getSessionId());
 		const copies = () => readdirSync(sessionDir).filter((name) => name.startsWith("shell-startup"));

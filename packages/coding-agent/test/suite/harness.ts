@@ -72,6 +72,10 @@ export interface HarnessOptions {
 	sessionManager?: SessionManager;
 	/** Working directory of the session's tools. Default: a fresh temporary directory. */
 	cwd?: string;
+	/**
+	 * The session's settings. `loadShellStartupFiles` is off unless a test turns it on: a command's output then never
+	 * depends on the runner's shell startup files, or on its shell taking too long to start.
+	 */
 	settings?: Partial<Settings>;
 	settingsManager?: SettingsManager;
 	/** A models.json the session's model runtime loads. Default: none. */
@@ -135,7 +139,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 	const extensionRunnerRef: { current?: ExtensionRunner } = {};
 
 	const sessionManager = options.sessionManager ?? SessionManager.inMemory();
-	const settingsManager = options.settingsManager ?? SettingsManager.inMemory(options.settings);
+	const settings: Partial<Settings> = { loadShellStartupFiles: false, ...options.settings };
+	const settingsManager = options.settingsManager ?? SettingsManager.inMemory(settings);
 
 	const authStorage = AuthStorage.inMemory();
 	if (withConfiguredAuth) {
@@ -236,7 +241,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 						agentDir: tempDir,
 						modelRuntime,
 						model,
-						settingsManager: SettingsManager.inMemory(options.settings),
+						settingsManager: SettingsManager.inMemory(settings),
 						resourceLoader: createTestResourceLoader(),
 						builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
 						noTools: "builtin",
