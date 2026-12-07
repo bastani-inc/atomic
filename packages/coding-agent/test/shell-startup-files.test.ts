@@ -74,9 +74,14 @@ function startupFiles(enabled = () => true): ShellStartupFiles {
 }
 
 /** Run `command` the way the bash tool does: the setup's prefix on its own line, then the command. */
-function runWith(setup: CommandShellSetup | undefined, command: string): { output: string; status: number | null } {
+function runWith(
+	setup: CommandShellSetup | undefined,
+	command: string,
+	extra: NodeJS.ProcessEnv = {},
+): { output: string; status: number | null } {
 	const env = environment();
 	setup?.applyEnvironment(env);
+	Object.assign(env, extra);
 	const script = setup?.prefix === undefined ? command : `${setup.prefix}\n${command}`;
 	// Input from /dev/null as the tool gives it: bash reads ~/.bashrc itself when its input is a socket, as Node's pipes are.
 	const result = spawnSync("/bin/bash", ["-c", script], {
@@ -410,6 +415,37 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		await files.dispose();
 	});
 
+	test("an error bash reports inside a startup-file function names none of Atomic's files", async () => {
+		// nvm's README recipe for `cd`: every failing `cd` in a command runs the user's function.
+		bashrc(
+			[
+				'cdnvm() { builtin cd "$@" || return $?; }',
+				"alias cd=cdnvm",
+				"_open_helper() { builtin cd /nonexistent-from-helper; }",
+				`open() { "_$\{1}_helper"; }`,
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, "cd /nonexistent-dir; open open; builtin cd /nonexistent-plain");
+
+		// bash starts each message with the file the running function came from, or with its own name (`/bin/bash`, or
+		// `environment` in bash 5.1 and 5.2) for a function that came from no file.
+		assert.ok(!result.output.includes(sessionTemp), result.output);
+		assert.equal(
+			result.output.replace(/^[^\n]*?: line \d+: /gm, ""),
+			[
+				"cd: /nonexistent-dir: No such file or directory",
+				"cd: /nonexistent-from-helper: No such file or directory",
+				"cd: /nonexistent-plain: No such file or directory",
+				"",
+			].join("\n"),
+		);
+		await files.dispose();
+	});
+
 	test("a deferred helper whose definitions are gone fails once, without calling itself again", async () => {
 		// Without the system's own handler (Ubuntu's /etc/bash.bashrc defines one), so bash's message is the same everywhere.
 		bashrc(["unset -f command_not_found_handle", "_a() { echo a; }", 'run() { "_$1"; }', ""].join("\n"));
@@ -420,11 +456,8 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 
 		const result = runWith(setup, 'run a; echo "status $?"; run a; echo "status $?"');
 
-		// The stub that calls the gone loader is in the replay file, which bash's message names.
-		const replay = setup?.prefix?.match(/'([^']+)'/)?.[1];
-		assert.ok(replay !== undefined, setup?.prefix);
 		assert.match(result.output, /^status 1\nstatus 127\n.+: line \d+: __atomic_load_functions: command not found\n$/);
-		assert.ok(result.output.includes(`\n${replay}: line `), result.output);
+		assert.ok(!result.output.includes(sessionTemp), result.output);
 		await files.dispose();
 	});
 
@@ -504,7 +537,7 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		assert.match(result.stdout, /^deferred ran$/m);
 		assert.match(result.stdout, /^\++ echo 'deferred ran'$/m);
 		// The loader's own steps stay out of the trace too: only the stub's call, the test and `set +x` that stop tracing.
-		for (const step of ["_ran=1", "unset -f", "builtin . ", "[[ 0 == 0 ]]"])
+		for (const step of ["_ran=1", "unset -f", "builtin eval", "[[ 0 == 0 ]]"])
 			assert.ok(!result.stdout.includes(step), `${step} traced:\n${result.stdout}`);
 		await files.dispose();
 	});
@@ -574,6 +607,139 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		const result = runWith(setup, 'set -u; builtin() { :; }; run h; echo "status $?"');
 
 		assert.equal(result.output, "status 1\n");
+		await files.dispose();
+	});
+
+	test("a command whose `builtin` only prints its arguments never gets the text of the deferred definitions", async () => {
+		bashrc(
+			[
+				'_h_helper() { echo "deferred ran"; }',
+				"_unused_helper() { echo DEFERRED-MARKER; }",
+				'run() { "_$1_helper"; }',
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, 'builtin() { echo "builtin $*"; }; run h; echo "status $?"');
+
+		assert.ok(!result.output.includes("DEFERRED-MARKER"), result.output);
+		assert.match(result.output, /^status 1$/m);
+		await files.dispose();
+	});
+
+	test("a `builtin` function from the environment that prints its arguments never gets the text of the replay", async () => {
+		bashrc(["alias quiet='echo ALIAS-MARKER'", "never() { echo TOP-MARKER; }", ""].join("\n"));
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+		const env = environment();
+		setup?.applyEnvironment(env);
+		env["BASH_FUNC_builtin%%"] = '() { echo "builtin $*"; }';
+
+		const result = spawnSync("/bin/bash", ["-c", `${setup?.prefix}\necho done`], {
+			env,
+			cwd: sandbox,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+
+		const output = `${result.stdout}${result.stderr}`;
+		for (const marker of ["ALIAS-MARKER", "TOP-MARKER"]) assert.ok(!output.includes(marker), output);
+		assert.match(result.stdout, /^done$/m);
+		await files.dispose();
+	});
+
+	test("startup files that disable eval keep it disabled, and their helpers still load on first call", async () => {
+		bashrc(['_h_helper() { echo "deferred ran"; }', 'run() { "_$1_helper"; }', "enable -n eval", ""].join("\n"));
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, "run h; enable -n");
+
+		assert.equal(setup?.notice, undefined);
+		assert.equal(result.output, "deferred ran\nenable -n eval\n");
+		await files.dispose();
+	});
+
+	test("a command whose shell has eval disabled, by BASH_ENV or by the command itself, still gets every definition", async () => {
+		bashrc(
+			[
+				"alias hi='echo hi'",
+				'own() { echo "own ran"; }',
+				'_h_helper() { echo "deferred ran"; }',
+				'run() { "_$1_helper"; }',
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+		const bashEnv = join(sandbox, "bash-env.sh");
+		writeFileSync(bashEnv, "enable -n eval\n");
+
+		const fromBashEnv = runWith(setup, "hi; own; run h", { BASH_ENV: bashEnv });
+		const fromCommand = runWith(setup, "enable -n eval; run h");
+
+		assert.equal(fromBashEnv.output, "hi\nown ran\ndeferred ran\n");
+		assert.equal(fromCommand.output, "deferred ran\n");
+		await files.dispose();
+	});
+
+	test("a `builtin` function that passes its arguments on never gets the text, even with `declare` disabled, FUNCNAME unset or a read-only check", async () => {
+		bashrc(
+			[
+				"alias hi='echo hi'",
+				"never() { echo TOP-MARKER; }",
+				'_h_helper() { echo "deferred ran"; }',
+				"_unused_helper() { echo DEFERRED-MARKER; }",
+				'run() { "_$1_helper"; }',
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+		const noDeclare = join(sandbox, "no-declare.sh");
+		writeFileSync(noDeclare, "enable -n declare\n");
+		const noFuncname = join(sandbox, "no-funcname.sh");
+		writeFileSync(noFuncname, "unset FUNCNAME\n");
+		const forward = '() { echo "builtin $*"; command builtin "$@"; }';
+		// A read-only function with the check's name, which says yes without checking anything.
+		const check = setup?.prefix?.match(/__atomic_eval_check_[0-9a-f]+/)?.[0];
+		assert.ok(check !== undefined, setup?.prefix);
+		const fakeCheck = join(sandbox, "fake-check.sh");
+		writeFileSync(fakeCheck, `${check}() { return 0; }; readonly -f ${check}\n`);
+
+		const results = [
+			runWith(setup, "hi", { BASH_ENV: noDeclare, "BASH_FUNC_builtin%%": forward }),
+			runWith(setup, "hi", { BASH_ENV: noFuncname, "BASH_FUNC_builtin%%": forward }),
+			runWith(setup, "hi", { BASH_ENV: fakeCheck, "BASH_FUNC_builtin%%": forward }),
+			runWith(setup, `enable -n declare; builtin${forward}; run h`),
+			runWith(setup, `unset FUNCNAME; builtin${forward}; run h`),
+		];
+
+		for (const result of results)
+			for (const marker of ["TOP-MARKER", "DEFERRED-MARKER"])
+				assert.ok(!result.output.includes(marker), result.output);
+		assert.match(results[0].output, /^hi$/m);
+		assert.match(results[1].output, /^hi$/m);
+		assert.match(results[2].output, /^hi$/m);
+		await files.dispose();
+	});
+
+	test("a command keeps its own variables, and its own functions, that share a name with what the load uses", async () => {
+		bashrc("alias hi='echo hi'\n");
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+		const bashEnv = join(sandbox, "bash-env.sh");
+		writeFileSync(bashEnv, "__atomic_eval_check() { echo own-check; }\n");
+
+		const result = runWith(setup, 'hi; echo "$__atomic_read $__atomic_trace"; __atomic_eval_check', {
+			__atomic_read: "kept-read",
+			__atomic_trace: "kept-trace",
+			BASH_ENV: bashEnv,
+		});
+
+		assert.equal(result.output, "hi\nkept-read kept-trace\nown-check\n");
 		await files.dispose();
 	});
 
