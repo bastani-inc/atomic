@@ -60,6 +60,12 @@ export const DEFAULT_HISTORY_BUDGET: HistoryBudget = {
  * is left of it, in place of the router's time budget, and no wait goes past it.
  */
 export const historyTaskDeadline = asyncScope<number>();
+/**
+ * The `performance.now()` that no history call made in this scope goes past: a history search's time limit counted from
+ * its call, including its wait for a place among the searches a process runs at once. Unlike
+ * {@link historyTaskDeadline} it only bounds the router's own time budget: a shorter budget stays as it is.
+ */
+export const historyCallBound = asyncScope<number>();
 export const HISTORY_TEXT_FORMAT = 3;
 /** The matches a search of many sessions shows from each one; a search of one session shows as many as fit. */
 export const MAX_MATCHES_PER_SESSION = 10;

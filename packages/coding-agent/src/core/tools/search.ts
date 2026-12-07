@@ -13,8 +13,8 @@ import { literalPathLike, normalizePathLikeInput, splitPathLikeGlob } from "./gl
 import { createGrepToolDefinition, type GrepToolOptions } from "./grep.ts";
 import { runAsHistorySearch } from "./history-admission.js";
 import { originalHistoryNote } from "./history-search-wire.js";
+import { DEFAULT_HISTORY_BUDGET } from "./history-session.js";
 import {
-	HISTORY_SEARCH_HOLD_MS,
 	HISTORY_TASK_GUIDELINE,
 	HistoryTaskRegistry,
 	type HistoryWaitInput,
@@ -1018,7 +1018,9 @@ export function createSearchToolDefinition(
 			const registry = history ? options?.historyTasks?.() : undefined;
 			if (!registry) {
 				// Without the session's history tasks, a history search still takes its place among the process's searches.
-				return history ? runAsHistorySearch(signal, HISTORY_SEARCH_HOLD_MS, () => search(signal)) : search(signal);
+				return history
+					? runAsHistorySearch(signal, DEFAULT_HISTORY_BUDGET.timeMs, () => search(signal))
+					: search(signal);
 			}
 			return asSearchResult(
 				await registry.run({

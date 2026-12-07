@@ -46,6 +46,7 @@ import {
 	HISTORY_TEXT_FORMAT,
 	type HistoryBudget,
 	HistoryCallBudget,
+	historyCallBound,
 	historyTaskDeadline,
 	isHistoryDeadlineError,
 	lineBytes,
@@ -716,13 +717,24 @@ const WINDOW_WALK_MS = 40;
 /** Sessions one question to the store about which may hold a match names. */
 const MATCH_CHUNK = 256;
 
+/** Why a search URL its call reached only after its time ran out read nothing. */
+const OUT_OF_TIME_BEFORE_START = "the time budget ran out before this search started";
+
 export function createHistoryRouter(sources: HistorySources): InternalResourceRouter {
 	const limits: HistoryBudget = { ...DEFAULT_HISTORY_BUDGET, ...sources.budget };
 	const newBudget = (signal: AbortSignal | undefined, noteBytes?: number) => {
 		const deadline = historyTaskDeadline.getStore();
 		const timeMs = deadline === undefined ? undefined : Math.max(0, deadline - performance.now());
+		const budget = timeMs === undefined ? limits : { ...limits, timeMs, timeLimitMs: timeMs };
+		const bound = historyCallBound.getStore();
+		if (bound === undefined) return new HistoryCallBudget(budget, signal, noteBytes);
+		const leftMs = Math.max(0, bound - performance.now());
 		return new HistoryCallBudget(
-			timeMs === undefined ? limits : { ...limits, timeMs, timeLimitMs: timeMs },
+			{
+				...budget,
+				timeMs: Math.min(budget.timeMs, leftMs),
+				timeLimitMs: Math.min(budget.timeLimitMs ?? Number.POSITIVE_INFINITY, leftMs),
+			},
 			signal,
 			noteBytes,
 		);
@@ -1700,6 +1712,19 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 			const positions =
 				target.id === undefined ? new HistorySearchPositions(historyNoteWindows.get(rawRequest)) : undefined;
 			const render = (lines: string[]) => bounded(positions ? positions.render(lines) : lines.join("\n"));
+			const stopNote = (why: string): string => {
+				const ranges =
+					request.ranges !== undefined && request.ranges.length > 0 ? `:${rangeText(request.ranges)}` : "";
+				const note = `${url}:0: [${why}; continue with ${url}${ranges}]`;
+				if (target.domain && target.order) positions?.offer(note, () => target.order);
+				return render([note]);
+			};
+			// A call whose time ran out before this URL reads nothing, not even which store holds it.
+			const deadline = Math.min(
+				historyTaskDeadline.getStore() ?? Number.POSITIVE_INFINITY,
+				historyCallBound.getStore() ?? Number.POSITIVE_INFINITY,
+			);
+			if (performance.now() >= deadline) return stopNote(OUT_OF_TIME_BEFORE_START);
 			// Room for a note about the search index, which only storage with one adds (`searchIndexNote`), and only a
 			// search that reads entries.
 			const searched =
@@ -1716,15 +1741,8 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 				request.signal,
 				noteBytes(url, target, request.ranges, target.id === undefined ? 2 : 1, multiline, widestIndexNote),
 			);
-			const stopNote = (why: string): string => {
-				const ranges =
-					request.ranges !== undefined && request.ranges.length > 0 ? `:${rangeText(request.ranges)}` : "";
-				const note = `${url}:0: [${why}; continue with ${url}${ranges}]`;
-				if (target.domain && target.order) positions?.offer(note, () => target.order);
-				return render([note]);
-			};
 			try {
-				if (budget.expired()) return stopNote("the time budget ran out before this search started");
+				if (budget.expired()) return stopNote(OUT_OF_TIME_BEFORE_START);
 				if (!target.domain && limits.rows === 0) {
 					request.signal?.throwIfAborted();
 					const cursor = target.cursor === undefined ? undefined : cursorText(target.cursor);

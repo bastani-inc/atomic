@@ -10,7 +10,7 @@ import {
 } from "../tasks/completion.js";
 import type { WaitPolicy } from "../tasks/contracts.js";
 import { runAsHistorySearch } from "./history-admission.js";
-import { historyTaskDeadline } from "./history-session.js";
+import { DEFAULT_HISTORY_BUDGET, historyTaskDeadline } from "./history-session.js";
 import {
 	formatTaskId,
 	isHistoryTaskId,
@@ -43,7 +43,7 @@ const PREVIEW_CHARS = 2_000;
 let lastHistoryTaskNumber = 0;
 
 /** The model-facing rule for history:// calls that outlive their observation budget, shared by `read` and `search`. */
-export const HISTORY_TASK_GUIDELINE = `A history:// read or search waits for its result like bash does: 10 seconds by default, or as set by wait (wait: { kind: "background" } returns at once). If it is still running then, it goes on in the background and returns a task ID, and its result arrives later as a completion notice. It runs for at most ${BACKGROUND_HISTORY_TIME_TEXT} in all once it starts (a search may first wait for others to finish), across every history:// path of the call, then stops with a "continue with" URL for each one it has not finished. To wait for that result, call the same tool with only { action: "wait", id } and an optional budgetMs; to stop it, call kill({ id }). Never repeat the call to get its result. Up to ${MAX_ACTIVE_HISTORY_TASKS} run at once in a session; at that limit a new one is refused until one finishes or is stopped.`;
+export const HISTORY_TASK_GUIDELINE = `A history:// read or search waits for its result like bash does: 10 seconds by default, or as set by wait (wait: { kind: "background" } returns at once). If it is still running then, it goes on in the background and returns a task ID, and its result arrives later as a completion notice. It runs for at most ${BACKGROUND_HISTORY_TIME_TEXT} in all from the call, counting any wait for other searches to finish, across every history:// path of the call, then stops with a "continue with" URL for each one it has not finished. To wait for that result, call the same tool with only { action: "wait", id } and an optional budgetMs; to stop it, call kill({ id }). Never repeat the call to get its result. Up to ${MAX_ACTIVE_HISTORY_TASKS} run at once in a session; at that limit a new one is refused until one finishes or is stopped.`;
 
 export type HistoryTaskKind = "search" | "read";
 
@@ -195,19 +195,14 @@ function completionMessage(task: HistoryTask, outcome: Outcome): HistoryTaskComp
  * notice. These are not owner tasks: they do not appear in `/tasks`, and closing the session or reloading it stops them.
  */
 /**
- * How long a history search keeps its place among the searches a process runs at once (`runAsHistorySearch`) if it
- * hasn't ended by then: ten seconds past the most a history call runs.
- */
-export const HISTORY_SEARCH_HOLD_MS = BACKGROUND_HISTORY_TIME_MS + 10_000;
-
-/**
  * Runs `call` once the process admits it: a search waits for its place among the searches the process runs at once
- * (`runAsHistorySearch`), a read starts at once. Its {@link BACKGROUND_HISTORY_TIME_MS} start when it starts, so time
- * spent waiting for a place doesn't count against them.
+ * (`runAsHistorySearch`), a read starts at once. Its {@link BACKGROUND_HISTORY_TIME_MS} start now, so time spent waiting
+ * for a place counts against them, and a search that gets no place in that time stops as one past its time limit.
  */
 function runAdmitted<R extends ToolResult>(call: HistoryTaskCall<R>, signal: AbortSignal): Promise<R> {
-	const run = () => historyTaskDeadline.run(performance.now() + BACKGROUND_HISTORY_TIME_MS, () => call.run(signal));
-	return call.kind === "search" ? runAsHistorySearch(signal, HISTORY_SEARCH_HOLD_MS, run) : run();
+	const deadline = performance.now() + BACKGROUND_HISTORY_TIME_MS;
+	const run = () => historyTaskDeadline.run(deadline, () => call.run(signal));
+	return call.kind === "search" ? runAsHistorySearch(signal, BACKGROUND_HISTORY_TIME_MS, run) : run();
 }
 
 export class HistoryTaskRegistry {
@@ -241,7 +236,7 @@ export class HistoryTaskRegistry {
 	async run<R extends ToolResult>(call: HistoryTaskCall<R>): Promise<R | AgentToolResult<HistoryTaskDetails>> {
 		if (this.closed)
 			return call.kind === "search"
-				? runAsHistorySearch(call.signal, HISTORY_SEARCH_HOLD_MS, () => call.run(call.signal))
+				? runAsHistorySearch(call.signal, DEFAULT_HISTORY_BUDGET.timeMs, () => call.run(call.signal))
 				: call.run(call.signal);
 		if (this.running.size + this.observing >= MAX_ACTIVE_HISTORY_TASKS) throw new Error(HISTORY_TASK_LIMIT_MESSAGE);
 		call.signal?.throwIfAborted();
