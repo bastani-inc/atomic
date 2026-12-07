@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { availableParallelism, constants, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -18,7 +18,7 @@ import {
 } from "../../packages/coding-agent/src/utils/startup-prefetch-reader.ts";
 import { NODE_TS_SOURCE_HOOK } from "../helpers/node-ts-sources.js";
 import { isGone, recordProcess, signalRecordedProcess, waitUntilGone } from "../helpers/recorded-process.js";
-import { spawnProcess, spawnSyncCollect } from "../helpers/runtime.js";
+import { makeTempDirectory, removeTempDirectory, spawnProcess, spawnSyncCollect } from "../helpers/runtime.js";
 
 const codingAgent = new URL("../../packages/coding-agent/", import.meta.url);
 // The package bundles the module that starts the reader into its CLI, and ships the reader, which runs by path, as a file.
@@ -31,10 +31,10 @@ const READER_EXIT_TIMEOUT_MS = 10_000;
 
 let dir = "";
 beforeEach(() => {
-	dir = mkdtempSync(join(tmpdir(), "atomic-startup-prefetch-"));
+	dir = makeTempDirectory("atomic-startup-prefetch-");
 });
 afterEach(() => {
-	rmSync(dir, { recursive: true, force: true });
+	removeTempDirectory(dir);
 });
 
 function file(path: string, content = "x"): string {
@@ -358,21 +358,26 @@ test.runIf(process.platform === "win32")(
 
 test.runIf(process.platform === "win32")(
 	"a start after the files were read since the machine started starts no reader; another start, version or install does",
-	() => {
+	async () => {
 		const packageDir = join(dir, "package");
 		const markerPath = join(agentDir(), STARTUP_FILES_READ_MARKER);
 		const record = (version: string, install: string, bootTimeMs: number) =>
 			file(markerPath, JSON.stringify({ version, install, bootTimeMs }));
+		const expectReaderStarted = async (reason: string) => {
+			const start = startPrefetchIn();
+			assert.ok(start, reason);
+			await expectGone(start.pid);
+		};
 		record(VERSION, packageDir, machineStartTimeMs());
 		assert.equal(startPrefetchIn(), undefined, "read since this start");
 		record(VERSION, packageDir, machineStartTimeMs() - 24 * 60 * 60 * 1000);
-		assert.ok(startPrefetchIn(), "read before the machine last started");
+		await expectReaderStarted("read before the machine last started");
 		record("0.0.1-other", packageDir, machineStartTimeMs());
-		assert.ok(startPrefetchIn(), "read by another version");
+		await expectReaderStarted("read by another version");
 		record(VERSION, join(dir, "other-install"), machineStartTimeMs());
-		assert.ok(startPrefetchIn(), "read for another installation");
+		await expectReaderStarted("read for another installation");
 		file(markerPath, "{not json");
-		assert.ok(startPrefetchIn(), "a marker that cannot be read");
+		await expectReaderStarted("a marker that cannot be read");
 	},
 );
 
@@ -446,9 +451,13 @@ test.runIf(process.platform === "win32")("the reader ends when its parent is kil
 		assert.ok(existsSync(marker()), "the reader started");
 		const start = JSON.parse(readFileSync(marker(), "utf8")) as ReaderStart;
 		await signalRecordedProcess(recordedParent, "SIGKILL");
+		await parent.exited;
 		await expectGone(start.pid);
 	} finally {
-		if (!(await isGone(recordedParent))) await signalRecordedProcess(recordedParent, "SIGKILL");
+		if (!(await isGone(recordedParent))) {
+			await signalRecordedProcess(recordedParent, "SIGKILL");
+			await parent.exited;
+		}
 	}
 });
 
@@ -509,7 +518,7 @@ import { dirname } from "node:path";
 const [, listPath, packageDir, markerPath, version] = process.argv.slice(1);
 if (!existsSync(dirname(markerPath))) process.exit(2);
 const tempPath = markerPath + "." + process.pid + ".tmp";
-writeFileSync(tempPath, JSON.stringify({ version, install: packageDir, listPath, readerCwd: process.cwd() }));
+writeFileSync(tempPath, JSON.stringify({ version, install: packageDir, listPath, readerCwd: process.cwd(), pid: process.pid }));
 renameSync(tempPath, markerPath);
 process.exit(0);
 `,
@@ -548,8 +557,10 @@ while (!existsSync(${JSON.stringify(join(relAgentDir, STARTUP_FILES_READ_MARKER)
 		const written = JSON.parse(readFileSync(markerFile, "utf8")) as {
 			install: string;
 			readerCwd: string;
+			pid: number;
 		};
 		assert.equal(written.install.toLowerCase(), relPkgDir.toLowerCase());
 		assert.notEqual(written.readerCwd.toLowerCase(), relParentDir.toLowerCase());
+		await expectGone(written.pid);
 	},
 );
