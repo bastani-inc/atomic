@@ -586,7 +586,7 @@ describe("a restore of a newer generation into a released worktree", () => {
 			error.message,
 			`The worktree folder "${mountB}" has files that were written after the worktree was released (late.txt); mounting ` +
 				"its image again would hide them, and they aren't in any snapshot. Move them out of the folder, then open the " +
-				"session or run the restore again, or pass --force (force: true in the SDK) to mount over them anyway.",
+				"session or run the restore again, or pass `force: true` to mount over them anyway.",
 		);
 		assert.deepEqual(env.mock.calls.slice(callsBefore), []);
 	});
@@ -616,7 +616,7 @@ describe("a restore of a mounted worktree onto an image path that holds nothing 
 		assert.ok(isSnapshotError(error) && error.code === "chain-conflict", String(error));
 		assert.equal(
 			error.message,
-			`A local file appeared at "${elsewhere}" during restore staging; keeping it unchanged. Pass --force (force: true) ` +
+			`A local file appeared at "${elsewhere}" during restore staging; keeping it unchanged. Pass \`force: true\` ` +
 				`to replace it. "${mountB}" isn't mounted again, because "${elsewhere}" isn't the image that was mounted there.`,
 		);
 		assert.equal(readFileSync(elsewhere, "utf8"), "another program's file");
