@@ -2,6 +2,7 @@ import { createTimeoutSignal } from "@bastani/atomic-timers";
 import { warnDeprecation } from "../../utils/deprecation.js";
 import { asyncScope } from "../async-scope.ts";
 import type { SessionEntry } from "../session-manager-types.ts";
+import type { SqlEntriesQuery } from "../storage/session/sql-session-store.js";
 import type {
 	SessionEntriesPage,
 	SessionEntriesQuery,
@@ -397,15 +398,19 @@ export function entryPager(store: SessionStore, sessionId: string): EntryPager {
 			`history:// cannot read session ${sessionId}: its session store (${store.descriptor.adapter}) does not implement SessionStore.readEntryRange`,
 		);
 	}
+	// The first read waits for the session's writes in flight, as any read of the store does; the reads after it don't
+	// wait for writes started since (`SqlEntriesQuery.writesAwaited`), which other stores ignore.
+	let writesAwaited = false;
 	const read = async (query: SessionEntriesQuery, budget: HistoryCallBudget) => {
-		const page = await budget.race(
-			store.readEntryRange!(sessionId, {
-				...query,
-				largeEntryBytes: LARGE_ENTRY_BYTES,
-				skipTypes: SKIPPED_TYPES,
-				signal: budget.storeSignal,
-			}),
-		);
+		const entriesQuery: SqlEntriesQuery = {
+			...query,
+			largeEntryBytes: LARGE_ENTRY_BYTES,
+			skipTypes: SKIPPED_TYPES,
+			signal: budget.storeSignal,
+			...(writesAwaited ? { writesAwaited } : {}),
+		};
+		const page = await budget.race(store.readEntryRange!(sessionId, entriesQuery));
+		writesAwaited = true;
 		// The store answered on a turn of its own: render and match the page on the call's turn.
 		await budget.takeTurn();
 		return page;

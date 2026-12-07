@@ -1,0 +1,3 @@
+### Fixed
+
+- A `history://` search of a session that keeps saving, such as a parent session many subagents report to, no longer waits for the session's newest save before every page it reads. A call waits once for the saves in flight when it starts reading the session, and reads every later page as of the last commit. The search index's candidate reads don't wait for the session's saves at all, because the index records a rewrite of the session in its own state. When each save of a session took a quarter of a second, a search that read 27 pages of it took 7.5 s before and under 1 s after ([#7436](https://github.com/bastani-inc/atomic/issues/7436)).

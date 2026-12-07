@@ -835,6 +835,16 @@ class SentWrites {
 	}
 }
 
+/** What {@link SqlSessionStore.readEntryRange} also takes, beyond what every store's `readEntryRange` takes. */
+export interface SqlEntriesQuery extends SessionEntriesQuery {
+	/**
+	 * The reader already waited, at an earlier read of the session, for the writes of it that this store had started:
+	 * read without waiting for those started since. A history call that reads a session page after page passes it after
+	 * its first read, so a session saved to many times a second doesn't hold every page of the call for its newest save.
+	 */
+	readonly writesAwaited?: boolean;
+}
+
 export class SqlSessionStore implements SessionStore {
 	private readonly database: SqliteDatabase;
 	private readonly dialect: StorageDialect;
@@ -956,7 +966,9 @@ export class SqlSessionStore implements SessionStore {
 		this.legacyBlobData = legacyBlobData;
 		if (searchIndex !== undefined) {
 			this.searchIndex = searchIndex;
-			searchIndex.readOn((sessionId) => this.readerFor(sessionId));
+			searchIndex.readOn((sessionId, waitForWrites) =>
+				waitForWrites ? this.readerFor(sessionId) : this.readerDatabase(),
+			);
 		}
 		registerHistorySnapshot(this, (sessionId, project) => {
 			this.assertOpen();
@@ -3680,7 +3692,7 @@ $grant$`);
 		);
 	}
 
-	async readEntryRange(sessionId: string, query: SessionEntriesQuery): Promise<SessionEntriesPage> {
+	async readEntryRange(sessionId: string, query: SqlEntriesQuery): Promise<SessionEntriesPage> {
 		this.assertOpen();
 		validateSessionText("sessionId", sessionId);
 		query.signal?.throwIfAborted();
@@ -3700,8 +3712,8 @@ $grant$`);
 			query.maxChars !== undefined && query.maxChars <= 0 ? 0 : (query.maxChars ?? Number.MAX_SAFE_INTEGER);
 		// The page is read on the store's reader connection, beside its writes: a burst of history searches would otherwise
 		// queue ahead of every append on the one connection that writes (#7111). It still sees every write of the session
-		// this store started before it.
-		const database = await this.readerFor(sessionId);
+		// this store started before it, or, with `writesAwaited`, before the reader's earlier read that waited for them.
+		const database = query.writesAwaited === true ? await this.readerDatabase() : await this.readerFor(sessionId);
 		// The session's watermark and the page up to it, in one statement and so one snapshot: a read each, in turn, cost
 		// a search a second round trip for every page it reads (#6560). The session's row, joined to a page that may be
 		// empty, is a row with no entry; no row at all is a session that does not exist. The page reads the session's
