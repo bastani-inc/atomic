@@ -478,7 +478,7 @@ export function assertReportedSize(size: number, storageUrl: string, key: string
 		storageUrl,
 		key,
 		summary: Number.isNaN(size)
-			? `Snapshot storage reported no size for "${key}" that is a whole number of bytes`
+			? `Snapshot storage didn't report a valid size for "${key}" (a whole number of bytes), so Atomic didn't download it`
 			: `Snapshot storage reported a size of ${size} bytes for "${key}", which isn't a whole number of bytes`,
 		hint: "Nothing was downloaded. Check the storage service, or a proxy in front of it, for a damaged answer.",
 		retryable: false,

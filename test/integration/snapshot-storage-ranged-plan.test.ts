@@ -74,7 +74,9 @@ function isReportedSizeRefusal(size: number) {
 		error instanceof SnapshotStoreError &&
 		error.code === "corrupt" &&
 		(Number.isNaN(size)
-			? error.message.includes("reported no size for") && error.message.includes("that is a whole number of bytes")
+			? error.message.startsWith(
+					`Snapshot storage didn't report a valid size for "manifests/object.json" (a whole number of bytes), so Atomic didn't download it`,
+				)
 			: error.message.includes(`reported a size of ${size} bytes`) &&
 				error.message.includes("isn't a whole number of bytes"));
 }
