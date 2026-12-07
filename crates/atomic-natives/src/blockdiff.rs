@@ -476,8 +476,11 @@ pub fn blockdiff_create<'env>(
 }
 
 /// Measures the `.bdiff` the metadata-only engine would write for the target against `baseFile`, from the two files'
-/// extent maps alone, on a Tokio blocking thread: nothing is read from either file and nothing is written. Linux XFS
-/// (`reflink=1`) and btrfs only; elsewhere, or across devices, it rejects with code `UNSUPPORTED`.
+/// extent maps alone, on a Tokio blocking thread: no `.bdiff` is written and neither file's bytes are read. Reading a
+/// map flushes that file's written data first. On Linux the first measure on a device probes it with a scratch reflink
+/// copy in the target's or the base's folder; on macOS a measure runs no probe and rejects with `UNSUPPORTED` until a
+/// probe of that volume has run in this process (a `blockdiffCreate` on it, or `blockdiffProbe`). Linux XFS
+/// (`reflink=1`) and btrfs, and APFS on macOS; elsewhere, or across devices, it rejects with code `UNSUPPORTED`.
 #[napi(js_name = "blockdiffMeasure")]
 pub fn blockdiff_measure<'env>(
 	env: &'env Env,
@@ -499,7 +502,13 @@ pub fn blockdiff_measure<'env>(
 				let path = target_file_opt.ok_or_else(|| {
 					BlockdiffError::invalid_input("either targetFile or targetFd is required")
 				})?;
-				let file = std::fs::File::open(&path).map_err(|err| {
+				// Opened without waiting (a FIFO or device at the path would block a plain open); the measure then refuses
+				// anything but a regular file.
+				let mut open_options = std::fs::OpenOptions::new();
+				open_options.read(true);
+				#[cfg(unix)]
+				std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open_options, libc::O_NONBLOCK);
+				let file = open_options.open(&path).map_err(|err| {
 					BlockdiffError::io(format!("Failed to open target file '{}'", path.display()), err)
 				})?;
 				(file, path, false)

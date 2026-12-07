@@ -86,9 +86,13 @@ pub struct MeasureResult {
 }
 
 /// Measures the `.bdiff` the metadata-only engine would write for the open `target` against `base_file`, from the two
-/// files' extent maps alone: neither file's bytes are read and nothing is written, so it costs no more than the extent
-/// maps however much changed. Linux XFS (`reflink=1`) and btrfs only; elsewhere, and where the two files aren't on one
-/// device, it is `Unsupported`. Holes and a size change count as changed, as they do in the `.bdiff` itself.
+/// files' extent maps alone: no `.bdiff` is written and neither file's bytes are read, so it costs no more than the
+/// extent maps however much changed. Reading a map flushes that file's written data first. On Linux the first measure
+/// on a device probes it with a scratch reflink copy in the target's or the base's folder, so one of them must be
+/// writable; on macOS a measure runs no probe and is `Unsupported` until a probe of that volume has run in this process
+/// (a create on it, or [`probe_capabilities`]). Linux XFS (`reflink=1`) and btrfs, and APFS on macOS; elsewhere, and
+/// where the two files aren't on one device, it is `Unsupported`. Holes and a size change count as changed, as they do
+/// in the `.bdiff`.
 pub fn measure_diff(
 	target: &mut File,
 	target_label: &Path,
@@ -119,11 +123,15 @@ fn measure_diff_with_base(
 	{
 		platform::linux::measure_diff_metadata_with_base(target, target_label, is_fd_only, base)
 	}
-	#[cfg(not(target_os = "linux"))]
+	#[cfg(target_os = "macos")]
+	{
+		platform::macos::measure_diff_metadata_with_base(target, target_label, is_fd_only, base)
+	}
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 	{
 		let _ = (target, target_label, is_fd_only, base);
 		Err(BlockdiffError::unsupported(
-			"measuring a diff from extent maps requires Linux XFS (reflink=1) or btrfs",
+			"measuring a diff from extent maps requires Linux XFS (reflink=1) or btrfs, or APFS on macOS",
 		))
 	}
 }
@@ -1906,9 +1914,10 @@ mod tests {
 		let _ = fs::remove_dir_all(&dir);
 	}
 
-	#[cfg(not(target_os = "linux"))]
+	// macOS measures on APFS: see `platform::macos::tests`.
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 	#[test]
-	fn measuring_a_diff_is_unsupported_off_linux() {
+	fn measuring_a_diff_is_unsupported_off_linux_and_macos() {
 		let dir = std::env::temp_dir().join(format!("blockdiff-measure-{}", std::process::id()));
 		fs::create_dir_all(&dir).unwrap();
 		let file = dir.join("f.img");

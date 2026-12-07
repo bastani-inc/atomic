@@ -478,8 +478,11 @@ export declare function blockdiffHashSegments(filePath: string, segmentBytes: nu
 
 /**
  * Measures the `.bdiff` the metadata-only engine would write for the target against `baseFile`, from the two files'
- * extent maps alone, on a Tokio blocking thread: nothing is read from either file and nothing is written. Linux XFS
- * (`reflink=1`) and btrfs only; elsewhere, or across devices, it rejects with code `UNSUPPORTED`.
+ * extent maps alone, on a Tokio blocking thread: no `.bdiff` is written and neither file's bytes are read. Reading a
+ * map flushes that file's written data first. On Linux the first measure on a device probes it with a scratch reflink
+ * copy in the target's or the base's folder; on macOS a measure runs no probe and rejects with `UNSUPPORTED` until a
+ * probe of that volume has run in this process (a `blockdiffCreate` on it, or `blockdiffProbe`). Linux XFS
+ * (`reflink=1`) and btrfs, and APFS on macOS; elsewhere, or across devices, it rejects with code `UNSUPPORTED`.
  */
 export declare function blockdiffMeasure(options: BlockdiffMeasureOptions): Promise<BlockdiffMeasureResult>
 
