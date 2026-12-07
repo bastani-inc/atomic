@@ -410,6 +410,37 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		await files.dispose();
 	});
 
+	test("an error bash reports inside a startup-file function names none of Atomic's files", async () => {
+		// nvm's README recipe for `cd`: every failing `cd` in a command runs the user's function.
+		bashrc(
+			[
+				'cdnvm() { builtin cd "$@" || return $?; }',
+				"alias cd=cdnvm",
+				"_open_helper() { builtin cd /nonexistent-from-helper; }",
+				`open() { "_$\{1}_helper"; }`,
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, "cd /nonexistent-dir; open open; builtin cd /nonexistent-plain");
+
+		// bash starts each message with the file the running function came from, or with its own name (`/bin/bash`, or
+		// `environment` in bash 5.1 and 5.2) for a function that came from no file.
+		assert.ok(!result.output.includes(sessionTemp), result.output);
+		assert.equal(
+			result.output.replace(/^[^\n]*?: line \d+: /gm, ""),
+			[
+				"cd: /nonexistent-dir: No such file or directory",
+				"cd: /nonexistent-from-helper: No such file or directory",
+				"cd: /nonexistent-plain: No such file or directory",
+				"",
+			].join("\n"),
+		);
+		await files.dispose();
+	});
+
 	test("a deferred helper whose definitions are gone fails once, without calling itself again", async () => {
 		// Without the system's own handler (Ubuntu's /etc/bash.bashrc defines one), so bash's message is the same everywhere.
 		bashrc(["unset -f command_not_found_handle", "_a() { echo a; }", 'run() { "_$1"; }', ""].join("\n"));
@@ -420,11 +451,8 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 
 		const result = runWith(setup, 'run a; echo "status $?"; run a; echo "status $?"');
 
-		// The stub that calls the gone loader is in the replay file, which bash's message names.
-		const replay = setup?.prefix?.match(/'([^']+)'/)?.[1];
-		assert.ok(replay !== undefined, setup?.prefix);
 		assert.match(result.output, /^status 1\nstatus 127\n.+: line \d+: __atomic_load_functions: command not found\n$/);
-		assert.ok(result.output.includes(`\n${replay}: line `), result.output);
+		assert.ok(!result.output.includes(sessionTemp), result.output);
 		await files.dispose();
 	});
 
@@ -504,7 +532,7 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		assert.match(result.stdout, /^deferred ran$/m);
 		assert.match(result.stdout, /^\++ echo 'deferred ran'$/m);
 		// The loader's own steps stay out of the trace too: only the stub's call, the test and `set +x` that stop tracing.
-		for (const step of ["_ran=1", "unset -f", "builtin . ", "[[ 0 == 0 ]]"])
+		for (const step of ["_ran=1", "unset -f", "builtin eval", "[[ 0 == 0 ]]"])
 			assert.ok(!result.stdout.includes(step), `${step} traced:\n${result.stdout}`);
 		await files.dispose();
 	});
