@@ -18,6 +18,22 @@ const PROCESS_IO: StartupFailureIo = {
 	exit: (code) => process.exit(code),
 };
 
+/**
+ * Handles a failed CLI or RPC startup: a file or folder of Atomic's state the account may not write, such as an
+ * unwritable `~/.atomic`, ends it with status 1 and a message naming it and the command that fixes it, instead of the
+ * runtime's stack trace; every other failure goes to {@link exitOnDecisionConfigError}.
+ */
+export async function exitOnStartupFailure(error: unknown, io: StartupFailureIo = PROCESS_IO): Promise<never> {
+	// Loaded only once startup has failed: it reads Atomic's configuration, which this standalone startup module mustn't carry.
+	const { stateFolderRefusalMessage } = await import("./state-folder-refusal.ts");
+	const refused = await stateFolderRefusalMessage(error);
+	if (refused !== undefined) {
+		io.error(chalk.red(refused));
+		return io.exit(1);
+	}
+	return exitOnDecisionConfigError(error, io);
+}
+
 /** What a run ended by another process's write to its session reports (#5135). */
 export function sessionConflictMessage(error: SessionConflictError): string {
 	return `Error: Another process wrote to session ${error.sessionId} while this one was writing to it (expected ${error.expectedSeq} entries, found ${error.actualSeq}), so this run stopped. Resume the session again to continue from what was saved.`;
