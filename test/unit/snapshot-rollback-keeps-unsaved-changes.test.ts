@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
@@ -20,6 +20,7 @@ import {
 	BLOCK,
 	createMockMount,
 	createSnapshotSandbox,
+	mountFolderOlderThanRestore,
 	prepareTestBase,
 	removeSnapshotSandboxes,
 	snapshotSettings,
@@ -129,13 +130,28 @@ describe("a rollback over unsaved changes of a worktree at the head", () => {
 		);
 	});
 
-	test("whose record keeps no image stamp is refused after the image is detached, with the same advice", async () => {
-		const env = await changedAtHead();
-		const { stateDir } = await resolveWorktreeStateDir(env.common.snapshots.imageDir, env.mountA);
-		const { imageStamp: _dropped, ...withoutStamp } = (await readChainMarker(stateDir))!;
-		await writeChainMarker(stateDir, withoutStamp);
+	test("when writes flush during unmount, refuses after detach with the rollback advice and no head-advanced conflict", async () => {
+		const sandbox = createSnapshotSandbox("atomic-rollback-flush-");
+		const mountA = sandbox.mount("a");
+		const mock = createMockMount();
+		const wrappedController = {
+			...mock.controller,
+			async unmount(request: Parameters<typeof mock.controller.unmount>[0]) {
+				const result = await mock.controller.unmount(request);
+				if (request.mountPoint === mountA) writeImageBlock(request.imagePath, BLOCK * 8, 0xdd);
+				return result;
+			},
+		};
+		const common = { snapshots: snapshotSettings(sandbox, wrappedController), agentDir: sandbox.agentDir, env: {} };
+		const prepared = await prepareTestBase(sandbox, wrappedController);
+		const init = await initSnapshotWorktree({ cwd: mountA, baseId: prepared.base.baseId, chain: CHAIN, ...common });
+		writeImageBlock(init.imagePath, BLOCK * 4, 0xaa);
+		assert.equal((await saveSnapshot({ cwd: mountA, chain: CHAIN, ...common })).saved, true);
+		writeImageBlock(init.imagePath, BLOCK * 5, 0xbb);
+		assert.equal((await saveSnapshot({ cwd: mountA, chain: CHAIN, ...common })).saved, true);
+		const forkAdvice = `Run \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(mountA)}\` to save local edits on a new chain, `;
 
-		const error = await refusal(rollbackSnapshot({ cwd: env.mountA, chain: CHAIN, generation: 1, ...env.common }));
+		const error = await refusal(rollbackSnapshot({ cwd: mountA, chain: CHAIN, generation: 1, ...common }));
 
 		assert.equal(error.code, "chain-conflict");
 		assert.equal(error.conflict, undefined);
@@ -143,10 +159,228 @@ describe("a rollback over unsaved changes of a worktree at the head", () => {
 		assert.equal(error.expectedGeneration, undefined);
 		assert.equal(
 			error.message,
-			`Local worktree image "${env.imageA}" had uncommitted writes flushed on unmount or changed during staging; keeping local files unchanged. ` +
-				`${env.forkAdvice}or \`atomic snapshots rollback --chain ${CHAIN} --generation 1 --worktree ${quoteShellWord(env.mountA)} --force\` ` +
+			`Local worktree image "${init.imagePath}" had uncommitted writes flushed on unmount or changed during staging; keeping local files unchanged. ` +
+				`${forkAdvice}or \`atomic snapshots rollback --chain ${CHAIN} --generation 1 --worktree ${quoteShellWord(mountA)} --force\` ` +
 				"(force: true) to discard local edits and roll back.",
 		);
+	});
+
+	test("whose record keeps no image stamp refuses up front before any detach or remount, whether files changed or not", async () => {
+		for (const dirtyFiles of [true, false]) {
+			const sandbox = createSnapshotSandbox("atomic-rollback-nostamp-");
+			const mock = createMockMount();
+			const counts = { mount: 0, unmount: 0 };
+			const wrappedController = {
+				...mock.controller,
+				async mount(request: Parameters<typeof mock.controller.mount>[0]) {
+					counts.mount += 1;
+					return mock.controller.mount(request);
+				},
+				async unmount(request: Parameters<typeof mock.controller.unmount>[0]) {
+					counts.unmount += 1;
+					return mock.controller.unmount(request);
+				},
+			};
+			const common = {
+				snapshots: snapshotSettings(sandbox, wrappedController),
+				agentDir: sandbox.agentDir,
+				env: {},
+			};
+			const prepared = await prepareTestBase(sandbox, wrappedController);
+			const mountA = sandbox.mount("a");
+			const init = await initSnapshotWorktree({
+				cwd: mountA,
+				baseId: prepared.base.baseId,
+				chain: CHAIN,
+				...common,
+			});
+			writeImageBlock(init.imagePath, BLOCK * 4, 0xaa);
+			assert.equal((await saveSnapshot({ cwd: mountA, chain: CHAIN, ...common })).saved, true);
+			writeImageBlock(init.imagePath, BLOCK * 5, 0xbb);
+			assert.equal((await saveSnapshot({ cwd: mountA, chain: CHAIN, ...common })).saved, true);
+			if (dirtyFiles) writeFileSync(join(mountA, "unsaved.txt"), "not saved yet");
+			const { stateDir } = await resolveWorktreeStateDir(common.snapshots.imageDir, mountA);
+			const { imageStamp: _dropped, ...withoutStamp } = (await readChainMarker(stateDir))!;
+			await writeChainMarker(stateDir, withoutStamp);
+
+			const mountsBefore = counts.mount;
+			const unmountsBefore = counts.unmount;
+			const error = await refusal(rollbackSnapshot({ cwd: mountA, chain: CHAIN, generation: 1, ...common }));
+
+			assert.equal(error.code, "chain-conflict", String(dirtyFiles));
+			assert.equal(error.conflict, undefined, String(dirtyFiles));
+			assert.equal(counts.unmount, unmountsBefore, "no detach before refusing");
+			assert.equal(counts.mount, mountsBefore, "no remount before refusing");
+			assert.equal(
+				error.message,
+				`Local worktree image "${init.imagePath}" has unsaved changes or belongs to another state; keeping local files unchanged. ` +
+					`Run \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(mountA)}\` to save local edits on a new chain, ` +
+					`or \`atomic snapshots rollback --chain ${CHAIN} --generation 1 --worktree ${quoteShellWord(mountA)} --force\` ` +
+					"(force: true) to discard local edits and roll back.",
+			);
+		}
+	});
+
+	test("whose generation-0 record keeps no image stamp refuses restore up front before any detach or remount", async () => {
+		const sandbox = createSnapshotSandbox("atomic-restore-gen0-nostamp-");
+		const mock = createMockMount();
+		const counts = { mount: 0, unmount: 0 };
+		const wrappedController = {
+			...mock.controller,
+			async mount(request: Parameters<typeof mock.controller.mount>[0]) {
+				counts.mount += 1;
+				return mock.controller.mount(request);
+			},
+			async unmount(request: Parameters<typeof mock.controller.unmount>[0]) {
+				counts.unmount += 1;
+				return mock.controller.unmount(request);
+			},
+		};
+		const common = { snapshots: snapshotSettings(sandbox, wrappedController), agentDir: sandbox.agentDir, env: {} };
+		const prepared = await prepareTestBase(sandbox, wrappedController);
+		const mountA = sandbox.mount("a");
+		await mountFolderOlderThanRestore(mountA);
+		const initA = await initSnapshotWorktree({ cwd: mountA, baseId: prepared.base.baseId, chain: CHAIN, ...common });
+		const mountB = sandbox.mount("b");
+		const initB = await initSnapshotWorktree({ cwd: mountB, baseId: prepared.base.baseId, chain: CHAIN, ...common });
+		writeImageBlock(initB.imagePath, BLOCK * 4, 0xaa);
+		assert.equal((await saveSnapshot({ cwd: mountB, chain: CHAIN, ...common })).saved, true);
+		const { stateDir } = await resolveWorktreeStateDir(common.snapshots.imageDir, mountA);
+		const { imageStamp: _dropped, ...withoutStamp } = (await readChainMarker(stateDir))!;
+		await writeChainMarker(stateDir, withoutStamp);
+
+		const mountsBefore = counts.mount;
+		const unmountsBefore = counts.unmount;
+		const error = await refusal(restoreSnapshot({ cwd: mountA, chain: CHAIN, ...common }));
+
+		assert.equal(error.code, "chain-conflict");
+		assert.equal(error.conflict, "head-advanced");
+		assert.equal(error.headGeneration, 1);
+		assert.equal(error.expectedGeneration, 0);
+		assert.equal(counts.unmount, unmountsBefore, "no detach before refusing");
+		assert.equal(counts.mount, mountsBefore, "no remount before refusing");
+		assert.ok(
+			error.message.startsWith(
+				`Local worktree image "${initA.imagePath}" has unsaved changes or belongs to another state; keeping local files unchanged. `,
+			),
+			error.message,
+		);
+	});
+
+	test("whose backing image was replaced by another inode refuses up front even when mounted files match", async () => {
+		const sandbox = createSnapshotSandbox("atomic-rollback-replaced-inode-");
+		const mock = createMockMount();
+		const counts = { mount: 0, unmount: 0 };
+		const wrappedController = {
+			...mock.controller,
+			async mount(request: Parameters<typeof mock.controller.mount>[0]) {
+				counts.mount += 1;
+				return mock.controller.mount(request);
+			},
+			async unmount(request: Parameters<typeof mock.controller.unmount>[0]) {
+				counts.unmount += 1;
+				return mock.controller.unmount(request);
+			},
+		};
+		const common = { snapshots: snapshotSettings(sandbox, wrappedController), agentDir: sandbox.agentDir, env: {} };
+		const prepared = await prepareTestBase(sandbox, wrappedController);
+		const mountA = sandbox.mount("a");
+		const init = await initSnapshotWorktree({ cwd: mountA, baseId: prepared.base.baseId, chain: CHAIN, ...common });
+		writeImageBlock(init.imagePath, BLOCK * 4, 0xaa);
+		assert.equal((await saveSnapshot({ cwd: mountA, chain: CHAIN, ...common })).saved, true);
+		writeImageBlock(init.imagePath, BLOCK * 5, 0xbb);
+		assert.equal((await saveSnapshot({ cwd: mountA, chain: CHAIN, ...common })).saved, true);
+		const copy = readFileSync(init.imagePath);
+		renameSync(init.imagePath, join(sandbox.root, "kept-original.img"));
+		writeFileSync(init.imagePath, copy);
+
+		const mountsBefore = counts.mount;
+		const unmountsBefore = counts.unmount;
+		const error = await refusal(rollbackSnapshot({ cwd: mountA, chain: CHAIN, generation: 1, ...common }));
+
+		assert.equal(error.code, "chain-conflict");
+		assert.equal(error.conflict, undefined);
+		assert.equal(counts.unmount, unmountsBefore, "no detach before refusing");
+		assert.equal(counts.mount, mountsBefore, "no remount before refusing");
+	});
+
+	test("detached worktree with no image stamp or replaced inode refuses without mounting", async () => {
+		for (const kind of ["at-head-stampless", "gen0-stampless", "replaced-inode"] as const) {
+			const sandbox = createSnapshotSandbox(`atomic-detached-${kind}-`);
+			const mock = createMockMount();
+			const counts = { mount: 0, unmount: 0 };
+			const wrappedController = {
+				...mock.controller,
+				async mount(request: Parameters<typeof mock.controller.mount>[0]) {
+					counts.mount += 1;
+					return mock.controller.mount(request);
+				},
+				async unmount(request: Parameters<typeof mock.controller.unmount>[0]) {
+					counts.unmount += 1;
+					return mock.controller.unmount(request);
+				},
+			};
+			const common = {
+				snapshots: snapshotSettings(sandbox, wrappedController),
+				agentDir: sandbox.agentDir,
+				env: {},
+			};
+			const prepared = await prepareTestBase(sandbox, wrappedController);
+			const mountA = sandbox.mount("a");
+			await mountFolderOlderThanRestore(mountA);
+			const initA = await initSnapshotWorktree({
+				cwd: mountA,
+				baseId: prepared.base.baseId,
+				chain: CHAIN,
+				...common,
+			});
+
+			if (kind === "gen0-stampless") {
+				const mountB = sandbox.mount("b");
+				const initB = await initSnapshotWorktree({
+					cwd: mountB,
+					baseId: prepared.base.baseId,
+					chain: CHAIN,
+					...common,
+				});
+				writeImageBlock(initB.imagePath, BLOCK * 4, 0xaa);
+				assert.equal((await saveSnapshot({ cwd: mountB, chain: CHAIN, ...common })).saved, true);
+			} else {
+				writeImageBlock(initA.imagePath, BLOCK * 4, 0xaa);
+				assert.equal((await saveSnapshot({ cwd: mountA, chain: CHAIN, ...common })).saved, true);
+				writeImageBlock(initA.imagePath, BLOCK * 5, 0xbb);
+				assert.equal((await saveSnapshot({ cwd: mountA, chain: CHAIN, ...common })).saved, true);
+			}
+
+			mock.mounted.delete(mountA);
+			if (kind === "replaced-inode") {
+				const copy = readFileSync(initA.imagePath);
+				renameSync(initA.imagePath, join(sandbox.root, "original.img"));
+				writeFileSync(initA.imagePath, copy);
+			} else {
+				const { stateDir } = await resolveWorktreeStateDir(common.snapshots.imageDir, mountA);
+				const { imageStamp: _dropped, ...withoutStamp } = (await readChainMarker(stateDir))!;
+				await writeChainMarker(stateDir, withoutStamp);
+			}
+
+			const mountsBefore = counts.mount;
+			const unmountsBefore = counts.unmount;
+			const error = await refusal(
+				kind === "gen0-stampless"
+					? restoreSnapshot({ cwd: mountA, chain: CHAIN, ...common })
+					: rollbackSnapshot({ cwd: mountA, chain: CHAIN, generation: 1, ...common }),
+			);
+
+			assert.equal(error.code, "chain-conflict", kind);
+			assert.equal(counts.mount, mountsBefore, `${kind}: must not mount an unverified detached image`);
+			assert.equal(counts.unmount, unmountsBefore, `${kind}: must not unmount`);
+			assert.ok(
+				error.message.startsWith(
+					`Local worktree image "${initA.imagePath}" has unsaved changes or belongs to another state; keeping local files unchanged. `,
+				),
+				`${kind}: ${error.message}`,
+			);
+		}
 	});
 });
 
