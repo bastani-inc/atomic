@@ -126,6 +126,7 @@ import {
 	type RestoreSnapshotOptions,
 	type RollbackSnapshotOptions,
 	SnapshotError,
+	type SnapshotErrorInit,
 	type SnapshotGenerationRecord,
 	type SnapshotMountController,
 	type SnapshotRestorePhase,
@@ -455,12 +456,50 @@ export function mountedAgainText(
 		: `Mounted ${folder} again (generation ${report.generation} of chain ${report.chain}, base ${report.baseId}, as saved).`;
 }
 
-/** What to do about a worktree's unsaved changes that a restore of `chain` into `mountPoint` kept. */
-function keepLocalAdvice(chain: string, mountPoint: string): string {
-	return (
-		`Run \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(mountPoint)}\` to save local edits on a new chain, ` +
-		`or \`atomic snapshots restore --chain ${quoteShellWord(chain)} --into ${quoteShellWord(mountPoint)} --force\` (force: true) to discard local edits and restore.`
-	);
+/**
+ * What to do about a worktree's unsaved changes that a restore or rollback (`asked`) of `chain` into `mountPoint` kept:
+ * fork them onto a new chain, or force what was asked, a rollback to the same generation or snapshot.
+ */
+function keepLocalAdvice(
+	chain: string,
+	mountPoint: string,
+	asked: { readonly rollback?: boolean; readonly generation?: number; readonly snapshotId?: string },
+): string {
+	const folder = quoteShellWord(mountPoint);
+	const rollback = [
+		"atomic snapshots rollback --chain",
+		quoteShellWord(chain),
+		...(asked.snapshotId !== undefined
+			? ["--snapshot", quoteShellWord(asked.snapshotId)]
+			: ["--generation", String(asked.generation)]),
+		"--worktree",
+		folder,
+		"--force",
+	].join(" ");
+	const discard =
+		asked.rollback === true
+			? `\`${rollback}\` (force: true) to discard local edits and roll back.`
+			: `\`atomic snapshots restore --chain ${quoteShellWord(chain)} --into ${folder} --force\` (force: true) to discard local edits and restore.`;
+	return `Run \`atomic snapshots fork --new-chain --worktree ${folder}\` to save local edits on a new chain, or ${discard}`;
+}
+
+/**
+ * The conflict a refusal that keeps a worktree's unsaved changes reports: `head-advanced`, with the head's and the
+ * worktree's generations, only when the worktree holds an earlier or later generation of `chain` than its head.
+ * Otherwise the head didn't move, and the refusal names no conflict.
+ */
+function keptChangesConflict(
+	chain: string,
+	localMarker: WorktreeChainMarker | undefined,
+	head: { readonly generation: number; readonly updatedAt: string },
+): Pick<SnapshotErrorInit, "conflict" | "headGeneration" | "expectedGeneration" | "headUpdatedAt"> {
+	if (localMarker?.chain !== chain || localMarker.generation === head.generation) return {};
+	return {
+		conflict: "head-advanced",
+		headGeneration: head.generation,
+		expectedGeneration: localMarker.generation,
+		headUpdatedAt: head.updatedAt,
+	};
 }
 
 /**
@@ -1431,8 +1470,8 @@ async function restoreSnapshotAttempt(
 						? `Chain "${chain}" moved on to generation ${headState.head.generation} (saved ${headState.head.updatedAt} from another worktree or machine) since this worktree's generation ${localMarker.generation}. `
 						: "";
 				const keepMessage = mountedAgain
-					? `Mounted the worktree at "${mountPoint}" again from its image "${targetImagePath}", with its unsaved changes; nothing was restored. ${headMoved}${keepLocalAdvice(chain, mountPoint)}`
-					: `Local worktree image "${targetImagePath}" has unsaved changes or belongs to another state; keeping local files unchanged. ${headMoved}${keepLocalAdvice(chain, mountPoint)}`;
+					? `Mounted the worktree at "${mountPoint}" again from its image "${targetImagePath}", with its unsaved changes; nothing was restored. ${headMoved}${keepLocalAdvice(chain, mountPoint, options)}`
+					: `Local worktree image "${targetImagePath}" has unsaved changes or belongs to another state; keeping local files unchanged. ${headMoved}${keepLocalAdvice(chain, mountPoint, options)}`;
 				if (options.allowOverwrite === false) {
 					return {
 						status: "conversation-only",
@@ -1442,10 +1481,7 @@ async function restoreSnapshotAttempt(
 				}
 				throw new SnapshotError({
 					code: "chain-conflict",
-					conflict: "head-advanced",
-					headGeneration: headState.head.generation,
-					expectedGeneration: localMarker?.chain === chain ? localMarker.generation : 0,
-					headUpdatedAt: headState.head.updatedAt,
+					...keptChangesConflict(chain, localMarker, headState.head),
 					message: keepMessage,
 					retryable: false,
 				});
@@ -1751,10 +1787,7 @@ async function restoreSnapshotAttempt(
 				}
 				throw new SnapshotError({
 					code: "chain-conflict",
-					conflict: "head-advanced",
-					headGeneration: headState.head.generation,
-					expectedGeneration: localMarker?.chain === chain ? localMarker.generation : 0,
-					headUpdatedAt: headState.head.updatedAt,
+					...keptChangesConflict(chain, localMarker, headState.head),
 					message: keepMessage,
 					retryable: false,
 				});
@@ -1786,7 +1819,7 @@ async function restoreSnapshotAttempt(
 							: undefined;
 					if (shownUntouched === undefined) {
 						return await abortKeepLocal(
-							`Local worktree image "${targetImagePath}" had uncommitted writes flushed on unmount or changed during staging; keeping local files unchanged. ${keepLocalAdvice(chain, mountPoint)}`,
+							`Local worktree image "${targetImagePath}" had uncommitted writes flushed on unmount or changed during staging; keeping local files unchanged. ${keepLocalAdvice(chain, mountPoint, options)}`,
 						);
 					}
 					checkedStamp = shownUntouched;

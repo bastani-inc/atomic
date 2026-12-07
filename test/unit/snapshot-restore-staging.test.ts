@@ -405,7 +405,8 @@ describe("restore protects local work", () => {
 
 		await assert.rejects(
 			restoreSnapshot({ cwd: mountB, chain: CHAIN, imagePath: foreign, ...env.common }),
-			(error) => isSnapshotError(error) && error.code === "chain-conflict" && error.expectedGeneration === 0,
+			// Nothing moved the chain's head: the image just isn't this worktree's.
+			(error) => isSnapshotError(error) && error.code === "chain-conflict" && error.conflict === undefined,
 		);
 		assert.equal(readFileSync(foreign, "utf8"), "someone else's image");
 
