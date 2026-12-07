@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { queryObjects } from "node:v8";
@@ -130,6 +130,11 @@ interface HostOptions {
 async function host(longCall: LongCall = NEVER_ENDING, options: HostOptions = {}) {
 	const tempDir = join(tmpdir(), `atomic-idle-count-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 	mkdirSync(tempDir, { recursive: true });
+	// The agents never run a command. Loaded, the shell's startup files would be read whenever a turn runs past
+	// SHELL_STARTUP_PRELOAD_DELAY_MS: on a loaded machine, during some waves and not others. Those reads fill Node's
+	// Buffer pool, and a full pool that module constants still point into stays alive beside the next one: 64 KiB more
+	// buffers in whichever wave the reads fell in.
+	writeFileSync(join(tempDir, "settings.json"), JSON.stringify({ loadShellStartupFiles: false }));
 	vi.stubEnv("PI_CACHE_RETENTION", "none");
 	const faux = registerFauxProvider();
 	const model = faux.getModel();
