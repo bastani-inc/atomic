@@ -7,8 +7,9 @@
  * as a clone, and lets Atomic check the tree for paths the image's filesystem would merge before writing any file.
  */
 
-import { appendFile, mkdir, readFile, rm } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { isWindowsChangedOrReservedName } from "../../utils/windows-file-names.js";
 import { type CommandResult, runCommandAsync } from "./image-platform.js";
 import { SnapshotError } from "./types.js";
 
@@ -64,8 +65,9 @@ function parentOf(path: string): string {
 }
 
 /**
- * Returns each group of distinct repository paths (files or folders) that the filesystem would store as one
- * name. A group caused only by a colliding parent folder is left out: renaming that folder fixes it too.
+ * Returns each group of distinct repository paths (files or folders) in one folder that a filesystem following `rules`
+ * may store as one name. Paths in different folders aren't grouped: their folders' own group names them. The groups are
+ * candidates for `namesStoredAsOne` to check against the filesystem itself.
  */
 export function findPathCollisions(paths: Iterable<string>, rules: PathCollisionRules): string[][] {
 	if (!rules.ignoreCase && !rules.ignoreNormalization) return [];
@@ -89,8 +91,12 @@ export function findPathCollisions(paths: Iterable<string>, rules: PathCollision
 	const groups: string[][] = [];
 	for (const names of namesByKey.values()) {
 		if (names.size < 2) continue;
-		const members = [...names].sort();
-		if (new Set(members.map(parentOf)).size === 1) groups.push(members);
+		const siblingsByParent = new Map<string, string[]>();
+		for (const name of names) {
+			const parent = parentOf(name);
+			siblingsByParent.set(parent, [...(siblingsByParent.get(parent) ?? []), name]);
+		}
+		for (const siblings of siblingsByParent.values()) if (siblings.length > 1) groups.push(siblings.sort());
 	}
 	return groups.sort((a, b) => (a[0]! < b[0]! ? -1 : a[0]! > b[0]! ? 1 : 0));
 }
@@ -112,6 +118,74 @@ function pathCollisionError(groups: readonly string[][], rules: PathCollisionRul
 			"Rename one path of each pair in the repository, then run the command again.",
 		retryable: false,
 	});
+}
+
+/** The last component of a repository path: the name a file or folder of it has in its own folder. */
+const nameInFolder = (path: string): string => path.slice(path.lastIndexOf("/") + 1);
+
+/**
+ * Why this system would not store `name` as itself in the folder it is created in, or `undefined` when it would. On
+ * Windows that rules out what Git for Windows refuses too: a separator, a control character, a stream (`:`), a
+ * trailing "." or space, and device names such as CON or NUL.
+ */
+function notAnOrdinaryName(name: string): string | undefined {
+	if (name === "." || name === "..") return "a name for a folder itself";
+	if (process.platform !== "win32") return undefined;
+	if (/[\\\p{Cc}]/u.test(name) || isWindowsChangedOrReservedName(name)) {
+		return 'a name Windows changes or reserves (a "\\", a control character, one of < > : " | ? *, a trailing "." or space, or a device name such as CON or NUL)';
+	}
+	return undefined;
+}
+
+/**
+ * Of the candidate `groups` (paths of one folder each), the paths the filesystem under `folder` really stores as one
+ * name, grouped the same way. Each group's names are created, never overwritten, in a private scratch folder there:
+ * names that land on one file are one name. A name the system wouldn't store as itself is refused before anything is
+ * created, and the scratch folder is removed whatever happens.
+ */
+async function namesStoredAsOne(folder: string, groups: readonly string[][]): Promise<string[][]> {
+	let scratch: string | undefined;
+	let checking = groups[0]!;
+	try {
+		for (const group of groups) {
+			checking = group;
+			for (const path of group) {
+				const why = notAnOrdinaryName(nameInFolder(path));
+				if (why !== undefined) throw new Error(`"${path}" is ${why}`);
+			}
+		}
+		scratch = await mkdtemp(join(folder, "atomic-names-"));
+		const merged: string[][] = [];
+		for (const [index, group] of groups.entries()) {
+			checking = group;
+			const groupFolder = join(scratch, String(index));
+			await mkdir(groupFolder);
+			const files: string[][] = [];
+			for (const path of group) {
+				const file = join(groupFolder, nameInFolder(path));
+				try {
+					await writeFile(file, String(files.length), { flag: "wx" });
+					files.push([path]);
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+					files[Number(await readFile(file, "utf8"))]!.push(path);
+				}
+			}
+			merged.push(...files.filter((paths) => paths.length > 1));
+		}
+		await rm(scratch, { recursive: true, force: true });
+		return merged;
+	} catch (error) {
+		if (scratch !== undefined) await rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+		throw new SnapshotError({
+			code: "io",
+			message:
+				`Atomic couldn't check whether this worktree image's filesystem stores ` +
+				`${checking.map((p) => `"${p}"`).join(" and ")} as one name: ` +
+				`${error instanceof Error ? error.message : String(error)}. Nothing was checked out.`,
+			retryable: false,
+		});
+	}
 }
 
 /**
@@ -334,7 +408,8 @@ export async function checkoutBaseRepository(
 				["ls-tree", "-r", "-z", "--name-only", commit],
 				`Failed to list the files of base ref "${options.ref ?? defaultBranch ?? commit}"`,
 			);
-			const groups = findPathCollisions(tree.stdout.split("\0").filter(Boolean), rules);
+			const candidates = findPathCollisions(tree.stdout.split("\0").filter(Boolean), rules);
+			const groups = candidates.length > 0 ? await namesStoredAsOne(join(options.dir, ".git"), candidates) : [];
 			if (groups.length > 0) throw pathCollisionError(groups, rules, commit);
 		}
 		const checkoutWhat = `Failed to check out base ref "${options.ref ?? defaultBranch ?? commit}"`;
