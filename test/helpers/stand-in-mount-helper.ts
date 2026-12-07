@@ -18,6 +18,11 @@ export interface StandInMountHelper {
 export interface StandInMountHelperOptions {
 	/** Where the socket, the request log and the helper's clones live. */
 	readonly root: string;
+	/**
+	 * Where the helper makes a sleeping machine's memory files (default `root`): a folder on tmpfs, ext4 or XFS, which
+	 * Atomic reads memory files from.
+	 */
+	readonly memoryFiles?: string;
 	/** The helper's images folder: an image is `<images>/<imageId>.img`. */
 	readonly images: string;
 	/** The helper's slots folder: a worktree is `<slots>/<slot>.root`. */
@@ -34,8 +39,37 @@ export interface StandInMountHelperOptions {
 	 * `false`: in place). Linux and macOS only.
 	 */
 	readonly copyAttach?: boolean;
-	/** What `attach-disk` answers as `memory`: whether it verified a memory snapshot for the disk (default `false`). */
+	/**
+	 * What `attach-disk` answers as `memory`, whether it verified a memory snapshot for the disk: `true` with this set,
+	 * or, as the pool's helper does, when `<images>/<imageId>.memory/` holds the three memory files (default `false`).
+	 */
 	readonly diskMemory?: boolean;
+	/**
+	 * How a checkpoint asked for a sleeping machine's memory (`"sleep": true`) answers. As the pool's helper does, it
+	 * hands over the clone's descriptor and three memory files it makes (`memory-ranges`, 16 MiB with 64 KiB of 0x5a at
+	 * 2 MiB; `state.json`; `config.json`), and signs what it says about them into the attestation: an envelope whose
+	 * `payload` is base64url JSON holding `terminal` and each file's `{digest, bytes}`. The answer is marked as the
+	 * machine's last checkpoint (`"ok"`, the default); without that mark (`"not-terminal"`); with two memory files
+	 * (`"two-files"`); giving the memory file, or the configuration file, a length it doesn't have (`"wrong-length"`,
+	 * `"wrong-config-length"`); leaving the configuration file's length out (`"no-config-length"`); with those fields
+	 * loose in the answer and no attestation (`"loose"`); with a fifth descriptor after the three (`"surplus-fds"`); or
+	 * as JSON `null` with all four descriptors (`"null-reply"`).
+	 */
+	readonly sleepAnswer?:
+		| "ok"
+		| "not-terminal"
+		| "two-files"
+		| "wrong-length"
+		| "wrong-config-length"
+		| "no-config-length"
+		| "loose"
+		| "surplus-fds"
+		| "null-reply";
+	/**
+	 * Whether each answer also hands over a descriptor nothing asked for: `attach` one (a copy of the image's), and a
+	 * checkpoint (without `"sleep"`) or `open` a second copy of the clone's after the clone's own (default `false`).
+	 */
+	readonly extraDescriptor?: boolean;
 	/** Registers how to stop the helper when the test ends. */
 	readonly onCleanup: (cleanup: () => Promise<void> | void) => void;
 }
@@ -52,9 +86,9 @@ export async function startStandInMountHelper(options: StandInMountHelperOptions
 }
 
 const PYTHON_HELPER = String.raw`
-import array, json, os, shutil, socket, sys
+import array, base64, json, os, shutil, socket, sys
 
-sock_path, log_path, images, slots, make_slots, attest, root, copy_attach, disk_memory = sys.argv[1:10]
+sock_path, log_path, images, slots, make_slots, attest, root, copy_attach, disk_memory, sleep_answer, extra_fd, memory_root = sys.argv[1:13]
 if os.path.exists(sock_path):
     os.unlink(sock_path)
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -68,10 +102,29 @@ sys.stdout.flush()
 
 def answer(conn, body, fd=None):
     data = (json.dumps(body) + "\n").encode("utf-8")
-    if fd is None:
+    fds = [] if fd is None else (fd if isinstance(fd, list) else [fd])
+    if not fds:
         conn.sendall(data)
     else:
-        conn.sendmsg([data], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))])
+        conn.sendmsg([data], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))])
+
+def memory_files(count):
+    # A sleeping machine's memory as a monitor writes it: a sparse memory file and two small ones, readable only
+    # through the descriptors handed over.
+    made = []
+    for name, size, data in (("memory-ranges", 16 * 1024 * 1024, (2 * 1024 * 1024, b"\x5a" * 65536)),
+                             ("state.json", None, (0, b'{"cpus":2}')),
+                             ("config.json", None, (0, b'{"memory":16}'))):
+        path = os.path.join(memory_root, "%s.ckpt-%d" % (name, count))
+        with open(path, "wb") as f:
+            f.seek(data[0])
+            f.write(data[1])
+            if size is not None:
+                f.truncate(size)
+        fd = os.open(path, os.O_RDONLY)
+        os.chmod(path, 0)
+        made.append((name, fd, os.fstat(fd).st_size))
+    return made
 
 while True:
     conn, _ = srv.accept()
@@ -94,7 +147,12 @@ while True:
             attached.add(req["imageId"])
             if copy_attach == "1":
                 shutil.copyfile(os.path.join(images, req["imageId"] + ".img"), os.path.join(root, req["imageId"] + ".attached"))
-            answer(conn, {"ok": True, "op": "attach"})
+            if extra_fd == "1":
+                extra = os.open(os.path.join(images, req["imageId"] + ".img"), os.O_RDONLY)
+                answer(conn, {"ok": True, "op": "attach"}, extra)
+                os.close(extra)
+            else:
+                answer(conn, {"ok": True, "op": "attach"})
         elif op == "attach-disk":
             # As a real helper does: exactly the image, the generation and the record, and no slot.
             if sorted(req.keys()) != ["generation", "imageId", "op", "record"]:
@@ -103,7 +161,9 @@ while True:
                 answer(conn, {"ok": False, "code": "not-found", "message": "no such image"})
             else:
                 attached.add(req["imageId"])
-                answer(conn, {"ok": True, "op": "attach-disk", "memory": disk_memory == "1"})
+                memory_dir = os.path.join(images, req["imageId"] + ".memory")
+                placed = all(os.path.isfile(os.path.join(memory_dir, name)) for name in ("memory-ranges", "state.json", "config.json"))
+                answer(conn, {"ok": True, "op": "attach-disk", "memory": disk_memory == "1" or placed})
         elif op == "checkpoint":
             image = os.path.join(images, req["imageId"] + ".img")
             if copy_attach == "1" and req["imageId"] in attached:
@@ -121,13 +181,37 @@ while True:
             body = {"ok": True, "op": "checkpoint", "handle": handle}
             if attest == "1":
                 body["attestation"] = {"generation": req.get("generation"), "baseId": req.get("baseId"), "turn": req.get("turn")}
-            answer(conn, body, fd)
+            if req.get("sleep") is True:
+                made = memory_files(count)
+                if sleep_answer == "two-files":
+                    os.close(made[2][1])
+                    made = made[:2]
+                fields = {"purpose": "checkpoint", "generation": req.get("generation"), "baseId": req.get("baseId"),
+                          "chain": req.get("chain"), "turn": req.get("turn")}
+                fields["terminal"] = sleep_answer != "not-terminal"
+                fields["memory"] = {"digest": "d", "bytes": made[0][2] + (4096 if sleep_answer == "wrong-length" else 0)}
+                fields["state"] = {"digest": "d", "bytes": made[1][2]}
+                fields["config"] = {"digest": "d"}
+                if len(made) > 2 and sleep_answer != "no-config-length":
+                    fields["config"]["bytes"] = made[2][2] + (1 if sleep_answer == "wrong-config-length" else 0)
+                if sleep_answer == "loose":
+                    body.pop("attestation", None)
+                    body.update(fields)
+                else:
+                    payload = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                    body["attestation"] = {"v": 1, "keyId": "stand-in", "signature": "stand-in",
+                                           "payload": base64.urlsafe_b64encode(payload).rstrip(b"=").decode("ascii")}
+                answer(conn, None if sleep_answer == "null-reply" else body, [fd] + [entry[1] for entry in made] + ([fd] if sleep_answer == "surplus-fds" else []))
+                for entry in made:
+                    os.close(entry[1])
+            else:
+                answer(conn, body, [fd, fd] if extra_fd == "1" else fd)
         elif op == "open":
             kept = clones.get(req.get("handle"))
             if kept is None:
                 answer(conn, {"ok": False, "code": "not-found", "message": "no clone"})
             else:
-                answer(conn, {"ok": True, "op": "open"}, kept[1])
+                answer(conn, {"ok": True, "op": "open"}, [kept[1], kept[1]] if extra_fd == "1" else kept[1])
         elif op == "release":
             kept = clones.pop(req.get("handle"), None)
             if kept is None:
@@ -170,6 +254,9 @@ async function startSocketHelper(options: StandInMountHelperOptions, name: strin
 			options.root,
 			options.copyAttach === true ? "1" : "0",
 			options.diskMemory === true ? "1" : "0",
+			options.sleepAnswer ?? "ok",
+			options.extraDescriptor === true ? "1" : "0",
+			options.memoryFiles ?? options.root,
 		],
 		{ stdio: ["ignore", "pipe", "pipe"] },
 	);

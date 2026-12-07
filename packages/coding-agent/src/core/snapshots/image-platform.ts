@@ -816,18 +816,27 @@ export interface MountHelperCheckpoint {
 }
 
 /**
- * One JSON line to a mount helper and its one-line answer, with at most one read-only descriptor received through
- * `SCM_RIGHTS` (`MSG_CMSG_CLOEXEC`). A refusal closes any descriptor that came with it.
+ * One JSON line to a mount helper and its one-line answer, with the read-only descriptors received through
+ * `SCM_RIGHTS` (`MSG_CMSG_CLOEXEC`). The call takes the first `keep` descriptors (what `op` expects) and closes any
+ * after them. A refusal, or an answer that isn't a JSON object, closes every descriptor that came with it. An answer
+ * with more descriptors than an answer may carry arrives with none: its clone, when it names one, is given back before
+ * the call refuses.
  */
 async function mountHelperCall(
 	socketPath: string,
 	payload: Readonly<Record<string, unknown>>,
 	signal?: AbortSignal,
-): Promise<{ readonly data: HelperWireResponse; readonly fd?: number }> {
+	keep = 0,
+): Promise<{ readonly data: HelperWireResponse; readonly fd?: number; readonly fds: readonly number[] }> {
 	signal?.throwIfAborted();
 	const op = String(payload.op);
 	const native = loadNativeBlockdiff();
-	let raw: { readonly responseJson: string; readonly fd?: number };
+	let raw: {
+		readonly responseJson: string;
+		readonly fd?: number;
+		readonly fds?: readonly number[];
+		readonly descriptorsRefused?: boolean;
+	};
 	try {
 		raw = await native.mountHelperRequest({
 			socketPath,
@@ -851,23 +860,139 @@ async function mountHelperCall(
 			cause: error,
 		});
 	}
-	let parsed: HelperWireResponse;
+	let parsed: unknown;
+	let parseError: unknown;
 	try {
-		parsed = JSON.parse(raw.responseJson) as HelperWireResponse;
+		parsed = JSON.parse(raw.responseJson);
 	} catch (error) {
-		if (raw.fd !== undefined) native.closeNativeFd(raw.fd);
+		parseError = error;
+	}
+	if (parseError !== undefined || typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+		for (const fd of descriptorsOf(raw)) native.closeNativeFd(fd);
 		throw new SnapshotError({
 			code: "corrupt",
-			message: `Mount helper "${socketPath}" returned invalid JSON.`,
+			message:
+				parseError !== undefined
+					? `Mount helper "${socketPath}" returned invalid JSON.`
+					: `Mount helper "${socketPath}" returned an answer that isn't a JSON object.`,
 			retryable: false,
-			cause: error,
+			...(parseError !== undefined ? { cause: parseError } : {}),
 		});
 	}
-	if (!parsed.ok) {
-		if (raw.fd !== undefined) native.closeNativeFd(raw.fd);
-		throw mapHelperError(op, parsed.code, parsed.message);
+	const data = parsed as HelperWireResponse;
+	if (raw.descriptorsRefused === true) {
+		if (data.ok === true && data.handle !== undefined && op !== "release") {
+			await mountHelperCall(socketPath, { op: "release", handle: data.handle }).catch(() => {});
+		}
+		throw new SnapshotError({
+			code: "io",
+			message: `Mount helper "${socketPath}" answered ${op} with more than 4 file descriptors, so all of them were closed and nothing was used.`,
+			retryable: false,
+		});
 	}
-	return { data: parsed, fd: raw.fd };
+	if (!data.ok) {
+		for (const fd of descriptorsOf(raw)) native.closeNativeFd(fd);
+		throw mapHelperError(op, data.code, data.message);
+	}
+	const received = descriptorsOf(raw);
+	for (const extra of received.slice(keep)) native.closeNativeFd(extra);
+	const fds = received.slice(0, keep);
+	return { data, ...(fds[0] !== undefined ? { fd: fds[0] } : {}), fds };
+}
+
+/** Every descriptor an answer brought, in order; a build whose binding names only the first gives that one. */
+function descriptorsOf(raw: { readonly fd?: number; readonly fds?: readonly number[] }): readonly number[] {
+	return raw.fds ?? (raw.fd !== undefined ? [raw.fd] : []);
+}
+
+/** The files of a virtual machine's memory, in the order a sleep checkpoint sends their descriptors. */
+export const MEMORY_CHECKPOINT_FILES = ["memory-ranges", "state.json", "config.json"] as const;
+
+/**
+ * A memory file a mount helper's sleep checkpoint handed over: a read-only descriptor, read with positioned reads and
+ * never reopened by path, and the length the answer's attestation gives it. Close it with `closeMountHelperDescriptor`.
+ */
+export interface MountHelperMemoryFile {
+	readonly name: (typeof MEMORY_CHECKPOINT_FILES)[number];
+	readonly fd: number;
+	readonly bytes: number;
+}
+
+/** How a mount helper controller attaches images and asks for checkpoints. */
+export interface MountHelperControllerOptions {
+	/**
+	 * Attach each image as a virtual machine's disk (`attach-disk`), with no slot and nothing mounted on the host, and
+	 * hand the helper's answer here.
+	 */
+	readonly attachDisk?: (answer: MountHelperAttachedDisk) => void;
+	/**
+	 * Ask each checkpoint for the virtual machine's memory as it sleeps (`"sleep": true`), and hand its memory files
+	 * here. Only an answer whose attestation marks the checkpoint as the last before the machine sleeps
+	 * (`terminal: true`) and that carries exactly the three memory files is accepted.
+	 */
+	readonly sleepCheckpoint?: (files: readonly MountHelperMemoryFile[]) => void;
+}
+
+/**
+ * The fields a mount helper signed into a checkpoint's attestation: the envelope's `payload`, base64url JSON. A sleep
+ * checkpoint says there whether it is the machine's last before it sleeps (`terminal`) and how long its memory files
+ * are (`memory`, `state` and `config`, each `{digest, bytes}`). Atomic doesn't check the signature, which is for
+ * whoever the host hands the attestation to: it trusts these fields as much as the descriptors that come with them.
+ */
+function attestedFields(attestation: unknown): Readonly<Record<string, unknown>> | undefined {
+	const payload =
+		typeof attestation === "object" && attestation !== null
+			? (attestation as { payload?: unknown }).payload
+			: undefined;
+	if (typeof payload !== "string") return undefined;
+	try {
+		const fields: unknown = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+		return typeof fields === "object" && fields !== null && !Array.isArray(fields)
+			? (fields as Record<string, unknown>)
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function bytesOf(entry: unknown): number | undefined {
+	const bytes = typeof entry === "object" && entry !== null ? (entry as { bytes?: unknown }).bytes : undefined;
+	return typeof bytes === "number" && Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : undefined;
+}
+
+/**
+ * The memory files of a sleep checkpoint's answer: the three descriptors after the clone's, in their fixed order, with
+ * the lengths its attestation gives. Refuses an answer whose attestation can't be read, doesn't mark the checkpoint as
+ * the machine's last before it sleeps or doesn't give each file's length, or that doesn't carry exactly three
+ * descriptors, closing them.
+ */
+function sleepMemoryFiles(
+	socketPath: string,
+	data: HelperWireResponse,
+	fds: readonly number[],
+): readonly MountHelperMemoryFile[] {
+	const memoryFds = fds.slice(1);
+	const refuse = (why: string): never => {
+		for (const fd of memoryFds) closeMountHelperDescriptor(fd);
+		throw new SnapshotError({
+			code: "io",
+			message: `Mount helper "${socketPath}" answered the sleep checkpoint ${why}, so no memory image was saved and nothing was published.`,
+			retryable: false,
+		});
+	};
+	const attested = attestedFields(data.attestation) ?? refuse("without an attestation whose payload is a JSON object");
+	if (attested.terminal !== true) {
+		refuse("without marking it as the machine's last before it sleeps (terminal: true in its attestation)");
+	}
+	if (memoryFds.length !== MEMORY_CHECKPOINT_FILES.length) {
+		refuse(`with ${memoryFds.length} memory files instead of ${MEMORY_CHECKPOINT_FILES.length}`);
+	}
+	const lengths = [bytesOf(attested.memory), bytesOf(attested.state), bytesOf(attested.config)];
+	const unknown = MEMORY_CHECKPOINT_FILES.filter((_, i) => lengths[i] === undefined);
+	if (unknown.length > 0) {
+		refuse(`without the length of ${unknown.map((name) => `"${name}"`).join(", ")} in its attestation`);
+	}
+	return MEMORY_CHECKPOINT_FILES.map((name, i) => ({ name, fd: memoryFds[i]!, bytes: lengths[i]! }));
 }
 
 function checkpointFrom(
@@ -913,7 +1038,7 @@ export async function checkpointMountHelperImage(
 	signal?: AbortSignal,
 ): Promise<MountHelperCheckpoint> {
 	const imageId = mountHelperImageId(imagePath, folders);
-	const { data, fd } = await mountHelperCall(socketPath, { op: "checkpoint", imageId }, signal);
+	const { data, fd } = await mountHelperCall(socketPath, { op: "checkpoint", imageId }, signal, 1);
 	return checkpointFrom(socketPath, "checkpoint", data, fd);
 }
 
@@ -923,7 +1048,7 @@ export async function openMountHelperCheckpoint(
 	handle: unknown,
 	signal?: AbortSignal,
 ): Promise<MountHelperCheckpoint> {
-	const { data, fd } = await mountHelperCall(socketPath, { op: "open", handle }, signal);
+	const { data, fd } = await mountHelperCall(socketPath, { op: "open", handle }, signal, 1);
 	return checkpointFrom(socketPath, "open", data, fd);
 }
 
@@ -963,15 +1088,6 @@ export async function detachMountHelperImage(
 		if (error instanceof SnapshotError && error.code === "not-mounted") return { alreadyDetached: true };
 		throw error;
 	}
-}
-
-/** How a mount helper controller attaches images. */
-export interface MountHelperControllerOptions {
-	/**
-	 * Attach each image as a virtual machine's disk (`attach-disk`), with no slot and nothing mounted on the host, and
-	 * hand the helper's answer here.
-	 */
-	readonly attachDisk?: (answer: MountHelperAttachedDisk) => void;
 }
 
 /** What a mount helper answered to `attach-disk`. */
@@ -1075,7 +1191,7 @@ export function createSocketMountController(
 		},
 
 		async checkpoint({ imagePath, chain, generation, baseId, turn, helperBaseId, signal }) {
-			const { data, fd } = await mountHelperCall(
+			const { data, fd, fds } = await mountHelperCall(
 				socketPath,
 				{
 					op: "checkpoint",
@@ -1084,9 +1200,25 @@ export function createSocketMountController(
 					baseId: helperBaseId ?? baseId,
 					chain,
 					...(turn !== undefined ? { turn } : {}),
+					...(options.sleepCheckpoint !== undefined ? { sleep: true } : {}),
 				},
 				signal,
+				// The clone's descriptor, and with a sleep checkpoint the three memory files' after it.
+				options.sleepCheckpoint !== undefined ? 1 + MEMORY_CHECKPOINT_FILES.length : 1,
 			);
+			if (options.sleepCheckpoint !== undefined && fd !== undefined) {
+				let files: readonly MountHelperMemoryFile[];
+				try {
+					files = sleepMemoryFiles(socketPath, data, fds);
+				} catch (error) {
+					closeMountHelperDescriptor(fd);
+					if (data.handle !== undefined) {
+						await mountHelperCall(socketPath, { op: "release", handle: data.handle }).catch(() => {});
+					}
+					throw error;
+				}
+				options.sleepCheckpoint(files);
+			}
 			if (fd === undefined && process.platform !== "win32") {
 				// On Linux and macOS a checkpoint is read only through the descriptor the helper hands over: a path could
 				// name other bytes between the diff and the secret scan. Give the clone back and refuse.
@@ -4493,15 +4625,16 @@ export function resolveMountController(options: {
 	readonly mountHelperSlotDir?: string;
 	/** With a mount helper: attach images as virtual machines' disks (see `MountHelperControllerOptions`). */
 	readonly attachDisk?: (answer: MountHelperAttachedDisk) => void;
+	/** With a mount helper: ask its checkpoints for a sleeping machine's memory (see `MountHelperControllerOptions`). */
+	readonly sleepCheckpoint?: (files: readonly MountHelperMemoryFile[]) => void;
 	readonly os?: NodeJS.Platform;
 }): SnapshotMountController {
 	if (options.mountController) return options.mountController;
 	if (options.mountHelper) {
-		return createSocketMountController(
-			options.mountHelper,
-			mountHelperFoldersOf(options),
-			options.attachDisk !== undefined ? { attachDisk: options.attachDisk } : {},
-		);
+		return createSocketMountController(options.mountHelper, mountHelperFoldersOf(options), {
+			...(options.attachDisk !== undefined ? { attachDisk: options.attachDisk } : {}),
+			...(options.sleepCheckpoint !== undefined ? { sleepCheckpoint: options.sleepCheckpoint } : {}),
+		});
 	}
 	return createDefaultMountController(options.os);
 }

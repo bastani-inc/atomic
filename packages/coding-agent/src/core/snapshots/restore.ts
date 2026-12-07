@@ -102,6 +102,14 @@ import {
 	writeChainMarker,
 	writeRestoreMarker,
 } from "./markers.js";
+import {
+	diskEncryptionKeyOf,
+	loadMemoryImageKeys,
+	type MemoryImageBinding,
+	type RestoredMemoryImage,
+	removeMemoryFolder,
+	restoreMemoryImage,
+} from "./memory-image.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
 import { ensurePrivateStateFolder } from "./private-state.js";
 import {
@@ -209,11 +217,13 @@ function parseExpectOption(explicit: unknown, env: NodeJS.ProcessEnv | undefined
 
 function withoutLineage(
 	manifest: BlockdiffImageManifestV3,
-): Omit<BlockdiffImageManifestV3, "forkedFrom" | "rolledBackFromGeneration" | "attestation"> {
+): Omit<BlockdiffImageManifestV3, "forkedFrom" | "rolledBackFromGeneration" | "attestation" | "memory"> {
+	// A memory image belongs to the generation it was saved with, so a generation made from this one never names it.
 	const {
 		forkedFrom: _forkedFrom,
 		rolledBackFromGeneration: _rolledBackFromGeneration,
 		attestation: _attestation,
+		memory: _memory,
 		...content
 	} = manifest;
 	return content;
@@ -299,6 +309,85 @@ export interface InternalRestoreSnapshotOptions extends RestoreSnapshotOptions {
 	 * `into` must be left out. Atomic keeps its record of the disk as the helper slot named by the image ID.
 	 */
 	readonly attachDisk?: boolean;
+	/**
+	 * A memory image to write with this restore (a host restore with `--memory-into`): the one the restored
+	 * generation names, decrypted with the key in `keyFile` into the new folder `into` before the disk is touched.
+	 * `snapshotId`, when given, is the image the caller expects that generation to name.
+	 */
+	readonly memory?: { readonly into: string; readonly keyFile: string; readonly snapshotId?: string };
+}
+
+/**
+ * Writes the memory image `target`'s manifest names into the new folder `options.memory.into`, or refuses with
+ * `memory-missing` when it names none, or not the one the caller expects. A retry of the same restore keeps the folder
+ * it already wrote only for the same image, key, chain, generation and disk snapshot; for anything else it removes that
+ * folder and writes the image the new target names, which must be bound to it.
+ */
+async function restoreMemoryOfGeneration(
+	options: InternalRestoreSnapshotOptions,
+	store: SnapshotObjectStore,
+	config: ResolvedSnapshotStorageConfig,
+	restoredMemory: RestoredMemory,
+	target: { readonly chain: string; readonly generation: number; readonly manifest: BlockdiffImageManifestV3 },
+): Promise<void> {
+	const memory = options.memory!;
+	const named = target.manifest.memory;
+	if (named === undefined || (memory.snapshotId !== undefined && named.snapshotId !== memory.snapshotId)) {
+		throw new SnapshotError({
+			code: "memory-missing",
+			message:
+				named === undefined
+					? `Generation ${target.generation} of chain "${target.chain}" has no memory image; nothing was restored. Restore without the memory options to boot the disk.`
+					: `Generation ${target.generation} of chain "${target.chain}" names memory image "${named.snapshotId}", not "${memory.snapshotId}"; nothing was restored. Restore without the memory options to boot the disk.`,
+			retryable: false,
+		});
+	}
+	const binding: MemoryImageBinding = {
+		chain: target.chain,
+		generation: target.generation,
+		diskSnapshotId: target.manifest.snapshotId,
+	};
+	const written = restoredMemory.image;
+	if (written !== undefined) {
+		if (
+			written.image.report.snapshotId === named.snapshotId &&
+			written.image.report.keyId === named.keyId &&
+			written.binding.chain === binding.chain &&
+			written.binding.generation === binding.generation &&
+			written.binding.diskSnapshotId === binding.diskSnapshotId
+		) {
+			return;
+		}
+		restoredMemory.image = undefined;
+		await removeMemoryFolder(written.image.folder);
+	}
+	const keys = await loadMemoryImageKeys(memory.keyFile, {
+		diskKey: await diskEncryptionKeyOf(config, options.env),
+		env: options.env ?? process.env,
+	});
+	if (keys.keyId !== named.keyId) {
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message:
+				`Memory image "${named.snapshotId}", which generation ${target.generation} of chain "${target.chain}" names, was written under key ID ${named.keyId}, ` +
+				`but --memory-encryption-key-file holds key ID ${keys.keyId}; nothing was restored. Pass the key the image was saved with.`,
+			retryable: false,
+		});
+	}
+	const image = await restoreMemoryImage({
+		store,
+		into: memory.into,
+		keys,
+		snapshotId: named.snapshotId,
+		binding,
+		...(options.signal ? { signal: options.signal } : {}),
+	});
+	restoredMemory.image = { image, binding };
+}
+
+/** What a restore's memory step wrote, and for which target, kept across a restore's retry so the image is fetched once. */
+interface RestoredMemory {
+	image?: { readonly image: RestoredMemoryImage; readonly binding: MemoryImageBinding };
 }
 
 /**
@@ -621,24 +710,46 @@ async function readoptCleanOriginal(
 }
 
 export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOptions): Promise<SnapshotRestoreReport> {
-	if (options.attachDisk !== true) return await restoreSnapshotAttempt(options, true);
-	let target: { readonly into: string; readonly config: ResolvedSnapshotStorageConfig };
-	try {
-		target = await attachedDiskTarget(options);
-	} catch (error) {
-		const err = toSnapshotError(error);
-		return { status: "conversation-only", why: "error", message: err.message, error: err };
-	}
+	let attemptOptions = options;
+	let attachedDisk: AttachedDiskAttempt | undefined;
 	let attached: MountHelperAttachedDisk | undefined;
-	const report = await restoreSnapshotAttempt({ ...options, into: target.into }, true, {
-		config: target.config,
-		onAnswer: (answer) => {
-			attached = answer;
-		},
-	});
-	return (report.status === "restored" || report.status === "current") && attached !== undefined
-		? { ...report, attachedDisk: attached }
-		: report;
+	if (options.attachDisk === true) {
+		let target: { readonly into: string; readonly config: ResolvedSnapshotStorageConfig };
+		try {
+			target = await attachedDiskTarget(options);
+		} catch (error) {
+			const err = toSnapshotError(error);
+			return { status: "conversation-only", why: "error", message: err.message, error: err };
+		}
+		attemptOptions = { ...options, into: target.into };
+		attachedDisk = {
+			config: target.config,
+			onAnswer: (answer) => {
+				attached = answer;
+			},
+		};
+	}
+	const restoredMemory: RestoredMemory = {};
+	let report: SnapshotRestoreReport;
+	try {
+		report = await restoreSnapshotAttempt(attemptOptions, true, restoredMemory, attachedDisk);
+	} catch (error) {
+		// The memory folder is this restore's own: one whose disk wasn't restored is no use to anyone.
+		if (restoredMemory.image !== undefined) {
+			await removeMemoryFolder(restoredMemory.image.image.folder).catch(() => {});
+		}
+		throw error;
+	}
+	const written = restoredMemory.image;
+	if (report.status !== "restored" && report.status !== "current") {
+		if (written !== undefined) await removeMemoryFolder(written.image.folder);
+		return report;
+	}
+	return {
+		...report,
+		...(written !== undefined ? { memory: written.image.report } : {}),
+		...(attached !== undefined ? { attachedDisk: attached } : {}),
+	};
 }
 
 /** How a restore attaches a virtual machine's disk: the settings it runs with, and what the helper answered. */
@@ -699,6 +810,7 @@ async function attachedDiskTarget(
 async function restoreSnapshotAttempt(
 	options: InternalRestoreSnapshotOptions,
 	allowStaleHeadRetry: boolean,
+	restoredMemory: RestoredMemory,
 	attachedDisk?: AttachedDiskAttempt,
 ): Promise<SnapshotRestoreReport> {
 	const started = performance.now();
@@ -875,7 +987,7 @@ async function restoreSnapshotAttempt(
 			if (await shouldRetryStalePrunedRead(loadErr)) {
 				await worktreeLock?.release();
 				worktreeLock = undefined;
-				return await restoreSnapshotAttempt(options, false, attachedDisk);
+				return await restoreSnapshotAttempt(options, false, restoredMemory, attachedDisk);
 			}
 			throw loadErr;
 		}
@@ -986,6 +1098,15 @@ async function restoreSnapshotAttempt(
 				code: "image-too-large",
 				message: `Snapshot "${manifestToApply.snapshotId}" needs ${manifestToApply.diff.diffDataBytes} diff bytes (${manifestToApply.diff.storedBytes} stored), exceeding snapshots.maxDiffBytes (${config.maxDiffBytes} bytes, ${config.maxDiffBytesSource}). Raise snapshots.maxDiffBytes to restore it.`,
 				retryable: false,
+			});
+		}
+
+		// The memory image, whole and checked, before anything of the disk changes: a refusal here leaves the disk as it was.
+		if (options.memory !== undefined) {
+			await restoreMemoryOfGeneration(options, store, config, restoredMemory, {
+				chain,
+				generation: targetGenNumber,
+				manifest: manifestToApply,
 			});
 		}
 
@@ -1461,7 +1582,7 @@ async function restoreSnapshotAttempt(
 				slotLock = undefined;
 				await worktreeLock?.release();
 				worktreeLock = undefined;
-				return await restoreSnapshotAttempt(options, false, attachedDisk);
+				return await restoreSnapshotAttempt(options, false, restoredMemory, attachedDisk);
 			}
 			throw chunkErr;
 		}

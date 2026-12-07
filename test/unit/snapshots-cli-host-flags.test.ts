@@ -328,6 +328,106 @@ describe("atomic snapshots host: the flags a host passes", () => {
 		}
 	});
 
+	it("a sleep save and a wake pass the memory key file and ID, and the wake's memory folder, given in full from where they ran", async () => {
+		const id = `mem-${"b".repeat(32)}`;
+		await run([
+			"save",
+			"--worktree",
+			join(tempDir, "slot"),
+			"--sleep",
+			"--memory-encryption-key-file",
+			"keys/memory.key",
+			"--memory-snapshot",
+			id,
+		]);
+		assert.deepEqual((calls.save.at(-1) as { memory?: unknown }).memory, {
+			keyFile: resolve(tempDir, "keys/memory.key"),
+			snapshotId: id,
+		});
+		await run([
+			"restore",
+			"--into",
+			join(tempDir, "slot"),
+			"--memory-into",
+			"woken.memory",
+			"--memory-encryption-key-file",
+			"keys/memory.key",
+		]);
+		assert.deepEqual((calls.restore.at(-1) as { memory?: unknown }).memory, {
+			into: resolve(tempDir, "woken.memory"),
+			keyFile: resolve(tempDir, "keys/memory.key"),
+		});
+	});
+
+	it("restore --attach-disk with --memory-into passes both: the memory goes where the helper starts the machine from", async () => {
+		const id = `mem-${"c".repeat(32)}`;
+		const result = await run([
+			"restore",
+			"--chain",
+			"c1",
+			"--attach-disk",
+			"--image",
+			"/images/vm-1.img",
+			"--expect",
+			'{"v":1}',
+			"--memory-into",
+			"/images/vm-1.memory",
+			"--memory-encryption-key-file",
+			"keys/memory.key",
+			"--memory-snapshot",
+			id,
+		]);
+		const recorded = calls.restore.at(-1) as Record<string, unknown> | undefined;
+		assert.ok(recorded, result.stderr);
+		assert.equal(recorded.attachDisk, true);
+		assert.equal(recorded.imagePath, "/images/vm-1.img");
+		assert.equal(recorded.into, undefined);
+		assert.deepEqual(recorded.memory, {
+			into: resolve(tempDir, "/images/vm-1.memory"),
+			keyFile: resolve(tempDir, "keys/memory.key"),
+			snapshotId: id,
+		});
+	});
+
+	it("--sleep or --memory-into without the memory key, or a key or an ID without them, is a usage error before anything runs", async () => {
+		for (const [args, message] of [
+			[
+				["save", "--sleep"],
+				/--sleep needs --memory-encryption-key-file on "atomic snapshots host save": a memory image is always encrypted under a key of its own/u,
+			],
+			[["save", "--memory-encryption-key-file", "k"], /--memory-encryption-key-file needs --sleep/u],
+			[
+				["restore", "--chain", "c1", "--memory-snapshot", `mem-${"c".repeat(32)}`],
+				/--memory-snapshot needs --memory-into/u,
+			],
+			[["restore", "--chain", "c1", "--memory-into", "m"], /--memory-into needs --memory-encryption-key-file/u],
+			[
+				["save", "--sleep", "--memory-encryption-key-file", "k", "--memory-snapshot", "mem-NOT-HEX"],
+				/--memory-snapshot "mem-NOT-HEX" isn't a memory image ID: it must be "mem-" and 32 lowercase hexadecimal digits/u,
+			],
+			[
+				[
+					"restore",
+					"--chain",
+					"c1",
+					"--memory-into",
+					"m",
+					"--memory-encryption-key-file",
+					"k",
+					"--memory-snapshot",
+					"abc",
+				],
+				/--memory-snapshot "abc" isn't a memory image ID/u,
+			],
+		] as const) {
+			const result = await run([...args]);
+			assert.equal(result.code, 2, args.join(" "));
+			assert.match(result.stderr, message, args.join(" "));
+		}
+		assert.deepEqual(calls.save, []);
+		assert.deepEqual(calls.restore, []);
+	});
+
 	for (const flag of ["--head-must-be", "--expect-generation"]) {
 		it(`init ${flag} other than 0 is a usage error`, async () => {
 			const result = await run(["init", "--base", "b1", "--worktree", join(tempDir, "slot"), flag, "2"]);
@@ -357,6 +457,62 @@ describe("atomic snapshots host: the flags a host passes", () => {
 		assert.equal(result.code, 2);
 		assert.match(result.stderr, /needs --expect-base <baseId> and --expect-raw-sha256 <hex> together/u);
 		assert.equal(calls.restore.length, 0);
+	});
+
+	it("host restore says what the mount helper found apart from the memory image Atomic wrote, which attach-disk doesn't name", async () => {
+		const memory = {
+			snapshotId: `mem-${"d".repeat(32)}`,
+			keyId: "af794d8c2307fe97",
+			storedBytes: 1024,
+			files: [{ name: "memory-ranges", bytes: 4096 }],
+		};
+		// The folder as the command resolves it from where it ran: on Windows, on that drive.
+		const into = resolve(tempDir, "/images/vm-1.memory");
+		const args = [
+			"restore",
+			"--chain",
+			"c1",
+			"--attach-disk",
+			"--image",
+			"/images/vm-1.img",
+			"--expect",
+			'{"v":1}',
+			"--memory-into",
+			"/images/vm-1.memory",
+			"--memory-encryption-key-file",
+			"memory.key",
+		];
+		try {
+			for (const [resumesFromMemory, said] of [
+				[
+					true,
+					`The mount helper attached /images/vm-1.img as a virtual machine's disk; the machine resumes from a memory snapshot the helper also verified. attach-disk doesn't name that snapshot, so this doesn't say it's the memory image Atomic wrote into ${into}.`,
+				],
+				[
+					false,
+					`The mount helper attached /images/vm-1.img as a virtual machine's disk; the machine boots the disk, with no memory snapshot. The helper didn't use the memory image Atomic wrote into ${into}.`,
+				],
+			] as const) {
+				restoreOutcome.report = {
+					status: "current",
+					snapshotId: "s1",
+					chain: "c1",
+					generation: 1,
+					baseId: "b1",
+					memory,
+					attachedDisk: { resumesFromMemory },
+				};
+				const result = await run(args);
+				assert.equal(result.code, 0, result.stderr);
+				assert.deepEqual(result.stdout.trim().split("\n"), [
+					`restored memory image ${memory.snapshotId} into ${into} (1 files, 1.0 KiB stored, key ID af794d8c2307fe97)`,
+					"current s1 (generation 1, base b1)",
+					said,
+				]);
+			}
+		} finally {
+			restoreOutcome.report = undefined;
+		}
 	});
 
 	it("host restore reports a restore that couldn't mount as an error, as every refusal is", async () => {
@@ -463,6 +619,10 @@ describe("atomic snapshots without host: the user commands", () => {
 		["--mount-helper-image-dir", "/images"],
 		["--mount-helper-slot-dir", "/slots"],
 		["--attach-disk"],
+		["--sleep"],
+		["--memory-into", "/memory"],
+		["--memory-encryption-key-file", "memory.key"],
+		["--memory-snapshot", `mem-${"a".repeat(32)}`],
 	];
 	const COMMANDS: readonly (readonly string[])[] = [
 		["init", "--base", "b1"],

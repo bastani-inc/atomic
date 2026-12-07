@@ -912,6 +912,7 @@ module.exports.CommandTaskKind = nativeBinding.CommandTaskKind
 module.exports.containProcessTree = nativeBinding.containProcessTree
 module.exports.containProcessTreeAllowingBreakaway = nativeBinding.containProcessTreeAllowingBreakaway
 module.exports.fileSystemOf = nativeBinding.fileSystemOf
+module.exports.fileSystemTypeOfFd = nativeBinding.fileSystemTypeOfFd
 module.exports.FileType = nativeBinding.FileType
 module.exports.fsyncDescriptor = nativeBinding.fsyncDescriptor
 module.exports.glob = nativeBinding.glob
