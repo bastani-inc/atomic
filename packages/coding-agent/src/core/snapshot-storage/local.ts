@@ -17,6 +17,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import {
 	copyFile,
 	link,
@@ -37,9 +38,13 @@ import { createModuleRequire } from "../../utils/module-require.js";
 import { type BoundDirectory, bindDirectory, isSameDirectory } from "./bound-directory.js";
 import { SnapshotConfigError, type SnapshotConfigSource, SnapshotStoreError } from "./errors.js";
 import {
+	assertObjectSize,
 	hashFileOffMainThread,
 	iterateSourceChunks,
+	objectSizeMismatch,
+	readExactSize,
 	readFileByteRange,
+	readOpenFileOfSize,
 	renameReplacing,
 	sha256Bytes,
 	syncDirectoryBestEffort,
@@ -788,6 +793,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 
 	private async getInner(key: string, options?: SnapshotGetOptions): Promise<Uint8Array | undefined> {
 		options?.signal?.throwIfAborted();
+		assertObjectSize(options?.sizeBytes, this.url, key);
 		const target = await this.resolveConfinedPath(key);
 		try {
 			if (options?.range !== undefined) {
@@ -800,7 +806,14 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			let version: string | undefined;
 			try {
 				const before = await handle.stat({ bigint: true });
-				raw = await handle.readFile();
+				const sizeBytes = options?.sizeBytes;
+				if (sizeBytes !== undefined && before.size !== BigInt(sizeBytes)) {
+					throw objectSizeMismatch(this.url, key, sizeBytes, before.size.toString());
+				}
+				raw =
+					sizeBytes === undefined
+						? await handle.readFile()
+						: await readExactSize(handle, sizeBytes, this.url, key);
 				const after = await handle.stat({ bigint: true });
 				if (localFileStamp(before) === localFileStamp(after))
 					version = localVersion(key, after, isDataObjectKey(key) ? undefined : sha256Bytes(raw));
@@ -847,34 +860,41 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 
 	private async getToFileInner(key: string, destPath: string, options?: SnapshotGetToFileOptions): Promise<boolean> {
 		options?.signal?.throwIfAborted();
+		assertObjectSize(options?.sizeBytes, this.url, key);
 		const sourcePath = await this.resolveConfinedPath(key);
-		let sourceSize: number;
 		try {
-			const st = await stat(sourcePath);
-			if (!st.isFile()) return false;
-			sourceSize = st.size;
+			if (!(await stat(sourcePath)).isFile()) return false;
 		} catch (error) {
 			if (isErrno(error, "ENOENT", "ENOTDIR")) return false;
 			throw this.wrapFsError("getToFile", key, error);
 		}
-		const expectedSha256 =
-			options?.expectedSha256 === null ? undefined : (options?.expectedSha256 ?? sha256FromDataObjectKey(key));
-		const stream = async function* (signal?: AbortSignal): AsyncIterable<Uint8Array> {
-			for await (const chunk of iterateSourceChunks(
-				{ filePath: sourcePath, size: sourceSize },
-				STREAM_CHUNK_BYTES,
-				signal,
-			)) {
-				yield chunk.data;
+		// One descriptor for the size check and every byte read, so a file replaced or grown since can't pass as this one.
+		let handle: FileHandle;
+		try {
+			handle = await open(sourcePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+		} catch (error) {
+			if (isErrno(error, "ENOENT", "ENOTDIR")) return false;
+			throw this.wrapFsError("getToFile", key, error);
+		}
+		try {
+			const st = await handle.stat();
+			if (!st.isFile()) return false;
+			if (options?.sizeBytes !== undefined && st.size !== options.sizeBytes) {
+				throw objectSizeMismatch(this.url, key, options.sizeBytes, st.size);
 			}
-		};
-		await writeStreamToFileAtomic(stream(options?.signal), destPath, {
-			expectedSha256,
-			storageUrl: this.url,
-			key,
-			signal: options?.signal,
-		});
-		return true;
+			const expectedSha256 =
+				options?.expectedSha256 === null ? undefined : (options?.expectedSha256 ?? sha256FromDataObjectKey(key));
+			await writeStreamToFileAtomic(readOpenFileOfSize(handle, st.size, this.url, key, options?.signal), destPath, {
+				expectedSha256,
+				expectedSize: st.size,
+				storageUrl: this.url,
+				key,
+				signal: options?.signal,
+			});
+			return true;
+		} finally {
+			await handle.close();
+		}
 	}
 
 	async listPage(prefix: string, options?: SnapshotListOptions): Promise<SnapshotListPage> {

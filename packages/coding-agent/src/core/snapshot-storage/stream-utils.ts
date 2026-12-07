@@ -7,7 +7,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, rename, unlink } from "node:fs/promises";
+import { type FileHandle, lstat, mkdir, open, rename, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { sleepFor } from "@bastani/atomic-timers";
 import { createModuleRequire } from "../../utils/module-require.js";
@@ -395,6 +395,142 @@ function assertExpectedSha256(options: {
 	}
 }
 
+async function* webStreamToAsyncIterable(stream: ReadableStream<Uint8Array> | null): AsyncIterable<Uint8Array> {
+	if (stream === null) return;
+	const reader = stream.getReader();
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (value !== undefined && value.byteLength > 0) {
+				yield value;
+			}
+		}
+	} finally {
+		reader.releaseLock();
+	}
+}
+
+/**
+ * Hands `read` a response body's bytes. When `read` fails, whether before it starts reading (such as when it can't
+ * create its file) or part way, such as on a refusal, the body is cancelled, so the rest of it is never downloaded.
+ */
+export async function consumeBody<T>(
+	body: ReadableStream<Uint8Array> | null,
+	read: (chunks: AsyncIterable<Uint8Array>) => Promise<T>,
+): Promise<T> {
+	try {
+		return await read(webStreamToAsyncIterable(body));
+	} catch (error) {
+		if (body !== null && !body.locked) void body.cancel().catch(() => {});
+		throw error;
+	}
+}
+
+/**
+ * Yields an open file's first `size` bytes, then refuses the file if it holds more, without reading past `size` + 1.
+ * A shorter file ends early, for the reader's own size check.
+ */
+export async function* readOpenFileOfSize(
+	handle: FileHandle,
+	size: number,
+	storageUrl: string,
+	key: string,
+	signal?: AbortSignal,
+): AsyncIterable<Uint8Array> {
+	let offset = 0;
+	while (offset < size) {
+		signal?.throwIfAborted();
+		const buffer = Buffer.allocUnsafe(Math.min(STREAM_BUFFER_BYTES * 4, size - offset));
+		const { bytesRead } = await handle.read(buffer, 0, buffer.byteLength, offset);
+		if (bytesRead === 0) return;
+		offset += bytesRead;
+		yield buffer.subarray(0, bytesRead);
+	}
+	const { bytesRead } = await handle.read(Buffer.alloc(1), 0, 1, size);
+	if (bytesRead > 0) throw objectSizeMismatch(storageUrl, key, size, `more than ${size}`);
+}
+
+/**
+ * Refuses a size to read an object to that is not a whole, non-negative number of bytes JavaScript can count exactly:
+ * NaN or infinity would never stop a read.
+ */
+export function assertObjectSize(sizeBytes: number | undefined, storageUrl: string, key: string): void {
+	if (sizeBytes === undefined || (Number.isSafeInteger(sizeBytes) && sizeBytes >= 0)) return;
+	throw new SnapshotStoreError({
+		code: "corrupt",
+		storageUrl,
+		key,
+		summary: `Snapshot object "${key}" can't be read to a size of ${sizeBytes} bytes, which isn't a whole number of bytes`,
+		hint: "The size comes from the manifest that names this object; check storage integrity or re-capture.",
+		retryable: false,
+	});
+}
+
+/** The refusal of an object whose size isn't the one its manifest records. */
+export function objectSizeMismatch(
+	storageUrl: string,
+	key: string,
+	expected: number,
+	got: number | string,
+): SnapshotStoreError {
+	return new SnapshotStoreError({
+		code: "corrupt",
+		storageUrl,
+		key,
+		summary: `Size mismatch for snapshot object "${key}": expected ${expected} bytes, got ${got}`,
+		hint: "The stored object is truncated or modified; check storage integrity or re-capture.",
+		retryable: false,
+	});
+}
+
+/** Reads exactly `size` bytes from an open file, refusing one that holds more or fewer without ever holding more. */
+export async function readExactSize(
+	handle: FileHandle,
+	size: number,
+	storageUrl: string,
+	key: string,
+): Promise<Buffer> {
+	const buffer = Buffer.alloc(size + 1);
+	let total = 0;
+	while (total < buffer.byteLength) {
+		const { bytesRead } = await handle.read(buffer, total, buffer.byteLength - total, total);
+		if (bytesRead === 0) break;
+		total += bytesRead;
+	}
+	if (total !== size) throw objectSizeMismatch(storageUrl, key, size, total > size ? `more than ${size}` : total);
+	return buffer.subarray(0, size);
+}
+
+/**
+ * Refuses an answer to a read of a whole object that is only part of one (HTTP 206), or whose `Content-Length` isn't
+ * `expectedSize`, cancelling its body before any of it is read. An answer without a `Content-Length` is left to the
+ * read, which stops at `expectedSize`.
+ */
+export function assertResponseSize(
+	res: { readonly status: number; readonly headers: Headers; readonly body: ReadableStream<Uint8Array> | null },
+	expectedSize: number | undefined,
+	storageUrl: string,
+	key: string,
+): void {
+	if (res.status === 206) {
+		void res.body?.cancel().catch(() => {});
+		throw new SnapshotStoreError({
+			code: "corrupt",
+			storageUrl,
+			key,
+			summary: `A read of the whole snapshot object "${key}" got only part of it (HTTP 206)`,
+			hint: "The response was discarded. A proxy may be adding a Range header.",
+			retryable: false,
+		});
+	}
+	if (expectedSize === undefined) return;
+	const contentLength = res.headers.get("content-length");
+	if (contentLength === null || Number(contentLength) === expectedSize) return;
+	void res.body?.cancel().catch(() => {});
+	throw objectSizeMismatch(storageUrl, key, expectedSize, contentLength);
+}
+
 /** Verifies an on-disk file's size (optional) and SHA-256 without loading it into memory. */
 export async function verifyFileIntegrity(
 	filePath: string,
@@ -409,14 +545,7 @@ export async function verifyFileIntegrity(
 	assertExpectedSha256(options);
 	const actual = await hashFileOffMainThread(filePath, options.signal);
 	if (options.expectedSize !== undefined && actual.bytes !== options.expectedSize) {
-		throw new SnapshotStoreError({
-			code: "corrupt",
-			storageUrl: options.storageUrl,
-			key: options.key,
-			summary: `Size mismatch for snapshot object "${options.key}": expected ${options.expectedSize} bytes, got ${actual.bytes}`,
-			hint: "The stored object is truncated or modified; check storage integrity or re-capture.",
-			retryable: false,
-		});
+		throw objectSizeMismatch(options.storageUrl, options.key, options.expectedSize, actual.bytes);
 	}
 	if (options.expectedSha256 !== undefined && actual.sha256 !== options.expectedSha256) {
 		throw new SnapshotStoreError({
@@ -522,6 +651,8 @@ export async function writeStreamToFileAtomic(
 	destPath: string,
 	options: {
 		readonly expectedSha256?: string;
+		/** The exact length: reading stops at the first chunk past it, and a shorter stream is refused too. */
+		readonly expectedSize?: number;
 		readonly storageUrl: string;
 		readonly key: string;
 		readonly mode?: number;
@@ -542,6 +673,14 @@ export async function writeStreamToFileAtomic(
 		for await (const chunk of chunks) {
 			options.signal?.throwIfAborted();
 			if (chunk.byteLength === 0) continue;
+			if (options.expectedSize !== undefined && bytes + chunk.byteLength > options.expectedSize) {
+				throw objectSizeMismatch(
+					options.storageUrl,
+					options.key,
+					options.expectedSize,
+					`more than ${options.expectedSize}`,
+				);
+			}
 			hash.update(chunk);
 			let written = 0;
 			while (written < chunk.byteLength) {
@@ -549,6 +688,9 @@ export async function writeStreamToFileAtomic(
 				written += result.bytesWritten;
 			}
 			bytes += chunk.byteLength;
+		}
+		if (options.expectedSize !== undefined && bytes !== options.expectedSize) {
+			throw objectSizeMismatch(options.storageUrl, options.key, options.expectedSize, bytes);
 		}
 		const sha256 = hash.digest("hex");
 		if (options.expectedSha256 !== undefined && sha256 !== options.expectedSha256) {
@@ -588,6 +730,8 @@ export async function collectStreamVerified(
 	chunks: AsyncIterable<Uint8Array>,
 	options: {
 		readonly expectedSha256?: string;
+		/** The exact length: reading stops at the first chunk past it, and a shorter stream is refused too. */
+		readonly expectedSize?: number;
 		readonly storageUrl: string;
 		readonly key: string;
 		readonly signal?: AbortSignal;
@@ -596,14 +740,21 @@ export async function collectStreamVerified(
 	assertExpectedSha256(options);
 	const parts: Uint8Array[] = [];
 	const hash = options.expectedSha256 !== undefined ? createHash("sha256") : undefined;
+	const limit = options.expectedSize;
 	let total = 0;
 	for await (const chunk of chunks) {
 		options.signal?.throwIfAborted();
 		if (chunk.byteLength === 0) continue;
+		if (limit !== undefined && total + chunk.byteLength > limit) {
+			throw objectSizeMismatch(options.storageUrl, options.key, limit, `more than ${limit}`);
+		}
 		const view = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
 		parts.push(view);
 		hash?.update(view);
 		total += view.byteLength;
+	}
+	if (options.expectedSize !== undefined && total !== options.expectedSize) {
+		throw objectSizeMismatch(options.storageUrl, options.key, options.expectedSize, total);
 	}
 	if (hash !== undefined && options.expectedSha256 !== undefined) {
 		const actual = hash.digest("hex");
@@ -937,7 +1088,7 @@ export async function downloadRangesToFileAtomic(options: {
 				const expectedLen = range.endInclusive - range.start + 1;
 				try {
 					const { bytes, status } = await fetchRange(range.start, range.endInclusive, abort.signal);
-					if (status === 200 && bytes.byteLength === totalSize && totalSize > expectedLen) {
+					if (status === 200 && totalSize > expectedLen) {
 						throw new RangeDownloadUnsupportedError();
 					}
 					if (bytes.byteLength !== expectedLen) {
@@ -1044,6 +1195,8 @@ export function checkRangedResponse(
 	range: { readonly start: number; readonly endInclusive: number },
 	storageUrl: string,
 	key: string,
+	/** The object's size: a 206 must name it as the total, not another or `*`. */
+	objectSize?: number,
 ): number | undefined {
 	const requested = `bytes ${range.start}-${range.endInclusive}`;
 	const refuse = (got: string, hint: string): never => {
@@ -1076,7 +1229,8 @@ export function checkRangedResponse(
 		const end = Number(match[2]);
 		const size = match[3] === "*" ? undefined : Number(match[3]);
 		const lastByte = size === undefined ? range.endInclusive : Math.min(range.endInclusive, size - 1);
-		if (start === range.start && end === lastByte && start <= end) return end - start + 1;
+		const sameObject = objectSize === undefined || size === objectSize;
+		if (start === range.start && end === lastByte && start <= end && sameObject) return end - start + 1;
 	}
 	const got =
 		res.status !== 206
@@ -1085,8 +1239,44 @@ export function checkRangedResponse(
 				? "a partial response without Content-Range"
 				: match === null
 					? "a partial response with an unreadable Content-Range"
-					: "a partial response for other bytes";
+					: objectSize !== undefined && match[3] !== String(objectSize)
+						? `a partial response of an object of ${match[3]} bytes, not ${objectSize}`
+						: "a partial response for other bytes";
 	return refuse(got, "The response was discarded. A proxy may be rewriting Range or Content-Range headers.");
+}
+
+/**
+ * Reads one part of a download in ranges ({@link downloadRangesToFileAtomic}): exactly the bytes its `Content-Range`
+ * names, never more. A 200 carries the whole object, so the service ignored the range: its body is cancelled unread,
+ * and the empty answer makes the download read the object in one streamed GET instead.
+ */
+export async function readRangePart(
+	res: { readonly status: number; readonly headers: Headers; readonly body: ReadableStream<Uint8Array> | null },
+	range: { readonly start: number; readonly endInclusive: number },
+	objectSize: number,
+	storageUrl: string,
+	key: string,
+	signal?: AbortSignal,
+): Promise<{ readonly status: number; readonly bytes: Uint8Array }> {
+	if (res.status === 200) {
+		void res.body?.cancel().catch(() => {});
+		return { status: 200, bytes: new Uint8Array(0) };
+	}
+	const expected = checkRangedResponse(res, range, storageUrl, key, objectSize);
+	const contentLength = res.headers.get("content-length");
+	if (contentLength !== null && Number(contentLength) !== expected) {
+		void res.body?.cancel().catch(() => {});
+		throw new SnapshotStoreError({
+			code: "corrupt",
+			storageUrl,
+			key,
+			operation: "get",
+			summary: `Ranged read of "${key}" for bytes ${range.start}-${range.endInclusive} announced ${contentLength} bytes (expected ${expected})`,
+			hint: "The response was discarded. Retry the read.",
+			retryable: true,
+		});
+	}
+	return { status: res.status, bytes: await readRangedBody(res.body, expected, range, storageUrl, key, signal) };
 }
 
 /**

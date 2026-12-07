@@ -123,6 +123,7 @@ export async function streamChunkObject(
 		// A scratch copy removed below: flushing it to disk would only slow every chunk down.
 		const found = await store.getToFile(chunk.dataKey, storedPath, {
 			expectedSha256: chunk.dataSha256,
+			sizeBytes: chunk.dataBytes,
 			sync: false,
 			signal,
 		});

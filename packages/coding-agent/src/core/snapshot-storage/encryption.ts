@@ -41,7 +41,13 @@ import {
 	SnapshotStoreError,
 } from "./errors.js";
 import { LocalSnapshotObjectStore } from "./local.js";
-import { objectStored, readByteSourceToBuffer, sha256Bytes, writeStreamToFileAtomic } from "./stream-utils.js";
+import {
+	assertObjectSize,
+	objectStored,
+	readByteSourceToBuffer,
+	sha256Bytes,
+	writeStreamToFileAtomic,
+} from "./stream-utils.js";
 import {
 	assertSha256Hex,
 	type CompareAndSwapHeadOptions,
@@ -1001,6 +1007,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 
 	async get(key: string, options?: SnapshotGetOptions): Promise<Uint8Array | undefined> {
 		this.refuseStoredName(key, "get");
+		assertObjectSize(options?.sizeBytes, this.url, key);
 		if (!shouldEncryptKey(key)) {
 			return this.inner.get(key, options);
 		}
@@ -1009,6 +1016,8 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		let delivered: { readonly etag?: string; readonly generation?: string } | undefined;
 		const envelope = await this.inner.get(this.storedObjectKey(key), {
 			expectedSha256: null,
+			// The envelope is the plaintext and a header of fixed size, so a known plaintext size bounds the read.
+			...(options?.sizeBytes !== undefined ? { sizeBytes: options.sizeBytes + HEADER_BYTES } : {}),
 			signal: options?.signal,
 			...(options?.onVersion !== undefined
 				? {
@@ -1042,11 +1051,13 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 
 	async getToFile(key: string, destPath: string, options?: SnapshotGetToFileOptions): Promise<boolean> {
 		this.refuseStoredName(key, "getToFile");
+		assertObjectSize(options?.sizeBytes, this.url, key);
 		if (!shouldEncryptKey(key)) {
 			return this.inner.getToFile(key, destPath, options);
 		}
 		const plaintext = await this.get(key, {
 			expectedSha256: options?.expectedSha256,
+			sizeBytes: options?.sizeBytes,
 			signal: options?.signal,
 		});
 		if (plaintext === undefined) return false;
