@@ -16,6 +16,7 @@ import {
 	writeSync,
 } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import {
 	initSnapshotWorktree,
@@ -510,7 +511,8 @@ describe.runIf(canMount)("the Linux read-only check of a detached image", () => 
 	test("a stop during a listing of the loop devices ends the wait, also when that listing then finds none", async () => {
 		const w = await savedWorktree();
 		await detach(w);
-		// The listing takes a second and finds no loop device of the image.
+		// The listing says it started, then takes a second and finds no loop device of the image.
+		const started = join(w.root, "listing-started");
 		const realSudo = spawnSync("sh", ["-c", "command -v sudo"], { encoding: "utf8" }).stdout.trim();
 		const bin = join(w.root, "bin");
 		mkdirSync(bin);
@@ -518,21 +520,34 @@ describe.runIf(canMount)("the Linux read-only check of a detached image", () => 
 			join(bin, "sudo"),
 			[
 				"#!/bin/sh",
-				'case "$*" in *NAME,BACK-MAJ:MIN,BACK-INO,RO*) sleep 1; exit 0 ;; esac',
+				`case "$*" in *NAME,BACK-MAJ:MIN,BACK-INO,RO*) touch "${started}"; sleep 1; exit 0 ;; esac`,
 				`exec "${realSudo}" "$@"`,
 				"",
 			].join("\n"),
 		);
 		chmodSync(join(bin, "sudo"), 0o755);
 		const stop = new AbortController();
-		setTimeout(() => stop.abort(new Error("stopped")), 300);
 		const previousPath = process.env.PATH;
 		process.env.PATH = `${bin}${delimiter}${previousPath ?? ""}`;
+		let outcome: unknown;
 		try {
-			await assert.rejects(assertNoReadOnlyCheckMounted(w.image, stop.signal), /stopped/u);
+			let settled = false;
+			const waited = assertNoReadOnlyCheckMounted(w.image, stop.signal).then(
+				() => "the wait went on to the mount",
+				(error: unknown) => error,
+			);
+			void waited.finally(() => {
+				settled = true;
+			});
+			// The stop comes once the listing has started, not before it.
+			while (!existsSync(started) && !settled) await sleep(10);
+			stop.abort(new Error("stopped"));
+			outcome = await waited;
 		} finally {
 			process.env.PATH = previousPath;
 		}
+		assert.ok(existsSync(started), "a listing started before the stop");
+		assert.match(outcome instanceof Error ? outcome.message : String(outcome), /stopped/u);
 	}, 120_000);
 
 	test("a mount of the image refuses while the loop devices can't be listed at all, and mounts nothing", async () => {
