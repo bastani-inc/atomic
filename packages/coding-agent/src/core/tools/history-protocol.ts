@@ -18,6 +18,7 @@ import { createSessionCwdMatcherAsync } from "../../utils/canonical-path.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import type { SessionEntry } from "../session-manager-types.ts";
 import { isCanonicalTime } from "../storage/session/session-pages.js";
+import { isSearchQueryShapeError } from "../storage/session/session-search-index.js";
 import type {
 	SessionMatchVerdict,
 	SessionPageMatch,
@@ -1107,17 +1108,30 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 		if (pageable && target.order === undefined) {
 			const pinned = resuming && (await listedSession(target.session!, scope, budget));
 			const room = target.limit - (pinned ? 1 : 0);
+			let activeMatch = match;
 			const firstAsked = performance.now();
-			const first = await budget.race(
-				store.listPage!({
-					...scope,
-					...(exclude === undefined ? {} : { exclude }),
-					...(after === undefined ? { offset: target.offset } : { after }),
-					limit: room,
-					...(match === undefined ? {} : { match }),
-					signal: budget.storeSignal,
-				}),
-			);
+			let first: Awaited<ReturnType<NonNullable<SessionStore["listPage"]>>>;
+			try {
+				first = await budget.race(
+					store.listPage!({
+						...scope,
+						...(exclude === undefined ? {} : { exclude }),
+						...(after === undefined ? { offset: target.offset } : { after }),
+						limit: room,
+						...(activeMatch === undefined ? {} : { match: activeMatch }),
+						signal: budget.storeSignal,
+					}),
+				);
+			} catch (error) {
+				if (
+					activeMatch === undefined ||
+					isHistoryDeadlineError(error) ||
+					budget.signal?.aborted ||
+					!isSearchQueryShapeError(error)
+				)
+					throw error;
+				return chooseWindow(target, undefined, budget);
+			}
 			if (first !== undefined && first.total > KEYS_MODE_SESSIONS) {
 				let walkMs = performance.now() - firstAsked;
 				let lastAskMs = walkMs;
@@ -1135,7 +1149,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 							id: item.position.id,
 							key: positionKey(item.position),
 							place: item.place,
-							...(match === undefined ? {} : { indexed: item.indexed === true }),
+							...(activeMatch === undefined ? {} : { indexed: item.indexed === true }),
 						});
 					}
 					if (
@@ -1149,16 +1163,37 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 						break;
 					await budget.pace();
 					const asked = performance.now();
-					const next = await budget.race(
-						store.listPage!({
-							...scope,
-							...(exclude === undefined ? {} : { exclude }),
-							after: page.last,
-							limit: room - (sessions.length - (pinned ? 1 : 0)),
-							...(match === undefined ? {} : { match }),
-							signal: budget.storeSignal,
-						}),
-					);
+					let next: Awaited<ReturnType<NonNullable<SessionStore["listPage"]>>>;
+					try {
+						next = await budget.race(
+							store.listPage!({
+								...scope,
+								...(exclude === undefined ? {} : { exclude }),
+								after: page.last,
+								limit: room - (sessions.length - (pinned ? 1 : 0)),
+								...(activeMatch === undefined ? {} : { match: activeMatch }),
+								signal: budget.storeSignal,
+							}),
+						);
+					} catch (error) {
+						if (
+							activeMatch === undefined ||
+							isHistoryDeadlineError(error) ||
+							budget.signal?.aborted ||
+							!isSearchQueryShapeError(error)
+						)
+							throw error;
+						activeMatch = undefined;
+						next = await budget.race(
+							store.listPage!({
+								...scope,
+								...(exclude === undefined ? {} : { exclude }),
+								after: page.last,
+								limit: room - (sessions.length - (pinned ? 1 : 0)),
+								signal: budget.storeSignal,
+							}),
+						);
+					}
 					lastAskMs = performance.now() - asked;
 					walkMs += lastAskMs;
 					if (next === undefined) break;
@@ -1171,7 +1206,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 					pinned,
 					end: page.end,
 					endKey: page.last === undefined ? target.after : positionKey(page.last),
-					filtered: match !== undefined,
+					filtered: activeMatch !== undefined,
 				};
 			}
 		}
@@ -1233,7 +1268,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 			? [{ id: target.session!, key: after ?? keys[restFrom - 1], place: offset }]
 			: [];
 		const room = target.limit - (pinned ? 1 : 0);
-		const filter = match !== undefined && store.matchSessions !== undefined;
+		let filter = match !== undefined && store.matchSessions !== undefined;
 		let end = restFrom;
 		let verdicts: ReadonlyMap<string, SessionMatchVerdict> | undefined;
 		let keptThrough = restFrom;
@@ -1247,7 +1282,15 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 				const ids = keys.slice(end, keptThrough).map((key) => key.id);
 				if (end > restFrom) await budget.pace();
 				const asked = performance.now();
-				verdicts = await budget.race(store.matchSessions!(ids, match, budget.storeSignal));
+				try {
+					verdicts = await budget.race(store.matchSessions!(ids, match!, budget.storeSignal));
+					if (verdicts === undefined) filter = false;
+				} catch (error) {
+					if (isHistoryDeadlineError(error) || budget.signal?.aborted || !isSearchQueryShapeError(error))
+						throw error;
+					filter = false;
+					verdicts = undefined;
+				}
 				lastAskMs = performance.now() - asked;
 				walkMs += lastAskMs;
 				budget.takeRows(1);
