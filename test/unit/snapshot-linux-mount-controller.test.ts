@@ -1596,7 +1596,7 @@ describe.skipIf(process.platform !== "linux")(
 				await (await freshController()).mount(context(worktree));
 			});
 			assert.deepEqual(fakes.callsTo("mount"), [
-				["-o", "loop,nouuid,nosuid,nodev,noatime", worktree.imagePath, worktree.mountPoint],
+				["-w", "-o", "loop,nouuid,nosuid,nodev,noatime", worktree.imagePath, worktree.mountPoint],
 			]);
 		});
 

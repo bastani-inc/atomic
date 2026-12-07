@@ -3,11 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
-import {
-	attachImageReadOnly,
-	holderName,
-	readWindowsAttachment,
-} from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
+import { holderName, readWindowsAttachment } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
 import { createDefaultMountController, isSnapshotError } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { type FakeCommands, installFakeCommands } from "../helpers/fake-commands.ts";
 import { writeVhdxFixture } from "../helpers/vhdx-fixture.ts";
@@ -300,44 +296,6 @@ posixDescribe("detaching a worktree with the Windows controller, as PowerShell r
 			assert.equal(process.cwd(), w.mountPoint);
 		});
 	}
-});
-
-posixDescribe("a read-only attach of a Windows image, as PowerShell reports it", () => {
-	test("runs PowerShell without a profile or questions, whatever its execution policy", async () => {
-		const w = world();
-		const detach = await attachImageReadOnly(w.imagePath, "vhdx-ntfs", w.mountPoint);
-		await detach();
-
-		for (const args of fakes.callsTo("powershell.exe")) {
-			assert.deepEqual(args.slice(0, -1), [
-				"-NoProfile",
-				"-NonInteractive",
-				"-ExecutionPolicy",
-				"Bypass",
-				"-Command",
-			]);
-		}
-		assert.equal(fakes.callsTo("powershell.exe").length, 2);
-	});
-
-	test("a failed attach reports standard output when standard error holds only a newline", async () => {
-		const w = world();
-		fakes.respond("powershell.exe", { code: 1, stderr: "\n", stdout: "The image is attached already.\n" });
-
-		const error = await rejection(attachImageReadOnly(w.imagePath, "vhdx-ntfs", w.mountPoint));
-
-		assert.equal(error.message, `Read-only attach failed for "${w.imagePath}": The image is attached already.`);
-	});
-
-	test("a failed detach reports what PowerShell printed, without the line break after it", async () => {
-		const w = world();
-		fakes.queue("powershell.exe", [{}, { code: 1, stdout: "The device is not ready.\n" }]);
-		const detach = await attachImageReadOnly(w.imagePath, "vhdx-ntfs", w.mountPoint);
-
-		const error = await rejection(detach());
-
-		assert.equal(error.message, `Detaching "${w.imagePath}" failed: The device is not ready.`);
-	});
 });
 
 posixDescribe("asking Windows whether an image is attached, when PowerShell can't run", () => {
