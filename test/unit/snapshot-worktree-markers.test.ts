@@ -282,6 +282,15 @@ describe("the listing a chain marker records", () => {
 			{ worktreeListingDigest: recorded.digest },
 			{ worktreeListingDigest: recorded.digest, worktreeListingFixedAt: null },
 			{ worktreeListingDigest: recorded.digest, worktreeListingFixedAt: { ...fixedAt, wallMs: "now" } },
+			{
+				worktreeListingDigest: recorded.digest,
+				worktreeListingFixedAt: { ...fixedAt, wallMs: Number.POSITIVE_INFINITY },
+			},
+			{ worktreeListingDigest: recorded.digest, worktreeListingFixedAt: { ...fixedAt, monotonicMs: Number.NaN } },
+			{ worktreeListingDigest: recorded.digest, worktreeListingFixedAt: { ...fixedAt, bootId: 7 } },
+			{ worktreeListingDigest: null, worktreeListingFixedAt: fixedAt },
+			// Read as text, a one-element array looks like a digest.
+			{ worktreeListingDigest: [recorded.digest], worktreeListingFixedAt: fixedAt },
 			{ worktreeListingDigest: "E".repeat(64), worktreeListingFixedAt: fixedAt },
 			{ worktreeListingDigest: 7, worktreeListingFixedAt: fixedAt },
 		];
@@ -587,6 +596,65 @@ describe("stale temporary entries", () => {
 			assert.deepEqual(readdirSync(dir), [`save-1-${tag}-root`]);
 		},
 	);
+
+	test("removes a log-cleaning folder a killed process left once nothing is mounted in it, and keeps the record of one still mounted", async () => {
+		const dir = makeTempDir();
+		const dead = 2 ** 22 + 12345;
+		const tag = await tempOwnerTag();
+		const unmounted = join(dir, `.atomic-logclean-${dead}-${tag}-aaaaaa`);
+		const noMountFolder = join(dir, `.atomic-logclean-${dead}-${tag}-bbbbbb`);
+		const mounted = join(dir, `.atomic-logclean-${dead}-${tag}-cccccc`);
+		for (const staging of [unmounted, noMountFolder, mounted]) {
+			// Private, as `mkdtemp` makes it, with the record of the copy it mounts.
+			mkdirSync(staging, { mode: 0o700 });
+			writeFileSync(join(staging, "image"), "/images/.atomic-clone-1.img");
+		}
+		mkdirSync(join(unmounted, "mnt"), { mode: 0o700 });
+		// What a copy still mounted at `mnt` shows: a folder that can't be removed.
+		mkdirSync(join(mounted, "mnt"), { mode: 0o700 });
+		writeFileSync(join(mounted, "mnt", "README.md"), "mounted");
+		const reclaimed: string[] = [];
+
+		await sweepStalePidTempEntries(dir, ".atomic-logclean-", {
+			reclaimStaleMount: async (staging) => {
+				reclaimed.push(staging);
+			},
+		});
+
+		assert.deepEqual(reclaimed.sort(), [mounted, noMountFolder, unmounted].sort());
+		assert.deepEqual(readdirSync(dir), [`.atomic-logclean-${dead}-${tag}-cccccc`]);
+		assert.deepEqual(readdirSync(mounted).sort(), ["image", "mnt"]);
+	});
+
+	test("a sweep with nothing to detach with still removes a log-cleaning folder a killed process left with nothing attached", async () => {
+		const dir = makeTempDir();
+		const dead = 2 ** 22 + 12345;
+		const tag = await tempOwnerTag();
+		const logClean = join(dir, `.atomic-logclean-${dead}-${tag}-aaaaaa`);
+		// Nothing was ever attached: the folder at `mnt` was never made.
+		mkdirSync(logClean, { mode: 0o700 });
+		writeFileSync(join(logClean, "image"), "/images/.atomic-clone-1.img");
+		await sweepStalePidTempEntries(dir, ".atomic-logclean-");
+		assert.deepEqual(readdirSync(dir), []);
+	});
+
+	test.skipIf(process.platform === "win32")("never enters a log-cleaning folder that is a link", async () => {
+		const dir = makeTempDir();
+		const elsewhere = makeTempDir();
+		const dead = 2 ** 22 + 12345;
+		const tag = await tempOwnerTag();
+		mkdirSync(join(elsewhere, "mnt"), { mode: 0o700 });
+		writeFileSync(join(elsewhere, "image"), "not ours to remove");
+		symlinkSync(elsewhere, join(dir, `.atomic-logclean-${dead}-${tag}-link`));
+		const reclaimed: string[] = [];
+		await sweepStalePidTempEntries(dir, ".atomic-logclean-", {
+			reclaimStaleMount: async (staging) => {
+				reclaimed.push(staging);
+			},
+		});
+		assert.deepEqual(reclaimed, []);
+		assert.deepEqual(readdirSync(elsewhere).sort(), ["image", "mnt"]);
+	});
 });
 
 describe("stale temporary entries this process made", () => {

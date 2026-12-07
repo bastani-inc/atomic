@@ -17,7 +17,10 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import { processStartTokenAsync } from "../../packages/coding-agent/src/core/process-start-token.js";
+import { readDetachedImageListing } from "../../packages/coding-agent/src/core/snapshots/detached-image.ts";
 import {
+	attachPrivateLinuxCopyReadOnly,
+	detachStaleLogReplayCopy,
 	getWindowsMountReceipt,
 	readWindowsAttachment,
 	windowsRefuseNewEntriesScript,
@@ -52,6 +55,9 @@ const devFolder = vi.hoisted(() => ({
 	loops: undefined as Record<string, { block: [number, number] } | { file: true }> | undefined,
 	sysfs: {} as Record<string, { backing: string } | { code: string }>,
 }));
+
+/** What `/proc/self/mountinfo` shows the code under test, when set (`null`: it can't be read); the real list otherwise. */
+const fakeMountInfo = vi.hoisted(() => ({ value: undefined as string | null | undefined }));
 
 // The commands run through fake tools, so the Linux controller's host check must see a host that can loop-mount images
 // (a loop device and CAP_SYS_ADMIN), whatever this machine or CI container has.
@@ -93,7 +99,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 		containerDevice(String(path)) ??
 		(actual.stat as (...args: unknown[]) => unknown)(path, ...rest)) as typeof actual.stat;
 	const backingFile = (path: string): Promise<string> | undefined => {
-		const loop = /^\/sys\/block\/(loop\d+)\/loop\/backing_file$/u.exec(path)?.[1];
+		const loop = /^\/sys\/block\/([^/]+)\/loop\/backing_file$/u.exec(path)?.[1];
 		const entry = loop === undefined ? undefined : sysBlock.loops?.[loop];
 		if (entry === undefined) return undefined;
 		if ("path" in entry) return Promise.resolve(`${entry.path}\n`);
@@ -104,9 +110,13 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 			? Promise.resolve("CapEff:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\n")
 			: path === "/proc/self/attr/apparmor/current" && appArmor.label !== undefined
 				? Promise.resolve(`${appArmor.label}\n`)
-				: (backingFile(String(path)) ??
-					containerDevice(String(path)) ??
-					(actual.readFile as (...args: unknown[]) => unknown)(path, ...rest))) as typeof actual.readFile;
+				: path === "/proc/self/mountinfo" && fakeMountInfo.value !== undefined
+					? fakeMountInfo.value === null
+						? Promise.reject(Object.assign(new Error("EACCES: /proc/self/mountinfo"), { code: "EACCES" }))
+						: Promise.resolve(fakeMountInfo.value)
+					: (backingFile(String(path)) ??
+						containerDevice(String(path)) ??
+						(actual.readFile as (...args: unknown[]) => unknown)(path, ...rest))) as typeof actual.readFile;
 	const readdir = ((path: Parameters<typeof actual.readdir>[0], ...rest: unknown[]) =>
 		path === "/sys/block" && sysBlock.loops !== undefined
 			? Promise.resolve(["sda", ...Object.keys(sysBlock.loops)])
@@ -171,6 +181,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	fakeMountInfo.value = undefined;
+	sysBlock.loops = undefined;
 	while (cleanupsAfter.length > 0) cleanupsAfter.pop()!();
 	vi.restoreAllMocks();
 	if (savedPath !== undefined) process.env.PATH = savedPath;
@@ -1922,5 +1934,189 @@ describe.skipIf(process.platform === "win32")("macOS mount controller commands",
 		assert.equal(await controller.isMounted!(`${mounted}/../mounted dir`), true);
 		respond("mount", { code: 1, stdout: `/dev/disk4s1 on ${mounted} (apfs)\n` });
 		assert.equal(await controller.isMounted!(mounted), false);
+	});
+});
+
+describe.skipIf(process.platform !== "linux")("attaching a private Linux copy read-only", () => {
+	/** An error whose message names `step`. */
+	const naming = (step: string) => (error: unknown) => error instanceof Error && error.message.includes(step);
+
+	test("mounts read-write to replay the log, remounts read-only, and names each step that fails", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const copyPath = join(dir, "copy.img");
+		const folder = join(dir, "mnt");
+		mkdirSync(folder);
+		fakeMountInfo.value = "1 0 0:1 / / rw - ext4 /dev/root rw\n";
+
+		const detachCopy = await attachPrivateLinuxCopyReadOnly(copyPath, folder);
+		assert.deepEqual(calls(), [
+			["mount", "-o", "loop,nouuid,nosuid,nodev,noexec,noatime", copyPath, folder],
+			["mount", "-o", "remount,ro", folder],
+		]);
+
+		respond("umount", { code: 32, stderr: "umount: target is busy." });
+		await assert.rejects(detachCopy(), naming(`unmount the private copy attach of "${copyPath}"`));
+		respond("umount", {});
+
+		// Initial mount fails: names the attach step and doesn't leave a mount behind.
+		respond("mount", { code: 32, stderr: "mount: wrong fs type." });
+		await assert.rejects(
+			attachPrivateLinuxCopyReadOnly(copyPath, folder),
+			naming(`attach "${copyPath}" at "${folder}"`),
+		);
+
+		// Initial mount succeeds, remount,ro fails, detach succeeds: reports the remount step.
+		clearCalls();
+		respond("mount", { stderr: "mount: remount failed." });
+		writeFileSync(join(fakeBin, "mount.codeseq"), "0\n32\n");
+		await assert.rejects(
+			attachPrivateLinuxCopyReadOnly(copyPath, folder),
+			naming(`make the copy of "${copyPath}" at "${folder}" read-only`),
+		);
+		assert.deepEqual(calls().at(-1), ["umount", folder]);
+
+		// Both remount,ro and detach fail: reports io error naming both failures and sudo umount.
+		writeFileSync(join(fakeBin, "mount.codeseq"), "0\n32\n");
+		respond("umount", { code: 32, stderr: "umount: target is busy." });
+		await assert.rejects(
+			attachPrivateLinuxCopyReadOnly(copyPath, folder),
+			(error: unknown) =>
+				isSnapshotError(error) &&
+				error.code === "io" &&
+				error.retryable === false &&
+				error.message.includes(`The copy of a saved version at "${folder}" may still be attached`) &&
+				error.message.includes(`sudo umount ${quoteShellWord(folder, "linux")}`),
+		);
+	});
+
+	test("stops a detached-image listing read the caller stopped with the caller's reason, leaving no folder behind", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const imagePath = join(dir, "worktree.img");
+		writeFileSync(imagePath, "");
+		const stop = new AbortController();
+		const reason = new Error("the save was stopped");
+		stop.abort(reason);
+		await assert.rejects(readDetachedImageListing(imagePath, "xfs-raw", stop.signal), (error) => error === reason);
+		assert.deepEqual(readdirSync(dir), ["worktree.img"]);
+	});
+});
+
+describe.skipIf(process.platform !== "linux")("detaching what a killed log-replay copy left attached", () => {
+	/**
+	 * A log-replay folder of this account (its path holding a space, which /proc/self/mountinfo shows as `\040`) whose
+	 * record names a copy in a folder whose name holds what Linux appends to a deleted backing file, attached at `mnt`.
+	 */
+	function leftAttached() {
+		const dir = join(makeTempDir(), "my images");
+		const staging = join(dir, ".atomic-logclean-4194399-0000aaaa-x");
+		mkdirSync(join(staging, "mnt"), { recursive: true, mode: 0o700 });
+		const image = join(dir, "wt (deleted) one", "copy.img");
+		writeFileSync(join(staging, "image"), `${image}\n`);
+		const folder = join(staging, "mnt");
+		const line = (mountPoint: string, options: string, fsType: string, source: string) =>
+			`42 1 7:9 / ${mountPoint.replaceAll(" ", "\\040")} ${options} shared:1 - ${fsType} ${source} ${options}\n`;
+		const root = "1 0 0:1 / / rw - ext4 /dev/root rw\n";
+		const mountInfo = (...lines: string[]) => {
+			fakeMountInfo.value = `${root}${lines.join("")}`;
+		};
+		mountInfo(line(folder, "rw,relatime", "xfs", "/dev/loop9"));
+		// Linux shows a backing file deleted since the attach with " (deleted)" appended.
+		sysBlock.loops = { loop9: { path: `${image} (deleted)` } };
+		return { staging, folder, image, line, mountInfo };
+	}
+
+	async function detaches(staging: string): Promise<boolean> {
+		clearCalls();
+		await detachStaleLogReplayCopy(staging);
+		return calls().some((call) => call[0] === "umount");
+	}
+
+	test("detaches the copy the folder's record names, and names the step when that fails", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const { staging, folder } = leftAttached();
+		assert.equal(await detaches(staging), true);
+		assert.deepEqual(calls(), [["umount", folder]]);
+
+		respond("umount", { code: 32, stderr: "umount: target is busy." });
+		await assert.rejects(
+			detachStaleLogReplayCopy(staging),
+			(error: unknown) =>
+				error instanceof Error && error.message.includes(`detach the copy left mounted at "${folder}"`),
+		);
+	});
+
+	test("leaves everything as it is unless the folder, its record, the mount and the loop device all agree", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const cases: ReadonlyArray<readonly [string, (env: ReturnType<typeof leftAttached>) => unknown]> = [
+			["a missing folder", ({ staging }) => `${staging}-gone`],
+			[
+				"a link to the folder",
+				({ staging }) => {
+					symlinkSync(staging, `${staging}-link`);
+					return `${staging}-link`;
+				},
+			],
+			["no record", ({ staging }) => rmSync(join(staging, "image"))],
+			[
+				"a record that is a folder",
+				({ staging }) => {
+					rmSync(join(staging, "image"));
+					mkdirSync(join(staging, "image"));
+				},
+			],
+			[
+				"an empty record, with a loop device whose backing file is gone",
+				({ staging }) => {
+					writeFileSync(join(staging, "image"), "\n");
+					sysBlock.loops = { loop9: { code: "ENOENT" } };
+				},
+			],
+			[
+				"a mount list that can't be read",
+				() => {
+					fakeMountInfo.value = null;
+				},
+			],
+			[
+				"two mounts stacked at its folder",
+				({ folder, line, mountInfo }) =>
+					mountInfo(line(folder, "rw", "xfs", "/dev/loop9"), line(folder, "rw", "xfs", "/dev/loop9")),
+			],
+			[
+				"a mount holding another file system",
+				({ folder, line, mountInfo }) => mountInfo(line(folder, "rw", "ext4", "/dev/loop9")),
+			],
+			[
+				"a loop device whose backing file is gone",
+				() => {
+					sysBlock.loops = { loop9: { code: "ENOENT" } };
+				},
+			],
+			[
+				"a loop device backed by another image",
+				() => {
+					sysBlock.loops = { loop9: { path: "/images/other.img" } };
+				},
+			],
+		];
+		for (const [name, change] of cases) {
+			const env = leftAttached();
+			// A change may name another path to sweep instead of the folder.
+			const other = change(env);
+			const target = typeof other === "string" ? other : env.staging;
+			assert.equal(await detaches(target), false, name);
+		}
+		// Unreadable record (only effective when not running as root).
+		if (process.getuid?.() !== 0) {
+			const env = leftAttached();
+			chmodSync(join(env.staging, "image"), 0);
+			try {
+				assert.equal(await detaches(env.staging), false, "a record that can't be read");
+			} finally {
+				chmodSync(join(env.staging, "image"), 0o600);
+			}
+		}
 	});
 });

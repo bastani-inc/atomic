@@ -1214,6 +1214,27 @@ describe("quiescing an image for a save", () => {
 		]);
 	});
 
+	test("a controller that can checkpoint but not pause the worktree is diffed from its checkpoint", async () => {
+		const { context, calls } = setup();
+		const controller = recorder(calls, { checkpoint: true, release: true, checkpointResult: { fd: 9 } });
+		const before = await readBackingFileStamp(context.imagePath);
+		const result = await withQuiescedImage(
+			controller,
+			context,
+			{ releaseMount: false, keepMountedAfterSave: true },
+			async (target) => {
+				calls.push(["diff", target]);
+				return 3;
+			},
+		);
+		assert.deepEqual(result, { value: 3, liveStillMounted: true, checkpointCopy: true, cleanImageStamp: before });
+		assert.deepEqual(calls, [
+			["checkpoint", "chain-a", 5, "base-a"],
+			["diff", { fd: 9 }],
+			["release", { fd: 9, handle: undefined }],
+		]);
+	});
+
 	test("a host checkpoint passes on only the parts it returned and is released after a failed diff", async () => {
 		const { context, calls } = setup();
 		const controller = recorder(calls, {
