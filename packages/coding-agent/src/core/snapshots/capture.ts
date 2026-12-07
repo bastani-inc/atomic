@@ -1433,6 +1433,7 @@ export async function ensureSnapshotBaseInternal(
 			verifyBase: options.verifyBase,
 			onProgress: options.onProgress,
 			signal: options.signal,
+			fromBaseRecord: true,
 		});
 		return { base, localBasePath: ensured.filePath, cacheHit: ensured.cacheHit };
 	} catch (error) {
@@ -1558,6 +1559,7 @@ export async function initSnapshotWorktreeInternal(
 			maxImageBytes: config.imageSizeBytes,
 			onProgress: options.onProgress,
 			signal: options.signal,
+			fromBaseRecord: true,
 		});
 
 		const { worktreeId, stateDir } = await resolveWorktreeStateDir(config.imageDir, mountPoint, config);
@@ -2242,6 +2244,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		}
 
 		let baseRef: BlockdiffImageBaseRef;
+		let baseRefFromRecord = false;
 		let localBasePath: string;
 		await ensurePrivateStateFolder(stateDir);
 		// With a mount helper the image folder is the helper's: keep this save's scratch files in the worktree's state folder.
@@ -2275,6 +2278,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						hasBaseStorage: hasExternalBaseStore,
 					});
 				});
+				baseRefFromRecord = true;
 			}
 			if (options.baseImagePath) {
 				const srcBasePath = resolve(options.baseImagePath);
@@ -2311,6 +2315,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				const ensured = await ensureLocalBaseImage(baseStore, baseRef, {
 					baseCacheDir: config.baseCacheDir,
 					signal: options.signal,
+					fromBaseRecord: baseRefFromRecord,
 				});
 				localBasePath = ensured.filePath;
 			}

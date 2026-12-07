@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
@@ -21,8 +21,12 @@ import {
 	buildCompactBaseBlobFromLocalImage,
 	computeBaseId,
 	ensureLocalBaseImage,
+	ensureSnapshotBase,
+	initSnapshotWorktree,
 	isSnapshotError,
 	prepareSnapshotBase,
+	restoreSnapshot,
+	saveSnapshot,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import {
 	createMockMount,
@@ -31,6 +35,7 @@ import {
 	removeSnapshotSandboxes,
 	type SnapshotSandbox,
 	snapshotSettings,
+	writeImageBlock,
 } from "../helpers/snapshot-image-fixtures.js";
 
 const GIB = 2 ** 30;
@@ -62,6 +67,37 @@ function isCorrupt(message: RegExp): (error: unknown) => boolean {
 	return (error) => isSnapshotError(error) && error.code === "corrupt" && message.test(error.message);
 }
 
+/**
+ * Stores, in place of `base`'s own record, what a publish records when the image changes between its hash pass and
+ * its compact pass unseen: the image's record, naming the compact object of other bytes of the same size.
+ */
+async function storeTornRecord(sandbox: SnapshotSandbox, store: SnapshotObjectStore, base: BlockdiffImageBaseRef) {
+	const otherImage = join(sandbox.root, "other-image.raw");
+	writeFileSync(otherImage, Buffer.alloc(base.imageBytes, 0x5a));
+	const scratch = join(sandbox.root, "scratch");
+	mkdirSync(scratch, { recursive: true });
+	const other = await buildCompactBaseBlobFromLocalImage(otherImage, scratch, "zstd");
+	await store.putIfAbsent(
+		other.compactKey,
+		{ filePath: other.uploadPath, size: other.compactBytes },
+		{ sha256: other.compactSha256, size: other.compactBytes },
+	);
+	const torn: BlockdiffImageBaseRef = {
+		...base,
+		compactKey: other.compactKey,
+		compactSha256: other.compactSha256,
+		compactBytes: other.compactBytes,
+		compactEncoding: other.compactEncoding,
+		compactRawSha256: other.compactRawSha256,
+		compactRawBytes: other.compactRawBytes,
+	};
+	const recordKey = baseMetadataObjectKey(base.baseId);
+	await store.deleteMany([{ key: recordKey }]);
+	const bytes = new TextEncoder().encode(JSON.stringify(torn));
+	await store.putIfAbsent(recordKey, bytes, { sha256: sha256Bytes(bytes), size: bytes.byteLength });
+	return { other, recordKey };
+}
+
 describe("a base image larger than 1 GiB is checked one GiB per thread", () => {
 	test("its record holds one SHA-256 state per whole GiB, and a cold wake admits the image only from them", async () => {
 		const sandbox = createSnapshotSandbox("atomic-base-segments-");
@@ -86,7 +122,7 @@ describe("a base image larger than 1 GiB is checked one GiB per thread", () => {
 		const wrongState = { ...base, rawSha256SegmentStates: [`${flipped}${base.rawSha256SegmentStates[0]!.slice(1)}`] };
 		await assert.rejects(
 			ensureLocalBaseImage(store, wrongState, { baseCacheDir: coldCache }),
-			isCorrupt(/is not the image its record names/),
+			isCorrupt(/is not the image /),
 		);
 		assert.deepEqual(cacheEntries(scoped), []);
 
@@ -112,52 +148,31 @@ describe("a cold wake admits a base image only when every byte hashes to its rec
 
 		await assert.rejects(
 			ensureLocalBaseImage(store, poisoned, { baseCacheDir: coldCache }),
-			isCorrupt(/is not the image its record names/),
+			isCorrupt(/is not the image /),
 		);
 		assert.deepEqual(cacheEntries(baseCacheDirForStore(coldCache, store.url)), []);
 	});
 
-	test("a record whose compact object holds another image names itself, and preparing again after deleting it heals the base", async () => {
+	test("a stored record whose compact object holds another image names itself, and preparing again after deleting it heals the base", async () => {
 		const sandbox = createSnapshotSandbox("atomic-base-torn-");
 		const mock = createMockMount();
 		const prepared = await prepareTestBase(sandbox, mock.controller);
 		const store = await openStore(sandbox);
-
-		// What a publish records when the image changes between its hash pass and its compact pass unseen: the image's
-		// own record, naming the compact object of the bytes the second pass read.
-		const otherImage = join(sandbox.root, "other-image.raw");
-		writeFileSync(otherImage, Buffer.alloc(prepared.base.imageBytes, 0x5a));
-		const scratch = join(sandbox.root, "scratch");
-		mkdirSync(scratch, { recursive: true });
-		const other = await buildCompactBaseBlobFromLocalImage(otherImage, scratch, "zstd");
-		await store.putIfAbsent(
-			other.compactKey,
-			{ filePath: other.uploadPath, size: other.compactBytes },
-			{ sha256: other.compactSha256, size: other.compactBytes },
-		);
-		const torn: BlockdiffImageBaseRef = {
-			...prepared.base,
-			compactKey: other.compactKey,
-			compactSha256: other.compactSha256,
-			compactBytes: other.compactBytes,
-			compactEncoding: other.compactEncoding,
-			compactRawSha256: other.compactRawSha256,
-			compactRawBytes: other.compactRawBytes,
-		};
-		const recordKey = baseMetadataObjectKey(prepared.base.baseId);
-		const replaceRecord = async (record: BlockdiffImageBaseRef) => {
-			await store.deleteMany([{ key: recordKey }]);
-			const bytes = new TextEncoder().encode(JSON.stringify(record));
-			await store.putIfAbsent(recordKey, bytes, { sha256: sha256Bytes(bytes), size: bytes.byteLength });
-		};
-		await replaceRecord(torn);
+		const { other, recordKey } = await storeTornRecord(sandbox, store, prepared.base);
+		const coldMachine = (cache: string) => ({
+			baseId: prepared.base.baseId,
+			snapshots: snapshotSettings(sandbox, mock.controller, { baseCacheDir: join(sandbox.root, cache) }),
+			agentDir: sandbox.agentDir,
+			env: {},
+		});
 
 		await assert.rejects(
-			ensureLocalBaseImage(store, torn, { baseCacheDir: join(sandbox.root, "cold-1") }),
+			ensureSnapshotBase(coldMachine("cold-1")),
 			isCorrupt(
 				new RegExp(
 					`is not the image its record names .*Delete "${recordKey.replaceAll(".", "\\.")}" from the storage that ` +
-						"holds prepared bases .*, then prepare the base again: while that record is stored, preparing the base reuses it",
+						"holds prepared bases .*, then prepare the base again and use the base ID it prints: as long as that record is " +
+						"stored, preparing the same image again reuses it",
 				),
 			),
 		);
@@ -171,8 +186,82 @@ describe("a cold wake admits a base image only when every byte hashes to its rec
 		const healed = await prepareTestBase(sandbox, mock.controller);
 		assert.equal(healed.reused, false);
 		assert.equal(healed.base.compactKey, prepared.base.compactKey);
-		const woken = await ensureLocalBaseImage(store, healed.base, { baseCacheDir: join(sandbox.root, "cold-2") });
-		assert.equal(await fileSha256(woken.filePath), prepared.base.rawSha256);
+		const woken = await ensureSnapshotBase(coldMachine("cold-2"));
+		assert.equal(woken.cacheHit, false);
+		assert.equal(await fileSha256(woken.localBasePath), prepared.base.rawSha256);
+	});
+
+	test("a restore whose snapshot copied a damaged record says what failed without telling anyone to delete the healthy record", async () => {
+		const sandbox = createSnapshotSandbox("atomic-base-torn-copy-");
+		const mock = createMockMount();
+		const prepared = await prepareTestBase(sandbox, mock.controller);
+		const store = await openStore(sandbox);
+		const { other, recordKey } = await storeTornRecord(sandbox, store, prepared.base);
+
+		// A machine that already holds the base locally sets up and saves a worktree while the record is damaged, so the
+		// snapshot's manifest keeps a copy of that record.
+		const warm = snapshotSettings(sandbox, mock.controller);
+		const mountA = join(sandbox.root, "mnt-a");
+		const init = await initSnapshotWorktree({
+			cwd: mountA,
+			baseId: prepared.base.baseId,
+			chain: "copied-record",
+			snapshots: warm,
+			agentDir: sandbox.agentDir,
+			env: {},
+		});
+		writeImageBlock(init.imagePath, 4096 * 4, 0xaa);
+		const saved = await saveSnapshot({
+			cwd: mountA,
+			chain: "copied-record",
+			snapshots: warm,
+			agentDir: sandbox.agentDir,
+			env: {},
+		});
+		assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+		if (!saved.saved) throw new Error("unreachable");
+		const manifest = JSON.parse(
+			readFileSync(join(sandbox.storeDir, "manifests", `${saved.snapshotId}.json`), "utf8"),
+		) as { base: { compactKey: string } };
+		assert.equal(manifest.base.compactKey, other.compactKey);
+
+		// The record is fixed afterwards; the snapshot's copy isn't.
+		await store.deleteMany([{ key: recordKey }]);
+		assert.equal((await prepareTestBase(sandbox, mock.controller)).reused, false);
+
+		const coldAgentDir = join(sandbox.root, "agent-b");
+		mkdirSync(coldAgentDir, { recursive: true });
+		const cold = snapshotSettings(sandbox, mock.controller, {
+			baseCacheDir: join(sandbox.root, "cold-bases"),
+			imageDir: join(sandbox.root, "images-b"),
+		});
+		const refusal = await restoreSnapshot({
+			cwd: join(sandbox.root, "mnt-b"),
+			chain: "copied-record",
+			snapshots: cold,
+			agentDir: coldAgentDir,
+			env: {},
+		}).then(
+			() => assert.fail("the restore built an image its snapshot doesn't name"),
+			(error: unknown) => error,
+		);
+		assert.ok(
+			isCorrupt(
+				/is not the image this snapshot's copy of its base record names .*the base object or that copy is damaged/,
+			)(refusal),
+			String(refusal),
+		);
+		const message = (refusal as Error).message;
+		assert.doesNotMatch(message, /\bDelete\b/);
+		assert.match(message, /deleting it or preparing the base again doesn't change this/);
+
+		const fromRecord = await ensureSnapshotBase({
+			baseId: prepared.base.baseId,
+			snapshots: snapshotSettings(sandbox, mock.controller, { baseCacheDir: join(sandbox.root, "cold-bases-2") }),
+			agentDir: coldAgentDir,
+			env: {},
+		});
+		assert.equal(await fileSha256(fromRecord.localBasePath), prepared.base.rawSha256);
 	});
 
 	test("a record with segment states that don't fit its size is refused before anything is downloaded", async () => {
