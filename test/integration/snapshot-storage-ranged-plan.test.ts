@@ -140,6 +140,8 @@ describe("a download planned from the size the storage reports", () => {
 			[true, Number.NaN],
 			[null, Number.NaN],
 			[[], Number.NaN],
+			[{ toString: null }, Number.NaN],
+			[[{ toString: null }], Number.NaN],
 			[undefined, Number.NaN],
 			[-5, Number.NaN],
 			[1.5, Number.NaN],

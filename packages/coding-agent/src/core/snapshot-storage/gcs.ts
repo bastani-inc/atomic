@@ -139,6 +139,18 @@ interface GcsJsonObject {
 	readonly metadata?: Readonly<Record<string, string | undefined>>;
 }
 
+/**
+ * A metadata size as reads other than a download take it, through `Number()`; a value it can't convert, such as an
+ * object without a usable `toString`, is NaN instead of an error.
+ */
+function lenientSize(value: unknown): number {
+	try {
+		return Number(value);
+	} catch {
+		return Number.NaN;
+	}
+}
+
 interface GcsRawObjectMeta {
 	readonly size: number;
 	/** The size exactly as the service reported it: NaN when it reported none, or something that isn't a byte count. */
@@ -943,7 +955,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 		if (bodyObj.size !== undefined && (bodyObj.md5Hash !== undefined || bodyObj.crc32c !== undefined)) {
 			const updated = bodyObj.updated ?? bodyObj.timeCreated;
 			return {
-				size: Number(bodyObj.size),
+				size: lenientSize(bodyObj.size),
 				reportedSize: reportedByteCount(bodyObj.size),
 				lastModified: updated ? new Date(updated) : new Date(0),
 				etag: bodyObj.etag,
@@ -1626,7 +1638,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 			);
 			const updated = meta.updated ?? meta.timeCreated;
 			return {
-				size: Number(meta.size ?? 0),
+				size: lenientSize(meta.size ?? 0),
 				reportedSize: reportedByteCount(meta.size),
 				lastModified: updated ? new Date(updated) : new Date(0),
 				etag: meta.etag,
