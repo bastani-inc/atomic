@@ -1154,12 +1154,8 @@ describe.skipIf(process.platform === "win32")("folders on the way that change wh
 				chmodSync(stateDir, 0o775);
 				natives.hasExtendedAttribute = undefined;
 				const message = await refusalMessage(readChainMarker(stateDir));
-				assert.ok(
-					message.includes(
-						"its access control list could not be read (this build of Atomic can't read extended attributes; reinstall Atomic)",
-					),
-					message,
-				);
+				// A folder its group can write is refused whatever its access control list says, so nothing needs reading.
+				assert.ok(message.includes("because it is group-writable (mode 0775;"), message);
 			} finally {
 				natives.hasExtendedAttribute = original;
 			}
@@ -1193,7 +1189,7 @@ describe.skipIf(process.platform === "win32")("folders on the way that change wh
 			const message = await refusalMessage(readChainMarker(stateDir));
 			assert.ok(
 				message.includes(
-					`other accounts can add entries to the overlay layer folder "${counterpart}" behind it (mode 1770)`,
+					`the other members of its group can add entries to the overlay layer folder "${counterpart}" behind it, which is group-writable (mode 1770;`,
 				),
 				message,
 			);
@@ -1209,7 +1205,8 @@ describe.skipIf(process.platform === "win32")("folders on the way that change wh
 			lstatOverrides.set(stateDir, { uid: process.getuid!(), gid: 987_654, mode: 0o775 });
 			mountInfo.failPasswdOnce = true;
 			const message = await refusalMessage(readChainMarker(stateDir));
-			assert.ok(message.includes("other accounts can write it (mode 0775)"), message);
+			// Refused as group-writable before its group needs checking.
+			assert.ok(message.includes("because it is group-writable (mode 0775;"), message);
 		},
 	);
 
