@@ -282,6 +282,7 @@ export async function fetchSnapshotBase(
 		const ensured = await ensureLocalBaseImage(store, base, {
 			baseCacheDir: config.baseCacheDir,
 			verifyBase: true,
+			fromBaseRecord: true,
 			...(options.signal !== undefined ? { signal: options.signal } : {}),
 		});
 		await writeVerifiedReadOnlyCopy(ensured.filePath, placed, base, options.signal);
