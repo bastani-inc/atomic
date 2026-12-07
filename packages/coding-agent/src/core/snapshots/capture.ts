@@ -3188,7 +3188,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						return undefined;
 					});
 				// Where extent maps can't measure the layer (no reflink, macOS, a copy that shares no blocks), it is made
-				// against the parent by whichever engine the files allow, without weighing it against a full diff.
+				// against the parent by whichever engine the files allow. A full diff isn't measured there (that would read
+				// the whole image again), so the stack's first layer, the full diff when the stack began, stands in for it in
+				// the bound on the stack's bytes; the stack must also fit in snapshots.maxDiffBytes, as restore checks.
 				if (!measurable) {
 					const created = await native
 						.blockdiffCreate({
@@ -3199,7 +3201,21 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 							verify: true,
 						})
 						.catch(() => undefined);
-					if (created !== undefined) return { created, stacked: true };
+					if (created !== undefined) {
+						const stackBytes =
+							headLayers.reduce((sum, layer) => sum + layer.diffDataBytes, 0) + created.diffDataBytes;
+						const stackStoredBytes =
+							headLayers.reduce((sum, layer) => sum + layer.storedBytes, 0) + created.diffDataBytes;
+						const fullBytes = Math.max(headLayers[0]?.diffDataBytes ?? 0, created.diffDataBytes);
+						if (
+							stackBytes <= MAX_STACK_BYTES_PER_FULL_DIFF * fullBytes &&
+							stackBytes <= config.maxDiffBytes &&
+							stackStoredBytes <= config.maxDiffBytes
+						) {
+							return { created, stacked: true };
+						}
+						await unlink(rawBdiffPath).catch(() => {});
+					}
 				}
 				const full =
 					delta === undefined
