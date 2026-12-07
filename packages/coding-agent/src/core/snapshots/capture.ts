@@ -62,9 +62,12 @@ import {
 	type CheckpointHead,
 	discardCheckpointClone,
 	forgetCheckpointClones,
+	type KeptCopyIdentity,
 	keepCheckpointClone,
 	keptStackParent,
 	mountedImageUnchangedSinceCheckpoint,
+	readKeptCopyIdentity,
+	sameKeptCopyIdentity,
 	stageCheckpointClone,
 } from "./checkpoint-clone.js";
 import { sha256FdStreaming, sha256FileStreaming } from "./compression.js";
@@ -97,6 +100,7 @@ import {
 	noQuickCopyStatusNote,
 	platformImageFormat,
 	prepareMountFolder,
+	probeQuickImageCopy,
 	quoteShellWord,
 	readBackingFileStamp,
 	readFdStatStamp,
@@ -3051,8 +3055,14 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			options.snapshots?.mountController === undefined &&
 			!config.mountHelper;
 		const linuxCheckpoints = usesBuiltInMount && process.platform === "linux";
-		// Linux and macOS keep a copy of the head's image to diff the next save against (see checkpoint-clone.ts).
-		const keptCheckpoints = usesBuiltInMount && (process.platform === "linux" || process.platform === "darwin");
+		// Linux, macOS, and Windows where the state folder supports block cloning (ReFS, Dev Drive) keep a copy of the
+		// head's image to diff the next save against (see checkpoint-clone.ts). Windows volumes that can't block-clone
+		// (such as NTFS) keep no copy so saves stay no slower than a full diff and take no extra image-sized disk space.
+		const keptCheckpoints =
+			usesBuiltInMount &&
+			(process.platform === "linux" ||
+				process.platform === "darwin" ||
+				(process.platform === "win32" && (await probeQuickImageCopy(stateDir)).supported));
 		const headCheckpoint: CheckpointHead | undefined = headState
 			? {
 					chain,
@@ -3147,7 +3157,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		const native = loadNativeBlockdiff();
 		const nextGenNumber = expectedHeadGeneration + 1;
 
-		// With the built-in Linux or macOS mount, this save diffs against the copy of the head's image this worktree
+		// With the built-in Linux, macOS or Windows mount, this save diffs against the copy of the head's image this worktree
 		// keeps, so it stores only what was written since: one more layer on the head's stack. It writes a full .bdiff
 		// against the base instead when no copy is bound to exactly this head and image, when the stack would pass
 		// MAX_STACK_LAYERS_WRITTEN, or when the stack's layers would hold more than MAX_STACK_BYTES_PER_FULL_DIFF times a
@@ -3165,10 +3175,14 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			if (!keptCheckpoints) return;
 			if (targetPath !== imagePath) {
 				stagedCheckpoint = await stageCheckpointClone(stateDir, targetPath);
+				// A copy on another volume, such as a Windows shadow copy, can't get a second name in the state folder: then,
+				// as where the folder can't clone, the kept copy is brought up to this save's image once it is published.
+				advanceKeptCopyAfterPublish = stagedCheckpoint === undefined;
 				return;
 			}
-			// The image itself, detached or never mounted, is diffed in place: keep a reflink (or APFS) clone of it as it is
-			// now. Where the folder can't clone, the kept copy is brought up to this save's image once it is published.
+			// The image itself, detached or never mounted, is diffed in place: keep a reflink (APFS, or Windows block) clone of
+			// it as it is now. Where the folder can't clone, the kept copy is brought up to this save's image once it is
+			// published.
 			const staged = join(stateDir, `checkpoint-staged-${randomUUID()}.img`);
 			stagedCheckpoint = await cloneImageReflinkOrCopy(imagePath, staged, { requireReflink: true, mode: 0o400 })
 				.then(() => staged)
@@ -3178,8 +3192,13 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		/** Diffs the image at `targetPath` against the kept parent when stacking is right, else against the base. */
 		const diffAgainstParentOrBase = async (
 			targetPath: string,
-		): Promise<{ readonly created: BlockdiffCreateResult; readonly stacked: boolean }> => {
-			if (stackParent !== undefined) {
+		): Promise<{
+			readonly created: BlockdiffCreateResult;
+			readonly stacked: boolean;
+			readonly parentIdentity?: KeptCopyIdentity;
+		}> => {
+			const parentIdentity = stackParent !== undefined ? await readKeptCopyIdentity(stackParent) : undefined;
+			if (stackParent !== undefined && parentIdentity !== undefined) {
 				let measurable = true;
 				const delta = await native
 					.blockdiffMeasure({ targetFile: targetPath, baseFile: stackParent })
@@ -3204,6 +3223,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						})
 						.catch(() => undefined);
 					if (created !== undefined) {
+						const postParent = await readKeptCopyIdentity(stackParent);
 						const stackBytes =
 							headLayers.reduce((sum, layer) => sum + layer.diffDataBytes, 0) + created.diffDataBytes;
 						const stackStoredBytes =
@@ -3219,12 +3239,13 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 								) <=
 							MAX_MANIFEST_WRITE_BYTES;
 						if (
+							sameKeptCopyIdentity(parentIdentity, postParent) &&
 							stackBytes <= MAX_STACK_BYTES_PER_FULL_DIFF * (headLayers[0]?.diffDataBytes ?? 0) &&
 							stackBytes <= config.maxDiffBytes &&
 							stackStoredBytes <= config.maxDiffBytes &&
 							manifestFits
 						) {
-							return { created, stacked: true };
+							return { created, stacked: true, parentIdentity };
 						}
 						await unlink(rawBdiffPath).catch(() => {});
 					}
@@ -3274,7 +3295,13 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 							verify: true,
 						})
 						.catch(() => undefined);
-					if (created !== undefined) return { created, stacked: true };
+					if (created !== undefined) {
+						const postParent = await readKeptCopyIdentity(stackParent);
+						if (sameKeptCopyIdentity(parentIdentity, postParent)) {
+							return { created, stacked: true, parentIdentity };
+						}
+						await unlink(rawBdiffPath).catch(() => {});
+					}
 				}
 			}
 			const created = await native.blockdiffCreate({
@@ -3308,7 +3335,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					const pre = await readBackingFileStamp(imagePath);
 					reportCheckpoint(nextGenNumber, undefined);
 					await stageCheckpoint(imagePath);
-					const { created, stacked } = await diffAgainstParentOrBase(imagePath);
+					const { created, stacked, parentIdentity } = await diffAgainstParentOrBase(imagePath);
 					await scanChangedRanges({ path: imagePath }, rawBdiffPath);
 					const post = await readBackingFileStamp(imagePath);
 					if (!backingFileUnchanged(pre, post)) {
@@ -3322,7 +3349,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						? (await sha256FileStreaming(imagePath, options.signal)).sha256
 						: undefined;
 					return {
-						value: { created, stacked, targetRawSha256, attestation: undefined as unknown },
+						value: { created, stacked, parentIdentity, targetRawSha256, attestation: undefined as unknown },
 						liveStillMounted: false,
 						cleanImageStamp: pre,
 					};
@@ -3375,14 +3402,20 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 							const targetRawSha256 = options.verifyTarget
 								? (await sha256FdStreaming(target.fd, options.signal)).sha256
 								: undefined;
-							return { created, stacked: false, targetRawSha256, attestation: target.attestation };
+							return {
+								created,
+								stacked: false,
+								parentIdentity: undefined,
+								targetRawSha256,
+								attestation: target.attestation,
+							};
 						}
 						const targetPath = target.path ?? imagePath;
 						const pre = await readBackingFileStamp(targetPath);
 						// The image itself is copied inside the window the two stamps check; a private copy only once it is
 						// known unchanged, since giving it a second name moves its change time.
 						if (targetPath === imagePath) await stageCheckpoint(targetPath);
-						const { created, stacked } = await diffAgainstParentOrBase(targetPath);
+						const { created, stacked, parentIdentity } = await diffAgainstParentOrBase(targetPath);
 						await scanChangedRanges({ path: targetPath }, rawBdiffPath);
 						const post = await readBackingFileStamp(targetPath);
 						if (!backingFileUnchanged(pre, post)) {
@@ -3396,11 +3429,11 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						const targetRawSha256 = options.verifyTarget
 							? (await sha256FileStreaming(targetPath, options.signal)).sha256
 							: undefined;
-						return { created, stacked, targetRawSha256, attestation: target.attestation };
+						return { created, stacked, parentIdentity, targetRawSha256, attestation: target.attestation };
 					},
 				));
 
-		const { created, stacked, targetRawSha256, attestation } = quiescedOutcome.value;
+		const { created, stacked, parentIdentity, targetRawSha256, attestation } = quiescedOutcome.value;
 		// The clean stamp is the image's stamp when the diffed content was fixed (see withQuiescedImage), so
 		// a write made while the snapshot uploads still counts as unsaved, also when a restart adopts the
 		// pending save below.
@@ -4057,7 +4090,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					imagePath,
 					head: { chain, generation: nextGeneration, snapshotId, manifestSha256: published.manifestSha256 },
 					bdiffPath: rawBdiffPath,
-					...(stacked && stackParent !== undefined ? { parent: stackParent } : {}),
+					...(stacked && stackParent !== undefined && parentIdentity !== undefined
+						? { parent: stackParent, parentIdentity }
+						: {}),
 					basePath: localBasePath,
 					baseRawSha256: baseRef.rawSha256,
 					...(options.signal ? { signal: options.signal } : {}),

@@ -85,6 +85,7 @@ import {
 	mountHelperImageId,
 	platformImageFormat,
 	prepareMountFolder,
+	probeQuickImageCopy,
 	quoteShellWord,
 	readBackingFileStamp,
 	remountLinuxReadOnly,
@@ -2136,8 +2137,13 @@ async function restoreSnapshotAttempt(
 			await writeRestoreMarker(stateDir, installedMarker);
 			// The installed image is exactly the head's until the mount writes into it: keep a copy of it as the image the
 			// next save's layer is diffed against (see checkpoint-clone.ts). A rollback has no head for it until it publishes.
-			// On macOS an APFS clone of the image is that copy too; where the folder can't clone, none is kept until a save.
-			const keptCheckpoints = usesBuiltInMount && (process.platform === "linux" || process.platform === "darwin");
+			// On macOS an APFS clone of the image is that copy too, and on Windows a block clone where the state folder
+			// supports block cloning (ReFS, Dev Drive); NTFS keeps none.
+			const keptCheckpoints =
+				usesBuiltInMount &&
+				(process.platform === "linux" ||
+					process.platform === "darwin" ||
+					(process.platform === "win32" && (await probeQuickImageCopy(stateDir)).supported));
 			if (keptCheckpoints && !isOlderThanHead) {
 				await bindStackParentBeforeMount({
 					stateDir,

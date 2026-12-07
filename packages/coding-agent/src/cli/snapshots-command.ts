@@ -121,6 +121,9 @@ Commands:
            from outside that folder (--worktree <dir>), then cd into it.
   save     Quiesce the worktree image, compute chunked .bdiff against its base, upload durably, and
            advance the fenced chain head. Pass --new-chain to recover when a head is missing.
+           On Linux, macOS, and Windows when snapshots.imageDir is on a volume that supports block cloning
+           (ReFS or a Dev Drive), saves after the first store only what changed since the save before;
+           on Windows volumes that can't block-clone (such as NTFS), each save stores a full .bdiff against the base.
            On macOS and Windows a save detaches the image and refuses while programs use the worktree;
            pass --force to detach anyway (those programs lose their open files and fail their writes).
            On Linux without quick copies (ext4, XFS without reflink) a save detaches the image and mounts it

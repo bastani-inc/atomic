@@ -185,11 +185,21 @@ export async function readBdiffHeader(filePath: string, openFile?: FileHandle): 
 	}
 }
 
+/** Expected backing identity checked on the opened handle before {@link applyBdiffInPlace} writes anything. */
+export interface InPlaceBdiffExpectedIdentity {
+	readonly dev: bigint;
+	readonly ino: bigint;
+	readonly size?: bigint;
+	readonly mtimeNs?: bigint;
+	readonly ctimeNs?: bigint;
+}
+
 /** What {@link applyBdiffInPlace} wrote. */
 export interface InPlaceBdiffApply {
 	readonly targetSize: number;
 	readonly rangeCount: number;
 	readonly diffDataBytes: number;
+	readonly identity: { readonly dev: bigint; readonly ino: bigint };
 }
 
 /** Most bytes of a range {@link applyBdiffInPlace} holds in memory at once. */
@@ -203,16 +213,17 @@ const IN_PLACE_BUFFER_BYTES = 1024 * 1024;
  * the whole base.
  *
  * The header is read and checked first, and a file whose size isn't the diff's base size is refused (`corrupt`), both
- * before anything is written. So is a path that is a link or anything but a regular file: on every system, including
- * Windows where opening can't refuse a link, the opened file must be the one the path names itself. It checks no
- * digest: the caller checks the diff before and the image after. A stop (`signal`), checked before each write, or a
- * failure partway leaves the file part-written, so apply only to a file nothing names as an image meanwhile, such as a
- * private staged copy, or a kept copy whose binding was removed first.
+ * before anything is written. So is a path that is a link, anything but a regular file, a hard-linked file
+ * (`nlink !== 1`), or a file whose opened handle does not match `expectedIdentity`: on every system, including Windows
+ * where opening can't refuse a link, the opened handle must be the single-link file the path names itself, both before
+ * writing and after flushing. It checks no digest: the caller checks the diff before and the image after. A stop
+ * (`signal`), checked before each write, or a failure partway leaves the file part-written, so apply only to a file
+ * nothing names as an image meanwhile, such as a private staged copy, or a kept copy whose binding was removed first.
  */
 export async function applyBdiffInPlace(
 	filePath: string,
 	bdiffPath: string,
-	options: { readonly signal?: AbortSignal } = {},
+	options: { readonly signal?: AbortSignal; readonly expectedIdentity?: InPlaceBdiffExpectedIdentity } = {},
 ): Promise<InPlaceBdiffApply> {
 	options.signal?.throwIfAborted();
 	const diff = await open(bdiffPath, "r");
@@ -229,11 +240,34 @@ export async function applyBdiffInPlace(
 		const target = await open(filePath, fsConstants.O_RDWR | noFollow).catch((error: unknown) => {
 			throw (error as NodeJS.ErrnoException).code === "ELOOP" ? notRegular() : error;
 		});
+		let identity: { readonly dev: bigint; readonly ino: bigint };
 		try {
 			// Where opening follows a link (Windows), a link at the path shows here: the path must name the opened file itself.
 			const [opened, named] = await Promise.all([target.stat({ bigint: true }), lstat(filePath, { bigint: true })]);
 			if (!opened.isFile() || !named.isFile() || opened.dev !== named.dev || opened.ino !== named.ino) {
 				throw notRegular();
+			}
+			if (opened.nlink !== 1n) {
+				throw new SnapshotError({
+					code: "corrupt",
+					message: `"${filePath}" has ${opened.nlink} links; refusing in-place write to a hard-linked file.`,
+					retryable: false,
+				});
+			}
+			const expected = options.expectedIdentity;
+			if (
+				expected !== undefined &&
+				(opened.dev !== expected.dev ||
+					opened.ino !== expected.ino ||
+					(expected.size !== undefined && opened.size !== expected.size) ||
+					(expected.mtimeNs !== undefined && opened.mtimeNs !== expected.mtimeNs) ||
+					(expected.ctimeNs !== undefined && opened.ctimeNs !== expected.ctimeNs))
+			) {
+				throw new SnapshotError({
+					code: "corrupt",
+					message: `"${filePath}" changed or was replaced before in-place apply; nothing was written.`,
+					retryable: false,
+				});
 			}
 			if (opened.size !== BigInt(header.baseSize)) {
 				throw new SnapshotError({
@@ -257,10 +291,32 @@ export async function applyBdiffInPlace(
 				}
 			}
 			await target.datasync();
+			const [afterOpened, afterNamed] = await Promise.all([
+				target.stat({ bigint: true }),
+				lstat(filePath, { bigint: true }),
+			]);
+			if (
+				!afterNamed.isFile() ||
+				afterOpened.dev !== afterNamed.dev ||
+				afterOpened.ino !== afterNamed.ino ||
+				afterOpened.nlink !== 1n
+			) {
+				throw new SnapshotError({
+					code: "corrupt",
+					message: `"${filePath}" was replaced or hard-linked during in-place apply.`,
+					retryable: false,
+				});
+			}
+			identity = { dev: afterOpened.dev, ino: afterOpened.ino };
 		} finally {
 			await target.close();
 		}
-		return { targetSize: header.targetSize, rangeCount: header.ranges.length, diffDataBytes: header.totalDiffBytes };
+		return {
+			targetSize: header.targetSize,
+			rangeCount: header.ranges.length,
+			diffDataBytes: header.totalDiffBytes,
+			identity,
+		};
 	} finally {
 		await diff.close();
 	}

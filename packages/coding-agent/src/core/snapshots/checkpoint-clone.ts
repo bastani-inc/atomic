@@ -23,10 +23,16 @@
 
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { link, lstat, open, readdir, rename, stat, unlink } from "node:fs/promises";
-import { basename, join } from "node:path";
-import { applyBdiffInPlace, readBdiffHeader } from "./bdiff-chunks.js";
-import { cloneImageReflinkOrCopy, fdatasyncFile, measureImageHostSpace, syncLinuxWorktree } from "./image-platform.js";
+import { link, lstat, open, readdir, stat, unlink } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
+import { applyBdiffInPlace, type InPlaceBdiffExpectedIdentity, readBdiffHeader } from "./bdiff-chunks.js";
+import {
+	cloneImageReflinkOrCopy,
+	fdatasyncFile,
+	measureImageHostSpace,
+	renameNewFile,
+	syncLinuxWorktree,
+} from "./image-platform.js";
 import {
 	CHECKPOINT_BINDING_FILENAME,
 	type CheckpointCloneBinding,
@@ -43,6 +49,34 @@ export interface CheckpointHead {
 	readonly generation: number;
 	readonly snapshotId: string;
 	readonly manifestSha256: string;
+}
+
+/** Backing identity of a private kept copy (`nlink === 1`) captured when diffing against it. */
+export interface KeptCopyIdentity {
+	readonly dev: bigint;
+	readonly ino: bigint;
+	readonly size: bigint;
+	readonly mtimeNs: bigint;
+	readonly ctimeNs: bigint;
+}
+
+/** Reads the identity of a regular single-link kept copy, or undefined when missing, linked, or not a regular file. */
+export async function readKeptCopyIdentity(filePath: string): Promise<KeptCopyIdentity | undefined> {
+	const st = await lstat(filePath, { bigint: true }).catch(() => undefined);
+	if (!st?.isFile() || st.nlink !== 1n) return undefined;
+	return { dev: st.dev, ino: st.ino, size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs };
+}
+
+export function sameKeptCopyIdentity(a: KeptCopyIdentity | undefined, b: KeptCopyIdentity | undefined): boolean {
+	return (
+		a !== undefined &&
+		b !== undefined &&
+		a.dev === b.dev &&
+		a.ino === b.ino &&
+		a.size === b.size &&
+		a.mtimeNs === b.mtimeNs &&
+		a.ctimeNs === b.ctimeNs
+	);
 }
 
 const CLONE_PREFIX = "checkpoint-";
@@ -146,7 +180,7 @@ export async function keepCheckpointClone(
 		return;
 	}
 	const file = `${CLONE_PREFIX}${randomUUID()}.img`;
-	await rename(stagedPath, join(stateDir, file));
+	await renameNewFile(stagedPath, join(stateDir, file));
 	await writeCheckpointBinding(stateDir, { version: 1, ...headFields(head), image, parent: file, idle: file });
 	await removeClonesExcept(stateDir, [file]);
 }
@@ -168,11 +202,12 @@ export type KeptCopyAdvance =
 	| { readonly kept: false; readonly noRoom?: SnapshotImageDiskSpace & { readonly copyBytes: number } };
 
 /**
- * Where the state folder can't clone files (a Linux file system without reflink, a Mac volume that isn't APFS), makes
- * the copy this worktree keeps hold the image of `head`, the generation the save just published, by applying the save's
- * own `.bdiff` (`bdiffPath`) instead of copying the image: onto the kept copy itself when the save stacked on it
- * (`parent`), writing only the ranges that changed, or else onto the base (`basePath`) into a new copy, which needs room
- * for the whole image. Call it only after the head is published.
+ * Where the state folder can't clone files (a Linux file system without reflink, a Mac volume that isn't APFS) or the
+ * save read a copy on another volume (such as a Windows shadow copy on a ReFS or Dev Drive volume), makes the copy this
+ * worktree keeps hold the image of `head`, the generation the save just published, by applying the save's own `.bdiff`
+ * (`bdiffPath`) instead of copying the image: onto the kept copy itself when the save stacked on it (`parent`), writing
+ * only the ranges that changed, or else onto the base (`basePath`) into a new copy, which needs room for the whole
+ * image. Call it only after the head is published.
  *
  * The binding is removed before anything is written, and written again for `head` only once the copy holds its image and
  * is flushed, so a stop or failure partway leaves no binding and the next save is full. The copy is never written while
@@ -185,6 +220,8 @@ export async function advanceKeptCopy(options: {
 	readonly head: CheckpointHead;
 	readonly bdiffPath: string;
 	readonly parent?: string;
+	/** Identity of `parent` captured when diffing against it, checked on the opened handle before in-place write. */
+	readonly parentIdentity?: InPlaceBdiffExpectedIdentity;
 	readonly basePath: string;
 	/** The base image's SHA-256, which a new copy checks the base against as it reads it. */
 	readonly baseRawSha256: string;
@@ -209,28 +246,62 @@ export async function advanceKeptCopy(options: {
 			return { kept: false, noRoom: { ...space, copyBytes } };
 		}
 		let file: string;
+		let writtenIdentity: { readonly dev: bigint; readonly ino: bigint };
 		if (options.parent !== undefined) {
-			// Only a copy this function made is writable (0600); a read-only clone fails here and is dropped instead.
 			file = basename(options.parent);
-			await applyBdiffInPlace(options.parent, options.bdiffPath, options.signal ? { signal: options.signal } : {});
+			if (
+				resolve(dirname(options.parent)) !== resolve(stateDir) ||
+				!file.startsWith(CLONE_PREFIX) ||
+				!file.endsWith(".img")
+			) {
+				throw new Error("parent copy is outside the worktree state folder");
+			}
+			// Never rely on file mode for ownership or single-link safety (Windows block clones are writable too):
+			// applyBdiffInPlace verifies on the opened handle that it is the exact private single-link copy that was diffed.
+			const applied = await applyBdiffInPlace(options.parent, options.bdiffPath, {
+				...(options.signal ? { signal: options.signal } : {}),
+				...(options.parentIdentity ? { expectedIdentity: options.parentIdentity } : {}),
+			});
+			writtenIdentity = applied.identity;
 		} else {
 			file = `${CLONE_PREFIX}${randomUUID()}.img`;
+			const copyPath = join(stateDir, file);
 			await loadNativeBlockdiff().blockdiffApply({
 				bdiffInput: options.bdiffPath,
-				targetFile: join(stateDir, file),
+				targetFile: copyPath,
 				baseFile: options.basePath,
 				expectedBaseSha256: options.baseRawSha256,
 			});
-			// Made writable through the file just written (never a link), so a later save can bring it up to date in place.
-			const copy = await open(join(stateDir, file), fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+			// Verify on the opened handle that the file just written is a private single-link regular file (never a link).
+			const noFollow = process.platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) : 0;
+			const copy = await open(copyPath, fsConstants.O_RDONLY | noFollow);
 			try {
-				if (!(await copy.stat()).isFile()) throw new Error("the copy isn't a regular file");
+				const [opened, named] = await Promise.all([copy.stat({ bigint: true }), lstat(copyPath, { bigint: true })]);
+				if (
+					!opened.isFile() ||
+					!named.isFile() ||
+					opened.dev !== named.dev ||
+					opened.ino !== named.ino ||
+					opened.nlink !== 1n
+				) {
+					throw new Error("the copy isn't a private single-link regular file");
+				}
 				await copy.chmod(0o600);
+				writtenIdentity = { dev: opened.dev, ino: opened.ino };
 			} finally {
 				await copy.close();
 			}
 		}
 		options.signal?.throwIfAborted();
+		const boundTarget = await lstat(join(stateDir, file), { bigint: true });
+		if (
+			!boundTarget.isFile() ||
+			boundTarget.dev !== writtenIdentity.dev ||
+			boundTarget.ino !== writtenIdentity.ino ||
+			boundTarget.nlink !== 1n
+		) {
+			throw new Error("the kept copy was replaced or hard-linked before binding");
+		}
 		await writeCheckpointBinding(stateDir, {
 			version: 1,
 			...headFields(options.head),

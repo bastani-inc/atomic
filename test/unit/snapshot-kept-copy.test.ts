@@ -5,11 +5,13 @@ import {
 	closeSync,
 	copyFileSync,
 	constants as fsConstants,
+	linkSync,
 	mkdirSync,
 	mkdtempSync,
 	openSync,
 	readdirSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	truncateSync,
 	writeFileSync,
@@ -23,6 +25,7 @@ import {
 	advanceKeptCopy,
 	type CheckpointHead,
 	keptStackParent,
+	readKeptCopyIdentity,
 } from "../../packages/coding-agent/src/core/snapshots/checkpoint-clone.js";
 import { spawnSyncCollect } from "../helpers/runtime.js";
 
@@ -451,6 +454,74 @@ describe("the copy a worktree keeps where its folder can't clone", () => {
 		assert.equal(advanced.noRoom.copyBytes, 16 * KIB4);
 		assert.equal(advanced.noRoom.freeBytes, 1024 * 1024);
 		assert.equal(await keptStackParent(stateDir, head(1), imagePath), undefined);
+		assert.deepEqual(keptFiles(stateDir), []);
+	});
+
+	test("refuses a writable hard-linked or replaced kept copy without writing it or binding it", async () => {
+		const { dir, stateDir, imagePath, basePath } = worktree(16);
+		writeAt(imagePath, 0, Buffer.alloc(KIB4, 0xa1));
+		const first = join(dir, "first.bdiff");
+		await blockdiffCreate({ bdiffOutput: first, targetFile: imagePath, baseFile: basePath, engine: "auto" });
+		assert.deepEqual(
+			await advanceKeptCopy({
+				stateDir,
+				imagePath,
+				head: head(1),
+				bdiffPath: first,
+				basePath,
+				baseRawSha256: sha256File(basePath),
+			}),
+			{ kept: true },
+		);
+		const parent = await keptStackParent(stateDir, head(1), imagePath);
+		assert.ok(parent !== undefined);
+		const parentId = await readKeptCopyIdentity(parent);
+		assert.ok(parentId !== undefined);
+		const parentBefore = readFileSync(parent);
+
+		writeAt(imagePath, 4 * KIB4, Buffer.alloc(KIB4, 0xa2));
+		const layer = join(dir, "layer.bdiff");
+		await blockdiffCreate({ bdiffOutput: layer, targetFile: imagePath, baseFile: parent, engine: "auto" });
+
+		// Hard-linked copy (even while writable): refused before any write, external link untouched, nothing bound.
+		const externalLink = join(dir, "external-hardlink.img");
+		linkSync(parent, externalLink);
+		assert.deepEqual(
+			await advanceKeptCopy({
+				stateDir,
+				imagePath,
+				head: head(2),
+				bdiffPath: layer,
+				parent,
+				parentIdentity: parentId,
+				basePath,
+				baseRawSha256: sha256File(basePath),
+			}),
+			{ kept: false },
+		);
+		assert.ok(readFileSync(externalLink).equals(parentBefore), "external hard link is byte-identical");
+		assert.equal(await keptStackParent(stateDir, head(2), imagePath), undefined);
+		assert.deepEqual(keptFiles(stateDir), []);
+
+		// Replaced file (same size, same pathname, different inode): refused before any write, nothing bound.
+		const replacement = join(dir, "replacement.img");
+		const replacedBytes = Buffer.alloc(parentBefore.byteLength, 0xbb);
+		writeFileSync(replacement, replacedBytes);
+		renameSync(replacement, parent);
+		assert.deepEqual(
+			await advanceKeptCopy({
+				stateDir,
+				imagePath,
+				head: head(2),
+				bdiffPath: layer,
+				parent,
+				parentIdentity: parentId,
+				basePath,
+				baseRawSha256: sha256File(basePath),
+			}),
+			{ kept: false },
+		);
+		assert.equal(await keptStackParent(stateDir, head(2), imagePath), undefined);
 		assert.deepEqual(keptFiles(stateDir), []);
 	});
 });
