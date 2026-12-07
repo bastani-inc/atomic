@@ -206,6 +206,33 @@ fn auto_uses_block_maps_only_when_target_and_base_share_extents() {
 }
 
 #[test]
+fn auto_keeps_block_maps_when_the_target_or_the_base_is_empty() {
+	for (name, root) in cow_roots() {
+		let dir = TestDir::new(&root, "empty");
+		let written = dir.path("written");
+		write_synced(&written, &patterned(16 * BLOCK_SIZE as usize, 7));
+		let empty = dir.path("empty");
+		write_synced(&empty, &[]);
+		// Auto's fallback to content diffing for files that share no extent applies only when both files have a size above
+		// zero, so an empty target or an empty base keeps the block maps.
+		for (label, target, base) in
+			[("empty-target", &empty, &written), ("empty-base", &written, &empty)]
+		{
+			let out = dir.path(&format!("{label}.bdiff"));
+			let made = create(&out, target, Some(base), EngineRequest::Auto).unwrap();
+			assert_eq!(
+				made.engine,
+				CaptureEngine::MetadataOnly,
+				"{name} {label}: {:?}",
+				made.fallback_reason
+			);
+			assert_eq!(made.fallback_reason, None, "{name} {label}");
+			apply_and_check(&out, &dir.path(&format!("{label}.out")), Some(base), target);
+		}
+	}
+}
+
+#[test]
 fn view_lists_shared_extents_of_a_reflinked_copy() {
 	for (name, root) in cow_roots() {
 		let dir = TestDir::new(&root, "view");
