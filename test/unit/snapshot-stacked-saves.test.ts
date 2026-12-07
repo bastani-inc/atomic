@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+	chmodSync,
 	closeSync,
 	copyFileSync,
 	existsSync,
@@ -18,7 +19,7 @@ import {
 	writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
 	forkSnapshot,
@@ -563,6 +564,70 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		assert.equal(layers.length, 2, "one layer for the scattered writes");
 		assert.ok(layers[1]!.rangeCount >= 8000, `${layers[1]!.rangeCount} ranges`);
 		await assertGenerationsRebuild(t.store, ids, t.prepared.localBasePath, join(t.root, "rebuilt"));
+	}, 180_000);
+
+	test("a stacked save checks the layers under it once per grace period, and stores one diff when one is gone", async () => {
+		const t = await setUp("atomic-stack-lower-check-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "lower");
+		writeFileSync(join(wt, "a.bin"), Buffer.alloc(1024 * 1024, 0x61));
+		const first = await t.a.save(wt, "lower");
+		writeFileSync(join(wt, "b.txt"), "b\n");
+		await t.a.save(wt, "lower");
+		// Deleted outside Atomic: a chunk of the first layer.
+		rmSync(join(t.storeDir, ...(await manifestOf(t.store, first.snapshotId)).diff.chunks[0]!.dataKey.split("/")));
+		const bindingPath = join(await t.a.stateDir(wt), CHECKPOINT_BINDING_FILENAME);
+
+		// Checked within the grace period: the save stacks without looking.
+		writeFileSync(join(wt, "c.txt"), "c\n");
+		const unchecked = await t.a.save(wt, "lower");
+		assert.equal(manifestLayers(await manifestOf(t.store, unchecked.snapshotId)).length, 3);
+
+		// Past it, the save checks, finds the chunk gone, and stores one diff against the base.
+		const twoHoursAgo = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+		writeFileSync(
+			bindingPath,
+			JSON.stringify({ ...JSON.parse(readFileSync(bindingPath, "utf8")), lowerLayersCheckedAt: twoHoursAgo }),
+		);
+		writeFileSync(join(wt, "d.txt"), "d\n");
+		const checked = await t.a.save(wt, "lower");
+		assert.equal((await manifestOf(t.store, checked.snapshotId)).version, 3);
+		await assertGenerationsRebuild(t.store, [checked.snapshotId], t.prepared.localBasePath, join(t.root, "rebuilt"));
+		const after = JSON.parse(readFileSync(bindingPath, "utf8")) as { lowerLayersCheckedAt: string };
+		assert.ok(Date.parse(after.lowerLayersCheckedAt) > Date.parse(twoHoursAgo), "a full save starts a checked stack");
+	}, 180_000);
+
+	test("a check of the layers under a save that can't read storage fails the save with storage's error and keeps the copy", async () => {
+		const t = await setUp("atomic-stack-lower-unreadable-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "unreadable");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		const first = await t.a.save(wt, "unreadable");
+		writeFileSync(join(wt, "b.txt"), "b\n");
+		await t.a.save(wt, "unreadable");
+		const bindingPath = join(await t.a.stateDir(wt), CHECKPOINT_BINDING_FILENAME);
+		writeFileSync(
+			bindingPath,
+			JSON.stringify({
+				...JSON.parse(readFileSync(bindingPath, "utf8")),
+				lowerLayersCheckedAt: new Date(Date.now() - 2 * 3600 * 1000).toISOString(),
+			}),
+		);
+		const lowerKey = (await manifestOf(t.store, first.snapshotId)).diff.chunks[0]!.dataKey;
+		const lowerFolder = dirname(join(t.storeDir, ...lowerKey.split("/")));
+		chmodSync(lowerFolder, 0o000);
+		try {
+			writeFileSync(join(wt, "c.txt"), "c\n");
+			const failed = await saveSnapshot({ cwd: wt, chain: "unreadable", reason: "turn-end", ...t.a.common });
+			assert.equal(failed.saved, false, "the save doesn't stack unchecked, nor start over");
+			if (failed.saved) throw new Error("unreachable");
+			assert.equal(failed.error.code, "access-denied", "storage's own error, as for any other read");
+		} finally {
+			chmodSync(lowerFolder, 0o755);
+		}
+		assert.ok(existsSync(bindingPath), "the copy is kept");
+		const saved = await t.a.save(wt, "unreadable");
+		assert.equal(manifestLayers(await manifestOf(t.store, saved.snapshotId)).length, 3);
 	}, 180_000);
 
 	test("a kept copy bound to another snapshot of the head's generation is never stacked on", async () => {

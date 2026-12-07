@@ -51,7 +51,7 @@ function clonesIn(stateDir: string): string[] {
 async function keepSavedCopy(stateDir: string, imagePath: string, copyPath: string): Promise<string> {
 	const staged = await stageCheckpointClone(stateDir, copyPath);
 	assert.ok(staged, "the copy got a second name in the state folder");
-	await keepCheckpointClone(stateDir, staged, head, imagePath);
+	await keepCheckpointClone(stateDir, staged, head, imagePath, new Date().toISOString());
 	const [clone] = clonesIn(stateDir);
 	return join(stateDir, clone!);
 }

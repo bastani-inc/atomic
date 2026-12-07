@@ -69,6 +69,7 @@ import {
 	discardCheckpointClone,
 	forgetCheckpointClones,
 	keepCheckpointClone,
+	keptLowerLayersCheckedAt,
 	keptStackParent,
 	mountedImageUnchangedSinceCheckpoint,
 	stageCheckpointClone,
@@ -3251,7 +3252,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// MAX_STACK_LAYERS_WRITTEN, or when the stack's layers would hold more than MAX_STACK_BYTES_PER_FULL_DIFF times a
 		// full diff's bytes or more than snapshots.maxDiffBytes (see the bounds below for where extent maps can't measure).
 		const headLayers = headManifest ? manifestLayers(headManifest) : [];
-		const stackParent =
+		let stackParent =
 			keptCheckpoints &&
 			headCheckpoint !== undefined &&
 			headManifest !== undefined &&
@@ -3259,6 +3260,34 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			headLayers.length < MAX_STACK_LAYERS_WRITTEN
 				? await keptStackParent(stateDir, headCheckpoint, imagePath)
 				: undefined;
+		// The layers under the head stay stored while it is kept (a collection marks its manifest whole), but something
+		// outside Atomic can delete one. Once per grace period a stacked save checks that every chunk of them is still
+		// there, and when one isn't, stores one diff against the base instead of a layer on a stack that can't be
+		// restored. A check that can't reach storage fails the save.
+		let lowerLayersCheckedAt: string | undefined;
+		if (stackParent !== undefined && headCheckpoint !== undefined) {
+			const checkedAt = await keptLowerLayersCheckedAt(stateDir, headCheckpoint, imagePath);
+			const age = checkedAt === undefined ? undefined : Date.now() - checkedAt.getTime();
+			if (age !== undefined && age >= 0 && age < DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) {
+				lowerLayersCheckedAt = checkedAt!.toISOString();
+			} else {
+				const checkStartedAt = new Date().toISOString();
+				const keys = [...new Set(headLayers.flatMap((layer) => layer.chunks.map((chunk) => chunk.dataKey)))];
+				const layerStore = store;
+				const found = await runBounded(
+					keys,
+					16,
+					async (key) => (await layerStore.head(key, { signal: options.signal })) !== undefined,
+					options.signal,
+				);
+				if (found.every(Boolean)) {
+					lowerLayersCheckedAt = checkStartedAt;
+				} else {
+					await forgetCheckpointClones(stateDir);
+					stackParent = undefined;
+				}
+			}
+		}
 		const stageCheckpoint = async (targetPath: string): Promise<void> => {
 			if (!keptCheckpoints) return;
 			if (targetPath !== imagePath) {
@@ -4278,6 +4307,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				staged,
 				{ chain, generation: nextGeneration, snapshotId, manifestSha256: published.manifestSha256 },
 				imagePath,
+				// One diff against the base needs no other layer; a layer needs those its parent's check found.
+				stacked && lowerLayersCheckedAt !== undefined ? lowerLayersCheckedAt : createdAt,
 			).catch(async () => {
 				await discardCheckpointClone(staged);
 				await forgetCheckpointClones(stateDir);
