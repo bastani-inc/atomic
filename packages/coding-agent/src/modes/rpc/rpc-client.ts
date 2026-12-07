@@ -258,6 +258,7 @@ export class RpcClient extends RpcClientApi {
 						this.options.interactiveEngine.startupExtensionCheck,
 						this.generation > 0,
 						this.options.interactiveEngine.sessionCwdOverride,
+						this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
 					)
 				: undefined;
 			if (this.stopPromise) {

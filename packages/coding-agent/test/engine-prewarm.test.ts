@@ -4,6 +4,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
+import { getDebugLogPath } from "../src/config.js";
+import { flushDebugLog } from "../src/core/debug.ts";
 import {
 	adoptPrewarmedEngine,
 	discardPrewarmedEngine,
@@ -20,6 +22,11 @@ import {
 	shouldPrewarmInteractiveEngine,
 	waitForPrewarmedEngineReady,
 } from "../src/modes/interactive-engine/engine-prewarm.ts";
+import {
+	prepareRpcClientBootstrap,
+	removePreparedRpcClientBootstrapAsync,
+	spawnRpcClientProcess,
+} from "../src/modes/rpc/rpc-client-process.ts";
 import { INTERACTIVE_ENGINE_PREWARM_FLAG } from "../src/utils/interactive-engine-bootstrap.ts";
 
 /** How long a stand-in engine may take to start, or to be gone once stopped, on a loaded runner. */
@@ -38,7 +45,7 @@ afterEach(() => {
  * A stand-in engine child: it writes its pid to `pid` beside it, reads its arguments as a prewarmed engine does, then
  * reads stdin with the RPC reader, as the engine does, and reports both on stdout.
  */
-function writeEngineScript(buildIdentity?: string): string {
+function writeEngineScript(buildIdentity?: string, announceDelayMs = 0): string {
 	const dir = mkdtempSync(join(tmpdir(), "atomic-prewarm-"));
 	tempDirs.push(dir);
 	const path = join(dir, "engine.mjs");
@@ -73,6 +80,7 @@ function writeEngineScript(buildIdentity?: string): string {
 			`}\n` +
 			`import { readPrewarmedEngineArgs } from ${JSON.stringify(prewarm)};\n` +
 			`import { attachJsonlLineReader } from ${JSON.stringify(jsonl)};\n` +
+			(announceDelayMs > 0 ? `await new Promise((resolve) => setTimeout(resolve, ${announceDelayMs}));\n` : "") +
 			`const args = await ${readArgsCall};\n` +
 			'process.stdout.write(JSON.stringify({ args, argv: process.argv.slice(2), env: { ATOMIC_DEBUG_SETTING: process.env.ATOMIC_DEBUG_SETTING ?? null, HTTP_PROXY: process.env.HTTP_PROXY ?? null, HTTPS_PROXY: process.env.HTTPS_PROXY ?? null, OTHER_TEST_VAR: process.env.OTHER_TEST_VAR ?? null } }) + "\\n");\n' +
 			'attachJsonlLineReader(process.stdin, (line) => process.stdout.write(JSON.stringify({ line }) + "\\n"));\n',
@@ -618,6 +626,189 @@ describe("adopting a prewarmed engine child", () => {
 		assert.ok(child, "the host adopted the child that announced while it was busy");
 		children.push(child);
 	});
+
+	/** A stand-in for the engine's script that behaves as `prewarmBody` while prewarmed and stays running when started fresh. */
+	function writeTwoRoleScript(prewarmBody: string): { script: string; dir: string } {
+		const dir = mkdtempSync(join(tmpdir(), "atomic-prewarm-roles-"));
+		tempDirs.push(dir);
+		const script = join(dir, "engine.mjs");
+		writeFileSync(
+			script,
+			`import { renameSync, writeFileSync } from "node:fs";\n` +
+				`import { join } from "node:path";\n` +
+				`const publish = (name) => { const target = join(${JSON.stringify(dir)}, name); writeFileSync(target + ".tmp", String(process.pid)); renameSync(target + ".tmp", target); };\n` +
+				`if (process.argv.includes(${JSON.stringify(INTERACTIVE_ENGINE_PREWARM_FLAG)})) {\n` +
+				`  publish("prewarmed-pid");\n` +
+				`  ${prewarmBody}\n` +
+				`} else {\n` +
+				`  publish("fresh-pid");\n` +
+				`  process.stdin.resume();\n` +
+				`}\n`,
+		);
+		return { script, dir };
+	}
+
+	/** Prewarms `script` as `spawnRpcClientProcess` would start it fresh, and returns the prewarmed child's pid. */
+	async function prewarmTwoRole(script: string, dir: string): Promise<number> {
+		prewarmInteractiveEngine([], {
+			host: terminal,
+			launch: engineLaunch({ runtimeExecutable: "bun", cliPath: script, cwd: dir, interactiveEngine: true }),
+			buildIdentity: "v1:0.0.0:host-build",
+		});
+		const pidFile = join(dir, "prewarmed-pid");
+		await vi.waitFor(() => assert.ok(existsSync(pidFile)), { timeout: ENGINE_START_OR_EXIT_WAIT_MS });
+		return Number(readFileSync(pidFile, "utf8"));
+	}
+
+	/** Starts the host's engine as the host does after its wait, and returns the child it runs. */
+	function startEngineAfterWait(script: string, dir: string): ChildProcess {
+		const child = spawnRpcClientProcess({
+			cliPath: script,
+			cliArgs: ["--mode", "rpc"],
+			cwd: dir,
+			runtimeExecutable: "bun",
+			interactiveEngine: true,
+		});
+		children.push(child);
+		return child;
+	}
+
+	// The host's own wait, before it starts its engine, outlasts a prewarmed child that announces late, and a settings edit
+	// made meanwhile still reaches that child.
+	test("a host waits for a prewarmed child that announces late, and the settings edited meanwhile reach it", async () => {
+		const buildId = "v1:0.0.0:same-build";
+		const script = writeEngineScript(buildId, 1_000);
+		const baseEnv = { ...standIn(script).env };
+		delete baseEnv.HTTP_PROXY;
+		delete baseEnv.HTTPS_PROXY;
+		const prewarmed: EngineLaunch = { ...standIn(script), env: { ...baseEnv, ATOMIC_DEBUG_SETTING: "0" } };
+		prewarmInteractiveEngine([], { host: terminal, launch: prewarmed, buildIdentity: buildId });
+		const prepared = await prepareRpcClientBootstrap();
+		try {
+			const child = adoptPrewarmedEngine({ ...prewarmed, env: { ...baseEnv, ATOMIC_DEBUG_SETTING: "1" } }, [
+				"--mode",
+				"rpc",
+			]);
+			assert.ok(child, "the host adopted the child that announced late");
+			children.push(child);
+			const [first] = await readLines(child, 1);
+			assert.equal((first?.env as Record<string, unknown> | undefined)?.ATOMIC_DEBUG_SETTING, "1");
+		} finally {
+			await removePreparedRpcClientBootstrapAsync(prepared);
+		}
+	});
+
+	test.each([
+		{ how: "exits", body: "process.exit(0);" },
+		{ how: "closes its stdout", body: '(await import("node:fs")).closeSync(1); process.stdin.resume();' },
+	])(
+		"a prewarmed child that $how without announcing ends the host's wait at once, and exactly one fresh engine starts",
+		async ({ body }) => {
+			const { script, dir } = writeTwoRoleScript(body);
+			const prewarmedPid = await prewarmTwoRole(script, dir);
+			const startedAt = performance.now();
+			const prepared = await prepareRpcClientBootstrap();
+			const waitedMs = performance.now() - startedAt;
+			try {
+				assert.ok(waitedMs < ENGINE_START_OR_EXIT_WAIT_MS / 3, `the host waited ${Math.round(waitedMs)} ms`);
+				const child = startEngineAfterWait(script, dir);
+				await vi.waitFor(() => assert.ok(existsSync(join(dir, "fresh-pid"))), {
+					timeout: ENGINE_START_OR_EXIT_WAIT_MS,
+				});
+				assert.equal(Number(readFileSync(join(dir, "fresh-pid"), "utf8")), child.pid);
+				assert.notEqual(child.pid, prewarmedPid);
+				await vi.waitFor(() => assert.equal(running(prewarmedPid), false), {
+					timeout: ENGINE_START_OR_EXIT_WAIT_MS,
+				});
+				assert.equal(
+					adoptPrewarmedEngine(
+						engineLaunch({ runtimeExecutable: "bun", cliPath: script, cwd: dir, interactiveEngine: true }),
+						[],
+					),
+					undefined,
+				);
+			} finally {
+				await removePreparedRpcClientBootstrapAsync(prepared);
+			}
+		},
+	);
+
+	test("a prewarmed child that never announces is stopped when the host's wait runs out, which the debug log records, and exactly one fresh engine starts", async () => {
+		const agentDir = mkdtempSync(join(tmpdir(), "atomic-prewarm-debug-"));
+		tempDirs.push(agentDir);
+		vi.stubEnv("ATOMIC_CODING_AGENT_DIR", agentDir);
+		vi.stubEnv("ATOMIC_DEBUG", "1");
+		const { script, dir } = writeTwoRoleScript("process.stdin.resume();");
+		const prewarmedPid = await prewarmTwoRole(script, dir);
+		const prepared = await prepareRpcClientBootstrap(
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			300,
+		);
+		try {
+			await flushDebugLog();
+			const records = readFileSync(getDebugLogPath(), "utf8")
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line) as { event: string; data: { childPid?: number; waitedMs?: number } });
+			const silent = records.filter((record) => record.event === "prewarm-not-announced");
+			assert.equal(silent.length, 1, JSON.stringify(records));
+			assert.equal(silent[0]!.data.childPid, prewarmedPid);
+			assert.ok((silent[0]!.data.waitedMs ?? 0) >= 290, JSON.stringify(silent[0]));
+			const child = startEngineAfterWait(script, dir);
+			await vi.waitFor(() => assert.ok(existsSync(join(dir, "fresh-pid"))), {
+				timeout: ENGINE_START_OR_EXIT_WAIT_MS,
+			});
+			assert.equal(Number(readFileSync(join(dir, "fresh-pid"), "utf8")), child.pid);
+			await vi.waitFor(() => assert.equal(running(prewarmedPid), false), { timeout: ENGINE_START_OR_EXIT_WAIT_MS });
+		} finally {
+			vi.unstubAllEnvs();
+			await removePreparedRpcClientBootstrapAsync(prepared);
+		}
+	});
+
+	// A host that ends while it waits leaves no prewarmed child behind: its exit stops the child, and a host killed outright
+	// closes the child's stdin, on which a prewarmed engine exits.
+	test.each([
+		{
+			ending: "exits",
+			// A child that never reads its stdin: only the host's exit can stop it.
+			childBody: "setInterval(() => {}, 1000);",
+		},
+		{
+			ending: "is killed",
+			childBody: `await (await import(${JSON.stringify(new URL("../src/modes/interactive-engine/engine-prewarm.ts", import.meta.url).href)})).readPrewarmedEngineArgs();`,
+		},
+	])(
+		"a host that $ending while it waits for its prewarmed child leaves no child running",
+		async ({ ending, childBody }) => {
+			const { script, dir } = writeTwoRoleScript(childBody);
+			const host = join(dir, "host.mjs");
+			const prewarmModule = new URL("../src/modes/interactive-engine/engine-prewarm.ts", import.meta.url).href;
+			writeFileSync(
+				host,
+				`import { prewarmInteractiveEngine, waitForPrewarmedEngineReady } from ${JSON.stringify(prewarmModule)};\n` +
+					`prewarmInteractiveEngine([], { host: { stdinIsTTY: true, stdoutIsTTY: true, cpus: 8 }, launch: { command: "bun", args: [${JSON.stringify(script)}], cwd: ${JSON.stringify(dir)}, env: { ...process.env }, detached: ${JSON.stringify(process.platform !== "win32")} }, buildIdentity: "v1:0.0.0:host-build" });\n` +
+					`void waitForPrewarmedEngineReady(${ENGINE_START_OR_EXIT_WAIT_MS});\n` +
+					`setInterval(() => {}, 1000);\n` +
+					`if (${JSON.stringify(ending === "exits")}) setTimeout(() => process.exit(0), 300);\n`,
+			);
+			const hostProcess = spawn("bun", [host], { stdio: ["ignore", "ignore", "inherit"] });
+			children.push(hostProcess);
+			const pidFile = join(dir, "prewarmed-pid");
+			await vi.waitFor(() => assert.ok(existsSync(pidFile)), { timeout: ENGINE_START_OR_EXIT_WAIT_MS });
+			const prewarmedPid = Number(readFileSync(pidFile, "utf8"));
+			if (ending === "is killed") hostProcess.kill("SIGKILL");
+			await vi.waitFor(() => assert.equal(running(hostProcess.pid!), false), {
+				timeout: ENGINE_START_OR_EXIT_WAIT_MS,
+			});
+			await vi.waitFor(() => assert.equal(running(prewarmedPid), false), { timeout: ENGINE_START_OR_EXIT_WAIT_MS });
+		},
+	);
 
 	// The host's environment may change between the prewarm at its first line and the engine it settles on. A child
 	// started with any other value of any variable must not run as its engine.

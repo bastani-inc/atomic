@@ -1,3 +1,3 @@
 ### Fixed
 
-- On a busy machine, Atomic installed with a package manager (which runs on Node.js) no longer discards the engine it started early and starts a second one. When the early engine announced that it was ready while Atomic was still loading, Atomic now reads that announcement before it decides.
+- Atomic no longer starts a second engine beside the one it started early when the early one is slow to say it is ready, as on a busy machine. Atomic now waits for that engine until it announces itself, exits or fails, and starts a fresh one only if the early engine stays silent for 30 seconds. Before, it gave the early engine only 200 ms, and with Node.js (package-manager installs) it could miss an announcement that had already arrived.
