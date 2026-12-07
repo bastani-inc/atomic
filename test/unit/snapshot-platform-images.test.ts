@@ -16,6 +16,7 @@ import {
 	statfsSync,
 	statSync,
 	symlinkSync,
+	utimesSync,
 	writeFileSync,
 	writeSync,
 } from "node:fs";
@@ -611,6 +612,12 @@ describe("restoring over a worktree whose image is detached", () => {
 			writeFileSync(join(worktreeA, "package.json"), '{ "from": "a" }\n');
 			const first = await release(worktreeA);
 			assert.equal(first.saved, true, first.saved ? "" : first.error.message);
+			// The save recorded the image's stamp after detaching it. Its time moved since, as attaching and detaching it
+			// again would move it, so only the detached image's files can show it is untouched.
+			const detached = statSync(init.imagePath);
+			const earlier = new Date(detached.mtimeMs - 3_600_000);
+			utimesSync(init.imagePath, earlier, earlier);
+			assert.notEqual(statSync(init.imagePath).mtimeMs, detached.mtimeMs);
 			await newerFrom("b", '{ "from": "b" }\n');
 
 			// A's image is detached and untouched since its save: its files, read from a read-only attach, show the
