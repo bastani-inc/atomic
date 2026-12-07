@@ -118,50 +118,77 @@ function localVersion(key: string, st: LocalFileStat, contentSha256: string | un
 	return `"${localFileStamp(st)}-${contentSha256}"`;
 }
 
+type NonDataLocalVersionAttempt =
+	| { readonly kind: "ok"; readonly st: LocalFileStat; readonly etag: string }
+	| { readonly kind: "missing" }
+	| { readonly kind: "changed" };
+
+async function tryReadNonDataLocalVersionOnce(
+	key: string,
+	path: string,
+	signal?: AbortSignal,
+): Promise<NonDataLocalVersionAttempt> {
+	const noFollow = process.platform !== "win32" && typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
+	const nonBlock = process.platform !== "win32" && typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0;
+	let handle: Awaited<ReturnType<typeof open>>;
+	try {
+		handle = await open(path, constants.O_RDONLY | noFollow | nonBlock);
+	} catch (error) {
+		if (isErrno(error, "ENOENT", "ENOTDIR", "EISDIR", "ELOOP")) return { kind: "missing" };
+		throw error;
+	}
+	try {
+		const opened = await handle.stat({ bigint: true });
+		if (!opened.isFile()) return { kind: "missing" };
+		if (process.platform === "win32") {
+			const listed = await lstat(path, { bigint: true }).catch((error: unknown) => {
+				if (isErrno(error, "ENOENT", "ENOTDIR")) return undefined;
+				throw error;
+			});
+			if (listed === undefined || listed.isSymbolicLink() || !listed.isFile()) return { kind: "missing" };
+			if (listed.dev !== opened.dev || listed.ino !== opened.ino) return { kind: "changed" };
+		}
+		const hash = createHash("sha256");
+		const buffer = Buffer.alloc(VERSION_HASH_READ_BYTES);
+		for (let position = 0; ; ) {
+			signal?.throwIfAborted();
+			const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
+			if (bytesRead === 0) break;
+			hash.update(buffer.subarray(0, bytesRead));
+			position += bytesRead;
+		}
+		const st = await handle.stat({ bigint: true });
+		if (localFileStamp(opened) !== localFileStamp(st)) return { kind: "changed" };
+		return { kind: "ok", st, etag: localVersion(key, st, hash.digest("hex")) };
+	} finally {
+		await handle.close();
+	}
+}
+
 /**
  * The state and version of the regular file at `path`, which holds object `key`, or undefined when it is missing or isn't
- * a regular file. For an object other than a data object, its bytes are hashed through one handle, in pieces, and its
- * state is read from that handle, so both describe one file: a writer replaces an object by renaming a new file into
- * place. Nothing is opened before `lstat` shows a regular file; the open never follows a link (where the OS can refuse
- * one) or waits on a named pipe put there since, and the handle must be the file `lstat` saw. A path replaced between
- * the two is looked at again.
+ * a regular file. Data objects use `lstat` alone. For other objects, the file is opened directly (without following a
+ * link or waiting on a named pipe on POSIX, and verified against post-open `lstat` device/inode identity on Windows),
+ * then hashed and statted through that open handle; if the file changed while being opened or hashed, it is tried again.
  */
 async function readLocalVersion(
 	key: string,
 	path: string,
 	signal?: AbortSignal,
 ): Promise<{ readonly st: LocalFileStat; readonly etag: string } | undefined> {
-	for (let attempt = 0; attempt < 3; attempt += 1) {
+	if (isDataObjectKey(key)) {
 		const found = await lstat(path, { bigint: true }).catch((error: unknown) => {
 			if (isErrno(error, "ENOENT", "ENOTDIR")) return undefined;
 			throw error;
 		});
 		if (!found?.isFile()) return undefined;
-		if (isDataObjectKey(key)) return { st: found, etag: localVersion(key, found, undefined) };
-		let handle: Awaited<ReturnType<typeof open>>;
-		try {
-			handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
-		} catch (error) {
-			if (isErrno(error, "ENOENT", "ENOTDIR", "EISDIR", "ELOOP")) continue;
-			throw error;
-		}
-		try {
-			const opened = await handle.stat({ bigint: true });
-			if (!opened.isFile() || opened.dev !== found.dev || opened.ino !== found.ino) continue;
-			const hash = createHash("sha256");
-			const buffer = Buffer.alloc(VERSION_HASH_READ_BYTES);
-			for (let position = 0; ; ) {
-				signal?.throwIfAborted();
-				const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
-				if (bytesRead === 0) break;
-				hash.update(buffer.subarray(0, bytesRead));
-				position += bytesRead;
-			}
-			const st = await handle.stat({ bigint: true });
-			return { st, etag: localVersion(key, st, hash.digest("hex")) };
-		} finally {
-			await handle.close();
-		}
+		return { st: found, etag: localVersion(key, found, undefined) };
+	}
+	for (let attempt = 0; attempt < 3; attempt += 1) {
+		signal?.throwIfAborted();
+		const read = await tryReadNonDataLocalVersionOnce(key, path, signal);
+		if (read.kind === "ok") return { st: read.st, etag: read.etag };
+		if (read.kind === "missing") return undefined;
 	}
 	return undefined;
 }
