@@ -2379,7 +2379,12 @@ async function readLoopBacking(dir: string): Promise<{ readonly file?: string } 
 			backing =
 				(await readFile(`${node}/loop/backing_file`, "utf8").catch(missing)) ??
 				(await readFile(`${node}/../loop/backing_file`, "utf8").catch(missing));
-			if (backing === null) return device[1] === LOOP_MAJOR ? undefined : {};
+			if (backing === null) {
+				if (device[1] === LOOP_MAJOR) return undefined;
+				// A partition whose disk is a loop device, though no loop entry says which file holds it.
+				const disk = await readFile(`${node}/../dev`, "utf8").catch(missing);
+				return disk?.trim().startsWith(`${LOOP_MAJOR}:`) ? undefined : {};
+			}
 		}
 		return backing.trim().length > 0 ? { file: backing.trim() } : undefined;
 	} catch {

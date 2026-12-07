@@ -239,6 +239,11 @@ describe.runIf(process.platform === "linux")("room checks for an image folder st
 		stub.backing.set("/sys/dev/block/259:3/dev", "259:3");
 		stub.backing.set("/sys/dev/block/259:3/../loop/backing_file", join(outer, "disk.xfs"));
 		assert.equal(await mergedDiffRoom(folder, measured), 5 * 1024 * 1024, "a loop partition by its disk's entry");
+		// A partition of a loop device, though neither its own entry nor its disk's names the file.
+		stub.backing.delete("/sys/dev/block/259:3/../loop/backing_file");
+		stub.backing.set("/sys/dev/block/259:3/../dev", "7:9");
+		assert.equal(await mergedDiffRoom(folder, measured), undefined, "a loop partition with no backing file");
+		stub.backing.set("/sys/dev/block/259:3/../loop/backing_file", join(outer, "disk.xfs"));
 		stub.backing.delete("/sys/dev/block/259:3/dev");
 		assert.equal(await mergedDiffRoom(folder, measured), undefined, "a partition whose entry can't be seen");
 		// A partition of a loop device, named by its source.
