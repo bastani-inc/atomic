@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import type { createJiti } from "jiti";
+import { readTextFileSync } from "../../utils/read-text-file.ts";
 import type { TransformTemplate } from "./source-builtin-imports.js";
 import type { TransformedModule } from "./ts-source-specifiers.js";
 
@@ -49,7 +50,7 @@ export function readModuleSourceSync(filename: string): string | undefined {
 		return undefined;
 	}
 	try {
-		return fs.fstatSync(fd).isFile() ? fs.readFileSync(fd, "utf8") : undefined;
+		return fs.fstatSync(fd).isFile() ? readTextFileSync(fd) : undefined;
 	} catch {
 		return undefined;
 	} finally {

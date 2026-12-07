@@ -1,8 +1,9 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "fs";
+import { existsSync, readdirSync, statSync } from "fs";
 import { basename, dirname, join, resolve } from "path";
 import { CONFIG_DIR_NAME } from "../config.js";
 import { parseFrontmatter } from "../utils/frontmatter.ts";
 import { isPathWithin, resolvePath } from "../utils/paths.ts";
+import { readTextFileSync } from "../utils/read-text-file.ts";
 import type { ResourceDiagnostic } from "./diagnostics.ts";
 import { parseSlashCommand } from "./slash-commands.js";
 import { createSyntheticSourceInfo, type SourceInfo } from "./source-info.ts";
@@ -128,7 +129,7 @@ function loadTemplateFromFile(
 	const diagnostics: ResourceDiagnostic[] = [];
 	let rawContent: string;
 	try {
-		rawContent = readFileSync(filePath, "utf-8");
+		rawContent = readTextFileSync(filePath);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : "failed to read prompt template file";
 		diagnostics.push({ type: "warning", message, path: filePath });

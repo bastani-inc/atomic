@@ -34,7 +34,7 @@ export function readSharedStorageSetting(
 	try {
 		parsed =
 			processSelection === undefined || processSelection.length === 0
-				? (JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8")) as { storage?: JsonWireValue }).storage
+				? (JSON.parse(readFileSync(join(agentDir, "settings.json")).toString("utf8")) as { storage?: JsonWireValue }).storage
 				: JSON.parse(processSelection);
 	} catch {
 		return undefined;

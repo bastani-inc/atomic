@@ -6,10 +6,10 @@ import {
 	TUI_KEYBINDINGS,
 	KeybindingsManager as TuiKeybindingsManager,
 } from "@bastani/atomic-tui";
-import { readFileSync } from "fs";
 import { readFile } from "fs/promises";
 import { join } from "path";
 import { getAgentDir } from "../config.js";
+import { readTextFileSync } from "../utils/read-text-file.ts";
 import { stripBom } from "../utils/text.ts";
 
 export function useWindowsKeybindings(
@@ -344,7 +344,7 @@ function orderKeybindingsConfig(config: Record<string, unknown>): Record<string,
 
 function loadRawConfig(path: string): Record<string, unknown> | undefined {
 	try {
-		return parseRawConfig(readFileSync(path, "utf-8"));
+		return parseRawConfig(readTextFileSync(path));
 	} catch {
 		return undefined;
 	}

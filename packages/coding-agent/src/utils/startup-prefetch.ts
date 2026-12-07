@@ -1,10 +1,11 @@
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { availableParallelism, constants, setPriority, uptime } from "node:os";
 import { win32 } from "node:path";
 import { startupNodeOptions } from "@bastani/atomic-codemode/node-options";
 import { getAgentDir, isBunBinary, VERSION } from "../config.js";
 import { removeAtomicCredentials } from "../core/atomic-credential-variables.ts";
+import { readTextFileSync } from "./read-text-file.ts";
 import { isAbsoluteWindowsPath, resolveSafeWindowsKillCwdLexical, windowsDriveRoot } from "./windows-cwd.js";
 
 /** Options that make Node run code of the user's in every process it starts: a preload or a module loader. */
@@ -93,7 +94,7 @@ export function startStartupPrefetch(packageDir: string): void {
 	const marker = win32.join(resolvedAgentDir, STARTUP_FILES_READ_MARKER);
 	let markerText: string | undefined;
 	try {
-		markerText = readFileSync(marker, "utf8");
+		markerText = readTextFileSync(marker);
 	} catch {
 		// None yet: read them.
 	}

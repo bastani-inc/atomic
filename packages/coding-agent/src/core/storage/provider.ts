@@ -1,10 +1,11 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Jiti, JitiResolveOptions } from "jiti";
 import { createSessionCwdMatcherAsync } from "../../utils/canonical-path.ts";
 import { pathExists } from "../../utils/path-exists.ts";
+import { readTextFileSync } from "../../utils/read-text-file.ts";
 import { noteAtomicCredentialVariable } from "../atomic-credential-variables.ts";
 import type { SqliteDatabase, SqliteValue } from "./database.js";
 import {
@@ -190,7 +191,7 @@ function isNativeEsm(filename: string): boolean {
 	for (let directory = dirname(filename); ; directory = dirname(directory)) {
 		const manifest = join(directory, "package.json");
 		if (existsSync(manifest)) {
-			const { type } = JSON.parse(readFileSync(manifest, "utf8")) as { type?: string };
+			const { type } = JSON.parse(readTextFileSync(manifest)) as { type?: string };
 			return type === "module";
 		}
 		if (directory === dirname(directory)) return false;
@@ -235,7 +236,7 @@ function createAdapterImports(): AdapterImports {
 			if (!isNativeEsm(filename)) return wait(importer, filename, () => jiti.import<object>(id, options));
 			const evaluation = evaluations.get(filename);
 			if (evaluation === undefined) {
-				const source = readFileSync(filename, "utf8");
+				const source = readTextFileSync(filename);
 				const started = Promise.resolve().then(
 					() => jiti.evalModule(source, { filename, async: true, forceTranspile: true }) as Promise<object>,
 				);

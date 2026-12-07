@@ -1,9 +1,10 @@
-import { chmodSync, readFileSync, writeFileSync } from "fs";
+import { chmodSync, writeFileSync } from "fs";
 import { chmod, readFile, writeFile } from "fs/promises";
 import { join } from "path";
 import { FileAuthStorageBackend } from "./core/auth-storage-backends.ts";
 import { isLegacyEnvVarNameConfigValue } from "./core/resolve-config-value.ts";
 import { stripJsonComments } from "./utils/json.ts";
+import { readTextFileSync } from "./utils/read-text-file.ts";
 import { stripBom } from "./utils/text.ts";
 
 interface ConfigValueMigration {
@@ -69,9 +70,9 @@ function transformAuthJsonContent(content: string): {
 export function migrateAuthJsonConfigValues(agentDir: string): ConfigValueMigration[] {
 	const authPath = join(agentDir, "auth.json");
 	try {
-		if (transformAuthJsonContent(readFileSync(authPath, "utf-8")).nextContent === undefined) return [];
+		if (transformAuthJsonContent(readTextFileSync(authPath)).nextContent === undefined) return [];
 		return new FileAuthStorageBackend(authPath, []).withLock(() => {
-			const { migrations, nextContent } = transformAuthJsonContent(readFileSync(authPath, "utf-8"));
+			const { migrations, nextContent } = transformAuthJsonContent(readTextFileSync(authPath));
 			if (nextContent !== undefined) chmodSync(authPath, 0o600);
 			return { result: migrations, next: nextContent };
 		});
@@ -349,7 +350,7 @@ function transformModelsJsonContent(content: string): {
 export function migrateModelsJsonConfigValues(agentDir: string): ConfigValueMigration[] {
 	const modelsPath = join(agentDir, "models.json");
 	try {
-		const content = readFileSync(modelsPath, "utf-8");
+		const content = readTextFileSync(modelsPath);
 		const { migrations, nextContent } = transformModelsJsonContent(content);
 		if (nextContent === undefined) return [];
 		writeFileSync(modelsPath, nextContent, "utf-8");

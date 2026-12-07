@@ -1,10 +1,10 @@
-import { readFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { Value } from "@bastani/atomic-ai/utils/typebox/value";
 import { getAgentDir, getProjectConfigPaths } from "../config.js";
 import { interactiveEngineStartupEnv } from "../utils/interactive-engine-env.ts";
 import { resolvePath } from "../utils/paths.ts";
+import { readTextFileSync } from "../utils/read-text-file.ts";
 import { stripBom } from "../utils/text.ts";
 import { SettingsManager } from "./settings-manager.ts";
 import { deepMergeSettings } from "./settings-merge.js";
@@ -103,7 +103,7 @@ export function projectSettingsChooseSessionStorage(cwd: string, globalSettings:
 	for (const path of getProjectConfigPaths(cwd, "settings.json")) {
 		let text: string;
 		try {
-			text = readFileSync(path, "utf8");
+			text = readTextFileSync(path);
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
 			return true;

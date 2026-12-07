@@ -33,7 +33,7 @@ export function loadConfig(): ExtensionConfig {
 			if (fs.existsSync(configPath)) {
 				return withoutInvalidSessionStartTimeout(
 					withoutInvalidResumeInFlight(
-						JSON.parse(fs.readFileSync(configPath, "utf-8")) as ExtensionConfig,
+						JSON.parse(fs.readFileSync(configPath).toString("utf8")) as ExtensionConfig,
 						configPath,
 					),
 					configPath,

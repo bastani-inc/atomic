@@ -3,7 +3,7 @@
  * subcommand and option. Usage mistakes print one line and exit 2; failures print one line and exit 1.
  */
 
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -86,6 +86,7 @@ import {
 	UNUSABLE_STORAGE_ERROR_CODES,
 } from "../core/snapshots/types.js";
 import { projectTrust } from "../core/storage/storage-status.js";
+import { readTextFileSync } from "../utils/read-text-file.ts";
 import { realPathSync } from "../utils/real-path.ts";
 
 const HELP = `Usage:
@@ -1402,7 +1403,7 @@ function expectFileAt(raw: string, ranIn: string): string | undefined {
  */
 function parseExpectArg(raw: string, ranIn: string): unknown {
 	const file = expectFileAt(raw, ranIn);
-	const text = file !== undefined ? readFileSync(file, "utf8") : raw;
+	const text = file !== undefined ? readTextFileSync(file) : raw;
 	try {
 		return JSON.parse(text);
 	} catch {

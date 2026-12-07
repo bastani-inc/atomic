@@ -1,9 +1,10 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { installLifecycleTraceFromEnv, markLifecycleTiming } from "../core/lifecycle-timings.ts";
 import { ATOMIC_AI_AGENT } from "../utils/agent-attribution.ts";
 import { setInvokedSplitLauncherPath } from "../utils/invoked-split-launcher.js";
+import { readTextFileSync } from "../utils/read-text-file.ts";
 import { stripBom } from "../utils/text.ts";
 import { useBundledSqlite } from "./bundled-sqlite.js";
 import {
@@ -45,7 +46,7 @@ const appPath = join(dirname(process.execPath), "app.js");
 function readVersion(): string {
 	try {
 		const packageJsonPath = join(dirname(process.execPath), "package.json");
-		const pkg = JSON.parse(stripBom(readFileSync(packageJsonPath, "utf8"))) as { version?: unknown };
+		const pkg = JSON.parse(stripBom(readTextFileSync(packageJsonPath))) as { version?: unknown };
 		return typeof pkg.version === "string" ? pkg.version : "0.0.0";
 	} catch {
 		return "0.0.0";

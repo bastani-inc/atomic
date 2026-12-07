@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readTextFileSync } from "../../utils/read-text-file.ts";
 import type { SqliteDatabase } from "./database.js";
 import {
 	StorageConfigError,
@@ -356,7 +356,7 @@ export function readTeamTokenFile(
 ): string {
 	let text: string;
 	try {
-		text = readFileSync(path, "utf8");
+		text = readTextFileSync(path);
 	} catch (error) {
 		throw unreadableTokenFile(path, source, field, error as Error);
 	}

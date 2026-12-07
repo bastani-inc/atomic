@@ -81,7 +81,7 @@ function sleep(ms: number): Promise<void> {
 
 function readBrokerPid(agentDir: string): number | undefined {
 	try {
-		const pid = Number.parseInt(readFileSync(getBrokerPidPath(agentDir), "utf8").trim(), 10);
+		const pid = Number.parseInt(readFileSync(getBrokerPidPath(agentDir)).toString("utf8").trim(), 10);
 		return Number.isFinite(pid) ? pid : undefined;
 	} catch {
 		return undefined;

@@ -1,7 +1,7 @@
-import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { readTextFileSync } from "../../../utils/read-text-file.ts";
 import { stripBom } from "../../../utils/text.ts";
 
 const CONFIG_DIR = join(homedir(), ".config", "rpiv-ask-user-question");
@@ -45,7 +45,7 @@ export function loadedConfig(): AskUserQuestionConfig {
 function readConfigSync(): AskUserQuestionConfig {
 	let text: string;
 	try {
-		text = readFileSync(CONFIG_PATH, "utf-8");
+		text = readTextFileSync(CONFIG_PATH);
 	} catch {
 		return {};
 	}

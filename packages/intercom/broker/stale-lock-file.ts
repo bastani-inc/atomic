@@ -39,7 +39,7 @@ const PARKED_SUFFIX = /\.(\d+)\.[0-9a-f-]{36}\.(?:stale|new)$/;
 /** The file's content, or undefined when it is absent or cannot be read. */
 export function readFileOrUndefined(path: string): string | undefined {
   try {
-    return readFileSync(path, "utf-8");
+    return readFileSync(path).toString("utf8");
   } catch {
     return undefined;
   }

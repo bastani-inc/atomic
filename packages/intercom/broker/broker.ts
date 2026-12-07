@@ -2949,7 +2949,7 @@ class IntercomBroker {
     let lastHolderPid: string | undefined;
     let lastHolderStart: string | undefined;
     try {
-      const holder = JSON.parse(readFileSync(this.endedQueueHolderRecord(), "utf-8")) as {
+      const holder = JSON.parse(readFileSync(this.endedQueueHolderRecord()).toString("utf8")) as {
         storeId?: unknown;
         pid?: unknown;
         start?: unknown;
@@ -2965,7 +2965,7 @@ class IntercomBroker {
     const { pid, identity, generationBefore } = this.predecessor;
     if (pid !== undefined) return lastHolderStart === undefined || pid !== lastHolderPid || identity !== lastHolderStart;
     try {
-      const exit = JSON.parse(readFileSync(this.endedQueueCleanExitMarker(), "utf-8")) as {
+      const exit = JSON.parse(readFileSync(this.endedQueueCleanExitMarker()).toString("utf8")) as {
         readonly pid?: unknown;
         readonly generation?: unknown;
       };
@@ -3825,7 +3825,7 @@ class IntercomBroker {
   /** The pid file as the broker before this one left it: the pid it names, and the start identity it carries. */
   private readPidRecord(): { readonly pid?: string; readonly identity?: string } {
     try {
-      return readPidPublication(readFileSync(PID_PATH, "utf-8"));
+      return readPidPublication(readFileSync(PID_PATH).toString("utf8"));
     } catch {
       return {};
     }
@@ -3833,7 +3833,7 @@ class IntercomBroker {
 
   private readPidFile(): number | undefined {
     try {
-      const pid = Number.parseInt(readFileSync(PID_PATH, "utf-8").trim(), 10);
+      const pid = Number.parseInt(readFileSync(PID_PATH).toString("utf8").trim(), 10);
       return Number.isFinite(pid) ? pid : undefined;
     } catch {
       return undefined;

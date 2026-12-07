@@ -101,7 +101,7 @@ function readBrokerPidRecord(pidPath: string): { readonly pid: number; readonly 
 		const fd = openSync(pidPath, "r");
 		try {
 			const before = fstatSync(fd, { bigint: true });
-			const pid = Number.parseInt(readFileSync(fd, "utf8").trim(), 10);
+			const pid = Number.parseInt(readFileSync(fd).toString("utf8").trim(), 10);
 			const after = fstatSync(fd, { bigint: true });
 			if (before.mtimeNs !== after.mtimeNs || before.size !== after.size || !Number.isSafeInteger(pid))
 				return undefined;

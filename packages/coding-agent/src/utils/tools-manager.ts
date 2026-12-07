@@ -1,7 +1,7 @@
 import { createTimeoutSignal, sleepFor } from "@bastani/atomic-timers";
 import { execFile, spawnSync } from "child_process";
 import { createHash, randomUUID } from "crypto";
-import { type BigIntStats, existsSync, readdirSync, readFileSync, statSync } from "fs";
+import { type BigIntStats, existsSync, readdirSync, statSync } from "fs";
 import {
 	chmod,
 	lstat,
@@ -55,6 +55,7 @@ import {
 import { fetchWithRetry } from "./management-http.ts";
 import { pathExists } from "./path-exists.ts";
 import { getPiUserAgent } from "./pi-user-agent.ts";
+import { readTextFileSync } from "./read-text-file.ts";
 import { runVersionProbe } from "./version-probe.ts";
 import { windowsPowerShellEnvironment } from "./windows-powershell.ts";
 
@@ -1162,7 +1163,7 @@ export function getGitReleaseMarker(): GitReleaseMarker | undefined {
 /** The recorded marker; a missing, unreadable or corrupt one counts as an older release, so the install is redone. */
 function readReleaseMarker(layout: GitDistributionLayout): GitReleaseMarker | undefined {
 	try {
-		return JSON.parse(readFileSync(join(layout.root, GIT_RELEASE_MARKER), "utf-8")) as GitReleaseMarker;
+		return JSON.parse(readTextFileSync(join(layout.root, GIT_RELEASE_MARKER))) as GitReleaseMarker;
 	} catch {
 		return undefined;
 	}
@@ -1220,7 +1221,7 @@ function gitReleasesDir(): string {
 function selectedReleaseLayout(): GitDistributionLayout | undefined {
 	let name: string;
 	try {
-		name = readFileSync(join(gitReleasesDir(), GIT_SELECTED_RELEASE), "utf-8").trim();
+		name = readTextFileSync(join(gitReleasesDir(), GIT_SELECTED_RELEASE)).trim();
 	} catch (error) {
 		if (errnoCode(error) === "ENOENT" || errnoCode(error) === "ENOTDIR") return undefined;
 		throw new GitUnavailableError(

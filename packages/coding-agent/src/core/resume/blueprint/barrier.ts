@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync, unlinkSync } from "node:fs";
+import { unlinkSync } from "node:fs";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { readTextFileSync } from "../../../utils/read-text-file.ts";
 import type { ResumeTimings } from "../timings.ts";
 
 /** What a settled blueprint build leaves: what the agent is told, and what the user is told. */
@@ -291,7 +292,7 @@ function ownerAlive(pid: number): boolean {
 
 function readState(file: string): SharedBuildState | undefined {
 	try {
-		return JSON.parse(readFileSync(file, "utf8")) as SharedBuildState;
+		return JSON.parse(readTextFileSync(file)) as SharedBuildState;
 	} catch {
 		return undefined;
 	}

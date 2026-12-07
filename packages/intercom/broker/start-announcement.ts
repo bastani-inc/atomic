@@ -155,7 +155,7 @@ function parseBrokerStartAnnouncement(
 export function readBrokerStartAnnouncement(announcement: BrokerStartAnnouncement): AnnouncedBroker | undefined {
 	let text: string;
 	try {
-		text = readFileSync(announcement.path, "utf-8");
+		text = readFileSync(announcement.path).toString("utf8");
 	} catch {
 		return undefined;
 	}

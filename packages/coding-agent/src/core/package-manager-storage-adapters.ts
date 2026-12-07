@@ -1,8 +1,8 @@
-import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, extname, isAbsolute, join, resolve } from "node:path";
 import { pathExists as exists } from "../utils/path-exists.ts";
 import { isLocalPath, resolvePath } from "../utils/paths.ts";
+import { readTextFileSync } from "../utils/read-text-file.ts";
 import { stripBom } from "../utils/text.ts";
 import { getExistingGitInstallPathAsync } from "./package-manager-git.ts";
 import { getManifestFromPackageJson } from "./package-manager-manifest.ts";
@@ -87,7 +87,7 @@ export async function resolvePackageStorageAdapter(specifier: string, agentDir: 
 
 function readPackageJsonSync(root: string): { name?: string } | undefined {
 	try {
-		const value: object | null = JSON.parse(stripBom(readFileSync(join(root, "package.json"), "utf8")));
+		const value: object | null = JSON.parse(stripBom(readTextFileSync(join(root, "package.json"))));
 		return typeof value === "object" && value !== null ? value : undefined;
 	} catch {
 		return undefined;

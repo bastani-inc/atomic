@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { type Dirent, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { type Dirent, readdirSync, rmSync, statSync } from "node:fs";
 import { mkdir, rename, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { APP_NAME } from "../../config.js";
+import { readTextFileSync } from "../../utils/read-text-file.ts";
 import { claimFileAtomically } from "./file-identity.js";
 
 /** Free space inside a SQLite store below this is not worth a notice. */
@@ -64,7 +65,7 @@ function noticeText(notice: PendingNotice, platform: NodeJS.Platform): string {
 
 function readPending(path: string): PendingNotice | undefined {
 	try {
-		const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<PendingNotice>;
+		const parsed = JSON.parse(readTextFileSync(path)) as Partial<PendingNotice>;
 		return typeof parsed.location === "string" && typeof parsed.bytes === "number"
 			? { location: parsed.location, bytes: parsed.bytes }
 			: undefined;

@@ -34,7 +34,7 @@
  * with `codemode` exposure connects. A project value overrides the global one.
  */
 
-import { existsSync, promises as fsPromises, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, promises as fsPromises, mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { CONFIG_DIR_NAME } from "../../config.js";
 import {
@@ -52,6 +52,7 @@ import {
 } from "../../core/settings-storage.ts";
 import type { ShellEnvironmentPolicy } from "../../core/shell-environment-policy.ts";
 import { pathExists } from "../../core/tools/path-utils.ts";
+import { readTextFileSync } from "../../utils/read-text-file.ts";
 import { stripBom } from "../../utils/text.ts";
 
 export type {
@@ -252,7 +253,7 @@ function configFileFailed(path: string, error: unknown, state: McpConfigState): 
 function readConfigFileSync(path: string, scope: "global" | "project", state: McpConfigState): void {
 	let parsed: unknown;
 	try {
-		parsed = JSON.parse(stripBom(readFileSync(path, "utf8")));
+		parsed = JSON.parse(stripBom(readTextFileSync(path)));
 	} catch (error) {
 		configFileFailed(path, error, state);
 		return;
@@ -537,7 +538,7 @@ function editMcpServersSync(
 ): void {
 	assertNoPendingAsyncEdit(path);
 	const target = settingsFileTarget(resolve(path));
-	const text = existsSync(target) ? stripBom(readFileSync(target, "utf8")) : undefined;
+	const text = existsSync(target) ? stripBom(readTextFileSync(target)) : undefined;
 	const output = serializeEditedMcpServers(path, text, edit);
 	if (output === undefined) return;
 	mkdirSync(dirname(target), { recursive: true });

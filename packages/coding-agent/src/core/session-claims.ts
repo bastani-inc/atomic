@@ -10,23 +10,13 @@
  */
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import {
-	closeSync,
-	fstatSync,
-	fsyncSync,
-	linkSync,
-	mkdirSync,
-	openSync,
-	readFileSync,
-	renameSync,
-	rmSync,
-	writeSync,
-} from "node:fs";
+import { closeSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, renameSync, rmSync, writeSync } from "node:fs";
 import { link, mkdir, open, rename, rm, utimes } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { canonicalizePathAsync } from "../utils/canonical-path.ts";
+import { readTextFileSync } from "../utils/read-text-file.ts";
 import { realPathAsync, realPathSync } from "../utils/real-path.ts";
 import {
 	prepareTakeoverMutex,
@@ -102,7 +92,7 @@ function readClaim(path: string): ReadClaim | undefined {
 		const fd = openSync(path, "r");
 		try {
 			ageMs = Date.now() - fstatSync(fd).mtimeMs;
-			text = readFileSync(fd, "utf8");
+			text = readTextFileSync(fd);
 		} finally {
 			closeSync(fd);
 		}

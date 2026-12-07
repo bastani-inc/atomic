@@ -101,7 +101,7 @@ export const systemSources = (
 	directoryHeld?: () => boolean,
 ): HostIdentitySources => ({
 	platform: process.platform,
-	readFile: (path) => readFileSync(path, "utf8"),
+	readFile: (path) => readFileSync(path).toString("utf8"),
 	readLink: (path) => readlinkSync(path),
 	run: async (command, args) => {
 		const file = hostCommandPath(command);

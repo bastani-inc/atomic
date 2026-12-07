@@ -1,6 +1,7 @@
 import path from "node:path";
-import { existsSync, readFileSync } from "fs";
+import { existsSync } from "fs";
 import { readFile } from "fs/promises";
+import { readTextFileSync } from "./read-text-file.ts";
 
 export interface VersionParts {
 	major: number;
@@ -206,7 +207,7 @@ export function parseChangelog(changelogPath: string): ChangelogEntry[] {
 	}
 
 	try {
-		const content = readFileSync(changelogPath, "utf-8");
+		const content = readTextFileSync(changelogPath);
 		const entries = parseChangelogContent(content);
 		cachedChangelogByPath.set(changelogPath, entries);
 		return [...entries];

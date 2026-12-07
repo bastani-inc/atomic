@@ -1,4 +1,4 @@
-import { type BigIntStats, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { type BigIntStats, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import {
@@ -20,6 +20,7 @@ import {
 
 export { HOLDER_TEMP_STALE_MS, lockHolderPath, prepareTakeoverMutex };
 
+import { readTextFileSync } from "../utils/read-text-file.ts";
 import { processStartToken, processStartTokenAsync } from "./process-start-token.js";
 import { renameReplacing, renameReplacingAsync } from "./rename-retry.ts";
 
@@ -147,7 +148,7 @@ export async function clearLockHolderAsync(lockPath: string, lockId?: string): P
 
 function readHolderRecord(lockPath: string): LockHolderRecord | undefined {
 	try {
-		return parseHolderRecord(readFileSync(lockHolderPath(lockPath), "utf8"));
+		return parseHolderRecord(readTextFileSync(lockHolderPath(lockPath)));
 	} catch {
 		return undefined;
 	}

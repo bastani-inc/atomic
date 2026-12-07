@@ -47,7 +47,7 @@ function commitFaultTarget(): string | undefined {
 	const value = process.env[BROKER_COMMIT_FAILS_FOR_ENV];
 	if (value === undefined || !value.startsWith("file:")) return value;
 	try {
-		return readFileSync(value.slice("file:".length), "utf8").trim();
+		return readFileSync(value.slice("file:".length)).toString("utf8").trim();
 	} catch {
 		return undefined;
 	}

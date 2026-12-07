@@ -8,7 +8,6 @@ import {
 	mkdirSync,
 	opendirSync,
 	readdirSync,
-	readFileSync,
 	realpathSync,
 	renameSync,
 	rmSync,
@@ -36,6 +35,7 @@ import { basename, dirname, isAbsolute, join, normalize, parse, posix, relative,
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { memoizeAsync } from "../../utils/memoize-async.js";
+import { readTextFileSync } from "../../utils/read-text-file.ts";
 import { fileGenerationOf, learnCreationTime, learnCreationTimeSync, legacyFileGenerationOf } from "./creation-time.js";
 import type { SqliteDatabase } from "./database.js";
 import type { StorageInputSelection, StorageSettingsSelection } from "./selection.js";
@@ -318,7 +318,7 @@ const syncIo: StorageIo = {
 			return false;
 		}
 	},
-	readFile: (path) => readFileSync(path, "utf8"),
+	readFile: (path) => readTextFileSync(path),
 	readdir: (path) => readdirSync(path),
 	listDirectory: (path, limit) => {
 		const directory = opendirSync(path);

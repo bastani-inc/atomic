@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { createJiti } from "jiti";
+import { readTextFileSync } from "../../utils/read-text-file.ts";
 
 type CreateJiti = typeof createJiti;
 type JitiTransform = NonNullable<NonNullable<Parameters<CreateJiti>[1]>["transform"]>;
@@ -315,7 +316,7 @@ function storedForm({ code, imports }: TransformedModule): string {
 function readCached(file: string): TransformedModule | undefined {
 	let stored: string;
 	try {
-		stored = fs.readFileSync(file, "utf8");
+		stored = readTextFileSync(file);
 	} catch {
 		return undefined;
 	}

@@ -4,11 +4,12 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { type LongTimeout, setLongTimeout } from "@bastani/atomic-timers";
 import { getAgentDir } from "../../config.js";
 import { parseJsonFileContent } from "../../utils/json.ts";
+import { readTextFileSync } from "../../utils/read-text-file.ts";
 import { prepareLockTakeover } from "../lock-holder.js";
 import { resolvePackageStorageAdapter } from "../package-manager-storage-adapters.js";
 import { selectSessionStorageWithSettings } from "../session-storage.js";
@@ -282,7 +283,7 @@ function reusableTokenFile(
 	if (path === undefined || !isJoinTokenFile(path, agentDir)) return undefined;
 	let stored: string;
 	try {
-		stored = readFileSync(path, "utf8");
+		stored = readTextFileSync(path);
 	} catch (error) {
 		// Documented fallback, visible as `token: "new"` in the result: a token file that cannot be read is not reused.
 		if (error instanceof Error) return undefined;
