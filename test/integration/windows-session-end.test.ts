@@ -3,7 +3,13 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "vitest";
 import { removeTempRootReleasingBroker } from "../helpers/detached-broker.js";
-import { prepareAgentDir, prepareInstalledPackage, readRecords } from "../helpers/event-loop-guard-fixture.js";
+import {
+	delayOf,
+	type LogRecord,
+	prepareAgentDir,
+	prepareInstalledPackage,
+	readRecords,
+} from "../helpers/event-loop-guard-fixture.js";
 import { fileExistsSync, makeTempDirectory, moduleDir, readTextSync } from "../helpers/runtime.js";
 import { type EndedSessionRun, runUntilSessionEnded } from "../helpers/windows-session-end.js";
 
@@ -17,6 +23,15 @@ const ENDLESS_HANDLER_WORK_MS = 10 * CLI_TIMEOUT_MS;
 const SESSION_ENDED_EXIT_CODE = 0xc000013a;
 /** How long Windows waits for a program at the end of the session before it says the program keeps it waiting. */
 const WINDOWS_SESSION_END_WAIT_MS = 5_000;
+/** The longest Atomic's own shutdown runs once Windows says the session ends. */
+const CONSOLE_CLOSED_SHUTDOWN_MS = WINDOWS_SESSION_END_WAIT_MS - 1_000;
+/**
+ * Headroom on a loaded Windows runner for timer scheduling, ending the engine, and writing the shutdown record at exit.
+ * Kept strictly below the 6 s lost-terminal bound (`ENGINE_SHUTDOWN_GRACE_MS + 1_000`) so dropping the session-end
+ * bound still fails. Post-JS process teardown (`ExitProcess` after `WM_ENDSESSION` has already returned) can push
+ * `exitedAfterMs` past 5 s under load while Windows itself only waits for `heldMs` (< 5 s).
+ */
+const EXIT_HEADROOM_MS = 1_500;
 /** WS_EX_APPWINDOW: a window with it gets a taskbar button even when it is not visible. */
 const WS_EX_APPWINDOW = 0x40000;
 /** Longer than a killed process takes to be gone, however loaded the machine. */
@@ -32,6 +47,7 @@ interface ShutdownRecord {
 interface EndedSession {
 	readonly run: EndedSessionRun;
 	readonly calls: readonly ShutdownRecord[];
+	readonly records: readonly LogRecord[];
 	readonly enginePid: number;
 }
 
@@ -100,7 +116,8 @@ export default (pi) => {
 			readyProcessExitMs: PROCESS_GONE_MS,
 			directory: root,
 		});
-		const engine = readRecords(eventLoopLog).find((record) => record.type === "start" && record.role === "engine");
+		const records = readRecords(eventLoopLog);
+		const engine = records.find((record) => record.type === "start" && record.role === "engine");
 		assert.ok(engine?.type === "start", `the session ran in an engine process\n${run.screen}`);
 		const calls = fileExistsSync(shutdown)
 			? readTextSync(shutdown, "utf8")
@@ -108,10 +125,30 @@ export default (pi) => {
 					.filter((line) => line.length > 0)
 					.map((line) => JSON.parse(line) as ShutdownRecord)
 			: [];
-		return { run, calls, enginePid: engine.pid };
+		return { run, calls, records, enginePid: engine.pid };
 	} finally {
 		await removeTempRootReleasingBroker(root, agentDir);
 	}
+}
+
+/**
+ * Atomic ended itself within its 4 s session-end shutdown bound (with headroom for timer and exit-handler work under
+ * load, strictly below the 6 s lost-terminal bound), and its window returned from WM_ENDSESSION(TRUE) within Windows's
+ * 5 s wait.
+ */
+function assertExitedWithinBound(ended: EndedSession): void {
+	assert.notEqual(ended.run.exitedAfterMs, undefined, "Atomic did not exit before the wait expired");
+	const shutdown = delayOf(ended.records, "host", "shutdown");
+	const session = delayOf(ended.records, "host", "session");
+	assert.ok(
+		shutdown,
+		`Atomic did not end itself: it exited ${ended.run.exitedAfterMs} ms after the session ended, ${session ? `${session.durationMs} ms into its session, after its shutdown began` : "before its shutdown began"}`,
+	);
+	assert.ok(
+		shutdown.durationMs < CONSOLE_CLOSED_SHUTDOWN_MS + EXIT_HEADROOM_MS,
+		`Atomic exited ${shutdown.durationMs} ms after its shutdown began (${ended.run.exitedAfterMs} ms after the session ended, window held ${ended.run.heldMs} ms)`,
+	);
+	assert.ok(ended.run.heldMs < WINDOWS_SESSION_END_WAIT_MS, `the window kept Windows waiting ${ended.run.heldMs} ms`);
 }
 
 // Only Windows ends a user's session by asking its top-level windows; Linux and macOS send SIGHUP or SIGTERM, which
@@ -139,14 +176,7 @@ describe.skipIf(process.platform !== "win32")("the end of the Windows session", 
 				`the handler ran once, in the engine, after the session ended\n${ended.run.screen}`,
 			);
 			assert.equal(ended.run.exitCode, SESSION_ENDED_EXIT_CODE, ended.run.screen);
-			assert.ok(
-				ended.run.exitedAfterMs !== undefined && ended.run.exitedAfterMs < WINDOWS_SESSION_END_WAIT_MS,
-				`Atomic exited ${ended.run.exitedAfterMs} ms after the session ended`,
-			);
-			assert.ok(
-				ended.run.heldMs < WINDOWS_SESSION_END_WAIT_MS,
-				`the window kept Windows waiting ${ended.run.heldMs} ms`,
-			);
+			assertExitedWithinBound(ended);
 			assert.equal(ended.run.readyProcessExited, true, "the engine outlived Atomic");
 		},
 		CLI_TIMEOUT_MS * 2 + 10_000,
@@ -159,14 +189,7 @@ describe.skipIf(process.platform !== "win32")("the end of the Windows session", 
 
 			assert.deepEqual(ended.calls, [{ pid: ended.enginePid, reason: "quit", fromSignal: true, finished: false }]);
 			assert.equal(ended.run.exitCode, SESSION_ENDED_EXIT_CODE, ended.run.screen);
-			assert.ok(
-				ended.run.exitedAfterMs !== undefined && ended.run.exitedAfterMs < WINDOWS_SESSION_END_WAIT_MS,
-				`Atomic exited ${ended.run.exitedAfterMs} ms after the session ended`,
-			);
-			assert.ok(
-				ended.run.heldMs < WINDOWS_SESSION_END_WAIT_MS,
-				`the window kept Windows waiting ${ended.run.heldMs} ms`,
-			);
+			assertExitedWithinBound(ended);
 			assert.equal(ended.run.readyProcessExited, true, "the engine outlived Atomic");
 		},
 		CLI_TIMEOUT_MS * 2 + 10_000,

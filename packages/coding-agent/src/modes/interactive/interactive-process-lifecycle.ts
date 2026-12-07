@@ -124,12 +124,14 @@ function terminalEnded(mode: InteractiveModeBase, notice: TerminalEndNotice): vo
 	if (notice.kind === "console-closed") {
 		if (ending.consoleClosed) return;
 		ending.consoleClosed = true;
-		setTimeout(
-			() => mode.emergencyTerminalExit(),
-			Math.max(CONSOLE_CLOSED_SHUTDOWN_MS - Math.max(0, notice.closedMsAgo), 0),
-		);
-		// The terminal is gone with the console: that loss goes through the mode's own handler, as any other does.
-		mode.handleTerminalLost();
+		const elapsedMs = Number.isNaN(notice.closedMsAgo) ? 0 : Math.max(0, notice.closedMsAgo);
+		const deadline = performance.now() + Math.max(CONSOLE_CLOSED_SHUTDOWN_MS - elapsedMs, 0);
+		try {
+			// The terminal is gone with the console: that loss goes through the mode's own handler, as any other does.
+			mode.handleTerminalLost();
+		} finally {
+			setTimeout(() => mode.emergencyTerminalExit(), Math.max(deadline - performance.now(), 0));
+		}
 		return;
 	}
 	if (ending.terminalLost) return;
