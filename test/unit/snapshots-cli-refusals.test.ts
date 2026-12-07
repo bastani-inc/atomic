@@ -731,6 +731,26 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		assert.equal(created.stdout, "created base base-1 (xfs-raw, 2.0 KiB stored, cached at /cache/base.img)");
 	});
 
+	it("base create names the repository it checks out without its credentials, query or fragment", async () => {
+		restore.baseProgress = [{ phase: "checking-out" }];
+		const base = { baseId: "base-2", imageFormat: "xfs-raw", compactBytes: 2048 };
+		restore.outcome = { base, localBasePath: "/cache/base.img", reused: false };
+		for (const [repo, shown] of [
+			[
+				"https://user:s3cret-password@example.com/team/r.git?sig=s3cret-sig#s3cret",
+				"https://example.com/team/r.git",
+			],
+			["https::https://user:s3cret-password@example.com/r.git", "the repository"],
+			["https::https://example.com/r.git?sig=s3cret-sig", "the repository"],
+			["git@example.com:team/r.git?token=s3cret-token", "git@example.com:team/r.git"],
+		] as const) {
+			const created = await run(["base", "create", "--repo", repo, "--ref", "main"]);
+			assert.equal(created.code, 0, created.stderr);
+			assert.equal(created.stderr, `Checking out ${shown} at main...`);
+			assert.doesNotMatch(created.stderr, /s3cret/u);
+		}
+	});
+
 	it("a save that fell back to comparing every block says so in plain words, and how to restore elsewhere", async () => {
 		restore.saveOutcomes = [
 			{

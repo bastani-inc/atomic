@@ -25,7 +25,7 @@ import {
 	snapshotStorageError,
 	toOpenSnapshotObjectStoreOptions,
 } from "../core/snapshot-storage/index.js";
-import { verifyLocalBaseCache } from "../core/snapshots/base-image.js";
+import { displayedBaseRepoUrl, verifyLocalBaseCache } from "../core/snapshots/base-image.js";
 import {
 	changeFolderCommand,
 	checkpointSnapshotBase,
@@ -1453,7 +1453,10 @@ async function runSnapshotsSubcommand(
 					env: context.env,
 					...(asJson
 						? {}
-						: { onProgress: (step: SnapshotBaseProgress) => errOut(baseProgressLine(step, repoUrl, ref)) }),
+						: {
+								onProgress: (step: SnapshotBaseProgress) =>
+									errOut(baseProgressLine(step, displayedBaseRepoUrl(repoUrl), ref)),
+							}),
 					cli: {
 						...(storageOverride ? { storage: storageOverride } : {}),
 						...(credFileOverride ? { credentialFile: credFileOverride } : {}),
