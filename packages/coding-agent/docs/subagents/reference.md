@@ -197,7 +197,7 @@ The following table lists every `subagent` tool parameter and its scope:
 | `context` | Launch | Optional. `"fresh"` or `"fork"`. If omitted and any requested agent has `defaultContext: "fork"`, the entire launch runs forked. |
 | `worktree` | Launch | Optional. `true` (parallel mode only: isolated temporary Git worktrees) or `{ branch, base?, path? }` (single or parallel: permanent named worktree). |
 | `concurrency` | Parallel launch | Optional. The maximum concurrent tasks for this batch, overriding `parallel.concurrency`. |
-| `group` | Launch or task | Optional. A named Intercom group string, or `true`, `"true"`, or `"auto"` for one shared auto-generated universally unique identifier (UUID) group. |
+| `group` | Launch or task | Optional. A named Intercom group string, or `true`, `"true"`, or `"auto"` for one shared auto-generated universally unique identifier (UUID) group per launch call. Defaults to the launching session's current group (after an Intercom `join`, the group joined last). The launching session isn't added to the group; launch and `status` results report it as `intercomGroup`. Under a host-set Intercom [reach policy](/intercom/reference#reach-policies), the group is the session's home group or a subgroup of it. |
 | `heartbeatMs` | Launch or task | Optional. The heartbeat interval in milliseconds (`0` disables; minimum `60000`). Per-task value wins over top-level. |
 | `model` | Single launch or task | Optional. A concrete model override (`provider/id[:effort]`) or `"auto"`. |
 | `skill` | Single launch or task | Optional. A skill override: comma-separated string, string array, `true` (agent default), or `false` (disable). |
@@ -210,6 +210,25 @@ The following table lists every `subagent` tool parameter and its scope:
 | `artifacts` | Launch | Optional. If true, writes `*_input.md`, `*_output.md`, and `*_meta.json` (`includeJsonl` defaults `false`) under `<session-dir>/subagent-artifacts/` (or a private temporary directory for sessionless runs), auto-cleaned every 24 hours after 7 days. If false, skips artifacts and deletes transient `progress.md` on exit. Default: `true`. |
 | `maxOutput` | Launch | Optional. The output truncation limits `{ bytes?, lines? }`. Defaults to `{ bytes: 204800, lines: 5000 }` (200 KiB / 5,000 lines), prepending `[TRUNCATED: showing first ... - full output at ...]`. |
 | `control` | Launch | Optional. Per-run overrides for any `config.json` `control.*` field (including `progressScores`). |
+
+### Launch and status results {#launch-and-status-results}
+
+Launch results and `status` results identify each subagent by the following fields:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `childId` | string | The subagent's permanent ID, `<runId>:<index>` (for example `1a2b3c4d:0`). The same across every run, resume, and restart. Pass it to `status`, `pause`, `quit`, and `resume`. |
+| `taskId` | string | The ID of one run of the subagent (for example `task-1-0-2`). A resume, a wake, or a relaunch after a restart starts a new run with a new `taskId`. `wait` takes it and reports only that run. |
+| `intercomTarget` | string | The subagent's Intercom address (for example `subagent-codebase-analyzer-1a2b3c4d-1`). Present when the subagent has Intercom. |
+| `intercomGroup` | string | The Intercom group the subagent registered in. Present when the subagent has Intercom and its launch passed `group` or inherited a group the launching session joined (or a host reach policy set). When `intercomTarget` is present and this field is absent, the subagent joined the launching session's own home group. |
+
+Each surface reports them as follows:
+
+- **Direct launch.** The JSON result has `childId`, `intercomTarget`, and `intercomGroup` at the top level, and `taskId` under `observation`.
+- **Script launch.** Each entry of `tasks` has `childId`, `taskId`, `intercomTarget`, and `intercomGroup`, plus `agent` and `state`.
+- **Direct `status` with an `id`.** A **Children** section lists one line per subagent the `id` names: `childId`, `agent`, state (`starting` while its start is under way, which for a new subagent lasts until its first turn starts, then `running`, `finishing`, `released`, `awaiting-resume`, `completed`, `failed`, `cancelled`, or `gone`), current `taskId`, `intercomTarget`, `intercomGroup`, and the `resume` call when it can be resumed. The section reads the saved records, so it answers while the subagent starts and after you reopen the session. A subagent that reopens its saved session (a resume or a wake) is `running` once that session is set up. Without a background task host (see [Subagent children in the SDK](/sdk#subagent-children)), a subagent is `starting` only while it waits for a concurrency slot. `status` without an `id` omits this section.
+- **Script `status`.** Each entry of `children` has the four fields, plus `agent`, `state`, and `resumable` (with `resumeCall` when resumable).
+- **Script `pause`, `quit`, and `resume`.** Each entry of `children` has the four fields and the subagent's state after the call. `resume` reports the new `taskId`, which the direct `resume` result also names.
 
 ### Deprecated and legacy tool parameters
 

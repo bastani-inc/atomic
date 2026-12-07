@@ -47,7 +47,7 @@ Three pieces work together when Atomic orchestrates multi-step work:
 - **Subagent:** A separate background session assigned one focused job, such as checking Linux installation steps.
 - **Codemode:** Short JavaScript steps that call Atomic tools. One step can launch background jobs, and a later step can act on their results. Run `/tools` if `codemode` or `subagent` isn't available.
 
-The following script starts two independent reviews in one parallel batch and stores their task metadata for later steps:
+The following script starts two independent reviews in one parallel batch and stores their launch entries for later steps:
 
 ```js
 const launch = await tools.subagent({
@@ -71,14 +71,14 @@ The launch call returns at admission with one entry per subagent:
     "childId": "a1b2c3d4:0",
     "agent": "codebase-analyzer",
     "state": "admitted",
-    "intercomTarget": "subagent-codebase-analyzer-a1b2c3d4-0"
+    "intercomTarget": "subagent-codebase-analyzer-a1b2c3d4-1"
   },
   {
     "taskId": "task-1-0-3",
     "childId": "a1b2c3d4:1",
     "agent": "codebase-analyzer",
     "state": "admitted",
-    "intercomTarget": "subagent-codebase-analyzer-a1b2c3d4-1"
+    "intercomTarget": "subagent-codebase-analyzer-a1b2c3d4-2"
   }
 ]
 ```
@@ -87,9 +87,10 @@ Each field in the launch response serves a specific purpose:
 
 - `agent`: The role assigned to the job.
 - `state`: Whether the job started (`admitted`), is waiting for a slot (`queued`), or was rejected (`refused`, with a `reason`).
-- `taskId`: The handle shown in `/tasks` and passed to `wait`.
-- `childId`: The persistent subagent session ID used to pause, stop, or resume the subagent, including after reopening the main session.
-- `intercomTarget`: The exact address other sessions use to message this subagent over [Intercom](/intercom).
+- `childId`: The subagent's permanent ID. Store it, and pass it to `status`, `pause`, `quit`, and `resume`, including after you reopen the main session.
+- `taskId`: The ID of the subagent's current run, shown in `/tasks` and passed to `wait`. The subagent gets a new task ID each time it starts again (see [Track subagents across runs](#track-subagents-across-runs)).
+- `intercomTarget`: The exact address other sessions use to message this subagent over [Intercom](/intercom). Never send Intercom messages to a `taskId`.
+- `intercomGroup`: The Intercom group the subagent joined, when the launch passed `group` or the main session had joined a group. After `group: true`, the main session isn't in this group (see [Message subagents in another group](#message-subagents-in-another-group)). The preceding entries have an `intercomTarget` but no `intercomGroup` because their subagents joined the main session's own home group. A subagent without an `intercomTarget` has no Intercom, so it has neither field.
 
 A launch response only confirms admission, not success. Wait for the completion notice, or check `/tasks` or the [agent panel](/background-tasks#the-agent-panel), and confirm that every required subagent settles and passes your checks.
 
@@ -98,21 +99,26 @@ A launch response only confirms admission, not success. Wait for the completion 
 Follow these rules when writing codemode orchestration snippets:
 
 - **Batch parallel launches explicitly.** Atomic doesn't merge separate `tools.subagent()` calls inside one script. Pass `tasks: [...]` to run jobs in parallel.
-- **Wait on an existing `taskId` instead of relaunching.** When a later step needs a result immediately, pass `action: "wait"` with `id` (codemode rejects the legacy `runId` alias). `budgetMs` sets the wait window in milliseconds (default `30000` ms; both `2000` and `"2000"` wait up to two seconds). Use a `// @options` comment to set per-script [codemode options](/codemode) such as `timeout_ms`:
+- **Wait on the current `taskId` instead of relaunching.** When a later step needs a result immediately, read the subagent's current `taskId` from `status`, then pass it to `action: "wait"` as `id` (codemode rejects the legacy `runId` alias). `budgetMs` sets the wait window in milliseconds (default `30000` ms; both `2000` and `"2000"` wait up to two seconds). Use a `// @options` comment to set per-script [codemode options](/codemode) such as `timeout_ms`:
 
   ```js
   // @options: {"timeout_ms": 10000}
-  const task = load("guide-review").find((t) => t.taskId);
-  if (!task) return "No review was started.";
+  const saved = load("guide-review")?.find((t) => t.childId);
+  if (!saved) return "No review was started.";
+  const { children } = await tools.subagent({
+    action: "status",
+    id: saved.childId,
+  });
+  if (!children[0]?.taskId) return children[0];
   return await tools.subagent({
     action: "wait",
-    id: task.taskId,
+    id: children[0].taskId,
     budgetMs: 2000,
   });
   ```
 
 - **Keep delegation one level deep.** Only the main session launches subagents. If a subagent finds follow-up work, it reports back so the main session can launch the next batch.
-- **Coordinate peers through Intercom groups.** Pass `group: true` to give a batch its own shared [Intercom](/intercom) group, or reuse a named `group` across launches. Address each peer by its exact `intercomTarget`, not its `taskId`. Keep independent reviewers ungrouped until each reaches an independent verdict.
+- **Coordinate peers through Intercom groups.** Pass `group: true` to give a batch its own shared [Intercom](/intercom) group, or reuse a named `group` across launches. Address each peer by its exact `intercomTarget`, not its `taskId`. The main session isn't added to these groups (see [Message subagents in another group](#message-subagents-in-another-group)). Keep independent reviewers ungrouped until each reaches an independent verdict.
 - **Track long runs with progress files.** Pass `progress: true` to give a long-running writer an isolated `progress.md` outside your checkout. Progress notes help with handoffs, not as proof that checks passed.
 - **Stop subagents explicitly.** Ending a wait or hitting a script timeout leaves launched subagents running. To stop a subagent, call `quit` with its `childId` (both `pause` and `quit` report `result.status: "paused"` on settled non-released waits):
 
@@ -124,14 +130,79 @@ Follow these rules when writing codemode orchestration snippets:
 
   - `CHILD_ID`: The `childId` value returned at launch (for example `a1b2c3d4:0`).
 
+## Track subagents across runs
+
+A subagent keeps one `childId` for its whole life, but each time it starts again it runs as a new task with a new `taskId`. A subagent starts again when you resume it, when it wakes from [waiting on a long-running call](/subagents#released-subagents) or from an Intercom message, and when Atomic relaunches it after you reopen the main session. Task numbers also restart in each Atomic process, so an old `taskId` can't identify a subagent after a restart.
+
+Follow these rules to keep track of a subagent:
+
+- **Store `childId`, not `taskId`.** `status`, `pause`, `quit`, and `resume` all take the `childId`.
+- **Refresh `taskId` before you wait again.** After a `wait` returns a settled result, and after a wake, a `resume`, or a restart, call `status` with the `childId` and replace the stored `taskId` with the one it returns.
+- **Check `status` before you resume or relaunch.** A settled result for an earlier `taskId` doesn't mean the subagent stopped: a wake may already run it under a newer task. Resume a subagent only when `status` shows `resumable: true` and its work still needs doing. A `released` subagent wakes by itself, so leave it. Never launch a second subagent for the same work.
+- **Expect `wait` to report one run.** A `wait` on an earlier `taskId` reports that run's own result. It never follows the subagent to a newer task. When the subagent already runs again, a settled script `wait` adds `currentTaskId` and `currentState`. When a wake or a reopened session starts that newer run, the main session also gets a notice that names the new `taskId` and the one it replaces (see [Released subagents](/subagents#released-subagents)). A `resume` you call adds no notice: its result names both task IDs.
+
+The following script reads where each stored subagent stands now and saves its current `taskId`:
+
+```js
+const saved = load("guide-review") ?? [];
+const { children } = await tools.subagent({ action: "status" });
+const current = saved.flatMap(({ childId }) =>
+  children.filter((child) => child.childId === childId),
+);
+store("guide-review", current);
+return current.map(({ childId, state, taskId }) => ({ childId, state, taskId }));
+```
+
+Each entry in `children` has the same `childId`, `taskId`, `intercomTarget`, and `intercomGroup` fields as a launch entry, plus `state` and `resumable`. A `resumable` entry includes the exact `resumeCall` to pass back to `tools.subagent`.
+
+## Message subagents in another group
+
+By default, subagents join the main session's current Intercom group, so you and they can message each other directly. When you pass `group: true`, Atomic creates a new group for the subagents of that launch call. When you pass a `group` name, the subagents join that group. Atomic doesn't add the main session to either group.
+
+The following table lists which messages pass between the main session and a subagent in a group the main session hasn't joined:
+
+| Message | Without joining the group |
+| --- | --- |
+| The subagent's `contact_supervisor` questions and updates | Arrive in the main session. |
+| Your answer to its question with `intercom({ action: "reply", ... })` | Delivered. |
+| Completion notices | Arrive in the main session. |
+| `subagent({ action: "resume", id, message })` for a paused or finished subagent | Delivered as its next prompt. |
+| Your `intercom` `send` or `ask` to the subagent | Up to 3 messages within 30 minutes of the subagent's latest message to you. Refused otherwise. |
+| The subagent's `intercom` `send` or `ask` to you | Up to 3 messages within 30 minutes of your latest message to it. Refused otherwise. |
+
+To message such a subagent freely, join its group:
+
+1. Read the group from `intercomGroup` in the launch or `status` result.
+2. Join the group with a direct `intercom` tool call (codemode scripts can't join or leave groups):
+
+   ```js
+   intercom({ action: "join", group: "INTERCOM_GROUP" });
+   ```
+
+   Replace `INTERCOM_GROUP` with the `intercomGroup` value, for example `f82b1934-e28c-4990-85dd-8e60c6d428ac`.
+
+3. Send your message to the subagent's `intercomTarget`.
+
+Confirm that the join result lists the group under `Memberships`, and that the send reports the message as sent.
+
+Joining adds a membership; the main session stays in its other groups. Subagents you launch later without a `group` join the group you joined most recently. To keep later subagents in your original group, pass `group` explicitly, or leave the group when you no longer need it with `intercom({ action: "leave", group: "INTERCOM_GROUP" })`.
+
+When an SDK host gives the main session an Intercom [reach policy](/intercom/reference#reach-policies), different rules apply:
+
+- Its subagents' groups are the main session's home group or subgroups of it, and the main session reaches them without joining.
+- The main session never uses return paths.
+- The main session can join only its home group and the groups its host lists as reachable. Knowing a group's name doesn't let it join a group outside that reach.
+
+Supervisor questions and your replies to them work the same way under a reach policy.
+
 ## What survives interruption
 
 Subagents are saved sessions; codemode scripts aren't checkpointed programs. If Atomic closes or restarts mid-run, know what survives:
 
 - **Running subagents relaunch automatically.** Reopening the original main session relaunches subagents that were running. Paused and quit subagents stay awaiting manual resume in `/tasks` or through `tools.subagent({ action: "resume", id: "<childId>" })` unless you change `resumeInFlight` in [subagent `config.json`](/subagents/reference#subagent-config-json-reference).
 - **Forks and unsaved sessions don't restore subagents.** Forking a session (`/fork` or `--fork`) never restores the original session's subagents. Sessions started with `--no-session` aren't saved, so their subagents can't be restored after exit.
-- **Codemode store values persist per branch on success.** Save small handoff state—task IDs, round counts, and next checks—with [the codemode store](/codemode#store-values). `store()` writes persist only when the script finishes without throwing or timing out, even though admitted subagents keep running.
-- **Reconcile before relaunching.** After a restart, run `await tools.subagent({ action: "status" })` and match `children` against stored `childId` values before starting new work. Collect settled results, resume paused work that is still needed, and inspect `/tasks`, chat, and modified files before repeating side effects.
+- **Codemode store values persist per branch on success.** Save small handoff state—child IDs, round counts, and next checks—with [the codemode store](/codemode#store-values). `store()` writes persist only when the script finishes without throwing or timing out, even though admitted subagents keep running.
+- **Reconcile before relaunching.** After a restart, run `await tools.subagent({ action: "status" })`, match `children` against stored `childId` values, and replace stored task IDs with the ones `status` returns before starting new work. Collect settled results, resume paused work that is still needed, and inspect `/tasks`, chat, and modified files before repeating side effects.
 
 ## Troubleshoot orchestration
 
@@ -141,6 +212,10 @@ The following table lists common issues when coordinating multi-step work and ho
 | --- | --- | --- |
 | `Use id instead of runId in subagent scripts.` | Codemode scripts reject the legacy `runId` alias. | Pass `id: "<taskId>"` (for `wait`) or `id: "<childId>"` (for `pause`, `quit`, `resume`, or `status`). |
 | A subagent keeps running after a wait or script timeout | Ending a wait or timing out a script never stops an admitted subagent. | Check `/tasks` or wait again on the same `taskId`; call `tools.subagent({ action: "quit", id: "<childId>" })` to stop it. |
+| `wait` reports a released, paused, or cancelled result, but `/tasks` shows the subagent running | The `taskId` names an earlier run; the subagent runs again under a newer task. | Call `tools.subagent({ action: "status", id: "<childId>" })` and wait on the `taskId` it returns. Don't resume or relaunch it. |
+| `<target> is live in group <group>; join it to send` | The subagent is in an Intercom group the main session hasn't joined, for example after `group: true`. | Run `intercom({ action: "join", group: "<intercomGroup>" })`, then send again. |
+| `Group "<group>" is outside this session's Intercom reach` | The host gave the main session a reach policy, and the group isn't its home group or one of its reachable groups. | Don't join. Under a reach policy, the main session already reaches its own subagents' groups; ask the SDK host to add any other group to `reachable`. |
+| `<target> is outside your intercom groups and its return path has closed` | The subagent's group doesn't include the main session, and more than 30 minutes passed since its latest message to you, or you already sent it 3 messages. | Run `intercom({ action: "join", group: "<intercomGroup>" })`, then send again. |
 | `load(...)` returns `undefined` after a failed script | `store()` writes discard if the script throws or hits `timeout_ms`. | Run `await tools.subagent({ action: "status" })` to recover the running `childId` and `taskId` values before launching again. |
 | `codemode` or `subagent` tool is unavailable | The session excluded one of those tools. | Run `/tools` to check active tools, and verify `--tools`, `--exclude-tools`, or `defaultTools` in settings. |
 

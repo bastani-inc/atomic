@@ -275,6 +275,8 @@ export interface SubagentRunControlChild {
 	/** The task now running the child (`resume`), or the task that was stopped (`pause`, `quit`). */
 	readonly taskId?: string;
 	readonly intercomTarget?: string;
+	/** The Intercom group the child registers in: sessions outside it reach the child only as `intercom` allows. */
+	readonly intercomGroup?: string;
 	readonly childSessionId?: string;
 	readonly childSessionFile?: string;
 }

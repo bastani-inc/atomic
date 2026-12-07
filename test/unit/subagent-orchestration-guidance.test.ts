@@ -36,8 +36,8 @@ test("model overrides use the configured catalog, never credentials or invented 
 });
 
 test("children coordinate directly in their inherited group and can reach their supervisor across groups", () => {
-	assert.match(guidance, /inherit the launching session's group across single, parallel, and follow-up work/);
-	assert.match(guidance, /contact_supervisor available for cross-group escalation/);
+	assert.match(guidance, /inherit this session's Intercom group across single, parallel, and follow-up work/);
+	assert.match(guidance, /contact_supervisor always reaches you across groups/);
 	assert.match(guidance, /Default to peer-to-peer \(swarm\)/);
 	assert.match(
 		guidance,
@@ -50,4 +50,25 @@ test("children coordinate directly in their inherited group and can reach their 
 		/for very complex work or when the user asks for heavy parallelism, run hundreds or thousands of agents/,
 	);
 	assert.match(guidance, /self-organize into teams .* and coordinate peer-to-peer/);
+});
+
+test("a group: true launch leaves the parent outside the children's group until it joins", () => {
+	assert.match(
+		guidance,
+		/group: true gives one launch call's children a new group of their own, which you are not in/,
+	);
+	assert.match(guidance, /intercom\(\{ action: "join", group: intercomGroup \}\)/);
+	assert.match(guidance, /after an intercom join, the group joined last/);
+});
+
+test("the parent keeps childId as the child's handle and treats taskId as one attempt", () => {
+	for (const phrase of [
+		"childId (<runId>:<index>) never changes: use it for status, pause, quit and resume, also after a restart",
+		"taskId names one attempt",
+		"wait observes only the attempt it names, never a newer one",
+		'call subagent({ action: "status", id: childId }) and replace the stored taskId before you wait again',
+		"Never resume or relaunch a child just because an earlier attempt settled",
+		"Send Intercom messages to its intercomTarget, never to a taskId",
+	])
+		assert.ok(guidance.includes(phrase), phrase);
 });

@@ -61,7 +61,7 @@ function heartbeatSchema(scope: string) {
 
 const GroupSchema = Type.Union([Type.String(), Type.Boolean()], {
 	description:
-		"Intercom group for spawned children. A named string joins that group; boolean `true` or the trimmed, case-insensitive string sentinel `true`/`auto` auto-generates one shared UUID group per parallel set. The names `true` and `auto` are reserved; use a different literal group name. Defaults to the launching session's group. Only applied when the child has intercom access; contact_supervisor still reaches the supervisor across groups.",
+		"Intercom group for spawned children. A named string joins that group; boolean `true` or the trimmed, case-insensitive string sentinel `true`/`auto` auto-generates one shared UUID group per parallel set. The names `true` and `auto` are reserved; use a different literal group name. Defaults to the launching session's current group. With true or a name the launching session is not added: launch and status name the group as intercomGroup. Under a host-set Intercom reach policy the group is the session's home group or a subgroup of it. Only applied when the child has intercom access; contact_supervisor still reaches the supervisor across groups.",
 });
 
 const NamedWorktreeSchema = Type.Object(
@@ -181,7 +181,7 @@ export const SubagentParams = Type.Object(
 		id: Type.Optional(
 			Type.String({
 				description:
-					"Required for action='wait' (the task id a launch returned, which starts with task-) and 'resume', and for 'pause'/'quit' unless all is true; optional for 'status' (run id or prefix). pause/resume/quit also take the child id <runId>:<index>, its Intercom name, or a single-child run id. Not used by launches.",
+					"Required for action='wait' (a task id, which starts with task-; the wait observes only that attempt) and 'resume', and for 'pause'/'quit' unless all is true; optional for 'status'. status, pause, resume and quit take the child id <runId>:<index> (durable; prefer it); pause/resume/quit also take any task id the child ran as, its Intercom name, or a single-child run id. Not used by launches.",
 			}),
 		),
 		runId: Type.Optional(
