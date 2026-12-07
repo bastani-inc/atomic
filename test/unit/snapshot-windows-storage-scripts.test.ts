@@ -18,6 +18,7 @@ import {
 	createWindowsStorageStandIn,
 	emptyModel,
 	imageDisk,
+	installPowerShellShim,
 	pwshExecutable,
 	STAND_IN_SID,
 	type WindowsStorageModel,
@@ -67,6 +68,9 @@ function accessPaths(standIn: WindowsStorageStandIn, disk: number, partition = 2
 	return found?.partitions.find((p) => p.PartitionNumber === partition)?.AccessPaths ?? [];
 }
 
+/** Five sequential PowerShell 7 starts and state-save loops under load. */
+const STAND_IN_SHIM_STOP_TIMEOUT_MS = 120_000;
+
 pwshTest("the stand-in for Windows' storage commands", () => {
 	test("keeps its model whole for a reader while its PowerShell saves the model again and again", async () => {
 		const standIn = standInWith((model) => {
@@ -108,6 +112,109 @@ pwshTest("the stand-in for Windows' storage commands", () => {
 		assert.deepEqual(broken, []);
 		assert.equal(standIn.read().processes.length, 2_000);
 	}, 120_000);
+
+	test.skipIf(process.platform === "win32")(
+		"waits for its PowerShell child to exit before the shim exits on SIGTERM",
+		async () => {
+			for (let attempt = 0; attempt < 5; attempt++) {
+				const standIn = standInWith((model) => {
+					model.processes = Array.from({ length: 2_000 }, (_, i) => ({
+						ProcessId: 1_000 + i,
+						Name: `p${i}.exe`,
+						ExecutablePath: `C:\\Windows\\p${i}.exe`,
+					}));
+				});
+				const uninstall = installPowerShellShim(standIn);
+				const shimPath = join(standIn.dir, "bin", "powershell.exe");
+				const child = spawn(
+					shimPath,
+					[
+						"-NoProfile",
+						"-NonInteractive",
+						"-Command",
+						"Save-FakeState (Read-FakeState); Write-Output ('PID:' + $PID); [Console]::Out.Flush(); while ($true) { Save-FakeState (Read-FakeState) }",
+					],
+					{ stdio: ["ignore", "pipe", "pipe"] },
+				);
+				let childSpawned = false;
+				let childDone = false;
+				child.once("spawn", () => {
+					childSpawned = true;
+				});
+				const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+					child.once("exit", (code, signal) => {
+						childDone = true;
+						resolve({ code, signal });
+					});
+					child.on("error", (error: NodeJS.ErrnoException) => {
+						if (childSpawned || child.pid !== undefined || error.syscall === "kill") return;
+						childDone = true;
+						resolve({ code: null, signal: null });
+					});
+				});
+				try {
+					const pwshPid = await new Promise<number>((resolve, reject) => {
+						let out = "";
+						let err = "";
+						let settled = false;
+						const onData = (chunk: Buffer): void => {
+							out += chunk.toString("utf8");
+							const match = /^PID:(\d+)$/mu.exec(out);
+							if (match && !settled) {
+								settled = true;
+								child.stdout?.off("data", onData);
+								child.off("error", onError);
+								child.off("exit", onEarlyExit);
+								resolve(Number(match[1]));
+							}
+						};
+						const onError = (error: Error): void => {
+							if (settled) return;
+							settled = true;
+							reject(error);
+						};
+						const onEarlyExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+							if (settled) return;
+							settled = true;
+							reject(new Error(`shim exited before reporting PID (code=${code}, signal=${signal}): ${err}`));
+						};
+						child.stdout?.on("data", onData);
+						child.stderr?.on("data", (chunk: Buffer) => {
+							err += chunk.toString("utf8");
+						});
+						child.once("error", onError);
+						child.once("exit", onEarlyExit);
+					});
+					assert.ok(pwshPid > 1, `expected child pid > 1, got ${pwshPid}`);
+					child.kill("SIGTERM");
+					const status = await exited;
+					assert.equal(status.code, 1);
+					let stillAlive = false;
+					try {
+						process.kill(pwshPid, 0);
+						stillAlive = true;
+					} catch (error) {
+						const code = (error as NodeJS.ErrnoException).code;
+						assert.equal(code, "ESRCH", `expected pwsh pid ${pwshPid} to be reaped, got ${code}`);
+					}
+					assert.equal(
+						stillAlive,
+						false,
+						`pwsh pid ${pwshPid} was still alive after shim exited (attempt ${attempt + 1})`,
+					);
+					standIn.dispose();
+					assert.equal(existsSync(standIn.dir), false);
+				} finally {
+					if (!childDone && child.exitCode === null && child.signalCode === null) {
+						child.kill("SIGTERM");
+						await exited;
+					}
+					uninstall();
+				}
+			}
+		},
+		STAND_IN_SHIM_STOP_TIMEOUT_MS,
+	);
 });
 
 pwshTest("the Windows script that creates a worktree image", () => {

@@ -373,13 +373,15 @@ function global:Get-CimInstance {
     foreach ($d in $s.disks) { if ((Test-FakeDiskPresent $s $d) -and ($null -eq $number -or $d.Number -eq $number)) { ConvertTo-FakeDisk $d } }
     return
   }
-  Write-FakeCall 'Get-CimInstance' @('Win32_Process')
   $delays = @($s.processListingDelaysMs)
+  $delayMs = 0
   if ($delays.Count -gt 0) {
+    $delayMs = [int]$delays[0]
     $s.processListingDelaysMs = @($delays | Select-Object -Skip 1)
     Save-FakeState $s
-    if ([int]$delays[0] -gt 0) { [System.Threading.Thread]::Sleep([int]$delays[0]) }
   }
+  Write-FakeCall 'Get-CimInstance' @('Win32_Process')
+  if ($delayMs -gt 0) { [System.Threading.Thread]::Sleep($delayMs) }
   foreach ($p in $s.processes) { $o = [pscustomobject]$p; if ($p.CreationDate) { $o.CreationDate = [datetime]::FromFileTimeUtc([long]$p.CreationDate) }; $o }
 }
 function global:Get-CimAssociatedInstance {
@@ -662,7 +664,7 @@ export function createWindowsStorageStandIn(model: WindowsStorageModel = emptyMo
 			}
 			return { exitCode: res.status ?? -1, stdout: res.stdout, stderr: res.stderr };
 		},
-		dispose: () => rmSync(dir, { recursive: true, force: true }),
+		dispose: () => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }),
 	};
 	standIn.write(model);
 	return standIn;
@@ -684,16 +686,26 @@ export function installPowerShellShim(standIn: WindowsStorageStandIn): () => voi
 		[
 			'import { spawn } from "node:child_process";',
 			'import { appendFileSync } from "node:fs";',
+			"let stopped = false;",
+			"let spawned = false;",
+			"let exited = false;",
+			"let child;",
+			"const stop = () => {",
+			"  stopped = true;",
+			"  if (child === undefined || exited) { process.exit(1); return; }",
+			'  child.kill("SIGKILL");',
+			"};",
+			'for (const name of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(name, stop);',
 			"const args = process.argv.slice(2);",
 			`appendFileSync(${JSON.stringify(standIn.logFile)}, "powershell.exe\\n");`,
 			'const script = args[args.indexOf("-Command") + 1];',
 			`const rewrites = ${JSON.stringify(SCRIPT_REWRITES)};`,
 			"const patched = rewrites.reduce((text, [from, to]) => text.replaceAll(from, to), script);",
-			`const child = spawn(${JSON.stringify(pwshExecutable)}, ["-NoProfile", "-NonInteractive", "-Command", \`. '${standIn.preludeFile}'; \${patched}\`], { stdio: "inherit", env: { ...process.env, ...${JSON.stringify(standIn.env)} } });`,
+			`child = spawn(${JSON.stringify(pwshExecutable)}, ["-NoProfile", "-NonInteractive", "-Command", \`. '${standIn.preludeFile}'; \${patched}\`], { stdio: "inherit", env: { ...process.env, ...${JSON.stringify(standIn.env)} } });`,
 			`const timer = setTimeout(() => { process.stderr.write("PowerShell 7 didn't finish the script within ${POWERSHELL_RUN_TIMEOUT_MS / 1000} s\\n"); child.kill("SIGKILL"); }, ${POWERSHELL_RUN_TIMEOUT_MS});`,
-			'for (const name of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(name, () => { child.kill("SIGKILL"); process.exit(1); });',
-			'child.on("error", (error) => { process.stderr.write("PowerShell 7 couldn\'t start: " + error.message + "\\n"); process.exit(1); });',
-			'child.on("exit", (code) => { clearTimeout(timer); process.exit(code ?? 1); });',
+			'child.once("spawn", () => { spawned = true; });',
+			'child.on("error", (error) => { if (spawned || child.pid !== undefined || error?.syscall === "kill") { process.stderr.write("PowerShell 7 couldn\'t be stopped: " + error.message + "\\n"); return; } exited = true; clearTimeout(timer); if (!stopped) process.stderr.write("PowerShell 7 couldn\'t start: " + error.message + "\\n"); process.exit(1); });',
+			'child.on("exit", (code) => { exited = true; clearTimeout(timer); process.exit(stopped ? 1 : (code ?? 1)); });',
 		].join("\n"),
 	);
 	writeFileSync(shim, `#!/bin/sh\nexec node "${shimScript}" "$@"\n`);
