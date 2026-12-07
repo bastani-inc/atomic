@@ -206,6 +206,7 @@ describe("publishing a base from a read-only descriptor", () => {
 			);
 			const basesDir = join(sandbox.storeDir, "bases");
 			assert.deepEqual(existsSync(basesDir) ? readdirSync(basesDir) : [], []);
+			assert.equal(existsSync(join(sandbox.storeDir, "data")), false);
 		},
 	);
 

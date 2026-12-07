@@ -1484,6 +1484,8 @@ export async function publishSnapshotBaseFromDescriptor(
 		const image = { source: { fd: options.fd }, rawSha256: rawHash.sha256, imageBytes: rawHash.size, format };
 
 		const existing = await readBaseRefFromStore(store, baseId, options.signal);
+		// Checked again right before the image is packed, since the lookup above waited on storage.
+		await assertUnchanged();
 		if (existing !== undefined) {
 			const base = await reusePublishedBase(store, existing, image, workDir, options.signal);
 			await assertUnchanged();
