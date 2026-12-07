@@ -49,6 +49,7 @@ does, with the reason. Paths are under `packages/coding-agent/src/`.
 - on and storage: changing the `"cli"` source or the `"snapshots.storage"` field of a refused storage URL to `""` can't change behaviour because both commands print the error's code, summary and hint, which don't name the source or field, and neither command has `--json`.
 - on: changing `canonicalStorage !== undefined ? { storage: canonicalStorage } : {}` to always pass `storage` can't change behaviour because `setSnapshotStorageSettings` leaves the saved storage as it is when the patch's storage is `undefined`.
 - base fetch: changing `action === "fetch" ? args[2] : undefined` to `args[2]` can't change behaviour because the base ID is read only on the fetch path.
+- the host base steps: changing `error instanceof SnapshotsUsageError` to `true` can't change behaviour because the top-level handler then prints the same line or JSON for the error, reports a stop the same way the subcommand's own report does, and exits with the same code.
 - host save `--json-events`: changing `event.attestation !== undefined` to `true` can't change behaviour because `JSON.stringify` leaves out an `undefined` attestation.
 - head: changing `report.snapshotId ?? "none"` can't change behaviour because a saved head with no snapshot ID returns earlier.
 - rollback: changing `intoDir === undefined ? args : withoutFlag(args, "--into")` to always call `withoutFlag` can't change behaviour because it returns the arguments unchanged when `--into` isn't there.
