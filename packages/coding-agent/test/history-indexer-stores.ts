@@ -159,3 +159,5 @@ export function search(
 export async function coverageOf(store: SessionStore, id: string) {
 	return store.searchIndex!.coverage(id, HISTORY_TEXT_FORMAT);
 }
+
+export const WIDE_BUDGET = { bytes: 8_000_000, rows: 50_000_000, timeMs: 120_000 };
