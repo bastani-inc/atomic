@@ -476,7 +476,7 @@ export function decryptSnapshotPayload(
 	).toString("hex");
 	if (writtenKeyId !== ourKeyId) {
 		mismatch(
-			`Snapshot object "${key}" was encrypted with the key whose key ID is ${writtenKeyId}, but this storage was opened with the key whose key ID is ${ourKeyId}`,
+			`Snapshot object "${key}" was encrypted with the key whose key ID is ${writtenKeyId}, but ${storageUrl} was opened with the key whose key ID is ${ourKeyId}`,
 			`${supplyTheKey(keySetting, ownKeySetting)}. A key ID names a key without revealing it.`,
 		);
 	}

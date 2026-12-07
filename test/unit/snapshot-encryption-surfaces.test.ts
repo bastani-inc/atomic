@@ -508,6 +508,10 @@ describe("a base store with its own key", () => {
 		if (underWrongKey.status !== "conversation-only") throw new Error("unreachable");
 		assert.equal(underWrongKey.error?.code, "invalid-setting", underWrongKey.message);
 		assert.ok(underWrongKey.message.includes(baseKeyId), underWrongKey.message);
+		assert.ok(
+			underWrongKey.message.includes(`but ${pathToFileURL(baseDir).toString()} was opened with`),
+			underWrongKey.message,
+		);
 		assert.ok(underWrongKey.message.includes("baseEncryption.keyFile"), underWrongKey.message);
 		// A base store under its own key, opened without one, is refused saying to pass the base store's key.
 		const { baseEncryption: _baseKey, ...withoutBaseKey } = snapshots;
