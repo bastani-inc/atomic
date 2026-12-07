@@ -53,7 +53,7 @@ This README covers the following topics:
 - [Programmatic usage](#programmatic-usage)
 - [Philosophy](#philosophy)
 - [CLI reference](#cli-reference)
-- [Troubleshooting](#troubleshooting)
+- [Troubleshoot common issues](#troubleshooting)
 - [Contribute and develop](#contribute-and-develop)
 - [License](#license)
 - [See also](#see-also)
@@ -743,7 +743,9 @@ Shell commands (`bash` and `powershell`) receive an execution-time session snaps
 
 ---
 
-## Troubleshooting
+<a id="troubleshooting"></a>
+
+## Troubleshoot common issues
 
 Use these checks to resolve common installation, authentication, and trust issues:
 
