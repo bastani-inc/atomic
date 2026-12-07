@@ -32,6 +32,7 @@ const execFileAsync = promisify(execFile);
 // On Windows, spawning a fresh Bun process per test under parallel integration shards can spend ~500-1000 ms on cold
 // HTTP client setup before the mock server sees the request, so Windows uses 2 s (still 10x under REQUEST_TIMEOUT_MS).
 const IDLE_MS = process.platform === "win32" ? 2000 : 1000;
+const IDLE_TEXT = process.platform === "win32" ? "2 seconds" : "1 second";
 const TIMER_TOLERANCE_MS = 50;
 const REQUEST_TIMEOUT_MS = 20_000;
 const TEST_TIMEOUT_MS = 60_000;
@@ -652,7 +653,7 @@ describe("snapshot storage stalled transfers", () => {
 			assert.ok(error instanceof SnapshotStoreError, `expected SnapshotStoreError, got ${String(error)}`);
 			assert.equal(error.code, "unreachable");
 			assert.equal(error.retryable, true);
-			assert.match(error.message, /sent and received nothing for 1 second/u);
+			assert.ok(error.message.includes(`sent and received nothing for ${IDLE_TEXT}`), error.message);
 			assert.match(error.message, /snapshots\.tuning\.idleTimeoutMs/u);
 			assert.equal(server.seen.get, 2);
 			assertGivenUpAfterIdle(await lifetimes(server.stalledResponseMs, 0, 2), "each stalled response");
