@@ -390,7 +390,7 @@ The following stay as they were:
 
 A trim can't be undone. A `history://` search still finds what each trimmed result kept, but not what was removed.
 
-Trimming works on SQLite and PostgreSQL session stores. On PostgreSQL, the `VACUUM (ANALYZE)` that follows makes the freed space reusable for later writes. Upgrade every machine that opens this store to 0.11.0 before trimming tool output on PostgreSQL. Until then, `--trim-tool-output` refuses with exit code `3`, changes nothing, and names the session or build that blocks it. On JSONL and in-memory storage, the command refuses `--trim-tool-output` with exit code `3` and changes nothing.
+Trimming works on SQLite and PostgreSQL session stores. On PostgreSQL, the `VACUUM (ANALYZE)` that follows makes the freed space reusable for later writes. Upgrade every machine that opens this store to 0.11.0 before trimming tool output on PostgreSQL. If the cleanup sees an older schema or an open session from a build older than 0.11.0 before it trims anything, `--trim-tool-output` refuses with exit code `3`, changes nothing, and names what blocks it; if one appears after earlier batches have already been trimmed, it stops with exit code `1`, reports what it already trimmed (with `kind: "stopped"` in `--json`), and leaves later sessions untouched. On JSONL and in-memory storage, the command refuses `--trim-tool-output` with exit code `3` and changes nothing.
 
 1. See what it would trim. A dry run changes nothing:
 

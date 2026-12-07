@@ -1354,22 +1354,23 @@ describe.skipIf(postgresSkipReason !== undefined)("atomic storage cleanup --trim
 					assert.deepEqual((await store.load("idle-target")).entries, before);
 				}
 
-				// Database-supplied session ID, build, and host strings are sanitized and bounded on stderr.
+				// Database-supplied session ID, build, and host strings are sanitized (no terminal controls, Unicode line or
+				// paragraph separators, or bidi overrides) and bounded on stderr.
 				await admin.query(`DELETE FROM "${STORE_SCHEMA}".session_open`);
 				await insertMarker(
-					"evil\x1b[31m\nid",
+					"evil\x1b[31m\u2028\u202e\nid",
 					"ctrl-tok",
-					`bad\x1b[2J\r\n${"x".repeat(200)}`,
+					`bad\x1b]0;title\x07\x1b[2J\u2029\u2066\u2069\r\n${"x".repeat(200)}`,
 					3,
 					0,
-					"host\x07\nline2",
+					"host\x07\u061c\u200f\nline2",
 				);
 				const sanitized = await cleanup(named, ["--trim-tool-output", "90", "--yes"]);
 				assert.equal(sanitized.code, 3, sanitized.err);
 				assert.doesNotMatch(
 					sanitized.err,
-					/[\x00-\x1f\x7f-\x9f]/,
-					`raw controls leaked: ${JSON.stringify(sanitized.err)}`,
+					/[\x00-\x1f\x7f-\x9f\u2028\u2029\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/,
+					`raw controls/separators/bidi leaked: ${JSON.stringify(sanitized.err)}`,
 				);
 				assert.ok(sanitized.err.length < 500, `diagnostic was not bounded: ${sanitized.err.length}`);
 

@@ -92,10 +92,14 @@ export function isBuildOlderThanPostgresTrim(
 const MAX_REFUSAL_FIELD_CHARS = 80;
 const MAX_REFUSAL_HOLDERS = 10;
 
-/** Renders database-supplied diagnostic text as bounded single-line text without terminal control sequences. */
+/**
+ * Renders database-supplied diagnostic text as bounded single-line text without terminal control sequences, Unicode
+ * line/paragraph separators, or bidirectional formatting controls.
+ */
 function safeDiagnosticText(value: string, maxChars = MAX_REFUSAL_FIELD_CHARS): string {
-	const withoutAnsi = value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
-	const cleaned = withoutAnsi.replace(/[\x00-\x1f\x7f-\x9f]+/g, " ").trim();
+	const withoutAnsi = value.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "").replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
+	const withoutBidi = withoutAnsi.replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "");
+	const cleaned = withoutBidi.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, " ").trim();
 	if (cleaned.length === 0) return "<empty>";
 	return cleaned.length <= maxChars ? cleaned : `${cleaned.slice(0, maxChars - 1)}…`;
 }
