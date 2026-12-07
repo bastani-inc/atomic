@@ -33,6 +33,7 @@ import {
 	quoteShellWord,
 	type SnapshotMountController,
 	snapshotStatus,
+	WORKTREE_NOT_SET_UP,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { type StandInMountHelper, startStandInMountHelper } from "../helpers/stand-in-mount-helper.js";
 
@@ -2371,6 +2372,84 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		assert.deepEqual(await cli(ws, ["head"], { env }), {
 			code: 1,
 			out: ["head: unsaved (chain c1, store head gen 2)"],
+			err: [],
+		});
+	});
+
+	test("head never says saved for a folder that init, restore or a save didn't set up, and exits 1 with no chain", async () => {
+		const ws = newWorkspace("atomic-cli-head-not-set-up-");
+		const env = { ...ws.env, ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_STORAGE: ws.storageUrl };
+		const fresh = ws.worktree("never-set-up");
+		mkdirSync(fresh, { recursive: true });
+		writeFileSync(join(fresh, "notes.txt"), "never set up\n");
+		const notSetUp = (stored: string) => ({
+			code: 1,
+			out: [`head: unknown (chain c1, ${stored}): ${WORKTREE_NOT_SET_UP}`],
+			err: [],
+		});
+		assert.deepEqual(await cli(ws, ["head", "--chain", "c1"], { cwd: fresh, env }), notSetUp("nothing saved yet"));
+		const nothingStored = await cli(ws, ["head", "--json", "--chain", "c1"], { cwd: fresh, env });
+		assert.equal(nothingStored.code, 1);
+		assert.deepEqual(json(nothingStored), {
+			saved: false,
+			snapshotId: null,
+			chain: "c1",
+			omitted: [{ reason: "unverified", message: WORKTREE_NOT_SET_UP }],
+			changedPaths: [],
+			changedCount: 0,
+		});
+
+		// A chain with a stored head, saved from a worktree a mount helper set up; the folder head checks is another one.
+		const hw = newWorkspace("atomic-cli-head-not-set-up-stored-", { forMountHelper: true });
+		const helper = await startMountHelper(hw);
+		const helperEnv = {
+			...hw.env,
+			ATOMIC_SNAPSHOTS: "1",
+			ATOMIC_SNAPSHOTS_STORAGE: hw.storageUrl,
+			ATOMIC_SNAPSHOTS_MOUNT_HELPER: helper.path,
+		};
+		const a = await initWorktree(hw, hw.cwd, "c1", helper);
+		writeImageBlock(a.imagePath, 4096 * 2, 0x73);
+		assert.equal((await cli(hw, ["save"], { env: helperEnv })).code, 0);
+		const elsewhere = hw.worktree("never-set-up");
+		mkdirSync(elsewhere, { recursive: true });
+		assert.deepEqual(
+			await cli(hw, ["head", "--chain", "c1"], {
+				cwd: elsewhere,
+				env: { ...hw.env, ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_STORAGE: hw.storageUrl },
+			}),
+			notSetUp("store head gen 1"),
+		);
+
+		// A worktree set up on chain c1 says nothing about another chain a --chain override asks for.
+		const c1 = await initWorktree(ws, ws.cwd, "c1");
+		assert.equal((await cli(ws, ["head"], { env })).code, 0);
+		assert.deepEqual(await cli(ws, ["head", "--chain", "c2"], { env }), {
+			code: 1,
+			out: [`head: unknown (chain c2, nothing saved yet): ${WORKTREE_NOT_SET_UP}`],
+			err: [],
+		});
+		assert.ok(existsSync(c1.imagePath));
+
+		const noChain = await cli(ws, ["head"], { cwd: fresh, env });
+		assert.equal(noChain.code, 1);
+		assert.match(
+			noChain.out[0]!,
+			/^head: unknown \(no snapshot chain\): This checkout has no snapshot chain yet\. Pass --chain <id>/u,
+		);
+		const noChainJson = json<{ saved: boolean; chain: string; error: { code: string } }>(
+			await cli(ws, ["head", "--json"], { cwd: fresh, env }),
+		);
+		assert.equal(noChainJson.saved, false);
+		assert.equal(noChainJson.chain, "");
+		assert.equal(noChainJson.error.code, "no-chain");
+
+		const off = await cli(ws, ["head", "--no-snapshots"], { cwd: fresh, env });
+		assert.deepEqual(off, {
+			code: 1,
+			out: [
+				"head: unknown (no snapshot chain): Snapshots are turned off. Enable them with `atomic snapshots on --storage <url>`.",
+			],
 			err: [],
 		});
 	});

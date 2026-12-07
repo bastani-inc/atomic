@@ -686,6 +686,22 @@ describe("atomic storage cleanup", () => {
 		assert.equal((await storage(["cleanup", "extra"])).code, 2);
 		assert.equal((await storage(["cleanup", "--force"])).code, 2);
 		assert.equal((await storage(["cleanup", "--storage"])).code, 2);
+		assert.equal((await storage(["cleanup", "-x"])).code, 2);
+	});
+
+	test("takes -n as the short form of --dry-run, as brew cleanup does, and its help names both", async () => {
+		const path = join(root, "sessions.sqlite");
+		await storeWithFreeSpace(path);
+		const before = readFileSync(path);
+		const short = await cleanup(path, "-n", "--json");
+		const long = await cleanup(path, "--dry-run", "--json");
+		assert.equal(short.code, 0, short.err);
+		assert.equal((JSON.parse(short.out) as { dryRun: boolean }).dryRun, true);
+		assert.deepEqual(JSON.parse(short.out), JSON.parse(long.out));
+		assert.deepEqual(readFileSync(path), before);
+		const help = await storage(["cleanup", "--help"]);
+		assert.match(help.out, /storage cleanup \[-n \| --dry-run\] \[--json\]/);
+		assert.match(help.out, /^ {2}-n, --dry-run +cleanup: say what it would do/m);
 	});
 });
 

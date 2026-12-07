@@ -11,6 +11,7 @@ import {
 import { isPathInside } from "../../utils/path-inside.ts";
 import { resolvePhysicalPathAsync } from "../../utils/physical-path.ts";
 import { readConflictUrl } from "./conflict-registry.ts";
+import { refuseOpenDatabaseFile } from "./open-store-files.ts";
 import { pathExists } from "./path-utils.ts";
 import { loadNativeSearchBinding } from "./search-native.ts";
 import { plainShellWordMask } from "./shell-plain-words.ts";
@@ -149,10 +150,22 @@ async function sqliteHeaderAt(path: string): Promise<boolean> {
 		await file.close();
 	}
 }
-export async function sqliteSelectorForPath(value: string, cwd: string): Promise<SqliteSelector | undefined> {
+export async function sqliteSelectorForPath(
+	value: string,
+	cwd: string,
+	use: "read" | "write" = "read",
+): Promise<SqliteSelector | undefined> {
 	const selector = parseSqliteSelector(value);
 	if (!selector) return undefined;
-	const absolute = await resolveContainedLocalPath(cwd, selector.databasePath, "SQLite selector");
+	const absolute = await resolveContainedPath(
+		cwd,
+		selector.databasePath,
+		"SQLite selector",
+		use === "read"
+			? "Read a database outside the workspace from another process instead, such as `sqlite3 -readonly` through the bash tool, or read Atomic's own sessions through `history://sessions`."
+			: undefined,
+	);
+	await refuseOpenDatabaseFile(absolute, use);
 	if ((await existingSqliteFile(absolute)) !== true) return undefined;
 	return { ...selector, databasePath: absolute };
 }
@@ -182,8 +195,14 @@ export function parseArchiveSelector(value: string): ArchiveSelector | undefined
 	}
 	return undefined;
 }
-export async function resolveArchiveSelector(selector: ArchiveSelector, cwd: string): Promise<ArchiveSelector> {
-	return { ...selector, archivePath: await resolveContainedLocalPath(cwd, selector.archivePath, "Archive selector") };
+export async function resolveArchiveSelector(
+	selector: ArchiveSelector,
+	cwd: string,
+	use: "read" | "write" = "read",
+): Promise<ArchiveSelector> {
+	const archivePath = await resolveContainedLocalPath(cwd, selector.archivePath, "Archive selector");
+	await refuseOpenDatabaseFile(archivePath, use);
+	return { ...selector, archivePath };
 }
 const SQLITE_SELECTOR_SUFFIX = /^(?:\?q=(.+)|:([^:?]+)(?:\?(.+))?(?::([^:?]+))?)?$/i;
 export function parseSqliteSelector(value: string): SqliteSelector | undefined {
@@ -730,13 +749,15 @@ async function resolveViaRouter(
 	if (resolved) return resolved;
 	return await resolveInternalSelector(value, cwd);
 }
-async function resolveContainedPath(root: string, pathValue: string, label: string): Promise<string> {
+/** `pathValue` resolved against `root`, refused when it leaves `root`, with `instead` after the refusal when given. */
+async function resolveContainedPath(root: string, pathValue: string, label: string, instead?: string): Promise<string> {
 	const lexicalRoot = resolve(root),
 		resolved = resolve(root, pathValue);
-	if (!isPathInside(lexicalRoot, resolved)) throw new Error(`${label} escapes the workspace: ${pathValue}`);
+	const escapes = () =>
+		new Error(`${label} escapes the workspace: ${pathValue}${instead === undefined ? "" : `. ${instead}`}`);
+	if (!isPathInside(lexicalRoot, resolved)) throw escapes();
 	const physicalRoot = await resolvePhysicalPathAsync(lexicalRoot);
-	if (!isPathInside(physicalRoot, await resolvePhysicalPathAsync(resolved)))
-		throw new Error(`${label} escapes the workspace: ${pathValue}`);
+	if (!isPathInside(physicalRoot, await resolvePhysicalPathAsync(resolved))) throw escapes();
 	return resolved;
 }
 function resolveContainedLocalPath(cwd: string, pathValue: string, label = "local:// resource"): Promise<string> {
@@ -788,6 +809,7 @@ export async function readInternalSelector(
 	const resolved = await resolveViaRouter(value, cwd, context);
 	if (!resolved || !(await pathExists(resolved)))
 		throw new Error(`Internal resource not found or no session router supports it: ${value}`);
+	await refuseOpenDatabaseFile(resolved, "read");
 	return readFile(resolved, "utf8");
 }
 export async function readInternalSelected(

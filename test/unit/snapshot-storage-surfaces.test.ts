@@ -474,13 +474,18 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 			assert.equal((await run(["status", "--check"], env)).code, 1);
 		});
 
-		it("head without a chain says so plainly and prints null as JSON", async () => {
+		it("head without a chain says it can't tell, why, and exits 1, as the SDK report does", async () => {
 			const text = await run(["head"]);
-			assert.equal(text.code, 0);
-			assert.equal(text.stdout, "No snapshot chain for this worktree yet.");
+			assert.equal(text.code, 1);
+			assert.equal(
+				text.stdout,
+				"head: unknown (no snapshot chain): Snapshots are turned off. Enable them with `atomic snapshots on --storage <url>`.",
+			);
 			const json = await run(["head", "--json"]);
-			assert.equal(json.code, 0);
-			assert.equal(json.stdout, "null");
+			assert.equal(json.code, 1);
+			const report = JSON.parse(json.stdout) as { saved: boolean; error: { code: string } };
+			assert.equal(report.saved, false);
+			assert.equal(report.error.code, "snapshots-off");
 		});
 
 		it("usage mistakes print one line pointing at --help and exit 2; removed aliases are unknown options", async () => {

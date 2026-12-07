@@ -89,7 +89,7 @@ const HELP = `Usage:
                               [--storage <json> | --storage-file <path>]
   ${APP_NAME} storage import <dir> [--sessions] [--storage <json> | --storage-file <path>]
   ${INDEX_USAGE}
-  ${APP_NAME} storage cleanup [--dry-run] [--json] [--storage <json> | --storage-file <path>]
+  ${APP_NAME} storage cleanup [-n | --dry-run] [--json] [--storage <json> | --storage-file <path>]
 
 Commands:
   status   Show the storage layout in effect (individual, team, ci, or custom), the Intercom group
@@ -164,7 +164,7 @@ Options:
   --limit <n>           export: at most n sessions, most recently modified first
   --since <time>        export: only sessions modified at or after <time>, a date such as
                         2026-11-01 or a date and time such as 2026-11-01T09:30:00Z
-  --dry-run             cleanup: say what it would do and how much it would free; change nothing
+  -n, --dry-run         cleanup: say what it would do and how much it would free; change nothing
   --storage <json>      export, import, index, cleanup: use this storage instead of the one selected
                         here, given in the form of the \`storage\` setting, for example
                         {"path":"/path/to/journal.sqlite"} or an adapter with its options and secrets.
@@ -246,7 +246,7 @@ export function parseStorageCommand(args: readonly string[]): StorageCommand {
 			continue;
 		}
 		if ((command === "export" || command === "import") && arg === "--sessions") continue;
-		if (command === "cleanup" && arg === "--dry-run") {
+		if (command === "cleanup" && (arg === "--dry-run" || arg === "-n")) {
 			dryRun = true;
 			continue;
 		}
@@ -350,7 +350,7 @@ export function parseStorageCommand(args: readonly string[]): StorageCommand {
 	if (command === "cleanup") {
 		if (positional.length > 0)
 			throw new StorageCommandError(
-				`Usage: ${APP_NAME} storage cleanup [--dry-run] [--json] [--storage <json> | --storage-file <path>]`,
+				`Usage: ${APP_NAME} storage cleanup [-n | --dry-run] [--json] [--storage <json> | --storage-file <path>]`,
 			);
 		return { kind: "cleanup", dryRun, json, ...named };
 	}

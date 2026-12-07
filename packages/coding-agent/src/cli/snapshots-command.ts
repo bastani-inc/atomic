@@ -66,6 +66,7 @@ import {
 	toSnapshotError,
 	unprotectedFolderNotice,
 	unprotectedWorktreeFolder,
+	WORKTREE_NOT_SET_UP,
 	writtenWhileDetachedNotice,
 } from "../core/snapshots/index.js";
 import { checkSnapshotMounting, type SnapshotMountCheck } from "../core/snapshots/mount-check.js";
@@ -133,6 +134,9 @@ Commands:
            at it, or roll back to it (rollback --generation <n>) to move the chain back.
            Pass --force to replace a local image that has unsaved changes.
   head     Show whether this worktree matches the stored chain head, with the head's metadata (including attestation).
+           It exits 0 only when Atomic compared the worktree with what it recorded when init, a restore or a save
+           last set it up here and found nothing changed, and 1 otherwise: a script can check it before letting the
+           worktree go. status doesn't check the worktree's files.
   list     List every retained generation on a chain (plus store head summary and attestation).
   rollback Publish a new generation equal to an earlier generation (after mount succeeds) under the usual fence.
   fork     Start a new chain (generation 1) from a stored generation (--from-chain) or this worktree (--new-chain).
@@ -177,7 +181,7 @@ Options:
 
 Exit codes:
   0  Done, a dry run included.
-  1  Failed, or you answered no when remove asked to confirm.
+  1  Failed, you answered no when remove asked to confirm, or head didn't find the worktree saved.
   2  Usage mistake, including remove without --yes where there is no terminal to confirm on.
   3  collect deleted nothing because saves might be running.
 
@@ -190,17 +194,17 @@ for the step and without releasing a checkpoint, which the mount helper then kee
 /** `atomic snapshots host --help`: the commands and options a host program (such as a pool runner) uses. */
 const HOST_HELP = `Usage:
   ${APP_NAME} snapshots host checkpoint --image <helper image dir>/<imageId>.img [--mount-helper <socket>] [--mount-helper-image-dir <dir>] [--json]
-  ${APP_NAME} snapshots host publish --handle <handle> [--mount-helper <socket>] [--env-hash <hash>] [--repo-url <url>] [--head <commit>] [--blueprint-hash <hash>] [--compression <zstd|none>] [--storage <url>] [--credential-file <path>] [--base-storage <url>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots host publish --handle <handle> [--mount-helper <socket>] [--env-hash <hash>] [--repo-url <url>] [--head <commit>] [--blueprint-hash <hash>] [--compression <zstd|none>] [--storage <url>] [--credential-file <path>] [--base-storage <url>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--json]
   ${APP_NAME} snapshots host release --handle <handle> [--mount-helper <socket>] [--json]
-  ${APP_NAME} snapshots host fetch <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>] --output <path> [--storage <url>] [--credential-file <path>] [--base-storage <url>] [--base-credential-file <path>] [--json]
-  ${APP_NAME} snapshots host ensure <baseId> [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
-  ${APP_NAME} snapshots host seed <file|baseId> [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots host fetch <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>] --output <path> [--storage <url>] [--credential-file <path>] [--base-storage <url>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--json]
+  ${APP_NAME} snapshots host ensure <baseId> [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--json]
+  ${APP_NAME} snapshots host seed <file|baseId> [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--json]
   ${APP_NAME} snapshots host verify [--all] [--json]
   ${APP_NAME} snapshots host detach --image <path> [--mount-helper <socket>] [--mount-helper-image-dir <dir>] [--json]
-  ${APP_NAME} snapshots host init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--force] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n>] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
-  ${APP_NAME} snapshots host save [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--turn <id>] [--helper-base-id <id>] [--head-must-be <n>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--scan-secrets-file <path>] [--json] [--json-events]
-  ${APP_NAME} snapshots host restore [--snapshots | --no-snapshots] [--chain <chain-id>] [--generation <n> | --snapshot <id>] [--force] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n> [--skip-unacknowledged]] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--into <dir> | --attach-disk] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
-  ${APP_NAME} snapshots host rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--force] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n>] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots host init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--force] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n>] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--json]
+  ${APP_NAME} snapshots host save [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--turn <id>] [--helper-base-id <id>] [--head-must-be <n>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--scan-secrets-file <path>] [--json] [--json-events]
+  ${APP_NAME} snapshots host restore [--snapshots | --no-snapshots] [--chain <chain-id>] [--generation <n> | --snapshot <id>] [--force] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n> [--skip-unacknowledged]] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--into <dir> | --attach-disk] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--json]
+  ${APP_NAME} snapshots host rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--force] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n>] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--json]
 
 Commands for a program that runs worktrees for others (a pool host), usually with a mount helper:
   checkpoint  Have the mount helper copy an image it created and keep the copy; prints the helper's handle and
@@ -225,6 +229,8 @@ Examples:
   ATOMIC_SNAPSHOTS_* variables):
   $ ${APP_NAME} snapshots host init --base <baseId> --worktree <slot dir>/<slot>.root --expect record.json --expect-generation 0 --head-must-be 0 --json
   $ ${APP_NAME} snapshots host save --worktree <slot dir>/<slot>.root --turn <id> --head-must-be 0 --scan-secrets-file scan.json --json --json-events
+  Restore a chain whose storage and base store are encrypted with separate keys, each in a 0600 file:
+  $ ${APP_NAME} snapshots host restore --chain <chain-id> --into <slot dir>/<slot>.root --base-storage <url> --encryption-key-file storage.key --base-encryption-key-file base.key --json
 
 Host options (only these commands take them; the same commands without \`host\` refuse them):
   --mount-helper-image-dir <dir>  The mount helper's images folder: an image is <dir>/<imageId>.img. The helper is sent
@@ -256,6 +262,14 @@ Host options (only these commands take them; the same commands without \`host\` 
                         by the image ID, so save it with --worktree <slot dir>/<imageId>.root. The report's
                         "attachedDisk" says whether the machine resumes from a memory snapshot the helper also
                         verified ("resumesFromMemory").
+  --encryption-key-file <path>  (publish, fetch, ensure, seed, init, save, restore, rollback) Encrypt and decrypt
+                        snapshot storage with the 32-byte key in this file (client-side "aes-256-gcm").
+  --base-encryption-key-file <path>  (the same commands, with a base store: --base-storage, another store than
+                        --storage) Encrypt and decrypt the base store's prepared bases with the 32-byte key in this
+                        file; without it they use the --encryption-key-file key. Each flag takes the file's path,
+                        never the key. On Linux and macOS each key file is read only when it is a regular file you
+                        own with mode 0600, not a link; on Windows it must be a regular file, and a link to one is
+                        followed. Either flag next to ATOMIC_SNAPSHOTS_ENCRYPTION_KEY refuses.
 
 The other options are those of \`${APP_NAME} snapshots --help\`.
 
@@ -342,6 +356,20 @@ function attachedDiskText(imagePath: string | undefined, attached: { readonly re
 	return `The mount helper attached ${imagePath ?? "the disk"} as a virtual machine's disk; ${attached.resumesFromMemory ? "the machine resumes from a memory snapshot the helper also verified" : "the machine boots the disk, with no memory snapshot"}.`;
 }
 
+/**
+ * `--encryption-key-file` and `--base-encryption-key-file` as the client-side encryption settings they stand for, in a
+ * command's flags layer: the document store's key, and the base store's own.
+ */
+function encryptionKeyFileLayer(
+	keyFile: string | undefined,
+	baseKeyFile?: string,
+): Pick<SnapshotSdkOptions, "encryption" | "baseEncryption"> {
+	return {
+		...(keyFile === undefined ? {} : { encryption: { mode: "aes-256-gcm", keyFile } }),
+		...(baseKeyFile === undefined ? {} : { baseEncryption: { mode: "aes-256-gcm", keyFile: baseKeyFile } }),
+	};
+}
+
 /** The commands that take the host options under `snapshots host`, and refuse them without it. */
 const HOST_OPTION_COMMANDS: ReadonlySet<string> = new Set(["init", "save", "restore", "rollback"]);
 
@@ -369,6 +397,8 @@ const HOST_ONLY_FLAGS: ReadonlySet<string> = new Set([
 	"--expect-raw-sha256",
 	"--expect-compact-sha256",
 	"--scan-secrets-file",
+	"--encryption-key-file",
+	"--base-encryption-key-file",
 	"--json-events",
 	"--turn",
 	"--helper-base-id",
@@ -655,6 +685,8 @@ const PATH_VALUED_OPTIONS: ReadonlySet<string> = new Set([
 	"--mount-helper-image-dir",
 	"--mount-helper-slot-dir",
 	"--scan-secrets-file",
+	"--encryption-key-file",
+	"--base-encryption-key-file",
 ]);
 
 /** A path option's value given in full from `ranIn`; `--expect` only when it names a file there, as it is read. */
@@ -1824,6 +1856,8 @@ async function runSnapshotsSubcommand(
 			let credFileOverride: string | undefined;
 			let baseStorageOverride: string | undefined;
 			let baseCredFileOverride: string | undefined;
+			let encryptionKeyFile: string | undefined;
+			let baseEncryptionKeyFile: string | undefined;
 			for (let i = 3; i < args.length; i++) {
 				const arg = args[i]!;
 				if (arg === "--json") asJson = true;
@@ -1839,6 +1873,12 @@ async function runSnapshotsSubcommand(
 					i += 1;
 				} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
 					baseCredFileOverride = parseFlagValue(args, i, arg);
+					i += 1;
+				} else if (arg === "--encryption-key-file") {
+					encryptionKeyFile = resolve(ranIn, parseFlagValue(args, i, arg));
+					i += 1;
+				} else if (arg === "--base-encryption-key-file") {
+					baseEncryptionKeyFile = resolve(ranIn, parseFlagValue(args, i, arg));
 					i += 1;
 				} else if (arg === "--help" || arg === "-h") {
 					out(help);
@@ -1858,6 +1898,7 @@ async function runSnapshotsSubcommand(
 							...(credFileOverride ? { credentialFile: credFileOverride } : {}),
 							...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
 							...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
+							...encryptionKeyFileLayer(encryptionKeyFile, baseEncryptionKeyFile),
 						},
 					});
 					const stopped = reportIfStopped(asJson);
@@ -1876,6 +1917,7 @@ async function runSnapshotsSubcommand(
 						...(credFileOverride ? { credentialFile: credFileOverride } : {}),
 						...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
 						...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
+						...encryptionKeyFileLayer(encryptionKeyFile, baseEncryptionKeyFile),
 					},
 				});
 				const stopped = reportIfStopped(asJson);
@@ -1948,6 +1990,10 @@ async function runSnapshotsSubcommand(
 					layer.baseStorage = value();
 				else if ((arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") && usesStorage)
 					layer.baseCredentialFile = value();
+				else if (arg === "--encryption-key-file" && usesStorage)
+					layer.encryption = encryptionKeyFileLayer(resolve(ranIn, value())).encryption;
+				else if (arg === "--base-encryption-key-file" && usesStorage)
+					layer.baseEncryption = encryptionKeyFileLayer(undefined, resolve(ranIn, value())).baseEncryption;
 				else if (arg === "--help" || arg === "-h") {
 					out(help);
 					return 0;
@@ -2042,6 +2088,8 @@ async function runSnapshotsSubcommand(
 		let credFileOverride: string | undefined;
 		let baseStorageOverride: string | undefined;
 		let baseCredFileOverride: string | undefined;
+		let encryptionKeyFile: string | undefined;
+		let baseEncryptionKeyFile: string | undefined;
 		const expectBaseFlags: ExpectBaseFlags = {};
 		for (let i = 1; i < args.length; i++) {
 			const arg = args[i]!;
@@ -2067,6 +2115,12 @@ async function runSnapshotsSubcommand(
 				i += 1;
 			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
 				baseCredFileOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--encryption-key-file") {
+				encryptionKeyFile = resolve(ranIn, parseFlagValue(args, i, arg));
+				i += 1;
+			} else if (arg === "--base-encryption-key-file") {
+				baseEncryptionKeyFile = resolve(ranIn, parseFlagValue(args, i, arg));
 				i += 1;
 			} else if (arg === "--expect") {
 				expectValue = parseExpectArg(parseFlagValue(args, i, arg), ranIn);
@@ -2128,6 +2182,7 @@ async function runSnapshotsSubcommand(
 					...(credFileOverride ? { credentialFile: credFileOverride } : {}),
 					...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
 					...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
+					...encryptionKeyFileLayer(encryptionKeyFile, baseEncryptionKeyFile),
 					...(mountHelperOverride !== undefined ? { mountHelper: mountHelperOverride } : {}),
 					...helperDirs,
 				},
@@ -2157,6 +2212,8 @@ async function runSnapshotsSubcommand(
 		let credFileOverride: string | undefined;
 		let baseStorageOverride: string | undefined;
 		let baseCredFileOverride: string | undefined;
+		let encryptionKeyFile: string | undefined;
+		let baseEncryptionKeyFile: string | undefined;
 		let mountHelperOverride: string | undefined;
 		const helperDirs: { mountHelperImageDir?: string; mountHelperSlotDir?: string } = {};
 		let turn: string | undefined;
@@ -2200,6 +2257,12 @@ async function runSnapshotsSubcommand(
 				i += 1;
 			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
 				baseCredFileOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--encryption-key-file") {
+				encryptionKeyFile = resolve(ranIn, parseFlagValue(args, i, arg));
+				i += 1;
+			} else if (arg === "--base-encryption-key-file") {
+				baseEncryptionKeyFile = resolve(ranIn, parseFlagValue(args, i, arg));
 				i += 1;
 			} else if (arg === "--mount-helper" || arg === "--snapshots-mount-helper") {
 				mountHelperOverride = parseFlagValue(args, i, arg);
@@ -2264,6 +2327,7 @@ async function runSnapshotsSubcommand(
 				...(credFileOverride !== undefined ? { credentialFile: credFileOverride } : {}),
 				...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
 				...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
+				...encryptionKeyFileLayer(encryptionKeyFile, baseEncryptionKeyFile),
 				...(mountHelperOverride !== undefined ? { mountHelper: mountHelperOverride } : {}),
 				...helperDirs,
 			},
@@ -2383,9 +2447,14 @@ async function runSnapshotsSubcommand(
 		const stopped = reportIfStopped(asJson);
 		if (stopped !== undefined) return stopped;
 		if (!report.saved && !report.chain) {
-			out(asJson ? "null" : "No snapshot chain for this worktree yet.");
-			return 0;
+			out(
+				asJson
+					? cliJson(report)
+					: `head: unknown (no snapshot chain)${report.error ? `: ${cliText(report.error.message)}` : "."}`,
+			);
+			return 1;
 		}
+		const unverified = report.saved ? undefined : report.omitted.find((omission) => omission.reason === "unverified");
 		if (asJson) {
 			out(cliJson(report));
 		} else if (report.saved && report.snapshotId === null) {
@@ -2396,11 +2465,13 @@ async function runSnapshotsSubcommand(
 			out(
 				`head: saved (chain ${report.chain}, generation ${report.generation}, snapshot ${report.snapshotId ?? "none"})`,
 			);
-		} else if (report.omitted.some((omission) => omission.reason === "unverified") && report.error === undefined) {
+		} else if (unverified !== undefined && report.error === undefined) {
 			const stored = report.head ? `store head gen ${report.head.generation}` : "nothing saved yet";
-			out(
-				`head: unknown (chain ${report.chain}, ${stored}): Atomic keeps no record of the files in a mount helper's slot, so it can't tell whether this worktree changed. Save it to be sure.`,
-			);
+			const why =
+				unverified.message === WORKTREE_NOT_SET_UP
+					? WORKTREE_NOT_SET_UP
+					: "Atomic keeps no record of the files in a mount helper's slot, so it can't tell whether this worktree changed. Save it to be sure.";
+			out(`head: unknown (chain ${report.chain}, ${stored}): ${why}`);
 		} else if (report.snapshotId === null && report.head === undefined && report.error === undefined) {
 			out(
 				`head: unsaved (chain ${report.chain}, nothing saved yet): files changed since \`${APP_NAME} snapshots init\` set this worktree up from base ${report.baseId ?? "its base"}. Run \`${APP_NAME} snapshots save\` to save them as generation 1.`,
@@ -2504,6 +2575,8 @@ async function runSnapshotsSubcommand(
 		let credFileOverride: string | undefined;
 		let baseStorageOverride: string | undefined;
 		let baseCredFileOverride: string | undefined;
+		let encryptionKeyFile: string | undefined;
+		let baseEncryptionKeyFile: string | undefined;
 		for (let i = 1; i < args.length; i++) {
 			const arg = args[i]!;
 			if (arg === "--json") asJson = true;
@@ -2549,6 +2622,12 @@ async function runSnapshotsSubcommand(
 				i += 1;
 			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
 				baseCredFileOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--encryption-key-file") {
+				encryptionKeyFile = resolve(ranIn, parseFlagValue(args, i, arg));
+				i += 1;
+			} else if (arg === "--base-encryption-key-file") {
+				baseEncryptionKeyFile = resolve(ranIn, parseFlagValue(args, i, arg));
 				i += 1;
 			} else if (arg === "--head-must-be") {
 				headMustBe = parseCountValue(args, i, arg);
@@ -2605,6 +2684,7 @@ async function runSnapshotsSubcommand(
 					...(credFileOverride !== undefined ? { credentialFile: credFileOverride } : {}),
 					...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
 					...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
+					...encryptionKeyFileLayer(encryptionKeyFile, baseEncryptionKeyFile),
 					...(mountHelperOverride !== undefined ? { mountHelper: mountHelperOverride } : {}),
 					...helperDirs,
 				},
@@ -2802,6 +2882,8 @@ async function runSnapshotsSubcommand(
 		let baseStorageOverride: string | undefined;
 		let baseCredFileOverride: string | undefined;
 		let attachDisk = false;
+		let encryptionKeyFile: string | undefined;
+		let baseEncryptionKeyFile: string | undefined;
 		for (let i = 1; i < args.length; i++) {
 			const arg = args[i]!;
 			if ((arg === "--from-chain" || arg === "--new-chain") && context.hostVerb !== undefined) {
@@ -2859,6 +2941,12 @@ async function runSnapshotsSubcommand(
 			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
 				baseCredFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
+			} else if (arg === "--encryption-key-file") {
+				encryptionKeyFile = resolve(ranIn, parseFlagValue(args, i, arg));
+				i += 1;
+			} else if (arg === "--base-encryption-key-file") {
+				baseEncryptionKeyFile = resolve(ranIn, parseFlagValue(args, i, arg));
+				i += 1;
 			} else if (arg === "--head-must-be") {
 				headMustBe = parseCountValue(args, i, arg);
 				i += 1;
@@ -2905,6 +2993,7 @@ async function runSnapshotsSubcommand(
 						...(credFileOverride !== undefined ? { credentialFile: credFileOverride } : {}),
 						...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
 						...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
+						...encryptionKeyFileLayer(encryptionKeyFile, baseEncryptionKeyFile),
 						...(mountHelperOverride !== undefined ? { mountHelper: mountHelperOverride } : {}),
 					},
 					signal: context.signal,
@@ -2981,6 +3070,7 @@ async function runSnapshotsSubcommand(
 				...(credFileOverride !== undefined ? { credentialFile: credFileOverride } : {}),
 				...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
 				...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
+				...encryptionKeyFileLayer(encryptionKeyFile, baseEncryptionKeyFile),
 				...(mountHelperOverride !== undefined ? { mountHelper: mountHelperOverride } : {}),
 				...helperDirs,
 			},

@@ -9,6 +9,7 @@ import {
 import type { createEditToolDefinition, EditOperations } from "./edit.ts";
 import { normalizeToLF } from "./edit-diff.ts";
 import { isNotebookPath, readEditableNotebookText, serializeEditedNotebookText } from "./notebook.ts";
+import { refuseOpenDatabaseFile } from "./open-store-files.ts";
 import { invalidateNativeSearchCache } from "./search-native.ts";
 import type { WriteOperations } from "./write.ts";
 
@@ -17,9 +18,12 @@ import type { WriteOperations } from "./write.ts";
  * projection `read` shows, and every write drops the file from the native search scan cache.
  */
 export const localEditOperations: EditOperations = {
-	readFile: async (path) =>
-		isNotebookPath(path) ? Buffer.from(await readEditableNotebookText(path, path), "utf-8") : readFile(path),
+	readFile: async (path) => {
+		await refuseOpenDatabaseFile(path, "write");
+		return isNotebookPath(path) ? Buffer.from(await readEditableNotebookText(path, path), "utf-8") : readFile(path);
+	},
 	writeFile: async (path, content) => {
+		await refuseOpenDatabaseFile(path, "write");
 		const persisted = isNotebookPath(path)
 			? await serializeEditedNotebookText(path, path, normalizeToLF(stripBom(content)))
 			: content;
@@ -69,6 +73,7 @@ export function withNotebookEditPreview(definition: EditToolDefinition): EditToo
 /** Local filesystem operations behind Atomic's built-in `write`; every write drops the file from the scan cache. */
 export const localWriteOperations: WriteOperations = {
 	writeFile: async (path, content) => {
+		await refuseOpenDatabaseFile(path, "write");
 		await writeFile(path, content, "utf-8");
 		invalidateNativeSearchCache(path);
 	},

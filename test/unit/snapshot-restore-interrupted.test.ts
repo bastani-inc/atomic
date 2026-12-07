@@ -19,7 +19,7 @@ import { afterEach, describe, test } from "vitest";
 import { markImageClean, readBackingFileStamp } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	initSnapshotWorktree,
-	prepareSnapshotBase,
+	prepareSnapshotBaseInternal as prepareSnapshotBase,
 	restoreSnapshot,
 	SnapshotError,
 	type SnapshotMountController,

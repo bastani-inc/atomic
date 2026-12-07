@@ -29,6 +29,7 @@ import {
 	saveSnapshotInternal,
 	snapshotHead,
 	snapshotStatus,
+	WORKTREE_NOT_SET_UP,
 	writeChainMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import {
@@ -1032,7 +1033,14 @@ describe("snapshot state of a worktree", () => {
 	test("reports fresh, initialized, current and behind worktrees", async () => {
 		const env = await savedChain();
 		const fresh = await snapshotHead({ cwd: env.sandbox.mount("fresh"), chain: "other-chain", ...env.common });
-		assert.deepEqual(fresh, { saved: true, snapshotId: null, chain: "other-chain", generation: 0 });
+		assert.deepEqual(fresh, {
+			saved: false,
+			snapshotId: null,
+			chain: "other-chain",
+			omitted: [{ reason: "unverified", message: WORKTREE_NOT_SET_UP }],
+			changedPaths: [],
+			changedCount: 0,
+		});
 
 		const mountB = env.sandbox.mount("b");
 		await initSnapshotWorktree({

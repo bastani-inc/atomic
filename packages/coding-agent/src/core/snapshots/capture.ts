@@ -129,9 +129,11 @@ import {
 	type InitSnapshotWorktreeOptions,
 	isSnapshotError,
 	type ListSnapshotGenerationsOptions,
+	type PreparedSnapshotBase,
 	type PrepareSnapshotBaseOptions,
 	type PrepareSnapshotBaseResult,
 	type SaveSnapshotOptions,
+	type SnapshotBaseSummary,
 	type SnapshotCheckpointContext,
 	SnapshotError,
 	type SnapshotGenerationRecord,
@@ -145,6 +147,7 @@ import {
 	type SnapshotSdkOptions,
 	type SnapshotStatusOptions,
 	type SnapshotStatusReport,
+	snapshotBaseSummary,
 	toSnapshotError,
 } from "./types.js";
 import {
@@ -410,6 +413,7 @@ function sdkOptionsToRawInput(sdk: SnapshotSdkOptions | undefined): RawSnapshotS
 		...(sdk.baseCredentialFile !== undefined ? { baseCredentialFile: sdk.baseCredentialFile } : {}),
 		...(sdk.baseCredential !== undefined ? { baseCredential: sdk.baseCredential } : {}),
 		...(sdk.encryption !== undefined ? { encryption: sdk.encryption } : {}),
+		...(sdk.baseEncryption !== undefined ? { baseEncryption: sdk.baseEncryption } : {}),
 		...(sdk.azure !== undefined ? { azure: sdk.azure } : {}),
 		...(sdk.s3 !== undefined ? { s3: sdk.s3 } : {}),
 		...(sdk.gcs !== undefined ? { gcs: sdk.gcs } : {}),
@@ -493,9 +497,13 @@ async function loadSnapshotSettingLayers(options: EffectiveSnapshotConfigOptions
 		allowedSources === undefined || allowedSources.has("global") || allowedSources.has("project");
 	let settings: SettingsManager;
 	if (readDiskSettings) {
-		// Without project snapshot settings the project layer adds nothing here, trusted or not.
+		// Without project snapshot settings the project layer adds nothing here, trusted or not. A project file the
+		// sources leave out isn't opened, not even to see whether it has any.
+		const projectReadable = allowedSources === undefined || allowedSources.has("project");
 		const trusted =
-			(await projectMaySetSnapshots(options.cwd)) && (await projectSettingsTrusted(options.cwd, agentDir, env));
+			projectReadable &&
+			(await projectMaySetSnapshots(options.cwd)) &&
+			(await projectSettingsTrusted(options.cwd, agentDir, env));
 		settings = await SettingsManager.createAsync(options.cwd, agentDir, { projectTrusted: trusted });
 	} else {
 		settings = SettingsManager.inMemory();
@@ -1396,12 +1404,13 @@ async function storageChangedHeadMissing(where: {
 }
 
 export async function prepareSnapshotBase(options: PrepareSnapshotBaseOptions): Promise<PrepareSnapshotBaseResult> {
-	return prepareSnapshotBaseInternal(options);
+	const prepared = await prepareSnapshotBaseInternal(options);
+	return { ...prepared, base: snapshotBaseSummary(prepared.base) };
 }
 
 export async function prepareSnapshotBaseInternal(
 	options: PrepareSnapshotBaseOptions & SnapshotCliLayerOptions,
-): Promise<PrepareSnapshotBaseResult> {
+): Promise<PreparedSnapshotBase> {
 	if (
 		options.rebuild === true &&
 		(!options.repoUrl ||
@@ -1529,13 +1538,14 @@ export async function ensureSnapshotBaseInternal(
  */
 export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions): Promise<{
 	readonly chain: string;
-	readonly base: BlockdiffImageBaseRef;
+	readonly base: SnapshotBaseSummary;
 	readonly imagePath: string;
 	readonly mountPoint: string;
 	readonly usedReflink: boolean;
 	readonly baseCacheHit: boolean;
 }> {
-	return initSnapshotWorktreeInternal(options);
+	const initialized = await initSnapshotWorktreeInternal(options);
+	return { ...initialized, base: snapshotBaseSummary(initialized.base) };
 }
 
 export async function initSnapshotWorktreeInternal(
@@ -1735,6 +1745,10 @@ export async function initSnapshotWorktreeInternal(
 	}
 }
 
+/** Why `snapshotHead` can't tell whether a folder that `init`, a restore or a save never set up is saved. */
+export const WORKTREE_NOT_SET_UP =
+	"Atomic has no record of this folder's files on this chain, because `atomic snapshots init`, `restore` or a save didn't set it up here for it, so it can't tell whether they're saved.";
+
 /**
  * Checks whether the worktree's chain marker matches the remote chain head without creating a diff.
  * Returns a report rather than throwing on `snapshots-off` or configuration errors.
@@ -1807,6 +1821,8 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 			message:
 				"Atomic keeps no record of the files in a mount helper's slot, so it can't tell whether this worktree changed since it was last saved or restored.",
 		};
+		/** A folder `init`, a restore or a save never set up here: there is nothing to compare its files with. */
+		const notSetUp: SnapshotOmission = { reason: "unverified", message: WORKTREE_NOT_SET_UP };
 		/**
 		 * Whether the worktree holds what `marker` recorded: its backing image is untouched since, or (when the image
 		 * file moved, as a pause, a detach and mount, or the file system's own writes move it, or when the marker recorded
@@ -1832,20 +1848,31 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 		try {
 			const headState = await store.getHead(chain, { signal: options.signal });
 			if (!headState) {
-				if (!localMarker || localMarker.generation === 0) {
+				// A marker another chain's init, restore or save wrote records nothing about the chain asked for.
+				if (localMarker === undefined || localMarker.chain !== chain) {
+					return {
+						saved: false,
+						snapshotId: null,
+						chain,
+						omitted: [usesMountHelper ? unverified : notSetUp],
+						changedPaths: [],
+						changedCount: 0,
+					};
+				}
+				if (localMarker.generation === 0) {
 					// Nothing saved yet: the worktree is "saved" only while it still holds the base it was set up from.
 					if (usesMountHelper) {
 						return {
 							saved: false,
 							snapshotId: null,
 							chain,
-							...(localMarker !== undefined ? { baseId: localMarker.baseId } : {}),
+							baseId: localMarker.baseId,
 							omitted: [unverified],
 							changedPaths: [],
 							changedCount: 0,
 						};
 					}
-					if (localMarker !== undefined && !(await unchangedSince(localMarker))) {
+					if (!(await unchangedSince(localMarker))) {
 						return {
 							saved: false,
 							snapshotId: null,
@@ -1861,7 +1888,7 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 						snapshotId: null,
 						chain,
 						generation: 0,
-						...(localMarker?.baseId ? { baseId: localMarker.baseId } : {}),
+						...(localMarker.baseId ? { baseId: localMarker.baseId } : {}),
 					};
 				}
 				return {
@@ -1956,7 +1983,10 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 						: {}),
 				...(headSummary ? { head: headSummary } : {}),
 				// A helper's slot Atomic set nothing up in may still hold a worktree the helper mounted.
-				omitted: usesMountHelper && localMarker === undefined ? [unverified] : [],
+				omitted:
+					localMarker === undefined || localMarker.chain !== chain
+						? [usesMountHelper ? unverified : notSetUp]
+						: [],
 				changedPaths: [],
 				changedCount: 0,
 				...(headManifestError ? { error: headManifestError } : {}),
@@ -3353,7 +3383,8 @@ export async function snapshotStatusInternal(
 	const agentDir = options.agentDir ?? getAgentDir();
 	const env = options.env ?? process.env;
 	const imageFormat = platformImageFormat();
-	const turnEnd = await turnEndSnapshotSupport({
+	// Whether turn-end saves work here can take Windows a PowerShell start to tell, so it runs alongside the rest.
+	const turnEndAnswer = turnEndSnapshotSupport({
 		cwd,
 		agentDir,
 		env,
@@ -3383,6 +3414,7 @@ export async function snapshotStatusInternal(
 			sdk: options.snapshots,
 			rpc: options.rpc,
 		});
+		const turnEnd = await turnEndAnswer;
 		return {
 			on: request.on,
 			active: false,
@@ -3506,6 +3538,7 @@ export async function snapshotStatusInternal(
 			: undefined;
 	const configError = storageErr ? { code: storageErr.code, message: storageErr.message } : undefined;
 
+	const turnEnd = await turnEndAnswer;
 	const effectiveChain = config.chain ?? markerChain ?? options.defaultChain;
 	const effectiveChainSource = config.chain !== undefined ? config.chainSource : "default";
 

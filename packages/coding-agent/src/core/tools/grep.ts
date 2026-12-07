@@ -7,11 +7,12 @@ import { createChildProcessEnvironment } from "../../utils/child-process.ts";
 import { spawnHostProcess } from "../../utils/host-spawn.ts";
 import { attachLineReader } from "../../utils/lines.ts";
 import type { ManagedToolError } from "../../utils/managed-tool-errors.ts";
-import { ensureTool } from "../../utils/tools-manager.ts";
+import { ensureTool, missingSearchTool } from "../../utils/tools-manager.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
+import { openDatabasePaths } from "../storage/open-database-files.js";
 import { withBuiltinToolBlockRenderers } from "./builtin-renderers.js";
 import { resolveToCwdAsync } from "./path-utils.ts";
-import { loadNativeSearchBinding, type NativeGrepMatch } from "./search-native.ts";
+import { loadNativeSearchBinding, type NativeGrepMatch, nativeSearchInChildProcess } from "./search-native.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import {
 	DEFAULT_MAX_BYTES,
@@ -224,8 +225,25 @@ export function createGrepToolDefinition(
 						const formatPath = (filePath: string): string =>
 							isDirectory ? path.normalize(filePath).replace(/\\/g, "/") : path.basename(filePath);
 
+						// While this process holds a SQLite database open, the search runs in another process: rg, or the native
+						// engine in a child process where rg isn't available. The in-process walker opens and closes the files
+						// it meets, ignore files among them, and closing a descriptor of a database's file here ends the locks
+						// SQLite holds on it.
+						const holdsDatabase = openDatabasePaths().length > 0;
+						let downloadFailure: ManagedToolError | undefined;
+						let warning: string | undefined;
+						const findRg = () =>
+							ensureTool("rg", (status) => {
+								downloadFailure = status.error;
+								if (status.type === "warning") warning = status.message;
+							});
+						const rgFirst = holdsDatabase ? await findRg() : undefined;
 						if (!customOps && !literal) {
-							const nativeBinding = loadNativeSearchBinding();
+							const nativeBinding = !holdsDatabase
+								? loadNativeSearchBinding()
+								: rgFirst === undefined
+									? nativeSearchInChildProcess()
+									: undefined;
 							if (nativeBinding) {
 								const nativeResult = await nativeBinding.grep({
 									pattern,
@@ -305,13 +323,9 @@ export function createGrepToolDefinition(
 							}
 						}
 
-						let downloadFailure: ManagedToolError | undefined;
-						const rgPath = await ensureTool("rg", (status) => {
-							downloadFailure = status.error;
-						});
+						const rgPath = rgFirst ?? (holdsDatabase ? undefined : await findRg());
 						if (!rgPath) {
-							const failure =
-								downloadFailure ?? new Error("ripgrep (rg) is not available and could not be downloaded");
+							const failure = downloadFailure ?? missingSearchTool("rg", warning);
 							settle(() => reject(failure));
 							return;
 						}

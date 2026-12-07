@@ -1,0 +1,8 @@
+# Changes to the snapshot settings resolver that can't change what it does
+
+Mutation testing changes the code one small step at a time and runs the tests against each change. A change that no test
+notices is either a missing test or a change that can't make any difference. This file lists the second kind for the
+snapshot settings resolver (`packages/coding-agent/src/core/snapshot-storage/config.ts`), one line per change, with the
+reason it can't make a difference.
+
+- config.ts resolveSnapshotsOnRequest: emptying the `catch` block that sets `envOn = undefined` can't change behaviour because the call that throws, `parseEnvBoolean`, is the right-hand side of the assignment in the `try` block, so a throw leaves `envOn` at its initial value, `undefined`.
