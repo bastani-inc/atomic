@@ -1919,6 +1919,57 @@ describe.skipIf(process.platform !== "linux")(
 			host.loops = { loop9: `${imagePath}\n` };
 			assert.equal(await builtInWorktreeMountState(wt, controller), "mounted");
 			assert.equal(await controller.mountedImagePath!(wt), imagePath);
+
+			// 4. Unresolvable leaf (dangling symlink / ELOOP) absent from mountinfo: must report "unknown" (never "detached")
+			//    and fail closed in snapshotHead even when an unchanged imageStamp exists for its lexical path.
+			host.mountinfo = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n";
+			const danglingLeaf = join(root, "dangling-wt");
+			symlinkSync(join(root, "no-such-target"), danglingLeaf);
+			assert.equal(await builtInWorktreeMountState(danglingLeaf, controller), "unknown");
+			const loopA = join(root, "loop-a");
+			const loopB = join(root, "loop-b");
+			symlinkSync(loopB, loopA);
+			symlinkSync(loopA, loopB);
+			assert.equal(await builtInWorktreeMountState(loopA, controller), "unknown");
+			const { worktreeId: danglingId, stateDir: danglingStateDir } = await resolveWorktreeStateDir(
+				imageDir,
+				danglingLeaf,
+			);
+			mkdirSync(danglingStateDir, { recursive: true });
+			const danglingImagePath = join(danglingStateDir, "worktree.img");
+			writeFileSync(danglingImagePath, Buffer.alloc(4096, 2));
+			const danglingStamp = await readBackingFileStamp(danglingImagePath);
+			await writeChainMarker(danglingStateDir, {
+				version: 2,
+				worktreeId: danglingId,
+				chain: "linux-dangling",
+				storageUrl: pathToFileURL(storeDir).href,
+				generation: 0,
+				snapshotId: "",
+				manifestSha256: "",
+				baseId: "base-test",
+				baseRawSha256: "0".repeat(64),
+				imagePath: danglingImagePath,
+				mountPoint: danglingLeaf,
+				imageFormat: "xfs-raw",
+				imageBytes: 4096,
+				engine: "content",
+				lastRawBdiffSha256: "0".repeat(64),
+				imageStamp: danglingStamp,
+				imageGeneration: 0,
+				savedWhileMounted: false,
+				updatedAt: new Date().toISOString(),
+			});
+			const danglingHead = await snapshotHead({
+				cwd: danglingLeaf,
+				chain: "linux-dangling",
+				snapshots: { on: true, storage: pathToFileURL(storeDir).href, imageDir },
+				agentDir,
+				env: {},
+			});
+			assert.equal(danglingHead.saved, false, "unresolvable mount target must not trust detached imageStamp");
+			assert.equal(danglingHead.omitted?.[0]?.reason, "unverified", JSON.stringify(danglingHead));
+			assert.deepEqual(danglingHead.changedPaths, []);
 		});
 	},
 );

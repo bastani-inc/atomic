@@ -2599,7 +2599,8 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 					const recorded = recordedListingOf(marker);
 					if (recorded === undefined) return "no-baseline";
 					return (await worktreeMatchesRecordedListing(mountPoint, recorded, {
-						...(hasIsMounted ? { isMounted: controller.isMounted!.bind(controller) } : {}),
+						isMounted: (mp) =>
+							builtInWorktreeMountState(mp, controller, options.signal).then((s) => s === "mounted"),
 						signal: options.signal,
 					}))
 						? "unchanged"

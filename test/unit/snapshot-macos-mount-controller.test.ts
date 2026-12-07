@@ -1686,5 +1686,37 @@ posixDescribe("attaching a macOS worktree image read-only to check it", () => {
 		fakes.queue("hdiutil", [{ code: 0, stdout: "" }]);
 		fakes.queue("mount", [{ code: 0, stdout: `/dev/disk7s1 on ${wt} (apfs, local)\n` }]);
 		assert.equal(await builtInWorktreeMountState(wt, controller), "mounted");
+
+		// Fallback `mount` with folder names containing " on " and " (" must still match the full target path.
+		const onDir = join(dir, "dev on disk");
+		mkdirSync(onDir);
+		fakes.queue("hdiutil", [
+			{ code: 0, stdout: "" },
+			{ code: 0, stdout: "" },
+		]);
+		fakes.queue("mount", [
+			{ code: 0, stdout: `/dev/disk7s1 on ${onDir} (apfs, local)\n` },
+			{ code: 0, stdout: `/dev/disk7s1 on ${onDir} (apfs, local)\n` },
+		]);
+		assert.equal(await builtInWorktreeMountState(onDir, controller), "mounted");
+		assert.equal(await controller.mountedImagePath!(onDir), "/dev/disk7s1");
+
+		const parenOnDir = join(dir, "work (1) on disk");
+		mkdirSync(parenOnDir);
+		fakes.queue("hdiutil", [{ code: 0, stdout: "" }]);
+		fakes.queue("mount", [{ code: 0, stdout: `/dev/disk8s1 on ${parenOnDir} (apfs, local)\n` }]);
+		assert.equal(await builtInWorktreeMountState(parenOnDir, controller), "mounted");
+
+		// Case-variant spelling in fallback `mount` still matches on macOS.
+		fakes.queue("hdiutil", [{ code: 0, stdout: "" }]);
+		fakes.queue("mount", [{ code: 0, stdout: `/dev/disk9s1 on ${wt.toUpperCase()} (apfs, local)\n` }]);
+		assert.equal(await builtInWorktreeMountState(wt, controller), "mounted");
+
+		// Unresolvable leaf (dangling symlink) absent from `mount` must report "unknown", never "detached".
+		const dangling = join(dir, "dangling-wt");
+		symlinkSync(join(dir, "missing-target"), dangling);
+		fakes.queue("hdiutil", [{ code: 0, stdout: "" }]);
+		fakes.queue("mount", [{ code: 0, stdout: "/dev/disk3s1 on / (apfs, local)\n" }]);
+		assert.equal(await builtInWorktreeMountState(dangling, controller), "unknown");
 	});
 });
