@@ -112,6 +112,64 @@ function collectDocsJsonPages(value: JsonValue | undefined, pages: string[] = []
 	return pages;
 }
 
+function extractHtmlElementIds(line: string): string[] {
+	const ids: string[] = [];
+	const openTagPattern = /<(?:div|a|span)(?=\s)/gi;
+	let match: RegExpExecArray | null;
+	while ((match = openTagPattern.exec(line))) {
+		let index = match.index + match[0].length;
+		const tagIds: string[] = [];
+		let closed = false;
+		while (index < line.length) {
+			while (index < line.length && /\s/.test(line[index]!)) index++;
+			if (index >= line.length) break;
+			if (line[index] === ">") {
+				openTagPattern.lastIndex = index + 1;
+				closed = true;
+				break;
+			}
+			if (line[index] === "/" && line[index + 1] === ">") {
+				openTagPattern.lastIndex = index + 2;
+				closed = true;
+				break;
+			}
+
+			const nameStart = index;
+			while (index < line.length && !/[\s=/>]/.test(line[index]!)) index++;
+			const attrName = line.slice(nameStart, index).toLowerCase();
+			if (!attrName) {
+				index++;
+				continue;
+			}
+
+			while (index < line.length && /\s/.test(line[index]!)) index++;
+			let attrValue: string | undefined;
+			if (line[index] === "=") {
+				index++;
+				while (index < line.length && /\s/.test(line[index]!)) index++;
+				const quote = line[index];
+				if (quote === '"' || quote === "'") {
+					index++;
+					const valueStart = index;
+					while (index < line.length && line[index] !== quote) index++;
+					attrValue = line.slice(valueStart, index);
+					if (line[index] === quote) index++;
+				} else {
+					const valueStart = index;
+					while (index < line.length && !/[\s>]/.test(line[index]!) && !(line[index] === "/" && line[index + 1] === ">")) {
+						index++;
+					}
+					attrValue = line.slice(valueStart, index);
+				}
+			}
+
+			if (attrName === "id" && attrValue) tagIds.push(attrValue);
+		}
+		if (closed) ids.push(...tagIds);
+	}
+	return ids;
+}
+
 function anchorsInFile(file: string): Set<string> {
 	const ids = new Set<string>();
 	const lines = readFileSync(file, "utf8").split(/\r?\n/);
@@ -143,10 +201,8 @@ function anchorsInFile(file: string): Set<string> {
 			ids.add(headingSlug(heading[1]!, false));
 			if (heading[2]) ids.add(heading[2]);
 		}
-		const lineWithoutInlineCode = stripInlineCode(line);
-		for (const tag of lineWithoutInlineCode.matchAll(/<(?:div|a|span)\s[^>]*>/g)) {
-			const idMatch = /\sid="([^"]+)"/.exec(tag[0]);
-			if (idMatch) ids.add(idMatch[1]!);
+		for (const id of extractHtmlElementIds(stripInlineCode(line))) {
+			ids.add(id);
 		}
 	}
 

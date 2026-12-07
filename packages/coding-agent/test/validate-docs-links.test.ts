@@ -40,6 +40,7 @@ describe("validate-docs-links", () => {
 					{ source: "/old-wildcard/:slug*", destination: "/new/:slug*" },
 					{ source: "/libsql", destination: "/storage#moving-off-libsql" },
 					{ source: "/legacy-div", destination: "/storage#legacy-section" },
+					{ source: "/single-quoted-div", destination: "/storage#single-quoted-id" },
 					{ source: "/plain-heading", destination: "/storage#whats-next" },
 					{ source: "/external", destination: "https://example.com/docs" },
 				],
@@ -52,6 +53,8 @@ describe("validate-docs-links", () => {
 				"## Move off libSQL {#moving-off-libsql}",
 				"",
 				'<div id="legacy-section" />',
+				"",
+				"<div id='single-quoted-id' />",
 				"",
 				"## What's next",
 				"",
@@ -111,7 +114,7 @@ describe("validate-docs-links", () => {
 		);
 	});
 
-	it("reports a docs.json redirect targeting a missing anchor (ignoring fenced blocks, inline code, and data-id attributes)", () => {
+	it("reports a docs.json redirect targeting a missing anchor (ignoring fenced blocks, inline code, data-id, and quoted attribute values)", () => {
 		const { repoRoot, docsDir } = createFixture({
 			"docs.json": JSON.stringify(
 				{
@@ -120,6 +123,7 @@ describe("validate-docs-links", () => {
 						{ source: "/old-anchor", destination: "/storage#does-not-exist" },
 						{ source: "/code-anchor", destination: "/storage#only-code" },
 						{ source: "/data-id-anchor", destination: "/storage#metadata" },
+						{ source: "/title-attr-anchor", destination: "/storage#not-an-id" },
 					],
 				},
 				null,
@@ -133,6 +137,8 @@ describe("validate-docs-links", () => {
 				"",
 				'<div data-id="metadata" />',
 				"",
+				`<div title='Metadata with id="not-an-id"' />`,
+				"",
 				"````markdown",
 				"```text",
 				"example",
@@ -144,13 +150,14 @@ describe("validate-docs-links", () => {
 		});
 
 		const result = validateDocsLinks(docsDir, repoRoot);
-		assert.equal(result.findings.length, 3);
+		assert.equal(result.findings.length, 4);
 		assert.deepEqual(
 			result.findings.map((finding) => [finding.kind, finding.target]),
 			[
 				["missing-redirect-anchor", "/storage#does-not-exist"],
 				["missing-redirect-anchor", "/storage#only-code"],
 				["missing-redirect-anchor", "/storage#metadata"],
+				["missing-redirect-anchor", "/storage#not-an-id"],
 			],
 		);
 	});
