@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { closeSync, ftruncateSync, openSync, writeSync } from "node:fs";
 import { gptCrc32, vhdxCrc32c, writeGuid } from "../../packages/coding-agent/src/core/snapshots/vhdx-identity.js";
 
 export const KiB = 1024;
@@ -41,12 +41,6 @@ export const FIXTURE_OFFSETS = {
 	payload: 4 * MiB,
 } as const;
 
-/**
- * Payload blocks sit 2 MiB apart in the file, with an unallocated megabyte between them, so that reading past the end of
- * one block never finds the next block's bytes.
- */
-const PAYLOAD_STRIDE = 2 * MiB;
-
 /** A Windows recovery partition, the fixture's entry in the last slot of the entry array when asked for. */
 export const RECOVERY_TYPE = "de94bba4-06d1-4d40-a16a-bfd50179d6ac";
 export const LAST_ENTRY_GUID = "7f7f7f7f-1111-4222-8333-444444444444";
@@ -59,33 +53,44 @@ export interface VhdxFixtureShape {
 	readonly logicalSectorSize?: 512 | 4096;
 	/** Whether the last slot of the GPT entry array holds a partition too (a recovery partition). */
 	readonly lastEntryUsed?: boolean;
+	/** Bytes of a VHDX payload block: 1 MiB unless given. */
+	readonly blockSize?: number;
+	/** Slots in each GPT entry array: 128 unless given. */
+	readonly entryCount?: number;
 }
 
 /**
  * Where the fixture puts the virtual disk's blocks: each block that holds a piece of the partition table gets a payload
- * block in the file, in the order of the blocks, from 4 MiB on. A payload block's BAT entry is at `block +
+ * block in the file, in the order of the blocks, from 4 MiB on. Payload blocks sit a block and a megabyte apart, so
+ * that reading past the end of one block never finds the next block's bytes. A payload block's BAT entry is at `block +
  * floor(block / chunkRatio)`, `chunkRatio` being `2^23 * logicalSectorSize / blockSize`: the BAT keeps one sector
  * bitmap entry after every `chunkRatio` payload entries (VHDX specification, section 2.5).
  */
 function fixtureGeometry(shape: VhdxFixtureShape = {}) {
 	const virtualSize = shape.virtualSize ?? VIRTUAL_SIZE;
 	const sector = shape.logicalSectorSize ?? SECTOR;
+	const blockSize = shape.blockSize ?? BLOCK_SIZE;
+	const entryCount = shape.entryCount ?? ENTRIES;
+	const stride = blockSize + MiB;
 	const lastLba = virtualSize / sector - 1;
-	const entrySectors = (ENTRIES * ENTRY_SIZE) / sector;
-	const chunkRatio = (2 ** 23 * sector) / BLOCK_SIZE;
-	const blockOf = (lba: number) => Math.floor((lba * sector) / BLOCK_SIZE);
+	const entrySectors = (entryCount * ENTRY_SIZE) / sector;
+	const chunkRatio = (2 ** 23 * sector) / blockSize;
+	const blockOf = (lba: number) => Math.floor((lba * sector) / blockSize);
 	const primaryBlocks = [blockOf(0), blockOf(2 + entrySectors - 1)];
 	const backupBlocks = [blockOf(lastLba - entrySectors), blockOf(lastLba)];
 	const allocated = [...new Set([...primaryBlocks, ...backupBlocks])].sort((a, b) => a - b);
 	const fileOffsetOfLba = (lba: number): number => {
 		const virtualOffset = lba * sector;
-		const index = allocated.indexOf(Math.floor(virtualOffset / BLOCK_SIZE));
-		return FIXTURE_OFFSETS.payload + index * PAYLOAD_STRIDE + (virtualOffset % BLOCK_SIZE);
+		const index = allocated.indexOf(Math.floor(virtualOffset / blockSize));
+		return FIXTURE_OFFSETS.payload + index * stride + (virtualOffset % blockSize);
 	};
 	const batIndex = (block: number) => block + Math.floor(block / chunkRatio);
 	return {
 		virtualSize,
 		sector,
+		blockSize,
+		entryCount,
+		stride,
 		lastLba,
 		entrySectors,
 		primaryBlocks,
@@ -134,16 +139,21 @@ function gptHeader(
 	h.writeBigUInt64LE(BigInt(g.lastLba - 1 - g.entrySectors), 48);
 	writeGuid(h, 56, BASE.disk);
 	h.writeBigUInt64LE(BigInt(entriesLba), 72);
-	h.writeUInt32LE(ENTRIES, 80);
+	h.writeUInt32LE(g.entryCount, 80);
 	h.writeUInt32LE(ENTRY_SIZE, 84);
 	h.writeUInt32LE(entriesCrc, 88);
 	h.writeUInt32LE(gptCrc32(h.subarray(0, 92)), 16);
 	return h;
 }
 
+/**
+ * The partitions: a 16 MiB Microsoft reserved partition from the first usable sector, then a basic data partition up to
+ * the last usable sector, or up to the sector before it when a one-sector recovery partition takes the last slot.
+ */
 function gptEntries(g: ReturnType<typeof fixtureGeometry>): Buffer {
-	const e = Buffer.alloc(ENTRIES * ENTRY_SIZE);
+	const e = Buffer.alloc(g.entryCount * ENTRY_SIZE);
 	const first = BigInt(2 + g.entrySectors);
+	const lastUsable = BigInt(g.lastLba - 1 - g.entrySectors);
 	const msrSectors = BigInt((16 * MiB) / g.sector);
 	writeGuid(e, 0, MSR_TYPE);
 	writeGuid(e, 16, BASE.msr);
@@ -153,14 +163,14 @@ function gptEntries(g: ReturnType<typeof fixtureGeometry>): Buffer {
 	writeGuid(e, ENTRY_SIZE, BASIC_DATA_TYPE);
 	writeGuid(e, ENTRY_SIZE + 16, BASE.data);
 	e.writeBigUInt64LE(first + msrSectors, ENTRY_SIZE + 32);
-	e.writeBigUInt64LE(BigInt(g.lastLba - 1 - g.entrySectors), ENTRY_SIZE + 40);
+	e.writeBigUInt64LE(g.lastEntryUsed ? lastUsable - 1n : lastUsable, ENTRY_SIZE + 40);
 	e.write("Basic data partition", ENTRY_SIZE + 56, "utf16le");
 	if (g.lastEntryUsed) {
-		const at = (ENTRIES - 1) * ENTRY_SIZE;
+		const at = (g.entryCount - 1) * ENTRY_SIZE;
 		writeGuid(e, at, RECOVERY_TYPE);
 		writeGuid(e, at + 16, LAST_ENTRY_GUID);
-		e.writeBigUInt64LE(BigInt(g.lastLba - 1 - g.entrySectors), at + 32);
-		e.writeBigUInt64LE(BigInt(g.lastLba - 1 - g.entrySectors), at + 40);
+		e.writeBigUInt64LE(lastUsable, at + 32);
+		e.writeBigUInt64LE(lastUsable, at + 40);
 		e.write("Recovery", at + 56, "utf16le");
 	}
 	return e;
@@ -201,7 +211,7 @@ function metadataRegion(hasParent: boolean, g: ReturnType<typeof fixtureGeometry
 	m.write("metadata", 0, "latin1");
 	const items: [string, Buffer][] = [];
 	const params = Buffer.alloc(8);
-	params.writeUInt32LE(BLOCK_SIZE, 0);
+	params.writeUInt32LE(g.blockSize, 0);
 	params.writeUInt32LE(hasParent ? 2 : 0, 4);
 	items.push(["caa16737-fa36-4d43-b3b6-33f0aa44e76b", params]);
 	const id = Buffer.alloc(16);
@@ -232,7 +242,8 @@ function metadataRegion(hasParent: boolean, g: ReturnType<typeof fixtureGeometry
 
 /**
  * A dynamic VHDX with a GPT disk (Microsoft reserved + basic data partition), shaped as Windows' diskpart makes them,
- * written to `path`.
+ * written to `path`. The file runs to the end of its last payload block plus a megabyte; payload bytes the partition
+ * table doesn't use are left as holes.
  */
 export function writeVhdxFixture(
 	path: string,
@@ -244,7 +255,8 @@ export function writeVhdxFixture(
 ): string {
 	const g = fixtureGeometry(options);
 	const layout = vhdxFixtureLayout(options);
-	const file = Buffer.alloc(FIXTURE_OFFSETS.payload + g.allocated.length * PAYLOAD_STRIDE);
+	const file = Buffer.alloc(FIXTURE_OFFSETS.payload);
+	const payload: { readonly offset: number; readonly bytes: Buffer }[] = [];
 	file.write("vhdxfile", 0, "latin1");
 	file.write("atomic test", 8, "utf16le");
 	vhdxHeader(2n, options.logGuid).copy(file, FIXTURE_OFFSETS.headers[0]);
@@ -255,28 +267,44 @@ export function writeVhdxFixture(
 	const backupOnly = g.backupBlocks.filter((block) => !g.primaryBlocks.includes(block));
 	g.allocated.forEach((block, i) => {
 		if (options.backupAllocated === false && backupOnly.includes(block)) return;
-		const payloadMiB = BigInt((FIXTURE_OFFSETS.payload + i * PAYLOAD_STRIDE) / MiB);
+		const payloadMiB = BigInt((FIXTURE_OFFSETS.payload + i * g.stride) / MiB);
 		file.writeBigUInt64LE(6n | (payloadMiB << 20n), FIXTURE_OFFSETS.bat + g.batIndex(block) * 8);
 	});
 	const mbr = Buffer.alloc(g.sector);
 	mbr[450] = 0xee;
 	mbr.writeUInt16LE(0xaa55, 510);
-	mbr.copy(file, g.fileOffsetOfLba(0));
+	payload.push({ offset: g.fileOffsetOfLba(0), bytes: mbr });
 	const entries = gptEntries(g);
 	const entriesCrc = gptCrc32(entries);
-	gptHeader(g, 1, g.lastLba, 2, entriesCrc).copy(file, layout.primaryHeader);
-	writeAcross(file, g, 2, entries);
+	payload.push({ offset: layout.primaryHeader, bytes: gptHeader(g, 1, g.lastLba, 2, entriesCrc) });
+	payload.push(...across(g, 2, entries));
 	if (options.backupAllocated !== false) {
-		writeAcross(file, g, g.lastLba - g.entrySectors, entries);
-		gptHeader(g, g.lastLba, 1, g.lastLba - g.entrySectors, entriesCrc).copy(file, layout.backupHeader);
+		payload.push(...across(g, g.lastLba - g.entrySectors, entries));
+		payload.push({
+			offset: layout.backupHeader,
+			bytes: gptHeader(g, g.lastLba, 1, g.lastLba - g.entrySectors, entriesCrc),
+		});
 	}
-	writeFileSync(path, file);
+	const fd = openSync(path, "w");
+	try {
+		writeSync(fd, file, 0, file.length, 0);
+		ftruncateSync(fd, FIXTURE_OFFSETS.payload + g.allocated.length * g.stride);
+		for (const { offset, bytes } of payload) writeSync(fd, bytes, 0, bytes.length, offset);
+	} finally {
+		closeSync(fd);
+	}
 	return path;
 }
 
-/** Writes `bytes` at virtual sector `lba` on, sector by sector, so that a range across two blocks lands in both. */
-function writeAcross(file: Buffer, g: ReturnType<typeof fixtureGeometry>, lba: number, bytes: Buffer): void {
+/** `bytes` at virtual sector `lba` on, sector by sector, so that a range across two blocks lands in both. */
+function across(
+	g: ReturnType<typeof fixtureGeometry>,
+	lba: number,
+	bytes: Buffer,
+): { readonly offset: number; readonly bytes: Buffer }[] {
+	const pieces: { readonly offset: number; readonly bytes: Buffer }[] = [];
 	for (let at = 0; at < bytes.length; at += g.sector) {
-		bytes.copy(file, g.fileOffsetOfLba(lba + at / g.sector), at, at + g.sector);
+		pieces.push({ offset: g.fileOffsetOfLba(lba + at / g.sector), bytes: bytes.subarray(at, at + g.sector) });
 	}
+	return pieces;
 }

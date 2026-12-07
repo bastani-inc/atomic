@@ -334,43 +334,57 @@ describe("zstd file compression", () => {
 	});
 
 	test.skipIf(process.platform === "win32")(
-		"stops a decompression that is still receiving its input as soon as it is stopped",
+		"stops a decompression that is waiting for more of its input as soon as it is stopped",
 		{ timeout: 30_000 },
 		async () => {
 			const dir = makeTempDir();
 			const compressed = join(dir, "raw.zst");
 			const raw = randomBytes(2 * 1024 * 1024);
 			writeFileSync(compressed, zstdCompressSync(raw));
-			// A named pipe fed 16 KiB every 50 ms, as a slow download would be: about six seconds in all.
+			// A named pipe a feeder writes the input into, 16 KiB every 50 ms (about six seconds in all), saying when it has
+			// written the first piece. It then holds the pipe open, so the input never ends. (A read waiting on a pipe that
+			// gets no more data would hold up any stream's close; the files a decompression reads always answer.)
 			const fifo = join(dir, "slow.zst");
 			execFileSync("mkfifo", [fifo]);
 			const feeder = spawn(
 				process.execPath,
 				[
 					"-e",
-					`const fs = require("node:fs"); const data = fs.readFileSync(${JSON.stringify(compressed)}); const fd = fs.openSync(${JSON.stringify(fifo)}, "w"); let at = 0; const timer = setInterval(() => { if (at >= data.length) { clearInterval(timer); fs.closeSync(fd); return; } fs.writeSync(fd, data.subarray(at, at + 16384)); at += 16384; }, 50);`,
+					`const fs = require("node:fs"); const data = fs.readFileSync(${JSON.stringify(compressed)}); const fd = fs.openSync(${JSON.stringify(fifo)}, "w"); let at = 0; setInterval(() => { if (at < data.length) { fs.writeSync(fd, data.subarray(at, at + 16384)); at += 16384; if (at === 16384) process.stdout.write("fed\\n"); } }, 50);`,
 				],
-				{ stdio: "ignore" },
+				{ stdio: ["ignore", "pipe", "ignore"] },
 			);
+			const exited = new Promise<void>((resolve) => feeder.once("exit", () => resolve()));
+			const fed = new Promise<void>((resolve, reject) => {
+				feeder.stdout.on("data", (chunk: Buffer) => {
+					if (chunk.toString().includes("fed")) resolve();
+				});
+				feeder.once("exit", (code) => reject(new Error(`the feeder exited (${code}) before it wrote`)));
+			});
 			try {
 				const outDir = join(dir, "out");
 				mkdirSync(outDir);
 				const stop = new AbortController();
 				const reason = new Error("caller stopped");
-				setTimeout(() => stop.abort(reason), 300);
-				const started = performance.now();
-				await assert.rejects(
+				const decompressing = assert.rejects(
 					decompressFileZstd(fifo, join(outDir, "raw.bin"), {
 						maxOutputBytes: 4 * 1024 * 1024,
 						signal: stop.signal,
 					}),
 					(error) => error === reason,
 				);
-				const took = performance.now() - started;
+				// The feeder opens the pipe for writing only once the decompression has opened it to read.
+				await fed;
+				const stoppedAt = performance.now();
+				stop.abort(reason);
+				await decompressing;
+				const took = performance.now() - stoppedAt;
 				assert.ok(took < 3_000, `the decompression went on for ${Math.round(took)} ms after it was stopped`);
+				assert.equal(feeder.exitCode, null, "the feeder still holds the pipe open");
 				assert.deepEqual(readdirSync(outDir), []);
 			} finally {
 				feeder.kill("SIGKILL");
+				await exited;
 			}
 		},
 	);

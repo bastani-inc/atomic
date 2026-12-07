@@ -6,11 +6,14 @@ import {
 	openSync,
 	readdirSync,
 	readFileSync,
+	readlinkSync,
 	readSync,
 	rmSync,
+	statSync,
 	truncateSync,
 	writeSync,
 } from "node:fs";
+import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
@@ -377,16 +380,34 @@ describe("a VHDX whose disk identity can't be set is refused, and left as it was
 	});
 
 	test("two whole GPT copies that list different numbers of entries", async () => {
-		const path = fixture();
-		const entries = Buffer.alloc(4096 * 128);
-		readBytes(path, LAYOUT.primaryEntries, 128 * 128).copy(entries);
-		for (let i = 0; i < 1024; i += 1) {
-			writeBytes(path, vhdxFixtureSectorOffset({}, 2 + i), entries.subarray(i * 512, (i + 1) * 512));
+		// A disk whose copies hold 4096 entries each, then a backup copy of only its first 128 entries: still a whole
+		// copy whose own entry array lies past the last usable sector, differing from the primary only in its count.
+		const shape = { entryCount: 4096 };
+		const path = fixture(shape);
+		const layout = vhdxFixtureLayout(shape);
+		const entries = readBytes(path, layout.primaryEntries, 128 * 128);
+		const entriesLba = LAST_LBA - 32;
+		for (let i = 0; i < 32; i += 1) {
+			writeBytes(path, vhdxFixtureSectorOffset(shape, entriesLba + i), entries.subarray(i * 512, (i + 1) * 512));
 		}
-		changeGptHeader(path, "primary", (h) => {
-			h.writeUInt32LE(4096, 80);
-			h.writeUInt32LE(gptCrc32(entries), 88);
-		});
+		changeGptHeader(
+			path,
+			"backup",
+			(h) => {
+				assert.ok(h.readBigUInt64LE(48) < BigInt(entriesLba), "the entries lie past the last usable sector");
+				h.writeBigUInt64LE(BigInt(entriesLba), 72);
+				h.writeUInt32LE(128, 80);
+				h.writeUInt32LE(gptCrc32(entries), 88);
+			},
+			{ layout },
+		);
+
+		await refusedAsDamaged(path, "its primary and backup GPT copies hold different partition tables.");
+	});
+
+	test("two whole GPT copies with the same entries whose headers name different last usable sectors", async () => {
+		const path = fixture();
+		changeGptHeader(path, "backup", (h) => h.writeBigUInt64LE(h.readBigUInt64LE(48) - 1n, 48));
 
 		await refusedAsDamaged(path, "its primary and backup GPT copies hold different partition tables.");
 	});
@@ -626,72 +647,79 @@ describe("the edges of what a VHDX may hold", () => {
 		await assert.rejects(readVhdxIdentity(path), { message: `short read at ${FIXTURE_OFFSETS.regionTables[0]}` });
 	});
 
-	test("of two headers with the same sequence number the first is current, and the next header goes over the second", async () => {
+	test("a write the file system cuts short is finished from where it stopped", async () => {
 		const path = fixture();
-		changeVhdxHeader(path, 1, (h) => h.writeBigUInt64LE(2n, 8));
-
-		assert.deepEqual(await setVhdxIdentity(path, TARGET), { changed: true });
-
-		assert.equal(readBytes(path, FIXTURE_OFFSETS.headers[0], 4 * KiB).readBigUInt64LE(8), 2n);
-		assert.equal(readBytes(path, FIXTURE_OFFSETS.headers[1], 4 * KiB).readBigUInt64LE(8), 3n);
+		// File systems may write only part of what they are asked to (FUSE, NFS, or a write that reaches the file size
+		// limit). Here every write of more than one byte writes only its first half.
+		const probe = await open(path, "r");
+		const fileHandle = Object.getPrototypeOf(probe) as {
+			write: (
+				this: unknown,
+				buffer: Uint8Array,
+				offset: number,
+				length: number,
+				position: number,
+			) => Promise<unknown>;
+		};
+		await probe.close();
+		const write = fileHandle.write;
+		let cut = 0;
+		fileHandle.write = function (buffer, offset, length, position) {
+			if (length <= 1) return write.call(this, buffer, offset, length, position);
+			cut += 1;
+			return write.call(this, buffer, offset, Math.floor(length / 2), position);
+		};
+		try {
+			await givesChainAToEachCopy(path);
+		} finally {
+			fileHandle.write = write;
+		}
+		assert.ok(cut > 0, "the rewrite's writes were cut short");
+		const next = readBytes(path, FIXTURE_OFFSETS.headers[1], 4 * KiB);
+		assert.equal(next.readBigUInt64LE(8), 3n);
+		const checked = Buffer.from(next);
+		checked.writeUInt32LE(0, 4);
+		assert.equal(vhdxCrc32c(checked), next.readUInt32LE(4), "the new header is whole");
 	});
 
 	test("a VHDX with 256 MiB blocks, the largest the format allows, gets the identity", async () => {
-		const path = fixture();
-		// One 256 MiB block holds the whole 64 MiB disk, so every sector sits at the first payload block plus its offset.
-		const params = readBytes(path, FIXTURE_OFFSETS.metadataItems, 8);
-		params.writeUInt32LE(256 * MiB, 0);
-		writeBytes(path, FIXTURE_OFFSETS.metadataItems, params);
-		for (const lba of [LAST_LBA - 32, LAST_LBA]) {
-			const sectors = lba === LAST_LBA ? 1 : 32;
-			for (let i = 0; i < sectors; i += 1) {
-				const sector = readBytes(path, vhdxFixtureSectorOffset({}, lba + i), 512);
-				writeBytes(path, FIXTURE_OFFSETS.payload + (lba + i) * 512, sector);
-			}
-		}
+		// One 256 MiB block, from 4 MiB in the file to 260 MiB, holds the whole 64 MiB disk.
+		const shape = { blockSize: 256 * MiB };
+		const path = fixture(shape);
+		assert.equal(vhdxFixtureLayout(shape).backupHeader, FIXTURE_OFFSETS.payload + 64 * MiB - 512);
+		assert.ok(statSync(path).size >= FIXTURE_OFFSETS.payload + 256 * MiB, "the file holds the whole block");
 
-		assert.deepEqual(await setVhdxIdentity(path, TARGET), { changed: true });
-		assert.deepEqual(await readVhdxIdentity(path), chainA());
+		await givesChainAToEachCopy(path, shape);
 	});
 
 	test("a GPT whose entry arrays hold 4096 entries, the most Atomic reads, gets the identity", async () => {
-		const path = fixture();
-		const entries = Buffer.alloc(4096 * 128);
-		readBytes(path, LAYOUT.primaryEntries, 128 * 128).copy(entries);
-		const crc = gptCrc32(entries);
-		const backupEntriesLba = LAST_LBA - 1024;
-		for (let i = 0; i < 1024; i += 1) {
-			const piece = entries.subarray(i * 512, (i + 1) * 512);
-			writeBytes(path, vhdxFixtureSectorOffset({}, 2 + i), piece);
-			writeBytes(path, vhdxFixtureSectorOffset({}, backupEntriesLba + i), piece);
-		}
-		changeGptHeader(path, "primary", (h) => {
-			h.writeUInt32LE(4096, 80);
-			h.writeUInt32LE(crc, 88);
-		});
-		changeGptHeader(path, "backup", (h) => {
-			h.writeBigUInt64LE(BigInt(backupEntriesLba), 72);
-			h.writeUInt32LE(4096, 80);
-			h.writeUInt32LE(crc, 88);
-		});
+		const shape = { entryCount: 4096 };
+		const path = fixture(shape);
 
-		assert.deepEqual(await setVhdxIdentity(path, TARGET), { changed: true });
-		assert.deepEqual(await readVhdxIdentity(path), chainA());
+		await givesChainAToEachCopy(path, shape);
 	});
 
 	test.skipIf(process.platform !== "linux")(
-		"reading or setting the identity leaves no file open, whether it succeeds or refuses",
+		"reading or setting the identity leaves neither image open, whether it succeeds or refuses",
 		async () => {
-			const openFiles = () => readdirSync("/proc/self/fd").length;
-			const before = openFiles();
 			const path = fixture();
-			await readVhdxIdentity(path);
-			await setVhdxIdentity(path, TARGET);
 			const damaged = fixture();
 			for (const at of [LAYOUT.primaryHeader, LAYOUT.backupHeader]) writeBytes(damaged, at, Buffer.alloc(512));
+			/** The descriptors of this process that refer to either image. */
+			const openImages = () =>
+				readdirSync("/proc/self/fd").flatMap((fd) => {
+					try {
+						const target = readlinkSync(join("/proc/self/fd", fd));
+						return target === path || target === damaged ? [target] : [];
+					} catch {
+						return [];
+					}
+				});
+			await readVhdxIdentity(path);
+			await setVhdxIdentity(path, TARGET);
 			await refusal(readVhdxIdentity(damaged));
 			await refusal(setVhdxIdentity(damaged, TARGET));
-			assert.equal(openFiles(), before);
+			assert.deepEqual(openImages(), []);
 		},
 	);
 });
