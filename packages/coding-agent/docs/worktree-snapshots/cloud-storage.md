@@ -779,7 +779,7 @@ You can test cloud snapshot storage locally without a cloud account by running A
 
 ## Cost estimates
 
-Because snapshots store only changed 8 MiB chunks compressed with zstd and deduplicate identical content by SHA-256, storage usage stays proportional to changed blocks rather than full virtual disk sizes. With Atomic's own mount on Linux and macOS, a save after the first stores only the blocks written since the last save, as one more layer; every few saves, one save stores everything that differs from the base again (see [How saves stack](/worktree-snapshots#how-saves-stack)). The following table gives approximate monthly cloud storage footprints:
+Because snapshots store only changed chunks (8 MiB of the image, or 64 MiB for a layer on the last save) compressed with zstd and deduplicate identical content by SHA-256, storage usage stays proportional to changed blocks rather than full virtual disk sizes. With Atomic's own mount on Linux and macOS, a save after the first stores only the blocks written since the last save, as one more layer; every few saves, one save stores everything that differs from the base again (see [How saves stack](/worktree-snapshots#how-saves-stack)). The following table gives approximate monthly cloud storage footprints:
 
 | Workload | Typical stored size | Approximate cloud storage cost per month |
 | --- | --- | --- |
