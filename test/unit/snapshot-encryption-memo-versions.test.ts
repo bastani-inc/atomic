@@ -1,7 +1,8 @@
 /**
  * The verified-object memo of an encrypting snapshot store records the version whose bytes a put just read and checked,
  * so the next put of the same content trusts that version without reading it again: both when the stored copy was good
- * and when the put repaired a damaged one. A read reports a version to its caller only when the store gave one.
+ * and when the put repaired a copy damaged under its own key. A read reports a version to its caller only when the
+ * store gave one.
  */
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
@@ -10,8 +11,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "vitest";
 import {
+	deriveSnapshotEncryptionKeys,
 	EncryptedSnapshotObjectStore,
 	encryptSnapshotPayload,
+	keyedDataObjectKey,
 } from "../../packages/coding-agent/src/core/snapshot-storage/encryption.js";
 import { SnapshotStoreError } from "../../packages/coding-agent/src/core/snapshot-storage/errors.js";
 import { sha256Bytes } from "../../packages/coding-agent/src/core/snapshot-storage/stream-utils.js";
@@ -82,9 +85,13 @@ function countingStore(objects: Map<string, Stored>, versions = true) {
 describe("the verified-object memo of an encrypting snapshot store", () => {
 	let cacheDir: string;
 	const encryptionKey = randomBytes(32);
+	const keys = deriveSnapshotEncryptionKeys(encryptionKey);
 	const plaintext = new TextEncoder().encode("a chunk two saves upload");
 	const plaintextSha256 = sha256Bytes(plaintext);
 	const key = dataObjectKey(plaintextSha256);
+	// The wrapped store holds the object under its keyed name.
+	const stored = keyedDataObjectKey(keys.nameKey, plaintextSha256);
+	const good = encryptSnapshotPayload(key, plaintext, plaintextSha256, keys);
 	const putChunk = (store: EncryptedSnapshotObjectStore) =>
 		store.putIfAbsent(key, plaintext, { sha256: plaintextSha256, size: plaintext.byteLength });
 
@@ -97,8 +104,7 @@ describe("the verified-object memo of an encrypting snapshot store", () => {
 	});
 
 	test("a put that finds the content already stored reads it once, and the next put trusts the version it checked", async () => {
-		const good = encryptSnapshotPayload(key, plaintext, plaintextSha256, encryptionKey);
-		const inner = countingStore(new Map([[key, { bytes: good, etag: etagOf(good) }]]));
+		const inner = countingStore(new Map([[stored, { bytes: good, etag: etagOf(good) }]]));
 		const store = new EncryptedSnapshotObjectStore(inner.store, encryptionKey, cacheDir);
 
 		assert.equal((await putChunk(store)).created, false);
@@ -108,14 +114,15 @@ describe("the verified-object memo of an encrypting snapshot store", () => {
 		await store.close();
 	});
 
-	test("a put that repairs a damaged copy records the repaired version, so the next put doesn't read it again", async () => {
-		const damaged = new Uint8Array(randomBytes(plaintext.byteLength + 36));
-		const objects = new Map([[key, { bytes: damaged, etag: etagOf(damaged) }]]);
+	test("a put that repairs a copy damaged under its own key records the repaired version, so the next put doesn't read it again", async () => {
+		const damaged = new Uint8Array(good);
+		damaged[damaged.byteLength - 1]! ^= 0xff;
+		const objects = new Map([[stored, { bytes: damaged, etag: etagOf(damaged) }]]);
 		const inner = countingStore(objects);
 		const store = new EncryptedSnapshotObjectStore(inner.store, encryptionKey, cacheDir);
 
 		assert.equal((await putChunk(store)).created, true, "the damaged copy is replaced");
-		assert.notEqual(objects.get(key)?.etag, etagOf(damaged));
+		assert.notEqual(objects.get(stored)?.etag, etagOf(damaged));
 		const readsAfterRepair = inner.reads();
 		assert.equal((await putChunk(store)).created, false);
 		assert.equal(inner.reads(), readsAfterRepair, "the put after the repair reads the repaired object again");
@@ -123,8 +130,7 @@ describe("the verified-object memo of an encrypting snapshot store", () => {
 	});
 
 	test("a read tells its caller no version when the store gave none", async () => {
-		const good = encryptSnapshotPayload(key, plaintext, plaintextSha256, encryptionKey);
-		const inner = countingStore(new Map([[key, { bytes: good, etag: etagOf(good) }]]), false);
+		const inner = countingStore(new Map([[stored, { bytes: good, etag: etagOf(good) }]]), false);
 		const store = new EncryptedSnapshotObjectStore(inner.store, encryptionKey, cacheDir);
 		const announced: unknown[] = [];
 
