@@ -192,7 +192,7 @@ async function readLocalVersion(
 		return { st: found, etag: localVersion(key, found, undefined) };
 	}
 	for (let attempt = 0; attempt < 3; attempt += 1) {
-		signal?.throwIfAborted();
+		if (attempt > 0) signal?.throwIfAborted();
 		const read = await tryReadNonDataLocalVersionOnce(key, path, signal);
 		if (read.kind === "ok") return { st: read.st, etag: read.etag };
 		if (read.kind === "missing") return undefined;
