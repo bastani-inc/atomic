@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
 import { AgentSessionRuntime } from "../src/core/agent-session-runtime.js";
+import { findSessionOpenHolder } from "../src/core/session-open-markers.js";
 import { main } from "../src/main.js";
 import { bunExecutable } from "./cli-test-helpers.js";
 
@@ -41,6 +42,20 @@ function cleanEnv(home: string, agentDir: string): NodeJS.ProcessEnv {
 	return env;
 }
 
+function seedJsonlSession(root: string, sessionId: string, cwd: string): string {
+	const sessionsDir = join(root, "sessions");
+	mkdirSync(sessionsDir, { recursive: true });
+	const header = {
+		type: "session",
+		version: 4,
+		id: sessionId,
+		createdAt: new Date().toISOString(),
+		cwd,
+	};
+	writeFileSync(join(sessionsDir, `${sessionId}.jsonl`), `${JSON.stringify(header)}\n`, "utf8");
+	return sessionsDir;
+}
+
 const dirs: string[] = [];
 const savedEnv = new Map<string, string | undefined>();
 
@@ -64,13 +79,31 @@ describe("CLI startup errors after runtime creation dispose the runtime before e
 	for (const scenario of [
 		{
 			name: "runtime diagnostic error (--api-key without model)",
-			args: ["--no-extensions", "--api-key", "test-key", "-p", "hello"],
+			args: (sessionsDir: string) => [
+				"--no-extensions",
+				"--session-dir",
+				sessionsDir,
+				"--session",
+				"startup-error",
+				"--api-key",
+				"test-key",
+				"-p",
+				"hello",
+			],
 			expectedStderr: "--api-key requires a model",
 			clearSessionModel: false,
 		},
 		{
 			name: "missing model in print mode",
-			args: ["--no-extensions", "-p", "hello"],
+			args: (sessionsDir: string) => [
+				"--no-extensions",
+				"--session-dir",
+				sessionsDir,
+				"--session",
+				"startup-error",
+				"-p",
+				"hello",
+			],
 			expectedStderr: "No models available",
 			clearSessionModel: true,
 		},
@@ -82,6 +115,7 @@ describe("CLI startup errors after runtime creation dispose the runtime before e
 			const agentDir = join(root, "agent");
 			mkdirSync(home, { recursive: true });
 			mkdirSync(agentDir, { recursive: true });
+			const sessionsDir = seedJsonlSession(root, "startup-error", process.cwd());
 			for (const key of Object.keys(process.env)) {
 				if (PROVIDER_ENV_PATTERN.test(key)) setEnv(key, undefined);
 			}
@@ -109,15 +143,21 @@ describe("CLI startup errors after runtime creation dispose the runtime before e
 			let disposeStarted = false;
 			let disposeFinished = false;
 			let disposedBeforeExit = false;
+			let markerObservedBeforeDispose = false;
 			const originalDispose = AgentSessionRuntime.prototype.dispose;
 			vi.spyOn(AgentSessionRuntime.prototype, "dispose").mockImplementation(function (
 				this: AgentSessionRuntime,
 				options,
 			) {
 				disposeStarted = true;
-				return originalDispose.call(this, options).finally(() => {
-					disposeFinished = true;
-				});
+				return findSessionOpenHolder("startup-error", { agentDir })
+					.then((holder) => {
+						markerObservedBeforeDispose = holder?.pid === process.pid;
+						return originalDispose.call(this, options);
+					})
+					.finally(() => {
+						disposeFinished = true;
+					});
 			});
 
 			const errors: string[] = [];
@@ -129,13 +169,18 @@ describe("CLI startup errors after runtime creation dispose the runtime before e
 				throw new ProcessExit(code);
 			}) as typeof process.exit);
 
-			const thrown = await main(scenario.args).then(
+			const thrown = await main(scenario.args(sessionsDir)).then(
 				() => undefined,
 				(error: unknown) => error,
 			);
 			assert.ok(thrown instanceof ProcessExit, `expected process.exit, got: ${String(thrown)}`);
 			assert.equal(thrown.code, 1);
 			assert.equal(disposeStarted, true, "runtime.dispose() must be called before exit");
+			assert.equal(
+				markerObservedBeforeDispose,
+				true,
+				"file-backed open-session marker must be held before runtime.dispose() removes it",
+			);
 			assert.equal(disposedBeforeExit, true, "runtime.dispose() must settle before process.exit(1)");
 			assert.ok(
 				errors.join("\n").includes(scenario.expectedStderr),
@@ -147,8 +192,32 @@ describe("CLI startup errors after runtime creation dispose the runtime before e
 
 	test("exited CLI child processes leave no open-session marker or staged temp file on startup errors", () => {
 		const cases = [
-			{ args: ["--api-key", "test-key", "-p", "hello"], expectedStderr: "--api-key requires a model" },
-			{ args: ["worker", "start", "--slots", "2"], expectedStderr: "Unknown option" },
+			{
+				args: (sessionsDir: string) => [
+					"--session-dir",
+					sessionsDir,
+					"--session",
+					"startup-error",
+					"--api-key",
+					"test-key",
+					"-p",
+					"hello",
+				],
+				expectedStderr: "--api-key requires a model",
+			},
+			{
+				args: (sessionsDir: string) => [
+					"--session-dir",
+					sessionsDir,
+					"--session",
+					"startup-error",
+					"worker",
+					"start",
+					"--slots",
+					"2",
+				],
+				expectedStderr: "Unknown option",
+			},
 		];
 		for (const entry of cases) {
 			const root = mkdtempSync(join(tmpdir(), "atomic-startup-error-cli-"));
@@ -157,14 +226,16 @@ describe("CLI startup errors after runtime creation dispose the runtime before e
 			const agentDir = join(root, "agent");
 			mkdirSync(home, { recursive: true });
 			mkdirSync(agentDir, { recursive: true });
-			const result = spawnSync(bunExecutable(), [cli, ...entry.args], {
+			const sessionsDir = seedJsonlSession(root, "startup-error", root);
+			const args = entry.args(sessionsDir);
+			const result = spawnSync(bunExecutable(), [cli, ...args], {
 				cwd: root,
 				env: cleanEnv(home, agentDir),
 				encoding: "utf8",
 				timeout: 60_000,
 				windowsHide: true,
 			});
-			assert.equal(result.status, 1, `args=${entry.args.join(" ")}\nstderr=${result.stderr}`);
+			assert.equal(result.status, 1, `args=${args.join(" ")}\nstderr=${result.stderr}`);
 			assert.ok(
 				result.stderr.includes(entry.expectedStderr),
 				`expected "${entry.expectedStderr}" in stderr:\n${result.stderr}`,
@@ -172,7 +243,7 @@ describe("CLI startup errors after runtime creation dispose the runtime before e
 			assert.deepEqual(
 				listFilesUnder(join(agentDir, "open-sessions")),
 				[],
-				`left files in open-sessions for args=${entry.args.join(" ")}`,
+				`left files in open-sessions for args=${args.join(" ")}`,
 			);
 		}
 	}, 120_000);
