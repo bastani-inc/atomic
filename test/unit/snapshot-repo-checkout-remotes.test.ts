@@ -471,8 +471,11 @@ describe("which repository paths would be one name on a filesystem", () => {
 		]);
 	});
 
-	test("names whose letters have the same upper case, such as σ and the final ς", () => {
-		assert.deepEqual(findPathCollisions(["λόγος.txt", "λόγοσ.txt"], caseInsensitive), [["λόγος.txt", "λόγοσ.txt"]]);
+	test("never letters NTFS keeps apart even where it ignores case: the Kelvin sign and k, ß and ss", () => {
+		assert.deepEqual(findPathCollisions(["\u212a.txt", "k.txt"], caseInsensitive), []);
+		assert.deepEqual(findPathCollisions(["straße.txt", "strasse.txt", "STRASSE.txt"], caseInsensitive), [
+			["STRASSE.txt", "strasse.txt"],
+		]);
 	});
 
 	test("come out in path order, whatever order the paths are listed in", () => {
