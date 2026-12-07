@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
-	bindIdleReferenceAfterWake,
 	bindStackParentBeforeMount,
 	type CheckpointHead,
 	forgetCheckpointClones,
@@ -18,7 +17,6 @@ import {
 	readCheckpointBinding,
 	writeCheckpointBinding,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
-import type { SnapshotMountController } from "../../packages/coding-agent/src/core/snapshots/types.js";
 
 const tempDirs: string[] = [];
 
@@ -120,25 +118,6 @@ describe("binding copies at a wake", () => {
 		rmSync(imagePath);
 		mkdirSync(imagePath);
 		await bindStackParentBeforeMount({ stateDir, imagePath, head });
-		assert.equal(existsSync(join(stateDir, CHECKPOINT_BINDING_FILENAME)), false);
-		assert.deepEqual(clonesIn(stateDir), []);
-	});
-
-	test("a mount that can't be paused gets no idle reference, and an earlier binding is dropped", async () => {
-		const { stateDir, imagePath, copyPath } = stateFolder();
-		await keepSavedCopy(stateDir, imagePath, copyPath);
-		const controller: SnapshotMountController = {
-			async mount() {},
-			async unmount() {},
-		};
-		await bindIdleReferenceAfterWake({
-			stateDir,
-			imagePath,
-			mountPoint: join(stateDir, "mnt"),
-			format: "xfs-raw",
-			head,
-			controller,
-		});
 		assert.equal(existsSync(join(stateDir, CHECKPOINT_BINDING_FILENAME)), false);
 		assert.deepEqual(clonesIn(stateDir), []);
 	});

@@ -59,7 +59,7 @@ import {
 	validateImageManifestV3,
 	validateImageManifestV4,
 } from "./capture.js";
-import { bindIdleReferenceAfterWake, bindStackParentBeforeMount } from "./checkpoint-clone.js";
+import { bindStackParentBeforeMount } from "./checkpoint-clone.js";
 import { sha256FileStreaming } from "./compression.js";
 import {
 	assertExpectedGeneration,
@@ -2370,23 +2370,6 @@ async function restoreSnapshotAttempt(
 				updatedAt: isOlderThanHead ? restoreTimeIso : manifestToApply.createdAt,
 			});
 			await registerMountBinding(config.imageDir, mountPoint, worktreeId, config);
-			// A copy of the mounted image, to tell whether anything was written since (what the mount wrote included).
-			if (linuxCheckpoints) {
-				await bindIdleReferenceAfterWake({
-					stateDir,
-					imagePath: targetImagePath,
-					mountPoint,
-					format: localFormat,
-					head: {
-						chain,
-						generation: finalGeneration,
-						snapshotId: finalSnapshotId,
-						manifestSha256: finalManifestSha256,
-					},
-					controller,
-					signal: options.signal,
-				});
-			}
 			// The previous image is deleted only once the chain marker durably records the restored one, and only while
 			// its name still holds the file moved aside; otherwise restore.json keeps naming it, so the next open reports it.
 			let backupKept = false;

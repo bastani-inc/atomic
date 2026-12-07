@@ -239,10 +239,7 @@ export interface CheckpointCloneBinding {
 	 * mounted the image): the only image a new layer may be diffed against.
 	 */
 	readonly parent?: string;
-	/**
-	 * The clone to compare the live image with for "nothing written since": the save's own copy, or a wake's copy from
-	 * after it mounted the image, which also holds what the mount wrote. Never a parent for a layer.
-	 */
+	/** The clone to compare the live image with for "nothing written since": the save's own copy. */
 	readonly idle?: string;
 }
 

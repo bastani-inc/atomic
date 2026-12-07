@@ -3117,11 +3117,21 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						: await native
 								.blockdiffMeasure({ targetFile: targetPath, baseFile: localBasePath })
 								.catch(() => undefined);
+				// Both bounds need both measures: without the one against the base (a base cache on another file system), or
+				// when the image shares no blocks with the base (then a full diff compares contents, and can be smaller than
+				// the extent maps say), the save stores one diff against the base. A wake downloads every layer, so the stack must also fit in
+				// snapshots.maxDiffBytes, as restore checks: raw bytes, and stored bytes counting the new layer's as raw.
 				const stackBytes =
 					headLayers.reduce((sum, layer) => sum + layer.diffDataBytes, 0) + (delta?.diffDataBytes ?? 0);
+				const stackStoredBytes =
+					headLayers.reduce((sum, layer) => sum + layer.storedBytes, 0) + (delta?.diffDataBytes ?? 0);
 				if (
 					delta !== undefined &&
-					(full === undefined || stackBytes <= MAX_STACK_BYTES_PER_FULL_DIFF * full.diffDataBytes)
+					full !== undefined &&
+					full.sharedExtentsFound &&
+					stackBytes <= MAX_STACK_BYTES_PER_FULL_DIFF * full.diffDataBytes &&
+					stackBytes <= config.maxDiffBytes &&
+					stackStoredBytes <= config.maxDiffBytes
 				) {
 					const created = await native
 						.blockdiffCreate({
@@ -3425,6 +3435,23 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			signal: options.signal,
 		});
 
+		// A wake downloads every layer, so a stacked generation must fit in snapshots.maxDiffBytes as a whole, as restore
+		// checks. The stack was planned to fit with the new layer counted at its raw size; compressing can't make it
+		// larger by more than the encoding's framing, but if it did, the next save stores one diff against the base.
+		if (
+			stacked &&
+			headLayers.reduce((sum, layer) => sum + layer.storedBytes, 0) + split.totalStoredBytes > config.maxDiffBytes
+		) {
+			await forgetCheckpointClones(stateDir);
+			throw new SnapshotError({
+				code: "image-too-large",
+				message:
+					`Generation ${nextGenNumber} would need more than snapshots.maxDiffBytes ` +
+					`(${formatBytesHuman(config.maxDiffBytes)}, ${config.maxDiffBytesSource}) stored across its layers, so a wake couldn't restore it. ` +
+					"Nothing was saved. Save again to store the worktree as one diff against its base.",
+				retryable: true,
+			});
+		}
 		if (split.totalStoredBytes > config.maxDiffBytes) {
 			throw new SnapshotError({
 				code: "image-too-large",

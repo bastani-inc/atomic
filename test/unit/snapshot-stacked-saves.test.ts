@@ -13,9 +13,16 @@ import {
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { initSnapshotWorktree, prepareSnapshotBase, restoreSnapshot, saveSnapshot } from "@bastani/atomic";
+import {
+	initSnapshotWorktree,
+	prepareSnapshotBase,
+	restoreSnapshot,
+	saveSnapshot,
+	snapshotHead,
+} from "@bastani/atomic";
 import { afterEach, describe, test } from "vitest";
 import {
 	openSnapshotObjectStore,
@@ -58,15 +65,21 @@ function sha256File(path: string): string {
 }
 
 /** A machine: its own agent folder, image folder and base cache, saving to the shared store at `storeDir`. */
-function machine(root: string, name: string, storeDir: string) {
+function machine(
+	root: string,
+	name: string,
+	storeDir: string,
+	settings: { readonly baseCacheDir?: string; readonly maxDiffBytes?: number } = {},
+) {
 	const agentDir = join(root, name, "agent");
 	mkdirSync(agentDir, { recursive: true });
 	const snapshots = {
 		on: true,
 		storage: pathToFileURL(storeDir).toString(),
-		baseCacheDir: join(root, name, "bases"),
+		baseCacheDir: settings.baseCacheDir ?? join(root, name, "bases"),
 		imageDir: join(root, name, "images"),
 		imageSizeBytes: IMAGE_BYTES,
+		...(settings.maxDiffBytes !== undefined ? { maxDiffBytes: settings.maxDiffBytes } : {}),
 	};
 	const common = { snapshots, agentDir, env: {} };
 	return {
@@ -84,11 +97,11 @@ function machine(root: string, name: string, storeDir: string) {
 	};
 }
 
-async function setUp(prefix: string) {
+async function setUp(prefix: string, settings: Parameters<typeof machine>[3] = {}) {
 	const root = mkdtempSync(join(xfsRoot!, prefix));
 	tempDirs.push(root);
 	const storeDir = join(root, "store");
-	const a = machine(root, "a", storeDir);
+	const a = machine(root, "a", storeDir, settings);
 	const prepared = await prepareSnapshotBase({
 		imageSizeBytes: IMAGE_BYTES,
 		setup: (mp) => writeFileSync(join(mp, "README.md"), "base\n"),
@@ -266,6 +279,57 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 			assert.equal(readFileSync(join(last, `cycle-${cycle}.txt`), "utf8"), `${cycle}\n`);
 		}
 	}, 300_000);
+
+	test("a write made right after a wake is saved, never reported unchanged", async () => {
+		const t = await setUp("atomic-stack-wake-write-xfs-");
+		const first = t.mount("wt-a");
+		await t.init(first, "wake-write");
+		writeFileSync(join(first, "a.txt"), "a\n");
+		const saved = await t.a.save(first, "wake-write", "release");
+		const wt = t.mount("wt-b");
+		const woke = await restoreSnapshot({ cwd: wt, chain: "wake-write", ...t.a.common });
+		assert.equal(woke.status, "restored", JSON.stringify(woke));
+		writeFileSync(join(wt, "right-after-wake.txt"), "written as the wake finished\n");
+		const head = await snapshotHead({ cwd: wt, chain: "wake-write", ...t.a.common });
+		assert.equal(head.saved, false, "the write is unsaved");
+		const next = await t.a.save(wt, "wake-write");
+		assert.equal(next.unchanged, false);
+		assert.equal(next.generation, saved.generation + 1);
+		await assertGenerationsRebuild(t.store, [next.snapshotId], t.prepared.localBasePath, join(t.root, "rebuilt"));
+	}, 180_000);
+
+	test("a stack that would pass snapshots.maxDiffBytes is stored as one diff, and wakes under the same setting", async () => {
+		const maxDiffBytes = 10 * 1024 * 1024;
+		const t = await setUp("atomic-stack-max-xfs-", { maxDiffBytes });
+		const wt = t.mount("wt");
+		await t.init(wt, "max");
+		writeFileSync(join(wt, "big.bin"), Buffer.alloc(4 * 1024 * 1024, 0x40));
+		const ids = [(await t.a.save(wt, "max")).snapshotId];
+		// Rewriting the 4 MiB keeps the stack within twice one diff, but its layers would hold more than the setting.
+		writeFileSync(join(wt, "big.bin"), Buffer.alloc(4 * 1024 * 1024, 0x41), { flag: "r+" });
+		const rewritten = await t.a.save(wt, "max", "release");
+		ids.push(rewritten.snapshotId);
+		assert.equal((await manifestOf(t.store, rewritten.snapshotId)).version, 3);
+		const woke = await restoreSnapshot({ cwd: t.mount("wt-woken"), chain: "max", ...t.a.common });
+		assert.equal(woke.status, "restored", JSON.stringify(woke));
+		await assertGenerationsRebuild(t.store, ids, t.prepared.localBasePath, join(t.root, "rebuilt"));
+	}, 180_000);
+
+	test("with the base cache on another file system, every save stores one diff against the base", async () => {
+		const otherFileSystem = mkdtempSync(join(tmpdir(), "atomic-stack-bases-"));
+		tempDirs.push(otherFileSystem);
+		const t = await setUp("atomic-stack-bases-xfs-", { baseCacheDir: otherFileSystem });
+		const wt = t.mount("wt");
+		await t.init(wt, "bases");
+		const ids: string[] = [];
+		for (const name of ["a.txt", "b.txt", "c.txt"]) {
+			writeFileSync(join(wt, name), `${name}\n`);
+			const saved = await t.a.save(wt, "bases");
+			ids.push(saved.snapshotId);
+			assert.equal((await manifestOf(t.store, saved.snapshotId)).version, 3, name);
+		}
+		await assertGenerationsRebuild(t.store, ids, t.prepared.localBasePath, join(t.root, "rebuilt"));
+	}, 180_000);
 
 	test("a kept copy bound to another snapshot of the head's generation is never stacked on", async () => {
 		const t = await setUp("atomic-stack-sid-xfs-");

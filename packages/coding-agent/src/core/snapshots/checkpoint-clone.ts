@@ -9,11 +9,13 @@
  * rollback, a fork, a restore, another machine's save, a clone missing or replaced) makes the binding mismatch, and the
  * save writes a full `.bdiff` against the base instead.
  *
- * A binding names up to two clones of one head:
+ * A binding names the clones of one head:
  * - the parent, which holds exactly the head's image and is the only image a new layer is diffed against;
- * - the idle reference, which the live image is compared with to tell whether anything was written since. After a
- *   save both are the save's own copy. After a wake the parent is a copy from before the mount, and the idle reference
- *   one from after it, which also holds what mounting wrote (log and superblock), so it is never a parent.
+ * - the idle reference, which the live image is compared with to tell whether anything was written since.
+ * After a save both are the save's own copy. After a wake there is only a parent, copied before the mount: the mount
+ * writes into the image (its log and superblock), and a copy taken after it could also hold a write another program
+ * made meanwhile, which would then never count as unsaved. Until the first save after a wake, whether anything changed
+ * is decided as without a copy.
  *
  * A save's own copy becomes the kept one only after its head is published, so a save that fails, or a process killed
  * partway, leaves the previous binding, which then names a head that isn't live and makes the next save full.
@@ -30,7 +32,7 @@ import {
 	writeCheckpointBinding,
 } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
-import type { SnapshotMountController, WorktreeImageFormat } from "./types.js";
+import type { WorktreeImageFormat } from "./types.js";
 
 /** The head a binding names. */
 export interface CheckpointHead {
@@ -194,77 +196,6 @@ export async function bindStackParentBeforeMount(options: {
 }
 
 /**
- * At a wake, once the image is mounted and its marker written: keeps a reflink copy of the mounted image as the idle
- * reference of `head`, taken while the worktree is paused, keeping the parent a copy from before the mount left. The
- * copy also holds what mounting wrote, so it only tells whether anything was written since; it is never a parent.
- * Best effort: where it can't (no reflink, no pause, an error, a stop) it leaves no binding, so the next save is full.
- * It throws only when the worktree couldn't be resumed after the pause, which the wake must report.
- */
-export async function bindIdleReferenceAfterWake(options: {
-	readonly stateDir: string;
-	readonly imagePath: string;
-	readonly mountPoint: string;
-	readonly format: WorktreeImageFormat;
-	readonly head: CheckpointHead;
-	readonly controller: SnapshotMountController;
-	readonly signal?: AbortSignal;
-}): Promise<void> {
-	const { controller } = options;
-	const file = `${CLONE_PREFIX}${randomUUID()}.img`;
-	const context = {
-		imagePath: options.imagePath,
-		mountPoint: options.mountPoint,
-		format: options.format,
-		chain: options.head.chain,
-		generation: options.head.generation,
-		baseId: "",
-		...(options.signal ? { signal: options.signal } : {}),
-	};
-	let stillPaused: unknown;
-	try {
-		if (typeof controller.freeze !== "function" || typeof controller.thaw !== "function") {
-			throw new Error("the mount can't be paused");
-		}
-		const image = await imageIdentity(options.imagePath);
-		if (image === undefined) throw new Error("the image can't be read");
-		const parent = (await bindingFor(options.stateDir, options.head, options.imagePath))?.parent;
-		if (!(await syncLinuxWorktree(context))) throw new Error("the worktree can't be flushed");
-		await fdatasyncFile(options.imagePath);
-		options.signal?.throwIfAborted();
-		await controller.freeze({ ...context, signal: undefined });
-		let copyError: unknown;
-		try {
-			await fdatasyncFile(options.imagePath);
-			await cloneImageReflinkOrCopy(options.imagePath, join(options.stateDir, file), {
-				requireReflink: true,
-				mode: 0o400,
-			});
-		} catch (error) {
-			copyError = error ?? new Error("the copy failed");
-		}
-		try {
-			await controller.thaw({ ...context, signal: undefined });
-		} catch (thawError) {
-			stillPaused = thawError ?? new Error("resuming the worktree failed");
-			throw stillPaused;
-		}
-		if (copyError !== undefined) throw copyError;
-		await writeCheckpointBinding(options.stateDir, {
-			version: 1,
-			...headFields(options.head),
-			image,
-			...(parent !== undefined ? { parent } : {}),
-			idle: file,
-		});
-		await removeClonesExcept(options.stateDir, parent !== undefined ? [parent, file] : [file]);
-	} catch {
-		await forgetCheckpointClones(options.stateDir);
-		// A worktree left paused is the wake's to report: the bind itself is best effort, a pause is not.
-		if (stillPaused !== undefined) throw stillPaused;
-	}
-}
-
-/**
  * Whether nothing was written into the worktree since the idle reference of `head` was copied: the worktree's completed
  * writes are pushed into its image first (`sync -f`), then the image is compared with the reference by extent maps
  * alone (see {@link checkpointCloneShowsImageUnchanged}), so no clock can make a write look old. Linux only; undefined
@@ -299,8 +230,8 @@ export async function mountedImageUnchangedSinceCheckpoint(options: {
 /**
  * Whether the worktree image at `imagePath` holds what the idle reference of `head` holds, found from the two files'
  * extent maps alone: `true` when not one block differs (sizes and holes included), `false` when some do, and
- * `undefined` when there is no idle reference for that head or the file system can't tell (no reflink, another device).
- * After a wake, the idle reference was copied once the image was mounted, so what mounting wrote counts as unchanged.
+ * `undefined` when there is no idle reference for that head (none after a wake, until the first save) or the file system
+ * can't tell (no reflink, another device).
  */
 export async function checkpointCloneShowsImageUnchanged(options: {
 	readonly stateDir: string;
