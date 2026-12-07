@@ -91,20 +91,49 @@ export function chooseHostSpawnBackend({
 }
 
 type StartHostProcess = typeof native.startHostProcess;
+type StartHostProcessAsync = typeof native.startHostProcessAsync;
 
 let nativeStart: StartHostProcess | null | undefined;
+let nativeStartAsync: StartHostProcessAsync | null | undefined;
+
+function loadNativeBinding(): Partial<typeof native> | undefined {
+	try {
+		return createModuleRequire(import.meta.url)("@bastani/atomic-natives") as Partial<typeof native>;
+	} catch {
+		return undefined;
+	}
+}
 
 /** The native start, or null when the native module cannot be loaded or predates it. */
 function loadNativeStart(): StartHostProcess | null {
-	if (nativeStart === undefined) {
-		try {
-			const binding = createModuleRequire(import.meta.url)("@bastani/atomic-natives") as Partial<typeof native>;
-			nativeStart = binding.startHostProcess ?? null;
-		} catch {
-			nativeStart = null;
-		}
-	}
+	nativeStart ??= loadNativeBinding()?.startHostProcess ?? null;
 	return nativeStart;
+}
+
+/** The native start that runs on a thread of the pool, or null when the native module predates it. */
+function loadNativeStartAsync(): StartHostProcessAsync | null {
+	nativeStartAsync ??= loadNativeBinding()?.startHostProcessAsync ?? null;
+	return nativeStartAsync;
+}
+
+/**
+ * Starts a contained process with the native start: off this thread when the native module can, since creating the
+ * process, putting it in its job and connecting its streams can hold the thread for a second on a machine whose
+ * antivirus checks each new process. The process, or the error code its start failed with.
+ */
+async function startContained(
+	start: StartHostProcess,
+	options: native.HostProcessOptions,
+	onEvent: (event: native.HostProcessEvent) => void,
+): Promise<native.HostProcess | { readonly code: string }> {
+	const startAsync = loadNativeStartAsync();
+	try {
+		if (startAsync === null) return start(options, onEvent);
+		const started = await startAsync(options, onEvent);
+		return "pid" in started ? started : { code: started.code };
+	} catch (failure) {
+		return { code: (failure as NodeJS.ErrnoException).code ?? "EIO" };
+	}
 }
 
 /**
@@ -203,29 +232,28 @@ export async function spawnContainedProcess(
 	const streams = server === undefined ? undefined : acceptStreams(server, prefix, piped);
 	server?.listen(name);
 	const child = new ContainedProcess();
-	let started: native.HostProcess;
-	try {
-		started = start(
-			{
-				file,
-				args: [...args],
-				cwd: options.cwd,
-				env: environmentOf(options.env),
-				pipeStdin: piped[0] === true,
-				pipeStdout: piped[1] === true,
-				pipeStderr: piped[2] === true,
-				detached: false,
-				pipe: server === undefined ? undefined : name,
-				pipePrefix: server === undefined ? undefined : prefix,
-			},
-			(event) => child.event(event),
-		);
-	} catch (failure) {
+	const started = await startContained(
+		start,
+		{
+			file,
+			args: [...args],
+			cwd: options.cwd,
+			env: environmentOf(options.env),
+			pipeStdin: piped[0] === true,
+			pipeStdout: piped[1] === true,
+			pipeStderr: piped[2] === true,
+			detached: false,
+			pipe: server === undefined ? undefined : name,
+			pipePrefix: server === undefined ? undefined : prefix,
+		},
+		(event) => child.event(event),
+	);
+	if (!("pid" in started)) {
 		server?.close();
 		streams?.cancel();
 		// A native module that cannot start one here (ENOSYS), cannot contain it or connect its streams (ENOTSUP) ran
 		// nothing.
-		const code = (failure as NodeJS.ErrnoException).code ?? "EIO";
+		const code = started.code;
 		if (code === "ENOSYS" || code === "ENOTSUP") return undefined;
 		if (!ASYNC_SPAWN_ERRORS.has(code)) {
 			// As `child_process.spawn` throws one: without the program's name.

@@ -1113,6 +1113,15 @@ export interface HostProcessOptions {
   watchCreationTime?: string
 }
 
+/**
+ * Why [`start_host_process_async`] did not start the process: the error code and message [`start_host_process`]
+ * throws with.
+ */
+export interface HostProcessStartFailure {
+  code: string
+  message: string
+}
+
 export type InputData =
   | { kind: 'bytes'; bytes: Buffer }
   | { kind: 'eof' }
@@ -1558,6 +1567,14 @@ export declare function signalIgnored(signal: number): boolean | null
  * a verified exit watcher to an existing process. Off Linux and Windows it always refuses with `ENOSYS`.
  */
 export declare function startHostProcess(options: HostProcessOptions, onEvent: (event: HostProcessEvent) => void): HostProcess
+
+/**
+ * [`start_host_process`] on a thread of the pool, so that the JavaScript thread runs on while the system creates the
+ * process: on Windows, creating it, putting it in its job and connecting its streams can take a second on a machine
+ * whose antivirus checks each new process. Resolves with the process, or with the code and message the synchronous
+ * start throws with; the process's events reach `on_event` as they would from the synchronous start.
+ */
+export declare function startHostProcessAsync(options: HostProcessOptions, onEvent: (event: HostProcessEvent) => void): Promise<HostProcess | HostProcessStartFailure>
 
 export interface SubscriptionDrain {
   reset: boolean

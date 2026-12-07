@@ -4,7 +4,8 @@
 //! job of its own, which holds it and every process it starts until the host ends them or lets them go (see
 //! `windows`). Elsewhere `startHostProcess` refuses, and the host starts them through Node's `child_process` as before.
 use napi::bindgen_prelude::{
-	Buffer, FromNapiValue, Object, ToNapiValue, TypeName, Unknown, ValidateNapiValue, ValueType,
+	AsyncTask, Buffer, Either, FromNapiValue, Object, ToNapiValue, TypeName, Unknown, ValidateNapiValue,
+	ValueType,
 };
 use napi::sys;
 use napi::threadsafe_function::ThreadsafeFunction;
@@ -306,6 +307,61 @@ pub fn start_host_process(
 		let _ = (options, on_event);
 		Err(napi::Error::new("ENOSYS".to_string(), "host processes start through child_process here"))
 	}
+}
+
+/// Why [`start_host_process_async`] did not start the process: the error code and message [`start_host_process`]
+/// throws with.
+#[napi(object)]
+pub struct HostProcessStartFailure {
+	pub code: String,
+	pub message: String,
+}
+
+/// The work of one [`start_host_process_async`], done on a thread of the pool rather than the JavaScript thread.
+pub struct StartHostProcess {
+	start: Option<(HostProcessOptions, EventCallback)>,
+}
+
+impl napi::Task for StartHostProcess {
+	type Output = Either<HostProcess, HostProcessStartFailure>;
+	type JsValue = Either<HostProcess, HostProcessStartFailure>;
+
+	fn compute(&mut self) -> napi::Result<Self::Output> {
+		let Some((options, on_event)) = self.start.take() else {
+			return Err(napi::Error::from_reason("this start already ran"));
+		};
+		let started =
+			std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| start_host_process(options, on_event)));
+		Ok(match started {
+			Ok(Ok(process)) => Either::A(process),
+			Ok(Err(error)) => {
+				Either::B(HostProcessStartFailure { code: error.status, message: error.reason })
+			},
+			Err(_) => Either::B(HostProcessStartFailure {
+				code: "EIO".into(),
+				message: "the native start of a host process panicked".into(),
+			}),
+		})
+	}
+
+	fn resolve(&mut self, _env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+		Ok(output)
+	}
+}
+
+/// [`start_host_process`] on a thread of the pool, so that the JavaScript thread runs on while the system creates the
+/// process: on Windows, creating it, putting it in its job and connecting its streams can take a second on a machine
+/// whose antivirus checks each new process. Resolves with the process, or with the code and message the synchronous
+/// start throws with; the process's events reach `on_event` as they would from the synchronous start.
+#[napi(
+	js_name = "startHostProcessAsync",
+	ts_return_type = "Promise<HostProcess | HostProcessStartFailure>"
+)]
+pub fn start_host_process_async(
+	options: HostProcessOptions,
+	#[napi(ts_arg_type = "(event: HostProcessEvent) => void")] on_event: EventCallback,
+) -> AsyncTask<StartHostProcess> {
+	AsyncTask::new(StartHostProcess { start: Some((options, on_event)) })
 }
 
 /// The name Node gives `errno`, for the error codes a start can fail with.
