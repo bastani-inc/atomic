@@ -131,8 +131,15 @@ export class SessionHistoryIndex {
 					scan.completionIntents.add((entry.data as { completionId?: unknown } | undefined)?.completionId);
 				else if (entry.type === "custom_message") {
 					scan.completionNotices.add(entry.stageAdmissionKey);
-					if (entry.customType === TASK_COMPLETION_MESSAGE_TYPE)
-						scan.completionNotices.add((entry.details as { completionId?: unknown } | undefined)?.completionId);
+					if (entry.customType === TASK_COMPLETION_MESSAGE_TYPE) {
+						const details = entry.details as { completionId?: unknown; completionIds?: unknown } | undefined;
+						scan.completionNotices.add(details?.completionId);
+						if (Array.isArray(details?.completionIds)) {
+							for (const id of details.completionIds) {
+								if (typeof id === "string") scan.completionNotices.add(id);
+							}
+						}
+					}
 				}
 			}
 			const name = getLatestSessionName(added);

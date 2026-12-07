@@ -31,6 +31,7 @@ import {
 	SUBAGENT_ATTEMPT_NOTICE_TYPE,
 	type SubagentAttemptEvent,
 } from "../runs/foreground/attempt-notice.js";
+import { isSessionCrashLoopTripped } from "../runs/foreground/crash-loop-guard.js";
 import { answerFinishedAskRequests, answerIntercomChildrenRequests } from "../runs/foreground/intercom-children.js";
 import {
 	renderLateToolResultNotice,
@@ -538,8 +539,10 @@ export default function registerSubagentExtension(atomic: ExtensionAPI): void {
 					taskResumer = bindSubagentTaskResumer(executorDeps, ctx);
 				});
 				await Promise.all([committed, started]);
-				if (opened) void holdRunningSubagentChildren(atomic.events, ctx).catch(() => undefined);
-				if (opened && !event.engineRestart)
+				const crashLoopTripped = isSessionCrashLoopTripped(ctx.sessionManager);
+				if (opened && !crashLoopTripped)
+					void holdRunningSubagentChildren(atomic.events, ctx).catch(() => undefined);
+				if (opened && !event.engineRestart && !crashLoopTripped)
 					void resumeAwaitingSubagentChildren(
 						executorDeps,
 						ctx,

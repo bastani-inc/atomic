@@ -12,6 +12,7 @@ import { subagentChildIdOfPath } from "../inprocess/control-registry.js";
 import { inheritedIntercomGroup } from "../shared/intercom-group.js";
 import { subagentStartStatus } from "../shared/start-progress.js";
 import { attemptKeptHere, type SubagentAttemptReason } from "./attempt-notice.js";
+import { isSessionCrashLoopTripped } from "./crash-loop-guard.js";
 import {
 	isLiveOwnerlessChild,
 	isQueuedOwnerlessChild,
@@ -1175,6 +1176,8 @@ async function resumeChild(
 	}
 	if (outcome === INTERRUPTED) return interruptedResume(record, false, message);
 	if (outcome.kind === "terminal") return errorResult(action, `${label(record)} is terminal and cannot be resumed.`);
+	if (outcome.kind === "crash-loop-paused")
+		return errorResult(action, `${label(record)} is paused · awaiting resume.`);
 	if (outcome.kind === "unrestorable")
 		return errorResult(action, `${label(record)} could not be resumed: ${outcome.reason}.`);
 	const intercom =
@@ -1516,6 +1519,7 @@ export async function resumeAwaitingSubagentChildren(
 ): Promise<void> {
 	if (mode === "never" || ctx.isPresentationOnly === true) return;
 	if (isSubagentChildSession(ctx)) return;
+	if (isSessionCrashLoopTripped(ctx.sessionManager)) return;
 	if (mode === "ask" && (ctx.hasUI === false || typeof ctx.ui?.confirm !== "function")) return;
 	const notify = (message: string, type: "info" | "warning"): void => {
 		try {

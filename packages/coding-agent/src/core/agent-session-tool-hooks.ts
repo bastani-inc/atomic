@@ -206,6 +206,22 @@ export interface ToolResultToFinalize {
 	readonly releasedStage?: boolean;
 }
 
+const pendingReturnedCompletions = new WeakMap<AgentSession, Map<string, string[]>>();
+
+/**
+ * Takes and removes the completion IDs whose settled results were returned to the model by `toolCallId`,
+ * so `agent-session-events` can persist them atomically alongside the `toolResult` entry.
+ */
+export function takeReturnedCompletionIds(session: AgentSession, toolCallId: string): readonly string[] | undefined {
+	const map = pendingReturnedCompletions.get(session);
+	if (map === undefined) return undefined;
+	const ids = map.get(toolCallId);
+	if (ids === undefined) return undefined;
+	map.delete(toolCallId);
+	if (map.size === 0) pendingReturnedCompletions.delete(session);
+	return ids;
+}
+
 /**
  * What a tool result becomes before it enters history, whether its call ran inline or detached: extension
  * `tool_result` handlers, image normalization, then the oversized-output spill, with the report of a blueprint build
@@ -287,8 +303,19 @@ async function finalizeReportedResult(
 		const manager = session.sessionManager;
 		const admitted = (completionId: string) =>
 			manager.getAdmissionKeys().has(completionId) || manager.hasTaskCompletionNotice(completionId);
-		for (const taskId of returnedSettlementsOf(result))
-			session._agentTaskHost?.noteSettlementReturned(taskId, admitted);
+		const returnedCompletionIds: string[] = [];
+		for (const taskId of returnedSettlementsOf(result)) {
+			const completionId = session._agentTaskHost?.noteSettlementReturned(taskId, admitted);
+			if (completionId !== undefined) returnedCompletionIds.push(completionId);
+		}
+		if (returnedCompletionIds.length > 0) {
+			let map = pendingReturnedCompletions.get(session);
+			if (map === undefined) {
+				map = new Map();
+				pendingReturnedCompletions.set(session, map);
+			}
+			map.set(toolCall.id, returnedCompletionIds);
+		}
 	}
 	return redirectReplacement
 		? { ...redirectReplacement, structuredContent: finalResult.structuredContent, usage: finalResult.usage }

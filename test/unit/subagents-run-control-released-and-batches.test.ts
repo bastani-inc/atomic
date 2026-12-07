@@ -1599,37 +1599,22 @@ for (const toolName of ["intercom", "contact_supervisor"] as const) {
 	});
 }
 
-test("an owner that restarts starts each call its released children waited on again, once, releases them again on this process, and the new call's result wakes them (#4326)", async () => {
+test("an owner that restarts reports each detached call its released children waited on as interrupted once instead of re-running it (#4326)", async () => {
 	const h = harness();
-	const earlier = await releasedByEarlierProcess(h, "restart1");
-	const redispatched = Promise.withResolvers<DetachedToolResult>();
-	h.redispatchCalls = [{ ...RELEASED_CALL, result: redispatched.promise, abort() {} }];
+	await releasedByEarlierProcess(h, "restart1");
+	const interrupted = interruptedStillRunningResult(RELEASED_CALL);
 
 	const dispatcher = bindProcessWakes(h);
-	const again = await h.waitForLatest(
-		"restart1:0",
-		(record) =>
-			record.terminalStatus === SUBAGENT_CHILD_RELEASED_STATUS &&
-			record.ownerGeneration === SUBAGENT_OWNER_GENERATION,
-	);
-	assert.notEqual(again.taskId, earlier.taskId);
-	assert.deepEqual(again.waitingOn, [RELEASED_CALL]);
-	const redispatches = h.runs.filter((run) => run.options.redispatchDetachedCalls);
-	assert.equal(redispatches.length, 1);
-	assert.deepEqual(
-		[redispatches[0]?.options.resumeToolResults, redispatches[0]?.options.resumeFollowUps],
-		[undefined, undefined],
-		"nothing is answered or prompted: only the call starts again",
-	);
-
-	const green = waitResult("CI green after the restart");
-	redispatched.resolve(green);
-	const woken = await h.waitForLatest("restart1:0", (record) => record.taskId !== again.taskId && clearedOk(record));
+	const woken = await h.waitForLatest("restart1:0", clearedOk);
 	assert.ok(woken.taskId);
 	await settled(h, woken.taskId);
 	assert.equal(await drained(dispatcher), 0);
-	assert.equal(h.runs.filter((run) => readsLate(run, green)).length, 1);
-	assert.equal(h.runs.filter((run) => run.options.redispatchDetachedCalls).length, 1, "started again once");
+	assert.equal(
+		h.runs.filter((run) => run.options.redispatchDetachedCalls).length,
+		0,
+		"never re-runs detached tool calls",
+	);
+	assert.equal(h.runs.filter((run) => readsLate(run, interrupted)).length, 1, "reports the interrupted call once");
 });
 
 test("a child of the earlier process whose call result is already held is woken with it instead of starting the call again (#4326)", async () => {
@@ -1912,25 +1897,26 @@ test("binding the owner again in the process that released its children starts n
 	assert.equal(h.latest("samegen1:0")?.ownerGeneration, SUBAGENT_OWNER_GENERATION);
 });
 
-test("an owner restart starts the calls of its earlier released children at most parallel.runningCapacity at a time (#4326)", async () => {
+test("an owner restart wakes its earlier released children with interrupted call results at most parallel.runningCapacity at a time (#4326)", async () => {
 	const h = harness();
 	h.deps.config.parallel = { runningCapacity: 1 };
 	await releasedByEarlierProcess(h, "throttle1");
 	await releasedByEarlierProcess(h, "throttle2");
-	h.redispatchGate = Promise.withResolvers<void>();
+	const gate = Promise.withResolvers<void>();
+	h.finishOn.set("throttle1:0", gate);
 
 	const dispatcher = bindProcessWakes(h);
 	const deadline = Date.now() + RECORD_WAIT_MS;
-	while (h.redispatching.active === 0 && Date.now() < deadline) await sleep(10);
-	assert.equal(h.redispatching.active, 1, "the first child's call starts again");
+	while (dispatcher.stats().running === 0 && Date.now() < deadline) await sleep(10);
 	const { running, queued } = dispatcher.stats();
 	assert.deepEqual({ running, queued }, { running: 1, queued: 1 }, "the second child waits for the first");
-	h.redispatchGate.resolve();
+	gate.resolve();
 
-	for (const childId of ["throttle1:0", "throttle2:0"])
-		await h.waitForLatest(childId, (record) => record.ownerGeneration === SUBAGENT_OWNER_GENERATION);
-	assert.equal(h.redispatching.most, 1);
-	assert.equal(h.runs.filter((run) => run.options.redispatchDetachedCalls).length, 2);
+	for (const childId of ["throttle1:0", "throttle2:0"]) await h.waitForLatest(childId, clearedOk);
+	await dispatcher.whenIdle();
+	assert.equal(h.runs.filter((run) => run.options.redispatchDetachedCalls).length, 0, "no detached call is re-run");
+	const interrupted = interruptedStillRunningResult(RELEASED_CALL);
+	assert.equal(h.runs.filter((run) => readsLate(run, interrupted)).length, 2);
 });
 
 test("status reports a failed child-record append to its owner, not another owner (#4326)", async () => {
@@ -3469,31 +3455,26 @@ test("a result batched with a resume is kept for the child when the resumed run 
 	assert.deepEqual(h.runs.at(-1)?.options.resumeToolResults, [green], "the resume after the pause hands it over");
 });
 
-test("a released child of the earlier process told a call is still running starts its waited call again once and hears of the lost call once (#5014)", async () => {
+test("a released child of the earlier process told a call is still running hears of both lost calls once without re-running them (#5014)", async () => {
 	const h = harness();
 	const deploy = { toolCallId: "deploy-2", toolName: "wait_for_deploy" };
 	await releasedByEarlierProcess(h, "restart-still", {
 		stillRunning: [{ ...deploy, ownerGeneration: "earlier-process" }],
 	});
-	const redispatched = Promise.withResolvers<DetachedToolResult>();
-	h.redispatchCalls = [{ ...RELEASED_CALL, result: redispatched.promise, abort() {} }];
 	const lost = interruptedStillRunningResult(deploy);
+	const lostWaited = interruptedStillRunningResult(RELEASED_CALL);
 	const toldLost = () => h.runs.filter((run) => readsLate(run, lost));
+	const toldWaited = () => h.runs.filter((run) => readsLate(run, lostWaited));
 
 	const dispatcher = bindProcessWakes(h);
-	const heard = await h.waitForLatest("restart-still:0", (record) => toldLost().length > 0 && clearedOk(record));
+	const heard = await h.waitForLatest(
+		"restart-still:0",
+		(record) => toldLost().length > 0 && toldWaited().length > 0 && clearedOk(record),
+	);
 	assert.ok(heard.taskId);
 	await settled(h, heard.taskId);
 	await dispatcher.whenIdle();
-	assert.equal(h.runs.filter((run) => run.options.redispatchDetachedCalls).length, 1, "its call starts again once");
-
-	const green = waitResult("CI green after the restart");
-	redispatched.resolve(green);
-	await h.waitForLatest(
-		"restart-still:0",
-		(record) => h.runs.some((run) => readsLate(run, green)) && clearedOk(record),
-	);
-	await dispatcher.whenIdle();
-	assert.equal(toldLost().length, 1, "the lost call is reported once");
-	assert.equal(h.runs.filter((run) => run.options.redispatchDetachedCalls).length, 1);
+	assert.equal(h.runs.filter((run) => run.options.redispatchDetachedCalls).length, 0, "never re-runs detached calls");
+	assert.equal(toldLost().length, 1, "the lost still-running call is reported once");
+	assert.equal(toldWaited().length, 1, "the lost waited call is reported once");
 });

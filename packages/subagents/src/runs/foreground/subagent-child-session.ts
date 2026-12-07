@@ -35,10 +35,13 @@ export interface SessionStoreSource {
 export async function reopenChildSession(
 	ctx: SessionStoreSource,
 	record: Pick<SubagentChildRecord, "childSessionId" | "childSessionFile" | "cwd">,
+	options?: { readonly requireChildSessionId?: boolean },
 ): Promise<{ readonly sessionManager: SessionManager } | { readonly reason: string }> {
 	const openOptions =
 		typeof SessionManager.prototype.getEntrySeq === "function" ? ({ history: "tail" } as const) : undefined;
 	try {
+		if (record.childSessionFile && options?.requireChildSessionId === true && record.childSessionId === undefined)
+			return { reason: "its session id was not recorded" };
 		if (record.childSessionFile && !(await pathExists(record.childSessionFile)))
 			return { reason: `its session file is missing: ${record.childSessionFile}` };
 		if (record.childSessionFile) {

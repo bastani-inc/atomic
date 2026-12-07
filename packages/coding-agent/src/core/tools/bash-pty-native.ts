@@ -3,6 +3,7 @@ import { createChildProcessEnvironment } from "../../utils/child-process.ts";
 import { createModuleRequire } from "../../utils/module-require.js";
 import { getShellConfigAsync, getShellEnvAsync, type ShellConfig } from "../../utils/shell.ts";
 import { withoutAtomicCredentials } from "../shell-environment-policy.ts";
+import { RETURNED_SETTLEMENTS } from "../tasks/agent-adapter.js";
 import type { EndedProcesses, OperationId, TaskId, WaitOutcome, WaitPolicy } from "../tasks/contracts.js";
 import type { CommandLaunchOrigin, OwnerLease, TaskLease, TaskSupervisor, WaitLease } from "../tasks/supervisor.js";
 import { withEndedProcessesNote } from "./ended-processes-note.ts";
@@ -194,6 +195,7 @@ export async function waitForSupervisedCommand(
 		const timedOut = terminal?.kind === "cancelled" && terminal.cause === "execution-timeout";
 		return {
 			...(timedOut ? { isError: true } : {}),
+			...(observed.value.kind === "settled" ? { [RETURNED_SETTLEMENTS]: [id] } : {}),
 			content: [
 				{
 					type: "text" as const,

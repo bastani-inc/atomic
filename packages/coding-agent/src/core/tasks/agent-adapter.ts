@@ -254,14 +254,15 @@ export class AgentTaskHost {
 	 * notice already `admitted`, as when it reached the session before the tool call ended, gets no mark: every mark kept
 	 * waits for a notice still to come, and is forgotten when it comes.
 	 */
-	noteSettlementReturned(taskId: C.TaskId, admitted: (completionId: string) => boolean): void {
+	noteSettlementReturned(taskId: C.TaskId, admitted: (completionId: string) => boolean): string | undefined {
 		const task = this.resolveTask(taskId);
 		const completionId = task.ok ? this.supervisor.taskCompletionId(task.value) : undefined;
-		if (completionId === undefined || admitted(completionId)) return;
+		if (completionId === undefined || admitted(completionId)) return undefined;
 		this.returnedSettlements.delete(completionId);
 		this.returnedSettlements.add(completionId);
 		if (this.returnedSettlements.size > MAX_RETURNED_SETTLEMENTS)
 			this.returnedSettlements.delete(this.returnedSettlements.values().next().value!);
+		return completionId;
 	}
 
 	/** @internal Whether a tool call returned the settled result whose completion is `completionId` to the model. */

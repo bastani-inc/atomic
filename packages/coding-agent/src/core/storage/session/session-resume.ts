@@ -39,6 +39,8 @@ import { yieldTurn } from "./yield-turn.js";
 const LEAF_MOVE_TYPE = "atomic.leaf";
 const TASK_COMPLETION_INTENT_TYPE = "task-completion-intent";
 const TASK_COMPLETION_ACK_TYPE = "task-completion-ack";
+const RETURNED_COMPLETIONS_TYPE = "atomic.returned-completions";
+const SESSION_LIFECYCLE_TYPE = "atomic.session-lifecycle";
 const DELIVERY_OP_TYPE = "atomic-pooled-delivery-op";
 
 type ResumeJump = readonly [startSeq: number, endSeq: number, parentSeq: number];
@@ -242,6 +244,8 @@ const ATOMIC_CUSTOM_TYPES = new Set([
 	LEAF_MOVE_TYPE,
 	TASK_COMPLETION_INTENT_TYPE,
 	TASK_COMPLETION_ACK_TYPE,
+	RETURNED_COMPLETIONS_TYPE,
+	SESSION_LIFECYCLE_TYPE,
 	DELIVERY_OP_TYPE,
 	"atomic.fork-anchor",
 	"atomic.share",
@@ -286,6 +290,8 @@ export function isExtensionCustomState(customType: string | undefined): boolean 
 export const FORK_UNCOPIED_RECORD_TYPES: readonly string[] = Object.freeze([
 	TASK_COMPLETION_INTENT_TYPE,
 	TASK_COMPLETION_ACK_TYPE,
+	RETURNED_COMPLETIONS_TYPE,
+	SESSION_LIFECYCLE_TYPE,
 	"subagent-child",
 	"intercom_ask",
 	"intercom_ask_closed",
@@ -363,6 +369,14 @@ function isLatestProtocol(kind: string, data: Record<string, unknown>, active: b
 		case "subagent-slash-final-snapshot":
 		case "resume_timings":
 			valid = active;
+			break;
+		case SESSION_LIFECYCLE_TYPE:
+			valid =
+				typeof data.sessionId === "string" &&
+				data.sessionId.length > 0 &&
+				typeof data.token === "string" &&
+				data.token.length > 0 &&
+				(data.event === "start" || data.event === "healthy" || data.event === "clean-close");
 			break;
 	}
 	return valid;
@@ -564,13 +578,26 @@ class ResumeProtocols {
 		this.pending.delete(key);
 	}
 	private completion(entry: SessionEntry, seq: number, data: Record<string, unknown>): void {
+		if (entry.type !== "custom") return;
+		if (entry.customType === RETURNED_COMPLETIONS_TYPE && Array.isArray(data.completionIds)) {
+			for (const id of data.completionIds) {
+				if (typeof id !== "string") continue;
+				this.intents.delete(id);
+				this.settle(`notice:${id}`);
+			}
+			return;
+		}
 		const completionId = completionIdOf(entry);
-		if (completionId === undefined || entry.type !== "custom") return;
+		if (completionId === undefined) return;
 		if (entry.customType === TASK_COMPLETION_ACK_TYPE) {
 			this.intents.delete(completionId);
 			this.settle(`notice:${completionId}`);
 		}
 		if (entry.customType !== TASK_COMPLETION_INTENT_TYPE) return;
+		if (typeof data.fallbackId === "string") {
+			this.intents.delete(data.fallbackId);
+			this.settle(`notice:${data.fallbackId}`);
+		}
 		this.intents.set(completionId, seq);
 		this.settled.delete(`notice:${completionId}`);
 		const task = `${text(data.ownerId) ?? ""}/${text(data.taskId) ?? ""}`;

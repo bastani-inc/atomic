@@ -6,7 +6,15 @@ import type { SessionManager } from "../session-manager.ts";
 import type { SessionOpenMarker } from "../storage/session/types.js";
 import { cancelReasonText, formatTimeoutSeconds } from "./cancel-reason.js";
 import { type OmissionSpan, taskOutcomeStatus } from "./command-output.js";
+import { findLiveSpoolProvenance } from "./completion-spool.js";
 import type { OwnerId, Sequence, SettlementReceipt, TaskId, TaskRecord, TaskResult } from "./contracts.js";
+import {
+	isOwnRestorableEnvelope,
+	RESTORED_COMPLETION_MAX_AGE_MS,
+	RESTORED_COMPLETION_MAX_DETAILED,
+	type RestoredCompletionCandidate,
+	selectRestoredCompletions,
+} from "./resume-selection.js";
 import { taskStoppedForResume } from "./task-resumer.ts";
 
 export const TASK_COMPLETION_MESSAGE_TYPE = "task-completion";
@@ -47,6 +55,14 @@ export type TaskCompletionEnvelope = {
 	launcher?: SessionOpenMarker;
 	/** The interrupted-by-a-restart intent this command's own intent replaces, saved or not. */
 	fallbackId?: string;
+	/** Owning recipient session id that may admit this completion; isolates `--fork` copies from parent intents. */
+	recipientSessionId?: string;
+	/** Attempt-bound private spool basename (`atomic-command-<pid>-<taskId>.<ts>-<32hex>`) for interrupted commands. */
+	spoolFile?: string;
+	/** Device id of the bound private spool file on POSIX. */
+	spoolDev?: number;
+	/** Inode number of the bound private spool file on POSIX. */
+	spoolIno?: number;
 };
 
 /**
@@ -679,6 +695,21 @@ export interface TaskCompletionOutboxOptions {
 	 * that subagent's own session (#7111), never this one. `undefined` keeps them in this session, as before.
 	 */
 	readonly childRecords?: (childId: string) => NoticeRecords | undefined | Promise<NoticeRecords | undefined>;
+	/**
+	 * Admits multiple genuinely new restored own completions (or overflow beyond the resume bound) as ONE batched
+	 * transcript message per resume, never starting a model turn on its own.
+	 */
+	readonly admitRestoredSummary?: (selection: {
+		readonly detailed: readonly RestoredCompletionCandidate[];
+		readonly omittedCount: number;
+		readonly omittedThroughSeq: number | undefined;
+	}) => Promise<AdmittedTaskCompletion>;
+	/** Maximum detailed items in a single resume completion summary (defaults to 10). */
+	readonly maxRestoredDetailed?: number;
+	/** Maximum age in ms for detailed items in a resume completion summary (defaults to 24 h). */
+	readonly maxRestoredAgeMs?: number;
+	/** Clock for the resume age cutoff only (never used for ordering). */
+	readonly now?: () => number;
 }
 
 /** A session's notice records: what the outbox saves there and reads back. */
@@ -695,7 +726,11 @@ export interface NoticeRecords {
 
 /** A session whose pending notice records the outbox takes in. */
 export type NoticeRecordsSource = Pick<SessionManager, "getEntries"> &
-	Partial<Pick<SessionManager, "getSessionRecoveryState">>;
+	Partial<Pick<SessionManager, "getSessionRecoveryState" | "getHeader" | "getEntrySeq" | "getAdmissionKeys">>;
+
+const RETURNED_COMPLETIONS_ENTRY_TYPE = "atomic.returned-completions";
+const ACK_CHUNK_SIZE = 500;
+const MAX_SETTLED_FALLBACK_IDS = 8_192;
 
 /** Which notices a live flush delivers: this session's own, or those of the shells its subagents launched. */
 type LiveLane = "own" | "launched";
@@ -737,10 +772,12 @@ export class TaskCompletionOutbox {
 		};
 		void released.then(release, release);
 		const records = await this.records(receipt.launchedBy);
+		const envelope = this.launchedHere(taskCompletionEnvelope(ownerId, receipt, "agent"));
+		envelope.recipientSessionId = envelope.launchedBy ?? this.session.getSessionId();
 		await records.appendCustomEntries([
 			{
 				customType: "task-completion-intent",
-				data: this.launchedHere(taskCompletionEnvelope(ownerId, receipt, "agent")),
+				data: envelope,
 			},
 		]);
 	}
@@ -819,6 +856,8 @@ export class TaskCompletionOutbox {
 	/** The live flush running in each lane, this session's own notices and those of the subagents' shells. */
 	private readonly deliveries = new Map<LiveLane, Promise<void>>();
 	private restoredDelivery: Promise<void> | undefined;
+	private readonly restoredChildDeliveries = new Map<string, Promise<void>>();
+	private readonly restoredChildFlushAgain = new Set<string>();
 	private restoredFlushing = 0;
 	/** Callbacks notified after each outbox batch iteration or close, so ending subagents can wait for their notices. */
 	private readonly batchWaiters = new Set<(attempted: ReadonlySet<string>) => void>();
@@ -852,12 +891,26 @@ export class TaskCompletionOutbox {
 	private readonly launcher: SessionOpenMarker | undefined;
 	private readonly launcherRuns: (launcher: SessionOpenMarker) => Promise<boolean>;
 	private readonly childRecords: TaskCompletionOutboxOptions["childRecords"];
+	private readonly admitRestoredSummary: TaskCompletionOutboxOptions["admitRestoredSummary"];
+	private readonly maxRestoredDetailed: number;
+	private readonly maxRestoredAgeMs: number;
+	private readonly now: () => number;
+	/** Append sequence and optional timestamp for restored intents, used by `selectRestoredCompletions`. */
+	private readonly restoredMeta = new Map<string, { readonly seq: number; readonly entryTimestampMs?: number }>();
 	/** The interrupted-by-a-restart intents this process saved for its background commands still running, by command. */
 	private readonly fallbacks = new Map<string, string>();
+	/** Fallback completion IDs for commands whose own settlement has already been recorded in this process. */
+	private readonly settledFallbackIds = new Set<string>();
+	/** In-flight `saveInterruptedFallback` writes so acknowledgements never race ahead of a late fallback append. */
+	private readonly fallbackWrites = new Map<string, Promise<void>>();
+	/** Fallback completion IDs whose intent write succeeded in this process and still need an acknowledgement. */
+	private readonly fallbackWritten = new Set<string>();
 	/** Saved interrupted-by-a-restart intents of other processes, kept until their process is known to have ended. */
 	private readonly unconfirmed = new Map<string, TaskCompletionEnvelope>();
 	/** Saved interrupted-by-a-restart intents whose command's own intent was saved too: they only need acknowledging. */
 	private readonly replaced = new Map<string, TaskCompletionEnvelope>();
+	/** All fallback IDs known to have been superseded by their command's own saved intent. */
+	private readonly replacedIds = new Set<string>();
 	/**
 	 * Intents for a subagent's shells that an earlier version saved in this session: they are delivered to that subagent
 	 * from here and acknowledged here, where they are, and no new one is saved here.
@@ -885,17 +938,21 @@ export class TaskCompletionOutbox {
 		this.launcher = options.launcher;
 		this.launcherRuns = options.launcherRuns ?? (async () => false);
 		this.childRecords = options.childRecords;
+		this.admitRestoredSummary = options.admitRestoredSummary;
+		this.maxRestoredDetailed = options.maxRestoredDetailed ?? RESTORED_COMPLETION_MAX_DETAILED;
+		this.maxRestoredAgeMs = options.maxRestoredAgeMs ?? RESTORED_COMPLETION_MAX_AGE_MS;
+		this.now = options.now ?? (() => Date.now());
 		this.adoptSavedIntents();
 	}
 	/**
-	 * Take in, as restored, the intents saved in the session since this outbox opened it (#5079). The interrupted-by-a-
-	 * restart intent of a background command waits for {@link flushRestored} to learn that its process ended; one whose
-	 * command's own intent was saved is only acknowledged, and this process's own are its commands still running.
+	 * Take in, as restored, the own-session intents saved in the session since this outbox opened it (#5079).
+	 * Child-launched shell intents (`launchedBy !== undefined`) belong to their child session and are never admitted into
+	 * the parent. In a forked session, inherited unattributed intents from the parent are ignored.
 	 */
 	adoptSavedIntents(): void {
-		// Those of shells this session launched as a subagent in its parent's owner are the parent's to deliver.
 		const own = this.session.getSessionId();
-		this.adopt(this.session, true, (envelope) => envelope.launchedBy !== own);
+		const isForked = this.session.getHeader?.()?.parentSessionId !== undefined;
+		this.adopt(this.session, true, (envelope) => isOwnRestorableEnvelope(envelope, own, isForked));
 	}
 
 	/**
@@ -914,11 +971,14 @@ export class TaskCompletionOutbox {
 		here: boolean,
 		takes: (envelope: TaskCompletionEnvelope) => boolean,
 	): void {
-		const { pending, replaced } = pendingTaskCompletions(source);
+		const { pending, replaced, meta } = pendingTaskCompletionsDetailed(source);
+		for (const id of replaced) this.replacedIds.add(id);
 		for (const envelope of pending) {
 			if (this.entries.has(envelope.completionId) || !takes(envelope)) continue;
 			if (here && envelope.launchedBy !== undefined && this.childRecords !== undefined)
 				this.legacy.add(envelope.completionId);
+			const entryMeta = meta.get(envelope.completionId);
+			if (entryMeta !== undefined) this.restoredMeta.set(envelope.completionId, entryMeta);
 			if (envelope.launcher !== undefined) {
 				// This process's own, of a command still running here, is acknowledged with the command's notice.
 				if (this.fallbackSaved(envelope.completionId)) continue;
@@ -956,14 +1016,32 @@ export class TaskCompletionOutbox {
 	record(ownerId: OwnerId, receipt: SettlementReceipt, taskKind?: TaskRecord["kind"], restored = false): void {
 		if (this.entries.has(receipt.completionId)) return;
 		const envelope = this.launchedHere(taskCompletionEnvelope(ownerId, receipt, taskKind));
+		envelope.recipientSessionId = envelope.launchedBy ?? this.session.getSessionId();
 		// A command's own intent names the interrupted-by-a-restart one it replaces, whether or not that one was saved:
 		// the two can be saved in either order.
-		if (taskKind === "command" && this.launcher !== undefined)
-			envelope.fallbackId = interruptedCommandCompletionId(this.launcher.token, ownerId, receipt.taskId);
+		if (taskKind === "command" && this.launcher !== undefined) {
+			const fallbackId = interruptedCommandCompletionId(this.launcher.token, ownerId, receipt.taskId);
+			envelope.fallbackId = fallbackId;
+			this.noteSettledFallback(fallbackId);
+		}
 		this.entries.set(envelope.completionId, envelope);
-		this.recorded.set(envelope.completionId, this.nextRecordOrder++);
+		const order = this.nextRecordOrder++;
+		this.recorded.set(envelope.completionId, order);
 		this.noteWaiting(envelope.completionId);
-		if (restored) this.restored.add(envelope.completionId);
+		if (restored) {
+			this.restored.add(envelope.completionId);
+			if (!this.restoredMeta.has(envelope.completionId)) {
+				this.restoredMeta.set(envelope.completionId, { seq: order });
+			}
+		}
+	}
+
+	private noteSettledFallback(fallbackId: string): void {
+		this.settledFallbackIds.add(fallbackId);
+		if (this.settledFallbackIds.size > MAX_SETTLED_FALLBACK_IDS) {
+			const oldest = this.settledFallbackIds.values().next().value;
+			if (oldest !== undefined) this.settledFallbackIds.delete(oldest);
+		}
 	}
 
 	/**
@@ -1062,7 +1140,11 @@ export class TaskCompletionOutbox {
 					}
 					const isRestored = this.restored.has(id);
 					const stillRunning = isRestored
-						? this.restoredFlushing > 0 || this.restoredDelivery !== undefined || this.flushAgain.has(true)
+						? this.restoredFlushing > 0 ||
+							this.restoredDelivery !== undefined ||
+							this.flushAgain.has(true) ||
+							this.restoredChildDeliveries.has(childId) ||
+							this.restoredChildFlushAgain.has(childId)
 						: this.deliveries.has("launched") || this.flushAgain.has("launched");
 					if (!stillRunning) remaining.delete(id);
 				}
@@ -1073,7 +1155,7 @@ export class TaskCompletionOutbox {
 			signal?.addEventListener("abort", finish, { once: true });
 
 			if (hasLive) void this.flushLane("launched").catch(() => {});
-			if (hasRestored) void this.flushRestored().catch(() => {});
+			if (hasRestored) void this.flushRestored(childId).catch(() => {});
 			prune(EMPTY_ATTEMPTED);
 		});
 	}
@@ -1095,10 +1177,16 @@ export class TaskCompletionOutbox {
 	): Promise<void> {
 		const launcher = this.launcher;
 		if (launcher === undefined) return;
-		const records = await this.records(command.launchedBy);
+		const completionId = interruptedCommandCompletionId(launcher.token, ownerId, taskId);
+		// Fence against late fallback writes after the command's own settlement has already been recorded.
+		if (this.settledFallbackIds.has(completionId)) return;
+		const [records, spool] = await Promise.all([
+			this.records(command.launchedBy),
+			findLiveSpoolProvenance(launcher.pid, taskId),
+		]);
+		if (this.settledFallbackIds.has(completionId)) return;
 		if (command.settledCompletionId !== undefined && records.hasTaskCompletionIntent(command.settledCompletionId))
 			return;
-		const completionId = interruptedCommandCompletionId(launcher.token, ownerId, taskId);
 		// Known before it is written: the command's own notice, acknowledged from now on, acknowledges it too.
 		this.fallbacks.set(commandKey(ownerId, taskId), completionId);
 		const envelope: TaskCompletionEnvelope = {
@@ -1111,42 +1199,289 @@ export class TaskCompletionOutbox {
 			taskKind: "command",
 			interruptedByRestart: true,
 			launcher,
+			recipientSessionId: command.launchedBy ?? this.session.getSessionId(),
+			...(spool === undefined ? {} : spool),
 			...(command.title === undefined ? {} : { title: command.title.slice(0, 240) }),
 			...(command.launchedBy === undefined
 				? {}
 				: { launchedBy: command.launchedBy, launchedIn: this.session.getSessionId() }),
 		};
-		try {
-			await records.appendCustomEntries([{ customType: "task-completion-intent", data: envelope }]);
-		} catch {
-			// The command goes on, and its own notice comes when it settles; only a restart before then leaves it
-			// without one, as before.
-			const key = commandKey(ownerId, taskId);
-			if (this.fallbacks.get(key) === completionId) this.fallbacks.delete(key);
-		}
+		let write: Promise<void> | undefined;
+		write = (async () => {
+			try {
+				await records.appendCustomEntries([{ customType: "task-completion-intent", data: envelope }]);
+				this.fallbackWritten.add(completionId);
+			} catch {
+				// The command goes on, and its own notice comes when it settles; only a restart before then leaves it
+				// without one, as before.
+				const key = commandKey(ownerId, taskId);
+				if (this.fallbacks.get(key) === completionId) this.fallbacks.delete(key);
+			} finally {
+				if (this.fallbackWrites.get(completionId) === write) this.fallbackWrites.delete(completionId);
+			}
+		})();
+		this.fallbackWrites.set(completionId, write);
+		await write;
 	}
 
-	/** Deliver intents an earlier process left unacknowledged; returns how many were delivered. */
-	async flushRestored(): Promise<number> {
+	/**
+	 * Deliver intents an earlier process left unacknowledged; returns how many own completions were resolved.
+	 * When `targetChildId` is given, flushes and awaits only that child's isolated restored lane.
+	 * Otherwise flushes and awaits only this session's own restored work and launches any child restored lanes
+	 * independently in the background so a stalled child store can never block the parent's recovery.
+	 */
+	async flushRestored(targetChildId?: string): Promise<number> {
+		if (targetChildId !== undefined) {
+			await this.flushRestoredChild(targetChildId);
+			return 0;
+		}
 		this.restoredFlushing++;
+		let deliveredCount = 0;
 		try {
-			await this.settleInterruptedFallbacks();
-			const own = [...this.restored].filter((id) => this.entries.get(id)?.launchedBy === undefined);
-			if (this.restoredDelivery !== undefined) this.flushAgain.add(true);
-			else
-				this.restoredDelivery = this.deliver(true).finally(() => {
-					this.restoredDelivery = undefined;
-					if (this.flushAgain.delete(true)) void this.flushRestored();
-					else this.notifyBatchFinished(EMPTY_ATTEMPTED);
-				});
-			await this.restoredDelivery;
-			return own.filter((id) => !this.restored.has(id)).length;
+			await this.settleInterruptedFallbacks(true);
+			if (this.restoredDelivery !== undefined) {
+				this.flushAgain.add(true);
+				await this.restoredDelivery;
+				return 0;
+			}
+			const run = (async () => {
+				deliveredCount = await this.deliverRestoredOwn();
+			})().finally(() => {
+				this.restoredDelivery = undefined;
+				if (this.flushAgain.delete(true)) void this.flushRestored();
+				else this.notifyBatchFinished(EMPTY_ATTEMPTED);
+			});
+			this.restoredDelivery = run;
+			await run;
+			// Launch each child's restored lane independently in the background without awaiting any child store.
+			const childIds = new Set<string>();
+			for (const id of this.restored) {
+				const launchedBy = this.entries.get(id)?.launchedBy;
+				if (launchedBy !== undefined) childIds.add(launchedBy);
+			}
+			for (const envelope of this.replaced.values()) {
+				if (envelope.launchedBy !== undefined) childIds.add(envelope.launchedBy);
+			}
+			for (const envelope of this.unconfirmed.values()) {
+				if (envelope.launchedBy !== undefined) childIds.add(envelope.launchedBy);
+			}
+			for (const childId of childIds) void this.flushRestoredChild(childId).catch(() => {});
+			return deliveredCount;
 		} finally {
 			this.restoredFlushing--;
 			if (this.restoredFlushing === 0 && this.restoredDelivery === undefined && !this.flushAgain.has(true)) {
 				this.notifyBatchFinished(EMPTY_ATTEMPTED);
 			}
 		}
+	}
+
+	private flushRestoredChild(childId: string): Promise<void> {
+		const running = this.restoredChildDeliveries.get(childId);
+		if (running !== undefined) {
+			this.restoredChildFlushAgain.add(childId);
+			return running;
+		}
+		const delivery = (async () => {
+			await this.settleInterruptedFallbacks(false, childId);
+			await this.deliver(true, "launched", childId);
+		})().finally(() => {
+			this.restoredChildDeliveries.delete(childId);
+			if (this.restoredChildFlushAgain.delete(childId)) void this.flushRestoredChild(childId);
+			else this.notifyBatchFinished(EMPTY_ATTEMPTED);
+		});
+		this.restoredChildDeliveries.set(childId, delivery);
+		return delivery;
+	}
+
+	/**
+	 * Applies pure bounded selection (`selectRestoredCompletions`) to this session's own restored intents:
+	 * silently acknowledges already-seen/returned/replaced items, ignores foreign/child/fork-inherited rows,
+	 * emits at most ONE message per resume (batched summary when >1 or when items exceed the count/age bound),
+	 * and acknowledges all covered items in chunked writes once saved.
+	 */
+	private async deliverRestoredOwn(): Promise<number> {
+		const ownSessionId = this.session.getSessionId();
+		const isForkedSession = this.session.getHeader?.()?.parentSessionId !== undefined;
+		const candidates: RestoredCompletionCandidate[] = [];
+		for (const completionId of this.restored) {
+			if (this.saving.has(completionId)) continue;
+			const envelope = this.entries.get(completionId);
+			if (envelope === undefined || envelope.launchedBy !== undefined) continue;
+			const meta = this.restoredMeta.get(completionId);
+			candidates.push({
+				seq: meta?.seq ?? this.recordOrder(envelope),
+				completionId,
+				envelope,
+				...(meta?.entryTimestampMs === undefined ? {} : { entryTimestampMs: meta.entryTimestampMs }),
+			});
+		}
+		if (candidates.length === 0) return 0;
+
+		const witnesses = readRestoredSessionWitnesses(this.session, ownSessionId, isForkedSession);
+		const selection = selectRestoredCompletions({
+			ownSessionId,
+			isForkedSession,
+			candidates,
+			alreadyShownIds: witnesses.alreadyShownIds,
+			returnedByToolIds: witnesses.returnedByToolIds,
+			replacedIds: this.replacedIds,
+			...(witnesses.omittedThroughSeq === undefined ? {} : { omittedThroughSeq: witnesses.omittedThroughSeq }),
+			maxDetailed: this.maxRestoredDetailed,
+			maxAgeMs: this.maxRestoredAgeMs,
+			nowMs: this.now(),
+		});
+
+		for (const id of selection.ignoredForeignIds) {
+			this.entries.delete(id);
+			this.restored.delete(id);
+			this.restoredMeta.delete(id);
+			this.recorded.delete(id);
+			this.intentSaved.delete(id);
+			this.waitingSince.delete(id);
+			this.overdueAt.delete(id);
+			this.reportedOverdue.delete(id);
+		}
+
+		let resolvedSilent = 0;
+		if (selection.silentAckIds.length > 0) {
+			resolvedSilent = await this.acknowledgeOwnChunked(selection.silentAckIds);
+			// If a transient write failure left silent-ack intents unacknowledged, do not fall through to
+			// `deliver(true, "own")` where those entries could otherwise be admitted as visible cards.
+			if (resolvedSilent < selection.silentAckIds.length) return resolvedSilent;
+		}
+
+		const totalNew = selection.detailed.length + selection.omitted.length;
+		if (totalNew === 0) return resolvedSilent;
+
+		let canAdmitOwn = false;
+		try {
+			canAdmitOwn = this.isOpen() && this.canAdmit();
+		} catch {
+			this.retryLater(true);
+			return resolvedSilent;
+		}
+		if (!canAdmitOwn) return resolvedSilent;
+
+		// Single genuinely new own completion with no overflow: deliver through the standard single-notice path.
+		if (selection.detailed.length === 1 && selection.omitted.length === 0) {
+			const singleId = selection.detailed[0]!.completionId;
+			await this.deliver(true, "own");
+			return resolvedSilent + (this.restored.has(singleId) ? 0 : 1);
+		}
+
+		const coveredIds = [
+			...selection.detailed.map((item) => item.completionId),
+			...selection.omitted.map((item) => item.completionId),
+		];
+
+		if (this.admitRestoredSummary !== undefined) {
+			let pending: AdmittedTaskCompletion;
+			try {
+				pending = await this.admitRestoredSummary({
+					detailed: selection.detailed,
+					omittedCount: selection.omitted.length,
+					omittedThroughSeq: selection.omittedThroughSeq,
+				});
+			} catch {
+				this.retryLater(true);
+				return resolvedSilent;
+			}
+			if (pending !== undefined && "failed" in pending) {
+				this.retryLater(true);
+				return resolvedSilent;
+			}
+			if (pending === undefined) {
+				const resolved = await this.acknowledgeOwnChunked(coveredIds);
+				return resolvedSilent + resolved;
+			}
+			for (const id of coveredIds) {
+				this.saving.add(id);
+				this.restored.delete(id);
+			}
+			void pending.saved
+				.then(() => this.acknowledgeOwnChunked(coveredIds))
+				.catch(() => {
+					for (const id of coveredIds) this.restored.add(id);
+					this.retryLater(true);
+				})
+				.finally(() => {
+					for (const id of coveredIds) this.saving.delete(id);
+				});
+			return resolvedSilent + totalNew;
+		}
+
+		// Bare outbox (no summary callback supplied): admit only the bounded detailed set and acknowledge overflow.
+		const detailedEnvelopes = selection.detailed.map((item) => item.envelope);
+		const results = detailedEnvelopes.length > 0 ? await this.admitReady(detailedEnvelopes, true) : [];
+		const ackNow: string[] = [];
+		let admittedAny = detailedEnvelopes.length === 0;
+		for (const [envelope, pending] of results) {
+			if (pending === undefined) {
+				admittedAny = true;
+				ackNow.push(envelope.completionId);
+				continue;
+			}
+			if ("failed" in pending) {
+				this.retryLater(true);
+				continue;
+			}
+			admittedAny = true;
+			const { completionId } = envelope;
+			this.saving.add(completionId);
+			this.restored.delete(completionId);
+			void pending.saved
+				.then(() => this.acknowledgeOwnChunked([completionId]))
+				.catch(() => {
+					this.restored.add(completionId);
+					this.retryLater(true);
+				})
+				.finally(() => this.saving.delete(completionId));
+		}
+		if (admittedAny) {
+			for (const item of selection.omitted) ackNow.push(item.completionId);
+		}
+		const resolved = ackNow.length > 0 ? await this.acknowledgeOwnChunked(ackNow) : 0;
+		return resolvedSilent + resolved;
+	}
+
+	/** Acknowledges own restored completion IDs in bounded chunks so large legacy sessions never exceed store limits. */
+	private async acknowledgeOwnChunked(completionIds: readonly string[]): Promise<number> {
+		let acknowledgedCount = 0;
+		for (let offset = 0; offset < completionIds.length; offset += ACK_CHUNK_SIZE) {
+			const slice = completionIds.slice(offset, offset + ACK_CHUNK_SIZE);
+			const envelopes = slice
+				.map((id) => this.entries.get(id))
+				.filter((envelope): envelope is TaskCompletionEnvelope => envelope !== undefined);
+			if (envelopes.length === 0) continue;
+			try {
+				await this.session.appendCustomEntries(
+					envelopes.map(({ completionId }) => ({
+						customType: "task-completion-ack",
+						data: { completionId },
+					})),
+				);
+			} catch {
+				this.retryLater(true);
+				return acknowledgedCount;
+			}
+			this.failuresInARow = 0;
+			for (const envelope of envelopes) {
+				this.entries.delete(envelope.completionId);
+				this.intentSaved.delete(envelope.completionId);
+				this.recorded.delete(envelope.completionId);
+				this.restored.delete(envelope.completionId);
+				this.restoredMeta.delete(envelope.completionId);
+				this.legacy.delete(envelope.completionId);
+				this.noteDelivered(envelope);
+				acknowledgedCount += 1;
+				try {
+					this.restoredDelivered(envelope);
+				} catch {
+					// A callback failure never blocks remaining acknowledgements.
+				}
+			}
+		}
+		return acknowledgedCount;
 	}
 
 	/**
@@ -1195,9 +1530,14 @@ export class TaskCompletionOutbox {
 	 * The interrupted-by-a-restart intents saved by other processes: acknowledged when their command's own intent was
 	 * saved too, delivered when their process no longer runs, and kept for a later flush while it does.
 	 */
-	private async settleInterruptedFallbacks(): Promise<void> {
-		if (this.replaced.size > 0) {
-			const replaced = [...this.replaced.values()];
+	private async settleInterruptedFallbacks(ownOnly = false, targetChildId?: string): Promise<void> {
+		const matchesScope = (envelope: TaskCompletionEnvelope): boolean => {
+			if (ownOnly) return envelope.launchedBy === undefined;
+			if (targetChildId !== undefined) return envelope.launchedBy === targetChildId;
+			return true;
+		};
+		const replaced = [...this.replaced.values()].filter(matchesScope);
+		if (replaced.length > 0) {
 			const unsaved = await this.appendBySession(replaced, ({ completionId }) => ({
 				customType: "task-completion-ack",
 				data: { completionId },
@@ -1209,7 +1549,7 @@ export class TaskCompletionOutbox {
 				this.legacy.delete(envelope.completionId);
 			}
 		}
-		for (const envelope of [...this.unconfirmed.values()]) {
+		for (const envelope of [...this.unconfirmed.values()].filter(matchesScope)) {
 			let runs: boolean;
 			try {
 				runs = await this.launcherRuns(envelope.launcher!);
@@ -1227,9 +1567,9 @@ export class TaskCompletionOutbox {
 	/**
 	 * Admit the intents ready now as one batch: those that finish together reach the model in one request, one turn. Intents
 	 * recorded while a batch is admitted form the next one; an intent whose admission failed waits for the next flush. A
-	 * live flush delivers one `lane`'s intents; a restored one delivers them all.
+	 * live flush delivers one `lane`'s intents; a restored one delivers them all (optionally scoped to one `targetChildId`).
 	 */
-	private async deliver(restored: boolean, lane?: LiveLane): Promise<void> {
+	private async deliver(restored: boolean, lane?: LiveLane, targetChildId?: string): Promise<void> {
 		const attempted = new Set<string>();
 		// For each session (a subagent's launchedBy, or undefined for this session), the record order of its first notice
 		// that waits for a later flush in this one: its later notices wait too, so each session gets its notices in the
@@ -1248,7 +1588,8 @@ export class TaskCompletionOutbox {
 						!this.saving.has(completionId) &&
 						!attempted.has(completionId) &&
 						this.restored.has(completionId) === restored &&
-						(lane === undefined || (launchedBy === undefined) === (lane === "own")),
+						(lane === undefined || (launchedBy === undefined) === (lane === "own")) &&
+						(targetChildId === undefined || launchedBy === targetChildId),
 				);
 				if (fresh.length === 0) break;
 				found = true;
@@ -1509,14 +1850,25 @@ export class TaskCompletionOutbox {
 				// writes to many sessions go together, sharing the store's commits (#7111).
 				await Promise.all(
 					[...this.bySession(batch, ({ envelope }) => envelope)].map(async ([key, group]) => {
+						// Wait for any in-flight interrupted-fallback write for these commands so `F` can never commit after `ack(R)`.
+						const pendingFallbackWrites = group.flatMap(({ envelope }) => {
+							const write =
+								envelope.fallbackId === undefined ? undefined : this.fallbackWrites.get(envelope.fallbackId);
+							return write === undefined ? [] : [write.catch(() => {})];
+						});
+						if (pendingFallbackWrites.length > 0) await Promise.all(pendingFallbackWrites);
 						// A command's notice acknowledges, in the same write, the interrupted-by-a-restart one saved for it.
 						// Until then its own intent names that one, which a later open acknowledges instead of delivering it.
 						const replacing = group.flatMap(({ envelope }) => {
 							const command = commandKey(envelope.ownerId, envelope.taskId);
 							const fallbackId = this.fallbacks.get(command);
-							return fallbackId !== undefined && fallbackId === envelope.fallbackId
-								? [{ key: command, fallbackId }]
-								: [];
+							if (fallbackId !== undefined && fallbackId === envelope.fallbackId) {
+								return [{ key: command, fallbackId }];
+							}
+							if (envelope.fallbackId !== undefined && this.fallbackWritten.has(envelope.fallbackId)) {
+								return [{ key: command, fallbackId: envelope.fallbackId }];
+							}
+							return [];
 						});
 						try {
 							await (await this.records(key)).appendCustomEntries([
@@ -1529,8 +1881,10 @@ export class TaskCompletionOutbox {
 									data: { completionId: fallbackId },
 								})),
 							]);
-							for (const { key: command, fallbackId } of replacing)
+							for (const { key: command, fallbackId } of replacing) {
 								if (this.fallbacks.get(command) === fallbackId) this.fallbacks.delete(command);
+								this.fallbackWritten.delete(fallbackId);
+							}
 						} catch (error) {
 							for (const { restored, acknowledged } of group) {
 								acknowledged.reject(error);
@@ -1545,6 +1899,7 @@ export class TaskCompletionOutbox {
 								this.intentSaved.delete(envelope.completionId);
 								this.recorded.delete(envelope.completionId);
 								this.restored.delete(envelope.completionId);
+								this.restoredMeta.delete(envelope.completionId);
 								this.legacy.delete(envelope.completionId);
 								this.noteDelivered(envelope);
 								if (restored) this.restoredDelivered(envelope);
@@ -1570,30 +1925,119 @@ export class TaskCompletionOutbox {
 export function pendingTaskCompletionIntents(
 	session: Pick<SessionManager, "getEntries"> & Partial<Pick<SessionManager, "getSessionRecoveryState">>,
 ): TaskCompletionEnvelope[] {
-	return pendingTaskCompletions(session).pending;
+	return pendingTaskCompletionsDetailed(session).pending;
+}
+
+/** Whether `session` has any own-session pending task-completion intents eligible for resume recovery. */
+export function hasOwnPendingTaskCompletionIntents(
+	session: NoticeRecordsSource & Pick<SessionManager, "getSessionId">,
+): boolean {
+	const own = session.getSessionId();
+	const isForked = session.getHeader?.()?.parentSessionId !== undefined;
+	return pendingTaskCompletionsDetailed(session).pending.some((envelope) =>
+		isOwnRestorableEnvelope(envelope, own, isForked),
+	);
+}
+
+/** Reads durable already-shown, returned-by-tool, and prior-omitted-seq witnesses from `session`. */
+function readRestoredSessionWitnesses(
+	session: NoticeRecordsSource,
+	ownSessionId: string,
+	isForkedSession: boolean,
+): {
+	readonly alreadyShownIds: Set<string>;
+	readonly returnedByToolIds: Set<string>;
+	readonly omittedThroughSeq: number | undefined;
+} {
+	const alreadyShownIds = new Set<string>();
+	const returnedByToolIds = new Set<string>();
+	let omittedThroughSeq: number | undefined;
+	const admissionKeys = session.getAdmissionKeys?.();
+	for (const entry of session.getEntries()) {
+		if (entry.type === "custom" && entry.customType === RETURNED_COMPLETIONS_ENTRY_TYPE) {
+			const data = entry.data as { sessionId?: unknown; completionIds?: unknown } | undefined;
+			if (typeof data?.sessionId === "string" && data.sessionId !== ownSessionId) continue;
+			if (isForkedSession && typeof data?.sessionId !== "string") continue;
+			if (Array.isArray(data?.completionIds)) {
+				for (const id of data.completionIds) if (typeof id === "string") returnedByToolIds.add(id);
+			}
+			continue;
+		}
+		if (entry.type === "custom_message") {
+			if (typeof entry.stageAdmissionKey === "string") alreadyShownIds.add(entry.stageAdmissionKey);
+			if (entry.customType === TASK_COMPLETION_MESSAGE_TYPE) {
+				const details = entry.details as
+					| {
+							completionId?: unknown;
+							completionIds?: unknown;
+							omittedThroughSeq?: unknown;
+							recipientSessionId?: unknown;
+					  }
+					| undefined;
+				if (typeof details?.completionId === "string") alreadyShownIds.add(details.completionId);
+				if (Array.isArray(details?.completionIds)) {
+					for (const id of details.completionIds) if (typeof id === "string") alreadyShownIds.add(id);
+				}
+				const cardBelongsHere =
+					typeof details?.recipientSessionId === "string"
+						? details.recipientSessionId === ownSessionId
+						: !isForkedSession;
+				if (
+					cardBelongsHere &&
+					typeof details?.omittedThroughSeq === "number" &&
+					Number.isFinite(details.omittedThroughSeq)
+				) {
+					omittedThroughSeq =
+						omittedThroughSeq === undefined
+							? details.omittedThroughSeq
+							: Math.max(omittedThroughSeq, details.omittedThroughSeq);
+				}
+			}
+		}
+	}
+	// Also include admission keys kept in recovery state for entries outside a tail window.
+	if (admissionKeys !== undefined) {
+		for (const entry of session.getEntries()) {
+			if (entry.type !== "custom" || entry.customType !== "task-completion-intent") continue;
+			const completionId = (entry.data as { completionId?: unknown } | undefined)?.completionId;
+			if (typeof completionId === "string" && admissionKeys.has(completionId)) alreadyShownIds.add(completionId);
+		}
+	}
+	return { alreadyShownIds, returnedByToolIds, omittedThroughSeq };
 }
 
 /**
- * {@link pendingTaskCompletionIntents}, and the interrupted-by-a-restart intents that a command's own saved intent
- * replaces, pending or not.
+ * {@link pendingTaskCompletionIntents}, the interrupted-by-a-restart intents that a command's own saved intent
+ * replaces, and per-intent sequence + timestamp metadata for deterministic resume selection.
  */
-function pendingTaskCompletions(
-	session: Pick<SessionManager, "getEntries"> & Partial<Pick<SessionManager, "getSessionRecoveryState">>,
-): { readonly pending: TaskCompletionEnvelope[]; readonly replaced: ReadonlySet<string> } {
+function pendingTaskCompletionsDetailed(session: NoticeRecordsSource): {
+	readonly pending: TaskCompletionEnvelope[];
+	readonly replaced: ReadonlySet<string>;
+	readonly meta: ReadonlyMap<string, { readonly seq: number; readonly entryTimestampMs?: number }>;
+} {
 	const acknowledged = session.getSessionRecoveryState?.().acknowledgedIntentIds;
 	const settled = acknowledged?.length ? new Set(acknowledged) : undefined;
 	const pending = new Map<string, TaskCompletionEnvelope>();
 	const replaced = new Set<string>();
-	for (const entry of session.getEntries()) {
+	const meta = new Map<string, { readonly seq: number; readonly entryTimestampMs?: number }>();
+	const entries = session.getEntries();
+	for (let index = 0; index < entries.length; index++) {
+		const entry = entries[index]!;
 		if (entry.type !== "custom") continue;
 		if (entry.customType === "task-completion-intent") {
 			const envelope = entry.data as TaskCompletionEnvelope;
 			if (envelope.fallbackId !== undefined) replaced.add(envelope.fallbackId);
 			if (settled?.has(entry.id)) continue;
 			pending.set(envelope.completionId, envelope);
+			const seq = session.getEntrySeq?.(entry.id) ?? index;
+			const parsedTs = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : Number.NaN;
+			meta.set(envelope.completionId, {
+				seq,
+				...(Number.isFinite(parsedTs) ? { entryTimestampMs: parsedTs } : {}),
+			});
 		} else if (entry.customType === "task-completion-ack") {
 			pending.delete((entry.data as { completionId: string }).completionId);
 		}
 	}
-	return { pending: [...pending.values()], replaced };
+	return { pending: [...pending.values()], replaced, meta };
 }

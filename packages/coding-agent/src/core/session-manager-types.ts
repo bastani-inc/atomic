@@ -247,6 +247,8 @@ export interface SessionSummaryEntry extends SessionEntryBase {
  */
 export interface ProtectedReconciliationMarker {
 	delivery: "steer" | "followUp";
+	/** Owning session id that admitted this card; prevents `--fork` from replaying parent cards. */
+	sessionId?: string;
 }
 
 export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {

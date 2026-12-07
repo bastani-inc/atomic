@@ -11,6 +11,7 @@ import { hasUnreadProtectedCustomMessage } from "./agent-session-persistent-cust
 import type { DeliveryReportItem } from "./agent-session-types.js";
 import { getExtensionRuntimeEventBus } from "./extensions/loader-core.js";
 import { MessageAdmissionBoundary } from "./message-admission.js";
+import { finishSessionLifecycleCleanClose } from "./session-crash-loop.ts";
 import { sessionGenerationClosing } from "./session-lifecycle-work.ts";
 import { sessionOpenProcessMarker, sessionProcessRuns } from "./session-open-markers.js";
 import { AgentTaskHost, type CommandInBackground } from "./tasks/agent-adapter.js";
@@ -40,6 +41,7 @@ import {
 	COMMAND_OUTPUT_UNAVAILABLE,
 	type CommandOutputExcerpt,
 	commandOutputExcerpt,
+	formatBatchedRestoredCompletionMessage,
 	interruptedCommandOutput,
 	taskCompletionMessage,
 } from "./tasks/completion-message.js";
@@ -48,6 +50,7 @@ import { flushTaskCompletionMessages } from "./tasks/completion-ordering.js";
 import type * as C from "./tasks/contracts.js";
 import { TASK_HEARTBEAT_MESSAGE_TYPE, type TaskHeartbeatDelivery } from "./tasks/heartbeat.js";
 import { bindOwnerTaskStore, OwnerTaskStore } from "./tasks/owner-store.js";
+import { isOwnRestorableEnvelope } from "./tasks/resume-selection.js";
 import { type SettledShell, SettledShells, SHELL_OUTPUT_NOT_KEPT } from "./tasks/settled-shells.js";
 import { loadTaskOwnTranscriptEntries, taskTranscriptSource } from "./tasks/supervisor.js";
 import { taskResumer } from "./tasks/task-resumer.ts";
@@ -97,8 +100,16 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 	this._taskAdmission = admission;
 	const settledShells = new SettledShells();
 	this._settledShells = settledShells;
-	/** A settled task's notice, read from the owner's snapshot; undefined for a foreground shell, which has none. */
+	/** A settled task's notice, read from the owner's snapshot; undefined for a foreground shell or foreign record. */
 	const prepare = async (envelope: TaskCompletionEnvelope): Promise<PreparedNotice | undefined> => {
+		// Enforce session ownership BEFORE reading any task transcript, output buffer, or spool file.
+		const ownSessionId = this.sessionManager.getSessionId();
+		const isForked = this.sessionManager.getHeader?.()?.parentSessionId !== undefined;
+		if (envelope.launchedBy === undefined) {
+			if (!isOwnRestorableEnvelope(envelope, ownSessionId, isForked)) return undefined;
+		} else if (envelope.launchedIn !== undefined && envelope.launchedIn !== ownSessionId) {
+			return undefined;
+		}
 		// Foreground shell results already return through their tool call. Do not
 		// create a second model turn or background card for that same execution.
 		if (settledShells.ranInForeground(envelope.completionId)) return undefined;
@@ -297,6 +308,38 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 					store: this.sessionManager.getSessionStore(),
 				}),
 			childRecords: (childId) => childNoticeRecords(this, host, childId),
+			admitRestoredSummary: async ({ detailed, omittedCount, omittedThroughSeq }) => {
+				const ownSessionId = this.sessionManager.getSessionId();
+				const preparedItems = await Promise.all(
+					detailed.map(async (candidate) => {
+						const built = await prepare(candidate.envelope);
+						return {
+							candidate,
+							...(built === undefined ? {} : { content: built.message.content }),
+						};
+					}),
+				);
+				const summaryMessage = formatBatchedRestoredCompletionMessage({
+					ownSessionId,
+					detailed: preparedItems,
+					omittedCount,
+					omittedThroughSeq,
+				});
+				const key = summaryMessage.details.completionId;
+				try {
+					await admission.admit(
+						key,
+						() => this.sendCustomMessage(summaryMessage, { triggerTurn: false, stageAdmissionKey: key }),
+						() => {
+							throw new Error("Task owner is closed");
+						},
+					);
+					const saved = pendingCustomMessageSaved(this, key);
+					return saved === undefined ? undefined : { saved };
+				} catch {
+					return { failed: true };
+				}
+			},
 		},
 	);
 	this._taskCompletionOutbox = outbox;
@@ -345,6 +388,15 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 			// Save the task's kind with the intent: a notice replayed after a restart has no task record to read it from.
 			const record = this._agentTaskHost?.taskRecords(new Set([receipt.taskId]))[0];
 			const kind = closingTaskKinds.get(this)?.get(receipt.taskId) ?? record?.kind;
+			// Foreground commands already returned their result inline through the tool call; never record an intent
+			// or retain their record in the outbox so crashes never replay finished foreground shells.
+			if (record?.kind === "command" && !record.wasBackground) {
+				if (this._agentTaskHost !== undefined) {
+					forgetChildDelivery(this._agentTaskHost, receipt.completionId, receipt.taskId);
+					this._agentTaskHost.forgetSettlementReturned(receipt.completionId);
+				}
+				return;
+			}
 			this._agentTaskHost?.retainTaskRecord(receipt.taskId);
 			keepSettledShell(settledShells, this._agentTaskHost, record, receipt.completionId);
 			// The intent keeps how long a command ran, for its notice line.
@@ -370,7 +422,7 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 	// A subagent that runs again takes the notices of its shells that an earlier process left unacknowledged.
 	adoptChildNoticeRecords(host, (childId, records) => {
 		outbox.adoptLaunchedIntents(childId, records);
-		void outbox.flushRestored();
+		void outbox.flushRestored(childId);
 	});
 	// Before an ending subagent closes its message admission, it flushes any of its own shells that already exited.
 	const deliverableChildNotice = (completionId: string): boolean => !settledShells.ranInForeground(completionId);
@@ -618,6 +670,7 @@ export async function closeSessionTasks(this: AgentSession): Promise<void> {
 	// Whatever that last flush could not save or deliver waits in the store for the next open; no retry or check
 	// outlives the close.
 	this._taskCompletionOutbox?.close();
+	await finishSessionLifecycleCleanClose(this.sessionManager);
 	if (closed && !closed.ok) throw host!.closeError("session-close", closed.error);
 }
 

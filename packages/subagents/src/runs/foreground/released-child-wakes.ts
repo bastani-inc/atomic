@@ -11,6 +11,7 @@ import {
 } from "@bastani/atomic";
 import { type IntercomEventBus, resolveTopLevelParallelRunningCapacity } from "../../shared/types.js";
 import { deliverLocalCompletionNotification } from "./completion-notification.js";
+import { isSessionCrashLoopTripped } from "./crash-loop-guard.js";
 import { bindEndedChildWakes } from "./ended-child-wakes.js";
 import { isReleasedChildError, ReleasedChildError } from "./released-child-errors.js";
 import { type HoldNoticeEpisode, holdNoticeEpisode } from "./released-child-receipts.js";
@@ -351,9 +352,15 @@ export function bindReleasedChildWakes(
 	const stopReporting = dispatcher.onUnobservedFailure(report);
 	// Route replacement is synchronous at commit. Only start background work after the previous generation retires.
 	start(() => {
+		const crashLoopTripped = isSessionCrashLoopTripped(ctx.sessionManager);
 		reserveAll();
-		wakeReleasedChildrenOfEarlierProcess(dispatcher, ownerSessionId, subagentChildRecordsOf(ownerSessionId));
-		reportInterruptedStillRunningCalls(deps.pi, dispatcher, ownerSessionId, subagentChildRecordsOf(ownerSessionId));
+		wakeReleasedChildrenOfEarlierProcess(dispatcher, ownerSessionId, subagentChildRecordsOf(ownerSessionId), {
+			atomic: deps.pi,
+			crashLoopTripped,
+		});
+		reportInterruptedStillRunningCalls(deps.pi, dispatcher, ownerSessionId, subagentChildRecordsOf(ownerSessionId), {
+			crashLoopTripped,
+		});
 	});
 	const unsubscribe = events.on(SUBAGENT_RELEASED_CHILD_WAKE_EVENT, (payload) => {
 		const childName = (payload as { readonly childName?: string } | null)?.childName;

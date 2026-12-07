@@ -1,0 +1,5 @@
+### Fixed
+
+- Resuming a session after a crash or restart no longer replays completed foreground shells or floods the transcript with one card per historical completion. Genuinely new undelivered completions for the resumed session are batched into a single non-turn-triggering summary message bounded to the newest 10 items within 24 hours (with older items summarized in one line pointing to `/tasks`), child-launched shell notices stay scoped to their child session, and a stalled child store cannot delay the parent's resume summary.
+- Resuming a session no longer automatically re-runs interrupted shells or detached tool calls; interrupted calls receive a single interrupted-by-restart result so the agent can decide what to restart, while running subagents continue subject to a crash-loop guard that pauses automatic child restarts if the previous recovery ended uncleanly before stabilizing.
+- Hardened session resume isolation across `--fork`, compacted late interrupted-command fallbacks, legacy path-only child records, and interrupted shell output spool files.

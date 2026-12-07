@@ -3049,7 +3049,7 @@ export class SessionManager {
 		display: boolean,
 		details?: T,
 		excludeFromContext?: boolean,
-		protectedReconciliation?: { delivery: "steer" | "followUp" },
+		protectedReconciliation?: { delivery: "steer" | "followUp"; sessionId?: string },
 		stageAdmissionKey?: string,
 	): Promise<string> {
 		const stage = protectedReconciliation === undefined ? this.takeStageRequest("custom_message") : undefined;
@@ -3080,7 +3080,7 @@ export class SessionManager {
 			readonly display: boolean;
 			readonly details?: unknown;
 			readonly excludeFromContext?: boolean;
-			readonly protectedReconciliation?: { delivery: "steer" | "followUp" };
+			readonly protectedReconciliation?: { delivery: "steer" | "followUp"; sessionId?: string };
 			readonly stageAdmissionKey?: string;
 		}[],
 	): Promise<string[]> {

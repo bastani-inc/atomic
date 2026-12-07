@@ -139,25 +139,42 @@ describe("each session's completion notices keep their order (#7111)", () => {
 
 	test("after a restart a subagent's notices keep their saved order when checking the first one fails (#7111)", async () => {
 		const { manager } = await slowSession();
+		const child = await SessionManager.create(manager.getSessionStore(), process.cwd());
+		const childId = child.getSessionId();
 		const before = new TaskCompletionOutbox(
 			manager,
 			() => false,
 			async () => undefined,
+			() => {},
+			() => true,
+			() => {},
+			{ childRecords: () => child },
 		);
-		before.record(OWNER, { ...receipt(0), launchedBy: "subagent-1" }, "command");
-		before.record(OWNER, { ...receipt(1), launchedBy: "subagent-1" }, "command");
-		await manager.appendCustomEntries(
+		before.record(OWNER, { ...receipt(0), launchedBy: childId }, "command");
+		before.record(OWNER, { ...receipt(1), launchedBy: childId }, "command");
+		await child.appendCustomEntries(
 			before.pending.map((envelope) => ({ customType: "task-completion-intent", data: envelope })),
 		);
-		const hasTaskCompletionNotice = manager.hasTaskCompletionNotice.bind(manager);
+		const hasTaskCompletionNotice = child.hasTaskCompletionNotice.bind(child);
 		let failures = 1;
-		manager.hasTaskCompletionNotice = (completionId) => {
+		child.hasTaskCompletionNotice = (completionId) => {
 			if (completionId === "completion-0" && failures-- > 0) throw new Error("the session could not be read");
 			return hasTaskCompletionNotice(completionId);
 		};
 		const admitted: string[] = [];
-		const reopened = new TaskCompletionOutbox(manager, () => true, admitting(admitted));
-		await reopened.flushRestored();
+		const reopened = new TaskCompletionOutbox(
+			manager,
+			() => true,
+			admitting(admitted),
+			() => {},
+			() => true,
+			() => {},
+			{
+				childRecords: () => child,
+			},
+		);
+		reopened.adoptLaunchedIntents(childId, child);
+		await reopened.flushRestored(childId);
 		assert.deepEqual(admitted, [], "the second notice waits for the first");
 
 		await vi.waitFor(() => assert.deepEqual(admitted, ["completion-0", "completion-1"]), { timeout: 5_000 });

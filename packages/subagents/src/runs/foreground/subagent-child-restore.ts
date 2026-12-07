@@ -48,6 +48,7 @@ import { createExecutionScheduler, type ExecutionScheduler } from "../shared/par
 import { subagentStartHoldMs } from "../shared/start-progress.js";
 import { attemptKeptHere, queueSubagentAttemptNotice, type SubagentAttemptReason } from "./attempt-notice.js";
 import { issuingCallEntries } from "./branch-read-back.js";
+import { isSessionCrashLoopTripped } from "./crash-loop-guard.js";
 import { savedNoticeIds, unreadNotices, withoutLegacyLateMessages } from "./late-tool-result-notice.js";
 import { type OwnerlessChildLaunch, runOwnerlessChild, takeStoppedQueuedOwnerlessChild } from "./ownerless-children.js";
 import { formatReleasedReplyResults } from "./released-child-replies.js";
@@ -87,6 +88,7 @@ import {
 	isSubagentChildRecord,
 	readSubagentChildRecords,
 	recordSubagentChildGone,
+	recordSubagentChildStatus,
 	SUBAGENT_CHILD_GONE_STATUS,
 	SUBAGENT_CHILD_RELEASED_STATUS,
 	type SubagentChildHeldToolResult,
@@ -205,6 +207,11 @@ export type SubagentChildRestoreOutcome =
 			readonly intercomLive: boolean | undefined;
 	  }
 	| { readonly kind: "terminal"; readonly record: SubagentChildRecord }
+	| {
+			readonly kind: "crash-loop-paused";
+			readonly childId: string;
+			readonly record: SubagentChildRecord;
+	  }
 	| {
 			readonly kind: "unrestorable";
 			readonly childId: string;
@@ -1080,7 +1087,11 @@ async function relaunchChild(
 		}
 		onReopened(undefined);
 	} else {
-		const reopened = await reopenChildSession(ctx, { ...record, cwd });
+		const reopened = await reopenChildSession(
+			ctx,
+			{ ...record, cwd },
+			{ requireChildSessionId: resume === undefined },
+		);
 		if ("reason" in reopened) return unrestorable(reopened.reason);
 		savedBranch = reopened.sessionManager.getBranch();
 		sessionManager = await continueChildWhereItWorked(ctx, cwd, reopened.sessionManager);
@@ -1981,6 +1992,19 @@ export async function restoreSubagentChildren(
 	if (signal?.aborted) return [];
 	const owned = readSubagentChildRecords(ctx.sessionManager.getEntries(), subagentChildOwner(ctx).sessionId);
 	const restorable = [...owned.values()].filter(isRestorableSubagentChild);
+	if (restorable.length === 0) return [];
+	// Crash-loop guard: when the previous recovery attempt ended uncleanly, never auto-restart children;
+	// mark them paused · awaiting resume with their explicit resume call.
+	if (isSessionCrashLoopTripped(ctx.sessionManager)) {
+		const writer = subagentChildOwnerOperations(deps.pi, ctx).pi;
+		const paused: SubagentChildRestoreOutcome[] = [];
+		for (const record of restorable) {
+			if (signal?.aborted) break;
+			await recordSubagentChildStatus(writer, record, "paused").catch(() => undefined);
+			paused.push({ kind: "crash-loop-paused", childId: record.childId, record });
+		}
+		return paused;
+	}
 	const settled = await Promise.allSettled(
 		restorable.map((record) => restoreSubagentChild(deps, ctx, record.childId)),
 	);
@@ -2159,6 +2183,10 @@ function childLabel(record: SubagentChildRecord | undefined, childId: string): s
 export function subagentChildRestoreNotices(outcomes: readonly SubagentChildRestoreOutcome[]): string[] {
 	return outcomes.flatMap((outcome) => {
 		if (outcome.kind === "terminal") return [];
+		if (outcome.kind === "crash-loop-paused")
+			return [
+				`${childLabel(outcome.record, outcome.childId)} is paused · awaiting resume because the previous recovery ended uncleanly. Resume it with \`subagent({ action: "resume", id: "${outcome.childId}", message: "…" })\` when ready.`,
+			];
 		if (outcome.kind === "unrestorable")
 			return [
 				`${childLabel(outcome.record, outcome.childId)} did not survive the restart and could not be restored: ${outcome.reason}. It is gone: do not send it Intercom messages or wait for its result.${outcome.record ? ` ${describeLostSubagentChild(outcome.record)}` : " Launch a fresh subagent if its work is still needed."}`,
