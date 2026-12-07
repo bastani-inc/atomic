@@ -815,6 +815,30 @@ describe.skipIf(process.platform !== "linux")("flushing a worktree's writes befo
 		assert.deepEqual(fakes.callsTo("fsfreeze"), []);
 	});
 
+	test("a stopped checkpoint stops waiting for the flush, though a process the flush started still holds its output", {
+		timeout: 20_000,
+	}, async () => {
+		const checkpoint = checkpointedWorktree();
+		fakes.respond("sync", { sleepSeconds: 30, leftBehindSeconds: 30 });
+		const stop = new AbortController();
+		const stopped = rejection(
+			createDefaultMountController("linux").checkpoint!({ ...checkpoint, signal: stop.signal }),
+		);
+		await vi.waitFor(() => assert.deepEqual(fakes.callsTo("sync"), [["-f", checkpoint.mountPoint]]), {
+			timeout: 10_000,
+			interval: 20,
+		});
+		const abortedAt = performance.now();
+		stop.abort(new Error("stopped by the test"));
+		const error = await stopped;
+		assert.equal(error.message, "stopped by the test");
+		assert.ok(
+			performance.now() - abortedAt < 10_000,
+			`the checkpoint waited ${Math.round(performance.now() - abortedAt)} ms after the abort`,
+		);
+		assert.deepEqual(fakes.callsTo("fsfreeze"), []);
+	});
+
 	test.skipIf(process.getuid?.() === 0)(
 		"with nowhere to keep the record, the worktree's file system is stopped instead, or else the error says only this process knows",
 		async () => {

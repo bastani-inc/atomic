@@ -18,6 +18,11 @@ export interface FakeReply {
 	readonly stderr?: string;
 	/** Seconds the run waits before it answers, as a command that hangs until it is stopped. */
 	readonly sleepSeconds?: number;
+	/**
+	 * Seconds a process the run starts first keeps running, with the run's output still open, whether the run then
+	 * answers or is stopped: as a command whose helper outlives it.
+	 */
+	readonly leftBehindSeconds?: number;
 }
 
 /**
@@ -59,6 +64,7 @@ r="$d/$n"
 next=""
 if [ -d "$d/$n.queue" ]; then next=$(ls "$d/$n.queue" | sort -n | head -n 1); fi
 if [ -n "$next" ]; then r="$d/$n.queue/$next/reply"; fi
+if [ -f "$r.leftBehind" ]; then sleep "$(cat "$r.leftBehind")" & fi
 if [ -f "$r.sleep" ]; then
   trap 'kill $! 2>/dev/null; exit 143' TERM
   sleep "$(cat "$r.sleep")" & wait $!
@@ -77,6 +83,7 @@ function writeReply(base: string, reply: FakeReply): void {
 		["stdout", reply.stdout],
 		["stderr", reply.stderr],
 		["sleep", reply.sleepSeconds],
+		["leftBehind", reply.leftBehindSeconds],
 	] as const) {
 		const path = `${base}.${name}`;
 		rmSync(path, { force: true });
