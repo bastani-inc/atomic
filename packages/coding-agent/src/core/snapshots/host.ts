@@ -23,7 +23,6 @@ import {
 	rm,
 	stat,
 	statfs,
-	unlink,
 } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
@@ -60,7 +59,6 @@ import {
 	assertImageHostRoom,
 	assertMountHelperTarget,
 	assignWorktreeImageIdentity,
-	type BackingFileStatStamp,
 	checkpointMountHelperImage,
 	closeMountHelperDescriptor,
 	defaultMountHelperImagePath,
@@ -76,7 +74,6 @@ import {
 	readBackingFileStamp,
 	releaseMountHelperCheckpoint,
 	resolveMountController,
-	sameBackingFile,
 } from "./image-platform.js";
 import {
 	clearPendingSaveMarker,
@@ -1199,8 +1196,6 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 			await assertMountPointEmptyBeforeFreshMount(mountPoint, { surface: "cli", withoutForce: true });
 		}
 		if (!usesMountHelper) await prepareMountFolder(controller, mountPoint);
-		// The staged file's own identity, which moving it to the image path keeps: only that file is ever taken back.
-		const placed = await readBackingFileStamp(stagedImagePath);
 		// Put at the image path only while nothing is there.
 		if (!(await publishNewFile(stagedImagePath, imagePath, options.signal))) {
 			throw taken(`"${imagePath}" appeared while the fork built its image`);
@@ -1218,13 +1213,9 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 				signal: options.signal,
 			});
 		} catch (mountError) {
-			throw await settleUnattachedFork(mountError, {
-				imagePath,
-				placed,
-				// Only a mount helper's refusal says nothing holds the image: a mount that failed partway may have
-				// attached it anywhere, which a look at the folder can't rule out.
-				attached: !(usesMountHelper && isMountHelperRefusal(mountError)),
-			});
+			// Only a mount helper's refusal says nothing holds the image: a mount that failed partway may have attached it
+			// anywhere, which a look at the folder can't rule out.
+			throw unattachedForkError(mountError, imagePath, !(usesMountHelper && isMountHelperRefusal(mountError)));
 		}
 		const imageStamp = await readBackingFileStamp(imagePath).catch(() => undefined);
 		// A helper's slot is the helper's: the host never walks it, so it keeps no listing of it.
@@ -1275,26 +1266,20 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 }
 
 /**
- * The error of a fork whose attach failed, after the fork put its image at `imagePath`. When nothing can hold that
- * image (the mount helper refused it), the fork takes back the very file it placed, so a corrected fork runs again; a
- * file someone put there since is left. When the image may be attached (any other failure), it stays, and the error
- * says how to go on without detaching anything.
+ * The error of a fork whose attach failed, after the fork put its image at `imagePath`. The image always stays: Atomic
+ * can't tie a later delete to the very file it placed in a folder others write. Its record of the worktree isn't
+ * written, and the error says how to go on: after the helper's own refusal nothing holds the image, so it can be
+ * deleted at once; otherwise it may be attached, so nothing holding it comes first.
  */
-async function settleUnattachedFork(
-	failure: unknown,
-	fork: { readonly imagePath: string; readonly placed: BackingFileStatStamp; readonly attached: boolean },
-): Promise<SnapshotError> {
+function unattachedForkError(failure: unknown, imagePath: string, mayBeAttached: boolean): SnapshotError {
 	const cause = toSnapshotError(failure);
-	if (!fork.attached) {
-		const now = await readBackingFileStamp(fork.imagePath).catch(() => undefined);
-		if (now !== undefined && sameBackingFile(fork.placed, now)) await unlink(fork.imagePath).catch(() => {});
-		return cause;
-	}
 	return new SnapshotError({
 		code: cause.code,
-		message:
-			`${cause.message} The fork's image may be attached all the same, so Atomic left it at "${fork.imagePath}" and wrote no record ` +
-			"of the worktree. Make sure nothing holds that image (ask the mount helper, or detach it where it is attached), then delete it and fork again.",
+		message: mayBeAttached
+			? `${cause.message} The fork's image may be attached all the same, so Atomic left it at "${imagePath}" and wrote no record ` +
+				"of the worktree. Make sure nothing holds that image (ask the mount helper, or detach it where it is attached), then delete it and fork again."
+			: `${cause.message} The mount helper refused the image, so nothing holds it: Atomic left it at "${imagePath}" and wrote no ` +
+				"record of the worktree. Delete it, then fork again.",
 		retryable: false,
 		...(cause.helperCode !== undefined ? { helperCode: cause.helperCode } : {}),
 		cause: failure,
