@@ -116,3 +116,181 @@ describe("the line a failed command gets about a name the interactive shell defi
 		);
 	});
 });
+
+const START_ONLY =
+	"aliases expand only at the start of a command the shell reads, not after `sudo`, `xargs` or `timeout`, or in a new shell";
+
+describe("which names a failed command's report or launch gives a line", () => {
+	const defined = bashDefinitions({
+		aliases: [{ name: "pyalias", value: "python3" }],
+		functions: [{ name: "myfn", definition: "myfn () \n{ \n    :\n}" }],
+	});
+	const explain = (command: string, output: string, exitCode = 127) =>
+		explainMissingCommands(defined, command, output, exitCode, "bash");
+
+	test("each program that starts the command after it hands that command over", async () => {
+		for (const launcher of [
+			"sudo",
+			"doas",
+			"timeout 5",
+			"xargs",
+			"env",
+			"nohup",
+			"nice",
+			"ionice",
+			"stdbuf -oL",
+			"exec",
+			"command",
+		])
+			assert.deepEqual(await explain(`${launcher} pyalias`, ""), [aliasLine("pyalias", "python3")], launcher);
+		assert.deepEqual(await explain("notalauncher pyalias", ""), []);
+		assert.deepEqual(await explain("timeout 5 myfn", ""), [
+			"`myfn` is a function in your interactive shell; functions run only in the shell that defines them, not under `sudo`, `xargs` or `timeout`, or in a new shell.",
+		]);
+	});
+
+	test("a launcher's options, durations and variable settings are skipped, and nothing else", async () => {
+		for (const command of [
+			"timeout 10 pyalias",
+			"timeout 2.5 pyalias",
+			"timeout 5s pyalias",
+			"timeout 1h pyalias",
+			"nice -n 10 pyalias",
+			"sudo --preserve-env pyalias",
+			"env LC_ALL=C pyalias",
+			"env A1=x pyalias",
+			"env A=xyz pyalias",
+			"sudo  pyalias",
+			"sudo pyalias; sudo pyalias",
+		])
+			assert.deepEqual(await explain(command, ""), [aliasLine("pyalias", "python3")], command);
+		for (const command of ["timeout 5x pyalias", "env a-b pyalias", "env 1A=x pyalias"])
+			assert.deepEqual(await explain(command, ""), [], command);
+	});
+
+	test("a launched name counts only when the shell itself said it found nothing", async () => {
+		assert.deepEqual(await explain("sudo pyalias", "", 1), []);
+		assert.deepEqual(await explainMissingCommands(defined, "sudo pyalias", "", 127, "powershell"), []);
+	});
+
+	test("each report must match its tool's whole line", async () => {
+		for (const report of [
+			"pyalias: command not found",
+			"sh: 12: pyalias: not found",
+			"bash: line 1: pyalias: command not found   ",
+		])
+			assert.deepEqual(await explain("true", `${report}\n`), [aliasLine("pyalias", "python3")], report);
+		for (const report of [
+			"bash: pyalias: command not found (and more)",
+			"zsh: command not found: pyalias foo",
+			"x Command 'pyalias' not found, did you mean:",
+			"x env: 'pyalias': No such file or directory",
+			"env: 'pyalias': No such file or directory x",
+			"x xargs: pyalias: No such file or directory",
+			"xargs: pyalias: No such file or directory x",
+			"sh: 1: pyalias: not found x",
+		])
+			assert.deepEqual(await explain("true", `${report}\n`), [], report);
+	});
+
+	test("a report longer than 1,000 characters is output, not a report", async () => {
+		const report = "bash: line 1: pyalias: command not found";
+		assert.deepEqual(await explain("true", `${" ".repeat(1000 - report.length)}${report}\n`), [
+			aliasLine("pyalias", "python3"),
+		]);
+		assert.deepEqual(await explain("true", `${" ".repeat(1001 - report.length)}${report}\n`), []);
+	});
+
+	test("a name the interactive shell doesn't define, with no PATH recorded, gets no line", async () => {
+		assert.deepEqual(await explain("true", "bash: line 1: nosuch: command not found\n"), []);
+	});
+});
+
+describe("the line for each kind of definition", () => {
+	const where = "your interactive shell";
+	const explain = (defined: ShellDefinitions, name: string, shell: "bash" | "zsh" | "powershell" = "bash") =>
+		explainMissingCommands(defined, "true", `bash: line 1: ${name}: command not found\n`, 127, shell);
+
+	test("an alias for another of the startup files' aliases says the new shell lacks both", async () => {
+		const defined = bashDefinitions({
+			aliases: [
+				{ name: "a1", value: "a2 x" },
+				{ name: "a2", value: "echo" },
+			],
+		});
+		assert.deepEqual(await explain(defined, "a1"), [
+			`\`a1\` is an alias for \`a2\`, which is also defined only in ${where}; ${START_ONLY}, and the shell that couldn't find \`a1\` doesn't have \`a2\` either. Run \`a1\` as its own command, where Atomic loads your startup files.`,
+		]);
+	});
+
+	test("an alias for one of their functions with an unusual name doesn't show the name", async () => {
+		const defined = bashDefinitions({
+			aliases: [{ name: "m", value: "my:fn arg" }],
+			functions: [{ name: "my:fn", definition: "my:fn () \n{ \n    :\n}" }],
+		});
+		assert.deepEqual(await explain(defined, "m"), [
+			`\`m\` is an alias in ${where} for something else defined only there; ${START_ONLY}. Run \`alias m\` to see what it runs.`,
+		]);
+	});
+
+	test("an alias that runs the command of its own name is not an alias for another definition", async () => {
+		const defined = bashDefinitions({ aliases: [{ name: "ls", value: "ls --color" }] });
+		assert.deepEqual(await explain(defined, "ls"), [
+			`\`ls\` is an alias in ${where}; ${START_ONLY}. Run \`alias ls\` to see what it runs.`,
+		]);
+	});
+
+	test("zsh's aliases: a precommand modifier is dropped, one only zsh can run says so, and `cp` for `nocorrect cp` is no alias at all", async () => {
+		const defined: ShellDefinitions = {
+			...bashDefinitions({
+				aliases: [
+					{ name: "gs", value: "nocorrect git " },
+					{ name: "ll", value: "print -l" },
+					{ name: "cp", value: "nocorrect cp " },
+				],
+			}),
+			family: "zsh",
+		};
+		assert.deepEqual(await explain(defined, "gs"), [aliasLine("gs", "git")]);
+		assert.deepEqual(await explain(defined, "ll"), [
+			`\`ll\` is an alias in ${where} for a command only zsh has; Atomic runs it through zsh, and ${START_ONLY}.`,
+		]);
+		assert.deepEqual(await explain(defined, "cp"), []);
+		assert.deepEqual(await explain(defined, "cp", "zsh"), [
+			`\`cp\` is an alias in ${where}; ${START_ONLY}. Run \`alias cp\` to see what it runs.`,
+		]);
+	});
+
+	test("a zsh suffix alias needs a name with an extension, and the extension it handles", async () => {
+		const defined: ShellDefinitions = {
+			...bashDefinitions({ suffixAliases: [{ name: "txt", value: "viewer --wrap" }] }),
+			family: "zsh",
+		};
+		assert.deepEqual(await explain(defined, "notes.txt"), [
+			`\`notes.txt\` opens through a zsh suffix alias for \`.txt\` files in ${where}; bash commands can't use suffix aliases. Run \`alias -s\` in zsh to see what it runs.`,
+		]);
+		assert.deepEqual(await explain(defined, ".txt"), []);
+		assert.deepEqual(await explain(defined, "notes.md"), []);
+	});
+
+	test("a PowerShell profile's alias is described with PowerShell's rule", async () => {
+		const defined: ShellDefinitions = {
+			...bashDefinitions({ aliases: [{ name: "gci2", value: "Get-ChildItem" }] }),
+			family: "powershell",
+		};
+		const lines = await explainMissingCommands(
+			defined,
+			"gci2",
+			"The term 'gci2' is not recognized as a name of a cmdlet, function, script file, or executable program.\n",
+			1,
+			"powershell",
+		);
+		assert.deepEqual(lines, [
+			"`gci2` is an alias for `Get-ChildItem` in your PowerShell profile; aliases apply only to commands PowerShell runs itself, so run `Get-ChildItem` there instead.",
+		]);
+		assert.deepEqual(
+			await explainMissingCommands(defined, "gci2", "bash: line 1: gci2: command not found\n", 1, "powershell"),
+			[],
+		);
+	});
+});

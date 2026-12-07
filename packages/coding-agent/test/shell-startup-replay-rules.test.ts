@@ -1,0 +1,141 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { describe, test } from "vitest";
+import type { ShellFunction } from "../src/core/shell-startup/definitions.ts";
+import { isPromptingAlias, translateZshAlias } from "../src/core/shell-startup/replay.ts";
+
+/** The words a shell lists with `command`, or undefined when that shell isn't installed. */
+function shellWords(shell: string, command: string): string[] | undefined {
+	const result = spawnSync(shell, ["-c", command], { encoding: "utf8" });
+	if (result.error !== undefined || result.status !== 0) return undefined;
+	return [...new Set(result.stdout.split("\n").filter((word) => word !== ""))].sort();
+}
+
+const bashWords = shellWords("bash", "compgen -b; compgen -k");
+// zsh's builtins and reserved words, with the modules that hold `sched`, `zformat`, `zstyle`, `private` and the
+// terminal builtins loaded, as they are at a prompt that uses them.
+const zshWords = shellWords(
+	"zsh",
+	// biome-ignore lint/suspicious/noTemplateCurlyInString: zsh's own parameter expansion, run by zsh
+	"zmodload zsh/sched zsh/zutil zsh/param/private zsh/terminfo zsh/termcap 2>/dev/null; print -l ${(k)builtins} ${(k)reswords}",
+);
+
+const zshFunction: ShellFunction = { name: "zfn", definition: "zfn () {\n\t:\n}" };
+
+describe.runIf(bashWords !== undefined)("a zsh alias named after one of bash's own commands", () => {
+	test("is left out when it would run in zsh, for every builtin and reserved word bash has", () => {
+		for (const name of bashWords!)
+			assert.deepEqual(
+				translateZshAlias(name, "zfn", { aliases: [], functions: [zshFunction] }),
+				{ kind: "none" },
+				name,
+			);
+	});
+
+	test("an alias with another name still runs the zsh function", () => {
+		assert.deepEqual(translateZshAlias("mything", "zfn", { aliases: [], functions: [zshFunction] }), {
+			kind: "alias",
+			value: "zfn",
+		});
+	});
+});
+
+describe.runIf(bashWords !== undefined && zshWords !== undefined)(
+	"a zsh alias that runs a command only zsh has",
+	() => {
+		/**
+		 * zsh words left out on purpose: `which` and `log` name programs bash finds, `nocorrect`, `noglob` and `-` are
+		 * precommand modifiers a translation drops, and the completion builtins only work inside a completion function.
+		 */
+		const notTranslated = new Set(["which", "log", "nocorrect", "noglob", "-"]);
+		const zshOnly = zshWords!.filter(
+			(word) => !bashWords!.includes(word) && !notTranslated.has(word) && !/^comp[a-z]+$/.test(word),
+		);
+
+		test("runs through zsh, for every builtin and reserved word bash has no command for", () => {
+			assert.ok(zshOnly.length > 30, zshOnly.join(" "));
+			for (const word of zshOnly) assert.deepEqual(translateZshAlias("zz", `${word} x`), { kind: "zsh" }, word);
+		});
+
+		test("stays a bash alias when it runs a command bash has", () => {
+			assert.deepEqual(translateZshAlias("zz", "echo x"), { kind: "alias", value: "echo x" });
+		});
+	},
+);
+
+describe("translating a zsh alias for bash", () => {
+	test("drops zsh's precommand modifiers only at the start, however many blanks follow them", () => {
+		assert.deepEqual(translateZshAlias("cp", "nocorrect  cp"), { kind: "alias", value: "cp" });
+		assert.deepEqual(translateZshAlias("gs", "noglob nocorrect git status"), { kind: "alias", value: "git status" });
+		assert.deepEqual(translateZshAlias("e", "echo nocorrect x"), { kind: "alias", value: "echo nocorrect x" });
+		assert.deepEqual(translateZshAlias("n", "xnocorrect cp"), { kind: "alias", value: "xnocorrect cp" });
+	});
+
+	test("reads the command from the alias's first word only", () => {
+		assert.deepEqual(translateZshAlias("p", ";print x"), { kind: "alias", value: ";print x" });
+		assert.deepEqual(translateZshAlias("p", "  print x"), { kind: "zsh" });
+	});
+});
+
+describe("an alias that would make a command wait for an answer", () => {
+	const prompting = [
+		"rm -i",
+		"cp -i",
+		"mv -i",
+		"ln -i",
+		"rm -I",
+		"rm -fi",
+		"rm --interactive",
+		"rm --interactive=always",
+		"rm --interactive=once",
+		"\\rm -i",
+		"'rm' -i",
+		'"cp" -i',
+		"/bin/rm -i",
+		"sudo rm -i",
+		"doas mv -i",
+		"env rm -i",
+		"command cp -i",
+		"builtin rm -i",
+		"exec rm -i",
+		"nocorrect rm -i",
+		"noglob cp -i",
+		"- cp -i",
+		"A=1 rm -i",
+		"LC_ALL=C rm -i",
+		"A=xyz rm -i",
+		"A1_b=2 rm -i",
+		"  rm   -i  ",
+		"echo a; rm -i",
+		"echo a && cp -i",
+		"false || mv -i",
+		"ls | ln -i",
+		"echo a\nrm -i",
+		"read -r answer",
+		"echo x; read",
+	];
+	const notPrompting = [
+		"",
+		"rm",
+		"rm -rf",
+		"rm -f --",
+		"rm -- -i",
+		"rm --interactive=never",
+		"ls -i",
+		"grep -i x",
+		"A=1",
+		"1A=b rm -i",
+		"A-b=c rm -i",
+		"xsudo rm -i",
+		"sudox rm -i",
+		"echo rm -i",
+	];
+
+	test("is one whose command is rm, cp, mv or ln with -i, -I or --interactive, or read", () => {
+		for (const value of prompting) assert.equal(isPromptingAlias(value), true, value);
+	});
+
+	test("is not one that only looks similar", () => {
+		for (const value of notPrompting) assert.equal(isPromptingAlias(value), false, value);
+	});
+});
