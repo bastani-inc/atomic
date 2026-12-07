@@ -220,10 +220,11 @@ const HOST_HELP = `Usage:
   ${APP_NAME} snapshots host rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--force] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n>] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--json]
 
 Commands for a program that runs worktrees for others (a pool host), usually with a mount helper:
-  checkpoint  Have the mount helper copy an image it created and keep the copy; prints the helper's handle and
-              attestation.
+  checkpoint  Have the mount helper copy an image it created and keep the copy; prints the helper's handle and the
+              commands to run next (with --json, the handle, attestation and position as the helper sends them).
   publish     Publish the helper's kept copy (--handle) as a prepared base, reading it only through the descriptor
-              the helper sends; prints the base ID and its SHA-256s. With --scan-secrets-file, it first reads the
+              the helper sends; prints the base ID, format and stored size (with --json, the base's record with
+              its SHA-256s, and whether it was already published). With --scan-secrets-file, it first reads the
               whole image and refuses if a listed value appears.
   release     Have the helper delete its kept copy (--handle). Running it again is safe.
   fetch       Write a prepared base read-only at --output, only when its ID and SHA-256s are the expected ones and
@@ -266,7 +267,7 @@ Host options (only these commands take them; the same commands without \`host\` 
                         file holding it, or the value itself. With a mount helper it must be JSON.
   --expect-generation <n>  (init, fork, restore, rollback) The generation that record names; any other generation
                         refuses before anything is mounted. init and fork accept only 0. For rollback, it is the
-                        generation it rolls back to (--generation), not the one it publishes.
+                        generation it rolls back to (--generation or --snapshot), not the one it publishes.
   --head-must-be <n>    (init, restore, rollback, save) Refuse unless the stored chain head is generation <n> (0 = no
                         head), before anything is mounted, checkpointed or written. init accepts only 0.
   --expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]
