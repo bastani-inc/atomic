@@ -386,6 +386,13 @@ describe.skipIf(!canMountXfs)(
 				});
 				const pid = Number(sudo("systemctl", "show", "--property=MainPID", "--value", unit).trim());
 				assert.ok(pid > 0, `${unit} runs`);
+				// systemd builds the service's mount namespace in the process it forked, before it runs the program: until
+				// then that process's mount table is only part way there.
+				const deadline = performance.now() + 10_000;
+				while (readFileSync(`/proc/${pid}/comm`, "utf8").trim() !== "sleep") {
+					assert.ok(performance.now() < deadline, `${unit} runs sleep within 10 s`);
+					await new Promise((done) => setTimeout(done, 20));
+				}
 				return pid;
 			}
 
