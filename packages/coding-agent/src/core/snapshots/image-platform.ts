@@ -4249,7 +4249,7 @@ export async function imageMayBeAttached(imagePath: string): Promise<boolean> {
 			"-ExecutionPolicy",
 			"Bypass",
 			"-Command",
-			`$ErrorActionPreference = 'Stop'; $a = (Get-DiskImage -ImagePath ${psEscapeSingle(imagePath)}).Attached; if ($a -is [bool]) { if ($a) { 'ATTACHED' } else { 'DETACHED' } } else { 'UNKNOWN' }`,
+			`$ErrorActionPreference = 'Stop'; $a = (Get-DiskImage -ImagePath ${powershellLiteral(imagePath)}).Attached; if ($a -is [bool]) { if ($a) { 'ATTACHED' } else { 'DETACHED' } } else { 'UNKNOWN' }`,
 		]).catch(() => undefined);
 		return state?.exitCode !== 0 || state.stdout.trim().split(/\r?\n/u).at(-1) !== "DETACHED";
 	}
