@@ -3,7 +3,11 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
-import { holderName, readWindowsAttachment } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
+import {
+	attachImageReadOnly,
+	holderName,
+	readWindowsAttachment,
+} from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
 import { createDefaultMountController, isSnapshotError } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { type FakeCommands, installFakeCommands } from "../helpers/fake-commands.ts";
 import { writeVhdxFixture } from "../helpers/vhdx-fixture.ts";
@@ -142,6 +146,16 @@ posixDescribe("what a failed Windows mount reports from PowerShell", () => {
 		);
 	});
 
+	test("deletes a shadow copy cleanly when PowerShell exits 0", async () => {
+		fakes.queue("powershell.exe", [{ code: 0 }]);
+
+		await createDefaultMountController("win32").release!({
+			handle: { shadowId: "{11111111-2222-3333-4444-555555555555}" },
+		});
+
+		assert.equal(fakes.callsTo("powershell.exe").length, 1);
+	});
+
 	test("leaves a folder Node can't make to PowerShell, and goes on when its script succeeds", async () => {
 		const w = world();
 		// A folder under a file: Node can neither see nor make it, as with a mount point whose volume is gone.
@@ -269,12 +283,36 @@ posixDescribe("detaching a worktree with the Windows controller, as PowerShell r
 		assert.equal(process.cwd(), w.mountPoint);
 	});
 
+	test("goes back into the worktree and names at most eight programs when another program opens the image during detach", async () => {
+		const w = world();
+		process.chdir(w.mountPoint);
+		const many = Array.from({ length: 10 }, (_, i) => holder(String(200 + i), `backup${i}`));
+		fakes.queue("powershell.exe", [DENIED, { code: 9, stdout: ["IMAGE_IN_USE", ...many].join("\n") }]);
+
+		const error = await rejection(createDefaultMountController("win32").unmount(w));
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "busy");
+		assert.equal(error.retryable, true);
+		const named = Array.from({ length: 8 }, (_, i) => `backup${i} (pid ${200 + i})`);
+		assert.equal(
+			error.message,
+			`Nothing was saved: Windows couldn't finish detaching the worktree at "${w.mountPoint}", because another program (${named.join(", ")}) opened its image "${w.imagePath}" meanwhile. Close that program, such as a backup or sync tool, then save again.`,
+		);
+		assert.equal(process.cwd(), w.mountPoint);
+	});
+
 	for (const [what, replies, options] of [
 		["the detach", [DENIED], {}],
 		[
 			"the detach that forces past the caller's own shells",
 			[DENIED, { code: 3, stdout: `${holder("100", "zsh")}\n` }],
 			{ forceWhenOnlyHeldBy: [100] },
+		],
+		[
+			"the forced detach after only this process holds the worktree",
+			[DENIED, { code: 3, stdout: `${holder(String(process.pid), "node")}\n` }],
+			{ forceWhenOnlyHeldBy: [process.pid] },
 		],
 	] as const) {
 		test(`goes back into the worktree when ${what} is stopped`, { timeout: 20_000 }, async () => {
@@ -307,5 +345,22 @@ posixDescribe("asking Windows whether an image is attached, when PowerShell can'
 			folderMounted: undefined,
 			devices: undefined,
 		});
+	});
+});
+
+describe("read-only attach of an unsupported image format on Windows", () => {
+	test("refuses attaching an xfs-raw image read-only on Windows with the format name", async () => {
+		const w = world();
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+		try {
+			await assert.rejects(
+				attachImageReadOnly(w.imagePath, "xfs-raw", w.mountPoint),
+				(error: unknown) =>
+					error instanceof Error && error.message === 'Atomic has no read-only attach for "xfs-raw" images.',
+			);
+		} finally {
+			if (originalPlatform !== undefined) Object.defineProperty(process, "platform", originalPlatform);
+		}
 	});
 });

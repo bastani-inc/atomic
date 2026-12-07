@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
+	windowsAttachmentScript,
 	windowsCreateImageScript,
 	windowsMountImageScript,
 	windowsPrepareMountPointScript,
 	windowsReadOnlyCheckSessionScript,
+	windowsReclaimReadOnlyCheckScript,
 	windowsSettleNewImageScript,
 	windowsUnmountImageScript,
 	windowsVerifyMountScript,
@@ -610,6 +612,29 @@ pwshTest("the Windows script that detaches a worktree image", () => {
 		assert.notEqual(res.exitCode, 0);
 		assert.match(res.stderr, /The image is still attached after Dismount-DiskImage: /u);
 	});
+
+	test("locks and disposes every volume when the image holds more than one partition", () => {
+		const { standIn, image } = attachedAtFolder((model) => {
+			model.disks[0]?.partitions.push({
+				PartitionNumber: 3,
+				Type: "Basic",
+				Size: 64 * 1024 * 1024,
+				Guid: "{P3B}",
+				AccessPaths: [OTHER_VOLUME],
+			});
+		});
+		const res = standIn.run(windowsUnmountImageScript(image, MP));
+		assert.equal(res.exitCode, 0, res.stderr + res.stdout);
+		assert.deepEqual(standIn.callsTo("AtomicWorktreeVolume.LockAndDismount"), [
+			[OUR_VOLUME.slice(0, -1)],
+			[OTHER_VOLUME.slice(0, -1)],
+		]);
+		assert.deepEqual(standIn.callsTo("FakeVolumeLock.Dispose"), [
+			[OUR_VOLUME.slice(0, -1)],
+			[OTHER_VOLUME.slice(0, -1)],
+		]);
+		assert.deepEqual(standIn.read().attached, []);
+	});
 });
 
 pwshTest("the Windows script that prepares a mount folder", () => {
@@ -619,6 +644,7 @@ pwshTest("the Windows script that prepares a mount folder", () => {
 		const res = standIn.run(windowsPrepareMountPointScript(folder));
 		assert.equal(res.exitCode, 0, res.stderr);
 		assert.equal(existsSync(folder), true);
+		assert.deepEqual(standIn.callsTo("Add-Type"), [["AtomicMountPoint"]]);
 		assert.deepEqual(standIn.callsTo("AtomicMountPoint.Remove"), []);
 	});
 
@@ -1112,5 +1138,82 @@ pwshTest("the Windows script that checks which volume a worktree folder shows", 
 		const res = standIn.run(windowsVerifyMountScript(IMG, MP));
 		assert.equal(res.exitCode, 7);
 		assert.deepEqual(lines(res.stdout), [`FOREIGN\t${OTHER_VOLUME}`]);
+	});
+});
+
+pwshTest("the Windows script that reclaims a leftover read-only check folder", () => {
+	test("removes the folder's access path, detaches the check image and prints BARE", () => {
+		const standIn = standInWith();
+		const folder = join(standIn.dir, "check");
+		mkdirSync(folder);
+		const image = join(standIn.dir, "wt.vhdx");
+		writeFileSync(image, "vhdx");
+		standIn.update((model) => {
+			model.images[image] = 3;
+			model.attached.push(image);
+			const disk = imageDisk(3, image, "{P3}", OUR_VOLUME);
+			disk.partitions[1]?.AccessPaths.push(`${folder}\\`);
+			model.disks.push(disk);
+		});
+		const res = standIn.run(windowsReclaimReadOnlyCheckScript(image, folder));
+		assert.equal(res.exitCode, 0, res.stderr + res.stdout);
+		assert.deepEqual(lines(res.stdout), ["BARE"]);
+		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), [[image]]);
+		assert.deepEqual(standIn.read().attached, []);
+	});
+
+	test("stops with an error before detaching when removing the access path fails", () => {
+		const standIn = standInWith();
+		const folder = join(standIn.dir, "check");
+		mkdirSync(folder);
+		const image = join(standIn.dir, "wt.vhdx");
+		writeFileSync(image, "vhdx");
+		standIn.update((model) => {
+			model.images[image] = 3;
+			model.attached.push(image);
+			const disk = imageDisk(3, image, "{P3}", OUR_VOLUME);
+			disk.partitions[1]?.AccessPaths.push(`${folder}\\`);
+			model.disks.push(disk);
+			model.fail["Remove-PartitionAccessPath"] = "access denied";
+		});
+		const res = standIn.run(windowsReclaimReadOnlyCheckScript(image, folder));
+		assert.notEqual(res.exitCode, 0);
+		assert.deepEqual(lines(res.stdout), []);
+		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), []);
+		assert.deepEqual(standIn.read().attached, [image]);
+	});
+});
+
+pwshTest("the Windows script that checks folder and image attachment in one run", () => {
+	test("leaves the folder unanswered when Get-Partition fails, still reports the image and exits 0", () => {
+		const standIn = standInWith();
+		const image = join(standIn.dir, "wt.vhdx");
+		writeFileSync(image, "vhdx");
+		standIn.update((model) => {
+			model.images[image] = 3;
+			model.attached.push(image);
+			model.disks.push(imageDisk(3, image, "{P3}", OUR_VOLUME));
+			model.fail["Get-Partition"] = "RPC server unavailable";
+		});
+		const res = standIn.run(windowsAttachmentScript(image, MP));
+		assert.equal(res.exitCode, 0, res.stderr + res.stdout);
+		assert.deepEqual(lines(res.stdout), ["image:attached"]);
+	});
+
+	test("leaves the image unanswered when Get-DiskImage fails, still reports the folder and exits 0", () => {
+		const standIn = standInWith();
+		const image = join(standIn.dir, "wt.vhdx");
+		writeFileSync(image, "vhdx");
+		standIn.update((model) => {
+			model.images[image] = 3;
+			model.attached.push(image);
+			const disk = imageDisk(3, image, "{P3}", OUR_VOLUME);
+			disk.partitions[1]?.AccessPaths.push(MP_SLASH);
+			model.disks.push(disk);
+			model.fail["Get-DiskImage"] = "storage service unavailable";
+		});
+		const res = standIn.run(windowsAttachmentScript(image, MP));
+		assert.equal(res.exitCode, 0, res.stderr + res.stdout);
+		assert.deepEqual(lines(res.stdout), ["folder:mounted"]);
 	});
 });

@@ -12,6 +12,7 @@ import {
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 
 const fixedUuid = vi.hoisted(() => ({ value: undefined as string | undefined }));
+const afterCloseTmp = vi.hoisted(() => ({ fn: undefined as (() => void) | undefined }));
 
 vi.mock("node:crypto", async (importOriginal) => {
 	const real = await importOriginal<typeof import("node:crypto")>();
@@ -21,10 +22,31 @@ vi.mock("node:crypto", async (importOriginal) => {
 	};
 });
 
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const real = await importOriginal<typeof import("node:fs/promises")>();
+	return {
+		...real,
+		open: async (...args: Parameters<typeof real.open>) => {
+			const handle = await real.open(...args);
+			const hook = afterCloseTmp.fn;
+			if (hook !== undefined && String(args[0]).endsWith(".tmp")) {
+				afterCloseTmp.fn = undefined;
+				const origClose = handle.close.bind(handle);
+				handle.close = async () => {
+					await origClose();
+					hook();
+				};
+			}
+			return handle;
+		},
+	};
+});
+
 const tempDirs: string[] = [];
 
 afterEach(() => {
 	fixedUuid.value = undefined;
+	afterCloseTmp.fn = undefined;
 	while (tempDirs.length > 0) {
 		rmSync(tempDirs.pop()!, { recursive: true, force: true });
 	}
@@ -99,6 +121,35 @@ describe.skipIf(process.platform !== "linux")("zstd files stopped after the last
 
 		assert.equal(outcome(), "aborted before publication");
 		assert.equal(result, "caller stopped");
+		assert.deepEqual(readdirSync(outDir), []);
+	});
+});
+
+describe("zstd decompression stopped while closing the output", () => {
+	test("never publishes the output when the caller stops after the stream finishes and before rename", async () => {
+		const dir = makeTempDir();
+		const outDir = join(dir, "out");
+		mkdirSync(outDir);
+		const raw = text(64 * 1024);
+		writeFileSync(join(dir, "raw.zst"), zstdCompressSync(raw));
+
+		const controller = new AbortController();
+		const reason = new Error("stopped during close");
+		let abortedOnClose = false;
+		afterCloseTmp.fn = () => {
+			abortedOnClose = true;
+			controller.abort(reason);
+		};
+
+		await assert.rejects(
+			decompressFileZstd(join(dir, "raw.zst"), join(outDir, "out.bin"), {
+				maxOutputBytes: raw.byteLength,
+				signal: controller.signal,
+			}),
+			(error) => error === reason,
+		);
+
+		assert.equal(abortedOnClose, true);
 		assert.deepEqual(readdirSync(outDir), []);
 	});
 });
