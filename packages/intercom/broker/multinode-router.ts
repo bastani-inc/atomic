@@ -19,7 +19,7 @@ import {
 } from "../session-target.js";
 import type { DeliveryFailureReasonCode, Message, SessionInfo } from "../types.js";
 import { ASK_FAILURE_QUEUED, crashPoint } from "./crash-points.js";
-import type { DeliveredMessageCache } from "./delivered-message-cache.js";
+import { afterDurable, DELIVERY_NOT_CONFIRMED_REASON, type DeliveredMessageCache } from "./delivered-message-cache.js";
 import { isVerticalBypass, sameGroup } from "./group-isolation.js";
 import {
 	reachesGroups,
@@ -428,8 +428,12 @@ export interface MultiNodeHost {
 	readonly returnPaths?: ReturnPathAuthority;
 	/** This broker's own ask routes: an ask whose asker and recipient are both here is answered on the local path. */
 	readonly pendingQuestions: PendingQuestionIndex;
-	/** This broker's local accepted deliveries: a retry whose recipient moved to another broker is answered from them. */
-	readonly deliveredMessages: Pick<DeliveredMessageCache, "lookupForTarget" | "lookupQuestionTarget">;
+	/**
+	 * This broker's local accepted deliveries: a retry whose recipient moved to another broker is answered from them, once
+	 * the records it is answered from are durable (`durable`, when the cache has one).
+	 */
+	readonly deliveredMessages: Pick<DeliveredMessageCache, "lookupForTarget" | "lookupQuestionTarget"> &
+		Partial<Pick<DeliveredMessageCache, "durable">>;
 	/** Route a held send again as its sender, exactly like a new send (local delivery or the outbox). */
 	dispatch(socket: BrokerConnectedSession["socket"], clientMessage: SendClientMessage, senderId: string): void;
 	revokeReleasedReservation(reservationKey: string, ownerSessionId: string): void;
@@ -5581,8 +5585,9 @@ export class MultiNodeRouter {
 
 	/**
 	 * A same-id retry of a send this broker delivered locally, whose recipient has since moved to another broker, is
-	 * answered from that local delivery (the same check the local path makes), never sent through the outbox again.
-	 * True when the send was answered.
+	 * answered from that local delivery (the same check the local path makes), never sent through the outbox again. The
+	 * answer waits, as the local path's does, until the records it is decided on are durable; if they never become so, the
+	 * outcome is unknown. True when the send was answered.
 	 */
 	private answerLocalDelivery(request: RemoteSendRequest, target: RemoteTarget): boolean {
 		const { message } = request;
@@ -5596,10 +5601,16 @@ export class MultiNodeRouter {
 			this.fail(request, "Intercom accepted-delivery authority is invalid; refusing possible duplicate delivery");
 			return true;
 		}
+		const whenDurable = (then: () => void): void =>
+			afterDurable(this.host.deliveredMessages, then, () =>
+				this.failOutcomeUnknown(request, DELIVERY_NOT_CONFIRMED_REASON),
+			);
 		if (delivered === "uncertain") {
-			this.failOutcomeUnknown(
-				request,
-				"Intercom cannot prove whether this reserved operation reached its recipient; refusing redelivery",
+			whenDurable(() =>
+				this.failOutcomeUnknown(
+					request,
+					"Intercom cannot prove whether this reserved operation reached its recipient; refusing redelivery",
+				),
 			);
 			return true;
 		}
@@ -5613,7 +5624,9 @@ export class MultiNodeRouter {
 				this.fail(request, "Accepted Intercom question route could not be securely rebound");
 				return true;
 			}
-			if (request.resolveReplyTarget && request.attemptId !== undefined) {
+		}
+		whenDurable(() => {
+			if (message.expectsReply === true && request.resolveReplyTarget && request.attemptId !== undefined) {
 				this.host.write(request.socket, {
 					type: "question_target",
 					messageId: message.id,
@@ -5621,8 +5634,8 @@ export class MultiNodeRouter {
 					sessionId: target.sessionId,
 				});
 			}
-		}
-		this.host.write(request.socket, { type: "delivered", messageId: message.id, attemptId: request.attemptId });
+			this.host.write(request.socket, { type: "delivered", messageId: message.id, attemptId: request.attemptId });
+		});
 		return true;
 	}
 
