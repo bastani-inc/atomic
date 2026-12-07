@@ -1,14 +1,61 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	renameSync,
+	rmSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Worker } from "node:worker_threads";
 import { afterEach, beforeEach, describe, it } from "vitest";
-import { getProjectTrustPath, ProjectTrustStore, TRUST_LOCK_WAIT_MS } from "../src/core/trust-manager.ts";
+import {
+	getProjectTrustPath,
+	ProjectTrustStore,
+	TRUST_LOCK_WAIT_MS,
+	TRUST_READ_SAVE_WAIT_MS,
+} from "../src/core/trust-manager.ts";
 import { captureWarnings, children, waitForWarnings } from "./trust-store-files.js";
 
 const ASYNC_WAIT_HOLD_MS = TRUST_LOCK_WAIT_MS / 25;
 const ASYNC_WAIT_PROBE_MS = 5;
 const ASYNC_WAIT_MIN_TICKS = 5;
+
+/** How long the stand-in save below keeps trust.json missing while it holds the lock. */
+const SAVE_GAP_MS = 150;
+
+/**
+ * Stands in for a save on Windows whose rename over trust.json, refused while a reader had it open, left the name
+ * missing for a while: the lock is held and trust.json is away until the "rename" succeeds.
+ */
+function startSaveGap(trustPath: string): { finishInWorker: (afterMs: number) => Promise<void>; finish: () => void } {
+	const lockPath = `${trustPath}.lock`;
+	const away = `${trustPath}.away`;
+	mkdirSync(lockPath);
+	renameSync(trustPath, away);
+	const finish = () => {
+		renameSync(away, trustPath);
+		rmSync(lockPath, { recursive: true, force: true });
+	};
+	// A synchronous read blocks this thread, so a worker thread ends the gap.
+	const finishInWorker = (afterMs: number) =>
+		new Promise<void>((resolve, reject) => {
+			const worker = new Worker(
+				`const { renameSync, rmSync } = require("node:fs");
+				const { away, trustPath, lockPath, afterMs } = require("node:worker_threads").workerData;
+				setTimeout(() => { renameSync(away, trustPath); rmSync(lockPath, { recursive: true, force: true }); }, afterMs);`,
+				{ eval: true, workerData: { away, trustPath, lockPath, afterMs } },
+			);
+			worker.once("error", reject);
+			worker.once("exit", () => resolve());
+		});
+	return { finishInWorker, finish };
+}
 
 // Permission bits do not deny root, and Windows ignores them.
 const posixNonRoot = process.platform === "win32" || process.getuid?.() === 0 ? it.skip : it;
@@ -81,5 +128,64 @@ describe("trust store under concurrent sessions (#4952)", () => {
 
 		assert.equal(await new ProjectTrustStore(agentDir).getAsync(project), true);
 		assert.ok(ticks >= ASYNC_WAIT_MIN_TICKS, `the event loop ran only ${ticks} times while the save waited`);
+	});
+
+	it("a read that finds trust.json missing while another process saves waits for that save (#4952)", async () => {
+		const project = join(sandbox, "project");
+		const store = new ProjectTrustStore(agentDir);
+		store.set(project, true);
+		const gap = startSaveGap(trustPath);
+		const finished = gap.finishInWorker(SAVE_GAP_MS);
+		try {
+			assert.equal(store.get(project), true);
+		} finally {
+			await finished;
+		}
+	});
+
+	it("an asynchronous read that finds trust.json missing while another process saves waits for that save (#4952)", async () => {
+		const project = join(sandbox, "project");
+		const store = new ProjectTrustStore(agentDir);
+		store.set(project, true);
+		const gap = startSaveGap(trustPath);
+		const finish = setTimeout(gap.finish, SAVE_GAP_MS);
+		try {
+			assert.equal(await store.getAsync(project), true);
+		} finally {
+			clearTimeout(finish);
+		}
+	});
+
+	it("reads a missing trust.json as undecided at once when no save is in progress, or its lock is stale (#4952)", async () => {
+		const project = join(sandbox, "project");
+		const store = new ProjectTrustStore(agentDir);
+		const started = Date.now();
+		assert.equal(store.get(project), null);
+		assert.equal(await store.getAsync(project), null);
+		const lockPath = `${trustPath}.lock`;
+		mkdirSync(lockPath);
+		const longAgo = new Date(Date.now() - 60_000);
+		utimesSync(lockPath, longAgo, longAgo);
+		assert.equal(store.get(project), null);
+		assert.equal(await store.getAsync(project), null);
+		const elapsed = Date.now() - started;
+		assert.ok(elapsed < TRUST_READ_SAVE_WAIT_MS / 2, `reads of a missing store took ${elapsed} ms`);
+	});
+
+	it("a read gives up on a save that keeps trust.json missing and reads it as undecided (#4952)", async () => {
+		const project = join(sandbox, "project");
+		const store = new ProjectTrustStore(agentDir);
+		store.set(project, true);
+		const gap = startSaveGap(trustPath);
+		try {
+			const started = Date.now();
+			assert.equal(store.get(project), null);
+			assert.ok(
+				Date.now() - started >= TRUST_READ_SAVE_WAIT_MS,
+				"the read gave up before the wait for the save ended",
+			);
+		} finally {
+			gap.finish();
+		}
 	});
 });

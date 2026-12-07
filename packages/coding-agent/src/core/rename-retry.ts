@@ -8,6 +8,8 @@ import { setTimeout as sleepAsync } from "node:timers/promises";
  */
 export const RENAME_ATTEMPTS = 100;
 const RENAME_RETRY_MS = 20;
+/** How long {@link renameReplacing} keeps trying a rename Windows refuses: its attempts, 20 ms apart. */
+export const RENAME_RETRY_BUDGET_MS = RENAME_ATTEMPTS * RENAME_RETRY_MS;
 const TRANSIENT_RENAME_CODES: ReadonlySet<string> = new Set(["EPERM", "EACCES", "EBUSY"]);
 
 const sleeper = new Int32Array(new SharedArrayBuffer(4));

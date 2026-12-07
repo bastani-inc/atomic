@@ -1,0 +1,3 @@
+### Fixed
+
+- On Windows, reading the saved trust decisions while another Atomic process saves them no longer reads a trusted project as undecided. Windows' rename over a file another process has open deletes the old file and fails, so `trust.json` was missing for a moment until the save's next attempt, and a read in that moment found no decisions: a session could treat a trusted project as untrusted, and a blueprint build could skip it. A read that finds `trust.json` missing, or refused, while a save holds the trust lock now waits for that save, for as long as the save keeps trying its rename (about two seconds), and reads again ([#4952](https://github.com/bastani-inc/atomic/issues/4952))
