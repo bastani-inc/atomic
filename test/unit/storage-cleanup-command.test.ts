@@ -42,6 +42,7 @@ import {
 	recordStorageCleanupNotice,
 	takeStorageCleanupNotices,
 } from "../../packages/coding-agent/src/core/storage/storage-cleanup-notice.js";
+import { createHistoryRouter } from "../../packages/coding-agent/src/core/tools/history-protocol.js";
 import { makeTempDirectory, removeTempDirectory } from "../helpers/runtime.js";
 
 const STORAGE_VARIABLES = [
@@ -632,8 +633,26 @@ describe("atomic storage cleanup", () => {
 		const before = await read(database, store);
 		await store.close();
 		await database.close();
-		const search = async () => (await storage(["search-session", path, "forked", "needle"])).out;
+		const search = async () => {
+			const readOnly = (await openNodeSqliteDatabase(path, { readOnly: true })) as SqliteDatabase & {
+				readonly readOnly: true;
+			};
+			try {
+				const transcripts = await SqlSessionStore.openTranscriptReader(readOnly);
+				const history = createHistoryRouter({ cwd: "/repo", sessionStore: () => transcripts });
+				return await history.search?.("history://sessions/forked", {
+					pattern: "needle",
+					ignoreCase: false,
+					literal: false,
+					contextBefore: 0,
+					contextAfter: 0,
+				});
+			} finally {
+				await readOnly.close();
+			}
+		};
 		const searchedBefore = await search();
+		assert.match(searchedBefore ?? "", /^history:\/\/sessions\/forked:15: f needle 4$/m);
 
 		const result = await cleanup(path);
 		assert.equal(result.code, 0, result.err);

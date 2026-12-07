@@ -3,7 +3,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, it } from "vitest";
-import { searchStoredSession } from "../src/cli/storage-search-session.js";
 import type { SessionEntry } from "../src/core/session-manager-types.js";
 import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.js";
 import { splitSearchTextParts } from "../src/core/storage/session/session-search-index.js";
@@ -401,39 +400,6 @@ describe("history:// searches stay bounded however many run at once (#7111)", ()
 			/^history:\/\/sessions\/partial:0: \[searched part of entry 3 of 4; the byte budget ran out; continue with history:\/\/sessions\/partial\?cursor=3\.\d+\]$/m,
 		);
 	});
-	it(
-		"pages the offline session search past a scan budget stop",
-		async () => {
-			const file = join(dir, "offline.sqlite");
-			const raw = await openNodeSqliteDatabase(file);
-			const offline = await SqlSessionStore.open(raw);
-			// 360 entries of about 100,000 characters: more text than one call's scan budget matches.
-			await offline.create(
-				{ ...header("big"), cwd: dir },
-				Array.from({ length: 360 }, (_, index) =>
-					message(
-						index + 1,
-						`${index === 0 || index === 359 ? "NEEDLE " : ""}entry ${index + 1}\n${"filler words ".repeat(7_700)}`,
-					),
-				),
-			);
-			await offline.close();
-			await raw.close();
-			const pages: string[] = [];
-			await searchStoredSession(
-				{ kind: "search-session", file, sessionId: "big", pattern: "NEEDLE" },
-				dir,
-				(text) => {
-					pages.push(text);
-				},
-			);
-			assert.ok(pages.length >= 2, `the search printed ${pages.length} page(s):\n${pages.join("\n---\n")}`);
-			assert.match(pages[0]!, /; the scan budget ran out; continue with /);
-			assert.match(pages.join("\n"), /^history:\/\/sessions\/big:1: NEEDLE entry 1$/m);
-			assert.match(pages.join("\n"), /^history:\/\/sessions\/big:360: NEEDLE entry 360$/m);
-		},
-		LARGE_SESSION_TIMEOUT_MS,
-	);
 });
 
 describe("the event-loop turn limit a test can check on its CPU clock", () => {

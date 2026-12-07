@@ -52,7 +52,7 @@ describe("parseArgs", () => {
 			}
 		});
 
-		test("lists the storage, team and intercom commands (#3857, #4320)", () => {
+		test("lists the storage and intercom commands (#3857, #4320)", () => {
 			const output = vi.spyOn(console, "log").mockImplementation(() => {});
 			try {
 				printHelp();
@@ -61,10 +61,7 @@ describe("parseArgs", () => {
 					help,
 					/storage <command>\s+Check and set up session storage; export and import sessions; free disk space/,
 				);
-				assert.match(
-					help,
-					/team status \[--json\]\s+Show the storage layout in effect \(individual, team, ci, or custom\)/,
-				);
+				assert.doesNotMatch(help, /\bteam status\b/);
 				assert.doesNotMatch(help, /worker <command>|\/worker\/|workflow/i);
 				assert.match(help, /intercom <command>\s+Show, restart, or upgrade this machine's Intercom broker/);
 				assert.match(help, /<command> --help\s+Show help for a command/);

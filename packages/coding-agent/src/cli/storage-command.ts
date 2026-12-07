@@ -17,13 +17,14 @@ import { SettingsManager } from "../core/settings-manager.ts";
 import { type AdapterSelection, openAdapterSelectionDatabase } from "../core/storage/adapter-open.js";
 import type { SqliteDatabase, SqliteRow } from "../core/storage/database.js";
 import { dialectOf } from "../core/storage/dialect.js";
-import { isTeamProfileConfigError, isTeamProfileError } from "../core/storage/errors.js";
+import { isTeamProfileConfigError, isTeamProfileError, StorageError } from "../core/storage/errors.js";
 import {
 	movePostgresStorageToSchema,
 	POSTGRES_ATOMIC_SCHEMA,
 	strayPostgresStorageTables,
 } from "../core/storage/postgres-schema.js";
 import { type PostgresTableTuningResult, tunePostgresStorageTables } from "../core/storage/postgres-table-tuning.js";
+import { processStorageEnvironment } from "../core/storage/process-selection.js";
 import { StorageProvider, type StorageSelection } from "../core/storage/provider.js";
 import {
 	type CheckedSharedDatabase,
@@ -55,13 +56,14 @@ import {
 	type StorageStatus,
 } from "../core/storage/storage-status.js";
 import type { StoreFolderRefusal } from "../core/storage/store-folder.js";
-import { joinSharedDatabase } from "../core/storage/team.js";
+import { joinSharedDatabase, selectTeamProfile, type TeamProfile, type TeamProfileName } from "../core/storage/team.js";
 import {
 	isStorageImportIncompleteError,
 	isStorageTransferError,
 	type TransferredIds,
 } from "../core/storage/transfer-files.js";
 import { importStorage, sessionsTransferDirectory } from "../core/storage-transfer.ts";
+import { createGitEnvironment } from "../utils/git-env.ts";
 
 /** Removed with libSQL support; see `core/storage/libsql-removed.ts` for why it is still exported. */
 export { LIBSQL_ADAPTER_PACKAGE } from "../core/storage/libsql-removed.js";
@@ -90,7 +92,8 @@ const HELP = `Usage:
   ${APP_NAME} storage cleanup [--dry-run] [--json] [--storage <json> | --storage-file <path>]
 
 Commands:
-  status   Show, for sessions and Intercom, the selected storage and where the
+  status   Show the storage layout in effect (individual, team, ci, or custom), the Intercom group
+           of sessions in this folder, and, for sessions and Intercom, the selected storage and where the
            selection comes from (environment variable, project or global settings, or default),
            whether its adapter loads, whether its database answers a SELECT 1, and what the running
            Intercom broker uses. For sessions on SQLite or PostgreSQL it also shows how much of the
@@ -192,13 +195,6 @@ export type StorageCommand =
 			/** `--db` and its credential; this machine's shared selection without it. */
 			readonly database?: MigrationDatabase;
 	  }
-	| {
-			readonly kind: "search-session";
-			readonly file: string;
-			readonly sessionId: string;
-			readonly pattern: string;
-			readonly cursor?: string;
-	  }
 	| ({
 			readonly kind: "export";
 			readonly directory: string;
@@ -225,14 +221,6 @@ export function parseStorageCommand(args: readonly string[]): StorageCommand {
 	const [command, ...rest] = args;
 	if (command === undefined || command === "help" || args.includes("--help") || args.includes("-h")) {
 		return { kind: "help" };
-	}
-	if (command === "search-session") {
-		const [file, sessionId, pattern, cursor] = rest;
-		if (!file || !sessionId || !pattern || rest.length > 4)
-			throw new StorageCommandError(
-				`Usage: ${APP_NAME} storage search-session <sqlite-file> <session-id> <pattern> [cursor]`,
-			);
-		return { kind: command, file, sessionId, pattern, ...(cursor === undefined ? {} : { cursor }) };
 	}
 	if (command === "move-snapshot-chunks") {
 		throw new StorageCommandError(
@@ -522,7 +510,23 @@ export function formatStorageStatus(status: StorageStatus): string[] {
 	return lines;
 }
 
+/** What each storage layout means, after its name on the `Profile:` line of `atomic storage status`. */
+const PROFILE_DESCRIPTIONS: Readonly<Record<TeamProfileName, string>> = {
+	individual: "sessions on this machine; Intercom on this machine only",
+	team: "sessions on this machine; Intercom on the shared database",
+	ci: "sessions and Intercom on the shared database",
+	custom: "matches no preset; see the selections below",
+};
+
 async function status(json: boolean, options: StorageCommandOptions, log: (line: string) => void): Promise<number> {
+	let profile: TeamProfile | undefined;
+	let profileError: string | undefined;
+	try {
+		profile = selectTeamProfile({ agentDir: options.agentDir, cwd: options.cwd });
+	} catch (caught) {
+		if (!(caught instanceof StorageError)) throw caught;
+		profileError = caught.message;
+	}
 	const control = await loadBrokerControl(options);
 	const collected = await collectStorageStatus({
 		cwd: options.cwd,
@@ -532,9 +536,38 @@ async function status(json: boolean, options: StorageCommandOptions, log: (line:
 	});
 	const result: StorageStatus =
 		control instanceof Error ? { ...collected, broker: { state: "unknown", error: errorText(control) } } : collected;
-	if (json) log(JSON.stringify(result, null, 2));
-	else for (const line of formatStorageStatus(result)) log(line);
-	return result.domains.some(failed) ? 1 : 0;
+	const projectGroup =
+		control instanceof Error
+			? undefined
+			: control.projectHomeGroup(options.cwd, options.agentDir, processStorageEnvironment(), createGitEnvironment());
+	if (json) {
+		log(
+			JSON.stringify(
+				{
+					profile: profile ?? null,
+					...(profileError === undefined ? {} : { profileError }),
+					...(projectGroup === undefined ? {} : { projectGroup }),
+					...result,
+				},
+				null,
+				2,
+			),
+		);
+	} else {
+		log(
+			profile === undefined
+				? `Profile: unknown (${profileError})`
+				: `Profile: ${profile.profile} (${PROFILE_DESCRIPTIONS[profile.profile]})`,
+		);
+		if (projectGroup !== undefined) {
+			log(
+				`Intercom group: sessions in ${options.cwd} join "${projectGroup}" unless ATOMIC_INTERCOM_GROUP or the Intercom config sets a group; sessions that are already running keep theirs until they restart.`,
+			);
+		}
+		log("");
+		for (const line of formatStorageStatus(result)) log(line);
+	}
+	return profile === undefined || result.domains.some(failed) ? 1 : 0;
 }
 
 async function joinStorage(
@@ -612,11 +645,6 @@ export async function runStorageCommand(args: readonly string[], options: Storag
 		}
 		if (command.kind === "help") {
 			log(HELP);
-			return 0;
-		}
-		if (command.kind === "search-session") {
-			const { searchStoredSession } = await import("./storage-search-session.js");
-			await searchStoredSession(command, options.cwd, options.log);
 			return 0;
 		}
 		if (command.kind === "status") return await status(command.json, options, log);

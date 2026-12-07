@@ -344,12 +344,6 @@ export async function main(argv: string[], options?: MainOptions) {
 		await exitAfterCommand();
 		return;
 	}
-	if (args[0] === "team") {
-		const { runTeamCommand } = await import("./cli/team-command.js");
-		process.exitCode = await runTeamCommand(args.slice(1), { cwd, agentDir });
-		await exitAfterCommand();
-		return;
-	}
 	if (args[0] === "intercom") {
 		const { runIntercomCommand } = await import("./cli/intercom-command.js");
 		process.exitCode = await runIntercomCommand(args.slice(1), { agentDir });
