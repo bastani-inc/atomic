@@ -173,6 +173,7 @@ import {
 	type PrepareSnapshotBaseOptions,
 	type PrepareSnapshotBaseResult,
 	type SaveSnapshotOptions,
+	SCATTERED_LAYER_BYTES_PER_BUCKET,
 	type SnapshotBaseSummary,
 	type SnapshotCheckpointContext,
 	SnapshotError,
@@ -1424,6 +1425,32 @@ function stackedManifestGrowthBound(
 	const chunkRecordBytes = 512; // a chunk's keys, two SHA-256s, its object key and sizes, at most about 340
 	const blobKeyBytes = 128; // "data/sha256/xx/<64 hex>", 81 quoted
 	return 2 * (rangeEntries * rangeEntryBytes + chunks * chunkRecordBytes + 1024) + chunks * blobKeyBytes + 4096;
+}
+
+/**
+ * The chunk size of a layer with `ranges`: LAYER_CHUNK_SIZE_BYTES when its writes are scattered thinly across the image
+ * (less than SCATTERED_LAYER_BYTES_PER_BUCKET in each `chunkSizeBytes` bucket it touches, on average), where a wake
+ * would otherwise request a small chunk for each of thousands of buckets; `chunkSizeBytes` when they're dense, whose
+ * chunks are already large and would only hold more in memory at once as 64 MiB ones.
+ */
+function layerChunkSizeBytes(
+	ranges: readonly { readonly offset: number; readonly length: number }[],
+	chunkSizeBytes: number,
+): number {
+	let touched = 0;
+	let lastTouched = -1;
+	let dataBytes = 0;
+	for (const range of ranges) {
+		if (range.length <= 0) continue;
+		const first = Math.max(Math.floor(range.offset / chunkSizeBytes), lastTouched + 1);
+		const last = Math.floor((range.offset + range.length - 1) / chunkSizeBytes);
+		if (last >= first) touched += last - first + 1;
+		lastTouched = Math.max(lastTouched, last);
+		dataBytes += range.length;
+	}
+	return touched > 0 && dataBytes < touched * SCATTERED_LAYER_BYTES_PER_BUCKET
+		? LAYER_CHUNK_SIZE_BYTES
+		: chunkSizeBytes;
 }
 
 /**
@@ -3395,7 +3422,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 									created.rangeCount,
 									created.diffDataBytes,
 									created.targetSize,
-									LAYER_CHUNK_SIZE_BYTES,
+									config.chunkSizeBytes,
 								) <=
 							MAX_MANIFEST_WRITE_BYTES;
 						if (
@@ -3434,7 +3461,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 							delta.rangeCount,
 							delta.diffDataBytes,
 							delta.targetSize,
-							LAYER_CHUNK_SIZE_BYTES,
+							config.chunkSizeBytes,
 						) <=
 						MAX_MANIFEST_WRITE_BYTES;
 				if (
@@ -3871,9 +3898,11 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			}
 		}
 
-		// Split `.bdiff` into fixed logical-bucket chunks (reusing unchanged chunks from the head's layers): a layer in
-		// LAYER_CHUNK_SIZE_BYTES ones, one diff against the base in snapshots.chunkSizeBytes ones.
-		const ownChunkSizeBytes = stacked ? LAYER_CHUNK_SIZE_BYTES : config.chunkSizeBytes;
+		// Split `.bdiff` into fixed logical-bucket chunks (reusing unchanged chunks from the head's layers): a layer of
+		// scattered writes in LAYER_CHUNK_SIZE_BYTES ones, any other diff in snapshots.chunkSizeBytes ones.
+		const ownChunkSizeBytes = stacked
+			? layerChunkSizeBytes((await readBdiffHeader(rawBdiffPath)).ranges, config.chunkSizeBytes)
+			: config.chunkSizeBytes;
 		const split = await splitBdiffIntoAlignedChunks(rawBdiffPath, {
 			tempDir,
 			chunkSizeBytes: ownChunkSizeBytes,

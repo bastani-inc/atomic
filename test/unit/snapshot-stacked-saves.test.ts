@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
 	chmodSync,
 	closeSync,
@@ -611,6 +611,23 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		assert.equal(await t.store.getHead("back-fork"), undefined);
 	}, 180_000);
 
+	test("a layer of dense writes keeps 8 MiB chunks, and rebuilds byte for byte", async () => {
+		const t = await setUp("atomic-stack-dense-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "dense");
+		// One diff against the base large enough that a dense 32 MiB layer still stacks on it.
+		writeFileSync(join(wt, "keep.bin"), randomBytes(48 * 1024 * 1024));
+		const ids = [(await t.a.save(wt, "dense")).snapshotId];
+		writeFileSync(join(wt, "dense.bin"), randomBytes(32 * 1024 * 1024));
+		const saved = await t.a.save(wt, "dense");
+		ids.push(saved.snapshotId);
+		const layers = manifestLayers(await manifestOf(t.store, saved.snapshotId));
+		assert.equal(layers.length, 2, "one layer for the dense writes");
+		// Its chunks are already large: 64 MiB ones would buy a wake nothing and hold more in memory at once.
+		assert.equal(layers[1]!.chunkSizeBytes, 8 * 1024 * 1024);
+		await assertGenerationsRebuild(t.store, ids, t.prepared.localBasePath, join(t.root, "rebuilt"));
+	}, 180_000);
+
 	test("a save of thousands of scattered block writes still stacks, and rebuilds byte for byte", async () => {
 		const t = await setUp("atomic-stack-scattered-xfs-");
 		const wt = t.mount("wt");
@@ -633,6 +650,35 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		const layers = manifestLayers(await manifestOf(t.store, saved.snapshotId));
 		assert.equal(layers.length, 2, "one layer for the scattered writes");
 		assert.ok(layers[1]!.rangeCount >= 8000, `${layers[1]!.rangeCount} ranges`);
+		await assertGenerationsRebuild(t.store, ids, t.prepared.localBasePath, join(t.root, "rebuilt"));
+	}, 180_000);
+
+	test("a layer of writes spread thinly across the image is stored in 64 MiB chunks, and a wake restores it", async () => {
+		// The base holds a 384 MiB file preallocated across the image; the worktree rewrites 4,000 single blocks of it.
+		const t = await setUp("atomic-stack-spread-xfs-", {}, (mp) => {
+			const preallocated = spawnSync(systemProgram("fallocate"), [
+				"-l",
+				String(384 * 1024 * 1024),
+				join(mp, "table.db"),
+			]);
+			assert.equal(preallocated.status, 0, preallocated.stderr?.toString());
+		});
+		const wt = t.mount("wt");
+		await t.init(wt, "spread");
+		const file = join(wt, "table.db");
+		const ids = [(await t.a.save(wt, "spread")).snapshotId];
+		const fd = openSync(file, "r+");
+		try {
+			for (let i = 0; i < 4000; i += 1) {
+				writeSync(fd, Buffer.alloc(4096, (i % 250) + 1), 0, 4096, ((i * 7919) % 98304) * 4096);
+			}
+		} finally {
+			closeSync(fd);
+		}
+		const saved = await t.a.save(wt, "spread");
+		ids.push(saved.snapshotId);
+		const layers = manifestLayers(await manifestOf(t.store, saved.snapshotId));
+		assert.equal(layers.length, 2, "one layer for the spread writes");
 		// The one diff against the base keeps 8 MiB chunks; the layer is stored in 64 MiB ones, at most one for each
 		// 64 MiB of the 512 MiB image, so a wake makes a few large requests instead of one per 8 MiB it touches.
 		assert.equal(layers[0]!.chunkSizeBytes, 8 * 1024 * 1024);
@@ -640,10 +686,10 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		assert.ok(layers[1]!.chunks.length <= 8, `${layers[1]!.chunks.length} chunks`);
 		await assertGenerationsRebuild(t.store, ids, t.prepared.localBasePath, join(t.root, "rebuilt"));
 		const woken = t.mount("wt-woken");
-		const woke = await restoreSnapshot({ cwd: woken, chain: "scattered", ...t.a.common });
+		const woke = await restoreSnapshot({ cwd: woken, chain: "spread", ...t.a.common });
 		assert.equal(woke.status, "restored", JSON.stringify(woke));
 		assert.ok(readFileSync(join(woken, "table.db")).equals(readFileSync(file)), "the wake restores the file");
-	}, 180_000);
+	}, 240_000);
 
 	test("a stacked save checks the layers under it once per grace period, and stores one diff when one is gone", async () => {
 		const t = await setUp("atomic-stack-lower-check-xfs-");

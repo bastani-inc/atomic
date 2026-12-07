@@ -708,11 +708,18 @@ export const MAX_MANIFEST_WRITE_BYTES = MAX_MANIFEST_JSON_BYTES - 64 * 1024;
 export const MAX_STACK_LAYERS_WRITTEN = 4;
 
 /**
- * Chunk size of a stacked save's own layer: the largest a reader accepts. A wake requests every chunk of every layer,
- * and scattered writes touch nearly every bucket of the image, so 8 MiB buckets made a layer thousands of small
- * requests. One diff against the base keeps snapshots.chunkSizeBytes, whose chunks later generations reuse.
+ * Chunk size of a stacked save's own layer when its writes are scattered: the largest a reader accepts. A wake requests
+ * every chunk of every layer, and scattered writes touch nearly every bucket of the image, so 8 MiB buckets made such a
+ * layer thousands of small requests. A layer of dense writes, and one diff against the base, keep
+ * snapshots.chunkSizeBytes.
  */
 export const LAYER_CHUNK_SIZE_BYTES = MAX_SNAPSHOT_CHUNK_SIZE_BYTES;
+
+/**
+ * Data a layer may hold per bucket of snapshots.chunkSizeBytes it touches, on average, and still count as scattered
+ * (see LAYER_CHUNK_SIZE_BYTES): an eighth of the default 8 MiB bucket.
+ */
+export const SCATTERED_LAYER_BYTES_PER_BUCKET = 1024 * 1024;
 
 /**
  * How many times the bytes of one diff against the base a generation's layers may hold; a save past it writes one diff
