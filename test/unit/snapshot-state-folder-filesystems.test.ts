@@ -946,22 +946,29 @@ describe.skipIf(process.platform === "win32")("folders on the way that change wh
 		);
 	});
 
-	test("a link changed to lead through more links than the system follows is refused once Atomic has followed 40", async () => {
-		const base = realpathSync(tempRoot());
-		symlinkSync(".", join(base, "a"));
-		const imageDir = join(base, "a", "images");
-		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
-		await writeChainMarker(stateDir, marker(imageDir));
-		// After Atomic resolved the path, base/a is changed to lead through 40 more links, each of them back to base.
-		const names = [...Array.from({ length: 39 }, (_, index) => `n${index + 1}`), "x"];
-		for (const name of names) symlinkSync(".", join(base, name));
-		readlinkOnce.set(join(base, "a"), names.join("/"));
-		const message = await refusalMessage(readChainMarker(stateDir));
-		assert.ok(
-			message.includes(`Atomic couldn't check who can change the folder "${join(base, ...names)}" above it (ELOOP)`),
-			message,
-		);
-	});
+	// The 40 links each resolve on their own only where the system follows 40 links in one path, as Linux does; macOS
+	// stops at 32, so there the walk fails at a link of its own before Atomic's count is reached.
+	test.skipIf(process.platform !== "linux")(
+		"a link changed to lead through more links than the system follows is refused once Atomic has followed 40",
+		async () => {
+			const base = realpathSync(tempRoot());
+			symlinkSync(".", join(base, "a"));
+			const imageDir = join(base, "a", "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			await writeChainMarker(stateDir, marker(imageDir));
+			// After Atomic resolved the path, base/a is changed to lead through 40 more links, each of them back to base.
+			const names = [...Array.from({ length: 39 }, (_, index) => `n${index + 1}`), "x"];
+			for (const name of names) symlinkSync(".", join(base, name));
+			readlinkOnce.set(join(base, "a"), names.join("/"));
+			const message = await refusalMessage(readChainMarker(stateDir));
+			assert.ok(
+				message.includes(
+					`Atomic couldn't check who can change the folder "${join(base, ...names)}" above it (ELOOP)`,
+				),
+				message,
+			);
+		},
+	);
 
 	test("a link whose target resolves elsewhere than the link itself by the time Atomic checks it is refused", async () => {
 		const base = realpathSync(tempRoot());
