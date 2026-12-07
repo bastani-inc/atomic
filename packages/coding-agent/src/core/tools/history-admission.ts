@@ -64,3 +64,29 @@ export function admitHistorySearch(signal: AbortSignal): Promise<() => void> {
 		waiting.push(waiter);
 	});
 }
+
+/**
+ * Runs `run` as a history search: once {@link admitHistorySearch} admits it, giving its place back when it ends,
+ * however it ends, and also as soon as `signal` aborts or `holdMs` after it started, whether or not it has ended then:
+ * a search stuck waiting on a store that stopped answering then holds up no search behind it. A search stopped as its
+ * place came, before it could start, doesn't start.
+ */
+export async function runAsHistorySearch<T>(
+	signal: AbortSignal | undefined,
+	holdMs: number,
+	run: () => Promise<T>,
+): Promise<T> {
+	const stop = signal ?? new AbortController().signal;
+	const release = await admitHistorySearch(stop);
+	stop.addEventListener("abort", release, { once: true });
+	const overdue = setTimeout(release, holdMs);
+	overdue.unref?.();
+	try {
+		stop.throwIfAborted();
+		return await run();
+	} finally {
+		clearTimeout(overdue);
+		stop.removeEventListener("abort", release);
+		release();
+	}
+}

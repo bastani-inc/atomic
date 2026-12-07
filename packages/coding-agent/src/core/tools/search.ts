@@ -11,8 +11,10 @@ import type { WaitPolicy } from "../tasks/contracts.js";
 import { withBuiltinToolBlockRenderers, withoutBlockRenderers } from "./builtin-renderers.js";
 import { literalPathLike, normalizePathLikeInput, splitPathLikeGlob } from "./glob-path-utils.ts";
 import { createGrepToolDefinition, type GrepToolOptions } from "./grep.ts";
+import { runAsHistorySearch } from "./history-admission.js";
 import { originalHistoryNote } from "./history-search-wire.js";
 import {
+	HISTORY_SEARCH_HOLD_MS,
 	HISTORY_TASK_GUIDELINE,
 	HistoryTaskRegistry,
 	type HistoryWaitInput,
@@ -994,8 +996,16 @@ export function createSearchToolDefinition(
 			const { wait, ...params } = input;
 			if (typeof params.pattern !== "string")
 				throw new Error("Invalid search call: pattern is required; id and budgetMs require action wait");
-			const registry = namesHistoryUrl(params.paths) ? options?.historyTasks?.() : undefined;
-			if (!registry) return runSearch(toolCallId, params, signal, onUpdate, ctx);
+			const history = namesHistoryUrl(params.paths);
+			const registry = history ? options?.historyTasks?.() : undefined;
+			if (!registry) {
+				// Without the session's history tasks, a history search still takes its place among the process's searches.
+				return history
+					? runAsHistorySearch(signal, HISTORY_SEARCH_HOLD_MS, () =>
+							runSearch(toolCallId, params, signal, onUpdate, ctx),
+						)
+					: runSearch(toolCallId, params, signal, onUpdate, ctx);
+			}
 			return asSearchResult(
 				await registry.run({
 					kind: "search",

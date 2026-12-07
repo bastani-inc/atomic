@@ -9,7 +9,7 @@ import {
 	type TaskNoticeLine,
 } from "../tasks/completion.js";
 import type { WaitPolicy } from "../tasks/contracts.js";
-import { admitHistorySearch } from "./history-admission.js";
+import { runAsHistorySearch } from "./history-admission.js";
 import { historyTaskDeadline } from "./history-session.js";
 import {
 	formatTaskId,
@@ -195,23 +195,27 @@ function completionMessage(task: HistoryTask, outcome: Outcome): HistoryTaskComp
  * notice. These are not owner tasks: they do not appear in `/tasks`, and closing the session or reloading it stops them.
  */
 /**
- * Runs `call` once the process admits it: a search waits for its place among the searches the process runs at once
- * (`admitHistorySearch`), a read starts at once. Its {@link BACKGROUND_HISTORY_TIME_MS} start when it starts, so time
- * spent waiting for a place doesn't count against them. A search gives its place back however it ends.
+ * How long a history search keeps its place among the searches a process runs at once (`runAsHistorySearch`) if it
+ * hasn't ended by then: ten seconds past the most a history call runs.
  */
-async function runAdmitted<R extends ToolResult>(call: HistoryTaskCall<R>, signal: AbortSignal): Promise<R> {
-	const release = call.kind === "search" ? await admitHistorySearch(signal) : undefined;
-	try {
-		return await historyTaskDeadline.run(performance.now() + BACKGROUND_HISTORY_TIME_MS, () => call.run(signal));
-	} finally {
-		release?.();
-	}
+export const HISTORY_SEARCH_HOLD_MS = BACKGROUND_HISTORY_TIME_MS + 10_000;
+
+/**
+ * Runs `call` once the process admits it: a search waits for its place among the searches the process runs at once
+ * (`runAsHistorySearch`), a read starts at once. Its {@link BACKGROUND_HISTORY_TIME_MS} start when it starts, so time
+ * spent waiting for a place doesn't count against them.
+ */
+function runAdmitted<R extends ToolResult>(call: HistoryTaskCall<R>, signal: AbortSignal): Promise<R> {
+	const run = () => historyTaskDeadline.run(performance.now() + BACKGROUND_HISTORY_TIME_MS, () => call.run(signal));
+	return call.kind === "search" ? runAsHistorySearch(signal, HISTORY_SEARCH_HOLD_MS, run) : run();
 }
 
 export class HistoryTaskRegistry {
 	private readonly options: HistoryTaskRegistryOptions;
 	private readonly running = new Map<string, HistoryTask>();
 	private readonly finished = new Map<string, HistoryTask>();
+	/** Every task not yet settled, observed in the foreground or running in the background: `close` stops them all. */
+	private readonly unsettled = new Set<HistoryTask>();
 	/** Calls observed in the foreground that may still become tasks; they count toward the active limit. */
 	private observing = 0;
 	private closed = false;
@@ -235,7 +239,10 @@ export class HistoryTaskRegistry {
 	 * refused; once closed, the call runs inline with the default time budget, as it always did.
 	 */
 	async run<R extends ToolResult>(call: HistoryTaskCall<R>): Promise<R | AgentToolResult<HistoryTaskDetails>> {
-		if (this.closed) return call.run(call.signal);
+		if (this.closed)
+			return call.kind === "search"
+				? runAsHistorySearch(call.signal, HISTORY_SEARCH_HOLD_MS, () => call.run(call.signal))
+				: call.run(call.signal);
 		if (this.running.size + this.observing >= MAX_ACTIVE_HISTORY_TASKS) throw new Error(HISTORY_TASK_LIMIT_MESSAGE);
 		call.signal?.throwIfAborted();
 		const budgetMs = call.wait?.kind === "background" ? 0 : (call.wait?.budgetMs ?? this.automaticBudgetMs());
@@ -251,6 +258,8 @@ export class HistoryTaskRegistry {
 			settled: outcomeOf(runAdmitted(call, controller.signal), controller.signal),
 			waiters: 0,
 		};
+		this.unsettled.add(task);
+		void task.settled.then(() => this.unsettled.delete(task));
 		this.observing++;
 		let observed: Outcome | "elapsed" | "aborted";
 		try {
@@ -364,7 +373,8 @@ export class HistoryTaskRegistry {
 	/** Stops every running task without notices; later calls run inline. */
 	async close(): Promise<void> {
 		this.closed = true;
-		const tasks = [...this.running.values()];
+		// A call still observed in the foreground, such as a search waiting for its place, is stopped too.
+		const tasks = [...this.unsettled];
 		for (const task of tasks) task.controller.abort(new Error("History task stopped: its session closed"));
 		this.finished.clear();
 		await Promise.all(tasks.map((task) => task.settled));
@@ -377,10 +387,13 @@ function outcomePhrase(outcome: Outcome): string {
 	return "was stopped";
 }
 
-/** Whether a `read` path or `search` paths name a `history://` URL. */
+/**
+ * Whether a `read` path or `search` paths name a `history://` URL, including one among several paths that a single
+ * string separates with semicolons, commas or spaces, as `search` takes them.
+ */
 export function namesHistoryUrl(paths: string | readonly string[] | undefined): boolean {
 	if (paths === undefined) return false;
-	return (typeof paths === "string" ? [paths] : paths).some((path) => path.trim().startsWith("history://"));
+	return (typeof paths === "string" ? [paths] : paths).some((path) => /(?:^|[;,\s])history:\/\//.test(path.trim()));
 }
 
 /** The properties that observe an existing history task instead of starting a call. */
