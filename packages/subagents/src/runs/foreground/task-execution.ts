@@ -700,7 +700,7 @@ export async function runAgentTask(input: {
 	/** Whether to await ticket.admitted before returning (parallel batches keep launch order; single relaunches skip). */
 	awaitTicketAdmission?: boolean;
 	/** Called when a child task leaves the queue or starts executing (for acquiring/renewing starting holds). */
-	onDispatched?: () => void;
+	onDispatched?: (wasQueued: boolean) => void;
 	/** Launch operation id; a resumed child needs a fresh one, since the host replays a repeated operation. */
 	operation?: string;
 	/** Task heartbeat cadence the caller chose; omitted uses the owner default. */
@@ -920,8 +920,9 @@ export async function runAgentTask(input: {
 				const elapsedSpan: TaskElapsedSpan = { dispatchedAt: Date.now() };
 				recordSpan = elapsedSpan;
 				dispatched = true;
-				if (queuedChildren.delete(context.ref.taskId)) recordChildTask(context.ref.taskId, "running");
-				input.onDispatched?.();
+				const wasQueued = queuedChildren.delete(context.ref.taskId);
+				if (wasQueued) recordChildTask(context.ref.taskId, "running");
+				input.onDispatched?.(wasQueued);
 				// This execution owns the child's worktree now; a stopped child's worktree was kept for it until here.
 				claimRunWorktree(runId, index);
 				const cleaned = Promise.withResolvers<Cleanup>();

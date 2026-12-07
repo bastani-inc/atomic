@@ -237,9 +237,9 @@ export async function runForegroundParallelTasks(input: ForegroundParallelRunInp
 			input.sharedAutoIntercomGroup,
 			input.ctx.intercomPolicy,
 		);
-		// For task-hosted launches, acquire the Intercom starting hold when the child actually dispatches
-		// (immediately if a slot is open, or on dequeue if queued behind machine capacity) so queued children
-		// neither flood the broker at launch nor stall `subagents:*` broadcasts while waiting for a slot.
+		// Acquire the Intercom starting hold up-front for children within immediate active capacity (and ownerless
+		// runs), and defer holds for excess children beyond active capacity until dispatch so 200-1000 task bursts
+		// neither flood the broker at launch nor stall `subagents:*` broadcasts while queued.
 		let startHold: StartingChildHold = { renew: () => Promise.resolve(), settle() {} };
 		let holdAcquired = false;
 		let holdPromise: Promise<void> | undefined;
@@ -262,7 +262,8 @@ export async function runForegroundParallelTasks(input: ForegroundParallelRunInp
 			holdPromise = pending;
 			return pending;
 		};
-		if (!host) {
+		const immediateHoldLimit = sharedSubagentSlotPool().activeLimit;
+		if (!host || input.tasks.length <= immediateHoldLimit) {
 			await acquireStartHold();
 		}
 		const interruptController = new AbortController();
@@ -404,8 +405,9 @@ export async function runForegroundParallelTasks(input: ForegroundParallelRunInp
 				runtime: input.runtime,
 				...(input.forked === undefined ? {} : { forked: input.forked }),
 				openSessionManager: () => input.sessionManagerForIndex(index),
-				onDispatched: () => {
-					void (holdAcquired ? startHold.renew() : acquireStartHold());
+				onDispatched: (wasQueued) => {
+					if (!holdAcquired) void acquireStartHold();
+					else if (wasQueued) void startHold.renew();
 				},
 				...((task.heartbeatMs ?? input.heartbeatMs) === undefined
 					? {}

@@ -320,8 +320,8 @@ export async function runSinglePath(
 					...(params.heartbeatMs === undefined ? {} : { heartbeatMs: params.heartbeatMs }),
 					...(params.context === "fork" ? { forked: true } : {}),
 					openSessionManager: () => sessionManagerForIndex(0),
-					onDispatched: () => {
-						void startHold?.renew();
+					onDispatched: (wasQueued) => {
+						if (wasQueued) void startHold?.renew();
 					},
 					...(ticket || machineSchedule ? { schedule: ticket ?? machineSchedule } : {}),
 					awaitTicketAdmission: false,
