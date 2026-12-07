@@ -1,6 +1,11 @@
 import { reportDebugAsync } from "../debug.ts";
 import { acquireLiveSessionClaim } from "../session-claims.js";
-import { writeInProcess } from "../session-in-process-writers.ts";
+import {
+	holdsSession,
+	type InProcessSession,
+	SessionMovedError,
+	writeInProcess,
+} from "../session-in-process-writers.ts";
 import { SessionManager } from "../session-manager.ts";
 import { SessionDeletedError } from "../session-manager-errors.js";
 import { SessionNotFoundError } from "../storage/session/errors.js";
@@ -13,7 +18,9 @@ import type { NoticeRecords } from "./completion.js";
  * (#7111): they are saved in the subagent's session, never in the owner's, while it runs and after its run ended, when a
  * later run takes them in.
  *
- * While the subagent's session runs, `live`, its manager, saves them and tells what the session holds. Once it stopped,
+ * While the subagent's session runs, `live`, its manager, saves them and tells what the session holds, as long as it
+ * holds that session when its write runs: one that moved to another session meanwhile leaves the record to be written
+ * as to a stopped session. Once it stopped,
  * a record goes through the manager this process last opened on the session, when one is held and still holds that
  * session rather than one it moved to since, and otherwise through
  * one opened for that write alone, under the session's claim, so no other process writes the session meanwhile: one
@@ -24,7 +31,7 @@ import type { NoticeRecords } from "./completion.js";
 export function childSessionNoticeRecords(
 	store: SessionStore,
 	childId: string,
-	options: { readonly agentDir: string; readonly live?: NoticeRecords },
+	options: { readonly agentDir: string; readonly live?: NoticeRecords & InProcessSession },
 ): NoticeRecords {
 	const { live } = options;
 	/** Runs `write` under the session's claim, which no other process holds while it runs the session. */
@@ -49,15 +56,26 @@ export function childSessionNoticeRecords(
 				const append = async (manager: NoticeRecords) => {
 					await manager.appendCustomEntries(entries);
 				};
+				/** Whether `manager`, the running session's, took them: not when it moved to another session first. */
+				const appendLive = async (manager: NoticeRecords & InProcessSession): Promise<boolean> => {
+					try {
+						await manager.appendCustomEntries(entries, () => holdsSession(manager, store, childId));
+						return true;
+					} catch (error) {
+						if (error instanceof SessionMovedError) return false;
+						throw error;
+					}
+				};
 				// A running session takes them through its own manager; no other process runs it meanwhile.
-				if (live !== undefined)
-					await writeInProcess(
+				if (
+					live === undefined ||
+					!(await writeInProcess(
 						store,
 						childId,
-						() => append(live),
-						() => append(live),
-					);
-				else
+						() => appendLive(live),
+						() => appendLive(live),
+					))
+				)
 					await writeInProcess<SessionManager, void>(
 						store,
 						childId,

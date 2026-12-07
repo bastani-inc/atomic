@@ -230,3 +230,28 @@ test("a notice record for a session of one store in memory never goes through a 
 
 	assert.equal(intents(other.getEntries()), 0, "the other store's session took nothing");
 });
+
+test("a notice record for a running session whose manager moves to another session before the write goes to its own session", async () => {
+	const root = tempRoot();
+	const store = SessionManager.inMemory(root).getSessionStore();
+	const child = await SessionManager.create(store, root);
+	const id = child.getSessionId();
+	const append = store.append.bind(store);
+	const holding = gate();
+	store.append = async (...args) => {
+		if (args[1].some((entry) => entry.type === "custom" && entry.customType === "hold")) await holding.hold();
+		return append(...args);
+	};
+	const held = child.appendCustomEntry("hold", {});
+	await holding.entered;
+	// Queued behind the held append, ahead of the record: the running session's manager moves first.
+	const moving = child.newSession();
+	const write = childSessionNoticeRecords(store, id, { agentDir: root, live: child }).appendCustomEntries([intent]);
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	holding.release();
+	await Promise.all([held, moving, write]);
+
+	assert.notEqual(child.getSessionId(), id);
+	assert.equal(intents(child.getEntries()), 0, "nothing went into the session the manager moved to");
+	assert.equal(intents((await store.load(id)).entries), 1);
+});

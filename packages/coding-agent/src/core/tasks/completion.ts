@@ -681,7 +681,11 @@ export interface TaskCompletionOutboxOptions {
 
 /** A session's notice records: what the outbox saves there and reads back. */
 export interface NoticeRecords {
-	appendCustomEntries(entries: readonly { readonly customType: string; readonly data?: unknown }[]): Promise<unknown>;
+	/** `holds`, when given, is asked as the entries are written: when false, nothing is written (see SessionManager's). */
+	appendCustomEntries(
+		entries: readonly { readonly customType: string; readonly data?: unknown }[],
+		holds?: () => boolean,
+	): Promise<unknown>;
 	hasTaskCompletionIntent(completionId: string): boolean;
 	hasTaskCompletionNotice(completionId: string): boolean;
 	getAdmissionKeys?(): { has(key: string): boolean };

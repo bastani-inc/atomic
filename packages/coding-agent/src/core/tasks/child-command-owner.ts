@@ -30,6 +30,7 @@ export type ChildNoticeSession = Pick<
 	| "getEntries"
 	| "getSessionRecoveryState"
 	| "getSessionStore"
+	| "getSessionId"
 >;
 
 /** Live delivery into the child that launched a shell task, while that child still runs. */

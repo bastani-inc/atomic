@@ -64,6 +64,11 @@ function keyOf(manager: InProcessSession): string {
 	return key(manager.getSessionStore(), manager.getSessionId());
 }
 
+/** Whether `manager` holds now the session `sessionId` of the storage `store` keeps, rather than one it moved to. */
+export function holdsSession(manager: InProcessSession, store: SessionStore, sessionId: string): boolean {
+	return keyOf(manager) === key(store, sessionId);
+}
+
 /**
  * Opens `sessionId` of `store` with `open`, after a write {@link writeInProcess} has in progress on it. The write that
  * has the session on its own opens it for itself: that open neither waits for the write nor counts as a manager of the
