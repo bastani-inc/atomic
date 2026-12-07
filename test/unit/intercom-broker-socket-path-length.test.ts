@@ -196,6 +196,29 @@ unixOnly("a per-user socket directory another user could enter is refused, namin
 	);
 });
 
+unixOnly(
+	"a per-user socket directory in a folder others can write is refused unless the folder is sticky, as /tmp is (#5040)",
+	() => {
+		const agentDir = agentDirWithSocketPathBytes(maxUnixSocketPathBytes("linux") + 1);
+		const shared = tempDir("5040-shared-");
+		process.env.XDG_RUNTIME_DIR = shared;
+		chmodSync(shared, 0o777);
+		try {
+			assert.throws(
+				() => getBrokerSocketPath("linux", agentDir),
+				(error: Error) => error.message.includes(`its folder ${shared}`) && error.message.includes("sticky"),
+			);
+			chmodSync(shared, 0o1777);
+			assert.equal(
+				dirname(getBrokerSocketPath("linux", agentDir)),
+				join(shared, `atomic-intercom-${process.getuid?.()}`),
+			);
+		} finally {
+			chmodSync(shared, 0o700);
+		}
+	},
+);
+
 unixOnly("a per-user socket directory that is a symbolic link is refused, naming it (#5040)", () => {
 	const agentDir = agentDirWithSocketPathBytes(maxUnixSocketPathBytes("linux") + 1);
 	const directory = join(runtimeDir, `atomic-intercom-${process.getuid?.()}`);
@@ -211,6 +234,25 @@ unixOnly("a per-user socket directory that is a symbolic link is refused, naming
 
 // Only root can give a directory to another user.
 const rootOnly = process.getuid?.() === 0 ? test : test.skip;
+// Root writes into a directory whatever its mode.
+const nonRootUnix = process.platform === "win32" || process.getuid?.() === 0 ? test.skip : test;
+
+nonRootUnix("a per-user socket directory that cannot be made is named with the system's reason (#5040)", () => {
+	const agentDir = agentDirWithSocketPathBytes(maxUnixSocketPathBytes("linux") + 1);
+	const readOnly = tempDir("5040-ro-");
+	chmodSync(readOnly, 0o500);
+	process.env.XDG_RUNTIME_DIR = readOnly;
+	try {
+		assert.throws(
+			() => getBrokerSocketPath("linux", agentDir),
+			(error: Error) =>
+				error.message.includes(join(readOnly, `atomic-intercom-${process.getuid?.()}`)) &&
+				error.message.includes("EACCES"),
+		);
+	} finally {
+		chmodSync(readOnly, 0o700);
+	}
+});
 
 rootOnly("a per-user socket directory another user owns is refused, naming it (#5040)", () => {
 	const agentDir = agentDirWithSocketPathBytes(maxUnixSocketPathBytes("linux") + 1);
@@ -541,6 +583,10 @@ unixOnly(
 			chmodSync(terminalDirectory, 0o755);
 			ignored.openDirectory = resolvedFromService();
 			chmodSync(terminalDirectory, 0o700);
+			// A folder others can write without the sticky bit lets them replace the directory after it was checked.
+			chmodSync(dirname(terminalDirectory), 0o777);
+			ignored.openParent = resolvedFromService();
+			chmodSync(dirname(terminalDirectory), 0o700);
 			await new Promise<void>((resolve) => terminalServer.close(() => resolve()));
 			writeTextSync(terminalSocket, "");
 			ignored.notASocket = resolvedFromService();
@@ -555,6 +601,7 @@ unixOnly(
 				otherAgentDir: serviceSocket,
 				missingDirectory: serviceSocket,
 				openDirectory: serviceSocket,
+				openParent: serviceSocket,
 				notASocket: serviceSocket,
 			});
 		} finally {
