@@ -440,6 +440,43 @@ test("sender-owned display projection hides contact_supervisor machine headers, 
 	);
 });
 
+test("an ask's card keeps the simple reply hint and names its pending ask ID, which replyTo takes when several asks are pending (#7375)", () => {
+	initTheme("dark", false);
+	const replyCommand = 'intercom({ action: "reply", message: "..." })';
+	const ask = message("Ship the migration?", { id: "fee944ae-f94c-42a8-bcb3-39d5675b6f88", expectsReply: true });
+
+	assert.equal(
+		buildIncomingCustomMessage({ from, message: ask, bodyText: ask.content.text, replyCommand }).content,
+		[
+			"**📨 From worker-2** (/workspace/atomic-wt/fix-x)",
+			"",
+			'To reply, use the intercom tool: intercom({ action: "reply", message: "..." })',
+			"Pending ask ID: fee944ae-f94c-42a8-bcb3-39d5675b6f88 (pass it as replyTo when more than one ask is pending; to names a session, not an ask).",
+			"",
+			"Ship the migration?",
+		].join("\n"),
+	);
+	const note = message("Migration shipped.", { id: "0b1c2d3e-0000-4000-8000-000000000001" });
+	assert.equal(
+		buildIncomingCustomMessage({ from, message: note, bodyText: note.content.text }).content,
+		"**📨 From worker-2** (/workspace/atomic-wt/fix-x)\n\nMigration shipped.",
+		"a message that asks for nothing names no ask",
+	);
+
+	const card = (expanded: boolean) =>
+		stripTerminalSequences(
+			new InlineMessageComponent(from, ask, theme, { replyCommand, expanded, currentCwd: "/other/cwd" })
+				.render(120)
+				.join("\n"),
+		);
+	assert.match(card(false), /⎿ {2}Reply with intercom reply$/m, "the collapsed card stays as it was");
+	assert.match(
+		card(true),
+		/⎿ {2}Reply with intercom reply · pending ask ID fee944ae-f94c-42a8-bcb3-39d5675b6f88$/m,
+		"expanded, it names the ask",
+	);
+});
+
 test("inbound card collapses >4 rendered rows to 3 rows + hint and shows full body when <=4 rows or expanded (#5350)", () => {
 	initTheme("dark", false);
 	const fourRowMsg = message("row 1\nrow 2\nrow 3\nrow 4");

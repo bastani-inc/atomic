@@ -117,8 +117,11 @@ export type CancelCause =
 	| "quit"
 	| "shutdown";
 export type OwnerCloseCause = "session-close" | "app-shutdown";
-/** A tool call a released agent waits on. */
-export type ReleasedWaitingCall = { readonly toolCallId: string; readonly toolName: string };
+/**
+ * A tool call a released agent waits on. `askId` names the pending Intercom ask when the call is a question waiting for
+ * its answer: an answer to that ask wakes the agent, and `replyTo` takes it.
+ */
+export type ReleasedWaitingCall = { readonly toolCallId: string; readonly toolName: string; readonly askId?: string };
 /**
  * An agent released while it waited on tool calls that outlived its run (#5031). It ends its run resumably, as a
  * pause does, but nothing paused it: it wakes by itself when one of these calls finishes.

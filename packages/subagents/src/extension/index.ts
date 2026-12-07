@@ -24,6 +24,13 @@ import {
 } from "@bastani/atomic-tui";
 import { discoverAgents } from "../agents/agents.js";
 import { trackOwnIntercomSession } from "../intercom/own-intercom-session.js";
+import {
+	deliverSubagentAttemptNotice,
+	renderSubagentAttemptNotice,
+	SUBAGENT_ATTEMPT_EVENT,
+	SUBAGENT_ATTEMPT_NOTICE_TYPE,
+	type SubagentAttemptEvent,
+} from "../runs/foreground/attempt-notice.js";
 import { answerFinishedAskRequests, answerIntercomChildrenRequests } from "../runs/foreground/intercom-children.js";
 import {
 	renderLateToolResultNotice,
@@ -314,6 +321,9 @@ export default function registerSubagentExtension(atomic: ExtensionAPI): void {
 		atomic.registerMessageRenderer(SUBAGENT_RESUME_NOTE_TYPE, (message, options) =>
 			renderResumeNote(message, options),
 		);
+		atomic.registerMessageRenderer(SUBAGENT_ATTEMPT_NOTICE_TYPE, (message, options) =>
+			renderSubagentAttemptNotice(message, options),
+		);
 		atomic.registerMessageRenderer<SubagentControlMessageDetails>(
 			SUBAGENT_CONTROL_MESSAGE_TYPE,
 			(message, _options, theme) => {
@@ -431,6 +441,13 @@ export default function registerSubagentExtension(atomic: ExtensionAPI): void {
 		const unsubscribeControl = atomic.events.on(SUBAGENT_CONTROL_EVENT, controlEventHandler);
 		eventUnsubscribes.push(unsubscribeControl);
 		registrationFailureCleanups.push(unsubscribeControl);
+		// The children this session launched that run again under new tasks, told without a turn (#7375).
+		const unsubscribeAttempts = atomic.events.on(SUBAGENT_ATTEMPT_EVENT, (payload) => {
+			if (!lifecycle.isCurrent() || state.currentSessionId === null) return;
+			deliverSubagentAttemptNotice(atomic, state.currentSessionId, payload as SubagentAttemptEvent);
+		});
+		eventUnsubscribes.push(unsubscribeAttempts);
+		registrationFailureCleanups.push(unsubscribeAttempts);
 		let cleaned = false;
 		const runtimeCleanup = () => {
 			if (cleaned) return;

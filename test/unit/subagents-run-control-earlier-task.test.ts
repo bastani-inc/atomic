@@ -101,7 +101,13 @@ test(
 		assert.equal(observation?.kind, "settled");
 		assert.ok(observation?.kind === "settled" && "cause" in observation.result);
 		assert.equal(observation.result.cause, "pause");
-		assert.doesNotMatch(text(waited), new RegExp(secondTask));
+		// The newer task is named only by the line that points to it, never as this wait's result (#7375).
+		assert.deepEqual(
+			text(waited)
+				.split("\n")
+				.filter((line) => line.includes(secondTask)),
+			[`Child earlier-wait:0 now runs as ${secondTask} (running); this result is from ${firstTask} only.`],
+		);
 		assert.notEqual(taskExecutionKind(h, secondTask), "settled", "the current task is untouched");
 	},
 	LAUNCH_QUIT_RESUME_TIMEOUT_MS,

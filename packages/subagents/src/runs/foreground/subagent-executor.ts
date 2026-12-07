@@ -6,6 +6,7 @@ import {
 } from "@bastani/atomic";
 import { handleManagementAction } from "../../agents/agent-management.js";
 import {
+	newerSubagentAttempt,
 	scriptControlResult,
 	scriptLaunchReceipt,
 	scriptResult,
@@ -186,12 +187,21 @@ async function handleManagementRequest(input: {
 				: [];
 		const settledOutput =
 			settled.length > 0 ? await settledTaskOutputText(ctx.getAgentTaskHost?.(), settled, signal) : "";
+		// #7375: the wait reports the attempt it named; a child that runs again names the task it runs as now.
+		const newer =
+			host && settled.length > 0
+				? await newerSubagentAttempt(ctx, host, params.id as import("@bastani/atomic").TaskId)
+				: undefined;
+		const newerNote =
+			newer === undefined
+				? ""
+				: `\nChild ${newer.childId} now runs as ${newer.currentTaskId} (${newer.currentState}); this result is from ${params.id} only.`;
 		return handingSettlements(
 			{
 				content: [
 					{
 						type: "text",
-						text: `${observed.ok && observed.value.kind === "settled" && subagentTaskResultLabel(observed.value.result) === "killed (non-resumable)" ? "Killed. This child cannot be resumed. Underlying host observation:\n" : ""}${JSON.stringify(observed.ok ? observed.value : observed.error)}${settledOutput}`,
+						text: `${observed.ok && observed.value.kind === "settled" && subagentTaskResultLabel(observed.value.result) === "killed (non-resumable)" ? "Killed. This child cannot be resumed. Underlying host observation:\n" : ""}${JSON.stringify(observed.ok ? observed.value : observed.error)}${settledOutput}${newerNote}`,
 					},
 				],
 				details: {

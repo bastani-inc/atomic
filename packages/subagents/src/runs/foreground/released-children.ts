@@ -14,6 +14,7 @@ import {
 } from "@bastani/atomic";
 import type { ChildTaskCompletionRoute } from "../../../../coding-agent/src/core/tasks/child-command-owner.js";
 import type { SubagentReleased, SubagentReleasePolicy } from "../inprocess/runner.js";
+import type { SubagentAttemptReason } from "./attempt-notice.js";
 import { issuedCallIds, visitBranchBack } from "./branch-read-back.js";
 import { lateToolResultNoticeCalls, legacyLateToolResultMessage } from "./late-tool-result-notice.js";
 import { SUBAGENT_OWNER_GENERATION } from "./owner-generation.js";
@@ -63,6 +64,29 @@ export { SUBAGENT_RELEASED_WAKE_PROMPT } from "./released-wake-prompt.js";
 /** The result a still-running detached call gets when its child is woken by something else first. */
 export const SUBAGENT_STILL_RUNNING_RESULT =
 	"This call is still running in the background. Its result arrives later as a message; do not start it again.";
+
+/**
+ * The result a question still waiting for its answer gets when its child is woken by something else first: it names the
+ * pending ask, so the child neither asks again nor reads the stand-in as the answer.
+ */
+export function subagentQuestionPendingResult(askId: string): string {
+	return `This question is still waiting for its answer (pending ask ID ${askId}). Do not ask it again: the answer arrives later as a message.`;
+}
+
+const [QUESTION_PENDING_HEAD, QUESTION_PENDING_TAIL] = subagentQuestionPendingResult("\u0000").split("\u0000") as [
+	string,
+	string,
+];
+
+/** Whether a call's result is a wake's stand-in for a call still running or a question still pending, not its result. */
+function isStillRunningStandIn(text: string): boolean {
+	return (
+		text === SUBAGENT_STILL_RUNNING_RESULT ||
+		(text.startsWith(QUESTION_PENDING_HEAD) &&
+			text.endsWith(QUESTION_PENDING_TAIL) &&
+			!text.slice(QUESTION_PENDING_HEAD.length, -QUESTION_PENDING_TAIL.length).includes(")"))
+	);
+}
 
 /** The result a detached call gets when the owner process it ran in has gone, so its result never arrives (#4848). */
 export const SUBAGENT_INTERRUPTED_BY_RESTART_RESULT =
@@ -114,6 +138,15 @@ export function interruptedByRestart(
 		record.waitingOn.flatMap((call) => (call.replyWait === undefined ? [] : [call.toolCallId])),
 	);
 	return (toolCallId) => !questions.has(toolCallId);
+}
+
+/** The pending ask of each call a child waits on that is a question, by call id. */
+export function pendingQuestions(record: Pick<SubagentChildRecord, "waitingOn">): Map<string, string> {
+	return new Map(
+		(record.waitingOn ?? []).flatMap((call) =>
+			call.replyWait === undefined ? [] : [[call.toolCallId, call.replyWait.questionId] as const],
+		),
+	);
 }
 
 /** The result a call told "still running" gets once the owner process that ran it is gone (#5014). */
@@ -330,7 +363,7 @@ function readsOf(
 	results: readonly DetachedToolResult[],
 ): ReadonlyArray<{ readonly toolCallId: string; readonly callEntryId?: string }> {
 	if (message.role === "toolResult")
-		return message.toolCallId !== undefined && textOf(message.content ?? "") !== SUBAGENT_STILL_RUNNING_RESULT
+		return message.toolCallId !== undefined && !isStillRunningStandIn(textOf(message.content ?? ""))
 			? [{ toolCallId: message.toolCallId }]
 			: [];
 	if (message.role === "custom") return lateToolResultNoticeCalls(message);
@@ -583,6 +616,8 @@ export function planReleasedChildWake(
 	hasOtherInput: boolean,
 	interrupted: (toolCallId: string) => boolean = () => false,
 	older: ReadonlyMap<DetachedToolResult, string> = new Map(),
+	/** The pending ask of each call that is a question still waiting for its answer, by call id. */
+	questions: ReadonlyMap<string, string> = new Map(),
 ): ReleasedChildWakePlan {
 	const seen = new Set<string>();
 	const unique = results.filter((result) => {
@@ -597,7 +632,12 @@ export function planReleasedChildWake(
 		.filter(([toolCallId]) => !onTime.some((result) => result.toolCallId === toolCallId))
 		.map(([toolCallId, toolName]) => {
 			const lost = interrupted(toolCallId);
-			const text = lost ? SUBAGENT_INTERRUPTED_BY_RESTART_RESULT : SUBAGENT_STILL_RUNNING_RESULT;
+			const askId = questions.get(toolCallId);
+			const text = lost
+				? SUBAGENT_INTERRUPTED_BY_RESTART_RESULT
+				: askId === undefined
+					? SUBAGENT_STILL_RUNNING_RESULT
+					: subagentQuestionPendingResult(askId);
 			return {
 				toolCallId,
 				toolName,
@@ -662,6 +702,7 @@ export interface ReleasedChildWakeActions {
 		record: SubagentChildRecord,
 		decision: Extract<ReleasedChildWakeDecision, { kind: "wake" }>,
 		slot?: AgentWakeSlot,
+		reason?: SubagentAttemptReason,
 	) => Promise<void>;
 	readonly hold: (record: SubagentChildRecord, toolResults: readonly DetachedToolResult[]) => Promise<void>;
 	readonly resume?: (
@@ -751,9 +792,13 @@ export function handleReleasedChildWakes(
 					const settle = (outcome: SubagentChildRestoreOutcome) => {
 						for (const wake of resumes) settleResumeWake(wake.id, outcome);
 					};
+					// A resume whose caller reads the new task in its own result tells the owner; the others need no notice then.
+					const reason = resumes.every((wake) => wake.resume.reason !== undefined)
+						? first.resume.reason
+						: undefined;
 					const outcome = await actions.resume(
 						current,
-						{ ...first.resume, toolResults, followUps: extraMessages },
+						{ ...first.resume, toolResults, followUps: extraMessages, reason },
 						settle,
 					);
 					settle(outcome);
@@ -762,7 +807,13 @@ export function handleReleasedChildWakes(
 				const decision = decideReleasedChildWake(current, others);
 				if (decision.kind !== "ignore") handed = decision.toolResults;
 				if (decision.kind === "hold") await actions.hold(current, decision.toolResults);
-				else if (decision.kind === "wake") await actions.wake(current, decision, slot);
+				else if (decision.kind === "wake")
+					await actions.wake(
+						current,
+						decision,
+						slot,
+						others.some((wake) => wake.kind === "intercom") ? "intercom-message" : "tool-result",
+					);
 			} catch (error) {
 				// What an action held already is held once: its record has it, and may have bound it to its call (#3274). Once
 				// it held all it was handed, the batch's other results repeated results held before.

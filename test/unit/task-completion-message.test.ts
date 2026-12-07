@@ -301,6 +301,33 @@ test("a subagent released while it waits is reported as released and waking by i
 	);
 	assert.match(releasedOn([]), /^Background task released while waiting on a tool call\./);
 	assert.doesNotMatch(releasedOn([]), /pause/);
+	assert.doesNotMatch(released, /Pending ask ID/, "a call that is no question names no ask");
+	const asking = formatTaskCompletion(
+		{
+			...envelope,
+			result: {
+				kind: "cancelled",
+				cause: "pause",
+				released: {
+					waitingOn: [
+						{
+							toolCallId: "toolu-9",
+							toolName: "contact_supervisor",
+							askId: "fee944ae-f94c-42a8-bcb3-39d5675b6f88",
+						},
+					],
+				},
+			},
+		},
+		launched,
+	);
+	assert.match(asking, /^Subagent worker released while waiting on contact_supervisor \(toolu-9\): /);
+	assert.ok(
+		asking.includes(
+			"\nPending ask ID: fee944ae-f94c-42a8-bcb3-39d5675b6f88 (its contact_supervisor call toolu-9). An answer to that ask wakes it; replyTo takes this ID, not the call ID.\n",
+		),
+		asking,
+	);
 	assert.equal(
 		isResumableStop({ kind: "cancelled", cause: "pause", released: { waitingOn: [] } }),
 		false,

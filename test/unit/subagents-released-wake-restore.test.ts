@@ -19,6 +19,11 @@ import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-
 import type { TaskId } from "../../packages/coding-agent/src/core/tasks/contracts.js";
 import type { AgentConfig } from "../../packages/subagents/src/agents/agents.js";
 import { SUBAGENT_SUPERVISOR_AUTHORIZATION_EVENT } from "../../packages/subagents/src/intercom/supervisor-authorization.js";
+import {
+	SUBAGENT_ATTEMPT_EVENT,
+	SUBAGENT_ATTEMPT_NOTICE_WINDOW_MS,
+	type SubagentAttemptEvent,
+} from "../../packages/subagents/src/runs/foreground/attempt-notice.js";
 import { runSync } from "../../packages/subagents/src/runs/foreground/execution.js";
 import {
 	lateToolResultNotice,
@@ -68,6 +73,7 @@ import {
 } from "../../packages/subagents/src/runs/foreground/subagent-child-restore.js";
 import { createSubagentExecutor } from "../../packages/subagents/src/runs/foreground/subagent-executor.js";
 import type { ExecutorDeps } from "../../packages/subagents/src/runs/foreground/subagent-executor-types.js";
+import { controlSubagentChildren } from "../../packages/subagents/src/runs/foreground/subagent-run-control.js";
 import { runAgentTask, taskToolResult } from "../../packages/subagents/src/runs/foreground/task-execution.js";
 import { cleanupWorktrees, createWorktrees, runGitChecked } from "../../packages/subagents/src/runs/shared/worktree.js";
 import type { RunSyncOptions, SingleResult, SubagentToolResult } from "../../packages/subagents/src/shared/types.js";
@@ -122,6 +128,8 @@ interface Harness {
 	wokenReleasedOn?: readonly SubagentChildWaitingCall[];
 	/** Every tool result a woken run saved into the child's transcript, in order. */
 	readonly saved: DetachedToolResult[];
+	/** Every event the owner's bus carried, in order. */
+	readonly emitted: Array<{ readonly channel: string; readonly data: unknown }>;
 	closeOwnerAndReopen(cause: "session-close"): Promise<void>;
 	call(params: Parameters<ReturnType<typeof createSubagentExecutor>["execute"]>[1]): Promise<SubagentToolResult>;
 	admit(runId: string, options?: Partial<RunSyncOptions>): Promise<TaskId>;
@@ -148,9 +156,11 @@ function harness(options: { sessionManager?: SessionManager } = {}): Harness {
 	const sessionManager = options.sessionManager ?? SessionManager.inMemory(cwd);
 	const runs: Harness["runs"] = [];
 	let authorizations = 0;
+	const emitted: Harness["emitted"] = [];
 	const events = {
 		on: () => () => {},
 		emit(channel: string, data: object) {
+			emitted.push({ channel, data });
 			if (channel === SUBAGENT_SUPERVISOR_AUTHORIZATION_EVENT) {
 				const request = data as { childName: string; completion?: Promise<object> };
 				authorizations += 1;
@@ -211,6 +221,7 @@ function harness(options: { sessionManager?: SessionManager } = {}): Harness {
 		} as unknown as ExtensionContext,
 		runs,
 		saved: [],
+		emitted,
 		releasedWaits: [WAIT_CALL],
 		call: (params) => executor.execute("run-control", params, new AbortController().signal, undefined, state.ctx),
 		async admit(runId, extra) {
@@ -546,6 +557,136 @@ test("a message that wakes a released child with nothing to continue starts its 
 	assert.equal(run.skipTaskPrompt, true);
 	assert.equal(run.resumeFollowUps, undefined);
 	assert.equal(run.resumeTaskFallback, undefined);
+});
+
+/** The notices of new attempts the owner's bus carried, once the window that gathers them has passed. */
+async function attemptNotices(h: Harness): Promise<SubagentAttemptEvent[]> {
+	await sleep(SUBAGENT_ATTEMPT_NOTICE_WINDOW_MS + 100);
+	return h.emitted
+		.filter((entry) => entry.channel === SUBAGENT_ATTEMPT_EVENT)
+		.map((entry) => entry.data as SubagentAttemptEvent);
+}
+
+for (const [how, wake, reason] of [
+	[
+		"its call's result",
+		{ id: "tool-result:ci-1", kind: "tool-result", toolResult: waitResult("CI is green") },
+		"tool-result",
+	],
+	["a message", { id: "intercom:1", kind: "intercom" }, "intercom-message"],
+] as const)
+	test(`a released child woken by ${how} is reported to its owner once, naming its new task and the one it replaces`, async () => {
+		const h = harness();
+		const record = await endedOnPendingCall(h, `attempt-${reason}`);
+
+		await wokenBy(h, record, wake);
+
+		const latest = h.latest(record.childId);
+		assert.ok(latest?.taskId !== undefined && record.taskId !== undefined && latest.taskId !== record.taskId);
+		assert.ok(record.intercomTarget, "the child was launched with an Intercom name");
+		assert.deepEqual(await attemptNotices(h), [
+			{
+				ownerSessionId: h.sessionManager.getSessionId(),
+				attempts: [
+					{
+						childId: `attempt-${reason}:0`,
+						agent: "worker",
+						taskId: latest.taskId,
+						previousTaskId: record.taskId,
+						previousTaskWaitable: true,
+						intercomTarget: record.intercomTarget,
+						reason,
+					},
+				],
+			},
+		]);
+	});
+
+test("a child woken after its owner's task host was replaced names the task it ran as there, without saying a wait on it reports that attempt", async () => {
+	const h = harness();
+	const record = await endedOnPendingCall(h, "attempt-after-restart");
+	await h.closeOwnerAndReopen("session-close");
+
+	await wokenBy(h, record, { id: "intercom:1", kind: "intercom" });
+
+	assert.deepEqual(
+		(await attemptNotices(h)).flatMap((notice) =>
+			notice.attempts.map((attempt) => [attempt.previousTaskId, attempt.previousTaskWaitable]),
+		),
+		[[record.taskId, undefined]],
+		"a task number of an earlier process can name an unrelated task of this one",
+	);
+});
+
+test("a child woken by a message while its question waits for an answer is told the ask is still pending and not to ask again", async () => {
+	const h = harness();
+	const question: SubagentChildWaitingCall = {
+		toolCallId: "ask-1",
+		toolName: "contact_supervisor",
+		replyWait: { questionId: "fee944ae-f94c-42a8-bcb3-39d5675b6f88", deadline: Date.now() + 600_000, from: "parent" },
+	};
+	h.releasedWaits = [question];
+	const record = await releasedChild(h, "question-pending");
+	await endSessionOnPendingCall(record, [question]);
+	const released = await h.host.waitForTask(record.taskId as TaskId);
+	assert.ok(released.ok && released.value.kind === "settled" && released.value.result.kind === "cancelled");
+	assert.deepEqual(
+		released.value.result.released?.waitingOn,
+		[{ toolCallId: "ask-1", toolName: "contact_supervisor", askId: "fee944ae-f94c-42a8-bcb3-39d5675b6f88" }],
+		"its release names the pending ask, for its notice",
+	);
+
+	const run = await wokenBy(h, record, { id: "intercom:1", kind: "intercom" });
+
+	assert.deepEqual(
+		run.resumeToolResults?.map((result) => [
+			result.toolCallId,
+			text({ content: result.result.content } as SubagentToolResult),
+		]),
+		[
+			[
+				"ask-1",
+				"This question is still waiting for its answer (pending ask ID fee944ae-f94c-42a8-bcb3-39d5675b6f88). Do not ask it again: the answer arrives later as a message.",
+			],
+		],
+	);
+});
+
+test("a resume the model asks for is reported by its own result, which names the task it replaces, and is not reported again", async () => {
+	const h = harness();
+	const record = await releasedChild(h, "attempt-model-resume");
+
+	const result = await h.call({ action: "resume", id: record.childId });
+
+	const latest = await h.waitForLatest(record.childId, (next) => next.taskId !== record.taskId);
+	assert.ok(latest.taskId !== undefined && record.taskId !== undefined);
+	assert.ok(
+		text(result).includes(`as task ${latest.taskId}, replacing task ${record.taskId}`),
+		`the result names both tasks: ${text(result)}`,
+	);
+	assert.deepEqual(await attemptNotices(h), []);
+});
+
+test("a resume nobody who reads its result asked for is reported to the owner with its reason", async () => {
+	const h = harness();
+	const record = await releasedChild(h, "attempt-chat-resume");
+
+	const result = await controlSubagentChildren(h.deps, h.ctx, {
+		action: "resume",
+		id: record.childId,
+		message: "go on",
+		reason: "resume",
+	});
+
+	assert.equal(result.isError, undefined, text(result));
+	const latest = await h.waitForLatest(record.childId, (next) => next.taskId !== record.taskId);
+	const notices = await attemptNotices(h);
+	assert.deepEqual(
+		notices.flatMap((notice) =>
+			notice.attempts.map((attempt) => [attempt.taskId, attempt.previousTaskId, attempt.reason]),
+		),
+		[[latest.taskId, record.taskId, "resume"]],
+	);
 });
 
 test("a woken child keeps its original task as its task's label, whatever it is woken with", async () => {

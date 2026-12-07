@@ -41,6 +41,7 @@ const SUBAGENT_NOTIFY_TYPE = "subagent-notify";
 const SUBAGENT_LATE_TOOL_RESULT_TYPE = "subagent-late-tool-result";
 const SUBAGENT_RESUME_NOTE_TYPE = "subagent-resume-note";
 const SUBAGENT_CONTROL_MESSAGE_TYPE = "subagent_control_notice";
+const SUBAGENT_ATTEMPT_NOTICE_TYPE = "subagent-attempt";
 const SUBAGENT_CHILD_RECORD_TYPE = "subagent-child";
 
 const SUBAGENT_MESSAGE_TYPES: ReadonlySet<string> = new Set([
@@ -49,6 +50,7 @@ const SUBAGENT_MESSAGE_TYPES: ReadonlySet<string> = new Set([
 	SUBAGENT_LATE_TOOL_RESULT_TYPE,
 	SUBAGENT_RESUME_NOTE_TYPE,
 	SUBAGENT_CONTROL_MESSAGE_TYPE,
+	SUBAGENT_ATTEMPT_NOTICE_TYPE,
 ]);
 
 const INTERCOM_CONNECTED_EVENT = "intercom:connected";
@@ -427,6 +429,8 @@ Inspect definitions with list/get and the configured model catalog with models. 
 			taskId: str,
 			outcome: Type.Union([Type.Literal("running"), Type.Literal("settled"), Type.Literal("stopped-waiting")]),
 			childId: optionalStr,
+			currentTaskId: optionalStr,
+			currentState: optionalStr,
 			resumeCall,
 			worktreeNote: optionalStr,
 			result: Type.Optional(
@@ -730,6 +734,7 @@ export const subagentsLazyBuiltinSpec: LazyBuiltinSpec = {
 			SUBAGENT_LATE_TOOL_RESULT_TYPE,
 			SUBAGENT_RESUME_NOTE_TYPE,
 			SUBAGENT_CONTROL_MESSAGE_TYPE,
+			SUBAGENT_ATTEMPT_NOTICE_TYPE,
 		] as const) {
 			atomic.registerMessageRenderer(customType, (message, options, theme) => {
 				const loaded = controller.active?.captured.messageRenderers.get(customType);

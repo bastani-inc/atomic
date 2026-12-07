@@ -129,6 +129,64 @@ test("a message wake answers every pending call first, then prompts (#4326)", ()
 	});
 });
 
+test("a woken child reads that a question it still waits on is pending, by its ask ID, and that it must not ask again", () => {
+	const waiting = new Map([
+		["ask-1", "contact_supervisor"],
+		["ci-1", "wait_for_ci"],
+	]);
+	const questions = new Map([["ask-1", "fee944ae-f94c-42a8-bcb3-39d5675b6f88"]]);
+
+	const plan = planReleasedChildWake(waiting, [], true, undefined, undefined, questions);
+
+	assert.deepEqual(plan.resumeToolResults, [
+		{
+			toolCallId: "ask-1",
+			toolName: "contact_supervisor",
+			result: {
+				content: [
+					{
+						type: "text",
+						text: "This question is still waiting for its answer (pending ask ID fee944ae-f94c-42a8-bcb3-39d5675b6f88). Do not ask it again: the answer arrives later as a message.",
+					},
+				],
+				details: undefined,
+			},
+			isError: false,
+		},
+		stillRunning("ci-1"),
+	]);
+	const answer = { ...result("ask-1", "Ship it."), toolName: "contact_supervisor" };
+	assert.deepEqual(
+		planReleasedChildWake(waiting, [answer], true, undefined, undefined, questions).resumeToolResults,
+		[answer, stillRunning("ci-1")],
+		"an answer that arrived is read as the answer",
+	);
+});
+
+test("a stand-in a woken child read for a pending question never counts as that question's answer", () => {
+	const answer = { ...result("ask-1", "Ship it."), toolName: "contact_supervisor" };
+	const standIn = planReleasedChildWake(
+		new Map([["ask-1", "contact_supervisor"]]),
+		[],
+		true,
+		undefined,
+		undefined,
+		new Map([["ask-1", "fee944ae-f94c-42a8-bcb3-39d5675b6f88"]]),
+	).resumeToolResults[0];
+	assert.ok(standIn);
+	const transcript = (content: DetachedToolResult["result"]["content"]) =>
+		({
+			buildSessionProjection: () => ({ messages: [{ role: "toolResult", toolCallId: "ask-1", content }] }),
+		}) as unknown as Parameters<typeof savedToolResultIds>[0];
+
+	assert.deepEqual(
+		savedToolResultIds(transcript(standIn.result.content), [answer]),
+		[],
+		"the answer is still to be read",
+	);
+	assert.deepEqual(savedToolResultIds(transcript(answer.result.content), [answer]), ["ask-1"]);
+});
+
 test("the results of two earlier calls a provider gave one id are each read late, once per call (#3274)", () => {
 	const first = result("ci-1", "run 6 passed");
 	const second = result("ci-1", "run 7 passed");

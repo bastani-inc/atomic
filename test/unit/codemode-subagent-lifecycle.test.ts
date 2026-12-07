@@ -356,3 +356,89 @@ test("a child finishes and notifies its parent after its launching script throws
 		await h.cleanup();
 	}
 });
+
+test("a wait on an earlier task of a resumed child reports that attempt, and names the task the child runs as now", async () => {
+	release = Promise.withResolvers<void>();
+	const h = await createHarness({
+		extensionFactories: [createCodemodeExtension(), registerSubagentExtension],
+		initialActiveToolNames: ["codemode", "subagent"],
+	});
+	try {
+		const launched = await run(
+			h,
+			`return (await tools.subagent({agent:'worker',task:'first pass',context:'fresh',progress:false})).tasks[0]`,
+		);
+		const child = JSON.parse(launched.split("\n").at(-1)!);
+		release.resolve();
+		const first = await run(h, `return await tools.subagent({action:'wait',id:${JSON.stringify(child.taskId)}})`);
+		assert.equal(JSON.parse(first.split("\n").at(-1)!).outcome, "settled");
+		assert.equal(JSON.parse(first.split("\n").at(-1)!).currentTaskId, undefined, "no newer attempt yet");
+
+		release = Promise.withResolvers<void>();
+		const resumed = await run(
+			h,
+			`return (await tools.subagent({action:'resume',id:${JSON.stringify(child.childId)},message:'second pass'})).children[0]`,
+		);
+		const current = JSON.parse(resumed.split("\n").at(-1)!);
+		assert.notEqual(current.taskId, child.taskId);
+
+		const old = await run(
+			h,
+			`return await tools.subagent({action:'wait',id:${JSON.stringify(child.taskId)},budgetMs:0})`,
+		);
+		const settled = JSON.parse(old.split("\n").at(-1)!);
+		assert.equal(settled.taskId, child.taskId, "the wait stays on the task it named");
+		assert.equal(settled.outcome, "settled");
+		assert.equal(settled.result.status, "completed", "with that attempt's result");
+		assert.equal(settled.result.output, "completed: first pass");
+		assert.equal(settled.currentTaskId, current.taskId);
+		assert.equal(settled.currentState, "running");
+	} finally {
+		release.resolve();
+		await h.cleanup();
+	}
+});
+
+test("the model's own wait on an earlier task of a resumed child reports that attempt and names the task it runs as now", async () => {
+	release = Promise.withResolvers<void>();
+	const h = await createHarness({
+		extensionFactories: [createCodemodeExtension(), registerSubagentExtension],
+		initialActiveToolNames: ["codemode", "subagent"],
+	});
+	try {
+		const launched = await run(
+			h,
+			`return (await tools.subagent({agent:'worker',task:'first pass',context:'fresh',progress:false})).tasks[0]`,
+		);
+		const child = JSON.parse(launched.split("\n").at(-1)!);
+		release.resolve();
+		await run(h, `return await tools.subagent({action:'wait',id:${JSON.stringify(child.taskId)}})`);
+		release = Promise.withResolvers<void>();
+		const resumed = await run(
+			h,
+			`return (await tools.subagent({action:'resume',id:${JSON.stringify(child.childId)},message:'second pass'})).children[0]`,
+		);
+		const current = JSON.parse(resumed.split("\n").at(-1)!);
+
+		h.setResponses([
+			fauxAssistantMessage(fauxToolCall("subagent", { action: "wait", id: child.taskId, budgetMs: 0 }), {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("Done"),
+		]);
+		await h.session.prompt("Wait for the first attempt");
+		const direct = h.session.messages.findLast((m) => m.role === "toolResult" && m.toolName === "subagent");
+		assert(direct?.role === "toolResult");
+		const text = getMessageText(direct);
+		assert.match(text, new RegExp(`Output of ${child.taskId} \\(completed`), "the result is the first attempt's");
+		assert.ok(
+			text.endsWith(
+				`\nChild ${child.childId} now runs as ${current.taskId} (running); this result is from ${child.taskId} only.`,
+			),
+			text,
+		);
+	} finally {
+		release.resolve();
+		await h.cleanup();
+	}
+});
