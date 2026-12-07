@@ -197,7 +197,7 @@ The following table lists the `/tasks` keyboard controls:
 | Open subagent chat, answer question, or open shell output | `Enter` / `→` (or click) |
 | Filter by name or task | `/` (`Enter` keeps filter, `Esc` clears) |
 | Stop running task / dismiss finished row | `x` twice within 3 s / `x` once |
-| Type a line into an interactive (`pty: true`) shell | `i` (an open shell's detail lists it as `i input`) |
+| Type a line into an interactive (`pty: true`) shell | `i` on its row or in its output (shown as `i input`) |
 | Stop all background subagents and shells | `Ctrl+X` then `Ctrl+K` (confirm twice) |
 | Scroll transcript or shell output | `PageUp` / `PageDown`, mouse wheel, `Ctrl+Home` / `Ctrl+End` |
 | Expand or collapse tool output and thinking blocks | `Ctrl+O` / `Ctrl+T` |

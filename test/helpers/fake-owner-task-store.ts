@@ -27,6 +27,8 @@ export class FakeOwnerTaskStore extends OwnerTaskStore {
 				ok: false,
 				error: { code: "OutputUnavailable", message: `no output kept for ${lease.fakeTaskId}` },
 			}),
+			/** The shells here run without a terminal, so they take no typed input. */
+			taskStdin: () => ({ ok: false, error: { code: "StdinClosed", message: "this command has no terminal" } }),
 		};
 		super(supervisor as never, {} as never);
 		this.fakeRecords = records;

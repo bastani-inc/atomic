@@ -172,7 +172,8 @@ function escAndBack(): string {
 	const back = navActionText(getKeybindings(), "app.nav.back");
 	return back ? `esc/${back}` : "esc";
 }
-function listKeys(): NavKey[] {
+/** The list's keys; `input` when the selected task takes typed input, an interactive (`pty: true`) shell. */
+function listKeys(input = false): NavKey[] {
 	return [
 		// First, so a narrow hint keeps it: a waiting subagent's shell is what its row is waiting on.
 		{ action: "app.tasks.openWaited", label: "shell" },
@@ -180,6 +181,7 @@ function listKeys(): NavKey[] {
 		{ action: "app.list.peek", label: "peek" },
 		{ action: "app.list.open", label: "open" },
 		{ action: "app.list.stop", label: "stop" },
+		...(input ? [{ action: "app.tasks.input" as const, label: "input" }] : []),
 		{ action: "app.list.filter", label: "filter" },
 		{ keys: escAndBack(), label: "close" },
 		{ action: "app.keys.help", label: "keys" },
@@ -255,6 +257,7 @@ export const SHELL_VIEWER_OVERLAY_KEYS: readonly NavKey[] = [
 	{ action: "tui.altScreen.top", label: "jump to the top" },
 	{ action: "tui.altScreen.bottom", label: "jump to the bottom" },
 	{ action: "app.list.stop", label: "stop the shell" },
+	{ action: "app.tasks.input", label: "type a line into the shell" },
 	{ action: "app.agents.chord", label: "then the stop-all key: stop all background work" },
 ];
 
@@ -961,6 +964,10 @@ export class TaskInspector implements Component {
 		const task = this.selected();
 		if (!task || task.execution.kind === "settled") return false;
 		return this.store.stdinAvailable(task.ref.taskId);
+	}
+	/** The shell view shows the selected shell, not one a subagent waits on, and that shell takes typed input. */
+	private shellViewTakesInput(): boolean {
+		return this.waitedShell === undefined && this.stdinAvailable();
 	}
 	private inputTaskForSheet(): TaskRecord | undefined {
 		const focus = this.navigation.focus;
@@ -1704,6 +1711,17 @@ export class TaskInspector implements Component {
 			this.navigation.finishedAcknowledged = false;
 			this.itemFinishedWhileArmed = undefined;
 			this.itemFinishedAcknowledged = false;
+			if (keys.matches(data, "app.tasks.input")) {
+				// The input box, as from the shell's row: ← there goes back to the list.
+				if (this.shellViewTakesInput()) {
+					this.closeTranscript();
+					this.detailGeneration++;
+					this.scroll = 0;
+					void this.navigation.activate("input");
+				}
+				this.requestRender();
+				return true;
+			}
 		}
 		if (matchesKey(data, "escape")) {
 			if (transcript.takesEscape?.() === true) return transcript.handleInput(data);
@@ -2216,6 +2234,7 @@ export class TaskInspector implements Component {
 				"keys · shell",
 				SHELL_VIEWER_OVERLAY_KEYS.flatMap((entry) => {
 					if (entry.action === "app.list.stop" && !isActive) return [];
+					if (entry.action === "app.tasks.input" && !(isActive && this.shellViewTakesInput())) return [];
 					if (entry.action === "app.nav.back") return [{ keys: backKeys, label: entry.label }];
 					return [entry];
 				}),
@@ -2279,10 +2298,12 @@ export class TaskInspector implements Component {
 				: [];
 		const header = [...topRule, ...titleRows, ...subtitleRows, ...metaRows, ...outputLabelRows];
 
+		const takesInput = isActive && this.shellViewTakesInput();
 		const shellKeys: NavKey[] = [
 			{ action: "app.nav.back", label: back },
 			{ keys: "pgup/pgdn", label: "scroll" },
 			...(isActive ? [{ action: "app.list.stop", label: "stop" }] : []),
+			...(takesInput ? [{ action: "app.tasks.input" as const, label: "input" }] : []),
 			{ action: "app.keys.help", label: "keys" },
 		];
 		const hint = renderNavHintLine(shellKeys, safeWidth, style, chatKeybindings, gutter);
@@ -2516,7 +2537,7 @@ export class TaskInspector implements Component {
 			const detailOpen = this.navigation.focus.kind === "detail";
 			return renderNavKeyOverlay(
 				detailOpen ? "keys · task" : "keys · tasks",
-				detailOpen ? detailKeys(this.stdinAvailable()) : listKeys(),
+				detailOpen ? detailKeys(this.stdinAvailable()) : listKeys(this.stdinAvailable()),
 				width,
 				style,
 				getKeybindings(),
@@ -2789,7 +2810,7 @@ export class TaskInspector implements Component {
 							{ keys: openNativeDetail ? openNativeKeys : "enter", label: openNativeDetail ? "open" : "send" },
 							{ keys: this.reply.getCursor() === 0 ? escAndBack() : "esc", label: "close" },
 						]
-					: listKeys()
+					: listKeys(this.stdinAvailable())
 							.filter(
 								(key) =>
 									selected !== undefined ||
