@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import { runStorageCommand } from "../../packages/coding-agent/src/cli/storage-command.js";
+import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
+import { admitSessionManagerOpen } from "../../packages/coding-agent/src/core/session-manager-core.js";
 import type { SessionEntry } from "../../packages/coding-agent/src/core/session-manager-types.js";
 import { sessionOpenProcessMarker } from "../../packages/coding-agent/src/core/session-open-markers.js";
 import { POSTGRES_ADAPTER_PACKAGE } from "../../packages/coding-agent/src/core/storage/selection.js";
@@ -830,6 +832,284 @@ describe.skipIf(postgresSkipReason !== undefined)("atomic storage cleanup --trim
 				NOTE,
 			);
 			await reopened.close();
+		});
+	});
+
+	test("SessionManager.open waits while an active trim batch holds its locks and then reads post-trim history", async () => {
+		await withPostgresDatabase(async (scope) => {
+			const writer = await SqlSessionStore.open(await scope.open());
+			const reader = await SqlSessionStore.open(await scope.open());
+			await saveSession(writer, "live-open");
+			const head = await writer.readEntrySizes("live-open", 1, 0);
+			await writer.createFork(
+				{ id: "live-fork", version: 4, createdAt: new Date().toISOString(), cwd: "/repo" },
+				completeSessionForkStream("live-open", head.epoch, 5),
+				{ store: writer, sessionId: "live-open", epoch: head.epoch, hashes: [], receipts: new Map() },
+			);
+
+			const gateKey = 78410301;
+			const control = rawClient(scope);
+			await control.connect();
+			let released = false;
+			const release = async () => {
+				if (released) return;
+				released = true;
+				await control.query("COMMIT");
+			};
+			try {
+				await control.query(`SET search_path TO "${STORE_SCHEMA}"`);
+				await control.query(`
+					CREATE FUNCTION pause_live_open_trim() RETURNS trigger LANGUAGE plpgsql AS $$
+					BEGIN
+						IF NEW.session_id = 'live-open' AND NEW.seq = 2 THEN
+							PERFORM pg_catalog.pg_advisory_xact_lock_shared(${gateKey});
+						END IF;
+						RETURN NEW;
+					END $$;
+					CREATE TRIGGER pause_live_open_trim_tr BEFORE UPDATE ON session_entries
+						FOR EACH ROW EXECUTE FUNCTION pause_live_open_trim();
+				`);
+				await control.query("BEGIN");
+				await control.query(`SELECT pg_catalog.pg_advisory_xact_lock(${gateKey})`);
+
+				const trimDb = await scope.open();
+				const trim = toolOutputTrimStep(90).run({ database: trimDb, prefix: "" });
+				await vi.waitFor(
+					async () => {
+						const probe = rawClient(scope);
+						await probe.connect();
+						try {
+							const { rows } = await probe.query<{ waiting: string }>(
+								`SELECT count(*)::text AS waiting FROM pg_locks
+								 WHERE locktype = 'advisory' AND NOT granted AND mode = 'ShareLock'`,
+							);
+							assert.ok(Number(rows[0]?.waiting ?? 0) >= 1);
+						} finally {
+							await probe.end();
+						}
+					},
+					{ timeout: 10_000, interval: 50 },
+				);
+
+				// Both direct SessionManager.open on the trimmed session and on its sharing fork must wait for the trim
+				// batch to commit rather than loading pre-trim entries while the batch mutates them.
+				const openingOwner = SessionManager.open(reader, "live-open", undefined, { history: "tail" });
+				const openingFork = SessionManager.open(reader, "live-fork", undefined, { history: "tail" });
+				assert.equal(await settlesWithin(openingOwner, STILL_WAITING_MS), false, "owner SessionManager.open waits");
+				assert.equal(await settlesWithin(openingFork, STILL_WAITING_MS), false, "fork SessionManager.open waits");
+
+				await release();
+				assert.equal((await trim).count, 2);
+				const [ownerManager, forkManager] = await Promise.all([openingOwner, openingFork]);
+				for (const manager of [ownerManager, forkManager]) {
+					const trimmed = manager.getEntries().find((entry) => entry.id === "live-open-long")!;
+					assert.match(textOf(trimmed), NOTE);
+					assert.doesNotMatch(textOf(trimmed), /MIDDLEWORD/);
+				}
+			} finally {
+				await release().catch(() => {});
+				await control.end();
+				await reader.close();
+				await writer.close();
+			}
+		});
+	});
+
+	test("admitSessionManagerOpen commits the open marker, reloads if trimmed in the gap, and fails closed on put error", async () => {
+		await withPostgresDatabase(async (scope) => {
+			const store = await SqlSessionStore.open(await scope.open());
+			await saveSession(store, "gap");
+			const manager = await SessionManager.open(store, "gap", undefined, { history: "tail" });
+			assert.match(textOf(manager.getEntries().find((entry) => entry.id === "gap-long")!), /MIDDLEWORD/);
+
+			// Trim runs in the gap between SessionManager.open returning and live session admission.
+			const trimDb = await scope.open();
+			assert.equal((await toolOutputTrimStep(90).run({ database: trimDb, prefix: "" })).count, 2);
+
+			// Live admission commits the open marker, observes the revision change, reloads post-trim entries, and blocks
+			// subsequent trims while the hold is active.
+			const release = await admitSessionManagerOpen(manager, agentDir);
+			try {
+				const reloaded = manager.getEntries().find((entry) => entry.id === "gap-long")!;
+				assert.match(textOf(reloaded), NOTE);
+				assert.doesNotMatch(textOf(reloaded), /MIDDLEWORD/);
+				const markers = await store.openMarkers.list("gap");
+				assert.ok(markers.length >= 1, "open marker is committed before live session runs");
+				const blocked = await toolOutputTrimStep(90).run({ database: trimDb, prefix: "" });
+				assert.equal(blocked.inUse, 1);
+			} finally {
+				await release();
+			}
+
+			// Fail closed when open-marker publication rejects: neither SessionManager.open nor admitSessionManagerOpen
+			// continues with an unmarked session.
+			const failingStore = new Proxy(store, {
+				get(target, key) {
+					if (key === "openMarkers")
+						return {
+							put: async () => {
+								throw new Error("marker write refused");
+							},
+							remove: async () => {},
+							list: async () => [],
+						};
+					const value = Reflect.get(target, key, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+			await assert.rejects(
+				SessionManager.open(failingStore, "gap", undefined, { history: "tail" }),
+				/marker write refused/,
+			);
+			const managerWithFailingPut = await SessionManager.open(store, "gap", undefined, { history: "tail" });
+			const origPut = store.openMarkers.put.bind(store.openMarkers);
+			store.openMarkers.put = async () => {
+				throw new Error("admission marker failed");
+			};
+			try {
+				await assert.rejects(admitSessionManagerOpen(managerWithFailingPut, agentDir), /admission marker failed/);
+			} finally {
+				store.openMarkers.put = origPut;
+			}
+			await store.close();
+		});
+	});
+
+	test("database trigger fences compatible older clients writing session_open directly without an explicit lock", async () => {
+		await withPostgresDatabase(async (scope) => {
+			const store = await SqlSessionStore.open(await scope.open());
+			await saveSession(store, "legacy-open");
+			const before = (await store.load("legacy-open")).entries;
+
+			// Case 1: older client starts an uncommitted raw INSERT into session_open (no advisory lock in its SQL).
+			// The BEFORE INSERT OR UPDATE trigger acquires the shared open lock, so trim waits, sees the committed row,
+			// and skips the session.
+			const older = rawClient(scope);
+			await older.connect();
+			let olderCommitted = false;
+			const commitOlder = async () => {
+				if (olderCommitted) return;
+				olderCommitted = true;
+				await older.query("COMMIT");
+			};
+			try {
+				const marker = sessionOpenProcessMarker();
+				await older.query("BEGIN");
+				await older.query(`SET LOCAL search_path TO "${STORE_SCHEMA}"`);
+				await older.query(
+					`INSERT INTO session_open (session_id, token, pid, host, heartbeat_at, schema_version, build)
+					 VALUES ($1, $2, $3, $4, (floor(extract(epoch from clock_timestamp()) * 1000))::bigint, 3, $5)
+					 ON CONFLICT(session_id, token) DO UPDATE SET heartbeat_at = excluded.heartbeat_at`,
+					["legacy-open", marker.token, marker.pid, marker.host, marker.build ?? null],
+				);
+
+				const trimDb = await scope.open();
+				const trim = toolOutputTrimStep(90).run({ database: trimDb, prefix: "" });
+				assert.equal(
+					await settlesWithin(trim, STILL_WAITING_MS),
+					false,
+					"trim waits for an older client whose trigger-acquired shared open lock is still uncommitted",
+				);
+				await commitOlder();
+				const result = await trim;
+				assert.equal(result.count, 0);
+				assert.equal(result.inUse, 1);
+				assert.deepEqual((await store.load("legacy-open")).entries, before);
+			} finally {
+				await commitOlder().catch(() => {});
+				await older.end();
+			}
+
+			// Case 2: while trim holds the exclusive open lock on `legacy-open`, an older client's raw INSERT waits.
+			await store.openMarkers.remove("legacy-open", sessionOpenProcessMarker().token);
+			const holder = rawClient(scope);
+			const olderWriter = rawClient(scope);
+			await holder.connect();
+			await olderWriter.connect();
+			let released = false;
+			const release = async () => {
+				if (released) return;
+				released = true;
+				await holder.query("COMMIT");
+			};
+			try {
+				await holder.query("BEGIN");
+				await holder.query(`SET LOCAL search_path TO "${STORE_SCHEMA}"`);
+				await holder.query(`SELECT pg_catalog.pg_advisory_xact_lock(${openLockKey("legacy-open")})`);
+
+				await olderWriter.query(`SET search_path TO "${STORE_SCHEMA}"`);
+				const marker = sessionOpenProcessMarker();
+				const rawInsert = olderWriter.query(
+					`INSERT INTO session_open (session_id, token, pid, host, heartbeat_at, schema_version, build)
+					 VALUES ($1, $2, $3, $4, (floor(extract(epoch from clock_timestamp()) * 1000))::bigint, 3, $5)
+					 ON CONFLICT(session_id, token) DO UPDATE SET heartbeat_at = excluded.heartbeat_at`,
+					["legacy-open", marker.token, marker.pid, marker.host, marker.build ?? null],
+				);
+				assert.equal(
+					await settlesWithin(rawInsert, STILL_WAITING_MS),
+					false,
+					"older client's direct INSERT into session_open waits on the exclusive open lock via the trigger",
+				);
+				await release();
+				await rawInsert;
+			} finally {
+				await release().catch(() => {});
+				await olderWriter.end();
+				await holder.end();
+				await store.close();
+			}
+		});
+	});
+
+	test("fails closed when the open-marker trim fence trigger is missing and the cleanup role cannot install it", async () => {
+		await withPostgresDatabase(async (scope) => {
+			const store = await SqlSessionStore.open(await scope.open());
+			await saveSession(store, "unmigrated");
+			const before = (await store.load("unmigrated")).entries;
+			await store.close();
+
+			// Simulate an older unmigrated store (no session_open_trim_fence trigger) and a restricted DML-only role.
+			const role = `trim_dml_${scope.name.slice(-10)}`;
+			const setup = rawClient(scope);
+			await setup.connect();
+			try {
+				await setup.query(`DROP TRIGGER session_open_trim_fence ON "${STORE_SCHEMA}".session_open`);
+				await setup.query(`CREATE ROLE ${role} LOGIN PASSWORD 'rolepass'`);
+				await setup.query(`GRANT CONNECT ON DATABASE "${scope.name}" TO ${role}`);
+				await setup.query(`GRANT USAGE ON SCHEMA "${STORE_SCHEMA}" TO ${role}`);
+				await setup.query(
+					`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA "${STORE_SCHEMA}" TO ${role}`,
+				);
+			} finally {
+				await setup.end();
+			}
+
+			const restrictedUrl = new URL(scope.url);
+			restrictedUrl.username = role;
+			const { openPostgresDatabase } = await import("../../packages/storage-postgres/postgres.js");
+			const restrictedDb = await openPostgresDatabase({ url: restrictedUrl.href, password: "rolepass" });
+			try {
+				await assert.rejects(
+					toolOutputTrimStep(90).run({ database: restrictedDb, prefix: "" }),
+					/missing the open-session trim fence trigger.*atomic storage migrate/i,
+				);
+			} finally {
+				await restrictedDb.close();
+				const teardown = rawClient(scope);
+				await teardown.connect();
+				try {
+					await teardown.query(`REASSIGN OWNED BY ${role} TO CURRENT_USER`).catch(() => {});
+					await teardown.query(`DROP OWNED BY ${role}`).catch(() => {});
+					await teardown.query(`DROP ROLE IF EXISTS ${role}`);
+				} finally {
+					await teardown.end();
+				}
+			}
+
+			// Nothing was modified when the fence check refused the trim.
+			const verify = await SqlSessionStore.open(await scope.open());
+			assert.deepEqual((await verify.load("unmigrated")).entries, before);
+			await verify.close();
 		});
 	});
 });

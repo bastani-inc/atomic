@@ -86,7 +86,11 @@ import {
 	generateId,
 	validateSessionFileEntries,
 } from "./session-manager-validation.ts";
-import { assertSessionNotOpenElsewhere, holdSessionOpenMarker } from "./session-open-markers.js";
+import {
+	acquireSessionOpenMarker,
+	assertSessionNotOpenElsewhere,
+	holdSessionOpenMarker,
+} from "./session-open-markers.js";
 import { listSessionStore } from "./session-store-list.js";
 import {
 	assertSessionBlobStore,
@@ -156,6 +160,7 @@ import {
 	witnessedIn,
 } from "./storage/session/session-resume.js";
 import { findMostRecentResumable, isBetterMostRecentCandidate } from "./storage/session/session-summary.js";
+import { sqlSessionStoreOpenInfo } from "./storage/session/session-transactions.js";
 import type {
 	BuiltInSessionStore,
 	OversizedSessionEntry,
@@ -329,7 +334,44 @@ type SelectedWindow = SessionResume & {
 	readonly archiveOnlyEpoch?: true;
 	readonly childArchive?: ChildCatalog;
 };
-type OpenedSession = { readonly resume: SelectedWindow } | { readonly snapshot: SessionSnapshot };
+type OpenedSession = ({ readonly resume: SelectedWindow } | { readonly snapshot: SessionSnapshot }) & {
+	readonly revision?: string;
+	readonly openOptions?: SessionOpenOptions;
+};
+interface OpenedSessionFence {
+	readonly revision: string;
+	readonly openOptions?: SessionOpenOptions;
+	reload(): Promise<void>;
+}
+const openedSessionFences = new WeakMap<SessionManager, OpenedSessionFence>();
+
+/**
+ * Admits a persisted `SessionManager` for live execution: commits and awaits its open marker before the session
+ * becomes usable, fails closed if marker publication fails, and reloads the session under the committed marker if a
+ * concurrent trim or rewrite changed its revision since it was opened.
+ */
+export async function admitSessionManagerOpen(
+	manager: SessionManager,
+	agentDir = getAgentDir(),
+): Promise<() => Promise<void>> {
+	if (!manager.isPersisted()) return async () => {};
+	const store = manager.getSessionStore();
+	const info = sqlSessionStoreOpenInfo(store);
+	if (store.openMarkers === undefined || info?.isReadOnly === true) return async () => {};
+	const sessionId = manager.getSessionId();
+	const release = await acquireSessionOpenMarker(sessionId, { store, agentDir });
+	try {
+		const fence = openedSessionFences.get(manager);
+		if (fence !== undefined && info !== undefined) {
+			const currentRevision = await info.readRevision(sessionId);
+			if (currentRevision !== undefined && currentRevision !== fence.revision) await fence.reload();
+		}
+		return release;
+	} catch (error) {
+		await release();
+		throw error;
+	}
+}
 interface SessionOpenHold {
 	count: number;
 	marker?: { readonly sessionId: string; readonly store: SessionStore; readonly release: () => Promise<void> };
@@ -360,7 +402,7 @@ async function readStoredSession(
 	store: SessionStore,
 	sessionId: string,
 	options: { readonly history?: "tail"; readonly leafId?: string } | undefined,
-): Promise<{ resume: SelectedWindow }>;
+): Promise<{ resume: SelectedWindow; readonly revision?: string; readonly openOptions?: SessionOpenOptions }>;
 async function readStoredSession(
 	store: SessionStore,
 	sessionId: string,
@@ -371,25 +413,45 @@ async function readStoredSession(
 	sessionId: string,
 	options: SessionOpenOptions | undefined,
 ): Promise<OpenedSession> {
-	// Kept for older SDK callers until the remaining built-in consumers have migrated to archive pages.
-	if (options?.history === "full") return { snapshot: await store.load(sessionId) };
-	if (!store.readResume || !store.readRange)
+	const info = sqlSessionStoreOpenInfo(store);
+	const read = async (): Promise<OpenedSession> => {
+		// Kept for older SDK callers until the remaining built-in consumers have migrated to archive pages.
+		const result: OpenedSession =
+			options?.history === "full"
+				? { snapshot: await store.load(sessionId) }
+				: !store.readResume || !store.readRange
+					? {
+							resume: await (await import("./storage/session/snapshot-history.js")).snapshotWindow(
+								store,
+								sessionId,
+								options?.leafId,
+								undefined,
+								undefined,
+								isProxy,
+							),
+						}
+					: {
+							resume: await withPriorAnswer(
+								store,
+								await store.readResume(sessionId, options?.leafId, { deferChildRecords: true }),
+							),
+						};
+		const revision = info === undefined ? undefined : await info.readRevision(sessionId);
 		return {
-			resume: await (await import("./storage/session/snapshot-history.js")).snapshotWindow(
-				store,
-				sessionId,
-				options?.leafId,
-				undefined,
-				undefined,
-				isProxy,
-			),
+			...result,
+			...(revision === undefined ? {} : { revision }),
+			...(options === undefined ? {} : { openOptions: options }),
 		};
-	return {
-		resume: await withPriorAnswer(
-			store,
-			await store.readResume(sessionId, options?.leafId, { deferChildRecords: true }),
-		),
 	};
+	if (store.openMarkers === undefined || info?.isReadOnly === true) return read();
+	// Fence the read against concurrent tool-output trims: the open marker commits before any entry is read (waiting
+	// for an active trim batch on this session or any sharing parent to finish) and blocks new trims while reading.
+	const release = await acquireSessionOpenMarker(sessionId, { store });
+	try {
+		return await read();
+	} finally {
+		await release();
+	}
 }
 
 async function openSessionFileWindow(path: string, cwd: string | undefined, options?: SessionOpenOptions) {
@@ -796,6 +858,19 @@ export class SessionManager {
 	}
 
 	private restoreOpened(opened: OpenedSession, location?: string): void {
+		if (opened.revision !== undefined) {
+			const openOptions = opened.openOptions;
+			openedSessionFences.set(this, {
+				revision: opened.revision,
+				...(openOptions === undefined ? {} : { openOptions }),
+				reload: async () => {
+					const fresh = await readStoredSession(this.store, this.sessionId, openOptions);
+					this.restoreOpened(fresh, this.sessionFile);
+				},
+			});
+		} else {
+			openedSessionFences.delete(this);
+		}
 		if ("snapshot" in opened) {
 			this.restore(opened.snapshot, location);
 			return;

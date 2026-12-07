@@ -159,6 +159,8 @@ import {
 } from "./session-summary.js";
 import {
 	POSTGRES_SCOPED_LOCK_KEY_SQL,
+	registerSqlSessionStoreOpenInfo,
+	renderSessionOpenTrimFenceTrigger,
 	sessionOpenLockDomain,
 	sessionWriteTransaction,
 } from "./session-transactions.js";
@@ -1477,6 +1479,15 @@ export class SqlSessionStore implements SessionStore {
 							up: (tx, dialect) => SqlSessionOpenMarkers.addSchemaVersion(tx, dialect, presence.open),
 						},
 						{ version: 3, up: (tx, dialect) => SqlSessionOpenMarkers.addBuild(tx, dialect, presence.open) },
+						...(dialect.name === "postgres"
+							? [
+									{
+										version: 4,
+										up: (tx: SqliteExecutor, d: StorageDialect) =>
+											SqlSessionOpenMarkers.installTrimFence(tx, d, presence.open),
+									},
+								]
+							: []),
 					],
 					options: { table: ledger, acceptNewer: true },
 				},
@@ -1596,6 +1607,16 @@ export class SqlSessionStore implements SessionStore {
 			resumeIndexColumn,
 		);
 		store.openMarkers = markers;
+		registerSqlSessionStoreOpenInfo(store, {
+			isReadOnly: database.readOnly === true,
+			readRevision: async (sessionId: string) => {
+				const row = await database.get<SqliteRow & { revision: string }>(
+					`SELECT revision FROM ${tables.sessions} WHERE id = ?`,
+					sessionId,
+				);
+				return row === undefined ? undefined : String(row.revision);
+			},
+		});
 		if (shared) store.noteSchemaVersion(SESSION_SCHEMA_VERSION_SHARED_HISTORY);
 		if (await staged) await store.cleanupForkStaging();
 		return store;
@@ -8372,6 +8393,15 @@ class SqlSessionOpenMarkers implements SessionOpenMarkerStore {
 		const probe = dialect.columnExists(table, "build");
 		if ((await tx.get(probe.sql, ...probe.params)) === undefined)
 			await tx.exec(`ALTER TABLE ${table} ADD COLUMN build ${dialect.types.text}`);
+	}
+
+	/**
+	 * Installs the PostgreSQL trigger that acquires the session's shared open advisory lock on every insert/update into
+	 * the open-marker table, fencing compatible older clients against concurrent in-place tool-output trims. Additive.
+	 */
+	static async installTrimFence(tx: SqliteExecutor, dialect: StorageDialect, table: string): Promise<void> {
+		if (dialect.name !== "postgres") return;
+		await tx.exec(renderSessionOpenTrimFenceTrigger(dialect, table));
 	}
 
 	private readonly database: SqliteDatabase;

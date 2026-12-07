@@ -1,4 +1,6 @@
-import type { SqliteStatement, SqliteTransactionOptions } from "../database.js";
+import type { SqliteExecutor, SqliteStatement, SqliteTransactionOptions } from "../database.js";
+import type { StorageDialect } from "../dialect.js";
+import type { SessionStore } from "./types.js";
 
 const POSTGRES_SCHEMA_PREFIX = "CASE WHEN current_schema() = 'public' THEN '' ELSE current_schema() || ':' END";
 
@@ -34,4 +36,61 @@ export function postgresSessionOpenExclusiveLock(openTable: string, sessionId: s
 		sql: `SELECT pg_catalog.pg_advisory_xact_lock(${POSTGRES_SCOPED_LOCK_KEY_SQL}) IS NULL AS locked`,
 		params: [sessionOpenLockDomain(openTable, sessionId)],
 	};
+}
+
+/** Name of the PostgreSQL trigger on `openTable` that fences compatible older marker writers against tool-output trims. */
+export function sessionOpenTrimFenceTriggerName(openTable: string): string {
+	return `${openTable}_trim_fence`;
+}
+
+/**
+ * PostgreSQL DDL creating the `BEFORE INSERT OR UPDATE` trigger on `openTable` that takes the session's shared open
+ * advisory lock on every row write, fencing compatible older clients whose SQL writes `openTable` directly.
+ */
+export function renderSessionOpenTrimFenceTrigger(dialect: StorageDialect, openTable: string): string {
+	const literalOpenTable = openTable.replaceAll("'", "''");
+	return dialect.renderTrigger({
+		name: sessionOpenTrimFenceTriggerName(openTable),
+		table: openTable,
+		timing: "BEFORE",
+		event: "INSERT OR UPDATE",
+		statements: [
+			`PERFORM pg_catalog.pg_advisory_xact_lock_shared(pg_catalog.hashtextextended((${POSTGRES_SCHEMA_PREFIX}) || '${literalOpenTable}:' || NEW.session_id, 0))`,
+		],
+	});
+}
+
+/** Whether PostgreSQL's open-marker trim fence trigger is installed and enabled on `openTable`. */
+export async function hasActiveSessionOpenTrimFence(
+	executor: SqliteExecutor,
+	dialect: StorageDialect,
+	openTable: string,
+): Promise<boolean> {
+	const table = dialect.identifier(openTable);
+	const trigger = dialect.identifier(sessionOpenTrimFenceTriggerName(openTable));
+	const row = await executor.get(
+		`SELECT 1 AS active FROM pg_catalog.pg_trigger
+		 WHERE tgrelid = to_regclass(?) AND tgname = ? AND tgenabled IN ('O', 'A')`,
+		table,
+		trigger,
+	);
+	return row !== undefined;
+}
+
+/** Internal metadata for fencing session opens against concurrent tool-output trims on SQL stores. */
+export interface SqlSessionStoreOpenInfo {
+	readonly isReadOnly: boolean;
+	readRevision(sessionId: string): Promise<string | undefined>;
+}
+
+const sqlSessionStoreOpenInfoMap = new WeakMap<SessionStore, SqlSessionStoreOpenInfo>();
+
+/** Registers open-fencing metadata for a SQL session store without expanding public SDK types. */
+export function registerSqlSessionStoreOpenInfo(store: SessionStore, info: SqlSessionStoreOpenInfo): void {
+	sqlSessionStoreOpenInfoMap.set(store, info);
+}
+
+/** Returns open-fencing metadata registered for `store`, or undefined for non-SQL stores. */
+export function sqlSessionStoreOpenInfo(store: SessionStore): SqlSessionStoreOpenInfo | undefined {
+	return sqlSessionStoreOpenInfoMap.get(store);
 }

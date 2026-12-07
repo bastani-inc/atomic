@@ -7,7 +7,12 @@ import type { StorageCleanupContext, StorageCleanupStep, StorageCleanupStepResul
 import { sessionForkTables } from "./fork-schema.js";
 import { inJsonList } from "./json-list.js";
 import { SESSION_SEARCH_TABLES, SqlSessionSearchIndex } from "./session-search-index.js";
-import { postgresSessionOpenExclusiveLock, sessionWriteTransaction } from "./session-transactions.js";
+import {
+	hasActiveSessionOpenTrimFence,
+	postgresSessionOpenExclusiveLock,
+	renderSessionOpenTrimFenceTrigger,
+	sessionWriteTransaction,
+} from "./session-transactions.js";
 import { SESSION_PRESENCE_TABLES, SESSION_TABLES, storedEntry } from "./sql-session-store.js";
 import { TRIM_MIN_CHARS, trimToolResultEntry } from "./tool-output-trim.js";
 
@@ -108,6 +113,7 @@ export function toolOutputTrimStep(
 			prefix: context.prefix,
 			searchIndex: undefined,
 		};
+		if (write && dialect.name === "postgres") await ensurePostgresOpenTrimFence(database, place);
 		// A session made after the cutoff holds no entry older than it.
 		const sessions = await database.all<SqliteRow & { id: string }>(
 			`SELECT id FROM ${tables.sessions} WHERE created_at < ? ORDER BY id`,
@@ -297,6 +303,12 @@ async function trimSession(
 			// With sessionId locked FOR UPDATE, no new fork of sessionId can commit before this transaction ends.
 			const readers = await readForkReaders(tx, place, sessionId);
 			if (readers.some((reader) => !targetSet.has(reader))) return { kind: "retry-readers", readers };
+			if (!(await tableExists(tx, place.dialect, place.tables.open))) return { kind: "in-use" };
+			// Hold ACCESS SHARE on session_open while verifying the trigger is active, so it cannot be dropped or
+			// disabled before this batch commits and every compatible older client writing session_open is fenced.
+			await tx.get(`SELECT 1 FROM ${place.tables.open} WHERE false`);
+			if (!(await hasActiveSessionOpenTrimFence(tx, place.dialect, place.tables.open)))
+				throw new Error(openTrimFenceMissingMessage(place.tables.open));
 			const affected = [...new Set([sessionId, ...readers])].sort();
 			for (const id of affected) {
 				const lock = postgresSessionOpenExclusiveLock(place.tables.open, id);
@@ -323,6 +335,34 @@ async function trimSession(
 		if (done.throughSeq === undefined) return { results, bytesFreed, inUse: false };
 		afterSeq = done.throughSeq;
 	}
+}
+
+/** Error raised when PostgreSQL lacks the open-marker trim fence trigger that protects mixed-version stores. */
+function openTrimFenceMissingMessage(openTable: string): string {
+	return `This PostgreSQL store is missing the open-session trim fence trigger on ${openTable} and this role can't install it; run "atomic storage migrate" as the schema owner before trimming tool output.`;
+}
+
+/**
+ * Ensures PostgreSQL's open-marker trim fence trigger is installed and enabled before trimming, so compatible older
+ * clients inserting directly into `session_open` also take the shared session advisory lock. Fails closed when the
+ * trigger is absent and this role cannot install it.
+ */
+async function ensurePostgresOpenTrimFence(database: SqliteDatabase, place: TrimPlace): Promise<void> {
+	if (!(await tableExists(database, place.dialect, place.tables.open))) return;
+	if (await hasActiveSessionOpenTrimFence(database, place.dialect, place.tables.open)) return;
+	try {
+		await database.transaction(
+			async (tx) => {
+				if (await hasActiveSessionOpenTrimFence(tx, place.dialect, place.tables.open)) return;
+				await tx.exec(renderSessionOpenTrimFenceTrigger(place.dialect, place.tables.open));
+			},
+			{ retryTransientFailures: true, lockWaitMs: TRIM_LOCK_WAIT_MS },
+		);
+	} catch (cause) {
+		throw new Error(openTrimFenceMissingMessage(place.tables.open), { cause });
+	}
+	if (!(await hasActiveSessionOpenTrimFence(database, place.dialect, place.tables.open)))
+		throw new Error(openTrimFenceMissingMessage(place.tables.open));
 }
 
 /**

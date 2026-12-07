@@ -168,6 +168,10 @@ interface HeldMarker {
 	readonly markers: SessionOpenMarkerStore;
 	readonly sessionId: string;
 	holds: number;
+	/** Initial marker publication promise; settled once the marker is committed or rejected. */
+	ready: Promise<void>;
+	/** Whether the latest `ready` promise rejected so an awaiting caller retries once instead of trusting a failed put. */
+	failed: boolean;
 }
 
 /** Markers this process holds, by store and then session id. */
@@ -177,6 +181,63 @@ let heartbeat: ReturnType<typeof setInterval> | undefined;
 
 function ownMarker(): SessionOpenMarker {
 	return { token: ownToken(), pid: process.pid, host: hostname(), build: VERSION };
+}
+
+function startMarkerPut(marker: HeldMarker): Promise<void> {
+	marker.failed = false;
+	const put = marker.markers.put(marker.sessionId, ownMarker());
+	marker.ready = put;
+	// Suppress unhandled rejection for fire-and-forget callers; awaiting callers still observe `put`.
+	put.catch(() => {
+		if (marker.ready === put) marker.failed = true;
+	});
+	return put;
+}
+
+function registerHeldMarker(
+	markers: SessionOpenMarkerStore,
+	sessionId: string,
+	releaseClaim: (() => Promise<void>) | undefined,
+): { readonly marker: HeldMarker; readonly release: () => Promise<void> } {
+	let sessions = held.get(markers);
+	if (sessions === undefined) {
+		sessions = new Map();
+		held.set(markers, sessions);
+	}
+	let marker = sessions.get(sessionId);
+	if (marker === undefined) {
+		marker = { markers, sessionId, holds: 0, ready: Promise.resolve(), failed: false };
+		sessions.set(sessionId, marker);
+		heldCount++;
+		startMarkerPut(marker);
+		if (heartbeat === undefined) {
+			heartbeat = setInterval(refreshMarkers, HEARTBEAT_MS);
+			heartbeat.unref();
+		}
+	}
+	const holding = marker;
+	const owner = sessions;
+	holding.holds++;
+	let released = false;
+	const release = async () => {
+		if (released) return;
+		released = true;
+		const releasingClaim = releaseClaim?.();
+		if (--holding.holds > 0) {
+			await releasingClaim;
+			return;
+		}
+		owner.delete(sessionId);
+		if (owner.size === 0) held.delete(markers);
+		if (--heldCount === 0 && heartbeat !== undefined) {
+			clearInterval(heartbeat);
+			heartbeat = undefined;
+		}
+		await releasingClaim;
+		if (held.get(markers)?.has(sessionId)) return;
+		await markers.remove(sessionId, ownToken()).catch(() => {});
+	};
+	return { marker: holding, release };
 }
 
 function refreshMarkers(): void {
@@ -210,47 +271,36 @@ export function holdSessionOpenMarker(
 	const agentDir = options.agentDir ?? getAgentDir();
 	// Claims belong to each hold's agent directory, even when the open marker is shared through a store.
 	const releaseClaim = holdSessionClaim(sessionId, agentDir);
-	// Opaque imported IDs may not have a marker, but their write claim still follows the live session.
-	if (!VALID_SESSION_ID.test(sessionId)) return releaseClaim ?? (async () => {});
+	// Opaque imported IDs may not have a file marker, but store-backed markers use bound parameters and stay safe.
+	if (options.store?.openMarkers === undefined && !VALID_SESSION_ID.test(sessionId))
+		return releaseClaim ?? (async () => {});
 	const markers = markersFor(options.store, agentDir);
-	let sessions = held.get(markers);
-	if (sessions === undefined) {
-		sessions = new Map();
-		held.set(markers, sessions);
+	return registerHeldMarker(markers, sessionId, releaseClaim).release;
+}
+
+/**
+ * Marks `sessionId` of `store` open and awaits initial marker publication so callers can fence reads and live session
+ * startup against concurrent deletions and tool-output trims. Fails closed by releasing its hold and rejecting if
+ * marker publication fails.
+ */
+export async function acquireSessionOpenMarker(
+	sessionId: string,
+	options: { readonly store?: SessionStore; readonly agentDir?: string } = {},
+): Promise<() => Promise<void>> {
+	const agentDir = options.agentDir ?? getAgentDir();
+	const releaseClaim = holdSessionClaim(sessionId, agentDir);
+	if (options.store?.openMarkers === undefined && !VALID_SESSION_ID.test(sessionId))
+		return releaseClaim ?? (async () => {});
+	const markers = markersFor(options.store, agentDir);
+	const { marker, release } = registerHeldMarker(markers, sessionId, releaseClaim);
+	try {
+		if (marker.failed) startMarkerPut(marker);
+		await marker.ready;
+		return release;
+	} catch (error) {
+		await release();
+		throw error;
 	}
-	let marker = sessions.get(sessionId);
-	if (marker === undefined) {
-		marker = { markers, sessionId, holds: 0 };
-		sessions.set(sessionId, marker);
-		heldCount++;
-		markers.put(sessionId, ownMarker()).catch(() => {});
-		if (heartbeat === undefined) {
-			heartbeat = setInterval(refreshMarkers, HEARTBEAT_MS);
-			heartbeat.unref();
-		}
-	}
-	const holding = marker;
-	const owner = sessions;
-	holding.holds++;
-	let released = false;
-	return async () => {
-		if (released) return;
-		released = true;
-		const releasingClaim = releaseClaim?.();
-		if (--holding.holds > 0) {
-			await releasingClaim;
-			return;
-		}
-		owner.delete(sessionId);
-		if (owner.size === 0) held.delete(markers);
-		if (--heldCount === 0 && heartbeat !== undefined) {
-			clearInterval(heartbeat);
-			heartbeat = undefined;
-		}
-		await releasingClaim;
-		if (held.get(markers)?.has(sessionId)) return;
-		await markers.remove(sessionId, ownToken()).catch(() => {});
-	};
 }
 
 /** Whether `pid` is a live process on this host; one this process may not signal (EPERM) still exists. */

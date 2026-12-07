@@ -379,7 +379,7 @@ After the one-time rewrite, you don't need to close sessions again: run `atomic 
 
 #### Trim old tool output
 
-Tool output is most of what a long session store holds: the full text of every command, file read and search a session ran. `atomic storage cleanup --trim-tool-output <days>` also shortens each tool result older than `<days>` days to its first and last part, about 4,000 characters of each, with a note between them that says how many characters were removed. The space it frees goes back to the disk in the same cleanup. Use it when a store has grown large and you don't need old tool output in full.
+Tool output is most of what a long session store holds: the full text of every command, file read and search a session ran. `atomic storage cleanup --trim-tool-output <days>` also shortens each tool result older than `<days>` days to its first and last part, about 4,000 characters of each, with a note between them that says how many characters were removed. The cleanup that follows returns the freed space to the disk on SQLite, or makes it reusable for later writes on PostgreSQL. Use it when a store has grown large and you don't need old tool output in full.
 
 The following stay as they were:
 

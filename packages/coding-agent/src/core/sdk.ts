@@ -102,7 +102,7 @@ import {
 } from "./session-lifecycle-work.ts";
 import { observeSessionLoadHistory, type SessionLoadPhase, withInitialSessionLoad } from "./session-load-events.js";
 import { SessionManager } from "./session-manager.ts";
-import { physicalForkHeader } from "./session-manager-core.ts";
+import { admitSessionManagerOpen, physicalForkHeader } from "./session-manager-core.ts";
 import { createSessionId } from "./session-manager-validation.ts";
 import { prepareSessionOpenMarkers } from "./session-open-markers.js";
 import { registerStartupRollback, rollbackStartup } from "./session-startup-rollback.ts";
@@ -316,6 +316,7 @@ function createScopedSession(
 					throw factoryRollbackError(error, failures);
 				} finally {
 					await acquisition.releaseClaim?.();
+					await acquisition.releaseOpenMarker?.();
 				}
 			},
 		);
@@ -349,6 +350,7 @@ interface SessionAcquisition {
 	store?: SessionStore;
 	release?: () => Promise<void>;
 	releaseClaim?: () => Promise<void>;
+	releaseOpenMarker?: () => Promise<void>;
 	/** The supplied session as its resume opened it, holding the pooled worktrees it continues in (#4748). */
 	resumed?: SessionManager;
 }
@@ -439,6 +441,11 @@ async function constructAgentSession(
 		if (!(store instanceof MemorySessionStore))
 			acquisition.releaseClaim = await acquireLiveSessionClaim(id, { agentDir });
 		sessionManager = await SessionManager.create(store, cwd, { id });
+	}
+	if (sessionManager.isPersisted()) {
+		// Commit and await the open marker before inspecting history or constructing AgentSession; reloads if a
+		// concurrent trim changed the session's revision since it was opened.
+		acquisition.releaseOpenMarker = await admitSessionManagerOpen(sessionManager, agentDir);
 	}
 	const sessionMemoryLookup = prepareSessionMemoryGuideline();
 	setUsageObservationStore(modelRuntime, usageObservationStore(sessionManager.getSessionStore()));
