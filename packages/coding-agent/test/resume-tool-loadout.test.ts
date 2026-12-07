@@ -1,10 +1,19 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fauxAssistantMessage } from "@bastani/atomic-ai/compat";
 import { Type } from "typebox";
 import { afterEach, test } from "vitest";
+import { getBuiltinPackagePaths } from "../src/core/builtin-packages.js";
 import type { ToolDefinition } from "../src/core/extensions/index.js";
+import { withMandatoryResourceLoader } from "../src/core/mandatory-resource-loader.js";
+import { DefaultResourceLoader } from "../src/core/resource-loader.js";
 import type { SessionManager } from "../src/core/session-manager.js";
+import { SettingsManager } from "../src/core/settings-manager.js";
 import { TOOL_DEACTIVATION_ENTRY_TYPE } from "../src/core/tool-deactivation.js";
+import { isMcpToolName, optionalBuiltinExtensionForTool } from "../src/core/tool-selection.js";
+import { defaultBuiltinExtensions } from "../src/extensions/default-builtins.js";
 import {
 	reportUnavailableTools,
 	showUnavailableToolsNotice,
@@ -13,8 +22,10 @@ import { createHarness, type Harness } from "./suite/harness.js";
 import { createTestResourceLoader } from "./utilities.js";
 
 const harnesses: Harness[] = [];
+const tempDirs: string[] = [];
 afterEach(async () => {
 	while (harnesses.length > 0) await harnesses.pop()?.cleanup();
+	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
 function extensionTool(name: string): ToolDefinition {
@@ -304,6 +315,262 @@ test("a resume with --no-extensions --no-builtin-extensions does not report the 
 	assert.deepEqual(
 		withExtensionsLost.session.getToolStatus().missing.map((tool) => tool.name),
 		["deploy", "subagent"],
+	);
+});
+
+const OPTIONAL_BUILTIN_TOOLS = [
+	"subagent",
+	"web_search",
+	"code_search",
+	"fetch_content",
+	"get_search_content",
+	"codemode",
+	"tool_search",
+] as const;
+
+async function resumeWithSnapshot(
+	sessionManager: SessionManager,
+	snapshot: {
+		noExtensions?: boolean;
+		noBuiltinExtensions?: boolean;
+		disabledBuiltinExtensions?: string[];
+		additionalExtensionPaths?: string[];
+	},
+): Promise<Harness> {
+	const harness = await createHarness({
+		sessionManager,
+		resourceLoader: {
+			...createTestResourceLoader(),
+			getInheritanceSnapshot: () => snapshot,
+		},
+	});
+	harnesses.push(harness);
+	harness.session.agent.state.messages = harness.sessionManager.buildSessionContext().messages;
+	return harness;
+}
+
+test("a resume with --no-builtin-extensions alone still reports a missing discovered tool while omitting optional built-in tools", async () => {
+	const before = await resume(undefined, { tools: ["deploy", ...OPTIONAL_BUILTIN_TOOLS] });
+	await runTurn(before);
+
+	const withoutBuiltins = await resumeWithSnapshot(before.sessionManager, { noBuiltinExtensions: true });
+	assert.deepEqual(
+		withoutBuiltins.session.getToolStatus().missing.map((tool) => tool.name),
+		["deploy"],
+	);
+	const warnings: string[] = [];
+	await showUnavailableToolsNotice({
+		session: withoutBuiltins.session,
+		startupNoticesContainer: undefined as never,
+		showWarning: (message) => warnings.push(message),
+	});
+	assert.deepEqual(warnings, [
+		"A tool this session was using isn't available right now: deploy. /tools shows why; /reload retries once that is fixed.",
+	]);
+});
+
+test("a resume with --no-extensions alone hides missing discovered tools while reporting missing optional built-in tools", async () => {
+	const before = await resume(undefined, { tools: ["deploy", ...OPTIONAL_BUILTIN_TOOLS] });
+	await runTurn(before);
+
+	const withoutDiscovered = await resumeWithSnapshot(before.sessionManager, { noExtensions: true });
+	assert.deepEqual(
+		withoutDiscovered.session
+			.getToolStatus()
+			.missing.map((tool) => tool.name)
+			.sort(),
+		[...OPTIONAL_BUILTIN_TOOLS].sort(),
+	);
+});
+
+test("a resume with --no-builtin-extensions and -e builtin:<name> reports that built-in if unregistered, unless disabledBuiltinExtensions turns it off", async () => {
+	const before = await resume(undefined, { tools: ["deploy", ...OPTIONAL_BUILTIN_TOOLS] });
+	await runTurn(before);
+
+	const reenabled = await resumeWithSnapshot(before.sessionManager, {
+		noBuiltinExtensions: true,
+		additionalExtensionPaths: ["builtin:subagents"],
+	});
+	assert.deepEqual(
+		reenabled.session
+			.getToolStatus()
+			.missing.map((tool) => tool.name)
+			.sort(),
+		["deploy", "subagent"],
+	);
+
+	const overriddenByDisable = await resumeWithSnapshot(before.sessionManager, {
+		noBuiltinExtensions: true,
+		additionalExtensionPaths: ["builtin:subagents"],
+		disabledBuiltinExtensions: ["subagents"],
+	});
+	assert.deepEqual(
+		overriddenByDisable.session.getToolStatus().missing.map((tool) => tool.name),
+		["deploy"],
+	);
+
+	const webDisabled = await resumeWithSnapshot(before.sessionManager, {
+		disabledBuiltinExtensions: ["web-access"],
+	});
+	assert.deepEqual(
+		webDisabled.session
+			.getToolStatus()
+			.missing.map((tool) => tool.name)
+			.sort(),
+		["codemode", "deploy", "subagent", "tool_search"],
+	);
+});
+
+test("mandatory intercom is not hidden from the missing-tool report by --no-extensions or --no-builtin-extensions", async () => {
+	const root = mkdtempSync(join(tmpdir(), "atomic-mandatory-intercom-"));
+	tempDirs.push(root);
+	const cwd = join(root, "project");
+	const agentDir = join(root, "agent");
+	mkdirSync(cwd, { recursive: true });
+	mkdirSync(agentDir, { recursive: true });
+
+	const baseLoader = new DefaultResourceLoader({
+		cwd,
+		agentDir,
+		settingsManager: SettingsManager.inMemory(),
+		builtinPackagePaths: getBuiltinPackagePaths(),
+		noExtensions: true,
+		noBuiltinExtensions: true,
+		noSkills: true,
+		noPromptTemplates: true,
+		noThemes: true,
+		noContextFiles: true,
+	});
+	await baseLoader.reload();
+	const mandatoryLoader = await withMandatoryResourceLoader(baseLoader, cwd, agentDir);
+	const before = await createHarness({
+		resourceLoader: mandatoryLoader,
+		customTools: [extensionTool("deploy"), extensionTool("subagent")],
+	});
+	harnesses.push(before);
+	await runTurn(before);
+	assert.ok(before.session.getActiveToolNames().includes("intercom"));
+
+	const bothFlags = await resumeWithSnapshot(before.sessionManager, {
+		noExtensions: true,
+		noBuiltinExtensions: true,
+	});
+	assert.deepEqual(
+		bothFlags.session.getToolStatus().missing.map((tool) => tool.name),
+		["intercom"],
+	);
+});
+
+test("every non-MCP tool registered by shipped optional built-in extensions is known to the extension-flag filter", async () => {
+	const root = mkdtempSync(join(tmpdir(), "atomic-builtin-tool-map-"));
+	tempDirs.push(root);
+	const cwd = join(root, "project");
+	const agentDir = join(root, "agent");
+	mkdirSync(cwd, { recursive: true });
+	mkdirSync(agentDir, { recursive: true });
+
+	const loadTools = async (noBuiltinExtensions: boolean): Promise<Set<string>> => {
+		const rawLoader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager: SettingsManager.inMemory(),
+			builtinPackagePaths: getBuiltinPackagePaths(),
+			extensionFactories: [...defaultBuiltinExtensions],
+			noExtensions: true,
+			noBuiltinExtensions,
+			disabledBuiltinExtensions: ["mcp"],
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		await rawLoader.reload();
+		const loader = await withMandatoryResourceLoader(rawLoader, cwd, agentDir);
+		return new Set(loader.getExtensions().extensions.flatMap((extension) => [...extension.tools.keys()]));
+	};
+
+	const withBuiltins = await loadTools(false);
+	const withoutBuiltins = await loadTools(true);
+	const optionalBuiltinTools = [...withBuiltins].filter((name) => !withoutBuiltins.has(name) && !isMcpToolName(name));
+	assert.ok(optionalBuiltinTools.length > 0, "expected optional built-in extensions to register tools");
+	for (const name of optionalBuiltinTools) {
+		assert.ok(
+			optionalBuiltinExtensionForTool(name) !== undefined,
+			`optional built-in extension tool "${name}" must be mapped in OPTIONAL_BUILTIN_EXTENSION_TOOLS`,
+		);
+	}
+	assert.equal(optionalBuiltinExtensionForTool("intercom"), undefined);
+});
+
+test("resuming with a real DefaultResourceLoader and --no-builtin-extensions reports a removed discovered extension tool", async () => {
+	const root = mkdtempSync(join(tmpdir(), "atomic-no-builtin-ext-discovered-"));
+	tempDirs.push(root);
+	const cwd = join(root, "project");
+	const agentDir = join(root, "agent");
+	const extensionsDir = join(agentDir, "extensions");
+	mkdirSync(cwd, { recursive: true });
+	mkdirSync(extensionsDir, { recursive: true });
+	const extPath = join(extensionsDir, "deploy-ext.ts");
+	writeFileSync(
+		extPath,
+		`export default function (atomic: { registerTool(def: unknown): void }) {
+	atomic.registerTool({
+		name: "deploy",
+		label: "Deploy",
+		description: "Deploy fixture",
+		parameters: { type: "object", properties: {} },
+		execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+	});
+}
+`,
+	);
+
+	const rawWithExt = new DefaultResourceLoader({
+		cwd,
+		agentDir,
+		settingsManager: SettingsManager.inMemory(),
+		builtinPackagePaths: getBuiltinPackagePaths(),
+		extensionFactories: [...defaultBuiltinExtensions],
+		disabledBuiltinExtensions: ["mcp"],
+		noSkills: true,
+		noPromptTemplates: true,
+		noThemes: true,
+		noContextFiles: true,
+	});
+	await rawWithExt.reload();
+	const loaderWithExt = await withMandatoryResourceLoader(rawWithExt, cwd, agentDir);
+	const before = await createHarness({ resourceLoader: loaderWithExt });
+	harnesses.push(before);
+	await runTurn(before);
+	assert.ok(before.session.getActiveToolNames().includes("deploy"));
+	assert.ok(before.session.getActiveToolNames().includes("subagent"));
+
+	rmSync(extPath);
+	const rawNoBuiltins = new DefaultResourceLoader({
+		cwd,
+		agentDir,
+		settingsManager: SettingsManager.inMemory(),
+		builtinPackagePaths: getBuiltinPackagePaths(),
+		extensionFactories: [...defaultBuiltinExtensions],
+		noBuiltinExtensions: true,
+		disabledBuiltinExtensions: ["mcp"],
+		noSkills: true,
+		noPromptTemplates: true,
+		noThemes: true,
+		noContextFiles: true,
+	});
+	await rawNoBuiltins.reload();
+	const loaderNoBuiltins = await withMandatoryResourceLoader(rawNoBuiltins, cwd, agentDir);
+	const after = await createHarness({
+		sessionManager: before.sessionManager,
+		resourceLoader: loaderNoBuiltins,
+	});
+	harnesses.push(after);
+	after.session.agent.state.messages = after.sessionManager.buildSessionContext().messages;
+
+	assert.deepEqual(
+		after.session.getToolStatus().missing.map((tool) => tool.name),
+		["deploy"],
 	);
 });
 

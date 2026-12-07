@@ -28,6 +28,7 @@ import {
 import { applyToolLoadout, isToolDeclarationHidden } from "./tool-loadout.js";
 import {
 	activatesOnRegistration,
+	isLeftOutByExtensionFlags,
 	isMcpToolName,
 	isRegisteredToolAllowed,
 	isRetiredToolName,
@@ -115,19 +116,10 @@ export function _getToolStatusWithoutGit(this: AgentSession): ToolStatusReport {
 	return toolStatusReport(this, undefined);
 }
 
-/**
- * Whether the run leaves extensions out on purpose, with `--no-extensions` or `--no-builtin-extensions`: tools its
- * session recorded then go unregistered by choice, so they are not reported missing.
- */
-function leavesOutExtensions(
-	snapshot: { readonly noExtensions?: boolean; readonly noBuiltinExtensions?: boolean } | undefined,
-): boolean {
-	return snapshot?.noExtensions === true || snapshot?.noBuiltinExtensions === true;
-}
-
 function toolStatusReport(session: AgentSession, git: GitToolStatus | undefined): ToolStatusReport {
 	const source = toolSelectionSource(session);
 	const modifiers = [...session._defaultToolModifiers];
+	const extensionSnapshot = session._resourceLoader.getInheritanceSnapshot?.();
 	return buildToolStatusReport({
 		tools: [...session._toolDefinitions.values()],
 		activeToolNames: session.getActiveToolNames(),
@@ -143,8 +135,7 @@ function toolStatusReport(session: AgentSession, git: GitToolStatus | undefined)
 			(name) =>
 				!isMcpToolName(name) &&
 				!isRetiredToolName(name) &&
-				(!leavesOutExtensions(session._resourceLoader.getInheritanceSnapshot?.()) ||
-					session._baseToolDefinitions.has(name)) &&
+				!isLeftOutByExtensionFlags(name, extensionSnapshot, session._baseToolDefinitions) &&
 				(!session._usesDefaultTools || applyToolModifiers([name], session._defaultToolModifiers).includes(name)),
 		),
 		git,

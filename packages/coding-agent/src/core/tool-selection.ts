@@ -4,6 +4,8 @@ import {
 	READ_MCP_RESOURCE_TOOL,
 } from "../extensions/mcp/resources.js";
 import type { SubagentChildPolicy } from "./extensions/types.ts";
+import { isMandatoryRuntimeTool } from "./mandatory-runtime-tools.ts";
+import { BUILTIN_PATH_PREFIX } from "./source-info.ts";
 
 export function createToolNameMatcher(entries: Iterable<string>): (name: string) => boolean {
 	const names = new Set<string>();
@@ -25,6 +27,42 @@ export function createToolNameMatcher(entries: Iterable<string>): (name: string)
 
 /** Tools that earlier releases registered and Atomic removed on purpose; a transcript that recorded one does not make it missing. */
 const RETIRED_TOOL_NAMES: ReadonlySet<string> = new Set(["workflow"]);
+
+const OPTIONAL_BUILTIN_EXTENSION_TOOLS: ReadonlyMap<string, string> = new Map([
+	["subagent", "subagents"],
+	["web_search", "web-access"],
+	["code_search", "web-access"],
+	["fetch_content", "web-access"],
+	["get_search_content", "web-access"],
+	["codemode", "codemode"],
+	["tool_search", "tool-search"],
+]);
+
+export function optionalBuiltinExtensionForTool(name: string): string | undefined {
+	return OPTIONAL_BUILTIN_EXTENSION_TOOLS.get(name);
+}
+
+export interface ExtensionLoadFlagsSnapshot {
+	readonly noExtensions?: boolean;
+	readonly noBuiltinExtensions?: boolean;
+	readonly disabledBuiltinExtensions?: readonly string[];
+	readonly additionalExtensionPaths?: readonly string[];
+}
+
+export function isLeftOutByExtensionFlags(
+	name: string,
+	snapshot: ExtensionLoadFlagsSnapshot | undefined,
+	baseToolNames: { has(toolName: string): boolean },
+): boolean {
+	if (!snapshot || baseToolNames.has(name) || isMandatoryRuntimeTool(name)) return false;
+	const builtinExtension = OPTIONAL_BUILTIN_EXTENSION_TOOLS.get(name);
+	if (builtinExtension !== undefined) {
+		if (snapshot.disabledBuiltinExtensions?.includes(builtinExtension)) return true;
+		if (snapshot.noBuiltinExtensions !== true) return false;
+		return !(snapshot.additionalExtensionPaths?.includes(`${BUILTIN_PATH_PREFIX}${builtinExtension}`) ?? false);
+	}
+	return snapshot.noExtensions === true;
+}
 
 export function isRetiredToolName(name: string): boolean {
 	return RETIRED_TOOL_NAMES.has(name);
