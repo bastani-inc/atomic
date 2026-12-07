@@ -199,7 +199,7 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 	/** How the session sees what is mounted: a controller that reports the image mounted at a folder, or one with no way to check. */
 	type Mounts = "controller" | "controller-without-check";
 
-	async function handlerFor(cwd: string, mounts: Mounts = "controller") {
+	async function handlerFor(cwd: string, mounts: Mounts = "controller", withGitWatching = true) {
 		const imageDir = tempDir("atomic-engine-folder-images-");
 		const agentDir = tempDir("atomic-engine-folder-agent-");
 		const mountController: SnapshotMountController = {
@@ -282,7 +282,9 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 			getSession: () => session,
 			rebindSession: async () => {},
 			output: () => {},
-			gitWatching: { pause: () => watching.push("pause"), resume: () => watching.push("resume") },
+			...(withGitWatching
+				? { gitWatching: { pause: () => watching.push("pause"), resume: () => watching.push("resume") } }
+				: {}),
 		});
 		return { handle, hooks, addedRanIn, lines, watching, quit, imagePath: join(imageDir, "worktree.img") };
 	}
@@ -421,5 +423,85 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 			if (after === "mounted, but its folder is gone") mkdirSync(folder);
 			process.chdir(startedIn);
 		}
+	});
+
+	test("a process that isn't the terminal UI's engine says why it refuses each", async () => {
+		const { folder } = worktree();
+		const { handle } = await handlerFor(folder);
+
+		assert.deepEqual(await handle({ id: "l", type: "leave_worktree_folder" }), {
+			id: "l",
+			type: "response",
+			command: "leave_worktree_folder",
+			success: false,
+			error: "Leaving the worktree folder requires an interactive host",
+		});
+		assert.deepEqual(await handle({ id: "r", type: "return_to_worktree_folder" }), {
+			id: "r",
+			type: "response",
+			command: "return_to_worktree_folder",
+			success: false,
+			error: "Returning to the worktree folder requires an interactive host",
+		});
+	});
+
+	test("an engine whose session has no snapshot worktree keeps watching git", async () => {
+		state.engine = true;
+		const { parent } = worktree();
+		const notAWorktree = join(parent, "not-a-worktree");
+		mkdirSync(notAWorktree);
+		const { handle, watching } = await handlerFor(notAWorktree);
+		process.chdir(notAWorktree);
+
+		assert.deepEqual(dataOf(await handle({ id: "l", type: "leave_worktree_folder" })), { left: false });
+		assert.deepEqual(watching, []);
+	});
+
+	test("an engine already outside its worktree stays put and keeps every shutdown hook", async () => {
+		state.engine = true;
+		const { parent, folder } = worktree();
+		const { handle, hooks, quit, imagePath } = await handlerFor(folder);
+		state.marker = { imagePath, chain: "c" };
+		state.mountedImage = imagePath;
+		process.chdir(parent);
+
+		assert.deepEqual(dataOf(await handle({ id: "l", type: "leave_worktree_folder" })), { left: false });
+		assert.equal(process.cwd(), parent);
+
+		state.mountedImage = undefined;
+		await quit();
+		assert.deepEqual([...hooks].sort(), ["added", "own"]);
+	});
+
+	test("after a save that didn't detach the worktree, the engine goes back without asking whether it is mounted", async () => {
+		state.engine = true;
+		const { folder, inside } = worktree();
+		const { handle, watching, imagePath } = await handlerFor(folder);
+		state.marker = { imagePath, chain: "c" };
+		state.mountedImage = imagePath;
+		process.chdir(inside);
+		assert.deepEqual(dataOf(await handle({ id: "l", type: "leave_worktree_folder" })), { left: true });
+
+		// Asked now, the mount would look gone: a save that didn't detach the worktree has nothing to check.
+		state.mountedImage = undefined;
+		assert.deepEqual(dataOf(await handle({ id: "r", type: "return_to_worktree_folder", detached: false })), {
+			returned: true,
+		});
+		assert.equal(process.cwd(), inside);
+		assert.deepEqual(watching, ["pause", "resume"]);
+	});
+
+	test("an engine with no git watching to stop still steps out of the worktree and back", async () => {
+		state.engine = true;
+		const { parent, folder, inside } = worktree();
+		const { handle, imagePath } = await handlerFor(folder, "controller", false);
+		state.marker = { imagePath, chain: "c" };
+		state.mountedImage = imagePath;
+		process.chdir(inside);
+
+		assert.deepEqual(dataOf(await handle({ id: "l", type: "leave_worktree_folder" })), { left: true });
+		assert.equal(process.cwd(), parent);
+		assert.deepEqual(dataOf(await handle({ id: "r", type: "return_to_worktree_folder" })), { returned: true });
+		assert.equal(process.cwd(), inside);
 	});
 });
