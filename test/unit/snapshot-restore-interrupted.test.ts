@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
 	chmodSync,
@@ -31,6 +31,7 @@ import {
 	readChainMarker,
 	readRestoreMarker,
 	resolveWorktreeStateDir,
+	tempOwnerName,
 	writeRestoreMarker,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import { localImageUntouched } from "../../packages/coding-agent/src/core/snapshots/restore.js";
@@ -685,6 +686,32 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 		assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, replacedAside);
 	});
 
+	test("a previous image written to while it was aside goes back after a failed mount, but isn't recorded as saved", async () => {
+		let failing = false;
+		let imageB = "";
+		const env = await behindHeadWorktree({
+			failMount: () => {
+				if (!failing) return false;
+				failing = false;
+				// A write to the previous image while it is aside: same size, same file, other bytes.
+				const [aside] = backupsBeside(imageB);
+				writeBlock(join(dirname(imageB), aside!), BLOCK * 3, 0x33);
+				return true;
+			},
+		});
+		imageB = env.imageB;
+		const recordedBefore = (await readChainMarker(env.stateDir))?.imageStamp;
+		failing = true;
+
+		const outcome = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+
+		assert.equal(outcome.status, "conversation-only");
+		assert.deepEqual(blockOf(env.imageB, BLOCK * 3), Buffer.alloc(BLOCK, 0x33));
+		assert.deepEqual(backupsBeside(env.imageB), []);
+		// The record still names the image as it was saved, not the image with the write.
+		assert.deepEqual((await readChainMarker(env.stateDir))?.imageStamp, recordedBefore);
+	});
+
 	test("a restore that can't detach the image after a failed mount removes nothing", async () => {
 		let failing = false;
 		let mountFailed = false;
@@ -1010,6 +1037,39 @@ describe("a released worktree's image never hides files written into its folder"
 		const forced = await restoreSnapshot({ cwd: workC, chain: CHAIN, force: true, ...env.common });
 		assert.equal(forced.status, "restored");
 		assert.equal(env.mount.mounted.has(resolve(workC)), true);
+	});
+});
+
+describe("temporary images a killed restore left beside the worktree's image", () => {
+	test("are removed by the next restore once the process that made them has ended, also in a folder of the caller's choosing", async () => {
+		const env = await behindHeadWorktree();
+		const tag = (await tempOwnerName()).split("-")[1]!;
+		const ended = spawnSync(process.execPath, ["-e", ""]).pid!;
+		// An image path the caller names, in a folder of the image folder that isn't a worktree's own.
+		const folder = join(env.common.snapshots.imageDir, "chosen");
+		mkdirSync(folder, { recursive: true });
+		const leftovers = [
+			`.atomic-restore-stage-${ended}-${tag}-left.img`,
+			`.atomic-restore-discard-${ended}-${tag}-left.img`,
+		];
+		const kept = [
+			// Its process still runs.
+			`.atomic-restore-stage-${process.pid}-${tag}-running.img`,
+			// Named like one, but not a restore's.
+			`${ended}-${tag}-someone-elses.img`,
+		];
+		for (const name of [...leftovers, ...kept]) writeFileSync(join(folder, name), "left behind");
+
+		const done = await restoreSnapshot({
+			cwd: join(env.root, "work-c"),
+			chain: CHAIN,
+			imagePath: join(folder, "worktree.img"),
+			...env.common,
+		});
+
+		assert.equal(done.status, "restored", done.status === "conversation-only" ? done.message : "");
+		for (const name of leftovers) assert.equal(existsSync(join(folder, name)), false, name);
+		for (const name of kept) assert.equal(existsSync(join(folder, name)), true, name);
 	});
 });
 

@@ -25,8 +25,8 @@ const race: {
 	beforeChainMarkerWrite?: () => void;
 	/** Runs right after restore deletes the file at `path`. */
 	afterUnlinkOf?: { readonly path: string; readonly run: () => void };
-	/** Answers restore's next look at `path` with an error of this code, after `run`. */
-	failLstatOf?: { readonly path: string; readonly code: string; readonly run: () => void };
+	/** Answers restore's next look at `path` (after `skip` more) with an error of this code, after `run`. */
+	failLstatOf?: { readonly path: string; readonly code: string; readonly run: () => void; skip?: number };
 } = {};
 
 vi.mock("node:fs/promises", async (original) => {
@@ -61,7 +61,9 @@ vi.mock("node:fs/promises", async (original) => {
 		},
 		async lstat(path: string, options?: Parameters<typeof fs.lstat>[1]) {
 			const failing = race.failLstatOf;
-			if (failing && String(path) === failing.path) {
+			if (failing && String(path) === failing.path && (failing.skip ?? 0) > 0) {
+				failing.skip = (failing.skip ?? 0) - 1;
+			} else if (failing && String(path) === failing.path) {
 				race.failLstatOf = undefined;
 				failing.run();
 				throw Object.assign(new Error(`${failing.code}: can't look at ${path}`), { code: failing.code });
@@ -377,6 +379,33 @@ describe("a restore that must put the worktree's image back only puts back and m
 		assert.ok(readFileSync(aside[0]!).equals(original), "the previous image is unchanged");
 		assert.equal(existsSync(env.imageB), false, "nothing was moved into the path");
 		assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, aside[0]);
+	});
+
+	test("writes flushed as the worktree detaches keep it, and an image that then can't be looked at isn't mounted again", async () => {
+		const env = await behindHeadWorktree();
+		const unmount = env.mount.controller.unmount.bind(env.mount.controller);
+		env.mount.controller.unmount = async (context) => {
+			await unmount(context);
+			// The detach flushes a write into the image; the restore then looks at the image's path to find it and to
+			// check it, and the look that decides whether to mount it again fails.
+			writeFileSync(env.imageB, readFileSync(env.imageB));
+			race.failLstatOf = { path: env.imageB, code: "EACCES", run: () => {}, skip: 2 };
+		};
+
+		const error = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }).then(
+			() => assert.fail("the restore went ahead"),
+			(caught: unknown) => caught,
+		);
+
+		assert.ok(error instanceof SnapshotError && error.code === "chain-conflict", String(error));
+		assert.ok(
+			error.message.startsWith(
+				`Local worktree image "${env.imageB}" had uncommitted writes flushed on unmount or changed during staging; keeping local files unchanged.`,
+			),
+			error.message,
+		);
+		assert.equal(env.mount.mounted.has(resolve(env.workB)), false);
+		assert.notEqual(await readRestoreMarker(env.stateDir), undefined);
 	});
 
 	test("after a failed mount, the previous image goes back but a file that replaces it before the mount isn't mounted", async () => {

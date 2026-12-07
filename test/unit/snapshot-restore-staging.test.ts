@@ -29,6 +29,7 @@ import {
 	type SnapshotRestoreProgress,
 	saveSnapshot,
 	snapshotHead,
+	writeChainMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import {
 	BLOCK,
@@ -96,6 +97,31 @@ function imageIdentity(imagePath: string): { readonly bytes: Buffer; readonly in
 }
 
 describe("restore stages and verifies before replacing the worktree image", () => {
+	test("mounts the new image in a folder it prepares first, and passes the mount no host record when there is none", async () => {
+		const env = await savedChain();
+		const mountC = env.sandbox.mount("c");
+		// Like mount(8), the stand-in mount needs the folder to exist; preparing the mount point makes it.
+		const mount = env.mock.controller.mount.bind(env.mock.controller);
+		let mounted: Record<string, unknown> = {};
+		env.mock.controller.mount = async (context) => {
+			if (!existsSync(context.mountPoint)) throw new Error(`mount point ${context.mountPoint} does not exist`);
+			mounted = { ...context };
+			await mount(context);
+		};
+		env.mock.controller.prepareMountPoint = async (mountPoint) => {
+			mkdirSync(mountPoint, { recursive: true });
+		};
+
+		const restored = await restoreSnapshot({ cwd: mountC, chain: CHAIN, ...env.common });
+
+		assert.equal(restored.status, "restored", restored.status === "conversation-only" ? restored.message : "");
+		assert.equal(mounted.mountPoint, mountC);
+		assert.deepEqual(
+			["expect", "generation", "chain"].filter((key) => key in mounted),
+			[],
+		);
+	});
+
 	test("keeps the current image when the built image doesn't hash to what the generation recorded", async () => {
 		const env = await savedChain();
 		const mountB = env.sandbox.mount("b");
@@ -537,6 +563,102 @@ describe("a worktree with unsaved changes is mounted again before a restore refu
 	});
 });
 
+describe("a restore of a newer generation into a released worktree", () => {
+	test("refuses files written into its folder since it was released, saying so, and mounts nothing", async () => {
+		const env = await savedChain();
+		const mountB = env.sandbox.mount("b");
+		const woke = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
+		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+		writeImageBlock(env.imageA, BLOCK * 5, 0xbb);
+		assert.equal((await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common })).saved, true);
+		// Released: the image is detached, and a program then writes into the bare folder.
+		env.mock.mounted.delete(mountB);
+		writeFileSync(join(mountB, "late.txt"), "written after the release");
+		const callsBefore = env.mock.calls.length;
+
+		const error = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common }).then(
+			() => assert.fail("the restore went ahead"),
+			(caught: unknown) => caught,
+		);
+
+		assert.ok(isSnapshotError(error) && error.code === "target-not-empty", String(error));
+		assert.equal(
+			error.message,
+			`The worktree folder "${mountB}" has files that were written after the worktree was released (late.txt); mounting ` +
+				"its image again would hide them, and they aren't in any snapshot. Move them out of the folder, then open the " +
+				"session or run the restore again, or pass `force: true` to mount over them anyway.",
+		);
+		assert.deepEqual(env.mock.calls.slice(callsBefore), []);
+	});
+});
+
+describe("a restore of a mounted worktree onto an image path that holds nothing yet", () => {
+	test("keeps a file that appears at that path while the old image is detached, and mounts nothing there", async () => {
+		const env = await savedChain();
+		const mountB = env.sandbox.mount("b");
+		await mountFolderOlderThanRestore(mountB);
+		const woke = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
+		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+		writeImageBlock(env.imageA, BLOCK * 5, 0xbb);
+		assert.equal((await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common })).saved, true);
+		const elsewhere = join(dirname(woke.imagePath), "elsewhere.img");
+		const unmount = env.mock.controller.unmount.bind(env.mock.controller);
+		env.mock.controller.unmount = async (context) => {
+			await unmount(context);
+			writeFileSync(elsewhere, "another program's file");
+		};
+
+		const error = await restoreSnapshot({ cwd: mountB, chain: CHAIN, imagePath: elsewhere, ...env.common }).then(
+			() => assert.fail("the restore went ahead"),
+			(caught: unknown) => caught,
+		);
+
+		assert.ok(isSnapshotError(error) && error.code === "chain-conflict", String(error));
+		assert.equal(
+			error.message,
+			`A local file appeared at "${elsewhere}" during restore staging; keeping it unchanged. Pass \`force: true\` ` +
+				`to replace it. "${mountB}" isn't mounted again, because "${elsewhere}" isn't the image that was mounted there.`,
+		);
+		assert.equal(readFileSync(elsewhere, "utf8"), "another program's file");
+		assert.equal(env.mock.mounted.has(mountB), false);
+	});
+});
+
+describe("a rollback from a worktree whose record isn't the chain's head", () => {
+	test("is refused when the record names another generation, snapshot or manifest than the head, and nothing moves", async () => {
+		const variants: [string, (head: { generation: number; snapshotId: string; manifestSha256: string }) => object][] =
+			[
+				["an older generation of the head's snapshot", (head) => ({ generation: head.generation - 1 })],
+				["another snapshot at the head's generation", () => ({ snapshotId: "snap-not-the-head" })],
+				["another manifest of the head's snapshot", () => ({ manifestSha256: "0".repeat(64) })],
+			];
+		for (const [what, recordOf] of variants) {
+			const env = await savedChain();
+			writeImageBlock(env.imageA, BLOCK * 5, 0xbb);
+			assert.equal((await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common })).saved, true, what);
+			const head = (await snapshotHead({ cwd: env.mountA, chain: CHAIN, ...env.common })).head!;
+			const stateDir = await stateDirOf(env.sandbox, env.mountA);
+			const recorded = (await readChainMarker(stateDir))!;
+			await writeChainMarker(stateDir, {
+				...recorded,
+				...recordOf({
+					generation: head.generation,
+					snapshotId: head.snapshotId,
+					manifestSha256: recorded.manifestSha256,
+				}),
+			});
+
+			const error = await rollbackSnapshot({ cwd: env.mountA, chain: CHAIN, generation: 1, ...env.common }).then(
+				() => assert.fail(`the rollback went ahead (${what})`),
+				(caught: unknown) => caught,
+			);
+			assert.ok(isSnapshotError(error) && error.code === "chain-conflict", `${what}: ${String(error)}`);
+			assert.equal(error.conflict, "head-advanced", what);
+			assert.equal((await snapshotHead({ cwd: env.mountA, chain: CHAIN, ...env.common })).head?.generation, 2, what);
+		}
+	});
+});
+
 describe("restore protects local work", () => {
 	test("refuses to discard unsaved edits unless forced", async () => {
 		const env = await savedChain();
@@ -875,12 +997,30 @@ describe("restore of a worktree that is already current", () => {
 		const callsBefore = env.mock.calls.length;
 		const opened = await restoreSnapshotInternal({ cwd: mountB, chain: CHAIN, allowOverwrite: false, ...env.common });
 		assert.equal(opened.status, "current");
+		if (opened.status !== "current") throw new Error("unreachable");
 		assert.deepEqual(env.mock.calls.slice(callsBefore), [`mount:${mountB}`]);
+		// It can't say it mounted the worktree again: the controller couldn't say it wasn't mounted.
+		assert.equal(opened.mountedAgain, undefined);
 		// An explicit restore can tell neither whether it is mounted nor whether its files changed: it refuses.
 		await assert.rejects(
 			restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common }),
 			(error) => isSnapshotError(error) && error.code === "chain-conflict",
 		);
+	});
+
+	test("a controller that only names the image mounted at a folder says the worktree was mounted again", async () => {
+		const env = await savedChain();
+		const controller = env.mock.controller;
+		delete controller.isMounted;
+		controller.mountedImagePath = async (mountPoint) => env.mock.mounted.get(mountPoint);
+		env.mock.mounted.delete(env.mountA);
+
+		const again = await restoreSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+
+		assert.equal(again.status, "current");
+		if (again.status !== "current") throw new Error("unreachable");
+		assert.deepEqual(again.mountedAgain, { unsavedChanges: false });
+		assert.equal(env.mock.mounted.get(env.mountA), env.imageA);
 	});
 
 	test("an explicit restore over a worktree with no record of its files refuses and touches nothing, and --force restores it", async () => {
