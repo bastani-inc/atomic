@@ -23,9 +23,13 @@ import {
 	dataObjectKey,
 	gcLockObjectKey,
 	openSnapshotObjectStore,
+	registerSnapshotObjectStoreProvider,
 	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
+	type SnapshotObjectStore,
+	SnapshotStoreError,
 	sha256Bytes,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
+import { LocalSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/local.js";
 import {
 	initSnapshotWorktree,
 	platformImageFormat,
@@ -228,6 +232,48 @@ function inProcessMountController(): SnapshotMountController {
 			return mounted.has(mountPoint);
 		},
 	};
+}
+
+/** The words of a read that file storage throttles after a head update, as `throttleReadsAfterHeadUpdate` makes it. */
+const READS_THROTTLED =
+	"The storage throttled the read. Atomic gave up after 3 tries, waiting between them; the last one was throttled too.";
+
+/**
+ * File storage that, from the next head update on, throttles every read until `on` is set to false, as a cloud store
+ * that starts throttling right after a fork publishes its chain does.
+ */
+function throttleReadsAfterHeadUpdate(): { on: boolean } {
+	const reads = { on: true, headUpdated: false };
+	const unregister = registerSnapshotObjectStoreProvider("file", (parsed) => {
+		const local = new LocalSnapshotObjectStore((parsed as { readonly rootDir: string }).rootDir, parsed.canonicalUrl);
+		return new Proxy(local, {
+			get(target, property) {
+				if (property === "compareAndSwapHead") {
+					return async (...args: Parameters<SnapshotObjectStore["compareAndSwapHead"]>) => {
+						const swapped = await target.compareAndSwapHead(...args);
+						reads.headUpdated = true;
+						return swapped;
+					};
+				}
+				if (reads.on && reads.headUpdated && ["getHead", "get", "head", "getToFile"].includes(String(property))) {
+					return async () => {
+						throw new SnapshotStoreError({
+							code: "throttled",
+							storageUrl: local.url,
+							operation: String(property),
+							summary: "The storage throttled the read",
+							hint: "Atomic gave up after 3 tries, waiting between them; the last one was throttled too.",
+							retryable: true,
+						});
+					};
+				}
+				const value = Reflect.get(target, property, target) as unknown;
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		}) as SnapshotObjectStore;
+	});
+	cleanups.push(async () => unregister());
+	return reads;
 }
 
 /** The stand-in mount helper for a workspace made for one: its images and slots are the workspace's helper folders. */
@@ -1331,6 +1377,42 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 		assert.deepEqual(
 			json<{ generations: { generation: number }[] }>(
 				await cli(ws, ["list", "--json", "--chain", chain], { env }),
+			).generations.map((g) => g.generation),
+			[1],
+		);
+	});
+
+	test("a fork whose new chain is published but whose files can't then be read names the chain, and the restore it suggests runs", async () => {
+		const ws = newWorkspace("atomic-cli-fork-published-", { forMountHelper: true });
+		const helper = await startMountHelper(ws);
+		const env = { ...ws.env, ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_MOUNT_HELPER: helper.path };
+		const storage = ["--storage", ws.storageUrl];
+		const a = await initWorktree(ws, ws.cwd, "c1", helper);
+		writeImageBlock(a.imagePath, 4096 * 2, 0x91);
+		assert.equal((await cli(ws, ["save", ...storage], { env })).code, 0);
+		const reads = throttleReadsAfterHeadUpdate();
+
+		const into = ws.worktree("wt-b");
+		const refused = await cli(ws, ["fork", "--from-chain", "c1", "--chain", "c2", "--into", into, ...storage], {
+			env,
+		});
+		assert.equal(refused.code, 1);
+		assert.deepEqual(refused.out, []);
+		const restore = `atomic snapshots restore --snapshots --chain c2 --into ${quoteShellWord(into)} --storage ${quoteShellWord(ws.storageUrl)}`;
+		assert.match(
+			refused.err[0]!,
+			exactly(
+				`${escapeRegExp("Error (throttled): Forked chain c1 generation 1 to the new chain c2 (")}snap-[0-9a-f]+` +
+					`${escapeRegExp(`), but its files couldn't be put in ${into}: ${READS_THROTTLED} Fix that, then run \`${restore}\`.`)}`,
+			),
+		);
+
+		reads.on = false;
+		const restored = await cli(ws, ["restore", "--snapshots", "--chain", "c2", "--into", into, ...storage], { env });
+		assert.equal(restored.code, 0, restored.err.join("\n"));
+		assert.deepEqual(
+			json<{ generations: { generation: number }[] }>(
+				await cli(ws, ["list", "--json", "--chain", "c2", ...storage], { env }),
 			).generations.map((g) => g.generation),
 			[1],
 		);

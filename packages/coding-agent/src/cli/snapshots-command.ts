@@ -1098,7 +1098,7 @@ export function endQuietlyWhenReaderCloses(stream: NodeJS.WritableStream & { des
  * `atomic snapshots restore --force`. On the command line, name only the flag, and only for a command that takes it,
  * and suggest the command that was run, with `--force`.
  */
-function commandLineText(message: string, typedArgs: readonly string[]): string {
+function commandLineText(message: string, typedArgs: readonly string[], ranIn: string): string {
 	// A host command is spelled `host VERB`.
 	const subcommand = (typedArgs[0] === "host" ? typedArgs[1] : typedArgs[0]) ?? "";
 	let text =
@@ -1146,7 +1146,7 @@ function commandLineText(message: string, typedArgs: readonly string[]): string 
 			() => suggested,
 		);
 	}
-	return withTypedStorageOptions(text, typedArgs);
+	return withTypedStorageOptions(text, typedArgs, ranIn);
 }
 
 /** The options that pick the storage, keys and mount helper a command works with. */
@@ -1172,27 +1172,43 @@ const SUGGESTED_COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
 
 /**
  * `text` with each `atomic snapshots save`, `restore`, `fork` or `list` command it suggests given the storage options
- * the person typed (`typedArgs`) that the command takes, so it works with the same storage. A suggested command that
- * already names one of them is left as it is.
+ * the person typed (`typedArgs`) that the command takes, so it works with the same storage from any folder: a path
+ * typed relative to `ranIn`, the folder the command ran in, is given in full. An option the suggested command already
+ * names keeps its value there.
  */
-function withTypedStorageOptions(text: string, typedArgs: readonly string[]): string {
+function withTypedStorageOptions(text: string, typedArgs: readonly string[], ranIn: string): string {
+	// A fork reads its settings, and so the credential and key files typed relative, in the folder it forks into.
+	const subcommand = (typedArgs[0] === "host" ? typedArgs[1] : typedArgs[0]) ?? "";
+	const into = typedArgs.indexOf("--into");
+	const filesFrom =
+		subcommand === "fork" && into > 0 && typedArgs[into + 1] !== undefined
+			? resolve(ranIn, typedArgs[into + 1]!)
+			: ranIn;
 	const typed: string[][] = [];
 	for (let i = 0; i < typedArgs.length; i++) {
 		const arg = typedArgs[i]!;
+		const value = typedArgs[i + 1];
 		if (arg === "--snapshots") typed.push([arg]);
-		else if ((STORAGE_OPTIONS as readonly string[]).includes(arg) && typedArgs[i + 1] !== undefined) {
-			typed.push([arg, typedArgs[i + 1]!]);
+		else if ((STORAGE_OPTIONS as readonly string[]).includes(arg) && value !== undefined) {
+			typed.push([
+				arg,
+				arg.startsWith("--mount-helper")
+					? resolve(ranIn, value)
+					: arg.endsWith("-file")
+						? resolveSnapshotLocalPath(value, filesFrom)
+						: value,
+			]);
 			i += 1;
 		}
 	}
 	if (typed.length === 0) return text;
 	return text.replace(
-		/\x60atomic snapshots (save|restore|fork|list)((?: [^\x60]*)?)\x60/gu,
+		new RegExp(String.raw`\x60atomic snapshots (save|restore|fork|list)((?: ${ENGINE_QUOTED_WORD})*)\x60`, "gu"),
 		(command, verb: string, rest: string) => {
 			const takes = SUGGESTED_COMMAND_OPTIONS[verb]!;
-			const words = rest.split(" ");
-			if (takes.some((option) => words.includes(option))) return command;
-			const added = typed.filter(([option]) => takes.includes(option!)).flat();
+			// A quoted word is a value, never an option, whatever it holds.
+			const words: readonly string[] = rest.match(new RegExp(ENGINE_QUOTED_WORD, "gu")) ?? [];
+			const added = typed.filter(([option]) => takes.includes(option!) && !words.includes(option!)).flat();
 			if (added.length === 0) return command;
 			return `${command.slice(0, -1)} ${added.map((word) => quoteShellWord(word)).join(" ")}\``;
 		},
@@ -1333,10 +1349,10 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 				? stoppedError(stoppedBy)
 				: withThrottledAdvice(error, hostVerb !== undefined ? HOST_VERBS.get(hostVerb)?.[0] : args[0]);
 		const payload = errorPayload(failure);
-		const message = commandLineText(payload.message, args);
+		const message = commandLineText(payload.message, args, context.cwd);
 		if (args.includes("--json-events")) out(JSON.stringify({ type: "result", error: { ...payload, message } }));
 		else if (args.includes("--json")) out(JSON.stringify({ error: { ...payload, message } }, null, 2));
-		else errOut(errorLine(payload.code, commandLineText(humanMessage(failure, payload.message), args)));
+		else errOut(errorLine(payload.code, commandLineText(humanMessage(failure, payload.message), args, context.cwd)));
 		return stoppedBy !== undefined ? STOP_EXIT_CODE[stoppedBy] : 1;
 	} finally {
 		signals.off("SIGTERM", onStopSignal);
@@ -1360,7 +1376,7 @@ async function runSnapshotsSubcommand(
 	const out = context.stdout ?? ((line: string) => console.log(line));
 	const errOut = context.stderr ?? ((line: string) => console.error(line));
 	const subcommand = args[0];
-	const cliText = (message: string): string => commandLineText(message, typedArgs);
+	const cliText = (message: string): string => commandLineText(message, typedArgs, ranIn);
 	/** JSON output, with every `message` in command-line words. */
 	const cliJson = (value: unknown): string =>
 		JSON.stringify(
@@ -2669,7 +2685,12 @@ async function runSnapshotsSubcommand(
 				? { saved: false, omitted: [], error: toSnapshotError(context.signal.reason), ms: saved.ms }
 				: saved;
 		if (jsonEvents) {
-			out(JSON.stringify({ type: "result", ...(JSON.parse(JSON.stringify(report)) as object) }));
+			out(
+				JSON.stringify(
+					{ type: "result", ...(JSON.parse(JSON.stringify(report)) as object) },
+					(key, field: unknown) => (key === "message" && typeof field === "string" ? cliText(field) : field),
+				),
+			);
 			return report.saved ? 0 : 1;
 		}
 		if (asJson) {

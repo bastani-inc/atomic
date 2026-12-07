@@ -326,13 +326,78 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			"creds/ci host.json",
 		]);
 		assert.equal(refused.code, 1);
-		const storage = `--storage s3://team-bucket/snaps --credential-file ${credentials}`;
+		// The suggested commands name the credential file in full, so they work from any folder; the restore to force is
+		// the one that was run, from the folder it ran in.
+		const storage = `--storage s3://team-bucket/snaps --credential-file ${quoteShellWord(join(tempDir, "creds/ci host.json"))}`;
 		assert.equal(
 			refused.stderr,
 			`Error (chain-conflict): "${worktree}" already holds generation 2 of chain "a", and it has unsaved changes; nothing was restored, and its files are as they were. ` +
 				`Run \`atomic snapshots save --worktree ${folder} --chain a ${storage}\` to keep them in this chain, ` +
 				`\`atomic snapshots fork --new-chain --worktree ${folder} ${storage}\` to keep them on a new chain, ` +
-				`or \`atomic snapshots restore --chain a --into ${folder} ${storage} --force\` to discard them and restore generation 2.`,
+				`or \`atomic snapshots restore --chain a --into ${folder} --storage s3://team-bucket/snaps --credential-file ${credentials} --force\` ` +
+				"to discard them and restore generation 2.",
+		);
+	});
+
+	it("a suggested command over a folder whose quoted name has a backtick or an option's name gets the storage options after the folder", async () => {
+		for (const name of ["wt `b` $(c)", "wt --storage elsewhere"]) {
+			const worktree = join(tempDir, name);
+			const folder = `'${worktree}'`;
+			restore.outcome = new SnapshotError({
+				code: "chain-conflict",
+				message: `"${worktree}" already holds generation 2 of chain "a", and it has unsaved changes; nothing was restored, and its files are as they were. Run \`atomic snapshots save --worktree ${folder} --chain a\` to keep them in this chain, \`atomic snapshots fork --new-chain --worktree ${folder}\` to keep them on a new chain, or \`atomic snapshots restore --force --into ${folder}\` (force: true) to discard them and restore generation 2.`,
+			});
+			const refused = await run([
+				"restore",
+				"--chain",
+				"a",
+				"--into",
+				worktree,
+				"--storage",
+				"s3://team-bucket/snaps",
+			]);
+			assert.equal(refused.code, 1);
+			assert.ok(
+				refused.stderr.includes(
+					`Run \`atomic snapshots save --worktree ${folder} --chain a --storage s3://team-bucket/snaps\` to keep them in this chain, ` +
+						`\`atomic snapshots fork --new-chain --worktree ${folder} --storage s3://team-bucket/snaps\` to keep them on a new chain,`,
+				),
+				refused.stderr,
+			);
+		}
+	});
+
+	it("a fork that published its chain but couldn't put the files in the folder suggests the restore with the fork's storage and credential file", async () => {
+		const into = join(tempDir, "forked");
+		restore.forkOutcomes = [
+			new SnapshotError({
+				code: "throttled",
+				retryable: true,
+				message:
+					`Forked chain c1 generation 3 to the new chain c2 (s1), but its files couldn't be put in ${into}: The storage throttled the request. ` +
+					`Fix that, then run \`atomic snapshots restore --snapshots --chain c2 --into ${quoteShellWord(into)}\`.`,
+			}),
+		];
+		const refused = await run([
+			"fork",
+			"--from-chain",
+			"c1",
+			"--chain",
+			"c2",
+			"--into",
+			into,
+			"--storage",
+			"s3://team-bucket/snaps",
+			"--credential-file",
+			"creds/ci host.json",
+		]);
+		assert.equal(refused.code, 1);
+		// A fork reads its settings in the folder it forks into, so a credential file typed relative is that folder's.
+		assert.equal(
+			refused.stderr,
+			`Error (throttled): Forked chain c1 generation 3 to the new chain c2 (s1), but its files couldn't be put in ${into}: ` +
+				`The storage throttled the request. Fix that, then run \`atomic snapshots restore --snapshots --chain c2 --into ${quoteShellWord(into)} ` +
+				`--storage s3://team-bucket/snaps --credential-file ${quoteShellWord(join(into, "creds/ci host.json"))}\`.`,
 		);
 	});
 
@@ -349,13 +414,34 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		];
 		const refused = await run(["save", "--chain", "c1", "--storage", "s3://team-bucket/snaps"]);
 		assert.equal(refused.code, 1);
-		assert.equal(
-			refused.stderr,
-			'Error (throttled): S3 throttled requests while updating "heads/c1.json" under s3://team-bucket/snaps (SlowDown). ' +
-				"Atomic gave up after 3 tries, waiting between them; the last one was throttled too. Atomic sent the update that " +
-				'makes generation 4 the head of chain "c1", but can\'t tell whether the storage took it. Run ' +
-				"`atomic snapshots list --chain c1 --storage s3://team-bucket/snaps` to see, before you run the command again.",
-		);
+		const words =
+			'S3 throttled requests while updating "heads/c1.json" under s3://team-bucket/snaps (SlowDown). ' +
+			"Atomic gave up after 3 tries, waiting between them; the last one was throttled too. Atomic sent the update that " +
+			'makes generation 4 the head of chain "c1", but can\'t tell whether the storage took it. Run ' +
+			"`atomic snapshots list --chain c1 --storage s3://team-bucket/snaps` to see, before you run the command again.";
+		assert.equal(refused.stderr, `Error (throttled): ${words}`);
+
+		// A host's JSON events end with the same words.
+		restore.saveOutcomes = [
+			{ saved: false, omitted: [], error: unconfirmedHeadUpdateError(throttled, "c1", 4), ms: 1 },
+		];
+		const events = await run([
+			"host",
+			"save",
+			"--json-events",
+			"--chain",
+			"c1",
+			"--storage",
+			"s3://team-bucket/snaps",
+		]);
+		assert.equal(events.code, 1);
+		const result = JSON.parse(events.stdout.split("\n").at(-1)!) as {
+			type: string;
+			error: { code: string; message: string };
+		};
+		assert.equal(result.type, "result");
+		assert.equal(result.error.code, "throttled");
+		assert.equal(result.error.message, words);
 	});
 
 	it("a refused restore over a folder whose name has shell characters suggests a command that quotes it, with `$&` kept literal", async () => {
