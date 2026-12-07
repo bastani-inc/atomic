@@ -331,25 +331,42 @@ test("SQL replace and delete remove search text before reusing a session ID (#36
 	});
 });
 
+/**
+ * Characters of each listed session's first message and summary: about 260,000 a row, so a listing page of
+ * `SESSION_READ_PAGE_CHARS` (1,048,576) holds four of the 200 sessions and the listing reads 50 pages.
+ */
+const WIDE_FIRST_MESSAGE_CHARS = 60_000;
+const WIDE_SUMMARY_CHARS = 200_000;
+
 test("SQL light listing bounds its key scan by size and fetches wide columns per page (#5250)", async () => {
 	// On this thread, where the test's `length` reaches SQLite.
 	await withCallerThreadSqliteDatabase(async ({ database }) => {
 		const store = await SqlSessionStore.open(database);
 		const sessions = 200;
+		await database.exec("PRAGMA synchronous=OFF");
 		for (let index = 0; index < sessions; index++) {
 			const id = `s-${String(index).padStart(4, "0")}`;
 			await store.create({ ...header, id }, [
-				message(`${id}-m`, "x".repeat(60_000)),
+				message(`${id}-m`, "x"),
 				{
 					type: "session_summary",
 					id: `${id}-sum`,
 					parentId: `${id}-m`,
 					timestamp: header.createdAt,
-					summary: "y".repeat(200_000),
+					summary: "y",
 					summarizedThroughId: `${id}-m`,
 				},
 			]);
 		}
+		// A light listing sizes its pages and builds its summaries from the sessions table's columns alone, so only the two
+		// wide ones are widened, to what a message and a summary of these lengths store there. Saving every session's entries
+		// and search text at full width took most of this test's time on Windows.
+		await database.run(
+			`UPDATE ${renderStorageIdentifiers("sessions", SESSION_TABLES).sessions}
+				SET first_message = json_quote(printf('%.*c', ?, 'x')), summary = json_quote(printf('%.*c', ?, 'y'))`,
+			WIDE_FIRST_MESSAGE_CHARS,
+			WIDE_SUMMARY_CHARS,
+		);
 		let longLengths = 0;
 		const configured = new WeakSet<DatabaseSync>();
 		const prepare = DatabaseSync.prototype.prepare;
