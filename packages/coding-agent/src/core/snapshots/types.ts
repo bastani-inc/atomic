@@ -746,7 +746,7 @@ export type SnapshotSaveReport =
 			readonly lowDiskSpace?: SnapshotImageDiskSpace;
 			/**
 			 * Present when Atomic kept no copy of this save to diff the next save against, because the disk under the
-			 * worktree's image folder hadn't room for it on top of what the image may still take (`neededBytes`): the next
+			 * worktree's image folder didn't have room for it on top of what the image may still take (`neededBytes`): the next
 			 * save stores the whole worktree again as a diff against the base. `copyBytes` is the room keeping the copy
 			 * needed: the size of a new copy, or, for the copy kept since the last save, the bytes this save changed. Only
 			 * where the image folder can't clone files.

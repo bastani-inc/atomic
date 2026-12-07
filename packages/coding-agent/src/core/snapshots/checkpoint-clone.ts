@@ -176,7 +176,7 @@ export type KeptCopyAdvance =
  *
  * The binding is removed before anything is written, and written again for `head` only once the copy holds its image and
  * is flushed, so a stop or failure partway leaves no binding and the next save is full. The copy is never written while
- * a binding names it: when the binding can't be removed, nothing is changed. It leaves no copy, and says why, when the disk under the state folder hasn't room for what it
+ * a binding names it: when the binding can't be removed, nothing is changed. It leaves no copy, and says why, when the disk under the state folder doesn't have room for what it
  * would write on top of what the live image may still take (see {@link measureImageHostSpace}). Never throws.
  */
 export async function advanceKeptCopy(options: {
