@@ -1,17 +1,20 @@
 import OpenAI, { type APIError } from "openai";
+import { hasUnreadErrorBody } from "../utils/provider-waits/timeout.ts";
 import { getRetryAfterMs } from "../utils/retry-hints.ts";
 
-export function openAIIdempotencyConflictCode(error: unknown): "idempotency_conflict" | undefined {
-	if (
-		error instanceof Error &&
-		"status" in error &&
-		error.status === 409 &&
-		"code" in error &&
-		error.code === "idempotency_conflict"
-	) {
-		return error.code;
-	}
-	return undefined;
+/**
+ * An OpenAI HTTP 409 that is an Idempotency-Key conflict: its body names `idempotency_conflict`, or the request was sent
+ * with a key and its error body came too late for the bounded wait to read, so nothing says otherwise (`inferred`). A
+ * 409 whose body was read and names another error, or none, is not one.
+ */
+export function openAIIdempotencyConflict(
+	error: unknown,
+	sentIdempotencyKey: boolean,
+): { readonly code: "idempotency_conflict"; readonly inferred: boolean } | undefined {
+	if (!(error instanceof Error) || !("status" in error) || error.status !== 409) return undefined;
+	if ("code" in error && error.code === "idempotency_conflict") return { code: error.code, inferred: false };
+	const unread = sentIdempotencyKey && "headers" in error && hasUnreadErrorBody(error.headers);
+	return unread ? { code: "idempotency_conflict", inferred: true } : undefined;
 }
 
 /**

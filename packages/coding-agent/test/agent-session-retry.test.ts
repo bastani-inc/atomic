@@ -41,6 +41,22 @@ type SessionWithExtensionEmitHook = {
 	_emitExtensionEvent: (event: AgentEvent) => Promise<void>;
 };
 
+/** A response body that sends `text` only after `delayMs`, or never if the reader gives up first. */
+function bodyAfter(text: string, delayMs: number): ReadableStream<Uint8Array> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	return new ReadableStream({
+		start(controller) {
+			timer = setTimeout(() => {
+				controller.enqueue(new TextEncoder().encode(text));
+				controller.close();
+			}, delayMs);
+		},
+		cancel() {
+			clearTimeout(timer);
+		},
+	});
+}
+
 describe("AgentSession retry", () => {
 	let session: AgentSession;
 	let tempDir: string;
@@ -173,9 +189,11 @@ describe("AgentSession retry", () => {
 	});
 
 	it.each([
-		["reuses the idempotency key through provider and agent retries, but not the next prompt", false],
-		["goes straight to the fallback after an idempotency conflict", true],
-	] as const)("%s (#6794)", async (_behavior, conflict) => {
+		["reuses the idempotency key through provider and agent retries, but not the next prompt", "none"],
+		["goes straight to the fallback after an idempotency conflict", "in time"],
+		["goes straight to the fallback after an idempotency conflict whose body arrives too late to read", "late"],
+	] as const)("%s (#6794)", async (_behavior, conflictBody) => {
+		const conflict = conflictBody !== "none";
 		const baseUrl = "https://idempotent.example/v1";
 		const modelsPath = join(tempDir, "models.json");
 		await writeFileEnsuringDir(
@@ -203,13 +221,11 @@ describe("AgentSession retry", () => {
 				model: JSON.parse(String(init?.body)).model,
 			});
 			if (conflict && requests.length === 2) {
-				return new Response(
-					'{"error":{"code":"idempotency_conflict","message":"The original request already completed"}}',
-					{
-						status: 409,
-						headers: { "content-type": "application/json", "retry-after-ms": "1" },
-					},
-				);
+				const body = '{"error":{"code":"idempotency_conflict","message":"The original request already completed"}}';
+				return new Response(conflictBody === "late" ? bodyAfter(body, 60_000) : body, {
+					status: 409,
+					headers: { "content-type": "application/json", "retry-after-ms": "1" },
+				});
 			}
 			if (requests.length <= 2) {
 				return new Response('{"error":{"message":"server overloaded"}}', {
