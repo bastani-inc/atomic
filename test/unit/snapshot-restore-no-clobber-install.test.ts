@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -309,6 +310,48 @@ describe("a restore installs the new image only where nothing else is at its pat
 				`\`atomic snapshots restore --force --into ${worktree}\` (force: true) to discard them and restore generation 2.`,
 		);
 	});
+
+	test("a folder put at the image's path while the restore staged is refused as not a regular file", async () => {
+		const env = await behindHead();
+		const controller = env.common.snapshots.mountController;
+		const unmount = controller.unmount.bind(controller);
+		controller.unmount = async (request) => {
+			await unmount(request);
+			rmSync(env.imageB);
+			mkdirSync(env.imageB);
+		};
+		const error = await refusal(restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }));
+		assert.equal(error.code, "chain-conflict");
+		assert.equal(error.retryable, false);
+		assert.equal(error.message, `Target image path "${env.imageB}" is not a regular file; refusing to overwrite it.`);
+		assert.deepEqual(readdirSync(env.imageB), []);
+	});
+
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"an image path that can't be looked at once the worktree is detached is refused, and the worktree mounted again",
+		async () => {
+			const env = await behindHead();
+			const folder = dirname(env.imageB);
+			const controller = env.common.snapshots.mountController;
+			const unmount = controller.unmount.bind(controller);
+			controller.unmount = async (request) => {
+				await unmount(request);
+				chmodSync(folder, 0o000);
+			};
+			try {
+				const error = await refusal(restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }));
+				assert.equal(error.code, "chain-conflict");
+				assert.equal(error.retryable, false);
+				assert.ok(
+					error.message.startsWith(`Cannot stat target image "${env.imageB}" before swap: EACCES`),
+					error.message,
+				);
+				assert.equal(mountedByFolder.get(resolve(env.workB)), resolve(env.imageB));
+			} finally {
+				chmodSync(folder, 0o700);
+			}
+		},
+	);
 
 	test("forced, it replaces the existing image there", async () => {
 		const env = await behindHead();
