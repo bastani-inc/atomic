@@ -204,7 +204,7 @@ If your host runs worktrees in virtual machines, restore a generation into a vir
    atomic snapshots host restore --attach-disk --chain CHAIN_ID --image HELPER_IMAGE_DIR/IMAGE_ID.img --expect RECORD_FILE --expect-generation GENERATION --json
    ```
 
-   Confirm that the output has `"status": "restored"` and `attachedDisk.resumesFromMemory`.
+   Confirm that the output has `attachedDisk.resumesFromMemory` and `"status": "restored"`, or `"status": "current"` when the image already held that generation.
 
 Replace `IMAGE_ID` with the name your helper gave the virtual machine's disk image. The other placeholders are as in [Run the host steps from the CLI](#run-the-host-steps-from-the-cli).
 
