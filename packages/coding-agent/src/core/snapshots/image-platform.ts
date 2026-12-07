@@ -651,7 +651,7 @@ function mapHelperError(op: string, code: string | undefined, message: string | 
 	if (code === "bad-generation") {
 		return new SnapshotError({ code: "chain-conflict", message: detail, retryable: false });
 	}
-	// The image holds more data than the helper digests: any machine's helper refuses it, unlike a full disk here.
+	// The image holds more data than the helper digests: a helper with the same limit refuses it anywhere, unlike a full disk.
 	if (code === "image-too-large") {
 		return new SnapshotError({ code: "image-over-limit", message: detail, retryable: false });
 	}
