@@ -2,8 +2,13 @@ import type net from "node:net";
 import { Socket } from "node:net";
 import { intercomMessageBytes } from "../message-size.js";
 import { isAgentRecipient } from "../recipient-purpose.js";
+import {
+	HELD_SEND_GRACE_MS,
+	RECIPIENT_SAVE_MAX_WAIT_MS,
+	SEND_RESPONSE_TIMEOUT_MS,
+} from "../retry-policy.js";
 import { resolveSessionTarget, resolveSessionTargetByHostSessionId } from "../session-target.js";
-import type { Message, SessionInfo } from "../types.js";
+import type { BrokerMessage, Message, SessionInfo } from "../types.js";
 import {
 	type DepartedChildrenJournal,
 	departureKey,
@@ -14,6 +19,7 @@ import {
 import {
 	type EndedChildMessages,
 	type EndedChildWakeBudget,
+	ENDED_QUEUE_LOCK_WAIT_MS,
 	markMaybeDelivered,
 	type PersistedWakeChainEvidence,
 	type WakeChainEvidence,
@@ -80,6 +86,176 @@ export function endedQueueLoadWaitMs(env: NodeJS.ProcessEnv = process.env): numb
 	const value = env[ENDED_QUEUE_LOAD_WAIT_ENV];
 	const parsed = value === undefined || value.trim() === "" ? Number.NaN : Number(value);
 	return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= MAX_TIMER_MS ? parsed : ENDED_QUEUE_LOAD_WAIT_MS;
+}
+
+/** Ended-child queue wait phases that may extend a capable sender's `PendingSendRegistry` timeout via `send_held`. */
+export type EndedQueueHoldPhase = "restore" | "count" | "persist";
+
+/**
+ * Default hard ceiling on `send_held` extensions issued while a send waits on the durable ended-child queue. Covers
+ * default load (5 s) + count (2 s) + lock (5 s) + downstream send budget (10 s) with headroom while ensuring no client
+ * waits forever. Longer test overrides lift the cap only to fit their configured waits, up to
+ * {@link RECIPIENT_SAVE_MAX_WAIT_MS}.
+ */
+export const ENDED_QUEUE_SEND_HOLD_MAX_MS = 30_000;
+/**
+ * How long a durable `store.add()` waits before emitting a `"persist"` `send_held` frame when the sender still has at
+ * least `ENDED_QUEUE_LOCK_WAIT_MS + HELD_SEND_GRACE_MS` left: normal fast writes finish inside this delay with zero
+ * extra wire traffic.
+ */
+export const ENDED_QUEUE_PERSIST_HOLD_DELAY_MS = 4_000;
+
+/** Hard total `send_held` bound from send receipt, honoring configured wait overrides up to {@link RECIPIENT_SAVE_MAX_WAIT_MS}. */
+export function endedQueueSendHoldCapMs(
+	loadWaitMs = endedQueueLoadWaitMs(),
+	openWaitMs = endedQueueOpenWaitMs(),
+): number {
+	const safeLoad = Number.isFinite(loadWaitMs) && loadWaitMs > 0 ? loadWaitMs : ENDED_QUEUE_LOAD_WAIT_MS;
+	const safeOpen = Number.isFinite(openWaitMs) && openWaitMs > 0 ? openWaitMs : ENDED_QUEUE_OPEN_WAIT_MS;
+	const needed = safeLoad + safeOpen + ENDED_QUEUE_LOCK_WAIT_MS + SEND_RESPONSE_TIMEOUT_MS;
+	return Math.min(RECIPIENT_SAVE_MAX_WAIT_MS, Math.max(ENDED_QUEUE_SEND_HOLD_MAX_MS, needed));
+}
+
+interface EndedQueueSendHoldState {
+	readonly startedAt: number;
+	clientDeadlineAt: number;
+	readonly heldPhases: Set<EndedQueueHoldPhase>;
+	persistTimer?: ReturnType<typeof setTimeout>;
+	settled: boolean;
+}
+
+type SendHeldFrame = Extract<BrokerMessage, { type: "send_held" }>;
+
+/**
+ * Issues bounded `send_held` keepalive frames while a send waits inside the durable ended-child queue pipeline
+ * (`restore`, `count`, `persist`): at most once per phase, only when the broker is actually holding and extending the
+ * client's deadline, only to clients advertising `awaitRestoringRecipient: true`, and strictly bounded by
+ * {@link endedQueueSendHoldCapMs} so a client never waits forever.
+ */
+export class EndedQueueSendHold {
+	private readonly states = new WeakMap<SendClientMessage, EndedQueueSendHoldState>();
+	private readonly activeTimers = new Set<ReturnType<typeof setTimeout>>();
+
+	constructor(
+		private readonly write: (socket: net.Socket, frame: SendHeldFrame) => void,
+		private readonly now: () => number = () => performance.now(),
+		private readonly capMs: () => number = () => endedQueueSendHoldCapMs(),
+		private readonly persistDelayMs = ENDED_QUEUE_PERSIST_HOLD_DELAY_MS,
+	) {}
+
+	/** Record when the broker first received `clientMessage`, so total hold duration is measured from receipt. */
+	track(clientMessage: SendClientMessage): void {
+		if (this.states.has(clientMessage)) return;
+		const receivedAt = this.now();
+		this.states.set(clientMessage, {
+			startedAt: receivedAt,
+			clientDeadlineAt: receivedAt + SEND_RESPONSE_TIMEOUT_MS,
+			heldPhases: new Set(),
+			settled: false,
+		});
+	}
+
+	private stateOf(clientMessage: SendClientMessage): EndedQueueSendHoldState {
+		let state = this.states.get(clientMessage);
+		if (state === undefined) {
+			const receivedAt = this.now();
+			state = {
+				startedAt: receivedAt,
+				clientDeadlineAt: receivedAt + SEND_RESPONSE_TIMEOUT_MS,
+				heldPhases: new Set(),
+				settled: false,
+			};
+			this.states.set(clientMessage, state);
+		}
+		return state;
+	}
+
+	/**
+	 * Emit at most one `send_held` frame for `phase` when `clientMessage` supports it and extending covers `waitMs`
+	 * plus downstream processing within the hard total bound. Returns `true` iff a `send_held` frame was written.
+	 */
+	holdPhase(
+		socket: net.Socket,
+		clientMessage: SendClientMessage,
+		messageId: string,
+		attemptId: string | undefined,
+		phase: EndedQueueHoldPhase,
+		waitMs: number,
+	): boolean {
+		if (clientMessage.awaitRestoringRecipient !== true || messageId.length === 0) return false;
+		if (socket.destroyed || socket.writableEnded) return false;
+		const state = this.stateOf(clientMessage);
+		if (state.settled || state.heldPhases.has(phase)) return false;
+		const now = this.now();
+		const capAt = state.startedAt + this.capMs();
+		const remainingToCap = capAt - now - HELD_SEND_GRACE_MS;
+		if (remainingToCap <= 0) return false;
+		const downstreamMs = phase === "persist" ? HELD_SEND_GRACE_MS : SEND_RESPONSE_TIMEOUT_MS;
+		const boundedWaitMs = Number.isFinite(waitMs) && waitMs > 0 ? waitMs : 0;
+		const desiredDeadline = Math.min(capAt, now + boundedWaitMs + downstreamMs);
+		if (desiredDeadline <= state.clientDeadlineAt) return false;
+		const timeoutMs = Math.min(
+			Math.max(1, Math.ceil(desiredDeadline - now - HELD_SEND_GRACE_MS)),
+			Math.floor(remainingToCap),
+		);
+		if (timeoutMs <= 0) return false;
+		state.heldPhases.add(phase);
+		state.clientDeadlineAt = Math.max(state.clientDeadlineAt, now + timeoutMs + HELD_SEND_GRACE_MS);
+		this.write(socket, {
+			type: "send_held",
+			messageId,
+			...(attemptId === undefined ? {} : { attemptId }),
+			timeoutMs,
+		});
+		return true;
+	}
+
+	/**
+	 * Guard an in-flight durable `store.add()` (`kept` promise): extends immediately if earlier waits left less than
+	 * `ENDED_QUEUE_LOCK_WAIT_MS + HELD_SEND_GRACE_MS`, otherwise arms one unref'd timer at {@link persistDelayMs} so
+	 * fast writes emit zero extra frames while slow disk commits still extend once within the hard total bound.
+	 * Returns a cleanup callback that MUST be called when `kept` settles.
+	 */
+	beginPersist(
+		socket: net.Socket,
+		clientMessage: SendClientMessage,
+		messageId: string,
+		attemptId: string | undefined,
+	): () => void {
+		if (clientMessage.awaitRestoringRecipient !== true || messageId.length === 0) return () => {};
+		if (socket.destroyed || socket.writableEnded) return () => {};
+		const state = this.stateOf(clientMessage);
+		if (state.settled) return () => {};
+		const finish = (): void => {
+			state.settled = true;
+			if (state.persistTimer !== undefined) {
+				clearTimeout(state.persistTimer);
+				this.activeTimers.delete(state.persistTimer);
+				state.persistTimer = undefined;
+			}
+		};
+		if (this.holdPhase(socket, clientMessage, messageId, attemptId, "persist", ENDED_QUEUE_LOCK_WAIT_MS)) {
+			return finish;
+		}
+		if (state.heldPhases.has("persist") || state.persistTimer !== undefined) return finish;
+		const now = this.now();
+		if (state.startedAt + this.capMs() - now - HELD_SEND_GRACE_MS <= 0) return finish;
+		const timer = setTimeout(() => {
+			this.activeTimers.delete(timer);
+			if (state.persistTimer === timer) state.persistTimer = undefined;
+			this.holdPhase(socket, clientMessage, messageId, attemptId, "persist", ENDED_QUEUE_LOCK_WAIT_MS);
+		}, this.persistDelayMs);
+		timer.unref?.();
+		state.persistTimer = timer;
+		this.activeTimers.add(timer);
+		return finish;
+	}
+
+	/** Clear all pending persist-hold timers on broker shutdown. */
+	clear(): void {
+		for (const timer of this.activeTimers) clearTimeout(timer);
+		this.activeTimers.clear();
+	}
 }
 
 /** What a queued message's sender is told while its `queued` answer still waits for the message to be kept. */
@@ -367,6 +543,7 @@ export class DurableEndedQueue {
 	private loading: Promise<void> | undefined;
 	private restoreState: RestoreState = { phase: "idle" };
 	private restoreTimer: ReturnType<typeof setTimeout> | undefined;
+	private restoreDeadlineAt: number | undefined;
 	private readonly early = new Map<string, EarlyOutcome | undefined>();
 	/** Failures kept for senders that were not connected, by the sender's return address (or session id). */
 	private readonly kept = new Map<string, Map<string, KeptFailure>>();
@@ -398,6 +575,13 @@ export class DurableEndedQueue {
 		return this.restoreState.phase === "ready";
 	}
 
+	/** Remaining bounded wait for the active restore barrier (`identifying_targets`/`loading`), in milliseconds. */
+	restoreRemainingMs(now = performance.now()): number {
+		if (this.restoreState.phase === "idle" || this.restoreState.phase === "ready") return 0;
+		if (this.restoreDeadlineAt === undefined) return endedQueueLoadWaitMs();
+		return Math.max(0, this.restoreDeadlineAt - now);
+	}
+
 	/**
 	 * Decide, once, which store keeps the queue; resolves when decided, within {@link ENDED_QUEUE_OPEN_WAIT_MS} of what
 	 * the store needs before it can open (routing's start with a shared `storage`, the store's code with the local one),
@@ -421,6 +605,7 @@ export class DurableEndedQueue {
 			const state = this.restoreState;
 			const waiting = state.phase === "idle" || state.phase === "ready" ? [] : state.deferred;
 			this.restoreState = { phase: "ready" };
+			this.restoreDeadlineAt = undefined;
 			try {
 				runRestore?.();
 			} finally {
@@ -492,6 +677,7 @@ export class DurableEndedQueue {
 			// One bound covers both `store.targets()` and `store.load()`: past loadWaitMs, fall back to
 			// ready and release every held send so a slow or hung store never causes client send timeouts.
 			const loadWaitMs = endedQueueLoadWaitMs();
+			this.restoreDeadlineAt = performance.now() + loadWaitMs;
 			const restoreTimer = setTimeout(() => {
 				if (this.restoreTimer === restoreTimer) this.restoreTimer = undefined;
 				if (this.restoreState.phase === "identifying_targets" || this.restoreState.phase === "loading") {

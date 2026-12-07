@@ -41,6 +41,8 @@ export const ENDED_CHILD_OWNER_RETURN_MS = RESTORING_RECIPIENT_HOLD_MS;
  * machine (`KNOWN_SESSION_RETENTION_MS`). Back, its count starts again; while it is connected they wait with no limit.
  */
 export const ENDED_CHILD_OWNER_AWAY_MAX_MS = 7 * 24 * 60 * 60 * 1000;
+/** How long a durable ended-child queue write waits for another process's write lock before failing. */
+export const ENDED_QUEUE_LOCK_WAIT_MS = 5_000;
 /** The most bytes of messages queued for one subagent that ended; a message beyond it is refused. */
 export const ENDED_CHILD_QUEUE_BYTES_MAX = 32 * 1024 * 1024;
 /** The most bytes of messages queued for subagents that ended, across the broker. */

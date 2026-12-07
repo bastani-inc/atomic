@@ -8,7 +8,12 @@ import {
 	type SqliteRow,
 	validateStoragePrefix,
 } from "@bastani/atomic/storage";
-import { ENDED_CHILD_QUEUE_BYTES_TOTAL_MAX, EndedChildQueueFullError } from "./ended-child-wakes.js";
+import {
+	ENDED_CHILD_QUEUE_BYTES_TOTAL_MAX,
+	ENDED_QUEUE_LOCK_WAIT_MS,
+	EndedChildQueueFullError,
+} from "./ended-child-wakes.js";
+export { ENDED_QUEUE_LOCK_WAIT_MS };
 import type { IntercomBrokerStateOptions } from "./multinode-state-store.js";
 import { ensureBrokerSchema, withBrokerSchemaCatalog } from "./sql-schema.js";
 
@@ -207,9 +212,6 @@ function rowOf(row: QueueRow): EndedQueueRow {
 		...(Number(row.dispatched) === 1 ? { dispatched: true as const } : {}),
 	};
 }
-
-/** How long a write waits for another process's write lock (on a timer, never blocking the event loop) before it fails. */
-export const ENDED_QUEUE_LOCK_WAIT_MS = 5_000;
 
 /**
  * The most bytes the local file may take: a backstop, should the caps' count of what it keeps ever be wrong. Four times
