@@ -61,6 +61,7 @@ import {
 	accountModelListUnreadable,
 	readingAccountModelList,
 	refusedWithoutModelList,
+	retryAccountModelLists,
 	withoutGuessedModels,
 } from "./account-model-list.ts";
 import { AuthStorage as DefaultAuthStorage } from "./auth-storage.ts";
@@ -800,6 +801,21 @@ export class ModelRuntime implements Models {
 	 */
 	[withoutGuessedModels]<TModel extends AnyModel>(models: readonly TModel[]): readonly TModel[] {
 		return this.withoutModels(models, (failure) => !failure.local);
+	}
+
+	/**
+	 * A failed read of an account model list is never kept: the next turn, picker or model listing reads the list again
+	 * through this, over the network, and the first read that succeeds restores the provider's models.
+	 */
+	async [retryAccountModelLists](providerIds?: readonly string[], signal?: AbortSignal): Promise<boolean> {
+		const failed = [...this.accountListReads.keys()].filter(
+			(providerId) =>
+				(providerIds === undefined || providerIds.map(normalizeProviderId).includes(providerId)) &&
+				this.accountListFailure(providerId) !== undefined,
+		);
+		if (failed.length === 0) return false;
+		await this.refresh({ providers: failed, allowNetwork: true, ...(signal ? { signal } : {}) });
+		return true;
 	}
 
 	/** A failed refused request for `model` that a list Atomic couldn't fetch may explain, with that said in its message. */

@@ -153,8 +153,9 @@ When Atomic has no list from your account, or reading one fails, it handles each
 
 - Before Atomic first tries to read the list (such as an offline first start), the full built-in catalog and any cached models remain visible.
 - If Copilot refuses the token (`HTTP 400`, `401`, `403`, or `404`), earlier saved lists stay intact and nothing is hidden.
-- If Atomic can't fetch the list (such as `HTTP 503` or no network), a list saved earlier keeps deciding. Without one, the built-in models stay available to choose, but Atomic doesn't pick one by itself: a turn without a chosen model stops and asks you to choose one, and if Copilot refuses a model you chose, the error names the unfetched list as the likely cause.
+- If Atomic can't fetch the list (such as `HTTP 503` or no network), a list saved earlier keeps deciding. Without one, the built-in models stay available to choose, but Atomic doesn't pick one by itself: a turn without a chosen model stops and asks you to choose one, and if Copilot refuses a model you chose, the error names the unread list as the likely cause.
 - If Atomic can't save the list on your machine (such as `EPERM` on a folder), a list saved earlier keeps deciding. Without one, Atomic offers none of Copilot's built-in models, and a turn on one of them stops with an error that names the file or folder, the operating system error, and the fix.
+- A failed read is never kept: your next message, opening `/model`, and `atomic --list-models` read the list again, and the first read that succeeds restores your account's models without a restart.
 - Models defined in `models.json` are never hidden.
 - Tokens supplied only with `COPILOT_GITHUB_TOKEN`, `--api-key`, environment-variable references, or shell commands don't maintain saved filter lists; save the token with `/login github-copilot` (**Use an API key**) to enable per-account filtering.
 

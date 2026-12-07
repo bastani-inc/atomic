@@ -2,6 +2,7 @@ import type { AgentMessage } from "@bastani/atomic-agent-core";
 import type { ImageContent, TextContent } from "@bastani/atomic-ai/compat";
 import { processImage } from "../utils/image-process.ts";
 import { accountModelListError, accountModelListProblems } from "./account-model-list.ts";
+import { readAccountModelListsAgain } from "./account-model-list-turn.ts";
 import { AgentSessionBusyError } from "./agent-session-busy-error.ts";
 import { holdsTurnsForDetachedResults } from "./agent-session-detached-tools.ts";
 import {
@@ -597,6 +598,10 @@ async function promptInternal(this: AgentSession, text: string, options?: Prompt
 		// Flush context-only messages deferred until the previous turn's tool results were appended.
 		await this._flushPendingBashMessages();
 		await this._flushPendingCustomMessages();
+
+		// A failed account model list read is never kept: read the list again before deciding what this turn runs on.
+		await readAccountModelListsAgain(this);
+		assertCurrent();
 
 		// Validate model
 		if (!this.model) {
