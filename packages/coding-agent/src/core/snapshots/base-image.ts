@@ -1038,12 +1038,24 @@ async function buildCompactBaseBlob(
 }> {
 	const native = loadNativeBlockdiff();
 	const rawBdiffPath = join(tempDir, `base-compact-${randomUUID()}.bdiff`);
-	const created = await native.blockdiffCreate({
-		bdiffOutput: rawBdiffPath,
-		...("fd" in source ? { targetFd: source.fd } : { targetFile: source.path }),
-		engine: "auto",
-		verify: true,
-	});
+	// A base is at most 1 TiB: an image that grew past that since it was hashed is refused before the pack reads it.
+	const created = await native
+		.blockdiffCreate({
+			bdiffOutput: rawBdiffPath,
+			...("fd" in source ? { targetFd: source.fd } : { targetFile: source.path }),
+			engine: "auto",
+			verify: true,
+			maxTargetBytes: MAX_BASE_IMAGE_BYTES,
+		})
+		.catch((error: unknown) => {
+			if ((error as { readonly code?: unknown } | undefined)?.code !== "TARGET_TOO_LARGE") throw error;
+			throw new SnapshotError({
+				code: "image-too-large",
+				message: `The base image grew past 1 TiB (${MAX_BASE_IMAGE_BYTES} bytes) while it was packed, so no base was published.`,
+				retryable: false,
+				cause: error,
+			});
+		});
 	const compactRawSha256 = created.bdiffSha256 ?? (await sha256FileStreaming(rawBdiffPath, signal)).sha256;
 	const compactRawBytes = created.bdiffFileBytes;
 

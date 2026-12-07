@@ -386,6 +386,7 @@ pub fn create_diff_content(
 	explicit_base_size: Option<u64>,
 	reported_engine: CaptureEngine,
 	verify: bool,
+	max_target_bytes: Option<u64>,
 ) -> Result<CreateResult, BlockdiffError> {
 	let mut target = open_for_sequential_scan(target_path).map_err(|err| {
 		BlockdiffError::io(format!("Failed to open target file '{}'", target_path.display()), err)
@@ -399,6 +400,7 @@ pub fn create_diff_content(
 		explicit_base_size,
 		reported_engine,
 		verify,
+		max_target_bytes,
 	)
 }
 
@@ -415,6 +417,7 @@ pub fn create_diff_content_from_file(
 	explicit_base_size: Option<u64>,
 	reported_engine: CaptureEngine,
 	verify: bool,
+	max_target_bytes: Option<u64>,
 ) -> Result<CreateResult, BlockdiffError> {
 	let target_meta = target.metadata().map_err(|err| {
 		BlockdiffError::io(format!("Failed to stat '{}'", target_path.display()), err)
@@ -429,6 +432,8 @@ pub fn create_diff_content_from_file(
 	if target_size > i64::MAX as u64 {
 		return Err(BlockdiffError::invalid_input("target file size exceeds i64::MAX"));
 	}
+	// The diff reads the target only up to this size, so a limit checked here bounds every read.
+	BlockdiffError::check_target_size(target_size, max_target_bytes)?;
 	target.seek(SeekFrom::Start(0)).map_err(|err| {
 		BlockdiffError::io(format!("Failed to seek '{}'", target_path.display()), err)
 	})?;

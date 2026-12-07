@@ -412,6 +412,8 @@ export interface BlockdiffCreateOptions {
   baseSize?: number
   /** When true, read back and SHA-256 hash the generated `.bdiff` before publishing it. */
   verify?: boolean
+  /** When set, a target larger than this many bytes is refused with code `TARGET_TOO_LARGE` before any of it is read. */
+  maxTargetBytes?: number
 }
 
 /** Result returned by [`blockdiff_create`]. */

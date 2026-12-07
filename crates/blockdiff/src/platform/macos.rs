@@ -163,6 +163,7 @@ mod tests {
 			base_block_hashes: None,
 			base_size: None,
 			verify: true,
+			max_target_bytes: None,
 		})
 		.unwrap();
 		assert_eq!(created.engine, CaptureEngine::Content);
@@ -187,6 +188,7 @@ mod tests {
 			base_block_hashes: None,
 			base_size: None,
 			verify: false,
+			max_target_bytes: None,
 		})
 		.unwrap_err();
 		assert_eq!(err.code(), "UNSUPPORTED");

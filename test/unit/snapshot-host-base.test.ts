@@ -341,6 +341,43 @@ describe("publishing a base from a read-only descriptor", () => {
 		},
 		10_000,
 	);
+
+	// The image grows, sparsely, right before it is packed: after its size was checked and it was hashed.
+	test.skipIf(process.platform === "win32")(
+		"refuses an image that grows past 1 TiB as it is packed, before the pack reads it",
+		async ({ signal }) => {
+			const sandbox = createSnapshotSandbox("atomic-host-base-");
+			const image = writeBuilderImage(sandbox);
+			const store = await openStore(sandbox);
+			const native = loadNativeBlockdiff();
+			const create = native.blockdiffCreate;
+			native.blockdiffCreate = ((...args: Parameters<typeof create>) => {
+				truncateSync(image.path, 2 ** 40 + 4096);
+				return create(...args);
+			}) as typeof create;
+			try {
+				await assert.rejects(
+					publishSnapshotBaseFromDescriptor(store, {
+						fd: openReadOnly(image.path),
+						tempDir: join(sandbox.root, "tmp"),
+						compression: "none",
+						format: "xfs-raw",
+						signal,
+					}),
+					(error) =>
+						isSnapshotError(error) &&
+						error.code === "image-too-large" &&
+						error.message ===
+							"The base image grew past 1 TiB (1099511627776 bytes) while it was packed, so no base was published." &&
+						error.retryable === false,
+				);
+			} finally {
+				native.blockdiffCreate = create;
+			}
+			assert.equal(existsSync(join(sandbox.storeDir, "data")), false);
+		},
+		10_000,
+	);
 });
 
 describe("fetching the base a host expects", () => {

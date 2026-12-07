@@ -690,6 +690,7 @@ pub fn create_diff_metadata(
 	base_path: Option<&Path>,
 	require_shared_with_base: bool,
 	verify: bool,
+	max_target_bytes: Option<u64>,
 ) -> Result<CreateResult, BlockdiffError> {
 	let mut target = File::open(target_path).map_err(|err| {
 		BlockdiffError::io(format!("Failed to open target file '{}'", target_path.display()), err)
@@ -702,12 +703,14 @@ pub fn create_diff_metadata(
 		base_path,
 		require_shared_with_base,
 		verify,
+		max_target_bytes,
 		global_probe_cache(),
 	)
 }
 
 /// Same as [`create_diff_metadata`], operating on an already-open `target` descriptor without
 /// reopening any path (safe for read-only root-owned clones received over `SCM_RIGHTS`).
+#[allow(clippy::too_many_arguments)]
 pub fn create_diff_metadata_from_file(
 	bdiff_output: &Path,
 	target: &mut File,
@@ -716,6 +719,7 @@ pub fn create_diff_metadata_from_file(
 	base_path: Option<&Path>,
 	require_shared_with_base: bool,
 	verify: bool,
+	max_target_bytes: Option<u64>,
 ) -> Result<CreateResult, BlockdiffError> {
 	create_diff_metadata_from_file_with_cache(
 		bdiff_output,
@@ -725,6 +729,7 @@ pub fn create_diff_metadata_from_file(
 		base_path,
 		require_shared_with_base,
 		verify,
+		max_target_bytes,
 		global_probe_cache(),
 	)
 }
@@ -748,6 +753,7 @@ pub(crate) fn create_diff_metadata_cold_for_test(
 		base_path,
 		require_shared_with_base,
 		verify,
+		None,
 		&Mutex::new(HashMap::new()),
 	)
 }
@@ -761,6 +767,7 @@ fn create_diff_metadata_from_file_with_cache(
 	base_path: Option<&Path>,
 	require_shared_with_base: bool,
 	verify: bool,
+	max_target_bytes: Option<u64>,
 	cache: &ProbeCache,
 ) -> Result<CreateResult, BlockdiffError> {
 	let target_meta = target.metadata().map_err(|err| {
@@ -776,6 +783,8 @@ fn create_diff_metadata_from_file_with_cache(
 	if target_size > i64::MAX as u64 {
 		return Err(BlockdiffError::invalid_input("target file size exceeds i64::MAX"));
 	}
+	// The diff reads the target only up to this size, so a limit checked here bounds every read.
+	BlockdiffError::check_target_size(target_size, max_target_bytes)?;
 
 	let target_fs = statfs_fd(target.as_raw_fd(), target_path)?;
 	let check_metadata = |facts: &ProbeFacts| {
