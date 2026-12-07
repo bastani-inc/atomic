@@ -297,16 +297,15 @@ export abstract class RpcClientApi {
 			}),
 		);
 	}
-	async rollbackSnapshot(options: {
-		readonly generation?: number;
-		readonly snapshotId?: string;
-		readonly chain?: string;
-	}): Promise<import("../../core/snapshots/types.js").SnapshotRestoreReport> {
+	async rollbackSnapshot(
+		options: { readonly chain?: string } & import("../../core/snapshots/types.js").SnapshotRollbackTarget,
+	): Promise<import("../../core/snapshots/types.js").SnapshotRestoreReport> {
 		return this.data(
 			await this.request({
 				type: "rollback_snapshot",
-				...(options.generation === undefined ? {} : { generation: options.generation }),
-				...(options.snapshotId === undefined ? {} : { snapshotId: options.snapshotId }),
+				...(options.generation === undefined
+					? { snapshotId: options.snapshotId }
+					: { generation: options.generation }),
 				...(options.chain === undefined ? {} : { chain: options.chain }),
 			}),
 		);

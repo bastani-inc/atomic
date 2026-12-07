@@ -16,8 +16,15 @@ export const byGeneration: RollbackSnapshotOptions = { cwd: "/work/repo", genera
 export const bySnapshot: RollbackSnapshotOptions = { cwd: "/work/repo", snapshotId: "snap-1" };
 // @ts-expect-error a rollback no longer takes `to`
 export const oldTo: RollbackSnapshotOptions = { cwd: "/work/repo", to: 1 };
+// @ts-expect-error a rollback names its target
+export const noTarget: RollbackSnapshotOptions = { cwd: "/work/repo" };
+// @ts-expect-error a rollback names one target, not two
+export const twoTargets: RollbackSnapshotOptions = { cwd: "/work/repo", generation: 1, snapshotId: "snap-1" };
 
 type RollbackCommand = Extract<RpcCommand, { type: "rollback_snapshot" }>;
 export const rpcByGeneration: RollbackCommand = { type: "rollback_snapshot", generation: 1 };
+export const rpcBySnapshot: RollbackCommand = { type: "rollback_snapshot", snapshotId: "snap-1" };
 // @ts-expect-error rollback_snapshot no longer takes `to`
 export const rpcOldTo: RollbackCommand = { type: "rollback_snapshot", to: 1 };
+// @ts-expect-error rollback_snapshot names its target
+export const rpcNoTarget: RollbackCommand = { type: "rollback_snapshot" };

@@ -1013,14 +1013,29 @@ export interface ListSnapshotsOptions {
 	readonly signal?: AbortSignal;
 }
 
-export interface RollbackSnapshotOptions {
+/**
+ * The generation a rollback goes to: exactly one of `generation` or `snapshotId`, as a fork names its source. Both or
+ * neither, or a value of the wrong type, is refused with `invalid-setting` before anything else runs.
+ */
+export type SnapshotRollbackTarget =
+	| {
+			/** The generation on the chain to roll back (or forward) to. */
+			readonly generation: number;
+			readonly snapshotId?: never;
+	  }
+	| {
+			/** The snapshot ID on the chain to roll back (or forward) to. */
+			readonly snapshotId: string;
+			readonly generation?: never;
+	  };
+
+export type RollbackSnapshotOptions = RollbackSnapshotBaseOptions & SnapshotRollbackTarget;
+
+/** The options of {@link RollbackSnapshotOptions} other than its target. */
+export interface RollbackSnapshotBaseOptions {
 	readonly cwd: string;
 	/** The chain to use; takes precedence over `snapshots.chain`. */
 	readonly chain?: string;
-	/** The generation on this chain to roll back (or forward) to. Give this or `snapshotId`, not both. */
-	readonly generation?: number;
-	/** The snapshot ID on this chain to roll back (or forward) to. Give this or `generation`, not both. */
-	readonly snapshotId?: string;
 	readonly into?: string;
 	readonly imagePath?: string;
 	readonly expect?: unknown;

@@ -1089,8 +1089,11 @@ export function createRpcCommandHandler({
 					const report = await rollbackSnapshot({
 						cwd: runtimeHost.services.cwd,
 						chain: command.chain ?? rpcSnapshotsOverride.chain ?? sdkOptions?.chain ?? session.sessionId,
-						...(command.generation === undefined ? {} : { generation: command.generation }),
-						...(command.snapshotId === undefined ? {} : { snapshotId: command.snapshotId }),
+						// The command came over the wire untyped: rollbackSnapshot checks it names one well-typed target.
+						...({
+							generation: command.generation,
+							snapshotId: command.snapshotId,
+						} as import("../../core/snapshots/types.js").SnapshotRollbackTarget),
 						agentDir: runtimeHost.services.agentDir,
 						snapshots: { ...(sdkOptions ?? {}), ...(rpcSnapshotsOverride ?? {}) },
 					});
