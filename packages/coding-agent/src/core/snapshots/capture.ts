@@ -4341,7 +4341,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		});
 		await clearPendingSaveMarker(stateDir);
 		await registerMountBinding(config.imageDir, mountPoint, worktreeId, config);
-		// Only now, with the head published, does this save's copy become the one the next save diffs against.
+		// Only now, with the head published, does this save's copy become the one the next save diffs against. One diff
+		// against the base needs no other layer; a layer needs those its parent's check found.
+		const layersCheckedAt = stacked && lowerLayersCheckedAt !== undefined ? lowerLayersCheckedAt : createdAt;
 		if (stagedCheckpoint !== undefined) {
 			const staged = stagedCheckpoint;
 			stagedCheckpoint = undefined;
@@ -4350,8 +4352,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				staged,
 				{ chain, generation: nextGeneration, snapshotId, manifestSha256: published.manifestSha256 },
 				imagePath,
-				// One diff against the base needs no other layer; a layer needs those its parent's check found.
-				stacked && lowerLayersCheckedAt !== undefined ? lowerLayersCheckedAt : createdAt,
+				layersCheckedAt,
 			).catch(async () => {
 				await discardCheckpointClone(staged);
 				await forgetCheckpointClones(stateDir);
@@ -4366,6 +4367,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					...(stacked && stackParent !== undefined ? { parent: stackParent } : {}),
 					basePath: localBasePath,
 					baseRawSha256: baseRef.rawSha256,
+					lowerLayersCheckedAt: layersCheckedAt,
 					...(options.signal ? { signal: options.signal } : {}),
 				})
 			: undefined;

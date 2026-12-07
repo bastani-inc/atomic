@@ -8,6 +8,8 @@ const stub = vi.hoisted(() => ({
 	mountInfo: undefined as string | undefined,
 	backing: new Map<string, string>(),
 	freeBytes: new Map<string, number>(),
+	/** Folders whose file system can't be measured. */
+	unmeasurable: new Set<string>(),
 }));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -27,6 +29,8 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 			return (actual.readFile as (...args: unknown[]) => unknown)(path, ...rest);
 		}) as typeof actual.readFile,
 		statfs: (async (path: unknown, ...rest: unknown[]) => {
+			if (typeof path === "string" && stub.unmeasurable.has(path))
+				throw Object.assign(new Error("can't measure"), { code: "EIO" });
 			const free = typeof path === "string" ? stub.freeBytes.get(path) : undefined;
 			if (free !== undefined)
 				return {
@@ -43,7 +47,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 	};
 });
 
-const { assertImageHostRoom, assertSaveRoom, lowDiskSpaceNotice, measureImageHostSpace } = await import(
+const { assertImageHostRoom, assertSaveRoom, lowDiskSpaceNotice, measureImageHostSpace, mergedDiffRoom } = await import(
 	"../../packages/coding-agent/src/core/snapshots/image-platform.js"
 );
 const { SnapshotError } = await import("../../packages/coding-agent/src/core/snapshots/index.js");
@@ -55,6 +59,7 @@ afterEach(() => {
 	stub.mountInfo = undefined;
 	stub.backing.clear();
 	stub.freeBytes.clear();
+	stub.unmeasurable.clear();
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
@@ -178,5 +183,24 @@ describe.runIf(process.platform === "linux")("room checks for an image folder st
 		stub.mountInfo = "22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw";
 		stub.freeBytes.set(folder, 0);
 		await assertSaveRoom(imagePath, 64 * GiB, "linux");
+	});
+
+	test("a merged diff leaves the spare free on the disk holding the loop file, and isn't merged when that disk is unknown", async () => {
+		const measured = 8 * GiB;
+		const { folder, disk } = loopBackedFolder({ folderFree: 40 * GiB, diskFree: GiB + 3 * 1024 * 1024 });
+		assert.equal(await mergedDiffRoom(folder, measured), 3 * 1024 * 1024, "the disk holding the loop file");
+		// The disk holding the loop file can't be measured.
+		stub.unmeasurable.add(disk);
+		assert.equal(await mergedDiffRoom(folder, measured), undefined, "that disk unmeasured");
+		stub.unmeasurable.clear();
+		// The loop device's backing file can't be read.
+		stub.backing.clear();
+		assert.equal(await mergedDiffRoom(folder, measured), undefined, "no backing file");
+		// The mount table can't be read.
+		stub.mountInfo = undefined;
+		assert.equal(await mergedDiffRoom(folder, measured), undefined, "no mount table");
+		// A folder on a disk of its own is measured there alone.
+		stub.mountInfo = "22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw";
+		assert.equal(await mergedDiffRoom(folder, measured), measured, "a disk of its own");
 	});
 });

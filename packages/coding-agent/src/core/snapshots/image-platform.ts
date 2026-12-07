@@ -2331,7 +2331,16 @@ function mountInfoPath(field: string): string {
  * other platforms, or when it can't be told.
  */
 export async function loopBackingFile(dir: string): Promise<string | undefined> {
-	if (process.platform !== "linux") return undefined;
+	return (await readLoopBacking(dir))?.file;
+}
+
+/**
+ * What holds `dir` (see `loopBackingFile`): `{ file }` when its file system is the loop file `file`, `{}` when it isn't
+ * on a loop device (or not on Linux), and undefined when that can't be told: the mount table or the loop device's
+ * backing file can't be read.
+ */
+async function readLoopBacking(dir: string): Promise<{ readonly file?: string } | undefined> {
+	if (process.platform !== "linux") return {};
 	try {
 		const target = await realpath(dir).catch(() => resolve(dir));
 		let holder: { readonly mountPoint: string; readonly source: string } | undefined;
@@ -2346,9 +2355,9 @@ export async function loopBackingFile(dir: string): Promise<string | undefined> 
 			holder = { mountPoint, source: line.slice(separator + 3).split(" ")[1] ?? "" };
 		}
 		const loop = holder?.source.match(/^\/dev\/(loop\d+)$/u);
-		if (!loop) return undefined;
+		if (!loop) return {};
 		const backing = (await readFile(`/sys/block/${loop[1]}/loop/backing_file`, "utf8")).trim();
-		return backing.length > 0 ? backing : undefined;
+		return backing.length > 0 ? { file: backing } : undefined;
 	} catch {
 		return undefined;
 	}
@@ -2471,13 +2480,20 @@ export async function assertSaveRoom(
  * How large a save's diff may grow when it merges nearby changes, writing the unchanged bytes between them into
  * `scratchDir`: no more than `measuredWrites`, what `assertSaveRoom` measured the save may write, and no more than
  * leaves `IMAGE_HOST_SPARE_BYTES` free on the disk holding `scratchDir` (and on the disk holding the file that folder's
- * file system is kept in, if it is). Undefined when that disk can't be measured or has no such room: the diff isn't
- * merged then.
+ * file system is kept in, if it is). Undefined when either disk can't be measured, when it can't be told whether the
+ * folder's file system is kept in a file, or when there's no such room: the diff isn't merged then.
  */
 export async function mergedDiffRoom(scratchDir: string, measuredWrites: number): Promise<number | undefined> {
-	const space = await measureImageHostSpace(scratchDir, 0).catch(() => undefined);
-	if (space === undefined) return undefined;
-	const room = Math.min(measuredWrites, space.freeBytes - IMAGE_HOST_SPARE_BYTES);
+	const dir = await nearestExistingDir(scratchDir);
+	const [own, loop] = await Promise.all([statfs(dir).catch(() => undefined), readLoopBacking(dir)]);
+	if (own === undefined || loop === undefined) return undefined;
+	let freeBytes = Number(own.bavail) * Number(own.bsize);
+	if (loop.file !== undefined) {
+		const behind = await statfs(await nearestExistingDir(dirname(loop.file))).catch(() => undefined);
+		if (behind === undefined) return undefined;
+		freeBytes = Math.min(freeBytes, Number(behind.bavail) * Number(behind.bsize));
+	}
+	const room = Math.min(measuredWrites, freeBytes - IMAGE_HOST_SPARE_BYTES);
 	return room > 0 ? room : undefined;
 }
 

@@ -206,6 +206,8 @@ export async function advanceKeptCopy(options: {
 	readonly basePath: string;
 	/** The base image's SHA-256, which a new copy checks the base against as it reads it. */
 	readonly baseRawSha256: string;
+	/** When every chunk of `head`'s layers was last known to be in storage (see `keptLowerLayersCheckedAt`). */
+	readonly lowerLayersCheckedAt: string;
 	readonly signal?: AbortSignal;
 }): Promise<KeptCopyAdvance> {
 	const { stateDir } = options;
@@ -255,6 +257,7 @@ export async function advanceKeptCopy(options: {
 			image: { dev: String(image.dev), ino: String(image.ino) },
 			parent: file,
 			idle: file,
+			lowerLayersCheckedAt: options.lowerLayersCheckedAt,
 		});
 		await removeClonesExcept(stateDir, [file]);
 		return { kept: true };

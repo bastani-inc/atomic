@@ -13,6 +13,7 @@ import {
 	resolveWorktreeStateDir,
 	saveSnapshot,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { CHECKPOINT_BINDING_FILENAME } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import { loadNativeBlockdiff } from "../../packages/coding-agent/src/core/snapshots/native-blockdiff.js";
 import { spawnSyncCollect } from "../helpers/runtime.js";
 import {
@@ -101,6 +102,12 @@ async function saveEachEdit(
 		saved.push({ snapshotId: report.snapshotId, bytes: readFileSync(init.imagePath) });
 		const kept = readdirSync(stateDir).filter((name) => name.startsWith("checkpoint-"));
 		assert.equal(kept.length, 1, `after save ${i + 1}`);
+		// The copy's binding keeps when the layers under the head were last found, so the next save checks them only
+		// once that is past the collection grace period.
+		const binding = JSON.parse(readFileSync(join(stateDir, CHECKPOINT_BINDING_FILENAME), "utf8")) as {
+			readonly lowerLayersCheckedAt?: string;
+		};
+		assert.ok(Number.isFinite(Date.parse(binding.lowerLayersCheckedAt ?? "")), `after save ${i + 1}`);
 		assert.ok(readFileSync(join(stateDir, kept[0]!)).equals(readFileSync(init.imagePath)), `after save ${i + 1}`);
 	}
 	const store = await openSnapshotObjectStore({ url: sandbox.storeUrl, cacheMaxBytes: 0 });
