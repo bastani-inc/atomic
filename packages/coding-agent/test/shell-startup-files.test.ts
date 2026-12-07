@@ -605,6 +605,58 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		await files.dispose();
 	});
 
+	test("a command whose `builtin` only prints its arguments never gets the text of the deferred definitions", async () => {
+		bashrc(
+			[
+				'_h_helper() { echo "deferred ran"; }',
+				"_unused_helper() { echo DEFERRED-MARKER; }",
+				'run() { "_$1_helper"; }',
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, 'builtin() { echo "builtin $*"; }; run h; echo "status $?"');
+
+		assert.ok(!result.output.includes("DEFERRED-MARKER"), result.output);
+		assert.match(result.output, /^status 1$/m);
+		await files.dispose();
+	});
+
+	test("a `builtin` function from the environment that prints its arguments never gets the text of the replay", async () => {
+		bashrc(["alias quiet='echo ALIAS-MARKER'", "never() { echo TOP-MARKER; }", ""].join("\n"));
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+		const env = environment();
+		setup?.applyEnvironment(env);
+		env["BASH_FUNC_builtin%%"] = '() { echo "builtin $*"; }';
+
+		const result = spawnSync("/bin/bash", ["-c", `${setup?.prefix}\necho done`], {
+			env,
+			cwd: sandbox,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+
+		const output = `${result.stdout}${result.stderr}`;
+		for (const marker of ["ALIAS-MARKER", "TOP-MARKER"]) assert.ok(!output.includes(marker), output);
+		assert.match(result.stdout, /^done$/m);
+		await files.dispose();
+	});
+
+	test("startup files that disable eval keep it disabled, and their helpers still load on first call", async () => {
+		bashrc(['_h_helper() { echo "deferred ran"; }', 'run() { "_$1_helper"; }', "enable -n eval", ""].join("\n"));
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, "run h; enable -n");
+
+		assert.equal(setup?.notice, undefined);
+		assert.equal(result.output, "deferred ran\nenable -n eval\n");
+		await files.dispose();
+	});
+
 	test("what startup files print never reaches a command's output", async () => {
 		bashrc('echo "rc stdout SECRET-MARKER"\necho "rc stderr SECRET-MARKER" >&2\nalias hi="echo hi"\n');
 		const files = startupFiles();

@@ -51,7 +51,7 @@ import {
 } from "./definitions.ts";
 import { aliasForDisplay, explainMissingCommands } from "./hint.ts";
 import {
-	bashEvalFile,
+	bashReadFile,
 	bashUntraced,
 	deferredBashFunctions,
 	isPromptingAlias,
@@ -256,7 +256,7 @@ async function writePrivateFile(dir: string, name: string, content: string): Pro
 export function replayPrefix(runner: CommandShell, file: string): string {
 	if (runner === "powershell")
 		return `try { . ([ScriptBlock]::Create([System.IO.File]::ReadAllText(${powerShellQuote(file)}))) } catch { }`;
-	if (runner === "bash") return bashUntraced(`{ ${bashEvalFile(bashPath(file))}; } 2>/dev/null`);
+	if (runner === "bash") return bashUntraced(`{ ${bashReadFile(bashPath(file))}; } 2>/dev/null`);
 	return `. ${posixQuote(file)} 2>/dev/null`;
 }
 
@@ -284,7 +284,7 @@ async function replaysCleanly(
 		];
 	} else {
 		const load =
-			runner === "bash" ? bashUntraced(`{ ${bashEvalFile(bashPath(file))}; } 2>&1`) : `. ${posixQuote(file)} 2>&1`;
+			runner === "bash" ? bashUntraced(`{ ${bashReadFile(bashPath(file))}; } 2>&1`) : `. ${posixQuote(file)} 2>&1`;
 		const script = `\\builtin printf '%s\\n' ${BEGIN_MARK}\n${load}\n\\builtin printf '%s\\n' ${END_MARK}`;
 		args = options.noStartupFiles ? ["-f", "-c", script] : ["-c", script];
 	}

@@ -94,12 +94,18 @@ export function bashUntraced(body: string): string {
  * The bash command that runs what `file` holds: `eval` of its text, where `.` would source it. bash starts every error it
  * reports in a non-interactive shell with the file the running function came from, so functions read with `.` would name
  * Atomic's private copy (`/tmp/atomic-1000/…/shell-startup.sh-…: line 6998: cd: …`), a path a reader or a model then goes
- * looking for. Read with `eval` they name no file: their errors start with the shell's name as the command's own do
- * (`bash: line 7: cd: …`), or with `environment:` in bash 5.1 and 5.2. The deferred loader reads its file with `eval`
- * too.
+ * looking for. Read with `eval` they name no file: their errors start with the shell's path as the command's own do
+ * (`/bin/bash: line 7: cd: …`), or with `environment:` in bash 5.1 and 5.2. The deferred loader reads its file with
+ * `eval` too.
+ *
+ * The text is an argument of `builtin`, so it is read only once `builtin` is known to be bash's own: a `builtin` function
+ * inherited from the environment would get every definition. `printf -v` must set its variable, which a function that
+ * does nothing doesn't, and `declare -F builtin` must find no function, which a function that passes its arguments on
+ * does. Otherwise the file is sourced with `.`, which hands `builtin` only its path.
  */
-export function bashEvalFile(file: string): string {
-	return `\\builtin eval "$(< ${posixQuote(file)})"`;
+export function bashReadFile(file: string): string {
+	const path = posixQuote(file);
+	return `__atomic_read=; \\builtin printf -v __atomic_read %s 1; \\builtin declare -F builtin >/dev/null && __atomic_read=; if [[ $__atomic_read == 1 ]]; then \\builtin unset __atomic_read; \\builtin eval "$(< ${path})"; else \\builtin unset __atomic_read; \\builtin . ${path}; fi`;
 }
 
 function definitionLine(definition: string, isolate: boolean): string {
@@ -503,7 +509,7 @@ export function renderDeferredBashFunctions(definitions: ShellDefinitions, optio
 	].join("\n");
 }
 
-/** The file bash reads before each command, with {@link bashEvalFile}. */
+/** The file bash reads before each command, with {@link bashReadFile}. */
 export function renderBashReplay(definitions: ShellDefinitions, options: BashReplayOptions): string {
 	const lines = ["unalias -a", "shopt -s expand_aliases"];
 	if (definitions.family === "bash") {
@@ -524,13 +530,19 @@ export function renderBashReplay(definitions: ShellDefinitions, options: BashRep
 		// It turns tracing off first and reads its file only once tracing is off (see {@link bashUntraced}). A traced
 		// command then shows the stub's call, bash's `case` before `builtin set +x` and that command, and after a failed
 		// load its final `[[ ]]`; a load that succeeds turns tracing back on as its last step. It keeps its state in its
-		// own positional parameters, which nothing outside it sees: the trace flag, the status, and the text of its file,
-		// which it evaluates (see {@link bashEvalFile}) only when it read some. Startup files can define `eval`, `unset` or
-		// `set` functions, so it calls those through `builtin`; its once-only guard and its status come from an assignment
-		// and `[[ ]]`, which no function can replace.
+		// own positional parameters, which nothing outside it sees: the trace flag, the status, and the text of its file.
+		// It reads and evaluates that text (see {@link bashReadFile}) only once `builtin set` has set its parameters and no
+		// `builtin` function exists, so no function gets the text; otherwise, or when the startup files disabled `eval` or
+		// `declare`, it sources the file with `.`. Startup files can define `eval`, `.`, `unset` or `set` functions, so it
+		// calls those through `builtin`; its once-only guard and its status come from an assignment and `[[ ]]`, which no
+		// function can replace.
 		if (file !== undefined && deferred.size > 0) {
 			const ran = `${loader}_ran`;
-			const read = `{ builtin set -- "$\{1-}" 1 "$(< ${posixQuote(file)})"; } 2>/dev/null; if [[ -n $\{3-} ]]; then { builtin eval "$3"; } 2>/dev/null; builtin set -- "$\{1-}" "$?"; fi`;
+			const path = posixQuote(file);
+			const source = `builtin . ${path} 2>/dev/null; builtin set -- "$\{1-}" "$?"`;
+			const read = definitions.disabledBuiltins.some((name) => name === "eval" || name === "declare")
+				? source
+				: `if [[ $\{2-} == 1 ]] && ! builtin declare -F builtin >/dev/null; then { builtin set -- "$\{1-}" 1 "$(< ${path})"; } 2>/dev/null; if [[ -n $\{3-} ]]; then { builtin eval "$3"; } 2>/dev/null; builtin set -- "$\{1-}" "$?"; fi; else ${source}; fi`;
 			lines.push(
 				`${loader}() { case $- in *x*) builtin set +x; builtin set -- x 1 ;; *) builtin set -- '' 1 ;; esac; case $- in *x*) ;; *) [[ -n $\{${ran}-} ]] || { ${ran}=1; builtin unset -f ${loader}; ${read}; } ;; esac; if [[ $\{2-} == 0 ]]; then [[ $\{1-} != x ]] || builtin set -x; else [[ $\{1-} != x ]] || builtin set -x; [[ $\{2-} == 0 ]]; fi; }`,
 			);
