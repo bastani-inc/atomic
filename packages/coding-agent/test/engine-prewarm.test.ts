@@ -614,6 +614,9 @@ describe("adopting a prewarmed engine child", () => {
 		);
 		const prewarmed = standIn(script);
 		prewarmInteractiveEngine([], { host: terminal, launch: prewarmed, buildIdentity: "v1:0.0.0:busy-host" });
+		// Go on from an immediate callback: after one, Node runs the timers that are due before it next reads I/O, as it
+		// does at the start of its event loop. From a timer callback the next poll would come first.
+		await new Promise<void>((resolve) => setImmediate(resolve));
 		// Busy without turning the event loop, as a host evaluating its modules is, until the child has announced.
 		const deadline = performance.now() + ENGINE_START_OR_EXIT_WAIT_MS;
 		while (!existsSync(announced)) assert.ok(performance.now() < deadline, "the child never announced");

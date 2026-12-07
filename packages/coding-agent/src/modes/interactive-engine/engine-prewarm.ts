@@ -341,10 +341,10 @@ function attachPrewarmReadyReader(
 			};
 			// A host still busy when the wait runs out, as one evaluating its modules is, runs this timer before it has read
 			// the child's stdout (Node runs expired timers ahead of I/O), and the readiness line may be waiting there. Settle
-			// after the next I/O poll, so a line that arrived before the host looked is counted.
+			// after the next I/O poll, so a line that arrived before the host looked is counted. The immediate stays
+			// referenced: an unreferenced one lets that poll block until some other event arrives.
 			const timer = setLongTimeout(() => {
 				afterPoll = setImmediate(finish);
-				afterPoll.unref?.();
 			}, timeoutMs);
 			timer.unref?.();
 			waiters.add(finish);
