@@ -435,6 +435,21 @@ describe("a worktree with unsaved changes is mounted again before a restore refu
 		);
 		assert.equal(env.mock.mounted.has(env.mountB), false);
 	});
+	test("a forced rollback of a worktree set up on the chain but never saved restores the older generation", async () => {
+		const env = await savedChain();
+		writeImageBlock(env.imageA, BLOCK * 5, 0xbb);
+		assert.equal((await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common })).saved, true);
+		const mountZ = env.sandbox.mount("z");
+		await initSnapshotWorktree({ cwd: mountZ, baseId: env.prepared.base.baseId, chain: CHAIN, ...env.common });
+
+		const report = await rollbackSnapshot({ cwd: mountZ, chain: CHAIN, to: 1, force: true, ...env.common });
+
+		assert.equal(report.status, "restored", JSON.stringify(report));
+		if (report.status !== "restored") return;
+		assert.deepEqual(readImageSlice(report.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xaa));
+		assert.notDeepEqual(readImageSlice(report.imagePath, BLOCK * 5), Buffer.alloc(BLOCK, 0xbb));
+	});
+
 	test("a rollback over unsaved changes of a worktree at the head refuses and names no move of the chain", async () => {
 		const env = await savedChain();
 		writeImageBlock(env.imageA, BLOCK * 5, 0xbb);
