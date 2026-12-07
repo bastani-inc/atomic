@@ -31,7 +31,7 @@ The following steps build a base on one machine, then start, save, and wake a wo
 2. Publish the copy as a base:
 
    ```bash
-   atomic snapshots host publish --handle HANDLE --repo-url REPOSITORY_URL --json
+   atomic snapshots host publish --handle HANDLE --repo-url REPOSITORY_URL --scan-secrets-file SCAN_FILE --json
    ```
 
    Confirm that the output has `base.baseId`, `base.rawSha256`, and `base.compactSha256`. Keep all three: every later step checks them.
@@ -98,7 +98,7 @@ Replace the following:
 
 ```bash
 atomic snapshots host checkpoint --image HELPER_IMAGE_DIR/IMAGE_ID.img [--mount-helper PATH] [--mount-helper-image-dir DIR] [--json]
-atomic snapshots host publish --handle HANDLE [--mount-helper PATH] [--env-hash HASH] [--repo-url URL] [--head COMMIT] [--blueprint-hash HASH] [--compression COMPRESSION] [--storage URL] [--credential-file PATH] [--base-storage URL] [--base-credential-file PATH] [--encryption-key-file PATH] [--base-encryption-key-file PATH] [--json]
+atomic snapshots host publish --handle HANDLE [--mount-helper PATH] [--env-hash HASH] [--repo-url URL] [--head COMMIT] [--blueprint-hash HASH] [--compression COMPRESSION] [--storage URL] [--credential-file PATH] [--base-storage URL] [--base-credential-file PATH] [--encryption-key-file PATH] [--base-encryption-key-file PATH] [--scan-secrets-file PATH] [--json]
 atomic snapshots host release --handle HANDLE [--mount-helper PATH] [--json]
 atomic snapshots host fetch BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX] --output PATH [--storage URL] [--credential-file PATH] [--base-storage URL] [--base-credential-file PATH] [--encryption-key-file PATH] [--base-encryption-key-file PATH] [--json]
 atomic snapshots host ensure BASE_ID [--verify-base] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--encryption-key-file PATH] [--base-encryption-key-file PATH] [--json]
@@ -128,7 +128,7 @@ A relative `--expect` file, `--scan-secrets-file`, `--encryption-key-file`, `--b
 
 `host checkpoint --image HELPER_IMAGE_DIR/IMAGE_ID.img` has the helper copy an image it created and keep the copy. It prints the helper's `handle`, `attestation`, and `position`, and the next commands to run.
 
-`host publish --handle HANDLE` publishes that copy as a prepared base. Atomic reads the copy only through the read-only descriptor the helper sends, never by a path. Once the base is stored, it prints `{"base": {...}, "reused": BOOLEAN}` with the base ID, `rawSha256`, and `compactSha256`. Publishing the same bytes again reports `"reused": true`. Publishing a handle the helper no longer keeps (it was released) refuses with `not-mounted` and says to keep a new copy with `host checkpoint`.
+`host publish --handle HANDLE` publishes that copy as a prepared base. Atomic reads the copy only through the read-only descriptor the helper sends, never by a path. Once the base is stored, it prints `{"base": {...}, "reused": BOOLEAN}` with the base ID, `rawSha256`, and `compactSha256`. Publishing the same bytes again reports `"reused": true`. Publishing a handle the helper no longer keeps (it was released) refuses with `not-mounted` and says to keep a new copy with `host checkpoint`. With `--scan-secrets-file`, it first reads the whole image for the listed values; see [Scan a base for secrets](#scan-a-base-for-secrets).
 
 `host release --handle HANDLE` has the helper delete the copy. A handle the helper no longer knows counts as released (`"alreadyReleased": true`).
 
@@ -166,7 +166,7 @@ It works on Linux only, and only on ext4, XFS, btrfs, or tmpfs, for the output f
 | `--expect-generation N` | `init`, `restore`, `rollback` | The generation the record names. Any other generation refuses with `chain-conflict` before anything is mounted. `init` accepts only `0`. |
 | `--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]` | `init`, `restore`, `rollback` | Refuses with `wrong-base` before any image is made unless the base (for `restore` and `rollback`, the base of the generation restored) is exactly this one. |
 | `--turn TURN_ID`, `--helper-base-id HELPER_BASE_ID` | `save` | Go into the helper's `checkpoint`: your host's ID for the turn, and the base ID the helper knows the worktree's base by. |
-| `--scan-secrets-file PATH` | `save` | Refuses with `secret-in-diff` before any upload when a listed value appears in a changed part of the disk image, in any of the encodings in [Scan a save for secrets](#scan-a-save-for-secrets). It doesn't scan a sleep save's memory image. See [Scan a save for secrets](#scan-a-save-for-secrets). |
+| `--scan-secrets-file PATH` | `save`, `publish` | Refuses with `secret-in-diff` before any upload when a listed value appears, in any of the encodings in [Scan a save for secrets](#scan-a-save-for-secrets): for `save`, in a changed part of the disk image; for `publish`, anywhere in the base image. It doesn't scan a sleep save's memory image. See [Scan a save for secrets](#scan-a-save-for-secrets) and [Scan a base for secrets](#scan-a-base-for-secrets). |
 | `--attach-disk` | `restore` | With a mount helper: builds the disk `--image` names and has the helper attach it to a virtual machine instead of mounting a slot. See [Attach a virtual machine's disk](#attach-a-virtual-machines-disk). |
 | `--encryption-key-file PATH` | `init`, `save`, `restore`, `rollback`, and `publish`, `fetch`, `ensure`, `seed` | Encrypts and decrypts with the 32-byte key in `PATH` (client-side `aes-256-gcm`). See [Pass encryption keys in files](#pass-encryption-keys-in-files). |
 | `--base-encryption-key-file PATH` | the same, with `--base-storage` | Encrypts and decrypts the base store's prepared bases with the base store's own 32-byte key in `PATH`; without it they use the `--encryption-key-file` key. See [Pass encryption keys in files](#pass-encryption-keys-in-files). |
@@ -197,9 +197,17 @@ When a listed value appears in a changed part of the image, the save refuses wit
 
 Deleting the file that holds the value doesn't clear it: the file's bytes stay in the image's free space, where the next save finds them again. Overwrite the value in place, or trim the worktree's free space (for example `fstrim` on its mount), then save again with the same scan.
 
-A save with `--scan-secrets-file` that would also upload a new base refuses with `invalid-setting`, because the scan reads only what changed against the base.
+A save with `--scan-secrets-file` that would also upload a new base refuses with `invalid-setting`, because the scan reads only what changed against the base. Publish the base first with `host publish --scan-secrets-file`, which scans the whole base (see [Scan a base for secrets](#scan-a-base-for-secrets)), then save with `--base BASE_ID`. `atomic snapshots base create` also publishes a base, but it doesn't scan it, and a later scanned save reads only what changed against that base, so use it only for a base you already know holds no secret.
 
 The scan reads the disk only. A sleep save (`--sleep`, see [Save and restore a memory image](#save-and-restore-a-memory-image)) also uploads the machine's memory, which Atomic doesn't scan and which can hold any of the listed values, since a running program may have them in memory. Atomic stores the memory image encrypted under its own key, so keep that key as safe as the values themselves.
+
+### Scan a base for secrets
+
+`host publish --scan-secrets-file PATH` takes the same file as a save, with the same rules (see [Scan a save for secrets](#scan-a-save-for-secrets)). Atomic reads the file first, before the store or the helper is asked anything: a file it can't open, or one that breaks those rules, refuses with `invalid-setting`, and one whose read fails stops the publish too. A relative path is read from the folder you run the command in.
+
+Before anything is stored, Atomic reads every byte of the image through the helper's descriptor, holes included, and looks for each value in every form a save's scan looks for (see [Scan a save for secrets](#scan-a-save-for-secrets)). When a listed value appears anywhere in the image, the publish refuses with `secret-in-diff`: nothing is uploaded, and no base record is written or answered, even for bytes published before without a scan. The message names the value's position in the list, the encoding it was found in, and its byte offset, never the value.
+
+List every credential the machine that built the image handled, for example the token it cloned with. To fix a refusal, overwrite the value in the machine that built the image, or trim its free space (for example `fstrim -a`), then take a new checkpoint and publish it with the same scan.
 
 ### Attach a virtual machine's disk
 

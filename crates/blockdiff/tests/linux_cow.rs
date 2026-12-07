@@ -111,6 +111,7 @@ fn create(
 		base_block_hashes: None,
 		base_size: None,
 		verify: false,
+		max_target_bytes: None,
 	})
 }
 

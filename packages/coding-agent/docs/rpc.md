@@ -89,9 +89,11 @@ Atomic dispatches stdin frames across two lanes so cancellations and extension U
 | Lane | Commands | Behavior |
 | --- | --- | --- |
 | **Sequential first-in, first-out (FIFO) lane** | Ordinary commands (`get_state`, `set_model`, `switch_session`, `compact`, `set_snapshots`, `save_snapshot`, `prompt`, and similar commands) | Runs strictly one at a time in arrival order. `prompt` responds after preflight completes and detaches immediately so later commands run while the turn streams. In standalone RPC mode, `compact` holds this lane until compaction completes. |
-| **Concurrent / control lane** | Interrupts (`abort`, `cancel_login_provider`, `abort_compaction`, `abort_branch_summary`, `abort_retry`, `abort_bash`, `pause_queued_messages`, `resume_queued_messages`, `clear_queue`), `extension_ui_response`, and concurrent commands (`bash`, `user_bash`, `refresh_models`, `list_usage_accounts`, `get_usage`, `set_compaction_model`, `set_decision_model`, `start_pending_recovery`, `start_pending_recovery_restore`, `stop_all_background`) | Bypasses the sequential queue and runs immediately even while an ordinary command (such as `compact` or a slow `switch_session`) is in flight. |
+| **Concurrent / control lane** | Interrupts (`abort`, `cancel_login_provider`, `abort_compaction`, `abort_branch_summary`, `abort_retry`, `abort_bash`, `pause_queued_messages`, `resume_queued_messages`, `clear_queue`), `extension_ui_response`, and concurrent commands (`bash`, `user_bash`, `refresh_models`, `list_usage_accounts`, `get_usage`, `set_compaction_model`, `set_decision_model`, `start_pending_recovery`, `start_pending_recovery_restore`, `stop_all_background`, `find_queued_messages`) | Bypasses the sequential queue and runs immediately even while an ordinary command (such as `compact` or a slow `switch_session`) is in flight. |
 
 Because the first sequential frame starts synchronously before the next line is read, a follow-up interrupt sent immediately after a command can't overtake the command's initialization.
+
+A concurrent command doesn't wait for earlier ordinary commands. `find_queued_messages` reads the session store as it is when the lookup runs, so it can run before an earlier `switch_session` loads another session: wait for that command's response before you look up the new session. A `prompt` response confirms only the prompt's preflight, not that its message was saved, so waiting for it doesn't make a lookup find that message saved.
 
 ### Frame format and line delimiters {#framing-rules}
 

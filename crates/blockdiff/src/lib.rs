@@ -48,6 +48,8 @@ pub struct CreateOptions<'a> {
 	pub base_size: Option<u64>,
 	/// When true, read back and SHA-256 hash the generated `.bdiff` to confirm media readability.
 	pub verify: bool,
+	/// When set, a target larger than this many bytes is refused with `TargetTooLarge` before any of it is read.
+	pub max_target_bytes: Option<u64>,
 }
 
 /// Result returned by [`create_diff`].
@@ -193,6 +195,7 @@ impl DiffTarget<'_> {
 				options.base_size,
 				CaptureEngine::Content,
 				options.verify,
+				options.max_target_bytes,
 			),
 			Self::File(file, label) => platform::content::create_diff_content_from_file(
 				options.bdiff_output,
@@ -203,6 +206,7 @@ impl DiffTarget<'_> {
 				options.base_size,
 				CaptureEngine::Content,
 				options.verify,
+				options.max_target_bytes,
 			),
 		}
 	}
@@ -224,6 +228,7 @@ impl DiffTarget<'_> {
 				options.base_file,
 				require_shared_with_base,
 				options.verify,
+				options.max_target_bytes,
 			),
 			Self::File(file, label) => block_map::create_diff_metadata_from_file(
 				options.bdiff_output,
@@ -233,6 +238,7 @@ impl DiffTarget<'_> {
 				options.base_file,
 				require_shared_with_base,
 				options.verify,
+				options.max_target_bytes,
 			),
 		}
 	}
@@ -336,6 +342,169 @@ mod tests {
 		#[cfg(unix)]
 		std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
 		dir
+	}
+
+	#[test]
+	fn a_target_larger_than_the_limit_is_refused_and_one_at_the_limit_is_diffed() {
+		let dir = temp_test_dir("target-limit");
+		let target = dir.join("target.bin");
+		fs::write(&target, vec![b'T'; 8192]).unwrap();
+		let mut engines = vec![EngineRequest::Content, EngineRequest::Auto];
+		if cfg!(any(target_os = "linux", target_os = "macos")) {
+			engines.push(EngineRequest::MetadataOnly);
+		}
+		fn options<'a>(
+			bdiff: &'a Path,
+			target: &'a Path,
+			engine: EngineRequest,
+			limit: u64,
+		) -> CreateOptions<'a> {
+			CreateOptions {
+				bdiff_output: bdiff,
+				target_file: target,
+				base_file: None,
+				engine,
+				base_block_hashes: None,
+				base_size: None,
+				verify: false,
+				max_target_bytes: Some(limit),
+			}
+		}
+		for engine in engines {
+			let refused_bdiff = dir.join(format!("refused-{engine:?}.bdiff"));
+			let refused = create_diff(&options(&refused_bdiff, &target, engine, 8191)).unwrap_err();
+			assert_eq!(refused.code(), "TARGET_TOO_LARGE", "{engine:?}");
+			assert_eq!(
+				refused.to_string(),
+				"Target file is 8192 bytes, more than the 8191 bytes this diff may read",
+				"{engine:?}"
+			);
+			assert!(!refused_bdiff.exists(), "{engine:?} left a .bdiff behind");
+			let mut file = fs::File::open(&target).unwrap();
+			let from_file = create_diff_from_file(
+				&mut file,
+				&target,
+				&options(&refused_bdiff, &target, engine, 8191),
+			)
+			.unwrap_err();
+			assert_eq!(from_file.code(), "TARGET_TOO_LARGE", "{engine:?} through a descriptor");
+
+			for through_descriptor in [false, true] {
+				let at_limit = dir.join(format!("at-limit-{engine:?}-{through_descriptor}.bdiff"));
+				let created = if through_descriptor {
+					let mut file = fs::File::open(&target).unwrap();
+					create_diff_from_file(&mut file, &target, &options(&at_limit, &target, engine, 8192))
+				} else {
+					create_diff(&options(&at_limit, &target, engine, 8192))
+				};
+				let created = match created {
+					Ok(created) => created,
+					// Only the metadata-only engine may refuse, and only because this file system has no reflinks.
+					Err(err) if engine == EngineRequest::MetadataOnly && err.code() == "UNSUPPORTED" => {
+						eprintln!("metadata-only engine skipped at the limit: {err}");
+						continue;
+					},
+					Err(err) => {
+						panic!("{engine:?} (descriptor: {through_descriptor}) at the limit: {err}")
+					},
+				};
+				assert_eq!(created.target_size, 8192, "{engine:?}");
+				let restored = dir.join(format!("at-limit-{engine:?}-{through_descriptor}.restored"));
+				apply_diff(&ApplyOptions {
+					bdiff_input: &at_limit,
+					target_file: &restored,
+					base_file: None,
+					expected_base_sha256: None,
+					allow_no_base: true,
+					verify: false,
+				})
+				.unwrap();
+				assert_eq!(fs::read(&restored).unwrap(), vec![b'T'; 8192], "{engine:?}");
+			}
+		}
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn a_diff_through_a_shared_descriptor_reads_the_target_while_another_holder_moves_its_cursor() {
+		use std::io::{Seek, SeekFrom};
+		use std::sync::atomic::{AtomicBool, Ordering};
+
+		struct StopOnDrop<'a>(&'a AtomicBool);
+		impl Drop for StopOnDrop<'_> {
+			fn drop(&mut self) {
+				self.0.store(true, Ordering::Relaxed);
+			}
+		}
+
+		let dir = temp_test_dir("shared-cursor");
+		let target = dir.join("target.bin");
+		let base = dir.join("base.bin");
+		// 16 MiB, every block holding its own nonzero byte; the base differs in every other block.
+		let target_data: Vec<u8> = (0..4096usize).flat_map(|i| [(i % 251) as u8 + 1; 4096]).collect();
+		let base_data: Vec<u8> = target_data
+			.chunks(4096)
+			.enumerate()
+			.flat_map(|(i, block)| if i % 2 == 0 { block.to_vec() } else { vec![0; 4096] })
+			.collect();
+		fs::write(&target, &target_data).unwrap();
+		fs::write(&base, &base_data).unwrap();
+		let hashes = compute_block_hashes(&base).unwrap();
+		let size = target_data.len() as u64;
+
+		let bases = [
+			("no-base", None, None),
+			("base-file", Some(base.as_path()), None),
+			("base-hashes", Some(base.as_path()), Some(hashes.block_hashes.as_slice())),
+		];
+		for engine in [EngineRequest::Content, EngineRequest::Auto] {
+			for (label, base_file, base_block_hashes) in bases {
+				let bdiff = dir.join(format!("{label}-{engine:?}.bdiff"));
+				let mut file = fs::File::open(&target).unwrap();
+				let mut other_holder = file.try_clone().unwrap();
+				let done = AtomicBool::new(false);
+				let created = std::thread::scope(|scope| {
+					scope.spawn(|| {
+						while !done.load(Ordering::Relaxed) {
+							let _ = other_holder.seek(SeekFrom::Start(0));
+							let _ = other_holder.seek(SeekFrom::Start(size));
+						}
+					});
+					// Stops the other holder when the diff returns or panics, before the scope waits for it.
+					let _stop = StopOnDrop(&done);
+					create_diff_from_file(
+						&mut file,
+						&target,
+						&CreateOptions {
+							bdiff_output: &bdiff,
+							target_file: &target,
+							base_file,
+							engine,
+							base_block_hashes,
+							base_size: base_block_hashes.map(|_| size),
+							verify: false,
+							max_target_bytes: Some(size),
+						},
+					)
+				});
+				created.unwrap_or_else(|err| panic!("{label} {engine:?}: {err}"));
+				let restored = dir.join(format!("{label}-{engine:?}.restored"));
+				apply_diff(&ApplyOptions {
+					bdiff_input: &bdiff,
+					target_file: &restored,
+					base_file,
+					expected_base_sha256: None,
+					allow_no_base: base_file.is_none(),
+					verify: false,
+				})
+				.unwrap();
+				assert!(
+					fs::read(&restored).unwrap() == target_data,
+					"{label} {engine:?}: the diff doesn't rebuild the target"
+				);
+			}
+		}
+		let _ = fs::remove_dir_all(&dir);
 	}
 
 	#[test]
@@ -603,6 +772,7 @@ mod tests {
 			base_block_hashes: None,
 			base_size: None,
 			verify: true,
+			max_target_bytes: None,
 		})
 		.unwrap();
 		assert_eq!(res.engine, CaptureEngine::Content);
@@ -620,6 +790,7 @@ mod tests {
 			base_block_hashes: Some(&hashes.block_hashes),
 			base_size: Some(hashes.file_size),
 			verify: false,
+			max_target_bytes: None,
 		})
 		.unwrap();
 		assert_eq!(res_h.range_count, res.range_count);
@@ -760,6 +931,7 @@ mod tests {
 			base_block_hashes: None,
 			base_size: None,
 			verify: true,
+			max_target_bytes: None,
 		})
 		.unwrap();
 		apply_diff(&ApplyOptions {
@@ -808,6 +980,7 @@ mod tests {
 				base_block_hashes: None,
 				base_size: None,
 				verify: true,
+				max_target_bytes: None,
 			})
 			.unwrap();
 			assert!(
@@ -870,6 +1043,7 @@ mod tests {
 				base_block_hashes: None,
 				base_size: None,
 				verify: false,
+				max_target_bytes: None,
 			})
 			.unwrap();
 			assert_eq!(fs::metadata(&mode_bdiff).unwrap().permissions().mode() & 0o777, 0o640);
@@ -944,6 +1118,7 @@ mod tests {
 				base_block_hashes: None,
 				base_size: None,
 				verify: true,
+				max_target_bytes: None,
 			});
 
 			// When running non-root, uncached probe on a 0555 directory cannot write probe files
@@ -985,6 +1160,7 @@ mod tests {
 			base_block_hashes: None,
 			base_size: None,
 			verify: false,
+			max_target_bytes: None,
 		})
 		.unwrap();
 
@@ -1150,6 +1326,7 @@ mod tests {
 			base_block_hashes: None,
 			base_size: None,
 			verify: true,
+			max_target_bytes: None,
 		})
 		.unwrap();
 		create_diff(&CreateOptions {
@@ -1160,6 +1337,7 @@ mod tests {
 			base_block_hashes: None,
 			base_size: None,
 			verify: true,
+			max_target_bytes: None,
 		})
 		.unwrap();
 		assert_eq!(fs::read(&bdiff_sparse_base).unwrap(), fs::read(&bdiff_dense_base).unwrap());
@@ -1174,6 +1352,7 @@ mod tests {
 			base_block_hashes: None,
 			base_size: None,
 			verify: true,
+			max_target_bytes: None,
 		})
 		.unwrap();
 		create_diff(&CreateOptions {
@@ -1184,6 +1363,7 @@ mod tests {
 			base_block_hashes: None,
 			base_size: None,
 			verify: true,
+			max_target_bytes: None,
 		})
 		.unwrap();
 		assert_eq!(fs::read(&bdiff_sparse_zero).unwrap(), fs::read(&bdiff_dense_zero).unwrap());
@@ -1198,6 +1378,7 @@ mod tests {
 			base_block_hashes: Some(&dense_hashes.block_hashes),
 			base_size: Some(dense_hashes.file_size),
 			verify: true,
+			max_target_bytes: None,
 		})
 		.unwrap();
 		assert_eq!(fs::read(&bdiff_sparse_hash).unwrap(), fs::read(&bdiff_dense_base).unwrap());
@@ -1249,6 +1430,7 @@ mod tests {
 			base_block_hashes: None,
 			base_size: None,
 			verify: true,
+			max_target_bytes: None,
 		})
 		.unwrap();
 		apply_diff(&ApplyOptions {
@@ -1276,6 +1458,7 @@ mod tests {
 			base_block_hashes: None,
 			base_size: None,
 			verify: true,
+			max_target_bytes: None,
 		})
 		.unwrap();
 		apply_diff(&ApplyOptions {
@@ -1421,6 +1604,7 @@ mod tests {
 			base_block_hashes: None,
 			base_size: None,
 			verify: true,
+			max_target_bytes: None,
 		})
 		.unwrap();
 		assert_eq!(res.engine, CaptureEngine::MetadataOnly);
@@ -1461,6 +1645,7 @@ mod tests {
 			base_block_hashes: None,
 			base_size: None,
 			verify: false,
+			max_target_bytes: None,
 		})
 		.unwrap();
 		assert_eq!(sres.target_size, 5207);
@@ -1506,6 +1691,7 @@ mod tests {
 			base_block_hashes: None,
 			base_size: None,
 			verify: false,
+			max_target_bytes: None,
 		})
 		.unwrap();
 		assert_eq!(append_res.engine, CaptureEngine::MetadataOnly);
@@ -1539,6 +1725,7 @@ mod tests {
 			base_block_hashes: None,
 			base_size: None,
 			verify: false,
+			max_target_bytes: None,
 		})
 		.unwrap();
 		assert_eq!(sep_res.engine, CaptureEngine::Content);
@@ -1559,6 +1746,7 @@ mod tests {
 				base_block_hashes: None,
 				base_size: None,
 				verify: false,
+				max_target_bytes: None,
 			})
 			.unwrap_err();
 			assert_eq!(xdev_err.code(), "UNSUPPORTED");
@@ -1571,6 +1759,7 @@ mod tests {
 				base_block_hashes: None,
 				base_size: None,
 				verify: false,
+				max_target_bytes: None,
 			})
 			.unwrap();
 			assert_eq!(auto_res.engine, CaptureEngine::Content);
@@ -1619,6 +1808,7 @@ mod tests {
 				base_block_hashes: None,
 				base_size: None,
 				verify: false,
+				max_target_bytes: None,
 			};
 			let auto = create_diff(&options).unwrap();
 			apply_diff(&ApplyOptions {
@@ -1696,6 +1886,7 @@ mod tests {
 			base_block_hashes: None,
 			base_size: None,
 			verify: false,
+			max_target_bytes: None,
 		})
 		.unwrap();
 
@@ -1901,6 +2092,7 @@ mod tests {
 			base_block_hashes: None,
 			base_size: None,
 			verify: true,
+			max_target_bytes: None,
 		})
 		.unwrap();
 
@@ -1919,6 +2111,7 @@ mod tests {
 				base_block_hashes: None,
 				base_size: None,
 				verify: true,
+				max_target_bytes: None,
 			},
 		)
 		.unwrap();
@@ -1997,6 +2190,7 @@ mod tests {
 				base_block_hashes: None,
 				base_size: None,
 				verify: true,
+				max_target_bytes: None,
 			})
 			.unwrap();
 			if expect_metadata_only {
@@ -2057,6 +2251,7 @@ mod tests {
 				base_block_hashes: None,
 				base_size: None,
 				verify: true,
+				max_target_bytes: None,
 			})
 			.unwrap();
 			if expect_metadata_only {
@@ -2098,6 +2293,7 @@ mod tests {
 				base_block_hashes: None,
 				base_size: None,
 				verify: true,
+				max_target_bytes: None,
 			})
 			.unwrap();
 			assert_eq!(res3.diff_data_bytes, 0);
@@ -2160,6 +2356,7 @@ mod tests {
 			base_block_hashes: None,
 			base_size: None,
 			verify: true,
+			max_target_bytes: None,
 		})
 		.unwrap();
 		assert_eq!(created.engine, CaptureEngine::Content);
@@ -2184,6 +2381,7 @@ mod tests {
 			base_block_hashes: Some(&bh.block_hashes),
 			base_size: Some(bh.file_size),
 			verify: true,
+			max_target_bytes: None,
 		})
 		.unwrap();
 		apply_diff(&ApplyOptions {

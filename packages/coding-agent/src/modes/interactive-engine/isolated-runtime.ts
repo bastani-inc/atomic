@@ -51,7 +51,7 @@ import { terminalDisplayText } from "../../utils/terminal-text.ts";
 import type { JsonAgentSessionEvent } from "../json-event.ts";
 import type { AgentPanelCounts } from "../rpc/agent-panel-bridge.ts";
 import type { AgentViewRpcCommandBody } from "../rpc/agent-view-rpc-types.ts";
-import type { RpcClient } from "../rpc/rpc-client.ts";
+import { type RpcClient, requestAnsweredInPlace } from "../rpc/rpc-client.ts";
 import { requestEngineCommand } from "../rpc/rpc-engine-commands.ts";
 import { isExtensionLoadError } from "../rpc/rpc-extension-load-errors.ts";
 import {
@@ -587,9 +587,20 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 	async openAgentPanel(): Promise<void> {
 		await this.client.requestInternal({ type: "open_agent_panel" });
 	}
-	/** A command of the single chat screen's agent view, answered by the engine's view of one of its subagents. */
-	async requestAgentView<T>(command: AgentViewRpcCommandBody): Promise<T> {
-		return this.client.requestInternal<T>(command);
+	/**
+	 * A command of the single chat screen's agent view, answered by the engine's view of one of its subagents. `onAnswer`
+	 * sees a successful answer's data where it arrives among the engine's messages, before the call resolves: a view
+	 * status the engine sent after the answer reaches its listeners after `onAnswer`, even when both are read together.
+	 */
+	async requestAgentView<T>(
+		command: AgentViewRpcCommandBody,
+		options?: { readonly onAnswer?: (data: T) => void },
+	): Promise<T> {
+		const onAnswer = options?.onAnswer;
+		if (onAnswer === undefined) return this.client.requestInternal<T>(command);
+		return requestAnsweredInPlace<T>(this.client, command, (response) => {
+			if (response.success) onAnswer((response as { readonly data?: unknown }).data as T);
+		});
 	}
 	/** The engine generation now: a view opened in an earlier one is gone. */
 	getGeneration(): number {

@@ -19,7 +19,7 @@ interface Pending {
  * An agent in another process: its queue as it last listed it, and prompts the test answers. With `canBeLost: false`
  * the chat never gives back what it queued, as a subagent chat's agent.
  */
-function agentInAnotherProcess(options: { canBeLost?: boolean } = {}) {
+function agentInAnotherProcess(options: { canBeLost?: boolean; listsAfterEachAnswer?: boolean } = {}) {
 	let listed: SteeringQueueLists = { steering: [], followUp: [] };
 	const pending: Pending[] = [];
 	const controller = new SteeringQueueController(
@@ -27,6 +27,7 @@ function agentInAnotherProcess(options: { canBeLost?: boolean } = {}) {
 			busy: true,
 			paused: false,
 			canBeLost: options.canBeLost ?? true,
+			...(options.listsAfterEachAnswer === undefined ? {} : { listsAfterEachAnswer: options.listsAfterEachAnswer }),
 			queued: () => listed,
 			prompt: (text: string, options?: SteeringPromptOptions) =>
 				new Promise<void>((resolve, reject) => {
@@ -141,6 +142,21 @@ test("a chat whose agent cannot be lost keeps no copy of a message the agent acc
 	assert.deepEqual(await sent, { kind: "queued" });
 	agent.controller.loseTarget();
 	assert.equal(agent.controller.recoverTarget([]), undefined);
+});
+
+test("an agent that lists what it holds after each answer has its accepted messages kept only until its next listing", async () => {
+	// As a subagent's view status does: a message taken before any listing named it is the listing's to account for.
+	const agent = agentInAnotherProcess({ listsAfterEachAnswer: true });
+	const taken = agent.controller.submit("taken before any listing", "steer", { route: "queue" });
+	agent.pending[0]!.accept();
+	assert.deepEqual(await taken, { kind: "queued" });
+	agent.list({ steering: [], followUp: [] });
+	const waiting = agent.controller.submit("accepted, not listed yet", "steer", { route: "queue" });
+	agent.pending[1]!.accept();
+	assert.deepEqual(await waiting, { kind: "queued" });
+
+	agent.controller.loseTarget();
+	assert.deepEqual(agent.controller.recoverTarget([]), ["accepted, not listed yet"]);
 });
 
 test("a message the replacement's history shows delivered is not given back; one copy per delivery, steering first", () => {

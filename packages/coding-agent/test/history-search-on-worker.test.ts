@@ -367,19 +367,25 @@ describe("history:// searches parse, render and match entries on a pattern worke
 			assert.equal((await router.search!("history://sessions/long", request)) ?? "", "");
 			return cpuMs() - started;
 		};
-		// Other work on the machine only adds CPU time to a round, so the fastest of several rounds is each path's own cost.
-		// Measured at about a third; the bound leaves room for slow, shared CI machines and coarse thread clocks.
+		// Each round runs both paths back to back, so both meet the same load, and compares them there: the middle of the
+		// rounds' ratios is the worker path's share. A thread's CPU clock can read low as well as high (Windows charges a
+		// thread whole 15.6 ms ticks, by whether it runs as each tick lands), so the fastest round of each path alone can
+		// pair one path's low reading with the other's ordinary one. Measured at about a third; the bound leaves room for
+		// slow, shared CI machines.
 		const onThread: number[] = [];
 		const onWorker: number[] = [];
-		for (let round = 0; round < 5; round++) {
-			onThread.push(await engineMs(parsedReads(store, false)));
-			onWorker.push(await engineMs(withoutIndex(store)));
+		const ratios: number[] = [];
+		for (let round = 0; round < 7; round++) {
+			const thread = await engineMs(parsedReads(store, false));
+			const worker = await engineMs(withoutIndex(store));
+			onThread.push(thread);
+			onWorker.push(worker);
+			ratios.push(worker / thread);
 		}
-		const thread = Math.min(...onThread);
-		const worker = Math.min(...onWorker);
+		const share = [...ratios].sort((a, b) => a - b)[Math.floor(ratios.length / 2)]!;
 		assert.ok(
-			worker < thread * 0.6,
-			`the engine thread worked ${Math.round(worker)} ms with entries matched on a worker, ${Math.round(thread)} ms without (rounds ${onWorker.map(Math.round).join(", ")} and ${onThread.map(Math.round).join(", ")})`,
+			share < 0.6,
+			`the engine thread worked ${share.toFixed(2)} of its work without a worker, in the middle round (rounds ${onWorker.map(Math.round).join(", ")} with a worker and ${onThread.map(Math.round).join(", ")} without)`,
 		);
 	}, 120_000);
 

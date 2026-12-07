@@ -515,6 +515,7 @@ mod tests {
 			base_block_hashes: None,
 			base_size: None,
 			verify: true,
+			max_target_bytes: None,
 		})
 		.unwrap();
 		assert_eq!(res.engine, CaptureEngine::Content);
@@ -541,6 +542,7 @@ mod tests {
 			base_block_hashes: None,
 			base_size: None,
 			verify: false,
+			max_target_bytes: None,
 		})
 		.unwrap_err();
 		assert_eq!(err.code(), "UNSUPPORTED");
@@ -660,6 +662,7 @@ mod tests {
 			base_block_hashes: None,
 			base_size: None,
 			verify: false,
+			max_target_bytes: None,
 		})
 		.unwrap();
 		let base_sha = crate::sha256_file(&base).unwrap();

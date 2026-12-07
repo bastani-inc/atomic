@@ -225,6 +225,15 @@ function refuseReadWithoutKey(raw: Uint8Array, storageUrl: string, key: string, 
  * Extracts every referenced `data/sha256/<2-hex>/<64-hex>` key from a snapshot manifest JSON.
  * Walks known manifest reference fields defensively so every schema version's live blobs are marked.
  */
+/**
+ * Whether a manifest of `version` describes one generation of a chain: v3, one diff against its base, or v4, a stack of
+ * layers whose `blobs` name every layer's chunks. Their `history` names the chain's retained generations, and one a live
+ * head has moved past may be pruned.
+ */
+function isChainManifestVersion(version: unknown): boolean {
+	return version === 3 || version === 4;
+}
+
 export function extractManifestDataKeys(manifestBytes: Uint8Array, storageUrl = "", key = ""): Set<string> {
 	refuseReadWithoutKey(manifestBytes, storageUrl, key, "parseManifest");
 	let parsed: unknown;
@@ -1100,7 +1109,7 @@ export async function collectSnapshotStoreGarbage(
 				problem = `belongs to chain "${entry.chain}" instead of "${expected.chain}"`;
 			} else if (
 				expected?.generation !== undefined &&
-				entry.version === 3 &&
+				isChainManifestVersion(entry.version) &&
 				entry.generation !== expected.generation
 			) {
 				problem = `has generation ${String(entry.generation)} instead of ${expected.generation}`;
@@ -1121,7 +1130,7 @@ export async function collectSnapshotStoreGarbage(
 			return entry;
 		};
 
-		/** Manifests a v3 head manifest's history names, failing closed on any malformed record. */
+		/** Manifests a v3 or v4 head manifest's history names, failing closed on any malformed record. */
 		const historyManifests = (
 			manifestKey: string,
 			raw: Uint8Array,
@@ -1133,7 +1142,7 @@ export async function collectSnapshotStoreGarbage(
 				// extractManifestDataKeys raises the fail-closed corrupt error when this manifest is marked.
 				return [];
 			}
-			if (parsed?.version !== 3 || parsed.history === undefined) return [];
+			if (!isChainManifestVersion(parsed?.version) || parsed.history === undefined) return [];
 			if (!Array.isArray(parsed.history)) {
 				throw corruptMark(manifestKey, `Snapshot manifest "${manifestKey}" has a history that is not a list`);
 			}
@@ -1244,7 +1253,7 @@ export async function collectSnapshotStoreGarbage(
 			}
 
 			// 3. Inspect remaining manifests in `manifests/`:
-			//    - A v3 manifest is prunable ONLY when its own chain has a live head strictly past its
+			//    - A v3 or v4 manifest is prunable ONLY when its own chain has a live head strictly past its
 			//      generation (`head.generation > manifest.generation`) AND it is older than `graceSeconds`,
 			//      in BOTH passes. This prevents pruning an in-flight save whose manifest landed before a
 			//      stalled head CAS, a manifest left behind after head loss (even between the two passes),
@@ -1260,7 +1269,7 @@ export async function collectSnapshotStoreGarbage(
 				const pastGrace = graceSeconds === 0 || meta.lastModified.getTime() <= manifestGraceCutoffMs;
 				const liveChainHeadGen = entry.chain !== undefined ? liveHeadGenByChain.get(entry.chain) : undefined;
 				const supersededByLiveHead =
-					entry.version === 3 &&
+					isChainManifestVersion(entry.version) &&
 					liveChainHeadGen !== undefined &&
 					entry.generation !== undefined &&
 					liveChainHeadGen > entry.generation;
@@ -1280,7 +1289,7 @@ export async function collectSnapshotStoreGarbage(
 
 		const prunableManifestCandidates = new Map<string, SnapshotObjectMeta>();
 
-		// Step 2: Mark pass 1 (roots = every live chain head + history[] + in-grace/non-v3 manifests).
+		// Step 2: Mark pass 1 (roots = every live chain head + history[] + in-grace/other-version manifests).
 		const pass1 = await markManifestsAndHeads(prunableManifestCandidates, true);
 
 		// Step 3: Candidate scan of the data objects (`data/sha256/`, or `data/keyed/` under client-side encryption)

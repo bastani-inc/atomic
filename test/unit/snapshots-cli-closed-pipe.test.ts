@@ -3,9 +3,13 @@ import { Writable } from "node:stream";
 import { describe, it } from "vitest";
 import { endQuietlyWhenReaderCloses } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 
-/** A stdout whose reader went away, as `atomic snapshots status --json | head -c 100` leaves it. */
+/**
+ * A stdout whose reader went away, as `atomic snapshots status --json | head -c 100` leaves it. Like process.stdout on a
+ * pipe, the failed write doesn't destroy it by itself.
+ */
 function closedPipe(): Writable {
 	return new Writable({
+		autoDestroy: false,
 		write(_chunk, _encoding, callback) {
 			callback(Object.assign(new Error("write EPIPE"), { code: "EPIPE", syscall: "write" }));
 		},

@@ -149,6 +149,12 @@ const REMOVED_NO_OP_COMMANDS: ReadonlySet<string> = new Set([
 /** How long `set_snapshots` waits for its storage check before it reports the storage as not answering. */
 const SET_SNAPSHOTS_CHECK_MS = 15_000;
 
+/** A session's snapshot state as RPC reports it, and the settings it came from when they make snapshots active. */
+interface RpcSnapshotsResolution {
+	readonly state: RpcSnapshotsState;
+	readonly activeConfig?: Awaited<ReturnType<typeof resolveEffectiveSnapshotConfig>>;
+}
+
 const SET_SNAPSHOTS_FIELDS: ReadonlySet<string> = new Set([
 	"id",
 	"type",
@@ -270,23 +276,20 @@ export function createRpcCommandHandler({
 		marker: { readonly chain: string; readonly storageUrl?: string } | undefined,
 	): string | undefined => cfg.chain ?? ownChainInStorage(marker, cfg.storage) ?? (session.sessionId || undefined);
 	/**
-	 * Writes and reads back one test object in the session's snapshot storage, as `atomic snapshots status --check`
-	 * does, giving up after {@link SET_SNAPSHOTS_CHECK_MS}. The result is reported in `check` only: `active` and
+	 * Writes and reads back one test object in the storage of the settings `resolveRpcSnapshots` resolved, so the check
+	 * and the state it is reported with describe the same settings, as `atomic snapshots status --check` does, giving up
+	 * after {@link SET_SNAPSHOTS_CHECK_MS}. The result is reported in `check` only: `active` and
 	 * `configError` keep describing the settings, as `get_state.snapshots` does, because storage that refuses now (an
 	 * access grant that hasn't reached the storage service yet, say) can accept the next save without new settings.
 	 */
 	const checkRpcSnapshotStorage = async (
 		session: AgentSession,
-		state: RpcSnapshotsState,
+		{ state, activeConfig }: RpcSnapshotsResolution,
 	): Promise<RpcSetSnapshotsResult> => {
-		if (!state.active) return state;
+		if (activeConfig === undefined) return state;
 		let check: NonNullable<RpcSetSnapshotsResult["check"]>;
 		try {
-			const cfg = await resolveEffectiveSnapshotConfig({
-				...sessionSnapshotLayers(session, rpcSnapshotsOverride),
-				requireStorageWhenEnabled: false,
-			});
-			const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(cfg));
+			const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(activeConfig));
 			try {
 				const probe = await probeSnapshotStorage(store, { signal: AbortSignal.timeout(SET_SNAPSHOTS_CHECK_MS) });
 				check = {
@@ -307,7 +310,8 @@ export function createRpcCommandHandler({
 		const lastCheck = internal._snapshotNotices?.lastCheck;
 		return { ...state, ...(lastCheck !== undefined ? { lastCheck } : {}), check };
 	};
-	const currentRpcSnapshotsState = async (session: AgentSession): Promise<RpcSnapshotsState> => {
+	/** Resolves the session's snapshot settings once, for the state RPC reports and the storage check that goes with it. */
+	const resolveRpcSnapshots = async (session: AgentSession): Promise<RpcSnapshotsResolution> => {
 		const layers = sessionSnapshotLayers(session, rpcSnapshotsOverride);
 		const lastCheck = (session as unknown as AgentSessionInternalSurface)._snapshotNotices?.lastCheck;
 		try {
@@ -336,7 +340,7 @@ export function createRpcCommandHandler({
 			}
 			const effectiveChain = sessionSnapshotChain(session, cfg, marker);
 			const effectiveChainSource = cfg.chain !== undefined ? cfg.chainSource : ("default" as const);
-			return {
+			const state: RpcSnapshotsState = {
 				on: cfg.on,
 				active: cfg.active,
 				source: cfg.onSource,
@@ -352,19 +356,24 @@ export function createRpcCommandHandler({
 					: {}),
 				...(lastCheck !== undefined ? { lastCheck } : {}),
 			};
+			return cfg.active ? { state, activeConfig: cfg } : { state };
 		} catch (error) {
 			const snapErr = toSnapshotError(error);
 			const request = await resolveEffectiveSnapshotsOnRequest(layers);
 			return {
-				on: request.on,
-				active: false,
-				source: request.source,
-				storageSource: "default",
-				configError: { code: snapErr.code, message: snapErr.message },
-				...(lastCheck !== undefined ? { lastCheck } : {}),
+				state: {
+					on: request.on,
+					active: false,
+					source: request.source,
+					storageSource: "default",
+					configError: { code: snapErr.code, message: snapErr.message },
+					...(lastCheck !== undefined ? { lastCheck } : {}),
+				},
 			};
 		}
 	};
+	const currentRpcSnapshotsState = async (session: AgentSession): Promise<RpcSnapshotsState> =>
+		(await resolveRpcSnapshots(session)).state;
 	const getShortcutBindings = async () => {
 		if (keybindings) return keybindings.getEffectiveConfig();
 		fallbackShortcutKeybindings ??= new KeybindingsManager(
@@ -1043,7 +1052,7 @@ export function createRpcCommandHandler({
 					(session as unknown as AgentSessionInternalSurface)._setRuntimeSnapshotsOverride?.(
 						Object.keys(rpcSnapshotsOverride).length > 0 ? { ...rpcSnapshotsOverride } : undefined,
 					);
-					const nextState = await checkRpcSnapshotStorage(session, await currentRpcSnapshotsState(session));
+					const nextState = await checkRpcSnapshotStorage(session, await resolveRpcSnapshots(session));
 					return createRpcSuccessResponse(id, "set_snapshots", nextState);
 				} catch (error) {
 					if (isSnapshotError(error) || isSnapshotConfigError(error) || isSnapshotStoreError(error)) {

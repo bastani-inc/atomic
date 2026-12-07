@@ -189,6 +189,196 @@ test("assignStartupGroups folds a startup group into the one whose owner mask co
 	assert.equal(sdkLoadsOne.get("onlyA"), "startup-1-0");
 });
 
+/** Groups the modules of `graph` as the split does, with `owners` as the owner entries and the given entry tiers. */
+function groupsOf(
+	graph: Record<string, string[]>,
+	owners: string[],
+	roots: { sdk?: string[]; modeRpc?: string[] } = {},
+): Map<string, string> {
+	return assignStartupGroups(
+		Object.keys(graph),
+		new Set(owners),
+		owners,
+		{
+			cli: [],
+			prewarm: [],
+			elig: [],
+			shell: [],
+			stages: [],
+			http: [],
+			settingsStartup: [],
+			main: ["main"],
+			modeInteractive: [],
+			modeRpc: roots.modeRpc ?? [],
+			sdk: roots.sdk ?? [],
+		},
+		(id) => graph[id] ?? [],
+	);
+}
+
+test("a startup group folds into the containing group with the fewest owners, not the one first in mask order", () => {
+	// Owners A, B, C and D are 1, 2, 4 and 8. m1 reaches A (mask 1); m9 reaches A and D (9); m7 reaches A, B and C (7).
+	// 7 comes before 9 by value but has more owners. The SDK loads m1 and m9, not m7, so m1 folds only into m9's file.
+	const groups = groupsOf(
+		{
+			main: ["m7", "m9", "m1"],
+			m7: ["A", "B", "C"],
+			m9: ["A", "D"],
+			m1: ["A"],
+			A: [],
+			B: [],
+			C: [],
+			D: [],
+			sdkEntry: ["m1", "m9"],
+		},
+		["A", "B", "C", "D"],
+		{ sdk: ["sdkEntry"] },
+	);
+	assert.equal(groups.get("m1"), "startup-9-0");
+	assert.equal(groups.get("m9"), "startup-9-0");
+	assert.equal(groups.get("m7"), "startup-7-0");
+});
+
+test("between containing groups with as many owners, a startup group folds into the one with the smaller mask", () => {
+	// m3 (mask 3) and m5 (mask 5) both contain m1's mask 1 with two owners each; the SDK loads m1 and m3, not m5.
+	const groups = groupsOf(
+		{
+			main: ["m5", "m3", "m1"],
+			m5: ["A", "C"],
+			m3: ["A", "B"],
+			m1: ["A"],
+			A: [],
+			B: [],
+			C: [],
+			sdkEntry: ["m1", "m3"],
+		},
+		["A", "B", "C"],
+		{ sdk: ["sdkEntry"] },
+	);
+	assert.equal(groups.get("m1"), "startup-3-0");
+	assert.equal(groups.get("m3"), "startup-3-0");
+	assert.equal(groups.get("m5"), "startup-7-0", "main's own group, mask 7, takes m5: every entry loads both");
+});
+
+test("a startup group never folds into one whose owner mask does not contain its own", () => {
+	// mA reaches A alone and mB reaches B alone; the SDK loads both, so each stays out of main's group (mask 3).
+	const groups = groupsOf(
+		{ main: ["mA", "mB"], mA: ["A"], mB: ["B"], A: [], B: [], sdkEntry: ["mA", "mB"] },
+		["A", "B"],
+		{ sdk: ["sdkEntry"] },
+	);
+	assert.equal(groups.get("mA"), "startup-1-0");
+	assert.equal(groups.get("mB"), "startup-2-0");
+	assert.equal(groups.get("main"), "startup-3-0");
+});
+
+test("owner masks of two digits fold, and a mask whose modules span two startup layers never does", () => {
+	// C and D are owners 4 and 8. mC (mask 4) folds into mCD's group (mask 12). Mask 8 spans two layers by depth, so
+	// mD keeps its own group even though mask 12 contains it.
+	const groups = groupsOf(
+		{
+			main: ["mC", "mD", "mCD"],
+			mC: ["C"],
+			mD: ["D"],
+			mCD: ["C", "D"],
+			A: [],
+			B: [],
+			C: [],
+			D: [],
+			sdkEntry: ["mC", "mD", "mCD"],
+		},
+		["A", "B", "C", "D"],
+		{ sdk: ["sdkEntry"] },
+	);
+	assert.equal(groups.get("mC"), "startup-12-0");
+	assert.equal(groups.get("mD"), "startup-8-0");
+	assert.equal(groups.get("mCD"), "startup-12-0");
+});
+
+test("every module of a folded group moves with it, through each fold of a chain", () => {
+	// Masks 1 (m1, m1b), 3 (m3) and 7 (m7 and main): every entry loads them all, so 1 folds into 3 and 3 into 7.
+	const groups = groupsOf(
+		{
+			main: ["m1", "m1b", "m3", "m7"],
+			m1: ["A"],
+			m1b: ["A"],
+			m3: ["A", "B"],
+			m7: ["A", "B", "C"],
+			A: [],
+			B: [],
+			C: [],
+		},
+		["A", "B", "C"],
+	);
+	for (const id of ["main", "m1", "m1b", "m3", "m7"]) assert.equal(groups.get(id), "startup-7-0", id);
+});
+
+test("a group's entries are every entry that loads any of its modules, so a fold adds no file to any entry", () => {
+	// The SDK loads m1, and m3 but not m3b, of mask 3's group: it loads that group's file already, so m1 folds in.
+	const foldsIn = groupsOf(
+		{
+			main: ["m1", "m3", "m3b"],
+			m1: ["A"],
+			m3: ["A", "B"],
+			m3b: ["A", "B"],
+			A: [],
+			B: [],
+			sdkEntry: ["m1", "m3"],
+		},
+		["A", "B"],
+		{ sdk: ["sdkEntry"] },
+	);
+	assert.equal(foldsIn.get("m1"), "startup-3-0");
+	// The SDK loads m1 and RPC mode loads m3: each would load a file it does not load today, so nothing folds.
+	const stays = groupsOf(
+		{ main: ["m1", "m3"], m1: ["A"], m3: ["A", "B"], A: [], B: [], sdkEntry: ["m1"], rpcEntry: ["m3"] },
+		["A", "B"],
+		{ sdk: ["sdkEntry"], modeRpc: ["rpcEntry"] },
+	);
+	assert.equal(stays.get("m1"), "startup-1-0");
+	assert.equal(stays.get("m3"), "startup-3-0");
+});
+
+test("a fold counts each entry file on its own when it looks for a cycle back to the merged file", () => {
+	// Owner C imports mAB. Folding mA into mAB's file (mask 3) imports A and B, neither of which leads back: it folds.
+	// Folding that file into main's (mask 7) would import C, which imports mAB back: that fold is undone.
+	const groups = groupsOf({ main: ["C", "mA", "mAB"], mA: ["A"], mAB: ["A", "B"], A: [], B: [], C: ["mAB"] }, [
+		"A",
+		"B",
+		"C",
+	]);
+	assert.equal(groups.get("mA"), "startup-3-0");
+	assert.equal(groups.get("mAB"), "startup-3-0");
+	assert.equal(groups.get("main"), "startup-7-0");
+});
+
+test("a cycle back to the merged file is found through any of the file's imports, not only its last", () => {
+	// As above, with both importing ownerB before ownerA: ownerB imports onlyA back, so onlyA stays out of both's file.
+	const groups = groupsOf(
+		{
+			main: ["both", "onlyA"],
+			both: ["ownerB", "ownerA"],
+			onlyA: ["ownerA"],
+			ownerA: [],
+			ownerB: ["onlyA"],
+		},
+		["ownerA", "ownerB"],
+	);
+	assert.equal(groups.get("both"), "startup-3-0");
+	assert.equal(groups.get("onlyA"), "startup-1-0");
+});
+
+test("looking for a cycle back to the merged file ends when the files it imports import each other", () => {
+	// Owners A and B import each other; mABC's file imports A. mC (mask 4) folds into it: nothing leads back to it.
+	const groups = groupsOf({ main: ["mC", "mABC"], mC: ["C"], mABC: ["A", "C"], A: ["B"], B: ["A"], C: [] }, [
+		"A",
+		"B",
+		"C",
+	]);
+	assert.equal(groups.get("mC"), "startup-7-0");
+	assert.equal(groups.get("mABC"), "startup-7-0");
+});
+
 builtTest(
 	"dist/startup-files.json loads <= 35 dist/_shared chunks instead of ~130-170 Venn-diagram shards and keeps >= 8 startup stages",
 	() => {

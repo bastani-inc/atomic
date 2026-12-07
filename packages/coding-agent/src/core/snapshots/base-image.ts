@@ -47,6 +47,7 @@ import {
 import { sweepStalePidTempEntries, tempOwnerName } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
 import { checkoutBaseRepository, displayedRepoUrl } from "./repo-checkout.js";
+import { assertNoSecretsInChangedRanges } from "./secret-scan.js";
 import {
 	type BlockdiffImageBaseRef,
 	baseMetadataObjectKey,
@@ -1039,12 +1040,24 @@ async function buildCompactBaseBlob(
 }> {
 	const native = loadNativeBlockdiff();
 	const rawBdiffPath = join(tempDir, `base-compact-${randomUUID()}.bdiff`);
-	const created = await native.blockdiffCreate({
-		bdiffOutput: rawBdiffPath,
-		...("fd" in source ? { targetFd: source.fd } : { targetFile: source.path }),
-		engine: "auto",
-		verify: true,
-	});
+	// A base is at most 1 TiB: an image that grew past that since it was hashed is refused before the pack reads it.
+	const created = await native
+		.blockdiffCreate({
+			bdiffOutput: rawBdiffPath,
+			...("fd" in source ? { targetFd: source.fd } : { targetFile: source.path }),
+			engine: "auto",
+			verify: true,
+			maxTargetBytes: MAX_BASE_IMAGE_BYTES,
+		})
+		.catch((error: unknown) => {
+			if ((error as { readonly code?: unknown } | undefined)?.code !== "TARGET_TOO_LARGE") throw error;
+			throw new SnapshotError({
+				code: "image-too-large",
+				message: `The base image grew past 1 TiB (${MAX_BASE_IMAGE_BYTES} bytes) while it was packed, so no base was published.`,
+				retryable: false,
+				cause: error,
+			});
+		});
 	const compactRawSha256 = created.bdiffSha256 ?? (await sha256FileStreaming(rawBdiffPath, signal)).sha256;
 	const compactRawBytes = created.bdiffFileBytes;
 
@@ -1496,6 +1509,11 @@ export async function publishSnapshotBaseFromDescriptor(
 		readonly repoUrl?: string;
 		readonly head?: string;
 		readonly blueprintHash?: string;
+		/**
+		 * Values that must never be published (from `readSecretScanValues`). The whole image is read through `fd`
+		 * before anything is stored, and a value found refuses with `secret-in-diff`.
+		 */
+		readonly secretValues?: readonly Buffer[];
 		readonly signal?: AbortSignal;
 	},
 ): Promise<PublishedSnapshotBase> {
@@ -1528,6 +1546,17 @@ export async function publishSnapshotBaseFromDescriptor(
 		const rawHash = await sha256FdStreaming(options.fd, options.signal, { limitBytes: MAX_BASE_IMAGE_BYTES });
 		if (rawHash.size > MAX_BASE_IMAGE_BYTES) throw changedWhileRead();
 		await assertUnchanged();
+		if (options.secretValues !== undefined && options.secretValues.length > 0) {
+			// Every byte, so a published base or a base record answered for an earlier copy never holds a listed value.
+			await assertNoSecretsInChangedRanges({
+				source: { fd: options.fd },
+				purpose: "publish",
+				ranges: [{ offset: 0, length: rawHash.size }],
+				size: rawHash.size,
+				values: options.secretValues,
+				...(options.signal !== undefined ? { signal: options.signal } : {}),
+			});
+		}
 		const baseId = computeBaseId(format, rawHash.sha256);
 		const image = { source: { fd: options.fd }, rawSha256: rawHash.sha256, imageBytes: rawHash.size, format };
 

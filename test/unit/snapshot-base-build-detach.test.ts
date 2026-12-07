@@ -59,6 +59,6 @@ describe("a base build detaches the image it built", () => {
 			prepareTestBase(sandbox, mock.controller),
 			(error) => isSnapshotError(error) && error.code === "busy",
 		);
-		assert.ok(detaches() > 1 && detaches() < 50, `${detaches()} detaches`);
+		assert.equal(detaches(), 8);
 	}, 30_000);
 });

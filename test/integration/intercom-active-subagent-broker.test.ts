@@ -732,7 +732,7 @@ const IDLE_QUEUE_DELIVERY_BOUND_MS = 10 * (INBOUND_FLUSH_DELAY_MS + INBOUND_IDLE
 
 for (const ui of [true, false]) {
 	for (const action of ["send", "ask"] as const) {
-		test(`public ${action} preserves ${ui ? "interactive idle queue" : "unrelated headless refusal"} when the child is background`, async () => {
+		test(`public ${action} reaches a busy ${ui ? "interactive parent once it is idle" : "headless parent at its next step"} when the child is background`, async () => {
 			const workStarted = Promise.withResolvers<void>();
 			const releaseWork = Promise.withResolvers<void>();
 			const inboundProbe = Promise.withResolvers<void>();
@@ -791,23 +791,13 @@ for (const ui of [true, false]) {
 				await workStarted.promise;
 				const result = peer.execute({ action, to: parent.id, message: "BACKGROUND-INPUT" }, asks.signal);
 				if (action === "send") assert.notEqual((await result).isError, true);
-				if (ui) await inboundProbe.promise;
-				if (!ui) {
-					if (action === "ask") {
-						assert.equal((await result).isError, true);
-						assert.match(getMessageText(await result), /busy in non-interactive mode/);
-					} else
-						await vi.waitFor(
-							() =>
-								assert.ok(
-									peer.session.messages.some((message) =>
-										getMessageText(message).includes("Intercom delivery failed"),
-									),
-								),
-							INNER_WAIT,
-						);
+				if (ui) {
+					await inboundProbe.promise;
+					assert.equal(incomingCards(parent).length, 0);
+				} else {
+					// Saved at once while the parent works, to be read at its next step.
+					await vi.waitFor(() => assert.equal(incomingCards(parent).length, 1), INNER_WAIT);
 				}
-				assert.equal(incomingCards(parent).length, 0);
 				assert.equal(parent.signal?.aborted, false);
 				assert.equal(workSignal?.aborted, false);
 				assert.deepEqual(ownerSnapshot(parent).tasks[0].observation, {
@@ -817,7 +807,22 @@ for (const ui of [true, false]) {
 				busy = false;
 				releaseWork.resolve();
 				await turn;
-				if (ui) {
+				if (!ui) {
+					// A run without a UI ends when its prompt does, so it never waits for an idle moment: the message is read at
+					// its next step and answered before the same prompt ends.
+					assert.equal(incomingCards(parent).length, 1);
+					if (action === "ask") {
+						assert.equal(replies.length, 1, JSON.stringify(parent.session.messages));
+						assert.notEqual(replies[0]?.isError, true, JSON.stringify(replies));
+						assert.match(getMessageText(await result), /BACKGROUND-ANSWER/);
+					}
+					assert.equal(
+						peer.session.messages.some((message) =>
+							/Intercom delivery failed|busy in non-interactive mode/.test(getMessageText(message)),
+						),
+						false,
+					);
+				} else {
 					// The queued message surfaces through the idle flush: its post-turn grace period, then an idle retry
 					// while the turn's last events settle. vitest's 1 s default leaves a slow runner almost no margin
 					// beyond that schedule (#3981 CI, Windows).
@@ -832,7 +837,7 @@ for (const ui of [true, false]) {
 						assert.notEqual(replies[0]?.isError, true, JSON.stringify(replies));
 						assert.match(getMessageText(await result), /BACKGROUND-ANSWER/);
 					}
-				} else assert.equal(incomingCards(parent).length, 0);
+				}
 				assert.equal(ownerSnapshot(parent).tasks[0].execution.kind, "running");
 				assert.equal(parent.starts, 1);
 			} finally {
@@ -848,6 +853,75 @@ for (const ui of [true, false]) {
 		});
 	}
 }
+
+test("an ask a busy headless parent admits but saves only after its prompt ended is answered in a turn of its own", async () => {
+	const workStarted = Promise.withResolvers<void>();
+	const releaseWork = Promise.withResolvers<void>();
+	const saving = Promise.withResolvers<void>();
+	const saveHeld = Promise.withResolvers<void>();
+	const parent = await observingParent("late-admission-headless", "background", {
+		ui: false,
+		extensionFactory: (atomic) => {
+			atomic.registerTool({
+				name: "working",
+				label: "Working",
+				description: "Unrelated parent work",
+				parameters: Type.Object({}),
+				async execute() {
+					workStarted.resolve();
+					await releaseWork.promise;
+					return { content: [{ type: "text", text: "done" }], details: {} };
+				},
+			});
+		},
+	});
+	const peer = await endpoint("late-admission-peer");
+	// The parent admits the ask while it is busy, but saving its card takes until after the parent's prompt ended.
+	const append = parent.sessionManager.appendCustomMessageEntry.bind(parent.sessionManager);
+	vi.spyOn(parent.sessionManager, "appendCustomMessageEntry").mockImplementation(async (customType, ...rest) => {
+		if (customType === "intercom_message") {
+			saving.resolve();
+			await saveHeld.promise;
+		}
+		return append(customType, ...rest);
+	});
+	const replies: Array<Awaited<ReturnType<typeof parent.execute>>> = [];
+	const respond: FauxResponseFactory = async (context) => {
+		if (context.messages.some((message) => getMessageText(message).includes("LATE-INPUT")))
+			replies.push(await parent.execute({ action: "reply", message: "LATE-ANSWER" }));
+		return fauxAssistantMessage("done");
+	};
+	parent.setResponses([
+		fauxAssistantMessage(fauxToolCall("subagent", {}), { stopReason: "toolUse" }),
+		fauxAssistantMessage(fauxToolCall("working", {}), { stopReason: "toolUse" }),
+		respond,
+		respond,
+	]);
+	const turn = parent.session.prompt("background child and unrelated work");
+	const asks = new AbortController();
+	try {
+		await workStarted.promise;
+		const result = peer.execute({ action: "ask", to: parent.id, message: "LATE-INPUT" }, asks.signal);
+		await saving.promise;
+		releaseWork.resolve();
+		await turn;
+		assert.equal(replies.length, 0, "the prompt ended before it could read the ask");
+		saveHeld.resolve();
+		// Saved after the prompt ended, the ask starts a turn of its own, as one that reaches an idle session does.
+		await vi.waitFor(() => assert.equal(replies.length, 1, JSON.stringify(parent.session.messages)), INNER_WAIT);
+		assert.notEqual(replies[0]?.isError, true, JSON.stringify(replies));
+		assert.match(getMessageText(await result), /LATE-ANSWER/);
+	} finally {
+		asks.abort();
+		saveHeld.resolve();
+		releaseWork.resolve();
+		parent.release();
+		parent.session.pauseQueuedMessages();
+		await turn;
+		await parent.host.close("session-close");
+		await Promise.all([parent.close(), peer.close()]);
+	}
+});
 
 test("simultaneous public parent send and child priority interrupt preserve the original owned execution", async () => {
 	const working = Promise.withResolvers<void>();

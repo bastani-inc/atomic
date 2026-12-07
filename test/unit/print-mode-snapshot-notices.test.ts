@@ -31,6 +31,7 @@ function runtimeSending(events: readonly Record<string, unknown>[]) {
 	const session = {
 		sessionManager: { getHeader: () => undefined, getSessionId: () => "print-snapshot-notices" },
 		agent: { waitForIdle: async () => {} },
+		_sealQueuedMessages: () => {},
 		state: { messages },
 		extensionRunner,
 		bindExtensions: vi.fn(async () => {}),

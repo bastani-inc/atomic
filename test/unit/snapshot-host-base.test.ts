@@ -19,6 +19,7 @@ import {
 	symlinkSync,
 	truncateSync,
 	writeFileSync,
+	writeSync,
 } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
@@ -40,6 +41,10 @@ import {
 	releaseSnapshotBaseCheckpoint,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import {
+	assertNoSecretsInChangedRanges,
+	readSecretScanValues,
+} from "../../packages/coding-agent/src/core/snapshots/secret-scan.js";
+import {
 	BLOCK,
 	createSnapshotSandbox,
 	IMAGE_BYTES,
@@ -47,12 +52,15 @@ import {
 	type SnapshotSandbox,
 	writeImageBlock,
 } from "../helpers/snapshot-image-fixtures.js";
+import { startStandInMountHelper } from "../helpers/stand-in-mount-helper.js";
 
 const stores: SnapshotObjectStore[] = [];
 const servers: Server[] = [];
 const fds: number[] = [];
+const cleanups: (() => Promise<void> | void)[] = [];
 
 afterEach(async () => {
+	while (cleanups.length > 0) await cleanups.pop()!();
 	while (stores.length > 0) await stores.pop()!.close();
 	while (servers.length > 0) {
 		const server = servers.pop()!;
@@ -103,6 +111,33 @@ async function countingPacks(run: () => Promise<unknown>): Promise<number> {
 		native.blockdiffCreate = create;
 	}
 	return packs;
+}
+
+/** Writes `text` into an existing image at `offset`, keeping its size. */
+function writeAt(path: string, offset: number, text: string): void {
+	const fd = openSync(path, "r+");
+	try {
+		writeSync(fd, Buffer.from(text), 0, Buffer.byteLength(text), offset);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/** A secrets file the scan accepts: mode 0600, owned by this user. */
+function writeSecretsFile(sandbox: SnapshotSandbox, values: readonly string[], mode = 0o600): string {
+	const path = join(sandbox.root, `secrets-${Math.random().toString(16).slice(2)}.json`);
+	writeFileSync(path, JSON.stringify({ values }), { mode });
+	chmodSync(path, mode);
+	return path;
+}
+
+/** Every file under `dir`, relative to it. */
+function filesUnder(dir: string): string[] {
+	if (!existsSync(dir)) return [];
+	return readdirSync(dir, { recursive: true, withFileTypes: true })
+		.filter((entry) => entry.isFile())
+		.map((entry) => join(entry.parentPath, entry.name).slice(dir.length + 1))
+		.sort();
 }
 
 function openReadOnly(path: string): number {
@@ -222,7 +257,10 @@ describe("publishing a base from a read-only descriptor", () => {
 						compression: "none",
 						format: "xfs-raw",
 					}),
-					snapshotError("changed-during-save", /changed while it was read, so no base was published/u),
+					(error) =>
+						snapshotError("changed-during-save", /changed while it was read, so no base was published/u)(error) &&
+						isSnapshotError(error) &&
+						error.retryable,
 				),
 			);
 			assert.equal(packs, 0, "the image was packed before the change was noticed");
@@ -340,6 +378,169 @@ describe("publishing a base from a read-only descriptor", () => {
 			assert.equal(existsSync(tempDir), false);
 		},
 		10_000,
+	);
+
+	// The image grows, sparsely, right before it is packed: after its size was checked and it was hashed.
+	test.skipIf(process.platform === "win32")(
+		"refuses an image that grows past 1 TiB as it is packed, before the pack reads it",
+		async ({ signal }) => {
+			const sandbox = createSnapshotSandbox("atomic-host-base-");
+			const image = writeBuilderImage(sandbox);
+			const store = await openStore(sandbox);
+			const native = loadNativeBlockdiff();
+			const create = native.blockdiffCreate;
+			native.blockdiffCreate = ((...args: Parameters<typeof create>) => {
+				truncateSync(image.path, 2 ** 40 + 4096);
+				return create(...args);
+			}) as typeof create;
+			try {
+				await assert.rejects(
+					publishSnapshotBaseFromDescriptor(store, {
+						fd: openReadOnly(image.path),
+						tempDir: join(sandbox.root, "tmp"),
+						compression: "none",
+						format: "xfs-raw",
+						signal,
+					}),
+					(error) =>
+						isSnapshotError(error) &&
+						error.code === "image-too-large" &&
+						error.message ===
+							"The base image grew past 1 TiB (1099511627776 bytes) while it was packed, so no base was published." &&
+						error.retryable === false,
+				);
+			} finally {
+				native.blockdiffCreate = create;
+			}
+			assert.equal(existsSync(join(sandbox.storeDir, "data")), false);
+		},
+		10_000,
+	);
+});
+
+const TOKEN = "ghs_builderbase_5c1e9a7d23f04b68";
+
+describe("publishing a base with a secret scan", () => {
+	const publish = (store: SnapshotObjectStore, sandbox: SnapshotSandbox, path: string, values?: readonly string[]) =>
+		publishSnapshotBaseFromDescriptor(store, {
+			fd: openReadOnly(path),
+			tempDir: join(sandbox.root, "tmp"),
+			compression: "none",
+			format: "xfs-raw",
+			...(values !== undefined ? { secretValues: values.map((value) => Buffer.from(value)) } : {}),
+		});
+
+	// A base is published only from the descriptor a POSIX mount helper hands over: a Windows helper answers with a path,
+	// which the publish refuses, and the native scanner reads a Windows HANDLE there, not a Node file descriptor.
+	test.skipIf(process.platform === "win32")(
+		"refuses a listed value in the image's last bytes with secret-in-diff, and stores nothing",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-base-");
+			const image = writeBuilderImage(sandbox);
+			writeAt(image.path, IMAGE_BYTES - TOKEN.length, TOKEN);
+			const store = await openStore(sandbox);
+
+			const refused = await publish(store, sandbox, image.path, ["unrelated-value", TOKEN]).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+
+			assert.ok(isSnapshotError(refused), String(refused));
+			assert.equal(refused.code, "secret-in-diff");
+			assert.equal(
+				refused.message,
+				`The publish found listed secret value #2 (UTF-8) at byte ${IMAGE_BYTES - TOKEN.length} of the base image, so ` +
+					"nothing was published or recorded. Overwrite the value where it is, in the file that holds it, in the " +
+					"machine that built the base: deleting the file leaves its bytes in the image's free space, where the next " +
+					"scan finds them again. Or trim the image's free space there (for example `fstrim -a`). Then take a new " +
+					"checkpoint and publish it with the same scan.",
+			);
+			assert.deepEqual(filesUnder(sandbox.storeDir), []);
+		},
+	);
+
+	// Publishing a whole base, and a file's mode, need POSIX file semantics.
+	test.skipIf(process.platform === "win32")(
+		"refuses an image published before without a scan, and leaves its record as it was",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-base-");
+			const image = writeBuilderImage(sandbox);
+			writeAt(image.path, 37 * BLOCK + 512, `token=${TOKEN}\n`);
+			const store = await openStore(sandbox);
+			const first = await publish(store, sandbox, image.path);
+			const stored = filesUnder(sandbox.storeDir);
+
+			await assert.rejects(
+				publish(store, sandbox, image.path, [TOKEN]),
+				snapshotError(
+					"secret-in-diff",
+					/^The publish found listed secret value #1 \(UTF-8\) at byte 152070 of the base image,/u,
+				),
+			);
+
+			assert.deepEqual(filesUnder(sandbox.storeDir), stored);
+			assert.deepEqual(await loadBaseRefFromStore(store, first.base.baseId), first.base);
+		},
+	);
+
+	// Publishing a whole base, and a file's mode, need POSIX file semantics.
+	test.skipIf(process.platform === "win32")(
+		"publishes the same base as without a scan when no listed value is in the image",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-base-");
+			const image = writeBuilderImage(sandbox);
+			const scanned = await publish(await openStore(sandbox), sandbox, image.path, [TOKEN]);
+			const other = createSnapshotSandbox("atomic-host-base-");
+			const plain = await publish(await openStore(other), other, image.path);
+
+			assert.equal(scanned.reused, false);
+			assert.equal(scanned.base.baseId, plain.base.baseId);
+			assert.equal(scanned.base.compactSha256, plain.base.compactSha256);
+		},
+	);
+
+	test("says the base image couldn't be read, and that nothing was published, when a read fails", async () => {
+		const sandbox = createSnapshotSandbox("atomic-host-base-");
+		const image = join(sandbox.root, "short.img");
+		writeFileSync(image, Buffer.alloc(BLOCK, 0x20));
+		await assert.rejects(
+			assertNoSecretsInChangedRanges({
+				source: { path: image },
+				purpose: "publish",
+				ranges: [{ offset: 0, length: 2 * BLOCK }],
+				size: 2 * BLOCK,
+				values: [Buffer.from(TOKEN)],
+			}),
+			snapshotError(
+				"io",
+				/^The secret scan couldn't read the base image \(.*the image ended at byte \d+.*\), so nothing was published or recorded\.$/u,
+			),
+		);
+	});
+
+	test("refuses a value with half of a surrogate pair, saying nothing was published", async () => {
+		const sandbox = createSnapshotSandbox("atomic-host-base-");
+		const path = writeSecretsFile(sandbox, [TOKEN, "half-\ud800-of-a-pair"]);
+		await assert.rejects(
+			readSecretScanValues(path, "publish"),
+			snapshotError(
+				"invalid-setting",
+				/: value #2 is not valid Unicode text: it has half of a surrogate pair\. Nothing was published\.$/u,
+			),
+		);
+	});
+
+	// Publishing a whole base, and a file's mode, need POSIX file semantics.
+	test.skipIf(process.platform === "win32")(
+		"says nothing was published when the secrets file can't be used",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-base-");
+			const path = writeSecretsFile(sandbox, [TOKEN], 0o644);
+			await assert.rejects(
+				readSecretScanValues(path, "publish"),
+				snapshotError("invalid-setting", /: its mode is 644; it must be 600\. Nothing was published\.$/u),
+			);
+		},
 	);
 });
 
@@ -774,6 +975,102 @@ describe.skipIf(process.platform === "win32")("base checkpoints kept by the moun
 			snapshotError("io", /answered open without a file descriptor/u),
 		);
 		assert.deepEqual(helper.requests, [{ op: "open", handle: { id: 3 } }]);
+	});
+
+	test("reads the secrets file before asking the store or the helper anything", async () => {
+		const sandbox = createSnapshotSandbox("atomic-host-helper-");
+		const helper = await startHelper(sandbox, () => ({ ok: true, op: "open", clonePath: "/c" }));
+		await assert.rejects(
+			publishSnapshotBaseFromHandle({
+				handle: "h-1",
+				scanSecretsFile: writeSecretsFile(sandbox, [TOKEN], 0o640),
+				snapshots: { mountHelper: helper.socketPath, storage: sandbox.storeUrl },
+				agentDir: sandbox.agentDir,
+				env: {},
+			}),
+			snapshotError("invalid-setting", /its mode is 640; it must be 600\. Nothing was published\.$/u),
+		);
+		assert.deepEqual(helper.requests, []);
+		assert.deepEqual(filesUnder(sandbox.storeDir), []);
+	});
+
+	test("host publish reads a relative --scan-secrets-file from the folder it ran in", async () => {
+		const sandbox = createSnapshotSandbox("atomic-host-helper-");
+		const helper = await startHelper(sandbox, () => ({ ok: true, op: "open", clonePath: "/c" }));
+		const lines: string[] = [];
+		const code = await runSnapshotsCommand(
+			["host", "publish", "--handle", '"h-1"', "--scan-secrets-file", "scan.json", "--storage", sandbox.storeUrl],
+			{
+				cwd: sandbox.root,
+				agentDir: sandbox.agentDir,
+				env: { ATOMIC_SNAPSHOTS_MOUNT_HELPER: helper.socketPath },
+				stdout: (line) => lines.push(line),
+				stderr: (line) => lines.push(line),
+			},
+		);
+		assert.equal(code, 1);
+		assert.equal(
+			lines.join("\n"),
+			`Error (invalid-setting): The secrets file "${join(sandbox.root, "scan.json")}" can't be used: it doesn't exist. Nothing was published.`,
+		);
+		assert.deepEqual(helper.requests, []);
+	});
+
+	test("host publish --scan-secrets-file refuses a base the helper hands over by descriptor when a listed value is in it, and stores nothing", async () => {
+		const sandbox = createSnapshotSandbox("atomic-host-helper-");
+		const images = join(sandbox.root, "helper-images");
+		const slots = join(sandbox.root, "helper-slots");
+		mkdirSync(images, { recursive: true });
+		mkdirSync(slots, { recursive: true });
+		// A real helper's answer to open: the kept copy as a read-only descriptor, by SCM_RIGHTS.
+		const helper = await startStandInMountHelper({
+			root: join(sandbox.root, "helper"),
+			images,
+			slots,
+			onCleanup: (cleanup) => cleanups.push(cleanup),
+		});
+		const imageBytes = 2 * 1024 * 1024;
+		const image = join(images, "base-job-3.img");
+		writeFileSync(image, Buffer.alloc(imageBytes));
+		writeAt(image, imageBytes - TOKEN.length, TOKEN);
+		const scan = writeSecretsFile(sandbox, [TOKEN]);
+		const lines: string[] = [];
+		const run = (args: string[]) =>
+			runSnapshotsCommand(args, {
+				cwd: sandbox.root,
+				agentDir: sandbox.agentDir,
+				env: { ATOMIC_SNAPSHOTS_MOUNT_HELPER: helper.path, ATOMIC_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR: images },
+				stdout: (line) => lines.push(line),
+				stderr: (line) => lines.push(line),
+			});
+		assert.equal(await run(["host", "checkpoint", "--image", image, "--json"]), 0);
+		const { handle } = JSON.parse(lines.pop()!) as { handle: unknown };
+		const published = await run([
+			"host",
+			"publish",
+			"--handle",
+			JSON.stringify(handle),
+			"--scan-secrets-file",
+			scan,
+			"--storage",
+			sandbox.storeUrl,
+			"--json",
+		]);
+		assert.equal(published, 1);
+		const said = lines.join("\n");
+		assert.match(said, /"code": "secret-in-diff"/u);
+		assert.match(
+			said,
+			new RegExp(
+				`The publish found listed secret value #1 \\(UTF-8\\) at byte ${imageBytes - TOKEN.length} of the base image, so nothing was published or recorded\\.`,
+				"u",
+			),
+		);
+		assert.ok(!said.includes(TOKEN), "the value is never printed");
+		assert.deepEqual(filesUnder(sandbox.storeDir), [], "nothing is stored: no object and no base record");
+		assert.deepEqual(helper.ops, ["checkpoint", "open"]);
+		lines.length = 0;
+		assert.equal(await run(["host", "release", "--handle", JSON.stringify(handle), "--json"]), 0);
 	});
 
 	test("prints the helper's handle as JSON and takes it back with --handle", async () => {

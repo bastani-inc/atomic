@@ -56,6 +56,7 @@ fn trigger_cleanup(dir: &Path) {
 		base_block_hashes: None,
 		base_size: None,
 		verify: false,
+		max_target_bytes: None,
 	})
 	.unwrap();
 }
