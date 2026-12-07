@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { insertForcedOptionsBeforeTerminator } from "./cli/args.ts";
-import { exitOnDecisionConfigError } from "./cli/settings-startup.ts";
+import { exitOnStartupFailure } from "./cli/settings-startup.ts";
 import { APP_NAME } from "./config.js";
 import { configureHttpDispatcher } from "./core/http-dispatcher.ts";
 import { main } from "./main.ts";
@@ -24,4 +24,4 @@ configureHttpDispatcher();
 // flags can only appear before the terminator, so last-wins is preserved.
 const { args, path } = takeInteractiveEngineBootstrapArg(process.argv.slice(2));
 const bootstrap = path === undefined ? [] : [INTERACTIVE_ENGINE_BOOTSTRAP_FLAG, path];
-main([...insertForcedOptionsBeforeTerminator(args, ["--mode", "rpc"]), ...bootstrap]).catch(exitOnDecisionConfigError);
+main([...insertForcedOptionsBeforeTerminator(args, ["--mode", "rpc"]), ...bootstrap]).catch(exitOnStartupFailure);
