@@ -13,6 +13,7 @@ import {
 	saveSnapshot,
 	writeRestoreMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { forkSnapshotInternal } from "../../packages/coding-agent/src/core/snapshots/restore.js";
 import {
 	BLOCK,
 	createMockMount,
@@ -389,6 +390,32 @@ describe("forking local worktree edits", () => {
 		assert.equal(forked.chain, "while-off");
 		assert.equal(forked.generation, 1);
 		assert.ok(forked.ms >= 0 && forked.ms <= Math.ceil(took), `${forked.ms} ms of ${took}`);
+	});
+
+	test("sets what it needs in the settings layer its caller's settings came in, so a filter of layers keeps both", async () => {
+		const env = await twoGenerations();
+		writeImageBlock(env.imageA, BLOCK * 8, 0xb8);
+		// An SDK caller allowing only SDK settings: the fork's own settings come in that layer too.
+		const fromSdk = await forkSnapshot({
+			newChain: true,
+			cwd: env.mountA,
+			chain: "sdk-only",
+			agentDir: env.sandbox.agentDir,
+			env: { ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "sdk" },
+			snapshots: { ...env.snapshots, on: false },
+		});
+		assert.equal(fromSdk.chain, "sdk-only");
+		// Atomic's CLI: its flags carry the fork's settings, and the SDK settings it was given still apply.
+		const fromCli = await forkSnapshotInternal({
+			newChain: true,
+			cwd: env.mountA,
+			chain: "from-flags",
+			agentDir: env.sandbox.agentDir,
+			env: {},
+			cli: {},
+			snapshots: env.snapshots,
+		});
+		assert.equal(fromCli.chain, "from-flags");
 	});
 
 	test("passes on the reason a local fork could not be saved", async () => {
