@@ -8,7 +8,7 @@ import { join, sep } from "node:path";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import { SnapshotStoreError } from "../../packages/coding-agent/src/core/snapshot-storage/errors.js";
 import { LocalSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/local.js";
-import { sha256Bytes } from "../../packages/coding-agent/src/core/snapshot-storage/stream-utils.js";
+import { renameReplacing, sha256Bytes } from "../../packages/coding-agent/src/core/snapshot-storage/stream-utils.js";
 import {
 	dataObjectKey,
 	manifestObjectKey,
@@ -590,5 +590,130 @@ describe("local snapshot store replacing a file Windows holds open", () => {
 		assert.equal(put.created, false);
 		assert.ok(installed !== undefined, "the repair's rename was held back");
 		assert.equal((await stat(path)).ino, installed, "the other writer's copy is the one in place");
+	});
+
+	it("a conditional overwrite that the rename keeping readers going carried out is reported as done", async () => {
+		const store = new LocalSnapshotObjectStore(rootDir);
+		const original = Buffer.from("original manifest");
+		const put = await store.putIfAbsent("manifests/m", original, {
+			sha256: sha256Bytes(original),
+			size: original.byteLength,
+		});
+		natives.renameReplacingAsync = async (from, to) => {
+			nativeRenames.push(from);
+			renameSync(from, to);
+			return true;
+		};
+		faults.rename = (source) => {
+			if (source.includes(".put-")) throw errnoError("EPERM");
+		};
+		const repair = Buffer.from("repaired manifest");
+
+		const replaced = await store.putConditional("manifests/m", repair, {
+			sha256: sha256Bytes(repair),
+			size: repair.byteLength,
+			ifMatchEtag: put.etag,
+		});
+		assert.equal(replaced.created, true);
+		assert.equal(await readFile(join(rootDir, "manifests", "m"), "utf8"), "repaired manifest");
+		assert.ok(nativeRenames.some((from) => from.includes(".put-")));
+	});
+
+	/** A new file to rename over `to.txt`, with Node's renames of it refused with `code` the first `refusals` times. */
+	async function refusedRename(code: string, refusals: number) {
+		const from = join(tempDir, "from.txt");
+		const to = join(tempDir, "to.txt");
+		await writeFile(from, "new");
+		await writeFile(to, "old");
+		const tries = { count: 0 };
+		faults.rename = (source) => {
+			if (source !== from) return;
+			tries.count += 1;
+			if (tries.count <= refusals) throw errnoError(code);
+		};
+		const rename = (signal?: AbortSignal) =>
+			renameReplacing(from, to, signal ? { signal } : {}).then(
+				(renamed) => ({ renamed, error: undefined as unknown }),
+				(error: unknown) => ({ renamed: undefined, error }),
+			);
+		return { rename, tries, content: () => readFile(to, "utf8") };
+	}
+
+	it("tries Node's rename again while Windows refuses it with EPERM, EACCES or EBUSY, and not after any other error", async () => {
+		for (const code of ["EPERM", "EACCES", "EBUSY"]) {
+			const held = await refusedRename(code, 1);
+			const outcome = await held.rename();
+			assert.equal(outcome.renamed, true, `${code}: ${String(outcome.error)}`);
+			assert.equal(held.tries.count, 2, `${code}: tried again`);
+			assert.equal(await held.content(), "new", code);
+		}
+		const other = await refusedRename("ENOSPC", 1);
+		const outcome = await other.rename();
+		assert.equal((outcome.error as NodeJS.ErrnoException | undefined)?.code, "ENOSPC");
+		assert.equal(other.tries.count, 1, "not tried again");
+		assert.equal(await other.content(), "old");
+	});
+
+	it("gives up on a rename Windows keeps refusing after its retries, with the refusal", async () => {
+		const refused = await refusedRename("EPERM", Number.POSITIVE_INFINITY);
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+		let outcome: Awaited<ReturnType<typeof refused.rename>>;
+		try {
+			const pending = refused.rename();
+			for (let waited = 0; waited < 20_000; waited += 500) await vi.advanceTimersByTimeAsync(500);
+			outcome = await pending;
+		} finally {
+			vi.useRealTimers();
+		}
+		assert.equal((outcome.error as NodeJS.ErrnoException | undefined)?.code, "EPERM");
+		assert.equal(refused.tries.count, 10, "the first try and nine more, about 7 seconds apart in all");
+		assert.equal(await refused.content(), "old");
+	});
+
+	it("stops waiting to try a refused rename again as soon as it is cancelled", async () => {
+		const refused = await refusedRename("EBUSY", Number.POSITIVE_INFINITY);
+		const controller = new AbortController();
+		const started = performance.now();
+		setTimeout(() => controller.abort(new Error("caller stopped")), 50);
+		const outcome = await refused.rename(controller.signal);
+		assert.equal((outcome.error as Error | undefined)?.message, "caller stopped");
+		assert.ok(performance.now() - started < 2_000, "it didn't wait out the retries");
+		assert.equal(await refused.content(), "old");
+	});
+});
+
+describe("renaming over a file outside Windows", () => {
+	const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+	let tempDir: string;
+
+	beforeEach(async () => {
+		tempDir = await mkdtemp(join(tmpdir(), "atomic-rename-posix-"));
+		Object.defineProperty(process, "platform", { ...platform, value: "linux" });
+	});
+
+	afterEach(async () => {
+		Object.defineProperty(process, "platform", platform);
+		faults.rename = undefined;
+		await rm(tempDir, { recursive: true, force: true });
+	});
+
+	it("reports a refused rename at once, without trying again", async () => {
+		const from = join(tempDir, "from.txt");
+		const to = join(tempDir, "to.txt");
+		await writeFile(from, "new");
+		faults.rename = (source) => {
+			if (source === from) throw errnoError("EPERM");
+		};
+		let attempts = 0;
+		await assert.rejects(
+			renameReplacing(from, to, {
+				beforeEachAttempt: async () => {
+					attempts += 1;
+					return true;
+				},
+			}),
+			{ code: "EPERM" },
+		);
+		assert.equal(attempts, 1);
 	});
 });
