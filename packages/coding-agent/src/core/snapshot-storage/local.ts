@@ -35,7 +35,7 @@ import * as path from "node:path";
 import { dirname, join, resolve, toNamespacedPath } from "node:path";
 import { createModuleRequire } from "../../utils/module-require.js";
 import { type BoundDirectory, bindDirectory, isSameDirectory } from "./bound-directory.js";
-import { SnapshotStoreError } from "./errors.js";
+import { SnapshotConfigError, type SnapshotConfigSource, SnapshotStoreError } from "./errors.js";
 import {
 	hashFileOffMainThread,
 	iterateSourceChunks,
@@ -215,6 +215,20 @@ async function publishExclusiveKeepTmpOnConflict(tmpPath: string, destPath: stri
 	}
 }
 
+/** The key a local store's objects are written under, and the setting it came from, as a refusal names it. */
+export interface LocalSnapshotStoreKey {
+	/** `plain`, or an ID of the client-side key that never reveals it. */
+	readonly id: string;
+	readonly source: SnapshotConfigSource;
+	readonly field: string;
+}
+
+/**
+ * The key of each local folder a store with a key (`LocalSnapshotStoreKey`) holds bound, by its device and file IDs,
+ * and how many such stores hold it: one folder holds one key's objects.
+ */
+const folderKeys = new Map<string, { readonly key: string; stores: number }>();
+
 export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	readonly storageType = "local" as const;
 	readonly url: string;
@@ -222,14 +236,90 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	readonly rootDir: string;
 	private boundRoot?: BoundDirectory;
 	private rootBinding?: Promise<BoundDirectory>;
+	/** A root bound before the store was made, which its first binding takes as it is. */
+	private adoptedRoot?: BoundDirectory;
+	private readonly key?: LocalSnapshotStoreKey;
+	/** The folder this store holds under its key in `folderKeys`. */
+	private claimedFolder?: string;
 	private closed = false;
 	private activeOperations = 0;
 	private readonly idleWaiters: (() => void)[] = [];
 
-	constructor(rootDir: string, canonicalUrl?: string) {
+	/**
+	 * With `key`, the store holds its folder under that key once bound, and no other key's store can bind it meanwhile.
+	 * With `root`, it uses that bound folder, already checked, instead of binding `rootDir` again.
+	 */
+	constructor(
+		rootDir: string,
+		canonicalUrl?: string,
+		options: { readonly key?: LocalSnapshotStoreKey; readonly root?: BoundDirectory } = {},
+	) {
 		this.rootDir = resolve(rootDir);
 		const normalized = this.rootDir.replaceAll("\\", "/");
 		this.url = canonicalUrl ?? (normalized.startsWith("/") ? `file://${normalized}` : `file:///${normalized}`);
+		this.key = options.key;
+		this.adoptedRoot = options.root;
+	}
+
+	/**
+	 * Binds the root folder now rather than at first use, so the store writes only into the folder it was opened on;
+	 * a link in its path pointed elsewhere later doesn't move it. With `anotherThan`, the storage's folder, the root
+	 * must already be there and be another directory, as their real paths and device and file IDs say (a link, a
+	 * linked folder above it or a bind mount reach one folder by two paths); a folder that isn't there can't be told
+	 * apart, so it is refused too.
+	 */
+	async open(anotherThan?: string): Promise<void> {
+		await this.mapFsErrors("open", "", async () => {
+			if (anotherThan !== undefined) this.adoptedRoot = await this.bindAnotherFolder(anotherThan);
+			await this.ensureRoot();
+		});
+	}
+
+	private async bindAnotherFolder(storage: string): Promise<BoundDirectory> {
+		const field = this.key?.field ?? "baseEncryption";
+		const refuse = (summary: string, hint: string): never => {
+			throw new SnapshotConfigError({
+				code: "invalid-setting",
+				source: this.key?.source ?? "sdk",
+				field,
+				summary,
+				hint,
+			});
+		};
+		const bind = async (folder: string) => {
+			try {
+				return await bindDirectory(await realpath(folder));
+			} catch (error) {
+				if (isErrno(error, "ENOENT", "ENOTDIR")) return undefined;
+				throw error;
+			}
+		};
+		const base = await bind(this.rootDir);
+		try {
+			const main = await bind(storage);
+			await main?.release();
+			for (const [found, folder] of [
+				[base, this.rootDir],
+				[main, storage],
+			] as const) {
+				if (found === undefined) {
+					refuse(
+						`${field} is set, but the folder ${folder} isn't there or isn't a folder, so Atomic can't tell the base store's folder from the storage's`,
+						`Create it (${process.platform === "win32" ? "New-Item -ItemType Directory -Path" : "mkdir -p -m 700"} ${folder}) and run the command again, or drop ${field}.`,
+					);
+				}
+			}
+			if (base!.dev === main!.dev && base!.ino === main!.ino) {
+				refuse(
+					`${field} is set, but the base store's folder ${this.rootDir} is the same folder as the storage's ${storage}, so its prepared bases are under the storage key`,
+					`Drop ${field}, or point --base-storage (snapshots.baseStorage) at another folder.`,
+				);
+			}
+		} catch (error) {
+			await base?.release();
+			throw error;
+		}
+		return base!;
 	}
 
 	/**
@@ -267,11 +357,48 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	private async bindRoot(): Promise<BoundDirectory> {
-		await mkdir(this.rootDir, { recursive: true, mode: 0o700 });
-		const bound = await bindDirectory(await realpath(this.rootDir));
-		if (bound === undefined) throw this.rootReplacedError();
+		let bound = this.adoptedRoot;
+		this.adoptedRoot = undefined;
+		if (bound === undefined) {
+			await mkdir(this.rootDir, { recursive: true, mode: 0o700 });
+			bound = await bindDirectory(await realpath(this.rootDir));
+			if (bound === undefined) throw this.rootReplacedError();
+		}
+		try {
+			this.claimFolder(bound);
+		} catch (error) {
+			await bound.release();
+			throw error;
+		}
 		this.boundRoot = bound;
 		return bound;
+	}
+
+	/** Holds `bound` under this store's key, refusing a folder another store holds under another key. */
+	private claimFolder(bound: BoundDirectory): void {
+		if (this.key === undefined) return;
+		const folder = `${bound.dev}:${bound.ino}`;
+		const held = folderKeys.get(folder);
+		if (held !== undefined && held.key !== this.key.id) {
+			throw new SnapshotConfigError({
+				code: "invalid-setting",
+				source: this.key.source,
+				field: this.key.field,
+				summary: `The folder ${bound.path} is open as snapshot storage under another key, so ${this.url} can't use it under this one`,
+				hint: "One folder holds one key's objects: point --storage (snapshots.storage) and --base-storage (snapshots.baseStorage) at different folders.",
+			});
+		}
+		if (held === undefined) folderKeys.set(folder, { key: this.key.id, stores: 1 });
+		else held.stores += 1;
+		this.claimedFolder = folder;
+	}
+
+	private releaseFolder(): void {
+		const folder = this.claimedFolder;
+		if (folder === undefined) return;
+		this.claimedFolder = undefined;
+		const held = folderKeys.get(folder);
+		if (held !== undefined && --held.stores === 0) folderKeys.delete(folder);
 	}
 
 	private closedError(): SnapshotStoreError {
@@ -1269,7 +1396,11 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		this.closed = true;
 		if (this.activeOperations > 0) await new Promise<void>((resolve) => this.idleWaiters.push(resolve));
 		const bound = await this.rootBinding?.catch(() => undefined);
+		this.releaseFolder();
 		await bound?.release();
+		// A root adopted but never bound is released here.
+		await this.adoptedRoot?.release();
+		this.adoptedRoot = undefined;
 	}
 
 	/** Runs one public operation, counted so that `close()` releases the root folder only once none is in progress. */
