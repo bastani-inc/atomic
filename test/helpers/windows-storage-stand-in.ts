@@ -61,6 +61,11 @@ export interface WindowsStorageModel {
 		ParentProcessId?: number;
 		CreationDate?: string;
 	}[];
+	/**
+	 * How long each next `Get-CimInstance Win32_Process` takes to answer, in ms, one entry per call (every call is
+	 * logged as `Get-CimInstance`). Once used up, calls answer at once.
+	 */
+	processListingDelaysMs: number[];
 	/** Volume name → how many lock attempts fail before `LockAndDismount` locks it; absent means it locks at once. */
 	lockFailures: Record<string, number>;
 	/**
@@ -129,6 +134,7 @@ export function emptyModel(): WindowsStorageModel {
 		disks: [],
 		staleMountPoints: {},
 		processes: [],
+		processListingDelaysMs: [],
 		lockFailures: {},
 		refusedDetaches: {},
 		holders: [],
@@ -323,6 +329,13 @@ function global:Get-CimInstance {
     $number = if ($Filter -match 'Number = (\d+)') { [int]$Matches[1] } else { $null }
     foreach ($d in $s.disks) { if ((Test-FakeDiskPresent $s $d) -and ($null -eq $number -or $d.Number -eq $number)) { ConvertTo-FakeDisk $d } }
     return
+  }
+  Write-FakeCall 'Get-CimInstance' @('Win32_Process')
+  $delays = @($s.processListingDelaysMs)
+  if ($delays.Count -gt 0) {
+    $s.processListingDelaysMs = @($delays | Select-Object -Skip 1)
+    Save-FakeState $s
+    if ([int]$delays[0] -gt 0) { [System.Threading.Thread]::Sleep([int]$delays[0]) }
   }
   foreach ($p in $s.processes) { $o = [pscustomobject]$p; if ($p.CreationDate) { $o.CreationDate = [datetime]::FromFileTimeUtc([long]$p.CreationDate) }; $o }
 }

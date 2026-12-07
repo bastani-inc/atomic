@@ -5126,12 +5126,19 @@ function createWindowsMountController(): SnapshotMountController {
 			let holders = windowsHolders(res.stdout);
 			// When only the processes the caller lets go hold the worktree (the shells that started Atomic, which only
 			// have their current folder there), detach anyway, as `force` does.
-			if (
-				res.exitCode === 3 &&
-				!force &&
-				forceWhenOnlyHeldBy?.length &&
-				(await windowsHeldOnlyBy(res.stdout, forceWhenOnlyHeldBy))
-			) {
+			let onlyLetGo = false;
+			try {
+				onlyLetGo =
+					res.exitCode === 3 &&
+					!force &&
+					forceWhenOnlyHeldBy !== undefined &&
+					forceWhenOnlyHeldBy.length > 0 &&
+					(await windowsHeldOnlyBy(res.stdout, forceWhenOnlyHeldBy, signal));
+			} catch (error) {
+				restoreCwd();
+				throw error;
+			}
+			if (onlyLetGo) {
 				try {
 					res = await runPsRaw(windowsUnmountImageScript(imagePath, mountPoint, { force: true }), signal);
 				} catch (error) {
@@ -5433,13 +5440,21 @@ function parseProcessTable(stdout: string): Map<number, ListedProcess> {
  * Windows' process table: each process's parent, and when it started in 100-ns ticks since 1601 UTC as
  * `ToFileTimeUtc` gives it (Windows lists the start to the microsecond). Empty when it can't be read.
  */
-async function readWindowsProcessTable(): Promise<Map<number, ListedProcess>> {
-	const listed = await runCommandAsync("powershell.exe", [
-		"-NoProfile",
-		"-NonInteractive",
-		"-Command",
-		'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $(if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() })" }',
-	]).catch(() => undefined);
+async function readWindowsProcessTable(signal?: AbortSignal): Promise<Map<number, ListedProcess>> {
+	const listed = await runCommandAsync(
+		"powershell.exe",
+		[
+			"-NoProfile",
+			"-NonInteractive",
+			"-Command",
+			'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $(if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() })" }',
+		],
+		{ signal },
+	).catch((error: unknown) => {
+		// A stopped caller stops here too; a listing that fails otherwise is an empty one.
+		if (signal?.aborted) throw error;
+		return undefined;
+	});
 	return parseProcessTable(listed?.exitCode === 0 ? listed.stdout : "");
 }
 
@@ -5517,11 +5532,11 @@ function windowsHolderStarts(stdout: string): Map<number, bigint | undefined> {
  * than this one counts only when it is, in Windows' process table read now, one of the processes that started this
  * one, listed as starting when Restart Manager says the holder started. An ID alone never counts.
  */
-async function windowsHeldOnlyBy(stdout: string, pids: readonly number[]): Promise<boolean> {
+async function windowsHeldOnlyBy(stdout: string, pids: readonly number[], signal?: AbortSignal): Promise<boolean> {
 	const holders = windowsHolderStarts(stdout);
 	if (holders.size === 0 || ![...holders.keys()].every((pid) => pids.includes(pid))) return false;
 	if ([...holders.keys()].every((pid) => pid === process.pid)) return true;
-	const ancestors = windowsAncestorsIn(await readWindowsProcessTable());
+	const ancestors = windowsAncestorsIn(await readWindowsProcessTable(signal));
 	return [...holders].every(
 		([pid, started]) => pid === process.pid || (started !== undefined && sameStart(ancestors.get(pid), started)),
 	);
