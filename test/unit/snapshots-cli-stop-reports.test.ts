@@ -202,7 +202,6 @@ describe("a command stopped by a signal", () => {
 		stubs.after.prepare = { base, localBasePath: join(root, "b1.img"), reused: false };
 		stubs.after.ensure = { base, localBasePath: join(root, "b1.img"), cacheHit: true };
 		stubs.after.verify = { cached: 0, checked: 0, notDue: 0, evicted: [], failed: [] };
-		stubs.after.checkpoint = { handle: "h1" };
 		stubs.after.release = { alreadyReleased: false };
 		stubs.after.publish = { base };
 		const handle = JSON.stringify({ handle: "h1" });
@@ -213,7 +212,6 @@ describe("a command stopped by a signal", () => {
 			["host", "ensure", "b1", "--json"],
 			["host", "seed", SEED_IMAGE, "--json"],
 			["host", "verify", "--json"],
-			["host", "checkpoint", "--image", join(root, "base.img"), "--json"],
 			["host", "release", "--handle", handle, "--json"],
 			["host", "publish", "--handle", handle, "--json"],
 		]) {
@@ -221,10 +219,27 @@ describe("a command stopped by a signal", () => {
 		}
 	});
 
-	it("while off or storage saves the setting reports the stop", async () => {
+	it("after a host checkpoint finishes still gives its handle, which is the only way to release the copy", async () => {
+		stubs.after.checkpoint = { handle: "h1" };
+		assert.deepEqual(await run(["host", "checkpoint", "--image", join(root, "base.img"), "--json"]), {
+			code: 143,
+			out: [JSON.stringify({ handle: "h1" }, null, 2)],
+			err: [],
+		});
+	});
+
+	it("while off or storage saves the setting says it saved it, then reports the stop", async () => {
 		stubs.after.stopOnFlush = true;
-		assert.deepEqual(await run(["off"]), { code: 143, out: [], err: [`Error (aborted): ${STOPPED}`] });
-		assert.deepEqual(await run(["storage", STORAGE]), { code: 143, out: [], err: [`Error (aborted): ${STOPPED}`] });
+		assert.deepEqual(await run(["off"]), {
+			code: 143,
+			out: ["Snapshots turned off in global settings."],
+			err: [`Error (aborted): ${STOPPED}`],
+		});
+		assert.deepEqual(await run(["storage", STORAGE]), {
+			code: 143,
+			out: [`Saved snapshot storage ${STORAGE} (azure) in global settings.`],
+			err: [`Error (aborted): ${STOPPED}`],
+		});
 	});
 
 	it("while status --check checks the storage reports the stop instead of the report", async () => {

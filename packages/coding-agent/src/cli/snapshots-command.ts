@@ -1354,9 +1354,10 @@ async function runSnapshotsSubcommand(
 		}
 		settings.setSnapshotStorageSettings({ on: false }, scope);
 		await settings.flush();
+		// The setting is saved: say so, then report a stop that came meanwhile, as `on` does.
+		out(`Snapshots turned off in ${scope} settings.`);
 		const stopped = reportIfStopped(false);
 		if (stopped !== undefined) return stopped;
-		out(`Snapshots turned off in ${scope} settings.`);
 		return 0;
 	}
 
@@ -1387,9 +1388,10 @@ async function runSnapshotsSubcommand(
 			const parsed = parseSnapshotStorageUrl(urlArg, "cli", "snapshots.storage");
 			settings.setSnapshotStorageSettings({ storage: parsed.canonicalUrl }, scope);
 			await settings.flush();
+			// The setting is saved: say so, then report a stop that came meanwhile, as `on` does.
+			out(`Saved snapshot storage ${parsed.canonicalUrl} (${parsed.storageType}) in ${scope} settings.`);
 			const stopped = reportIfStopped(false);
 			if (stopped !== undefined) return stopped;
-			out(`Saved snapshot storage ${parsed.canonicalUrl} (${parsed.storageType}) in ${scope} settings.`);
 			return 0;
 		} catch (error) {
 			return reportFailure(error, false);
@@ -1684,8 +1686,7 @@ async function runSnapshotsSubcommand(
 						throw new SnapshotsUsageError(`"${named("base checkpoint")}" needs --image <path>`);
 					}
 					const ckpt = await checkpointSnapshotBase({ ...hostOptions, imagePath });
-					const stopped = reportIfStopped(asJson);
-					if (stopped !== undefined) return stopped;
+					// Reported even after a stop: only this handle lets the mount helper release the copy it now keeps.
 					if (asJson) out(JSON.stringify(ckpt, null, 2));
 					else {
 						const handle = JSON.stringify(ckpt.handle ?? null);

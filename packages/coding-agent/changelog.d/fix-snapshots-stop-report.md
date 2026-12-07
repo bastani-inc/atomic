@@ -5,6 +5,6 @@
   - from `collect`, its own advice about the grace or `--no-active-writers`, or the collection it finished;
   - from `status --check`, its report;
   - from `on`, a warning about the storage check that the stop interrupted;
-  - from `list`, `head`, `off`, `storage`, `base create`, and the host `ensure`, `seed`, `verify`, `checkpoint`, `release`, `publish` and `fetch` steps, their result when the step finished after the signal.
+  - from `list`, `head`, `off`, `storage`, `base create`, and the host `ensure`, `seed`, `verify`, `release`, `publish` and `fetch` steps, their result when the step finished after the signal.
 
-  `on` still says it turned snapshots on, because it saved the setting before the stop.
+  `on`, `off` and `storage` still say what they saved, because they saved the setting before the stop. A `host checkpoint` that finished still prints its handle, because only that handle lets the mount helper release the copy it keeps.
