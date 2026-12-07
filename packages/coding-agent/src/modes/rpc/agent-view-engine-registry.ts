@@ -2,7 +2,7 @@
  * The engine side of the subagents an isolated engine's host shows on its main screen. Each view is the same port the
  * in-process host uses (`LocalAgentViewPort`), over the session's owner task view, with its transcript mounted as a
  * remote component the host draws in its transcript area (`placement: "transcript"`). Every status change is sent
- * as `engine_agent_view_status`, once per microtask.
+ * as `engine_agent_view_status`, once per microtask, and before the answer to the host's command that made it.
  */
 import type { TUI } from "@bastani/atomic-tui";
 import { getExtensionRuntimeEventBus } from "../../core/extensions/loader-core.js";
@@ -58,6 +58,8 @@ export interface EngineAgentViews {
 interface EngineView {
 	readonly port: AgentViewPort;
 	readonly componentId: string;
+	/** Send the view's status as it is now, unless it went already. */
+	sendStatusNow(): void;
 	close(): void;
 }
 
@@ -534,27 +536,35 @@ class EngineAgentViewRegistry implements EngineAgentViews {
 		let scheduled = false;
 		let sentRows = queuedRowTexts(port.status());
 		let sentShown = port.userMessagesShown();
+		let sentStatus: AgentViewStatus | undefined;
+		const sendStatus = () => {
+			scheduled = false;
+			if (this.views.get(viewId)?.port !== port) return;
+			const status = port.status();
+			if (status === sentStatus) return;
+			const rows = queuedRowTexts(status);
+			const shown = port.userMessagesShown();
+			// A queued row the host takes away because its message reached the transcript goes after that
+			// transcript: its frame, if one is due, is sent first, so no frame the host paints shows the message in
+			// neither place. A row taken back without a delivery (Alt+Up, Esc) goes at once.
+			if (shown !== sentShown && removesRow(sentRows, rows)) mount.paintPendingFrame();
+			sentRows = rows;
+			sentShown = shown;
+			sentStatus = status;
+			send({ type: "engine_agent_view_status", viewId, status });
+		};
 		const unsubscribe = port.subscribe(() => {
 			if (scheduled) return;
 			scheduled = true;
-			queueMicrotask(() => {
-				scheduled = false;
-				if (this.views.get(viewId)?.port !== port) return;
-				const status = port.status();
-				const rows = queuedRowTexts(status);
-				const shown = port.userMessagesShown();
-				// A queued row the host takes away because its message reached the transcript goes after that
-				// transcript: its frame, if one is due, is sent first, so no frame the host paints shows the message in
-				// neither place. A row taken back without a delivery (Alt+Up, Esc) goes at once.
-				if (shown !== sentShown && removesRow(sentRows, rows)) mount.paintPendingFrame();
-				sentRows = rows;
-				sentShown = shown;
-				send({ type: "engine_agent_view_status", viewId, status });
-			});
+			queueMicrotask(sendStatus);
 		});
 		const view: EngineView = {
 			port,
 			componentId: mount.componentId,
+			sendStatusNow: () => {
+				port.flushStatus();
+				sendStatus();
+			},
 			close: () => {
 				unsubscribe();
 				mount.close();
@@ -571,6 +581,15 @@ class EngineAgentViewRegistry implements EngineAgentViews {
 		this.views.delete(viewId);
 		view.close();
 		return true;
+	}
+
+	/**
+	 * Send view `viewId`'s status as it is now, ahead of anything this engine sends after it: the answer to a command
+	 * that changed the status (a message queued, a queue taken back) never reaches the host before the status does, so
+	 * an engine lost in between never takes with it a message the host no longer shows anywhere.
+	 */
+	sendStatusNow(viewId: string): void {
+		this.views.get(viewId)?.sendStatusNow();
 	}
 
 	dispose(): void {

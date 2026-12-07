@@ -1,5 +1,6 @@
 import type { PromptDisposition } from "../../core/agent-session-types.js";
 import type { AgentViewPort } from "../interactive/agent-view/contracts.ts";
+import { engineAgentViewRegistry } from "./agent-view-engine-registry.ts";
 import type { EngineAgentViewContext } from "./agent-view-rpc.ts";
 import type { AgentViewRpcCommand } from "./agent-view-rpc-types.ts";
 import { engineAgentViews } from "./agent-view-rpc-view.ts";
@@ -22,11 +23,17 @@ async function onPort(
 ): Promise<RpcResponse> {
 	const port = viewPort(context, command.viewId);
 	if (port === undefined) return createRpcErrorResponse(command.id, command.type, VIEW_CLOSED);
+	let response: RpcResponse;
 	try {
-		return createRpcSuccessResponse(command.id, command.type, await run(port));
+		response = createRpcSuccessResponse(command.id, command.type, await run(port));
 	} catch (error) {
-		return createRpcErrorResponse(command.id, command.type, formatRpcErrorMessage(error), error);
+		response = createRpcErrorResponse(command.id, command.type, formatRpcErrorMessage(error), error);
 	}
+	// The view's status as the command left it goes out first: the host keeps a message it sent as a queued row only
+	// until the answer, and from then on in the queue the status lists, so an answer ahead of that status would leave
+	// an engine lost in between holding the message the host no longer shows (or the queue it already took back).
+	engineAgentViewRegistry(context.session)?.sendStatusNow(command.viewId);
+	return response;
 }
 
 /** Send the host's message to the viewed subagent: queued in its lane while it works, else its next turn. */
