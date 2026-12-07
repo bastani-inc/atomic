@@ -200,14 +200,14 @@ for (const userCommand of [false, true]) {
 				try {
 					await client.start();
 					for (const input of inputs) {
-						const ended = Promise.withResolvers<void>();
+						const settled = Promise.withResolvers<void>();
 						const stop = client.onEvent((event) => {
-							if (event.type === "agent_end") ended.resolve();
+							if (event.type === "agent_settled") settled.resolve();
 						});
 						try {
 							assert.equal(await client.prompt(input), userCommand ? "handled" : "started", input);
 							if (userCommand) assert.equal(notices.pop(), expected(input));
-							else await ended.promise;
+							else await settled.promise;
 						} finally {
 							stop();
 						}
