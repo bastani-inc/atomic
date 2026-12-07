@@ -5,7 +5,7 @@
 
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { stat } from "node:fs/promises";
-import { dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { APP_NAME } from "../config.js";
 import { SettingsManager } from "../core/settings-manager.ts";
@@ -705,24 +705,27 @@ const WORKTREE_SUBCOMMANDS: ReadonlySet<string> = new Set([
 
 /**
  * The folder a mount at `mountPoint` would cover while this process (and the shell that started it) is inside it, on
- * systems where a shell keeps its old folder after something is mounted over it. The folders are compared by their
- * real paths, because the current folder is always reported with links resolved: on macOS the temporary folder under
- * `/var` is reported under `/private/var`.
+ * systems where a shell keeps its old folder after something is mounted over it. The current folder is always reported
+ * with links resolved (on macOS the temporary folder under `/var` is reported under `/private/var`), so the folders
+ * that hold `mountPoint` are compared by their real path. `mountPoint`'s own name is kept: a link there is not a folder
+ * a worktree is mounted on, and the mount refuses it.
  */
 function mountCoversShell(mountPoint: string): string | undefined {
 	if (process.platform === "win32") return undefined;
 	const target = resolve(mountPoint);
-	const realTarget = realPathOr(target);
-	const shellCwd = realPathOr(process.cwd());
+	const realTarget = inRealParent(target);
+	const shellCwd = resolve(process.cwd());
 	return shellCwd === realTarget || shellCwd.startsWith(`${realTarget}${sep}`) ? target : undefined;
 }
 
-/** The real path of `path`, or `path` resolved as it is when a part of it doesn't exist or can't be read. */
-function realPathOr(path: string): string {
+/** `path` with the folders that hold it replaced by their real path, or `path` as it is when they can't be resolved. */
+function inRealParent(path: string): string {
+	const parent = dirname(path);
+	if (parent === path) return path;
 	try {
-		return realPathSync(path);
+		return join(realPathSync(parent), basename(path));
 	} catch {
-		return resolve(path);
+		return path;
 	}
 }
 
