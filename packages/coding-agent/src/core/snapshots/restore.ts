@@ -29,6 +29,7 @@ import {
 	type PublishSnapshotBlobInput,
 	publishSnapshot,
 	type ResolvedSnapshotStorageConfig,
+	redactStorageSecrets,
 	type SnapshotObjectStore,
 	sha256Bytes,
 	snapshotStorageError,
@@ -512,11 +513,17 @@ export function unconfirmedWorktreeError(
 	host?: {
 		readonly mount: "mounted" | "unknown";
 		readonly keepAtLeast?: { readonly now: number; readonly needed: number };
+		/** The chain the restore reads, which a rollback naming another chain sets apart from the worktree's. */
+		readonly restoreChain?: string;
+		/** Storage only the session's settings name, which a shell command needs spelled out. */
+		readonly sessionStorage?: string;
 	},
 ): SnapshotError {
 	const refused = `"${mountPoint}" holds a worktree of chain "${chain}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ${why} Nothing was restored.`;
-	// An RPC rollback takes no force. Once its host's controller reports the worktree detached, Atomic rolls back into it.
-	if (asked.overRpc === true && asked.rollback === true && host?.mount === "mounted") {
+	const restoreChain = host?.restoreChain ?? chain;
+	// An RPC rollback takes no force. Once its host's controller reports the worktree detached, Atomic rolls back into it
+	// on its own chain: a release saves the worktree's chain, so a rollback naming another one gets the shell's command.
+	if (asked.overRpc === true && asked.rollback === true && host?.mount === "mounted" && restoreChain === chain) {
 		const release = `\`save_snapshot\` with \`"reason": "release"\``;
 		const keep = host.keepAtLeast;
 		return new SnapshotError({
@@ -540,24 +547,36 @@ export function unconfirmedWorktreeError(
 				: [];
 	// The folder is named, so the command forces the same worktree from any folder it is run in.
 	const folder = [asked.rollback === true ? "--worktree" : "--into", quoteShellWord(mountPoint)];
+	const overRpc = asked.overRpc === true && asked.rollback === true;
+	// RPC takes no force, so the forced rollback is the CLI's. A shell doesn't see the session's own settings: the command
+	// names the chain the rollback read, and the storage when only the session's settings name it.
+	// A storage address with a secret in it is never printed: the command then says where to put it.
+	const storageShown =
+		host?.sessionStorage !== undefined && redactStorageSecrets(host.sessionStorage) === host.sessionStorage;
+	const fromSession = overRpc
+		? [
+				"--chain",
+				quoteShellWord(restoreChain),
+				...(host?.sessionStorage === undefined
+					? []
+					: ["--storage", storageShown ? quoteShellWord(host.sessionStorage) : "SESSION_STORAGE_URL"]),
+			]
+		: [];
 	const forced = [
 		"atomic snapshots",
 		asked.rollback === true ? "rollback" : "restore",
 		...target,
+		...fromSession,
 		...folder,
 		"--force",
 	].join(" ");
-	// A controller that can't say whether it has the worktree mounted never lets an unforced rollback in, and RPC takes
-	// no force: the forced rollback is the CLI's.
-	const discard =
-		asked.overRpc === true && asked.rollback === true
-			? `run \`${forced}\` from a shell`
-			: `run \`${forced}\` (force: true)`;
-	return new SnapshotError({
-		code: "chain-conflict",
-		message: `${refused} To keep any changes, save the worktree first; to discard them and restore generation ${generation}, ${discard}.`,
-		retryable: false,
-	});
+	const message = overRpc
+		? `${refused} To keep any changes, send \`save_snapshot\` first; to discard them and restore generation ${generation} of chain "${restoreChain}", run \`${forced}\` from a shell` +
+			(host?.sessionStorage !== undefined && !storageShown
+				? `, where SESSION_STORAGE_URL is the snapshot storage the session uses.`
+				: ".")
+		: `${refused} To keep any changes, save the worktree first; to discard them and restore generation ${generation}, run \`${forced}\` (force: true).`;
+	return new SnapshotError({ code: "chain-conflict", message, retryable: false });
 }
 
 export async function restoreSnapshot(options: RestoreSnapshotOptions): Promise<SnapshotRestoreReport> {
@@ -1341,8 +1360,14 @@ async function restoreSnapshotAttempt(
 					options,
 					{
 						mount: live === true ? "mounted" : "unknown",
-						// A release that saves changes publishes the head's next generation; the cap then keeps the newest ones.
-						...(config.keepGenerations !== undefined &&
+						restoreChain: chain,
+						...(config.storage !== undefined && (config.storageSource === "rpc" || config.storageSource === "sdk")
+							? { sessionStorage: config.storage }
+							: {}),
+						// A release that saves changes publishes the head's next generation of the worktree's chain; the cap
+						// then keeps the newest ones.
+						...(chain === localMarker.chain &&
+						config.keepGenerations !== undefined &&
 						targetGenNumber < headState.head.generation - config.keepGenerations + 2
 							? {
 									keepAtLeast: {

@@ -21,6 +21,7 @@ import {
 	type AgentSessionEvent,
 	AuthStorage,
 	createAgentSession,
+	forkSnapshot,
 	ModelRuntime,
 	SettingsManager,
 	type SnapshotSdkOptions,
@@ -1255,7 +1256,7 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 		assert.ok(marker !== undefined);
 		const { worktreeListingDigest: _listing, ...withoutListing } = marker;
 		await writeChainMarker(stateDir, withoutListing);
-		return { ws, handler: rpcHandlerFor(ws, session) };
+		return { ws, snapshots, handler: rpcHandlerFor(ws, session) };
 	}
 
 	test.skipIf(process.platform === "win32")(
@@ -1318,9 +1319,40 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 
 			assert.ok(refused !== undefined && !refused.success, JSON.stringify(refused));
 			assert.ok(!refused.error.includes("release"), refused.error);
+			// A shell sees neither the session's chain nor its storage: the command names both.
 			assert.ok(
 				refused.error.includes(
-					`run \`atomic snapshots rollback --generation 1 --worktree ${ws.cwd} --force\` from a shell.`,
+					'To keep any changes, send `save_snapshot` first; to discard them and restore generation 1 of chain "chain-of-the-worktree", run `atomic snapshots rollback --generation 1 --chain chain-of-the-worktree --storage ',
+				),
+				refused.error,
+			);
+			assert.ok(refused.error.includes(` --worktree ${ws.cwd} --force\` from a shell.`), refused.error);
+		},
+	);
+	test.skipIf(process.platform === "win32")(
+		"an RPC rollback of another chain into a worktree its host keeps mounted gives that chain's forced CLI rollback, not a release",
+		async () => {
+			const { ws, snapshots, handler } = await hostMountedWorktreeWithoutListing(
+				"atomic-rpc-rollback-host-other-chain-",
+				inProcessMountController(),
+			);
+			// Another chain in the same storage, which a release of this worktree would never save to.
+			await forkSnapshot({
+				fromChain: "chain-of-the-worktree",
+				generation: 1,
+				chain: "other",
+				snapshots,
+				agentDir: ws.agentDir,
+				env: {},
+			});
+
+			const refused = await handler({ id: "r1", type: "rollback_snapshot", chain: "other", to: 1 } as never);
+
+			assert.ok(refused !== undefined && !refused.success, JSON.stringify(refused));
+			assert.ok(!refused.error.includes("release"), refused.error);
+			assert.ok(
+				refused.error.includes(
+					'to discard them and restore generation 1 of chain "other", run `atomic snapshots rollback --generation 1 --chain other --storage ',
 				),
 				refused.error,
 			);
