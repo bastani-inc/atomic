@@ -499,6 +499,67 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		);
 	}, 180_000);
 
+	test("a release of a worktree unmounted here refuses, changing nothing, while another mount namespace still holds its file system", async () => {
+		const t = await setUp("atomic-stack-release-unmounted-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "release-unmounted");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		const first = await t.a.save(wt, "release-unmounted");
+		const data = randomBytes(256 * 1024);
+		writeFileSync(join(wt, "late.bin"), data);
+		const hold = join(t.root, "hold");
+		mkdirSync(hold);
+		const holder = spawn(
+			systemProgram("sudo"),
+			[
+				"-n",
+				systemProgram("unshare"),
+				"--mount",
+				"--propagation",
+				"slave",
+				systemProgram("sh"),
+				"-c",
+				'"$0" --bind "$1" "$1" && "$0" --make-private "$1" && "$0" --bind "$2" "$1" && echo ready && read line',
+				systemProgram("mount"),
+				hold,
+				wt,
+			],
+			{ stdio: ["pipe", "pipe", "ignore"] },
+		);
+		const ended = new Promise<void>((done) => holder.once("exit", () => done()));
+		try {
+			await new Promise<void>((ready, reject) => {
+				holder.stdout!.once("data", () => ready());
+				holder.once("exit", () => reject(new Error("the namespace holder ended early")));
+			});
+			// Unmounted here, as a shell's `umount` does: the file system lives on in the holder's namespace.
+			const unmounted = spawnSync(systemProgram("sudo"), ["-n", systemProgram("umount"), wt]);
+			assert.equal(unmounted.status, 0, unmounted.stderr?.toString());
+			const refused = await saveSnapshot({ cwd: wt, chain: "release-unmounted", reason: "release", ...t.a.common });
+			assert.equal(refused.saved, false, "the image could still change");
+			if (refused.saved) throw new Error("unreachable");
+			assert.equal(refused.error.code, "busy");
+			assert.match(
+				refused.error.message,
+				/^The worktree at ".+" isn't mounted here, but Atomic can't confirm that no loop device still holds its image ".+": it may still be mounted in another mount namespace, where it can still change\. Nothing was saved and nothing was changed\. See which loop devices read it with `sudo losetup -j .+`, stop the programs that keep it mounted, then run the command again\.$/u,
+			);
+			assert.equal(
+				(await t.store.getHead("release-unmounted"))?.head.snapshotId,
+				first.snapshotId,
+				"the head didn't move",
+			);
+		} finally {
+			holder.stdin!.end();
+			await ended;
+		}
+		// Once that namespace ends, so does the file system, with every write in the image: the release saves it.
+		await t.a.save(wt, "release-unmounted", "release");
+		const woken = t.mount("wt-woken");
+		const woke = await restoreSnapshot({ cwd: woken, chain: "release-unmounted", ...t.a.common });
+		assert.equal(woke.status, "restored", JSON.stringify(woke));
+		assert.ok(readFileSync(join(woken, "late.bin")).equals(data), "the write made before the unmount is saved");
+	}, 180_000);
+
 	test("a release whose flush fails refuses, changing nothing", async () => {
 		const t = await setUp("atomic-stack-release-flush-xfs-");
 		const wt = t.mount("wt");

@@ -48,7 +48,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, extname, join, parse, resolve } from "node:path";
+import { basename, dirname, extname, join, parse, posix, resolve } from "node:path";
 import { promisify } from "node:util";
 import { createTimeoutSignal, sleepFor } from "@bastani/atomic-timers";
 import { createChildProcessEnvironment } from "../../utils/child-process.ts";
@@ -2903,6 +2903,8 @@ interface TableMount {
 	readonly parent: string;
 	/** The block device, as `major:minor`. */
 	readonly device: string;
+	/** The folder of its file system it shows. */
+	readonly root: string;
 	/** Where it is mounted, as the table shows it. */
 	readonly mountPoint: string;
 	readonly shared: readonly string[];
@@ -2923,12 +2925,28 @@ function parseMountTable(table: string): TableMount[] {
 				id: fields[0] ?? "",
 				parent: fields[1] ?? "",
 				device: fields[2] ?? "",
+				root: fields[3] ?? "",
 				mountPoint: fields[4] ?? "",
 				shared: groups("shared"),
 				master: groups("master"),
 			},
 		];
 	});
+}
+
+/**
+ * Where `mount` sits in the file system of the mount `on` it is mounted on, as that file system's device and folder
+ * (the same in every namespace that copies it); `undefined` when that can't be told.
+ */
+function placeInParent(mount: TableMount, on: TableMount | undefined): string | undefined {
+	if (on === undefined) return undefined;
+	const inside =
+		on.mountPoint === "/"
+			? mount.mountPoint
+			: mount.mountPoint.startsWith(`${on.mountPoint}/`)
+				? mount.mountPoint.slice(on.mountPoint.length)
+				: undefined;
+	return inside === undefined ? undefined : `${on.device} ${posix.join(on.root, inside)}`;
 }
 
 /** The ID of the first mount the mount table of process `pid` lists; `undefined` when it can't be read. */
@@ -2951,8 +2969,9 @@ async function firstMountIdOf(pid: string): Promise<string | undefined> {
  * The programs, as `name (pid N)`, that keep the file system on the block device `device` mounted in another mount
  * namespace, where unmounting it here doesn't reach. An unmount here also removes a mount of it there only when the
  * mount it is on receives this namespace's mounts and unmounts (a peer or a slave, however deep, of the mount it is on
- * here, as the copies systemd's services keep are), and nothing is mounted inside it: one mount that covers it whole
- * (at its own mount point) Linux moves onto the mount below. Any other mount of it there holds it. One program per namespace, up to `limit`. Only advice: a process whose mount table can't be read, a
+ * here, as the copies systemd's services keep are), it sits at the same place in that mount's file system as the
+ * worktree here, and nothing is mounted inside it: one mount that covers it whole (at its own mount point) Linux moves
+ * onto the mount below. Any other mount of it there holds it. One program per namespace, up to `limit`. Only advice: a process whose mount table can't be read, a
  * namespace no process is in, and one made after the look aren't seen. The check after the unmount
  * (`linuxLoopDeviceLetGo`) is what proves the file system ended.
  */
@@ -2990,11 +3009,11 @@ async function linuxNamespacesHoldingDevice(device: bigint, limit = 6): Promise<
 		}
 	}
 	// The peer groups an unmount here reaches: those of the mounts the device is mounted on here, then every group of a
-	// mount that is a slave of one.
+	// mount that is a slave of one. An unmount reaches a mount at the same place in their file system only.
 	const ownById = new Map(own.map((mount) => [mount.id, mount]));
-	const reached = new Set(
-		own.filter((mount) => mount.device === number).flatMap((mount) => ownById.get(mount.parent)?.shared ?? []),
-	);
+	const ownMounts = own.filter((mount) => mount.device === number);
+	const reached = new Set(ownMounts.flatMap((mount) => ownById.get(mount.parent)?.shared ?? []));
+	const places = new Set(ownMounts.map((mount) => placeInParent(mount, ownById.get(mount.parent))));
 	for (let grew = true; grew; ) {
 		grew = false;
 		for (const mounts of [own, ...elsewhere.map((table) => table.mounts)]) {
@@ -3018,7 +3037,10 @@ async function linuxNamespacesHoldingDevice(device: bigint, limit = 6): Promise<
 			if (inside.length > 1 || (inside.length === 1 && inside[0]!.mountPoint !== mount.mountPoint)) return true;
 			// A mount on one this table doesn't list (outside the process's root) can't be told: the check after decides.
 			const on = byId.get(mount.parent);
-			return on !== undefined && ![...on.shared, ...on.master].some((group) => reached.has(group));
+			if (on === undefined) return false;
+			return (
+				![...on.shared, ...on.master].some((group) => reached.has(group)) || !places.has(placeInParent(mount, on))
+			);
 		});
 		if (!holds) continue;
 		const name = await readFile(`/proc/${pid}/comm`, "utf8").catch(() => "unknown");
@@ -8589,7 +8611,14 @@ export async function withQuiescedImage<T>(
 	try {
 		detached = await detachForDiff(controller, context, options.onDetached, options.afterMount);
 	} catch (error) {
-		if (hasFreeze && error instanceof SnapshotError && error.code === "busy") {
+		// Only a worktree that is mounted can be paused and copied: a refusal that left it detached stands.
+		if (
+			hasFreeze &&
+			error instanceof SnapshotError &&
+			error.code === "busy" &&
+			(typeof controller.isMounted !== "function" ||
+				(await controller.isMounted(context.mountPoint).catch(() => false)))
+		) {
 			return await diffBoundedFullCopy(controller, context, fn, error, quickCopy);
 		}
 		if (!(noCopy && error instanceof SnapshotError && error.code === "busy")) throw error;
@@ -9196,6 +9225,19 @@ async function detachForDiff(
 	if (process.platform === "linux" && builtInLinuxControllers.has(controller)) {
 		if (await linuxWorktreeMountedForDetach(context.mountPoint)) {
 			flushed = await flushLinuxWorktreeBeforeDetach(controller, context);
+		} else if (await imageMayBeAttached(context.imagePath)) {
+			// Not mounted here (a shell's `umount`, or an earlier release whose mount failed), but a loop device may still
+			// hold the image, mounted in another mount namespace where it can still change.
+			throw new SnapshotError({
+				code: "busy",
+				message:
+					`The worktree at "${context.mountPoint}" isn't mounted here, but Atomic can't confirm that no loop device ` +
+					`still holds its image "${context.imagePath}": it may still be mounted in another mount namespace, where ` +
+					"it can still change. Nothing was saved and nothing was changed. See which loop devices read it with " +
+					`\`sudo losetup -j ${quoteShellWord(context.imagePath)}\`, stop the programs that keep it mounted, then ` +
+					"run the command again.",
+				retryable: true,
+			});
 		}
 	}
 	let detached: Awaited<ReturnType<SnapshotMountController["unmount"]>>;
