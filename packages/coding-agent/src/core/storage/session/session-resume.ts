@@ -551,7 +551,12 @@ class ResumeProtocols {
 	readonly intents: FoldedList<number, readonly [string, number]>;
 	readonly snapshotHeads: Readonly<Record<string, SnapshotHeads>>;
 	readonly snapshotPins: readonly string[];
-	constructor(previous?: ResumeProtocolIndex) {
+	/** Optional mapper from entry to its durable store sequence number when folding a shifted window. */
+	private readonly dbSeqOf: ((entry: SessionEntry) => number | undefined) | undefined;
+	/** Transient store-domain sequence per pending intent during shifted-window folds (never serialized). */
+	private readonly intentDbSeqs = new Map<string, number>();
+	constructor(previous?: ResumeProtocolIndex, dbSeqOf?: (entry: SessionEntry) => number | undefined) {
+		this.dbSeqOf = dbSeqOf;
 		this.latest = new FoldedRecord(previous?.latest);
 		this.fields = new FoldedRecord(previous?.fields);
 		this.firstChildren = new FoldedRecord(previous?.firstChildren);
@@ -587,6 +592,7 @@ class ResumeProtocols {
 				if (typeof id !== "string") continue;
 				if (branchActive && id.length > 0) this.admissions.add(id);
 				this.intents.delete(id);
+				this.intentDbSeqs.delete(id);
 				this.settle(`notice:${id}`);
 			}
 			return;
@@ -595,10 +601,16 @@ class ResumeProtocols {
 		if (completionId === undefined) return;
 		if (entry.customType === TASK_COMPLETION_ACK_TYPE) {
 			this.intents.delete(completionId);
+			this.intentDbSeqs.delete(completionId);
 			this.settle(`notice:${completionId}`);
 		}
 		if (entry.customType !== TASK_COMPLETION_INTENT_TYPE) return;
 		this.intents.set(completionId, seq);
+		if (this.dbSeqOf !== undefined) {
+			const dbSeq = this.dbSeqOf(entry);
+			if (typeof dbSeq === "number" && Number.isFinite(dbSeq)) this.intentDbSeqs.set(completionId, dbSeq);
+			else this.intentDbSeqs.delete(completionId);
+		}
 		this.settled.delete(`notice:${completionId}`);
 		const task = `${text(data.ownerId) ?? ""}/${text(data.taskId) ?? ""}`;
 		for (const [key, park] of Object.entries(this.parks.read)) {
@@ -726,7 +738,9 @@ class ResumeProtocols {
 						: [],
 				);
 				for (const [intentId, intentSeq] of this.intents.values()) {
-					if (intentSeq <= data.omittedThroughSeq && !excluded.has(intentId)) this.admissions.add(intentId);
+					const actualSeq = this.dbSeqOf !== undefined ? this.intentDbSeqs.get(intentId) : intentSeq;
+					if (actualSeq !== undefined && actualSeq <= data.omittedThroughSeq && !excluded.has(intentId))
+						this.admissions.add(intentId);
 				}
 			}
 		}
@@ -886,6 +900,7 @@ export function foldSessionResume(
 	seqOf: (id: string) => number | undefined = () => undefined,
 	activeSeq?: (seq: number) => boolean,
 	unresolvedParents = new LaterSessionParents(),
+	dbSeqOf?: (entry: SessionEntry) => number | undefined,
 ): SessionResumeIndex {
 	if (previous === undefined && activeSeq === undefined && entries.length > 0) {
 		const { parents } = recordedSessionParents(entries);
@@ -895,7 +910,7 @@ export function foldSessionResume(
 		for (let seq = leaf; seq > 0; seq = parents[seq - 1]!) active.add(seq);
 		activeSeq = (seq) => active.has(seq);
 	}
-	const protocols = new ResumeProtocols(previous);
+	const protocols = new ResumeProtocols(previous, dbSeqOf);
 	const models = [...(previous?.models ?? [])];
 	const assistants = [...(previous?.assistants ?? [])];
 	let seq = previous?.seq ?? 0;
@@ -1969,23 +1984,27 @@ export function sessionResumeOf(
 	header: SessionRecordHeader,
 	entries: readonly SessionEntry[],
 	leafId?: string,
-	index = foldSessionResume(undefined, entries),
+	index?: SessionResumeIndex,
 	isProxy?: CompletionProxyCheck,
+	dbSeqOf?: (entry: SessionEntry) => number | undefined,
 ): SessionResume {
-	const leafSeq = leafId === undefined ? index.leafSeq : entries.findLastIndex((e) => e.id === leafId) + 1;
-	const ranges = branchRanges(index, leafSeq);
+	const resolvedIndex = index ?? foldSessionResume(undefined, entries, undefined, undefined, undefined, dbSeqOf);
+	const leafSeq = leafId === undefined ? resolvedIndex.leafSeq : entries.findLastIndex((e) => e.id === leafId) + 1;
+	const ranges = branchRanges(resolvedIndex, leafSeq);
 	const selected =
-		leafSeq === index.leafSeq
-			? index
+		leafSeq === resolvedIndex.leafSeq
+			? resolvedIndex
 			: {
 					...foldSessionResume(
 						undefined,
 						entries,
 						() => undefined,
 						(seq) => onBranch(ranges, seq),
+						undefined,
+						dbSeqOf,
 					),
 					leafSeq,
-					epoch: index.epoch,
+					epoch: resolvedIndex.epoch,
 				};
 	const plan = sessionResumePlan(selected);
 	const branch = plan.branch.flatMap(([a, b]) => entries.slice(a - 1, b).map((entry, i) => ({ seq: a + i, entry })));
