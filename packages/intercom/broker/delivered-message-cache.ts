@@ -119,6 +119,8 @@ export const DELIVERY_NOT_CONFIRMED_REASON =
 /**
  * Runs `then` once every write `cache` holds is durable, at once when none waits for its commit; `failed` when the
  * commit failed. An answer decided on the cache's records (`delivered`, an answered question) goes out through this.
+ * Call it in the same turn as the writes it covers: called after a yield, it answers for whatever batch is open then
+ * (see {@link DeliveredMessageCache.durable}).
  */
 export function afterDurable(
 	cache: Pick<DeliveredMessageCache, "durable">,
