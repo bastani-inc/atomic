@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, test } from "vitest";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
+import type { CreateAgentSessionOptions } from "../src/core/sdk-types.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import type { ToolStatusReport } from "../src/core/tool-status.ts";
@@ -178,30 +179,56 @@ describe("--no-extensions and --no-builtin-extensions select different resources
 test(
 	"tools from bundled packages Atomic adds to a supplied loader name their package, not 'local' (#7448)",
 	async () => {
-		const sessionAgentDir = join(cwd, "..", "sdk-agent");
-		mkdirSync(sessionAgentDir, { recursive: true });
-		linkSharedTranspileCache(sessionAgentDir);
-		const loader = new DefaultResourceLoader({
-			cwd,
-			agentDir: sessionAgentDir,
-			settingsManager: SettingsManager.inMemory(),
-			noBuiltinExtensions: true,
-		});
-		await loader.reload();
-		const { session } = await createAgentSession({
-			cwd,
-			agentDir: sessionAgentDir,
-			resourceLoader: loader,
-			sessionManager: SessionManager.inMemory(cwd),
-		});
-		try {
-			const source = (name: string) => session.getToolStatus().tools.find((tool) => tool.name === name)?.source;
-			assert.equal(source("subagent"), 'bundled package "subagents"');
-			assert.equal(source("web_search"), 'bundled package "web-access"');
-			assert.equal(source("intercom"), 'bundled package "intercom"');
-		} finally {
-			await session.dispose();
-		}
+		const source = await sdkToolSources({});
+		assert.equal(source("subagent"), 'bundled package "subagents"');
+		assert.equal(source("web_search"), 'bundled package "web-access"');
+		assert.equal(source("intercom"), 'bundled package "intercom"');
 	},
 	CASE_TIMEOUT_MS,
 );
+
+test(
+	"createAgentSession's builtins, not a supplied loader's noBuiltinExtensions, chooses the shipped packages it adds (#7448)",
+	async () => {
+		const added = await sdkToolSources({ noBuiltinExtensions: true });
+		assert.equal(added("subagent"), 'bundled package "subagents"');
+		assert.equal(added("web_search"), 'bundled package "web-access"');
+		assert.equal(added("intercom"), 'bundled package "intercom"');
+		assert.equal(added("codemode"), undefined);
+		const leftOut = await sdkToolSources({ noBuiltinExtensions: true }, { subagents: false, "web-access": false });
+		assert.equal(leftOut("subagent"), undefined);
+		assert.equal(leftOut("web_search"), undefined);
+		assert.equal(leftOut("intercom"), 'bundled package "intercom"');
+	},
+	CASE_TIMEOUT_MS,
+);
+
+/** The `/tools` source of each tool of a session `createAgentSession` opens on a loader with `options`. */
+async function sdkToolSources(
+	options: { noBuiltinExtensions?: boolean; additionalExtensionPaths?: string[] },
+	builtins?: CreateAgentSessionOptions["builtins"],
+): Promise<(name: string) => string | undefined> {
+	const sessionAgentDir = join(cwd, "..", "sdk-agent");
+	mkdirSync(sessionAgentDir, { recursive: true });
+	linkSharedTranspileCache(sessionAgentDir);
+	const loader = new DefaultResourceLoader({
+		cwd,
+		agentDir: sessionAgentDir,
+		settingsManager: SettingsManager.inMemory(),
+		...options,
+	});
+	await loader.reload();
+	const { session } = await createAgentSession({
+		cwd,
+		agentDir: sessionAgentDir,
+		resourceLoader: loader,
+		sessionManager: SessionManager.inMemory(cwd),
+		...(builtins ? { builtins } : {}),
+	});
+	try {
+		const sources = new Map(session.getToolStatus().tools.map((tool) => [tool.name, tool.source]));
+		return (name) => sources.get(name);
+	} finally {
+		await session.dispose();
+	}
+}

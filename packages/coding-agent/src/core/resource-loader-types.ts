@@ -149,8 +149,11 @@ export interface DefaultResourceLoaderOptions {
 	noExtensions?: boolean;
 	/**
 	 * Load none of Atomic's optional built-in extensions: the bundled subagents, MCP and web access packages and the
-	 * inline `codemode`, `tool-search` and `llama.cpp` extensions. Intercom is mandatory and still loads, and a built-in
-	 * that `additionalExtensionPaths` names as `builtin:<name>` loads too. Mirrors `--no-builtin-extensions`.
+	 * inline `codemode`, `tool-search` and `llama.cpp` extensions. Intercom is mandatory and still loads. A built-in that
+	 * `additionalExtensionPaths` names as `builtin:<name>` loads too: an inline one from `extensionFactories`, a bundled
+	 * package only when `builtinPackagePaths` includes it (`builtin:<package>` adds no package by itself). Mirrors
+	 * `--no-builtin-extensions`, for what this loader loads. A session that `createAgentSession` opens on this loader still
+	 * gets the shipped packages its `builtins` option selects.
 	 */
 	noBuiltinExtensions?: boolean;
 	disabledBuiltinExtensions?: string[];
