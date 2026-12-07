@@ -1,7 +1,8 @@
 import type { Provider } from "@bastani/atomic-ai";
 import { withDefaultBuiltinExtensions } from "../extensions/default-builtins.js";
 import type { Theme } from "../modes/interactive/theme/theme.js";
-import { resolvePath } from "../utils/paths.ts";
+import { getPathComparisonKey, resolvePath } from "../utils/paths.ts";
+import { getAllBuiltinPackageLocations, getBuiltinPackageLocations } from "./builtin-packages.ts";
 import type { ResourceDiagnostic, ResourceOverlap } from "./diagnostics.ts";
 import { createEventBus, createStagedEventBus, type EventBus } from "./event-bus.js";
 import {
@@ -10,7 +11,18 @@ import {
 	getExtensionRuntimeEventBus,
 	setExtensionRuntimeEventBus,
 } from "./extensions/loader.ts";
-import type { InlineExtension, LoadExtensionsResult, ProviderConfig } from "./extensions/types.ts";
+import {
+	factoryAcquisitions,
+	factoryRollbackError,
+	rollbackFactoryAcquisitions,
+} from "./extensions/loader-rollback.ts";
+import type {
+	Extension,
+	ExtensionRuntime,
+	InlineExtension,
+	LoadExtensionsResult,
+	ProviderConfig,
+} from "./extensions/types.ts";
 import type { LegacyWorkflowFiles } from "./legacy-workflows.js";
 import type { McpServerContribution } from "./mcp-servers.ts";
 import { DefaultPackageManager, type PathMetadata } from "./package-manager.ts";
@@ -26,6 +38,7 @@ import type { DeferredStartupSettingsSnapshot } from "./resource-loader-internal
 import { normalizeExtensionPaths, recordExtensionSourceInfo } from "./resource-loader-package-resources.ts";
 import { mergeResourcePaths } from "./resource-loader-paths.ts";
 import {
+	filterDisabledBuiltinPaths,
 	loadProjectTrustExtensions,
 	reloadDefaultResourceLoader,
 	reloadDefaultResourceLoaderWithPreloaded,
@@ -46,6 +59,99 @@ import { type PackageSource, SettingsManager } from "./settings-manager.ts";
 import { emptySkillCatalog, type SkillCatalog } from "./skill-catalog.ts";
 import type { Skill } from "./skills.ts";
 import type { SourceInfo } from "./source-info.ts";
+
+export const dedicatedSessionLoader = Symbol.for("atomic.subagents/dedicated-session-loader@1");
+export const disposeDedicatedSessionLoader = Symbol.for("atomic.subagents/dispose-dedicated-session-loader@1");
+
+type FactoryAcquisitions = Map<Extension, { cwd: string; runtime: ExtensionRuntime }>;
+
+type DedicatedLoadState = "unloaded" | "loading" | "loaded" | "disposing" | "disposed" | "spent";
+
+interface DedicatedLoad {
+	state: DedicatedLoadState;
+	readonly acquired: FactoryAcquisitions;
+	loading?: Promise<void>;
+	disposing?: Promise<void>;
+}
+
+const dedicatedLoads = new WeakMap<DefaultResourceLoader, DedicatedLoad>();
+
+function isDedicatedInitialReloadOptions(options: ResourceLoaderReloadOptions | undefined): boolean {
+	if (options === undefined) return true;
+	return (
+		options.deferProjectTrust === undefined &&
+		options.deferResources === undefined &&
+		options.deferExtensions === undefined &&
+		options.resolveProjectTrust === undefined &&
+		options.resolveBorrowedProjectTrust === undefined &&
+		options.preTrustExtensions === undefined &&
+		options.onProjectTrustResolved === undefined
+	);
+}
+
+export function adoptDedicatedSessionLoader(
+	loader: ResourceLoader | undefined,
+): { readonly scope: object; readonly acquired: FactoryAcquisitions } | undefined {
+	if (!canCloneDefaultResourceDiscovery(loader)) return undefined;
+	const dedicated = dedicatedLoads.get(loader);
+	const scope = sessionLifecycleScopes.get(loader);
+	if (dedicated?.state !== "loaded" || scope === undefined) return undefined;
+	dedicated.state = "spent";
+	const acquired = new Map(dedicated.acquired);
+	dedicated.acquired.clear();
+	return { scope, acquired };
+}
+
+export async function releaseDedicatedSessionLoader(loader: ResourceLoader | undefined): Promise<void> {
+	if (!(loader instanceof DefaultResourceLoader)) return;
+	const dedicated = dedicatedLoads.get(loader);
+	if (!dedicated || dedicated.state === "spent") return;
+	if (dedicated.state === "disposed") {
+		await dedicated.disposing;
+		return;
+	}
+	if (dedicated.state === "unloaded") {
+		dedicated.state = "disposed";
+		return;
+	}
+	if (dedicated.state === "loading") {
+		dedicated.state = "disposing";
+		const wait = (async () => {
+			await dedicated.loading;
+			if (dedicated.acquired.size > 0) {
+				await factoryAcquisitions.run({ pending: dedicated.acquired }, () => rollbackFactoryAcquisitions());
+				dedicated.acquired.clear();
+			}
+			dedicated.state = "disposed";
+		})();
+		dedicated.disposing = wait;
+		await wait;
+		return;
+	}
+	if (dedicated.state === "disposing") {
+		await dedicated.disposing;
+		return;
+	}
+	dedicated.state = "disposed";
+	const cleanup = factoryAcquisitions
+		.run({ pending: dedicated.acquired }, () => rollbackFactoryAcquisitions())
+		.then(() => {
+			dedicated.acquired.clear();
+		});
+	dedicated.disposing = cleanup;
+	await cleanup;
+}
+
+export function defaultLoaderCoversBuiltins(
+	loader: ResourceLoader | undefined,
+	builtins: Partial<Record<AtomicBuiltin, boolean>> | undefined,
+): boolean {
+	return (
+		canCloneDefaultResourceDiscovery(loader) &&
+		sessionLifecycleScopes.get(loader) === sessionLifecycleCreation.getStore()?.scope &&
+		loader.coversLoadedBuiltins(builtins)
+	);
+}
 
 export class DefaultResourceLoader implements ResourceLoader {
 	private cwd: string;
@@ -214,6 +320,15 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.loaded = false;
 		this.deferredInitialLoad = false;
 		this.touchInternalFieldsForSplit();
+		if (Object.getOwnPropertyDescriptor(options, dedicatedSessionLoader)?.value === true) {
+			sessionLifecycleScopes.set(this, {});
+			dedicatedLoads.set(this, { state: "unloaded", acquired: new Map() });
+			Object.defineProperty(this, disposeDedicatedSessionLoader, {
+				value: () => releaseDedicatedSessionLoader(this),
+				enumerable: false,
+				configurable: true,
+			});
+		}
 	}
 
 	getExtensions(): LoadExtensionsResult {
@@ -314,26 +429,35 @@ export class DefaultResourceLoader implements ResourceLoader {
 		recordExtensionSourceInfo(this, themePaths, "theme");
 
 		if (skillPaths.length > 0) {
-			this.lastSkillPaths = await mergeResourcePaths(
-				this.cwd,
-				this.lastSkillPaths,
-				skillPaths.map((entry) => entry.path),
+			this.lastSkillPaths = await filterDisabledBuiltinPaths(
+				await mergeResourcePaths(
+					this.cwd,
+					this.lastSkillPaths,
+					skillPaths.map((entry) => entry.path),
+				),
+				this.disabledBuiltinExtensions,
 			);
 			await updateSkillsFromPathsAsync(this, this.lastSkillPaths, this.resourceMetadataByPath);
 		}
 		if (promptPaths.length > 0) {
-			this.lastPromptPaths = await mergeResourcePaths(
-				this.cwd,
-				this.lastPromptPaths,
-				promptPaths.map((entry) => entry.path),
+			this.lastPromptPaths = await filterDisabledBuiltinPaths(
+				await mergeResourcePaths(
+					this.cwd,
+					this.lastPromptPaths,
+					promptPaths.map((entry) => entry.path),
+				),
+				this.disabledBuiltinExtensions,
 			);
 			await updatePromptsFromPathsAsync(this, this.lastPromptPaths, this.resourceMetadataByPath);
 		}
 		if (themePaths.length > 0) {
-			this.lastThemePaths = await mergeResourcePaths(
-				this.cwd,
-				this.lastThemePaths,
-				themePaths.map((entry) => entry.path),
+			this.lastThemePaths = await filterDisabledBuiltinPaths(
+				await mergeResourcePaths(
+					this.cwd,
+					this.lastThemePaths,
+					themePaths.map((entry) => entry.path),
+				),
+				this.disabledBuiltinExtensions,
 			);
 			await updateThemesFromPathsAsync(this, this.lastThemePaths, this.resourceMetadataByPath);
 		}
@@ -346,13 +470,48 @@ export class DefaultResourceLoader implements ResourceLoader {
 	}
 
 	async reload(options?: ResourceLoaderReloadOptions): Promise<void> {
-		return sessionLifecycleCreation.run({ scope: lifecycleScopeForOwner(this), claimed: true }, async () => {
-			await reloadDefaultResourceLoader(this, options);
-			this.loadOptions = options ? { ...options } : undefined;
-			// A later session loader has its own settings; this publication's settings were already loaded only here.
-			if (this.loadOptions?.useLoadedSettings) delete this.loadOptions.useLoadedSettings;
-			lifecycleScopeForOwner(this.getExtensions().runtime);
-		});
+		const load = () =>
+			sessionLifecycleCreation.run({ scope: lifecycleScopeForOwner(this), claimed: true }, async () => {
+				await reloadDefaultResourceLoader(this, options);
+				this.loadOptions = options ? { ...options } : undefined;
+				if (this.loadOptions?.useLoadedSettings) delete this.loadOptions.useLoadedSettings;
+				lifecycleScopeForOwner(this.getExtensions().runtime);
+			});
+		const dedicated = dedicatedLoads.get(this);
+		if (dedicated === undefined) return load();
+		const firstLoad = dedicated.state === "unloaded" && isDedicatedInitialReloadOptions(options);
+		if (!firstLoad) {
+			if (dedicated.state === "loaded") {
+				await releaseDedicatedSessionLoader(this);
+			}
+			dedicated.state = "spent";
+			return load();
+		}
+		dedicated.state = "loading";
+		const run = (async () => {
+			try {
+				await factoryAcquisitions.run({ pending: dedicated.acquired }, load);
+			} catch (error) {
+				dedicated.state = dedicated.state === "disposing" ? "disposed" : "spent";
+				const rollbackFailures = await factoryAcquisitions.run({ pending: dedicated.acquired }, () =>
+					rollbackFactoryAcquisitions(),
+				);
+				dedicated.acquired.clear();
+				throw factoryRollbackError(error, rollbackFailures);
+			}
+			if (dedicated.state === "loading") {
+				dedicated.state = "loaded";
+			} else {
+				try {
+					await factoryAcquisitions.run({ pending: dedicated.acquired }, () => rollbackFactoryAcquisitions());
+				} finally {
+					dedicated.acquired.clear();
+					dedicated.state = "disposed";
+				}
+			}
+		})();
+		dedicated.loading = run.catch(() => undefined);
+		return run;
 	}
 	private createCandidate(settingsManager: SettingsManager, eventBus: EventBus): DefaultResourceLoader {
 		return new DefaultResourceLoader({
@@ -418,6 +577,40 @@ export class DefaultResourceLoader implements ResourceLoader {
 		for (const [name, value] of Object.entries(builtins)) {
 			if (value === false && !this.disabledBuiltinExtensions.has(name)) return false;
 			if (value === true && (this.noBuiltinExtensions || this.disabledBuiltinExtensions.has(name))) return false;
+		}
+		return true;
+	}
+
+	/** @internal Whether this loaded default loader already contains the exact builtin packages for `builtins`. */
+	coversLoadedBuiltins(builtins: Partial<Record<AtomicBuiltin, boolean>> | undefined): boolean {
+		if (!this.loaded || this.deferredInitialLoad) return false;
+		if (this.noExtensions || this.noBuiltinExtensions || this.noSkills || this.noPromptTemplates || this.noThemes) {
+			return false;
+		}
+		if (
+			this.extensionsOverride !== undefined ||
+			this.skillsOverride !== undefined ||
+			this.promptsOverride !== undefined ||
+			this.themesOverride !== undefined
+		) {
+			return false;
+		}
+		if (!this.coversBuiltinSelection(builtins)) return false;
+		const configuredDirs = new Set<string>();
+		for (const source of this.builtinPackagePaths) {
+			if (typeof source !== "string") return false;
+			configuredDirs.add(getPathComparisonKey(resolvePath(source, this.cwd)));
+		}
+		const enabledLocations = getBuiltinPackageLocations(true, builtins);
+		for (const location of enabledLocations) {
+			if (this.disabledBuiltinExtensions.has(location.distDirName)) return false;
+			if (!configuredDirs.has(getPathComparisonKey(resolvePath(location.packageDir, this.cwd)))) return false;
+		}
+		for (const location of getAllBuiltinPackageLocations()) {
+			if (builtins?.[location.distDirName] === false) {
+				if (!this.disabledBuiltinExtensions.has(location.distDirName)) return false;
+				if (configuredDirs.has(getPathComparisonKey(resolvePath(location.packageDir, this.cwd)))) return false;
+			}
 		}
 		return true;
 	}

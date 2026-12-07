@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, sep } from "node:path";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
-import { canonicalizePath, canonicalizePathAsync } from "../utils/paths.ts";
+import { canonicalizePath } from "../utils/paths.ts";
+import { canonicalizeBuiltinOrPathAsync } from "./builtin-resource-cache.ts";
 import type { ResourceDiagnostic } from "./diagnostics.ts";
 import type { ResourceLoader } from "./resource-loader-types.ts";
 import type { Skill } from "./skills.ts";
@@ -84,7 +85,7 @@ export async function resolveSkillCatalogPaths(
 ): Promise<SkillPathResolver> {
 	const paths = [...skillCatalogPaths(skills, diagnostics)];
 	const resolved = new Map(
-		await Promise.all(paths.map(async (path) => [path, await canonicalizePathAsync(path)] as const)),
+		await Promise.all(paths.map(async (path) => [path, await canonicalizeBuiltinOrPathAsync(path)] as const)),
 	);
 	return (path) => resolved.get(path) ?? path;
 }

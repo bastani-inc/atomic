@@ -1,4 +1,5 @@
-import { canonicalizePath, canonicalizePathAsync, getPathComparisonKey } from "../utils/paths.ts";
+import { canonicalizePath, getPathComparisonKey } from "../utils/paths.ts";
+import { canonicalizeBuiltinOrPathAsync } from "./builtin-resource-cache.ts";
 import type { PathMetadata, ResourceConfigurationOrigin } from "./package-manager.ts";
 
 export type SourceScope = "user" | "project" | "temporary";
@@ -33,7 +34,7 @@ export function getResourcePathKey(path: string): string {
 }
 
 export async function getResourcePathKeyAsync(path: string): Promise<string> {
-	return isSyntheticPath(path) ? path : getPathComparisonKey(await canonicalizePathAsync(path));
+	return isSyntheticPath(path) ? path : getPathComparisonKey(await canonicalizeBuiltinOrPathAsync(path));
 }
 
 export function createSourceInfo(path: string, metadata: PathMetadata): SourceInfo {

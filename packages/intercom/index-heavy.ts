@@ -1916,14 +1916,16 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
         },
         { once: true },
       );
-      // The sends the broker held for it follow its registration on the same connection: one round trip later
-      // they have all arrived, and its first turn waits until they are written as its context.
+      // The sends the broker held for it follow its registration on the same connection: wait for the startup
+      // barrier only when deliveries may be pending, and wait for any in-flight arrivals before the first turn.
       if (startup?.firstTurnPending() === true) {
-        await registered.listSessions().catch(() => undefined);
-        await settledWithin(
-          Promise.allSettled([...arrivalsInFlight, ...startupDeliveries]),
-          STARTUP_ARRIVALS_WAIT_MS,
-        );
+        await registered.syncStartupBarrier().catch(() => undefined);
+        if (arrivalsInFlight.size > 0 || startupDeliveries.size > 0) {
+          await settledWithin(
+            Promise.allSettled([...arrivalsInFlight, ...startupDeliveries]),
+            STARTUP_ARRIVALS_WAIT_MS,
+          );
+        }
       }
     }
   });

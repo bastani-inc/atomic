@@ -5,6 +5,11 @@ import { CONFIG_DIR_NAME, getAgentDir } from "../config.js";
 import { createBatchedCanonicalizePathAsync } from "../utils/batched-canonical-path.ts";
 import { parseFrontmatter } from "../utils/frontmatter.ts";
 import { getPathComparisonKey, isPathWithin, resolvePath } from "../utils/paths.ts";
+import {
+	canonicalizeBuiltinOrPathAsync,
+	getOrLoadBuiltinSkillPath,
+	isInsideShippedBuiltinPackage,
+} from "./builtin-resource-cache.ts";
 import type { ResourceDiagnostic } from "./diagnostics.ts";
 import { NestedGitignore } from "./gitignore-rules.ts";
 import type { LoadSkillsOptions, LoadSkillsResult, Skill, SkillFrontmatter } from "./skills.ts";
@@ -225,7 +230,11 @@ export async function loadSkillsAsync(options: LoadSkillsOptions): Promise<LoadS
 	const canonicalize = createBatchedCanonicalizePathAsync();
 	const resolveSkillPathKey = async (filePath: string): Promise<string> => {
 		if (isSyntheticPath(filePath)) return filePath;
-		return getPathComparisonKey(await canonicalize(filePath));
+		return getPathComparisonKey(
+			isInsideShippedBuiltinPackage(filePath)
+				? await canonicalizeBuiltinOrPathAsync(filePath)
+				: await canonicalize(filePath),
+		);
 	};
 	const addSkills = async (result: LoadSkillsResult) => {
 		allDiagnostics.push(...result.diagnostics);
@@ -263,40 +272,46 @@ export async function loadSkillsAsync(options: LoadSkillsOptions): Promise<LoadS
 	};
 	const loadExplicitPath = async (rawPath: string): Promise<LoadSkillsResult> => {
 		const resolvedPath = resolvePath(rawPath, resolvedCwd, { trim: true });
-		try {
-			const stats = await stat(resolvedPath);
-			const source = getSource(resolvedPath);
-			if (stats.isDirectory()) {
-				return loadSkillsFromDirInternal(resolvedPath, source, true);
-			}
-			if (stats.isFile() && resolvedPath.endsWith(".md")) {
-				const result = await loadSkillFromFile(resolvedPath, source);
-				return {
-					skills: result.skill ? [result.skill] : [],
-					candidates: result.skill ? [result.skill] : [],
-					diagnostics: result.diagnostics,
-				};
-			}
-			return {
-				skills: [],
-				candidates: [],
-				diagnostics: [{ type: "warning", message: "skill path is not a markdown file", path: resolvedPath }],
-			};
-		} catch (error) {
-			if (!(await exists(resolvedPath))) {
+		const source = getSource(resolvedPath);
+		const loadUncached = async (): Promise<LoadSkillsResult> => {
+			try {
+				const stats = await stat(resolvedPath);
+				if (stats.isDirectory()) {
+					return loadSkillsFromDirInternal(resolvedPath, source, true);
+				}
+				if (stats.isFile() && resolvedPath.endsWith(".md")) {
+					const result = await loadSkillFromFile(resolvedPath, source);
+					return {
+						skills: result.skill ? [result.skill] : [],
+						candidates: result.skill ? [result.skill] : [],
+						diagnostics: result.diagnostics,
+					};
+				}
 				return {
 					skills: [],
 					candidates: [],
-					diagnostics: [{ type: "warning", message: "skill path does not exist", path: resolvedPath }],
+					diagnostics: [{ type: "warning", message: "skill path is not a markdown file", path: resolvedPath }],
+				};
+			} catch (error) {
+				if (!(await exists(resolvedPath))) {
+					return {
+						skills: [],
+						candidates: [],
+						diagnostics: [{ type: "warning", message: "skill path does not exist", path: resolvedPath }],
+					};
+				}
+				const message = error instanceof Error ? error.message : "failed to read skill path";
+				return {
+					skills: [],
+					candidates: [],
+					diagnostics: [{ type: "warning", message, path: resolvedPath }],
 				};
 			}
-			const message = error instanceof Error ? error.message : "failed to read skill path";
-			return {
-				skills: [],
-				candidates: [],
-				diagnostics: [{ type: "warning", message, path: resolvedPath }],
-			};
+		};
+		if (source === "path" && isInsideShippedBuiltinPackage(resolvedPath)) {
+			return getOrLoadBuiltinSkillPath(resolvedPath, loadUncached);
 		}
+		return loadUncached();
 	};
 
 	const tasks: Array<Promise<LoadSkillsResult>> = [];

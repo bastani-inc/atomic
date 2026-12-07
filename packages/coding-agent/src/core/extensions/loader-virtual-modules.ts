@@ -12,6 +12,7 @@ import { pathExists } from "../../utils/path-exists.ts";
 import { pathsEqual, resolvePath } from "../../utils/paths.ts";
 import { moduleDirFromMetaUrl } from "../../utils/split-launcher.ts";
 import { updatedInstallError } from "../../utils/updated-install.ts";
+import { clearBuiltinResourceCache } from "../builtin-resource-cache.ts";
 import { getBuiltinExtensionEntryLabel } from "./builtin-extension-entry-labels.ts";
 import {
 	FORKED_PACKAGE_WORKSPACE_DIRS,
@@ -644,6 +645,7 @@ export function clearExtensionCache(): void {
 	extensionCacheCwd = undefined;
 	extensionCacheAgentDir = undefined;
 	extensionCacheGeneration++;
+	clearBuiltinResourceCache();
 }
 
 /**

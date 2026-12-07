@@ -274,6 +274,7 @@ export type ClientMessage =
 	/** #3983: the recipient is still saving this message; its sender keeps waiting. Sent only to a broker that advertised `extendsSaves`. */
 	| { type: "saving"; messageId: string }
   | { type: "list"; requestId: string; group?: string }
+  | { type: "barrier"; requestId: string }
 	| { type: "list_groups"; requestId: string }
 	| { type: "join_group"; requestId: string; group: string }
 	| { type: "leave_group"; requestId: string; group?: string }
@@ -411,6 +412,10 @@ export type BrokerMessage =
 			/** #4538: the wire protocol versions this broker accepts; absent on brokers of protocol 1. */
 			protocol?: { min: number; max: number };
 			enforcesReach?: true;
+			/** This broker answers `barrier` frames so clients do not need `list` solely as a FIFO startup fence. */
+			startupBarrier?: true;
+			/** False when the broker verified locally that zero post-registration deliveries follow `registered`. */
+			startupDeliveries?: boolean;
 	  }
   | {
       type: "registration_failed";
@@ -420,6 +425,7 @@ export type BrokerMessage =
     }
   | { type: "question_target"; messageId: string; attemptId: string; sessionId: string }
   | { type: "sessions"; requestId: string; sessions: SessionInfo[]; restricted?: true }
+  | { type: "barrier_ack"; requestId: string }
 	| { type: "groups"; requestId: string; groups: GroupSummary[] }
 	| { type: "membership_ack"; requestId: string; groups: string[] }
 	| { type: "reach_ack"; requestId: string; reachable: string[]; groups: string[] }

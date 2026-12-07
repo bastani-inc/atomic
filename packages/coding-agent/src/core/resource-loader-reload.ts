@@ -2,9 +2,10 @@ import { stat } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { yieldToEventLoopIfSlow } from "../utils/event-loop.ts";
 import { pathExists as exists } from "../utils/path-exists.ts";
-import { canonicalizePathAsync, isLocalPath, resolvePath } from "../utils/paths.ts";
+import { isLocalPath, resolvePath } from "../utils/paths.ts";
 import { BUILTIN_PACKAGE_DIR_NAMES } from "./builtin-install-layout.ts";
 import { getAllBuiltinPackageLocations, getMandatoryBuiltinExtensionPaths } from "./builtin-packages.ts";
+import { canonicalizeBuiltinOrPathAsync, getOrMapBuiltinSkillPath } from "./builtin-resource-cache.ts";
 import type { ResourceDiagnostic } from "./diagnostics.ts";
 import { filterSupersededHerdrIntegrationPaths } from "./extensions/herdr-file-integration.ts";
 import { clearExtensionCache, createExtensionRuntime, setExtensionRuntimeEventBus } from "./extensions/loader.ts";
@@ -65,11 +66,11 @@ async function resolveDisabledBuiltinRoots(disabled: Set<string>): Promise<strin
 	return Promise.all(
 		getAllBuiltinPackageLocations()
 			.filter((location) => disabled.has(location.distDirName))
-			.map((location) => canonicalizePathAsync(location.packageDir)),
+			.map((location) => canonicalizeBuiltinOrPathAsync(location.packageDir)),
 	);
 }
 
-async function filterDisabledBuiltinPaths(
+export async function filterDisabledBuiltinPaths(
 	paths: string[],
 	disabled: Set<string>,
 	roots?: readonly string[],
@@ -80,7 +81,7 @@ async function filterDisabledBuiltinPaths(
 		paths.map(async (path) => {
 			if (path.startsWith(BUILTIN_PATH_PREFIX)) return !disabled.has(path.slice(BUILTIN_PATH_PREFIX.length));
 			if (resolvedRoots.length === 0) return true;
-			const canonicalPath = await canonicalizePathAsync(path);
+			const canonicalPath = await canonicalizeBuiltinOrPathAsync(path);
 			return !resolvedRoots.some((root) => isInside(root, canonicalPath));
 		}),
 	);
@@ -169,11 +170,11 @@ async function insideRequestedPackages<T>(
 	const requestedRoots = await Promise.all(
 		getAllBuiltinPackageLocations()
 			.filter((location) => requestedPackages.has(location.distDirName))
-			.map((location) => canonicalizePathAsync(location.packageDir)),
+			.map((location) => canonicalizeBuiltinOrPathAsync(location.packageDir)),
 	);
 	const kept = await Promise.all(
 		items.map(async (item) => {
-			const canonicalPath = await canonicalizePathAsync(pathOf(item));
+			const canonicalPath = await canonicalizeBuiltinOrPathAsync(pathOf(item));
 			return requestedRoots.some((root) => isInside(root, canonicalPath));
 		}),
 	);
@@ -220,22 +221,22 @@ async function mapSkillPath(
 	if (resource.metadata.source !== "auto" && resource.metadata.origin !== "package") {
 		return resource.path;
 	}
-	try {
-		const stats = await stat(resource.path);
-		if (!stats.isDirectory()) {
+	const mapped = await getOrMapBuiltinSkillPath(resource.path, async () => {
+		try {
+			const stats = await stat(resource.path);
+			if (!stats.isDirectory()) {
+				return resource.path;
+			}
+		} catch {
 			return resource.path;
 		}
-	} catch {
-		return resource.path;
+		const skillFile = join(resource.path, "SKILL.md");
+		return (await exists(skillFile)) ? skillFile : resource.path;
+	});
+	if (mapped !== resource.path && !metadataByPath.has(mapped)) {
+		metadataByPath.set(mapped, resource.metadata);
 	}
-	const skillFile = join(resource.path, "SKILL.md");
-	if (await exists(skillFile)) {
-		if (!metadataByPath.has(skillFile)) {
-			metadataByPath.set(skillFile, resource.metadata);
-		}
-		return skillFile;
-	}
-	return resource.path;
+	return mapped;
 }
 
 function addCliMetadata(cliExtensionPaths: ResolvedPaths, metadataByPath: Map<string, PathMetadata>): void {
@@ -514,12 +515,10 @@ export async function prepareDefaultResourceLoaderReload(
 			: getEnabledPaths(builtinPackagePaths.prompts, metadataByPath);
 		const builtinEnabledThemes = state.noThemes ? [] : getEnabledPaths(builtinPackagePaths.themes, metadataByPath);
 
-		const enabledSkills: string[] = [];
-		for (const resource of enabledSkillResources) enabledSkills.push(await mapSkillPath(resource, metadataByPath));
-		const builtinEnabledSkills: string[] = [];
-		for (const resource of builtinEnabledSkillResources) {
-			builtinEnabledSkills.push(await mapSkillPath(resource, metadataByPath));
-		}
+		const [enabledSkills, builtinEnabledSkills] = await Promise.all([
+			Promise.all(enabledSkillResources.map((resource) => mapSkillPath(resource, metadataByPath))),
+			Promise.all(builtinEnabledSkillResources.map((resource) => mapSkillPath(resource, metadataByPath))),
+		]);
 
 		addCliMetadata(cliExtensionPaths, metadataByPath);
 

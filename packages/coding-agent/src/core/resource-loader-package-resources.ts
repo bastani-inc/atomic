@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { stripBom } from "../utils/text.ts";
+import { getOrLoadBuiltinDiscovery } from "./builtin-resource-cache.ts";
 import { createExtensionRuntime, type PackageMcpServerSource } from "./extensions/loader.ts";
 import type { LoadExtensionsResult } from "./extensions/types.ts";
 import type { PackageDiscovery, PathMetadata, ResolvedMcpServer, ResolvedResource } from "./package-manager-types.ts";
@@ -52,9 +53,11 @@ export async function resolvePackageResourcePaths(
 				})
 			: Promise.resolve(emptyResolvedPaths()),
 		state.builtinPackagePaths.length > 0
-			? state.packageManager
-					.resolveExtensionSources(state.builtinPackagePaths, { temporary: true })
-					.then(markBundledResources)
+			? getOrLoadBuiltinDiscovery(state.builtinPackagePaths, () =>
+					state.packageManager
+						.resolveExtensionSources(state.builtinPackagePaths, { temporary: true })
+						.then(markBundledResources),
+				)
 			: Promise.resolve(emptyResolvedPaths()),
 	]);
 	// Report the first error in main's sequential order: configured resolve -> CLI sources -> builtin sources.

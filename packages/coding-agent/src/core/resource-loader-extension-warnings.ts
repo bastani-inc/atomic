@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { APP_NAME } from "../config.js";
 import { pathExists as exists } from "../utils/path-exists.ts";
 import { stripBom } from "../utils/text.ts";
+import { getOrLoadBuiltinPackageWarning } from "./builtin-resource-cache.ts";
 import { FORKED_PACKAGE_NAMES } from "./extensions/forked-package-names.ts";
 import type { Extension, LoadExtensionsResult } from "./extensions/types.ts";
 import type { PackageInstallFailure, PathMetadata } from "./package-manager.ts";
@@ -22,27 +23,32 @@ export async function collectExtensionPackageWarnings(
 	extensionPaths: string[],
 	metadataByPath: Map<string, PathMetadata>,
 ): Promise<ExtensionPackageWarning[]> {
-	const warnings: ExtensionPackageWarning[] = [];
-	const packageRoots = new Set(
-		extensionPaths
-			.map((extensionPath) => metadataByPath.get(extensionPath)?.packageRoot)
-			.filter((packageRoot): packageRoot is string => packageRoot !== undefined),
+	const packageRoots = [
+		...new Set(
+			extensionPaths
+				.map((extensionPath) => metadataByPath.get(extensionPath)?.packageRoot)
+				.filter((packageRoot): packageRoot is string => packageRoot !== undefined),
+		),
+	];
+	const results = await Promise.all(
+		packageRoots.map((packageRoot) =>
+			getOrLoadBuiltinPackageWarning(packageRoot, async () => {
+				const packageJsonPath = join(packageRoot, "package.json");
+				if (!(await exists(packageJsonPath))) return null;
+				const dependencies = await readManifestDependencies(packageJsonPath);
+				if (!dependencies) return null;
+				const hostDependencies = Object.keys(dependencies)
+					.filter((name) => HOST_PROVIDED_EXTENSION_PACKAGES.has(name))
+					.sort();
+				if (hostDependencies.length === 0) return null;
+				return {
+					path: packageJsonPath,
+					warning: `Host-provided extension packages must be declared in peerDependencies with a "*" range, not dependencies: ${hostDependencies.join(", ")}. Installed copies can bypass the extension loader and create duplicate runtime modules.`,
+				};
+			}),
+		),
 	);
-	for (const packageRoot of packageRoots) {
-		const packageJsonPath = join(packageRoot, "package.json");
-		if (!(await exists(packageJsonPath))) continue;
-		const dependencies = await readManifestDependencies(packageJsonPath);
-		if (!dependencies) continue;
-		const hostDependencies = Object.keys(dependencies)
-			.filter((name) => HOST_PROVIDED_EXTENSION_PACKAGES.has(name))
-			.sort();
-		if (hostDependencies.length === 0) continue;
-		warnings.push({
-			path: packageJsonPath,
-			warning: `Host-provided extension packages must be declared in peerDependencies with a "*" range, not dependencies: ${hostDependencies.join(", ")}. Installed copies can bypass the extension loader and create duplicate runtime modules.`,
-		});
-	}
-	return warnings;
+	return results.filter((warning): warning is ExtensionPackageWarning => warning !== null);
 }
 
 async function readManifestDependencies(packageJsonPath: string): Promise<Record<string, string> | undefined> {

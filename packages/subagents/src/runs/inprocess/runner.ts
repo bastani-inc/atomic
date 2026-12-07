@@ -750,6 +750,23 @@ function waitForExecutionCapacity(
  * all — no `subagent`, `web_search`, `fetch_content`, or `intercom` — so the
  * bundled roots belong in every child loader.
  */
+const dedicatedSessionLoader = Symbol.for("atomic.subagents/dedicated-session-loader@1");
+const disposeDedicatedSessionLoader = Symbol.for("atomic.subagents/dispose-dedicated-session-loader@1");
+
+function childDisabledBuiltinExtensions(
+	inherited: readonly string[] | undefined,
+	builtins: CreateAgentSessionOptions["builtins"],
+): string[] | undefined {
+	const disabled = new Set(inherited ?? []);
+	if (builtins) {
+		for (const [name, enabled] of Object.entries(builtins)) {
+			if (enabled === false) disabled.add(name);
+			else if (enabled === true) disabled.delete(name);
+		}
+	}
+	return disabled.size > 0 ? [...disabled] : undefined;
+}
+
 export function inProcessChildResourceLoaderOptions(input: {
 	readonly cwd: string;
 	readonly agentDir: string;
@@ -759,18 +776,29 @@ export function inProcessChildResourceLoaderOptions(input: {
 	readonly resourceLoaderInheritanceSnapshot?: import("@bastani/atomic").DefaultResourceLoaderInheritanceSnapshot;
 }): ConstructorParameters<typeof DefaultResourceLoader>[0] {
 	const agentPrompt = input.agent.systemPrompt?.trim();
-	return {
+	const disabledBuiltinExtensions = childDisabledBuiltinExtensions(
+		input.resourceLoaderInheritanceSnapshot?.disabledBuiltinExtensions,
+		input.builtins,
+	);
+	const options: ConstructorParameters<typeof DefaultResourceLoader>[0] = {
 		cwd: input.cwd,
 		agentDir: input.agentDir,
 		settingsManager: input.settingsManager,
 		resourceLoaderInheritanceSnapshot: input.resourceLoaderInheritanceSnapshot,
 		builtinPackagePaths: getBuiltinPackagePaths(input.builtins),
+		...(disabledBuiltinExtensions !== undefined ? { disabledBuiltinExtensions } : {}),
 		...(agentPrompt && input.agent.systemPromptMode === "append"
 			? { appendSystemPrompt: [agentPrompt] }
 			: agentPrompt
 				? { systemPrompt: agentPrompt }
 				: {}),
 	};
+	Object.defineProperty(options, dedicatedSessionLoader, {
+		value: true,
+		enumerable: false,
+		configurable: true,
+	});
+	return options;
 }
 
 /**
@@ -2578,6 +2606,10 @@ export class SubagentControlRuntime {
 		let effectiveModelId = candidateModelId;
 		let effectiveThinking = initialThinkingForAttempt(candidateModelId, configuredThinking);
 		let transcriptManager: SessionManager | undefined;
+		let dedicatedLoader: DefaultResourceLoader | undefined;
+		let preparingHandle:
+			| Promise<{ readonly resourceLoader: DefaultResourceLoader } | { readonly error: unknown }>
+			| undefined;
 
 		let openedThroughId: string | null = null;
 		let releasedAttempt = false;
@@ -2898,8 +2930,9 @@ export class SubagentControlRuntime {
 						resourceLoaderInheritanceSnapshot: admitted.spec.parent?.resourceLoaderInheritanceSnapshot,
 					}),
 				);
+				dedicatedLoader = resourceLoader;
 				// Its resources load while its session opens: neither waits on the other.
-				const reloaded = resourceLoader.reload().then(
+				const reloaded = resourceLoader.reload({ useLoadedSettings: true }).then(
 					() => undefined,
 					(error: unknown) => ({ error }),
 				);
@@ -2918,6 +2951,7 @@ export class SubagentControlRuntime {
 				| undefined = admitted.spec.testSession
 				? undefined
 				: prepareChildSession().catch((error: unknown) => ({ error }));
+			preparingHandle = preparing;
 			const sessionManager = await beforeStartDeadline(opening);
 			// #5210: a child resumed in this process continues after the final answer its last run could not save.
 			await beforeStartDeadline(restoreUnsavedAnswer(sessionManager));
@@ -3835,6 +3869,21 @@ export class SubagentControlRuntime {
 					await settleTranscript();
 				}
 			})();
+			const disposeLoader = (loader: DefaultResourceLoader | undefined) =>
+				(loader as { [disposeDedicatedSessionLoader]?: () => Promise<void> } | undefined)?.[
+					disposeDedicatedSessionLoader
+				]?.();
+			if (dedicatedLoader !== undefined) {
+				const cleanup = disposeLoader(dedicatedLoader);
+				if (cleanup) abandoned.push(cleanup);
+			} else if (preparingHandle !== undefined) {
+				abandoned.push(
+					preparingHandle.then(
+						(result) => ("error" in result ? undefined : disposeLoader(result.resourceLoader)),
+						() => undefined,
+					),
+				);
+			}
 			onDisposal(disposal);
 			void Promise.allSettled([disposal, ...abandoned]).then(() => released.resolve());
 			if (releasedAttempt) await disposal;
