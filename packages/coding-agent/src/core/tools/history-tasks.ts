@@ -9,6 +9,7 @@ import {
 	type TaskNoticeLine,
 } from "../tasks/completion.js";
 import type { WaitPolicy } from "../tasks/contracts.js";
+import { admitHistorySearch } from "./history-admission.js";
 import { historyTaskDeadline } from "./history-session.js";
 import {
 	formatTaskId,
@@ -42,7 +43,7 @@ const PREVIEW_CHARS = 2_000;
 let lastHistoryTaskNumber = 0;
 
 /** The model-facing rule for history:// calls that outlive their observation budget, shared by `read` and `search`. */
-export const HISTORY_TASK_GUIDELINE = `A history:// read or search waits for its result like bash does: 10 seconds by default, or as set by wait (wait: { kind: "background" } returns at once). If it is still running then, it goes on in the background and returns a task ID, and its result arrives later as a completion notice. It runs for at most ${BACKGROUND_HISTORY_TIME_TEXT} in all, across every history:// path of the call, then stops with a "continue with" URL for each one it has not finished. To wait for that result, call the same tool with only { action: "wait", id } and an optional budgetMs; to stop it, call kill({ id }). Never repeat the call to get its result. Up to ${MAX_ACTIVE_HISTORY_TASKS} run at once in a session; at that limit a new one is refused until one finishes or is stopped.`;
+export const HISTORY_TASK_GUIDELINE = `A history:// read or search waits for its result like bash does: 10 seconds by default, or as set by wait (wait: { kind: "background" } returns at once). If it is still running then, it goes on in the background and returns a task ID, and its result arrives later as a completion notice. It runs for at most ${BACKGROUND_HISTORY_TIME_TEXT} in all once it starts (a search may first wait for others to finish), across every history:// path of the call, then stops with a "continue with" URL for each one it has not finished. To wait for that result, call the same tool with only { action: "wait", id } and an optional budgetMs; to stop it, call kill({ id }). Never repeat the call to get its result. Up to ${MAX_ACTIVE_HISTORY_TASKS} run at once in a session; at that limit a new one is refused until one finishes or is stopped.`;
 
 export type HistoryTaskKind = "search" | "read";
 
@@ -193,6 +194,20 @@ function completionMessage(task: HistoryTask, outcome: Outcome): HistoryTaskComp
  * budget keeps scanning here, in this process and on the session's own store, and reports through a task completion
  * notice. These are not owner tasks: they do not appear in `/tasks`, and closing the session or reloading it stops them.
  */
+/**
+ * Runs `call` once the process admits it: a search waits for its place among the searches the process runs at once
+ * (`admitHistorySearch`), a read starts at once. Its {@link BACKGROUND_HISTORY_TIME_MS} start when it starts, so time
+ * spent waiting for a place doesn't count against them. A search gives its place back however it ends.
+ */
+async function runAdmitted<R extends ToolResult>(call: HistoryTaskCall<R>, signal: AbortSignal): Promise<R> {
+	const release = call.kind === "search" ? await admitHistorySearch(signal) : undefined;
+	try {
+		return await historyTaskDeadline.run(performance.now() + BACKGROUND_HISTORY_TIME_MS, () => call.run(signal));
+	} finally {
+		release?.();
+	}
+}
+
 export class HistoryTaskRegistry {
 	private readonly options: HistoryTaskRegistryOptions;
 	private readonly running = new Map<string, HistoryTask>();
@@ -233,10 +248,7 @@ export class HistoryTaskRegistry {
 			subject: completionTitleDescription(call.subject),
 			startedAt: Date.now(),
 			controller,
-			settled: outcomeOf(
-				historyTaskDeadline.run(performance.now() + BACKGROUND_HISTORY_TIME_MS, () => call.run(controller.signal)),
-				controller.signal,
-			),
+			settled: outcomeOf(runAdmitted(call, controller.signal), controller.signal),
 			waiters: 0,
 		};
 		this.observing++;

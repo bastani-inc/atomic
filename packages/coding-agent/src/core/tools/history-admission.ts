@@ -1,0 +1,66 @@
+/**
+ * The most history searches one Atomic process runs at once (#7111). Every running search shares the process's turn
+ * gate (`history-pacer.ts`), its pattern workers and its store connections. With a hundred subagents searching at once
+ * each search got a sliver of them: they all ran long together, the time limit of each ran out, and searches arrived
+ * faster than any finished. With at most this many at once, each finishes in a fraction of that time and the ones
+ * waiting start as they end. It is twice the most pattern workers a process runs (`history-regex-worker.ts`), so a
+ * worker is rarely idle while a search waits.
+ */
+export const HISTORY_SEARCHES_AT_ONCE = 8;
+
+interface Waiter {
+	readonly admit: (release: () => void) => void;
+	readonly signal: AbortSignal;
+	readonly onAbort: () => void;
+}
+
+/** The searches waiting for a place, in the order they asked. */
+const waiting: Waiter[] = [];
+let running = 0;
+
+/** A release of one place: the first call gives it back, later calls do nothing. */
+function releaseOnce(): () => void {
+	let released = false;
+	return () => {
+		if (released) return;
+		released = true;
+		running--;
+		admitWaiting();
+	};
+}
+
+function admitWaiting(): void {
+	while (running < HISTORY_SEARCHES_AT_ONCE && waiting.length > 0) {
+		const next = waiting.shift()!;
+		next.signal.removeEventListener("abort", next.onAbort);
+		running++;
+		next.admit(releaseOnce());
+	}
+}
+
+/**
+ * Resolves, with the function that gives the place back, once fewer than {@link HISTORY_SEARCHES_AT_ONCE} searches of
+ * this process run and every search that asked before this one has started or stopped. Rejects with `signal`'s reason
+ * as soon as it aborts while waiting, holding no place. The caller gives the place back when its search ends, however
+ * it ends.
+ */
+export function admitHistorySearch(signal: AbortSignal): Promise<() => void> {
+	if (signal.aborted) return Promise.reject(signal.reason ?? new Error("Operation aborted"));
+	if (running < HISTORY_SEARCHES_AT_ONCE && waiting.length === 0) {
+		running++;
+		return Promise.resolve(releaseOnce());
+	}
+	return new Promise<() => void>((resolve, reject) => {
+		const waiter: Waiter = {
+			admit: resolve,
+			signal,
+			onAbort: () => {
+				const index = waiting.indexOf(waiter);
+				if (index >= 0) waiting.splice(index, 1);
+				reject(signal.reason ?? new Error("Operation aborted"));
+			},
+		};
+		signal.addEventListener("abort", waiter.onAbort, { once: true });
+		waiting.push(waiter);
+	});
+}
