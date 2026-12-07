@@ -405,7 +405,7 @@ describe("going back in a conversation and restoring that point's files", () => 
 		);
 		assert.match(
 			notices[0]!,
-			/left a read-only copy attached at ".*target\/files" that Atomic couldn't detach: .*holds ".*other\.img", not the copy .* To detach it, run `sudo umount /u,
+			/left a read-only copy attached at ".*target\/files" that Atomic couldn't detach: .*holds ".*other\.img", not the copy .* To see what is attached there, run `findmnt /u,
 		);
 		assert.equal(notices[0]!.match(/couldn't detach/gu)?.length, 1, "only the copy it couldn't detach is named");
 		assert.equal(existsSync(killed), false, "the detached copies' folder is gone");
@@ -503,11 +503,15 @@ describe("going back in a conversation and restoring that point's files", () => 
 
 		assert.equal(notices.length, 1);
 		assert.ok(notices[0]!.includes(named), notices[0]);
-		assert.match(notices[0]!, /is mounted writable, not as a read-only copy.* To detach it, run `sudo umount /u);
+		assert.match(
+			notices[0]!,
+			/is mounted writable, not as a read-only copy.* To see what is attached there, run `findmnt /u,
+		);
+		assert.doesNotMatch(notices[0]!, /To detach it/u, "a writable mount isn't the copy: nothing says to detach it");
 		const line = out.find((text) => text.startsWith("A stopped restore of files left a read-only copy attached at"));
 		assert.match(
 			line ?? out.join("\n"),
-			/is mounted writable, not as a read-only copy.* To detach it, run `sudo umount /u,
+			/is mounted writable, not as a read-only copy.* To see what is attached there, run `findmnt /u,
 		);
 		assert.equal(existsSync(join(copyDir, "files", "app.js")), true, "still mounted, nothing removed from it");
 		assert.equal(existsSync(imagePath), true, "its image file stays");

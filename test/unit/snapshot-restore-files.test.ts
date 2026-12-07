@@ -583,7 +583,10 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 			].sort((a, b) => a.folder.localeCompare(b.folder)),
 		);
 		assert.equal(existsSync(named), false, "the detached copy's folder is gone");
-		assert.match(leftovers.find((copy) => !copy.detached)?.problem ?? "", /sudo umount/u);
+		assert.match(
+			leftovers.find((copy) => !copy.detached)?.problem ?? "",
+			/To see what is attached there, run `findmnt /u,
+		);
 		assert.equal(existsSync(join(foreignFolder, "app.js")), true, "the other mount is still there");
 	});
 

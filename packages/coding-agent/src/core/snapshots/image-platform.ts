@@ -4935,6 +4935,32 @@ export function attachedDiskImages(
 		});
 }
 
+/**
+ * Why `detachLeftoverReadOnlyCopy` left something attached. `detachable` only when it is the restore's own read-only
+ * copy, identified as such, that couldn't be detached: then detaching it by hand is the way out. Anything else (another
+ * image, a writable attach, a state that can't be read) is only to be looked at.
+ */
+export class LeftoverCopyRefusal extends Error {
+	readonly detachable: boolean;
+
+	constructor(message: string, detachable: boolean) {
+		super(message);
+		this.name = "LeftoverCopyRefusal";
+		this.detachable = detachable;
+	}
+}
+
+/** The command a person runs to see what is attached at `folder`, or as `imagePath`, without changing anything. */
+export function inspectCopyCommand(
+	folder: string,
+	imagePath: string,
+	platform: NodeJS.Platform = process.platform,
+): string {
+	if (platform === "darwin") return "hdiutil info";
+	if (platform === "win32") return `Get-DiskImage -ImagePath ${quoteShellWord(imagePath, platform)} | Get-Disk`;
+	return `findmnt ${quoteShellWord(folder, platform)}`;
+}
+
 /** The command a person runs to detach a copy Atomic left attached at `folder` from `imagePath`. */
 export function detachCopyCommand(
 	folder: string,
@@ -4947,17 +4973,24 @@ export function detachCopyCommand(
 }
 
 /**
- * PowerShell that detaches a read-only copy a restore of files attached at `folder` on Windows: removes the folder's
- * mount of `imagePath`'s disk, then detaches that image, and fails unless Windows then reports the image detached. Only
- * the copy's own disk is touched.
+ * PowerShell that detaches a read-only copy a restore of files attached at `folder` on Windows: checks again that the
+ * image has one record, attached, on one disk Windows reports read-only (`WRITABLE`, exit 3, or `UNVERIFIED`, exit 4,
+ * otherwise, and nothing changes), removes the folder's mount of that disk, detaches the image, and fails unless
+ * Windows then reports the image detached. Only the copy's own disk is touched.
  */
 function windowsDetachCopyScript(imagePath: string, folder: string): string {
 	return [
 		"$ErrorActionPreference = 'Stop'",
 		`$img = ${psEscapeSingle(imagePath)}`,
 		`$mp = ${psEscapeSingle(windowsFolder(folder))}`,
-		"$disk = Get-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Get-Disk -ErrorAction SilentlyContinue",
-		"if ($disk) { foreach ($part in @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue)) { if (@($part.AccessPaths) -icontains $mp) { Remove-PartitionAccessPath -InputObject $part -AccessPath $mp -ErrorAction SilentlyContinue } } }",
+		// Checked again here, right before anything changes: one image record, attached, on one disk Windows reports
+		// read-only.
+		"$imgs = @(Get-DiskImage -ImagePath $img)",
+		"if ($imgs.Count -ne 1 -or $imgs[0].Attached -isnot [bool] -or -not $imgs[0].Attached) { Write-Output 'UNVERIFIED'; exit 4 }",
+		"$disks = @($imgs[0] | Get-Disk)",
+		"if ($disks.Count -ne 1 -or $disks[0].IsReadOnly -isnot [bool]) { Write-Output 'UNVERIFIED'; exit 4 }",
+		"if (-not $disks[0].IsReadOnly) { Write-Output 'WRITABLE'; exit 3 }",
+		"foreach ($part in @(Get-Partition -DiskNumber $disks[0].Number -ErrorAction SilentlyContinue)) { if (@($part.AccessPaths) -icontains $mp) { Remove-PartitionAccessPath -InputObject $part -AccessPath $mp -ErrorAction SilentlyContinue } }",
 		"Dismount-DiskImage -ImagePath $img | Out-Null",
 		// Detached only when Windows says so of the image itself.
 		"$after = (Get-DiskImage -ImagePath $img).Attached",
@@ -4987,8 +5020,8 @@ export async function detachLeftoverReadOnlyCopy(
 		throw error;
 	});
 	if (here === undefined) return false;
-	const refuse = (what: string): never => {
-		throw new Error(`"${folder}" ${what}, so Atomic leaves it attached.`);
+	const refuse = (what: string, detachable = false): never => {
+		throw new LeftoverCopyRefusal(`"${folder}" ${what}, so Atomic leaves it attached.`, detachable);
 	};
 	if (!here.isDirectory()) refuse("isn't a plain folder");
 	const image = await lstat(imagePath).catch((error: NodeJS.ErrnoException) => {
@@ -5015,7 +5048,9 @@ export async function detachLeftoverReadOnlyCopy(
 		const detached = await runCommandAsync("hdiutil", ["detach", device!]);
 		if (detached.exitCode !== 0) {
 			const forced = await runCommandAsync("hdiutil", ["detach", "-force", device!]);
-			if (forced.exitCode !== 0) refuse(`couldn't be detached (${forced.stderr.trim() || forced.stdout.trim()})`);
+			if (forced.exitCode !== 0) {
+				refuse(`couldn't be detached (${forced.stderr.trim() || forced.stdout.trim()})`, true);
+			}
 		}
 		return true;
 	}
@@ -5041,7 +5076,14 @@ export async function detachLeftoverReadOnlyCopy(
 		}
 		if (answer !== "ATTACHED") return false;
 		const detached = await powershell(windowsDetachCopyScript(imagePath, folder));
-		if (detached.exitCode !== 0) refuse(`couldn't be detached (${detached.stderr.trim() || detached.stdout.trim()})`);
+		const said = detached.stdout.trim().split(/\r?\n/u).at(-1);
+		if (detached.exitCode === 3 && said === "WRITABLE") refuse("is attached writable, not as a read-only copy");
+		if (detached.exitCode === 4 && said === "UNVERIFIED") {
+			refuse("can't be checked (Windows doesn't say plainly that it is the copy, attached read-only)");
+		}
+		if (detached.exitCode !== 0) {
+			refuse(`couldn't be detached (${detached.stderr.trim() || detached.stdout.trim()})`, true);
+		}
 		return true;
 	}
 	const mounts = (await readFile("/proc/self/mountinfo", "utf8"))
@@ -5060,7 +5102,10 @@ export async function detachLeftoverReadOnlyCopy(
 	if (backing !== expectedImage && backing !== `${expectedImage} (deleted)`) {
 		refuse(`holds "${backing || source}", not the copy "${imagePath}" a restore attached there`);
 	}
-	await runLinuxPrivileged("umount", [mountPoint], `detach the read-only copy left at "${folder}"`);
+	await runLinuxPrivileged("umount", [mountPoint], `detach the read-only copy left at "${folder}"`).catch(
+		(error: unknown) =>
+			refuse(`couldn't be detached (${error instanceof Error ? error.message : String(error)})`, true),
+	);
 	return true;
 }
 

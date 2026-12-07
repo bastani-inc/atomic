@@ -44,6 +44,7 @@ import {
 	cloneImageReflinkOrCopy,
 	detachCopyCommand,
 	detachLeftoverReadOnlyCopy,
+	inspectCopyCommand,
 	quoteShellWord,
 	readBackingFileStamp,
 	windowsAttachmentScript,
@@ -263,6 +264,21 @@ describe("read-only copies a killed restore left attached", () => {
 		assert.equal(
 			detachCopyCommand("/state/my copy/files", "/state/my copy/generation.img", "linux"),
 			"sudo umount '/state/my copy/files'",
+		);
+	});
+
+	test("the command to look at what a refused leftover copy's folder holds changes nothing, on each system", () => {
+		assert.equal(
+			inspectCopyCommand("/state/copy/files", "/state/copy/generation.sparseimage", "darwin"),
+			"hdiutil info",
+		);
+		assert.equal(
+			inspectCopyCommand("C:\\state\\copy\\files", "C:\\state\\copy\\generation.vhdx", "win32"),
+			"Get-DiskImage -ImagePath C:\\state\\copy\\generation.vhdx | Get-Disk",
+		);
+		assert.equal(
+			inspectCopyCommand("/state/my copy/files", "/state/my copy/generation.img", "linux"),
+			"findmnt '/state/my copy/files'",
 		);
 	});
 

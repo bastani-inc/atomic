@@ -401,7 +401,7 @@ If Atomic can't save your current files first, it restores nothing and says why;
 
 To finish the restore, open `/tree`, select the point you went to (it can be the point you're at), and choose **Restore files**. To go back instead, select where you were and choose **Restore files**. Either way, Atomic saves the files as they are first. A restore at the point you're at has no other point holding the files from before it, so its status line gives the way back as a rollback command to run after you quit Atomic.
 
-A restore whose process was killed can also leave its read-only copies of saved versions attached in Atomic's state folder. The next session that opens in the worktree, or `atomic snapshots status`, detaches them and says so. A copy it can't detach safely (something else is attached at its folder) stays, and the message names it with the command that detaches it.
+A restore whose process was killed can also leave its read-only copies of saved versions attached in Atomic's state folder. The next session that opens in the worktree, or `atomic snapshots status`, detaches them and says so. A copy it can't detach safely stays, and the message names it. When it is the restore's own read-only copy and detaching it failed, the message gives the command that detaches it. When something else is attached at its folder, or it is attached writable, or its state can't be read, the message gives the command that shows what is attached there, and doesn't tell you to detach it.
 
 #### How it differs by operating system
 

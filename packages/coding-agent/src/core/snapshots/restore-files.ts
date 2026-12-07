@@ -33,6 +33,8 @@ import {
 	detachLeftoverReadOnlyCopy,
 	imageExtensionForFormat,
 	imageMayBeAttached,
+	inspectCopyCommand,
+	LeftoverCopyRefusal,
 	platformImageFormat,
 	programsUsingWorktree,
 } from "./image-platform.js";
@@ -248,10 +250,15 @@ async function detachLeftoverStaging(stateDir: string): Promise<LeftoverRestoreC
 				if (detached) leftovers.push({ folder, detached: true });
 			} catch (error) {
 				allGone = false;
+				// Only the restore's own copy, identified as such, is to be detached by hand; anything else is to be looked at.
+				const advice =
+					error instanceof LeftoverCopyRefusal && error.detachable
+						? `To detach it, run \`${detachCopyCommand(folder, imagePath)}\`, then remove "${staging}".`
+						: `To see what is attached there, run \`${inspectCopyCommand(folder, imagePath)}\`.`;
 				leftovers.push({
 					folder,
 					detached: false,
-					problem: `${error instanceof Error ? error.message : String(error)} To detach it, run \`${detachCopyCommand(folder, imagePath)}\`, then remove "${staging}".`,
+					problem: `${error instanceof Error ? error.message : String(error)} ${advice}`,
 				});
 			}
 		}

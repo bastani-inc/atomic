@@ -634,7 +634,7 @@ describe("atomic snapshots on, off and storage", () => {
 });
 
 describe("atomic snapshots status", () => {
-	test("in a worktree, a read-only copy a killed restore left that can't be detached is named with how to detach it", async () => {
+	test("in a worktree, a read-only copy a killed restore left that can't be detached is named with how to see what is there", async () => {
 		const ws = newWorkspace("atomic-cli-status-leftover-");
 		const env = { ...ws.env, ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_STORAGE: ws.storageUrl };
 		const { stateDir } = await resolveWorktreeStateDir(ws.imageDir, ws.cwd);
@@ -671,12 +671,14 @@ describe("atomic snapshots status", () => {
 		assert.ok(
 			line.startsWith(`A stopped restore of files left a read-only copy attached at "${join(copyDir, "files")}": `),
 		);
-		assert.match(line, /To detach it, run `/u);
+		// A folder that isn't a plain folder isn't the restore's copy: the line says how to look, not how to detach.
+		assert.match(line, /To see what is attached there, run `/u);
+		assert.doesNotMatch(line, /To detach it/u);
 		assert.deepEqual(
 			statusJson.leftoverCopies.map((copy) => ({ folder: copy.folder, detached: copy.detached })),
 			[{ folder: join(copyDir, "files"), detached: false }],
 		);
-		assert.match(statusJson.leftoverCopies[0]?.problem ?? "", /To detach it, run `/u);
+		assert.match(statusJson.leftoverCopies[0]?.problem ?? "", /To see what is attached there, run `/u);
 		assert.equal(existsSync(copyDir), true, "the copy's folder stays");
 		assert.equal(existsSync(unrecorded), false, "a folder with nothing attached goes");
 	});
