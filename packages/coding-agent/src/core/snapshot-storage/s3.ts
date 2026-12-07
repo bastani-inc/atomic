@@ -76,6 +76,7 @@ import {
 	readByteSourceToBuffer,
 	readRangedBody,
 	readRangePart,
+	readsWholeInOneGet,
 	type SourceChunk,
 	sha256Bytes,
 	storedByFirstByte,
@@ -3147,14 +3148,20 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		const expectedSha256 =
 			options?.expectedSha256 === null ? undefined : (options?.expectedSha256 ?? sha256FromDataObjectKey(key));
 		const presign = await this.isPresignedMode(options?.signal);
-		const raw = await this.headRaw(key, options?.signal);
-		if (raw === undefined) return false;
-		if (options?.sizeBytes !== undefined && raw.size !== options.sizeBytes) {
-			throw objectSizeMismatch(this.url, key, options.sizeBytes, raw.size);
+		const concurrency = this.tuning.multipartConcurrency ?? DEFAULT_MULTIPART_CONCURRENCY;
+		// An object whose size the caller knows and that one GET reads whole skips the HEAD: the GET's own size check
+		// holds it to that size, and every HEAD costs a request and, since undici closes the connection after one, a
+		// new connection for the next request.
+		let raw: S3RawObjectMeta | undefined;
+		if (!readsWholeInOneGet(options?.sizeBytes, this.tuning.multipartThresholdBytes, concurrency)) {
+			raw = await this.headRaw(key, options?.signal);
+			if (raw === undefined) return false;
+			if (options?.sizeBytes !== undefined && raw.size !== options.sizeBytes) {
+				throw objectSizeMismatch(this.url, key, options.sizeBytes, raw.size);
+			}
 		}
 
-		const concurrency = this.tuning.multipartConcurrency ?? DEFAULT_MULTIPART_CONCURRENCY;
-		if (raw.size > this.tuning.multipartThresholdBytes && concurrency > 1) {
+		if (raw !== undefined && raw.size > this.tuning.multipartThresholdBytes && concurrency > 1) {
 			const rangeBytes = this.effectivePartBytes(raw.size);
 			if (raw.size > rangeBytes) {
 				// Unpinned ranges can come from a newer version than the HEAD saw (a re-stamp, or a repair of a bad copy):

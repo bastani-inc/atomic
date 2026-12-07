@@ -1010,6 +1010,24 @@ export function boundedTransferConcurrency(
 	return Math.max(1, Math.min(Math.floor(requestedConcurrency), memBound));
 }
 
+/**
+ * Whether `getToFile` reads an object of `sizeBytes`, as its caller knows it, whole with one GET: when it is no larger
+ * than `multipartThresholdBytes`, or when parts aren't fetched in parallel. Then it needs no HEAD first. A size that
+ * isn't a whole number of bytes can't hold the GET to anything, so it never skips the HEAD.
+ */
+export function readsWholeInOneGet(
+	sizeBytes: number | undefined,
+	multipartThresholdBytes: number,
+	concurrency: number,
+): boolean {
+	return (
+		sizeBytes !== undefined &&
+		Number.isSafeInteger(sizeBytes) &&
+		sizeBytes >= 0 &&
+		(sizeBytes <= multipartThresholdBytes || concurrency <= 1)
+	);
+}
+
 export class RangeDownloadUnsupportedError extends Error {
 	constructor() {
 		super("Server ignored Range header on parallel ranged download");
