@@ -285,7 +285,7 @@ export abstract class RpcClientApi {
 			}),
 		);
 	}
-	async listSnapshotGenerations(options: { readonly chain?: string } = {}): Promise<{
+	async listSnapshots(options: { readonly chain?: string } = {}): Promise<{
 		readonly chain: string;
 		readonly head?: import("../../core/snapshots/types.js").SnapshotHeadSummary;
 		readonly generations: readonly import("../../core/snapshots/types.js").SnapshotGenerationRecord[];
@@ -298,13 +298,15 @@ export abstract class RpcClientApi {
 		);
 	}
 	async rollbackSnapshot(options: {
-		readonly to: number | string;
+		readonly generation?: number;
+		readonly snapshotId?: string;
 		readonly chain?: string;
 	}): Promise<import("../../core/snapshots/types.js").SnapshotRestoreReport> {
 		return this.data(
 			await this.request({
 				type: "rollback_snapshot",
-				to: options.to,
+				...(options.generation === undefined ? {} : { generation: options.generation }),
+				...(options.snapshotId === undefined ? {} : { snapshotId: options.snapshotId }),
 				...(options.chain === undefined ? {} : { chain: options.chain }),
 			}),
 		);

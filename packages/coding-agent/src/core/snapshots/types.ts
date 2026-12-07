@@ -1003,7 +1003,7 @@ export interface RestoreSnapshotOptions {
 	readonly expectBase?: ExpectedSnapshotBase;
 }
 
-export interface ListSnapshotGenerationsOptions {
+export interface ListSnapshotsOptions {
 	readonly cwd?: string;
 	/** The chain to use; takes precedence over `snapshots.chain`. */
 	readonly chain?: string;
@@ -1017,8 +1017,10 @@ export interface RollbackSnapshotOptions {
 	readonly cwd: string;
 	/** The chain to use; takes precedence over `snapshots.chain`. */
 	readonly chain?: string;
-	/** Target generation number or snapshotId on this chain to roll back (or forward) to. */
-	readonly to: number | string;
+	/** The generation on this chain to roll back (or forward) to. Give this or `snapshotId`, not both. */
+	readonly generation?: number;
+	/** The snapshot ID on this chain to roll back (or forward) to. Give this or `generation`, not both. */
+	readonly snapshotId?: string;
 	readonly into?: string;
 	readonly imagePath?: string;
 	readonly expect?: unknown;

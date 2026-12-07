@@ -7,7 +7,7 @@ import {
 	forkSnapshot,
 	initSnapshotWorktree,
 	isSnapshotError,
-	listSnapshotGenerations,
+	listSnapshots,
 	resolveWorktreeStateDir,
 	restoreSnapshot,
 	saveSnapshot,
@@ -66,14 +66,14 @@ describe("forking a stored generation", () => {
 		assert.equal(forked.restored, undefined);
 		assert.deepEqual(forkTempLeftovers(env.sandbox.imageDir), []);
 
-		const copy = await listSnapshotGenerations({ cwd: env.mountA, chain: "copy-1", ...env.common });
+		const copy = await listSnapshots({ cwd: env.mountA, chain: "copy-1", ...env.common });
 		assert.equal(copy.head?.generation, 1);
 		assert.deepEqual(
 			copy.generations.map((g) => g.generation),
 			[1],
 		);
 		assert.deepEqual(copy.generations[0]!.forkedFrom, forked.forkedFrom);
-		const source = await listSnapshotGenerations({ cwd: env.mountA, chain: SOURCE, ...env.common });
+		const source = await listSnapshots({ cwd: env.mountA, chain: SOURCE, ...env.common });
 		assert.equal(source.head?.snapshotId, env.gen2.snapshotId);
 
 		const woke = await restoreSnapshot({ cwd: env.sandbox.mount("w"), chain: "copy-1", ...env.common });
@@ -238,7 +238,7 @@ describe("forking a stored generation", () => {
 				error.message ===
 					`Cannot fork chain "${SOURCE}" generation 2: source object "${chunkKey}" is missing (it may have been pruned; retry the fork).`,
 		);
-		const cold = await listSnapshotGenerations({
+		const cold = await listSnapshots({
 			cwd: env.mountA,
 			chain: "cold",
 			snapshots: { ...env.snapshots, storage: pathToFileURL(coldDir).toString() },
@@ -314,7 +314,7 @@ describe("forking local worktree edits", () => {
 		assert.equal(forked.chain, "rescue");
 		assert.equal(forked.generation, 1);
 		assert.deepEqual(forked.forkedFrom, { chain: SOURCE, generation: 2, snapshotId: env.gen2.snapshotId });
-		const source = await listSnapshotGenerations({ cwd: env.mountA, chain: SOURCE, ...env.common });
+		const source = await listSnapshots({ cwd: env.mountA, chain: SOURCE, ...env.common });
 		assert.equal(source.head?.generation, 2);
 
 		const minted = await forkSnapshot({

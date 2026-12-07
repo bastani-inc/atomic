@@ -271,7 +271,10 @@ export type RpcCommand =
 	| {
 			id?: string;
 			type: "rollback_snapshot";
-			to: number | string;
+			/** The generation to roll back (or forward) to. Give this or `snapshotId`, not both. */
+			generation?: number;
+			/** The snapshot ID to roll back (or forward) to. Give this or `generation`, not both. */
+			snapshotId?: string;
 			chain?: string;
 	  }
 	| {

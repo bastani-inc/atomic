@@ -8,7 +8,7 @@ import {
 	imageExtensionForFormat,
 	initSnapshotWorktree,
 	isSnapshotError,
-	listSnapshotGenerations,
+	listSnapshots,
 	platformImageFormat,
 	readChainMarker,
 	readRestoreMarker,
@@ -334,7 +334,7 @@ describe("restore size limit", () => {
 		assert.equal(existsSync(join(stateDir, `worktree${imageExtensionForFormat(platformImageFormat())}`)), false);
 		assert.equal(await readRestoreMarker(stateDir), undefined);
 
-		const listed = await listSnapshotGenerations({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		const listed = await listSnapshots({ cwd: env.mountA, chain: CHAIN, ...env.common });
 		assert.equal(listed.head?.generation, 1);
 	});
 });

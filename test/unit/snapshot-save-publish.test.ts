@@ -20,7 +20,7 @@ import {
 	formatHeadAdvancedMessage,
 	initSnapshotWorktree,
 	isSnapshotError,
-	listSnapshotGenerations,
+	listSnapshots,
 	readChainMarker,
 	resolveWorktreeStateDir,
 	restoreSnapshot,
@@ -75,7 +75,7 @@ async function markerOf(sandbox: SnapshotSandbox, mountPoint: string) {
 }
 
 async function headGeneration(env: Awaited<ReturnType<typeof savedChain>>): Promise<number | undefined> {
-	return (await listSnapshotGenerations({ cwd: env.mountA, chain: CHAIN, ...env.common })).head?.generation;
+	return (await listSnapshots({ cwd: env.mountA, chain: CHAIN, ...env.common })).head?.generation;
 }
 
 describe("saving on release detaches only after the snapshot is durable", () => {
@@ -230,7 +230,7 @@ describe("saving with chunks shared across generations", () => {
 			const saved = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
 			assert.equal(saved.saved, true);
 		}
-		const listed = await listSnapshotGenerations({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		const listed = await listSnapshots({ cwd: env.mountA, chain: CHAIN, ...env.common });
 		assert.equal(listed.head?.generation, 4);
 		assert.deepEqual(
 			listed.generations.map((g) => g.generation),
@@ -256,7 +256,7 @@ describe("saving while another machine moves the chain", () => {
 				writeImageBlock(woke.imagePath, BLOCK * 6, 0xee);
 				const other = await saveSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
 				assert.equal(other.saved, true);
-				const listed = await listSnapshotGenerations({ cwd: mountB, chain: CHAIN, ...env.common });
+				const listed = await listSnapshots({ cwd: mountB, chain: CHAIN, ...env.common });
 				headUpdatedAt = listed.head?.updatedAt;
 			},
 			...env.common,
@@ -295,7 +295,7 @@ describe("a worktree behind a head that moved on this machine", () => {
 		await mountFolderOlderThanRestore(r1);
 		const rolled = await restoreSnapshot({ cwd: r1, chain: CHAIN, generation: 1, ...env.common });
 		assert.equal(rolled.status, "restored");
-		const headUpdatedAt = (await listSnapshotGenerations({ cwd: r1, chain: CHAIN, ...env.common })).head?.updatedAt;
+		const headUpdatedAt = (await listSnapshots({ cwd: r1, chain: CHAIN, ...env.common })).head?.updatedAt;
 		const tail = (head: number) =>
 			`Your local changes are untouched in this worktree and were not saved to "${CHAIN}". Run ` +
 			"`atomic snapshots fork --new-chain` to save this worktree as generation 1 of a new chain, or move your local " +
@@ -638,7 +638,7 @@ describe("a worktree image path outside snapshots.imageDir", () => {
 			(error) => isSnapshotError(error) && error.code === "invalid-setting" && error.message === refusal,
 		);
 		assert.equal(
-			(await listSnapshotGenerations({ cwd: env.mountA, chain: "c-fork-outside", ...env.common })).head,
+			(await listSnapshots({ cwd: env.mountA, chain: "c-fork-outside", ...env.common })).head,
 			undefined,
 			"the fork published no chain",
 		);
@@ -728,7 +728,13 @@ describe("a worktree image path outside snapshots.imageDir", () => {
 					refused,
 				);
 				await assert.rejects(
-					rollbackSnapshot({ cwd: env.sandbox.mount("c"), chain: CHAIN, to: 1, imagePath: path, ...env.common }),
+					rollbackSnapshot({
+						cwd: env.sandbox.mount("c"),
+						chain: CHAIN,
+						generation: 1,
+						imagePath: path,
+						...env.common,
+					}),
 					refused,
 				);
 				await assert.rejects(
@@ -744,7 +750,7 @@ describe("a worktree image path outside snapshots.imageDir", () => {
 			}
 			assert.deepEqual(readdirSync(elsewhere), [], "nothing was written outside the image folder");
 			assert.equal(
-				(await listSnapshotGenerations({ cwd: env.mountA, chain: "c-fork-linked", ...env.common })).head,
+				(await listSnapshots({ cwd: env.mountA, chain: "c-fork-linked", ...env.common })).head,
 				undefined,
 				"the fork published no chain",
 			);
@@ -1105,7 +1111,7 @@ describe("snapshot state of a worktree", () => {
 			changedPaths: [],
 			changedCount: 0,
 		});
-		const listed = await listSnapshotGenerations({ cwd: env.mountA, ...env.common });
+		const listed = await listSnapshots({ cwd: env.mountA, ...env.common });
 		assert.deepEqual(listed, { chain: CHAIN, generations: [] });
 	});
 
@@ -1142,7 +1148,7 @@ describe("listing generations", () => {
 		const sandbox = createSnapshotSandbox("atomic-list-");
 		const mock = createMockMount();
 		await assert.rejects(
-			listSnapshotGenerations({
+			listSnapshots({
 				cwd: sandbox.mount("x"),
 				chain: CHAIN,
 				snapshots: { ...snapshotSettings(sandbox, mock.controller), storage: undefined },

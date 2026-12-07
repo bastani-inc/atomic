@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
 	initSnapshotWorktree,
-	listSnapshotGenerations,
+	listSnapshots,
 	prepareSnapshotBase,
 	SnapshotError,
 	type SnapshotMountContext,
@@ -164,7 +164,7 @@ async function worktree(controller: SnapshotMountController, folder = "work") {
 		readonly newChain?: boolean;
 	}) => saveSnapshot({ cwd, chain: "doc", snapshots, agentDir, env: {}, ...extra });
 	const generations = async () =>
-		(await listSnapshotGenerations({ chain: "doc", snapshots, agentDir, env: {} })).generations.map(
+		(await listSnapshots({ chain: "doc", snapshots, agentDir, env: {} })).generations.map(
 			(generation) => generation.generation,
 		);
 	const quickCopy = (await probeQuickImageCopy(dirname(init.imagePath))).supported;

@@ -1,7 +1,7 @@
 /**
  * Disk-image worktree snapshot capture (`saveSnapshot`), prepared-base lifecycle
  * (`prepareSnapshotBase`, `ensureSnapshotBase`, `initSnapshotWorktree`), generation history
- * (`listSnapshotGenerations`), read-only chain head (`snapshotHead`), and status (`snapshotStatus`).
+ * (`listSnapshots`), read-only chain head (`snapshotHead`), and status (`snapshotStatus`).
  *
  * Manifest v3 stores `.bdiff` range data as fixed logical-bucket content-addressed chunks
  * (default 8 MiB, 4 KiB-aligned, per-chunk zstd level 1) so unchanged regions across generations
@@ -127,7 +127,7 @@ import {
 	type EnsureSnapshotBaseOptions,
 	type InitSnapshotWorktreeOptions,
 	isSnapshotError,
-	type ListSnapshotGenerationsOptions,
+	type ListSnapshotsOptions,
 	type PreparedSnapshotBase,
 	type PrepareSnapshotBaseOptions,
 	type PrepareSnapshotBaseResult,
@@ -1085,16 +1085,16 @@ export interface SnapshotCliLayerOptions {
  * Lists every retained generation on a chain (`atomic snapshots list --json`), requiring only
  * hot-path read permissions (no `list` permission needed).
  */
-export async function listSnapshotGenerations(options: ListSnapshotGenerationsOptions = {}): Promise<{
+export async function listSnapshots(options: ListSnapshotsOptions = {}): Promise<{
 	readonly chain: string;
 	readonly head?: SnapshotHeadSummary;
 	readonly generations: readonly SnapshotGenerationRecord[];
 }> {
-	return listSnapshotGenerationsInternal(options);
+	return listSnapshotsInternal(options);
 }
 
-export async function listSnapshotGenerationsInternal(
-	options: ListSnapshotGenerationsOptions & SnapshotCliLayerOptions = {},
+export async function listSnapshotsInternal(
+	options: ListSnapshotsOptions & SnapshotCliLayerOptions = {},
 ): Promise<{
 	readonly chain: string;
 	readonly head?: SnapshotHeadSummary;

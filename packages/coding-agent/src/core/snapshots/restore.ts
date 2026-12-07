@@ -374,7 +374,7 @@ function keepLocalAdvice(chain: string, mountPoint: string): string {
 	);
 }
 
-/** Convenience wrapper for explicit rollback to an earlier (or later) generation or snapshotId. */
+/** Rolls back (or forward) to one earlier or later generation of the chain, named by `generation` or `snapshotId`. */
 export async function rollbackSnapshot(options: RollbackSnapshotOptions): Promise<SnapshotRestoreReport> {
 	return rollbackSnapshotInternal(options);
 }
@@ -382,10 +382,17 @@ export async function rollbackSnapshot(options: RollbackSnapshotOptions): Promis
 export async function rollbackSnapshotInternal(
 	options: RollbackSnapshotOptions & SnapshotCliLayerOptions,
 ): Promise<SnapshotRestoreReport> {
+	if ((options.generation === undefined) === (options.snapshotId === undefined)) {
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message: "A rollback needs exactly one of `generation` or `snapshotId`: name the generation to roll back to.",
+			retryable: false,
+		});
+	}
 	return restoreSnapshotInternal({
 		cwd: options.cwd,
 		chain: options.chain,
-		...(typeof options.to === "number" ? { generation: options.to } : { snapshotId: options.to }),
+		...(options.generation !== undefined ? { generation: options.generation } : { snapshotId: options.snapshotId }),
 		into: options.into,
 		imagePath: options.imagePath,
 		expect: options.expect,

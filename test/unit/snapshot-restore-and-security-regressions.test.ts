@@ -27,7 +27,7 @@ import {
 	ensureLocalBaseImage,
 	forkSnapshot,
 	initSnapshotWorktree,
-	listSnapshotGenerations,
+	listSnapshots,
 	prepareSnapshotBaseInternal as prepareSnapshotBase,
 	restoreSnapshot,
 	rollbackSnapshot,
@@ -215,7 +215,7 @@ describe("snapshot restore, fork, security, and platform regressions", () => {
 		const s2 = await saveSnapshot({ cwd: workA, chain: "c1", agentDir, env: {}, snapshots });
 		assert.equal(s2.saved, true);
 
-		const rb = await rollbackSnapshot({ cwd: workA, chain: "c1", to: 1, force: true, agentDir, env: {}, snapshots });
+		const rb = await rollbackSnapshot({ cwd: workA, chain: "c1", generation: 1, force: true, agentDir, env: {}, snapshots });
 		assert.equal(rb.status, "restored");
 		if (rb.status === "restored") {
 			assert.equal(rb.generation, 3);
@@ -234,7 +234,7 @@ describe("snapshot restore, fork, security, and platform regressions", () => {
 		assert.equal(forked.generation, 1);
 		assert.equal(forked.restored?.status, "restored");
 
-		const listed = await listSnapshotGenerations({ chain: "c2", agentDir, env: {}, snapshots });
+		const listed = await listSnapshots({ chain: "c2", agentDir, env: {}, snapshots });
 		assert.equal(listed.generations.length, 1);
 		assert.equal(listed.generations[0]!.generation, 1);
 		assert.equal(listed.generations[0]!.rolledBackFromGeneration, undefined);

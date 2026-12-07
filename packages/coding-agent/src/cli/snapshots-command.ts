@@ -46,7 +46,7 @@ import {
 	formatBytesHuman,
 	initSnapshotWorktreeInternal,
 	isSnapshotError,
-	listSnapshotGenerationsInternal,
+	listSnapshotsInternal,
 	lowDiskSpaceNotice,
 	mountedAgainText,
 	prepareSnapshotBaseInternal,
@@ -2440,7 +2440,7 @@ async function runSnapshotsSubcommand(
 			}
 		}
 		try {
-			const listed = await listSnapshotGenerationsInternal({
+			const listed = await listSnapshotsInternal({
 				cwd: context.cwd,
 				chain: chainOverride,
 				agentDir: context.agentDir,
@@ -2580,7 +2580,7 @@ async function runSnapshotsSubcommand(
 		try {
 			const report = await rollbackSnapshotInternal({
 				cwd: context.cwd,
-				to: generationNum ?? snapshotId!,
+				...(generationNum !== undefined ? { generation: generationNum } : { snapshotId: snapshotId! }),
 				into: intoDir,
 				imagePath,
 				expect: expectValue,
