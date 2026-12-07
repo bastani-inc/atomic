@@ -18,7 +18,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { chmod, link, lstat, mkdir, mkdtemp, rename, rm, unlink } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readdir, rename, rm, rmdir, unlink } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { snapshotOptionWords } from "../snapshot-storage/errors.js";
 import {
@@ -28,6 +28,8 @@ import {
 	manifestObjectKey,
 	openSnapshotObjectStore,
 	type PublishSnapshotBlobInput,
+	parseAllowedSettingsSources,
+	parseSnapshotStorageUrl,
 	publishSnapshot,
 	type ResolvedSnapshotStorageConfig,
 	redactStorageSecrets,
@@ -85,9 +87,13 @@ import {
 	backingFileUnchanged,
 	builtInImageDetached,
 	checkWindowsImageAttachmentState,
+	completeWindowsMountCwdRestore,
 	defaultMountHelperImagePath,
+	deferWindowsMountCwdRestore,
 	detachStaleLogReplayCopy,
+	getWindowsMountReceipt,
 	imageExtensionForFormat,
+	isBuiltInWindowsController,
 	isMountHelperRefusal,
 	type MountHelperAttachedDisk,
 	type MountHelperDiskAttachments,
@@ -100,6 +106,7 @@ import {
 	readBackingFileStamp,
 	resolveMountController,
 	sameBackingFile,
+	type WindowsMountAttemptDelta,
 } from "./image-platform.js";
 import {
 	canonicalWorktreePath,
@@ -163,6 +170,13 @@ import {
 	toSnapshotError,
 	type WorktreeImageFormat,
 } from "./types.js";
+import {
+	formatWindowsMountRollbackClause,
+	reclaimOrRefuseWindowsAttachedChainImage,
+	rollbackWindowsMountReceipt,
+	verifyAndCleanWindowsAttachedAccessPaths,
+	type WindowsMountRollbackOutcome,
+} from "./windows-leftover-reclaim.js";
 import { readClock, readListingToRecord, worktreeMatchesRecordedListing } from "./worktree-changes.js";
 
 /**
@@ -386,6 +400,10 @@ export interface InternalRestoreSnapshotOptions extends RestoreSnapshotOptions, 
 	 * Only then does releasing the worktree and rolling back again work.
 	 */
 	readonly releaseSavesTarget?: boolean;
+	/** Set when invoked through `atomic snapshots host restore` / `host rollback`. */
+	readonly hostSurface?: boolean;
+	/** Raw `--expect` CLI flag token (resolved file path if file, else raw value) preserved for recovery hints. */
+	readonly expectCliValue?: string;
 	/**
 	 * A memory image to write with this restore (a host restore with `--memory-into`): the one the restored
 	 * generation names, decrypted with the key in `keyFile` into the new folder `into` before the disk is touched.
@@ -650,6 +668,139 @@ function rollbackForceCommand(
 		quoteShellWord(mountPoint),
 		"--force",
 	].join(" ");
+}
+
+/**
+ * Formats a runnable `--force` retry command preserving the original `rollback` vs `restore` operation, host surface,
+ * selected generation/snapshot, target folder flag, supplied `--expect` guard, and ONLY effective CLI overrides
+ * (respecting `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` and using validated canonical storage URLs from `config`).
+ */
+export function recoveryForceCommand(
+	chain: string,
+	mountPoint: string,
+	options: InternalRestoreSnapshotOptions,
+	config: ResolvedSnapshotStorageConfig,
+): string {
+	const cli = options.cli;
+	let cliAllowed = false;
+	try {
+		const allowedSources = parseAllowedSettingsSources(options.env ?? process.env);
+		cliAllowed = allowedSources === undefined || allowedSources.has("cli");
+	} catch {
+		cliAllowed = false;
+	}
+	const canonicalCliStorageUrl = (
+		raw: string | undefined,
+		field: "snapshots.storage" | "snapshots.baseStorage",
+	): string | undefined => {
+		if (raw === undefined) return undefined;
+		try {
+			return parseSnapshotStorageUrl(raw, "cli", field).canonicalUrl;
+		} catch {
+			return undefined;
+		}
+	};
+	const effectiveEncKeyFile =
+		cliAllowed &&
+		typeof cli?.encryption?.keyFile === "string" &&
+		config.encryption?.keyFile === cli.encryption.keyFile
+			? cli.encryption.keyFile
+			: undefined;
+	const effectiveBaseEncKeyFile =
+		cliAllowed &&
+		typeof cli?.baseEncryption?.keyFile === "string" &&
+		config.baseEncryption?.keyFile === cli.baseEncryption.keyFile
+			? cli.baseEncryption.keyFile
+			: undefined;
+	const effectiveHelperImageDir =
+		cliAllowed && cli?.mountHelperImageDir !== undefined && config.mountHelperImageDir === cli.mountHelperImageDir
+			? cli.mountHelperImageDir
+			: undefined;
+	const effectiveHelperSlotDir =
+		cliAllowed && cli?.mountHelperSlotDir !== undefined && config.mountHelperSlotDir === cli.mountHelperSlotDir
+			? cli.mountHelperSlotDir
+			: undefined;
+	const isHostCommand =
+		options.hostSurface === true ||
+		options.headMustBe !== undefined ||
+		options.skipUnacknowledged === true ||
+		options.expectGeneration !== undefined ||
+		options.expectBase !== undefined ||
+		options.memory !== undefined ||
+		effectiveHelperImageDir !== undefined ||
+		effectiveHelperSlotDir !== undefined ||
+		effectiveEncKeyFile !== undefined ||
+		effectiveBaseEncKeyFile !== undefined;
+	const command = isHostCommand
+		? options.rollback === true
+			? "atomic snapshots host rollback"
+			: "atomic snapshots host restore"
+		: options.rollback === true
+			? "atomic snapshots rollback"
+			: "atomic snapshots restore";
+	const parts: string[] = [command, "--chain", quoteShellWord(chain)];
+	if (options.snapshotId !== undefined) {
+		parts.push("--snapshot", quoteShellWord(options.snapshotId));
+	} else if (options.generation !== undefined) {
+		parts.push("--generation", String(options.generation));
+	}
+	if (options.rollback === true && options.into === undefined) {
+		parts.push("--worktree", quoteShellWord(mountPoint));
+	} else {
+		parts.push("--into", quoteShellWord(mountPoint));
+	}
+	if (options.imagePath !== undefined) parts.push("--image", quoteShellWord(options.imagePath));
+	if (options.expectCliValue !== undefined) parts.push("--expect", quoteShellWord(options.expectCliValue));
+	if (options.verifyBase === true) parts.push("--verify-base");
+	if (cliAllowed && config.onSource === "cli" && config.on === true) parts.push("--snapshots");
+	if (cliAllowed && config.storageSource === "cli") {
+		const canonicalStorage = canonicalCliStorageUrl(config.storage, "snapshots.storage");
+		if (canonicalStorage !== undefined) parts.push("--storage", quoteShellWord(canonicalStorage));
+	}
+	if (cliAllowed && config.credentialFileSource === "cli" && config.credentialFile !== undefined) {
+		parts.push("--credential-file", quoteShellWord(config.credentialFile));
+	}
+	if (cliAllowed && config.baseStorageSource === "cli") {
+		const canonicalBaseStorage = canonicalCliStorageUrl(config.baseStorage, "snapshots.baseStorage");
+		if (canonicalBaseStorage !== undefined) parts.push("--base-storage", quoteShellWord(canonicalBaseStorage));
+	}
+	if (cliAllowed && config.baseCredentialFileSource === "cli" && config.baseCredentialFile !== undefined) {
+		parts.push("--base-credential-file", quoteShellWord(config.baseCredentialFile));
+	}
+	if (effectiveEncKeyFile !== undefined) {
+		parts.push("--encryption-key-file", quoteShellWord(effectiveEncKeyFile));
+	}
+	if (effectiveBaseEncKeyFile !== undefined) {
+		parts.push("--base-encryption-key-file", quoteShellWord(effectiveBaseEncKeyFile));
+	}
+	if (cliAllowed && config.mountHelperSource === "cli" && config.mountHelper !== undefined) {
+		parts.push("--mount-helper", quoteShellWord(config.mountHelper));
+	}
+	if (effectiveHelperImageDir !== undefined) {
+		parts.push("--mount-helper-image-dir", quoteShellWord(effectiveHelperImageDir));
+	}
+	if (effectiveHelperSlotDir !== undefined) {
+		parts.push("--mount-helper-slot-dir", quoteShellWord(effectiveHelperSlotDir));
+	}
+	if (options.headMustBe !== undefined) parts.push("--head-must-be", String(options.headMustBe));
+	if (options.skipUnacknowledged === true) parts.push("--skip-unacknowledged");
+	if (options.expectGeneration !== undefined) parts.push("--expect-generation", String(options.expectGeneration));
+	if (options.expectBase !== undefined) {
+		parts.push("--expect-base", quoteShellWord(options.expectBase.baseId));
+		parts.push("--expect-raw-sha256", quoteShellWord(options.expectBase.rawSha256));
+		if (options.expectBase.compactSha256 !== undefined) {
+			parts.push("--expect-compact-sha256", quoteShellWord(options.expectBase.compactSha256));
+		}
+	}
+	if (options.memory !== undefined) {
+		parts.push("--memory-into", quoteShellWord(options.memory.into));
+		parts.push("--memory-encryption-key-file", quoteShellWord(options.memory.keyFile));
+		if (options.memory.snapshotId !== undefined) {
+			parts.push("--memory-snapshot", quoteShellWord(options.memory.snapshotId));
+		}
+	}
+	parts.push("--force");
+	return parts.join(" ");
 }
 
 function keepLocalAdvice(
@@ -1766,6 +1917,7 @@ async function restoreSnapshotAttempt(
 			options.mountController === undefined &&
 			options.snapshots?.mountController === undefined &&
 			!config.mountHelper;
+		const isWindowsBuiltIn = isBuiltInWindowsController(controller) && localFormat === "vhdx-ntfs";
 
 		// An interrupted restore into this target: only the backup its own marker names is ever moved, never replacing
 		// anything there; what can't be settled is kept and named, and no marker stands in for the dirty guards below.
@@ -1923,6 +2075,61 @@ async function restoreSnapshotAttempt(
 			localMarker.manifestSha256 === headState.head.manifestSha256 &&
 			resolve(localMarker.imagePath) === resolve(targetImagePath);
 
+		const ensureNoWindowsChainLeftover = async (): Promise<void> => {
+			if (!isWindowsBuiltIn) return;
+			await reclaimOrRefuseWindowsAttachedChainImage({
+				imageDir: config.imageDir,
+				chain,
+				targetImagePath,
+				targetMountPoint: mountPoint,
+				signal: options.signal,
+				platform: "win32",
+			});
+		};
+		type WindowsMountLifecycle =
+			| { readonly stage: "before-mount" }
+			| { readonly stage: "mount-failed" }
+			| { readonly stage: "audit-failed"; readonly confirmedDetached: boolean }
+			| { readonly stage: "mounted"; readonly receipt: WindowsMountAttemptDelta | undefined };
+		const mountAndVerifyWindows = async (
+			mountCtx: Parameters<typeof controller.mount>[0],
+			onLifecycle?: (state: WindowsMountLifecycle) => void,
+		): Promise<void> => {
+			const checkWindows = isWindowsBuiltIn;
+			if (checkWindows) {
+				deferWindowsMountCwdRestore(mountCtx);
+				onLifecycle?.({ stage: "mount-failed" });
+			}
+			await controller.mount(mountCtx);
+			if (checkWindows) {
+				const receipt = getWindowsMountReceipt(mountCtx);
+				let auditRollback: WindowsMountRollbackOutcome | undefined;
+				try {
+					await verifyAndCleanWindowsAttachedAccessPaths({
+						imageDir: config.imageDir,
+						chain,
+						targetImagePath,
+						targetMountPoint: mountPoint,
+						signal: mountCtx.signal,
+						platform: "win32",
+						mountDelta: receipt,
+						onRollbackOutcome: (outcome) => {
+							auditRollback = outcome;
+						},
+					});
+				} catch (auditErr) {
+					onLifecycle?.({
+						stage: "audit-failed",
+						confirmedDetached:
+							receipt?.attachedNow === true && auditRollback?.ok === true && auditRollback.detached === true,
+					});
+					throw auditErr;
+				}
+				completeWindowsMountCwdRestore(mountCtx);
+				onLifecycle?.({ stage: "mounted", receipt });
+			}
+		};
+
 		// Already current fast-path: ONLY when the target image actually exists on disk AND we confirm
 		// that THIS exact backing image is mounted (or mount it now if unmounted). With a mount helper, only when the file
 		// itself holds the head: the helper may attach a copy and its saves read that copy, so after one the file here
@@ -1975,8 +2182,9 @@ async function restoreSnapshotAttempt(
 				}
 				// Mounting writes bookkeeping into the image, so its stamp no longer matches the marker's; the marker
 				// keeps its clean stamp and file listing, and the listing tells that bookkeeping from a write.
+				await ensureNoWindowsChainLeftover();
 				if (!usesMountHelper) await prepareMountFolder(controller, mountPoint);
-				await controller.mount({
+				await mountAndVerifyWindows({
 					imagePath: targetImagePath,
 					mountPoint,
 					format: localFormat,
@@ -2112,10 +2320,11 @@ async function restoreSnapshotAttempt(
 						? (await controller.mountedImagePath(mountPoint)) === undefined
 						: typeof controller.isMounted === "function" && !(await controller.isMounted(mountPoint)))
 				) {
+					await ensureNoWindowsChainLeftover();
 					await prepareMountFolder(controller, mountPoint);
 					const currentStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
 					if (hasRecordedDeviceInode(currentStamp)) {
-						await controller.mount({
+						await mountAndVerifyWindows({
 							imagePath: targetImagePath,
 							mountPoint,
 							format: localFormat,
@@ -2277,6 +2486,10 @@ async function restoreSnapshotAttempt(
 			heartbeat = setInterval(() => emitProgress(), PROGRESS_HEARTBEAT_MS);
 			heartbeat.unref?.();
 		}
+
+		// Before downloading, writing restore.json, or touching the target folder, reclaim a verified Windows leftover
+		// attached for this chain or refuse cleanly without modifying the target folder.
+		await ensureNoWindowsChainLeftover();
 
 		// The restored image takes disk space as the worktree fills; refuse now, before any download, when its disk can't hold it.
 		await assertImageHostRoom(dirname(targetImagePath), manifestToApply.imageBytes);
@@ -2482,7 +2695,7 @@ async function restoreSnapshotAttempt(
 						keepMessage += ` "${mountPoint}" isn't mounted again, because "${targetImagePath}" isn't the image that was mounted there.`;
 					} else {
 						try {
-							await controller.mount({ imagePath: targetImagePath, mountPoint, format: localFormat });
+							await mountAndVerifyWindows({ imagePath: targetImagePath, mountPoint, format: localFormat });
 						} catch {
 							remountOk = false;
 						}
@@ -2693,6 +2906,9 @@ async function restoreSnapshotAttempt(
 			let finalManifestSha256 = headState.head.manifestSha256;
 			let finalGeneration = headState.head.generation;
 			let skippedUnacknowledged: number | undefined;
+			let mountPointExistedBefore = true;
+			const windowsMountLifecycle: { current: WindowsMountLifecycle } = { current: { stage: "before-mount" } };
+			let windowsRollbackClause: string | undefined;
 
 			// Whether this restore's own mount of the restored image went through. A mount helper that refused it may hold
 			// another owner's disk or worktree under the same image ID, so only a mount that went through is detached.
@@ -2706,16 +2922,65 @@ async function restoreSnapshotAttempt(
 			let keptRestoredPath: string | undefined;
 			// The previous image is back, but couldn't be mounted again where it was: restore.json stays.
 			let previousLeftUnmounted = false;
-			const rollbackLocalSwap = async (): Promise<boolean> => {
+			const rollbackLocalSwap = async (clearFreshRefusal = false): Promise<boolean> => {
 				const installedStamp = installedMarker.installedStamp!;
-				try {
-					// A helper names what it detaches only by the image ID: after a refused attach, what it holds there isn't
-					// this restore's, and detaching it would throw away another owner's disk.
-					if (!usesMountHelper || mountedHere) {
-						await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat });
+				if (isWindowsBuiltIn) {
+					const mountState = windowsMountLifecycle.current;
+					if (mountState.stage === "before-mount") {
+						// Error happened before controller.mount() ran: nothing was attached by this attempt.
+					} else if (mountState.stage === "mount-failed") {
+						// controller.mount() threw without a verified receipt: attachment ownership is unconfirmed,
+						// so never unconditionally detach or delete the image/marker.
+						return false;
+					} else if (mountState.stage === "audit-failed") {
+						// Audit already rolled back and confirmed detach -> do not detach again; otherwise ownership
+						// or cleanup was unconfirmed (or inherited attachment was kept) -> preserve image and marker.
+						if (!mountState.confirmedDetached) return false;
+					} else {
+						// Mounted and audited, then a later step (e.g. rollback CAS) failed: undo ONLY what this
+						// mount receipt recorded for this attempt, rechecking attachment identity + volume lock.
+						const receipt = mountState.receipt;
+						if (receipt === undefined || !receipt.attachedNow) {
+							const outcome = receipt?.addedPath
+								? await rollbackWindowsMountReceipt({
+										targetImagePath,
+										targetMountPoint: mountPoint,
+										mountDelta: receipt,
+									})
+								: { ok: receipt !== undefined, detached: false, removedPath: false };
+							windowsRollbackClause = formatWindowsMountRollbackClause({
+								targetImagePath,
+								targetMountPoint: mountPoint,
+								mountDelta: receipt,
+								rollback: outcome,
+							});
+							return false;
+						}
+						const outcome = await rollbackWindowsMountReceipt({
+							targetImagePath,
+							targetMountPoint: mountPoint,
+							mountDelta: receipt,
+						});
+						if (!outcome.ok || !outcome.detached) {
+							windowsRollbackClause = formatWindowsMountRollbackClause({
+								targetImagePath,
+								targetMountPoint: mountPoint,
+								mountDelta: receipt,
+								rollback: outcome,
+							});
+							return false;
+						}
 					}
-				} catch {
-					return false;
+				} else {
+					try {
+						// A helper names what it detaches only by the image ID: after a refused attach, what it holds there isn't
+						// this restore's, and detaching it would throw away another owner's disk.
+						if (!usesMountHelper || mountedHere) {
+							await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat });
+						}
+					} catch {
+						return false;
+					}
 				}
 				let liveStamp: BackingFileStatStamp | undefined;
 				try {
@@ -2800,7 +3065,18 @@ async function restoreSnapshotAttempt(
 						await unlink(discardPath).catch(() => {});
 					}
 				}
-				if (!backupImagePath) return true;
+				if (!backupImagePath) {
+					if (clearFreshRefusal) {
+						await clearRestoreMarker(stateDir).catch(() => {});
+						if (!usesMountHelper && !mountPointExistedBefore) {
+							const entries = await readdir(mountPoint).catch(() => undefined);
+							if (entries !== undefined && entries.length === 0) {
+								await rmdir(mountPoint).catch(() => {});
+							}
+						}
+					}
+					return true;
+				}
 				// Mount the previous image only once the path holds it.
 				if (!(await putBackupBack())) {
 					// The restored image goes back to the path the error names, when nothing took it meanwhile.
@@ -2822,7 +3098,7 @@ async function restoreSnapshotAttempt(
 						remountedPrev = false;
 					} else {
 						try {
-							await controller.mount({ imagePath: targetImagePath, mountPoint, format: localFormat });
+							await mountAndVerifyWindows({ imagePath: targetImagePath, mountPoint, format: localFormat });
 						} catch {
 							remountedPrev = false;
 						}
@@ -2837,15 +3113,25 @@ async function restoreSnapshotAttempt(
 
 			try {
 				emitProgress({ phase: "mount", bytesDone: layersDiffBytes, bytesTotal: layersDiffBytes });
-				if (!usesMountHelper) await prepareMountFolder(controller, mountPoint);
+				if (!usesMountHelper) {
+					mountPointExistedBefore = (await lstat(mountPoint).catch(() => undefined)) !== undefined;
+					await prepareMountFolder(controller, mountPoint);
+				}
 				mountedAt = await readClock();
-				await controller.mount({
-					imagePath: targetImagePath,
-					mountPoint,
-					format: localFormat,
-					...(expectPayload !== undefined ? { expect: expectPayload, generation: attachGeneration, chain } : {}),
-					signal: options.signal,
-				});
+				await mountAndVerifyWindows(
+					{
+						imagePath: targetImagePath,
+						mountPoint,
+						format: localFormat,
+						...(expectPayload !== undefined
+							? { expect: expectPayload, generation: attachGeneration, chain }
+							: {}),
+						signal: options.signal,
+					},
+					(state) => {
+						windowsMountLifecycle.current = state;
+					},
+				);
 				mountedHere = true;
 				// The restored generation's files, read before anything below waits on storage: a write that lands
 				// while a rollback publishes is not part of the generation, so it must not become the baseline.
@@ -2990,7 +3276,8 @@ async function restoreSnapshotAttempt(
 							: {}),
 					});
 				}
-				const rolledBack = await rollbackLocalSwap();
+				const clearFreshRefusal = toSnapshotError(mountOrCasErr).code === "mount-mismatch";
+				const rolledBack = await rollbackLocalSwap(clearFreshRefusal);
 				const stillAttached = rollbackLeftAttached !== undefined ? ` ${rollbackLeftAttached}` : "";
 				if (keptRestoredPath !== undefined) {
 					const failure = toSnapshotError(mountOrCasErr);
@@ -3012,8 +3299,30 @@ async function restoreSnapshotAttempt(
 						cause: mountOrCasErr,
 					});
 				}
-				if (!rolledBack && backupImagePath) {
+				if (!rolledBack && (backupImagePath !== undefined || isWindowsBuiltIn || clearFreshRefusal)) {
 					const failure = toSnapshotError(mountOrCasErr);
+					const mountState = windowsMountLifecycle.current;
+					const attachmentUnconfirmed =
+						isWindowsBuiltIn &&
+						(rollbackLeftAttached !== undefined ||
+							mountState.stage === "mount-failed" ||
+							(mountState.stage === "audit-failed" && !mountState.confirmedDetached) ||
+							(mountState.stage === "mounted" && windowsRollbackClause !== undefined));
+					const quotedTargetImage = quoteShellWord(targetImagePath, "win32");
+					const recoveryCmd = recoveryForceCommand(chain, mountPoint, options, config);
+					const recoveryNote = backupImagePath
+						? attachmentUnconfirmed
+							? `The restored image stays at "${targetImagePath}" and your previous image is kept at "${backupImagePath}" (with the restore marker in "${stateDir}") because Windows attachment state is not confirmed detached. ` +
+								`Inspect attachment state with \`Get-DiskImage -ImagePath ${quotedTargetImage}\` in an administrator PowerShell and confirm ownership before detaching or moving anything.`
+							: `The restored image stays at "${targetImagePath}" because it may have been written to while mounted; ` +
+								`your previous image is kept at "${backupImagePath}". Keep the one you want at "${targetImagePath}", delete the other, then retry.`
+						: attachmentUnconfirmed
+							? `The restored image stays at "${targetImagePath}" (with its restore marker in "${stateDir}") because Windows attachment state is not confirmed detached. ` +
+								`Inspect attachment state with \`Get-DiskImage -ImagePath ${quotedTargetImage}\` in an administrator PowerShell and confirm ownership before detaching or moving anything.`
+							: `The restored image stays at "${targetImagePath}" (with its restore marker in "${stateDir}") because it may have been written to while attached. ` +
+								`If it may hold changes you want to keep, copy "${targetImagePath}" aside first before clearing the conflicting mount point; ` +
+								`running \`${recoveryCmd}\` replaces that kept image.`;
+					const rollbackNote = windowsRollbackClause ? ` ${windowsRollbackClause}` : "";
 					throw new SnapshotError({
 						code: failure.code,
 						...(failure.conflict !== undefined ? { conflict: failure.conflict } : {}),
@@ -3023,9 +3332,7 @@ async function restoreSnapshotAttempt(
 							: {}),
 						...(failure.headUpdatedAt !== undefined ? { headUpdatedAt: failure.headUpdatedAt } : {}),
 						...(failure.helperCode !== undefined ? { helperCode: failure.helperCode } : {}),
-						message:
-							`${failure.message} The restored image stays at "${targetImagePath}" because it may have been written to while mounted; ` +
-							`your previous image is kept at "${backupImagePath}". Keep the one you want at "${targetImagePath}", delete the other, then retry.${stillAttached}`,
+						message: `${failure.message}${rollbackNote} ${recoveryNote}${stillAttached}`,
 						retryable: false,
 						cause: mountOrCasErr,
 					});
@@ -3131,6 +3438,7 @@ async function restoreSnapshotAttempt(
 			err.code === "unreachable" ||
 			err.code === "throttled" ||
 			err.code === "target-not-empty" ||
+			err.code === "mount-mismatch" ||
 			err.code === "busy" ||
 			err.code === "storage-not-found" ||
 			err.code === "request-rejected"

@@ -850,15 +850,15 @@ pwshTest("the Windows script that attaches a worktree image at its folder", () =
 		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), [[IMG]]);
 	});
 
-	test("removes this volume's other folders, left by a crash, and keeps its volume name", () => {
+	test("leaves another folder of this volume intact for the caller's ownership check, and adds the target folder", () => {
 		const standIn = standInWith((model) => {
 			withImage(model);
 			model.disks[0]?.partitions[1]?.AccessPaths.push("C:\\old\\repo\\");
 		});
 		const res = standIn.run(windowsMountImageScript(IMG, MP, expected));
 		assert.equal(res.exitCode, 0, res.stderr + res.stdout);
-		assert.deepEqual(standIn.callsTo("Remove-PartitionAccessPath"), [["3", "2", "C:\\old\\repo\\"]]);
-		assert.deepEqual(accessPaths(standIn, 3), [OUR_VOLUME, MP_SLASH]);
+		assert.deepEqual(standIn.callsTo("Remove-PartitionAccessPath"), []);
+		assert.deepEqual(accessPaths(standIn, 3), [OUR_VOLUME, "C:\\old\\repo\\", MP_SLASH]);
 	});
 
 	test("doesn't add the folder again when the volume already shows there", () => {

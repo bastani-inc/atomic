@@ -18,6 +18,7 @@ import { delimiter, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import { processStartTokenAsync } from "../../packages/coding-agent/src/core/process-start-token.js";
 import {
+	getWindowsMountReceipt,
 	readWindowsAttachment,
 	windowsRefuseNewEntriesScript,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
@@ -29,6 +30,7 @@ import {
 	runCommandAsync,
 	unprotectedWorktreeFolder,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { verifyAndCleanWindowsAttachedAccessPaths } from "../../packages/coding-agent/src/core/snapshots/windows-leftover-reclaim.js";
 
 /** The AppArmor label this process seems to run under while a test sets it; otherwise the machine's own. */
 const appArmor = vi.hoisted(() => ({ label: undefined as string | undefined }));
@@ -697,6 +699,8 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 		const controller = createDefaultMountController("win32");
 		const imagePath = join(dir, "image.vhdx");
 		const mountPoint = join(dir, "o'mnt");
+		const ownedReceipt = "MOUNTED\t1\t1\t3\t{D3}\t{P3}\t\\\\?\\Volume{11111111-aaaa-bbbb-cccc-000000000001}\\\n";
+		respond("powershell.exe", { stdout: ownedReceipt });
 
 		await controller.mount({ imagePath, mountPoint, format: "vhdx-ntfs" });
 		const mountScript = lastScript();
@@ -730,7 +734,9 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 				.map((call) =>
 					call[6]!.includes("icacls.exe") && call[6]!.includes("'*S-1-1-0:(OI)(CI)(WD,AD)'") ? "deny" : "other",
 				);
-		respond("powershell.exe", { stdout: "DENIED\n" });
+		respond("powershell.exe", {
+			stdout: "MOUNTED\t1\t1\t3\t{D3}\t{P3}\t\\\\?\\Volume{11111111-aaaa-bbbb-cccc-000000000001}\\\nDENIED\n",
+		});
 
 		await controller.mount({ imagePath, mountPoint, format: "vhdx-ntfs" });
 		assert.deepEqual(scripts(), ["deny", "other"], "refused before the image is mounted, and kept");
@@ -767,13 +773,75 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 		assert.equal(unprotectedWorktreeFolder(mountPoint), undefined);
 	});
 
+	test("requires a MOUNTED receipt from Windows mount and passes inherited MOUNTED\\t0\\t0 to access-path verification without detaching", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("win32");
+		const imagePath = join(dir, "image.vhdx");
+		const mountPoint = join(dir, "wt");
+
+		// Missing MOUNTED receipt (or one lacking attachment identity) fails closed right from controller.mount.
+		respond("powershell.exe", { stdout: "" });
+		await assert.rejects(
+			controller.mount({ imagePath, mountPoint, format: "vhdx-ntfs" }),
+			(e: unknown) => isSnapshotError(e) && e.code === "io" && /mount receipt/u.test(e.message),
+		);
+		respond("powershell.exe", { stdout: "MOUNTED\t1\t1\n" });
+		await assert.rejects(
+			controller.mount({ imagePath, mountPoint, format: "vhdx-ntfs" }),
+			(e: unknown) => isSnapshotError(e) && e.code === "io" && /mount receipt/u.test(e.message),
+		);
+
+		// Inherited attachment (MOUNTED\t0\t0 + identity) flows through getWindowsMountReceipt to verifier without dismounting.
+		const unknownPath = join(dir, "foreign-alias");
+		respond("powershell.exe", {
+			stdout: "MOUNTED\t0\t0\t3\t{D3}\t{P3}\t\\\\?\\Volume{11111111-aaaa-bbbb-cccc-000000000001}\\\nDENIED\n",
+		});
+		const mountCtx = { imagePath, mountPoint, format: "vhdx-ntfs" as const };
+		await controller.mount(mountCtx);
+		const receipt = getWindowsMountReceipt(mountCtx);
+		assert.deepEqual(receipt, {
+			attachedNow: false,
+			addedPath: false,
+			diskNumber: 3,
+			diskGuid: "{D3}",
+			partitionGuid: "{P3}",
+			volumePath: "\\\\?\\Volume{11111111-aaaa-bbbb-cccc-000000000001}\\",
+		});
+
+		clearCalls();
+		respond("powershell.exe", { stdout: `ACCESS\t2\t${unknownPath}\\\nACCESS\t2\t${mountPoint}\\\nCHECKED\n` });
+		const refusal = await verifyAndCleanWindowsAttachedAccessPaths({
+			imageDir: join(dir, "images"),
+			chain: "c-inherited",
+			targetImagePath: imagePath,
+			targetMountPoint: mountPoint,
+			mountDelta: receipt,
+			platform: "win32",
+		}).then(
+			() => assert.fail("expected mount-mismatch refusal"),
+			(e: unknown) => e,
+		);
+		assert.ok(isSnapshotError(refusal) && refusal.code === "mount-mismatch");
+		assert.match(refusal.message, /left the previously attached image/u);
+		assert.equal(
+			calls().some((call) => call.some((arg) => arg.includes("Dismount-DiskImage"))),
+			false,
+			"verifier never dismounted the inherited attachment",
+		);
+	});
+
 	test("a folder Windows won't make refuse new files is still mounted, and says why once", async () => {
 		assert.equal(await fakesAnswer(), true);
 		const dir = makeTempDir();
 		const controller = createDefaultMountController("win32");
 		const imagePath = join(dir, "image.vhdx");
 		const mountPoint = join(dir, "wt");
-		respond("powershell.exe", { stdout: "NOT_DENIED\ticacls exited 5: Access is denied.\n" });
+		respond("powershell.exe", {
+			stdout:
+				"MOUNTED\t1\t1\t3\t{D3}\t{P3}\t\\\\?\\Volume{11111111-aaaa-bbbb-cccc-000000000001}\\\n" +
+				"NOT_DENIED\ticacls exited 5: Access is denied.\n",
+		});
 
 		await controller.mount({ imagePath, mountPoint, format: "vhdx-ntfs" });
 		assert.equal(
@@ -1542,7 +1610,7 @@ describe.skipIf(scriptShell === undefined)("the script that makes a worktree fol
 					'case "$script" in',
 					`  *"S-1-1-0:(OI)(CI)(WD,AD)"*) ATOMIC_TEST_SCRIPT="$(cat "$d/standins.ps1"); $script" exec '${pwsh}' -NoProfile -NonInteractive -Command 'Invoke-Expression $env:ATOMIC_TEST_SCRIPT' ;;`,
 					// The mount script also detaches the image when it can't mount it, so it is told apart first.
-					`  *Add-PartitionAccessPath*) printf mounted > '${state}' ;;`,
+					`  *Add-PartitionAccessPath*) printf mounted > '${state}'; printf 'MOUNTED\\t1\\t1\\t3\\t{D3}\\t{P3}\\t\\\\\\\\?\\\\Volume{v}\\\\\\n' ;;`,
 					`  *Dismount-DiskImage*) printf detached > '${state}' ;;`,
 					"esac",
 					"exit 0",

@@ -886,6 +886,8 @@ describe("atomic snapshots worktree commands: what they pass and what they print
 				into: "/srv/into",
 				imagePath: "/img/wt.img",
 				expect: { slot: "s1" },
+				expectCliValue: '{"slot":"s1"}',
+				hostSurface: true,
 				verifyBase: true,
 				force: true,
 				agentDir,

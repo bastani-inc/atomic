@@ -309,9 +309,11 @@ describe("Windows interrupted-restore attachment ownership fence", () => {
 			throw new Error("rollback unmount busy");
 		};
 		const winCommon = { snapshots, agentDir, env: {} };
-		const firstRes = await restoreSnapshot({ cwd: wt2, chain: "c-fence", ...winCommon });
-		assert.equal(firstRes.status, "conversation-only");
-		assert.equal(firstRes.why, "error");
+		const firstErr = await restoreSnapshot({ cwd: wt2, chain: "c-fence", ...winCommon }).then(
+			() => assert.fail("expected mount-mismatch refusal"),
+			(e: unknown) => e,
+		);
+		assert.ok(isSnapshotError(firstErr) && firstErr.code === "mount-mismatch");
 		const preservedMarker = await readRestoreMarker(wt2State);
 		assert.equal(preservedMarker?.phase, "installed", "first call preserves installed restore.json");
 		assert.equal(existsSync(wt2Image), true, "first call preserves installed image");
