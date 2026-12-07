@@ -400,6 +400,10 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
 		let staging: string | undefined;
 		let held: number | undefined;
+		cleanups.push(() => {
+			if (held !== undefined) closeSync(held);
+			if (staging !== undefined) unmount(join(staging, "target", "files"));
+		});
 
 		const report = await restoreFilesInPlace({
 			cwd: wt.cwd,
@@ -416,10 +420,6 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 				staging = join(stateDir, readdirSync(stateDir).find((name) => name.startsWith(".atomic-restore-files-"))!);
 				held = openSync(join(staging, "target", "files", "app.js"), "r");
 			},
-		});
-		cleanups.push(() => {
-			if (held !== undefined) closeSync(held);
-			unmount(join(staging!, "target", "files"));
 		});
 
 		assert.equal(report.status, "restored", report.differences.join(", "));
