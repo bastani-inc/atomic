@@ -284,6 +284,7 @@ export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStor
 		fn: (current: Credential | undefined) => Promise<Credential | undefined>,
 		signal?: AbortSignal,
 	): Promise<LockResult<Credential | undefined>> {
+		signal?.throwIfAborted();
 		await this.ensureParentDirAsync();
 		// The provider id is not a credential: its digest only names the provider's lock file beside auth.json. Reached
 		// through a link, auth.json can be missing while another process saves it: the path waits for that save (#4952).
@@ -339,8 +340,9 @@ export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStor
 			};
 			for (let attempt = 1; ; attempt++) {
 				try {
-					return await this.withLockAsync(commit);
+					return await this.runWithLockAsync(commit, { signal });
 				} catch (error) {
+					signal?.throwIfAborted();
 					if (attempt >= PROVIDER_COMMIT_ATTEMPTS || !isLockContention(error)) throw error;
 				}
 			}
@@ -642,6 +644,15 @@ export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStor
 		fn: (current: string | undefined) => Promise<LockResult<T>>,
 		options: { readonly synchronousWait?: boolean } = {},
 	): Promise<T> {
+		return this.runWithLockAsync(fn, { synchronousWait: options.synchronousWait });
+	}
+
+	private async runWithLockAsync<T>(
+		fn: (current: string | undefined) => Promise<LockResult<T>>,
+		options: { readonly synchronousWait?: boolean; readonly signal?: AbortSignal } = {},
+	): Promise<T> {
+		const { signal } = options;
+		signal?.throwIfAborted();
 		await this.ensureParentDirAsync();
 		const holderWaitMs = options.synchronousWait ? AUTH_FILE_SYNC_LOCK_WAIT_MS : AUTH_FILE_LOCK_WAIT_MS;
 
@@ -672,11 +683,14 @@ export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStor
 						},
 					}),
 				this.authFileLockWait(resolved, holderWaitMs, () => ++epermRetries <= 5),
+				signal,
 			);
 
+			signal?.throwIfAborted();
 			throwIfCompromised();
 			const current = await this.readMergedAuthAsync();
 			const { result, next } = await fn(current);
+			signal?.throwIfAborted();
 			throwIfCompromised();
 			if (next !== undefined) {
 				await this.writeAtomicAsync(next);
