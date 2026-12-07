@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, truncateSync, writeSync } from "node:fs";
+import {
+	closeSync,
+	mkdtempSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	readSync,
+	rmSync,
+	truncateSync,
+	writeSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
@@ -366,6 +376,21 @@ describe("a VHDX whose disk identity can't be set is refused, and left as it was
 		await refusedAsDamaged(path, "both GPT copies are damaged.");
 	});
 
+	test("two whole GPT copies that list different numbers of entries", async () => {
+		const path = fixture();
+		const entries = Buffer.alloc(4096 * 128);
+		readBytes(path, LAYOUT.primaryEntries, 128 * 128).copy(entries);
+		for (let i = 0; i < 1024; i += 1) {
+			writeBytes(path, vhdxFixtureSectorOffset({}, 2 + i), entries.subarray(i * 512, (i + 1) * 512));
+		}
+		changeGptHeader(path, "primary", (h) => {
+			h.writeUInt32LE(4096, 80);
+			h.writeUInt32LE(gptCrc32(entries), 88);
+		});
+
+		await refusedAsDamaged(path, "its primary and backup GPT copies hold different partition tables.");
+	});
+
 	test("a disk without a GPT partition table", async () => {
 		const path = fixture();
 		for (const at of [LAYOUT.primaryHeader, LAYOUT.backupHeader]) writeBytes(path, at, Buffer.alloc(512));
@@ -497,6 +522,14 @@ describe("a VHDX whose structures are damaged but recoverable gets the identity"
 		await givesChainAToEachCopy(path);
 	});
 
+	test("from the backup GPT copy when the whole primary header puts its entries in a part of the VHDX that isn't allocated", async () => {
+		const path = fixture();
+		// Sector 20480 is 10 MiB into the disk, a block the fixture doesn't allocate; the header's checksum still matches.
+		changeGptHeader(path, "primary", (h) => h.writeBigUInt64LE(20480n, 72));
+
+		await givesChainAToEachCopy(path);
+	});
+
 	test("with GPT headers that declare a whole sector as their size", async () => {
 		const path = fixture();
 		for (const which of ["primary", "backup"] as const) changeGptHeader(path, which, (h) => h.writeUInt32LE(512, 12));
@@ -583,4 +616,82 @@ describe("disks of every shape Windows makes get the identity in both GPT copies
 			assert.equal(readGuid(entries, 1 * 128 + 16), CHAIN_A.partition1);
 		});
 	}
+});
+
+describe("the edges of what a VHDX may hold", () => {
+	test("a file cut short partway through a structure is refused as cut short, not read from elsewhere", async () => {
+		const path = fixture();
+		truncateSync(path, FIXTURE_OFFSETS.regionTables[0] + 100);
+
+		await assert.rejects(readVhdxIdentity(path), { message: `short read at ${FIXTURE_OFFSETS.regionTables[0]}` });
+	});
+
+	test("of two headers with the same sequence number the first is current, and the next header goes over the second", async () => {
+		const path = fixture();
+		changeVhdxHeader(path, 1, (h) => h.writeBigUInt64LE(2n, 8));
+
+		assert.deepEqual(await setVhdxIdentity(path, TARGET), { changed: true });
+
+		assert.equal(readBytes(path, FIXTURE_OFFSETS.headers[0], 4 * KiB).readBigUInt64LE(8), 2n);
+		assert.equal(readBytes(path, FIXTURE_OFFSETS.headers[1], 4 * KiB).readBigUInt64LE(8), 3n);
+	});
+
+	test("a VHDX with 256 MiB blocks, the largest the format allows, gets the identity", async () => {
+		const path = fixture();
+		// One 256 MiB block holds the whole 64 MiB disk, so every sector sits at the first payload block plus its offset.
+		const params = readBytes(path, FIXTURE_OFFSETS.metadataItems, 8);
+		params.writeUInt32LE(256 * MiB, 0);
+		writeBytes(path, FIXTURE_OFFSETS.metadataItems, params);
+		for (const lba of [LAST_LBA - 32, LAST_LBA]) {
+			const sectors = lba === LAST_LBA ? 1 : 32;
+			for (let i = 0; i < sectors; i += 1) {
+				const sector = readBytes(path, vhdxFixtureSectorOffset({}, lba + i), 512);
+				writeBytes(path, FIXTURE_OFFSETS.payload + (lba + i) * 512, sector);
+			}
+		}
+
+		assert.deepEqual(await setVhdxIdentity(path, TARGET), { changed: true });
+		assert.deepEqual(await readVhdxIdentity(path), chainA());
+	});
+
+	test("a GPT whose entry arrays hold 4096 entries, the most Atomic reads, gets the identity", async () => {
+		const path = fixture();
+		const entries = Buffer.alloc(4096 * 128);
+		readBytes(path, LAYOUT.primaryEntries, 128 * 128).copy(entries);
+		const crc = gptCrc32(entries);
+		const backupEntriesLba = LAST_LBA - 1024;
+		for (let i = 0; i < 1024; i += 1) {
+			const piece = entries.subarray(i * 512, (i + 1) * 512);
+			writeBytes(path, vhdxFixtureSectorOffset({}, 2 + i), piece);
+			writeBytes(path, vhdxFixtureSectorOffset({}, backupEntriesLba + i), piece);
+		}
+		changeGptHeader(path, "primary", (h) => {
+			h.writeUInt32LE(4096, 80);
+			h.writeUInt32LE(crc, 88);
+		});
+		changeGptHeader(path, "backup", (h) => {
+			h.writeBigUInt64LE(BigInt(backupEntriesLba), 72);
+			h.writeUInt32LE(4096, 80);
+			h.writeUInt32LE(crc, 88);
+		});
+
+		assert.deepEqual(await setVhdxIdentity(path, TARGET), { changed: true });
+		assert.deepEqual(await readVhdxIdentity(path), chainA());
+	});
+
+	test.skipIf(process.platform !== "linux")(
+		"reading or setting the identity leaves no file open, whether it succeeds or refuses",
+		async () => {
+			const openFiles = () => readdirSync("/proc/self/fd").length;
+			const before = openFiles();
+			const path = fixture();
+			await readVhdxIdentity(path);
+			await setVhdxIdentity(path, TARGET);
+			const damaged = fixture();
+			for (const at of [LAYOUT.primaryHeader, LAYOUT.backupHeader]) writeBytes(damaged, at, Buffer.alloc(512));
+			await refusal(readVhdxIdentity(damaged));
+			await refusal(setVhdxIdentity(damaged, TARGET));
+			assert.equal(openFiles(), before);
+		},
+	);
 });
