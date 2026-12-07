@@ -16,7 +16,11 @@ import {
 import { subagentChildCardRecord } from "../runs/foreground/subagent-child-card-state.js";
 import { subagentChildId, subagentChildOwner } from "../runs/foreground/subagent-child-records.js";
 import type { SubagentParamsLike } from "../runs/foreground/subagent-executor-types.js";
-import { subagentScriptChildren } from "../runs/foreground/subagent-run-control.js";
+import {
+	subagentScriptChildren,
+	subagentWaitTaskId,
+	unknownSubagentWaitTarget,
+} from "../runs/foreground/subagent-run-control.js";
 import { readSettledOutput } from "../runs/foreground/task-execution.js";
 import type { SubagentToolResult } from "../shared/types.js";
 
@@ -57,8 +61,8 @@ export const subagentScriptAccess: ToolScriptAccess<{
 	runId?: string;
 	budgetMs?: number;
 }> = {
-	description: `Launch specialists with {agent, task?} or {tasks:[{agent,task,count?}, ...], concurrency?}. Launch returns ordered tasks at admission, not completion. Store childId: it names the child for status, pause, quit and resume, also after a restart. taskId names one attempt and wait observes only it; after a settled result, wake, resume or restart, read the current taskId from status with id: childId. Message a child at intercomTarget, never a taskId; intercomGroup is its Intercom group, which you join with a direct intercom call before messaging a group: true child, unless a host-set Intercom reach policy already reaches it. A child keeps running after the script ends and notifies the owning session.
-Inspect definitions with list/get and the configured model catalog with models. status lists owned children; pass id for one. wait takes a task id and optional budgetMs (owner budget, default 30000); ending the wait never stops the child. pause/quit take id or all:true for this session; resume takes id and optional message. create/update/delete are model-only.`,
+	description: `Launch specialists with {agent, task?} or {tasks:[{agent,task,count?}, ...], concurrency?}. Launch returns ordered tasks at admission, not completion. Store childId: it names the child for status, wait, pause, quit and resume, also after a restart. taskId names one attempt and a wait by it observes only that attempt; a wait by childId or intercomTarget follows the child's latest attempt. After a settled result, wake, resume or restart, read the current taskId from status with id: childId. Message a child at intercomTarget, never a taskId; intercomGroup is its Intercom group, which you join with a direct intercom call before messaging a group: true child, unless a host-set Intercom reach policy already reaches it. A child keeps running after the script ends and notifies the owning session.
+Inspect definitions with list/get and the configured model catalog with models. status lists owned children; pass id for one. wait takes a task id, child id or intercomTarget and optional budgetMs (owner budget, default 30000); ending the wait never stops the child. pause/quit take id or all:true for this session; resume takes id and optional message. create/update/delete are model-only.`,
 	outputSchema: Type.Union([
 		Type.Object({
 			action: Type.Literal("launch"),
@@ -180,10 +184,21 @@ export async function newerSubagentAttempt(
 }
 
 export async function waitForScriptChild(ctx: ExtensionContext, params: SubagentParamsLike, signal: AbortSignal) {
-	const taskId = params.id as TaskId;
+	// A script waits by the ids a direct call takes: a child id or Intercom name waits for the task the child runs now.
+	const target = params.id === undefined ? undefined : subagentWaitTaskId(ctx, params.id);
+	if (typeof target === "object") throw new Error(target.error);
+	const taskId = target as TaskId;
 	const host = ctx.getAgentTaskHost?.();
 	const owned = host && childForTask(host, subagentChildOwner(ctx).sessionId, taskId);
-	if (!host || !owned) throw new Error(`Unknown subagent task in this session: ${taskId}`);
+	if (!host || !owned) {
+		// A stable id that named this session's child resolved to its latest task, which the host no longer has: say so.
+		const lease = host && taskId !== params.id?.trim() ? host.resolveTask(taskId) : undefined;
+		throw new Error(
+			lease && !lease.ok && lease.error.code !== "UnknownTask"
+				? `Subagent ${JSON.stringify(params.id)} of this session has nothing to wait for: its latest task ${taskId} is no longer in the task host (${lease.error.code}: ${lease.error.message}).`
+				: unknownSubagentWaitTarget(params.id),
+		);
+	}
 	const member = subagentChildCardRecord(owned.childId, taskId);
 	const tree = member?.taskId === taskId ? member : undefined;
 	const deadline = tree && worktreeWaitDeadline(tree);
