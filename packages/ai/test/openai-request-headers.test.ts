@@ -173,3 +173,57 @@ it.each([
 	assert.equal(result.stopReason, "error");
 	assert.ok(result.errorMessage?.includes(code));
 });
+
+/** A response body that sends `text` only after `delayMs`, or never if the reader gives up first. */
+function bodyAfter(text: string, delayMs: number): ReadableStream<Uint8Array> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	return new ReadableStream({
+		start(controller) {
+			timer = setTimeout(() => {
+				controller.enqueue(new TextEncoder().encode(text));
+				controller.close();
+			}, delayMs);
+		},
+		cancel() {
+			clearTimeout(timer);
+		},
+	});
+}
+
+it.each([
+	["chat", true, 1],
+	["responses", true, 1],
+	["chat", false, 3],
+	["responses", false, 3],
+] as const)(
+	"treats a %s HTTP 409 whose body comes too late to read as an idempotency conflict only when the request sent a key (sent: %s; %i attempt(s)) (#6794)",
+	async (api, sendIdempotencyKey, expectedAttempts) => {
+		let attempts = 0;
+		const fetch = Object.assign(async () => {
+			attempts++;
+			const body = JSON.stringify({ error: { code: "idempotency_conflict", message: "Request conflict" } });
+			return new Response(bodyAfter(body, 60_000), {
+				status: 409,
+				headers: { "content-type": "application/json", "retry-after-ms": "1" },
+			});
+		}, globalThis.fetch);
+		const gateway = {
+			...model,
+			baseUrl: "https://gateway.example/v1",
+			provider: "example",
+			compat: { sendIdempotencyKey },
+		};
+		const options = { apiKey: "test", fetch, maxRetries: 2 };
+		const stream =
+			api === "chat"
+				? streamChat({ ...gateway, api: "openai-completions" }, context, options)
+				: streamResponses(gateway, context, options);
+		const result = await stream.result();
+		assert.equal(attempts, expectedAttempts);
+		assert.equal(result.stopReason, "error");
+		assert.deepEqual(
+			result.diagnostics?.find((diagnostic) => diagnostic.type === "provider_response_failure")?.details,
+			sendIdempotencyKey ? { status: 409, errorCode: "idempotency_conflict" } : { status: 409 },
+		);
+	},
+);

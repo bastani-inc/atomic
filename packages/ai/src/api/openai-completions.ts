@@ -95,7 +95,7 @@ import {
 	preserveCopilotIntegrationHeader,
 } from "./github-copilot-headers.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
-import { isOpenAITracingEndpoint, openAIRequestFetch } from "./openai-request-headers.js";
+import { isOpenAITracingEndpoint, openAIRequestFetch, sendsIdempotencyKey } from "./openai-request-headers.js";
 import { openAIIdempotencyConflictCode, RetryHintOpenAI } from "./openai-retry-hint-client.ts";
 import {
 	buildBaseOptions,
@@ -470,7 +470,9 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 					maxRetries: options?.maxRetries,
 					maxRetryDelayMs: options?.maxRetryDelayMs,
 					signal: streamDeadline.signal,
-					noRetry: (error) => skipOpenAIProviderRetry(error) || openAIIdempotencyConflictCode(error) !== undefined,
+					noRetry: (error) =>
+						skipOpenAIProviderRetry(error) ||
+						openAIIdempotencyConflictCode(error, sendsIdempotencyKey(model)) !== undefined,
 				},
 				retryTransport,
 			);
@@ -834,7 +836,11 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 			}
 			output.stopReason = options?.signal?.aborted || error instanceof RetryDeadlineError ? "aborted" : "error";
 			output.errorMessage = formatProviderError(normalizeProviderError(error));
-			appendProviderResponseFailureDiagnostic(output, error, openAIIdempotencyConflictCode(error));
+			appendProviderResponseFailureDiagnostic(
+				output,
+				error,
+				openAIIdempotencyConflictCode(error, sendsIdempotencyKey(model)),
+			);
 			recordTlsCertificateRefusal(output, error);
 			recordStreamDeadlineFailure(output, streamDeadline, error);
 			output.retryAfterMs = error instanceof Error ? getProviderRetryAfterMs(error) : undefined;
