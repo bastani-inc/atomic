@@ -1145,11 +1145,13 @@ export async function readRangedBody(
 
 /**
  * Whether `store` holds the object `key`, asked with a GET of its first byte (`Range: bytes=0-0`), which reads one
- * byte and keeps the connection for the next request. An empty object, whose first byte is out of range (HTTP 416),
- * is stored all the same.
+ * byte and keeps the connection for the next request. An answer that isn't that byte says nothing sure about the
+ * object, so then the object's HEAD answers: a refusal of the range (HTTP 416), from an empty object or from something
+ * on the way that doesn't take ranges, or an answer that ignored the range or doesn't match it, which the ranged read
+ * refuses as `corrupt` before reading more of it.
  */
 export async function storedByFirstByte(
-	store: Pick<SnapshotObjectStore, "get">,
+	store: Pick<SnapshotObjectStore, "get" | "head">,
 	key: string,
 	signal?: AbortSignal,
 ): Promise<boolean> {
@@ -1161,7 +1163,9 @@ export async function storedByFirstByte(
 			})) !== undefined
 		);
 	} catch (error) {
-		if (error instanceof SnapshotStoreError && error.statusCode === 416) return true;
+		if (error instanceof SnapshotStoreError && (error.statusCode === 416 || error.code === "corrupt")) {
+			return (await store.head(key, signal !== undefined ? { signal } : undefined)) !== undefined;
+		}
 		throw error;
 	}
 }

@@ -24,13 +24,22 @@ const EXPIRES_AT = "2099-01-01T00:00:00Z";
  * An object service on loopback that serves `objects` by path, whole or a byte range of them, records each request's
  * method and Range header, and counts the connections it accepts. An object can be taken away while it runs.
  */
-async function objectService(objects: Map<string, Buffer>) {
+async function objectService(
+	objects: Map<string, Buffer>,
+	/** How it answers a Range: as a store does, refusing it (416), or ignoring it (200 with the whole object). */
+	ranges: "take" | "refuse" | "ignore" = "take",
+) {
 	let connections = 0;
 	let requests: string[] = [];
 	const server = createServer((req, res) => {
 		const url = new URL(req.url ?? "/", "http://service");
 		const range = req.headers.range ?? req.headers["x-ms-range"];
 		requests.push(`${req.method}${range !== undefined ? ` ${String(range)}` : ""}`);
+		if (range !== undefined && ranges === "refuse") {
+			res.writeHead(416, { "x-ms-error-code": "InvalidRange" });
+			res.end();
+			return;
+		}
 		const body = objects.get(decodeURIComponent(url.pathname));
 		if (body === undefined) {
 			res.writeHead(404, { "x-ms-error-code": "BlobNotFound" });
@@ -45,7 +54,7 @@ async function objectService(objects: Map<string, Buffer>) {
 			);
 			return;
 		}
-		const ranged = /^bytes=(\d+)-(\d+)$/u.exec(String(range ?? ""));
+		const ranged = ranges === "ignore" ? null : /^bytes=(\d+)-(\d+)$/u.exec(String(range ?? ""));
 		if (ranged !== null) {
 			const start = Number(ranged[1]);
 			const end = Math.min(Number(ranged[2]), body.byteLength - 1);
@@ -196,5 +205,30 @@ describe("asking snapshot storage whether an object is stored", () => {
 		objects.set(`/cont/team/${stored}`, Buffer.from("an envelope"));
 		assert.equal(await objectStored(store, key), true);
 		assert.deepEqual(service.take().requests, ["GET bytes=0-0", "GET bytes=0-0"]);
+	});
+
+	it("asks the HEAD when the first byte's range is refused, which says nothing about the object", async () => {
+		const { name, path, open } = STORES[0]!;
+		const { objects, keys } = smallObjects(1, path);
+		// Something on the way that refuses every range (HTTP 416), for an object that is there and one that isn't.
+		const service = await objectService(objects, "refuse");
+		const store = await open(service.endpoint);
+		cleanups.push(() => store.close());
+		assert.equal(await objectStored(store, keys[0]!), true, name);
+		assert.equal(await objectStored(store, dataObjectKey("0".repeat(64))), false, name);
+		assert.deepEqual(service.take().requests, ["GET bytes=0-0", "HEAD", "GET bytes=0-0", "HEAD"]);
+	});
+
+	it("asks the HEAD when an answer ignores the range, without reading the object", async () => {
+		const { path, open } = STORES[0]!;
+		const present = dataObjectKey("1".repeat(64));
+		const objects = new Map([[path(present), Buffer.alloc(64 * 1024, 7)]]);
+		const service = await objectService(objects, "ignore");
+		const store = await open(service.endpoint);
+		cleanups.push(() => store.close());
+		assert.equal(await objectStored(store, present), true);
+		assert.equal(await objectStored(store, dataObjectKey("0".repeat(64))), false);
+		// The missing one's 404 is an answer: no HEAD after it.
+		assert.deepEqual(service.take().requests, ["GET bytes=0-0", "HEAD", "GET bytes=0-0"]);
 	});
 });
