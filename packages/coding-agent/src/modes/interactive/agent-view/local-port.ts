@@ -4,6 +4,7 @@
  * through. The isolated engine runs the same port for the views its host opens.
  */
 
+import type { SelectionRows } from "@bastani/atomic-tui";
 import { firstSubagentAttempt, latestSubagentAttempt } from "../../../core/tasks/completion.js";
 import type { TaskId } from "../../../core/tasks/contracts.js";
 import type { TaskViewSource } from "../../../core/tasks/task-view-source.js";
@@ -104,6 +105,11 @@ export class AgentTranscriptView implements AgentTranscriptComponent {
 
 	paintedRowKey(row: number): string | undefined {
 		return this.page.paintedRowKey(row);
+	}
+
+	/** The transcript rows the frame rendered last drew, for a text selection; the screen knows them when it scrolls. */
+	selectionRows(): SelectionRows | undefined {
+		return this.page.selectionRows();
 	}
 
 	/** How the frame rendered last laid out its rows, which the engine sends with it. */

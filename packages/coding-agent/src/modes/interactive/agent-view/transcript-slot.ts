@@ -3,12 +3,14 @@ import {
 	type Component,
 	isKeyRelease,
 	isViewportTUI,
+	type SelectionRows,
 	stripHintMarkers,
 	Text,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 	VStack,
 } from "@bastani/atomic-tui";
+import { placeSelectionRows, selectionRowsOf } from "@bastani/atomic-tui/dist/selection-rows/index.js";
 import { promptSlotDrewLive } from "../components/prompt-slot.ts";
 import { TRANSCRIPT_JUMP_TO_END_URL } from "../components/transcript-follow-indicator.ts";
 import { type InteractiveModeBase, isFullscreenViewportAction } from "../interactive-mode-base.ts";
@@ -57,6 +59,8 @@ export class AgentTranscriptSlot implements Component {
 	transcriptRows: number | undefined;
 	/** The rows the whole area had in the last frame, notices included. */
 	paintedRows: number | undefined;
+	/** Rows of the transcript's frame above the first one the last frame showed, when it drew more than fit. */
+	private hiddenRows = 0;
 	private notices: Notice[] = [];
 	private readonly fallbackRows: () => number;
 
@@ -74,6 +78,7 @@ export class AgentTranscriptSlot implements Component {
 		const drawn =
 			typeof transcript.renderSized === "function" ? transcript.renderSized(width, rows) : transcript.render(width);
 		const lines = drawn.length > rows ? drawn.slice(drawn.length - rows) : drawn;
+		this.hiddenRows = drawn.length - lines.length;
 		this.transcriptRows = rows;
 		this.paintedRows = height;
 		return [...lines, ...Array.from({ length: rows - lines.length }, () => ""), ...notices];
@@ -97,6 +102,14 @@ export class AgentTranscriptSlot implements Component {
 	paintedRowKey(row: number): string | undefined {
 		if (row < 0 || row >= (this.transcriptRows ?? 0)) return undefined;
 		return this.port?.transcript.paintedRowKey?.(row);
+	}
+
+	/** The subagent transcript's document rows the last frame showed, for a text selection over it. */
+	selectionRows(): SelectionRows | undefined {
+		const transcript = this.port?.transcript;
+		const rows = this.transcriptRows ?? 0;
+		const hidden = this.hiddenRows;
+		return transcript && placeSelectionRows(selectionRowsOf(transcript), rows, (row) => row + hidden);
 	}
 
 	invalidate(): void {

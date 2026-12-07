@@ -1,3 +1,5 @@
+import type { SelectionRowChange, SelectionRowSegment, SelectionRows } from "@bastani/atomic-tui";
+import { nextSelectionVersion, segmentRowChanges } from "@bastani/atomic-tui/dist/selection-rows/index.js";
 import { paintScrollbar, SCROLLBAR_HIDE_DELAY_MS } from "../interactive/components/scrollbar.ts";
 import { type FrameHunk, frameChange } from "./frame-change.ts";
 
@@ -848,6 +850,73 @@ function requestedPosition(
 }
 
 /**
+ * The body rows of `document` as runs of one key, for following them from one frame to the next: a row's key names
+ * what it draws (a transcript names each row of each entry), and a run without a key is named by the keyed row above it.
+ */
+function bodySegments(document: ViewDocument): SelectionRowSegment[] {
+	const segments: { id: string; rows: number }[] = [];
+	let above = "";
+	for (const row of document.body) {
+		const key = document.rowKeys?.[row] ?? "";
+		const id = key === "" ? `\u0000${above}` : key;
+		if (key !== "") above = key;
+		const last = segments.at(-1);
+		if (last !== undefined && last.id === id) last.rows++;
+		else segments.push({ id, rows: 1 });
+	}
+	return segments;
+}
+
+/** Versions to keep of the documents a held viewport took; a selection maps its rows at least once a paint. */
+const KEPT_DOCUMENTS = 16;
+
+/**
+ * The versions of the body rows a held viewport's frames bring: each frame is a version, and how its body rows came
+ * from the previous frame's is worked out when a text selection asks, from the rows' keys.
+ */
+class HeldRowVersions {
+	private current = nextSelectionVersion();
+	/** The version the first kept step started from. */
+	private base = this.current;
+	private steps: {
+		readonly version: number;
+		readonly previous: ViewDocument;
+		readonly next: ViewDocument;
+		changes?: SelectionRowChange[] | null;
+	}[] = [];
+
+	get version(): number {
+		return this.current;
+	}
+
+	next(previous: ViewDocument, next: ViewDocument): void {
+		this.current = nextSelectionVersion();
+		this.steps.push({ version: this.current, previous, next });
+		if (this.steps.length > KEPT_DOCUMENTS) this.base = this.steps.shift()?.version ?? this.current;
+	}
+
+	reset(): void {
+		this.current = nextSelectionVersion();
+		this.base = this.current;
+		this.steps = [];
+	}
+
+	changes(version: number): SelectionRowChange[][] | undefined {
+		if (version === this.current) return [];
+		const from = version === this.base ? 0 : this.steps.findIndex((step) => step.version === version) + 1;
+		if (from === 0 && version !== this.base) return undefined;
+		const steps: SelectionRowChange[][] = [];
+		for (const step of this.steps.slice(from)) {
+			if (step.changes === undefined)
+				step.changes = segmentRowChanges(bodySegments(step.previous), bodySegments(step.next)) ?? null;
+			if (step.changes === null) return undefined;
+			steps.push(step.changes);
+		}
+		return steps;
+	}
+}
+
+/**
  * The host's side of a viewport it owns: the document of the frame it holds, where the reader is in it, its moves,
  * and what it last told the engine.
  */
@@ -864,6 +933,10 @@ export class HeldViewport {
 	private told: string | undefined;
 	/** When the reader's position last moved, for an `auto` scrollbar. */
 	private scrolledAt = Number.NEGATIVE_INFINITY;
+	/** How the body rows changed from frame to frame, for a text selection holding them. */
+	private readonly rowVersions = new HeldRowVersions();
+	/** The last paint drew the scrollbar in the last column. */
+	private barShown = false;
 
 	constructor(now: () => number = () => performance.now()) {
 		this.now = now;
@@ -902,6 +975,7 @@ export class HeldViewport {
 			this.spec = undefined;
 			this.document = NO_DOCUMENT;
 			this.position = { top: 0, end: false };
+			this.rowVersions.reset();
 			return;
 		}
 		// The frame's own height: the one held may be another frame's, or none.
@@ -925,8 +999,39 @@ export class HeldViewport {
 				this.scrolledAt = this.now();
 			}
 		}
+		if (previous === NO_DOCUMENT) this.rowVersions.reset();
+		else this.rowVersions.next(previous, next);
 		this.spec = spec;
 		this.document = next;
+	}
+
+	/** The frame's rows were laid out anew (another width): none of them is the row of the same key before. */
+	resetSelectionRows(): void {
+		this.rowVersions.reset();
+	}
+
+	/**
+	 * The body rows (the document a text selection holds) that the rows of a paint showed: `painted` names the frame
+	 * row each painted row shows, as `paint` returned it. The text is `width` columns from the first.
+	 */
+	selectionRows(painted: readonly number[], width: number): SelectionRows | undefined {
+		if (this.spec === undefined) return undefined;
+		const document = this.document;
+		const versions = this.rowVersions;
+		const rows = painted.map((row) => {
+			if (row < 0) return undefined;
+			const at = bodyRowAtOrAfter(document, row);
+			return document.body[at] === row ? at : undefined;
+		});
+		return {
+			version: versions.version,
+			rows,
+			x: 0,
+			// Text under the scrollbar is hidden while it shows: it is neither highlighted nor copied from the screen.
+			width: this.barShown ? Math.max(1, width - 1) : width,
+			changes: (version) => versions.changes(version),
+			read: (from, to) => document.body.slice(from, to + 1).map((row) => document.lines[row] ?? ""),
+		};
 	}
 
 	/**
@@ -969,7 +1074,9 @@ export class HeldViewport {
 	private withScrollbar(painted: PaintedViewport, height: number, width: number): PaintedViewport {
 		const scrollbar = this.spec?.scrollbar;
 		const track = painted.scrolled ?? 0;
+		this.barShown = false;
 		if (scrollbar === undefined || width < 2 || !this.scrollbarShows(track)) return painted;
+		this.barShown = true;
 		const at = this.document.head.length;
 		const shown = bodyHeight(this.document, height);
 		const last = Math.max(0, this.document.body.length - shown);

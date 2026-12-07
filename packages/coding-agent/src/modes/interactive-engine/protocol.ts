@@ -232,8 +232,12 @@ export type InteractiveEngineMessage =
 			 * takes them (`frameHunks`).
 			 */
 			hunks?: FrameHunkFields[];
+			/** The document rows the frame drew, for a component that scrolls rows of its own the host does not hold. */
+			selection?: SelectionFrameFields;
 	  }
 	| { type: "engine_custom_input_result"; componentId: string; requestId: number; handled: boolean }
+	/** The rows `engine_custom_selection_read` asked for; none when the component cannot draw them now. */
+	| { type: "engine_custom_selection_rows"; componentId: string; readId: number; lines?: string[] }
 	| { type: "engine_custom_click_result"; componentId: string; ackId: number }
 	| { type: "engine_custom_invalidate"; componentId: string; evictCache?: true }
 	| {
@@ -347,6 +351,38 @@ export interface FrameSplice {
 	readonly remove: number;
 }
 
+/** A run of `[at, remove, insert]`: rows `at` to `at + remove - 1` of a document gave way to `insert` rows. */
+export type SelectionRowChangeFields = readonly [number, number, number];
+
+/**
+ * Which rows of its document a frame of a component that scrolls its own rows drew, so the host's text selection can
+ * hold document rows (`Component.selectionRows`).
+ */
+export interface SelectionFrameFields {
+	/** The document's version this frame drew. */
+	readonly version: number;
+	/** The columns of each row that draw document text: `width` of them from column `x`. */
+	readonly x: number;
+	readonly width: number;
+	/** Runs of frame rows that draw document rows: `[first frame row, its document row, rows in the run]`, in order. */
+	readonly rows: readonly SelectionRowChangeFields[];
+	/**
+	 * How the document came to this version from version `base`, the one the last frame sent with rows drew: one list of
+	 * changes per version between. Absent when the engine cannot say: no earlier version maps to this one.
+	 */
+	readonly base?: number;
+	readonly steps?: readonly (readonly SelectionRowChangeFields[])[];
+}
+
+/** The most document rows a host asks an engine for in one selection read. */
+export const MAX_SELECTION_READ_ROWS = 100_000;
+/** The most text, in UTF-16 code units, a host takes in one answer to a selection read. */
+export const MAX_SELECTION_READ_CHARS = 32 * 1024 * 1024;
+/** The most changes a frame's selection rows say the document went through; more are not sent, or not taken. */
+export const MAX_SELECTION_STEP_CHANGES = 4096;
+/** The most runs of rows a frame's selection rows name. */
+const MAX_SELECTION_ROW_RUNS = 100_000;
+
 export type InteractiveEngineCommand =
 	| { type: "engine_project_trust_start"; componentId: string; kind: "select" | "confirm" | "input"; title: string }
 	| { type: "engine_project_trust_end"; componentId: string }
@@ -425,6 +461,18 @@ export type InteractiveEngineCommand =
 			ackId?: number;
 	  }
 	| { type: "engine_custom_click_cancel"; componentId: string; clickId: number }
+	/**
+	 * The host's text selection asks for document rows `from` to `to` of the version `version` of a frame named: rows
+	 * it holds no frame of, such as rows scrolled out of view. The engine answers with `engine_custom_selection_rows`.
+	 */
+	| {
+			type: "engine_custom_selection_read";
+			componentId: string;
+			readId: number;
+			version: number;
+			from: number;
+			to: number;
+	  }
 	| { type: "engine_custom_copy_result"; componentId: string; requestId: number; error?: string }
 	/**
 	 * A click on a hint the engine drew that names a route of the engine's (`componentId`), such as a subagent chat's own
@@ -916,6 +964,16 @@ export function parseInteractiveEngineMessage(line: string): InteractiveEngineMe
 						...(typeof value.stream === "string" ? { stream: value.stream } : {}),
 						...frameSpliceFields(value),
 						...viewportFrameField(value.viewport),
+						...selectionFrameField(value.selection),
+					}
+				: undefined;
+		case "engine_custom_selection_rows":
+			return typeof value.componentId === "string" && isCellCount(value.readId)
+				? {
+						type: value.type,
+						componentId: value.componentId,
+						readId: value.readId,
+						...selectionReadLines(value.lines),
 					}
 				: undefined;
 		case "engine_custom_input_result":
@@ -1063,6 +1121,69 @@ function frameSpliceFields(value: JsonObject): { base?: number; splice?: FrameSp
 	return rows === value.lines.length ? { base: value.base, hunks } : {};
 }
 
+/** `value` as a run of three whole, non-negative numbers whose sum is still a whole number: no row it derives leaves them. */
+function rowTriple(value: unknown): SelectionRowChangeFields | undefined {
+	if (!Array.isArray(value) || value.length !== 3 || !value.every(isCellCount)) return undefined;
+	const [a, b, c] = value as [number, number, number];
+	return Number.isSafeInteger(a + b + c) ? [a, b, c] : undefined;
+}
+
+/** `value`'s triples, when every one of them is one and there are at most `limit`. */
+function rowTriples(value: unknown, limit: number): SelectionRowChangeFields[] | undefined {
+	if (!Array.isArray(value) || value.length > limit) return undefined;
+	const triples: SelectionRowChangeFields[] = [];
+	for (const entry of value) {
+		const triple = rowTriple(entry);
+		if (triple === undefined) return undefined;
+		triples.push(triple);
+	}
+	return triples;
+}
+
+/** The rows of an answer to a selection read, when they are strings within the read's budget; anything else is none. */
+function selectionReadLines(value: JsonValue | undefined): { lines?: string[] } {
+	if (!Array.isArray(value) || value.length > MAX_SELECTION_READ_ROWS) return {};
+	let chars = 0;
+	for (const line of value) {
+		if (typeof line !== "string") return {};
+		chars += line.length;
+		if (chars > MAX_SELECTION_READ_CHARS) return {};
+	}
+	return { lines: value as string[] };
+}
+
+/** A frame's selection rows when they are whole; anything else is none, and the host holds screen cells there. */
+function selectionFrameField(value: JsonValue | undefined): { selection?: SelectionFrameFields } {
+	if (value === undefined || !isJsonObject(value)) return {};
+	const rows = rowTriples(value.rows, MAX_SELECTION_ROW_RUNS);
+	if (!isCellCount(value.version) || !isCellCount(value.x) || !isCellCount(value.width) || rows === undefined)
+		return {};
+	// Changes past the budget, or unreadable ones, are dropped: the host then starts the document's rows over.
+	let steps: SelectionRowChangeFields[][] | undefined;
+	if (Array.isArray(value.steps) && value.steps.length <= MAX_SELECTION_STEP_CHANGES) {
+		steps = [];
+		let budget = MAX_SELECTION_STEP_CHANGES;
+		for (const step of value.steps) {
+			const changes = rowTriples(step, budget);
+			if (changes === undefined) {
+				steps = undefined;
+				break;
+			}
+			budget -= changes.length;
+			steps.push(changes);
+		}
+	}
+	return {
+		selection: {
+			version: value.version,
+			x: value.x,
+			width: value.width,
+			rows,
+			...(steps === undefined || !isCellCount(value.base) ? {} : { base: value.base, steps }),
+		},
+	};
+}
+
 function layoutField(value: unknown): { layout?: TranscriptFrameLayout } {
 	const layout = parseTranscriptFrameLayout(value);
 	return layout === undefined ? {} : { layout };
@@ -1179,6 +1300,23 @@ export function parseInteractiveEngineCommand(line: string): InteractiveEngineCo
 		};
 	if (value.type === "engine_custom_click_cancel" && isCellCount(value.clickId))
 		return { type: value.type, componentId: value.componentId, clickId: value.clickId };
+	if (
+		value.type === "engine_custom_selection_read" &&
+		isCellCount(value.readId) &&
+		isCellCount(value.version) &&
+		isCellCount(value.from) &&
+		isCellCount(value.to) &&
+		value.from <= value.to &&
+		value.to - value.from < MAX_SELECTION_READ_ROWS
+	)
+		return {
+			type: value.type,
+			componentId: value.componentId,
+			readId: value.readId,
+			version: value.version,
+			from: value.from,
+			to: value.to,
+		};
 	if (
 		value.type === "engine_custom_copy_result" &&
 		typeof value.requestId === "number" &&

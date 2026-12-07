@@ -5,12 +5,18 @@ import {
 	Input,
 	isHintActivation,
 	matchesKey,
+	type SelectionRows,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 	truncateToWidth,
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@bastani/atomic-tui";
+import {
+	lineRowChanges,
+	SelectionRowVersions,
+	stackSelectionRows,
+} from "@bastani/atomic-tui/dist/selection-rows/index.js";
 import type { KeybindingsManager } from "../../../core/keybindings.ts";
 import {
 	type AgentPanelAnswerOptions,
@@ -364,6 +370,17 @@ export class TaskInspector implements Component {
 	private transcript?: TaskTranscriptPage;
 	/** The frame row the open transcript started on in the last `renderViewport`, while one was drawn. */
 	private transcriptTop: number | undefined;
+	/**
+	 * Where the last `renderViewport` drew rows of a document a text selection can hold: the open transcript's (its
+	 * first row, and the column its text starts at), or the detail page's own.
+	 */
+	private selectionPlacement:
+		| { readonly kind: "transcript"; readonly top: number; readonly left: number }
+		| { readonly kind: "detail"; readonly rows: SelectionRows }
+		| undefined;
+	/** The detail page's rows as last drawn, and how they changed from one frame to the next. */
+	private detailDocument?: { readonly width: number; readonly taskId: TaskId | undefined; readonly rows: string[] };
+	private readonly detailVersions = new SelectionRowVersions();
 	/** What the last board frame drew on each rendered row, for single-click opening and stale-click guards. */
 	private paintedBoard?: {
 		readonly rowsByLine: readonly (string | undefined)[];
@@ -1417,6 +1434,18 @@ export class TaskInspector implements Component {
 		this.transcript?.toolOutputToggled?.();
 	}
 
+	/**
+	 * The document rows the last `renderViewport` drew, for a fullscreen text selection: the open transcript's or shell
+	 * output's rows, or the detail page's. Undefined for the list, the keys page and the input sheet.
+	 */
+	selectionRows(): SelectionRows | undefined {
+		const placed = this.selectionPlacement;
+		if (placed?.kind === "detail") return placed.rows;
+		if (placed?.kind !== "transcript") return undefined;
+		const inner = this.transcript?.selectionRows?.();
+		return inner && stackSelectionRows(inner, placed.top, placed.top + inner.rows.length, placed.left);
+	}
+
 	/** What the last frame drew on `row`: a `/tasks` board row id or the open transcript's row key; undefined elsewhere. */
 	paintedRowKey(row: number): string | undefined {
 		if (this.disposed || this.helpOpen) return undefined;
@@ -2275,7 +2304,10 @@ export class TaskInspector implements Component {
 		);
 
 		const border = (text: string) => theme.fg("borderMuted", text);
+		/** Where the output block draws the output's rows: below its top border and after `│ ` when boxed. */
+		let outputAt: { readonly top: number; readonly left: number } | undefined;
 		const buildOutputBlock = (availableRoom: number): string[] => {
+			outputAt = undefined;
 			const state = transcript.outputState;
 			if (state === "loading") {
 				return [fitWidth(`${lead}${theme.fg("dim", "Loading output…")}`)];
@@ -2298,8 +2330,10 @@ export class TaskInspector implements Component {
 					const padRight = " ".repeat(Math.max(0, innerWidth - visibleWidth(clipped)));
 					return fitWidth(`${lead}${border("│ ")}${clipped}${padRight}${border(" │")}`);
 				});
+				outputAt = { top: 1, left: visibleWidth(lead) + 2 };
 				return [fitWidth(top), ...framedRows, fitWidth(bottom)];
 			}
+			outputAt = { top: 0, left: visibleWidth(lead) };
 			return transcript.render(contentWidth, Math.max(1, availableRoom)).map((line) => fitWidth(`${lead}${line}`));
 		};
 
@@ -2329,6 +2363,8 @@ export class TaskInspector implements Component {
 			safeBudget - header.length - outputBlock.length - noteRows.length - warningRows.length - statusRows.length - 1,
 		);
 		this.transcriptTop = header.length + (framed && outputBlock.length >= 3 ? 1 : 0);
+		if (outputAt !== undefined)
+			this.selectionPlacement = { kind: "transcript", top: header.length + outputAt.top, left: outputAt.left };
 		return [
 			...header,
 			...outputBlock,
@@ -2344,6 +2380,7 @@ export class TaskInspector implements Component {
 		this.transcriptTop = undefined;
 		if (transcript.handlesBack()) {
 			this.transcriptTop = 0;
+			this.selectionPlacement = { kind: "transcript", top: 0, left: 0 };
 			return transcript.render(width, budget);
 		}
 		const waitedShell = this.waitedShell;
@@ -2450,6 +2487,7 @@ export class TaskInspector implements Component {
 		const room = Math.max(1, budget - header.length - footer.length - failure.length - statusRows.length);
 		const body = transcript.render(width, room);
 		this.transcriptTop = header.length;
+		this.selectionPlacement = { kind: "transcript", top: header.length, left: 0 };
 		return [
 			...header,
 			...body,
@@ -2460,6 +2498,7 @@ export class TaskInspector implements Component {
 		].slice(0, Math.max(1, budget));
 	}
 	renderViewport(width: number, budget: number): string[] {
+		this.selectionPlacement = undefined;
 		// Only a frame of the list the host scrolls leaves it its viewport; any other frame takes it back.
 		const hostShownBefore = this.hostList.spec !== undefined;
 		this.hostList.spec = undefined;
@@ -2507,6 +2546,7 @@ export class TaskInspector implements Component {
 		);
 		this.scroll = Math.min(this.scroll, Math.max(0, rows.length - height));
 		const view = rows.slice(this.scroll, this.scroll + height);
+		if (framed) this.placeDetailRows(rows, view.length, inner, current?.ref.taskId);
 		const stopLabel =
 			current?.execution.kind === "settled" && waitingReleasedTools(current) === undefined ? "dismiss" : "stop";
 		const keys = detailKeys()
@@ -2543,6 +2583,31 @@ export class TaskInspector implements Component {
 			...failure,
 			...statusRows,
 		].map((line) => truncateToWidth(line, width));
+	}
+
+	/**
+	 * The detail page's rows for a text selection: drawn inside its frame from its third row and third column, `shown`
+	 * of them from `this.scroll`. Rows kept from the last frame keep their numbers.
+	 */
+	private placeDetailRows(rows: string[], shown: number, inner: number, taskId: TaskId | undefined): void {
+		const before = this.detailDocument;
+		if (before !== undefined && before.width === inner && before.taskId === taskId)
+			this.detailVersions.record(lineRowChanges(before.rows, rows));
+		else if (before !== undefined) this.detailVersions.reset();
+		this.detailDocument = { width: inner, taskId, rows };
+		const versions = this.detailVersions;
+		const top = this.scroll;
+		this.selectionPlacement = {
+			kind: "detail",
+			rows: {
+				version: versions.version,
+				rows: [undefined, undefined, ...Array.from({ length: shown }, (_, at) => top + at)],
+				x: 2,
+				width: inner,
+				changes: (version) => versions.changes(version),
+				read: (from, to) => rows.slice(from, to + 1).map((line) => truncateToWidth(line, inner)),
+			},
+		};
 	}
 
 	private renderInputSheet(width: number, budget: number): string[] {

@@ -3,7 +3,8 @@
  * (`LocalAgentViewPort`) and draws its transcript as a remote component the host paints where its main transcript is;
  * this proxy carries the status the engine reports for the view, and the view's commands.
  */
-import type { TuiMouseEvent, TuiMouseEventResult } from "@bastani/atomic-tui";
+import type { SelectionRows, TuiMouseEvent, TuiMouseEventResult } from "@bastani/atomic-tui";
+import { placeSelectionRows } from "@bastani/atomic-tui/dist/selection-rows/index.js";
 import type { TaskId } from "../../../core/tasks/contracts.js";
 import {
 	type RemoteTranscriptMount,
@@ -81,6 +82,12 @@ export class RemoteAgentTranscript implements AgentTranscriptComponent {
 	paintedRowKey(row: number): string | undefined {
 		const frameRow = this.frameRow(row);
 		return frameRow === undefined ? undefined : this.mount.component.paintedRowKey(frameRow);
+	}
+
+	/** The engine transcript's document rows the rows painted last show, for a text selection over them. */
+	selectionRows(): SelectionRows | undefined {
+		const length = this.frameRows?.length ?? this.mount.rows;
+		return placeSelectionRows(this.mount.component.selectionRows(), length, (row) => this.frameRow(row));
 	}
 
 	/** The frame row painted at `row`: a row the host left blank until the next frame takes no click. */
