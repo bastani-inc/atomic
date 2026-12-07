@@ -41,10 +41,11 @@ function notAtHead(review, head, kind) {
 
 /**
  * Decides the check for one pull request at one head commit.
- * @param {{ head: string, labels: string[], reviews: Array<{ user?: { login?: string }, state?: string, body?: string, commit_id?: string, submitted_at?: string }> }} input
+ * @param {{ head: string, labels: string[], reviews: Array<{ user?: { login?: string }, state?: string, body?: string, commit_id?: string, submitted_at?: string }>, files?: string[] }} input
+ *   `files`: every path the pull request changes (both paths of a rename), or null when they couldn't all be listed.
  * @returns {{ ok: boolean, reasons: string[], securityScope: boolean }}
  */
-export function decide({ head, labels, reviews }) {
+export function decide({ head, labels, reviews, files = [] }) {
 	if (!/^[0-9a-f]{40}$/u.test(head ?? "")) return { ok: false, reasons: [`not a full commit SHA: ${head}`] };
 	const reasons = [];
 	const code = latest(reviews, CODE);
@@ -56,29 +57,63 @@ export function decide({ head, labels, reviews }) {
 		if (why) reasons.push(why);
 	}
 	const security = latest(reviews, SECURITY);
-	const securityScope = labels.includes(SECURITY_LABEL) || security !== undefined;
+	// A change under .github/ changes what the repository's checks run, so it always needs a security review. When the
+	// changed files couldn't all be listed, one of them may be there.
+	const workflowFile = files?.find((file) => file.startsWith(".github/"));
+	const scopeReason =
+		files === null
+			? "GitHub's comparison didn't list all its changed files (a change under .github/ can't be ruled out)"
+			: workflowFile
+				? `changes ${workflowFile}`
+				: labels.includes(SECURITY_LABEL)
+					? `is labelled ${SECURITY_LABEL}`
+					: undefined;
+	const securityScope = scopeReason !== undefined || security !== undefined;
 	if (securityScope) {
-		if (!security) reasons.push(`labelled ${SECURITY_LABEL} but has no security verdict`);
-		else if (verdict(security, SECURITY) !== "clean")
-			reasons.push(`the latest security verdict is not clean: ${firstLine(security.body)}`);
-		else {
-			const why = notAtHead(security, head, "security verdict");
-			if (why) reasons.push(why);
-		}
+		const failure = !security
+			? "it has no security verdict"
+			: verdict(security, SECURITY) !== "clean"
+				? `the latest security verdict is not clean: ${firstLine(security.body)}`
+				: notAtHead(security, head, "security verdict");
+		if (failure)
+			reasons.push(
+				scopeReason
+					? `${scopeReason}, so it needs a clean security verdict on the exact head: ${failure}`
+					: failure,
+			);
 	}
 	return { ok: reasons.length === 0, reasons, securityScope };
 }
 
-/** The pull request and head commit this run is about, from the event GitHub sent. */
+/**
+ * The pull request this run is about, the head commit to check and the base to compare it with, from the event GitHub
+ * sent. For a merge queue entry the head is null: the SHA that ends a queue branch name is the base commit the entry was
+ * built on, so the caller checks the pull request's current head (the queue removes an entry whose pull request gets a
+ * new head).
+ */
 export function subject(eventName, event) {
 	if (eventName === "merge_group") {
-		const match = /^refs\/heads\/gh-readonly-queue\/[^/]+\/pr-(\d+)-([0-9a-f]{40})$/u.exec(
+		const match = /^refs\/heads\/gh-readonly-queue\/[^/]+\/pr-(\d+)-[0-9a-f]{40}$/u.exec(
 			event.merge_group?.head_ref ?? "",
 		);
 		if (!match) throw new Error(`unexpected merge queue ref: ${event.merge_group?.head_ref}`);
-		return { number: Number(match[1]), head: match[2] };
+		const base = event.merge_group.base_sha;
+		if (!/^[0-9a-f]{40}$/u.test(base ?? "")) throw new Error(`unexpected merge queue base: ${base}`);
+		return { number: Number(match[1]), head: null, base };
 	}
-	return { number: event.pull_request.number, head: event.pull_request.head.sha };
+	return { number: event.pull_request.number, head: event.pull_request.head.sha, base: event.pull_request.base.sha };
+}
+
+/** A comparison of two commits lists at most this many changed files. */
+export const COMPARE_FILE_LIMIT = 300;
+
+/**
+ * Every path a comparison of two commits changes (both paths of a rename), or null when the list may be cut short.
+ * @param {Array<{ filename: string, previous_filename?: string }> | undefined} files the comparison's `files`
+ */
+export function changedPaths(files) {
+	if (!Array.isArray(files) || files.length >= COMPARE_FILE_LIMIT) return null;
+	return files.flatMap((file) => (file.previous_filename ? [file.filename, file.previous_filename] : [file.filename]));
 }
 
 async function github(path, token) {
@@ -101,7 +136,7 @@ async function main() {
 		GH_TOKEN: token,
 	} = process.env;
 	const event = JSON.parse(await (await import("node:fs/promises")).readFile(eventPath, "utf8"));
-	const { number, head } = subject(eventName, event);
+	const { number, head: eventHead, base } = subject(eventName, event);
 	const reviews = [];
 	for (let page = 1; ; page += 1) {
 		const batch = await github(`/repos/${repo}/pulls/${number}/reviews?per_page=100&page=${page}`, token);
@@ -109,8 +144,19 @@ async function main() {
 		if (batch.length < 100) break;
 	}
 	const pull = await github(`/repos/${repo}/pulls/${number}`, token);
+	const head = eventHead ?? pull.head.sha;
+	// The changed files of exactly this head: a comparison of two commits, not the pull request's current file list,
+	// which a push can change while this runs.
+	const comparison = await github(`/repos/${repo}/compare/${base}...${head}`, token);
 	const labels = (pull.labels ?? []).map((label) => label.name);
-	const result = decide({ head, labels, reviews });
+	const result = decide({ head, labels, reviews, files: changedPaths(comparison.files) });
+	if (eventHead === null) {
+		const now = (await github(`/repos/${repo}/pulls/${number}`, token)).head.sha;
+		if (now !== head) {
+			result.ok = false;
+			result.reasons.push(`the head moved from ${head.slice(0, 10)} to ${now.slice(0, 10)} while it was checked`);
+		}
+	}
 	const summary = result.ok
 		? `#${number} is approved at its exact head ${head}${result.securityScope ? ", with a clean security review there" : ""}.`
 		: `#${number} at ${head} is not approved at its exact head:\n${result.reasons.map((reason) => `- ${reason}`).join("\n")}`;
