@@ -59,9 +59,16 @@ describe("atomic snapshots without its own output functions", () => {
 			assert.equal(await runSnapshotsCommand(["host"], context), 0);
 			assert.equal(await runSnapshotsCommand(["--help"], context), 0);
 			assert.equal(await runSnapshotsCommand(["bogus"], context), 2);
-			assert.equal(log.mock.calls.length, 2);
+			assert.equal(await runSnapshotsCommand(["bogus", "--json"], context), 2);
+			assert.equal(log.mock.calls.length, 3);
 			assert.ok(String(log.mock.calls[0]![0]).includes("atomic snapshots host checkpoint"));
 			assert.ok(String(log.mock.calls[1]![0]).startsWith("Usage:"));
+			assert.deepEqual(JSON.parse(String(log.mock.calls[2]![0])), {
+				error: {
+					code: "usage",
+					message: 'Unknown snapshots subcommand "bogus". Run "atomic snapshots --help" for usage.',
+				},
+			});
 			assert.deepEqual(error.mock.calls, [
 				['Error: Unknown snapshots subcommand "bogus". Run "atomic snapshots --help" for usage.'],
 			]);
@@ -539,11 +546,15 @@ describe("atomic snapshots worktree commands: what they pass and what they print
 				const before = process.cwd();
 				process.chdir(cwd);
 				let inside: Awaited<ReturnType<typeof run>>;
+				let savedInside: Awaited<ReturnType<typeof run>>;
 				try {
 					inside = await run(["save"]);
+					stubs.results.save = [noQuickCopy, SAVED];
+					savedInside = await run(["save"]);
 				} finally {
 					process.chdir(before);
 				}
+				assert.equal(savedInside.code, 0, savedInside.err.join("\n"));
 				assert.equal(inside.code, 1);
 				assert.equal(inside.err.length, 1);
 				assert.ok(

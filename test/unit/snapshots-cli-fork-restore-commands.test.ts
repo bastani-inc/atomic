@@ -330,6 +330,47 @@ describe("atomic snapshots fork, restore, detach and collect: what they pass and
 				message,
 			});
 		});
+
+		it("the mount command carries only the storage options the fork was given, from fork or restore", async () => {
+			const unmounted = {
+				...FORKED,
+				restored: { status: "conversation-only", why: "unmounted", message: "The image couldn't be attached." },
+			};
+			const into = join(root, "into");
+			const mountWith = (...words: string[]) =>
+				commandInFolder(
+					dirname(into),
+					`atomic snapshots restore ${["--snapshots", "--chain", "c2", "--into", into, ...words]
+						.map((word) => quoteShellWord(word))
+						.join(" ")}`,
+				);
+			const said = (mount: string) => [
+				`Error (unmounted): Forked chain c1 generation 3 to the new chain c2 (s1), but its files couldn't be put in ${into}: The image couldn't be attached. Fix that, then run \`${mount}\`.`,
+			];
+			stubs.results.fork = [unmounted];
+			assert.deepEqual((await run(["fork", "--from-chain", "c1", "--into", into])).err, said(mountWith()));
+			assert.deepEqual(
+				(await run(["restore", "--from-chain", "c1", "--new-chain", "--into", into])).err,
+				said(mountWith()),
+			);
+			assert.deepEqual(
+				(
+					await run([
+						"restore",
+						"--from-chain",
+						"c1",
+						"--new-chain",
+						"--into",
+						into,
+						"--storage",
+						"file:///srv/store",
+						"--base-storage",
+						"file:///srv/bases",
+					])
+				).err,
+				said(mountWith("--storage", "file:///srv/store", "--base-storage", "file:///srv/bases")),
+			);
+		});
 	});
 
 	describe("restore", () => {
@@ -608,6 +649,10 @@ describe("atomic snapshots fork, restore, detach and collect: what they pass and
 			assert.deepEqual((await run(["restore", "--into", join(root, "into")])).err, [
 				"Error (no-chain): Chain c9 has no snapshots in the configured snapshot storage, so nothing was restored. Check the chain ID (`atomic snapshots list --chain c9`) and snapshots.storage.",
 			]);
+			stubs.results.restore = [{ status: "none" }];
+			assert.deepEqual((await run(["restore", "--into", join(root, "into")])).err, [
+				"Error (no-chain): Chain  has no snapshots in the configured snapshot storage, so nothing was restored. Check the chain ID (`atomic snapshots list --chain ''`) and snapshots.storage.",
+			]);
 			stubs.results.restore = [{ status: "none", chain: "c1" }];
 			assert.deepEqual(await run(["host", "restore", "--chain", "c1", "--head-must-be", "0"]), {
 				code: 0,
@@ -643,6 +688,11 @@ describe("atomic snapshots fork, restore, detach and collect: what they pass and
 			assert.equal((await run(["restore", "--json"])).code, 1);
 			stubs.results.restore = [RESTORED];
 			assert.equal((await run(["restore", "--json"])).code, 0);
+
+			stubs.results.restore = [notMounted];
+			assert.deepEqual(JSON.parse((await run(["host", "restore", "--json"])).out.join("\n")), {
+				error: { code: "io", message: "The image couldn't be attached.", retryable: false },
+			});
 		});
 	});
 
@@ -698,7 +748,13 @@ describe("atomic snapshots fork, restore, detach and collect: what they pass and
 			stubs.during = () => {
 				for (const listener of listeners) listener("SIGINT");
 			};
-			assert.equal((await run(["host", "detach", "--image", "x.img"])).code, 130);
+			assert.deepEqual(await run(["host", "detach", "--image", "x.img"]), {
+				code: 130,
+				out: [],
+				err: [
+					"Error (aborted): Stopped by SIGINT before it finished. Any checkpoint it held was released and nothing was reported as done; if it got as far as updating the chain head, `atomic snapshots head` shows it.",
+				],
+			});
 		});
 	});
 
@@ -843,6 +899,18 @@ describe("atomic snapshots fork, restore, detach and collect: what they pass and
 			}
 			stubs.results.collect = [new Error("collectGarbage failed")];
 			assert.deepEqual((await run(["collect", ...storage])).err, ["Error: collectGarbage failed"]);
+
+			stubs.results.collect = [storeError("access-denied", "collectGarbage")];
+			const refusedWithShortGrace = await run(["collect", ...storage, "--grace", "60"]);
+			assert.equal(refusedWithShortGrace.code, 1);
+			assert.ok(!refusedWithShortGrace.err[0]?.includes("is shorter than"), refusedWithShortGrace.err[0]);
+		});
+
+		it("needs storage even while snapshots are turned on without one", async () => {
+			const result = await run(["collect"], { ATOMIC_SNAPSHOTS: "1" });
+			assert.equal(result.code, 1);
+			assert.equal(callsTo("collect").length, 0);
+			assert.match(result.err[0] ?? "", /^Error \(no-storage\): /u);
 		});
 	});
 });

@@ -297,7 +297,7 @@ describe("atomic snapshots status prints each part of the report", () => {
 		const ok = await status(["--check", ...storage]);
 		assert.equal(ok.code, 0);
 		assert.deepEqual(ok.err, [
-			`Checking that this machine can mount a worktree image in "${join(root, "images")}"...`,
+			`Checking that this machine can mount a worktree image in "${join(root, "images")}"${process.platform === "win32" ? " (about 10 seconds on Windows)" : ""}...`,
 		]);
 		assert.deepEqual(ok.out.slice(-3), [
 			"Storage check: ok (12 ms) - wrote and read the check record",
@@ -490,6 +490,19 @@ describe("atomic snapshots status prints each part of the report", () => {
 			[notSaving.code, notSaving.err, notSaving.out.at(-1)],
 			[1, [], "Check: storage ok; mounting not checked"],
 		);
+	});
+
+	it("--worktree runs in that folder, and path options keep naming files in the folder it ran in", async () => {
+		stubs.report = OFF_REPORT;
+		await status(["--worktree", "wt", "--credential-file", "cred-", "--chain", "c1"]);
+		assert.deepEqual(stubs.statusCalls, [
+			{
+				cwd: join(cwd, "wt"),
+				agentDir,
+				env: {},
+				cli: { credentialFile: join(cwd, "cred-"), chain: "c1" },
+			},
+		]);
 	});
 
 	it("--json prints every report key, missing ones as null, with the check results", async () => {
