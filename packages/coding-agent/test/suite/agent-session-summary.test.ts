@@ -694,17 +694,22 @@ describe("session summary generation", () => {
 		// Turn 2's fire-and-forget launch is now provably in flight.
 		await requestStarted.promise;
 		const parked = harness.session._maybeGenerateSessionSummary();
-		await harness.session.prompt("and one more thing");
+		// Without template expansion the prompt reaches abortSessionSummary() with no await before it, so the launch above
+		// is still parked on waitForIdle() when the token moves, instead of having already joined turn 2's request.
+		await harness.session.prompt("and one more thing", { expandPromptTemplates: false });
 		releaseRequest.resolve();
 		await parked;
-		await settle();
 
-		// Exactly one summary, and every response accounted for: the parked launch never spent a
-		// request of its own.
-		const summaries = summaryEntries(harness);
-		expect(summaries).toHaveLength(1);
-		expect(summaries[0]!.summary).toBe("the surviving summary");
+		// Turn 3's own launch is fire-and-forget too: wait for the summary it stores rather than for a fixed time, which
+		// a slow runner can outlast. Then exactly one summary, and exactly five provider calls (three turns, turn 2's
+		// cancelled summary and turn 3's): the parked launch never spent a request of its own. An empty response queue
+		// alone would not show that, since a call made after the queue ran out still counts.
+		const surviving = await waitForSummary(harness);
+		expect(surviving.summary).toBe("the surviving summary");
+		await settle();
+		expect(summaryEntries(harness)).toHaveLength(1);
 		expect(harness.getPendingResponseCount()).toBe(0);
+		expect(harness.faux.state.callCount).toBe(5);
 	});
 
 	it("never escapes as an unhandled rejection", async () => {
