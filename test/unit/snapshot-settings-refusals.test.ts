@@ -15,8 +15,8 @@ import {
 import { SnapshotConfigError } from "../../packages/coding-agent/src/core/snapshot-storage/errors.js";
 
 const DOCS = "https://docs.bastani.ai/worktree-snapshots/cloud-storage";
-const STORAGE = "file:///tmp/snapshot-settings-refusals";
-const BASE_STORAGE = "file:///tmp/snapshot-settings-refusals-bases";
+const STORAGE = "az://acct/container/snapshot-settings-refusals";
+const BASE_STORAGE = "az://acct/container/snapshot-settings-refusals-bases";
 const KEY_32 = Buffer.alloc(32, 7).toString("base64");
 
 /** The parts of a settings refusal a person reads. */
@@ -388,7 +388,7 @@ describe("snapshot settings refuse each invalid value with the setting, its sour
 		const resolved = resolveSnapshotStorageConfig({ sdk: { baseStorage: BASE_STORAGE }, env: {} });
 		assert.deepEqual(
 			[resolved.baseStorage, resolved.baseStorageType, resolved.baseStorageSource],
-			[BASE_STORAGE, "local", "sdk"],
+			[BASE_STORAGE, "azure", "sdk"],
 		);
 		const unset = resolveSnapshotStorageConfig({ env: {} });
 		assert.equal("baseStorage" in unset, false);

@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
 import {
 	checkoutBaseRepository,
@@ -292,7 +292,7 @@ describe("a base checkout that can't fetch", () => {
 
 describe("paths the image's filesystem would store as one name", () => {
 	const commitOf = (url: string, env: NodeJS.ProcessEnv): string =>
-		git(join(new URL(url).pathname), env, ["rev-parse", "main"]);
+		git(fileURLToPath(url), env, ["rev-parse", "main"]);
 
 	test("are refused before checkout, naming every pair and what they differ in", async () => {
 		const files = ["README.md", "readme.md", "Docs/a.txt", "docs/b.txt", "caf\u00e9.txt", "cafe\u0301.txt"];
@@ -353,23 +353,36 @@ describe("paths the image's filesystem would store as one name", () => {
 		);
 	});
 
-	test("are checked out as they are where the filesystem keeps them apart", async () => {
-		const repo = makeBareRepoWithFiles(["README.md", "readme.md"]);
-		const dir = emptyMountedVolume();
-		await checkoutBaseRepository({
-			dir,
-			repoUrl: repo.url,
-			originUrl: repo.url,
-			env: withGitSettings(repo.env, { "core.ignorecase": "false", "core.precomposeunicode": "false" }),
-		});
-		assert.deepEqual(
-			readdirSync(dir)
-				.filter((name) => name !== ".git")
-				.sort(),
-			["README.md", "readme.md"],
-		);
-	});
+	test.skipIf(!keepsLetterCaseApart(tmpdir()))(
+		"are checked out as they are where the filesystem keeps them apart (not on a case-insensitive temp folder)",
+		async () => {
+			const repo = makeBareRepoWithFiles(["README.md", "readme.md"]);
+			const dir = emptyMountedVolume();
+			await checkoutBaseRepository({
+				dir,
+				repoUrl: repo.url,
+				originUrl: repo.url,
+				env: withGitSettings(repo.env, { "core.ignorecase": "false", "core.precomposeunicode": "false" }),
+			});
+			assert.deepEqual(
+				readdirSync(dir)
+					.filter((name) => name !== ".git")
+					.sort(),
+				["README.md", "readme.md"],
+			);
+		},
+	);
 });
+
+function keepsLetterCaseApart(folder: string): boolean {
+	const probe = mkdtempSync(join(folder, "atomic-case-probe-"));
+	try {
+		writeFileSync(join(probe, "name"), "");
+		return !existsSync(join(probe, "NAME"));
+	} finally {
+		rmSync(probe, { recursive: true, force: true });
+	}
+}
 
 describe("folders an operating system makes at the root of a volume", () => {
 	test("are macOS's and Windows' own, and Linux makes none", () => {
