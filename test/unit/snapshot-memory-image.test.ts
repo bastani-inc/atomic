@@ -28,6 +28,7 @@ import {
 	restoreMemoryImage,
 	saveMemoryImage,
 } from "../../packages/coding-agent/src/core/snapshots/memory-image.js";
+import { makeMemoryFilesFolder, memoryFilesRoot, removeMemoryFilesFolders } from "../helpers/memory-files-folder.js";
 import { createSnapshotSandbox, removeSnapshotSandboxes } from "../helpers/snapshot-image-fixtures.js";
 
 const openFds: number[] = [];
@@ -35,6 +36,7 @@ const openFds: number[] = [];
 afterEach(() => {
 	for (const fd of openFds.splice(0)) closeSync(fd);
 	removeSnapshotSandboxes();
+	removeMemoryFilesFolders();
 });
 
 /** The memory files in `dir` as a mount helper's sleep checkpoint hands them over: open descriptors and their lengths. */
@@ -71,10 +73,12 @@ function keyFile(dir: string, name: string, fill?: number): string {
 	return path;
 }
 
-/** A virtual machine's snapshot folder: a sparse memory file with a few data runs and a trailing hole, and two small files. */
-function memoryFolder(root: string): { dir: string; memory: Buffer } {
-	const dir = join(root, "vm-snapshot");
-	mkdirSync(dir, { mode: 0o700 });
+/**
+ * A virtual machine's snapshot folder: a sparse memory file with a few data runs and a trailing hole, and two small
+ * files, on a file system Atomic reads memory files from ({@link memoryFilesRoot}).
+ */
+function memoryFolder(): { dir: string; memory: Buffer } {
+	const dir = makeMemoryFilesFolder("atomic-vm-snapshot-");
 	chmodSync(dir, 0o700);
 	const memoryPath = join(dir, "memory-ranges");
 	const memory = Buffer.alloc(40 * MiB);
@@ -147,10 +151,11 @@ describe("memory image keys", () => {
 	});
 });
 
-describe.skipIf(!onLinux)("saving and restoring a memory image", () => {
+// Memory files need tmpfs, ext4 or XFS (memoryFilesRoot): where there is none, as in an overlayfs container, these skip.
+describe.skipIf(memoryFilesRoot === undefined)("saving and restoring a memory image", () => {
 	test("brings every file back byte for byte, holes as holes, from objects only under the image's prefix", async () => {
 		const sandbox = createSnapshotSandbox();
-		const { dir, memory } = memoryFolder(sandbox.root);
+		const { dir, memory } = memoryFolder();
 		const store = await storeAt(sandbox.storeDir);
 		const keys = await loadMemoryImageKeys(keyFile(sandbox.root, "memory.key"), { env: {} });
 		const snapshotId = newMemorySnapshotId();
@@ -200,7 +205,7 @@ describe.skipIf(!onLinux)("saving and restoring a memory image", () => {
 
 	test("refuses a restore under another key, naming both key IDs, and leaves no folder", async () => {
 		const sandbox = createSnapshotSandbox();
-		const { dir } = memoryFolder(sandbox.root);
+		const { dir } = memoryFolder();
 		const store = await storeAt(sandbox.storeDir);
 		const keys = await loadMemoryImageKeys(keyFile(sandbox.root, "a.key"), { env: {} });
 		const other = await loadMemoryImageKeys(keyFile(sandbox.root, "b.key"), { env: {} });
@@ -215,7 +220,7 @@ describe.skipIf(!onLinux)("saving and restoring a memory image", () => {
 
 	test("refuses an image bound to another generation or disk snapshot, and leaves no folder", async () => {
 		const sandbox = createSnapshotSandbox();
-		const { dir } = memoryFolder(sandbox.root);
+		const { dir } = memoryFolder();
 		const store = await storeAt(sandbox.storeDir);
 		const keys = await loadMemoryImageKeys(keyFile(sandbox.root, "a.key"), { env: {} });
 		const snapshotId = newMemorySnapshotId();
@@ -235,7 +240,7 @@ describe.skipIf(!onLinux)("saving and restoring a memory image", () => {
 
 	test("refuses a chunk moved to another place in the image, or from another image, and leaves no folder", async () => {
 		const sandbox = createSnapshotSandbox();
-		const { dir } = memoryFolder(sandbox.root);
+		const { dir } = memoryFolder();
 		const store = await storeAt(sandbox.storeDir);
 		const keys = await loadMemoryImageKeys(keyFile(sandbox.root, "a.key"), { env: {} });
 		const first = newMemorySnapshotId();
@@ -278,7 +283,7 @@ describe.skipIf(!onLinux)("saving and restoring a memory image", () => {
 
 	test("deleting one image's prefix removes all of it and nothing of an image whose ID starts the same way", async () => {
 		const sandbox = createSnapshotSandbox();
-		const { dir } = memoryFolder(sandbox.root);
+		const { dir } = memoryFolder();
 		const store = await storeAt(sandbox.storeDir);
 		const keys = await loadMemoryImageKeys(keyFile(sandbox.root, "a.key"), { env: {} });
 		const dropped = `mem-${"a".repeat(31)}0`;
@@ -316,7 +321,7 @@ describe.skipIf(!onLinux)("saving and restoring a memory image", () => {
 
 	test("refuses to save over an ID that already has objects, writing nothing", async () => {
 		const sandbox = createSnapshotSandbox();
-		const { dir } = memoryFolder(sandbox.root);
+		const { dir } = memoryFolder();
 		const store = await storeAt(sandbox.storeDir);
 		const keys = await loadMemoryImageKeys(keyFile(sandbox.root, "a.key"), { env: {} });
 		const snapshotId = newMemorySnapshotId();
@@ -332,7 +337,7 @@ describe.skipIf(!onLinux)("saving and restoring a memory image", () => {
 
 	test("refuses a restore into a folder that exists", async () => {
 		const sandbox = createSnapshotSandbox();
-		const { dir } = memoryFolder(sandbox.root);
+		const { dir } = memoryFolder();
 		const store = await storeAt(sandbox.storeDir);
 		const keys = await loadMemoryImageKeys(keyFile(sandbox.root, "a.key"), { env: {} });
 		const snapshotId = newMemorySnapshotId();
@@ -347,7 +352,7 @@ describe.skipIf(!onLinux)("saving and restoring a memory image", () => {
 
 	test("refuses a restore into a folder another account could swap out, making nothing", async () => {
 		const sandbox = createSnapshotSandbox();
-		const { dir } = memoryFolder(sandbox.root);
+		const { dir } = memoryFolder();
 		const store = await storeAt(sandbox.storeDir);
 		const keys = await loadMemoryImageKeys(keyFile(sandbox.root, "a.key"), { env: {} });
 		const snapshotId = newMemorySnapshotId();
@@ -358,13 +363,14 @@ describe.skipIf(!onLinux)("saving and restoring a memory image", () => {
 		const into = join(shared, "restored.memory");
 		const error = await refusalOf(restoreMemoryImage({ store, into, keys, snapshotId, binding: BINDING }));
 		assert.equal(error?.code, "state-folder-not-private");
-		assert.match(error?.message ?? "", /other accounts can write it/u);
+		// On overlayfs the check finds the same mode on the layer folder behind it, and names that one.
+		assert.match(error?.message ?? "", /other accounts can (write it|add entries to the overlay layer folder)/u);
 		assert.equal(existsSync(into), false);
 	});
 
 	test("writes only into the folder it made: one swapped in at its path gets nothing, and the restore refuses", async () => {
 		const sandbox = createSnapshotSandbox();
-		const { dir } = memoryFolder(sandbox.root);
+		const { dir } = memoryFolder();
 		const saved = await storeAt(sandbox.storeDir);
 		const keys = await loadMemoryImageKeys(keyFile(sandbox.root, "a.key"), { env: {} });
 		const snapshotId = newMemorySnapshotId();
@@ -408,7 +414,7 @@ describe.skipIf(!onLinux)("saving and restoring a memory image", () => {
 	});
 });
 
-describe.skipIf(!onLinux)("a memory file the helper hands over", () => {
+describe.skipIf(memoryFilesRoot === undefined)("a memory file the helper hands over", () => {
 	const refusals: readonly {
 		readonly name: string;
 		readonly files: (dir: string) => readonly MountHelperMemoryFile[];
@@ -444,7 +450,7 @@ describe.skipIf(!onLinux)("a memory file the helper hands over", () => {
 	for (const refusal of refusals) {
 		test(`is refused ${refusal.name}, before anything is stored`, async () => {
 			const sandbox = createSnapshotSandbox();
-			const { dir } = memoryFolder(sandbox.root);
+			const { dir } = memoryFolder();
 			const store = await storeAt(sandbox.storeDir);
 			const keys = await loadMemoryImageKeys(keyFile(sandbox.root, "a.key"), { env: {} });
 			const error = await refusalOf(
