@@ -885,4 +885,46 @@ describe("snapshot state folders are private to this account", () => {
 			assert.match(wdacRefusal.message, /can change the permissions of the folder/u);
 		},
 	);
+
+	test.skipIf(posix)(
+		"on Windows, an existing extended-length local imageDir is accepted while a writable ancestor or extended UNC share is refused",
+		async () => {
+			const base = realpathSync(tempRoot());
+			const imageDir = join(base, "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			await writeChainMarker(stateDir, marker(imageDir));
+			const extendedImageDir = `\\\\?\\${imageDir}`;
+			const extendedStateDir = `\\\\?\\${stateDir}`;
+			const lowercaseDriveImageDir = `\\\\?\\${imageDir[0]!.toLowerCase()}${imageDir.slice(1)}`;
+			assert.equal(await assertPrivateStateFolder(extendedImageDir), true);
+			assert.equal(await assertPrivateStateFolder(lowercaseDriveImageDir), true);
+			assert.equal((await readChainMarker(extendedStateDir))?.chain, "c1");
+
+			// A writable-by-others ancestor under \\?\ is still refused, keeping the \\?\ prefix on that ancestor.
+			const shared = join(base, "shared");
+			mkdirSync(shared);
+			const sharedImageDir = join(shared, "images");
+			const sharedStateDir = worktreeStateDir(sharedImageDir, WORKTREE_ID);
+			await writeChainMarker(sharedStateDir, marker(sharedImageDir));
+			const system32 = windowsSystem32();
+			assert.ok(system32 !== undefined, "Windows System32 folder was not found");
+			execFileSync(join(system32, "icacls.exe"), [shared, "/grant", "*S-1-5-32-545:(OI)(CI)M"], {
+				windowsHide: true,
+			});
+			const extendedShared = `\\\\?\\${shared}`;
+			const refusal = refusalOf(
+				await refusalFrom(assertPrivateStateFolder(`\\\\?\\${sharedImageDir}`)),
+				extendedShared,
+			);
+			assert.match(
+				refusal.message,
+				/another account or group \(BUILTIN\\Users, S-1-5-32-545\) can rename or delete the folder/u,
+			);
+
+			// Extended-length UNC paths are still refused as network shares before touching the network.
+			const uncImageDir = "\\\\?\\UNC\\atomic-test.invalid\\share\\images";
+			const uncRefusal = refusalOf(await refusalFrom(assertPrivateStateFolder(uncImageDir)), uncImageDir);
+			assert.match(uncRefusal.message, /because it is on a network share/u);
+		},
+	);
 });
