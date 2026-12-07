@@ -133,7 +133,15 @@ export class SnapshotVerifiedMemo {
 				if (listed.isSymbolicLink() || !listed.isFile() || listed.dev !== opened.dev || listed.ino !== opened.ino)
 					return false;
 			}
-			const raw = await handle.readFile({ encoding: "utf8" });
+			const buf = Buffer.allocUnsafe(MAX_MEMO_FILE_BYTES + 1);
+			let totalRead = 0;
+			while (totalRead < buf.length) {
+				const { bytesRead } = await handle.read(buf, totalRead, buf.length - totalRead, totalRead);
+				if (bytesRead === 0) break;
+				totalRead += bytesRead;
+			}
+			if (totalRead > MAX_MEMO_FILE_BYTES) return false;
+			const raw = buf.toString("utf8", 0, totalRead);
 			const parsed = JSON.parse(raw) as Partial<VerifiedMemoRecord>;
 			if (
 				parsed.version === 2 &&
