@@ -42,6 +42,8 @@ const CHAIN_A = {
 	partition127: "6d27ffea-a73e-4aae-8034-cb7662ea6334",
 };
 const TARGET = chainVhdxIdentity("chain-a");
+/** A VHDX log GUID: a header that names one has log entries that weren't written back. */
+const LOG_GUID = "1b4e28ba-2fa1-11d2-883f-0016d3cca427";
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -248,8 +250,28 @@ describe("a VHDX whose disk identity can't be set is refused, and left as it was
 		});
 	}
 
+	// MS-VHDX section 2.2.2 names no current header when both carry the same sequence number. The fixture's headers
+	// always differ in their write GUIDs.
+	for (const [what, change] of [
+		["", () => {}],
+		[", the second with a VHDX log that holds changes", (h: Buffer) => writeGuid(h, 48, LOG_GUID)],
+	] as const) {
+		test(`two different VHDX headers with the same sequence number${what}`, async () => {
+			const path = fixture();
+			changeVhdxHeader(path, 1, (h) => {
+				h.writeBigUInt64LE(2n, 8);
+				change(h);
+			});
+
+			await refusedAsDamaged(
+				path,
+				"its two VHDX headers have the same sequence number but differ, so Atomic can't tell which is current.",
+			);
+		});
+	}
+
 	test("a VHDX log that holds changes, with what to do about it", async () => {
-		const path = fixture({ logGuid: "1b4e28ba-2fa1-11d2-883f-0016d3cca427" });
+		const path = fixture({ logGuid: LOG_GUID });
 		const before = sha256(path);
 
 		const error = await refusal(setVhdxIdentity(path, TARGET));
@@ -393,12 +415,39 @@ describe("a VHDX whose structures are damaged but recoverable gets the identity"
 		assert.equal(rewritten.readBigUInt64LE(8), 2n, "the next sequence number after the other header's 1");
 	});
 
-	test("from the header with the higher sequence number", async () => {
+	for (const [current, other] of [
+		[0, 1],
+		[1, 0],
+	] as const) {
+		test(`from the header with the higher sequence number in slot ${current}, writing the next one over the other`, async () => {
+			const path = fixture();
+			changeVhdxHeader(path, current, (h) => h.writeBigUInt64LE(5n, 8));
+			// Taken as current, the other header would refuse: its log holds changes.
+			changeVhdxHeader(path, other, (h) => {
+				h.writeBigUInt64LE(4n, 8);
+				writeGuid(h, 48, LOG_GUID);
+			});
+			const kept = readBytes(path, FIXTURE_OFFSETS.headers[current], 4 * KiB);
+
+			await givesChainAToEachCopy(path);
+
+			assert.ok(readBytes(path, FIXTURE_OFFSETS.headers[current], 4 * KiB).equals(kept));
+			const next = readBytes(path, FIXTURE_OFFSETS.headers[other], 4 * KiB);
+			assert.equal(next.readBigUInt64LE(8), 6n);
+			assert.equal(readGuid(next, 48), readGuid(kept, 48), "the log GUID of the current header");
+		});
+	}
+
+	test("from either of two byte-identical headers, as Disk2VHD writes them, replacing one and keeping the other", async () => {
 		const path = fixture();
-		changeVhdxHeader(path, 1, (h) => h.writeBigUInt64LE(3n, 8));
-		changeVhdxHeader(path, 0, (h) => writeGuid(h, 48, "1b4e28ba-2fa1-11d2-883f-0016d3cca427"));
+		const first = readBytes(path, FIXTURE_OFFSETS.headers[0], 4 * KiB);
+		writeBytes(path, FIXTURE_OFFSETS.headers[1], first);
 
 		await givesChainAToEachCopy(path);
+
+		const headers = FIXTURE_OFFSETS.headers.map((at) => readBytes(path, at, 4 * KiB));
+		assert.equal(headers.filter((h) => h.equals(first)).length, 1, "one header is as it was");
+		assert.deepEqual(headers.map((h) => h.readBigUInt64LE(8)).sort(), [2n, 3n]);
 	});
 
 	test("writing new file and data write GUIDs into the header it adds", async () => {

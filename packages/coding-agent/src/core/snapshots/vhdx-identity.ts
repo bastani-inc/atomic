@@ -226,6 +226,15 @@ async function readLayout(handle: FileHandle, imagePath: string): Promise<VhdxLa
 		if (header) headers.push(header);
 	}
 	if (headers.length === 0) throw identityError(imagePath, "neither VHDX header is valid.");
+	// MS-VHDX names no current header when both carry the same sequence number. Disk2VHD writes two identical headers,
+	// which are read as one.
+	const [first, second] = headers;
+	if (second !== undefined && second.sequence === first!.sequence && !second.bytes.equals(first!.bytes)) {
+		throw identityError(
+			imagePath,
+			"its two VHDX headers have the same sequence number but differ, so Atomic can't tell which is current.",
+		);
+	}
 	const current = headers.reduce((a, b) => (b.sequence > a.sequence ? b : a));
 	if (!isZeroGuid(current.bytes, 48)) {
 		throw new SnapshotError({
