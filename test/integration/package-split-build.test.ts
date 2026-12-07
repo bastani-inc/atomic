@@ -9,6 +9,7 @@ import * as fs from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterAll, test } from "vitest";
+import { GATE_FILE_MARK } from "../../packages/coding-agent/scripts/in-place-update-gate.mjs";
 import { parseNpmPackOutput } from "../helpers/npm-pack.js";
 import {
 	compiledPackage,
@@ -496,6 +497,125 @@ test(
 		assert.ok(recorded.has("dist/_shared/p0-cli-GUFK7TPN.js"));
 
 		assert.deepEqual(split(kept, recorded), split(unnamed, recorded));
+	},
+	LAYOUT_TIMEOUT_MS,
+);
+
+type ReleaseRecord = {
+	version: string;
+	packages: { "@bastani/atomic": { lazy: Record<string, string[]>; files: Record<string, string[]> } };
+};
+
+/** Adds on-demand imports of `paths` (with the names each exported) to `build`'s record of `version`. */
+function recordOnDemandImports(build: string, version: string, paths: Record<string, string[]>): void {
+	const file = join(build, "in-place-update", `${version}.json`);
+	const record = JSON.parse(fs.readFileSync(file, "utf8")) as ReleaseRecord;
+	for (const [path, names] of Object.entries(paths)) {
+		record.packages["@bastani/atomic"].lazy[`@bastani/atomic:${path}`] = [];
+		record.packages["@bastani/atomic"].files[path] = names;
+	}
+	fs.writeFileSync(file, JSON.stringify(record));
+}
+
+/** Declares `paths` retired in `build`'s `in-place-update/retired.json`. */
+function retire(build: string, paths: string[]): void {
+	const file = join(build, "in-place-update", "retired.json");
+	const retired = JSON.parse(fs.readFileSync(file, "utf8")) as { modules: Record<string, Record<string, string>> };
+	for (const path of paths) retired.modules["@bastani/atomic"][path] = "Removed for a test.";
+	fs.writeFileSync(file, JSON.stringify(retired));
+}
+
+test(
+	"a release that imports a retired module on demand meets a gate there that tells it to restart, unless it guards its own imports",
+	() => {
+		const { nodeModules } = installedLayout();
+		const build = join(dirname(nodeModules), "retired-modules");
+		compiledPackage(build);
+		// 0.10.4 imports a module by its own path and another by the path of its code; 0.10.5 guards its own imports.
+		recordOnDemandImports(build, "0.10.4", {
+			"dist/core/retired-probe.js": ["retiredValue", "default"],
+			"dist/core/retired-alias.impl.js": ["aliasValue"],
+		});
+		const guarded = JSON.parse(
+			fs.readFileSync(join(build, "in-place-update", "0.10.4.json"), "utf8"),
+		) as ReleaseRecord;
+		guarded.version = "0.10.5";
+		guarded.packages["@bastani/atomic"].lazy["@bastani/atomic:dist/core/retired-guarded.js"] = [];
+		fs.writeFileSync(join(build, "in-place-update", "0.10.5.json"), JSON.stringify(guarded));
+		retire(build, ["dist/core/retired-probe.js", "dist/core/retired-alias.js", "dist/core/retired-guarded.js"]);
+
+		const split = spawnSync(process.execPath, [join(build, "scripts", "split-dist.mjs")], { encoding: "utf8" });
+		assert.equal(split.status, 0, split.stderr);
+
+		assert.ok(!fs.existsSync(join(build, "dist", "core", "retired-guarded.js")), "a guarded release gets no file");
+		for (const path of ["core/retired-probe.js", "core/retired-alias.impl.js"]) {
+			assert.ok(fs.existsSync(join(build, "dist", `${path}.map`)), `${path} has its source map`);
+			// The checks that read dist skip a gate by its first line: it says the build wrote it.
+			assert.ok(
+				fs.readFileSync(join(build, "dist", path), "utf8").startsWith(GATE_FILE_MARK),
+				`${path} is marked a gate`,
+			);
+		}
+		// The earlier release's code imports the names it recorded: they link, and loading the file says to restart.
+		const imported = spawnSync(
+			process.execPath,
+			[
+				"--input-type=module",
+				"--eval",
+				`for (const [file, imports] of [
+					["core/retired-probe.js", "import probe, { retiredValue } from"],
+					["core/retired-alias.impl.js", "import { aliasValue } from"],
+				]) {
+					const url = ${JSON.stringify(pathToFileURL(join(build, "dist")).href)} + "/" + file;
+					const importer = "data:text/javascript," + encodeURIComponent(imports + " " + JSON.stringify(url) + ";");
+					try {
+						await import(importer);
+						process.stdout.write(file + ": loaded\\n");
+					} catch (error) {
+						process.stdout.write(file + ": " + error.constructor.name + ": " + error.message + "\\n");
+					}
+				}`,
+			],
+			{ encoding: "utf8" },
+		);
+		assert.equal(imported.status, 0, imported.stderr);
+		const lines = imported.stdout.trim().split("\n");
+		assert.equal(lines.length, 2, imported.stdout);
+		for (const line of lines)
+			assert.match(
+				line,
+				/^core\/retired-[a-z.]+\.js: Error: atomic was updated to .+ while this session was running; restart it to keep using /,
+			);
+	},
+	LAYOUT_TIMEOUT_MS,
+);
+
+test(
+	"the split stops when an earlier release imports a module on demand that this package neither has nor retired",
+	() => {
+		const { nodeModules } = installedLayout();
+		const split = (name: string, path: string) => {
+			const build = join(dirname(nodeModules), name);
+			compiledPackage(build);
+			recordOnDemandImports(build, "0.10.4", { [path]: ["value"] });
+			return spawnSync(process.execPath, [join(build, "scripts", "split-dist.mjs")], { encoding: "utf8" });
+		};
+		const byPath = split("missing-module", "dist/core/never-was.js");
+		assert.notEqual(byPath.status, 0);
+		assert.ok(
+			byPath.stderr.includes(
+				"split-dist: 0.10.4 imports dist/core/never-was.js on demand, and no module of this package compiles to it; keep a module at that path or declare dist/core/never-was.js in in-place-update/retired.json",
+			),
+			byPath.stderr,
+		);
+		const byCodePath = split("missing-module-code", "dist/core/never-was.code.js");
+		assert.notEqual(byCodePath.status, 0);
+		assert.ok(
+			byCodePath.stderr.includes(
+				"split-dist: 0.10.4 imports dist/core/never-was.code.js on demand, and no module of this package compiles to dist/core/never-was.js; keep a module at that path or declare dist/core/never-was.js in in-place-update/retired.json",
+			),
+			byCodePath.stderr,
+		);
 	},
 	LAYOUT_TIMEOUT_MS,
 );
