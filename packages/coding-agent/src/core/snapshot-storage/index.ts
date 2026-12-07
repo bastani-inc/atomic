@@ -117,6 +117,7 @@ export {
 	md5Base64Bytes,
 	md5HexBytes,
 	md5RawBytes,
+	objectStored,
 	parseHttpDate,
 	readByteSourceToBuffer,
 	readFileByteRange,

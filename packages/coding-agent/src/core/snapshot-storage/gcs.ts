@@ -71,6 +71,7 @@ import {
 	readByteSourceToBuffer,
 	readRangedBody,
 	sha256Bytes,
+	storedByFirstByte,
 	writeStreamToFileAtomic,
 } from "./stream-utils.js";
 import {
@@ -1644,6 +1645,10 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 			if (error instanceof SnapshotStoreError && error.code === "not-found") return undefined;
 			throw error;
 		}
+	}
+
+	async exists(key: string, options?: { readonly signal?: AbortSignal }): Promise<boolean> {
+		return await storedByFirstByte(this, key, options?.signal);
 	}
 
 	async head(key: string, options?: { readonly signal?: AbortSignal }): Promise<SnapshotObjectMeta | undefined> {

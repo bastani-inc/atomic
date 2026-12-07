@@ -188,6 +188,12 @@ export interface SnapshotObjectStore {
 		options: SnapshotPutIfAbsentOptions,
 	): Promise<SnapshotPutIfAbsentResult>;
 	head(key: string, options?: { readonly signal?: AbortSignal }): Promise<SnapshotObjectMeta | undefined>;
+	/**
+	 * Whether the object `key` is stored, as the storage itself answers, never a local cache. A store over HTTP asks
+	 * with a GET of the object's first byte: its connection is kept for the next request, where one a HEAD used is
+	 * closed. A store without it is asked `head` instead.
+	 */
+	exists?(key: string, options?: { readonly signal?: AbortSignal }): Promise<boolean>;
 	get(key: string, options?: SnapshotGetOptions): Promise<Uint8Array | undefined>;
 	getToFile(key: string, destPath: string, options?: SnapshotGetToFileOptions): Promise<boolean>;
 	listPage(prefix: string, options?: SnapshotListOptions): Promise<SnapshotListPage>;

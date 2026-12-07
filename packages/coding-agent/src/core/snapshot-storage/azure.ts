@@ -76,6 +76,7 @@ import {
 	readByteSourceToBuffer,
 	readRangedBody,
 	sha256Bytes,
+	storedByFirstByte,
 	writeStreamToFileAtomic,
 } from "./stream-utils.js";
 import {
@@ -1918,6 +1919,10 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				throw explained;
 		}
 		throw error;
+	}
+
+	async exists(key: string, options?: { readonly signal?: AbortSignal }): Promise<boolean> {
+		return await storedByFirstByte(this, key, options?.signal);
 	}
 
 	async head(key: string, options?: { readonly signal?: AbortSignal }): Promise<SnapshotObjectMeta | undefined> {

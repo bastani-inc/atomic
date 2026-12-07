@@ -41,7 +41,7 @@ import {
 	SnapshotStoreError,
 } from "./errors.js";
 import { LocalSnapshotObjectStore } from "./local.js";
-import { readByteSourceToBuffer, sha256Bytes, writeStreamToFileAtomic } from "./stream-utils.js";
+import { objectStored, readByteSourceToBuffer, sha256Bytes, writeStreamToFileAtomic } from "./stream-utils.js";
 import {
 	assertSha256Hex,
 	type CompareAndSwapHeadOptions,
@@ -991,6 +991,12 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		// Collection reads a well-formed keyed name's metadata; every other name is checked as for a read.
 		if (!(key.startsWith(KEYED_DATA_OBJECT_PREFIX) && isDataObjectKey(key))) this.refuseStoredName(key, "head");
 		return this.inner.head(this.storedObjectKey(key), options);
+	}
+
+	async exists(key: string, options?: { readonly signal?: AbortSignal }): Promise<boolean> {
+		// Whether the object is stored under its name here: one byte of an envelope says nothing it could be wrong about.
+		if (!(key.startsWith(KEYED_DATA_OBJECT_PREFIX) && isDataObjectKey(key))) this.refuseStoredName(key, "exists");
+		return await objectStored(this.inner, this.storedObjectKey(key), options);
 	}
 
 	async get(key: string, options?: SnapshotGetOptions): Promise<Uint8Array | undefined> {

@@ -73,6 +73,7 @@ import {
 	readRangedBody,
 	type SourceChunk,
 	sha256Bytes,
+	storedByFirstByte,
 	stripEtagQuotes,
 	writeStreamToFileAtomic,
 } from "./stream-utils.js";
@@ -3050,6 +3051,10 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 
 	async head(key: string, options?: { readonly signal?: AbortSignal }): Promise<SnapshotObjectMeta | undefined> {
 		return surfacePresignFailure(this.headOperation(key, options));
+	}
+
+	async exists(key: string, options?: { readonly signal?: AbortSignal }): Promise<boolean> {
+		return await storedByFirstByte(this, key, options?.signal);
 	}
 
 	private async headOperation(

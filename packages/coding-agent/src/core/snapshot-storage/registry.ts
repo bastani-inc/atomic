@@ -18,6 +18,7 @@ import { SnapshotConfigError, type SnapshotConfigSource } from "./errors.js";
 import { GcsSnapshotObjectStore } from "./gcs.js";
 import { LocalSnapshotObjectStore, type LocalSnapshotStoreKey } from "./local.js";
 import { S3SnapshotObjectStore } from "./s3.js";
+import { objectStored } from "./stream-utils.js";
 import {
 	type OpenSnapshotObjectStoreOptions,
 	type SnapshotObjectStore,
@@ -218,6 +219,10 @@ class KeylessBaseStore implements SnapshotObjectStore {
 
 	head(...args: Parameters<SnapshotObjectStore["head"]>) {
 		return this.inner.head(...args);
+	}
+
+	exists(key: string, options?: { readonly signal?: AbortSignal }) {
+		return objectStored(this.inner, key, options);
 	}
 
 	get(...args: Parameters<SnapshotObjectStore["get"]>) {

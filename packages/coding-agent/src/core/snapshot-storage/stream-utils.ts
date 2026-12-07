@@ -13,7 +13,7 @@ import { sleepFor } from "@bastani/atomic-timers";
 import { createModuleRequire } from "../../utils/module-require.js";
 import { loadNativeBlockdiff } from "../snapshots/native-blockdiff.js";
 import { SnapshotStoreError } from "./errors.js";
-import { assertSha256Hex, type SnapshotByteSource } from "./types.js";
+import { assertSha256Hex, type SnapshotByteSource, type SnapshotObjectStore } from "./types.js";
 
 const STREAM_BUFFER_BYTES = 256 * 1024;
 
@@ -1141,4 +1141,42 @@ export async function readRangedBody(
 		offset += part.byteLength;
 	}
 	return out;
+}
+
+/**
+ * Whether `store` holds the object `key`, asked with a GET of its first byte (`Range: bytes=0-0`), which reads one
+ * byte and keeps the connection for the next request. An answer that isn't that byte says nothing sure about the
+ * object, so then the object's HEAD answers: a refusal of the range (HTTP 416), from an empty object or from something
+ * on the way that doesn't take ranges, or an answer that ignored the range or doesn't match it, which the ranged read
+ * refuses as `corrupt` before reading more of it.
+ */
+export async function storedByFirstByte(
+	store: Pick<SnapshotObjectStore, "get" | "head">,
+	key: string,
+	signal?: AbortSignal,
+): Promise<boolean> {
+	try {
+		return (
+			(await store.get(key, {
+				range: { start: 0, endInclusive: 0 },
+				...(signal !== undefined ? { signal } : {}),
+			})) !== undefined
+		);
+	} catch (error) {
+		if (error instanceof SnapshotStoreError && (error.statusCode === 416 || error.code === "corrupt")) {
+			return (await store.head(key, signal !== undefined ? { signal } : undefined)) !== undefined;
+		}
+		throw error;
+	}
+}
+
+/** Whether `store` holds the object `key`: its own `exists` when it has one, else its `head`. */
+export async function objectStored(
+	store: Pick<SnapshotObjectStore, "exists" | "head">,
+	key: string,
+	options?: { readonly signal?: AbortSignal },
+): Promise<boolean> {
+	return store.exists !== undefined
+		? await store.exists(key, options)
+		: (await store.head(key, options)) !== undefined;
 }
