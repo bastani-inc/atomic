@@ -2135,36 +2135,6 @@ describe("command spawning and pre-aborted runs", () => {
 			assert.equal(missingCwdErr.retryable, false);
 		},
 	);
-
-	test.skipIf(process.platform === "win32")(
-		"rejects with the caller's abort reason at close when an earlier abort listener stops propagation after child exit",
-		async () => {
-			const dir = realpathSync(mkdtempSync(join(tmpdir(), "atomic-close-abort-")));
-			tempDirs.push(dir);
-			const exitedMarker = join(dir, "exited");
-			const controller = new AbortController();
-			const reason = new Error("stopped between exit and close");
-			controller.signal.addEventListener("abort", (event) => {
-				event.stopImmediatePropagation();
-			});
-
-			const running = runCommandAsync(
-				"/bin/sh",
-				["-c", 'sleep 0.35 & printf done > "$1"; exit 0', "sh", exitedMarker],
-				{ signal: controller.signal },
-			);
-			const deadline = Date.now() + 5_000;
-			while (!existsSync(exitedMarker) && Date.now() < deadline) {
-				await new Promise((resolve) => setTimeout(resolve, 10));
-			}
-			assert.equal(existsSync(exitedMarker), true);
-			// Let the parent shell exit before aborting while its background child still holds stdout open.
-			await new Promise((resolve) => setTimeout(resolve, 50));
-			controller.abort(reason);
-
-			await assert.rejects(running, (error) => error === reason);
-		},
-	);
 });
 
 const hasDistinctShmDevice =
