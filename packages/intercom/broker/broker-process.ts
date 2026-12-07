@@ -339,6 +339,8 @@ export async function stopWindowsProcess(
 		commandPath: powershellPath,
 		preferCommandDir: true,
 		timeoutMs: cwdBudgetMs,
+		// The stop starts only within WINDOWS_STOP_START_MS.
+		hardDeadline: true,
 	});
 	if (performance.now() - entered >= WINDOWS_STOP_START_MS) return;
 	await new Promise<void>((resolve) => {
