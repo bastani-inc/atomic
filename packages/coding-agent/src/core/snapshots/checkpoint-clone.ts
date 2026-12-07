@@ -474,7 +474,7 @@ export async function keepCheckpointClone(
 	staged: StagedCheckpoint,
 	head: CheckpointHead,
 	imagePath: string,
-	lowerLayersCheckedAt: string,
+	lowerLayersCheckedAt?: string,
 ): Promise<void> {
 	const file = basename(staged.path);
 	if (
@@ -535,7 +535,7 @@ export async function keepCheckpointClone(
 		parent: file,
 		parentStamp: serializeKeptCopyIdentity(parentId),
 		idle: file,
-		lowerLayersCheckedAt,
+		...(lowerLayersCheckedAt !== undefined ? { lowerLayersCheckedAt } : {}),
 	});
 	await removeClonesExcept(stateDir, [file]);
 }
@@ -580,7 +580,7 @@ export async function advanceKeptCopy(options: {
 	/** The base image's SHA-256, which a new copy checks the base against as it reads it. */
 	readonly baseRawSha256: string;
 	/** When every chunk of `head`'s layers was last known to be in storage (see `keptLowerLayersCheckedAt`). */
-	readonly lowerLayersCheckedAt: string;
+	readonly lowerLayersCheckedAt?: string;
 	readonly signal?: AbortSignal;
 }): Promise<KeptCopyAdvance> {
 	const { stateDir } = options;
@@ -684,7 +684,7 @@ export async function advanceKeptCopy(options: {
 			parent: file,
 			parentStamp: serializeKeptCopyIdentity(writtenIdentity),
 			idle: file,
-			lowerLayersCheckedAt: options.lowerLayersCheckedAt,
+			...(options.lowerLayersCheckedAt !== undefined ? { lowerLayersCheckedAt: options.lowerLayersCheckedAt } : {}),
 		});
 		await removeClonesExcept(stateDir, [file]);
 		return { kept: true };

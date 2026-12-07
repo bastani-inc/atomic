@@ -6,11 +6,13 @@ import {
 	closeSync,
 	copyFileSync,
 	existsSync,
+	constants as fsConstants,
 	mkdirSync,
 	mkdtempSync,
 	openSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	statSync,
 	unlinkSync,
@@ -1625,33 +1627,136 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		const t = await setUp("atomic-head-unflushed-xfs-");
 		const wt = t.mount("wt-head-unflushed");
 		await t.init(wt, "head-unflushed");
+
+		// 1. Right after init (gen 0), no checkpoint clone is bound yet and init recorded a real file listing:
+		//    clean mounted worktree reports saved: true from its recorded listing, and an unflushed page-cache
+		//    write reports saved: false immediately (never trusting stale imageStamp).
+		const initClean = await snapshotHead({ cwd: wt, chain: "head-unflushed", ...t.a.common });
+		assert.equal(initClean.saved, true, JSON.stringify(initClean));
+
+		writeFileSync(join(wt, "unflushed-init.txt"), "dirty-in-page-cache\n");
+		const initDirty = await snapshotHead({ cwd: wt, chain: "head-unflushed", ...t.a.common });
+		assert.equal(initDirty.saved, false, "unflushed mounted write must report saved: false without checkpoint.json");
+		rmSync(join(wt, "unflushed-init.txt"), { force: true });
+
+		// 2. Save gen 1 on reflink XFS (skips worktreeListingDigest) and drop checkpoint.json: with neither a
+		//    verified checkpoint clone nor a recorded listing, mounted snapshotHead must report unverified rather
+		//    than trusting imageStamp alone (both clean and with an unflushed write).
 		writeFileSync(join(wt, "saved.txt"), "gen-1\n");
 		await t.a.save(wt, "head-unflushed");
-
-		// Drop checkpoint.json (as after a crash/tamper or on a non-reflink image folder) while keeping the worktree
-		// mounted with a clean recorded imageStamp and recorded listing.
 		const stateDir = await t.a.stateDir(wt);
 		rmSync(join(stateDir, CHECKPOINT_BINDING_FILENAME), { force: true });
 
-		// 1. Clean mounted worktree with a recorded listing reports saved: true from the files themselves.
-		const clean = await snapshotHead({ cwd: wt, chain: "head-unflushed", ...t.a.common });
-		assert.equal(clean.saved, true, JSON.stringify(clean));
+		const noBaselineClean = await snapshotHead({ cwd: wt, chain: "head-unflushed", ...t.a.common });
+		assert.equal(
+			noBaselineClean.saved,
+			false,
+			"mounted worktree without checkpoint or listing must not trust imageStamp",
+		);
+		assert.equal(noBaselineClean.omitted?.[0]?.reason, "unverified", JSON.stringify(noBaselineClean));
+		assert.deepEqual(noBaselineClean.changedPaths, []);
 
-		// 2. Write to the mounted worktree WITHOUT syncing: snapshotHead must check the mounted files and report
-		//    saved: false immediately (never returning saved: true from stale page-cache imageStamp).
 		writeFileSync(join(wt, "unflushed.txt"), "dirty-in-page-cache\n");
-		const dirty = await snapshotHead({ cwd: wt, chain: "head-unflushed", ...t.a.common });
-		assert.equal(dirty.saved, false, "unflushed mounted write must report saved: false without checkpoint.json");
-
-		// 3. Remove the unflushed file, then also drop worktreeListingDigest: with neither a verified checkpoint clone
-		//    nor a recorded listing, snapshotHead must report unverified rather than trusting imageStamp alone.
+		const noBaselineDirty = await snapshotHead({ cwd: wt, chain: "head-unflushed", ...t.a.common });
+		assert.equal(noBaselineDirty.saved, false);
+		assert.equal(noBaselineDirty.omitted?.[0]?.reason, "unverified", JSON.stringify(noBaselineDirty));
+		assert.deepEqual(noBaselineDirty.changedPaths, []);
 		rmSync(join(wt, "unflushed.txt"), { force: true });
-		const marker = (await readChainMarker(stateDir))!;
-		const { worktreeListingDigest: _d, worktreeListingFixedAt: _f, ...withoutListing } = marker;
-		await writeChainMarker(stateDir, withoutListing);
-		const noBaseline = await snapshotHead({ cwd: wt, chain: "head-unflushed", ...t.a.common });
-		assert.equal(noBaseline.saved, false, "mounted worktree without checkpoint or listing must not trust imageStamp");
-		assert.equal(noBaseline.omitted?.[0]?.reason, "unverified", JSON.stringify(noBaseline));
-		assert.deepEqual(noBaseline.changedPaths, []);
+
+		// 3. On a non-reflink image folder (where a mounted save still records a real worktreeListingDigest and
+		//    binds no checkpoint clone), clean mounted head reports saved: true from the listing, an unflushed
+		//    page-cache write reports saved: false immediately, and dropping the listing reports unverified.
+		const mountsUnderDir = (prefix: string): string[] | undefined => {
+			try {
+				const canon = realpathSync(prefix);
+				const found: string[] = [];
+				for (const line of readFileSync("/proc/self/mountinfo", "utf8").split("\n")) {
+					if (!line) continue;
+					const sep = line.indexOf(" - ");
+					if (sep < 0) return undefined;
+					const field = line.slice(0, sep).split(" ")[4];
+					if (field === undefined) return undefined;
+					const mp = field.replace(/\\([0-7]{3})/gu, (_, oct: string) =>
+						String.fromCharCode(Number.parseInt(oct, 8)),
+					);
+					if (mp === canon || mp.startsWith(`${canon}/`)) found.push(mp);
+				}
+				return found;
+			} catch {
+				return undefined;
+			}
+		};
+		const nonReflinkParent = [tmpdir(), "/dev/shm"].find((dir) => {
+			if (!existsSync(dir)) return false;
+			let probeDir: string | undefined;
+			try {
+				probeDir = mkdtempSync(join(dir, "atomic-nr-probe-"));
+				const src = join(probeDir, "src");
+				const dst = join(probeDir, "dst");
+				writeFileSync(src, "p");
+				copyFileSync(src, dst, fsConstants.COPYFILE_FICLONE_FORCE);
+				return false;
+			} catch {
+				return probeDir !== undefined;
+			} finally {
+				if (probeDir !== undefined) rmSync(probeDir, { recursive: true, force: true });
+			}
+		});
+		if (nonReflinkParent !== undefined) {
+			const nrDir = realpathSync(mkdtempSync(join(nonReflinkParent, "atomic head unflushed nr ")));
+			const nrWt = join(nrDir, "wt");
+			mkdirSync(nrWt);
+			try {
+				const nrSnapshots = {
+					...t.a.common.snapshots,
+					imageDir: join(nrDir, "images"),
+				};
+				const nrCommon = { ...t.a.common, snapshots: nrSnapshots, chain: "head-unflushed-nr" };
+				await initSnapshotWorktree({ cwd: nrWt, baseId: t.prepared.base.baseId, ...nrCommon });
+				assert.deepEqual(
+					mountsUnderDir(nrDir),
+					[nrWt],
+					"decoded /proc/self/mountinfo matches a mount path containing spaces",
+				);
+				writeFileSync(join(nrWt, "nr-saved.txt"), "gen-1\n");
+				const nrSaved = await saveSnapshot({ cwd: nrWt, reason: "release", keepMounted: true, ...nrCommon });
+				assert.ok(nrSaved.saved, nrSaved.saved ? "" : nrSaved.error.message);
+
+				const { stateDir: nrStateDir } = await resolveWorktreeStateDir(nrSnapshots.imageDir, nrWt);
+				const nrMarker = (await readChainMarker(nrStateDir))!;
+				assert.ok(nrMarker.worktreeListingDigest !== undefined, "non-reflink save records a real file listing");
+				rmSync(join(nrStateDir, CHECKPOINT_BINDING_FILENAME), { force: true });
+
+				const nrClean = await snapshotHead({ cwd: nrWt, ...nrCommon });
+				assert.equal(nrClean.saved, true, JSON.stringify(nrClean));
+
+				writeFileSync(join(nrWt, "nr-unflushed.txt"), "dirty-in-page-cache\n");
+				const nrDirty = await snapshotHead({ cwd: nrWt, ...nrCommon });
+				assert.equal(nrDirty.saved, false, "unflushed mounted write must report saved: false on non-reflink");
+
+				rmSync(join(nrWt, "nr-unflushed.txt"), { force: true });
+				const { worktreeListingDigest: _d, worktreeListingFixedAt: _f, ...nrWithoutListing } = nrMarker;
+				await writeChainMarker(nrStateDir, nrWithoutListing);
+				const nrNoBaseline = await snapshotHead({ cwd: nrWt, ...nrCommon });
+				assert.equal(nrNoBaseline.saved, false);
+				assert.equal(nrNoBaseline.omitted?.[0]?.reason, "unverified", JSON.stringify(nrNoBaseline));
+				assert.deepEqual(nrNoBaseline.changedPaths, []);
+			} finally {
+				const remaining = mountsUnderDir(nrDir);
+				let allUnmounted = remaining !== undefined;
+				if (remaining !== undefined) {
+					for (const mp of [...remaining].sort((a, b) => b.length - a.length)) {
+						const res = spawnSync(systemProgram("sudo"), ["-n", systemProgram("umount"), mp], {
+							stdio: "ignore",
+						});
+						if (res.status !== 0) allUnmounted = false;
+					}
+				}
+				const afterUnmount = mountsUnderDir(nrDir);
+				if (allUnmounted && afterUnmount !== undefined && afterUnmount.length === 0) {
+					rmSync(nrDir, { recursive: true, force: true });
+				}
+			}
+		}
 	}, 180_000);
 });

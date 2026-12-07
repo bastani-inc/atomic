@@ -168,6 +168,8 @@ export interface QuickImageCopyProbe {
 	readonly fsType?: string;
 	/** Why the copy failed, as the error's code (such as `ENOTSUP`), when it did; for messages. */
 	readonly failure?: string;
+	/** Whether `blockdiffProbe` verified `metadata-only` extent-map diffing (Linux XFS `reflink=1` or btrfs). */
+	readonly metadataOnly?: boolean;
 }
 
 const quickCopyProbeCache = new Map<string, QuickImageCopyProbe>();
@@ -245,10 +247,12 @@ export async function probeQuickImageCopy(dir: string): Promise<QuickImageCopyPr
 
 	let fsType: string | undefined;
 	let clusterBytes = 0;
+	let metadataOnly = false;
 	try {
 		const capabilities = await loadNativeBlockdiff().blockdiffProbe(probeDir);
 		fsType = capabilities.fsType || undefined;
 		clusterBytes = capabilities.clusterSize;
+		metadataOnly = capabilities.recommendedEngine === "metadata-only";
 	} catch {
 		// The file system type is only used in messages, and the cluster size only sizes the Windows probe.
 	}
@@ -286,6 +290,7 @@ export async function probeQuickImageCopy(dir: string): Promise<QuickImageCopyPr
 		dir: probeDir,
 		...(fsType ? { fsType } : {}),
 		...(failure ? { failure } : {}),
+		...(supported && metadataOnly ? { metadataOnly: true } : {}),
 	};
 	if (definitive) quickCopyProbeCache.set(cacheKey, result);
 	return result;
@@ -8905,6 +8910,12 @@ export interface QuiescedImageOutcome<T> {
 	readonly checkpointCopy?: boolean;
 	/** The host's content digest of the image, taken right after the save detached it, before the diff read it. */
 	readonly detachedDigest?: string;
+	/**
+	 * Whether the diff read a frozen reflink copy on a filesystem verified to support `metadata-only` extent-map
+	 * measurement (`blockdiffProbe().recommendedEngine === "metadata-only"`, Linux XFS `reflink=1` or btrfs).
+	 * Never set for a bounded full byte copy on a non-reflink filesystem or a detached save.
+	 */
+	readonly reflinkCopyMeasurable?: boolean;
 }
 
 /**
@@ -9021,7 +9032,9 @@ export async function withQuiescedImage<T>(
 	let noCopy: SnapshotError | undefined;
 	if (hasFreeze) {
 		quickCopy = await probeQuickImageCopy(dirname(context.imagePath));
-		if (quickCopy.supported) return await diffFrozenCopy(controller, context, fn);
+		if (quickCopy.supported) {
+			return await diffFrozenCopy(controller, context, fn, undefined, quickCopy.metadataOnly === true);
+		}
 		if (!options.allowDetach) throw noQuickCopyError(quickCopy);
 	} else if (typeof controller.checkpoint === "function") {
 		// The controller makes its own copy and pauses nothing here, so a stamp read first may only make a later
@@ -9562,6 +9575,8 @@ async function diffFrozenCopy<T>(
 	 * long: the copy stops in time to mark the image and resume the worktree within it.
 	 */
 	fullCopyWithinMs?: number,
+	/** Whether the quick-copy probe also verified `metadata-only` extent-map measurement on the image folder's volume. */
+	metadataOnly = false,
 ): Promise<QuiescedImageOutcome<T>> {
 	const clonePath = join(
 		dirname(context.imagePath),
@@ -9627,7 +9642,12 @@ async function diffFrozenCopy<T>(
 		}
 		await checkImageCopy(controller, context, { path: clonePath });
 		const value = await fn({ path: clonePath });
-		return { value, liveStillMounted: true, ...(cleanImageStamp ? { cleanImageStamp } : {}) };
+		return {
+			value,
+			liveStillMounted: true,
+			...(cleanImageStamp ? { cleanImageStamp } : {}),
+			...(fullCopyWithinMs === undefined && metadataOnly ? { reflinkCopyMeasurable: true } : {}),
+		};
 	} finally {
 		if (published) await unlink(clonePath).catch(() => {});
 	}
