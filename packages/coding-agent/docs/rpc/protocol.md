@@ -8,7 +8,7 @@ This reference is for developers who drive Atomic from another program over RPC 
 
 ## Commands
 
-Ordinary commands execute sequentially in FIFO order, while interrupts, `extension_ui_response`, and concurrent commands (`bash`, `user_bash`, `refresh_models`, `list_usage_accounts`, `get_usage`, `set_compaction_model`, `set_decision_model`, `start_pending_recovery`, `stop_all_background`) bypass the queue immediately. See [Command execution and concurrency](/rpc#command-execution-and-concurrency).
+Ordinary commands execute sequentially in FIFO order, while interrupts, `extension_ui_response`, and concurrent commands (`bash`, `user_bash`, `refresh_models`, `list_usage_accounts`, `get_usage`, `set_compaction_model`, `set_decision_model`, `start_pending_recovery`, `start_pending_recovery_restore`, `stop_all_background`, `find_queued_messages`) bypass the queue immediately. See [Command execution and concurrency](/rpc#command-execution-and-concurrency).
 
 | Category | Commands |
 | --- | --- |
@@ -1814,7 +1814,8 @@ Check which queued message IDs (assigned via `prompt.queuedMessageId`) were comm
 {
   "type": "find_queued_messages",
   "ids": ["qm-1", "qm-2"],
-  "after": 42
+  "after": 42,
+  "epoch": "epoch-1"
 }
 ```
 
@@ -1832,7 +1833,9 @@ Response:
 }
 ```
 
-An ID omitted from both `saved` and `absent` could not be determined. TypeScript `RpcClient` method: `findQueuedMessages(query)`.
+An ID omitted from both `saved` and `absent` could not be determined. An ID is in `absent` only when all of these hold: every entry stored after `after` was read, the request names an `epoch` and the session is still of that epoch (the same history generation as when `after` was taken), and the session's storage is one whose writes end with the process that writes them (a JSONL file or an on-disk SQLite file, not a database server or an in-memory store). Without `epoch`, `absent` is always empty. TypeScript `RpcClient` method: `findQueuedMessages(query)`.
+
+`find_queued_messages` runs in the concurrent lane, so it doesn't wait for earlier ordinary commands, and it reads the store as it is when the lookup runs. To look up a session that an earlier `switch_session` loads, wait for that command's response first. A `prompt` response confirms only the prompt's preflight, not that its message was saved, so it doesn't make a later lookup find the message in `saved`. `absent` is for recovering after the process that wrote the session stopped, such as a crashed engine: an ID there was not saved by that process before it stopped. It doesn't mean that a write still in flight in a running process won't save that message later.
 
 #### get_tree
 

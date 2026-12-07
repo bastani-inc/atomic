@@ -38,6 +38,10 @@ const CONCURRENT_COMMANDS: ReadonlySet<string> = new Set([
 	"agent_view_last_message",
 	"get_task_prompts",
 	"set_viewed_agent",
+	// A lost engine's replacement says which of the lost engine's queued messages a session's store holds. The host waits
+	// for the answer only briefly before it reports them as possibly undelivered, and the replacement's first ordinary
+	// commands (the host's resync after the restart) can take longer than that: the lookup only reads stored entries.
+	"find_queued_messages",
 ]);
 
 export function isRpcInterruptCommand(type: string): boolean {
