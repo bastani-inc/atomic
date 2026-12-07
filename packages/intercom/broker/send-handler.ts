@@ -1324,7 +1324,7 @@ export function handleBrokerSend(
     };
     const senderWaiting: ReceiptSender = { socket, ...(attemptId === undefined ? {} : { attemptId }) };
     if (confirmsSaves && receipts !== undefined) {
-      receipts.await(
+      const endWait = receipts.await(
         {
           messageId: message.id,
           targetIdentity,
@@ -1355,7 +1355,7 @@ export function handleBrokerSend(
       };
       // A recipient whose session is quitting confirms no more saves: its sender hears at once, after the write.
       const written = (): void => {
-        if (target.leaving === true) receipts.endSenderWait(message.id, RECIPIENT_LEAVING_RECEIPT_REASON);
+        if (target.leaving === true) endWait(RECIPIENT_LEAVING_RECEIPT_REASON);
       };
       if (writeConfirmed !== undefined) {
         writeConfirmed(target.socket, outbound, (ok) => {

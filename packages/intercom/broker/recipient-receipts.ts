@@ -66,7 +66,11 @@ export class RecipientReceipts<Recipient> {
 		private readonly retentionMs = DELIVERED_MESSAGE_TTL_MS,
 	) {}
 
-	await(receipt: AwaitedReceipt<Recipient>, sender: ReceiptSender): void {
+	/**
+	 * Holds `receipt` until its recipient confirms it. Returns a call that ends this sender's wait now with `reason`, as
+	 * {@link endSenderWaitsFor} does, and does nothing once this hold is settled, dropped or replaced by another one.
+	 */
+	await(receipt: AwaitedReceipt<Recipient>, sender: ReceiptSender): (reason: string) => void {
 		this.drop(receipt.messageId);
 		const entry: PendingReceipt<Recipient> = {
 			...receipt,
@@ -82,6 +86,9 @@ export class RecipientReceipts<Recipient> {
 		entry.retentionTimer.unref?.();
 		this.armSenderWait(entry, this.senderTimeoutMs);
 		this.pending.set(receipt.messageId, entry);
+		return (reason) => {
+			if (this.pending.get(entry.messageId) === entry) this.endSenderWaitOn(entry, reason);
+		};
 	}
 
 	private armSenderWait(entry: PendingReceipt<Recipient>, timeoutMs: number): void {
@@ -120,12 +127,6 @@ export class RecipientReceipts<Recipient> {
 		for (const entry of this.pending.values()) {
 			if (entry.targetIdentity === targetIdentity) this.endSenderWaitOn(entry, reason);
 		}
-	}
-
-	/** As {@link endSenderWaitsFor}, for one message. */
-	endSenderWait(messageId: string, reason: string): void {
-		const entry = this.pending.get(messageId);
-		if (entry !== undefined) this.endSenderWaitOn(entry, reason);
 	}
 
 	private endSenderWaitOn(entry: PendingReceipt<Recipient>, reason: string): void {
