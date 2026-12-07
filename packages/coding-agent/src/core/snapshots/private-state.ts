@@ -8,7 +8,7 @@
  */
 
 import { execFile } from "node:child_process";
-import type { Stats } from "node:fs";
+import type { BigIntStats, Stats } from "node:fs";
 import { chmod, lstat, mkdir, readFile, readlink, realpath, rmdir, statfs } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -801,14 +801,30 @@ const MACOS_CHANGE_RIGHTS = new Set([
 	"chown",
 ]);
 
+/** Rights that let an account modify a regular file in place or take over its permissions. */
+const MACOS_FILE_WRITE_RIGHTS = new Set([
+	"write",
+	"append",
+	"writeattr",
+	"writeextattr",
+	"writesecurity",
+	"chown",
+	"delete",
+]);
+
 /**
  * The first access control entry on `folder` that gives an account other than this user or root a right to change
  * it, read with `/bin/ls -led` (mode bits alone don't show these grants). For a folder above the state folder
  * (`itself` false), entries that only pass to new folders inside it are skipped. `folder` may also be a file or a
  * link: `ls` names a right to remove it `delete` there too, and calls the rights to its contents `write` and `append`.
  */
-export async function macosAclGrant(folder: string, itself: boolean): Promise<MacosAclGrant | undefined> {
-	const key = `${itself ? "itself" : "above"}:${folder}`;
+export async function macosAclGrant(
+	folder: string,
+	itself: boolean,
+	changeRights: ReadonlySet<string> = MACOS_CHANGE_RIGHTS,
+): Promise<MacosAclGrant | undefined> {
+	const kindKey = changeRights === MACOS_FILE_WRITE_RIGHTS ? "file" : itself ? "itself" : "above";
+	const key = `${kindKey}:${folder}`;
 	const unreadable = { text: "could not be read", index: undefined };
 	const before = await changeIdentity(folder);
 	if (foundSafe.get(key) === before) return undefined;
@@ -839,7 +855,7 @@ export async function macosAclGrant(folder: string, itself: boolean): Promise<Ma
 		const rights = words!.split(",");
 		if (kind === "deny" || (!itself && rights.includes("only_inherit"))) continue;
 		if (account === "user:root" || (me !== undefined && account === `user:${me}`)) continue;
-		const granted = rights.filter((right) => MACOS_CHANGE_RIGHTS.has(right));
+		const granted = rights.filter((right) => changeRights.has(right));
 		if (granted.length > 0) return { text: `gives ${account} ${granted.join(",")} (entry ${index})`, index };
 	}
 	if (keep) foundSafe.set(key, before);
@@ -851,6 +867,30 @@ const UMASK_002_NOTE = "a shell with umask 002, the Ubuntu default, creates fold
 
 /** Why a folder fails {@link folderAboveProblem}'s rule. */
 export type FolderPermissionProblem = "owned-by-another" | "others-can-write" | "group-can-write";
+
+/**
+ * True when the regular file at `filePath` (with `stat` from its open descriptor) is owned by trusted principals and
+ * cannot be written in place by another account on the current platform.
+ */
+export async function isPrivateRegularFile(filePath: string, stat: BigIntStats): Promise<boolean> {
+	if (!stat.isFile()) return false;
+	if (process.platform === "win32") {
+		const security = await readWindowsSecurityNow(filePath);
+		if (security === undefined) return false;
+		if (windowsAccessEntries(security) === undefined) return false;
+		return evaluateWindowsDirectorySecurity(security) === undefined;
+	}
+	const uid = process.getuid?.();
+	if (uid !== undefined && stat.uid !== BigInt(uid)) return false;
+	// Writable by other accounts or by the other members of its group, the account's own private group included, as
+	// folderAboveProblem rules for folders. On Linux the group bits show an access control list's mask, so a file they
+	// leave unwritable is unwritable by every named user and group too.
+	if ((stat.mode & 0o022n) !== 0n) return false;
+	if (process.platform === "darwin") {
+		if ((await macosAclGrant(filePath, true, MACOS_FILE_WRITE_RIGHTS)) !== undefined) return false;
+	}
+	return true;
+}
 
 /**
  * The permission rule every folder above a state folder must meet, and every folder on the way to a blockdiff output

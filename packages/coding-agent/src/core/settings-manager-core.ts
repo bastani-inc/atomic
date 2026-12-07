@@ -91,6 +91,7 @@ interface UnsavedWrite {
 	 * the next `flush()` tries it again, and so does the save at exit, which reports it on stderr when it fails again.
 	 */
 	gaveUp?: boolean;
+	onSettled?: (succeeded: boolean) => void;
 }
 
 const unsavedWrites: UnsavedWrite[] = [];
@@ -180,6 +181,10 @@ export class SettingsManager {
 	}
 
 	private mergeEffectiveSettings(): Settings {
+		return this.mergeEffectiveSettingsFrom(this.globalSettings);
+	}
+
+	private mergeEffectiveSettingsFrom(globalSettings: Settings): Settings {
 		let project = this.projectSettings;
 		if (this.approvedProjectEdits?.size) {
 			// Ignore just the approved folder's fields that the user already changed. Neither file changes scope;
@@ -202,7 +207,7 @@ export class SettingsManager {
 		}
 		return this.overrides.reduce(
 			(settings, overrides) => deepMergeSettings(settings, overrides),
-			deepMergeSettings(this.globalSettings, project),
+			deepMergeSettings(globalSettings, project),
 		);
 	}
 
@@ -798,6 +803,7 @@ export class SettingsManager {
 		scope: SettingsScope,
 		keys: Iterable<SettingsKey>,
 		makePersist: (keys: ReadonlySet<SettingsKey>, kept: ReadonlyMap<string, ReadonlySet<string>>) => PersistSettings,
+		onSettled?: (succeeded: boolean) => void,
 	): void {
 		const held = new Set(keys);
 		const kept = new Map<string, Set<string>>();
@@ -808,6 +814,7 @@ export class SettingsManager {
 			sequence: ++unsavedWriteSequence,
 			keys: held,
 			kept,
+			onSettled,
 		};
 		unsavedWrites.push(unsaved);
 		if (!exitSaveRegistered) {
@@ -821,6 +828,7 @@ export class SettingsManager {
 		const { scope, persist } = unsaved;
 		const owner = settingsWriteOwner.getStore() ?? ownedSettingsManagers.get(this);
 		unsaved.gaveUp = false;
+		let succeeded = false;
 		this.writeQueue = this.writeQueue
 			.then(async () => {
 				if (scope === "project") {
@@ -832,6 +840,7 @@ export class SettingsManager {
 				}
 				const written = new Set(unsaved.keys);
 				await SettingsManager.writePrimary(this.asyncStorage, scope, persist);
+				succeeded = true;
 				this.clearModifiedScope(scope);
 				recordSettingsWrite(owner, scope);
 				// An older write that gave up no longer saves the keys this one saved; it is done once it holds none.
@@ -849,6 +858,9 @@ export class SettingsManager {
 				if (error instanceof SettingsFileChangedError) unsaved.gaveUp = true;
 			})
 			.finally(() => {
+				const settle = unsaved.onSettled;
+				unsaved.onSettled = undefined;
+				settle?.(succeeded);
 				if (unsaved.gaveUp) return;
 				const index = unsavedWrites.indexOf(unsaved);
 				if (index >= 0) unsavedWrites.splice(index, 1);
@@ -1111,13 +1123,111 @@ export class SettingsManager {
 		return drained;
 	}
 
+	private persistLastChangelogVersion(
+		version: string,
+	): ChangelogVersionRecordResult | Promise<ChangelogVersionRecordResult> {
+		if (this.globalSettingsLoadError) {
+			this.globalSettings.lastChangelogVersion = version;
+			this.dropOverride("lastChangelogVersion");
+			this.settings = this.mergeEffectiveSettings();
+			return { transitioned: false, enableInstallTelemetry: false };
+		}
+		if (!(this.storage instanceof FileSettingsStorage)) {
+			this.globalSettings.lastChangelogVersion = version;
+			this.markModified("lastChangelogVersion");
+			this.save();
+			return {
+				transitioned: true,
+				enableInstallTelemetry:
+					typeof this.settings.enableInstallTelemetry === "boolean" ? this.settings.enableInstallTelemetry : true,
+			};
+		}
+		this.globalSettings.lastChangelogVersion = version;
+		this.dropOverride("lastChangelogVersion");
+		this.settings = this.mergeEffectiveSettings();
+		return new Promise<ChangelogVersionRecordResult>((resolve) => {
+			let transitioned = false;
+			let lockedEnableInstallTelemetry = false;
+			const makePersist =
+				(held: ReadonlySet<SettingsKey>) =>
+				(currentPrimary: string | undefined): string | undefined => {
+					if (!held.has("lastChangelogVersion")) {
+						transitioned = false;
+						return undefined;
+					}
+					const { raw, saved, migrated } = SettingsManager.readSavedFile(currentPrimary);
+					const lockedGlobal: Settings = { ...this.globalSettings };
+					if (Object.hasOwn(migrated, "enableInstallTelemetry")) {
+						if (typeof migrated.enableInstallTelemetry === "boolean") {
+							lockedGlobal.enableInstallTelemetry = migrated.enableInstallTelemetry;
+						} else {
+							delete lockedGlobal.enableInstallTelemetry;
+						}
+					} else if (this.storage.getFieldOrigin?.("global", "enableInstallTelemetry") === "primary") {
+						delete lockedGlobal.enableInstallTelemetry;
+					}
+					const lockedEffective = this.mergeEffectiveSettingsFrom(lockedGlobal);
+					lockedEnableInstallTelemetry =
+						typeof lockedEffective.enableInstallTelemetry === "boolean"
+							? lockedEffective.enableInstallTelemetry
+							: true;
+					if (migrated.lastChangelogVersion === version) {
+						transitioned = false;
+						return undefined;
+					}
+					transitioned = true;
+					const next = { ...saved, lastChangelogVersion: version } as Record<string, unknown>;
+					return JSON.stringify(
+						SettingsManager.keepDerivedSettings(next, raw, new Set(["lastChangelogVersion"])),
+						null,
+						2,
+					);
+				};
+			this.enqueueWrite("global", ["lastChangelogVersion"], makePersist, (succeeded) => {
+				resolve({
+					transitioned: succeeded && transitioned,
+					enableInstallTelemetry: succeeded && lockedEnableInstallTelemetry,
+				});
+			});
+		});
+	}
+
 	private touchSplitAccessorMethods(): void {
 		void this.assertProjectTrustedForWrite;
 		void this.dropOverride;
 		void this.markModified;
 		void this.markProjectModified;
 		void this.mergeEffectiveSettings;
+		void this.persistLastChangelogVersion;
 		void this.save;
 		void this.saveProjectSettings;
 	}
+}
+
+export interface ChangelogVersionRecordResult {
+	readonly transitioned: boolean;
+	readonly enableInstallTelemetry: boolean;
+}
+
+export function recordLastChangelogVersion(
+	manager: SettingsManager,
+	version: string,
+): ChangelogVersionRecordResult | Promise<ChangelogVersionRecordResult> {
+	if (!(manager instanceof SettingsManager)) {
+		(manager as { setLastChangelogVersion(value: string): void }).setLastChangelogVersion(version);
+		return {
+			transitioned: true,
+			enableInstallTelemetry:
+				typeof (manager as { getEnableInstallTelemetry?(): boolean }).getEnableInstallTelemetry === "function"
+					? (manager as { getEnableInstallTelemetry(): boolean }).getEnableInstallTelemetry()
+					: true,
+		};
+	}
+	return (
+		manager as unknown as {
+			persistLastChangelogVersion(
+				value: string,
+			): ChangelogVersionRecordResult | Promise<ChangelogVersionRecordResult>;
+		}
+	).persistLastChangelogVersion(version);
 }

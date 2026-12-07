@@ -94,7 +94,7 @@ test("npm registry retries declare integer timeouts and ordered backoffs", async
 	assert.ok(retryMinTimeoutMs <= retryMaxTimeoutMs, "minimum retry backoff must not exceed its maximum");
 });
 
-test("global setups set umask 022, check the installed packages, attribute lost workers, isolate Herdr, provider credentials, debug output and the Intercom startup join, then prepare artifacts and natives", async () => {
+test("global setups set umask 022, check the installed packages, attribute lost workers, isolate Herdr, provider credentials, debug output, install telemetry and the Intercom startup join, then prepare artifacts and natives", async () => {
 	const config = (await import("../../vitest.config.js")) as {
 		default: {
 			test?: {
@@ -109,6 +109,7 @@ test("global setups set umask 022, check the installed packages, attribute lost 
 	const herdrSetup = "./test/global-setup-herdr-isolation.ts";
 	const providerCredentialSetup = "./test/global-setup-provider-credential-isolation.ts";
 	const debugSetup = "./test/global-setup-debug-isolation.ts";
+	const telemetrySetup = "./test/global-setup-telemetry-isolation.ts";
 	const intercomStartupJoinSetup = "./test/global-setup-intercom-startup-join.ts";
 	const artifactSetup = "./test/global-setup-test-directory.ts";
 	const nativeSetup = "./test/global-setup-natives.ts";
@@ -124,11 +125,12 @@ test("global setups set umask 022, check the installed packages, attribute lost 
 				herdrSetup,
 				providerCredentialSetup,
 				debugSetup,
+				telemetrySetup,
 				intercomStartupJoinSetup,
 				artifactSetup,
 				nativeSetup,
 			],
-			`${name} must set umask 022 (as CI runs), check that its installed packages belong to this checkout, attribute lost workers and isolate inherited Herdr, provider credentials, debug output and the Intercom startup join before preparing artifacts and natives`,
+			`${name} must set umask 022 (as CI runs), check that its installed packages belong to this checkout, attribute lost workers and isolate inherited Herdr, provider credentials, debug output, install telemetry and the Intercom startup join before preparing artifacts and natives`,
 		);
 	}
 });
@@ -767,4 +769,23 @@ test("the nightly release dry run starts the Publish workflow only as a dry run 
 		guard >= 0 && guard < steps.indexOf(start as (typeof steps)[number]),
 		"a run off main fails before it starts one",
 	);
+});
+
+test("CI test workflows disable version-adoption telemetry", async () => {
+	for (const file of ["test.yml", "macos-tests.yml", "delivery-smoke.yml"]) {
+		const workflow = parse(await readText(join(root, ".github", "workflows", file))) as {
+			env?: Record<string, string>;
+		};
+		assert.equal(workflow.env?.ATOMIC_TELEMETRY, "0", `${file} must set ATOMIC_TELEMETRY=0 at workflow level`);
+	}
+	const publish = parse(await readText(join(root, ".github", "workflows", "publish.yml"))) as {
+		jobs?: Record<string, { steps?: { name?: string; env?: Record<string, string> }[] }>;
+	};
+	for (const stepName of ["Smoke Linux release archive", "Smoke Windows release archive"]) {
+		const step = Object.values(publish.jobs ?? {})
+			.flatMap((job) => job.steps ?? [])
+			.find((candidate) => candidate.name === stepName);
+		assert.ok(step, `publish.yml must contain step ${stepName}`);
+		assert.equal(step?.env?.ATOMIC_TELEMETRY, "0", `publish.yml ${stepName} must set ATOMIC_TELEMETRY=0`);
+	}
 });

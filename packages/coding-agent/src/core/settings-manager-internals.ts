@@ -1,7 +1,8 @@
 import type { SettingsManager } from "./settings-manager-core.ts";
-import type { Settings, SettingsScope } from "./settings-types.ts";
+import type { Settings, SettingsScope, SettingsStorage } from "./settings-types.ts";
 
 export interface SettingsManagerInternals {
+	storage: SettingsStorage;
 	globalSettings: Settings;
 	projectSettings: Settings;
 	projectTrusted: boolean;

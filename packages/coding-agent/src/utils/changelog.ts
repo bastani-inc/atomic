@@ -313,6 +313,10 @@ export function getNewEntries(
 		}
 
 		const currentEntry = entries[currentIndex];
+		const last = parseVersion(lastVersion);
+		if (currentEntry && last && compareVersions(currentEntry, last) <= 0) {
+			return [];
+		}
 		return currentIndex === 0 && currentEntry ? [currentEntry] : [];
 	}
 

@@ -43,6 +43,7 @@ const herdrSetup = "./test/global-setup-herdr-isolation.ts";
 const providerCredentialSetup = "./test/global-setup-provider-credential-isolation.ts";
 const debugSetup = "./test/global-setup-debug-isolation.ts";
 const umaskSetup = "./test/global-setup-umask.ts";
+const telemetrySetup = "./test/global-setup-telemetry-isolation.ts";
 const directorySetup = "./test/global-setup-test-directory.ts";
 const nativeSetup = "./test/global-setup-natives.ts";
 const intercomStartupJoinSetup = "./test/global-setup-intercom-startup-join.ts";
@@ -75,6 +76,7 @@ const project = (
 			herdrSetup,
 			providerCredentialSetup,
 			debugSetup,
+			telemetrySetup,
 			intercomStartupJoinSetup,
 			directorySetup,
 			nativeSetup,
