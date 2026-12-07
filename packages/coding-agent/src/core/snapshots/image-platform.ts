@@ -2762,32 +2762,50 @@ async function linuxNamespacesHoldingMount(mountPoint: string, limit = 6): Promi
 
 /**
  * The programs, as `name (pid N)`, whose mount namespace has a mount of `device` (a `major:minor`, or a `/dev/loopN`
- * source) that this process's mount table (`own`) doesn't list. One program per namespace, up to `limit`.
+ * source) that unmounting it here doesn't remove: one this process's mount table (`own`) doesn't list, and that isn't
+ * a peer or a slave of one of this table's mounts of it (those receive the unmount, as the copies systemd's services
+ * keep in their namespaces do). One program per namespace, up to `limit`.
  */
 async function linuxNamespacesHoldingDevice(device: string, own?: string, limit = 6): Promise<string[]> {
-	const matches = (line: string): boolean => {
+	const fieldsOf = (line: string): { readonly id: string; readonly optional: readonly string[] } | undefined => {
 		const separator = line.indexOf(" - ");
-		if (separator < 0) return false;
-		return line.slice(0, separator).split(" ")[2] === device || line.slice(separator + 3).split(" ")[1] === device;
+		if (separator < 0) return undefined;
+		const left = line.slice(0, separator).split(" ");
+		if (left[2] !== device && line.slice(separator + 3).split(" ")[1] !== device) return undefined;
+		return { id: left[0] ?? "", optional: left.slice(6) };
 	};
-	const ownIds = new Set(
-		(own ?? (await readFile("/proc/self/mountinfo", "utf8").catch(() => "")))
-			.split("\n")
-			.filter(matches)
-			.map((line) => line.split(" ")[0]),
+	const ownMounts = (own ?? (await readFile("/proc/self/mountinfo", "utf8").catch(() => "")))
+		.split("\n")
+		.map(fieldsOf)
+		.filter((mount) => mount !== undefined);
+	const ownIds = new Set(ownMounts.map((mount) => mount.id));
+	// The peer groups of this table's mounts of the device: a mount in such a group, or a slave of one, is unmounted
+	// along with them.
+	const groups = new Set(
+		ownMounts.flatMap((mount) =>
+			mount.optional.filter((field) => field.startsWith("shared:")).map((field) => field.slice("shared:".length)),
+		),
 	);
+	const receivesUnmount = (optional: readonly string[]): boolean =>
+		optional.some((field) => {
+			const [kind, group] = field.split(":");
+			return (kind === "shared" || kind === "master") && group !== undefined && groups.has(group);
+		});
 	const found: string[] = [];
 	const namespaces = new Set<string>();
 	for (const pid of await readdir("/proc").catch(() => [] as string[])) {
 		if (!/^\d+$/u.test(pid)) continue;
 		const info = await readFile(`/proc/${pid}/mountinfo`, "utf8").catch(() => undefined);
 		if (info === undefined) continue;
-		const ids = info
+		const kept = info
 			.split("\n")
-			.filter(matches)
-			.map((line) => line.split(" ")[0] ?? "");
-		if (ids.length === 0 || ids.every((id) => ownIds.has(id))) continue;
-		const namespace = ids.sort().join(",");
+			.map(fieldsOf)
+			.filter((mount) => mount !== undefined && !ownIds.has(mount.id) && !receivesUnmount(mount.optional));
+		if (kept.length === 0) continue;
+		const namespace = kept
+			.map((mount) => mount!.id)
+			.sort()
+			.join(",");
 		if (namespaces.has(namespace)) continue;
 		namespaces.add(namespace);
 		const name = await readFile(`/proc/${pid}/comm`, "utf8").catch(() => undefined);
