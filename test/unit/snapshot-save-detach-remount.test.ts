@@ -35,6 +35,7 @@ import {
 	IMAGE_HOST_SPARE_BYTES,
 	probeQuickImageCopy,
 	quoteShellWord,
+	withQuiescedImage,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
 import { readChainMarker, resolveWorktreeStateDir } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { forkSnapshotInternal } from "../../packages/coding-agent/src/core/snapshots/restore.js";
@@ -634,19 +635,35 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 	});
 
 	test("a full disk whose image folder can't be looked at more closely is named by that folder", async () => {
-		const mock = fakeMounts();
-		const { cwd, save, root, imagePath } = await worktree(mock.controller, "my work");
-		mock.mounted.delete(cwd);
+		const root = realpathSync(mkdtempSync(join(tmpdir(), "atomic-detach-remount-")));
+		tempDirs.push(root);
+		const imageFolder = join(root, "images", "wt");
+		mkdirSync(imageFolder, { recursive: true });
 		imageDisk.fullUnder = join(root, "images");
-		imageDisk.unreadable.add(dirname(imagePath));
+		imageDisk.unreadable.add(imageFolder);
+		// Asked of the save's detach step directly: a whole save first checks who owns the image folder, which on Windows
+		// reads the folder too and refuses it there.
+		const error = await withQuiescedImage(
+			fakeMounts().controller,
+			{
+				imagePath: join(imageFolder, "worktree.img"),
+				mountPoint: join(root, "my work"),
+				format: "xfs-raw",
+				chain: "doc",
+				generation: 1,
+				baseId: "base",
+			},
+			{ releaseMount: false, keepMountedAfterSave: true },
+			async () => 1,
+		).then(
+			() => undefined,
+			(e: unknown) => e,
+		);
 
-		const report = await save({ reason: "manual", keepMounted: true });
-		if (report.saved) throw new Error("saved a worktree that was not mounted");
+		assert.ok(error instanceof Error, String(error));
 		assert.ok(
-			report.error.message.includes(
-				`Free space on the disk that holds ${dirname(imagePath)}, then mount the worktree again`,
-			),
-			report.error.message,
+			error.message.includes(`Free space on the disk that holds ${imageFolder}, then mount the worktree again`),
+			error.message,
 		);
 	});
 
