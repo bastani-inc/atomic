@@ -7,6 +7,7 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -31,13 +32,14 @@ import {
 	retryWindowsSharingError,
 	writeCheckpointBinding,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
+import { loadNativeBlockdiff } from "../../packages/coding-agent/src/core/snapshots/native-blockdiff.js";
 
 const realPlatform = process.platform;
 
 const waits = vi.hoisted(() => ({ delays: [] as number[] }));
 
 const sim = vi.hoisted(() => ({
-	bypassWindowsAclOnPosix: false,
+	bypassAclCheck: false,
 	forceNotPrivate: false,
 }));
 
@@ -46,6 +48,7 @@ type FaultOp =
 	| "stat:image"
 	| "open:parent"
 	| "handle.stat:parent"
+	| "handle.chmod:parent"
 	| "lstat:parent"
 	| "rename:binding";
 
@@ -56,6 +59,7 @@ const fault = vi.hoisted(() => ({
 	tries: 0,
 	openedHandles: 0,
 	closedHandles: 0,
+	onFault: undefined as ((op: FaultOp, filePath: string) => void) | undefined,
 }));
 
 function errno(code: string, op: string, filePath: string): NodeJS.ErrnoException {
@@ -70,8 +74,24 @@ function nextFault(op: FaultOp, filePath: string): NodeJS.ErrnoException | undef
 	}
 	fault.tries += 1;
 	const code = fault.errors.shift();
-	return code === undefined ? undefined : errno(code, op, filePath);
+	if (code === undefined) return undefined;
+	fault.onFault?.(op, filePath);
+	return errno(code, op, filePath);
 }
+
+vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", async (importOriginal) => {
+	const actual =
+		await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/image-platform.js")>();
+	return {
+		...actual,
+		measureImageHostSpace: async (...args: Parameters<typeof actual.measureImageHostSpace>) => {
+			if (sim.bypassAclCheck) {
+				return { freeBytes: 1024 * 1024 * 1024, neededBytes: 0, imageBytes: args[1], allocatedBytes: args[2] };
+			}
+			return actual.measureImageHostSpace(...args);
+		},
+	};
+});
 
 vi.mock("@bastani/atomic-timers", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("@bastani/atomic-timers")>();
@@ -97,7 +117,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/private-state.js", async
 					retryable: false,
 				});
 			}
-			if (sim.bypassWindowsAclOnPosix) return true;
+			if (sim.bypassAclCheck) return true;
 			return actual.assertPrivateStateFolder(folder);
 		},
 		ensurePrivateStateFolder: async (folder: string) => {
@@ -108,7 +128,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/private-state.js", async
 					retryable: false,
 				});
 			}
-			if (sim.bypassWindowsAclOnPosix) return;
+			if (sim.bypassAclCheck) return;
 			return actual.ensurePrivateStateFolder(folder);
 		},
 	};
@@ -159,6 +179,12 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 					if (err !== undefined) throw err;
 					return origStat(...sArgs);
 				}) as typeof handle.stat;
+				const origChmod = handle.chmod.bind(handle);
+				handle.chmod = (async (...cArgs: Parameters<typeof origChmod>) => {
+					const err = nextFault("handle.chmod:parent", p);
+					if (err !== undefined) throw err;
+					return origChmod(...cArgs);
+				}) as typeof handle.chmod;
 			}
 			return handle;
 		}) as typeof actual.open,
@@ -186,7 +212,7 @@ const tempDirs: string[] = [];
 
 function onPlatform(platform: NodeJS.Platform): void {
 	Object.defineProperty(process, "platform", { value: platform, configurable: true });
-	sim.bypassWindowsAclOnPosix = realPlatform !== "win32" && platform === "win32";
+	sim.bypassAclCheck = platform !== realPlatform;
 }
 
 function resetFault(): void {
@@ -196,6 +222,7 @@ function resetFault(): void {
 	fault.tries = 0;
 	fault.openedHandles = 0;
 	fault.closedHandles = 0;
+	fault.onFault = undefined;
 	waits.delays = [];
 	sim.forceNotPrivate = false;
 }
@@ -505,4 +532,69 @@ describe("checkpoint binding and kept-copy lookup under Windows transient sharin
 		assert.equal(tries, 0);
 		assert.deepEqual(waits.delays, []);
 	});
+
+	for (const failOp of ["handle.chmod:parent", "handle.stat:parent"] as const) {
+		test(`advanceKeptCopy keeps the verified handle on ${failOp} retry and rejects a pathname swapped meanwhile`, async () => {
+			onPlatform(realPlatform);
+			const dir = mkdtempSync(join(tmpdir(), "atomic-kept-win-swap-"));
+			tempDirs.push(dir);
+			const stateDir = join(dir, "wt-state");
+			mkdirSync(stateDir, { mode: 0o700 });
+			const basePath = join(dir, "base.img");
+			writeFileSync(basePath, Buffer.alloc(16 * 4096, 0x22));
+			const imagePath = join(stateDir, "worktree.img");
+			copyFileSync(basePath, imagePath);
+			const layer = join(dir, "layer-1.bdiff");
+			await blockdiffCreate({ bdiffOutput: layer, targetFile: imagePath, baseFile: basePath, engine: "auto" });
+			// Warm the cached native binding on the host platform before simulating win32.
+			loadNativeBlockdiff();
+
+			onPlatform("win32");
+			resetFault();
+			fault.op = failOp;
+			// For handle.stat:parent, skip the initial pre-chmod stat so the fault hits the post-chmod stat.
+			fault.skip = failOp === "handle.stat:parent" ? 1 : 0;
+			fault.errors = ["EPERM"];
+			let swapped = false;
+			let blockedByOpenHandle = false;
+			fault.onFault = (_op, copyPath) => {
+				if (swapped || blockedByOpenHandle) return;
+				const decoy = join(dir, "attacker-decoy.img");
+				writeFileSync(decoy, Buffer.alloc(16 * 4096, 0xee));
+				try {
+					renameSync(decoy, copyPath);
+					swapped = true;
+				} catch (error) {
+					rmSync(decoy, { force: true });
+					if (realPlatform !== "win32") throw error;
+					blockedByOpenHandle = true;
+				}
+			};
+
+			const result = await advanceKeptCopy({
+				stateDir,
+				imagePath,
+				head: mkHead(1),
+				bdiffPath: layer,
+				basePath,
+				baseRawSha256: sha256File(basePath),
+				lowerLayersCheckedAt: "2026-12-07T10:00:00.000Z",
+			});
+
+			assert.equal(fault.openedHandles, 1, "must never reopen copyPath by pathname after initial verification");
+			assert.equal(fault.closedHandles, 1, "verified handle closed cleanly");
+			if (swapped) {
+				assert.deepEqual(result, { kept: false }, "swapped copy must be rejected and never bound");
+				assert.equal(await readCheckpointBinding(stateDir), undefined);
+				assert.deepEqual(
+					readdirSync(stateDir).filter((n) => n.startsWith("checkpoint-") && n.endsWith(".img")),
+					[],
+				);
+			} else {
+				// On real Windows, keeping the verified handle open also prevents replacing copyPath mid-retry.
+				assert.equal(blockedByOpenHandle, true, "swap either ran or was blocked by the held handle on Windows");
+				assert.deepEqual(result, { kept: true });
+			}
+		});
+	}
 });

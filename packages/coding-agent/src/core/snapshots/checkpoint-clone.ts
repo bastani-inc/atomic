@@ -702,8 +702,8 @@ export async function advanceKeptCopy(options: {
 				expectedBaseSha256: options.baseRawSha256,
 			});
 			// Verify on the opened handle that the file just written is a private single-link regular file (never a link),
-			// then make it writable so a later save can bring it up to date in place.
-			writtenIdentity = await retryWindowsSharingError(
+			// then keep that exact handle through chmod and the post-chmod stat so a retry never reopens copyPath by name.
+			const verifiedCopy = await retryWindowsSharingError(
 				async () => {
 					const copy = await open(copyPath, openReadOnlyRegularFlags());
 					try {
@@ -720,32 +720,48 @@ export async function advanceKeptCopy(options: {
 						) {
 							throw new Error("the copy isn't a private single-link regular file");
 						}
-						await copy.chmod(0o600);
-						// Re-stat after chmod so ctimeNs reflects the final file metadata recorded in parentStamp.
-						const afterChmod = await copy.stat({ bigint: true });
-						if (
-							!afterChmod.isFile() ||
-							afterChmod.dev !== opened.dev ||
-							afterChmod.ino !== opened.ino ||
-							afterChmod.nlink !== 1n
-						) {
-							throw new Error("the copy changed while setting permissions");
-						}
-						return {
-							dev: afterChmod.dev,
-							ino: afterChmod.ino,
-							size: afterChmod.size,
-							mtimeNs: afterChmod.mtimeNs,
-							ctimeNs: afterChmod.ctimeNs,
-						};
-					} finally {
+						return { copy, opened };
+					} catch (error) {
 						await copy.close().catch(() => {});
+						throw error;
 					}
 				},
 				copyPath,
 				"verify",
 				options.signal,
 			);
+			try {
+				await retryWindowsSharingError(
+					() => verifiedCopy.copy.chmod(0o600),
+					copyPath,
+					"set permissions on",
+					options.signal,
+				);
+				// Re-stat on the same handle after chmod so ctimeNs reflects the final file metadata recorded in parentStamp.
+				const afterChmod = await retryWindowsSharingError(
+					() => verifiedCopy.copy.stat({ bigint: true }),
+					copyPath,
+					"verify",
+					options.signal,
+				);
+				if (
+					!afterChmod.isFile() ||
+					afterChmod.dev !== verifiedCopy.opened.dev ||
+					afterChmod.ino !== verifiedCopy.opened.ino ||
+					afterChmod.nlink !== 1n
+				) {
+					throw new Error("the copy changed while setting permissions");
+				}
+				writtenIdentity = {
+					dev: afterChmod.dev,
+					ino: afterChmod.ino,
+					size: afterChmod.size,
+					mtimeNs: afterChmod.mtimeNs,
+					ctimeNs: afterChmod.ctimeNs,
+				};
+			} finally {
+				await verifiedCopy.copy.close().catch(() => {});
+			}
 		}
 		options.signal?.throwIfAborted();
 		const boundPath = join(stateDir, file);
