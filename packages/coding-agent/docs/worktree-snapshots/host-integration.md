@@ -1,7 +1,7 @@
 ---
 title: "Host integration for worktree snapshots"
 sidebarTitle: "Host integration"
-description: "The atomic snapshots host commands, the host SDK functions, and what a host keeps between sleep and wake."
+description: "The atomic snapshots host commands, the host SDK functions, what a host keeps between sleep and wake, and how to bring your own mount controller."
 ---
 
 Use this page if you write a program that runs worktrees for other people, such as a pool host: it builds bases, wakes worktrees on any machine, and saves them after each turn, usually through its own privileged mount helper. To save and restore your own worktrees, use the commands in the [CLI reference](/reference/cli#snapshots-commands) instead. The mount helper's requests are in the [Worktree snapshots reference](/worktree-snapshots/reference#mount-controller-and-mount-helper-protocol).
@@ -352,3 +352,60 @@ A refusal happens before `restore` mounts or writes anything, and exits `1`. A `
 
 - **No head:** ``Chain "CHAIN_ID" has no head, but this restore expected generation GENERATION (--head-must-be GENERATION); nothing was mounted or changed. Run `atomic snapshots list --chain CHAIN_ID` to see the chain.``
 - **Another head:** the message starts `Chain "CHAIN_ID" head is at generation HEAD_GENERATION, but this restore expected generation GENERATION`, or `expected no head` with `--head-must-be 0`.
+
+## Bring your own mount controller
+
+Pass a `SnapshotMountController` as `snapshots.mountController` when your host attaches worktree images itself, from the same process as Atomic, instead of running a mount helper. Atomic then makes its mount calls through your controller instead of its built-in one (Linux `mount`, Windows `diskpart`, macOS `hdiutil`) or a mount helper. Leave `snapshots.mountHelper`, `snapshots.mountHelperImageDir`, and `snapshots.mountHelperSlotDir` unset: with them set, Atomic still names a worktree in the helper's slots folder by its slot.
+
+A controller needs only `mount` and `unmount`. The following Linux example also implements `isMounted`, which a controller that detaches the worktree to save it should have: a save calls it before and after it detaches the worktree. It answers `false` only when `mountpoint` checked the folder and found no mount (exit code `32`) or the folder doesn't exist (Atomic calls it for a worktree folder before `initSnapshotWorktree` creates it). It throws when the check itself fails, so a failed check is never taken for an unmounted worktree.
+
+Before you run the example, you need the following:
+
+- A disk tool your host installs, that `sudo` runs without a password: `attach IMAGE FOLDER` attaches the image file and mounts its file system at the folder, and `detach IMAGE FOLDER [--force]` unmounts and detaches it, refusing while programs still use the folder unless it gets `--force`.
+- A worktree at `/srv/pool/worktrees/doc-42` that `initSnapshotWorktree` set up with the same `snapshots` settings, including this `mountController`, so its image is mounted there.
+
+The example saves that worktree:
+
+```typescript
+import { execFile } from "node:child_process";
+import { stat } from "node:fs/promises";
+import { promisify } from "node:util";
+import { type SnapshotMountController, saveSnapshot } from "@bastani/atomic";
+
+const run = promisify(execFile);
+const diskTool = "/usr/local/sbin/pool-disk";
+const codeOf = (error: unknown) => (error instanceof Error && "code" in error ? error.code : undefined);
+
+const mountController: SnapshotMountController = {
+  async mount({ imagePath, mountPoint }) {
+    await run("sudo", [diskTool, "attach", imagePath, mountPoint]);
+  },
+  async unmount({ imagePath, mountPoint, force }) {
+    await run("sudo", [diskTool, "detach", imagePath, mountPoint, ...(force ? ["--force"] : [])]);
+  },
+  async isMounted(mountPoint) {
+    try {
+      await run("mountpoint", ["--quiet", mountPoint]);
+      return true;
+    } catch (error) {
+      if (codeOf(error) === 32) return false;
+      const folderMissing = await stat(mountPoint).then(
+        () => false,
+        (statError: unknown) => codeOf(statError) === "ENOENT",
+      );
+      if (folderMissing) return false;
+      throw error;
+    }
+  },
+};
+
+const report = await saveSnapshot({
+  cwd: "/srv/pool/worktrees/doc-42",
+  snapshots: { on: true, storage: "file:///srv/pool/snapshots", chain: "doc-42", mountController },
+});
+if (!report.saved) console.error(report.error.code);
+```
+
+Replace `/usr/local/sbin/pool-disk` with your disk tool's path. A save that succeeds returns `saved: true` and the generation it saved, and leaves the worktree mounted. When nothing changed since the last save, it reports `unchanged: true` and returns the existing generation.
+
+With only `mount`, `unmount`, and `isMounted`, a save detaches the worktree while it reads the image, and turn-end saves stay off. To save after every turn, also implement `checkpoint`: it pauses writes, copies the image to a read-only copy, resumes writes, and returns the copy, so a save never detaches or pauses the worktree while it diffs and uploads. Add `release` to delete each copy once Atomic has read it; without it, Atomic closes the copy's descriptor and leaves the copy where it is. Every member and what Atomic passes it are in [In-process `SnapshotMountController`](/worktree-snapshots/reference#in-process-snapshotmountcontroller).

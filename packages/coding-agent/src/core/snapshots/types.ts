@@ -303,19 +303,13 @@ export interface SnapshotNotPreserved {
 	readonly target?: string;
 }
 
-/**
- * Privileged mount / quiesce hook supplied by a host (either in-process via SDK `mountController`
- * or out-of-process via `snapshots.mountHelper` Unix socket / Windows named pipe) or implemented
- * by Atomic's default OS controller.
- *
- * When `checkpoint` is provided, Atomic prefers it over `freeze`/`thaw` for continuing-session
- * saves so the privileged helper freezes, clones `imagePath` to a root-only/immutable copy, thaws
- * in one bounded operation, and hands back a read-only file descriptor (`fd`) plus an optional
- * opaque `attestation` — never holding a filesystem freeze across diffing or network I/O.
- */
+/** The worktree a {@link SnapshotMountController} call acts on: its disk image and the folder it is mounted at. */
 export interface SnapshotMountContext {
+	/** The worktree's disk image file. */
 	readonly imagePath: string;
+	/** The worktree folder, where the image's file system is mounted. */
 	readonly mountPoint: string;
+	/** The image's format: `xfs-raw` on Linux, `vhdx-ntfs` on Windows, `apfs-sparseimage` on macOS. */
 	readonly format: WorktreeImageFormat;
 	/**
 	 * The snapshot chain the image belongs to, when the caller knows it. Before attaching a detached image, the built-in
@@ -342,6 +336,7 @@ export interface SnapshotMountContext {
 	 * checkpoint it is the generation the save publishes.
 	 */
 	readonly generation?: number;
+	/** Aborted when the Atomic command or session that made the call is stopped. */
 	readonly signal?: AbortSignal;
 }
 
@@ -351,9 +346,16 @@ export interface SnapshotDetachOutcome {
 	readonly forcedWhileInUse?: readonly string[];
 }
 
+/** What Atomic passes to {@link SnapshotMountController.checkpoint} for the copy a save reads. */
 export interface SnapshotCheckpointContext extends SnapshotMountContext {
+	/** The chain the save writes. */
 	readonly chain: string;
+	/**
+	 * The generation the save publishes from this copy. A save that finds nothing changed publishes none and keeps the
+	 * existing generation, unless the copy carries an `attestation`.
+	 */
 	readonly generation: number;
+	/** Atomic's ID of the base the chain's generations apply onto. */
 	readonly baseId: string;
 	/**
 	 * The chain the worktree holds, when the save writes another (`fork --new-chain`): a restore of it into the folder
@@ -366,33 +368,84 @@ export interface SnapshotCheckpointContext extends SnapshotMountContext {
 	readonly helperBaseId?: string;
 }
 
+/**
+ * The read-only copy a {@link SnapshotMountController.checkpoint} made. Give `fd` or `clonePath`: Atomic reads the copy
+ * through `fd` when it is set, and through `clonePath` otherwise.
+ */
 export interface SnapshotCheckpointResult {
-	/** Read-only OS file descriptor received via Unix `SCM_RIGHTS` (Linux/macOS). */
+	/** A read-only file descriptor of the copy, such as one a privileged helper sent over a Unix socket (`SCM_RIGHTS`). */
 	readonly fd?: number;
-	/** Read-only clone file path (Windows mount helper places the clone in a SYSTEM-owned read-only folder). */
+	/** The copy's path, for a controller that can't hand over a descriptor (as on Windows). Nothing may write to it. */
 	readonly clonePath?: string;
-	/** Opaque handle passed back to `release` so the helper can clean up its clone. */
+	/** Anything the controller needs to delete the copy; Atomic passes it back to `release` unchanged. */
 	readonly handle?: unknown;
-	/** Optional opaque host attestation stored verbatim in Manifest v3 and returned in save reports. */
+	/** Optional opaque host attestation stored verbatim in the manifest and returned in save reports. */
 	readonly attestation?: unknown;
 }
 
+/**
+ * Mounts, detaches, and copies worktree disk images for Atomic, in place of its built-in OS controller (Linux `mount`
+ * and `fsfreeze`, Windows `diskpart` and `Mount-DiskImage`, macOS `hdiutil`). A host that runs Atomic without the
+ * privileges those need passes one in-process as `snapshots.mountController`, or runs a privileged service as
+ * `snapshots.mountHelper`.
+ *
+ * `mount` and `unmount` are required; every other member is optional. With `checkpoint`, saves take a point-in-time copy
+ * without pausing writes across diffing or uploads, and turn-end saves can run. A controller that detaches the worktree
+ * to save it should also implement `isMounted`, which Atomic calls before and after the detach.
+ */
 export interface SnapshotMountController {
+	/**
+	 * Attaches `imagePath` and mounts its file system at `mountPoint`. With `expect`, check it first (for example, a
+	 * record your host signed for `generation`) and throw to refuse the attach.
+	 */
 	mount(context: SnapshotMountContext): Promise<void>;
+	/**
+	 * Unmounts `mountPoint` and detaches `imagePath`. When programs still use the worktree and `force` isn't set, throw
+	 * rather than cut them off; when `force` cut programs off, return their names as `forcedWhileInUse`.
+	 */
 	// biome-ignore lint/suspicious/noConfusingVoidType: a host controller's unmount may return nothing
 	unmount(context: SnapshotMountContext): Promise<void | SnapshotDetachOutcome>;
+	/**
+	 * Pauses writes to the mounted file system, copies `imagePath` to a read-only copy, resumes writes, and returns the
+	 * copy. Keep the pause to the copy itself: Atomic diffs and uploads from the copy after this returns.
+	 */
 	checkpoint?(context: SnapshotCheckpointContext): Promise<SnapshotCheckpointResult>;
+	/**
+	 * Deletes a copy `checkpoint` returned, once Atomic has read it, and closes its `fd`. Atomic ignores a rejection of the
+	 * promise it returns. Without `release`, Atomic closes `fd` itself and leaves the copy where it is.
+	 */
 	release?(options: { readonly fd?: number; readonly handle?: unknown; readonly signal?: AbortSignal }): Promise<void>;
+	/**
+	 * Pauses writes to the file system mounted at `mountPoint`. A save calls `freeze` and `thaw` only when this controller
+	 * has no `checkpoint`: with one, every save goes through `checkpoint`. It pauses only around a copy of `imagePath`,
+	 * never while it diffs or uploads; where the image folder can't make a reflink copy, turn-end saves stay off.
+	 */
 	freeze?(context: SnapshotMountContext): Promise<void>;
+	/** Resumes writes that `freeze` paused. */
 	thaw?(context: SnapshotMountContext): Promise<void>;
+	/**
+	 * Creates an image of `sizeBytes` bytes at `imagePath` that holds an empty file system of `format`. Preparing a base
+	 * without a source image needs it; without it, that fails with `io`.
+	 */
 	createImage?(options: {
 		readonly imagePath: string;
 		readonly sizeBytes: number;
 		readonly format: WorktreeImageFormat;
 		readonly signal?: AbortSignal;
 	}): Promise<void>;
+	/**
+	 * Whether a file system is mounted at `mountPoint`. A save calls it before and after it detaches the worktree.
+	 * Answer `false` only when you checked and nothing is mounted there, or the folder doesn't exist (Atomic calls it for
+	 * a worktree folder before `initSnapshotWorktree` creates it); throw when you can't tell.
+	 * `expectedImagePath` is the image Atomic expects there, when it knows; the built-in controllers answer for any image.
+	 */
 	isMounted?(mountPoint: string, expectedImagePath?: string): Promise<boolean>;
-	/** Returns the actual backing image path (or device) currently mounted at `mountPoint`, or `undefined` if not mounted. */
+	/**
+	 * The image (or device) mounted at `mountPoint`, or `undefined` when nothing is. Atomic uses it to tell which image a
+	 * folder shows: a restore refuses to hide another image there, and when a session ends, the shutdown hooks of
+	 * extensions the person added run only if the folder shows the worktree's image. It doesn't replace `isMounted` for
+	 * a save's detach checks.
+	 */
 	mountedImagePath?(mountPoint: string): Promise<string | undefined>;
 	/**
 	 * The devices `imagePath` is attached as, whether or not a folder shows its volume: loop devices on Linux
@@ -834,6 +887,11 @@ export interface SnapshotSdkOptions {
 	readonly s3?: S3SnapshotStorageOptions;
 	readonly gcs?: GcsSnapshotStorageOptions;
 	readonly tuning?: Partial<SnapshotStorageTuning>;
+	/**
+	 * Your own mount controller: Atomic makes its mount calls through it instead of `mountHelper` or the built-in one.
+	 * Leave `mountHelper` and its folder settings unset when your host mounts in-process: with them set, Atomic still
+	 * names a worktree in the helper's slots folder by its slot.
+	 */
 	readonly mountController?: SnapshotMountController;
 }
 
