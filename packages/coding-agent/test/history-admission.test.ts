@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, vi } from "vitest";
 import { MemorySessionStore } from "../src/core/storage/session/memory-session-store.js";
-import { HISTORY_SEARCHES_AT_ONCE, runAsHistorySearch } from "../src/core/tools/history-admission.js";
+import { historySearchPlaces, runAsHistorySearch } from "../src/core/tools/history-admission.js";
 import { createHistoryRouter } from "../src/core/tools/history-protocol.js";
 import { historyTaskDeadline } from "../src/core/tools/history-session.js";
 import {
@@ -97,12 +97,13 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 describe("history searches the process runs at once", () => {
 	it("starts at most the process's limit, then the rest in the order they came as earlier ones end", async () => {
 		const { started, call, mostRunning } = harness();
-		const names = Array.from({ length: HISTORY_SEARCHES_AT_ONCE + 4 }, (_, index) => `s${index}`);
+		const places = historySearchPlaces();
+		const names = Array.from({ length: places + 4 }, (_, index) => `s${index}`);
 		for (const name of names) await call(name);
 		await settle();
 		assert.deepEqual(
 			started.map((each) => each.name),
-			names.slice(0, HISTORY_SEARCHES_AT_ONCE),
+			names.slice(0, places),
 		);
 		for (let ended = 0; ended < 4; ended++) {
 			started[ended]!.finish();
@@ -112,14 +113,15 @@ describe("history searches the process runs at once", () => {
 			started.map((each) => each.name),
 			names,
 		);
-		assert.equal(mostRunning(), HISTORY_SEARCHES_AT_ONCE);
+		assert.ok(mostRunning() <= historySearchPlaces(), `${mostRunning()} ran at once`);
 		for (const each of started.slice(4)) each.finish();
 		await settle();
 	});
 
 	it("gives a failed search's place back, and holds none for a search stopped while it waits", async () => {
-		const { started, call, mostRunning } = harness();
-		for (let index = 0; index < HISTORY_SEARCHES_AT_ONCE; index++) await call(`s${index}`);
+		const { started, call } = harness();
+		const places = historySearchPlaces();
+		for (let index = 0; index < places; index++) await call(`s${index}`);
 		const stopped = await call("stopped");
 		await call("next");
 		await settle();
@@ -127,7 +129,7 @@ describe("history searches the process runs at once", () => {
 		started[0]!.finish(new Error("the store failed"));
 		await settle();
 		assert.deepEqual(
-			started.map((each) => each.name).slice(HISTORY_SEARCHES_AT_ONCE),
+			started.map((each) => each.name).slice(places),
 			["next"],
 			"the stopped search never started, and the next one took the failed one's place",
 		);
@@ -135,34 +137,66 @@ describe("history searches the process runs at once", () => {
 		await settle();
 		// Every place is free again: as many searches as the limit start at once.
 		const again = started.length;
-		for (let index = 0; index < HISTORY_SEARCHES_AT_ONCE; index++) await call(`again${index}`);
+		const placesNow = historySearchPlaces();
+		for (let index = 0; index < placesNow + 1; index++) await call(`again${index}`);
 		await settle();
-		assert.equal(started.length - again, HISTORY_SEARCHES_AT_ONCE);
-		assert.equal(mostRunning(), HISTORY_SEARCHES_AT_ONCE);
+		assert.equal(started.length - again, placesNow);
 		for (const each of started.slice(again)) each.finish();
+		await settle();
+		for (const each of started.slice(again + placesNow)) each.finish();
 		await settle();
 	});
 
-	it("starts a search's time limit when it starts, not while it waits for a place", async () => {
+	it("counts a search's wait for a place in its time limit", async () => {
 		const { started, call } = harness();
-		for (let index = 0; index < HISTORY_SEARCHES_AT_ONCE; index++) await call(`s${index}`);
+		const places = historySearchPlaces();
+		for (let index = 0; index < places; index++) await call(`s${index}`);
 		await call("waited");
 		await new Promise((resolve) => setTimeout(resolve, 300));
-		started[0]!.finish();
+		for (const each of started.slice(0, places)) each.finish();
 		await settle();
-		const waited = started.find((each) => each.name === "waited")!;
+		const waited = started.find((each) => each.name === "waited");
+		assert.ok(waited, "it started once the searches before it ended");
+		waited.finish();
+		await settle();
 		assert.ok(
-			waited.limitLeftMs > BACKGROUND_HISTORY_TIME_MS - 100,
-			`${waited.limitLeftMs} ms of the limit were left as it started`,
+			waited.limitLeftMs <= BACKGROUND_HISTORY_TIME_MS - 250,
+			`${waited.limitLeftMs} ms of the limit were left as it started, after waiting 300 ms`,
 		);
-		for (const each of started.slice(1)) each.finish();
-		await settle();
+	});
+
+	it("ends a search that gets no place within its time limit as a search out of time, without a place", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+		try {
+			const { started, call } = harness();
+			const places = historySearchPlaces();
+			for (let index = 0; index < places; index++) await call(`stuck${index}`);
+			await call("starved");
+			await vi.advanceTimersByTimeAsync(BACKGROUND_HISTORY_TIME_MS - 1_000);
+			assert.ok(!started.some((each) => each.name === "starved"), "it waits while its time lasts");
+			await vi.advanceTimersByTimeAsync(1_000);
+			const starved = started.find((each) => each.name === "starved");
+			assert.ok(starved, "it ended its wait when its time ran out");
+			assert.ok(starved.limitLeftMs <= 0, `it had ${starved.limitLeftMs} ms left, so it reads nothing`);
+			starved.finish();
+			// It took no place: the next search still waits for one.
+			await call("later");
+			await vi.advanceTimersByTimeAsync(20);
+			assert.ok(!started.some((each) => each.name === "later"), "every place is still taken");
+			for (const each of started) each.finish();
+			await vi.advanceTimersByTimeAsync(100);
+			started.find((each) => each.name === "later")!.finish();
+			await vi.advanceTimersByTimeAsync(100);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("frees the place of a search that doesn't end once it is stopped", async () => {
 		const { started, call } = harness();
+		const places = historySearchPlaces();
 		const stuck = [];
-		for (let index = 0; index < HISTORY_SEARCHES_AT_ONCE; index++) stuck.push(await call(`stuck${index}`));
+		for (let index = 0; index < places; index++) stuck.push(await call(`stuck${index}`));
 		await call("after-stop");
 		await settle();
 		// The first one never ends, even when stopped, as a search waiting on a store that stopped answering.
@@ -178,16 +212,17 @@ describe("history searches the process runs at once", () => {
 
 	it("keeps the place of a stopped search that doesn't end while as many such searches as the limit are still ending", async () => {
 		const { started, call } = harness();
+		const places = historySearchPlaces();
 		const first = [];
-		for (let index = 0; index < HISTORY_SEARCHES_AT_ONCE; index++) first.push(await call(`stuck-a${index}`));
+		for (let index = 0; index < places; index++) first.push(await call(`stuck-a${index}`));
 		const second = [];
-		for (let index = 0; index < HISTORY_SEARCHES_AT_ONCE; index++) second.push(await call(`stuck-b${index}`));
+		for (let index = 0; index < places; index++) second.push(await call(`stuck-b${index}`));
 		await call("waiting");
 		await settle();
 		// Every first search is stopped and doesn't end: each gives its place to a second one.
 		for (const each of first) void each.stop();
 		await settle();
-		assert.equal(started.filter((each) => each.name.startsWith("stuck-b")).length, HISTORY_SEARCHES_AT_ONCE);
+		assert.equal(started.filter((each) => each.name.startsWith("stuck-b")).length, places);
 		// As many as the limit are still ending, so the second ones keep their places when stopped.
 		for (const each of second) void each.stop();
 		await settle();
@@ -209,15 +244,16 @@ describe("history searches the process runs at once", () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
 		try {
 			const { started, call } = harness();
-			for (let index = 0; index < HISTORY_SEARCHES_AT_ONCE; index++) await call(`stuck${index}`);
+			const places = historySearchPlaces();
+			for (let index = 0; index < places; index++) await call(`stuck${index}`);
+			await vi.advanceTimersByTimeAsync(BACKGROUND_HISTORY_TIME_MS - 20_000);
 			await call("after-limit");
-			await vi.advanceTimersByTimeAsync(BACKGROUND_HISTORY_TIME_MS);
+			await vi.advanceTimersByTimeAsync(20_000);
 			assert.ok(!started.some((each) => each.name === "after-limit"), "the limit alone frees no place");
 			await vi.advanceTimersByTimeAsync(10_000);
-			assert.ok(
-				started.some((each) => each.name === "after-limit"),
-				"a search ten seconds past its limit gave its place back",
-			);
+			const after = started.find((each) => each.name === "after-limit");
+			assert.ok(after, "a search ten seconds past its limit gave its place back");
+			assert.ok(after.limitLeftMs > 0, "the next search got the place with time left");
 			for (const each of started) each.finish();
 			await vi.advanceTimersByTimeAsync(100);
 		} finally {
@@ -227,7 +263,8 @@ describe("history searches the process runs at once", () => {
 
 	it("never starts a search still waiting for its place when its session closes, or one stopped as its place came", async () => {
 		const { started, call } = harness();
-		for (let index = 0; index < HISTORY_SEARCHES_AT_ONCE; index++) await call(`s${index}`);
+		const places = historySearchPlaces();
+		for (let index = 0; index < places; index++) await call(`s${index}`);
 		// A search observed in the foreground, waiting for its place when its session closes.
 		const registry = new HistoryTaskRegistry({ notify: () => {}, automaticBudgetMs: () => 60_000 });
 		let closedStarted = false;
@@ -252,7 +289,7 @@ describe("history searches the process runs at once", () => {
 		await call("after-handover");
 		await settle();
 		await started[0]!.stopSelf();
-		for (let index = 1; index < HISTORY_SEARCHES_AT_ONCE; index++) started[index]!.finish();
+		for (let index = 1; index < places; index++) started[index]!.finish();
 		await settle();
 		assert.equal(closedStarted, false, "the search of the closed session never started");
 		assert.ok(
@@ -260,13 +297,14 @@ describe("history searches the process runs at once", () => {
 			"the search stopped at its handover never started",
 		);
 		assert.ok(started.some((each) => each.name === "after-handover"));
-		for (const each of started.slice(HISTORY_SEARCHES_AT_ONCE)) each.finish();
+		for (const each of started.slice(places)) each.finish();
 		await settle();
 	});
 
 	it("holds a place for a history search run without the session's history tasks too", async () => {
 		const { started, call } = harness();
-		for (let index = 0; index < HISTORY_SEARCHES_AT_ONCE; index++) await call(`s${index}`);
+		const places = historySearchPlaces();
+		for (let index = 0; index < places; index++) await call(`s${index}`);
 		let ran = false;
 		const direct = runAsHistorySearch(undefined, 60_000, async () => {
 			ran = true;
@@ -349,7 +387,8 @@ describe("history searches the process runs at once", () => {
 
 	it("lets reads start while every search place is taken", async () => {
 		const { started, call } = harness();
-		for (let index = 0; index < HISTORY_SEARCHES_AT_ONCE; index++) await call(`s${index}`);
+		const places = historySearchPlaces();
+		for (let index = 0; index < places; index++) await call(`s${index}`);
 		await call("read", "read");
 		await settle();
 		assert.ok(started.some((each) => each.name === "read"));

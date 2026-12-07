@@ -14,7 +14,7 @@ import { createGrepToolDefinition, type GrepToolOptions } from "./grep.ts";
 import { runAsHistorySearch } from "./history-admission.js";
 import { originalHistoryNote } from "./history-search-wire.js";
 import {
-	HISTORY_SEARCH_HOLD_MS,
+	BACKGROUND_HISTORY_TIME_MS,
 	HISTORY_TASK_GUIDELINE,
 	HistoryTaskRegistry,
 	type HistoryWaitInput,
@@ -1018,7 +1018,9 @@ export function createSearchToolDefinition(
 			const registry = history ? options?.historyTasks?.() : undefined;
 			if (!registry) {
 				// Without the session's history tasks, a history search still takes its place among the process's searches.
-				return history ? runAsHistorySearch(signal, HISTORY_SEARCH_HOLD_MS, () => search(signal)) : search(signal);
+				return history
+					? runAsHistorySearch(signal, BACKGROUND_HISTORY_TIME_MS, () => search(signal))
+					: search(signal);
 			}
 			return asSearchResult(
 				await registry.run({
