@@ -173,3 +173,43 @@ describe("headless heap relaunch when the parent dies", () => {
 		PARENT_DEATH_TIMEOUT_MS,
 	);
 });
+
+describe("headless heap relaunch and the folder it started in", () => {
+	// Linux names a process's current folder under /proc; elsewhere the relaunch moves in the same way.
+	it.skipIf(process.platform !== "linux")(
+		"the parent leaves its folder once it only waits for the relaunched child, so a save there can detach the worktree",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "atomic-heap-relaunch-folder-"));
+			const moduleUrl = pathToFileURL(fileURLToPath(new URL("../src/utils/heap-relaunch.ts", import.meta.url))).href;
+			const script = join(dir, "relaunch.mjs");
+			writeFileSync(
+				script,
+				`import { readlinkSync } from "node:fs";
+				import { relaunchWithHeap } from ${JSON.stringify(moduleUrl)};
+				if (process.env.ATOMIC_INTERNAL_HEAP_RELAUNCHED === undefined) {
+					relaunchWithHeap(["--max-old-space-size=256"], []);
+				} else {
+					process.stdout.write("parent folder " + readlinkSync("/proc/" + process.ppid + "/cwd") + "\\n");
+				}`,
+			);
+			const parent = spawn(
+				process.execPath,
+				["--import", `data:text/javascript,${encodeURIComponent(RESOLVE_TS_SOURCES)}`, script],
+				{ cwd: dir, stdio: ["ignore", "pipe", "inherit"] },
+			);
+			try {
+				let output = "";
+				parent.stdout.on("data", (chunk: Buffer) => {
+					output += chunk.toString();
+				});
+				const code = await new Promise<number | null>((resolve) => parent.on("exit", resolve));
+				assert.equal(code, 0, output);
+				assert.equal(output, "parent folder /\n");
+			} finally {
+				parent.kill("SIGKILL");
+				rmSync(dir, { recursive: true, force: true });
+			}
+		},
+		PARENT_DEATH_TIMEOUT_MS,
+	);
+});

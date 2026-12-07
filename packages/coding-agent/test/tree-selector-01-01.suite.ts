@@ -192,6 +192,28 @@ describe("TreeSelectorComponent", () => {
 			expect(rendered).toContain("[context omit: asst-1]");
 		});
 
+		test("focuses the nearest visible ancestor when the current leaf is a session name entry, which the default view hides", () => {
+			const entries: SessionEntry[] = [
+				userMessage("user-1", null, "hello"),
+				assistantMessage("asst-1", "user-1", "hi"),
+				{
+					type: "session_info",
+					id: "info-1",
+					parentId: "asst-1",
+					timestamp: new Date().toISOString(),
+					name: "named session",
+				} as SessionEntry,
+			];
+			const selector = new TreeSelectorComponent(
+				buildTree(entries),
+				"info-1",
+				24,
+				() => {},
+				() => {},
+			);
+			expect(selector.getTreeList().getSelectedNode()?.entry.id).toBe("asst-1");
+		});
+
 		test("focuses nearest visible ancestor when currentLeafId is a thinking_level_change entry", () => {
 			// Similar structure with thinking_level_change instead of model_change
 			const entries = [

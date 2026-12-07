@@ -318,6 +318,69 @@ describe("the save a session makes when its person ends it", () => {
 		assert.match(lines[0]!, /^Warning: Skipped the shutdown hooks of extensions you added \(<inline:2>\)/);
 	});
 
+	/** Quits `s` after a save that detached its worktree and couldn't mount it again, and gives the lines it kept. */
+	async function quitUnmounted(s: Awaited<ReturnType<typeof session>>["session"], cwd: string): Promise<string[]> {
+		const failure = `Nothing was saved: mounting the worktree image again at "${cwd}" after the diff failed (no loop device).`;
+		store.outcomes = [
+			{ saved: false, omitted: [], error: new SnapshotError({ code: "not-mounted", message: failure }), ms: 1 },
+		];
+		store.detaches = true;
+		store.mounted = false;
+		await saveSnapshotAtSessionEnd(s);
+		s.sessionManager.appendMessage({ role: "user", content: "seed", timestamp: 1 });
+		const scope = s.sessionManager.chatRecordScope();
+		assert.ok(scope);
+		const append = vi.spyOn(scope.store, "append");
+		await s.dispose();
+		return append.mock.calls.flatMap(([, , record]) => (record.kind === "line" ? [record.text] : []));
+	}
+
+	test("a quit that skips added hooks names only the added extensions that have a shutdown hook", async () => {
+		const noShutdownHook: InlineExtension = (atomic) => {
+			atomic.on("turn_end", () => {});
+		};
+		const { cwd, session: s } = await session({ extensions: [...shutdownRecorders, noShutdownHook] });
+		const lines = await quitUnmounted(s, cwd);
+		assert.deepEqual(store.hooks, ["own"]);
+		assert.equal(lines.length, 1);
+		assert.match(lines[0]!, /^Warning: Skipped the shutdown hooks of extensions you added \(<inline:2>\): /);
+	});
+
+	test("a quit with no added extension that has a shutdown hook skips nothing and says nothing about hooks", async () => {
+		const { cwd, session: s } = await session({ extensions: [shutdownRecorders[0]!] });
+		const lines = await quitUnmounted(s, cwd);
+		assert.deepEqual(store.hooks, ["own"]);
+		assert.deepEqual(
+			lines.filter((line) => line.includes("Skipped the shutdown hooks")),
+			[],
+		);
+	});
+
+	test("while a quit's added hooks are held back, a reload still runs every extension's shutdown hooks", async () => {
+		const { cwd, session: s } = await session({ extensions: shutdownRecorders });
+		const failure = `Nothing was saved: mounting the worktree image again at "${cwd}" after the diff failed (no loop device).`;
+		store.outcomes = [
+			{ saved: false, omitted: [], error: new SnapshotError({ code: "not-mounted", message: failure }), ms: 1 },
+		];
+		store.detaches = true;
+		store.mounted = false;
+		await saveSnapshotAtSessionEnd(s);
+		s.sessionManager.appendMessage({ role: "user", content: "seed", timestamp: 1 });
+		const scope = s.sessionManager.chatRecordScope();
+		assert.ok(scope);
+		const append = vi.spyOn(scope.store, "append");
+
+		await s.reload();
+
+		assert.deepEqual([...store.hooks].sort(), ["added", "own"], "the reload's shutdown reached both extensions");
+		const lines = append.mock.calls.flatMap(([, , record]) => (record.kind === "line" ? [record.text] : []));
+		assert.deepEqual(
+			lines.filter((line) => line.includes("Skipped the shutdown hooks")),
+			[],
+			"a reload skips no hook, so it says nothing about skipped hooks",
+		);
+	});
+
 	test("at the end of `atomic -p`, a save that didn't detach the worktree leaves it as it was: every hook runs, nothing more is said", async () => {
 		const { session: s } = await session({ extensions: shutdownRecorders });
 		store.outcomes = [saved(11)];
@@ -625,6 +688,24 @@ describe("the save a session makes when its person ends it", () => {
 
 		assert.equal(outcome?.notice, `The worktree snapshot was not saved when the session ended: ${message}`);
 		assert.equal(snapshotEvents().length, 1);
+	});
+
+	test("a failed save stays in the session's transcript as one warning line", async () => {
+		const { cwd, session: s } = await session();
+		const message = `Nothing was saved: mounting the worktree image again at "${cwd}" failed (no loop device).`;
+		store.outcomes = [
+			{ saved: false, omitted: [], error: new SnapshotError({ code: "not-mounted", message }), ms: 1 },
+		];
+		s.sessionManager.appendMessage({ role: "user", content: "seed", timestamp: 1 });
+		const scope = s.sessionManager.chatRecordScope();
+		assert.ok(scope);
+		const append = vi.spyOn(scope.store, "append");
+
+		const outcome = await saveSnapshotAtSessionEnd(s);
+		await s.dispose();
+
+		const lines = append.mock.calls.flatMap(([, , record]) => (record.kind === "line" ? [record.text] : []));
+		assert.deepEqual(lines, [`Warning: ${outcome?.notice}`]);
 	});
 
 	test("saves nothing, and says nothing, outside a snapshot worktree or with snapshots off", async () => {

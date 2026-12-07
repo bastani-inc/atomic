@@ -279,6 +279,12 @@ describe("encryption that can't be applied saves nothing", () => {
 		});
 	}
 
+	test("a store with server-side encryption opens without an encryption key of Atomic's", async () => {
+		const sandbox = createSnapshotSandbox("atomic-encrypt-sse-");
+		const store = await openSnapshotObjectStore({ url: sandbox.storeUrl, encryption: { mode: "sse" }, env: {} });
+		await store.close();
+	});
+
 	test("a key file that can't be read stops the open before any storage provider is created", async () => {
 		const sandbox = createSnapshotSandbox("atomic-encrypt-keyfile-");
 		let providersCreated = 0;
