@@ -394,6 +394,18 @@ export interface PendingRestoreFiles {
 }
 
 /**
+ * How a refusal names the `generation` it was given: a number, string, boolean, `null` or `undefined` as written, and
+ * any other value (a BigInt, a symbol, an object that may refer to itself) by its type only, since turning those into
+ * text can throw.
+ */
+function describeGivenGeneration(generation: unknown): string {
+	if (typeof generation === "string") return JSON.stringify(generation);
+	if (typeof generation === "number" || typeof generation === "boolean" || generation == null)
+		return String(generation);
+	return `a value of type ${typeof generation}`;
+}
+
+/**
  * Checks that the worktree can be restored in place and saves its current files first (refusing when that save
  * fails), without changing a file. A caller that moves the conversation does so between this and `finish`, so the
  * saved current files belong to where the conversation was.
@@ -405,7 +417,7 @@ export async function beginRestoreFiles(options: RestoreFilesOptions): Promise<P
 	if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 1) {
 		throw new SnapshotError({
 			code: "invalid-setting",
-			message: `Restoring files needs \`generation\`, a whole number of 1 or more naming a saved version, not ${JSON.stringify(generation) ?? String(generation)}.`,
+			message: `Restoring files needs \`generation\`, a whole number of 1 or more naming a saved version, not ${describeGivenGeneration(generation)}.`,
 			retryable: false,
 		});
 	}

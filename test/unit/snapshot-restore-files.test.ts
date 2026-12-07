@@ -582,7 +582,9 @@ describe("a copy a killed restore left", () => {
 
 describe("a restore of files asked for a generation that can't be one", () => {
 	test("is refused before anything is saved", async () => {
-		for (const generation of ["abc", 0, -1, 1.5, Number.NaN, null]) {
+		const loop: Record<string, unknown> = {};
+		loop.self = loop;
+		for (const generation of ["abc", 0, -1, 1.5, Number.NaN, null, 3n, loop, Symbol("generation")]) {
 			let saves = 0;
 			await assert.rejects(
 				restoreFilesInPlace({
