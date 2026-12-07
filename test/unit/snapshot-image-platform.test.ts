@@ -199,49 +199,67 @@ describe("platform image formats", () => {
 	});
 });
 
-/** Runs `args` as root: directly when this process is root, else through `sudo -n`; `undefined` when neither can. */
-function asRoot(args: readonly string[]): ReturnType<typeof spawnSync> | undefined {
+/**
+ * The folder the privileged XFS tests run in (`ATOMIC_BLOCKDIFF_XFS_DIR`, set by the job that can mount and set up
+ * loop devices), when root or `sudo -n` can run there; `undefined` otherwise.
+ */
+function privilegedXfsRoot(): string | undefined {
+	const root = process.env.ATOMIC_BLOCKDIFF_XFS_DIR;
+	if (process.platform !== "linux" || !root) return undefined;
+	const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+	return isRoot || spawnSync("sudo", ["-n", "true"], { stdio: "ignore" }).status === 0 ? root : undefined;
+}
+
+/** Runs `args` as root: directly when this process is root, else through `sudo -n`. */
+function asRoot(args: readonly string[]): ReturnType<typeof spawnSync> {
 	if (typeof process.getuid === "function" && process.getuid() === 0) {
 		return spawnSync(args[0]!, args.slice(1), { encoding: "utf8" });
 	}
-	if (spawnSync("sudo", ["-n", "true"], { stdio: "ignore" }).status !== 0) return undefined;
 	return spawnSync("sudo", ["-n", ...args], { encoding: "utf8" });
 }
 
 describe("whether an image file may be attached", () => {
-	test.skipIf(process.platform !== "linux")(
-		"a loop device backed by the image counts, by its path and through another path to the same file",
-		async (context) => {
-			const root = makeTempDir();
-			const folder = join(root, "images");
-			const alias = join(root, "alias");
-			mkdirSync(folder);
-			mkdirSync(alias);
-			const image = join(folder, "generation.img");
-			writeFileSync(image, Buffer.alloc(1024 * 1024));
-			if (asRoot(["true"]) === undefined) return context.skip();
-			const bound = asRoot(["mount", "--bind", folder, alias])!;
-			assert.equal(bound.status, 0, String(bound.stderr));
-			const loop = asRoot(["losetup", "-f", "--show", image])!;
-			try {
-				assert.equal(loop.status, 0, String(loop.stderr));
-				assert.equal(await imageMayBeAttached(image), true, "by its path");
-				// The loop device names the image by the path it was set up with; through the bind mount the same file has
-				// another path, and only its device and inode say it is that file.
-				assert.notEqual(realpathSync(join(alias, "generation.img")), image);
-				assert.equal(await imageMayBeAttached(join(alias, "generation.img")), true, "through another path");
-			} finally {
-				if (loop.status === 0) asRoot(["losetup", "-d", String(loop.stdout).trim()]);
-				asRoot(["umount", alias]);
+	test("a loop device backed by the image counts, by any path to the file, also once the path it was set up through is gone", async (context) => {
+		const xfsRoot = privilegedXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const root = realpathSync(mkdtempSync(join(xfsRoot, "atomic-image-attached-")));
+		tempDirs.push(root);
+		const folder = join(root, "images");
+		const [first, second] = [join(root, "first"), join(root, "second")];
+		for (const dir of [folder, first, second]) mkdirSync(dir);
+		const image = join(folder, "generation.img");
+		writeFileSync(image, Buffer.alloc(1024 * 1024));
+		const devices: string[] = [];
+		const mounted: string[] = [];
+		try {
+			for (const alias of [first, second]) {
+				const bound = asRoot(["mount", "--bind", folder, alias]);
+				assert.equal(bound.status, 0, String(bound.stderr));
+				mounted.push(alias);
 			}
+			const loop = asRoot(["losetup", "-f", "--show", join(first, "generation.img")]);
+			assert.equal(loop.status, 0, String(loop.stderr));
+			devices.push(String(loop.stdout).trim());
+			assert.equal(await imageMayBeAttached(image), true, "by its own path");
+			assert.equal(await imageMayBeAttached(join(second, "generation.img")), true, "through another path");
+			// The path the loop device was set up through goes away; the device still reads the same file.
+			const lazy = asRoot(["umount", "-l", first]);
+			assert.equal(lazy.status, 0, String(lazy.stderr));
+			mounted.splice(mounted.indexOf(first), 1);
+			assert.equal(await imageMayBeAttached(join(second, "generation.img")), true, "once that path is gone");
+			const freed = asRoot(["losetup", "-d", devices.pop()!]);
+			assert.equal(freed.status, 0, String(freed.stderr));
 			assert.equal(await imageMayBeAttached(image), false, "detached");
 			assert.equal(
-				await imageMayBeAttached(join(alias, "generation.img")),
+				await imageMayBeAttached(join(second, "generation.img")),
 				false,
-				"detached, through the other path",
+				"detached, through another path",
 			);
-		},
-	);
+		} finally {
+			for (const device of devices) asRoot(["losetup", "-d", device]);
+			for (const alias of mounted) asRoot(["umount", "-l", alias]);
+		}
+	});
 });
 
 describe("byte formatting", () => {
