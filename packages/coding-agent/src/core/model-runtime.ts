@@ -248,6 +248,15 @@ export class ModelRuntime implements Models {
 	private availabilityError: string | undefined;
 	private refreshSequence = 0;
 	private readonly registrationRefreshes = new Set<Promise<ModelsRefreshResult>>();
+	/** The registration passes running one after another, while registrations keep arriving. */
+	private registrationPasses: Promise<ModelsRefreshResult> | undefined;
+	/** A registration arrived while a pass ran: the passes run once more after it. */
+	private registrationPassOwed = false;
+	/**
+	 * The refresh sequence of the latest registration. A registration pass carries it, as each registration's own pass
+	 * did, so a refresh that starts after the registration still discards the pass instead of racing it.
+	 */
+	private registrationSequence = 0;
 	private startupCatalogRestoredMark: { readonly inputs: number; readonly seq: number } | undefined;
 	private constructor(
 		credentials: RuntimeCredentials,
@@ -1658,10 +1667,36 @@ export class ModelRuntime implements Models {
 	 */
 	private scheduleRegistrationRefresh(): void {
 		this.markCatalogInputsChanged();
-		const sequence = ++this.refreshSequence;
-		const refresh = this.runRefresh({ allowNetwork: false }, sequence, true);
-		this.registrationRefreshes.add(refresh);
-		void refresh.finally(() => this.registrationRefreshes.delete(refresh));
+		// A running pass that has not loaded its config yet answers for inputs that changed: it is discarded.
+		this.registrationSequence = ++this.refreshSequence;
+		if (this.registrationPasses !== undefined) {
+			// Registrations that arrive while a pass runs, as when many sessions open at once, share one more pass.
+			this.registrationPassOwed = true;
+			return;
+		}
+		const passes = this.runRegistrationPasses();
+		this.registrationPasses = passes;
+		this.registrationRefreshes.add(passes);
+		void passes.finally(() => this.registrationRefreshes.delete(passes));
+	}
+
+	/** Runs registration passes until one ends with no registration owed a pass of its own. */
+	private async runRegistrationPasses(): Promise<ModelsRefreshResult> {
+		for (;;) {
+			this.registrationPassOwed = false;
+			let result: ModelsRefreshResult | undefined;
+			let failure: unknown;
+			try {
+				result = await this.runRefresh({ allowNetwork: false }, this.registrationSequence, true);
+			} catch (error) {
+				failure = error;
+			}
+			if (this.registrationPassOwed) continue;
+			// Cleared as the passes stop, in this same step: a registration after it starts passes of its own.
+			this.registrationPasses = undefined;
+			if (failure !== undefined) throw failure;
+			return result!;
+		}
 	}
 
 	/**
