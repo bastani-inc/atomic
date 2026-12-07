@@ -471,7 +471,7 @@ The following table lists the parameters for the `subagent` tool:
 | `model` | string | Agent default | Override model (`provider/id[:effort]` or `"auto"`). |
 | `group` | `string \| boolean` | Parent group | Intercom group name, or `true` for a fresh shared UUID group per parallel set. |
 | `tasks` | array | None | Parallel tasks supporting `agent`, `task`, `cwd`, `worktree` (named), `count`, `output`, `outputMode`, `reads`, `progress`, `skill`, `model`, `group`, and `heartbeatMs`. |
-| `concurrency` | number | Config or no separate per-launch cap | Maximum concurrent tasks for this parallel launch (when omitted and `parallel.concurrency` is unset, tasks use the shared machine-sized pool). |
+| `concurrency` | number | Config or no separate per-launch cap | Maximum concurrent tasks for this parallel launch (overrides `parallel.concurrency`). |
 | `worktree` | `boolean \| { branch, base?, path? }` | `false` | `true` creates temporary Git worktrees for parallel `tasks` (or coalesced bursts; ignored on a standalone single-agent call, so use `worktree: { branch }` for single-agent isolation). `{ branch, base?, path? }` checks out a named worktree; see [Named worktrees](#named-worktrees). |
 | `context` | `"fresh" \| "fork"` | Agent default or `"fresh"` | `fork` branches from the parent's current leaf. Packaged `worker` defaults to `fork`; every other built-in defaults to `fresh`. |
 | `agentScope` | `"user" \| "project" \| "both"` | `"both"` | Agent discovery scope. Project wins on name collisions. |

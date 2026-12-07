@@ -130,8 +130,8 @@ The following table lists every supported `config.json` key:
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `parallel.maxTasks` | Unbounded | Optional maximum tasks allowed in one parallel launch (counted after `tasks[].count` expansion). When omitted, excess tasks wait in FIFO order within a session (single calls cap eager expansion at 10,000 tasks regardless of `parallel.maxTasks`, and cap `worktree: true` or distinct named worktrees at 64 per call; split larger swarms across multiple calls). |
-| `parallel.concurrency` | No separate per-launch cap | Optional maximum concurrent tasks per parallel launch. Overridden by per-call `concurrency`. When omitted, tasks use the shared machine-sized slot pool (or `parallel.runningCapacity` when set). |
+| `parallel.maxTasks` | Unbounded | Optional maximum tasks allowed in one parallel launch (counted after `tasks[].count` expansion); oversized calls are rejected. Single calls cap eager expansion at 10,000 tasks regardless of `parallel.maxTasks`, and cap `worktree: true` or distinct named worktrees at 64 per call (split larger swarms across multiple calls). |
+| `parallel.concurrency` | No separate per-launch cap | Optional maximum concurrent tasks per parallel launch. Overridden by per-call `concurrency`. |
 | `parallel.runningCapacity` | Automatic (machine-sized) | Optional override for simultaneously running subagents across this session (also caps concurrent released-subagent wakes). When omitted, Atomic automatically bounds active subagents and startup waves to the machine's CPU, memory, heap, and (on Linux) file-descriptor limits and queues extra subagents in FIFO order within a session (while sharing slots across sessions). |
 | `resumeInFlight` | `"never"` | Controls how startup and `/resume` handle paused or quit subagents awaiting resume: `"never"`, `"ask"` (one confirmation prompt; falls back to `"never"` without a UI), or `"auto"`. |
 | `sessionStartTimeoutMs` | `300000` | Startup budget per attempt in milliseconds (`1` to `2147483647`). Queue wait under `parallel.runningCapacity` doesn't count. |
