@@ -807,15 +807,6 @@ export interface GrepOptions {
    * reached.
    */
   maxCountPerFile?: number
-  /**
-   * Files to leave unopened, each as `device:inode` in decimal, as `stat`
-   * reports them. A file is checked with `stat`, which opens nothing, and
-   * skipped before it is opened, whatever path or link reaches it. Atomic
-   * passes the files that carry the locks of a SQLite database its own
-   * process has open: closing any descriptor of such a file in the process
-   * ends those locks. Ignored where the platform reports no inodes.
-   */
-  excludeFiles?: Array<string>
   /** Abort signal for cancelling the operation. */
   signal?: unknown
   /** Timeout in milliseconds for the operation. */

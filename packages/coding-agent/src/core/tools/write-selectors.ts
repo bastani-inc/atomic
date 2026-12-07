@@ -185,7 +185,7 @@ export function withWriteSelectors(
 					"SQLite write selectors must not include query parameters.",
 					{ path },
 				);
-			const sqlite = await inCallOrder(() => sqliteSelectorForPath(path, executionCwd));
+			const sqlite = await inCallOrder(() => sqliteSelectorForPath(path, executionCwd, "write"));
 			if (!sqlite && parseSqliteSelector(path)?.table)
 				throw new WriteSelectorError("sqlite-not-found", `SQLite database not found or is not SQLite: ${path}`, {
 					path,
@@ -198,7 +198,7 @@ export function withWriteSelectors(
 			const archive = parseArchiveSelector(path);
 			if (archive) {
 				const archivePath = await withResolvingFileMutationQueue(
-					async () => (await resolveArchiveSelector(archive, executionCwd)).archivePath,
+					async () => (await resolveArchiveSelector(archive, executionCwd, "write")).archivePath,
 					async (resolvedPath) => {
 						await writeArchiveSelector({ ...archive, archivePath: resolvedPath }, content);
 						return resolvedPath;

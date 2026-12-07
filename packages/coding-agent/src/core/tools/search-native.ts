@@ -1,4 +1,6 @@
+import { spawn } from "node:child_process";
 import { dirname, isAbsolute, join } from "node:path";
+import { createChildProcessEnvironment } from "../../utils/child-process.ts";
 import { createModuleRequire } from "../../utils/module-require.js";
 
 type NativeBinding = {
@@ -70,8 +72,6 @@ export type NativeGrepOptions = {
 	maxColumns?: number;
 	mode?: "content" | "count" | "filesWithMatches";
 	maxCountPerFile?: number;
-	/** Files to leave unopened, as `device:inode` in decimal: the in-process walker skips them under any name. */
-	excludeFiles?: string[];
 	signal?: AbortSignal;
 	timeoutMs?: number;
 };
@@ -87,17 +87,7 @@ export type NativeGrepResult = {
 };
 export type NativeTextSearchOptions = Omit<
 	NativeGrepOptions,
-	| "path"
-	| "cwd"
-	| "glob"
-	| "type"
-	| "hidden"
-	| "gitignore"
-	| "cache"
-	| "maxCountPerFile"
-	| "excludeFiles"
-	| "signal"
-	| "timeoutMs"
+	"path" | "cwd" | "glob" | "type" | "hidden" | "gitignore" | "cache" | "maxCountPerFile" | "signal" | "timeoutMs"
 >;
 export type NativeTextSearchResult = {
 	matches: Array<Omit<NativeGrepMatch, "path">>;
@@ -149,6 +139,84 @@ export function nativeSearchBindingPath(): string | undefined {
 		}
 	}
 	return cachedBindingPath || undefined;
+}
+
+/**
+ * The script a native search's child process runs: it reads one request (the engine's path, `grep` or `glob`, and its
+ * options) from stdin, runs it on the engine it loads, and writes `{ result }` or `{ error }` as JSON.
+ */
+const NATIVE_SEARCH_CHILD_SOURCE = `let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => { input += chunk; });
+process.stdin.on("end", () => {
+	const { binding, operation, options } = JSON.parse(input);
+	Promise.resolve()
+		.then(() => require(binding)[operation](options))
+		.then(
+			(result) => process.stdout.write(JSON.stringify({ result })),
+			(error) => process.stdout.write(JSON.stringify({ error: String(error && error.message ? error.message : error) })),
+		);
+});`;
+
+function runNativeSearchInChildProcess<Options extends { signal?: AbortSignal; cache?: boolean }, Result>(
+	binding: string,
+	operation: "grep" | "glob",
+	{ signal, ...options }: Options,
+): Promise<Result> {
+	return new Promise((resolve, reject) => {
+		if (signal?.aborted) {
+			reject(signal.reason);
+			return;
+		}
+		// A compiled Atomic runs the script as the Bun runtime it carries; Node and Bun ignore the variable otherwise.
+		const child = spawn(process.execPath, ["-e", NATIVE_SEARCH_CHILD_SOURCE], {
+			env: createChildProcessEnvironment({ BUN_BE_BUN: "1" }),
+			stdio: ["pipe", "pipe", "pipe"],
+		});
+		const stdout: Buffer[] = [];
+		let stderr = "";
+		const stop = () => child.kill();
+		signal?.addEventListener("abort", stop, { once: true });
+		child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
+		child.stderr.on("data", (chunk: Buffer) => {
+			stderr += chunk.toString("utf8");
+		});
+		child.on("error", (error) => {
+			signal?.removeEventListener("abort", stop);
+			reject(error);
+		});
+		child.on("close", (code) => {
+			signal?.removeEventListener("abort", stop);
+			if (signal?.aborted) {
+				reject(signal.reason);
+				return;
+			}
+			let answer: { result?: Result; error?: string };
+			try {
+				answer = JSON.parse(Buffer.concat(stdout).toString("utf8")) as { result?: Result; error?: string };
+			} catch {
+				reject(new Error(`The native search process exited with code ${code}: ${stderr.trim()}`));
+				return;
+			}
+			if (answer.error !== undefined) reject(new Error(answer.error));
+			else resolve(answer.result as Result);
+		});
+		child.stdin.end(JSON.stringify({ binding, operation, options: { ...options, cache: false } }));
+	});
+}
+
+/**
+ * The native search engine's `grep` and `glob`, run in a child process of this executable, for a search that must not
+ * open files in this process; undefined where the engine can't be found. Each call starts one child, which loads the
+ * engine, runs the search and exits; its scan cache lasts only that call.
+ */
+export function nativeSearchInChildProcess(): Pick<NativeBinding, "grep" | "glob"> | undefined {
+	const binding = nativeSearchBindingPath();
+	if (binding === undefined) return undefined;
+	return {
+		grep: (options) => runNativeSearchInChildProcess(binding, "grep", options),
+		glob: (options) => runNativeSearchInChildProcess(binding, "glob", options),
+	};
 }
 
 export function invalidateNativeSearchCache(path?: string): void {

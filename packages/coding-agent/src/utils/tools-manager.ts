@@ -533,6 +533,22 @@ export async function ensureTool(
 	}
 }
 
+/**
+ * The failure of a search that needs fd or ripgrep when neither PATH nor Atomic's tools folder has it and Atomic didn't
+ * download it, with `warning` saying why (offline mode, or a platform with no download), and how to install it.
+ */
+export function missingSearchTool(tool: "fd" | "rg", warning: string | undefined): Error {
+	const install =
+		tool === "rg"
+			? "Install ripgrep so `rg` is on PATH, for example with `brew install ripgrep` on macOS or `sudo apt install ripgrep` on Debian and Ubuntu, then search again."
+			: "Install fd so `fd` or `fdfind` is on PATH, for example with `brew install fd` on macOS or `sudo apt install fd-find` on Debian and Ubuntu, then search again.";
+	const name = tool === "rg" ? "ripgrep (`rg`)" : "`fd`";
+	const why = warning === undefined ? "" : ` (${warning.replace(/\.$/, "")})`;
+	return new Error(
+		`Atomic runs this search with ${name}, which isn't installed, and Atomic didn't download it${why}. ${install}`,
+	);
+}
+
 // Git is provisioned as a complete distribution (helpers, templates, CA bundle), not a single binary, so it has its
 // own pinned release table, layout, and environment.
 

@@ -1,7 +1,6 @@
 // File reading and candidate filtering for native grep.
 
 use std::{
-	collections::HashSet,
 	fs::File,
 	io::{self, Read},
 	path::{Path, PathBuf},
@@ -62,39 +61,6 @@ impl FileBytes {
 			Self::Mapped(mapped) => mapped.as_ref(),
 			Self::Owned(bytes) => bytes.as_slice(),
 		}
-	}
-}
-
-/// Files a search leaves unopened, by device and inode (see `GrepOptions::exclude_files`).
-#[derive(Default)]
-pub(super) struct ExcludedFiles(HashSet<(u64, u64)>);
-
-impl ExcludedFiles {
-	/// Parses `device:inode` pairs in decimal.
-	pub(super) fn parse(ids: Option<&[String]>) -> Result<Self> {
-		let mut files = HashSet::new();
-		for id in ids.unwrap_or_default() {
-			let pair = id
-				.split_once(':')
-				.and_then(|(device, inode)| Some((device.parse().ok()?, inode.parse().ok()?)))
-				.ok_or_else(|| Error::from_reason(format!("Invalid excluded file: {id}")))?;
-			files.insert(pair);
-		}
-		Ok(Self(files))
-	}
-
-	/// Whether `path` names an excluded file, read with `stat`, which opens nothing.
-	#[cfg(unix)]
-	fn excludes(&self, path: &Path) -> bool {
-		use std::os::unix::fs::MetadataExt;
-		!self.0.is_empty()
-			&& std::fs::metadata(path)
-				.is_ok_and(|metadata| self.0.contains(&(metadata.dev(), metadata.ino())))
-	}
-
-	#[cfg(not(unix))]
-	fn excludes(&self, _path: &Path) -> bool {
-		false
 	}
 }
 
@@ -162,12 +128,8 @@ pub(super) fn matches_type_filter(path: &Path, filter: &TypeFilter) -> bool {
 	filter.match_ext(ext)
 }
 
-/// Read file bytes, distinguishing oversized files from other skips. An excluded file is skipped
-/// before it is opened.
-pub(super) fn read_file_bytes(path: &Path, excluded: &ExcludedFiles) -> io::Result<ReadFile> {
-	if excluded.excludes(path) {
-		return Ok(ReadFile::Skipped);
-	}
+/// Read file bytes, distinguishing oversized files from other skips.
+pub(super) fn read_file_bytes(path: &Path) -> io::Result<ReadFile> {
 	let file = match File::open(path) {
 		Ok(file) => file,
 		Err(err)

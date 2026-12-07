@@ -8,15 +8,16 @@ import { createChildProcessEnvironment } from "../../utils/child-process.ts";
 import { spawnHostProcess } from "../../utils/host-spawn.ts";
 import { attachLineReader } from "../../utils/lines.ts";
 import type { ManagedToolError } from "../../utils/managed-tool-errors.ts";
-import { ensureTool } from "../../utils/tools-manager.ts";
+import { ensureTool, missingSearchTool } from "../../utils/tools-manager.ts";
 import { experimentalToolSamplingProperty } from "../experimental.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
+import { openDatabasePaths } from "../storage/open-database-files.js";
 import { withBuiltinToolBlockRenderers } from "./builtin-renderers.js";
 import { FileToolAbortedError } from "./file-tool-errors.ts";
 import { literalPathLike, normalizePathLikeInput, splitPathLikeGlob } from "./glob-path-utils.ts";
 import { pathExists, resolveToCwdAsync } from "./path-utils.ts";
 import { type InternalResourceContext, isInternalUrl, resolveInternalSelector } from "./resource-selectors.ts";
-import { loadNativeSearchBinding } from "./search-native.ts";
+import { loadNativeSearchBinding, nativeSearchInChildProcess } from "./search-native.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
 
@@ -575,7 +576,23 @@ export function createFindToolDefinition(
 							);
 							return;
 						}
-						const nativeBinding = loadNativeSearchBinding();
+						// While this process holds a SQLite database open, the search runs in another process: fd, or the native
+						// engine in a child process where fd isn't available. The in-process walker opens and closes ignore
+						// files, and closing a descriptor of a database's file here ends the locks SQLite holds on it.
+						const holdsDatabase = openDatabasePaths().length > 0;
+						let downloadFailure: ManagedToolError | undefined;
+						let warning: string | undefined;
+						const findFd = () =>
+							ensureTool("fd", (status) => {
+								downloadFailure = status.error;
+								if (status.type === "warning") warning = status.message;
+							});
+						const fdFirst = holdsDatabase ? await findFd() : undefined;
+						const nativeBinding = !holdsDatabase
+							? loadNativeSearchBinding()
+							: fdFirst === undefined
+								? nativeSearchInChildProcess()
+								: undefined;
 						if (nativeBinding) {
 							const matches: { path: string; mtime: number }[] = exactFileResults.map((path) => ({
 								path,
@@ -655,16 +672,13 @@ export function createFindToolDefinition(
 							);
 							return;
 						}
-						let downloadFailure: ManagedToolError | undefined;
-						const fdPath = await ensureTool("fd", (status) => {
-							downloadFailure = status.error;
-						});
+						const fdPath = fdFirst ?? (holdsDatabase ? undefined : await findFd());
 						if (signal?.aborted) {
 							settle(() => reject(new FileToolAbortedError(signal.reason)));
 							return;
 						}
 						if (!fdPath) {
-							const failure = downloadFailure ?? new Error("fd is not available and could not be downloaded");
+							const failure = downloadFailure ?? missingSearchTool("fd", warning);
 							settle(() => reject(failure));
 							return;
 						}
