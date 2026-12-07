@@ -300,10 +300,10 @@ const WRITE_INDEX_DELAY_MS = 100;
 /**
  * After each index write of a session this process wrote, its indexing rests this many times as long as the write took,
  * so index writes take at most an eighth of the time. On a store busy with other writes each index write waits longer to
- * commit, so the indexing rests longer too, and saves and searches get the store first. Measured with 30 subagents
- * saving and searching at once on a 2.8 GB indexed SQLite store, 16 minutes per run, search p95 / slowest: no rest
- * 12-17 s / 41-52 s, three times 5.9 s / 11.7 s, seven times 5.5 s / 6.2 s, and the same store without an index 5.3 s /
- * 5.8 s.
+ * commit, so the indexing rests longer too, which leaves more of the store's time to saves and searches. Measured with
+ * 30 subagents saving and searching at once on a 2.8 GB indexed SQLite store, 16 minutes per run, search p95 / slowest:
+ * no rest 12-17 s / 41-52 s, three times 5.9 s / 11.7 s, seven times 5.5 s / 6.2 s, and the same store without an index
+ * 5.3 s / 5.8 s.
  */
 const WRITE_INDEX_REST_FACTOR = 7;
 /**
