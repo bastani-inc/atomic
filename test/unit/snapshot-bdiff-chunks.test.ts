@@ -911,7 +911,7 @@ describe("reassembling a bdiff from stored chunks", () => {
 		assert.equal((await readBdiffHeader(out)).totalDiffBytes, total);
 	});
 
-	test("downloads fewer chunks at once when each chunk is large", async () => {
+	test("bounds the chunks in flight by their stored size, not their bucket's, and by the request cap", async () => {
 		const dir = makeTempDir();
 		const big = 64 * 1024 * 1024;
 		const payload = filled(KIB4, 9);
@@ -951,18 +951,19 @@ describe("reassembling a bdiff from stored chunks", () => {
 			});
 			return peak;
 		};
-		// 256 MiB of chunks in flight at most: three 64 MiB chunks (each counted with 1 MiB of compression overhead).
-		assert.equal(await peakFor(big, 12, 16), 3);
+		// 4 KiB stored in 64 MiB buckets: what the reads hold is the stored bytes, so all twelve go at once.
+		assert.equal(await peakFor(big, 12, 16), 12);
 		assert.equal(await peakFor(CHUNK, 12, 16), 12);
-		// Small chunks download 32 at a time unless the caller asks for fewer.
-		assert.equal(await peakFor(CHUNK, 40), 32);
+		// Small chunks download 128 at a time unless the caller asks for fewer.
+		assert.equal(await peakFor(CHUNK, 200), 128);
+		assert.equal(await peakFor(CHUNK, 40, 8), 8);
 	});
 
 	test("a failed chunk download stops the others and starts no more, and nothing is left running", async () => {
 		const dir = makeTempDir();
 		const payload = filled(KIB4, 4);
 		const digest = sha256(payload);
-		const chunks = Array.from({ length: 40 }, (_, bucket) => ({
+		const chunks = Array.from({ length: 200 }, (_, bucket) => ({
 			bucket,
 			ranges: [{ offset: bucket * CHUNK, length: KIB4 }],
 			dataKey: dataObjectKey(digest),
@@ -995,15 +996,16 @@ describe("reassembling a bdiff from stored chunks", () => {
 		const out = join(dir, "stopped.bdiff");
 		await assert.rejects(
 			reassembleBdiffFromChunks(store, {
-				targetSize: 40 * CHUNK,
-				baseSize: 40 * CHUNK,
+				targetSize: 200 * CHUNK,
+				baseSize: 200 * CHUNK,
 				chunkSizeBytes: CHUNK,
 				chunks,
 				outBdiffPath: out,
 			}),
 			/^Error: storage went away$/u,
 		);
-		assert.equal(started, 32);
+		// The first 128 were in flight when the first failed; none of the other 72 started.
+		assert.equal(started, 128);
 		assert.equal(running, 0);
 		assert.equal(existsSync(out), false);
 	});

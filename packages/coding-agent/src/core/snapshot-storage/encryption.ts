@@ -514,9 +514,13 @@ export function decryptSnapshotPayload(
 		decipher.setAuthTag(tag);
 		const first = decipher.update(ciphertext);
 		const rest = decipher.final();
-		const plaintext = new Uint8Array(first.byteLength + rest.byteLength);
-		plaintext.set(first, 0);
-		plaintext.set(rest, first.byteLength);
+		// GCM hands back every byte from `update`: joining an empty `final` onto it would hold a third copy.
+		let plaintext = new Uint8Array(first.buffer, first.byteOffset, first.byteLength);
+		if (rest.byteLength > 0) {
+			plaintext = new Uint8Array(first.byteLength + rest.byteLength);
+			plaintext.set(first, 0);
+			plaintext.set(rest, first.byteLength);
+		}
 		if (expectedPlaintextSha256 !== undefined) {
 			const actualSha = sha256Bytes(plaintext);
 			if (actualSha !== expectedPlaintextSha256) {
@@ -561,6 +565,8 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 	readonly url: string;
 	readonly cacheNamespace: string;
 	readonly usesHostCredential?: boolean;
+	/** A read holds the envelope and the plaintext. */
+	readonly materializesReads = true;
 	/** Present only when the wrapped store has one, so probes fall back to put/get/delete otherwise. */
 	readonly writeProbe?: (payload: Uint8Array, signal?: AbortSignal) => Promise<void>;
 	/** Data objects are stored under keyed names that reveal nothing about their content. */

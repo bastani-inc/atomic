@@ -31,6 +31,40 @@ export interface StoredChunkObject {
 	readonly rawBytes: number;
 }
 
+/** The window Atomic's own chunk frames ask for, 512 KiB, whatever their size: zstd's at level 1. */
+const OWN_FRAME_WINDOW_LOG = 19;
+
+/**
+ * The largest zstd window a chunk's frames may ask for: the smallest power of two that holds its uncompressed bytes,
+ * but never less than Atomic's own frames ask for, and never more than {@link ZSTD_DECOMPRESS_WINDOW_LOG_MAX}. A frame
+ * that asks for more is refused as damaged instead of making the decoder allocate the larger window.
+ */
+export function chunkZstdWindowLog(rawBytes: number): number {
+	const fits = Math.ceil(Math.log2(Math.max(1, rawBytes)));
+	return Math.min(ZSTD_DECOMPRESS_WINDOW_LOG_MAX, Math.max(OWN_FRAME_WINDOW_LOG, fits));
+}
+
+/** What zstd's decoder holds besides its window: its context and the block it is decoding, rounded up. */
+const ZSTD_DECODER_OVERHEAD_BYTES = 512 * 1024;
+
+/**
+ * The memory decoding `chunk` is charged against a decoding budget, which schedules decodes by the buffers they hold:
+ * its zstd window and the decoder's own state; the 1 MiB read being decoded and the next one read ahead; and three
+ * 256 KiB pieces of output (the one being written, the next one queued, and the one being decoded into). Uncompressed,
+ * its one 1 MiB read.
+ */
+export function chunkDecodeBytes(chunk: Pick<StoredChunkObject, "encoding" | "rawBytes">): number {
+	return chunk.encoding === "zstd"
+		? 2 ** chunkZstdWindowLog(chunk.rawBytes) +
+				ZSTD_DECODER_OVERHEAD_BYTES +
+				2 * ZSTD_DECOMPRESS_READ_BYTES +
+				3 * ZSTD_DECOMPRESS_OUTPUT_BYTES
+		: RAW_READ_BYTES;
+}
+
+/** Runs one chunk's decoding once the memory it holds, `bytes`, fits the caller's budget. */
+export type ChunkDecodeLimit = <T>(bytes: number, decode: () => Promise<T>) => Promise<T>;
+
 /** Receives a piece of a chunk's uncompressed bytes and the piece's offset within them; the next piece waits for it. */
 export type ChunkRawBytesSink = (bytes: Buffer, rawOffset: number) => Promise<void>;
 
@@ -61,7 +95,7 @@ async function handOnZstd(
 			createReadStream(storedPath, { highWaterMark: ZSTD_DECOMPRESS_READ_BYTES }),
 			createZstdDecompress({
 				chunkSize: ZSTD_DECOMPRESS_OUTPUT_BYTES,
-				params: { [zlibConstants.ZSTD_d_windowLogMax]: ZSTD_DECOMPRESS_WINDOW_LOG_MAX },
+				params: { [zlibConstants.ZSTD_d_windowLogMax]: chunkZstdWindowLog(chunk.rawBytes) },
 			}),
 			async (pieces: AsyncIterable<Buffer>) => {
 				for await (const piece of pieces) await handOn(piece);
@@ -103,8 +137,8 @@ async function handOnRaw(
  * Downloads `chunk` into `scratchDir` (checked against `dataSha256`), then streams its uncompressed bytes to `onRaw` in
  * order and checks that they are exactly `rawBytes` long with SHA-256 `rawSha256`. Returns `false`, having called
  * `onRaw` never, when storage has no such object. `onRaw` may already have received bytes when a later check fails,
- * so the caller discards what it wrote on any error. The downloaded file is removed whatever happens. Memory stays
- * bounded: a 1 MiB read, the decoder's window and 256 KiB pieces of output.
+ * so the caller discards what it wrote on any error. The downloaded file is removed whatever happens. Decoding holds
+ * at most {@link chunkDecodeBytes}, and starts once `decodeLimit`, when given, admits it.
  */
 export async function streamChunkObject(
 	store: SnapshotObjectStore,
@@ -112,6 +146,7 @@ export async function streamChunkObject(
 	scratchDir: string,
 	onRaw: ChunkRawBytesSink,
 	signal?: AbortSignal,
+	decodeLimit?: ChunkDecodeLimit,
 ): Promise<boolean> {
 	if (chunk.encoding !== "zstd" && chunk.dataSha256 !== chunk.rawSha256) {
 		throw corruptChunk(
@@ -142,9 +177,11 @@ export async function streamChunkObject(
 			}
 			rawOffset += piece.byteLength;
 		};
-		if (chunk.encoding === "zstd") {
-			await handOnZstd(storedPath, chunk, handOn, signal);
-		} else {
+		const decode = async (): Promise<void> => {
+			if (chunk.encoding === "zstd") {
+				await handOnZstd(storedPath, chunk, handOn, signal);
+				return;
+			}
 			try {
 				await handOnRaw(storedPath, handOn, signal);
 			} catch (error) {
@@ -155,7 +192,8 @@ export async function streamChunkObject(
 					error,
 				);
 			}
-		}
+		};
+		await (decodeLimit === undefined ? decode() : decodeLimit(chunkDecodeBytes(chunk), decode));
 		if (rawOffset !== chunk.rawBytes) {
 			throw corruptChunk(
 				chunk.encoding === "zstd"

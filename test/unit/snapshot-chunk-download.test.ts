@@ -168,6 +168,36 @@ describe("streaming one stored chunk", () => {
 		assert.ok(error.cause instanceof Error, "the decoder's error is the cause");
 	});
 
+	test("refuses a zstd frame that asks for a larger window than its chunk's bytes need, and decodes one that doesn't", async () => {
+		const dir = tempDir();
+		const store = await openStore(dir);
+		/** One frame holding `raw` in a single uncompressed block, declaring a window of 2 ** `windowLog` bytes. */
+		const frame = (raw: Buffer, windowLog: number) => {
+			const blockHeader = Buffer.alloc(3);
+			blockHeader.writeUIntLE(1 | (raw.byteLength << 3), 0, 3);
+			return Buffer.concat([Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00, (windowLog - 10) << 3]), blockHeader, raw]);
+		};
+		// 300 bytes need no more than the 512 KiB window Atomic's own frames ask for: one asking for 8 MiB would make the
+		// decoder hold 8 MiB for them.
+		const wide = await storedChunk(store, frame(RAW, 23), "zstd");
+		const error = await streamChunkObject(store, wide, dir, async () => {}).then(
+			() => assert.fail("expected a refusal"),
+			(err: unknown) => err,
+		);
+		assert.ok(isSnapshotError(error) && error.code === "corrupt", String(error));
+		assert.match(error.message, /^Failed to decompress snapshot chunk "data\/sha256\/.+": .*too much memory/u);
+
+		for (const windowLog of [10, 19]) {
+			const narrow = await storedChunk(store, frame(RAW, windowLog), "zstd");
+			const pieces: Buffer[] = [];
+			assert.equal(
+				await streamChunkObject(store, narrow, dir, async (bytes) => void pieces.push(Buffer.from(bytes))),
+				true,
+			);
+			assert.deepEqual(Buffer.concat(pieces), RAW, `window 2 ** ${windowLog}`);
+		}
+	});
+
 	test("names an uncompressed chunk longer or shorter than its record, with no cause it doesn't have", async () => {
 		const dir = tempDir();
 		const store = await openStore(dir);
