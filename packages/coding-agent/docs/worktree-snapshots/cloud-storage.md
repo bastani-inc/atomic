@@ -359,7 +359,7 @@ Every surface reads the same settings using one precedence order (highest first)
 
 1. **RPC** (`set_snapshots`)
 2. **SDK** (`createAgentSession({ snapshots })`)
-3. **CLI flag** (`--snapshots` or `--no-snapshots`, `--snapshots-storage URL`, `--snapshots-base-storage URL`, `--snapshots-credential-file PATH`, `--snapshots-base-credential-file PATH`, `--snapshots-chain CHAIN_ID`)
+3. **CLI flag** (`--snapshots` or `--no-snapshots` on any `atomic` run; `--storage URL`, `--base-storage URL`, `--credential-file PATH`, `--base-credential-file PATH`, and `--chain CHAIN_ID` on an `atomic snapshots` command)
 4. **Environment variable** (`ATOMIC_SNAPSHOTS`, `ATOMIC_SNAPSHOTS_STORAGE`, `ATOMIC_SNAPSHOTS_BASE_STORAGE`, `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE`, `ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE`, `ATOMIC_SNAPSHOTS_CHAIN`)
 5. **Project settings** (`.atomic/settings.json`, only in a trusted project)
 6. **Global settings** (`~/.atomic/agent/settings.json`)
@@ -390,7 +390,7 @@ Run `atomic snapshots status` at any time to see the requested state, the effect
     atomic snapshots off
 
     # Override for one run without editing settings.json
-    atomic --snapshots --snapshots-storage s3://BUCKET_NAME/atomic-snapshots
+    ATOMIC_SNAPSHOTS_STORAGE=s3://BUCKET_NAME/atomic-snapshots atomic --snapshots
     atomic --no-snapshots
     ```
   </Tab>
@@ -455,8 +455,8 @@ Set `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags` on host-launched processes so 
 
 Prepared repository bases are shared across sessions for the same repository and OS, while per-session diffs belong to one tenant or workspace prefix. To avoid duplicating prepared bases into every per-session prefix, configure a separate read-only base store:
 
-- **URL:** `snapshots.baseStorage`, `ATOMIC_SNAPSHOTS_BASE_STORAGE`, `--base-storage URL` / `--snapshots-base-storage URL`, or SDK `snapshots.baseStorage`.
-- **Optional separate credential (host-only, forbidden in `settings.json`):** `ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE`, `--base-credential-file PATH` / `--snapshots-base-credential-file PATH`, or SDK `snapshots.baseCredentialFile` / `snapshots.baseCredential`.
+- **URL:** `snapshots.baseStorage`, `ATOMIC_SNAPSHOTS_BASE_STORAGE`, `--base-storage URL` on an `atomic snapshots` command, or SDK `snapshots.baseStorage`.
+- **Optional separate credential (host-only, forbidden in `settings.json`):** `ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE`, `--base-credential-file PATH` on an `atomic snapshots` command, or SDK `snapshots.baseCredentialFile` / `snapshots.baseCredential`.
 
 When `snapshots.baseStorage` is set, Atomic downloads and verifies prepared bases from `baseStorage` while writing session chunks, manifests, and chain heads to `snapshots.storage`. With client-side encryption enabled (`snapshots.encryption.mode: "aes-256-gcm"`), `snapshots.baseStorage` is read using the same encryption key as the snapshots—prepare its bases with that key, because sessions with different keys can't share one base store (see [What stays visible with client-side encryption](#what-stays-visible-with-client-side-encryption)).
 
@@ -487,7 +487,7 @@ A separate base store (`snapshots.baseStorage`) is read with the snapshots' clie
 
 ### Rotate prefix-scoped credential files
 
-Pass the credential file path with `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE` or `--snapshots-credential-file PATH` (never in `settings.json`). The host writes one JSON object atomically (`write`, `fsync`, `rename`) with an ISO-8601 UTC `expiresAt`.
+Pass the credential file path with `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE`, or `--credential-file PATH` on an `atomic snapshots` command (never in `settings.json`). The host writes one JSON object atomically (`write`, `fsync`, `rename`) with an ISO-8601 UTC `expiresAt`.
 
 Azure SAS credential file:
 
@@ -530,7 +530,7 @@ Atomic handles host-supplied credentials with these rules:
 - **Immediate withdrawal:** If the host deletes the credential file, Atomic fails immediately with `credentials-missing` and doesn't retry.
 - **Least privilege on the hot path:** Saving and restoring need only read, create, and write on keys under the prefix (for example, an Azure user-delegation SAS with `sp=rcw`). Atomic never calls `list`, `delete`, container creation, or account APIs on the hot path.
 - **Minimal health check:** `atomic snapshots status --check` writes and reads back one fixed `.atomic-probe` object under the prefix (no `list`, no `delete`) and reports which permission is missing if it fails.
-- **Shared-worktree chains:** Set `snapshots.chain`, `ATOMIC_SNAPSHOTS_CHAIN`, or `--snapshots-chain` when multiple sessions share one workspace. Atomic enforces single-writer fencing with conditional writes so two VMs waking the same chain can't overwrite each other; the second writer receives `chain-conflict`.
+- **Shared-worktree chains:** Set `snapshots.chain`, `ATOMIC_SNAPSHOTS_CHAIN`, or `--chain` on an `atomic snapshots` command when multiple sessions share one workspace. Atomic enforces single-writer fencing with conditional writes so two VMs waking the same chain can't overwrite each other; the second writer receives `chain-conflict`.
 
 Hosts embedding the SDK can also pass a `credential: () => Promise<SnapshotCredential>` callback (and `baseCredential` for `baseStorage`), or push a rotated credential over RPC with `set_snapshots`.
 
