@@ -153,6 +153,7 @@ import {
 	type ListSnapshotsOptions,
 	MAX_STACK_BYTES_PER_FULL_DIFF,
 	MAX_STACK_LAYERS,
+	MAX_STACK_LAYERS_WRITTEN,
 	type PreparedSnapshotBase,
 	type PrepareSnapshotBaseOptions,
 	type PrepareSnapshotBaseResult,
@@ -3080,7 +3081,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// With the built-in Linux mount on a reflink host, this save diffs against the copy of the head's image this
 		// worktree keeps, so it stores only what was written since: one more layer on the head's stack. It writes a
 		// full .bdiff against the base instead when no copy is bound to exactly this head and image, when the stack
-		// would pass MAX_STACK_LAYERS, when a full diff can't be measured from extent maps, or when the stack's layers
+		// would pass MAX_STACK_LAYERS_WRITTEN, when a full diff can't be measured from extent maps, or when the stack's layers
 		// would hold more than MAX_STACK_BYTES_PER_FULL_DIFF times a full diff's bytes or more than
 		// snapshots.maxDiffBytes.
 		const headLayers = headManifest ? manifestLayers(headManifest) : [];
@@ -3089,7 +3090,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			headCheckpoint !== undefined &&
 			headManifest !== undefined &&
 			headManifest.base.rawSha256 === baseRef.rawSha256 &&
-			headLayers.length < MAX_STACK_LAYERS
+			headLayers.length < MAX_STACK_LAYERS_WRITTEN
 				? await keptStackParent(stateDir, headCheckpoint, imagePath)
 				: undefined;
 		const stageCheckpoint = async (targetPath: string): Promise<void> => {

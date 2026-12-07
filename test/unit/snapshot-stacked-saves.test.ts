@@ -41,7 +41,7 @@ import {
 	writePendingSaveMarker,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import { loadNativeBlockdiff } from "../../packages/coding-agent/src/core/snapshots/native-blockdiff.js";
-import { MAX_STACK_LAYERS } from "../../packages/coding-agent/src/core/snapshots/types.js";
+import { MAX_STACK_LAYERS_WRITTEN } from "../../packages/coding-agent/src/core/snapshots/types.js";
 
 const xfsRoot = process.env.ATOMIC_BLOCKDIFF_XFS_DIR;
 const canMountXfs =
@@ -211,7 +211,6 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 				assert.equal(spawnSync("sudo", ["-n", "fstrim", wt], { stdio: "ignore" }).status, 0);
 				assert.ok(allocatedBytes() <= before - 512 * 1024, "the trim punched holes in the image");
 			},
-			() => writeFileSync(join(wt, "three.txt"), "after the hole\n"),
 		];
 		for (const [index, step] of steps.entries()) {
 			step();
@@ -278,7 +277,8 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 			const saved = await t.a.save(wt, "wake", "release");
 			ids.push(saved.snapshotId);
 			const layers = manifestLayers(await manifestOf(t.store, saved.snapshotId));
-			assert.equal(layers.length, cycle + 1, `cycle ${cycle} adds one layer`);
+			// One more layer per cycle, starting over past MAX_STACK_LAYERS_WRITTEN.
+			assert.equal(layers.length, (cycle % MAX_STACK_LAYERS_WRITTEN) + 1, `cycle ${cycle} adds one layer`);
 		}
 		await assertGenerationsRebuild(t.store, ids, t.prepared.localBasePath, join(t.root, "rebuilt"));
 		const last = t.mount("wt-last");
@@ -482,25 +482,20 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		);
 	}, 180_000);
 
-	test(`the stack starts over as one diff against the base past ${MAX_STACK_LAYERS} layers`, async () => {
+	test(`the stack starts over as one diff against the base past ${MAX_STACK_LAYERS_WRITTEN} layers`, async () => {
 		const t = await setUp("atomic-stack-depth-xfs-");
 		const wt = t.mount("wt");
 		await t.init(wt, "depth");
 		const ids: string[] = [];
-		for (let i = 1; i <= MAX_STACK_LAYERS + 2; i += 1) {
+		for (let i = 1; i <= MAX_STACK_LAYERS_WRITTEN + 2; i += 1) {
 			writeFileSync(join(wt, `file-${i}.txt`), `generation ${i}\n`);
 			ids.push((await t.a.save(wt, "depth")).snapshotId);
 		}
 		const depths = [];
 		for (const id of ids) depths.push(manifestLayers(await manifestOf(t.store, id)).length);
-		const expected = [...Array.from({ length: MAX_STACK_LAYERS }, (_, i) => i + 1), 1, 2];
+		const expected = [...Array.from({ length: MAX_STACK_LAYERS_WRITTEN }, (_, i) => i + 1), 1, 2];
 		assert.deepEqual(depths, expected);
-		await assertGenerationsRebuild(
-			t.store,
-			ids.slice(MAX_STACK_LAYERS - 2),
-			t.prepared.localBasePath,
-			join(t.root, "rebuilt"),
-		);
+		await assertGenerationsRebuild(t.store, ids, t.prepared.localBasePath, join(t.root, "rebuilt"));
 	}, 300_000);
 
 	test("the stack starts over when its layers would hold more than twice the bytes of one diff against the base", async () => {

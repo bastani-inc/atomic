@@ -665,6 +665,14 @@ export interface BlockdiffImageManifestV4 extends Omit<BlockdiffImageManifestV3,
 export const MAX_STACK_LAYERS = 16;
 
 /**
+ * Most layers a save stacks before it writes one diff against the base again; builds read up to MAX_STACK_LAYERS, so
+ * this can rise to it without breaking older readers. 4 while a wake applies each layer after the first through a copy
+ * of the whole image it rebuilt so far, which makes a wake's apply grow with the square of the depth on XFS (P5: 1.0,
+ * 3.9, 13.6 and 36 s at depths 1, 2, 4 and 8).
+ */
+export const MAX_STACK_LAYERS_WRITTEN = 4;
+
+/**
  * How many times the bytes of one diff against the base a generation's layers may hold; a save past it writes one diff
  * against the base instead. Each save rewrites some blocks a lower layer already holds (file system metadata at
  * least), so a stack always holds a little more than one diff: on XFS, a save that writes one small file adds a 61 KB
