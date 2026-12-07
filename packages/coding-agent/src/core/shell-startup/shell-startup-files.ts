@@ -19,7 +19,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { type FileHandle, mkdir, open, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve as resolvePath, win32 } from "node:path";
 import { setImmediate } from "node:timers";
 import { setLongTimeout } from "@bastani/atomic-timers";
 import { createChildProcessEnvironment, waitForChildProcess } from "../../utils/child-process.ts";
@@ -421,17 +421,18 @@ function systemStartupDirs(source: string): string[] {
 
 /**
  * The startup files the key covers: those the shell reads itself, user and system-wide, whether or not it reads them
- * in this mode, so an edit to one always reaches the next session.
+ * in this mode, so an edit to one always reaches the next session. A relative HOME or ZDOTDIR names a folder below the
+ * directory the shell starts in, as the shell reads it.
  */
-function keyedStartupFiles(family: "bash" | "zsh", source: string, env: NodeJS.ProcessEnv): string[] {
-	const home = env.HOME ?? homedir();
+function keyedStartupFiles(family: "bash" | "zsh", source: string, cwd: string, env: NodeJS.ProcessEnv): string[] {
+	const home = resolvePath(cwd, env.HOME ?? homedir());
 	const system = systemStartupDirs(source);
 	if (family === "bash")
 		return [
 			...system.flatMap((dir) => ["profile", "bash.bashrc", "bashrc"].map((name) => join(dir, name))),
 			...[".bash_profile", ".bash_login", ".profile", ".bashrc", ".bash_aliases"].map((name) => join(home, name)),
 		];
-	const zdotdir = env.ZDOTDIR || home;
+	const zdotdir = env.ZDOTDIR ? resolvePath(cwd, env.ZDOTDIR) : home;
 	return [
 		...system.flatMap((dir) =>
 			["zshenv", "zprofile", "zshrc", "zlogin"].flatMap((name) => [join(dir, name), join(dir, "zsh", name)]),
@@ -495,7 +496,7 @@ async function captureKey(
 		add(name);
 		add(value);
 	}
-	for (const file of keyedStartupFiles(family, target.source, run.env)) {
+	for (const file of keyedStartupFiles(family, target.source, run.cwd, run.env)) {
 		const contents = await keyedFileContents(file);
 		if (contents === undefined) return undefined;
 		add(file);

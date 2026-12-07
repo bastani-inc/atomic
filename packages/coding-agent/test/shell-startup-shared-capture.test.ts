@@ -52,9 +52,9 @@ function reads(): number {
 	return existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean).length : 0;
 }
 
-function environment(sessionId: string | undefined, intercomId?: string): NodeJS.ProcessEnv {
+function environment(sessionId: string | undefined, intercomId?: string, relativeHome = false): NodeJS.ProcessEnv {
 	return {
-		HOME: home,
+		HOME: relativeHome ? "home" : home,
 		PATH: "/usr/bin:/bin",
 		TERM: "dumb",
 		LANG: "C.UTF-8",
@@ -67,14 +67,15 @@ function environment(sessionId: string | undefined, intercomId?: string): NodeJS
 function session(
 	id: string,
 	cwd = sandbox,
-	options: { withId?: boolean; intercomId?: string } = {},
+	options: { withId?: boolean; intercomId?: string; relativeHome?: boolean } = {},
 ): ShellStartupFiles {
 	const tempDir = join(sandbox, `tmp-${id}`);
 	const files = new ShellStartupFiles({
 		enabled: () => true,
 		tempDir: () => tempDir,
 		cwd: () => cwd,
-		env: async () => environment(options.withId === false ? undefined : id, options.intercomId),
+		env: async () =>
+			environment(options.withId === false ? undefined : id, options.intercomId, options.relativeHome === true),
 	});
 	sessions.push(files);
 	return files;
@@ -135,6 +136,17 @@ describe.runIf(process.platform !== "win32")("sessions that start together share
 
 		bashrc("alias greet='echo after'\n");
 		const setup = await session("s2").prepare("bash", undefined);
+
+		assert.equal(reads(), 2);
+		assert.equal(runWith("s2", setup, "greet").trim(), "after");
+	});
+
+	test("a change to a startup file below a relative HOME reaches the next session at once", async () => {
+		bashrc("alias greet='echo before'\n");
+		await session("s1", sandbox, { relativeHome: true }).prepare("bash", undefined);
+
+		bashrc("alias greet='echo after'\n");
+		const setup = await session("s2", sandbox, { relativeHome: true }).prepare("bash", undefined);
 
 		assert.equal(reads(), 2);
 		assert.equal(runWith("s2", setup, "greet").trim(), "after");
