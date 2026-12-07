@@ -1,3 +1,0 @@
-### Fixed
-
-- `atomic snapshots head` (SDK `snapshotHead`) says a worktree is saved, and exits `0`, only after it compared the worktree with what Atomic recorded when `init`, a restore, or a save last set it up there, so a host can check it before it lets a worktree go. A folder that nothing set up now reports `head: unknown (chain CHAIN_ID, …): Atomic has no record of this folder's files …` (`saved: false` with an `unverified` omission) and exits `1`, where it used to say saved without comparing anything. With no snapshot chain, `head` prints `head: unknown (no snapshot chain): ` and the reason, exits `1`, and with `--json` prints the same report as `snapshotHead` instead of `null`.

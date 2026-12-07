@@ -2419,6 +2419,16 @@ describe("atomic snapshots flags reach the operation they name", () => {
 			notSetUp("store head gen 1"),
 		);
 
+		// A worktree set up on chain c1 says nothing about another chain a --chain override asks for.
+		const c1 = await initWorktree(ws, ws.cwd, "c1");
+		assert.equal((await cli(ws, ["head"], { env })).code, 0);
+		assert.deepEqual(await cli(ws, ["head", "--chain", "c2"], { env }), {
+			code: 1,
+			out: [`head: unknown (chain c2, nothing saved yet): ${WORKTREE_NOT_SET_UP}`],
+			err: [],
+		});
+		assert.ok(existsSync(c1.imagePath));
+
 		const noChain = await cli(ws, ["head"], { cwd: fresh, env });
 		assert.equal(noChain.code, 1);
 		assert.match(
