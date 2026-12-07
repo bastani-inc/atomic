@@ -153,6 +153,21 @@ describe("atomic snapshots on", () => {
 		assert.deepEqual([stubs.opened, stubs.mountCalls.length], [0, 0]);
 	});
 
+	it("saves the setting while the environment keeps snapshots off, checks no storage, and ends with what applies", async () => {
+		stubs.probe = { ok: false, latencyMs: 1, message: "The storage refused the write." };
+		assert.deepEqual(await on(["--storage", storage], { ATOMIC_SNAPSHOTS: "0" }), {
+			code: 0,
+			out: [
+				`Saved snapshots on in global settings (storage: ${storage}). ATOMIC_SNAPSHOTS=0 in this shell keeps snapshots off here; unset it to use the setting.`,
+				MOUNTED,
+				"Snapshots: off (environment variable)",
+			],
+			err: [checking()],
+		});
+		assert.equal(stubs.opened, 0);
+		assert.deepEqual(globalSnapshots(), { on: true, storage });
+	});
+
 	it("writes global settings when the settings sources leave out only project settings", async () => {
 		const result = await on(["--storage", storage], { ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "global" });
 		assert.deepEqual(
