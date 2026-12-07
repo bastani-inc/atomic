@@ -874,9 +874,11 @@ async function runSnapshotsSubcommand(
 			2,
 		);
 	const reportFailure = (error: unknown, asJson: boolean): number => {
-		const payload = errorPayload(error);
+		// What a signal stopped reports the stop, as the top-level handler does, whatever the step it was in then failed with.
+		const failure = context.signal.aborted ? toSnapshotError(context.signal.reason) : error;
+		const payload = errorPayload(failure);
 		if (asJson) out(cliJson({ error: payload }));
-		else errOut(errorLine(payload.code, cliText(humanMessage(error, payload.message))));
+		else errOut(errorLine(payload.code, cliText(humanMessage(failure, payload.message))));
 		return 1;
 	};
 	/** A run stopped by SIGTERM or SIGINT never reports success, even when its last step finished. */
