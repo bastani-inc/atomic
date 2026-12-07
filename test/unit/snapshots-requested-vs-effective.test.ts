@@ -1198,6 +1198,9 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 				[1, 2],
 			);
 
+			// The host has detached the worktree, as on sleep. Atomic keeps no record of the files of a worktree a host's
+			// controller mounted, so a rollback into it while it is mounted would refuse without force.
+			await snapshots.mountController?.unmount({ imagePath: init.imagePath, mountPoint: ws.cwd } as never);
 			const rolledBack = await handler({ id: "r", type: "rollback_snapshot", generation: 1 } as never);
 			assert.ok(rolledBack?.success && rolledBack.command === "rollback_snapshot", JSON.stringify(rolledBack));
 			const report = rolledBack.data as { status: string; chain?: string };
