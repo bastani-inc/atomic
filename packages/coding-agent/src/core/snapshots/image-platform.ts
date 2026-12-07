@@ -2772,15 +2772,42 @@ const WINDOWS_DISKPART_TRIES = 3;
 const WINDOWS_CREATE_STAGED_TAKEN = 8;
 
 /**
- * The name a Windows image is made under before it is moved into place: `<prefix><owner>-<id>.vhdx` in the image's own
- * folder. No sweep removes these: one left behind may still be attached, and Atomic names it in the error instead.
+ * The folder a Windows image is made in before it is moved into place: `<prefix><owner>-<random>` beside the image,
+ * made new by each creation, so whatever is in it is that creation's own. No sweep removes these: one left behind may
+ * hold an image that is still attached, and Atomic names it in the error instead.
  */
 export const NEW_IMAGE_PREFIX = ".atomic-new-image-";
 
-/** Whether `folder` holds an image a stopped Windows creation kept (see {@link NEW_IMAGE_PREFIX}). */
+/**
+ * Whether `folder` holds what a stopped Windows creation kept (see {@link NEW_IMAGE_PREFIX}), or may: a folder that
+ * can't be read counts as holding it, so it is kept.
+ */
 export async function holdsKeptNewImage(folder: string): Promise<boolean> {
-	const names = await readdir(folder).catch(() => [] as string[]);
-	return names.some((name) => name.startsWith(NEW_IMAGE_PREFIX));
+	try {
+		return (await readdir(folder)).some((name) => name.startsWith(NEW_IMAGE_PREFIX));
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code !== "ENOENT";
+	}
+}
+
+/**
+ * Removes a creation's own folder (see {@link NEW_IMAGE_PREFIX}): its new image, then the folder, which stays when
+ * anything else is in it. diskpart's command file is the script's own to remove: one it found already there (and
+ * refused to replace) or couldn't remove before it was stopped stays, and so does the folder.
+ */
+async function removeStaging(stagingDir: string, staged: string): Promise<void> {
+	await rm(staged, { force: true }).catch(() => {});
+	await rmdir(stagingDir).catch(() => {});
+}
+
+/** Whether something is at `path`: `unknown` when it can't be told, which counts as present. */
+async function presence(path: string): Promise<"present" | "absent" | "unknown"> {
+	try {
+		await lstat(path);
+		return "present";
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "unknown";
+	}
 }
 
 /** Seconds between two diskpart runs: Microsoft asks scripts to leave 15 s between one diskpart script and the next. */
@@ -2858,8 +2885,9 @@ export function windowsCreateImageScript(imagePath: string, sizeBytes: number, s
 		"  Dismount-DiskImage -ImagePath $new | Out-Null",
 		"  if ((Get-DiskImage -ImagePath $new).Attached) { throw ('The new image is still attached after Dismount-DiskImage: ' + $new) }",
 		"} finally { $own.Dispose() }",
-		// An image already at the path asked for is detached, so the caller can rename the new one over it.
-		"if (Test-Path -LiteralPath $img) { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null; if ((Get-DiskImage -ImagePath $img -ErrorAction SilentlyContinue).Attached) { throw ('The image to replace is still attached: ' + $img) } }",
+		// An image already at the path asked for is detached, so the caller can rename the new one over it: only when
+		// Windows confirms it is detached, never when it can't say.
+		"if (Test-Path -LiteralPath $img) { try { $old = Get-DiskImage -ImagePath $img -ErrorAction Stop; if ($old.Attached) { Dismount-DiskImage -ImagePath $img -ErrorAction Stop | Out-Null; $old = Get-DiskImage -ImagePath $img -ErrorAction Stop } } catch { throw ('Windows cannot tell whether the image to replace is detached: ' + $img + ' (' + $_.Exception.Message + '); nothing was replaced') }; if ($old.Attached) { throw ('The image to replace is still attached: ' + $img + '; nothing was replaced') } }",
 	].join("; ");
 }
 
@@ -4168,20 +4196,10 @@ function createWindowsMountController(): SnapshotMountController {
 			// The image is made under a new name in its own folder, and diskpart's commands are written there: only this
 			// account may change that folder, since the commands run elevated.
 			await assertPrivateStateFolder(dirname(imagePath));
-			const staged = join(dirname(imagePath), `${NEW_IMAGE_PREFIX}${await tempOwnerName()}-${randomUUID()}.vhdx`);
-			// The name is new for this creation; whatever is at it afterwards is this creation's own.
-			if (
-				await lstat(staged).then(
-					() => true,
-					() => false,
-				)
-			) {
-				throw new SnapshotError({
-					code: "io",
-					message: `A file is already at the new image path "${staged}"; nothing was created.`,
-					retryable: false,
-				});
-			}
+			// A folder only this creation makes and uses: whatever is in it is this creation's own, even when the script's
+			// answer is lost to a stop.
+			const stagingDir = await mkdtemp(join(dirname(imagePath), `${NEW_IMAGE_PREFIX}${await tempOwnerName()}-`));
+			const staged = join(stagingDir, "image.vhdx");
 			let failure: unknown;
 			let res: CommandResult | undefined;
 			try {
@@ -4190,7 +4208,7 @@ function createWindowsMountController(): SnapshotMountController {
 				failure = error;
 			}
 			if (res?.exitCode === WINDOWS_CREATE_STAGED_TAKEN) {
-				// The script made nothing when the new name was taken: what is there isn't this creation's.
+				// Something else put a file in this creation's own folder: the script ran nothing, and it is left alone.
 				throw windowsCommandFailure(`create VHDX "${imagePath}"`, res);
 			}
 			if (res?.exitCode === 0 && signal?.aborted) {
@@ -4201,7 +4219,6 @@ function createWindowsMountController(): SnapshotMountController {
 				// and after the last look at the stop signal: from the rename on, the result is the rename's own.
 				try {
 					await rename(staged, imagePath);
-					return;
 				} catch (error) {
 					failure = new SnapshotError({
 						code: "io",
@@ -4210,35 +4227,31 @@ function createWindowsMountController(): SnapshotMountController {
 						cause: error,
 					});
 				}
+				if (failure === undefined) {
+					await removeStaging(stagingDir, staged);
+					return;
+				}
 			} else if (res !== undefined) {
 				failure = windowsCommandFailure(`create VHDX "${imagePath}"`, res);
 			}
 			// The script stopped part way, or was stopped: here, where a stop can't cut it short, detach what it attached
-			// and confirm it, keeping the staged image when it is or may still be attached. Nothing to settle when diskpart
-			// made no file.
-			await rm(`${staged}.diskpart`, { force: true }).catch(() => {});
-			if (
-				!(await lstat(staged).then(
-					() => true,
-					() => false,
-				))
-			)
-				throw failure;
-			let left = await runPsRaw(windowsSettleNewImageScript(staged)).then(
-				(res) => (res.exitCode === 0 ? (res.stdout.trim().split(/\r?\n/u).at(-1) ?? "UNKNOWN") : "UNKNOWN"),
-				() => "UNKNOWN",
-			);
+			// and confirm it, keeping the new image when it is or may still be attached.
+			let left: string;
+			const made = await presence(staged);
+			if (made === "absent") left = "GONE";
+			else if (made === "unknown") left = "UNKNOWN";
+			else {
+				left = await runPsRaw(windowsSettleNewImageScript(staged)).then(
+					(settled) =>
+						settled.exitCode === 0 ? (settled.stdout.trim().split(/\r?\n/u).at(-1) ?? "UNKNOWN") : "UNKNOWN",
+					() => "UNKNOWN",
+				);
+			}
 			// An attach still under way when the script was stopped can land after the check: a file Windows won't let go
 			// of is kept and named like one shown attached.
-			if (left === "DETACHED") {
-				await rm(staged, { force: true }).catch(() => {});
-				if (
-					await lstat(staged).then(
-						() => true,
-						() => false,
-					)
-				)
-					left = "UNKNOWN";
+			if (left === "DETACHED" || left === "GONE") {
+				await removeStaging(stagingDir, staged);
+				if ((await presence(staged)) !== "absent") left = "UNKNOWN";
 			}
 			if (left === "DETACHED" || left === "GONE") throw failure;
 			const reason = toSnapshotError(failure);
@@ -4247,7 +4260,7 @@ function createWindowsMountController(): SnapshotMountController {
 				retryable: false,
 				message:
 					`${reason.message} The new image "${staged}" ${left === "ATTACHED" ? "is still attached" : "may still be attached"}, so Atomic kept it: ` +
-					`detach it in an administrator PowerShell with \`Dismount-DiskImage -ImagePath ${psEscapeSingle(staged)}\`, then delete it.`,
+					`detach it in an administrator PowerShell with \`Dismount-DiskImage -ImagePath ${psEscapeSingle(staged)}\`, then delete its folder "${stagingDir}".`,
 				cause: new NewImageLeftAttached(staged),
 			});
 		},

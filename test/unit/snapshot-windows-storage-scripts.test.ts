@@ -127,13 +127,53 @@ pwshTest("the Windows script that creates a worktree image", () => {
 	test("detaches an image already at the path asked for only once the new one is set up, and leaves it for the caller to replace", () => {
 		const { standIn, image, run } = creation();
 		writeFileSync(image, "left over");
+		standIn.update((model) => {
+			model.images[image] = 9;
+			model.attached.push(image);
+		});
 		const res = run();
 		assert.equal(res.exitCode, 0, res.stderr);
 		assert.equal(readFileSync(image, "utf8"), "left over");
+		assert.deepEqual(standIn.read().attached, [], "the old image is detached");
 		const order = standIn.calls().map((call) => call.join(" "));
 		assert.ok(
 			order.indexOf(`Dismount-DiskImage ${image}`) > order.findIndex((call) => call.startsWith("Format-Volume")),
 		);
+	});
+
+	for (const [why, change] of [
+		[
+			"Windows can't tell whether it is attached",
+			// The file at the path is no disk image Windows knows: it can't say whether it is attached.
+			() => {},
+		],
+		[
+			"it stays attached after the detach",
+			(model: WindowsStorageModel, image: string) => {
+				model.images[image] = 9;
+				model.attached.push(image);
+				model.stuckAttached.push(image);
+			},
+		],
+	] as const) {
+		test(`leaves an image already at the path asked for in place when ${why}, and says nothing was replaced`, () => {
+			const { standIn, image, run } = creation();
+			writeFileSync(image, "left over");
+			standIn.update((model) => change(model, image));
+			const res = run();
+			assert.notEqual(res.exitCode, 0);
+			assert.ok(res.stderr.includes("nothing was replaced"), res.stderr);
+			assert.equal(readFileSync(image, "utf8"), "left over");
+		});
+	}
+
+	test("refuses when diskpart's command file is already there, running nothing and leaving that file alone", () => {
+		const { standIn, staged, run } = creation();
+		writeFileSync(`${staged}.diskpart`, "someone's commands");
+		const res = run();
+		assert.notEqual(res.exitCode, 0);
+		assert.deepEqual(standIn.callsTo("diskpart.exe"), []);
+		assert.equal(readFileSync(`${staged}.diskpart`, "utf8"), "someone's commands");
 	});
 
 	test("refuses to make the image under a name a file already has, running nothing", () => {

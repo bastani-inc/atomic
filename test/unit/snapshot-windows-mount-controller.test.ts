@@ -983,7 +983,7 @@ controllerTest("creating a worktree image with the built-in Windows controller",
 		assert.equal(w.standIn.callsTo("diskpart.exe").length, 1);
 		assert.match(
 			w.standIn.callsTo("diskpart.exe")[0]?.[0] ?? "",
-			/^create vdisk file=".*[\\/]new[\\/]images[\\/]\.atomic-new-image-[^"]+\.vhdx" maximum=64 type=expandable$/u,
+			/^create vdisk file=".*[\\/]new[\\/]images[\\/]\.atomic-new-image-[^"\\/]+[\\/]image\.vhdx" maximum=64 type=expandable$/u,
 		);
 		assert.deepEqual(readdirSync(dirname(image)), ["wt.vhdx"]);
 	});
@@ -1032,14 +1032,12 @@ controllerTest("creating a worktree image with the built-in Windows controller",
 
 		assert.ok(isSnapshotError(error));
 		const [kept = ""] = staged(w, dirname(image)).names;
-		assert.ok(kept.endsWith(".vhdx"), "the staged image is kept");
+		const keptImage = join(dirname(image), kept, "image.vhdx");
+		assert.ok(existsSync(keptImage), "the new image is kept");
 		assert.ok(error.cause instanceof NewImageLeftAttached);
-		assert.equal(error.cause.imagePath, join(dirname(image), kept));
+		assert.equal(error.cause.imagePath, keptImage);
 		assert.ok(error.message.includes("The volume couldn't be formatted."), error.message);
-		assert.ok(
-			error.message.includes(`"${join(dirname(image), kept)}" is still attached, so Atomic kept it`),
-			error.message,
-		);
+		assert.ok(error.message.includes(`"${keptImage}" is still attached, so Atomic kept it`), error.message);
 		assert.ok(error.message.includes("Dismount-DiskImage -ImagePath '"), error.message);
 	});
 
@@ -1047,6 +1045,9 @@ controllerTest("creating a worktree image with the built-in Windows controller",
 		const w = world();
 		const image = join(w.dir, "images", "made.vhdx");
 		writeFileSync(image, "the old image");
+		w.standIn.update((model) => {
+			model.images[image] = 9;
+		});
 
 		await w.controller.createImage!({ imagePath: image, sizeBytes: 64 * 1024 * 1024, format: "vhdx-ntfs" });
 
@@ -1059,6 +1060,8 @@ controllerTest("creating a worktree image with the built-in Windows controller",
 		const image = join(w.dir, "images", "made.vhdx");
 		writeFileSync(image, "the old image");
 		w.standIn.update((model) => {
+			model.images[image] = 9;
+			model.attached.push(image);
 			model.hangOn = `Dismount-DiskImage:${image}`;
 		});
 		const stop = new AbortController();
@@ -1090,6 +1093,9 @@ controllerTest("creating a worktree image with the built-in Windows controller",
 		const w = world();
 		const image = join(w.dir, "images", "made.vhdx");
 		writeFileSync(image, "the old image");
+		w.standIn.update((model) => {
+			model.images[image] = 9;
+		});
 		w.standIn.update((model) => {
 			model.hangOn = "Format-Volume";
 		});
