@@ -323,6 +323,27 @@ describe("a GitHub Copilot account model list Atomic can't fetch", () => {
 		}
 	});
 
+	it("stops a turn on a model the list, read again, doesn't offer, and names models it does offer", async () => {
+		// A fresh interactive start picks a built-in default before any read; the read then fails, and later answers.
+		const unlisted = Object.keys(GITHUB_COPILOT_MODELS).find((id) => !ACCOUNT_IDS.includes(id)) ?? "";
+		stubNetwork({ list: unavailable });
+		const modelRuntime = await refreshed(KEY);
+		const { session: created } = await session(modelRuntime, modelRuntime.getModel(PROVIDER, unlisted));
+		try {
+			stubNetwork({ chat: modelNotSupported });
+
+			await assert.rejects(created.prompt("hello"), (error: unknown) => {
+				assert.equal((error as { code?: unknown }).code, "model_not_in_account_list");
+				assertMentions((error as Error).message, [unlisted, "/model", ...ACCOUNT_IDS]);
+				return true;
+			});
+			assert.deepEqual(modelRuntime[accountModelListProblems](), []);
+			assert.deepEqual(chatRequests, []);
+		} finally {
+			await created.dispose();
+		}
+	});
+
 	it("stops waiting for the read once the session closes, even while the read loads its configuration", async () => {
 		stubNetwork({ list: unavailable });
 		const modelRuntime = await refreshed(KEY);

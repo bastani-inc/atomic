@@ -6,6 +6,8 @@ import { ENV_AGENT_DIR } from "../config.js";
 export const ACCOUNT_MODEL_LIST_UNREADABLE = "account_model_list_unreadable";
 /** `code` of the error that stops a turn with no chosen model while Atomic can't fetch an account's model list. */
 export const ACCOUNT_MODEL_LIST_UNFETCHED = "account_model_list_unfetched";
+/** `code` of the error that stops a turn on a model the account's model list, just read again, doesn't offer. */
+export const MODEL_NOT_IN_ACCOUNT_LIST = "model_not_in_account_list";
 
 /** `ModelRuntime[accountModelListError](provider, modelId?)`: the error that stops a request for that model, if any. */
 export const accountModelListError = Symbol("accountModelListError");
@@ -143,4 +145,25 @@ export function refusedWithoutModelList(
 ): string {
 	const label = providerLabel(provider);
 	return `${label} refused ${modelId} (${code}), likely because the account doesn't offer it: Atomic couldn't read your ${label} model list (${fetchFailure(failure)}) to check, and retries on your next message. To continue now, choose another model with /model.`;
+}
+
+/** How many of the models the list offers the error below names. */
+const OFFERED_EXAMPLES = 3;
+
+/**
+ * The error that stops a turn on `modelId` once the account's model list, read again for this turn, doesn't offer it:
+ * the provider would refuse it. It names models the list offers (`offered`), so the person can pick one.
+ */
+export function notInAccountModelList(provider: string, modelId: string, offered: readonly string[]): Error {
+	const label = providerLabel(provider);
+	const choice =
+		offered.length === 0
+			? `It offers no model Atomic can use; check the account's plan, then choose another provider's model with /model.`
+			: `To continue, choose a model it offers with /model, such as ${offered.slice(0, OFFERED_EXAMPLES).join(", ")}.`;
+	return Object.assign(
+		new Error(
+			`The ${label} model list Atomic just read doesn't offer ${modelId}, so it wasn't sent there. ${choice}`,
+		),
+		{ code: MODEL_NOT_IN_ACCOUNT_LIST },
+	);
 }

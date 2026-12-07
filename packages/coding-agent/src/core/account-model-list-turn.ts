@@ -1,6 +1,6 @@
 import { clampThinkingLevel } from "@bastani/atomic-ai/compat";
 import { raceWithAbortSignal } from "../utils/abort.js";
-import { retryAccountModelLists } from "./account-model-list.ts";
+import { accountModelListProblems, notInAccountModelList, retryAccountModelLists } from "./account-model-list.ts";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
 import { INTERACTIVE_MODEL_REFRESH_TIMEOUT_MS } from "./model-refresh-timeout.ts";
@@ -14,7 +14,8 @@ import { isUnknownModel } from "./unknown-model.ts";
  *
  * The turn waits for the read at most 15 seconds, or until the session closes; then it goes on with what is known, so a
  * list still unread stops it with that error. A session that started on no model because of the failure starts this
- * turn on the model and thinking level a new session would start on, once the list reads.
+ * turn on the model and thinking level a new session would start on, once the list reads. A turn on a model the list,
+ * once read, doesn't offer stops with an error naming models it does offer, before the provider would refuse it.
  */
 export async function readAccountModelListsAgain(session: AgentSession): Promise<void> {
 	const runtime = session._modelRuntime;
@@ -34,7 +35,23 @@ export async function readAccountModelListsAgain(session: AgentSession): Promise
 		// Past the bound, closed, or failed: the failure stays recorded, and the turn's own checks report it.
 		return;
 	}
-	if (!readAgain || !noModel || signal.aborted || session.model !== model) return;
+	if (!readAgain || signal.aborted || session.model !== model) return;
+	if (!noModel) {
+		// A list that now reads, and doesn't offer the model the session is on, would only have the provider refuse it.
+		const provider = model.provider;
+		const stillUnread = (runtime[accountModelListProblems]?.() ?? []).some(
+			(problem) => problem.provider === provider,
+		);
+		const offered = runtime.getAvailableSnapshot().filter((candidate) => candidate.provider === provider);
+		if (!stillUnread && !offered.some((candidate) => candidate.id === model.id)) {
+			throw notInAccountModelList(
+				provider,
+				model.id,
+				offered.map((candidate) => candidate.id),
+			);
+		}
+		return;
+	}
 	const settings = session.settingsManager;
 	const initial = await findInitialModel({
 		scopedModels: [],
