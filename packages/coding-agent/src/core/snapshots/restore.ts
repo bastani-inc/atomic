@@ -785,6 +785,7 @@ const RESTORE_KEPT_PREFIX = ".atomic-restore-kept-";
 async function keptImageRefusal(
 	marker: WorktreeRestoreMarker,
 	targetImagePath: string,
+	imageExtension: string,
 	record: string,
 ): Promise<SnapshotError | undefined> {
 	const kept: unknown = marker.keptImagePath;
@@ -801,7 +802,7 @@ async function keptImageRefusal(
 		typeof kept !== "string" ||
 		dirname(kept) !== dirname(targetImagePath) ||
 		!basename(kept).startsWith(RESTORE_KEPT_PREFIX) ||
-		extname(kept) !== extname(targetImagePath)
+		!basename(kept).endsWith(imageExtension)
 	) {
 		return inspect("that isn't a name Atomic keeps an image under beside it");
 	}
@@ -1770,7 +1771,12 @@ async function restoreSnapshotAttempt(
 		const boundMarker = boundRestoreMarker(pendingRestoreMarker, targetImagePath);
 		if (boundMarker) {
 			// An earlier rollback stopped while it put the previous image back, after it moved the image it restored aside.
-			const keptRefusal = await keptImageRefusal(boundMarker, targetImagePath, restoreMarkerPath(stateDir));
+			const keptRefusal = await keptImageRefusal(
+				boundMarker,
+				targetImagePath,
+				imageExtensionForFormat(localFormat),
+				restoreMarkerPath(stateDir),
+			);
 			if (keptRefusal !== undefined) {
 				if (options.allowOverwrite === false) {
 					return { status: "conversation-only", why: "kept", message: keptRefusal.message };
@@ -3000,8 +3006,8 @@ async function restoreSnapshotAttempt(
 							: {}),
 						...(failure.headUpdatedAt !== undefined ? { headUpdatedAt: failure.headUpdatedAt } : {}),
 						message: !rolledBack
-							? `${failure.message} The image that was at "${targetImagePath}", which may have been written to while mounted, is now at "${keptRestoredPath}"; ` +
-								`your previous image is kept at "${backupImagePath}". Keep the one you want at "${targetImagePath}", delete the other, then retry.`
+							? `${failure.message} The file that was at "${targetImagePath}" is now at "${keptRestoredPath}", and your previous image is at "${backupImagePath}"; ` +
+								`"${restoreMarkerPath(stateDir)}" records both. Nothing else was moved or deleted; check these files before you change any of them.`
 							: previousLeftUnmounted
 								? `${failure.message} Your previous image is back at "${targetImagePath}" but couldn't be mounted at "${mountPoint}" again; the rolled-back image may have been written to while mounted, so it is kept at "${keptRestoredPath}". Delete it once you don't need it, then run the command again.`
 								: `${failure.message} Your previous image is back at "${targetImagePath}"; the rolled-back image may have been written to while mounted, so it is kept at "${keptRestoredPath}" for you to delete once you don't need it.`,
