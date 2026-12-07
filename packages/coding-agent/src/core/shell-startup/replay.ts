@@ -306,6 +306,8 @@ function shellCommandWords(value: string): string[][] {
 	let words: string[] = [];
 	let word: string | undefined;
 	let quote: "'" | '"' | undefined;
+	/** Whether the character before this one was an unquoted, unescaped `<` or `>`. */
+	let afterRedirect = false;
 	const endWord = () => {
 		if (word !== undefined) words.push(word);
 		word = undefined;
@@ -313,6 +315,8 @@ function shellCommandWords(value: string): string[][] {
 	for (let at = 0; at < value.length; at++) {
 		const char = value[at]!;
 		const next = value[at + 1];
+		const redirecting = afterRedirect;
+		afterRedirect = false;
 		if (quote === "'") {
 			if (char === "'") quote = undefined;
 			else word = (word ?? "") + char;
@@ -328,7 +332,7 @@ function shellCommandWords(value: string): string[][] {
 		} else if (char === "\\" && next !== undefined) {
 			if (next !== "\n") word = (word ?? "") + next;
 			at++;
-		} else if ((char === "&" || char === "|") && (/[<>]$/.test(word ?? "") || (char === "&" && next === ">"))) {
+		} else if ((char === "&" || char === "|") && (redirecting || (char === "&" && next === ">"))) {
 			// Part of a redirection (`2>&1`, `>&file`, `&>file`, `>|file`), not a command separator.
 			word = (word ?? "") + char;
 		} else if (char === ";" || char === "&" || char === "|" || char === "\n") {
@@ -336,7 +340,10 @@ function shellCommandWords(value: string): string[][] {
 			if (words.length > 0) commands.push(words);
 			words = [];
 		} else if (/\s/.test(char)) endWord();
-		else word = (word ?? "") + char;
+		else {
+			word = (word ?? "") + char;
+			afterRedirect = char === "<" || char === ">";
+		}
 	}
 	endWord();
 	if (words.length > 0) commands.push(words);
