@@ -1671,7 +1671,7 @@ describe("TuiAltScreen", () => {
 		}
 	});
 
-	it("draws an overlay on the row of an iTerm2 image command that moved up past the image", async () => {
+	it("draws an overlay on the row of an iTerm2 image command that moved up past the image, and keeps the image under an overlay between them", async () => {
 		setCapabilities({ images: "iterm2", trueColor: true, hyperlinks: true });
 		try {
 			const terminal = new RecordingTerminal(20, 4);
@@ -1690,6 +1690,22 @@ describe("TuiAltScreen", () => {
 			assert.ok(!openWrites.includes("\x1b]1337;File="));
 			assert.strictEqual((await terminal.flushAndGetViewport())[3]?.trimEnd(), "view");
 			tui.stop();
+
+			const gap = new RecordingTerminal(20, 4);
+			const between = new TuiAltScreen(gap);
+			between.setLayoutRoot({ render: () => ["chat 0", "", "", imageLine], invalidate: () => {} });
+			between.start();
+			between.renderNow();
+			const shown = gap.events.length;
+			between.showOverlay({ render: () => ["view"], invalidate: () => {} }, { row: 2, col: 0, width: 8 });
+			between.renderNow();
+			const gapWrites = gap.events
+				.slice(shown)
+				.map((event) => (event.type === "write" ? event.data : ""))
+				.join("");
+			assert.ok(!gapWrites.includes("\x1b[2J"));
+			assert.strictEqual((await gap.flushAndGetViewport())[2]?.trimEnd(), "view");
+			between.stop();
 		} finally {
 			resetCapabilitiesCache();
 		}

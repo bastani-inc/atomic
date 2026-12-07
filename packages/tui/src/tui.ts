@@ -549,8 +549,10 @@ function hideImagesUnder(lines: string[], first: number, last: number, screenTop
 		if (!isImageLine(line)) continue;
 		const { above, rows } = getImageLineRows(line);
 		const start = row >= screenTop ? Math.max(row - above, screenTop) : row - above;
-		const end = rows === undefined ? lines.length - 1 : Math.max(row, start + rows - 1);
-		if (first <= end && last >= start) lines[row] = withoutImages(line);
+		const end = rows === undefined ? lines.length - 1 : start + rows - 1;
+		const coversImage = first <= end && last >= start;
+		const coversCommand = first <= row && last >= row;
+		if (coversImage || coversCommand) lines[row] = withoutImages(line);
 	}
 }
 
