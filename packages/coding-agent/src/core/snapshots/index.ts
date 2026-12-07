@@ -53,7 +53,6 @@ export {
 	snapshotHeadInternal,
 	snapshotStatus,
 	snapshotStatusInternal,
-	snapshotTempRoot,
 	turnEndSnapshotSupport,
 	type WorktreeImageInOtherFolder,
 	worktreeImageInOtherFolder,

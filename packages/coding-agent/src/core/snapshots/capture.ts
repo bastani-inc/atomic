@@ -12,7 +12,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { access, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, unlink } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BlockdiffActiveEngine } from "@bastani/atomic-natives";
@@ -2247,7 +2246,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			} catch (loadErr) {
 				const mapped = toSnapshotError(loadErr);
 				if (mapped.code === "corrupt" && mapped.message.includes("missing from storage")) {
-					const latest = await store.getHead(chain, { signal: options.signal }).catch(() => undefined);
+					const latest = await store.getHead(chain, { signal: options.signal });
 					if (!latest) {
 						throw new SnapshotError({
 							code: "chain-conflict",
@@ -3556,8 +3555,4 @@ export async function snapshotStatusInternal(
 		...(imageInOtherFolder ? { imageInOtherFolder } : {}),
 		...(notMounted ? { notMounted } : {}),
 	};
-}
-
-export function snapshotTempRoot(): string {
-	return tmpdir();
 }

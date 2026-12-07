@@ -1456,17 +1456,17 @@ export async function publishSnapshotBaseFromDescriptor(
 	if ((before.mode & 0o170000) !== 0o100000) {
 		throw corruptBase(`The descriptor fd:${options.fd} is not a regular file, so it cannot be a base image.`);
 	}
+	if (BigInt(before.size) > BigInt(MAX_BASE_IMAGE_BYTES)) {
+		throw new SnapshotError({
+			code: "image-too-large",
+			message: `The base image is ${before.size} bytes; prepared bases can be at most 1 TiB (${MAX_BASE_IMAGE_BYTES} bytes).`,
+			retryable: false,
+		});
+	}
 	await mkdir(options.tempDir, { recursive: true });
 	const workDir = await mkdtemp(join(options.tempDir, `base-publish-${process.pid}-`));
 	try {
 		const rawHash = await sha256FdStreaming(options.fd, options.signal);
-		if (rawHash.size > MAX_BASE_IMAGE_BYTES) {
-			throw new SnapshotError({
-				code: "image-too-large",
-				message: `The base image is ${rawHash.size} bytes; prepared bases can be at most 1 TiB (${MAX_BASE_IMAGE_BYTES} bytes).`,
-				retryable: false,
-			});
-		}
 		const baseId = computeBaseId(format, rawHash.sha256);
 		const image = { source: { fd: options.fd }, rawSha256: rawHash.sha256, imageBytes: rawHash.size, format };
 		const assertUnchanged = async () => {

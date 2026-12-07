@@ -222,6 +222,36 @@ describe("publishing a base from a read-only descriptor", () => {
 			snapshotError("corrupt", /is not a regular file/u),
 		);
 	});
+
+	// A sparse file costs no disk space, and reading 1 TiB of it would take far longer than this test may run.
+	test.skipIf(process.platform === "win32")(
+		"refuses an image over 1 TiB before reading any of it",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-base-");
+			mkdirSync(sandbox.imageDir, { recursive: true });
+			const path = join(sandbox.imageDir, "huge.img");
+			writeFileSync(path, "");
+			truncateSync(path, 2 ** 40 + 4096);
+			const store = await openStore(sandbox);
+			const tempDir = join(sandbox.root, "tmp");
+			await assert.rejects(
+				publishSnapshotBaseFromDescriptor(store, {
+					fd: openReadOnly(path),
+					tempDir,
+					compression: "none",
+					format: "xfs-raw",
+				}),
+				(error) =>
+					isSnapshotError(error) &&
+					error.code === "image-too-large" &&
+					error.message ===
+						"The base image is 1099511631872 bytes; prepared bases can be at most 1 TiB (1099511627776 bytes)." &&
+					error.retryable === false,
+			);
+			assert.equal(existsSync(tempDir), false);
+		},
+		10_000,
+	);
 });
 
 describe("fetching the base a host expects", () => {
