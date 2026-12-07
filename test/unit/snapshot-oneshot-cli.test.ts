@@ -23,6 +23,7 @@ import {
 	prepareSnapshotBaseInternal,
 	saveSnapshot,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { createGitEnvironment } from "../../packages/coding-agent/src/utils/git-env.js";
 import { NODE_TS_SOURCE_HOOK } from "../helpers/node-ts-sources.js";
 import {
 	BLOCK,
@@ -38,8 +39,88 @@ const CLI_MODULE = new URL("../../packages/coding-agent/src/cli/snapshots-comman
 const SNAPSHOTS_MODULE = new URL("../../packages/coding-agent/src/core/snapshots/index.ts", import.meta.url).href;
 const FIXTURES_MODULE = new URL("../helpers/snapshot-image-fixtures.ts", import.meta.url).href;
 
+interface TrackedChild {
+	readonly child: ReturnType<typeof spawn>;
+	closed: boolean;
+	readonly closePromise: Promise<void>;
+}
+
+interface XfsFixtureState {
+	readonly dir: string;
+	readonly activeChildren: Set<TrackedChild>;
+	readonly unsafeReasons: string[];
+}
+
 const cleanups: (() => Promise<void> | void)[] = [];
-const xfsRoots: string[] = [];
+const liveChildren = new Set<TrackedChild>();
+const xfsRoots: XfsFixtureState[] = [];
+
+const AMBIENT_CREDENTIAL_PREFIXES = ["ATOMIC_SNAPSHOTS_", "AZURE_STORAGE_", "AWS_", "S3_", "GCS_"] as const;
+const AMBIENT_CREDENTIAL_KEYS = new Set([
+	"ATOMIC_SNAPSHOTS",
+	"ATOMIC_CODING_AGENT_DIR",
+	"GOOGLE_APPLICATION_CREDENTIALS",
+]);
+
+/**
+ * Builds a child process environment stripped of ambient snapshot routing, agent-dir, and storage credential variables
+ * (matched case-insensitively for Windows) before applying explicit fixture values.
+ */
+function sanitizedChildEnv(
+	overrides: NodeJS.ProcessEnv = {},
+	baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+	const env: NodeJS.ProcessEnv = { ...baseEnv };
+	for (const key of Object.keys(env)) {
+		const upper = key.toUpperCase();
+		if (
+			AMBIENT_CREDENTIAL_KEYS.has(upper) ||
+			AMBIENT_CREDENTIAL_PREFIXES.some((prefix) => upper.startsWith(prefix))
+		) {
+			delete env[key];
+		}
+	}
+	return Object.assign(env, overrides);
+}
+
+const EXTRA_AMBIENT_GIT_PREFIXES = ["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_", "GIT_AUTHOR_", "GIT_COMMITTER_"] as const;
+const EXTRA_AMBIENT_GIT_KEYS = new Set([
+	"GIT_CONFIG_SYSTEM",
+	"GIT_CONFIG_GLOBAL",
+	"GIT_TEMPLATE_DIR",
+	"GIT_SSH",
+	"GIT_SSH_COMMAND",
+	"GIT_ASKPASS",
+	"GIT_TERMINAL_PROMPT",
+]);
+
+/**
+ * Builds an isolated Git environment: clears every repository-local Git override via `createGitEnvironment` (mirroring
+ * `git rev-parse --local-env-vars`, including `GIT_COMMON_DIR` and `GIT_OBJECT_DIRECTORY`), drops ambient Git
+ * config/signing/hook overrides, and applies only the fixture's private home, global config, and empty template dir.
+ */
+function isolatedFixtureGitEnv(
+	options: { readonly home: string; readonly globalConfig: string; readonly templateDir: string },
+	baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+	const cleaned = sanitizedChildEnv({}, baseEnv);
+	for (const key of Object.keys(cleaned)) {
+		const upper = key.toUpperCase();
+		if (EXTRA_AMBIENT_GIT_KEYS.has(upper) || EXTRA_AMBIENT_GIT_PREFIXES.some((prefix) => upper.startsWith(prefix))) {
+			delete cleaned[key];
+		}
+	}
+	return createGitEnvironment(
+		{
+			HOME: options.home,
+			XDG_CONFIG_HOME: options.home,
+			GIT_CONFIG_GLOBAL: options.globalConfig,
+			GIT_CONFIG_NOSYSTEM: "1",
+			GIT_TEMPLATE_DIR: options.templateDir,
+		},
+		cleaned,
+	);
+}
 
 /** Runs `args` as root: directly when this process is root, else through `sudo -n`. */
 function asRoot(args: readonly string[]): ReturnType<typeof spawnSync> {
@@ -91,8 +172,51 @@ function releaseMountsUnder(root: string): string[] {
 	return failed;
 }
 
+async function waitForChildrenToClose(children: readonly TrackedChild[], timeoutMs: number): Promise<void> {
+	if (children.length === 0) return;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		await Promise.race([
+			Promise.allSettled(children.map((entry) => entry.closePromise)),
+			new Promise<void>((resolve) => {
+				timer = setTimeout(resolve, timeoutMs);
+			}),
+		]);
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+	}
+}
+
 afterEach(async () => {
 	const errors: string[] = [];
+
+	// If Vitest timed out the test before an in-flight child finished, mark any XFS fixture unsafe, stop live children,
+	// and wait for their exit before tearing down helpers or removing sandboxes.
+	for (const fixture of xfsRoots) {
+		if (fixture.activeChildren.size > 0) {
+			fixture.unsafeReasons.push("teardown entered while one-shot child was still running");
+		}
+	}
+	const inFlight = [...liveChildren];
+	for (const entry of inFlight) {
+		try {
+			entry.child.kill("SIGKILL");
+		} catch {}
+	}
+	await waitForChildrenToClose(inFlight, 5_000);
+	const unclosed = inFlight.filter((entry) => !entry.closed);
+	if (unclosed.length > 0) {
+		errors.push(
+			`Preserved test sandbox because ${unclosed.length} child process(es) did not confirm exit within 5000ms during teardown`,
+		);
+		for (const fixture of xfsRoots) {
+			if (fixture.activeChildren.size > 0) {
+				fixture.unsafeReasons.push("child did not confirm exit within 5000ms during teardown");
+			}
+		}
+	}
+	liveChildren.clear();
+
 	while (cleanups.length > 0) {
 		try {
 			await cleanups.pop()!();
@@ -100,15 +224,26 @@ afterEach(async () => {
 			errors.push(error instanceof Error ? error.message : String(error));
 		}
 	}
-	removeSnapshotSandboxes();
+	if (unclosed.length === 0) {
+		removeSnapshotSandboxes();
+	}
 	while (xfsRoots.length > 0) {
-		const dir = xfsRoots.pop()!;
-		const left = releaseMountsUnder(dir);
+		const fixture = xfsRoots.pop()!;
+		if (fixture.activeChildren.size > 0 || fixture.unsafeReasons.length > 0) {
+			// Do not unmount or recursively remove when subprocess/descendant shutdown was not cleanly established.
+			errors.push(
+				`Preserved XFS fixture root ${fixture.dir} without deleting because subprocess shutdown was not confirmed (${fixture.unsafeReasons.join("; ")})`,
+			);
+			continue;
+		}
+		const left = releaseMountsUnder(fixture.dir);
 		if (left.length === 0) {
-			rmSync(dir, { recursive: true, force: true });
+			rmSync(fixture.dir, { recursive: true, force: true });
 		} else {
 			// Never recursively delete through a still-live mount; leave the fixture root and fail loudly.
-			errors.push(`Left XFS fixture root ${dir} intact because mounts could not be detached: ${left.join(", ")}`);
+			errors.push(
+				`Left XFS fixture root ${fixture.dir} intact because mounts could not be detached: ${left.join(", ")}`,
+			);
 		}
 	}
 	if (errors.length > 0) {
@@ -125,13 +260,19 @@ interface OneShotResult {
 
 /**
  * Runs a script in a fresh child process with nothing else alive in its event loop. Async `spawn` keeps the test
- * runner's event loop free to serve the stand-in Windows named-pipe mount helper while the child executes. On timeout,
- * waits for the killed child to settle before rejecting so teardown never races a live process.
+ * runner's event loop free to serve the stand-in Windows named-pipe mount helper while the child executes. Tracks the
+ * live child so `afterEach` waits for exit on Vitest timeout and preserves XFS fixtures whenever shutdown or descendant
+ * exit cannot be confirmed.
  */
 function runProcess(
 	executable: string,
 	args: readonly string[],
-	options: { readonly cwd: string; readonly env: NodeJS.ProcessEnv; readonly timeoutMs?: number },
+	options: {
+		readonly cwd: string;
+		readonly env: NodeJS.ProcessEnv;
+		readonly timeoutMs?: number;
+		readonly xfsFixture?: XfsFixtureState;
+	},
 ): Promise<OneShotResult> {
 	return new Promise((resolveResult, rejectResult) => {
 		const child = spawn(executable, args, {
@@ -140,6 +281,21 @@ function runProcess(
 			stdio: ["ignore", "pipe", "pipe"],
 			windowsHide: true,
 		});
+		let resolveClose!: () => void;
+		const closePromise = new Promise<void>((resolve) => {
+			resolveClose = resolve;
+		});
+		const tracked: TrackedChild = { child, closed: false, closePromise };
+		const markClosed = () => {
+			if (tracked.closed) return;
+			tracked.closed = true;
+			liveChildren.delete(tracked);
+			options.xfsFixture?.activeChildren.delete(tracked);
+			resolveClose();
+		};
+		liveChildren.add(tracked);
+		options.xfsFixture?.activeChildren.add(tracked);
+
 		let stdout = "";
 		let stderr = "";
 		child.stdout.setEncoding("utf8");
@@ -166,12 +322,27 @@ function runProcess(
 			new Error(`one-shot process timed out after ${timeoutMs}ms\nstdout:\n${stdout}\nstderr:\n${stderr}`);
 		const timer = setTimeout(() => {
 			timedOut = true;
-			child.kill("SIGKILL");
-			// Reap the killed child before rejecting so cleanup does not race open handles or mounts.
-			reapTimer = setTimeout(() => finish(timeoutError()), 5_000);
+			// SIGKILL on Node does not confirm that privileged mount/sudo descendants have exited.
+			options.xfsFixture?.unsafeReasons.push("one-shot child timed out (SIGKILL does not confirm descendant exit)");
+			try {
+				child.kill("SIGKILL");
+			} catch {}
+			// Wait for the killed child to settle before rejecting; if it still hasn't closed, mark unconfirmed.
+			reapTimer = setTimeout(() => {
+				options.xfsFixture?.unsafeReasons.push("timed-out child did not emit close within 5000ms after SIGKILL");
+				finish(timeoutError());
+			}, 5_000);
 		}, timeoutMs);
-		child.once("error", (error) => finish(timedOut ? timeoutError() : error));
+		child.once("error", (error) => {
+			if (child.pid === undefined) {
+				markClosed();
+			} else {
+				options.xfsFixture?.unsafeReasons.push(`child emitted error before close: ${error.message}`);
+			}
+			finish(timedOut ? timeoutError() : error);
+		});
 		child.once("close", (status, signal) => {
+			markClosed();
 			if (timedOut) finish(timeoutError());
 			else finish(undefined, { status, signal, stdout, stderr });
 		});
@@ -282,8 +453,7 @@ describe("one-shot snapshot CLI and SDK processes (stand-in controllers, all OSe
 			onCleanup: (fn) => cleanups.push(fn),
 		});
 		const helperFlags = ["--mount-helper", helper.path];
-		const baseEnv: NodeJS.ProcessEnv = {
-			...process.env,
+		const baseEnv = sanitizedChildEnv({
 			ATOMIC_SNAPSHOTS: "1",
 			ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env,flags",
 			ATOMIC_SNAPSHOTS_STORAGE: storeUrl,
@@ -294,7 +464,7 @@ describe("one-shot snapshot CLI and SDK processes (stand-in controllers, all OSe
 			ATOMIC_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR: helperImages,
 			ATOMIC_SNAPSHOTS_MOUNT_HELPER_SLOT_DIR: helperSlots,
 			ATOMIC_CODING_AGENT_DIR: agentDir,
-		};
+		});
 		const nodeRunner = writeOneShotCliRunner(root, "node");
 		const runCli = (args: readonly string[], cwd = root, envOverride?: NodeJS.ProcessEnv, runAgentDir = agentDir) =>
 			runProcess(process.execPath, [nodeRunner], {
@@ -312,13 +482,16 @@ describe("one-shot snapshot CLI and SDK processes (stand-in controllers, all OSe
 		assert.match(assertTextOutput(await runCli(["host", "--help"]), "host help"), /atomic snapshots host/u);
 
 		// 2. Settings commands (non-JSON plain-text outputs): storage, on, off
-		const settingsEnv: NodeJS.ProcessEnv = {
-			...baseEnv,
+		const settingsEnv = sanitizedChildEnv({
 			ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "user,env,flags",
+			ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: baseCacheDir,
+			ATOMIC_SNAPSHOTS_IMAGE_DIR: imageDir,
+			ATOMIC_SNAPSHOTS_CACHE_DIR: cacheDir,
+			ATOMIC_SNAPSHOTS_MOUNT_HELPER: helper.path,
+			ATOMIC_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR: helperImages,
+			ATOMIC_SNAPSHOTS_MOUNT_HELPER_SLOT_DIR: helperSlots,
 			ATOMIC_CODING_AGENT_DIR: settingsAgentDir,
-		};
-		delete settingsEnv.ATOMIC_SNAPSHOTS;
-		delete settingsEnv.ATOMIC_SNAPSHOTS_STORAGE;
+		});
 
 		const storageOut = assertTextOutput(
 			await runCli(["storage", storeUrl], root, settingsEnv, settingsAgentDir),
@@ -846,6 +1019,7 @@ describe("one-shot snapshot CLI and SDK processes (stand-in controllers, all OSe
 
 		const wakeDir = join(root, "wake-fresh");
 		const configLiteral = JSON.stringify({ on: true, storage: storeUrl, baseCacheDir, imageDir, cacheDir });
+		const sdkChildEnv = sanitizedChildEnv({ ATOMIC_CODING_AGENT_DIR: agentDir });
 
 		// Child 1: standalone restoreSnapshot into a fresh folder.
 		const restoreScript = join(root, "sdk-restore-only.mjs");
@@ -860,7 +1034,7 @@ describe("one-shot snapshot CLI and SDK processes (stand-in controllers, all OSe
 				"console.log(JSON.stringify({ status: restored.status, generation: restored.status === 'restored' ? restored.generation : null, imagePath: restored.status === 'restored' ? restored.imagePath : null }));",
 			].join("\n"),
 		);
-		const restoreRes = await runProcess(process.execPath, [restoreScript], { cwd: root, env: { ...process.env } });
+		const restoreRes = await runProcess(process.execPath, [restoreScript], { cwd: root, env: sdkChildEnv });
 		const restoreReport = parseJsonOutput<{ status: string; generation: number; imagePath: string }>(
 			restoreRes,
 			"standalone SDK restoreSnapshot",
@@ -882,7 +1056,7 @@ describe("one-shot snapshot CLI and SDK processes (stand-in controllers, all OSe
 				"console.log(JSON.stringify({ status: rolled.status, generation: rolled.status === 'restored' ? rolled.generation : null, imagePath: rolled.status === 'restored' ? rolled.imagePath : null }));",
 			].join("\n"),
 		);
-		const rollbackRes = await runProcess(process.execPath, [rollbackScript], { cwd: root, env: { ...process.env } });
+		const rollbackRes = await runProcess(process.execPath, [rollbackScript], { cwd: root, env: sdkChildEnv });
 		const rollbackReport = parseJsonOutput<{ status: string; generation: number; imagePath: string }>(
 			rollbackRes,
 			"standalone SDK rollbackSnapshot",
@@ -896,7 +1070,8 @@ describe("one-shot snapshot CLI and SDK processes (stand-in controllers, all OSe
 describe.skipIf(!canMountXfs)("one-shot snapshot CLI and SDK processes on real loopback XFS", () => {
 	test("user CLI commands, host fetch, and standalone SDK restore/rollback run in one-shot Node processes on real XFS", async () => {
 		const root = realpathSync(mkdtempSync(join(XFS_ROOT!, "atomic-oneshot-xfs-")));
-		xfsRoots.push(root);
+		const xfsFixture: XfsFixtureState = { dir: root, activeChildren: new Set(), unsafeReasons: [] };
+		xfsRoots.push(xfsFixture);
 		chmodSync(root, 0o700);
 
 		const storeDir = join(root, "store");
@@ -922,7 +1097,8 @@ describe.skipIf(!canMountXfs)("one-shot snapshot CLI and SDK processes on real l
 			mkdirSync(dir, { recursive: true, mode: 0o700 });
 		}
 
-		// Isolate Git completely from machine/developer config, signing policy, hooks, and init templates.
+		// Isolate Git completely from machine/developer config, repository-local redirects, signing policy, hooks, and
+		// init templates via createGitEnvironment (mirroring `git rev-parse --local-env-vars`).
 		const gitGlobalConfig = join(root, "gitconfig");
 		writeFileSync(
 			gitGlobalConfig,
@@ -939,17 +1115,11 @@ describe.skipIf(!canMountXfs)("one-shot snapshot CLI and SDK processes on real l
 				"",
 			].join("\n"),
 		);
-		const gitIsolatedEnv: NodeJS.ProcessEnv = {
-			...process.env,
-			HOME: gitHome,
-			XDG_CONFIG_HOME: gitHome,
-			GIT_CONFIG_GLOBAL: gitGlobalConfig,
-			GIT_CONFIG_NOSYSTEM: "1",
-			GIT_TEMPLATE_DIR: gitTemplateDir,
-		};
-		for (const key of ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]) {
-			delete gitIsolatedEnv[key];
-		}
+		const gitIsolatedEnv = isolatedFixtureGitEnv({
+			home: gitHome,
+			globalConfig: gitGlobalConfig,
+			templateDir: gitTemplateDir,
+		});
 
 		// Seed a tiny local git repository for `base create --repo`.
 		const git = (args: readonly string[]) => {
@@ -972,9 +1142,6 @@ describe.skipIf(!canMountXfs)("one-shot snapshot CLI and SDK processes on real l
 			ATOMIC_SNAPSHOTS_CACHE_DIR: cacheDir,
 			ATOMIC_CODING_AGENT_DIR: agentDir,
 		};
-		delete baseEnv.ATOMIC_SNAPSHOTS_MOUNT_HELPER;
-		delete baseEnv.ATOMIC_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR;
-		delete baseEnv.ATOMIC_SNAPSHOTS_MOUNT_HELPER_SLOT_DIR;
 
 		const nodeRunner = writeOneShotCliRunner(root, "node");
 		const runCli = (args: readonly string[], cwd = root, envOverride?: NodeJS.ProcessEnv, runAgentDir = agentDir) =>
@@ -986,16 +1153,18 @@ describe.skipIf(!canMountXfs)("one-shot snapshot CLI and SDK processes on real l
 					ATOMIC_ONESHOT_CWD: cwd,
 					ATOMIC_ONESHOT_AGENT_DIR: runAgentDir,
 				},
+				xfsFixture,
 			});
 
 		// 1. Settings commands on real XFS (`on` exercises real XFS mount-check in its own one-shot process)
 		const settingsEnv: NodeJS.ProcessEnv = {
-			...baseEnv,
+			...gitIsolatedEnv,
 			ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "user,env,flags",
+			ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: baseCacheDir,
+			ATOMIC_SNAPSHOTS_IMAGE_DIR: imageDir,
+			ATOMIC_SNAPSHOTS_CACHE_DIR: cacheDir,
 			ATOMIC_CODING_AGENT_DIR: settingsAgentDir,
 		};
-		delete settingsEnv.ATOMIC_SNAPSHOTS;
-		delete settingsEnv.ATOMIC_SNAPSHOTS_STORAGE;
 
 		assert.match(
 			assertTextOutput(await runCli(["storage", storeUrl], root, settingsEnv, settingsAgentDir), "xfs storage"),
@@ -1166,7 +1335,11 @@ describe.skipIf(!canMountXfs)("one-shot snapshot CLI and SDK processes on real l
 				"console.log(JSON.stringify({ status: woke.status, generation: woke.status === 'restored' ? woke.generation : null, wokeOne: woke.status === 'restored' ? readFileSync(join(cwd, 'one.txt'), 'utf8') : null }));",
 			].join("\n"),
 		);
-		const sdkRestoreRes = await runProcess(process.execPath, [sdkRestoreScript], { cwd: root, env: baseEnv });
+		const sdkRestoreRes = await runProcess(process.execPath, [sdkRestoreScript], {
+			cwd: root,
+			env: baseEnv,
+			xfsFixture,
+		});
 		const sdkRestoreReport = parseJsonOutput<{ status: string; generation: number; wokeOne: string }>(
 			sdkRestoreRes,
 			"xfs standalone SDK restoreSnapshot",
@@ -1186,7 +1359,11 @@ describe.skipIf(!canMountXfs)("one-shot snapshot CLI and SDK processes on real l
 				"console.log(JSON.stringify({ status: rolled.status, generation: rolled.status === 'restored' ? rolled.generation : null, rolledTwo: rolled.status === 'restored' ? readFileSync(join(cwd, 'two.txt'), 'utf8') : null, hasTwo: existsSync(join(cwd, 'two.txt')) }));",
 			].join("\n"),
 		);
-		const sdkRollbackRes = await runProcess(process.execPath, [sdkRollbackScript], { cwd: root, env: baseEnv });
+		const sdkRollbackRes = await runProcess(process.execPath, [sdkRollbackScript], {
+			cwd: root,
+			env: baseEnv,
+			xfsFixture,
+		});
 		const sdkRollbackReport = parseJsonOutput<{
 			status: string;
 			generation: number;
