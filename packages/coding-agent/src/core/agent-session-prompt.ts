@@ -24,6 +24,7 @@ import {
 import { retryIsCurrent } from "./agent-session-retry.ts";
 import { cancelShellStartupPreload, preloadShellStartupFiles } from "./agent-session-shell-startup.ts";
 import { recordPromptSections } from "./agent-session-state.ts";
+import { deliverHeldOwnTaskCompletions } from "./agent-session-tasks.js";
 import { settleTurnPause } from "./agent-session-turn-pause.ts";
 import { flushTurnWriteHold } from "./agent-session-turn-writes.ts";
 import type {
@@ -997,7 +998,10 @@ async function finishAgentRun(session: AgentSession, keepMessageAdmissionOpen = 
 			if (failure !== undefined)
 				for (const skipped of deferred.slice(started)) dropDeferredCommandTurn(skipped, failure.error);
 			releaseMessageAdmission();
-			if (session._activePromptCount === 0) session._subagentPolicy?.onTurnDrained?.();
+			if (session._activePromptCount === 0) {
+				session._subagentPolicy?.onTurnDrained?.();
+				deliverHeldOwnTaskCompletions(session);
+			}
 		}
 	}
 }

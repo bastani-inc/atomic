@@ -13,6 +13,7 @@ import {
 	TaskCompletionOutbox,
 } from "../src/core/tasks/completion.js";
 import type { TaskId } from "../src/core/tasks/contracts.js";
+import { waitTool } from "./helpers/detached-tools.js";
 import { createHarness, type Harness } from "./suite/harness.js";
 import { OWNER, receipt } from "./task-completion-outbox-sessions.js";
 
@@ -770,5 +771,72 @@ describe("task completion live liveness", () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+
+	test("resumeDetachedTurn under slow appendMessage I/O delivers held own completions only after the detached turn answer", async () => {
+		const ci = waitTool();
+		const harness = await createHarness({ customTools: [ci.definition] });
+		harnesses.push(harness);
+		const appendMessage = harness.sessionManager.appendMessage.bind(harness.sessionManager);
+		harness.sessionManager.appendMessage = async (...args) => {
+			await new Promise((resolve) => setTimeout(resolve, 30));
+			return appendMessage(...args);
+		};
+		harness.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"bash",
+						{ command: "sleep 0.1; echo built", wait: { kind: "background" } },
+						{ id: "bash-1" },
+					),
+					fauxToolCall("wait_for_ci", { run: "7" }, { id: "ci-1" }),
+				],
+				{ stopReason: "toolUse" },
+			),
+		]);
+		harness.session.setToolDetachment({ afterMs: 0 });
+		await harness.session.prompt("build, then watch ci");
+		const [detached] = harness.session.takeDetachedToolCalls();
+		assert.ok(detached !== undefined, "the ci call detached");
+		const host = harness.session.getAgentTaskHost();
+		await vi.waitFor(
+			() => {
+				const watched = host.watchOwnerTasks();
+				assert.ok(watched.ok);
+				const { tasks } = watched.value.snapshot;
+				watched.value.dispose();
+				assert.ok(tasks.length > 0 && tasks.every((task) => task.execution.kind === "settled"));
+			},
+			{ timeout: 10_000, interval: 20 },
+		);
+		await vi.waitFor(
+			() =>
+				assert.ok(
+					harness.sessionManager
+						.getEntries()
+						.some(
+							(entry) =>
+								entry.type === "custom" &&
+								entry.customType === "task-completion-intent" &&
+								(entry.data as { interruptedByRestart?: boolean } | undefined)?.interruptedByRestart !== true,
+						),
+				),
+			{ timeout: 5_000, interval: 20 },
+		);
+
+		harness.setResponses([fauxAssistantMessage("ci passed"), fauxAssistantMessage("noted the build")]);
+		ci.finish(0, "passed");
+		await harness.session.resumeDetachedTurn([await detached.result]);
+
+		await vi.waitFor(() => assert.equal(harness.getPendingResponseCount(), 0), { timeout: 5_000, interval: 20 });
+		await vi.waitFor(() => assert.equal(harness.session.isStreaming, false), { timeout: 5_000, interval: 20 });
+		const after = harness.sessionManager
+			.buildSessionProjection()
+			.messages.map((message) => (message.role === "custom" ? `custom:${message.customType}` : `${message.role}`));
+		const call = after.lastIndexOf("toolResult") - 2;
+		assert.deepEqual(after.slice(call, call + 4), ["assistant", "toolResult", "toolResult", "assistant"]);
+		assert.ok(after.indexOf(`custom:${TASK_COMPLETION_MESSAGE_TYPE}`) > call + 3, "the notice follows the answer");
+		assert.equal(after.at(-1), "assistant");
 	});
 });
