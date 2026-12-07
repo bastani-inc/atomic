@@ -594,7 +594,11 @@ test("an ask resolves with the answer when its recipient reconnects under a new 
 		});
 	try {
 		await waitUntil(() => arrivals.length === 1, "the first recipient connection receives the ask");
-		await recipient.disconnect();
+		// The connection dies, as a crash or a lost socket ends it: a recipient that leaves cleanly instead answers its
+		// sender at once that the outcome is unknown.
+		const disconnected = once(recipient, "disconnected");
+		(recipient as unknown as { socket: net.Socket }).socket.destroy();
+		await disconnected;
 		await connect(recipient, "recipient");
 		assert.notEqual(recipient.sessionId, firstRecipientId);
 		await waitUntil(() => arrivals.length === 2, "the broker sends the unconfirmed ask to the reconnected recipient");
