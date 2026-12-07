@@ -18,32 +18,16 @@ export function holdOwnOutputFile(stats: { readonly dev: number | bigint; readon
 	return () => ownOutputs.delete(identity);
 }
 
-/** The identity of the file at `path`, or undefined when nothing is there. */
-async function identityOf(path: string): Promise<string | undefined> {
-	try {
-		const { dev, ino } = await stat(path, { bigint: true });
-		return `${dev}:${ino}`;
-	} catch {
-		return undefined;
-	}
-}
-
 /**
- * Why a file may not be opened in this process while it has SQLite databases open: it's a file the process holds
- * open, and closing a descriptor of it here could end the locks SQLite holds on it. When it's the file at the path an
- * open database was opened as, or at that path's `-shm`, while that path still reaches a file the process holds, it's
- * the `database` file or its `sidecar`, named by that path: SQLite finds a database's `-wal` and `-shm` by the name it
- * opens, so only that name is offered for SQLite. Otherwise it's `held`. `unknown` means the process can't tell (its
- * descriptors can't be listed, or the file has no inode).
+ * Why a file may not be opened in this process while it has SQLite databases open: the process holds it open (`held`),
+ * and closing a descriptor of it here could end the locks SQLite holds on it, or the process can't tell whether it does
+ * (`unknown`: its descriptors can't all be read, or the file has no inode). Nothing says which database's file it is,
+ * and the refusal names none: names can be moved, so only the descriptors decide.
  */
-type OpenFileConflict =
-	| { readonly kind: "database" | "sidecar"; readonly database: string }
-	| { readonly kind: "held" }
-	| { readonly kind: "unknown" };
+type OpenFileConflict = "held" | "unknown";
 
 async function openFileConflict(path: string): Promise<OpenFileConflict | undefined> {
-	const databases = openDatabasePaths();
-	if (databases.length === 0) return undefined;
+	if (openDatabasePaths().length === 0) return undefined;
 	let file: Awaited<ReturnType<typeof stat>>;
 	try {
 		file = await stat(path, { bigint: true });
@@ -51,47 +35,24 @@ async function openFileConflict(path: string): Promise<OpenFileConflict | undefi
 		return undefined;
 	}
 	if (!file.isFile()) return undefined;
-	if (file.ino === 0n) return { kind: "unknown" };
+	if (file.ino === 0n) return "unknown";
 	const identity = `${file.dev}:${file.ino}`;
 	const open = await processOpenFiles();
-	if (open === undefined) return { kind: "unknown" };
-	if (!open.has(identity) || ownOutputs.has(identity)) return undefined;
-	// The names below only word the refusal: the file is refused because the process holds it open.
-	for (const database of databases) {
-		const databaseFile = await identityOf(database);
-		if (databaseFile === undefined || !open.has(databaseFile)) continue;
-		if (databaseFile === identity) return { kind: "database", database };
-		if ((await identityOf(`${database}-shm`)) === identity) return { kind: "sidecar", database };
-	}
-	return { kind: "held" };
+	if (open === undefined) return "unknown";
+	return open.has(identity) && !ownOutputs.has(identity) ? "held" : undefined;
 }
-
-/** `path` quoted for a POSIX shell. */
-const shellQuoted = (path: string) => `'${path.replaceAll("'", "'\\''")}'`;
 
 function refusal(path: string, conflict: OpenFileConflict, use: "read" | "write"): Error {
 	const name = basename(path);
-	const doing = use === "read" ? "reading" : "writing";
-	const damage =
+	const why =
+		conflict === "held"
+			? `${name} is open in this Atomic process while it has a SQLite database open`
+			: `Atomic can't tell whether ${name} is open in this process while it has a SQLite database open`;
+	return new Error(
 		use === "read"
-			? "could end the locks this process holds on it"
-			: "could end the locks this process holds on it or corrupt a database's shared memory";
-	switch (conflict.kind) {
-		case "unknown":
-			return new Error(
-				`Atomic can't tell whether ${name} is a file of a SQLite database this process has open, and ${doing} it here ${damage}.${use === "read" ? " Read it from another process instead, for example with the bash tool." : ""}`,
-			);
-		case "held":
-			return new Error(
-				`${name} is open in this Atomic process while it has SQLite databases open, and ${doing} it here ${damage}.${use === "read" ? " Read it from another process instead, for example with the bash tool." : ""}`,
-			);
-		default: {
-			const command = `sqlite3 ${use === "read" ? "-readonly " : ""}${shellQuoted(conflict.database)}`;
-			return new Error(
-				`${name} is ${conflict.kind === "database" ? "the file" : "the -shm file"} of the SQLite database ${conflict.database} that this Atomic process has open, and ${doing} it here would end the process's locks on that database. ${use === "read" ? "Query" : "Change"} the database from another process instead, for example with \`${command}\` in bash.`,
-			);
-		}
-	}
+			? `${why}, and reading it here could end the locks the process holds on it. Read it from another process instead, for example with \`sqlite3 -readonly\` on the database or \`cat\` through the bash tool, or read Atomic's own sessions through \`history://sessions\`.`
+			: `${why}, and writing it here could end the locks the process holds on it or corrupt a database's shared memory.`,
+	);
 }
 
 /**
@@ -100,6 +61,9 @@ function refusal(path: string, conflict: OpenFileConflict, use: "read" | "write"
  * holds. Closing this process's own descriptor of one ends every lock the process holds on it while SQLite still
  * counts them as held, so another process could write in the middle of this one's transaction or reset the shared
  * memory its connections use, and a write to the `-shm` corrupts what they map. Atomic's own output files are exempt.
+ * This checks a snapshot of the process's descriptors and the file `path` resolves to at the time of the check; nothing
+ * holds them fixed until the caller opens the path, so a change to the path, a link or folder on its way, or the
+ * process's open files in between isn't covered.
  */
 export async function refuseOpenDatabaseFile(path: string, use: "read" | "write"): Promise<void> {
 	const conflict = await openFileConflict(path);

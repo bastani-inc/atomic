@@ -157,8 +157,6 @@ export async function sqliteSelectorForPath(
 ): Promise<SqliteSelector | undefined> {
 	const selector = parseSqliteSelector(value);
 	if (!selector) return undefined;
-	// A file this process holds open is refused first, with the database it belongs to, wherever it is.
-	await refuseOpenDatabaseFile(resolve(cwd, selector.databasePath), use);
 	const absolute = await resolveContainedPath(
 		cwd,
 		selector.databasePath,
@@ -167,6 +165,7 @@ export async function sqliteSelectorForPath(
 			? "Read a database outside the workspace from another process instead, such as `sqlite3 -readonly` through the bash tool, or read Atomic's own sessions through `history://sessions`."
 			: undefined,
 	);
+	await refuseOpenDatabaseFile(absolute, use);
 	if ((await existingSqliteFile(absolute)) !== true) return undefined;
 	return { ...selector, databasePath: absolute };
 }

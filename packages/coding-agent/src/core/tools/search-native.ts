@@ -177,6 +177,8 @@ function runNativeSearchInChildProcess<Options extends { signal?: AbortSignal; c
 		let stderr = "";
 		const stop = () => child.kill();
 		signal?.addEventListener("abort", stop, { once: true });
+		// A child that exits before it reads the request breaks this pipe; its exit, reported on close, says why.
+		child.stdin.on("error", () => {});
 		child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
 		child.stderr.on("data", (chunk: Buffer) => {
 			stderr += chunk.toString("utf8");

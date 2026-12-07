@@ -42,7 +42,8 @@ export function openDatabasePaths(): readonly string[] {
  * The files this process holds open, as `device:inode` in decimal, each read with `stat` on one of the process's
  * descriptors (`/proc/self/fd` on Linux, `/dev/fd` elsewhere), which opens nothing. The files SQLite holds are among
  * them under whatever name, since SQLite keeps its descriptors of them open while the connection is. Undefined when the
- * descriptors can't be listed, or one of them is a file with no inode, which no identity can name.
+ * descriptors can't be listed, one of them can't be read for a reason other than its closing, or one is a file with no
+ * inode, which no identity can name.
  */
 export async function processOpenFiles(): Promise<ReadonlySet<string> | undefined> {
 	const directory = process.platform === "linux" ? "/proc/self/fd" : "/dev/fd";
@@ -53,11 +54,18 @@ export async function processOpenFiles(): Promise<ReadonlySet<string> | undefine
 		return undefined;
 	}
 	const files = await Promise.all(
-		descriptors.map((descriptor) => stat(`${directory}/${descriptor}`, { bigint: true }).catch(() => undefined)),
+		descriptors.map((descriptor) =>
+			stat(`${directory}/${descriptor}`, { bigint: true }).catch((error: NodeJS.ErrnoException) =>
+				// A descriptor closed since the listing, or one that names no file (macOS's kqueue), holds no file; any
+				// other failure leaves the list incomplete.
+				error.code === "ENOENT" || error.code === "EBADF" ? null : undefined,
+			),
+		),
 	);
 	const open = new Set<string>();
 	for (const file of files) {
-		if (file === undefined) continue;
+		if (file === null) continue;
+		if (file === undefined) return undefined;
 		if (file.ino === 0n) {
 			if (file.isFile()) return undefined;
 			continue;
