@@ -616,6 +616,41 @@ export interface BlockdiffImageManifestV3 {
 	readonly blobs: readonly string[];
 }
 
+/**
+ * One `.bdiff` of a stacked image: the diff one save made of its image against the image the layers before it rebuild
+ * (the base for the first layer). Its chunks reassemble one upstream-readable `BDIFFv1` file, as a v3 `diff` does.
+ */
+export interface BlockdiffManifestLayer {
+	/** The generation whose save wrote this layer, on the chain that wrote it. */
+	readonly generation: number;
+	/** That generation's snapshot. */
+	readonly snapshotId: string;
+	/** The image this layer applies to: the base, or the image the layer before it rebuilds. */
+	readonly against: "base" | { readonly generation: number; readonly snapshotId: string };
+	readonly chunkSizeBytes: number;
+	readonly chunks: readonly BlockdiffManifestChunk[];
+	readonly rangeCount: number;
+	readonly diffDataBytes: number;
+	readonly storedBytes: number;
+	readonly rawBdiffSha256: string;
+	/** Size of the image after this layer is applied. */
+	readonly imageBytes: number;
+	/** Optional full SHA-256 of the image after this layer is applied. */
+	readonly targetRawSha256?: string;
+}
+
+/**
+ * A generation whose image is its base with two or more layers applied in order, oldest first. `diff` is the last
+ * layer. A generation saved as one diff against its base is written as v3, so builds that read only v3 still read it.
+ */
+export interface BlockdiffImageManifestV4 extends Omit<BlockdiffImageManifestV3, "version"> {
+	readonly version: 4;
+	readonly layers: readonly BlockdiffManifestLayer[];
+}
+
+/** Most layers one generation's image may stack on its base; a save past it writes one diff against the base instead. */
+export const MAX_STACK_LAYERS = 16;
+
 /** Free space on the disk that holds a worktree image, and the space the image may still take there. */
 export interface SnapshotImageDiskSpace {
 	/** The folder measured: the nearest existing folder at or above the image's folder. */
