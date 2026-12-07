@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -198,9 +199,9 @@ export async function ensureGitIgnore(dir: string): Promise<void> {
 
 /** Writes `content` to `path` under a name of its own and renames it into place, so no reader sees part of it. */
 async function writeFileWhole(path: string, content: string): Promise<void> {
-	const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
-	await writeFile(temporary, content, "utf-8");
+	const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
 	try {
+		await writeFile(temporary, content, "utf-8");
 		await rename(temporary, path);
 	} catch (error) {
 		await rm(temporary, { force: true });

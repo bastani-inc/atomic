@@ -588,9 +588,9 @@ async function takeDirectoryMutexAsync(
  */
 function writeMutexOwnerSync(path: string, owner: MutexOwner): void {
 	const target = mutexOwnerPath(path);
-	const temporary = `${target}.${process.pid}.tmp`;
-	writeFileSync(temporary, JSON.stringify(owner));
+	const temporary = `${target}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
 	try {
+		writeFileSync(temporary, JSON.stringify(owner));
 		renameSync(temporary, target);
 	} catch (error) {
 		rmSync(temporary, { force: true });
@@ -600,9 +600,9 @@ function writeMutexOwnerSync(path: string, owner: MutexOwner): void {
 
 async function writeMutexOwner(path: string, owner: MutexOwner): Promise<void> {
 	const target = mutexOwnerPath(path);
-	const temporary = `${target}.${process.pid}.tmp`;
-	await writeFile(temporary, JSON.stringify(owner));
+	const temporary = `${target}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
 	try {
+		await writeFile(temporary, JSON.stringify(owner));
 		await rename(temporary, target);
 	} catch (error) {
 		await rm(temporary, { force: true });
