@@ -19,7 +19,7 @@ import { openSnapshotObjectStore } from "../../packages/coding-agent/src/core/sn
 import {
 	forkSnapshot,
 	initSnapshotWorktree,
-	listSnapshotGenerations,
+	listSnapshots,
 	loadImageManifestV3,
 	prepareSnapshotBase,
 	restoreSnapshot,
@@ -119,7 +119,7 @@ describe("forking and rolling back record only the lineage they create", () => {
 		const second = await saveSnapshot({ ...a, chain: "c1" });
 		assert.ok(second.saved, second.saved ? "" : second.error.message);
 
-		const rolledBack = await rollbackSnapshot({ ...machine("b"), chain: "c1", to: 1 });
+		const rolledBack = await rollbackSnapshot({ ...machine("b"), chain: "c1", generation: 1 });
 		assert.equal(rolledBack.status, "restored");
 		assert.ok(rolledBack.status === "restored" && rolledBack.generation === 3);
 
@@ -140,13 +140,13 @@ describe("forking and rolling back record only the lineage they create", () => {
 		assert.equal(wake.generation, 1);
 		assert.equal(imageDigest(wake.imagePath), firstImage);
 
-		const listed = await listSnapshotGenerations({ ...machine("e"), chain: "c1-fork" });
+		const listed = await listSnapshots({ ...machine("e"), chain: "c1-fork" });
 		assert.equal(listed.generations.length, 1);
 		const generation = listed.generations[0]!;
 		assert.deepEqual(generation.forkedFrom, { chain: "c1", generation: 3, snapshotId: rolledBack.snapshotId });
 		assert.equal(generation.rolledBackFromGeneration, undefined);
 		assert.equal(generation.attestation, undefined, "the helper never checkpointed the fork's first generation");
-		const source = await listSnapshotGenerations({ ...machine("e2"), chain: "c1" });
+		const source = await listSnapshots({ ...machine("e2"), chain: "c1" });
 		assert.deepEqual(
 			source.generations.map((g) => g.attestation),
 			[{ checkpointOf: "c1@1" }, { checkpointOf: "c1@2" }, undefined],
@@ -156,7 +156,7 @@ describe("forking and rolling back record only the lineage they create", () => {
 		writeBlock(wake.imagePath, 24 * MIB, 0xcc);
 		const forkSecond = await saveSnapshot({ ...d, chain: "c1-fork" });
 		assert.ok(forkSecond.saved, forkSecond.saved ? "" : forkSecond.error.message);
-		const forkRolledBack = await rollbackSnapshot({ ...machine("f"), chain: "c1-fork", to: 1 });
+		const forkRolledBack = await rollbackSnapshot({ ...machine("f"), chain: "c1-fork", generation: 1 });
 		assert.equal(forkRolledBack.status, "restored", JSON.stringify(forkRolledBack));
 		assert.ok(forkRolledBack.status === "restored");
 		assert.equal(imageDigest(forkRolledBack.imagePath), firstImage);
@@ -164,7 +164,7 @@ describe("forking and rolling back record only the lineage they create", () => {
 		assert.ok(rewoken.status === "restored", JSON.stringify(rewoken));
 		assert.equal(rewoken.generation, 3);
 		assert.equal(imageDigest(rewoken.imagePath), firstImage);
-		const afterRollback = await listSnapshotGenerations({ ...machine("h"), chain: "c1-fork" });
+		const afterRollback = await listSnapshots({ ...machine("h"), chain: "c1-fork" });
 		const latest = afterRollback.generations[afterRollback.generations.length - 1]!;
 		assert.equal(latest.generation, 3);
 		assert.equal(latest.rolledBackFromGeneration, 1);
@@ -197,10 +197,10 @@ describe("forking and rolling back record only the lineage they create", () => {
 				steps.push(`save ${chain}`);
 			};
 			const generationsOf = async (chain: string) =>
-				(await listSnapshotGenerations({ ...machine(), chain })).generations.map((g) => g.generation);
+				(await listSnapshots({ ...machine(), chain })).generations.map((g) => g.generation);
 			const rollback = async (chain: string, to: number): Promise<number> => {
 				const options = machine();
-				const restored = await rollbackSnapshot({ ...options, chain, to });
+				const restored = await rollbackSnapshot({ ...options, chain, generation: to });
 				if (restored.status !== "restored") throw new Error(`rollback of ${chain} to ${to}: ${restored.status}`);
 				owners.set(chain, { options, imagePath: restored.imagePath });
 				steps.push(`rollback ${chain} to ${to}`);

@@ -1547,7 +1547,7 @@ On Windows, the native module reads directory ownership and access lists directl
     // Worktree snapshots
     prepareSnapshotBase, initSnapshotWorktree
     saveSnapshot, restoreSnapshot, rollbackSnapshot, forkSnapshot
-    listSnapshotGenerations, snapshotHead, snapshotStatus
+    listSnapshots, snapshotHead, snapshotStatus
     SnapshotError, isSnapshotError
     type PrepareSnapshotBaseResult, type SnapshotBaseSummary, type SnapshotBasePhase, type SnapshotBaseProgress
 

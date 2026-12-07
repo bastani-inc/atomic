@@ -422,6 +422,16 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 		assert.ok(persisted?.success && persisted.command === "set_snapshots");
 		assert.equal((settingsManager.getGlobalSettings().snapshots as { on?: boolean } | undefined)?.on, true);
 		assert.equal(settingsManager.getGlobalSettings().snapshots?.storage, "az://myacct/mycontainer/doc1");
+
+		// 5. rollback_snapshot comes over the wire untyped: a target that isn't exactly one well-typed generation or
+		// snapshot ID is refused with invalid-setting before anything reads the store.
+		for (const target of [{}, { generation: null }, { generation: 1, snapshotId: "snap-1" }, { snapshotId: 7 }]) {
+			const refused = await handler({ id: "6", type: "rollback_snapshot", ...target } as never);
+			assert.ok(refused && !refused.success, JSON.stringify(target));
+			assert.equal(refused.errorCode, "snapshot_error", JSON.stringify(target));
+			if (refused.errorCode === "snapshot_error") assert.equal(refused.errorDetails.code, "invalid-setting");
+			assert.match(refused.error, /exactly one of `generation`/);
+		}
 	});
 
 	describe("atomic snapshots CLI: what a person sees", () => {

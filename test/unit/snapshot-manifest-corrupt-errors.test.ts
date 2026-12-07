@@ -25,7 +25,7 @@ import {
 import {
 	forkSnapshot,
 	initSnapshotWorktree,
-	listSnapshotGenerations,
+	listSnapshots,
 	prepareSnapshotBase,
 	restoreSnapshot,
 	rollbackSnapshot,
@@ -186,10 +186,10 @@ describe("a damaged manifest on a chain", () => {
 		test(`${damage}: list, head, restore, rollback, fork and save all report the generation as corrupt`, async () => {
 			const { machine } = damagedStore(damage);
 			const calls: Record<string, () => Promise<unknown>> = {
-				list: () => listSnapshotGenerations({ ...machine(), chain: "c1" }),
+				list: () => listSnapshots({ ...machine(), chain: "c1" }),
 				head: () => snapshotHead({ ...machine(), chain: "c1" }),
 				restore: () => restoreSnapshot({ ...machine(), chain: "c1" }),
-				rollback: () => rollbackSnapshot({ ...machine(), chain: "c1", to: 1 }),
+				rollback: () => rollbackSnapshot({ ...machine(), chain: "c1", generation: 1 }),
 				fork: () => forkSnapshot({ ...machine(), fromChain: "c1", chain: "c2" }),
 			};
 			for (const [name, run] of Object.entries(calls)) {
@@ -201,7 +201,7 @@ describe("a damaged manifest on a chain", () => {
 	test("a damaged older generation is named when restoring or forking that generation", async () => {
 		const { machine } = damagedStore("older manifest checksum");
 		assertCorruptGeneration(
-			await failureOf(() => rollbackSnapshot({ ...machine(), chain: "c1", to: 1 })),
+			await failureOf(() => rollbackSnapshot({ ...machine(), chain: "c1", generation: 1 })),
 			1,
 			"rollback to 1",
 			false,
@@ -212,7 +212,7 @@ describe("a damaged manifest on a chain", () => {
 			"fork of 1",
 			false,
 		);
-		const listed = await listSnapshotGenerations({ ...machine(), chain: "c1" });
+		const listed = await listSnapshots({ ...machine(), chain: "c1" });
 		assert.deepEqual(
 			listed.generations.map((g) => g.generation),
 			[1, 2],

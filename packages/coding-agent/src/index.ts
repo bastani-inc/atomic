@@ -1,3 +1,5 @@
+import { type ListSnapshotsOptions, listSnapshots } from "./core/snapshots/index.js";
+
 export { SessionImportFileNotFoundError } from "./core/agent-session-runtime.ts";
 export type { ExtensionBindings } from "./core/agent-session-types.js";
 export {
@@ -92,8 +94,8 @@ export {
 	type InitSnapshotWorktreeOptions,
 	initSnapshotWorktree,
 	isSnapshotError,
-	type ListSnapshotGenerationsOptions,
-	listSnapshotGenerations,
+	type ListSnapshotsOptions,
+	listSnapshots,
 	type PrepareSnapshotBaseOptions,
 	type PrepareSnapshotBaseResult,
 	prepareSnapshotBase,
@@ -141,6 +143,14 @@ export {
 	type WorktreeChainOwnership,
 	type WorktreeImageFormat,
 } from "./core/snapshots/index.js";
+
+/**
+ * @deprecated Use `listSnapshots`, the same function. `listSnapshotGenerations` stays only so code written for
+ * 0.11.0-alpha.1, and an alpha.1 process updated in place, keep working, and it leaves the package in 0.12.0.
+ */
+export const listSnapshotGenerations: typeof listSnapshots = listSnapshots;
+/** @deprecated Use `ListSnapshotsOptions`, the same type. Leaves the package in 0.12.0. */
+export type ListSnapshotGenerationsOptions = ListSnapshotsOptions;
 export * from "./core/storage/index.js";
 // Process-level storage selection is separate from the storage adapter entry point.
 export {

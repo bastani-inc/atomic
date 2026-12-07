@@ -46,7 +46,7 @@ import {
 	formatBytesHuman,
 	initSnapshotWorktreeInternal,
 	isSnapshotError,
-	listSnapshotGenerationsInternal,
+	listSnapshotsInternal,
 	lowDiskSpaceNotice,
 	mountedAgainText,
 	prepareSnapshotBaseInternal,
@@ -2451,7 +2451,7 @@ async function runSnapshotsSubcommand(
 			}
 		}
 		try {
-			const listed = await listSnapshotGenerationsInternal({
+			const listed = await listSnapshotsInternal({
 				cwd: context.cwd,
 				chain: chainOverride,
 				agentDir: context.agentDir,
@@ -2575,6 +2575,11 @@ async function runSnapshotsSubcommand(
 		if (generationNum === undefined && snapshotId === undefined) {
 			throw new SnapshotsUsageError(`"${named("rollback")}" needs --generation <n> or --snapshot <id>`);
 		}
+		if (generationNum !== undefined && snapshotId !== undefined) {
+			throw new SnapshotsUsageError(
+				`"${named("rollback")}" takes --generation <n> or --snapshot <id>, not both: name one generation to roll back to`,
+			);
+		}
 		const rollbackTarget = resolve(intoDir ?? context.cwd);
 		if (mountCoversShell(rollbackTarget) !== undefined && (await isMountPoint(rollbackTarget))) {
 			return reportFailure(
@@ -2591,7 +2596,7 @@ async function runSnapshotsSubcommand(
 		try {
 			const report = await rollbackSnapshotInternal({
 				cwd: context.cwd,
-				to: generationNum ?? snapshotId!,
+				...(generationNum !== undefined ? { generation: generationNum } : { snapshotId: snapshotId! }),
 				into: intoDir,
 				imagePath,
 				expect: expectValue,

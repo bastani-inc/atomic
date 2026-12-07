@@ -6,7 +6,7 @@ import {
 	initSnapshotWorktree,
 	initSnapshotWorktreeInternal,
 	isSnapshotError,
-	listSnapshotGenerations,
+	listSnapshots,
 	restoreSnapshotInternal,
 	rollbackSnapshot,
 	type SnapshotError,
@@ -47,7 +47,7 @@ async function twoGenerations(extraSettings: object = {}) {
 }
 
 async function head(env: Awaited<ReturnType<typeof twoGenerations>>) {
-	return listSnapshotGenerations({ cwd: env.mountA, chain: CHAIN, ...env.common });
+	return listSnapshots({ cwd: env.mountA, chain: CHAIN, ...env.common });
 }
 
 async function refusal(run: () => Promise<unknown>): Promise<SnapshotError> {
@@ -218,7 +218,13 @@ describe("the expected record with a mount helper", () => {
 describe("rollback with --head-must-be", () => {
 	test("publishes an older generation without --skip-unacknowledged when the head is the expected one", async () => {
 		const env = await twoGenerations();
-		const report = await rollbackSnapshot({ cwd: env.mountA, chain: CHAIN, to: 1, headMustBe: 2, ...env.common });
+		const report = await rollbackSnapshot({
+			cwd: env.mountA,
+			chain: CHAIN,
+			generation: 1,
+			headMustBe: 2,
+			...env.common,
+		});
 		assert.equal(report.status, "restored");
 		assert.equal((await head(env)).head?.generation, 3);
 	});
@@ -226,7 +232,7 @@ describe("rollback with --head-must-be", () => {
 	test("refuses when the head moved", async () => {
 		const env = await twoGenerations();
 		const error = await refusal(() =>
-			rollbackSnapshot({ cwd: env.mountA, chain: CHAIN, to: 1, headMustBe: 1, ...env.common }),
+			rollbackSnapshot({ cwd: env.mountA, chain: CHAIN, generation: 1, headMustBe: 1, ...env.common }),
 		);
 		assert.equal(error.code, "chain-conflict");
 		assert.equal(error.headGeneration, 2);

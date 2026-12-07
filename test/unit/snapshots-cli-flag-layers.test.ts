@@ -29,7 +29,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 		saveSnapshotInternal: recording("save"),
 		forkSnapshotInternal: recording("fork"),
 		prepareSnapshotBaseInternal: recording("base create"),
-		listSnapshotGenerationsInternal: recording("list"),
+		listSnapshotsInternal: recording("list"),
 		snapshotHeadInternal: recording("head"),
 	};
 });
