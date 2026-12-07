@@ -115,6 +115,26 @@ describe("a save that committed but did not record it locally", () => {
 		assert.equal(existsSync(pendingSaveMarkerPath(env.stateDir)), false);
 	});
 
+	test("is dropped by a restore when its chain, generation, snapshot or manifest isn't the head's", async () => {
+		const env = await crashedAfterCommit();
+		const own = readFileSync(join(env.stateDir, "chain.json"));
+		const pending = readJson(pendingSaveMarkerPath(env.stateDir));
+		const variants = [
+			{ chain: "another-chain" },
+			{ generation: 9 },
+			{ snapshotId: `snap-${"0".repeat(32)}` },
+			{ manifestSha256: "0".repeat(64) },
+		];
+		for (const variant of variants) {
+			writeFileSync(join(env.stateDir, "chain.json"), own);
+			writeFileSync(pendingSaveMarkerPath(env.stateDir), JSON.stringify({ ...pending, ...variant }));
+			await restoreSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common }).catch(() => undefined);
+			const what = JSON.stringify(variant);
+			assert.equal(existsSync(pendingSaveMarkerPath(env.stateDir)), false, what);
+			assert.equal((await readChainMarker(env.stateDir))?.generation, 1, what);
+		}
+	});
+
 	test("is dropped when it does not match the chain head, and the conflict is reported", async () => {
 		const env = await crashedAfterCommit();
 		const pending = readJson(pendingSaveMarkerPath(env.stateDir));
