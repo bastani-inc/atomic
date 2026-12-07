@@ -14,6 +14,7 @@ import type {
 	InteractiveEngineGenerationEndKind,
 } from "../interactive-engine/engine-generation.ts";
 import { InteractiveEngineMonitor } from "../interactive-engine/engine-monitor.ts";
+import { discardPrewarmedEngine } from "../interactive-engine/engine-prewarm.ts";
 import {
 	HostListenerFailures,
 	type HostListenerInput,
@@ -137,6 +138,8 @@ export class RpcClient extends RpcClientApi {
 	private readonly pendingRequests = new RpcPendingRequests();
 	/** Bumped by every explicit stop; a restart holds a permit across its own stop. */
 	private restartRevision = 0;
+	/** Ends the wait for a prewarmed engine of a start still preparing, when an explicit stop abandons that start. */
+	private startWaitAbort: AbortController | undefined;
 	private stopPromise: Promise<void> | undefined;
 	private readonly terminalDrain = new RpcTerminalDrain();
 	private stdoutDrained: Promise<void> = Promise.resolve();
@@ -248,6 +251,8 @@ export class RpcClient extends RpcClientApi {
 			if (this.startingMonitor === monitorReady.promise) this.startingMonitor = undefined;
 		};
 		let preparedBootstrap: Awaited<ReturnType<typeof prepareRpcClientBootstrap>> | undefined;
+		const waitAbort = this.options.interactiveEngine ? new AbortController() : undefined;
+		this.startWaitAbort = waitAbort;
 		try {
 			preparedBootstrap = this.options.interactiveEngine
 				? await prepareRpcClientBootstrap(
@@ -258,13 +263,18 @@ export class RpcClient extends RpcClientApi {
 						this.options.interactiveEngine.startupExtensionCheck,
 						this.generation > 0,
 						this.options.interactiveEngine.sessionCwdOverride,
+						this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+						waitAbort?.signal,
 					)
 				: undefined;
+			if (this.startWaitAbort === waitAbort) this.startWaitAbort = undefined;
 			if (this.stopPromise) {
 				await this.stopPromise.catch(() => {});
 			}
 			if (this.restartRevision !== startRevision) {
 				await removePreparedRpcClientBootstrapAsync(preparedBootstrap);
+				// A stop abandoned this start: an engine prewarmed for it will never run as this host's engine.
+				if (waitAbort !== undefined) discardPrewarmedEngine();
 				throw rpcTransportError(restartPermit !== undefined ? RESTART_CANCELLED_MESSAGE : "Agent process stopped");
 			}
 			if (this.process) {
@@ -272,6 +282,7 @@ export class RpcClient extends RpcClientApi {
 				throw new Error("Client already started");
 			}
 		} catch (error) {
+			if (this.startWaitAbort === waitAbort) this.startWaitAbort = undefined;
 			settleStartingMonitor(undefined);
 			throw error;
 		}
@@ -411,6 +422,7 @@ export class RpcClient extends RpcClientApi {
 	stop(options?: { graceful?: boolean; hostSignaled?: boolean }): Promise<void> {
 		this.releaseChildOutput();
 		this.restartRevision += 1;
+		this.startWaitAbort?.abort();
 		if (this.stopPromise) return this.stopPromise;
 		if (!this.process) return Promise.resolve();
 		const stopPromise = this.stopCurrentGeneration(
