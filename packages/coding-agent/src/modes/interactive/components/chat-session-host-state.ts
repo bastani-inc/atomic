@@ -92,6 +92,12 @@ function steeringCommands(target: ChatSteeringTarget): Pick<ChatSessionHostComma
 
 export interface ChatSessionHostStateCallbacks<TExtraEntry extends ChatTranscriptEntryLike> {
 	renderEntry: (state: ChatSessionHostState<TExtraEntry>, entry: ChatSessionHostEntry<TExtraEntry>) => Component;
+	/** A saved row's kept renderer is drawn again for `entry`: it takes the entry's current drawing state. */
+	redrawKept: (
+		state: ChatSessionHostState<TExtraEntry>,
+		entry: ChatSessionHostEntry<TExtraEntry>,
+		component: Component,
+	) => void;
 	transcriptCacheKey: (
 		state: ChatSessionHostState<TExtraEntry>,
 		entry: ChatSessionHostEntry<TExtraEntry>,
@@ -389,6 +395,7 @@ export class ChatSessionHostState<TExtraEntry extends ChatTranscriptEntryLike = 
 				const kept = key && store?.get(key)?.[0];
 				if (kept) {
 					this.renderedRows.set(entry, kept);
+					callbacks.redrawKept(this, entry, kept);
 					return kept;
 				}
 				const component = callbacks.renderEntry(this, entry);

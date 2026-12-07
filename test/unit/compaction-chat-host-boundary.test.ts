@@ -57,6 +57,7 @@ function makeState(): ChatSessionHostState {
 	// No `getAgentSession`: this is exactly the event-only fallback path.
 	return new ChatSessionHostState(opts, {
 		renderEntry: (): Component => new Text("", 0, 0),
+		redrawKept: () => {},
 		transcriptCacheKey: () => "",
 	});
 }
