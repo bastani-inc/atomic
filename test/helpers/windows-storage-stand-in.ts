@@ -73,7 +73,10 @@ export interface WindowsStorageModel {
 	fileIds: Record<string, string>;
 	/** Identities `Mount-DiskImage` sets in `fileIds`: another file put at a name while the script works. */
 	fileIdsOnMount: Record<string, string>;
-	/** A command that waits, once called, until the file `<state file>.release` exists (at most 30 s). */
+	/**
+	 * A command that waits, once called, until the file `<state file>.release` exists (at most 30 s): its name, or
+	 * `<name>:<image path>` for `Dismount-DiskImage` of one image.
+	 */
 	hangOn: string;
 	/** Command name → the message it fails with (after logging the call). */
 	fail: Record<string, string>;
@@ -181,6 +184,7 @@ function global:Mount-DiskImage {
 function global:Dismount-DiskImage {
   [CmdletBinding()] param([string]$ImagePath)
   Write-FakeCall 'Dismount-DiskImage' @($ImagePath)
+  Wait-FakeRelease 'Dismount-DiskImage' $ImagePath
   if (Assert-FakeOk 'Dismount-DiskImage' $PSCmdlet) { return }
   $s = Read-FakeState
   if ($s.stuckAttached -contains $ImagePath) { return }
@@ -241,9 +245,9 @@ function global:New-Partition {
     }
   }
 }
-function global:Wait-FakeRelease([string]$name) {
+function global:Wait-FakeRelease([string]$name, [string]$path = '') {
   $s = Read-FakeState
-  if ($s.hangOn -ne $name) { return }
+  if ($s.hangOn -ne $name -and $s.hangOn -ne ($name + ':' + $path)) { return }
   for ($i = 0; $i -lt 300 -and -not (Test-Path -LiteralPath ($global:FakeStateFile + '.release')); $i++) { [System.Threading.Thread]::Sleep(100) }
 }
 function global:Format-Volume {

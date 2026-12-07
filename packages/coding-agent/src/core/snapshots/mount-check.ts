@@ -4,6 +4,7 @@ import { sleepFor } from "@bastani/atomic-timers";
 import { LINUX_IMAGE_TOOLS, missingTools, missingToolsError } from "./host-tools.js";
 import {
 	CONTAINER_MOUNT_FIX,
+	holdsKeptNewImage,
 	imageExtensionForFormat,
 	NewImageLeftAttached,
 	platformImageFormat,
@@ -259,6 +260,7 @@ export async function checkSnapshotMounting(options: {
 		// never walk it then, and say so.
 		await sweepStalePidTempEntries(options.imageDir, CHECK_PREFIX, {
 			keep: async (folder) => {
+				if (await holdsKeptNewImage(folder)) return true;
 				const earlier = { folder, imagePath: join(folder, imageName), mountPoint: join(folder, "mnt") };
 				const attachment = await readAttachment(earlier.imagePath, earlier.mountPoint, false);
 				if (!inUse(attachment)) return false;

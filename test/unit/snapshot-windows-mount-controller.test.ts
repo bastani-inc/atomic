@@ -983,18 +983,18 @@ controllerTest("creating a worktree image with the built-in Windows controller",
 		assert.equal(w.standIn.callsTo("diskpart.exe").length, 1);
 		assert.match(
 			w.standIn.callsTo("diskpart.exe")[0]?.[0] ?? "",
-			/^create vdisk file=".*[\\/]new[\\/]images[\\/]\.atomic-mkfs-[^"]+\.vhdx" maximum=64 type=expandable$/u,
+			/^create vdisk file=".*[\\/]new[\\/]images[\\/]\.atomic-new-image-[^"]+\.vhdx" maximum=64 type=expandable$/u,
 		);
 		assert.deepEqual(readdirSync(dirname(image)), ["wt.vhdx"]);
 	});
 
 	/** The image a creation made first under a new name in `folder`: what is left of it, and every detach of it. */
 	function staged(w: World, folder: string) {
-		const names = readdirSync(folder).filter((name) => name.startsWith(".atomic-mkfs-"));
+		const names = readdirSync(folder).filter((name) => name.startsWith(".atomic-new-image-"));
 		const detaches = w.standIn
 			.callsTo("Dismount-DiskImage")
 			.map(([path]) => path ?? "")
-			.filter((path) => path.includes(".atomic-mkfs-"));
+			.filter((path) => path.includes(".atomic-new-image-"));
 		return { names, detaches };
 	}
 
@@ -1023,7 +1023,7 @@ controllerTest("creating a worktree image with the built-in Windows controller",
 		const image = join(w.dir, "images", "made.vhdx");
 		w.standIn.update((model) => {
 			model.fail["Format-Volume"] = "The volume couldn't be formatted.";
-			model.stuckAttachedLike = ["*.atomic-mkfs-*"];
+			model.stuckAttachedLike = ["*.atomic-new-image-*"];
 		});
 
 		const error = await rejection(
@@ -1043,9 +1043,53 @@ controllerTest("creating a worktree image with the built-in Windows controller",
 		assert.ok(error.message.includes("Dismount-DiskImage -ImagePath '"), error.message);
 	});
 
-	test("a creation stopped while it sets up its disk still has its image detached and removed", async () => {
+	test("replaces an image already at the path asked for with the new one", async () => {
 		const w = world();
 		const image = join(w.dir, "images", "made.vhdx");
+		writeFileSync(image, "the old image");
+
+		await w.controller.createImage!({ imagePath: image, sizeBytes: 64 * 1024 * 1024, format: "vhdx-ntfs" });
+
+		assert.notEqual(readFileSync(image, "utf8"), "the old image");
+		assert.deepEqual(staged(w, dirname(image)).names, []);
+	});
+
+	test("a creation stopped once its image is set up, before it is put in place, replaces nothing and says it was stopped", async () => {
+		const w = world();
+		const image = join(w.dir, "images", "made.vhdx");
+		writeFileSync(image, "the old image");
+		w.standIn.update((model) => {
+			model.hangOn = `Dismount-DiskImage:${image}`;
+		});
+		const stop = new AbortController();
+		const creating = rejection(
+			w.controller.createImage!({
+				imagePath: image,
+				sizeBytes: 64 * 1024 * 1024,
+				format: "vhdx-ntfs",
+				signal: stop.signal,
+			}),
+		);
+		try {
+			const deadline = Date.now() + 30_000;
+			while (!w.standIn.callsTo("Dismount-DiskImage").some(([path]) => path === image)) {
+				assert.ok(Date.now() < deadline, "the creation reached the old image's detach");
+				await new Promise((resolve) => setTimeout(resolve, 50));
+			}
+			stop.abort(new Error("stopped by the test"));
+			const error = await creating;
+			assert.equal(error.message, "stopped by the test");
+			assert.equal(readFileSync(image, "utf8"), "the old image", "nothing was put in place");
+			assert.deepEqual(staged(w, dirname(image)).names, [], "the set-up image is removed");
+		} finally {
+			writeFileSync(`${w.standIn.stateFile}.release`, "");
+		}
+	});
+
+	test("a creation stopped while it sets up its disk still has its image detached and removed, and leaves an old image as it was", async () => {
+		const w = world();
+		const image = join(w.dir, "images", "made.vhdx");
+		writeFileSync(image, "the old image");
 		w.standIn.update((model) => {
 			model.hangOn = "Format-Volume";
 		});
@@ -1070,6 +1114,7 @@ controllerTest("creating a worktree image with the built-in Windows controller",
 			assert.equal(left.detaches.length, 1, "the controller detached the staged image after the stop");
 			assert.deepEqual(left.names, []);
 			assert.deepEqual(w.standIn.read().attached, []);
+			assert.equal(readFileSync(image, "utf8"), "the old image");
 		} finally {
 			writeFileSync(`${w.standIn.stateFile}.release`, "");
 		}

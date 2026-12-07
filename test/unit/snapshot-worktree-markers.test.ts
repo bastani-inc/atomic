@@ -13,6 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
+import { holdsKeptNewImage, NEW_IMAGE_PREFIX } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
 import {
 	chainMarkerPath,
 	clearRestoreMarker,
@@ -500,6 +501,21 @@ describe("stale temporary entries", () => {
 			].sort(),
 		);
 		await sweepStalePidTempEntries(join(dir, "missing"), "save-");
+	});
+
+	test("keeps a dead process's build folder that holds a new Windows image a stopped creation kept", async () => {
+		const dir = makeTempDir();
+		const dead = 2 ** 22 + 12345;
+		const tag = await tempOwnerTag();
+		const kept = `base-build-${dead}-${tag}-kept`;
+		const done = `base-build-${dead}-${tag}-done`;
+		for (const name of [kept, done]) mkdirSync(join(dir, name));
+		writeFileSync(join(dir, kept, `${NEW_IMAGE_PREFIX}${dead}-${tag}-1.vhdx`), "maybe still attached");
+		writeFileSync(join(dir, done, "base.vhdx"), "x");
+
+		await sweepStalePidTempEntries(dir, "base-build-", { keep: holdsKeptNewImage });
+
+		assert.deepEqual(readdirSync(dir), [kept]);
 	});
 
 	test("keeps entries another machine or process ID space made, whatever their process ID is here", async () => {

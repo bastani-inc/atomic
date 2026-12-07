@@ -2768,6 +2768,21 @@ const WINDOWS_DISKPART_DISKS_CHANGED: readonly { readonly exit: number; readonly
 /** How many times the image script runs diskpart before it gives up on {@link WINDOWS_DISKPART_DISKS_CHANGED}. */
 const WINDOWS_DISKPART_TRIES = 3;
 
+/** Exit code of the image script when a file is already at the new name it would make the image under. */
+const WINDOWS_CREATE_STAGED_TAKEN = 8;
+
+/**
+ * The name a Windows image is made under before it is moved into place: `<prefix><owner>-<id>.vhdx` in the image's own
+ * folder. No sweep removes these: one left behind may still be attached, and Atomic names it in the error instead.
+ */
+export const NEW_IMAGE_PREFIX = ".atomic-new-image-";
+
+/** Whether `folder` holds an image a stopped Windows creation kept (see {@link NEW_IMAGE_PREFIX}). */
+export async function holdsKeptNewImage(folder: string): Promise<boolean> {
+	const names = await readdir(folder).catch(() => [] as string[]);
+	return names.some((name) => name.startsWith(NEW_IMAGE_PREFIX));
+}
+
 /** Seconds between two diskpart runs: Microsoft asks scripts to leave 15 s between one diskpart script and the next. */
 const WINDOWS_DISKPART_GAP_SECONDS = 15;
 
@@ -2781,8 +2796,9 @@ const WINDOWS_FILE_IDENTITY_SOURCE =
 
 /**
  * PowerShell that creates a dynamic VHDX with one NTFS partition at `stagedPath`, a new name in the image's own folder,
- * and then moves it to `imagePath`, replacing (after detaching) an image already there. diskpart makes the file; the
- * Storage module sets up the disk.
+ * and leaves it there detached, with an image already at `imagePath` detached too: the caller renames the new image over
+ * `imagePath` once the script has ended. diskpart makes the file; the Storage module sets up the disk. A file already
+ * at `stagedPath` is left alone: the script exits with {@link WINDOWS_CREATE_STAGED_TAKEN} before running anything.
  *
  * diskpart only makes the file. Whatever it did to "the disk" after `attach vdisk` acted on the disk it had in focus,
  * and a disk another program attached at that moment could take the focus: diskpart then converted, partitioned and
@@ -2810,7 +2826,7 @@ export function windowsCreateImageScript(imagePath: string, sizeBytes: number, s
 		`$new = ${psEscapeSingle(stagedPath)}`,
 		"$diskpart = (Join-Path ([Environment]::SystemDirectory) 'diskpart.exe')",
 		`Add-Type -TypeDefinition ${psEscapeSingle(WINDOWS_FILE_IDENTITY_SOURCE)}`,
-		"if (Test-Path -LiteralPath $new) { throw ('A file is already at the new image path ' + $new + '; nothing was created') }",
+		`if (Test-Path -LiteralPath $new) { [Console]::Error.WriteLine('A file is already at the new image path ' + $new + '; nothing was created'); exit ${WINDOWS_CREATE_STAGED_TAKEN} }`,
 		"$dpFile = $new + '.diskpart'",
 		"$dpStream = [System.IO.File]::Open($dpFile, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)",
 		"try {",
@@ -2842,8 +2858,8 @@ export function windowsCreateImageScript(imagePath: string, sizeBytes: number, s
 		"  Dismount-DiskImage -ImagePath $new | Out-Null",
 		"  if ((Get-DiskImage -ImagePath $new).Attached) { throw ('The new image is still attached after Dismount-DiskImage: ' + $new) }",
 		"} finally { $own.Dispose() }",
-		"if (Test-Path -LiteralPath $img) { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null; if ((Get-DiskImage -ImagePath $img -ErrorAction SilentlyContinue).Attached) { throw ('The image to replace is still attached: ' + $img) }; Remove-Item -LiteralPath $img -Force }",
-		"Move-Item -LiteralPath $new -Destination $img",
+		// An image already at the path asked for is detached, so the caller can rename the new one over it.
+		"if (Test-Path -LiteralPath $img) { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null; if ((Get-DiskImage -ImagePath $img -ErrorAction SilentlyContinue).Attached) { throw ('The image to replace is still attached: ' + $img) } }",
 	].join("; ");
 }
 
@@ -4152,13 +4168,50 @@ function createWindowsMountController(): SnapshotMountController {
 			// The image is made under a new name in its own folder, and diskpart's commands are written there: only this
 			// account may change that folder, since the commands run elevated.
 			await assertPrivateStateFolder(dirname(imagePath));
-			const staged = join(dirname(imagePath), `.atomic-mkfs-${await tempOwnerName()}-${randomUUID()}.vhdx`);
+			const staged = join(dirname(imagePath), `${NEW_IMAGE_PREFIX}${await tempOwnerName()}-${randomUUID()}.vhdx`);
+			// The name is new for this creation; whatever is at it afterwards is this creation's own.
+			if (
+				await lstat(staged).then(
+					() => true,
+					() => false,
+				)
+			) {
+				throw new SnapshotError({
+					code: "io",
+					message: `A file is already at the new image path "${staged}"; nothing was created.`,
+					retryable: false,
+				});
+			}
 			let failure: unknown;
+			let res: CommandResult | undefined;
 			try {
-				await runPs(windowsCreateImageScript(imagePath, sizeBytes, staged), `create VHDX "${imagePath}"`, signal);
-				return;
+				res = await runPsRaw(windowsCreateImageScript(imagePath, sizeBytes, staged), signal);
 			} catch (error) {
 				failure = error;
+			}
+			if (res?.exitCode === WINDOWS_CREATE_STAGED_TAKEN) {
+				// The script made nothing when the new name was taken: what is there isn't this creation's.
+				throw windowsCommandFailure(`create VHDX "${imagePath}"`, res);
+			}
+			if (res?.exitCode === 0 && signal?.aborted) {
+				// Stopped once the new image was set up and detached, before it was put in place: nothing was replaced.
+				failure = signal.reason ?? new Error("Aborted");
+			} else if (res?.exitCode === 0) {
+				// The new image is set up and detached. Putting it in place is one rename, made here after the script ended
+				// and after the last look at the stop signal: from the rename on, the result is the rename's own.
+				try {
+					await rename(staged, imagePath);
+					return;
+				} catch (error) {
+					failure = new SnapshotError({
+						code: "io",
+						message: `Could not move the new image "${staged}" to "${imagePath}": ${error instanceof Error ? error.message : String(error)}`,
+						retryable: false,
+						cause: error,
+					});
+				}
+			} else if (res !== undefined) {
+				failure = windowsCommandFailure(`create VHDX "${imagePath}"`, res);
 			}
 			// The script stopped part way, or was stopped: here, where a stop can't cut it short, detach what it attached
 			// and confirm it, keeping the staged image when it is or may still be attached. Nothing to settle when diskpart
