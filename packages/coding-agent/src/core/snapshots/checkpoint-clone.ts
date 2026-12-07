@@ -1273,7 +1273,6 @@ export async function detachedLinuxImageUnchangedAfterUnmountWithHandle(options:
 	if (xfsLogprint === undefined) return undefined;
 	const verified = options.verifiedIdle;
 	let targetHandle: FileHandle | undefined;
-	let tmpBdiffPath: string | undefined;
 	try {
 		targetHandle = await open(options.imagePath, openReadOnlyRegularFlags()).catch(() => undefined);
 		if (targetHandle === undefined) return undefined;
@@ -1342,7 +1341,6 @@ export async function detachedLinuxImageUnchangedAfterUnmountWithHandle(options:
 		if (await imageMayBeAttached(options.imagePath).catch(() => true)) return undefined;
 		return stampBefore;
 	} finally {
-		if (tmpBdiffPath !== undefined) await unlink(tmpBdiffPath).catch(() => {});
 		await targetHandle?.close().catch(() => {});
 	}
 }
