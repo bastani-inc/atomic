@@ -111,7 +111,7 @@ export type RpcEventListener = (event: RpcEvent) => void;
 const EXPLICIT_QUIT_ACK_TIMEOUT_MS = 1000;
 
 interface InPlaceRequestHooks {
-	onWritten?: () => void;
+	onHandedOff?: () => void;
 	onResponse?: (response: RpcResponse) => void;
 }
 
@@ -714,8 +714,7 @@ export class RpcClient extends RpcClientApi {
 		return {
 			onEvent: (listener) => this.onEvent(listener),
 			getStderr: () => this.stderr,
-			onEventWaitFailure: (reject) =>
-				this.registerEventWaitFailure((error) => reject(asAcceptedRequestFailure(error))),
+			onEventWaitFailure: (reject) => this.registerEventWaitFailure(reject),
 		};
 	}
 
@@ -730,11 +729,11 @@ export class RpcClient extends RpcClientApi {
 	/**
 	 * Send a prompt and collect events until `agent_settled`.
 	 * Returns immediately with collected events when the prompt is handled without starting a turn,
-	 * and rejects if the prompt is queued instead of starting a turn.
+	 * and rejects if the prompt is already queued instead of starting a turn.
 	 */
 	async promptAndWait(message: string, images?: ImageContent[], timeout = 60000): Promise<RpcEvent[]> {
 		let events: RpcEvent[] | undefined = [];
-		let requestWritten = false;
+		let requestHandedOff = false;
 		let runStarted = false;
 		let settled = false;
 		let finishWait!: (result: { ok: true; events: RpcEvent[] } | { ok: false; error: Error }) => void;
@@ -770,8 +769,8 @@ export class RpcClient extends RpcClientApi {
 		});
 		const command: RpcCommandBody = { type: "prompt", message, images };
 		hookRef.current = {
-			onWritten: () => {
-				requestWritten = true;
+			onHandedOff: () => {
+				requestHandedOff = true;
 			},
 			onResponse: (response) => {
 				if (!response.success) return;
@@ -790,7 +789,7 @@ export class RpcClient extends RpcClientApi {
 					stop({
 						ok: false,
 						error: new Error(
-							"Prompt was queued instead of starting a turn; use prompt() and wait for agent_settled after the queued turn runs.",
+							"Prompt was already queued instead of starting a turn; do not resend it. For future submissions that may be queued, use prompt() and handle the queued disposition.",
 						),
 					});
 					return;
@@ -812,7 +811,7 @@ export class RpcClient extends RpcClientApi {
 				() => waitOutcome,
 				(error: unknown) => {
 					const raw = error instanceof Error ? error : new Error(String(error));
-					const failure = requestWritten && isRpcTransportFailure(raw) ? asAcceptedRequestFailure(raw) : raw;
+					const failure = requestHandedOff && isRpcTransportFailure(raw) ? asAcceptedRequestFailure(raw) : raw;
 					stop({ ok: false, error: failure });
 					return { ok: false as const, error: failure };
 				},
@@ -1069,7 +1068,7 @@ export class RpcClient extends RpcClientApi {
 	protected async request(command: RpcCommandBody, onRequestId?: (id: string) => void): Promise<RpcResponse> {
 		const hookRef = requestHooks.get(command);
 		requestHooks.delete(command);
-		const onWritten = hookRef?.current?.onWritten;
+		const onHandedOff = hookRef?.current?.onHandedOff;
 		const childProcess = this.process;
 		if (!childProcess) throw rpcTransportError("Client not started");
 		if (this.exitError) throw this.exitError;
@@ -1078,6 +1077,7 @@ export class RpcClient extends RpcClientApi {
 			this.exitError = error;
 			throw error;
 		}
+		const generation = this.generation;
 		const id = `req_${++this.requestId}`;
 		onRequestId?.(id);
 		const fullCommand = { ...command, id } as RpcCommand;
@@ -1106,15 +1106,27 @@ export class RpcClient extends RpcClientApi {
 				},
 			});
 		});
+		let handedOff = false;
 		try {
-			await this.requireWriter().write(serializeJsonLine(fullCommand));
+			await this.requireWriter().write(serializeJsonLine(fullCommand), () => {
+				handedOff = true;
+				onHandedOff?.();
+			});
 		} catch (error) {
+			if (handedOff) {
+				if (!this.pendingRequests.has(id)) return response;
+				if (
+					generation === this.generation &&
+					(this.exitError !== null || this.process === null || this.terminalDrain.isDraining(generation))
+				) {
+					return response;
+				}
+			}
 			this.pendingRequests.delete(id);
 			if (hookRef) hookRef.current = undefined;
 			rejectResponse(markRpcTransportFailure(error));
 			return response;
 		}
-		onWritten?.();
 		if (this.pendingRequests.has(id) && !LONG_LIVED_COMMANDS.has(command.type)) {
 			timeout = setLongTimeout(() => {
 				this.pendingRequests.delete(id);

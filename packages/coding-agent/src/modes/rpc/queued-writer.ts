@@ -5,6 +5,7 @@ interface PendingFrame {
 	bytes: Buffer;
 	resolve?: () => void;
 	reject?: (error: Error) => void;
+	onHandedOff?: () => void;
 }
 
 /** A one-write-at-a-time stream writer with replaceable updates. */
@@ -34,11 +35,11 @@ export class QueuedWriter {
 		return this.queuedBytes;
 	}
 
-	async write(text: string): Promise<void> {
+	async write(text: string, onHandedOff?: () => void): Promise<void> {
 		const bytes = Buffer.from(text, "utf8");
 		if (this.closedError) throw this.closedError;
 		await new Promise<void>((resolve, reject) => {
-			this.critical.push({ bytes, resolve, reject });
+			this.critical.push({ bytes, resolve, reject, onHandedOff });
 			this.queuedBytes += bytes.length;
 			this.pump();
 		});
@@ -128,6 +129,7 @@ export class QueuedWriter {
 				if (frame === undefined) break;
 				this.active = frame;
 				this.queuedBytes -= frame.bytes.length;
+				frame.onHandedOff?.();
 				await new Promise<void>((resolve, reject) => {
 					this.stream.write(frame.bytes, (error) => (error ? reject(error) : resolve()));
 				});

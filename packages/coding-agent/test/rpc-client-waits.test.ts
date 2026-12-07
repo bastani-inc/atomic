@@ -3,10 +3,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Writable } from "node:stream";
 import v8 from "node:v8";
 import vm from "node:vm";
 import { afterEach, describe, test } from "vitest";
 import { isEngineSendFailure } from "../src/modes/interactive/interactive-prompt-restore.ts";
+import { QueuedWriter } from "../src/modes/rpc/queued-writer.ts";
 import { RpcClient } from "../src/modes/rpc/rpc-client.ts";
 import { collectRpcEvents, waitForRpcIdle } from "../src/modes/rpc/rpc-client-waits.ts";
 import { isRpcRequestAcceptedFailure, isRpcTransportFailure } from "../src/modes/rpc/rpc-transport-error.ts";
@@ -508,6 +510,105 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 		assert.equal(isRpcTransportFailure(afterRespErr), true);
 		assert.equal(isRpcRequestAcceptedFailure(afterRespErr), true);
 		assert.equal(isEngineSendFailure(afterRespErr), false);
+
+		// 5. Writer closed while one frame is in-flight (handed to stream.write, callback unseen)
+		//    and a second frame is still queued behind it: in-flight is NOT retry-safe; queued IS retry-safe.
+		const heldClient = new RpcClient({ cliPath: writeChildScript("process.stdin.resume();") });
+		clients.push(heldClient);
+		await heldClient.start();
+		const handed: string[] = [];
+		const heldStream = new Writable({
+			write(chunk, _encoding, _callback) {
+				// Intentionally hold callback to simulate a full pipe / in-flight write during shutdown.
+				handed.push(chunk.toString("utf8"));
+			},
+		});
+		(heldClient as unknown as { stdinWriter: QueuedWriter }).stdinWriter = new QueuedWriter(heldStream);
+		const inFlight = heldClient.promptAndWait("in-flight-prompt", undefined, 5_000);
+		const queuedBehind = heldClient.promptAndWait("queued-behind-prompt", undefined, 5_000);
+		assert.equal(handed.length, 1, "only the first frame should be handed to stream.write");
+		const stopDone = heldClient.stop();
+		const [inFlightErr, queuedBehindErr] = await Promise.all([
+			inFlight.then(
+				() => undefined,
+				(error: unknown) => error,
+			),
+			queuedBehind.then(
+				() => undefined,
+				(error: unknown) => error,
+			),
+		]);
+		await stopDone;
+		assert.equal(isRpcTransportFailure(inFlightErr), true);
+		assert.equal(isRpcRequestAcceptedFailure(inFlightErr), true);
+		assert.equal(isEngineSendFailure(inFlightErr), false);
+		assert.equal(isRpcTransportFailure(queuedBehindErr), true);
+		assert.equal(isRpcRequestAcceptedFailure(queuedBehindErr), false);
+		assert.equal(isEngineSendFailure(queuedBehindErr), true);
+
+		// 6. Passive waitForIdle() / collectEvents() disconnect without a prompt stays unassociated (no accepted claim).
+		const passiveCrashClient = new RpcClient({
+			cliPath: writeChildScript("setTimeout(() => process.exit(46), 30); process.stdin.resume();"),
+		});
+		clients.push(passiveCrashClient);
+		await passiveCrashClient.start();
+		const [passiveIdleErr, passiveCollectErr] = await Promise.all([
+			passiveCrashClient.waitForIdle(5_000).then(
+				() => undefined,
+				(error: unknown) => error,
+			),
+			passiveCrashClient.collectEvents(5_000).then(
+				() => undefined,
+				(error: unknown) => error,
+			),
+		]);
+		assert.equal(isRpcTransportFailure(passiveIdleErr), true);
+		assert.equal(isRpcRequestAcceptedFailure(passiveIdleErr), false);
+		assert.equal(isRpcTransportFailure(passiveCollectErr), true);
+		assert.equal(isRpcRequestAcceptedFailure(passiveCollectErr), false);
+
+		// 7. In-flight active write on an interactive engine whose bytes reached the child before shutdown:
+		//    keeping the pending request through stdout drain preserves late `engine_request_accepted` evidence.
+		const lateAckClient = new RpcClient({
+			cliPath: writeChildScript(`
+import { createInterface } from "node:readline";
+process.stdout.write(JSON.stringify({ type: "engine_ready", protocolVersion: 4, pid: process.pid }) + "\\n");
+createInterface({ input: process.stdin }).on("line", (line) => {
+	const command = JSON.parse(line);
+	// Delay stdout slightly so exit/close runs before stdout drains, ensuring pending request survives drain.
+	process.stdout.write(
+		JSON.stringify({ type: "engine_request_accepted", requestId: command.id, command: command.type }) + "\\n",
+		() => process.exit(47),
+	);
+});
+`),
+			runtimeExecutable: process.execPath,
+			interactiveEngine: { onDiagnostic: () => {} },
+		});
+		clients.push(lateAckClient);
+		await lateAckClient.start();
+		const realStdin = (lateAckClient as unknown as { process: { stdin: Writable } }).process.stdin;
+		const forwardButHoldCallback = new Writable({
+			write(chunk, _encoding, _callback) {
+				// Forward the real bytes to the child, but never invoke callback so QueuedWriter keeps the frame active.
+				realStdin.write(chunk);
+			},
+		});
+		(lateAckClient as unknown as { stdinWriter: QueuedWriter }).stdinWriter = new QueuedWriter(
+			forwardButHoldCallback,
+		);
+		let lateAckErr: unknown;
+		try {
+			await lateAckClient.getState();
+		} catch (error) {
+			lateAckErr = error;
+		}
+		assert.equal(isRpcTransportFailure(lateAckErr), true);
+		assert.equal(
+			isRpcRequestAcceptedFailure(lateAckErr),
+			true,
+			"pending request for an in-flight active write must survive through stdout drain to observe engine_request_accepted",
+		);
 	});
 
 	test("timed-out promptAndWait and collectRpcEvents immediately drop listeners and buffered event payloads", async () => {
@@ -691,7 +792,8 @@ export default function (pi: ExtensionAPI): void {
 				} catch (error) {
 					queuedErr = error;
 				}
-				assert.match(String(queuedErr), /Prompt was queued/);
+				assert.match(String(queuedErr), /already queued.*do not resend/i);
+				assert.match(String(queuedErr), /future submissions/i);
 				assert.equal(isRpcTransportFailure(queuedErr), false);
 				assert.equal(isEngineSendFailure(queuedErr), false);
 
