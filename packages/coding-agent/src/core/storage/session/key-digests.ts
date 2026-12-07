@@ -65,26 +65,33 @@ export class SessionKeyDigests {
 		this.encoded = "";
 		this.pending.clear();
 	}
+	/** The position of the first packed digest at or after `from` that sorts after `digest`. */
+	private insertionPoint(data: Buffer, digest: Buffer, from: number): number {
+		let lo = from,
+			hi = data.length / DIGEST_BYTES;
+		while (lo < hi) {
+			const mid = Math.floor((lo + hi) / 2);
+			if (data.compare(digest, 0, DIGEST_BYTES, mid * DIGEST_BYTES, (mid + 1) * DIGEST_BYTES) < 0) lo = mid + 1;
+			else hi = mid;
+		}
+		return lo;
+	}
 	private flush(): void {
 		if (!this.pending.size) return;
 		const base = this.packed();
 		const add = [...this.pending].sort().map((h) => Buffer.from(h, "hex"));
 		const joined = Buffer.allocUnsafe(base.length + add.length * DIGEST_BYTES);
-		let before = 0,
-			next = 0,
+		// Each new digest goes where a search of the packed ones puts it, and the packed digests between two new ones are
+		// copied in one piece: adding a few digests to a long session's many costs a copy, not a step per digest (#7133).
+		let copied = 0,
 			out = 0;
-		while (before < base.length || next < add.length) {
-			if (
-				before < base.length &&
-				(next === add.length || base.compare(add[next]!, 0, DIGEST_BYTES, before, before + DIGEST_BYTES) < 0)
-			) {
-				base.copy(joined, out, before, before + DIGEST_BYTES);
-				before += DIGEST_BYTES;
-			} else {
-				add[next++]!.copy(joined, out);
-			}
-			out += DIGEST_BYTES;
+		for (const digest of add) {
+			const at = this.insertionPoint(base, digest, copied);
+			out += base.copy(joined, out, copied * DIGEST_BYTES, at * DIGEST_BYTES);
+			out += digest.copy(joined, out);
+			copied = at;
 		}
+		base.copy(joined, out, copied * DIGEST_BYTES);
 		this.data = joined;
 		this.pending.clear();
 	}

@@ -33,15 +33,39 @@ function normalizedEndpoint(model: Model<Api>, options: AccountOptions): string 
 	}
 }
 
-export function codexAccountId(apiKey: string | undefined): string | undefined {
-	const parts = apiKey?.split(".");
+function isSafeClaimId(value: unknown): value is string {
+	if (typeof value !== "string" || value.trim().length === 0) return false;
+	for (let i = 0; i < value.length; i += 1) {
+		const code = value.charCodeAt(i);
+		if (code < 0x20 || code === 0x7f) return false;
+	}
+	return true;
+}
+
+export function codexAccountId(jwt: string | undefined): string | undefined {
+	const parts = jwt?.split(".");
 	if (parts?.length !== 3 || !parts[1]) return undefined;
 	try {
-		const claims = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as {
-			"https://api.openai.com/auth"?: { chatgpt_account_id?: unknown };
-		} | null;
-		const id = claims?.["https://api.openai.com/auth"]?.chatgpt_account_id;
-		return typeof id === "string" && id.length > 0 ? id : undefined;
+		const claims: unknown = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+		if (
+			typeof claims !== "object" ||
+			claims === null ||
+			Array.isArray(claims) ||
+			!Object.hasOwn(claims, "https://api.openai.com/auth")
+		) {
+			return undefined;
+		}
+		const auth = (claims as Record<string, unknown>)["https://api.openai.com/auth"];
+		if (
+			typeof auth !== "object" ||
+			auth === null ||
+			Array.isArray(auth) ||
+			!Object.hasOwn(auth, "chatgpt_account_id")
+		) {
+			return undefined;
+		}
+		const id = (auth as Record<string, unknown>).chatgpt_account_id;
+		return isSafeClaimId(id) ? id : undefined;
 	} catch {
 		return undefined;
 	}

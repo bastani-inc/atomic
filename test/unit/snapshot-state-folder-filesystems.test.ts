@@ -49,20 +49,55 @@ const readlinkOnce = vi.hoisted(() => new Map<string, string>());
 const mountInfo = vi.hoisted(() => ({
 	text: undefined as string | undefined,
 	overlayUnder: undefined as string | undefined,
+	failPasswdOnce: false,
 }));
+const lstatOverrides = vi.hoisted(
+	() => new Map<string, { readonly uid?: number; readonly gid?: number; readonly mode?: number }>(),
+);
+const statfsErrorOnce = vi.hoisted(() => new Map<string, string>());
+const mkdirOnce = vi.hoisted(
+	() => new Map<string, { readonly mode?: number; readonly code: string; readonly vanishAfter?: boolean }>(),
+);
 
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>();
 	return {
 		...actual,
 		lstat: (async (path: Parameters<typeof actual.lstat>[0], options?: Parameters<typeof actual.lstat>[1]) => {
-			if (missingOnce.delete(String(path))) {
-				throw Object.assign(new Error(`ENOENT: no such file or directory, lstat '${String(path)}'`), {
+			const key = String(path);
+			if (missingOnce.delete(key)) {
+				throw Object.assign(new Error(`ENOENT: no such file or directory, lstat '${key}'`), {
 					code: "ENOENT",
 				});
 			}
-			return actual.lstat(path, options);
+			const st = await actual.lstat(path, options);
+			const override = lstatOverrides.get(key);
+			if (override === undefined) return st;
+			return Object.assign(Object.create(Object.getPrototypeOf(st)), st, {
+				...(override.uid !== undefined ? { uid: override.uid } : {}),
+				...(override.gid !== undefined ? { gid: override.gid } : {}),
+				...(override.mode !== undefined ? { mode: (Number(st.mode) & ~0o7777) | override.mode } : {}),
+			});
 		}) as typeof actual.lstat,
+		mkdir: (async (path: Parameters<typeof actual.mkdir>[0], options?: Parameters<typeof actual.mkdir>[1]) => {
+			const key = String(path);
+			const once = mkdirOnce.get(key);
+			if (once !== undefined) {
+				mkdirOnce.delete(key);
+				if (once.mode !== undefined) {
+					mkdirSync(key);
+					chmodSync(key, once.mode);
+				}
+				if (once.vanishAfter) {
+					missingOnce.add(key);
+				}
+				if (once.code !== "OK") {
+					throw Object.assign(new Error(`${once.code}: mkdir '${key}'`), { code: once.code });
+				}
+				return actual.mkdir(path, options);
+			}
+			return actual.mkdir(path, options);
+		}) as typeof actual.mkdir,
 		readlink: (async (
 			path: Parameters<typeof actual.readlink>[0],
 			options?: Parameters<typeof actual.readlink>[1],
@@ -91,14 +126,23 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 			options?: Parameters<typeof actual.readFile>[1],
 		) => {
 			if (String(path) === "/proc/self/mountinfo" && mountInfo.text !== undefined) return mountInfo.text;
+			if (String(path) === "/etc/passwd" && mountInfo.failPasswdOnce) {
+				mountInfo.failPasswdOnce = false;
+				throw Object.assign(new Error("EACCES: permission denied, open '/etc/passwd'"), { code: "EACCES" });
+			}
 			return actual.readFile(path, options);
 		}) as typeof actual.readFile,
 		statfs: async (path: Parameters<typeof actual.statfs>[0]) => {
+			const key = String(path);
+			const errCode = statfsErrorOnce.get(key);
+			if (errCode !== undefined) {
+				statfsErrorOnce.delete(key);
+				throw Object.assign(new Error(`${errCode}: statfs '${key}'`), { code: errCode });
+			}
 			const real = await actual.statfs(path);
 			const under = mountInfo.overlayUnder;
 			const type =
-				fileSystemTypes.get(String(path)) ??
-				(under !== undefined && String(path).startsWith(`${under}/`) ? 0x794c7630 : undefined);
+				fileSystemTypes.get(key) ?? (under !== undefined && key.startsWith(`${under}/`) ? 0x794c7630 : undefined);
 			return type === undefined ? real : { ...real, type };
 		},
 	};
@@ -120,8 +164,12 @@ afterEach(() => {
 	missingOnce.clear();
 	realpathOnce.clear();
 	readlinkOnce.clear();
+	lstatOverrides.clear();
+	statfsErrorOnce.clear();
+	mkdirOnce.clear();
 	mountInfo.text = undefined;
 	mountInfo.overlayUnder = undefined;
+	mountInfo.failPasswdOnce = false;
 	for (const mount of mounts.splice(0)) execFileSync("hdiutil", ["detach", mount, "-force"], { stdio: "ignore" });
 	for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -1064,5 +1112,139 @@ describe.skipIf(process.platform === "win32")("folders on the way that change wh
 			),
 			message,
 		);
+	});
+
+	test.skipIf(process.platform !== "linux")(
+		"a state folder whose file system cannot be read is refused with the error code",
+		async () => {
+			const imageDir = join(tempRoot(), "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			await writeChainMarker(stateDir, marker(imageDir));
+			statfsErrorOnce.set(stateDir, "EIO");
+			const message = await refusalMessage(readChainMarker(stateDir));
+			assert.ok(message.includes("because it can't be checked (EIO),"), message);
+		},
+	);
+
+	test("a nearest existing folder above whose real path cannot be resolved is refused", async () => {
+		const base = realpathSync(tempRoot());
+		const imageDir = join(base, "images");
+		mkdirSync(imageDir, { mode: 0o700 });
+		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+		realpathOnce.set(imageDir, { code: "EACCES" });
+		const message = await refusalMessage(writeChainMarker(stateDir, marker(imageDir)));
+		assert.ok(
+			message.includes(`Atomic couldn't check who can change the folder "${imageDir}" above it (EACCES)`),
+			message,
+		);
+	});
+
+	test.skipIf(process.platform !== "linux" || groupsHere.privateGid === undefined)(
+		"on Linux, a group-writable folder under the user's private group is refused when extended attributes cannot be read",
+		async () => {
+			const natives = createRequire(import.meta.url)("@bastani/atomic-natives") as {
+				hasExtendedAttribute?: (path: string, name: string) => Promise<boolean>;
+			};
+			const original = natives.hasExtendedAttribute;
+			try {
+				const imageDir = join(tempRoot(), "images");
+				const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+				await writeChainMarker(stateDir, marker(imageDir));
+				chownSync(stateDir, process.getuid!(), groupsHere.privateGid!);
+				chmodSync(stateDir, 0o775);
+				natives.hasExtendedAttribute = undefined;
+				const message = await refusalMessage(readChainMarker(stateDir));
+				assert.ok(
+					message.includes(
+						"its access control list could not be read (this build of Atomic can't read extended attributes; reinstall Atomic)",
+					),
+					message,
+				);
+			} finally {
+				natives.hasExtendedAttribute = original;
+			}
+		},
+	);
+
+	test.skipIf(process.platform !== "linux" || groupsHere.privateGid === undefined)(
+		"on Linux, a root-owned sticky overlay layer folder writable by the user's private group is still refused",
+		async () => {
+			const base = realpathSync(tempRoot());
+			for (const layer of ["lower", "upper", "work", "merged"]) {
+				mkdirSync(join(base, layer), { mode: 0o700 });
+			}
+			const lower = join(base, "lower");
+			const upper = join(base, "upper");
+			const work = join(base, "work");
+			const merged = join(base, "merged");
+			mountInfo.text = [
+				"22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw",
+				`61 22 0:52 / ${merged} rw,relatime shared:30 - overlay overlay rw,lowerdir=${lower},upperdir=${upper},workdir=${work}`,
+				"",
+			].join("\n");
+			fileSystemTypes.set(merged, OVERLAYFS);
+			const imageDir = join(merged, "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			await writeChainMarker(stateDir, marker(imageDir));
+			for (const folder of [imageDir, stateDir]) fileSystemTypes.set(folder, OVERLAYFS);
+			const counterpart = join(lower, "images");
+			mkdirSync(counterpart, { mode: 0o700 });
+			lstatOverrides.set(counterpart, { uid: 0, gid: groupsHere.privateGid!, mode: 0o1770 });
+			const message = await refusalMessage(readChainMarker(stateDir));
+			assert.ok(
+				message.includes(
+					`other accounts can add entries to the overlay layer folder "${counterpart}" behind it (mode 1770)`,
+				),
+				message,
+			);
+		},
+	);
+
+	test.skipIf(process.platform !== "linux")(
+		"on Linux, a group-writable folder is refused when /etc/passwd cannot be read to verify its group",
+		async () => {
+			const imageDir = join(tempRoot(), "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			await writeChainMarker(stateDir, marker(imageDir));
+			lstatOverrides.set(stateDir, { uid: process.getuid!(), gid: 987_654, mode: 0o775 });
+			mountInfo.failPasswdOnce = true;
+			const message = await refusalMessage(readChainMarker(stateDir));
+			assert.ok(message.includes("other accounts can write it (mode 0775)"), message);
+		},
+	);
+
+	test("creating a state folder tolerates a concurrent private creation, rethrows real mkdir errors, and refuses if the folder vanishes", async () => {
+		const base = realpathSync(tempRoot());
+
+		const imageDirOk = join(base, "race-ok", "images");
+		const stateDirOk = worktreeStateDir(imageDirOk, WORKTREE_ID);
+		mkdirSync(imageDirOk, { recursive: true, mode: 0o700 });
+		mkdirOnce.set(stateDirOk, { mode: 0o700, code: "EEXIST" });
+		await writeChainMarker(stateDirOk, marker(imageDirOk));
+		assert.equal((await readChainMarker(stateDirOk))?.chain, "c1");
+
+		const imageDirOpen = join(base, "race-open", "images");
+		const stateDirOpen = worktreeStateDir(imageDirOpen, WORKTREE_ID);
+		mkdirSync(imageDirOpen, { recursive: true, mode: 0o700 });
+		mkdirOnce.set(stateDirOpen, { mode: 0o777, code: "EEXIST" });
+		const openMessage = await refusalMessage(writeChainMarker(stateDirOpen, marker(imageDirOpen)));
+		assert.ok(openMessage.includes("other accounts can write it (mode 0777)"), openMessage);
+
+		const imageDirFull = join(base, "mkdir-enospc", "images");
+		const stateDirFull = worktreeStateDir(imageDirFull, WORKTREE_ID);
+		mkdirSync(imageDirFull, { recursive: true, mode: 0o700 });
+		mkdirOnce.set(stateDirFull, { code: "ENOSPC" });
+		await assert.rejects(writeChainMarker(stateDirFull, marker(imageDirFull)), (caught: unknown) => {
+			assert.equal((caught as NodeJS.ErrnoException)?.code, "ENOSPC");
+			assert.ok(!(caught instanceof SnapshotError));
+			return true;
+		});
+
+		const imageDirGone = join(base, "vanished", "images");
+		const stateDirGone = worktreeStateDir(imageDirGone, WORKTREE_ID);
+		mkdirSync(imageDirGone, { recursive: true, mode: 0o700 });
+		mkdirOnce.set(stateDirGone, { code: "OK", vanishAfter: true });
+		const goneMessage = await refusalMessage(writeChainMarker(stateDirGone, marker(imageDirGone)));
+		assert.ok(goneMessage.includes("Atomic couldn't check who can change it (ENOENT)"), goneMessage);
 	});
 });

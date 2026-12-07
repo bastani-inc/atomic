@@ -1,8 +1,38 @@
 // The `approvals (exact head)` check's rule: an approval counts only on the exact head it names, from a team reviewer,
 // and a pull request in security review scope also needs a clean security verdict on that head.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import {
+	appendFileSync,
+	closeSync,
+	existsSync,
+	constants as fsConstants,
+	fstatSync,
+	mkdtempSync,
+	openSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { changedPaths, decide, subject } from "./exact-head-approvals.mjs";
+import { fileURLToPath } from "node:url";
+import {
+	appendStepSummary,
+	buildGithubUrl,
+	changedPaths,
+	decide,
+	fetchGithubJson,
+	formatSummary,
+	parseCommitSha,
+	parsePullNumber,
+	parseRepository,
+	readBoundedUtf8,
+	readEventFile,
+	subject,
+} from "./exact-head-approvals.mjs";
 
 const HEAD = "a".repeat(40);
 const OLD = "b".repeat(40);
@@ -179,4 +209,228 @@ test("a pull request that changes a file under .github/ needs a clean security v
 	const unlisted = decide({ head: HEAD, labels: [], reviews: [approve()], files: null });
 	assert.equal(unlisted.ok, false, "changed files that couldn't all be listed may include .github/");
 	assert.match(unlisted.reasons.join("\n"), /didn't list all its changed files/u);
+});
+
+test("subject rejects invalid pull request numbers, non-40-hex SHAs, and unexpected event names", () => {
+	assert.deepEqual(
+		subject("pull_request_review", { pull_request: { number: 7, head: { sha: HEAD }, base: { sha: OLD } } }),
+		{ number: 7, head: HEAD, base: OLD },
+	);
+	for (const badNumber of ["7/../../orgs/x", "0", 0, -1, 1.5, Number.NaN, undefined]) {
+		assert.throws(
+			() =>
+				subject("pull_request", { pull_request: { number: badNumber, head: { sha: HEAD }, base: { sha: OLD } } }),
+			/pull request number/u,
+			`expected bad number ${String(badNumber)} to throw`,
+		);
+	}
+	for (const badSha of ["../../other", HEAD.slice(0, 10), "A".repeat(40), "g".repeat(40), undefined]) {
+		assert.throws(
+			() => subject("pull_request", { pull_request: { number: 7, head: { sha: badSha }, base: { sha: OLD } } }),
+			/pull request head/u,
+			`expected bad head ${String(badSha)} to throw`,
+		);
+		assert.throws(
+			() => subject("pull_request", { pull_request: { number: 7, head: { sha: HEAD }, base: { sha: badSha } } }),
+			/pull request base/u,
+			`expected bad base ${String(badSha)} to throw`,
+		);
+	}
+	assert.throws(
+		() => subject("push", { pull_request: { number: 7, head: { sha: HEAD }, base: { sha: OLD } } }),
+		/unexpected event/u,
+	);
+});
+
+test("decide strips newlines and control characters from workflow paths and review lines in reasons", () => {
+	const result = decide({
+		head: HEAD,
+		labels: [],
+		reviews: [approve()],
+		files: [".github/workflows/ci.yml\n- forged approved line\r\x00"],
+	});
+	assert.equal(result.ok, false);
+	for (const reason of result.reasons) {
+		assert.equal(/[\r\n\0]/u.test(reason), false, `reason must stay single-line without control chars: ${reason}`);
+	}
+});
+
+test("parseRepository and buildGithubUrl keep outbound API requests within https://api.github.com/repos/", () => {
+	assert.equal(parseRepository("bastani-inc/atomic"), "bastani-inc/atomic");
+	for (const badRepo of ["", "only-one", "a/b/c", "../atomic", "bastani-inc/..", "./atomic", "a/b?x=1", "a/b#frag"]) {
+		assert.throws(() => parseRepository(badRepo), `expected bad repo ${JSON.stringify(badRepo)} to throw`);
+	}
+
+	assert.equal(
+		buildGithubUrl(`/repos/bastani-inc/atomic/compare/${OLD}...${HEAD}`),
+		`https://api.github.com/repos/bastani-inc/atomic/compare/${OLD}...${HEAD}`,
+	);
+	assert.equal(
+		buildGithubUrl("/repos/bastani-inc/atomic/pulls/7/reviews?per_page=100&page=1"),
+		"https://api.github.com/repos/bastani-inc/atomic/pulls/7/reviews?per_page=100&page=1",
+	);
+	for (const badPath of [
+		"@evil.example/repos/a/b",
+		"//evil.example/repos/a/b",
+		"/users/octocat",
+		"/repos/a/b/pulls/1/../../issues",
+		"/repos/a/b/%2e%2e/c",
+		"/repos/a/b/./c",
+		"/repos/a/b/%2f/c",
+	]) {
+		assert.throws(() => buildGithubUrl(badPath), `expected bad path ${JSON.stringify(badPath)} to throw`);
+	}
+
+	assert.equal(parseCommitSha(HEAD), HEAD);
+	assert.equal(parsePullNumber(42), 42);
+	assert.equal(parsePullNumber("42"), 42);
+});
+
+function trySymlinkFile(target, link) {
+	try {
+		symlinkSync(target, link);
+		return true;
+	} catch (error) {
+		if (process.platform === "win32" && error?.code === "EPERM") return false;
+		throw error;
+	}
+}
+
+test("readEventFile and appendStepSummary refuse symlinks, traversal, relative paths, and missing summary targets", () => {
+	const dir = mkdtempSync(join(tmpdir(), "atomic-approvals-test-"));
+	try {
+		const validEvent = join(dir, "event.json");
+		writeFileSync(
+			validEvent,
+			JSON.stringify({ pull_request: { number: 7, head: { sha: HEAD }, base: { sha: OLD } } }),
+		);
+		assert.deepEqual(readEventFile(validEvent).pull_request.number, 7);
+
+		const symlinkEvent = join(dir, "event-link.json");
+		if (trySymlinkFile(validEvent, symlinkEvent)) {
+			assert.throws(() => readEventFile(symlinkEvent), /symbolic link/u);
+		}
+		assert.throws(() => readEventFile("relative/event.json"), /absolute path/u);
+		assert.throws(() => readEventFile(`${dir}/../event.json`), /\.\./u);
+		assert.throws(() => readEventFile(`${validEvent}\0`), /NUL/u);
+		assert.throws(() => readEventFile(dir), /regular file/u);
+
+		const victim = join(dir, "victim.txt");
+		writeFileSync(victim, "untouched");
+		const symlinkSummary = join(dir, "summary-link.md");
+		const hasSummarySymlink = trySymlinkFile(victim, symlinkSummary);
+		if (hasSummarySymlink) {
+			assert.throws(() => appendStepSummary(symlinkSummary, "forged"), /symbolic link/u);
+			assert.equal(readFileSync(victim, "utf8"), "untouched");
+		}
+
+		const missingSummary = join(dir, "does-not-exist.md");
+		assert.throws(() => appendStepSummary(missingSummary, "forged"));
+		assert.equal(existsSync(missingSummary), false, "must not create a non-existent summary file");
+
+		assert.throws(() => appendStepSummary("relative-summary.md", "forged"), /absolute path/u);
+		assert.throws(() => appendStepSummary(`${dir}/../summary.md`, "forged"), /\.\./u);
+		assert.throws(() => appendStepSummary(dir, "forged"), /regular file/u);
+
+		const summaryFile = join(dir, "step_summary.md");
+		writeFileSync(summaryFile, "");
+		const text = formatSummary(7, HEAD, { ok: true, reasons: [], securityScope: true });
+		appendStepSummary(summaryFile, text);
+		assert.equal(
+			readFileSync(summaryFile, "utf8"),
+			`#7 is approved at its exact head ${HEAD}, with a clean security review there.\n`,
+		);
+
+		const hugeSummary = join(dir, "huge_summary.md");
+		writeFileSync(hugeSummary, "");
+		appendStepSummary(hugeSummary, "x".repeat(32 * 1024));
+		const written = readFileSync(hugeSummary, "utf8");
+		assert.ok(Buffer.byteLength(written, "utf8") <= 16 * 1024, "summary write must be bounded to 16 KiB");
+		assert.ok(written.endsWith("…\n"));
+
+		const scriptPath = fileURLToPath(new URL("./exact-head-approvals.mjs", import.meta.url));
+		const badEventFile = join(dir, "bad-event.json");
+		writeFileSync(
+			badEventFile,
+			JSON.stringify({ pull_request: { number: "7/../../orgs/x", head: { sha: HEAD }, base: { sha: OLD } } }),
+		);
+		const child = spawnSync(process.execPath, [scriptPath], {
+			env: {
+				PATH: process.env.PATH,
+				GITHUB_REPOSITORY: "bastani-inc/atomic",
+				GITHUB_EVENT_NAME: "pull_request",
+				GITHUB_EVENT_PATH: badEventFile,
+				GITHUB_STEP_SUMMARY: hasSummarySymlink ? symlinkSummary : summaryFile,
+				GH_TOKEN: "dummy-token",
+			},
+			encoding: "utf8",
+		});
+		assert.notEqual(child.status, 0);
+		assert.match(child.stderr, /pull request number/u);
+		assert.equal(readFileSync(victim, "utf8"), "untouched");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("fetchGithubJson disables redirects and rejects 3xx responses without reading their body", async () => {
+	for (const status of [301, 302, 307, 308]) {
+		let calls = 0;
+		let jsonRead = false;
+		const fakeFetch = async (url, init) => {
+			calls += 1;
+			assert.equal(url, "https://api.github.com/repos/bastani-inc/atomic/pulls/7");
+			assert.equal(init.redirect, "manual");
+			return {
+				ok: false,
+				status,
+				type: "basic",
+				json: async () => {
+					jsonRead = true;
+					return { head: { sha: HEAD } };
+				},
+				text: async () => "redirected",
+			};
+		};
+		await assert.rejects(
+			() => fetchGithubJson("/repos/bastani-inc/atomic/pulls/7", "tok", fakeFetch),
+			new RegExp(`unexpected redirect ${status}`, "u"),
+		);
+		assert.equal(calls, 1);
+		assert.equal(jsonRead, false);
+	}
+
+	const okPayload = await fetchGithubJson("/repos/bastani-inc/atomic/pulls/7", "tok", async (_url, init) => {
+		assert.equal(init.redirect, "manual");
+		return new Response(JSON.stringify({ head: { sha: HEAD } }), {
+			status: 200,
+			headers: { "content-type": "application/json" },
+		});
+	});
+	assert.deepEqual(okPayload, { head: { sha: HEAD } });
+});
+
+test("readBoundedUtf8 and readEventFile enforce the byte cap during reads even if a file grows after fstat", () => {
+	const dir = mkdtempSync(join(tmpdir(), "atomic-approvals-cap-"));
+	try {
+		const exact = join(dir, "exact.json");
+		const exactContent = '{"a":1}';
+		writeFileSync(exact, exactContent);
+		assert.deepEqual(readEventFile(exact, Buffer.byteLength(exactContent, "utf8")), { a: 1 });
+		assert.throws(() => readEventFile(exact, Buffer.byteLength(exactContent, "utf8") - 1), /exceeds/u);
+
+		const growing = join(dir, "growing.json");
+		writeFileSync(growing, '{"x":"1234"}');
+		const fd = openSync(growing, fsConstants.O_RDONLY);
+		try {
+			const cap = 16;
+			assert.ok(fstatSync(fd).size <= cap, "initial fstat size is within cap");
+			appendFileSync(growing, "y".repeat(128 * 1024));
+			assert.throws(() => readBoundedUtf8(fd, cap, "GITHUB_EVENT_PATH"), /exceeds 16 bytes/u);
+		} finally {
+			closeSync(fd);
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

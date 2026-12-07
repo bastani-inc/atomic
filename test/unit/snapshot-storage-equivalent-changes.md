@@ -41,6 +41,7 @@ the code it changes.
 - packages/coding-agent/src/core/snapshots/restore.ts restoreSnapshotInternal (after the unmount): changing `localMarker !== undefined`, `localMarker.chain === chain` or the comparison of the marker's image path with the target to `true` can't change behaviour, because a worktree without a marker, with a marker of another chain or of another image was refused as having unsaved changes before the restore got there.
 - packages/coding-agent/src/core/snapshots/restore.ts rollbackLocalSwap: changing the fence's `.catch(() => false)` to answer `undefined` or `true` can't change behaviour because remountLinuxReadOnly never rejects: it answers false for every failure, and its reads of the mount table and the loop device catch their own.
 - packages/coding-agent/src/core/snapshots/legacy-sql-adapter.ts (the page's next memory state): changing `nextMemory.clean` to `true` can't change behaviour because the next state carries the last clean walk whenever there is one, so it is undefined only when the memory's already is.
+- packages/coding-agent/src/core/snapshots/worktree-changes.ts worktreeMatchesRecordedListing: changing the mount check's `.catch(() => false)` to answer undefined can't change behaviour because `!undefined` is true as well, so a failed check still answers false.
 
 ## Changes that only cost work
 
@@ -56,6 +57,7 @@ the code it changes.
 - packages/coding-agent/src/core/snapshots/worktree-changes.ts waitOutChangeTimeMargin: changing `remaining > 0` to `>= 0` sleeps for 0 ms more when exactly nothing remains: one timer turn, same result.
 - packages/coding-agent/src/core/storage/session/jsonl-session-store.ts sweepLegacyBackground: changing `swept.rewritten` to `true` forgets the file's open state and indexes after a rewrite that left the file as it was; they are built again from the same file the next time it is read.
 - packages/coding-agent/src/core/snapshots/legacy-sql-adapter.ts scanCyclePage: without the old progress table, not forgetting the first looks kept in memory after a walk that left no old entry (`forgetLooks = true` to `false`, `forgetLooks` to `false`, or removing `memory.quiet.clear()`) only keeps memory. A first look names a session's mark: a session cleared has no old entry left to look at, and one imported or changed later gets a new mark, so a new first look.
+- packages/coding-agent/src/core/storage/session/jsonl-session-store.ts sweepLegacySession and sweepLegacyBackground: removing `this.rangeIndexes.delete` or `this.indexes.delete` after a rewrite only keeps memory. The rewrite renames a new file into place, with another inode, and every use of a kept index first compares the device and inode it was built for (its identity or stamp) with the file's, so it builds a new index, as it does after the delete.
 
 ## Changes only an error's `cause` shows
 

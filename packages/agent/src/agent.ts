@@ -148,6 +148,18 @@ export interface AgentOptions {
 	 * with the queued messages right after it of the same batch, so a batch queued at once costs one turn.
 	 */
 	queuedMessageBatch?: (message: AgentMessage) => object | undefined;
+	/**
+	 * The most queued messages of a batch (see `queuedMessageBatch`) one turn takes, at its boundary and while its request
+	 * is prepared: the rest wait for the turns after it, so a backlog never makes one turn as long as all of it. Without
+	 * it, a turn takes every queued message of the batch.
+	 */
+	queuedBatchLimit?: number;
+	/**
+	 * After this many turns that queued steering started while a follow-up waited, the next turn boundary delivers the
+	 * queued follow-ups before more steering. Without it, a follow-up waits until the run would stop, which steering that
+	 * keeps coming postpones for as long as it comes.
+	 */
+	followUpAfterSteeredTurns?: number;
 	sessionId?: string;
 	thinkingBudgets?: ThinkingBudgets;
 	transport?: Transport;
@@ -201,15 +213,36 @@ class PendingMessageQueue {
 		return first !== undefined && this.isPriority(first);
 	}
 
-	peek(): AgentMessage[] {
-		if (this.mode === "all") return this.messages.slice();
-		return this.messages.slice(0, this.headBatchLength(this.messages.length));
+	/** The messages a take delivers next, with at most `batchBudget` messages of a batch. */
+	peek(batchBudget?: number): AgentMessage[] {
+		const available = this.mode === "all" ? this.messages.length : this.headBatchLength(this.messages.length);
+		return this.messages.slice(0, this.withinBatchBudget(available, batchBudget));
 	}
 
-	peekPriority(): AgentMessage[] {
+	peekPriority(batchBudget?: number): AgentMessage[] {
 		const priorityCount = this.messages.findIndex((queued) => !this.isPriority(queued));
 		const available = priorityCount === -1 ? this.messages.length : priorityCount;
-		return this.messages.slice(0, this.mode === "all" ? available : this.headBatchLength(available));
+		return this.messages.slice(
+			0,
+			this.withinBatchBudget(this.mode === "all" ? available : this.headBatchLength(available), batchBudget),
+		);
+	}
+
+	/** How many of `messages` belong to a batch. */
+	batched(messages: readonly AgentMessage[]): number {
+		return messages.filter((message) => this.batchOf(message) !== undefined).length;
+	}
+
+	/**
+	 * How many of the first `available` messages a take delivers with `budget` messages of a batch left: they stop before
+	 * the first one past the budget, so the queue keeps its order.
+	 */
+	private withinBatchBudget(available: number, budget: number | undefined): number {
+		if (budget === undefined) return available;
+		let batched = 0;
+		for (let index = 0; index < available; index++)
+			if (this.batchOf(this.messages[index]!) !== undefined && ++batched > budget) return index;
+		return available;
 	}
 
 	/**
@@ -232,12 +265,12 @@ class PendingMessageQueue {
 		return length;
 	}
 
-	drain(): AgentMessage[] {
-		return this.take(this.peek());
+	drain(batchBudget?: number): AgentMessage[] {
+		return this.take(this.peek(batchBudget));
 	}
 
-	drainPriority(): AgentMessage[] {
-		return this.take(this.peekPriority());
+	drainPriority(batchBudget?: number): AgentMessage[] {
+		return this.take(this.peekPriority(batchBudget));
 	}
 
 	clear(): void {
@@ -308,6 +341,10 @@ export class Agent {
 	public prioritizeQueuedMessage?: (message: AgentMessage) => boolean;
 	/** See {@link AgentOptions.queuedMessageBatch}. */
 	public queuedMessageBatch?: (message: AgentMessage) => object | undefined;
+	/** See {@link AgentOptions.queuedBatchLimit}. */
+	public queuedBatchLimit?: number;
+	/** See {@link AgentOptions.followUpAfterSteeredTurns}. */
+	public followUpAfterSteeredTurns?: number;
 	private activeRun?: ActiveRun;
 	/** Session identifier forwarded to providers for cache-aware backends. */
 	public sessionId?: string;
@@ -348,6 +385,8 @@ export class Agent {
 		this.followUpQueue = new PendingMessageQueue(runtimeOptions.followUpMode ?? "one-at-a-time", isPriority, batchOf);
 		this.prioritizeQueuedMessage = runtimeOptions.prioritizeQueuedMessage;
 		this.queuedMessageBatch = runtimeOptions.queuedMessageBatch;
+		this.queuedBatchLimit = runtimeOptions.queuedBatchLimit;
+		this.followUpAfterSteeredTurns = runtimeOptions.followUpAfterSteeredTurns;
 		this.sessionId = runtimeOptions.sessionId;
 		this.thinkingBudgets = runtimeOptions.thinkingBudgets;
 		this.transport = runtimeOptions.transport ?? "auto";
@@ -528,9 +567,12 @@ export class Agent {
 
 		const selection = this.nextTurnSelection();
 		if (selection === undefined) return false;
-		const queued = this.takeQueued(selection);
+		const queued = this.takeQueued(selection, this.queuedBatchLimit);
 		if (queued.length === 0) return false;
-		await this.runPromptMessages(queued, { skipInitialSteeringPoll: selection.lane === "steering" });
+		await this.runPromptMessages(queued, {
+			skipInitialSteeringPoll: selection.lane === "steering",
+			batchedTaken: selection.queue.batched(queued),
+		});
 		return true;
 	}
 
@@ -555,7 +597,7 @@ export class Agent {
 
 	private async runPromptMessages(
 		messages: AgentMessage[],
-		options: { skipInitialSteeringPoll?: boolean } = {},
+		options: { skipInitialSteeringPoll?: boolean; batchedTaken?: number } = {},
 	): Promise<void> {
 		await this.runWithLifecycle(async (signal) => {
 			await runAgentLoop(
@@ -588,12 +630,34 @@ export class Agent {
 		};
 	}
 
-	private createLoopConfig(options: { skipInitialSteeringPoll?: boolean } = {}): AgentLoopConfig {
+	private createLoopConfig(
+		options: { skipInitialSteeringPoll?: boolean; batchedTaken?: number } = {},
+	): AgentLoopConfig {
 		let skipInitialSteeringPoll = options.skipInitialSteeringPoll === true;
 		// A run started from a queued steer already took that steer for its first request.
 		let startedFromSteer = options.skipInitialSteeringPoll === true;
 		/** Whether steering stayed queued after this boundary's poll: it waits for the next boundary, as before. */
 		let steeringHeld = false;
+		/** What the current turn may still take of a batch (see `queuedBatchLimit`); a run's first turn took some already. */
+		let batchBudget =
+			this.queuedBatchLimit === undefined ? undefined : this.queuedBatchLimit - (options.batchedTaken ?? 0);
+		/**
+		 * Turns that queued steering started while a follow-up waited (see `followUpAfterSteeredTurns`), counting the run's
+		 * first turn when queued steering started it while one already waited.
+		 */
+		let steeredPastFollowUps = options.skipInitialSteeringPoll === true && this.followUpQueue.hasItems() ? 1 : 0;
+		/** Take from `selection` within the turn's share of a batch, and count what the turn took of it. */
+		const takeForTurn = (selection: QueuedSelection): AgentMessage[] => {
+			const taken = this.takeQueued(selection, batchBudget);
+			if (batchBudget !== undefined) batchBudget -= selection.queue.batched(taken);
+			return taken;
+		};
+		/** A turn boundary: the next turn gets its own share of a batch. */
+		const nextTurn = () => {
+			batchBudget = this.queuedBatchLimit;
+		};
+		/** Whether the loop has yet to poll steering for its first turn, whose share the run's start may have spent. */
+		let firstPoll = true;
 		return {
 			model: this._state.model,
 			reasoning: this._state.thinkingLevel === "off" ? undefined : this._state.thinkingLevel,
@@ -626,10 +690,22 @@ export class Agent {
 			getSteeringMessages: async () => {
 				if (skipInitialSteeringPoll) {
 					skipInitialSteeringPoll = false;
+					firstPoll = false;
 					steeringHeld = this.steeringQueue.hasItems();
 					return [];
 				}
-				const taken = this.takeQueued(this.steeringSelection());
+				// The first poll is for the turn the run starts, which keeps what its queued start already took of a batch.
+				if (firstPoll) firstPoll = false;
+				else nextTurn();
+				// Follow-ups that waited through enough turns steering started go before more steering, after the user's own.
+				if (this.followUpsOverdue(steeredPastFollowUps) && !this.steeringQueue.hasPriorityItems()) {
+					steeredPastFollowUps = 0;
+					const taken = takeForTurn({ queue: this.followUpQueue, priorityOnly: false, lane: "followUp" });
+					steeringHeld = this.steeringQueue.hasItems();
+					return taken;
+				}
+				const taken = takeForTurn(this.steeringSelection());
+				if (taken.length > 0 && this.followUpQueue.hasItems()) steeredPastFollowUps++;
 				steeringHeld = this.steeringQueue.hasItems();
 				return taken;
 			},
@@ -640,14 +716,25 @@ export class Agent {
 				const took = taken + (startedFromSteer ? 1 : 0);
 				startedFromSteer = false;
 				if (steeringHeld) return [];
-				return this.steeringQueue.mode === "all" || took === 0 ? this.takeQueued(this.steeringSelection()) : [];
+				return this.steeringQueue.mode === "all" || took === 0 ? takeForTurn(this.steeringSelection()) : [];
 			},
 			getFollowUpMessages: async () => {
-				const taken = this.takeQueued(this.followUpPollSelection());
+				nextTurn();
+				steeredPastFollowUps = 0;
+				const taken = takeForTurn(this.followUpPollSelection());
 				steeringHeld = this.steeringQueue.hasItems();
 				return taken;
 			},
 		};
+	}
+
+	/** Whether queued follow-ups waited through `steered` turns that steering started, as many as they wait at most. */
+	private followUpsOverdue(steered: number): boolean {
+		return (
+			this.followUpAfterSteeredTurns !== undefined &&
+			steered >= this.followUpAfterSteeredTurns &&
+			this.followUpQueue.hasItems()
+		);
 	}
 
 	private steeringSelection(): QueuedSelection {
@@ -673,9 +760,11 @@ export class Agent {
 		return selection.priorityOnly ? selection.queue.peekPriority() : selection.queue.peek();
 	}
 
-	/** Take the messages a run delivers next out of the selected queue, and say so. */
-	private takeQueued(selection: QueuedSelection): AgentMessage[] {
-		const taken = selection.priorityOnly ? selection.queue.drainPriority() : selection.queue.drain();
+	/** Take the messages a run delivers next out of the selected queue, at most `batchBudget` of a batch, and say so. */
+	private takeQueued(selection: QueuedSelection, batchBudget?: number): AgentMessage[] {
+		const taken = selection.priorityOnly
+			? selection.queue.drainPriority(batchBudget)
+			: selection.queue.drain(batchBudget);
 		if (taken.length > 0) this.onQueuedMessagesTaken?.(taken);
 		return taken;
 	}

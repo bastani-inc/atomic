@@ -510,6 +510,27 @@ async function* webStreamToAsyncIterable(stream: ReadableStream<Uint8Array> | nu
 	}
 }
 
+function hasValidSubdomainPrefix(host: string, dotSuffix: string): boolean {
+	const prefix = host.slice(0, -dotSuffix.length);
+	return prefix.length > 0 && !prefix.startsWith(".") && !prefix.endsWith(".") && !prefix.includes("..");
+}
+
+function isAwsS3Endpoint(endpoint: string): boolean {
+	let parsed: URL;
+	try {
+		parsed = new URL(endpoint);
+	} catch {
+		return false;
+	}
+	if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+	if (parsed.username !== "" || parsed.password !== "") return false;
+	const host = parsed.hostname.toLowerCase().replace(/\.$/u, "");
+	if (host === "amazonaws.com" || host === "amazonaws.com.cn") return true;
+	if (host.endsWith(".amazonaws.com")) return hasValidSubdomainPrefix(host, ".amazonaws.com");
+	if (host.endsWith(".amazonaws.com.cn")) return hasValidSubdomainPrefix(host, ".amazonaws.com.cn");
+	return false;
+}
+
 export class S3SnapshotObjectStore implements SnapshotObjectStore {
 	readonly storageType = "s3" as const;
 	readonly url: string;
@@ -562,11 +583,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		this.region =
 			options.s3?.region?.trim() || env.AWS_REGION?.trim() || env.AWS_DEFAULT_REGION?.trim() || "us-east-1";
 		this.forcePathStyle =
-			options.s3?.forcePathStyle ??
-			(this.endpoint !== undefined &&
-				(this.endpoint.includes("127.0.0.1") ||
-					this.endpoint.includes("localhost") ||
-					!this.endpoint.includes("amazonaws.com")));
+			options.s3?.forcePathStyle ?? (this.endpoint !== undefined && !isAwsS3Endpoint(this.endpoint));
 
 		const targetUrl = this.endpoint ?? `https://s3.${this.region}.amazonaws.com`;
 		this.proxy = resolveSnapshotProxy(targetUrl, { proxyUrl: options.proxyUrl, env });
@@ -642,7 +659,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				"x-amz-server-side-encryption-aws-kms-key-id": this.options.s3.kmsKeyId,
 			};
 		}
-		if (this.endpoint === undefined || this.endpoint.includes("amazonaws.com")) {
+		if (this.endpoint === undefined || isAwsS3Endpoint(this.endpoint)) {
 			return { "x-amz-server-side-encryption": "AES256" };
 		}
 		return {};
