@@ -3724,10 +3724,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			throw new SnapshotError({
 				code: "image-too-large",
 				message:
-					`This save changed the worktree in ${ownDiff.rangeCount} separate places, so its record would be ` +
-					`${formatBytesHuman(manifestBytes.byteLength)}, over the ${formatBytesHuman(MAX_MANIFEST_WRITE_BYTES)} a save writes. ` +
-					"Nothing was saved, and the last saved generation is unchanged. Files rewritten in many small places at once " +
-					"(large databases, caches, disk images) cause this: delete them, or move them out of the worktree, then save again.",
+					`This save changed the worktree image in ${ownDiff.rangeCount} separate places, more than one save can record, ` +
+					"so nothing was saved, and the last saved generation is unchanged. Files rewritten in many small places at once " +
+					"(a large database or cache, for example) cause it: delete them or write them again in one piece, then save again.",
 				retryable: false,
 			});
 		}

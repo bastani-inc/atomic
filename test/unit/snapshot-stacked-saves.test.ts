@@ -480,7 +480,10 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		if (refused.saved) throw new Error("unreachable");
 		assert.equal(refused.error.code, "image-too-large");
 		assert.equal(refused.error.retryable, false);
-		assert.match(refused.error.message, /Nothing was saved, and the last saved generation is unchanged/u);
+		assert.match(
+			refused.error.message,
+			/more than one save can record, so nothing was saved, and the last saved generation is unchanged/u,
+		);
 		assert.equal((await t.store.getHead("refused"))?.head.snapshotId, first.snapshotId, "the head didn't move");
 		assert.deepEqual(readdirSync(join(t.storeDir, "manifests")).sort(), manifests, "no manifest was stored");
 		manifestWriteLimit.bytes = undefined;
