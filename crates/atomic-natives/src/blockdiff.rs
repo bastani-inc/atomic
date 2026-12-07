@@ -141,7 +141,8 @@ pub struct BlockdiffCreateOptions {
 	pub target_file: Option<String>,
 	/// Already-open read-only OS file descriptor (Unix) or `HANDLE` (Windows) for the target file.
 	/// Diffs directly from a duplicated handle without reopening any path (required when a privileged
-	/// mount helper hands over a root-only clone via `SCM_RIGHTS` or `DuplicateHandle`).
+	/// mount helper hands over a root-only clone via `SCM_RIGHTS` or `DuplicateHandle`), with positioned
+	/// reads only, so another holder moving the shared file offset doesn't change what is read.
 	pub target_fd: Option<i64>,
 	/// Optional path to the base file to diff against.
 	pub base_file: Option<String>,

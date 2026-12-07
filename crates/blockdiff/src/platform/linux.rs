@@ -28,7 +28,7 @@ use crate::diff::{Extent, diff_ranges};
 use crate::error::BlockdiffError;
 use crate::format::{BDiffHeader, BLOCK_SIZE, serialize_header};
 use crate::platform::content::{
-	check_no_base_allowed, copy_and_verify_base, copy_exact_buffered, read_and_validate_header,
+	check_no_base_allowed, copy_and_verify_base, copy_exact_at, read_and_validate_header,
 	verify_temp_base,
 };
 use crate::platform::{
@@ -379,11 +379,12 @@ fn ficlone(src: &File, dst: &File) -> io::Result<()> {
 
 /// Copies `length` bytes using `copy_file_range(2)` (which performs CoW reflink on XFS/btrfs
 /// when offsets and lengths are block-aligned on the same filesystem), retrying `EINTR` and
-/// falling back to buffered copy on cross-device (`EXDEV`) or `ENOSYS`/`EOPNOTSUPP`.
+/// falling back to buffered copy on cross-device (`EXDEV`) or `ENOSYS`/`EOPNOTSUPP`. Both read
+/// `src` at `src_offset` without its cursor, which another holder of the descriptor may move.
 fn copy_range(
-	src: &mut File,
+	src: &File,
 	src_path: &Path,
-	mut src_offset: Option<u64>,
+	mut src_offset: u64,
 	dst: &mut File,
 	dst_path: &Path,
 	mut dst_offset: Option<u64>,
@@ -401,28 +402,21 @@ fn copy_range(
 		let remaining = length - copied_total;
 		let chunk = usize::try_from(remaining.min(isize::MAX as u64)).unwrap_or(isize::MAX as usize);
 
-		let mut off_in_val = match src_offset {
-			Some(off) => i64::try_from(off)
-				.map_err(|_| BlockdiffError::corrupt("source offset exceeds i64::MAX"))?,
-			None => 0,
-		};
+		let mut off_in_val = i64::try_from(src_offset)
+			.map_err(|_| BlockdiffError::corrupt("source offset exceeds i64::MAX"))?;
 		let mut off_out_val = match dst_offset {
 			Some(off) => i64::try_from(off)
 				.map_err(|_| BlockdiffError::corrupt("destination offset exceeds i64::MAX"))?,
 			None => 0,
 		};
-		let off_in_ptr = if src_offset.is_some() {
-			&mut off_in_val as *mut libc::off64_t
-		} else {
-			std::ptr::null_mut()
-		};
+		let off_in_ptr = &mut off_in_val as *mut libc::off64_t;
 		let off_out_ptr = if dst_offset.is_some() {
 			&mut off_out_val as *mut libc::off64_t
 		} else {
 			std::ptr::null_mut()
 		};
 
-		// SAFETY: Both fds are valid open files; offset pointers are either valid or null.
+		// SAFETY: Both fds are valid open files; `off_in_ptr` is valid, `off_out_ptr` valid or null.
 		let rc = unsafe { libc::copy_file_range(src_fd, off_in_ptr, dst_fd, off_out_ptr, chunk, 0) };
 		if rc < 0 {
 			let err = io::Error::last_os_error();
@@ -435,18 +429,13 @@ fn copy_range(
 				|| raw == Some(libc::EOPNOTSUPP)
 				|| raw == Some(libc::EINVAL)
 			{
-				if let Some(off) = src_offset {
-					src.seek(SeekFrom::Start(off)).map_err(|e| {
-						BlockdiffError::io(format!("Failed to seek '{}'", src_path.display()), e)
-					})?;
-				}
 				if let Some(off) = dst_offset {
 					dst.seek(SeekFrom::Start(off)).map_err(|e| {
 						BlockdiffError::io(format!("Failed to seek '{}'", dst_path.display()), e)
 					})?;
 				}
 				let mut buf = vec![0u8; 256 * 1024];
-				return copy_exact_buffered(src, src_path, dst, dst_path, remaining, &mut buf);
+				return copy_exact_at(src, src_path, src_offset, dst, dst_path, remaining, &mut buf);
 			}
 			return Err(BlockdiffError::io(
 				format!(
@@ -470,9 +459,7 @@ fn copy_range(
 
 		let n = u64::try_from(rc).expect("positive ssize_t fits in u64");
 		copied_total += n;
-		if src_offset.is_some() {
-			src_offset = Some(u64::try_from(off_in_val).expect("updated offset is non-negative"));
-		}
+		src_offset = u64::try_from(off_in_val).expect("updated offset is non-negative");
 		if dst_offset.is_some() {
 			dst_offset = Some(u64::try_from(off_out_val).expect("updated offset is non-negative"));
 		}
@@ -641,7 +628,7 @@ fn copy_base_sparse_linux(
 		return Ok(());
 	}
 	if !crate::platform::content::prepare_linux_seek_data(src) {
-		return copy_range(src, src_path, Some(0), dst, dst_path, Some(0), copy_len);
+		return copy_range(src, src_path, 0, dst, dst_path, Some(0), copy_len);
 	}
 	let src_fd = src.as_raw_fd();
 	let limit = i64::try_from(copy_len)
@@ -660,7 +647,7 @@ fn copy_base_sparse_linux(
 			// Filesystem does not support SEEK_DATA: fall back to contiguous copy from `pos`.
 			let rem = u64::try_from(limit - pos).expect("positive remaining");
 			let u_pos = u64::try_from(pos).expect("non-negative pos");
-			return copy_range(src, src_path, Some(u_pos), dst, dst_path, Some(u_pos), rem);
+			return copy_range(src, src_path, u_pos, dst, dst_path, Some(u_pos), rem);
 		}
 		if data_start >= limit {
 			break;
@@ -671,7 +658,7 @@ fn copy_base_sparse_linux(
 		if run_end > data_start {
 			let run_off = u64::try_from(data_start).expect("non-negative data_start");
 			let run_len = u64::try_from(run_end - data_start).expect("positive run_len");
-			copy_range(src, src_path, Some(run_off), dst, dst_path, Some(run_off), run_len)?;
+			copy_range(src, src_path, run_off, dst, dst_path, Some(run_off), run_len)?;
 		}
 		pos = run_end;
 	}
@@ -783,7 +770,8 @@ fn create_diff_metadata_from_file_with_cache(
 	if target_size > i64::MAX as u64 {
 		return Err(BlockdiffError::invalid_input("target file size exceeds i64::MAX"));
 	}
-	// The diff reads the target only up to this size, so a limit checked here bounds every read.
+	// The diff reads the target only up to this size, and only with positioned reads, so a limit
+	// checked here bounds every read even while another holder of the descriptor moves its cursor.
 	BlockdiffError::check_target_size(target_size, max_target_bytes)?;
 
 	let target_fs = statfs_fd(target.as_raw_fd(), target_path)?;
@@ -911,7 +899,7 @@ fn create_diff_metadata_from_file_with_cache(
 		copy_range(
 			target,
 			target_path,
-			Some(range.logical_offset),
+			range.logical_offset,
 			temp.file_mut(),
 			&temp_path,
 			Some(out_offset),
@@ -1018,9 +1006,9 @@ pub fn apply_diff_linux(options: &ApplyOptions<'_>) -> Result<ApplyResult, Block
 	let mut in_offset = data_start;
 	for range in &header.ranges {
 		copy_range(
-			&mut diff_in,
+			&diff_in,
 			options.bdiff_input,
-			Some(in_offset),
+			in_offset,
 			temp.file_mut(),
 			&temp_path,
 			Some(range.logical_offset),

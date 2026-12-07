@@ -377,11 +377,112 @@ mod tests {
 			.unwrap_err();
 			assert_eq!(from_file.code(), "TARGET_TOO_LARGE", "{engine:?} through a descriptor");
 
-			let at_limit = dir.join(format!("at-limit-{engine:?}.bdiff"));
-			// The metadata engine refuses a file system without reflinks: only a refusal for size matters here.
-			match create_diff(&options(&at_limit, &target, engine, 8192)) {
-				Ok(created) => assert_eq!(created.target_size, 8192, "{engine:?}"),
-				Err(err) => assert_ne!(err.code(), "TARGET_TOO_LARGE", "{engine:?}: {err}"),
+			for through_descriptor in [false, true] {
+				let at_limit = dir.join(format!("at-limit-{engine:?}-{through_descriptor}.bdiff"));
+				let created = if through_descriptor {
+					let mut file = fs::File::open(&target).unwrap();
+					create_diff_from_file(&mut file, &target, &options(&at_limit, &target, engine, 8192))
+				} else {
+					create_diff(&options(&at_limit, &target, engine, 8192))
+				};
+				let created = match created {
+					Ok(created) => created,
+					// Only the metadata-only engine may refuse, and only because this file system has no reflinks.
+					Err(err) if engine == EngineRequest::MetadataOnly && err.code() == "UNSUPPORTED" => {
+						eprintln!("metadata-only engine skipped at the limit: {err}");
+						continue;
+					},
+					Err(err) => {
+						panic!("{engine:?} (descriptor: {through_descriptor}) at the limit: {err}")
+					},
+				};
+				assert_eq!(created.target_size, 8192, "{engine:?}");
+				let restored = dir.join(format!("at-limit-{engine:?}-{through_descriptor}.restored"));
+				apply_diff(&ApplyOptions {
+					bdiff_input: &at_limit,
+					target_file: &restored,
+					base_file: None,
+					expected_base_sha256: None,
+					allow_no_base: true,
+					verify: false,
+				})
+				.unwrap();
+				assert_eq!(fs::read(&restored).unwrap(), vec![b'T'; 8192], "{engine:?}");
+			}
+		}
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn a_diff_through_a_shared_descriptor_reads_the_target_while_another_holder_moves_its_cursor() {
+		use std::io::{Seek, SeekFrom};
+		use std::sync::atomic::{AtomicBool, Ordering};
+
+		let dir = temp_test_dir("shared-cursor");
+		let target = dir.join("target.bin");
+		let base = dir.join("base.bin");
+		// 16 MiB, every block holding its own nonzero byte; the base differs in every other block.
+		let target_data: Vec<u8> = (0..4096usize).flat_map(|i| [(i % 251) as u8 + 1; 4096]).collect();
+		let base_data: Vec<u8> = target_data
+			.chunks(4096)
+			.enumerate()
+			.flat_map(|(i, block)| if i % 2 == 0 { block.to_vec() } else { vec![0; 4096] })
+			.collect();
+		fs::write(&target, &target_data).unwrap();
+		fs::write(&base, &base_data).unwrap();
+		let hashes = compute_block_hashes(&base).unwrap();
+		let size = target_data.len() as u64;
+
+		let bases = [
+			("no-base", None, None),
+			("base-file", Some(base.as_path()), None),
+			("base-hashes", Some(base.as_path()), Some(hashes.block_hashes.as_slice())),
+		];
+		for engine in [EngineRequest::Content, EngineRequest::Auto] {
+			for (label, base_file, base_block_hashes) in bases {
+				let bdiff = dir.join(format!("{label}-{engine:?}.bdiff"));
+				let mut file = fs::File::open(&target).unwrap();
+				let mut other_holder = file.try_clone().unwrap();
+				let done = AtomicBool::new(false);
+				let created = std::thread::scope(|scope| {
+					scope.spawn(|| {
+						while !done.load(Ordering::Relaxed) {
+							let _ = other_holder.seek(SeekFrom::Start(0));
+							let _ = other_holder.seek(SeekFrom::Start(size));
+						}
+					});
+					let created = create_diff_from_file(
+						&mut file,
+						&target,
+						&CreateOptions {
+							bdiff_output: &bdiff,
+							target_file: &target,
+							base_file,
+							engine,
+							base_block_hashes,
+							base_size: base_block_hashes.map(|_| size),
+							verify: false,
+							max_target_bytes: Some(size),
+						},
+					);
+					done.store(true, Ordering::Relaxed);
+					created
+				});
+				created.unwrap_or_else(|err| panic!("{label} {engine:?}: {err}"));
+				let restored = dir.join(format!("{label}-{engine:?}.restored"));
+				apply_diff(&ApplyOptions {
+					bdiff_input: &bdiff,
+					target_file: &restored,
+					base_file,
+					expected_base_sha256: None,
+					allow_no_base: base_file.is_none(),
+					verify: false,
+				})
+				.unwrap();
+				assert!(
+					fs::read(&restored).unwrap() == target_data,
+					"{label} {engine:?}: the diff doesn't rebuild the target"
+				);
 			}
 		}
 		let _ = fs::remove_dir_all(&dir);

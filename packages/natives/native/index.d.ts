@@ -399,7 +399,8 @@ export interface BlockdiffCreateOptions {
   /**
    * Already-open read-only OS file descriptor (Unix) or `HANDLE` (Windows) for the target file.
    * Diffs directly from a duplicated handle without reopening any path (required when a privileged
-   * mount helper hands over a root-only clone via `SCM_RIGHTS` or `DuplicateHandle`).
+   * mount helper hands over a root-only clone via `SCM_RIGHTS` or `DuplicateHandle`), with positioned
+   * reads only, so another holder moving the shared file offset doesn't change what is read.
    */
   targetFd?: number
   /** Optional path to the base file to diff against. */
