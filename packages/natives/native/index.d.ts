@@ -399,7 +399,8 @@ export interface BlockdiffCreateOptions {
   /**
    * Already-open read-only OS file descriptor (Unix) or `HANDLE` (Windows) for the target file.
    * Diffs directly from a duplicated handle without reopening any path (required when a privileged
-   * mount helper hands over a root-only clone via `SCM_RIGHTS` or `DuplicateHandle`).
+   * mount helper hands over a root-only clone via `SCM_RIGHTS` or `DuplicateHandle`), with positioned
+   * reads only, so another holder moving the shared file offset doesn't change what is read.
    */
   targetFd?: number
   /** Optional path to the base file to diff against. */
@@ -412,6 +413,8 @@ export interface BlockdiffCreateOptions {
   baseSize?: number
   /** When true, read back and SHA-256 hash the generated `.bdiff` before publishing it. */
   verify?: boolean
+  /** When set, a target larger than this many bytes is refused with code `TARGET_TOO_LARGE` before any of it is read. */
+  maxTargetBytes?: number
 }
 
 /** Result returned by [`blockdiff_create`]. */

@@ -141,7 +141,8 @@ pub struct BlockdiffCreateOptions {
 	pub target_file: Option<String>,
 	/// Already-open read-only OS file descriptor (Unix) or `HANDLE` (Windows) for the target file.
 	/// Diffs directly from a duplicated handle without reopening any path (required when a privileged
-	/// mount helper hands over a root-only clone via `SCM_RIGHTS` or `DuplicateHandle`).
+	/// mount helper hands over a root-only clone via `SCM_RIGHTS` or `DuplicateHandle`), with positioned
+	/// reads only, so another holder moving the shared file offset doesn't change what is read.
 	pub target_fd: Option<i64>,
 	/// Optional path to the base file to diff against.
 	pub base_file: Option<String>,
@@ -153,6 +154,8 @@ pub struct BlockdiffCreateOptions {
 	pub base_size: Option<i64>,
 	/// When true, read back and SHA-256 hash the generated `.bdiff` before publishing it.
 	pub verify: Option<bool>,
+	/// When set, a target larger than this many bytes is refused with code `TARGET_TOO_LARGE` before any of it is read.
+	pub max_target_bytes: Option<i64>,
 }
 
 /// Input options for [`mount_helper_request`].
@@ -315,6 +318,7 @@ pub fn blockdiff_create<'env>(
 	let engine = options.engine.map(EngineRequest::from).unwrap_or(EngineRequest::Auto);
 	let base_block_hashes = options.base_block_hashes.map(|b| b.to_vec());
 	let base_size_raw = options.base_size;
+	let max_target_bytes_raw = options.max_target_bytes;
 	let verify = options.verify.unwrap_or(false);
 
 	// Duplicate `targetFd` synchronously on the calling thread so the Tokio worker owns an
@@ -324,6 +328,10 @@ pub fn blockdiff_create<'env>(
 	spawn_blockdiff(env, move || {
 		let base_size = match base_size_raw {
 			Some(v) => Some(i64_to_u64(v, "baseSize")?),
+			None => None,
+		};
+		let max_target_bytes = match max_target_bytes_raw {
+			Some(v) => Some(i64_to_u64(v, "maxTargetBytes")?),
 			None => None,
 		};
 		let res = match duped_target {
@@ -341,6 +349,7 @@ pub fn blockdiff_create<'env>(
 						base_block_hashes: base_block_hashes.as_deref(),
 						base_size,
 						verify,
+						max_target_bytes,
 					},
 				)?
 			},
@@ -356,6 +365,7 @@ pub fn blockdiff_create<'env>(
 					base_block_hashes: base_block_hashes.as_deref(),
 					base_size,
 					verify,
+					max_target_bytes,
 				})?
 			},
 		};
@@ -1059,6 +1069,7 @@ mod tests {
 	fn error_codes_match_expected_constants() {
 		assert_eq!(BlockdiffError::corrupt("bad magic").code(), "CORRUPT");
 		assert_eq!(BlockdiffError::unsupported("ext4").code(), "UNSUPPORTED");
+		assert_eq!(BlockdiffError::TargetTooLarge { limit: 1, actual: 2 }.code(), "TARGET_TOO_LARGE");
 		assert_eq!(
 			BlockdiffError::BaseSizeMismatch { expected: 4096, actual: 0 }.code(),
 			"BASE_SIZE_MISMATCH"

@@ -23,6 +23,8 @@ pub enum BlockdiffError {
 	InvalidInput { reason: String },
 	/// Another handle has a file open in a way that stops the operation, such as writing a file to be cloned.
 	InUse { reason: String },
+	/// The target file is larger than the caller allows a diff to read.
+	TargetTooLarge { limit: u64, actual: u64 },
 	/// An operating system or filesystem I/O failure.
 	Io { context: String, source: io::Error },
 }
@@ -38,6 +40,7 @@ impl BlockdiffError {
 			Self::UnsafeFileState { .. } => "UNSAFE_FILE_STATE",
 			Self::InvalidInput { .. } => "INVALID_INPUT",
 			Self::InUse { .. } => "IN_USE",
+			Self::TargetTooLarge { .. } => "TARGET_TOO_LARGE",
 			Self::Io { .. } => "IO",
 		}
 	}
@@ -48,6 +51,14 @@ impl BlockdiffError {
 
 	pub fn corrupt(reason: impl Into<String>) -> Self {
 		Self::Corrupt { reason: reason.into() }
+	}
+
+	/// Refuses a target of `actual` bytes when a diff may read at most `limit` bytes of it.
+	pub fn check_target_size(actual: u64, limit: Option<u64>) -> Result<(), Self> {
+		match limit {
+			Some(limit) if actual > limit => Err(Self::TargetTooLarge { limit, actual }),
+			_ => Ok(()),
+		}
 	}
 
 	pub fn invalid_input(reason: impl Into<String>) -> Self {
@@ -86,6 +97,12 @@ impl fmt::Display for BlockdiffError {
 			},
 			Self::InvalidInput { reason } => write!(f, "Invalid input: {reason}"),
 			Self::InUse { reason } => write!(f, "In use: {reason}"),
+			Self::TargetTooLarge { limit, actual } => {
+				write!(
+					f,
+					"Target file is {actual} bytes, more than the {limit} bytes this diff may read"
+				)
+			},
 			Self::Io { context, source } => write!(f, "{context}: {source}"),
 		}
 	}

@@ -386,6 +386,7 @@ pub fn create_diff_content(
 	explicit_base_size: Option<u64>,
 	reported_engine: CaptureEngine,
 	verify: bool,
+	max_target_bytes: Option<u64>,
 ) -> Result<CreateResult, BlockdiffError> {
 	let mut target = open_for_sequential_scan(target_path).map_err(|err| {
 		BlockdiffError::io(format!("Failed to open target file '{}'", target_path.display()), err)
@@ -399,6 +400,7 @@ pub fn create_diff_content(
 		explicit_base_size,
 		reported_engine,
 		verify,
+		max_target_bytes,
 	)
 }
 
@@ -415,6 +417,7 @@ pub fn create_diff_content_from_file(
 	explicit_base_size: Option<u64>,
 	reported_engine: CaptureEngine,
 	verify: bool,
+	max_target_bytes: Option<u64>,
 ) -> Result<CreateResult, BlockdiffError> {
 	let target_meta = target.metadata().map_err(|err| {
 		BlockdiffError::io(format!("Failed to stat '{}'", target_path.display()), err)
@@ -429,9 +432,9 @@ pub fn create_diff_content_from_file(
 	if target_size > i64::MAX as u64 {
 		return Err(BlockdiffError::invalid_input("target file size exceeds i64::MAX"));
 	}
-	target.seek(SeekFrom::Start(0)).map_err(|err| {
-		BlockdiffError::io(format!("Failed to seek '{}'", target_path.display()), err)
-	})?;
+	// The diff reads the target only up to this size, and only with positioned reads, so a limit
+	// checked here bounds every read even while another holder of the descriptor moves its cursor.
+	BlockdiffError::check_target_size(target_size, max_target_bytes)?;
 	advise_sequential(target);
 
 	let (base_size, diff_ranges) = if let Some(hashes) = base_block_hashes {
@@ -873,16 +876,46 @@ pub(crate) fn query_next_data_run_for_test(
 	query_next_data_run(file, pos, file_size)
 }
 
+/// Reads into `buf` from `offset` of `file` in one positioned read (`pread` on Unix, `ReadFile` at
+/// an offset on Windows). It never reads at the file's cursor, which a duplicated descriptor
+/// shares with every other holder, so which bytes it reads can't be changed from outside.
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::FileExt;
+		file.read_at(buf, offset)
+	}
+	#[cfg(windows)]
+	{
+		use std::os::windows::fs::FileExt;
+		file.seek_read(buf, offset)
+	}
+}
+
+/// Fills `buf` with the bytes at `offset` of `file`, with positioned reads only.
 fn read_at_checked(
-	file: &mut File,
+	file: &File,
 	offset: u64,
 	buf: &mut [u8],
 	path: &Path,
 ) -> Result<(), BlockdiffError> {
-	file
-		.seek(SeekFrom::Start(offset))
-		.map_err(|err| BlockdiffError::io(format!("Failed to seek '{}'", path.display()), err))?;
-	read_exact_checked(file, buf, path)
+	let mut filled = 0usize;
+	while filled < buf.len() {
+		match read_at(file, &mut buf[filled..], offset + filled as u64) {
+			Ok(0) => {
+				return Err(BlockdiffError::corrupt(format!(
+					"unexpected EOF reading '{}'",
+					path.display()
+				)));
+			},
+			Ok(n) => filled += n,
+			Err(err) if err.kind() == io::ErrorKind::Interrupted => {},
+			Err(err) => {
+				return Err(BlockdiffError::io(format!("Failed to read '{}'", path.display()), err));
+			},
+		}
+	}
+	Ok(())
 }
 
 fn compute_aligned_window_end(offset: u64, limit_end: u64, target_size: u64) -> u64 {
@@ -1139,12 +1172,10 @@ pub fn write_bdiff_from_ranges(
 
 	let mut buf = vec![0u8; COPY_BUF_LEN];
 	for range in &header.ranges {
-		target.seek(SeekFrom::Start(range.logical_offset)).map_err(|err| {
-			BlockdiffError::io(format!("Failed to seek '{}'", target_path.display()), err)
-		})?;
-		copy_exact_buffered(
+		copy_exact_at(
 			target,
 			target_path,
+			range.logical_offset,
 			temp.file_mut(),
 			&temp_path,
 			range.length,
@@ -1315,6 +1346,47 @@ pub fn copy_exact_buffered(
 		dst.write_all(&buf[..read]).map_err(|err| {
 			BlockdiffError::io(format!("Failed to write to '{}'", dst_path.display()), err)
 		})?;
+		remaining -= read as u64;
+	}
+	Ok(())
+}
+
+/// Copies `length` bytes from `offset` of `src` to the cursor of `dst`, reading `src` with
+/// positioned reads only, so another holder of `src`'s descriptor can't change what is copied.
+pub fn copy_exact_at(
+	src: &File,
+	src_path: &Path,
+	mut offset: u64,
+	dst: &mut File,
+	dst_path: &Path,
+	mut remaining: u64,
+	buf: &mut [u8],
+) -> Result<(), BlockdiffError> {
+	while remaining > 0 {
+		let want = usize::try_from(remaining.min(buf.len() as u64)).expect("chunk fits in usize");
+		let read = match read_at(src, &mut buf[..want], offset) {
+			Ok(read) => read,
+			Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+			Err(err) => {
+				return Err(BlockdiffError::io(
+					format!("Failed to read from '{}'", src_path.display()),
+					err,
+				));
+			},
+		};
+		if read == 0 {
+			return Err(BlockdiffError::io(
+				format!("Unexpected EOF reading '{}'", src_path.display()),
+				io::Error::new(
+					io::ErrorKind::UnexpectedEof,
+					format!("expected {remaining} more bytes"),
+				),
+			));
+		}
+		dst.write_all(&buf[..read]).map_err(|err| {
+			BlockdiffError::io(format!("Failed to write to '{}'", dst_path.display()), err)
+		})?;
+		offset += read as u64;
 		remaining -= read as u64;
 	}
 	Ok(())

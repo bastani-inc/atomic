@@ -693,6 +693,7 @@ fn create(dir: &TestDir, target: &Path, base: &Path) -> PathBuf {
 		base_block_hashes: None,
 		base_size: None,
 		verify: false,
+		max_target_bytes: None,
 	})
 	.unwrap();
 	out
