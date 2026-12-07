@@ -11,8 +11,10 @@ import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.j
 import {
 	SESSION_FORMAT_VERSION,
 	type SessionEntriesQuery,
+	type SessionSearchIndex,
 	type SessionStore,
 } from "../src/core/storage/session/types.js";
+import { indexSessionHistory } from "../src/core/tools/history-indexer.js";
 import { createHistoryRouter } from "../src/core/tools/history-protocol.js";
 
 const PROJECT = resolve("/projects/history-busy-session");
@@ -122,6 +124,84 @@ describe("a history search of a session that keeps saving", () => {
 			);
 		} finally {
 			slow = false;
+			await store.close();
+		}
+	}, 120_000);
+
+	it("finds text that a replace in flight moves, when the index named its old place", async () => {
+		// The next write transaction other than a read holds itself open for SAVE_MS once `holdNext` is set.
+		let holdNext = false;
+		const held = new Proxy(database, {
+			get(target, key) {
+				if (key === "transaction")
+					return <T>(
+						body: (tx: SqliteExecutor) => Promise<T>,
+						options?: Parameters<SqliteDatabase["transaction"]>[1],
+					) => {
+						const hold = holdNext && options?.readOnly !== true;
+						if (hold) holdNext = false;
+						return target.transaction(async (tx) => {
+							const result = await body(tx);
+							if (hold) await sleep(SAVE_MS);
+							return result;
+						}, options);
+					};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const store = await SqlSessionStore.open(held);
+		try {
+			const header = {
+				id: "moved",
+				version: SESSION_FORMAT_VERSION,
+				createdAt: new Date(BASE).toISOString(),
+				cwd: PROJECT,
+			};
+			const session = (at: number) =>
+				Array.from({ length: 40 }, (_, index) =>
+					entry(`moved-${index + 1}`, BASE + index, index + 1 === at ? "the zebra crossing" : `filler ${index}`),
+				);
+			await store.create(header, session(1));
+			assert.equal((await indexSessionHistory(store, "moved")).outcome, "complete");
+			// Once the search has read the index's coverage of the session, a replace moves the text to entry 31, and is
+			// still in flight when the search asks the index for candidates.
+			let replacing: Promise<unknown> | undefined;
+			let armed = false;
+			const index = store.searchIndex!;
+			const searched: SessionStore = new Proxy(store, {
+				get(target, key) {
+					if (key === "searchIndex")
+						return new Proxy(index, {
+							get(inner, name) {
+								if (name === "coverage")
+									return async (...args: Parameters<SessionSearchIndex["coverage"]>) => {
+										const coverage = await inner.coverage(...args);
+										if (armed) {
+											armed = false;
+											holdNext = true;
+											replacing = store.replace("moved", header, session(31), { expectSeq: 40 });
+											await sleep(50);
+										}
+										return coverage;
+									};
+								const value = Reflect.get(inner, name, inner);
+								return typeof value === "function" ? value.bind(inner) : value;
+							},
+						});
+					const value = Reflect.get(target, key, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+			const router = createHistoryRouter({ cwd: PROJECT, sessionStore: () => searched, budget: WIDE_BUDGET });
+			const request = { pattern: "zebra", ignoreCase: false, literal: false, contextBefore: 0, contextAfter: 0 };
+			assert.match((await router.search!("history://sessions/moved", request)) ?? "", /moved:1: /);
+			armed = true;
+			const found = (await router.search!("history://sessions/moved", request)) ?? "";
+			assert.ok(replacing !== undefined, "the replace started during the search");
+			await replacing;
+			assert.match(found, /moved:31: /, found);
+		} finally {
 			await store.close();
 		}
 	}, 120_000);
