@@ -64,7 +64,11 @@ import {
 export const CLAUDE_USAGE_URL = "https://claude.ai/settings/usage";
 const USAGE_TIMEOUT_MS = 5_000;
 const CACHE_MS = 60_000;
-const OBSERVATION_WAIT_MS = 1_000;
+/** Storage-only checks have no live provider call to starve, so they match the 5 s usage timeout. */
+const STORAGE_OBSERVATION_WAIT_MS = 5_000;
+/** Online checks cap storage lookup and persistence so a hung database always leaves budget for the live request. */
+const ONLINE_OBSERVATION_WAIT_MS = 2_000;
+const ONLINE_PERSIST_WAIT_MS = 1_000;
 const usageProviders: Readonly<Partial<Record<string, UsageProvider>>> = {
 	anthropic: "claude",
 	openai: "openai-direct",
@@ -496,11 +500,30 @@ async function resolveAccountUsage(
 		: kind;
 	const persistable = isPersistableLogin(storageKind, initialContext);
 	const initialKeyMatch = persistable ? keyMatchForCredential(storageKind, credential) : undefined;
+	const offline = isOfflineModeEnabled();
+	const storageOnly = options.observedOnly === true || offline || kind === "openai-direct";
+	const liveBudgetMs = options.timeoutMs ?? USAGE_TIMEOUT_MS;
+	const readWaitMs = storageOnly
+		? options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs >= 0
+			? Math.min(STORAGE_OBSERVATION_WAIT_MS, options.timeoutMs)
+			: STORAGE_OBSERVATION_WAIT_MS
+		: Number.isFinite(liveBudgetMs) && liveBudgetMs > 0
+			? Math.min(ONLINE_OBSERVATION_WAIT_MS, Math.max(1, Math.floor(liveBudgetMs * 0.4)))
+			: liveBudgetMs === Infinity
+				? ONLINE_OBSERVATION_WAIT_MS
+				: 0;
+	const persistWaitMs =
+		Number.isFinite(liveBudgetMs) && liveBudgetMs > 0
+			? Math.min(ONLINE_PERSIST_WAIT_MS, Math.max(1, Math.floor(liveBudgetMs * 0.2)))
+			: liveBudgetMs === Infinity
+				? ONLINE_PERSIST_WAIT_MS
+				: 0;
 	const store = options.store ?? usageObservationStore(runtime);
-	const attempt = <T>(operation: (signal: AbortSignal) => Promise<T>) =>
-		withProviderTimeout(OBSERVATION_WAIT_MS, options.signal, operation, "Stored subscription usage").catch(
-			() => undefined,
-		);
+	const attempt = <T>(
+		operation: (signal: AbortSignal) => Promise<T>,
+		waitMs = readWaitMs,
+		parentSignal = options.signal,
+	) => withProviderTimeout(waitMs, parentSignal, operation, "Stored subscription usage").catch(() => undefined);
 	const fromStorage =
 		store && persistable
 			? attempt(async (signal) => {
@@ -528,7 +551,6 @@ async function resolveAccountUsage(
 				: kind === "claude" && !initialContext.hasConfiguredApiKey
 					? process.env.ANTHROPIC_OAUTH_TOKEN
 					: undefined;
-	const offline = isOfflineModeEnabled();
 	let suppressStored = false;
 	let fetched: { observedAt: number; result: UsageFetchResult } | undefined;
 	let pinnedObservationId = credential?.usageObservationId;
@@ -686,12 +708,16 @@ async function resolveAccountUsage(
 						const check = await bindingStillValid(fetchKind);
 						if (!check.valid) return false;
 						const { status: _status, ...details } = result;
-						const wrote = await attempt(async (storeSignal) => {
-							const key = await runtime[readUsageAccountKey](provider, fetchKind, storeSignal, writeMatch);
-							if (!key) return false;
-							await store.write(key, { observedAt, details });
-							return true;
-						});
+						const wrote = await attempt(
+							async (storeSignal) => {
+								const key = await runtime[readUsageAccountKey](provider, fetchKind, storeSignal, writeMatch);
+								if (!key) return false;
+								await store.write(key, { observedAt, details });
+								return true;
+							},
+							persistWaitMs,
+							signal,
+						);
 						return wrote === true;
 					};
 					const cached = cache.get(cacheKey);

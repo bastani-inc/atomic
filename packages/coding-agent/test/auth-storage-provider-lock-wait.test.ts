@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import type { Credential } from "@bastani/atomic-ai";
 import { afterEach, test, vi } from "vitest";
@@ -162,6 +163,67 @@ test("a session waiting for the provider lock stops waiting when its lock wait i
 	} finally {
 		holder.release();
 		await holder.settled;
+		vi.useRealTimers();
+		removeTempDirectory(directory);
+	}
+});
+
+test("a session waiting for auth.json.lock to commit stops waiting when cancelled and leaves auth.json unchanged", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+	const directory = makeTempDirectory("oauth-commit-lock-cancel-");
+	const authPath = `${directory}/auth.json`;
+	writeFileSync(authPath, "{}");
+	let holdingAuthLock = false;
+	const releaseAuthLock = gate();
+	const authHolder = new FileAuthStorageBackend(authPath).withLockAsync(async () => {
+		holdingAuthLock = true;
+		await releaseAuthLock.promise;
+		return { result: undefined };
+	});
+	await waitUntil(() => holdingAuthLock, "the holder takes auth.json.lock");
+	try {
+		const commitWait = new AbortController();
+		const reason = new Error("commit cancelled");
+		let timersInCallback = Number.POSITIVE_INFINITY;
+		const waiter = track(
+			new FileAuthStorageBackend(authPath).modifyProviderAsync(
+				PROVIDER,
+				async () => {
+					timersInCallback = vi.getTimerCount();
+					return rotated;
+				},
+				commitWait.signal,
+			),
+		);
+		await waitUntil(
+			() => vi.getTimerCount() > timersInCallback,
+			"the commit waiter starts polling the held auth.json.lock",
+		);
+
+		// No fake time passes: cancelling must end the poll sleep on auth.json.lock immediately and release the provider lock.
+		commitWait.abort(reason);
+		await waitUntil(() => waiter.current.state !== "pending", "the cancelled commit stops waiting");
+		assert.equal(waiter.current.state, "rejected");
+		assert.equal(waiter.current.state === "rejected" ? waiter.current.error : undefined, reason);
+
+		releaseAuthLock.release();
+		await authHolder;
+		assert.equal(new FileAuthStorageBackend(authPath).read(), "{}", "cancelled commit must not write auth.json");
+
+		// The provider lock was released cleanly when the commit wait aborted.
+		let nextAcquired = false;
+		const next = track(
+			new FileAuthStorageBackend(authPath).modifyProviderAsync(PROVIDER, async () => {
+				nextAcquired = true;
+				return undefined;
+			}),
+		);
+		await waitUntil(() => next.current.state !== "pending", "a subsequent caller takes the released provider lock");
+		assert.equal(nextAcquired, true);
+		assert.deepEqual(next.current, { state: "fulfilled" });
+	} finally {
+		releaseAuthLock.release();
+		await authHolder.catch(() => undefined);
 		vi.useRealTimers();
 		removeTempDirectory(directory);
 	}

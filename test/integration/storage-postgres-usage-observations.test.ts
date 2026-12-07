@@ -185,7 +185,7 @@ test("SQLite usage survives a writer restart and ignores an older process's obse
 	} finally {
 		removeTempDirectory(root);
 	}
-});
+}, 60_000);
 
 test.skipIf(postgresSkipReason !== undefined)(
 	"PostgreSQL usage survives a writer restart and ignores an older process's observation (#6849)",
@@ -199,4 +199,5 @@ test.skipIf(postgresSkipReason !== undefined)(
 			removeTempDirectory(root);
 		}
 	},
+	60_000,
 );

@@ -16,6 +16,7 @@ import {
 	usageObservationStore,
 } from "../../packages/coding-agent/src/core/storage/session/usage-observations.js";
 import { type AccountUsage, loadAccountUsage } from "../../packages/coding-agent/src/core/subscription-usage.js";
+import { withSelectedUsageStore } from "../../packages/coding-agent/src/core/subscription-usage-storage.js";
 import { getFixtureModel } from "../helpers/catalog-model-fixtures.js";
 import {
 	fileExists,
@@ -63,9 +64,9 @@ async function fixture() {
 }
 
 /**
- * `loadAccountUsage` gives each step that reads or writes shared usage storage one second and reports no stored
- * figures when a step runs out of it, which happens on a loaded test runner. Load again until `settled` accepts the
- * result, for up to 20 seconds.
+ * `loadAccountUsage` bounds each step that reads or writes shared usage storage and reports no stored figures when a
+ * step runs out of its budget, which can happen on a heavily loaded test runner. Load again until `settled` accepts
+ * the result, for up to 20 seconds.
  */
 async function loadUsageUntil(
 	load: () => Promise<AccountUsage>,
@@ -225,8 +226,8 @@ test("a stalled usage write may fail after the model has returned successfully (
 	const f = await fixture();
 	const { credentials, runtime } = await f.openRuntime();
 	await runtime.saveCredential("openai", oauth("opaque-fixture"), { refreshCatalog: false });
-	// An opaque login's usage is keyed by its login id. Without one, the response must stamp it within 500 ms, and on a
-	// loaded runner it can miss that and save nothing.
+	// An opaque login's usage is keyed by its login id. Stamp it up front so the response keys its observation at once
+	// and always reaches the stalled write.
 	await credentials.modify("openai", async (current) => current && { ...current, usageObservationId: randomUUID() });
 	const entered = Promise.withResolvers<void>();
 	const rejectWrite = Promise.withResolvers<void>();
@@ -913,6 +914,269 @@ test("OpenAI ChatGPT limit-reached persists across processes, resists cold 200+5
 		assert(afterStoreMiss.status === "unavailable" && afterStoreMiss.reason === "not_observed");
 	} finally {
 		vi.unstubAllEnvs();
+		await f.close();
+	}
+});
+
+test("a slow first-use login id stamp still persists a model response's usage observation (#6849)", async () => {
+	const f = await fixture();
+	const { credentials, runtime } = await f.openRuntime();
+	await f.store.initialize();
+	await runtime.saveCredential("openai", oauth("opaque-slow-stamp"), { refreshCatalog: false });
+	const originalModify = credentials.modify.bind(credentials);
+	const modifyEntered = Promise.withResolvers<void>();
+	const modifySpy = vi.spyOn(credentials, "modify").mockImplementation(async (provider, fn, options) => {
+		modifyEntered.resolve();
+		await new Promise((resolve) => setTimeout(resolve, 700));
+		options?.signal?.throwIfAborted();
+		return originalModify(provider, fn, options);
+	});
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+	try {
+		const result = await runtime
+			.streamSimple(getFixtureModel("openai", "gpt-5"), prompt, {
+				fetch: Object.assign(
+					async () =>
+						new Response(reply, {
+							headers: { "content-type": "text/event-stream", "x-codex-primary-used-percent": "37" },
+						}),
+					fetch,
+				),
+			})
+			.result();
+		assert.equal(result.stopReason, "stop");
+		await modifyEntered.promise;
+		await vi.advanceTimersByTimeAsync(700);
+		vi.useRealTimers();
+		await f.store.drain();
+		const rows = await f.db.all("SELECT details FROM session_usage_observations");
+		assert.equal(rows.length, 1);
+		assert.equal(JSON.parse(String(rows[0]?.details)).windows[0]?.usedPercent, 37);
+	} finally {
+		vi.useRealTimers();
+		modifySpy.mockRestore();
+		await f.close();
+	}
+});
+
+test("a hung first-use login id stamp still stops waiting at 5 seconds (#6849)", async () => {
+	const f = await fixture();
+	const { credentials, runtime } = await f.openRuntime();
+	await runtime.saveCredential("openai", oauth("opaque-hung-stamp"), { refreshCatalog: false });
+	const entered = Promise.withResolvers<void>();
+	let sawAbort = false;
+	const modifySpy = vi.spyOn(credentials, "modify").mockImplementation(
+		(_provider, _fn, options) =>
+			new Promise((_resolve, reject) => {
+				entered.resolve();
+				options?.signal?.addEventListener(
+					"abort",
+					() => {
+						sawAbort = true;
+						reject(options.signal?.reason);
+					},
+					{ once: true },
+				);
+			}),
+	);
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+	try {
+		const result = await runtime
+			.streamSimple(getFixtureModel("openai", "gpt-5"), prompt, {
+				fetch: Object.assign(
+					async () =>
+						new Response(reply, {
+							headers: { "content-type": "text/event-stream", "x-codex-primary-used-percent": "37" },
+						}),
+					fetch,
+				),
+			})
+			.result();
+		assert.equal(result.stopReason, "stop");
+		await entered.promise;
+		await vi.advanceTimersByTimeAsync(4_999);
+		assert.equal(sawAbort, false);
+		await vi.advanceTimersByTimeAsync(1);
+		assert.equal(sawAbort, true);
+		vi.useRealTimers();
+		await f.store.drain();
+	} finally {
+		vi.useRealTimers();
+		modifySpy.mockRestore();
+		await f.close();
+	}
+});
+
+test("withSelectedUsageStore waits past 1 second for a slow storage open and still bounds a hung open (#6849)", async () => {
+	const root = makeTempDirectory("atomic-usage-open-");
+	const adapterPath = join(root, "slow-adapter.mjs");
+	const gateKey = `usage-open-gate-${randomUUID()}`;
+	const gateSymbol = Symbol.for(gateKey);
+	let onEntered: (() => void) | undefined;
+	(globalThis as Record<symbol, unknown>)[gateSymbol] = () => onEntered?.();
+	await writeFileEnsuringDir(
+		adapterPath,
+		`export default {
+			atomicStorageAdapter: 1,
+			async openDatabase(options, context) {
+				await new Promise((resolve, reject) => {
+					const timer = setTimeout(resolve, Number(options.delayMs));
+					context.signal?.addEventListener("abort", () => { clearTimeout(timer); reject(context.signal.reason); }, { once: true });
+					globalThis[Symbol.for(String(options.gateKey))]?.();
+				});
+				return {
+					descriptor: { adapter: "slow-test", location: "memory" },
+					dialect: "sqlite",
+					async exec() {},
+					async run() { return { changes: 0 }; },
+					async get() { return undefined; },
+					async all() { return []; },
+					async transaction(fn) { return fn(this); },
+					async close() {},
+				};
+			},
+		};`,
+	);
+	vi.stubEnv("ATOMIC_STORAGE", JSON.stringify({ adapter: adapterPath, options: { delayMs: 1_500, gateKey } }));
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+	try {
+		const firstEntered = Promise.withResolvers<void>();
+		onEntered = () => firstEntered.resolve();
+		const opened = withSelectedUsageStore(root, root, {}, undefined, async (store) => store !== undefined);
+		await firstEntered.promise;
+		await vi.advanceTimersByTimeAsync(1_500);
+		assert.equal(await opened, true, "a 1.5 s open should succeed within the 5 s open budget");
+
+		vi.stubEnv("ATOMIC_STORAGE", JSON.stringify({ adapter: adapterPath, options: { delayMs: 60_000, gateKey } }));
+		const secondEntered = Promise.withResolvers<void>();
+		onEntered = () => secondEntered.resolve();
+		let hungSettled = false;
+		const hung = withSelectedUsageStore(root, root, {}, undefined, async (store) => store !== undefined).then(
+			(ok) => {
+				hungSettled = true;
+				return ok;
+			},
+		);
+		await secondEntered.promise;
+		await vi.advanceTimersByTimeAsync(4_999);
+		assert.equal(hungSettled, false);
+		await vi.advanceTimersByTimeAsync(1);
+		assert.equal(await hung, false, "a hung open should fall back after 5 s");
+	} finally {
+		vi.useRealTimers();
+		vi.unstubAllEnvs();
+		delete (globalThis as Record<symbol, unknown>)[gateSymbol];
+		removeTempDirectory(root);
+	}
+});
+
+test("offline loadAccountUsage waits past 1 second for a slow storage lookup (#6849)", async () => {
+	const f = await fixture();
+	const { credentials, runtime } = await f.openRuntime();
+	vi.stubEnv("ATOMIC_OFFLINE", "1");
+	const loginId = randomUUID();
+	await credentials.modify("anthropic", async (current) => current && { ...current, usageObservationId: loginId });
+	await f.store.initialize();
+	const prime = await loadAccountUsage(runtime, "anthropic");
+	assert.equal(prime.status, "unavailable");
+	const originalRead = f.store.read.bind(f.store);
+	const keyRows = await f.db.all("SELECT account_key FROM session_usage_observations");
+	assert.equal(keyRows.length, 0);
+	const capturedKey = Promise.withResolvers<string>();
+	const captureSpy = vi.spyOn(f.store, "read").mockImplementationOnce(async (key) => {
+		capturedKey.resolve(key);
+		return originalRead(key);
+	});
+	await loadAccountUsage(runtime, "anthropic");
+	captureSpy.mockRestore();
+	const accountKey = await capturedKey.promise;
+	await f.store.write(accountKey, observedUsage);
+
+	const readEntered = Promise.withResolvers<void>();
+	const slowRead = vi.spyOn(f.store, "read").mockImplementation(async (key) => {
+		readEntered.resolve();
+		await new Promise((resolve) => setTimeout(resolve, 1_500));
+		return originalRead(key);
+	});
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+	try {
+		const loading = loadAccountUsage(runtime, "anthropic");
+		await readEntered.promise;
+		await vi.advanceTimersByTimeAsync(1_500);
+		const usage = await loading;
+		assert.equal(usage.status, "ready");
+		assert.equal(usage.source, "stored");
+		assert.equal(usage.windows[0]?.usedPercent, 37);
+	} finally {
+		vi.useRealTimers();
+		vi.unstubAllEnvs();
+		slowRead.mockRestore();
+		await f.close();
+	}
+});
+
+test("online loadAccountUsage caps hung storage so live fetches still succeed (#6849)", async () => {
+	const f = await fixture();
+	const { credentials, runtime } = await f.openRuntime();
+	vi.stubEnv("ATOMIC_OFFLINE", "0");
+	await credentials.modify(
+		"anthropic",
+		async (current) => current && { ...current, usageObservationId: randomUUID() },
+	);
+	let onRead = () => {};
+	let onWrite = () => {};
+	const hungRead = vi.spyOn(f.store, "read").mockImplementation(() => {
+		onRead();
+		return new Promise(() => {});
+	});
+	const hungWrite = vi.spyOn(f.store, "write").mockImplementation(() => {
+		onWrite();
+		return new Promise(() => {});
+	});
+	const fastFetch = Object.assign(
+		async () => Response.json({ seven_day: { utilization: 42, resets_at: null } }),
+		fetch,
+	);
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+	try {
+		// Default 5 s live budget: hung read (2 s cap) + hung persist (1 s cap) still leave room for the live fetch.
+		const read1 = Promise.withResolvers<void>();
+		const write1 = Promise.withResolvers<void>();
+		onRead = () => read1.resolve();
+		onWrite = () => write1.resolve();
+		const defaultCall = loadAccountUsage(runtime, "anthropic", undefined, { maxAgeMs: 0, fetch: fastFetch });
+		await read1.promise;
+		await vi.advanceTimersByTimeAsync(2_000);
+		await write1.promise;
+		await vi.advanceTimersByTimeAsync(1_000);
+		const defaultUsage = await defaultCall;
+		assert.equal(defaultUsage.status, "ready", JSON.stringify(defaultUsage));
+		assert.equal(defaultUsage.source, "live");
+		assert.equal(defaultUsage.windows[0]?.usedPercent, 42);
+
+		// Tight 800 ms live budget: hung read (320 ms cap) + hung write (160 ms cap) still leave room for the live fetch.
+		const read2 = Promise.withResolvers<void>();
+		const write2 = Promise.withResolvers<void>();
+		onRead = () => read2.resolve();
+		onWrite = () => write2.resolve();
+		const tightCall = loadAccountUsage(runtime, "anthropic", undefined, {
+			maxAgeMs: 0,
+			timeoutMs: 800,
+			fetch: fastFetch,
+		});
+		await read2.promise;
+		await vi.advanceTimersByTimeAsync(320);
+		await write2.promise;
+		await vi.advanceTimersByTimeAsync(160);
+		const tightUsage = await tightCall;
+		assert.equal(tightUsage.status, "ready", JSON.stringify(tightUsage));
+		assert.equal(tightUsage.source, "live");
+		assert.equal(tightUsage.windows[0]?.usedPercent, 42);
+	} finally {
+		vi.useRealTimers();
+		vi.unstubAllEnvs();
+		hungRead.mockRestore();
+		hungWrite.mockRestore();
 		await f.close();
 	}
 });
