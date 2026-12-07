@@ -22,6 +22,8 @@ const sameFile = vi.hoisted(() => ({
 	root: undefined as string | undefined,
 	/** While set, the length of every positional read through a handle, and whether any handle read a file whole. */
 	reads: undefined as { lengths: number[]; whole: boolean } | undefined,
+	/** While set, the path of every file opened. */
+	opened: undefined as string[] | undefined,
 }));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -50,6 +52,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 			asOneFile(args[0], await actual.lstat(...args))) as typeof actual.lstat,
 		open: (async (...args: Parameters<typeof actual.open>) => {
 			const handle = await actual.open(...args);
+			sameFile.opened?.push(String(args[0]));
 			const statOf = handle.stat.bind(handle);
 			handle.stat = (async (...statArgs: Parameters<typeof handle.stat>) =>
 				asOneFile(args[0], await statOf(...statArgs))) as typeof handle.stat;
@@ -93,6 +96,7 @@ beforeEach(async () => {
 afterEach(async () => {
 	sameFile.root = undefined;
 	sameFile.reads = undefined;
+	sameFile.opened = undefined;
 	await rm(tempDir, { recursive: true, force: true });
 });
 
@@ -187,6 +191,27 @@ describe("local snapshot store versions", () => {
 		assert.equal(sameFile.reads.whole, false, "the object was read whole");
 		assert.ok(sameFile.reads.lengths.length >= 17, `read in ${sameFile.reads.lengths.length} pieces`);
 		assert.ok(Math.max(...sameFile.reads.lengths) <= 1024 * 1024, "a read asked for more than 1 MiB");
+	});
+
+	it("read only the objects a page returns", async () => {
+		const root = join(tempDir, "store");
+		const store = new LocalSnapshotObjectStore(root);
+		for (const name of ["a", "b", "c"]) {
+			const bytes = new TextEncoder().encode(JSON.stringify({ name }));
+			await store.putIfAbsent(`manifests/${name}.json`, bytes, { sha256: sha256(bytes), size: bytes.byteLength });
+		}
+		sameFile.opened = [];
+		const page = await store.listPage("manifests/", { pageSize: 1 });
+		assert.deepEqual(
+			page.objects.map((object) => object.key),
+			["manifests/a.json"],
+		);
+		assert.equal(page.nextCursor, "manifests/a.json");
+		assert.deepEqual(
+			sameFile.opened.map((path) => path.slice(path.lastIndexOf("manifests"))),
+			[join("manifests", "a.json")],
+		);
+		await assert.rejects(store.listPage("manifests/", { pageSize: 1, signal: AbortSignal.abort() }));
 	});
 
 	it.skipIf(process.platform === "win32")(

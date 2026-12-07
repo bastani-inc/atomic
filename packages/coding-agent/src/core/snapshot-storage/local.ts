@@ -129,6 +129,7 @@ function localVersion(key: string, st: LocalFileStat, contentSha256: string | un
 async function readLocalVersion(
 	key: string,
 	path: string,
+	signal?: AbortSignal,
 ): Promise<{ readonly st: LocalFileStat; readonly etag: string } | undefined> {
 	for (let attempt = 0; attempt < 3; attempt += 1) {
 		const found = await lstat(path, { bigint: true }).catch((error: unknown) => {
@@ -150,6 +151,7 @@ async function readLocalVersion(
 			const hash = createHash("sha256");
 			const buffer = Buffer.alloc(VERSION_HASH_READ_BYTES);
 			for (let position = 0; ; ) {
+				signal?.throwIfAborted();
 				const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
 				if (bytesRead === 0) break;
 				hash.update(buffer.subarray(0, bytesRead));
@@ -634,7 +636,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		options?.signal?.throwIfAborted();
 		const target = await this.resolveConfinedPath(key);
 		try {
-			const read = await readLocalVersion(key, target);
+			const read = await readLocalVersion(key, target, options?.signal);
 			if (read === undefined) return undefined;
 			const { st, etag } = read;
 			return {
@@ -764,7 +766,8 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		const root = await this.ensureRoot();
 		const pageSize = Math.max(1, options?.pageSize ?? DEFAULT_PAGE_SIZE);
 		const cursor = options?.cursor;
-		const allKeys: SnapshotObjectMeta[] = [];
+		// The files under the prefix, by key; only the ones a page returns are read for their versions.
+		const files: { readonly key: string; readonly path: string }[] = [];
 
 		const walk = async (dir: string, relBase: string): Promise<void> => {
 			options?.signal?.throwIfAborted();
@@ -789,24 +792,29 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 				} else if (entry.isFile()) {
 					if (cleanPrefix !== "" && !relKey.startsWith(cleanPrefix)) continue;
 					if (cursor !== undefined && relKey <= cursor) continue;
-					const read = await readLocalVersion(relKey, join(dir, entry.name));
-					if (read !== undefined) {
-						allKeys.push({
-							key: relKey,
-							size: Number(read.st.size),
-							lastModified: read.st.mtime,
-							etag: read.etag,
-							sha256: sha256FromDataObjectKey(relKey),
-						});
-					}
+					files.push({ key: relKey, path: join(dir, entry.name) });
 				}
 			}
 		};
 
 		await walk(root, "");
-		allKeys.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-		const page = allKeys.slice(0, pageSize);
-		const hasMore = allKeys.length > pageSize;
+		files.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+		const page: SnapshotObjectMeta[] = [];
+		let next = 0;
+		for (; next < files.length && page.length < pageSize; next += 1) {
+			const file = files[next]!;
+			// A file gone or replaced by something else since the folder was read isn't an object.
+			const read = await readLocalVersion(file.key, file.path, options?.signal);
+			if (read === undefined) continue;
+			page.push({
+				key: file.key,
+				size: Number(read.st.size),
+				lastModified: read.st.mtime,
+				etag: read.etag,
+				sha256: sha256FromDataObjectKey(file.key),
+			});
+		}
+		const hasMore = next < files.length;
 		return {
 			objects: page,
 			nextCursor: hasMore ? page.at(-1)?.key : undefined,
