@@ -30,12 +30,14 @@ The first sections list changes that give the same rows, the same writes and the
   - the insert, which is the relink itself;
   - the fork statement, which is the second statement of a forked session's relink anyway, and writes no row for a session without segments.
 - `relinkSessionEntries`: changing `link.parent_id !== null` to `true` can't change behaviour. A link without a parent puts a `null` key in the in-memory map of counts, which no link reads, because an entry id is never null.
+- `linkThrough`: changing `first?.seq` to `first.seq`, or `first?.seq === undefined` to `false`, can't change behaviour. The statement is an aggregate (`min`) without `GROUP BY`, so it always answers exactly one row, and `first` is never undefined.
 
 ## The anchored index on PostgreSQL
 
 - `sessionLinksState`: dropping `value === true ||` can't change behaviour, because `Number(true)` is 1, so `Number(value) === 1` alone answers the same for booleans and numbers.
 - `checkHotSessionLinks`: changing `found === undefined` to `false` can't change behaviour. The check runs only after the store created the links table or found it in the catalog, so the table's state is never undefined there.
 - `ensureHotSessionLinks`: changing `database.readOnly === true` to `false` can't change behaviour, because `ensureSessionEntryLinksSchema`, its only caller, returns first for a read-only database.
+- `ensureHotSessionLinks`, `forget`: changing `hotSessionLinksChecks.get(key) === made` to `true` can't change behaviour. Only `forget` removes an entry, and a check is made only for a key with no entry, so when a check's `forget` runs, the entry is still that check's.
 
 ## Same rows, more writes
 
@@ -43,3 +45,11 @@ These changes leave every link as it was, but write a row again with the values 
 
 - `relinkSessionEntries`: changing `Number(link.children) !== children` to `true` updates every relinked row's count of children, including a count that is already right.
 - `linkThrough`: changing `first?.seq === null || first?.seq === undefined` to `&&` relinks, from seq 0, a session whose rows through `seq` are all linked. Each row it writes gets the values it holds, and the forks it relinks get theirs.
+
+## Same schema, more DDL
+
+These changes in the setup that runs when the catalog lacks a links object (`buildStatements`, `schemaSetup`) issue a statement for an object that already exists. On SQLite every such statement is `CREATE … IF NOT EXISTS` or `DROP … IF EXISTS`, so nothing changes. On PostgreSQL that setup runs only when the ledger has no record of it, and each trigger comes back with `CREATE OR REPLACE` and the same definition. It is the same schema, but the trigger's DDL takes a lock on the entries table. A test could tell them apart only by watching the DDL.
+
+- `buildStatements`: changing `!existingTables.has(t.sources)` to `true`.
+- `buildStatements`: changing `!existingObjects.has(…)` to `true` for any of the three triggers, or the trigger's name in it to `""`.
+- `schemaSetup`: changing `found.has(legacyTrigger)` to `true` adds `DROP TRIGGER IF EXISTS` for a trigger that isn't there.
