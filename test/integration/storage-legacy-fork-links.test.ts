@@ -101,24 +101,28 @@ let plainSessions = 0;
 
 /**
  * The links a save of `entries` row by row writes, as a plain session of its own holds them, against `id`'s links at
- * the seqs it stores: entry, parent, anchor and break equal, and each count of children follows the rule.
+ * the seqs it stores, through `linkedThrough` when given (rows after it keep no link): entry, parent, anchor and break
+ * equal, and each count of children follows the rule.
  */
 async function assertLinkedAsSaved(
 	database: SqliteDatabase,
 	prefix: string,
 	store: SqlSessionStore,
 	id: string,
+	linkedThrough = Number.POSITIVE_INFINITY,
 ): Promise<void> {
 	const { entries } = await store.load(id);
 	const plain = `plain-${id}-${++plainSessions}`;
 	await store.create(sessionHeader(plain), entries);
 	const expected = await linksOf(database, prefix, plain);
 	const actual = await linksOf(database, prefix, id);
-	const stored = [...(await storedSeqs(database, prefix, id))].sort((a, b) => a - b);
+	const stored = [...(await storedSeqs(database, prefix, id))]
+		.filter((seq) => seq <= linkedThrough)
+		.sort((a, b) => a - b);
 	assert.deepEqual(
 		[...actual.keys()].sort((a, b) => a - b),
 		stored,
-		`${id}: one link per stored row`,
+		`${id}: one link per stored row${linkedThrough === Number.POSITIVE_INFINITY ? "" : ` through seq ${linkedThrough}`}`,
 	);
 	for (const seq of stored) {
 		const { children: _actual, ...link } = actual.get(seq)!;
@@ -139,18 +143,18 @@ function chain(tag: string, count: number, after: SessionEntry | null): SessionE
 }
 
 /**
- * A session whose rows an older build stored without links, from `unlinkedFrom` through `unlinkedTo`, and a fork that
- * reads them through a segment and stores a row after them. Another fork, which an older writer leaves with segments
- * and a row it stores itself, is written last: checking its links finds that row broken, links it again, and links the
- * rows its segments read first.
+ * A session of six rows, whose rows an older build stored without links from `unlinkedFrom` through `unlinkedTo`, and a
+ * fork that reads its first five rows through a segment and stores a row under the first unlinked one. Another fork,
+ * which an older writer leaves with segments for the first `legacyShares` rows and two rows it stores itself, is
+ * written last: checking its links finds a stored row broken, links it again, and links the rows its segments read
+ * first. Linking those rows links each fork reading them again. Resolves with the session's last linked seq.
  */
 async function forksOfUnlinkedRows(
 	database: SqliteDatabase,
 	prefix: string,
-	unlinkedFrom: number,
-	unlinkedTo: number,
-	checked: readonly string[],
+	options: { unlinkedFrom: number; unlinkedTo: number; legacyShares: number; rootLinkedThrough?: number },
 ): Promise<void> {
+	const { unlinkedFrom, unlinkedTo, legacyShares, rootLinkedThrough } = options;
 	const store = await SqlSessionStore.open(database, { prefix });
 	try {
 		const rootEntries = chain("root", 6, null);
@@ -184,10 +188,12 @@ async function forksOfUnlinkedRows(
 		await store.append("reader", [messageEntry("reader", rootEntries[unlinkedFrom - 1]!.id)], {
 			expectSeq: reader.lastSeq,
 		});
+		const shared = rootEntries.slice(0, legacyShares);
 		const linked = messageEntry("legacy", rootEntries[1]!.id);
-		const unlinked = messageEntry("legacy", rootEntries[5]!.id);
-		await seedLegacyHistory(database, prefix, store, "legacy", [...rootEntries, linked, unlinked], { donor: "root" });
-		for (const id of checked) await assertLinkedAsSaved(database, prefix, store, id);
+		const unlinked = messageEntry("legacy", shared.at(-1)!.id);
+		await seedLegacyHistory(database, prefix, store, "legacy", [...shared, linked, unlinked], { donor: "root" });
+		await assertLinkedAsSaved(database, prefix, store, "root", rootLinkedThrough);
+		for (const id of ["reader", "legacy"]) await assertLinkedAsSaved(database, prefix, store, id);
 	} finally {
 		await store.close();
 	}
@@ -221,12 +227,23 @@ for (const backend of storageBackends.filter((candidate) => ["SQLite file", "Pos
 
 		test("rows an older build left without links are linked before a fork reading them links its own rows, and each fork reading them is linked again (#6560)", () =>
 			withScope(backend, (database, prefix) =>
-				forksOfUnlinkedRows(database, prefix, 3, 6, ["root", "reader", "legacy"]),
+				forksOfUnlinkedRows(database, prefix, { unlinkedFrom: 3, unlinkedTo: 6, legacyShares: 6 }),
+			));
+
+		test("rows left without links are linked only through the last row a fork reads, and each fork reading them is linked again (#6560)", () =>
+			withScope(backend, (database, prefix) =>
+				forksOfUnlinkedRows(database, prefix, {
+					unlinkedFrom: 3,
+					unlinkedTo: 6,
+					legacyShares: 4,
+					// The reader reads through seq 5; nothing reads seq 6, which keeps no link.
+					rootLinkedThrough: 5,
+				}),
 			));
 
 		test("a session's unlinked row with linked rows after it is linked again from that row, and so is each fork reading it (#6560)", () =>
 			withScope(backend, (database, prefix) =>
-				forksOfUnlinkedRows(database, prefix, 3, 3, ["root", "reader", "legacy"]),
+				forksOfUnlinkedRows(database, prefix, { unlinkedFrom: 3, unlinkedTo: 3, legacyShares: 6 }),
 			));
 
 		for (const ranges of [false, true])

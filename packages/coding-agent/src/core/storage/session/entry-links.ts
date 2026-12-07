@@ -383,22 +383,32 @@ export function sessionEntryLinks(prefix: string, dialect: StorageDialect, forkS
 			seq,
 		);
 		for (const segment of pending) await linkThrough(executor, segment.source_id, Number(segment.to_seq));
-		const first = await executor.get<SqliteRow & { seq: number | null }>(
-			`SELECT min(e.seq) AS seq FROM ${entries} AS e WHERE e.session_id = ? AND e.seq <= ? AND NOT EXISTS (SELECT 1 FROM ${t.sessionLinks} AS l WHERE l.session_id = e.session_id AND l.seq = e.seq)`,
+		const first = await executor.get<SqliteRow & { seq: number | null; later: number }>(
+			`SELECT f.seq, CASE WHEN EXISTS (SELECT 1 FROM ${t.sessionLinks} AS l WHERE l.session_id = ? AND l.seq > f.seq) THEN 1 ELSE 0 END AS later
+			FROM (SELECT min(e.seq) AS seq FROM ${entries} AS e WHERE e.session_id = ? AND e.seq <= ? AND NOT EXISTS (SELECT 1 FROM ${t.sessionLinks} AS l WHERE l.session_id = e.session_id AND l.seq = e.seq)) AS f`,
+			sessionId,
 			sessionId,
 			seq,
 		);
 		if (first?.seq === null || first?.seq === undefined) return;
-		await relinkFrom(executor, sessionId, Number(first.seq));
+		if (Number(first.later) === 1) {
+			await relinkFrom(executor, sessionId, Number(first.seq));
+			return;
+		}
+		const rows = await executor.all<SqliteRow & { id: number }>(
+			`SELECT ${dialect.rowOrder()} AS id FROM ${entries} WHERE session_id = ? AND seq >= ? AND seq <= ? ORDER BY seq`,
+			sessionId,
+			Number(first.seq),
+			seq,
+		);
+		await runInOrder(
+			executor,
+			rows.flatMap(({ id }) => allRowwise.map((sql) => ({ sql, params: [id] }))),
+		);
+		await relinkReaders(executor, sessionId, Number(first.seq));
 	};
 
-	const relinkFrom = async (executor: SqliteExecutor, sessionId: string, fromSeq: number): Promise<void> => {
-		const pending = await executor.all<SqliteRow & { source_id: string; to_seq: number }>(
-			`SELECT seg.source_id, seg.to_seq FROM ${forkSegments} AS seg WHERE seg.session_id = ? AND NOT EXISTS (SELECT 1 FROM ${t.sessionLinks} AS l WHERE l.session_id = seg.source_id AND l.seq = seg.to_seq) ORDER BY seg.base_seq`,
-			sessionId,
-		);
-		for (const segment of pending) await linkThrough(executor, segment.source_id, Number(segment.to_seq));
-		await relinkSessionEntries(executor, sessionId, fromSeq);
+	const relinkReaders = async (executor: SqliteExecutor, sessionId: string, fromSeq: number): Promise<void> => {
 		const readers = await executor.all<SqliteRow & { session_id: string; first: number }>(
 			`SELECT seg.session_id, min(seg.base_seq + 1 + CASE WHEN seg.from_seq < ? THEN ? - seg.from_seq ELSE 0 END) AS first
 			FROM ${forkSegments} AS seg WHERE seg.source_id = ? AND seg.to_seq >= ? GROUP BY seg.session_id ORDER BY seg.session_id`,
@@ -415,6 +425,16 @@ export function sessionEntryLinks(prefix: string, dialect: StorageDialect, forkS
 			);
 			if (hasLinked !== undefined) await relinkFrom(executor, reader.session_id, Number(reader.first));
 		}
+	};
+
+	const relinkFrom = async (executor: SqliteExecutor, sessionId: string, fromSeq: number): Promise<void> => {
+		const pending = await executor.all<SqliteRow & { source_id: string; to_seq: number }>(
+			`SELECT seg.source_id, seg.to_seq FROM ${forkSegments} AS seg WHERE seg.session_id = ? AND NOT EXISTS (SELECT 1 FROM ${t.sessionLinks} AS l WHERE l.session_id = seg.source_id AND l.seq = seg.to_seq) ORDER BY seg.base_seq`,
+			sessionId,
+		);
+		for (const segment of pending) await linkThrough(executor, segment.source_id, Number(segment.to_seq));
+		await relinkSessionEntries(executor, sessionId, fromSeq);
+		await relinkReaders(executor, sessionId, fromSeq);
 	};
 
 	const checkTables = { links: t.sessionLinks, segments: forkSegments };
