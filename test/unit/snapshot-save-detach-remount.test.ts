@@ -87,7 +87,9 @@ afterEach(() => {
  * A mount hook shaped like the built-in Linux one (it can pause the worktree) that keeps the image in a plain file
  * and records which folders are "mounted".
  */
-function fakeMounts(options: { readonly checkpoint?: boolean; readonly reportsImage?: boolean } = {}) {
+function fakeMounts(
+	options: { readonly checkpoint?: boolean; readonly reportsImage?: boolean; readonly noMountQuery?: boolean } = {},
+) {
 	const mounted = new Set<string>();
 	/** The image mounted at each folder. */
 	const images = new Map<string, string>();
@@ -142,6 +144,7 @@ function fakeMounts(options: { readonly checkpoint?: boolean; readonly reportsIm
 			calls.push("thaw");
 		},
 	};
+	if (options.noMountQuery) delete controller.isMounted;
 	if (options.reportsImage) {
 		controller.mountedImagePath = async (mountPoint) =>
 			mounted.has(mountPoint) ? images.get(mountPoint) : undefined;
@@ -710,6 +713,95 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 
 			assert.ok(saved?.success, JSON.stringify(saved));
 			assert.deepEqual(mock.calls.slice(before), ["pause git", "unmount", "mount", "resume git"]);
+		} finally {
+			await dispose();
+		}
+	});
+
+	test("a quit while an RPC save detaches the worktree leaves the engine out of it", async (context) => {
+		const mock = fakeMounts();
+		const { cwd, edit, quickCopy, root, snapshots, agentDir } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		const { handler, dispose } = await rpcSession({ root, cwd, agentDir, snapshots, calls: mock.calls });
+		let detach = () => {};
+		try {
+			engine.child = true;
+			process.chdir(cwd);
+			const left = await handler({ id: "l", type: "leave_worktree_folder" } as never);
+			assert.deepEqual((left as { readonly data?: unknown } | undefined)?.data, { left: true });
+			edit(8192, 0xf1);
+			mock.unmountWaits.next = new Promise<void>((resolve) => {
+				detach = resolve;
+			});
+			const before = mock.calls.length;
+			const saving = handler({ id: "s", type: "save_snapshot" } as never).catch(() => undefined);
+			await vi.waitFor(() => assert.ok(mock.calls.slice(before).includes("unmount")));
+
+			// The person quits while the save is detaching the worktree: the engine can't get back in meanwhile.
+			const quitting = dispose();
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			assert.equal(process.cwd(), dirname(cwd));
+			detach();
+			await quitting;
+			await saving;
+			assert.equal(process.cwd(), dirname(cwd));
+		} finally {
+			detach();
+			await dispose();
+		}
+	});
+
+	test("an RPC save with a controller that can't say what is mounted stops git watching for the detach, and starts it again when the save worked", async (context) => {
+		const mock = fakeMounts({ noMountQuery: true });
+		const { cwd, edit, quickCopy, root, snapshots, agentDir } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		const { handler, dispose } = await rpcSession({ root, cwd, agentDir, snapshots, calls: mock.calls });
+		try {
+			edit(8192, 0xf2);
+			let before = mock.calls.length;
+			const saved = await handler({ id: "s", type: "save_snapshot" } as never);
+
+			assert.ok(saved?.success, JSON.stringify(saved));
+			assert.deepEqual(mock.calls.slice(before), ["pause git", "unmount", "mount", "resume git"]);
+
+			// A save that couldn't mount it again failed: nothing says the worktree is mounted, so watching stays stopped.
+			edit(12288, 0xf3);
+			mock.mountFails.next = true;
+			before = mock.calls.length;
+			const failed = await handler({ id: "f", type: "save_snapshot" } as never);
+
+			assert.ok(failed !== undefined && !failed.success, JSON.stringify(failed));
+			assert.deepEqual(mock.calls.slice(before), ["pause git", "unmount", "mount"]);
+		} finally {
+			await dispose();
+		}
+	});
+
+	test("an RPC save with a controller that checkpoints the worktree answers without asking what is mounted", async () => {
+		const mock = fakeMounts({ checkpoint: true });
+		const { cwd, edit, root, snapshots, agentDir } = await worktree(mock.controller);
+		const { handler, dispose } = await rpcSession({ root, cwd, agentDir, snapshots, calls: mock.calls });
+		try {
+			// Once it has checkpointed the worktree, the controller never answers what is mounted.
+			const checkpoint = mock.controller.checkpoint!;
+			mock.controller.checkpoint = async (context) => {
+				const taken = await checkpoint(context);
+				mock.mountCheckWaits.next = new Promise<void>(() => {});
+				return taken;
+			};
+			edit(8192, 0xf4);
+			const before = mock.calls.length;
+
+			const saved = await Promise.race([
+				handler({ id: "s", type: "save_snapshot" } as never),
+				new Promise((resolve) => setTimeout(() => resolve("no answer"), 5_000)),
+			]);
+
+			assert.ok(
+				saved !== "no answer" && (saved as { success?: boolean } | undefined)?.success,
+				JSON.stringify(saved),
+			);
+			assert.ok(!mock.calls.slice(before).includes("pause git"), JSON.stringify(mock.calls.slice(before)));
 		} finally {
 			await dispose();
 		}

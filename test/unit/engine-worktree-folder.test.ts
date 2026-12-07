@@ -78,7 +78,8 @@ function standIn(folder: string, mounted: () => boolean = () => true): SessionWo
 		folder,
 		chain: "c",
 		saveMayDetach: true,
-		commandsMayDetach: true,
+		mayDetach: { save: true, restore: true },
+		tellsMount: true,
 		showsWorktreeImage: async () => mounted(),
 	};
 }
@@ -103,7 +104,8 @@ describe("the terminal UI's engine stepping out of the worktree for the last sav
 			folder,
 			chain: "c",
 			saveMayDetach: true,
-			commandsMayDetach: true,
+			mayDetach: { save: true, restore: true },
+			tellsMount: true,
 			showsWorktreeImage: async () => {
 				checkedFrom.push(process.cwd());
 				return true;

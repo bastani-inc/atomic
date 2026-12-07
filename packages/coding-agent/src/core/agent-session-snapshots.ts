@@ -707,12 +707,17 @@ export interface SessionWorktreeFolder {
 	 */
 	readonly saveMayDetach: boolean;
 	/**
-	 * Whether a snapshot command may detach the worktree and Atomic can tell when it is mounted again: with Atomic's own
-	 * controller on any platform (a rollback detaches it, and so does a manual save where its image folder can't make a
-	 * quick copy), or with an SDK controller that says what it has mounted. A mount helper's saves never detach the
-	 * worktree, and a restore into its slot refuses before asking it for anything.
+	 * Which snapshot commands may detach the worktree. A save may with Atomic's own controller on every platform (a
+	 * manual save where the image folder can't make a quick copy detaches it) and with an SDK controller without a
+	 * checkpoint; a restore or rollback may with Atomic's own controller or any SDK controller. A mount helper's saves
+	 * never detach the worktree, and a restore into its slot refuses before asking it for anything.
 	 */
-	readonly commandsMayDetach: boolean;
+	readonly mayDetach: { readonly save: boolean; readonly restore: boolean };
+	/**
+	 * Whether the controller can say what is mounted at the folder: Atomic's own can, an SDK controller can when it has
+	 * `mountedImagePath` or `isMounted`, and a mount helper can't.
+	 */
+	readonly tellsMount: boolean;
 	/**
 	 * Whether the worktree's own image, the one its record names when asked, is seen mounted at its folder: `false` too
 	 * when that can't be told.
@@ -750,7 +755,11 @@ export async function sessionSnapshotWorktree(session: AgentSession): Promise<Se
 				sdkController !== undefined
 					? typeof sdkController.checkpoint !== "function"
 					: !mountHelper && (process.platform === "darwin" || process.platform === "win32"),
-			commandsMayDetach:
+			mayDetach: {
+				save: sdkController !== undefined ? typeof sdkController.checkpoint !== "function" : !mountHelper,
+				restore: sdkController !== undefined || !mountHelper,
+			},
+			tellsMount:
 				sdkController !== undefined
 					? typeof sdkController.mountedImagePath === "function" || typeof sdkController.isMounted === "function"
 					: !mountHelper,

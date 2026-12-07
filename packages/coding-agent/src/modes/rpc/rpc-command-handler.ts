@@ -274,8 +274,13 @@ export function createRpcCommandHandler({
 	 * back into the worktree, nor starts watching it, while a command may be detaching it.
 	 */
 	let worktreeFolderTurn: Promise<unknown> = Promise.resolve();
+	/** Turns taken or waited for: a snapshot command, or the engine's way back into the worktree. */
+	let worktreeFolderTurns = 0;
 	const inWorktreeFolderTurn = <T>(work: () => Promise<T>): Promise<T> => {
-		const turn = worktreeFolderTurn.then(work);
+		worktreeFolderTurns += 1;
+		const turn = worktreeFolderTurn.then(work).finally(() => {
+			worktreeFolderTurns -= 1;
+		});
 		worktreeFolderTurn = turn.catch(() => {});
 		return turn;
 	};
@@ -292,6 +297,18 @@ export function createRpcCommandHandler({
 		const worktree = await sessionSnapshotWorktree(session);
 		return worktree !== undefined && (await worktree.showsWorktreeImage().catch(() => false));
 	};
+	/**
+	 * {@link seesWorktreeMounted} for a snapshot command's answer, which waits for it: `false` when the controller hasn't
+	 * answered within 10 seconds. Watching then stays stopped until a later command sees the worktree mounted.
+	 */
+	const seesWorktreeMountedSoon = (session: AgentSession): Promise<boolean> =>
+		new Promise<boolean>((resolve) => {
+			const timer = setTimeout(() => resolve(false), 10_000);
+			timer.unref?.();
+			seesWorktreeMounted(session)
+				.then(resolve, () => resolve(false))
+				.finally(() => clearTimeout(timer));
+		});
 	/**
 	 * Forgets that a snapshot command left `left`'s worktree unmounted once it is mounted again, or once the RPC process
 	 * runs another session (whose git watching is its own), and starts watching again. A snapshot command that started
@@ -319,24 +336,36 @@ export function createRpcCommandHandler({
 		remountCheck = { left, done };
 	};
 	/**
-	 * Runs a snapshot command that may detach the session's worktree (a save, rollback or fork) with the session's git
-	 * watching paused: on Windows a watch on the worktree's `.git` keeps its volume in use, so the detach would be
-	 * refused. This process's own current folder the mount controller moves out and back itself. Watching starts again
-	 * once the worktree is seen mounted, as after the save at the end of a session; a command that leaves it unmounted
-	 * leaves watching stopped until it is mounted again (see {@link resumeGitWatchingOnceRemounted}).
+	 * Runs a snapshot command that may detach the session's worktree (a save, a rollback, or a fork that saves the
+	 * worktree onto a new chain) with the session's git watching paused: on Windows a watch on the worktree's `.git` keeps
+	 * its volume in use, so the detach would be refused. This process's own current folder the mount controller moves out
+	 * and back itself. A command that can't detach the worktree with the session's controller runs as it is.
+	 *
+	 * Watching starts again once the worktree is mounted again: as the controller says, within a bound, or, with a
+	 * controller that can't say, when the command `worked` (a save or restore that can't mount the worktree again fails).
+	 * A command that leaves it unmounted leaves watching stopped until it is mounted again (see
+	 * {@link resumeGitWatchingOnceRemounted}).
 	 */
-	const withGitWatchingPaused = async <T>(session: AgentSession, work: () => Promise<T>): Promise<T> => {
+	const withGitWatchingPaused = async <T>(
+		session: AgentSession,
+		command: "save" | "restore",
+		work: () => Promise<T>,
+		worked: (result: T) => boolean = () => true,
+	): Promise<T> => {
 		const worktree = gitWatching !== undefined ? await sessionSnapshotWorktree(session) : undefined;
-		if (worktree === undefined || !worktree.commandsMayDetach) return await work();
+		if (worktree === undefined || !worktree.mayDetach[command]) return await work();
 		return await inWorktreeFolderTurn(async () => {
 			gitWatching?.pause();
 			// Until this command ends, it alone decides when watching starts again.
 			snapshotCommandsPausing += 1;
 			unmountedWithGitWatchingPaused = undefined;
+			let succeeded = false;
 			try {
-				return await work();
+				const result = await work();
+				succeeded = worked(result);
+				return result;
 			} finally {
-				const mounted = await seesWorktreeMounted(session);
+				const mounted = worktree.tellsMount ? await seesWorktreeMountedSoon(session) : succeeded;
 				if (!mounted) unmountedWithGitWatchingPaused = { session };
 				snapshotCommandsPausing -= 1;
 				resumeGitWatchingIfFree();
@@ -533,11 +562,12 @@ export function createRpcCommandHandler({
 				// of extensions the person added only if the engine then gets back into the worktree it sees mounted: they'd
 				// run from the folder that holds it.
 				if (left && worktree !== undefined) {
-					withholdAddedQuitHooks(
-						session,
-						worktree,
-						async () => (await returnToWorktreeFolder({ checkMount: true })) === "back",
-					);
+					withholdAddedQuitHooks(session, worktree, async () => {
+						// A quit can't wait for a snapshot command that may be detaching the worktree, or one waiting to: the
+						// engine then stays out, and the hooks stay withheld.
+						if (worktreeFolderTurns > 0) return false;
+						return (await inWorktreeFolderTurn(() => returnToWorktreeFolder({ checkMount: true }))) === "back";
+					});
 				}
 				return createRpcSuccessResponse(id, command.type, { left });
 			}
@@ -1170,12 +1200,16 @@ export function createRpcCommandHandler({
 				if (command.newChain !== undefined && typeof command.newChain !== "boolean") {
 					return createRpcErrorResponse(id, "save_snapshot", "Invalid newChain option: expected boolean.");
 				}
-				const report = await withGitWatchingPaused(session, () =>
-					session.snapshots.save({
-						reason,
-						stopBackgroundWork: command.stopBackgroundWork,
-						newChain: command.newChain,
-					}),
+				const report = await withGitWatchingPaused(
+					session,
+					"save",
+					() =>
+						session.snapshots.save({
+							reason,
+							stopBackgroundWork: command.stopBackgroundWork,
+							newChain: command.newChain,
+						}),
+					(saved) => saved.saved,
 				);
 				if (!report.saved && report.error) {
 					return createRpcErrorResponse(id, "save_snapshot", report.error.message, report.error);
@@ -1204,7 +1238,7 @@ export function createRpcCommandHandler({
 			case "rollback_snapshot": {
 				try {
 					const sdkOptions = (session as unknown as { _snapshotsOptions?: SnapshotSdkOptions })._snapshotsOptions;
-					const report = await withGitWatchingPaused(session, () =>
+					const report = await withGitWatchingPaused(session, "restore", () =>
 						rollbackSnapshotInternal({
 							cwd: runtimeHost.services.cwd,
 							chain: command.chain,
@@ -1228,7 +1262,7 @@ export function createRpcCommandHandler({
 			case "fork_snapshot": {
 				try {
 					const sdkOptions = (session as unknown as { _snapshotsOptions?: SnapshotSdkOptions })._snapshotsOptions;
-					const report = await withGitWatchingPaused(session, () =>
+					const fork = () =>
 						forkSnapshotInternal({
 							...(command.fromChain !== undefined ? { fromChain: command.fromChain } : {}),
 							// Without `fromChain` or `newChain`, a fork copies a generation of the session's chain, read from
@@ -1244,8 +1278,13 @@ export function createRpcCommandHandler({
 							agentDir: runtimeHost.services.agentDir,
 							...(sdkOptions !== undefined ? { snapshots: sdkOptions } : {}),
 							rpc: rpcSnapshotsOverride,
-						}),
-					);
+						});
+					// Only a fork onto a new chain works in the session's folder: it saves the worktree, or restores the
+					// stored generation `fromChain` names into it.
+					const report =
+						command.newChain === true
+							? await withGitWatchingPaused(session, command.fromChain === undefined ? "save" : "restore", fork)
+							: await fork();
 					return createRpcSuccessResponse(id, "fork_snapshot", report);
 				} catch (error) {
 					return createRpcErrorResponse(id, "fork_snapshot", formatRpcErrorMessage(error), error);
