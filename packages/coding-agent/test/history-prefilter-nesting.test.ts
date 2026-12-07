@@ -236,12 +236,17 @@ describe("history search prefilter flattening and query-shape fallback", () => {
 						},
 					});
 					probes = 0;
-					const rows = raw.prepare(stmt.sql).all(...(stmt.params as never[]));
+					const rows = raw.prepare(stmt.sql).all(...(stmt.params as never[])) as { walked: number }[];
 					assert.equal(rows.length, limit + 1);
 					assert.equal(
 						probes,
 						limit + 1,
 						`listed=${listed} limit=${limit}: expected ${limit + 1} predicate evaluations, got ${probes}`,
+					);
+					assert.equal(
+						Number(rows[0]!.walked),
+						limit + 1,
+						`listed=${listed} limit=${limit}: expected ${limit + 1} walked rows, got ${rows[0]!.walked}`,
 					);
 				}
 			}
