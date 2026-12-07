@@ -585,6 +585,40 @@ describe("adopting a prewarmed engine child", () => {
 		);
 	});
 
+	// The host's startup runs long synchronous stretches (module evaluation) while the child announces. A readiness line
+	// that reached the pipe while the host was busy past its whole wait was left unread: the expired wait settled before
+	// the host read its child's stdout, and the host discarded a ready child and started a second engine.
+	test("waitForPrewarmedEngineReady counts a readiness line that arrived while the host was busy past its wait", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "atomic-prewarm-busyhost-"));
+		tempDirs.push(dir);
+		const script = join(dir, "announces.mjs");
+		const announced = join(dir, "announced");
+		writeFileSync(
+			script,
+			`import { renameSync, writeFileSync } from "node:fs";\n` +
+				`const flag = process.argv.slice(2).find((a) => a.startsWith("${INTERACTIVE_ENGINE_PREWARM_HANDOFF_FLAG}="));\n` +
+				`const nonce = flag ? flag.slice(flag.indexOf("=") + 1) : "";\n` +
+				`process.stdout.write(JSON.stringify({ type: "prewarm_ready", nonce, build: "v1:0.0.0:busy-host", envHandoff: true }) + "\\n", () => {\n` +
+				`  writeFileSync(${JSON.stringify(`${announced}.tmp`)}, String(process.pid));\n` +
+				`  renameSync(${JSON.stringify(`${announced}.tmp`)}, ${JSON.stringify(announced)});\n` +
+				`});\n` +
+				`process.stdin.resume();\n`,
+		);
+		const prewarmed = standIn(script);
+		prewarmInteractiveEngine([], { host: terminal, launch: prewarmed, buildIdentity: "v1:0.0.0:busy-host" });
+		// Busy without turning the event loop, as a host evaluating its modules is, until the child has announced.
+		const deadline = performance.now() + ENGINE_START_OR_EXIT_WAIT_MS;
+		while (!existsSync(announced)) assert.ok(performance.now() < deadline, "the child never announced");
+		const waited = waitForPrewarmedEngineReady(10);
+		// Still busy when the wait runs out.
+		const busyUntil = performance.now() + 50;
+		while (performance.now() < busyUntil);
+		await waited;
+		const child = adoptPrewarmedEngine({ ...prewarmed, env: { ...prewarmed.env } }, ["--mode", "rpc"]);
+		assert.ok(child, "the host adopted the child that announced while it was busy");
+		children.push(child);
+	});
+
 	// The host's environment may change between the prewarm at its first line and the engine it settles on. A child
 	// started with any other value of any variable must not run as its engine.
 	test("stops, and adopts nothing, a child prewarmed with another value of one environment variable", async () => {
