@@ -479,6 +479,16 @@ describe("keeping an open's notice in the transcript once", () => {
 		assert.equal((await keptLines(ws, file)).length, 1);
 	});
 
+	test("a new session keeps the notice of its first open", async () => {
+		const ws = workspace("atomic-notice-kept-new-");
+		stand.elsewhere = null;
+		const sessionManager = await SessionManager.create(ws.cwd, ws.sessionDir);
+		await openSaved(ws, sessionManager);
+		const file = sessionManager.getSessionFile();
+		assert.ok(file !== undefined);
+		assert.equal((await keptLines(ws, file)).length, 1);
+	});
+
 	test("when the transcript's lines can't be read, the notice is kept rather than lost", async () => {
 		const ws = workspace("atomic-notice-kept-unreadable-");
 		stand.elsewhere = null;
