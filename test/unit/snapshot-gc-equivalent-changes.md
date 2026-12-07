@@ -1,8 +1,8 @@
 # Garbage collection: mutation-testing changes that can't change behaviour
 
 Mutation testing changes one piece of code at a time and checks that some test fails. This file lists, one line each,
-the changes to `packages/coding-agent/src/core/snapshot-storage/gc.ts` that no test can catch, with the reason. Most
-can't change what the collector or a save does. One changes only an exact tie no test can set up.
+the changes to `packages/coding-agent/src/core/snapshot-storage/gc.ts` that no test can catch because they can't
+change what the collector or a save does, with the reason.
 
 ## Checks whose other side never happens
 
@@ -42,7 +42,3 @@ Here is why, step by step:
 
 Adding a manifest to the reachable set is not in this list. A head can name a manifest that its pass's listing missed,
 and only the reachable set keeps what that manifest names.
-
-## A tie no test can set up
-
-- probeDeleteFence: changing `performance.now() > lockDeadlineMs` to `>=` changes only a check that ends at exactly its lock's deadline, to the millisecond of `performance.now()`. As `>`, such a check counts. As `>=`, it is reported as interrupted, and an interrupted check deletes nothing. A test can't end a check at that instant without faking `performance.now()`, which the collector's waits also read.

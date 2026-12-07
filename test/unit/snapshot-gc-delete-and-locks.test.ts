@@ -351,6 +351,32 @@ describe("garbage collection's refusals say what stopped it", () => {
 		);
 	});
 
+	test("a delete check that ends exactly at the collector's lock deadline still counts", async () => {
+		const { store } = newStore();
+		const ttlSeconds = 10;
+		const realNow = performance.now.bind(performance);
+		const started = realNow();
+		// The first read sets the lock's deadline; the read right after the check's delete is at exactly that deadline.
+		let next: number | undefined = started;
+		vi.spyOn(performance, "now").mockImplementation(() => {
+			const reading = next;
+			next = undefined;
+			return reading ?? realNow();
+		});
+		const atDeadline = withOverrides(store, {
+			deleteMany: async (targets, options) => {
+				const result = await store.deleteMany(targets, options);
+				if (targets.some((target) => typeof target !== "string" && target.key.startsWith("locks/probe-"))) {
+					assert.equal(result.skippedPrecondition.length, 1);
+					next = started + ttlSeconds * 1000;
+				}
+				return result;
+			},
+		});
+		const result = await collectSnapshotStoreGarbage(atDeadline, { graceSeconds: HOUR, lockTtlSeconds: ttlSeconds });
+		assert.equal(result.status, "collected");
+	});
+
 	test("a delete check that ended after the collector's lock expired", async () => {
 		const { store } = newStore();
 		const realNow = performance.now.bind(performance);
