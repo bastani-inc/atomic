@@ -34,8 +34,8 @@ function gitEnv(root: string): NodeJS.ProcessEnv {
 	return { ...process.env, GIT_CONFIG_GLOBAL: globalConfig, GIT_CONFIG_NOSYSTEM: "1", HOME: root };
 }
 
-function git(cwd: string, env: NodeJS.ProcessEnv, args: readonly string[]): string {
-	const res = spawnSync("git", args, { cwd, env, encoding: "utf8" });
+function git(cwd: string, env: NodeJS.ProcessEnv, args: readonly string[], input?: string): string {
+	const res = spawnSync("git", args, { cwd, env, encoding: "utf8", input });
 	if (res.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
 	return res.stdout.trim();
 }
@@ -72,6 +72,24 @@ function emptyMountedVolume(): string {
 	const dir = join(makeTempDir("atomic-checkout-dst-"), "mnt");
 	mkdirSync(dir);
 	return dir;
+}
+
+/**
+ * A bare repository whose one commit holds exactly `files` at its root, written with plumbing, so a host whose own
+ * filesystem would store two of the names as one file can still hold them.
+ */
+function makeBareRepoWithFiles(files: readonly string[]): { readonly url: string; readonly env: NodeJS.ProcessEnv } {
+	const root = makeTempDir("atomic-checkout-names-");
+	const env = gitEnv(root);
+	const bare = join(root, "names.git");
+	git(root, env, ["init", "-q", "--bare", bare]);
+	const entries = files.map(
+		(name) => `100644 blob ${git(bare, env, ["hash-object", "-w", "--stdin"], `${name}\n`)}\t${name}`,
+	);
+	const tree = git(bare, env, ["mktree"], `${entries.join("\n")}\n`);
+	git(bare, env, ["update-ref", "refs/heads/main", git(bare, env, ["commit-tree", tree, "-m", "names"])]);
+	git(bare, env, ["symbolic-ref", "HEAD", "refs/heads/main"]);
+	return { url: pathToFileURL(bare).href, env };
 }
 
 /** `env` with Git settings given the way `git -c` would, so every Git command of the checkout reads them. */
@@ -173,6 +191,30 @@ describe("which commit a base checkout takes from the remote", () => {
 		assert.deepEqual(result, { head: tagged, branch: undefined });
 		assert.equal(git(viaClone, source.env, ["rev-parse", "HEAD"]), tagged);
 		assert.equal(readFileSync(join(dir, "README.md"), "utf8"), "two\n");
+	});
+
+	test("a name that is both a branch and a tag is checked out as the branch, as git clone --branch does", async () => {
+		const source = makeSourceRepo();
+		const branchTip = git(source.bare, source.env, ["rev-parse", "main"]);
+		git(source.bare, source.env, ["update-ref", "refs/heads/shared", branchTip]);
+		git(source.bare, source.env, ["update-ref", "refs/tags/shared", source.firstCommit]);
+		const viaClone = join(source.root, "via-clone");
+		git(source.root, source.env, ["clone", "-q", "--branch", "shared", source.url, viaClone]);
+		assert.equal(git(viaClone, source.env, ["rev-parse", "HEAD"]), branchTip);
+
+		for (const originUrl of [source.url, undefined]) {
+			const dir = emptyMountedVolume();
+			const result = await checkoutBaseRepository({
+				dir,
+				repoUrl: source.url,
+				originUrl,
+				ref: "shared",
+				env: source.env,
+			});
+
+			assert.deepEqual(result, { head: branchTip, branch: "shared" }, String(originUrl));
+			assert.equal(git(dir, source.env, ["rev-parse", "HEAD"]), branchTip, String(originUrl));
+		}
 	});
 
 	test("with no origin to record, the default branch is checked out with its files, at its commit", async () => {
@@ -310,26 +352,48 @@ describe("what a base checkout refuses before Git runs", () => {
 });
 
 describe("a base checkout on a filesystem that ignores letter case", () => {
+	const ignoringCase = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv =>
+		withGitSettings(env, { "core.ignorecase": "true", "core.precomposeunicode": "false" });
+
 	test("refuses for good a tree whose paths would be one name there, and checks out one whose paths wouldn't", async () => {
-		const source = makeSourceRepo();
-		const env = withGitSettings(source.env, { "core.ignorecase": "true", "core.precomposeunicode": "false" });
+		const colliding = makeBareRepoWithFiles(["README.md", "readme.md"]);
+		const error = await refusal(
+			checkoutBaseRepository({
+				dir: emptyMountedVolume(),
+				repoUrl: colliding.url,
+				originUrl: colliding.url,
+				env: ignoringCase(colliding.env),
+			}),
+		);
+		assert.equal(error.code, "path-collision");
+		assert.equal(error.retryable, false);
+
+		const apart = makeBareRepoWithFiles(["README.md", "notes.md"]);
 		const dir = emptyMountedVolume();
+		await checkoutBaseRepository({ dir, repoUrl: apart.url, originUrl: apart.url, env: ignoringCase(apart.env) });
+		assert.deepEqual(
+			readdirSync(dir)
+				.filter((name) => name !== ".git")
+				.sort(),
+			["README.md", "notes.md"],
+		);
+	});
+});
+
+describe("a base checkout on a filesystem that keeps letter case and normalization apart", () => {
+	test.skipIf(process.platform === "win32")("checks out without listing the tree's paths first", async () => {
+		const source = makeSourceRepo();
+		const dir = emptyMountedVolume();
+		const env = gitFailingOn(
+			withGitSettings(source.env, { "core.ignorecase": "false", "core.precomposeunicode": "false" }),
+			"ls-tree",
+			"fatal: listing the tree is not expected here\n",
+		);
 
 		const result = await checkoutBaseRepository({ dir, repoUrl: source.url, originUrl: source.url, env });
 
 		assert.equal(result.branch, "main");
 		assert.equal(readFileSync(join(dir, "README.md"), "utf8"), "two\n");
-
-		const work = join(source.root, "work");
-		writeFileSync(join(work, "readme.md"), "lower\n");
-		git(work, source.env, ["add", "-A"]);
-		git(work, source.env, ["commit", "-q", "-m", "lower"]);
-		git(work, source.env, ["push", "-q", "origin", "HEAD:main"]);
-		const error = await refusal(
-			checkoutBaseRepository({ dir: emptyMountedVolume(), repoUrl: source.url, originUrl: source.url, env }),
-		);
-		assert.equal(error.code, "path-collision");
-		assert.equal(error.retryable, false);
 	});
 });
 
