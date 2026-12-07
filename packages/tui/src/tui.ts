@@ -15,7 +15,7 @@ import {
 	type TerminalColorScheme,
 	type TerminalColors,
 } from "./terminal-colors.ts";
-import { getCapabilities, isImageLine, setCellDimensions } from "./terminal-image.ts";
+import { getCapabilities, getImageLineRows, isImageLine, setCellDimensions, withoutImages } from "./terminal-image.ts";
 import {
 	extractSegments,
 	HINT_CLOSE,
@@ -536,6 +536,25 @@ const SEGMENT_RESET = "\x1b[0m\x1b]8;;\x07";
  * writing the line.
  */
 const HINT_SEGMENT_RESET = SEGMENT_RESET + HINT_CLOSE;
+
+/**
+ * An image cannot be drawn under part of an overlay: the terminal draws it over the overlay's text. Each image whose
+ * rows, or the row that holds its command, meet rows `first` to `last` is left out of the frame, while the rest of its
+ * row stays. The renderer then removes the image, and it comes back in the first frame no overlay covers it.
+ * `screenTop` is the line on the screen's top row, where an image drawn from below stops.
+ */
+function hideImagesUnder(lines: string[], first: number, last: number, screenTop: number): void {
+	for (let row = 0; row < lines.length; row++) {
+		const line = lines[row]!;
+		if (!isImageLine(line)) continue;
+		const { above, rows } = getImageLineRows(line);
+		const start = row >= screenTop ? Math.max(row - above, screenTop) : row - above;
+		const end = rows === undefined ? lines.length - 1 : start + rows - 1;
+		const coversImage = first <= end && last >= start;
+		const coversCommand = first <= row && last >= row;
+		if (coversImage || coversCommand) lines[row] = withoutImages(line);
+	}
+}
 
 /** Composite overlay content into a terminal line at a fixed column. */
 export function compositeTuiLine(
@@ -1746,6 +1765,10 @@ export abstract class TuiBase extends Container implements TUI {
 
 		// Composite each overlay
 		for (const { overlayLines, row, col, w } of rendered) {
+			if (overlayLines.length > 0) {
+				const first = viewportStart + row;
+				hideImagesUnder(result, first, first + overlayLines.length - 1, viewportStart);
+			}
 			for (let i = 0; i < overlayLines.length; i++) {
 				const idx = viewportStart + row + i;
 				if (idx >= 0 && idx < result.length) {

@@ -538,6 +538,47 @@ export function getKittyImagePlacementRows(line: string): number | undefined {
 	return controls === undefined ? undefined : readKittyImageRows(controls);
 }
 
+/** Where an image line draws, counted from its own row. */
+export interface ImageLineRows {
+	/** How many rows above its own row the image starts; the terminal stops the move at the top of the screen. */
+	above: number;
+	/** How many rows the image covers from where it starts, or undefined when its height is unknown. */
+	rows: number | undefined;
+}
+
+const KITTY_COMMANDS = /\x1b_G([^;\x1b]*);/g;
+const KITTY_DISPLAY_ACTION = /(?:^|,)a=[Tp](?:,|$)/;
+const ITERM2_ANCHOR = /(?:\x1b\[(\d+)A)?\x1b\]1337;File=([^:\x07]*)/;
+
+/**
+ * Where an image line draws. A Kitty placement starts on its own row and covers the rows it places (`r=`). An iTerm2
+ * image starts where its cursor-up prefix moves to, as `Image` writes it, and covers its `height` in cells, or the
+ * rows from there to its own row when it has the prefix and no height.
+ */
+export function getImageLineRows(line: string): ImageLineRows {
+	const iterm = ITERM2_ANCHOR.exec(line);
+	if (iterm) {
+		const above = Number(iterm[1] ?? 0);
+		const height = /(?:^|;)height=(\d+)(?:;|$)/.exec(iterm[2]!)?.[1];
+		if (height !== undefined) return { above, rows: Number(height) };
+		return { above, rows: above > 0 ? above + 1 : undefined };
+	}
+	let rows: number | undefined = 1;
+	for (const [, controls] of line.matchAll(KITTY_COMMANDS)) {
+		if (!KITTY_DISPLAY_ACTION.test(controls!)) continue;
+		const placed = readKittyImageRows(controls!);
+		rows = placed === undefined || rows === undefined ? undefined : Math.max(rows, placed);
+	}
+	return { above: 0, rows };
+}
+
+const IMAGE_COMMANDS = /\x1b_G[^\x1b]*\x1b\\|(?:\x1b\[\d+A)?\x1b\]1337;File=[^\x07\x1b]*(?:\x07|\x1b\\)/g;
+
+/** `line` without its Kitty and iTerm2 image commands, so the image is not drawn and the rest of the row is. */
+export function withoutImages(line: string): string {
+	return line.replace(IMAGE_COMMANDS, "");
+}
+
 function findKittyTransmissionEnd(line: string, command: RegExpExecArray): number | undefined {
 	let commandStart = command.index;
 	let commandControls = command[1];

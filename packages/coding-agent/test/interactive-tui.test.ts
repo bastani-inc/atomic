@@ -58,6 +58,30 @@ function pngChunk(type: string, body: Buffer): Buffer {
 	return Buffer.concat([header, body, checksum]);
 }
 
+/** The Kitty placements a terminal that keeps images on their own layer shows after `output`: [row, rows] each. */
+function kittyPlacements(output: string): number[][] {
+	let placements: { imageId: string | undefined; row: number; rows: number }[] = [];
+	let cursorRow = 0;
+	for (const match of output.matchAll(/\x1b\[(\d+);\d+H|\x1b\[H|\x1b_G([^;\x1b]*)(?:;[^\x1b]*)?\x1b\\/g)) {
+		if (match[2] === undefined) {
+			cursorRow = match[1] === undefined ? 0 : Number(match[1]) - 1;
+			continue;
+		}
+		const controls = new Map(match[2].split(",").map((control) => control.split("=", 2) as [string, string]));
+		const action = controls.get("a");
+		if (action === "T" || action === "p") {
+			placements.push({ imageId: controls.get("i"), row: cursorRow, rows: Number(controls.get("r")) });
+		} else if (action === "d") {
+			const target = controls.get("d");
+			placements =
+				target === "a" || target === "A"
+					? []
+					: placements.filter((placement) => placement.imageId !== controls.get("i"));
+		}
+	}
+	return placements.map((placement) => [placement.row, placement.rows]);
+}
+
 function createPng(width: number, height: number): Buffer {
 	const ihdr = Buffer.alloc(13);
 	ihdr.writeUInt32BE(width, 0);
@@ -442,6 +466,51 @@ describe("interactive TUI renderer", () => {
 			expect(composite.call(tui, lines, frame, terminal.columns)[row]).toBe(imageLine);
 		} finally {
 			tui.stop();
+		}
+	});
+	test("a full-screen view opened over a chat image hides the image until the view closes", async () => {
+		setCellDimensions({ widthPx: 9, heightPx: 18 });
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		const { context, terminal, tui, initPromise, resolveTheme, restoreOffline } = createProductionFullscreenContext({
+			columns: 80,
+			rows: 24,
+			transcriptLines: 2,
+		});
+		try {
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			context.documentContainer.addChild(
+				new Image(
+					createPng(90, 90).toString("base64"),
+					"image/png",
+					{ fallbackColor: (text) => text },
+					{
+						maxWidthCells: 10,
+					},
+				),
+			);
+			tui.renderNow();
+			const placed = kittyPlacements(terminal.writes.join(""));
+			expect(placed).toHaveLength(1);
+
+			const view = tui.showOverlay(
+				{
+					render: () => Array.from({ length: terminal.rows }, (_, row) => `shell output ${row}`),
+					invalidate: () => {},
+				},
+				{ anchor: "center", width: "100%", maxHeight: "100%", margin: 0 },
+			);
+			tui.renderNow();
+			expect(kittyPlacements(terminal.writes.join(""))).toEqual([]);
+
+			view.hide();
+			tui.renderNow();
+			expect(kittyPlacements(terminal.writes.join(""))).toEqual(placed);
+		} finally {
+			resolveTheme();
+			await initPromise;
+			tui.stop();
+			restoreOffline();
+			resetCapabilitiesCache();
 		}
 	});
 	test("clips a real fetch_content Kitty image at the sticky dock and reuses its upload", async () => {
