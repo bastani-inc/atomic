@@ -1,10 +1,11 @@
 /** Pinned-pi credential stores preserve an empty snapshot when their initial read fails. */
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent } from "@bastani/atomic-agent-core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { getFixtureModel } from "../../../test/helpers/catalog-model-fixtures.ts";
+import { removeTempDirectory } from "../../../test/helpers/runtime.js";
 import { AgentSession } from "../src/core/agent-session.ts";
 import { AuthStorage, type AuthStorageBackend } from "../src/core/auth-storage.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
@@ -37,11 +38,13 @@ describe("AgentSession prompt preflight after an auth-storage load failure", () 
 		delete process.env.ANTHROPIC_API_KEY;
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
 		if (savedAnthropicKey !== undefined) process.env.ANTHROPIC_API_KEY = savedAnthropicKey;
-		if (session) session.dispose();
+		// A turn longer than 250 ms starts a shell that reads the user's startup files, working in this folder, and
+		// Windows refuses to remove a folder a running process works in. dispose() stops that shell.
+		if (session) await session.dispose();
 		session = undefined;
-		if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+		if (tempDir) removeTempDirectory(tempDir);
 	});
 
 	it("reports unavailable provider authentication through the runtime", async () => {

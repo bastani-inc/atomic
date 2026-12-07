@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent } from "@bastani/atomic-agent-core";
 import type { Api, Model } from "@bastani/atomic-ai";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
+import { removeTempDirectory } from "../../../test/helpers/runtime.js";
 import { AgentSession } from "../src/core/agent-session.js";
 import { formatNoApiKeyFoundMessage } from "../src/core/auth-guidance.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
@@ -37,10 +38,12 @@ describe("an extension provider without credentials gets the built-in missing-ke
 		vi.stubEnv("CORP_KEY_API_KEY", "");
 	});
 
-	afterEach(() => {
-		for (const session of sessions.splice(0)) session.dispose();
+	afterEach(async () => {
+		// A turn longer than 250 ms starts a shell that reads the user's startup files, working in this folder, and
+		// Windows refuses to remove a folder a running process works in. dispose() stops that shell.
+		await Promise.all(sessions.splice(0).map((session) => session.dispose()));
 		vi.unstubAllEnvs();
-		rmSync(dir, { recursive: true, force: true });
+		removeTempDirectory(dir);
 	});
 
 	function sessionFor(runtime: ModelRuntime, model: Model<Api>): AgentSession {

@@ -3,12 +3,13 @@ import { getFixtureModel } from "../../../test/helpers/catalog-model-fixtures.ts
  * Tests for AgentSession concurrent prompt guard.
  */
 
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent, type AgentMessage } from "@bastani/atomic-agent-core";
 import { type AssistantMessage, createAssistantMessageEventStream, type TextContent } from "@bastani/atomic-ai/compat";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { removeTempDirectory } from "../../../test/helpers/runtime.js";
 import { AgentSession } from "../src/core/agent-session.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { convertToLlm } from "../src/core/messages.ts";
@@ -93,12 +94,10 @@ describe("AgentSession concurrent prompt guard", () => {
 	afterEach(async () => {
 		delete (globalThis as typeof globalThis & { testExtensionApi?: unknown }).testExtensionApi;
 		delete (globalThis as typeof globalThis & { testCommandRuns?: unknown }).testCommandRuns;
-		if (session) {
-			session.dispose();
-		}
-		if (tempDir && existsSync(tempDir)) {
-			rmSync(tempDir, { recursive: true });
-		}
+		// A turn longer than 250 ms starts a shell that reads the user's startup files, working in this folder, and
+		// Windows refuses to remove a folder a running process works in. dispose() stops that shell.
+		if (session) await session.dispose();
+		if (tempDir) removeTempDirectory(tempDir);
 	});
 
 	async function _createSession() {
