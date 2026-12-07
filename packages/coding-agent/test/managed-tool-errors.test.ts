@@ -52,7 +52,7 @@ describe("managed tool download errors (#4389)", () => {
 		});
 		assert.equal(
 			error.message,
-			`Could not download ripgrep: resolving the latest release at ${RELEASE_URL} did not finish within 10000ms (stopped after 10004ms) (download-timeout). Check the network connection to github.com and try again, or install ripgrep with your system package manager.`,
+			`Could not download ripgrep: resolving the latest release at ${RELEASE_URL} did not finish within 10 seconds (stopped after 11 seconds) (download-timeout). Check the network connection to github.com and try again, or install ripgrep with your system package manager.`,
 		);
 		assert.equal(
 			error.hint,

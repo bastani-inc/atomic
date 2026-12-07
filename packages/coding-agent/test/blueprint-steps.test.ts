@@ -286,7 +286,7 @@ describe("a section's steps and their logs (#4588)", () => {
 			`armed delay ${String(budget.armedDelays[0])} ms`,
 		);
 		assert.ok(typeof elapsedMs === "number" && elapsedMs >= 0, `elapsed ${String(elapsedMs)} ms`);
-		assertLogEnd(failure.outputTail, `# timed out after ${BLUEPRINT_STEP_TIMEOUT_MS} ms and was stopped`);
+		assertLogEnd(failure.outputTail, "# timed out after 3 hours and was stopped");
 		assert.deepEqual(lines(markers()), ["started"]);
 	});
 
@@ -429,7 +429,7 @@ describe("step timings (#4748)", () => {
 			typeof failure.error.fields.elapsedMs === "number" && failure.error.fields.elapsedMs >= 300,
 			`elapsed ${String(failure.error.fields.elapsedMs)} ms`,
 		);
-		assertLogEnd(failure.outputTail, "# timed out after 400 ms and was stopped");
+		assertLogEnd(failure.outputTail, "# timed out after 400 milliseconds and was stopped");
 	});
 });
 

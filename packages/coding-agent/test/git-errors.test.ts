@@ -175,7 +175,7 @@ describe("git provisioning errors (#4322)", () => {
 		const error = new GitProvisionTimeoutError({ phase: "download", timeoutMs: 600000, elapsedMs: 600012 });
 		assert.equal(
 			error.message,
-			"Git provisioning timed out: download did not finish within 600000ms (stopped after 600012ms) (provision-timeout). Check the network connection to github.com and try again, or install git 2.30.0 or newer with your system package manager (https://git-scm.com/downloads).",
+			"Git provisioning timed out: download did not finish within 10 minutes (stopped after 10m 1s) (provision-timeout). Check the network connection to github.com and try again, or install git 2.30.0 or newer with your system package manager (https://git-scm.com/downloads).",
 		);
 		assert.equal(error.name, "GitProvisionTimeoutError");
 		assert.equal(error.code, "provision-timeout");

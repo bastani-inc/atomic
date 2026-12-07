@@ -1,4 +1,5 @@
 import { promisify } from "node:util";
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { randomUUID } from "crypto";
 import {
 	chmodSync,
@@ -398,7 +399,7 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 			stuck: (error) => error as Error,
 			contended: (error, waitedMs) =>
 				Object.assign(
-					new Error(`Other processes kept saving ${path} for ${Math.round(waitedMs / 1000)} s`, {
+					new Error(`Other processes kept saving ${path} for ${formatDurationText(waitedMs)}`, {
 						cause: error,
 					}),
 					{

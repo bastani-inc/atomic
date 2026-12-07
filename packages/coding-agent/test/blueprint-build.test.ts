@@ -662,10 +662,7 @@ describe("blueprint build: failures never block and are reported (#4588)", () =>
 		);
 		assert.deepEqual(ran(), [expectedStart]);
 		assert.ok(failure.logPath !== null);
-		assert.match(
-			readFileSync(failure.logPath, "utf8"),
-			new RegExp(`timed out after ${BLUEPRINT_STEP_TIMEOUT_MS} ms`),
-		);
+		assert.match(readFileSync(failure.logPath, "utf8"), /timed out after 3 hours/);
 	});
 
 	test("a configured stepTimeoutMs enforces its wall-clock budget and records elapsed time (#4588)", async () => {
@@ -680,7 +677,7 @@ describe("blueprint build: failures never block and are reported (#4588)", () =>
 		assert.equal(failure.error.step, "hang");
 		assert.ok(failure.error.elapsedMs >= 300, `elapsed ${String(failure.error.elapsedMs)} ms`);
 		assert.ok(failure.logPath !== null);
-		assert.match(readFileSync(failure.logPath, "utf8"), /timed out after 400 ms/);
+		assert.match(readFileSync(failure.logPath, "utf8"), /timed out after 400 milliseconds/);
 	});
 
 	test("the production step timeout is 3 hours (#4588)", async () => {

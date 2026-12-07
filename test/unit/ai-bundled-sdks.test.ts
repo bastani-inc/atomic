@@ -57,9 +57,11 @@ builtTest(
 			`expected 0 external openai files: ${JSON.stringify(completions.byPackage)}`,
 		);
 		assert.equal(completions.byPackage["partial-json"] ?? 0, 0, "expected 0 external partial-json files");
+		// 14 files, and 17 once the duration formatter loads as a file of its own (#7467): that file, and two shared
+		// files for the modules that import it, which no longer share files with modules that don't.
 		assert.ok(
-			completions.totalFiles <= 15,
-			`expected <= 15 files for openai-completions, got ${completions.totalFiles}`,
+			completions.totalFiles <= 17,
+			`expected <= 17 files for openai-completions, got ${completions.totalFiles}`,
 		);
 
 		const both = auditLoad(["api/openai-completions.js", "api/openai-responses.js"]);

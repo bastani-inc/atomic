@@ -1,3 +1,4 @@
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import type { SqliteValue, StorageDescriptor } from "./database.js";
 
 export type StorageFailureCause = object | SqliteValue | boolean | symbol | undefined;
@@ -345,7 +346,7 @@ export class StorageWriteLockTimeoutError extends StorageUnavailableError {
 		super(
 			descriptor,
 			cause,
-			`database is locked; gave up after ${details.elapsedMs} ms waiting for the write lock${details.phase === "queued" ? " in the writers' queue" : ""}, held all that time ${heldBy}with no other connection committing (write-lock-timeout). ${WRITE_LOCK_TIMEOUT_HINT}`,
+			`database is locked; gave up after ${formatDurationText(details.elapsedMs)} waiting for the write lock${details.phase === "queued" ? " in the writers' queue" : ""}, held all that time ${heldBy}with no other connection committing (write-lock-timeout). ${WRITE_LOCK_TIMEOUT_HINT}`,
 		);
 		this.timeoutMs = details.timeoutMs;
 		this.elapsedMs = details.elapsedMs;
@@ -1300,7 +1301,7 @@ export class TeamProfileTimeoutError extends TeamProfileError {
 		super("connection-timeout", {
 			subject: fields.subject,
 			hint: fields.hint,
-			detail: `no answer within ${fields.timeoutMs} ms (${fields.phase})`,
+			detail: `no answer within ${formatDurationText(fields.timeoutMs)} (${fields.phase})`,
 		});
 		this.timeoutMs = fields.timeoutMs;
 		this.elapsedMs = fields.elapsedMs;

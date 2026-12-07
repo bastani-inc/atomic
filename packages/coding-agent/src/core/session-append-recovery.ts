@@ -1,4 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { isStorageTransientError, StorageRollbackError, type StorageTransientError } from "./storage/errors.js";
 
 /** A bare SessionManager can wait out a restart, but has no live session to cancel a longer wait. */
@@ -114,11 +115,11 @@ export class SessionAppendRecovery {
 }
 
 export function formatAppendRecoveryNotice({ state, elapsedMs, reconnecting }: AppendRecoveryNotice): string {
-	const seconds = Math.round(elapsedMs / 1000);
+	const elapsed = formatDurationText(elapsedMs);
 	if (state === "waiting") {
-		return `Waiting for PostgreSQL ${reconnecting ? "to reconnect " : ""}to save this session (${seconds}s elapsed).`;
+		return `Waiting for PostgreSQL ${reconnecting ? "to reconnect " : ""}to save this session (${elapsed} elapsed).`;
 	}
 	return reconnecting
-		? `PostgreSQL reconnected after ${seconds}s; session changes saved.`
-		: `PostgreSQL saved session changes after ${seconds}s.`;
+		? `PostgreSQL reconnected after ${elapsed}; session changes saved.`
+		: `PostgreSQL saved session changes after ${elapsed}.`;
 }

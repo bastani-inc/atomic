@@ -196,7 +196,7 @@ test("rendered messages state what failed, the subject, the code and what to do"
 			'Subscriber stage "watcher" cannot take reports (invalid-session): run-1/ci#1 (subscriber-unavailable). The subscriber\'s retained session could not be reopened from the session store; make the store that ran the stage available, or start the run again instead of resuming it.',
 			"Recording processed event evt-3 failed: run-1/ci#1 (record-failed). The handler finished, but the event was not recorded and is handled again after a resume; make the journal or transcript storage available (see the cause), then resume.",
 			"Recording the subscription failed: run-1/ci#1 (record-failed). The subscription was not recorded, so it did not start; make the journal or transcript storage available (see the cause), then subscribe again.",
-			"Timed out after 10000 ms: the GitHub login check (gh auth token) (timeout). Check that `gh auth status` answers promptly on this machine, then subscribe again.",
+			"Timed out after 10 seconds: the GitHub login check (gh auth token) (timeout). Check that `gh auth status` answers promptly on this machine, then subscribe again.",
 		],
 	);
 	assert.equal(

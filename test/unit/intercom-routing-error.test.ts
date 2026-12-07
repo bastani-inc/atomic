@@ -235,7 +235,7 @@ test("each routing error renders what failed, the code and one hint, as the UX c
 	);
 	assert.equal(
 		new IntercomRoutingTimeoutError({ timeoutMs: 5000, elapsedMs: 5003, phase: "broker_status" }).message,
-		"The Intercom broker did not report its routing state within 5000 ms (broker_status), so this session cannot tell whether it routes across machines (broker-routing-timeout). Run `atomic intercom restart` to replace the broker, then retry.",
+		"The Intercom broker did not report its routing state within 5 seconds (broker_status), so this session cannot tell whether it routes across machines (broker-routing-timeout). Run `atomic intercom restart` to replace the broker, then retry.",
 	);
 	assert.equal(
 		INSTANCES.changed.message,

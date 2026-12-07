@@ -1,3 +1,5 @@
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
+
 /** Stable codes of the {@link IntercomBrokerError} family. */
 export type IntercomBrokerErrorCode =
 	| "broker-successor-timeout"
@@ -169,7 +171,7 @@ export class IntercomBrokerSuccessorTimeoutError extends IntercomBrokerError {
 	constructor(fields: IntercomBrokerSuccessorTimeoutFields, options?: ErrorOptions) {
 		super(
 			SUCCESSOR_TIMEOUT_CODE,
-			`Intercom registration timed out waiting for a broker to replace a retiring one: ${fields.attempts} attempts over ${fields.elapsedMs} ms of ${fields.timeoutMs} ms (${SUCCESSOR_TIMEOUT_CODE}). ${SUCCESSOR_TIMEOUT_HINT}`,
+			`Intercom registration timed out waiting for a broker to replace a retiring one: ${fields.attempts} attempts over ${formatDurationText(fields.elapsedMs, "up")} (limit ${formatDurationText(fields.timeoutMs, "down")}) (${SUCCESSOR_TIMEOUT_CODE}). ${SUCCESSOR_TIMEOUT_HINT}`,
 			{
 				...options,
 				hint: SUCCESSOR_TIMEOUT_HINT,
@@ -276,7 +278,7 @@ export class IntercomBrokerStopTimeoutError extends IntercomBrokerError {
 	constructor(fields: IntercomBrokerStopTimeoutFields, options?: ErrorOptions) {
 		super(
 			STOP_TIMEOUT_CODE,
-			`The Intercom broker (pid ${fields.pid}) did not exit within ${fields.timeoutMs} ms of its shutdown request (${STOP_TIMEOUT_CODE}). ${STOP_TIMEOUT_HINT}`,
+			`The Intercom broker (pid ${fields.pid}) did not exit within ${formatDurationText(fields.timeoutMs)} of its shutdown request (${STOP_TIMEOUT_CODE}). ${STOP_TIMEOUT_HINT}`,
 			{
 				...options,
 				hint: STOP_TIMEOUT_HINT,

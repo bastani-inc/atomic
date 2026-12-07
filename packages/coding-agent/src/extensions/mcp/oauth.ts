@@ -14,6 +14,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { oauthErrorHtml, oauthSuccessHtml } from "@bastani/atomic-ai/utils/oauth-page";
 import lockfile from "proper-lockfile";
 import { APP_NAME, getAgentDir } from "../../config.js";
@@ -312,7 +313,7 @@ export class McpOAuthCredentialStore {
 				contended: (error, waitedMs) =>
 					Object.assign(
 						new Error(
-							`Other processes kept refreshing this server's tokens for ${Math.round(waitedMs / 1000)} s`,
+							`Other processes kept refreshing this server's tokens for ${formatDurationText(waitedMs)}`,
 							{
 								cause: error,
 							},

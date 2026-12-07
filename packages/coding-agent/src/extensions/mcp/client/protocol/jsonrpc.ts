@@ -1,3 +1,5 @@
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
+
 export type JsonRpcId = string | number;
 
 export interface JsonRpcRequest {
@@ -65,7 +67,7 @@ export class McpTimeoutError extends Error {
 	readonly timeoutMs: number;
 
 	constructor(timeoutMs: number) {
-		super(`MCP request timed out after ${timeoutMs}ms`);
+		super(`MCP request timed out after ${formatDurationText(timeoutMs)}`);
 		this.name = "McpTimeoutError";
 		this.timeoutMs = timeoutMs;
 	}
