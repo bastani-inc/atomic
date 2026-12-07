@@ -14,6 +14,33 @@ const TICK_SCRIPT =
 const READING_TICK_SCRIPT = `${TICK_SCRIPT} process.stdin.resume();`;
 const CONTROLLER_AND_CHILD_TIMEOUT_MS = 60_000;
 
+/**
+ * Confirms a suspended ticking process makes no user-mode progress.
+ *
+ * On POSIX, `suspend` waits for every thread to enter state `T`, so zero additional bytes arrive. On Windows,
+ * `NtSuspendProcess` sets every thread's suspend count immediately and queues a kernel APC delivered on return from
+ * kernel mode: one `appendFileSync` already inside `NtWriteFile` under heavy I/O load can finish and add at most one
+ * byte before the thread parks, after which no further tick can run.
+ */
+async function assertSuspendedMakesNoProgress(ticks: () => number, waitMs: number): Promise<number> {
+	const atSuspend = ticks();
+	if (waitMs > 0) await sleep(waitMs);
+	const after = ticks();
+	if (process.platform !== "win32") {
+		assert.equal(after, atSuspend, "a suspended process makes no progress");
+		return after;
+	}
+	assert.ok(
+		after - atSuspend <= 1,
+		`a suspended process ran more than one in-flight write (${atSuspend} -> ${after})`,
+	);
+	if (after !== atSuspend) {
+		await sleep(200);
+		assert.equal(ticks(), after, "a suspended process makes no further progress after an in-flight write settles");
+	}
+	return after;
+}
+
 test(
 	"a process reading its stdin pipe is reported suspended as soon as it is suspended (#4383)",
 	async () => {
@@ -31,9 +58,7 @@ test(
 
 			await suspender.suspend(pid);
 			assert.equal(await suspender.isSuspended(pid), true, "a suspended process is reported suspended");
-			const frozen = ticks();
-			await sleep(200);
-			assert.equal(ticks(), frozen, "a suspended process makes no progress");
+			const frozen = await assertSuspendedMakesNoProgress(ticks, 200);
 
 			await suspender.resume(pid);
 			while (ticks() < frozen + 3) await sleep(20);
@@ -41,6 +66,70 @@ test(
 		} finally {
 			const exited = new Promise((resolve) => child.once("exit", resolve));
 			child.kill("SIGKILL");
+			await exited;
+			await suspender.close();
+			removeTempDirectory(directory);
+		}
+	},
+	CONTROLLER_AND_CHILD_TIMEOUT_MS,
+);
+
+test.runIf(process.platform === "win32")(
+	"on Windows, an in-flight kernel write can finish while suspended, and no user-mode code runs until resumed (#4383)",
+	async () => {
+		const directory = makeTempDirectory("process-suspension-inflight-");
+		const afterWriteFile = join(directory, "after-write");
+		// Larger than both Node's stream buffer and the Windows pipe buffer so writeSync stays in kernel NtWriteFile
+		// until the parent starts reading stdout.
+		const payloadBytes = 512 * 1024;
+		const script = [
+			'const fs = require("node:fs");',
+			`fs.writeSync(1, Buffer.alloc(${payloadBytes}, 46));`,
+			'fs.writeFileSync(process.argv[1], "ran");',
+		].join(" ");
+		const suspender = await createProcessSuspender();
+		const child = spawn(process.execPath, ["-e", script, afterWriteFile], {
+			stdio: ["pipe", "pipe", "inherit"],
+		});
+		const exited = new Promise((resolve) => child.once("exit", resolve));
+		try {
+			const pid = child.pid;
+			assert.ok(pid !== undefined);
+			// Wait until the first chunk arrives without draining so the child is confirmed inside writeSync.
+			await new Promise<void>((resolve) => child.stdout.once("readable", () => resolve()));
+
+			await suspender.suspend(pid);
+			assert.equal(await suspender.isSuspended(pid), true, "a suspended process is reported suspended");
+
+			let received = 0;
+			const drained = new Promise<void>((resolve) => {
+				child.stdout.on("data", (chunk: Buffer) => {
+					received += chunk.length;
+					if (received >= payloadBytes) resolve();
+				});
+			});
+			await Promise.race([
+				drained,
+				sleep(5_000).then(() =>
+					assert.fail(`in-flight pipe write only delivered ${received}/${payloadBytes} bytes`),
+				),
+			]);
+			await sleep(200);
+			assert.equal(
+				existsSync(afterWriteFile),
+				false,
+				"user-mode code ran after the in-flight kernel write while still suspended",
+			);
+
+			await suspender.resume(pid);
+			const deadline = Date.now() + 5_000;
+			while (!existsSync(afterWriteFile) && Date.now() < deadline) await sleep(20);
+			assert.equal(existsSync(afterWriteFile), true, "the resumed process did not continue after its write");
+		} finally {
+			if (child.exitCode === null && child.signalCode === null) {
+				if (child.pid !== undefined) await suspender.resume(child.pid).catch(() => undefined);
+				child.kill("SIGKILL");
+			}
 			await exited;
 			await suspender.close();
 			removeTempDirectory(directory);
@@ -96,9 +185,8 @@ test.each([true, false])(
 
 			await suspender.suspend(pid);
 			while (!(await suspender.isSuspended(pid))) await sleep(20);
-			const frozen = ticks();
 			assert.equal(await suspender.isSuspended(pid), true, "a suspended process stays suspended");
-			assert.equal(ticks(), frozen, "a suspended process makes no progress");
+			const frozen = await assertSuspendedMakesNoProgress(ticks, 200);
 
 			if (resumeBeforeCleanup) {
 				await suspender.resume(pid);
