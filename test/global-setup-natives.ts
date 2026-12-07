@@ -1,5 +1,6 @@
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { nativeSourcesDigest } from "../packages/natives/scripts/binding-record.ts";
 import { npmSpawnPrefix, spawnSyncCollect } from "./helpers/runtime.js";
 
 /**
@@ -149,6 +150,41 @@ function bindingFiles(): string[] {
 	}
 }
 
+/** The file name of the binding this host loads, as the napi-rs loader names it (on Linux, the glibc one if present). */
+function hostBindingName(): string {
+	const host = `atomic_natives.${process.platform}-${process.arch}`;
+	if (process.platform === "darwin") return `${host}.node`;
+	if (process.platform === "win32") return `${host}-msvc.node`;
+	return existsSync(join(NATIVE_DIR, `${host}-gnu.node`)) ? `${host}-gnu.node` : `${host}-musl.node`;
+}
+
+/** What the build record of a binding says about the sources it was built from. */
+export type RecordedSources = "these" | "others" | "unknown";
+
+/**
+ * Whether the binding `name` in `nativeDir` was built from this checkout's sources, whose digest `sourcesDigest`
+ * gives, by its build record (`<name>.build.json`, which every build writes beside it): `others` when the record names
+ * other sources, `unknown` when there is no record to tell, as for a binding built before builds wrote one. A binding
+ * that kept its functions but changed what one does, or the options one takes, passes the check for missing functions
+ * and then fails tests in ways that point at the code, so `others` stops the run.
+ */
+export function recordedSources(nativeDir: string, name: string, sourcesDigest: () => string): RecordedSources {
+	let recorded: unknown;
+	try {
+		recorded = (JSON.parse(readFileSync(join(nativeDir, `${name}.build.json`), "utf8")) as { sources?: unknown })
+			.sources;
+	} catch {
+		return "unknown";
+	}
+	if (typeof recorded !== "string") return "unknown";
+	return recorded === sourcesDigest() ? "these" : "others";
+}
+
+/** Why a run stops when the binding `name` was built from other sources. */
+export function otherSourcesMessage(name: string): string {
+	return `The native addon ${name} was built from other sources than this checkout's, so the tests would run old native code. Rebuild it, then run the tests again: ${BUILD_COMMAND}`;
+}
+
 export default function setup(): void {
 	if (bindingLoads()) {
 		const missing = missingExports();
@@ -158,10 +194,15 @@ export default function setup(): void {
 					`Rebuild it, then run the tests again: ${BUILD_COMMAND}`,
 			);
 		}
-		// Stale is a warning, never a rebuild and never a failure. A timestamp is
-		// weaker evidence than a version sentinel -- `git checkout` rewrites
-		// mtimes, so this can cry wolf after a branch switch -- and blocking a
-		// suite on weak evidence is worse than running one build too few.
+		const name = hostBindingName();
+		const sources = recordedSources(NATIVE_DIR, name, () => nativeSourcesDigest(REPO_ROOT));
+		if (sources === "others") throw new Error(otherSourcesMessage(name));
+		if (sources === "these") return;
+		// Without a build record, staleness is a warning, never a rebuild and never
+		// a failure. A timestamp is weaker evidence than the record's digest --
+		// `git checkout` rewrites mtimes, so this can cry wolf after a branch
+		// switch -- and blocking a suite on weak evidence is worse than running one
+		// build too few.
 		const newestSource = newestSourceMtime();
 		const stale = bindingFiles().filter((binding) => {
 			try {
