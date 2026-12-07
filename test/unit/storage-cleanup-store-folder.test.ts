@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, realpathSync, statSync, symlinkSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	linkSync,
+	mkdirSync,
+	readFileSync,
+	realpathSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
@@ -288,6 +298,66 @@ describe.skipIf(process.platform === "win32")("a store whose folder another acco
 			assert.equal((await cleanup(path)).code, 0);
 		},
 	);
+
+	test("names the unsafe folder nearest the root first, even one a link's target reaches later", async () => {
+		// The walk passes deep/inner before the link sends it to top, which is shorter and so comes first.
+		const top = join(root, "top");
+		const store = storeIn(top);
+		const inner = join(root, "deep", "inner");
+		mkdirSync(inner, { recursive: true });
+		chmodSync(join(root, "deep"), 0o700);
+		chmodSync(inner, 0o777);
+		chmodSync(top, 0o777);
+		const named = join(inner, "sessions.sqlite");
+		symlinkSync(store, named);
+		const refusal = await storeFolderRefusal(named, realpathSync(store));
+		assert.ok(refusal !== undefined && refusal !== "elsewhere");
+		assert.deepEqual(
+			{ folder: refusal.folder, problem: refusal.problem },
+			{ folder: realpathSync(top), problem: "others-can-write" },
+		);
+	});
+
+	test("can't be checked through a name that is a file, not a folder, and says why", async () => {
+		const file = join(root, "plain.txt");
+		writeFileSync(file, "not a folder");
+		const refusal = await storeFolderRefusal(
+			join(file, "sessions.sqlite"),
+			join(realpathSync(file), "sessions.sqlite"),
+		);
+		assert.deepEqual(refusal, {
+			folder: join(realpathSync(file), "sessions.sqlite"),
+			problem: "cannot-check",
+			reason: "ENOTDIR",
+		});
+	});
+
+	test("can't be checked through links that lead to each other, and stops", async () => {
+		const first = join(root, "first.sqlite");
+		const second = join(root, "second.sqlite");
+		symlinkSync(second, first);
+		symlinkSync(first, second);
+		const refusal = await storeFolderRefusal(first, join(realpathSync(root), "first.sqlite"));
+		assert.ok(refusal !== undefined && refusal !== "elsewhere");
+		assert.deepEqual(
+			{ kind: refusal.kind, problem: refusal.problem, reason: refusal.reason },
+			{ kind: "link", problem: "cannot-check", reason: "ELOOP" },
+		);
+		assert.ok(
+			[first, second].map((link) => join(realpathSync(root), link.slice(root.length + 1))).includes(refusal.folder),
+		);
+	});
+
+	test("walks a relative path from the working folder", async () => {
+		const store = storeIn(join(root, "private"));
+		chmodSync(join(root, "private"), 0o700);
+		vi.spyOn(process, "cwd").mockReturnValue(realpathSync(root));
+		try {
+			assert.equal(await storeFolderRefusal(join("private", "sessions.sqlite"), realpathSync(store)), undefined);
+		} finally {
+			vi.restoreAllMocks();
+		}
+	});
 
 	test("is refused when a folder above it is the one others can write", async () => {
 		const above = join(root, "above");

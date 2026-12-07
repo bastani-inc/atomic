@@ -248,6 +248,22 @@ describe("what a refused cleanup of a SQLite store says, exiting 3", () => {
 	});
 });
 
+describe("the advice for a disk too small for the rewrite", () => {
+	test("names SQLITE_TMPDIR when any short directory is SQLite's temporary one, even beside the store's", () => {
+		const { diagnostics } = described({
+			kind: "disk-short",
+			shortfall: [
+				{ role: "store", directory: "/data", needBytes: 2 * GIB, freeBytes: GIB },
+				{ role: "temporary", directory: "/var/tmp", needBytes: 2 * GIB, freeBytes: GIB },
+			],
+		});
+		assert.match(
+			diagnostics[0] ?? "",
+			/Free some space there, or set SQLITE_TMPDIR to a directory on a disk with more room, then run the same command again\.$/,
+		);
+	});
+});
+
 describe("what a cleanup refused for a folder another account could change says", () => {
 	test("for each way the folder fails, with its fix", () => {
 		const refusal = (refused: Parameters<typeof describeUnsafeFolder>[0]) => {
