@@ -328,14 +328,22 @@ function attachPrewarmReadyReader(
 		if (current.status !== "pending" || timeoutMs <= 0) return Promise.resolve(current);
 		return new Promise((resolve) => {
 			let settled = false;
+			let afterPoll: ReturnType<typeof setImmediate> | undefined;
 			const finish = () => {
 				if (settled) return;
 				settled = true;
 				timer.clear();
+				if (afterPoll !== undefined) clearImmediate(afterPoll);
 				waiters.delete(finish);
 				resolve(state);
 			};
-			const timer = setLongTimeout(finish, timeoutMs);
+			// A host still busy when the wait runs out, as one evaluating its modules is, runs this timer before it has read
+			// the child's stdout (Node runs expired timers ahead of I/O), and the readiness line may be waiting there. Settle
+			// after the next I/O poll, so a line that arrived before the host looked is counted.
+			const timer = setLongTimeout(() => {
+				afterPoll = setImmediate(finish);
+				afterPoll.unref?.();
+			}, timeoutMs);
 			timer.unref?.();
 			waiters.add(finish);
 		});
@@ -539,6 +547,8 @@ function applyPrewarmedEngineEnv(env: Readonly<Record<string, string | null>> | 
  * Wait briefly for an already-spawned prewarmed child to finish emitting its `prewarm_ready` announcement before
  * `adoptPrewarmedEngine()` runs. Returns immediately with no timer when no prewarm is active or when the child has
  * already announced (the normal case); bounded so an older release that never announces is discarded without stalling.
+ * A line that reached this process's pipe by the end of the wait counts, even when this process was too busy to read it
+ * before the wait ran out.
  */
 export async function waitForPrewarmedEngineReady(timeoutMs = 200): Promise<void> {
 	const prewarm = prewarmState[PREWARM_KEY];
