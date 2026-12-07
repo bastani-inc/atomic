@@ -17,10 +17,17 @@ const PROBE_WORKER_SOURCE = `${EVAL_WORKER_BUILTIN}
 const { parentPort, workerData } = builtin("node:worker_threads");
 const { execFile } = builtin("node:child_process");
 const options = workerData.timeoutMs === undefined ? { env: workerData.env } : { env: workerData.env, timeout: workerData.timeoutMs };
-execFile(workerData.file, ["--version"], options, (error, stdout) => {
-  parentPort.postMessage({ ok: error === null || error === undefined, stdout: String(stdout ?? "") });
-});
+try {
+  execFile(workerData.file, ["--version"], options, (error, stdout) => {
+    parentPort.postMessage({ ok: error === null || error === undefined, stdout: String(stdout ?? "") });
+  });
+} catch (error) {
+  parentPort.postMessage({ refused: { message: String(error?.message ?? error), code: error?.code } });
+}
 `;
+
+/** What the worker answers: the probe's result, or why it could not start the process. */
+type WorkerAnswer = VersionProbeResult | { readonly refused: { readonly message: string; readonly code?: unknown } };
 
 let offThisThread = false;
 
@@ -46,20 +53,16 @@ function probeOnThisThread(file: string, options: VersionProbeOptions): Promise<
 }
 
 function probeOnWorker(file: string, options: VersionProbeOptions): Promise<VersionProbeResult> {
-	return new Promise((resolvePromise) => {
+	return new Promise((resolvePromise, rejectPromise) => {
 		let settled = false;
-		const settle = (result: VersionProbeResult) => {
+		const settle = (outcome: () => void) => {
 			if (settled) return;
 			settled = true;
-			resolvePromise(result);
+			outcome();
 		};
-		// A worker that cannot start, or ends without an answer, leaves the probe to this thread, as before.
-		let fellBack = false;
-		const probeHere = () => {
-			if (settled || fellBack) return;
-			fellBack = true;
-			void probeOnThisThread(file, options).then(settle);
-		};
+		// A worker that never came online started no process: the probe runs on this thread instead, as before, and its
+		// result, or its failure to start the process, is the caller's.
+		const probeHere = () => settle(() => resolvePromise(probeOnThisThread(file, options)));
 		let worker: Worker;
 		try {
 			worker = new Worker(PROBE_WORKER_SOURCE, {
@@ -71,9 +74,32 @@ function probeOnWorker(file: string, options: VersionProbeOptions): Promise<Vers
 			probeHere();
 			return;
 		}
-		worker.once("message", (result: VersionProbeResult) => settle(result));
-		worker.once("error", probeHere);
-		worker.once("exit", probeHere);
+		let online = false;
+		// Once the worker runs, it may have started the process: a worker that ends without an answer fails the probe
+		// rather than starting the process again.
+		const ended = (cause: unknown) => {
+			if (!online) {
+				probeHere();
+				return;
+			}
+			settle(() =>
+				rejectPromise(new Error(`The worker running "${file} --version" ended without its result.`, { cause })),
+			);
+		};
+		worker.once("online", () => {
+			online = true;
+		});
+		// Once it answers the worker ends, even when something NODE_OPTIONS preloads into it would keep it running.
+		worker.once("message", (answer: WorkerAnswer) => {
+			settle(() =>
+				"refused" in answer
+					? rejectPromise(Object.assign(new Error(answer.refused.message), { code: answer.refused.code }))
+					: resolvePromise(answer),
+			);
+			void worker.terminate();
+		});
+		worker.once("error", ended);
+		worker.once("exit", (code) => ended(new Error(`exit code ${code}`)));
 	});
 }
 
