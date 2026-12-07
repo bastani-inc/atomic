@@ -10,6 +10,7 @@ import {
 	realpathSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -808,29 +809,30 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 	test("asks PowerShell whether a folder is mounted, and says it can't tell when PowerShell fails", async () => {
 		assert.equal(await fakesAnswer(), true);
 		const controller = createDefaultMountController("win32");
+		// A link stands in for a folder with a volume mounted at it: both are reparse points, which Windows asks about.
+		const dir = makeTempDir();
+		mkdirSync(join(dir, "volume"));
+		const tree = join(dir, "tree");
+		symlinkSync(join(dir, "volume"), tree, "dir");
 		respond("powershell.exe", { stdout: "MOUNTED\n" });
-		assert.equal(await controller.isMounted!("C:\\work\\tree\\\\"), true);
-		assert.ok(lastScript().includes("$target = 'C:\\work\\tree'"));
+		assert.equal(await controller.isMounted!(`${tree}\\\\`), true);
+		assert.ok(lastScript().includes(`$target = '${tree}'`), lastScript());
 		assert.ok(!lastScript().includes("SilentlyContinue"), "an error is never read as nothing mounted");
 		respond("powershell.exe", { stdout: "\n" });
-		assert.equal(await controller.isMounted!("C:\\work\\tree"), false);
+		assert.equal(await controller.isMounted!(tree), false);
 		respond("powershell.exe", { code: 5, stdout: "UNKNOWN\tThe RPC server is unavailable.\n" });
 		await assert.rejects(
-			controller.isMounted!("C:\\work\\tree"),
+			controller.isMounted!(tree),
 			snapshotErrorWith(
 				"io",
-				`Windows couldn't tell whether a worktree image is mounted at "C:\\work\\tree": The RPC server is unavailable.`,
+				`Windows couldn't tell whether a worktree image is mounted at "${tree}": The RPC server is unavailable.`,
 				true,
 			),
 		);
 		respond("powershell.exe", { code: 1, stdout: "MOUNTED", stderr: "boom" });
 		await assert.rejects(
-			controller.isMounted!("C:\\work\\tree"),
-			snapshotErrorWith(
-				"io",
-				`Windows couldn't tell whether a worktree image is mounted at "C:\\work\\tree": boom`,
-				true,
-			),
+			controller.isMounted!(tree),
+			snapshotErrorWith("io", `Windows couldn't tell whether a worktree image is mounted at "${tree}": boom`, true),
 		);
 	});
 

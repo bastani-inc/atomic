@@ -7,11 +7,11 @@ import {
 	readFileSync,
 	realpathSync,
 	rmSync,
-	statSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import {
@@ -37,8 +37,9 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/private-state.js", async
 });
 
 /**
- * `atomic snapshots status` on Windows, with stand-ins for `powershell.exe` and `mountvol.exe` on PATH. Each PowerShell
- * start costs Windows a few hundred milliseconds, so the number a status call makes is what these tests pin.
+ * `atomic snapshots status` on Windows, with a stand-in for `powershell.exe` on PATH. Each PowerShell start costs Windows
+ * a few hundred milliseconds, so the number a status call makes is what these tests pin. A link stands in for a
+ * folder with a volume mounted at it: on Windows both are reparse points, which the folder's entry shows.
  */
 const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
 const savedPath = process.env.PATH;
@@ -48,37 +49,28 @@ let bin = "";
 beforeEach(() => {
 	bin = makeTempDir();
 	// PowerShell: logs each start, answers the shadow-copy probe, and names the image mounted at the worktree when the
-	// state file says it is mounted.
+	// file `mounted` says which. With the file `meet` there, each start waits (for up to 10 seconds) until another has
+	// started too, and notes `alone` when none did: two starts that overlap both see the other.
 	writeFileSync(
 		join(bin, "powershell.exe"),
 		[
 			"#!/bin/sh",
 			'd=$(dirname "$0"); script=$6',
 			'printf "%s\\n" "$script" | head -c 200 >> "$d/powershell.log"; printf "\\n" >> "$d/powershell.log"',
-			// Each start takes a while, as on Windows, and says when it ran.
-			'echo "start $(date +%s%N)" >> "$d/powershell.times"; sleep 0.3',
+			'if [ -f "$d/meet" ]; then',
+			'  echo start >> "$d/powershell.starts"; i=0',
+			'  while [ "$(grep -c start "$d/powershell.starts")" -lt 2 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done',
+			'  [ "$(grep -c start "$d/powershell.starts")" -lt 2 ] && echo alone >> "$d/powershell.starts"',
+			"fi",
 			'case "$script" in',
 			'  *Win32_ShadowCopy*|*"Volume Shadow Copy"*) echo AVAILABLE ;;',
 			'  *MSFT_Disk*|*Get-Disk*) [ -f "$d/mounted" ] && cat "$d/mounted" ;;',
 			"esac",
-			'echo "end $(date +%s%N)" >> "$d/powershell.times"',
 			"exit 0",
 			"",
 		].join("\n"),
 	);
-	// mountvol: the volume mounted at the folder, or Windows' refusal for a folder that isn't a mount point.
-	writeFileSync(
-		join(bin, "mountvol.exe"),
-		[
-			"#!/bin/sh",
-			'd=$(dirname "$0")',
-			'if [ -f "$d/mounted" ] || [ -f "$d/volume-shown" ]; then echo \'    \\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\\'; exit 0; fi',
-			'echo "The file or directory is not a reparse point."; exit 1',
-			"",
-		].join("\n"),
-	);
 	chmodSync(join(bin, "powershell.exe"), 0o755);
-	chmodSync(join(bin, "mountvol.exe"), 0o755);
 	process.env.PATH = `${bin}${delimiter}${savedPath ?? ""}`;
 	Object.defineProperty(process, "platform", { ...platform, value: "win32" });
 });
@@ -105,11 +97,19 @@ function powershellStarts(): string[] {
 		: [];
 }
 
-/** A folder, settings that resolve, and, when `worktree`, a worktree set up there whose image file exists. */
-async function setUp(options: { readonly worktree: boolean }) {
+/**
+ * A folder, settings that resolve, and, when `worktree`, a worktree set up there whose image file exists. With
+ * `reparsePoint`, the folder is a link to another folder, as a folder with a volume mounted at it is a reparse point.
+ */
+async function setUp(options: { readonly worktree: boolean; readonly reparsePoint?: boolean }) {
 	const root = makeTempDir();
 	const cwd = join(root, "repo");
-	mkdirSync(cwd);
+	if (options.reparsePoint) {
+		mkdirSync(join(root, "volume"));
+		symlinkSync(join(root, "volume"), cwd, "dir");
+	} else {
+		mkdirSync(cwd);
+	}
 	const snapshots = {
 		on: true,
 		storage: pathToFileURL(join(root, "store")).href,
@@ -141,7 +141,7 @@ async function setUp(options: { readonly worktree: boolean }) {
 	return { cwd, imagePath, status };
 }
 
-// The stand-ins are shell scripts, so this runs where `powershell.exe` can be one: off Windows.
+// The stand-in is a shell script, so this runs where `powershell.exe` can be one: off Windows.
 describe.skipIf(process.platform === "win32")("atomic snapshots status on Windows", () => {
 	test("in a folder that isn't a worktree, with nothing mounted there, starts PowerShell once", async () => {
 		const { status } = await setUp({ worktree: false });
@@ -159,75 +159,54 @@ describe.skipIf(process.platform === "win32")("atomic snapshots status on Window
 	});
 
 	test("in a worktree whose image is mounted, starts PowerShell twice, at the same time", async () => {
-		const { imagePath, status } = await setUp({ worktree: true });
+		const { imagePath, status } = await setUp({ worktree: true, reparsePoint: true });
 		writeFileSync(join(bin, "mounted"), `${imagePath}\n`);
+		writeFileSync(join(bin, "meet"), "");
 		const report = await status();
 		assert.equal(report.notMounted, undefined);
 		assert.equal(powershellStarts().length, 2, powershellStarts().join("\n"));
-		// The second starts before the first ends.
-		const times = readFileSync(join(bin, "powershell.times"), "utf8").trim().split("\n");
-		assert.deepEqual(
-			times.map((line) => line.split(" ")[0]),
-			["start", "start", "end", "end"],
-		);
+		assert.deepEqual(readFileSync(join(bin, "powershell.starts"), "utf8").trim().split("\n"), ["start", "start"]);
 	});
 });
 
-/** A folder on another volume than the folder above it, as a volume mounted at it is; `undefined` when none is found. */
-const folderOnAnotherVolume = ["/dev/shm", "/run", "/tmp", "/dev", "/proc"].find((folder) => {
-	try {
-		return statSync(folder).dev !== statSync(dirname(folder)).dev;
-	} catch {
-		return false;
-	}
-});
+describe.skipIf(process.platform === "win32")("what is mounted at a folder, told from its own entry", () => {
+	const mountedImage = (folder: string) => createDefaultMountController("win32").mountedImagePath!(folder);
 
-describe.skipIf(process.platform === "win32")("what is mounted at a folder, told without PowerShell", () => {
-	test("nothing is mounted where mountvol reads no volume and the folder is on its parent's volume", async () => {
+	test("a plain folder has nothing mounted at it, told without PowerShell", async () => {
 		const folder = join(makeTempDir(), "repo");
 		mkdirSync(folder);
-		assert.equal(await createDefaultMountController("win32").mountedImagePath!(folder), undefined);
+		assert.equal(await mountedImage(folder), undefined);
 		assert.equal(powershellStarts().length, 0);
 	});
 
-	test("a volume mountvol reads at the folder is asked about, even on the parent's volume", async () => {
-		const folder = join(makeTempDir(), "repo");
-		mkdirSync(folder);
-		writeFileSync(join(bin, "volume-shown"), "");
+	test("a folder that is a reparse point, as one with a volume mounted at it is, is always asked about", async () => {
+		const root = makeTempDir();
+		mkdirSync(join(root, "volume"));
+		symlinkSync(join(root, "volume"), join(root, "repo"), "dir");
 		writeFileSync(join(bin, "mounted"), "D:\\images\\other.vhdx\n");
-		assert.equal(await createDefaultMountController("win32").mountedImagePath!(folder), "D:\\images\\other.vhdx");
+		assert.equal(await mountedImage(join(root, "repo")), "D:\\images\\other.vhdx");
 		assert.equal(powershellStarts().length, 1);
 	});
 
-	test.skipIf(folderOnAnotherVolume === undefined)(
-		"a folder on another volume than its parent is asked about, even when mountvol reads none there",
-		async () => {
-			// mountvol says no volume, but the folder's volume serial differs from its parent's: another volume is there.
-			writeFileSync(join(bin, "answer"), "D:\\images\\other.vhdx\n");
-			writeFileSync(
-				join(bin, "powershell.exe"),
-				[
-					"#!/bin/sh",
-					'd=$(dirname "$0")',
-					'printf "x\\n" >> "$d/powershell.log"',
-					'cat "$d/answer"',
-					"exit 0",
-					"",
-				].join("\n"),
-			);
-			assert.equal(
-				await createDefaultMountController("win32").mountedImagePath!(folderOnAnotherVolume!),
-				"D:\\images\\other.vhdx",
-			);
-			assert.equal(powershellStarts().length, 1);
-		},
-	);
+	test("a folder whose entry can't be read is asked about", async () => {
+		const locked = join(makeTempDir(), "locked");
+		mkdirSync(join(locked, "repo"), { recursive: true });
+		chmodSync(locked, 0o300);
+		try {
+			assert.equal(await mountedImage(join(locked, "repo")), undefined);
+			// Only a process that may read any folder lists it anyway, and then finds a plain folder.
+			assert.equal(powershellStarts().length, process.getuid?.() === 0 ? 0 : 1);
+		} finally {
+			chmodSync(locked, 0o700);
+		}
+	});
 
 	test("a missing folder has nothing mounted at it; a drive's own folder is always asked about", async () => {
 		const missing = join(makeTempDir(), "gone");
-		assert.equal(await createDefaultMountController("win32").mountedImagePath!(missing), undefined);
+		assert.equal(await mountedImage(missing), undefined);
+		assert.equal(await mountedImage(join(makeTempDir(), "gone", "deeper")), undefined);
 		assert.equal(powershellStarts().length, 0);
-		assert.equal(await createDefaultMountController("win32").mountedImagePath!("/"), undefined);
-		assert.equal(powershellStarts().length, 1, "the root folder has no folder above it to compare with");
+		assert.equal(await mountedImage("/"), undefined);
+		assert.equal(powershellStarts().length, 1, "the root folder has no folder above it to read its entry from");
 	});
 });

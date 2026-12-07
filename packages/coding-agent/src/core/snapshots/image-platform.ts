@@ -3482,25 +3482,30 @@ function windowsImageInUseError(mountPoint: string, imagePath: string, holders: 
 }
 
 /**
- * Whether, for certain, no volume is mounted at the folder `mountPoint`, told without PowerShell: `mountvol` reads no
- * volume from the folder, and the folder is on the same volume as the folder above it (Windows reports a volume's
- * serial number as a file's device). `false` when either says a volume may be there, or can't tell, as for a drive's
- * own folder; a missing folder has nothing mounted at it.
+ * Whether, for certain, no volume is mounted at the folder `mountPoint`, told without PowerShell from the folder's
+ * entry in the folder above it: a volume is mounted at a folder through a reparse point on that folder, and Windows
+ * lists a folder that has one as a link. A plain folder, or no folder there at all, has nothing mounted at it.
+ * `false` when that isn't certain: the folder is a reparse point (a volume mounted there, or a link), its entry can't
+ * be found by its name (a short 8.3 name) or read, or it is a drive's own folder.
  */
 async function windowsNothingMountedAt(mountPoint: string): Promise<boolean> {
-	const folder = resolve(mountPoint);
+	const folder = resolve(mountPoint.replace(/(?<=[^:\\/])[\\/]+$/u, ""));
 	const above = dirname(folder);
 	if (above === folder) return false;
-	const volume = await runCommandAsync("mountvol.exe", [`${folder}\\`, "/L"], {
-		signal: AbortSignal.timeout(5_000),
-	}).catch(() => undefined);
-	if (volume === undefined || volume.exitCode === 0) return false;
-	try {
-		const [here, parent] = await Promise.all([stat(folder, { bigint: true }), stat(above, { bigint: true })]);
-		return here.dev === parent.dev;
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "ENOENT";
+	const entries = await readdir(above, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) =>
+		error.code === "ENOENT" ? [] : undefined,
+	);
+	if (entries === undefined) return false;
+	const name = basename(folder).toLowerCase();
+	const matching = entries.filter((entry) => entry.name.toLowerCase() === name);
+	if (matching.length === 0) {
+		// Missing for certain, or listed under another name (a short 8.3 name), which only the folder itself can tell.
+		return await stat(folder).then(
+			() => false,
+			(error: NodeJS.ErrnoException) => error.code === "ENOENT",
+		);
 	}
+	return matching.length === 1 && matching[0]!.isDirectory() && !matching[0]!.isSymbolicLink();
 }
 
 /** PowerShell that sets `$part` to the partition whose access paths include the folder `$target`, or to nothing. */
