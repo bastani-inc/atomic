@@ -171,6 +171,24 @@ function scriptsRun(w: World, helperClass: string): number {
 	return w.standIn.callsTo("Add-Type").filter(([loaded]) => loaded === helperClass).length;
 }
 
+/**
+ * Windows' process table with this process started by `chain`, nearest first: each `[pid, start]` started the one
+ * before it. Starts are 100-ns ticks; this process started last.
+ */
+function startedBy(model: WindowsStorageModel, chain: readonly (readonly [number, string])[]): void {
+	const rows: [number, string][] = [
+		[process.pid, "134000000000002000"],
+		...chain.map(([pid, start]) => [pid, start] as [number, string]),
+	];
+	model.processes = rows.map(([pid, start], i) => ({
+		ProcessId: pid,
+		Name: i === 0 ? "node.exe" : `p${pid}.exe`,
+		ExecutablePath: `C:\\Windows\\p${pid}.exe`,
+		ParentProcessId: rows[i + 1]?.[0] ?? 4,
+		CreationDate: start,
+	}));
+}
+
 async function rejection(promise: Promise<unknown>): Promise<Error & { code?: string; retryable?: boolean }> {
 	try {
 		await promise;
@@ -557,7 +575,14 @@ controllerTest("detaching a worktree image with the built-in Windows controller"
 	test("detaches anyway when only the processes the caller lets go use the worktree, and reports them", async () => {
 		const w = await attached((model) => {
 			model.lockFailures[LOCKED] = 4;
-			model.holdersQueue = [["31\tpwsh.exe", "32\tatomic.exe"], ["31\tpwsh.exe"]];
+			startedBy(model, [
+				[32, "134000000000001500"],
+				[31, "134000000000001000"],
+			]);
+			model.holdersQueue = [
+				["31\tpwsh.exe\t134000000000001000", "32\tatomic.exe\t134000000000001500"],
+				["31\tpwsh.exe\t134000000000001000"],
+			];
 		});
 
 		const outcome = await w.controller.unmount({
@@ -574,7 +599,8 @@ controllerTest("detaching a worktree image with the built-in Windows controller"
 	test("keeps the programs the first ask named when the forced detach names none", async () => {
 		const w = await attached((model) => {
 			model.lockFailures[LOCKED] = 3;
-			model.holders = ["31\tpwsh.exe"];
+			startedBy(model, [[31, "134000000000001000"]]);
+			model.holders = ["31\tpwsh.exe\t134000000000001000"];
 		});
 
 		const outcome = await w.controller.unmount({
@@ -588,10 +614,91 @@ controllerTest("detaching a worktree image with the built-in Windows controller"
 		assert.equal(scriptsRun(w, "AtomicWorktreeVolume"), 2, "the first detach and the forced one");
 	});
 
+	// Windows gives the ID of a process that has exited to later processes: a process named by an ID the caller lets go
+	// counts as that process only while it is one of the processes that started Atomic, read again now, and started when
+	// Windows says the holder did.
+	for (const [title, setUp] of [
+		[
+			"a later process got the ID of one that started Atomic",
+			(model: WindowsStorageModel) => {
+				startedBy(model, [[31, "134000000000001000"]]);
+				model.holders = ["31\tpwsh.exe\t134000000000001700"];
+			},
+		],
+		[
+			"it started a microsecond later, which a JavaScript number can't tell apart",
+			(model: WindowsStorageModel) => {
+				assert.equal(Number(134000000000001030n), Number(134000000000001020n));
+				startedBy(model, [[31, "134000000000001020"]]);
+				model.holders = ["31\tpwsh.exe\t134000000000001030"];
+			},
+		],
+		[
+			"the ID no longer names one of the processes that started Atomic",
+			(model: WindowsStorageModel) => {
+				startedBy(model, [[32, "134000000000001500"]]);
+				model.holders = ["31\tpwsh.exe\t134000000000001000"];
+			},
+		],
+		[
+			"the process that holds it is named without when it started",
+			(model: WindowsStorageModel) => {
+				startedBy(model, [[31, "134000000000001000"]]);
+				model.holders = ["31\tpwsh.exe"];
+			},
+		],
+		[
+			"Windows' process table can't be read",
+			(model: WindowsStorageModel) => {
+				model.holders = ["31\tpwsh.exe\t134000000000001000"];
+			},
+		],
+	] as const) {
+		test(`refuses when a process the caller lets go can't be told apart from a later one: ${title}`, async () => {
+			const w = await attached((model) => {
+				model.lockFailures[LOCKED] = 3;
+				setUp(model);
+			});
+
+			const error = await rejection(
+				w.controller.unmount({
+					imagePath: w.image,
+					mountPoint: w.mountPoint,
+					format: "vhdx-ntfs",
+					forceWhenOnlyHeldBy: [process.pid, 31],
+				}),
+			);
+
+			assert.ok(isSnapshotError(error));
+			assert.equal(error.code, "busy");
+			assert.match(error.message, /using the folder: pwsh\.exe \(pid 31\)\. Stop them/u);
+			assert.deepEqual(w.standIn.read().attached, [w.image]);
+			assert.equal(scriptsRun(w, "AtomicWorktreeVolume"), 1, "no forced detach");
+		});
+	}
+
+	test("detaches anyway when only this process uses the worktree, which no later process can be", async () => {
+		const w = await attached((model) => {
+			model.lockFailures[LOCKED] = 3;
+			model.holders = [`${process.pid}\tnode.exe`];
+		});
+
+		const outcome = await w.controller.unmount({
+			imagePath: w.image,
+			mountPoint: w.mountPoint,
+			format: "vhdx-ntfs",
+			forceWhenOnlyHeldBy: [process.pid],
+		});
+
+		assert.deepEqual(outcome, { forcedWhileInUse: [`node.exe (pid ${process.pid})`] });
+		assert.deepEqual(w.standIn.read().attached, []);
+	});
+
 	test("refuses when any other program uses the worktree too", async () => {
 		const w = await attached((model) => {
 			model.lockFailures[LOCKED] = 3;
-			model.holders = ["31\tpwsh.exe", "40\teditor.exe"];
+			startedBy(model, [[31, "134000000000001000"]]);
+			model.holders = ["31\tpwsh.exe\t134000000000001000", "40\teditor.exe\t134000000000000900"];
 		});
 
 		const error = await rejection(
@@ -820,6 +927,42 @@ controllerTest("the current folder of a process inside a worktree the Windows co
 
 		assert.equal(process.cwd(), w.inside);
 	});
+
+	test("stays where it was, and forces no detach, when stopped while checking who holds the worktree", async () => {
+		const w = await attachedFrom();
+		w.standIn.update((model) => {
+			model.lockFailures[VOLUME.slice(0, -1)] = 3;
+			startedBy(model, [[31, "134000000000001000"]]);
+			model.holders = ["31\tpwsh.exe\t134000000000001000"];
+			// The detach's own search for programs run from the worktree answers at once; the reading of Windows'
+			// process table that checks the holder hangs.
+			model.processListingDelaysMs = [0, 30_000];
+		});
+		const stop = new AbortController();
+
+		const unmounting = rejection(
+			w.controller.unmount({
+				imagePath: w.image,
+				mountPoint: w.mountPoint,
+				format: "vhdx-ntfs",
+				forceWhenOnlyHeldBy: [process.pid, 31],
+				signal: stop.signal,
+			}),
+		);
+		for (let waited = 0; w.standIn.callsTo("Get-CimInstance").length < 2; waited += 50) {
+			assert.ok(waited < 20_000, "the holder check reads the process table");
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		}
+		const stoppedAt = performance.now();
+		stop.abort(new Error("stopped"));
+		const error = await unmounting;
+
+		assert.ok(performance.now() - stoppedAt < 10_000, "settles without waiting for the process table");
+		assert.equal(error.message, "stopped");
+		assert.equal(process.cwd(), w.inside);
+		assert.equal(scriptsRun(w, "AtomicWorktreeVolume"), 1, "no forced detach");
+		assert.deepEqual(w.standIn.read().attached, [w.image]);
+	}, 60_000);
 
 	test("stays where it was when the detach fails", async () => {
 		const w = await attachedFrom();

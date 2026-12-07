@@ -1,0 +1,3 @@
+### Fixed
+
+- On Windows, the save that ends a session no longer detaches the worktree while an unrelated process uses it. The save lets Atomic and the processes that started it keep the worktree open, and it found those processes by their IDs, which Windows gives to later processes once a process exits. A process now counts as one that started Atomic only while Windows lists it as starting before the process it started, checked again when the detach is refused against the start time Windows gives for the process using the worktree. When Windows' process list can't be read, only Atomic's own process counts.

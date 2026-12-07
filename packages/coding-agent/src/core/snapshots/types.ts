@@ -351,7 +351,10 @@ export interface SnapshotMountContext {
 	 * Processes that may keep the worktree busy without stopping a detach (macOS and Windows): when every program the
 	 * system names as using the worktree is one of these, the built-in controllers detach it as with `force`. The save
 	 * that ends a session passes Atomic's own process and the shells that started it, which only have their current
-	 * folder there. Any other program still makes the detach refuse with `busy`.
+	 * folder there. Any other program still makes the detach refuse with `busy`. Windows gives the ID of a process that has
+	 * exited to later processes, so the built-in Windows controller counts a process other than Atomic's own only while
+	 * it is one of the processes that started Atomic, read again when the detach is refused, and started when Windows
+	 * says the process using the worktree did.
 	 */
 	readonly forceWhenOnlyHeldBy?: readonly number[];
 	/**

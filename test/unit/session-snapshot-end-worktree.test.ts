@@ -391,8 +391,9 @@ describe("the save when a person ends the session", () => {
 
 	for (const platform of ["darwin", "win32"] as const) {
 		test(`on ${platform} the save lets the processes that run the session go`, async () => {
-			onPlatform(platform);
+			// Opened on the real platform, so the native module loads for it; the save then runs as on `platform`.
 			const { session } = await openWorktreeSession({ controller: copyingController() });
+			onPlatform(platform);
 			stand.processIds = [4242, 4343];
 			stand.outcomes = [saved(4)];
 			await saveSnapshotAtSessionEnd(session);
@@ -401,12 +402,21 @@ describe("the save when a person ends the session", () => {
 	}
 
 	test("on macOS, when those processes can't be listed, Atomic and the process that started it are let go", async () => {
-		onPlatform("darwin");
 		const { session } = await openWorktreeSession({ controller: copyingController() });
+		onPlatform("darwin");
 		stand.processIds = new Error("ps: not found");
 		stand.outcomes = [saved(5)];
 		await saveSnapshotAtSessionEnd(session);
 		assert.deepEqual(stand.saves[0]?.forceWhenOnlyHeldBy, [process.pid, process.ppid]);
+	});
+
+	test("on Windows, when those processes can't be listed, only Atomic is let go: the ID of the process that started it may name a later process", async () => {
+		const { session } = await openWorktreeSession({ controller: copyingController() });
+		onPlatform("win32");
+		stand.processIds = new Error("powershell.exe: not found");
+		stand.outcomes = [saved(5)];
+		await saveSnapshotAtSessionEnd(session);
+		assert.deepEqual(stand.saves[0]?.forceWhenOnlyHeldBy, [process.pid]);
 	});
 
 	test("on Linux no process is let go", async () => {

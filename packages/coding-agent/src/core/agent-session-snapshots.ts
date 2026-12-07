@@ -871,9 +871,13 @@ export async function saveSnapshotAtSessionEnd(
 	// session's background work stops first (stopBackgroundWork), and any program still using the worktree, a command
 	// Atomic started and an engine that couldn't step out included, does. Linux saves such a worktree without detaching
 	// it.
+	// Where those processes can't be listed, Windows lets only this process go: the parent ID it was given may name a
+	// later process once that parent exits.
 	const forceWhenOnlyHeldBy =
 		process.platform === "darwin" || process.platform === "win32"
-			? await sessionProcessIds().catch(() => [process.pid, process.ppid])
+			? await sessionProcessIds().catch(() =>
+					process.platform === "win32" ? [process.pid] : [process.pid, process.ppid],
+				)
 			: undefined;
 	// Where the save may detach the worktree, the processes that run the session leave it for the save (the engine is
 	// asked to; the controller moves this process out). From before the save starts until each of them is back in the

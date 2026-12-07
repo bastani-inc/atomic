@@ -3105,7 +3105,7 @@ export class NewImageLeftAttached extends Error {
 
 /** C# for the Windows detach check: an exclusive volume lock, and the programs Restart Manager finds using files. */
 const WINDOWS_VOLUME_HELPER_SOURCE =
-	'using System; using System.Collections.Generic; using System.ComponentModel; using System.IO; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles; public static class AtomicWorktreeVolume { [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template); [DllImport("kernel32.dll", SetLastError = true)] static extern bool DeviceIoControl(SafeFileHandle handle, uint code, IntPtr inBuffer, uint inSize, IntPtr outBuffer, uint outSize, out uint returned, IntPtr overlapped); public static SafeFileHandle LockAndDismount(string volume) { SafeFileHandle handle = CreateFileW(volume, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error()); uint returned; if (!DeviceIoControl(handle, 0x00090018, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero)) { handle.Dispose(); return null; } if (!DeviceIoControl(handle, 0x00090020, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero)) { int error = Marshal.GetLastWin32Error(); handle.Dispose(); throw new Win32Exception(error); } return handle; } [StructLayout(LayoutKind.Sequential)] struct RM_UNIQUE_PROCESS { public int dwProcessId; public System.Runtime.InteropServices.ComTypes.FILETIME ProcessStartTime; } [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct RM_PROCESS_INFO { public RM_UNIQUE_PROCESS Process; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string strAppName; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string strServiceShortName; public int ApplicationType; public uint AppStatus; public uint TSSessionId; [MarshalAs(UnmanagedType.Bool)] public bool bRestartable; } [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmStartSession(out uint session, int flags, string key); [DllImport("rstrtmgr.dll")] static extern int RmEndSession(uint session); [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmRegisterResources(uint session, uint fileCount, string[] files, uint appCount, RM_UNIQUE_PROCESS[] apps, uint serviceCount, string[] services); [DllImport("rstrtmgr.dll")] static extern int RmGetList(uint session, out uint needed, ref uint count, [In, Out] RM_PROCESS_INFO[] info, ref uint reasons); public static string[] RecentFiles(string root, int limit) { var files = new List<FileInfo>(); var folders = new Queue<DirectoryInfo>(); folders.Enqueue(new DirectoryInfo(root)); int visited = 0; while (folders.Count > 0 && visited < 50000) { DirectoryInfo folder = folders.Dequeue(); FileSystemInfo[] entries; try { entries = folder.GetFileSystemInfos(); } catch (Exception) { continue; } foreach (FileSystemInfo entry in entries) { visited++; if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) continue; DirectoryInfo sub = entry as DirectoryInfo; if (sub != null) { if (sub.Name != ".git" && sub.Name != "node_modules" && sub.Name != "System Volume Information" && sub.Name != "$RECYCLE.BIN") folders.Enqueue(sub); } else files.Add((FileInfo)entry); } } files.Sort((a, b) => b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc)); var names = new List<string>(); for (int i = 0; i < files.Count && i < limit; i++) names.Add(files[i].FullName); return names.ToArray(); } public static string[] Holders(string[] files) { var found = new List<string>(); uint session; if (files.Length == 0 || RmStartSession(out session, 0, Guid.NewGuid().ToString()) != 0) return found.ToArray(); try { if (RmRegisterResources(session, (uint)files.Length, files, 0, null, 0, null) != 0) return found.ToArray(); uint needed = 0, count = 0, reasons = 0; if (RmGetList(session, out needed, ref count, null, ref reasons) == 234 && needed > 0) { var info = new RM_PROCESS_INFO[needed]; count = needed; if (RmGetList(session, out needed, ref count, info, ref reasons) == 0) for (int i = 0; i < count; i++) found.Add(info[i].Process.dwProcessId + "\\t" + info[i].strAppName); } } finally { RmEndSession(session); } return found.ToArray(); } }';
+	'using System; using System.Collections.Generic; using System.ComponentModel; using System.IO; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles; public static class AtomicWorktreeVolume { [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template); [DllImport("kernel32.dll", SetLastError = true)] static extern bool DeviceIoControl(SafeFileHandle handle, uint code, IntPtr inBuffer, uint inSize, IntPtr outBuffer, uint outSize, out uint returned, IntPtr overlapped); public static SafeFileHandle LockAndDismount(string volume) { SafeFileHandle handle = CreateFileW(volume, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error()); uint returned; if (!DeviceIoControl(handle, 0x00090018, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero)) { handle.Dispose(); return null; } if (!DeviceIoControl(handle, 0x00090020, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero)) { int error = Marshal.GetLastWin32Error(); handle.Dispose(); throw new Win32Exception(error); } return handle; } [StructLayout(LayoutKind.Sequential)] struct RM_UNIQUE_PROCESS { public int dwProcessId; public System.Runtime.InteropServices.ComTypes.FILETIME ProcessStartTime; } [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct RM_PROCESS_INFO { public RM_UNIQUE_PROCESS Process; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string strAppName; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string strServiceShortName; public int ApplicationType; public uint AppStatus; public uint TSSessionId; [MarshalAs(UnmanagedType.Bool)] public bool bRestartable; } [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmStartSession(out uint session, int flags, string key); [DllImport("rstrtmgr.dll")] static extern int RmEndSession(uint session); [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmRegisterResources(uint session, uint fileCount, string[] files, uint appCount, RM_UNIQUE_PROCESS[] apps, uint serviceCount, string[] services); [DllImport("rstrtmgr.dll")] static extern int RmGetList(uint session, out uint needed, ref uint count, [In, Out] RM_PROCESS_INFO[] info, ref uint reasons); public static string[] RecentFiles(string root, int limit) { var files = new List<FileInfo>(); var folders = new Queue<DirectoryInfo>(); folders.Enqueue(new DirectoryInfo(root)); int visited = 0; while (folders.Count > 0 && visited < 50000) { DirectoryInfo folder = folders.Dequeue(); FileSystemInfo[] entries; try { entries = folder.GetFileSystemInfos(); } catch (Exception) { continue; } foreach (FileSystemInfo entry in entries) { visited++; if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) continue; DirectoryInfo sub = entry as DirectoryInfo; if (sub != null) { if (sub.Name != ".git" && sub.Name != "node_modules" && sub.Name != "System Volume Information" && sub.Name != "$RECYCLE.BIN") folders.Enqueue(sub); } else files.Add((FileInfo)entry); } } files.Sort((a, b) => b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc)); var names = new List<string>(); for (int i = 0; i < files.Count && i < limit; i++) names.Add(files[i].FullName); return names.ToArray(); } public static string[] Holders(string[] files) { var found = new List<string>(); uint session; if (files.Length == 0 || RmStartSession(out session, 0, Guid.NewGuid().ToString()) != 0) return found.ToArray(); try { if (RmRegisterResources(session, (uint)files.Length, files, 0, null, 0, null) != 0) return found.ToArray(); uint needed = 0, count = 0, reasons = 0; if (RmGetList(session, out needed, ref count, null, ref reasons) == 234 && needed > 0) { var info = new RM_PROCESS_INFO[needed]; count = needed; if (RmGetList(session, out needed, ref count, info, ref reasons) == 0) for (int i = 0; i < count; i++) found.Add(info[i].Process.dwProcessId + "\\t" + info[i].strAppName + "\\t" + ((((long)(uint)info[i].Process.ProcessStartTime.dwHighDateTime) << 32) | (long)(uint)info[i].Process.ProcessStartTime.dwLowDateTime)); } } finally { RmEndSession(session); } return found.ToArray(); } }';
 
 /** Exit code of the Windows unmount script when another program opened the image file while it was being detached. */
 const WINDOWS_UNMOUNT_IMAGE_IN_USE = 9;
@@ -5477,7 +5477,19 @@ function createWindowsMountController(): SnapshotMountController {
 			let holders = windowsHolders(res.stdout);
 			// When only the processes the caller lets go hold the worktree (the shells that started Atomic, which only
 			// have their current folder there), detach anyway, as `force` does.
-			if (res.exitCode === 3 && !force && forceWhenOnlyHeldBy?.length && heldOnlyBy(holders, forceWhenOnlyHeldBy)) {
+			let onlyLetGo = false;
+			try {
+				onlyLetGo =
+					res.exitCode === 3 &&
+					!force &&
+					forceWhenOnlyHeldBy !== undefined &&
+					forceWhenOnlyHeldBy.length > 0 &&
+					(await windowsHeldOnlyBy(res.stdout, forceWhenOnlyHeldBy, signal));
+			} catch (error) {
+				restoreCwd();
+				throw error;
+			}
+			if (onlyLetGo) {
 				try {
 					res = await runPsRaw(windowsUnmountImageScript(imagePath, mountPoint, { force: true }), signal);
 				} catch (error) {
@@ -5754,39 +5766,139 @@ export function holdersOutside(holders: readonly string[], pids: readonly number
 	});
 }
 
-/** Every process's parent, from one listing of the process table (empty when it can't be read). */
-async function readParentProcessIds(): Promise<Map<number, number>> {
-	const parentOf = new Map<number, number>();
-	const listed =
-		process.platform === "win32"
-			? await runCommandAsync("powershell.exe", [
-					"-NoProfile",
-					"-NonInteractive",
-					"-Command",
-					'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }',
-				]).catch(() => undefined)
-			: // An absolute path first: a session can run with a PATH that doesn't list /bin.
-				await runCommandAsync("/bin/ps", ["-A", "-o", "pid=,ppid="])
-					.catch(() => runCommandAsync("ps", ["-A", "-o", "pid=,ppid="]))
-					.catch(() => undefined);
-	for (const line of listed?.stdout.split(/\r?\n/u) ?? []) {
-		const [pid, parent] = line.trim().split(/\s+/u).map(Number);
-		if (Number.isInteger(pid) && Number.isInteger(parent)) parentOf.set(pid!, parent!);
+/** A listed process: its parent, and on Windows when it started, when the listing says (see readWindowsProcessTable). */
+interface ListedProcess {
+	readonly parent: number;
+	readonly started?: bigint;
+}
+
+/** `pid parent [start]` lines, as the process table listings print them, by process ID. */
+function parseProcessTable(stdout: string): Map<number, ListedProcess> {
+	const listed = new Map<number, ListedProcess>();
+	for (const line of stdout.split(/\r?\n/u)) {
+		const [pid = "", parent = "", started = ""] = line.trim().split(/\s+/u);
+		if (!/^\d+$/u.test(pid) || !/^\d+$/u.test(parent)) continue;
+		// Windows' ticks are near 1.3e17, past what a JavaScript number holds exactly: they are compared as bigints.
+		listed.set(Number(pid), {
+			parent: Number(parent),
+			...(/^\d+$/u.test(started) ? { started: BigInt(started) } : {}),
+		});
 	}
-	return parentOf;
+	return listed;
+}
+
+/**
+ * Windows' process table: each process's parent, and when it started in 100-ns ticks since 1601 UTC as
+ * `ToFileTimeUtc` gives it (Windows lists the start to the microsecond). Empty when it can't be read.
+ */
+async function readWindowsProcessTable(signal?: AbortSignal): Promise<Map<number, ListedProcess>> {
+	const listed = await runCommandAsync(
+		"powershell.exe",
+		[
+			"-NoProfile",
+			"-NonInteractive",
+			"-Command",
+			'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $(if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() })" }',
+		],
+		{ signal },
+	).catch((error: unknown) => {
+		// A stopped caller stops here too; a listing that fails otherwise is an empty one.
+		if (signal?.aborted) throw error;
+		return undefined;
+	});
+	return parseProcessTable(listed?.exitCode === 0 ? listed.stdout : "");
+}
+
+/** Every process's parent, from one `ps` listing (empty when it can't be read). */
+async function readPosixProcessTable(): Promise<Map<number, ListedProcess>> {
+	// An absolute path first: a session can run with a PATH that doesn't list /bin.
+	const listed = await runCommandAsync("/bin/ps", ["-A", "-o", "pid=,ppid="])
+		.catch(() => runCommandAsync("ps", ["-A", "-o", "pid=,ppid="]))
+		.catch(() => undefined);
+	return parseProcessTable(listed?.stdout ?? "");
 }
 
 /** The processes that started this one, nearest first: its parent, that one's parent, and so on (at most 32). */
 export async function ancestorProcessIds(): Promise<number[]> {
-	return ancestorsIn(await readParentProcessIds());
+	if (process.platform === "win32") return [...windowsAncestorsIn(await readWindowsProcessTable()).keys()];
+	return ancestorsIn(await readPosixProcessTable());
 }
 
-function ancestorsIn(parentOf: ReadonlyMap<number, number>): number[] {
+function ancestorsIn(parentOf: ReadonlyMap<number, ListedProcess>): number[] {
+	// Without a listing, only the parent the operating system gave this process is known.
+	if (parentOf.size === 0) return process.ppid > 1 ? [process.ppid] : [];
 	const ids: number[] = [];
-	for (let pid = process.ppid; pid > 1 && !ids.includes(pid) && ids.length < 32; pid = parentOf.get(pid) ?? 0) {
+	for (
+		let pid = process.ppid;
+		pid > 1 && !ids.includes(pid) && ids.length < 32;
+		pid = parentOf.get(pid)?.parent ?? 0
+	) {
 		ids.push(pid);
 	}
 	return ids;
+}
+
+/**
+ * The processes that started this one on Windows, nearest first, with when each started (at most 32). Windows keeps a
+ * process's parent ID after that parent exits and gives the ID to later processes, so a listed parent counts only when
+ * it is listed as starting before its child: the walk stops at a parent listed as starting later or at the same time,
+ * or without a start. Without this process in the listing (or without a listing) there are none: then the parent ID
+ * this process was given may name a later process too.
+ */
+function windowsAncestorsIn(listed: ReadonlyMap<number, ListedProcess>): Map<number, bigint> {
+	const ancestors = new Map<number, bigint>();
+	let child = listed.get(process.pid);
+	while (child?.started !== undefined && ancestors.size < 32) {
+		const childStarted = child.started;
+		const pid = child.parent;
+		const parent = listed.get(pid);
+		if (pid <= 1 || pid === process.pid || ancestors.has(pid)) break;
+		if (parent?.started === undefined || parent.started >= childStarted) break;
+		ancestors.set(pid, parent.started);
+		child = parent;
+	}
+	return ancestors;
+}
+
+/**
+ * Each process that `HOLDER<tab><pid><tab><name><tab><start>` lines name, with when it started (Restart Manager's
+ * 100-ns ticks since 1601 UTC); undefined where a line gives no start, or lines naming it give different ones.
+ */
+function windowsHolderStarts(stdout: string): Map<number, bigint | undefined> {
+	const starts = new Map<number, bigint | undefined>();
+	for (const line of stdout.split(/\r?\n/u)) {
+		if (!line.startsWith("HOLDER\t")) continue;
+		const [, pid = "", , start = ""] = line.split("\t");
+		if (!/^\d+$/u.test(pid)) continue;
+		const started = /^\d+$/u.test(start) ? BigInt(start) : undefined;
+		const id = Number(pid);
+		starts.set(id, starts.has(id) && starts.get(id) !== started ? undefined : started);
+	}
+	return starts;
+}
+
+/**
+ * Whether the processes Restart Manager names in `stdout` include one and are all in `pids`, each still the process the
+ * ID named when `pids` was read. Windows gives the ID of a process that exited to later processes, so a process other
+ * than this one counts only when it is, in Windows' process table read now, one of the processes that started this
+ * one, listed as starting when Restart Manager says the holder started. An ID alone never counts.
+ */
+async function windowsHeldOnlyBy(stdout: string, pids: readonly number[], signal?: AbortSignal): Promise<boolean> {
+	const holders = windowsHolderStarts(stdout);
+	if (holders.size === 0 || ![...holders.keys()].every((pid) => pids.includes(pid))) return false;
+	if ([...holders.keys()].every((pid) => pid === process.pid)) return true;
+	const ancestors = windowsAncestorsIn(await readWindowsProcessTable(signal));
+	return [...holders].every(
+		([pid, started]) => pid === process.pid || (started !== undefined && sameStart(ancestors.get(pid), started)),
+	);
+}
+
+/**
+ * Whether a start Windows' process table lists (to the microsecond) is the start Restart Manager gives (to the 100 ns):
+ * the listed one is the exact one cut to its microsecond.
+ */
+function sameStart(listed: bigint | undefined, exact: bigint): boolean {
+	return listed !== undefined && exact >= listed && exact - listed < 10n;
 }
 
 /**
