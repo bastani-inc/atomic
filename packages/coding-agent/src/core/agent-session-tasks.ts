@@ -435,11 +435,17 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 			>
 		) => {
 			// Save the task's kind with the intent: a notice replayed after a restart has no task record to read it from.
+			// Decide foreground vs background from the supervisor's eviction-proof settlement metadata, never by
+			// inferring foreground-ness from whether the task record is still retained in taskRecords().
 			const record = this._agentTaskHost?.taskRecords(new Set([receipt.taskId]))[0];
-			const kind = closingTaskKinds.get(this)?.get(receipt.taskId) ?? record?.kind;
+			const kind = timing?.kind ?? closingTaskKinds.get(this)?.get(receipt.taskId) ?? record?.kind;
+			const isForegroundCommand =
+				timing?.wasBackground !== undefined
+					? kind === "command" && !timing.wasBackground
+					: record?.kind === "command" && !record.wasBackground;
 			// Foreground commands already returned their result inline through the tool call; never record an intent
 			// or retain their record in the outbox so crashes never replay finished foreground shells.
-			if (record?.kind === "command" && !record.wasBackground) {
+			if (isForegroundCommand) {
 				if (this._agentTaskHost !== undefined) {
 					forgetChildDelivery(this._agentTaskHost, receipt.completionId, receipt.taskId);
 					this._agentTaskHost.forgetSettlementReturned(receipt.completionId);

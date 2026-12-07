@@ -13,6 +13,7 @@ import {
 	SettledShells,
 	SHELL_OUTPUT_NOT_KEPT,
 } from "../src/core/tasks/settled-shells.js";
+import { TaskSubscription } from "../src/core/tasks/supervisor.js";
 import type { BashToolDetails } from "../src/core/tools/bash.js";
 import { type ShellGate, shellGate } from "./helpers/shell-gate.js";
 import { createHarness, type Harness } from "./suite/harness.js";
@@ -131,19 +132,49 @@ test("a shell notice built after its task's record was evicted still shows the c
 	assert.ok(requests[0]?.includes(MARKER), "the model request carried the output");
 });
 
+/** Holds `TaskSubscription.drain()` until `release()`, forcing `onTaskSettled` to run after eviction. */
+function holdSubscriptionDrains(): { release: () => void } {
+	let held = true;
+	const deferred = new Set<TaskSubscription>();
+	const realDrain = TaskSubscription.prototype.drain;
+	const spy = vi.spyOn(TaskSubscription.prototype, "drain").mockImplementation(function (this: TaskSubscription) {
+		if (held) {
+			deferred.add(this);
+			return;
+		}
+		return realDrain.call(this);
+	});
+	return {
+		release: () => {
+			held = false;
+			spy.mockRestore();
+			for (const subscription of deferred) subscription.drain();
+			deferred.clear();
+		},
+	};
+}
+
 test("a foreground shell whose record is evicted before its notice would be built gets no notice", async () => {
 	const harness = await chat();
 	const { session, sessionManager } = harness;
 	const host = session.getAgentTaskHost();
 	const shell = session.agent.state.tools.find((tool) => tool.name === shellName);
 	assert.ok(shell, `${shellName} is registered`);
-	await shell.execute("run", {
-		command: process.platform === "win32" ? `Write-Output '${MARKER}'` : `printf '${MARKER}'`,
-	});
-	const [ran] = host.taskRecords().filter((task) => task.kind === "command");
-	assert.ok(ran && !ran.wasBackground, "the shell ran in the foreground");
-	evict(host, ran.ref.taskId);
-	await new Promise((resolve) => setTimeout(resolve, 100));
+	// Force the watcher drain (which calls onTaskSettled) to happen strictly AFTER shell.execute() resolves and evict() runs,
+	// reproducing the Windows race deterministically on every platform.
+	const drains = holdSubscriptionDrains();
+	try {
+		await shell.execute("run", {
+			command: process.platform === "win32" ? `Write-Output '${MARKER}'` : `printf '${MARKER}'`,
+		});
+		const [ran] = host.taskRecords().filter((task) => task.kind === "command");
+		assert.ok(ran && !ran.wasBackground, "the shell ran in the foreground");
+		evict(host, ran.ref.taskId);
+	} finally {
+		drains.release();
+	}
+	host.ownerBinding.supervisor.reportSettledTasks(host.ownerBinding.owner);
+	await new Promise((resolve) => setTimeout(resolve, 50));
 
 	assert.equal(
 		sessionManager
@@ -160,6 +191,40 @@ test("a foreground shell whose record is evicted before its notice would be buil
 		"a foreground shell writes no completion ack",
 	);
 	assert.deepEqual(noticeTexts(sessionManager), [], "its tool call already returned the result");
+});
+
+test("a background shell whose record is evicted before onTaskSettled runs still writes a command intent and delivers its notice", async () => {
+	const harness = await chat();
+	harness.setResponses([fauxAssistantMessage("Noted.")]);
+	const { session, sessionManager } = harness;
+	const host = session.getAgentTaskHost();
+	const id = await startBackground(session);
+
+	const drains = holdSubscriptionDrains();
+	try {
+		finish(id);
+		await vi.waitFor(
+			() => {
+				const rec = host.taskRecords(new Set([id]))[0];
+				assert.ok(rec?.execution.kind === "settled" && rec.wasBackground === true);
+			},
+			{ timeout: 15_000 },
+		);
+		evict(host, id);
+	} finally {
+		drains.release();
+	}
+	host.ownerBinding.supervisor.reportSettledTasks(host.ownerBinding.owner);
+
+	await vi.waitFor(() => assert.equal(noticeTexts(sessionManager).length, 1), { timeout: 15_000 });
+	await vi.waitFor(() => assert.equal(pendingTaskCompletionIntents(sessionManager).length, 0), { timeout: 15_000 });
+	const intents = sessionManager
+		.getEntries()
+		.filter((entry) => entry.type === "custom" && entry.customType === "task-completion-intent")
+		.map((entry) => (entry as { data?: { taskKind?: string; interruptedByRestart?: boolean } }).data);
+	const settled = intents.filter((data) => data?.interruptedByRestart !== true);
+	assert.equal(settled.length, 1);
+	assert.equal(settled[0]?.taskKind, "command");
 });
 
 test("a shell notice whose output was dropped past the memory budget, with its task gone, says the output was not kept", async () => {

@@ -326,7 +326,10 @@ type CommandStart = {
  * exit, and the owner's drain see it settled, before the launch registers its task. The launch holds that settlement
  * and reports it once it has registered the task or failed to, so the host can resolve each task it is told settled.
  */
-type CommandLaunch = { settled?: { readonly ref: C.NativeTaskRef; readonly receipt: native.SettlementReceipt } };
+type SettledRecordSummary = { readonly kind: C.TaskRecord["kind"]; readonly wasBackground: boolean };
+type CommandLaunch = {
+	settled?: { readonly ref: C.NativeTaskRef; readonly receipt: native.SettlementReceipt } & SettledRecordSummary;
+};
 /**
  * A command launch's claim on a shell-command slot, from its launch until its command ends. A claim that got no slot
  * at launch waits in its session's queue with its command admitted but not started (`deferred`); the slot it gets
@@ -1699,17 +1702,27 @@ export class TaskSupervisor {
 							if (!settled.ok) throw new Error(settled.error.message);
 							// A command that exited before its launch registered it is reported by that launch. A closing owner
 							// reports every settlement it drains.
+							const settledRecord: SettledRecordSummary = {
+								kind: record.kind,
+								wasBackground: record.wasBackground === true,
+							};
 							const launch = ownerState.commandLaunches.get(record.launchOperationId);
 							if (
 								launch !== undefined &&
 								!ownerState.tasks.has(record.ref.taskId) &&
 								!ownerState.closing.signal.aborted
 							) {
-								launch.settled = { ref: record.ref, receipt: settled.value };
+								launch.settled = { ref: record.ref, receipt: settled.value, ...settledRecord };
 								unnoticed.delete(taskId);
 								continue;
 							}
-							this.#notifyTaskSettled(ownerState, record.ref, settled.value, record.launchOperationId);
+							this.#notifyTaskSettled(
+								ownerState,
+								record.ref,
+								settled.value,
+								record.launchOperationId,
+								settledRecord,
+							);
 							unnoticed.delete(taskId);
 						} catch (error) {
 							unnoticed.add(taskId);
@@ -1816,6 +1829,7 @@ export class TaskSupervisor {
 		ref: C.NativeTaskRef,
 		receipt: native.SettlementReceipt,
 		operation: string,
+		settledRecord?: SettledRecordSummary,
 	): void {
 		if (!state.host.binding.onTaskSettled || state.settledTasks.has(ref.taskId)) return;
 		// Runner outcomes and snapshot recovery share one delivery door. Mark before
@@ -1824,6 +1838,20 @@ export class TaskSupervisor {
 		const launchedBy = state.launches.launchers.get(operation);
 		const launchedAt = state.launches.launchedAt.get(operation);
 		const span = state.launches.agentSpans.get(ref.taskId);
+		const elapsedMs = span
+			? C.spanElapsedMs(span)
+			: launchedAt === undefined
+				? undefined
+				: Math.max(0, Date.now() - launchedAt);
+		const timing: C.SettlementTiming | undefined =
+			elapsedMs === undefined && settledRecord === undefined
+				? undefined
+				: {
+						...(elapsedMs === undefined ? {} : { elapsedMs }),
+						...(settledRecord === undefined
+							? {}
+							: { kind: settledRecord.kind, wasBackground: settledRecord.wasBackground }),
+					};
 		state.host.binding.onTaskSettled(
 			ref,
 			{
@@ -1833,11 +1861,7 @@ export class TaskSupervisor {
 				completionId: receipt.completionId,
 				...(launchedBy === undefined ? {} : { launchedBy }),
 			},
-			span
-				? { elapsedMs: C.spanElapsedMs(span) }
-				: launchedAt === undefined
-					? undefined
-					: { elapsedMs: Math.max(0, Date.now() - launchedAt) },
+			timing,
 		);
 	}
 	async startCommandTask(
@@ -2188,7 +2212,10 @@ export class TaskSupervisor {
 		if (settled === undefined) return;
 		launch.settled = undefined;
 		try {
-			this.#notifyTaskSettled(state, settled.ref, settled.receipt, operation);
+			this.#notifyTaskSettled(state, settled.ref, settled.receipt, operation, {
+				kind: settled.kind,
+				wasBackground: settled.wasBackground,
+			});
 		} catch {
 			// As in a drain, the host's failure neither redelivers the settlement nor undoes the launch.
 		}
@@ -2346,7 +2373,11 @@ export class TaskSupervisor {
 				!state.settledTasks.has(id)
 			) {
 				const settled = this.#native.taskSettlement(taskState.native);
-				if (settled.ok) this.#notifyTaskSettled(state, taskState.ref, settled.value, taskState.operation);
+				if (settled.ok)
+					this.#notifyTaskSettled(state, taskState.ref, settled.value, taskState.operation, {
+						kind: taskState.kind ?? "agent",
+						wasBackground: true,
+					});
 			}
 			return acknowledged;
 		};
@@ -2428,7 +2459,11 @@ export class TaskSupervisor {
 					}
 					return mapped(
 						this.#native.reportRunnerOutcome(runner.value, result),
-						(receipt) => this.#notifyTaskSettled(state, taskState.ref, receipt, taskState.operation),
+						(receipt) =>
+							this.#notifyTaskSettled(state, taskState.ref, receipt, taskState.operation, {
+								kind: taskState.kind ?? "agent",
+								wasBackground: true,
+							}),
 						reportErrors,
 					);
 				});
