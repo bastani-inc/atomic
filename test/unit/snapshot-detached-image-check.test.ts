@@ -6,9 +6,9 @@
  * volume shows given by the test.
  */
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
 import {
 	type BackingFileStatStamp,
@@ -28,12 +28,15 @@ const { detachedImageShowsListing } = await import("../../packages/coding-agent/
 
 const DIGEST = "d".repeat(64);
 const roots: string[] = [];
-let previousPath: string | undefined;
+let previousEnv: Readonly<Record<string, string | undefined>> | undefined;
 
 afterEach(() => {
 	listing.matches = true;
-	if (previousPath !== undefined) process.env.PATH = previousPath;
-	previousPath = undefined;
+	for (const [name, value] of Object.entries(previousEnv ?? {})) {
+		if (value === undefined) delete process.env[name];
+		else process.env[name] = value;
+	}
+	previousEnv = undefined;
 	while (roots.length > 0) rmSync(roots.pop()!, { recursive: true, force: true });
 });
 
@@ -43,11 +46,13 @@ interface Image {
 	readonly stamp: BackingFileStatStamp;
 	/** Every run of the fake attach tool, as its arguments joined by spaces. */
 	calls(): string[];
+	/** The private folder the last run named, as one argument. */
+	folder(): string;
 }
 
 /**
- * An image file and a fake `tool` command on PATH. For `hdiutil`, `attach` and `detach` are shell lines run for those
- * steps (`$folder` is the private folder, `$image` the image); every run exits 0 unless its line says otherwise.
+ * An image file and a fake `tool` command on PATH. For `hdiutil`, `attach` and `detach` are fixed shell lines run for
+ * those steps (`$folder` is the private folder, `$image` the image); every run exits 0 unless its line says otherwise.
  */
 async function image(
 	tool: "hdiutil" | "powershell.exe",
@@ -62,25 +67,36 @@ async function image(
 	mkdirSync(bin);
 	const log = join(root, "calls");
 	writeFileSync(log, "");
-	// hdiutil gets the folder after `-mountpoint` to attach, and last to detach.
+	// The fake reads every path from the environment, so no path is ever part of its shell source. hdiutil gets the
+	// folder after `-mountpoint` to attach, and last to detach.
 	const script =
 		tool === "hdiutil"
 			? [
-					`image="${path}"`,
+					'image="$ATOMIC_TEST_IMAGE"',
 					'folder=""; prev=""; for a in "$@"; do [ "$prev" = -mountpoint ] && folder="$a"; prev="$a"; done',
 					'[ "$1" = detach ] && folder="$prev"',
+					'printf "%s" "$folder" > "$ATOMIC_TEST_FOLDER_FILE"',
 					`if [ "$1" = attach ]; then ${steps.attach ?? "exit 0"}; else ${steps.detach ?? "exit 0"}; fi`,
 				].join("\n")
 			: "exit 0";
-	writeFileSync(join(bin, tool), `#!/bin/sh\necho "$*" >> "${log}"\n${script}\nexit 0\n`);
+	writeFileSync(join(bin, tool), `#!/bin/sh\necho "$*" >> "$ATOMIC_TEST_CALLS"\n${script}\nexit 0\n`);
 	chmodSync(join(bin, tool), 0o755);
-	previousPath ??= process.env.PATH;
-	process.env.PATH = `${bin}${delimiter}${previousPath ?? ""}`;
+	previousEnv ??= {
+		PATH: process.env.PATH,
+		ATOMIC_TEST_IMAGE: process.env.ATOMIC_TEST_IMAGE,
+		ATOMIC_TEST_FOLDER_FILE: process.env.ATOMIC_TEST_FOLDER_FILE,
+		ATOMIC_TEST_CALLS: process.env.ATOMIC_TEST_CALLS,
+	};
+	process.env.PATH = `${bin}${delimiter}${previousEnv.PATH ?? ""}`;
+	process.env.ATOMIC_TEST_IMAGE = path;
+	process.env.ATOMIC_TEST_FOLDER_FILE = join(root, "folder");
+	process.env.ATOMIC_TEST_CALLS = log;
 	return {
 		root,
 		path,
 		stamp,
 		calls: () => readFileSync(log, "utf8").split("\n").filter(Boolean),
+		folder: () => readFileSync(join(root, "folder"), "utf8"),
 	};
 }
 
@@ -126,8 +142,12 @@ describe.skipIf(process.platform === "win32")("whether a detached image shows it
 		// The detach says it is done but leaves a file behind, so the folder is no empty, unmounted folder.
 		const at = await image("hdiutil", { detach: 'touch "$folder/left-behind"' });
 		assert.equal(await check(at), undefined);
-		const folder = at.calls()[0]!.split(" ")[5]!;
-		rmSync(folder, { recursive: true, force: true });
+		// The check's own folder in the system's temporary folder, left behind with the file in it.
+		const folder = at.folder();
+		assert.equal(dirname(folder), tmpdir());
+		assert.match(basename(folder), /^atomic-restore-check-/u);
+		rmSync(join(folder, "left-behind"));
+		rmdirSync(folder);
 	});
 
 	test("is no when the image file was written, replaced or removed while it was checked", async () => {
