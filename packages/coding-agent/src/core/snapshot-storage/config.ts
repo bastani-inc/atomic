@@ -90,7 +90,7 @@ export interface SnapshotRemovedSettingNotice {
 
 const REMOVED_SNAPSHOT_SETTING_MESSAGES: Readonly<Record<string, string>> = {
 	fullEvery:
-		"`snapshots.fullEvery` was removed in 0.11.0; every disk-image snapshot diffs against its prepared base directly.",
+		"`snapshots.fullEvery` was removed in 0.11.0; with Atomic's own mount on Linux and macOS a save usually adds a layer on the last save and starts a new diff against the base automatically (pass `--full` to `atomic snapshots save` to store one diff against the base).",
 	autoCollect:
 		"`snapshots.autoCollect` was removed in 0.11.0; run `atomic snapshots cleanup` (for example on a schedule) to reclaim unreferenced storage.",
 	collectIntervalSeconds:
