@@ -16,6 +16,7 @@ import { homedir, tmpdir, userInfo } from "node:os";
 import { delimiter, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
+import { windowsPowerShell, windowsSystem32 } from "../../packages/coding-agent/src/core/snapshots/host-tools.js";
 import {
 	readChainMarker,
 	saveSnapshot,
@@ -23,7 +24,10 @@ import {
 	worktreeStateDir,
 	writeChainMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
-import { windowsAccountLabel } from "../../packages/coding-agent/src/core/snapshots/private-state.ts";
+import {
+	assertPrivateStateFolder,
+	windowsAccountLabel,
+} from "../../packages/coding-agent/src/core/snapshots/private-state.ts";
 import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.js";
 import {
 	evaluateWindowsDirectoryAbove,
@@ -766,4 +770,119 @@ describe("snapshot state folders are private to this account", () => {
 		assert.match(refusal.message, /is a link/u);
 		assert.deepEqual(readdirSync(join(root, "real")), []);
 	});
+
+	test.skipIf(!darwin)(
+		"on macOS, a state folder granted to another account after it was checked is refused",
+		async () => {
+			const imageDir = join(tempRoot(), "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			await writeChainMarker(stateDir, marker(imageDir));
+			assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+			execFileSync("/bin/chmod", ["+a", "group:everyone allow add_file", stateDir]);
+			const refusal = refusalOf(await refusalFrom(readChainMarker(stateDir)), stateDir);
+			assert.match(refusal.message, /its access control list gives group:everyone add_file \(entry 0\)/u);
+		},
+	);
+
+	test.skipIf(!darwin)(
+		"on macOS, an only_inherit entry is accepted on a folder above, refused on the state folder itself, and read-only or own-user entries are accepted",
+		async () => {
+			const parent = tempRoot();
+			execFileSync("/bin/chmod", ["+a", "group:everyone allow add_file,only_inherit", parent]);
+			const imageDir = join(parent, "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			await writeChainMarker(stateDir, marker(imageDir));
+			execFileSync("/bin/chmod", ["-N", stateDir]);
+			execFileSync("/bin/chmod", ["+a", "group:everyone allow read", stateDir]);
+			execFileSync("/bin/chmod", ["+a", `user:${userInfo().username} allow add_file`, stateDir]);
+			assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+			execFileSync("/bin/chmod", ["+a", "group:everyone allow add_file,only_inherit", stateDir]);
+			const refusal = refusalOf(await refusalFrom(readChainMarker(stateDir)), stateDir);
+			assert.match(refusal.message, /its access control list gives group:everyone add_file/u);
+		},
+	);
+
+	function windowsSystemTools(): {
+		readonly icacls: string;
+		readonly powershell: string;
+		readonly env: NodeJS.ProcessEnv;
+	} {
+		const system32 = windowsSystem32();
+		const powershell = windowsPowerShell();
+		assert.ok(system32, "Windows System32 folder is available");
+		assert.ok(powershell, "Windows PowerShell is available");
+		const env: NodeJS.ProcessEnv = {
+			...Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== "PATH")),
+			PATH: system32,
+		};
+		return { icacls: join(system32, "icacls.exe"), powershell, env };
+	}
+
+	test.skipIf(posix)(
+		"on Windows, a state folder with a single quote in its name produces a PowerShell fix command that repairs it",
+		async () => {
+			const { icacls, powershell, env } = windowsSystemTools();
+			const loose = join(tempRoot(), "bob's-loose");
+			mkdirSync(loose);
+			execFileSync(icacls, [loose, "/grant", "*S-1-5-32-545:(OI)(CI)M"], { windowsHide: true });
+			const looseState = worktreeStateDir(loose, WORKTREE_ID);
+			const refusal = refusalOf(await refusalFrom(readChainMarker(looseState)), loose);
+			const command = /Fix it in PowerShell with: (.*)$/u.exec(refusal.message)?.[1];
+			assert.ok(command, refusal.message);
+			assert.ok(command.includes("bob''s-loose"), command);
+			execFileSync(powershell, ["-NoProfile", "-NonInteractive", "-Command", command], {
+				cwd: tempRoot(),
+				env,
+				windowsHide: true,
+			});
+			assert.equal((await readChainMarker(looseState))?.chain ?? "none", "none");
+		},
+	);
+
+	test.skipIf(posix)(
+		"on Windows, a nonexistent local device path is not refused as a network share while malformed UNC paths are",
+		async () => {
+			const missing = join(tempRoot(), "never-created");
+			assert.equal(await assertPrivateStateFolder(`\\\\?\\${missing}`), false);
+			for (const bad of ["\\\\a\\c:\\images", "\\\\?\\1:\\images", "\\\\?\\UNC\\server\\share\\images"]) {
+				const refusal = refusalOf(await refusalFrom(assertPrivateStateFolder(bad)), bad);
+				assert.match(refusal.message, /because it is on a network share/u);
+			}
+		},
+	);
+
+	test.skipIf(posix)(
+		"on Windows, a malformed SID is never translated through PowerShell and is returned as written",
+		async () => {
+			for (const bad of ["';echo PWNED;'S-1-5-32-544", "S-1-5-32-544';echo PWNED;'"]) {
+				assert.equal(await windowsAccountLabel(bad), bad);
+			}
+		},
+	);
+
+	test.skipIf(posix)(
+		"on Windows, a folder above that grants another account delete-child or change-permissions is refused with that reason",
+		async () => {
+			const { icacls } = windowsSystemTools();
+			const dcShared = join(tempRoot(), "dc-shared");
+			mkdirSync(dcShared);
+			execFileSync(icacls, [dcShared, "/grant", "*S-1-5-32-545:(DC)"], { windowsHide: true });
+			const dcState = worktreeStateDir(join(dcShared, "images"), WORKTREE_ID);
+			const dcRefusal = refusalOf(
+				await refusalFrom(writeChainMarker(dcState, marker(join(dcShared, "images")))),
+				dcShared,
+			);
+			assert.match(dcRefusal.message, /can rename or delete the folders in the folder/u);
+
+			const wdacShared = join(tempRoot(), "wdac-shared");
+			mkdirSync(wdacShared);
+			execFileSync(icacls, [wdacShared, "/grant", "*S-1-5-32-545:(WDAC)"], { windowsHide: true });
+			const wdacState = worktreeStateDir(join(wdacShared, "images"), WORKTREE_ID);
+			const wdacRefusal = refusalOf(
+				await refusalFrom(writeChainMarker(wdacState, marker(join(wdacShared, "images")))),
+				wdacShared,
+			);
+			assert.match(wdacRefusal.message, /can change the permissions of the folder/u);
+		},
+	);
 });

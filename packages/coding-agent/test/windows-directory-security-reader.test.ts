@@ -190,3 +190,33 @@ test("a native reader failure falls back to asynchronous PowerShell (#5324)", as
 	assert.deepEqual(nativeReader.mock.calls, [[dir]]);
 	assert.deepEqual(triedExecutables(), [powershellCandidates()[0]]);
 });
+
+test("a fresh descriptor read is not shared with a concurrent non-fresh read of the same folder", async () => {
+	const updatedSecurity = {
+		currentSid: "S-1-5-21-1",
+		ownerSid: "S-1-5-21-1",
+		dacl: "D:(A;;FA;;;S-1-5-21-1)(A;;0x1301bf;;;S-1-5-32-545)",
+		accessRules: [
+			{ allow: true, sid: "S-1-5-21-1" },
+			{ allow: true, sid: "S-1-5-32-545" },
+		],
+	};
+	let resolveFirst!: (value: typeof EXPECTED_SECURITY) => void;
+	const firstStarted = new Promise<void>((done) => {
+		nativeReader.mockImplementationOnce(() => {
+			done();
+			return new Promise((resolve) => {
+				resolveFirst = resolve;
+			});
+		});
+	});
+	nativeReader.mockResolvedValueOnce(updatedSecurity);
+
+	const freshRead = readWindowsDirectorySecurityAsync(dir, { fresh: true });
+	await firstStarted;
+	const sharedRead = readWindowsDirectorySecurityAsync(dir);
+	assert.deepEqual(await sharedRead, updatedSecurity);
+	resolveFirst(EXPECTED_SECURITY);
+	assert.deepEqual(await freshRead, EXPECTED_SECURITY);
+	assert.deepEqual(nativeReader.mock.calls, [[dir], [dir]]);
+});
