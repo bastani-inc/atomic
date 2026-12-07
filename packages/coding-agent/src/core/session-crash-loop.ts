@@ -38,10 +38,11 @@ export interface SessionLifecycleManager {
 	appendCustomEntry?(customType: string, data?: unknown): Promise<string>;
 }
 
-interface SessionCrashLoopState {
+export interface SessionCrashLoopState {
 	tripped: boolean;
 	readonly token: string;
 	startRecorded: boolean;
+	startPromise?: Promise<{ readonly tripped: boolean }>;
 	cleanClosed: boolean;
 	healthyTimer?: LongTimeout;
 }
@@ -112,50 +113,58 @@ export function isSessionCrashLoopTripped(manager: SessionLifecycleManager): boo
 
 /**
  * Evaluates and arms the session recovery lifecycle BEFORE any restore or wake hook runs.
- * When `hasRecoveryWork` is true (or the guard already tripped), writes a durable `start` (`recovery`) entry
- * and arms a single unref'd monotonic timer to record `healthy` after `windowMs`.
- * Fails closed (`tripped = true`) if recording the durable `start` entry fails.
+ * Shares one in-flight promise across overlapping callers so no recovery path can proceed before the durable
+ * `start` (`recovery`) entry commits. Fails closed (`tripped = true`) if recording the entry fails.
  */
 export async function beginSessionRecoveryLifecycle(
 	manager: SessionLifecycleManager,
 	options: { readonly hasRecoveryWork: boolean; readonly windowMs?: number },
 ): Promise<{ readonly tripped: boolean }> {
 	const state = ensureState(manager);
-	if (state.startRecorded || state.cleanClosed) return { tripped: state.tripped };
+	if (state.startPromise !== undefined) return state.startPromise;
+	if (state.cleanClosed) return { tripped: state.tripped };
 	if (!options.hasRecoveryWork && !state.tripped) return { tripped: false };
 	const sessionId = manager.getSessionId();
-	state.startRecorded = true;
-	if (typeof manager.appendCustomEntry === "function") {
-		try {
-			await manager.appendCustomEntry(SESSION_LIFECYCLE_ENTRY_TYPE, {
-				event: "start",
-				sessionId,
-				token: state.token,
-				attemptKind: "recovery",
-			} satisfies SessionLifecycleEntryData);
-		} catch {
-			// Fail closed: without a durable recovery-start marker, do not auto-restart children.
-			state.tripped = true;
-			return { tripped: true };
+	const promise = (async (): Promise<{ readonly tripped: boolean }> => {
+		if (typeof manager.appendCustomEntry === "function") {
+			try {
+				await manager.appendCustomEntry(SESSION_LIFECYCLE_ENTRY_TYPE, {
+					event: "start",
+					sessionId,
+					token: state.token,
+					attemptKind: "recovery",
+				} satisfies SessionLifecycleEntryData);
+				state.startRecorded = true;
+			} catch {
+				// Fail closed: without a durable recovery-start marker, do not auto-restart or auto-wake children.
+				state.tripped = true;
+				return { tripped: true };
+			}
+			const windowMs = options.windowMs ?? CRASH_LOOP_WINDOW_MS;
+			if (!state.cleanClosed) {
+				state.healthyTimer = setLongTimeout(
+					() => {
+						state.healthyTimer = undefined;
+						if (state.cleanClosed) return;
+						void manager
+							.appendCustomEntry?.(SESSION_LIFECYCLE_ENTRY_TYPE, {
+								event: "healthy",
+								sessionId,
+								token: state.token,
+							} satisfies SessionLifecycleEntryData)
+							.catch(() => {});
+					},
+					windowMs,
+					{ ref: false },
+				);
+			}
+		} else {
+			state.startRecorded = true;
 		}
-		const windowMs = options.windowMs ?? CRASH_LOOP_WINDOW_MS;
-		state.healthyTimer = setLongTimeout(
-			() => {
-				state.healthyTimer = undefined;
-				if (state.cleanClosed) return;
-				void manager
-					.appendCustomEntry?.(SESSION_LIFECYCLE_ENTRY_TYPE, {
-						event: "healthy",
-						sessionId,
-						token: state.token,
-					} satisfies SessionLifecycleEntryData)
-					.catch(() => {});
-			},
-			windowMs,
-			{ ref: false },
-		);
-	}
-	return { tripped: state.tripped };
+		return { tripped: state.tripped };
+	})();
+	state.startPromise = promise;
+	return promise;
 }
 
 /** Records a clean session shutdown so the next resume knows this process did not crash. */
@@ -165,6 +174,7 @@ export async function finishSessionLifecycleCleanClose(manager: SessionLifecycle
 	state.cleanClosed = true;
 	state.healthyTimer?.clear();
 	state.healthyTimer = undefined;
+	if (state.startPromise !== undefined) await state.startPromise.catch(() => undefined);
 	if (!state.startRecorded || typeof manager.appendCustomEntry !== "function") return;
 	try {
 		await manager.appendCustomEntry(SESSION_LIFECYCLE_ENTRY_TYPE, {

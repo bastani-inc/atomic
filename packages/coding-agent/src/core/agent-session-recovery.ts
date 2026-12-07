@@ -9,7 +9,7 @@ import type { SessionRecoveryReport } from "./agent-session-types.js";
 import type { SessionRecoveryReason } from "./extensions/index.js";
 import { beginSessionRecoveryLifecycle } from "./session-crash-loop.ts";
 import { assertSessionOpen, sessionGenerationClosing, trackSessionWork } from "./session-lifecycle-work.ts";
-import { hasOwnPendingTaskCompletionIntents } from "./tasks/completion.js";
+import { hasOwnPendingTaskCompletionIntents, pendingTaskCompletionIntents } from "./tasks/completion.js";
 import { timeStep } from "./timings.ts";
 
 export const SESSION_RECOVERY_NOTICE_TYPE = "session-recovery-notice";
@@ -224,10 +224,12 @@ async function recover(session: AgentSession, reason: SessionRecoveryReason): Pr
 		);
 	}
 
-	if (!isClosing(session) && hasOwnPendingTaskCompletionIntents(session.sessionManager)) {
+	if (!isClosing(session) && pendingTaskCompletionIntents(session.sessionManager).length > 0) {
 		session.getAgentTaskHost();
-		session._taskCompletionOutbox?.adoptSavedIntents();
-		report.completions = (await session._taskCompletionOutbox?.flushRestored()) ?? 0;
+		if (hasOwnPendingTaskCompletionIntents(session.sessionManager)) {
+			session._taskCompletionOutbox?.adoptSavedIntents();
+			report.completions = (await session._taskCompletionOutbox?.flushRestored()) ?? 0;
+		}
 	}
 
 	if (replay.length === 0 || isClosing(session)) return report;

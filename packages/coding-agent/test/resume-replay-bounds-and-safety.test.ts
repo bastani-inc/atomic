@@ -338,6 +338,74 @@ describe("resume replay flood prevention, bounds, and crash-before-ack idempoten
 		assert.deepEqual(pendingTaskCompletionIntents(secondReopen), []);
 	});
 
+	test("compacting past an unacked batched summary card then adding one new completion on tail reopen shows only the new completion", async () => {
+		const store = new MemorySessionStore();
+		const original = await SessionManager.create(store, process.cwd());
+		const id = original.getSessionId();
+		await original.appendMessage({ role: "user", content: "before crash", timestamp: 1 });
+		await original.appendCustomEntries(
+			Array.from({ length: 12 }, (_, i) => ({
+				customType: "task-completion-intent",
+				data: makeEnvelope(`id-${i}`, `task-1-0-${i}`, { recipientSessionId: id }),
+			})),
+		);
+
+		const first = await SessionManager.open(store, id);
+		const origAppend = first.appendCustomEntries.bind(first);
+		first.appendCustomEntries = async (batch, options) => {
+			if (batch.some((e) => e.customType === "task-completion-ack")) throw new Error("temporary ack failure");
+			return origAppend(batch, options);
+		};
+		const h1 = await createHarness({ sessionManager: first });
+		harnesses.push(h1);
+		await h1.session.startPendingRecovery("resume");
+		const firstCards = first
+			.getEntries()
+			.filter((e) => e.type === "custom_message" && e.customType === TASK_COMPLETION_MESSAGE_TYPE);
+		assert.equal(firstCards.length, 1);
+
+		const keep = await first.appendMessage({ role: "user", content: "new turn kept by compaction", timestamp: 2 });
+		await first.appendCompaction("older context compacted", keep, 100, {
+			strategy: "verbatim-lines",
+			form: "cleared",
+			promptVersion: 7,
+			parameters: { query: "clear" },
+			stats: {
+				linesBefore: 1,
+				linesDeleted: 1,
+				linesKept: 0,
+				rangeCount: 1,
+				tokensBefore: 100,
+				tokensAfter: 0,
+				percentReduction: 100,
+			},
+		});
+		// Add 1 brand-new completion after compaction.
+		await first.appendCustomEntry(
+			"task-completion-intent",
+			makeEnvelope("id-12", "task-1-0-12", { recipientSessionId: id }),
+		);
+
+		const tail = await SessionManager.open(store, id, undefined, { history: "tail" });
+		const tailCardsBefore = tail
+			.getEntries()
+			.filter((e) => e.type === "custom_message" && e.customType === TASK_COMPLETION_MESSAGE_TYPE);
+		assert.equal(tailCardsBefore.length, 0, "old summary is outside tail");
+
+		const h2 = await createHarness({ sessionManager: tail });
+		harnesses.push(h2);
+		await h2.session.startPendingRecovery("resume");
+		const shownIds = tail
+			.getEntries()
+			.filter((e) => e.type === "custom_message" && e.customType === TASK_COMPLETION_MESSAGE_TYPE)
+			.flatMap((e) => {
+				const details = e.details as { completionIds?: string[]; completionId?: string } | undefined;
+				return details?.completionIds ?? (details?.completionId ? [details.completionId] : []);
+			});
+		assert.deepEqual(shownIds, ["id-12"], "only the brand-new completion is shown after compaction");
+		assert.deepEqual(pendingTaskCompletionIntents(tail), []);
+	});
+
 	test("a permanently stalled child session store never blocks the parent's batched resume summary or a healthy sibling child", async () => {
 		const store = new MemorySessionStore();
 		const parent = await SessionManager.create(store, process.cwd());
@@ -702,13 +770,22 @@ describe("crash-loop guard lifecycle", () => {
 		const s4 = await SessionManager.open(store, id);
 		assert.equal(isSessionCrashLoopTripped(s4), false, "clean close resets the guard");
 
-		// Failing the durable start write fails closed (tripped = true).
+		// Failing the durable start write fails closed (tripped = true), and overlapping callers await the same write.
 		const s5 = await SessionManager.open(store, id);
+		const gate = Promise.withResolvers<void>();
+		let appendCalls = 0;
 		s5.appendCustomEntry = async () => {
+			appendCalls += 1;
+			await gate.promise;
 			throw new Error("disk full");
 		};
-		const failedWrite = await beginSessionRecoveryLifecycle(s5, { hasRecoveryWork: true, windowMs: 120_000 });
-		assert.equal(failedWrite.tripped, true, "write failure fails closed");
+		const p1 = beginSessionRecoveryLifecycle(s5, { hasRecoveryWork: true, windowMs: 120_000 });
+		const p2 = beginSessionRecoveryLifecycle(s5, { hasRecoveryWork: true, windowMs: 120_000 });
+		gate.resolve();
+		const [r1, r2] = await Promise.all([p1, p2]);
+		assert.equal(appendCalls, 1, "overlapping callers share one durable start write");
+		assert.equal(r1.tripped, true, "first caller fails closed on write failure");
+		assert.equal(r2.tripped, true, "overlapping caller also sees fail-closed result after write settles");
 		assert.equal(isSessionCrashLoopTripped(s5), true);
 	});
 

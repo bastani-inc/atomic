@@ -117,7 +117,7 @@ export function bindReleasedChildWakes(
 	ctx: ExtensionContext,
 	events: IntercomEventBus,
 	dispatcher: AgentWakeDispatcher = agentWakeDispatcher(),
-	start: (work: () => void) => void = (work) => work(),
+	start: (work: (crashLoopTripped?: boolean) => void) => void = (work) => work(),
 ): () => void {
 	const owner = subagentChildOwnerOperations(deps.pi, ctx);
 	// A bound owner's notices follow its live generation; without a binding they go to `events`, as the caller passed.
@@ -351,8 +351,8 @@ export function bindReleasedChildWakes(
 	};
 	const stopReporting = dispatcher.onUnobservedFailure(report);
 	// Route replacement is synchronous at commit. Only start background work after the previous generation retires.
-	start(() => {
-		const crashLoopTripped = isSessionCrashLoopTripped(ctx.sessionManager);
+	start((trippedOverride) => {
+		const crashLoopTripped = trippedOverride ?? isSessionCrashLoopTripped(ctx.sessionManager);
 		reserveAll();
 		wakeReleasedChildrenOfEarlierProcess(dispatcher, ownerSessionId, subagentChildRecordsOf(ownerSessionId), {
 			atomic: deps.pi,

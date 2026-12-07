@@ -59,10 +59,10 @@ export type TaskCompletionEnvelope = {
 	recipientSessionId?: string;
 	/** Attempt-bound private spool basename (`atomic-command-<pid>-<taskId>.<ts>-<32hex>`) for interrupted commands. */
 	spoolFile?: string;
-	/** Device id of the bound private spool file on POSIX. */
-	spoolDev?: number;
-	/** Inode number of the bound private spool file on POSIX. */
-	spoolIno?: number;
+	/** Device id of the bound private spool file on POSIX (decimal string for 64-bit precision). */
+	spoolDev?: string;
+	/** Inode number of the bound private spool file on POSIX (decimal string for 64-bit precision). */
+	spoolIno?: string;
 };
 
 /**
@@ -956,14 +956,20 @@ export class TaskCompletionOutbox {
 	}
 
 	/**
-	 * Take in, as restored, the intents saved in the session of the subagent `childId` that launched shells in this owner
-	 * and runs again: those an earlier process left unacknowledged are delivered to it, as this session's are to this
-	 * session. Only those of its shells this session's owner ran are taken: never the subagent's own, another
-	 * subagent's, or those of its shells another session's owner ran.
+	 * Take in, as restored, the intents saved for the subagent `childId` that launched shells in this owner and runs
+	 * again: first from the subagent's own session (`records`), and also any legacy rows an earlier version saved in
+	 * this parent session for that exact `childId` (on demand only when `childId` runs, never eagerly at parent resume).
+	 * Only those of its shells this session's owner ran are taken: never another subagent's or another owner's.
 	 */
 	adoptLaunchedIntents(childId: string, records: NoticeRecordsSource): void {
 		const here = this.session.getSessionId();
 		this.adopt(records, false, (envelope) => envelope.launchedBy === childId && envelope.launchedIn === here);
+		this.adopt(
+			this.session,
+			true,
+			(envelope) =>
+				envelope.launchedBy === childId && (envelope.launchedIn === undefined || envelope.launchedIn === here),
+		);
 	}
 
 	private adopt(

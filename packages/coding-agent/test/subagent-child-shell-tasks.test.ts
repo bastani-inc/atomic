@@ -376,7 +376,11 @@ test("reopening a parent counts only notices shown in its own chat (#5342)", asy
 		assert.equal(recovery.completions, 0, `reopen ${round} did not show the child's notice`);
 		assert.equal(completionNotices(reopened, shell), 0);
 		assert.equal(acknowledgedBy(reopened, shell), false);
-		assert.equal(keptChildNoticeCount(reopened.getAgentTaskHost(), child.sessionId), 1);
+		assert.equal(
+			keptChildNoticeCount(reopened.getAgentTaskHost(), child.sessionId),
+			0,
+			"legacy child notices stay on disk until the child resumes",
+		);
 		if (round === 2) {
 			const { child: resumed } = await childOf(reopened, root, child.sessionManager);
 			await vi.waitFor(
@@ -579,9 +583,11 @@ test("an ended subagent's shell notice waits for its next run across a restart a
 	assert.ok(file);
 	const reopened = await newSession(root, { sessionManager: await SessionManager.open(file, sessionDir) });
 	await reopened.startPendingRecovery("resume");
-	await vi.waitFor(() => assert.equal(keptChildNoticeCount(reopened.getAgentTaskHost(), endedId), 1), {
-		timeout: 10000,
-	});
+	assert.equal(
+		keptChildNoticeCount(reopened.getAgentTaskHost(), endedId),
+		0,
+		"parent resume does not eagerly load notices for ended children",
+	);
 	assert.equal(acknowledgedBy(reopened, endedShell), false);
 
 	const resumed = await resumeChild(reopened, root, ended.child);

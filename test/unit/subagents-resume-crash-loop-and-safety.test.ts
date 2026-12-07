@@ -18,6 +18,7 @@ import {
 	type SubagentChildRecord,
 } from "../../packages/subagents/src/runs/foreground/subagent-child-records.js";
 import {
+	restoreSubagentChild,
 	restoreSubagentChildren,
 	subagentChildRestoreNotices,
 } from "../../packages/subagents/src/runs/foreground/subagent-child-restore.js";
@@ -196,6 +197,69 @@ test("forkTo copying source subagent-child records never restores source childre
 		const outcomes = await restoreSubagentChildren(restoreDeps(parent, launched), ctx);
 		assert.deepEqual(outcomes, []);
 		assert.equal(launched.length, 0, "source subagent records copied into a fork are never restored");
+	} finally {
+		await resumedHost.close("session-close");
+		removeTempDirectory(cwd);
+	}
+});
+
+test("automatic restore refuses path-only records and pauses queued-unstarted records BEFORE worktree setup hooks run", async () => {
+	const cwd = makeTempDirectory("subagent-pre-worktree-guard-");
+	const resumedHost = taskHost("pre-worktree-host");
+	try {
+		const parent = parentSession(cwd);
+		const ownerId = parent.sessionManager.getSessionId();
+		const dummyFile = join(cwd, "legacy-only.jsonl");
+		writeFileSync(
+			dummyFile,
+			'{"type":"session","version":3,"id":"legacy-only","timestamp":"2026-01-01T00:00:00Z","cwd":"."}\n',
+		);
+		// Poison worktreeSetupHook with a path that would throw/fail if resumeRunWorktree ever executed it.
+		const launched: RunSyncOptions[] = [];
+		const deps = restoreDeps(parent, launched);
+		deps.config.worktreeSetupHook = join(cwd, "nonexistent-hook-that-must-not-run.sh");
+
+		// 1) Legacy path-only record (childSessionFile without childSessionId) with a named worktree.
+		await parent.sessionManager.appendCustomEntry(SUBAGENT_CHILD_RECORD_TYPE, {
+			version: 1,
+			childId: "pathonly:0",
+			runId: "pathonly",
+			index: 0,
+			agent: "worker",
+			state: "running",
+			cwd,
+			childSessionFile: dummyFile,
+			owner: { kind: "session", sessionId: ownerId },
+		} satisfies SubagentChildRecord);
+		// 2) Queued-unstarted record (state: running + launch, no childSessionId/childSessionFile).
+		await parent.sessionManager.appendCustomEntry(SUBAGENT_CHILD_RECORD_TYPE, {
+			version: 1,
+			childId: "queuedonly:0",
+			runId: "queuedonly",
+			index: 0,
+			agent: "worker",
+			state: "running",
+			cwd,
+			launch: { task: "queued task" },
+			owner: { kind: "session", sessionId: ownerId },
+		} satisfies SubagentChildRecord);
+
+		const ctx = parent.ctx(resumedHost);
+		const pathOnlyOutcome = await restoreSubagentChild(deps, ctx, "pathonly:0", {
+			prompt: "wake",
+			reason: "session-restore",
+		});
+		assert.equal(pathOnlyOutcome.kind, "unrestorable", "automatic non-user resume still refuses path-only record");
+		assert.match(pathOnlyOutcome.reason, /session id was not recorded/);
+
+		const queuedOutcome = await restoreSubagentChild(deps, ctx, "queuedonly:0");
+		assert.equal(queuedOutcome.kind, "crash-loop-paused");
+		assert.equal(queuedOutcome.pauseReason, "never-started");
+		assert.equal(launched.length, 0, "neither path-only nor queued-unstarted child launched");
+		const latestQueued = readSubagentChildRecords(parent.sessionManager.getEntries(), ownerId).get("queuedonly:0");
+		assert.equal(latestQueued?.state, "terminal");
+		assert.equal(latestQueued?.terminalStatus, "paused");
+		assert.ok(latestQueued?.launch, "launch metadata preserved for explicit user resume");
 	} finally {
 		await resumedHost.close("session-close");
 		removeTempDirectory(cwd);

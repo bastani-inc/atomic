@@ -55,7 +55,7 @@ async function readOwnedSpoolTail(
 	owner: number,
 	noFollow: number,
 	nonBlock: number,
-	expectedIdentity?: { readonly dev: number; readonly ino: number },
+	expectedIdentity: { readonly dev: string; readonly ino: string },
 ): Promise<CommandOutputExcerpt | undefined> {
 	let file: Awaited<ReturnType<typeof open>>;
 	try {
@@ -64,15 +64,11 @@ async function readOwnedSpoolTail(
 		return undefined;
 	}
 	try {
-		const opened = await file.stat();
-		if (!opened.isFile() || opened.uid !== owner || (opened.mode & 0o077) !== 0) return undefined;
-		if (
-			expectedIdentity !== undefined &&
-			(opened.dev !== expectedIdentity.dev || opened.ino !== expectedIdentity.ino)
-		)
-			return undefined;
-		const { size } = opened;
-		if (size <= 0) return undefined;
+		const opened = await file.stat({ bigint: true });
+		if (!opened.isFile() || opened.uid !== BigInt(owner) || (opened.mode & 0o077n) !== 0n) return undefined;
+		if (String(opened.dev) !== expectedIdentity.dev || String(opened.ino) !== expectedIdentity.ino) return undefined;
+		const size = Number(opened.size);
+		if (!Number.isSafeInteger(size) || size <= 0) return undefined;
 		const start = Math.max(0, size - COMMAND_DETAIL_TAIL_BYTES);
 		const length = size - start;
 		const bytes = Buffer.alloc(length);
@@ -96,22 +92,28 @@ async function readOwnedSpoolTail(
 
 /**
  * The end of the output a background command wrote before a restart interrupted it, read ONLY from the exact private
- * spool file recorded with that command's fallback intent on this host (`spoolFile` with its 128-bit random nonce,
- * plus `(dev, ino)` when recorded). Legacy or unbound envelopes lacking attempt-bound spool provenance omit output
- * rather than scanning tmpdir by PID+taskId (which can repeat across process generations and leak another session's
- * output). Where file owners or no-follow/non-blocking opens are unavailable, as on Windows, no output is shown.
+ * spool file recorded with that command's fallback intent on this host (`spoolFile` with its 128-bit random nonce AND
+ * exact kernel `(spoolDev, spoolIno)`). Legacy or unbound envelopes lacking full attempt provenance omit output rather
+ * than scanning tmpdir by PID+taskId (which can repeat across process generations and leak another session's output).
+ * Where file owners or no-follow/non-blocking opens are unavailable, as on Windows, no output is shown.
  */
 export async function interruptedCommandOutput(
 	envelope: TaskCompletionEnvelope,
 ): Promise<CommandOutputExcerpt | undefined> {
 	const launcher = envelope.launcher;
 	const spoolFile = envelope.spoolFile;
+	const spoolDev = envelope.spoolDev;
+	const spoolIno = envelope.spoolIno;
 	if (
 		envelope.interruptedByRestart !== true ||
 		launcher === undefined ||
 		launcher.host !== hostname() ||
 		typeof spoolFile !== "string" ||
-		spoolFile.length === 0
+		spoolFile.length === 0 ||
+		typeof spoolDev !== "string" ||
+		!/^\d+$/.test(spoolDev) ||
+		typeof spoolIno !== "string" ||
+		!/^\d+$/.test(spoolIno)
 	)
 		return undefined;
 	const owner = process.geteuid?.() ?? process.getuid?.();
@@ -124,12 +126,11 @@ export async function interruptedCommandOutput(
 	if (spoolFile.includes("/") || spoolFile.includes("\\") || spoolFile.includes("\0")) return undefined;
 	const prefix = `atomic-command-${launcher.pid}-${envelope.taskId}.`;
 	if (!spoolFile.startsWith(prefix) || !SPOOL_SUFFIX_PATTERN.test(spoolFile.slice(prefix.length))) return undefined;
-	const expectedIdentity =
-		typeof envelope.spoolDev === "number" && typeof envelope.spoolIno === "number"
-			? { dev: envelope.spoolDev, ino: envelope.spoolIno }
-			: undefined;
 	try {
-		return await readOwnedSpoolTail(join(tmpdir(), spoolFile), owner, noFollow, nonBlock, expectedIdentity);
+		return await readOwnedSpoolTail(join(tmpdir(), spoolFile), owner, noFollow, nonBlock, {
+			dev: spoolDev,
+			ino: spoolIno,
+		});
 	} catch {
 		// A missing output never drops the notice.
 		return undefined;

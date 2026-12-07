@@ -404,7 +404,7 @@ describe("the output shown with a command a restart interrupted (#7111)", () => 
 	function interrupted(
 		pid: number,
 		taskId: string,
-		spool?: { readonly spoolFile?: string; readonly spoolDev?: number; readonly spoolIno?: number },
+		spool?: { readonly spoolFile?: string; readonly spoolDev?: string; readonly spoolIno?: string },
 	): TaskCompletionEnvelope {
 		return {
 			completionId: `restart-interrupted:${pid}:${OWNER}:${taskId}`,
@@ -437,18 +437,20 @@ describe("the output shown with a command a restart interrupted (#7111)", () => 
 				writeFileSync(path, "building\nalmost done\n", { mode: 0o600 });
 				chmodSync(path, 0o600);
 			});
-			const st = statSync(join(tmpdir(), spoolFile));
+			const st = statSync(join(tmpdir(), spoolFile), { bigint: true });
 			// Legacy envelope without spoolFile omits output instead of scanning tmpdir by PID+taskId.
 			assert.equal(await interruptedCommandOutput(interrupted(pid, "task-1-0-7")), undefined);
+			// Basename alone without exact kernel (dev, ino) fails closed.
+			assert.equal(await interruptedCommandOutput(interrupted(pid, "task-1-0-7", { spoolFile })), undefined);
 			// Mismatched inode/device fails closed even when filename matches.
 			assert.equal(
 				await interruptedCommandOutput(
-					interrupted(pid, "task-1-0-7", { spoolFile, spoolDev: st.dev, spoolIno: st.ino + 1 }),
+					interrupted(pid, "task-1-0-7", { spoolFile, spoolDev: String(st.dev), spoolIno: String(st.ino + 1n) }),
 				),
 				undefined,
 			);
 			const output = await interruptedCommandOutput(
-				interrupted(pid, "task-1-0-7", { spoolFile, spoolDev: st.dev, spoolIno: st.ino }),
+				interrupted(pid, "task-1-0-7", { spoolFile, spoolDev: String(st.dev), spoolIno: String(st.ino) }),
 			);
 			assert.equal(output?.text, "building\nalmost done\n");
 		},
@@ -492,9 +494,9 @@ describe("the output shown with a command a restart interrupted (#7111)", () => 
 
 			const matching = readdirSync(tmpdir()).filter((entry) => entry.startsWith(prefix));
 			assert.equal(matching.length, 4);
-			const st = statSync(realPath);
+			const st = statSync(realPath, { bigint: true });
 			const output = await interruptedCommandOutput(
-				interrupted(decoyPid, taskId, { spoolFile: realName, spoolDev: st.dev, spoolIno: st.ino }),
+				interrupted(decoyPid, taskId, { spoolFile: realName, spoolDev: String(st.dev), spoolIno: String(st.ino) }),
 			);
 			assert.equal(output?.text, "real private output\n");
 		},

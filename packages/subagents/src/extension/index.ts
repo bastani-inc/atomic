@@ -31,7 +31,7 @@ import {
 	SUBAGENT_ATTEMPT_NOTICE_TYPE,
 	type SubagentAttemptEvent,
 } from "../runs/foreground/attempt-notice.js";
-import { isSessionCrashLoopTripped } from "../runs/foreground/crash-loop-guard.js";
+import { beginSubagentRecoveryLifecycle, hasSubagentRecoveryWork } from "../runs/foreground/crash-loop-guard.js";
 import { answerFinishedAskRequests, answerIntercomChildrenRequests } from "../runs/foreground/intercom-children.js";
 import {
 	renderLateToolResultNotice,
@@ -40,6 +40,7 @@ import {
 import registerSubagentNotify, { type SubagentNotifyDetails } from "../runs/foreground/notify.js";
 import { bindTaskOwnerIdentity } from "../runs/foreground/released-child-resume.js";
 import { bindReleasedChildWakes } from "../runs/foreground/released-child-wakes.js";
+import { SUBAGENT_OWNER_GENERATION } from "../runs/foreground/released-children.js";
 import { renderResumeNote, SUBAGENT_RESUME_NOTE_TYPE } from "../runs/foreground/resume-note.js";
 import { bindSubagentChildCards } from "../runs/foreground/subagent-child-card-state.js";
 import { bindSubagentChildOwner, subagentChildOwnerWriter } from "../runs/foreground/subagent-child-owner.js";
@@ -512,7 +513,8 @@ export default function registerSubagentExtension(atomic: ExtensionAPI): void {
 			// a session that was just opened has interrupted children: after a reload its running children are alive.
 			const opened = event.reason === "startup" || event.reason === "resume";
 			if (!isSubagentChildSession(ctx) && ctx.isPresentationOnly !== true) {
-				let startWakes: (() => void) | undefined;
+				let startWakes: ((crashLoopTripped?: boolean) => void) | undefined;
+				let ownerWriter: ReturnType<typeof subagentChildOwnerWriter> | undefined;
 				const committed = publishExtensionContextEffect(
 					ctx,
 					() => {
@@ -531,15 +533,31 @@ export default function registerSubagentExtension(atomic: ExtensionAPI): void {
 					"commit",
 				);
 				const started = publishExtensionContextEffect(ctx, () => {
-					const writer = subagentChildOwnerWriter(atomic, ctx.sessionManager);
-					void saveUnsavedSubagentChildRecords(writer, subagentChildOwner(ctx).sessionId);
-					startWakes?.();
+					ownerWriter = subagentChildOwnerWriter(atomic, ctx.sessionManager);
+					void saveUnsavedSubagentChildRecords(ownerWriter, subagentChildOwner(ctx).sessionId);
 					// A finished child continues from its chat: the message the reader sends resumes it in its own session.
 					taskResumer?.dispose();
 					taskResumer = bindSubagentTaskResumer(executorDeps, ctx);
 				});
 				await Promise.all([committed, started]);
-				const crashLoopTripped = isSessionCrashLoopTripped(ctx.sessionManager);
+				if (!lifecycle.isCurrent()) return;
+				const writer = ownerWriter ?? subagentChildOwnerWriter(atomic, ctx.sessionManager);
+				let crashLoopTripped = false;
+				if (opened) {
+					const hasRecoveryWork = hasSubagentRecoveryWork(
+						ctx.sessionManager.getEntries(),
+						subagentChildOwner(ctx).sessionId,
+						{
+							includeAwaitingResume: !event.engineRestart && (config.resumeInFlight ?? "never") !== "never",
+							currentOwnerGeneration: SUBAGENT_OWNER_GENERATION,
+						},
+					);
+					// Persist and await the durable recovery-start entry BEFORE any automatic wake, hold, or resume.
+					const decision = await beginSubagentRecoveryLifecycle(ctx.sessionManager, writer, { hasRecoveryWork });
+					crashLoopTripped = decision.tripped;
+					if (!lifecycle.isCurrent()) return;
+				}
+				startWakes?.(crashLoopTripped);
 				if (opened && !crashLoopTripped)
 					void holdRunningSubagentChildren(atomic.events, ctx).catch(() => undefined);
 				if (opened && !event.engineRestart && !crashLoopTripped)

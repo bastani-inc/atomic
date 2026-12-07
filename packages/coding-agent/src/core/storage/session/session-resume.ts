@@ -469,6 +469,9 @@ class FoldedList<V, Item> {
 		this.own().delete(key);
 		this.added = undefined;
 	}
+	values(): Iterable<Item> {
+		return this.lookup().values();
+	}
 	/**
 	 * The folded list, in the order a `Map` of every item keeps: the previous list itself when the fold changed nothing.
 	 * The lookup passes to the list returned, so call this once, when the fold is done.
@@ -594,10 +597,6 @@ class ResumeProtocols {
 			this.settle(`notice:${completionId}`);
 		}
 		if (entry.customType !== TASK_COMPLETION_INTENT_TYPE) return;
-		if (typeof data.fallbackId === "string") {
-			this.intents.delete(data.fallbackId);
-			this.settle(`notice:${data.fallbackId}`);
-		}
 		this.intents.set(completionId, seq);
 		this.settled.delete(`notice:${completionId}`);
 		const task = `${text(data.ownerId) ?? ""}/${text(data.taskId) ?? ""}`;
@@ -706,6 +705,20 @@ class ResumeProtocols {
 	): void {
 		if (branchActive && typeof entry.stageAdmissionKey === "string" && entry.stageAdmissionKey.length)
 			this.admissions.add(entry.stageAdmissionKey);
+		if (branchActive && entry.customType === "task-completion") {
+			if (typeof data.completionId === "string" && data.completionId.length > 0)
+				this.admissions.add(data.completionId);
+			if (Array.isArray(data.completionIds)) {
+				for (const id of data.completionIds) {
+					if (typeof id === "string" && id.length > 0) this.admissions.add(id);
+				}
+			}
+			if (typeof data.omittedThroughSeq === "number" && Number.isFinite(data.omittedThroughSeq)) {
+				for (const [intentId, intentSeq] of this.intents.values()) {
+					if (intentSeq <= data.omittedThroughSeq) this.admissions.add(intentId);
+				}
+			}
+		}
 		const reconciled = text(data.protectedReconciliationOf);
 		if (branchActive && reconciled) this.settle(`protected:${reconciled}`);
 		if (branchActive && entry.protectedReconciliation) this.keepPending(`protected:${entry.id}`, seq);
