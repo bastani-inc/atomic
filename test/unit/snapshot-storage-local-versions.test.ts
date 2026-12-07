@@ -18,12 +18,18 @@ import { isSnapshotError } from "../../packages/coding-agent/src/core/snapshots/
  * While `root` is set, every stat of a file under it reports one file id and one modification time, as on Windows when
  * a new file gets an id that a Number stat can't tell from the old one's, in the same clock tick.
  */
-const sameFile = vi.hoisted(() => ({ root: undefined as string | undefined }));
+const sameFile = vi.hoisted(() => ({
+	root: undefined as string | undefined,
+	/** While set, the length of every positional read through a handle, and whether any handle read a file whole. */
+	reads: undefined as { lengths: number[]; whole: boolean } | undefined,
+}));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>();
 	const asOneFile = <T extends object>(path: unknown, st: T): T => {
 		if (sameFile.root === undefined || !String(path).startsWith(sameFile.root)) return st;
+		// Folders keep their own ids: the store checks its folder is the one it bound.
+		if (!(st as unknown as { isFile(): boolean }).isFile()) return st;
 		return new Proxy(st, {
 			get(target, property) {
 				const value = Reflect.get(target, property, target);
@@ -40,11 +46,26 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 		...actual,
 		stat: (async (...args: Parameters<typeof actual.stat>) =>
 			asOneFile(args[0], await actual.stat(...args))) as typeof actual.stat,
+		lstat: (async (...args: Parameters<typeof actual.lstat>) =>
+			asOneFile(args[0], await actual.lstat(...args))) as typeof actual.lstat,
 		open: (async (...args: Parameters<typeof actual.open>) => {
 			const handle = await actual.open(...args);
 			const statOf = handle.stat.bind(handle);
 			handle.stat = (async (...statArgs: Parameters<typeof handle.stat>) =>
 				asOneFile(args[0], await statOf(...statArgs))) as typeof handle.stat;
+			const reads = sameFile.reads;
+			if (reads !== undefined) {
+				const readOf = handle.read.bind(handle) as (...readArgs: unknown[]) => Promise<unknown>;
+				handle.read = ((...readArgs: unknown[]) => {
+					if (typeof readArgs[2] === "number") reads.lengths.push(readArgs[2]);
+					return readOf(...readArgs);
+				}) as typeof handle.read;
+				const readFileOf = handle.readFile.bind(handle) as (...readFileArgs: unknown[]) => Promise<unknown>;
+				handle.readFile = ((...readFileArgs: unknown[]) => {
+					reads.whole = true;
+					return readFileOf(...readFileArgs);
+				}) as typeof handle.readFile;
+			}
 			return handle;
 		}) as typeof actual.open,
 	};
@@ -71,6 +92,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
 	sameFile.root = undefined;
+	sameFile.reads = undefined;
 	await rm(tempDir, { recursive: true, force: true });
 });
 
@@ -151,6 +173,20 @@ describe("local snapshot store versions", () => {
 		await assertRemoteBaseIntact(store, base, options);
 		const recorded = JSON.parse(await readFile(recordPath, "utf8")) as { token: string };
 		assert.notEqual(recorded.token, earlier);
+	});
+
+	it("hash an object of any size in bounded pieces, never reading it whole", async () => {
+		const root = join(tempDir, "store");
+		const store = new LocalSnapshotObjectStore(root);
+		const big = new Uint8Array(17 * 1024 * 1024).fill(0x7b);
+		await store.putIfAbsent("manifests/big.json", big, { sha256: sha256(big), size: big.byteLength });
+		const before = await store.head("manifests/big.json");
+		sameFile.reads = { lengths: [], whole: false };
+		const again = await store.head("manifests/big.json");
+		assert.equal(again?.etag, before?.etag);
+		assert.equal(sameFile.reads.whole, false, "the object was read whole");
+		assert.ok(sameFile.reads.lengths.length >= 17, `read in ${sameFile.reads.lengths.length} pieces`);
+		assert.ok(Math.max(...sameFile.reads.lengths) <= 1024 * 1024, "a read asked for more than 1 MiB");
 	});
 
 	it.skipIf(process.platform === "win32")(
