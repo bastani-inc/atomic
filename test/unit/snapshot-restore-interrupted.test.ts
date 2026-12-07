@@ -522,6 +522,53 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 		assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, aside[0]);
 	});
 
+	test("a previous image put back that can't be mounted again keeps the record of the restore", async () => {
+		let failMounts = false;
+		const env = await behindHeadWorktree({ failMount: () => failMounts });
+		const original = readFileSync(env.imageB);
+		failMounts = true;
+
+		const outcome = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+
+		assert.equal(outcome.status, "conversation-only");
+		assert.deepEqual(readFileSync(env.imageB), original);
+		assert.deepEqual(backupsBeside(env.imageB), []);
+		assert.equal(env.mount.mounted.has(resolve(env.workB)), false);
+		assert.equal((await readRestoreMarker(env.stateDir))?.targetImagePath, env.imageB);
+	});
+
+	test("a restore that can't detach the image after a mount that failed without writing keeps both images and names both", async () => {
+		let failing = false;
+		let mountFailed = false;
+		const env = await behindHeadWorktree({
+			failMount: () => {
+				if (!failing) return false;
+				mountFailed = true;
+				return true;
+			},
+			failUnmount: () => mountFailed,
+		});
+		const original = readFileSync(env.imageB);
+		await env.mount.controller.unmount({ imagePath: env.imageB, mountPoint: env.workB, format: "xfs-raw" });
+		failing = true;
+
+		const outcome = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+
+		assert.equal(outcome.status, "conversation-only");
+		if (outcome.status !== "conversation-only") throw new Error("unreachable");
+		const aside = backupsBeside(env.imageB).map((name) => join(dirname(env.imageB), name));
+		assert.equal(aside.length, 1);
+		assert.deepEqual(readFileSync(aside[0]!), original);
+		assert.notDeepEqual(readFileSync(env.imageB), original);
+		assert.ok(
+			outcome.message.endsWith(
+				` The restored image stays at "${env.imageB}" because it may have been written to while mounted; your ` +
+					`previous image is kept at "${aside[0]}". Keep the one you want at "${env.imageB}", delete the other, then retry.`,
+			),
+			outcome.message,
+		);
+	});
+
 	test("a restore that can't detach the image after a failed mount removes nothing", async () => {
 		let failing = false;
 		let mountFailed = false;
