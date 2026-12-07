@@ -1317,7 +1317,7 @@ export async function detachMountHelperImage(
 		return { alreadyDetached: false };
 	} catch (error) {
 		if (error instanceof SnapshotError && error.code === "not-mounted") return { alreadyDetached: true };
-		throw attachment !== undefined ? withoutReplyText(error, attachment, imageId) : error;
+		throw attachment !== undefined ? withoutReplyText(error, imageId) : error;
 	}
 }
 
@@ -1342,14 +1342,29 @@ export interface MountHelperDiskAttach extends MountHelperAttachedDisk {
 /** What a mount helper's attachment token looks like. */
 const ATTACHMENT_PATTERN = /^[0-9a-f]{32}$/u;
 
+/** The codes a mount helper refuses a detach with that Atomic knows: only these are kept from a detach's answer. */
+const DETACH_HELPER_CODES: ReadonlySet<string> = new Set([
+	"other-owner",
+	"not-attached",
+	"not-mounted",
+	"not-found",
+	"malformed",
+	"busy",
+	"attached",
+	"privileges",
+	"permission-denied",
+	"access-denied",
+]);
+
 /**
  * The error of a detach that carried the attachment token of the disk `imageId`, without anything the helper sent back
- * in words: its message, a code that is the token, or a cause from reading its answer could echo the token. Atomic's
- * code for it, the helper's other code, and whether it was the helper's own refusal stay as they were.
+ * in words: its message, its code, or a cause from reading its answer could echo the token. Atomic's code for it, the
+ * helper's code when it is one Atomic knows, and whether it was the helper's own refusal stay as they were.
  */
-function withoutReplyText(error: unknown, token: string, imageId: string): SnapshotError {
+function withoutReplyText(error: unknown, imageId: string): SnapshotError {
 	const known = toSnapshotError(error);
-	const helperCode = known.helperCode !== undefined && known.helperCode !== token ? known.helperCode : undefined;
+	const helperCode =
+		known.helperCode !== undefined && DETACH_HELPER_CODES.has(known.helperCode) ? known.helperCode : undefined;
 	const safe = new SnapshotError({
 		code: known.code,
 		message:

@@ -266,8 +266,15 @@ export async function detachSnapshotImage(
 	// one deleted after the detach, never a later restore's.
 	const lock = await lockWorktreeIfSetUp(options.imagePath, stateDir, "detach");
 	try {
-		// The socket as Atomic's records spell it, so the helper checked against the record is the one asked.
-		return await detachDisk(mountHelperSocketAsReached(socketPath), folders, imageId, stateDir, options);
+		// The socket as Atomic's records spell it, so the helper checked against the record is the one asked. Without the
+		// lock (no restore has set the disk up here), no record is read, even one a first restore writes meanwhile.
+		return await detachDisk(
+			mountHelperSocketAsReached(socketPath),
+			folders,
+			imageId,
+			lock !== undefined ? stateDir : undefined,
+			options,
+		);
 	} finally {
 		await lock?.release();
 	}
@@ -277,10 +284,10 @@ async function detachDisk(
 	socketPath: string,
 	folders: ReturnType<typeof mountHelperFoldersOf>,
 	imageId: string,
-	stateDir: string,
+	lockedStateDir: string | undefined,
 	options: InternalSnapshotHostOptions & { readonly imagePath: string },
 ): Promise<{ readonly detached: true; readonly alreadyDetached: boolean }> {
-	const record = await readDiskAttachment(stateDir);
+	const record = lockedStateDir !== undefined ? await readDiskAttachment(lockedStateDir) : undefined;
 	if (record !== undefined && record.imageId !== imageId) {
 		// A record copied or moved from another disk's folder holds that disk's token: it is never sent for this one.
 		throw new SnapshotError({
@@ -323,7 +330,7 @@ async function detachDisk(
 		}
 		throw error;
 	}
-	if (record !== undefined) await removeDiskAttachment(stateDir);
+	if (record !== undefined && lockedStateDir !== undefined) await removeDiskAttachment(lockedStateDir);
 	return { detached: true, alreadyDetached };
 }
 

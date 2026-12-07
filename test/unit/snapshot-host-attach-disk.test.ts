@@ -759,6 +759,13 @@ describe.skipIf(process.platform === "win32")("the token of a virtual machine's 
 			refused.out,
 			/What the helper sent back isn't shown, since the request carried the disk's attachment token/u,
 		);
+
+		// Nor in a code that only contains it.
+		vm.helper.refuse("detach", "detail-{attachment}", "held");
+		vm.helper.clear();
+		const prefixed = await hostDetach(vm, image);
+		assert.equal(prefixed.code, 1);
+		assert.ok(!prefixed.out.includes(String(vm.helper.requests[0]?.attachment)), prefixed.out);
 	});
 
 	test("without Atomic's record, host detach says it holds no token, and the helper keeps the disk", async () => {
