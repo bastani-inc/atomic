@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import {
 	closeSync,
+	fstatSync,
 	mkdirSync,
 	mkdtempSync,
 	openSync,
@@ -19,6 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
+	checkpointMountHelperImage,
 	cloneImageReflinkOrCopy,
 	fdatasyncFile,
 	probeQuickImageCopy,
@@ -30,9 +32,12 @@ import {
 	SnapshotError,
 	type SnapshotMountController,
 } from "../../packages/coding-agent/src/core/snapshots/types.js";
+import { startStandInMountHelper } from "../helpers/stand-in-mount-helper.js";
 
 const tempDirs: string[] = [];
-afterEach(() => {
+const cleanups: (() => Promise<void> | void)[] = [];
+afterEach(async () => {
+	while (cleanups.length > 0) await cleanups.pop()!();
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
@@ -272,6 +277,19 @@ describe("what a release save reports and checks", () => {
 		assert.deepEqual(checked, [w.context.imagePath]);
 	});
 
+	test("a save that detaches a worktree it keeps mounted has the controller check the image it diffs", async () => {
+		const w = worktree();
+		const checked: unknown[] = [];
+		w.controller.checkImage = async ({ path }) => {
+			checked.push(path);
+		};
+
+		const outcome = await withQuiescedImage(w.controller, w.context, keepMounted, async () => 1);
+
+		assert.equal(outcome.value, 1);
+		assert.deepEqual(checked, [w.context.imagePath]);
+	});
+
 	test("the check of the image it diffs can be stopped with the save", async () => {
 		const w = worktree();
 		const stop = new AbortController();
@@ -319,6 +337,43 @@ describe("what a release save reports and checks", () => {
 		assert.equal(outcome.value, clonePath);
 		assert.deepEqual(checked, [clonePath]);
 	});
+
+	test.skipIf(process.platform === "win32")(
+		"a mount helper's descriptor that a caller's controller without release hands over is closed once the diff is done",
+		async () => {
+			const w = worktree();
+			const root = realpathSync(mkdtempSync(join(tmpdir(), "atomic-quiesce-helper-fd-")));
+			tempDirs.push(root);
+			const folders = { imageDir: join(root, "images"), slotDir: join(root, "slots") };
+			mkdirSync(folders.imageDir);
+			mkdirSync(folders.slotDir);
+			writeFileSync(join(folders.imageDir, "a.img"), Buffer.alloc(4096, 7));
+			const helper = await startStandInMountHelper({
+				root,
+				images: folders.imageDir,
+				slots: folders.slotDir,
+				makeSlots: false,
+				onCleanup: (cleanup) => {
+					cleanups.push(cleanup);
+				},
+			});
+			w.controller.checkpoint = () =>
+				checkpointMountHelperImage(helper.path, folders, join(folders.imageDir, "a.img"));
+
+			const outcome = await withQuiescedImage(
+				w.controller,
+				w.context,
+				{ ...release, strictCheckpoint: true },
+				async (target) => {
+					assert.equal(fstatSync(target.fd!).size, 4096, "the diff reads the helper's clone");
+					return target.fd!;
+				},
+			);
+
+			assert.throws(() => fstatSync(outcome.value), { code: "EBADF" });
+			assert.deepEqual(helper.ops, ["checkpoint"]);
+		},
+	);
 });
 
 describe.skipIf(process.platform === "win32")("running a command for a snapshot", () => {
