@@ -917,16 +917,6 @@ export interface SessionStore {
 	readResume?(sessionId: string, leafId?: string, options?: { deferChildRecords: true }): Promise<SessionResume>;
 	readChildCatalogCut?(sessionId: string): Promise<SessionChildReadCut>;
 	/**
-	 * Lazily replaces any legacy 0.10.31 snapshot entries in `sessionId` with tombstones and clears per-session
-	 * derived rows. Never deletes shared legacy blobs directly.
-	 */
-	sweepLegacySession?(sessionId: string): Promise<LegacySqlSweepResult>;
-	/**
-	 * Background lazy sweep across unopened sessions older than the quiet window plus reachability-only deletion
-	 * of unreferenced legacy blobs past grace.
-	 */
-	sweepLegacyBackground?(options?: LegacyBackgroundSweepOptions): Promise<LegacySqlSweepResult>;
-	/**
 	 * The entries at `seqs`, ascending, of generation `epoch`, in ascending order: the longest prefix of them (with
 	 * `backward`, suffix) of at most `SESSION_HISTORY_PAGE_ENTRIES` entries (or `limit`, up to
 	 * `SESSION_HISTORY_SCAN_ENTRIES`) and `SESSION_HISTORY_PAGE_BYTES` bytes, or its first (last) entry alone as an
@@ -999,4 +989,22 @@ export interface SessionStore {
 	 */
 	releaseSession?(sessionId: string): Promise<void>;
 	close(): Promise<void>;
+}
+
+/**
+ * A store as Atomic's own code sees it: the storage adapter contract, plus the sweep of pre-0.11.0 snapshot entries
+ * that only the built-in stores do. Not part of the storage adapter contract: the package doesn't export it. Every
+ * `SessionStore` is one, since these members are optional.
+ */
+export interface BuiltInSessionStore extends SessionStore {
+	/**
+	 * Lazily replaces any legacy 0.10.31 snapshot entries in `sessionId` with tombstones and clears per-session
+	 * derived rows. Never deletes shared legacy blobs directly.
+	 */
+	sweepLegacySession?(sessionId: string): Promise<LegacySqlSweepResult>;
+	/**
+	 * Background lazy sweep across unopened sessions older than the quiet window plus reachability-only deletion
+	 * of unreferenced legacy blobs past grace.
+	 */
+	sweepLegacyBackground?(options?: LegacyBackgroundSweepOptions): Promise<LegacySqlSweepResult>;
 }
