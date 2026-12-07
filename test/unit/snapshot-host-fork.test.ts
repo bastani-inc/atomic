@@ -342,6 +342,12 @@ describe.skipIf(process.platform === "win32")("a host fork", () => {
 		const storageNotFound = (error: unknown) => (error as { code?: unknown }).code === "storage-not-found";
 		await assert.rejects(fork({ from: { storage: pathToFileURL(gone).toString() } }), storageNotFound);
 		assert.equal(existsSync(gone), false);
+		// Another spelling the URL parser takes, with spaces around it and the scheme in capitals.
+		const spelled = ` ${pathToFileURL(gone)
+			.toString()
+			.replace(/^file:/u, "FILE:")} `;
+		await assert.rejects(fork({ from: { storage: spelled } }), storageNotFound);
+		assert.equal(existsSync(gone), false);
 		await assert.rejects(
 			fork({ snapshots: { ...pool.host.snapshots, baseStorage: pathToFileURL(gone).toString() } }),
 			storageNotFound,
