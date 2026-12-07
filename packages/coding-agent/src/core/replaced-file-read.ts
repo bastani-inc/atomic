@@ -103,7 +103,8 @@ export function whileSaving<T>(
 			return attempt();
 		} catch (error) {
 			if (lastTry || !isGap(error)) throw error;
-			if (saveInProgress(lock) && performance.now() < deadline) Atomics.wait(readSleeper, 0, 0, pollMs(deadline));
+			// Once the time is up, the lock is not looked for again.
+			if (performance.now() < deadline && saveInProgress(lock)) Atomics.wait(readSleeper, 0, 0, pollMs(deadline));
 			else lastTry = true;
 		}
 	}
@@ -120,7 +121,7 @@ export async function whileSavingAsync<T>(
 			return await attempt();
 		} catch (error) {
 			if (lastTry || !isGap(error)) throw error;
-			if ((await saveInProgressAsync(lock)) && performance.now() < deadline) await sleepFor(pollMs(deadline));
+			if (performance.now() < deadline && (await saveInProgressAsync(lock))) await sleepFor(pollMs(deadline));
 			else lastTry = true;
 		}
 	}

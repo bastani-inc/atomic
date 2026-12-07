@@ -3,13 +3,13 @@ import { type Credential, OAUTH_REFRESH_LOCK_HOLD_MS, OAUTH_REFRESH_TIMEOUT_MS }
 import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readlinkSync, rmSync, statSync, writeFileSync } from "fs";
 import { chmod, lstat, mkdir, readFile, readlink, rm, stat, writeFile } from "fs/promises";
-import { basename, dirname, join, resolve } from "path";
+import { basename, dirname, join } from "path";
 import lockfile, { type LockOptions } from "proper-lockfile";
 import { getAgentDir } from "../config.js";
 import { pathExists } from "../utils/path-exists.ts";
 import { normalizePath } from "../utils/paths.ts";
 import { readTextFileSync } from "../utils/read-text-file.ts";
-import { realPathAsync, realPathSync } from "../utils/real-path.ts";
+import { linkTarget, realPathAsync, realPathSync } from "../utils/real-path.ts";
 import { stripBom } from "../utils/text.ts";
 import type { AuthStorageData } from "./auth-storage.ts";
 import { normalizeProviderKeys } from "./azure-provider-compat.js";
@@ -124,7 +124,8 @@ function tooManyAuthLinks(path: string): Error {
 
 /**
  * Where the auth file `path` names is, following its links even when the file they name is missing: a save on Windows
- * leaves it missing for a moment (#4952). Its folder is resolved as {@link resolveAuthLockPath} resolves it.
+ * leaves it missing for a moment (#4952). A link's relative target is kept as written, so the system resolves a `..`
+ * after a linked folder through that folder, and the last folder is resolved as {@link resolveAuthLockPath} does.
  */
 function authFileTarget(path: string): string {
 	let pending = path;
@@ -133,7 +134,7 @@ function authFileTarget(path: string): string {
 		if (stats === undefined || !stats.isSymbolicLink())
 			return join(realPathSync(dirname(pending)), basename(pending));
 		if (hop === AUTH_LINK_HOPS) throw tooManyAuthLinks(path);
-		pending = resolve(dirname(pending), readlinkSync(pending));
+		pending = linkTarget(pending, readlinkSync(pending));
 	}
 }
 
@@ -147,7 +148,7 @@ async function authFileTargetAsync(path: string): Promise<string> {
 		if (stats === undefined || !stats.isSymbolicLink())
 			return join(await realPathAsync(dirname(pending)), basename(pending));
 		if (hop === AUTH_LINK_HOPS) throw tooManyAuthLinks(path);
-		pending = resolve(dirname(pending), await readlink(pending));
+		pending = linkTarget(pending, await readlink(pending));
 	}
 }
 
