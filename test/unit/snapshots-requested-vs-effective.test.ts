@@ -1209,6 +1209,58 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 		},
 	);
 	test.skipIf(process.platform === "win32")(
+		"an RPC rollback into a worktree its host keeps mounted says to release it with save_snapshot first, and then works",
+		async () => {
+			const ws = newWorkspace("atomic-rpc-rollback-host-mounted-");
+			const snapshots = {
+				on: true,
+				storage: ws.storageUrl,
+				imageDir: join(ws.root, "images"),
+				baseCacheDir: join(ws.root, "bases"),
+				imageSizeBytes: IMAGE_BYTES,
+				mountController: inProcessMountController(),
+			} as unknown as SnapshotSdkOptions;
+			const prepared = await prepareSnapshotBase({
+				imageSizeBytes: IMAGE_BYTES,
+				snapshots,
+				agentDir: ws.agentDir,
+				env: {},
+			});
+			const init = await initSnapshotWorktree({
+				cwd: ws.cwd,
+				baseId: prepared.base.baseId,
+				chain: "chain-of-the-worktree",
+				snapshots,
+				agentDir: ws.agentDir,
+				env: {},
+			});
+			for (const fill of [0x41, 0x42]) {
+				writeImageBlock(init.imagePath, 4096 * 2, fill);
+				const saved = await saveSnapshot({ cwd: ws.cwd, snapshots, agentDir: ws.agentDir, env: {} });
+				assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+			}
+			const { session } = await openSession(ws, snapshots);
+			const handler = rpcHandlerFor(ws, session);
+
+			const refused = await handler({ id: "r1", type: "rollback_snapshot", to: 1 } as never);
+			assert.ok(refused !== undefined && !refused.success, JSON.stringify(refused));
+			assert.ok(
+				refused.error.includes(
+					'send `save_snapshot` with `"reason": "release"`, which saves its changes and detaches it, then send `rollback_snapshot` again.',
+				),
+				refused.error,
+			);
+			assert.ok(!refused.error.includes("force"), refused.error);
+
+			// The steps the refusal gives.
+			const released = await handler({ id: "s", type: "save_snapshot", reason: "release" } as never);
+			assert.ok(released?.success, JSON.stringify(released));
+			const rolledBack = await handler({ id: "r2", type: "rollback_snapshot", to: 1 } as never);
+			assert.ok(rolledBack?.success && rolledBack.command === "rollback_snapshot", JSON.stringify(rolledBack));
+			assert.equal((rolledBack.data as { status: string }).status, "restored");
+		},
+	);
+	test.skipIf(process.platform === "win32")(
 		"under a settings-source filter, list_snapshots and rollback_snapshot take the chain from the layers it keeps, as get_state does",
 		async () => {
 			const ws = newWorkspace("atomic-rpc-filtered-chain-");

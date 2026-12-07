@@ -1315,6 +1315,7 @@ export function createRpcCommandHandler({
 							agentDir: runtimeHost.services.agentDir,
 							...(sdkOptions !== undefined ? { snapshots: sdkOptions } : {}),
 							rpc: rpcSnapshotsOverride,
+							overRpc: true,
 						}),
 					);
 					return createRpcSuccessResponse(id, "rollback_snapshot", report);
@@ -1341,6 +1342,7 @@ export function createRpcCommandHandler({
 							agentDir: runtimeHost.services.agentDir,
 							...(sdkOptions !== undefined ? { snapshots: sdkOptions } : {}),
 							rpc: rpcSnapshotsOverride,
+							overRpc: true,
 						});
 					// Only a fork that names `newChain` works in the session's folder: onto a new chain without `fromChain` it
 					// saves the worktree; otherwise it restores the forked generation into the folder.

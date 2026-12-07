@@ -431,6 +431,18 @@ Supported options and response:
 - `chain` (optional string): chain identifier (defaults to the active session chain).
 - Returns `data` matching `SnapshotRestoreReport`.
 
+RPC rollback takes no `force`. In a worktree that a host's mount controller keeps mounted, Atomic keeps no record of the worktree's files, so it can't tell whether there are unsaved changes. The rollback then refuses with `chain-conflict` and changes nothing. To roll back, release the worktree first:
+
+1. Send `save_snapshot` with `"reason": "release"`. It saves the worktree's changes as a new generation and detaches the worktree.
+2. Send `rollback_snapshot` again. It mounts the worktree on the generation you asked for.
+
+```json
+{ "type": "save_snapshot", "reason": "release" }
+{ "type": "rollback_snapshot", "to": 1 }
+```
+
+A `fork_snapshot` that names `newChain` and restores into the worktree refuses the same way. Release the worktree the same way, then send `fork_snapshot` again.
+
 #### fork_snapshot
 
 Create generation 1 of a new chain from a stored generation (`fromChain`) or from the active worktree's current local state (`newChain: true`). Refuses with `chain-conflict` if the target chain already has a live head.

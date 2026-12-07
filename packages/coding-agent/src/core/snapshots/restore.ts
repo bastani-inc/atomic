@@ -396,6 +396,11 @@ export interface InternalRestoreSnapshotOptions extends RestoreSnapshotOptions {
 	 */
 	readonly attachDisk?: boolean;
 	/**
+	 * Set for an RPC command (`rollback_snapshot`, `fork_snapshot`): RPC takes no `force`, so a refusal that a detached
+	 * worktree would avoid names the RPC step that detaches it.
+	 */
+	readonly overRpc?: boolean;
+	/**
 	 * A memory image to write with this restore (a host restore with `--memory-into`): the one the restored
 	 * generation names, decrypted with the key in `keyFile` into the new folder `into` before the disk is touched.
 	 * `snapshotId`, when given, is the image the caller expects that generation to name.
@@ -493,8 +498,26 @@ export function unconfirmedWorktreeError(
 	chain: string,
 	generation: number,
 	why: string,
-	asked: { readonly rollback?: boolean; readonly generation?: number; readonly snapshotId?: string },
+	asked: {
+		readonly rollback?: boolean;
+		readonly generation?: number;
+		readonly snapshotId?: string;
+		readonly overRpc?: boolean;
+	},
+	/** Whether the worktree detached would let the restore go ahead: its host's controller keeps it mounted. */
+	whileMounted = false,
 ): SnapshotError {
+	const refused = `"${mountPoint}" holds a worktree of chain "${chain}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ${why} Nothing was restored.`;
+	if (asked.overRpc === true && whileMounted) {
+		const again = asked.rollback === true ? "rollback_snapshot" : "fork_snapshot";
+		return new SnapshotError({
+			code: "chain-conflict",
+			message:
+				`${refused} Its host's controller keeps it mounted, and Atomic restores into it once it is detached: send ` +
+				`\`save_snapshot\` with \`"reason": "release"\`, which saves its changes and detaches it, then send \`${again}\` again.`,
+			retryable: false,
+		});
+	}
 	const target =
 		asked.snapshotId !== undefined
 			? ["--snapshot", quoteShellWord(asked.snapshotId)]
@@ -513,7 +536,7 @@ export function unconfirmedWorktreeError(
 	return new SnapshotError({
 		code: "chain-conflict",
 		message:
-			`"${mountPoint}" holds a worktree of chain "${chain}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ${why} Nothing was restored. ` +
+			`${refused} ` +
 			`To keep any changes, save the worktree first; to discard them and restore generation ${generation}, run \`${forced}\` (force: true).`,
 		retryable: false,
 	});
@@ -622,7 +645,12 @@ export async function rollbackSnapshot(options: RollbackSnapshotOptions): Promis
 }
 
 export async function rollbackSnapshotInternal(
-	options: RollbackSnapshotOptions & SnapshotCliLayerOptions & SnapshotSessionChainOptions,
+	options: RollbackSnapshotOptions &
+		SnapshotCliLayerOptions &
+		SnapshotSessionChainOptions & {
+			/** Asked for by an RPC command (see `InternalRestoreSnapshotOptions.overRpc`). */
+			readonly overRpc?: boolean;
+		},
 ): Promise<SnapshotRestoreReport> {
 	const target = rollbackTarget(options as { readonly generation?: unknown; readonly snapshotId?: unknown });
 	return restoreSnapshotInternal({
@@ -647,6 +675,7 @@ export async function rollbackSnapshotInternal(
 		...(options.headMustBe !== undefined ? { headMustBe: options.headMustBe } : {}),
 		...(options.expectGeneration !== undefined ? { expectGeneration: options.expectGeneration } : {}),
 		...(options.expectBase !== undefined ? { expectBase: options.expectBase } : {}),
+		...(options.overRpc ? { overRpc: true } : {}),
 		rollback: true,
 	});
 }
@@ -1292,6 +1321,7 @@ async function restoreSnapshotAttempt(
 					targetGenNumber,
 					"Atomic has no record of its files to compare with.",
 					options,
+					true,
 				);
 			}
 		}
@@ -2514,6 +2544,8 @@ async function restoreSnapshotAttempt(
 export interface InternalForkSnapshotOptions extends ForkSnapshotOptions, SnapshotCliLayerOptions {
 	/** A session's RPC layer, apart from its SDK options, for a fork an RPC command asks for. */
 	readonly rpc?: SnapshotSdkOptions;
+	/** Asked for by an RPC command (see `InternalRestoreSnapshotOptions.overRpc`). */
+	readonly overRpc?: boolean;
 	/** The folder whose settings the fork reads when it puts the fork in no folder (`cwd` and `into` put it in theirs). */
 	readonly configCwd?: string;
 	/**
@@ -2980,6 +3012,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 				env: options.env,
 				onProgress: options.onProgress,
 				signal: options.signal,
+				...(options.overRpc ? { overRpc: true } : {}),
 			});
 		}
 
