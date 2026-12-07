@@ -63,7 +63,7 @@ export interface StreamHashResult {
 
 type ReadAt = (buffer: Buffer, length: number, position: number) => Promise<number>;
 
-async function sha256FromReader(readAt: ReadAt, signal?: AbortSignal): Promise<StreamHashResult> {
+async function sha256FromReader(readAt: ReadAt, signal?: AbortSignal, limitBytes?: number): Promise<StreamHashResult> {
 	const hash = createHash("sha256");
 	const buffer = Buffer.allocUnsafe(HASH_READ_BYTES);
 	let size = 0;
@@ -71,24 +71,34 @@ async function sha256FromReader(readAt: ReadAt, signal?: AbortSignal): Promise<S
 		if (signal?.aborted) {
 			throw abortReason(signal);
 		}
-		const bytesRead = await readAt(buffer, buffer.byteLength, size);
+		const length = limitBytes === undefined ? buffer.byteLength : Math.min(buffer.byteLength, limitBytes + 1 - size);
+		const bytesRead = await readAt(buffer, length, size);
 		if (bytesRead === 0) {
 			return { size, sha256: hash.digest("hex") };
 		}
 		hash.update(buffer.subarray(0, bytesRead));
 		size += bytesRead;
+		if (limitBytes !== undefined && size > limitBytes) {
+			return { size, sha256: hash.digest("hex") };
+		}
 	}
 }
 
 /**
  * Computes exact byte length and lowercase hex SHA-256 of an already-open read-only `fd` from its
  * first byte, without reopening any path. The descriptor stays open whatever happens: the caller
- * owns it and closes it.
+ * owns it and closes it. With `limitBytes`, it stops after reading one byte past the limit: a `size`
+ * over `limitBytes` then means only that the file is longer, and `sha256` covers what was read.
  */
-export async function sha256FdStreaming(fd: number, signal?: AbortSignal): Promise<StreamHashResult> {
+export async function sha256FdStreaming(
+	fd: number,
+	signal?: AbortSignal,
+	options: { readonly limitBytes?: number } = {},
+): Promise<StreamHashResult> {
 	return sha256FromReader(
 		async (buffer, length, position) => (await readFd(fd, buffer, 0, length, position)).bytesRead,
 		signal,
+		options.limitBytes,
 	);
 }
 

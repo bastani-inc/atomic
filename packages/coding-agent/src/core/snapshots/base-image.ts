@@ -1463,21 +1463,25 @@ export async function publishSnapshotBaseFromDescriptor(
 			retryable: false,
 		});
 	}
+	const changedWhileRead = () =>
+		new SnapshotError({
+			code: "changed-during-save",
+			message: `The base image behind fd:${options.fd} changed while it was read, so no base was published.`,
+			retryable: true,
+		});
+	const assertUnchanged = async () => {
+		if (!backingFileUnchanged(before, await readFdStatStamp(options.fd))) throw changedWhileRead();
+	};
 	await mkdir(options.tempDir, { recursive: true });
 	const workDir = await mkdtemp(join(options.tempDir, `base-publish-${process.pid}-`));
 	try {
-		const rawHash = await sha256FdStreaming(options.fd, options.signal);
+		// Reads at most one byte past the limit: an image that grew past it since its size was checked changed while it was
+		// read, and is refused before it is packed or uploaded, as is one that changed in any other way.
+		const rawHash = await sha256FdStreaming(options.fd, options.signal, { limitBytes: MAX_BASE_IMAGE_BYTES });
+		if (rawHash.size > MAX_BASE_IMAGE_BYTES) throw changedWhileRead();
+		await assertUnchanged();
 		const baseId = computeBaseId(format, rawHash.sha256);
 		const image = { source: { fd: options.fd }, rawSha256: rawHash.sha256, imageBytes: rawHash.size, format };
-		const assertUnchanged = async () => {
-			if (!backingFileUnchanged(before, await readFdStatStamp(options.fd))) {
-				throw new SnapshotError({
-					code: "changed-during-save",
-					message: `The base image behind fd:${options.fd} changed while it was read, so no base was published.`,
-					retryable: true,
-				});
-			}
-		};
 
 		const existing = await readBaseRefFromStore(store, baseId, options.signal);
 		if (existing !== undefined) {

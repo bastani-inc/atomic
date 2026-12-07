@@ -226,7 +226,7 @@ describe("publishing a base from a read-only descriptor", () => {
 	// A sparse file costs no disk space, and reading 1 TiB of it would take far longer than this test may run.
 	test.skipIf(process.platform === "win32")(
 		"refuses an image over 1 TiB before reading any of it",
-		async () => {
+		async ({ signal }) => {
 			const sandbox = createSnapshotSandbox("atomic-host-base-");
 			mkdirSync(sandbox.imageDir, { recursive: true });
 			const path = join(sandbox.imageDir, "huge.img");
@@ -240,6 +240,7 @@ describe("publishing a base from a read-only descriptor", () => {
 					tempDir,
 					compression: "none",
 					format: "xfs-raw",
+					signal,
 				}),
 				(error) =>
 					isSnapshotError(error) &&
