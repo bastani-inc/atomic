@@ -403,10 +403,19 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 			},
 		});
 		const collecting = collectSnapshotStoreGarbage(pausing, { graceSeconds: 1800 });
-		await atDelete;
-		writeFileSync(join(wt, "d.txt"), "d\n");
-		const saved = await t.a.save(wt, "gc");
-		release();
+		let saved: Awaited<ReturnType<typeof t.a.save>>;
+		try {
+			const first = await Promise.race([
+				atDelete.then(() => "paused" as const),
+				collecting.then(() => "finished" as const),
+			]);
+			assert.equal(first, "paused", "the collection marked and reached its delete step");
+			writeFileSync(join(wt, "d.txt"), "d\n");
+			saved = await t.a.save(wt, "gc");
+		} finally {
+			release();
+			await collecting.catch(() => {});
+		}
 		const collected = await collecting;
 
 		assert.ok(collected.deleted.includes(dataObjectKey(orphanSha)), "the collection deleted what nothing names");

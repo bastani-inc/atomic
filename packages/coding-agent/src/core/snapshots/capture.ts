@@ -3639,6 +3639,22 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				: priorHistory;
 
 		const totalStoredBytes = finalChunks.reduce((sum, c) => sum + c.dataBytes, 0);
+		// What the manifest records is what a wake downloads: the stored bytes after any reused chunk that was missing
+		// from storage was compressed again, which can differ from the split's. Checked here, before anything is published.
+		const lowerStoredBytes = stacked ? headLayers.reduce((sum, layer) => sum + layer.storedBytes, 0) : 0;
+		if (lowerStoredBytes + totalStoredBytes > config.maxDiffBytes) {
+			if (stacked) await forgetCheckpointClones(stateDir);
+			throw new SnapshotError({
+				code: "image-too-large",
+				message: stacked
+					? `Generation ${nextGenNumber} would need more than snapshots.maxDiffBytes ` +
+						`(${formatBytesHuman(config.maxDiffBytes)}, ${config.maxDiffBytesSource}) stored across its layers, so a wake couldn't restore it. ` +
+						"Nothing was saved. Save again to store the worktree as one diff against its base."
+					: `Chunked snapshot diff is ${formatBytesHuman(totalStoredBytes)}, exceeding snapshots.maxDiffBytes ` +
+						`(${formatBytesHuman(config.maxDiffBytes)}, ${config.maxDiffBytesSource}). Raise snapshots.maxDiffBytes to allow larger snapshots.`,
+				retryable: stacked,
+			});
+		}
 		const ownDiff = {
 			chunkSizeBytes: config.chunkSizeBytes,
 			chunks: finalChunks,

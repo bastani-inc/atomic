@@ -653,7 +653,7 @@ Worktree snapshots use both local disk space and external object storage:
 
 Atomic 0.11.0 doesn't migrate pre-0.11 Git-patch snapshots and leaves snapshots **off by default** after upgrading (a leftover `snapshots.enabled: true` is ignored until you run `atomic snapshots on --storage URL`). Existing sessions keep all conversations, branches, and forks intact while legacy snapshot entries are cleaned up lazily in the background after your first prompt. For tombstone details, mixed-version safety, and removed settings mappings, see [Upgrading from Atomic 0.10.x](/worktree-snapshots/reference#upgrading-from-atomic-010x) and [Settings](/settings#snapshots).
 
-Upgrade every machine that runs snapshot cleanup on a shared snapshot storage to 0.11.0 before 0.11.0 machines save to it. An older prerelease's cleanup can remove older saved points of a chain that a later build saved; the latest saved point always stays restorable.
+Upgrade every machine that runs snapshot cleanup on a shared snapshot storage to 0.11.0 before 0.11.0 machines save to it. An older prerelease's cleanup can remove older saved points of a chain that a later build saved; it keeps the latest saved point and its data, which 0.11.0 restores.
 
 ## What's next
 
