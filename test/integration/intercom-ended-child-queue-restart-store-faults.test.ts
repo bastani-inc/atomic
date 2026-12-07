@@ -79,15 +79,22 @@ test(
 				await host.kill();
 				// A broker that got the holder's pid again (pid reuse) served in between and crashed. It wrote the pid file
 				// as every broker does as it starts: the same pid, with its own start identity or, from an earlier version,
-				// none. Its write time is set back to the holder's, so only what the file says tells the two apart.
+				// none. Both writes get the same write time, so only what the file says tells the two apart.
 				const pidPath = getBrokerPidPath(host.agentDir);
 				const { pid } = readPidPublication(readFileSync(pidPath, "utf8"));
-				const { atime, mtime } = statSync(pidPath);
+				const writtenAt = new Date(Math.floor(Date.now() / 1_000) * 1_000 - 60_000);
+				utimesSync(pidPath, writtenAt, writtenAt);
+				const holderWrittenNs = statSync(pidPath, { bigint: true }).mtimeNs;
 				writeFileSync(
 					pidPath,
 					after === "crashed under the holder's pid" ? pidPublication(Number(pid), newStartIdentity()) : pid,
 				);
-				utimesSync(pidPath, atime, mtime);
+				utimesSync(pidPath, writtenAt, writtenAt);
+				assert.equal(
+					statSync(pidPath, { bigint: true }).mtimeNs,
+					holderWrittenNs,
+					"both writes have one write time",
+				);
 			} else {
 				await requestShutdown(host);
 				await host.exited();
