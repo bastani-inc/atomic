@@ -36,7 +36,9 @@ import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapsho
 import {
 	collectSnapshotStoreGarbage,
 	dataObjectKey,
+	LocalSnapshotObjectStore,
 	openSnapshotObjectStore,
+	registerSnapshotObjectStoreProvider,
 	type SnapshotObjectStore,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import { reassembleBdiffFromChunks } from "../../packages/coding-agent/src/core/snapshots/bdiff-chunks.js";
@@ -661,6 +663,54 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		await assertGenerationsRebuild(t.store, [checked.snapshotId], t.prepared.localBasePath, join(t.root, "rebuilt"));
 		const after = JSON.parse(readFileSync(bindingPath, "utf8")) as { lowerLayersCheckedAt: string };
 		assert.ok(Date.parse(after.lowerLayersCheckedAt) > Date.parse(twoHoursAgo), "a full save starts a checked stack");
+	}, 180_000);
+
+	test("the check of the layers under a save asks storage whether each is there with its own question, where it has one", async () => {
+		// Storage that answers `exists` (a one-byte read on a pooled connection in the cloud stores), recording what it's asked.
+		const asked: string[] = [];
+		const unregister = registerSnapshotObjectStoreProvider("file", (parsed) => {
+			if (parsed.storageType !== "local") throw new Error(`expected file storage, got ${parsed.storageType}`);
+			const store = new LocalSnapshotObjectStore(parsed.rootDir, parsed.canonicalUrl);
+			return Object.assign(store, {
+				exists: async (key: string, options?: { readonly signal?: AbortSignal }) => {
+					asked.push(key);
+					return (await store.head(key, options)) !== undefined;
+				},
+			});
+		});
+		try {
+			const t = await setUp("atomic-stack-lower-exists-xfs-");
+			const wt = t.mount("wt");
+			await t.init(wt, "exists");
+			writeFileSync(join(wt, "a.bin"), Buffer.alloc(1024 * 1024, 0x61));
+			await t.a.save(wt, "exists");
+			writeFileSync(join(wt, "b.txt"), "b\n");
+			const head = await t.a.save(wt, "exists");
+			const lowerKeys = [
+				...new Set(
+					manifestLayers(await manifestOf(t.store, head.snapshotId)).flatMap((layer) =>
+						layer.chunks.map((chunk) => chunk.dataKey),
+					),
+				),
+			].sort();
+			assert.ok(lowerKeys.length > 0);
+			const bindingPath = join(await t.a.stateDir(wt), CHECKPOINT_BINDING_FILENAME);
+			writeFileSync(
+				bindingPath,
+				JSON.stringify({
+					...JSON.parse(readFileSync(bindingPath, "utf8")),
+					lowerLayersCheckedAt: new Date(Date.now() - 2 * 3600 * 1000).toISOString(),
+				}),
+			);
+			writeFileSync(join(wt, "c.txt"), "c\n");
+			asked.length = 0;
+			const stacked = await t.a.save(wt, "exists");
+			assert.equal(manifestLayers(await manifestOf(t.store, stacked.snapshotId)).length, 3, "every layer was there");
+			// Every chunk of every layer under the save, each asked about, and nothing else.
+			assert.deepEqual([...new Set(asked)].sort(), lowerKeys);
+		} finally {
+			unregister();
+		}
 	}, 180_000);
 
 	test("a check of the layers under a save that can't read storage fails the save with storage's error and keeps the copy", async () => {
