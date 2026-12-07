@@ -166,10 +166,26 @@ describe("CustomMessageComponent notice group disclosure", () => {
 		assert.equal(c1.toggleClickAtRow(1, 120), true);
 		assert.equal(cleanRows(c3.render(120)).length, 1);
 
+		// Expand member 0 to full body, collapse via header, reopen (member 0 compact), then append member 4:
+		// member 0 must remain compact and NOT reopen its full body.
+		assert.equal(c1.toggleClickAtRow(2, 120), true);
+		assert.ok(cleanRows(c1.render(120)).some((line) => line.includes("Second detailed line of first worker")));
+		assert.equal(c1.toggleClickAtRow(1, 120), false);
+		assert.equal(c1.toggleClickAtRow(1, 120), true);
+		assert.ok(!cleanRows(c1.render(120)).some((line) => line.includes("Second detailed line of first worker")));
+		const m4 = completion("t4", "Fourth done");
+		const c4 = new CustomMessageComponent(m4);
+		tracker.append(m4, (role) => c4.setNoticeGroupRole(role), c4);
+		assert.ok(
+			!cleanRows(c1.render(120)).some((line) => line.includes("Second detailed line of first worker")),
+			"appending a new notice must not reopen a previously collapsed head member",
+		);
+
 		// Ctrl+O (setExpanded(true)) expands full bodies of every member.
 		c1.setExpanded(true);
 		c2.setExpanded(true);
 		c3.setExpanded(true);
+		c4.setExpanded(true);
 		assert.ok(cleanRows(c1.render(120)).some((line) => line.includes("Second detailed line of first worker")));
 		assert.ok(cleanRows(c3.render(120)).some((line) => line.includes("Full body line two")));
 
@@ -177,9 +193,11 @@ describe("CustomMessageComponent notice group disclosure", () => {
 		c1.setExpanded(false);
 		c2.setExpanded(false);
 		c3.setExpanded(false);
+		c4.setExpanded(false);
 		assert.equal(cleanRows(c1.render(120)).length, 2);
 		assert.deepEqual(c2.render(120), []);
 		assert.deepEqual(c3.render(120), []);
+		assert.deepEqual(c4.render(120), []);
 	});
 
 	test("a new member joining a group collapsed by click while global expand is active stays collapsed", () => {

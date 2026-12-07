@@ -107,7 +107,15 @@ export class CustomMessageComponent extends Container {
 
 	setNoticeGroupRole(role: NoticeGroupRole): void {
 		if (this.disposed) return;
+		const sameGroup =
+			this.noticeGroupRole.kind !== "standalone" &&
+			role.kind !== "standalone" &&
+			this.noticeGroupRole.group === role.group;
 		this.noticeGroupRole = role;
+		if (sameGroup) {
+			this.completionOptions?.requestRender?.();
+			return;
+		}
 		if (role.kind === "standalone") {
 			if (this.spacer === undefined) this.rebuild();
 		} else if (!role.group.groupExpanded) {

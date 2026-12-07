@@ -156,6 +156,7 @@ export interface ChatEntryGrouping {
 	readonly onMessageGroup?: (lastRow: ChatMessageEntry | undefined) => void;
 	readonly tracker?: ToolGroupTracker;
 	readonly noticeTracker?: NoticeGroupTracker;
+	readonly groupNotices?: boolean;
 	readonly groupBash?: boolean;
 	readonly onSourceRow?: (entry: ChatMessageEntry, message: AgentMessage, block: number) => void;
 }
@@ -175,7 +176,7 @@ export function chatEntriesFromAgentMessages(
 		entries,
 		grouping.tracker ?? new ToolGroupTracker({ groupBash: grouping.groupBash }),
 		false,
-		grouping.noticeTracker ?? new NoticeGroupTracker(),
+		grouping.groupNotices === false ? undefined : (grouping.noticeTracker ?? new NoticeGroupTracker()),
 	);
 	return entries;
 }
@@ -540,13 +541,30 @@ export class LiveChatEntriesController {
 	private carriedToolBreak = false;
 	private pendingToolIndexes = new Map<string, number>();
 	private tracker: ToolGroupTracker;
-	private noticeTracker = new NoticeGroupTracker();
+	private noticeTracker: NoticeGroupTracker | undefined;
+	private readonly groupNotices: boolean;
+	private readonly getNoticeDefaultExpanded: (() => boolean) | undefined;
 	private groupBash: boolean;
 	declare private readonly entries: LiveChatEntry[];
-	constructor(entries: LiveChatEntry[], options: { readonly groupBash?: boolean } = {}) {
+	constructor(
+		entries: LiveChatEntry[],
+		options: {
+			readonly groupBash?: boolean;
+			readonly groupNotices?: boolean;
+			readonly getNoticeDefaultExpanded?: () => boolean;
+		} = {},
+	) {
 		this.entries = entries;
 		this.groupBash = options.groupBash ?? true;
+		this.groupNotices = options.groupNotices ?? true;
+		this.getNoticeDefaultExpanded = options.getNoticeDefaultExpanded;
 		this.tracker = new ToolGroupTracker({ groupBash: this.groupBash });
+		this.noticeTracker = this.groupNotices
+			? new NoticeGroupTracker({ getDefaultExpanded: this.getNoticeDefaultExpanded })
+			: undefined;
+	}
+	setNoticeDefaultExpanded(expanded: boolean): void {
+		this.noticeTracker?.setDefaultExpanded(expanded);
 	}
 	setGroupBash(groupBash: boolean): boolean {
 		if (this.groupBash === groupBash) return false;
@@ -607,7 +625,7 @@ export class LiveChatEntriesController {
 				this.entries.push(added);
 				taskEntries.set(task.ref.taskId, added);
 				this.tracker.break();
-				this.noticeTracker.break();
+				this.noticeTracker?.break();
 			}
 		}
 	}
@@ -629,7 +647,14 @@ export class LiveChatEntriesController {
 	insertMessages(index: number, messages: readonly AgentMessage[]): void {
 		const onMessageGroup = nextGroups.get(this);
 		if (onMessageGroup) nextGroups.delete(this);
-		const entries = chatEntriesFromAgentMessages(messages, undefined, { groupBash: this.groupBash, onMessageGroup });
+		const entries = chatEntriesFromAgentMessages(messages, undefined, {
+			groupBash: this.groupBash,
+			groupNotices: this.groupNotices,
+			...(this.groupNotices
+				? { noticeTracker: new NoticeGroupTracker({ getDefaultExpanded: this.getNoticeDefaultExpanded }) }
+				: {}),
+			onMessageGroup,
+		});
 		if (entries.length === 0) return;
 		this.entries.splice(index, 0, ...entries);
 		if (this.streamingAssistantIndex !== undefined && this.streamingAssistantIndex >= index)
@@ -640,7 +665,14 @@ export class LiveChatEntriesController {
 	prependMessages(messages: readonly AgentMessage[]): void {
 		const onMessageGroup = nextGroups.get(this);
 		if (onMessageGroup) nextGroups.delete(this);
-		const entries = chatEntriesFromAgentMessages(messages, undefined, { groupBash: this.groupBash, onMessageGroup });
+		const entries = chatEntriesFromAgentMessages(messages, undefined, {
+			groupBash: this.groupBash,
+			groupNotices: this.groupNotices,
+			...(this.groupNotices
+				? { noticeTracker: new NoticeGroupTracker({ getDefaultExpanded: this.getNoticeDefaultExpanded }) }
+				: {}),
+			onMessageGroup,
+		});
 		if (entries.length === 0) return;
 		this.entries.unshift(...entries);
 		if (this.streamingAssistantIndex !== undefined) this.streamingAssistantIndex += entries.length;
@@ -651,7 +683,7 @@ export class LiveChatEntriesController {
 		if (onMessageGroup) nextGroups.delete(this);
 		const started = this.startedToolEntries();
 		this.tracker.reset();
-		this.noticeTracker.reset();
+		this.noticeTracker?.reset();
 		const grouped = groupedChatEntries(messages, this.tracker, false, onMessageGroup, this.noticeTracker);
 		const entries = grouped.entries;
 		this.carriedToolBreak = grouped.carried;
@@ -669,7 +701,7 @@ export class LiveChatEntriesController {
 		pagedNotices.get(this.entries)?.reset();
 		if (preservedEntries.length > 0) {
 			this.tracker.break();
-			this.noticeTracker.break();
+			this.noticeTracker?.break();
 			this.carriedToolBreak = false;
 		}
 		this.streamingAssistantIndex = undefined;
@@ -702,7 +734,7 @@ export class LiveChatEntriesController {
 			else if (isChatMessageEntry(entry) && entry.kind === "custom") entry.noticeGroupRole = undefined;
 		}
 		this.tracker.reset();
-		this.noticeTracker.reset();
+		this.noticeTracker?.reset();
 		this.carriedToolBreak = groupChatEntries(this.entries, this.tracker, false, this.noticeTracker);
 		this.reindexPendingTools();
 	}
@@ -740,12 +772,12 @@ export class LiveChatEntriesController {
 	}
 	appendTaskLine(line: DisplayLine): void {
 		this.entries.push(taskDisplayLine(line));
-		this.noticeTracker.break();
+		this.noticeTracker?.break();
 	}
 	appendUserText(text: string): void {
 		this.entries.push({ role: "user", kind: "user", text });
 		this.tracker.break();
-		this.noticeTracker.break();
+		this.noticeTracker?.break();
 		this.carriedToolBreak = false;
 	}
 	/**
@@ -767,7 +799,7 @@ export class LiveChatEntriesController {
 		this.entries.splice(0, this.entries.length, ...(kept as LiveChatEntry[]), ...next);
 		this.streamingAssistantIndex = undefined;
 		this.tracker.reset();
-		this.noticeTracker.reset();
+		this.noticeTracker?.reset();
 		this.carriedToolBreak = groupChatEntries(this.entries, this.tracker, false, this.noticeTracker);
 		this.reindexPendingTools();
 		return replaced;
@@ -934,7 +966,7 @@ export class LiveChatEntriesController {
 			this.entries.push(next);
 			noteRowSource(next, { message, part: 0 });
 			this.streamingAssistantIndex = this.entries.length - 1;
-			if (isVisibleAssistantEntry(next)) this.noticeTracker.break();
+			if (isVisibleAssistantEntry(next)) this.noticeTracker?.break();
 		}
 		if (
 			existingIndex !== undefined &&
@@ -942,7 +974,7 @@ export class LiveChatEntriesController {
 			this.entries[existingIndex]?.kind === "assistant" &&
 			isVisibleAssistantEntry(this.entries[existingIndex] as Extract<ChatMessageEntry, { kind: "assistant" }>)
 		) {
-			this.noticeTracker.break();
+			this.noticeTracker?.break();
 		}
 		const calls = assistantCallBreaks(message.content, this.carriedToolBreak);
 		let part = 0;
@@ -985,7 +1017,7 @@ export class LiveChatEntriesController {
 		if (index >= 0) this.replaceToolEntry(index, next);
 		else {
 			if (update.breakBefore === true) this.tracker.break();
-			this.noticeTracker.break();
+			this.noticeTracker?.break();
 			this.entries.push(next);
 			this.tracker.append(toolCallId, next.toolName, toolEntryState(next), toolEntryRoleSink(next), next);
 		}
@@ -1274,7 +1306,7 @@ export function renderHostedChatEntry(
 						if (!seeding) options.ui.requestRender();
 					}),
 				);
-				if (messageEntry.noticeGroupRole) {
+				if (messageEntry.noticeGroupRole && messageEntry.noticeGroupRole.kind !== "standalone") {
 					const groupable = component as Partial<{
 						setNoticeGroupRole(role: NoticeGroupRole): void;
 						applyInitialExpanded(expanded: boolean): void;

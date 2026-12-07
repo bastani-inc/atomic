@@ -277,10 +277,10 @@ describe("classifyBurstNotice", () => {
 		);
 	});
 
-	test("sanitizes ANSI escapes, 8-bit C1, OSC 8/52, unterminated OSC, CR, Unicode line separators, and bidi controls in headlines", () => {
+	test("sanitizes ANSI escapes, 8-bit C1, OSC 8/52, unterminated OSC, CR, Unicode line separators, and full Bidi_Control set in headlines", () => {
 		const malicious = intercomMessage({
-			fromName: "\x1b[31mpeer\x1b]52;c;ZGF0YQ==\x07\x9b31m\u202eevil",
-			text: "\x1b]8;;https://evil.test\x07click\x1b]8;;\x07\x1b[2J\x1b[Hfake\rspoof\u2028next\u2029para\x1b]52;c;unterminated",
+			fromName: "\x1b[31mpeer\x1b]52;c;ZGF0YQ==\x07\x9b31m\u061c\u200e\u200f",
+			text: "\x1b]8;;https://evil.test\x07click\x1b]8;;\x07\x1b[2J\x1b[Hfake\rspoof\u2028next\u2029para\u202eevil\u2066iso\u2069\x1b]52;c;unterminated",
 		});
 		const result = classifyBurstNotice(malicious);
 		assert.equal(result.kind, "groupable");
@@ -288,23 +288,31 @@ describe("classifyBurstNotice", () => {
 		assert.ok(!result.summary.headline.includes("\x9b"));
 		assert.ok(!result.summary.headline.includes("\n"));
 		assert.ok(!result.summary.headline.includes("\r"));
-		assert.ok(!result.summary.headline.includes("\u202e"));
+		assert.ok(!/\p{Bidi_Control}/u.test(result.summary.headline));
+		assert.ok(!/\p{Bidi_Control}/u.test(result.summary.compactLabel));
+		assert.ok(!/\p{Bidi_Control}/u.test(result.summary.compactDetail ?? ""));
 		assert.ok(!result.summary.headline.includes("\u2028"));
 		assert.ok(!result.summary.headline.includes("\u2029"));
 		assert.ok(!result.summary.headline.includes("ZGF0YQ"));
 		assert.ok(!result.summary.headline.includes("https://evil.test"));
+		assert.ok(result.summary.headline.includes("<U+061C>"));
+		assert.ok(result.summary.headline.includes("<U+200E>"));
+		assert.ok(result.summary.headline.includes("<U+200F>"));
 		assert.ok(result.summary.headline.includes("<U+202E>"));
 	});
 
-	test("fails closed on proxies, accessor getters, empty-string replyError, and resumed batch completion summaries", () => {
+	test("fails closed without invoking getters or proxy traps on nested attention fields and malformed command exits", () => {
 		let getterInvoked = false;
-		const detailsWithGetter = Object.defineProperty({}, "notification", {
+		const trapGetter = (value: unknown) => ({
 			enumerable: true,
 			get() {
 				getterInvoked = true;
-				return { status: "completed", title: "x", preview: "ok", taskId: "t1" };
+				return value;
 			},
 		});
+
+		// Top-level notification getter
+		const detailsWithGetter = Object.defineProperty({}, "notification", trapGetter({ status: "completed" }));
 		assert.equal(
 			classifyBurstNotice({
 				role: "custom",
@@ -316,11 +324,128 @@ describe("classifyBurstNotice", () => {
 			}).kind,
 			"attention",
 		);
-		assert.equal(getterInvoked, false, "classifier must not invoke untrusted property getters");
+
+		// Nested accessor-backed Intercom attention fields on an otherwise plain message
+		for (const field of ["expectsReply", "replyError", "delivery"] as const) {
+			const msg: Record<string, unknown> = { id: "m1", timestamp: 1, content: { text: "hi" } };
+			Object.defineProperty(msg, field, trapGetter(field === "delivery" ? "interrupt" : true));
+			assert.equal(
+				classifyBurstNotice({
+					role: "custom",
+					customType: "intercom_message",
+					content: "hi",
+					display: true,
+					details: { from: { id: "s1", name: "peer" }, message: msg },
+					timestamp: 1010,
+				}).kind,
+				"attention",
+				`accessor-backed intercom ${field} must stay standalone`,
+			);
+		}
+		const detailsReplyCmd: Record<string, unknown> = {
+			from: { id: "s1", name: "peer" },
+			message: { id: "m1", timestamp: 1, content: { text: "hi" } },
+		};
+		Object.defineProperty(detailsReplyCmd, "replyCommand", trapGetter("intercom reply"));
+		assert.equal(
+			classifyBurstNotice({
+				role: "custom",
+				customType: "intercom_message",
+				content: "hi",
+				display: true,
+				details: detailsReplyCmd,
+				timestamp: 1010,
+			}).kind,
+			"attention",
+		);
+
+		// Nested completion notification/line/result accessors and malformed command exit values
+		const notifStatusGetter: Record<string, unknown> = { title: "t", preview: "ok", taskId: "t1" };
+		Object.defineProperty(notifStatusGetter, "status", trapGetter("failed"));
+		assert.equal(
+			classifyBurstNotice({
+				role: "custom",
+				customType: "task-completion",
+				content: "t",
+				display: true,
+				details: { notification: notifStatusGetter },
+				timestamp: 1010,
+			}).kind,
+			"attention",
+		);
+
+		for (const badExit of ["1", "0", Number.NaN, null, {}]) {
+			assert.equal(
+				classifyBurstNotice({
+					role: "custom",
+					customType: "task-completion",
+					content: "cmd",
+					display: true,
+					details: {
+						notification: {
+							title: "cmd",
+							preview: "out",
+							status: "completed",
+							taskId: "t1",
+							taskKind: "command",
+							line: { status: "success", label: "Background command", outcome: "completed" },
+						},
+						result: { kind: "completed", exitCode: badExit },
+					},
+					timestamp: 1010,
+				}).kind,
+				"attention",
+				`malformed command exitCode ${String(badExit)} must stay standalone`,
+			);
+		}
+
+		// Nested heartbeat task attention getter and proxied tasks array
+		const hbTask: Record<string, unknown> = {
+			taskId: "t1",
+			kind: "agent",
+			title: "worker",
+			elapsedMs: 1000,
+			intervalMs: 60_000,
+		};
+		Object.defineProperty(hbTask, "attention", trapGetter("stalled"));
+		assert.equal(
+			classifyBurstNotice({
+				role: "custom",
+				customType: "task-heartbeat",
+				content: "hb",
+				display: true,
+				details: { scheduledAt: 1, tasks: [hbTask], more: [], moreCount: 0 },
+				timestamp: 1010,
+			}).kind,
+			"attention",
+		);
+
+		const proxiedTasks = new Proxy([], {
+			get() {
+				getterInvoked = true;
+				return [];
+			},
+		});
+		assert.equal(
+			classifyBurstNotice({
+				role: "custom",
+				customType: "task-heartbeat",
+				content: "hb",
+				display: true,
+				details: { scheduledAt: 1, tasks: proxiedTasks, more: [], moreCount: 0 },
+				timestamp: 1010,
+			}).kind,
+			"attention",
+		);
 
 		const proxied = new Proxy(
 			{ from: { id: "s1", name: "peer" }, message: { id: "m1", timestamp: 1, content: { text: "hi" } } },
-			{},
+			{
+				get() {
+					getterInvoked = true;
+					return undefined;
+				},
+			},
 		);
 		assert.equal(
 			classifyBurstNotice({
@@ -333,6 +458,8 @@ describe("classifyBurstNotice", () => {
 			}).kind,
 			"attention",
 		);
+
+		assert.equal(getterInvoked, false, "classifier must never invoke untrusted getters or proxy traps");
 
 		assert.equal(
 			classifyBurstNotice(intercomMessage({ replyTo: "ask-1", replyError: "" })).kind,
@@ -480,7 +607,7 @@ describe("renderNoticeGroupSummaryRow & renderNoticeGroupMemberRow", () => {
 
 		const narrow = renderNoticeGroupSummaryRow(group, 60, 1, false).map((l) => stripTerminalSequences(l));
 		assert.equal(narrow.length, 1);
-		assert.ok((narrow[0]?.length ?? 0) <= 60);
+		assert.ok((narrow[0]?.length ?? 0) <= 59, "summary leaves 1 right-edge column clear for the overlay scrollbar");
 		assert.match(narrow[0] ?? "", /▸ 14 agent updates/);
 
 		setKeybindings(new KeybindingsManager({ "app.tools.expand": [] }));

@@ -363,7 +363,12 @@ abstract class RemoteRenderer implements Component {
  * otherwise keeps its renderer alive in the engine for the rest of the session.
  */
 export function disposeRemoteRenderers(components: readonly Component[]): void {
-	for (const component of components) if (component instanceof RemoteRenderer) component.dispose();
+	for (const component of components) {
+		if (component instanceof RemoteRenderer) component.dispose();
+		else if ("disposeRemoteChildren" in component && typeof component.disposeRemoteChildren === "function") {
+			(component as { disposeRemoteChildren: () => void }).disposeRemoteChildren();
+		}
+	}
 }
 
 export class RemoteToolExecutionComponent extends RemoteRenderer {
@@ -602,7 +607,15 @@ export class RemoteCustomMessageComponent extends RemoteRenderer {
 	}
 
 	setNoticeGroupRole(role: NoticeGroupRole): void {
+		const sameGroup =
+			this.noticeGroupRole.kind !== "standalone" &&
+			role.kind !== "standalone" &&
+			this.noticeGroupRole.group === role.group;
 		this.noticeGroupRole = role;
+		if (sameGroup) {
+			this.changed();
+			return;
+		}
 		if (role.kind !== "standalone") {
 			if (!role.group.groupExpanded) {
 				this.memberExpanded = false;

@@ -384,7 +384,10 @@ export class ChatSessionHostState<TExtraEntry extends ChatTranscriptEntryLike = 
 		this.renderExtraEntry = opts.renderExtraEntry;
 		this.countsAsMessage = opts.countsAsMessage;
 		this.tui = opts.tui;
-		this.liveChat = new LiveChatEntriesController(this.transcript);
+		this.liveChat = new LiveChatEntriesController(this.transcript, {
+			groupNotices: opts.savedTaskPages !== true,
+			getNoticeDefaultExpanded: () => this.getChatRenderSettings?.()?.toolOutputExpanded === true,
+		});
 		const store = opts.savedTaskPages ? new SavedRendererInstances() : undefined;
 		this.savedRenderers = store;
 		this.liveRowOrigin = store ? opts.liveRowOrigin : undefined;

@@ -84,9 +84,29 @@ export function renderChatSessionBody<TExtraEntry extends ChatTranscriptEntryLik
 	// Ctrl+O sets every block, including those a click expanded or collapsed. A view that takes Ctrl+O itself drops
 	// the clicks' choices on each press; a setting changed elsewhere drops them once it is seen to change.
 	const toolsExpanded = state.getChatRenderSettings?.()?.toolOutputExpanded === true;
+	state.liveChat.setNoticeDefaultExpanded(toolsExpanded);
 	if (state.expandedOverridesFor !== toolsExpanded) {
+		const hadPrevious = state.expandedOverridesFor !== undefined;
 		state.expandedOverridesFor = toolsExpanded;
 		dropExpandedOverrides(state);
+		if (hadPrevious) {
+			const seenGroups = new Set<object>();
+			for (const entry of state.transcript) {
+				if (
+					isChatMessageEntry(entry) &&
+					entry.kind === "custom" &&
+					entry.noticeGroupRole &&
+					entry.noticeGroupRole.kind !== "standalone" &&
+					!seenGroups.has(entry.noticeGroupRole.group)
+				) {
+					const { group } = entry.noticeGroupRole;
+					seenGroups.add(group);
+					group.groupExpanded = toolsExpanded;
+					if (!toolsExpanded) group.collapseEpoch += 1;
+					group.version += 1;
+				}
+			}
+		}
 	}
 	if (state.transcript.length > 0) {
 		components.push(state.transcriptComponent);
@@ -723,7 +743,7 @@ export function transcriptCacheKey<TExtraEntry extends ChatTranscriptEntryLike>(
 		(message === undefined ||
 			(message.kind !== "bashExecution" &&
 				message.kind !== "tool" &&
-				!(message.kind === "custom" && message.noticeGroupRole !== undefined)))
+				!(message.kind === "custom" && message.noticeGroupRole && message.noticeGroupRole.kind !== "standalone")))
 	) {
 		return replacedEntryKey(state, revision, message?.kind === "task" ? message : undefined);
 	}
@@ -733,7 +753,10 @@ export function transcriptCacheKey<TExtraEntry extends ChatTranscriptEntryLike>(
 		streaming,
 		streaming && state.bodyViewport.getScrollFromBottom() === 0,
 		...(message === undefined ? [] : inPlaceKeyParts(message)),
-		message?.kind === "custom" && message.noticeGroupRole !== undefined && drawnExpanded(state, entry),
+		message?.kind === "custom" &&
+			message.noticeGroupRole !== undefined &&
+			message.noticeGroupRole.kind !== "standalone" &&
+			drawnExpanded(state, entry),
 		message?.kind === "tool" && drawnApart(state, message),
 		message?.kind === "tool" && keptTaskActionOf(state, message),
 		...(message?.kind === "tool" ? imageHoldKeyParts(syncToolImageHold(state, message)) : []),

@@ -10,11 +10,14 @@ import {
 	LiveChatEntriesController,
 	renderChatMessageEntry,
 } from "../src/modes/interactive/components/chat-message-renderer.js";
+import { ChatSessionHost } from "../src/modes/interactive/components/chat-session-host.js";
 import { CustomMessageComponent } from "../src/modes/interactive/components/custom-message.js";
+import { NoticeGroupComponent } from "../src/modes/interactive/components/notice-group-component.js";
+import { themedChatHostStyle } from "../src/modes/interactive/components/task-transcript-page.js";
 import { handleTranscriptBlockClick } from "../src/modes/interactive/components/transcript-block-clicks.js";
 import { WorkingRunMeter } from "../src/modes/interactive/components/working-run-meter.js";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.js";
-import { getMarkdownTheme, initTheme } from "../src/modes/interactive/theme/theme.js";
+import { getEditorTheme, getMarkdownTheme, initTheme } from "../src/modes/interactive/theme/theme.js";
 
 beforeAll(() => initTheme("dark", false));
 
@@ -443,6 +446,108 @@ describe("InteractiveMode collapsed burst notice groups", () => {
 		);
 		// Individual member full detail stays hidden until clicked
 		assert.ok(!renderedAfter.some((line) => line.includes("Full detail A")));
+
+		// Click member 0 to open full body, collapse via header, reopen, then append a new notice:
+		// member 0 must remain compact (no accidental reopen on append).
+		const groupComp = mode.chatContainer.children.find((child) => child instanceof NoticeGroupComponent);
+		assert.ok(groupComp instanceof NoticeGroupComponent);
+		assert.equal(groupComp.toggleClickAtRow(2, 120), true);
+		assert.equal(groupComp.toggleClickAtRow(1, 120), false);
+		assert.equal(groupComp.toggleClickAtRow(1, 120), true);
+		await emit(mode, { type: "message_start", message: doneMsg(12, "Summary 12") });
+		const afterAppend = renderLines(mode.chatContainer, 120);
+		assert.ok(afterAppend.some((line) => line.includes("▾ 13 agent updates")));
+		assert.ok(!afterAppend.some((line) => line.includes("Full detail A")));
+	});
+
+	test("appending the 65th collapsed wake performs O(1) render work in both main WindowedContainer and embedded ChatSessionHost", async () => {
+		// 1. Main InteractiveMode WindowedContainer
+		const mode = makeMode(() => []);
+		for (let i = 1; i <= 64; i += 1) {
+			await emit(mode, { type: "message_start", message: wakeMsg(i) });
+		}
+		mode.chatContainer.layoutWindow({ width: 100, height: 12, top: 0, followEnd: true });
+
+		const customRenderSpy = vi.spyOn(CustomMessageComponent.prototype, "render");
+		const groupRenderSpy = vi.spyOn(NoticeGroupComponent.prototype, "render");
+		try {
+			await emit(mode, { type: "message_start", message: wakeMsg(65) });
+			const layout = mode.chatContainer.layoutWindow({ width: 100, height: 12, top: 0, followEnd: true });
+			const painted = Array.from({ length: layout.length }, (_, row) =>
+				stripTerminalSequences(layout.at(row) ?? ""),
+			);
+			assert.ok(
+				painted.some((line) => line.includes("▸ 65 resumed")),
+				painted.join("\n"),
+			);
+			assert.equal(
+				customRenderSpy.mock.calls.length,
+				0,
+				"main collapsed append must not call CustomMessageComponent.render on folded members",
+			);
+			assert.ok(
+				groupRenderSpy.mock.calls.length <= 2,
+				`expected O(1) NoticeGroupComponent.render calls, got ${groupRenderSpy.mock.calls.length}`,
+			);
+		} finally {
+			customRenderSpy.mockRestore();
+			groupRenderSpy.mockRestore();
+		}
+
+		// 2. Embedded ChatSessionHost
+		let toolOutputExpanded = false;
+		const host = new ChatSessionHost({
+			style: themedChatHostStyle(),
+			editorTheme: getEditorTheme(),
+			getChatRenderSettings: () => ({ toolOutputExpanded }),
+		});
+		try {
+			for (let i = 1; i <= 64; i += 1) {
+				host.applyAgentEvent({ type: "message_start", message: wakeMsg(i) });
+			}
+			host.renderBody(100, 12);
+			const embeddedSpy = vi.spyOn(CustomMessageComponent.prototype, "render");
+			try {
+				host.applyAgentEvent({ type: "message_start", message: wakeMsg(65) });
+				const body = host.renderBody(100, 12).map((line) => stripTerminalSequences(line));
+				assert.ok(
+					body.some((line) => line.includes("▸ 65 resumed")),
+					body.join("\n"),
+				);
+				assert.ok(
+					embeddedSpy.mock.calls.length <= 2,
+					`expected <= 2 CustomMessageComponent.render calls on 65th embedded append (head + new member), got ${embeddedSpy.mock.calls.length}`,
+				);
+			} finally {
+				embeddedSpy.mockRestore();
+			}
+
+			// 3. Embedded new groups inherit active Ctrl+O (toolOutputExpanded = true) on live append and replaceMessages
+			toolOutputExpanded = true;
+			host.toolOutputToggled();
+			host.applyAgentEvent({
+				type: "message_start",
+				message: { role: "user", content: "next turn", timestamp: 9000 },
+			});
+			host.applyAgentEvent({ type: "message_start", message: wakeMsg(66) });
+			host.applyAgentEvent({ type: "message_start", message: wakeMsg(67) });
+			const expandedLive = host.renderBody(120, 24).map((line) => stripTerminalSequences(line));
+			assert.ok(
+				expandedLive.some((line) => line.includes("▾ 2 resumed")),
+				expandedLive.join("\n"),
+			);
+			assert.ok(!expandedLive.some((line) => line.includes("▸ 2 resumed")), expandedLive.join("\n"));
+
+			host.replaceMessages([wakeMsg(70), wakeMsg(71)]);
+			const expandedReplaced = host.renderBody(120, 24).map((line) => stripTerminalSequences(line));
+			assert.ok(
+				expandedReplaced.some((line) => line.includes("▾ 2 resumed")),
+				expandedReplaced.join("\n"),
+			);
+			assert.ok(!expandedReplaced.some((line) => line.includes("▸ 2 resumed")), expandedReplaced.join("\n"));
+		} finally {
+			host.dispose();
+		}
 	});
 });
 

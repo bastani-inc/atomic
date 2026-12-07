@@ -10,8 +10,7 @@ import { shortParticipant as formatWakeParticipant } from "./intercom-wake-notic
 import { keyText } from "./keybinding-hints.js";
 import { clickableKeyTextHint } from "./nav-keys.ts";
 import { DETAIL_FIRST_PREFIX, DETAIL_PREFIX } from "./notice-line.ts";
-import { completionNoticeFromDetails, noticeDuration, taskNoticeLineSpec } from "./task-completion-message.js";
-import { heartbeatDetailsFrom } from "./task-heartbeat-message.js";
+import { noticeDuration } from "./task-completion-message.js";
 import { TASK_MARKS } from "./task-marks.ts";
 
 export type NoticeGroupCategory = "finished" | "resumed" | "messages" | "heartbeats";
@@ -46,6 +45,9 @@ export type BurstNoticeClassification =
 
 export type NoticeGroupRoleSink = (role: NoticeGroupRole, head: object | undefined) => void;
 
+type OwnDataResult = { readonly ok: true; readonly value: unknown } | { readonly ok: false };
+type OwnArrayResult = { readonly ok: true; readonly items: readonly unknown[] } | { readonly ok: false };
+
 const STANDALONE: NoticeGroupRole = { kind: "standalone" };
 const INTERCOM_WAKE_TYPE = "intercom_subagent_wake";
 const INTERCOM_MESSAGE_TYPE = "intercom_message";
@@ -55,6 +57,7 @@ const MAX_SNIPPET_SCAN = 2048;
 const MAX_HEADLINE_CHARS = 180;
 const LEGACY_WAKE_RE = /^Resuming subagent `([^`]+)`(?:\s+\(([^)]+)\))?\s+for an Intercom message from ([^.]+)\./;
 const BOILERPLATE_RESUME_RE = /^You were resumed because /i;
+const ALL_BIDI_CONTROLS_RE = /\p{Bidi_Control}/gu;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
 	if (!value || typeof value !== "object" || isProxy(value)) return false;
@@ -62,28 +65,56 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return proto === null || proto === Object.prototype;
 }
 
-function ownValue(record: Record<string, unknown>, key: string): unknown {
+function readOwnData(record: Record<string, unknown>, key: string): OwnDataResult {
+	if (!Object.hasOwn(record, key)) return { ok: true, value: undefined };
 	const desc = Object.getOwnPropertyDescriptor(record, key);
-	return desc && Object.hasOwn(desc, "value") ? desc.value : undefined;
+	if (!desc || !Object.hasOwn(desc, "value")) return { ok: false };
+	return { ok: true, value: desc.value };
 }
 
-function extractRawText(content: CustomMessage<unknown>["content"]): string {
+function readOwnArrayElements(value: unknown): OwnArrayResult {
+	if (!Array.isArray(value) || isProxy(value)) return { ok: false };
+	if (Object.getPrototypeOf(value) !== Array.prototype) return { ok: false };
+	const lengthDesc = Object.getOwnPropertyDescriptor(value, "length");
+	if (!lengthDesc || !Object.hasOwn(lengthDesc, "value") || typeof lengthDesc.value !== "number") {
+		return { ok: false };
+	}
+	const length = lengthDesc.value;
+	const items: unknown[] = [];
+	for (let index = 0; index < length; index += 1) {
+		const desc = Object.getOwnPropertyDescriptor(value, index);
+		if (!desc || !Object.hasOwn(desc, "value")) return { ok: false };
+		items.push(desc.value);
+	}
+	return { ok: true, items };
+}
+
+function extractRawText(content: unknown): string {
 	if (typeof content === "string") return content.slice(0, MAX_SNIPPET_SCAN);
-	if (!Array.isArray(content)) return "";
+	const parts = readOwnArrayElements(content);
+	if (!parts.ok) return "";
 	let out = "";
-	for (const part of content) {
-		if (!part || typeof part !== "object" || (part as Partial<TextContent>).type !== "text") continue;
-		const text = (part as Partial<TextContent>).text;
-		if (typeof text !== "string") continue;
-		out += out ? `\n${text}` : text;
+	for (const part of parts.items) {
+		if (!isPlainObject(part)) continue;
+		const typeRes = readOwnData(part, "type");
+		const textRes = readOwnData(part, "text");
+		if (!typeRes.ok || !textRes.ok || typeRes.value !== "text" || typeof textRes.value !== "string") continue;
+		out += out ? `\n${textRes.value}` : (textRes.value as TextContent["text"]);
 		if (out.length >= MAX_SNIPPET_SCAN) break;
 	}
 	return out.slice(0, MAX_SNIPPET_SCAN);
 }
 
+function escapeAllBidiControls(value: string): string {
+	return value.replace(
+		ALL_BIDI_CONTROLS_RE,
+		(char) => `<U+${char.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}>`,
+	);
+}
+
 export function sanitizeNoticeInlineText(value: string): string {
 	const bounded = value.slice(0, MAX_SNIPPET_SCAN);
-	const cleaned = singleLineDisplayText(bounded).trim();
+	const cleaned = escapeAllBidiControls(singleLineDisplayText(bounded)).trim();
 	return cleaned.length > MAX_HEADLINE_CHARS ? `${cleaned.slice(0, MAX_HEADLINE_CHARS - 1)}…` : cleaned;
 }
 
@@ -102,28 +133,43 @@ function firstMeaningfulLine(value: string): string {
 
 function shortParticipant(name: string): string {
 	const cleaned = sanitizeNoticeInlineText(name);
-	return cleaned ? formatWakeParticipant(cleaned) : "";
+	return cleaned ? stripTerminalSequences(formatWakeParticipant(cleaned)) : "";
 }
 
-function classifyWake(message: CustomMessage<unknown>): BurstNoticeClassification {
-	const details = isPlainObject(message.details) ? message.details : undefined;
-	const raw = extractRawText(message.content);
-	const childNameRaw = details ? ownValue(details, "childName") : undefined;
-	const namedChild = typeof childNameRaw === "string" ? sanitizeNoticeInlineText(childNameRaw) : "";
+function classifyWake(content: unknown, detailsValue: unknown): BurstNoticeClassification {
+	if (detailsValue !== undefined && !isPlainObject(detailsValue)) {
+		return { kind: "attention", reason: "unstructured-wake" };
+	}
+	const details = detailsValue;
+	const raw = extractRawText(content);
+	let namedChild = "";
+	let sender = "";
+	let preview = "";
+	if (details) {
+		const childNameRes = readOwnData(details, "childName");
+		const fromRes = readOwnData(details, "from");
+		const msgRes = readOwnData(details, "message");
+		if (!childNameRes.ok || !fromRes.ok || !msgRes.ok) {
+			return { kind: "attention", reason: "uncertain-wake" };
+		}
+		if (typeof childNameRes.value === "string") namedChild = sanitizeNoticeInlineText(childNameRes.value);
+		if (fromRes.value !== undefined && fromRes.value !== null) {
+			if (!isPlainObject(fromRes.value)) return { kind: "attention", reason: "uncertain-wake-from" };
+			const fromNameRes = readOwnData(fromRes.value, "name");
+			const fromIdRes = readOwnData(fromRes.value, "id");
+			if (!fromNameRes.ok || !fromIdRes.ok) return { kind: "attention", reason: "uncertain-wake-from" };
+			sender =
+				(typeof fromNameRes.value === "string" && sanitizeNoticeInlineText(fromNameRes.value)) ||
+				(typeof fromIdRes.value === "string" && sanitizeNoticeInlineText(fromIdRes.value)) ||
+				"";
+		}
+		if (typeof msgRes.value === "string") preview = firstMeaningfulLine(msgRes.value);
+	}
 	const legacy = namedChild ? undefined : LEGACY_WAKE_RE.exec(sanitizeNoticeInlineText(raw));
 	const child = namedChild || (legacy?.[1] ? sanitizeNoticeInlineText(legacy[1]) : "");
-	const fromObj = details ? ownValue(details, "from") : undefined;
-	const fromRecord = isPlainObject(fromObj) ? fromObj : undefined;
-	const fromNameRaw = fromRecord ? ownValue(fromRecord, "name") : undefined;
-	const fromIdRaw = fromRecord ? ownValue(fromRecord, "id") : undefined;
-	const sender =
-		(typeof fromNameRaw === "string" && sanitizeNoticeInlineText(fromNameRaw)) ||
-		(typeof fromIdRaw === "string" && sanitizeNoticeInlineText(fromIdRaw)) ||
-		(legacy?.[3] ? sanitizeNoticeInlineText(legacy[3]) : "");
+	const resolvedSender = sender || (legacy?.[3] ? sanitizeNoticeInlineText(legacy[3]) : "");
 	const shortChild = shortParticipant(child);
-	const shortSender = shortParticipant(sender);
-	const msgRaw = details ? ownValue(details, "message") : undefined;
-	const preview = typeof msgRaw === "string" ? firstMeaningfulLine(msgRaw) : "";
+	const shortSender = shortParticipant(resolvedSender);
 	const label = shortChild
 		? shortSender
 			? `Woke ${shortChild} for ${shortSender}`
@@ -143,52 +189,68 @@ function classifyWake(message: CustomMessage<unknown>): BurstNoticeClassificatio
 	};
 }
 
-function classifyAttempt(message: CustomMessage<unknown>): BurstNoticeClassification {
-	const details = isPlainObject(message.details) ? message.details : undefined;
-	const rawAttempts = details ? ownValue(details, "attempts") : undefined;
-	if (Array.isArray(rawAttempts) && rawAttempts.length > 0) {
-		const valid = rawAttempts.filter(
-			(item): item is Record<string, unknown> =>
-				isPlainObject(item) &&
-				typeof ownValue(item, "agent") === "string" &&
-				typeof ownValue(item, "taskId") === "string",
-		);
-		if (valid.length === 1) {
-			const only = valid[0]!;
-			const agent = sanitizeNoticeInlineText(String(ownValue(only, "agent")));
-			const taskId = sanitizeNoticeInlineText(String(ownValue(only, "taskId")));
-			const prev = ownValue(only, "previousTaskId");
-			const detail = typeof prev === "string" ? `replaces ${sanitizeNoticeInlineText(prev)}` : undefined;
-			const label = `${agent || "subagent"} runs again as ${taskId}`;
-			return {
-				kind: "groupable",
-				summary: {
-					category: "resumed",
-					headline: label,
-					glyph: TASK_MARKS.running.glyph,
-					glyphColor: TASK_MARKS.running.color,
-					compactLabel: label,
-					...(detail ? { compactDetail: detail } : {}),
-				},
-			};
-		}
-		if (valid.length > 1) {
-			const firstTask = sanitizeNoticeInlineText(String(ownValue(valid[0]!, "taskId")));
-			const label = `${valid.length} subagents run again`;
-			return {
-				kind: "groupable",
-				summary: {
-					category: "resumed",
-					headline: `${valid.length} subagents running under new tasks`,
-					glyph: TASK_MARKS.running.glyph,
-					glyphColor: TASK_MARKS.running.color,
-					compactLabel: label,
-					...(firstTask ? { compactDetail: `${firstTask}, …` } : {}),
-				},
-			};
+function classifyAttempt(content: unknown, detailsValue: unknown): BurstNoticeClassification {
+	if (detailsValue !== undefined && !isPlainObject(detailsValue)) {
+		return { kind: "attention", reason: "unstructured-attempt" };
+	}
+	if (detailsValue) {
+		const attemptsRes = readOwnData(detailsValue, "attempts");
+		if (!attemptsRes.ok) return { kind: "attention", reason: "uncertain-attempt" };
+		if (attemptsRes.value !== undefined) {
+			const attemptsArr = readOwnArrayElements(attemptsRes.value);
+			if (!attemptsArr.ok) return { kind: "attention", reason: "uncertain-attempt" };
+			const valid: Array<{ readonly agent: string; readonly taskId: string; readonly previousTaskId?: string }> = [];
+			for (const item of attemptsArr.items) {
+				if (!isPlainObject(item)) return { kind: "attention", reason: "uncertain-attempt" };
+				const agentRes = readOwnData(item, "agent");
+				const taskIdRes = readOwnData(item, "taskId");
+				const prevRes = readOwnData(item, "previousTaskId");
+				if (!agentRes.ok || !taskIdRes.ok || !prevRes.ok) {
+					return { kind: "attention", reason: "uncertain-attempt" };
+				}
+				if (typeof agentRes.value === "string" && typeof taskIdRes.value === "string") {
+					valid.push({
+						agent: sanitizeNoticeInlineText(agentRes.value),
+						taskId: sanitizeNoticeInlineText(taskIdRes.value),
+						...(typeof prevRes.value === "string"
+							? { previousTaskId: sanitizeNoticeInlineText(prevRes.value) }
+							: {}),
+					});
+				}
+			}
+			if (valid.length === 1) {
+				const only = valid[0]!;
+				const label = `${only.agent || "subagent"} runs again as ${only.taskId}`;
+				return {
+					kind: "groupable",
+					summary: {
+						category: "resumed",
+						headline: label,
+						glyph: TASK_MARKS.running.glyph,
+						glyphColor: TASK_MARKS.running.color,
+						compactLabel: label,
+						...(only.previousTaskId ? { compactDetail: `replaces ${only.previousTaskId}` } : {}),
+					},
+				};
+			}
+			if (valid.length > 1) {
+				const firstTask = valid[0]!.taskId;
+				const label = `${valid.length} subagents run again`;
+				return {
+					kind: "groupable",
+					summary: {
+						category: "resumed",
+						headline: `${valid.length} subagents running under new tasks`,
+						glyph: TASK_MARKS.running.glyph,
+						glyphColor: TASK_MARKS.running.color,
+						compactLabel: label,
+						...(firstTask ? { compactDetail: `${firstTask}, …` } : {}),
+					},
+				};
+			}
 		}
 	}
-	const fallback = firstMeaningfulLine(extractRawText(message.content)) || "Subagent running again";
+	const fallback = firstMeaningfulLine(extractRawText(content)) || "Subagent running again";
 	return {
 		kind: "groupable",
 		summary: {
@@ -201,54 +263,172 @@ function classifyAttempt(message: CustomMessage<unknown>): BurstNoticeClassifica
 	};
 }
 
-function classifyCompletion(message: CustomMessage<unknown>): BurstNoticeClassification {
-	const details = message.details;
+function inferAgentLabel(agentName: string | undefined, title: string, lineSubject: string | undefined): string {
+	if (agentName?.trim()) return sanitizeNoticeInlineText(agentName);
+	if (title.startsWith("Subagent ")) {
+		const rest = title.slice("Subagent ".length).trim();
+		const matched =
+			/^(\S+?)(?:\s+(?:completed|failed|stopped|killed|paused|quit|released|timed\s+out|interrupted)\b|:|$)/i.exec(
+				rest,
+			)?.[1] ?? rest.split(/[\s:]+/)[0];
+		if (matched === "agent" && lineSubject && !/\s/.test(lineSubject.trim())) {
+			return sanitizeNoticeInlineText(lineSubject);
+		}
+		if (matched) return sanitizeNoticeInlineText(matched);
+	}
+	return lineSubject?.trim() ? sanitizeNoticeInlineText(lineSubject) : "agent";
+}
+
+function classifyCompletion(details: unknown): BurstNoticeClassification {
 	if (!isPlainObject(details)) return { kind: "attention", reason: "unstructured-completion" };
-	if (ownValue(details, "omittedCount") !== undefined || Array.isArray(ownValue(details, "completionIds"))) {
+
+	const omittedRes = readOwnData(details, "omittedCount");
+	const idsRes = readOwnData(details, "completionIds");
+	if (!omittedRes.ok || !idsRes.ok) return { kind: "attention", reason: "uncertain-completion-summary" };
+	if (omittedRes.value !== undefined || idsRes.value !== undefined) {
 		return { kind: "attention", reason: "resumed-completion-summary" };
 	}
-	const rawNotification = ownValue(details, "notification");
-	if (!isPlainObject(rawNotification)) return { kind: "attention", reason: "unstructured-completion" };
-	if (ownValue(rawNotification, "status") !== "completed") {
+
+	const notificationRes = readOwnData(details, "notification");
+	if (!notificationRes.ok || !isPlainObject(notificationRes.value)) {
+		return { kind: "attention", reason: "unstructured-completion" };
+	}
+	const notification = notificationRes.value;
+
+	const titleRes = readOwnData(notification, "title");
+	const previewRes = readOwnData(notification, "preview");
+	const taskIdRes = readOwnData(notification, "taskId");
+	const statusRes = readOwnData(notification, "status");
+	const taskKindRes = readOwnData(notification, "taskKind");
+	const agentNameRes = readOwnData(notification, "agentName");
+	const modelRes = readOwnData(notification, "model");
+	const thinkingRes = readOwnData(notification, "thinking");
+	const lineRes = readOwnData(notification, "line");
+	if (
+		!titleRes.ok ||
+		!previewRes.ok ||
+		!taskIdRes.ok ||
+		!statusRes.ok ||
+		!taskKindRes.ok ||
+		!agentNameRes.ok ||
+		!modelRes.ok ||
+		!thinkingRes.ok ||
+		!lineRes.ok
+	) {
+		return { kind: "attention", reason: "uncertain-completion-notification" };
+	}
+	if (
+		typeof titleRes.value !== "string" ||
+		typeof previewRes.value !== "string" ||
+		typeof taskIdRes.value !== "string"
+	) {
+		return { kind: "attention", reason: "unstructured-completion" };
+	}
+	if (statusRes.value !== "completed") {
 		return { kind: "attention", reason: "completion-not-completed" };
 	}
-	const rawLine = ownValue(rawNotification, "line");
-	if (rawLine !== undefined && (!isPlainObject(rawLine) || ownValue(rawLine, "status") !== "success")) {
-		return { kind: "attention", reason: "completion-line-not-success" };
+	if (taskKindRes.value !== undefined && taskKindRes.value !== "agent" && taskKindRes.value !== "command") {
+		return { kind: "attention", reason: "invalid-completion-kind" };
 	}
-	const notice = completionNoticeFromDetails(details);
-	if (!notice) return { kind: "attention", reason: "unstructured-completion" };
+	if (agentNameRes.value !== undefined && typeof agentNameRes.value !== "string") {
+		return { kind: "attention", reason: "invalid-completion-agent" };
+	}
+	if (
+		(modelRes.value !== undefined && typeof modelRes.value !== "string") ||
+		(thinkingRes.value !== undefined && typeof thinkingRes.value !== "string")
+	) {
+		return { kind: "attention", reason: "invalid-completion-model" };
+	}
 
-	if (notice.status !== "completed") {
-		return { kind: "attention", reason: `completion-${notice.status}` };
-	}
-	if (notice.line !== undefined && notice.line.status !== "success") {
-		return { kind: "attention", reason: `completion-line-${notice.line.status}` };
-	}
-	const resultRaw = ownValue(details, "result");
-	if (resultRaw !== undefined) {
-		if (!isPlainObject(resultRaw)) return { kind: "attention", reason: "unstructured-completion-result" };
-		const resultKind = ownValue(resultRaw, "kind");
-		const exitCode = ownValue(resultRaw, "exitCode");
-		if (resultKind === "failed" || resultKind === "cancelled") {
-			return { kind: "attention", reason: `completion-result-${String(resultKind)}` };
+	let lineLabel: string | undefined;
+	let lineOutcome: string | undefined;
+	let lineSubject: string | undefined;
+	let lineElapsedMs: number | undefined;
+	if (lineRes.value !== undefined) {
+		if (!isPlainObject(lineRes.value)) return { kind: "attention", reason: "invalid-completion-line" };
+		const lineStatusRes = readOwnData(lineRes.value, "status");
+		const lineLabelRes = readOwnData(lineRes.value, "label");
+		const lineOutcomeRes = readOwnData(lineRes.value, "outcome");
+		const lineSubjectRes = readOwnData(lineRes.value, "subject");
+		const lineElapsedRes = readOwnData(lineRes.value, "elapsedMs");
+		if (!lineStatusRes.ok || !lineLabelRes.ok || !lineOutcomeRes.ok || !lineSubjectRes.ok || !lineElapsedRes.ok) {
+			return { kind: "attention", reason: "uncertain-completion-line" };
 		}
-		if (typeof exitCode === "number" && exitCode !== 0) {
-			return { kind: "attention", reason: "completion-nonzero-exit" };
+		if (lineStatusRes.value !== "success") {
+			return { kind: "attention", reason: "completion-line-not-success" };
 		}
-		if (notice.taskKind === "command" && resultKind === "completed" && exitCode === undefined) {
+		if (typeof lineLabelRes.value !== "string" || typeof lineOutcomeRes.value !== "string") {
+			return { kind: "attention", reason: "invalid-completion-line" };
+		}
+		if (lineSubjectRes.value !== undefined && typeof lineSubjectRes.value !== "string") {
+			return { kind: "attention", reason: "invalid-completion-line" };
+		}
+		if (
+			lineElapsedRes.value !== undefined &&
+			(typeof lineElapsedRes.value !== "number" || !Number.isFinite(lineElapsedRes.value))
+		) {
+			return { kind: "attention", reason: "invalid-completion-line" };
+		}
+		lineLabel = lineLabelRes.value;
+		lineOutcome = lineOutcomeRes.value;
+		lineSubject = lineSubjectRes.value;
+		lineElapsedMs = lineElapsedRes.value;
+	}
+
+	const taskKind = taskKindRes.value;
+	const resultRes = readOwnData(details, "result");
+	if (!resultRes.ok) return { kind: "attention", reason: "uncertain-completion-result" };
+	if (resultRes.value !== undefined) {
+		if (!isPlainObject(resultRes.value)) return { kind: "attention", reason: "unstructured-completion-result" };
+		const resultKindRes = readOwnData(resultRes.value, "kind");
+		const exitCodeRes = readOwnData(resultRes.value, "exitCode");
+		const errorRes = readOwnData(resultRes.value, "error");
+		const signalRes = readOwnData(resultRes.value, "signal");
+		if (!resultKindRes.ok || !exitCodeRes.ok || !errorRes.ok || !signalRes.ok) {
+			return { kind: "attention", reason: "uncertain-completion-result" };
+		}
+		if (resultKindRes.value !== "completed") {
+			return { kind: "attention", reason: "completion-result-not-completed" };
+		}
+		if (errorRes.value !== undefined || signalRes.value !== undefined) {
+			return { kind: "attention", reason: "completion-result-error" };
+		}
+		if (exitCodeRes.value !== undefined) {
+			if (typeof exitCodeRes.value !== "number" || !Number.isFinite(exitCodeRes.value) || exitCodeRes.value !== 0) {
+				return { kind: "attention", reason: "completion-invalid-or-nonzero-exit" };
+			}
+		} else if (taskKind === "command") {
 			return { kind: "attention", reason: "completion-unknown-command-exit" };
 		}
+	} else if (taskKind === "command" && lineRes.value === undefined) {
+		return { kind: "attention", reason: "completion-unverified-command-exit" };
 	}
 
-	const spec = taskNoticeLineSpec(notice);
-	const isCommand = notice.taskKind === "command";
-	const previewLine = firstMeaningfulLine(notice.preview);
-	const subjectLine = notice.line?.subject ? sanitizeNoticeInlineText(notice.line.subject) : "";
+	const title = titleRes.value;
+	const preview = previewRes.value;
+	const isCommand = taskKind === "command";
+	const isAgent =
+		taskKind === "agent" ||
+		(taskKind === undefined &&
+			(agentNameRes.value !== undefined ||
+				modelRes.value !== undefined ||
+				thinkingRes.value !== undefined ||
+				title.startsWith("Subagent ")));
+
+	const previewLine = firstMeaningfulLine(preview);
+	const subjectLine = lineSubject ? sanitizeNoticeInlineText(lineSubject) : "";
 	const usableSubject = subjectLine && !BOILERPLATE_RESUME_RE.test(subjectLine) ? subjectLine : "";
-	const label = sanitizeNoticeInlineText(spec.label) || (isCommand ? "Background command" : "worker");
-	const outcome = sanitizeNoticeInlineText(spec.outcome) || (isCommand ? "completed" : "finished");
-	const duration = notice.line?.elapsedMs !== undefined ? noticeDuration(notice.line.elapsedMs) : undefined;
+	const label = isAgent
+		? inferAgentLabel(agentNameRes.value, title, lineSubject)
+		: lineLabel !== undefined
+			? sanitizeNoticeInlineText(lineLabel) || "Background command"
+			: sanitizeNoticeInlineText(title.split("\n")[0] ?? "") || "Background command";
+	const outcome = isAgent
+		? "finished"
+		: lineOutcome !== undefined
+			? sanitizeNoticeInlineText(lineOutcome) || "completed"
+			: "completed";
+	const duration = lineElapsedMs !== undefined ? noticeDuration(lineElapsedMs) : undefined;
 
 	let headline: string;
 	if (isCommand) {
@@ -276,15 +456,56 @@ function classifyCompletion(message: CustomMessage<unknown>): BurstNoticeClassif
 	};
 }
 
-function classifyHeartbeat(message: CustomMessage<unknown>): BurstNoticeClassification {
-	const details = heartbeatDetailsFrom(message.details);
-	if (!details) return { kind: "attention", reason: "unstructured-heartbeat" };
-	for (const task of details.tasks) {
-		if (typeof task.attention === "string" && task.attention.trim().length > 0) {
-			return { kind: "attention", reason: "heartbeat-attention" };
+function classifyHeartbeat(details: unknown): BurstNoticeClassification {
+	if (!isPlainObject(details)) return { kind: "attention", reason: "unstructured-heartbeat" };
+	const tasksRes = readOwnData(details, "tasks");
+	const moreRes = readOwnData(details, "more");
+	const moreCountRes = readOwnData(details, "moreCount");
+	if (!tasksRes.ok || !moreRes.ok || !moreCountRes.ok) {
+		return { kind: "attention", reason: "uncertain-heartbeat" };
+	}
+	const tasksArr = readOwnArrayElements(tasksRes.value);
+	if (!tasksArr.ok) return { kind: "attention", reason: "unstructured-heartbeat" };
+	if (moreRes.value !== undefined) {
+		const moreArr = readOwnArrayElements(moreRes.value);
+		if (!moreArr.ok) return { kind: "attention", reason: "unstructured-heartbeat-more" };
+	}
+	let moreCount = 0;
+	if (moreCountRes.value !== undefined) {
+		if (typeof moreCountRes.value !== "number" || !Number.isFinite(moreCountRes.value) || moreCountRes.value < 0) {
+			return { kind: "attention", reason: "invalid-heartbeat-count" };
+		}
+		moreCount = Math.floor(moreCountRes.value);
+	}
+	for (const task of tasksArr.items) {
+		if (!isPlainObject(task)) return { kind: "attention", reason: "unstructured-heartbeat-task" };
+		const taskIdRes = readOwnData(task, "taskId");
+		const kindRes = readOwnData(task, "kind");
+		const titleRes = readOwnData(task, "title");
+		const elapsedRes = readOwnData(task, "elapsedMs");
+		const intervalRes = readOwnData(task, "intervalMs");
+		const attentionRes = readOwnData(task, "attention");
+		if (!taskIdRes.ok || !kindRes.ok || !titleRes.ok || !elapsedRes.ok || !intervalRes.ok || !attentionRes.ok) {
+			return { kind: "attention", reason: "uncertain-heartbeat-task" };
+		}
+		if (
+			typeof taskIdRes.value !== "string" ||
+			(kindRes.value !== "agent" && kindRes.value !== "command") ||
+			typeof titleRes.value !== "string" ||
+			typeof elapsedRes.value !== "number" ||
+			!Number.isFinite(elapsedRes.value) ||
+			typeof intervalRes.value !== "number" ||
+			!Number.isFinite(intervalRes.value)
+		) {
+			return { kind: "attention", reason: "invalid-heartbeat-task" };
+		}
+		if (attentionRes.value !== undefined) {
+			if (typeof attentionRes.value !== "string" || attentionRes.value.trim().length > 0) {
+				return { kind: "attention", reason: "heartbeat-attention" };
+			}
 		}
 	}
-	const total = details.tasks.length + details.moreCount;
+	const total = tasksArr.items.length + moreCount;
 	const label = `Task heartbeat · ${total === 1 ? "1 task" : `${total} tasks`} still running`;
 	return {
 		kind: "groupable",
@@ -298,42 +519,69 @@ function classifyHeartbeat(message: CustomMessage<unknown>): BurstNoticeClassifi
 	};
 }
 
-function classifyIntercom(message: CustomMessage<unknown>): BurstNoticeClassification {
-	const details = message.details;
+function classifyIntercom(content: unknown, details: unknown): BurstNoticeClassification {
 	if (!isPlainObject(details)) return { kind: "attention", reason: "unstructured-intercom" };
-	const fromRaw = ownValue(details, "from");
-	const msgRaw = ownValue(details, "message");
-	if (!isPlainObject(fromRaw) || !isPlainObject(msgRaw)) {
+	const fromRes = readOwnData(details, "from");
+	const msgRes = readOwnData(details, "message");
+	const replyCommandRes = readOwnData(details, "replyCommand");
+	if (!fromRes.ok || !msgRes.ok || !replyCommandRes.ok) {
+		return { kind: "attention", reason: "uncertain-intercom" };
+	}
+	if (!isPlainObject(fromRes.value) || !isPlainObject(msgRes.value)) {
 		return { kind: "attention", reason: "unstructured-intercom" };
 	}
+	const fromRaw = fromRes.value;
+	const msgRaw = msgRes.value;
 
-	if (ownValue(msgRaw, "expectsReply")) {
+	const expectsReplyRes = readOwnData(msgRaw, "expectsReply");
+	const replyErrorRes = readOwnData(msgRaw, "replyError");
+	const deliveryRes = readOwnData(msgRaw, "delivery");
+	const replyToRes = readOwnData(msgRaw, "replyTo");
+	const msgContentRes = readOwnData(msgRaw, "content");
+	const fromNameRes = readOwnData(fromRaw, "name");
+	const fromIdRes = readOwnData(fromRaw, "id");
+	if (
+		!expectsReplyRes.ok ||
+		!replyErrorRes.ok ||
+		!deliveryRes.ok ||
+		!replyToRes.ok ||
+		!msgContentRes.ok ||
+		!fromNameRes.ok ||
+		!fromIdRes.ok
+	) {
+		return { kind: "attention", reason: "uncertain-intercom-fields" };
+	}
+
+	if (expectsReplyRes.value !== undefined && expectsReplyRes.value !== false) {
 		return { kind: "attention", reason: "intercom-ask" };
 	}
-	const replyCommand = ownValue(details, "replyCommand");
-	if (typeof replyCommand === "string" && replyCommand.trim().length > 0) {
+	if (
+		replyCommandRes.value !== undefined &&
+		(typeof replyCommandRes.value !== "string" || replyCommandRes.value.trim().length > 0)
+	) {
 		return { kind: "attention", reason: "intercom-reply-command" };
 	}
-	if (ownValue(msgRaw, "replyError") !== undefined) {
+	if (replyErrorRes.value !== undefined) {
 		return { kind: "attention", reason: "intercom-delivery-error" };
 	}
-	if (ownValue(msgRaw, "delivery") === "interrupt") {
-		return { kind: "attention", reason: "intercom-interrupt" };
+	if (deliveryRes.value !== undefined && deliveryRes.value !== "steer" && deliveryRes.value !== "followUp") {
+		return { kind: "attention", reason: "intercom-interrupt-or-unknown-delivery" };
 	}
 
-	const fromNameRaw = ownValue(fromRaw, "name");
-	const fromIdRaw = ownValue(fromRaw, "id");
 	const sender =
-		shortParticipant(typeof fromNameRaw === "string" ? fromNameRaw : "") ||
-		shortParticipant(typeof fromIdRaw === "string" ? fromIdRaw : "") ||
+		shortParticipant(typeof fromNameRes.value === "string" ? fromNameRes.value : "") ||
+		shortParticipant(typeof fromIdRes.value === "string" ? fromIdRes.value : "") ||
 		"peer";
-	const contentObj = ownValue(msgRaw, "content");
-	const rawBody =
-		isPlainObject(contentObj) && typeof ownValue(contentObj, "text") === "string"
-			? String(ownValue(contentObj, "text"))
-			: extractRawText(message.content);
+	let rawBody = "";
+	if (isPlainObject(msgContentRes.value)) {
+		const bodyTextRes = readOwnData(msgContentRes.value, "text");
+		if (!bodyTextRes.ok) return { kind: "attention", reason: "uncertain-intercom-content" };
+		rawBody = typeof bodyTextRes.value === "string" ? bodyTextRes.value : extractRawText(content);
+	} else {
+		rawBody = extractRawText(content);
+	}
 	const snippet = firstMeaningfulLine(rawBody);
-	const isReply = Boolean(ownValue(msgRaw, "replyTo"));
+	const isReply = Boolean(replyToRes.value);
 	const compactLabel = isReply ? `Reply from ${sender}` : `Message from ${sender}`;
 	const headline = snippet ? `${sender}: ${snippet}` : compactLabel;
 
@@ -351,17 +599,36 @@ function classifyIntercom(message: CustomMessage<unknown>): BurstNoticeClassific
 }
 
 export function classifyBurstNotice(message: CustomMessage<unknown>): BurstNoticeClassification {
-	switch (message.customType) {
+	if (!isPlainObject(message)) return { kind: "other" };
+	const typeRes = readOwnData(message, "customType");
+	const detailsRes = readOwnData(message, "details");
+	const contentRes = readOwnData(message, "content");
+	if (!typeRes.ok || typeof typeRes.value !== "string") return { kind: "other" };
+	const customType = typeRes.value;
+	if (!detailsRes.ok || !contentRes.ok) {
+		switch (customType) {
+			case INTERCOM_WAKE_TYPE:
+			case SUBAGENT_ATTEMPT_TYPE:
+			case TASK_COMPLETION_MESSAGE_TYPE:
+			case TASK_HEARTBEAT_MESSAGE_TYPE:
+			case INTERCOM_MESSAGE_TYPE:
+			case SUBAGENT_CONTROL_TYPE:
+				return { kind: "attention", reason: "uncertain-message-accessor" };
+			default:
+				return { kind: "other" };
+		}
+	}
+	switch (customType) {
 		case INTERCOM_WAKE_TYPE:
-			return classifyWake(message);
+			return classifyWake(contentRes.value, detailsRes.value);
 		case SUBAGENT_ATTEMPT_TYPE:
-			return classifyAttempt(message);
+			return classifyAttempt(contentRes.value, detailsRes.value);
 		case TASK_COMPLETION_MESSAGE_TYPE:
-			return classifyCompletion(message);
+			return classifyCompletion(detailsRes.value);
 		case TASK_HEARTBEAT_MESSAGE_TYPE:
-			return classifyHeartbeat(message);
+			return classifyHeartbeat(detailsRes.value);
 		case INTERCOM_MESSAGE_TYPE:
-			return classifyIntercom(message);
+			return classifyIntercom(contentRes.value, detailsRes.value);
 		case SUBAGENT_CONTROL_TYPE:
 			return { kind: "attention", reason: "subagent-control-attention" };
 		default:
@@ -372,7 +639,8 @@ export function classifyBurstNotice(message: CustomMessage<unknown>): BurstNotic
 export function noticeGroupRoleKey(role: NoticeGroupRole | undefined): string {
 	if (role === undefined || role.kind === "standalone") return "standalone";
 	const { group } = role;
-	return `${role.kind}:${group.version}:${group.groupExpanded ? 1 : 0}:${group.collapseEpoch}`;
+	if (role.kind === "hidden") return `hidden:${group.groupExpanded ? 1 : 0}:${group.collapseEpoch}`;
+	return `head:${group.version}:${group.groupExpanded ? 1 : 0}:${group.collapseEpoch}`;
 }
 
 export function isNoticeMemberExpanded(
@@ -460,7 +728,8 @@ export function renderNoticeGroupSummaryRow(
 ): string[] {
 	if (width < 1) return [];
 	const pad = Math.max(0, Math.min(Math.floor(outputPad), Math.floor(width) - 1));
-	const contentWidth = Math.max(1, Math.floor(width) - pad);
+	const rightMargin = Math.floor(width) - pad > 10 ? 1 : 0;
+	const contentWidth = Math.max(1, Math.floor(width) - pad - rightMargin);
 	const glyph = theme.fg("muted", expanded ? "▾" : "▸");
 	if (contentWidth < 2) return [finishRow(glyph, pad)];
 
@@ -536,13 +805,19 @@ export class NoticeGroupTracker {
 	private pendingFirst: PendingFirst | undefined;
 	private activeHead: ActiveHead | undefined;
 	private defaultExpanded: boolean;
+	private readonly getDefaultExpanded: (() => boolean) | undefined;
 
-	constructor(options: { readonly defaultExpanded?: boolean } = {}) {
+	constructor(options: { readonly defaultExpanded?: boolean; readonly getDefaultExpanded?: () => boolean } = {}) {
 		this.defaultExpanded = options.defaultExpanded ?? false;
+		this.getDefaultExpanded = options.getDefaultExpanded;
 	}
 
 	setDefaultExpanded(expanded: boolean): void {
 		this.defaultExpanded = expanded;
+	}
+
+	private resolveDefaultExpanded(): boolean {
+		return this.getDefaultExpanded ? this.getDefaultExpanded() : this.defaultExpanded;
 	}
 
 	append(
@@ -581,7 +856,7 @@ export class NoticeGroupTracker {
 				counts,
 				total: 2,
 				latestHeadline: summary.headline,
-				groupExpanded: initialExpanded ?? this.defaultExpanded,
+				groupExpanded: initialExpanded ?? this.resolveDefaultExpanded(),
 				collapseEpoch: 0,
 				version: 1,
 			};
