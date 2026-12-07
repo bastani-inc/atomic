@@ -2602,6 +2602,8 @@ class IntercomBroker {
     const retire = existsSync(marker);
     const continuity = {
       servedSinceLastHolder: (storeId: string) => this.servedSinceLastHolder(storeId),
+      // The store drops what it kept only while this broker still owns its directory's records.
+      stillOwned: () => this.ownsEndedQueueRecords(),
       pid: String(process.pid),
     };
     let store: EndedChildQueueStore | undefined;

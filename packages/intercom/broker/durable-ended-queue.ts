@@ -120,8 +120,9 @@ export interface DurableEndedQueueHost {
 	readonly storeCodeLoaded?: () => Promise<unknown> | undefined;
 	/**
 	 * This broker keeps the queue in memory although a store may hold messages: its sessions are told those were lost, so
-	 * the next broker that opens the store must drop them rather than deliver them. The sessions are told only once what
-	 * this returns has settled, so the marker the next broker reads is written first, off the broker's thread.
+	 * the next broker that opens the store must drop them rather than deliver them. The marker this writes says so; it is
+	 * written off the broker's thread, and the sessions are told without waiting for it, since the next broker also drops
+	 * them when the store's last holder is not the broker that served since.
 	 */
 	readonly retireStore: () => void | Promise<void>;
 	readonly budget: EndedChildWakeBudget;
@@ -397,37 +398,23 @@ export class DurableEndedQueue {
 			}
 		};
 		const timers: ReturnType<typeof setTimeout>[] = [];
-		// The longest the whole decision waits, its documented bound: a marker still being written then waits no longer.
 		const openWaitMs = endedQueueOpenWaitMs();
-		let decisionTimer: ReturnType<typeof setTimeout> | undefined;
-		const decisionDeadline = new Promise<void>((resolve) => {
-			decisionTimer = setTimeout(resolve, Math.max(ENDED_QUEUE_TOTAL_WAIT_MS, openWaitMs));
-			decisionTimer.unref();
-		});
 		// Set once the store is given up: a store that opens while the marker saying so is written is too late, as one that
 		// opens after this broker told its sessions.
 		let retiring = false;
 		const retire = (): void => {
 			retiring = true;
-			let written: Promise<void>;
+			// The marker is written off the broker's thread, and the decision does not wait for it: it stays within its
+			// documented wait. Until the marker is in place, and if it never is, the next broker still drops what the store
+			// kept: the store's holder record names an earlier broker than the one that served since (`servedSinceLastHolder`),
+			// and a store this broker opens late is closed before it changes that record.
 			try {
-				written = Promise.resolve(this.host.retireStore());
-			} catch (error) {
-				written = Promise.reject(error);
+				void Promise.resolve(this.host.retireStore()).catch(() => {});
+			} catch {
+				// Logged by the host; the decision stands.
 			}
-			// Within what is left of the decision's whole wait: a disk that never finishes the marker's write does not hold
-			// the sends waiting on this decision past it. Past it, or when the write failed, the queue is kept in memory all
-			// the same, as when the synchronous write failed. The next broker still drops what the store kept: the store's
-			// holder record names an earlier broker than the one that served since (`servedSinceLastHolder`).
-			void Promise.race([written.catch(() => {}), decisionDeadline.then(() => "deadline" as const)]).then((ended) => {
-				if (ended === "deadline")
-					this.host.log(
-						"Intercom broker keeps messages for subagents that ended in memory only: marking their store as given up did not finish within its wait",
-					);
-				clearTimeout(decisionTimer);
-				transitionToReady();
-				resolveDecided();
-			});
+			transitionToReady();
+			resolveDecided();
 		};
 		const wait = (ms: number) => {
 			const timer = setTimeout(() => {
@@ -469,7 +456,6 @@ export class DurableEndedQueue {
 				retire();
 				return;
 			}
-			clearTimeout(decisionTimer);
 			this.journalBudget(store);
 			this.restoreState = { phase: "identifying_targets", deferred: this.restoreState.deferred };
 			// One bound covers both `store.targets()` and `store.load()`: past loadWaitMs, fall back to

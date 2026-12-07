@@ -82,3 +82,35 @@ export async function renameWithRetryAsync(
     }
   }
 }
+
+/**
+ * {@link renameWithRetryAsync} for a rename that is right only while `stillValid` holds: each attempt is one synchronous
+ * rename made right after `stillValid` is checked, so nothing runs between the check and the rename it allows, and the
+ * waits between attempts (Windows' transient refusals) hold no thread. False, without renaming, once `stillValid` fails.
+ */
+export async function renameCheckedWithRetry(
+  from: string,
+  to: string,
+  stillValid: () => boolean,
+  options: RenameRetryOptions = {},
+): Promise<boolean> {
+  const windows = (options.platform ?? process.platform) === "win32";
+  const started = performance.now();
+  const budgetMs = options.budgetMs ?? RENAME_RETRY_BUDGET_MS;
+  let backoff = RENAME_BACKOFF_START_MS;
+  for (;;) {
+    options.signal?.throwIfAborted();
+    if (!stillValid()) return false;
+    try {
+      renameSync(from, to);
+      return true;
+    } catch (error) {
+      if (!windows || !TRANSIENT_RENAME_CODES.has((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      if (performance.now() - started + backoff > budgetMs || (await destinationDirectoryExistsAsync(from, to))) {
+        throw error;
+      }
+      await delay(backoff, undefined, options.signal ? { signal: options.signal } : undefined);
+      backoff = Math.min(backoff + RENAME_BACKOFF_START_MS, RENAME_BACKOFF_MAX_MS);
+    }
+  }
+}

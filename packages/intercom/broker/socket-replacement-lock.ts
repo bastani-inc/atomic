@@ -2,7 +2,7 @@ import { randomUUID } from "crypto";
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "fs";
 import { mkdir, rm, writeFile } from "fs/promises";
 import { basename, dirname, join } from "path";
-import { renameWithRetry } from "./rename-retry.js";
+import { renameCheckedWithRetry, renameWithRetry } from "./rename-retry.js";
 import {
   createLockFile,
   type HolderState,
@@ -287,17 +287,17 @@ export async function acquireSocketReplacementLock(
     releasing = (async () => {
       removeFileIfUnchanged(lockPath, record);
       if (!holdsGeneration()) return;
-      // The released generation's directory is written off the caller's thread; it is published, and this broker's
-      // generation retired, in one short section on the caller's thread right after the lock is checked again, so both
-      // renames act on this lock's own directory, as the synchronous release's do.
+      // The released generation's directory is written off the caller's thread. It is published, and this broker's
+      // generation retired, by renames each made right after the lock is checked again, so both act on this lock's own
+      // directory, as the synchronous release's do; Windows' retries between attempts wait off the thread.
       const staging = await stageGenerationAsync(lockPath, RELEASED);
       if (staging === undefined) return;
       let trash: string | undefined;
       try {
-        if (!holdsGeneration()) return;
-        renameWithRetry(staging, generationPath(lockPath, generation + 1));
+        if (!(await renameCheckedWithRetry(staging, generationPath(lockPath, generation + 1), holdsGeneration))) return;
         trash = join(dirname(lockPath), `${trashPrefix(lockPath)}${randomUUID()}`);
-        renameWithRetry(generationPath(lockPath, generation), trash);
+        const ownGeneration = () => generationRecord(lockPath, generation) === record;
+        if (!(await renameCheckedWithRetry(generationPath(lockPath, generation), trash, ownGeneration))) trash = undefined;
       } catch {
         // Not handed on: a broker that starts later finds this generation's holder gone, as after a crash.
       } finally {

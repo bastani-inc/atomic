@@ -154,23 +154,20 @@ test("a test's longer open wait also holds while multi-node routing starts, so a
 	assert.equal(outcome.retired, true);
 });
 
-test("a broker that gives up on its store says the queue is kept in memory only once its retired marker is written", async () => {
+test("a broker that gives up on its store decides within its open wait, without waiting for the marker that says so", async () => {
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 	cleanups.push(() => {
 		vi.useRealTimers();
 	});
-	let markerWritten: () => void = () => {};
 	let retiring = false;
 	const queue = new DurableEndedQueue({
 		routingStarted: () => undefined,
 		storeCodeLoaded: () => Promise.resolve(),
 		openStore: async () => new Promise<never>(() => {}),
-		// The marker is written off the broker's thread; the disk takes its time.
+		// The marker is written off the broker's thread, and this disk never finishes it.
 		retireStore: () => {
 			retiring = true;
-			return new Promise<void>((resolve) => {
-				markerWritten = resolve;
-			});
+			return new Promise<void>(() => {});
 		},
 		budget: new EndedChildWakeBudget(),
 		delivered: () => "unknown",
@@ -184,15 +181,13 @@ test("a broker that gives up on its store says the queue is kept in memory only 
 			decided = true;
 		});
 
-	await vi.advanceTimersByTimeAsync(ENDED_QUEUE_OPEN_WAIT_MS);
+	await vi.advanceTimersByTimeAsync(ENDED_QUEUE_OPEN_WAIT_MS - 1);
+	assert.equal(decided, false, "the first registration waits for the store to open");
+	await vi.advanceTimersByTimeAsync(1);
 	assert.equal(retiring, true, "the store is given up after the open wait");
-	assert.equal(decided, false, "the sessions are not told their messages are in memory before the marker is written");
-	assert.equal(queue.holds("released-child-1"), true, "sends that may target a subagent still wait meanwhile");
-	markerWritten();
-	await vi.advanceTimersByTimeAsync(0);
-	assert.equal(decided, true);
+	assert.equal(decided, true, "and the decision comes then, within the open wait, though the marker is not written");
 	assert.equal(queue.durable, false);
-	assert.equal(queue.holds("released-child-1"), false);
+	assert.equal(queue.holds("released-child-1"), false, "sends to subagents go on");
 });
 
 test("a store that opens while the broker writes the marker that gives it up is closed, not used", async () => {
@@ -235,38 +230,4 @@ test("a store that opens while the broker writes the marker that gives it up is 
 	assert.equal(closed, true, "the store that opened too late is closed");
 	assert.equal(queue.durable, false);
 	assert.notEqual(queue.storeId, "late-store");
-});
-
-test("a marker the disk never finishes writing holds the decision no longer than its whole wait, then the queue is kept in memory", async () => {
-	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-	cleanups.push(() => {
-		vi.useRealTimers();
-	});
-	const logs: string[] = [];
-	const queue = new DurableEndedQueue({
-		routingStarted: () => undefined,
-		storeCodeLoaded: () => Promise.resolve(),
-		openStore: async () => new Promise<never>(() => {}),
-		retireStore: () => new Promise<void>(() => {}),
-		budget: new EndedChildWakeBudget(),
-		delivered: () => "unknown",
-		log: (text) => logs.push(text),
-	});
-	cleanups.push(() => queue.close());
-	let decided = false;
-	void queue
-		.decide(() => {})
-		.then(() => {
-			decided = true;
-		});
-
-	await vi.advanceTimersByTimeAsync(ENDED_QUEUE_TOTAL_WAIT_MS - 1);
-	assert.equal(decided, false, "the decision waits for the marker within the decision's whole wait");
-	await vi.advanceTimersByTimeAsync(1);
-	assert.equal(decided, true, "and no longer: the registration's bound holds");
-	assert.equal(queue.durable, false);
-	assert.ok(
-		logs.some((line) => line.includes("did not finish within its wait")),
-		logs.join("\n"),
-	);
 });
