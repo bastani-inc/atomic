@@ -72,9 +72,9 @@ export class SendPlace {
 	}
 
 	/**
-	 * Resolves once this call may write on `connection`, once `connection` is lost (connect again and wait on the new
-	 * connection), or once `signal` aborts. It checks again each time it resumes, so when it resolves with
-	 * {@link mayWrite} true, writing right away, with no `await` in between, keeps the order. Then call {@link wrote}.
+	 * Resolves once this call may write on `connection`, once `connection` is lost (the caller then retries on a new
+	 * connection), or once `signal` aborts. It checks again each time it resumes. Check {@link mayWrite} again in the same
+	 * continuation as the write, with no `await` in between, then call {@link wrote}.
 	 */
 	async ready(connection: SendConnection, signal?: AbortSignal): Promise<void> {
 		const settled = () => this.mayWrite(connection) || !connected(connection);

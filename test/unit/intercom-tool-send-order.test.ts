@@ -58,17 +58,18 @@ const context = { sessionManager: { getSessionId: () => "host-session" }, hasUI:
  * gets a new connection.
  */
 function broker(options: { readonly listSessions?: () => Promise<SessionInfo[]> } = {}) {
-	const writes: Array<{ readonly text: string; readonly connection: number }> = [];
+	const writes: Array<{ readonly text: string; readonly to: string; readonly connection: number }> = [];
 	let unanswered: Array<{ readonly id: string; resolve(result: SendResult): void; reject(error: Error): void }> = [];
 	let current = 1;
 	const connect = (connection: number) => ({
+		connection,
 		sessionId: "self-id",
 		groups: ["default"],
 		listSessions: options.listSessions ?? (async () => [peer]),
 		isConnected: () => connection === current,
-		send(_to: string, send: SendOptions): Promise<SendResult> {
+		send(to: string, send: SendOptions): Promise<SendResult> {
 			if (connection !== current) return Promise.reject(new IntercomClientDisconnectedError());
-			writes.push({ text: send.text, connection });
+			writes.push({ text: send.text, to, connection });
 			const id = send.messageId ?? "missing";
 			return new Promise((resolve, reject) => unanswered.push({ id, resolve, reject }));
 		},
@@ -95,7 +96,11 @@ function broker(options: { readonly listSessions?: () => Promise<SessionInfo[]> 
 	};
 }
 
-function tool(ensureConnected: () => Promise<unknown>): Tool {
+function tool(
+	ensureConnected: () => Promise<unknown>,
+	resolveSessionTarget: (client: { readonly connection: number }, target: string) => Promise<string> = async () =>
+		peer.id,
+): Tool {
 	let registered: Tool | undefined;
 	const waiters = new ReplyWaiterRegistry();
 	registerIntercomTool(
@@ -108,7 +113,7 @@ function tool(ensureConnected: () => Promise<unknown>): Tool {
 		{
 			ensureConnected,
 			syncPresenceIdentity() {},
-			resolveSessionTarget: async () => peer.id,
+			resolveSessionTarget,
 			homeGroup: () => "default",
 			setJoinedGroups() {},
 			clearJoinedGroups() {},
@@ -164,22 +169,30 @@ test("sends that retry after different numbers of attempts go out again in the o
 	assert.equal((await second).isError, false);
 });
 
-test("a send waiting for its turn on a connection that is lost goes out on the new one right after the earlier send", async () => {
+test("a send waiting for its turn on a connection that is lost tries again on the new one, after the earlier send and before its answer", async () => {
 	const intercom = broker();
-	const target = tool(intercom.ensureConnected);
+	// A name resolves to a different session ID on each connection, as when its session registered again.
+	const target = tool(intercom.ensureConnected, async (client, name) => `${name}@${client.connection}`);
 	const first = send(target, "first");
 	await vi.advanceTimersByTimeAsync(0);
 	intercom.drop();
 	await vi.advanceTimersByTimeAsync(0);
-	// The second send connects on connection 2 and waits there for the first send's retry.
+	// The second send resolves its target on connection 2 and waits there for the first send's retry.
 	const second = send(target, "second");
 	await vi.advanceTimersByTimeAsync(0);
 	intercom.drop();
 	await vi.advanceTimersByTimeAsync(1_000);
+	assert.deepEqual(intercom.textsOn(3), ["first"]);
+	await vi.advanceTimersByTimeAsync(1_000);
 	assert.deepEqual(
 		intercom.textsOn(3),
 		["first", "second"],
-		"the second send moves to connection 3 and goes out before the first send is answered",
+		"the second send retries on connection 3 and goes out before the first send is answered",
+	);
+	assert.deepEqual(
+		intercom.writes.filter((write) => write.connection === 3).map((write) => write.to),
+		["peer@3", "peer@3"],
+		"the retry resolves its target again on the new connection",
 	);
 	intercom.answerAll();
 	assert.equal((await first).isError, false);
