@@ -1285,6 +1285,51 @@ export const CONTAINER_MOUNT_FIX =
 	"--device /dev/loop5 --device /dev/loop6 --device /dev/loop7 --security-opt apparmor=unconfined; " +
 	"or set snapshots.mountHelper to a helper on the host that mounts the images.";
 
+/** How to give a container a loop device when every one it was given is in use on the host. */
+const MORE_LOOP_DEVICES_FIX =
+	"Give the container the host's next free loop device as well: on the host, `sudo losetup -f` prints it, creating it if it doesn't exist yet; add the device it printed to the container's flags, for example --device /dev/loop8.";
+
+/** The major and minor numbers of a device number (`st_dev` or `st_rdev`), as Linux encodes them. */
+function deviceNumbers(dev: bigint): { readonly major: bigint; readonly minor: bigint } {
+	return {
+		major: ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn),
+		minor: (dev & 0xffn) | ((dev >> 12n) & ~0xffn),
+	};
+}
+
+/**
+ * The loop devices this container was given, each with whether the host uses it. A `/dev/loopN` name proves nothing
+ * (a container's device mappings can rename a device, and a plain file can have that name), so each must be a block
+ * device, and its device number is looked up in the host's `/sys/dev/block`. There, a loop device in use has a
+ * `loop/backing_file`. One not in use has no `loop` folder at all, the same as a block device that isn't a loop device,
+ * so anything but a backing file leaves `busy` `undefined`: only devices all shown in use count as all in use.
+ */
+async function containerLoopDevices(): Promise<readonly { readonly index: number; readonly busy?: boolean }[]> {
+	const names = await readdir("/dev").catch(() => [] as string[]);
+	const loops: { index: number; busy?: boolean }[] = [];
+	for (const name of names) {
+		const index = /^loop(\d+)$/u.exec(name)?.[1];
+		if (index === undefined) continue;
+		const device = await stat(`/dev/${name}`, { bigint: true }).catch(() => undefined);
+		if (device === undefined || !device.isBlockDevice()) continue;
+		const { major, minor } = deviceNumbers(device.rdev);
+		const busy = await readFile(`/sys/dev/block/${major}:${minor}/loop/backing_file`, "utf8").then(
+			(backing) => (backing.trim() !== "" ? true : undefined),
+			() => undefined,
+		);
+		loops.push({ index: Number(index), ...(busy !== undefined ? { busy } : {}) });
+	}
+	return loops.sort((a, b) => a.index - b.index);
+}
+
+/** `/dev/loop0 to /dev/loop7` for a run of loop devices, else the devices one by one. */
+function loopDeviceRange(loops: readonly { readonly index: number }[]): string {
+	const first = loops[0]!.index;
+	const last = loops.at(-1)!.index;
+	if (loops.length > 1 && last - first + 1 === loops.length) return `/dev/loop${first} to /dev/loop${last}`;
+	return loops.map((loop) => `/dev/loop${loop.index}`).join(", ");
+}
+
 /** Whether this process runs in a container (Docker, Podman, or a runtime that sets `container`). */
 export async function runsInContainer(): Promise<boolean> {
 	if (process.env.container !== undefined && process.env.container !== "") return true;
@@ -1323,6 +1368,19 @@ async function containerLoopMountRefusal(detail: string): Promise<SnapshotError 
 	const firstLine = detail.split(/\r?\n/u)[0]!.trim();
 	let cause: string | undefined;
 	if (/failed to setup loop device/iu.test(detail)) {
+		const loops = await containerLoopDevices();
+		if (loops.length > 0) {
+			// The flags that pass loop devices are in place; the host just has no free one among them.
+			const allBusy = loops.every((loop) => loop.busy === true);
+			const inUse = allBusy
+				? `Every loop device this container has (${loopDeviceRange(loops)}) is in use, so mount couldn't set one up for the worktree image (${firstLine}).`
+				: `This container has loop devices (${loopDeviceRange(loops)}), but mount couldn't set one up for the worktree image (${firstLine}), as when the host already uses each of them.`;
+			return new SnapshotError({
+				code: "privileges",
+				message: `${inUse} ${MORE_LOOP_DEVICES_FIX}`,
+				retryable: false,
+			});
+		}
 		cause = `This container has /dev/loop-control but not the loop devices themselves (/dev/loop0 and so on), so mount couldn't set one up for the worktree image (${firstLine}).`;
 	} else {
 		const profile = await enforcedAppArmorProfile();
@@ -1644,8 +1702,7 @@ async function isLinuxMountPointMounted(mountPoint: string): Promise<boolean> {
 
 /** The backing file of the loop device whose device number is `dev` (an `st_dev`), or `undefined` for any other device. */
 async function loopBackingFileOfDevice(dev: bigint): Promise<string | undefined> {
-	const major = ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn);
-	const minor = (dev & 0xffn) | ((dev >> 12n) & ~0xffn);
+	const { major, minor } = deviceNumbers(dev);
 	const backing = await readFile(`/sys/dev/block/${major}:${minor}/loop/backing_file`, "utf8").catch(() => "");
 	return backing.trim() === "" ? undefined : backing.trim();
 }

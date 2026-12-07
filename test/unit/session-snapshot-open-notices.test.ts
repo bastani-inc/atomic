@@ -15,6 +15,7 @@ import {
 	SNAPSHOT_POINTER_CUSTOM_TYPE,
 	type SnapshotMountController,
 	type SnapshotSdkOptions,
+	saveSnapshot,
 } from "@bastani/atomic";
 import { registerFauxProvider } from "@bastani/atomic-ai/compat";
 import { afterEach, describe, test } from "vitest";
@@ -219,6 +220,61 @@ describe("the one notice a session shows about its worktree snapshot when it ope
 				`The worktree snapshot was not restored, and the conversation continues with the files as they are: ${event.report.message}`,
 			);
 		}
+	});
+
+	test("an open that fails in a folder that was never a snapshot worktree doesn't say a snapshot wasn't restored", async () => {
+		const ws = newWorkspace("atomic-open-notice-error-plain-");
+		// Storage whose folder can't be made: a file stands where its parent folder would be.
+		const blocker = join(ws.root, "not-a-folder");
+		writeFileSync(blocker, "x");
+		const broken = { ...ws.snapshots, storage: pathToFileURL(join(blocker, "store")).toString() };
+		const event = onlyAnnouncement((await openAndAnnounce(ws, { snapshots: broken })).announced);
+		assert.equal(event.report.status, "conversation-only");
+		if (event.report.status === "conversation-only") {
+			assert.equal(event.report.why, "error");
+			assert.equal(
+				event.notice,
+				`Atomic couldn't open this session's snapshots, and this folder isn't a snapshot worktree, so there was nothing to restore and nothing here is saved; the conversation continues with the files as they are. ${event.report.message}`,
+			);
+		}
+
+		// In a snapshot worktree, the same failure means its snapshot wasn't restored.
+		const worktree = newWorkspace("atomic-open-notice-error-worktree-");
+		await initWorktree(worktree);
+		const inWorktree = onlyAnnouncement(
+			(await openAndAnnounce(worktree, { snapshots: { ...worktree.snapshots, storage: broken.storage } })).announced,
+		);
+		assert.equal(inWorktree.report.status, "conversation-only");
+		if (inWorktree.report.status === "conversation-only") {
+			assert.equal(inWorktree.report.why, "error");
+			assert.equal(
+				inWorktree.notice,
+				`The worktree snapshot was not restored, and the conversation continues with the files as they are: ${inWorktree.report.message}`,
+			);
+		}
+	});
+
+	test("storage that can't be used names who turned snapshots on, where the URL came from, and how to turn them off", async () => {
+		const ws = newWorkspace("atomic-open-notice-bad-url-");
+		const event = onlyAnnouncement(
+			(await openAndAnnounce(ws, { snapshots: { ...ws.snapshots, storage: "foo://x" } })).announced,
+		);
+		assert.equal(event.report.status, "conversation-only");
+		if (event.report.status === "conversation-only") assert.equal(event.report.error?.code, "bad-storage-url");
+		const unusable =
+			/^Snapshots are turned on by the SDK option snapshots\.on, but the snapshot storage from the SDK option snapshots\.storage can't be used, so no snapshots are being saved: Unsupported snapshot storage URL scheme \(bad-storage-url\)\. To turn snapshots off instead: pass snapshots\.on: false\. .+$/u;
+		assert.match(event.notice ?? "", unusable);
+
+		// A save, which needs storage, refuses with the same words and the same code.
+		const saved = await saveSnapshot({
+			cwd: ws.cwd,
+			agentDir: ws.agentDir,
+			env: {},
+			snapshots: { ...ws.snapshots, storage: "foo://x" },
+		});
+		assert.equal(saved.saved, false);
+		assert.equal(saved.error?.code, "bad-storage-url");
+		assert.match(saved.error?.message ?? "", unusable);
 	});
 
 	test("snapshots on in a folder that is not a snapshot worktree say how to make one, and a worktree with nothing saved says nothing", async () => {

@@ -206,7 +206,13 @@ Save the worktree at any quiet point (when no agent turn is running):
    saved snap-01j... on chain chain-7c3f... generation 1 (metadata-only), 4.2 KiB uploaded; restore elsewhere with: atomic snapshots restore --chain chain-7c3f... --into <empty-folder>
    ```
 
-   If no file changed since the last save, `save` returns `unchanged: true` with zero bytes uploaded and the same generation, without pausing or detaching the worktree.
+   If no file changed since the last save, `save` uploads nothing, keeps the same generation, and doesn't pause or detach the worktree. It prints:
+
+   ```text
+   Nothing changed since generation 2 on chain CHAIN_ID; nothing uploaded. Restore elsewhere with: atomic snapshots restore --chain CHAIN_ID --into <empty-folder>
+   ```
+
+   With `--json`, and in the SDK's save report, that's `unchanged: true` with zero bytes uploaded.
 
 2. Inspect status, storage connectivity, or session snapshot timings:
 
@@ -351,19 +357,28 @@ Follow these steps to use worktree snapshots inside a Docker or Podman container
 
    If the container can't have either, set `snapshots.mountHelper` to a helper on the host that mounts the images (see [Mount controller and mount-helper protocol](/worktree-snapshots/reference#mount-controller-and-mount-helper-protocol)).
 
-3. For a VS Code dev container, put the same in `.devcontainer/devcontainer.json`:
+3. For a VS Code dev container, put the same in `.devcontainer/devcontainer.json`. This one also adds Node.js and installs Atomic, since the base image has neither:
 
    ```json
    {
      "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+     "features": { "ghcr.io/devcontainers/features/node:1": { "version": "24" } },
      "runArgs": ["--privileged"],
-     "postCreateCommand": "sudo apt-get update && sudo apt-get install -y xfsprogs"
+     "postCreateCommand": "sudo apt-get update && sudo apt-get install -y xfsprogs && npm install -g @bastani/atomic"
    }
    ```
 
-4. Inside the container, run `atomic snapshots status --check`. Confirm that it prints `Mount check: ok` and `Check: ok`.
+4. Inside the container, check that Atomic is 0.11.0 or later, which worktree snapshots need:
 
-Without access to loop devices, the check fails and says why, for example `Mount check: failed (12 ms) - Linux disk-image snapshots mount the worktree from a disk image, which needs a loop device (/dev/loop-control) and the CAP_SYS_ADMIN capability; …`, followed by the exact flags from the preceding steps. It says so too when the container has `/dev/loop-control` but not the loop devices, or when its AppArmor profile blocks mounts; `init`, `restore`, and the other commands that mount refuse with `privileges` and the same flags. Without `xfsprogs`, the check names the missing programs and the command that installs them on the container's distribution.
+   ```bash
+   atomic --version
+   ```
+
+   If it prints an earlier version, update it with `npm install -g @bastani/atomic@latest`.
+
+5. Run `atomic snapshots status --check`. Confirm that it prints `Mount check: ok` and `Check: ok`.
+
+Without access to loop devices, the check fails and says why, for example `Mount check: failed (12 ms) - Linux disk-image snapshots mount the worktree from a disk image, which needs a loop device (/dev/loop-control) and the CAP_SYS_ADMIN capability; …`, followed by the exact flags from the preceding steps. It says so too when the container has `/dev/loop-control` but not the loop devices, or when its AppArmor profile blocks mounts; `init`, `restore`, and the other commands that mount refuse with `privileges` and the same flags. When the container has loop devices but the host uses every one of them, it says that instead, and to pass the host's next free one, which `sudo losetup -f` on the host prints. Without `xfsprogs`, the check names the missing programs and the command that installs them on the container's distribution.
 
 ### Who can change the snapshot state folders {#state-folder-security}
 

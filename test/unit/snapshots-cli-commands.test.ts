@@ -1639,6 +1639,41 @@ describe("atomic snapshots collect", () => {
 });
 
 describe("atomic snapshots flags reach the operation they name", () => {
+	test("a storage URL that can't be used is named by the flag that gave it", async () => {
+		const ws = newWorkspace("atomic-cli-unusable-url-");
+		const worktree = join(ws.root, "wt-b");
+		mkdirSync(worktree, { recursive: true });
+		const unusable = (flag: string) =>
+			new RegExp(
+				`^Error \\(bad-storage-url\\): Snapshots are turned on by --snapshots, but the snapshot storage from ${flag} can't be used, so no snapshots are being saved: Unsupported snapshot storage URL scheme\\. To turn snapshots off instead: leave out --snapshots\\. `,
+				"u",
+			);
+		for (const flag of ["--storage", "--snapshots-storage"]) {
+			const saved = await cli(ws, ["save", "--worktree", worktree, "--snapshots", flag, "foo://x"]);
+			assert.equal(saved.code, 1, saved.err.join("\n"));
+			assert.equal(saved.err.length, 1, saved.err.join("\n"));
+			assert.match(saved.err[0]!, unusable(flag));
+		}
+		// Given both, the last one sets the storage, and that's the one named.
+		for (const [first, last] of [
+			["--snapshots-storage", "--storage"],
+			["--storage", "--snapshots-storage"],
+		] as const) {
+			const saved = await cli(ws, [
+				"save",
+				"--worktree",
+				worktree,
+				"--snapshots",
+				first,
+				ws.storageUrl,
+				last,
+				"foo://x",
+			]);
+			assert.equal(saved.code, 1, saved.err.join("\n"));
+			assert.match(saved.err[0]!, unusable(last), `${first} then ${last}`);
+		}
+	});
+
 	test("with --worktree, a relative path option names the file in the folder the command ran in", async () => {
 		const ws = newWorkspace("atomic-cli-relative-path-");
 		const worktree = join(ws.root, "wt-b");
