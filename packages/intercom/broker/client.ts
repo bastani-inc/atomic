@@ -513,6 +513,8 @@ export class IntercomClient extends EventEmitter {
 	/** Durable wake queue: the broker of the current registration keeps queued messages across restarts. */
 	private brokerDropsEndedQueued = false;
 	private brokerStampsReleasedChildren = false;
+	private brokerStartupBarrier = false;
+	private _startupDeliveries = true;
   private socket: net.Socket | null = null;
   private _sessionId: string | null = null;
   private _supervisorSessionId: string | null = null;
@@ -524,6 +526,7 @@ export class IntercomClient extends EventEmitter {
   private pendingReplyTargets = new Map<string, { messageId: string; bind(sessionId: string): void }>();
   private pendingGroupLists = new Map<string, { resolve: (groups: GroupSummary[]) => void; reject: (error: Error) => void }>();
   private pendingLists = new Map<string, { resolve: (directory: SessionDirectory) => void; reject: (e: Error) => void }>();
+  private pendingBarriers = new Map<string, { resolve: () => void; reject: (error: Error) => void }>();
   private pendingPresence = new Map<string, {
     resolve: (group: string) => void;
     reject: (error: Error) => void;
@@ -615,6 +618,7 @@ export class IntercomClient extends EventEmitter {
     this.pendingSends.rejectAll(error);
     for (const pending of this.pendingGroupLists.values()) pending.reject(error);
     for (const pending of this.pendingLists.values()) pending.reject(error);
+    for (const pending of this.pendingBarriers.values()) pending.reject(error);
     for (const pending of this.pendingSupervisorAuthorizations.values()) pending.reject(error);
     for (const pending of this.pendingRestoringRecipientRequests.values()) pending.reject(error);
     for (const pending of this.pendingHostedSessionRequests.values()) pending.reject(error);
@@ -624,6 +628,7 @@ export class IntercomClient extends EventEmitter {
     for (const pending of this.pendingReach.values()) pending.reject(error);
     this.pendingReach.clear();
     this.pendingLists.clear();
+    this.pendingBarriers.clear();
     this.pendingGroupLists.clear();
     this.pendingSupervisorAuthorizations.clear();
     this.pendingRestoringRecipientRequests.clear();
@@ -833,6 +838,8 @@ export class IntercomClient extends EventEmitter {
         this.brokerWakesEndedChildren = false;
         this.brokerDropsEndedQueued = false;
         this.brokerStampsReleasedChildren = false;
+        this.brokerStartupBarrier = false;
+        this._startupDeliveries = true;
         this._messageSource = undefined;
         this.disconnectError = null;
         if (connectionEstablished && !wasDisconnecting) {
@@ -982,6 +989,8 @@ export class IntercomClient extends EventEmitter {
           || (brokerMessage.awaitsSessionId !== undefined && typeof brokerMessage.awaitsSessionId !== "string")
           || (brokerMessage.dropsEndedQueued !== undefined && brokerMessage.dropsEndedQueued !== true)
           || (brokerMessage.enforcesReach !== undefined && brokerMessage.enforcesReach !== true)
+          || (brokerMessage.startupBarrier !== undefined && brokerMessage.startupBarrier !== true)
+          || (brokerMessage.startupDeliveries !== undefined && typeof brokerMessage.startupDeliveries !== "boolean")
           || (brokerMessage.protocol !== undefined && !isBrokerProtocolRange(brokerMessage.protocol as JsonWireValue))) {
           throw new Error("Invalid registered message");
         }
@@ -1026,6 +1035,8 @@ export class IntercomClient extends EventEmitter {
         this.brokerDropsEndedQueued = brokerMessage.dropsEndedQueued === true;
         if (this.brokerDropsEndedQueued) this.dropToldLost();
         this.brokerStampsReleasedChildren = brokerMessage.stampsReleasedChildren === true;
+        this.brokerStartupBarrier = brokerMessage.startupBarrier === true;
+        this._startupDeliveries = brokerMessage.startupDeliveries !== false;
         this._brokerProtocol = protocolRangeOf(brokerMessage.protocol as BrokerProtocolRange | undefined);
         void this.syncReach().catch(() => {});
         this.emit("_registered", { type: "registered", sessionId: brokerMessage.sessionId });
@@ -1088,6 +1099,15 @@ export class IntercomClient extends EventEmitter {
 		pending.resolve({ sessions, ...(restricted === true ? { restricted: true as const } : {}) });
 		break;
 	  }
+      case "barrier_ack": {
+        const { requestId } = brokerMessage;
+        if (typeof requestId !== "string") throw new Error("Invalid barrier_ack message");
+        const pending = this.pendingBarriers.get(requestId);
+        if (!pending) return;
+        this.pendingBarriers.delete(requestId);
+        pending.resolve();
+        break;
+      }
       case "groups": {
         const { requestId, groups } = brokerMessage;
         if (
@@ -1547,6 +1567,48 @@ export class IntercomClient extends EventEmitter {
       }
     });
   }
+  get hasStartupDeliveries(): boolean {
+    return this._startupDeliveries;
+  }
+
+  async syncStartupBarrier(): Promise<void> {
+    if (!this._startupDeliveries) return;
+    if (!this.brokerStartupBarrier) {
+      await this.listSessions();
+      return;
+    }
+    let socket: net.Socket;
+    try {
+      socket = this.requireActiveSocket();
+    } catch (error) {
+      return Promise.reject(toError(error));
+    }
+    return new Promise((resolve, reject) => {
+      const requestId = randomUUID();
+      const timeout = setTimeout(() => {
+        if (!this.pendingBarriers.delete(requestId)) return;
+        void this.requestTimeout(socket, new Error("Startup barrier timeout")).then(reject);
+      }, 5000);
+      this.pendingBarriers.set(requestId, {
+        resolve: () => {
+          clearTimeout(timeout);
+          resolve();
+        },
+        reject: (error) => {
+          clearTimeout(timeout);
+          reject(error);
+        },
+      });
+      try {
+        writeMessage(socket, { type: "barrier", requestId });
+      } catch (error) {
+        clearTimeout(timeout);
+        this.pendingBarriers.delete(requestId);
+        reject(toError(error));
+      }
+    });
+  }
+
   async listSessions(group?: string): Promise<SessionInfo[]> {
 	return (await this.listDirectory(group)).sessions;
   }

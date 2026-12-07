@@ -86,6 +86,7 @@ import { notifySessionProviderRequestDispatched } from "./provider-request-dispa
 import { rememberRequestSecrets, requestSecrets } from "./request-secret-redaction.ts";
 import { currentResourceAdmission } from "./resource-admission-scope.ts";
 import { canCloneDefaultResourceDiscovery, DefaultResourceLoader } from "./resource-loader.ts";
+import { adoptDedicatedSessionLoader, defaultLoaderCoversBuiltins } from "./resource-loader-core.ts";
 import { restoredCacheCheckpoint, restoredThinkingBudgets, withCacheCheckpoint } from "./resume-cache-checkpoint.ts";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult, ResourceAdmission } from "./sdk-types.ts";
 import { sessionAccountCheckpoint } from "./session-account-model.ts";
@@ -269,10 +270,12 @@ function createScopedSession(
 		if (unreopenable !== undefined) return Promise.reject(unreopenable);
 	}
 	const inherited = sessionLifecycleCreation.getStore();
-	const context = inherited && !inherited.claimed ? inherited : { scope: {} };
+	const canInherit = Boolean(inherited && !inherited.claimed);
+	const adopted = canInherit ? undefined : adoptDedicatedSessionLoader(options.resourceLoader);
+	const context = canInherit ? inherited! : { scope: adopted?.scope ?? {} };
 	return sessionLifecycleCreation.run({ ...context, claimed: true }, async () => {
 		const result = await factoryAcquisitions.run(
-			{ pending: new Map(), replacement: context.replacement },
+			{ pending: adopted ? adopted.acquired : new Map(), replacement: context.replacement },
 			async () => {
 				const acquisition: SessionAcquisition = {
 					store: options.sessionManager ? ownedSessionManagerStores.get(options.sessionManager) : undefined,
@@ -443,11 +446,17 @@ async function constructAgentSession(
 	if (workspace !== undefined && persistInitialState) await recordSessionWorkspace(sessionManager, workspace);
 
 	if (!resourceLoader) {
+		const disabledBuiltins = options.builtins
+			? Object.entries(options.builtins)
+					.filter(([, enabled]) => enabled === false)
+					.map(([name]) => name)
+			: undefined;
 		resourceLoader = new DefaultResourceLoader({
 			cwd,
 			agentDir,
 			settingsManager,
 			builtinPackagePaths: getBuiltinPackagePaths(options.builtins),
+			...(disabledBuiltins && disabledBuiltins.length > 0 ? { disabledBuiltinExtensions: disabledBuiltins } : {}),
 			reportUnreadableContextFiles: options.reportUnreadableContextFiles,
 		});
 		await resourceLoader.reload();
@@ -456,7 +465,8 @@ async function constructAgentSession(
 	if (
 		(options.resourceLoader || options.builtins) &&
 		(!isMandatoryResourceLoader(resourceLoader) ||
-			(options.builtins !== undefined && !mandatoryLoaderCoversBuiltins(resourceLoader, options.builtins)))
+			(options.builtins !== undefined && !mandatoryLoaderCoversBuiltins(resourceLoader, options.builtins))) &&
+		!defaultLoaderCoversBuiltins(resourceLoader, options.builtins)
 	) {
 		resourceLoader = await withBuiltinResourceLoader(resourceLoader, cwd, agentDir, options.builtins);
 	}

@@ -1156,6 +1156,45 @@ class IntercomBroker {
         const consumedCapability =
           supervisorId && isSupervisorRegistration(clientMessage.supervisor) ? clientMessage.supervisor.capability : undefined;
         const completeRegistration = (held: readonly HeldWrite[] = []): void => {
+          const receiptFrames =
+            rejoined?.acknowledgesReceipt === true ? this.receipts.framesFor(deliveryTargetIdentity(rejoined)) : [];
+          // #4751: a session back under its id takes up the asks it sent or was sent before it went away.
+          const restored = this.pendingQuestions.restoreDormant(id, rejoined?.registrationReturnAddress, (sessionId, returnAddress) =>
+            this.isConnectedAs(sessionId, returnAddress),
+          );
+          const returnAddress = rejoined?.registrationReturnAddress;
+          const heldForAsker = this.pendingQuestions.heldForAsker(returnAddress);
+          const registered = info.name?.trim();
+          const child = registered !== undefined && supervisorId !== undefined ? this.sessions.get(id) : undefined;
+          const heldForReleasedChild =
+            registered !== undefined && supervisorId !== undefined && child !== undefined
+              ? this.pendingQuestions.takeHeldForReleasedChild(registered, supervisorId)
+              : [];
+          const registeredSession = this.sessions.get(id);
+          const keptFailures =
+            registeredSession !== undefined
+              ? this.endedQueue.takeFailures(rejoined?.registrationReturnAddress, id)
+              : [];
+          const departedSends =
+            registered !== undefined && supervisorId !== undefined
+              ? this.departedChildren.registered(registered, sessionGroups(info), supervisorId)
+              : [];
+          const restoredSends = this.restoringRecipients.consume(
+            consumedCapability,
+            registered
+              ? { childName: registered, groups: sessionGroups(info), ...(supervisorId ? { authorizedBy: supervisorId } : {}) }
+              : undefined,
+          );
+          const startupDeliveries =
+            this.multiNode !== undefined ||
+            (this.endedQueue.restorePhase !== "idle" && this.endedQueue.restorePhase !== "ready") ||
+            held.length > 0 ||
+            receiptFrames.length > 0 ||
+            heldForAsker.length > 0 ||
+            heldForReleasedChild.length > 0 ||
+            keptFailures.length > 0 ||
+            departedSends.length > 0 ||
+            restoredSends.length > 0;
           // #3761: echoing the capability tells the client this broker understands `received`; an old broker never does.
           writeMessageIfOpen(socket, {
             type: "registered",
@@ -1179,6 +1218,8 @@ class IntercomBroker {
             multiNodeRouting: this.multiNodeStatus,
             protocol: { ...BROKER_PROTOCOL },
             ...(clientMessage.reachPolicy === undefined ? {} : { enforcesReach: true as const }),
+            startupBarrier: true as const,
+            startupDeliveries,
             // #5607: the id it asked for is another registration's for now; it gets it back as an alias once that one
             // gives it up or goes stale, so it keeps asking for that id rather than this one.
             ...(awaits === undefined || awaits === id ? {} : { awaitsSessionId: awaits }),
@@ -1187,9 +1228,9 @@ class IntercomBroker {
           // #3761: messages written to this recipient's previous connection that it never confirmed saving go out again.
           // #5095: the asks whose reply goes out again here are answered unless it lapses unsaved.
           const replyingTo = new Set<string>();
-          if (rejoined?.acknowledgesReceipt === true) {
+          if (receiptFrames.length > 0) {
             const heldFrames = new Set(held.map((write) => write.message));
-            for (const frame of this.receipts.framesFor(deliveryTargetIdentity(rejoined))) {
+            for (const frame of receiptFrames) {
               if (!heldFrames.has(frame)) writeMessageIfOpen(socket, frame);
               if (frame.type === "message" && frame.message.replyTo !== undefined && frame.message.replyError === undefined)
                 replyingTo.add(JSON.stringify([frame.from.id, frame.message.replyTo]));
@@ -1197,29 +1238,23 @@ class IntercomBroker {
           }
           // Multi-node S5: frames written while registration waited for the presence lease follow `registered`.
           flushHeldWrites(socket, held);
-          // #4751: a session back under its id takes up the asks it sent or was sent before it went away.
-          const restored = this.pendingQuestions.restoreDormant(id, rejoined?.registrationReturnAddress, (sessionId, returnAddress) =>
-            this.isConnectedAs(sessionId, returnAddress),
-          );
           // #4997: their shared routes, if they had moved there too, are settled: this broker answers them now.
           this.multiNode?.settleRestoredRoutes(restored);
           // #4997: and any kept ask that has not reached the shared state yet (its earlier move failed) tries again.
           void this.multiNode?.publishAwayRoutes(this.pendingQuestions.movableDormant());
           // What was held for it while it was away (replies, failed asks) is delivered once: a recipient that confirms
           // saves releases each when saved, and its inbox shows a redelivered copy only once.
-          const returnAddress = rejoined?.registrationReturnAddress;
-          for (const held of this.pendingQuestions.heldForAsker(returnAddress)) {
+          for (const heldItem of heldForAsker) {
             // #5095: a failure of an ask whose reply went out again stays held: saving the reply releases it.
-            if (held.message.replyError !== undefined && replyingTo.has(JSON.stringify([held.from.id, held.message.replyTo])))
+            if (heldItem.message.replyError !== undefined && replyingTo.has(JSON.stringify([heldItem.from.id, heldItem.message.replyTo])))
               continue;
-            const written = writeMessageIfOpen(socket, { type: "message", from: held.from, message: held.message });
+            const written = writeMessageIfOpen(socket, { type: "message", from: heldItem.from, message: heldItem.message });
             // #5149: a socket that closed during registration keeps them held for its next connection.
             if (written && clientMessage.acknowledgesReceipt !== true)
-              this.pendingQuestions.releaseHeld(held.message.id, returnAddress);
+              this.pendingQuestions.releaseHeld(heldItem.message.id, returnAddress);
           }
           // #3760: a restored subagent is back under the capability its owner reserved it with; the sends held
           // for it while it was being restored go out now, once each and in the order they arrived.
-          const registered = info.name?.trim();
           if (registered !== undefined && supervisorId !== undefined) {
             this.pendingQuestions.forgetReleasedAsker(rejoined?.registrationReturnAddress);
             // #4751: a released subagent back under its owner takes up the routes of its pending asks, including one
@@ -1229,19 +1264,18 @@ class IntercomBroker {
             for (const route of this.releasedAskerReplies.takeChild(registered, supervisorId))
               this.pendingQuestions.record(id, route.replierSessionId, route.questionId);
             // #5004: held again under its own return address until it saved it, so a subagent that dies first gets it again.
-            const child = this.sessions.get(id);
             if (child !== undefined)
-              for (const held of this.pendingQuestions.takeHeldForReleasedChild(registered, supervisorId))
+              for (const heldItem of heldForReleasedChild)
                 deliverHeldToAsker(
                   {
                     asker: child,
-                    question: { senderSessionId: id, targetSessionId: held.from.id, messageId: held.message.replyTo ?? held.message.id },
-                    from: held.from,
+                    question: { senderSessionId: id, targetSessionId: heldItem.from.id, messageId: heldItem.message.replyTo ?? heldItem.message.id },
+                    from: heldItem.from,
                     pending: this.pendingQuestions,
                     write: writeMessageIfOpen,
-                    legacy: { type: "message", from: held.from, message: held.message },
+                    legacy: { type: "message", from: heldItem.from, message: heldItem.message },
                   },
-                  held.message,
+                  heldItem.message,
                 );
             for (const question of this.pendingQuestions.takeParked(registered, supervisorId)) {
               this.pendingQuestions.record(question.senderSessionId, id, question.messageId);
@@ -1253,22 +1287,11 @@ class IntercomBroker {
           }
           // #5999 durable wake queue: a message it queued for a subagent that ended, which failed while it was away, is told
           // now, once.
-          const registeredSession = this.sessions.get(id);
           if (registeredSession !== undefined)
-            for (const failure of this.endedQueue.takeFailures(rejoined?.registrationReturnAddress, id))
+            for (const failure of keptFailures)
               this.tellKeptFailure(registeredSession, failure);
           // #4639: a subagent whose session dropped is back under its owner's authorization; its held sends follow.
           // #5999: what was queued for its wake goes first: it was sent before anything its restart held since.
-          const departedSends =
-            registered !== undefined && supervisorId !== undefined
-              ? this.departedChildren.registered(registered, sessionGroups(info), supervisorId)
-              : [];
-          const restoredSends = this.restoringRecipients.consume(
-            consumedCapability,
-            registered
-              ? { childName: registered, groups: sessionGroups(info), ...(supervisorId ? { authorizedBy: supervisorId } : {}) }
-              : undefined,
-          );
           for (const send of departedSends.filter(isQueuedForWake)) this.dispatchQueuedForWake(send, registered, id);
           for (const send of restoredSends) this.dispatchSend(send.socket, send.clientMessage, send.senderId);
           this.dispatchHeldSends(departedSends.filter((send) => !isQueuedForWake(send)));
@@ -1638,6 +1661,25 @@ class IntercomBroker {
 				writeMessageIfOpen(socket, reply);
 			},
 		});
+        break;
+      }
+
+      case "barrier": {
+        if (typeof clientMessage.requestId !== "string" || clientMessage.requestId.length > 128) {
+          throw new Error("Invalid barrier message");
+        }
+        const requester = currentId ? this.sessions.get(currentId) : undefined;
+        if (requester === undefined) throw new Error("Session not found");
+        const requestId = clientMessage.requestId;
+        const reply = (): void => {
+          this.presenceFanout.flush(socket);
+          writeMessageIfOpen(socket, { type: "barrier_ack", requestId });
+        };
+        // Held startup sends wait on the open delivery-authority batch before writing to the child's socket, so wait
+        // for any open batch first so `barrier_ack` never overtakes a startup delivery on the wire.
+        const pendingDelivery = this.deliveredMessages.durable();
+        if (pendingDelivery === undefined) reply();
+        else void pendingDelivery.then(reply, reply);
         break;
       }
 

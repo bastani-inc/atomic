@@ -91,6 +91,7 @@ export interface ResourceLoaderInternals {
 	lastThemePaths: string[];
 	loaded: boolean;
 	deferredInitialLoad: boolean;
+	deferredExtensions: boolean;
 	deferredInitialSettings?: DeferredStartupSettingsSnapshot;
 	getInheritanceSnapshot(): DefaultResourceLoaderInheritanceSnapshot;
 }

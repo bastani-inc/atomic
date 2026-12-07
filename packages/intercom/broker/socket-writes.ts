@@ -67,6 +67,8 @@ export const PROTOCOL_2_FRAME_TYPES: ReadonlySet<BrokerOutboundFrame["type"]> = 
 	"restoring_recipient_wake",
 	// #5999: written only to an owner that reported ended children with `messages`, which a protocol 1 client never does.
 	"ended_child_wake",
+	// #7133: written only in reply to a `barrier` request from a client that saw `startupBarrier: true`.
+	"barrier_ack",
 ]);
 
 /** #4642: frames of protocol 3, written only to a client that registered speaking it. */

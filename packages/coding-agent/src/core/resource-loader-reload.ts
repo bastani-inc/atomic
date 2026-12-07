@@ -5,6 +5,7 @@ import { pathExists as exists } from "../utils/path-exists.ts";
 import { canonicalizePathAsync, isLocalPath, resolvePath } from "../utils/paths.ts";
 import { BUILTIN_PACKAGE_DIR_NAMES } from "./builtin-install-layout.ts";
 import { getAllBuiltinPackageLocations, getMandatoryBuiltinExtensionPaths } from "./builtin-packages.ts";
+import { getOrMapBuiltinSkillPath } from "./builtin-resource-cache.ts";
 import type { ResourceDiagnostic } from "./diagnostics.ts";
 import { filterSupersededHerdrIntegrationPaths } from "./extensions/herdr-file-integration.ts";
 import { clearExtensionCache, createExtensionRuntime, setExtensionRuntimeEventBus } from "./extensions/loader.ts";
@@ -69,7 +70,7 @@ async function resolveDisabledBuiltinRoots(disabled: Set<string>): Promise<strin
 	);
 }
 
-async function filterDisabledBuiltinPaths(
+export async function filterDisabledBuiltinPaths(
 	paths: string[],
 	disabled: Set<string>,
 	roots?: readonly string[],
@@ -220,22 +221,22 @@ async function mapSkillPath(
 	if (resource.metadata.source !== "auto" && resource.metadata.origin !== "package") {
 		return resource.path;
 	}
-	try {
-		const stats = await stat(resource.path);
-		if (!stats.isDirectory()) {
+	const mapped = await getOrMapBuiltinSkillPath(resource.path, async () => {
+		try {
+			const stats = await stat(resource.path);
+			if (!stats.isDirectory()) {
+				return resource.path;
+			}
+		} catch {
 			return resource.path;
 		}
-	} catch {
-		return resource.path;
+		const skillFile = join(resource.path, "SKILL.md");
+		return (await exists(skillFile)) ? skillFile : resource.path;
+	});
+	if (mapped !== resource.path && !metadataByPath.has(mapped)) {
+		metadataByPath.set(mapped, resource.metadata);
 	}
-	const skillFile = join(resource.path, "SKILL.md");
-	if (await exists(skillFile)) {
-		if (!metadataByPath.has(skillFile)) {
-			metadataByPath.set(skillFile, resource.metadata);
-		}
-		return skillFile;
-	}
-	return resource.path;
+	return mapped;
 }
 
 function addCliMetadata(cliExtensionPaths: ResolvedPaths, metadataByPath: Map<string, PathMetadata>): void {
@@ -472,6 +473,7 @@ export async function prepareDefaultResourceLoaderReload(
 			state.appendSystemPromptSourcePaths = appendSystemPromptSourcePaths;
 			state.loaded = true;
 			state.deferredInitialLoad = true;
+			state.deferredExtensions = options.deferExtensions === true;
 			state.deferredInitialSettings = {
 				projectTrusted: state.settingsManager.isProjectTrusted(),
 				globalSettings: state.settingsManager.getGlobalSettings(),
@@ -514,12 +516,10 @@ export async function prepareDefaultResourceLoaderReload(
 			: getEnabledPaths(builtinPackagePaths.prompts, metadataByPath);
 		const builtinEnabledThemes = state.noThemes ? [] : getEnabledPaths(builtinPackagePaths.themes, metadataByPath);
 
-		const enabledSkills: string[] = [];
-		for (const resource of enabledSkillResources) enabledSkills.push(await mapSkillPath(resource, metadataByPath));
-		const builtinEnabledSkills: string[] = [];
-		for (const resource of builtinEnabledSkillResources) {
-			builtinEnabledSkills.push(await mapSkillPath(resource, metadataByPath));
-		}
+		const [enabledSkills, builtinEnabledSkills] = await Promise.all([
+			Promise.all(enabledSkillResources.map((resource) => mapSkillPath(resource, metadataByPath))),
+			Promise.all(builtinEnabledSkillResources.map((resource) => mapSkillPath(resource, metadataByPath))),
+		]);
 
 		addCliMetadata(cliExtensionPaths, metadataByPath);
 
@@ -838,6 +838,7 @@ export async function prepareDefaultResourceLoaderReload(
 		state.appendSystemPromptSourcePaths = promptFilesIoRes.value.appendSystemPromptSourcePaths;
 		state.loaded = true;
 		state.deferredInitialLoad = false;
+		state.deferredExtensions = options?.deferExtensions === true;
 		state.deferredInitialSettings = undefined;
 		await yieldToEventLoopIfSlow(assetsStartedAt);
 	};
