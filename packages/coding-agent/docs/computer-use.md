@@ -252,7 +252,7 @@ Replace the following:
 
 - `PANE_ID`: The pane ID of an idle shell pane returned by `herdr pane split`.
 
-Prepend `--machine MACHINE_SELECTOR` to target saved SSH machine profiles (don't combine `--machine` with `--session`, `--remote`, or `--current`). Herdr exits `1` on server JSON errors and `2` on CLI syntax errors.
+Prepend `--machine LABEL_OR_ID` (the saved SSH profile's label or ID) to target saved SSH machine profiles (don't combine `--machine` with `--session`, `--remote`, or `--current`). Herdr exits `1` on server JSON errors and `2` on CLI syntax errors.
 
 ### `tmux` and `psmux` fallbacks
 
