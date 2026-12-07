@@ -136,13 +136,18 @@ pwshTest("the stand-in for Windows' storage commands", () => {
 					],
 					{ stdio: ["ignore", "pipe", "pipe"] },
 				);
+				let childSpawned = false;
 				let childDone = false;
+				child.once("spawn", () => {
+					childSpawned = true;
+				});
 				const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
 					child.once("exit", (code, signal) => {
 						childDone = true;
 						resolve({ code, signal });
 					});
-					child.once("error", () => {
+					child.on("error", (error: NodeJS.ErrnoException) => {
+						if (childSpawned || child.pid !== undefined || error.syscall === "kill") return;
 						childDone = true;
 						resolve({ code: null, signal: null });
 					});
