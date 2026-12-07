@@ -117,3 +117,25 @@ test("a quit watch that throws doesn't keep the other watches or the quit's stop
 	);
 	assert.deepEqual(ran, ["watch", "stop"]);
 });
+
+test("a quit stop that throws doesn't keep the later stops from running, and the quit reports it with the watches' failures", () => {
+	const session = {};
+	const ran: string[] = [];
+	watchSessionQuit(session, () => {
+		throw new Error("watch failed");
+	});
+	armSessionQuitStops(session);
+	onSessionQuit(session, () => {
+		throw new Error("stop failed");
+	});
+	onSessionQuit(session, () => ran.push("later stop"));
+
+	assert.throws(
+		() => abortSessionWork(session, true),
+		(error: unknown) =>
+			error instanceof AggregateError &&
+			error.errors.map(String).join(" ").includes("watch failed") &&
+			error.errors.map(String).join(" ").includes("stop failed"),
+	);
+	assert.deepEqual(ran, ["later stop"]);
+});

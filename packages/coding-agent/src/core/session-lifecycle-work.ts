@@ -167,22 +167,23 @@ export function abortSessionWork(session: object, quitting = false): void {
 		quitStarted.add(session);
 		const watchers = quitWatchers.get(session);
 		quitWatchers.delete(session);
-		// Each watcher runs whatever another one does; one that another unregisters before its turn doesn't.
+		// Each watcher and stop runs whatever another one does; a watcher another unregisters before its turn doesn't.
 		const failures: unknown[] = [];
-		for (const watcher of watchers ?? []) {
+		const run = (callback: () => void): void => {
 			try {
-				watcher();
+				callback();
 			} catch (error) {
 				failures.push(error);
 			}
-		}
+		};
+		for (const watcher of watchers ?? []) run(watcher);
 		if (quitStopsArmed.has(session)) {
 			quitBegun.add(session);
 			const stops = quitStops.get(session);
 			quitStops.delete(session);
-			for (const stop of stops ?? []) stop();
+			for (const stop of stops ?? []) run(stop);
 		}
-		if (failures.length > 0) throw new AggregateError(failures, "A watcher of the session's quit failed");
+		if (failures.length > 0) throw new AggregateError(failures, "Ending the session's quit work failed");
 	}
 }
 
