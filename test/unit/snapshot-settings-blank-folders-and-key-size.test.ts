@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { describe, it } from "vitest";
+import { SettingsManager } from "../../packages/coding-agent/src/core/settings-manager.js";
 import {
 	type RawSnapshotSettingsInput,
 	resolveSnapshotStorageConfig,
@@ -110,5 +111,21 @@ describe("ATOMIC_SNAPSHOTS_ENCRYPTION_KEY", () => {
 		const key = Buffer.alloc(32, 7).toString("base64");
 		const config = resolveSnapshotStorageConfig({ env: { ATOMIC_SNAPSHOTS_ENCRYPTION_KEY: `  ${key}\n` } });
 		assert.deepEqual(config.encryption, { mode: "aes-256-gcm" });
+	});
+});
+
+describe("the snapshot settings SettingsManager.getSnapshotStorageConfig returns", () => {
+	it("carry a storageError only when the storage setting can't be used", () => {
+		const usable = SettingsManager.inMemory({}).getSnapshotStorageConfig({ env: {} });
+		assert.equal(Object.hasOwn(usable, "storageError"), false);
+
+		const unusable = SettingsManager.inMemory({
+			snapshots: { storage: "not a storage url" },
+		}).getSnapshotStorageConfig({
+			env: {},
+		});
+		assert.equal(Object.hasOwn(unusable, "storageError"), true);
+		assert.equal(unusable.storageError?.code, "bad-storage-url");
+		assert.equal(unusable.storageError?.field, "snapshots.storage");
 	});
 });
