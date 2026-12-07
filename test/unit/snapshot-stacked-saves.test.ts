@@ -589,27 +589,4 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		assert.equal((await manifestOf(t.store, third.snapshotId)).version, 3);
 		await assertGenerationsRebuild(t.store, [third.snapshotId], t.prepared.localBasePath, join(t.root, "rebuilt"));
 	}, 180_000);
-
-	test("a lower layer missing from storage fails the save, and the retry stores one diff against the base", async () => {
-		const t = await setUp("atomic-stack-missing-xfs-");
-		const wt = t.mount("wt");
-		await t.init(wt, "missing");
-		writeFileSync(join(wt, "a.bin"), Buffer.alloc(1024 * 1024, 0x61));
-		const first = await t.a.save(wt, "missing");
-		writeFileSync(join(wt, "b.txt"), "b\n");
-		await t.a.save(wt, "missing");
-		const lower = (await manifestOf(t.store, first.snapshotId)).diff.chunks[0]!.dataKey;
-		rmSync(join(t.storeDir, lower));
-
-		writeFileSync(join(wt, "c.txt"), "c\n");
-		const failed = await saveSnapshot({ cwd: wt, chain: "missing", reason: "turn-end", ...t.a.common });
-		assert.equal(failed.saved, false);
-		if (failed.saved) throw new Error("unreachable");
-		assert.equal(failed.error.code, "corrupt");
-		assert.match(failed.error.message, /missing from storage/u);
-		assert.match(failed.error.message, /Save again/u);
-		const retried = await t.a.save(wt, "missing");
-		assert.equal((await manifestOf(t.store, retried.snapshotId)).version, 3);
-		await assertGenerationsRebuild(t.store, [retried.snapshotId], t.prepared.localBasePath, join(t.root, "rebuilt"));
-	}, 180_000);
 });

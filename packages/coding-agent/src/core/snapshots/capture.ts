@@ -3577,48 +3577,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			},
 			options.signal,
 		);
-
-		// 3. A layer needs every layer under it: re-stamp their chunks, as reused chunks are, so a concurrent garbage
-		// collection keeps them until this generation's manifest names them. They can't be rebuilt here, so a missing
-		// one fails the save, and the copy this worktree keeps is dropped so that the next save stores a full diff.
-		if (stacked) {
-			const ownKeys = new Set(finalChunks.map((c) => c.dataKey));
-			const lowerChunks = new Map<string, BlockdiffManifestChunk>();
-			for (const chunk of headLayers.flatMap((layer) => layer.chunks)) {
-				if (!ownKeys.has(chunk.dataKey)) lowerChunks.set(chunk.dataKey, chunk);
-			}
-			const lowerLayerMissing = async (key: string): Promise<never> => {
-				await forgetCheckpointClones(stateDir);
-				throw new SnapshotError({
-					code: "corrupt",
-					message:
-						`Object "${key}", which generation ${expectedHeadGeneration} of chain "${chain}" needs, is missing from storage, ` +
-						"so this save can't store only what changed since that generation. Nothing was saved. Save again to store " +
-						"the worktree as one diff against its base.",
-					retryable: true,
-				});
-			};
-			await runBounded(
-				[...lowerChunks.values()],
-				16,
-				async (chunk): Promise<void> => {
-					const touched = await storeRef.touch(chunk.dataKey, {
-						expectedSha256: chunk.dataSha256,
-						signal: options.signal,
-					});
-					if (!touched) await lowerLayerMissing(chunk.dataKey);
-					const meta = await storeRef.head(chunk.dataKey, { signal: options.signal });
-					restampTrackers.push({
-						key: chunk.dataKey,
-						sha256: chunk.dataSha256,
-						size: chunk.dataBytes,
-						stampMs: meta?.lastModified ? meta.lastModified.getTime() : undefined,
-						rebuildPath: () => lowerLayerMissing(chunk.dataKey),
-					});
-				},
-				options.signal,
-			);
-		}
+		// A stacked save doesn't touch the layers under its own: the head it read names every one of them, so a collection
+		// keeps them while that head is kept, and a head that moved meanwhile makes this save's compare-and-swap fail.
 
 		const createdAt = new Date().toISOString();
 		const manifestBlobs = hasExternalBaseStore
