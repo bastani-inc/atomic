@@ -9,7 +9,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { readdirSync, rmdirSync, rmSync } from "node:fs";
+import { rmdirSync, rmSync } from "node:fs";
 import { mkdir, readdir, readFile, rm, rmdir, stat } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
@@ -114,37 +114,16 @@ class FileOpenMarkers implements SessionOpenMarkerStore {
 
 	removeSync(sessionId: string, token: string): void {
 		const directory = this.directory(sessionId);
-		const markerName = `${token}.json`;
-		const path = join(directory, markerName);
-		// Remove staged files before the marker path so a racing rename cannot leave the marker behind.
+		const path = join(directory, `${token}.json`);
+		// Remove registered staged files before the marker path so a racing rename cannot leave the marker behind.
 		removeStagedWritesSync(path);
 		try {
 			rmSync(path, { force: true });
 		} catch {}
 		try {
 			rmdirSync(directory);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-			// A staged write of this process may have created its file just before rmdirSync; remove only ours and retry.
-			const stagedPrefix = `${markerName}.${process.pid}.`;
-			let removedAny = false;
-			try {
-				for (const name of readdirSync(directory)) {
-					if (name === markerName || (name.startsWith(stagedPrefix) && name.endsWith(".tmp"))) {
-						try {
-							rmSync(join(directory, name), { force: true });
-							removedAny = true;
-						} catch {}
-					}
-				}
-			} catch {
-				return;
-			}
-			if (removedAny) {
-				try {
-					rmdirSync(directory);
-				} catch {}
-			}
+		} catch {
+			// Another process's marker or another file may remain in the directory, or it is gone already.
 		}
 	}
 

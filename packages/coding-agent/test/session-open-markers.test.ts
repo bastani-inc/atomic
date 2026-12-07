@@ -519,7 +519,7 @@ describe("a session open on another host that shares a SQL store (#4971)", () =>
 
 describe("a process that exits while managing its file marker", () => {
 	test(
-		"exiting while a marker is staged leaves neither the marker, its staged file, nor its directory",
+		"exiting after exclusive open stages a marker leaves neither the marker, its staged file, nor its directory",
 		async () => {
 			const dir = mkdtempSync(join(tmpdir(), "atomic-open-markers-exit-"));
 			try {
@@ -527,24 +527,18 @@ describe("a process that exits while managing its file marker", () => {
 					const agentDir = join(dir, `agent-${run}`);
 					mkdirSync(agentDir, { recursive: true });
 					const markers = join(agentDir, "open-sessions", "session-1");
-					const script = `const { existsSync, readdirSync } = await import("node:fs");
-const { acquireSessionOpenMarker } = await import(${JSON.stringify(markersModule)});
-let done = false;
-void (async () => {
-	while (!done) await acquireSessionOpenMarker("session-1", { agentDir: ${JSON.stringify(agentDir)} });
-})().catch(() => {});
-const deadline = Date.now() + 20000;
-const look = () => {
-	const names = existsSync(${JSON.stringify(markers)}) ? readdirSync(${JSON.stringify(markers)}) : [];
-	if (names.some((name) => name.endsWith(".tmp"))) {
-		done = true;
+					// Exits on the first microtask after exclusive open succeeds and registers the staged write.
+					const script = `const { holdSessionOpenMarker } = await import(${JSON.stringify(markersModule)});
+const on = process.on;
+process.on = function (name, ...args) {
+	if (name === "exit") {
 		console.log("staged");
-		process.exit(1);
+		queueMicrotask(() => process.exit(71));
 	}
-	if (Date.now() > deadline) process.exit(2);
-	setImmediate(look);
+	return on.call(this, name, ...args);
 };
-look();`;
+holdSessionOpenMarker("session-1", { agentDir: ${JSON.stringify(agentDir)} });
+setTimeout(() => process.exit(2), 20000);`;
 					const child = spawn(bunExecutable(), ["-e", script], {
 						stdio: ["ignore", "pipe", "pipe"],
 						windowsHide: true,
@@ -557,13 +551,13 @@ look();`;
 						output += chunk.toString("utf8");
 					});
 					await exited(child);
-					assert.equal(child.exitCode, 1, output);
+					assert.equal(child.exitCode, 71, output);
 					assert.ok(output.includes("staged"), output);
-					assert.equal(
-						existsSync(markers),
-						false,
-						`left in ${markers}: ${existsSync(markers) ? readdirSync(markers) : ""}`,
-					);
+					const remaining = existsSync(markers) ? readdirSync(markers) : [];
+					assert.deepEqual(remaining, [], `left files in ${markers}: ${remaining}`);
+					if (process.platform !== "win32") {
+						assert.equal(existsSync(markers), false, `left empty directory ${markers}`);
+					}
 				}
 			} finally {
 				rmSync(dir, { recursive: true, force: true });
@@ -621,23 +615,55 @@ process.exit(1);`;
 				mkdirSync(markers, { recursive: true });
 				const otherName = "999999-0123456789abcdef.json";
 				writeFileSync(join(markers, otherName), JSON.stringify({ pid: 999999, host: hostname() }));
-				const script = `const { readdirSync } = await import("node:fs");
-const { acquireSessionOpenMarker } = await import(${JSON.stringify(markersModule)});
-let done = false;
-void (async () => {
-	while (!done) await acquireSessionOpenMarker("session-1", { agentDir: ${JSON.stringify(agentDir)} });
-})().catch(() => {});
-const deadline = Date.now() + 20000;
-const look = () => {
-	if (readdirSync(${JSON.stringify(markers)}).some((name) => name.endsWith(".tmp"))) {
-		done = true;
+				const script = `const { holdSessionOpenMarker } = await import(${JSON.stringify(markersModule)});
+const on = process.on;
+process.on = function (name, ...args) {
+	if (name === "exit") {
 		console.log("staged");
-		process.exit(1);
+		queueMicrotask(() => process.exit(71));
 	}
-	if (Date.now() > deadline) process.exit(2);
-	setImmediate(look);
+	return on.call(this, name, ...args);
 };
-look();`;
+holdSessionOpenMarker("session-1", { agentDir: ${JSON.stringify(agentDir)} });
+setTimeout(() => process.exit(2), 20000);`;
+				const child = spawn(bunExecutable(), ["-e", script], {
+					stdio: ["ignore", "pipe", "pipe"],
+					windowsHide: true,
+				});
+				let output = "";
+				child.stdout!.on("data", (chunk: Buffer) => {
+					output += chunk.toString("utf8");
+				});
+				child.stderr!.on("data", (chunk: Buffer) => {
+					output += chunk.toString("utf8");
+				});
+				await exited(child);
+				assert.equal(child.exitCode, 71, output);
+				assert.ok(output.includes("staged"), output);
+				assert.deepEqual(readdirSync(markers), [otherName]);
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		},
+		PROCESS_TIMEOUT_MS,
+	);
+
+	test(
+		"exiting never removes foreign lookalike .tmp files that share its marker name and pid prefix",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "atomic-open-markers-lookalike-"));
+			try {
+				const agentDir = join(dir, "agent");
+				const markers = join(agentDir, "open-sessions", "session-1");
+				mkdirSync(agentDir, { recursive: true });
+				const script = `const { readdirSync, writeFileSync } = await import("node:fs");
+const { join } = await import("node:path");
+const { acquireSessionOpenMarker } = await import(${JSON.stringify(markersModule)});
+await acquireSessionOpenMarker("session-1", { agentDir: ${JSON.stringify(agentDir)} });
+const [ownMarker] = readdirSync(${JSON.stringify(markers)}).filter((name) => name.endsWith(".json"));
+writeFileSync(join(${JSON.stringify(markers)}, ownMarker + "." + process.pid + ".foreign.tmp"), "foreign-1");
+writeFileSync(join(${JSON.stringify(markers)}, ownMarker + "." + process.pid + ".0123456789ab.tmp"), "foreign-2");
+process.exit(1);`;
 				const child = spawn(bunExecutable(), ["-e", script], {
 					stdio: ["ignore", "pipe", "pipe"],
 					windowsHide: true,
@@ -651,8 +677,10 @@ look();`;
 				});
 				await exited(child);
 				assert.equal(child.exitCode, 1, output);
-				assert.ok(output.includes("staged"), output);
-				assert.deepEqual(readdirSync(markers), [otherName]);
+				const remaining = readdirSync(markers).sort();
+				assert.equal(remaining.length, 2, `expected both foreign lookalikes to remain, got: ${remaining}`);
+				assert.ok(remaining.some((name) => name.endsWith(".foreign.tmp")));
+				assert.ok(remaining.some((name) => name.endsWith(".0123456789ab.tmp")));
 			} finally {
 				rmSync(dir, { recursive: true, force: true });
 			}

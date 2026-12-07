@@ -54,11 +54,14 @@ export interface WriteFileWholeOptions {
 /**
  * Writes `content` to `path` whole: under a name of its own beside the file (`<file>.<pid>.<random>.tmp`), then renamed
  * over it, so another process reading it at that moment finds the old content or the new, never an empty or
- * half-written file. A symbolic link stays a link: the file it names is replaced, or created when it does not exist
- * yet. A file this process may not write is refused, as writing it in place was, and a write that cannot be staged
- * fails; both leave the file as it was. The file is written in place instead, as before, only when the rename cannot
- * replace it (a single file mounted into a container) or Windows keeps refusing the rename because another program
- * holds the file.
+ * half-written file. Once exclusive creation (`"wx"`) succeeds, the temporary file is registered so a clean
+ * `process.exit()` before rename removes it (an abrupt exit while the async `open` itself is still pending in the
+ * runtime's I/O pool cannot be awaited from a synchronous `exit` listener). A symbolic link stays a link: the file it
+ * names is replaced, or created when it does not exist yet. A file this process may not write is refused, as writing it
+ * in place was, and a write that cannot be staged fails without touching any pre-existing file at the temporary path;
+ * both leave the file as it was. The file is written in place instead, as before, only when the rename cannot replace
+ * it (a single file mounted into a container) or Windows keeps refusing the rename because another program holds the
+ * file.
  */
 export async function writeFileWhole(
 	path: string,
@@ -70,23 +73,15 @@ export async function writeFileWhole(
 	if (existingMode !== undefined) await access(target, constants.W_OK);
 	const mode = existingMode ?? options.mode;
 	const temporary = `${target}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+	const handle = await open(temporary, "wx", mode);
 	stage(temporary, path);
 	try {
 		try {
-			if (options.durable) {
-				const handle = await open(temporary, "wx", mode);
-				try {
-					await handle.writeFile(content, "utf8");
-					await handle.datasync();
-				} finally {
-					await handle.close();
-				}
-			} else {
-				await writeFile(temporary, content, {
-					flag: "wx",
-					encoding: "utf8",
-					...(mode === undefined ? {} : { mode }),
-				});
+			try {
+				await handle.writeFile(content, "utf8");
+				if (options.durable) await handle.datasync();
+			} finally {
+				await handle.close();
 			}
 			if (mode !== undefined) await chmod(temporary, mode);
 		} catch (error) {

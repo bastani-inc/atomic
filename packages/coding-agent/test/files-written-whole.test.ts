@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, describe, it } from "vitest";
+import { afterEach, describe, it, vi } from "vitest";
 import { findSessionOpenHolder } from "../src/core/session-open-markers.js";
 import { writeTodoFile } from "../src/core/tools/todos-storage.js";
 import { writeFileWhole } from "../src/core/write-file-whole.js";
@@ -177,29 +177,44 @@ describe("files Atomic rewrites while other processes may read them", () => {
 		assert.equal(process.listenerCount("exit"), before);
 	});
 
-	it("a process that exits before a write's rename leaves no file under a name of its own", async () => {
+	it("leaves a pre-existing file at the temporary path untouched when exclusive open fails with EEXIST", async () => {
+		const dir = temporaryDirectory();
+		const path = join(dir, "0123abcd.md");
+		const foreign = `${path}.${process.pid}.010203040506.tmp`;
+		writeFileSync(foreign, "foreign");
+		const before = process.listenerCount("exit");
+		vi.resetModules();
+		vi.doMock("node:crypto", async (importOriginal) => {
+			const actual = await importOriginal<typeof import("node:crypto")>();
+			return { ...actual, randomBytes: () => Buffer.from("010203040506", "hex") };
+		});
+		try {
+			const { writeFileWhole: writeWithFixedNonce } = await import("../src/core/write-file-whole.js");
+			await assert.rejects(writeWithFixedNonce(path, "new"), { code: "EEXIST" });
+			await assert.rejects(writeWithFixedNonce(path, "new", { durable: true }), { code: "EEXIST" });
+		} finally {
+			vi.doUnmock("node:crypto");
+			vi.resetModules();
+		}
+		assert.equal(readFileSync(foreign).toString("utf8"), "foreign");
+		assert.equal(process.listenerCount("exit"), before);
+	});
+
+	it("a process that exits after exclusive open registers the staged file leaves no temporary file behind", async () => {
 		const dir = temporaryDirectory();
 		const path = join(dir, "0123abcd.md");
 		const helper = resolve(import.meta.dirname, "../src/core/write-file-whole.ts");
-		// Writes continuously until a staged file is observed on disk, then exits before the rename completes.
-		const script = `const { readdirSync } = await import("node:fs");
-const { writeFileWhole } = await import(${JSON.stringify(helper)});
-let done = false;
-const payload = "x".repeat(65536);
-void (async () => {
-	while (!done) await writeFileWhole(${JSON.stringify(path)}, payload);
-})().catch(() => {});
-const deadline = Date.now() + 20000;
-const look = () => {
-	if (readdirSync(${JSON.stringify(dir)}).some((name) => name.endsWith(".tmp"))) {
-		done = true;
+		// Exits on the first microtask after exclusive open succeeds and registers the exit cleanup handler.
+		const script = `const { writeFileWhole } = await import(${JSON.stringify(helper)});
+const on = process.on;
+process.on = function (name, ...args) {
+	if (name === "exit") {
 		console.log("staged");
-		process.exit(1);
+		queueMicrotask(() => process.exit(71));
 	}
-	if (Date.now() > deadline) process.exit(2);
-	setImmediate(look);
+	return on.call(this, name, ...args);
 };
-look();`;
+await writeFileWhole(${JSON.stringify(path)}, "the todo");`;
 		for (let run = 0; run < 5; run++) {
 			const child = spawn(bunExecutable(), ["-e", script], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
 			let output = "";
@@ -210,7 +225,7 @@ look();`;
 				output += chunk.toString("utf8");
 			});
 			const code = await new Promise<number | null>((resolveExit) => child.once("exit", resolveExit));
-			assert.equal(code, 1, output);
+			assert.equal(code, 71, output);
 			assert.ok(output.includes("staged"), output);
 			assert.deepEqual(
 				readdirSync(dir).filter((name) => name.endsWith(".tmp")),
