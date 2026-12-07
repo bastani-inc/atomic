@@ -150,7 +150,7 @@ For example, [OP Inference supports idempotency keys for Chat Completions](https
 }
 ```
 
-OP Inference returns `409 idempotency_conflict` for a duplicate chat completion instead of replaying the answer. Atomic stops retrying that request when it receives this error. It also stops when a `409`'s error body arrives too late to read or is cut short, since a retry with the same key would meet the same conflict. If you configured a fallback model, Atomic can still try the fallback as a separate request, which might incur a separate charge. Don't set a static `Idempotency-Key` in `headers`: a key must never be shared between unrelated requests.
+OP Inference returns `409 idempotency_conflict` for a duplicate chat completion instead of replaying the answer. Atomic stops retrying that request when it receives this error. It also stops when a `409`'s error body arrives too late for Atomic to read, since a retry with the same key would most likely meet the same conflict. A `409` whose body Atomic reads and that names another error is retried as usual. If you configured a fallback model, Atomic can still try the fallback as a separate request, which might incur a separate charge. Don't set a static `Idempotency-Key` in `headers`: a key must never be shared between unrelated requests.
 
 ### Set prompt cache lifetimes {#prompt-cache-lifetimes}
 

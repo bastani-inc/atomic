@@ -89,8 +89,22 @@ export async function readBoundedErrorBody(
 	}
 }
 
+/** The headers of responses whose error body was dropped unread. */
+const unreadErrorBodies = new WeakSet<object>();
+
+/** `response` without its error body, dropped unread; {@link hasUnreadErrorBody} recognizes it by its headers. */
 export function responseWithoutBody(response: Response): Response {
-	return new Response(null, { status: response.status, statusText: response.statusText, headers: response.headers });
+	const unread = new Response(null, { status: response.status, statusText: response.statusText, headers: response.headers });
+	unreadErrorBodies.add(unread.headers);
+	return unread;
+}
+
+/**
+ * Whether `headers` are those of a response whose error body was dropped unread (see {@link responseWithoutBody}), as
+ * an SDK error built from that response keeps them: its body says nothing because nobody read it.
+ */
+export function hasUnreadErrorBody(headers: unknown): boolean {
+	return typeof headers === "object" && headers !== null && unreadErrorBodies.has(headers);
 }
 
 /** A slow error body must not hide the response status or Retry-After from the SDK. */

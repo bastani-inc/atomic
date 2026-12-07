@@ -190,19 +190,29 @@ function bodyAfter(text: string, delayMs: number): ReadableStream<Uint8Array> {
 	});
 }
 
+const INFERRED_CONFLICT = { status: 409, errorCode: "idempotency_conflict", errorCodeInferred: true };
+
 it.each([
-	["chat", true, 1],
-	["responses", true, 1],
-	["chat", false, 3],
-	["responses", false, 3],
+	["chat", "late", true, 1, INFERRED_CONFLICT],
+	["responses", "late", true, 1, INFERRED_CONFLICT],
+	["chat", "late", false, 3, { status: 409 }],
+	["responses", "late", false, 3, { status: 409 }],
+	["chat", "plain text", true, 3, { status: 409 }],
+	["responses", "plain text", true, 3, { status: 409 }],
 ] as const)(
-	"treats a %s HTTP 409 whose body comes too late to read as an idempotency conflict only when the request sent a key (sent: %s; %i attempt(s)) (#6794)",
-	async (api, sendIdempotencyKey, expectedAttempts) => {
+	"counts a %s HTTP 409 with a %s body as an idempotency conflict only when the key's body went unread (sent key: %s; %i attempt(s)) (#6794)",
+	async (api, body, sendIdempotencyKey, expectedAttempts, expectedDetails) => {
 		let attempts = 0;
 		const fetch = Object.assign(async () => {
 			attempts++;
-			const body = JSON.stringify({ error: { code: "idempotency_conflict", message: "Request conflict" } });
-			return new Response(bodyAfter(body, 60_000), {
+			if (body === "plain text") {
+				return new Response("Request conflict, please retry", {
+					status: 409,
+					headers: { "content-type": "text/plain", "retry-after-ms": "1" },
+				});
+			}
+			const conflict = JSON.stringify({ error: { code: "idempotency_conflict", message: "Request conflict" } });
+			return new Response(bodyAfter(conflict, 60_000), {
 				status: 409,
 				headers: { "content-type": "application/json", "retry-after-ms": "1" },
 			});
@@ -223,7 +233,7 @@ it.each([
 		assert.equal(result.stopReason, "error");
 		assert.deepEqual(
 			result.diagnostics?.find((diagnostic) => diagnostic.type === "provider_response_failure")?.details,
-			sendIdempotencyKey ? { status: 409, errorCode: "idempotency_conflict" } : { status: 409 },
+			expectedDetails,
 		);
 	},
 );

@@ -61,7 +61,7 @@ import {
 	isResponsesStreamFailure,
 	responsesProviderErrorCode,
 } from "./openai-responses-shared.ts";
-import { openAIIdempotencyConflictCode, RetryHintOpenAI } from "./openai-retry-hint-client.ts";
+import { openAIIdempotencyConflict, RetryHintOpenAI } from "./openai-retry-hint-client.ts";
 import { buildBaseOptions, resolveSamplingParams } from "./simple-options.ts";
 
 const OPENAI_TOOL_CALL_PROVIDERS = new Set(["openai", "openai-api", "openai-codex", "opencode"]);
@@ -279,7 +279,7 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 						signal: streamDeadline.signal,
 						noRetry: (error) =>
 							skipOpenAIProviderRetry(error) ||
-							openAIIdempotencyConflictCode(error, sendsIdempotencyKey(model)) !== undefined,
+							openAIIdempotencyConflict(error, sendsIdempotencyKey(model)) !== undefined,
 					},
 					retryTransport,
 				);
@@ -342,8 +342,10 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 				normalizeProviderError(error),
 				`${model.provider === "openai" || model.provider === "openai-api" ? "OpenAI" : model.provider} API error`,
 			);
-			const providerCode =
-				responsesProviderErrorCode(error) ?? openAIIdempotencyConflictCode(error, sendsIdempotencyKey(model));
+			const bodyCode = responsesProviderErrorCode(error);
+			const unreadConflict =
+				bodyCode === undefined ? openAIIdempotencyConflict(error, sendsIdempotencyKey(model)) : undefined;
+			const providerCode = bodyCode ?? unreadConflict?.code;
 			const normalizedCode = providerCode?.trim().toLowerCase();
 			// On ChatGPT Business plans, the workspace admin also sets a per-user limit.
 			const subscriptionLimitCode =
@@ -366,7 +368,7 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 			} else {
 				output.errorMessage = errorMessage;
 			}
-			appendProviderResponseFailureDiagnostic(output, error, providerCode);
+			appendProviderResponseFailureDiagnostic(output, error, providerCode, unreadConflict?.inferred);
 			recordTlsCertificateRefusal(output, error);
 			recordStreamDeadlineFailure(output, streamDeadline, error);
 			if (model.provider === "github-copilot") recordGitHubCopilotFailure(output, error, streamAttempt.snapshot());

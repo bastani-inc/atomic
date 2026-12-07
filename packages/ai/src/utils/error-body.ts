@@ -61,12 +61,14 @@ export function normalizeProviderError(error: unknown): NormalizedProviderError 
 /**
  * Record a failed request's HTTP status, and the provider's own error status when given, as a
  * `provider_response_failure` diagnostic, so retry and fallback decide on them rather than on the message text.
- * A provider's explicit code survives even when a stream failed without an HTTP error status.
+ * A provider's explicit code survives even when a stream failed without an HTTP error status. `errorCodeInferred` marks
+ * a code taken from the status and the request, because the response's error body went unread.
  */
 export function appendProviderResponseFailureDiagnostic(
 	output: AssistantMessage,
 	error: unknown,
 	errorCode?: string,
+	errorCodeInferred = false,
 ): void {
 	const { status } = normalizeProviderError(error);
 	if (status === undefined && errorCode === undefined) return;
@@ -76,6 +78,7 @@ export function appendProviderResponseFailureDiagnostic(
 		details: {
 			...(status === undefined ? {} : { status }),
 			...(errorCode === undefined ? {} : { errorCode }),
+			...(errorCode !== undefined && errorCodeInferred ? { errorCodeInferred } : {}),
 		},
 	});
 }
