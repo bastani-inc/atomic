@@ -47,6 +47,30 @@ function alignUp4096(n: number): number {
 }
 
 /**
+ * Fills `length` bytes of `buffer` from `offset` with the file's bytes from `position`, reading again after a short
+ * read. A file that ends first (it shrank after its size was checked) is `corrupt` with `message`: no byte of the
+ * buffer is left as it was before.
+ */
+async function readFully(
+	handle: FileHandle,
+	buffer: Buffer,
+	offset: number,
+	length: number,
+	position: number,
+	message: string,
+): Promise<void> {
+	let done = 0;
+	while (done < length) {
+		const { bytesRead } = await handle.read(buffer, offset + done, length - done, position + done);
+		if (bytesRead === 0) throw new SnapshotError({ code: "corrupt", message, retryable: false });
+		done += bytesRead;
+	}
+}
+
+/** The error for a bdiff range that ends before the file does. */
+const BDIFF_RANGE_EOF = "Unexpected EOF reading bdiff range.";
+
+/**
  * Runs `fn` over `items` with at most `concurrency` promises in flight, preserving input order. After the first failure,
  * or once `signal` aborts, it starts no new item and rejects with that failure only when the items in flight have
  * settled, so a caller's cleanup (removing a temporary folder, closing a store) never races an item still running. It
@@ -91,8 +115,8 @@ export async function readBdiffHeader(filePath: string): Promise<ParsedBdiffHead
 		if (st.size < HEADER_FIXED_BYTES) {
 			throw new SnapshotError({ code: "corrupt", message: `bdiff "${filePath}" is truncated.`, retryable: false });
 		}
-		const prefix = Buffer.allocUnsafe(HEADER_FIXED_BYTES);
-		await handle.read(prefix, 0, HEADER_FIXED_BYTES, 0);
+		const prefix = Buffer.alloc(HEADER_FIXED_BYTES);
+		await readFully(handle, prefix, 0, HEADER_FIXED_BYTES, 0, `bdiff "${filePath}" is truncated.`);
 		if (!prefix.subarray(0, 8).equals(BDIFF_MAGIC)) {
 			throw new SnapshotError({
 				code: "corrupt",
@@ -119,8 +143,8 @@ export async function readBdiffHeader(filePath: string): Promise<ParsedBdiffHead
 		let totalDiffBytes = 0;
 		let prevEnd = 0;
 		if (rangeCount > 0) {
-			const table = Buffer.allocUnsafe(rangeCount * 16);
-			await handle.read(table, 0, table.byteLength, HEADER_FIXED_BYTES);
+			const table = Buffer.alloc(rangeCount * 16);
+			await readFully(handle, table, 0, table.byteLength, HEADER_FIXED_BYTES, `bdiff "${filePath}" is truncated.`);
 			for (let i = 0; i < rangeCount; i += 1) {
 				const offset = Number(table.readBigUInt64LE(i * 16));
 				const length = Number(table.readBigUInt64LE(i * 16 + 8));
@@ -241,26 +265,10 @@ export async function splitBdiffIntoAlignedChunks(
 			options.concurrency ?? 16,
 			async ([bucket, slices]): Promise<MaterializedBdiffChunk> => {
 				const rawBytes = slices.reduce((sum, s) => sum + s.range.length, 0);
-				const rawBuf = Buffer.allocUnsafe(rawBytes);
+				const rawBuf = Buffer.alloc(rawBytes);
 				let dstPos = 0;
 				for (const s of slices) {
-					let readTotal = 0;
-					while (readTotal < s.range.length) {
-						const { bytesRead } = await handle.read(
-							rawBuf,
-							dstPos + readTotal,
-							s.range.length - readTotal,
-							s.srcFileOffset + readTotal,
-						);
-						if (bytesRead === 0) {
-							throw new SnapshotError({
-								code: "corrupt",
-								message: "Unexpected EOF reading bdiff range.",
-								retryable: false,
-							});
-						}
-						readTotal += bytesRead;
-					}
+					await readFully(handle, rawBuf, dstPos, s.range.length, s.srcFileOffset, BDIFF_RANGE_EOF);
 					dstPos += s.range.length;
 				}
 
@@ -365,22 +373,12 @@ export async function materializeSingleChunkFromBdiff(
 			rem -= take;
 		}
 	}
-	const rawBuf = Buffer.allocUnsafe(chunk.rawBytes);
+	const rawBuf = Buffer.alloc(chunk.rawBytes);
 	const handle = await open(rawBdiffPath, "r");
 	try {
 		let dstPos = 0;
 		for (const s of slices) {
-			let readTotal = 0;
-			while (readTotal < s.range.length) {
-				const { bytesRead } = await handle.read(
-					rawBuf,
-					dstPos + readTotal,
-					s.range.length - readTotal,
-					s.srcFileOffset + readTotal,
-				);
-				if (bytesRead === 0) break;
-				readTotal += bytesRead;
-			}
+			await readFully(handle, rawBuf, dstPos, s.range.length, s.srcFileOffset, BDIFF_RANGE_EOF);
 			dstPos += s.range.length;
 		}
 	} finally {

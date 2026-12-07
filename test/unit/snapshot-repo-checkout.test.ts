@@ -18,6 +18,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { prepareSnapshotBase, type SnapshotMountController } from "@bastani/atomic";
 import { afterEach, describe, test } from "vitest";
+import { sanitizeBaseRepoUrl } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import {
 	checkoutBaseRepository,
 	findPathCollisions,
@@ -381,6 +382,210 @@ describe("prepared base repository checkout", () => {
 			);
 			assert.equal(git(dir, repo.env, ["status", "--porcelain"]), "");
 		}
+	});
+});
+
+describe("what a base checkout says when it can't fetch", () => {
+	/** The message a checkout of `repoUrl`, shown as `originUrl`, is refused with. */
+	async function fetchRefusal(
+		repoUrl: string,
+		originUrl: string | undefined,
+		env = gitEnv(makeTempDir("atomic-fetch-")),
+	) {
+		try {
+			await checkoutBaseRepository({ dir: emptyMountedVolume(), repoUrl, originUrl, env });
+		} catch (error) {
+			assert.ok(error instanceof SnapshotError, String(error));
+			assert.equal(error.code, "io");
+			return error.message;
+		}
+		assert.fail("expected the fetch to fail");
+	}
+	// Nothing listens on port 9 here, so Git fails at once with the URL in its message.
+	const unreachable = "https://127.0.0.1:9/team/repo.git";
+	const omitted = "git exited with 128; what Git printed isn't shown because the repository URL carries credentials";
+
+	test("from a URL that carries credentials shows none of what Git printed, and the URL without them", async () => {
+		for (const credentials of [
+			"https://user:s3cret-password@127.0.0.1:9/team/repo.git",
+			`${unreachable}?sig=s3cret-sig`,
+			`${unreachable}?sig=s3cret%2Fsig%3D%3D&sv=2025`,
+			`${unreachable}?code=s3cret-code&ref=main`,
+			`${unreachable}#s3cret-fragment`,
+		]) {
+			assert.equal(
+				await fetchRefusal(credentials, `${unreachable}?code=s3cret-code&ref=main`),
+				`Failed to fetch base repository "${unreachable}": ${omitted}`,
+				credentials,
+			);
+			assert.equal(
+				await fetchRefusal(credentials, undefined),
+				`Failed to fetch base repository (URL not shown): ${omitted}`,
+				credentials,
+			);
+		}
+	});
+
+	test("preparing a base from that repository through the SDK reports the same refusal, without the token", async () => {
+		const root = makeTempDir("atomic-fetch-sdk-");
+		const storeDir = join(root, "store");
+		mkdirSync(storeDir);
+		const controller: SnapshotMountController = {
+			async createImage({ imagePath, sizeBytes }) {
+				writeFileSync(imagePath, "");
+				truncateSync(imagePath, sizeBytes);
+			},
+			async mount({ mountPoint }) {
+				mkdirSync(mountPoint, { recursive: true });
+			},
+			async unmount() {},
+		};
+		await assert.rejects(
+			prepareSnapshotBase({
+				repoUrl: `https://user:s3cret-password@127.0.0.1:9/team/repo.git?sig=s3cret-sig&code=s3cret-code`,
+				imageSizeBytes: 4 * 1024 * 1024,
+				snapshots: {
+					on: true,
+					storage: pathToFileURL(storeDir).href,
+					baseCacheDir: join(root, "bases"),
+					imageDir: join(root, "images"),
+					mountController: controller,
+				},
+				env: gitEnv(root),
+			}),
+			(error: unknown) => {
+				assert.ok(error instanceof Error);
+				assert.equal((error as { code?: string }).code, "io");
+				assert.equal(error.message, `Failed to fetch base repository "${unreachable}": ${omitted}`);
+				assert.doesNotMatch(JSON.stringify(error), /s3cret/u);
+				return true;
+			},
+		);
+	});
+
+	/** A Git that fails `ls-remote` with `stderr`, and does everything else without a word. */
+	function fakeGitFailingWith(stderr: string): NodeJS.ProcessEnv {
+		const root = makeTempDir("atomic-fake-git-");
+		const bin = join(root, "bin");
+		mkdirSync(bin);
+		writeFileSync(join(root, "stderr.txt"), stderr);
+		writeFileSync(
+			join(bin, "git"),
+			`#!/bin/sh\nfor arg; do if [ "$arg" = ls-remote ]; then cat '${join(root, "stderr.txt")}' >&2; exit 128; fi; done\nexit 0\n`,
+			{ mode: 0o755 },
+		);
+		return { ...gitEnv(root), PATH: `${bin}:${process.env.PATH ?? ""}` };
+	}
+
+	test.skipIf(process.platform === "win32")(
+		"from a URL that carries credentials leaves out even a server's text that names no URL",
+		async () => {
+			const env = fakeGitFailingWith(
+				"fatal: protocol error: bad line length character: s3cr\nremote: token s3cret-remote is not valid\n",
+			);
+			assert.equal(
+				await fetchRefusal(`${unreachable}?sig=s3cret-sig`, unreachable, env),
+				`Failed to fetch base repository "${unreachable}": ${omitted}`,
+			);
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"from a URL without credentials shows Git's message, with the repository's URL as recorded",
+		async () => {
+			const env = fakeGitFailingWith(
+				`remote: repository moved\nfatal: unable to access '${unreachable}/': The requested URL returned error: 301\n`,
+			);
+			assert.equal(
+				await fetchRefusal(unreachable, unreachable, env),
+				`Failed to fetch base repository "${unreachable}": remote: repository moved fatal: unable to access '${unreachable}': The requested URL returned error: 301`,
+			);
+		},
+	);
+
+	test("treats a remote helper's transport::address spelling, and a query on user@host:path, as carrying credentials", async () => {
+		for (const [repoUrl, heading] of [
+			["https::https://user:s3cret-password@127.0.0.1:9/team/repo.git?sig=s3cret-sig", "(URL not shown)"],
+			["https::https://127.0.0.1:9/team/repo.git?sig=s3cret-sig", "(URL not shown)"],
+			["git@127.0.0.1:team/repo.git?token=s3cret-token", '"git@127.0.0.1:team/repo.git"'],
+		] as const) {
+			// The URL recorded as origin is the one the base records: what sanitizeBaseRepoUrl keeps of it.
+			const shown = await fetchRefusal(repoUrl, sanitizeBaseRepoUrl(repoUrl), {
+				...gitEnv(makeTempDir("atomic-fetch-helper-")),
+				GIT_SSH_COMMAND: "false",
+			});
+			assert.match(
+				shown,
+				new RegExp(
+					`^Failed to fetch base repository ${heading.replace(/[()]/gu, "\\$&")}: git exited with \\d+; what Git printed isn't shown because the repository URL carries credentials$`,
+					"u",
+				),
+				repoUrl,
+			);
+			assert.doesNotMatch(shown, /s3cret/u, repoUrl);
+		}
+	});
+
+	test("refuses a URL or ref with a control character without quoting it, before running Git", async () => {
+		for (const [repoUrl, ref, message] of [
+			[
+				"https://user:s3cret-password@127.0.0.1:9/team/repo.git?sig=s3cret\u0000x",
+				undefined,
+				"The base repository URL holds a control character, such as a line break, which Git can't take.",
+			],
+			[
+				"https://user:s3cret-password@127.0.0.1:9/team/repo.git\nx",
+				undefined,
+				"The base repository URL holds a control character, such as a line break, which Git can't take.",
+			],
+			[
+				unreachable,
+				"main\u0000s3cret",
+				"The base ref holds a control character, such as a line break, which Git can't take.",
+			],
+		] as const) {
+			const dir = emptyMountedVolume();
+			try {
+				await checkoutBaseRepository({ dir, repoUrl, originUrl: undefined, ...(ref ? { ref } : {}) });
+				assert.fail("expected a refusal");
+			} catch (error) {
+				assert.ok(error instanceof SnapshotError, String(error));
+				assert.equal(error.code, "invalid-setting");
+				assert.equal(error.message, message);
+				assert.equal(error.cause, undefined);
+				assert.doesNotMatch(JSON.stringify(error), /s3cret/u);
+			}
+			assert.equal(existsSync(join(dir, ".git")), false, "Git never ran");
+		}
+	});
+
+	test("from a URL that carries credentials, says Git isn't installed without the command that holds them", async () => {
+		const root = makeTempDir("atomic-fetch-no-git-");
+		const env = { ...gitEnv(root), PATH: join(root, "no-such-bin") };
+		try {
+			await checkoutBaseRepository({
+				dir: emptyMountedVolume(),
+				repoUrl: `${unreachable}?sig=s3cret-sig`,
+				originUrl: unreachable,
+				env,
+			});
+			assert.fail("expected a refusal");
+		} catch (error) {
+			assert.ok(error instanceof SnapshotError, String(error));
+			assert.equal(error.code, "missing-tool");
+			assert.match(error.message, /\bgit\b/u);
+			assert.equal(error.cause, undefined);
+			assert.doesNotMatch(JSON.stringify(error), /s3cret/u);
+		}
+	});
+
+	test("keeps the first three lines Git printed that hold anything, so its advice is not cut off", async () => {
+		const missing = join(makeTempDir("atomic-fetch-missing-"), "missing.git");
+		const shown = await fetchRefusal(missing, missing);
+		assert.equal(
+			shown,
+			`Failed to fetch base repository "${missing}": fatal: '${missing}' does not appear to be a git repository fatal: Could not read from remote repository. Please make sure you have the correct access rights`,
+		);
 	});
 });
 

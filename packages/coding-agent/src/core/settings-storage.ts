@@ -1,4 +1,5 @@
 import { promisify } from "node:util";
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { randomUUID } from "crypto";
 import {
 	chmodSync,
@@ -84,6 +85,14 @@ export class SettingsFileChangedError extends Error {
 /** The content a save read from a settings file: `undefined` when the file did not exist. */
 export interface SettingsFileExpectation {
 	readonly content: string | undefined;
+}
+
+/**
+ * How a settings file's folder is made when missing: the agent directory (global settings) is requested with mode 700,
+ * so a shell with umask 002 doesn't make it writable by the group, as `main` makes it; a project's folder as before.
+ */
+function privateAgentFolder(scope: SettingsScope): { recursive: true; mode?: number } {
+	return scope === "global" ? { recursive: true, mode: 0o700 } : { recursive: true };
 }
 
 function contentIfPresent(path: string): string | undefined {
@@ -390,7 +399,7 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 			stuck: (error) => error as Error,
 			contended: (error, waitedMs) =>
 				Object.assign(
-					new Error(`Other processes kept saving ${path} for ${Math.round(waitedMs / 1000)} s`, {
+					new Error(`Other processes kept saving ${path} for ${formatDurationText(waitedMs)}`, {
 						cause: error,
 					}),
 					{
@@ -561,7 +570,7 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 				const next = fn(current);
 				if (next === undefined) break;
 				// Only create directory when we actually need to write.
-				mkdirSync(dir, { recursive: true });
+				mkdirSync(dir, privateAgentFolder(scope));
 				if (!release) {
 					release = this.acquireLockSyncWithRetry(path);
 				}
@@ -596,7 +605,7 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 					const expected = { content: await this.primaryContentReadAsync(path, readPaths) };
 					const next = fn(current);
 					if (next === undefined) break;
-					await mkdir(dir, { recursive: true });
+					await mkdir(dir, privateAgentFolder(scope));
 					if (!release) {
 						release = await this.acquireLockWithRetry(path);
 					}
@@ -618,7 +627,7 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 
 	withPrimaryWriteLock(scope: SettingsScope, fn: (currentPrimary: string | undefined) => string | undefined): void {
 		const path = scope === "global" ? this.globalSettingsPath : this.projectSettingsPath;
-		mkdirSync(dirname(path), { recursive: true });
+		mkdirSync(dirname(path), privateAgentFolder(scope));
 
 		const release = this.acquireLockSyncWithRetry(path);
 		try {
@@ -676,7 +685,7 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 		fn: (currentPrimary: string | undefined) => string | undefined,
 	): Promise<void> {
 		const path = scope === "global" ? this.globalSettingsPath : this.projectSettingsPath;
-		await mkdir(dirname(path), { recursive: true });
+		await mkdir(dirname(path), privateAgentFolder(scope));
 
 		await inLockTurn(path, async () => {
 			const release = await this.acquireLockWithRetry(path);

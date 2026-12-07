@@ -1,3 +1,4 @@
+import { mkdir } from "node:fs/promises";
 import type { ThinkingLevel } from "@bastani/atomic-agent-core";
 import { drainPendingOAuthRotations, normalizeProviderId } from "@bastani/atomic-ai";
 import { setCapabilityOverrides } from "@bastani/atomic-tui";
@@ -71,7 +72,7 @@ import {
 } from "./core/session-storage.js";
 import { deduplicateDiagnostics } from "./core/settings-diagnostics.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
-import { type BlockdiffEngine, setCliSnapshotFlags } from "./core/snapshots/index.js";
+import { setCliSnapshotFlags } from "./core/snapshots/index.js";
 import { recordStartupThinkingLevel, savedConversationThinkingLevel } from "./core/startup-thinking-level.ts";
 import { isTeamProfileError, StorageConfigError } from "./core/storage/errors.js";
 import { takeStorageAdoptionNotice } from "./core/storage/file-identity.js";
@@ -82,6 +83,7 @@ import {
 	selectProcessStorage,
 	setCliStorageSelection,
 } from "./core/storage/process-selection.js";
+import { takeStorageCleanupNotices } from "./core/storage/storage-cleanup-notice.js";
 import { endTimingSpan, printTimings, resetTimings, startTimingSpan, time } from "./core/timings.ts";
 import { hasProjectTrustInputs, hasProjectTrustInputsAsync, ProjectTrustStore } from "./core/trust-manager.ts";
 import { isUnknownModel } from "./core/unknown-model.ts";
@@ -407,7 +409,6 @@ export async function main(argv: string[], options?: MainOptions) {
 			? { baseCredentialFile: parsed.snapshotsBaseCredentialFile }
 			: {}),
 		...(parsed.snapshotsChain !== undefined ? { chain: parsed.snapshotsChain } : {}),
-		...(parsed.snapshotsEngine !== undefined ? { engine: parsed.snapshotsEngine as BlockdiffEngine } : {}),
 	});
 	if (engineEnv.child === "1" && engineEnv.apiKey) parsed.apiKey = engineEnv.apiKey;
 	if (parsed.diagnostics.length > 0) {
@@ -482,6 +483,12 @@ export async function main(argv: string[], options?: MainOptions) {
 	validateForkFlags(parsed);
 	validateSessionIdFlags(parsed);
 
+	// Before a session's startup writes to it, Atomic's folder, and the folder above it, are requested with mode 700, so
+	// a shell with umask 002, Ubuntu's default, doesn't make them writable by the group: `atomic storage cleanup` refuses
+	// a store in a folder another account could change. A folder that is there keeps its mode, and one that can't be
+	// made is left to the code that writes to it, as before. Help and the model list only print, so they make nothing.
+	if (!parsed.help && parsed.listModels === undefined && !usageCommand)
+		await mkdir(agentDir, { recursive: true, mode: 0o700 }).catch(() => undefined);
 	const projectTrustStore = new ProjectTrustStore(agentDir);
 	const startupHasTrustInputs = hasProjectTrustInputs(cwd);
 	const startupStoredProjectTrust = startupHasTrustInputs ? projectTrustStore.get(cwd) : null;
@@ -1648,11 +1655,13 @@ export async function main(argv: string[], options?: MainOptions) {
 	const storageWarning = await sharedStorageWarning;
 	const storageAdoptionNotice =
 		engineEnv.child === "1" ? undefined : takeStorageAdoptionNotice(agentDir, startupSettingsManager.getSettings());
+	const storageCleanupNotices = engineEnv.child === "1" ? [] : takeStorageCleanupNotices(agentDir);
 	const startupDiagnostics = deduplicateDiagnostics([
 		...startupSettingsDiagnostics,
 		...startupResumeDiagnostics(appMode, worktreeRestoreDiagnostics, engineEnv.child === "1"),
 		...runtime.diagnostics,
 		...(storageAdoptionNotice === undefined ? [] : [{ type: "info" as const, message: storageAdoptionNotice }]),
+		...storageCleanupNotices.map((message) => ({ type: "info" as const, message })),
 		...(storageWarning === undefined ? [] : [{ type: "warning" as const, message: storageWarning }]),
 	]);
 	const hasRuntimeErrors = runtime.diagnostics.some((diagnostic) => diagnostic.type === "error");

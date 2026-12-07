@@ -205,12 +205,23 @@ Fires when a session starts, reloads, switches, or forks:
 ```typescript
 atomic.on("session_start", async (event, ctx) => {
   // event.reason - "startup" | "reload" | "new" | "resume" | "fork"
-  // event.previousSessionId - present for "new", "resume", and "fork"
+  // event.previousSessionId - present when the session replaced another one
+  //   in this process ("new", "fork", and "resume" from /resume)
   // event.engineRestart - true only when a crashed interactive worker
   //   process restarted
   ctx.ui.notify(`Session: ${ctx.sessionManager.getSessionId()}`, "info");
 });
 ```
+
+The `reason` values mean the following:
+
+| `reason` | When it fires |
+| --- | --- |
+| `startup` | Atomic starts with a new session, or with a saved session whose worktree wasn't restored from a snapshot. |
+| `reload` | `/reload` rebuilds the extension runtime. |
+| `new` | `/new` replaces the session. |
+| `resume` | `/resume` switches to a saved session, or a session opens and Atomic restores its worktree from a [worktree snapshot](/worktree-snapshots#start-programs-again-after-a-wake). Programs that were running before don't survive either, so start dev servers and watchers again here. |
+| `fork` | `/fork` or `/clone` creates a session from this one. |
 
 If a handler throws, interactive mode shows the error with the extension's path and keeps the session open; print mode, Remote Procedure Call (RPC) mode, and SDK sessions fail startup instead. See [Error handling](/extensions/api-reference#error-handling).
 

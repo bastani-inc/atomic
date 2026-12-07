@@ -46,7 +46,7 @@ import {
 } from "./image-platform.js";
 import { sweepStalePidTempEntries, tempOwnerName } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
-import { checkoutBaseRepository } from "./repo-checkout.js";
+import { checkoutBaseRepository, displayedRepoUrl } from "./repo-checkout.js";
 import {
 	type BlockdiffImageBaseRef,
 	baseMetadataObjectKey,
@@ -502,6 +502,11 @@ export function sanitizeBaseRepoUrl(rawUrl: string | undefined): string | undefi
 		return parsed.toString().replace(/\/$/u, "");
 	}
 	return trimmed.includes("@") ? undefined : trimmed;
+}
+
+/** What a message may show of the base repository URL `rawUrl`: without credentials, query or fragment. */
+export function displayedBaseRepoUrl(rawUrl: string | undefined): string | undefined {
+	return displayedRepoUrl(sanitizeBaseRepoUrl(rawUrl));
 }
 
 /** Loads and validates a `BlockdiffImageBaseRef` from `bases/<baseId>.json` in storage. */

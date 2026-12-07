@@ -13,6 +13,7 @@
  *   `unreachable` error instead of `credentials-missing`.
  */
 
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { SNAPSHOT_CLOUD_STORAGE_DOCS_URL, SnapshotStoreError } from "./errors.js";
 import { createRequestAbortScope, isTransientNetworkError, sleepAbortable } from "./retry.js";
 
@@ -229,7 +230,7 @@ export class AmbientTokenSource<T> {
 		return new SnapshotStoreError({
 			code: "unreachable",
 			storageUrl,
-			summary: `The ${cloud} token request for ${storageUrl} timed out after ${timeoutMs} ms`,
+			summary: `The ${cloud} token request for ${storageUrl} timed out after ${formatDurationText(timeoutMs)}`,
 			hint: `Atomic retries automatically. If this keeps happening, check that this machine can reach its identity endpoint${this.options.reachHint ?? ""}, or raise snapshots.tuning.requestTimeoutMs.`,
 			retryable: true,
 			cause: error,

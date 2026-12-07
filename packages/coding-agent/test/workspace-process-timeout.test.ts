@@ -184,7 +184,7 @@ test("a late workspace timeout reports its actual monotonic duration rounded up 
 	assert.equal(settled.status, "rejected");
 	assert.ok(settled.reason instanceof WorkspaceTimeoutError);
 	assert.equal(settled.reason.elapsedMs, 151);
-	assert.match(settled.reason.message, /ran 151ms/u);
+	assert.match(settled.reason.message, /ran 151 milliseconds during clone, limit 100 milliseconds/u);
 });
 
 test("workspace timeouts larger than a native timer delay keep their full budget (#5332)", async () => {

@@ -117,6 +117,10 @@ const SELF_CONTAINED_BUILTIN_PLUGINS: Bun.BunPlugin[] = [
 			build.onResolve({ filter: /^atomic-builtin:wait-args$/ }, () => ({
 				path: join(packageRoot, "src/core/tools/wait-args.ts"),
 			}));
+			// The duration formatter keeps no state, so each builtin carries its own copy instead of a host import.
+			build.onResolve({ filter: /^@bastani\/atomic-ai\/utils\/durations\/text$/ }, () => ({
+				path: join(packagesRoot, "ai/src/utils/durations/text.ts"),
+			}));
 			build.onLoad({ filter: /[\\/]builtin[\\/](?:intercom|subagents)[\\/].+\.ts$/u }, ({ path }) => ({
 				loader: "ts",
 				contents: inlineBuiltinWaitImports(readFileSync(path, "utf8")),

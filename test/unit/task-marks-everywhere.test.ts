@@ -462,7 +462,7 @@ test("a task its execution timeout stopped reads with the stopped mark in its no
 	const timedOut: TaskResult = { kind: "cancelled", cause: "execution-timeout", executionTimeoutMs: 12_345 };
 	const subagent = agent("timeout-agent", settled(timedOut));
 	markOf("timed out: agent notice", noticeRows(subagent, timedOut), /worker/, STOPPED);
-	assert.match(stripVTControlCharacters(noticeRows(subagent, timedOut).join("\n")), /timed out after 12\.345 seconds/);
+	assert.match(stripVTControlCharacters(noticeRows(subagent, timedOut).join("\n")), /timed out after 12 seconds/);
 	const shell: TaskRecord = {
 		...taskRecord("timeout-shell", "command"),
 		title: "sleep 60",

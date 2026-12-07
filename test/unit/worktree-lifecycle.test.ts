@@ -352,7 +352,7 @@ unixTest("worktree setup hooks settle on timeout when a background grandchild ho
 					}),
 					2_000,
 				),
-			/worktree setup hook timed out after 150ms/,
+			/worktree setup hook timed out after 150 milliseconds/,
 		);
 		await waitForProcessExit(Number(readFileSync(pidFile, "utf8").trim()));
 	} finally {

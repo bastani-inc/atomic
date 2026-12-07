@@ -146,17 +146,26 @@ async function expandedRows(taskId: TaskId, options: TaskCompletionMessageOption
 	}
 }
 
-/** A settled child's transcript, as its runner keeps it, bound to a task whose inherited history ends at `throughId`. */
-async function boundTask(host: AgentTaskHost, settled: TaskTranscriptSource, throughId: string) {
+/**
+ * A settled child's transcript, as its runner keeps it, bound to a task whose inherited history ends at `throughId`.
+ * With `whole`, the binding reads its whole history with it and names no end of its run: a source whose history goes on
+ * after its runner settled reads it through the session's end.
+ */
+async function boundTask(
+	host: AgentTaskHost,
+	settled: TaskTranscriptSource,
+	throughId: string,
+	whole?: () => Promise<ReturnType<TaskTranscriptSource["getEntries"]>>,
+) {
 	let loads = 0;
 	// A wrapper binding, as a foreground launch binds the runner's source; it counts whole-history reads.
 	const counted: TaskTranscriptSource = withTaskTranscriptArchive(
 		{
 			getSessionId: () => settled.getSessionId(),
 			getEntries: () => settled.getEntries(),
-			loadHistory: () => {
+			loadHistory: async () => {
 				loads++;
-				return settled.loadHistory!();
+				return whole ? { entries: await whole() } : settled.loadHistory!();
 			},
 			...(settled.readHistory ? { readHistory: settled.readHistory.bind(settled) } : {}),
 			...(settled.readHistoryChunks ? { readHistoryChunks: settled.readHistoryChunks.bind(settled) } : {}),
@@ -244,7 +253,16 @@ test.each(backends)(
 			} finally {
 				if (!shared) await saved.getSessionStore().close();
 			}
-			const task = await boundTask(host, settled, inheritedThrough);
+			const task = await boundTask(host, settled, inheritedThrough, async () => {
+				// The history appended after the runner settled is this task's own, read through the session's end.
+				if (shared && manager) return [...(await shared.load(manager.getSessionId())).entries];
+				const reopened = await SessionManager.open(child.sessionFile!);
+				try {
+					return [...(await reopened.getSessionStore().load(reopened.getSessionId())).entries];
+				} finally {
+					await reopened.getSessionStore().close();
+				}
+			});
 
 			// What a whole read shows, as the card read it before.
 			const whole = await expandedRows(task.taskId, {

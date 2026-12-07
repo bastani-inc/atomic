@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { type Component, mapSelectionRow, type SelectionRows } from "@bastani/atomic-tui";
+import type { Component, SelectionRows } from "@bastani/atomic-tui";
+import { mapSelectionRow } from "@bastani/atomic-tui/dist/selection-rows/index.js";
 import { describe, test } from "vitest";
 import { ScrollableComponentViewport } from "../../packages/coding-agent/src/modes/interactive/components/index.js";
 

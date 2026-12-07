@@ -104,7 +104,6 @@ Sessions default to `~/.atomic/workflows/journal.sqlite`. With a custom `ATOMIC_
 | `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE` | None | Path to a host-rotated JSON file holding prefix-scoped snapshot credentials (`azure-sas`, `aws-session`, or `gcs-token`). Disables the ambient cloud credential chain when set |
 | `ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE` | None | Path to a host-rotated JSON credential file for `snapshots.baseStorage` when base storage uses a separate credential from `snapshots.storage` |
 | `ATOMIC_SNAPSHOTS_CHAIN` | None | Snapshot chain identifier for worktrees shared across multiple sessions (overrides session-ID and local-marker defaults) |
-| `ATOMIC_SNAPSHOTS_ENGINE` | None | Diff engine override (`auto`, `metadata-only`, or `content`) |
 | `ATOMIC_SNAPSHOTS_COMPRESSION` | None | Per-chunk compression override (`zstd` default or `none`) |
 | `ATOMIC_SNAPSHOTS_BASE_CACHE_DIR` | None | Local directory for verified read-only prepared base images (default `snapshot-bases` in the agent directory, which is `~/.atomic/agent/snapshot-bases` unless `ATOMIC_CODING_AGENT_DIR` moves it) |
 | `ATOMIC_SNAPSHOTS_IMAGE_DIR` | None | Local directory for active sparse worktree disk images and local chain and restore markers (default `snapshot-images` in the agent directory, which is `~/.atomic/agent/snapshot-images` unless `ATOMIC_CODING_AGENT_DIR` moves it) |

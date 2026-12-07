@@ -403,7 +403,7 @@ test("a broker that never answers its routing state fails the launch with broker
 	assert.equal(error.timeoutMs, CONFIGURED_STARTUP_TIMEOUT_MS);
 	assert.equal(
 		error.message,
-		"The Intercom broker did not report its routing state within 12000 ms (broker_status), so this session cannot tell " +
+		"The Intercom broker did not report its routing state within 12 seconds (broker_status), so this session cannot tell " +
 			"whether it routes across machines (broker-routing-timeout). Run `atomic intercom restart` to replace the broker, then retry.",
 	);
 	assert.deepEqual(broker.requests, { broker_status: 1, register: 0 });

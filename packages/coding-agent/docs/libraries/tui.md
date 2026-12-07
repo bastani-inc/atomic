@@ -339,39 +339,23 @@ A component that keeps its own scroll position and draws only the rows in view h
 | `changes(version)` | How the document changed from `version` to this one, one list of `{ at, remove, insert }` changes per version, or `undefined` when the component can't say. A selection whose rows can't be mapped ends. |
 | `read(from, to)` | Document rows `from` through `to`, as the text columns draw them, for copying rows not drawn now. Returns the rows, a promise of them, or `undefined` when the component can't draw them. |
 
-The following helpers build and forward selection rows:
+Increase `version` whenever rows are renumbered (rows inserted or removed above others, a new document, another width), and never reuse a number. `changes(version)` returns the changes since `version`, or `undefined` once your component no longer knows them; the selection then ends instead of marking other text.
 
-| Helper | Description |
-| --- | --- |
-| `SelectionRowVersions` | Records each render's changes (`record()`, or `reset()` for a new document) and answers `changes()`. |
-| `segmentRowChanges(previous, next)` | Computes the changes between two lists of `{ id, rows }` items, such as transcript entries, so a selection keeps an item's rows when items are added or removed around it. |
-| `lineRowChanges(previous, next)` | Computes the changes between two lists of rendered lines from the lines both begin and end with. |
-| `mapSelectionRow(row, steps)` | Returns where `row` is after `steps`, or `undefined` when a change removed it. |
-| `mapSelectionRange(from, to, steps)` | Returns where rows `from` through `to` are after `steps`, or `undefined` when a change removed a row of the range or put rows inside it. |
-| `stackSelectionRows(inner, top, length, x)` and `placeSelectionRows(inner, length, innerRow, x)` | Report a child's selection rows from a component that draws the child among rows of its own. |
-
-The following example shows a log view that scrolls its own lines and reports them:
+The following example shows a log view that scrolls its own lines and only adds lines at the end, so no line is ever renumbered:
 
 ```typescript
-import {
-  type Component,
-  lineRowChanges,
-  type SelectionRows,
-  SelectionRowVersions,
-  truncateToWidth,
-} from "@bastani/atomic-tui";
+import { type Component, type SelectionRows, truncateToWidth } from "@bastani/atomic-tui";
 
 class LogView implements Component {
   private lines: string[] = [];
   private top = 0;
   private width = 1;
   private readonly height = 10;
-  private readonly versions = new SelectionRowVersions();
+  // Lines are only added at the end: every line keeps its number, so the version never changes.
+  private readonly version = 0;
 
-  setLines(next: string[]): void {
-    // Lines added at the end keep the numbers of the lines before them.
-    this.versions.record(lineRowChanges(this.lines, next));
-    this.lines = next;
+  append(line: string): void {
+    this.lines.push(line);
   }
 
   scrollBy(rows: number): void {
@@ -387,11 +371,11 @@ class LogView implements Component {
     const lines = this.lines;
     const shown = Math.min(this.height, lines.length - this.top);
     return {
-      version: this.versions.version,
+      version: this.version,
       rows: Array.from({ length: shown }, (_, row) => this.top + row),
       x: 0,
       width: this.width,
-      changes: (version) => this.versions.changes(version),
+      changes: (version) => (version === this.version ? [] : undefined),
       read: (from, to) => lines.slice(from, to + 1).map((line) => truncateToWidth(line, this.width)),
     };
   }

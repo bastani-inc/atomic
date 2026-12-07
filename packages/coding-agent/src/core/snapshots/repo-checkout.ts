@@ -122,8 +122,83 @@ function pathCollisionError(groups: readonly string[][], rules: PathCollisionRul
  */
 const BASE_CHECKOUT_GIT_SETTINGS = ["-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "core.fsmonitor=false"];
 
+/** The first `count` lines of `text` that hold anything, trimmed and joined by spaces. */
 function firstLines(text: string, count = 3): string {
-	return text.trim().split(/\r?\n/u).slice(0, count).join(" ");
+	return text
+		.split(/\r?\n/u)
+		.map((line) => line.trim())
+		.filter((line) => line.length > 0)
+		.slice(0, count)
+		.join(" ");
+}
+
+/** A URL in a message: a scheme, `://`, and everything up to a space, a quote or an angle bracket. */
+const URL_IN_TEXT = /[a-z][a-z0-9+.-]*:\/\/[^\s'"<>`]+/giu;
+const HAS_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//iu;
+
+/** Where `url` points, without credentials, query, fragment or a final slash; `undefined` when it isn't a URL. */
+function urlLocation(url: string): string | undefined {
+	try {
+		const parsed = new URL(url);
+		return `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/+$/u, "")}`;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * What a message may show of the repository URL `origin` (already without credentials): the URL without its query or
+ * fragment, which may still carry a token under a name no filter knows. `undefined` when it can't be shown.
+ */
+export function displayedRepoUrl(origin: string | undefined): string | undefined {
+	if (origin === undefined) return undefined;
+	if (!HAS_SCHEME.test(origin)) {
+		// A remote helper's `transport::address` is a URL Git reads its own way; a path or `user@host:path` loses its query.
+		return origin.includes("::") ? undefined : origin.replace(/[?#].*$/su, "");
+	}
+	try {
+		const parsed = new URL(origin);
+		parsed.username = "";
+		parsed.password = "";
+		parsed.search = "";
+		parsed.hash = "";
+		return parsed.toString().replace(/\/$/u, "");
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Whether `repoUrl` may carry something secret. A URL does when it has a user name, a password, a query or a fragment;
+ * `user@host:path` when it has a query or a fragment; and anything else Git may read as a remote (a remote helper's
+ * `transport::address`, a password before `@`, a URL that doesn't parse) is taken to.
+ */
+function carriesCredentials(repoUrl: string): boolean {
+	if (HAS_SCHEME.test(repoUrl)) {
+		try {
+			const parsed = new URL(repoUrl);
+			return parsed.username !== "" || parsed.password !== "" || parsed.search !== "" || parsed.hash !== "";
+		} catch {
+			return true;
+		}
+	}
+	if (/^[^/:@\s]+@[^/:@\s]+:(?!\/\/)/u.test(repoUrl)) return /[?#]/u.test(repoUrl);
+	return /::|:\/\/|@|[?#]/u.test(repoUrl);
+}
+
+/** Whether `value` holds a character Git can't take in an argument, such as NUL or a line break. */
+const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/u;
+
+/**
+ * What a failed Git command printed, as an error may show it: its first lines, with every mention of the repository URL
+ * replaced by `shown`. Git names the URL its own way (without the credentials, with the query, maybe with a final
+ * slash), so any URL that points where `repoUrl` points is replaced whole.
+ */
+function gitOutputShown(text: string, repoUrl: string, shown: string): string {
+	const location = urlLocation(repoUrl);
+	return firstLines(text.split(repoUrl).join(shown)).replace(URL_IN_TEXT, (found) =>
+		location !== undefined && urlLocation(found) === location ? shown : found,
+	);
 }
 
 /**
@@ -137,20 +212,42 @@ export async function checkoutBaseRepository(
 ): Promise<{ readonly head: string | undefined; readonly branch: string | undefined }> {
 	const env: NodeJS.ProcessEnv = { ...(options.env ?? process.env), GIT_TERMINAL_PROMPT: "0" };
 	const fetchEnv: NodeJS.ProcessEnv = { ...env, GIT_REFLOG_ACTION: "fetch origin" };
-	const shownUrl = options.originUrl ?? "the base repository URL";
-	const redact = (text: string): string => text.split(options.repoUrl).join(shownUrl);
+	const displayedUrl = displayedRepoUrl(options.originUrl);
+	const credentialed = carriesCredentials(options.repoUrl);
+	/** Why a Git command failed. What a command that talked to the remote printed can hold anything the remote sent. */
+	const detail = (res: CommandResult, fromRemote: boolean): string =>
+		fromRemote && credentialed
+			? `git exited with ${res.exitCode}; what Git printed isn't shown because the repository URL carries credentials`
+			: gitOutputShown(res.stderr || res.stdout, options.repoUrl, displayedUrl ?? "the base repository URL") ||
+				`git exited with ${res.exitCode}`;
 	const git = (args: readonly string[], gitEnv = env): Promise<CommandResult> =>
 		runCommandAsync("git", [...BASE_CHECKOUT_GIT_SETTINGS, ...args], {
 			cwd: options.dir,
 			env: gitEnv,
 			signal: options.signal,
+		}).catch((error: unknown) => {
+			// A command that never started carries its arguments, which hold the URL and its credentials.
+			if (!credentialed || options.signal?.aborted) throw error;
+			if (error instanceof SnapshotError && error.code === "missing-tool") {
+				throw new SnapshotError({ code: error.code, message: error.message, retryable: error.retryable });
+			}
+			throw new SnapshotError({
+				code: "io",
+				message: "Git didn't start; the command isn't shown because the repository URL carries credentials.",
+				retryable: false,
+			});
 		});
-	const gitOrThrow = async (args: readonly string[], what: string, gitEnv = env): Promise<CommandResult> => {
+	const gitOrThrow = async (
+		args: readonly string[],
+		what: string,
+		gitEnv = env,
+		fromRemote = false,
+	): Promise<CommandResult> => {
 		const res = await git(args, gitEnv);
 		if (res.exitCode !== 0) {
 			throw new SnapshotError({
 				code: "io",
-				message: `${what}: ${redact(firstLines(res.stderr || res.stdout)) || `git exited with ${res.exitCode}`}`,
+				message: `${what}: ${detail(res, fromRemote)}`,
 				retryable: false,
 			});
 		}
@@ -161,6 +258,20 @@ export async function checkoutBaseRepository(
 		return res.exitCode === 0 ? res.stdout.trim() || undefined : undefined;
 	};
 
+	if (CONTROL_CHARACTER.test(options.repoUrl) || CONTROL_CHARACTER.test(options.originUrl ?? "")) {
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message: "The base repository URL holds a control character, such as a line break, which Git can't take.",
+			retryable: false,
+		});
+	}
+	if (options.ref !== undefined && CONTROL_CHARACTER.test(options.ref)) {
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message: "The base ref holds a control character, such as a line break, which Git can't take.",
+			retryable: false,
+		});
+	}
 	if (options.ref?.startsWith("-")) {
 		throw new SnapshotError({
 			code: "invalid-setting",
@@ -176,16 +287,17 @@ export async function checkoutBaseRepository(
 		});
 	}
 
-	const fetchWhat = `Failed to fetch base repository ${options.originUrl ? `"${options.originUrl}"` : "(URL not shown)"}`;
+	const fetchWhat = `Failed to fetch base repository ${displayedUrl ? `"${displayedUrl}"` : "(URL not shown)"}`;
 	await gitOrThrow(["init", "--quiet"], `Failed to create the base repository in "${options.dir}"`);
 	if (options.originUrl) await gitOrThrow(["remote", "add", "origin", options.originUrl], fetchWhat);
-	const remoteHead = await gitOrThrow(["ls-remote", "--symref", options.repoUrl, "HEAD"], fetchWhat);
+	const remoteHead = await gitOrThrow(["ls-remote", "--symref", options.repoUrl, "HEAD"], fetchWhat, env, true);
 	const defaultBranch = remoteHead.stdout.match(/^ref: refs\/heads\/(\S+)\s+HEAD$/mu)?.[1];
 	const detachedRemoteHead = remoteHead.stdout.match(/^([0-9a-f]{40,64})\s+HEAD$/mu)?.[1];
 	await gitOrThrow(
 		["fetch", "--quiet", options.repoUrl, "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"],
 		fetchWhat,
 		fetchEnv,
+		true,
 	);
 
 	let branch: string | undefined;
@@ -207,7 +319,7 @@ export async function checkoutBaseRepository(
 		if (!commit) {
 			throw new SnapshotError({
 				code: "io",
-				message: `Base ref "${options.ref}" is not a branch, tag or commit of ${options.originUrl ? `"${options.originUrl}"` : "the base repository"}.`,
+				message: `Base ref "${options.ref}" is not a branch, tag or commit of ${displayedUrl ? `"${displayedUrl}"` : "the base repository"}.`,
 				retryable: false,
 			});
 		}

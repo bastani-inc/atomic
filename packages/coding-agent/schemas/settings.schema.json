@@ -209,24 +209,6 @@
           "type": "string",
           "description": "Optional snapshot chain identifier for worktrees shared across multiple sessions. Sessions default to the session ID; standalone CLI saves mint and record a per-worktree chain."
         },
-        "engine": {
-          "anyOf": [
-            {
-              "type": "string",
-              "const": "auto"
-            },
-            {
-              "type": "string",
-              "const": "metadata-only"
-            },
-            {
-              "type": "string",
-              "const": "content"
-            }
-          ],
-          "description": "Blockdiff capture engine selection (auto chooses the fastest engine supported by the filesystem).",
-          "default": "auto"
-        },
         "cacheDir": {
           "type": "string",
           "description": "Local read-through cache directory for verified snapshot objects (defaults to ~/.atomic/agent/snapshot-cache for cloud snapshot storage)."

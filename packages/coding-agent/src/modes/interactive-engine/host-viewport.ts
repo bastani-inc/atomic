@@ -1,5 +1,9 @@
-import type { SelectionRowChange, SelectionRowSegment, SelectionRows } from "@bastani/atomic-tui";
-import { nextSelectionVersion, segmentRowChanges } from "@bastani/atomic-tui/dist/selection-rows/index.js";
+import type { SelectionRowChange, SelectionRows } from "@bastani/atomic-tui";
+import {
+	nextSelectionVersion,
+	type SelectionRowSegment,
+	segmentRowChanges,
+} from "@bastani/atomic-tui/dist/selection-rows/index.js";
 import { paintScrollbar, SCROLLBAR_HIDE_DELAY_MS } from "../interactive/components/scrollbar.ts";
 import { type FrameHunk, frameChange } from "./frame-change.ts";
 

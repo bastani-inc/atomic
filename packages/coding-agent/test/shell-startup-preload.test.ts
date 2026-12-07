@@ -54,11 +54,11 @@ function reads(): number {
 	return existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean).length : 0;
 }
 
-function startupFiles(enabled = () => true): ShellStartupFiles {
+function startupFiles(enabled = () => true, cwd = sandbox): ShellStartupFiles {
 	return new ShellStartupFiles({
 		enabled,
 		tempDir: () => sessionTemp,
-		cwd: () => sandbox,
+		cwd: () => cwd,
 		env: async () => ({ HOME: home, PATH: "/usr/bin:/bin", TERM: "dumb", LANG: "C.UTF-8" }),
 	});
 }
@@ -67,7 +67,7 @@ function startupFiles(enabled = () => true): ShellStartupFiles {
 function whatACommandGets(setup: CommandShellSetup | undefined) {
 	const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin" };
 	setup?.applyEnvironment(env);
-	const replay = setup?.prefix?.match(/^\. '([^']+)'/)?.[1];
+	const replay = setup?.prefix?.match(/'([^']+)'/)?.[1];
 	return {
 		replay: replay === undefined ? undefined : readFileSync(replay, "utf8"),
 		path: env.PATH,
@@ -109,7 +109,9 @@ describe.runIf(process.platform !== "win32")("loading the startup files before t
 		await early.prepare("bash", undefined);
 		const waitedEarly = Date.now() - startedEarly;
 		await early.dispose();
-		const late = startupFiles();
+		const elsewhere = join(sandbox, "elsewhere");
+		mkdirSync(elsewhere);
+		const late = startupFiles(() => true, elsewhere);
 		const startedLate = Date.now();
 		await late.prepare("bash", undefined);
 		const waitedLate = Date.now() - startedLate;

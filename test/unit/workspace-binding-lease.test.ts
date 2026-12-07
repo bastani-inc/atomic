@@ -5,7 +5,10 @@ import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, test } from "vitest";
-import { StorageUnavailableError } from "../../packages/coding-agent/src/core/storage/errors.ts";
+import {
+	StorageUnavailableError,
+	StorageWriteLockTimeoutError,
+} from "../../packages/coding-agent/src/core/storage/errors.ts";
 import {
 	acquireWorkspaceWriterLease,
 	isRetryableWorkspaceError,
@@ -227,8 +230,8 @@ describe("workspace writer lease (#3109)", () => {
 			assert.equal(error.fields.holder, "an in-flight lease transaction");
 			assert.equal(error.fields.holderPid, null);
 			assert.equal(error.fields.holderHost, null);
-			assert.ok(error.cause instanceof StorageUnavailableError, "the storage failure is kept as the cause");
-			const waited = Number(/gave up after (\d+) ms/.exec(String((error.cause as Error).message))?.[1]);
+			assert.ok(error.cause instanceof StorageWriteLockTimeoutError, "the storage failure is kept as the cause");
+			const waited = error.cause.elapsedMs;
 			assert.ok(
 				waited >= 200 && waited < DEFAULT_LOCK_WAIT_MS,
 				`waited ${waited} ms: its own lock wait, not the default`,

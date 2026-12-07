@@ -1,3 +1,5 @@
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
+
 export type IntercomRoutingErrorCode =
 	| "broker-routing-mismatch"
 	| "broker-routing-unavailable"
@@ -106,7 +108,7 @@ export class IntercomRoutingTimeoutError extends IntercomRoutingError {
 	}) {
 		super(
 			"broker-routing-timeout",
-			`The Intercom broker did not report its routing state within ${fields.timeoutMs} ms (${fields.phase}), so this session cannot tell whether it routes across machines (broker-routing-timeout). ${REPLACE_BROKER_HINT}`,
+			`The Intercom broker did not report its routing state within ${formatDurationText(fields.timeoutMs)} (${fields.phase}), so this session cannot tell whether it routes across machines (broker-routing-timeout). ${REPLACE_BROKER_HINT}`,
 			{ hint: REPLACE_BROKER_HINT, retryable: true },
 		);
 		this.timeoutMs = fields.timeoutMs;

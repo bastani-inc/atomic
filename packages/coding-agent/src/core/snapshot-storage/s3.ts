@@ -26,6 +26,7 @@
 import { createHash, createHmac } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { Readable } from "node:stream";
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { type AmbientTokenFailure, AmbientTokenSource, transientTokenFailure } from "./ambient-token.js";
 import { HostCredentialManager } from "./credentials.js";
 import {
@@ -40,6 +41,7 @@ import {
 } from "./errors.js";
 import { chainConflictError, isSameChainHeadWrite } from "./local.js";
 import {
+	DEFAULT_IDLE_TIMEOUT_MS,
 	defaultOptionalSdkSearchPaths,
 	loadOptionalCloudAuthPackage,
 	snapshotHttpFetch,
@@ -1081,7 +1083,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				storageUrl: this.url,
 				key,
 				operation,
-				summary: `${this.s3EndpointDesc()} took longer than ${this.tuning.requestTimeoutMs} ms ${doing}`,
+				summary: `${this.s3EndpointDesc()} took longer than ${formatDurationText(this.tuning.requestTimeoutMs)} ${doing}`,
 				hint: "Check network connectivity or raise snapshots.tuning.requestTimeoutMs.",
 				retryable: true,
 				cause: error,
@@ -1093,7 +1095,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				storageUrl: this.url,
 				key,
 				operation,
-				summary: `${this.s3EndpointDesc()} sent and received nothing for ${this.tuning.idleTimeoutMs} ms while ${doing}`,
+				summary: `${this.s3EndpointDesc()} sent and received nothing for ${formatDurationText(this.tuning.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS)} while ${doing}`,
 				hint: "Check network connectivity or raise snapshots.tuning.idleTimeoutMs.",
 				retryable: true,
 				cause: error,

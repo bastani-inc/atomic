@@ -24,7 +24,7 @@ Ordinary commands execute sequentially in FIFO order, while interrupts, `extensi
 | **Slash commands** | [`get_commands`](#get_commands), [`get_command_completions`](#get_command_completions) |
 
 <Note>
-Several additional commands on the internal TypeScript `RpcCommand` union (`open_task_inspector`, `open_agent_panel`, `set_stop_all_notice`, `agent_view_*`, `get_task_prompts`, `set_viewed_agent`, `start_pending_recovery_restore`, `leave_worktree_folder`, and `return_to_worktree_folder`) are internal to Atomic's interactive TUI engine and either reject with `"requires an interactive host"` or aren't intended for standalone RPC clients.
+Several additional commands on the internal TypeScript `RpcCommand` union (`open_task_inspector`, `open_agent_panel`, `set_stop_all_notice`, `agent_view_*`, `get_task_prompts`, `set_viewed_agent`, and `start_pending_recovery_restore`) are internal to Atomic's interactive TUI engine and either reject with `"requires an interactive host"` or aren't intended for standalone RPC clients.
 </Note>
 
 ### Prompting
@@ -257,7 +257,7 @@ Key fields on `data`:
   - `on` (`boolean`): requested snapshot switch.
   - `active` (`boolean`): `true` only when `on` is `true` and valid storage is configured.
   - `source`, `storageSource`, `chainSource?` (`"rpc" | "sdk" | "cli" | "env" | "project" | "global" | "default"`): setting provenance.
-  - `storage?` (`string`), `storageType?` (`"azure" | "s3" | "gcs" | "local"`), `chain?` (`string`), `engine` (`string`).
+  - `storage?` (`string`), `storageType?` (`"azure" | "s3" | "gcs" | "local"`), `chain?` (`string`).
   - `credential?` (`{ type: string, expiresAt?: string, source: "file" | "sdk" | "rpc" }`): non-secret credential metadata.
   - `last?` (`{ snapshotId: string, savedAt: string, generation: number, baseId?: string, engine?: string }`): last saved snapshot.
   - `configError?` (`{ code: SnapshotErrorCode, message: string }`): present when snapshot settings don't resolve.
@@ -275,7 +275,6 @@ Example `data.snapshots` field on `get_state` after a successful save:
   "storageSource": "rpc",
   "chain": "workspace-1",
   "chainSource": "rpc",
-  "engine": "auto",
   "last": {
     "snapshotId": "snap-01j...",
     "savedAt": "2026-12-06T04:12:00.000Z",
@@ -354,7 +353,6 @@ Example response when settings are valid (`active: true`) but the storage check 
     "storageSource": "rpc",
     "chain": "workspace-1",
     "chainSource": "rpc",
-    "engine": "auto",
     "check": {
       "ok": false,
       "code": "access-denied",

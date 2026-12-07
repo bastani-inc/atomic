@@ -166,6 +166,44 @@ test("a batch whose commit fails rejects the wait of every write in it", async (
 	}
 });
 
+test("after a failed commit, a writer's answer taken with its write still reports the failure, and a committed record is still answered from", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "intercom-delivered-late-ask-"));
+	const previous = process.env[BROKER_COMMIT_FAILS_FOR_ENV];
+	process.env[BROKER_COMMIT_FAILS_FOR_ENV] = "rolled-back";
+	try {
+		const cache = new DeliveredMessageCache(undefined, undefined, join(dir, "delivered.sqlite"));
+		assert.equal(cache.record("kept", "signature-kept"), "recorded");
+		await cache.durable();
+
+		assert.equal(cache.reserve("rolled-back", "signature-rolled-back"), "recorded");
+		const takenWithWrite = cache.durable();
+		await new Promise((resolveTurn) => setImmediate(resolveTurn));
+		await new Promise((resolveTurn) => setImmediate(resolveTurn));
+		await assert.rejects(
+			takenWithWrite ?? Promise.resolve(),
+			/disk I\/O error/,
+			"the answer a writer took with its write reports the failure, however late it is awaited",
+		);
+		assert.equal(cache.lookup("rolled-back", "signature-rolled-back"), "miss", "the failed batch was rolled back");
+
+		assert.equal(cache.lookup("kept", "signature-kept"), "match");
+		assert.equal(cache.durable(), undefined, "every record a lookup can find is committed");
+		const answer = await new Promise<string>((settle) =>
+			afterDurable(
+				cache,
+				() => settle("delivered"),
+				() => settle("not confirmed"),
+			),
+		);
+		assert.equal(answer, "delivered", "a committed record is answered from, whatever another batch did");
+		cache.close();
+	} finally {
+		if (previous === undefined) delete process.env[BROKER_COMMIT_FAILS_FOR_ENV];
+		else process.env[BROKER_COMMIT_FAILS_FOR_ENV] = previous;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("an answered question is durable only once its commit runs, and an answer sent after the records are durable waits for it", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "intercom-delivered-answered-"));
 	const path = join(dir, "delivered.sqlite");

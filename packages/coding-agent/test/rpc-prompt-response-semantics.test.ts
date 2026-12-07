@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -12,6 +12,7 @@ import {
 } from "@bastani/atomic-ai/compat";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getFixtureModel } from "../../../test/helpers/catalog-model-fixtures.ts";
+import { removeTempDirectory } from "../../../test/helpers/runtime.js";
 import { AgentSession } from "../src/core/agent-session.ts";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
@@ -212,10 +213,10 @@ async function createRuntimeHost(options: {
 			} catch {
 				// ignore test cleanup failures
 			}
-			session.dispose();
-			if (existsSync(tempDir)) {
-				rmSync(tempDir, { recursive: true });
-			}
+			// A turn longer than 250 ms starts a shell that reads the user's startup files, working in this folder, and
+			// Windows refuses to remove a folder a running process works in. dispose() stops that shell.
+			await session.dispose();
+			removeTempDirectory(tempDir);
 		},
 	};
 }

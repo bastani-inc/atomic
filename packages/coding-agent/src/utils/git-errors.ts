@@ -1,3 +1,5 @@
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
+
 /** The oldest system git Atomic accepts; worktree commands need `rev-parse --end-of-options` (Git 2.30). */
 export const GIT_MINIMUM_VERSION = "2.30.0";
 
@@ -267,7 +269,7 @@ export class GitProvisionTimeoutError extends GitProvisionError {
 				code: "provision-timeout",
 				message: composeMessage(
 					"Git provisioning timed out",
-					`${fields.phase} did not finish within ${fields.timeoutMs}ms (stopped after ${fields.elapsedMs}ms)`,
+					`${fields.phase} did not finish within ${formatDurationText(fields.timeoutMs, "down")} (stopped after ${formatDurationText(fields.elapsedMs, "up")})`,
 					"provision-timeout",
 					hint,
 				),

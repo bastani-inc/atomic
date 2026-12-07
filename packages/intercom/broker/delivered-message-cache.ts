@@ -119,6 +119,8 @@ export const DELIVERY_NOT_CONFIRMED_REASON =
 /**
  * Runs `then` once every write `cache` holds is durable, at once when none waits for its commit; `failed` when the
  * commit failed. An answer decided on the cache's records (`delivered`, an answered question) goes out through this.
+ * Call it in the same turn as the writes it covers: called after a yield, it answers for whatever batch is open then
+ * (see {@link DeliveredMessageCache.durable}).
  */
 export function afterDurable(
 	cache: Pick<DeliveredMessageCache, "durable">,
@@ -668,10 +670,12 @@ export class DeliveredMessageCache {
 	}
 
 	/**
-	 * Resolves once every write made so far is durable, or rejects when its commit failed; undefined when no write is
-	 * waiting to be committed. A message forwarded or confirmed on a decision this cache made waits for it first.
-	 * Ask in the same turn as the write it covers: once that write's batch has ended, by its commit or by a failure, this
-	 * is undefined again, and an undefined answer reads as nothing left to wait for, not as "committed".
+	 * Answers for what this cache can read: resolves once the open batch's writes are durable, or rejects when its commit
+	 * failed; undefined when no batch is open, since every record a lookup can find is then committed. A message
+	 * forwarded or confirmed on a decision this cache made waits for it first. A writer takes the answer in the same turn
+	 * as its write and may await it later. Asked after that write's batch ended, it answers for the batch open at that
+	 * moment, or is undefined when none is, whether or not the writer's batch failed; a lookup cannot tell the writer
+	 * either, as another write of the same message may have recorded it again.
 	 */
 	durable(): Promise<void> | undefined {
 		return this.batch?.committed;

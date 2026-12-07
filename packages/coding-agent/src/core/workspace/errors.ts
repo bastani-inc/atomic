@@ -6,6 +6,7 @@
  * Every error carries a stable `code`, JSON-safe `fields` (also set as properties of the error), a `hint`, a `summary`
  * of what failed and an explicit `retryable` flag. Messages are built from them: `<summary> (<code>). <hint>`.
  */
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import {
 	type GitUnavailableCode,
 	GitUnavailableError,
@@ -946,18 +947,18 @@ export interface WorkspaceTimeoutErrorInit {
 }
 
 function describeTimeout(init: WorkspaceTimeoutErrorInit): Described {
-	const limit = `limit ${init.timeoutMs}ms`;
+	const limit = `limit ${formatDurationText(init.timeoutMs, "down")}`;
 	if (init.phase === "repository-lock") {
 		const holder = init.holderPid == null ? "another process" : `process ${init.holderPid}`;
 		return {
 			what: "Workspace repository lock wait timed out",
-			subject: `${holder} held ${init.command} for ${init.elapsedMs}ms, ${limit}`,
+			subject: `${holder} held ${init.command} for ${formatDurationText(init.elapsedMs, "up")}, ${limit}`,
 			hint: `Wait for ${holder} to finish its fetch or worktree change, or stop it if it is stuck, then retry.`,
 		};
 	}
 	return {
 		what: "Workspace git command timed out",
-		subject: `${init.command} ran ${init.elapsedMs}ms during ${init.phase}, ${limit}`,
+		subject: `${init.command} ran ${formatDurationText(init.elapsedMs, "up")} during ${init.phase}, ${limit}`,
 		hint:
 			init.phase === "worktree-add"
 				? "Check free disk space and the repository's checkout size, then retry; the interrupted worktree is repaired on the next bind."

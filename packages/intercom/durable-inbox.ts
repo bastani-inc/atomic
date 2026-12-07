@@ -64,12 +64,24 @@ export type ConsumedIntercomMessagesSession = Pick<ExtensionContext["sessionMana
 	Partial<Pick<ExtensionContext["sessionManager"], "getSessionId" | "getLeafId" | "hasFullHistory">>;
 
 /**
+ * The session manager's count of changes to its tree, kept under this global symbol and not part of the SDK. It grows
+ * with every change, including a history that replaces the session's with the leaf at the same entry id. A manager
+ * without it (one an in-place update left running) is followed by its leaf alone.
+ */
+const sessionChangeVersion = Symbol.for("@bastani/atomic/session-manager/change-version@1");
+
+function changeVersionOf(session: ConsumedIntercomMessagesSession): number | undefined {
+	const read = (session as unknown as Record<symbol, unknown>)[sessionChangeVersion];
+	return typeof read === "function" ? (read as () => number).call(session) : undefined;
+}
+
+/**
  * {@link consumedIntercomMessageIds} of a session's current branch, kept as the branch grows. A busy session asks for
  * every arriving message, and again when it hands queued ones out; a batch of messages saved together read a long
- * branch whole once per message. With the session's whole history loaded, questions while the leaf stays where it was
- * read nothing: only a new leaf changes that branch. Otherwise the branch is read again, and when it still starts with
- * the very entries of the last read, only the entries after them are checked; anything else (the branch moved or
- * reset, or a partly loaded history was loaded further or trimmed) is checked whole. Another session, or the same
+ * branch whole once per message. With the session's whole history loaded, questions while the session's tree has not
+ * changed read nothing. Otherwise the branch is read again, and when it still starts with the very entries of the last
+ * read, only the entries after them are checked; anything else (the branch moved or reset, a history replaced the
+ * session's, or a partly loaded history was loaded further or trimmed) is checked whole. Another session, or the same
  * handle on another session, starts anew.
  */
 export class ConsumedIntercomMessages {
@@ -79,6 +91,7 @@ export class ConsumedIntercomMessages {
 				readonly sessionId: string | undefined;
 				readonly fullHistory: boolean | undefined;
 				leafId: string | null | undefined;
+				changeVersion: number | undefined;
 				branch: readonly SessionEntry[];
 				readonly ids: Set<string>;
 		  }
@@ -106,6 +119,7 @@ export class ConsumedIntercomMessages {
 		const fullHistory = session.hasFullHistory?.();
 		// A host without a leaf read (one an in-place update left running) reads the branch for every question, as before.
 		const leafId = session.getLeafId?.();
+		const changeVersion = changeVersionOf(session);
 		const last = this.last;
 		const same =
 			last !== undefined &&
@@ -113,17 +127,25 @@ export class ConsumedIntercomMessages {
 			last.sessionId === sessionId &&
 			last.fullHistory === fullHistory;
 		// A partly loaded history can load further or be trimmed with the leaf where it was.
-		if (same && fullHistory === true && leafId !== undefined && last.leafId === leafId) return last.ids;
+		if (
+			same &&
+			fullHistory === true &&
+			leafId !== undefined &&
+			last.leafId === leafId &&
+			last.changeVersion === changeVersion
+		)
+			return last.ids;
 		const branch = session.getBranch();
 		if (same && startsWith(branch, last.branch)) {
 			for (let index = last.branch.length; index < branch.length; index++)
 				addConsumedIntercomMessageId(last.ids, branch[index]!);
 			last.leafId = leafId;
+			last.changeVersion = changeVersion;
 			last.branch = branch;
 			return last.ids;
 		}
 		const ids = consumedIntercomMessageIds(branch);
-		this.last = { session, sessionId, fullHistory, leafId, branch, ids };
+		this.last = { session, sessionId, fullHistory, leafId, changeVersion, branch, ids };
 		return ids;
 	}
 }

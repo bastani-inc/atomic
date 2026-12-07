@@ -3,10 +3,13 @@
 // entries and reads reviews with the workflow's own read-only token. It is not a required check; maintainers check it
 // before queueing. See docs/ci.md ("Merge queue").
 //
-// A verdict is a review whose first line starts with `**APPROVE**` or `**Changes requested**` (code review) or with
-// `Security review:` followed by `**Clean**` or `**Changes requested**` (security review). It counts only when it was
-// posted on the exact head commit and its first line names that commit's full SHA. The latest verdict of each kind
-// decides. A pull request is in security review scope when it carries the `security` label or has any security verdict.
+// A verdict is a review whose first line starts with a verdict heading: `**Code review: APPROVE**` or
+// `**Code review: Changes requested**` (code review), or `**Security review: Clean**` or
+// `**Security review: Changes requested**` (security review). The earlier headings `**APPROVE**`,
+// `**Changes requested**` and `Security review: **Clean**` still count. It counts only when it was posted on the exact
+// head commit and its first line names that commit's full SHA. The latest verdict of each kind decides. A pull request
+// is in security review scope when it carries the `security` label, has any security verdict, or changes a file under
+// `.github/` (or GitHub's comparison doesn't list all its changed files).
 import { appendFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
@@ -15,8 +18,8 @@ export const REVIEWERS = ["lavaman131"];
 export const SECURITY_LABEL = "security";
 
 const firstLine = (body) => (body ?? "").split("\n", 1)[0];
-const CODE = /^\s*\*\*(approve|changes requested)\*\*/iu;
-const SECURITY = /^\s*security review:\s*\*\*(clean|changes requested)\*\*/iu;
+const CODE = /^\s*\*\*(?:code review:\s*)?(approve|changes requested)\*\*/iu;
+const SECURITY = /^\s*(?:\*\*security review:\s*|security review:\s*\*\*)(clean|changes requested)\*\*/iu;
 
 /** The verdict word the anchored `pattern` captured at the start of the review's first line, in lower case. */
 const verdict = (review, pattern) => pattern.exec(firstLine(review.body))?.[1].toLowerCase();

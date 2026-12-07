@@ -16,7 +16,6 @@ const ALIASES: Readonly<Record<string, string>> = {
 	"--snapshots-credential-file": "--credential-file",
 	"--snapshots-base-credential-file": "--base-credential-file",
 	"--snapshots-mount-helper": "--mount-helper",
-	"--snapshots-engine": "--engine",
 };
 
 /** The words before the first option of a usage line, and the positional argument a test passes there. */
@@ -32,8 +31,6 @@ const VALUES: Readonly<Record<string, string>> = {
 	"--generation": "1",
 	"--grace": "1800",
 	"--size": "1048576",
-	"--engine": "auto",
-	"--snapshots-engine": "auto",
 	"--head-must-be": "0",
 	"--expect-generation": "0",
 };
@@ -120,7 +117,9 @@ describe.each(SURFACES)("$name --help, the parser and its reference page agree",
 		for (const [command, line] of help) {
 			const prefix = [...surface.words, ...command.split(" "), ...(POSITIONAL[command] ?? [])];
 			for (const [option, takesValue] of everyOption) {
-				const listed = line.options.get(option) ?? line.options.get(ALIASES[option] ?? "");
+				// `remove` is newer than the --snapshots-<name> spellings, which are on their way out: it takes only the plain names.
+				const listed =
+					line.options.get(option) ?? (command === "remove" ? undefined : line.options.get(ALIASES[option] ?? ""));
 				const args = [
 					...prefix,
 					option,
@@ -139,13 +138,16 @@ describe.each(SURFACES)("$name --help, the parser and its reference page agree",
 
 	it("--help names every exit status, and the user help the --snapshots-<name> spellings", async () => {
 		const text = (await run([...surface.words, "--help"])).stdout;
-		assert.match(text, /Exit status: 0 done, 1 failed, 2 usage mistake/u);
-		if (surface.words.length > 0) return;
+		if (surface.words.length > 0) {
+			assert.match(text, /Exit status: 0 done, 1 failed, 2 usage mistake/u);
+			return;
+		}
 		for (const alias of Object.keys(ALIASES)) {
 			assert.ok(text.includes(alias.replace("--snapshots-", "--")), alias);
 		}
 		assert.match(text, /--snapshots-<name>/u);
-		assert.match(text, /Exit status: 0 done, 1 failed, 2 usage mistake, 3 /u);
+		assert.match(text, /\nExit codes:\n {2}0 {2}Done, a dry run included\.\n {2}1 {2}Failed/u);
+		assert.match(text, /\n {2}2 {2}Usage mistake[^\n]*\n {2}3 {2}collect deleted nothing/u);
 	});
 });
 
@@ -191,10 +193,6 @@ describe("atomic snapshots --json stays one JSON document on stdout", () => {
 			[
 				["base", "create", "--size", "big", "--json"],
 				'Invalid --size value "big": expected a positive whole number of bytes. Run "atomic snapshots --help" for usage.',
-			],
-			[
-				["save", "--engine", "fast", "--json"],
-				'Invalid --engine value "fast": expected auto, metadata-only, or content. Run "atomic snapshots --help" for usage.',
 			],
 			[["bogus", "--json"], 'Unknown snapshots subcommand "bogus". Run "atomic snapshots --help" for usage.'],
 		];

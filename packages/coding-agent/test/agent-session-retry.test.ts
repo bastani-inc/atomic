@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent, type AgentEvent, type AgentTool, type StreamFn } from "@bastani/atomic-agent-core";
@@ -7,7 +7,7 @@ import { type AssistantMessage, createAssistantMessageEventStream } from "@basta
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getFixtureModel } from "../../../test/helpers/catalog-model-fixtures.ts";
-import { writeFileEnsuringDir } from "../../../test/helpers/runtime.js";
+import { removeTempDirectory, writeFileEnsuringDir } from "../../../test/helpers/runtime.js";
 import { AgentSession } from "../src/core/agent-session.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { createAgentSession } from "../src/core/sdk.js";
@@ -50,13 +50,12 @@ describe("AgentSession retry", () => {
 		mkdirSync(tempDir, { recursive: true });
 	});
 
-	afterEach(() => {
-		if (session) {
-			session.dispose();
-		}
-		if (tempDir && existsSync(tempDir)) {
-			rmSync(tempDir, { recursive: true });
-		}
+	afterEach(async () => {
+		// When a turn runs longer than 250 ms, a session with a shell tool starts loading the shell's startup files in a
+		// shell whose working directory is tempDir, and Windows refuses to remove a directory a running process works in.
+		// dispose() stops that shell; removeTempDirectory retries while Windows still refuses for a moment after it ended.
+		if (session) await session.dispose();
+		if (tempDir) removeTempDirectory(tempDir);
 	});
 
 	async function createSession(options?: {

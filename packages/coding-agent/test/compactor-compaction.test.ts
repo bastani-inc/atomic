@@ -380,7 +380,7 @@ describe("compactor endpoint", () => {
 		assert.equal(error.code, "timeout");
 		assert.equal(error.retryable, true);
 		assert.equal(error.timeoutMs, 20);
-		assert.equal(error.message, "timed out after 20 ms");
+		assert.equal(error.message, "timed out after 20 milliseconds");
 	});
 
 	it("an abort of the compaction itself is a cancel, not a failure", async () => {

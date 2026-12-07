@@ -14,6 +14,7 @@ import {
 	trackDetachedChildPid,
 	untrackDetachedChildPid,
 } from "@bastani/atomic";
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { setLongTimeout } from "@bastani/atomic-timers";
 import { helperLaunchAsync, missingHelperOptions } from "@bastani/atomic-tui";
 import { asyncScope } from "../../shared/async-scope.js";
@@ -540,7 +541,7 @@ async function runWorktreeSetupHook(hook: ResolvedWorktreeSetupHook, input: Work
 	if (result.error) {
 		const code = "code" in result.error && typeof result.error.code === "string" ? result.error.code : undefined;
 		if (code === "ETIMEDOUT") {
-			throw new Error(`worktree setup hook timed out after ${hook.timeoutMs}ms`);
+			throw new Error(`worktree setup hook timed out after ${formatDurationText(hook.timeoutMs)}`);
 		}
 		if (!isSpuriousHookStdinWriteFailure(code, result.status)) {
 			throw new Error(`worktree setup hook failed: ${result.error.message}`);

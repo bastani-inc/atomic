@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { getPowerShellConfigAsync, getShellConfigAsync, type ShellConfig } from "../../../utils/shell.ts";
 import { recordBlueprintStep } from "../timings.ts";
 import { type ActionFetcher, runAction } from "./actions.ts";
@@ -160,7 +161,7 @@ async function startStep(
 }
 
 function describeExit(exit: ProcessExit, timeoutMs: number): string {
-	if (exit.timedOut) return `# timed out after ${timeoutMs} ms and was stopped`;
+	if (exit.timedOut) return `# timed out after ${formatDurationText(timeoutMs)} and was stopped`;
 	if (exit.spawnError) return `# could not be started: ${exit.spawnError.message}`;
 	if (exit.signal !== null) return `# stopped by signal ${exit.signal}`;
 	if (exit.exitStatus === null) return `# exit status unknown${exit.exitError ? `: ${exit.exitError.message}` : ""}`;

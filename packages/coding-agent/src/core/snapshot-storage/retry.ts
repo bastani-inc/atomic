@@ -6,6 +6,7 @@
  * auth, permission, precondition, or checksum failures.
  */
 
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { setLongTimeout } from "@bastani/atomic-timers";
 import { SnapshotStoreError } from "./errors.js";
 import { SNAPSHOT_IDLE_TIMEOUT_CODE } from "./optional-sdk.js";
@@ -115,7 +116,7 @@ export function createRequestAbortScope(
 		timeoutMs > 0 && !controller.signal.aborted
 			? setLongTimeout(() => {
 					didTimeout = true;
-					controller.abort(new Error(`Snapshot storage request timed out after ${timeoutMs} ms`));
+					controller.abort(new Error(`Snapshot storage request timed out after ${formatDurationText(timeoutMs)}`));
 				}, timeoutMs)
 			: undefined;
 	return {

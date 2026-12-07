@@ -199,7 +199,7 @@ test("an upgrade copy is recognized for either phase it names, and not for anoth
 	);
 	assert.equal(
 		new IntercomBrokerStopTimeoutError({ pid: 9, timeoutMs: 10_000, elapsedMs: 10_050 }).message,
-		"The Intercom broker (pid 9) did not exit within 10000 ms of its shutdown request (broker-stop-timeout). Wait for the broker process to exit, or end it yourself, then retry.",
+		"The Intercom broker (pid 9) did not exit within 10 seconds of its shutdown request (broker-stop-timeout). Wait for the broker process to exit, or end it yourself, then retry.",
 	);
 	assert.equal(
 		new IntercomBrokerProtocolError(PROTOCOL_FIELDS).message,

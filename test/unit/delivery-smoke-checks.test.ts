@@ -26,7 +26,7 @@ import {
 const MB = 1048576;
 const RUN_END = Date.parse("2026-12-06T10:10:00.000Z");
 
-const passing: Required<Omit<Evidence, "clockTicksPerSecond">> = {
+const passing: Required<Omit<Evidence, "threadSamplerError">> = {
 	run: {
 		exitedEarly: false,
 		exitCode: null,
@@ -86,17 +86,16 @@ const passing: Required<Omit<Evidence, "clockTicksPerSecond">> = {
 		{ minute: 6, at: 6 * 60_000, heapUsedBytes: 154 * MB },
 	],
 	threads: [
-		{ atSeconds: 0, pid: 7, ticks: { MAIN: 0, Worker: 0 } },
-		{ atSeconds: 5, pid: 7, ticks: { MAIN: 100, Worker: 50 } },
-		{ atSeconds: 10, pid: 7, ticks: { MAIN: 200, Worker: 150 } },
-		{ atSeconds: 15, pid: 7, ticks: { MAIN: 300, Worker: 250 } },
+		{ atSeconds: 0, pid: 7, cpuSeconds: { MAIN: 0, Worker: 0 } },
+		{ atSeconds: 5, pid: 7, cpuSeconds: { MAIN: 1, Worker: 0.5 } },
+		{ atSeconds: 10, pid: 7, cpuSeconds: { MAIN: 2, Worker: 1.5 } },
+		{ atSeconds: 15, pid: 7, cpuSeconds: { MAIN: 3, Worker: 2.5 } },
 	],
 	searches: { finished: 344, p50PerMinuteMs: [10_391, 5114] },
 };
 
 const evidence = (overrides: Partial<Evidence> = {}): Evidence => ({
 	...passing,
-	clockTicksPerSecond: 100,
 	...overrides,
 });
 const verdicts = (input: Evidence): Record<CheckName, boolean> =>
@@ -151,10 +150,10 @@ const variants: Record<CheckName, readonly [Partial<Evidence>, Partial<Evidence>
 		{},
 		{
 			threads: [
-				{ atSeconds: 0, pid: 7, ticks: { MAIN: 0 } },
-				{ atSeconds: 5, pid: 7, ticks: { MAIN: 500 } },
-				{ atSeconds: 10, pid: 7, ticks: { MAIN: 1000 } },
-				{ atSeconds: 15, pid: 7, ticks: { MAIN: 1500 } },
+				{ atSeconds: 0, pid: 7, cpuSeconds: { MAIN: 0 } },
+				{ atSeconds: 5, pid: 7, cpuSeconds: { MAIN: 5 } },
+				{ atSeconds: 10, pid: 7, cpuSeconds: { MAIN: 10 } },
+				{ atSeconds: 15, pid: 7, cpuSeconds: { MAIN: 15 } },
 			],
 		},
 		{ threads: [] },
@@ -351,15 +350,15 @@ test("a broadcast or progress message that never arrives while its recipient kee
 
 test("the engine thread's share is measured from the second sample of the engine sampled most often", () => {
 	const samples: ThreadSample[] = [
-		{ atSeconds: 0, pid: 3, ticks: { MAIN: 9000 } },
-		{ atSeconds: 0, pid: 7, ticks: { MAIN: 0, Worker: 0, HeapHelper: 0 } },
-		{ atSeconds: 5, pid: 7, ticks: { MAIN: 400, Worker: 100, HeapHelper: 900 } },
-		{ atSeconds: 10, pid: 7, ticks: { MAIN: 500, Worker: 300, HeapHelper: 900 } },
-		{ atSeconds: 15, pid: 7, ticks: { MAIN: 600, Worker: 500, HeapHelper: 900 } },
+		{ atSeconds: 0, pid: 3, cpuSeconds: { MAIN: 90 } },
+		{ atSeconds: 0, pid: 7, cpuSeconds: { MAIN: 0, Worker: 0, HeapHelper: 0 } },
+		{ atSeconds: 5, pid: 7, cpuSeconds: { MAIN: 4, Worker: 1, HeapHelper: 9 } },
+		{ atSeconds: 10, pid: 7, cpuSeconds: { MAIN: 5, Worker: 3, HeapHelper: 9 } },
+		{ atSeconds: 15, pid: 7, cpuSeconds: { MAIN: 6, Worker: 5, HeapHelper: 9 } },
 	];
-	assert.deepEqual(engineThreadShares(samples, 100), { samples: 4, spanSeconds: 10, main: 0.2, workers: 0.4 });
+	assert.deepEqual(engineThreadShares(samples), { samples: 4, spanSeconds: 10, main: 0.2, workers: 0.4, others: 0.4 });
 	assert.equal(verdicts(evidence({ threads: samples })).D5, true);
-	const workersOnly = samples.map((sample) => ({ ...sample, ticks: { Worker: sample.ticks.Worker ?? 0 } }));
+	const workersOnly = samples.map((sample) => ({ ...sample, cpuSeconds: { Worker: sample.cpuSeconds.Worker ?? 0 } }));
 	assert.equal(
 		verdicts(evidence({ threads: workersOnly })).D5,
 		false,

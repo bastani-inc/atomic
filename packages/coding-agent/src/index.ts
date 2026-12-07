@@ -86,7 +86,6 @@ export {
 	type AgentSessionCloseOptions,
 	type AgentSessionSnapshotsHandle,
 	type BlockdiffActiveEngine,
-	type BlockdiffEngine,
 	type BlockdiffImageBaseRef,
 	checkpointSnapshotBase,
 	type EnsureSnapshotBaseOptions,
@@ -107,9 +106,12 @@ export {
 	type PublishedSnapshotBase,
 	prepareSnapshotBase,
 	publishSnapshotBaseFromHandle,
+	type RemoveSnapshotChainOptions,
+	type RemoveSnapshotChainReport,
 	type RestoreSnapshotOptions,
 	type RollbackSnapshotOptions,
 	releaseSnapshotBaseCheckpoint,
+	removeSnapshotChain,
 	restoreSnapshot,
 	rollbackSnapshot,
 	type SaveSnapshotOptions,
@@ -149,6 +151,7 @@ export {
 	saveSnapshot,
 	snapshotHead,
 	snapshotStatus,
+	type WorktreeChainOwnership,
 	type WorktreeImageFormat,
 } from "./core/snapshots/index.js";
 export * from "./core/storage/index.js";

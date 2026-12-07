@@ -49,12 +49,14 @@ test("a write-lock timeout renders what failed, who held the lock, its code, and
 	);
 	assert.equal(
 		error.message,
-		"Storage unavailable: node-sqlite at /data/journal.sqlite: database is locked; gave up after 30012 ms waiting for the write lock in the writers' queue, held all that time by process 4242 (which took it 31000 ms ago) with no other connection committing (write-lock-timeout). Another process holds the database's write lock without committing; check that process (it may be stopped or starved of CPU), or pass a longer lockWaitMs. Retrying later is safe",
+		"Storage unavailable: node-sqlite at /data/journal.sqlite: database is locked; gave up after 30 seconds waiting for the write lock in the writers' queue, held all that time by process 4242 (which took it 31000 ms ago) with no other connection committing (write-lock-timeout). Another process holds the database's write lock without committing; check that process (it may be stopped or starved of CPU), or pass a longer lockWaitMs. Retrying later is safe",
 	);
 	assert.equal(error.name, "StorageWriteLockTimeoutError");
 	assert.ok(error.message.endsWith(error.hint));
 	const acquiring = new StorageWriteLockTimeoutError(descriptor, { timeoutMs: 5, elapsedMs: 6, phase: "acquiring" });
-	assert.ok(acquiring.message.includes("gave up after 6 ms waiting for the write lock, held all that time with no"));
+	assert.ok(
+		acquiring.message.includes("gave up after 6 milliseconds waiting for the write lock, held all that time with no"),
+	);
 	const unknownAge = new StorageWriteLockTimeoutError(descriptor, {
 		timeoutMs: 5,
 		elapsedMs: 6,

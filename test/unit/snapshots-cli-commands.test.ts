@@ -586,7 +586,7 @@ describe("atomic snapshots status", () => {
 		assert.match(
 			text.out[2]!,
 			exactly(
-				`Image format: ${escapeRegExp(platformImageFormat())} \\| Engine: auto \\(default(, on \\S+: \\S+)?\\) \\| Compression: zstd`,
+				`Image format: ${escapeRegExp(platformImageFormat())}( \\| Engine: \\S+ \\(on [^)]+\\))? \\| Compression: zstd`,
 			),
 		);
 		assert.equal(text.out[3], "Limits: imageSizeBytes 20 GiB (default), maxDiffBytes 4 GiB (default)");
@@ -613,8 +613,6 @@ describe("atomic snapshots status", () => {
 			baseStorageSource: "default",
 			chain: null,
 			chainSource: "default",
-			engine: "auto",
-			engineSource: "default",
 			availableEngine: probe.availableEngine ?? null,
 			fsType: probe.fsType ?? null,
 			imageFormat: platformImageFormat(),
@@ -737,7 +735,6 @@ describe("atomic snapshots status", () => {
 					on: true,
 					storage: ws.storageUrl,
 					chain: "g1",
-					engine: "content",
 					imageSizeBytes: 32 * 1024 * 1024,
 					maxDiffBytes: 8 * 1024 * 1024,
 					compression: "none",
@@ -751,9 +748,7 @@ describe("atomic snapshots status", () => {
 		assert.equal(text.out[1], `Snapshot storage: ${ws.storageUrl} (local, from ${label})`);
 		assert.match(
 			text.out[2]!,
-			exactly(
-				`Image format: \\S+ \\| Engine: content \\(${escapeRegExp(label)}(, on \\S+: \\S+)?\\) \\| Compression: none`,
-			),
+			exactly(`Image format: \\S+( \\| Engine: \\S+ \\(on [^)]+\\))? \\| Compression: none`),
 		);
 		assert.equal(text.out[3], `Limits: imageSizeBytes 32 MiB (${label}), maxDiffBytes 8 MiB (${label})`);
 		assert.ok(text.out.includes(`Chain: g1 (${label})`), text.out.join("\n"));
@@ -1870,7 +1865,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		assert.equal((json(rollbackJson).error as { code: string }).code, "credentials-missing");
 	});
 
-	test("save passes its engine, chain, base and mount helper flags", async () => {
+	test("save passes its chain, base and mount helper flags, and takes no engine option", async () => {
 		const ws = newWorkspace("atomic-cli-save-flags-", { forMountHelper: true });
 		const flagged = await startMountHelper(ws, "flagged");
 		const ambient = await startMountHelper(ws, "ambient");
@@ -1884,23 +1879,19 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		// Setting the worktree up attached it through the ambient helper; nothing after that may reach it.
 		const ambientSetUp = ambient.ops.length;
 
+		// Atomic picks how a save finds changed blocks: no option chooses it.
 		for (const flag of ["--engine", "--snapshots-engine"]) {
-			const bogus = await cli(ws, ["save", flag, "bogus"], { env });
+			const removed = await cli(ws, ["save", flag, "content"], { env });
 			assert.deepEqual(
-				bogus,
-				{
-					code: 2,
-					out: [],
-					err: [usageError(`Invalid ${flag} value "bogus": expected auto, metadata-only, or content.`)],
-				},
+				removed,
+				{ code: 2, out: [], err: [usageError(`Unknown option for "${APP_NAME} snapshots save": ${flag}.`)] },
 				flag,
 			);
 		}
 
 		writeImageBlock(a.imagePath, 4096 * 2, 0x61);
-		const viaFlag = await cli(ws, ["save", "--json", "--mount-helper", flagged.path, "--engine", "content"], { env });
+		const viaFlag = await cli(ws, ["save", "--json", "--mount-helper", flagged.path], { env });
 		assert.equal(viaFlag.code, 0, viaFlag.out.join("\n"));
-		assert.equal(json(viaFlag).engine, "content");
 		writeImageBlock(a.imagePath, 4096 * 3, 0x62);
 		const viaLongFlag = await cli(ws, ["save", "--json", "--snapshots-mount-helper", flagged.path], { env });
 		assert.equal(viaLongFlag.code, 0, viaLongFlag.out.join("\n"));
@@ -1912,12 +1903,12 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		assert.deepEqual(ambient.ops.slice(ambientSetUp), []);
 
 		writeImageBlock(a.imagePath, 4096 * 6, 0x65);
-		const plainEngine = await cli(ws, ["save", "--engine", "content", "--mount-helper", flagged.path], { env });
+		const plainEngine = await cli(ws, ["save", "--mount-helper", flagged.path], { env });
 		assert.equal(plainEngine.code, 0, plainEngine.err.join("\n"));
 		assert.match(
 			plainEngine.out[0]!,
 			exactly(
-				`saved \\S+ on chain c1 generation 3 \\(content\\), ${SIZE} uploaded; restore elsewhere with: ${escapeRegExp(APP_NAME)} snapshots restore --chain c1 --into <empty-folder>`,
+				`saved \\S+ on chain c1 generation 3 \\((content|metadata-only|clone-base)(: this file system can't report which blocks changed, so Atomic compared them all)?\\), ${SIZE} uploaded; restore elsewhere with: ${escapeRegExp(APP_NAME)} snapshots restore --chain c1 --into <empty-folder>`,
 			),
 		);
 
@@ -2392,11 +2383,10 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		assert.equal(payload.availableEngine, sdk.availableEngine);
 		assert.equal(payload.fsType, sdk.fsType);
 		const text = await cli(ws, ["status"], { env: {} });
-		const probe = sdk.availableEngine ? `, on ${sdk.fsType ?? "filesystem"}: ${sdk.availableEngine}` : "";
-		assert.equal(
-			text.out[2],
-			`Image format: ${platformImageFormat()} | Engine: auto (default${probe}) | Compression: zstd`,
-		);
+		const probe = sdk.availableEngine
+			? ` | Engine: ${sdk.availableEngine} (on ${sdk.fsType ?? "this file system"})`
+			: "";
+		assert.equal(text.out[2], `Image format: ${platformImageFormat()}${probe} | Compression: zstd`);
 
 		writeFileSync(join(ws.agentDir, "settings.json"), JSON.stringify({ snapshots: { enabled: true } }));
 		const refused = await cli(ws, ["on"], { env: {} });

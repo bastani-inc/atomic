@@ -577,7 +577,10 @@ describe.skipIf(process.platform === "win32")("worktree additions under process 
 			assert.ok(error.elapsedMs >= 400);
 			assert.equal(error.fields.holderPid, holder.child.pid);
 			assert.equal(error.fields.command, join(commonDir, "atomic-repository-lock.sqlite"));
-			assert.match(error.message, new RegExp(`process ${holder.child.pid} held .* for \\d+ms, limit 400ms`));
+			assert.match(
+				error.message,
+				new RegExp(`process ${holder.child.pid} held .* for [^,]+, limit 400 milliseconds`),
+			);
 			assert.match(error.hint, new RegExp(`Wait for process ${holder.child.pid} to finish`));
 		},
 		CHAOS_TIMEOUT_MS,

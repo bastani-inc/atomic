@@ -660,7 +660,7 @@ describe("image generation errors (#4332)", () => {
 		);
 		assert.equal(
 			new ImageGenerationTimeoutError({ timeoutMs: 100, elapsedMs: 120 }).message,
-			"Image generation timed out: request after 120 milliseconds of 100 milliseconds (timeout). Raise timeoutMs or lower the image size, count or quality.",
+			"Image generation timed out: request after 120 milliseconds (limit 100 milliseconds) (timeout). Raise timeoutMs or lower the image size, count or quality.",
 		);
 	});
 

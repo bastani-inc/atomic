@@ -1,3 +1,5 @@
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
+
 /** Every code a {@link SessionStartError} carries. Codes are public API: never renamed or reused. */
 export type SessionStartErrorCode = "session-start-timeout" | "invalid-session-start-timeout";
 
@@ -171,12 +173,6 @@ export function sessionStartStepText(step: SessionStartStep): string {
 	return STEP_TEXT[step];
 }
 
-function formatBudget(ms: number): string {
-	if (ms % 60_000 === 0) return `${ms / 60_000} min`;
-	if (ms >= 1000) return `${Math.round(ms / 1000)}s`;
-	return `${ms} ms`;
-}
-
 function timeoutHint(details: SessionStartTimeoutDetails): string {
 	switch (details.phase) {
 		case "admission":
@@ -207,7 +203,7 @@ export class SessionStartTimeoutError extends SessionStartError {
 		const hint = timeoutHint(details);
 		super(
 			"session-start-timeout",
-			`Session start timed out: ${details.subject} did not start within ${formatBudget(details.timeoutMs)}, still ${STEP_TEXT[details.step]} (session-start-timeout, phase ${details.phase}). ${hint}`,
+			`Session start timed out: ${details.subject} did not start within ${formatDurationText(details.timeoutMs)}, still ${STEP_TEXT[details.step]} (session-start-timeout, phase ${details.phase}). ${hint}`,
 			{
 				hint,
 				retryable: true,

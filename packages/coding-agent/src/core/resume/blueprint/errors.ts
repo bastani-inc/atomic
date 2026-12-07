@@ -1,3 +1,4 @@
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { isChildProcessExitStatusUnknownError } from "../../../utils/child-process.ts";
 import {
 	findInCauseChain,
@@ -189,7 +190,7 @@ export class BlueprintStepTimedOutError extends BlueprintError {
 	constructor(fields: BlueprintStepTimedOutErrorFields, cause?: Error) {
 		super(
 			"blueprint-step-timed-out",
-			`The ${fields.section} step "${fields.step}" of the ${fields.scope} blueprint ${fields.blueprint} did not finish within ${fields.timeoutMs} ms`,
+			`The ${fields.section} step "${fields.step}" of the ${fields.scope} blueprint ${fields.blueprint} did not finish within ${formatDurationText(fields.timeoutMs)}`,
 			`Check the build log ${fields.logPath}, make the step finish sooner or non-interactive, then fix the blueprint; the next build runs it again.`,
 			{ ...fields },
 			cause,

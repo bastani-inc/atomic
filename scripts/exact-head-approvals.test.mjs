@@ -96,6 +96,28 @@ test("a short or missing head never passes", () => {
 	assert.equal(decide({ head: HEAD.slice(0, 10), labels: [], reviews: [approve()] }).ok, false);
 });
 
+test("verdicts headed 'Code review:' and 'Security review:' in bold count like the earlier headings", () => {
+	const code = (word, commit = HEAD) => review(`**Code review: ${word}** at \`${commit}\`.`, commit);
+	const sec = (word, commit = HEAD) => review(`**Security review: ${word}** at \`${commit}\`.`, commit);
+	assert.equal(decide({ head: HEAD, labels: [], reviews: [code("APPROVE")] }).ok, true);
+	assert.equal(decide({ head: HEAD, labels: [], reviews: [code("APPROVE"), code("Changes requested")] }).ok, false);
+	assert.equal(decide({ head: HEAD, labels: [], reviews: [code("APPROVE", OLD)] }).ok, false, "an older head");
+	assert.equal(
+		decide({ head: HEAD, labels: [], reviews: [review(`**Code review: APPROVE** at \`${OLD}\`.`, HEAD)] }).ok,
+		false,
+		"posted on the head but naming another commit",
+	);
+	assert.equal(decide({ head: HEAD, labels: ["security"], reviews: [code("APPROVE"), sec("Clean")] }).ok, true);
+	const asked = decide({ head: HEAD, labels: [], reviews: [code("APPROVE"), sec("Clean"), sec("Changes requested")] });
+	assert.equal(asked.ok, false);
+	assert.match(asked.reasons.join("\n"), /not clean/u);
+	assert.equal(
+		decide({ head: HEAD, labels: [], reviews: [review(`**Code review: I approve the idea** at \`${HEAD}\`.`)] }).ok,
+		false,
+		"a heading that isn't a verdict",
+	);
+});
+
 test("a merge queue run checks the pull request its queue branch names, at that pull request's own head", () => {
 	// The SHA that ends a queue branch name is the base commit the entry was built on, not the pull request's head.
 	const ref = `refs/heads/gh-readonly-queue/main/pr-7387-${OLD}`;

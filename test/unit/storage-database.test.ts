@@ -25,6 +25,7 @@ import {
 	spawnSyncCollect,
 } from "../helpers/runtime.js";
 import { withNodeSqliteDatabase } from "../helpers/storage-database.js";
+import { TEST_TIMEOUT_MS } from "../helpers/test-timeout.js";
 
 registerSqliteDatabaseConformance({ describe, it: test }, "node SQLite", withNodeSqliteDatabase);
 
@@ -123,10 +124,15 @@ test("SQLite facade binds values without treating them as SQL", async () => {
 	}
 });
 
+// The child's tests get the repository's per-test budget instead of Bun's 5 s default. The open-scope batching test
+// opens and closes eight SQLite connections, so its time follows the runner's load: on Windows farm VMs its median was
+// 0.4 s beside one unit shard and 1.3 s beside two (up to 13 s), and it ran past 5 s in 7 of 1,322 farm runs on 12-06.
 test("SQLite facade conformance also runs in a Bun child", () => {
 	const result = spawnSyncCollect([
 		bunExecutable(),
 		"test",
+		"--timeout",
+		String(TEST_TIMEOUT_MS),
 		join(moduleDir(import.meta.url), "../fixtures/storage-database.bun.ts"),
 	]);
 	assert.equal(result.exitCode, 0, result.stdout.toString() + result.stderr.toString());

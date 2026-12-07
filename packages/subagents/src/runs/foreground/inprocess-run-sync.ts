@@ -11,6 +11,7 @@ import {
 	spanElapsedMs,
 	type TaskElapsedSpan,
 } from "@bastani/atomic";
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { setLongTimeout } from "@bastani/atomic-timers";
 import type { AgentConfig } from "../../agents/agent-types.js";
 import { ensureArtifactsDir, getArtifactPaths, writeArtifact } from "../../shared/artifacts.js";
@@ -613,7 +614,7 @@ async function launchSingleInProcess(
 		const retryStall = startStall(second);
 		if (retryStall === undefined || second.status !== "error") return second;
 		const cause =
-			`Subagent did not start: its start stalled ${sessionStartStepText(stall.step)} after ${Math.round(stall.elapsedMs / 1000)}s and was retried once; the retry stalled ${sessionStartStepText(retryStall.step)} after ${Math.round(retryStall.elapsedMs / 1000)}s. ${retryStall.hint ?? ""}`.trim();
+			`Subagent did not start: its start stalled ${sessionStartStepText(stall.step)} after ${formatDurationText(stall.elapsedMs)} and was retried once; the retry stalled ${sessionStartStepText(retryStall.step)} after ${formatDurationText(retryStall.elapsedMs)}. ${retryStall.hint ?? ""}`.trim();
 		return { ...second, cause, envelope: cause };
 	})().finally(() => finishElapsedSpan(elapsedSpan, options.taskExecution));
 	if (options.onUpdate) {

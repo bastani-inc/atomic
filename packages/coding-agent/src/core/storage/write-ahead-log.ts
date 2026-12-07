@@ -96,21 +96,28 @@ async function switchRetrying(
  * `exec` as one script: one call of `exec`, where `switchToWriteAheadLog` and the settings took three. A failure in it is
  * the switch's first attempt failing, as only the switch fails: it is retried as `switchToWriteAheadLog` retries it,
  * within the same busy timeout, or fails at once, and then the settings run on their own.
+ *
+ * `beforeSwitch` (a PRAGMA) runs before the switch, which writes the file's first page: a setting SQLite fixes once
+ * that page exists, such as `auto_vacuum`, must come first. It only shapes a new file, so a failure of it on its own is
+ * left unreported: the file then keeps the mode SQLite gives it.
  */
 export async function configureConnection(
 	exec: (sql: string) => Awaitable<unknown>,
 	busyTimeoutMs: number,
 	settings: string,
+	beforeSwitch?: string,
 ): Promise<void> {
 	const nextWait = retryAfter(busyTimeoutMs);
 	try {
-		await exec(`PRAGMA busy_timeout=${busyTimeoutMs}; ${WAL_SWITCH}; ${settings}`);
+		const first = beforeSwitch === undefined ? "" : `${beforeSwitch}; `;
+		await exec(`PRAGMA busy_timeout=${busyTimeoutMs}; ${first}${WAL_SWITCH}; ${settings}`);
 		return;
 	} catch (error) {
 		const wait = nextWait(error);
 		await new Promise((resolve) => setTimeout(resolve, wait));
 	}
 	await exec(`PRAGMA busy_timeout=${busyTimeoutMs}`);
+	if (beforeSwitch !== undefined) await Promise.resolve(exec(beforeSwitch)).catch(() => {});
 	await switchRetrying(exec, nextWait);
 	await exec(settings);
 }

@@ -2,6 +2,7 @@ import { lookup } from "node:dns/promises";
 import type { AgentMessage } from "@bastani/atomic-agent-core";
 import type { CompactorApi } from "@bastani/atomic-ai";
 import type { Usage } from "@bastani/atomic-ai/compat";
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { createTimeoutSignal } from "@bastani/atomic-timers";
 import { messageIsLlmVisible } from "../messages.ts";
 import { normalizeModelFailureSignal } from "../model-fallback-failures.ts";
@@ -368,7 +369,7 @@ export async function requestCompactorOutput(request: CompactorRequest): Promise
 				throw new CompactorFailure("request aborted", { code: "request-aborted", model: request.modelId });
 			}
 			if (timeout.aborted) {
-				throw new CompactorFailure(`timed out after ${timeoutMs} ms`, {
+				throw new CompactorFailure(`timed out after ${formatDurationText(timeoutMs)}`, {
 					code: "timeout",
 					timeoutMs,
 					model: request.modelId,

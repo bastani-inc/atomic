@@ -91,12 +91,12 @@ test("each class renders its message and hint once, as a UX contract (#4358)", (
 	);
 	assert.equal(
 		ERRORS.timeout.message,
-		"Decision timed out: no answer within its 5ms deadline while waiting for the decision model (timeout). Retry, or allow a longer deadline (httpIdleTimeoutMs).",
+		"Decision timed out: no answer within its deadline of 5 milliseconds while waiting for the decision model (timeout). Retry, or allow a longer deadline (httpIdleTimeoutMs).",
 	);
 	assert.equal(
 		new DecisionTimeoutError({ timeoutMs: 5, elapsedMs: 6, phase: "classifier", attempts: "Attempts: 1) x." })
 			.message,
-		"Decision timed out: no answer within its 5ms deadline while waiting for the classifier model (timeout). Retry, or allow a longer deadline (httpIdleTimeoutMs). Attempts: 1) x.",
+		"Decision timed out: no answer within its deadline of 5 milliseconds while waiting for the classifier model (timeout). Retry, or allow a longer deadline (httpIdleTimeoutMs). Attempts: 1) x.",
 	);
 	assert.deepEqual(rendered(new DecisionOutputError({ model: "a/b", detail: "bad shape" })), {
 		message:
@@ -124,8 +124,8 @@ test("each class renders its message and hint once, as a UX contract (#4358)", (
 		),
 		{
 			message:
-				"Decision model request failed: a/b returned HTTP 429: rate limited (provider-failure). Retry after 250ms; the provider reported rate_limit_exceeded.",
-			hint: "Retry after 250ms; the provider reported rate_limit_exceeded.",
+				"Decision model request failed: a/b returned HTTP 429: rate limited (provider-failure). Retry after 250 milliseconds; the provider reported rate_limit_exceeded.",
+			hint: "Retry after 250 milliseconds; the provider reported rate_limit_exceeded.",
 		},
 	);
 	assert.equal(

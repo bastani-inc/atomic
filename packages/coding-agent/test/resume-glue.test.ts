@@ -1067,7 +1067,7 @@ test("the catalog timeout error crosses process boundaries intact and is retryab
 	});
 	assert.match(
 		original.message,
-		/^Cannot look up the session: the storage \(postgres\) did not answer within 15000 ms \(catalog-timeout\)\./,
+		/^Cannot look up the session: the storage \(postgres\) did not answer within 15 seconds \(catalog-timeout\)\./,
 	);
 	const copy = rehydrateResumeError(JSON.parse(JSON.stringify(serializeResumeError(original))));
 	assert.ok(copy instanceof ResumeCatalogTimeoutError);

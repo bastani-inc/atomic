@@ -225,7 +225,7 @@ describe("the history search index of a SQLite store", () => {
 			assert.equal(await index.extend("b", HISTORY_TEXT_FORMAT, 0, 256, texts), true);
 		});
 
-		it("are listed a page at a time by session id, without sessions of one entry or complete ones", async () => {
+		it("are listed a page at a time by session id, without complete ones", async () => {
 			const pages: { sessions: string[]; next?: string }[] = [];
 			for (let after: string | undefined, read = 0; read < 10; read++) {
 				const page = await index.backlog!(HISTORY_TEXT_FORMAT, {
@@ -240,13 +240,13 @@ describe("the history search index of a SQLite store", () => {
 				after = page.next;
 			}
 			assert.deepEqual(pages, [
-				{ sessions: ["0001 0/3", "b 256/300"], next: "b" },
+				{ sessions: ["0001 0/3", "a 0/1", "b 256/300"], next: "b" },
 				{ sessions: ["d 0/2", "e 0/2"], next: "e" },
 				{ sessions: ["f 0/2"] },
 			]);
 			const whole = await index.backlog!(HISTORY_TEXT_FORMAT);
 			assert.equal(whole.next, undefined, "2,048 sessions to a page by default");
-			assert.equal(whole.items.length, 5);
+			assert.equal(whole.items.length, 6);
 			const one = await index.backlog!(HISTORY_TEXT_FORMAT, { limit: 0 });
 			assert.deepEqual(
 				{ sessions: one.items.map((item) => item.sessionId), next: one.next },
@@ -255,10 +255,10 @@ describe("the history search index of a SQLite store", () => {
 		});
 
 		it("are counted in the summary of what it covers", async () => {
-			// Sessions of more than one entry: 0001, b, c, d, e and f; c is complete, and b is indexed through 256.
+			// c is complete, and b is indexed through 256.
 			assert.deepEqual(await index.summary!(HISTORY_TEXT_FORMAT), {
-				sessions: 6,
-				entries: 3 + 300 + 2 + 2 + 2 + 2,
+				sessions: 7,
+				entries: 3 + 1 + 300 + 2 + 2 + 2 + 2,
 				completeSessions: 1,
 				indexedEntries: 256 + 2,
 			});

@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
 /**
  * Delivery smoke: runs a built Atomic binary under a short load and checks the delivery and memory guarantees
- * (`checks.ts`). Linux only: it samples the engine's threads from /proc.
+ * (`checks.ts`), on Linux, macOS and Windows. What differs by platform (the environment, the engine's thread sampler,
+ * and how the run's processes are stopped) is in `platform.ts`.
  *
  * The binary runs in a pseudo-terminal against a scripted loopback model (`model-server.ts`). The main session keeps
  * `--children` background subagents running, relaunching each one as it finishes. Every subagent runs background
@@ -56,18 +57,31 @@ import {
 	STEER_PROBE_PROMPT,
 	type Window,
 } from "./model-server.js";
+import {
+	atomicEnvironment,
+	enginePidFrom,
+	loggedStartsFrom,
+	runFolderParent,
+	runProcesses,
+	type SmokePlatform,
+	sampleThreads,
+	shellClock,
+	smokePlatform,
+	stopProcesses,
+} from "./platform.js";
 import { seededRandom, writeSessionStore } from "./session-store.js";
 
 const USAGE = `Usage: bun run scripts/perf/delivery-smoke/smoke.ts --bin ATOMIC_BINARY --out OUT_DIR [options]
 
 Runs a built Atomic binary for --minutes under a load of --children background subagents, then checks that shell
 notices, steers and Intercom messages arrive once and in order, that the engine's memory stays flat, and that history
-searches stay off the engine's own thread. Linux only.
+searches stay off the engine's own thread. Runs on Linux, macOS and Windows.
 
 Exits 0 when every check passes, 1 when any check fails or lacks data, and 2 for a usage error.
 
 Options:
-  --bin FILE        The Atomic binary to run, such as atomic/atomic from atomic-linux-x64.tar.gz (required)
+  --bin FILE        The Atomic binary to run (required): atomic/atomic from atomic-linux-x64.tar.gz or
+                    atomic-darwin-arm64.tar.gz, or atomic.exe from atomic-windows-x64.zip
   --out DIR         Where to write report.json, summary.md and the run's records (required): a new or empty
                     folder, or an earlier smoke's --out, which the smoke empties first
   --children N      Background subagents to keep running, 1-200 (default 20)
@@ -143,7 +157,8 @@ try {
 		process.stdout.write(USAGE);
 		process.exit(0);
 	}
-	if (process.platform !== "linux") throw new UsageError("the delivery smoke runs on Linux only");
+	if (smokePlatform(process.platform) === undefined)
+		throw new UsageError(`the delivery smoke runs on Linux, macOS and Windows, not ${process.platform}`);
 	if (spawnSync(parsed.bin, ["--version"], { encoding: "utf8" }).status !== 0)
 		throw new UsageError(
 			`--bin ${parsed.bin} is not an Atomic binary that runs here: \`${parsed.bin} --version\` failed`,
@@ -160,7 +175,8 @@ try {
 const CHILD_NAME = "smoke-child";
 const MODEL = "smoke-model";
 const scriptDir = dirname(fileURLToPath(import.meta.url));
-const work = mkdtempSync(join(tmpdir(), "atomic-delivery-smoke-"));
+const platform = smokePlatform(process.platform) as SmokePlatform;
+const work = mkdtempSync(join(runFolderParent(platform, tmpdir()), "atomic-delivery-smoke-"));
 const home = join(work, "home");
 const project = join(work, "project");
 const agentDir = join(home, ".atomic", "agent");
@@ -177,25 +193,14 @@ const log = (text: string): void => {
 const sleep = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
 
 /** Atomic gets only what it needs: no provider credential or CI token in this shell reaches the run. */
-const atomicEnv: Record<string, string> = {
-	PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-	SHELL: process.env.SHELL ?? "/bin/bash",
-	LANG: process.env.LANG ?? "C.UTF-8",
-	...(process.env.USER ? { USER: process.env.USER } : {}),
-	...(process.env.LOGNAME ? { LOGNAME: process.env.LOGNAME } : {}),
-	HOME: home,
-	TMPDIR: join(work, "tmp"),
-	ATOMIC_OFFLINE: "1",
-	ATOMIC_SKIP_VERSION_CHECK: "1",
-	ATOMIC_TELEMETRY: "0",
-};
+const atomicEnv = atomicEnvironment(platform, process.env, home, join(work, "tmp"));
 
 const version = spawnSync(options.bin, ["--version"], { encoding: "utf8" }).stdout.trim();
 log(
 	`delivery smoke: ${options.bin} (${version}), ${options.children} subagents, ${options.minutes} minutes, seed ${options.seed}`,
 );
 
-/** Imports the saved sessions the subagents search, 8 at a time. */
+/** Imports the saved sessions the subagents search: the first alone, then 8 at a time. */
 async function importSessions(files: readonly string[]): Promise<{ imported: number; failed: number }> {
 	let next = 0;
 	let imported = 0;
@@ -215,6 +220,13 @@ async function importSessions(files: readonly string[]): Promise<{ imported: num
 				done(code);
 			});
 		});
+	// The first import creates the session store alone. Eight first opens of a new store at once have failed on macOS
+	// with a SQLite disk I/O error, a race in creating the store that this smoke doesn't measure.
+	const first = files[next++];
+	if (first !== undefined) {
+		if ((await one(first)) === 0) imported++;
+		else failed++;
+	}
 	await Promise.all(
 		Array.from({ length: 8 }, async () => {
 			while (next < files.length) {
@@ -227,53 +239,27 @@ async function importSessions(files: readonly string[]): Promise<{ imported: num
 	return { imported, failed };
 }
 
-/** Processes of this run: the ones whose HOME is this run's home. A developer's own Atomic is never one of them. */
-function runProcesses(): number[] {
-	const pids: number[] = [];
-	for (const name of readdirSync("/proc")) {
-		if (!/^\d+$/.test(name) || Number(name) === process.pid) continue;
-		try {
-			if (readFileSync(`/proc/${name}/environ`, "latin1").split("\0").includes(`HOME=${home}`))
-				pids.push(Number(name));
-		} catch {
-			// The process ended or belongs to another user.
-		}
-	}
-	return pids;
-}
-
-/** CPU ticks per thread name of this run's engine; its own thread is `MAIN`. */
-function sampleEngineThreads(): ThreadSample | undefined {
-	const engine = runProcesses().find((pid) => {
-		try {
-			return readFileSync(`/proc/${pid}/cmdline`, "latin1").includes("--internal-engine");
-		} catch {
-			return false;
-		}
-	});
-	if (engine === undefined) return undefined;
-	const ticks: Record<string, number> = {};
-	try {
-		for (const tid of readdirSync(`/proc/${engine}/task`)) {
-			try {
-				const stat = readFileSync(`/proc/${engine}/task/${tid}/stat`, "latin1");
-				const fields = stat.slice(stat.lastIndexOf(") ") + 2).split(" ");
-				const name =
-					Number(tid) === engine ? "MAIN" : readFileSync(`/proc/${engine}/task/${tid}/comm`, "latin1").trim();
-				ticks[name] = (ticks[name] ?? 0) + Number(fields[11]) + Number(fields[12]);
-			} catch {
-				// The thread ended between the listing and the read.
-			}
-		}
-	} catch {
-		return undefined;
-	}
-	return { atSeconds: Math.round(Date.now() / 1000), pid: engine, ticks };
-}
-
-function clockTicksPerSecond(): number {
+const ticksPerSecond = (() => {
+	if (platform !== "linux") return 1;
 	const value = Number(spawnSync("getconf", ["CLK_TCK"], { encoding: "utf8" }).stdout);
 	return Number.isFinite(value) && value > 0 ? value : 100;
+})();
+
+/** The lines of Atomic's event-loop log for this run: each of the run's Atomic processes logs its start there. */
+function eventLoopLines(): string[] {
+	const file = join(out, "event-loop-blocks.jsonl");
+	return (existsSync(file) ? readFileSync(file, "utf8") : "").split("\n");
+}
+
+/** The engine's CPU by thread, now: the engine is the process that last logged its start as the engine. */
+async function sampleEngineThreads(): Promise<ThreadSample | undefined> {
+	const engine = enginePidFrom(eventLoopLines());
+	if (engine === undefined) return undefined;
+	return {
+		atSeconds: Date.now() / 1000,
+		pid: engine,
+		cpuSeconds: await sampleThreads(platform, engine, ticksPerSecond),
+	};
 }
 
 /** Every entry of each smoke session in the run's session store, in order. */
@@ -413,15 +399,28 @@ const server = new SmokeModelServer({
 	words: store.words,
 	eventsFile: join(out, "events.jsonl"),
 	random,
+	shellClock: shellClock(platform),
 });
 writeAgentConfiguration(await server.listen());
 
 const threadSamples: ThreadSample[] = [];
+let threadSamplerError: string | undefined;
+let sampling = false;
 const sampler = setInterval(() => {
-	const sample = sampleEngineThreads();
-	if (sample === undefined) return;
-	threadSamples.push(sample);
-	record("threads.jsonl", sample);
+	if (sampling) return;
+	sampling = true;
+	sampleEngineThreads()
+		.then((sample) => {
+			if (sample === undefined || Object.keys(sample.cpuSeconds).length === 0) return;
+			threadSamples.push(sample);
+			record("threads.jsonl", sample);
+		})
+		.catch((error: unknown) => {
+			threadSamplerError = String(error).split("\n")[0]?.slice(0, 300);
+		})
+		.finally(() => {
+			sampling = false;
+		});
 }, 5000);
 
 const screen = new BenchScreen(160, 40);
@@ -583,13 +582,40 @@ if (exitedEarly === undefined) log("stopping Atomic: the run has ended");
 pty.kill();
 await Promise.race([pty.exited, sleep(5000)]);
 await server.close();
-for (let round = 0; round < 3; round++) {
-	for (const pid of runProcesses()) {
-		try {
-			process.kill(pid, "SIGKILL");
-		} catch {
-			// Already gone.
+// The run's processes end once Atomic is gone, its engine with it. Those still running are stopped on Linux and
+// Windows, and on macOS, where a process can't be stopped only while it is still the one found, left to end on their
+// own. Any still running after 30 seconds are reported, not stopped.
+const runIdentity = { home, executable: options.bin, starts: loggedStartsFrom(eventLoopLines()) };
+const stopStarted = performance.now();
+let stoppedByTheSmoke = 0;
+let firstFound: number | undefined;
+for (;;) {
+	try {
+		const found = await runProcesses(platform, runIdentity, process.pid);
+		firstFound ??= found.length;
+		if (found.length === 0) {
+			log(
+				`the run's ${firstFound} remaining processes ended within ${Math.ceil((performance.now() - stopStarted) / 1000)} s` +
+					(stoppedByTheSmoke > 0 ? `; the smoke stopped ${stoppedByTheSmoke} of them` : ""),
+			);
+			break;
 		}
+		if (performance.now() - stopStarted >= 30_000) {
+			const pids = found.map((one) => one.pid);
+			const inspect =
+				platform === "win32"
+					? `Get-Process -Id ${pids.join(",")} | Format-Table Id, StartTime, Path`
+					: `ps -o pid,lstart,command -p ${pids.join(",")}`;
+			log(
+				`${found.length} of the run's processes still run 30 s after Atomic was stopped, and the smoke leaves them: ` +
+					`${pids.join(" ")}. Check them with \`${inspect}\` before you stop them`,
+			);
+			break;
+		}
+		stoppedByTheSmoke += await stopProcesses(platform, home, found);
+	} catch (error) {
+		log(`stopping the run's processes: ${String(error).split("\n")[0]}`);
+		break;
 	}
 	await sleep(1000);
 }
@@ -685,7 +711,7 @@ const evidence: Evidence = {
 	},
 	heap,
 	threads: threadSamples,
-	clockTicksPerSecond: clockTicksPerSecond(),
+	...(threadSamples.length < 3 && threadSamplerError !== undefined ? { threadSamplerError } : {}),
 	searches: {
 		finished: windows.reduce((sum, window) => sum + window.searchDone.length, 0),
 		p50PerMinuteMs: windows
@@ -740,6 +766,12 @@ if (options.heapHistory !== undefined && heapCheck?.pass && heapCheck.heapGrowth
 }
 const code = exitCodeOf(results, EXPECTED_FAILURES);
 log(`delivery smoke ${verdictOf(results, EXPECTED_FAILURES)}`);
-if (!options.keep) rmSync(work, { recursive: true, force: true });
-else log(`kept the run's folder: ${work}`);
+if (!options.keep) {
+	try {
+		rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 1000 });
+	} catch (error) {
+		// Windows keeps a file open a moment after its process ends; the folder is in the temp folder either way.
+		log(`could not remove the run's folder ${work}: ${String(error).split("\n")[0]}`);
+	}
+} else log(`kept the run's folder: ${work}`);
 process.exit(code);

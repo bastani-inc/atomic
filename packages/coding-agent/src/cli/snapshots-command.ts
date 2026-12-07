@@ -6,6 +6,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { dirname, resolve, sep } from "node:path";
+import { createInterface } from "node:readline/promises";
 import { APP_NAME } from "../config.js";
 import { SettingsManager } from "../core/settings-manager.ts";
 import { resolveSnapshotLocalPath } from "../core/snapshot-storage/config.js";
@@ -25,7 +26,7 @@ import {
 	snapshotStorageError,
 	toOpenSnapshotObjectStoreOptions,
 } from "../core/snapshot-storage/index.js";
-import { verifyLocalBaseCache } from "../core/snapshots/base-image.js";
+import { displayedBaseRepoUrl, verifyLocalBaseCache } from "../core/snapshots/base-image.js";
 import {
 	changeFolderCommand,
 	checkpointSnapshotBase,
@@ -43,8 +44,10 @@ import {
 	prepareSnapshotBaseInternal,
 	publishSnapshotBaseFromHandle,
 	quoteShellWord,
+	type RemoveSnapshotChainReport,
 	readChainMarker,
 	releaseSnapshotBaseCheckpoint,
+	removeSnapshotChain,
 	resolveWorktreeStateDir,
 	restoreSnapshotInternal,
 	rollbackSnapshotInternal,
@@ -78,12 +81,13 @@ const HELP = `Usage:
   ${APP_NAME} snapshots storage <url> [--project]
   ${APP_NAME} snapshots base create [--repo <url|path>] [--ref <ref>] [--source-image <path>] [--size <bytes>] [--env-hash <hash>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--force] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
-  ${APP_NAME} snapshots save [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--engine <mode>] [--json]
+  ${APP_NAME} snapshots save [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots restore [--snapshots | --no-snapshots] [--chain <chain-id>] [--generation <n> | --snapshot <id>] [--force] [--mount-helper <path>] [--from-chain <chain-id> --new-chain] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots head [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots list [--worktree <dir>] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--force] [--mount-helper <path>] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots fork (--from-chain <chain-id> [--generation <n> | --snapshot <id>] | --new-chain) [--worktree <dir>] [--chain <new-chain-id>] [--from-storage <url>] [--from-credential-file <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--into <dir>] [--image <path>] [--verify-base] [--json]
+  ${APP_NAME} snapshots remove --chain <chain-id> [--dry-run] [--yes] [--force] [--no-active-writers] [--worktree <dir>] [--storage <url>] [--credential-file <path>] [--json]
   ${APP_NAME} snapshots collect [--dry-run] [--grace <seconds>] [--no-active-writers] [--storage <url>] [--credential-file <path>] [--json]
 
 Commands:
@@ -121,6 +125,13 @@ Commands:
   list     List every retained generation on a chain (plus store head summary and attestation).
   rollback Publish a new generation equal to an earlier generation (after mount succeeds) under the usual fence.
   fork     Start a new chain (generation 1) from a stored generation (--from-chain) or this worktree (--new-chain).
+  remove   Remove a chain from snapshot storage: its head and the manifests of its generations. Then
+           \`${APP_NAME} snapshots collect\` deletes the stored objects no other chain uses. Pass --dry-run to see the
+           head, the generations and about how many bytes collect would free. It can't be undone: on a terminal it
+           asks first; elsewhere it needs --yes. It refuses the chain this worktree saves to unless you pass --force;
+           that worktree's next save then starts the chain afresh. When it can't tell whether this worktree saves to
+           the chain in this storage, it refuses too and says what to run. --no-active-writers: you assert that nothing
+           saves to this storage, for storage that can't refuse deleting a head a save just changed.
   collect  Run mark-and-sweep garbage collection on snapshot storage, deleting unreferenced data
            objects older than --grace seconds (default ${DEFAULT_SNAPSHOT_GRACE_SECONDS}, at least ${MIN_SAFE_SNAPSHOT_GRACE_SECONDS}). Pass --dry-run to preview.
            --no-active-writers: you assert that no save runs against this storage while collect runs; it allows
@@ -145,16 +156,19 @@ Options:
   --from-storage <url>  (fork) Read the source chain from other storage.
   --from-credential-file <path>  (fork) Credential file for --from-storage; it needs --from-storage.
   --mount-helper <path> Program that mounts and unmounts worktree images (default: snapshots.mountHelper).
-  --engine <mode>       (save) How the diff finds changed blocks: auto, metadata-only, or content.
   --snapshots, --no-snapshots  Turn snapshots on or off for this command only, as they do for an \`${APP_NAME}\`
                         session. Only the commands that refuse while snapshots are off take them: status, save,
                         restore, rollback and head.
   --json                Print one JSON document on stdout, errors included: {"error": {"code", "message"}}.
                         A usage mistake has code "usage".
   --snapshots-<name>    --storage, --base-storage, --chain, --credential-file, --base-credential-file,
-                        --mount-helper and --engine also take the --snapshots-<name> spelling of \`${APP_NAME}\` runs.
+                        and --mount-helper also take the --snapshots-<name> spelling of \`${APP_NAME}\` runs.
 
-Exit status: 0 done, 1 failed, 2 usage mistake, 3 collect deleted nothing because saves might be running.
+Exit codes:
+  0  Done, a dry run included.
+  1  Failed, or you answered no when remove asked to confirm.
+  2  Usage mistake, including remove without --yes where there is no terminal to confirm on.
+  3  collect deleted nothing because saves might be running.
 
 SIGTERM or SIGINT stops a running command cleanly: it releases any checkpoint it holds, reports code "aborted", and
 exits 143 (SIGTERM) or 130 (SIGINT). It stops when the step it is in ends, which on a large save can take as long
@@ -173,7 +187,7 @@ const HOST_HELP = `Usage:
   ${APP_NAME} snapshots host verify [--all] [--json]
   ${APP_NAME} snapshots host detach --image <path> [--mount-helper <socket>] [--mount-helper-image-dir <dir>] [--json]
   ${APP_NAME} snapshots host init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--force] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n>] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
-  ${APP_NAME} snapshots host save [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--turn <id>] [--helper-base-id <id>] [--head-must-be <n>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--engine <mode>] [--scan-secrets-file <path>] [--json] [--json-events]
+  ${APP_NAME} snapshots host save [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--turn <id>] [--helper-base-id <id>] [--head-must-be <n>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--scan-secrets-file <path>] [--json] [--json-events]
   ${APP_NAME} snapshots host restore [--snapshots | --no-snapshots] [--chain <chain-id>] [--generation <n> | --snapshot <id>] [--force] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n> [--skip-unacknowledged]] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots host rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--force] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n>] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
 
@@ -244,6 +258,11 @@ export interface SnapshotsCommandContext {
 	readonly stderr?: (line: string) => void;
 	/** Where SIGTERM and SIGINT arrive (default: this process). Either one stops the running command cleanly. */
 	readonly signals?: SnapshotsCommandSignals;
+	/**
+	 * Asks a yes-or-no question for a command that can't be undone. Default: asks on the terminal when stdin and stdout
+	 * are both terminals; otherwise there is nobody to ask and the command needs --yes.
+	 */
+	readonly confirm?: (question: string) => Promise<boolean>;
 }
 
 /** The part of `process` the command listens on for SIGTERM and SIGINT. */
@@ -259,6 +278,13 @@ const STOP_EXIT_CODE: Readonly<Record<StopSignal, number>> = { SIGINT: 130, SIGT
 
 type SubcommandContext = SnapshotsCommandContext & {
 	readonly signal: AbortSignal;
+	/**
+	 * Called by a command whose result stands although a stop arrived while it ran, because the step the stop came in
+	 * can't be left half done: the command exits with its own code instead of the stop's.
+	 */
+	readonly finishedDespiteStop: () => void;
+	/** The signal that stopped the command, once one has. */
+	readonly stoppedBy: () => StopSignal | undefined;
 	/** The verb after `snapshots host`, when the command is a host command. */
 	readonly hostVerb?: string;
 };
@@ -350,6 +376,62 @@ function stoppedAtOnceError(signal: StopSignal): SnapshotError {
 	});
 }
 
+/**
+ * Asks `question` with a `[y/N]` hint and reads one answer: `y` or `yes` (any case) is yes; anything else, an empty
+ * line or Ctrl+D is no. Ctrl+C, which the terminal hands to the question instead of sending SIGINT, closes it as a no
+ * and calls `onInterrupt`, so the caller can stop as SIGINT would. A `signal` that aborts closes the question, as a
+ * no, so nothing keeps reading the terminal after a stop.
+ */
+export async function confirmOnTerminal(
+	question: string,
+	streams: { readonly input: NodeJS.ReadableStream; readonly output: NodeJS.WritableStream } = {
+		input: process.stdin,
+		output: process.stdout,
+	},
+	signal?: AbortSignal,
+	onInterrupt?: () => void,
+): Promise<boolean> {
+	if (signal?.aborted) return false;
+	const rl = createInterface({ input: streams.input, output: streams.output });
+	// Input that ends before a line is answered (Ctrl+D, a closed pipe) is a no, not a question left waiting.
+	const ended = new Promise<string>((resolve) => rl.once("close", () => resolve("")));
+	const onStop = () => rl.close();
+	signal?.addEventListener("abort", onStop, { once: true });
+	rl.once("SIGINT", () => {
+		rl.close();
+		onInterrupt?.();
+	});
+	try {
+		return /^y(es)?$/iu.test((await Promise.race([rl.question(`${question} [y/N] `), ended])).trim());
+	} catch {
+		// Ctrl+D or Ctrl+C at the question is a no.
+		return false;
+	} finally {
+		signal?.removeEventListener("abort", onStop);
+		rl.close();
+	}
+}
+
+/** What `atomic snapshots remove` shows before it removes anything, or after a dry run. */
+function describeChainRemoval(report: RemoveSnapshotChainReport): string[] {
+	const lines = [
+		report.head
+			? `Chain ${report.chain} in ${report.storage}: head generation ${report.head.generation} (snapshot ${report.head.snapshotId}, saved ${report.head.updatedAt}), ${report.generations.length} generation(s) kept (${report.generations[0]?.generation ?? report.head.generation}–${report.head.generation}).`
+			: `Chain ${report.chain} in ${report.storage} has no head; an earlier removal left ${report.manifestKeys.length} of its manifest(s).`,
+		`Removing it deletes ${report.head ? "its head and " : ""}its ${report.manifestKeys.length} manifest(s). \`${APP_NAME} snapshots collect\` then deletes about ${formatBytesHuman(report.reclaimableBytes)} of stored objects that no other chain or prepared base uses.`,
+	];
+	if (report.worktreeChain === "yes") {
+		lines.push(
+			`This worktree saves to this chain: removing it needs --force, and the worktree's next save then starts the chain afresh at generation 1.`,
+		);
+	} else if (report.worktreeChain === "unknown") {
+		lines.push(
+			`This worktree's marker names this chain, but Atomic can't tell whether it saves to it in this storage: removing it needs --force and leaves the marker as it is. If the worktree's next save then stops with head-missing, run \`${APP_NAME} snapshots save --new-chain\` in it.`,
+		);
+	}
+	return lines;
+}
+
 /** A mistake in how a subcommand was called: reported in one line with a pointer to `--help`, exit code 2. */
 class SnapshotsUsageError extends Error {
 	/** Whether the message already says what to run, so no pointer to `--help` follows it. */
@@ -430,8 +512,6 @@ const STATUS_JSON_KEYS = [
 	"baseStorageSource",
 	"chain",
 	"chainSource",
-	"engine",
-	"engineSource",
 	"availableEngine",
 	"fsType",
 	"imageFormat",
@@ -783,6 +863,7 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 	const signals: SnapshotsCommandSignals = context.signals ?? process;
 	const stop = new AbortController();
 	let stoppedBy: StopSignal | undefined;
+	let finishedDespiteStop = false;
 	const onStopSignal = (signal: StopSignal): void => {
 		if (stoppedBy !== undefined) {
 			// A second signal while the first one's cleanup runs: stop now, still with the one report a run prints.
@@ -824,11 +905,20 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 		}
 		const code = await runSnapshotsSubcommand(
 			commandArgs,
-			{ ...context, cwd, signal: stop.signal, ...(hostVerb !== undefined ? { hostVerb } : {}) },
+			{
+				...context,
+				cwd,
+				signal: stop.signal,
+				finishedDespiteStop: () => {
+					finishedDespiteStop = true;
+				},
+				stoppedBy: () => stoppedBy,
+				...(hostVerb !== undefined ? { hostVerb } : {}),
+			},
 			args,
 			context.cwd,
 		);
-		return stoppedBy !== undefined ? STOP_EXIT_CODE[stoppedBy] : code;
+		return stoppedBy !== undefined && !finishedDespiteStop ? STOP_EXIT_CODE[stoppedBy] : code;
 	} catch (error) {
 		if (error instanceof SnapshotsUsageError) {
 			const message = error.complete
@@ -879,9 +969,11 @@ async function runSnapshotsSubcommand(
 			2,
 		);
 	const reportFailure = (error: unknown, asJson: boolean): number => {
-		const payload = errorPayload(error);
+		// What a signal stopped reports the stop, as the top-level handler does, whatever the step it was in then failed with.
+		const failure = context.signal.aborted ? toSnapshotError(context.signal.reason) : error;
+		const payload = errorPayload(failure);
 		if (asJson) out(cliJson({ error: payload }));
-		else errOut(errorLine(payload.code, cliText(humanMessage(error, payload.message))));
+		else errOut(errorLine(payload.code, cliText(humanMessage(failure, payload.message))));
 		return 1;
 	};
 	/** A run stopped by SIGTERM or SIGINT never reports success, even when its last step finished. */
@@ -1094,6 +1186,8 @@ async function runSnapshotsSubcommand(
 						...(liveStatus.mountHelper ? { mountHelper: liveStatus.mountHelper } : {}),
 					})
 				: undefined;
+		const stoppedDuringChecks = reportIfStopped(asJson);
+		if (stoppedDuringChecks !== undefined) return stoppedDuringChecks;
 
 		// A check that finds the storage unusable (missing container, refused credentials) means nothing is saved.
 		const checkCode = checkError?.code ?? (probe?.ok === false ? probe.errorCode : undefined);
@@ -1154,11 +1248,11 @@ async function runSnapshotsSubcommand(
 					`Base storage: ${shown.baseStorage} (${shown.baseStorageType}, from ${formatSnapshotSettingSource(shown.baseStorageSource ?? "default", sourcePaths)})`,
 				);
 			}
-			const engineSuffix = shown.availableEngine
-				? `, on ${shown.fsType ?? "file system"}: ${shown.availableEngine}`
+			const engine = shown.availableEngine
+				? ` | Engine: ${shown.availableEngine} (on ${shown.fsType ?? "this file system"})`
 				: "";
 			out(
-				`Image format: ${shown.imageFormat} | Engine: ${shown.engine} (${formatSnapshotSettingSource(shown.engineSource ?? "default", sourcePaths)}${engineSuffix})${shown.compression ? ` | Compression: ${shown.compression}` : ""}`,
+				`Image format: ${shown.imageFormat}${engine}${shown.compression ? ` | Compression: ${shown.compression}` : ""}`,
 			);
 			if (shown.imageSizeBytes !== undefined && shown.maxDiffBytes !== undefined) {
 				out(
@@ -1306,6 +1400,8 @@ async function runSnapshotsSubcommand(
 			} catch (error) {
 				problem = errorPayload(error).message;
 			}
+			const stoppedDuringProbe = reportIfStopped(false);
+			if (stoppedDuringProbe !== undefined) return stoppedDuringProbe;
 			if (problem !== undefined) {
 				errOut(
 					`Warning: Atomic can't use this storage yet, so nothing is saved until it can: ${problem} Check again with \`${APP_NAME} snapshots status --check\`.`,
@@ -1317,6 +1413,8 @@ async function runSnapshotsSubcommand(
 			imageDir: effective.imageDir,
 			...(effective.mountHelper ? { mountHelper: effective.mountHelper } : {}),
 		});
+		const stoppedDuringMountCheck = reportIfStopped(false);
+		if (stoppedDuringMountCheck !== undefined) return stoppedDuringMountCheck;
 		if (mountCheck.ok === false) {
 			errOut(
 				`Warning: ${mountCheck.message} Until then, Atomic can't make, restore or save worktrees. Check again with \`${APP_NAME} snapshots status --check\`.`,
@@ -1351,7 +1449,10 @@ async function runSnapshotsSubcommand(
 		}
 		settings.setSnapshotStorageSettings({ on: false }, scope);
 		await settings.flush();
+		// The setting is saved: say so, then report a stop that came meanwhile, as `on` does.
 		out(`Snapshots turned off in ${scope} settings.`);
+		const stopped = reportIfStopped(false);
+		if (stopped !== undefined) return stopped;
 		return 0;
 	}
 
@@ -1382,7 +1483,10 @@ async function runSnapshotsSubcommand(
 			const parsed = parseSnapshotStorageUrl(urlArg, "cli", "snapshots.storage");
 			settings.setSnapshotStorageSettings({ storage: parsed.canonicalUrl }, scope);
 			await settings.flush();
+			// The setting is saved: say so, then report a stop that came meanwhile, as `on` does.
 			out(`Saved snapshot storage ${parsed.canonicalUrl} (${parsed.storageType}) in ${scope} settings.`);
+			const stopped = reportIfStopped(false);
+			if (stopped !== undefined) return stopped;
 			return 0;
 		} catch (error) {
 			return reportFailure(error, false);
@@ -1461,7 +1565,10 @@ async function runSnapshotsSubcommand(
 					env: context.env,
 					...(asJson
 						? {}
-						: { onProgress: (step: SnapshotBaseProgress) => errOut(baseProgressLine(step, repoUrl, ref)) }),
+						: {
+								onProgress: (step: SnapshotBaseProgress) =>
+									errOut(baseProgressLine(step, displayedBaseRepoUrl(repoUrl), ref)),
+							}),
 					cli: {
 						...(storageOverride ? { storage: storageOverride } : {}),
 						...(credFileOverride ? { credentialFile: credFileOverride } : {}),
@@ -1469,6 +1576,8 @@ async function runSnapshotsSubcommand(
 						...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
 					},
 				});
+				const stopped = reportIfStopped(asJson);
+				if (stopped !== undefined) return stopped;
 				if (asJson) {
 					out(JSON.stringify({ base: res.base, localBasePath: res.localBasePath, reused: res.reused }, null, 2));
 				} else {
@@ -1502,6 +1611,8 @@ async function runSnapshotsSubcommand(
 				{ requireStorageWhenEnabled: false },
 			);
 			const result = await verifyLocalBaseCache(config.baseCacheDir, { all });
+			const stopped = reportIfStopped(asJson);
+			if (stopped !== undefined) return stopped;
 			if (asJson) {
 				out(JSON.stringify({ baseCacheDir: config.baseCacheDir, ...result }, null, 2));
 			} else if (result.cached === 0) {
@@ -1571,6 +1682,8 @@ async function runSnapshotsSubcommand(
 							...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
 						},
 					});
+					const stopped = reportIfStopped(asJson);
+					if (stopped !== undefined) return stopped;
 					if (asJson) out(JSON.stringify({ base: seeded.base, localBasePath: seeded.localBasePath }, null, 2));
 					else out(`seeded base ${seeded.base.baseId} at ${seeded.localBasePath}`);
 					return 0;
@@ -1587,6 +1700,8 @@ async function runSnapshotsSubcommand(
 						...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
 					},
 				});
+				const stopped = reportIfStopped(asJson);
+				if (stopped !== undefined) return stopped;
 				if (asJson) {
 					out(
 						JSON.stringify(
@@ -1669,6 +1784,7 @@ async function runSnapshotsSubcommand(
 						throw new SnapshotsUsageError(`"${named("base checkpoint")}" needs --image <path>`);
 					}
 					const ckpt = await checkpointSnapshotBase({ ...hostOptions, imagePath });
+					// Reported even after a stop: only this handle lets the mount helper release the copy it now keeps.
 					if (asJson) out(JSON.stringify(ckpt, null, 2));
 					else {
 						const handle = JSON.stringify(ckpt.handle ?? null);
@@ -1686,11 +1802,15 @@ async function runSnapshotsSubcommand(
 					const handle = parseJsonOrText(handleText);
 					if (action === "release") {
 						const released = await releaseSnapshotBaseCheckpoint({ ...hostOptions, handle });
+						const stopped = reportIfStopped(asJson);
+						if (stopped !== undefined) return stopped;
 						if (asJson) out(JSON.stringify(released, null, 2));
 						else out(released.alreadyReleased ? "the mount helper had already released it" : "released");
 						return 0;
 					}
 					const published = await publishSnapshotBaseFromHandle({ ...hostOptions, handle, ...metadata });
+					const stopped = reportIfStopped(asJson);
+					if (stopped !== undefined) return stopped;
 					if (asJson) out(JSON.stringify(published, null, 2));
 					else
 						out(
@@ -1712,6 +1832,8 @@ async function runSnapshotsSubcommand(
 						...(expectCompactSha256 !== undefined ? { compactSha256: expectCompactSha256 } : {}),
 					},
 				});
+				const stopped = reportIfStopped(asJson);
+				if (stopped !== undefined) return stopped;
 				if (asJson) out(JSON.stringify(fetched, null, 2));
 				else
 					out(
@@ -1859,7 +1981,6 @@ async function runSnapshotsSubcommand(
 		let baseCredFileOverride: string | undefined;
 		let mountHelperOverride: string | undefined;
 		const helperDirs: { mountHelperImageDir?: string; mountHelperSlotDir?: string } = {};
-		let engineOverride: "auto" | "metadata-only" | "content" | undefined;
 		let turn: string | undefined;
 		let helperBaseId: string | undefined;
 		let headMustBe: number | undefined;
@@ -1917,13 +2038,6 @@ async function runSnapshotsSubcommand(
 			} else if (arg === "--helper-base-id") {
 				helperBaseId = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--engine" || arg === "--snapshots-engine") {
-				const raw = parseFlagValue(args, i, arg);
-				i += 1;
-				if (raw !== "auto" && raw !== "metadata-only" && raw !== "content") {
-					throw new SnapshotsUsageError(`Invalid ${arg} value "${raw}": expected auto, metadata-only, or content`);
-				}
-				engineOverride = raw;
 			} else if (arg === "--help" || arg === "-h") {
 				out(help);
 				return 0;
@@ -1974,7 +2088,6 @@ async function runSnapshotsSubcommand(
 				...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
 				...(mountHelperOverride !== undefined ? { mountHelper: mountHelperOverride } : {}),
 				...helperDirs,
-				...(engineOverride !== undefined ? { engine: engineOverride } : {}),
 			},
 		};
 		let saved = await saveSnapshotInternal({ ...saveOptions, reason: "manual" });
@@ -2089,6 +2202,8 @@ async function runSnapshotsSubcommand(
 				...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
 			},
 		});
+		const stopped = reportIfStopped(asJson);
+		if (stopped !== undefined) return stopped;
 		if (!report.saved && !report.chain) {
 			out(asJson ? "null" : "No snapshot chain for this worktree yet.");
 			return 0;
@@ -2166,6 +2281,8 @@ async function runSnapshotsSubcommand(
 					...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
 				},
 			});
+			const stopped = reportIfStopped(asJson);
+			if (stopped !== undefined) return stopped;
 			if (asJson) {
 				out(cliJson(listed));
 			} else if (listed.generations.length === 0) {
@@ -2791,6 +2908,165 @@ async function runSnapshotsSubcommand(
 		}
 	}
 
+	if (subcommand === "remove") {
+		let asJson = false;
+		let dryRun = false;
+		let yes = false;
+		let force = false;
+		let noActiveWriters = false;
+		let chain: string | undefined;
+		let worktreeDir: string | undefined;
+		let storageOverride: string | undefined;
+		let credFileOverride: string | undefined;
+		for (let i = 1; i < args.length; i++) {
+			const arg = args[i]!;
+			if (arg === "--json") asJson = true;
+			else if (arg === "--dry-run") dryRun = true;
+			else if (arg === "--yes") yes = true;
+			else if (arg === "--force") force = true;
+			else if (arg === "--no-active-writers") noActiveWriters = true;
+			else if (arg === "--chain") {
+				chain = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--worktree") {
+				worktreeDir = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--storage") {
+				storageOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--credential-file") {
+				credFileOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--help" || arg === "-h") {
+				out(HELP.trimEnd());
+				return 0;
+			} else {
+				throw new SnapshotsUsageError(`Unknown option for "${APP_NAME} snapshots remove": ${arg}`);
+			}
+		}
+		if (chain === undefined) {
+			throw new SnapshotsUsageError(
+				`"${APP_NAME} snapshots remove" needs --chain <chain-id>; \`${APP_NAME} snapshots list\` shows this worktree's chain`,
+			);
+		}
+		const confirm =
+			context.confirm ??
+			(process.stdin.isTTY && process.stdout.isTTY && !asJson
+				? (q: string) =>
+						// Ctrl+C at the question stops the command as SIGINT does (exit 130), not as an answer of no.
+						confirmOnTerminal(q, undefined, context.signal, () => process.emit("SIGINT", "SIGINT"))
+				: undefined);
+		if (!dryRun && !yes && confirm === undefined) {
+			throw new SnapshotsUsageError(
+				`"${APP_NAME} snapshots remove" can't be undone and there is no terminal to confirm it on: run it with --dry-run to see what it removes, then with --yes`,
+			);
+		}
+		// Suggested commands keep the storage, credential file and worktree this run used.
+		const targetArgs = [
+			...(worktreeDir !== undefined ? ["--worktree", quoteShellWord(worktreeDir)] : []),
+			...(storageOverride !== undefined ? ["--storage", quoteShellWord(storageOverride)] : []),
+			...(credFileOverride !== undefined ? ["--credential-file", quoteShellWord(credFileOverride)] : []),
+		].join(" ");
+		const withTarget = (command: string) => (targetArgs === "" ? command : `${command} ${targetArgs}`);
+		/** The report of a removal stopped before it deleted anything. */
+		const reportStoppedBeforeRemoving = (): number | undefined => {
+			if (!context.signal.aborted) return undefined;
+			const by = context.stoppedBy();
+			return reportFailure(
+				new SnapshotError({
+					code: "aborted",
+					message: `Stopped${by ? ` by ${by}` : ""} before removing anything; nothing was removed.`,
+					retryable: true,
+				}),
+				asJson,
+			);
+		};
+		const printChainRemoval = (report: RemoveSnapshotChainReport) => {
+			if (asJson) {
+				out(cliJson(report));
+				return;
+			}
+			out(
+				`Removed chain ${report.chain} from ${report.storage}: ${report.head ? `its head (generation ${report.head.generation}) and ` : ""}${report.manifestKeys.length} manifest(s).${report.worktreeChain === "yes" && report.head ? " This worktree's next save starts the chain afresh at generation 1." : ""}${report.worktreeChain === "unknown" ? ` This worktree's marker was left as it is: if its next save stops with head-missing, run \`${APP_NAME} snapshots save --new-chain\` in it.` : ""}`,
+			);
+			out(
+				`To delete its stored objects, run: ${APP_NAME} snapshots collect --storage ${quoteShellWord(report.storage)}${credFileOverride !== undefined ? ` --credential-file ${quoteShellWord(credFileOverride)}` : ""}`,
+			);
+		};
+		const request = {
+			chain,
+			cwd: worktreeDir !== undefined ? resolve(context.cwd, worktreeDir) : context.cwd,
+			force,
+			noActiveWriters,
+			agentDir: context.agentDir,
+			env: context.env,
+			snapshots: {
+				...(storageOverride !== undefined ? { storage: storageOverride } : {}),
+				...(credFileOverride !== undefined ? { credentialFile: credFileOverride } : {}),
+			},
+			signal: context.signal,
+		};
+		try {
+			if (!dryRun && !yes && confirm !== undefined) {
+				const preview = await removeSnapshotChain({ ...request, dryRun: true });
+				const stoppedBeforeAsking = reportStoppedBeforeRemoving();
+				if (stoppedBeforeAsking !== undefined) return stoppedBeforeAsking;
+				for (const line of describeChainRemoval(preview)) out(line);
+				// A stop while the question waits is not an answer: nothing is removed, and the command reports the stop.
+				const answered = await new Promise<boolean>((resolveAnswer) => {
+					const onStop = () => resolveAnswer(false);
+					context.signal.addEventListener("abort", onStop, { once: true });
+					confirm(`Remove chain ${chain}?`).then(
+						(yes) => {
+							context.signal.removeEventListener("abort", onStop);
+							resolveAnswer(yes);
+						},
+						() => {
+							context.signal.removeEventListener("abort", onStop);
+							resolveAnswer(false);
+						},
+					);
+				});
+				const stoppedWhileAsking = reportStoppedBeforeRemoving();
+				if (stoppedWhileAsking !== undefined) return stoppedWhileAsking;
+				if (!answered) {
+					out("Nothing was removed.");
+					return 1;
+				}
+				// Remove exactly what was shown: a save that moved the head meanwhile makes the removal refuse.
+				const report = await removeSnapshotChain({ ...request, expectHead: preview.head ?? null });
+				// A stop that came once deleting had started didn't interrupt it: the chain is removed.
+				context.finishedDespiteStop();
+				printChainRemoval(report);
+				return 0;
+			}
+			const report = await removeSnapshotChain({ ...request, dryRun });
+			if (report.dryRun) {
+				const stopped = reportStoppedBeforeRemoving();
+				if (stopped !== undefined) return stopped;
+			} else {
+				context.finishedDespiteStop();
+			}
+			if (asJson) {
+				out(cliJson(report));
+			} else if (report.dryRun) {
+				for (const line of describeChainRemoval(report)) out(line);
+				out(
+					`Nothing was removed. To remove it, run: ${withTarget(`${APP_NAME} snapshots remove --chain ${quoteShellWord(chain)}`)}${report.worktreeChain === "no" ? "" : " --force"} --yes`,
+				);
+			} else {
+				printChainRemoval(report);
+			}
+			return 0;
+		} catch (error) {
+			// The removal takes a stop only before it starts deleting, so a stop it reports removed nothing.
+			if (context.signal.aborted && toSnapshotError(error).code === "aborted") {
+				return reportStoppedBeforeRemoving() ?? reportFailure(error, asJson);
+			}
+			return reportFailure(error, asJson);
+		}
+	}
+
 	if (subcommand === "collect") {
 		let dryRun = false;
 		let noActiveWriters = false;
@@ -2841,30 +3117,40 @@ async function runSnapshotsSubcommand(
 				{ requireStorageWhenEnabled: false },
 			);
 			const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, context.env));
+			const storeUrl = store.url;
+			let result: Awaited<ReturnType<typeof collectSnapshotStoreGarbage>>;
 			try {
-				const result = await collectSnapshotStoreGarbage(store, { graceSeconds, dryRun, noActiveWriters });
-				if (asJson) {
-					out(JSON.stringify(result, null, 2));
-				} else if (result.status === "skipped") {
-					out(`Snapshot collection skipped (${result.skipReason ?? "busy"}) on ${store.url}.`);
-				} else if (result.dryRun) {
-					out(
-						`Dry run on ${store.url}: scanned ${result.manifestsScanned} manifest(s) and ${result.dataObjectsScanned} data object(s); ` +
-							`${result.liveObjects} live, ${result.candidateObjects.length} eligible for deletion (${result.bytesReclaimed} bytes) with grace ${graceSeconds}s.` +
-							(noActiveWriters ? "" : " A real run checks whether this storage needs --no-active-writers."),
-					);
-				} else {
-					out(
-						`Collected ${result.deleted.length} unreferenced object(s) (${result.bytesReclaimed} bytes) from ${store.url} ` +
-							`(${result.liveObjects} live retained, ${result.skippedPrecondition.length} kept because a save was using them, ${result.failed.length} failed).`,
-					);
-				}
-				return result.failed.length > 0 ? 1 : 0;
+				result = await collectSnapshotStoreGarbage(store, { graceSeconds, dryRun, noActiveWriters });
 			} finally {
 				await store.close();
 			}
+			// After the store is closed, so a signal during the close is reported too.
+			const stopped = reportIfStopped(asJson);
+			if (stopped !== undefined) return stopped;
+			if (asJson) {
+				out(JSON.stringify(result, null, 2));
+			} else if (result.status === "skipped") {
+				out(`Snapshot collection skipped (${result.skipReason ?? "busy"}) on ${storeUrl}.`);
+			} else if (result.dryRun) {
+				out(
+					`Dry run on ${storeUrl}: scanned ${result.manifestsScanned} manifest(s) and ${result.dataObjectsScanned} data object(s); ` +
+						`${result.liveObjects} live, ${result.candidateObjects.length} eligible for deletion (${result.bytesReclaimed} bytes) with grace ${graceSeconds}s.` +
+						(noActiveWriters ? "" : " A real run checks whether this storage needs --no-active-writers."),
+				);
+			} else {
+				out(
+					`Collected ${result.deleted.length} unreferenced object(s) (${result.bytesReclaimed} bytes) from ${storeUrl} ` +
+						`(${result.liveObjects} live retained, ${result.skippedPrecondition.length} kept because a save was using them, ${result.failed.length} failed).`,
+				);
+			}
+			return result.failed.length > 0 ? 1 : 0;
 		} catch (error) {
-			if (!noActiveWriters && isSnapshotStoreError(error) && error.operation === "collectGarbage") {
+			if (
+				!context.signal.aborted &&
+				!noActiveWriters &&
+				isSnapshotStoreError(error) &&
+				error.operation === "collectGarbage"
+			) {
 				const command = [
 					`${APP_NAME} snapshots collect`,
 					...args.slice(1).map((arg) => quoteShellWord(arg)),

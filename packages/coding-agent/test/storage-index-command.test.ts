@@ -321,18 +321,18 @@ describe("atomic storage index", () => {
 			assert.deepEqual(await run("status", ...named()), {
 				code: 0,
 				out: [
-					"Search index: 1 of 2 sessions complete, 2 of 6 entries indexed (33.3%). Sessions of one entry are not counted.",
+					"Search index: 1 of 3 sessions complete, 2 of 7 entries indexed (28.5%).",
 					"Background indexing: not running. Run `atomic storage index` to index the rest now.",
 				],
 				errors: [],
 			});
 			assert.deepEqual(JSON.parse((await run("status", "--json", ...named())).out.join("\n")), {
 				index: true,
-				sessions: 2,
+				sessions: 3,
 				completeSessions: 1,
-				entries: 6,
+				entries: 7,
 				indexedEntries: 2,
-				percent: 33.3,
+				percent: 28.5,
 				backgroundIndexing: "idle",
 			});
 			await withStore({}, async (store) => {
@@ -358,14 +358,14 @@ describe("atomic storage index", () => {
 				await indexSessionHistory(store, "done");
 			});
 			assert.deepEqual((await run("status", ...named())).out, [
-				"Search index: 1 of 1 sessions complete, 2 of 2 entries indexed (100%). Sessions of one entry are not counted.",
+				"Search index: 1 of 1 sessions complete, 2 of 2 entries indexed (100%).",
 			]);
 		});
 
 		it("counts an empty store as complete", async () => {
 			await withStore({});
 			assert.deepEqual((await run("status", ...named())).out, [
-				"Search index: 0 of 0 sessions complete, 0 of 0 entries indexed (100%). Sessions of one entry are not counted.",
+				"Search index: 0 of 0 sessions complete, 0 of 0 entries indexed (100%).",
 			]);
 		});
 	});

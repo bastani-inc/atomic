@@ -4,6 +4,8 @@ import type { SessionStore } from "../storage/session/types.js";
 /** The background cleanup pass of one store: when it last ran, its pending timer and run, and whether the store closed. */
 export interface StoreSweepState {
 	lastRunAt: number;
+	/** Whether a pass of this process deleted old blobs, so that finishing is worth a notice about the freed space. */
+	deletedBlobs: boolean;
 	timer?: LongTimeout;
 	inFlight?: Promise<void>;
 	closed: boolean;
@@ -15,7 +17,7 @@ const storeStates = new WeakMap<SessionStore, StoreSweepState>();
 export function storeSweepState(store: SessionStore): StoreSweepState {
 	let state = storeStates.get(store);
 	if (!state) {
-		state = { lastRunAt: 0, closed: false };
+		state = { lastRunAt: 0, deletedBlobs: false, closed: false };
 		storeStates.set(store, state);
 	}
 	return state;

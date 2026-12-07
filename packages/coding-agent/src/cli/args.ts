@@ -59,7 +59,6 @@ export interface Args {
 	snapshotsBaseStorage?: string;
 	snapshotsBaseCredentialFile?: string;
 	snapshotsChain?: string;
-	snapshotsEngine?: string;
 	models?: string[];
 	/** `--fallback-models`: the only models this run may fall back to, in order. */
 	fallbackModels?: string[];
@@ -265,15 +264,6 @@ function parseArgumentList(args: string[], starts: number[]): Args {
 				continue;
 			}
 			result.snapshotsChain = args[++i];
-		} else if (arg === "--snapshots-engine") {
-			if (i + 1 === args.length || args[i + 1]?.startsWith("-")) {
-				result.diagnostics.push({
-					type: "error",
-					message: "--snapshots-engine requires auto, metadata-only, or content",
-				});
-				continue;
-			}
-			result.snapshotsEngine = args[++i];
 		} else if (arg === "--models" && i + 1 < args.length) {
 			result.models = args[++i]
 				.split(",")
@@ -469,7 +459,7 @@ ${chalk.bold("Commands:")}
   ${APP_NAME} auth <command>            Sign in or out, check a provider, or print a credential
   ${APP_NAME} usage [--json]            Show usage for signed-in accounts
   ${APP_NAME} mcp <command>             Configure MCP servers, check connections, and sign in
-  ${APP_NAME} storage <command>         Check and set up session storage; export and import sessions
+  ${APP_NAME} storage <command>         Check and set up session storage; export and import sessions; free disk space
   ${APP_NAME} team status [--json]      Show the storage layout in effect (individual, team, ci, or custom)
   ${APP_NAME} intercom <command>        Show, restart, or upgrade this machine's Intercom broker
   ${APP_NAME} blueprint cache-key       Print cache keys and paths for a runner's cache action (actions/cache)
@@ -506,7 +496,6 @@ ${chalk.bold("Options:")}
   --snapshots-base-credential-file <path>
                                  Credential file for --snapshots-base-storage
   --snapshots-chain <chain-id>   Snapshot chain ID for worktrees shared across multiple sessions
-  --snapshots-engine <engine>    Snapshot engine (auto, metadata-only, content)
   --name, -n <name>              Set session display name
   --models <patterns>            Comma-separated model patterns for ctrl+p cycling
                                  Supports globs (anthropic/*, *sonnet*) and fuzzy matching
@@ -679,7 +668,6 @@ ${chalk.bold("Environment Variables:")}
   ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE
                                    - Credential file for ATOMIC_SNAPSHOTS_BASE_STORAGE
   ATOMIC_SNAPSHOTS_CHAIN           - Snapshot chain ID for worktrees shared across multiple sessions
-  ATOMIC_SNAPSHOTS_ENGINE          - Snapshot engine (auto, metadata-only, content)
   ATOMIC_SNAPSHOTS_COMPRESSION     - Compression of stored snapshot data (zstd or none)
   ATOMIC_SNAPSHOTS_IMAGE_DIR       - Folder for worktree disk images (default ~/.atomic/agent/snapshot-images)
   ATOMIC_SNAPSHOTS_BASE_CACHE_DIR  - Folder for verified prepared base images (default ~/.atomic/agent/snapshot-bases)

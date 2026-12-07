@@ -1,3 +1,4 @@
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { SESSION_STORAGE_JOIN } from "../agent-rehydrate-errors.ts";
 import {
 	findInCauseChain,
@@ -202,7 +203,7 @@ export class ResumeCatalogTimeoutError extends ResumeError {
 	constructor(fields: ResumeCatalogTimeoutErrorFields, cause?: Error) {
 		super(
 			"catalog-timeout",
-			`Cannot look up ${LOOKED_UP[fields.subject]}${fields.id === null ? "" : ` ${fields.id}`}: the storage (${fields.storage}) did not answer within ${fields.timeoutMs} ms`,
+			`Cannot look up ${LOOKED_UP[fields.subject]}${fields.id === null ? "" : ` ${fields.id}`}: the storage (${fields.storage}) did not answer within ${formatDurationText(fields.timeoutMs)}`,
 			"Check that this node can reach the shared storage (`atomic storage status`), then resume again; nothing was changed.",
 			{ ...fields },
 			cause,

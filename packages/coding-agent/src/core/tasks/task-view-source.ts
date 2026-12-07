@@ -537,7 +537,14 @@ export function ownerTaskViewSource(store: OwnerTaskStore): TaskViewSource {
 				if (file && archiveReader(session))
 					return import("./task-file-history.js")
 						.then(({ taskFileDetail }) =>
-							taskFileDetail(file.path, file.sessionId, inheritedThroughId, messageText, signal),
+							taskFileDetail(
+								file.path,
+								file.sessionId,
+								inheritedThroughId,
+								session.ownThroughId,
+								messageText,
+								signal,
+							),
 						)
 						.then((value) =>
 							file.unsaved?.type === "message" && file.unsaved.message.role === "assistant"
@@ -548,7 +555,7 @@ export function ownerTaskViewSource(store: OwnerTaskStore): TaskViewSource {
 			}
 			if (source.ok && source.value.session.readHistory && source.value.session.loadHistory) {
 				const { session, inheritedThroughId } = source.value;
-				return savedTaskDetailText(session, inheritedThroughId)
+				return savedTaskDetailText(session, inheritedThroughId, session.ownThroughId)
 					.then((value) => {
 						const answer = taskTranscriptUnsavedAnswer(session);
 						return answer?.type === "message" && answer.message.role === "assistant"
@@ -885,24 +892,30 @@ function detailText(entries: ReturnType<TaskTranscriptSource["getEntries"]> | un
 	};
 }
 
+/**
+ * The first prompt and last answer of a task's own saved history: after `throughId`, the last inherited entry, and
+ * through `runEnd`, the last entry its run wrote, when the session still holds it.
+ */
 async function savedTaskDetailText(
 	session: TaskTranscriptSource,
 	throughId: string | undefined,
+	runEnd: string | undefined,
 ): Promise<TaskDetailText> {
 	let own = throughId === undefined,
 		prompt: string | undefined,
 		output: string | undefined;
-	for await (const { items } of session.readHistory!()) {
+	read: for await (const { items } of session.readHistory!()) {
 		for (const item of items) {
+			let endsRun: boolean;
 			if ("entry" in item) {
 				const { entry } = item;
+				endsRun = entry.id === runEnd;
 				if (!own) {
 					if (entry.id === throughId) own = true;
-					continue;
+				} else if (entry.type === "message") {
+					if (prompt === undefined && entry.message.role === "user") prompt = messageText(entry.message);
+					if (entry.message.role === "assistant") output = messageText(entry.message);
 				}
-				if (entry.type !== "message") continue;
-				if (prompt === undefined && entry.message.role === "user") prompt = messageText(entry.message);
-				if (entry.message.role === "assistant") output = messageText(entry.message);
 			} else {
 				if (!session.readHistoryChunks)
 					throw new TypeError("The task history source must implement readHistoryChunks for oversized entries");
@@ -910,15 +923,18 @@ async function savedTaskDetailText(
 				const info = await chunkedTaskDetailFields(
 					() => session.readHistoryChunks!(item),
 					own ? undefined : throughId,
+					runEnd,
 				);
+				endsRun = info.endsRun;
 				if (!own) {
 					if (info.inheritedEnd) own = true;
-					continue;
+				} else {
+					const ref = `Saved entry ${item.seq} is ${item.bytes} bytes. Open its session history or export the session for the original bytes.`;
+					if (prompt === undefined && info.role === "user") prompt = ref;
+					if (info.role === "assistant") output = ref;
 				}
-				const ref = `Saved entry ${item.seq} is ${item.bytes} bytes. Open its session history or export the session for the original bytes.`;
-				if (prompt === undefined && info.role === "user") prompt = ref;
-				if (info.role === "assistant") output = ref;
 			}
+			if (endsRun) break read;
 		}
 	}
 	return { ...(prompt !== undefined ? { prompt } : {}), ...(output !== undefined ? { output } : {}) };

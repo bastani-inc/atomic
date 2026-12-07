@@ -413,7 +413,7 @@ export class ImageGenerationTimeoutError extends ImageGenerationError {
 		super({
 			name: "ImageGenerationTimeoutError",
 			code: "timeout",
-			message: `Image generation timed out: request after ${formatDurationText(init.elapsedMs)} of ${formatDurationText(init.timeoutMs)} (timeout). Raise timeoutMs or lower the image size, count or quality.`,
+			message: `Image generation timed out: request after ${formatDurationText(init.elapsedMs, "up")} (limit ${formatDurationText(init.timeoutMs, "down")}) (timeout). Raise timeoutMs or lower the image size, count or quality.`,
 			hint: "Raise timeoutMs or lower the image size, count or quality.",
 			retryable: true,
 			cause: init.cause,

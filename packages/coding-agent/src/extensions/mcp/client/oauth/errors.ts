@@ -1,20 +1,49 @@
 import { redactOAuthErrorText, redactUrlForDisplay } from "./redact.js";
 import type { OAuthCredentialBinding } from "./types.js";
 
+/** The error codes RFC 6749 (§4.1.2.1, §5.2), RFC 6750 (§3.1) and RFC 7009 (§2.2.1) define. */
+const PROTOCOL_ERROR_CODES = new Set([
+	"invalid_request",
+	"invalid_client",
+	"invalid_grant",
+	"unauthorized_client",
+	"unsupported_grant_type",
+	"invalid_scope",
+	"access_denied",
+	"unsupported_response_type",
+	"server_error",
+	"temporarily_unavailable",
+	"invalid_token",
+	"insufficient_scope",
+	"unsupported_token_type",
+]);
+
 export class OAuthError extends Error {
 	readonly code: string;
 	readonly errorUri: string | undefined;
 	/** HTTP status of the response that reported the error. */
 	readonly status: number | undefined;
+	/** Private so that logging or serializing the error shows only the redacted `code`. */
+	readonly #protocolCode: string | undefined;
 
-	constructor(code: string, message: string, errorUri?: string, status?: number) {
+	/** `sentCode` is the code exactly as the server sent it, before redaction; it defaults to `code`. */
+	constructor(code: string, message: string, errorUri?: string, status?: number, sentCode = code) {
 		const safeCode = redactOAuthErrorText(code);
 		const safeMessage = message ? redactOAuthErrorText(message) : safeCode;
 		super(safeMessage);
 		this.name = "OAuthError";
 		this.code = safeCode;
+		this.#protocolCode = PROTOCOL_ERROR_CODES.has(sentCode) ? sentCode : undefined;
 		this.errorUri = errorUri === undefined ? undefined : redactUrlForDisplay(errorUri);
 		this.status = status;
+	}
+
+	/**
+	 * Whether the server sent exactly one of `codes`, each one the OAuth specifications define. Decisions use this:
+	 * `code` is redacted for display, and a configured secret that overlaps a code changes it there.
+	 */
+	isProtocolCode(...codes: string[]): boolean {
+		return this.#protocolCode !== undefined && codes.includes(this.#protocolCode);
 	}
 }
 

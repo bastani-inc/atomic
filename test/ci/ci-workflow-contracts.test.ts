@@ -42,8 +42,8 @@ test("every test suite entry point resolves to one shared per-test timeout", asy
 	const projects = config.default.test?.projects ?? [];
 	assert.equal(
 		projects.length,
-		5,
-		"one vitest project per suite directory, plus the interactive event-loop gate and the integration files that pack and install builds",
+		6,
+		"one vitest project per suite directory, plus the interactive event-loop gate, the integration files that pack and install builds, and the unit files that write gigabytes to the disk",
 	);
 
 	const budgets = new Set<number>();
