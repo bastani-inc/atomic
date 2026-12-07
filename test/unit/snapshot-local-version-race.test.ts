@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { constants as osConstants, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,15 +14,24 @@ interface PathHook {
 
 let onOpenHook: PathHook | undefined;
 let onOpenThrowHook: { readonly path: string; readonly error: () => Error } | undefined;
+let onAfterHandleStatHook: PathHook | undefined;
 let onFirstReadHook: PathHook | undefined;
 let onPostOpenLstatHook: PathHook | undefined;
 let openCount = 0;
+let statCountForPath: { readonly path: string; count: number } | undefined;
 let sawOpenForPath: string | undefined;
 
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>();
 	return {
 		...actual,
+		stat: async (...args: Parameters<typeof actual.stat>) => {
+			const filePath = String(args[0]);
+			if (statCountForPath !== undefined && filePath === statCountForPath.path) {
+				statCountForPath.count += 1;
+			}
+			return actual.stat(...args);
+		},
 		lstat: async (...args: Parameters<typeof actual.lstat>) => {
 			const filePath = String(args[0]);
 			if (
@@ -51,10 +60,24 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 			}
 			const handle = await actual.open(...args);
 			sawOpenForPath = filePath;
-			if (onFirstReadHook === undefined || filePath !== onFirstReadHook.path) return handle;
+			const needsReadHook = onFirstReadHook !== undefined && filePath === onFirstReadHook.path;
+			const needsStatHook = onAfterHandleStatHook !== undefined && filePath === onAfterHandleStatHook.path;
+			if (!needsReadHook && !needsStatHook) return handle;
 			const originalRead = handle.read.bind(handle);
+			const originalStat = handle.stat.bind(handle);
 			return new Proxy(handle, {
 				get(target, prop, receiver) {
+					if (prop === "stat") {
+						return async (...statArgs: Parameters<typeof originalStat>) => {
+							const info = await originalStat(...statArgs);
+							if (onAfterHandleStatHook !== undefined && filePath === onAfterHandleStatHook.path) {
+								const hook = onAfterHandleStatHook;
+								onAfterHandleStatHook = undefined;
+								await hook.run();
+							}
+							return info;
+						};
+					}
 					if (prop === "read") {
 						return async (...readArgs: Parameters<typeof originalRead>) => {
 							const result = await originalRead(...readArgs);
@@ -96,9 +119,11 @@ describe("LocalSnapshotObjectStore readLocalVersion single-open and consistency"
 		tempDir = await realpath(await mkdtemp(join(baseTmp, "al-")));
 		onOpenHook = undefined;
 		onOpenThrowHook = undefined;
+		onAfterHandleStatHook = undefined;
 		onFirstReadHook = undefined;
 		onPostOpenLstatHook = undefined;
 		openCount = 0;
+		statCountForPath = undefined;
 		sawOpenForPath = undefined;
 		store = new LocalSnapshotObjectStore(join(tempDir, "s"));
 		await store.open();
@@ -107,8 +132,10 @@ describe("LocalSnapshotObjectStore readLocalVersion single-open and consistency"
 	afterEach(async () => {
 		onOpenHook = undefined;
 		onOpenThrowHook = undefined;
+		onAfterHandleStatHook = undefined;
 		onFirstReadHook = undefined;
 		onPostOpenLstatHook = undefined;
+		statCountForPath = undefined;
 		sawOpenForPath = undefined;
 		await store.close();
 		await rm(tempDir, { recursive: true, force: true });
@@ -315,4 +342,192 @@ describe("LocalSnapshotObjectStore readLocalVersion single-open and consistency"
 		assert.equal(await store.head(dataObjectKey("0".repeat(64))), undefined);
 		assert.equal(openCount, 0);
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"getToFile opens directly without pre-open stat and refuses symlinks, FIFOs, Unix sockets, and unmapped EOPNOTSUPP",
+		async () => {
+			const key = chainHeadObjectKey("g");
+			const targetPath = join(tempDir, "s", ...key.split("/"));
+			const destPath = join(tempDir, "out.json");
+			const body = '{"generation":1}';
+			await store.putIfAbsent(key, new TextEncoder().encode(body), {
+				sha256: sha256Hex(body),
+				size: Buffer.byteLength(body),
+			});
+
+			// Normal copy must not call pre-open fs.stat on sourcePath.
+			statCountForPath = { path: targetPath, count: 0 };
+			assert.equal(await store.getToFile(key, destPath, { expectedSha256: sha256Hex(body) }), true);
+			assert.equal(statCountForPath.count, 0);
+			assert.equal(await readFile(destPath, "utf8"), body);
+			await rm(destPath, { force: true });
+
+			// Swap regular file to symlink right before open -> must not follow link or write destPath.
+			const secret = join(tempDir, "gtf-secret.json");
+			await writeFile(secret, '{"secret":"gtf-do-not-copy"}');
+			let swappedToSymlink = false;
+			onOpenHook = {
+				path: targetPath,
+				run: async () => {
+					const linkStage = `${targetPath}.link`;
+					await symlink(secret, linkStage, "file");
+					await rename(linkStage, targetPath);
+					swappedToSymlink = true;
+				},
+			};
+			assert.equal(await store.getToFile(key, destPath, { expectedSha256: null }), false);
+			assert.equal(swappedToSymlink, true);
+			await assert.rejects(() => readFile(destPath), { code: "ENOENT" });
+
+			// FIFO must return false without blocking.
+			await rm(targetPath, { force: true });
+			execFileSync("mkfifo", [targetPath]);
+			assert.equal(await store.getToFile(key, destPath, { expectedSha256: null }), false);
+
+			// Unix domain socket must return false (Linux ENXIO and macOS unmapped -102 EOPNOTSUPP).
+			await rm(targetPath, { force: true });
+			assert.ok(Buffer.byteLength(targetPath) <= 95, `socket path too long for macOS: ${targetPath}`);
+			const sockServer = createServer();
+			await new Promise<void>((resolve, reject) => {
+				sockServer.once("error", reject);
+				sockServer.listen(targetPath, () => resolve());
+			});
+			try {
+				assert.equal(await store.getToFile(key, destPath, { expectedSha256: null }), false);
+
+				let simulatedSocketErr = false;
+				onOpenThrowHook = {
+					path: targetPath,
+					error: () => {
+						simulatedSocketErr = true;
+						return Object.assign(new Error("Unknown system error -102"), {
+							errno: -osConstants.errno.EOPNOTSUPP,
+							code: "Unknown system error -102",
+							syscall: "open",
+							path: targetPath,
+						});
+					},
+				};
+				assert.equal(await store.getToFile(key, destPath, { expectedSha256: null }), false);
+				assert.equal(simulatedSocketErr, true);
+			} finally {
+				await new Promise<void>((resolve) => sockServer.close(() => resolve()));
+			}
+
+			// Same unmapped EOPNOTSUPP error on a regular file must still surface as unreachable.
+			await rm(targetPath, { force: true });
+			await writeFile(targetPath, body);
+			let simulatedRegularErr = false;
+			onOpenThrowHook = {
+				path: targetPath,
+				error: () => {
+					simulatedRegularErr = true;
+					return Object.assign(new Error("Unknown system error -102"), {
+						errno: -osConstants.errno.EOPNOTSUPP,
+						code: "Unknown system error -102",
+						syscall: "open",
+						path: targetPath,
+					});
+				},
+			};
+			await assert.rejects(
+				() => store.getToFile(key, destPath, { expectedSha256: null }),
+				(err: unknown) => err instanceof SnapshotStoreError && err.code === "unreachable",
+			);
+			assert.equal(simulatedRegularErr, true);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"getToFile binds Windows post-open reads to opened file identity and rejects in-place growth after handle.stat",
+		async () => {
+			const key = chainHeadObjectKey("g-win");
+			const targetPath = join(tempDir, "s", ...key.split("/"));
+			const destPath = join(tempDir, "out-win.json");
+			const benign = '{"generation":1}';
+			const secret = '{"secret":"gtf-win-do-not-copy"}';
+			const secretPath = join(tempDir, "gtf-win-secret.json");
+			const benignStage = join(tempDir, "gtf-win-benign.json");
+			await writeFile(secretPath, secret);
+			await writeFile(benignStage, benign);
+			await store.putIfAbsent(key, new TextEncoder().encode(benign), {
+				sha256: sha256Hex(benign),
+				size: Buffer.byteLength(benign),
+			});
+
+			// In-place growth after handle.stat must be rejected as corrupt and leave no destination file.
+			let grewAfterStat = false;
+			onAfterHandleStatHook = {
+				path: targetPath,
+				run: async () => {
+					await appendFile(targetPath, "   extra");
+					grewAfterStat = true;
+				},
+			};
+			await assert.rejects(
+				() => store.getToFile(key, destPath, { expectedSha256: null }),
+				(err: unknown) => err instanceof SnapshotStoreError && err.code === "corrupt",
+			);
+			assert.equal(grewAfterStat, true);
+			await assert.rejects(() => readFile(destPath), { code: "ENOENT" });
+			await writeFile(targetPath, benign);
+
+			const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			try {
+				// Case 1: symlink swapped right before open, then replaced by regular benign file before post-open lstat -> retries and copies benign.
+				sawOpenForPath = undefined;
+				let case1SwappedToLink = false;
+				let case1RestoredBenign = false;
+				onOpenHook = {
+					path: targetPath,
+					run: async () => {
+						const linkStage = `${targetPath}.link`;
+						await symlink(secretPath, linkStage, "file");
+						await rename(linkStage, targetPath);
+						case1SwappedToLink = true;
+					},
+				};
+				onPostOpenLstatHook = {
+					path: targetPath,
+					run: async () => {
+						await rename(benignStage, targetPath);
+						case1RestoredBenign = true;
+					},
+				};
+				assert.equal(await store.getToFile(key, destPath, { expectedSha256: null }), true);
+				assert.equal(case1SwappedToLink, true);
+				assert.equal(case1RestoredBenign, true);
+				assert.equal(await readFile(destPath, "utf8"), benign);
+				await rm(destPath, { force: true });
+
+				// Case 2: symlink opened, then unlinked before post-open lstat -> returns false without copying secret.
+				sawOpenForPath = undefined;
+				let case2SwappedToLink = false;
+				let case2Unlinked = false;
+				onOpenHook = {
+					path: targetPath,
+					run: async () => {
+						const linkStage = `${targetPath}.link`;
+						await symlink(secretPath, linkStage, "file");
+						await rename(linkStage, targetPath);
+						case2SwappedToLink = true;
+					},
+				};
+				onPostOpenLstatHook = {
+					path: targetPath,
+					run: async () => {
+						await rm(targetPath, { force: true });
+						case2Unlinked = true;
+					},
+				};
+				assert.equal(await store.getToFile(key, destPath, { expectedSha256: null }), false);
+				assert.equal(case2SwappedToLink, true);
+				assert.equal(case2Unlinked, true);
+				await assert.rejects(() => readFile(destPath), { code: "ENOENT" });
+			} finally {
+				if (originalPlatform !== undefined) Object.defineProperty(process, "platform", originalPlatform);
+			}
+		},
+	);
 });

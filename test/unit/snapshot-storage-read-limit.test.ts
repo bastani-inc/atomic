@@ -19,7 +19,7 @@ import {
 	type SnapshotObjectStore,
 } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
 
-/** Runs once a `stat` of a path has answered, before the caller goes on. */
+/** Runs once a `stat` or `lstat` of a path has answered, before the caller goes on. */
 const fsHooks = vi.hoisted(() => ({ afterStat: undefined as ((path: string) => Promise<void>) | undefined }));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -31,6 +31,11 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 			await fsHooks.afterStat?.(String(args[0]));
 			return answer;
 		}) as typeof actual.stat,
+		lstat: (async (...args: Parameters<typeof actual.lstat>) => {
+			const answer = await actual.lstat(...args);
+			await fsHooks.afterStat?.(String(args[0]));
+			return answer;
+		}) as typeof actual.lstat,
 	};
 });
 
