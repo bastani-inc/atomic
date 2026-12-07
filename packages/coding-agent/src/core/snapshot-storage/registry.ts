@@ -73,6 +73,20 @@ function keySetting(options: OpenSnapshotObjectStoreOptions): { source: Snapshot
 }
 
 /**
+ * For a base store opened with the storage's key from the SDK or a flag: the setting that gives it its own key, in the
+ * form the storage's key was given. None for a key from the environment, which can't be given beside a base store key.
+ */
+function ownKeySetting(options: OpenSnapshotObjectStoreOptions): string | undefined {
+	const own = options.encryptionKeyNames?.own;
+	if (own === undefined) return undefined;
+	if (options.encryption?.key !== undefined) return own.key;
+	if (options.encryption?.keyFile === undefined || (options.env ?? process.env)[SNAPSHOT_ENCRYPTION_KEY_ENV]?.trim()) {
+		return undefined;
+	}
+	return own.keyFile;
+}
+
+/**
  * Opens a configured SnapshotObjectStore for `options.url`, layering optional client-side
  * AES-256-GCM encryption underneath an optional verified local read-through disk cache.
  *
@@ -145,6 +159,7 @@ export async function openSnapshotObjectStore(options: OpenSnapshotObjectStoreOp
 			encryptionKey,
 			options.cacheDir,
 			options.encryptionKeyNames === undefined ? undefined : keySetting(options).field,
+			ownKeySetting(options),
 		);
 	}
 

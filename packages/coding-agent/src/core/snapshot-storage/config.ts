@@ -1126,12 +1126,32 @@ export function toOpenSnapshotBaseStoreOptions(
 			: config.encryption !== undefined
 				? {
 						encryption: config.encryption,
-						...(config.encryptionKeyNames !== undefined ? { encryptionKeyNames: config.encryptionKeyNames } : {}),
+						...(config.encryptionKeyNames !== undefined
+							? { encryptionKeyNames: storageKeyNamesForBaseStore(config, config.encryptionKeyNames) }
+							: {}),
 					}
 				: {}),
 		tuning: config.tuning,
 		...(env !== undefined ? { env } : {}),
 	};
+}
+
+/**
+ * The storage key's settings, for a base store opened with that key as none of its own was given. A key from the SDK or
+ * a flag adds the setting of the same kind that gives the base store its own key, so a refusal of a base written under
+ * another key can name it. A base store that is the storage itself takes no key of its own, so it gets none.
+ */
+function storageKeyNamesForBaseStore(
+	config: ResolvedSnapshotStorageConfig,
+	names: SnapshotKeySettingNames,
+): SnapshotKeySettingNames {
+	if ((names.source !== "cli" && names.source !== "sdk") || config.storage === undefined || !config.baseStorage) {
+		return names;
+	}
+	const location = (url: string) => snapshotStoreLocation(parseSnapshotStorageUrl(url, "sdk", "snapshots.storage"));
+	if (location(config.baseStorage) === location(config.storage)) return names;
+	const own = keyNames(names.source, "baseEncryption").baseEncryptionKeyNames!;
+	return { ...names, own: { keyFile: own.keyFile, key: own.key } };
 }
 
 /** Formats a human-readable provenance label for `atomic snapshots status`. */

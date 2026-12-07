@@ -423,6 +423,11 @@ export interface SnapshotKeySettingNames {
 	readonly keyFile: string;
 	/** The key bytes' setting, such as `encryption.key`. */
 	readonly key: string;
+	/**
+	 * For a base store opened with the storage's key because none of its own was given: the settings that give it one.
+	 * A refusal of an object written under another key names them.
+	 */
+	readonly own?: { readonly keyFile: string; readonly key: string };
 }
 
 export interface OpenSnapshotObjectStoreOptions {

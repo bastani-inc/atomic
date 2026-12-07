@@ -493,8 +493,34 @@ describe("a base store with its own key", () => {
 				error.message.includes(baseKeyId) &&
 				error.message.includes("baseEncryption.keyFile"),
 		);
+		// So is a wake under that key on a machine that hasn't cached the base, which never calls the base missing.
+		const underWrongKey = await restoreSnapshot({
+			cwd: sandbox.mount("c"),
+			chain: "two",
+			...common,
+			snapshots: {
+				...snapshots,
+				baseCacheDir: join(sandbox.root, "fresh-bases"),
+				baseEncryption: { mode: "aes-256-gcm", keyFile: storageKeyFile },
+			},
+		});
+		assert.equal(underWrongKey.status, "conversation-only");
+		if (underWrongKey.status !== "conversation-only") throw new Error("unreachable");
+		assert.equal(underWrongKey.error?.code, "invalid-setting", underWrongKey.message);
+		assert.ok(underWrongKey.message.includes(baseKeyId), underWrongKey.message);
+		assert.ok(underWrongKey.message.includes("baseEncryption.keyFile"), underWrongKey.message);
+		// A base store under its own key, opened without one, is refused saying to pass the base store's key.
+		const { baseEncryption: _baseKey, ...withoutBaseKey } = snapshots;
+		await assert.rejects(
+			ensureSnapshotBase({ baseId: prepared.base.baseId, ...common, snapshots: withoutBaseKey }),
+			(error: unknown) =>
+				error instanceof Error &&
+				(error as { code?: string }).code === "invalid-setting" &&
+				error.message.includes(baseKeyId) &&
+				error.message.includes("baseEncryption.keyFile"),
+		);
 		// The host commands: the base store's key file reaches the base store, and a wrong one is refused naming its flag.
-		const host = async (baseKeyFileArg: string) => {
+		const host = async (baseKeyFileArg: string | undefined) => {
 			const output: string[] = [];
 			const code = await runSnapshotsCommand(
 				[
@@ -507,8 +533,7 @@ describe("a base store with its own key", () => {
 					pathToFileURL(baseDir).toString(),
 					"--encryption-key-file",
 					storageKeyFile,
-					"--base-encryption-key-file",
-					baseKeyFileArg,
+					...(baseKeyFileArg === undefined ? [] : ["--base-encryption-key-file", baseKeyFileArg]),
 					"--json",
 				],
 				{
@@ -527,6 +552,10 @@ describe("a base store with its own key", () => {
 		assert.notEqual(wrong.code, 0);
 		assert.match(wrong.output, /invalid-setting/);
 		assert.match(wrong.output, /--base-encryption-key-file/);
+		const withoutBaseKeyFile = await host(undefined);
+		assert.notEqual(withoutBaseKeyFile.code, 0);
+		assert.match(withoutBaseKeyFile.output, /invalid-setting/);
+		assert.match(withoutBaseKeyFile.output, /--base-encryption-key-file/);
 		// A base key file others can read is refused before anything is read, naming the file and its flag.
 		if (process.platform !== "win32") {
 			const shared = join(sandbox.root, "shared-base.key");

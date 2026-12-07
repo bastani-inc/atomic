@@ -345,10 +345,14 @@ const SUPPLY_THE_KEY =
 
 /**
  * How to supply the key storage was written with, through `keySetting`, the setting the store's key came from: a key
- * file setting takes a file's path, never the key. Without one, the storage key's own settings.
+ * file setting takes a file's path, never the key. Without one, the storage key's own settings. A base store opened
+ * with the storage's key, as none of its own was given, takes its own key through `ownKeySetting`.
  */
-function supplyTheKey(keySetting: string | undefined): string {
+function supplyTheKey(keySetting: string | undefined, ownKeySetting?: string): string {
 	if (keySetting === undefined) return `Set the key it was written with ${SUPPLY_THE_KEY}`;
+	if (ownKeySetting !== undefined) {
+		return `This base store was opened with the storage's key (${keySetting}), as no key of its own was given. ${supplyTheKey(ownKeySetting)}`;
+	}
 	return /key-?file$/iu.test(keySetting)
 		? `Put the key it was written with in a file only you can read (mode 0600) and pass its path as ${keySetting}`
 		: `Set ${keySetting} to the key it was written with`;
@@ -431,6 +435,8 @@ export function decryptSnapshotPayload(
 	storageUrl: string,
 	/** The setting the store's key came from, as a refusal names it; absent, the storage key's own settings. */
 	keySetting?: string,
+	/** For a base store opened with the storage's key: the setting that gives it its own. */
+	ownKeySetting?: string,
 ): Uint8Array {
 	const refuse = (summary: string, hint: string, code: "corrupt" | "invalid-setting" = "corrupt"): never => {
 		throw new SnapshotStoreError({
@@ -471,7 +477,7 @@ export function decryptSnapshotPayload(
 	if (writtenKeyId !== ourKeyId) {
 		mismatch(
 			`Snapshot object "${key}" was encrypted with the key whose key ID is ${writtenKeyId}, but this storage was opened with the key whose key ID is ${ourKeyId}`,
-			`${supplyTheKey(keySetting)}. A key ID names a key without revealing it.`,
+			`${supplyTheKey(keySetting, ownKeySetting)}. A key ID names a key without revealing it.`,
 		);
 	}
 	const ivStart = ENVELOPE_MAGIC.byteLength + KEY_ID_BYTES;
@@ -553,9 +559,17 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 
 	/** The setting this store's key came from, as a refusal names it. */
 	private readonly keySetting: string | undefined;
+	private readonly ownKeySetting: string | undefined;
 
-	constructor(inner: SnapshotObjectStore, encryptionKey: Uint8Array, cacheDir?: string, keySetting?: string) {
+	constructor(
+		inner: SnapshotObjectStore,
+		encryptionKey: Uint8Array,
+		cacheDir?: string,
+		keySetting?: string,
+		ownKeySetting?: string,
+	) {
 		this.keySetting = keySetting;
+		this.ownKeySetting = ownKeySetting;
 		if (encryptionKey.byteLength !== 32) {
 			throw new Error("EncryptedSnapshotObjectStore requires a 32-byte AES-256 key");
 		}
@@ -783,7 +797,15 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 			const existingPlaintext =
 				envelope === undefined
 					? undefined
-					: decryptSnapshotPayload(key, envelope, plaintextSha256, this.keys, this.url, this.keySetting);
+					: decryptSnapshotPayload(
+							key,
+							envelope,
+							plaintextSha256,
+							this.keys,
+							this.url,
+							this.keySetting,
+							this.ownKeySetting,
+						);
 			if (existingPlaintext !== undefined && existingPlaintext.byteLength === plaintext.byteLength) {
 				const deliveredToken =
 					read !== undefined ? this.encryptedToken({ ...read, size: expectedCipherSize }) : undefined;
@@ -984,6 +1006,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 			this.keys,
 			this.url,
 			this.keySetting,
+			this.ownKeySetting,
 		);
 		if (options?.range !== undefined) {
 			const { start, endInclusive } = options.range;
