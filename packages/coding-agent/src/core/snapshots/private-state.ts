@@ -13,6 +13,7 @@ import { chmod, lstat, mkdir, readFile, readlink, realpath, rmdir, statfs } from
 import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createModuleRequire } from "../../utils/module-require.js";
+import { powershellLiteral } from "../../utils/shell-word.ts";
 import { removeAtomicCredentials } from "../atomic-credential-variables.ts";
 import {
 	evaluateWindowsDirectoryAbove,
@@ -99,11 +100,6 @@ export async function windowsAccountLabel(sid: string): Promise<string> {
 	return name === undefined ? sid : `${name}, ${sid}`;
 }
 
-/** `value` as one PowerShell argument: single-quoted, each single quote doubled. */
-function powershellWord(value: string): string {
-	return `'${value.replace(/'/gu, "''")}'`;
-}
-
 function errorCode(error: unknown): string {
 	return (error as NodeJS.ErrnoException)?.code ?? String(error);
 }
@@ -142,21 +138,21 @@ function privateGrants(currentSid: string): string[] {
 async function windowsFix(folder: string): Promise<string> {
 	const security = await readWindowsDirectorySecurityAsync(folder).catch(() => undefined);
 	if (security === undefined) {
-		return `Make it private to you, SYSTEM and Administrators (for example with icacls ${powershellWord(folder)} /inheritance:r).`;
+		return `Make it private to you, SYSTEM and Administrators (for example with icacls ${powershellLiteral(folder)} /inheritance:r).`;
 	}
 	const trusted = (sid: string): boolean => sid === security.currentSid || TRUSTED_WINDOWS_SIDS.has(sid);
 	const others = [
 		...new Set(security.accessRules.filter((rule) => rule.allow && !trusted(rule.sid)).map((r) => r.sid)),
 	];
-	const icacls = `icacls ${powershellWord(folder)}`;
+	const icacls = `icacls ${powershellLiteral(folder)}`;
 	const commands: string[] = [];
 	if (!trusted(security.ownerSid)) {
-		commands.push(`${icacls} /setowner ${powershellWord(`*${security.currentSid}`)}`);
+		commands.push(`${icacls} /setowner ${powershellLiteral(`*${security.currentSid}`)}`);
 	}
-	commands.push(`${icacls} /grant:r ${privateGrants(security.currentSid).map(powershellWord).join(" ")}`);
+	commands.push(`${icacls} /grant:r ${privateGrants(security.currentSid).map(powershellLiteral).join(" ")}`);
 	commands.push(`${icacls} /inheritance:r`);
 	if (others.length > 0)
-		commands.push(`${icacls} /remove:g ${others.map((sid) => powershellWord(`*${sid}`)).join(" ")}`);
+		commands.push(`${icacls} /remove:g ${others.map((sid) => powershellLiteral(`*${sid}`)).join(" ")}`);
 	return `Fix it in PowerShell with: ${commands.join("; ")}`;
 }
 
@@ -447,7 +443,7 @@ async function windowsFolderAboveRefusal(path: string, folder: string, st: Stats
 			return notPrivate(
 				path,
 				`${at} belongs to another account or group (${await windowsAccountLabel(right.sid)}), which could rename or replace what it holds`,
-				`${ABOVE_FIX} Or, as an administrator, make Administrators its owner in PowerShell with: icacls ${powershellWord(folder)} /setowner ${powershellWord("*S-1-5-32-544")}`,
+				`${ABOVE_FIX} Or, as an administrator, make Administrators its owner in PowerShell with: icacls ${powershellLiteral(folder)} /setowner ${powershellLiteral("*S-1-5-32-544")}`,
 			);
 		default: {
 			const action =
@@ -459,7 +455,7 @@ async function windowsFolderAboveRefusal(path: string, folder: string, st: Stats
 			return notPrivate(
 				path,
 				`another account or group (${await windowsAccountLabel(right.sid)}) can ${action}`,
-				`${ABOVE_FIX} Or remove its access in PowerShell (as an administrator if the folder isn't yours) with: icacls ${powershellWord(folder)} /inheritance:d; icacls ${powershellWord(folder)} /remove:g ${powershellWord(`*${right.sid}`)}`,
+				`${ABOVE_FIX} Or remove its access in PowerShell (as an administrator if the folder isn't yours) with: icacls ${powershellLiteral(folder)} /inheritance:d; icacls ${powershellLiteral(folder)} /remove:g ${powershellLiteral(`*${right.sid}`)}`,
 			);
 		}
 	}
