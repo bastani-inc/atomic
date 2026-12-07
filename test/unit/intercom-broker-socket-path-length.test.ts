@@ -149,6 +149,8 @@ function runtimeDirWithSocketPathBytes(socketPathBytes: number): string {
 	assert.ok(remaining >= 0, "the temp directory leaves no room for this length");
 	const dir = join(base, `r${"r".repeat(remaining)}`);
 	makeDirectorySync(dir, { recursive: true });
+	// A folder its group can write must be sticky, so this one is not group-writable whatever the umask.
+	chmodSync(dir, 0o755);
 	return dir;
 }
 
@@ -202,12 +204,13 @@ unixOnly(
 		const agentDir = agentDirWithSocketPathBytes(maxUnixSocketPathBytes("linux") + 1);
 		const shared = tempDir("5040-shared-");
 		process.env.XDG_RUNTIME_DIR = shared;
-		chmodSync(shared, 0o777);
+		const refusal = (error: Error) =>
+			error.message.includes(`its folder ${shared}`) && error.message.includes("sticky");
 		try {
-			assert.throws(
-				() => getBrokerSocketPath("linux", agentDir),
-				(error: Error) => error.message.includes(`its folder ${shared}`) && error.message.includes("sticky"),
-			);
+			chmodSync(shared, 0o777);
+			assert.throws(() => getBrokerSocketPath("linux", agentDir), refusal, "every user can write it");
+			chmodSync(shared, 0o770);
+			assert.throws(() => getBrokerSocketPath("linux", agentDir), refusal, "its group can write it");
 			chmodSync(shared, 0o1777);
 			assert.equal(
 				dirname(getBrokerSocketPath("linux", agentDir)),

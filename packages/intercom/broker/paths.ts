@@ -202,15 +202,14 @@ function inspectPrivateDirectoryStats(
 
 /**
  * Why the folder holding a per-user socket directory could let another user replace that directory, or undefined: it must
- * belong to root or this user, and if every user can write to it, it must be sticky, as /tmp is. Write access for the
- * folder's group is allowed, as a user's own group commonly has it. The folder is read through a link, so macOS's /tmp, a
- * link to /private/tmp, is checked as the folder it names.
+ * belong to root or this user, and if its group or every user can write to it, it must be sticky, as /tmp is. The folder
+ * is read through a link, so macOS's /tmp, a link to /private/tmp, is checked as the folder it names.
  */
 function inspectSocketParentStats(stats: Stats | BigIntStats, uid: number | undefined): string | undefined {
   if (!stats.isDirectory()) return "it is not a directory";
   if (stats.uid !== 0 && stats.uid !== uid) return `it is owned by uid ${stats.uid}, not root or ${uid}`;
   const mode = Number(stats.mode);
-  if ((mode & 0o002) !== 0 && (mode & 0o1000) === 0) {
+  if ((mode & 0o022) !== 0 && (mode & 0o1000) === 0) {
     return `its mode ${(mode & 0o7777).toString(8)} lets other users replace what is in it (expected the sticky bit)`;
   }
   return undefined;
