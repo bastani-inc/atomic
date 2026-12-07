@@ -135,12 +135,16 @@ describe("what an online cleanup of a SQLite store reports", () => {
 		try {
 			reader.exec("BEGIN");
 			reader.prepare("SELECT count(*) AS n FROM kept").get();
+			const started = Date.now();
 			const result = await cleanUpSqliteStore(path, { steps: [] });
+			const elapsed = Date.now() - started;
 			assert.equal(result.kind, "cleaned");
 			if (result.kind !== "cleaned") return;
 			assert.equal(statSync(path).size, fileBefore, "the reader keeps the file from shrinking");
 			assert.equal(result.pendingBytes, freePages * pageSize);
 			assert.equal(result.remainingBytes, 0);
+			// The final checkpoint gives up at once instead of waiting out the connection's 5-second busy timeout.
+			assert.ok(elapsed < 3_000, `took ${elapsed} ms`);
 		} finally {
 			reader.exec("ROLLBACK");
 			reader.close();
@@ -202,6 +206,42 @@ describe("the one-time rewrite of an older store", () => {
 		});
 		assert.equal(result.kind, "cleaned");
 		assert.deepEqual(planned, [{ liveBytes: (pageCount - freePages) * pageSize, freeBytes: freePages * pageSize }]);
+	});
+
+	test("with no reader, returns the space at once: nothing pending and the log emptied", async () => {
+		const path = join(root, "store.sqlite");
+		storeWithDeletedRows(path, 4, "NONE");
+		const before = onDisk(path);
+		const result = await cleanUpSqliteStore(path, { steps: [] });
+		assert.equal(result.kind, "cleaned");
+		if (result.kind !== "cleaned") return;
+		assert.deepEqual([result.method, result.pendingBytes, result.remainingBytes], ["rewrite", 0, 0]);
+		assert.equal(onDisk(path), statSync(path).size, "the write-ahead log is empty");
+		assert.deepEqual([result.beforeBytes, result.afterBytes], [before, onDisk(path)]);
+		assert.equal(pages(path).freePages, 0);
+	});
+
+	test("waits briefly for a reader that is about to finish, so the space doesn't stay pending", async () => {
+		const path = join(root, "store.sqlite");
+		storeWithDeletedRows(path, 4, "NONE");
+		const reader = new DatabaseSync(path);
+		reader.exec("BEGIN");
+		reader.prepare("SELECT count(*) AS n FROM kept").get();
+		// The reader ends a moment after the rewrite starts, well inside the second its checkpoint keeps trying.
+		let finish: ReturnType<typeof setTimeout> | undefined;
+		const result = await cleanUpSqliteStore(path, {
+			steps: [],
+			onRewrite: () => {
+				finish = setTimeout(() => reader.exec("COMMIT"), 300);
+			},
+		});
+		clearTimeout(finish);
+		if (reader.isTransaction) reader.exec("COMMIT");
+		reader.close();
+		assert.equal(result.kind, "cleaned");
+		if (result.kind !== "cleaned") return;
+		assert.equal(result.pendingBytes, 0);
+		assert.equal(onDisk(path), statSync(path).size, "the write-ahead log is empty");
 	});
 
 	test("is refused as busy, changing nothing, while a process outside Atomic holds the write lock", async () => {
