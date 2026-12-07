@@ -20,7 +20,7 @@ export interface FakeReply {
 	readonly sleepSeconds?: number;
 	/**
 	 * Seconds a process the run starts first keeps running, with the run's output still open, whether the run then
-	 * answers or is stopped: as a command whose helper outlives it.
+	 * answers or is stopped: as a command whose helper outlives it. It ends sooner once the fakes are disposed.
 	 */
 	readonly leftBehindSeconds?: number;
 }
@@ -47,8 +47,8 @@ export interface FakeCommands {
 	foldersOf(tool: string): string[];
 	/** The processes runs of `tool` left running (see {@link FakeReply.leftBehindSeconds}), as they started them. */
 	leftBehind(tool: string): number[];
-	/** How many runs of `tool` have answered and are exiting. */
-	ended(tool: string): number;
+	/** The process IDs of the runs of `tool` that have answered and are exiting. */
+	ended(tool: string): number[];
 	clearCalls(): void;
 	/** Takes the tools off PATH and removes them. */
 	dispose(): void;
@@ -69,7 +69,8 @@ next=""
 if [ -d "$d/$n.queue" ]; then next=$(ls "$d/$n.queue" | sort -n | head -n 1); fi
 if [ -n "$next" ]; then r="$d/$n.queue/$next/reply"; fi
 if [ -f "$r.leftBehind" ]; then
-  sleep "$(cat "$r.leftBehind")" &
+  left=$(( $(cat "$r.leftBehind") * 10 ))
+  ( while [ "$left" -gt 0 ] && [ -d "$d" ]; do sleep 0.1; left=$((left - 1)); done ) &
   { printf '%s\\037%s\\036' "$n" "$!"; } >> "$d/left-behind.log"
 fi
 if [ -f "$r.sleep" ]; then
@@ -81,7 +82,7 @@ fi
 [ -f "$r.stderr" ] && cat "$r.stderr" >&2
 code=0; [ -f "$r.code" ] && code=$(cat "$r.code")
 [ -n "$next" ] && rm -rf "$d/$n.queue/$next"
-printf '%s\\036' "$n" >> "$d/ended.log"
+{ printf '%s\\037%s\\036' "$n" "$$"; } >> "$d/ended.log"
 exit $code
 `;
 
@@ -157,11 +158,13 @@ export function installFakeCommands(tools: readonly string[]): FakeCommands {
 		},
 		ended: (tool) => {
 			const path = join(dir, "ended.log");
-			return existsSync(path)
-				? readFileSync(path, "utf8")
-						.split("\x1e")
-						.filter((name) => name === tool).length
-				: 0;
+			if (!existsSync(path)) return [];
+			return readFileSync(path, "utf8")
+				.split("\x1e")
+				.filter(Boolean)
+				.map((record) => record.split("\x1f"))
+				.filter(([name]) => name === tool)
+				.map(([, pid]) => Number(pid));
 		},
 		clearCalls: () => {
 			rmSync(join(dir, "calls.log"), { force: true });
@@ -170,14 +173,7 @@ export function installFakeCommands(tools: readonly string[]): FakeCommands {
 		},
 		dispose: () => {
 			process.env.PATH = savedPath;
-			for (const tool of tools)
-				for (const pid of fakes.leftBehind(tool)) {
-					try {
-						process.kill(pid);
-					} catch {
-						// Already gone.
-					}
-				}
+			// A process a run left behind ends within a tenth of a second once this folder is gone.
 			rmSync(dir, { recursive: true, force: true });
 		},
 	};

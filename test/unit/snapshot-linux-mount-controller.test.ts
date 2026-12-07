@@ -815,6 +815,16 @@ describe.skipIf(process.platform !== "linux")("flushing a worktree's writes befo
 		assert.deepEqual(fakes.callsTo("fsfreeze"), []);
 	});
 
+	/** Whether a process with `pid` exists, one that exited and wasn't waited for yet included. */
+	function processExists(pid: number): boolean {
+		try {
+			process.kill(pid, 0);
+			return true;
+		} catch (error) {
+			return (error as NodeJS.ErrnoException).code !== "ESRCH";
+		}
+	}
+
 	/**
 	 * Stops a checkpoint whose flush (`sync`) answers with `reply` and leaves a process holding its output, once
 	 * `flushing` says the flush is where the case needs it, and returns how long the checkpoint took to stop.
@@ -848,12 +858,10 @@ describe.skipIf(process.platform !== "linux")("flushing a worktree's writes befo
 	test("a checkpoint stopped after its flush exited stops waiting, though a process the flush started still holds its output", {
 		timeout: 20_000,
 	}, async () => {
-		// The flush answers at once; a moment more lets this process see it exit before the stop.
-		let endedAt: number | undefined;
+		// The flush answers at once, and the stop comes once its process is gone: this process has seen it exit.
 		const waited = await stoppedCheckpointMs({}, () => {
-			if (fakes.ended("sync") === 0) return false;
-			endedAt ??= performance.now();
-			return performance.now() - endedAt >= 200;
+			const [flush] = fakes.ended("sync");
+			return flush !== undefined && !processExists(flush);
 		});
 		assert.ok(waited < 10_000, `the checkpoint waited ${Math.round(waited)} ms after the abort`);
 	});
