@@ -70,6 +70,8 @@ test.skipIf(process.platform !== "linux")(
 		const a = await host.releasedHistoryFiles(root).createDirectory();
 		assert.ok("path" in a && !(a instanceof Error));
 		await a.write(1, Buffer.from("host"));
+		// Wait for host's initial background sweep to finish before changing the mocked namespace or creating foreignDead.
+		await host.sweepReleasedHistory(root);
 		const container = await owner("200");
 		const b = await container.releasedHistoryFiles(root).createDirectory();
 		assert.ok("path" in b && !(b instanceof Error));
@@ -453,6 +455,8 @@ test.each(["darwin", "win32"])("%s boot identities keep files from an earlier bo
 		const first = await import("../src/core/storage/session/released-history-files.js");
 		const a = await first.releasedHistoryFiles(caseRoot).createDirectory();
 		assert.ok(!(a instanceof Error));
+		// Wait for the first boot's initial background sweep to finish before seeding stale in its directory.
+		await first.sweepReleasedHistory(caseRoot);
 		const stale = join(dirname(dirname(a.path)), "2147483647-1");
 		fs.mkdirSync(stale);
 		boot = value === "darwin" ? "{ sec = 1730000000, usec = 123457 }" : "123456780";
@@ -728,3 +732,62 @@ test("a host directory another tool renamed to other letter case is still swept 
 		Object.defineProperty(process, "platform", platform);
 	}
 });
+
+test.skipIf(process.platform !== "linux")(
+	"sweepReleasedHistory waits for a background sweep started by releasedHistoryFiles before returning",
+	async () => {
+		const caseRoot = join(root, "serialize-bg-sweep");
+		vi.mocked(os.hostname).mockReturnValue("test-host");
+		const module = await owner("700");
+		const actual = await vi.importActual<typeof fsPromises>("node:fs/promises");
+		let bgEntered!: () => void;
+		const bgInReaddir = new Promise<void>((resolve) => {
+			bgEntered = resolve;
+		});
+		let releaseBg!: () => void;
+		const holdBg = new Promise<void>((resolve) => {
+			releaseBg = resolve;
+		});
+		let readdirCalls = 0;
+		// Pre-create two host directories with this host's prefix so mayHoldReleasedHistory returns true immediately.
+		fs.mkdirSync(join(caseRoot, "released-history", "test-host-a"), { recursive: true });
+		fs.mkdirSync(join(caseRoot, "released-history", "test-host-b"), { recursive: true });
+		vi.mocked(fsPromises.readdir).mockImplementation((async (...args: Parameters<typeof fsPromises.readdir>) => {
+			readdirCalls += 1;
+			if (readdirCalls === 1) {
+				bgEntered();
+				await holdBg;
+			}
+			return actual.readdir(...args);
+		}) as typeof fsPromises.readdir);
+		try {
+			const directory = await module.releasedHistoryFiles(caseRoot).createDirectory();
+			assert.ok(!(directory instanceof Error));
+			await bgInReaddir;
+			let explicitSettled = false;
+			// A trailing slash must still serialize against the same resolved agent directory.
+			const explicit = module.sweepReleasedHistory(`${caseRoot}${sep}`).then(() => {
+				explicitSettled = true;
+			});
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			assert.equal(
+				readdirCalls,
+				1,
+				"explicit sweep waits for the in-flight background sweep instead of overlapping",
+			);
+			assert.equal(explicitSettled, false, "explicit sweep does not resolve before the background sweep finishes");
+			releaseBg();
+			await explicit;
+			assert.equal(readdirCalls, 2, "explicit sweep runs its own pass after the background sweep settles");
+			// After the awaited sweep settles, no lingering background sweep deletes directories created afterward.
+			const createdAfter = join(dirname(dirname(directory.path)), "2147483647-1");
+			fs.mkdirSync(createdAfter);
+			await new Promise((resolve) => setTimeout(resolve, 30));
+			assert.equal(fs.existsSync(createdAfter), true, "no lingering background sweep removes later directories");
+			fs.rmSync(createdAfter, { recursive: true, force: true });
+			await directory.remove();
+		} finally {
+			releaseBg();
+		}
+	},
+);

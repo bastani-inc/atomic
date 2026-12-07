@@ -4,7 +4,7 @@ import { constants, rmdirSync, rmSync } from "node:fs";
 import { copyFile, mkdir, open, opendir, readdir, readFile, readlink, rename, rm, rmdir, stat } from "node:fs/promises";
 import type { Socket } from "node:net";
 import { hostname, release } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { BroadcastChannel, isMainThread, receiveMessageOnPort } from "node:worker_threads";
 import { helperLaunchAsync, missingHelperOptions } from "../../../utils/helper-command.ts";
 import { removeAtomicCredentials } from "../../atomic-credential-variables.ts";
@@ -320,7 +320,7 @@ async function ownerMayRun(pid: number, start: string): Promise<boolean> {
 export async function sweepReleasedHistory(agentDir: string): Promise<void> {
 	const stop = waitForLookups();
 	try {
-		await sweep(agentDir);
+		await runSweep(agentDir);
 	} finally {
 		stop();
 	}
@@ -347,12 +347,27 @@ async function sweep(agentDir: string): Promise<void> {
 
 /** Agent directories this process has swept, or is sweeping. */
 const swept = new Set<string>();
+/** In-flight sweeps by resolved agent directory, so an explicit sweep waits for and follows an earlier background one. */
+const inFlightSweeps = new Map<string, Promise<void>>();
+
+function runSweep(agentDir: string): Promise<void> {
+	const key = resolve(agentDir);
+	const previous = inFlightSweeps.get(key);
+	const current = (previous ?? Promise.resolve()).then(() => sweep(agentDir));
+	const settled = current.catch(() => {});
+	inFlightSweeps.set(key, settled);
+	void settled.then(() => {
+		if (inFlightSweeps.get(key) === settled) inFlightSweeps.delete(key);
+	});
+	return current;
+}
 
 /** Sweeps `agentDir` in the background, once for this process; see {@link sweepReleasedHistory}. */
 export function sweepReleasedHistoryOnce(agentDir: string): void {
-	if (swept.has(agentDir)) return;
-	swept.add(agentDir);
-	void sweep(agentDir);
+	const key = resolve(agentDir);
+	if (swept.has(key)) return;
+	swept.add(key);
+	void runSweep(agentDir).catch(() => {});
 }
 
 /** Each agent directory's process directory, once this thread has created it. */
