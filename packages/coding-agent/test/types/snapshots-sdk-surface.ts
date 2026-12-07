@@ -2,25 +2,21 @@
  * Compile-time contract for the worktree snapshot SDK surface of `@bastani/atomic`.
  *
  * The package root exports the documented snapshot functions, their option and report types, the error class and
- * the mount hook. Engine helpers, chain markers, the pre-0.11 cleanup and the functions the CLI and sessions use
- * internally stay out of it. `npm run typecheck` compiles this file, so a dropped public name or a leaked internal
+ * the mount hook. Engine helpers, chain markers, the pre-0.11 cleanup, the base cache, the session entry layout, the
+ * host commands' base steps and the functions the CLI and sessions use internally stay out of it. `npm run typecheck` compiles this file, so a dropped public name or a leaked internal
  * one becomes a build error.
  */
 import * as atomic from "../../src/index.ts";
 import {
 	type AgentSessionSnapshotsHandle,
-	ensureSnapshotBase,
 	forkSnapshot,
 	initSnapshotWorktree,
 	isSnapshotError,
-	LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
 	listSnapshotGenerations,
 	prepareSnapshotBase,
 	type RestoreSnapshotOptions,
 	restoreSnapshot,
 	rollbackSnapshot,
-	type SessionSnapshotPointer,
-	SNAPSHOT_POINTER_CUSTOM_TYPE,
 	SnapshotError,
 	type SnapshotErrorCode,
 	type SnapshotHeadReport,
@@ -32,11 +28,9 @@ import {
 	saveSnapshot,
 	snapshotHead,
 	snapshotStatus,
-	verifyLocalBaseCache,
 } from "../../src/index.ts";
 
 export const publicSnapshotFunctions = [
-	ensureSnapshotBase,
 	forkSnapshot,
 	initSnapshotWorktree,
 	listSnapshotGenerations,
@@ -46,10 +40,7 @@ export const publicSnapshotFunctions = [
 	saveSnapshot,
 	snapshotHead,
 	snapshotStatus,
-	verifyLocalBaseCache,
 ] as const;
-
-export const entryTypes: readonly string[] = [SNAPSHOT_POINTER_CUSTOM_TYPE, LEGACY_SNAPSHOT_TOMBSTONE_TYPE];
 
 export function describeStatus(status: SnapshotStatusReport): string {
 	// `on` is what was asked for; `active` says whether anything is being saved.
@@ -60,10 +51,6 @@ export function describeStatus(status: SnapshotStatusReport): string {
 
 export function describeFailure(error: unknown): SnapshotErrorCode | undefined {
 	return isSnapshotError(error) ? error.code : error instanceof SnapshotError ? error.code : undefined;
-}
-
-export function pointerKey(pointer: SessionSnapshotPointer): string {
-	return `${pointer.storageUrl}#${pointer.manifestKey}@${pointer.generation}`;
 }
 
 export type Reports = SnapshotSaveReport | SnapshotRestoreReport | SnapshotHeadReport;
@@ -95,3 +82,29 @@ export const mkfsArgs = atomic.PINNED_XFS_MKFS_ARGS;
 export const native = atomic.loadNativeBlockdiff;
 // @ts-expect-error settings resolution used by sessions and the CLI
 export const resolveConfig = atomic.resolveEffectiveSnapshotConfig;
+// @ts-expect-error base cache: `atomic snapshots host ensure|seed`
+export const ensureBase = atomic.ensureSnapshotBase;
+// @ts-expect-error base cache: `atomic snapshots host verify`
+export const verifyCache = atomic.verifyLocalBaseCache;
+// @ts-expect-error session entry layout
+export const pointerType = atomic.SNAPSHOT_POINTER_CUSTOM_TYPE;
+// @ts-expect-error session entry layout
+export const tombstoneType = atomic.LEGACY_SNAPSHOT_TOMBSTONE_TYPE;
+// @ts-expect-error session entry layout
+export type Pointer = atomic.SessionSnapshotPointer;
+// @ts-expect-error host base step: `atomic snapshots host checkpoint`
+export const checkpointBase = atomic.checkpointSnapshotBase;
+// @ts-expect-error host base step: `atomic snapshots host publish`
+export const publishBase = atomic.publishSnapshotBaseFromHandle;
+// @ts-expect-error host base step: `atomic snapshots host release`
+export const releaseBase = atomic.releaseSnapshotBaseCheckpoint;
+// @ts-expect-error host base step: `atomic snapshots host fetch`
+export const fetchBase = atomic.fetchSnapshotBase;
+// @ts-expect-error host base step types
+export type Published = atomic.PublishedSnapshotBase;
+// @ts-expect-error host base step types
+export type Checkpoint = atomic.SnapshotBaseCheckpoint;
+// @ts-expect-error host base step types
+export type HostOptions = atomic.SnapshotHostOptions;
+// @ts-expect-error the engine's runtime override, which only the RPC handler sets
+export const runtimeOverride: atomic.AgentSession["_setRuntimeSnapshotsOverride"] = () => {};

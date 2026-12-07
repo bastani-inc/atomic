@@ -19,7 +19,6 @@ import {
 	createAgentSession,
 	ModelRuntime,
 	SessionManager,
-	SNAPSHOT_POINTER_CUSTOM_TYPE,
 } from "@bastani/atomic";
 import { fauxAssistantMessage, fauxText, fauxToolCall, registerFauxProvider } from "@bastani/atomic-ai/compat";
 import { afterEach, describe, test } from "vitest";
@@ -34,6 +33,7 @@ import {
 	baseMetadataObjectKey,
 	initSnapshotWorktree,
 	prepareSnapshotBase,
+	SNAPSHOT_POINTER_CUSTOM_TYPE,
 	saveSnapshot,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import {

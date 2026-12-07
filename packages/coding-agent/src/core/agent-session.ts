@@ -571,7 +571,6 @@ export interface AgentSession extends AgentSessionBase, AgentSessionPublicSurfac
 	_sealMessageAdmissionIfDrained(): boolean;
 	/** The tool status without its Git section, which only running git can fill: the startup notice reads `missing`. */
 	_getToolStatusWithoutGit(): ToolStatusReport;
-	_setRuntimeSnapshotsOverride(override: import("./snapshots/types.js").SnapshotSdkOptions | undefined): void;
 }
 
 export const AgentSession = AgentSessionBase as unknown as {

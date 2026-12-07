@@ -12,7 +12,6 @@ import {
 	ModelRuntime,
 	prepareSnapshotBase,
 	SessionManager,
-	SNAPSHOT_POINTER_CUSTOM_TYPE,
 	type SnapshotMountController,
 	type SnapshotSdkOptions,
 	saveSnapshot,
@@ -20,6 +19,7 @@ import {
 import { registerFauxProvider } from "@bastani/atomic-ai/compat";
 import { afterEach, describe, test } from "vitest";
 import { announceSessionSnapshots } from "../../packages/coding-agent/src/core/agent-session-snapshots.js";
+import { SNAPSHOT_POINTER_CUSTOM_TYPE } from "../../packages/coding-agent/src/core/snapshots/index.js";
 
 const IMAGE_BYTES = 16 * 1024 * 1024;
 

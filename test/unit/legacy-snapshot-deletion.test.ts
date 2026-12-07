@@ -7,11 +7,9 @@ import { pathToFileURL } from "node:url";
 import {
 	AuthStorage,
 	createAgentSession,
-	LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
 	ModelRuntime,
 	prepareSessionResume,
 	SessionManager,
-	SNAPSHOT_POINTER_CUSTOM_TYPE,
 	SqlSessionStore,
 } from "@bastani/atomic";
 import { fauxAssistantMessage, registerFauxProvider } from "@bastani/atomic-ai/compat";
@@ -20,7 +18,9 @@ import type { SessionEntry } from "../../packages/coding-agent/src/core/session-
 import {
 	createLegacySqlSweepAdapter,
 	isLegacySnapshotEntry,
+	LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
 	LEGACY_SWEEP_QUIET_WINDOW_MS,
+	SNAPSHOT_POINTER_CUSTOM_TYPE,
 	sweepLegacySessionInJsonl,
 	sweepLegacySessionInSql,
 	sweepLegacySnapshotsBackgroundInSql,

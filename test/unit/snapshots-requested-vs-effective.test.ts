@@ -23,7 +23,6 @@ import {
 	createAgentSession,
 	ModelRuntime,
 	SettingsManager,
-	SNAPSHOT_POINTER_CUSTOM_TYPE,
 	type SnapshotSdkOptions,
 	saveSnapshot,
 	snapshotStatus,
@@ -35,6 +34,7 @@ import { APP_NAME } from "../../packages/coding-agent/src/config.js";
 import {
 	initSnapshotWorktree,
 	prepareSnapshotBase,
+	SNAPSHOT_POINTER_CUSTOM_TYPE,
 	type SnapshotMountController,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { createRpcCommandHandler } from "../../packages/coding-agent/src/modes/rpc/rpc-command-handler.js";
