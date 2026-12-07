@@ -56,6 +56,7 @@ export type SnapshotErrorCode =
 	| "os-mismatch"
 	| "privileges"
 	| "image-too-large"
+	| "image-over-limit"
 	| "not-mounted"
 	| "corrupt"
 	| "busy"
