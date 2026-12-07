@@ -485,6 +485,11 @@ class IntercomBroker {
   });
   /** #5999 durable wake queue: the broker before this one: the pid it recorded, and the socket lock generation it left. */
   private predecessor: { readonly pid?: string; readonly generationBefore?: number } = {};
+  /**
+   * #5999 durable wake queue: the socket lock generation this broker took to start, recorded with the store it holds, so
+   * a later broker can tell this broker from another with the same pid.
+   */
+  private startGeneration: number | undefined;
   /** Multi-node: opens the durable wake queue in the shared database, once routing is on. */
   private openSharedEndedQueue:
     | ((owner: { readonly home: string; readonly holder: string; readonly retire?: boolean }) => Promise<EndedChildQueueStore>)
@@ -609,6 +614,7 @@ class IntercomBroker {
       pid: this.readPidRecord(),
       ...(taken === undefined ? {} : { generationBefore: taken - 1 }),
     };
+    this.startGeneration = taken;
     writeFileSync(PID_PATH, String(process.pid));
     this.recordSocketPath();
     this.listen(1);
@@ -2633,7 +2639,14 @@ class IntercomBroker {
     // This broker holds the store now: recorded at once, without the store's write lock, so the next broker can tell it
     // replaced this one (a write to the store can wait on another process's lock, or fail).
     try {
-      writeFileSync(this.endedQueueHolderRecord(), JSON.stringify({ storeId: store.id, pid: String(process.pid) }), {
+      writeFileSync(
+        this.endedQueueHolderRecord(),
+        JSON.stringify({
+          storeId: store.id,
+          pid: String(process.pid),
+          ...(this.startGeneration === undefined ? {} : { generation: this.startGeneration }),
+        }),
+        {
         mode: 0o600,
       });
     } catch (error) {
@@ -2652,20 +2665,37 @@ class IntercomBroker {
   /**
    * Durable wake queue: whether a broker other than the store's last holder (its holder record names it) may have served
    * this agent directory since: an earlier version keeps no such queue, and told its sessions their messages were lost.
-   * Proven not when the last holder crashed (the pid file still names it), or exited in order with nothing started since
-   * (its exit record names it and the socket lock generation it left is the one before this broker's).
+   * Proven not when the last holder crashed (the pid file still names it, and nothing started after it: the socket lock
+   * generation before this broker's is the one the holder left as it started serving), or exited in order with nothing
+   * started since (its exit record names it and the socket lock generation it left is the one before this broker's).
+   * The generation tells the holder apart from a later broker that got the same pid. Unproven, it may have served.
    */
   private servedSinceLastHolder(storeId: string): boolean {
     let lastHolderPid: string | undefined;
+    let lastHolderGeneration: number | undefined;
     try {
-      const holder = JSON.parse(readFileSync(this.endedQueueHolderRecord(), "utf-8")) as { storeId?: unknown; pid?: unknown };
-      if (holder.storeId === storeId && typeof holder.pid === "string") lastHolderPid = holder.pid;
+      const holder = JSON.parse(readFileSync(this.endedQueueHolderRecord(), "utf-8")) as {
+        storeId?: unknown;
+        pid?: unknown;
+        generation?: unknown;
+      };
+      if (holder.storeId === storeId && typeof holder.pid === "string") {
+        lastHolderPid = holder.pid;
+        if (typeof holder.generation === "number") lastHolderGeneration = holder.generation;
+      }
     } catch {
       // No record: nothing proves which broker held the store last.
     }
     if (lastHolderPid === undefined) return true;
     const { pid, generationBefore } = this.predecessor;
-    if (pid !== undefined) return pid !== lastHolderPid;
+    // The holder handed its start lock on (one generation up) once it listened, before it opened the store.
+    if (pid !== undefined)
+      return (
+        pid !== lastHolderPid ||
+        lastHolderGeneration === undefined ||
+        generationBefore === undefined ||
+        generationBefore !== lastHolderGeneration + 1
+      );
     try {
       const exit = JSON.parse(readFileSync(this.endedQueueCleanExitMarker(), "utf-8")) as {
         readonly pid?: unknown;
@@ -2704,7 +2734,8 @@ class IntercomBroker {
   /**
    * Durable wake queue: this broker keeps the queue in memory and names itself as what keeps it, so its sessions are
    * told what an earlier broker's store kept was lost; the next broker that opens the store drops it. Written off the
-   * broker's thread; the sessions are told once it is.
+   * broker's thread, while the sessions are told: until it is in place, or if it never is, the next broker drops what
+   * the store kept all the same (see servedSinceLastHolder).
    */
   private async retireEndedQueueStore(): Promise<void> {
     // From here on a store that opens late is closed before it changes the marker or the holder record.

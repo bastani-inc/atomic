@@ -44,15 +44,22 @@ afterAll(cleanupEndedQueueRestartFixtures);
 test(
 	"a store an older broker may have served past drops what it kept and takes a new identity: told lost once, never delivered (#5999)",
 	async () => {
-		for (const after of ["crashed", "exited"] as const) {
+		for (const after of ["crashed", "exited", "crashed under the holder's pid"] as const) {
+			const label = `older-${after.replaceAll(" ", "-").replaceAll("'", "")}`;
 			const host = new Host();
 			await host.start();
 			const memory = new EndedQueueMemory();
-			const { ownerSession, childName, sender, messageId } = await heldMessage(host, `older-${after}`, memory);
+			const { ownerSession, childName, sender, messageId } = await heldMessage(host, label, memory);
 			if (after === "crashed") {
 				await host.kill();
 				// An older broker served in between and crashed: its pid file names it, not the store's holder.
 				writeFileSync(getBrokerPidPath(host.agentDir), "999999");
+			} else if (after === "crashed under the holder's pid") {
+				await host.kill();
+				// An older broker that got the holder's pid again (pid reuse) served in between and crashed: the pid file
+				// still names that pid, and only the socket lock generation it took tells it from the holder.
+				const lock = await acquireSocketReplacementLock(getBrokerSocketReplacementLockPath(host.agentDir));
+				lock();
 			} else {
 				await requestShutdown(host);
 				await host.exited();
@@ -61,7 +68,7 @@ test(
 				lock();
 			}
 			await host.start();
-			const senderBack = await again(host, `older-${after}-sender`, sender, { memory });
+			const senderBack = await again(host, `${label}-sender`, sender, { memory });
 			await vi.waitFor(
 				() =>
 					assert.deepEqual(
@@ -71,7 +78,7 @@ test(
 					),
 				WAIT,
 			);
-			const ownerBack = await owner(host, `older-${after}`, ownerSession);
+			const ownerBack = await owner(host, label, ownerSession);
 			await markEnded(ownerBack, childName, "stopped");
 			const continued = await resume(host, ownerBack, childName);
 			await sleep(SETTLE_MS);
