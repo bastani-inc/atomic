@@ -1047,6 +1047,10 @@ describe("the history search indexer", () => {
 	});
 
 	it("forgets the earliest of more than 1,024 sessions that had turns, so its next turn comes ahead as a new session's", async () => {
+		// A store in memory, whose writes don't wait for the disk: 1,025 sessions each take a turn here, and each turn's
+		// write, with the rest after it in proportion, stays short on a runner whose disk flushes slowly.
+		const memory = await openNodeSqliteDatabase(":memory:");
+		const store = await SqlSessionStore.open(memory);
 		const entries = (id: string, from: number, count: number): SessionEntry[] =>
 			Array.from({ length: count }, (_, index) => ({
 				type: "message",
@@ -1124,6 +1128,8 @@ describe("the history search indexer", () => {
 		} finally {
 			release?.();
 			await indexing.stop();
+			await store.close();
+			await memory.close();
 		}
 		assert.deepEqual(turns, ["later1023", "earliest", "later0"]);
 	}, 150_000);
