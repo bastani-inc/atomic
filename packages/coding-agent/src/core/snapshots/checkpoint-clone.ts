@@ -23,25 +23,30 @@
 
 import { randomUUID } from "node:crypto";
 import { type BigIntStats, constants as fsConstants } from "node:fs";
-import { type FileHandle, link, lstat, open, readdir, stat, unlink } from "node:fs/promises";
+import { type FileHandle, link, lstat, open, readdir, rmdir, stat, unlink } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { applyBdiffInPlace, type InPlaceBdiffExpectedIdentity, readBdiffHeader } from "./bdiff-chunks.js";
 import { findPrivilegedProgram } from "./host-tools.js";
 import {
 	type BackingFileStatStamp,
 	cloneImageReflinkOrCopy,
+	cloneLinuxFdReflink,
+	createPrivateCopyFolder,
 	fdatasyncFile,
+	freezeLinuxMount,
 	imageMayBeAttached,
 	measureImageHostSpace,
 	openWorktreeImageRoot,
 	readBackingFileStamp,
 	runCommandAsync,
 	syncLinuxWorktree,
+	thawLinuxMount,
 } from "./image-platform.js";
 import {
 	CHECKPOINT_BINDING_FILENAME,
 	type CheckpointCloneBinding,
 	type CheckpointCloneFileStamp,
+	copyFolderFileName,
 	readCheckpointBinding,
 	removeCheckpointBinding,
 	tempOwnerName,
@@ -242,6 +247,7 @@ export interface VerifiedKeptStackParent {
 	readonly path: string;
 	readonly handle: FileHandle;
 	readonly identity: KeptCopyIdentity;
+	readonly image: CheckpointCloneBinding["image"];
 }
 
 const CLONE_PREFIX = "checkpoint-";
@@ -344,7 +350,7 @@ export async function openVerifiedKeptStackParent(
 			await handle.close();
 			return undefined;
 		}
-		return { path, handle, identity: expected };
+		return { path, handle, identity: expected, image: binding.image };
 	} catch {
 		await handle?.close().catch(() => {});
 		return undefined;
@@ -698,25 +704,123 @@ async function removeClonesExcept(stateDir: string, keep: readonly string[]): Pr
 }
 
 /**
+ * Opens the verified idle reference for `head` if one exists, or else the verified pre-mount stack parent clone
+ * (captured before `mount` on a Linux wake). Caller must close `handle`.
+ */
+export async function openVerifiedKeptIdleOrParentReference(
+	stateDir: string,
+	head: CheckpointHead,
+	imagePath: string,
+): Promise<VerifiedKeptStackParent | undefined> {
+	return (
+		(await openVerifiedKeptIdleReference(stateDir, head, imagePath)) ??
+		(await openVerifiedKeptStackParent(stateDir, head, imagePath))
+	);
+}
+
+/**
  * At a wake, before the restored image is mounted: keeps a reflink copy of it as the parent of `head`, since it holds
- * exactly the head's image. Best effort: it never throws, and where it can't (no reflink, an error, a stop) it leaves no
- * binding, so the next save is full.
+ * exactly the head's image. On Linux, opens the installed image once (`O_RDONLY | O_NOFOLLOW`), verifies it against
+ * `expectedSource` when provided, clones strictly from `/proc/<pid>/fd/<fd>` into a private `0400` single-link copy,
+ * and re-verifies both source and destination descriptors before writing the binding. Returns `true` only once the
+ * verified single-link clone and binding are written; `false` otherwise (no reflink, source mismatch/swap, error, or
+ * stop), leaving no binding so callers keep the listing walk and next save is full.
  */
 export async function bindStackParentBeforeMount(options: {
 	readonly stateDir: string;
 	readonly imagePath: string;
 	readonly head: CheckpointHead;
+	readonly expectedSource?: BackingFileStatStamp;
 	readonly signal?: AbortSignal;
-}): Promise<void> {
+}): Promise<boolean> {
 	const file = `${CLONE_PREFIX}${randomUUID()}.img`;
+	const destPath = join(options.stateDir, file);
 	try {
 		options.signal?.throwIfAborted();
-		const image = await imageIdentity(options.imagePath);
-		if (image === undefined) throw new Error("the image can't be read");
-		const destPath = join(options.stateDir, file);
+		if (process.platform === "linux") {
+			let sourceHandle: FileHandle | undefined;
+			let destHandle: FileHandle | undefined;
+			try {
+				sourceHandle = await open(options.imagePath, openReadOnlyRegularFlags());
+				const [srcBefore, pathBefore] = await Promise.all([
+					sourceHandle.stat({ bigint: true }),
+					lstat(options.imagePath, { bigint: true }),
+				]);
+				if (
+					!srcBefore.isFile() ||
+					!pathBefore.isFile() ||
+					srcBefore.dev !== pathBefore.dev ||
+					srcBefore.ino !== pathBefore.ino
+				) {
+					throw new Error("the image isn't a regular file at imagePath");
+				}
+				if (
+					options.expectedSource !== undefined &&
+					!sameFullStamp(options.expectedSource, statToBackingStamp(srcBefore))
+				) {
+					throw new Error("the image at imagePath does not match the installed image");
+				}
+				const cloned = await cloneLinuxFdReflink({
+					sourceHandle,
+					destPath,
+					expectedSize: srcBefore.size,
+					mode: 0o400,
+					publish: true,
+					...(options.signal ? { signal: options.signal } : {}),
+				});
+				destHandle = cloned.handle;
+				const parentId: KeptCopyIdentity = {
+					dev: cloned.stat.dev,
+					ino: cloned.stat.ino,
+					size: cloned.stat.size,
+					mtimeNs: cloned.stat.mtimeNs,
+					ctimeNs: cloned.stat.ctimeNs,
+				};
+				const [srcAfter, pathAfter, destIntact] = await Promise.all([
+					sourceHandle.stat({ bigint: true }),
+					lstat(options.imagePath, { bigint: true }),
+					verifiedKeptCopyHandleUnchanged(destHandle, destPath, parentId),
+				]);
+				if (
+					!destIntact ||
+					!srcAfter.isFile() ||
+					!pathAfter.isFile() ||
+					srcAfter.dev !== srcBefore.dev ||
+					srcAfter.ino !== srcBefore.ino ||
+					srcAfter.size !== srcBefore.size ||
+					srcAfter.mtimeNs !== srcBefore.mtimeNs ||
+					srcAfter.ctimeNs !== srcBefore.ctimeNs ||
+					pathAfter.dev !== srcBefore.dev ||
+					pathAfter.ino !== srcBefore.ino
+				) {
+					throw new Error("the installed image or its pre-mount clone changed during cloning");
+				}
+				await writeCheckpointBinding(options.stateDir, {
+					version: 1,
+					...headFields(options.head),
+					image: { dev: String(srcBefore.dev), ino: String(srcBefore.ino) },
+					parent: file,
+					parentStamp: serializeKeptCopyIdentity(parentId),
+					lowerLayersCheckedAt: new Date().toISOString(),
+				});
+				await removeClonesExcept(options.stateDir, [file]);
+				return true;
+			} finally {
+				await destHandle?.close().catch(() => {});
+				await sourceHandle?.close().catch(() => {});
+			}
+		}
+		const liveStat = await lstat(options.imagePath, { bigint: true }).catch(() => undefined);
+		if (!liveStat?.isFile()) throw new Error("the image can't be read");
+		const liveStamp = statToBackingStamp(liveStat);
+		if (options.expectedSource !== undefined && !sameFullStamp(options.expectedSource, liveStamp)) {
+			throw new Error("the image at imagePath does not match the installed image");
+		}
+		const image = { dev: liveStamp.dev, ino: liveStamp.ino };
 		await cloneImageReflinkOrCopy(options.imagePath, destPath, {
 			requireReflink: true,
 			mode: 0o400,
+			expectSource: { dev: liveStat.dev, ino: liveStat.ino },
 		});
 		// The restore just downloaded every layer of the head and checked each against its digest.
 		const parentId = await readRegularFileIdentityOnHandle(destPath, { requireSingleLink: true });
@@ -730,17 +834,170 @@ export async function bindStackParentBeforeMount(options: {
 			lowerLayersCheckedAt: new Date().toISOString(),
 		});
 		await removeClonesExcept(options.stateDir, [file]);
+		return true;
 	} catch {
 		await forgetCheckpointClones(options.stateDir);
+		return false;
+	}
+}
+
+const PARENT_PROOF_FREEZE_TIMEOUT_MS = 10_000;
+
+/**
+ * Checks whether a mounted Linux XFS worktree has accepted zero user writes since its pre-mount `parent` clone was
+ * captured before `mount` (`bindStackParentBeforeMount`):
+ * 1. Opens and verifies the pre-mount `parent` clone, holds an `O_RDONLY | O_NOFOLLOW` descriptor to the bound image
+ *    file (`imageHandle`), and verifies via `openWorktreeImageRoot` + `losetup` that the loop device mounted at
+ *    `mountPoint` backs that exact `(dev, ino)`.
+ * 2. Prepares the private staging folder BEFORE freezing, syncs bulk dirty pages through `/proc/<pid>/fd/<rootFd>`,
+ *    pauses the verified mount with a bounded `freezeLinuxMount` (re-verifying the backing inode), immediately enters
+ *    `try/finally` to run `imageHandle.datasync()` and clone strictly from `/proc/<pid>/fd/<imageHandle.fd>` into a
+ *    sealed `0400` single-link copy, and unconditionally resumes via `thawLinuxMount` (ignoring caller abort and never
+ *    swallowing a thaw failure).
+ * 3. Compares the frozen copy against the pre-mount `parent` strictly via open descriptors (`targetFd` + `baseFd`):
+ *    only `sb_fdblocks` (144–151), `sb_crc` (224–227), and `sb_lsn` (240–247) in `sb0` and the XFS internal log may
+ *    differ. Any other `sb0` byte or any block outside `sb0` + internal log (AGF/AGI/AG headers, inodes, btrees, dirs,
+ *    or file data — including log recovery or open-unlinked cleanup on mount) returns `false` ("changed").
+ * 4. Re-verifies BOTH `parent` and `frozen` descriptor identities after comparison before accepting the verdict.
+ * Returns `undefined` when no verified pre-mount `parent` exists or the pause/check cannot run (fail-safe).
+ */
+async function mountedImageUnchangedSinceParent(options: {
+	readonly stateDir: string;
+	readonly imagePath: string;
+	readonly mountPoint: string;
+	readonly format: WorktreeImageFormat;
+	readonly head: CheckpointHead;
+	readonly signal?: AbortSignal;
+}): Promise<boolean | undefined> {
+	if (process.platform !== "linux" || options.format !== "xfs-raw") return undefined;
+	options.signal?.throwIfAborted();
+	const parent = await openVerifiedKeptStackParent(options.stateDir, options.head, options.imagePath);
+	if (parent === undefined) return undefined;
+	let imageHandle: FileHandle | undefined;
+	let frozenDir: string | undefined;
+	let frozenCopyPath: string | undefined;
+	let frozenHandle: FileHandle | undefined;
+	let frozenIdentity: KeptCopyIdentity | undefined;
+	try {
+		imageHandle = await open(options.imagePath, openReadOnlyRegularFlags()).catch(() => undefined);
+		if (imageHandle === undefined) return undefined;
+		const [imgStat, pathStat, parentStat] = await Promise.all([
+			imageHandle.stat({ bigint: true }),
+			lstat(options.imagePath, { bigint: true }).catch(() => undefined),
+			parent.handle.stat({ bigint: true }),
+		]);
+		if (
+			!imgStat.isFile() ||
+			!pathStat?.isFile() ||
+			!parentStat.isFile() ||
+			imgStat.dev !== pathStat.dev ||
+			imgStat.ino !== pathStat.ino ||
+			String(imgStat.dev) !== parent.image.dev ||
+			String(imgStat.ino) !== parent.image.ino ||
+			imgStat.size !== parentStat.size ||
+			imgStat.size === 0n
+		) {
+			return undefined;
+		}
+		const expectedBacking = { dev: imgStat.dev, ino: imgStat.ino };
+		const root = await openWorktreeImageRoot(options.mountPoint, options.imagePath, {
+			expectBacking: expectedBacking,
+			...(options.signal ? { signal: options.signal } : {}),
+		}).catch((error) => {
+			if (options.signal?.aborted) throw error;
+			return undefined;
+		});
+		if (root === undefined) return undefined;
+		try {
+			const synced = await syncLinuxWorktree(
+				{
+					imagePath: options.imagePath,
+					mountPoint: options.mountPoint,
+					format: options.format,
+					...(options.signal ? { signal: options.signal } : {}),
+				},
+				`/proc/${process.pid}/fd/${root.fd}`,
+			);
+			if (!synced) return undefined;
+		} finally {
+			await root.close().catch(() => {});
+		}
+		options.signal?.throwIfAborted();
+		// Prepare the private staging directory BEFORE freezing so no fallible work sits between freeze and try/finally.
+		frozenDir = await createPrivateCopyFolder(options.stateDir);
+		frozenCopyPath = join(frozenDir, copyFolderFileName(".img"));
+		const freezeSignal = options.signal
+			? AbortSignal.any([options.signal, AbortSignal.timeout(PARENT_PROOF_FREEZE_TIMEOUT_MS)])
+			: AbortSignal.timeout(PARENT_PROOF_FREEZE_TIMEOUT_MS);
+		try {
+			await freezeLinuxMount(options.mountPoint, options.imagePath, freezeSignal, expectedBacking);
+		} catch (error) {
+			if (options.signal?.aborted) throw error;
+			return undefined;
+		}
+		// Immediately enter try/finally after freezeLinuxMount succeeds; never swallow a thaw failure or pass caller abort.
+		try {
+			await imageHandle.datasync();
+			const cloned = await cloneLinuxFdReflink({
+				sourceHandle: imageHandle,
+				destPath: frozenCopyPath,
+				expectedSize: imgStat.size,
+				mode: 0o400,
+				publish: false,
+			});
+			frozenHandle = cloned.handle;
+			frozenIdentity = {
+				dev: cloned.stat.dev,
+				ino: cloned.stat.ino,
+				size: cloned.stat.size,
+				mtimeNs: cloned.stat.mtimeNs,
+				ctimeNs: cloned.stat.ctimeNs,
+			};
+		} catch {
+			await frozenHandle?.close().catch(() => {});
+			frozenHandle = undefined;
+			frozenIdentity = undefined;
+		} finally {
+			await thawLinuxMount(options.mountPoint);
+		}
+		if (frozenHandle === undefined || frozenIdentity === undefined) return undefined;
+
+		const sbHeader = await readExactAt(parent.handle, 512, 0);
+		if (sbHeader === undefined) return undefined;
+		const geometry = parseXfsGeometry(sbHeader, frozenIdentity.size);
+		if (geometry === undefined) return undefined;
+
+		const onlyBookkeeping = await descriptorDiffOnlyXfsBookkeeping({
+			stateDir: options.stateDir,
+			targetHandle: frozenHandle,
+			baseHandle: parent.handle,
+			expectedSize: frozenIdentity.size,
+			geometry,
+			requireFdblocksNonDecreasing: false,
+		});
+		if (onlyBookkeeping === undefined) return undefined;
+		const [parentIntact, frozenIntact] = await Promise.all([
+			verifiedKeptCopyHandleUnchanged(parent.handle, parent.path, parent.identity),
+			verifiedKeptCopyHandleUnchanged(frozenHandle, frozenCopyPath, frozenIdentity),
+		]);
+		if (!parentIntact || !frozenIntact) return undefined;
+		return onlyBookkeeping;
+	} finally {
+		await frozenHandle?.close().catch(() => {});
+		await imageHandle?.close().catch(() => {});
+		if (frozenCopyPath !== undefined) await unlink(frozenCopyPath).catch(() => {});
+		if (frozenDir !== undefined) await rmdir(frozenDir).catch(() => {});
+		await parent.handle.close().catch(() => {});
 	}
 }
 
 /**
- * Whether nothing was written into the worktree since the idle reference of `head` was copied: opens and verifies the
- * worktree root descriptor first so `sync -f` (and its `xfs_io shutdown` fallback on unrecorded write error) acts
- * strictly through that verified mount, then compares the image with the reference by extent maps alone (see
- * {@link checkpointCloneShowsImageUnchanged}), so no clock can make a write look old. Linux only; undefined when there
- * is no reference, the folder doesn't show this image, or the file system can't tell.
+ * Whether nothing was written into the worktree since `head` was saved or woken:
+ * - When an idle reference exists (after a save), opens and verifies the worktree root descriptor so `sync -f` (and
+ *   its `xfs_io shutdown` fallback) acts strictly through that verified mount, then compares extent maps with `idle`.
+ * - Otherwise, when a verified pre-mount `parent` clone exists (after a Linux wake), runs a bounded verified-root
+ *   freeze and checks that only `sb_fdblocks`/`sb_crc`/`sb_lsn` in `sb0` and the XFS internal log differ from `parent`.
+ * Linux only; `undefined` when no reference exists, the folder doesn't show this image, or the check can't run.
  */
 export async function mountedImageUnchangedSinceCheckpoint(options: {
 	readonly stateDir: string;
@@ -751,7 +1008,9 @@ export async function mountedImageUnchangedSinceCheckpoint(options: {
 	readonly signal?: AbortSignal;
 }): Promise<boolean | undefined> {
 	if (process.platform !== "linux") return undefined;
-	if ((await keptIdleReference(options.stateDir, options.head, options.imagePath)) === undefined) return undefined;
+	if ((await keptIdleReference(options.stateDir, options.head, options.imagePath)) === undefined) {
+		return await mountedImageUnchangedSinceParent(options);
+	}
 	const root = await openWorktreeImageRoot(options.mountPoint, options.imagePath).catch(() => undefined);
 	if (root === undefined) return undefined;
 	try {
@@ -822,19 +1081,113 @@ function parseXfsGeometry(sbHeader: Buffer, fileSize: bigint): ParsedXfsGeometry
 	return { blocksize, dblocks, logStartByte, logEndByte };
 }
 
-function xfsSuperblockOnlyCleanUnmountDiff(sbIdle: Buffer, sbTarget: Buffer, geometry: ParsedXfsGeometry): boolean {
-	if (sbIdle.length !== geometry.blocksize || sbTarget.length !== geometry.blocksize) return false;
+/**
+ * Verifies field-by-field by exact `xfs_dsb` struct offset that only `sb_fdblocks` (bytes 144–151), `sb_crc`
+ * (bytes 224–227), and `sb_lsn` (bytes 240–247) may differ between `sbBase` and `sbTarget` across the entire
+ * first filesystem block (`0..geometry.blocksize`). Any other byte difference returns `false`.
+ */
+function xfsSuperblockOnlyAllowedBookkeepingDiff(
+	sbBase: Buffer,
+	sbTarget: Buffer,
+	geometry: ParsedXfsGeometry,
+	requireFdblocksNonDecreasing: boolean,
+): boolean {
+	if (sbBase.length !== geometry.blocksize || sbTarget.length !== geometry.blocksize) return false;
 	for (let i = 0; i < geometry.blocksize; i += 1) {
-		if (sbIdle[i] === sbTarget[i]) continue;
+		if (sbBase[i] === sbTarget[i]) continue;
 		const inFdblocks = i >= XFS_SB_FDBLOCKS_OFFSET && i < XFS_SB_FDBLOCKS_OFFSET + 8;
 		const inCrc = i >= XFS_SB_CRC_OFFSET && i < XFS_SB_CRC_OFFSET + 4;
 		const inLsn = i >= XFS_SB_LSN_OFFSET && i < XFS_SB_LSN_OFFSET + 8;
 		if (!inFdblocks && !inCrc && !inLsn) return false;
 	}
-	// Clean unmount returns XFS's in-memory reserved block pool to sb_fdblocks (never allocates new blocks).
-	const idleFdblocks = sbIdle.readBigUInt64BE(XFS_SB_FDBLOCKS_OFFSET);
+	const baseFdblocks = sbBase.readBigUInt64BE(XFS_SB_FDBLOCKS_OFFSET);
 	const targetFdblocks = sbTarget.readBigUInt64BE(XFS_SB_FDBLOCKS_OFFSET);
-	return targetFdblocks >= idleFdblocks && targetFdblocks <= geometry.dblocks;
+	if (targetFdblocks > geometry.dblocks) return false;
+	if (requireFdblocksNonDecreasing && targetFdblocks < baseFdblocks) return false;
+	return true;
+}
+
+/**
+ * Descriptor-only block-level verification between `baseHandle` and `targetHandle`:
+ * returns `true` only when `sb0` differs solely in `sb_fdblocks` (144–151), `sb_crc` (224–227), and `sb_lsn`
+ * (240–247) AND every changed range lies strictly inside `[0, blocksize)` or `[logStartByte, logEndByte)`;
+ * returns `false` when any disallowed `sb0` byte or any block outside `sb0` + internal log differs;
+ * returns `undefined` when the measurement/diff could not run.
+ */
+async function descriptorDiffOnlyXfsBookkeeping(options: {
+	readonly stateDir: string;
+	readonly targetHandle: FileHandle;
+	readonly baseHandle: FileHandle;
+	readonly expectedSize: bigint;
+	readonly geometry: ParsedXfsGeometry;
+	readonly requireFdblocksNonDecreasing: boolean;
+}): Promise<boolean | undefined> {
+	const { stateDir, targetHandle, baseHandle, expectedSize, geometry, requireFdblocksNonDecreasing } = options;
+	const [sbBase, sbTarget] = await Promise.all([
+		readExactAt(baseHandle, geometry.blocksize, 0),
+		readExactAt(targetHandle, geometry.blocksize, 0),
+	]);
+	if (sbBase === undefined || sbTarget === undefined) return undefined;
+	if (!xfsSuperblockOnlyAllowedBookkeepingDiff(sbBase, sbTarget, geometry, requireFdblocksNonDecreasing)) {
+		return false;
+	}
+
+	const native = loadNativeBlockdiff();
+	// Pass strictly targetFd + baseFd with a nonexistent label inside stateDir so the native worker probes stateDir
+	// without ever reopening either targetFile or baseFile (and older binaries ignoring baseFd fail ENOENT).
+	const probeLabel = join(stateDir, `.atomic-cow-probe-label-${randomUUID()}`);
+	const measured = await native
+		.blockdiffMeasure({
+			targetFd: targetHandle.fd,
+			baseFd: baseHandle.fd,
+			baseFile: probeLabel,
+		})
+		.catch(() => undefined);
+	if (
+		measured === undefined ||
+		measured.usedBaseFd !== true ||
+		BigInt(measured.targetSize) !== expectedSize ||
+		BigInt(measured.baseSize) !== expectedSize
+	) {
+		return undefined;
+	}
+	if (measured.rangeCount === 0) return true;
+
+	const maxAllowedBytes = BigInt(geometry.blocksize) + (geometry.logEndByte - geometry.logStartByte);
+	if (BigInt(measured.diffDataBytes) > maxAllowedBytes) return false;
+
+	const tmpBdiffPath = join(stateDir, `.atomic-restore-stage-${await tempOwnerName()}-${randomUUID()}.bdiff`);
+	try {
+		const created = await native
+			.blockdiffCreate({
+				targetFd: targetHandle.fd,
+				baseFd: baseHandle.fd,
+				bdiffOutput: tmpBdiffPath,
+				engine: "auto",
+			})
+			.catch(() => undefined);
+		if (
+			created === undefined ||
+			created.usedBaseFd !== true ||
+			BigInt(created.targetSize) !== expectedSize ||
+			BigInt(created.baseSize) !== expectedSize
+		) {
+			return undefined;
+		}
+		const header = await readBdiffHeader(tmpBdiffPath).catch(() => undefined);
+		if (header === undefined) return undefined;
+		const blockSizeBig = BigInt(geometry.blocksize);
+		for (const range of header.ranges) {
+			const start = BigInt(range.offset);
+			const end = start + BigInt(range.length);
+			const inSuperblock = start >= 0n && end <= blockSizeBig;
+			const inLog = start >= geometry.logStartByte && end <= geometry.logEndByte;
+			if (!inSuperblock && !inLog) return false;
+		}
+		return true;
+	} finally {
+		await unlink(tmpBdiffPath).catch(() => {});
+	}
 }
 
 async function readExactAt(handle: FileHandle, length: number, position: number): Promise<Buffer | undefined> {
@@ -951,13 +1304,6 @@ export async function detachedLinuxImageUnchangedAfterUnmountWithHandle(options:
 		const geometry = parseXfsGeometry(sbHeader, targetStat.size);
 		if (geometry === undefined) return undefined;
 
-		const [sbIdle, sbTarget] = await Promise.all([
-			readExactAt(verified.handle, geometry.blocksize, 0),
-			readExactAt(targetHandle, geometry.blocksize, 0),
-		]);
-		if (sbIdle === undefined || sbTarget === undefined) return undefined;
-		if (!xfsSuperblockOnlyCleanUnmountDiff(sbIdle, sbTarget, geometry)) return undefined;
-
 		const logPrint = await runCommandAsync(xfsLogprint, ["-t", `/proc/${process.pid}/fd/${targetHandle.fd}`], {
 			signal: options.signal,
 			cwd: "/",
@@ -968,56 +1314,15 @@ export async function detachedLinuxImageUnchangedAfterUnmountWithHandle(options:
 		if (logPrint === undefined || logPrint.exitCode !== 0) return undefined;
 		if (!/\blog tail:\s+(\d+)\s+head:\s+\1\s+state:\s+<CLEAN>(?:\s|$)/u.test(logPrint.stdout)) return undefined;
 
-		const native = loadNativeBlockdiff();
-		// Pass strictly targetFd + baseFd with a nonexistent label inside stateDir so the native worker probes stateDir
-		// without ever reopening either targetFile or baseFile (and older binaries ignoring baseFd fail ENOENT).
-		const probeLabel = join(options.stateDir, `.atomic-cow-probe-label-${randomUUID()}`);
-		const measured = await native
-			.blockdiffMeasure({
-				targetFd: targetHandle.fd,
-				baseFd: verified.handle.fd,
-				baseFile: probeLabel,
-			})
-			.catch(() => undefined);
-		if (
-			measured === undefined ||
-			measured.usedBaseFd !== true ||
-			BigInt(measured.targetSize) !== targetStat.size ||
-			BigInt(measured.baseSize) !== idleStat.size
-		) {
-			return undefined;
-		}
-		if (measured.rangeCount > 0) {
-			const maxAllowedBytes = BigInt(geometry.blocksize) + (geometry.logEndByte - geometry.logStartByte);
-			if (BigInt(measured.diffDataBytes) > maxAllowedBytes) return undefined;
-			tmpBdiffPath = join(options.stateDir, `.atomic-restore-stage-${await tempOwnerName()}-${randomUUID()}.bdiff`);
-			const created = await native
-				.blockdiffCreate({
-					targetFd: targetHandle.fd,
-					baseFd: verified.handle.fd,
-					bdiffOutput: tmpBdiffPath,
-					engine: "auto",
-				})
-				.catch(() => undefined);
-			if (
-				created === undefined ||
-				created.usedBaseFd !== true ||
-				BigInt(created.targetSize) !== targetStat.size ||
-				BigInt(created.baseSize) !== idleStat.size
-			) {
-				return undefined;
-			}
-			const header = await readBdiffHeader(tmpBdiffPath).catch(() => undefined);
-			if (header === undefined) return undefined;
-			const blockSizeBig = BigInt(geometry.blocksize);
-			for (const range of header.ranges) {
-				const start = BigInt(range.offset);
-				const end = start + BigInt(range.length);
-				const inSuperblock = start >= 0n && end <= blockSizeBig;
-				const inLog = start >= geometry.logStartByte && end <= geometry.logEndByte;
-				if (!inSuperblock && !inLog) return undefined;
-			}
-		}
+		const onlyBookkeeping = await descriptorDiffOnlyXfsBookkeeping({
+			stateDir: options.stateDir,
+			targetHandle,
+			baseHandle: verified.handle,
+			expectedSize: targetStat.size,
+			geometry,
+			requireFdblocksNonDecreasing: true,
+		});
+		if (onlyBookkeeping !== true) return undefined;
 
 		if (!(await verifiedIdleHandleStillIntact(verified, options.allowUnlinkedIdlePath === true))) {
 			return undefined;
@@ -1049,7 +1354,7 @@ export async function detachedLinuxImageUnchangedAfterUnmount(options: {
 	readonly expectedStamp: Pick<BackingFileStatStamp, "dev" | "ino" | "size" | "mode">;
 	readonly signal?: AbortSignal;
 }): Promise<BackingFileStatStamp | undefined> {
-	const verified = await openVerifiedKeptIdleReference(options.stateDir, options.marker, options.imagePath);
+	const verified = await openVerifiedKeptIdleOrParentReference(options.stateDir, options.marker, options.imagePath);
 	if (verified === undefined) return undefined;
 	try {
 		return await detachedLinuxImageUnchangedAfterUnmountWithHandle({

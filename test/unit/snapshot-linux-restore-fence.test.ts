@@ -305,25 +305,37 @@ describe.runIf(runsHere)("a restore with the built-in Linux mount controller", (
 		300_000,
 	);
 
-	test("into a worktree that holds the head and recorded no listing answers that it is current", async () => {
+	test("into a worktree that holds the head with no listing uses the checkpoint proof and refuses over unsaved edits without --force", async () => {
 		const at = await mountedWorktree("no-listing");
 		writeFileSync(join(at.worktree, "package.json"), '{ "saved": true }\n');
 		await at.save();
-		// As an earlier build left it: a marker of the head without the worktree's listing.
+		// A marker of the head without the worktree's listing (as after a walk-free Linux wake):
+		// built-in Linux uses the checkpoint copy, returning `current` only while unchanged and refusing once edited.
 		const marker = await readChainMarker(at.stateDir);
-		assert.ok(marker?.worktreeListingDigest !== undefined);
+		assert.ok(marker !== undefined);
 		const { worktreeListingDigest: _listing, ...withoutListing } = marker;
 		await writeChainMarker(at.stateDir, withoutListing);
-		writeFileSync(join(at.worktree, "package.json"), '{ "saved": true, "edited": true }\n');
 
-		const outcome = await restoreSnapshot({
+		const clean = await restoreSnapshot({
 			cwd: at.worktree,
 			chain: at.chain,
 			snapshots: at.snapshots,
 			agentDir: at.agentDir,
 			env: {},
 		});
-		assert.equal(outcome.status, "current", JSON.stringify(outcome));
+		assert.equal(clean.status, "current", JSON.stringify(clean));
+
+		writeFileSync(join(at.worktree, "package.json"), '{ "saved": true, "edited": true }\n');
+		await assert.rejects(
+			restoreSnapshot({
+				cwd: at.worktree,
+				chain: at.chain,
+				snapshots: at.snapshots,
+				agentDir: at.agentDir,
+				env: {},
+			}),
+			(err) => err instanceof Error && /unsaved changes/u.test(err.message),
+		);
 		assert.equal(readFileSync(join(at.worktree, "package.json"), "utf8"), '{ "saved": true, "edited": true }\n');
 	}, 300_000);
 });

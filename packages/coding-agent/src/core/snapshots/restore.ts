@@ -75,7 +75,7 @@ import {
 	checkpointCloneShowsImageUnchanged,
 	detachedLinuxImageUnchangedAfterUnmountWithHandle,
 	mountedImageUnchangedSinceCheckpoint,
-	openVerifiedKeptIdleReference,
+	openVerifiedKeptIdleOrParentReference,
 	type VerifiedKeptStackParent,
 } from "./checkpoint-clone.js";
 import { sha256FileStreaming } from "./compression.js";
@@ -528,11 +528,11 @@ const NO_RECORD_WHILE_ATTACHED =
 	"its image is attached, and Atomic has no record of its files to compare with. Once the host reports the image unmounted, a content digest from it (`imageDigest`) can show the image untouched.";
 
 /**
- * Why a built-in Linux worktree with no idle checkpoint reference bound to its marker generation can't be told apart
- * from one with unsaved changes.
+ * Why a built-in Linux worktree with no verified checkpoint reference bound to its marker generation can't be told
+ * apart from one with unsaved changes.
  */
 const NO_LINUX_CHECKPOINT_REFERENCE =
-	"Atomic has no saved checkpoint copy of this worktree's image on a reflink file system to compare with (there is none after a wake until the first save, or when the image folder can't clone files).";
+	"Atomic has no verified checkpoint copy of this worktree's image on a reflink file system to compare with (for example, when the image folder can't clone files or the checkpoint binding is missing).";
 
 /**
  * The refusal of an explicit restore over the worktree at `mountPoint` when Atomic can't compare its files with what
@@ -2645,8 +2645,22 @@ async function restoreSnapshotAttempt(
 				confirmedMounted = await controller.isMounted(mountPoint, targetImagePath);
 			}
 			const recordedListing = recordedListingOf(localMarker);
+			const builtInLinuxSameHead = !hostOwnsImage && localFormat === "xfs-raw" && process.platform === "linux";
+			const sameHeadLinuxRef =
+				builtInLinuxSameHead && localMarker !== undefined ? localCheckpointHeadOf(localMarker) : undefined;
 			const controllerTells =
 				typeof controller.mountedImagePath === "function" || typeof controller.isMounted === "function";
+			let linuxDetachedClean: boolean | undefined;
+			if (!confirmedMounted && builtInLinuxSameHead && sameHeadLinuxRef !== undefined) {
+				linuxDetachedClean = await checkpointCloneShowsImageUnchanged({
+					stateDir,
+					imagePath: targetImagePath,
+					marker: sameHeadLinuxRef,
+					expectedStamp: localMarker?.imageStamp,
+					requireDetached: true,
+					...(options.signal ? { signal: options.signal } : {}),
+				});
+			}
 			if (!confirmedMounted) {
 				// Files written into the folder while the worktree was released would vanish under the mount. A helper's slot
 				// is the helper's: Atomic never reads it.
@@ -2670,42 +2684,100 @@ async function restoreSnapshotAttempt(
 				// Only a controller that can tell says the image wasn't mounted; one that can't is asked to mount it anyway.
 				mountedAgain = controllerTells;
 			}
-			// An explicit restore answers `current` when the files are those the head recorded, and when it mounted the
-			// worktree's own image again (as after a save stopped while the image was detached): the changes since are the
-			// worktree's own, kept. Over unsaved edits of a mounted worktree it refuses, or with force restores the head over
-			// them below. Opening a session (allowOverwrite: false) keeps the worktree as it is, and so does a restore without
-			// force when no listing was recorded to compare with.
-			const filesAsRecorded =
-				recordedListing !== undefined &&
-				(await worktreeMatchesRecordedListing(mountPoint, recordedListing, filesCheck));
-			if (
-				options.allowOverwrite === false ||
-				filesAsRecorded ||
-				(mountedAgain && options.force !== true) ||
-				(recordedListing === undefined && options.force !== true)
-			) {
-				return {
-					status: "current",
-					snapshotId: headManifest.snapshotId,
-					chain,
-					generation: headState.head.generation,
-					baseId: headManifest.base.baseId,
-					...(mountedAgain ? { mountedAgain: { unsavedChanges: !filesAsRecorded } } : {}),
-				};
-			}
-			if (options.force !== true) {
-				const folder = quoteShellWord(mountPoint);
-				const forced =
-					options.rollback === true
-						? rollbackForceCommand(chain, mountPoint, options)
-						: `atomic snapshots restore --force --into ${folder}`;
-				throw new SnapshotError({
-					code: "chain-conflict",
-					message:
-						`"${mountPoint}" already holds generation ${headState.head.generation} of chain "${chain}", and it has unsaved changes; nothing was restored, and its files are as they were. ` +
-						`Run \`atomic snapshots save --worktree ${folder} --chain ${quoteShellWord(chain)}\` to keep them in this chain, \`atomic snapshots fork --new-chain --worktree ${folder}\` to keep them on a new chain, or \`${forced}\` (force: true) to discard them and restore generation ${headState.head.generation}.`,
-					retryable: false,
-				});
+			// On built-in Linux, use the checkpoint proof (never return `current` without proof on an explicit unforced
+			// restore; an unproven worktree refuses with `unconfirmedWorktreeError`, matching newer-head Step 1).
+			if (builtInLinuxSameHead) {
+				if (options.allowOverwrite === false || (mountedAgain && options.force !== true)) {
+					return {
+						status: "current",
+						snapshotId: headManifest.snapshotId,
+						chain,
+						generation: headState.head.generation,
+						baseId: headManifest.base.baseId,
+						...(mountedAgain ? { mountedAgain: { unsavedChanges: linuxDetachedClean !== true } } : {}),
+					};
+				}
+				const linuxUnchanged =
+					sameHeadLinuxRef === undefined
+						? undefined
+						: await mountedImageUnchangedSinceCheckpoint({
+								stateDir,
+								imagePath: targetImagePath,
+								mountPoint,
+								format: localFormat,
+								head: sameHeadLinuxRef,
+								...(options.signal ? { signal: options.signal } : {}),
+							});
+				if (linuxUnchanged === true) {
+					return {
+						status: "current",
+						snapshotId: headManifest.snapshotId,
+						chain,
+						generation: headState.head.generation,
+						baseId: headManifest.base.baseId,
+					};
+				}
+				if (options.force !== true) {
+					if (linuxUnchanged === undefined) {
+						throw unconfirmedWorktreeError(
+							mountPoint,
+							chain,
+							headState.head.generation,
+							NO_LINUX_CHECKPOINT_REFERENCE,
+							options,
+						);
+					}
+					const folder = quoteShellWord(mountPoint);
+					const forced =
+						options.rollback === true
+							? rollbackForceCommand(chain, mountPoint, options)
+							: `atomic snapshots restore --force --into ${folder}`;
+					throw new SnapshotError({
+						code: "chain-conflict",
+						message:
+							`"${mountPoint}" already holds generation ${headState.head.generation} of chain "${chain}", and it has unsaved changes; nothing was restored, and its files are as they were. ` +
+							`Run \`atomic snapshots save --worktree ${folder} --chain ${quoteShellWord(chain)}\` to keep them in this chain, \`atomic snapshots fork --new-chain --worktree ${folder}\` to keep them on a new chain, or \`${forced}\` (force: true) to discard them and restore generation ${headState.head.generation}.`,
+						retryable: false,
+					});
+				}
+			} else {
+				// An explicit restore answers `current` when the files are those the head recorded, and when it mounted the
+				// worktree's own image again (as after a save stopped while the image was detached): the changes since are the
+				// worktree's own, kept. Over unsaved edits of a mounted worktree it refuses, or with force restores the head over
+				// them below. Opening a session (allowOverwrite: false) keeps the worktree as it is, and so does a restore without
+				// force when no listing was recorded to compare with.
+				const filesAsRecorded =
+					recordedListing !== undefined &&
+					(await worktreeMatchesRecordedListing(mountPoint, recordedListing, filesCheck));
+				if (
+					options.allowOverwrite === false ||
+					filesAsRecorded ||
+					(mountedAgain && options.force !== true) ||
+					(recordedListing === undefined && options.force !== true)
+				) {
+					return {
+						status: "current",
+						snapshotId: headManifest.snapshotId,
+						chain,
+						generation: headState.head.generation,
+						baseId: headManifest.base.baseId,
+						...(mountedAgain ? { mountedAgain: { unsavedChanges: !filesAsRecorded } } : {}),
+					};
+				}
+				if (options.force !== true) {
+					const folder = quoteShellWord(mountPoint);
+					const forced =
+						options.rollback === true
+							? rollbackForceCommand(chain, mountPoint, options)
+							: `atomic snapshots restore --force --into ${folder}`;
+					throw new SnapshotError({
+						code: "chain-conflict",
+						message:
+							`"${mountPoint}" already holds generation ${headState.head.generation} of chain "${chain}", and it has unsaved changes; nothing was restored, and its files are as they were. ` +
+							`Run \`atomic snapshots save --worktree ${folder} --chain ${quoteShellWord(chain)}\` to keep them in this chain, \`atomic snapshots fork --new-chain --worktree ${folder}\` to keep them on a new chain, or \`${forced}\` (force: true) to discard them and restore generation ${headState.head.generation}.`,
+						retryable: false,
+					});
+				}
 			}
 		}
 
@@ -3356,7 +3428,11 @@ async function restoreSnapshotAttempt(
 				let linuxStillAttached = false;
 				if (usesBuiltInLinux) {
 					if (step4LinuxHead !== undefined) {
-						heldOldIdleRef = await openVerifiedKeptIdleReference(stateDir, step4LinuxHead, targetImagePath);
+						heldOldIdleRef = await openVerifiedKeptIdleOrParentReference(
+							stateDir,
+							step4LinuxHead,
+							targetImagePath,
+						);
 					}
 					if (wasMounted) {
 						// Post-detach content proof covering every write accepted until detachment: verifies no loop
@@ -3619,19 +3695,24 @@ async function restoreSnapshotAttempt(
 			// next save's layer is diffed against (see checkpoint-clone.ts). A rollback has no head for it until it publishes.
 			// On macOS an APFS clone of the image is that copy too; where the folder can't clone, none is kept until a save.
 			const keptCheckpoints = usesBuiltInMount && (process.platform === "linux" || process.platform === "darwin");
-			if (keptCheckpoints && !isOlderThanHead) {
-				await bindStackParentBeforeMount({
-					stateDir,
-					imagePath: targetImagePath,
-					head: {
-						chain,
-						generation: headState.head.generation,
-						snapshotId: headState.head.snapshotId,
-						manifestSha256: headState.head.manifestSha256,
-					},
-					signal: options.signal,
-				});
-			}
+			const boundStackParent =
+				keptCheckpoints && !isOlderThanHead
+					? await bindStackParentBeforeMount({
+							stateDir,
+							imagePath: targetImagePath,
+							head: {
+								chain,
+								generation: headState.head.generation,
+								snapshotId: headState.head.snapshotId,
+								manifestSha256: headState.head.manifestSha256,
+							},
+							expectedSource: installedStamp,
+							signal: options.signal,
+						})
+					: false;
+			// On built-in Linux with a verified pre-mount parent clone, skip the post-mount file listing walk:
+			// head, save, and restore verify against that pre-mount parent directly via FIEMAP under a bounded freeze.
+			const skipLinuxWakeListingWalk = usesBuiltInLinux && boundStackParent;
 
 			let finalSnapshotId = headState.head.snapshotId;
 			let finalManifestSha256 = headState.head.manifestSha256;
@@ -3889,7 +3970,7 @@ async function restoreSnapshotAttempt(
 				// waits on storage: a write that lands while a rollback publishes is not part of the generation, so it
 				// must not become the baseline.
 				// A helper's slot is the helper's: the host never walks it, so it keeps no listing of it.
-				if (mountedAt !== undefined && !usesMountHelper) {
+				if (mountedAt !== undefined && !usesMountHelper && !skipLinuxWakeListingWalk) {
 					mountedListing = await readListingToRecord(mountPoint, mountedAt, { signal: options.signal }).catch(
 						() => undefined,
 					);
