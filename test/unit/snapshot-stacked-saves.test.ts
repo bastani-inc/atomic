@@ -365,13 +365,14 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		assert.ok(readFileSync(join(woken, "late.bin")).equals(data), "the write made just before the release is saved");
 	}, 180_000);
 
-	test("a release save refuses, and changes nothing, while another mount namespace holds the worktree too", async () => {
+	test("a release save keeps the writes made just before it while another mount namespace holds the worktree too", async () => {
 		const t = await setUp("atomic-stack-release-ns-xfs-");
 		const wt = t.mount("wt");
 		await t.init(wt, "release-ns");
 		writeFileSync(join(wt, "a.txt"), "a\n");
-		const first = await t.a.save(wt, "release-ns");
-		// A process in a mount namespace of its own: the namespace keeps a copy of the worktree's mount.
+		await t.a.save(wt, "release-ns");
+		// A process in a mount namespace of its own keeps a private copy of the worktree's mount: the unmount here no
+		// longer ends its file system, so only a flush before it puts the latest writes in the image.
 		const holder = spawn(
 			systemProgram("sudo"),
 			[
@@ -382,39 +383,32 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 				"private",
 				systemProgram("sh"),
 				"-c",
-				"echo ready; exec sleep 120",
+				`echo $$; exec ${systemProgram("sleep")} 120`,
 			],
 			{ stdio: ["ignore", "pipe", "ignore"] },
 		);
+		let holderPid: string | undefined;
 		try {
-			await new Promise<void>((resolveReady, reject) => {
-				holder.stdout!.on("data", () => resolveReady());
-				holder.on("exit", () => reject(new Error("the namespace holder ended early")));
+			holderPid = await new Promise<string>((resolvePid, reject) => {
+				holder.stdout!.once("data", (chunk: Buffer) => resolvePid(chunk.toString("utf8").trim()));
+				holder.once("exit", () => reject(new Error("the namespace holder ended early")));
 			});
 			const data = randomBytes(256 * 1024);
 			writeFileSync(join(wt, "late.bin"), data);
-			const refused = await saveSnapshot({ cwd: wt, chain: "release-ns", reason: "release", ...t.a.common });
-			assert.equal(refused.saved, false, "a detach here would leave the file system alive elsewhere, unflushed");
-			if (refused.saved) throw new Error("unreachable");
-			assert.equal(refused.error.code, "busy");
-			assert.match(
-				refused.error.message,
-				/is also mounted in another mount namespace, held by .+ \(pid \d+\), so detaching it here wouldn't release it.*Nothing was saved and the worktree is still mounted\. Stop those programs, then run the command again\./u,
+			await t.a.save(wt, "release-ns", "release");
+			const woken = t.mount("wt-woken");
+			const woke = await restoreSnapshot({ cwd: woken, chain: "release-ns", ...t.a.common });
+			assert.equal(woke.status, "restored", JSON.stringify(woke));
+			assert.ok(
+				readFileSync(join(woken, "late.bin")).equals(data),
+				"the write made just before the release is saved",
 			);
-			assert.ok(readFileSync(join(wt, "late.bin")).equals(data), "the worktree is still mounted, its data intact");
-			assert.equal((await t.store.getHead("release-ns"))?.head.snapshotId, first.snapshotId, "the head didn't move");
 		} finally {
+			if (holderPid !== undefined && /^\d+$/u.test(holderPid)) {
+				spawnSync(systemProgram("sudo"), ["-n", systemProgram("kill"), holderPid], { stdio: "ignore" });
+			}
 			holder.kill();
-			await new Promise((resolveExit) =>
-				holder.exitCode !== null ? resolveExit(undefined) : holder.on("exit", resolveExit),
-			);
 		}
-		// Once the namespace is gone, the release saves the write.
-		await t.a.save(wt, "release-ns", "release");
-		const woken = t.mount("wt-woken");
-		const woke = await restoreSnapshot({ cwd: woken, chain: "release-ns", ...t.a.common });
-		assert.equal(woke.status, "restored", JSON.stringify(woke));
-		assert.equal(statSync(join(woken, "late.bin")).size, 256 * 1024);
 	}, 180_000);
 
 	test("each wake, write and save cycle adds one layer, and a save right after a wake makes no generation", async () => {
