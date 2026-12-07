@@ -12,6 +12,7 @@ import {
 	readdirSync,
 	readFileSync,
 	readlinkSync,
+	realpathSync,
 	renameSync,
 	rmSync,
 	statSync,
@@ -201,11 +202,19 @@ function mountsUnder(root: string): string[] {
  * number listed here may be another test's by the time it would be detached.
  */
 function releaseMountsUnder(root: string): string[] {
-	if (linuxXfsRoot() === undefined) return [];
-	for (const mountPoint of mountsUnder(root)) {
+	if (process.platform !== "linux") return [];
+	// The mount table names folders by their absolute, resolved paths; `root` can be relative or reached through a link.
+	let resolved: string;
+	try {
+		resolved = realpathSync(root);
+	} catch (error) {
+		// Gone is nothing mounted; anything else can't be checked, so the folder is left.
+		return (error as NodeJS.ErrnoException).code === "ENOENT" ? [] : [root];
+	}
+	for (const mountPoint of mountsUnder(resolved)) {
 		if (asRoot(["umount", mountPoint]).status !== 0) asRoot(["umount", "-l", mountPoint]);
 	}
-	return mountsUnder(root);
+	return mountsUnder(resolved);
 }
 
 function linuxXfsRoot(): string | undefined {
