@@ -586,7 +586,11 @@ export async function _processAgentEvent(
 						queuedMessageId === undefined ? undefined : { queuedMessageId },
 					);
 				}
-				if (messageToSave.role === "system" || messageToSave.role === "user" || messageToSave.role === "assistant") {
+				if (
+					messageToSave.role === "system" ||
+					messageToSave.role === "user" ||
+					messageToSave.role === "assistant"
+				) {
 					await recordToolOrigins(this, messageToSave.role === "system" ? messageToSave : undefined);
 				}
 			}
