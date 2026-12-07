@@ -2,7 +2,19 @@
 // and a pull request in security review scope also needs a clean security verdict on that head.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+	appendFileSync,
+	closeSync,
+	existsSync,
+	constants as fsConstants,
+	fstatSync,
+	mkdtempSync,
+	openSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -12,10 +24,12 @@ import {
 	buildGithubUrl,
 	changedPaths,
 	decide,
+	fetchGithubJson,
 	formatSummary,
 	parseCommitSha,
 	parsePullNumber,
 	parseRepository,
+	readBoundedUtf8,
 	readEventFile,
 	subject,
 } from "./exact-head-approvals.mjs";
@@ -354,6 +368,68 @@ test("readEventFile and appendStepSummary refuse symlinks, traversal, relative p
 		assert.notEqual(child.status, 0);
 		assert.match(child.stderr, /pull request number/u);
 		assert.equal(readFileSync(victim, "utf8"), "untouched");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("fetchGithubJson disables redirects and rejects 3xx responses without reading their body", async () => {
+	for (const status of [301, 302, 307, 308]) {
+		let calls = 0;
+		let jsonRead = false;
+		const fakeFetch = async (url, init) => {
+			calls += 1;
+			assert.equal(url, "https://api.github.com/repos/bastani-inc/atomic/pulls/7");
+			assert.equal(init.redirect, "manual");
+			return {
+				ok: false,
+				status,
+				type: "basic",
+				json: async () => {
+					jsonRead = true;
+					return { head: { sha: HEAD } };
+				},
+				text: async () => "redirected",
+			};
+		};
+		await assert.rejects(
+			() => fetchGithubJson("/repos/bastani-inc/atomic/pulls/7", "tok", fakeFetch),
+			new RegExp(`unexpected redirect ${status}`, "u"),
+		);
+		assert.equal(calls, 1);
+		assert.equal(jsonRead, false);
+	}
+
+	const okPayload = await fetchGithubJson("/repos/bastani-inc/atomic/pulls/7", "tok", async (_url, init) => {
+		assert.equal(init.redirect, "manual");
+		return new Response(JSON.stringify({ head: { sha: HEAD } }), {
+			status: 200,
+			headers: { "content-type": "application/json" },
+		});
+	});
+	assert.deepEqual(okPayload, { head: { sha: HEAD } });
+});
+
+test("readBoundedUtf8 and readEventFile enforce the byte cap during reads even if a file grows after fstat", () => {
+	const dir = mkdtempSync(join(tmpdir(), "atomic-approvals-cap-"));
+	try {
+		const exact = join(dir, "exact.json");
+		const exactContent = '{"a":1}';
+		writeFileSync(exact, exactContent);
+		assert.deepEqual(readEventFile(exact, Buffer.byteLength(exactContent, "utf8")), { a: 1 });
+		assert.throws(() => readEventFile(exact, Buffer.byteLength(exactContent, "utf8") - 1), /exceeds/u);
+
+		const growing = join(dir, "growing.json");
+		writeFileSync(growing, '{"x":"1234"}');
+		const fd = openSync(growing, fsConstants.O_RDONLY);
+		try {
+			const cap = 16;
+			assert.ok(fstatSync(fd).size <= cap, "initial fstat size is within cap");
+			appendFileSync(growing, "y".repeat(128 * 1024));
+			assert.throws(() => readBoundedUtf8(fd, cap, "GITHUB_EVENT_PATH"), /exceeds 16 bytes/u);
+		} finally {
+			closeSync(fd);
+		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

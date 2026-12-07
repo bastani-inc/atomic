@@ -10,7 +10,7 @@
 // head commit and its first line names that commit's full SHA. The latest verdict of each kind decides. A pull request
 // is in security review scope when it carries the `security` label, has any security verdict, or changes a file under
 // `.github/` (or GitHub's comparison doesn't list all its changed files).
-import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, writeSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, writeSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -149,7 +149,28 @@ function assertSafeAbsoluteFilePath(filePath, label) {
 	}
 }
 
-export function readEventFile(eventPath) {
+export function readBoundedUtf8(fd, maxBytes, label) {
+	if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+		throw new Error(`invalid byte limit for ${label}`);
+	}
+	const chunks = [];
+	let total = 0;
+	const chunkSize = 64 * 1024;
+	while (total <= maxBytes) {
+		const remaining = maxBytes + 1 - total;
+		const buf = Buffer.allocUnsafe(Math.min(chunkSize, remaining));
+		const n = readSync(fd, buf, 0, buf.length, null);
+		if (n === 0) break;
+		total += n;
+		if (total > maxBytes) {
+			throw new Error(`${label} exceeds ${maxBytes} bytes`);
+		}
+		chunks.push(buf.subarray(0, n));
+	}
+	return Buffer.concat(chunks, total).toString("utf8");
+}
+
+export function readEventFile(eventPath, maxBytes = MAX_EVENT_BYTES) {
 	assertSafeAbsoluteFilePath(eventPath, "GITHUB_EVENT_PATH");
 	const lstat = lstatSync(eventPath);
 	if (lstat.isSymbolicLink() || !lstat.isFile()) {
@@ -162,10 +183,10 @@ export function readEventFile(eventPath) {
 		if (!fstat.isFile()) {
 			throw new Error("GITHUB_EVENT_PATH must be a regular file");
 		}
-		if (fstat.size > MAX_EVENT_BYTES) {
-			throw new Error(`GITHUB_EVENT_PATH exceeds ${MAX_EVENT_BYTES} bytes`);
+		if (fstat.size > maxBytes) {
+			throw new Error(`GITHUB_EVENT_PATH exceeds ${maxBytes} bytes`);
 		}
-		return JSON.parse(readFileSync(fd, "utf8"));
+		return JSON.parse(readBoundedUtf8(fd, maxBytes, "GITHUB_EVENT_PATH"));
 	} finally {
 		closeSync(fd);
 	}
@@ -311,15 +332,19 @@ export function formatSummary(number, head, result) {
 		: `#${safeNumber} at ${safeHead} is not approved at its exact head:\n${result.reasons.map((reason) => `- ${sanitizeInline(reason, 400)}`).join("\n")}`;
 }
 
-async function github(path, token) {
+export async function fetchGithubJson(path, token, fetchImpl = fetch) {
 	const url = buildGithubUrl(path);
-	const response = await fetch(url, {
+	const response = await fetchImpl(url, {
+		redirect: "manual",
 		headers: {
 			Authorization: `Bearer ${token}`,
 			Accept: "application/vnd.github+json",
 			"X-GitHub-Api-Version": "2022-11-28",
 		},
 	});
+	if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+		throw new Error(`GET ${path}: unexpected redirect ${response.status}`);
+	}
 	if (!response.ok) throw new Error(`GET ${path}: ${response.status} ${sanitizeInline(await response.text(), 300)}`);
 	return response.json();
 }
@@ -337,24 +362,24 @@ async function main() {
 	const { number, head: eventHead, base } = subject(eventName, event);
 	const reviews = [];
 	for (let page = 1; page <= MAX_REVIEW_PAGES; page += 1) {
-		const batch = await github(`/repos/${repo}/pulls/${number}/reviews?per_page=100&page=${page}`, token);
+		const batch = await fetchGithubJson(`/repos/${repo}/pulls/${number}/reviews?per_page=100&page=${page}`, token);
 		if (!Array.isArray(batch)) throw new Error("unexpected GitHub reviews response");
 		reviews.push(...batch);
 		if (batch.length < 100) break;
 		if (page === MAX_REVIEW_PAGES) throw new Error("pull request review list exceeded page limit");
 	}
-	const pull = await github(`/repos/${repo}/pulls/${number}`, token);
+	const pull = await fetchGithubJson(`/repos/${repo}/pulls/${number}`, token);
 	const head = eventHead ?? parseCommitSha(pull?.head?.sha, "pull request head");
 	// The changed files of exactly this head: a comparison of two commits, not the pull request's current file list,
 	// which a push can change while this runs.
-	const comparison = await github(`/repos/${repo}/compare/${base}...${head}`, token);
+	const comparison = await fetchGithubJson(`/repos/${repo}/compare/${base}...${head}`, token);
 	const labels = Array.isArray(pull?.labels)
 		? pull.labels.map((label) => label?.name).filter((name) => typeof name === "string")
 		: [];
 	const result = decide({ head, labels, reviews, files: changedPaths(comparison?.files) });
 	if (eventHead === null) {
 		const now = parseCommitSha(
-			(await github(`/repos/${repo}/pulls/${number}`, token))?.head?.sha,
+			(await fetchGithubJson(`/repos/${repo}/pulls/${number}`, token))?.head?.sha,
 			"pull request head",
 		);
 		if (now !== head) {
