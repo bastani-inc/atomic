@@ -1210,6 +1210,8 @@ const CLI_SETTING_OPTIONS: ReadonlyMap<string, boolean> = new Map([
 	["--credential-file", true],
 	["--base-storage", true],
 	["--base-credential-file", true],
+	["--from-storage", true],
+	["--from-credential-file", true],
 	["--encryption-key-file", true],
 	["--base-encryption-key-file", true],
 	["--mount-helper", true],
@@ -1235,7 +1237,7 @@ function suggestedArgs(args: readonly string[], env: NodeJS.ProcessEnv | undefin
 		const value = takesValue ? args[i + 1] : undefined;
 		if (takesValue) i += 1;
 		if (!used) continue;
-		if (arg === "--storage" || arg === "--base-storage") {
+		if (arg === "--storage" || arg === "--base-storage" || arg === "--from-storage") {
 			const url = value === undefined ? undefined : suggestedStorageUrl(arg, value);
 			if (url !== undefined) shown.push(arg, url);
 		} else shown.push(arg, ...(value !== undefined ? [value] : []));
@@ -4043,7 +4045,7 @@ async function runSnapshotsSubcommand(
 			) {
 				const command = [
 					`${APP_NAME} snapshots cleanup`,
-					...args.slice(1).map((arg) => quoteShellWord(arg)),
+					...suggestedArgs(args.slice(1), context.env).map((arg) => quoteShellWord(arg)),
 					"--no-active-writers",
 				].join(" ");
 				if (error.code === "conditional-delete-unsupported") {

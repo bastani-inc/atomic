@@ -908,6 +908,19 @@ describe("atomic snapshots fork, restore, detach and cleanup: what they pass and
 			const refusedWithShortGrace = await run(["cleanup", ...storage, "--grace", "60"]);
 			assert.equal(refusedWithShortGrace.code, 1);
 			assert.ok(!refusedWithShortGrace.err[0]?.includes("is shorter than"), refusedWithShortGrace.err[0]);
+
+			// With the command line left out of the settings sources, cleanup used the storage from the environment, so the
+			// command it suggests gives neither typed storage option.
+			stubs.results.collect = [storeError("invalid-setting", "collectGarbage")];
+			const envOnly = await run(
+				["cleanup", "--storage", "file:///srv/ignored", "--credential-file", "c.json", "--grace", "60"],
+				{ ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env", ATOMIC_SNAPSHOTS_STORAGE: STORE },
+			);
+			assert.equal(envOnly.code, 1);
+			assert.ok(
+				envOnly.err[0]?.endsWith("run `atomic snapshots cleanup --grace 60 --no-active-writers`."),
+				envOnly.err[0],
+			);
 		});
 
 		it("needs storage even while snapshots are turned on without one", async () => {
