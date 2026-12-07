@@ -4,7 +4,7 @@ import "./bounded-stderr-install.js";
 // MUST stay second: it announces the broker's pid before the rest of the module graph loads (see start-announcement.ts).
 import "./announce-on-import.js";
 import net from "net";
-import { chmodSync, existsSync, writeFileSync, unlinkSync, mkdirSync, readFileSync, renameSync, rmSync } from "fs";
+import { chmodSync, existsSync, unlinkSync, mkdirSync, readFileSync, renameSync, rmSync } from "fs";
 import { access, rm, writeFile } from "fs/promises";
 import { hostname } from "os";
 import { dirname } from "path";
@@ -25,6 +25,7 @@ import {
 } from "./socket-writes.js";
 import { BROKER_PROTOCOL, isBrokerProtocolRange, protocolRangeOf } from "./protocol-version.js";
 import { isSocketAnswering } from "./socket-liveness.js";
+import { writeFileWholeSync } from "./write-whole.js";
 import {
   acquireSocketReplacementLock,
   latestSocketReplacementGeneration,
@@ -798,7 +799,7 @@ class IntercomBroker {
       ...this.readPidRecord(),
       ...(taken === undefined ? {} : { generationBefore: taken - 1 }),
     };
-    writeFileSync(PID_PATH, pidPublication(process.pid, this.startIdentity));
+    writeFileWholeSync(PID_PATH, pidPublication(process.pid, this.startIdentity));
     this.recordSocketPath();
     this.listen(1);
     if (this.sharedStorageSetting !== undefined) this.startMultiNode(this.sharedStorageSetting);
@@ -2912,7 +2913,7 @@ class IntercomBroker {
     // This broker holds the store now: recorded at once, without the store's write lock, so the next broker can tell it
     // replaced this one (a write to the store can wait on another process's lock, or fail).
     try {
-      writeFileSync(
+      writeFileWholeSync(
         this.endedQueueHolderRecord(),
         JSON.stringify({
           storeId: store.id,
@@ -2983,7 +2984,7 @@ class IntercomBroker {
   private recordCleanExit(): void {
     if (!this.endedQueue.durable || !this.holdsIntercomDirectory()) return;
     try {
-      writeFileSync(
+      writeFileWholeSync(
         this.endedQueueCleanExitMarker(),
         JSON.stringify({ pid: String(process.pid), generation: latestSocketReplacementGeneration(SOCKET_REPLACEMENT_LOCK_PATH) }),
         { mode: 0o600 },

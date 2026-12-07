@@ -73,7 +73,10 @@ afterEach(async () => {
 	}
 });
 
-/** Replaces `fs.writeFileSync` before any broker code loads; only the write to the pid file is held. */
+/**
+ * Replaces `fs.writeFileSync` before any broker code loads; only the write of the pid file is held: the pid file is
+ * written under a name of its own beside it (`broker.pid.<pid>.<random>.tmp`) and renamed into place.
+ */
 function holdPidFileWritePreload(fixture: Omit<Fixture, "preload">): string {
 	return [
 		'import fs from "node:fs";',
@@ -81,7 +84,7 @@ function holdPidFileWritePreload(fixture: Omit<Fixture, "preload">): string {
 		"const writeFileSync = fs.writeFileSync;",
 		"const pause = new Int32Array(new SharedArrayBuffer(4));",
 		"fs.writeFileSync = function (path, ...rest) {",
-		`  if (path === ${JSON.stringify(fixture.pidPath)}) {`,
+		`  if (path === ${JSON.stringify(fixture.pidPath)} || (String(path).startsWith(${JSON.stringify(`${fixture.pidPath}.`)}) && String(path).endsWith(".tmp"))) {`,
 		`    writeFileSync(${JSON.stringify(fixture.heldMarker)}, "");`,
 		`    while (!fs.existsSync(${JSON.stringify(fixture.gate)})) Atomics.wait(pause, 0, 0, ${POLL_INTERVAL_MS});`,
 		"  }",

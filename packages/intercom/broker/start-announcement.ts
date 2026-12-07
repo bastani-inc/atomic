@@ -1,6 +1,7 @@
-import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, unlinkSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { writeFileWholeSync } from "./write-whole.js";
 
 /**
  * A spawned broker announces its real pid, so a parent that cannot watch the process it spawned can tell a broker that
@@ -118,7 +119,7 @@ export function announceBrokerStart(
 	const started = env[BROKER_ANNOUNCE_START_ENV] === "1" ? readStart() : undefined;
 	const witness = started !== undefined && CREATION_TIME_PATTERN.test(started) ? ` ${started}` : "";
 	try {
-		writeFileSync(announcement.path, `${announcement.token} ${pid}${witness}\n`, { mode: 0o600 });
+		writeFileWholeSync(announcement.path, `${announcement.token} ${pid}${witness}\n`, { mode: 0o600 });
 	} catch {
 		// The parent then waits out its start-up budget, as it did before broker announcements existed.
 	}
