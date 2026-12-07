@@ -9,6 +9,7 @@ import {
 	fstatSync,
 	lstatSync,
 	mkdirSync,
+	mkdtempSync,
 	openSync,
 	readdirSync,
 	readFileSync,
@@ -23,7 +24,7 @@ import {
 } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import {
@@ -1003,26 +1004,28 @@ describe("fetching the base a host expects", () => {
 			assert.deepEqual(readdirSync(baseCacheDir), []);
 			assert.equal(existsSync(missingCacheDir), false);
 
-			// The cache's folder for this store is a link to a folder outside the cache folder: an output there is in the cache too.
-			const linkedCacheDir = join(root, "linked-cache");
-			mkdirSync(linkedCacheDir, { mode: 0o700 });
+			// A folder Atomic makes in the cache itself, the one for this store or `.tmp`, that is a link elsewhere: the cache
+			// would write where the link leads, so the fetch refuses it before it makes or downloads anything.
 			const elsewhere = join(root, "elsewhere");
 			mkdirSync(elsewhere, { mode: 0o755 });
 			chmodSync(elsewhere, 0o755);
-			const storeFolder = baseCacheDirForStore(linkedCacheDir, store.url);
-			symlinkSync(elsewhere, storeFolder);
-			const throughStoreFolder = join(
-				elsewhere,
-				basename(cachedBaseImagePath(storeFolder, base.rawSha256, base.imageFormat)),
-			);
-			await assert.rejects(
-				fetchInto(throughStoreFolder, linkedCacheDir),
-				(error) =>
-					isSnapshotError(error) &&
-					error.code === "invalid-setting" &&
-					error.message ===
-						`"${throughStoreFolder}" is in the base cache folder "${elsewhere}", where Atomic keeps and replaces its own copies of bases, so Atomic won't place a fetched base there. Choose an output outside it.`,
-			);
+			for (const folder of [
+				(cacheDir: string) => baseCacheDirForStore(cacheDir, store.url),
+				(cacheDir: string) => join(cacheDir, ".tmp"),
+			]) {
+				const linkedCacheDir = mkdtempSync(join(root, "linked-cache-"));
+				const linked = folder(linkedCacheDir);
+				symlinkSync(elsewhere, linked);
+				await assert.rejects(
+					fetchInto(join(elsewhere, `${base.rawSha256}.img`), linkedCacheDir),
+					(error) =>
+						isSnapshotError(error) &&
+						error.code === "invalid-setting" &&
+						error.retryable === false &&
+						error.message ===
+							`"${linked}" in the base cache folder "${linkedCacheDir}" is a link. Atomic makes the folders in the base cache itself and doesn't follow a link among them, so it can't tell where the cache would write. Remove the link; Atomic makes the folder again when it needs it.`,
+				);
+			}
 			assert.deepEqual(readdirSync(elsewhere), []);
 		},
 	);
