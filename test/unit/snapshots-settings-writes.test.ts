@@ -262,14 +262,14 @@ describe("on and storage when ATOMIC_SNAPSHOTS_STORAGE overrides the saved stora
 });
 
 describe("on, off and storage when another snapshot setting doesn't resolve", () => {
-	const BAD_ENGINE = { ATOMIC_SNAPSHOTS_ENGINE: "bogus" };
+	const BAD_SETTING = { ATOMIC_SNAPSHOTS_COMPRESSION: "bogus" };
 	const UNREADABLE = [
-		`Warning: Atomic can't read the snapshot settings here, so nothing is saved until they're fixed: Invalid snapshots.engine value "bogus" (invalid-setting). Set snapshots.engine to one of: auto, metadata-only, or content. Check again with \`${APP_NAME} snapshots status --check\`.`,
+		`Warning: Atomic can't read the snapshot settings here, so nothing is saved until they're fixed: Invalid snapshots.compression value "bogus" (invalid-setting). Set snapshots.compression to "zstd" or "none". Check again with \`${APP_NAME} snapshots status --check\`.`,
 	];
 
 	test("off and storage still name the variable that overrides what they saved", async () => {
 		const ws = newWorkspace();
-		const env = { ...BAD_ENGINE, ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_STORAGE: ws.otherStorageUrl };
+		const env = { ...BAD_SETTING, ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_STORAGE: ws.otherStorageUrl };
 		assert.deepEqual(await cli(ws, ["off"], env), {
 			code: 0,
 			out: [
@@ -289,7 +289,7 @@ describe("on, off and storage when another snapshot setting doesn't resolve", ()
 
 	test("on says it saved, warns that nothing is saved until the setting is fixed, and exits 0", async () => {
 		const ws = newWorkspace();
-		const run = await cli(ws, ["on", "--storage", ws.storageUrl], BAD_ENGINE);
+		const run = await cli(ws, ["on", "--storage", ws.storageUrl], BAD_SETTING);
 		assert.deepEqual(run, {
 			code: 0,
 			out: [
@@ -299,9 +299,9 @@ describe("on, off and storage when another snapshot setting doesn't resolve", ()
 			err: UNREADABLE,
 		});
 		assert.deepEqual(snapshotsIn(ws.globalFile), { on: true, storage: ws.storageUrl });
-		assert.equal(run.out.at(-1), await statusLine(ws, BAD_ENGINE));
+		assert.equal(run.out.at(-1), await statusLine(ws, BAD_SETTING));
 
-		const again = await cli(ws, ["on"], { ...BAD_ENGINE, ATOMIC_SNAPSHOTS: "0" });
+		const again = await cli(ws, ["on"], { ...BAD_SETTING, ATOMIC_SNAPSHOTS: "0" });
 		assert.deepEqual(again, {
 			code: 0,
 			out: [
@@ -310,7 +310,7 @@ describe("on, off and storage when another snapshot setting doesn't resolve", ()
 			],
 			err: UNREADABLE,
 		});
-		assert.equal(again.out.at(-1), await statusLine(ws, { ...BAD_ENGINE, ATOMIC_SNAPSHOTS: "0" }));
+		assert.equal(again.out.at(-1), await statusLine(ws, { ...BAD_SETTING, ATOMIC_SNAPSHOTS: "0" }));
 	});
 });
 
@@ -373,7 +373,7 @@ describe("resolveSnapshotStorageRequest, which reads only snapshots.storage", ()
 	const PROJECT = { storage: "az://acct/project/p" };
 
 	test("takes the highest layer that sets it, reading project settings only when they're trusted", () => {
-		const env = { ATOMIC_SNAPSHOTS_STORAGE: "az://acct/env/p", ATOMIC_SNAPSHOTS_ENGINE: "bogus" };
+		const env = { ATOMIC_SNAPSHOTS_STORAGE: "az://acct/env/p", ATOMIC_SNAPSHOTS_COMPRESSION: "bogus" };
 		const input = { globalSettings: GLOBAL, projectSettings: PROJECT };
 		assert.deepEqual(resolveSnapshotStorageRequest({ ...input, projectTrusted: true, env }), {
 			storage: "az://acct/env/p",
@@ -421,7 +421,7 @@ describe("on, off and storage across settings sources, ATOMIC_SNAPSHOTS and proj
 	const ON_VARIABLE = [undefined, "0", "1"];
 	const PROJECTS = ["trusted, none", "trusted off", "trusted on elsewhere", "untrusted off elsewhere"] as const;
 	/** An unrelated snapshot setting that's fine, or one that keeps the settings from resolving. */
-	const ENGINE = [undefined, "bogus"];
+	const COMPRESSION = [undefined, "bogus"];
 
 	/** `snapshots.KEY` in a settings file, or `undefined` when the file or the key is missing. */
 	function settingIn(file: string, key: string): unknown {
@@ -440,7 +440,7 @@ describe("on, off and storage across settings sources, ATOMIC_SNAPSHOTS and proj
 	for (const sources of SOURCES) {
 		test(`each refuses exactly when its file is left out or untrusted, writes only on success, and says what is true (ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=${sources ?? "unset"})`, async () => {
 			for (const onVariable of ON_VARIABLE) {
-				for (const [project, engine] of PROJECTS.flatMap((p) => ENGINE.map((e) => [p, e] as const))) {
+				for (const [project, compression] of PROJECTS.flatMap((p) => COMPRESSION.map((c) => [p, c] as const))) {
 					const ws = newWorkspace();
 					if (project === "trusted, none") new ProjectTrustStore(ws.agentDir).set(ws.cwd, true);
 					if (project === "trusted off") trustedProject(ws, { on: false });
@@ -455,7 +455,7 @@ describe("on, off and storage across settings sources, ATOMIC_SNAPSHOTS and proj
 					const env: NodeJS.ProcessEnv = {
 						...(sources !== undefined ? { ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: sources } : {}),
 						...(onVariable !== undefined ? { ATOMIC_SNAPSHOTS: onVariable } : {}),
-						...(engine !== undefined ? { ATOMIC_SNAPSHOTS_ENGINE: engine } : {}),
+						...(compression !== undefined ? { ATOMIC_SNAPSHOTS_COMPRESSION: compression } : {}),
 					};
 					const allowed = (source: string) => sources === undefined || sources.split(",").includes(source);
 					const commands = [
@@ -467,7 +467,7 @@ describe("on, off and storage across settings sources, ATOMIC_SNAPSHOTS and proj
 						["storage", "--project", ws.storageUrl],
 					];
 					for (const args of commands) {
-						const where = `${args.join(" ")} | sources=${sources} ATOMIC_SNAPSHOTS=${onVariable} project=${project} ATOMIC_SNAPSHOTS_ENGINE=${engine}`;
+						const where = `${args.join(" ")} | sources=${sources} ATOMIC_SNAPSHOTS=${onVariable} project=${project} ATOMIC_SNAPSHOTS_COMPRESSION=${compression}`;
 						const toProject = args.includes("--project");
 						const before = files(ws);
 						const run = await cli(ws, args, env);
@@ -532,7 +532,7 @@ describe("on, off and storage across settings sources, ATOMIC_SNAPSHOTS and proj
 								? `ATOMIC_SNAPSHOTS=${onVariable} in this shell keeps ${kept}; unset it to use the setting.`
 								: `The project settings in ${ws.projectFile} keep ${kept};`;
 						assert.equal(run.out[0]!.includes(by), overridden, shown);
-						const unresolved = wanted && engine !== undefined && allowed("env");
+						const unresolved = wanted && compression !== undefined && allowed("env");
 						assert.equal(
 							run.out[0]!.startsWith("Saved snapshots"),
 							overridden || storageOverridden || unresolved,
