@@ -122,8 +122,8 @@ cli(
 );
 cli(
 	"modes/interactive/interactive-process-lifecycle.ts",
-	"Math.max(CONSOLE_CLOSED_SHUTDOWN_MS - Math.max(0, notice.closedMsAgo), 0)",
-	"Fixed shutdown grace minus a non-negative elapsed duration.",
+	"Math.max(CONSOLE_CLOSED_SHUTDOWN_MS - elapsedMs, 0)",
+	"Fixed shutdown grace minus a non-negative clamped elapsed duration.",
 );
 cli(
 	"modes/rpc/agent-panel-bridge.ts",
