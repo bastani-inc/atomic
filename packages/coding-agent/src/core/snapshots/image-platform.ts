@@ -3083,10 +3083,10 @@ async function linuxWorktreeMountedForDetach(mountPoint: string): Promise<boolea
 	return mountInfo.split("\n").some((line) => mountInfoPath(line.split(" ")[4] ?? "") === target);
 }
 
-/** The worktree file system a release flushed: its device and the image file (and loop offset) that device was backed by. */
+/** The worktree file system a release flushed: its device and the verified image file it backed. */
 interface FlushedLinuxWorktree {
 	readonly device: bigint;
-	readonly image: { readonly dev: bigint; readonly ino: bigint; readonly offset?: bigint };
+	readonly image: { readonly dev: bigint; readonly ino: bigint };
 }
 
 /**
@@ -3120,13 +3120,9 @@ async function flushLinuxWorktreeBeforeDetach(
 			retryable: true,
 		});
 	}
-	const { major, minor } = deviceNumbers(shown.dev);
-	const rawOffset = await readFile(`/sys/dev/block/${major}:${minor}/loop/offset`, "utf8").catch(() => undefined);
-	const offsetText = rawOffset?.trim();
-	const offset = offsetText !== undefined && /^\d+$/u.test(offsetText) ? BigInt(offsetText) : undefined;
 	const flushed: FlushedLinuxWorktree = {
 		device: shown.dev,
-		image: { dev: image.dev, ino: image.ino, ...(offset !== undefined ? { offset } : {}) },
+		image: { dev: image.dev, ino: image.ino },
 	};
 	// Only advice, so a scan that fails finds nothing: the check after the unmount still decides.
 	const holders = await linuxNamespacesHoldingDevice(shown.dev).catch(() => []);
@@ -3194,6 +3190,52 @@ async function readLinuxLoopSysfsRecord(record: string, name: string): Promise<S
 }
 
 /**
+ * Scans all Linux loop devices in the kernel via `losetup` + `/sys/block` to check whether any loop device still holds
+ * `image`'s `(dev, ino)` at any offset.
+ * - `"attached"`: at least one loop device holds `(image.dev, image.ino)` at any offset.
+ * - `"detached"`: no listed loop device holds `(image.dev, image.ino)` and every in-use `/sys/block/loop*` device is
+ *   described by that listing.
+ * - `"unknown"`: `losetup` failed or an in-use `/sys/block/loop*` device was undescribed or unreadable.
+ */
+async function linuxImageLoopAttachment(image: {
+	readonly dev: bigint;
+	readonly ino: bigint;
+}): Promise<"attached" | "detached" | "unknown"> {
+	const listed = await runLinuxSystemTool(
+		"losetup",
+		["--list", "--noheadings", "--raw", "--output", "NAME,BACK-MAJ:MIN,BACK-INO"],
+		"list the loop devices",
+	).catch(() => undefined);
+	if (listed === undefined) return "unknown";
+	const imageNums = deviceNumbers(image.dev);
+	const described = new Set<string>();
+	for (const rawLine of listed.stdout.split(/\r?\n/u)) {
+		if (rawLine === "") continue;
+		const match = /^(\/dev\/loop\d+)[ \t]+(\d+):(\d+)[ \t]+(\d+)$/u.exec(rawLine);
+		if (match === null) continue;
+		const name = match[1]!;
+		const backMajor = BigInt(match[2]!);
+		const backMinor = BigInt(match[3]!);
+		const backIno = BigInt(match[4]!);
+		if ((backMajor === 0n && backMinor === 0n) || backIno === 0n) continue;
+		if (backMajor === imageNums.major && backMinor === imageNums.minor && backIno === image.ino) {
+			return "attached";
+		}
+		described.add(basename(name));
+	}
+	const blockDevices = await readdir("/sys/block").catch(() => undefined);
+	if (blockDevices === undefined) return "unknown";
+	for (const entry of blockDevices) {
+		if (!/^loop\d+$/u.test(entry) || described.has(entry)) continue;
+		const backing = await readFile(`/sys/block/${entry}/loop/backing_file`, "utf8").catch((error: unknown) =>
+			errorCodeOf(error) === "ENOENT" ? "" : undefined,
+		);
+		if (backing === undefined || backing.trim() !== "") return "unknown";
+	}
+	return "detached";
+}
+
+/**
  * Asks the kernel (via system `losetup` after verifying that `/dev/loopN` is a non-symlink block device whose `rdev`
  * matches `device`) whether `device` or any other loop device still backs `image`'s `(dev, ino)` at any offset.
  * - Returns `"same"` when any loop device holds `image`'s `(dev, ino)` (regardless of offset).
@@ -3247,36 +3289,48 @@ async function linuxLoopDeviceBinding(
 }
 
 /**
- * Whether the loop device `device` let go of the worktree image `image` after the unmount.
+ * Whether the worktree image `image` has no remaining Linux loop-device attachment after the unmount of `device`.
  *
- * Fast path (no subprocess): sysfs shows `loop/backing_file` missing and `size` missing or `"0"`, which means Linux
- * freed the device after its last opener closed (ending the file system and flushing its writes to the image).
- *
- * Concurrent teardown/reattach races (`ENODEV`/`ENXIO` while kernfs removes or populates `loop/`, or `backing_file`
- * missing while `size` is transiently non-zero) are retried within `LINUX_LOOP_LET_GO_WAIT_MS`. When another process
- * reuses the freed loop device for a different image before sysfs is observed unbound, `stat(backing_file)` serves
- * only as a hint that the device may have changed; kernel-verified `losetup` (`NAME`, `BACK-MAJ:MIN`, `BACK-INO`) on
- * the verified block device `/dev/loopN` plus a complete `/sys/block` scan are required to confirm that `device` now
- * holds a different backing inode and no loop device holds `image`'s `(dev, ino)` at any offset (returning `true`).
- * A matching `(dev, ino)` at any offset — including a renamed, unlinked, or path-swapped image — returns `false` at
- * deadline; blank, zeroed, malformed, undescribed, or inaccessible records fail closed as `undefined`.
+ * Every positive (`true`) return requires kernel confirmation across all loop devices (`losetup` + `/sys/block`) that
+ * no loop device holds `image`'s `(dev, ino)` at any offset:
+ * - When sysfs shows `device` unbound (`loop/backing_file` missing and `size` missing or `"0"`), an all-loop scan
+ *   confirms no second loop device still holds `image`.
+ * - Concurrent teardown/reattach races (`ENODEV`/`ENXIO` while kernfs removes or populates `loop/`, or `backing_file`
+ *   missing while `size` is transiently non-zero) are retried within `LINUX_LOOP_LET_GO_WAIT_MS`.
+ * - When another process reuses `device` for a different image before sysfs is observed unbound, `stat(backing_file)`
+ *   serves only as a hint; kernel-verified `losetup` on the `lstat`-verified `/dev/loopN` block device plus a complete
+ *   `/sys/block` scan confirm that `device` now holds a different backing inode and no loop device holds `image`'s
+ *   `(dev, ino)` at any offset.
+ * - Any loop device still holding `image`'s `(dev, ino)` at any offset — including a renamed, unlinked, or path-swapped
+ *   image — returns `false` at deadline; blank, zeroed, malformed, undescribed, or inaccessible records fail closed as
+ *   `undefined`.
  */
 export async function linuxLoopDeviceLetGo(
 	device: bigint,
-	image: { readonly dev: bigint; readonly ino: bigint; readonly offset?: bigint },
+	image: { readonly dev: bigint; readonly ino: bigint },
 ): Promise<boolean | undefined> {
 	const { major, minor } = deviceNumbers(device);
 	const record = `/sys/dev/block/${major}:${minor}`;
 	const deadline = performance.now() + LINUX_LOOP_LET_GO_WAIT_MS;
 	let nextLosetupAt = 0;
-	let lastCheckedPath: string | undefined;
+	let lastCheckedKey: string | undefined;
 	for (;;) {
 		const backing = await readLinuxLoopSysfsRecord(record, "loop/backing_file");
 		if (backing.kind === "error") return undefined;
 		if (backing.kind === "missing") {
 			const size = await readLinuxLoopSysfsRecord(record, "size");
-			if (size.kind === "missing" || (size.kind === "value" && size.text.trim() === "0")) return true;
 			if (size.kind === "error") return undefined;
+			if (size.kind === "missing" || (size.kind === "value" && size.text.trim() === "0")) {
+				const now = performance.now();
+				if (now >= deadline || now >= nextLosetupAt || lastCheckedKey !== "<empty>") {
+					const attachment = await linuxImageLoopAttachment(image);
+					lastCheckedKey = "<empty>";
+					if (attachment === "detached") return true;
+					nextLosetupAt =
+						attachment === "attached" ? performance.now() + LINUX_LOOP_LET_GO_LOSETUP_INTERVAL_MS : 0;
+					if (now >= deadline) return attachment === "attached" ? false : undefined;
+				}
+			}
 			// Transient ENODEV/ENXIO or non-zero size (concurrent reattach / loop_configure): retry until deadline.
 		} else if (backing.kind === "value") {
 			const backingPath = backing.text.trim();
@@ -3287,11 +3341,11 @@ export async function linuxLoopDeviceLetGo(
 				if (performance.now() >= deadline) return false;
 			} else {
 				const now = performance.now();
-				if (now >= deadline || now >= nextLosetupAt || backingPath !== lastCheckedPath) {
+				if (now >= deadline || now >= nextLosetupAt || backingPath !== lastCheckedKey) {
 					const binding = await linuxLoopDeviceBinding(device, image);
-					lastCheckedPath = backingPath;
-					nextLosetupAt = performance.now() + LINUX_LOOP_LET_GO_LOSETUP_INTERVAL_MS;
+					lastCheckedKey = backingPath;
 					if (binding === "other") return true;
+					nextLosetupAt = binding === "same" ? performance.now() + LINUX_LOOP_LET_GO_LOSETUP_INTERVAL_MS : 0;
 					if (now >= deadline) return binding === "same" ? false : undefined;
 				}
 			}
@@ -3299,7 +3353,9 @@ export async function linuxLoopDeviceLetGo(
 		if (performance.now() >= deadline) {
 			const binding = await linuxLoopDeviceBinding(device, image);
 			if (binding === "other") return true;
-			return binding === "same" ? false : undefined;
+			if (binding === "same") return false;
+			const attachment = await linuxImageLoopAttachment(image);
+			return attachment === "attached" ? false : undefined;
 		}
 		await sleepFor(LINUX_LOOP_LET_GO_PAUSE_MS);
 	}
@@ -9016,6 +9072,8 @@ export interface QuiescedImageTarget {
 	readonly fd?: number;
 	/** File path when obtained via unmount/freeze or Windows read-only `clonePath` checkpoint. */
 	readonly path?: string;
+	/** Verified `(dev, ino)` identity of the detached image file when pinned by `detachForDiff`. */
+	readonly expectedIdentity?: FileIdentity;
 	/** Optional opaque host attestation returned by `mountController.checkpoint`. */
 	readonly attestation?: unknown;
 }
@@ -9150,18 +9208,17 @@ export async function withQuiescedImage<T>(
 
 	if (options.releaseMount || !options.keepMountedAfterSave) {
 		await trimLinuxWorktree(context);
-		const { cleanImageStamp, forcedWhileInUse, detached, bareFolder } = await detachForDiff(
-			controller,
-			context,
-			options.onDetached,
-			options.afterMount,
-		);
+		const { cleanImageStamp, forcedWhileInUse, detached, bareFolder, verifiedHandle, verifiedIdentity } =
+			await detachForDiff(controller, context, options.onDetached, options.afterMount);
 		try {
 			const detachedDigest =
 				detached && options.hostDigestOnDetach !== undefined ? await options.hostDigestOnDetach() : undefined;
 			await checkImageCopy(controller, context, { path: context.imagePath });
 			return {
-				value: await fn({ path: context.imagePath }),
+				value: await fn({
+					path: context.imagePath,
+					...(verifiedIdentity ? { expectedIdentity: verifiedIdentity } : {}),
+				}),
 				liveStillMounted: false,
 				cleanImageStamp,
 				...(forcedWhileInUse ? { forcedWhileInUse } : {}),
@@ -9170,8 +9227,14 @@ export async function withQuiescedImage<T>(
 				...(detachedDigest !== undefined ? { detachedDigest } : {}),
 			};
 		} catch (error) {
+			if (error instanceof SnapshotError && imageIdentityChangedErrors.has(error)) throw error;
+			if (verifiedIdentity !== undefined && !(await imagePathMatchesIdentity(context.imagePath, verifiedIdentity))) {
+				throw imageIdentityChangedError(context.imagePath, context.mountPoint);
+			}
 			if (!detached) throw toQuiesceError(error);
 			throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), remountOptions(bareFolder));
+		} finally {
+			await verifiedHandle?.close().catch(() => {});
 		}
 	}
 
@@ -9254,13 +9317,17 @@ export async function withQuiescedImage<T>(
 		if (isUnnamedHolderRefusal(error)) unnamedHolderRefusals.add(busy);
 		throw busy;
 	}
-	const { cleanImageStamp, forcedWhileInUse, bareFolder } = detached;
+	const { cleanImageStamp, forcedWhileInUse, bareFolder, verifiedHandle, verifiedIdentity } = detached;
 	// Where the image's volume block-clones (Windows ReFS, Dev Drive), the worktree is away only while the save detaches it,
 	// clones its image and mounts it again; the clone is diffed after. Elsewhere it stays detached for the whole diff.
 	let clonePath: string | undefined;
 	try {
 		clonePath = await cloneDetachedImage(context);
 	} catch (error) {
+		await verifiedHandle?.close().catch(() => {});
+		if (verifiedIdentity !== undefined && !(await imagePathMatchesIdentity(context.imagePath, verifiedIdentity))) {
+			throw imageIdentityChangedError(context.imagePath, context.mountPoint);
+		}
 		throw await remountAfterFailedRelease(
 			controller,
 			context,
@@ -9269,6 +9336,7 @@ export async function withQuiescedImage<T>(
 		);
 	}
 	if (clonePath !== undefined) {
+		await verifiedHandle?.close().catch(() => {});
 		let writtenWhileDetached: SnapshotWrittenWhileDetached | undefined;
 		try {
 			writtenWhileDetached = await mountAgainAfterDetach(
@@ -9310,7 +9378,10 @@ export async function withQuiescedImage<T>(
 		detachedDigest =
 			detached.detached && options.hostDigestOnDetach !== undefined ? await options.hostDigestOnDetach() : undefined;
 		await checkImageCopy(controller, context, { path: context.imagePath });
-		value = await fn({ path: context.imagePath });
+		value = await fn({
+			path: context.imagePath,
+			...(verifiedIdentity ? { expectedIdentity: verifiedIdentity } : {}),
+		});
 		// The saved content's listing, read while the image is still detached: nothing can write it until it is
 		// mounted again below.
 		if (options.listingOf !== undefined) {
@@ -9326,7 +9397,16 @@ export async function withQuiescedImage<T>(
 				error,
 			);
 		}
+		if (error instanceof SnapshotError && imageIdentityChangedErrors.has(error)) throw error;
+		if (verifiedIdentity !== undefined && !(await imagePathMatchesIdentity(context.imagePath, verifiedIdentity))) {
+			throw imageIdentityChangedError(context.imagePath, context.mountPoint);
+		}
 		throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), remountOptions(bareFolder));
+	} finally {
+		await verifiedHandle?.close().catch(() => {});
+	}
+	if (verifiedIdentity !== undefined && !(await imagePathMatchesIdentity(context.imagePath, verifiedIdentity))) {
+		throw imageIdentityChangedError(context.imagePath, context.mountPoint);
 	}
 	const writtenWhileDetached = await mountAgainAfterDetach(
 		controller,
@@ -9828,6 +9908,48 @@ function stampMarkedClean(stamp: BackingFileStatStamp): boolean {
 	return BigInt(stamp.ctimeNs) - BigInt(stamp.mtimeNs) >= BigInt(CLEAN_MTIME_OFFSET_MS - 1_000) * 1_000_000n;
 }
 
+const imageIdentityChangedErrors = new WeakSet<SnapshotError>();
+
+function imageIdentityChangedError(imagePath: string, mountPoint: string): SnapshotError {
+	const error = new SnapshotError({
+		code: "io",
+		message:
+			`The worktree image "${imagePath}" changed while detaching "${mountPoint}". ` +
+			"Nothing was saved and the worktree was left detached instead of mounting an unverified image. " +
+			"Verify the image file, then run the command again.",
+		retryable: false,
+	});
+	imageIdentityChangedErrors.add(error);
+	return error;
+}
+
+async function imagePathMatchesIdentity(imagePath: string, expected: FileIdentity): Promise<boolean> {
+	const st = await lstat(imagePath, { bigint: true }).catch(() => undefined);
+	return st?.isFile() === true && st.dev === expected.dev && st.ino === expected.ino;
+}
+
+async function openVerifiedLinuxImage(
+	imagePath: string,
+	expected: FileIdentity,
+	mountPoint: string,
+): Promise<FileHandle> {
+	const handle = await open(imagePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW).catch((error: unknown) => {
+		const code = errorCodeOf(error);
+		if (code === "ELOOP" || code === "ENOENT") throw imageIdentityChangedError(imagePath, mountPoint);
+		throw error;
+	});
+	try {
+		const st = await handle.stat({ bigint: true });
+		if (!st.isFile() || st.dev !== expected.dev || st.ino !== expected.ino) {
+			throw imageIdentityChangedError(imagePath, mountPoint);
+		}
+		return handle;
+	} catch (error) {
+		await handle.close().catch(() => {});
+		throw error;
+	}
+}
+
 async function detachForDiff(
 	controller: SnapshotMountController,
 	context: SnapshotCheckpointContext,
@@ -9835,6 +9957,8 @@ async function detachForDiff(
 	afterMount?: (mountDelta: WindowsMountAttemptDelta | undefined) => Promise<void>,
 ): Promise<{
 	readonly cleanImageStamp: BackingFileStatStamp;
+	readonly verifiedHandle?: FileHandle;
+	readonly verifiedIdentity?: FileIdentity;
 	readonly forcedWhileInUse?: readonly string[];
 	/** Whether the worktree was mounted (as far as the controller can tell) and this call detached it. */
 	readonly detached: boolean;
@@ -9905,6 +10029,9 @@ async function detachForDiff(
 	if (flushed !== undefined) {
 		const letGo = await linuxLoopDeviceLetGo(flushed.device, flushed.image);
 		if (letGo !== true) {
+			if (!(await imagePathMatchesIdentity(context.imagePath, flushed.image))) {
+				throw imageIdentityChangedError(context.imagePath, context.mountPoint);
+			}
 			const holders = letGo === false ? await linuxNamespacesHoldingDevice(flushed.device).catch(() => []) : [];
 			const refusal = mountedElsewhereError(context.mountPoint, holders, letGo === false ? "held" : "unconfirmed");
 			throw await remountAfterFailedRelease(controller, context, refusal, {
@@ -9913,45 +10040,46 @@ async function detachForDiff(
 			});
 		}
 	}
-	// From here on the worktree is detached: a failure mounts it again, or says that it couldn't.
+	// From here on the worktree is detached: a failure mounts it again only when the image path still matches its
+	// verified pre-detach `(dev, ino)`, never mounting an unverified replacement.
 	let cleanImageStamp: BackingFileStatStamp;
-	try {
-		if (flushed !== undefined) {
-			const current = await lstat(context.imagePath, { bigint: true });
-			if (current.dev !== flushed.image.dev || current.ino !== flushed.image.ino) {
-				throw new SnapshotError({
-					code: "io",
-					message:
-						`The worktree image "${context.imagePath}" changed while detaching "${context.mountPoint}". ` +
-						"Nothing was saved. Run the command again.",
-					retryable: true,
-				});
+	let verifiedHandle: FileHandle | undefined;
+	if (flushed !== undefined) {
+		verifiedHandle = await openVerifiedLinuxImage(context.imagePath, flushed.image, context.mountPoint);
+		try {
+			await verifiedHandle.datasync();
+			const st = await verifiedHandle.stat();
+			await verifiedHandle.utimes(st.atime, new Date(st.mtimeMs - CLEAN_MTIME_OFFSET_MS));
+			cleanImageStamp = await readFdStatStamp(verifiedHandle.fd);
+		} catch (error) {
+			await verifiedHandle.close().catch(() => {});
+			if (!(await imagePathMatchesIdentity(context.imagePath, flushed.image))) {
+				throw imageIdentityChangedError(context.imagePath, context.mountPoint);
 			}
-		}
-		await fdatasyncFile(context.imagePath);
-		cleanImageStamp = await markImageClean(context.imagePath);
-		if (
-			flushed !== undefined &&
-			(cleanImageStamp.dev !== flushed.image.dev.toString() || cleanImageStamp.ino !== flushed.image.ino.toString())
-		) {
-			throw new SnapshotError({
-				code: "io",
-				message:
-					`The worktree image "${context.imagePath}" changed while detaching "${context.mountPoint}". ` +
-					"Nothing was saved. Run the command again.",
-				retryable: true,
+			if (!wasMounted) throw toQuiesceError(error);
+			throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), {
+				bareFolder,
+				...(afterMount ? { afterMount } : {}),
 			});
 		}
-	} catch (error) {
-		if (!wasMounted) throw toQuiesceError(error);
-		throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), {
-			bareFolder,
-			...(afterMount ? { afterMount } : {}),
-		});
+	} else {
+		try {
+			await fdatasyncFile(context.imagePath);
+			cleanImageStamp = await markImageClean(context.imagePath);
+		} catch (error) {
+			if (!wasMounted) throw toQuiesceError(error);
+			throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), {
+				bareFolder,
+				...(afterMount ? { afterMount } : {}),
+			});
+		}
 	}
 	const forcedWhileInUse = detached?.forcedWhileInUse;
 	return {
 		cleanImageStamp,
+		...(verifiedHandle !== undefined && flushed !== undefined
+			? { verifiedHandle, verifiedIdentity: { dev: flushed.image.dev, ino: flushed.image.ino } }
+			: {}),
 		...(forcedWhileInUse?.length ? { forcedWhileInUse } : {}),
 		detached: wasMounted,
 		bareFolder,

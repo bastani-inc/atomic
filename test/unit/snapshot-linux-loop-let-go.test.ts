@@ -191,13 +191,38 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 		vi.restoreAllMocks();
 	});
 
-	test("confirms an unbound loop device immediately without spawning losetup", async () => {
+	test("confirms an unbound loop device only after verifying no other loop holds our image", async () => {
 		state.readDefault.set(BACKING_PATH, errnoError("ENOENT", BACKING_PATH));
 		state.readDefault.set(SIZE_PATH, "0\n");
+		state.readdirMap.set("/sys/block", ["loop3"]);
+		state.readDefault.set(
+			"/sys/block/loop3/loop/backing_file",
+			errnoError("ENOENT", "/sys/block/loop3/loop/backing_file"),
+		);
+		state.losetupDefault = { exitCode: 0, stdout: "" };
 
 		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }), true);
-		assert.equal(state.losetupCalls.length, 0);
+		assert.equal(state.losetupCalls.length, 1);
 		assert.equal(state.sleepCalls.length, 0);
+
+		// Even when /dev/loop3 is empty (ENOENT + size "0"), a second loop device /dev/loop9 holding our (dev, ino)
+		// must keep the image classified as held (false), never detached!
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.losetupCalls = [];
+		state.readdirMap.set("/sys/block", ["loop3", "loop9"]);
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop9 9:0 1001\n" };
+		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }), false);
+		assert.ok(state.nowMs >= 11_000);
+
+		// When /dev/loop3 is empty but an undescribed in-use /sys/block/loop9 cannot be inspected by losetup, fail closed.
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.losetupCalls = [];
+		state.losetupDefault = { exitCode: 0, stdout: "" };
+		state.readDefault.set("/sys/block/loop9/loop/backing_file", "/host/hidden.img\n");
+		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }), undefined);
+		assert.ok(state.nowMs >= 11_000);
 	});
 
 	test("retries transient ENODEV and ENXIO on backing_file and size until sysfs settles", async () => {
@@ -208,9 +233,14 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 			errnoError("ENOENT", BACKING_PATH),
 		]);
 		state.readQueue.set(SIZE_PATH, [errnoError("ENODEV", SIZE_PATH), "0\n"]);
+		state.readDefault.set(
+			"/sys/block/loop3/loop/backing_file",
+			errnoError("ENOENT", "/sys/block/loop3/loop/backing_file"),
+		);
+		state.losetupDefault = { exitCode: 0, stdout: "" };
 
 		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }), true);
-		assert.equal(state.losetupCalls.length, 0);
+		assert.equal(state.losetupCalls.length, 1);
 		assert.equal(state.sleepCalls.length, 3);
 	});
 
@@ -240,13 +270,13 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 	});
 
 	test("treats the same backing (dev, ino) as still held regardless of offset or another loop device holding it", async () => {
-		// Same (dev, ino) on /dev/loop3 even when offset was recorded and path no longer stats to image: STILL held!
+		// Same (dev, ino) on /dev/loop3 even when path no longer stats to image: STILL held!
 		state.readDefault.set(BACKING_PATH, `${IMAGE_FILE}\n`);
 		state.statMap.set(IMAGE_FILE, errnoError("ENOENT", IMAGE_FILE));
 		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop3 9:0 1001\n" };
 
 		assert.equal(
-			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO, offset: 0n }),
+			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }),
 			false,
 			"same inode is always held regardless of offset",
 		);
@@ -262,7 +292,7 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop3 9:0 2002\n/dev/loop9 9:0 1001\n" };
 
 		assert.equal(
-			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO, offset: 0n }),
+			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }),
 			false,
 			"a second loop device holding the same inode keeps the image held",
 		);
@@ -308,6 +338,8 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 		state.sleepCalls = [];
 		state.readDefault.set(BACKING_PATH, errnoError("ENOENT", BACKING_PATH));
 		state.readDefault.set(SIZE_PATH, "655360\n");
+		state.losetupDefault = { exitCode: 0, stdout: " \n" };
+		state.readDefault.set("/sys/block/loop3/loop/backing_file", `${OTHER_FILE}\n`);
 		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }), undefined);
 		assert.ok(state.nowMs >= 11_000);
 	});

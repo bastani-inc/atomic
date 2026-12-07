@@ -14,6 +14,7 @@ import {
 	readdirSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	statSync,
 	unlinkSync,
@@ -45,7 +46,11 @@ import {
 	type SnapshotObjectStore,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import { reassembleBdiffFromChunks } from "../../packages/coding-agent/src/core/snapshots/bdiff-chunks.js";
-import { loadImageManifest, manifestLayers } from "../../packages/coding-agent/src/core/snapshots/capture.js";
+import {
+	loadImageManifest,
+	manifestLayers,
+	saveSnapshotInternal,
+} from "../../packages/coding-agent/src/core/snapshots/capture.js";
 import { linuxLoopDeviceLetGo } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	CHECKPOINT_BINDING_FILENAME,
@@ -532,39 +537,53 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 			return ran.stdout.toString().trim();
 		};
 		// Detaches a loop device ONLY when its current kernel (BACK-MAJ:MIN, BACK-INO) still matches the exact file
-		// this test attached (never detaching a minor reallocated to another test), and preserves `loopDir` if cleanup fails.
+		// this test attached (never detaching a minor reallocated to another test). Keeps ownership records until
+		// detach is confirmed, and preserves `loopDir` if any cleanup fails.
 		const owned: Array<{ readonly dev: string; readonly identity: string }> = [];
-		const detachIfOwned = (entry: { readonly dev: string; readonly identity: string }) => {
-			const current = sudoRun(
-				systemProgram("losetup"),
-				"--list",
-				"--noheadings",
-				"--raw",
-				"--output",
-				"BACK-MAJ:MIN,BACK-INO",
-				entry.dev,
-			);
-			assert.equal(current.status, 0, `inspect ${entry.dev} before detach: ${current.stderr?.toString()}`);
-			const actual = current.stdout
-				.toString()
-				.trim()
-				.replace(/[ \t]+/gu, " ");
-			if (actual !== entry.identity) return;
-			const detached = sudoRun(systemProgram("losetup"), "--detach", entry.dev);
-			assert.equal(detached.status, 0, `detach ${entry.dev} (${entry.identity}): ${detached.stderr?.toString()}`);
+		let cleanupFailed = false;
+		const detachOwnedAt = (index: number) => {
+			const entry = owned[index];
+			if (entry === undefined) return;
+			try {
+				const current = sudoRun(
+					systemProgram("losetup"),
+					"--list",
+					"--noheadings",
+					"--raw",
+					"--output",
+					"BACK-MAJ:MIN,BACK-INO",
+					entry.dev,
+				);
+				assert.equal(current.status, 0, `inspect ${entry.dev} before detach: ${current.stderr?.toString()}`);
+				const actual = current.stdout
+					.toString()
+					.trim()
+					.replace(/[ \t]+/gu, " ");
+				if (actual === entry.identity) {
+					const detached = sudoRun(systemProgram("losetup"), "--detach", entry.dev);
+					assert.equal(
+						detached.status,
+						0,
+						`detach ${entry.dev} (${entry.identity}): ${detached.stderr?.toString()}`,
+					);
+				}
+				owned.splice(index, 1);
+			} catch (error) {
+				cleanupFailed = true;
+				throw error;
+			}
 		};
 		const releaseAllOwned = () => {
 			const errors: unknown[] = [];
-			while (owned.length > 0) {
+			for (let i = owned.length - 1; i >= 0; i -= 1) {
 				try {
-					detachIfOwned(owned.pop()!);
+					detachOwnedAt(i);
 				} catch (error) {
 					errors.push(error);
 				}
 			}
 			if (errors.length > 0) throw errors[0];
 		};
-		let cleanedUp = false;
 		try {
 			// 1. Bind imgA, detach it, and rebind the exact same loop device to imgB (retrying if a parallel test grabs
 			//    the freed slot in between): linuxLoopDeviceLetGo must confirm let-go immediately without waiting 10 s.
@@ -572,7 +591,7 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 			for (let attempt = 0; attempt < 5; attempt += 1) {
 				const dev = sudo(systemProgram("losetup"), "--find", "--show", imgA);
 				owned.push({ dev, identity: imgAIdentity });
-				detachIfOwned(owned.pop()!);
+				detachOwnedAt(owned.length - 1);
 				if (sudoRun(systemProgram("losetup"), dev, imgB).status === 0) {
 					owned.push({ dev, identity: imgBIdentity });
 					reusedDev = dev;
@@ -585,7 +604,6 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 			const reusedResult = await linuxLoopDeviceLetGo(reusedRdev, {
 				dev: imgAStat.dev,
 				ino: imgAStat.ino,
-				offset: 0n,
 			});
 			assert.equal(reusedResult, true, "reused loop device is confirmed detached when no loop holds image-a");
 			assert.ok(
@@ -600,16 +618,28 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 			const secondHeldResult = await linuxLoopDeviceLetGo(reusedRdev, {
 				dev: imgAStat.dev,
 				ino: imgAStat.ino,
-				offset: 0n,
 			});
 			assert.equal(
 				secondHeldResult,
 				false,
 				"reused loop device still reports held when another loop device holds our image's inode",
 			);
+
+			// 3. Detach reusedDev (so reusedDev is now empty/unbound) while secondDev STILL holds imgA:
+			//    even on the empty-device path, linuxLoopDeviceLetGo must still report held (false), never detached!
+			detachOwnedAt(0);
+			const emptyWithSecondHeld = await linuxLoopDeviceLetGo(reusedRdev, {
+				dev: imgAStat.dev,
+				ino: imgAStat.ino,
+			});
+			assert.equal(
+				emptyWithSecondHeld,
+				false,
+				"empty loop device still reports held when a second loop device holds our image's inode",
+			);
 			releaseAllOwned();
 
-			// 3. Bind imgA on a loop device, then replace imgA's path on disk with another inode while the loop device
+			// 4. Bind imgA on a loop device, then replace imgA's path on disk with another inode while the loop device
 			//    still holds imgA: must never confirm detached, and must classify as held (false).
 			const heldDev = sudo(systemProgram("losetup"), "--find", "--show", imgA);
 			owned.push({ dev: heldDev, identity: imgAIdentity });
@@ -619,14 +649,52 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 			const swappedResult = await linuxLoopDeviceLetGo(heldRdev, {
 				dev: imgAStat.dev,
 				ino: imgAStat.ino,
-				offset: 0n,
 			});
 			assert.equal(swappedResult, false, "still-held unlinked/replaced image is classified as held, never detached");
 		} finally {
 			releaseAllOwned();
-			cleanedUp = true;
-			if (cleanedUp) rmSync(loopDir, { recursive: true, force: true });
+			if (!cleanupFailed && owned.length === 0) rmSync(loopDir, { recursive: true, force: true });
 		}
+	}, 180_000);
+
+	test("a release save whose image file is replaced right after unmount refuses and never remounts the replacement", async () => {
+		const t = await setUp("atomic-stack-release-replaced-img-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "release-replaced");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		const first = await t.a.save(wt, "release-replaced");
+		const marker = (await readChainMarker(await t.a.stateDir(wt)))!;
+		const imagePath = marker.imagePath;
+		const movedPath = `${imagePath}.orig`;
+		writeFileSync(join(wt, "b.txt"), "b\n");
+		const refused = await saveSnapshotInternal({
+			cwd: wt,
+			chain: "release-replaced",
+			reason: "release",
+			onDetached: () => {
+				// Replace imagePath with a different inode immediately after unmount.
+				renameSync(imagePath, movedPath);
+				copyFileSync(movedPath, imagePath);
+			},
+			...t.a.common,
+		});
+		assert.equal(refused.saved, false, "refuses when image file was replaced after detach");
+		if (refused.saved) throw new Error("unreachable");
+		assert.equal(refused.error.code, "io");
+		assert.match(refused.error.message, /changed while detaching/u);
+		assert.match(refused.error.message, /left detached instead of mounting an unverified image/u);
+		// Verify wt was NOT remounted with the replacement image.
+		const mountInfo = readFileSync("/proc/self/mountinfo", "utf8");
+		assert.equal(
+			mountInfo.split("\n").some((line) => line.split(" ")[4] === wt),
+			false,
+			"worktree stays detached rather than mounting the unverified replacement image",
+		);
+		assert.equal(
+			(await t.store.getHead("release-replaced"))?.head.snapshotId,
+			first.snapshotId,
+			"chain head did not advance",
+		);
 	}, 180_000);
 
 	test("a release of a worktree unmounted here refuses, changing nothing, while another mount namespace still holds its file system", async () => {

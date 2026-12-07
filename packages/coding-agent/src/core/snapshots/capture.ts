@@ -4010,6 +4010,17 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						}
 						const targetPath = target.path ?? imagePath;
 						const pre = await readBackingFileStamp(targetPath);
+						if (
+							target.expectedIdentity !== undefined &&
+							(BigInt(pre.dev) !== target.expectedIdentity.dev ||
+								BigInt(pre.ino) !== target.expectedIdentity.ino)
+						) {
+							throw new SnapshotError({
+								code: "changed-during-save",
+								message: `Backing image "${targetPath}" was replaced before blockdiff creation; chain head was not advanced.`,
+								retryable: false,
+							});
+						}
 						// The image itself is copied inside the window the two stamps check; a private copy only once it is
 						// known unchanged, since giving it a second name moves its change time.
 						if (targetPath === imagePath) await stageCheckpoint(targetPath);
@@ -4027,6 +4038,16 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						const targetRawSha256 = options.verifyTarget
 							? (await sha256FileStreaming(targetPath, options.signal)).sha256
 							: undefined;
+						if (target.expectedIdentity !== undefined && targetRawSha256 !== undefined) {
+							const postHash = await readBackingFileStamp(targetPath);
+							if (!backingFileUnchanged(pre, postHash)) {
+								throw new SnapshotError({
+									code: "changed-during-save",
+									message: `Backing image "${targetPath}" changed during verification; chain head was not advanced.`,
+									retryable: true,
+								});
+							}
+						}
 						return {
 							kind: "diffed" as const,
 							created,
