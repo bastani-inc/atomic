@@ -1,3 +1,4 @@
+import { StdinBuffer } from "@bastani/atomic-tui";
 import { openBrowser } from "../utils/open-browser.ts";
 import { questionTerminal } from "../utils/terminal-question.js";
 
@@ -33,43 +34,8 @@ export function createProcessLoginTerminal(onInterrupt: () => void): LoginTermin
 }
 
 const ESC = "\u001b";
-
-/**
- * The typed characters of one terminal read, without what keys such as arrows, function keys and Alt combinations
- * send: CSI (`ESC [` up to its final byte, which also covers bracketed paste markers), SS3 (`ESC O` and one character),
- * the Linux console's function keys (`ESC [ [` and one character, which Node and Bun read on Windows for F1 to F5), and
- * `ESC` with one character (Alt). One read can hold both kinds: an arrow key pressed while typing, or a pasted key with
- * its Enter after a key's sequence. A lone `ESC` that ends the read is the Escape key.
- */
-function withoutKeySequences(read: string): string {
-	const chars = Array.from(read);
-	let typed = "";
-	let index = 0;
-	while (index < chars.length) {
-		if (chars[index] !== ESC) {
-			typed += chars[index];
-			index += 1;
-		} else if (chars[index + 1] === ESC) {
-			// Alt with a key that sends its own sequence: the next ESC starts it.
-			index += 1;
-		} else if (chars[index + 1] === "[" && chars[index + 2] === "[") {
-			index += 4;
-		} else if (chars[index + 1] === "[") {
-			index += 2;
-			while (index < chars.length && !isCsiFinalByte(chars[index]!)) index += 1;
-			index += 1;
-		} else {
-			// SS3 (`ESC O` and a character), Alt with a character, or the Escape key at the end of the read.
-			index += chars[index + 1] === "O" ? 3 : 2;
-		}
-	}
-	return typed;
-}
-
-function isCsiFinalByte(char: string): boolean {
-	const code = char.codePointAt(0)!;
-	return code >= 0x40 && code <= 0x7e;
-}
+/** Characters that end or cancel the prompt; no key's escape sequence contains them. */
+const PROMPT_CONTROLS = /[\r\n\u0003\u0004]/;
 
 function readSecret(message: string, signal: AbortSignal, onInterrupt: () => void): Promise<string> {
 	const stdin = process.stdin;
@@ -85,6 +51,8 @@ function readSecret(message: string, signal: AbortSignal, onInterrupt: () => voi
 			if (settled) return;
 			settled = true;
 			stdin.off("data", onData);
+			keys.destroy();
+			keys.removeAllListeners();
 			stdin.off("end", interrupt);
 			signal.removeEventListener("abort", onAbort);
 			stdin.setRawMode(wasRaw);
@@ -98,22 +66,40 @@ function readSecret(message: string, signal: AbortSignal, onInterrupt: () => voi
 			onInterrupt();
 			settle(() => reject(signal.aborted ? signal.reason : new DOMException("Login interrupted", "AbortError")));
 		};
-		const onData = (data: Buffer) => {
-			for (const char of withoutKeySequences(data.toString("utf8"))) {
+		const type = (text: string) => {
+			for (const char of text) {
+				if (settled) return;
 				if (char === "\r" || char === "\n") {
 					settle(() => resolve(value));
-					return;
-				}
-				if (char === "\u0003" || char === "\u0004") {
+				} else if (char === "\u0003" || char === "\u0004") {
 					interrupt();
-					return;
-				}
-				if (char === "\u007f" || char === "\b") {
+				} else if (char === "\u007f" || char === "\b") {
 					value = Array.from(value).slice(0, -1).join("");
 				} else if (char >= " ") {
 					value += char;
 				}
 			}
+		};
+		// The terminal's reads are split into keys, so a key's escape sequence is told apart from typed input in the same
+		// read and is kept whole across reads: an arrow or function key, or a stray terminal report (#6960).
+		const keys = new StdinBuffer();
+		keys.on("data", (sequence) => {
+			if (!sequence.startsWith(ESC)) return type(sequence);
+			// ESC with one character is Alt with that key, or an ESC pasted without bracketed paste: the character counts,
+			// and the ESC is dropped like any other control character.
+			if (sequence.length === 2) return type(sequence.slice(1));
+			// Enter, Ctrl+C and Ctrl+D are never part of a key's sequence: an unfinished one framed with them still has them.
+			const control = sequence.slice(1).search(PROMPT_CONTROLS);
+			if (control !== -1) type(sequence.slice(control + 1));
+		});
+		keys.on("paste", type);
+		// A read that ends in ESC can end inside a key's sequence, such as Alt with an arrow key, whose rest comes in the
+		// next read. An ESC on its own is ignored here, so the last one waits for that read with no time limit.
+		let heldEsc = false;
+		const onData = (data: Buffer) => {
+			const read = (heldEsc ? ESC : "") + data.toString("utf8");
+			heldEsc = read.endsWith(ESC);
+			keys.process(heldEsc ? read.slice(0, -1) : read);
 		};
 		stdin.setRawMode(true);
 		stdin.on("data", onData);
