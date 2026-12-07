@@ -251,6 +251,14 @@ export function baseCacheDirForStore(baseCacheDir: string, storeUrl: string): st
 	return join(baseCacheDir, createHash("sha256").update(storeUrl).digest("hex").slice(0, 16));
 }
 
+/** The cache folder `ensureLocalBaseImage` keeps the bases it reads from `store` in. */
+export function storeBaseCacheDir(baseCacheDir: string, store: SnapshotObjectStore): string {
+	return baseCacheDirForStore(
+		baseCacheDir,
+		(store as { readonly cacheNamespace?: string }).cacheNamespace ?? store.url,
+	);
+}
+
 /**
  * Removes what a killed process left in the base cache: a half-written base image or stamp in the store's folder, and
  * its download or build folder under `.tmp` (a full image copy). Only entries whose process ID is no longer running.
@@ -629,7 +637,7 @@ export async function admitLocalBaseImage(
 	format: WorktreeImageFormat,
 	expected: { readonly rawSha256: string; readonly imageBytes: number },
 ): Promise<string> {
-	await mkdir(baseCacheDir, { recursive: true });
+	await mkdir(baseCacheDir, { recursive: true, mode: 0o700 });
 	const destPath = cachedBaseImagePath(baseCacheDir, expected.rawSha256, format);
 	const stampPath = cachedBaseStampPath(baseCacheDir, expected.rawSha256);
 
@@ -656,7 +664,7 @@ async function installHashedBaseImage(
 	format: WorktreeImageFormat,
 	expected: { readonly rawSha256: string; readonly imageBytes: number },
 ): Promise<string> {
-	await mkdir(baseCacheDir, { recursive: true });
+	await mkdir(baseCacheDir, { recursive: true, mode: 0o700 });
 	const destPath = cachedBaseImagePath(baseCacheDir, expected.rawSha256, format);
 	if (process.platform !== "win32") {
 		await chmod(privateImagePath, 0o444);
@@ -826,8 +834,7 @@ export async function ensureLocalBaseImage(
 			retryable: false,
 		});
 	}
-	const storeNamespace = (store as { readonly cacheNamespace?: string }).cacheNamespace ?? store.url;
-	const cacheDir = baseCacheDirForStore(options.baseCacheDir, storeNamespace);
+	const cacheDir = storeBaseCacheDir(options.baseCacheDir, store);
 	await sweepDeadBaseCacheTemps(options.baseCacheDir, cacheDir);
 	const destPath = cachedBaseImagePath(cacheDir, base.rawSha256, base.imageFormat);
 	const stampPath = cachedBaseStampPath(cacheDir, base.rawSha256);
@@ -897,7 +904,7 @@ export async function ensureLocalBaseImage(
 	// sparse image after checking its header against `imageBytes`, and admit the image only once SHA-256 of every
 	// byte of it is `rawSha256`: checked a GiB per thread from the recorded segment states.
 	const tmpRoot = join(options.baseCacheDir, ".tmp");
-	await mkdir(tmpRoot, { recursive: true });
+	await mkdir(tmpRoot, { recursive: true, mode: 0o700 });
 	const workDir = await mkdtemp(join(tmpRoot, `base-dl-${await tempOwnerName()}-`));
 	try {
 		options.onProgress?.({
@@ -953,7 +960,7 @@ export async function ensureLocalBaseImage(
 				maxRawBytes: base.compactRawBytes,
 				source: `Base image object "${base.compactKey}" for base "${base.baseId}"`,
 				prepare: async () => {
-					await mkdir(cacheDir, { recursive: true });
+					await mkdir(cacheDir, { recursive: true, mode: 0o700 });
 				},
 				signal: options.signal,
 			});
@@ -1139,7 +1146,7 @@ export async function buildAndUploadSnapshotBase(
 	const controller = options.mountController ?? createDefaultMountController();
 	await sweepDeadBaseCacheTemps(options.baseCacheDir, baseCacheDirForStore(options.baseCacheDir, store.url));
 	const tmpRoot = join(options.baseCacheDir, ".tmp");
-	await mkdir(tmpRoot, { recursive: true });
+	await mkdir(tmpRoot, { recursive: true, mode: 0o700 });
 	const workDir = await mkdtemp(join(tmpRoot, `base-build-${await tempOwnerName()}-`));
 
 	let head: string | undefined;

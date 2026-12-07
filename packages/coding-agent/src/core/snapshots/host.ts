@@ -22,7 +22,7 @@ import {
 	stat,
 	statfs,
 } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
 	openSnapshotObjectStore,
 	type ResolvedSnapshotStorageConfig,
@@ -36,6 +36,7 @@ import {
 	loadBaseRefFromStore,
 	type PublishedSnapshotBase,
 	publishSnapshotBaseFromDescriptor,
+	storeBaseCacheDir,
 } from "./base-image.js";
 import { resolveEffectiveSnapshotConfig } from "./capture.js";
 import { sha256FdStreaming } from "./compression.js";
@@ -283,11 +284,15 @@ export async function fetchSnapshotBase(
 	readonly base: BlockdiffImageBaseRef;
 	readonly path: string;
 	readonly cacheHit: boolean;
-	/** True when `output` already held exactly this base, read-only, and was left untouched. */
+	/**
+	 * True when `output` already held exactly this base, read-only, and was left untouched: found at the start, or placed
+	 * there by another fetch of this base while this one ran.
+	 */
 	readonly alreadyPresent: boolean;
 }> {
 	const config = await hostConfig(options);
 	const output = resolve(options.output);
+	refuseOutputInBaseCache(output, resolve(config.baseCacheDir));
 	const store = await openBaseStore(config, options.env);
 	try {
 		const base = await loadBaseRefFromStore(store, options.expected.baseId, options.signal);
@@ -300,21 +305,150 @@ export async function fetchSnapshotBase(
 				retryable: false,
 			});
 		}
-		const placed = await ownerOnlyOutputPath(output);
-		if (await holdsExactReadOnlyBase(placed, base, options.signal)) {
-			return { base, path: placed, cacheHit: true, alreadyPresent: true };
+		const uid = linuxUserOrRefuse(output);
+		const cacheDir = await resolveBaseCacheDir(config.baseCacheDir);
+		// Nothing is made before the output is known not to lead into the cache; then the cache's own folders are made
+		// and checked before the output's, so the cache never follows a folder someone else made in its place.
+		const plan = await planOutputPath(output, cacheDir.path, uid);
+		// An exact copy already in place needs no cache: it is checked, and kept, before the cache is touched.
+		if (plan.missing.length === 0) {
+			const there = join(plan.real, plan.name);
+			if (await holdsExactReadOnlyBase(there, base, options.signal)) {
+				return { base, path: there, cacheHit: true, alreadyPresent: true };
+			}
 		}
+		await makeOwnerOnlyBaseCache(cacheDir, store, uid);
+		const placed = await makeOutputFolders(plan, uid);
 		const ensured = await ensureLocalBaseImage(store, base, {
-			baseCacheDir: config.baseCacheDir,
+			baseCacheDir: cacheDir.path,
 			verifyBase: true,
 			fromBaseRecord: true,
 			...(options.signal !== undefined ? { signal: options.signal } : {}),
 		});
-		await writeVerifiedReadOnlyCopy(ensured.filePath, placed, base, options.signal);
-		return { base, path: placed, cacheHit: ensured.cacheHit, alreadyPresent: false };
+		const written = await writeVerifiedReadOnlyCopy(ensured.filePath, placed, base, options.signal);
+		return { base, path: placed, cacheHit: ensured.cacheHit, alreadyPresent: written === "found" };
 	} finally {
 		await store.close();
 	}
+}
+
+/** The base cache folder as it really is: the part that exists, with its links resolved, and the rest of its path. */
+interface ResolvedBaseCacheDir {
+	readonly path: string;
+	readonly existing: string;
+	readonly missing: readonly string[];
+}
+
+/** Resolves the base cache folder as far as it exists, refusing a link on the way to something that doesn't exist. */
+async function resolveBaseCacheDir(baseCacheDir: string): Promise<ResolvedBaseCacheDir> {
+	const missing: string[] = [];
+	for (let at = resolve(baseCacheDir); ; at = dirname(at)) {
+		try {
+			const existing = await realpath(at);
+			return { path: join(existing, ...missing), existing, missing };
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if ((code !== "ENOENT" && code !== "ENOTDIR") || dirname(at) === at) throw error;
+			if (await isLink(at)) {
+				throw new SnapshotError({
+					code: "invalid-setting",
+					message:
+						`The base cache folder "${baseCacheDir}" leads through "${at}", a link that doesn't lead to an existing ` +
+						`folder, so Atomic can't tell whether an output is in the base cache. Point "${at}" at an existing ` +
+						"folder, or set snapshots.baseCacheDir to a folder that exists.",
+					retryable: false,
+				});
+			}
+			missing.unshift(basename(at));
+		}
+	}
+}
+
+/**
+ * Makes sure everything the base cache writes stays inside its folder and that no one but this user or root can change
+ * where that is. The part of the folder that exists and each folder above it must let no one else rename entries in
+ * them, on a file system whose modes show every grant. Each missing folder of its path, and the folders Atomic makes in
+ * the cache itself (one per storage, and `.tmp`), are then made here one at a time and checked once they're there: not
+ * a link, and changeable by no one else. A folder someone else made at one of those names first is refused, not used.
+ */
+async function makeOwnerOnlyBaseCache(
+	cacheDir: ResolvedBaseCacheDir,
+	store: SnapshotObjectStore,
+	uid: number,
+): Promise<void> {
+	const refuse = cachingIn(cacheDir.path);
+	for (let current = cacheDir.existing; ; current = dirname(current)) {
+		assertOnlyOwnerRenamesIn(current, await lstat(current), uid, refuse);
+		await assertModeOnlyFileSystem(current, refuse);
+		if (dirname(current) === current) break;
+	}
+	const folders: string[] = [];
+	let folder = cacheDir.existing;
+	for (const name of cacheDir.missing) {
+		folder = join(folder, name);
+		folders.push(folder);
+	}
+	// These two hold the cache's files themselves, which are then opened by name: no one else may even add a name to
+	// them, sticky bit or not.
+	const holdingFiles = [storeBaseCacheDir(cacheDir.path, store), join(cacheDir.path, ".tmp")];
+	folders.push(...holdingFiles);
+	for (const made of folders) {
+		await mkdir(made, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+			if (error.code !== "EEXIST") throw error;
+		});
+		const st = await lstat(made);
+		if (st.isSymbolicLink()) {
+			throw new SnapshotError({
+				code: "invalid-setting",
+				message:
+					`"${made}" in the base cache folder "${cacheDir.path}" is a link. Atomic makes the folders in the base ` +
+					"cache itself and doesn't follow a link among them, so it can't tell where the cache would write. " +
+					"Remove the link; Atomic makes the folder again when it needs it.",
+				retryable: false,
+			});
+		}
+		assertOnlyOwnerRenamesIn(made, st, uid, refuse);
+		if (holdingFiles.includes(made) && (st.mode & 0o022) !== 0) {
+			throw refuse(`Other users can add files to "${made}" (its group or others can write to it)`, made);
+		}
+		await assertModeOnlyFileSystem(made, refuse);
+	}
+}
+
+/** Refuses a base cache folder on a file system whose permissions a folder's mode may not show. */
+async function assertModeOnlyFileSystem(folder: string, refuse: FolderRefusal): Promise<void> {
+	const fileSystem = (await statfs(folder)).type;
+	if (!MODE_ONLY_FILE_SYSTEMS.has(fileSystem)) {
+		throw refuse(
+			`"${folder}" is on a file system (type 0x${fileSystem.toString(16)}) whose permissions its mode may not show; ` +
+				`Atomic keeps a base cache it vouches for only on ${[...MODE_ONLY_FILE_SYSTEMS.values()].join(", ")}`,
+		);
+	}
+}
+
+/** Whether `path` is a link. Only a path that can't be there (`ENOENT`, `ENOTDIR`) counts as no link; any other error is thrown. */
+async function isLink(path: string): Promise<boolean> {
+	return lstat(path).then(
+		(st) => st.isSymbolicLink(),
+		(error: NodeJS.ErrnoException) =>
+			error.code === "ENOENT" || error.code === "ENOTDIR" ? false : Promise.reject(error),
+	);
+}
+
+/**
+ * Refuses an output in the base cache folder. Atomic writes and replaces its own copies of bases there, so it couldn't
+ * vouch that a base it placed there is the file it checked, or that it wrote over nothing.
+ */
+function refuseOutputInBaseCache(output: string, baseCacheDir: string): void {
+	const inside = relative(baseCacheDir, output);
+	if (inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside)) return;
+	throw new SnapshotError({
+		code: "invalid-setting",
+		message:
+			`"${output}" is in the base cache folder "${baseCacheDir}", where Atomic keeps and replaces its own copies of ` +
+			"bases, so Atomic won't place a fetched base there. Choose an output outside it.",
+		retryable: false,
+	});
 }
 
 function notThisBase(output: string, base: Pick<BlockdiffImageBaseRef, "baseId">): SnapshotError {
@@ -369,38 +503,73 @@ function assertOnlyOwnerRenamesIn(
 	folder: string,
 	st: { readonly uid: number; readonly mode: number; isDirectory(): boolean },
 	uid: number,
-	placedIn: string,
+	refuse: FolderRefusal,
 ): void {
-	if (!st.isDirectory()) throw unsafeFetchFolder(placedIn, `"${folder}" is not a folder`);
-	if (st.uid !== uid && st.uid !== 0) {
-		throw unsafeFetchFolder(placedIn, `"${folder}" belongs to another user, who can rename files in it`);
-	}
+	if (!st.isDirectory()) throw refuse(`"${folder}" is not a folder`);
+	if (st.uid !== uid && st.uid !== 0) throw refuse(`"${folder}" belongs to another user, who can rename files in it`);
 	if ((st.mode & 0o022) !== 0 && (st.mode & 0o1000) === 0) {
-		throw unsafeFetchFolder(
-			placedIn,
-			`Other users can rename files in "${folder}" (its group or others can write to it)`,
-			`Run \`chmod go-w -- ${shellWord(folder)}\` or use a folder that only you (or root) can change`,
-		);
+		throw refuse(`Other users can rename files in "${folder}" (its group or others can write to it)`, folder);
 	}
 }
 
+/** Builds the refusal for a folder Atomic can't vouch for; `writable` names a folder `chmod go-w` would fix. */
+type FolderRefusal = (reason: string, writable?: string) => SnapshotError;
+
+/** The refusals for a folder on the way to the output. */
+function placingIn(placedIn: string): FolderRefusal {
+	return (reason, writable) =>
+		writable === undefined
+			? unsafeFetchFolder(placedIn, reason)
+			: unsafeFetchFolder(
+					placedIn,
+					reason,
+					`Run \`chmod go-w -- ${shellWord(writable)}\` or use a folder that only you (or root) can change`,
+				);
+}
+
+/** The refusals for a folder of the base cache, or one above it. */
+function cachingIn(baseCacheDir: string): FolderRefusal {
+	return (reason, writable) =>
+		new SnapshotError({
+			code: "invalid-setting",
+			message:
+				`${reason}, so Atomic can't vouch for what it writes in the base cache folder "${baseCacheDir}". ` +
+				(writable === undefined
+					? "Use a base cache folder that only you (or root) can change."
+					: `Run \`chmod go-w -- ${shellWord(writable)}\` or use a base cache folder that only you (or root) can change.`),
+			retryable: false,
+		});
+}
+
 /**
- * The path a fetched base is placed at: `output`'s name in its folder as that folder really is, with links resolved,
- * once that folder and each folder above it are known to let no one but this user or root rename entries in them.
- * Missing folders are made one at a time, each inside a folder that passed that check, and are checked in turn. Every
- * later step uses the path returned here, so no link along the given spelling can redirect it. Other systems refuse:
- * their ACLs can grant renames that a folder's mode doesn't show.
+ * This user's ID, on Linux. Elsewhere refuses: macOS ACLs and Windows ACLs can grant renames that a folder's mode
+ * doesn't show, so Atomic can't vouch for a folder there.
  */
-async function ownerOnlyOutputPath(output: string): Promise<string> {
+function linuxUserOrRefuse(output: string): number {
 	const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
-	// On Linux a folder's mode shows every grant (a POSIX ACL's mask shows in the group bits). macOS ACLs and Windows
-	// ACLs can grant renames the mode doesn't show, so there Atomic can't vouch for the folder.
+	// On Linux a folder's mode shows every grant (a POSIX ACL's mask shows in the group bits).
 	if (process.platform !== "linux" || uid === undefined) {
 		throw unsafeFetchFolder(
 			dirname(output),
 			"Atomic checks who may change a folder only on Linux, where its mode shows every grant",
 		);
 	}
+	return uid;
+}
+
+/** Where a fetched base goes: the real folder that exists, the folders still to make in it, and the file's name. */
+interface OutputPlan {
+	readonly real: string;
+	readonly missing: readonly string[];
+	readonly name: string;
+}
+
+/**
+ * Plans where a fetched base is placed: `output`'s folder as it really is, with links resolved, once that folder and
+ * each folder above it are known to let no one but this user or root rename entries in them. Refuses, before anything
+ * is made, an output that leads into the base cache at `baseCacheDir` (as `resolveBaseCacheDir` resolved it).
+ */
+async function planOutputPath(output: string, baseCacheDir: string, uid: number): Promise<OutputPlan> {
 	const missing: string[] = [];
 	let existing = dirname(output);
 	let real: string | undefined;
@@ -416,8 +585,9 @@ async function ownerOnlyOutputPath(output: string): Promise<string> {
 			existing = dirname(existing);
 		}
 	}
+	refuseOutputInBaseCache(join(real, ...missing, basename(output)), baseCacheDir);
 	for (let current = real; ; current = dirname(current)) {
-		assertOnlyOwnerRenamesIn(current, await lstat(current), uid, real);
+		assertOnlyOwnerRenamesIn(current, await lstat(current), uid, placingIn(real));
 		const fileSystem = (await statfs(current)).type;
 		if (!MODE_ONLY_FILE_SYSTEMS.has(fileSystem)) {
 			throw unsafeFetchFolder(
@@ -428,15 +598,31 @@ async function ownerOnlyOutputPath(output: string): Promise<string> {
 		}
 		if (dirname(current) === current) break;
 	}
-	let folder = real;
-	for (const name of missing) {
+	return { real, missing, name: basename(output) };
+}
+
+/**
+ * Makes the planned output's missing folders one at a time, each inside a folder that passed the check, and checks each
+ * in turn. Every later step uses the path returned here, so no link along the given spelling can redirect it.
+ */
+async function makeOutputFolders(plan: OutputPlan, uid: number): Promise<string> {
+	let folder = plan.real;
+	for (const name of plan.missing) {
 		folder = join(folder, name);
 		await mkdir(folder, { mode: 0o755 }).catch((error: NodeJS.ErrnoException) => {
 			if (error.code !== "EEXIST") throw error;
 		});
-		assertOnlyOwnerRenamesIn(folder, await lstat(folder), uid, folder);
+		assertOnlyOwnerRenamesIn(folder, await lstat(folder), uid, placingIn(folder));
+		const fileSystem = (await statfs(folder)).type;
+		if (!MODE_ONLY_FILE_SYSTEMS.has(fileSystem)) {
+			throw unsafeFetchFolder(
+				folder,
+				`"${folder}" is on a file system (type 0x${fileSystem.toString(16)}) whose permissions its mode may not show; ` +
+					`Atomic places a fetched base only on ${[...MODE_ONLY_FILE_SYSTEMS.values()].join(", ")}`,
+			);
+		}
 	}
-	return join(folder, basename(output));
+	return join(folder, plan.name);
 }
 
 /**
@@ -462,13 +648,15 @@ async function assertStillNames(
 	base: Pick<BlockdiffImageBaseRef, "baseId">,
 ): Promise<void> {
 	const named = await lstat(path).catch(() => undefined);
-	if (named === undefined || named.dev !== checked.dev || named.ino !== checked.ino) {
-		throw new SnapshotError({
-			code: "path-collision",
-			message: `"${path}" was replaced while base "${base.baseId}" was checked or written there, so Atomic doesn't vouch for it.`,
-			retryable: false,
-		});
-	}
+	if (named === undefined || named.dev !== checked.dev || named.ino !== checked.ino) throw replacedOutput(path, base);
+}
+
+function replacedOutput(path: string, base: Pick<BlockdiffImageBaseRef, "baseId">): SnapshotError {
+	return new SnapshotError({
+		code: "path-collision",
+		message: `"${path}" was replaced while base "${base.baseId}" was checked or written there, so Atomic doesn't vouch for it.`,
+		retryable: false,
+	});
 }
 
 /**
@@ -488,8 +676,9 @@ async function holdsExactReadOnlyBase(
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
 		if (code === "ENOENT") return false;
-		// A link Atomic doesn't follow: something is there, and it stays.
-		if (code === "ELOOP") throw unreadableOutput(output, base);
+		// A link Atomic doesn't follow, or a socket (or a device with no driver) it can't open: something is there, and
+		// it stays.
+		if (code === "ELOOP" || code === "ENXIO") throw unreadableOutput(output, base);
 		if (code === "EACCES" || code === "EPERM") {
 			// Refused to open: either a file is there that Atomic may not read, or the folder doesn't let Atomic look in it,
 			// and then nothing says whether anything is there at all.
@@ -527,16 +716,18 @@ async function holdsExactReadOnlyBase(
 
 /**
  * Copies `source` into a private folder beside `output` (in a folder only this user or root can change, see
- * `ownerOnlyOutputPath`), checks the copy's size and SHA-256 and makes it read-only through one descriptor, and
- * links that file into place without replacing anything. `output` then either does not exist or names exactly the
- * verified file.
+ * `planOutputPath`), checks the copy's size and SHA-256 and makes it read-only through one descriptor, and
+ * links that file into place without replacing anything. Returns `"placed"` once `output` names exactly the verified
+ * file. When something was linked at `output` first (another fetch of the same base, most often), returns `"found"`
+ * only if that is an exact read-only copy of the base, checked the way `holdsExactReadOnlyBase` checks it up front;
+ * anything else there is refused and left as it is.
  */
 async function writeVerifiedReadOnlyCopy(
 	source: string,
 	output: string,
 	base: Pick<BlockdiffImageBaseRef, "baseId" | "rawSha256" | "imageBytes">,
 	signal: AbortSignal | undefined,
-): Promise<void> {
+): Promise<"placed" | "found"> {
 	const staging = await mkdtemp(join(dirname(output), `.atomic-base-fetch-${process.pid}-`));
 	const staged = join(staging, "base.img");
 	try {
@@ -556,17 +747,13 @@ async function writeVerifiedReadOnlyCopy(
 			try {
 				await link(staged, output);
 			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-					throw new SnapshotError({
-						code: "path-collision",
-						message: `"${output}" already exists; Atomic writes a fetched base only where no file is.`,
-						retryable: false,
-						cause: error,
-					});
-				}
-				throw error;
+				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+				// Linked there since the check up front: keep it if it is this base, and refuse anything else.
+				if (await holdsExactReadOnlyBase(output, base, signal)) return "found";
+				throw replacedOutput(output, base);
 			}
 			await assertStillNames(output, st, base);
+			return "placed";
 		} finally {
 			await handle.close();
 		}

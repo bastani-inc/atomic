@@ -9,6 +9,7 @@ import {
 	fstatSync,
 	lstatSync,
 	mkdirSync,
+	mkdtempSync,
 	openSync,
 	readdirSync,
 	readFileSync,
@@ -27,10 +28,14 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import {
+	LocalSnapshotObjectStore,
 	openSnapshotObjectStore,
+	registerSnapshotObjectStoreProvider,
 	type SnapshotObjectStore,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import {
+	baseCacheDirForStore,
+	cachedBaseImagePath,
 	checkpointSnapshotBase,
 	fetchSnapshotBase,
 	isSnapshotError,
@@ -888,6 +893,444 @@ describe("fetching the base a host expects", () => {
 			} finally {
 				chmodSync(locked, 0o755);
 			}
+		},
+	);
+
+	/**
+	 * Has file storage hold the first download of a stored object until the test releases it, so a second fetch, or
+	 * another program, can act while this fetch waits.
+	 */
+	function holdFirstDownload() {
+		const reached = Promise.withResolvers<void>();
+		const released = Promise.withResolvers<void>();
+		let held = false;
+		const unregister = registerSnapshotObjectStoreProvider("file", (parsed) => {
+			if (parsed.storageType !== "local") throw new Error(`expected file storage, got ${parsed.storageType}`);
+			const store = new LocalSnapshotObjectStore(parsed.rootDir, parsed.canonicalUrl);
+			return new Proxy(store, {
+				get(target, property) {
+					const value: unknown = Reflect.get(target, property, target);
+					if (typeof value !== "function") return value;
+					if (property !== "getToFile") return value.bind(target);
+					return async (key: string, ...rest: unknown[]) => {
+						if (!held && key.startsWith("data/")) {
+							held = true;
+							reached.resolve();
+							await released.promise;
+						}
+						return value.call(target, key, ...rest);
+					};
+				},
+			});
+		});
+		cleanups.push(() => {
+			released.resolve();
+			unregister();
+		});
+		return { reached: reached.promise, release: () => released.resolve() };
+	}
+
+	/** `atomic snapshots host fetch` run in this process, with what it printed. */
+	async function hostFetchPrinted(
+		sandbox: SnapshotSandbox,
+		base: { baseId: string; rawSha256: string },
+		output: string,
+	) {
+		const out: string[] = [];
+		const err: string[] = [];
+		const code = await runSnapshotsCommand(
+			[
+				"host",
+				"fetch",
+				base.baseId,
+				"--expect-raw-sha256",
+				base.rawSha256,
+				"--output",
+				output,
+				"--storage",
+				sandbox.storeUrl,
+			],
+			{
+				cwd: sandbox.root,
+				agentDir: sandbox.agentDir,
+				env: { ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: sandbox.baseCacheDir },
+				stdout: (line) => out.push(line),
+				stderr: (line) => err.push(line),
+			},
+		);
+		return { code, out, err };
+	}
+
+	test.skipIf(!canPlaceFetchedBase)(
+		"two fetches to one output both succeed: one places the base, and the other finds it in place",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
+			const { base } = await published(sandbox);
+			const output = join(realpathSync(sandbox.root), "out", "b.img");
+			const hold = holdFirstDownload();
+			// The command waits on its download, after it found nothing at the output.
+			const command = hostFetchPrinted(sandbox, base, output);
+			await hold.reached;
+			const placed = await fetchSnapshotBase({
+				...settings(sandbox),
+				output,
+				expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+			});
+			assert.deepEqual([placed.alreadyPresent, placed.path], [false, output]);
+			hold.release();
+			assert.deepEqual(await command, {
+				code: 0,
+				out: [`already in place base ${base.baseId} at ${output}`],
+				err: [],
+			});
+			assert.equal(statSync(output).mode & 0o777, 0o444);
+			assert.equal(createHash("sha256").update(readFileSync(output)).digest("hex"), base.rawSha256);
+			assert.deepEqual(readdirSync(dirname(output)), ["b.img"]);
+		},
+	);
+
+	/** Listens on a Unix socket at `path`, as another program's socket there would be. */
+	async function socketAt(path: string): Promise<void> {
+		const server = createServer();
+		servers.push(server);
+		await new Promise<void>((resolve) => server.listen(path, () => resolve()));
+	}
+
+	test.skipIf(!canPlaceFetchedBase)(
+		"refuses an output in the base cache folder, by its path or through a link, before it makes or downloads anything",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
+			const { base, store } = await published(sandbox);
+			const root = realpathSync(sandbox.root);
+			const baseCacheDir = join(root, "base-cache");
+			mkdirSync(baseCacheDir, { mode: 0o700 });
+			const missingCacheDir = join(root, "missing-cache");
+			const fetchInto = (output: string, cacheDir: string) =>
+				fetchSnapshotBase({
+					snapshots: { storage: sandbox.storeUrl, baseCacheDir: cacheDir },
+					agentDir: sandbox.agentDir,
+					env: {},
+					output,
+					expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+				});
+			// The very file the base cache keeps this base in, a folder outside that links into the cache, a path through
+			// that link to folders the cache would make, and a link to where a cache folder that isn't there yet would go.
+			const ownCacheFile = cachedBaseImagePath(
+				baseCacheDirForStore(baseCacheDir, store.url),
+				base.rawSha256,
+				base.imageFormat,
+			);
+			const intoCache = join(root, "into-cache");
+			symlinkSync(baseCacheDir, intoCache);
+			const toRoot = join(root, "to-root");
+			symlinkSync(root, toRoot);
+			const cacheFileName = ownCacheFile.slice(baseCacheDir.length + 1);
+			for (const [output, placed, cacheDir] of [
+				[ownCacheFile, ownCacheFile, baseCacheDir],
+				[join(intoCache, "b.img"), join(baseCacheDir, "b.img"), baseCacheDir],
+				[join(intoCache, cacheFileName, "b.img"), join(ownCacheFile, "b.img"), baseCacheDir],
+				[join(toRoot, "missing-cache", "b.img"), join(missingCacheDir, "b.img"), missingCacheDir],
+			]) {
+				await assert.rejects(
+					fetchInto(output, cacheDir),
+					(error) =>
+						isSnapshotError(error) &&
+						error.code === "invalid-setting" &&
+						error.retryable === false &&
+						error.message ===
+							`"${placed}" is in the base cache folder "${cacheDir}", where Atomic keeps and replaces its own copies of bases, so Atomic won't place a fetched base there. Choose an output outside it.`,
+				);
+			}
+			assert.deepEqual(readdirSync(baseCacheDir), []);
+			assert.equal(existsSync(missingCacheDir), false);
+
+			// A folder Atomic makes in the cache itself, the one for this store or `.tmp`, that is a link elsewhere: the cache
+			// would write where the link leads, so the fetch refuses it before it makes or downloads anything.
+			const elsewhere = join(root, "elsewhere");
+			mkdirSync(elsewhere, { mode: 0o755 });
+			chmodSync(elsewhere, 0o755);
+			for (const folder of [
+				(cacheDir: string) => baseCacheDirForStore(cacheDir, store.url),
+				(cacheDir: string) => join(cacheDir, ".tmp"),
+			]) {
+				const linkedCacheDir = mkdtempSync(join(root, "linked-cache-"));
+				const linked = folder(linkedCacheDir);
+				symlinkSync(elsewhere, linked);
+				await assert.rejects(
+					fetchInto(join(elsewhere, `${base.rawSha256}.img`), linkedCacheDir),
+					(error) =>
+						isSnapshotError(error) &&
+						error.code === "invalid-setting" &&
+						error.retryable === false &&
+						error.message ===
+							`"${linked}" in the base cache folder "${linkedCacheDir}" is a link. Atomic makes the folders in the base cache itself and doesn't follow a link among them, so it can't tell where the cache would write. Remove the link; Atomic makes the folder again when it needs it.`,
+				);
+			}
+			assert.deepEqual(readdirSync(elsewhere), []);
+		},
+	);
+
+	test.skipIf(!canPlaceFetchedBase)(
+		"refuses a base cache folder that leads through a link to no folder, before it makes or downloads anything",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
+			const { base, store } = await published(sandbox);
+			const root = realpathSync(sandbox.root);
+			const target = join(root, "cache-target");
+			// A link straight to the missing folder, and a link to that link.
+			const direct = join(root, "cache-link");
+			symlinkSync(target, direct);
+			const chained = join(root, "cache-link-to-link");
+			symlinkSync(direct, chained);
+			// Spelled through the links' target, the output is where the cache would keep this base once the links resolve.
+			const output = cachedBaseImagePath(baseCacheDirForStore(target, store.url), base.rawSha256, base.imageFormat);
+			for (const baseCacheDir of [direct, chained]) {
+				await assert.rejects(
+					fetchSnapshotBase({
+						snapshots: { storage: sandbox.storeUrl, baseCacheDir },
+						agentDir: sandbox.agentDir,
+						env: {},
+						output,
+						expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+					}),
+					(error) =>
+						isSnapshotError(error) &&
+						error.code === "invalid-setting" &&
+						error.retryable === false &&
+						error.message ===
+							`The base cache folder "${baseCacheDir}" leads through "${baseCacheDir}", a link that doesn't lead to an existing folder, so Atomic can't tell whether an output is in the base cache. Point "${baseCacheDir}" at an existing folder, or set snapshots.baseCacheDir to a folder that exists.`,
+				);
+			}
+			assert.equal(existsSync(target), false);
+		},
+	);
+
+	test.skipIf(!canPlaceFetchedBase)(
+		"refuses a base cache folder others could change, or a folder of its own in it, before it makes or downloads anything",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
+			const { base, store } = await published(sandbox);
+			const root = realpathSync(sandbox.root);
+			const out = join(root, "out");
+			const fetchWith = (baseCacheDir: string) =>
+				fetchSnapshotBase({
+					snapshots: { storage: sandbox.storeUrl, baseCacheDir },
+					agentDir: sandbox.agentDir,
+					env: {},
+					output: join(out, "b.img"),
+					expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+				});
+			const refused = (message: string) => (error: unknown) =>
+				isSnapshotError(error) &&
+				error.code === "invalid-setting" &&
+				error.retryable === false &&
+				error.message === message;
+			// The cache folder, and the folder for this storage in it, each writable by its group.
+			const shared = join(root, "shared-cache");
+			mkdirSync(shared);
+			chmodSync(shared, 0o775);
+			const sharedStore = join(root, "shared-store-cache");
+			mkdirSync(sharedStore, { mode: 0o755 });
+			chmodSync(sharedStore, 0o755);
+			const storeFolder = baseCacheDirForStore(sharedStore, store.url);
+			mkdirSync(storeFolder);
+			chmodSync(storeFolder, 0o775);
+			for (const [cacheDir, writable] of [
+				[shared, shared],
+				[sharedStore, storeFolder],
+			]) {
+				await assert.rejects(
+					fetchWith(cacheDir),
+					refused(
+						`Other users can rename files in "${writable}" (its group or others can write to it), so Atomic can't vouch for what it writes in the base cache folder "${cacheDir}". Run \`chmod go-w -- '${writable}'\` or use a base cache folder that only you (or root) can change.`,
+					),
+				);
+			}
+			// A cache folder on a file system whose permissions its mode may not show.
+			await assert.rejects(
+				fetchWith(join("/proc", "atomic-base-cache")),
+				refused(
+					'"/proc" is on a file system (type 0x9fa0) whose permissions its mode may not show; Atomic keeps a base cache it vouches for only on ext2, ext3 or ext4, XFS, btrfs, tmpfs, so Atomic can\'t vouch for what it writes in the base cache folder "/proc/atomic-base-cache". Use a base cache folder that only you (or root) can change.',
+				),
+			);
+			// A sticky bit lets a folder above the cache's files be shared, but not the folder holding them: others could add
+			// names to it that the cache then opens.
+			const stickyRoot = join(root, "sticky-cache");
+			mkdirSync(stickyRoot);
+			chmodSync(stickyRoot, 0o1777);
+			const stickyStore = baseCacheDirForStore(stickyRoot, store.url);
+			mkdirSync(stickyStore);
+			chmodSync(stickyStore, 0o1777);
+			await assert.rejects(
+				fetchWith(stickyRoot),
+				refused(
+					`Other users can add files to "${stickyStore}" (its group or others can write to it), so Atomic can't vouch for what it writes in the base cache folder "${stickyRoot}". Run \`chmod go-w -- '${stickyStore}'\` or use a base cache folder that only you (or root) can change.`,
+				),
+			);
+			chmodSync(stickyStore, 0o755);
+			const fetched = await fetchWith(stickyRoot);
+			assert.equal(fetched.alreadyPresent, false);
+			assert.deepEqual([readdirSync(shared), readdirSync(storeFolder)], [[], []]);
+		},
+	);
+
+	test.skipIf(!canPlaceFetchedBase)(
+		"makes the base cache's folders 0700 less the umask, so a umask that lets the group write doesn't refuse them",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
+			const { base, store } = await published(sandbox);
+			const root = realpathSync(sandbox.root);
+			const baseCacheDir = join(root, "fresh-cache");
+			const fetchTo = (output: string) =>
+				fetchSnapshotBase({
+					snapshots: { storage: sandbox.storeUrl, baseCacheDir },
+					agentDir: sandbox.agentDir,
+					env: {},
+					output,
+					expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+				});
+			const previous = process.umask(0o002);
+			try {
+				await fetchTo(join(root, "first", "b.img"));
+				// A second fetch checks the folders the first one made.
+				assert.equal((await fetchTo(join(root, "second", "b.img"))).cacheHit, true);
+			} finally {
+				process.umask(previous);
+			}
+			const modes = [baseCacheDir, baseCacheDirForStore(baseCacheDir, store.url), join(baseCacheDir, ".tmp")].map(
+				(folder) => statSync(folder).mode & 0o7777,
+			);
+			assert.deepEqual(modes, [0o700, 0o700, 0o700]);
+		},
+	);
+
+	test.skipIf(!canPlaceFetchedBase || runsAsRoot)(
+		"keeps an exact copy already at the output without touching the base cache, even one it can't write",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
+			const { base } = await published(sandbox);
+			const root = realpathSync(sandbox.root);
+			const output = join(root, "out", "b.img");
+			await fetchSnapshotBase({
+				...settings(sandbox),
+				output,
+				expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+			});
+			const readOnly = join(root, "read-only");
+			mkdirSync(readOnly);
+			chmodSync(readOnly, 0o555);
+			try {
+				const kept = await fetchSnapshotBase({
+					snapshots: { storage: sandbox.storeUrl, baseCacheDir: join(readOnly, "cache") },
+					agentDir: sandbox.agentDir,
+					env: {},
+					output,
+					expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+				});
+				assert.deepEqual([kept.alreadyPresent, kept.path], [true, output]);
+			} finally {
+				chmodSync(readOnly, 0o755);
+			}
+			assert.deepEqual(readdirSync(readOnly), []);
+		},
+	);
+
+	test.skipIf(!canPlaceFetchedBase || runsAsRoot)(
+		"reports the error it gets making the base cache's own folders as it is, before it downloads anything",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
+			const { base } = await published(sandbox);
+			const root = realpathSync(sandbox.root);
+			const sealed = join(root, "sealed-cache");
+			mkdirSync(sealed);
+			chmodSync(sealed, 0o600);
+			try {
+				await assert.rejects(
+					fetchSnapshotBase({
+						snapshots: { storage: sandbox.storeUrl, baseCacheDir: sealed },
+						agentDir: sandbox.agentDir,
+						env: {},
+						output: join(root, "out", "b.img"),
+						expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+					}),
+					(error) => {
+						const failed = error as NodeJS.ErrnoException;
+						return !isSnapshotError(error) && failed.code === "EACCES" && failed.syscall === "mkdir";
+					},
+				);
+			} finally {
+				chmodSync(sealed, 0o755);
+			}
+			assert.deepEqual([readdirSync(sealed), existsSync(join(root, "out"))], [[], false]);
+		},
+	);
+
+	test.skipIf(!canPlaceFetchedBase)(
+		"a socket at the output, there from the start or put there while a fetch downloads, is refused and kept",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
+			const { base } = await published(sandbox);
+			const out = join(realpathSync(sandbox.root), "out");
+			mkdirSync(out, { mode: 0o755 });
+			chmodSync(out, 0o755);
+			const refused = (output: string) => (error: unknown) =>
+				isSnapshotError(error) &&
+				error.code === "path-collision" &&
+				error.retryable === false &&
+				error.message ===
+					`"${output}" already exists, and Atomic can't read it to check whether it's a read-only copy of base "${base.baseId}"; Atomic never overwrites it. Move it away, or choose another output path.`;
+			const early = join(out, "early.sock");
+			await socketAt(early);
+			await assert.rejects(
+				fetchSnapshotBase({
+					...settings(sandbox),
+					output: early,
+					expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+				}),
+				refused(early),
+			);
+			const late = join(out, "late.sock");
+			const hold = holdFirstDownload();
+			const fetching = fetchSnapshotBase({
+				...settings(sandbox),
+				output: late,
+				expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+			});
+			await hold.reached;
+			await socketAt(late);
+			hold.release();
+			await assert.rejects(fetching, refused(late));
+			assert.deepEqual([lstatSync(early).isSocket(), lstatSync(late).isSocket()], [true, true]);
+			assert.deepEqual(readdirSync(out).sort(), ["early.sock", "late.sock"]);
+		},
+	);
+
+	test.skipIf(!canPlaceFetchedBase)(
+		"a file that isn't the base, put at the output while a fetch downloads, is kept and the fetch refused",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
+			const { base } = await published(sandbox);
+			const output = join(realpathSync(sandbox.root), "out", "b.img");
+			const hold = holdFirstDownload();
+			const fetching = fetchSnapshotBase({
+				...settings(sandbox),
+				output,
+				expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+			});
+			await hold.reached;
+			writeFileSync(output, "another program's file");
+			hold.release();
+			await assert.rejects(
+				fetching,
+				(error) =>
+					isSnapshotError(error) &&
+					error.code === "path-collision" &&
+					error.retryable === false &&
+					error.message ===
+						`"${output}" already exists and is not a read-only copy of base "${base.baseId}"; Atomic never overwrites it.`,
+			);
+			assert.equal(readFileSync(output, "utf8"), "another program's file");
+			assert.deepEqual(readdirSync(dirname(output)), ["b.img"]);
 		},
 	);
 });
