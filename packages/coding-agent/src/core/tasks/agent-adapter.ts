@@ -4,6 +4,7 @@ import { TaskCleanupError, type TaskCleanupPhase } from "./cleanup-error.js";
 import type * as C from "./contracts.js";
 import { trackAdmittedAgentTask } from "./execution-scope.js";
 import { defaultTaskHeartbeatMs, type TaskHeartbeatDelivery, TaskHeartbeatMonitor } from "./heartbeat.js";
+import { bindTaskOwnerView, closeTaskOwnerIdentity, openTaskOwnerIdentity } from "./owner-identity.ts";
 import { cancelPausedOwnerTasks } from "./pause.js";
 import {
 	automaticWaitBudgetMs,
@@ -62,13 +63,6 @@ const outsideAnySession = AsyncLocalStorage.snapshot();
  */
 export const RETURNED_SETTLEMENTS = Symbol.for("atomic.tool-result.returned-settlements.v1");
 
-/**
- * @internal The key of a task owner's identity: an empty object, the same through every extension generation's view of
- * the owner, that the owner lets go when it closes. An extension keys what it keeps for the owner's lifetime by it, in a
- * `WeakMap`, as the subagents extension keeps the latest task each of its children was admitted as.
- */
-export const TASK_OWNER_IDENTITY = Symbol.for("atomic.task-owner.identity.v1");
-
 /** The settlements `result` names under {@link RETURNED_SETTLEMENTS}; none when it names none. */
 export function returnedSettlementsOf(result: object): C.TaskId[] {
 	const taskIds = (result as Record<symbol, unknown>)[RETURNED_SETTLEMENTS];
@@ -124,11 +118,6 @@ export class AgentTaskHost {
 	private readonly heartbeats: TaskHeartbeatMonitor;
 	/** Whether this owner has launched anything; owners that never do pay nothing for heartbeats. */
 	private launched = false;
-	private identity: object | undefined = Object.freeze({});
-	/** See {@link TASK_OWNER_IDENTITY}; undefined once the owner closed. */
-	get [TASK_OWNER_IDENTITY](): object | undefined {
-		return this.identity;
-	}
 	/** Rebinding updates callbacks, never native identity or ownership. */
 	updateBinding(binding: Omit<AgentTaskHostBinding, "scope">): void {
 		this.binding = { ...this.binding, ...binding };
@@ -151,6 +140,7 @@ export class AgentTaskHost {
 
 	constructor(binding: AgentTaskHostBinding) {
 		this.binding = binding;
+		openTaskOwnerIdentity(this);
 		// The native host keeps this binding as long as the owner lives; the heartbeat belongs to whichever session
 		// binds the owner, so it reaches the monitor only through `updateBinding`.
 		const { heartbeat: _heartbeat, ...hostBinding } = binding;
@@ -371,7 +361,7 @@ export class AgentTaskHost {
 	}
 
 	close(cause: C.OwnerCloseCause) {
-		this.identity = undefined;
+		closeTaskOwnerIdentity(this);
 		this.heartbeats.dispose();
 		return this.supervisor.closeTaskOwner(this.owner, cause);
 	}
@@ -465,11 +455,8 @@ export class AgentTaskHost {
 			closeError: checked((phase, failure) => host.closeError(phase, failure)),
 			pauseTasks: checkedAsync(() => host.pauseTasks()),
 			resumeTasks: checked(() => host.resumeTasks()),
-			get [TASK_OWNER_IDENTITY]() {
-				check();
-				return host[TASK_OWNER_IDENTITY];
-			},
 		};
+		bindTaskOwnerView(view, host);
 		return {
 			host: view as unknown as AgentTaskHost,
 			retire: () => {

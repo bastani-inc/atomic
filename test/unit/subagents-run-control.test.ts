@@ -6,9 +6,9 @@ import type { CustomEntry, ExtensionContext, SessionEntry, SessionStore } from "
 import { afterEach, test, vi } from "vitest";
 import type { VerbatimCompactionDetails } from "../../packages/coding-agent/src/core/compaction/compaction-types.js";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
-import { TASK_OWNER_IDENTITY } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
 import { formatTaskCompletion } from "../../packages/coding-agent/src/core/tasks/completion.js";
 import type { Sequence, TaskId } from "../../packages/coding-agent/src/core/tasks/contracts.js";
+import { taskOwnerIdentity } from "../../packages/coding-agent/src/core/tasks/owner-identity.js";
 import { terminalChildAskRefusal } from "../../packages/intercom/recipient-purpose.js";
 import type { PeerResumeOutcome, PeerResumeRequest } from "../../packages/intercom/session-recovery.js";
 import type { AgentConfig } from "../../packages/subagents/src/agents/agents.js";
@@ -3875,8 +3875,53 @@ test("the latest task each child was admitted as goes with its task owner when t
 	const { record, taskId } = await h.launch("wait-owner-retired");
 	await h.call({ action: "quit", id: record.childId });
 	await settled(h, taskId);
-	tracked.track(h.host[TASK_OWNER_IDENTITY] as object);
+	tracked.track(taskOwnerIdentity(h.host) as object);
 	await h.closeOwnerAndReopen("session-close");
 	for (let round = 0; round < 20 && tracked.collected() < tracked.created; round++) await collectGarbage();
 	assert.deepEqual(tracked.uncollected(), [], "nothing keeps the closed owner's admissions reachable");
+});
+
+test("a wait by the ids of a child whose only task was evicted before its first record was saved reports the eviction", async () => {
+	const h = harness();
+	// Hold the owner's record saves: the child's first record is still on its way when the task host evicts its task.
+	const writing = Promise.withResolvers<void>();
+	const save = Promise.withResolvers<void>();
+	const sink = createSubagentChildRecordSink(
+		{
+			async appendEntry(type, data) {
+				writing.resolve();
+				await save.promise;
+				await h.sessionManager.appendCustomEntry(type, data);
+			},
+		},
+		h.ctx,
+	);
+	sink.record({ runId: "wait-unsaved-sibling", index: 0, agent: "worker", state: "running", cwd: h.cwd });
+	await writing.promise;
+	try {
+		const taskId = await h.admit("wait-unsaved", undefined, { intercomSessionName: "wait-unsaved-peer" });
+		const ids = ["wait-unsaved:0", "wait-unsaved-peer", "wait-unsaved"];
+		assert.equal(h.latest(ids[0] as string), undefined, "no record of the child is saved");
+		await h.host.cancelTask(taskId, "user");
+		await settled(h, taskId);
+		const evicted = {
+			ok: false as const,
+			error: { code: "TaskEvicted" as const, message: `Task ${taskId} was evicted` },
+		};
+		const resolveTask = h.host.resolveTask.bind(h.host);
+		const waitForTask = h.host.waitForTask.bind(h.host);
+		vi.spyOn(h.host, "resolveTask").mockImplementation((id) => (id === taskId ? evicted : resolveTask(id)));
+		vi.spyOn(h.host, "waitForTask").mockImplementation((id, ...rest) =>
+			id === taskId ? Promise.resolve(evicted) : waitForTask(id, ...rest),
+		);
+
+		// Its child id, Intercom name and the run that launched only it each name it.
+		for (const id of ids) {
+			const waited = await h.call({ action: "wait", id, budgetMs: 0 });
+			assert.equal(waited.isError, true, id);
+			assert.equal(text(waited), JSON.stringify(evicted.error), id);
+		}
+	} finally {
+		save.resolve();
+	}
 });

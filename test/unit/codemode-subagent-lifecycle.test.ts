@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { Type } from "typebox";
 import { test, vi } from "vitest";
+import { installBuiltinTaskOwnerIdentity } from "../../packages/coding-agent/src/core/extensions/builtin-subagent-task-owner.js";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
 import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
 import { createCodemodeExtension } from "../../packages/coding-agent/src/extensions/codemode/index.js";
@@ -312,7 +313,14 @@ test("a finished child's notice and its wait results name the call that resumes 
 test("a script waits for its child by the child id and Intercom name its launch returns, as by its task id", async () => {
 	release = Promise.withResolvers<void>();
 	const h = await createHarness({
-		extensionFactories: [createCodemodeExtension(), registerSubagentExtension],
+		extensionFactories: [
+			createCodemodeExtension(),
+			// Loaded as Atomic loads the shipped extension, which it gives how to find a task owner's identity.
+			(api) => {
+				installBuiltinTaskOwnerIdentity(api);
+				return registerSubagentExtension(api);
+			},
+		],
 		initialActiveToolNames: ["codemode", "subagent"],
 	});
 	try {

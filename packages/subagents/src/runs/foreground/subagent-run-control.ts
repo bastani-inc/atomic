@@ -27,7 +27,7 @@ import {
 	beginReleasedChildStop,
 	isReleasedChildStopPending,
 	isReleasedChildWakeActive,
-	latestSubagentAdmission,
+	latestSubagentAdmissions,
 	ReleasedChildResumeInterruptedError,
 	ReleasedChildResumeRunningError,
 	releasedChildWakeDecided,
@@ -1398,8 +1398,8 @@ export function unknownSubagentWaitTarget(id: string | undefined): string {
  * The task a `wait` for `id` observes: `id` itself when the task host knows it, else the latest task of the child this
  * session launched that `id` names as `status` and `resume` take it (child id, Intercom name, the path `status` lists it
  * under, or a run that launched only that child). The latest task this task owner admitted for the child is that task,
- * settled or evicted since: a resumed attempt can finish before its record is saved, and no record an earlier process or
- * task owner saved is newer, whatever task number it reused. Otherwise the task the child's records saved is, only while
+ * settled or evicted since, also before the child's first record is saved: a resumed attempt can finish before its record
+ * is saved, and no record an earlier process or task owner saved is newer, whatever task number it reused. Otherwise the task the child's records saved is, only while
  * this task host keeps it as that child's attempt: task numbers restart in each process, so a saved one can name another
  * child's task here, kept or evicted. A task id stays that exact task: one this session's records gave a child, which this
  * task host no longer knows (as after a reopen), is not taken for the child, and says how to wait for the child instead. A
@@ -1424,12 +1424,13 @@ export function subagentWaitTaskId(ctx: ExtensionContext, rawId: string): string
 	}
 	const owner = subagentChildOwner(ctx).sessionId;
 	const admitted = liveResumeAdmissions(ctx, owner, true);
+	// This owner's latest admission of each child names it by its ids too, evicted or not yet saved, and no record an
+	// earlier owner saved names a newer task, whatever number it reused.
+	if (host !== undefined)
+		for (const child of latestSubagentAdmissions(host, owner)) admitted.set(child.childId, child);
 	const found = resolveRecord<OwnedChild | AdmittedSubagentChild>(owned, id, admitted);
 	if (typeof found === "string") return { error: found };
 	if (found === undefined) return id;
-	// No record an earlier owner saved names a newer task, whatever number it reused, and a save can lag its admission.
-	const latest = host === undefined ? undefined : latestSubagentAdmission(host, owner, found.childId);
-	if (latest !== undefined) return latest;
 	if ("ownerSessionId" in found) return found.taskId;
 	// A saved task number can name another child's task here: it is the child's only as an attempt this host keeps of it.
 	if (found.taskId !== undefined && attemptKeptHere(host, owner, found.childId, found.taskId)) return found.taskId;

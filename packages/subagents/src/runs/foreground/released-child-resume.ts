@@ -33,19 +33,28 @@ const state = processState[RESUME_STATE] ?? newResumeState();
 processState[RESUME_STATE] = state;
 const { dispatchers, waiters, untaken, active, pendingStops, relaunches, checking, admissions } = state;
 
-const TASK_OWNER_IDENTITY = Symbol.for("atomic.task-owner.identity.v1");
+const OWNER_IDENTITY = Symbol.for("atomic.subagents/task-owner-identity@1");
+type OwnerIdentityOf = (host: object) => object | undefined;
 
-/** The identity of the task owner `host` acts for: the same through a reload, and undefined once the owner closed. */
-function taskOwnerIdentity(host: object): object | undefined {
-	return (host as { readonly [TASK_OWNER_IDENTITY]?: object })[TASK_OWNER_IDENTITY];
+// The latest admission of each child, by the identity of the task owner that admitted it and by wake key: an owner keeps
+// its children's through a reload and the eviction of every task of theirs, and they go with its identity when it closes.
+// Atomic gives the shipped extension how to find an owner's identity; loaded any other way, it keeps none.
+function newLatestAdmissionState() {
+	return {
+		identityOf: undefined as OwnerIdentityOf | undefined,
+		byOwner: new WeakMap<object, Map<string, AdmittedSubagentChild>>(),
+	};
 }
-
-// The task each child was last admitted as, by task owner identity and wake key: an owner keeps its children's entries
-// through a reload and the eviction of every task of theirs, and they go with its identity when it closes.
 const LATEST_ADMISSIONS = Symbol.for("@bastani/subagents/latest-admissions@1");
-const latestState = globalThis as { [LATEST_ADMISSIONS]?: WeakMap<object, Map<string, string>> };
-const latestAdmissions = latestState[LATEST_ADMISSIONS] ?? new WeakMap<object, Map<string, string>>();
+const latestState = globalThis as { [LATEST_ADMISSIONS]?: ReturnType<typeof newLatestAdmissionState> };
+const latestAdmissions = latestState[LATEST_ADMISSIONS] ?? newLatestAdmissionState();
 latestState[LATEST_ADMISSIONS] = latestAdmissions;
+
+/** Take, from the API Atomic gave the shipped extension, how to find the identity of a task host's owner. */
+export function bindTaskOwnerIdentity(api: object): void {
+	const identityOf = (api as { readonly [OWNER_IDENTITY]?: OwnerIdentityOf })[OWNER_IDENTITY];
+	if (typeof identityOf === "function") latestAdmissions.identityOf = identityOf;
+}
 
 export function bindResumeDispatcher(owner: string, dispatcher: AgentWakeDispatcher): () => void {
 	const binding = { dispatcher };
@@ -250,11 +259,11 @@ export function recordSubagentAdmission(handle: object, child: AdmittedSubagentC
 	admissions.set(handle, child);
 	const { childId, taskId } = child;
 	const key = subagentWakeKey(child.ownerSessionId, childId);
-	const identity = taskHost && taskOwnerIdentity(taskHost);
+	const identity = taskHost && latestAdmissions.identityOf?.(taskHost);
 	if (identity !== undefined) {
-		const latest = latestAdmissions.get(identity) ?? new Map<string, string>();
-		latestAdmissions.set(identity, latest);
-		latest.set(key, taskId);
+		const latest = latestAdmissions.byOwner.get(identity) ?? new Map<string, AdmittedSubagentChild>();
+		latestAdmissions.byOwner.set(identity, latest);
+		latest.set(key, child);
 	}
 	for (const running of checking.get(key) ?? []) running(taskId);
 	for (const [id, queuedOn] of untaken) {
@@ -268,14 +277,14 @@ export function recordSubagentAdmission(handle: object, child: AdmittedSubagentC
 }
 
 /**
- * The task the owner of `taskHost` last admitted `childId` of `ownerSessionId` as, also once it evicted that task, while
- * the owner lives. Task numbers restart in each process: no record an earlier owner saved names a newer task.
+ * The latest admission of each child of `ownerSessionId` by the owner of `taskHost`, also once it evicted that task and
+ * before the child's first record is saved, while the owner lives. Task numbers restart in each process: no record an
+ * earlier owner saved names a newer task.
  */
-export function latestSubagentAdmission(taskHost: object, ownerSessionId: string, childId: string): string | undefined {
-	const identity = taskOwnerIdentity(taskHost);
-	return identity === undefined
-		? undefined
-		: latestAdmissions.get(identity)?.get(subagentWakeKey(ownerSessionId, childId));
+export function latestSubagentAdmissions(taskHost: object, ownerSessionId: string): AdmittedSubagentChild[] {
+	const identity = latestAdmissions.identityOf?.(taskHost);
+	const latest = identity === undefined ? undefined : latestAdmissions.byOwner.get(identity);
+	return [...(latest?.values() ?? [])].filter((child) => child.ownerSessionId === ownerSessionId);
 }
 
 export function settleResumeWake(id: string, outcome: SubagentChildRestoreOutcome): void {

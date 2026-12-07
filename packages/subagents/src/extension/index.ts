@@ -37,6 +37,7 @@ import {
 	SUBAGENT_LATE_TOOL_RESULT_TYPE,
 } from "../runs/foreground/late-tool-result-notice.js";
 import registerSubagentNotify, { type SubagentNotifyDetails } from "../runs/foreground/notify.js";
+import { bindTaskOwnerIdentity } from "../runs/foreground/released-child-resume.js";
 import { bindReleasedChildWakes } from "../runs/foreground/released-child-wakes.js";
 import { renderResumeNote, SUBAGENT_RESUME_NOTE_TYPE } from "../runs/foreground/resume-note.js";
 import { bindSubagentChildCards } from "../runs/foreground/subagent-child-card-state.js";
@@ -261,6 +262,7 @@ class SubagentControlNoticeComponent implements Component {
 
 export default function registerSubagentExtension(atomic: ExtensionAPI): void {
 	const lifecycle = beginApiLifecycle(atomic);
+	bindTaskOwnerIdentity(atomic);
 	const registrationFailureCleanups: Array<() => void> = [];
 	let runtimeCleanupInstalled = false;
 	try {
