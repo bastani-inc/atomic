@@ -2,7 +2,7 @@
 // and a pull request in security review scope also needs a clean security verdict on that head.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { decide, subject } from "./exact-head-approvals.mjs";
+import { changedPaths, decide, subject } from "./exact-head-approvals.mjs";
 
 const HEAD = "a".repeat(40);
 const OLD = "b".repeat(40);
@@ -102,12 +102,26 @@ test("a merge queue run checks the pull request its queue branch names, at that 
 	assert.deepEqual(subject("merge_group", { merge_group: { head_ref: ref, base_sha: OLD } }), {
 		number: 7387,
 		head: null,
+		base: OLD,
 	});
-	assert.deepEqual(subject("pull_request", { pull_request: { number: 7, head: { sha: HEAD } } }), {
+	assert.deepEqual(subject("pull_request", { pull_request: { number: 7, head: { sha: HEAD }, base: { sha: OLD } } }), {
 		number: 7,
 		head: HEAD,
+		base: OLD,
 	});
-	assert.throws(() => subject("merge_group", { merge_group: { head_ref: "refs/heads/main" } }));
+	assert.throws(() => subject("merge_group", { merge_group: { head_ref: "refs/heads/main", base_sha: OLD } }));
+	assert.throws(() => subject("merge_group", { merge_group: { head_ref: ref } }), /merge queue base/u);
+});
+
+test("the changed files come from a comparison of two commits, and a list that may be cut short is no list", () => {
+	assert.deepEqual(
+		changedPaths([{ filename: "docs/ci.md" }, { filename: "ci/x.yml", previous_filename: ".github/x.yml" }]),
+		["docs/ci.md", "ci/x.yml", ".github/x.yml"],
+	);
+	const many = (n) => Array.from({ length: n }, (_, i) => ({ filename: `src/f${i}.ts` }));
+	assert.equal(changedPaths(many(299))?.length, 299);
+	assert.equal(changedPaths(many(300)), null, "a comparison lists at most 300 files");
+	assert.equal(changedPaths(undefined), null);
 });
 
 test("a pull request that changes a file under .github/ needs a clean security verdict on the exact head", () => {

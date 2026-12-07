@@ -83,9 +83,10 @@ export function decide({ head, labels, reviews, files = [] }) {
 }
 
 /**
- * The pull request this run is about, and the head commit to check, from the event GitHub sent. For a merge queue entry
- * the head is null: the SHA that ends a queue branch name is the base commit the entry was built on, so the caller
- * checks the pull request's current head (the queue removes an entry whose pull request gets a new head).
+ * The pull request this run is about, the head commit to check and the base to compare it with, from the event GitHub
+ * sent. For a merge queue entry the head is null: the SHA that ends a queue branch name is the base commit the entry was
+ * built on, so the caller checks the pull request's current head (the queue removes an entry whose pull request gets a
+ * new head).
  */
 export function subject(eventName, event) {
 	if (eventName === "merge_group") {
@@ -93,9 +94,23 @@ export function subject(eventName, event) {
 			event.merge_group?.head_ref ?? "",
 		);
 		if (!match) throw new Error(`unexpected merge queue ref: ${event.merge_group?.head_ref}`);
-		return { number: Number(match[1]), head: null };
+		const base = event.merge_group.base_sha;
+		if (!/^[0-9a-f]{40}$/u.test(base ?? "")) throw new Error(`unexpected merge queue base: ${base}`);
+		return { number: Number(match[1]), head: null, base };
 	}
-	return { number: event.pull_request.number, head: event.pull_request.head.sha };
+	return { number: event.pull_request.number, head: event.pull_request.head.sha, base: event.pull_request.base.sha };
+}
+
+/** A comparison of two commits lists at most this many changed files. */
+export const COMPARE_FILE_LIMIT = 300;
+
+/**
+ * Every path a comparison of two commits changes (both paths of a rename), or null when the list may be cut short.
+ * @param {Array<{ filename: string, previous_filename?: string }> | undefined} files the comparison's `files`
+ */
+export function changedPaths(files) {
+	if (!Array.isArray(files) || files.length >= COMPARE_FILE_LIMIT) return null;
+	return files.flatMap((file) => (file.previous_filename ? [file.filename, file.previous_filename] : [file.filename]));
 }
 
 async function github(path, token) {
@@ -118,28 +133,27 @@ async function main() {
 		GH_TOKEN: token,
 	} = process.env;
 	const event = JSON.parse(await (await import("node:fs/promises")).readFile(eventPath, "utf8"));
-	const { number, head: eventHead } = subject(eventName, event);
-	const paged = async (path) => {
-		const all = [];
-		for (let page = 1; ; page += 1) {
-			const batch = await github(`${path}?per_page=100&page=${page}`, token);
-			all.push(...batch);
-			if (batch.length < 100) return all;
-		}
-	};
-	const reviews = await paged(`/repos/${repo}/pulls/${number}/reviews`);
-	const listed = await paged(`/repos/${repo}/pulls/${number}/files`);
+	const { number, head: eventHead, base } = subject(eventName, event);
+	const reviews = [];
+	for (let page = 1; ; page += 1) {
+		const batch = await github(`/repos/${repo}/pulls/${number}/reviews?per_page=100&page=${page}`, token);
+		reviews.push(...batch);
+		if (batch.length < 100) break;
+	}
 	const pull = await github(`/repos/${repo}/pulls/${number}`, token);
-	// GitHub lists at most 3000 changed files.
-	const files =
-		listed.length < pull.changed_files
-			? null
-			: listed.flatMap((file) =>
-					file.previous_filename ? [file.filename, file.previous_filename] : [file.filename],
-				);
 	const head = eventHead ?? pull.head.sha;
+	// The changed files of exactly this head: a comparison of two commits, not the pull request's current file list,
+	// which a push can change while this runs.
+	const comparison = await github(`/repos/${repo}/compare/${base}...${head}`, token);
 	const labels = (pull.labels ?? []).map((label) => label.name);
-	const result = decide({ head, labels, reviews, files });
+	const result = decide({ head, labels, reviews, files: changedPaths(comparison.files) });
+	if (eventHead === null) {
+		const now = (await github(`/repos/${repo}/pulls/${number}`, token)).head.sha;
+		if (now !== head) {
+			result.ok = false;
+			result.reasons.push(`the head moved from ${head.slice(0, 10)} to ${now.slice(0, 10)} while it was checked`);
+		}
+	}
 	const summary = result.ok
 		? `#${number} is approved at its exact head ${head}${result.securityScope ? ", with a clean security review there" : ""}.`
 		: `#${number} at ${head} is not approved at its exact head:\n${result.reasons.map((reason) => `- ${reason}`).join("\n")}`;
