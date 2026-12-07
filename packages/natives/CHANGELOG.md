@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-07
+
+### Fixed
+
+- The musl build of the native module no longer needs a `renameat2` function from the C library: the worktree folder handles call `renameat2` through `syscall`, so the module loads on Alpine Linux with musl 1.2.5 and other musl versions ([#7880](https://github.com/bastani-inc/atomic/pull/7880))
+
 ## [0.11.0] - 2026-12-07
 
 ### Added
