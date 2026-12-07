@@ -357,6 +357,8 @@ type SlotClaim = {
 	started: boolean;
 	/** The owner's session reloaded before this command started: it never starts (see `retireUnstartedCommands`). */
 	retired: boolean;
+	/** It has no terminal, so its input ends as it starts (see `#endInput`). */
+	readonly pipe: boolean;
 	task?: TaskLease;
 	/** Starts a deferred command, through the supervisor that launched it. */
 	readonly start: () => void;
@@ -395,6 +397,8 @@ type TaskState = {
 	finishing?: boolean;
 	directoryOnly?: boolean;
 	kind?: "command";
+	/** A command without a terminal: it takes no input (see `#endInput`). */
+	pipe?: true;
 	execution?: Promise<C.Result<C.Cleanup, C.ReportError>>;
 	transcript?: TaskTranscriptSource;
 
@@ -478,6 +482,10 @@ export function dispatchCommandSlots(): void {
 
 /** Why a launch that the owning session's reload overtook started nothing. */
 const RELOADED_BEFORE_START = "the session reloaded before this command started; run it again once the reload is done";
+
+/** Why a command without a terminal takes no input. */
+const PIPE_COMMAND_INPUT =
+	"this command has no terminal, so its input ended when it started; run it with pty: true to type into it";
 
 /** How often a started command is looked at for its process group, which a permit binds. */
 const PROCESS_GROUP_POLL_MS = 10;
@@ -1900,6 +1908,7 @@ export class TaskSupervisor {
 			released: false,
 			started: false,
 			retired: false,
+			pipe: intent.terminal.kind === "pipe",
 			start: () => {
 				this.#startQueuedCommand(claim).catch(() => endCommandClaim(claim));
 			},
@@ -1930,6 +1939,7 @@ export class TaskSupervisor {
 				return;
 			started = true;
 			claim.started = true;
+			if (claim.pipe) this.#endInput(taskState.native);
 			// Its run, not its wait in the queue, is what its notice times.
 			if (!state.closing.signal.aborted) state.launches.launchedAt.set(claim.operation, Date.now());
 			if (!held) return;
@@ -1951,6 +1961,16 @@ export class TaskSupervisor {
 				endCommandClaim(claim);
 			}
 		}
+	}
+	/**
+	 * A command without a terminal reads the end of its input as it starts, as from /dev/null: nothing types into it, and a
+	 * read that waited would hold its shell-command slot until its timeout, or for good without one. Asked for only once
+	 * its start is: the native write waits for the process, so one asked for while it is queued would hold a thread.
+	 */
+	#endInput(task: native.TaskLease): void {
+		const stdin = this.#native.taskStdin(task);
+		if (stdin.ok)
+			void this.#native.writeTaskInput(stdin.value, crypto.randomUUID(), { kind: "eof" }).catch(() => undefined);
 	}
 	/**
 	 * Binds a released command's process group to its permit once its process exists, which can be a moment after its
@@ -2085,6 +2105,7 @@ export class TaskSupervisor {
 			}
 			const admitted = mapped(started, (lease) => lease, startErrors);
 			if (!admitted.ok) return admitted;
+			if (!deferred && claim.pipe) this.#endInput(admitted.value);
 			const ref = this.#native.taskReference(admitted.value);
 			if (!ref.ok) throw new Error(ref.error.message);
 			const id = ref.value.taskId as C.TaskId;
@@ -2105,6 +2126,7 @@ export class TaskSupervisor {
 				operation,
 				controller: new AbortController(),
 				kind: "command",
+				...(claim.pipe ? { pipe: true as const } : {}),
 				statuses: new Map(),
 				statusListeners: new Set(),
 			});
@@ -2174,6 +2196,7 @@ export class TaskSupervisor {
 		await Promise.all([...this.#owner(owner).commandAdmissions]);
 	}
 	taskStdin(task: TaskLease): C.Result<StdinLease, C.InputError> {
+		if (this.#task(task).pipe) return { ok: false, error: { code: "StdinClosed", message: PIPE_COMMAND_INPUT } };
 		const { taskId } = this.#task(task).ref;
 		const stdin = mapped(
 			this.#native.taskStdin(this.#task(task).native),
