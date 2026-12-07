@@ -21,6 +21,7 @@ import { afterEach, describe, test } from "vitest";
 import {
 	cloneImageReflinkOrCopy,
 	fdatasyncFile,
+	probeQuickImageCopy,
 	runCommandAsync,
 	withQuiescedImage,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
@@ -359,9 +360,11 @@ describe.skipIf(process.platform !== "linux")("copying an image where no quick c
 		process.env.PATH = savedPath;
 	});
 
-	test("copies it byte by byte, keeping its holes, when cp fails after starting the copy, and closes the copy", async () => {
+	test("copies it byte by byte, keeping its holes, when cp fails after starting the copy, and closes the copy", async (context) => {
 		const dir = realpathSync(mkdtempSync(join(tmpdir(), "atomic-clone-fallback-")));
 		tempDirs.push(dir);
+		// Where the temporary folder makes quick copies, the copy never gets to cp.
+		if ((await probeQuickImageCopy(dir)).supported) context.skip();
 		// A cp that leaves a part of the copy behind and fails, as one stopped by a full disk does.
 		const bin = join(dir, "bin");
 		mkdirSync(bin);
