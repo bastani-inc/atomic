@@ -84,56 +84,64 @@ function frames(socket: net.Socket): Frame[] {
 	return received;
 }
 
+/**
+ * A broker started from source with `storage` as ATOMIC_STORAGE, its reads of the store's code slowed: started once it
+ * answers, after its read of that code was checked to come before its socket lock and pid file.
+ */
+async function startedSlowly(storage?: string): Promise<{ root: string; log: string; socket: net.Socket }> {
+	// Short root: a Unix socket path must fit in about 104 bytes.
+	const root = mkdtempSync(join(tmpdir(), "icsc-"));
+	roots.push(root);
+	const agentDir = join(root, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	const log = join(root, "store-reads.log");
+	writeFileSync(log, "");
+	const fixture = new IntercomBrokerFixture(agentDir);
+	fixtures.push(fixture);
+	const broker: ChildProcess = spawn(
+		process.execPath,
+		["--import", slowStoreRead(root, log), getJitiCliPath(extensionDir), join(extensionDir, "broker/broker.ts")],
+		{
+			env: {
+				...process.env,
+				ATOMIC_CODING_AGENT_DIR: agentDir,
+				PI_CODING_AGENT_DIR: undefined,
+				ATOMIC_STORAGE: storage,
+			},
+			stdio: "ignore",
+		},
+	);
+	fixture.trackBroker(broker);
+	// While it reads the store's code, it holds nothing a broker starting next would take as this one's.
+	await vi.waitFor(() => assert.equal(readFileSync(log, "utf8"), "reading\n"), {
+		timeout: BROKER_WAIT_MS,
+		interval: 5,
+	});
+	assert.equal(existsSync(getBrokerPidPath(agentDir)), false, "no pid file is written before the read");
+	assert.equal(
+		existsSync(getBrokerSocketReplacementLockPath(agentDir)),
+		false,
+		"the socket lock is not taken before the read",
+	);
+	const socketPath = getBrokerSocketPath(process.platform, agentDir);
+	const socket = await vi.waitFor(
+		async () => {
+			fixture.assertRunning();
+			return connected(socketPath);
+		},
+		{ timeout: BROKER_WAIT_MS, interval: 20 },
+	);
+	fixture.onCleanup(() => {
+		socket.destroy();
+	});
+	assert.equal(readFileSync(log, "utf8"), "reading\nread\n", "the broker read the store's code before it answered");
+	return { root, log, socket };
+}
+
 test(
 	"a broker run from source has read its wake queue's code before it answers, so its first registration doesn't wait for that read",
 	async () => {
-		// Short root: a Unix socket path must fit in about 104 bytes.
-		const root = mkdtempSync(join(tmpdir(), "icsc-"));
-		roots.push(root);
-		const agentDir = join(root, "agent");
-		mkdirSync(agentDir, { recursive: true });
-		const log = join(root, "store-reads.log");
-		writeFileSync(log, "");
-		const fixture = new IntercomBrokerFixture(agentDir);
-		fixtures.push(fixture);
-		const broker: ChildProcess = spawn(
-			process.execPath,
-			["--import", slowStoreRead(root, log), getJitiCliPath(extensionDir), join(extensionDir, "broker/broker.ts")],
-			{
-				env: {
-					...process.env,
-					ATOMIC_CODING_AGENT_DIR: agentDir,
-					PI_CODING_AGENT_DIR: undefined,
-					ATOMIC_STORAGE: undefined,
-				},
-				stdio: "ignore",
-			},
-		);
-		fixture.trackBroker(broker);
-		// While it reads the store's code, it holds nothing a broker starting next would take as this one's.
-		await vi.waitFor(() => assert.equal(readFileSync(log, "utf8"), "reading\n"), {
-			timeout: BROKER_WAIT_MS,
-			interval: 5,
-		});
-		assert.equal(existsSync(getBrokerPidPath(agentDir)), false, "no pid file is written before the read");
-		assert.equal(
-			existsSync(getBrokerSocketReplacementLockPath(agentDir)),
-			false,
-			"the socket lock is not taken before the read",
-		);
-		const socketPath = getBrokerSocketPath(process.platform, agentDir);
-		const socket = await vi.waitFor(
-			async () => {
-				fixture.assertRunning();
-				return connected(socketPath);
-			},
-			{ timeout: BROKER_WAIT_MS, interval: 20 },
-		);
-		fixture.onCleanup(() => {
-			socket.destroy();
-		});
-		assert.equal(readFileSync(log, "utf8"), "reading\nread\n", "the broker read the store's code before it answered");
-
+		const { root, log, socket } = await startedSlowly();
 		const received = frames(socket);
 		const now = Date.now();
 		const registering = performance.now();
@@ -158,6 +166,14 @@ test(
 			`registered ${Math.round(registeredMs)} ms after it was sent: it waited for the store's code to be read`,
 		);
 		assert.equal(readFileSync(log, "utf8"), "reading\nread\n", "the store's code was read once");
+	},
+	SCENARIO_TIMEOUT_MS,
+);
+
+test(
+	"a broker run from source with shared storage has read the shared stores' code before it answers",
+	async () => {
+		await startedSlowly(JSON.stringify({ path: "shared.sqlite", prefix: "shared_" }));
 	},
 	SCENARIO_TIMEOUT_MS,
 );
