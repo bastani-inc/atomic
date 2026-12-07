@@ -110,8 +110,9 @@ describe("a rollback over unsaved changes of a worktree at the head", () => {
 		assert.equal(byGen.conflict, undefined);
 		assert.equal(
 			byGen.message,
-			`"${env.mountA}" already holds generation 2 of chain "${CHAIN}", and it has unsaved changes; nothing was restored. ` +
-				`Run \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(env.mountA)}\` to keep them on a new chain, ` +
+			`"${env.mountA}" already holds generation 2 of chain "${CHAIN}", and it has unsaved changes; nothing was restored, ` +
+				`and its files are as they were. Run \`atomic snapshots save --worktree ${quoteShellWord(env.mountA)}\` to keep ` +
+				`them in this chain, \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(env.mountA)}\` to keep them on a new chain, ` +
 				`or \`atomic snapshots rollback --chain ${CHAIN} --generation 2 --worktree ${quoteShellWord(env.mountA)} --force\` ` +
 				"(force: true) to discard them and restore generation 2.",
 		);
@@ -123,8 +124,9 @@ describe("a rollback over unsaved changes of a worktree at the head", () => {
 		assert.equal(bySnap.conflict, undefined);
 		assert.equal(
 			bySnap.message,
-			`"${env.mountA}" already holds generation 2 of chain "${CHAIN}", and it has unsaved changes; nothing was restored. ` +
-				`Run \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(env.mountA)}\` to keep them on a new chain, ` +
+			`"${env.mountA}" already holds generation 2 of chain "${CHAIN}", and it has unsaved changes; nothing was restored, ` +
+				`and its files are as they were. Run \`atomic snapshots save --worktree ${quoteShellWord(env.mountA)}\` to keep ` +
+				`them in this chain, \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(env.mountA)}\` to keep them on a new chain, ` +
 				`or \`atomic snapshots rollback --chain ${CHAIN} --snapshot ${env.generation2} --worktree ${quoteShellWord(env.mountA)} --force\` ` +
 				"(force: true) to discard them and restore generation 2.",
 		);

@@ -303,8 +303,8 @@ describe("chain history helpers", () => {
 		const base = { chain: "c1", worktree: "/work/wt", headGeneration: 5, expectedGeneration: 3 };
 		const tail =
 			'Your local changes are untouched in this worktree and were not saved to "c1". ' +
-			"Run `atomic snapshots fork --new-chain` to save this worktree as generation 1 of a new chain, " +
-			"or move your local changes aside and run `atomic snapshots restore` to switch to generation 5.";
+			"Run `atomic snapshots fork --new-chain --worktree /work/wt` to save this worktree as generation 1 of a new chain, " +
+			"or move your local changes aside and run `atomic snapshots restore --chain c1 --into /work/wt` to switch to generation 5.";
 		const why = "another save, restore or rollback of the chain, on this machine or another, moved the head since.";
 		assert.equal(
 			formatHeadAdvancedMessage({ ...base, headUpdatedAt: "2026-01-02T03:04:05Z" }),

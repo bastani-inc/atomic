@@ -32,6 +32,7 @@ import {
 	snapshotHead,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { pendingSaveMarkerPath } from "../../packages/coding-agent/src/core/snapshots/markers.js";
+import { quoteShellWord } from "../../packages/coding-agent/src/utils/shell-word.ts";
 import {
 	BLOCK,
 	createMockMount,
@@ -166,10 +167,11 @@ function onceBefore(path: string, step: () => void): (seen: string) => void {
 	};
 }
 
-const HEAD_ADVICE =
+/** The advice for a chain whose head can't be used, to save the files of `worktree`, which still has them. */
+const headAdvice = (worktree: string): string =>
 	"This is the chain's head, and its earlier generations are listed only in it, so none of them can be restored through " +
-	"this chain. From a worktree that still has the files, save them as a new chain with `atomic snapshots save --new-chain` " +
-	"(or `atomic snapshots fork --new-chain`), or start over with `--chain <new id>`.";
+	`this chain. Save this worktree's files as a new chain with \`atomic snapshots save --new-chain --worktree ${quoteShellWord(worktree)}\` ` +
+	`(or \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(worktree)}\`), or start over with \`--chain <new id>\`.`;
 
 describe("a save whose head manifest is gone from storage", () => {
 	test("reports the head missing when the head is gone too", async () => {
@@ -245,7 +247,7 @@ describe("a save whose head manifest is gone from storage", () => {
 		assert.equal(
 			refused.error.message,
 			`Generation 1 of chain "${CHAIN}" (snapshot "${env.gen1.snapshotId}") cannot be used: its manifest is missing ` +
-				`from storage. ${HEAD_ADVICE}`,
+				`from storage. ${headAdvice(env.mountA)}`,
 		);
 	});
 
@@ -257,7 +259,7 @@ describe("a save whose head manifest is gone from storage", () => {
 		assert.equal(
 			report.error.message,
 			`Generation 1 of chain "${CHAIN}" (snapshot "${env.gen1.snapshotId}") cannot be used: its manifest is missing ` +
-				`from storage. ${HEAD_ADVICE}`,
+				`from storage. ${headAdvice(env.mountA)}`,
 		);
 	});
 });

@@ -1007,7 +1007,7 @@ describe("atomic snapshots status", () => {
 		const behindText = await cli(ws, ["status"], { env });
 		assert.ok(
 			behindText.out.includes(
-				`Warning: this worktree is behind the store head (local generation 1, store head generation 2 updated ${behindInfo.headUpdatedAt}). Run \`${APP_NAME} snapshots restore\` to pull the newer head, or \`${APP_NAME} snapshots fork --new-chain\` to keep local work separately.`,
+				`Warning: this worktree is behind the store head (local generation 1, store head generation 2 updated ${behindInfo.headUpdatedAt}). Run \`${APP_NAME} snapshots restore --chain c1 --into ${quoteShellWord(ws.cwd)}\` to pull the newer head, or \`${APP_NAME} snapshots fork --new-chain --worktree ${quoteShellWord(ws.cwd)}\` to keep local work separately.`,
 			),
 			behindText.out.join("\n"),
 		);
@@ -1290,6 +1290,50 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 		const rolled = await cli(ws, ["rollback", "--generation", "1", "--worktree", ws.cwd, "--force"], { env });
 		assert.equal(rolled.code, 0, rolled.err.join("\n"));
 		assert.deepEqual(await generations(), [1, 2, 3]);
+	});
+
+	test("a save another worktree moved the head past names the folder in the fork it suggests, which runs from the folder above", async () => {
+		const ws = newWorkspace("atomic-cli-head-moved-", { forMountHelper: true });
+		const helper = await startMountHelper(ws);
+		const env = {
+			...ws.env,
+			ATOMIC_SNAPSHOTS: "1",
+			ATOMIC_SNAPSHOTS_STORAGE: ws.storageUrl,
+			ATOMIC_SNAPSHOTS_MOUNT_HELPER: helper.path,
+		};
+		const a = await initWorktree(ws, ws.cwd, "c1", helper);
+		writeImageBlock(a.imagePath, 4096 * 2, 0x81);
+		assert.equal((await cli(ws, ["save"], { env })).code, 0);
+		const cwdB = ws.worktree("wt-b");
+		const restored = await cli(ws, ["restore", "--json", "--chain", "c1"], { cwd: cwdB, env });
+		writeImageBlock(json<{ imagePath: string }>(restored).imagePath, 4096 * 5, 0x82);
+		assert.equal((await cli(ws, ["save"], { cwd: cwdB, env })).code, 0);
+		writeImageBlock(a.imagePath, 4096 * 6, 0x83);
+
+		// Run from the folder above the worktree, as a person who names it with --worktree does.
+		const above = ws.slotDir;
+		const refused = await cli(ws, ["save", "--worktree", ws.cwd], { cwd: above, env });
+		assert.equal(refused.code, 1);
+		assert.deepEqual(refused.out, []);
+		const folder = quoteShellWord(ws.cwd);
+		assert.ok(
+			refused.err[0]!.endsWith(
+				`Run \`atomic snapshots fork --new-chain --worktree ${folder}\` to save this worktree as generation 1 of a new chain, ` +
+					`or move your local changes aside and run \`atomic snapshots restore --chain c1 --into ${folder}\` to switch to generation 2.`,
+			),
+			refused.err.join("\n"),
+		);
+
+		const forked = await cli(ws, ["fork", "--new-chain", "--worktree", ws.cwd], { cwd: above, env });
+		assert.equal(forked.code, 0, forked.err.join("\n"));
+		const chain = /as generation 1 of the new chain (\S+) /u.exec(forked.out[0] ?? "")?.[1];
+		assert.ok(chain !== undefined && chain !== "c1", forked.out.join("\n"));
+		assert.deepEqual(
+			json<{ generations: { generation: number }[] }>(
+				await cli(ws, ["list", "--json", "--chain", chain], { env }),
+			).generations.map((g) => g.generation),
+			[1],
+		);
 	});
 
 	test("with snapshots off, save, state, restore and rollback fail with the reason and change nothing", async () => {

@@ -643,6 +643,36 @@ function errorPayload(error: unknown): Record<string, unknown> & { readonly code
 	};
 }
 
+/** What a command had done when the storage throttled it until Atomic gave up. */
+const THROTTLED_OUTCOME: Readonly<Partial<Record<string, string>>> = {
+	save: "Nothing was saved.",
+	restore: "Nothing was restored.",
+	rollback: "Nothing was restored.",
+	fork: "No new chain was made.",
+	cleanup: "Cleanup stopped before it finished.",
+};
+
+/**
+ * `failure`, when the storage throttled the command `subcommand` until Atomic gave up, with what the command had done
+ * and to run it again after a short wait. It keeps the code `throttled` and `retryable`, so a script runs it again too.
+ */
+function withThrottledAdvice<T>(failure: T, subcommand: string | undefined): T | SnapshotError {
+	if (
+		!(isSnapshotError(failure) || isSnapshotStoreError(failure)) ||
+		failure.code !== "throttled" ||
+		!failure.retryable
+	) {
+		return failure;
+	}
+	const outcome = THROTTLED_OUTCOME[subcommand ?? ""];
+	return new SnapshotError({
+		code: "throttled",
+		message: `${humanMessage(failure, failure.message)} ${outcome !== undefined ? `${outcome} ` : ""}Wait a minute, then run the command again.`,
+		retryable: true,
+		cause: failure,
+	});
+}
+
 function isUnusableStorageCode(code: string | undefined): code is SnapshotErrorCode {
 	return code !== undefined && UNUSABLE_STORAGE_ERROR_CODES.has(code);
 }
@@ -1235,7 +1265,10 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 			else errOut(`Error: ${message}`);
 			return 2;
 		}
-		const failure = stoppedBy !== undefined ? stoppedError(stoppedBy) : error;
+		const failure =
+			stoppedBy !== undefined
+				? stoppedError(stoppedBy)
+				: withThrottledAdvice(error, hostVerb !== undefined ? HOST_VERBS.get(hostVerb)?.[0] : args[0]);
 		const payload = errorPayload(failure);
 		const message = commandLineText(payload.message, args);
 		if (args.includes("--json-events")) out(JSON.stringify({ type: "result", error: { ...payload, message } }));
@@ -1273,7 +1306,8 @@ async function runSnapshotsSubcommand(
 			2,
 		);
 	/** Prints `failure` as this run's error and returns the exit code `1`. */
-	const printFailure = (failure: unknown, asJson: boolean): number => {
+	const printFailure = (error: unknown, asJson: boolean): number => {
+		const failure = withThrottledAdvice(error, subcommand);
 		const payload = errorPayload(failure);
 		if (asJson) out(cliJson({ error: payload }));
 		else errOut(errorLine(payload.code, cliText(humanMessage(failure, payload.message))));
@@ -1593,8 +1627,10 @@ async function runSnapshotsSubcommand(
 			if (shown.on && shown.quickCopyNote !== undefined) out(shown.quickCopyNote);
 			if (shown.mountHelper) out(`Mount helper: ${shown.mountHelper}`);
 			if (shown.behind) {
+				const folder = quoteShellWord(context.cwd);
+				const restore = `${APP_NAME} snapshots restore ${shown.chain !== undefined ? `--chain ${quoteShellWord(shown.chain)} ` : ""}--into ${folder}`;
 				out(
-					`Warning: this worktree is behind the store head (local generation ${shown.behind.localGeneration}, store head generation ${shown.behind.headGeneration} updated ${shown.behind.headUpdatedAt}). Run \`${APP_NAME} snapshots restore\` to pull the newer head, or \`${APP_NAME} snapshots fork --new-chain\` to keep local work separately.`,
+					`Warning: this worktree is behind the store head (local generation ${shown.behind.localGeneration}, store head generation ${shown.behind.headGeneration} updated ${shown.behind.headUpdatedAt}). Run \`${restore}\` to pull the newer head, or \`${APP_NAME} snapshots fork --new-chain --worktree ${folder}\` to keep local work separately.`,
 				);
 			}
 			for (const removed of shown.removedSettings ?? []) {
@@ -2561,6 +2597,7 @@ async function runSnapshotsSubcommand(
 				};
 			}
 		}
+		if (!saved.saved) saved = { ...saved, error: withThrottledAdvice(saved.error, subcommand) };
 		// A stopped save never reports success: a head update that already committed stays, and `head` shows it.
 		const report: SnapshotSaveReport =
 			context.signal.aborted && !(saved.saved === false && saved.error.code === "aborted")

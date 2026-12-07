@@ -497,7 +497,7 @@ describe("snapshot storage error classification", () => {
 						retryable: true,
 						statusCode: 400,
 						summary: `S3 timed out waiting for the request body while reading ${s3Target}`,
-						hint: "Atomic retries the request automatically; check the network if this repeats.",
+						hint: "Check the network if this keeps happening. Atomic gave up after 3 tries, waiting between them; the last one failed too.",
 						cause: {
 							message: "S3 answered HTTP 400 RequestTimeout",
 							statusCode: 400,
@@ -801,7 +801,7 @@ describe("snapshot storage error classification", () => {
 			);
 			assert.equal(
 				fromGeneral.hint,
-				"Check that the endpoint and region are right and reachable from this machine, including proxy settings and network rules.",
+				"Check that the endpoint and region are right and reachable from this machine, including proxy settings and network rules. Atomic gave up after 3 tries, waiting between them; the last one failed too.",
 			);
 
 			const fromS3 = await unreachable({
@@ -1379,7 +1379,7 @@ describe("snapshot storage error classification", () => {
 						retryable: true,
 						statusCode: 408,
 						summary: `Azure Blob Storage timed out waiting for the request while reading ${target}`,
-						hint: "Atomic retries the request automatically; check the network if this repeats.",
+						hint: "Check the network if this keeps happening. Atomic gave up after 3 tries, waiting between them; the last one failed too.",
 						cause: {
 							message: "Azure Blob Storage answered HTTP 408 RequestTimeout",
 							statusCode: 408,
@@ -1628,7 +1628,7 @@ describe("snapshot storage error classification", () => {
 			);
 			assert.equal(
 				unreachable.hint,
-				"Check that the endpoint is right and reachable from this machine, including proxy settings and the storage account's network rules.",
+				"Check that the endpoint is right and reachable from this machine, including proxy settings and the storage account's network rules. Atomic gave up after 3 tries, waiting between them; the last one failed too.",
 			);
 			await store.close();
 		});
@@ -1693,7 +1693,7 @@ describe("snapshot storage error classification", () => {
 						retryable: true,
 						statusCode: 408,
 						summary: `GCS timed out waiting for the request while reading ${target}`,
-						hint: "Atomic retries the request automatically; check the network if this repeats.",
+						hint: "Check the network if this keeps happening. Atomic gave up after 3 tries, waiting between them; the last one failed too.",
 						cause: { message: "GCS answered HTTP 408", statusCode: 408, errorCode: undefined },
 					},
 				],
@@ -1858,7 +1858,7 @@ describe("snapshot storage error classification", () => {
 			);
 			assert.equal(
 				unreachable.hint,
-				"Check that the endpoint is right and reachable from this machine, including proxy settings and network rules.",
+				"Check that the endpoint is right and reachable from this machine, including proxy settings and network rules. Atomic gave up after 3 tries, waiting between them; the last one failed too.",
 			);
 			await store.close();
 		});

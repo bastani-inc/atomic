@@ -306,11 +306,12 @@ describe("a restore installs the new image only where nothing else is at its pat
 		assert.deepEqual(readFileSync(env.imageB), before);
 	});
 
-	test("a worktree already at the head with unsaved changes in its files is refused, saying how to keep or drop them", async () => {
+	test("a worktree already at the head with unsaved changes in its files is refused, saying first how to save them in the chain, which keeps them", async () => {
 		const env = await behindHead();
 		const current = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, force: true, ...env.common });
 		assert.equal(current.status, "restored", JSON.stringify(current));
-		writeFileSync(join(env.workB, "unsaved.txt"), "written after the restore\n");
+		if (current.status !== "restored") return;
+		edit(current.imagePath, env.workB, 0x30);
 		const error = await refusal(restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }));
 		assert.equal(error.code, "chain-conflict");
 		assert.equal(error.retryable, false);
@@ -318,9 +319,24 @@ describe("a restore installs the new image only where nothing else is at its pat
 		assert.equal(
 			error.message,
 			`"${env.workB}" already holds generation 2 of chain "${CHAIN}", and it has unsaved changes; nothing was ` +
-				`restored. Run \`atomic snapshots fork --new-chain --worktree ${worktree}\` to keep them on a new chain, or ` +
+				`restored, and its files are as they were. Run \`atomic snapshots save --worktree ${worktree}\` to keep them ` +
+				`in this chain, \`atomic snapshots fork --new-chain --worktree ${worktree}\` to keep them on a new chain, or ` +
 				`\`atomic snapshots restore --force --into ${worktree}\` (force: true) to discard them and restore generation 2.`,
 		);
+		assert.equal(readFileSync(join(env.workB, "edited.txt"), "utf8"), "48\n");
+		assert.equal(readFileSync(current.imagePath)[BLOCK], 0x30);
+
+		// The save it lists first, what `atomic snapshots save --worktree` runs, makes the changes the chain's next generation.
+		const kept = await saveSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+		assert.ok(kept.saved, kept.saved ? "" : kept.error.message);
+		assert.equal(kept.generation, 3);
+		const elsewhere = join(env.root, "work-c");
+		await mountFolderOlderThanRestore(elsewhere);
+		const restored = await restoreSnapshot({ cwd: elsewhere, chain: CHAIN, ...env.common });
+		assert.equal(restored.status, "restored", JSON.stringify(restored));
+		if (restored.status !== "restored") return;
+		assert.equal(restored.generation, 3);
+		assert.equal(readFileSync(restored.imagePath)[BLOCK], 0x30);
 	});
 
 	test("a folder put at the image's path while the restore staged is refused as not a regular file", async () => {

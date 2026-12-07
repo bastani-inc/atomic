@@ -278,9 +278,9 @@ export async function withSnapshotRetry<T>(
 			return await fn(attempt);
 		} catch (error) {
 			if (!(error instanceof SnapshotStoreError)) throw error;
-			const shouldRetry =
-				(error.code === "throttled" || error.code === "unreachable") && error.retryable && attempt < maxRetries;
-			if (!shouldRetry) throw error;
+			const retryable = (error.code === "throttled" || error.code === "unreachable") && error.retryable;
+			if (!retryable) throw error;
+			if (attempt >= maxRetries) throw attempt === 0 ? error : retriesRanOut(error, attempt + 1);
 			const retryAfter = getRetryAfterMs(error);
 			let delayMs: number;
 			if (attempt === 0 && retryAfter === undefined && isSocketResetError(error)) {
@@ -295,4 +295,26 @@ export async function withSnapshotRetry<T>(
 			await sleepAbortable(delayMs, options.signal);
 		}
 	}
+}
+
+/**
+ * The failure an operation stops on after `tries` tries: the last try's error, saying the retries ran out instead of
+ * what the storage said. It keeps the last try's code, `retryable` and cause, so running the command again stays the
+ * advice.
+ */
+function retriesRanOut(error: SnapshotStoreError, tries: number): SnapshotStoreError {
+	return attachRetryAfterMs(
+		new SnapshotStoreError({
+			code: error.code,
+			storageUrl: error.storageUrl,
+			summary: error.summary,
+			hint: `${error.hint} Atomic gave up after ${tries} tries, waiting between them; the last one ${error.code === "throttled" ? "was throttled" : "failed"} too.`,
+			retryable: error.retryable,
+			statusCode: error.statusCode,
+			key: error.key,
+			operation: error.operation,
+			cause: error.cause,
+		}),
+		getRetryAfterMs(error),
+	);
 }

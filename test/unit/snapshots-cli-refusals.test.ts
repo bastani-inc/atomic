@@ -292,7 +292,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		const worktree = join(tempDir, "wt");
 		restore.outcome = new SnapshotError({
 			code: "chain-conflict",
-			message: `"${worktree}" already holds generation 3 of chain "c1", and it has unsaved changes; nothing was restored. Run \`atomic snapshots fork --new-chain --worktree ${worktree}\` to keep them on a new chain, or \`atomic snapshots rollback --chain c1 --generation 3 --worktree ${worktree} --force\` (force: true) to discard them and restore generation 3.`,
+			message: `"${worktree}" already holds generation 3 of chain "c1", and it has unsaved changes; nothing was restored, and its files are as they were. Run \`atomic snapshots save --worktree ${worktree}\` to keep them in this chain, \`atomic snapshots fork --new-chain --worktree ${worktree}\` to keep them on a new chain, or \`atomic snapshots rollback --chain c1 --generation 3 --worktree ${worktree} --force\` (force: true) to discard them and restore generation 3.`,
 		});
 		const refused = await run(["rollback", "--generation", "3", "--worktree", worktree]);
 		assert.equal(refused.code, 1);
@@ -311,7 +311,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		const quotedByEngine = `'${worktree}'`;
 		restore.outcome = new SnapshotError({
 			code: "chain-conflict",
-			message: `"${worktree}" already holds generation 2 of chain "c1", and it has unsaved changes; nothing was restored. Run \`atomic snapshots fork --new-chain --worktree ${quotedByEngine}\` to keep them on a new chain, or \`atomic snapshots restore --force --into ${quotedByEngine}\` (force: true) to discard them and restore generation 2.`,
+			message: `"${worktree}" already holds generation 2 of chain "c1", and it has unsaved changes; nothing was restored, and its files are as they were. Run \`atomic snapshots save --worktree ${quotedByEngine}\` to keep them in this chain, \`atomic snapshots fork --new-chain --worktree ${quotedByEngine}\` to keep them on a new chain, or \`atomic snapshots restore --force --into ${quotedByEngine}\` (force: true) to discard them and restore generation 2.`,
 		});
 		const refused = await run(["restore", "--chain", "c1", "--into", worktree]);
 		assert.equal(refused.code, 1);

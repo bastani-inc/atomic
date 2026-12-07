@@ -28,6 +28,7 @@ import {
 	type SnapshotRestoreProgress,
 	saveSnapshot,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { quoteShellWord } from "../../packages/coding-agent/src/utils/shell-word.ts";
 import { checkpointOfCopy, releaseCheckpointCopy } from "../helpers/snapshot-image-fixtures.js";
 
 const MIB = 1024 * 1024;
@@ -250,8 +251,9 @@ describe("restoring or rolling back to one generation of a chain that keeps seve
 			`The head of chain "c1" is generation 4 (updated ${listed.head?.updatedAt}), but the worktree at ${b.cwd} is at ` +
 				"generation 2: another save, restore or rollback of the chain, on this machine or another, moved the head since. " +
 				'Your local changes are untouched in this worktree and were not saved to "c1". Run `atomic snapshots fork ' +
-				"--new-chain` to save this worktree as generation 1 of a new chain, or move your local changes aside and run " +
-				"`atomic snapshots restore` to switch to generation 4.",
+				`--new-chain --worktree ${quoteShellWord(b.cwd)}\` to save this worktree as generation 1 of a new chain, or move ` +
+				`your local changes aside and run \`atomic snapshots restore --chain c1 --into ${quoteShellWord(b.cwd)}\` to ` +
+				"switch to generation 4.",
 		);
 	}, 120_000);
 
@@ -407,7 +409,7 @@ describe("restoring or rolling back to one generation of a chain that keeps seve
 		assert.equal(error.retryable, false);
 		assert.ok(
 			error.message.endsWith(
-				"`atomic snapshots restore` to switch to generation 4. " +
+				`\`atomic snapshots restore --chain c1 --into ${quoteShellWord(b.cwd)}\` to switch to generation 4. ` +
 					`The restored image stays at "${current.imagePath}" because it may have been written to while mounted; your ` +
 					`previous image is kept at "${backup}". Keep the one you want at "${current.imagePath}", delete the other, then retry.`,
 			),
