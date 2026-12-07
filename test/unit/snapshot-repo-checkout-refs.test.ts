@@ -486,33 +486,35 @@ describe("which commit a base checkout picks", () => {
 		);
 	});
 
-	test("names the remote's first branch when it has no main, quoted for the shell, or its first tag when it has no branch", async () => {
+	test("names the remote's first branch when it has no main, quoted for the shell, or its first tag when it has no branch, and no option where the caller has none", async () => {
 		const repo = makeBareRepoWithFiles(["a.txt"]);
 		const bare = fileURLToPath(repo.url);
 		const commit = git(bare, repo.env, ["rev-parse", "main"]);
-		for (const name of ["it's-done", "zz"]) git(bare, repo.env, ["update-ref", `refs/heads/${name}`, commit]);
+		for (const name of ["It's-done", "S"]) git(bare, repo.env, ["update-ref", `refs/heads/${name}`, commit]);
 		git(bare, repo.env, ["update-ref", "-d", "refs/heads/main"]);
 		git(bare, repo.env, ["symbolic-ref", "HEAD", "refs/heads/master"]);
-		const refused = async (): Promise<string> =>
+		const refused = async (surface: "cli" | "rpc" = "cli"): Promise<string> =>
 			(
 				await refusal(
 					checkoutBaseRepository({
 						dir: emptyMountedVolume(),
 						repoUrl: repo.url,
 						originUrl: undefined,
-						surface: "cli",
+						surface,
 						env: repo.env,
 					}),
 				)
 			).message;
-		const quoted = process.platform === "win32" ? "'it''s-done'" : "'it'\\''s-done'";
+		const quoted = process.platform === "win32" ? "'It''s-done'" : "'It'\\''s-done'";
 
 		assert.equal(
 			await refused(),
 			`The base repository has branches, but its default branch (HEAD) names a branch it doesn't have, so Atomic can't tell what to check out. Nothing was checked out. Pass --ref with the branch, tag or commit to check out, such as --ref ${quoted}.`,
 		);
+		// RPC has no option that names a base's ref.
+		assert.ok((await refused("rpc")).endsWith("so Atomic can't tell what to check out. Nothing was checked out."));
 		git(bare, repo.env, ["update-ref", "refs/tags/v1", commit]);
-		for (const name of ["it's-done", "zz"]) git(bare, repo.env, ["update-ref", "-d", `refs/heads/${name}`]);
+		for (const name of ["It's-done", "S"]) git(bare, repo.env, ["update-ref", "-d", `refs/heads/${name}`]);
 		assert.equal(
 			await refused(),
 			"The base repository has tags, but its default branch (HEAD) names a branch it doesn't have, so Atomic can't tell what to check out. Nothing was checked out. Pass --ref with the branch, tag or commit to check out, such as --ref v1.",
@@ -520,7 +522,7 @@ describe("which commit a base checkout picks", () => {
 	});
 
 	test.skipIf(process.platform === "win32")(
-		"these refusals show a repository URL without its credentials",
+		"these refusals show a repository URL without its credentials, or none when it can't be shown, and nothing Git printed",
 		async () => {
 			const secretUrl = "https://user:s3cret-token@example.invalid/team/repo.git?sig=s3cret-sig";
 			const shown = "https://example.invalid/team/repo.git";
@@ -539,9 +541,39 @@ describe("which commit a base checkout picks", () => {
 				buildBase(secretUrl, withPushBeforeFetch(env, source.bare, ["update-ref", "-d", "refs/heads/lone"])).done,
 			);
 
+			commitOnlyOn(source, "lone2");
+			git(source.bare, source.env, ["symbolic-ref", "HEAD", "refs/heads/lone2"]);
+			const changedUnshown = await refusal(
+				checkoutBaseRepository({
+					dir: emptyMountedVolume(),
+					repoUrl: secretUrl,
+					originUrl: undefined,
+					env: withPushBeforeFetch(env, source.bare, ["update-ref", "-d", "refs/heads/lone2"]),
+				}),
+			);
+			const lone3 = commitOnlyOn(source, "lone3");
+			git(source.bare, source.env, ["update-ref", "--no-deref", "HEAD", lone3]);
+			git(source.bare, source.env, ["update-ref", "-d", "refs/heads/lone3"]);
+			const fetchFailed = await refusal(
+				checkoutBaseRepository({
+					dir: emptyMountedVolume(),
+					repoUrl: secretUrl,
+					originUrl: shown,
+					env: withGitFailing(env, "fetch", "HEAD"),
+				}),
+			);
+
 			assert.ok(missing.message.startsWith(`The base repository "${shown}" has branches, but`), missing.message);
 			assert.ok(changed.message.startsWith(`The default branch of "${shown}" changed`), changed.message);
-			for (const error of [missing, changed]) {
+			assert.equal(
+				changedUnshown.message,
+				"The default branch of the base repository changed while Atomic fetched it. Nothing was checked out. Run the command again.",
+			);
+			assert.equal(
+				fetchFailed.message,
+				`Failed to fetch base repository "${shown}": git exited with 128; what Git printed isn't shown because the repository URL carries credentials`,
+			);
+			for (const error of [missing, changed, changedUnshown, fetchFailed]) {
 				assert.doesNotMatch(`${error.message} ${JSON.stringify(error)}`, /s3cret/u);
 			}
 		},
