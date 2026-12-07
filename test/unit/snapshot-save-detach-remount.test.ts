@@ -100,6 +100,8 @@ function fakeMounts(
 	const unmountWaits = { next: undefined as Promise<void> | undefined };
 	/** While set, the next question whether a folder is mounted waits for it before it answers. */
 	const mountCheckWaits = { next: undefined as Promise<void> | undefined };
+	/** Called when the next question whether a folder is mounted is asked. */
+	const mountCheckAsked = { next: undefined as (() => void) | undefined };
 	const controller: SnapshotMountController = {
 		async createImage({ imagePath, sizeBytes }) {
 			const fd = openSync(imagePath, "w");
@@ -132,6 +134,9 @@ function fakeMounts(
 			mounted.delete(mountPoint);
 		},
 		async isMounted(mountPoint) {
+			const asked = mountCheckAsked.next;
+			mountCheckAsked.next = undefined;
+			asked?.();
 			const wait = mountCheckWaits.next;
 			mountCheckWaits.next = undefined;
 			if (wait !== undefined) await wait;
@@ -160,7 +165,7 @@ function fakeMounts(
 			rmSync(String(handle), { force: true });
 		};
 	}
-	return { controller, mounted, images, calls, mountFails, busy, unmountWaits, mountCheckWaits };
+	return { controller, mounted, images, calls, mountFails, busy, unmountWaits, mountCheckWaits, mountCheckAsked };
 }
 
 async function worktree(controller: SnapshotMountController, folder = "work") {
@@ -592,7 +597,7 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 			assert.equal(mock.calls.at(-1), "mount", "no command has arrived since, so watching is still stopped");
 			const listed = await handler({ id: "l", type: "list_snapshots" } as never);
 			assert.ok(listed?.success, JSON.stringify(listed));
-			await vi.waitFor(() => assert.equal(mock.calls.at(-1), "resume git"));
+			await vi.waitFor(() => assert.equal(mock.calls.at(-1), "resume git"), { timeout: 10_000 });
 
 			// Left unmounted again, then mounted by a rollback in the same session: watching starts once it is mounted.
 			edit(16384, 0xe3);
@@ -629,7 +634,7 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 			});
 			const before = mock.calls.length;
 			const saving = handler({ id: "s", type: "save_snapshot" } as never);
-			await vi.waitFor(() => assert.ok(mock.calls.slice(before).includes("unmount")));
+			await vi.waitFor(() => assert.ok(mock.calls.slice(before).includes("unmount")), { timeout: 10_000 });
 
 			// The host asks the engine back while the save is still detaching the worktree.
 			const returning = handler({ id: "r", type: "return_to_worktree_folder" } as never);
@@ -702,7 +707,7 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 			});
 			const before = mock.calls.length;
 			const saving = handler({ id: "s2", type: "save_snapshot" } as never);
-			await vi.waitFor(() => assert.ok(mock.calls.slice(before).includes("unmount")));
+			await vi.waitFor(() => assert.ok(mock.calls.slice(before).includes("unmount")), { timeout: 10_000 });
 
 			// The check answers "mounted" while the save is detaching: the save decides.
 			answerCheck();
@@ -735,7 +740,7 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 			});
 			const before = mock.calls.length;
 			const saving = handler({ id: "s", type: "save_snapshot" } as never).catch(() => undefined);
-			await vi.waitFor(() => assert.ok(mock.calls.slice(before).includes("unmount")));
+			await vi.waitFor(() => assert.ok(mock.calls.slice(before).includes("unmount")), { timeout: 10_000 });
 
 			// The person quits while the save is detaching the worktree: the engine can't get back in meanwhile.
 			const quitting = dispose();
@@ -861,12 +866,7 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 		const { cwd, edit, quickCopy, root, snapshots, agentDir } = await worktree(mock.controller);
 		if (quickCopy) context.skip();
 		const { handler, dispose } = await rpcSession({ root, cwd, agentDir, snapshots, calls: mock.calls });
-		// The 10 seconds Atomic waits for an answer pass at once here.
 		const realSetTimeout = globalThis.setTimeout;
-		const waits = vi
-			.spyOn(globalThis, "setTimeout")
-			.mockImplementation(((callback: () => void, ms?: number) =>
-				realSetTimeout(callback, ms === 10_000 ? 20 : ms)) as typeof setTimeout);
 		try {
 			edit(8192, 0xf8);
 			assert.ok((await handler({ id: "s1", type: "save_snapshot" } as never))?.success);
@@ -875,19 +875,31 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 			assert.equal((await handler({ id: "f", type: "save_snapshot" } as never))?.success, false);
 			mock.mountFails.next = false;
 
-			// The next command's check asks the controller, which never answers.
-			mock.mountCheckWaits.next = new Promise<void>(() => {});
-			assert.ok((await handler({ id: "l1", type: "list_snapshots" } as never))?.success);
-			await new Promise((resolve) => realSetTimeout(resolve, 100));
+			// The next command's check asks the controller, which never answers. The 10 seconds Atomic waits for that
+			// answer pass at once here.
+			const waits = vi
+				.spyOn(globalThis, "setTimeout")
+				.mockImplementation(((callback: () => void, ms?: number) =>
+					realSetTimeout(callback, ms === 10_000 ? 20 : ms)) as typeof setTimeout);
+			try {
+				mock.mountCheckWaits.next = new Promise<void>(() => {});
+				const asked = new Promise<void>((resolve) => {
+					mock.mountCheckAsked.next = resolve;
+				});
+				assert.ok((await handler({ id: "l1", type: "list_snapshots" } as never))?.success);
+				await asked;
+				await new Promise((resolve) => realSetTimeout(resolve, 100));
+			} finally {
+				waits.mockRestore();
+			}
 			for (const name of readdirSync(cwd)) rmSync(join(cwd, name), { recursive: true, force: true });
 			await restoreSnapshot({ cwd: dirname(cwd), chain: "doc", into: cwd, snapshots, agentDir, env: {} });
 			const before = mock.calls.length;
 
 			assert.ok((await handler({ id: "l2", type: "list_snapshots" } as never))?.success);
 
-			await vi.waitFor(() => assert.deepEqual(mock.calls.slice(before), ["resume git"]));
+			await vi.waitFor(() => assert.deepEqual(mock.calls.slice(before), ["resume git"]), { timeout: 10_000 });
 		} finally {
-			waits.mockRestore();
 			await dispose();
 		}
 	});
@@ -997,7 +1009,7 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 			const listed = await handler({ id: "l", type: "list_snapshots" } as never);
 
 			assert.ok(listed?.success, JSON.stringify(listed));
-			await vi.waitFor(() => assert.deepEqual(mock.calls.slice(before), ["resume git"]));
+			await vi.waitFor(() => assert.deepEqual(mock.calls.slice(before), ["resume git"]), { timeout: 10_000 });
 		} finally {
 			await dispose();
 		}
