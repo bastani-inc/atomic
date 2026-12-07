@@ -92,9 +92,10 @@ Key resume rules:
 
 When you reopen an interactive session (`--session`, `-c`, `-r`, or `/resume`) after an unexpected exit or switch, Atomic renders the transcript first and visibly recovers pending work:
 
-- Running background subagents relaunch and reconnect to Intercom. Paused, quit, completed, and failed children stay as they were, and forked sessions never relaunch original children (see [Run control](/subagents#run-control)).
+- Running background subagents relaunch and reconnect to Intercom—unless the previous recovery ended uncleanly within 2 minutes, in which case Atomic pauses them (`paused · awaiting resume`) with explicit `subagent({ action: "resume", id: "CHILD_ID", message: "..." })` calls naming each subagent's child ID instead of auto-relaunching. Queued subagents that hadn't started also stay paused awaiting resume; paused, quit, completed, and failed children stay as they were; and forked sessions never relaunch original children (see [Automatic restore and session storage](/subagents#automatic-restore-and-session-storage)).
+- Interrupted background shells and detached subagent tool calls never rerun automatically on resume; they report an interrupted-by-restart result so you or the agent can decide what to restart.
 - Undelivered user or peer messages replay in a turn (`Replaying N interrupted deliveries`). Messages from gone peers post one notice without starting a turn, and messages that can't deliver yet wait until the next resume.
-- Unseen background task results render as cards without starting a turn, followed by a recovery summary line.
+- Unseen background task completions for this session appear without starting a turn (a single recent completion renders normally; multiple completions or items older than 24 hours combine into **one** summary message listing up to the newest **10** completions within **24 hours** and pointing to `/tasks` for earlier ones). Completed foreground shells, results already returned by a `wait` call, child-launched shell notices, and source-session notices on `--fork` copies never replay into the resumed parent chat.
 - Non-interactive runs (`atomic -p`) leave interrupted work pending until the next interactive resume.
 
 ### Show your own loading indicator {#show-your-own-loading-indicator}
