@@ -177,4 +177,25 @@ describe("a follow-up while steering keeps coming", () => {
 
 		expect(requests.findIndex((request) => request.includes("follow-up"))).toBe(5);
 	});
+
+	it("counts the turn a run starts from queued steering while the follow-up already waited", async () => {
+		const requests: string[][] = [];
+		let steered = 0;
+		const agent = new Agent({
+			steeringMode: "all",
+			followUpAfterSteeredTurns: 2,
+			streamFn: text((context) => {
+				requests.push(texts(context));
+				if (steered < 6) agent.steer(userMessage(`update ${++steered}`));
+			}),
+		});
+		agent.steer(userMessage("queued steer"));
+		agent.followUp(userMessage("follow-up"));
+
+		await agent.promptQueuedMessages();
+
+		// The run's first turn, which the queued steer started, then one more that steering started, then the follow-up's.
+		expect(requests.findIndex((request) => request.includes("follow-up"))).toBe(2);
+		expect(requests[2]).toEqual(["queued steer", "update 1", "follow-up"]);
+	});
 });

@@ -641,8 +641,11 @@ export class Agent {
 		/** What the current turn may still take of a batch (see `queuedBatchLimit`); a run's first turn took some already. */
 		let batchBudget =
 			this.queuedBatchLimit === undefined ? undefined : this.queuedBatchLimit - (options.batchedTaken ?? 0);
-		/** Turns that queued steering started while a follow-up waited (see `followUpAfterSteeredTurns`). */
-		let steeredPastFollowUps = 0;
+		/**
+		 * Turns that queued steering started while a follow-up waited (see `followUpAfterSteeredTurns`), counting the run's
+		 * first turn when queued steering started it while one already waited.
+		 */
+		let steeredPastFollowUps = options.skipInitialSteeringPoll === true && this.followUpQueue.hasItems() ? 1 : 0;
 		/** Take from `selection` within the turn's share of a batch, and count what the turn took of it. */
 		const takeForTurn = (selection: QueuedSelection): AgentMessage[] => {
 			const taken = this.takeQueued(selection, batchBudget);
