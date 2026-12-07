@@ -7,6 +7,7 @@ import {
 	openSync,
 	readFileSync,
 	readSync,
+	realpathSync,
 	rmSync,
 	writeFileSync,
 	writeSync,
@@ -130,7 +131,8 @@ function machineIn(root: string, store: string, name: string) {
  * was just before generation 3 was saved, whose manifest the cleanup of old generations has removed since.
  */
 async function headReadJustBeforeASave() {
-	const root = mkdtempSync(join(tmpdir(), "snap-stale-head-"));
+	// The store reads the head by its real path; on macOS the temporary folder is reached through the /var link.
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "snap-stale-head-")));
 	roots.push(root);
 	const store = join(root, "store");
 	mkdirSync(store, { recursive: true });

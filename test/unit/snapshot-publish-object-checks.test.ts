@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
 import { LocalSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/local.js";
@@ -79,7 +79,8 @@ async function chainWith(afterStamp: (dataFile: string) => void, generations: 1 
 		readFileSync(join(sandbox.storeDir, "manifests", `${saved.snapshotId}.json`), "utf8"),
 	) as { diff: { chunks: { dataKey: string }[] } };
 	const dataKey = manifest.diff.chunks[0]!.dataKey;
-	const dataFile = join(sandbox.storeDir, ...dataKey.split("/"));
+	// The store opens objects by their real path; on macOS the temporary folder is reached through the /var link.
+	const dataFile = join(realpathSync(sandbox.storeDir), ...dataKey.split("/"));
 	// The re-stamp sets the object's times and then reads them back; `afterStamp` runs once that read is done.
 	io.afterUtimes = (path) => {
 		if (path !== dataFile) return;
