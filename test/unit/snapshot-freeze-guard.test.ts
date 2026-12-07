@@ -19,6 +19,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
 import { freezeUnderGuard } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
+import { isSnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.js";
 import { NODE_TS_SOURCE_ARGS } from "../helpers/node-ts-sources.js";
 
 const IMAGE_PLATFORM = fileURLToPath(
@@ -282,5 +283,36 @@ describe.skipIf(process.platform !== "linux")("the guard that pauses a worktree 
 		guard.fire();
 		// A write to the ended guard fails later, on its own; it must not surface as an error of this process.
 		await new Promise((resolve) => setTimeout(resolve, 200));
+	});
+
+	test("refuses a bare command planted only on PATH and never runs it", async () => {
+		const fake = fakeFsfreeze();
+		const earlyBin = mkdtempSync(join(tmpdir(), "atomic-freeze-impostor-"));
+		tempDirs.push(earlyBin);
+		const marker = join(earlyBin, "impostor-ran");
+		const impostorName = "atomic-freeze-impostor";
+		const impostor = join(earlyBin, impostorName);
+		writeFileSync(impostor, `#!/bin/sh\n: > "${marker}"\necho frozen\n`);
+		chmodSync(impostor, 0o755);
+		const savedPath = process.env.PATH;
+		process.env.PATH = `${earlyBin}:${savedPath ?? ""}`;
+		try {
+			await assert.rejects(
+				freezeUnderGuard(fake.rootFd, [impostorName]),
+				(error) => isSnapshotError(error) && error.code === "missing-tool",
+			);
+			assert.equal(existsSync(marker), false, "the binary planted on PATH never ran");
+		} finally {
+			if (savedPath === undefined) delete process.env.PATH;
+			else process.env.PATH = savedPath;
+		}
+	});
+
+	test("refuses a relative command path containing a slash before spawning a guard", async () => {
+		const fake = fakeFsfreeze();
+		await assert.rejects(
+			freezeUnderGuard(fake.rootFd, ["./fsfreeze"]),
+			(error) => isSnapshotError(error) && error.code === "missing-tool",
+		);
 	});
 });

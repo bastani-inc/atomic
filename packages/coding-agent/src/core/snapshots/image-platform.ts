@@ -1548,15 +1548,37 @@ async function cleanClonedLinuxXfsLog(clonePath: string, signal?: AbortSignal): 
  * (no link anywhere in its path), exactly one mount sits at its `mnt`, and that mount is an XFS loop mount of exactly
  * the copy the folder's `image` record names; anything else stays.
  */
+const MAX_LOG_REPLAY_RECORD_BYTES = 64 * 1024;
+
 export async function detachStaleLogReplayCopy(staging: string): Promise<void> {
 	if (process.platform !== "linux") return;
 	const path = resolve(staging);
 	const st = await lstat(path).catch(() => undefined);
 	if (st === undefined || !st.isDirectory() || st.uid !== process.getuid?.()) return;
 	const recordPath = logReplayImageRecord(path);
-	const record = await lstat(recordPath).catch(() => undefined);
-	if (record === undefined || !record.isFile()) return;
-	const expected = (await readFile(recordPath, "utf8").catch(() => "")).trim();
+	let expected = "";
+	let handle: FileHandle | undefined;
+	try {
+		handle = await open(
+			recordPath,
+			fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+		);
+		const recordStat = await handle.stat();
+		if (!recordStat.isFile() || recordStat.size > MAX_LOG_REPLAY_RECORD_BYTES) return;
+		const buf = Buffer.allocUnsafe(MAX_LOG_REPLAY_RECORD_BYTES + 1);
+		let total = 0;
+		while (total < buf.length) {
+			const { bytesRead } = await handle.read(buf, total, buf.length - total, total);
+			if (bytesRead === 0) break;
+			total += bytesRead;
+		}
+		if (total > MAX_LOG_REPLAY_RECORD_BYTES) return;
+		expected = buf.subarray(0, total).toString("utf8").trim();
+	} catch {
+		return;
+	} finally {
+		await handle?.close().catch(() => {});
+	}
 	if (expected === "") return;
 	const folder = join(path, "mnt");
 	const mountInfo = await readFile("/proc/self/mountinfo", "utf8").catch(() => "");
@@ -1866,7 +1888,10 @@ export async function freezeUnderGuard(
 	signal?.throwIfAborted();
 	// The guard's shell would look the program up on PATH itself, an empty or relative entry included.
 	const [name, ...rest] = command;
-	const program = name === undefined ? undefined : await findProgram(name, process.env);
+	const program =
+		name === undefined || (/[\\/]/u.test(name) && !name.startsWith("/"))
+			? undefined
+			: await findPrivilegedProgram(name);
 	if (program === undefined) throw await missingToolsError(name === undefined ? [] : [name]);
 	// A stop that came while the program was looked up: nothing is started.
 	signal?.throwIfAborted();

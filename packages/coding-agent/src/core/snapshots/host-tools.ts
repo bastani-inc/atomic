@@ -148,13 +148,37 @@ const LINUX_SYSTEM_FOLDERS = [
 	"/run/current-system/sw/bin",
 ];
 
+async function findInFolders(
+	command: string,
+	folders: readonly string[],
+	platform: NodeJS.Platform,
+): Promise<string | undefined> {
+	const windows = platform === "win32";
+	const path = windows ? win32 : posix;
+	if (/[\\/]/u.test(command) || (windows && /^[A-Za-z]:/u.test(command))) return command;
+	const names = windows && path.extname(command) === "" ? [`${command}.exe`, `${command}.com`] : [command];
+	for (const folder of folders) {
+		for (const name of names) {
+			const candidate = path.join(folder, name);
+			try {
+				if (!(await stat(candidate)).isFile()) continue;
+				if (!windows) await access(candidate, constants.X_OK);
+				return candidate;
+			} catch {
+				// Not here, or not a program this account can run.
+			}
+		}
+	}
+	return undefined;
+}
+
 /**
  * The program `command` names, for Atomic to run as root on Linux (`sudo` itself, what it runs, or what runs as root):
  * only from the system's own folders, never from PATH, whose folders another account (or this one) may be able to
  * change. `sudo` is given that path and never looks a name up itself. `undefined` when there is none.
  */
 export function findPrivilegedProgram(command: string): Promise<string | undefined> {
-	return findProgram(command, { PATH: LINUX_SYSTEM_FOLDERS.join(":") }, "linux");
+	return findInFolders(command, LINUX_SYSTEM_FOLDERS, "linux");
 }
 
 /**
@@ -169,23 +193,9 @@ export async function findProgram(
 	platform: NodeJS.Platform = process.platform,
 ): Promise<string | undefined> {
 	const windows = platform === "win32";
-	const path = windows ? win32 : posix;
 	if (/[\\/]/u.test(command) || (windows && /^[A-Za-z]:/u.test(command))) return command;
 	if (windows && command.toLowerCase() === "powershell.exe") return windowsPowerShell();
-	const names = windows && path.extname(command) === "" ? [`${command}.exe`, `${command}.com`] : [command];
-	for (const folder of programFolders(env, platform)) {
-		for (const name of names) {
-			const candidate = path.join(folder, name);
-			try {
-				if (!(await stat(candidate)).isFile()) continue;
-				if (!windows) await access(candidate, constants.X_OK);
-				return candidate;
-			} catch {
-				// Not here, or not a program this account can run.
-			}
-		}
-	}
-	return undefined;
+	return findInFolders(command, programFolders(env, platform), platform);
 }
 
 /** The programs of `tools` that {@link findProgram} can't find: not installed, or not in an absolute folder on PATH. */
