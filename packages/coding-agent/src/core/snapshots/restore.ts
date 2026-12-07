@@ -24,6 +24,7 @@ import { snapshotOptionWords } from "../snapshot-storage/errors.js";
 import {
 	DEFAULT_SNAPSHOT_GRACE_SECONDS,
 	ENV_SNAPSHOTS_EXPECT,
+	ENV_SNAPSHOTS_SETTINGS_SOURCES,
 	manifestObjectKey,
 	openSnapshotObjectStore,
 	type PublishSnapshotBlobInput,
@@ -886,6 +887,20 @@ function interruptedRestoreKept(
 	});
 }
 
+/** A mount helper as a restore resolved it: its socket, an absolute path, and its images folder. */
+interface MountHelperRoute {
+	readonly socket: string;
+	readonly imageDir?: string;
+}
+
+/** The mount helper an interrupted restore recorded that it went through, when its record names one. */
+function recordedMountHelper(marker: WorktreeRestoreMarker): MountHelperRoute | undefined {
+	const route = marker.mountHelper as { readonly socket?: unknown; readonly imageDir?: unknown } | undefined;
+	if (typeof route?.socket !== "string" || route.socket === "") return undefined;
+	if (route.imageDir !== undefined && typeof route.imageDir !== "string") return undefined;
+	return { socket: route.socket, ...(route.imageDir !== undefined ? { imageDir: route.imageDir } : {}) };
+}
+
 /**
  * What a restore through a mount helper left for the host to settle when the helper may hold the image it placed: the
  * image, the previous one beside it, the memory folder it wrote, its record, and the helper it went through.
@@ -896,8 +911,11 @@ interface HeldImage {
 	readonly record: string;
 	/** A virtual machine's disk (`--attach-disk`), not a slot. */
 	readonly disk: boolean;
-	/** The helper's socket and images folder as the restore resolved them: only that helper's answer counts. */
-	readonly helper: { readonly socket: string | undefined; readonly imageDir: string | undefined };
+	/**
+	 * The helper the restore that placed the image went through, `undefined` when Atomic has no record of it: only that
+	 * helper's answer counts.
+	 */
+	readonly helper: MountHelperRoute | undefined;
 	/** The `--memory-into` folder this restore wrote and kept, when it did. */
 	readonly memoryFolder?: string;
 }
@@ -907,25 +925,38 @@ interface HeldImage {
  * image, the previous one or a memory folder before the same helper confirms the detach and the host has kept copies.
  */
 function heldImageAdvice(held: HeldImage): string {
-	const detach = [
-		"atomic snapshots host detach --image",
-		quoteShellWord(held.targetImagePath),
-		...(held.helper.socket !== undefined ? ["--mount-helper", quoteShellWord(resolve(held.helper.socket))] : []),
-		...(held.helper.imageDir !== undefined ? ["--mount-helper-image-dir", quoteShellWord(held.helper.imageDir)] : []),
-	].join(" ");
+	const what = held.disk ? "that disk" : "that image";
+	const detach = `atomic snapshots host detach --image ${quoteShellWord(held.targetImagePath)}`;
+	const confirmed = "and go on only once it reports the image detached or not attached";
+	const helper =
+		held.helper !== undefined
+			? `Ask the mount helper the restore that placed it went through whether it holds ${what}: if it does, it stays usable as it is. ` +
+				`To restore again, detach it first through that same helper with \`${detach} ${mountHelperFlags(held.helper)}\`, ` +
+				`run where ${ENV_SNAPSHOTS_SETTINGS_SOURCES} is unset or includes flags so that helper is the one asked, ${confirmed}. `
+			: `Atomic has no record of the mount helper the restore that placed it went through. Find that helper and ask it whether it holds ${what}: ` +
+				`if it does, it stays usable as it is. To restore again, detach it first through that helper with \`${detach}\` and its socket and images folder ` +
+				`as --mount-helper and --mount-helper-image-dir, ${confirmed}: another helper's answer says nothing about it. `;
 	const kept = [held.targetImagePath, held.backupPath, held.memoryFolder]
 		.filter((path): path is string => path !== undefined)
 		.map((path) => `"${path}"`);
 	const keptList = kept.length > 1 ? `${kept.slice(0, -1).join(", ")} and ${kept.at(-1)}` : kept[0];
 	return (
-		`Ask the helper whether it holds ${held.disk ? "that disk" : "that image"}: if it does, it stays usable as it is. ` +
-		`To restore again, detach it first through the same mount helper with \`${detach}\`, and go on only once that helper reports it detached or not attached. ` +
+		helper +
 		`Then move ${keptList} somewhere else to keep ${kept.length > 1 ? "them" : "it"}, delete the record "${held.record}", ` +
 		`and run the restore again: it builds the generation from storage.` +
 		(held.disk && held.memoryFolder === undefined
 			? " A memory folder a restore of that disk wrote with --memory-into stays as well: move it too, or name a new one."
 			: "")
 	);
+}
+
+/** The `--mount-helper` and `--mount-helper-image-dir` flags that name `route`. */
+function mountHelperFlags(route: MountHelperRoute): string {
+	return [
+		"--mount-helper",
+		quoteShellWord(route.socket),
+		...(route.imageDir !== undefined ? ["--mount-helper-image-dir", quoteShellWord(route.imageDir)] : []),
+	].join(" ");
 }
 
 /**
@@ -1200,6 +1231,14 @@ async function restoreSnapshotAttempt(
 				});
 	// The host's mount helper owns its slot folder: Atomic never makes, lists or resolves it.
 	const usesMountHelper = explicitController === undefined && config.mountHelper !== undefined;
+	// The helper this restore goes through, as its record names it: a later restore's advice must name this one.
+	const mountHelperRoute: MountHelperRoute | undefined =
+		usesMountHelper && config.mountHelper !== undefined
+			? {
+					socket: resolve(config.mountHelper),
+					...(config.mountHelperImageDir !== undefined ? { imageDir: config.mountHelperImageDir } : {}),
+				}
+			: undefined;
 	const expectPayload = parseExpectOption(options.expect, options.env);
 	try {
 		assertGenerationOption("headMustBe", options.headMustBe);
@@ -1618,7 +1657,7 @@ async function restoreSnapshotAttempt(
 					backupPath,
 					record: restoreMarkerPath(stateDir),
 					disk: true,
-					helper: { socket: config.mountHelper, imageDir: config.mountHelperImageDir },
+					helper: recordedMountHelper(boundMarker),
 				});
 				if (options.allowOverwrite === false) {
 					return { status: "conversation-only", why: "kept", message: kept.message };
@@ -2157,6 +2196,7 @@ async function restoreSnapshotAttempt(
 				backupImagePath: plannedBackupPath,
 				phase: "staged",
 				...(attachedDisk !== undefined ? { attachedDisk: true as const } : {}),
+				...(mountHelperRoute !== undefined ? { mountHelper: mountHelperRoute } : {}),
 				startedAt: restoreTimeIso,
 			});
 			if (options.onAfterMarkerWritten) {
@@ -2319,6 +2359,7 @@ async function restoreSnapshotAttempt(
 				backupImagePath: plannedBackupPath,
 				phase: "swapping",
 				...(attachedDisk !== undefined ? { attachedDisk: true as const } : {}),
+				...(mountHelperRoute !== undefined ? { mountHelper: mountHelperRoute } : {}),
 				...(originalStamp
 					? {
 							originalStamp,
@@ -2684,7 +2725,7 @@ async function restoreSnapshotAttempt(
 						backupPath: backupImagePath,
 						record: restoreMarkerPath(stateDir),
 						disk,
-						helper: { socket: config.mountHelper, imageDir: config.mountHelperImageDir },
+						helper: mountHelperRoute,
 						...(disk && restoredMemory.image !== undefined
 							? { memoryFolder: restoredMemory.image.image.folder.path }
 							: {}),

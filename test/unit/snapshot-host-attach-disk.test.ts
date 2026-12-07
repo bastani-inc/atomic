@@ -241,7 +241,16 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 		writeFileSync(image, "the previous disk");
 		// The helper may have attached the restored image: its answer doesn't say.
 		vm.helper.garble("attach-disk");
-		const restore = () =>
+		// Another helper over the same images and slots, which a retry or a shell may name instead.
+		const other = await startStandInMountHelper({
+			root: join(vm.sandbox.root, "other-helper"),
+			images: vm.images,
+			slots: vm.slots,
+			name: "other",
+			makeSlots: false,
+			onCleanup: (cleanup) => cleanups.push(cleanup),
+		});
+		const restore = (mountHelper = vm.helper.path) =>
 			restoreSnapshotInternal({
 				cwd: vm.sandbox.root,
 				chain: CHAIN,
@@ -251,6 +260,7 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 				expectGeneration: 1,
 				force: true,
 				...vm.host,
+				snapshots: { ...vm.host.snapshots, mountHelper },
 			}).then(
 				() => assert.fail("the restore went ahead"),
 				(error: unknown) => error,
@@ -263,7 +273,7 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 		assert.match(lost.message, /restore\.json/u);
 		assert.match(
 			lost.message,
-			/detach it first through the same mount helper with `atomic snapshots host detach --image \S+ --mount-helper \S+ --mount-helper-image-dir \S+`, and go on only once that helper reports it detached or not attached/u,
+			/detach it first through that same helper with `atomic snapshots host detach --image \S+ --mount-helper \S+ --mount-helper-image-dir \S+`, run where ATOMIC_SNAPSHOTS_SETTINGS_SOURCES is unset or includes flags so that helper is the one asked, and go on only once it reports the image detached or not attached/u,
 		);
 		assert.match(
 			lost.message,
@@ -280,9 +290,9 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 		assert.equal(readFileSync(join(vm.images, aside[0]!), "utf8"), "the previous disk");
 		assert.deepEqual(vm.helper.ops, ["attach-disk"]);
 
-		// The retry finds the interrupted restore's record and touches nothing, even forced.
+		// The retry, through the other helper, finds the interrupted restore's record and touches nothing, even forced.
 		vm.helper.clear();
-		const kept = await restore();
+		const kept = await restore(other.path);
 		assert.ok(isSnapshotError(kept), String(kept));
 		assert.equal(kept.code, "chain-conflict");
 		assert.match(
@@ -294,6 +304,10 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 		assert.ok(readFileSync(image).equals(restored), "the restored image is still at the path");
 		assert.equal(readFileSync(join(vm.images, aside[0]!), "utf8"), "the previous disk");
 		assert.deepEqual(vm.helper.ops, []);
+		assert.deepEqual(other.ops, []);
+		// Its advice names the helper the interrupted restore went through, not the retry's.
+		assert.ok(kept.message.includes(`--mount-helper ${vm.helper.path} `), kept.message);
+		assert.ok(!kept.message.includes(other.path), kept.message);
 
 		// A restore into the slot that shares the disk's record keeps them as well: it doesn't detach the disk by name.
 		const slotRetry = await restoreSnapshotInternal({
@@ -314,20 +328,10 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 		assert.ok(readFileSync(image).equals(restored), "the restored image is still at the path");
 		assert.deepEqual(vm.helper.ops, []);
 
-		// The advice works. The detach it names goes to the helper the restore went through, even run from elsewhere with
-		// another default helper and images folder.
+		// The advice works. The detach it names goes to the helper the restore went through, even run from elsewhere where
+		// the default helper is the other one.
 		const command = /`(atomic snapshots host detach [^`]+)`/u.exec(kept.message)?.[1];
 		assert.ok(command !== undefined, kept.message);
-		const defaultImages = join(vm.sandbox.root, "default-images");
-		mkdirSync(defaultImages);
-		const defaultHelper = await startStandInMountHelper({
-			root: join(vm.sandbox.root, "default-helper"),
-			images: defaultImages,
-			slots: vm.slots,
-			name: "default",
-			makeSlots: false,
-			onCleanup: (cleanup) => cleanups.push(cleanup),
-		});
 		const elsewhere = join(vm.sandbox.root, "elsewhere");
 		mkdirSync(elsewhere);
 		const lines: string[] = [];
@@ -336,8 +340,8 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 			agentDir: vm.sandbox.agentDir,
 			env: {
 				ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env,flags",
-				ATOMIC_SNAPSHOTS_MOUNT_HELPER: defaultHelper.path,
-				ATOMIC_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR: defaultImages,
+				ATOMIC_SNAPSHOTS_MOUNT_HELPER: other.path,
+				ATOMIC_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR: vm.images,
 			},
 			stdout: (line) => lines.push(line),
 			stderr: (line) => lines.push(line),
@@ -347,8 +351,24 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 			vm.helper.requests.filter((request) => request.op === "detach"),
 			[{ op: "detach", imageId: "disk-1" }],
 		);
-		assert.deepEqual(defaultHelper.ops, []);
+		assert.deepEqual(other.ops, []);
 		vm.helper.clear();
+
+		// A record that doesn't name its helper gets no ready-made command: the host has to find that helper.
+		const { mountHelper: _recorded, ...unnamed } = JSON.parse(readFileSync(record!, "utf8")) as Record<
+			string,
+			unknown
+		>;
+		assert.ok(_recorded !== undefined, "the record names the helper the restore went through");
+		writeFileSync(record!, JSON.stringify(unnamed));
+		const noRoute = await restore(other.path);
+		assert.ok(isSnapshotError(noRoute), String(noRoute));
+		assert.match(
+			noRoute.message,
+			/Atomic has no record of the mount helper the restore that placed it went through/u,
+		);
+		assert.doesNotMatch(noRoute.message, /--mount-helper \//u);
+		assert.deepEqual(other.ops, []);
 
 		// With both images moved aside to keep them and the record deleted, the restore builds the generation again.
 		const keptCopies = join(vm.sandbox.root, "kept-images");
@@ -390,7 +410,7 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 		);
 		assert.ok(isSnapshotError(lost), String(lost));
 		assert.match(lost.message, /may have mounted the restored image at ".*disk-1\.img" all the same/u);
-		assert.match(lost.message, /Ask the helper whether it holds that image/u);
+		assert.match(lost.message, /whether it holds that image/u);
 		assert.doesNotMatch(lost.message, /--attach-disk|that disk/u);
 		assert.deepEqual(vm.helper.ops, ["detach", "attach"]);
 	});
