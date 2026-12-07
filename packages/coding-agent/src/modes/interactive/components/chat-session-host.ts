@@ -46,6 +46,7 @@ import {
 	dropExpandedOverrides,
 	entryExpands,
 	entryIsExpanded,
+	redrawKeptChatSessionEntry,
 	renderChatSessionBody,
 	renderChatSessionEditor,
 	renderChatSessionEntry,
@@ -213,6 +214,7 @@ export class ChatSessionHost<TExtraEntry extends ChatTranscriptEntryLike = never
 		});
 		this.state = new ChatSessionHostState(opts, {
 			renderEntry: (state, entry) => renderChatSessionEntry(state, entry),
+			redrawKept: (state, entry, component) => redrawKeptChatSessionEntry(state, entry, component),
 			transcriptCacheKey: (state, entry) => transcriptCacheKey(state, entry),
 		});
 		this.steering = opts.steering;

@@ -629,19 +629,7 @@ export function renderChatSessionEntry<TExtraEntry extends ChatTranscriptEntryLi
 			entry.kind === "tool" || entry.kind === "custom" ? { ...options, ui: entryTui(state, entry) } : options,
 			state.assistantCard,
 		);
-		if (entry.kind === "tool") {
-			const row = component as Partial<{
-				setGroupHead(head: ToolGroupHead | undefined): void;
-				setGroupRole(role: ToolGroupRole): void;
-			}>;
-			row.setGroupHead?.(groupHeadOf(state, entry));
-			const hold = syncToolImageHold(state, entry);
-			if (hold !== undefined) {
-				row.setGroupRole?.(hold.drawnRole());
-				imageHoldOf(component)?.give(hold.imagesHeld());
-				hold.noteDrawn();
-			}
-		}
+		if (entry.kind === "tool") syncToolRow(state, entry, component);
 		const echoed = resolveEchoedInitialPrompt(state);
 		if (
 			entry.kind === "user" &&
@@ -657,6 +645,55 @@ export function renderChatSessionEntry<TExtraEntry extends ChatTranscriptEntryLi
 		return new Text("", 0, 0);
 	}
 	return state.renderExtraEntry(entry, expanded);
+}
+
+type ToolRow = Partial<{
+	setGroupHead(head: ToolGroupHead | undefined): void;
+	setGroupRole(role: ToolGroupRole): void;
+}>;
+
+/** Gives the row drawn for the tool call `entry` its place in its group and its image hold, as the entry has them now. */
+function syncToolRow<TExtraEntry extends ChatTranscriptEntryLike>(
+	state: ChatSessionHostState<TExtraEntry>,
+	entry: ToolChatEntry,
+	component: Component,
+): void {
+	const row = component as ToolRow;
+	row.setGroupHead?.(groupHeadOf(state, entry));
+	const hold = syncToolImageHold(state, entry);
+	if (hold === undefined) {
+		row.setGroupRole?.(entry.groupRole ?? STANDALONE_ROLE);
+		return;
+	}
+	row.setGroupRole?.(hold.drawnRole());
+	imageHoldOf(component)?.give(hold.imagesHeld());
+	hold.noteDrawn();
+}
+
+/**
+ * A saved row's kept renderer, drawn again for `entry` instead of a new one: it takes the expansion and, for a tool
+ * call, the image settings, output padding and group place the entry has now, as a new row would be drawn with them
+ * (Ctrl+O, a click, a changed setting, a regroup).
+ */
+export function redrawKeptChatSessionEntry<TExtraEntry extends ChatTranscriptEntryLike>(
+	state: ChatSessionHostState<TExtraEntry>,
+	entry: ChatSessionHostEntry<TExtraEntry>,
+	component: Component,
+): void {
+	if (!isChatMessageEntry(entry)) return;
+	const row = component as Partial<{
+		setExpanded(expanded: boolean): void;
+		setShowImages(show: boolean): void;
+		setImageWidthCells(width: number): void;
+		setOutputPad(outputPad: number): void;
+	}>;
+	row.setExpanded?.(drawnExpanded(state, entry));
+	if (entry.kind !== "tool") return;
+	const options = chatMessageRenderOptions(state, false);
+	row.setShowImages?.(options.showImages ?? true);
+	if (options.imageWidthCells !== undefined) row.setImageWidthCells?.(options.imageWidthCells);
+	if (options.outputPad !== undefined) row.setOutputPad?.(options.outputPad);
+	syncToolRow(state, entry, component);
 }
 
 /**
