@@ -222,6 +222,7 @@ export function completionIdOf(entry: SessionEntry): string | undefined {
 const SESSION_STATE_TYPES = new Set(["model_change", "thinking_level_change"]);
 const BRANCH_CUSTOM_STATE_TYPES = new Set([
 	"atomic.tool-deactivation",
+	"atomic.tool-origins",
 	"codemode-store",
 	"event_subscription",
 	"event_subscription_processed",

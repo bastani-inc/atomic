@@ -3,9 +3,11 @@ import {
 	LIST_MCP_RESOURCES_TOOL,
 	READ_MCP_RESOURCE_TOOL,
 } from "../extensions/mcp/resources.js";
+import { getBuiltinExtensionEntryLabel } from "./extensions/builtin-extension-entry-labels.ts";
 import type { SubagentChildPolicy } from "./extensions/types.ts";
 import { isMandatoryRuntimeTool } from "./mandatory-runtime-tools.ts";
-import { BUILTIN_PATH_PREFIX } from "./source-info.ts";
+import { BUILTIN_PATH_PREFIX, type SourceInfo } from "./source-info.ts";
+import type { RecordedToolOrigin } from "./tool-origins.ts";
 
 export function createToolNameMatcher(entries: Iterable<string>): (name: string) => boolean {
 	const names = new Set<string>();
@@ -42,6 +44,31 @@ export function optionalBuiltinExtensionForTool(name: string): string | undefine
 	return OPTIONAL_BUILTIN_EXTENSION_TOOLS.get(name);
 }
 
+export function defaultToolOrigin(name: string): RecordedToolOrigin {
+	const builtinExtension = OPTIONAL_BUILTIN_EXTENSION_TOOLS.get(name);
+	return builtinExtension !== undefined ? `${BUILTIN_PATH_PREFIX}${builtinExtension}` : "extension";
+}
+
+export function classifyToolOrigin(
+	name: string,
+	sourceInfo: SourceInfo | undefined,
+	baseToolNames: { has(toolName: string): boolean },
+): RecordedToolOrigin | undefined {
+	if (baseToolNames.has(name) || sourceInfo?.path.startsWith("<builtin:")) return "core";
+	if (isMandatoryRuntimeTool(name)) return "mandatory";
+	if (!sourceInfo || sourceInfo.source === "sdk") return undefined;
+	if (sourceInfo.path.startsWith(BUILTIN_PATH_PREFIX)) {
+		const ext = sourceInfo.path.slice(BUILTIN_PATH_PREFIX.length);
+		return ext.length > 0 ? `${BUILTIN_PATH_PREFIX}${ext}` : "extension";
+	}
+	if (sourceInfo.configurationOrigin === "bundled") {
+		const label = getBuiltinExtensionEntryLabel(sourceInfo.path);
+		if (label === "intercom") return "mandatory";
+		if (label !== undefined) return `${BUILTIN_PATH_PREFIX}${label}`;
+	}
+	return "extension";
+}
+
 export interface ExtensionLoadFlagsSnapshot {
 	readonly noExtensions?: boolean;
 	readonly noBuiltinExtensions?: boolean;
@@ -49,17 +76,27 @@ export interface ExtensionLoadFlagsSnapshot {
 	readonly additionalExtensionPaths?: readonly string[];
 }
 
+function isOptionalBuiltinLeftOut(builtinExtension: string, snapshot: ExtensionLoadFlagsSnapshot): boolean {
+	if (snapshot.disabledBuiltinExtensions?.includes(builtinExtension)) return true;
+	if (snapshot.noBuiltinExtensions !== true) return false;
+	return !(snapshot.additionalExtensionPaths?.includes(`${BUILTIN_PATH_PREFIX}${builtinExtension}`) ?? false);
+}
+
 export function isLeftOutByExtensionFlags(
 	name: string,
 	snapshot: ExtensionLoadFlagsSnapshot | undefined,
 	baseToolNames: { has(toolName: string): boolean },
+	recordedOrigin?: RecordedToolOrigin,
 ): boolean {
 	if (!snapshot || baseToolNames.has(name) || isMandatoryRuntimeTool(name)) return false;
+	if (recordedOrigin !== undefined) {
+		if (recordedOrigin === "core" || recordedOrigin === "mandatory") return false;
+		if (recordedOrigin === "extension") return snapshot.noExtensions === true;
+		return isOptionalBuiltinLeftOut(recordedOrigin.slice(BUILTIN_PATH_PREFIX.length), snapshot);
+	}
 	const builtinExtension = OPTIONAL_BUILTIN_EXTENSION_TOOLS.get(name);
 	if (builtinExtension !== undefined) {
-		if (snapshot.disabledBuiltinExtensions?.includes(builtinExtension)) return true;
-		if (snapshot.noBuiltinExtensions !== true) return false;
-		return !(snapshot.additionalExtensionPaths?.includes(`${BUILTIN_PATH_PREFIX}${builtinExtension}`) ?? false);
+		return isOptionalBuiltinLeftOut(builtinExtension, snapshot);
 	}
 	return snapshot.noExtensions === true;
 }

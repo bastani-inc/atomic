@@ -33,7 +33,7 @@ import { abortCurrentGeneration, pauseQueuedMessages } from "./agent-session-que
 import { sessionClosing } from "./agent-session-release.ts";
 import { ensureRetryPromise, rateLimitGuidance, retryIsCurrent } from "./agent-session-retry.ts";
 import { disposeShellStartupFiles } from "./agent-session-shell-startup.ts";
-import { recordExplicitToolDeactivations } from "./agent-session-state.ts";
+import { recordExplicitToolDeactivations, recordToolOrigins } from "./agent-session-state.ts";
 import {
 	type AgentSessionEvent,
 	type AgentSessionEventListener,
@@ -508,7 +508,10 @@ export async function _processAgentEvent(
 					event.message,
 					queuedMessageId === undefined ? undefined : { queuedMessageId },
 				);
-				if (event.message.role === "system") await recordExplicitToolDeactivations(this, event.message);
+				if (event.message.role === "system") {
+					await recordExplicitToolDeactivations(this, event.message);
+					await recordToolOrigins(this, event.message);
+				}
 			}
 		} catch (error) {
 			recordPersistenceFailure(this, event.message, error);

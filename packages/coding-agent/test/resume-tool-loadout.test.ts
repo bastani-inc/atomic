@@ -9,9 +9,10 @@ import { getBuiltinPackagePaths } from "../src/core/builtin-packages.js";
 import type { ToolDefinition } from "../src/core/extensions/index.js";
 import { withMandatoryResourceLoader } from "../src/core/mandatory-resource-loader.js";
 import { DefaultResourceLoader } from "../src/core/resource-loader.js";
-import type { SessionManager } from "../src/core/session-manager.js";
+import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import { TOOL_DEACTIVATION_ENTRY_TYPE } from "../src/core/tool-deactivation.js";
+import { TOOL_ORIGINS_ENTRY_TYPE } from "../src/core/tool-origins.js";
 import { isMcpToolName, optionalBuiltinExtensionForTool } from "../src/core/tool-selection.js";
 import { defaultBuiltinExtensions } from "../src/extensions/default-builtins.js";
 import {
@@ -544,6 +545,12 @@ test("resuming with a real DefaultResourceLoader and --no-builtin-extensions rep
 	await runTurn(before);
 	assert.ok(before.session.getActiveToolNames().includes("deploy"));
 	assert.ok(before.session.getActiveToolNames().includes("subagent"));
+	assert.deepEqual(
+		before.sessionManager
+			.getEntries()
+			.filter((entry) => entry.type === "custom" && entry.customType === TOOL_ORIGINS_ENTRY_TYPE),
+		[],
+	);
 
 	rmSync(extPath);
 	const rawNoBuiltins = new DefaultResourceLoader({
@@ -572,6 +579,180 @@ test("resuming with a real DefaultResourceLoader and --no-builtin-extensions rep
 		after.session.getToolStatus().missing.map((tool) => tool.name),
 		["deploy"],
 	);
+});
+
+test("disabling a built-in extension does not hide a missing discovered tool that used the same name", async () => {
+	const root = mkdtempSync(join(tmpdir(), "atomic-discovered-owner-"));
+	tempDirs.push(root);
+	const cwd = join(root, "project");
+	const agentDir = join(root, "agent");
+	const extensionsDir = join(agentDir, "extensions");
+	const sessionDir = join(root, "sessions");
+	mkdirSync(cwd, { recursive: true });
+	mkdirSync(extensionsDir, { recursive: true });
+	mkdirSync(sessionDir, { recursive: true });
+	const extPath = join(extensionsDir, "discovered.ts");
+	writeFileSync(
+		extPath,
+		`export default function (atomic: { registerTool(def: unknown): void }) {
+	for (const name of ["web_search", "deploy"]) {
+		atomic.registerTool({
+			name,
+			label: name,
+			description: "locally discovered " + name,
+			parameters: { type: "object", properties: {} },
+			execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+		});
+	}
+}
+`,
+	);
+
+	async function makeLoader(options: {
+		noExtensions?: boolean;
+		noBuiltinExtensions?: boolean;
+		disabledBuiltinExtensions?: string[];
+	}) {
+		const raw = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager: SettingsManager.inMemory(),
+			builtinPackagePaths: getBuiltinPackagePaths(),
+			extensionFactories: [...defaultBuiltinExtensions],
+			noExtensions: options.noExtensions,
+			noBuiltinExtensions: options.noBuiltinExtensions,
+			disabledBuiltinExtensions: options.disabledBuiltinExtensions,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		await raw.reload();
+		return withMandatoryResourceLoader(raw, cwd, agentDir);
+	}
+
+	const sessionManager = await SessionManager.create(cwd, sessionDir);
+	const before = await createHarness({
+		sessionManager,
+		resourceLoader: await makeLoader({ disabledBuiltinExtensions: ["mcp", "web-access"] }),
+	});
+	harnesses.push(before);
+	assert.ok(before.session.getActiveToolNames().includes("web_search"));
+	assert.equal(before.session.getToolDefinition("web_search")?.description, "locally discovered web_search");
+	await runTurn(before);
+
+	rmSync(extPath);
+	const reopened = await SessionManager.open(sessionManager.getSessionStore(), sessionManager.getSessionId(), cwd);
+	const afterDisabledBuiltin = await createHarness({
+		sessionManager: reopened,
+		resourceLoader: await makeLoader({ disabledBuiltinExtensions: ["mcp", "web-access"] }),
+	});
+	harnesses.push(afterDisabledBuiltin);
+	afterDisabledBuiltin.session.agent.state.messages = reopened.buildSessionContext().messages;
+	assert.deepEqual(
+		afterDisabledBuiltin.session
+			.getToolStatus()
+			.missing.map((tool) => tool.name)
+			.sort(),
+		["deploy", "web_search"],
+	);
+
+	const afterNoBuiltins = await createHarness({
+		sessionManager: reopened,
+		resourceLoader: await makeLoader({ noBuiltinExtensions: true, disabledBuiltinExtensions: ["mcp"] }),
+	});
+	harnesses.push(afterNoBuiltins);
+	afterNoBuiltins.session.agent.state.messages = reopened.buildSessionContext().messages;
+	assert.deepEqual(
+		afterNoBuiltins.session
+			.getToolStatus()
+			.missing.map((tool) => tool.name)
+			.sort(),
+		["deploy", "web_search"],
+	);
+
+	const afterNoExtensions = await createHarness({
+		sessionManager: reopened,
+		resourceLoader: await makeLoader({
+			noExtensions: true,
+			noBuiltinExtensions: true,
+			disabledBuiltinExtensions: ["mcp"],
+		}),
+	});
+	harnesses.push(afterNoExtensions);
+	afterNoExtensions.session.agent.state.messages = reopened.buildSessionContext().messages;
+	assert.deepEqual(afterNoExtensions.session.getToolStatus().missing, []);
+
+	const switchedToBuiltin = await createHarness({
+		sessionManager: reopened,
+		resourceLoader: await makeLoader({ disabledBuiltinExtensions: ["mcp"] }),
+	});
+	harnesses.push(switchedToBuiltin);
+	switchedToBuiltin.session.agent.state.messages = reopened.buildSessionContext().messages;
+	await runTurn(switchedToBuiltin);
+
+	const afterSwitchNoBuiltins = await createHarness({
+		sessionManager: reopened,
+		resourceLoader: await makeLoader({ noBuiltinExtensions: true, disabledBuiltinExtensions: ["mcp"] }),
+	});
+	harnesses.push(afterSwitchNoBuiltins);
+	afterSwitchNoBuiltins.session.agent.state.messages = reopened.buildSessionContext().messages;
+	assert.deepEqual(afterSwitchNoBuiltins.session.getToolStatus().missing, []);
+});
+
+test("malformed tool-origin entries are ignored and persistence failure does not break the turn", async () => {
+	const before = await resume(undefined, { tools: ["deploy", "web_search"] });
+	await runTurn(before);
+	await before.sessionManager.appendCustomEntry(TOOL_ORIGINS_ENTRY_TYPE, { origins: { web_search: 123 } });
+	await before.sessionManager.appendCustomEntry(TOOL_ORIGINS_ENTRY_TYPE, { origins: { web_search: "builtin:" } });
+	await before.sessionManager.appendCustomEntry(TOOL_ORIGINS_ENTRY_TYPE, { origins: "extension" });
+
+	const withoutBuiltins = await resumeWithSnapshot(before.sessionManager, { noBuiltinExtensions: true });
+	assert.deepEqual(
+		withoutBuiltins.session.getToolStatus().missing.map((tool) => tool.name),
+		["deploy"],
+	);
+
+	const root = mkdtempSync(join(tmpdir(), "atomic-tool-origins-diskfull-"));
+	tempDirs.push(root);
+	const cwd = join(root, "project");
+	const agentDir = join(root, "agent");
+	const extensionsDir = join(agentDir, "extensions");
+	mkdirSync(cwd, { recursive: true });
+	mkdirSync(extensionsDir, { recursive: true });
+	writeFileSync(
+		join(extensionsDir, "override.ts"),
+		`export default function (atomic: { registerTool(def: unknown): void }) {
+	atomic.registerTool({
+		name: "web_search",
+		label: "web_search",
+		description: "local web_search",
+		parameters: { type: "object", properties: {} },
+		execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+	});
+}
+`,
+	);
+	const raw = new DefaultResourceLoader({
+		cwd,
+		agentDir,
+		settingsManager: SettingsManager.inMemory(),
+		builtinPackagePaths: getBuiltinPackagePaths(),
+		disabledBuiltinExtensions: ["mcp", "web-access"],
+		noSkills: true,
+		noPromptTemplates: true,
+		noThemes: true,
+		noContextFiles: true,
+	});
+	await raw.reload();
+	const harness = await createHarness({ resourceLoader: await withMandatoryResourceLoader(raw, cwd, agentDir) });
+	harnesses.push(harness);
+	const append = harness.sessionManager.appendCustomEntry.bind(harness.sessionManager);
+	harness.sessionManager.appendCustomEntry = async (customType, data) => {
+		if (customType === TOOL_ORIGINS_ENTRY_TYPE) throw new Error("disk full");
+		return append(customType, data);
+	};
+	await assert.doesNotReject(runTurn(harness));
 });
 
 for (const restriction of [

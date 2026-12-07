@@ -27,7 +27,15 @@ import {
 } from "./tool-deactivation.ts";
 import { applyToolLoadout, isToolDeclarationHidden } from "./tool-loadout.js";
 import {
+	isToolOriginsEntryData,
+	type RecordedToolOrigin,
+	TOOL_ORIGINS_ENTRY_TYPE,
+	type ToolOriginsEntryData,
+} from "./tool-origins.ts";
+import {
 	activatesOnRegistration,
+	classifyToolOrigin,
+	defaultToolOrigin,
 	isLeftOutByExtensionFlags,
 	isMcpToolName,
 	isRegisteredToolAllowed,
@@ -120,6 +128,7 @@ function toolStatusReport(session: AgentSession, git: GitToolStatus | undefined)
 	const source = toolSelectionSource(session);
 	const modifiers = [...session._defaultToolModifiers];
 	const extensionSnapshot = session._resourceLoader.getInheritanceSnapshot?.();
+	const recorded = recordedToolLoadout(session);
 	return buildToolStatusReport({
 		tools: [...session._toolDefinitions.values()],
 		activeToolNames: session.getActiveToolNames(),
@@ -131,11 +140,16 @@ function toolStatusReport(session: AgentSession, git: GitToolStatus | undefined)
 		},
 		isExcluded: session._excludedTools,
 		isAllowed: session._allowedTools,
-		recordedActiveNames: recordedToolLoadout(session)?.current.filter(
+		recordedActiveNames: recorded?.current.filter(
 			(name) =>
 				!isMcpToolName(name) &&
 				!isRetiredToolName(name) &&
-				!isLeftOutByExtensionFlags(name, extensionSnapshot, session._baseToolDefinitions) &&
+				!isLeftOutByExtensionFlags(
+					name,
+					extensionSnapshot,
+					session._baseToolDefinitions,
+					recorded.origins.get(name),
+				) &&
 				(!session._usesDefaultTools || applyToolModifiers([name], session._defaultToolModifiers).includes(name)),
 		),
 		git,
@@ -194,6 +208,36 @@ export async function recordExplicitToolDeactivations(session: AgentSession, mes
 		return;
 	}
 	for (const name of tools) session._explicitToolDeactivations.delete(name);
+}
+
+export async function recordToolOrigins(session: AgentSession, message: SystemMessage): Promise<void> {
+	const recorded = recordedToolLoadout(session);
+	const candidates = new Set<string>([
+		...(message.toolsAdded ?? []).map((tool) => tool.name),
+		...(recorded ? [...recorded.origins.keys()].filter((name) => session._toolDefinitions.has(name)) : []),
+	]);
+	const updates: Record<string, RecordedToolOrigin> = Object.create(null);
+	let count = 0;
+	for (const name of candidates) {
+		if (isMcpToolName(name) || isRetiredToolName(name)) continue;
+		const actual = classifyToolOrigin(
+			name,
+			session._toolDefinitions.get(name)?.sourceInfo,
+			session._baseToolDefinitions,
+		);
+		if (actual === undefined || actual === "core" || actual === "mandatory") continue;
+		const effective = recorded?.origins.get(name) ?? defaultToolOrigin(name);
+		if (actual === effective) continue;
+		updates[name] = actual;
+		count++;
+	}
+	if (count === 0) return;
+	const data: ToolOriginsEntryData = { origins: { ...updates } };
+	try {
+		await session.sessionManager.appendCustomEntry(TOOL_ORIGINS_ENTRY_TYPE, data);
+	} catch (error) {
+		reportDebug("storage", "tool-origins-not-recorded", failureDebugFields(error));
+	}
 }
 
 export function _setActiveTools(this: AgentSession, toolNames: string[]): void {
@@ -558,6 +602,7 @@ export interface RecordedToolLoadout {
 	readonly mentioned: ReadonlySet<string>;
 	/** Removed tools whose latest removal was an explicit deactivation; see {@link TOOL_DEACTIVATION_ENTRY_TYPE}. */
 	readonly explicitlyRemoved: ReadonlySet<string>;
+	readonly origins: ReadonlyMap<string, RecordedToolOrigin>;
 }
 
 /** The recorded loadout of the selected branch, or undefined when it recorded none. */
@@ -566,6 +611,7 @@ export function recordedToolLoadout(session: AgentSession): RecordedToolLoadout 
 	// the tools still added. Replaying them gives the current loadout and every tool the branch mentioned.
 	const systemMessages: SystemMessage[] = [];
 	const explicitlyRemoved = new Set<string>();
+	const origins = new Map<string, RecordedToolOrigin>();
 	for (const entry of session.sessionManager.getBranch()) {
 		const message =
 			entry.type === "message" && entry.message.role === "system"
@@ -582,6 +628,12 @@ export function recordedToolLoadout(session: AgentSession): RecordedToolLoadout 
 			isToolDeactivationEntryData(entry.data)
 		) {
 			for (const name of entry.data.tools) explicitlyRemoved.add(name);
+		} else if (
+			entry.type === "custom" &&
+			entry.customType === TOOL_ORIGINS_ENTRY_TYPE &&
+			isToolOriginsEntryData(entry.data)
+		) {
+			for (const [name, origin] of Object.entries(entry.data.origins)) origins.set(name, origin);
 		}
 	}
 	if (systemMessages.length === 0) return undefined;
@@ -593,6 +645,7 @@ export function recordedToolLoadout(session: AgentSession): RecordedToolLoadout 
 				.map((tool) => tool.name),
 		),
 		explicitlyRemoved,
+		origins,
 	};
 }
 
