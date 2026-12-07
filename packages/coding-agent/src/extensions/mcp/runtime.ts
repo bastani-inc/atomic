@@ -16,7 +16,7 @@ import {
 	resolveHeadersOrThrowAsync,
 	resolveTemplateConfigValue,
 } from "../../core/resolve-config-value.ts";
-import { noteConfiguredCredential } from "../../core/shell-environment-policy.ts";
+import { applyShellEnvironmentPolicy, noteConfiguredCredential } from "../../core/shell-environment-policy.ts";
 import { sliceTail } from "../../core/tools/truncate.ts";
 import {
 	type AuthProvider,
@@ -260,6 +260,8 @@ export async function createDefaultTransport(
 		});
 	}
 	if (!config.command) throw new Error(`MCP server "${name}" has no command or url`);
+	if (entry.environment && "error" in entry.environment)
+		throw new Error(`MCP server "${name}" was not started: ${entry.environment.error}`);
 	const env: Record<string, string> = {};
 	for (const [key, value] of Object.entries(config.env ?? {})) {
 		env[key] = await resolveConfigValueOrThrowAsync(value, `MCP server "${name}" env "${key}"`);
@@ -269,6 +271,11 @@ export async function createDefaultTransport(
 		args: config.args?.map(expandHome),
 		cwd: resolve(cwd, expandHome(config.cwd ?? ".")),
 		projectCwd: cwd,
+		// The global policy, then the project's: a project only narrows what the global one passes.
+		inheritedEnv: (entry.environment?.policies ?? [undefined]).reduce<NodeJS.ProcessEnv>(
+			(inherited, policy) => applyShellEnvironmentPolicy(inherited, policy),
+			process.env,
+		),
 		env,
 		stderr: "pipe",
 	});
