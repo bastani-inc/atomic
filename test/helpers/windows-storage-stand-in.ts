@@ -73,6 +73,8 @@ export interface WindowsStorageModel {
 	fileIds: Record<string, string>;
 	/** Images `Get-DiskImage` answers for with nothing at all: no record and no error. */
 	diskImageSilent: string[];
+	/** Images `Get-DiskImage` answers for with a record that has no `Attached`. */
+	diskImageWithoutAttached: string[];
 	/** Identities `Mount-DiskImage` sets in `fileIds`: another file put at a name while the script works. */
 	fileIdsOnMount: Record<string, string>;
 	/**
@@ -127,6 +129,7 @@ export function emptyModel(): WindowsStorageModel {
 		fileIds: {},
 		fileIdsOnMount: {},
 		diskImageSilent: [],
+		diskImageWithoutAttached: [],
 		hangOn: "",
 		shadowedAfterAdd: {},
 		fail: {},
@@ -172,6 +175,7 @@ function global:Get-DiskImage {
   if (Assert-FakeOk 'Get-DiskImage' $PSCmdlet) { return }
   $s = Read-FakeState
   if (@($s.diskImageSilent) -contains $ImagePath) { return }
+  if (@($s.diskImageWithoutAttached) -contains $ImagePath) { return [pscustomobject]@{ ImagePath = $ImagePath; FakeDiskNumber = $s.images[$ImagePath] } }
   if (-not $s.images.ContainsKey($ImagePath)) { Write-Error -Message ('The system cannot find the file specified: ' + $ImagePath) -ErrorId 'HRESULT 0x80070002'; return }
   [pscustomobject]@{ ImagePath = $ImagePath; Attached = [bool]($s.attached | Where-Object { $_ -eq $ImagePath }); FakeDiskNumber = $s.images[$ImagePath] }
 }

@@ -155,6 +155,13 @@ pwshTest("the Windows script that creates a worktree image", () => {
 			},
 		],
 		[
+			"Windows answers with a record that doesn't say whether it is attached",
+			(model: WindowsStorageModel, image: string) => {
+				model.images[image] = 9;
+				model.diskImageWithoutAttached.push(image);
+			},
+		],
+		[
 			"it stays attached after the detach",
 			(model: WindowsStorageModel, image: string) => {
 				model.images[image] = 9;
@@ -401,19 +408,24 @@ pwshTest("the Windows script that settles a stopped image creation", () => {
 		});
 	}
 
-	test("answers UNKNOWN when Windows answers with no record for the staged image", () => {
-		const standIn = standInWith();
-		const image = join(standIn.dir, ".atomic-new-image-1-test.vhdx");
-		writeFileSync(image, "new image");
-		standIn.update((model) => {
-			model.images[image] = 5;
-			model.attached.push(image);
-			model.diskImageSilent.push(image);
+	for (const [answer, knob] of [
+		["no record", "diskImageSilent"],
+		["a record that doesn't say whether it is attached", "diskImageWithoutAttached"],
+	] as const) {
+		test(`answers UNKNOWN, detaching nothing, when Windows answers with ${answer} for the staged image`, () => {
+			const standIn = standInWith();
+			const image = join(standIn.dir, ".atomic-new-image-1-test.vhdx");
+			writeFileSync(image, "new image");
+			standIn.update((model) => {
+				model.images[image] = 5;
+				model.attached.push(image);
+				model[knob].push(image);
+			});
+			const res = standIn.run(windowsSettleNewImageScript(image));
+			assert.deepEqual(lines(res.stdout), ["UNKNOWN"]);
+			assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), []);
 		});
-		const res = standIn.run(windowsSettleNewImageScript(image));
-		assert.deepEqual(lines(res.stdout), ["UNKNOWN"]);
-		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), []);
-	});
+	}
 
 	test("answers UNKNOWN when Windows can't tell whether the staged image is attached", () => {
 		const standIn = standInWith((model) => {
