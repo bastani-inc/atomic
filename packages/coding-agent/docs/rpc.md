@@ -51,7 +51,7 @@ Common startup options from `atomic --help` include:
 - `--session-store <path>`: Select a SQLite session database file (can't be combined with `--session-dir` or `--no-session`).
 - `--session-prefix <prefix>`: Set a table prefix for `--session-store` (defaults to empty).
 - `--storage <json>` or `--storage-file <path>`: Select session storage for this process.
-- `--snapshots`, `--no-snapshots`, `--snapshots-storage <url>`, `--snapshots-base-storage <url>`, `--snapshots-credential-file <path>`, `--snapshots-base-credential-file <path>`, `--snapshots-chain <chain-id>`, or `--snapshots-engine <mode>`: Configure worktree snapshot storage for this process (see [Worktree snapshots over RPC](#worktree-snapshots-over-rpc) and [Store snapshots in the cloud](/worktree-snapshots/cloud-storage)).
+- `--snapshots`, `--no-snapshots`, `--snapshots-storage <url>`, `--snapshots-base-storage <url>`, `--snapshots-credential-file <path>`, `--snapshots-base-credential-file <path>`, or `--snapshots-chain <chain-id>`: Configure worktree snapshot storage for this process (see [Worktree snapshots over RPC](#worktree-snapshots-over-rpc) and [Store snapshots in the cloud](/worktree-snapshots/cloud-storage)).
 - `--tools <tools>`, `--no-tools`, `--no-builtin-tools`, or `--exclude-tools <tools>`: Control which tools are active.
 
 <Note>
@@ -118,7 +118,7 @@ The following RPC commands manage worktree snapshots for the active session:
 | Command | Purpose |
 | --- | --- |
 | `set_snapshots` | Updates session-scoped snapshot configuration (`on`, `storage`, `chain`, `credential`) without writing `settings.json` unless `"persist": true` is passed (refuses `enabled` and unsupported fields such as `encryption` instead of ignoring them; configure encryption through `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, `settings.json`, or the SDK before session start). When snapshots are active afterward, runs a storage write/read check (up to 15 seconds) and returns `check` (`{ ok, code?, message, latencyMs? }`) and `lastCheck` without changing `active` on a failed check. Secrets in `credential` stay in memory and are never written to disk or echoed back. |
-| `get_state` | Returns `data.snapshots` showing both `on` (requested) and `active` (effective) state, provenance (`source`, `storageSource`, `chainSource`), storage URL and type, active engine, non-secret `credential` metadata (`type`, `expiresAt`, `source`), `last` snapshot summary, `lastCheck` (`{ ok, code?, message, at }`, the session's last storage check or save), and `configError` if misconfigured. |
+| `get_state` | Returns `data.snapshots` showing both `on` (requested) and `active` (effective) state, provenance (`source`, `storageSource`, `chainSource`), storage URL and type, non-secret `credential` metadata (`type`, `expiresAt`, `source`), `last` snapshot summary, `lastCheck` (`{ ok, code?, message, at }`, the session's last storage check or save), and `configError` if misconfigured. |
 | `save_snapshot` | Saves a quiesced disk-image snapshot (`reason`: `"manual"` or `"release"`, optional `stopBackgroundWork` and `newChain`) and responds only after objects, manifest, and chain head are durable. |
 | `list_snapshots` | Lists retained generations and the store head summary (including opaque `attestation`) for the active or named `chain`. |
 | `rollback_snapshot` | Restores an earlier generation (`to`: generation number or snapshot ID) and publishes a new head at `head + 1` after mount succeeds. |

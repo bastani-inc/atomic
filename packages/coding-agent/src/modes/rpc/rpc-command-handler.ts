@@ -332,7 +332,6 @@ export function createRpcCommandHandler({
 				storageSource: cfg.storageSource,
 				...(effectiveChain !== undefined ? { chain: effectiveChain } : {}),
 				chainSource: effectiveChainSource,
-				engine: cfg.engine,
 				...(credential !== undefined ? { credential } : {}),
 				...(last !== undefined ? { last } : {}),
 				...(storageError !== undefined
@@ -348,7 +347,6 @@ export function createRpcCommandHandler({
 				active: false,
 				source: request.source,
 				storageSource: "default",
-				engine: "auto",
 				configError: { code: snapErr.code, message: snapErr.message },
 				...(lastCheck !== undefined ? { lastCheck } : {}),
 			};

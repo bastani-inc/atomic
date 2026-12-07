@@ -147,14 +147,11 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 			"/run/secrets/snap.json",
 			"--snapshots-chain",
 			"doc-99",
-			"--snapshots-engine",
-			"content",
 		]);
 		assert.equal(args.snapshotsEnabled, true);
 		assert.equal(args.snapshotsStorage, "az://acct/container/p1");
 		assert.equal(args.snapshotsCredentialFile, "/run/secrets/snap.json");
 		assert.equal(args.snapshotsChain, "doc-99");
-		assert.equal(args.snapshotsEngine, "content");
 		assert.deepEqual(args.diagnostics, []);
 
 		const disabled = parseArgs(["--no-snapshots"]);
@@ -580,7 +577,6 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 					enabled: true,
 					storage: pathToFileURL(join(tempDir, "project-store")).href,
 					chain: "project-chain",
-					engine: "content",
 					imageSizeBytes: 1024 * 1024 * 1024,
 					compression: "none",
 					baseFrom: "main",

@@ -30,7 +30,6 @@ describe("snapshot settings passed by the SDK, the command line and RPC", () => 
 				on: true,
 				storage: sandbox.storeUrl,
 				baseStorage,
-				engine: "content",
 				chain: "chain-sdk",
 				imageSizeBytes: 64 * 1024 * 1024,
 				maxDiffBytes: 1024 * 1024 * 1024,
@@ -53,8 +52,6 @@ describe("snapshot settings passed by the SDK, the command line and RPC", () => 
 		assert.equal(config.storageSource, "sdk");
 		assert.ok(config.baseStorage);
 		assert.equal(config.baseStorageSource, "sdk");
-		assert.equal(config.engine, "content");
-		assert.equal(config.engineSource, "sdk");
 		assert.equal(config.chain, "chain-sdk");
 		assert.equal(config.chainSource, "sdk");
 		assert.equal(config.imageSizeBytes, 64 * 1024 * 1024);
@@ -88,14 +85,12 @@ describe("snapshot settings passed by the SDK, the command line and RPC", () => 
 		const { sandbox, base } = setup();
 		const config = await resolveEffectiveSnapshotConfig({
 			...base,
-			cli: { on: true, storage: sandbox.storeUrl, chain: "chain-cli", compression: "none", engine: "content" },
-			sdk: { chain: "chain-sdk", engine: "auto" },
+			cli: { on: true, storage: sandbox.storeUrl, chain: "chain-cli", compression: "none" },
+			sdk: { chain: "chain-sdk" },
 			rpc: { chain: "chain-rpc" },
 		});
 		assert.equal(config.chain, "chain-rpc");
 		assert.equal(config.chainSource, "rpc");
-		assert.equal(config.engine, "auto");
-		assert.equal(config.engineSource, "sdk");
 		assert.equal(config.compression, "none");
 		assert.equal(config.compressionSource, "cli");
 		assert.equal(config.storageSource, "cli");

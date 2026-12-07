@@ -392,7 +392,6 @@ function sdkOptionsToRawInput(sdk: SnapshotSdkOptions | undefined): RawSnapshotS
 		...("enabled" in sdk ? { enabled: (sdk as { readonly enabled?: unknown }).enabled } : {}),
 		...(sdk.storage !== undefined ? { storage: sdk.storage } : {}),
 		...(sdk.baseStorage !== undefined ? { baseStorage: sdk.baseStorage } : {}),
-		...(sdk.engine !== undefined ? { engine: sdk.engine } : {}),
 		...(sdk.chain !== undefined ? { chain: sdk.chain } : {}),
 		...(sdk.imageSizeBytes !== undefined ? { imageSizeBytes: sdk.imageSizeBytes } : {}),
 		...(sdk.maxDiffBytes !== undefined ? { maxDiffBytes: sdk.maxDiffBytes } : {}),
@@ -2566,7 +2565,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						bdiffOutput: rawBdiffPath,
 						targetFile: imagePath,
 						baseFile: localBasePath,
-						engine: config.engine,
+						engine: "auto",
 						verify: true,
 					});
 					await scanChangedRanges({ path: imagePath }, rawBdiffPath);
@@ -2620,7 +2619,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 								bdiffOutput: rawBdiffPath,
 								targetFd: target.fd,
 								baseFile: localBasePath,
-								engine: config.engine,
+								engine: "auto",
 								verify: true,
 							});
 							await scanChangedRanges({ fd: target.fd }, rawBdiffPath);
@@ -2643,7 +2642,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 							bdiffOutput: rawBdiffPath,
 							targetFile: targetPath,
 							baseFile: localBasePath,
-							engine: config.engine,
+							engine: "auto",
 							verify: true,
 						});
 						await scanChangedRanges({ path: targetPath }, rawBdiffPath);
@@ -3364,7 +3363,6 @@ export async function snapshotStatusInternal(
 			on: request.on,
 			active: false,
 			source: request.source,
-			engine: "auto",
 			imageFormat,
 			turnEndSupported: turnEnd.supported,
 			...(turnEnd.note ? { turnEndNote: turnEnd.note } : {}),
@@ -3527,8 +3525,6 @@ export async function snapshotStatusInternal(
 		baseStorageSource: config.baseStorageSource,
 		...(effectiveChain ? { chain: effectiveChain } : {}),
 		chainSource: effectiveChainSource,
-		engine: config.engine,
-		engineSource: config.engineSource,
 		...(availableEngine ? { availableEngine } : {}),
 		...(fsType ? { fsType } : {}),
 		imageFormat,

@@ -72,7 +72,7 @@ import {
 } from "./core/session-storage.js";
 import { deduplicateDiagnostics } from "./core/settings-diagnostics.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
-import { type BlockdiffEngine, setCliSnapshotFlags } from "./core/snapshots/index.js";
+import { setCliSnapshotFlags } from "./core/snapshots/index.js";
 import { recordStartupThinkingLevel, savedConversationThinkingLevel } from "./core/startup-thinking-level.ts";
 import { isTeamProfileError, StorageConfigError } from "./core/storage/errors.js";
 import { takeStorageAdoptionNotice } from "./core/storage/file-identity.js";
@@ -408,7 +408,6 @@ export async function main(argv: string[], options?: MainOptions) {
 			? { baseCredentialFile: parsed.snapshotsBaseCredentialFile }
 			: {}),
 		...(parsed.snapshotsChain !== undefined ? { chain: parsed.snapshotsChain } : {}),
-		...(parsed.snapshotsEngine !== undefined ? { engine: parsed.snapshotsEngine as BlockdiffEngine } : {}),
 	});
 	if (engineEnv.child === "1" && engineEnv.apiKey) parsed.apiKey = engineEnv.apiKey;
 	if (parsed.diagnostics.length > 0) {

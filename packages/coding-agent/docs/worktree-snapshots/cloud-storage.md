@@ -359,8 +359,8 @@ Every surface reads the same settings using one precedence order (highest first)
 
 1. **RPC** (`set_snapshots`)
 2. **SDK** (`createAgentSession({ snapshots })`)
-3. **CLI flag** (`--snapshots` or `--no-snapshots`, `--snapshots-storage URL`, `--snapshots-base-storage URL`, `--snapshots-credential-file PATH`, `--snapshots-base-credential-file PATH`, `--snapshots-chain CHAIN_ID`, `--snapshots-engine MODE`)
-4. **Environment variable** (`ATOMIC_SNAPSHOTS`, `ATOMIC_SNAPSHOTS_STORAGE`, `ATOMIC_SNAPSHOTS_BASE_STORAGE`, `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE`, `ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE`, `ATOMIC_SNAPSHOTS_CHAIN`, `ATOMIC_SNAPSHOTS_ENGINE`)
+3. **CLI flag** (`--snapshots` or `--no-snapshots`, `--snapshots-storage URL`, `--snapshots-base-storage URL`, `--snapshots-credential-file PATH`, `--snapshots-base-credential-file PATH`, `--snapshots-chain CHAIN_ID`)
+4. **Environment variable** (`ATOMIC_SNAPSHOTS`, `ATOMIC_SNAPSHOTS_STORAGE`, `ATOMIC_SNAPSHOTS_BASE_STORAGE`, `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE`, `ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE`, `ATOMIC_SNAPSHOTS_CHAIN`)
 5. **Project settings** (`.atomic/settings.json`, only in a trusted project)
 6. **Global settings** (`~/.atomic/agent/settings.json`)
 7. **Default** (snapshots off, no storage set)
@@ -439,7 +439,7 @@ Run `atomic snapshots status` at any time to see the requested state, the effect
     { "id": "2", "type": "get_state" }
     ```
 
-    `set_snapshots` is session-scoped by default (reporting `source: "rpc"` without editing `settings.json`); pass `"persist": true` and optional `"scope": "global"` or `"project"` to save it. When snapshots are active afterward, `set_snapshots` also runs a storage write/read check (up to 15 seconds) and returns `check` (`{ ok, code?, message, latencyMs? }`) and `lastCheck` without changing `active` on a failed check. `get_state` includes `data.snapshots` with `on` (requested), `active` (effective: `true` only when `on` is `true` and valid storage is configured), `source`, `storage`, `storageType`, `storageSource`, `chain`, `engine`, non-secret `credential` metadata (`type`, `expiresAt`, `source`), `lastCheck` (`{ ok, code?, message, at }`, the session's last storage check or save), and `configError` when misconfigured. Secrets are never returned. See [RPC protocol](/rpc/protocol#set_snapshots).
+    `set_snapshots` is session-scoped by default (reporting `source: "rpc"` without editing `settings.json`); pass `"persist": true` and optional `"scope": "global"` or `"project"` to save it. When snapshots are active afterward, `set_snapshots` also runs a storage write/read check (up to 15 seconds) and returns `check` (`{ ok, code?, message, latencyMs? }`) and `lastCheck` without changing `active` on a failed check. `get_state` includes `data.snapshots` with `on` (requested), `active` (effective: `true` only when `on` is `true` and valid storage is configured), `source`, `storage`, `storageType`, `storageSource`, `chain`, non-secret `credential` metadata (`type`, `expiresAt`, `source`), `lastCheck` (`{ ok, code?, message, at }`, the session's last storage check or save), and `configError` when misconfigured. Secrets are never returned. See [RPC protocol](/rpc/protocol#set_snapshots).
   </Tab>
 </Tabs>
 

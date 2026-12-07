@@ -16,7 +16,6 @@ const ALIASES: Readonly<Record<string, string>> = {
 	"--snapshots-credential-file": "--credential-file",
 	"--snapshots-base-credential-file": "--base-credential-file",
 	"--snapshots-mount-helper": "--mount-helper",
-	"--snapshots-engine": "--engine",
 };
 
 /** The words before the first option of a usage line, and the positional argument a test passes there. */
@@ -32,8 +31,6 @@ const VALUES: Readonly<Record<string, string>> = {
 	"--generation": "1",
 	"--grace": "1800",
 	"--size": "1048576",
-	"--engine": "auto",
-	"--snapshots-engine": "auto",
 	"--head-must-be": "0",
 	"--expect-generation": "0",
 };
@@ -191,10 +188,6 @@ describe("atomic snapshots --json stays one JSON document on stdout", () => {
 			[
 				["base", "create", "--size", "big", "--json"],
 				'Invalid --size value "big": expected a positive whole number of bytes. Run "atomic snapshots --help" for usage.',
-			],
-			[
-				["save", "--engine", "fast", "--json"],
-				'Invalid --engine value "fast": expected auto, metadata-only, or content. Run "atomic snapshots --help" for usage.',
 			],
 			[["bogus", "--json"], 'Unknown snapshots subcommand "bogus". Run "atomic snapshots --help" for usage.'],
 		];
