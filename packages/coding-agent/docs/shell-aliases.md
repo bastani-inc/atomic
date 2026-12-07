@@ -20,6 +20,26 @@ PY
 
 Once a model turn has run for a quarter of a second, your shell starts reading its startup files, if it hasn't already this session, so they usually load while the model answers. A command that runs before they finish waits for the rest. If your shell takes longer than 10 seconds, Atomic stops it and runs commands without your definitions. Atomic reads the files once per session, so a change to a startup file applies after you start a new session with `/new` or restart Atomic.
 
+### Sessions that start together
+
+Sessions that start together, such as a session and the subagents it starts at once, share one read of your bash or zsh startup files. A session uses what another session's read recorded, instead of starting your shell again, when all of the following are true:
+
+- Both run in the same Atomic process, with the same shell and working directory.
+- Both have the same environment, apart from the variables that name one session, such as `ATOMIC_SESSION_ID` and `PI_SESSION_ID`. Atomic also sets the session's provider, model, and reasoning level in the environment (see [Bash and PowerShell session environment](/environment-variables#bash-and-powershell-session-environment)), so sessions that use different models read the files separately.
+- The other session started reading less than 30 seconds earlier.
+
+Closing one session doesn't affect the others.
+
+A change to one of the startup files in [Which startup files Atomic reads](#which-startup-files-atomic-reads), or to the system-wide files that those shells read, reaches the next session right away, because a session never uses a read of the older files. A change to another file that they source, such as a version manager's script, can take up to 30 seconds to reach a new session.
+
+While your shell reads its startup files for sessions that can share the read, those variables hold an ID that the sessions have in common, not each session's own. A check that `ATOMIC_SESSION_ID` is set works as before, and commands get these variables exactly as they would without a shared read. When something your startup files define contains that ID, for example with `export LOG_FILE="/tmp/$ATOMIC_SESSION_ID.log"`, each session reads the files again with its own ID.
+
+Each session also reads the startup files itself in these cases:
+
+- The read it would use failed, or stopped because its session closed. The session then gets the full 10 seconds for its own read.
+- One of the startup files is larger than 1 MiB, or isn't a regular file.
+- The startup files are PowerShell profiles.
+
 ### What commands get
 
 Commands get the following definitions from your startup files:
