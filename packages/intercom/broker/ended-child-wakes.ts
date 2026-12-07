@@ -106,6 +106,8 @@ const queuedForWake = new WeakSet<HeldSend>();
 const heldWhilePaused = new WeakSet<HeldSend>();
 
 const maybeDelivered = new WeakSet<HeldSend>();
+const wakeChains = new WeakMap<HeldSend, WakeChainEvidence>();
+const missingWakeChain = new WeakSet<HeldSend>();
 
 /**
  * Durable wake queue: a queued message an earlier broker had already handed to its subagent, which did not confirm it
@@ -118,6 +120,29 @@ export function markMaybeDelivered(held: HeldSend): void {
 
 export function isMaybeDelivered(held: HeldSend): boolean {
 	return maybeDelivered.has(held);
+}
+
+/** Attach broker-derived admission-time wake chain evidence to a queued send. */
+export function setWakeChain(held: HeldSend, chain: WakeChainEvidence): void {
+	missingWakeChain.delete(held);
+	wakeChains.set(held, chain);
+}
+
+export function wakeChainOf(held: HeldSend): WakeChainEvidence | undefined {
+	return wakeChains.get(held);
+}
+
+/**
+ * Mark a restored queued send that lacks valid broker-derived chain evidence: it stays queued for owner-authorized
+ * child registration, never substitutes the sender's current depth, and never originates an automatic wake.
+ */
+export function markMissingWakeChain(held: HeldSend): void {
+	wakeChains.delete(held);
+	missingWakeChain.add(held);
+}
+
+export function isMissingWakeChain(held: HeldSend): boolean {
+	return missingWakeChain.has(held);
 }
 
 /** Whether this held send was answered `queued` and waits for its child to be resumed, rather than holding its sender. */
@@ -152,6 +177,13 @@ export interface WakeChainEvidence {
 	readonly depth: number;
 	/** Monotonic timestamp (`now()`) when the sender's wake chain window expires; absent for depth 1. */
 	readonly expiresAt?: number;
+}
+
+/** Broker-derived wake chain evidence persisted alongside a queued message so broker restarts preserve it. */
+export interface PersistedWakeChainEvidence {
+	readonly depth: number;
+	/** Wall-clock milliseconds (`Date.now()`) when the sender's wake chain window expires; absent for depth 1. */
+	readonly expiresAtWall?: number;
 }
 
 /**
@@ -232,6 +264,27 @@ export class EndedChildWakeBudget {
 			return { depth: 1 };
 		}
 		return { depth: awake.depth + 1, expiresAt: awake.at + this.windowMs };
+	}
+
+	/** Convert captured monotonic chain evidence into wall-clock form for durable storage across broker restarts. */
+	persistChain(chain: WakeChainEvidence): PersistedWakeChainEvidence {
+		if (chain.depth <= 1 || chain.expiresAt === undefined) return { depth: 1 };
+		const remaining = Math.max(0, chain.expiresAt - this.now());
+		if (remaining === 0) return { depth: 1 };
+		return { depth: chain.depth, expiresAtWall: Math.round(this.wallNow() + Math.min(remaining, this.windowMs)) };
+	}
+
+	/**
+	 * Translate persisted wall-clock chain evidence safely onto this process's monotonic clock. A backwards wall-clock
+	 * step is clamped to at most one wake window so the chain never stays active longer than a window.
+	 */
+	restoreChain(persisted: PersistedWakeChainEvidence): WakeChainEvidence {
+		if (!Number.isSafeInteger(persisted.depth) || persisted.depth <= 1 || persisted.expiresAtWall === undefined)
+			return { depth: 1 };
+		if (!Number.isFinite(persisted.expiresAtWall)) return { depth: 1 };
+		const remaining = persisted.expiresAtWall - this.wallNow();
+		if (remaining <= 0) return { depth: 1 };
+		return { depth: persisted.depth, expiresAt: this.now() + Math.min(remaining, this.windowMs) };
 	}
 
 	/**

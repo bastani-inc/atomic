@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
 import type net from "node:net";
+import { join } from "node:path";
 import { afterEach, test, vi } from "vitest";
 import {
 	DepartedChildren,
+	departureKey,
 	type JournalDeparture,
 	type RestoredEndedQueue,
 	type WakeSender,
 } from "../../packages/intercom/broker/departed-children.js";
+import { DurableEndedQueue, type RestoredEndedQueues } from "../../packages/intercom/broker/durable-ended-queue.js";
 import {
 	ENDED_CHILD_OWNER_AWAY_MAX_MS,
+	ENDED_CHILD_WAKE_CHAIN_MAX,
 	ENDED_CHILD_WAKE_WINDOW_MS,
 	ENDED_CHILD_WAKES_PER_WINDOW,
 	EndedChildWakeBudget,
@@ -19,6 +23,13 @@ import {
 	RESUMING_RECIPIENT_TARGET,
 } from "../../packages/intercom/broker/ended-child-wakes.js";
 import type { HeldSend } from "../../packages/intercom/broker/restoring-recipients.js";
+import {
+	type BrokerConnectedSession,
+	detachSend,
+	type SendClientMessage,
+} from "../../packages/intercom/broker/send-handler.js";
+import { openLocalEndedChildQueueStore } from "../../packages/intercom/broker/sql-ended-child-queue-store.js";
+import { makeTempDirectory, removeTempDirectory } from "../helpers/runtime.js";
 
 /**
  * #5999 durable wake queue: what a restarted broker does with the messages an earlier one kept for subagents that
@@ -448,4 +459,302 @@ test("when a restarted owner reports the child ended before restore finishes, a 
 	);
 	assert.equal(cancelled.failed.length, 1);
 	assert.match(cancelled.failed[0]!.reason, /recipient_cancelled/);
+});
+
+function durableSenderSession(id: string, name: string, supervisorId?: string): BrokerConnectedSession {
+	return {
+		socket: {} as net.Socket,
+		info: { id, name, cwd: "/repo", model: "m", pid: 1, startedAt: 1, lastActivity: 1, groups: ["default"] },
+		registrationGroup: "default",
+		registrationName: name,
+		...(supervisorId === undefined ? {} : { supervisorId }),
+	};
+}
+
+function durableSend(messageId: string, from: BrokerConnectedSession, childName = CHILD): HeldSend {
+	const clientMessage = {
+		type: "send" as const,
+		to: childName,
+		wakeEndedRecipient: true as const,
+		message: { id: messageId, timestamp: 1, content: { text: messageId } },
+	};
+	detachSend(clientMessage as unknown as SendClientMessage, from);
+	return {
+		socket: from.socket,
+		senderId: from.info.id,
+		messageId,
+		clientMessage,
+	};
+}
+
+function wakeSenderFor(from: BrokerConnectedSession): WakeSender {
+	return {
+		id: from.info.id,
+		info: from.info,
+		waker: { id: from.info.id, name: from.info.name },
+		...(from.supervisorId !== undefined && from.registrationName !== undefined
+			? { wakeKey: departureKey(from.supervisorId, from.registrationName) }
+			: {}),
+	};
+}
+
+async function openBrokerInstance(
+	dbPath: string,
+	holder: string,
+	clock: { mono: () => number; wall: () => number },
+	onWake: (wake: EndedChildWakeRequest) => void,
+) {
+	const budget = new EndedChildWakeBudget(clock.mono, undefined, undefined, undefined, clock.wall);
+	const failed: EndedChildWakeFailure[] = [];
+	let restoredSnapshot: RestoredEndedQueues | undefined;
+	const queue = new DurableEndedQueue({
+		openStore: () => openLocalEndedChildQueueStore(dbPath, holder),
+		routingStarted: () => undefined,
+		retireStore: () => {},
+		budget,
+		delivered: () => "unknown",
+		log: () => {},
+	});
+	const departed = new DepartedChildren(() => {}, undefined, undefined, undefined, {
+		failed: (failures) => failed.push(...failures),
+		wake: onWake,
+		budget,
+		ownerLive: () => true,
+		ownerHost: () => HOST,
+		journal: queue.journal,
+		storedBytes: (held) => queue.storedBytes(held),
+		storedCounts: (dep) => queue.storedCounts(dep),
+	});
+	await queue.decide((snapshot) => {
+		restoredSnapshot = snapshot;
+		budget.restore(snapshot.budget);
+		for (const wake of departed.restore(snapshot.queues, () => OWNER, clock.wall())) onWake(wake);
+	});
+	await queue.untilLoaded();
+	await queue.untilCounted();
+	return { queue, departed, budget, failed, restoredSnapshot };
+}
+
+test("persisted admission-time chain evidence survives broker restart when the sender later resets or deepens its run", async () => {
+	const dir = makeTempDirectory("ecq-chain-restart-");
+	try {
+		const dbPath = join(dir, "ended-child-queue.sqlite");
+		let mono = 10_000;
+		let wall = 1_700_000_000_000;
+		const clock = { mono: () => mono, wall: () => wall };
+		const woken1: EndedChildWakeRequest[] = [];
+		const broker1 = await openBrokerInstance(dbPath, "broker-1", clock, (w) => woken1.push(w));
+
+		const senderA = durableSenderSession("sess-a", "subagent-a", OWNER);
+		const senderAKey = departureKey(OWNER, "subagent-a");
+		const targetKey = departureKey(OWNER, CHILD);
+
+		// Case 1 (lower replacement before broker restart):
+		// Sender A is awake at depth 2 -> its message to B carries wake depth 3. Fill B's burst window so it defers.
+		broker1.budget.awoke(senderAKey, 2);
+		broker1.budget.commit(targetKey, 1);
+		broker1.budget.commit(targetKey, 1);
+		mark(broker1.departed, "completed");
+		mono += 10_000;
+		wall += 10_000;
+		const adm1 = broker1.departed.admitWake(CHILD, wakeSenderFor(senderA), durableSend("m-lower", senderA));
+		assert.equal(adm1.kind, "queued");
+		if (adm1.kind === "queued" && adm1.kept) await adm1.kept;
+
+		// Before broker 1 crashes, owner manually resumes sender A (durable depth becomes 0).
+		mono += 5_000;
+		wall += 5_000;
+		broker1.budget.resumedByOwner(senderAKey);
+		await broker1.queue.close();
+
+		// Broker 2 starts 60 seconds later (past the 1-min burst window, still inside the 10-min chain window).
+		mono = 500; // fresh process monotonic clock!
+		wall += 60_000;
+		const woken2: EndedChildWakeRequest[] = [];
+		const broker2 = await openBrokerInstance(dbPath, "broker-2", clock, (w) => woken2.push(w));
+		const marked2 = mark(broker2.departed, "completed");
+		assert.equal(marked2.wakes.length, 1, "window opened across restart so wake fires immediately");
+		assert.equal(
+			marked2.wakes[0]!.depth,
+			3,
+			"restored message preserves admission-time depth 3 despite sender reset",
+		);
+		assert.equal(broker2.departed.answerWake(OWNER, CHILD, marked2.wakes[0]!.wakeId, true), true);
+		assert.deepEqual(
+			broker2.departed.registered(CHILD, new Set(["default"]), OWNER).map((h) => h.messageId),
+			["m-lower"],
+		);
+		broker2.queue.settled(["m-lower"]);
+		await broker2.queue.close();
+
+		// Case 2 (higher replacement before broker restart):
+		// Sender A starts at depth 0 (wake depth 1); peer P coalesces behind it; then A wakes at depth 4 before crash.
+		const dbPath2 = join(dir, "ended-child-queue-higher.sqlite");
+		mono = 10_000;
+		wall = 1_700_001_000_000;
+		const broker3 = await openBrokerInstance(dbPath2, "broker-3", clock, () => {});
+		const peerP = durableSenderSession("sess-p", "peer-p");
+		broker3.budget.commit(targetKey, 1);
+		broker3.budget.commit(targetKey, 1);
+		mark(broker3.departed, "completed");
+		mono += 5_000;
+		wall += 5_000;
+		const admClean = broker3.departed.admitWake(CHILD, wakeSenderFor(senderA), durableSend("m-clean", senderA));
+		const admPeer = broker3.departed.admitWake(CHILD, wakeSenderFor(peerP), durableSend("m-peer", peerP));
+		assert.equal(admClean.kind, "queued");
+		assert.equal(admPeer.kind, "queued");
+		if (admClean.kind === "queued" && admClean.kept) await admClean.kept;
+		if (admPeer.kind === "queued" && admPeer.kept) await admPeer.kept;
+
+		// Before crash, an unrelated deep chain wakes sender A at depth 4.
+		mono += 5_000;
+		wall += 5_000;
+		broker3.budget.awoke(senderAKey, ENDED_CHILD_WAKE_CHAIN_MAX);
+		await broker3.queue.close();
+
+		// Broker 4 starts after burst window opens: m-clean keeps depth 1 and delivers [m-clean, m-peer] without failure.
+		mono = 200;
+		wall += 60_000;
+		const broker4 = await openBrokerInstance(dbPath2, "broker-4", clock, () => {});
+		const marked4 = mark(broker4.departed, "completed");
+		assert.equal(marked4.wakes.length, 1);
+		assert.equal(marked4.wakes[0]!.depth, 1, "higher replacement of sender before restart never poisons queued wake");
+		assert.equal(broker4.failed.length, 0);
+		assert.equal(broker4.departed.answerWake(OWNER, CHILD, marked4.wakes[0]!.wakeId, true), true);
+		assert.deepEqual(
+			broker4.departed.registered(CHILD, new Set(["default"]), OWNER).map((h) => h.messageId),
+			["m-clean", "m-peer"],
+		);
+		await broker4.queue.close();
+	} finally {
+		removeTempDirectory(dir);
+	}
+});
+
+test("restored message lacking broker-derived chain evidence stays queued for owner-authorized registration but never originates a wake", async () => {
+	const dir = makeTempDirectory("ecq-missing-chain-");
+	try {
+		const dbPath = join(dir, "ended-child-queue.sqlite");
+		const store = await openLocalEndedChildQueueStore(dbPath, "legacy-broker");
+		const legacySender = durableSenderSession("sess-a", "subagent-a", OWNER);
+		const msg = durableSend("m-legacy", legacySender);
+		// Simulate a legacy or corrupted row whose sender_json lacks valid wakeChain evidence.
+		await store.add({
+			messageId: "m-legacy",
+			ownerSessionId: OWNER,
+			ownerHost: HOST,
+			childKey: CHILD,
+			child: {
+				childName: CHILD,
+				group: "default",
+				aliases: [],
+				childId: "run:0",
+				outcome: "completed",
+				messages: "wake",
+			},
+			sender: {
+				info: legacySender.info,
+				registrationGroup: "default",
+				registrationName: "subagent-a",
+				supervisorId: OWNER,
+			},
+			request: msg.clientMessage as Record<string, unknown>,
+			bytes: 128,
+			queuedAt: Date.now(),
+		});
+		await store.close();
+
+		let mono = 1_000;
+		let wall = 1_700_002_000_000;
+		const clock = { mono: () => mono, wall: () => wall };
+		const woken: EndedChildWakeRequest[] = [];
+		const broker = await openBrokerInstance(dbPath, "broker-after", clock, (w) => woken.push(w));
+
+		// Owner re-report must NOT originate an automatic wake from the missing-evidence row.
+		assert.deepEqual(mark(broker.departed, "completed").wakes, []);
+		assert.equal(woken.length, 0);
+		assert.equal(broker.failed.length, 0, "missing-evidence row stays queued rather than failing");
+
+		// A new valid message joining behind it can originate a wake without the legacy row failing or poisoning it,
+		// and if that valid message is unqueued while deferred, the legacy row still must not originate a wake on promotion.
+		const targetKey = departureKey(OWNER, CHILD);
+		broker.budget.commit(targetKey, 1);
+		broker.budget.commit(targetKey, 1);
+		const peerP = durableSenderSession("sess-p", "peer-p");
+		const mValid = durableSend("m-valid", peerP);
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const admValid = broker.departed.admitWake(CHILD, wakeSenderFor(peerP), mValid);
+		assert.equal(admValid.kind, "queued");
+		assert.equal(broker.departed.unqueue(mValid), true);
+
+		mono += 60_000;
+		wall += 60_000;
+		vi.advanceTimersByTime(60_000);
+		assert.equal(woken.length, 0, "promoted missing-evidence row never originates a deferred wake");
+		assert.equal(broker.failed.length, 0);
+
+		// A second valid message arriving behind m-legacy still wakes cleanly and delivers [m-legacy, m-valid-2] in FIFO order.
+		const mValid2 = durableSend("m-valid-2", peerP);
+		const admValid2 = broker.departed.admitWake(CHILD, wakeSenderFor(peerP), mValid2);
+		assert.equal(admValid2.kind, "queued");
+		assert.ok(
+			admValid2.kind === "queued" && admValid2.wake !== undefined,
+			"valid message behind legacy row still wakes",
+		);
+		assert.equal(broker.departed.answerWake(OWNER, CHILD, admValid2.wake.wakeId, true), true);
+		assert.deepEqual(
+			broker.departed.registered(CHILD, new Set(["default"]), OWNER).map((h) => h.messageId),
+			["m-legacy", "m-valid-2"],
+		);
+		vi.useRealTimers();
+		await broker.queue.close();
+	} finally {
+		vi.useRealTimers();
+		removeTempDirectory(dir);
+	}
+});
+
+test("wall-clock step back across restart clamps restored chain expiry to at most one wake window", () => {
+	const mono = 10_000;
+	const wall = 1_700_000_000_000;
+	const budget1 = new EndedChildWakeBudget(
+		() => mono,
+		undefined,
+		undefined,
+		undefined,
+		() => wall,
+	);
+	const senderKey = `${OWNER}\0subagent-a`;
+	budget1.awoke(senderKey, 3);
+	const captured = budget1.captureChain(senderKey);
+	assert.equal(captured.depth, 4);
+	const persisted = budget1.persistChain(captured);
+	assert.equal(persisted.depth, 4);
+
+	// New broker process starts with wall clock stepped BACK 10 hours!
+	let mono2 = 500;
+	const wall2 = wall - 10 * 60 * 60_000;
+	const budget2 = new EndedChildWakeBudget(
+		() => mono2,
+		undefined,
+		undefined,
+		undefined,
+		() => wall2,
+	);
+	const restored = budget2.restoreChain(persisted);
+	assert.equal(restored.depth, 4);
+	assert.equal(budget2.check("child", restored).ok, true);
+	assert.equal((budget2.check("child", restored) as { depth: number }).depth, 4);
+	mono2 += ENDED_CHILD_WAKE_WINDOW_MS;
+	assert.equal(
+		(budget2.check("child", restored) as { depth: number }).depth,
+		4,
+		"still valid at exact window boundary",
+	);
+	mono2 += 1;
+	assert.equal(
+		(budget2.check("child", restored) as { depth: number }).depth,
+		1,
+		"never extended longer than one window after a wall-clock rollback",
+	);
 });

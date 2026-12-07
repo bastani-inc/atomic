@@ -13,15 +13,19 @@ import {
 	EndedChildQueueFullError,
 	type EndedChildWakeBudget,
 	isMaybeDelivered,
+	isMissingWakeChain,
 	type EndedChildWakeFailure,
 	type EndedChildMessages,
 	type EndedChildWakeRequest,
 	type EndedChildWaker,
+	markMissingWakeChain,
 	markQueuedForWake,
 	PAUSED_RECIPIENT_TARGET,
 	RESUMING_RECIPIENT_TARGET,
 	sendWakesEndedRecipient,
+	setWakeChain,
 	type WakeChainEvidence,
+	wakeChainOf,
 } from "./ended-child-wakes.js";
 import type { JsonWireValue } from "./framing.js";
 import { type HoldSender, holdAdmitsSender } from "./group-membership.js";
@@ -210,8 +214,13 @@ export interface RestoredEndedQueue {
 	readonly childId?: string;
 	readonly outcome: SubagentEndedOutcome;
 	readonly messages: EndedChildMessages;
-	/** Each message with its sender, and its bytes as the store counted them. */
-	readonly sends: ReadonlyArray<{ readonly held: HeldSend; readonly sender: WakeSender; readonly bytes?: number }>;
+	/** Each message with its sender, its stored bytes, and its restored broker-derived wake chain evidence. */
+	readonly sends: ReadonlyArray<{
+		readonly held: HeldSend;
+		readonly sender: WakeSender;
+		readonly bytes?: number;
+		readonly chain?: WakeChainEvidence | "missing";
+	}>;
 	readonly wake?: JournalWake;
 	/** Wall-clock milliseconds since when its owner has been away, as last written. */
 	readonly awaySince?: number;
@@ -365,8 +374,6 @@ export class DepartedChildren {
 	private queuedBytesTotal = 0;
 	/** #5999: who sent each held send that asks to wake its subagent, for when the owner's verdict lets it. */
 	private readonly wakeSenders = new WeakMap<HeldSend, WakeSender>();
-	/** Chain evidence captured at admission for each wake candidate, independent of later runs of the same sender. */
-	private readonly wakeChains = new WeakMap<HeldSend, WakeChainEvidence>();
 	/** Durable wake queue: the departure each queued message waits in, by message id, so a retry finds it. */
 	private readonly queuedIds = new Map<string, Departure>();
 
@@ -795,8 +802,12 @@ export class DepartedChildren {
 		if (this.queuedIds.has(held.messageId)) return { kind: "queued", target: queue, duplicate: true };
 		const ownerHere = !this.orphans.has(departure) && hooks.ownerLive(departure.ownerSessionId);
 		const target = targetOf(held);
-		// Durable wake queue: its rows are keyed by its owner's host session, as known now.
-		if (departure.ownerHost === undefined) departure.ownerHost = hooks.ownerHost?.(departure.ownerSessionId);
+		// Durable wake queue: its rows are keyed by its owner's host session, as known now (or saved when it went away).
+		if (departure.ownerHost === undefined)
+			departure.ownerHost = hooks.ownerHost?.(departure.ownerSessionId) ?? this.orphans.get(departure);
+		// Capture admission-time wake chain evidence before computing serialized storedBytes so the exact persisted
+		// sender snapshot includes it and later runs of the same logical sender cannot reclassify this message.
+		this.captureWakeChain(held, sender);
 		// Nobody waits on a queued message any more, so the queue is bounded by count and bytes, per child and in all: the
 		// bytes it takes where it is kept. What the store keeps counts, never less: also what is still on its way out of it
 		// (a delete that failed, a message handed over and not confirmed), what an earlier broker kept and is not taken
@@ -833,7 +844,6 @@ export class DepartedChildren {
 				reason: `${error.message} The message was not queued for it: Intercom is still counting the messages it keeps for subagents that ended; send it again shortly.`,
 			};
 		}
-		this.captureWakeChain(held, sender);
 		let wake: EndedChildWakeRequest | undefined;
 		// A child stopped on purpose is not woken: the message waits for its owner to continue it. Nor is one whose owner is
 		// away, or has not reported it since a restart: its owner is asked once it is back and has. While a wake is pending
@@ -881,7 +891,7 @@ export class DepartedChildren {
 	private enqueue(departure: Departure, held: HeldSend, sender: WakeSender, messages: EndedChildMessages): void {
 		markQueuedForWake(held, messages);
 		this.wakeSenders.set(held, sender);
-		this.captureWakeChain(held, sender);
+		if (!isMissingWakeChain(held)) this.captureWakeChain(held, sender);
 		departure.queued.push(held);
 		const bytes = queuedMessageBytes(held);
 		departure.queuedBytes += bytes;
@@ -892,8 +902,8 @@ export class DepartedChildren {
 
 	/** Capture the sender's chain evidence once at admission so later runs of the same logical sender cannot alter it. */
 	private captureWakeChain(held: HeldSend, sender: WakeSender): void {
-		if (this.wakeChains.has(held) || this.wakes?.budget === undefined) return;
-		this.wakeChains.set(held, this.wakes.budget.captureChain(sender.wakeKey));
+		if (isMissingWakeChain(held) || wakeChainOf(held) !== undefined || this.wakes?.budget === undefined) return;
+		setWakeChain(held, this.wakes.budget.captureChain(sender.wakeKey));
 	}
 
 	/**
@@ -909,7 +919,7 @@ export class DepartedChildren {
 		| { readonly kind: "wake"; readonly wake: EndedChildWakeRequest }
 		| { readonly kind: "deferred"; readonly deferMs: number }
 		| { readonly kind: "refused"; readonly why: string } {
-		const chain = this.wakeChains.get(held) ?? sender.wakeKey;
+		const chain = wakeChainOf(held) ?? sender.wakeKey;
 		const budget = this.wakes?.budget?.check(departure.key, chain) ?? { ok: true as const, depth: 1 };
 		if (!budget.ok) return { kind: "refused", why: budget.why };
 		if (budget.deferMs !== undefined && budget.deferMs > 0) {
@@ -1002,9 +1012,11 @@ export class DepartedChildren {
 					: restored.messages;
 			const later = departure.queued.splice(0);
 			for (const held of later) this.unqueueCounted(departure, held);
-			for (const { held, sender, bytes } of restored.sends) {
+			for (const { held, sender, bytes, chain } of restored.sends) {
 				if (this.queuedIds.has(held.messageId)) continue;
 				if (bytes !== undefined) queuedBytesOf.set(held, bytes);
+				if (chain === "missing") markMissingWakeChain(held);
+				else if (chain !== undefined) setWakeChain(held, chain);
 				this.enqueue(departure, held, sender, messages);
 			}
 			for (const held of later) this.enqueue(departure, held, this.wakeSenders.get(held) as WakeSender, messages);
@@ -1051,11 +1063,12 @@ export class DepartedChildren {
 	}
 
 	/**
-	 * Who to name as waking the child for its queue: the sender of its first message never handed over to it. Undefined
-	 * when every message may already have reached it (an earlier broker handed them over): those wake nobody.
+	 * Who to name as waking the child for its queue: the sender of its first message never handed over to it that also
+	 * carries valid admission-time chain evidence. Messages that may already have reached it, or restored messages lacking
+	 * broker-derived chain evidence, stay queued for owner-authorized registration and never originate a wake on their own.
 	 */
 	private firstWaker(departure: Departure): { held: HeldSend; sender: WakeSender } | undefined {
-		const held = departure.queued.find((message) => !isMaybeDelivered(message));
+		const held = departure.queued.find((message) => !isMaybeDelivered(message) && !isMissingWakeChain(message));
 		const sender = held === undefined ? undefined : this.wakeSenders.get(held);
 		return held === undefined || sender === undefined ? undefined : { held, sender };
 	}

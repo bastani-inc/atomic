@@ -552,3 +552,66 @@ test(
 	},
 	RESTART_TEST_TIMEOUT_MS,
 );
+
+test(
+	"a queued message preserves its admission-time wake chain depth across a broker SIGKILL even after the sender is manually resumed",
+	async () => {
+		const host = new Host();
+		await host.start();
+		const owner1 = await owner(host, "chain-restart");
+		const childA = "worker-chain-a-1";
+		const childB = "worker-chain-b-1";
+		const childC = "worker-chain-c-1";
+		await endedChild(host, owner1, childC, "completed");
+		await endedChild(host, owner1, childA, "completed");
+		await endedChild(host, owner1, childB, "completed");
+
+		// Peer wakes C at depth 1 -> C wakes A at depth 2.
+		const peer = await connect(host, "chain-restart-peer");
+		const wakeC = await peer.client.send(childC, { text: "wake-c", wakeEndedRecipient: true });
+		assert.equal(wakeC.queued, true, wakeC.reason);
+		await vi.waitFor(() => assert.equal(owner1.wakes.length, 1), WAIT);
+		assert.equal(owner1.wakes[0]!.depth, 1);
+		assert.equal(owner1.client.answerEndedChildWake(childC, owner1.wakes[0]!.wakeId, true), true);
+		const cLive = await resume(host, owner1, childC);
+		await vi.waitFor(() => assert.equal(cLive.received.length, 1), WAIT);
+
+		const wakeA = await cLive.client.send(childA, { text: "wake-a", wakeEndedRecipient: true });
+		assert.equal(wakeA.queued, true, wakeA.reason);
+		await vi.waitFor(() => assert.equal(owner1.wakes.length, 2), WAIT);
+		assert.equal(owner1.wakes[1]!.depth, 2);
+		assert.equal(owner1.client.answerEndedChildWake(childA, owner1.wakes[1]!.wakeId, true), true);
+		const aLive = await resume(host, owner1, childA);
+		await vi.waitFor(() => assert.equal(aLive.received.length, 1), WAIT);
+
+		// Owner goes away briefly so A's message to ended B queues durably without waking B immediately.
+		await owner1.client.disconnect({ resumable: true });
+		await sleep(SETTLE_MS);
+		const queuedToB = await aLive.client.send(childB, { text: "from-depth-2", wakeEndedRecipient: true });
+		assert.equal(queuedToB.queued, true, queuedToB.reason);
+		assert.equal(queuedToB.target, RESUMING_RECIPIENT_TARGET);
+
+		// Owner returns and manually resumes A (resetting A's durable depth to 0) before the broker crashes.
+		await aLive.client.disconnect();
+		const owner2 = await owner(host, "chain-restart", owner1);
+		await markEnded(owner2, childA, "completed");
+		await resume(host, owner2, childA);
+		await sleep(SETTLE_MS);
+
+		// Broker crashes with SIGKILL and restarts; owner reconnects and reports B ended.
+		await host.kill();
+		await host.start();
+		const owner3 = await owner(host, "chain-restart", owner1);
+		await markEnded(owner3, childB, "completed");
+		await vi.waitFor(() => assert.equal(owner3.wakes.length, 1), WAIT);
+		assert.equal(owner3.wakes[0]!.childName, childB);
+		assert.equal(owner3.wakes[0]!.depth, 3, "restored wake keeps admission-time depth 3 despite sender reset");
+		assert.equal(owner3.client.answerEndedChildWake(childB, owner3.wakes[0]!.wakeId, true), true);
+
+		const bLive = await resume(host, owner3, childB);
+		await vi.waitFor(() => assert.equal(bLive.received.length, 1), WAIT);
+		assert.deepEqual(texts(bLive), ["from-depth-2"]);
+		assert.equal((await owner3.client.brokerStatus())?.queuedBytes, 0);
+	},
+	RESTART_TEST_TIMEOUT_MS,
+);

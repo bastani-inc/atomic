@@ -297,6 +297,7 @@ Queued messages for finished or paused subagents are persisted before the broker
 After a broker restart, crash, or reboot, the next broker restores queued messages in order:
 
 - When the launching session reconnects and reports the subagent, completed or failed subagents resume once for their queued messages, while paused or quit subagents keep waiting until continued.
+- A restored message without recorded wake-chain evidence (for example, queued by an older broker before an upgrade) stays queued and delivers when the subagent registers after an owner-authorized resume, without triggering an automatic wake on its own.
 - The broker waits up to seven consecutive days while the launching session is away; reconnecting resets that 7-day counter, and connected launching sessions have no wait limit.
 - A message already handed to the subagent just before a broker crash redelivers on reconnect without triggering a duplicate resume, and an already-saved copy is ignored.
 - A sender retrying the same message ID after a disconnect receives `queued` again without duplicating the stored message.
