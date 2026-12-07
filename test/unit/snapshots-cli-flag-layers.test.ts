@@ -92,18 +92,8 @@ describe("each snapshots command passes the settings its flags name, and only th
 		{
 			command: ["save"],
 			name: "save",
-			flags: [
-				"--no-snapshots",
-				...CHAIN,
-				...STORAGE,
-				...CREDENTIAL,
-				...BASE_STORAGE,
-				...BASE_CREDENTIAL,
-				...HELPER,
-				"--engine",
-				"content",
-			],
-			layer: { on: false, chain: "c1", ...STORAGE_LAYER, mountHelper: "/run/helper.sock", engine: "content" },
+			flags: ["--no-snapshots", ...CHAIN, ...STORAGE, ...CREDENTIAL, ...BASE_STORAGE, ...BASE_CREDENTIAL, ...HELPER],
+			layer: { on: false, chain: "c1", ...STORAGE_LAYER, mountHelper: "/run/helper.sock" },
 		},
 		{
 			command: ["head"],

@@ -311,17 +311,17 @@ describe("atomic snapshots status lists each setting with where it came from", (
 	});
 
 	test("a setting that doesn't resolve is reported without stopping the rest of the report", async () => {
-		const ws = newWorkspace("atomic-status-bad-engine-");
+		const ws = newWorkspace("atomic-status-bad-setting-");
 		writeFileSync(
 			join(ws.agentDir, "settings.json"),
-			JSON.stringify({ snapshots: { on: true, storage: "s3://bucket/prefix", engine: "fast" } }),
+			JSON.stringify({ snapshots: { on: true, storage: "s3://bucket/prefix", compression: "fast" } }),
 		);
 		const result = await cli(ws, ["status"]);
 		assert.equal(result.code, 0);
 		assert.deepEqual(result.err, []);
 		assert.ok(
 			result.out.includes(
-				'Invalid snapshots.engine value "fast" (invalid-setting). Set snapshots.engine to one of: auto, metadata-only, or content.',
+				'Invalid snapshots.compression value "fast" (invalid-setting). Set snapshots.compression to "zstd" or "none".',
 			),
 			result.out.join("\n"),
 		);

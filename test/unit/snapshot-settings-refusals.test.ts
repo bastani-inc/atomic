@@ -141,37 +141,6 @@ describe("snapshot settings refuse each invalid value with the setting, its sour
 		);
 	});
 
-	it("refuses an unknown engine, trimming what was set and naming the layer", () => {
-		for (const layer of OBJECT_LAYERS) {
-			assert.deepEqual(
-				refusalOf(() => resolveSnapshotStorageConfig(layer.input({ engine: " fast " }))),
-				expected(
-					"invalid-setting",
-					layer.source,
-					"snapshots.engine",
-					'Invalid snapshots.engine value "fast"',
-					"Set snapshots.engine to one of: auto, metadata-only, or content.",
-				),
-				layer.source,
-			);
-		}
-		assert.deepEqual(
-			refusalOf(() => resolveSnapshotStorageConfig({ env: { ATOMIC_SNAPSHOTS_ENGINE: "fast" } })),
-			expected(
-				"invalid-setting",
-				"env",
-				"snapshots.engine",
-				'Invalid snapshots.engine value "fast"',
-				"Set snapshots.engine to one of: auto, metadata-only, or content.",
-			),
-		);
-		for (const engine of ["auto", "metadata-only", "content"] as const) {
-			const resolved = resolveSnapshotStorageConfig({ cli: { engine: ` ${engine} ` }, env: {} });
-			assert.equal(resolved.engine, engine);
-			assert.equal(resolved.engineSource, "cli");
-		}
-	});
-
 	it("refuses an image size below 16 MiB, above 1 TiB or not a whole number, naming the layer", () => {
 		for (const layer of OBJECT_LAYERS) {
 			assert.deepEqual(
@@ -337,14 +306,14 @@ describe("snapshot settings refuse each invalid value with the setting, its sour
 
 	it("ignores settings.json's 0.10 enabled switch, reports it per file, and still applies the rest of the file", () => {
 		const resolved = resolveSnapshotStorageConfig({
-			globalSettings: { enabled: true, engine: "content" },
+			globalSettings: { enabled: true, keepGenerations: 3 },
 			projectSettings: { enabled: false, compression: "none" },
 			projectTrusted: true,
 			env: {},
 		});
 		assert.equal(resolved.on, false);
 		assert.equal(resolved.onSource, "default");
-		assert.deepEqual([resolved.engine, resolved.engineSource], ["content", "global"]);
+		assert.deepEqual([resolved.keepGenerations, resolved.keepGenerationsSource], [3, "global"]);
 		assert.deepEqual([resolved.compression, resolved.compressionSource], ["none", "project"]);
 		const legacy =
 			"`snapshots.enabled` is the switch of Atomic 0.10's older snapshots and no longer turns snapshots on. To turn worktree snapshots on, run `atomic snapshots on --storage <url>` (it writes `snapshots.on` and removes this key); otherwise delete the key.";
@@ -648,8 +617,8 @@ describe("ATOMIC_SNAPSHOTS_SETTINGS_SOURCES", () => {
 
 	it("leaves every layer it doesn't name out of what snapshots resolve to", () => {
 		const everyLayer: SnapshotConfigResolutionInput = {
-			rpc: { engine: "content" },
-			sdk: { engine: "metadata-only", compression: "none" },
+			rpc: { compression: "zstd" },
+			sdk: { compression: "none" },
 			cli: { chain: "chain-from-flags" },
 			env: { ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env,project", ATOMIC_SNAPSHOTS_STORAGE: STORAGE },
 			projectSettings: { keepGenerations: 2 },
@@ -658,8 +627,8 @@ describe("ATOMIC_SNAPSHOTS_SETTINGS_SOURCES", () => {
 		};
 		const resolved = resolveSnapshotStorageConfig(everyLayer);
 		assert.deepEqual(
-			[resolved.engineSource, resolved.compressionSource, resolved.chainSource, resolved.storageSource],
-			["default", "default", "default", "env"],
+			[resolved.compressionSource, resolved.chainSource, resolved.storageSource],
+			["default", "default", "env"],
 		);
 		assert.deepEqual([resolved.keepGenerations, resolved.maxDiffBytesSource], [2, "default"]);
 	});

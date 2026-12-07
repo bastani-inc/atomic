@@ -116,11 +116,11 @@ describe("the notice a session shows when it opens", () => {
 		const { notice, session } = await openNotice(SessionManager.inMemory(cwd), cwd, {
 			on: true,
 			storage: "file:///tmp/atomic-open-notice-store",
-			engine: "fast",
+			compression: "fast",
 		} as never);
 		assert.equal(
 			notice,
-			'The worktree snapshot was not restored, and the conversation continues with the files as they are: Invalid snapshots.engine value "fast" (invalid-setting). Set snapshots.engine to one of: auto, metadata-only, or content.',
+			'The worktree snapshot was not restored, and the conversation continues with the files as they are: Invalid snapshots.compression value "fast" (invalid-setting). Set snapshots.compression to "zstd" or "none".',
 		);
 		const status = await session.snapshots.status();
 		assert.equal(status.active, false);

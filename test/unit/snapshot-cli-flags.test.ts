@@ -32,7 +32,6 @@ const VALUE_FLAGS = [
 		"creds/bases.json",
 	],
 	["--snapshots-chain", "snapshotsChain", "--snapshots-chain requires a chain identifier", "team-chain"],
-	["--snapshots-engine", "snapshotsEngine", "--snapshots-engine requires auto, metadata-only, or content", "content"],
 ] as const;
 
 describe("atomic's snapshot flags", () => {
@@ -93,12 +92,10 @@ describe("the interactive engine gets the run's snapshot flags", () => {
 			"creds/bases.json",
 			"--snapshots-chain",
 			"team-chain",
-			"--snapshots-engine",
-			"content",
 		]);
 		const start = args.indexOf("--snapshots");
 		assert.notEqual(start, -1, args.join(" "));
-		assert.deepEqual(args.slice(start, start + 13), [
+		assert.deepEqual(args.slice(start, start + 11), [
 			"--snapshots",
 			"--snapshots-storage",
 			"s3://bucket/prefix",
@@ -110,8 +107,6 @@ describe("the interactive engine gets the run's snapshot flags", () => {
 			resolve("creds/bases.json"),
 			"--snapshots-chain",
 			"team-chain",
-			"--snapshots-engine",
-			"content",
 		]);
 	});
 
@@ -133,13 +128,11 @@ describe("the interactive engine gets the run's snapshot flags", () => {
 			"file:///tmp/store",
 			"--snapshots-chain",
 			"c1",
-			"--snapshots-engine",
-			"metadata-only",
 		]);
 		const child = parseArgs(buildInteractiveEngineArgs(parent, SessionManager.inMemory(), {}));
 		assert.deepEqual(
-			[child.snapshotsEnabled, child.snapshotsStorage, child.snapshotsChain, child.snapshotsEngine],
-			[false, "file:///tmp/store", "c1", "metadata-only"],
+			[child.snapshotsEnabled, child.snapshotsStorage, child.snapshotsChain],
+			[false, "file:///tmp/store", "c1"],
 		);
 		assert.deepEqual(child.diagnostics, []);
 	});
