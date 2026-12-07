@@ -34,6 +34,7 @@ import { sessionClosing } from "./agent-session-release.ts";
 import { ensureRetryPromise, rateLimitGuidance, retryIsCurrent } from "./agent-session-retry.ts";
 import { disposeShellStartupFiles } from "./agent-session-shell-startup.ts";
 import { recordExplicitToolDeactivations, recordToolOrigins } from "./agent-session-state.ts";
+import { deliverHeldOwnTaskCompletions } from "./agent-session-tasks.js";
 import {
 	consumeQueuedPreRequestMessage,
 	deferTurnPublicNotification,
@@ -525,6 +526,7 @@ export async function _processAgentEvent(
 	if (event.type === "turn_end") {
 		this._lastAssistantToolResults = event.toolResults;
 		await this._flushPendingCustomMessages(true);
+		deliverHeldOwnTaskCompletions(this);
 	}
 
 	// Handle session persistence
@@ -608,6 +610,8 @@ export async function _processAgentEvent(
 			}
 			this._entryIdsByMessage.set(event.message, entryId);
 			noteMessageSaved(this, event.message);
+			if (event.message.role === "toolResult" || event.message.role === "assistant" || event.message.role === "user")
+				deliverHeldOwnTaskCompletions(this);
 		}
 		if (entryId && event.message.role === "custom") {
 			const pendingIndex = this._pendingNextTurnMessages.indexOf(event.message);
@@ -744,6 +748,7 @@ export async function _processAgentEvent(
 		if (event.type === "agent_end" && typeof this._maybeGenerateSessionSummary === "function")
 			void this._maybeGenerateSessionSummary();
 	}
+	if (event.type === "agent_end") deliverHeldOwnTaskCompletions(this);
 }
 
 export function _applyInterruptAbortMessage(this: AgentSession, event: AgentEvent): void {

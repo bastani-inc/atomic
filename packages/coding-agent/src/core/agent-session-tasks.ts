@@ -425,14 +425,24 @@ function childNoticeRecords(session: AgentSession, host: AgentTaskHost, childId:
 }
 
 /**
- * Deliver the completion notices that waited while the transcript waited on a detached call's result, now that the
- * turn has resumed. Restored ones, from a release or an earlier process, reach the transcript without a turn.
+ * Deliver the completion notices that waited while the transcript waited on a detached call's result or while the
+ * session reloaded. Restored ones, from a release or an earlier process, reach the transcript without a turn.
  */
 export function deliverHeldTaskCompletions(session: AgentSession): void {
 	const outbox = session._taskCompletionOutbox;
-	if (outbox === undefined || outbox.pending.length === 0 || waitsOnDetachedResults(session)) return;
+	if (outbox === undefined || !outbox.hasPending() || waitsOnDetachedResults(session)) return;
 	void outbox.flushRestored();
 	void outbox.flush();
+}
+
+/**
+ * Deliver this session's own completion notices that waited while an inline detachable tool ran or before compaction
+ * settled. Cheap when nothing is held: checks only this session's own bucket before inspecting the transcript.
+ */
+export function deliverHeldOwnTaskCompletions(session: AgentSession): void {
+	const outbox = session._taskCompletionOutbox;
+	if (outbox === undefined || !outbox.hasPendingOwn() || waitsOnDetachedResults(session)) return;
+	void outbox.flushOwn();
 }
 
 /**
