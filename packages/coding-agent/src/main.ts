@@ -338,12 +338,6 @@ export async function main(argv: string[], options?: MainOptions) {
 		await exitAfterCommand();
 		return;
 	}
-	if (args[0] === "blockdiff") {
-		const { runBlockdiffCommand } = await import("./cli/blockdiff-command.js");
-		process.exitCode = await runBlockdiffCommand(args.slice(1), { cwd });
-		await exitAfterCommand();
-		return;
-	}
 	if (args[0] === "intercom") {
 		const { runIntercomCommand } = await import("./cli/intercom-command.js");
 		process.exitCode = await runIntercomCommand(args.slice(1), { agentDir });
