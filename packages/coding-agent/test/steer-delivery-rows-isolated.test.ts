@@ -146,6 +146,8 @@ async function isolatedSubagent(child: Harness) {
 		getGeneration: () => 1,
 		async requestAgentView<T>(command: AgentViewRpcCommandBody): Promise<T> {
 			const response = await handleAgentViewCommand(command, session);
+			// An answer the engine would send after it was lost never comes.
+			if (engineLost) throw asAcceptedRequestFailure(new Error("The engine was lost"));
 			if (command.type === cut?.type) {
 				engineLost = true;
 				if (cut.answer === "before") {
@@ -328,8 +330,6 @@ describe("a message typed to the isolated engine's subagent while it works", () 
 
 			view.loseEngineAfterAnswerTo("agent_view_prompt");
 			assert.deepEqual(await steering.submit("typed while it works", "auto"), { kind: "queued" });
-			// Its queued row is still on the host's screen after the answer.
-			assert.deepEqual(steering.allQueued(), { steering: ["typed while it works"], followUp: [] });
 
 			// What the host gives back when the engine is lost (`attachLostAgentQueueNotices`): what the subagent listed, what
 			// it accepted unlisted, and what was still on its way.

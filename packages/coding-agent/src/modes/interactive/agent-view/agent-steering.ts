@@ -154,6 +154,10 @@ export function createRemoteAgentSteering(ctx: RemoteAgentContext): AgentSteerin
 		get paused() {
 			return ctx.status().paused;
 		},
+		// The engine can crash with what the subagent queued, also between its answer to a message and the view status that
+		// lists the message. Each status after the answer accounts for it: queued, taken (with its receipt), or done.
+		canBeLost: true,
+		listsAfterEachAnswer: true,
 		queued: () => ctx.status().queued,
 		prompt: async (text, options) => {
 			const lane: SteeringLane | undefined = options?.streamingBehavior;
@@ -170,7 +174,12 @@ export function createRemoteAgentSteering(ctx: RemoteAgentContext): AgentSteerin
 			await runtime.requestAgentView({ type: "agent_view_resume", viewId, message: text, lane });
 		},
 		clearQueue: () => runtime.requestAgentView<ClearedQueue>({ type: "agent_view_clear_queue", viewId }),
-		subscribeQueue: (listener) => ctx.onStatus(() => listener(ctx.status().queued)),
+		// Only the engine's own reports list the queue: the view the host closes, or whose engine it lost, lists nothing.
+		subscribeQueue: (listener) =>
+			ctx.onStatus(() => {
+				const status = ctx.status();
+				if (!status.gone) listener(status.queued);
+			}),
 	};
 	return {
 		steering,

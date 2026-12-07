@@ -254,16 +254,6 @@ export class LocalAgentViewPort implements AgentViewPort {
 	}
 
 	/**
-	 * Follow every change made so far now, instead of in the update scheduled for the end of this event-loop turn: the
-	 * listeners hear the status as it is at this moment.
-	 */
-	flushStatus(): void {
-		if (this.disposed) return;
-		if (this.updateScheduled) this.update();
-		else if (this.publishStatus()) this.requestRenderOf();
-	}
-
-	/**
 	 * Follow a change of the task list (`listChanged`), the panel or the page once this event-loop turn's other changes
 	 * are in: with a hundred subagents streaming, one turn brings many, and reading the status per change kept the engine
 	 * from the keys of the screen showing this subagent.
@@ -274,18 +264,13 @@ export class LocalAgentViewPort implements AgentViewPort {
 		if (this.updateScheduled) return;
 		this.updateScheduled = true;
 		setImmediate(() => {
-			// A flush may have followed the change already.
-			if (this.updateScheduled) this.update();
+			this.updateScheduled = false;
+			if (this.disposed) return;
+			const refresh = this.listChanged;
+			this.listChanged = false;
+			if (refresh) this.page.refresh();
+			if (this.publishStatus() || refresh) this.requestRenderOf();
 		});
-	}
-
-	private update(): void {
-		this.updateScheduled = false;
-		if (this.disposed) return;
-		const refresh = this.listChanged;
-		this.listChanged = false;
-		if (refresh) this.page.refresh();
-		if (this.publishStatus() || refresh) this.requestRenderOf();
 	}
 
 	/** Read the status again and tell the listeners when it changed. Answers whether it did. */
