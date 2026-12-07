@@ -219,6 +219,74 @@ async function ensurePrivateMarkerFolders(stateDir: string): Promise<void> {
 	await assertPrivateMarkerFolders(stateDir);
 }
 
+/** The file in a worktree's state folder that binds its kept checkpoint clones to the head they belong to. */
+export const CHECKPOINT_BINDING_FILENAME = "checkpoint.json";
+
+/**
+ * The checkpoint clones a worktree keeps, and the head of the chain they belong to, copied from one worktree image file.
+ * A save uses them only while all of it still holds. After a save, one clone (the save's own copy) is both.
+ */
+export interface CheckpointCloneBinding {
+	readonly version: 1;
+	readonly chain: string;
+	readonly generation: number;
+	readonly snapshotId: string;
+	readonly manifestSha256: string;
+	/** The worktree image file the clones were copied from, by device and file id: a restore that replaced it ends this. */
+	readonly image: { readonly dev: string; readonly ino: string };
+	/**
+	 * The clone that holds exactly the head's image, byte for byte (a save's own copy, or a wake's copy from before it
+	 * mounted the image): the only image a new layer may be diffed against.
+	 */
+	readonly parent?: string;
+	/**
+	 * The clone to compare the live image with for "nothing written since": the save's own copy, or a wake's copy from
+	 * after it mounted the image, which also holds what the mount wrote. Never a parent for a layer.
+	 */
+	readonly idle?: string;
+}
+
+const CHECKPOINT_CLONE_FILE_PATTERN = /^checkpoint-[A-Za-z0-9._-]+\.img$/u;
+
+export async function readCheckpointBinding(stateDir: string): Promise<CheckpointCloneBinding | undefined> {
+	if (!(await assertPrivateMarkerFolders(stateDir))) return undefined;
+	try {
+		const parsed = JSON.parse(
+			await readFile(join(stateDir, CHECKPOINT_BINDING_FILENAME), "utf8"),
+		) as Partial<CheckpointCloneBinding>;
+		const image = parsed.image as Partial<CheckpointCloneBinding["image"]> | undefined;
+		const cloneName = (name: unknown) =>
+			name === undefined || (typeof name === "string" && CHECKPOINT_CLONE_FILE_PATTERN.test(name));
+		if (
+			parsed.version === 1 &&
+			typeof parsed.chain === "string" &&
+			typeof parsed.generation === "number" &&
+			Number.isSafeInteger(parsed.generation) &&
+			parsed.generation >= 1 &&
+			typeof parsed.snapshotId === "string" &&
+			typeof parsed.manifestSha256 === "string" &&
+			typeof image?.dev === "string" &&
+			typeof image.ino === "string" &&
+			cloneName(parsed.parent) &&
+			cloneName(parsed.idle)
+		) {
+			return parsed as CheckpointCloneBinding;
+		}
+		return undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+export async function writeCheckpointBinding(stateDir: string, binding: CheckpointCloneBinding): Promise<void> {
+	await ensurePrivateMarkerFolders(stateDir);
+	await writeJsonAtomic(join(stateDir, CHECKPOINT_BINDING_FILENAME), binding);
+}
+
+export async function removeCheckpointBinding(stateDir: string): Promise<void> {
+	await unlink(join(stateDir, CHECKPOINT_BINDING_FILENAME)).catch(() => {});
+}
+
 export async function readMountsIndex(imageDir: string): Promise<Record<string, string>> {
 	if (!(await assertPrivateStateFolder(imageDir))) return {};
 	try {
