@@ -5,6 +5,7 @@ import { dialectOf, type StorageDialect } from "../dialect.js";
 import { renderStorageIdentifiers } from "../prefix.js";
 import type { StorageCleanupContext, StorageCleanupStep, StorageCleanupStepResult } from "../storage-cleanup.js";
 import { sessionForkTables } from "./fork-schema.js";
+import { SESSION_SEARCH_TABLES, SqlSessionSearchIndex } from "./session-search-index.js";
 import { SESSION_PRESENCE_TABLES, SESSION_TABLES, storedEntry } from "./sql-session-store.js";
 import { TRIM_MIN_CHARS, trimToolResultEntry } from "./tool-output-trim.js";
 
@@ -13,18 +14,20 @@ const DAY_MS = 24 * 60 * 60_000;
 const TRIM_BATCH_ENTRIES = 32;
 /** The most bytes of stored entries one transaction reads, so it holds the store's write lock briefly. */
 const TRIM_BATCH_BYTES = 16 * 1024 * 1024;
-/** The bytes of a chunked entry's first chunk read to tell whether it is a tool result before reading the rest. */
-const CHUNK_HEAD_BYTES = 1024;
 
 type Tables = ReturnType<typeof tablesOf>;
 type StoredEntry = ReturnType<typeof storedEntry>;
 
-/** Where the step works: the store's tables, its SQL dialect, and whether it has fork and open-marker tables. */
+/**
+ * Where the step works: the store's tables, its SQL dialect, whether it has fork and open-marker tables, and its history
+ * search index, if it has one.
+ */
 interface TrimPlace {
 	readonly tables: Tables;
 	readonly dialect: StorageDialect;
 	readonly forks: boolean;
 	readonly markers: boolean;
+	readonly searchIndex: SqlSessionSearchIndex | undefined;
 }
 
 function tablesOf(prefix: string) {
@@ -60,11 +63,17 @@ export function toolOutputTrimStep(olderThanDays: number, now = Date.now()): Sto
 	const totals = async (context: StorageCleanupContext, write: boolean): Promise<StorageCleanupStepResult> => {
 		const { database } = context;
 		const tables = tablesOf(context.prefix);
+		const searchTables = renderStorageIdentifiers("sessions", SESSION_SEARCH_TABLES, context.prefix);
 		const place: TrimPlace = {
 			tables,
 			dialect: dialectOf(database),
 			forks: await tableExists(database, tables.forkSegments),
 			markers: await tableExists(database, tables.open),
+			// Only a store that has an index already: the step never makes one.
+			searchIndex:
+				write && (await tableExists(database, searchTables.state))
+					? await SqlSessionSearchIndex.open(database, tables, context.prefix)
+					: undefined,
 		};
 		// A session made after the cutoff holds no entry older than it.
 		const sessions = await database.all<SqliteRow & { id: string }>(
@@ -175,19 +184,15 @@ async function trimBatch(
 	write: boolean,
 ): Promise<{ readonly results: number; readonly bytesFreed: number; readonly throughSeq?: number }> {
 	const { tables, dialect } = place;
-	// An inline entry short enough not to trim, or of another kind, is never read; a chunked one is read whole only when
-	// the start of its first chunk says it is a tool result.
+	// An inline entry that can't hold a text long enough to trim, or isn't a tool result, is never read: its UTF-8 bytes
+	// are at least its UTF-16 code units. A message stored in chunks is read whole, since only its JSON says its role.
 	const rows = await tx.all<CandidateRow>(
 		`SELECT seq, chunks, CASE WHEN chunks = 0 THEN length(CAST(entry_json AS BLOB)) ELSE
 				(SELECT sum(length(data)) FROM ${tables.entryChunks} c WHERE c.session_id = e.session_id AND c.seq = e.seq) END AS bytes
 			FROM ${tables.entries} e
-			WHERE session_id = ? AND seq > ? AND (
-				(chunks = 0 AND length(entry_json) > ? AND ${dialect.jsonText("entry_json", "type")} = 'message'
-					AND ${dialect.jsonText("entry_json", "message", "role")} = 'toolResult')
-				OR (chunks > 0 AND ${dialect.jsonText("entry_json", "type")} = 'message' AND instr(
-					(SELECT substr(data, 1, ${CHUNK_HEAD_BYTES}) FROM ${tables.entryChunks} c
-						WHERE c.session_id = e.session_id AND c.seq = e.seq AND c.idx = 0),
-					CAST('"role":"toolResult"' AS BLOB)) > 0))
+			WHERE session_id = ? AND seq > ? AND ${dialect.jsonText("entry_json", "type")} = 'message' AND (
+				(chunks = 0 AND length(CAST(entry_json AS BLOB)) > ? AND ${dialect.jsonText("entry_json", "message", "role")} = 'toolResult')
+				OR chunks > 0)
 			ORDER BY seq LIMIT ?`,
 		sessionId,
 		afterSeq,
@@ -217,6 +222,9 @@ async function trimBatch(
 		bytesFreed += bytes - storedBytes(stored);
 		if (write) await writeEntry(tx, tables, sessionId, seq, stored);
 	}
+	// The index no longer matches the trimmed entries: it would miss the note's text. The session's index goes in the
+	// same transaction, so searches read the session until the catch-up indexes it again, and find what it now holds.
+	if (write && results > 0) await place.searchIndex?.forget(tx, sessionId);
 	return { results, bytesFreed, ...(full && throughSeq !== undefined ? { throughSeq } : {}) };
 }
 

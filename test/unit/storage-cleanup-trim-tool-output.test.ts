@@ -166,6 +166,44 @@ describe("atomic storage cleanup --trim-tool-output", () => {
 			assert.equal(textOf(byId.get(id)!), textOf(before.find((entry) => entry.id === id)!), `${id} is unchanged`);
 	});
 
+	test("trims a tool result of wide characters, and one stored in chunks whose details come before its role", async () => {
+		await withStore(async (store) => {
+			const wide = toolResult("wide", "u", OLD, `HEADWORD\n${"😀".repeat(9_000)}\nTAILWORD\n`);
+			// Its message's details come first in its JSON, ahead of its role, and fill the first chunk.
+			const late = {
+				type: "message",
+				id: "late",
+				parentId: "wide",
+				timestamp: OLD,
+				message: {
+					details: { log: "d".repeat(1_100_000) },
+					role: "toolResult",
+					toolCallId: "call-late",
+					toolName: "bash",
+					content: [{ type: "text", text: output(60_000) }],
+					isError: false,
+					timestamp: 1,
+				},
+			} as unknown as SessionEntry;
+			await store.create({ id: "odd", version: 4, createdAt: OLD, cwd: "/repo" }, [
+				user("u", null, OLD, "go"),
+				wide,
+				late,
+			]);
+		});
+		const result = await cleanup(["--trim-tool-output", "90", "--yes", "--json"]);
+		assert.equal(result.code, 0, result.err);
+		assert.equal((JSON.parse(result.out) as { trimmedToolOutput: { results: number } }).trimmedToolOutput.results, 2);
+		await withStore(async (store) => {
+			const entries = (await store.load("odd")).entries;
+			for (const id of ["wide", "late"]) assert.match(textOf(entries.find((entry) => entry.id === id)!), NOTE, id);
+			const late = entries.find((entry) => entry.id === "late") as unknown as {
+				message: { details: { log: string } };
+			};
+			assert.equal(late.message.details.log.length, 1_100_000, "details stay as they were");
+		});
+	});
+
 	test("says in a dry run what it would trim, and changes nothing", async () => {
 		const before = await withStore(async (store) => {
 			await saveSession(store, "old");
@@ -240,6 +278,10 @@ describe("atomic storage cleanup --trim-tool-output", () => {
 			assert.match(await search("TAILWORD"), /history:\/\/sessions\/old:3: TAILWORD/);
 			assert.doesNotMatch(await search("MIDDLEWORD"), /old:[23]: MIDDLEWORD/);
 			assert.match(await search("MIDDLEWORD"), /old:5: MIDDLEWORD/, "the recent output keeps its middle");
+			// The note is new text the index never saw: a search finds it in both trimmed results all the same.
+			const note = await search("characters of this tool output were removed");
+			assert.match(note, /old:2: /);
+			assert.match(note, /old:3: /);
 		});
 	});
 
