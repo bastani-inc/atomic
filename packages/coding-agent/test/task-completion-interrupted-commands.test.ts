@@ -1,7 +1,7 @@
 /** A background command whose process ends before it settles gets one notice: interrupted by a restart (#7111). */
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +21,7 @@ import type { Generation, OwnerId, Sequence, SettlementReceipt, TaskId } from ".
 import { createTestResourceLoader } from "./utilities.js";
 
 const FIXTURE = fileURLToPath(new URL("./fixtures/interrupted-command-host.ts", import.meta.url));
+const ANOTHER_PROCESS = fileURLToPath(new URL("./fixtures/another-atomic-command.ts", import.meta.url));
 const REPOSITORY = fileURLToPath(new URL("../../../", import.meta.url));
 // Atomic's sources import `.js` specifiers that name `.ts` files; this hook resolves them directly under Node.
 const RESOLVE_TS_SOURCES = `import { registerHooks } from "node:module";
@@ -35,13 +36,17 @@ const HOST_TIMEOUT_MS = 120_000;
 const spawnedChildren: ChildProcess[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
-	for (const child of spawnedChildren.splice(0))
-		if (child.exitCode === null && child.signalCode === null) {
-			const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
-			child.kill("SIGKILL");
-			await exited;
-		}
-	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+	try {
+		for (const child of spawnedChildren.splice(0))
+			if (child.exitCode === null && child.signalCode === null) {
+				const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+				child.kill("SIGKILL");
+				await exited;
+			}
+		for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+	} finally {
+		vi.unstubAllEnvs();
+	}
 });
 
 const OWNER = "owner-1-0" as OwnerId;
@@ -185,37 +190,46 @@ async function reopen(root: string, sessionDir: string, file: string): Promise<S
 	return manager;
 }
 
+/**
+ * Starts a host in `root` whose background command writes its first lines, then kills the host with it, as a crash
+ * would: the session saved in `sessionDir` is left with the command running when Atomic ended.
+ */
+async function killHostWithRunningCommand(root: string, sessionDir: string): Promise<{ file: string; taskId: string }> {
+	const child = spawn(process.execPath, ["--import", RESOLVE_TS_SOURCES_URL, FIXTURE, root, sessionDir], {
+		cwd: REPOSITORY,
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	spawnedChildren.push(child);
+	const ended = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+	let errors = "";
+	child.stderr.on("data", (chunk: Buffer) => {
+		errors += chunk.toString();
+	});
+	const ready = await new Promise<{ file: string; taskId: string }>((resolve, reject) => {
+		let output = "";
+		child.stdout.on("data", (chunk: Buffer) => {
+			output += chunk.toString();
+			const line = output
+				.split("\n")
+				.find((candidate, index, lines) => index < lines.length - 1 && candidate.startsWith("{"));
+			if (line !== undefined) resolve(JSON.parse(line) as { file: string; taskId: string });
+		});
+		child.once("exit", (code, signal) =>
+			reject(new Error(`the host ended before it was ready (code=${code}, signal=${signal}): ${errors}`)),
+		);
+	});
+	child.kill("SIGKILL");
+	await ended;
+	return ready;
+}
+
 test(
 	"a background command running when Atomic is killed gets one notice with its output when the session reopens (#7111)",
 	async () => {
 		const root = mkdtempSync(join(tmpdir(), "interrupted-command-"));
 		cleanups.push(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 		const sessionDir = join(root, "sessions");
-		const child = spawn(process.execPath, ["--import", RESOLVE_TS_SOURCES_URL, FIXTURE, root, sessionDir], {
-			cwd: REPOSITORY,
-			stdio: ["ignore", "pipe", "pipe"],
-		});
-		spawnedChildren.push(child);
-		const ended = new Promise<void>((resolve) => child.once("exit", () => resolve()));
-		let errors = "";
-		child.stderr.on("data", (chunk: Buffer) => {
-			errors += chunk.toString();
-		});
-		const ready = await new Promise<{ file: string; taskId: string }>((resolve, reject) => {
-			let output = "";
-			child.stdout.on("data", (chunk: Buffer) => {
-				output += chunk.toString();
-				const line = output
-					.split("\n")
-					.find((candidate, index, lines) => index < lines.length - 1 && candidate.startsWith("{"));
-				if (line !== undefined) resolve(JSON.parse(line) as { file: string; taskId: string });
-			});
-			child.once("exit", (code, signal) =>
-				reject(new Error(`the host ended before it was ready (code=${code}, signal=${signal}): ${errors}`)),
-			);
-		});
-		child.kill("SIGKILL");
-		await ended;
+		const ready = await killHostWithRunningCommand(root, sessionDir);
 
 		const reopened = await reopen(root, sessionDir, ready.file);
 		await vi.waitFor(() => assert.equal(interruptedNotices(reopened).length, 1), { timeout: 10_000 });
@@ -236,6 +250,53 @@ test(
 		const again = await reopen(root, sessionDir, ready.file);
 		await new Promise((resolve) => setTimeout(resolve, 200));
 		assert.equal(interruptedNotices(again).length, 1, "a later reopen shows it no second time");
+	},
+	HOST_TIMEOUT_MS,
+);
+
+// Every Atomic process removes the output files of ended processes from its temporary directory when it starts its
+// first command. One that starts before the killed session reopens must leave that session's output file for its notice.
+test.skipIf(process.platform === "win32")(
+	"a killed command's output is still shown when another Atomic process ran a command before the session reopened (#7111)",
+	async () => {
+		const root = mkdtempSync(join(tmpdir(), "interrupted-command-other-"));
+		cleanups.push(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+		// The host, the other process and the reopened session share a temporary directory of their own, so the other
+		// process's cleanup looks at the host's output file and at no other test's files.
+		const temporary = join(root, "tmp");
+		mkdirSync(temporary);
+		vi.stubEnv("TMPDIR", temporary);
+		const sessionDir = join(root, "sessions");
+		const ready = await killHostWithRunningCommand(root, sessionDir);
+
+		// An output file two days old, of a process that doesn't run: the other process's cleanup removes it, which shows
+		// the cleanup has run over this directory before the session reopens.
+		const expired = join(
+			temporary,
+			`atomic-command-${2_000_000_000 + Math.floor(Math.random() * 100_000_000)}-task-0.1-ff`,
+		);
+		writeFileSync(expired, "old output\n");
+		const twoDaysAgo = (Date.now() - 2 * 24 * 60 * 60 * 1000) / 1000;
+		utimesSync(expired, twoDaysAgo, twoDaysAgo);
+		const other = spawn(process.execPath, ["--import", RESOLVE_TS_SOURCES_URL, ANOTHER_PROCESS, root, expired], {
+			cwd: REPOSITORY,
+			stdio: ["ignore", "ignore", "pipe"],
+		});
+		spawnedChildren.push(other);
+		let errors = "";
+		other.stderr.on("data", (chunk: Buffer) => {
+			errors += chunk.toString();
+		});
+		const code = await new Promise<number | null>((resolve) => other.once("exit", (exitCode) => resolve(exitCode)));
+		assert.equal(code, 0, `the other Atomic process failed: ${errors}`);
+
+		const reopened = await reopen(root, sessionDir, ready.file);
+		await vi.waitFor(() => assert.equal(interruptedNotices(reopened).length, 1), { timeout: 10_000 });
+		assert.match(
+			interruptedNotices(reopened)[0]!,
+			/Result excerpt[\s\S]*second line/,
+			"it shows what the command wrote before the restart",
+		);
 	},
 	HOST_TIMEOUT_MS,
 );
