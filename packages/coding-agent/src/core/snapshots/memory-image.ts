@@ -687,8 +687,8 @@ class BdiffWriter {
  */
 export interface MemoryFolder {
 	readonly path: string;
-	readonly dev: number;
-	readonly ino: number;
+	readonly dev: bigint;
+	readonly ino: bigint;
 	/** The files the restore writes in it. */
 	readonly names: readonly string[];
 }
@@ -715,7 +715,7 @@ async function removeNamesIn(dir: FileHandle, names: readonly string[]): Promise
 
 /** Removes the (emptied) folder at `folder.path` only while that path still names `folder`. */
 async function removeEmptiedFolder(folder: MemoryFolder): Promise<void> {
-	const now = await lstat(folder.path).catch(() => undefined);
+	const now = await lstat(folder.path, { bigint: true }).catch(() => undefined);
 	if (now?.dev === folder.dev && now.ino === folder.ino) await rmdir(folder.path);
 }
 
@@ -732,7 +732,7 @@ export async function removeMemoryFolder(folder: MemoryFolder): Promise<void> {
 		throw error;
 	}
 	try {
-		const st = await dir.stat();
+		const st = await dir.stat({ bigint: true });
 		if (st.dev !== folder.dev || st.ino !== folder.ino) return;
 		await removeNamesIn(dir, folder.names);
 	} finally {
@@ -780,15 +780,16 @@ export async function restoreMemoryImage(options: {
 	}
 	let folder: MemoryFolder | undefined;
 	try {
-		const st = await dir.stat();
-		if (st.uid !== process.getuid?.())
+		const st = await dir.stat({ bigint: true });
+		const uid = process.getuid?.();
+		if (uid === undefined || st.uid !== BigInt(uid))
 			throw memoryInvalid(`--memory-into "${into}" isn't the folder this restore made.`);
 		folder = { path: into, dev: st.dev, ino: st.ino, names: manifest.files.map((file) => file.name) };
 		await dir.chmod(0o700);
 		for (const file of manifest.files) {
 			await restoreMemoryFile(store, keys, manifest, file, pathThrough(dir), signal);
 		}
-		const now = await lstat(into).catch(() => undefined);
+		const now = await lstat(into, { bigint: true }).catch(() => undefined);
 		if (now?.dev !== folder.dev || now.ino !== folder.ino) {
 			throw new SnapshotError({
 				code: "io",

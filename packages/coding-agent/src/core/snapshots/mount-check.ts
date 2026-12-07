@@ -69,7 +69,10 @@ async function mayBeMounted(
  */
 async function folderDevice(mountPoint: string): Promise<"other" | "unreadable" | "missing" | "same"> {
 	try {
-		const [folder, holder] = await Promise.all([stat(mountPoint), stat(dirname(mountPoint))]);
+		const [folder, holder] = await Promise.all([
+			stat(mountPoint, { bigint: true }),
+			stat(dirname(mountPoint), { bigint: true }),
+		]);
 		return folder.dev !== holder.dev ? "other" : "same";
 	} catch (error) {
 		return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable";

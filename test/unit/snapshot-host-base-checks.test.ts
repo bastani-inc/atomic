@@ -100,9 +100,11 @@ vi.mock("node:fs/promises", async (original) => {
 			const st = await fs.lstat(path, options as never);
 			const reports = io.lstatReports;
 			if (reports === undefined || String(path) !== reports.path) return st;
+			const asBigInt = (options as { readonly bigint?: boolean } | undefined)?.bigint === true;
+			const value = (n: number): bigint | number => (asBigInt ? BigInt(n) : n);
 			return Object.assign(st, {
-				...(reports.uid !== undefined ? { uid: reports.uid } : {}),
-				...(reports.dev !== undefined ? { dev: reports.dev } : {}),
+				...(reports.uid !== undefined ? { uid: value(reports.uid) } : {}),
+				...(reports.dev !== undefined ? { dev: value(reports.dev) } : {}),
 			});
 		}) as typeof fs.lstat,
 		open: (async (path: string, flags?: number, mode?: number) => {
@@ -116,7 +118,12 @@ vi.mock("node:fs/promises", async (original) => {
 			if (owner === undefined || String(path) !== owner.path) return handle;
 			const stat = handle.stat.bind(handle);
 			return Object.assign(handle, {
-				stat: async (options?: unknown) => Object.assign(await stat(options as never), { uid: owner.uid }),
+				stat: async (options?: unknown) => {
+					const asBigInt = (options as { readonly bigint?: boolean } | undefined)?.bigint === true;
+					return Object.assign(await stat(options as never), {
+						uid: asBigInt ? BigInt(owner.uid) : owner.uid,
+					});
+				},
 			});
 		}) as typeof fs.open,
 		copyFile: (async (from: string, to: string, mode?: number) => {
