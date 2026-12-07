@@ -683,9 +683,17 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 			const wt = t.mount("wt");
 			await t.init(wt, "exists");
 			writeFileSync(join(wt, "a.bin"), Buffer.alloc(1024 * 1024, 0x61));
-			const first = await t.a.save(wt, "exists");
-			writeFileSync(join(wt, "b.txt"), "b\n");
 			await t.a.save(wt, "exists");
+			writeFileSync(join(wt, "b.txt"), "b\n");
+			const head = await t.a.save(wt, "exists");
+			const lowerKeys = [
+				...new Set(
+					manifestLayers(await manifestOf(t.store, head.snapshotId)).flatMap((layer) =>
+						layer.chunks.map((chunk) => chunk.dataKey),
+					),
+				),
+			].sort();
+			assert.ok(lowerKeys.length > 0);
 			const bindingPath = join(await t.a.stateDir(wt), CHECKPOINT_BINDING_FILENAME);
 			writeFileSync(
 				bindingPath,
@@ -695,11 +703,11 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 				}),
 			);
 			writeFileSync(join(wt, "c.txt"), "c\n");
+			asked.length = 0;
 			const stacked = await t.a.save(wt, "exists");
 			assert.equal(manifestLayers(await manifestOf(t.store, stacked.snapshotId)).length, 3, "every layer was there");
-			const lowerKeys = (await manifestOf(t.store, first.snapshotId)).diff.chunks.map((chunk) => chunk.dataKey);
-			assert.ok(lowerKeys.length > 0);
-			for (const key of lowerKeys) assert.ok(asked.includes(key), `asked about ${key}`);
+			// Every chunk of every layer under the save, each asked about, and nothing else.
+			assert.deepEqual([...new Set(asked)].sort(), lowerKeys);
 		} finally {
 			unregister();
 		}

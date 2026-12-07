@@ -3370,7 +3370,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				const found = await runBounded(
 					keys,
 					16,
-					// One byte read on a pooled connection where storage has one, not a HEAD: a HEAD's connection isn't reused.
+					// A one-byte read on a pooled connection where storage has one, rather than reading the object's metadata (a
+					// HEAD, on Azure Blob and S3, closes its connection).
 					async (key) => await objectStored(layerStore, key, { signal: options.signal }),
 					options.signal,
 				);
