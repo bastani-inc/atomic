@@ -2519,7 +2519,8 @@ export async function mergedDiffRoom(scratchDir: string, measuredWrites: number)
 		if (st === undefined || loop === undefined) return undefined;
 		freeBytes = Math.min(freeBytes, Number(st.bavail) * Number(st.bsize));
 		if (loop.file === undefined) break;
-		dir = await nearestExistingDir(dirname(loop.file));
+		// The folder that holds the loop file itself: one that's gone can't be measured, and its parent may be another disk.
+		dir = dirname(loop.file);
 	}
 	const room = Math.min(measuredWrites, freeBytes - IMAGE_HOST_SPARE_BYTES);
 	return room > 0 ? room : undefined;

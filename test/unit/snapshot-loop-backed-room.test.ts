@@ -196,6 +196,9 @@ describe.runIf(process.platform === "linux")("room checks for an image folder st
 		// The loop device's backing file can't be read.
 		stub.backing.clear();
 		assert.equal(await mergedDiffRoom(folder, measured), undefined, "no backing file");
+		// The loop file's folder is gone (another mount namespace, or the file moved): its parent may be another disk.
+		stub.backing.set("/sys/block/loop7/loop/backing_file", join(disk, "gone", "images.xfs"));
+		assert.equal(await mergedDiffRoom(folder, measured), undefined, "the loop file's folder is gone");
 		// The mount table can't be read, or no mount in it holds the folder.
 		stub.mountInfo = undefined;
 		assert.equal(await mergedDiffRoom(folder, measured), undefined, "no mount table");
