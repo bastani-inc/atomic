@@ -146,6 +146,21 @@ class ConnectionClosedBeforeRegistrationError extends Error {
 	}
 }
 
+const RESTORING_RECIPIENT_REQUEST_TIMEOUT_MESSAGE = "Restoring-recipient request timeout";
+
+/**
+ * The broker did not answer a restoring-recipient or ended-child request within its bound, while the connection
+ * stayed healthy: the frame was already written and may still have been applied, so its outcome is unknown.
+ */
+class RestoringRecipientRequestTimeoutError extends Error {
+	readonly code = "restoring_recipient_timeout" as const;
+
+	constructor() {
+		super(RESTORING_RECIPIENT_REQUEST_TIMEOUT_MESSAGE);
+		this.name = "RestoringRecipientRequestTimeoutError";
+	}
+}
+
 /**
  * Whether a failure before the broker answered `register` is what a broker that retired leaves behind: the socket path
  * is gone (`ENOENT`), or the connection was reset or ended without an answer. A refusal the kernel gives a full listen
@@ -2178,14 +2193,30 @@ export class IntercomClient extends EventEmitter {
     // The confirmation and reservation keep their original wire bytes unless this particular broker offered stamps.
     const receipt = this.brokerStampsReleasedChildren ? observe : undefined;
     return new Promise((resolve, reject) => {
+      let timedOut = false;
       const timeout = setTimeout(() => {
-        if (!this.pendingRestoringRecipientRequests.delete(requestId)) return;
-        void this.requestTimeout(socket, new Error("Restoring-recipient request timeout")).then(reject);
+        if (!this.pendingRestoringRecipientRequests.has(requestId)) return;
+        timedOut = true;
+        // Keep the request pending during the liveness check: replies already buffered on the socket and
+        // synchronous broker replies (such as mark_ended_children) arrive ahead of list_groups and still settle
+        // the request. Async publication-deferred reservations (reserve_restoring_recipient,
+        // reserve_released_children) can still be overtaken by list_groups and reject as timed out.
+        void this.requestTimeout(socket, new RestoringRecipientRequestTimeoutError()).then((error) => {
+          if (this.pendingRestoringRecipientRequests.delete(requestId)) reject(error);
+        });
       }, RESTORING_RECIPIENT_REQUEST_TIMEOUT_MS);
       this.pendingRestoringRecipientRequests.set(requestId, {
         observe: receipt,
         resolve: (published = true) => { clearTimeout(timeout); resolve(published); },
-        reject: (error) => { clearTimeout(timeout); reject(error); },
+        reject: (error) => {
+          clearTimeout(timeout);
+          // A broker that went silent during this request's own timeout fails it as that timeout.
+          reject(
+            timedOut && error instanceof IntercomBrokerTimeoutError
+              ? new IntercomBrokerTimeoutError(RESTORING_RECIPIENT_REQUEST_TIMEOUT_MESSAGE, { cause: error })
+              : error,
+          );
+        },
       });
       try {
         writeMessage(socket, { ...frame, requestId, ...(receipt ? { releaseStamp: true } : {}) });

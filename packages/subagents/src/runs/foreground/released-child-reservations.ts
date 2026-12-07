@@ -434,17 +434,46 @@ export function acknowledgeReleasedChildWake(
 	});
 }
 
+function isEndReportTimeoutError(error: unknown): boolean {
+	let current: unknown = error;
+	for (let depth = 0; depth <= 4; depth += 1) {
+		if (typeof current !== "object" || current === null) return false;
+		const tagged = current as {
+			readonly name?: unknown;
+			readonly code?: unknown;
+			readonly message?: unknown;
+			readonly cause?: unknown;
+		};
+		if (
+			tagged.code === "restoring_recipient_timeout" ||
+			tagged.name === "RestoringRecipientRequestTimeoutError" ||
+			tagged.message === "Restoring-recipient request timeout"
+		) {
+			return true;
+		}
+		current = tagged.cause;
+	}
+	return false;
+}
+
 /**
- * Tell the broker how these children ended. A report that fails leaves sends to them answered as not found; the
- * failure is logged once, unless the launching session has closed and nobody is left to send to them.
+ * Tell the broker how these children ended. A live-connection timeout leaves the outcome unknown (the broker may have
+ * applied it late); a broker refusal leaves sends to them answered as not found; recoverable disconnects settle quietly
+ * in Intercom's relay and are reported again on reconnect. Logged once, unless the launching session has closed and
+ * nobody is left to send to them.
  */
 export function markEndedChildren(events: IntercomEventBus, children: readonly EndedChildMark[]): Promise<void> {
 	if (children.length === 0) return Promise.resolve();
 	return emitIntercomRequest(events, SUBAGENT_MARK_ENDED_CHILDREN_EVENT, { children }).catch((error: Error) => {
 		if (closedOwnerSession(error)) return;
-		console.error(
-			`Subagent end report failed (${children.map((child) => child.childName).join(", ")}); sends to them answer Session not found: ${error.message}`,
-		);
+		const names = children.map((child) => child.childName).join(", ");
+		if (isEndReportTimeoutError(error)) {
+			console.error(
+				`Subagent end report outcome unknown (${names}); the broker may have applied it late: ${error.message}`,
+			);
+			return;
+		}
+		console.error(`Subagent end report failed (${names}); sends to them answer Session not found: ${error.message}`);
 	});
 }
 

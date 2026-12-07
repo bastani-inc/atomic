@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { Socket } from "node:net";
 import type { ExtensionContext } from "@bastani/atomic";
 import { afterEach, test, vi } from "vitest";
 import { AgentWakeDispatcher } from "../../packages/coding-agent/src/core/agent-wake-dispatcher.js";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
+import { IntercomClient } from "../../packages/intercom/broker/client.js";
 import { SUBAGENT_ENDED_OUTCOMES } from "../../packages/intercom/broker/recipient-gone-errors.js";
+import { ReleasedChildReservationError } from "../../packages/intercom/broker/released-child-errors.js";
 import {
 	SUBAGENT_MARK_ENDED_CHILDREN_EVENT as INTERCOM_MARK_ENDED_CHILDREN_EVENT,
 	isMarkEndedChildrenRequest,
@@ -183,6 +186,103 @@ test("a failed report is logged once, and a report to a closed launching session
 	});
 	await markEndedChildren(closed.events, [mark]);
 	assert.equal(logged.mock.calls.length, 1);
+});
+
+test("a timed-out end report logs outcome unknown instead of Session not found, while a broker refusal logs failed", async () => {
+	const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+	const mark = endedChildMark(record({ intercomTarget: "subagent-child-1" })) as EndedChildMark;
+	const pair = [mark, { ...mark, childName: "subagent-child-2" }];
+
+	// Coded live-connection timeout (including cross-realm error shape; health check kept connection up).
+	const codedTimeout = {
+		name: "RestoringRecipientRequestTimeoutError",
+		code: "restoring_recipient_timeout",
+		message: "Restoring-recipient request timeout",
+	};
+	await markEndedChildren(
+		bus((data) => {
+			data.completion = Promise.reject(codedTimeout);
+		}).events,
+		pair,
+	);
+	assert.equal(
+		String(logged.mock.calls[0]?.[0]),
+		"Subagent end report outcome unknown (subagent-child-1, subagent-child-2); the broker may have applied it late: Restoring-recipient request timeout",
+	);
+
+	// Plain timeout error message (e.g. older client or wrapped cause).
+	await markEndedChildren(
+		bus((data) => {
+			data.completion = Promise.reject(
+				new Error("end report wrapper", { cause: new Error("Restoring-recipient request timeout") }),
+			);
+		}).events,
+		[mark],
+	);
+	assert.equal(
+		String(logged.mock.calls[1]?.[0]),
+		"Subagent end report outcome unknown (subagent-child-1); the broker may have applied it late: end report wrapper",
+	);
+
+	// Definite broker refusal still logs failure and Session not found.
+	const refusal = new ReleasedChildReservationError({ code: "not_owner", childName: mark.childName });
+	await markEndedChildren(
+		bus((data) => {
+			data.completion = Promise.reject(refusal);
+		}).events,
+		[mark],
+	);
+	assert.equal(
+		String(logged.mock.calls[2]?.[0]),
+		`Subagent end report failed (subagent-child-1); sends to them answer Session not found: ${refusal.message}`,
+	);
+	assert.equal(logged.mock.calls.length, 3);
+});
+
+test("markEndedChildren through IntercomClient stays quiet on a late ack and logs outcome unknown when only the health check answers", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	try {
+		const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+		const client = new IntercomClient();
+		const frames: Array<Record<string, unknown> & { requestId: string }> = [];
+		const socket = new Socket();
+		vi.spyOn(socket, "write").mockImplementation((data) => {
+			assert.ok(Buffer.isBuffer(data));
+			frames.push(JSON.parse(data.subarray(4).toString("utf8")));
+			return true;
+		});
+		client["socket"] = socket;
+		client["_sessionId"] = "owner";
+		client["brokerMarksEndedChildren"] = true;
+		const receive = (message: object) => client["handleBrokerMessage"](message as never);
+		const mark = endedChildMark(record({ intercomTarget: "subagent-child-1" })) as EndedChildMark;
+		const wired = bus((data) => {
+			data.completion = client.markEndedChildren(
+				(data as unknown as { children: readonly EndedChildMark[] }).children,
+			);
+		});
+
+		const lateAck = markEndedChildren(wired.events, [mark]);
+		await vi.advanceTimersByTimeAsync(5_000);
+		assert.equal(frames[1]!.type, "list_groups");
+		receive({ type: "released_children_ack", requestId: frames[0]!.requestId });
+		receive({ type: "groups", requestId: frames[1]!.requestId, groups: [] });
+		await lateAck;
+		assert.equal(logged.mock.calls.length, 0);
+
+		const timedOut = markEndedChildren(wired.events, [mark]);
+		await vi.advanceTimersByTimeAsync(5_000);
+		assert.equal(frames[3]!.type, "list_groups");
+		receive({ type: "groups", requestId: frames[3]!.requestId, groups: [] });
+		await timedOut;
+		assert.equal(logged.mock.calls.length, 1);
+		assert.equal(
+			String(logged.mock.calls[0]?.[0]),
+			"Subagent end report outcome unknown (subagent-child-1); the broker may have applied it late: Restoring-recipient request timeout",
+		);
+	} finally {
+		vi.useRealTimers();
+	}
 });
 
 async function ownerWith(records: Array<Partial<SubagentChildRecord>>) {
