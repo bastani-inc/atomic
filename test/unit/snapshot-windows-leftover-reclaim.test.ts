@@ -2035,12 +2035,12 @@ describe("a host fork into a folder Atomic mounts itself on Windows", () => {
 		await initSnapshotWorktree({ cwd: source, baseId: prepared.base.baseId, chain: "src", ...setupCommon });
 		const saved = await saveSnapshot({ cwd: source, chain: "src", reason: "release", ...setupCommon });
 		assert.equal(saved.saved, true);
-		const fork = (into: string) =>
+		const fork = (into: string, settings: { readonly storage?: string } = {}) =>
 			hostForkSnapshot({
 				into,
 				fromChain: "src",
 				from: { storage: snapshots.storage },
-				snapshots: { ...snapshots, chain: "dest" },
+				snapshots: { ...snapshots, chain: "dest", ...settings },
 				agentDir,
 				env: {},
 			});
@@ -2119,7 +2119,8 @@ describe("a host fork into a folder Atomic mounts itself on Windows", () => {
 		const confirmedState = await t.state(confirmed);
 		assert.ok(
 			detached.message.endsWith(
-				"Windows confirmed that the fork detached the image, which shows only that this fork doesn't hold it: Atomic left " +
+				"Windows confirmed that the image was detached when the fork rolled back its attach, which shows only that this " +
+					"fork doesn't hold it: Atomic left " +
 					`it at "${confirmedState.image}" and wrote no record of the worktree. Check that nothing else holds it before you ` +
 					"delete it and fork again, or fork to another image path.",
 			),
@@ -2147,12 +2148,29 @@ describe("a host fork into a folder Atomic mounts itself on Windows", () => {
 			kept.message,
 			/The fork's image may be attached all the same, so Atomic left it at .* and wrote no record of the worktree\./u,
 		);
+		assert.ok(!kept.message.includes("mount helper"), "a fork that attached the image itself names no mount helper");
 		assert.ok(existsSync(unconfirmedState.image), "the fork's image stays");
 		assert.equal(unconfirmedState.record, undefined, "no record of the worktree");
 		assert.equal(psMock.win32Restore.unmountCalls, 0, "the fork never unmounts on top of the check's own undo");
 	});
 
-	test("refuses before it places anything while an image of its chain is attached that Atomic can't reclaim", async () => {
+	test("doesn't look for attached images of its chain before its base and generation check out", async () => {
+		const t = await forkSource();
+		// The worktree's base store doesn't hold the generation's base: the fork fails on its own, and a leftover image of
+		// the chain that Windows still has attached is no business of a fork that can't go on.
+		const emptyStore = join(t.root, "empty-store");
+		mkdirSync(emptyStore);
+		psMock.win32Restore = { mountStdout: () => ownedReceiptLine, unmountCalls: 0 };
+		psMock.handler = (script) => assert.fail(`unexpected script: ${script.slice(0, 120)}`);
+		const refused = await t.fork(join(t.root, "wt-fork"), { storage: pathToFileURL(emptyStore).href }).then(
+			() => assert.fail("expected the fork to refuse"),
+			(e: unknown) => e,
+		);
+		assert.ok(isSnapshotError(refused), String(refused));
+		assert.deepEqual(psMock.scripts, [], "no Windows command ran");
+	});
+
+	test("refuses before it places its image while an image of its chain is attached that Atomic can't reclaim", async () => {
 		const t = await forkSource();
 		const foreignImage = join(t.root, "foreign.vhdx");
 		writeFileSync(foreignImage, Buffer.alloc(4096, 2));
@@ -2173,7 +2191,7 @@ describe("a host fork into a folder Atomic mounts itself on Windows", () => {
 		assert.equal(existsSync(after.image), false, "no image placed");
 		assert.equal(after.record, undefined, "no record");
 		assert.equal(psMock.win32Restore.mounted, undefined, "nothing mounted");
-		assert.equal(existsSync(into), false, "the folder isn't made");
+		assert.equal(existsSync(into), false, "the folder to mount at isn't made");
 	});
 });
 

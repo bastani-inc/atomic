@@ -1129,19 +1129,7 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 		if (!usesMountHelper) {
 			await assertMountPointEmptyBeforeFreshMount(mountPoint, { surface: "cli", withoutForce: true });
 		}
-		// The fork's image gets the chain's disk identity, which another image of the chain still attached would share:
-		// as init does, such a leftover is reclaimed, or the fork refuses before it writes anything.
 		const isWindowsBuiltIn = isBuiltInWindowsController(controller) && format === "vhdx-ntfs";
-		if (isWindowsBuiltIn) {
-			await reclaimOrRefuseWindowsAttachedChainImage({
-				imageDir: config.imageDir,
-				chain,
-				targetImagePath: imagePath,
-				targetMountPoint: mountPoint,
-				signal: options.signal,
-				platform: "win32",
-			});
-		}
 		await ensurePrivateStateFolder(stateDir);
 		await assertImageHostRoom(dirname(imagePath), manifest.imageBytes);
 
@@ -1215,6 +1203,19 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 		if (builtInController) {
 			await assignWorktreeImageIdentity({ imagePath: stagedImagePath, format, chain, signal: options.signal });
 		}
+		// The fork's image has the chain's disk identity, which another image of the chain still attached would share:
+		// as init does, such a leftover is reclaimed, or the fork refuses before it places its image. Only now, once the
+		// base and the generation checked out, so a fork that fails on its own never detaches anything.
+		if (isWindowsBuiltIn) {
+			await reclaimOrRefuseWindowsAttachedChainImage({
+				imageDir: config.imageDir,
+				chain,
+				targetImagePath: imagePath,
+				targetMountPoint: mountPoint,
+				signal: options.signal,
+				platform: "win32",
+			});
+		}
 		// The folder Atomic mounts itself, checked again now that the downloads are done: nothing mounted on it and no
 		// files written into it meanwhile, before anything is placed.
 		if (!usesMountHelper) {
@@ -1241,7 +1242,7 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 				listingBeforeMount = await readListingBeforeMount(imagePath, format, options.signal);
 			} catch (readError) {
 				// The read-only check of the image may still hold it.
-				throw unattachedForkError(readError, imagePath, "unknown");
+				throw unattachedForkError(readError, imagePath, "unknown", false);
 			}
 			// The read can take a while: the folder is checked again, so the mount still hides nothing.
 			try {
@@ -1284,12 +1285,13 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 				mountError,
 				imagePath,
 				usesMountHelper && isMountHelperRefusal(mountError) ? "helper-refused" : "unknown",
+				usesMountHelper,
 			);
 		}
 		if (isWindowsBuiltIn) {
 			// As after init's mount: Windows may have bound another folder to the volume too (a dangling mount point of
 			// another worktree of the chain, which shares its disk identity). Ours are removed; anything else refuses, and
-			// the check undoes only what this mount added.
+			// the check tries to undo only what this mount added.
 			const receipt = getWindowsMountReceipt(mountContext);
 			let rollback: WindowsMountRollbackOutcome | undefined;
 			try {
@@ -1307,7 +1309,7 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 				});
 			} catch (checkError) {
 				const detached = receipt?.attachedNow === true && rollback?.ok === true && rollback.detached;
-				throw unattachedForkError(checkError, imagePath, detached ? "detached" : "unknown");
+				throw unattachedForkError(checkError, imagePath, detached ? "detached" : "unknown", false);
 			}
 			completeWindowsMountCwdRestore(mountContext);
 		}
@@ -1363,13 +1365,15 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
  * The error of a fork whose attach failed, after the fork put its image at `imagePath`. The image always stays: Atomic
  * can't tie a later delete to the very file it placed in a folder others write. Its record of the worktree isn't
  * written, and the error says how to go on. `attach` is what is known of the fork's own attach: the helper refused it,
- * or Windows confirmed that the fork detached what it attached; either shows only that this fork doesn't hold the
- * image. Any other failure leaves even that open. Nothing holding the image comes first either way.
+ * or Windows confirmed the image detached when the fork rolled back what it attached; either shows only that this fork
+ * doesn't hold the image. Any other failure leaves even that open. Nothing holding the image comes first either way.
+ * `viaHelper`: the fork attached through a mount helper, which may be the one that holds it.
  */
 function unattachedForkError(
 	failure: unknown,
 	imagePath: string,
 	attach: "helper-refused" | "detached" | "unknown",
+	viaHelper: boolean,
 ): SnapshotError {
 	const cause = toSnapshotError(failure);
 	const notHeldHere =
@@ -1380,10 +1384,10 @@ function unattachedForkError(
 		message:
 			attach === "unknown"
 				? `${cause.message} The fork's image may be attached all the same, so Atomic left it at "${imagePath}" and wrote no record ` +
-					"of the worktree. Make sure nothing holds that image (ask the mount helper, or detach it where it is attached), then delete it and fork again."
+					`of the worktree. Make sure nothing holds that image (${viaHelper ? "ask the mount helper, or detach it where it is attached" : "detach it where it is attached"}), then delete it and fork again.`
 				: attach === "helper-refused"
 					? `${cause.message} The mount helper refused the image, which shows only that this fork didn't attach it: ${notHeldHere}`
-					: `${cause.message} Windows confirmed that the fork detached the image, which shows only that this fork doesn't hold it: ${notHeldHere}`,
+					: `${cause.message} Windows confirmed that the image was detached when the fork rolled back its attach, which shows only that this fork doesn't hold it: ${notHeldHere}`,
 		retryable: false,
 		...(cause.helperCode !== undefined ? { helperCode: cause.helperCode } : {}),
 		cause: failure,
