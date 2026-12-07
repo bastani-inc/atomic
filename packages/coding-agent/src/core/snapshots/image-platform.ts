@@ -2418,7 +2418,7 @@ export async function assertNoWorktreeWriteErrorSinceMount(
  * incomplete files. When no record can be kept, the file system is stopped instead, which fails every later flush.
  * Returns whether the flush ran.
  */
-async function syncLinuxWorktree(context: SnapshotMountContext): Promise<boolean> {
+export async function syncLinuxWorktree(context: SnapshotMountContext): Promise<boolean> {
 	if (process.platform !== "linux") return false;
 	const res = await runCommandAsync("sync", ["-f", context.mountPoint], { signal: context.signal }).catch((error) => {
 		if (context.signal?.aborted) throw error;

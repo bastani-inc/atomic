@@ -47,6 +47,7 @@ import {
 	formatHeadAdvancedMessage,
 	loadImageManifest,
 	manifestLayers,
+	manifestTooLargeMessage,
 	mintWorktreeChainId,
 	ownChainInStorage,
 	recordedImagePath,
@@ -59,6 +60,7 @@ import {
 	validateImageManifestV3,
 	validateImageManifestV4,
 } from "./capture.js";
+import { bindStackParentBeforeMount } from "./checkpoint-clone.js";
 import { sha256FileStreaming } from "./compression.js";
 import {
 	assertExpectedGeneration,
@@ -131,6 +133,7 @@ import {
 	type BlockdiffManifestLayer,
 	type ForkSnapshotOptions,
 	type ForkSnapshotReport,
+	MAX_MANIFEST_WRITE_BYTES,
 	type RestoreSnapshotOptions,
 	type RollbackSnapshotOptions,
 	SnapshotError,
@@ -1674,6 +1677,45 @@ async function restoreSnapshotAttempt(
 		}
 
 		const restoreTimeIso = new Date().toISOString();
+		// A rollback publishes the older generation's layers as a new head with the chain's latest history, which can come
+		// to more than a reader accepts. Its manifest is built and checked here, before anything is staged or detached: a
+		// head no reader accepts would stop every later save and wake, so such a rollback changes nothing.
+		const rollbackPublish = isOlderThanHead
+			? (() => {
+					const newGen = headState.head.generation + 1;
+					const newSnapshotId = `snap-${sha256Bytes(new TextEncoder().encode(`rollback\0${restoreTimeIso}\0${manifestToApply.snapshotId}\0${randomUUID()}`)).slice(0, 32)}`;
+					const keptHistory =
+						config.keepGenerations !== undefined
+							? fullHistory.slice(Math.max(0, fullHistory.length - Math.max(0, config.keepGenerations - 1)))
+							: fullHistory;
+					const rollbackManifest = {
+						...withoutLineage(manifestToApply),
+						chain,
+						snapshotId: newSnapshotId,
+						generation: newGen,
+						baseId: manifestToApply.base.baseId,
+						createdAt: restoreTimeIso,
+						rolledBackFromGeneration: targetGenNumber,
+						history: keptHistory,
+						blobs: hasExternalBaseStore ? layerChunkKeys(layers) : manifestToApply.blobs,
+					} as ImageManifest;
+					validateBuiltManifest(rollbackManifest, newSnapshotId);
+					const rollbackManifestBytes = new TextEncoder().encode(JSON.stringify(rollbackManifest));
+					if (rollbackManifestBytes.byteLength > MAX_MANIFEST_WRITE_BYTES) {
+						throw new SnapshotError({
+							code: "image-too-large",
+							message: manifestTooLargeMessage({
+								manifest: rollbackManifest,
+								bytes: rollbackManifestBytes.byteLength,
+								what: `Rolling back to generation ${targetGenNumber}`,
+								outcome: "the chain and the worktree are unchanged",
+							}),
+							retryable: false,
+						});
+					}
+					return { newGen, newSnapshotId, rollbackManifestBytes };
+				})()
+			: undefined;
 		const targetFinalGeneration = isOlderThanHead ? headState.head.generation + 1 : headState.head.generation;
 
 		let currentPhase: SnapshotRestorePhase = "base-download";
@@ -2089,6 +2131,22 @@ async function restoreSnapshotAttempt(
 				installedStamp: await markImageClean(targetImagePath),
 			};
 			await writeRestoreMarker(stateDir, installedMarker);
+			// The installed image is exactly the head's until the mount writes into it: keep a copy of it as the image the
+			// next save's layer is diffed against (see checkpoint-clone.ts). A rollback has no head for it until it publishes.
+			const linuxCheckpoints = usesBuiltInMount && process.platform === "linux";
+			if (linuxCheckpoints && !isOlderThanHead) {
+				await bindStackParentBeforeMount({
+					stateDir,
+					imagePath: targetImagePath,
+					head: {
+						chain,
+						generation: headState.head.generation,
+						snapshotId: headState.head.snapshotId,
+						manifestSha256: headState.head.manifestSha256,
+					},
+					signal: options.signal,
+				});
+			}
 
 			let finalSnapshotId = headState.head.snapshotId;
 			let finalManifestSha256 = headState.head.manifestSha256;
@@ -2203,26 +2261,7 @@ async function restoreSnapshotAttempt(
 				// publish `G`'s content as new head `head + 1` via `publishSnapshot` + CAS.
 				if (isOlderThanHead) {
 					const storeRef = store!;
-					const newGen = headState.head.generation + 1;
-					const newSnapshotId = `snap-${sha256Bytes(new TextEncoder().encode(`rollback\0${restoreTimeIso}\0${manifestToApply.snapshotId}\0${randomUUID()}`)).slice(0, 32)}`;
-					const keptHistory =
-						config.keepGenerations !== undefined
-							? fullHistory.slice(Math.max(0, fullHistory.length - Math.max(0, config.keepGenerations - 1)))
-							: fullHistory;
-
-					const rollbackManifest = {
-						...withoutLineage(manifestToApply),
-						chain,
-						snapshotId: newSnapshotId,
-						generation: newGen,
-						baseId: manifestToApply.base.baseId,
-						createdAt: restoreTimeIso,
-						rolledBackFromGeneration: targetGenNumber,
-						history: keptHistory,
-						blobs: hasExternalBaseStore ? layerChunkKeys(layers) : manifestToApply.blobs,
-					} as ImageManifest;
-					validateBuiltManifest(rollbackManifest, newSnapshotId);
-					const rollbackManifestBytes = new TextEncoder().encode(JSON.stringify(rollbackManifest));
+					const { newGen, newSnapshotId, rollbackManifestBytes } = rollbackPublish!;
 					const rollbackManifestKey = manifestObjectKey(newSnapshotId);
 					const halfGraceMs = Math.floor((DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) / 2);
 					let manifestTimeMs: number | undefined;
@@ -2834,6 +2873,18 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 		} as ImageManifest;
 		validateBuiltManifest(forkedManifest, forkedSnapshotId);
 		const forkedManifestBytes = new TextEncoder().encode(JSON.stringify(forkedManifest));
+		if (forkedManifestBytes.byteLength > MAX_MANIFEST_WRITE_BYTES) {
+			throw new SnapshotError({
+				code: "image-too-large",
+				message: manifestTooLargeMessage({
+					manifest: forkedManifest,
+					bytes: forkedManifestBytes.byteLength,
+					what: `Forking generation ${sourceRecord.generation} of chain "${sourceChain}"`,
+					outcome: "nothing was forked",
+				}),
+				retryable: false,
+			});
+		}
 		const forkedManifestKey = manifestObjectKey(forkedSnapshotId);
 		const halfGraceMs = Math.floor((DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) / 2);
 		let manifestTimeMs: number | undefined;
