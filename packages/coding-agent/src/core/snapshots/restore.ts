@@ -776,6 +776,60 @@ const RESTORE_BACKUP_PREFIX = ".atomic-restore-prev-";
 /** A restored image a failed restore set aside because it may hold writes: no clean-up or sweep removes it. */
 const RESTORE_KEPT_PREFIX = ".atomic-restore-kept-";
 
+/**
+ * The refusal for a restore record naming an image an earlier rollback into `targetImagePath` moved aside before it
+ * stopped, while that file is there: `undefined` only when the record names none, or the file is gone. A name Atomic
+ * doesn't keep images under, a file that can't be looked at, or one that isn't the image it recorded is refused with
+ * nothing to delete.
+ */
+async function keptImageRefusal(
+	marker: WorktreeRestoreMarker,
+	targetImagePath: string,
+	record: string,
+): Promise<SnapshotError | undefined> {
+	const kept: unknown = marker.keptImagePath;
+	if (kept === undefined) return undefined;
+	const inspect = (why: string) =>
+		new SnapshotError({
+			code: "chain-conflict",
+			message:
+				`"${record}" names "${String(kept)}" as the image an earlier rollback into "${targetImagePath}" moved aside, but ${why}. ` +
+				`Nothing was moved or deleted; check that file and "${record}" before you change either.`,
+			retryable: false,
+		});
+	if (
+		typeof kept !== "string" ||
+		dirname(kept) !== dirname(targetImagePath) ||
+		!basename(kept).startsWith(RESTORE_KEPT_PREFIX) ||
+		extname(kept) !== extname(targetImagePath)
+	) {
+		return inspect("that isn't a name Atomic keeps an image under beside it");
+	}
+	let file: Awaited<ReturnType<typeof lstat>> & { dev: bigint; ino: bigint };
+	try {
+		file = await lstat(kept, { bigint: true });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+		return inspect(`it can't be looked at (${error instanceof Error ? error.message : String(error)})`);
+	}
+	const recorded = marker.installedStamp;
+	if (
+		!file.isFile() ||
+		recorded === undefined ||
+		file.dev.toString() !== recorded.dev ||
+		file.ino.toString() !== recorded.ino
+	) {
+		return inspect("the file there isn't the image it moved");
+	}
+	return new SnapshotError({
+		code: "chain-conflict",
+		message:
+			`An earlier rollback into "${targetImagePath}" stopped after it moved the image it restored to "${kept}", ` +
+			"which may have been written to while mounted. Delete that file once you don't need it, then run the command again.",
+		retryable: false,
+	});
+}
+
 /** Refuses when the controller reports another image mounted at `mountPoint`: restoring would hide or detach it. */
 async function assertNoOtherImageMounted(
 	controller: SnapshotMountController,
@@ -1716,21 +1770,12 @@ async function restoreSnapshotAttempt(
 		const boundMarker = boundRestoreMarker(pendingRestoreMarker, targetImagePath);
 		if (boundMarker) {
 			// An earlier rollback stopped while it put the previous image back, after it moved the image it restored aside.
-			if (
-				boundMarker.keptImagePath !== undefined &&
-				(await lstat(boundMarker.keptImagePath).catch(() => undefined)) !== undefined
-			) {
-				const kept = new SnapshotError({
-					code: "chain-conflict",
-					message:
-						`An earlier rollback into "${targetImagePath}" stopped after it moved the image it restored to "${boundMarker.keptImagePath}", ` +
-						"which may have been written to while mounted. Delete that file once you don't need it, then run the command again.",
-					retryable: false,
-				});
+			const keptRefusal = await keptImageRefusal(boundMarker, targetImagePath, restoreMarkerPath(stateDir));
+			if (keptRefusal !== undefined) {
 				if (options.allowOverwrite === false) {
-					return { status: "conversation-only", why: "kept", message: kept.message };
+					return { status: "conversation-only", why: "kept", message: keptRefusal.message };
 				}
-				throw kept;
+				throw keptRefusal;
 			}
 			const imageExtension = imageExtensionForFormat(localFormat);
 			const backup = await recordedBackup(boundMarker, targetImagePath, imageExtension);
@@ -2656,6 +2701,8 @@ async function restoreSnapshotAttempt(
 			// After its own mount went through, a restored image Atomic can't show untouched is kept here, under a name no
 			// clean-up removes, so that the previous image can go back and be mounted again; the error names it.
 			let keptRestoredPath: string | undefined;
+			// The previous image is back, but couldn't be mounted again where it was: restore.json stays.
+			let previousLeftUnmounted = false;
 			const rollbackLocalSwap = async (): Promise<boolean> => {
 				const installedStamp = installedMarker.installedStamp!;
 				try {
@@ -2721,7 +2768,9 @@ async function restoreSnapshotAttempt(
 							await writeRestoreMarker(stateDir, { ...installedMarker, keptImagePath: keptPath });
 							if (!(await moveNoReplace(targetImagePath, keptPath).catch(() => false))) return false;
 							if (!sameFile(await readBackingFileStamp(keptPath).catch(() => undefined))) {
-								await moveNoReplace(keptPath, targetImagePath).catch(() => false);
+								// Not the file it checked: back where it was, or else named where it is now.
+								if (!(await moveNoReplace(keptPath, targetImagePath).catch(() => false)))
+									keptRestoredPath = keptPath;
 								return false;
 							}
 							keptRestoredPath = keptPath;
@@ -2779,6 +2828,7 @@ async function restoreSnapshotAttempt(
 				if (remountedPrev) {
 					await clearRestoreMarker(stateDir).catch(() => {});
 				}
+				previousLeftUnmounted = !remountedPrev;
 				return true;
 			};
 
@@ -2949,10 +2999,12 @@ async function restoreSnapshotAttempt(
 							? { expectedGeneration: failure.expectedGeneration }
 							: {}),
 						...(failure.headUpdatedAt !== undefined ? { headUpdatedAt: failure.headUpdatedAt } : {}),
-						message: rolledBack
-							? `${failure.message} Your previous image is back at "${targetImagePath}"; the rolled-back image may have been written to while mounted, so it is kept at "${keptRestoredPath}" for you to delete once you don't need it.`
-							: `${failure.message} The restored image is kept at "${keptRestoredPath}" because it may have been written to while mounted; ` +
-								`your previous image is kept at "${backupImagePath}". Keep the one you want at "${targetImagePath}", delete the other, then retry.`,
+						message: !rolledBack
+							? `${failure.message} The image that was at "${targetImagePath}", which may have been written to while mounted, is now at "${keptRestoredPath}"; ` +
+								`your previous image is kept at "${backupImagePath}". Keep the one you want at "${targetImagePath}", delete the other, then retry.`
+							: previousLeftUnmounted
+								? `${failure.message} Your previous image is back at "${targetImagePath}" but couldn't be mounted at "${mountPoint}" again; the rolled-back image may have been written to while mounted, so it is kept at "${keptRestoredPath}". Delete it once you don't need it, then run the command again.`
+								: `${failure.message} Your previous image is back at "${targetImagePath}"; the rolled-back image may have been written to while mounted, so it is kept at "${keptRestoredPath}" for you to delete once you don't need it.`,
 						retryable: false,
 						cause: mountOrCasErr,
 					});

@@ -4833,8 +4833,8 @@ export async function checkWindowsImageAttachmentState(
 
 /**
  * Whether the built-in mount of this platform shows the image file `file` at `imagePath` attached nowhere: Windows says
- * it is detached, no macOS disk image is that file, or no Linux loop device has it as its backing file. `false` when
- * that can't be shown.
+ * it is detached, or no macOS disk image is that file (by device and inode). `false` when that can't be shown, and on
+ * Linux, whose loop devices name their file only by a path another name of the same file wouldn't match.
  */
 export async function builtInImageDetached(
 	imagePath: string,
@@ -4845,7 +4845,7 @@ export async function builtInImageDetached(
 	if (format === "vhdx-ntfs")
 		return (await checkWindowsImageAttachmentState(imagePath, signal, "win32")) === "detached";
 	if (format === "apfs-sparseimage") return (await macImageAttached(imagePath, file).catch(() => undefined)) === false;
-	return process.platform === "linux" && (await linuxLoopDevicesOf(imagePath).catch(() => undefined))?.length === 0;
+	return false;
 }
 
 /**

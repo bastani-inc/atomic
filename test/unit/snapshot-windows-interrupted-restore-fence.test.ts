@@ -532,6 +532,39 @@ describe("a Windows rollback whose publish fails after its mount", () => {
 		assert.equal(await readRestoreMarker(stateDir), undefined);
 	});
 
+	test("says when the previous image is back but couldn't be mounted again, and keeps the record of the kept image", async () => {
+		const { common, wt2, stateDir, image } = await rolledForward();
+		let mounts = 0;
+		mockState.mountHook = (ctx) => {
+			mounts += 1;
+			if (mounts === 1) {
+				const later = new Date(Date.now() + 60_000);
+				utimesSync(ctx.imagePath, later, later);
+				return;
+			}
+			throw new Error("The volume couldn't be mounted.");
+		};
+		manifestRefused(new Error("RequestTimeTooSkewed"));
+		mockState.attachmentAnswer = "detached";
+
+		const outcome = await rollbackSnapshot({ cwd: wt2, chain: "c-roll", generation: 1, force: true, ...common });
+
+		assert.equal(outcome.status, "conversation-only");
+		if (outcome.status !== "conversation-only") throw new Error("unreachable");
+		const [kept] = readdirSync(stateDir)
+			.filter((name) => name.startsWith(".atomic-restore-kept-"))
+			.map((name) => join(stateDir, name));
+		assert.ok(kept, outcome.message);
+		assert.equal(
+			outcome.message,
+			`RequestTimeTooSkewed Your previous image is back at "${image}" but couldn't be mounted at "${wt2}" again; the ` +
+				`rolled-back image may have been written to while mounted, so it is kept at "${kept}". Delete it once you don't ` +
+				"need it, then run the command again.",
+		);
+		assert.deepEqual(generationBytes(image), [0x11, 0x12]);
+		assert.equal((await readRestoreMarker(stateDir))?.keptImagePath, kept);
+	});
+
 	test("keeps both images in place when Windows can't say the rolled-back image is detached", async () => {
 		const { common, wt2, stateDir, image } = await rolledForward();
 		mockState.mountHook = (ctx) => {
@@ -599,6 +632,42 @@ describe("a Windows rollback whose publish fails after its mount", () => {
 		assert.ok(readFileSync(backup).equals(previous));
 		assert.equal(readFileSync(kept, "utf8"), "rolled back\n");
 		assert.equal((await readRestoreMarker(stateDir))?.keptImagePath, kept);
+	});
+
+	test("a restore record naming a kept image that isn't the file there refuses with nothing to delete, and moves nothing", async () => {
+		const { common, wt2, stateDir, image } = await rolledForward();
+		const kept = join(stateDir, ".atomic-restore-kept-1-stopped.vhdx");
+		writeFileSync(kept, "another file\n");
+		const recorded = join(stateDir, "recorded.vhdx");
+		writeFileSync(recorded, "the image it moved\n");
+		await writeRestoreMarker(stateDir, {
+			version: 2,
+			chain: "c-roll",
+			snapshotId: "snap-stopped",
+			generation: 3,
+			targetImagePath: image,
+			phase: "installed",
+			installedStamp: await readBackingFileStamp(recorded),
+			keptImagePath: kept,
+			startedAt: new Date().toISOString(),
+		});
+		const before = readFileSync(image);
+
+		const error = await rollbackSnapshot({ cwd: wt2, chain: "c-roll", generation: 1, force: true, ...common }).then(
+			(outcome) => (outcome.status === "conversation-only" ? outcome.error : outcome),
+			(caught: unknown) => caught,
+		);
+
+		assert.ok(isSnapshotError(error), String(error));
+		assert.equal(error.code, "chain-conflict");
+		const record = join(stateDir, "restore.json");
+		assert.equal(
+			error.message,
+			`"${record}" names "${kept}" as the image an earlier rollback into "${image}" moved aside, but the file there ` +
+				`isn't the image it moved. Nothing was moved or deleted; check that file and "${record}" before you change either.`,
+		);
+		assert.ok(readFileSync(image).equals(before));
+		assert.equal(readFileSync(kept, "utf8"), "another file\n");
 	});
 
 	test("with the store unreachable, mounts the previous image again and deletes the rolled-back one it shows untouched", async () => {
