@@ -166,4 +166,29 @@ describe("snapshot storage downloads of objects whose size the caller knows", ()
 			assert.deepEqual(service.take().requests, ["HEAD", "GET"]);
 		});
 	}
+
+	it("never read with one bare GET a size that isn't a whole number of bytes", async () => {
+		const { name, path } = STORES[0]!;
+		const { objects, keys } = smallObjects(1, path);
+		const service = await objectService(objects);
+		const store = await openSnapshotObjectStore({
+			url: "az://acct1/cont/team",
+			azure: { endpoint: service.endpoint },
+			credential: { type: "azure-sas", sas: "sv=2025-01-05&sp=r&sig=OK", expiresAt: EXPIRES_AT },
+			// One part at a time: any size the caller gives would be read with one GET.
+			tuning: { multipartConcurrency: 1 },
+		});
+		cleanups.push(() => store.close());
+		const dir = mkdtempSync(join(tmpdir(), "atomic-bad-size-"));
+		cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+		for (const sizeBytes of [Number.NaN, Number.POSITIVE_INFINITY, -1, 1.5]) {
+			await assert.rejects(
+				store.getToFile(keys[0]!, join(dir, "chunk"), { sizeBytes, sync: false }),
+				(error: unknown) => error instanceof Error,
+				`${name}: ${sizeBytes}`,
+			);
+			// Refused before any request, or after a HEAD whose size can't match: never a GET it can't hold to that size.
+			assert.ok(!service.take().requests.includes("GET"), String(sizeBytes));
+		}
+	});
 });
