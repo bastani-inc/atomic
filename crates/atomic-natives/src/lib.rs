@@ -9,6 +9,7 @@ pub mod glob;
 mod glob_util;
 pub mod grep;
 pub mod host_process;
+pub mod monotonic_clock;
 pub mod native_version;
 pub mod panic_output;
 pub mod process_exit;

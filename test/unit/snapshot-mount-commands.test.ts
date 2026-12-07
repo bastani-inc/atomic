@@ -17,6 +17,8 @@ import { delimiter, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import { processStartTokenAsync } from "../../packages/coding-agent/src/core/process-start-token.js";
 import {
+	attachImageReadOnly,
+	imageAttachedAfterDetach,
 	readWindowsAttachment,
 	windowsRefuseNewEntriesScript,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
@@ -52,6 +54,9 @@ const devFolder = vi.hoisted(() => ({
 
 // The commands run through fake tools, so the Linux controller's host check must see a host that can loop-mount images
 // (a loop device and CAP_SYS_ADMIN), whatever this machine or CI container has.
+/** What `/proc/self/mountinfo` shows the code under test, when set; the real list otherwise. */
+const fakeMountInfo = vi.hoisted(() => ({ value: undefined as string | undefined }));
+
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>();
 	const lstat = ((path: Parameters<typeof actual.lstat>[0], ...rest: unknown[]) =>
@@ -94,9 +99,11 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 			? Promise.resolve("CapEff:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\n")
 			: path === "/proc/self/attr/apparmor/current" && appArmor.label !== undefined
 				? Promise.resolve(`${appArmor.label}\n`)
-				: (backingFile(String(path)) ??
-					containerDevice(String(path)) ??
-					(actual.readFile as (...args: unknown[]) => unknown)(path, ...rest))) as typeof actual.readFile;
+				: path === "/proc/self/mountinfo" && fakeMountInfo.value !== undefined
+					? Promise.resolve(fakeMountInfo.value)
+					: (backingFile(String(path)) ??
+						containerDevice(String(path)) ??
+						(actual.readFile as (...args: unknown[]) => unknown)(path, ...rest))) as typeof actual.readFile;
 	const readdir = ((path: Parameters<typeof actual.readdir>[0], ...rest: unknown[]) =>
 		path === "/sys/block" && sysBlock.loops !== undefined
 			? Promise.resolve(["sda", ...Object.keys(sysBlock.loops)])
@@ -1799,3 +1806,81 @@ describe.skipIf(process.platform === "win32")("macOS mount controller commands",
 		assert.equal(await controller.isMounted!(mounted), false);
 	});
 });
+
+describe.skipIf(process.platform !== "linux")("attaching a Linux worktree image read-only", () => {
+	afterEach(() => {
+		fakeMountInfo.value = undefined;
+	});
+
+	/** A mountinfo line that shows `folder` mounted. */
+	function mountedAt(folder: string): string {
+		return `1 0 0:1 / / rw - ext4 /dev/root rw\n42 1 7:9 / ${folder} ro - xfs /dev/loop9 ro\n`;
+	}
+
+	test("loop-mounts it read-only with no devices, set-user-ID or programs, and detaches it with umount", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const imagePath = join(dir, "copy.img");
+		const folder = join(dir, "mnt");
+		mkdirSync(folder);
+		const detach = await attachImageReadOnly(imagePath, "xfs-raw", folder);
+		await detach();
+		assert.deepEqual(calls(), [
+			["mount", "-o", "loop,ro,nouuid,nosuid,nodev,noexec,noatime", imagePath, folder],
+			["umount", folder],
+		]);
+	});
+
+	test("undoes an attach that failed after it mounted, and leaves alone one that mounted nothing", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const imagePath = join(dir, "copy.img");
+		const folder = join(dir, "mnt");
+		mkdirSync(folder);
+		respond("mount", { code: 32, stderr: "mount: failed after attaching" });
+		fakeMountInfo.value = mountedAt(folder);
+		await assert.rejects(attachImageReadOnly(imagePath, "xfs-raw", folder));
+		assert.deepEqual(
+			calls().map((call) => call[0]),
+			["mount", "umount"],
+		);
+		assert.deepEqual(calls()[1], ["umount", folder]);
+
+		clearCalls();
+		fakeMountInfo.value = "1 0 0:1 / / rw - ext4 /dev/root rw\n";
+		await assert.rejects(attachImageReadOnly(imagePath, "xfs-raw", folder));
+		assert.deepEqual(
+			calls().map((call) => call[0]),
+			["mount"],
+		);
+	});
+});
+
+describe.skipIf(process.platform !== "linux")(
+	"an image whose loop device Linux releases just after its unmount",
+	() => {
+		afterEach(() => {
+			sysBlock.loops = undefined;
+		});
+
+		test("counts as detached once the device goes, and as attached while it stays", async () => {
+			const image = "/images/wt/.atomic-listing-1-x/copy.img";
+			sysBlock.loops = { loop7: { path: image } };
+			const goes = setTimeout(() => {
+				sysBlock.loops = { loop7: { code: "ENOENT" } };
+			}, 150);
+			const started = performance.now();
+			try {
+				assert.equal(await imageAttachedAfterDetach(image, "xfs-raw"), false);
+			} finally {
+				clearTimeout(goes);
+			}
+			assert.ok(performance.now() - started >= 100, "it looked again until the device went");
+
+			sysBlock.loops = { loop7: { path: image } };
+			const stays = performance.now();
+			assert.equal(await imageAttachedAfterDetach(image, "xfs-raw", 200), true);
+			assert.ok(performance.now() - stays >= 200);
+		});
+	},
+);

@@ -53,6 +53,7 @@ import {
 	rollbackSnapshotInternal,
 	SnapshotError,
 	saveSnapshotInternal,
+	settleListingReads,
 	snapshotHeadInternal,
 	snapshotStatusInternal,
 	toSnapshotError,
@@ -936,6 +937,9 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 	} finally {
 		signals.off("SIGTERM", onStopSignal);
 		signals.off("SIGINT", onStopSignal);
+		// A save, restore or init reads the worktree's file listing in the background after it prints its result. The
+		// command ends once that listing is kept, so the next save can compare with it instead of saving in full.
+		await settleListingReads();
 	}
 }
 

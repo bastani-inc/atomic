@@ -39,6 +39,7 @@ import {
 	mountFolderOlderThanRestore,
 	prepareTestBase,
 	readImageSlice,
+	recordFilesOf,
 	removeSnapshotSandboxes,
 	type SnapshotSandbox,
 	snapshotSettings,
@@ -295,6 +296,8 @@ describe("a worktree behind a head that moved on this machine", () => {
 		await mountFolderOlderThanRestore(r1);
 		const rolled = await restoreSnapshot({ cwd: r1, chain: CHAIN, generation: 1, ...env.common });
 		assert.equal(rolled.status, "restored");
+		// A stand-in for a worktree whose files Atomic has a record of (a host's controller records none).
+		await recordFilesOf((await resolveWorktreeStateDir(env.sandbox.imageDir, r1)).stateDir, r1);
 		const headUpdatedAt = (await listSnapshotGenerations({ cwd: r1, chain: CHAIN, ...env.common })).head?.updatedAt;
 		const tail = (head: number) =>
 			`Your local changes are untouched in this worktree and were not saved to "${CHAIN}". Run ` +

@@ -218,7 +218,16 @@ describe("the expected record with a mount helper", () => {
 describe("rollback with --head-must-be", () => {
 	test("publishes an older generation without --skip-unacknowledged when the head is the expected one", async () => {
 		const env = await twoGenerations();
-		const report = await rollbackSnapshot({ cwd: env.mountA, chain: CHAIN, to: 1, headMustBe: 2, ...env.common });
+		// The host's controller keeps worktree A mounted and Atomic keeps no record of its files, so nothing shows it holds
+		// no unsaved changes: the rollback is forced.
+		const report = await rollbackSnapshot({
+			cwd: env.mountA,
+			chain: CHAIN,
+			to: 1,
+			headMustBe: 2,
+			force: true,
+			...env.common,
+		});
 		assert.equal(report.status, "restored");
 		assert.equal((await head(env)).head?.generation, 3);
 	});
