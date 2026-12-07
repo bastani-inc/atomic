@@ -956,44 +956,52 @@ describe("fetching the base a host expects", () => {
 	}
 
 	test.skipIf(!canPlaceFetchedBase)(
-		"refuses an output in the base cache folder, by its path or through a link, before it downloads anything",
+		"refuses an output in the base cache folder, by its path or through a link, before it makes or downloads anything",
 		async () => {
 			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
 			const { base, store } = await published(sandbox);
-			const cache = realpathSync(sandbox.root);
-			const baseCacheDir = join(cache, "base-cache");
+			const root = realpathSync(sandbox.root);
+			const baseCacheDir = join(root, "base-cache");
 			mkdirSync(baseCacheDir, { mode: 0o700 });
-			const fetchInto = (output: string) =>
+			const missingCacheDir = join(root, "missing-cache");
+			const fetchInto = (output: string, cacheDir: string) =>
 				fetchSnapshotBase({
-					snapshots: { storage: sandbox.storeUrl, baseCacheDir },
+					snapshots: { storage: sandbox.storeUrl, baseCacheDir: cacheDir },
 					agentDir: sandbox.agentDir,
 					env: {},
 					output,
 					expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
 				});
-			// The very file the base cache keeps this base in, and a folder outside that links into the cache.
+			// The very file the base cache keeps this base in, a folder outside that links into the cache, a path through
+			// that link to folders the cache would make, and a link to where a cache folder that isn't there yet would go.
 			const ownCacheFile = cachedBaseImagePath(
 				baseCacheDirForStore(baseCacheDir, store.url),
 				base.rawSha256,
 				base.imageFormat,
 			);
-			const alias = join(cache, "alias");
-			symlinkSync(baseCacheDir, alias);
-			for (const [output, placed] of [
-				[ownCacheFile, ownCacheFile],
-				[join(alias, "b.img"), join(baseCacheDir, "b.img")],
+			const intoCache = join(root, "into-cache");
+			symlinkSync(baseCacheDir, intoCache);
+			const toRoot = join(root, "to-root");
+			symlinkSync(root, toRoot);
+			const cacheFileName = ownCacheFile.slice(baseCacheDir.length + 1);
+			for (const [output, placed, cacheDir] of [
+				[ownCacheFile, ownCacheFile, baseCacheDir],
+				[join(intoCache, "b.img"), join(baseCacheDir, "b.img"), baseCacheDir],
+				[join(intoCache, cacheFileName, "b.img"), join(ownCacheFile, "b.img"), baseCacheDir],
+				[join(toRoot, "missing-cache", "b.img"), join(missingCacheDir, "b.img"), missingCacheDir],
 			]) {
 				await assert.rejects(
-					fetchInto(output),
+					fetchInto(output, cacheDir),
 					(error) =>
 						isSnapshotError(error) &&
 						error.code === "invalid-setting" &&
 						error.retryable === false &&
 						error.message ===
-							`"${placed}" is in the base cache folder "${baseCacheDir}", where Atomic keeps and replaces its own copies of bases, so Atomic won't place a fetched base there. Choose an output outside it.`,
+							`"${placed}" is in the base cache folder "${cacheDir}", where Atomic keeps and replaces its own copies of bases, so Atomic won't place a fetched base there. Choose an output outside it.`,
 				);
 			}
 			assert.deepEqual(readdirSync(baseCacheDir), []);
+			assert.equal(existsSync(missingCacheDir), false);
 		},
 	);
 

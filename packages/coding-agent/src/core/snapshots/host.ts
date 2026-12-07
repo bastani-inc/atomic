@@ -304,13 +304,7 @@ export async function fetchSnapshotBase(
 				retryable: false,
 			});
 		}
-		const placed = await ownerOnlyOutputPath(output);
-		// The folders of `output` are real now, so a link among them can't hide that it leads into the base cache.
-		const realBaseCacheDir = await realpath(config.baseCacheDir).catch((error: NodeJS.ErrnoException) => {
-			if (error.code === "ENOENT") return undefined;
-			throw error;
-		});
-		if (realBaseCacheDir !== undefined) refuseOutputInBaseCache(placed, realBaseCacheDir);
+		const placed = await ownerOnlyOutputPath(output, await realPathAsFarAsItExists(config.baseCacheDir));
 		if (await holdsExactReadOnlyBase(placed, base, options.signal)) {
 			return { base, path: placed, cacheHit: true, alreadyPresent: true };
 		}
@@ -324,6 +318,23 @@ export async function fetchSnapshotBase(
 		return { base, path: placed, cacheHit: ensured.cacheHit, alreadyPresent: written === "found" };
 	} finally {
 		await store.close();
+	}
+}
+
+/**
+ * `path` with the links in the part of it that exists resolved: the real path of its longest existing prefix, then the
+ * rest as given.
+ */
+async function realPathAsFarAsItExists(path: string): Promise<string> {
+	const rest: string[] = [];
+	for (let at = resolve(path); ; at = dirname(at)) {
+		try {
+			return join(await realpath(at), ...rest);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if ((code !== "ENOENT" && code !== "ENOTDIR") || dirname(at) === at) throw error;
+			rest.unshift(basename(at));
+		}
 	}
 }
 
@@ -414,10 +425,11 @@ function assertOnlyOwnerRenamesIn(
  * The path a fetched base is placed at: `output`'s name in its folder as that folder really is, with links resolved,
  * once that folder and each folder above it are known to let no one but this user or root rename entries in them.
  * Missing folders are made one at a time, each inside a folder that passed that check, and are checked in turn. Every
- * later step uses the path returned here, so no link along the given spelling can redirect it. Other systems refuse:
- * their ACLs can grant renames that a folder's mode doesn't show.
+ * later step uses the path returned here, so no link along the given spelling can redirect it. An output that leads
+ * into `baseCacheDir` (as far as it exists, with links resolved) is refused before any folder is made. Other systems
+ * refuse: their ACLs can grant renames that a folder's mode doesn't show.
  */
-async function ownerOnlyOutputPath(output: string): Promise<string> {
+async function ownerOnlyOutputPath(output: string, baseCacheDir: string): Promise<string> {
 	const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
 	// On Linux a folder's mode shows every grant (a POSIX ACL's mask shows in the group bits). macOS ACLs and Windows
 	// ACLs can grant renames the mode doesn't show, so there Atomic can't vouch for the folder.
@@ -442,6 +454,8 @@ async function ownerOnlyOutputPath(output: string): Promise<string> {
 			existing = dirname(existing);
 		}
 	}
+	// Before any folder is made: with links resolved, the output must not lead into the base cache.
+	refuseOutputInBaseCache(join(real, ...missing, basename(output)), baseCacheDir);
 	for (let current = real; ; current = dirname(current)) {
 		assertOnlyOwnerRenamesIn(current, await lstat(current), uid, real);
 		const fileSystem = (await statfs(current)).type;
