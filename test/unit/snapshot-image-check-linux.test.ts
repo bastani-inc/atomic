@@ -475,6 +475,44 @@ describe.runIf(canMount)("the Linux read-only check of a detached image", () => 
 		assert.equal(isMountPoint(w.cwd), false, "the worktree isn't mounted, read-only or otherwise");
 	}, 120_000);
 
+	test("a mount of the image waits for a read-only loop device of it for 10 seconds at most, also when a late listing would hang", async () => {
+		const w = await savedWorktree();
+		await detach(w);
+		const loop = readOnlyLoopOf(w.image, join(dirname(w.image), "alias.img"));
+		// From 9 seconds on, a listing of the loop devices hangs.
+		const hang = join(w.root, "listings-hang");
+		const realSudo = spawnSync("sh", ["-c", "command -v sudo"], { encoding: "utf8" }).stdout.trim();
+		const bin = join(w.root, "bin");
+		mkdirSync(bin);
+		writeFileSync(
+			join(bin, "sudo"),
+			[
+				"#!/bin/sh",
+				`case "$*" in *NAME,BACK-MAJ:MIN,BACK-INO,RO*) [ -e "${hang}" ] && exec sleep 30 ;; esac`,
+				`exec "${realSudo}" "$@"`,
+				"",
+			].join("\n"),
+		);
+		chmodSync(join(bin, "sudo"), 0o755);
+		const previousPath = process.env.PATH;
+		process.env.PATH = `${bin}${delimiter}${previousPath ?? ""}`;
+		const started = performance.now();
+		const hangs = setTimeout(() => writeFileSync(hang, ""), 9_000);
+		try {
+			await assert.rejects(assertNoReadOnlyCheckMounted(w.image), (error: unknown) => {
+				assert.ok(error instanceof SnapshotError);
+				assert.equal(error.code, "busy");
+				assert.ok(error.message.includes(`(${loop.device} when Atomic looked)`), error.message);
+				return true;
+			});
+		} finally {
+			clearTimeout(hangs);
+			process.env.PATH = previousPath;
+		}
+		const waited = performance.now() - started;
+		assert.ok(waited < 10_500, `the mount waited ${Math.round(waited)} ms`);
+	}, 120_000);
+
 	test("a mount of the image lists the loop devices again when a listing fails as a device goes away", async () => {
 		const w = await savedWorktree();
 		await detach(w);

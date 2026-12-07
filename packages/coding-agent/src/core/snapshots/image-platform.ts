@@ -3685,8 +3685,11 @@ export async function reclaimStaleReadOnlyChecks(imagePath: string, format: Work
 /** How long a mount of a Linux worktree image waits for a read-only loop device of it to go away. */
 const LINUX_READ_ONLY_LOOP_WAIT_MS = 10_000;
 
-/** The least time one listing of the loop devices gets to answer, also as the wait runs out. */
+/** The least time one listing of the loop devices gets to answer: no listing starts with less of the wait left. */
 const LINUX_LOOP_LISTING_MS = 2_000;
+
+/** The pause between two listings of the loop devices. */
+const LINUX_LOOP_LISTING_PAUSE_MS = 100;
 
 /**
  * The read-only loop devices that read the file at `imagePath` (same device and inode, whatever name they were set up
@@ -3776,8 +3779,8 @@ export async function assertNoReadOnlyCheckMounted(imagePath: string, signal?: A
 	let seen: readonly string[] | undefined;
 	for (;;) {
 		// Loop devices that other processes set up or free while they are listed can make one listing fail (a device
-		// gone mid-read answers ENODEV): it is read again until the wait runs out. A listing that hangs ends then too,
-		// with at least LINUX_LOOP_LISTING_MS to answer.
+		// gone mid-read answers ENODEV): it is read again while the wait has room for another listing. A listing that
+		// hangs ends with the wait.
 		signal?.throwIfAborted();
 		let readOnly: readonly string[] | undefined;
 		let unreadable: unknown;
@@ -3798,7 +3801,7 @@ export async function assertNoReadOnlyCheckMounted(imagePath: string, signal?: A
 		signal?.throwIfAborted();
 		if (readOnly?.length === 0) return;
 		if (readOnly !== undefined) seen = readOnly;
-		if (performance.now() >= deadline) {
+		if (performance.now() + LINUX_LOOP_LISTING_PAUSE_MS + LINUX_LOOP_LISTING_MS > deadline) {
 			// Loop devices that can't be listed at all may hold the image: nothing goes on, neither a mount nor what a
 			// restore does before it.
 			if (seen === undefined) {
@@ -3824,7 +3827,7 @@ export async function assertNoReadOnlyCheckMounted(imagePath: string, signal?: A
 				retryable: true,
 			});
 		}
-		await sleepFor(100, signal ? { signal } : undefined);
+		await sleepFor(LINUX_LOOP_LISTING_PAUSE_MS, signal ? { signal } : undefined);
 	}
 }
 
