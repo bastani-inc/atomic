@@ -299,7 +299,8 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 	});
 
 	test("an alias value that could carry a credential stays out of the line that explains it", async () => {
-		bashrc("alias deploy='curl -H X-Token:ghp_abcdefghijklmnopqrstuvwxyz0123456789'\n");
+		const fakeToken = ["ghp", "abcdefghijklmnopqrstuvwxyz0123456789"].join("_");
+		bashrc(`alias deploy='curl -H X-Token:${fakeToken}'\n`);
 		const files = startupFiles();
 		const setup = await files.prepare("bash", undefined);
 

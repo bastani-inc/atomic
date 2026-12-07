@@ -927,14 +927,18 @@ describe("OAuth failure classification", () => {
 		// of which can carry the very value this door keeps off every stream but
 		// stdout — so it must not travel in the message a caller prints.
 		const OPAQUE = "7f3a91c2d4e6b8a0";
+		const googleOAuthToken = ["ya29", "a0AfB_bykLongLivedAccessTokenValue"].join(".");
+		const jwtSignature = "dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+		const jwtToken = ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", jwtSignature].join(".");
+		const skLiveToken = ["sk", "live-0123456789abcdefghij"].join("-");
 		const quoted: ReadonlyArray<{ readonly text: string; readonly value: string }> = [
 			// Shapes that announce themselves, recognised wherever they appear.
-			{ text: "Bearer ya29.a0AfB_bykLongLivedAccessTokenValue", value: "ya29.a0AfB_bykLongLivedAccessTokenValue" },
+			{ text: `Bearer ${googleOAuthToken}`, value: googleOAuthToken },
 			{
-				text: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk",
-				value: "dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+				text: jwtToken,
+				value: jwtSignature,
 			},
-			{ text: "sk-live-0123456789abcdefghij", value: "sk-live-0123456789abcdefghij" },
+			{ text: skLiveToken, value: skLiveToken },
 			// Opaque values, which no shape can recognise: reached by the field name
 			// they are filed under, in the header, JSON, and query spellings a quoted
 			// request or response body uses.
