@@ -2022,6 +2022,10 @@ describe("credential egress chokepoint", () => {
 		`cli/credential-print.ts: writeRawStdoutOnce(payload)`,
 		// Writes only what writeTerminalControl is given; each caller of it is listed here.
 		`core/terminal-output-guard.ts: process.stdout.write(sequence)`,
+		// The native search child's script (a string run by a child process, not this one): its result or error as JSON on its
+		// own stdout, a pipe to the search; never credentials.
+		`core/tools/search-native.ts: process.stdout.write(JSON.stringify({ error: String(error && error.message ? error.message : error) }))`,
+		`core/tools/search-native.ts: process.stdout.write(JSON.stringify({ result }))`,
 		// Usage stdout contains only fixed help or the normalized account report, not credentials or provider response bodies.
 		`main.ts: writeRawStdout(usageHelp)`,
 		`main.ts: writeRawStdout(args.includes("--json") ? \`\${JSON.stringify(report)}\\n\` : formatUsageReport(report))`,
