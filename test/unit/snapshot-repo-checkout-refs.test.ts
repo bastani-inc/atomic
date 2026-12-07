@@ -8,6 +8,7 @@ import { afterEach, describe, test } from "vitest";
 import { createDefaultMountController } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	checkoutBaseRepository,
+	findPathCollisions,
 	volumeRootGitExcludes,
 } from "../../packages/coding-agent/src/core/snapshots/repo-checkout.js";
 import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.js";
@@ -374,6 +375,26 @@ describe("paths the image's filesystem would store as one name", () => {
 		}
 	});
 
+	test("a pair in one folder stays a candidate when its folder only folds like another folder", () => {
+		assert.deepEqual(
+			findPathCollisions(
+				[
+					"\u03bb\u03cc\u03b3\u03bf\u03c2/README.md",
+					"\u03bb\u03cc\u03b3\u03bf\u03c2/readme.md",
+					"\u03bb\u03cc\u03b3\u03bf\u03c3/readme.md",
+				],
+				{
+					ignoreCase: true,
+					ignoreNormalization: false,
+				},
+			),
+			[
+				["\u03bb\u03cc\u03b3\u03bf\u03c2", "\u03bb\u03cc\u03b3\u03bf\u03c3"],
+				["\u03bb\u03cc\u03b3\u03bf\u03c2/README.md", "\u03bb\u03cc\u03b3\u03bf\u03c2/readme.md"],
+			],
+		);
+	});
+
 	test("names the first ten pairs and counts the rest, where the volume stores them as one name", async () => {
 		const files = Array.from({ length: 12 }, (_, i) => [
 			`f${String(i).padStart(2, "0")}.txt`,
@@ -500,6 +521,22 @@ describe("paths the image's filesystem would store as one name", () => {
 					}
 					assert.deepEqual(scratchLeftIn(dir), [], first);
 				}
+				const nested = makeBareRepoWithFiles([
+					"\u03bb\u03cc\u03b3\u03bf\u03c2/README.txt",
+					"\u03bb\u03cc\u03b3\u03bf\u03c2/readme.txt",
+					"\u03bb\u03cc\u03b3\u03bf\u03c3/x.txt",
+				]);
+				const dir = join(mountPoint, "checkout-nested");
+				mkdirSync(dir);
+				const error = await refusal(
+					checkoutBaseRepository({ dir, repoUrl: nested.url, originUrl: nested.url, env: nested.env }),
+				);
+				assert.ok(
+					error.message.includes(
+						'stores as one name: "\u03bb\u03cc\u03b3\u03bf\u03c2/README.txt" and "\u03bb\u03cc\u03b3\u03bf\u03c2/readme.txt". Nothing was checked out.',
+					),
+					error.message,
+				);
 			} finally {
 				await controller.unmount({ imagePath, mountPoint, format: "vhdx-ntfs" });
 			}

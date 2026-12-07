@@ -64,9 +64,9 @@ function parentOf(path: string): string {
 }
 
 /**
- * Returns each group of distinct repository paths (files or folders) that a filesystem following `rules` may store as
- * one name. A group caused only by a colliding parent folder is left out: renaming that folder fixes it too. The groups
- * are candidates: a filesystem's own folding can keep some of them apart, which `namesStoredAsOne` asks it.
+ * Returns each group of distinct repository paths (files or folders) in one folder that a filesystem following `rules`
+ * may store as one name. Paths in different folders aren't grouped: their folders' own group names them. The groups are
+ * candidates for `namesStoredAsOne` to check against the filesystem itself.
  */
 export function findPathCollisions(paths: Iterable<string>, rules: PathCollisionRules): string[][] {
 	if (!rules.ignoreCase && !rules.ignoreNormalization) return [];
@@ -90,8 +90,12 @@ export function findPathCollisions(paths: Iterable<string>, rules: PathCollision
 	const groups: string[][] = [];
 	for (const names of namesByKey.values()) {
 		if (names.size < 2) continue;
-		const members = [...names].sort();
-		if (new Set(members.map(parentOf)).size === 1) groups.push(members);
+		const siblingsByParent = new Map<string, string[]>();
+		for (const name of names) {
+			const parent = parentOf(name);
+			siblingsByParent.set(parent, [...(siblingsByParent.get(parent) ?? []), name]);
+		}
+		for (const siblings of siblingsByParent.values()) if (siblings.length > 1) groups.push(siblings.sort());
 	}
 	return groups.sort((a, b) => (a[0]! < b[0]! ? -1 : a[0]! > b[0]! ? 1 : 0));
 }
