@@ -37,12 +37,16 @@ describe("local snapshot store chain head reads", () => {
 
 	it("returns a head's bytes with that head's own version while other writes replace it", async () => {
 		const store = new LocalSnapshotObjectStore(join(tempDir, "store"));
-		// A version names one head; one that two heads happened to share (a reused file id, same size and time) proves nothing.
+		// Every head gets a version of its own, even one written in the same clock tick, at the same size, into a file id
+		// the file system reused.
 		const generationOfEtag = new Map<string, number>();
-		const shared = new Set<string>();
 		const record = (etag: string | undefined, generation: number) => {
 			assert.ok(etag, "a local chain head has a version");
-			if (generationOfEtag.has(etag)) shared.add(etag);
+			assert.equal(
+				generationOfEtag.get(etag),
+				undefined,
+				`generation ${generation} has the version of another head`,
+			);
 			generationOfEtag.set(etag, generation);
 		};
 		const first = await store.compareAndSwapHead(chainId, chainHead(1), { expectedHeadGeneration: 0 });
@@ -74,9 +78,7 @@ describe("local snapshot store chain head reads", () => {
 		await Promise.all([writer, ...readers]);
 
 		assert.ok(reads.length > 0);
-		const mismatched = reads.filter(
-			({ etag, generation }) => !shared.has(etag) && generationOfEtag.get(etag) !== generation,
-		);
+		const mismatched = reads.filter(({ etag, generation }) => generationOfEtag.get(etag) !== generation);
 		assert.deepEqual(
 			mismatched,
 			[],
