@@ -366,7 +366,8 @@ describe("remembering a base object this machine read in full", () => {
 		assert.equal(firstAgain.reads(), 0);
 	});
 
-	test("keeps the record private to this user", async () => {
+	// Windows keeps no POSIX mode: its folders' access rules keep the record private there.
+	test.skipIf(process.platform === "win32")("keeps the record private to this user", async () => {
 		const folder = prepareFolder();
 		await check(baseStore([{ etag: '"v1"' }]).store, folder);
 		const records = filesUnder(join(folder, "cache"));

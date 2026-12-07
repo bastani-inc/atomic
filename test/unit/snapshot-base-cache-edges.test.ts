@@ -360,7 +360,7 @@ describe.skipIf(process.platform === "win32")("serving a prepared base from the 
 			ensureLocalBaseImage(hostScoped, base, { baseCacheDir: sandbox.baseCacheDir }),
 			snapshotErrorWith(
 				"base-unavailable",
-				`Base image object "${base.compactKey}" for base "${base.baseId}" is missing from snapshot storage.`,
+				`Base image object "${base.compactKey}" for base "${base.baseId}" is missing from ${store.url}.`,
 			),
 		);
 	});

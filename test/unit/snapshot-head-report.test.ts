@@ -145,7 +145,7 @@ describe("the head report", () => {
 			"Snapshots are turned on by the SDK option snapshots.on, but no snapshot storage is set, so no snapshots are " +
 				"being saved (no-storage). Set an az://, s3://, gs://, or file:// URL with the SDK option snapshots.storage. " +
 				"Other ways to set it: `atomic snapshots on --storage <url>` (snapshots.storage in settings.json); " +
-				"--snapshots-storage <url>; ATOMIC_SNAPSHOTS_STORAGE=<url>; or the RPC command set_snapshots. To turn " +
+				"ATOMIC_SNAPSHOTS_STORAGE=<url>; or the RPC command set_snapshots. To turn " +
 				"snapshots off instead: pass snapshots.on: false. See https://docs.bastani.ai/worktree-snapshots/cloud-storage",
 		);
 	});
@@ -308,7 +308,13 @@ describe("the head report", () => {
 			snapshotId: env.gen1.snapshotId,
 			chain: CHAIN,
 			baseId: env.prepared.base.baseId,
-			omitted: [],
+			omitted: [
+				{
+					reason: "unverified",
+					message:
+						"Atomic has no record of this folder's files on this chain, because `atomic snapshots init`, `restore` or a save didn't set it up here for it, so it can't tell whether they're saved.",
+				},
+			],
 			changedPaths: [],
 			changedCount: 0,
 		});

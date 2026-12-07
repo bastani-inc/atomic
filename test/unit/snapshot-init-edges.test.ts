@@ -150,7 +150,8 @@ describe("setting up a worktree", () => {
 		const head = JSON.parse(readFileSync(join(env.sandbox.storeDir, "heads", `${CHAIN}.json`), "utf8")) as {
 			updatedAt: string;
 		};
-		const before = openInFolder(env.sandbox.storeDir);
+		// Only Linux lists a process's open files in /proc/self/fd.
+		const before = process.platform === "linux" ? openInFolder(env.sandbox.storeDir) : 0;
 		const error = await refusal(
 			initSnapshotWorktree({
 				cwd: env.sandbox.mount("b"),

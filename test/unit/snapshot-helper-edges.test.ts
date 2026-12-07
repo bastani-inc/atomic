@@ -124,9 +124,12 @@ describe.skipIf(process.platform === "win32")("a worktree the mount helper mount
 		const marker = await readChainMarker(stateDir);
 		assert.equal(marker?.generation, 1);
 		assert.equal(marker?.imageGeneration, 0);
+		// Only Linux's diff reads changes from shared extents, so only there does reading the copy replace it.
 		assert.equal(
 			saved.fallbackReason,
-			"the mount helper's copy is read through its descriptor, which has no folder to probe for shared extents; using content diffing",
+			process.platform === "linux"
+				? "the mount helper's copy is read through its descriptor, which has no folder to probe for shared extents; using content diffing"
+				: undefined,
 		);
 	});
 

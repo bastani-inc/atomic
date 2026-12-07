@@ -23,7 +23,7 @@ import {
 	initSnapshotWorktree,
 	isSnapshotError,
 	loadNativeBlockdiff,
-	prepareSnapshotBase,
+	prepareSnapshotBaseInternal as prepareSnapshotBase,
 	readChainMarker,
 	resolveWorktreeStateDir,
 	type SnapshotMountContext,

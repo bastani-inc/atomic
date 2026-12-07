@@ -16,7 +16,7 @@ import {
 	initSnapshotWorktree,
 	isSnapshotError,
 	loadNativeBlockdiff,
-	prepareSnapshotBase,
+	prepareSnapshotBaseInternal as prepareSnapshotBase,
 	readChainMarker,
 	resolveWorktreeStateDir,
 	type SnapshotMountContext,
@@ -482,7 +482,8 @@ describe("a save through a host whose checkpoint hands back no copy", () => {
 });
 
 describe("a save of a worktree of the wrong size or too big a diff", () => {
-	test("refuses a raw image that isn't its base's size", async () => {
+	// Only Linux makes raw images; a sparse bundle or dynamic disk grows as the worktree fills.
+	test.skipIf(process.platform !== "linux")("refuses a raw image that isn't its base's size", async () => {
 		const env = await savedChain();
 		truncateSync(env.imageA, IMAGE_BYTES + BLOCK);
 		const refused = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });

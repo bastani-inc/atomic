@@ -98,21 +98,26 @@ describe("a stored manifest", () => {
 		}
 	});
 
-	test("of a macOS image passes the format check and is held to its base's identity", async () => {
+	test("of another platform's image passes the format check and is held to its base's identity", async () => {
 		const { store, manifest } = await realManifest();
+		const other = manifest.imageFormat === "apfs-sparseimage" ? "vhdx-ntfs" : "apfs-sparseimage";
 		assert.equal(
-			await refusal(store, with_(manifest, { imageFormat: "apfs-sparseimage" })),
+			await refusal(store, with_(manifest, { imageFormat: other })),
 			"base.baseId does not match imageFormat and base.rawSha256",
 		);
 	});
 
-	test("of a raw image is refused when its size differs from its base's", async () => {
-		const { store, manifest } = await realManifest();
-		assert.equal(
-			await refusal(store, with_(manifest, { imageBytes: 16781312 })),
-			"the image size (16781312 bytes) differs from its base's (16777216 bytes)",
-		);
-	});
+	// Only Linux makes raw images; a sparse bundle or dynamic disk grows as the worktree fills.
+	test.skipIf(process.platform !== "linux")(
+		"of a raw image is refused when its size differs from its base's",
+		async () => {
+			const { store, manifest } = await realManifest();
+			assert.equal(
+				await refusal(store, with_(manifest, { imageBytes: 16781312 })),
+				"the image size (16781312 bytes) differs from its base's (16777216 bytes)",
+			);
+		},
+	);
 
 	test("is refused when its base's segment states don't fit the base's size", async () => {
 		const { store, manifest } = await realManifest();

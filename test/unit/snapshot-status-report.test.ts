@@ -300,13 +300,13 @@ describe("the status report", () => {
 
 	test("reports where prepared bases are kept, and how many generations are kept, only when set", async () => {
 		const env = await savedChain();
-		const baseStore = join(env.sandbox.root, "base-store");
+		const baseStore = pathToFileURL(join(env.sandbox.root, "base-store")).href;
 		const set = await snapshotStatus({
 			cwd: env.mountA,
 			...env.common,
-			snapshots: { ...env.snapshots, baseStorage: `file://${baseStore}`, keepGenerations: 3 },
+			snapshots: { ...env.snapshots, baseStorage: baseStore, keepGenerations: 3 },
 		});
-		assert.equal(set.baseStorage, `file://${baseStore}`);
+		assert.equal(set.baseStorage, baseStore);
 		assert.equal(set.baseStorageType, "local");
 		assert.equal(set.keepGenerations, 3);
 		const unset = await snapshotStatus({ cwd: env.mountA, ...env.common });
