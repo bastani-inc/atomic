@@ -4562,7 +4562,9 @@ export async function attachImageReadOnly(
  * Attaches the private copy of a Linux worktree image at `copyPath` (one only the caller opens) at `folder` as a
  * read-only copy: read-write first, so XFS replays the copy's log (a read-only attach refuses a log that needs replaying), then
  * remounted read-only, so nothing writes the copy while the caller reads it and a later sweep finds it attached
- * read-only (see detachLeftoverReadOnlyCopy). Returns the function that detaches it.
+ * read-only (see detachLeftoverReadOnlyCopy). Returns the function that detaches it. When the remount fails, it
+ * detaches the copy; when that fails too, the error says the copy may still be attached and how to detach it, and the
+ * caller keeps its folder.
  */
 export async function attachPrivateLinuxCopyReadOnly(
 	copyPath: string,
@@ -4579,8 +4581,22 @@ export async function attachPrivateLinuxCopyReadOnly(
 			"/",
 		);
 	} catch (error) {
-		await detach().catch(() => undefined);
-		throw error;
+		const detachFailure = await detach().then(
+			() => undefined,
+			(detachError: unknown) => detachError,
+		);
+		if (detachFailure === undefined) throw error;
+		// It may still be attached, read-write: say so, with the command that detaches it. The caller keeps its folder.
+		throw new SnapshotError({
+			code: "io",
+			message:
+				`The copy of a saved version at "${folder}" may still be attached: making it read-only failed ` +
+				`(${error instanceof Error ? error.message : String(error)}), and so did detaching it ` +
+				`(${detachFailure instanceof Error ? detachFailure.message : String(detachFailure)}). Atomic left it and its ` +
+				`folder as they are. Detach it with \`sudo umount ${quoteShellWord(folder, "linux")}\`, then restore again.`,
+			retryable: false,
+			cause: error,
+		});
 	}
 	return detach;
 }

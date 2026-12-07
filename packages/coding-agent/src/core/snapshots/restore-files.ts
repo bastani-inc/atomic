@@ -11,7 +11,7 @@
  * opens there says so, and restoring again (which saves the files as they are first) finishes it.
  */
 
-import { chmod, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { snapshotStorageError } from "../snapshot-storage/index.js";
 import { resolveEffectiveSnapshotConfig } from "./capture.js";
@@ -224,6 +224,26 @@ interface SyncResult {
 	readonly savedGeneration: number | undefined;
 }
 
+/**
+ * Whether anything may still be mounted at a copy's folder in `stagingDir`: its folder is on another device than the
+ * folder holding it, or that can't be checked. A copy whose attach or detach failed part way can still be attached
+ * without a detacher for it, so the staging folder is removed only once this says no.
+ */
+async function mayHoldMount(stagingDir: string): Promise<boolean> {
+	for (const copy of STAGED_COPIES) {
+		const copyDir = join(stagingDir, copy);
+		const [folder, parent] = await Promise.all([
+			stat(join(copyDir, "files")).catch((error: NodeJS.ErrnoException) =>
+				error.code === "ENOENT" ? null : undefined,
+			),
+			stat(copyDir).catch((error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? null : undefined)),
+		]);
+		if (folder === undefined || parent === undefined) return true;
+		if (folder !== null && parent !== null && folder.dev !== parent.dev) return true;
+	}
+	return false;
+}
+
 /** Detaches every copy, each whatever happens to the others; returns the first failure. */
 async function detachEach(detachers: ReadonlyArray<() => Promise<void>>): Promise<unknown> {
 	let failure: unknown;
@@ -348,7 +368,10 @@ async function syncFromGeneration(options: {
 		if ((await detachEach(detachers.splice(0))) !== undefined) keepStaging = true;
 		throw error;
 	} finally {
-		if (!keepStaging) await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+		// Never remove a folder tree with a copy still mounted in it: the next restore here removes it once it is detached.
+		if (!keepStaging && !(await mayHoldMount(stagingDir))) {
+			await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+		}
 	}
 }
 

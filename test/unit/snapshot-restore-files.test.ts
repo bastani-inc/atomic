@@ -14,6 +14,7 @@ import {
 	readlinkSync,
 	renameSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	writeFileSync,
 	writeSync,
@@ -28,8 +29,34 @@ import {
 	type SnapshotSdkOptions,
 	saveSnapshot,
 } from "@bastani/atomic";
-import { afterEach, describe, test } from "vitest";
-import { attachPrivateLinuxCopyReadOnly } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
+import { afterEach, describe, test, vi } from "vitest";
+
+/** When set, attaching a staged copy mounts it read-write and then fails as a remount and a detach that both failed do. */
+const attachFault = vi.hoisted(() => ({ remountAndDetachFail: false }));
+
+vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", async (importOriginal) => {
+	const actual =
+		await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/image-platform.js")>();
+	return {
+		...actual,
+		attachPrivateLinuxCopyReadOnly: async (...args: Parameters<typeof actual.attachPrivateLinuxCopyReadOnly>) => {
+			if (!attachFault.remountAndDetachFail) return await actual.attachPrivateLinuxCopyReadOnly(...args);
+			const [copyPath, folder] = args;
+			const root = typeof process.getuid === "function" && process.getuid() === 0;
+			const mount = ["mount", "-o", "loop,nouuid", copyPath, folder];
+			const mounted = spawnSync(root ? mount[0]! : "sudo", root ? mount.slice(1) : ["-n", ...mount], {
+				encoding: "utf8",
+			});
+			assert.equal(mounted.status, 0, mounted.stderr);
+			throw new Error(`mount -o remount,ro "${folder}" failed, and so did umount`);
+		},
+	};
+});
+
+const { attachPrivateLinuxCopyReadOnly } = await import(
+	"../../packages/coding-agent/src/core/snapshots/image-platform.js"
+);
+
 import {
 	readRestoreFilesMarker,
 	resolveWorktreeStateDir,
@@ -48,6 +75,7 @@ const cleanups: Array<() => void> = [];
 const tempDirs: string[] = [];
 
 afterEach(() => {
+	attachFault.remountAndDetachFail = false;
 	while (cleanups.length > 0) cleanups.pop()!();
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
@@ -144,6 +172,40 @@ function shellInside(cwd: string): ChildProcess {
 }
 
 describe("restoring an earlier version's files into a worktree that stays mounted", () => {
+	test("a copy that couldn't be made read-only or detached keeps its folder, mounted as it is, and no file changes", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		attachFault.remountAndDetachFail = true;
+
+		await assert.rejects(
+			restoreFilesInPlace({
+				cwd: wt.cwd,
+				generation: 1,
+				snapshots: wt.snapshots,
+				agentDir: wt.agentDir,
+				env: {},
+				saveCurrent: wt.save,
+				saveResult: wt.save,
+			}),
+			/remount,ro .* failed, and so did umount/u,
+		);
+
+		const staging = readdirSync(stateDir).filter((name) => name.startsWith(".atomic-restore-files-"));
+		assert.equal(staging.length, 1, "the staging folder stays");
+		const files = join(stateDir, staging[0]!, "target", "files");
+		cleanups.push(() => unmount(files));
+		assert.notEqual(statSync(files).dev, statSync(dirname(files)).dev, "the copy is still mounted there");
+		assert.equal(existsSync(join(files, "app.js")), true, "nothing was removed from under the mount");
+		assert.equal(
+			existsSync(join(stateDir, staging[0]!, "target", "generation.img")),
+			true,
+			"the image the copy is attached from stays, so the copy can still be found and detached",
+		);
+		assert.equal(readFileSync(join(wt.cwd, "app.js"), "utf8"), "v2\n", "no file of the worktree changed");
+	});
+
 	test("a version saved right after many changes, while they were still only in the file system's log, comes back exactly as saved", async (context) => {
 		const xfsRoot = linuxXfsRoot();
 		if (xfsRoot === undefined) return context.skip();
