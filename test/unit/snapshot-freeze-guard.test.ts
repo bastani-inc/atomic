@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { getEventListeners } from "node:events";
 import {
 	chmodSync,
 	closeSync,
@@ -243,6 +244,22 @@ describe.skipIf(process.platform !== "linux")("the guard that pauses a worktree 
 		assert.equal(child.stdout.trim(), "paused");
 		assert.ok(await until(() => fake.calls().length === 4), fake.calls().join("\n"));
 		assert.deepEqual(fake.calls().slice(2), [`--unfreeze ${fake.mountPoint}`, `--unfreeze ${fake.mountPoint} done`]);
+	});
+
+	test("leaves no listener on a signal it was given once a pause has settled, so a caller can reuse the signal", async () => {
+		const fake = fakeFsfreeze();
+		const stop = new AbortController();
+		for (const busy of [false, true]) {
+			const command = busy ? fakeFsfreeze({ busy: true }).command : fake.command;
+			const pausing = freezeUnderGuard(fake.rootFd, [command], stop.signal);
+			if (busy) await assert.rejects(pausing);
+			else (await pausing).disarm();
+			assert.equal(
+				getEventListeners(stop.signal, "abort").length,
+				0,
+				busy ? "after a failed pause" : "after a pause",
+			);
+		}
 	});
 
 	test("resuming or firing a guard that has already ended is harmless", async () => {

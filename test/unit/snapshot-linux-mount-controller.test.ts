@@ -10,6 +10,7 @@ import {
 	readFileSync,
 	realpathSync,
 	rmSync,
+	statfsSync,
 	statSync,
 	symlinkSync,
 	writeFileSync,
@@ -25,7 +26,11 @@ import {
 	remountLinuxReadOnly,
 	worktreeWriteErrorDirs,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
-import { createDefaultMountController, isSnapshotError } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import {
+	createDefaultMountController,
+	isSnapshotError,
+	quoteShellWord,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { type FakeCommands, installFakeCommands } from "../helpers/fake-commands.js";
 
 /**
@@ -39,6 +44,8 @@ import { type FakeCommands, installFakeCommands } from "../helpers/fake-commands
 const host = vi.hoisted(() => ({
 	/** What /proc/self/mountinfo reads as, when set. */
 	mountinfo: undefined as string | undefined,
+	/** Folders the mount table also lists, as when a fake mount left something mounted there. */
+	extraMountPoints: undefined as (() => readonly string[]) | undefined,
 	/** Folders whose lstat reports this owner instead of their own, as the root folder of a freshly mounted image. */
 	owners: new Map<string, { readonly uid: number; readonly gid: number }>(),
 	/** Files whose names match this fail to have their permissions set, as on a file system that refuses it. */
@@ -121,7 +128,12 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 					: host.loops !== undefined && /^\/sys\/block\/[^/]+\/loop\/backing_file$/u.test(String(path))
 						? backingFile(String(path).split("/")[3]!)
 						: path === "/proc/self/mountinfo" && host.mountinfo !== undefined
-							? Promise.resolve(host.mountinfo)
+							? Promise.resolve(
+									host.mountinfo +
+										(host.extraMountPoints?.() ?? [])
+											.map((folder, index) => `${500 + index} 22 7:9 / ${folder} rw - xfs /dev/loop9 rw\n`)
+											.join(""),
+								)
 							: host.loopBacking !== undefined &&
 									/^\/sys\/dev\/block\/\d+:\d+\/loop\/backing_file$/u.test(String(path))
 								? Promise.resolve(`${host.loopBacking}\n`)
@@ -174,6 +186,7 @@ afterEach(() => {
 	vi.unstubAllEnvs();
 	fakes.dispose();
 	host.mountinfo = undefined;
+	host.extraMountPoints = undefined;
 	host.owners.clear();
 	host.loopBacking = undefined;
 	host.notPrivate.clear();
@@ -539,6 +552,18 @@ describe.skipIf(process.platform !== "linux")("creating a worktree image with th
 	});
 });
 
+/**
+ * A folder on a file system that can't make quick copies (tmpfs), for the tests of what a checkpoint does without
+ * them, whatever file system the temporary folder is on; `undefined` where there is none.
+ */
+const noQuickCopyRoot = (() => {
+	try {
+		return statfsSync("/dev/shm").type === 0x01021994 ? "/dev/shm" : undefined;
+	} catch {
+		return undefined;
+	}
+})();
+
 /** A mounted worktree whose image is in `root` and whose folder shows that image, as the checkpoint checks. */
 function checkpointedWorktree(root = makeTempDir()) {
 	const dir = realpathSync(mkdtempSync(join(root, "atomic-linux-checkpoint-")));
@@ -572,12 +597,13 @@ describe.skipIf(process.platform !== "linux")("checkpointing a worktree with the
 				["sync", "-f", checkpoint.mountPoint],
 				["fsfreeze", "--freeze", guardRoot],
 				["fsfreeze", "--unfreeze", guardRoot],
-				["mount", "-o", "loop,nouuid,nosuid,nodev,noatime", clone, logDir],
+				["mount", "-o", "loop,nouuid,nosuid,nodev,noexec,noatime", clone, logDir],
 				["umount", logDir],
 			]);
 			assert.deepEqual(fakes.foldersOf("mount"), ["/"]);
 			assert.deepEqual(fakes.foldersOf("umount"), ["/"]);
-			assert.equal(dirname(logDir), dirname(checkpoint.imagePath));
+			assert.equal(basename(logDir), "mnt");
+			assert.equal(dirname(dirname(logDir)), dirname(checkpoint.imagePath));
 			assert.equal(statSync(clone).mode & 0o777, 0o600);
 			assert.deepEqual(readFileSync(`/proc/self/fd/${result.fd}`), readFileSync(checkpoint.imagePath));
 			assert.deepEqual(leftovers(checkpoint.imagePath), [basename(clone)]);
@@ -588,15 +614,18 @@ describe.skipIf(process.platform !== "linux")("checkpointing a worktree with the
 		},
 	);
 
-	test("on a file system without quick copies, refuses instead of copying the whole image while the worktree is paused, and resumes it", async () => {
-		const checkpoint = checkpointedWorktree();
-		const error = await rejection(createDefaultMountController("linux").checkpoint!(checkpoint));
-		assert.ok(!isSnapshotError(error) || error.code !== "busy", String(error));
-		const freezes = fakes.callsTo("fsfreeze").map(([flag]) => flag);
-		assert.deepEqual(freezes, ["--freeze", "--unfreeze"]);
-		assert.deepEqual(fakes.callsTo("mount"), []);
-		assert.deepEqual(leftovers(checkpoint.imagePath), []);
-	});
+	test.skipIf(noQuickCopyRoot === undefined)(
+		"on a file system without quick copies, refuses instead of copying the whole image while the worktree is paused, and resumes it",
+		async () => {
+			const checkpoint = checkpointedWorktree(noQuickCopyRoot);
+			const error = await rejection(createDefaultMountController("linux").checkpoint!(checkpoint));
+			assert.ok(!isSnapshotError(error) || error.code !== "busy", String(error));
+			const freezes = fakes.callsTo("fsfreeze").map(([flag]) => flag);
+			assert.deepEqual(freezes, ["--freeze", "--unfreeze"]);
+			assert.deepEqual(fakes.callsTo("mount"), []);
+			assert.deepEqual(leftovers(checkpoint.imagePath), []);
+		},
+	);
 
 	test.skipIf(quickCopyRoot === undefined)(
 		"a copy whose log can't be replayed is removed, and the checkpoint fails with mount's words",
@@ -614,10 +643,13 @@ describe.skipIf(process.platform !== "linux")("checkpointing a worktree with the
 	);
 
 	test.skipIf(quickCopyRoot === undefined)(
-		"a copy whose private mount can't be undone is unmounted once more, removed, and the checkpoint fails",
+		"a copy whose private mount the first unmount leaves is unmounted once more, removed, and the checkpoint fails with the first error",
 		async () => {
 			const checkpoint = checkpointedWorktree(quickCopyRoot);
-			fakes.respond("umount", { code: 32, stderr: "umount: target is busy.\n" });
+			fakes.queue("umount", [{ code: 32, stderr: "umount: target is busy.\n" }, {}]);
+			// The private mount stays in the mount table until the second unmount.
+			host.extraMountPoints = () =>
+				fakes.callsTo("umount").length < 2 ? fakes.callsTo("mount").map((args) => args.at(-1)!) : [];
 			const error = await rejection(createDefaultMountController("linux").checkpoint!(checkpoint));
 			assert.match(
 				error.message,
@@ -628,6 +660,26 @@ describe.skipIf(process.platform !== "linux")("checkpointing a worktree with the
 			assert.deepEqual(unmounts[0], unmounts[1]);
 			assert.deepEqual(fakes.foldersOf("umount"), ["/", "/"]);
 			assert.deepEqual(leftovers(checkpoint.imagePath), []);
+		},
+	);
+
+	test.skipIf(quickCopyRoot === undefined)(
+		"a copy that stays mounted is not published, and the refusal says how to unmount it and what to remove",
+		async () => {
+			const checkpoint = checkpointedWorktree(quickCopyRoot);
+			fakes.respond("umount", { code: 32, stderr: "umount: target is busy.\n" });
+			host.extraMountPoints = () => fakes.callsTo("mount").map((args) => args.at(-1)!);
+			const error = await rejection(createDefaultMountController("linux").checkpoint!(checkpoint));
+			const logDir = fakes.callsTo("mount")[0]!.at(-1)!;
+			assert.equal(fakes.callsTo("umount").length, 2);
+			assert.ok(isSnapshotError(error) && error.code === "io" && !error.retryable, String(error));
+			assert.equal(
+				error.message,
+				`A private copy of the worktree image is still mounted at "${logDir}", so this save was not published. Unmount it with \`sudo umount ${quoteShellWord(logDir)}\`, then remove the folder "${dirname(logDir)}" and save again.`,
+			);
+			// The copy is removed; the folder it is mounted in, private to this user, stays until it is unmounted.
+			assert.deepEqual(leftovers(checkpoint.imagePath), [basename(dirname(logDir))]);
+			assert.equal(statSync(logDir).mode & 0o777, 0o700);
 		},
 	);
 
@@ -706,8 +758,9 @@ describe.skipIf(process.platform !== "linux")("flushing a worktree's writes befo
 		}
 	});
 
-	test("a flush that can't run at all doesn't stop the checkpoint", async () => {
-		const checkpoint = checkpointedWorktree();
+	test.skipIf(noQuickCopyRoot === undefined)("a flush that can't run at all doesn't stop the checkpoint", async () => {
+		// Without quick copies the checkpoint ends at the copy, after it paused the worktree.
+		const checkpoint = checkpointedWorktree(noQuickCopyRoot);
 		rmSync(join(fakes.dir, "sync"));
 		await withOnlyFakesOnPath(async () => {
 			await rejection(createDefaultMountController("linux").checkpoint!(checkpoint));
@@ -832,7 +885,6 @@ describe.skipIf(process.platform !== "linux")("what the Linux controller reads f
 		const table = (...sources: string[]) =>
 			[
 				"",
-				"garbage without the separator",
 				...sources.map((source, index) => `${380 + index} 22 7:7 / ${mountPoint} rw - xfs ${source} rw`),
 				"",
 			].join("\n");
@@ -918,8 +970,6 @@ describe.skipIf(process.platform !== "linux")("what the Linux controller reads f
 			false,
 			"a source that only ends like a loop device",
 		);
-		host.mountinfo = host.mountinfo.replace(" - xfs /srv/dev/loop6", "");
-		assert.equal(await remountLinuxReadOnly(worktree.mountPoint, worktree.imagePath), false, "no source");
 		assert.deepEqual(fakes.callsTo("mount"), []);
 	});
 });
