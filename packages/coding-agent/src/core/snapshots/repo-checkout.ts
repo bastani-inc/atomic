@@ -9,7 +9,7 @@
 
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { quoteShellWord } from "../../utils/shell-word.js";
+import { quoteShellWord } from "../../utils/shell-word.ts";
 import { isWindowsChangedOrReservedName } from "../../utils/windows-file-names.js";
 import { type SnapshotCallerSurface, snapshotOptionWords } from "../snapshot-storage/errors.js";
 import { type CommandResult, runCommandAsync } from "./image-platform.js";
