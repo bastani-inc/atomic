@@ -191,7 +191,7 @@ Every other alias applies to Atomic's commands, as in your terminal. For example
 
 ### An error names a file in Atomic's temporary folder
 
-When a function from your bash startup files fails, its error starts with the file that holds Atomic's record of your definitions and a line in that file, where your terminal prints `bash:`. For example, with nvm's `cd` recipe (`alias cd=cdnvm`), a `cd` to a missing folder prints:
+When bash itself reports an error inside a function from your bash startup files, such as a `cd` to a missing folder or a command it can't find, the error starts with the file that holds Atomic's record of your definitions and a line in that file, where your terminal prints `bash:`. Errors that another program prints, such as `ls: cannot access …`, look as they do in your terminal. For example, with nvm's `cd` recipe (`alias cd=cdnvm`), a `cd` to a missing folder prints:
 
 ```text
 /tmp/atomic-1000/SESSION_ID/shell-startup.sh-07ff90459bb6687d: line 6998: cd: /tmp/missing: No such file or directory
@@ -199,7 +199,7 @@ When a function from your bash startup files fails, its error starts with the fi
 
 Your terminal prints `bash: cd: /tmp/missing: No such file or directory` for the same command. In the path, `1000` is your user ID and `SESSION_ID` is your session's ID. The text after the line number is the same. The line number counts lines in the record, not in your startup file, so it doesn't tell you which function failed; to find the function, see the last paragraph of this section. Some helpers whose names start with `_`, such as git's `_git_*`, are loaded only on their first call; their errors name `shell-startup-functions.sh-…` instead.
 
-bash puts the file it read a function from at the start of every error that function raises, unless the shell is interactive, and Atomic runs each command in a new non-interactive shell.
+bash puts the file it read a function from at the start of every error it reports while that function runs, unless the shell is interactive, and Atomic runs each command in a new non-interactive shell.
 
 To find the function behind an error, run `!type NAME`. Replace `NAME` with the first word of the command that failed, such as `cd`. The output says whether `NAME` is an alias, and for a function it prints the function's body. For example, `!type cd` prints ``cd is aliased to `cdnvm'``, and `!type cdnvm` prints the `cdnvm` function. When the output is collapsed, press `Ctrl+O` to expand it.
 
