@@ -429,6 +429,39 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			assert.ok(shown.includes(`atomic snapshots fork --new-chain --worktree ${folder}\``), shown);
 			assert.doesNotMatch(shown, /topsecret|LEAKME|BASELEAK/u);
 		}
+
+		// Options that ATOMIC_SNAPSHOTS_SETTINGS_SOURCES leaves out were never used, so no suggested command repeats them.
+		restore.outcome = refusal;
+		const stderr: string[] = [];
+		const code = await runSnapshotsCommand(
+			[
+				"restore",
+				"--chain",
+				"a",
+				"--into",
+				worktree,
+				"--storage",
+				"s3://team-bucket/snaps",
+				"--credential-file",
+				"c.json",
+			],
+			{
+				cwd: tempDir,
+				agentDir: join(tempDir, "agent"),
+				env: { ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env" },
+				stdout: () => {},
+				stderr: (line) => stderr.push(line),
+			},
+		);
+		assert.equal(code, 1);
+		assert.ok(
+			stderr.join("\n").includes(`atomic snapshots save --worktree ${folder} --chain a\` to keep`),
+			stderr.join("\n"),
+		);
+		assert.ok(
+			stderr.join("\n").includes(`atomic snapshots fork --new-chain --worktree ${folder}\` to keep`),
+			stderr.join("\n"),
+		);
 	});
 
 	it("a suggested command over a folder whose quoted name has a backtick or an option's name gets the storage options after the folder", async () => {

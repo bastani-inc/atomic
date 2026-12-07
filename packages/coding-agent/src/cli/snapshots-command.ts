@@ -1098,7 +1098,12 @@ export function endQuietlyWhenReaderCloses(stream: NodeJS.WritableStream & { des
  * `atomic snapshots restore --force`. On the command line, name only the flag, and only for a command that takes it,
  * and suggest the command that was run, with `--force`.
  */
-function commandLineText(message: string, typedArgs: readonly string[], ranIn: string): string {
+function commandLineText(
+	message: string,
+	typedArgs: readonly string[],
+	ranIn: string,
+	env: NodeJS.ProcessEnv | undefined,
+): string {
 	// A host command is spelled `host VERB`.
 	const subcommand = (typedArgs[0] === "host" ? typedArgs[1] : typedArgs[0]) ?? "";
 	let text =
@@ -1146,7 +1151,7 @@ function commandLineText(message: string, typedArgs: readonly string[], ranIn: s
 			() => suggested,
 		);
 	}
-	return withTypedStorageOptions(text, typedArgs, ranIn);
+	return withTypedStorageOptions(text, typedArgs, ranIn, env);
 }
 
 /**
@@ -1168,6 +1173,15 @@ const SUGGESTED_COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
 	fork: STORAGE_OPTIONS,
 	list: ["--storage", "--credential-file"],
 };
+
+/** Whether the options typed on the command line are used: `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` doesn't leave them out. */
+function typedOptionsUsed(env: NodeJS.ProcessEnv | undefined): boolean {
+	try {
+		return parseAllowedSettingsSources(env ?? process.env)?.has("cli") ?? true;
+	} catch {
+		return false;
+	}
+}
 
 /**
  * The storage URL `value` of `--storage` or `--base-storage` as a command a message suggests may name it: its canonical
@@ -1208,7 +1222,15 @@ function withSuggestedStorageUrls(args: readonly string[]): string[] {
  * value there. A key file option, which only a host command takes, is said after them: the setting that names the same
  * file, or that only a host command reads a base encrypted with it.
  */
-function withTypedStorageOptions(text: string, typedArgs: readonly string[], ranIn: string): string {
+function withTypedStorageOptions(
+	text: string,
+	typedArgs: readonly string[],
+	ranIn: string,
+	env: NodeJS.ProcessEnv | undefined,
+): string {
+	// Options typed on the command line that `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` leaves out were never used: no suggested
+	// command repeats them.
+	if (!typedOptionsUsed(env)) return text;
 	const host = typedArgs[0] === "host";
 	const subcommand = (host ? HOST_VERBS.get(typedArgs[1] ?? "")?.[0] : typedArgs[0]) ?? "";
 	const typedValue = (option: string): string | undefined => {
@@ -1407,10 +1429,16 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 				? stoppedError(stoppedBy)
 				: withThrottledAdvice(error, hostVerb !== undefined ? HOST_VERBS.get(hostVerb)?.[0] : args[0]);
 		const payload = errorPayload(failure);
-		const message = commandLineText(payload.message, args, context.cwd);
+		const message = commandLineText(payload.message, args, context.cwd, context.env);
 		if (args.includes("--json-events")) out(JSON.stringify({ type: "result", error: { ...payload, message } }));
 		else if (args.includes("--json")) out(JSON.stringify({ error: { ...payload, message } }, null, 2));
-		else errOut(errorLine(payload.code, commandLineText(humanMessage(failure, payload.message), args, context.cwd)));
+		else
+			errOut(
+				errorLine(
+					payload.code,
+					commandLineText(humanMessage(failure, payload.message), args, context.cwd, context.env),
+				),
+			);
 		return stoppedBy !== undefined ? STOP_EXIT_CODE[stoppedBy] : 1;
 	} finally {
 		signals.off("SIGTERM", onStopSignal);
@@ -1434,7 +1462,7 @@ async function runSnapshotsSubcommand(
 	const out = context.stdout ?? ((line: string) => console.log(line));
 	const errOut = context.stderr ?? ((line: string) => console.error(line));
 	const subcommand = args[0];
-	const cliText = (message: string): string => commandLineText(message, typedArgs, ranIn);
+	const cliText = (message: string): string => commandLineText(message, typedArgs, ranIn, context.env);
 	/** JSON output, with every `message` in command-line words. */
 	const cliJson = (value: unknown): string =>
 		JSON.stringify(
