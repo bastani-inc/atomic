@@ -308,6 +308,79 @@ Upgrade all machines sharing a database together.
 
 Atomic 0.11.0 moves worktree snapshots to external object storage (`snapshots.storage`) using disk-image blockdiff; snapshot data no longer lives in SQLite or PostgreSQL, and worktree snapshots stay off by default after upgrading until you configure `snapshots.storage` and turn them on. Old Git-format `worktree_snapshot` entries in existing session stores are lazily replaced in place with lightweight tombstones after your first prompt without affecting conversations, and unreferenced legacy blobs are swept automatically once sessions stay unchanged for 24 hours (measured from the sweep's mark of each session, on the database server's clock on PostgreSQL and on the machine's clock on SQLite) and a grace period. The retired `atomic storage move-snapshot-chunks` command is no longer needed; manage snapshot storage with `atomic snapshots storage` and `atomic snapshots collect`.
 
+### Return free space to the disk
+
+Deleting data inside a SQLite session store leaves free pages in the file. SQLite reuses them for new data, but the file keeps its size. `atomic storage cleanup` returns that space to the disk and reports how much it freed. It keeps every session as it was.
+
+The cleanup of pre-0.11.0 snapshot data can free hundreds of megabytes this way. When it frees 32 MB or more, Atomic says so once at the next start and names the command to run.
+
+#### How cleanup works on SQLite
+
+- **The first cleanup of an older store is a one-time rewrite.** SQLite's `VACUUM` copies the store without its free pages and switches it to SQLite's incremental auto-vacuum mode. Atomic can't open the store until the rewrite finishes, so the command needs every other Atomic session and command that uses the store closed. It says how long the rewrite may take before it starts.
+- **Every later cleanup runs while sessions keep the store open.** It returns free pages in small steps, each a short write, so sessions keep working meanwhile. Stores that Atomic creates are already in incremental mode, so their cleanups run this way from the start.
+- **The trade-off:** in incremental mode SQLite keeps a page map that takes about 0.1% of the file and adds a little work to each write, and steps that move pages can leave a table's pages out of order in the file.
+
+#### Before you begin
+
+On Linux and macOS, every cleanup needs the store's folder, and every folder above it, to be one no other account can change: each must belong to you or to root, and no other account or other member of its group may write it, unless it is sticky as `/tmp` is. On macOS, no access control entry may give another account the right to add, remove or rename what a folder holds, or to delete the store file or a link on the way to it. The store file, and every link on the way to it, must belong to you or to root. These rules cover every folder and link the system passes through to reach the store, in the order it follows them. Otherwise another account could put a different file at the store's path while the cleanup writes. Atomic asks for mode `700` when it creates its own folders and a store's (see [Storage home](#storage-home)), so this matters for folders made earlier or by hand. A folder a shell with umask 002 created is group-writable; `chmod g-w FOLDER` fixes it, where `FOLDER` is the folder the message names.
+
+For the one-time rewrite of an older store, also make sure that:
+
+- No other Atomic session or command uses the store. Quit those sessions with `/quit`.
+- The disk has room for two copies of the store's data, plus 10% and 64 MB per copy: one copy in SQLite's temporary directory and one beside the store. When both are on the same disk, that disk needs both copies. SQLite's temporary directory is the first writable directory of `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp`, and the working directory, or the system's temporary directory on Windows.
+
+A dry run checks the folders and both conditions for you.
+
+#### Clean up a store
+
+1. See what the cleanup would do. A dry run only reads the store and creates no file:
+
+   ```bash
+   atomic storage cleanup --dry-run
+   ```
+
+   For a store that needs the one-time rewrite, the output looks like this:
+
+   ```text
+   Would rewrite /home/you/.atomic/workflows/journal.sqlite once (SQLite VACUUM): it keeps 27.7 GB of data and 15.1 GB of free space. This one-time step also sets it up so that later cleanups run while sessions keep it open. It may take 12 to 24 minutes, depending on the disk, and atomic can't open the store until it finishes.
+   This operation would free approximately 15.1 GB of disk space.
+   ```
+
+   When running the cleanup now would be refused, the report ends with lines that start with `It would be refused now:`, each naming what to fix first: the processes that have the store open, the disk that lacks room, or a folder another account could change. The line before them says how much the cleanup would free once it can run.
+
+2. Run the cleanup:
+
+   ```bash
+   atomic storage cleanup
+   ```
+
+3. Confirm that the last line reports the space it freed and that the command exits `0`:
+
+   ```text
+   This operation has freed approximately 15.1 GB of disk space.
+   ```
+
+To clean up a store other than the one selected here, name it with `--storage <json>` or `--storage-file <path>`, as for [export and import](#selecting-storage-for-export-and-import). Add `--json` to print the report as one JSON object, for scripts.
+
+#### Refusals and exit codes
+
+The command changes nothing when it refuses, so you can run it again after you fix the cause. It exits with one of these codes:
+
+| Exit code | Meaning | What to do |
+| --- | --- | --- |
+| `0` | Done, or nothing to clean up. A dry run also exits `0`. | Nothing. |
+| `1` | The cleanup didn't finish: the disk filled up during the rewrite, so SQLite undid it; a process outside Atomic was still reading the store, so its write-ahead log (`-wal` file) still holds the old pages; or other sessions kept the store busy for 10 seconds, so free space is left (the message says how much). | Free disk space, wait for that reader to finish, or wait until the store is less busy, then run the same command again. |
+| `2` | The arguments are invalid. | Check them with `atomic storage --help`. |
+| `3` | Refused: another account could change the store's folder or a folder above it (the message names the folder and the fix); or, before the rewrite, other Atomic processes have the store open (the message names their process IDs), the disk lacks room, another process is writing to the store, or this system has no file locks to tell whether the store is in use. | Fix what the message names, then run the same command again. |
+
+If you stop a cleanup, for example with Ctrl+C, the store stays valid: a rewrite that hasn't finished leaves the store as it was, and online steps that finished stay done.
+
+After the one-time rewrite, you don't need to close sessions again: run `atomic storage cleanup` whenever Atomic says it freed space, or whenever the store has grown more than you want.
+
+#### PostgreSQL
+
+On PostgreSQL, `atomic storage cleanup` runs a plain `VACUUM (ANALYZE)` on Atomic's tables. Plain `VACUUM` makes the space of deleted rows reusable while other sessions keep reading and writing, and it returns empty pages at the end of a table to the disk. Their writes can slow down while it runs, as they do while PostgreSQL's autovacuum runs. Atomic skips a table that another `VACUUM` or a schema change holds, and a table your database role may not vacuum (its owner, the database's owner, and a superuser may, and from PostgreSQL 17 a role with the `MAINTAIN` privilege). Atomic never runs `VACUUM FULL`, which locks each table while it rewrites it: that decision belongs to the database operator. A dry run reports how many tables it would vacuum and their size, without running anything.
+
 <Warning>
 After a crash, **never** delete a SQLite `-wal` file by hand—doing so can lose committed data or corrupt the database. Open the database with Atomic or SQLite first so WAL recovery completes cleanly.
 </Warning>

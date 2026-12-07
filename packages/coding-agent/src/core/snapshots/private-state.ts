@@ -729,7 +729,7 @@ async function addsNamesRefusal(
 }
 
 /** A macOS access control entry granting another account a right to change a folder, as `ls -le` prints it. */
-interface MacosAclGrant {
+export interface MacosAclGrant {
 	/** For example "gives group:staff add_file,delete (entry 2)". */
 	text: string;
 	/** The entry's position for `chmod -a#`, or undefined when the list couldn't be read (fixed by `chmod -N`). */
@@ -752,9 +752,10 @@ const MACOS_CHANGE_RIGHTS = new Set([
 /**
  * The first access control entry on `folder` that gives an account other than this user or root a right to change
  * it, read with `/bin/ls -led` (mode bits alone don't show these grants). For a folder above the state folder
- * (`itself` false), entries that only pass to new folders inside it are skipped.
+ * (`itself` false), entries that only pass to new folders inside it are skipped. `folder` may also be a file or a
+ * link: `ls` names a right to remove it `delete` there too, and calls the rights to its contents `write` and `append`.
  */
-async function macosAclGrant(folder: string, itself: boolean): Promise<MacosAclGrant | undefined> {
+export async function macosAclGrant(folder: string, itself: boolean): Promise<MacosAclGrant | undefined> {
 	const key = `${itself ? "itself" : "above"}:${folder}`;
 	const unreadable = { text: "could not be read", index: undefined };
 	const before = await changeIdentity(folder);
@@ -772,7 +773,7 @@ async function macosAclGrant(folder: string, itself: boolean): Promise<MacosAclG
 	const keep = (await changeIdentity(folder)) === before;
 	const lines = output.split("\n");
 	if (lines.at(-1) === "") lines.pop();
-	if (!/^[dl]/u.test(lines[0] ?? "")) return unreadable;
+	if (!/^[-dl]/u.test(lines[0] ?? "")) return unreadable;
 	let me: string | undefined;
 	try {
 		me = userInfo().username;
