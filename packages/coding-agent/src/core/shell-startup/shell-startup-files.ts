@@ -171,49 +171,66 @@ interface RunOptions {
 async function runShell(shell: string, args: readonly string[], options: RunOptions): Promise<RunResult> {
 	const notRun = { stdout: "", stderr: "", exitCode: null };
 	if (options.signal?.aborted) return { ...notRun, timedOut: false, aborted: true };
-	if (options.deadline - Date.now() <= 0) return { ...notRun, timedOut: true, aborted: false };
-	let process_: ShellProcess;
-	try {
-		process_ = await spawnShellProcess(shell, args, {
-			cwd: options.cwd,
-			env: createChildProcessEnvironment(undefined, options.env),
-			stdin: "ignore",
-			...(options.signal === undefined ? {} : { signal: options.signal }),
-		});
-	} catch {
-		// Cancelled while the shell started: nothing ran.
-		if (options.signal?.aborted) return { ...notRun, timedOut: false, aborted: true };
-		throw new ShellStartupError(`${executableName(shell)} couldn't be started`);
-	}
-	const { child } = process_;
-	const kept = { stdout: [] as Buffer[], stderr: [] as Buffer[] };
-	const keptBytes = { stdout: 0, stderr: 0 };
-	const keep = (stream: "stdout" | "stderr") => (chunk: Buffer) => {
-		const room = MAX_KEPT_OUTPUT_BYTES - keptBytes[stream];
-		if (room <= 0) return;
-		const part = chunk.length > room ? chunk.subarray(0, room) : chunk;
-		kept[stream].push(part);
-		keptBytes[stream] += part.length;
-	};
-	child.stdout?.on("data", keep("stdout"));
-	child.stderr?.on("data", keep("stderr"));
+	const remainingMs = options.deadline - Date.now();
+	if (remainingMs <= 0) return { ...notRun, timedOut: true, aborted: false };
+	const startAbort = new AbortController();
 	const waitAbort = new AbortController();
 	let timedOut = false;
+	let process_: ShellProcess | undefined;
 	const expire = () => {
 		timedOut = true;
+		startAbort.abort();
 		waitAbort.abort();
-		process_.stop();
+		process_?.stop();
 	};
-	// Measured once the shell exists: on Windows, starting it also waits for its output streams to connect.
-	const timer = setLongTimeout(expire, options.deadline - Date.now()).unref();
 	const onAbort = () => {
+		startAbort.abort(options.signal?.reason);
 		waitAbort.abort();
-		process_.stop();
+		process_?.stop();
 	};
+	// Armed before starting the shell so a queued native start cancels at the shared deadline rather than running late.
+	const timer = setLongTimeout(expire, remainingMs).unref();
 	options.signal?.addEventListener("abort", onAbort, { once: true });
-	// The session may have closed while the shell started: an abort before the listener existed never fires it.
-	if (options.signal?.aborted) onAbort();
 	try {
+		// The session may have closed before the listener existed: an abort before it never fires it.
+		if (options.signal?.aborted) {
+			onAbort();
+			return { ...notRun, timedOut: false, aborted: true };
+		}
+		try {
+			process_ = await spawnShellProcess(shell, args, {
+				cwd: options.cwd,
+				env: createChildProcessEnvironment(undefined, options.env),
+				stdin: "ignore",
+				signal: startAbort.signal,
+			});
+		} catch {
+			// Cancelled while the shell started: distinguish closing the session from running out of startup time.
+			if (options.signal?.aborted) return { ...notRun, timedOut: false, aborted: true };
+			if (timedOut) return { ...notRun, timedOut: true, aborted: false };
+			throw new ShellStartupError(`${executableName(shell)} couldn't be started`);
+		}
+		const { child } = process_;
+		// A failed start reports its error asynchronously: keep it observed when returning before waiting on the child.
+		if (options.signal?.aborted || timedOut) {
+			child.on("error", () => {});
+			return {
+				...notRun,
+				timedOut: !options.signal?.aborted && timedOut,
+				aborted: options.signal?.aborted === true,
+			};
+		}
+		const kept = { stdout: [] as Buffer[], stderr: [] as Buffer[] };
+		const keptBytes = { stdout: 0, stderr: 0 };
+		const keep = (stream: "stdout" | "stderr") => (chunk: Buffer) => {
+			const room = MAX_KEPT_OUTPUT_BYTES - keptBytes[stream];
+			if (room <= 0) return;
+			const part = chunk.length > room ? chunk.subarray(0, room) : chunk;
+			kept[stream].push(part);
+			keptBytes[stream] += part.length;
+		};
+		child.stdout?.on("data", keep("stdout"));
+		child.stderr?.on("data", keep("stderr"));
 		let exitCode: number | null = null;
 		try {
 			exitCode = await waitForChildProcess(child, { signal: waitAbort.signal });
@@ -231,8 +248,8 @@ async function runShell(shell: string, args: readonly string[], options: RunOpti
 		timer.clear();
 		options.signal?.removeEventListener("abort", onAbort);
 		// What the startup files started for an interactive session is not needed once they have been read.
-		process_.stop();
-		process_.finish();
+		process_?.stop();
+		process_?.finish();
 	}
 }
 
@@ -266,13 +283,15 @@ export function replayPrefix(runner: CommandShell, file: string): string {
 const BEGIN_MARK = "__atomic_replay_begin__";
 const END_MARK = "__atomic_replay_end__";
 
+type ReplayCheck = "clean" | "failed" | "timed-out" | "aborted";
+
 /** Whether loading `file` as a command does, in the shell that will load it, prints nothing and leaves it running. */
 async function replaysCleanly(
 	runner: CommandShell,
 	runnerPath: string,
 	file: string,
 	options: RunOptions & { noStartupFiles?: boolean },
-): Promise<boolean> {
+): Promise<ReplayCheck> {
 	let args: string[];
 	if (runner === "powershell") {
 		// Windows PowerShell writes the progress of loading a module ("Preparing modules for first use.") to stderr, as
@@ -292,13 +311,14 @@ async function replaysCleanly(
 		args = options.noStartupFiles ? ["-f", "-c", script] : ["-c", script];
 	}
 	const result = await runShell(runnerPath, args, options);
-	if (result.timedOut || result.aborted) return false;
+	if (result.aborted) return "aborted";
+	if (result.timedOut) return "timed-out";
 	const stdout = result.stdout.replaceAll("\r\n", "\n");
 	const begin = stdout.indexOf(`${BEGIN_MARK}\n`);
 	const end = stdout.indexOf(END_MARK, begin);
-	if (begin < 0 || end < 0) return false;
-	if (stdout.slice(begin + BEGIN_MARK.length + 1, end).trim() !== "") return false;
-	return runner !== "powershell" || result.stderr.trim() === "";
+	if (begin < 0 || end < 0) return "failed";
+	if (stdout.slice(begin + BEGIN_MARK.length + 1, end).trim() !== "") return "failed";
+	return runner !== "powershell" || result.stderr.trim() === "" ? "clean" : "failed";
 }
 
 /**
@@ -672,7 +692,7 @@ export async function loadShellStartup(
 		for (const isolate of [false, true]) {
 			const written: string[] = [];
 			let replayFile: string;
-			let clean: boolean;
+			let check: ReplayCheck;
 			if (target.family === "powershell") {
 				replayFile = await writePrivateFile(
 					dir,
@@ -680,11 +700,11 @@ export async function loadShellStartup(
 					renderPowerShellReplay(definitions, { isolate }),
 				);
 				written.push(replayFile);
-				clean = await replaysCleanly("powershell", target.runnerPath, replayFile, run);
+				check = await replaysCleanly("powershell", target.runnerPath, replayFile, run);
 			} else if (target.family === "zsh") {
 				const zshFile = await writePrivateFile(dir, "shell-startup.zsh", renderZshReplay(definitions, { isolate }));
 				written.push(zshFile);
-				clean = await replaysCleanly("zsh", target.source, zshFile, { ...run, noStartupFiles: true });
+				check = await replaysCleanly("zsh", target.source, zshFile, { ...run, noStartupFiles: true });
 				if (target.runner === "zsh") {
 					const zdotdir = join(dir, `shell-startup-zdotdir-${randomBytes(8).toString("hex")}`);
 					await mkdir(zdotdir, { mode: SESSION_TEMP_DIR_MODE });
@@ -706,7 +726,7 @@ export async function loadShellStartup(
 						}),
 					);
 					written.push(replayFile);
-					clean = clean && (await replaysCleanly("bash", target.runnerPath, replayFile, run));
+					if (check === "clean") check = await replaysCleanly("bash", target.runnerPath, replayFile, run);
 				}
 			} else {
 				const deferredText = await inOwnTurn(() =>
@@ -730,12 +750,12 @@ export async function loadShellStartup(
 					),
 				);
 				written.push(replayFile);
-				clean =
-					(await replaysCleanly(target.runner, target.runnerPath, replayFile, run)) &&
-					(deferred === undefined || (await replaysCleanly(target.runner, target.runnerPath, deferred, run)));
+				check = await replaysCleanly(target.runner, target.runnerPath, replayFile, run);
+				if (check === "clean" && deferred !== undefined)
+					check = await replaysCleanly(target.runner, target.runnerPath, deferred, run);
 			}
 			files.push(...written);
-			if (clean)
+			if (check === "clean")
 				return {
 					target,
 					definitions,
@@ -744,8 +764,8 @@ export async function loadShellStartup(
 					skippedAliases: definitions.aliases.filter((alias) => isPromptingAlias(alias.value)),
 				};
 			await Promise.all(written.map((file) => rm(file, { force: true, recursive: true })));
-			if (options.signal?.aborted) throw new ShellStartupError("the session closed");
-			if (Date.now() >= run.deadline) throw timeoutError(target);
+			if (check === "aborted" || options.signal?.aborted) throw new ShellStartupError("the session closed");
+			if (check === "timed-out" || Date.now() >= run.deadline) throw timeoutError(target);
 		}
 		throw new ShellStartupError(
 			`${executableName(target.runnerPath)} couldn't load what ${executableName(target.source)} defines`,
