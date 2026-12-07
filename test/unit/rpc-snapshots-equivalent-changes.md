@@ -1,6 +1,6 @@
 # RPC snapshot mutants the tests don't kill
 
-A mutation-testing re-score of #7043's changes at a9d57172 left these mutants alive in the RPC files. Each one below was applied by hand and the focused tests run; every other survivor in these files is killed by a test. Most can't change behaviour; the last section lists one that differs only when the effective settings change between two reads in one command. Line:column numbers are a9d57172's.
+A mutation-testing re-score of #7043's changes at a9d57172 left these mutants alive in the RPC files. Each one below was applied by hand and the focused tests run; every other survivor in these files is killed by a test. None of them can change behaviour. Line:column numbers are a9d57172's.
 
 ## packages/coding-agent/src/modes/rpc/rpc-error-decoding.ts
 
@@ -21,10 +21,7 @@ A mutation-testing re-score of #7043's changes at a9d57172 left these mutants al
 - 1030:7 `set_snapshots`: changing `Object.keys(rpcSnapshotsOverride).length > 0` to `true` or `>= 0` can't change behaviour because it hands the session `{}` instead of `undefined`, and `setRuntimeSnapshotsOverride` does the same with both (every reader of the override treats an empty one as no override).
 - 1104:11 `fork_snapshot`: changing `command.fromChain !== undefined` to `true` can't change behaviour because it passes `fromChain: undefined`, and `forkSnapshot` tests `fromChain` for truth, as it does for an absent one.
 
-## Not killed: effective settings change between two reads
-
-- 276:32 `checkRpcSnapshotStorage`: changing `requireStorageWhenEnabled: false` to `true` changes nothing while the effective settings stay as they were when `set_snapshots` computed `active` (active settings always have a storage URL that parsed). The check reads the settings again, and if the effective settings differ by then (a settings.json edit is one way), the mutant can report a different error: with a storage URL that no longer parses next to another invalid field, it reports the storage error first, and today's code reports the other field. The focused tests don't force that change between the two reads.
-
 ## Code removed since a9d57172
 
 - 351:13 `currentRpcSnapshotsState`: `engine: "auto"` (and the `engine` field it belonged to) was removed from the RPC snapshot state by #7464 (0a033194a6).
+- 276:32 `checkRpcSnapshotStorage`: the storage check no longer reads the settings a second time (and so no longer passes `requireStorageWhenEnabled`): it checks the storage of the settings the reported state was resolved from.
