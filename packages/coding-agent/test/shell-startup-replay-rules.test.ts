@@ -9,9 +9,16 @@ import {
 	translateZshAlias,
 } from "../src/core/shell-startup/replay.ts";
 
-/** The words a shell lists with `command`, or undefined when that shell isn't installed. */
-function shellWords(shell: string, command: string): string[] | undefined {
-	const result = spawnSync(shell, ["-c", command], { encoding: "utf8" });
+/**
+ * The words a shell lists with `command`, or undefined when that shell isn't installed or doesn't answer in time. The
+ * shell reads no startup files, so nothing the machine's own `.zshenv` or `BASH_ENV` prints joins the list.
+ */
+function shellWords(shell: "bash" | "zsh", command: string): string[] | undefined {
+	const env = { ...process.env };
+	delete env.BASH_ENV;
+	delete env.ENV;
+	const args = shell === "zsh" ? ["-f", "-c", command] : ["--noprofile", "--norc", "-c", command];
+	const result = spawnSync(shell, args, { encoding: "utf8", env, timeout: 10_000 });
 	if (result.error !== undefined || result.status !== 0) return undefined;
 	return [...new Set(result.stdout.split("\n").filter((word) => word !== ""))].sort();
 }
