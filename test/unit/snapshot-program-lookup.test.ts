@@ -12,7 +12,12 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
-import { missingTools } from "../../packages/coding-agent/src/core/snapshots/host-tools.js";
+import {
+	findPrivilegedProgram,
+	missingTools,
+	programFolders,
+	windowsPowerShell,
+} from "../../packages/coding-agent/src/core/snapshots/host-tools.js";
 import { isSnapshotError, runCommandAsync } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { windowsAccountLabel } from "../../packages/coding-agent/src/core/snapshots/private-state.js";
 
@@ -82,6 +87,60 @@ describe.skipIf(process.platform === "win32")("a program the snapshot code runs 
 		const res = await runCommandAsync("sh", ["-c", "echo found"], { env: {} });
 		assert.equal(res.stdout.trim(), "found");
 		assert.deepEqual(await missingTools(["sh", tool], {}), [tool]);
+	});
+});
+
+describe.skipIf(process.platform === "win32")("a program the snapshot code runs as root on Linux", () => {
+	test("comes from the system folders when PATH leaves them out, as a user's PATH often leaves out /usr/sbin", async () => {
+		const empty = makeTempDir();
+		const found = await findPrivilegedProgram("sh", { PATH: empty });
+		assert.ok(
+			found !== undefined &&
+				["/usr/local/sbin/", "/usr/local/bin/", "/usr/sbin/", "/usr/bin/", "/sbin/", "/bin/"].some((folder) =>
+					found.startsWith(folder),
+				),
+			found,
+		);
+	});
+
+	test("comes from PATH's fully qualified folders, never from the current folder that an empty or relative entry names", async () => {
+		const repo = makeTempDir();
+		const real = makeTempDir();
+		program(repo, "atomic-root-probe", "repo");
+		process.chdir(repo);
+		assert.equal(await findPrivilegedProgram("atomic-root-probe", { PATH: ".::bin" }), undefined);
+		program(real, "atomic-root-probe", "real");
+		assert.equal(
+			await findPrivilegedProgram("atomic-root-probe", { PATH: `.:${real}` }),
+			join(real, "atomic-root-probe"),
+		);
+	});
+});
+
+describe("the folders Windows programs are looked for in", () => {
+	test("only PATH entries on a drive or a server share: never one relative to the current drive or a drive's folder", () => {
+		const Path = [
+			"C:\\Tools",
+			"\\tools",
+			"C:tools",
+			"tools",
+			"",
+			".",
+			"\\\\server\\share\\bin",
+			"\\\\server",
+			"D:/bin",
+		].join(";");
+		assert.deepEqual(programFolders({ Path }, "win32"), ["C:\\Tools", "\\\\server\\share\\bin", "D:/bin"]);
+	});
+
+	test("PowerShell only from a SystemRoot that is a full path on a drive, never a guessed or relative one", () => {
+		assert.equal(
+			windowsPowerShell({ SYSTEMROOT: "D:\\Win" }),
+			"D:\\Win\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+		);
+		for (const SystemRoot of [undefined, "", "Windows", "\\Windows", "C:Windows", "\\\\server\\share\\Windows"]) {
+			assert.equal(windowsPowerShell(SystemRoot === undefined ? {} : { SystemRoot }), undefined, SystemRoot);
+		}
 	});
 });
 

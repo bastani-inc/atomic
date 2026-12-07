@@ -21,7 +21,7 @@ import {
 	type WindowsDirectorySecurity,
 	windowsAccessEntries,
 } from "../tools/windows-directory-security.ts";
-import { windowsPowerShell } from "./host-tools.js";
+import { windowsPowerShell, windowsSystem32 } from "./host-tools.js";
 import { SnapshotError } from "./types.js";
 
 const PRIVATE_FOLDER_MODE = 0o700;
@@ -71,10 +71,13 @@ const WELL_KNOWN_WINDOWS_ACCOUNTS: Readonly<Record<string, string>> = {
 
 /** The account or group name Windows gives `sid` (LookupAccountSid, through PowerShell), or `undefined`. */
 function lookupWindowsAccountName(sid: string): Promise<string | undefined> {
-	if (process.platform !== "win32" || !/^S-1(-\d+)+$/u.test(sid)) return Promise.resolve(undefined);
+	const powershell = windowsPowerShell();
+	if (process.platform !== "win32" || powershell === undefined || !/^S-1(-\d+)+$/u.test(sid)) {
+		return Promise.resolve(undefined);
+	}
 	return new Promise((done) =>
 		execFile(
-			windowsPowerShell(),
+			powershell,
 			[
 				"-NoProfile",
 				"-NonInteractive",
@@ -834,7 +837,10 @@ async function isUserPrivateGroup(gid: number, uid: number): Promise<boolean> {
 
 /** Makes a folder this call created private, in the steps `windowsFix` gives (see there why they are separate runs). */
 async function restrictWindowsFolder(path: string): Promise<void> {
-	const icacls = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
+	const system32 = windowsSystem32();
+	// Without Windows' own folder, nothing is run: the check that follows refuses a folder that isn't private.
+	if (system32 === undefined) return;
+	const icacls = join(system32, "icacls.exe");
 	const run = (args: readonly string[]) =>
 		new Promise<void>((done) =>
 			execFile(icacls, [path, ...args], { windowsHide: true, env: removeAtomicCredentials(process.env) }, () =>

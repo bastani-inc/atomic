@@ -122,8 +122,8 @@ const FAKE_TOOL = `#!/bin/sh
 d=$(dirname "$0"); n=$(basename "$0")
 if [ "$n" = sudo ]; then
   if [ "$1" = "-n" ]; then shift; fi
-  if [ "$1" = "true" ]; then exit 0; fi
-  n=$1; shift
+  if [ "$(basename "$1")" = "true" ]; then exit 0; fi
+  n=$(basename "$1"); shift
 fi
 { printf '%s\\037' "$n"; for a in "$@"; do printf '%s\\037' "$a"; done; printf '\\036'; } >> "$d/calls.log"
 [ -f "$d/$n.stdout" ] && cat "$d/$n.stdout"

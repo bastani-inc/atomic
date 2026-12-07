@@ -23,7 +23,8 @@ export interface FakeReply {
 /**
  * Fake command-line tools on PATH (POSIX shells only). Each run is logged, with the folder it ran in; it answers with
  * the next reply queued for its name, or else with the reply set for every run. A fake `sudo` answers `sudo -n true`
- * itself and otherwise runs as the command it was given, as if that command ran as root.
+ * itself and otherwise runs as the command it was given (by its name, whatever folder it is given in), as if that
+ * command ran as root.
  */
 export interface FakeCommands {
 	readonly dir: string;
@@ -35,6 +36,8 @@ export interface FakeCommands {
 	calls(): string[][];
 	/** The runs of one tool, as their arguments. */
 	callsTo(tool: string): string[][];
+	/** What `sudo` was asked to run each time, as it was given: a path, or a name for sudo to look up. */
+	sudoTargets(): string[];
 	/** The folder each run of `tool` ran in, in order. */
 	foldersOf(tool: string): string[];
 	clearCalls(): void;
@@ -46,8 +49,9 @@ const FAKE_TOOL = `#!/bin/sh
 d=$(dirname "$0"); n=$(basename "$0")
 if [ "$n" = sudo ]; then
   if [ "$1" = "-n" ]; then shift; fi
-  if [ "$1" = "true" ]; then exit 0; fi
-  n=$1; shift
+  printf '%s\\036' "$1" >> "$d/sudo-targets.log"
+  if [ "$(basename "$1")" = "true" ]; then exit 0; fi
+  n=$(basename "$1"); shift
 fi
 { printf '%s\\037%s\\036' "$n" "$(pwd)"; } >> "$d/folders.log"
 { printf '%s\\037' "$n"; for a in "$@"; do printf '%s\\037' "$a"; done; printf '\\036'; } >> "$d/calls.log"
@@ -112,6 +116,10 @@ export function installFakeCommands(tools: readonly string[]): FakeCommands {
 				.calls()
 				.filter(([name]) => name === tool)
 				.map(([, ...args]) => args),
+		sudoTargets: () => {
+			const path = join(dir, "sudo-targets.log");
+			return existsSync(path) ? readFileSync(path, "utf8").split("\x1e").filter(Boolean) : [];
+		},
 		foldersOf: (tool) => {
 			const path = join(dir, "folders.log");
 			if (!existsSync(path)) return [];
@@ -125,6 +133,7 @@ export function installFakeCommands(tools: readonly string[]): FakeCommands {
 		clearCalls: () => {
 			rmSync(join(dir, "calls.log"), { force: true });
 			rmSync(join(dir, "folders.log"), { force: true });
+			rmSync(join(dir, "sudo-targets.log"), { force: true });
 		},
 		dispose: () => {
 			process.env.PATH = savedPath;

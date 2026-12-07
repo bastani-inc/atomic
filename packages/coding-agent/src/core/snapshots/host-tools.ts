@@ -84,9 +84,19 @@ export async function missingToolsError(commands: readonly string[], cause?: unk
 }
 
 /**
- * The folders a program named without a folder is looked for in: the absolute folders on PATH, in order, or
- * /usr/bin and /bin when PATH isn't set (off Windows). An empty or relative entry (`.`, `bin`) names a folder relative
- * to wherever the program is started, such as a cloned repository, so it is left out.
+ * Whether `folder` names one folder wherever a program starts: on Windows a full path on a drive (`C:\bin`) or a
+ * server share (`\\server\share`), never one relative to the current drive (`\bin`) or to a drive's current folder
+ * (`C:bin`); elsewhere a path from `/`.
+ */
+function fullyQualified(folder: string, windows: boolean): boolean {
+	return windows ? /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/]+[^\\/]+)/u.test(folder) : posix.isAbsolute(folder);
+}
+
+/**
+ * The folders a program named without a folder is looked for in: the fully qualified folders on PATH, in order, or
+ * /usr/bin and /bin when PATH isn't set (off Windows). An empty or relative entry (`.`, `bin`, and on Windows `\bin`
+ * or `C:bin`) names a folder relative to wherever the program is started, such as a cloned repository, so it is left
+ * out.
  */
 export function programFolders(
 	env: NodeJS.ProcessEnv = process.env,
@@ -98,16 +108,44 @@ export function programFolders(
 	const value = key === undefined ? undefined : env[key];
 	if (value === undefined) return windows ? [] : ["/usr/bin", "/bin"];
 	const path = windows ? win32 : posix;
-	return value.split(path.delimiter).filter((folder) => folder !== "" && path.isAbsolute(folder));
+	return value.split(path.delimiter).filter((folder) => fullyQualified(folder, windows));
+}
+
+/**
+ * Windows' System32 folder, from SystemRoot in Atomic's own environment when that is a full path on a drive;
+ * `undefined` otherwise, so that no program is started from a folder relative to the current drive or folder, or from
+ * a guessed one.
+ */
+export function windowsSystem32(env: NodeJS.ProcessEnv = process.env): string | undefined {
+	const root = Object.entries(env).find(([name]) => name.toUpperCase() === "SYSTEMROOT")?.[1];
+	return root !== undefined && /^[A-Za-z]:[\\/]/u.test(root) ? win32.join(root, "System32") : undefined;
 }
 
 /**
  * Windows PowerShell, by its place in Windows' own folder, as icacls is run: never a `powershell.exe` in the folder a
- * program is started in, which Windows looks in before PATH, or in a folder on PATH.
+ * program is started in, which Windows looks in before PATH, or in a folder on PATH. `undefined` when Windows' folder
+ * isn't known ({@link windowsSystem32}).
  */
-export function windowsPowerShell(env: NodeJS.ProcessEnv = process.env): string {
-	const root = Object.entries(env).find(([name]) => name.toUpperCase() === "SYSTEMROOT")?.[1] ?? "C:\\Windows";
-	return win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+export function windowsPowerShell(env: NodeJS.ProcessEnv = process.env): string | undefined {
+	const system32 = windowsSystem32(env);
+	return system32 === undefined ? undefined : win32.join(system32, "WindowsPowerShell", "v1.0", "powershell.exe");
+}
+
+/** The folders Linux keeps the programs root runs in, as sudo's usual `secure_path` lists them. */
+const LINUX_SYSTEM_FOLDERS = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"];
+
+/**
+ * The program `command` names, for Atomic to run as root on Linux (through `sudo -n`, or as root): from PATH's fully
+ * qualified folders, then the system folders a user's PATH often leaves out (`/usr/sbin`, `/sbin`), so `sudo` is given
+ * a path and never looks the name up itself, where an empty or relative entry would name the current folder.
+ * `undefined` when there is none.
+ */
+export function findPrivilegedProgram(
+	command: string,
+	env: NodeJS.ProcessEnv = process.env,
+): Promise<string | undefined> {
+	const folders = [...new Set([...programFolders(env, "linux"), ...LINUX_SYSTEM_FOLDERS])];
+	return findProgram(command, { PATH: folders.join(":") }, "linux");
 }
 
 /**
