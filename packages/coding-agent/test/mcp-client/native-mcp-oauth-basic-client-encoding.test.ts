@@ -157,6 +157,30 @@ describe("client_secret_basic credentials are form-encoded as RFC 6749 §2.3.1 s
 		assert.deepEqual(server.tokenAuthorizations, [basic("confidential:s3cret")]);
 	});
 
+	it("tries the configured values after invalid_client even when the secret is part of that code (#7241)", async () => {
+		// Redaction scrubs the secret out of the server's answer, `invalid_client` included.
+		const { server, origin, run } = await configured({
+			clientId: "conf+id",
+			clientSecret: "lid_client",
+			decoding: "as-sent",
+		});
+		const encoded = basic("conf%2Bid:lid_client");
+		const asConfigured = basic("conf+id:lid_client");
+
+		assert.equal((await run(["login", "issues"])).exitCode, 0);
+		server.expireAccessTokens();
+		assert.match((await run(["list"])).stdout, /issues: connected/);
+		assert.deepEqual(server.tokenAuthorizations, [encoded, asConfigured, encoded, asConfigured]);
+
+		server.offerRevocation("ok");
+		const result = await run(["logout", "issues"]);
+		assert.equal(result.stdout, `Signed out of MCP server "issues" and revoked its sign-in at ${origin}.`);
+		assert.deepEqual(
+			server.revocations.map(({ authorization }) => authorization),
+			[encoded, asConfigured, encoded, asConfigured],
+		);
+	});
+
 	/** Each form of the secret, and the `Basic` credentials of both attempts that carry it. */
 	const secretForms = [
 		"s3c:r=t&x+y/z",

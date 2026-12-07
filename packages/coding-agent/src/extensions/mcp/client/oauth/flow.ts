@@ -350,6 +350,17 @@ function basicFallback(client: OAuthClientInformation): BasicFallback {
 	return { header: forms[1], secrets: forms.flatMap((form) => extractHeaderSecrets("authorization", form)) };
 }
 
+/**
+ * The server refused the client: its answer's `error` is exactly `invalid_client`. The decision to send again reads
+ * this type, never `code`, which redaction can change when a secret overlaps it.
+ */
+class ClientRefusedError extends OAuthError {}
+
+/** The error for an OAuth error answer whose `error` field is `rawCode`, before redaction. */
+function oauthErrorClass(rawCode: string): typeof OAuthError {
+	return rawCode === "invalid_client" ? ClientRefusedError : OAuthError;
+}
+
 /** Sends once more with `fallback` as the `Authorization` header when the server refuses the client (`invalid_client`). */
 async function withBasicFallback<T>(
 	headers: Headers,
@@ -359,7 +370,7 @@ async function withBasicFallback<T>(
 	try {
 		return await send();
 	} catch (error) {
-		if (fallback === undefined || !(error instanceof OAuthError) || error.code !== "invalid_client") throw error;
+		if (fallback === undefined || !(error instanceof ClientRefusedError)) throw error;
 		headers.set("Authorization", fallback);
 		return await send();
 	}
@@ -490,7 +501,8 @@ async function sendTokenRequest(
 			typeof value.error_description === "string" && value.error_description.length > 0
 				? value.error_description
 				: safeCode;
-		throw new OAuthError(
+		const Refusal = oauthErrorClass(value.error);
+		throw new Refusal(
 			safeCode,
 			redactOAuthErrorText(rawDescription, allSecrets),
 			typeof value.error_uri === "string" ? redactUrlForDisplay(value.error_uri) : undefined,
@@ -657,7 +669,8 @@ async function sendRevocationRequest(
 			typeof value.error_description === "string" && value.error_description.length > 0
 				? value.error_description
 				: code;
-		throw new OAuthError(code, redactOAuthErrorText(description, allSecrets), undefined, response.status);
+		const Refusal = oauthErrorClass(value.error);
+		throw new Refusal(code, redactOAuthErrorText(description, allSecrets), undefined, response.status);
 	}
 	// Only the status code: the body and reason phrase are the server's text, and a body can be a whole page.
 	throw new OAuthError("server_error", `HTTP ${response.status}`, undefined, response.status);
