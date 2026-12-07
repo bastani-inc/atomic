@@ -150,6 +150,8 @@ describe("a pi.exec command whose working folder holds nothing a start could run
 		rmSync(join(root, "atomic-test-program.exe"));
 		mkdirSync(join(root, "atomic-test-program.exe"));
 		writeFileSync(join(root, "atomic-test-program"), "");
+		// A busy machine: the working folder answers each question about a file after 100 ms.
+		slow.set(root, 100);
 
 		const result = await execOnWindows("atomic-test-program", [], root, { timeout: 50 });
 
