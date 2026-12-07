@@ -4,7 +4,8 @@ This covers encryption, S3, Azure Blob Storage, Google Cloud Storage, the Postgr
 and worktree locks, and the SQL and legacy session stores.
 
 Each line names a one-expression change to the code that no test fails on, and why: it can't change behaviour, it only
-costs work, only Windows can show it, or no test can reach the code it changes.
+costs work, it changes only the error nested as another error's `cause`, only Windows can show it, or no test can reach
+the code it changes.
 
 ## Changes that can't change behaviour
 
@@ -13,7 +14,6 @@ costs work, only Windows can show it, or no test can reach the code it changes.
 - packages/coding-agent/src/core/snapshot-storage/encryption.ts verifyOrRepairEncryptedConflict (both the check of a stored copy and the check after a repair): changing the test for a delivered version (`read !== undefined` for a stored copy, `delivered !== undefined` after a repair) or `deliveredToken !== undefined` to `true` can't change behaviour because with no delivered version `{ ...undefined, size }` has no ETag or generation, so the token is undefined, and the verified-object memo's `record` ignores an undefined token.
 - packages/coding-agent/src/core/snapshot-storage/encryption.ts get: changing `options?.onVersion !== undefined` to `true` can't change behaviour because every store only hands the version it read to that callback, and the version is passed on to the caller only through the caller's own `onVersion`, which then isn't there.
 - packages/coding-agent/src/core/snapshot-storage/encryption.ts get: removing the `?.` from `options?.onVersion` or from `options?.onVersion?.(delivered)` where the read version is passed on can't change behaviour because a version is delivered only when the caller passed `onVersion` (the wrapped store gets the callback only then), so both are set there.
-- packages/coding-agent/src/core/snapshots/restore-slot.ts nativeRestoreSlot: changing the refusal's code `"io"` to `""`, or its `retryable: false` to `true`, can't change behaviour because both callers, tryLockFile and moveNoReplace, catch it and throw their own `io` error that isn't retryable, quoting its message. They keep it only as the `cause`, whose code and retryable flag Atomic doesn't read.
 - packages/coding-agent/src/core/snapshots/restore-slot.ts runningHolder: emptying the `catch` that returns `undefined` can't change behaviour because the function ends right after it, so it returns undefined either way.
 - packages/coding-agent/src/core/snapshots/restore-slot.ts lockWorktree: changing `started === undefined ? {} : { started }` to always `{ started }` can't change behaviour because `JSON.stringify` leaves out a property whose value is undefined, so the holder file written is the same.
 - packages/coding-agent/src/core/storage/session/sql-session-store.ts sweepLegacySession and sweepLegacyBackground: changing `result.touchedSessionIds && result.touchedSessionIds.length > 0` to `true`, `&&` to `||`, or `length > 0` to `true` or `length >= 0` can't change behaviour because both sweeps always return `touchedSessionIds` as an array, and forgetting the caches of no sessions does nothing.
@@ -30,6 +30,10 @@ costs work, only Windows can show it, or no test can reach the code it changes.
 - packages/coding-agent/src/core/storage/session/sql-session-store.ts storedEntry: changing `json.length * 3 <= SESSION_ENTRY_CHUNK_BYTES` to `false`, or `<=` to `<`, measures an entry's UTF-8 bytes where the shortcut already knew it fits: a UTF-16 code unit is at most three UTF-8 bytes, so the measured entry fits too, and is stored unchunked as before.
 - packages/coding-agent/src/core/storage/session/sql-session-store.ts open: changing `database.autocommit !== undefined` to `true` matters only on a PostgreSQL driver without concurrent transactions (the built-in one always has them) whose catalog lists the append function. There the store would also remember each session's written row, but `appendThroughFunction` returns at once without `autocommit`, so every append still runs in a transaction: only memory is spent.
 - packages/coding-agent/src/core/snapshot-storage/azure.ts and s3.ts getToFile (a download in ranges): changing `expectedSha256 !== undefined && rangesFromHeadVersion` to `true && rangesFromHeadVersion` records, for a download that checked no SHA-256, a memo entry with no SHA-256 for that object. It replaces any entry a checked read left, so the next put of that content reads and checks the object again instead of trusting the memo: more work, same result.
+
+## Changes only an error's `cause` shows
+
+- packages/coding-agent/src/core/snapshots/restore-slot.ts nativeRestoreSlot: changing the refusal's code `"io"` to `""`, or its `retryable: false` to `true`, changes only the error that another error carries as its `cause`. Both callers, tryLockFile and moveNoReplace, catch it and throw their own `io` error that isn't retryable, quoting its message, so the error a restore, save or init rejects with keeps its code, retryable flag and message. An SDK caller that reads that error's `cause` sees the changed fields: they are diagnostics, which Atomic itself doesn't read.
 
 ## Changes only Windows can show
 
