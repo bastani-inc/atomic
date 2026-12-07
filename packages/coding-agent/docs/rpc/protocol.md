@@ -431,7 +431,14 @@ Supported options and response:
 - `chain` (optional string): chain identifier (defaults to the active session chain).
 - Returns `data` matching `SnapshotRestoreReport`.
 
-RPC rollback takes no `force`. Atomic keeps a record of a worktree's files to tell unsaved changes from none. In a worktree that a host's mount controller keeps mounted, without that record, the rollback refuses with `chain-conflict` and changes nothing. When the host's controller says the worktree is mounted and you're rolling back the worktree's own chain, release the worktree first:
+RPC rollback takes no `force`. Atomic keeps a record of a worktree's files to tell unsaved changes from none. In a worktree that a host's mount controller keeps mounted, without that record, the rollback refuses with `chain-conflict` and changes nothing. If all of these hold, release the worktree first:
+
+- The host's controller says the worktree is mounted.
+- The rollback reads the worktree's own chain, in the storage the worktree was saved to.
+- The session saves to that chain.
+- No other save has moved that chain's head past the worktree's last save.
+
+To release and roll back:
 
 1. Send `save_snapshot` with `"reason": "release"`. It saves any changes and detaches the worktree.
 2. Send `rollback_snapshot` again. It mounts the worktree on the generation you asked for.
@@ -445,7 +452,7 @@ For example, to roll back to generation 1, send these two requests:
 
 If `snapshots.keepGenerations` caps the chain, a release that saves changes adds a generation and can drop the one you're rolling back to. The refusal then says so, and names the least `snapshots.keepGenerations` that keeps it. Raise the setting to that first, then release and roll back.
 
-When the controller can't say what it has mounted, or the rollback names another chain than the worktree's own, releasing alone may not help: a release saves the worktree's own chain. The refusal then says to send `save_snapshot` first to keep any changes. It also names the forced CLI rollback to run from a shell:
+In any other case, releasing doesn't reliably help: a release saves the session's own chain, and a save refuses once another save has moved the chain's head. To keep any changes, the refusal says to send `fork_snapshot` with `"newChain": true` first, which saves the worktree as it is onto a new chain. It also names the forced CLI rollback to run from a shell:
 
 ```bash
 atomic snapshots rollback --generation GENERATION --chain CHAIN --storage STORAGE_URL --worktree WORKTREE_DIR --force

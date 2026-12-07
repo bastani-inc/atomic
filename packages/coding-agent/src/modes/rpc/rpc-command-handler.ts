@@ -427,6 +427,17 @@ export function createRpcCommandHandler({
 		cfg: { readonly chain?: string; readonly storage?: string },
 		marker: { readonly chain: string; readonly storageUrl?: string } | undefined,
 	): string | undefined => cfg.chain ?? ownChainInStorage(marker, cfg.storage) ?? (session.sessionId || undefined);
+	/** The chain the session's saves, a release among them, go to now; `undefined` when that can't be read. */
+	const sessionSaveChain = async (session: AgentSession): Promise<string | undefined> => {
+		try {
+			const layers = sessionSnapshotLayers(session, rpcSnapshotsOverride);
+			const cfg = await resolveEffectiveSnapshotConfig({ ...layers, requireStorageWhenEnabled: false });
+			const { stateDir } = await resolveWorktreeStateDir(cfg.imageDir, layers.cwd, cfg);
+			return sessionSnapshotChain(session, cfg, await readChainMarker(stateDir));
+		} catch {
+			return undefined;
+		}
+	};
 	/**
 	 * Writes and reads back one test object in the storage of the settings `resolveRpcSnapshots` resolved, so the check
 	 * and the state it is reported with describe the same settings, as `atomic snapshots status --check` does, giving up
@@ -1301,6 +1312,9 @@ export function createRpcCommandHandler({
 			case "rollback_snapshot": {
 				try {
 					const sdkOptions = (session as unknown as { _snapshotsOptions?: SnapshotSdkOptions })._snapshotsOptions;
+					// A release saves the session's own chain, in the storage the rollback reads too: only when the rollback
+					// reads that chain does releasing the worktree and rolling back again work.
+					const releaseChain = await sessionSaveChain(session);
 					const report = await withGitWatchingPaused(session, "restore", () =>
 						rollbackSnapshotInternal({
 							cwd: runtimeHost.services.cwd,
@@ -1316,6 +1330,7 @@ export function createRpcCommandHandler({
 							...(sdkOptions !== undefined ? { snapshots: sdkOptions } : {}),
 							rpc: rpcSnapshotsOverride,
 							overRpc: true,
+							releaseSavesTarget: releaseChain !== undefined && (command.chain ?? releaseChain) === releaseChain,
 						}),
 					);
 					return createRpcSuccessResponse(id, "rollback_snapshot", report);

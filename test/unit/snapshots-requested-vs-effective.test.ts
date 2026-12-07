@@ -1307,6 +1307,57 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 		},
 	);
 	test.skipIf(process.platform === "win32")(
+		"an RPC rollback of the worktree's chain while the session saves to another gives the forced CLI rollback, not a release",
+		async () => {
+			const { handler } = await hostMountedWorktreeWithoutListing(
+				"atomic-rpc-rollback-host-session-chain-",
+				inProcessMountController(),
+			);
+			// The session now saves to another chain, so a release wouldn't save the one the rollback names.
+			const moved = await handler({ id: "c", type: "set_snapshots", chain: "elsewhere" } as never);
+			assert.ok(moved?.success, JSON.stringify(moved));
+
+			const refused = await handler({
+				id: "r1",
+				type: "rollback_snapshot",
+				chain: "chain-of-the-worktree",
+				to: 1,
+			} as never);
+
+			assert.ok(refused !== undefined && !refused.success, JSON.stringify(refused));
+			assert.ok(!refused.error.includes("release"), refused.error);
+			assert.ok(
+				refused.error.includes(
+					"run `atomic snapshots rollback --generation 1 --chain chain-of-the-worktree --storage ",
+				),
+				refused.error,
+			);
+		},
+	);
+	test.skipIf(process.platform === "win32")(
+		"an RPC rollback in a worktree whose last save another save has since passed gives the forced CLI rollback, not a release",
+		async () => {
+			// The worktree's record names an older generation, or another snapshot of the head's generation, than the chain's
+			// head: a save from here would refuse.
+			for (const behind of [{ generation: 1 }, { snapshotId: "snap-another-save" }]) {
+				const { ws, handler } = await hostMountedWorktreeWithoutListing(
+					"atomic-rpc-rollback-host-behind-",
+					inProcessMountController(),
+				);
+				const { stateDir } = await resolveWorktreeStateDir(join(ws.root, "images"), ws.cwd);
+				const marker = await readChainMarker(stateDir);
+				assert.ok(marker !== undefined && marker.generation === 2, JSON.stringify(marker));
+				await writeChainMarker(stateDir, { ...marker, ...behind });
+
+				const refused = await handler({ id: "r1", type: "rollback_snapshot", to: 1 } as never);
+
+				assert.ok(refused !== undefined && !refused.success, JSON.stringify(refused));
+				assert.ok(!refused.error.includes("release"), JSON.stringify({ behind, error: refused.error }));
+				assert.ok(refused.error.includes('send `fork_snapshot` with `"newChain": true` first'), refused.error);
+			}
+		},
+	);
+	test.skipIf(process.platform === "win32")(
 		"an RPC rollback into a worktree whose host's controller can't say what it has mounted gives the forced CLI rollback, not a release",
 		async () => {
 			const { isMounted: _isMounted, ...cannotSay } = inProcessMountController();
@@ -1322,7 +1373,7 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 			// A shell sees neither the session's chain nor its storage: the command names both.
 			assert.ok(
 				refused.error.includes(
-					'To keep any changes, send `save_snapshot` first; to discard them and restore generation 1 of chain "chain-of-the-worktree", run `atomic snapshots rollback --generation 1 --chain chain-of-the-worktree --storage ',
+					'To keep any changes, send `fork_snapshot` with `"newChain": true` first, which saves them on a new chain; to discard them and restore generation 1 of chain "chain-of-the-worktree", run `atomic snapshots rollback --generation 1 --chain chain-of-the-worktree --storage ',
 				),
 				refused.error,
 			);
