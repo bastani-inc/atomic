@@ -459,6 +459,60 @@ describe("atomic snapshots host: the flags a host passes", () => {
 		assert.equal(calls.restore.length, 0);
 	});
 
+	it("host restore says what the mount helper found apart from the memory image Atomic wrote, which attach-disk doesn't name", async () => {
+		const memory = {
+			snapshotId: `mem-${"d".repeat(32)}`,
+			keyId: "af794d8c2307fe97",
+			storedBytes: 1024,
+			files: [{ name: "memory-ranges", bytes: 4096 }],
+		};
+		const args = [
+			"restore",
+			"--chain",
+			"c1",
+			"--attach-disk",
+			"--image",
+			"/images/vm-1.img",
+			"--expect",
+			'{"v":1}',
+			"--memory-into",
+			"/images/vm-1.memory",
+			"--memory-encryption-key-file",
+			"memory.key",
+		];
+		try {
+			for (const [resumesFromMemory, said] of [
+				[
+					true,
+					"The mount helper attached /images/vm-1.img as a virtual machine's disk; the machine resumes from a memory snapshot the helper also verified. attach-disk doesn't name that snapshot, so this doesn't say it's the memory image Atomic wrote into /images/vm-1.memory.",
+				],
+				[
+					false,
+					"The mount helper attached /images/vm-1.img as a virtual machine's disk; the machine boots the disk, with no memory snapshot. The helper didn't use the memory image Atomic wrote into /images/vm-1.memory.",
+				],
+			] as const) {
+				restoreOutcome.report = {
+					status: "current",
+					snapshotId: "s1",
+					chain: "c1",
+					generation: 1,
+					baseId: "b1",
+					memory,
+					attachedDisk: { resumesFromMemory },
+				};
+				const result = await run(args);
+				assert.equal(result.code, 0, result.stderr);
+				assert.deepEqual(result.stdout.trim().split("\n"), [
+					`restored memory image ${memory.snapshotId} into /images/vm-1.memory (1 files, 1.0 KiB stored, key ID af794d8c2307fe97)`,
+					"current s1 (generation 1, base b1)",
+					said,
+				]);
+			}
+		} finally {
+			restoreOutcome.report = undefined;
+		}
+	});
+
 	it("host restore reports a restore that couldn't mount as an error, as every refusal is", async () => {
 		restoreOutcome.report = {
 			status: "conversation-only",

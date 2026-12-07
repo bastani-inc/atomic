@@ -262,7 +262,8 @@ Host options (only these commands take them; the same commands without \`host\` 
                         by the image ID, so save it with --worktree <slot dir>/<imageId>.root. The report's
                         "attachedDisk" says whether the machine resumes from a memory snapshot the helper also
                         verified ("resumesFromMemory"). With --memory-into, Atomic writes the memory image before it
-                        builds the disk, so the helper finds it when it attaches the disk.
+                        builds the disk. attach-disk doesn't name that image, so "resumesFromMemory" doesn't say the
+                        helper found this one: point --memory-into at the folder the helper starts the machine from.
   --sleep               (save, Linux, with a mount helper) The virtual machine is going to sleep: ask the helper's
                         checkpoint for its memory too, and save the three memory files the helper hands over as the
                         memory image of the generation this save publishes, encrypted under
@@ -366,8 +367,21 @@ export const FORK_MOUNT_PATH_OPTIONS = {
 } as const satisfies Readonly<Record<string, "process" | "worktree">>;
 
 /** The line a host restore with `--attach-disk` prints about the disk it had the mount helper attach. */
-function attachedDiskText(imagePath: string | undefined, attached: { readonly resumesFromMemory: boolean }): string {
-	return `The mount helper attached ${imagePath ?? "the disk"} as a virtual machine's disk; ${attached.resumesFromMemory ? "the machine resumes from a memory snapshot the helper also verified" : "the machine boots the disk, with no memory snapshot"}.`;
+/**
+ * What the mount helper answered when it attached a virtual machine's disk. With `--memory-into`, `memoryInto` names the
+ * folder Atomic wrote the memory image into: attach-disk doesn't name that image, so what the helper found is said
+ * apart from it.
+ */
+function attachedDiskText(
+	imagePath: string | undefined,
+	attached: { readonly resumesFromMemory: boolean },
+	memoryInto: string | undefined,
+): string {
+	const said = `The mount helper attached ${imagePath ?? "the disk"} as a virtual machine's disk; ${attached.resumesFromMemory ? "the machine resumes from a memory snapshot the helper also verified" : "the machine boots the disk, with no memory snapshot"}.`;
+	if (memoryInto === undefined) return said;
+	return attached.resumesFromMemory
+		? `${said} attach-disk doesn't name that snapshot, so this doesn't say it's the memory image Atomic wrote into ${memoryInto}.`
+		: `${said} The helper didn't use the memory image Atomic wrote into ${memoryInto}.`;
 }
 
 /**
@@ -3238,7 +3252,13 @@ async function runSnapshotsSubcommand(
 				);
 				if (report.memory !== undefined) out(memoryImageText("restored", report.memory, memoryInto));
 				if (report.attachedDisk !== undefined) {
-					out(attachedDiskText(imagePath, report.attachedDisk));
+					out(
+						attachedDiskText(
+							imagePath,
+							report.attachedDisk,
+							report.memory !== undefined ? memoryInto : undefined,
+						),
+					);
 					return 0;
 				}
 				const covered = mountCoversShell(intoDir ?? context.cwd);
@@ -3253,7 +3273,15 @@ async function runSnapshotsSubcommand(
 				if (report.memory !== undefined) out(memoryImageText("restored", report.memory, memoryInto));
 				if (report.mountedAgain === undefined) {
 					out(`current ${report.snapshotId} (generation ${report.generation}, base ${report.baseId})`);
-					if (report.attachedDisk !== undefined) out(attachedDiskText(imagePath, report.attachedDisk));
+					if (report.attachedDisk !== undefined) {
+						out(
+							attachedDiskText(
+								imagePath,
+								report.attachedDisk,
+								report.memory !== undefined ? memoryInto : undefined,
+							),
+						);
+					}
 					return 0;
 				}
 				const folder = resolve(intoDir ?? context.cwd);

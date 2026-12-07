@@ -222,7 +222,7 @@ What the restore does:
 - Atomic keeps its record of the disk (its chain and generation) as the helper slot named by the image ID, without making or reading that slot's folder, so it needs `--mount-helper-slot-dir`. Atomic reads the settings once, where the command runs, and never from that slot's folder, so the helper it checks before anything happens is the one it asks to attach the disk.
 - To save the disk later, run `atomic snapshots host save --worktree HELPER_SLOT_DIR/IMAGE_ID.root --image HELPER_IMAGE_DIR/IMAGE_ID.img`.
 - The report (`--json`) carries `attachedDisk: { resumesFromMemory }`: whether the helper also verified a memory snapshot of the virtual machine, so it resumes its running programs rather than booting the disk.
-- With `--memory-into`, Atomic writes the memory image the generation names before it builds the disk, so a helper that starts the machine from that folder finds it when it attaches the disk. See [Save and restore a memory image](#save-and-restore-a-memory-image).
+- With `--memory-into`, Atomic writes the memory image the generation names before it builds the disk. `attach-disk` names only the disk, its generation, and the record, not that image, so `resumesFromMemory` doesn't confirm that the helper found the image Atomic wrote: give `--memory-into` the folder your helper starts the machine from. See [Save and restore a memory image](#save-and-restore-a-memory-image).
 
 ### Pass encryption keys in files
 
@@ -293,7 +293,9 @@ If your host runs worktrees in virtual machines, save a machine's memory with it
    atomic snapshots host restore --chain CHAIN_ID --attach-disk --image HELPER_IMAGE_DIR/IMAGE_ID.img --expect SAVED_RECORD_FILE --expect-generation SAVED_GENERATION --memory-into HELPER_IMAGE_DIR/IMAGE_ID.memory --memory-encryption-key-file MEMORY_KEY_FILE --memory-snapshot MEMORY_ID --json
    ```
 
-   Atomic writes the memory image before it builds the disk, so the helper finds it when it attaches the disk. Confirm that the output has `"status": "restored"` or `"status": "current"`, the same `memory.snapshotId`, and `attachedDisk.resumesFromMemory` set to `true`. `IMAGE_ID` is the name your helper gave the virtual machine's disk image.
+   Atomic writes the memory image before it builds the disk. Confirm that the output has `"status": "restored"` or `"status": "current"`, the same `memory.snapshotId`, and `attachedDisk.resumesFromMemory` set to `true`. `IMAGE_ID` is the name your helper gave the virtual machine's disk image.
+
+   `attach-disk` doesn't name the memory image Atomic wrote, so `resumesFromMemory` says only that the helper found a memory snapshot, not that it's this one. What ties them together is the folder: write the image into the folder your helper starts the machine from. `--memory-into` refuses a folder that exists, so an older image left in that folder makes the restore refuse rather than stay in place.
 
 Replace the following:
 

@@ -20,6 +20,7 @@ import {
 	SnapshotError,
 	type SnapshotErrorCode,
 	type SnapshotHeadReport,
+	type SnapshotMemoryImageReport,
 	type SnapshotMountController,
 	type SnapshotRestoreReport,
 	type SnapshotSaveReport,
@@ -54,6 +55,10 @@ export function describeFailure(error: unknown): SnapshotErrorCode | undefined {
 }
 
 export type Reports = SnapshotSaveReport | SnapshotRestoreReport | SnapshotHeadReport;
+// A report's memory image can be named by its own exported type.
+export const memoryImageOf = (
+	report: Extract<SnapshotSaveReport, { saved: true }>,
+): SnapshotMemoryImageReport | undefined => report.memory;
 export type Handle = Pick<AgentSessionSnapshotsHandle, "save" | "status" | "head">;
 export type RestoreForce = NonNullable<RestoreSnapshotOptions["force"]>;
 export type Controller = SnapshotMountController;

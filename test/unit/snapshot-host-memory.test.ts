@@ -233,6 +233,37 @@ describe.skipIf(process.platform !== "linux")("a host sleep save and a wake with
 		assert.equal(readFileSync(join(into, "state.json"), "utf8"), '{"cpus":2}');
 	});
 
+	test("a wake whose memory folder still holds an older image refuses, keeps that folder as it was and attaches nothing", async () => {
+		const host = await vmHost();
+		writeImageBlock(host.image("planner-1"), BLOCK * 6, 0xbb);
+		const saved = await sleepSave(host);
+		if (!saved.saved) throw saved.error;
+		host.helper.clear();
+		// attach-disk doesn't name the memory image, so the folder the helper starts the machine from is what binds them:
+		// one left from an older wake must not be taken for the image this wake restores.
+		const into = join(host.sandbox.root, "helper-images", "vm-2.memory");
+		mkdirSync(into, { mode: 0o700 });
+		for (const name of ["memory-ranges", "state.json", "config.json"])
+			writeFileSync(join(into, name), `older ${name}`);
+
+		const error = refusalOf(
+			await restoreSnapshotInternal({
+				cwd: host.sandbox.root,
+				chain: CHAIN,
+				imagePath: host.image("vm-2"),
+				attachDisk: true,
+				expect: RECORD,
+				expectGeneration: 1,
+				memory: { into, keyFile: host.key },
+				...host.common,
+			}),
+		);
+		assert.match(error?.message ?? "", /--memory-into ".*vm-2\.memory" already exists; it must be a new folder/u);
+		assert.equal(readFileSync(join(into, "state.json"), "utf8"), "older state.json");
+		assert.equal(existsSync(host.image("vm-2")), false);
+		assert.ok(!host.helper.ops.includes("attach-disk"), host.helper.ops.join(", "));
+	});
+
 	for (const [answer, why] of [
 		["not-terminal", /without marking it as the machine's last before it sleeps/u],
 		["loose", /without an attestation whose payload is a JSON object/u],
