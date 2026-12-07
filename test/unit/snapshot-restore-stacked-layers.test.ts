@@ -644,6 +644,34 @@ describe("restoring a generation stacked from layers", () => {
 		},
 	);
 
+	test.skipIf(process.platform === "win32")(
+		"a restore of files writes a stack's later layers into its private staged copy, not through image copies",
+		async () => {
+			const chain = await stackedChain();
+			const config = await restoreFilesConfig(chain);
+			const native = loadNativeBlockdiff();
+			const apply = native.blockdiffApply.bind(native);
+			const layerApplies: string[] = [];
+			// Report every apply as sharing blocks, as XFS, btrfs and ReFS do, whatever this machine's file system can.
+			vi.spyOn(native, "blockdiffApply").mockImplementation(async (options) => {
+				if (/layer-\d+\.bdiff$/u.test(options.bdiffInput)) layerApplies.push(options.bdiffInput);
+				return { ...(await apply(options)), usedReflink: true };
+			});
+			const stagingDir = join(chain.sandbox.root, "files-in-place");
+			mkdirSync(stagingDir, { mode: 0o700 });
+
+			const staged = await stageGenerationImage({ config, chain: STACK, generation: 5, stagingDir });
+
+			assert.ok(readFileSync(staged.imagePath).equals(readFileSync(chain.images[4]!)));
+			// Generation 5 stacks three layers: only the first goes through a copy of the base.
+			assert.deepEqual(
+				layerApplies.map((path) => path.split(/[\\/]/u).at(-1)),
+				["layer-1.bdiff"],
+			);
+			assert.deepEqual(readdirSync(stagingDir), [basename(staged.imagePath)]);
+		},
+	);
+
 	test("a restore of files over snapshots.maxDiffBytes names the diff and stored bytes of every layer, and stages nothing", async () => {
 		const chain = await stackedChain();
 		const config = await restoreFilesConfig(chain);
