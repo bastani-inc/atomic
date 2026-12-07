@@ -2496,8 +2496,8 @@ describe("atomic snapshots output defaults and storage housekeeping", () => {
 		assert.deepEqual(await cli(ws, ["cleanup", "--storage", ws.storageUrl], { env: {} }), {
 			code: 3,
 			out: [
-				`Nothing was deleted: another cleanup is running on ${ws.storageUrl}, and it deletes the same objects. ` +
-					"Run this command again after it finishes to see what's left.",
+				`No snapshot data was deleted by this run: another cleanup holds the lock on ${ws.storageUrl}. ` +
+					"Run this command again after it finishes.",
 			],
 			err: [],
 		});

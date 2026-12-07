@@ -149,7 +149,7 @@ Commands:
            --no-active-writers: you assert that no save runs against this storage while cleanup runs; it allows
            a shorter --grace and stores that can't refuse a stale delete.
            It exits 3 when it deleted nothing because saves might be running (run it again with
-           --no-active-writers when nothing saves to this storage) or another cleanup is running on it.
+           --no-active-writers when nothing saves to this storage) or another cleanup holds its lock.
            It frees snapshot storage only; \`${APP_NAME} storage cleanup\` frees the session store.
 
 Examples:
@@ -3568,8 +3568,8 @@ async function runSnapshotsSubcommand(
 				out(JSON.stringify(result, null, 2));
 			} else if (result.status === "skipped") {
 				out(
-					`Nothing was deleted: another cleanup is running on ${storeUrl}, and it deletes the same objects. ` +
-						"Run this command again after it finishes to see what's left.",
+					`No snapshot data was deleted by this run: another cleanup holds the lock on ${storeUrl}. ` +
+						"Run this command again after it finishes.",
 				);
 			} else if (result.dryRun) {
 				out(
