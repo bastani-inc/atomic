@@ -208,6 +208,8 @@ export function disposeChatSession<TExtraEntry extends ChatTranscriptEntryLike>(
 	state: ChatSessionHostState<TExtraEntry>,
 ): void {
 	state.disposed = true;
+	for (const hold of state.toolImageHolds.values()) hold.dispose();
+	state.toolImageHolds.clear();
 	state.footer?.dispose();
 	state.footer = undefined;
 	state.compacting = false;

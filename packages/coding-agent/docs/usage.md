@@ -52,6 +52,7 @@ During compaction, `∀` stays still with elapsed time and the cancel key. After
 Use these pointer and scroll interactions while reading the transcript:
 
 - **Expand or collapse one block:** Click any expandable block (tool calls, grouped summaries, `!` shell blocks, finished-agent cards, or compaction boundaries) to toggle it without changing other blocks. Press `Ctrl+O` to toggle all blocks at once.
+- **See images from reads that run together:** When the agent reads several files in one step, Atomic folds the finished reads into one summary row, such as `Read 3 files`. To see an image inside the summary, click the row or press `Ctrl+O`. While other reads in the step are still running, Atomic holds back a finished read's image for up to 1 second, so an image doesn't appear just before a summary replaces it. An image already on screen stays there for at least half a second before a summary replaces it.
 - **Click key hints:** Click key hints below the prompt, in dialogs, or in `/tasks` to trigger that action without losing your draft.
 - **Scroll and jump back:** Scroll with your mouse wheel, or hold `Alt+wheel` to scroll five times faster when your terminal forwards `Alt` with wheel events. While scrolled up, the current turn's prompt stays pinned at the top, and a pill above the editor reads `↓ jump to bottom · ctrl+end`, or `↓ N new messages · ctrl+end` once messages arrive. Click the pill or press `ctrl+end` to return to the end.
 

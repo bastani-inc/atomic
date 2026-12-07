@@ -73,6 +73,7 @@ import {
 	type ToolGroupRoleSink,
 	ToolGroupTracker,
 } from "./components/tool-group-tracker.ts";
+import { imageHoldOf } from "./components/tool-image-hold.ts";
 import { isClickExpandableBlock } from "./components/transcript-block-clicks.ts";
 import { appendNewChildrenBeforeAttachedChild } from "./interactive-child-ordering.ts";
 import {
@@ -248,9 +249,10 @@ interface GroupedToolComponent {
  * the two at different expansions.
  */
 function groupedRowSink(component: GroupedToolComponent, entry?: { groupRole?: ToolGroupRole }): ToolGroupRoleSink {
-	return (role, head) => {
+	return (role, head, provisional) => {
 		if (entry) entry.groupRole = role;
 		component.setGroupRole(role);
+		imageHoldOf(component)?.setProvisional(provisional);
 		const headRow = head as Component | undefined;
 		if (role.kind !== "hidden" || !isClickExpandableBlock(headRow)) {
 			component.setGroupHead?.(undefined);
