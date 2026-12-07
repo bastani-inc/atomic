@@ -224,16 +224,20 @@ test("a replacement engine says which lost queued messages a store holds while a
 		if (type === "get_session_stats") await stats.promise;
 	});
 
-	// The host's resync after the restart, then its lookup of the receipts the lost engine left.
+	// The host's resync after the restart, then its lookups of the receipts the lost engine left: the main chat's, in the
+	// engine's own session, and a subagent's, in that subagent's session file.
 	dispatch('{"type":"get_session_stats"}');
 	dispatch('{"type":"get_messages"}');
 	dispatch('{"type":"find_queued_messages","ids":["r1"],"after":7}');
+	dispatch(
+		'{"type":"find_queued_messages","ids":["r2"],"after":3,"sessionId":"child-1","sessionFile":"/sessions/child-1.jsonl"}',
+	);
 	await sleep(0);
 
-	assert.deepEqual(handled, ["get_session_stats", "find_queued_messages"]);
+	assert.deepEqual(handled, ["get_session_stats", "find_queued_messages", "find_queued_messages"]);
 	stats.resolve();
 	await sleep(0);
-	assert.deepEqual(handled, ["get_session_stats", "find_queued_messages", "get_messages"]);
+	assert.deepEqual(handled, ["get_session_stats", "find_queued_messages", "find_queued_messages", "get_messages"]);
 });
 
 test("a rejected ordinary command drains the next ordinary frame", async () => {
