@@ -1324,7 +1324,7 @@ export function handleBrokerSend(
     };
     const senderWaiting: ReceiptSender = { socket, ...(attemptId === undefined ? {} : { attemptId }) };
     if (confirmsSaves && receipts !== undefined) {
-      const endWait = receipts.await(
+      const wait = receipts.await(
         {
           messageId: message.id,
           targetIdentity,
@@ -1349,13 +1349,13 @@ export function handleBrokerSend(
         },
         senderWaiting,
       );
+      // A retry that replaced this hold before its write ended owns the message now: this write's failure isn't its own.
       const unwritten = (): void => {
-        receipts.drop(message.id);
-        failDelivery();
+        if (wait.drop()) failDelivery();
       };
       // A recipient whose session is quitting confirms no more saves: its sender hears at once, after the write.
       const written = (): void => {
-        if (target.leaving === true) endWait(RECIPIENT_LEAVING_RECEIPT_REASON);
+        if (target.leaving === true) wait.endSenderWait(RECIPIENT_LEAVING_RECEIPT_REASON);
       };
       if (writeConfirmed !== undefined) {
         writeConfirmed(target.socket, outbound, (ok) => {

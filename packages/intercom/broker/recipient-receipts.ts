@@ -18,6 +18,14 @@ export const RECIPIENT_LEFT_RECEIPT_REASON =
 export const RECIPIENT_LEAVING_RECEIPT_REASON =
 	"The recipient is shutting down and didn't confirm that it saved the message, so whether it arrived is uncertain. Check with the recipient before sending it again, because a new send is a new message.";
 
+/** One hold {@link RecipientReceipts.await} made; each call does nothing once it was settled, dropped or replaced. */
+export interface ReceiptWait {
+	/** Ends its sender's wait now with `reason`, as {@link RecipientReceipts.endSenderWaitsFor} does. */
+	endSenderWait(reason: string): void;
+	/** Forgets the hold; returns whether it was still held. */
+	drop(): boolean;
+}
+
 export interface ReceiptSender {
 	readonly socket: net.Socket;
 	readonly attemptId?: string;
@@ -66,11 +74,8 @@ export class RecipientReceipts<Recipient> {
 		private readonly retentionMs = DELIVERED_MESSAGE_TTL_MS,
 	) {}
 
-	/**
-	 * Holds `receipt` until its recipient confirms it. Returns a call that ends this sender's wait now with `reason`, as
-	 * {@link endSenderWaitsFor} does, and does nothing once this hold is settled, dropped or replaced by another one.
-	 */
-	await(receipt: AwaitedReceipt<Recipient>, sender: ReceiptSender): (reason: string) => void {
+	/** Holds `receipt` until its recipient confirms it; a retry of the same message replaces the hold. */
+	await(receipt: AwaitedReceipt<Recipient>, sender: ReceiptSender): ReceiptWait {
 		this.drop(receipt.messageId);
 		const entry: PendingReceipt<Recipient> = {
 			...receipt,
@@ -86,8 +91,16 @@ export class RecipientReceipts<Recipient> {
 		entry.retentionTimer.unref?.();
 		this.armSenderWait(entry, this.senderTimeoutMs);
 		this.pending.set(receipt.messageId, entry);
-		return (reason) => {
-			if (this.pending.get(entry.messageId) === entry) this.endSenderWaitOn(entry, reason);
+		const held = (): boolean => this.pending.get(entry.messageId) === entry;
+		return {
+			endSenderWait: (reason) => {
+				if (held()) this.endSenderWaitOn(entry, reason);
+			},
+			drop: () => {
+				if (!held()) return false;
+				this.drop(entry.messageId);
+				return true;
+			},
 		};
 	}
 

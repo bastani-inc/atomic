@@ -268,7 +268,7 @@ test("a message forgotten unconfirmed after the retention runs its lapse once, a
 	assert.deepEqual(receipts.framesFor("recipient"), []);
 });
 
-test("a write to a quitting recipient that ends after a retry replaced its wait leaves the retry to be delivered", () => {
+function retriedAcrossRegistrations() {
 	// One recipient under the same name and return address: its quitting registration, then the one it came back as.
 	const named = (id: string): BrokerConnectedSession => {
 		const session = connected(id, true, "recipient-home");
@@ -306,21 +306,34 @@ test("a write to a quitting recipient that ends after a retry replaced its wait 
 			undefined,
 			receipts,
 		);
+	const comeBack = () => {
+		sessions.delete(leaving.info.id);
+		sessions.set(live.info.id, live);
+	};
 	const toSender = () => writes.filter((write) => write.socket === sender.socket).map((write) => write.message);
+	return { live, receipts, written, outgoing, send, comeBack, toSender };
+}
 
-	send("attempt-1");
-	// The quitting registration's write hasn't ended when the recipient comes back and the sender retries.
-	sessions.delete(leaving.info.id);
-	sessions.set(live.info.id, live);
-	send("attempt-2");
-	assert.equal(written.length, 2, JSON.stringify(toSender()));
-	written[0]?.(true);
-	written[1]?.(true);
-	assert.deepEqual(toSender(), [], "the retry still waits for the recipient to confirm");
+for (const firstWrite of ["written", "not written"] as const) {
+	test(`a write to a quitting recipient that ends (${firstWrite}) after a retry replaced its wait leaves the retry to be delivered`, () => {
+		const { live, receipts, written, outgoing, send, comeBack, toSender } = retriedAcrossRegistrations();
+		send("attempt-1");
+		// The quitting registration's write hasn't ended when the recipient comes back and the sender retries.
+		comeBack();
+		send("attempt-2");
+		assert.equal(written.length, 2, JSON.stringify(toSender()));
+		written[0]?.(firstWrite === "written");
+		written[1]?.(true);
+		assert.deepEqual(toSender(), [], "the retry still waits for the recipient to confirm");
 
-	assert.equal(receipts.settle(outgoing.id, deliveryTargetIdentity(live), live), true);
-	assert.deepEqual(toSender(), [{ type: "delivered", messageId: outgoing.id, attemptId: "attempt-2" }]);
-});
+		assert.equal(receipts.settle(outgoing.id, deliveryTargetIdentity(live), live), true);
+		assert.deepEqual(toSender(), [{ type: "delivered", messageId: outgoing.id, attemptId: "attempt-2" }]);
+		// Its delivery stays recorded: another retry is answered from the record, not sent again.
+		send("attempt-3");
+		assert.equal(written.length, 2);
+		assert.deepEqual(toSender().at(-1), { type: "delivered", messageId: outgoing.id, attemptId: "attempt-3" });
+	});
+}
 
 test("a retry of a message an earlier attempt may have handed to a recipient that does not confirm saves is refused with its outcome unknown", () => {
 	const { cache, send, toSender, toRecipient } = fixture({ acknowledgesReceipt: false });
