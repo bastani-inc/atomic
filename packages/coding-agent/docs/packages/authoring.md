@@ -87,8 +87,8 @@ The following table summarizes how package subagents are named, launched, and ov
 
 | Aspect | Behavior |
 | --- | --- |
-| **Qualified name** | Runs as `<namespace>.<name>`, where `<namespace>` is the lowercased `package.json` `name` with `@scope/` converted to `scope.` (`@acme/review-kit` + `reviewer` becomes `acme.review-kit.reviewer`; unnamed packages use their directory name). Atomic ignores frontmatter `package:` and skips subagent names with dots or packages without a valid namespace identifier with a diagnostic. |
-| **Models and tools** | Attach [reasoning levels](/subagents/reference#reasoning-levels) directly to `model` and `fallbackModels`. `tools` is an exact allowlist: `mcp:<server>` adds every tool on that server and `mcp:<server>/<tool>` adds one. Ship the server through [`mcpServers`](#mcp-servers). |
+| **Qualified name** | Runs as `NAMESPACE.AGENT_NAME`, where `NAMESPACE` is the lowercased `package.json` `name` with `@scope/` converted to `scope.` (`@acme/review-kit` + `reviewer` becomes `acme.review-kit.reviewer`; unnamed packages use their directory name). Atomic ignores frontmatter `package:` and skips subagent names with dots or packages without a valid namespace identifier with a diagnostic. |
+| **Models and tools** | Attach [reasoning levels](/subagents/reference#reasoning-levels) directly to `model` and `fallbackModels`. `tools` is an exact allowlist: `mcp:SERVER` adds every tool on that server and `mcp:SERVER/TOOL` adds one. Ship the server through [`mcpServers`](#mcp-servers). |
 | **Launching** | From codemode, call `await tools.subagent({ agent: "acme.review-kit.reviewer", task })` without a per-call `model` so the agent's model pins apply. |
 | **Overrides and trust** | User or project agents with matching `name:` and `package:` override the package agent. Builtins have no dots and can't be replaced by packages. Project-installed package agents require [project trust](/security); `-e` package agents load for that run. |
 | **Lifecycle and filtering** | Run `/reload` after install, update, or remove (running children keep their launch definition). Filter per package with `agents` in [`settings.json`](/packages/reference#package-filtering) (`atomic config` omits agents). `subagent` `update` and `delete` refuse package agents—edit the package or add an override instead. |
@@ -153,8 +153,8 @@ Expose [storage adapters](/storage/custom-adapters#selecting-an-adapter) through
 Storage adapter loading follows these rules:
 
 - Select a package's default adapter by package name (`"storage": { "adapter": "@example/atomic-mydb" }`), which picks the first entry in `storageAdapters`.
-- Select a specific adapter from a multi-adapter package with `<package>/<file-stem>`, where `<file-stem>` is the filename without its extension (for example `"@example/atomic-mydb/mydb-adapter"`).
-- Storage adapters load only from user-settings packages or **local** `--extension <dir>` / [`DefaultResourceLoader({ additionalExtensionPaths })`](/sdk/reference#extensions) directories (which take precedence over settings). Non-local `npm:` and `git:` `--extension` sources never register storage adapters, project-installed packages can't supply them, and global npm lookup checks `~/.atomic/agent/npm/` only. See [Adapters from Atomic packages](/storage/custom-adapters#adapters-from-atomic-packages).
+- Select a specific adapter from a multi-adapter package with `PACKAGE/FILE_STEM`, where `FILE_STEM` is the filename without its extension (for example `"@example/atomic-mydb/mydb-adapter"`).
+- Storage adapters load only from user-settings packages or **local** `--extension PACKAGE_DIR` / [`DefaultResourceLoader({ additionalExtensionPaths })`](/sdk/reference#extensions) directories (which take precedence over settings). Non-local `npm:` and `git:` `--extension` sources never register storage adapters, project-installed packages can't supply them, and global npm lookup checks `~/.atomic/agent/npm/` only. See [Adapters from Atomic packages](/storage/custom-adapters#adapters-from-atomic-packages).
 
 ## Gallery metadata
 
@@ -240,7 +240,7 @@ Replace the following:
 
 Confirm that your extensions, skills, prompts, themes, subagents, or MCP servers load cleanly with no warnings at startup.
 
-## Troubleshooting
+## Troubleshoot package authoring {#troubleshooting}
 
 The following table lists common package authoring issues and how to fix them:
 

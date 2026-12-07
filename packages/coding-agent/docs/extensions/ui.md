@@ -67,7 +67,9 @@ ctx.ui.notify("Done!", "info"); // "info" | "warning" | "error"
 
 Notifications emitted during extension loading or startup appear under the startup `RESOURCES` line.
 
-Use `notify()` for anything you want to display. While the interactive TUI is on screen, an extension's `console.*` output and writes through `process.stdout` and `process.stderr` never reach the screen or the chat: they go to the [debug log](/development#debugging) while debug mode is on, and `/debug` shows the most recent entries. A stream redirected to a file or pipe keeps its output. Writes that bypass those streams still reach the terminal, so avoid them in an extension: child processes started with inherited stdio, `fs.writeSync(1, ...)` or `fs.writeSync(2, ...)`, loggers that write directly to file descriptors (such as pino with sonic-boom), `Bun.write(Bun.stdout, ...)`, and another native addon's own output (such as a Rust panic message). Atomic holds messages from its own native panic hook while the TUI is on screen and keeps them with the rest.
+Use `notify()` for anything you want to display. While the interactive TUI is on screen, an extension's `console.*` output and writes through `process.stdout` and `process.stderr` never reach the screen or the chat: they go to the [debug log](/development#debugging) while debug mode is on, and `/debug` shows the most recent entries. A stream redirected to a file or pipe keeps its output.
+
+Avoid writes that bypass those streams in an extension, because they still reach the terminal: child processes started with inherited stdio, `fs.writeSync(1, ...)` or `fs.writeSync(2, ...)`, loggers that write directly to file descriptors (such as pino with sonic-boom), `Bun.write(Bun.stdout, ...)`, and another native addon's own output (such as a Rust panic message). Atomic holds messages from its own native panic hook while the TUI is on screen and keeps them with the rest.
 
 ### Timed dialogs with countdown
 
@@ -687,7 +689,7 @@ formatReadLineRange("25", null); // ":25"
 formatReadLineRange("abc", 13);  // ""
 ```
 
-## Troubleshooting
+## Troubleshoot extension UI {#troubleshooting}
 
 The following table lists common extension UI issues and how to fix them:
 

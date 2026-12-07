@@ -45,7 +45,7 @@ To set a single theme, add `"theme"` to `~/.atomic/agent/settings.json` (`%USERP
 }
 ```
 
-To follow your terminal's light or dark appearance automatically, set `"theme"` to `"<light-theme>/<dark-theme>"` with one `/` and non-empty theme names on both sides (Atomic trims surrounding spaces). For example:
+To follow your terminal's light or dark appearance automatically, set `"theme"` to `"LIGHT_THEME/DARK_THEME"` with one `/` and non-empty theme names on both sides (Atomic trims surrounding spaces). For example:
 
 ```json
 {
@@ -76,7 +76,7 @@ atomic --use-theme light
 atomic --use-theme light/dark
 ```
 
-`--use-theme` applies in interactive mode only; Atomic ignores it in print, JSON, and Remote Procedure Call (RPC) modes. Selecting a different theme later in `/settings` applies immediately and saves normally. If the requested name is unknown or invalid, Atomic prints `Failed to load theme "<name>": ...` followed by `Fell back to dark theme.`
+`--use-theme` applies in interactive mode only; Atomic ignores it in print, JSON, and Remote Procedure Call (RPC) modes. Selecting a different theme later in `/settings` applies immediately and saves normally. If the requested name is unknown or invalid, Atomic prints `Failed to load theme "THEME_NAME": ...` followed by `Fell back to dark theme.`
 
 ## Create a custom theme
 
@@ -172,7 +172,7 @@ Atomic watches the active custom theme file on disk and reloads it automatically
 
 Hot reload behaves as follows:
 
-- Works for global themes, project themes, package themes, `--theme <path>` files, and custom themes whose filename differs from their JSON `"name"`.
+- Works for global themes, project themes, package themes, `--theme THEME_PATH` files, and custom themes whose filename differs from their JSON `"name"`.
 - Keeps the last valid theme active if you save invalid JSON mid-edit, then updates on your next valid save.
 - Doesn't run for `system`, built-in theme names, or in-memory `Theme` instances passed through extension `setTheme()`.
 
@@ -186,13 +186,13 @@ Atomic discovers custom themes from the following sources:
 - **Project** (requires [project trust](/security#project-trust)): `.atomic/themes/*.json`.
 - **Packages:** `themes/` directories or `atomic.themes` entries in `package.json` (see [Create and publish packages](/packages/authoring)).
 - **Settings:** The `themes` array in global or project `settings.json`, accepting files, directories, and filter patterns (`!glob`, `+path`, and `-path` with `~` expansion; see [Package filtering](/packages/reference#package-filtering)).
-- **CLI:** `--theme <path>` (repeatable; accepts a `.json` file or a directory) loads themes; `--use-theme <name>` activates one for that run.
+- **CLI:** `--theme THEME_PATH` (repeatable; accepts a `.json` file or a directory) loads themes; `--use-theme THEME_NAME` activates one for that run.
 
 Discovery and precedence follow these rules:
 
 - Auto-discovery in `~/.atomic/agent/themes/` and `.atomic/themes/` is non-recursive and skips dotfiles, `node_modules`, and files matched by `.gitignore`, `.ignore`, or `.fdignore`.
-- Explicit `--theme <dir>` paths read all `*.json` files in that directory without applying dotfile or `.gitignore` filters.
-- Passing `--no-themes` disables auto-discovered and configured-package themes. Built-in themes, themes shipped in `-e` / `--extension` packages, and explicit `--theme <path>` files or directories still load.
+- Explicit `--theme THEME_DIR` paths read all `*.json` files in that directory without applying dotfile or `.gitignore` filters.
+- Passing `--no-themes` disables auto-discovered and configured-package themes. Built-in themes, themes shipped in `-e` / `--extension` packages, and explicit `--theme THEME_PATH` files or directories still load.
 - When multiple custom themes declare the same `"name"`, Atomic reports a collision diagnostic and keeps the first match: `-e` packages win first, then project overrides global, both override configured packages, and explicit `--theme` paths apply last (see [Resource precedence order](/packages/reference#resource-precedence-order)).
 
 <Note>
@@ -209,13 +209,13 @@ Use these design checks when refining a custom theme:
 - **Visual coverage:** Test user messages, tool pending, success, and error cards, diffs, Markdown code blocks, and long wrapped lines.
 - **VS Code terminal:** Set `terminal.integrated.minimumContrastRatio` to `1` so VS Code doesn't shift your palette colors.
 
-## Troubleshooting
+## Troubleshoot themes {#troubleshooting}
 
 The following table lists common theme errors and how to fix them:
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
-| `Failed to load theme "<name>": Theme not found: <name>` (followed by `Fell back to dark theme.`) | Theme file isn't in a discovered location, project isn't trusted, or JSON `"name"` doesn't match. | Check `"name"` inside the JSON file, grant `/trust` for project themes, and run `/reload`. |
+| `Failed to load theme "THEME_NAME": Theme not found: THEME_NAME` (followed by `Fell back to dark theme.`) | Theme file isn't in a discovered location, project isn't trusted, or JSON `"name"` doesn't match. | Check `"name"` inside the JSON file, grant `/trust` for project themes, and run `/reload`. |
 | `Circular variable reference detected` or `Variable reference not found` | A token or `vars` entry references itself in a loop or points to a missing `vars` key (or a quoted 256-color number like `"39"`). | Fix the key name in `vars`, break the cycle, or write 256-color indices as unquoted JSON integers (`39`). |
 | Colors appear washed out or gray in 256-color terminals | 24-bit RGB values were quantized to nearby grays, or VS Code shifted contrast. | Use distinct dominant RGB channels for tool backgrounds, set explicit 256-color integers, or check `COLORTERM` (see [Terminal compatibility](/themes/reference#terminal-compatibility)). |
 | No colors render at all | `NO_COLOR` is set or `FORCE_COLOR=0` is in the environment. | Unset `NO_COLOR` and remove `FORCE_COLOR=0` from your shell environment. |
