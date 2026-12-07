@@ -564,58 +564,112 @@ describe("collecting stacked generations", () => {
 		assert.equal(keptLayersStoredBytes(result.keptLayers ?? []), realChunk.dataBytes);
 	});
 
-	test("resolves exact storedBytes for chunks published after the data scan and discovered in mark pass 2", async () => {
-		const next = random(31);
-		const base = chunkOf(randomBytes(next, 64));
-		let onDataList: (() => Promise<void>) | undefined;
-		class LatePublishStore extends LocalSnapshotObjectStore {
-			override async listPage(
-				prefix: string,
-				options?: { readonly cursor?: string; readonly maxKeys?: number; readonly signal?: AbortSignal },
-			) {
-				const page = await super.listPage(prefix, options);
-				if (prefix === "data/sha256/" && onDataList !== undefined) {
-					const hook = onDataList;
-					onDataList = undefined;
-					await hook();
+	test("resolves exact storedBytes for chunks published after the data scan and discovered in mark pass 2, and refuses before deleting on head errors or missing chunks", async () => {
+		const rawBytes = new TextEncoder().encode("abcd");
+		const rawBdiffSha256 = sha256Bytes(rawBytes);
+		const wholeChunk = chunkOf(rawBytes);
+		const splitA = chunkOf(rawBytes.subarray(0, 2));
+		const splitB = chunkOf(rawBytes.subarray(2, 4));
+		assert.equal(sha256Bytes(concat([splitA, splitB])), rawBdiffSha256);
+
+		const runScenario = async (headMode: "ok" | "throw" | "missing") => {
+			const next = random(31);
+			const base = chunkOf(randomBytes(next, 64));
+			let onDataList: (() => Promise<void>) | undefined;
+			let headHookActive = false;
+			const lateKeys = new Set([splitA.dataKey, splitB.dataKey]);
+			class LatePublishStore extends LocalSnapshotObjectStore {
+				override async listPage(
+					prefix: string,
+					options?: { readonly cursor?: string; readonly maxKeys?: number; readonly signal?: AbortSignal },
+				) {
+					const page = await super.listPage(prefix, options);
+					if (prefix === "data/sha256/" && onDataList !== undefined) {
+						const hook = onDataList;
+						onDataList = undefined;
+						await hook();
+						headHookActive = true;
+					}
+					return page;
 				}
-				return page;
+
+				override async head(key: string, options?: { readonly signal?: AbortSignal }) {
+					if (headHookActive && lateKeys.has(key)) {
+						if (headMode === "throw") throw new Error(`transient metadata error for ${key}`);
+						if (headMode === "missing") return undefined;
+					}
+					return await super.head(key, options);
+				}
 			}
+
+			const store = newStore(LatePublishStore);
+			const chain = new Chain(store, "c1", base);
+			const gen1Layer: Layer = {
+				generation: 1,
+				snapshotId: "snap-orig-1",
+				against: "base",
+				chunks: [wholeChunk],
+				rawBdiffSha256,
+			};
+			const gen1 = await chain.publish([gen1Layer], "snap-orig-1");
+			// Advance c1 so gen 1 is superseded and prunable.
+			chain.keepGenerations = 1;
+			await chain.save(next, true);
+
+			// A second chain publishes a valid alternate chunk split of the exact same raw layer right after Step 3's data scan.
+			const lateLayer: Layer = {
+				generation: 1,
+				snapshotId: "snap-late-1",
+				against: "base",
+				chunks: [splitA, splitB],
+				rawBdiffSha256,
+			};
+			const lateChain = new Chain(store, "late", base);
+			onDataList = async () => {
+				await lateChain.publish([lateLayer], "snap-late-1");
+			};
+			return { store, gen1 };
+		};
+
+		// 1. Happy path: head resolves both late chunks (2 + 2 = 4 bytes) and deletes superseded gen1.
+		{
+			const { store, gen1 } = await runScenario("ok");
+			const result = await collect(store);
+			assert.deepEqual(result.keptLayers, [
+				{
+					rawBdiffSha256,
+					storedBytes: splitA.dataBytes + splitB.dataBytes,
+					keptBy: [{ chain: "late", generation: 1, snapshotId: "snap-late-1" }],
+				},
+			]);
+			assert.equal(keptLayersStoredBytes(result.keptLayers ?? []), 4);
+			assert.equal(await store.head(gen1.manifestKey), undefined);
 		}
 
-		const store = newStore(LatePublishStore);
-		const chain = new Chain(store, "c1", base);
-		const gen1 = await chain.save(next);
-		const rawBdiffSha256 = gen1.stack[0]!.rawBdiffSha256;
-		// Advance c1 so gen 1 is superseded and prunable.
-		chain.keepGenerations = 1;
-		await chain.save(next, true);
+		// 2. Transient head failure: rejects before deleting any object or manifest (never reports 0 bytes).
+		{
+			const { store, gen1 } = await runScenario("throw");
+			await assert.rejects(() => collect(store), /transient metadata error/u);
+			assert.ok(await store.head(gen1.manifestKey), "superseded manifest must stay intact on head failure");
+			assert.ok(await store.head(wholeChunk.dataKey), "unreferenced chunk must stay intact on head failure");
+		}
 
-		// A second chain publishes a different chunk layout for the same rawBdiffSha256 right after Step 3's data scan.
-		const lateChunkA = chunkOf(new Uint8Array([1, 2]));
-		const lateChunkB = chunkOf(new Uint8Array([3, 4]));
-		const lateLayer: Layer = {
-			generation: 1,
-			snapshotId: "snap-late-1",
-			against: "base",
-			chunks: [lateChunkA, lateChunkB],
-			rawBdiffSha256,
-		};
-		const lateChain = new Chain(store, "late", base);
-		onDataList = async () => {
-			await lateChain.publish([lateLayer], "snap-late-1");
-		};
-
-		const result = await collect(store);
-
-		assert.deepEqual(result.keptLayers, [
-			{
-				rawBdiffSha256,
-				storedBytes: lateChunkA.dataBytes + lateChunkB.dataBytes,
-				keptBy: [{ chain: "late", generation: 1, snapshotId: "snap-late-1" }],
-			},
-		]);
-		assert.equal(keptLayersStoredBytes(result.keptLayers ?? []), 4);
+		// 3. Missing late chunk metadata (head returns undefined): rejects as corrupt before deleting anything.
+		{
+			const { store, gen1 } = await runScenario("missing");
+			await assert.rejects(
+				() => collect(store),
+				(err: unknown) => typeof err === "object" && err !== null && (err as { code?: string }).code === "corrupt",
+			);
+			assert.ok(
+				await store.head(gen1.manifestKey),
+				"superseded manifest must stay intact when chunk metadata is missing",
+			);
+			assert.ok(
+				await store.head(wholeChunk.dataKey),
+				"unreferenced chunk must stay intact when chunk metadata is missing",
+			);
+		}
 	});
 
 	test("keeps an uploading save's layer until its manifest is published, inside the grace period", async () => {

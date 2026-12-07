@@ -1493,6 +1493,7 @@ export async function collectSnapshotStoreGarbage(
 			}
 			// Chunks uploaded after Step 3's data scan and discovered in Mark Pass 2 aren't in dataObjects;
 			// resolve their exact stored sizes via store.head before any destructive delete runs.
+			// Surface lookup errors and missing chunks before deletion rather than silently reporting 0 bytes.
 			const missing = [...neededCanonicalByStored.entries()].filter(([storedKey]) => !chunkSizeByKey.has(storedKey));
 			if (missing.length > 0) {
 				await runBoundedPool(
@@ -1500,8 +1501,19 @@ export async function collectSnapshotStoreGarbage(
 					DEFAULT_PUBLISH_CONCURRENCY,
 					options.signal,
 					async ([storedKey, canonicalKey], _, signal) => {
-						const meta = await store.head(canonicalKey, { signal }).catch(() => undefined);
-						if (meta !== undefined) chunkSizeByKey.set(storedKey, meta.size);
+						const meta = await store.head(canonicalKey, { signal });
+						if (meta === undefined) {
+							throw new SnapshotStoreError({
+								code: "corrupt",
+								storageUrl: store.url,
+								key: canonicalKey,
+								operation: "collectGarbage",
+								summary: `Chunk "${canonicalKey}", referenced by a kept snapshot generation, is missing from storage`,
+								hint: "Nothing was deleted, because a kept generation references a chunk whose stored object could not be found.",
+								retryable: false,
+							});
+						}
+						chunkSizeByKey.set(storedKey, meta.size);
 					},
 				);
 			}
@@ -1524,7 +1536,18 @@ export async function collectSnapshotStoreGarbage(
 				const chunkSizes = new Map<string, number>();
 				let storedBytes = 0;
 				for (const storedKey of storedKeys) {
-					const size = chunkSizeByKey.get(storedKey) ?? 0;
+					const size = chunkSizeByKey.get(storedKey);
+					if (size === undefined) {
+						throw new SnapshotStoreError({
+							code: "corrupt",
+							storageUrl: store.url,
+							key: storedKey,
+							operation: "collectGarbage",
+							summary: `Stored size for chunk "${storedKey}" could not be determined`,
+							hint: "Nothing was deleted.",
+							retryable: false,
+						});
+					}
 					chunkSizes.set(storedKey, size);
 					storedBytes += size;
 				}
