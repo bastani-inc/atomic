@@ -68,6 +68,7 @@ describe("atomic snapshots without its own output functions", () => {
 				error: {
 					code: "usage",
 					message: 'Unknown snapshots subcommand "bogus". Run "atomic snapshots --help" for usage.',
+					retryable: false,
 				},
 			});
 			assert.deepEqual(error.mock.calls.slice(0, 1), [
@@ -440,7 +441,7 @@ describe("atomic snapshots worktree commands: what they pass and what they print
 			assert.deepEqual(JSON.parse(json.out.join("\n")), {
 				saved: false,
 				omitted: [],
-				error: { code: "io", message: "the disk is full", name: "SnapshotError", retryable: false },
+				error: { code: "io", message: "the disk is full", retryable: false },
 				ms: 2,
 			});
 
@@ -472,7 +473,6 @@ describe("atomic snapshots worktree commands: what they pass and what they print
 				code: "aborted",
 				message:
 					"Stopped by SIGTERM before it finished. Any checkpoint it held was released and nothing was reported as done; if it got as far as updating the chain head, `atomic snapshots head` shows it.",
-				name: "SnapshotError",
 				retryable: true,
 			};
 			stubs.during = () => {
@@ -499,7 +499,7 @@ describe("atomic snapshots worktree commands: what they pass and what they print
 					{
 						saved: false,
 						omitted: ["x"],
-						error: { code: "aborted", message: "stopped while copying", name: "SnapshotError", retryable: true },
+						error: { code: "aborted", message: "stopped while copying", retryable: true },
 						ms: 5,
 					},
 				],

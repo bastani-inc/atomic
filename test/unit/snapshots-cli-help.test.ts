@@ -196,7 +196,11 @@ describe("atomic snapshots --json stays one JSON document on stdout", () => {
 			const result = await run(args);
 			assert.equal(result.code, 2, args.join(" "));
 			assert.equal(result.stderr, "", args.join(" "));
-			assert.deepEqual(JSON.parse(result.stdout), { error: { code: "usage", message } }, args.join(" "));
+			assert.deepEqual(
+				JSON.parse(result.stdout),
+				{ error: { code: "usage", message, retryable: false } },
+				args.join(" "),
+			);
 		}
 	});
 

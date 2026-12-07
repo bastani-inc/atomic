@@ -336,6 +336,7 @@ describe("atomic snapshots fork, restore, detach and cleanup: what they pass and
 			assert.deepEqual((JSON.parse(json.out.join("\n")) as { error: unknown }).error, {
 				code: "unmounted",
 				message,
+				retryable: false,
 			});
 		});
 
@@ -873,6 +874,7 @@ describe("atomic snapshots fork, restore, detach and cleanup: what they pass and
 				error: {
 					code: "conditional-delete-unsupported",
 					message: `Nothing was deleted. file:///srv/store can't refuse a delete that happens while a save reuses the same object, so cleanup won't delete while saves might run (conditional-delete-unsupported). When no machine is saving snapshots to this storage, run \`atomic snapshots cleanup --storage ${quoteShellWord(STORE)} --json --no-active-writers\`.`,
+					retryable: false,
 				},
 			});
 

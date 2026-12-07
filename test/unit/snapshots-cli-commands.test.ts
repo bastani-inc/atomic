@@ -483,7 +483,11 @@ describe("atomic snapshots usage and argument errors", () => {
 				? {
 						code: 2,
 						out: [
-							JSON.stringify({ error: { code: "usage", message: refusal.slice("Error: ".length) } }, null, 2),
+							JSON.stringify(
+								{ error: { code: "usage", message: refusal.slice("Error: ".length), retryable: false } },
+								null,
+								2,
+							),
 						],
 						err: [],
 					}
@@ -1545,6 +1549,7 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 			status: "conversation-only",
 			why: "snapshots-off",
 			message: restoreMessage,
+			error: { code: "snapshots-off", message: restoreMessage, retryable: false },
 		});
 
 		assert.deepEqual(await cli(ws, ["rollback", "--chain", "c1", "--generation", "1"], { env }), {

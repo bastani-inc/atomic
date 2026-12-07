@@ -81,6 +81,7 @@ import {
 	type ForkSnapshotReport,
 	type SnapshotBaseProgress,
 	type SnapshotErrorCode,
+	type SnapshotRestoreReport,
 	type SnapshotSaveEvent,
 	type SnapshotSaveReport,
 	type SnapshotSdkOptions,
@@ -188,8 +189,9 @@ Options:
   --snapshots, --no-snapshots  Turn snapshots on or off for this command only, as they do for an \`${APP_NAME}\`
                         session. Only the commands that refuse while snapshots are off take them: status, save,
                         restore, rollback and head.
-  --json                Print one JSON document on stdout, errors included: {"error": {"code", "message"}}.
-                        A usage mistake has code "usage".
+  --json                Print one JSON document on stdout, errors included: {"error": {"code", "message",
+                        "retryable"}}, and a save's, restore's or rollback's report carries the same error object
+                        under "error". A usage mistake has code "usage".
 
 Exit codes:
   0  Done, a dry run included.
@@ -658,7 +660,11 @@ function passedThrough(
 	return undefined;
 }
 
-function errorPayload(error: unknown): Record<string, unknown> & { readonly code: string; readonly message: string } {
+function errorPayload(error: unknown): Record<string, unknown> & {
+	readonly code: string;
+	readonly message: string;
+	readonly retryable: boolean;
+} {
 	if (isSnapshotError(error)) {
 		const { name: _name, ...fields } = error.toJSON();
 		return fields;
@@ -666,9 +672,22 @@ function errorPayload(error: unknown): Record<string, unknown> & { readonly code
 	return {
 		code: isSnapshotConfigError(error) || isSnapshotStoreError(error) ? error.code : "error",
 		message: error instanceof Error ? error.message : String(error),
-		// Whether running the command again may succeed, as a save's report says: true for a worktree another command holds.
-		...(isSnapshotError(error) ? { retryable: error.retryable } : {}),
+		// Whether running the command again may succeed: a store that throttled or couldn't be reached may answer later.
+		retryable: isSnapshotStoreError(error) ? error.retryable : false,
 	};
+}
+
+/**
+ * A restore or rollback report as `--json` prints it: one that ends `conversation-only` (exit 1) always carries an
+ * error, so a script reads every failure the same way. Of the reports with no error of their own, only snapshots turned
+ * off reaches a command: "older-format" and "kept" come back error-less only to a session opening its worktree
+ * (`hadLegacySnapshots`, `allowOverwrite: false`), which no command passes. `snapshots-off` is a code of its own.
+ */
+function withReportedError(report: SnapshotRestoreReport) {
+	if (report.status !== "conversation-only" || report.error !== undefined || report.why !== "snapshots-off") {
+		return report;
+	}
+	return { ...report, error: { code: report.why, message: report.message, retryable: false } };
 }
 
 /** What a command had done when the storage throttled it until Atomic gave up. */
@@ -1532,9 +1551,10 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 				: `${error.message}. Run "${APP_NAME} snapshots ${hostVerb !== undefined ? "host " : ""}--help" for usage.`;
 			// With --json-events too, a host reads JSON lines, so the refusal is one result line.
 			if (args.includes("--json") && args.includes("--json-events")) {
-				out(JSON.stringify({ type: "result", error: { code: "usage", message } }));
-			} else if (args.includes("--json")) out(JSON.stringify({ error: { code: "usage", message } }, null, 2));
-			else errOut(`Error: ${message}`);
+				out(JSON.stringify({ type: "result", error: { code: "usage", message, retryable: false } }));
+			} else if (args.includes("--json")) {
+				out(JSON.stringify({ error: { code: "usage", message, retryable: false } }, null, 2));
+			} else errOut(`Error: ${message}`);
 			return 2;
 		}
 		const failure =
@@ -1576,13 +1596,18 @@ async function runSnapshotsSubcommand(
 	const errOut = context.stderr ?? ((line: string) => console.error(line));
 	const subcommand = args[0];
 	const cliText = (message: string): string => commandLineText(message, typedArgs, ranIn, context.env);
+	/**
+	 * How a value is written as JSON: every error in it as the one error shape `--json` prints (`errorPayload`), and
+	 * every `message` in command-line words.
+	 */
+	const cliReplacer = function (this: unknown, key: string, field: unknown): unknown {
+		// Before its own toJSON ran: an error a report carries is written as every other error is.
+		const original = typeof this === "object" && this !== null ? (this as Record<string, unknown>)[key] : undefined;
+		if (original instanceof Error) return errorPayload(original);
+		return key === "message" && typeof field === "string" ? cliText(field) : field;
+	};
 	/** JSON output, with every `message` in command-line words. */
-	const cliJson = (value: unknown): string =>
-		JSON.stringify(
-			value,
-			(key, field: unknown) => (key === "message" && typeof field === "string" ? cliText(field) : field),
-			2,
-		);
+	const cliJson = (value: unknown): string => JSON.stringify(value, cliReplacer, 2);
 	/** Prints `failure` as this run's error and returns the exit code `1`. */
 	const printFailure = (error: unknown, asJson: boolean): number => {
 		const failure = withThrottledAdvice(error, subcommand);
@@ -1653,8 +1678,10 @@ async function runSnapshotsSubcommand(
 			`(${forked.snapshotId}), but its files couldn't be put in ${worktree}: ${cliText(unmountedText)} ` +
 			`Fix that, then run \`${mount}\`.`;
 		const code = unmounted.error?.code ?? unmounted.why;
-		if (asJson) out(cliJson({ ...forked, error: { code, message: message(unmounted.message) } }));
-		else errOut(errorLine(code, message(humanMessage(unmounted.error, unmounted.message))));
+		if (asJson) {
+			const retryable = unmounted.error?.retryable ?? false;
+			out(cliJson({ ...forked, error: { code, message: message(unmounted.message), retryable } }));
+		} else errOut(errorLine(code, message(humanMessage(unmounted.error, unmounted.message))));
 		return 1;
 	};
 
@@ -2905,12 +2932,7 @@ async function runSnapshotsSubcommand(
 				? { saved: false, omitted: [], error: toSnapshotError(context.signal.reason), ms: saved.ms }
 				: saved;
 		if (jsonEvents) {
-			out(
-				JSON.stringify(
-					{ type: "result", ...(JSON.parse(JSON.stringify(report)) as object) },
-					(key, field: unknown) => (key === "message" && typeof field === "string" ? cliText(field) : field),
-				),
-			);
+			out(JSON.stringify({ type: "result", ...(JSON.parse(JSON.stringify(report, cliReplacer)) as object) }));
 			return report.saved ? 0 : 1;
 		}
 		if (asJson) {
@@ -3313,7 +3335,7 @@ async function runSnapshotsSubcommand(
 			const stopped = reportIfStopped(asJson);
 			if (stopped !== undefined) return stopped;
 			if (asJson) {
-				out(cliJson(report));
+				out(cliJson(withReportedError(report)));
 				return report.status === "conversation-only" ? 1 : 0;
 			}
 			if (report.status === "restored") {
@@ -3773,7 +3795,7 @@ async function runSnapshotsSubcommand(
 		}
 		if (!attachDisk) warnUnprotectedFolder(resolve(intoDir ?? context.cwd), errOut);
 		if (asJson) {
-			out(cliJson(report));
+			out(cliJson(withReportedError(report)));
 			return report.status === "conversation-only" ? 1 : 0;
 		}
 		switch (report.status) {
@@ -4326,14 +4348,18 @@ async function runSnapshotsSubcommand(
 						`Nothing was deleted. ${error.storageUrl} can't refuse a delete that happens while a save reuses the same object, ` +
 						`so cleanup won't delete while saves might run (${error.code}). ` +
 						`When no machine is saving snapshots to this storage, run \`${command}\`.`;
-					out(asJson ? JSON.stringify({ error: { code: error.code, message } }, null, 2) : message);
+					out(
+						asJson
+							? JSON.stringify({ error: { code: error.code, message, retryable: false } }, null, 2)
+							: message,
+					);
 					return 3;
 				}
 				if (error.code === "invalid-setting" && graceSeconds < MIN_SAFE_SNAPSHOT_GRACE_SECONDS) {
 					const message =
 						`--grace ${graceSeconds} is shorter than ${MIN_SAFE_SNAPSHOT_GRACE_SECONDS} seconds, the shortest grace that is safe while saves might run (${error.code}). ` +
 						`Nothing was deleted. Use --grace ${MIN_SAFE_SNAPSHOT_GRACE_SECONDS} or longer, or, when no machine is saving snapshots to this storage, run \`${command}\`.`;
-					if (asJson) out(JSON.stringify({ error: { code: error.code, message } }, null, 2));
+					if (asJson) out(JSON.stringify({ error: { code: error.code, message, retryable: false } }, null, 2));
 					else errOut(`Error: ${message}`);
 					return 1;
 				}

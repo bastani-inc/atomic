@@ -372,6 +372,7 @@ describe("atomic snapshots base and its host steps", () => {
 						error: {
 							code: "usage",
 							message: `"atomic snapshots host seed" needs a base image file or base ID. ${HOST_USAGE}`,
+							retryable: false,
 						},
 					},
 					null,
