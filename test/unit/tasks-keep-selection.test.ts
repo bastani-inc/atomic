@@ -415,6 +415,34 @@ test("a fresh /tasks keeps its first row selected while nobody has moved, also w
 	assert.match(seen.arrivedAfterMove ?? "", /second beta/, "a row the user moved to stays selected");
 });
 
+test("a key pressed on a fresh /tasks before it repainted opens the row it showed, not a newer one listed since", async () => {
+	const session = { extensionRunner: {} };
+	const store = new FakeOwnerTaskStore([done(agent("a1", "first alpha", 1)), done(agent("a2", "second beta", 2))]);
+	bindOwnerTaskStore(session, store);
+	const bridge = fakeBridge();
+	setAgentViewBridge(session, bridge);
+
+	let shown = "";
+	let opened: string | undefined;
+	await openTasks(
+		session,
+		store,
+		mountUi((component, rows) => {
+			shown = selectedLine(rows());
+			store.set([
+				done(agent("a1", "first alpha", 1)),
+				done(agent("a2", "second beta", 2)),
+				done(agent("a3", "third gamma", 3)),
+			]);
+			component.handleInput(ENTER);
+			opened = bridge.viewedTaskId();
+			if (opened === undefined) component.handleInput(ESC);
+		}).ui,
+	);
+	assert.match(shown, /second beta/);
+	assert.equal(opened, "a2", "Enter opens the row the list showed selected");
+});
+
 test("re-entering /tasks selects nearest neighbour (next, else previous) when opened subagent is gone", async () => {
 	// Case 1: middle item (a2 in [a3, a2, a1]) is dismissed while inside -> next neighbour a1 is selected.
 	const session1 = { extensionRunner: {} };
