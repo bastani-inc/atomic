@@ -1175,7 +1175,8 @@ const SUGGESTED_COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
  * given in full, as the command that ran used it: with `--worktree`, relative to `ranIn`, the folder the command ran
  * in; otherwise a credential file from the folder whose settings it read (the `--into` folder when there is one, else
  * `ranIn`), and the mount helper from this process's folder. An option the suggested command already names keeps its
- * value there.
+ * value there. A key file option, which only a host command takes, is said after them: the setting that names the same
+ * file, or that only a host command reads a base encrypted with it.
  */
 function withTypedStorageOptions(text: string, typedArgs: readonly string[], ranIn: string): string {
 	const host = typedArgs[0] === "host";
@@ -1205,10 +1206,14 @@ function withTypedStorageOptions(text: string, typedArgs: readonly string[], ran
 			i += 1;
 		}
 	}
-	if (typed.length === 0) return text;
-	return text.replace(
+	const keyFile = typedValue("--encryption-key-file");
+	const baseKeyFile = typedValue("--base-encryption-key-file");
+	if (typed.length === 0 && keyFile === undefined && baseKeyFile === undefined) return text;
+	let suggested = 0;
+	const withOptions = text.replace(
 		new RegExp(String.raw`\x60atomic snapshots (save|restore|fork|list)((?: ${ENGINE_QUOTED_WORD})*)\x60`, "gu"),
 		(command, verb: string, rest: string) => {
+			suggested += 1;
 			const takes = SUGGESTED_COMMAND_OPTIONS[verb]!;
 			// A quoted word is a value, never an option, whatever it holds.
 			const words: readonly string[] = rest.match(new RegExp(ENGINE_QUOTED_WORD, "gu")) ?? [];
@@ -1217,6 +1222,24 @@ function withTypedStorageOptions(text: string, typedArgs: readonly string[], ran
 			return `${command.slice(0, -1)} ${added.map((word) => quoteShellWord(word)).join(" ")}\``;
 		},
 	);
+	if (suggested === 0) return withOptions;
+	// The key options are a host's own, so a suggested command reads the key from the settings instead: never the key.
+	const subject = suggested === 1 ? "That command doesn't" : "Those commands don't";
+	const notes = [
+		...(keyFile !== undefined
+			? [
+					`${subject} take --encryption-key-file: first set snapshots.encryption to ` +
+						`${JSON.stringify({ mode: "aes-256-gcm", keyFile: resolve(ranIn, keyFile) })} in your settings.`,
+				]
+			: []),
+		...(baseKeyFile !== undefined
+			? [
+					`${subject} take --base-encryption-key-file: only \`atomic snapshots host\` commands read a base ` +
+						"encrypted with it.",
+				]
+			: []),
+	].filter((note) => !withOptions.includes(note));
+	return notes.length === 0 ? withOptions : `${withOptions} ${notes.join(" ")}`;
 }
 
 /** The file `--expect RAW` names, relative to `ranIn`, the folder the command ran in; `undefined` when there is none. */

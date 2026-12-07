@@ -362,6 +362,45 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		);
 	});
 
+	it("a host save with a key file says how the suggested command reads the same key, without the key", async () => {
+		const throttled = new SnapshotStoreError({
+			code: "throttled",
+			storageUrl: "s3://team-bucket/snaps",
+			summary: 'S3 throttled requests while updating "heads/c1.json" under s3://team-bucket/snaps (SlowDown)',
+			hint: "Atomic gave up after 3 tries, waiting between them; the last one was throttled too.",
+			retryable: true,
+		});
+		for (const json of [false, true]) {
+			restore.saveOutcomes = [
+				{ saved: false, omitted: [], error: unconfirmedHeadUpdateError(throttled, "c1", 4), ms: 1 },
+			];
+			const refused = await run([
+				"host",
+				"save",
+				...(json ? ["--json-events"] : []),
+				"--chain",
+				"c1",
+				"--storage",
+				"s3://team-bucket/snaps",
+				"--encryption-key-file",
+				"keys/chain.key",
+			]);
+			assert.equal(refused.code, 1);
+			const message = json
+				? (JSON.parse(refused.stdout.split("\n").at(-1)!) as { error: { message: string } }).error.message
+				: refused.stderr;
+			const setting = JSON.stringify({ mode: "aes-256-gcm", keyFile: join(tempDir, "keys/chain.key") });
+			assert.ok(
+				message.endsWith(
+					"Run `atomic snapshots list --chain c1 --storage s3://team-bucket/snaps` to see, before you run the command " +
+						"again. That command doesn't take --encryption-key-file: first set snapshots.encryption to " +
+						`${setting} in your settings.`,
+				),
+				message,
+			);
+		}
+	});
+
 	it("a suggested command over a folder whose quoted name has a backtick or an option's name gets the storage options after the folder", async () => {
 		for (const name of ["wt `b` $(c)", "wt --storage elsewhere"]) {
 			const worktree = join(tempDir, name);
