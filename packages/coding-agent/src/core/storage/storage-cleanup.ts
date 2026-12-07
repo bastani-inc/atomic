@@ -37,18 +37,31 @@ export interface StorageCleanupContext {
 export interface StorageCleanupStep {
 	/** What the step removes, as the report names it. */
 	readonly label: string;
-	plan(context: StorageCleanupContext): Promise<{ readonly count: number; readonly bytes?: number }>;
-	run(context: StorageCleanupContext): Promise<{ readonly count: number }>;
+	/** The name of a step the report describes in its own words, and its JSON names: see `atomic storage cleanup`. */
+	readonly key?: "trimmedToolOutput";
+	plan(context: StorageCleanupContext): Promise<StorageCleanupStepResult>;
+	run(context: StorageCleanupContext): Promise<StorageCleanupStepResult>;
+}
+
+/** What a step removed, or would remove. */
+export interface StorageCleanupStepResult {
+	/** How many items. */
+	readonly count: number;
+	/** About how many bytes they took. */
+	readonly bytes?: number;
+	/** In how many sessions. */
+	readonly sessions?: number;
+	/** How many sessions the step left as they were because a running session reads them. */
+	readonly inUse?: number;
 }
 
 /** The steps `atomic storage cleanup` runs, in order. */
 export const STORAGE_CLEANUP_STEPS: readonly StorageCleanupStep[] = [];
 
 /** What one step removed, or would remove in a dry run. */
-export interface StorageCleanupStepReport {
+export interface StorageCleanupStepReport extends StorageCleanupStepResult {
 	readonly label: string;
-	readonly count: number;
-	readonly bytes?: number;
+	readonly key?: StorageCleanupStep["key"];
 }
 
 /** Runs `steps` in order, or only plans them in a dry run. */
@@ -60,7 +73,7 @@ export async function runStorageCleanupSteps(
 	const reports: StorageCleanupStepReport[] = [];
 	for (const step of steps) {
 		const result = dryRun ? await step.plan(context) : await step.run(context);
-		reports.push({ label: step.label, ...result });
+		reports.push({ label: step.label, ...(step.key === undefined ? {} : { key: step.key }), ...result });
 	}
 	return reports;
 }
