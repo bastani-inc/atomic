@@ -126,14 +126,18 @@ export class MessageAdmissionBoundary {
 		return completion;
 	}
 
-	/** Join already-reserved queue commits before a native turn polls its input, optionally bounded by `signal`. */
+	/**
+	 * Join already-reserved queue commits before a native turn polls its input.
+	 * Without `signal`, awaits only the initial snapshot (matching ordinary turn boundaries);
+	 * with `signal`, drains overlapping arrivals until empty or `signal` aborts.
+	 */
 	async waitForPendingDeliveries(signal?: AbortSignal): Promise<void> {
-		while (this.pending.size > 0 && !signal?.aborted) {
+		if (signal === undefined) {
+			await Promise.allSettled([...this.pending]);
+			return;
+		}
+		while (this.pending.size > 0 && !signal.aborted) {
 			const joined = Promise.allSettled([...this.pending]).then(() => {});
-			if (signal === undefined) {
-				await joined;
-				continue;
-			}
 			await new Promise<void>((resolve) => {
 				const done = () => {
 					signal.removeEventListener("abort", done);

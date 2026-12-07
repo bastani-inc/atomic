@@ -14,6 +14,7 @@ import type { AgentSession } from "../src/core/agent-session.js";
 import { CHILD_END_HOLD_TIMEOUT_MS } from "../src/core/agent-session-prompt.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import type { SubagentChildPolicy } from "../src/core/extensions/index.js";
+import { MessageAdmissionBoundary } from "../src/core/message-admission.js";
 import { ModelRuntime } from "../src/core/model-runtime.js";
 import { InMemoryCodingAgentModelsStore } from "../src/core/models-store.js";
 import { createAgentSession } from "../src/core/sdk.js";
@@ -1670,4 +1671,68 @@ test("interruptTurn during _sealMessageAdmissionIfDrained cancels the hold witho
 		true,
 		"polling drain after interrupt must not seal admission",
 	);
+});
+
+test("MessageAdmissionBoundary.waitForPendingDeliveries without a signal joins only the initial snapshot while signal-bounded waits drain overlapping arrivals", async () => {
+	const boundary = MessageAdmissionBoundary.restore([]);
+	const firstEntered = Promise.withResolvers<void>();
+	const releaseFirst = Promise.withResolvers<void>();
+	const secondEntered = Promise.withResolvers<void>();
+	const releaseSecond = Promise.withResolvers<void>();
+	cleanups.push(() => {
+		releaseFirst.resolve();
+		releaseSecond.resolve();
+	});
+
+	const first = boundary.admit(
+		undefined,
+		async () => {
+			firstEntered.resolve();
+			await releaseFirst.promise;
+		},
+		() => {
+			throw new Error("closed");
+		},
+	);
+	await firstEntered.promise;
+
+	// Ordinary no-signal join snapshots only { first }.
+	let ordinaryDone = false;
+	const ordinaryJoin = boundary.waitForPendingDeliveries().then(() => {
+		ordinaryDone = true;
+	});
+
+	// Signal-bounded join also starts while { first } is pending, then second arrives mid-join.
+	const controller = new AbortController();
+	let boundedDone = false;
+	const boundedJoin = boundary.waitForPendingDeliveries(controller.signal).then(() => {
+		boundedDone = true;
+	});
+
+	const second = boundary.admit(
+		undefined,
+		async () => {
+			secondEntered.resolve();
+			await releaseSecond.promise;
+		},
+		() => {
+			throw new Error("closed");
+		},
+	);
+	await secondEntered.promise;
+
+	// Once first completes, ordinary no-signal join must resolve immediately even though second is still pending,
+	// whereas the signal-bounded join keeps waiting until second settles or the signal aborts.
+	releaseFirst.resolve();
+	await first;
+	await ordinaryJoin;
+	assert.equal(ordinaryDone, true, "no-signal waitForPendingDeliveries must release after its original snapshot");
+	assert.equal(boundedDone, false, "signal-bounded waitForPendingDeliveries must keep waiting on overlapping arrival");
+
+	controller.abort();
+	await boundedJoin;
+	assert.equal(boundedDone, true, "signal-bounded waitForPendingDeliveries must stop promptly on abort");
+
+	releaseSecond.resolve();
+	await second;
 });
