@@ -304,6 +304,8 @@ describe("whether an image file may be attached", () => {
 					bun,
 					script,
 					image,
+					alias,
+					join(alias, "generation.img"),
 				]);
 			const answer = (run: ReturnType<typeof asRoot>) => String(run.stdout).trim().split("\n").at(-1);
 			// In a mount namespace where the device's node is hidden, as a container that wasn't given it sees it: losetup
@@ -311,9 +313,7 @@ describe("whether an image file may be attached", () => {
 			const hidden = check('mount --bind /dev/null "$1"');
 			assert.equal(answer(hidden), "true", String(hidden.stderr));
 			// There, the path sysfs gives for it can also name another file now: it still counts.
-			const masked = check(
-				`mount --bind /dev/null "$1" && mount -t tmpfs tmpfs ${JSON.stringify(alias)} && : > ${JSON.stringify(join(alias, "generation.img"))}`,
-			);
+			const masked = check('mount --bind /dev/null "$1" && mount -t tmpfs tmpfs "$6" && : > "$7"');
 			assert.equal(answer(masked), "true", String(masked.stderr));
 		} finally {
 			if (loop.status === 0) asRoot(["losetup", "-d", device]);
