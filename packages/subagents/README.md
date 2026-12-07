@@ -471,7 +471,7 @@ The following table lists the parameters for the `subagent` tool:
 | `model` | string | Agent default | Override model (`provider/id[:effort]` or `"auto"`). |
 | `group` | `string \| boolean` | Parent group | Intercom group name, or `true` for a fresh shared UUID group per parallel set. |
 | `tasks` | array | None | Parallel tasks supporting `agent`, `task`, `cwd`, `worktree` (named), `count`, `output`, `outputMode`, `reads`, `progress`, `skill`, `model`, `group`, and `heartbeatMs`. |
-| `concurrency` | number | Config or `1000` | Maximum concurrent tasks in parallel mode. |
+| `concurrency` | number | Config or no separate per-launch cap | Maximum concurrent tasks for this parallel launch (overrides `parallel.concurrency`). |
 | `worktree` | `boolean \| { branch, base?, path? }` | `false` | `true` creates temporary Git worktrees for parallel `tasks` (or coalesced bursts; ignored on a standalone single-agent call, so use `worktree: { branch }` for single-agent isolation). `{ branch, base?, path? }` checks out a named worktree; see [Named worktrees](#named-worktrees). |
 | `context` | `"fresh" \| "fork"` | Agent default or `"fresh"` | `fork` branches from the parent's current leaf. Packaged `worker` defaults to `fork`; every other built-in defaults to `fresh`. |
 | `agentScope` | `"user" \| "project" \| "both"` | `"both"` | Agent discovery scope. Project wins on name collisions. |
@@ -564,9 +564,9 @@ Set parallel dispatch and concurrency limits in `config.json`:
 
 The `parallel` object supports the following optional fields:
 
-- `maxTasks`: Unbounded by default so any number of subagents can be launched in one call; set a positive integer to enforce a per-call cap after `count` expansion.
-- `concurrency`: Automatic by default; set a positive integer to cap simultaneous dispatches per parallel set (per-call `concurrency` overrides it).
-- `runningCapacity`: Automatic by default, sized from the machine's CPU, memory, V8 heap, and open-file limits with startup-wave pacing and overload back-pressure. Excess subagents stay admitted as `queued` in FIFO order and start automatically as slots free. Set a positive integer to override the automatic cap.
+- `maxTasks`: Unbounded by default; set a positive integer to enforce a per-call cap after `count` expansion (a single call still caps eager expansion at 10,000 tasks and `worktree: true` or distinct named worktrees at 64; split larger swarms across multiple calls).
+- `concurrency`: No separate per-launch cap by default (tasks use the shared machine-sized pool when `runningCapacity` is unset); set a positive integer to cap simultaneous dispatches per parallel set (per-call `concurrency` overrides it).
+- `runningCapacity`: Automatic by default, sized from the machine's CPU, memory, V8 heap, and (on Linux) open-file limits with startup-wave pacing and overload back-pressure. Excess subagents stay admitted as `queued` in FIFO order within a session (while the process shares slots across sessions) and start automatically as slots free. Set a positive integer to override the automatic cap.
 
 ### `control`
 
@@ -676,7 +676,7 @@ Subagent runs preserve child output as returned; put required test commands, che
 
 Configure reasoning effort directly on `model` and `fallbackModels` entries with `model_name:effort` syntax, such as `anthropic/claude-sonnet-4-6:high` or `openai/gpt-5-mini:low`. Valid efforts are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max` (case-insensitive).
 
-A child runs at the requested effort when the model supports it. When the model does not support that effort (or the suffix is unknown), the child runs at that model's default effort (`modelThinkingLevels`, else `defaultThinkingLevel`). If the base model before an unknown suffix does not exist, launch fails with `Unknown model "<model>"`.
+A child runs at the requested effort when the model supports it. When the model doesn't support that effort (or the suffix is unknown), the child runs at that model's default effort (`modelThinkingLevels`, else `defaultThinkingLevel`). If the base model before an unknown suffix doesn't exist, launch fails with `Unknown model "<model>"`.
 
 Migrate deprecated `thinking` frontmatter by folding the effort into the model string:
 
@@ -688,7 +688,9 @@ Migrate deprecated `thinking` frontmatter by folding the effort into the model s
 +fallbackModels: anthropic/claude-opus-4-8:xhigh
 ```
 
-## Troubleshooting
+<a id="troubleshooting"></a>
+
+## Troubleshoot subagents
 
 Use these checks to diagnose common launch, model, and worktree issues:
 
