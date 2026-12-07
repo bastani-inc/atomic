@@ -176,7 +176,7 @@ describe.skipIf(process.platform === "win32")("the read-only check's PowerShell 
 			process.env.PATH = previousPath;
 		}
 
-		assert.equal(await session.attach(join(repo, "check")), undefined);
+		assert.equal(await session.attach(join(repo, "check")), "ATOMIC_CHECK_NOT_ATTACHED");
 		assert.equal(session.errorText, "powershell.exe isn't installed.");
 		assert.equal(existsSync(marker), false, "the powershell.exe in the current folder never ran");
 	});

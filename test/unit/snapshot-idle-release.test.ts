@@ -24,6 +24,7 @@ import {
 	saveSnapshot,
 } from "@bastani/atomic";
 import { afterEach, describe, test, vi } from "vitest";
+import { readCheckpointBinding } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 
 /**
  * What a read-only attach of the detached image shows, at the operating system's boundary: the files as they were when
@@ -148,9 +149,12 @@ function detachingMounts() {
 }
 
 /** A worktree mounted by `controller`, as Atomic's own controller, or as a host's when `host` is set. */
-async function worktree(controller: SnapshotMountController, { host = false }: { readonly host?: boolean } = {}) {
+async function worktree(
+	controller: SnapshotMountController,
+	{ host = false, under = tmpdir() }: { readonly host?: boolean; readonly under?: string } = {},
+) {
 	if (!host) image.builtIn = controller;
-	const root = mkdtempSync(join(tmpdir(), "atomic-idle-release-"));
+	const root = mkdtempSync(join(under, "atomic-idle-release-"));
 	tempDirs.push(root);
 	const agentDir = join(root, "agent");
 	mkdirSync(agentDir, { recursive: true });
@@ -224,7 +228,7 @@ async function worktree(controller: SnapshotMountController, { host = false }: {
 }
 
 /** A worktree saved once, at generation 1, with its files recorded, and mounted. */
-async function savedWorktree(options: { readonly host?: boolean } = {}) {
+async function savedWorktree(options: { readonly host?: boolean; readonly under?: string } = {}) {
 	const mounts = detachingMounts();
 	const w = await worktree(mounts.controller, options);
 	w.edit(8192, 0xaa);
@@ -259,6 +263,26 @@ describe("a release save", () => {
 			assert.equal(released.saved && released.unchanged, false, released.saved ? "" : released.error.message);
 			assert.deepEqual(await w.generations(), [1, 2]);
 			assert.equal(image.checks, 0, "no read-only check of a Linux image");
+		},
+	);
+
+	// On a folder that clones files (XFS `reflink=1`, as the Linux snapshot job sets up), a save keeps a copy of the
+	// image it saved. A release that finds nothing changed returns before any copy is made.
+	test.runIf(process.platform === "linux" && process.env.ATOMIC_BLOCKDIFF_XFS_DIR !== undefined)(
+		"of a worktree nobody changed keeps the copy of the last save as it was, and makes no other",
+		async () => {
+			const w = await savedWorktree({ under: process.env.ATOMIC_BLOCKDIFF_XFS_DIR! });
+			const copies = () => readdirSync(w.stateDir()).filter((name) => /^checkpoint-.*\.img$/u.test(name));
+			const binding = () => readCheckpointBinding(w.stateDir());
+			const copiesBefore = copies();
+			const bindingBefore = await binding();
+			assert.ok(bindingBefore !== undefined && copiesBefore.length === 1, "the save kept a copy of its image");
+
+			const released = await w.save({ reason: "release" });
+
+			assert.equal(released.saved && released.unchanged, true);
+			assert.deepEqual(copies(), copiesBefore);
+			assert.deepEqual(await binding(), bindingBefore);
 		},
 	);
 

@@ -311,6 +311,24 @@ describe.skipIf(process.platform === "win32")("a read-only check of a detached i
 		});
 	}
 
+	test("on Windows, whose session never starts, or ends before it reads the folder, reports the image unchecked", async () => {
+		// No PowerShell at all: the session never starts.
+		const missing = await detachedImage("vhdx-ntfs");
+		const previousPath = process.env.PATH;
+		process.env.PATH = join(missing.root, "no-programs");
+		try {
+			assert.equal(await missing.check(), undefined);
+		} finally {
+			process.env.PATH = previousPath;
+		}
+
+		// A PowerShell that fails before it says it is ready never had a folder to attach the image at.
+		const failed = await detachedImage("vhdx-ntfs");
+		await withFakeTools(failed.root, { "powershell.exe": 'echo "Import-Module failed" >&2; exit 1' }, async () => {
+			assert.equal(await failed.check(), undefined);
+		});
+	});
+
 	test("on Windows detaches through the same session after the walk, and stops when it can't confirm it", async () => {
 		for (const [detach, stops] of [
 			["echo ATOMIC_CHECK_DETACHED", false],
