@@ -217,6 +217,27 @@ describe("auth terminal secrets", () => {
 		assert.equal(await secret, "x");
 	});
 
+	// A terminal can deliver a key's escape sequence and typed input in one read: on Windows a console behind ConPTY
+	// turned a stray cursor report into F3, which arrived together with the pasted key and its Enter (#6960).
+	for (const [what, read, expected] of [
+		["a Linux console function key before the secret", "\u001b[[Csk-synthetic-6960\r", "sk-synthetic-6960"],
+		["an arrow key before the secret", "\u001b[Dsk-arrow\r", "sk-arrow"],
+		["an application-mode function key before the secret", "\u001bORsk-ss3\r", "sk-ss3"],
+		["bracketed paste markers around the secret", "\u001b[200~sk-pasted\u001b[201~\r", "sk-pasted"],
+		["an arrow key inside the secret", "sk-\u001b[1;5Cmid\r", "sk-mid"],
+		["Alt with an arrow key inside the secret", "sk-\u001b\u001b[Dalt\r", "sk-alt"],
+		["Alt with a letter inside the secret", "sk-\u001bxalt\r", "sk-alt"],
+	] as const) {
+		test(`keeps typed input read together with ${what}`, async () => {
+			const { input, controller, terminal } = setup();
+			const secret = terminal.secret("API key: ", controller.signal);
+			input.write(read);
+			// A prompt that dropped the read still waits; this Enter ends it with what it kept.
+			input.write("\r");
+			assert.equal(await secret, expected);
+		});
+	}
+
 	test("Ctrl+C interrupts the login and rejects with the abort reason", async () => {
 		const { input, stdout, controller, interrupt, terminal } = setup();
 		const secret = terminal.secret("API key: ", controller.signal);
