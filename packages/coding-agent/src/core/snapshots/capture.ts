@@ -1427,16 +1427,18 @@ function stackedManifestGrowthBound(
 /**
  * At most how many ranges one diff against the base may carry for its manifest to stay within MAX_MANIFEST_WRITE_BYTES:
  * what is left after the fixed fields, the chain's history and a chunk record and blob key per bucket of the image, at
- * 48 bytes a range entry (a range splits once per bucket boundary it crosses). At least 1.
+ * 48 bytes a range entry (a range splits once per bucket boundary it crosses). Undefined when that leaves no room for
+ * a range: merging can't help then, and the save refuses as it would anyway.
  */
 function maxRangesForOneDiff(options: {
 	readonly historyBytes: number;
 	readonly imageBytes: number;
 	readonly chunkSizeBytes: number;
-}): number {
+}): number | undefined {
 	const chunks = Math.ceil(options.imageBytes / options.chunkSizeBytes);
 	const fixedBytes = 64 * 1024 + 2 * options.historyBytes + chunks * (512 + 128);
-	return Math.max(1, Math.floor((MAX_MANIFEST_WRITE_BYTES - fixedBytes) / 48) - chunks);
+	const ranges = Math.floor((MAX_MANIFEST_WRITE_BYTES - fixedBytes) / 48) - chunks;
+	return ranges >= 1 ? ranges : undefined;
 }
 
 /**
