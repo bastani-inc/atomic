@@ -40,6 +40,7 @@ import {
 import { releaseLock, releaseLockSync } from "./lock-release.ts";
 import { inLockTurn, type LockFileSystem, type LockWait, waitForLock, waitForLockSync } from "./lock-wait.ts";
 import { renameReplacing, renameReplacingAsync } from "./rename-retry.ts";
+import { type ReplacedFile, readReplacedFile, readReplacedFileSync } from "./replaced-file-read.ts";
 import {
 	createLockDirectory,
 	type LockDirectoryCreation,
@@ -91,6 +92,21 @@ export interface SettingsFileExpectation {
  */
 function privateAgentFolder(scope: SettingsScope): { recursive: true; mode?: number } {
 	return scope === "global" ? { recursive: true, mode: 0o700 } : { recursive: true };
+}
+
+/** Whether the layer at `readPath` is the primary settings file at `primaryPath`, the one this storage saves. */
+function isPrimary(readPath: string, primaryPath: string): boolean {
+	return readPath === normalizePath(primaryPath);
+}
+
+/** The primary settings file a read takes without the write lock: saves lock its path, also when it is a link. */
+function primarySettingsFileForRead(primaryPath: string, readPath: string): ReplacedFile {
+	return {
+		path: readPath,
+		lockPath: `${primaryPath}.lock`,
+		lockStaleMs: SETTINGS_LOCK_STALE_MS,
+		isMissing: (error) => error.code === "ENOENT" || error.code === "ENOTDIR",
+	};
 }
 
 function contentIfPresent(path: string): string | undefined {
@@ -490,22 +506,27 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 
 	/**
 	 * Reads each settings file of `scope` without the write lock (#5161): saves replace a file whole with a rename, so a
-	 * read sees the last complete file, and a lock left by a killed process never stops a read. Only a file written in
+	 * read sees the last complete file, and a lock left by a killed process never stops a read. A read that finds the
+	 * file missing while a save holds its lock waits for that save (#4952). Only a file written in
 	 * place, because it cannot be replaced, may be read halfway; a read that does not parse is repeated under the lock,
 	 * and when the lock cannot be had, the file as read stands and its parse error is reported.
 	 */
 	readLayers(scope: SettingsScope): SettingsLayer[] {
 		const path = scope === "global" ? this.globalSettingsPath : this.projectSettingsPath;
 		const readPaths = scope === "global" ? this.globalReadPaths : this.projectReadPaths;
-		const read = () => {
+		// Without the lock, a read of the primary file waits for a save of it in progress; under the lock none can be.
+		const read = (unlocked: boolean) => {
 			const layers: SettingsLayer[] = [];
 			for (const readPath of readPaths) {
-				const content = contentIfPresent(readPath);
+				const content =
+					unlocked && isPrimary(readPath, path)
+						? readReplacedFileSync(primarySettingsFileForRead(path, readPath))
+						: contentIfPresent(readPath);
 				if (content !== undefined) layers.push({ path: readPath, content });
 			}
 			return layers;
 		};
-		const layers = read();
+		const layers = read(true);
 		if (layers.every(({ content }) => parsesAsJson(content)) || !existsSync(path))
 			return this.rememberLayers(scope, layers);
 		let release: () => void;
@@ -515,7 +536,7 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 			return this.rememberLayers(scope, layers);
 		}
 		try {
-			return this.rememberLayers(scope, read());
+			return this.rememberLayers(scope, read(false));
 		} finally {
 			releaseLockSync(release, path);
 		}
@@ -524,15 +545,18 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 	async readLayersAsync(scope: SettingsScope): Promise<SettingsLayer[]> {
 		const path = scope === "global" ? this.globalSettingsPath : this.projectSettingsPath;
 		const readPaths = scope === "global" ? this.globalReadPaths : this.projectReadPaths;
-		const read = async () => {
+		const read = async (unlocked: boolean) => {
 			const layers: SettingsLayer[] = [];
 			for (const readPath of readPaths) {
-				const content = await readIfPresent(readPath);
+				const content =
+					unlocked && isPrimary(readPath, path)
+						? await readReplacedFile(primarySettingsFileForRead(path, readPath))
+						: await readIfPresent(readPath);
 				if (content !== undefined) layers.push({ path: readPath, content });
 			}
 			return layers;
 		};
-		const layers = await read();
+		const layers = await read(true);
 		if (layers.every(({ content }) => parsesAsJson(content)) || !(await pathExists(path)))
 			return this.rememberLayers(scope, layers);
 		return inLockTurn(path, async () => {
@@ -543,7 +567,7 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 				return this.rememberLayers(scope, layers);
 			}
 			try {
-				return this.rememberLayers(scope, await read());
+				return this.rememberLayers(scope, await read(false));
 			} finally {
 				await releaseLock(release, path);
 			}

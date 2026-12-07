@@ -24,7 +24,7 @@ function plainLastName(path: string): string | undefined {
 }
 
 /** What a link at `file` names, as text the operating system resolves: a relative target kept as written. */
-function linkTarget(file: string, target: string): string {
+export function linkTarget(file: string, target: string): string {
 	return isAbsolute(target) ? target : `${dirname(file)}${sep}${target}`;
 }
 
