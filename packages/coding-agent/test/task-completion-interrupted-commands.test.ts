@@ -1,7 +1,16 @@
 /** A background command whose process ends before it settles gets one notice: interrupted by a restart (#7111). */
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	rmSync,
+	symlinkSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -378,10 +387,52 @@ describe("the output shown with a command a restart interrupted (#7111)", () => 
 
 	test.skipIf(process.platform === "win32")("is the end of the file the command's process wrote", async () => {
 		const pid = 2_000_000_000 + Math.floor(Math.random() * 100_000_000);
-		outputFile(pid, "task-1-0-7", (path) => writeFileSync(path, "building\nalmost done\n"));
+		outputFile(pid, "task-1-0-7", (path) => {
+			writeFileSync(path, "building\nalmost done\n", { mode: 0o600 });
+			chmodSync(path, 0o600);
+		});
 		const output = await interruptedCommandOutput(interrupted(pid, "task-1-0-7"));
 		assert.equal(output?.text, "building\nalmost done\n");
 	});
+
+	test.skipIf(process.platform === "win32")(
+		"refuses a file accessible to group or other accounts and skips decoys to find the owned private spool",
+		async () => {
+			const pid = 2_000_000_000 + Math.floor(Math.random() * 100_000_000);
+			outputFile(pid, "task-1-0-10", (path) => {
+				writeFileSync(path, "forged output\n", { mode: 0o644 });
+				chmodSync(path, 0o644);
+			});
+			assert.equal(await interruptedCommandOutput(interrupted(pid, "task-1-0-10")), undefined);
+
+			const decoyPid = pid + 1;
+			const taskId = "task-1-0-11";
+			const secretDir = mkdtempSync(join(tmpdir(), "interrupted-decoy-secret-"));
+			const secret = join(secretDir, "secret.txt");
+			writeFileSync(secret, "secret contents\n", { mode: 0o600 });
+			cleanups.push(() => rmSync(secretDir, { recursive: true, force: true }));
+
+			const prefix = `atomic-command-${decoyPid}-${taskId}.`;
+			const realPath = join(tmpdir(), `${prefix}1765000000000-${"b".repeat(32)}`);
+			const decoyLink = join(tmpdir(), `${prefix}1765000000000-${"0".repeat(32)}`);
+			const decoyWide = join(tmpdir(), `${prefix}1765000000000-${"a".repeat(32)}`);
+			const decoyFifo = join(tmpdir(), `${prefix}1765000000000-${"f".repeat(32)}`);
+			symlinkSync(secret, decoyLink);
+			writeFileSync(decoyWide, "forged wide output\n", { mode: 0o644 });
+			chmodSync(decoyWide, 0o644);
+			execFileSync("mkfifo", [decoyFifo]);
+			writeFileSync(realPath, "real private output\n", { mode: 0o600 });
+			chmodSync(realPath, 0o600);
+			cleanups.push(() => {
+				for (const path of [decoyLink, decoyWide, decoyFifo, realPath]) rmSync(path, { force: true });
+			});
+
+			const matching = readdirSync(tmpdir()).filter((entry) => entry.startsWith(prefix));
+			assert.equal(matching.length, 4);
+			const output = await interruptedCommandOutput(interrupted(decoyPid, taskId));
+			assert.equal(output?.text, "real private output\n");
+		},
+	);
 
 	test("is not read through a link or from a pipe put in the file's place", async () => {
 		const secret = join(mkdtempSync(join(tmpdir(), "interrupted-secret-")), "secret.txt");
