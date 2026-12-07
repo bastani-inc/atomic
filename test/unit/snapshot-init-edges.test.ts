@@ -88,6 +88,45 @@ function storeEditedRecord(env: Env, changes: Record<string, unknown>): string {
 }
 
 describe("setting up a worktree", () => {
+	test("refuses a second init of the same worktree while the first runs, naming it", async () => {
+		const mock = createMockMount();
+		let armed = false;
+		let entered!: () => void;
+		const inside = new Promise<void>((resolve) => {
+			entered = resolve;
+		});
+		let letGo!: () => void;
+		const held = new Promise<void>((resolve) => {
+			letGo = resolve;
+		});
+		// The first init stops right after it took the worktree's lock, where it asks whether the folder is mounted.
+		const gated: SnapshotMountController = {
+			...mock.controller,
+			async isMounted(mountPoint, expectedImagePath) {
+				if (armed) {
+					armed = false;
+					entered();
+					await held;
+				}
+				return (await mock.controller.isMounted?.(mountPoint, expectedImagePath)) ?? false;
+			},
+		};
+		const env = await prepared(gated);
+		const mountA = env.sandbox.mount("a");
+		armed = true;
+		const first = initSnapshotWorktree({ cwd: mountA, baseId: env.base.baseId, chain: CHAIN, ...env.common });
+		await inside;
+		const error = await refusal(
+			initSnapshotWorktree({ cwd: mountA, baseId: env.base.baseId, chain: CHAIN, ...env.common }),
+		);
+		letGo();
+		await first;
+		assert.equal(error.code, "busy");
+		assert.equal(
+			error.message,
+			`Another init of the worktree at ${mountA} is running (atomic, pid ${process.pid}). Wait for it to finish, then run the command again.`,
+		);
+	});
 	for (const name of ["headMustBe", "expectGeneration"] as const) {
 		test(`refuses ${name} other than 0`, async () => {
 			const env = await prepared();

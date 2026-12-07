@@ -103,11 +103,15 @@ describe("a save of a worktree that hasn't changed since the head was saved", ()
 		assert.ok(result.ms >= 0 && result.ms <= elapsed + 1, `${result.ms} ms of ${elapsed}`);
 	});
 
-	for (const [label, change] of [
-		["removed", (path: string) => rmSync(path)],
-		["moved to another generation", (path: string) => editJson(path, { generation: 2 })],
-		["moved to another snapshot", (path: string) => editJson(path, { snapshotId: "snap-moved" })],
-		["moved to another manifest", (path: string) => editJson(path, { manifestSha256: "f".repeat(64) })],
+	for (const [label, change, refusedAs] of [
+		["removed", (path: string) => rmSync(path), "chain-conflict"],
+		["moved to another generation", (path: string) => editJson(path, { generation: 2 }), "chain-conflict"],
+		["moved to another snapshot", (path: string) => editJson(path, { snapshotId: "snap-moved" }), "corrupt"],
+		[
+			"moved to another manifest",
+			(path: string) => editJson(path, { manifestSha256: "f".repeat(64) }),
+			"chain-conflict",
+		],
 	] as const) {
 		test(`doesn't call it unchanged when the head is ${label} while the save checks the worktree`, async () => {
 			const mock = createMockMount({ withoutCheckpoint: true });
@@ -124,6 +128,14 @@ describe("a save of a worktree that hasn't changed since the head was saved", ()
 			onCheck = () => change(headFile(env.sandbox));
 			const result = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
 			assert.ok(!(result.saved && result.unchanged && result.generation === 1), JSON.stringify(result));
+			assert.ok(!result.saved && isSnapshotError(result.error), JSON.stringify(result));
+			assert.equal(result.error.code, refusedAs, result.error.message);
+			if (label === "removed") {
+				assert.equal(
+					result.error.message,
+					`Chain "${CHAIN}" head disappeared while verifying unchanged save (expected generation 1).`,
+				);
+			}
 		});
 	}
 
@@ -208,6 +220,26 @@ describe("a save of a worktree that hasn't changed since the head was saved", ()
 		);
 		const result = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
 		assert.equal(result.saved, false);
+	});
+});
+
+describe("a save whose new chunks share their bytes", () => {
+	test("uploads a chunk two parts of the image share once, and counts its bytes once", async () => {
+		const env = await savedChain();
+		const bucket = 8 * 1024 * 1024;
+		// Both 8 MiB parts of the image end up holding the same two changed blocks, so both make the same chunk.
+		writeImageBlock(env.imageA, BLOCK * 8, 0x5e);
+		writeImageBlock(env.imageA, bucket + BLOCK * 4, 0xaa);
+		writeImageBlock(env.imageA, bucket + BLOCK * 8, 0x5e);
+		const saved = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		if (!saved.saved) throw saved.error;
+		const manifest = JSON.parse(
+			readFileSync(join(env.sandbox.storeDir, "manifests", `${saved.snapshotId}.json`), "utf8"),
+		) as { diff: { chunks: { dataKey: string; dataBytes: number }[] } };
+		const [first, second] = manifest.diff.chunks;
+		assert.equal(manifest.diff.chunks.length, 2);
+		assert.equal(second!.dataKey, first!.dataKey, "one object holds both chunks");
+		assert.equal(saved.uploadedBytes, first!.dataBytes);
 	});
 });
 

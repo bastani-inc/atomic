@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
 import {
 	openSnapshotObjectStore,
+	type SnapshotObjectMeta,
 	type SnapshotObjectStore,
 	SnapshotStoreError,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
@@ -363,5 +364,32 @@ describe.skipIf(process.platform === "win32")("serving a prepared base from the 
 				`Base image object "${base.compactKey}" for base "${base.baseId}" is missing from ${store.url}.`,
 			),
 		);
+	});
+
+	test("with a host credential, refuses a cache hit whose stored base object has another size or checksum", async () => {
+		const { sandbox, base, store } = await preparedBase();
+		await ensureLocalBaseImage(store, base, { baseCacheDir: sandbox.baseCacheDir });
+		const changes = {
+			size: (meta: SnapshotObjectMeta) => ({ ...meta, size: meta.size + 1 }),
+			checksum: (meta: SnapshotObjectMeta) => ({ ...meta, sha256: "0".repeat(64) }),
+		};
+		for (const [what, change] of Object.entries(changes)) {
+			const hostScoped = Object.assign(Object.create(store) as SnapshotObjectStore, {
+				usesHostCredential: true,
+				cacheNamespace: store.cacheNamespace ?? store.url,
+				async head(key: string, options?: { readonly signal?: AbortSignal }) {
+					const meta = await store.head(key, options);
+					return key === base.compactKey && meta !== undefined ? change(meta) : meta;
+				},
+			});
+			await assert.rejects(
+				ensureLocalBaseImage(hostScoped, base, { baseCacheDir: sandbox.baseCacheDir }),
+				snapshotErrorWith(
+					"corrupt",
+					`Base image object "${base.compactKey}" for base "${base.baseId}" does not match its recorded size or checksum in storage.`,
+				),
+				what,
+			);
+		}
 	});
 });

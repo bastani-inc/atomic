@@ -160,6 +160,14 @@ describe("a stored manifest", () => {
 			);
 		});
 
+		test("is refused on a first generation that lists earlier generations", async () => {
+			const { store, manifest } = await realManifest();
+			assert.equal(
+				await refusal(store, with_(manifest, { generation: 1, forkedFrom: valid })),
+				"forkedFrom is only allowed on generation 1 of a forked chain, with no history and no rollback",
+			);
+		});
+
 		test("is refused with an attestation, as is a rollback", async () => {
 			const { store, manifest } = await realManifest();
 			const attested = "a rollback or fork generation carries an attestation the mount helper never made for it";

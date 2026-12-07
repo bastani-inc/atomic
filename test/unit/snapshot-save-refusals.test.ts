@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+	appendFileSync,
 	copyFileSync,
 	existsSync,
 	readdirSync,
@@ -7,9 +8,10 @@ import {
 	readlinkSync,
 	realpathSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
 import {
@@ -183,6 +185,20 @@ describe("a save that names the checkpoint it took", () => {
 });
 
 describe("a save that doesn't follow the chain's head", () => {
+	test("refuses a head whose manifest is of another generation, though the worktree's record matches the head", async () => {
+		const env = await savedChain();
+		const head = JSON.parse(readFileSync(headFile(env.sandbox), "utf8")) as Record<string, unknown>;
+		writeFileSync(headFile(env.sandbox), JSON.stringify({ ...head, generation: 2 }));
+		const marker = (await readChainMarker(env.stateDir))!;
+		await writeChainMarker(env.stateDir, { ...marker, generation: 2 });
+		writeImageBlock(env.imageA, BLOCK * 6, 0xbb);
+		const error = refusal(await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common }));
+		assert.equal(error.code, "corrupt");
+		assert.equal(
+			error.message,
+			`Chain "${CHAIN}" head generation (2) disagrees with manifest "${env.gen1.snapshotId}" generation (1).`,
+		);
+	});
 	for (const [field, value] of [
 		["chain", "other-chain"],
 		["snapshotId", "snap-other"],
@@ -424,6 +440,59 @@ describe("a save whose bases are kept in their own storage", () => {
 		const saved = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
 		assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
 		assert.equal(openInBaseStore(), before);
+	});
+
+	/** The base's packed object in the base storage, as its key and its file. */
+	function baseObject(env: Awaited<ReturnType<typeof splitStorage>>) {
+		const root = join(env.sandbox.root, "base-store");
+		const found = readdirSync(join(root, "data"), { recursive: true, withFileTypes: true }).filter((entry) =>
+			entry.isFile(),
+		);
+		assert.equal(found.length, 1, "the base storage holds one object: the base's");
+		const file = join(found[0]!.parentPath, found[0]!.name);
+		return { file, key: relative(root, file).split(sep).join("/") };
+	}
+
+	test("refuses a base object whose size isn't the base's before reading it", async () => {
+		const env = await splitStorage();
+		const object = baseObject(env);
+		const size = statSync(object.file).size;
+		appendFileSync(object.file, Buffer.from([0]));
+		writeImageBlock(env.imageA, BLOCK * 4, 0xaa);
+		const error = refusal(await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common }));
+		assert.equal(error.code, "corrupt");
+		assert.equal(
+			error.message,
+			`Prepared base object "${object.key}" for base "${env.prepared.base.baseId}" in base storage has size ${size + 1} bytes (expected ${size} bytes); refusing to publish. Prepare the base again, or point snapshots.baseStorage at the storage that holds it.`,
+		);
+	});
+
+	test("remembers a base object read in full only for the credentials it was read with", async () => {
+		const env = await splitStorage();
+		const verifiedReads = join(env.sandbox.baseCacheDir, ".verified-reads");
+		const credentials = [
+			{ baseCredentialFile: join(env.sandbox.root, "first-base-credentials.json") },
+			{ baseCredentialFile: join(env.sandbox.root, "second-base-credentials.json") },
+			{ baseCredential: { type: "azure-sas" as const, sas: "sv=2024&sig=first" } },
+			{ baseCredential: { type: "azure-sas" as const, sas: "sv=2024&sig=second" } },
+		];
+		for (const [index, credential] of credentials.entries()) {
+			if (credential.baseCredentialFile !== undefined)
+				writeFileSync(credential.baseCredentialFile, "{}", { mode: 0o600 });
+			writeImageBlock(env.imageA, BLOCK * (4 + index), 0xaa + index);
+			const saved = await saveSnapshot({
+				cwd: env.mountA,
+				chain: CHAIN,
+				...env.common,
+				snapshots: { ...env.common.snapshots, ...credential },
+			});
+			assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+			assert.equal(
+				readdirSync(verifiedReads).length,
+				index + 1,
+				`a record for ${JSON.stringify(credential)} of its own`,
+			);
+		}
 	});
 });
 
