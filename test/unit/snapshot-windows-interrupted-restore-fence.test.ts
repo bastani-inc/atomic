@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
+	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -11,12 +12,11 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
 import {
 	runCommandAsync as actualRunCommandAsync,
-	type CommandResult,
 	checkWindowsImageAttachmentState,
 	readBackingFileStamp,
 	windowsImageAttachmentStateScript,
@@ -37,13 +37,17 @@ import {
 	resolveWorktreeStateDir,
 	writeRestoreMarker,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
+import {
+	createWindowsStorageStandIn,
+	emptyModel,
+	imageDisk,
+	pwshExecutable,
+	type WindowsStorageStandIn,
+} from "../helpers/windows-storage-stand-in.js";
 
 const mockState = vi.hoisted(() => ({
 	win32Mode: false,
 	attachmentAnswer: "unknown" as "detached" | "attached" | "unknown",
-	psHandler: undefined as
-		| ((script: string, options?: { readonly env?: NodeJS.ProcessEnv }) => CommandResult | Promise<CommandResult>)
-		| undefined,
 	mountHook: undefined as ((ctx: SnapshotMountContext) => Promise<void> | void) | undefined,
 	unmountHook: undefined as ((ctx: SnapshotMountContext) => Promise<void> | void) | undefined,
 	unmountCalls: 0,
@@ -65,16 +69,6 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", asyn
 			signal?: AbortSignal,
 			platform?: NodeJS.Platform,
 		) => {
-			if (mockState.psHandler !== undefined) {
-				const res = await mockState.psHandler(actual.windowsImageAttachmentStateScript(), {
-					env: { ATOMIC_CHECK_IMAGE: imagePath },
-				});
-				if (res.exitCode !== 0) return "unknown";
-				const line = res.stdout.trim().split(/\r?\n/u).at(-1)?.trim() ?? "";
-				if (line === "DETACHED") return "detached";
-				if (line === "ATTACHED") return "attached";
-				return "unknown";
-			}
 			if (mockState.win32Mode) return mockState.attachmentAnswer;
 			return await actual.checkWindowsImageAttachmentState(imagePath, signal, platform);
 		}) as typeof actual.checkWindowsImageAttachmentState,
@@ -99,34 +93,27 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", asyn
 			}
 			return actual.resolveMountController(opts);
 		},
-		runCommandAsync: (async (command: string, args: readonly string[], options?: unknown) => {
-			if (mockState.psHandler !== undefined && command.toLowerCase().endsWith("powershell.exe")) {
-				const cmdIdx = args.indexOf("-Command");
-				const script = cmdIdx >= 0 ? (args[cmdIdx + 1] ?? "") : "";
-				return await mockState.psHandler(script, options as { readonly env?: NodeJS.ProcessEnv } | undefined);
-			}
-			return await actual.runCommandAsync(command, args, options as Parameters<typeof actual.runCommandAsync>[2]);
-		}) as typeof actual.runCommandAsync,
 	};
 });
 
 const elevatedWindows = process.platform === "win32" && spawnSync("net", ["session"], { stdio: "ignore" }).status === 0;
 const tempDirs: string[] = [];
-const cleanups: (() => Promise<void>)[] = [];
+const cleanups: (() => Promise<void> | void)[] = [];
+const standIns: WindowsStorageStandIn[] = [];
 
 afterEach(async () => {
 	mockState.win32Mode = false;
 	mockState.attachmentAnswer = "unknown";
-	mockState.psHandler = undefined;
 	mockState.mountHook = undefined;
 	mockState.unmountHook = undefined;
 	mockState.unmountCalls = 0;
-	while (cleanups.length > 0) await cleanups.pop()!().catch(() => {});
+	while (standIns.length > 0) standIns.pop()!.dispose();
+	while (cleanups.length > 0) await Promise.resolve(cleanups.pop()!()).catch(() => {});
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
 describe("Windows interrupted-restore attachment ownership fence", () => {
-	test("attachment state probe keeps path as data, requires single bool record, and fails closed", async () => {
+	test("shipped checkWindowsImageAttachmentState passes path via ATOMIC_CHECK_IMAGE env and fails closed at the spawn boundary", async (context) => {
 		const script = windowsImageAttachmentStateScript();
 		assert.ok(script.includes("NOTADMIN"), "requires administrator check");
 		assert.ok(script.includes("$img = $env:ATOMIC_CHECK_IMAGE"), "passes path as env data, never interpolated");
@@ -136,33 +123,107 @@ describe("Windows interrupted-restore attachment ownership fence", () => {
 		assert.ok(!/SilentlyContinue/iu.test(script), "never suppresses CIM/Storage errors");
 		assert.ok(!/Test-Path/iu.test(script), "never infers detached from file absence");
 		assert.ok(!/\.exe\b/iu.test(script), "spawns no bare executables");
-		assert.ok(script.includes("Write-Output 'ATTACHED'"));
-		assert.ok(script.includes("Write-Output 'DETACHED'"));
 
-		// Positive DETACHED readback only on exact exit 0 + DETACHED, passing typographic quotes safely as env data.
-		const typographicPath = "C:\\work\u2018quote\u2019\\worktree.vhdx";
-		let receivedEnvPath: string | undefined;
-		mockState.psHandler = (_s, opts) => {
-			receivedEnvPath = opts?.env?.ATOMIC_CHECK_IMAGE;
-			return { exitCode: 0, stdout: "DETACHED\n", stderr: "" };
+		if (process.platform === "win32") {
+			// On Windows, the real PowerShell script execution tests below exercise the real host/stand-in directly.
+			context.skip("POSIX spawn-boundary stand-in test");
+		}
+
+		// Install a real executable fake `powershell.exe` on PATH to exercise the shipped
+		// `checkWindowsImageAttachmentState` -> `runCommandAsync` -> `spawn` path with zero mocks.
+		const fakeBin = mkdtempSync(join(tmpdir(), "atomic-fake-ps-fence-"));
+		tempDirs.push(fakeBin);
+		const recordFile = join(fakeBin, "captured.txt");
+		const outFile = join(fakeBin, "reply.out");
+		const codeFile = join(fakeBin, "reply.code");
+		const fakePs = join(fakeBin, "powershell.exe");
+		writeFileSync(
+			fakePs,
+			[
+				"#!/bin/sh",
+				`printf '%s\\0%s' "$ATOMIC_CHECK_IMAGE" "$6" > '${recordFile}'`,
+				`if [ -f '${outFile}' ]; then cat '${outFile}'; fi`,
+				`if [ -f '${codeFile}' ]; then exit "$(cat '${codeFile}')"; fi`,
+				"exit 0",
+			].join("\n"),
+		);
+		chmodSync(fakePs, 0o755);
+		const savedPath = process.env.PATH;
+		process.env.PATH = `${fakeBin}${delimiter}${savedPath ?? ""}`;
+		cleanups.push(() => {
+			process.env.PATH = savedPath;
+		});
+
+		const setReply = (stdout: string, code: number): void => {
+			writeFileSync(outFile, stdout);
+			writeFileSync(codeFile, String(code));
 		};
-		assert.equal(await checkWindowsImageAttachmentState(typographicPath, undefined, "win32"), "detached");
-		assert.equal(receivedEnvPath, typographicPath);
 
-		mockState.psHandler = () => ({ exitCode: 0, stdout: "ATTACHED\n", stderr: "" });
+		// Positive DETACHED readback, verifying typographic quotes arrive intact in ATOMIC_CHECK_IMAGE
+		// and the exact windowsImageAttachmentStateScript() is passed via -Command.
+		const typographicPath = "C:\\work\u2018quote\u2019\\worktree.vhdx";
+		setReply("DETACHED\n", 0);
+		assert.equal(await checkWindowsImageAttachmentState(typographicPath, undefined, "win32"), "detached");
+		const [capturedEnvPath, capturedScript] = readFileSync(recordFile, "utf8").split("\0");
+		assert.equal(capturedEnvPath, typographicPath, "shipped helper hands imagePath via ATOMIC_CHECK_IMAGE");
+		assert.equal(capturedScript, `${script}; exit 0`, "shipped helper passes windowsImageAttachmentStateScript");
+
+		setReply("ATTACHED\n", 0);
 		assert.equal(await checkWindowsImageAttachmentState("C:\\img.vhdx", undefined, "win32"), "attached");
 
 		// Non-admin, CIM failure, empty stdout, or unexpected output all map to unknown.
-		for (const result of [
-			{ exitCode: 9, stdout: "NOTADMIN\n", stderr: "" },
-			{ exitCode: 1, stdout: "", stderr: "CIM failure" },
-			{ exitCode: 0, stdout: "", stderr: "" },
-			{ exitCode: 0, stdout: "False\n", stderr: "" },
-		]) {
-			mockState.psHandler = () => result;
+		for (const [stdout, code] of [
+			["NOTADMIN\n", 9],
+			["", 1],
+			["", 0],
+			["False\n", 0],
+		] as const) {
+			setReply(stdout, code);
 			assert.equal(await checkWindowsImageAttachmentState("C:\\img.vhdx", undefined, "win32"), "unknown");
 		}
+
+		// Missing powershell.exe on PATH fails closed as unknown rather than throwing or reporting detached.
+		process.env.PATH = mkdtempSync(join(tmpdir(), "atomic-empty-path-"));
+		tempDirs.push(process.env.PATH);
+		assert.equal(await checkWindowsImageAttachmentState("C:\\img.vhdx", undefined, "win32"), "unknown");
 	});
+
+	test.skipIf(pwshExecutable === undefined)(
+		"windowsImageAttachmentStateScript runs cleanly in PowerShell 7 and enforces single boolean record and admin guard",
+		() => {
+			const img = "C:\\atomic\\images\\wt\u2018quote\u2019.vhdx";
+			const vol = "\\\\?\\Volume{11111111-aaaa-bbbb-cccc-000000000001}\\";
+			const runWith = (configure: (model: ReturnType<typeof emptyModel>) => void) => {
+				const model = emptyModel();
+				model.images[img] = 3;
+				model.disks.push(imageDisk(3, img, "{P3}", vol));
+				configure(model);
+				const standIn = createWindowsStorageStandIn(model);
+				standIns.push(standIn);
+				return standIn.run(windowsImageAttachmentStateScript(), { ATOMIC_CHECK_IMAGE: img });
+			};
+
+			const detachedRes = runWith(() => {});
+			assert.equal(detachedRes.exitCode, 0, detachedRes.stderr);
+			assert.equal(detachedRes.stdout.trim(), "DETACHED");
+
+			const attachedRes = runWith((m) => m.attached.push(img));
+			assert.equal(attachedRes.exitCode, 0, attachedRes.stderr);
+			assert.equal(attachedRes.stdout.trim(), "ATTACHED");
+
+			const nonAdminRes = runWith((m) => {
+				m.admin = false;
+			});
+			assert.equal(nonAdminRes.exitCode, 9);
+			assert.equal(nonAdminRes.stdout.trim(), "NOTADMIN");
+
+			const noRecordRes = runWith((m) => m.diskImageSilent.push(img));
+			assert.notEqual(noRecordRes.exitCode, 0, "0 Get-DiskImage records must fail closed");
+
+			const nonBoolRes = runWith((m) => m.diskImageWithoutAttached.push(img));
+			assert.notEqual(nonBoolRes.exitCode, 0, "missing/non-boolean Attached property must fail closed");
+		},
+	);
 
 	test("retry after a failed restore preserves image and marker when attached or unknown (even with --force), and recovers only after positive detached readback", async () => {
 		const root = mkdtempSync(join(tmpdir(), "atomic-win-interrupted-fence-"));
