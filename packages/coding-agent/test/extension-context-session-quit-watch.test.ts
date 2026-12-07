@@ -2,6 +2,12 @@ import assert from "node:assert/strict";
 import type { ExtensionAPI, ExtensionContext } from "@bastani/atomic";
 import { test, vi } from "vitest";
 import { watchExtensionContextQuit } from "../src/core/extensions/runner-context.js";
+import {
+	abortSessionWork,
+	armSessionQuitStops,
+	onSessionQuit,
+	watchSessionQuit,
+} from "../src/core/session-lifecycle-work.js";
 import { createHarness } from "./suite/harness.js";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.js";
 
@@ -78,4 +84,36 @@ test("a quit watch made after the quit began runs at once, and an unregistered o
 	} finally {
 		await harness.cleanup();
 	}
+});
+
+test("a quit watch another watch unregisters as the quit runs them doesn't run", () => {
+	const session = {};
+	const ran: string[] = [];
+	let stopB: () => void = () => {};
+	watchSessionQuit(session, () => {
+		ran.push("a");
+		stopB();
+	});
+	stopB = watchSessionQuit(session, () => ran.push("b"));
+
+	abortSessionWork(session, true);
+
+	assert.deepEqual(ran, ["a"]);
+});
+
+test("a quit watch that throws doesn't keep the other watches or the quit's stops from running, and the quit reports it", () => {
+	const session = {};
+	const ran: string[] = [];
+	watchSessionQuit(session, () => {
+		throw new Error("watch failed");
+	});
+	watchSessionQuit(session, () => ran.push("watch"));
+	armSessionQuitStops(session);
+	onSessionQuit(session, () => ran.push("stop"));
+
+	assert.throws(
+		() => abortSessionWork(session, true),
+		(error: unknown) => error instanceof AggregateError && /watch failed/.test(String(error.errors[0])),
+	);
+	assert.deepEqual(ran, ["watch", "stop"]);
 });

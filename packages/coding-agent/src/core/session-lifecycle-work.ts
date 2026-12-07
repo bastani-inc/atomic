@@ -167,12 +167,22 @@ export function abortSessionWork(session: object, quitting = false): void {
 		quitStarted.add(session);
 		const watchers = quitWatchers.get(session);
 		quitWatchers.delete(session);
-		for (const watcher of watchers ?? []) watcher();
-		if (!quitStopsArmed.has(session)) return;
-		quitBegun.add(session);
-		const stops = quitStops.get(session);
-		quitStops.delete(session);
-		for (const stop of stops ?? []) stop();
+		// Each watcher runs whatever another one does; one that another unregisters before its turn doesn't.
+		const failures: unknown[] = [];
+		for (const watcher of watchers ?? []) {
+			try {
+				watcher();
+			} catch (error) {
+				failures.push(error);
+			}
+		}
+		if (quitStopsArmed.has(session)) {
+			quitBegun.add(session);
+			const stops = quitStops.get(session);
+			quitStops.delete(session);
+			for (const stop of stops ?? []) stop();
+		}
+		if (failures.length > 0) throw new AggregateError(failures, "A watcher of the session's quit failed");
 	}
 }
 
@@ -201,8 +211,10 @@ export function watchSessionQuit(session: object, watcher: () => void): () => vo
 		quitWatchers.set(session, watchers);
 	}
 	watchers.add(watcher);
+	// The set itself, as a quit that already took it from the map runs what is still in it.
+	const registered = watchers;
 	return () => {
-		quitWatchers.get(session)?.delete(watcher);
+		registered.delete(watcher);
 	};
 }
 
