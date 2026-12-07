@@ -597,12 +597,14 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 	test("chooses the format arguments by the reported xfsprogs version, before 5.19 or from it, asking mkfs once per process", async () => {
 		assert.equal(await fakesAnswer(), true);
 		const dir = makeTempDir();
-		// The arguments for a version before 5.19: the pinned ones without `nrext64=0`, which 5.19 added. This checks
-		// which arguments are chosen, not that every older mkfs understands them.
+		// The arguments for a version before 5.19: the pinned ones without `nrext64=0`, which 5.19 added, with the same
+		// 4 KiB sectors. This checks which arguments are chosen, not that every older mkfs understands them.
 		const older = [
 			"-f",
 			"-q",
 			"-b",
+			"size=4096",
+			"-s",
 			"size=4096",
 			"-m",
 			"crc=1,finobt=1,reflink=1,rmapbt=0,bigtime=1,inobtcount=1",
