@@ -2619,6 +2619,12 @@ class IntercomBroker {
       if (router === undefined || open === undefined) return undefined;
       store = await open({ home: router.durableHome, holder: router.brokerId, retire, ...continuity });
     }
+    // Too late: this broker gave the store up while it opened, and told (or is telling) its sessions their messages are
+    // kept in memory. Closed before it touches the marker or the holder record, so those still say what was decided.
+    if (this.endedQueueGivenUp) {
+      await store.close().catch(() => {});
+      return undefined;
+    }
     if (retire && this.holdsIntercomDirectory()) rmSync(marker, { force: true });
     // This broker holds the store now: recorded at once, without the store's write lock, so the next broker can tell it
     // replaced this one (a write to the store can wait on another process's lock, or fail).
@@ -2698,15 +2704,18 @@ class IntercomBroker {
    * broker's thread; the sessions are told once it is.
    */
   private async retireEndedQueueStore(): Promise<void> {
+    // From here on a store that opens late is closed before it changes the marker or the holder record.
+    this.endedQueueGivenUp = true;
     // A directory removed while this broker ran held nothing to retire, and one created since is another broker's.
-    if (!this.holdsIntercomDirectory()) return;
+    if (!this.ownsEndedQueueRecords()) return;
     const marker = this.endedQueueRetiredMarker();
     // Written off the broker's thread under a name no broker reads, then put in place on it only while the directory is
-    // still this broker's: a directory replaced during the write never gets a marker that would drop its store.
+    // still this broker's and this broker still serves it: a directory replaced during the write, or one a newer broker
+    // took over meanwhile, never gets a marker that would drop its store.
     const staged = `${marker}.${process.pid}.${randomUUID()}.staged`;
     try {
       await writeFile(staged, "retired\n", { mode: 0o600, flag: "wx" });
-      if (!this.holdsIntercomDirectory()) {
+      if (!this.ownsEndedQueueRecords()) {
         await rm(staged, { force: true }).catch(() => {});
         return;
       }
@@ -2717,6 +2726,17 @@ class IntercomBroker {
         `Intercom broker could not mark its store of messages for subagents that ended as retired: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+  }
+
+  /** Set once this broker gave up the store of messages for subagents that ended and keeps that queue in memory. */
+  private endedQueueGivenUp = false;
+
+  /**
+   * Whether this broker may still write the ended-child queue's marker and holder record: its Intercom directory is the
+   * one it created, and its pid file still names it (no newer broker took the directory over).
+   */
+  private ownsEndedQueueRecords(): boolean {
+    return this.holdsIntercomDirectory() && this.readPidFile() === process.pid;
   }
 
   /**
@@ -3563,8 +3583,13 @@ class IntercomBroker {
     // Node unlinks a Unix socket path on server.close() even after a successor rebound that path. The close happens
     // only under the socket lock every starting broker holds until it listens, and only while the pid file and the
     // socket inode are still this broker's (#5040); otherwise process.exit closes the fd without unlinking the path.
-    // The lock this broker took to start is handed on first, so it never waits for itself.
-    await this.startupLockReleased;
+    // The lock this broker took to start is handed on first, so it never waits for itself; within the shutdown bound, or
+    // the broker exits without taking the lock again or unlinking anything, as one whose directory is gone does.
+    const handedOn = await Promise.race([
+      this.startupLockReleased.then(() => true),
+      new Promise<false>((resolve) => setTimeout(() => resolve(false), SHUTDOWN_CLOSE_BOUND_MS).unref()),
+    ]);
+    if (!handedOn) process.exit(0);
     const release = await acquireSocketLockWithin(SHUTDOWN_CLOSE_BOUND_MS);
     const ownsRuntime = this.readPidFile() === process.pid;
     this.unlinkRuntimeFilesIfOwned();
