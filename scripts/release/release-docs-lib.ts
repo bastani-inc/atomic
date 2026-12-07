@@ -380,29 +380,30 @@ export const mergeStaleDocTasksByOwnerDocs = (tasks: readonly StaleDocTask[]): S
 		.map((component) => mergeTaskGroup(component.tasks, component.firstIndex));
 };
 
-export const runDocsChecks = (): { ok: boolean; markdown: string } => {
-	const checks = [
+export type DocsCheck = { label: string; command: string; args: string[]; cwd: string };
+
+/**
+ * The docs checks a release runs, with Mintlify run as CI's static-checks runs it: the same pinned version, its
+ * dependencies held to the same minimum release age, plain `bunx` (with `--bun`, Bun reports itself as a Node version
+ * Mintlify refuses), from the docs folder. test/ci/ci-workflow-contracts.test.ts keeps them the same.
+ */
+export const docsChecks = (): DocsCheck[] => {
+	const mintlify = ["--minimum-release-age=172800", "mintlify@4.2.731"];
+	const docs = join(repoRoot(), "packages/coding-agent/docs");
+	return [
 		{
 			label: "Hosted docs route/internal-link validation",
 			command: "bun",
 			args: ["run", "docs:check"],
 			cwd: join(repoRoot(), "packages/coding-agent"),
 		},
-		{
-			label: "Mintlify syntax validation",
-			command: "bunx",
-			args: ["--bun", "mintlify@latest", "validate"],
-			cwd: join(repoRoot(), "packages/coding-agent/docs"),
-		},
-		{
-			label: "Mintlify broken-link validation",
-			command: "bunx",
-			args: ["--bun", "mintlify@latest", "broken-links"],
-			cwd: join(repoRoot(), "packages/coding-agent/docs"),
-		},
+		{ label: "Mintlify syntax validation", command: "bunx", args: [...mintlify, "validate"], cwd: docs },
+		{ label: "Mintlify broken-link validation", command: "bunx", args: [...mintlify, "broken-links"], cwd: docs },
 	];
+};
 
-	const results = checks.map((check) => ({
+export const runDocsChecks = (): { ok: boolean; markdown: string } => {
+	const results = docsChecks().map((check) => ({
 		...check,
 		result: runCommandResult(check.command, check.args, check.cwd),
 	}));
