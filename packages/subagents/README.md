@@ -562,11 +562,11 @@ Set parallel dispatch and concurrency limits in `config.json`:
 }
 ```
 
-The `parallel` object supports the following fields:
+The `parallel` object supports the following optional fields:
 
-- `maxTasks`: Defaults to `1000` and limits total tasks per parallel set after `count` expansion (no hard upper cap).
-- `concurrency`: Defaults to `1000` and limits simultaneous dispatches (per-call `concurrency` overrides it).
-- `runningCapacity`: Defaults to `1000` and limits simultaneously running child turns per parent. To exceed 1,000 concurrent children, raise all three values together and restart Atomic.
+- `maxTasks`: Unbounded by default so any number of subagents can be launched in one call; set a positive integer to enforce a per-call cap after `count` expansion.
+- `concurrency`: Automatic by default; set a positive integer to cap simultaneous dispatches per parallel set (per-call `concurrency` overrides it).
+- `runningCapacity`: Automatic by default, sized from the machine's CPU, memory, V8 heap, and open-file limits with startup-wave pacing and overload back-pressure. Excess subagents stay admitted as `queued` in FIFO order and start automatically as slots free. Set a positive integer to override the automatic cap.
 
 ### `control`
 

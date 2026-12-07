@@ -163,6 +163,7 @@ export async function openIntercomBrokerState(
 			const releasedAsks = await openSqlReleasedAskStore(options);
 			const sentMessages = await openSqlSentMessageAuthority(options);
 			const knownSessions = await openSqlKnownSessionStore(options);
+			await ensureEndedChildQueueSchema(options);
 			await ensureRetentionIndexes(database, options.prefix);
 			const bus = await openDatabaseWakeUpBus({
 				openDatabase: async () => borrowed,

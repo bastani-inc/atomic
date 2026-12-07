@@ -10,6 +10,7 @@ import {
 	type SubagentChildRecord,
 	subagentChildRecordsAppended,
 } from "./subagent-child-records.js";
+import { isQueuedSubagentChild } from "./task-execution.js";
 
 /**
  * Intercom asks which children this session launched can still take a message, for a `subagents:` send (#4752).
@@ -37,6 +38,9 @@ const ADDRESSABLE_STOPPED_STATUSES: ReadonlySet<string | undefined> = new Set([
 ]);
 
 function addressable(record: SubagentChildRecord): boolean {
+	// A child still waiting in the slot queue has not started its session or registered on Intercom yet;
+	// omit it from `subagents:*` broadcasts so sends do not block waiting on queued slots.
+	if (record.taskId !== undefined && isQueuedSubagentChild(record.taskId)) return false;
 	return record.state === "running" || ADDRESSABLE_STOPPED_STATUSES.has(record.terminalStatus);
 }
 

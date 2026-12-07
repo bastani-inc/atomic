@@ -332,7 +332,7 @@ Because extensions run outside the terminal UI process in default interactive mo
 
 See the complete [UI API compatibility matrix](/extensions/ui#ui-api-compatibility-matrix) before designing interactive UI, and prefer [Host-native pickers and forms](/extensions/ui#host-native-pickers-and-forms) for fast lists and structured input.
 
-## Troubleshooting
+## Troubleshoot extensions {#troubleshooting}
 
 The following table lists common extension startup and runtime issues and how to fix them:
 

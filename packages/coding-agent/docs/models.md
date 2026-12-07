@@ -355,7 +355,7 @@ A model chain starts with a pinned model followed by `fallbackModels` in a sessi
 
 For full fallback, model-scope, and subagent selection rules, see [`fallbackModels`](/settings#fallbackmodels), [`enabledModels`](/settings#enabledmodels), [CLI model options](/reference/cli#model-options), and [Automatic model selection](/subagents/reference#automatic-model-selection).
 
-## Troubleshooting
+## Troubleshoot custom models {#troubleshooting}
 
 Use these checks when a custom provider or model doesn't behave as expected:
 

@@ -38,6 +38,7 @@ import {
 	type TaskCompletionEnvelope,
 	TaskCompletionOutbox,
 } from "./tasks/completion.js";
+import { coalesceTaskCompletionMessages, LIVE_NOTICE_COALESCE_THRESHOLD } from "./tasks/completion-coalesce.js";
 import {
 	COMMAND_OUTPUT_UNAVAILABLE,
 	type CommandOutputExcerpt,
@@ -238,23 +239,60 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 				...(live ? { persistWhenStreaming: true } : {}),
 				stageAdmissionKey: key,
 			};
+			// Partition into contiguous runs by task kind (agent vs command/other) so coalescing merges only
+			// adjacent same-kind bursts and never reorders a notice past one of another kind.
+			const runs: Array<(typeof own)[number][]> = [];
+			for (const notice of own) {
+				const kind = notice.envelope.taskKind === "agent" ? "agent" : "command";
+				const prev = runs.at(-1);
+				if (prev && (prev[0]!.envelope.taskKind === "agent" ? "agent" : "command") === kind) {
+					prev.push(notice);
+				} else {
+					runs.push([notice]);
+				}
+			}
+			const groups: Array<{
+				readonly key: string;
+				readonly members: readonly (typeof own)[number][];
+				readonly message: (typeof own)[number]["message"];
+			}> = [];
+			for (const run of runs) {
+				if (run.length > LIVE_NOTICE_COALESCE_THRESHOLD) {
+					groups.push({
+						key: run[0]!.envelope.completionId,
+						members: run,
+						message: coalesceTaskCompletionMessages(run),
+					});
+				} else {
+					for (const notice of run) {
+						groups.push({
+							key: notice.envelope.completionId,
+							members: [notice],
+							message: notice.message,
+						});
+					}
+				}
+			}
 			const deliver = () =>
-				own.length === 1
-					? this.sendCustomMessage(own[0]!.message, options)
+				groups.length === 1
+					? this.sendCustomMessage(groups[0]!.message, { ...options, stageAdmissionKey: groups[0]!.key })
 					: this.sendCustomMessages(
-							own.map((notice) => notice.message),
-							// Each notice keeps its own entry, recognized by its own completion after a restart.
-							{ ...options, stageAdmissionKeys: own.map((notice) => notice.envelope.completionId) },
+							groups.map((group) => group.message),
+							// Each card keeps its own entry, recognized by its own completion after a restart.
+							{ ...options, stageAdmissionKeys: groups.map((group) => group.key) },
 						);
 			await admission.admit(key, deliver, () => {
 				throw new Error("Task owner is closed");
 			});
 			// Without a turn, a notice admitted mid-turn waits in memory for that turn's end; it is acknowledged once saved (#5047).
-			if (!live)
-				for (const notice of own) {
-					const saved = pendingCustomMessageSaved(this, notice.envelope.completionId);
-					if (saved !== undefined) admitted[envelopes.indexOf(notice.envelope)] = { saved };
+			if (!live) {
+				for (const group of groups) {
+					const saved = pendingCustomMessageSaved(this, group.key);
+					if (saved !== undefined) {
+						for (const notice of group.members) admitted[envelopes.indexOf(notice.envelope)] = { saved };
+					}
 				}
+			}
 		} catch {
 			for (const notice of own) admitted[envelopes.indexOf(notice.envelope)] = { failed: true };
 		}

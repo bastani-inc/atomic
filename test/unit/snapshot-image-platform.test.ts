@@ -2028,7 +2028,7 @@ describe("quick copy probe", () => {
 			const dir = mkdtempSync(join(onCloningFolder!, "probe-kept-"));
 			tempDirs.push(dir);
 			const probe = await probeQuickImageCopy(dir);
-			assert.deepEqual(probe, { supported: true, dir, fsType: "xfs" });
+			assert.deepEqual(probe, { supported: true, dir, fsType: "xfs", metadataOnly: true });
 
 			// A folder nobody can write could no longer be probed: the answer is the one kept.
 			chmodSync(dir, 0o500);

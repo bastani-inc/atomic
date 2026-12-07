@@ -18,7 +18,7 @@ Atomic opens the browser and displays a clickable authorization URL. Approve acc
 
 Successful login reconnects the server. Session login requires an interactive UI; shell login opens the browser without starting a session. Sign in before unattended work. Shell login waits up to 300 seconds by default; use `--timeout <seconds>` to change that budget. A running session uses new credentials on its next turn. If a server requests additional scope later, sign in again.
 
-To sign out, run `/mcp logout sentry`, choose **Sign out** in `/mcp`, or run `atomic mcp logout sentry`. When the authorization server that issued the sign-in offers token revocation (RFC 7009), Atomic revokes the refresh token and then the access token at the server's `revocation_endpoint` (using the OAuth client they were issued to) before deleting the stored credentials. Atomic deletes the stored credentials in every case: `atomic mcp logout` exits `0` after they're deleted and prints a warning on stderr if revocation couldn't complete, so you can revoke Atomic's access in your provider's account settings. See [Sign out of an MCP server](https://docs.bastani.ai/mcp-servers#sign-out-of-an-mcp-server).
+To sign out, run `/mcp logout sentry`, choose **Sign out** in `/mcp`, or run `atomic mcp logout sentry`. Atomic deletes the stored credentials first, then—when the issuing authorization server offers token revocation (RFC 7009)—revokes the refresh token and access token at the server's `revocation_endpoint` (using the OAuth client they were issued to). Because deletion runs first, an interrupted or failing revocation leaves nothing stored: `atomic mcp logout` exits `0` after deletion and prints a warning on stderr if revocation couldn't complete, so you can revoke Atomic's access in your provider's account settings. See [Sign out of an MCP server](https://docs.bastani.ai/mcp-servers#sign-out-of-an-mcp-server).
 
 ## Pre-registered clients
 
@@ -76,7 +76,7 @@ Atomic normally finds the authorization server through protected resource metada
 }
 ```
 
-The document may use RFC 8414 or OpenID Connect discovery. Atomic trusts it as configured, including its issuer, so only point it at a document you trust. A metadata document you set in `authServerMetadataUrl` after signing in doesn't control where sign-out revokes the tokens; sign-out uses the issuer's own discovered metadata (or the revocation endpoint recorded when the tokens were issued if the issuer publishes no metadata). Authorization server issuers, metadata documents, and authorization, token, revocation, and registration endpoints must use HTTPS except for HTTP on `localhost`, `127.0.0.1`, or `[::1]`.
+The document can use RFC 8414 or OpenID Connect discovery. Atomic trusts it as configured, including its issuer, so only point it at a document you trust. A metadata document you set in `authServerMetadataUrl` after signing in doesn't control where sign-out revokes the tokens; sign-out uses the issuer's own discovered metadata (or the revocation endpoint recorded when the tokens were issued if the issuer publishes no metadata). Authorization server issuers, metadata documents, and authorization, token, revocation, and registration endpoints must use HTTPS except for HTTP on `localhost`, `127.0.0.1`, or `[::1]`.
 
 An authorization response's `iss` must name the flow's authorization server. If the metadata promises `authorization_response_iss_parameter_supported`, the response must include `iss`. Mismatched or required-but-missing issuers are rejected before code exchange under RFC 9207, and when no authorization server metadata was discovered any `iss` is rejected because there is no issuer to compare it with. Pasted redirect URLs have the same checks as browser callbacks.
 
@@ -89,7 +89,7 @@ Each saved sign-in records where it came from (`issuedBy`): the authorization se
 - Atomic sends a saved client registration and refresh token only to the token endpoint that issued them, and exchanges an authorization code only at the token endpoint where the sign-in started.
 - If the MCP server names a different authorization server, token endpoint, or protected resource—or if an earlier version of Atomic saved the sign-in without recording its issuer—Atomic removes the saved sign-in without sending it anywhere and asks you to sign in again, showing the reason in `/mcp`, `atomic mcp list`, and `atomic mcp login`. See [Sign in again after the authorization server changes](https://docs.bastani.ai/mcp-servers#sign-in-again-after-the-authorization-server-changes).
 - Token, revocation, and client-registration requests never follow redirects. Authorization metadata follows redirects only within the origin Atomic requested it from.
-- Tokens refresh when expired or rejected, and signing out revokes them when the issuer supports RFC 7009 before deleting the stored credentials.
+- Tokens refresh when expired or rejected, and signing out deletes the stored credentials first, then revokes them when the issuer supports RFC 7009.
 
 Optional OAuth response fields that are empty or null count as absent, including `scope`, `refresh_token`, `id_token`, and `client_secret`. A refresh response with no new refresh token keeps the previous one. `expires_in: null` doesn't immediately expire an access token. Empty scope values fall through to the next scope source.
 
@@ -114,7 +114,9 @@ Run `/login radius`, then retry the MCP call. Atomic reads the current token for
 
 This setting is accepted only in global configuration and extension registrations, not project files or package manifests. HTTPS is required except on exact loopback hosts. Tokens go only to the server's configured origin; only same-origin `307` and `308` redirects are followed.
 
-## Troubleshooting
+<a id="troubleshooting"></a>
+
+## Troubleshoot OAuth errors
 
 Use these checks when OAuth sign-in or token refresh fails:
 
@@ -131,6 +133,8 @@ Use these checks when OAuth sign-in or token refresh fails:
 For configuration, tool exposure, and connection diagnostics, see [MCP servers](https://docs.bastani.ai/mcp-servers).
 
 ## References
+
+These specifications define the OAuth flows and checks described in this guide:
 
 - [MCP authorization](https://modelcontextprotocol.io/specification/2025-06-18/basic/authorization)
 - [Token revocation, RFC 7009](https://datatracker.ietf.org/doc/html/rfc7009)

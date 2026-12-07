@@ -99,9 +99,9 @@ The following table lists each terminal rendering diagnostic variable:
 
 | Variable | Output location | Scope |
 | --- | --- | --- |
-| `ATOMIC_TUI_WRITE_LOG` | File path, or `tui-<timestamp>-<pid>.log` inside a directory path | Raw ANSI stdout stream in both fullscreen and main-screen modes. |
-| `ATOMIC_TUI_DEBUG=1` | `/tmp/tui/render-<timestamp>-<random>.log` | Main-screen render snapshots (`TuiMainScreen` only, not fullscreen). |
-| `ATOMIC_TUI_DEBUG_REDRAW=1` | `~/.atomic/agent/pi-tui-debug.log` (or `<agentDir>/pi-tui-debug.log`) | Main-screen full-redraw triggers (`TuiMainScreen` only; the `pi-` filename prefix is intentional). |
+| `ATOMIC_TUI_WRITE_LOG` | File path, or `tui-TIMESTAMP-PID.log` inside a directory path | Raw ANSI stdout stream in both fullscreen and main-screen modes. |
+| `ATOMIC_TUI_DEBUG=1` | `/tmp/tui/render-TIMESTAMP-RANDOM.log` | Main-screen render snapshots (`TuiMainScreen` only, not fullscreen). |
+| `ATOMIC_TUI_DEBUG_REDRAW=1` | `~/.atomic/agent/pi-tui-debug.log` (or `AGENT_DIR/pi-tui-debug.log`) | Main-screen full-redraw triggers (`TuiMainScreen` only; the `pi-` filename prefix is intentional). |
 
 Run the following command to record the raw ANSI output stream to a file:
 
@@ -147,10 +147,10 @@ Long or noisy diagnostics might truncate. When reporting a document conversion i
 Use the following environment variables to profile slow startup or session resume (see [Environment variables](/environment-variables#diagnostics-and-performance)):
 
 - Set `ATOMIC_TIMING=1` (legacy `PI_TIMING=1`) to print startup timings and `atomic --session` resume timings to stderr ([Inspecting snapshots](/worktree-snapshots#inspecting-snapshots)).
-- Set `ATOMIC_STARTUP_TRACE=<path>` (legacy `PI_STARTUP_TRACE`, for example `/tmp/atomic-startup.jsonl`) to append JSONL startup milestones with wall-clock timestamps. The file also records every step `ATOMIC_TIMING` prints, such as resume steps, from both the TUI and its background session process.
+- Set `ATOMIC_STARTUP_TRACE=TRACE_PATH` (legacy `PI_STARTUP_TRACE`, for example `/tmp/atomic-startup.jsonl`) to append JSONL startup milestones with wall-clock timestamps. The file also records every step `ATOMIC_TIMING` prints, such as resume steps, from both the TUI and its background session process.
 
 <Tip>
-Inside Atomic, run `/skill:feedback <summary>` to draft a bug report automatically. It investigates the failure, scrubs private details from the Markdown draft, and lets you review it before posting to GitHub through your authenticated `gh` CLI (see [Bundled skills](/skills#setup-notes-for-specific-bundled-skills)).
+Inside Atomic, run `/skill:feedback SUMMARY` to draft a bug report automatically. It investigates the failure, scrubs private details from the Markdown draft, and lets you review it before posting to GitHub through your authenticated `gh` CLI (see [Bundled skills](/skills#setup-notes-for-specific-bundled-skills)).
 </Tip>
 
 When filing a bug or startup issue manually, include the following details:

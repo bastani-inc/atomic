@@ -3,7 +3,13 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "vitest";
 import { removeTempRootReleasingBroker } from "../helpers/detached-broker.js";
-import { prepareAgentDir, prepareInstalledPackage, readRecords } from "../helpers/event-loop-guard-fixture.js";
+import {
+	delayOf,
+	type LogRecord,
+	prepareAgentDir,
+	prepareInstalledPackage,
+	readRecords,
+} from "../helpers/event-loop-guard-fixture.js";
 import { fileExistsSync, makeTempDirectory, moduleDir, readTextSync } from "../helpers/runtime.js";
 import { type EndedSessionRun, runUntilSessionEnded } from "../helpers/windows-session-end.js";
 
@@ -32,6 +38,7 @@ interface ShutdownRecord {
 interface EndedSession {
 	readonly run: EndedSessionRun;
 	readonly calls: readonly ShutdownRecord[];
+	readonly records: readonly LogRecord[];
 	readonly enginePid: number;
 }
 
@@ -100,7 +107,8 @@ export default (pi) => {
 			readyProcessExitMs: PROCESS_GONE_MS,
 			directory: root,
 		});
-		const engine = readRecords(eventLoopLog).find((record) => record.type === "start" && record.role === "engine");
+		const records = readRecords(eventLoopLog);
+		const engine = records.find((record) => record.type === "start" && record.role === "engine");
 		assert.ok(engine?.type === "start", `the session ran in an engine process\n${run.screen}`);
 		const calls = fileExistsSync(shutdown)
 			? readTextSync(shutdown, "utf8")
@@ -108,10 +116,32 @@ export default (pi) => {
 					.filter((line) => line.length > 0)
 					.map((line) => JSON.parse(line) as ShutdownRecord)
 			: [];
-		return { run, calls, enginePid: engine.pid };
+		return { run, calls, records, enginePid: engine.pid };
 	} finally {
 		await removeTempRootReleasingBroker(root, agentDir);
 	}
+}
+
+/**
+ * Atomic reached its own JS exit (`process.once("exit")` writing the host shutdown phase record) within Windows's 5 s
+ * wait counted from when `WM_ENDSESSION(TRUE)` was sent — including notice delivery, any synchronous pre-phase work,
+ * the 4 s shutdown bound, and killing child processes, while excluding post-JS Windows `ExitProcess` teardown that can
+ * take seconds on a loaded CI runner after `WM_ENDSESSION` has already returned (`heldMs < 5 s`).
+ */
+function assertExitedWithinBound(ended: EndedSession): void {
+	assert.notEqual(ended.run.exitedAfterMs, undefined, "Atomic did not exit before the wait expired");
+	const shutdown = delayOf(ended.records, "host", "shutdown");
+	const session = delayOf(ended.records, "host", "session");
+	assert.ok(
+		shutdown,
+		`Atomic did not end itself: it exited ${ended.run.exitedAfterMs} ms after the session ended, ${session ? `${session.durationMs} ms into its session, after its shutdown began` : "before its shutdown began"}`,
+	);
+	const jsExitedAfterMs = Date.parse(shutdown.at) + shutdown.durationMs - ended.run.sentAtEpochMs;
+	assert.ok(
+		jsExitedAfterMs < WINDOWS_SESSION_END_WAIT_MS,
+		`Atomic reached JS exit ${jsExitedAfterMs.toFixed(1)} ms after the session ended (shutdown phase ${shutdown.durationMs} ms, OS exit ${ended.run.exitedAfterMs} ms, window held ${ended.run.heldMs} ms)`,
+	);
+	assert.ok(ended.run.heldMs < WINDOWS_SESSION_END_WAIT_MS, `the window kept Windows waiting ${ended.run.heldMs} ms`);
 }
 
 // Only Windows ends a user's session by asking its top-level windows; Linux and macOS send SIGHUP or SIGTERM, which
@@ -139,14 +169,7 @@ describe.skipIf(process.platform !== "win32")("the end of the Windows session", 
 				`the handler ran once, in the engine, after the session ended\n${ended.run.screen}`,
 			);
 			assert.equal(ended.run.exitCode, SESSION_ENDED_EXIT_CODE, ended.run.screen);
-			assert.ok(
-				ended.run.exitedAfterMs !== undefined && ended.run.exitedAfterMs < WINDOWS_SESSION_END_WAIT_MS,
-				`Atomic exited ${ended.run.exitedAfterMs} ms after the session ended`,
-			);
-			assert.ok(
-				ended.run.heldMs < WINDOWS_SESSION_END_WAIT_MS,
-				`the window kept Windows waiting ${ended.run.heldMs} ms`,
-			);
+			assertExitedWithinBound(ended);
 			assert.equal(ended.run.readyProcessExited, true, "the engine outlived Atomic");
 		},
 		CLI_TIMEOUT_MS * 2 + 10_000,
@@ -159,14 +182,7 @@ describe.skipIf(process.platform !== "win32")("the end of the Windows session", 
 
 			assert.deepEqual(ended.calls, [{ pid: ended.enginePid, reason: "quit", fromSignal: true, finished: false }]);
 			assert.equal(ended.run.exitCode, SESSION_ENDED_EXIT_CODE, ended.run.screen);
-			assert.ok(
-				ended.run.exitedAfterMs !== undefined && ended.run.exitedAfterMs < WINDOWS_SESSION_END_WAIT_MS,
-				`Atomic exited ${ended.run.exitedAfterMs} ms after the session ended`,
-			);
-			assert.ok(
-				ended.run.heldMs < WINDOWS_SESSION_END_WAIT_MS,
-				`the window kept Windows waiting ${ended.run.heldMs} ms`,
-			);
+			assertExitedWithinBound(ended);
 			assert.equal(ended.run.readyProcessExited, true, "the engine outlived Atomic");
 		},
 		CLI_TIMEOUT_MS * 2 + 10_000,

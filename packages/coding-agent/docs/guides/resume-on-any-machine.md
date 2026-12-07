@@ -234,10 +234,10 @@ The first turn of a resumed session includes each applicable blueprint's `mainte
 Ephemeral runners start with an empty home directory on every job. Run `atomic blueprint cache-key` to compute cache keys, restore prefixes, and paths for CI cache actions such as `actions/cache` (Atomic never uploads or downloads caches itself):
 
 ```bash
-atomic blueprint cache-key [dir] [--format text|json|github-output]
+atomic blueprint cache-key [DIR] [--format text|json|github-output]
 ```
 
-Atomic detects package stores automatically from lockfiles at the repository root (subdirectory lockfiles in monorepos are not auto-detected). It reads project `resume.cache` from `.atomic/settings.json` without requiring project trust (validating paths and refusing credential locations without executing any project code) and hashes the root `.atomic/blueprint.yaml`.
+Atomic detects package stores automatically from lockfiles at the repository root (subdirectory lockfiles in monorepos aren't auto-detected). It reads project `resume.cache` from `.atomic/settings.json` without requiring project trust (validating paths and refusing credential locations without executing any project code) and hashes the root `.atomic/blueprint.yaml`.
 
 <Accordion title="Auto-detected package stores (11 ecosystems)">
 | Root files | Detected stores (Linux default) |
@@ -293,7 +293,7 @@ To protect secrets, `cache-key` omits store paths inside the worktree, credentia
 Checks run case-insensitively and across symlinks, printing a warning on stderr for every omitted path.
 </Accordion>
 
-Use `--format github-output` to emit `<name>-key`, `<name>-restore-prefix`, and `<name>-paths` lines for `$GITHUB_OUTPUT`. See [Caching between runs](/guides/team-setup#caching-between-runs) for a full GitHub Actions workflow.
+Use `--format github-output` to emit `ENTRY_NAME-key`, `ENTRY_NAME-restore-prefix`, and `ENTRY_NAME-paths` lines for `$GITHUB_OUTPUT`. See [Caching between runs](/guides/team-setup#caching-between-runs) for a full GitHub Actions workflow.
 
 ## What can stop a resume
 

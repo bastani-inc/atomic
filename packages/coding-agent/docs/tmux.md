@@ -81,7 +81,7 @@ Keep the following multiplexer behaviors in mind when running Atomic inside tmux
 - **Program status (OSC 7501):** tmux doesn't forward OSC 7501 status reports. See [Program status](/terminal-setup#program-status).
 - **Image paste:** Inside tmux on macOS, paste clipboard images with `Ctrl+V` instead of `Cmd+V`. On Linux, `Ctrl+V` pastes images as usual; on Windows and Windows Subsystem for Linux (WSL), use `Alt+V` or `Ctrl+V`. See [Keybindings](/keybindings).
 
-## Troubleshooting
+## Troubleshoot tmux {#troubleshooting}
 
 <Warning>
 **tmux 3.6 startup text corruption ([tmux#4749](https://github.com/tmux/tmux/issues/4749)):** In tmux 3.6, fragments such as `c0c/0c0c/0c0c` can appear in the editor at startup because tmux 3.6 forwards Atomic's startup color queries and can pass a split reply into the editor as typed text. Changing Atomic's theme doesn't fix it—upgrade tmux to a fixed release.

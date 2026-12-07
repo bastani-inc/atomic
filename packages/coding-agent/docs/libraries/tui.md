@@ -1082,7 +1082,7 @@ tui.addInputListener((data) => {
 tui.start();
 ```
 
-## Troubleshooting
+## Troubleshoot `@bastani/atomic-tui` {#troubleshooting}
 
 The following table covers common rendering and input issues:
 

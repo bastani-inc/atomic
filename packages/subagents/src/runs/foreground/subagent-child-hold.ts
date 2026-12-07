@@ -69,6 +69,33 @@ function emitIntercomRequest(events: IntercomEventBus, eventName: string, reques
 	return (request.completion ?? Promise.resolve()).catch(() => undefined);
 }
 
+/** Shared reconnect fanout per Intercom event bus so 1,000 queued holds attach one listener, not 1,000. */
+const reconnectCallbacksByBus = new WeakMap<
+	IntercomEventBus,
+	{ readonly callbacks: Set<() => void>; unsubscribe: (() => void) | undefined }
+>();
+
+function subscribeIntercomReconnect(events: IntercomEventBus, callback: () => void): () => void {
+	let entry = reconnectCallbacksByBus.get(events);
+	if (entry === undefined) {
+		const callbacks = new Set<() => void>();
+		const unsubscribe = events.on(INTERCOM_CONNECTED_EVENT, () => {
+			for (const fn of [...callbacks]) fn();
+		});
+		entry = { callbacks, unsubscribe };
+		reconnectCallbacksByBus.set(events, entry);
+	}
+	entry.callbacks.add(callback);
+	return () => {
+		if (!entry!.callbacks.delete(callback)) return;
+		if (entry!.callbacks.size === 0) {
+			entry!.unsubscribe?.();
+			entry!.unsubscribe = undefined;
+			reconnectCallbacksByBus.delete(events);
+		}
+	};
+}
+
 /**
  * Authorize this session as the child's supervisor and, under that capability, have the broker hold sends to the
  * child's name and Atomic session id. Undefined when the child has no Intercom name or no Intercom extension
@@ -108,7 +135,7 @@ export async function holdChildTargets(
 	// The broker forgets this session's holds when its connection ends; a starting child's hold is made again.
 	let stopRefreshing: (() => void) | undefined;
 	const refreshOnReconnect = () => {
-		stopRefreshing ??= events.on(INTERCOM_CONNECTED_EVENT, () => {
+		stopRefreshing ??= subscribeIntercomReconnect(events, () => {
 			if (!ended) void reserve([], true);
 		});
 	};

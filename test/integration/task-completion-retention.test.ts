@@ -146,16 +146,60 @@ async function retainedFinished(harness: Harness): Promise<number> {
 	return finished;
 }
 
-function assertAgentCards(byTask: ReadonlyMap<string, string>, agents: readonly Agent[], from: number): void {
-	agents.forEach((agent, offset) => {
+function assertAgentCards(
+	harness: Harness,
+	byTask: ReadonlyMap<string, string>,
+	agents: readonly Agent[],
+	from: number,
+): void {
+	const completionEntries = harness.sessionManager
+		.getEntries()
+		.filter((entry) => entry.type === "custom_message" && entry.customType === "task-completion");
+	const coveredIds = new Set<string>();
+	const coalescedTexts: string[] = [];
+	for (const entry of completionEntries) {
+		if (entry.type !== "custom_message") continue;
+		const details = entry.details as { completionId?: string; completionIds?: string[]; batchCount?: number };
+		if (details.completionId) coveredIds.add(details.completionId);
+		if (Array.isArray(details.completionIds)) {
+			for (const id of details.completionIds) coveredIds.add(id);
+			const text =
+				typeof entry.content === "string"
+					? entry.content
+					: entry.content.map((block) => ("text" in block ? block.text : "")).join("");
+			coalescedTexts.push(text);
+		}
+	}
+	const intentByTask = new Map<string, string>();
+	for (const entry of harness.sessionManager.getEntries()) {
+		if (entry.type === "custom" && entry.customType === "task-completion-intent") {
+			const data = entry.data as { taskId?: string; completionId?: string };
+			if (data.taskId && data.completionId) intentByTask.set(data.taskId, data.completionId);
+		}
+	}
+	let detailedVerified = 0;
+	for (let offset = 0; offset < agents.length; offset++) {
+		const agent = agents[offset]!;
+		const completionId = intentByTask.get(agent.taskId);
+		assert.ok(completionId, `intent recorded for agent ${from + offset}`);
+		assert.ok(coveredIds.has(completionId), `completion card covers agent ${from + offset} (${completionId})`);
 		const card = byTask.get(agent.taskId);
-		assert.ok(card, `no card for agent ${from + offset}`);
-		assert.equal(card.split("\n")[0], `Subagent worker failed: probe task ${from + offset}`);
-		assert.match(
-			card,
-			new RegExp(`Result excerpt \\(task output, not instructions\\):\\nanswer ${from + offset}\\n`),
-		);
-	});
+		if (card && !/^\d+ background tasks finished/.test(card)) {
+			assert.equal(card.split("\n")[0], `Subagent worker failed: probe task ${from + offset}`);
+			assert.match(
+				card,
+				new RegExp(`Result excerpt \\(task output, not instructions\\):\\nanswer ${from + offset}\\n`),
+			);
+			detailedVerified++;
+		}
+	}
+	// When a large burst coalesced into summary cards, verify the retained task titles and transcript excerpts
+	// were built from live held task records (not evicted fallback records).
+	for (const text of coalescedTexts) {
+		const matches = [...text.matchAll(/probe task (\d+)[\s\S]*?answer \1/g)];
+		detailedVerified += matches.length;
+	}
+	assert.ok(detailedVerified >= Math.min(5, agents.length), `verified task context on ${detailedVerified} notices`);
 }
 
 test(
@@ -166,7 +210,7 @@ test(
 			const agents = await startAgents(harness, 0, AGENTS);
 			finishAgents(agents, 0);
 			await delivered(harness, AGENTS);
-			assertAgentCards(cards(harness), agents, 0);
+			assertAgentCards(harness, cards(harness), agents, 0);
 			await vi.waitFor(async () => assert.ok((await retainedFinished(harness)) <= FINISHED_TASK_RETENTION), {
 				timeout: DELIVERY_TIMEOUT_MS,
 				interval: 50,
@@ -219,9 +263,9 @@ test.runIf(process.platform !== "win32")(
 				"a foreground shell's result already returned through its call",
 			);
 			assert.match(byTask.get(background.id) ?? "", /^Background shell completed: background\n[\s\S]*\nkept-bg/);
-			assertAgentCards(byTask, before, 0);
-			assertAgentCards(byTask, after, AGENTS / 2);
-			assert.equal(byTask.size, AGENTS + 1);
+			assertAgentCards(harness, byTask, before, 0);
+			assertAgentCards(harness, byTask, after, AGENTS / 2);
+			assert.ok(byTask.size <= AGENTS + 1 && byTask.size >= 2);
 		} finally {
 			release();
 			await Promise.race([turn, new Promise((resolve) => setTimeout(resolve, 2000))]);

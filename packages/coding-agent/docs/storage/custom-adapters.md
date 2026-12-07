@@ -110,7 +110,7 @@ Wrap any SQLite-compatible (or PostgreSQL-dialect) driver into a `SqliteDatabase
 | `dialect` | `StorageDialect` spoken by the backend (`sqliteDialect` when omitted, or `postgresDialect` from `@bastani/atomic/storage`). |
 | `batch(statements, options?)` | Runs `{ sql, params }[]` atomically in a single write request (`options`: `{ lockWaitMs?, priority? }`). Provide only when the driver sends the whole batch in one round trip. |
 | `redact(text)` | Strips secrets from diagnostic locations and error text. Build one with `redactSecrets(secrets)` to cover raw, URI-encoded, and decoded forms. |
-| `transientFailure(failure)` | Classifies retryable driver errors from structured fields (never message text) into `{ code, outcome: "not-applied" \| "unknown", hop?: { name, failure } }`. Set `outcome: "not-applied"` only when the database could not have changed; set `hop` when an intermediate proxy failed before reaching the server. |
+| `transientFailure(failure)` | Classifies retryable driver errors from structured fields (never message text) into `{ code, outcome: "not-applied" \| "unknown", hop?: { name, failure } }`. Set `outcome: "not-applied"` only when the database couldn't have changed; set `hop` when an intermediate proxy failed before reaching the server. |
 | `lockBusy(failure)` | Recognizes a `batch()` write-lock contention error that wrote nothing; Atomic retries outside its queue with randomized backoff up to `lockWaitMs`. |
 | `payloadLimits` | `{ value?: number; response?: number }` byte limits reported in `StoragePayloadTooLargeError`. |
 | `notifications` | `StorageNotifications` (`notify`, `listen`, `state`, optional `send`) for push wake-ups such as PostgreSQL `LISTEN`/`NOTIFY`. |
@@ -142,7 +142,7 @@ When Atomic calls `beginTransaction(options)`, `options` (`SqliteDriverTransacti
 - **Transient retries:** Recognized transient failures reject with `StorageTransientError`. Statements and batches that failed before writing make up to `STORAGE_TRANSIENT_RETRY_ATTEMPTS` (**5**) total attempts—1 initial attempt plus up to 4 retries—starting at 250 ms with exponential backoff and up to 20% jitter. Writes with `outcome: "unknown"` never retry automatically.
 - **Transaction retries:** Transactions re-run their callback only when called with `{ retryTransientFailures: true }` (use only for side-effect-free callbacks; non-boolean values throw `StorageConfigError`). The first retry on a database emits a one-time process warning.
 - **Call queue scheduling:** Without `concurrentTransactions`, calls execute one at a time. With `concurrentTransactions`, a call waits only for earlier unfinished calls it conflicts with: standalone statements/batches and whole-database `serial` transactions (no `domain`) conflict with all calls; `serial` transactions with a `domain` conflict only with matching domains (and whole-database calls); read-only transactions wait for earlier writes but run in parallel with other reads and later writes.
-- **Stuck-call bounds:** While an active call stalls without settling, queued priority batches (`{ priority: true }`) fail after `STORAGE_PRIORITY_CALL_MAX_WAIT_MS` (10 seconds) and ordinary queued calls fail after `STORAGE_QUEUED_CALL_MAX_WAIT_MS` (60 seconds). These calls did not run and return `StorageTransientError` (`code: "call-queue-stalled"`, `outcome: "not-applied"`, `attempts: 0`). With `concurrentTransactions`, only calls blocked behind the stalled call fail.
+- **Stuck-call bounds:** While an active call stalls without settling, queued priority batches (`{ priority: true }`) fail after `STORAGE_PRIORITY_CALL_MAX_WAIT_MS` (10 seconds) and ordinary queued calls fail after `STORAGE_QUEUED_CALL_MAX_WAIT_MS` (60 seconds). These calls didn't run and return `StorageTransientError` (`code: "call-queue-stalled"`, `outcome: "not-applied"`, `attempts: 0`). With `concurrentTransactions`, only calls blocked behind the stalled call fail.
 - **WAL helper for local SQLite files:** Call `switchToWriteAheadLog(exec, busyTimeoutMs)` from `@bastani/atomic/storage` to enable WAL with retries on `SQLITE_BUSY` and Windows `SQLITE_IOERR_TRUNCATE` (up to `min(5000, busyTimeoutMs)` ms).
 
 You can also implement `SqliteDatabase` directly. Either way, validate your implementation with the [conformance suite](#adapter-conformance).
@@ -294,7 +294,7 @@ A `searchIndex` can also implement these optional methods. Together they let int
 | `backfillLeased()` | Whether a process holds the lease now. | Status reports `backgroundIndexing: "unknown"`. |
 | `markBackfillPaused(holder, paused, ttlMs)` | Records, only while `holder` holds the live lease, that its catch-up waits for its session to stop saving, or with `paused` false removes its own record. | The catch-up still waits, but status reports it as `running`. |
 | `backfillPaused()` | Whether the holder of the live lease recorded a pause. | Status reports `running` for a held lease, never `paused`. |
-| `requestIndexing(sessionId, ttlMs)`, `indexingRequests(limit)`, `dropIndexingRequest(sessionId, version?)` | Requests to index a session next, which every process sharing the store sees: a search or an open makes one, the lease holder reads them oldest first, and withdraws only the one it read (by `version`) once the session is indexed. | Only the process that searched or opened the session takes it first, and only when it catches up itself. |
+| `requestIndexing(sessionId, ttlMs)`, `indexingRequests(limit)`, `dropIndexingRequest(sessionId, version?)` | Requests to index a session next, which every process sharing the store sees: a search or an open makes one, the lease holder reads them oldest first, and withdraws only the one it read (by `version`) after the session is indexed. | Only the process that searched or opened the session takes it first, and only when it catches up itself. |
 
 #### Optional fast-path read hooks
 
@@ -342,6 +342,6 @@ registerSqliteConnectionConformance({ describe, it }, "my adapter connections", 
 
 Helper utilities exported from `@bastani/atomic/storage`:
 
-- `validateStoragePrefix(prefix, dialect?)`: validates optional table prefixes (ASCII letters, digits, `_`; cannot start with `sqlite_`, case-insensitively). Passing `"postgres"` also enforces lowercase and `POSTGRES_MAX_STORAGE_PREFIX_LENGTH` (24).
+- `validateStoragePrefix(prefix, dialect?)`: validates optional table prefixes (ASCII letters, digits, `_`; can't start with `sqlite_`, case-insensitively). Passing `"postgres"` also enforces lowercase and `POSTGRES_MAX_STORAGE_PREFIX_LENGTH` (24).
 - `renderStorageIdentifiers("sessions", names, prefix)`: returns a frozen map of table names with the `session_` prefix applied.
 - `assertStorageSchemaVersion(domain, found, supported)`: throws `StorageSchemaVersionError` when stored and supported versions mismatch.

@@ -9,7 +9,8 @@ import {
 	isStaleExtensionContextError,
 	type TaskId,
 } from "@bastani/atomic";
-import { type IntercomEventBus, resolveTopLevelParallelRunningCapacity } from "../../shared/types.js";
+import { type IntercomEventBus, resolveExplicitTopLevelParallelRunningCapacity } from "../../shared/types.js";
+import { thisMachineSubagentLimit } from "../shared/subagent-slots.js";
 import { deliverLocalCompletionNotification } from "./completion-notification.js";
 import { awaitAutomaticRecoveryGuard, isSessionCrashLoopTripped } from "./crash-loop-guard.js";
 import { bindEndedChildWakes } from "./ended-child-wakes.js";
@@ -341,7 +342,8 @@ export function bindReleasedChildWakes(
 				recordSubagentChildWakeFailure(deps.pi, ownerSessionId, record.childId, toolResults, failure),
 		},
 		dispatcher,
-		resolveTopLevelParallelRunningCapacity(deps.config?.parallel?.runningCapacity),
+		resolveExplicitTopLevelParallelRunningCapacity(deps.config?.parallel?.runningCapacity) ??
+			thisMachineSubagentLimit(),
 	);
 	const unbindResume = bindResumeDispatcher(ownerSessionId, dispatcher);
 	// #5999: a child that ended but can be resumed is resumed here for an Intercom message the broker queued for it.

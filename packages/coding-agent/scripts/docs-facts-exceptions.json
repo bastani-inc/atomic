@@ -30,6 +30,7 @@
 		"ATOMIC_INTERCOM_BROKER_STORE_PREPARATION_WAIT_MS": "Internal, not for users: tests shorten how long the broker waits for its store files to be made ready.",
 		"ATOMIC_INTERCOM_ENDED_QUEUE_LOAD_WAIT_MS": "Internal, not for users: a test-only override of a broker wait.",
 		"ATOMIC_INTERCOM_ENDED_QUEUE_OPEN_WAIT_MS": "Internal, not for users: a test-only override of a broker wait.",
+		"ATOMIC_INTERCOM_ENDED_QUEUE_TOTAL_WAIT_MS": "Internal, not for users: a test-only override of a broker wait.",
 		"ATOMIC_INTERCOM_LOST_RECIPIENT_AFTER_MS": "Internal, not for users: a test-only override of a broker bound.",
 		"ATOMIC_INTERCOM_LOST_RECIPIENT_STALE_LEASE_AFTER_MS": "Internal, not for users: a test-only override of a broker bound.",
 		"ATOMIC_INTERCOM_SESSION_ID": "Internal, not for users: Atomic passes the Intercom session ID to the processes it starts.",

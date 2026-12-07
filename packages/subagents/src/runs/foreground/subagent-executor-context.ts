@@ -20,6 +20,7 @@ import {
 	DEFAULT_ARTIFACT_CONFIG,
 	getCurrentSubagentDepth,
 	isSubagentChildSession,
+	resolveTopLevelParallelMaxTasks,
 	SUBAGENT_CHILD_DELEGATION_BLOCKED_MESSAGE,
 	type SubagentRunMode,
 	type SubagentToolResult,
@@ -68,7 +69,10 @@ export async function prepareExecutionContext(input: {
 }): Promise<ExecutionContextBuildResult> {
 	const { params, ctx, signal, onUpdate, deps } = input;
 	const depth = getCurrentSubagentDepth(ctx);
-	const normalized = normalizeRepeatedParallelCounts(params);
+	const normalized = normalizeRepeatedParallelCounts(
+		params,
+		resolveTopLevelParallelMaxTasks(deps.config.parallel?.maxTasks),
+	);
 	if (normalized.error) return { error: normalized.error };
 	const normalizedParams = normalized.params!;
 	if (normalizedParams.worktree !== true && normalizedParams.tasks)

@@ -219,6 +219,10 @@ test("the children a session launched follow its appends, moves, resets, compact
 	let files = 0;
 	try {
 		for (let run = 0; run < 15; run++) {
+			// setSessionFile switches the manager from InMemorySessionStore to a real disk JsonlSessionStore for
+			// every remaining step of that run. Limit disk-backed replacements to three runs so all 15 runs keep
+			// full in-memory action coverage without hundreds of NTFS fsyncs timing out loaded Windows CI runners.
+			const allowDiskReplacement = run < 3;
 			let manager = SessionManager.inMemory("/project");
 			const ctx = { sessionManager: manager } as { sessionManager: SessionManager };
 			const asked = ctx as unknown as Parameters<typeof subagentChildOfTask>[0];
@@ -265,7 +269,7 @@ test("the children a session launched follow its appends, moves, resets, compact
 						history: "tail",
 					});
 					ctx.sessionManager = manager;
-				} else if (action === 13 && random(3) === 0) {
+				} else if (action === 13 && allowDiskReplacement && random(3) === 0) {
 					// Another file of the same session replaces the history: its entries are other objects, some with records.
 					const path = join(directory, `replaced-${files++}.jsonl`);
 					const lines: object[] = [
@@ -348,10 +352,11 @@ test("the children a session launched follow its appends, moves, resets, compact
 					);
 			}
 		}
+		assert.ok(files > 0, "expected at least one disk-backed history replacement");
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
-});
+}, 60_000);
 
 test("an earlier task two children's records named belongs to the first", async () => {
 	const manager = SessionManager.inMemory("/project");

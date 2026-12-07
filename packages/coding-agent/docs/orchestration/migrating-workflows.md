@@ -61,9 +61,9 @@ The following table shows where Atomic saves each converted skill:
 
 | Workflow source | Output skill location |
 | --- | --- |
-| Trusted project `.atomic/workflows/`, `.pi/workflows/`, project settings paths, or project-installed packages | `.atomic/skills/<name>/` |
-| `~/.atomic/agent/workflows/`, global settings paths, or globally installed packages | `~/.atomic/agent/skills/<name>/` (or `skills/` in your agent directory) |
-| Package loaded with `-e`, or a trusted external project directory | Current trusted project's `.atomic/skills/<name>/` (never the external tree) |
+| Trusted project `.atomic/workflows/`, `.pi/workflows/`, project settings paths, or project-installed packages | `.atomic/skills/SKILL_NAME/` |
+| `~/.atomic/agent/workflows/`, global settings paths, or globally installed packages | `~/.atomic/agent/skills/SKILL_NAME/` (or `skills/` in your agent directory) |
+| Package loaded with `-e`, or a trusted external project directory | Current trusted project's `.atomic/skills/SKILL_NAME/` (never the external tree) |
 
 ## What conversion preserves
 
@@ -185,7 +185,7 @@ The following table lists common migration issues and how to resolve them:
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `/skill:<name>` doesn't appear after `/reload` | The skill name doesn't match `name` in `SKILL.md`, or the skill lives outside scanned folders. | Check the `name` field in `SKILL.md` and confirm the folder is listed in [Skill locations](/skills#locations). |
+| `/skill:SKILL_NAME` doesn't appear after `/reload` | The skill name doesn't match `name` in `SKILL.md`, or the skill lives outside scanned folders. | Check the `name` field in `SKILL.md` and confirm the folder is listed in [Skill locations](/skills#locations). |
 | Workflow file isn't offered for conversion | The project is untrusted, or the file sits in a nested subfolder or beyond the 20-file startup list. | Trust the project (see [Project trust](/security#project-trust)) or pass the file path directly to `/skill:workflow`. |
 | Conversion stops because a skill already exists | Atomic never overwrites an existing skill. | Choose a new skill name or remove the old skill first. |
 | A run is interrupted mid-migration | Earlier workflow checkpoints can't be resumed. | Check `/tasks` in the original chat and verify any files written before restarting the skill. |

@@ -8,7 +8,7 @@ Use this guide to register a custom provider from an Atomic extension when you n
 
 ## Before you begin
 
-- Create an extension file under `~/.atomic/agent/extensions/<name>/` or `.atomic/extensions/`, or prepare an inline SDK `extensionFactories` entry (see [Author extensions](/extensions/authoring)).
+- Create an extension file under `~/.atomic/agent/extensions/EXTENSION_NAME/` or `.atomic/extensions/`, or prepare an inline SDK `extensionFactories` entry (see [Author extensions](/extensions/authoring)).
 - Always `await` provider registrations inside an `async` extension factory so Atomic discovers them before the session starts.
 
 ## Static and dynamic model registration {#register-new-provider}

@@ -191,7 +191,7 @@ After you install the adapter in user scope and run `atomic storage migrate`, co
   </Step>
 </Steps>
 
-## Troubleshooting
+## Troubleshoot `@bastani/atomic-storage-postgres` {#troubleshooting}
 
 The following table maps common errors to their cause and fix:
 

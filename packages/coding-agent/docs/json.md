@@ -381,7 +381,7 @@ atomic --mode json "Explain this error" 2>/dev/null \
 
 Confirm that text appears incrementally as the model streams tokens instead of waiting for process exit.
 
-## Troubleshooting
+## Troubleshoot JSON mode {#troubleshooting}
 
 Use the following table to resolve common JSON stream issues:
 

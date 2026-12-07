@@ -7,6 +7,10 @@ export type ExecutionTicket = ((dispatch: () => Promise<void>) => void) & {
 	readonly onObserved: () => void;
 	readonly onEntered: () => void;
 	readonly release: () => void;
+	/** Cancel a waiting slot before dispatch so it never runs or holds capacity. */
+	readonly cancel?: () => boolean;
+	/** Signal that startup initialization finished so the startup-wave slot can advance while active capacity remains held. */
+	readonly finishStart?: () => void;
 };
 
 /** Dispatches at most `limit` at a time, in order; `limit` lets a child record its run's limit as plain data (#4856). */
@@ -33,7 +37,7 @@ interface SchedulerEntry {
 export function createExecutionScheduler(limit: number): ExecutionScheduler {
 	let active = 0;
 	const queued: SchedulerEntry[] = [];
-	const unsettledAdmissions = new Set<Promise<void>>();
+	let previousAdmission: Promise<void> = Promise.resolve();
 
 	const pump = (): void => {
 		while (queued.length > 0 && queued[0]!.state === "released") {
@@ -85,12 +89,11 @@ export function createExecutionScheduler(limit: number): ExecutionScheduler {
 		const resolveAdmission = (): void => {
 			if (admissionSettled) return;
 			admissionSettled = true;
-			unsettledAdmissions.delete(ownAdmission.promise);
 			ownAdmission.resolve();
 		};
-		unsettledAdmissions.add(ownAdmission.promise);
-		const snapshot = [...unsettledAdmissions];
-		const admitted = Promise.all(snapshot).then(() => undefined);
+		const prev = previousAdmission;
+		const admitted = prev.then(() => ownAdmission.promise);
+		previousAdmission = admitted;
 
 		const entry: SchedulerEntry = {
 			state: "reserved",
@@ -129,6 +132,14 @@ export function createExecutionScheduler(limit: number): ExecutionScheduler {
 			}
 			onEntered();
 		};
+		const cancel = (): boolean => {
+			if (entry.state !== "ready") return false;
+			entry.state = "released";
+			entry.dispatch = undefined;
+			entry.resolveAdmission();
+			pump();
+			return true;
+		};
 		const ticket = (dispatch: () => Promise<void>): void => {
 			if (entry.state === "reserved") {
 				entry.state = "ready";
@@ -145,11 +156,127 @@ export function createExecutionScheduler(limit: number): ExecutionScheduler {
 			onObserved,
 			onEntered,
 			release,
+			cancel,
 		});
 	};
 
 	const scheduler: ExecutionScheduler = Object.assign(schedule, { limit, reserve });
 	return scheduler;
+}
+
+const MACHINE_SLOT_POOL_MARKER = Symbol("subagent.machineSlotPool");
+
+export function markMachineSlotScheduler(scheduler: ExecutionScheduler): ExecutionScheduler {
+	return Object.assign(scheduler, { [MACHINE_SLOT_POOL_MARKER]: true });
+}
+
+export function hasMachineSlotPool(scheduler: ExecutionScheduler | undefined): boolean {
+	return (
+		scheduler !== undefined && (scheduler as unknown as Record<symbol, unknown>)[MACHINE_SLOT_POOL_MARKER] === true
+	);
+}
+
+/**
+ * Composes a per-run scheduler (`outer`) with a process-wide machine scheduler (`inner`) in strict lock order
+ * (`outer -> inner`), so waiting for a per-run slot never holds a machine slot and deadlock is impossible.
+ */
+export function composeExecutionSchedulers(outer: ExecutionScheduler, inner: ExecutionScheduler): ExecutionScheduler {
+	const limit = outer.limit;
+	const wrapDispatch = (
+		dispatch: () => Promise<void>,
+		reserveInner?: () => ExecutionTicket | undefined,
+		onQueuedInInner?: () => void,
+	): { readonly run: () => Promise<void>; readonly cancelInner: () => boolean; readonly finishStart: () => void } => {
+		let innerTicket: ExecutionTicket | undefined;
+		let cancelled = false;
+		let resolveRun: (() => void) | undefined;
+		const run = () =>
+			new Promise<void>((resolve, reject) => {
+				resolveRun = resolve;
+				if (cancelled) {
+					resolve();
+					return;
+				}
+				innerTicket = reserveInner?.();
+				const target = innerTicket ?? inner;
+				let entered = false;
+				target(async () => {
+					entered = true;
+					if (cancelled) {
+						resolve();
+						return;
+					}
+					try {
+						await dispatch();
+						resolve();
+					} catch (error) {
+						reject(error);
+					}
+				});
+				innerTicket?.onObserved();
+				// If outer granted a slot synchronously while inner queued this task, let outer's admission promise
+				// settle immediately so launch returns with execution: "queued" instead of blocking on inner.
+				if (!entered) onQueuedInInner?.();
+			});
+		return {
+			run,
+			cancelInner: () => {
+				cancelled = true;
+				const removed = innerTicket?.cancel?.() ?? false;
+				if (removed) {
+					innerTicket?.release();
+					resolveRun?.();
+				}
+				return removed;
+			},
+			finishStart: () => {
+				innerTicket?.finishStart?.();
+			},
+		};
+	};
+
+	const schedule = (dispatch: () => Promise<void>): void => {
+		const wrapped = wrapDispatch(dispatch, inner.reserve);
+		outer(wrapped.run);
+	};
+
+	const reserve = (): ExecutionTicket => {
+		const outerTicket = outer.reserve?.();
+		if (!outerTicket) {
+			const fallback = createExecutionScheduler(limit ?? Number.POSITIVE_INFINITY).reserve!();
+			return fallback;
+		}
+		let cancelInner: (() => boolean) | undefined;
+		let finishInnerStart: (() => void) | undefined;
+		const ticket = (dispatch: () => Promise<void>): void => {
+			const wrapped = wrapDispatch(dispatch, inner.reserve, outerTicket.onEntered);
+			cancelInner = wrapped.cancelInner;
+			finishInnerStart = wrapped.finishStart;
+			outerTicket(wrapped.run);
+		};
+		return Object.assign(ticket, {
+			limit,
+			scheduler,
+			admitted: outerTicket.admitted,
+			onObserved: outerTicket.onObserved,
+			onEntered: outerTicket.onEntered,
+			release: outerTicket.release,
+			cancel: () => {
+				const cancelledOuter = outerTicket.cancel?.() ?? false;
+				const cancelledInner = cancelInner?.() ?? false;
+				return cancelledOuter || cancelledInner;
+			},
+			finishStart: () => {
+				finishInnerStart?.();
+			},
+		});
+	};
+
+	const scheduler: ExecutionScheduler = Object.assign(schedule, {
+		...(limit === undefined ? {} : { limit }),
+		reserve,
+	});
+	return hasMachineSlotPool(outer) || hasMachineSlotPool(inner) ? markMachineSlotScheduler(scheduler) : scheduler;
 }
 
 export async function mapConcurrent<T, R>(

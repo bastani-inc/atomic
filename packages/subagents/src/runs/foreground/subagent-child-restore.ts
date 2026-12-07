@@ -39,13 +39,26 @@ import { childSessionStore } from "../../shared/child-session-store.js";
 import { type CwdVerdict, checkLaunchCwd } from "../../shared/launch-cwd.js";
 import { collectKnownModelProviders, toModelInfo } from "../../shared/model-info.js";
 import { createCandidateModelResolver } from "../../shared/model-resolution.js";
-import { getCurrentSubagentDepth, type IntercomEventBus, type RunSyncOptions } from "../../shared/types.js";
+import {
+	getCurrentSubagentDepth,
+	type IntercomEventBus,
+	type RunSyncOptions,
+	resolveExplicitTopLevelParallelRunningCapacity,
+} from "../../shared/types.js";
 import { noticeForUser } from "../../shared/user-notice.js";
 import { inheritedIntercomGroup } from "../shared/intercom-group.js";
 import { currentModelFullId } from "../shared/model-fallback.js";
 import { resolveSessionModelScope } from "../shared/model-scope.js";
-import { createExecutionScheduler, type ExecutionScheduler } from "../shared/parallel-utils.js";
+import {
+	composeExecutionSchedulers,
+	createExecutionScheduler,
+	type ExecutionScheduler,
+	type ExecutionTicket,
+	hasMachineSlotPool,
+	markMachineSlotScheduler,
+} from "../shared/parallel-utils.js";
 import { subagentStartHoldMs } from "../shared/start-progress.js";
+import { sharedSubagentSlotPool } from "../shared/subagent-slots.js";
 import { attemptKeptHere, queueSubagentAttemptNotice, type SubagentAttemptReason } from "./attempt-notice.js";
 import { issuingCallEntries } from "./branch-read-back.js";
 import { awaitAutomaticRecoveryGuard, beginSubagentRecoveryLifecycle } from "./crash-loop-guard.js";
@@ -994,16 +1007,18 @@ function stillRunningAfterWake(
 /**
  * The run's scheduler, for a wake that holds a dispatcher slot: a dispatch the run starts at once keeps that slot; one
  * queued behind the run's limit leaves it while it waits and takes it back, in turn, before it starts (#4856).
+ * Preserves `.reserve()`, `finishStart`, and `cancel` while keeping the underlying run scheduler as `ticket.scheduler`
+ * so sibling launches never retain this wake's `outsideWakeSlot` closure.
  */
 function waitingOutsideWakeSlot(
 	schedule: ExecutionScheduler,
 	outsideWakeSlot: (wait: Promise<void>) => Promise<void>,
 ): ExecutionScheduler {
-	const gated = (dispatch: () => Promise<void>): void => {
+	const runWithWakeSlot = (enqueue: (dispatch: () => Promise<void>) => void, dispatch: () => Promise<void>): void => {
 		const granted = Promise.withResolvers<void>();
 		let started = false;
 		let slotBack: Promise<void> | undefined;
-		schedule(async () => {
+		enqueue(async () => {
 			started = true;
 			granted.resolve();
 			if (slotBack !== undefined) await slotBack;
@@ -1012,7 +1027,32 @@ function waitingOutsideWakeSlot(
 		// A run with a free slot started it synchronously, and the wake's slot stays with it.
 		if (!started) slotBack = outsideWakeSlot(granted.promise);
 	};
-	return schedule.limit === undefined ? gated : Object.assign(gated, { limit: schedule.limit });
+	const gated = (dispatch: () => Promise<void>): void => {
+		runWithWakeSlot(schedule, dispatch);
+	};
+	const reserve = schedule.reserve
+		? (): ExecutionTicket => {
+				const inner = schedule.reserve!();
+				const ticket = (dispatch: () => Promise<void>): void => {
+					runWithWakeSlot(inner, dispatch);
+				};
+				return Object.assign(ticket, {
+					...(inner.limit === undefined ? {} : { limit: inner.limit }),
+					scheduler: schedule,
+					admitted: inner.admitted,
+					onObserved: inner.onObserved,
+					onEntered: inner.onEntered,
+					release: inner.release,
+					...(inner.cancel ? { cancel: inner.cancel } : {}),
+					...(inner.finishStart ? { finishStart: inner.finishStart } : {}),
+				});
+			}
+		: undefined;
+	const wrapped: ExecutionScheduler = Object.assign(gated, {
+		...(schedule.limit === undefined ? {} : { limit: schedule.limit }),
+		...(reserve ? { reserve } : {}),
+	});
+	return hasMachineSlotPool(schedule) ? markMachineSlotScheduler(wrapped) : wrapped;
 }
 
 async function relaunchChild(
@@ -1463,11 +1503,21 @@ async function relaunchChild(
 	const recordChild = createSubagentChildRecordSink(deps.pi, ctx);
 	const runtime = resolveSubagentExecutorRuntimeDeps(deps.runtime);
 	// It waits for a slot in its run, as its original launch did: its own scheduler, a sibling's (#4856), or, with no
-	// child of the run holding one here, a new one under the run's recorded limit. The relaunch registers what it uses
-	// before anything else runs, so a sibling woken after it shares that one.
-	const runSchedule =
-		subagentRunSchedule(record.runId) ??
+	// child of the run holding one here, a new one under the run's recorded limit. When no explicit runningCapacity
+	// overrides machine sizing, restored and woken children share the same process-wide machine slot pool as fresh tasks.
+	const existingRunSchedule = subagentRunSchedule(record.runId);
+	const perRunSchedule =
+		existingRunSchedule ??
 		(record.runConcurrency === undefined ? undefined : createExecutionScheduler(record.runConcurrency));
+	const explicitCapacity = resolveExplicitTopLevelParallelRunningCapacity(deps.config.parallel?.runningCapacity);
+	const machineSchedule =
+		explicitCapacity === undefined && !hasMachineSlotPool(perRunSchedule)
+			? sharedSubagentSlotPool().forSession(subagentChildOwner(ctx).sessionId)
+			: undefined;
+	const runSchedule =
+		perRunSchedule && machineSchedule
+			? composeExecutionSchedulers(perRunSchedule, machineSchedule)
+			: (perRunSchedule ?? machineSchedule);
 	const schedule =
 		runSchedule && resume?.outsideWakeSlot
 			? waitingOutsideWakeSlot(runSchedule, resume.outsideWakeSlot)
@@ -1505,37 +1555,44 @@ async function relaunchChild(
 		);
 		return fresh ? startedFresh(outcome) : outcome;
 	}
-	const response = await runAgentTask({
-		host,
-		cwd: ctx.cwd,
-		agents: [agent],
-		agent: agent.name,
-		task: prompts.task,
-		// A wake keeps the child's label: its prompt is no task the user gave it. A resume shows the message it brings.
-		...(fresh
-			? fresh.intentTask === undefined
-				? {}
-				: { intentTask: fresh.intentTask }
-			: resume?.wakeFallback === true || prompts.task === ""
-				? { intentTask: resumedTaskLabel(record) }
-				: {}),
-		...(resume || fresh ? { operation: `${record.runId}:${record.index}:resume:${randomUUID()}` } : {}),
-		options,
-		runtime,
-		recordChild,
-		forked: record.forked === true,
-		...(record.heartbeatMs === undefined ? {} : { heartbeatMs: record.heartbeatMs }),
-		...(schedule ? { schedule } : {}),
-		onTerminal: (child) => {
-			release();
-			// Normally the child consumed the hold when it registered; one that never did must not keep it, and tells the
-			// senders still held why when its start failed.
-			void hold?.release(startFailureRefusal(record.intercomTarget, child));
-		},
-		// However it ends, also failed or stopped before it started: the restoration is over. A stopped one keeps its hold,
-		// so what is sent to it meanwhile waits for it to start.
-		onEnded: release,
-	});
+	const ticket = schedule?.reserve?.();
+	let response: ModelSingleResponse;
+	try {
+		response = await runAgentTask({
+			host,
+			cwd: ctx.cwd,
+			agents: [agent],
+			agent: agent.name,
+			task: prompts.task,
+			// A wake keeps the child's label: its prompt is no task the user gave it. A resume shows the message it brings.
+			...(fresh
+				? fresh.intentTask === undefined
+					? {}
+					: { intentTask: fresh.intentTask }
+				: resume?.wakeFallback === true || prompts.task === ""
+					? { intentTask: resumedTaskLabel(record) }
+					: {}),
+			...(resume || fresh ? { operation: `${record.runId}:${record.index}:resume:${randomUUID()}` } : {}),
+			options,
+			runtime,
+			recordChild,
+			forked: record.forked === true,
+			...(record.heartbeatMs === undefined ? {} : { heartbeatMs: record.heartbeatMs }),
+			...(ticket || schedule ? { schedule: ticket ?? schedule } : {}),
+			awaitTicketAdmission: false,
+			onTerminal: (child) => {
+				release();
+				// Normally the child consumed the hold when it registered; one that never did must not keep it, and tells the
+				// senders still held why when its start failed.
+				void hold?.release(startFailureRefusal(record.intercomTarget, child));
+			},
+			// However it ends, also failed or stopped before it started: the restoration is over. A stopped one keeps its hold,
+			// so what is sent to it meanwhile waits for it to start.
+			onEnded: release,
+		});
+	} finally {
+		ticket?.release();
+	}
 	if (response.kind === "admitted")
 		reportChildAdmission(onAdmitted, record, response.observation.taskId, supervisorAuthorization, !!fresh);
 	const outcome = await relaunched(

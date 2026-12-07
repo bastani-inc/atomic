@@ -947,10 +947,10 @@ Fires on user input after extension commands are checked and before `/skill:` an
 
 Input flows through these stages in order:
 
-1. Extension slash commands (`/cmd`) match first and skip `input`.
+1. Extension slash commands (`/COMMAND_NAME`) match first and skip `input`.
 2. `input` handlers run and return `"continue"`, `"transform"`, or `"handled"`.
-3. If not handled, `/skill:<name>` commands expand.
-4. If not handled, prompt templates (`/template`) expand.
+3. If not handled, `/skill:SKILL_NAME` commands expand.
+4. If not handled, prompt templates (`/TEMPLATE_NAME`) expand.
 5. Agent execution begins (`before_agent_start`).
 
 `event.streamingBehavior` tells you whether the input is an immediate submission (`undefined`) or queued while a turn is running (`"steer"` or `"followUp"`):

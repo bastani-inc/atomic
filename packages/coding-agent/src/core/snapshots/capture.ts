@@ -3464,11 +3464,13 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				});
 				if (byCheckpoint !== undefined) return byCheckpoint;
 			}
+			const recordedListing = recordedListingOf(marker);
 			return (
 				(usesBuiltInMount &&
 					marker.imageStamp !== undefined &&
+					(!linuxCheckpoints || recordedListing !== undefined) &&
 					(await linuxImageUnchangedSince(idleContext, marker.imageStamp))) ||
-				(await worktreeMatchesRecordedListing(mountPoint, recordedListingOf(marker), {
+				(await worktreeMatchesRecordedListing(mountPoint, recordedListing, {
 					...(typeof controller.isMounted === "function"
 						? { isMounted: controller.isMounted.bind(controller) }
 						: {}),
@@ -3570,6 +3572,10 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// MAX_STACK_BYTES_PER_FULL_DIFF times a full diff's bytes or more than snapshots.maxDiffBytes (see the bounds
 		// below for where extent maps can't measure).
 		const headLayers = headManifest ? manifestLayers(headManifest) : [];
+		const retryableIoFallback = (error: unknown): undefined => {
+			if (isSnapshotError(error) && error.code === "io" && error.retryable) return undefined;
+			throw error;
+		};
 		let canStack =
 			options.full !== true &&
 			keptCheckpoints &&
@@ -3577,14 +3583,16 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			headManifest !== undefined &&
 			headManifest.base.rawSha256 === baseRef.rawSha256 &&
 			headLayers.length < MAX_STACK_LAYERS_WRITTEN &&
-			(await keptStackParent(stateDir, headCheckpoint, imagePath)) !== undefined;
+			(await keptStackParent(stateDir, headCheckpoint, imagePath).catch(retryableIoFallback)) !== undefined;
 		// The layers under the head stay stored while it is kept (a collection marks its manifest whole), but something
 		// outside Atomic can delete one. Once per grace period a stacked save checks that every chunk of them is still
 		// there, and when one isn't, stores one diff against the base instead of a layer on a stack that can't be
 		// restored. A check that can't reach storage fails the save.
 		let lowerLayersCheckedAt: string | undefined;
 		if (canStack && headCheckpoint !== undefined) {
-			const checkedAt = await keptLowerLayersCheckedAt(stateDir, headCheckpoint, imagePath);
+			const checkedAt = await keptLowerLayersCheckedAt(stateDir, headCheckpoint, imagePath).catch(
+				retryableIoFallback,
+			);
 			const age = checkedAt === undefined ? undefined : Date.now() - checkedAt.getTime();
 			if (age !== undefined && age >= 0 && age < DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) {
 				lowerLayersCheckedAt = checkedAt!.toISOString();
@@ -4098,27 +4106,6 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// stored, taken while detached right before the diff read them. Nothing is recorded when the save diffed a copy
 		// while the image stayed mounted: writes can land between the copy and a later detach.
 		const detachedDigest = "detachedDigest" in quiescedOutcome ? quiescedOutcome.detachedDigest : undefined;
-		// The listing recorded with the generation. With Atomic's own mount on macOS and Windows, a save that detached the
-		// worktree to diff it and mounted it again records the listing of the content it saved, read from the detached
-		// image, which nothing writes (see withQuiescedImage). Otherwise (Linux, a host's controller, or a macOS or Windows
-		// save that diffed a copy of the image while the worktree was mounted: macOS's APFS clone of the mounted image,
-		// Windows' shadow copy of the drive holding the image, or a block clone of the detached image on ReFS or a Dev
-		// Drive, none of which a read of the worktree's files can attach beside it) the listing of the worktree the
-		// snapshot was taken from, read now that it runs again: recorded only
-		// when no entry in it changed since just before `fixedAt`, so it holds nothing written after the copy. It reads
-		// only file metadata, so it runs while the diff is split and uploaded. A release that left the worktree detached
-		// records the listing read just before the detach (see above).
-		const listingRead = "listing" in quiescedOutcome ? quiescedOutcome.listing : undefined;
-		const copiedWhileMounted = "checkpointCopy" in quiescedOutcome && quiescedOutcome.checkpointCopy === true;
-		const listingToRecord: Promise<RecordedListing | undefined> = !liveStillMounted
-			? Promise.resolve(listingBeforeDetach)
-			: fixedAt === undefined
-				? Promise.resolve(undefined)
-				: listingRead !== undefined
-					? recordableListing(listingRead, fixedAt).catch(() => undefined)
-					: (!(usesBuiltInMount && recordsListing(format)) || copiedWhileMounted) && !usesMountHelper
-						? readListingToRecord(mountPoint, fixedAt, { signal: options.signal }).catch(() => undefined)
-						: Promise.resolve(undefined);
 		// A mount helper's copy is read through its descriptor, which has no folder to probe for shared extents: changes
 		// are found by reading the image, which is the expected way here, not a fallback from a folder's limits.
 		const fallbackReason =
@@ -4161,14 +4148,53 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		const diffShowsNoChange = stacked
 			? created.rangeCount === 0 && created.targetSize === created.baseSize
 			: headManifest?.version === 3 && headManifest.diff.rawBdiffSha256 === rawBdiffSha256;
-		if (
+		const isUnchangedFastPath = Boolean(
 			headState &&
-			headManifest &&
-			attestation === undefined &&
-			memoryToSave === undefined &&
-			headManifest.base.rawSha256 === baseRef.rawSha256 &&
-			diffShowsNoChange
-		) {
+				headManifest &&
+				attestation === undefined &&
+				memoryToSave === undefined &&
+				headManifest.base.rawSha256 === baseRef.rawSha256 &&
+				diffShowsNoChange,
+		);
+		// On Linux with Atomic's own mount on a verified reflink/metadata-only filesystem (XFS reflink=1 or btrfs), a
+		// publishing save that already holds a sealed same-device checkpoint clone promotes that clone as the head's
+		// `idle` and `parent` reference right after publish (`keepCheckpointClone`), and subsequent `head`, `save`, and
+		// `restore` checks compare extent maps against it directly instead of walking the worktree's files. Skip the
+		// file-listing walk there; keep it on non-reflink filesystems (where extent measurement is unsupported), when
+		// staging/sealing failed, on the unchanged fast-path (which discards `stagedCheckpoint`), and for SDK controllers.
+		const skipLinuxSaveListingWalk =
+			linuxCheckpoints &&
+			format === "xfs-raw" &&
+			liveStillMounted &&
+			!releaseMount &&
+			!isUnchangedFastPath &&
+			"reflinkCopyMeasurable" in quiescedOutcome &&
+			quiescedOutcome.reflinkCopyMeasurable === true &&
+			stagedCheckpoint !== undefined &&
+			cleanImageStamp !== undefined &&
+			String(stagedCheckpoint.witness.dev) === cleanImageStamp.dev;
+		// The listing recorded with the generation. With Atomic's own mount on macOS and Windows, a save that detached the
+		// worktree to diff it and mounted it again records the listing of the content it saved, read from the detached
+		// image, which nothing writes (see withQuiescedImage). Otherwise (non-reflink Linux, a host's controller, or a
+		// macOS or Windows save that diffed a copy of the image while the worktree was mounted: macOS's APFS clone of the
+		// mounted image, Windows' shadow copy of the drive holding the image, or a block clone of the detached image on
+		// ReFS or a Dev Drive, none of which a read of the worktree's files can attach beside it) the listing of the
+		// worktree the snapshot was taken from, read now that it runs again: recorded only when no entry in it changed
+		// since just before `fixedAt`, so it holds nothing written after the copy. It reads only file metadata, so it runs
+		// while the diff is split and uploaded. A release that left the worktree detached records the listing read just
+		// before the detach (see above).
+		const listingRead = "listing" in quiescedOutcome ? quiescedOutcome.listing : undefined;
+		const copiedWhileMounted = "checkpointCopy" in quiescedOutcome && quiescedOutcome.checkpointCopy === true;
+		const listingToRecord: Promise<RecordedListing | undefined> = !liveStillMounted
+			? Promise.resolve(listingBeforeDetach)
+			: fixedAt === undefined || skipLinuxSaveListingWalk
+				? Promise.resolve(undefined)
+				: listingRead !== undefined
+					? recordableListing(listingRead, fixedAt).catch(() => undefined)
+					: (!(usesBuiltInMount && recordsListing(format)) || copiedWhileMounted) && !usesMountHelper
+						? readListingToRecord(mountPoint, fixedAt, { signal: options.signal }).catch(() => undefined)
+						: Promise.resolve(undefined);
+		if (isUnchangedFastPath && headState && headManifest) {
 			const liveHead = await store.getHead(chain, { signal: options.signal });
 			if (!liveHead) {
 				throw new SnapshotError({
@@ -4222,6 +4248,24 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						savedWhileMounted: liveStillMounted && !releaseMount,
 						...(detachedDigest !== undefined ? { imageDigest: detachedDigest } : {}),
 					});
+					if (
+						stagedCheckpoint !== undefined &&
+						headCheckpoint !== undefined &&
+						localMarker.chain === chain &&
+						localMarker.generation === headCheckpoint.generation &&
+						localMarker.snapshotId === headCheckpoint.snapshotId &&
+						resolve(localMarker.imagePath) === imagePath
+					) {
+						const staged = stagedCheckpoint;
+						try {
+							await keepCheckpointClone(stateDir, staged, headCheckpoint, imagePath, lowerLayersCheckedAt);
+							stagedCheckpoint = undefined;
+						} catch {
+							stagedCheckpoint = undefined;
+							await discardCheckpointClone(staged.path);
+							await forgetCheckpointClones(stateDir);
+						}
+					}
 				}
 				const detached =
 					releaseMount && liveStillMounted
@@ -4744,7 +4788,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		await registerMountBinding(config.imageDir, mountPoint, worktreeId, config);
 		// Only now, with the head published, does this save's copy become the one the next save diffs against. One diff
 		// against the base needs no other layer; a layer needs those its parent's check found.
-		const layersCheckedAt = stacked && lowerLayersCheckedAt !== undefined ? lowerLayersCheckedAt : createdAt;
+		const layersCheckedAt = stacked ? lowerLayersCheckedAt : createdAt;
 		if (stagedCheckpoint !== undefined) {
 			const staged = stagedCheckpoint;
 			try {
@@ -4773,7 +4817,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						: {}),
 					basePath: localBasePath,
 					baseRawSha256: baseRef.rawSha256,
-					lowerLayersCheckedAt: layersCheckedAt,
+					...(layersCheckedAt !== undefined ? { lowerLayersCheckedAt: layersCheckedAt } : {}),
 					...(options.signal ? { signal: options.signal } : {}),
 				})
 			: undefined;

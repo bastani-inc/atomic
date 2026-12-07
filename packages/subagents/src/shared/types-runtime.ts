@@ -114,15 +114,24 @@ function normalizeTopLevelParallelValue(value: unknown): number | undefined {
 }
 
 export function resolveTopLevelParallelMaxTasks(value: unknown): number {
-	return normalizeTopLevelParallelValue(value) ?? MAX_PARALLEL_TASKS;
+	return normalizeTopLevelParallelValue(value) ?? Number.POSITIVE_INFINITY;
 }
 
 export function resolveTopLevelParallelConcurrency(override: unknown, configValue: unknown): number {
-	return normalizeTopLevelParallelValue(override) ?? normalizeTopLevelParallelValue(configValue) ?? MAX_CONCURRENCY;
+	return (
+		normalizeTopLevelParallelValue(override) ??
+		normalizeTopLevelParallelValue(configValue) ??
+		Number.POSITIVE_INFINITY
+	);
 }
 
 export function resolveTopLevelParallelRunningCapacity(value: unknown): number {
 	return normalizeTopLevelParallelValue(value) ?? DEFAULT_RUNNING_CAPACITY;
+}
+
+/** Explicit `parallel.runningCapacity` when configured; undefined lets automatic machine-bounded admission apply. */
+export function resolveExplicitTopLevelParallelRunningCapacity(value: unknown): number | undefined {
+	return normalizeTopLevelParallelValue(value);
 }
 
 // ============================================================================

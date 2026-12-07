@@ -157,7 +157,7 @@ import {
 	stateSeqsBefore,
 	transcriptBranchSpan,
 } from "./session-resume.js";
-import { SqlSessionSearchIndex, yieldTurn } from "./session-search-index.js";
+import { isSearchQueryShapeError, SqlSessionSearchIndex, yieldTurn } from "./session-search-index.js";
 import {
 	applySessionSummaryEntries,
 	isBetterMostRecentCandidate,
@@ -4635,33 +4635,45 @@ $grant$`);
 			this.assertListing(query);
 			return rows[0] === undefined || Number(rows[0].other) > 0 ? undefined : rows;
 		};
-		let after = query.after;
-		if (filter !== undefined && after === undefined && offset > 0) {
-			// A page that may pass over sessions starts after a position: the session before the place asked for.
-			const before = await read(
-				sessionPageStatement(this.dialect, this.tables, { ...base, offset: offset - 1, limit: 1 }),
-			);
-			if (before === undefined) return undefined;
-			const row = before[0]!;
-			if (row.kept_id === null) return { total: Number(row.total), start: offset, items: [], end: offset };
-			after = { modifiedAt: row.kept_modified!, createdAt: row.kept_created!, id: row.kept_id };
-		}
-		const rows = await read(
-			filter === undefined
-				? sessionPageStatement(this.dialect, this.tables, {
-						...base,
-						...(after === undefined ? { offset } : { after }),
-						limit,
-						...(query.summaries === true ? { columns: LISTING_SELECT_COLUMNS } : {}),
-					})
-				: sessionMatchPageStatement(this.dialect, this.tables, {
+		let matched = filter !== undefined;
+		let rows: readonly SessionPageRow[] | undefined;
+		if (matched) {
+			try {
+				let after = query.after;
+				if (after === undefined && offset > 0) {
+					// A page that may pass over sessions starts after a position: the session before the place asked for.
+					const before = await read(
+						sessionPageStatement(this.dialect, this.tables, { ...base, offset: offset - 1, limit: 1 }),
+					);
+					if (before === undefined) return undefined;
+					const row = before[0]!;
+					if (row.kept_id === null) return { total: Number(row.total), start: offset, items: [], end: offset };
+					after = { modifiedAt: row.kept_modified!, createdAt: row.kept_created!, id: row.kept_id };
+				}
+				rows = await read(
+					sessionMatchPageStatement(this.dialect, this.tables, {
 						...base,
 						...(after === undefined ? {} : { after }),
 						limit,
-						filter,
+						filter: filter!,
 						...(query.summaries === true ? { columns: LISTING_SELECT_COLUMNS } : {}),
 					}),
-		);
+				);
+			} catch (error) {
+				if (query.signal?.aborted || !isSearchQueryShapeError(error)) throw error;
+				matched = false;
+			}
+		}
+		if (!matched) {
+			rows = await read(
+				sessionPageStatement(this.dialect, this.tables, {
+					...base,
+					...(query.after === undefined ? { offset } : { after: query.after }),
+					limit,
+					...(query.summaries === true ? { columns: LISTING_SELECT_COLUMNS } : {}),
+				}),
+			);
+		}
 		if (rows === undefined) return undefined;
 		const head = rows[0]!;
 		const start = Number(head.start);
@@ -4671,7 +4683,7 @@ $grant$`);
 			items.push({
 				position: { modifiedAt: row.kept_modified!, createdAt: row.kept_created!, id: row.kept_id },
 				place: start + Number(row.n) - 1,
-				...(query.match === undefined ? {} : { indexed: filter !== undefined && Number(row.covered) === 1 }),
+				...(query.match === undefined ? {} : { indexed: matched && Number(row.covered) === 1 }),
 				...(query.summaries === true
 					? { summary: summaryFromRow({ ...(row as unknown as ListingRow), search_texts_json: "[]" }) }
 					: {}),
@@ -4679,11 +4691,17 @@ $grant$`);
 		}
 		// The first kept session the page did not return starts the next page: every session before it was returned
 		// or ruled out.
-		const following = filter === undefined ? undefined : rows.filter((row) => row.n !== null)[limit];
+		const following = !matched ? undefined : rows.filter((row) => row.n !== null)[limit];
 		const end = following === undefined ? start + Number(head.walked) : start + Number(following.n) - 1;
 		const last: SessionPagePosition | undefined =
 			following !== undefined
-				? { modifiedAt: following.before_modified!, createdAt: following.before_created!, id: following.before_id! }
+				? following.before_id === null
+					? undefined
+					: {
+							modifiedAt: following.before_modified!,
+							createdAt: following.before_created!,
+							id: following.before_id,
+						}
 				: head.last_id === null
 					? undefined
 					: { modifiedAt: head.last_modified!, createdAt: head.last_created!, id: head.last_id };
@@ -4708,7 +4726,13 @@ $grant$`);
 			sessionIds,
 			index.sessionFilter(match.anyOf, match.format),
 		);
-		const rows = await database.all<SessionMatchRow>(statement.sql, ...statement.params);
+		let rows: readonly SessionMatchRow[];
+		try {
+			rows = await database.all<SessionMatchRow>(statement.sql, ...statement.params);
+		} catch (error) {
+			if (!signal?.aborted && isSearchQueryShapeError(error)) return undefined;
+			throw error;
+		}
 		signal?.throwIfAborted();
 		return new Map(
 			rows.map((row) => [row.id, { mayMatch: Number(row.kept) === 1, indexed: Number(row.covered) === 1 }]),

@@ -11,7 +11,7 @@ If you only need to add chat or compactor models for an API Atomic already suppo
 ## Before you begin
 
 - Install Atomic (see [Installation](/getting-started/installation)).
-- Create an extension file under `~/.atomic/agent/extensions/<name>/` or `.atomic/extensions/`, or prepare an inline SDK `extensionFactories` function (see [Author extensions](/extensions/authoring)).
+- Create an extension file under `~/.atomic/agent/extensions/EXTENSION_NAME/` or `.atomic/extensions/`, or prepare an inline SDK `extensionFactories` function (see [Author extensions](/extensions/authoring)).
 
 ## Choose the right approach
 

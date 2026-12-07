@@ -484,7 +484,7 @@ Keep these runtime characteristics in mind:
 - Stack traces use QuickJS frames (`at f (codemode.js:2:31)`), prefixed with `Name: message` like V8. Line numbers match the script (column numbers on line 1 shift by the async wrapper prefix).
 - QuickJS is an interpreter: glue code and result filtering run fast, while heavy CPU computation is slower than in V8.
 
-## Troubleshooting
+## Troubleshoot `@bastani/atomic-codemode` {#troubleshooting}
 
 The following table lists common sandbox failures and fixes:
 

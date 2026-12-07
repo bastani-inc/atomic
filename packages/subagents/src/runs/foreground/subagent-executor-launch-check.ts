@@ -13,7 +13,7 @@ import {
 } from "./subagent-executor-parallel.js";
 import { singleOutputSetupError } from "./subagent-executor-single.js";
 import type { ResolvedExecutorDeps, SubagentParamsLike, TaskParam } from "./subagent-executor-types.js";
-import { launchDirectoryError } from "./subagent-executor-worktree.js";
+import { checkNamedWorktreeTargetLimit, launchDirectoryError } from "./subagent-executor-worktree.js";
 
 /**
  * The error a launch fails with on its own before any child starts, from the same checks its own run makes: its
@@ -33,9 +33,14 @@ export async function launchSetupError(
 		params.cwd === undefined ? params : { ...params, cwd: resolveRequestedCwd(ctx.cwd, params.cwd) };
 	const directoryError = await launchDirectoryError(launchParams, ctx.cwd);
 	if (directoryError) return directoryError;
-	const normalized = normalizeRepeatedParallelCounts(launchParams);
+	const normalized = normalizeRepeatedParallelCounts(
+		launchParams,
+		resolveTopLevelParallelMaxTasks(deps.config.parallel?.maxTasks),
+	);
 	if (normalized.error) return normalized.error;
 	const launch = normalized.params!;
+	const namedWorktreeLimitError = await checkNamedWorktreeTargetLimit(launch, ctx.cwd);
+	if (namedWorktreeLimitError) return namedWorktreeLimitError;
 	const effectiveCwd = launch.cwd ?? ctx.cwd;
 	const scope = resolveExecutionAgentScope(launch.agentScope);
 	const { agents } = await deps.discoverAgents(effectiveCwd, scope, contextAgentDiscoveryOptions(ctx));
@@ -61,6 +66,6 @@ export async function launchSetupError(
 		paramsCwd: effectiveCwd,
 		ctxCwd: ctx.cwd,
 		worktreeSetup: undefined,
-		unresolvedCwd: preparedTasks ? undefined : (task) => Boolean(launch.worktree || task.worktree),
+		unresolvedCwd: preparedTasks ? undefined : (task) => launch.worktree === true || Boolean(task.worktree),
 	});
 }

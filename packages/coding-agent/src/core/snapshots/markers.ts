@@ -13,9 +13,10 @@ import { constants as fsConstants } from "node:fs";
 import { lstat, open, readdir, readFile, readlink, realpath, rename, rm, rmdir, unlink } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { sleepFor } from "@bastani/atomic-timers";
 import type { BackingFileStatStamp } from "./image-platform.js";
 import { assertPrivateStateFolder, ensurePrivateStateFolder } from "./private-state.js";
-import { type BlockdiffActiveEngine, SnapshotError, type WorktreeImageFormat } from "./types.js";
+import { type BlockdiffActiveEngine, isSnapshotError, SnapshotError, type WorktreeImageFormat } from "./types.js";
 import { type ClockReading, isClockReading, type RecordedListing } from "./worktree-changes.js";
 
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/u;
@@ -172,6 +173,51 @@ interface MountsIndexFile {
 	readonly byMountPoint: Record<string, string>;
 }
 
+/** Transient Windows file-sharing errnos reported while another program (e.g. an AV/EDR scan or indexer) holds a file. */
+const WINDOWS_SHARING_ERROR_CODES: ReadonlySet<string> = new Set(["EPERM", "EBUSY", "EACCES"]);
+/** Backoff delays (~2 s total across 8 attempts) for retrying transient Windows sharing refusals on marker/copy files. */
+const WINDOWS_SHARING_RETRY_DELAYS_MS: readonly number[] = [15, 30, 60, 120, 250, 500, 1000];
+
+function windowsSharingErrorCode(error: unknown): string | undefined {
+	if (process.platform !== "win32") return undefined;
+	const code = (error as NodeJS.ErrnoException | undefined)?.code;
+	return typeof code === "string" && WINDOWS_SHARING_ERROR_CODES.has(code) ? code : undefined;
+}
+
+/**
+ * Retries `operation` briefly on Windows when another program temporarily holds `filePath` open (`EPERM`, `EBUSY`, or
+ * `EACCES`). On exhaustion, throws a retryable `SnapshotError` (`code: "io"`) instead of letting callers misreport the
+ * refusal as a missing file or binding. Elsewhere, and on any other error, `operation` runs once and rethrows verbatim.
+ */
+export async function retryWindowsSharingError<T>(
+	operation: () => Promise<T>,
+	filePath: string,
+	action: string,
+	signal?: AbortSignal,
+): Promise<T> {
+	for (let attempt = 0; ; attempt += 1) {
+		signal?.throwIfAborted();
+		try {
+			return await operation();
+		} catch (error) {
+			const code = windowsSharingErrorCode(error);
+			if (code === undefined) throw error;
+			const delay = WINDOWS_SHARING_RETRY_DELAYS_MS[attempt];
+			if (delay === undefined) {
+				throw new SnapshotError({
+					code: "io",
+					message:
+						`Windows didn't let Atomic ${action} "${filePath}" (${code}): another program kept it open ` +
+						`for more than 2 seconds. Run the command again.`,
+					retryable: true,
+					cause: error,
+				});
+			}
+			await sleepFor(delay, signal ? { signal } : undefined);
+		}
+	}
+}
+
 async function writeJsonAtomic(filePath: string, payload: unknown): Promise<void> {
 	await ensurePrivateStateFolder(dirname(filePath));
 	const tmp = join(dirname(filePath), `.atomic-marker-${await tempOwnerName()}-${randomUUID()}.tmp`);
@@ -187,7 +233,7 @@ async function writeJsonAtomic(filePath: string, payload: unknown): Promise<void
 	}
 	await handle.close();
 	try {
-		await rename(tmp, filePath);
+		await retryWindowsSharingError(() => rename(tmp, filePath), filePath, "replace");
 	} catch (error) {
 		// What didn't take its place goes: it may hold a secret, such as a disk's attachment token.
 		await unlink(tmp).catch(() => {});
@@ -333,10 +379,10 @@ function isValidCloneFileStamp(stamp: unknown): stamp is CheckpointCloneFileStam
 
 export async function readCheckpointBinding(stateDir: string): Promise<CheckpointCloneBinding | undefined> {
 	if (!(await assertPrivateMarkerFolders(stateDir))) return undefined;
+	const bindingPath = join(stateDir, CHECKPOINT_BINDING_FILENAME);
 	try {
-		const parsed = JSON.parse(
-			await readFile(join(stateDir, CHECKPOINT_BINDING_FILENAME), "utf8"),
-		) as Partial<CheckpointCloneBinding>;
+		const raw = await retryWindowsSharingError(() => readFile(bindingPath, "utf8"), bindingPath, "read");
+		const parsed = JSON.parse(raw) as Partial<CheckpointCloneBinding>;
 		const image = parsed.image as Partial<CheckpointCloneBinding["image"]> | undefined;
 		const cloneName = (name: unknown) =>
 			name === undefined || (typeof name === "string" && CHECKPOINT_CLONE_FILE_PATTERN.test(name));
@@ -359,7 +405,8 @@ export async function readCheckpointBinding(stateDir: string): Promise<Checkpoin
 			return parsed as CheckpointCloneBinding;
 		}
 		return undefined;
-	} catch {
+	} catch (error) {
+		if (isSnapshotError(error)) throw error;
 		return undefined;
 	}
 }
