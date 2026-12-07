@@ -59,7 +59,7 @@
 
 - ⚡ A 1 to 1.5 hour reduction in manual verification per task compared to traditional coding agents, not including time saved from fewer follow-up fixes and reverts
 - 🔀 ~95% merge rate on Atomic-generated PRs, with reduced follow-ups and a 0% revert rate
-- 🛡️ Production incidents caught that CI did not cover
+- 🛡️ Production incidents caught that CI didn't cover
 
 <!-- feature-wall:featured:start -->
 
@@ -372,7 +372,9 @@ If you already have agent skills, point Atomic at their directories or copy them
 
 You can also [run a skill as a workflow](./packages/coding-agent/docs/skills.md#skills-as-workflows) by describing its inputs, parallel steps, and required checks. If you have an earlier Atomic workflow definition, [ask Atomic to convert it into a skill](./packages/coding-agent/docs/orchestration/migrating-workflows.md); the original stays untouched.
 
-### Migrating from another coding agent
+<a id="migrating-from-another-coding-agent"></a>
+
+### Migrate from another coding agent
 
 Atomic publishes an agent-readable **[`llms.txt`](https://docs.bastani.ai/llms.txt)**. Ask your coding agent to run the following prompt:
 

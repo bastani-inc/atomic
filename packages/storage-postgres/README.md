@@ -160,7 +160,7 @@ Configure Azure PostgreSQL services with the following connection and extension 
 
 For PostgreSQL 16 or newer on flexible server, configure these settings:
 
-- Connect to `<server>.postgres.database.azure.com`. Port `5432` reaches PostgreSQL directly; port `6432` reaches the built-in PgBouncer when `pgbouncer.enabled` is turned on (General Purpose and Memory Optimized tiers; Burstable tiers do not include PgBouncer). When using port `6432`, set `listenUrl` to port `5432` so wake-ups stay enabled.
+- Connect to `<server>.postgres.database.azure.com`. Port `5432` reaches PostgreSQL directly; port `6432` reaches the built-in PgBouncer when `pgbouncer.enabled` is turned on (General Purpose and Memory Optimized tiers; Burstable tiers don't include PgBouncer). When using port `6432`, set `listenUrl` to port `5432` so wake-ups stay enabled.
 - Azure certificates chain to CAs trusted by Node.js, so no extra TLS parameter is required.
 - The administrator belongs to `azure_pg_admin` rather than superuser; the owner and runtime role setup in [Set up the database](https://docs.bastani.ai/storage/postgres#set-up-the-database) works without changes.
 - Add `PG_TRGM` to the `azure.extensions` server parameter before running `atomic storage migrate`. Without `pg_trgm`, session history search scans sessions page by page.
@@ -170,7 +170,7 @@ For PostgreSQL 16 or newer on flexible server, configure these settings:
 
 For PostgreSQL 17 on HorizonDB (preview), configure these settings:
 
-- Use the read/write endpoint `<cluster>.rw.<id>.<region>.horizondb.azure.com` on port `5432`. Atomic writes on every connection and cannot use the read-only endpoint. Wake-ups arrive on the read/write endpoint.
+- Use the read/write endpoint `<cluster>.rw.<id>.<region>.horizondb.azure.com` on port `5432`. Atomic writes on every connection and can't use the read-only endpoint. Wake-ups arrive on the read/write endpoint.
 - TLS is required and chains to CAs trusted by Node.js, so no extra TLS parameter is needed.
 - The administrator belongs to `azure_pg_admin`, using the same owner and runtime role setup as flexible server.
 - Add `pg_trgm` to `azure.extensions` in the compute pool's parameter group.
@@ -233,7 +233,7 @@ Replace the following:
 
 - `CLOUD_IDENTITY`: The database role name bound to your cloud workload identity.
 
-Cloud-specific role setup:
+Use the following provider-specific steps to create the database role:
 
 **Azure Database for PostgreSQL (flexible server):** Enable Microsoft Entra authentication. Connected to the `postgres` database as the Entra administrator, create a role matching the managed identity name and grant database access:
 
@@ -336,7 +336,9 @@ The package also exports the following SDK options and helpers:
 
 The package ships plain ECMAScript modules (ESM) JavaScript with TypeScript declarations and works directly in supported Node.js versions without a TypeScript loader. For full SDK recipes, store ownership rules, and error handling, see [SDK session storage](https://docs.bastani.ai/sdk/storage) and [`@bastani/atomic-storage-postgres`](https://docs.bastani.ai/libraries/storage-postgres).
 
-## Troubleshooting
+<a id="troubleshooting"></a>
+
+## Troubleshoot PostgreSQL errors
 
 Use these checks to diagnose common connection and permission errors:
 

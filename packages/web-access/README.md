@@ -49,16 +49,25 @@ web_search({ query: "TypeScript 5.8 release notes" })
 fetch_content({ urls: ["https://docs.example.com/guide"] })
 
 // Ask DeepWiki about a public GitHub repository
-code_search({ repoName: "facebook/react", query: "How does useEffect cleanup work?" })
+code_search({
+  repoName: "facebook/react",
+  query: "How does useEffect cleanup work?",
+})
 
 // Clone a GitHub repository
 fetch_content({ urls: ["https://github.com/owner/repo"] })
 
 // Analyze a YouTube video
-fetch_content({ urls: ["https://youtube.com/watch?v=abc"], prompt: "What libraries are shown?" })
+fetch_content({
+  urls: ["https://youtube.com/watch?v=abc"],
+  prompt: "What libraries are shown?",
+})
 
 // Analyze a local screen recording
-fetch_content({ urls: ["/path/to/recording.mp4"], prompt: "What error appears on screen?" })
+fetch_content({
+  urls: ["/path/to/recording.mp4"],
+  prompt: "What error appears on screen?",
+})
 ```
 
 ## Tools
@@ -98,8 +107,15 @@ Ask questions about code, architecture, and APIs in a public GitHub repository t
 The following examples query two public repositories:
 
 ```typescript
-code_search({ repoName: "facebook/react", query: "How does useEffect cleanup work?" })
-code_search({ repoName: "expressjs/express", query: "How is middleware error handling implemented?", maxTokens: 10000 })
+code_search({
+  repoName: "facebook/react",
+  query: "How does useEffect cleanup work?",
+})
+code_search({
+  repoName: "expressjs/express",
+  query: "How is middleware error handling implemented?",
+  maxTokens: 10000,
+})
 ```
 
 The following table describes the `code_search` parameters:
@@ -122,11 +138,23 @@ The following examples fetch webpages, a GitHub repository, and YouTube and loca
 
 ```typescript
 fetch_content({ urls: ["https://example.com/article"] })
-fetch_content({ urls: ["https://example.com/one", "https://example.com/two"] })
+fetch_content({
+  urls: ["https://example.com/one", "https://example.com/two"],
+})
 fetch_content({ urls: ["https://github.com/owner/repo"] })
-fetch_content({ urls: ["https://youtube.com/watch?v=abc"], prompt: "What libraries are shown?" })
-fetch_content({ urls: ["/path/to/recording.mp4"], prompt: "What error appears on screen?" })
-fetch_content({ urls: ["https://youtube.com/watch?v=abc"], timestamp: "23:41-25:00", frames: 4 })
+fetch_content({
+  urls: ["https://youtube.com/watch?v=abc"],
+  prompt: "What libraries are shown?",
+})
+fetch_content({
+  urls: ["/path/to/recording.mp4"],
+  prompt: "What error appears on screen?",
+})
+fetch_content({
+  urls: ["https://youtube.com/watch?v=abc"],
+  timestamp: "23:41-25:00",
+  frames: 4,
+})
 ```
 
 The following table describes the `fetch_content` parameters:
@@ -188,10 +216,24 @@ Fallback order is Gemini API (Files API upload), then Gemini Web when browser co
 Pass `timestamp`, `frames`, or both on a YouTube URL or local video file to extract frames as images:
 
 ```typescript
-fetch_content({ urls: ["https://youtube.com/watch?v=abc"], timestamp: "23:41" })
-fetch_content({ urls: ["https://youtube.com/watch?v=abc"], timestamp: "23:41-25:00" })
-fetch_content({ urls: ["https://youtube.com/watch?v=abc"], timestamp: "23:41-25:00", frames: 3 })
-fetch_content({ urls: ["https://youtube.com/watch?v=abc"], timestamp: "23:41", frames: 5 })
+fetch_content({
+  urls: ["https://youtube.com/watch?v=abc"],
+  timestamp: "23:41",
+})
+fetch_content({
+  urls: ["https://youtube.com/watch?v=abc"],
+  timestamp: "23:41-25:00",
+})
+fetch_content({
+  urls: ["https://youtube.com/watch?v=abc"],
+  timestamp: "23:41-25:00",
+  frames: 3,
+})
+fetch_content({
+  urls: ["https://youtube.com/watch?v=abc"],
+  timestamp: "23:41",
+  frames: 5,
+})
 fetch_content({ urls: ["/path/to/recording.mp4"], frames: 6 })
 ```
 
@@ -355,7 +397,11 @@ Most config file edits require restarting Atomic to take effect (switching the p
 
 Perplexity requests are rate-limited on the client to 10 requests per minute. `fetch_content` runs up to three concurrent fetches with a 30-second timeout per URL.
 
-## Troubleshooting
+<a id="troubleshooting"></a>
+
+## Troubleshoot web access
+
+Use these checks when web search, video analysis, or repository cloning fails:
 
 - **Video frame extraction fails:** Confirm `ffmpeg` is on your `PATH`, plus `yt-dlp` for YouTube URLs.
 - **Local video rejected for size:** Increase `video.maxSizeMB` in `~/.atomic/web-search.json` (default `50` MB) or trim the clip.
@@ -363,6 +409,8 @@ Perplexity requests are rate-limited on the client to 10 requests per minute. `f
 - **Private GitHub repository fails to clone:** Authenticate the `gh` CLI (`gh auth login`) so local clones can access private repos.
 
 ## Limitations
+
+Web access has the following limitations:
 
 - Chromium cookie extraction for Gemini Web is opt-in through `allowBrowserCookies: true` or `ATOMIC_ALLOW_BROWSER_COOKIES=1`. On macOS, enabling it can trigger a Keychain dialog. On Linux, Atomic uses `secret-tool` when available and falls back to Chromium's default password otherwise.
 - Private or age-restricted YouTube videos can fail on every extraction path.
