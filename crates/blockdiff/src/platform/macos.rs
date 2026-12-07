@@ -515,6 +515,15 @@ fn shares_a_block(target: &[Extent], base: &[Extent], limit: u64) -> bool {
 	false
 }
 
+fn io_path_error(context: &str, path: &Path, err: io::Error) -> BlockdiffError {
+	let mut message = String::with_capacity(context.len() + 3);
+	message.push_str(context);
+	message.push_str(" '");
+	message.push_str(&path.to_string_lossy());
+	message.push('\'');
+	BlockdiffError::io(message, err)
+}
+
 /// Reads every region the diff leaves out without either file mapping it (see `unmapped_skipped_regions`) in both
 /// files, and refuses the metadata path when any byte there isn't zero: a restore keeps the base's bytes there, so a
 /// hole either file misreports would otherwise go unnoticed. APFS has reported freshly written data as a hole before
@@ -532,9 +541,9 @@ fn check_skipped_holes_read_zero(
 			let mut offset = start;
 			while offset < end {
 				let want = (end - offset).min(COPY_CHUNK as u64) as usize;
-				file.read_exact_at(&mut buf[..want], offset).map_err(|err| {
-					BlockdiffError::io(format!("Failed to read '{}'", path.display()), err)
-				})?;
+				file
+					.read_exact_at(&mut buf[..want], offset)
+					.map_err(|err| io_path_error("Failed to read", path, err))?;
 				if buf[..want].iter().any(|&byte| byte != 0) {
 					return Err(BlockdiffError::UnsafeFileState {
 						offset,
@@ -571,9 +580,10 @@ pub fn clone_base_for_apply(
 		Err(BlockdiffError::Unsupported { .. }) => return Ok(None),
 		Err(err) => return Err(err),
 	};
-	let actual = temp.file().metadata().map_err(|err| {
-		BlockdiffError::io(format!("Failed to stat clone of '{}'", base_path.display()), err)
-	})?;
+	let actual = temp
+		.file()
+		.metadata()
+		.map_err(|err| io_path_error("Failed to stat clone of", base_path, err))?;
 	if actual.len() != expected_size {
 		return Err(BlockdiffError::BaseSizeMismatch {
 			expected: expected_size,
@@ -959,5 +969,12 @@ mod tests {
 				.to_string_lossy()
 				.ends_with(".tmp"))
 		);
+	}
+
+	#[test]
+	fn io_path_error_formats_path_identically_to_display() {
+		let path = Path::new("/tmp/base image.img");
+		let err = io_path_error("Failed to stat clone of", path, io::Error::other("boom"));
+		assert_eq!(err.to_string(), "Failed to stat clone of '/tmp/base image.img': boom");
 	}
 }

@@ -1232,6 +1232,14 @@ mod tests {
 		assert_eq!(problem(&with(vec![unknown.clone()])), Some(FolderProblem::AclGrant(unknown)));
 		// With an access ACL, the group bits show its mask: the owning group's own entry decides.
 		assert_eq!(problem(&with(vec![])), None);
+		let (described, fix) = FolderProblem::AclGrant(AclGrant {
+			who: AclAccount::User(65534),
+			rights: "write".to_string(),
+			remove: "setfacl -x u:65534".to_string(),
+		})
+		.describe(Path::new("/tmp/out"));
+		assert_eq!(described, "has an access control entry giving user 65534 write");
+		assert_eq!(fix, "Fix it with: setfacl -x u:65534 /tmp/out, or choose another folder");
 	}
 
 	#[cfg(target_os = "linux")]
@@ -1344,7 +1352,7 @@ mod tests {
 		assert_eq!(folder, std::fs::canonicalize(&shared).unwrap());
 		assert!(
 			problem.contains("can be changed by other accounts (mode 0777) and isn't sticky"),
-			"{problem}"
+			"expected world-writable non-sticky refusal message"
 		);
 		let message =
 			crate::atomic_file::TempOutput::create_named_next_to(&own.join("out.img"), "apply")
@@ -1353,7 +1361,7 @@ mod tests {
 				.to_string();
 		assert!(
 			message.contains(&format!("Fix it with: chmod o-w {}", folder.display())),
-			"{message}"
+			"expected chmod o-w fix guidance"
 		);
 		assert_eq!(std::fs::read_dir(&own).unwrap().count(), 0);
 		// Through a link, the folder's real path is checked.
@@ -1369,7 +1377,10 @@ mod tests {
 		let folder = scratch.folder("project", 0o775);
 		let (at, problem) = refusal(&folder.join("out.img")).expect("refused");
 		assert_eq!(at, std::fs::canonicalize(&folder).unwrap());
-		assert!(problem.starts_with("is group-writable and not sticky"), "{problem}");
+		assert!(
+			problem.starts_with("is group-writable and not sticky"),
+			"expected group-writable non-sticky refusal message"
+		);
 		let sticky = scratch.folder("sticky", 0o1775);
 		assert_eq!(refusal(&sticky.join("out.img")), None);
 	}
@@ -1414,7 +1425,10 @@ mod tests {
 		}
 		let (at, problem) = refusal(&folder.join("out.img")).expect("refused");
 		assert_eq!(at, std::fs::canonicalize(&folder).unwrap());
-		assert!(problem.contains("has an access control entry giving user 65534 write"), "{problem}");
+		assert!(
+			problem.contains("has an access control entry giving user 65534 write"),
+			"expected Linux ACL user write refusal message"
+		);
 		let message =
 			crate::atomic_file::TempOutput::create_named_next_to(&folder.join("out.img"), "apply")
 				.err()
@@ -1422,7 +1436,7 @@ mod tests {
 				.to_string();
 		assert!(
 			message.contains(&format!("Fix it with: setfacl -x u:65534 {}", at.display())),
-			"{message}"
+			"expected setfacl fix guidance"
 		);
 	}
 
@@ -1440,14 +1454,20 @@ mod tests {
 		assert!(added.success());
 		let (at, problem) = refusal(&folder.join("out.img")).expect("refused");
 		assert_eq!(at, std::fs::canonicalize(&folder).unwrap());
-		assert!(problem.contains("has an access control entry giving user "), "{problem}");
-		assert!(problem.ends_with("add_file,delete_child"), "{problem}");
+		assert!(
+			problem.contains("has an access control entry giving user "),
+			"expected macOS ACL user refusal message"
+		);
+		assert!(problem.ends_with("add_file,delete_child"), "expected macOS ACL rights suffix");
 		let message =
 			crate::atomic_file::TempOutput::create_named_next_to(&folder.join("out.img"), "apply")
 				.err()
 				.expect("refused")
 				.to_string();
-		assert!(message.contains(&format!("Fix it with: chmod -a# 0 {}", at.display())), "{message}");
+		assert!(
+			message.contains(&format!("Fix it with: chmod -a# 0 {}", at.display())),
+			"expected macOS chmod -a# fix guidance"
+		);
 		// A deny entry, as macOS puts on home folders, gives nothing.
 		let denied = scratch.folder("denied", 0o700);
 		std::process::Command::new("/bin/chmod")
@@ -1498,7 +1518,10 @@ mod tests {
 			match refused {
 				BlockdiffError::UnsafeOutputFolder { folder, problem, .. } => {
 					assert_eq!(folder, real, "{replacement}");
-					assert!(problem.starts_with("is not a folder"), "{replacement}: {problem}");
+					assert!(
+						problem.starts_with("is not a folder"),
+						"expected non-folder refusal for {replacement}"
+					);
 				},
 				other => panic!("{replacement}: {other}"),
 			}
@@ -1530,7 +1553,7 @@ mod tests {
 		assert_eq!(folder, Path::new("/proc"));
 		assert!(
 			problem.starts_with("is on a file system Atomic doesn't know to be a local disk"),
-			"{problem}"
+			"expected unknown local-disk filesystem refusal"
 		);
 	}
 
@@ -1555,7 +1578,7 @@ mod tests {
 		// devfs, refused through the native check.
 		let (folder, problem) = refusal(Path::new("/dev/out.img")).expect("refused");
 		assert_eq!(folder, Path::new("/dev"));
-		assert!(problem.contains("(devfs)"), "{problem}");
+		assert!(problem.contains("(devfs)"), "expected devfs refusal message");
 	}
 
 	#[cfg(target_os = "macos")]
@@ -1583,7 +1606,10 @@ mod tests {
 		let _ = Command::new("hdiutil").args(["detach", "-force"]).arg(&mount).output();
 		let (folder, problem) = refused.expect("refused");
 		assert_eq!(folder, std::fs::canonicalize(&scratch.0).unwrap().join("mnt"));
-		assert!(problem.starts_with("is on a volume that ignores ownership"), "{problem}");
+		assert!(
+			problem.starts_with("is on a volume that ignores ownership"),
+			"expected ignore-ownership volume refusal message"
+		);
 	}
 
 	#[cfg(target_os = "linux")]
