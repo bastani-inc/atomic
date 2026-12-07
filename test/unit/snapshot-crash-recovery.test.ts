@@ -326,6 +326,7 @@ describe("restore size limit", () => {
 		assert.equal(result.status, "conversation-only");
 		if (result.status !== "conversation-only") throw new Error("unreachable");
 		assert.equal(result.error?.code, "image-too-large");
+		assert.equal(result.error?.retryable, false);
 		assert.equal(
 			result.message,
 			`Snapshot "${env.gen1.snapshotId}" needs ${manifest.diff.diffDataBytes} diff bytes (${manifest.diff.storedBytes} stored), exceeding snapshots.maxDiffBytes (${manifest.diff.diffDataBytes - 1} bytes, sdk). Raise snapshots.maxDiffBytes to restore it.`,

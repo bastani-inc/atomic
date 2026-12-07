@@ -77,7 +77,11 @@ describe("restore re-checks the worktree right before replacing it", () => {
 
 		await assert.rejects(
 			restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common }),
-			(error) => isSnapshotError(error) && error.code === "chain-conflict" && error.message === message,
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "chain-conflict" &&
+				error.retryable === false &&
+				error.message === message,
 		);
 		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 8), Buffer.alloc(BLOCK, 0xd8));
 		assert.equal(env.mock.mounted.get(mountB), woke.imagePath);
@@ -128,6 +132,7 @@ describe("restore re-checks the worktree right before replacing it", () => {
 			(error) =>
 				isSnapshotError(error) &&
 				error.code === "chain-conflict" &&
+				error.retryable === false &&
 				error.message ===
 					`A local file appeared at "${target}" during restore staging; keeping it unchanged. Pass --force (force: true) to replace it.`,
 		);

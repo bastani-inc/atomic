@@ -323,6 +323,7 @@ describe("a worktree behind a head that moved on this machine", () => {
 			(error) =>
 				isSnapshotError(error) &&
 				error.code === "chain-conflict" &&
+				error.retryable === false &&
 				error.message.startsWith(`The head of chain "${CHAIN}" is generation 4 (updated `) &&
 				error.message.includes(`but the worktree at ${r1} is at generation 3: another save,`),
 		);

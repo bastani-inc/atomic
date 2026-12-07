@@ -311,6 +311,7 @@ describe("restoring or rolling back to one generation of a chain that keeps seve
 			if (report.status !== "conversation-only") return;
 			assert.equal(report.why, "os-mismatch");
 			assert.equal(report.error?.code, "os-mismatch");
+			assert.equal(report.error?.retryable, false);
 			assert.equal(
 				report.message,
 				"This worktree snapshot was created on linux (xfs-raw) and cannot be mounted on darwin (apfs-sparseimage). " +

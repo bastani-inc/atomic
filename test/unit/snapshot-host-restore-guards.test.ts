@@ -115,6 +115,7 @@ describe("restore with --head-must-be", () => {
 			}),
 		);
 		assert.equal(error.code, "chain-conflict");
+		assert.equal(error.retryable, false);
 		assert.equal(error.headGeneration, 2);
 		assert.match(error.message, /would publish it over head generation 2.*--skip-unacknowledged/u);
 		assert.deepEqual(env.mock.calls.slice(callsBefore), []);
@@ -152,6 +153,11 @@ describe("restore with --head-must-be", () => {
 		assert.equal(report.status, "conversation-only");
 		if (report.status !== "conversation-only") return;
 		assert.equal(report.error?.code, "invalid-setting");
+		assert.equal(report.error?.retryable, false);
+		assert.equal(
+			report.error?.message,
+			"skipUnacknowledged needs headMustBe: name the unacknowledged head you expect, so no other head is replaced.",
+		);
 		assert.equal((await head(env)).head?.generation, 2);
 	});
 });

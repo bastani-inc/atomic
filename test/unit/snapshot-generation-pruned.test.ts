@@ -116,6 +116,7 @@ describe("rolling back or forking to a generation the chain does not have", () =
 			await assert.rejects(run, (error: unknown) => {
 				assert.ok(error instanceof SnapshotError, String(error));
 				assert.equal(error.code, "generation-pruned", error.message);
+				assert.equal(error.retryable, false);
 				assert.match(error.message, new RegExp(`Generation ${generation} of chain "c1" is no longer kept`, "u"));
 				assert.match(error.message, /oldest generation still kept is 3/u);
 				assert.match(error.message, /atomic snapshots list --chain c1/u);
@@ -134,6 +135,7 @@ describe("rolling back or forking to a generation the chain does not have", () =
 			await assert.rejects(run, (error: unknown) => {
 				assert.ok(error instanceof SnapshotError, String(error));
 				assert.equal(error.code, "generation-not-found", error.message);
+				assert.equal(error.retryable, false);
 				assert.match(error.message, /Generation 9 does not exist on chain "c1"; its newest generation is 5/u);
 				assert.match(error.message, /atomic snapshots list --chain c1/u);
 				return true;
@@ -168,6 +170,7 @@ describe("a generation of a chain that has no snapshots", () => {
 			await assert.rejects(run, (error: unknown) => {
 				assert.ok(error instanceof SnapshotError, String(error));
 				assert.equal(error.code, "generation-not-found", error.message);
+				assert.equal(error.retryable, false);
 				assert.equal(error.message, notFound(label));
 				return true;
 			});

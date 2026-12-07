@@ -204,7 +204,7 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 
 		await assert.rejects(
 			restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
-			(error) => error instanceof SnapshotError && error.code === "chain-conflict",
+			(error) => error instanceof SnapshotError && error.code === "chain-conflict" && error.retryable === false,
 		);
 		assert.deepEqual(blockOf(env.imageB, BLOCK * 3), Buffer.alloc(BLOCK, 0x77));
 	});
@@ -236,6 +236,7 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 			(error) =>
 				error instanceof SnapshotError &&
 				error.code === "chain-conflict" &&
+				error.retryable === false &&
 				error.message.includes(`The image at that path is the restored generation 2 of chain "${CHAIN}"`) &&
 				error.message.includes(`your previous image is kept at "${backup}"`),
 		);
@@ -316,6 +317,7 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 			(error) =>
 				error instanceof SnapshotError &&
 				error.code === "chain-conflict" &&
+				error.retryable === false &&
 				error.message.includes(`"${backup}"`) &&
 				error.message.includes("nothing was moved or deleted"),
 		);
@@ -344,7 +346,14 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 		assert.equal(aside.length, 1);
 		assert.deepEqual(readFileSync(aside[0]!), original);
 		assert.deepEqual(blockOf(env.imageB, BLOCK * 7), Buffer.alloc(BLOCK, 0x7e));
-		assert.match(outcome.message, /your previous image is kept at/u);
+		assert.equal(outcome.error?.retryable, false);
+		assert.ok(
+			outcome.message.endsWith(
+				` The restored image stays at "${env.imageB}" because it may have been written to while mounted; your ` +
+					`previous image is kept at "${aside[0]}". Keep the one you want at "${env.imageB}", delete the other, then retry.`,
+			),
+			outcome.message,
+		);
 		assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, aside[0]);
 	});
 
@@ -460,6 +469,7 @@ describe("a restore never moves an image an earlier restore names aside unless i
 			(caught: unknown) => caught,
 		);
 		assert.ok(error instanceof SnapshotError && error.code === "chain-conflict", String(error));
+		assert.equal(error.retryable, false);
 		return error.message;
 	}
 
@@ -524,7 +534,7 @@ describe("a restore records as saved only what the restored generation holds", (
 
 		await assert.rejects(
 			restoreSnapshot({ cwd: workC, chain: CHAIN, generation: 1, ...env.common }),
-			(error) => error instanceof SnapshotError && error.code === "chain-conflict",
+			(error) => error instanceof SnapshotError && error.code === "chain-conflict" && error.retryable === false,
 		);
 		assert.deepEqual(blockOf(woke.imagePath, BLOCK * 9), Buffer.alloc(BLOCK, 0x99), "the write is still there");
 	});
@@ -547,7 +557,7 @@ describe("a restore records as saved only what the restored generation holds", (
 
 		await assert.rejects(
 			restoreSnapshot({ cwd: workC, chain: CHAIN, generation: 1, ...env.common }),
-			(error) => error instanceof SnapshotError && error.code === "chain-conflict",
+			(error) => error instanceof SnapshotError && error.code === "chain-conflict" && error.retryable === false,
 		);
 		assert.deepEqual(blockOf(woke.imagePath, BLOCK * 10), Buffer.alloc(BLOCK, 0xaa), "the write is still there");
 	});
