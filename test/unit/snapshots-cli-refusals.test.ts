@@ -401,6 +401,36 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		}
 	});
 
+	it("a suggested command never repeats a credential a typed storage URL holds", async () => {
+		const worktree = join(tempDir, "wt");
+		const folder = quoteShellWord(worktree);
+		const refusal = new SnapshotError({
+			code: "chain-conflict",
+			message: `"${worktree}" already holds generation 2 of chain "a", and it has unsaved changes; nothing was restored, and its files are as they were. Run \`atomic snapshots save --worktree ${folder} --chain a\` to keep them in this chain, \`atomic snapshots fork --new-chain --worktree ${folder}\` to keep them on a new chain, or \`atomic snapshots restore --force --into ${folder}\` (force: true) to discard them and restore generation 2.`,
+		});
+		const typed = [
+			"restore",
+			"--chain",
+			"a",
+			"--into",
+			worktree,
+			"--storage",
+			"https://user:topsecret@example.com/store?sig=LEAKME",
+			"--base-storage",
+			"https://acct.blob.core.windows.net/bases/prefix?sv=2025-01-05&sp=r&sig=BASELEAK",
+		];
+		for (const json of [false, true]) {
+			restore.outcome = refusal;
+			const refused = await run(json ? [...typed, "--json"] : typed);
+			assert.equal(refused.code, 1);
+			const shown = `${refused.stdout}\n${refused.stderr}`;
+			// The suggested commands leave out a storage URL that has no form without its credentials.
+			assert.ok(shown.includes(`atomic snapshots save --worktree ${folder} --chain a\``), shown);
+			assert.ok(shown.includes(`atomic snapshots fork --new-chain --worktree ${folder}\``), shown);
+			assert.doesNotMatch(shown, /topsecret|LEAKME|BASELEAK/u);
+		}
+	});
+
 	it("a suggested command over a folder whose quoted name has a backtick or an option's name gets the storage options after the folder", async () => {
 		for (const name of ["wt `b` $(c)", "wt --storage elsewhere"]) {
 			const worktree = join(tempDir, name);

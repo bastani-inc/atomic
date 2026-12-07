@@ -1133,7 +1133,7 @@ function commandLineText(message: string, typedArgs: readonly string[], ranIn: s
 		const forced = typedArgs.includes("--force") ? typedArgs : [...typedArgs, "--force"];
 		const rerun = [
 			`${APP_NAME} snapshots`,
-			...forced.filter((arg) => arg !== "--json").map((arg) => quoteShellWord(arg)),
+			...withSuggestedStorageUrls(forced.filter((arg) => arg !== "--json")).map((arg) => quoteShellWord(arg)),
 		];
 		// A callback keeps `$` sequences in the suggested command literal.
 		const suggested = `\`${rerun.join(" ")}\``;
@@ -1170,6 +1170,36 @@ const SUGGESTED_COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
 };
 
 /**
+ * The storage URL `value` of `--storage` or `--base-storage` as a command a message suggests may name it: its canonical
+ * form, which never holds the credentials a typed URL can carry, or `undefined` when it has none.
+ */
+function suggestedStorageUrl(option: string, value: string): string | undefined {
+	try {
+		return parseSnapshotStorageUrl(
+			value,
+			"cli",
+			option === "--base-storage" ? "snapshots.baseStorage" : "snapshots.storage",
+		).canonicalUrl;
+	} catch {
+		return undefined;
+	}
+}
+
+/** `args` as a command a message suggests may give them: each storage URL in its canonical form, or left out. */
+function withSuggestedStorageUrls(args: readonly string[]): string[] {
+	const shown: string[] = [];
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i]!;
+		if ((arg === "--storage" || arg === "--base-storage") && args[i + 1] !== undefined) {
+			const url = suggestedStorageUrl(arg, args[i + 1]!);
+			if (url !== undefined) shown.push(arg, url);
+			i += 1;
+		} else shown.push(arg);
+	}
+	return shown;
+}
+
+/**
  * `text` with each `atomic snapshots save`, `restore`, `fork` or `list` command it suggests given the storage options
  * the person typed (`typedArgs`) that the command takes, so it works with the same storage from any folder. A path is
  * given in full, as the command that ran used it: with `--worktree`, relative to `ranIn`, the folder the command ran
@@ -1188,21 +1218,22 @@ function withTypedStorageOptions(text: string, typedArgs: readonly string[], ran
 	const worktreeNamed = WORKTREE_SUBCOMMANDS.has(subcommand) && typedValue("--worktree") !== undefined;
 	const into = typedValue("--into");
 	const settingsFolder = into !== undefined ? resolve(into) : ranIn;
-	const asUsed = (option: string, value: string): string =>
-		worktreeNamed && PATH_VALUED_OPTIONS.has(option)
-			? resolve(ranIn, value)
-			: option === "--mount-helper"
-				? resolve(value)
-				: option.endsWith("-file")
-					? resolveSnapshotLocalPath(value, settingsFolder)
-					: value;
+	const asUsed = (option: string, value: string): string | undefined =>
+		option === "--storage" || option === "--base-storage"
+			? suggestedStorageUrl(option, value)
+			: worktreeNamed && PATH_VALUED_OPTIONS.has(option)
+				? resolve(ranIn, value)
+				: option === "--mount-helper"
+					? resolve(value)
+					: resolveSnapshotLocalPath(value, settingsFolder);
 	const typed: string[][] = [];
 	for (let i = 0; i < typedArgs.length; i++) {
 		const arg = typedArgs[i]!;
 		const value = typedArgs[i + 1];
 		if (arg === "--snapshots") typed.push([arg]);
 		else if ((STORAGE_OPTIONS as readonly string[]).includes(arg) && value !== undefined) {
-			typed.push([arg, asUsed(arg, value)]);
+			const used = asUsed(arg, value);
+			if (used !== undefined) typed.push([arg, used]);
 			i += 1;
 		}
 	}
@@ -3534,7 +3565,9 @@ async function runSnapshotsSubcommand(
 			// The storage options the restore was given, so the command reads the same storage.
 			const list = [
 				`${APP_NAME} snapshots list --chain ${quoteShellWord(chain)}`,
-				...(storageOverride !== undefined ? [`--storage ${quoteShellWord(storageOverride)}`] : []),
+				...withSuggestedStorageUrls(storageOverride !== undefined ? ["--storage", storageOverride] : []).map(
+					(word) => quoteShellWord(word),
+				),
 				...(credFileOverride !== undefined ? [`--credential-file ${quoteShellWord(credFileOverride)}`] : []),
 			].join(" ");
 			return reportFailure(
