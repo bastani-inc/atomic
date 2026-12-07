@@ -385,6 +385,9 @@ function holdSenderOf(from: ConnectedSession, answersAsk?: true): HoldSender {
 
 let endedChildQueueStoreModule: Promise<typeof EndedChildQueueStoreModule> | undefined;
 
+/** Whether this broker runs from its TypeScript source, not the prebuilt `broker.bundle.mjs` an install runs. */
+const RUN_FROM_SOURCE = import.meta.url.endsWith(".ts");
+
 /**
  * #5999 durable wake queue: the store's code, loaded when a session first registers or as a broker warms it, once; a
  * load that failed is tried again.
@@ -781,6 +784,10 @@ class IntercomBroker {
     };
     writeFileSync(PID_PATH, pidPublication(process.pid, this.startIdentity));
     this.recordSocketPath();
+    // Run from source, the store's code loads through the TypeScript loader, which blocks this broker while it reads and
+    // compiles it: on a busy machine for seconds, past the bounds of a request waiting on it. So it is loaded before the
+    // broker answers. The prebuilt broker carries that code in its one file, and loads it when a store first opens.
+    if (RUN_FROM_SOURCE && this.sharedStorageSetting === undefined) await loadEndedChildQueueStore().catch(() => {});
     this.listen(1);
     if (this.sharedStorageSetting !== undefined) this.startMultiNode(this.sharedStorageSetting);
     else console.error(`Intercom multi-node routing is off: ${NO_SHARED_STORAGE_REASON}`);
