@@ -379,6 +379,38 @@ describe("a worktree with unsaved changes is mounted again before a restore refu
 		assert.equal(env.mock.mounted.get(mountB), woke.imagePath);
 	});
 
+	test("with a controller that can't tell what is mounted, a restore into a folder that holds files is refused", async () => {
+		const env = await savedChain({ withoutIsMounted: true });
+		const folder = env.sandbox.mount("full");
+		mkdirSync(folder, { recursive: true });
+		writeFileSync(join(folder, "notes.txt"), "kept\n");
+		await assert.rejects(
+			restoreSnapshot({ cwd: folder, chain: CHAIN, ...env.common }),
+			(error) => isSnapshotError(error) && error.code === "target-not-empty",
+		);
+		assert.equal(readFileSync(join(folder, "notes.txt"), "utf8"), "kept\n");
+		assert.equal(env.mock.mounted.has(folder), false);
+	});
+
+	test("a detached worktree mounted again gets the record the host expects, and nothing when there is none", async () => {
+		const env = await changedBehindHead();
+		const mount = env.mock.controller.mount.bind(env.mock.controller);
+		let mounted: Record<string, unknown> = {};
+		env.mock.controller.mount = async (ctx) => {
+			mounted = { ...ctx };
+			await mount(ctx);
+		};
+		for (const expect of [undefined, { digest: "d1" }]) {
+			env.mock.mounted.delete(env.mountB);
+			const message = await refusalOf(
+				restoreSnapshot({ cwd: env.mountB, chain: CHAIN, ...(expect ? { expect } : {}), ...env.common }),
+			);
+			assert.ok(message.startsWith(`Mounted the worktree at "${env.mountB}" again`), message);
+			assert.deepEqual(mounted.expect, expect);
+			assert.equal("expect" in mounted, expect !== undefined);
+		}
+	});
+
 	test("a controller that names the image mounted at a folder decides it is detached", async () => {
 		const env = await changedBehindHead();
 		const controller = env.mock.controller;
