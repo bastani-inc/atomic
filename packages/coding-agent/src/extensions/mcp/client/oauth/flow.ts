@@ -350,17 +350,6 @@ function basicFallback(client: OAuthClientInformation): BasicFallback {
 	return { header: forms[1], secrets: forms.flatMap((form) => extractHeaderSecrets("authorization", form)) };
 }
 
-/**
- * The server refused the client: its answer's `error` is exactly `invalid_client`. The decision to send again reads
- * this type, never `code`, which redaction can change when a secret overlaps it.
- */
-class ClientRefusedError extends OAuthError {}
-
-/** The error for an OAuth error answer whose `error` field is `rawCode`, before redaction. */
-function oauthErrorClass(rawCode: string): typeof OAuthError {
-	return rawCode === "invalid_client" ? ClientRefusedError : OAuthError;
-}
-
 /** Sends once more with `fallback` as the `Authorization` header when the server refuses the client (`invalid_client`). */
 async function withBasicFallback<T>(
 	headers: Headers,
@@ -370,7 +359,8 @@ async function withBasicFallback<T>(
 	try {
 		return await send();
 	} catch (error) {
-		if (fallback === undefined || !(error instanceof ClientRefusedError)) throw error;
+		if (fallback === undefined || !(error instanceof OAuthError) || error.protocolCode !== "invalid_client")
+			throw error;
 		headers.set("Authorization", fallback);
 		return await send();
 	}
@@ -501,12 +491,12 @@ async function sendTokenRequest(
 			typeof value.error_description === "string" && value.error_description.length > 0
 				? value.error_description
 				: safeCode;
-		const Refusal = oauthErrorClass(value.error);
-		throw new Refusal(
+		throw new OAuthError(
 			safeCode,
 			redactOAuthErrorText(rawDescription, allSecrets),
 			typeof value.error_uri === "string" ? redactUrlForDisplay(value.error_uri) : undefined,
 			response.status,
+			value.error,
 		);
 	}
 	if (!response.ok) {
@@ -669,8 +659,13 @@ async function sendRevocationRequest(
 			typeof value.error_description === "string" && value.error_description.length > 0
 				? value.error_description
 				: code;
-		const Refusal = oauthErrorClass(value.error);
-		throw new Refusal(code, redactOAuthErrorText(description, allSecrets), undefined, response.status);
+		throw new OAuthError(
+			code,
+			redactOAuthErrorText(description, allSecrets),
+			undefined,
+			response.status,
+			value.error,
+		);
 	}
 	// Only the status code: the body and reason phrase are the server's text, and a body can be a whole page.
 	throw new OAuthError("server_error", `HTTP ${response.status}`, undefined, response.status);
@@ -764,7 +759,7 @@ export async function revokeStoredGrant(options: {
 			await revokeToken(endpoint, { ...request, token: tokens.access_token, tokenTypeHint: "access_token" });
 	} catch (error) {
 		// Some servers revoke only refresh tokens; RFC 7009 doesn't promise that this ends the access tokens.
-		if (tokens.refresh_token && error instanceof OAuthError && error.code === "unsupported_token_type")
+		if (tokens.refresh_token && error instanceof OAuthError && error.protocolCode === "unsupported_token_type")
 			return { outcome: "refresh-revoked", issuer };
 		return failed(error);
 	}
@@ -780,11 +775,11 @@ const REAUTHORIZATION_ERRORS = new Set(["invalid_grant", "invalid_client", "unau
  */
 function isTransientTokenFailure(error: unknown): boolean {
 	if (error instanceof OAuthError) {
-		if (REAUTHORIZATION_ERRORS.has(error.code)) return false;
+		if (error.protocolCode && REAUTHORIZATION_ERRORS.has(error.protocolCode)) return false;
 		const status = error.status ?? 0;
 		if (status === 408 || status === 429 || status >= 500) return true;
-		if (error.code === "temporarily_unavailable") return true;
-		return error.code === "server_error" && status < 400;
+		if (error.protocolCode === "temporarily_unavailable") return true;
+		return error.protocolCode === "server_error" && status < 400;
 	}
 	return (
 		error instanceof TypeError ||
@@ -929,7 +924,7 @@ async function runFlow(provider: OAuthClientProvider, options: OAuthFlowOptions)
 				throw error;
 			// The grant may still be valid: keep it, and the pending PKCE state, for another attempt.
 			if (isTransientTokenFailure(error)) throw new OAuthTemporarilyUnavailableError(error);
-			if (error instanceof OAuthError && error.code !== "server_error") throw error;
+			if (error instanceof OAuthError && error.protocolCode !== "server_error") throw error;
 		}
 	}
 	const state = await provider.state?.();
@@ -954,11 +949,11 @@ export async function authorizeMcp(provider: OAuthClientProvider, options: OAuth
 		return await runFlow(provider, options);
 	} catch (error) {
 		if (!refreshing || !(error instanceof OAuthError)) throw error;
-		if (["invalid_client", "unauthorized_client"].includes(error.code)) {
+		if (error.protocolCode === "invalid_client" || error.protocolCode === "unauthorized_client") {
 			await provider.invalidateCredentials?.("all");
 			return runFlow(provider, options);
 		}
-		if (error.code === "invalid_grant") {
+		if (error.protocolCode === "invalid_grant") {
 			// Only the rejected grant is dropped: tokens saved meanwhile (another sign-in or refresh) are tried instead.
 			if ((await provider.tokens())?.refresh_token === refreshToken)
 				await provider.invalidateCredentials?.("tokens");
