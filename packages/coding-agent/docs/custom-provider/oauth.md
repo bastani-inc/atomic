@@ -117,7 +117,7 @@ To add OAuth sign-in to a custom provider:
 For full callback and credential definitions, see [`OAuthLoginCallbacks`](/custom-provider/api-reference#oauthlogincallbacks) and [`OAuthCredentials`](/custom-provider/api-reference#oauthcredentials).
 
 <Note>
-Shell [`atomic auth login`](/reference/cli#credential-commands) doesn't load extensions. Sign in to extension-registered providers inside an interactive session with `/login <provider>`.
+Shell [`atomic auth login`](/reference/cli#credential-commands) doesn't load extensions. Sign in to extension-registered providers inside an interactive session with `/login PROVIDER_ID`.
 </Note>
 
 ## Refresh timing, callbacks, and lifecycle
@@ -195,7 +195,7 @@ The provider rejected the stored login; run /login corporate-ai
 to sign in again.
 ```
 
-The message includes only the provider ID, error code (or `HTTP <status>`), and safe description. Pass stored secrets as the third argument so Atomic strips any description that echoes a token, contains a URL, or exceeds length limits.
+The message includes only the provider ID, error code (or `HTTP STATUS`), and safe description. Pass stored secrets as the third argument so Atomic strips any description that echoes a token, contains a URL, or exceeds length limits.
 
 Atomic also recognizes rejected sign-ins thrown as ordinary errors (or wrapped in `cause`) when they carry `HTTP 401` or any standard rejection code (`invalid_grant`, `refresh_token_expired`, `refresh_token_reused`, `refresh_token_invalidated`):
 
@@ -204,7 +204,7 @@ Atomic also recognizes rejected sign-ins thrown as ordinary errors (or wrapped i
 - Errors with `status`, `statusCode`, `response.status`, or `response.statusCode` equal to `401`.
 - Error messages containing one of the rejected-login codes.
 
-Other failures (`HTTP 5xx`, network errors, or OAuth errors like `invalid_client`, `invalid_request`, or `server_error`) report `OAuth refresh failed for <provider>: <message>` without prompting you to sign in again.
+Other failures (`HTTP 5xx`, network errors, or OAuth errors like `invalid_client`, `invalid_request`, or `server_error`) report `OAuth refresh failed for PROVIDER_ID: MESSAGE` without prompting you to sign in again.
 
 ## Dynamic model catalog refresh
 
@@ -235,11 +235,11 @@ Refresh behavior depends on how you registered the provider:
 
 The existing catalog remains selectable while a refresh runs. Each provider settles independently; if a refresh fails, times out, or encounters an aborted `signal`, Atomic keeps the previous list. See [`RefreshModelsContext`](/custom-provider/api-reference#refreshmodelscontext) for every field on `context`.
 
-## Troubleshooting
+## Troubleshoot custom OAuth {#troubleshooting}
 
 Use these checks when a custom OAuth flow doesn't behave as expected:
 
-- **`atomic auth login` prints `Unknown provider "<provider>".`:** Shell `atomic auth login` doesn't load extensions. Start an interactive session and sign in with `/login <provider>`.
+- **`atomic auth login` prints `Unknown provider "PROVIDER_ID".`:** Shell `atomic auth login` doesn't load extensions. Start an interactive session and sign in with `/login PROVIDER_ID`.
 - **Refresh tokens rotate on the server but aren't saved:** Remove any custom short timeout inside `refreshToken()` and pass Atomic's `signal` directly to `fetch()`.
 - **Rejected refresh doesn't prompt for `/login`:** Throw `OAuthRefreshRejectedError` with the provider error code (`invalid_grant`, `refresh_token_expired`, `refresh_token_reused`, or `refresh_token_invalidated`) or `HTTP 401`.
 

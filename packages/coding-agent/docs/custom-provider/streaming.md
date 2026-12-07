@@ -283,7 +283,7 @@ Replace the following:
 
 Confirm that streaming, cancellation, usage reporting, and tool calls work end to end against the [verification checklist](/custom-provider#verify-your-implementation).
 
-## Troubleshooting
+## Troubleshoot custom streaming {#troubleshooting}
 
 Use these checks when a custom stream hangs or fails:
 
