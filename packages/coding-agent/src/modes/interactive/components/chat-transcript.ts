@@ -324,6 +324,7 @@ export class ChatTranscriptComponent<TEntry extends ChatTranscriptEntryLike> imp
 	):
 		| {
 				readonly target: TEntry;
+				readonly targetBlock: ClickExpandableBlock;
 				readonly entries: readonly TEntry[];
 				readonly blocks: readonly ClickExpandableBlock[];
 				readonly bodyRow: number;
@@ -343,7 +344,9 @@ export class ChatTranscriptComponent<TEntry extends ChatTranscriptEntryLike> imp
 		const area = block.component.clickArea(width);
 		if (!area || bodyRow < area.start || bodyRow >= area.end) return undefined;
 		const group = this.clickGroupAt(blocks, index);
-		return group === undefined ? undefined : { ...group, bodyRow, bodyHeight: block.body.length };
+		return group === undefined
+			? undefined
+			: { ...group, targetBlock: block.component, bodyRow, bodyHeight: block.body.length };
 	}
 
 	/** The target's current group and data, at the width of the body that will expand. */

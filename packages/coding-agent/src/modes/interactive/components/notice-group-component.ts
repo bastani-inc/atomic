@@ -164,7 +164,7 @@ export class NoticeGroupComponent implements ClickExpandableBlock {
 	): { readonly component: Component; readonly row: number; readonly height: number } | null {
 		if (this.disposed || !this.group.groupExpanded || row <= 1) return null;
 		if (this.spansWidth !== width || this.spansRevision !== this.renderRevision) {
-			this.render(width);
+			return null;
 		}
 		const index = this.findMemberAtRow(row);
 		if (index < 0) return null;
@@ -218,7 +218,7 @@ export class NoticeGroupComponent implements ClickExpandableBlock {
 			return false;
 		}
 		if (this.spansWidth !== width || this.spansRevision !== this.renderRevision) {
-			this.render(width);
+			return undefined;
 		}
 		const index = this.findMemberAtRow(row);
 		if (index < 0) return undefined;

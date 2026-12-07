@@ -581,7 +581,8 @@ describe("InteractiveMode collapsed burst notice groups", () => {
 					modelRuntime: { getModel: () => undefined },
 				},
 			};
-			for (let i = 0; i < (grouped ? 2 : 1); i += 1) {
+			const count = grouped ? 3 : 1;
+			for (let i = 0; i < count; i += 1) {
 				const msg: CustomMessage = {
 					role: "custom",
 					customType: "intercom_message",
@@ -597,7 +598,7 @@ describe("InteractiveMode collapsed burst notice groups", () => {
 			}
 			const width = 100;
 			const lines = renderLines(box, width);
-			for (let i = 0; i < (grouped ? 2 : 1); i += 1) {
+			for (let i = 0; i < count; i += 1) {
 				const y = lines.findIndex((line) => line.includes(`renderer action note-${i}`));
 				assert.ok(y >= 0, lines.join("\n"));
 				const click = box.handleMouse({
@@ -624,10 +625,10 @@ describe("InteractiveMode collapsed burst notice groups", () => {
 			);
 			if (grouped) {
 				assert.ok(
-					afterClick.some((line) => line.includes("renderer action note-1")),
+					afterClick.some((line) => line.includes("renderer action note-2")),
 					afterClick.join("\n"),
 				);
-				const headerY = afterClick.findIndex((line) => line.includes("▾ 2 messages"));
+				const headerY = afterClick.findIndex((line) => line.includes("▾ 3 messages"));
 				assert.ok(headerY >= 0, afterClick.join("\n"));
 				const headerClick = box.handleMouse({
 					type: "click",
@@ -644,13 +645,13 @@ describe("InteractiveMode collapsed burst notice groups", () => {
 					ctrl: false,
 				});
 				headerClick?.whenSingleClick?.();
-				assert.ok(renderLines(box, width).some((line) => line.includes("▸ 2 messages")));
+				assert.ok(renderLines(box, width).some((line) => line.includes("▸ 3 messages")));
 			}
 			return invoked;
 		};
 
 		assert.deepEqual(runMain(false), ["note-0"]);
-		assert.deepEqual(runMain(true), ["note-0", "note-1"]);
+		assert.deepEqual(runMain(true), ["note-0", "note-1", "note-2"]);
 
 		const runEmbedded = (grouped: boolean) => {
 			const invoked: string[] = [];
@@ -754,6 +755,197 @@ describe("InteractiveMode collapsed burst notice groups", () => {
 
 		assert.deepEqual(runEmbedded(false), ["emb-0"]);
 		assert.deepEqual(runEmbedded(true), ["emb-0", "emb-1"]);
+
+		// Embedded grouped expanded tool calls dispatch to the actual hit tool, not the group head
+		const toolInvoked: string[] = [];
+		const makeToolRow = (text: string, interactive: boolean) => {
+			const c = new Text(text, 0, 0);
+			return interactive
+				? Object.assign(c, {
+						handleMouse: () => ({ handled: true, whenSingleClick: () => toolInvoked.push(text) }),
+					})
+				: c;
+		};
+		const toolHost = new ChatSessionHost({
+			style: themedChatHostStyle(),
+			editorTheme: getEditorTheme(),
+			getChatRenderSettings: () => ({
+				toolOutputExpanded: true,
+				getToolDefinition: () => ({
+					renderShell: "self",
+					renderCall: (args: { command?: string }) => makeToolRow(`Title ${args.command ?? ""}`, false),
+					renderResult: (result: { content: Array<{ type: string; text?: string }> }) =>
+						makeToolRow(`Action ${result.content[0]?.text ?? ""}`, true),
+				}),
+			}),
+		});
+		try {
+			toolHost.replaceMessages([
+				fauxAssistantMessage(
+					[
+						fauxToolCall("bash", { command: "first" }, { id: "first" }),
+						fauxToolCall("bash", { command: "second" }, { id: "second" }),
+					],
+					{ stopReason: "toolUse" },
+				),
+				{
+					role: "toolResult",
+					toolName: "bash",
+					toolCallId: "first",
+					content: [{ type: "text", text: "first" }],
+					timestamp: 10,
+					isError: false,
+				},
+				{
+					role: "toolResult",
+					toolName: "bash",
+					toolCallId: "second",
+					content: [{ type: "text", text: "second" }],
+					timestamp: 11,
+					isError: false,
+				},
+			]);
+			const toolBody = toolHost.renderBody(100, 35).map((line) => stripTerminalSequences(line));
+			const secondY = toolBody.findIndex((line) => line.includes("Action second"));
+			assert.ok(secondY >= 0, toolBody.join("\n"));
+			const secondClick = toolHost.handleBodyClick({
+				type: "click",
+				button: "left",
+				clicks: 1,
+				x: 3,
+				y: secondY,
+				screenX: 3,
+				screenY: secondY,
+				width: 100,
+				height: 35,
+				shift: false,
+				alt: false,
+				ctrl: false,
+			});
+			assert.ok(secondClick?.handled);
+			secondClick?.whenSingleClick?.();
+			assert.deepEqual(toolInvoked, ["Action second"]);
+		} finally {
+			toolHost.dispose();
+		}
+
+		// Main StartupChatContainer two grouped expanded tool calls also dispatch to the second tool
+		const mainToolInvoked: string[] = [];
+		const mainToolBox = new StartupChatContainer();
+		mainToolBox.releaseStartupOutput();
+		const mainToolMode = {
+			...makeMode(() => []),
+			chatContainer: mainToolBox,
+			toolOutputExpanded: true,
+			getRegisteredToolDefinition: () => ({
+				renderShell: "self" as const,
+				renderCall: (args: { command?: string }) => makeToolRow(`MainTitle ${args.command ?? ""}`, false),
+				renderResult: (result: { content: Array<{ type: string; text?: string }> }) => {
+					const label = `MainAction ${result.content[0]?.text ?? ""}`;
+					return Object.assign(new Text(label, 0, 0), {
+						handleMouse: () => ({
+							handled: true,
+							whenSingleClick: () => mainToolInvoked.push(label),
+						}),
+					});
+				},
+			}),
+		};
+		for (const id of ["first", "second"]) {
+			mainToolMode.addRenderedChatEntry({
+				role: "tool",
+				kind: "tool",
+				toolName: "read",
+				toolCallId: id,
+				args: { command: id },
+				result: {
+					role: "toolResult",
+					toolCallId: id,
+					toolName: "read",
+					content: [{ type: "text", text: id }],
+					isError: false,
+					timestamp: 10,
+				},
+				isPartial: false,
+				argsComplete: true,
+				groupRole: id === "first" ? { kind: "head", clauses: [{ family: "read", count: 2 }] } : { kind: "hidden" },
+			});
+		}
+		const mainToolLines = renderLines(mainToolBox, 100);
+		const mainSecondY = mainToolLines.findIndex((line) => line.includes("MainAction second"));
+		assert.ok(mainSecondY >= 0, mainToolLines.join("\n"));
+		const mainSecondClick = mainToolBox.handleMouse({
+			type: "click",
+			button: "left",
+			clicks: 1,
+			x: 3,
+			y: mainSecondY,
+			screenX: 3,
+			screenY: mainSecondY,
+			width: 100,
+			height: mainToolLines.length,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		assert.ok(mainSecondClick?.handled);
+		mainSecondClick?.whenSingleClick?.();
+		assert.deepEqual(mainToolInvoked, ["MainAction second"]);
+
+		// Main NoticeGroupComponent suppresses click dispatch when member spans are stale (unpainted change)
+		const staleInvoked: string[] = [];
+		const staleGroup = new NoticeGroupComponent(
+			{
+				counts: { finished: 0, resumed: 0, messages: 2, heartbeats: 0 },
+				total: 2,
+				latestHeadline: "m2",
+				groupExpanded: true,
+				collapseEpoch: 0,
+				version: 1,
+			},
+			[0, 1].map((i) => ({
+				component: Object.assign(new Text(`stale-${i}`, 1, 0), {
+					handleMouse: () => ({ handled: true, whenSingleClick: () => staleInvoked.push(`stale-${i}`) }),
+				}),
+				summary: {
+					category: "messages" as const,
+					headline: `m${i}`,
+					glyph: "›",
+					glyphColor: "muted" as const,
+					compactLabel: `m${i}`,
+				},
+			})),
+			1,
+			() => {},
+			true,
+		);
+		staleGroup.render(100);
+		staleGroup.appendMember(new Text("stale-2", 1, 0), {
+			category: "messages",
+			headline: "m2",
+			glyph: "›",
+			glyphColor: "muted",
+			compactLabel: "m2",
+		});
+		assert.equal(staleGroup.rendererClickTargetAtRow(2, 100), null);
+		assert.equal(
+			staleGroup.handleMouse({
+				type: "click",
+				button: "left",
+				clicks: 1,
+				x: 3,
+				y: 2,
+				screenX: 3,
+				screenY: 2,
+				width: 100,
+				height: 10,
+				shift: false,
+				alt: false,
+				ctrl: false,
+			}),
+			undefined,
+		);
+		assert.deepEqual(staleInvoked, []);
 	});
 });
 
