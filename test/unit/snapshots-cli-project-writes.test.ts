@@ -56,7 +56,7 @@ async function cli(p: Project, args: readonly string[], env: NodeJS.ProcessEnv =
 }
 
 const LEFT_OUT =
-	"Error: ATOMIC_SNAPSHOTS_SETTINGS_SOURCES leaves out project settings, so Atomic won't change .atomic/settings.json here. Leave out --project to change your global settings.";
+	"Error: ATOMIC_SNAPSHOTS_SETTINGS_SOURCES leaves out project settings, so Atomic won't change .atomic/settings.json here. Unset ATOMIC_SNAPSHOTS_SETTINGS_SOURCES or add project to it (ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags,user,project), or leave out --project to change your global settings.";
 const UNTRUSTED =
 	"Error: This project is not trusted, so Atomic won't change its .atomic/settings.json. Open Atomic in this folder and choose to trust the project, or leave out --project to change your global settings.";
 
