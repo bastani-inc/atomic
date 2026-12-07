@@ -1366,19 +1366,22 @@ export function manifestTooLargeMessage(options: {
 }): string {
 	const history = options.manifest.history ?? [];
 	const historyBytes = Buffer.byteLength(JSON.stringify(history));
-	const tooMuch = `${options.what} would record ${formatBytesHuman(options.bytes)}, more than any build reads as one generation`;
+	const tooMuch =
+		`${options.what} would record ${formatBytesHuman(options.bytes)}, over the ` +
+		`${formatBytesHuman(MAX_MANIFEST_WRITE_BYTES)} Atomic can write for one generation`;
 	if (options.changedPlaces === undefined && history.length === 0) return `${tooMuch}, so ${options.outcome}.`;
 	if (options.changedPlaces === undefined || historyBytes * 2 > options.bytes) {
 		return (
-			`${tooMuch}, mostly the list of the chain's ${history.length} earlier generations, so ${options.outcome}. Keep fewer ` +
-			"generations with snapshots.keepGenerations, or save the worktree as a new chain (`atomic snapshots save " +
-			"--new-chain`), then try again."
+			`${tooMuch}, of which the list of the chain's ${history.length} earlier generations takes ` +
+			`${formatBytesHuman(historyBytes)}, so ${options.outcome}. Keep fewer generations with snapshots.keepGenerations, ` +
+			"or save the worktree as a new chain (`atomic snapshots save --new-chain`), then try again."
 		);
 	}
 	return (
 		`${options.what} changed the worktree image in ${options.changedPlaces} separate places, more than one save can ` +
 		`record, so ${options.outcome}. Files rewritten in many small places at once (a large database or cache, for ` +
-		"example) cause it: delete them or write them again in one piece, then save again."
+		"example) cause it: delete them only if they can be made again (a cache or build output), or write the file " +
+		"again in one piece (copy it, then replace it with the copy), then save again."
 	);
 }
 
