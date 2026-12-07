@@ -64,6 +64,7 @@ import {
   DELIVERED_MESSAGE_MAX_ENTRIES,
   DELIVERY_NOT_CONFIRMED_REASON,
   DeliveredMessageCache,
+  prepareDeliveredMessagesFile,
 } from "./delivered-message-cache.js";
 import { isMessage, isSessionRegistration } from "./client-message-validation.js";
 import {
@@ -172,6 +173,7 @@ import {
   ENDED_QUEUE_HANDED_OVER,
   ENDED_QUEUE_KEPT,
   ENDED_QUEUE_RECEIVED,
+  storeOpenDelayMs,
 } from "./crash-points.js";
 import { releasedAskerReplyRefusal } from "./released-asker-remote-replies.js";
 import { normalizeGroup, normalizeGroups } from "../group.js";
@@ -196,7 +198,7 @@ import {
 	reachPolicyError,
 } from "../reach-policy.js";
 import { type PendingQuestion, PendingQuestionIndex } from "./pending-question-index.js";
-import { AwayAsks, awayQueueFullReason } from "./away-asks.js";
+import { AwayAsks, awayQueueFullReason, prepareAwayAsksFile } from "./away-asks.js";
 import { terminalChildAskRefusal } from "../recipient-purpose.js";
 import { RecipientReceipts, UNCERTAIN_RECEIPT_REASON } from "./recipient-receipts.js";
 import { deliverAskFailure, deliverHeldToAsker, failLostReply } from "./ask-failures.js";
@@ -421,7 +423,7 @@ class IntercomBroker {
     // #4751: what waits for away sessions is kept with the same lifetime as the delivered-message authority.
     try {
       // #4829: live asks are written to it too, with their peers' return addresses, so they outlive this broker.
-      const awayAsks = new AwayAsks(durable ? getBrokerAwayAsksPath() : undefined);
+      const awayAsks = new AwayAsks(durable ? getBrokerAwayAsksPath() : undefined, undefined, undefined, durable);
       this.awayAsks = awayAsks;
       this.pendingQuestions.useAwayStore(
         awayAsks,
@@ -435,8 +437,83 @@ class IntercomBroker {
       DELIVERED_MESSAGE_TTL_MS,
       DELIVERED_MESSAGE_MAX_ENTRIES,
       durable ? getBrokerDeliveredMessagesPath() : undefined,
+      undefined,
+      durable,
     );
     return this.deliveredMessageCache;
+  }
+
+  /** Settles once the files the first registration opens were made ready off the event loop, however that ended. */
+  private storesPrepared: Promise<void> | undefined;
+  /** Whether those files are ready (or will be opened as before): frames that need them are handled at once. */
+  private storesReady = false;
+  /** Frames that arrived while the files were made ready: handled in arrival order once they are. */
+  private heldInput: Array<() => void> | undefined;
+
+  /**
+   * Makes the files the broker keeps for sessions ready on threads of their own, before the first registration opens
+   * them: on a busy disk, writing their schema there would hold every client's request for seconds. A file that could
+   * not be made ready is opened as before, which makes it ready or keeps its store in memory.
+   */
+  private prepareStores(): Promise<void> {
+    if (this.storesPrepared !== undefined) return this.storesPrepared;
+    if (this.deliveredMessageCache !== undefined || !this.holdsIntercomDirectory()) {
+      this.storesPrepared = Promise.resolve();
+      return this.storesPrepared;
+    }
+    const delayMs = storeOpenDelayMs();
+    const report = (store: string) => (error: unknown) =>
+      console.error(
+        `Intercom broker could not make its ${store} file ready off its event loop, so it opens it there: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    this.storesPrepared = Promise.all([
+      prepareAwayAsksFile(getBrokerAwayAsksPath(), delayMs).catch(report("away-ask")),
+      prepareDeliveredMessagesFile(getBrokerDeliveredMessagesPath(), true, delayMs).catch(report("delivery-record")),
+    ]).then(() => undefined);
+    return this.storesPrepared;
+  }
+
+  /**
+   * Handles a frame now, or, while the first registration's files are made ready, once they are, in arrival order with
+   * every other frame that came meanwhile: a connection's frames are never handled out of the order it sent them. A
+   * health request needs no file and is answered at once, so a broker waiting on its disk is not taken for a hung one.
+   */
+  private receive(socket: net.Socket, msg: JsonWireValue, handle: () => void, fail: (error: Error) => void): void {
+    const health = typeof msg === "object" && msg !== null && !Array.isArray(msg) && msg.type === "health";
+    const registration =
+      typeof msg === "object" && msg !== null && !Array.isArray(msg) && (msg.type === "register" || msg.type === "register_verified");
+    if (this.heldInput === undefined && (this.storesReady || !registration || this.shuttingDown)) {
+      handle();
+      return;
+    }
+    if (this.heldInput !== undefined && health) {
+      handle();
+      return;
+    }
+    const held = (): void => {
+      if (socket.destroyed || socket.writableEnded) return;
+      try {
+        handle();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        fail(new Error(`Failed to handle intercom message: ${message}`, { cause: error }));
+      }
+    };
+    if (this.heldInput !== undefined) {
+      this.heldInput.push(held);
+      return;
+    }
+    this.heldInput = [held];
+    void this.prepareStores().then(() => this.releaseHeldInput());
+  }
+
+  /** The files are ready: the frames held meanwhile are handled now, in one go, before any frame that comes later. */
+  private releaseHeldInput(): void {
+    this.storesReady = true;
+    const held = this.heldInput ?? [];
+    this.heldInput = undefined;
+    for (const handle of held) handle();
+    this.scheduleShutdownCheck();
   }
 
   /**
@@ -760,9 +837,15 @@ class IntercomBroker {
         const health = typeof msg === "object" && msg !== null && !Array.isArray(msg) && msg.type === "health";
         if (!health) recordActivity();
       }
-      this.handleMessage(socket, msg, sessionId, (id) => {
-        sessionId = id;
-      });
+      this.receive(
+        socket,
+        msg,
+        () =>
+          this.handleMessage(socket, msg, sessionId, (id) => {
+            sessionId = id;
+          }),
+        (error) => socket.destroy(error),
+      );
     }, (error) => {
       socket.destroy(error);
     });
@@ -816,7 +899,7 @@ class IntercomBroker {
         const now = performance.now();
         const awaitingFirstFrame = [...this.unclassifiedConnections.values()]
           .some((acceptedAt) => now - acceptedAt < BROKER_IDLE_TIMEOUT_MS);
-        if (awaitingFirstFrame || this.settlingRegistrations.size > 0) {
+        if (awaitingFirstFrame || this.settlingRegistrations.size > 0 || this.heldInput !== undefined) {
           this.scheduleShutdownCheck(UNCLASSIFIED_CONNECTION_RECHECK_MS);
           return;
         }
@@ -2384,7 +2467,9 @@ class IntercomBroker {
           }
           // #4997: the asks a crashed or stopped broker left here between two top-level sessions move to the shared
           // state, as an away session's do, since either session may come back on another broker.
-          // The away store opens with the delivered-message authority, at the first registration otherwise.
+          // The away store opens with the delivered-message authority, at the first registration otherwise; its files are
+          // made ready off the event loop first, as for that registration.
+          await this.prepareStores();
           this.openDeliveredMessages();
           void router.publishAwayRoutes(this.pendingQuestions.movableDormant());
           if (this.shuttingDown) await router.close().catch(() => {});
@@ -3498,6 +3583,9 @@ class IntercomBroker {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
     console.log("Broker shutting down");
+    // Registrations held while the first one's files are made ready are refused now, as one arriving now is, so their
+    // clients register with the replacement instead of waiting for this broker to exit.
+    if (this.heldInput !== undefined) this.releaseHeldInput();
 
     for (const session of this.sessions.values()) {
       // A registration still waiting for its presence write has been taken but not answered, and its frames are held

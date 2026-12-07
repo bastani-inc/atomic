@@ -65,3 +65,16 @@ export function takeCommitFault(messageId: string): boolean {
 export function crashPoint(point: string): void {
 	if (process.env[BROKER_CRASH_AT_ENV] === point) process.kill(process.pid, "SIGKILL");
 }
+
+/**
+ * A test can make the broker's opening of the files it keeps for sessions (asks for away sessions, delivery records) take
+ * this many milliseconds, as a disk busy with other work makes it. With the variable unset, as outside tests, it takes
+ * what the disk takes.
+ */
+export const BROKER_STORE_OPEN_DELAY_ENV = "ATOMIC_INTERCOM_BROKER_STORE_OPEN_DELAY_MS";
+
+/** The opening delay a test asked for, in milliseconds; 0 outside tests. */
+export function storeOpenDelayMs(): number {
+	const value = Number(process.env[BROKER_STORE_OPEN_DELAY_ENV]);
+	return Number.isFinite(value) && value > 0 ? value : 0;
+}

@@ -14,6 +14,7 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { DELIVERED_MESSAGE_TTL_MS } from "../retry-policy.js";
 import { takeCommitFault } from "./crash-points.js";
+import { prepareStoreFiles } from "./store-preparation.js";
 
 export const DELIVERED_MESSAGE_MAX_ENTRIES = 10_000;
 /** Upper bound for persisted authority bytes (signatures are fixed-size HMAC digests). */
@@ -180,12 +181,14 @@ function getDeliveredMessageAuthorityCreatingPath(storagePath: string): string {
  * A pair whose creation was cut short, by a broker stopped while it started, never
  * held anything, so it is created afresh.
  */
-function prepareDurableAuthority(storagePath: string): Buffer | undefined {
+function prepareDurableAuthority(storagePath: string, directoryExists = false): Buffer | undefined {
 	const directory = dirname(storagePath);
 	const keyPath = getDeliveredMessageAuthorityKeyPath(storagePath);
 	const creatingPath = getDeliveredMessageAuthorityCreatingPath(storagePath);
-	mkdirSync(directory, { recursive: true, mode: 0o700 });
-	restrictMode(directory, 0o700);
+	if (!directoryExists) {
+		mkdirSync(directory, { recursive: true, mode: 0o700 });
+		restrictMode(directory, 0o700);
+	}
 
 	const interruptedFd = openIfPresent(creatingPath);
 	const hadInterruptedCreation = interruptedFd !== undefined;
@@ -247,6 +250,54 @@ function prepareDurableAuthority(storagePath: string): Buffer | undefined {
 	restrictExistingAuthorityArtifacts(storagePath, keyPath);
 	unlinkSync(creatingPath);
 	return key;
+}
+
+/** The connection settings of the delivery-record file, set before its schema. */
+const DELIVERED_MESSAGES_SETTINGS = [
+	"PRAGMA journal_mode = WAL",
+	"PRAGMA synchronous = FULL",
+	"PRAGMA trusted_schema = OFF",
+] as const;
+
+/** The delivery records' table: each statement leaves a file that already has it as it is. */
+const DELIVERED_MESSAGES_SCHEMA = `
+	CREATE TABLE IF NOT EXISTS delivered_messages (
+		state TEXT NOT NULL CHECK (state IN ('reserved', 'accepted')),
+		message_id TEXT PRIMARY KEY NOT NULL,
+		signature TEXT NOT NULL,
+		delivered_at INTEGER NOT NULL,
+		target_identity TEXT,
+		question_target_session_id TEXT,
+		question_sender_group_identity TEXT,
+		question_answered INTEGER NOT NULL DEFAULT 0 CHECK (question_answered IN (0, 1))
+	) STRICT;
+	CREATE INDEX IF NOT EXISTS delivered_messages_age
+		ON delivered_messages(delivered_at);
+`;
+
+/**
+ * Makes the delivery-record file at `storagePath` ready before a cache opens it: its key and file are made, or checked,
+ * as the cache makes them, then its journal mode and schema are written on a thread of its own, so the cache that then
+ * opens it writes nothing to make it and never waits for the disk to sync. A pair the cache would refuse is left as it
+ * is, for the cache to refuse. `delayMs`: how long a test makes it take.
+ */
+export async function prepareDeliveredMessagesFile(
+	storagePath: string,
+	directoryExists = false,
+	delayMs = 0,
+): Promise<void> {
+	if (prepareDurableAuthority(storagePath, directoryExists) === undefined) return;
+	await prepareStoreFiles(
+		[
+			{
+				path: storagePath,
+				busyTimeoutMs: DATABASE_BUSY_TIMEOUT_MS,
+				settings: DELIVERED_MESSAGES_SETTINGS,
+				schema: DELIVERED_MESSAGES_SCHEMA,
+			},
+		],
+		delayMs,
+	);
 }
 
 export class InMemoryDeliveredMessageCache {
@@ -452,12 +503,14 @@ export class DeliveredMessageCache {
 		private readonly maxEntries = DELIVERED_MESSAGE_MAX_ENTRIES,
 		storagePath?: string,
 		private readonly maxBytes = DELIVERED_MESSAGE_MAX_BYTES,
+		/** The file's directory exists already (the broker holds it): it is not made again. */
+		directoryExists = false,
 	) {
 		if (storagePath === undefined) return;
 		this.storagePath = storagePath;
 		let database: SqliteDatabase | undefined;
 		try {
-			const authorityKey = prepareDurableAuthority(storagePath);
+			const authorityKey = prepareDurableAuthority(storagePath, directoryExists);
 			if (authorityKey === undefined) {
 				this.storageInvalid = true;
 				return;
@@ -465,9 +518,7 @@ export class DeliveredMessageCache {
 			this.authorityKey = authorityKey;
 			database = new DatabaseSync(storagePath) as unknown as SqliteDatabase;
 			database.exec(`PRAGMA busy_timeout = ${DATABASE_BUSY_TIMEOUT_MS}`);
-			database.exec("PRAGMA journal_mode = WAL");
-			database.exec("PRAGMA synchronous = FULL");
-			database.exec("PRAGMA trusted_schema = OFF");
+			for (const setting of DELIVERED_MESSAGES_SETTINGS) database.exec(setting);
 			database.exec("BEGIN IMMEDIATE");
 			const layout = database
 				.prepare(`
@@ -479,20 +530,7 @@ export class DeliveredMessageCache {
 			if (layout !== undefined && layout.columns > 0 && layout.answered === 0) {
 				database.exec("DROP TABLE delivered_messages");
 			}
-			database.exec(`
-				CREATE TABLE IF NOT EXISTS delivered_messages (
-					state TEXT NOT NULL CHECK (state IN ('reserved', 'accepted')),
-					message_id TEXT PRIMARY KEY NOT NULL,
-					signature TEXT NOT NULL,
-					delivered_at INTEGER NOT NULL,
-					target_identity TEXT,
-					question_target_session_id TEXT,
-					question_sender_group_identity TEXT,
-					question_answered INTEGER NOT NULL DEFAULT 0 CHECK (question_answered IN (0, 1))
-				) STRICT;
-				CREATE INDEX IF NOT EXISTS delivered_messages_age
-					ON delivered_messages(delivered_at);
-			`);
+			database.exec(DELIVERED_MESSAGES_SCHEMA);
 			database.exec("COMMIT");
 			database
 				.prepare("SELECT state, signature, delivered_at, target_identity, question_answered FROM delivered_messages LIMIT 0")

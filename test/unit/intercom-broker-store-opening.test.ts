@@ -1,0 +1,212 @@
+import assert from "node:assert/strict";
+import { type ChildProcess, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, test, vi } from "vitest";
+import { BROKER_STORE_OPEN_DELAY_ENV } from "../../packages/intercom/broker/crash-points.js";
+import { createMessageReader, writeMessage } from "../../packages/intercom/broker/framing.js";
+import { getBrokerAwayAsksPath, getBrokerSocketPath } from "../../packages/intercom/broker/paths.js";
+import { getJitiCliPath } from "../../packages/intercom/broker/spawn.js";
+import { IntercomBrokerFixture } from "../helpers/intercom-broker-fixture.js";
+
+/**
+ * The broker opens the files it keeps for sessions (asks waiting for away sessions, delivery records) when the first
+ * session registers. On a busy disk that opening takes seconds; meanwhile the broker must keep answering, and handle
+ * each connection's frames in the order they arrived once the files are open.
+ */
+
+/** A broker start from source, readiness and one registration: far above a healthy run (1-3 s). */
+const BROKER_WAIT_MS = 60_000;
+const SCENARIO_TIMEOUT_MS = 120_000;
+/** How long the opening is made to take, as a disk busy with other work makes it. */
+const OPEN_DELAY_MS = 5_000;
+/** A health answer slower than this came from a broker whose event loop waited for the opening. */
+const HEALTH_BOUND_MS = 2_500;
+
+const repoRoot = resolve(import.meta.dirname, "../..");
+const extensionDir = join(repoRoot, "packages/intercom");
+const roots: string[] = [];
+const fixtures: IntercomBrokerFixture[] = [];
+
+afterEach(async () => {
+	for (const fixture of fixtures.splice(0).reverse()) await fixture.cleanup();
+	for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function connected(socketPath: string): Promise<net.Socket> {
+	return new Promise((resolveConnected, reject) => {
+		const socket = net.connect(socketPath);
+		socket.once("connect", () => resolveConnected(socket));
+		socket.once("error", reject);
+	});
+}
+
+type Frame = { readonly type?: unknown; readonly requestId?: unknown } & Record<string, unknown>;
+
+/** Every frame the broker writes to `socket`, in order, and whether it closed the connection. */
+function frames(socket: net.Socket): { readonly received: Frame[]; closed: boolean } {
+	const seen = { received: [] as Frame[], closed: false };
+	socket.on(
+		"data",
+		createMessageReader(
+			(message) => {
+				if (typeof message === "object" && message !== null && !Array.isArray(message))
+					seen.received.push(message as Frame);
+			},
+			() => socket.destroy(),
+		),
+	);
+	socket.once("close", () => {
+		seen.closed = true;
+	});
+	return seen;
+}
+
+/** How long the broker took to answer a health request on `socket`. */
+async function healthAnswerMs(socket: net.Socket, seen: { readonly received: Frame[] }): Promise<number> {
+	const requestId = randomUUID();
+	const started = performance.now();
+	writeMessage(socket, { type: "health", requestId });
+	await vi.waitFor(() => assert.ok(seen.received.some((frame) => frame.requestId === requestId)), {
+		timeout: BROKER_WAIT_MS,
+		interval: 5,
+	});
+	return performance.now() - started;
+}
+
+async function startBroker(): Promise<{ root: string; agentDir: string; socketPath: string; broker: ChildProcess }> {
+	// Short root: a Unix socket path must fit in about 104 bytes.
+	const root = mkdtempSync(join(tmpdir(), "icso-"));
+	roots.push(root);
+	const agentDir = join(root, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	const fixture = new IntercomBrokerFixture(agentDir);
+	fixtures.push(fixture);
+	const broker: ChildProcess = spawn(
+		process.execPath,
+		[getJitiCliPath(extensionDir), join(extensionDir, "broker/broker.ts")],
+		{
+			env: {
+				...process.env,
+				ATOMIC_CODING_AGENT_DIR: agentDir,
+				PI_CODING_AGENT_DIR: undefined,
+				ATOMIC_STORAGE: undefined,
+				[BROKER_STORE_OPEN_DELAY_ENV]: String(OPEN_DELAY_MS),
+			},
+			stdio: "ignore",
+		},
+	);
+	fixture.trackBroker(broker);
+	const socketPath = getBrokerSocketPath(process.platform, agentDir);
+	const probe = await vi.waitFor(
+		async () => {
+			fixture.assertRunning();
+			return connected(socketPath);
+		},
+		{ timeout: BROKER_WAIT_MS, interval: 20 },
+	);
+	fixture.onCleanup(() => {
+		probe.destroy();
+	});
+	await healthAnswerMs(probe, frames(probe));
+	return { root, agentDir, socketPath, broker };
+}
+
+test(
+	"a broker answers health requests while the first registration's files open on a slow disk, then handles that connection's frames in order",
+	async () => {
+		const { root, agentDir, socketPath } = await startBroker();
+		assert.equal(existsSync(getBrokerAwayAsksPath(agentDir)), false, "nothing is kept before a session registers");
+
+		const first = await connected(socketPath);
+		const firstFrames = frames(first);
+		const listId = randomUUID();
+		const now = Date.now();
+		const registering = performance.now();
+		// The list request follows the registration on the same connection before its answer: it is handled after it.
+		writeMessage(first, {
+			type: "register",
+			session: {
+				name: "first",
+				cwd: root,
+				model: "test/model",
+				pid: process.pid,
+				startedAt: now,
+				lastActivity: now,
+			},
+		});
+		writeMessage(first, { type: "list", requestId: listId });
+
+		await new Promise((resolveWait) => setTimeout(resolveWait, 300));
+		const other = await connected(socketPath);
+		const otherFrames = frames(other);
+		const healthMs = await healthAnswerMs(other, otherFrames);
+		assert.ok(
+			healthMs < HEALTH_BOUND_MS,
+			`the broker answered a health request ${Math.round(healthMs)} ms late while the files opened`,
+		);
+
+		await vi.waitFor(() => assert.ok(firstFrames.received.some((frame) => frame.type === "registered")), {
+			timeout: BROKER_WAIT_MS,
+			interval: 20,
+		});
+		assert.ok(
+			performance.now() - registering >= OPEN_DELAY_MS * 0.8,
+			"the registration waited for the slow opening, so the run tested a slow disk",
+		);
+		await vi.waitFor(() => assert.ok(firstFrames.received.some((frame) => frame.requestId === listId)), {
+			timeout: BROKER_WAIT_MS,
+			interval: 20,
+		});
+		const types = firstFrames.received.map((frame) => frame.type);
+		assert.ok(
+			types.indexOf("registered") < types.indexOf("sessions"),
+			`the list was answered after the registration it followed: ${types.join(", ")}`,
+		);
+		assert.equal(firstFrames.closed, false, "the connection stayed open");
+		assert.equal(existsSync(getBrokerAwayAsksPath(agentDir)), true, "the registration opened the files");
+		first.destroy();
+		other.destroy();
+	},
+	SCENARIO_TIMEOUT_MS,
+);
+
+test(
+	"a broker told to stop while the first registration's files open refuses that registration at once, so its client registers with the next broker",
+	async () => {
+		const { root, socketPath, broker } = await startBroker();
+		const first = await connected(socketPath);
+		const firstFrames = frames(first);
+		const now = Date.now();
+		writeMessage(first, {
+			type: "register",
+			session: {
+				name: "first",
+				cwd: root,
+				model: "test/model",
+				pid: process.pid,
+				startedAt: now,
+				lastActivity: now,
+			},
+		});
+		await new Promise((resolveWait) => setTimeout(resolveWait, 300));
+		const stopping = performance.now();
+		broker.kill("SIGTERM");
+		await vi.waitFor(() => assert.ok(firstFrames.received.length > 0 || firstFrames.closed), {
+			timeout: BROKER_WAIT_MS,
+			interval: 20,
+		});
+		const answeredMs = performance.now() - stopping;
+		assert.deepEqual(
+			firstFrames.received.map((frame) => [frame.type, frame.code]),
+			[["registration_failed", "broker_retiring"]],
+			"the held registration is refused as retiring, never registered with a broker that is stopping",
+		);
+		assert.ok(answeredMs < HEALTH_BOUND_MS, `the refusal came ${Math.round(answeredMs)} ms after the stop`);
+		first.destroy();
+	},
+	SCENARIO_TIMEOUT_MS,
+);
