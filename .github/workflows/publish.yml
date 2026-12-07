@@ -1020,7 +1020,7 @@ jobs:
         with:
           node-version-file: package.json
           package-manager-cache: false
-      - uses: namespace-actions/download-artifact@7cbad919e4b0e09f17e9d6311a444ff002992b5b # v2.0.1
+      - uses: namespace-actions/download-artifact@fbf216ada51833b8c5b42f629ca2191ed520a111 # v3.0.0
         with:
           name: release-assets-${{ env.RELEASE_TAG }}
           path: release-assets
@@ -1056,11 +1056,11 @@ jobs:
           path: release-tooling
           sparse-checkout: scripts/release
           persist-credentials: false
-      - uses: namespace-actions/download-artifact@7cbad919e4b0e09f17e9d6311a444ff002992b5b # v2.0.1
+      - uses: namespace-actions/download-artifact@fbf216ada51833b8c5b42f629ca2191ed520a111 # v3.0.0
         with:
           name: release-assets-${{ env.RELEASE_TAG }}
           path: release-assets
-      - uses: namespace-actions/download-artifact@7cbad919e4b0e09f17e9d6311a444ff002992b5b # v2.0.1
+      - uses: namespace-actions/download-artifact@fbf216ada51833b8c5b42f629ca2191ed520a111 # v3.0.0
         with:
           name: atomic-windows-archives
           path: release-assets
