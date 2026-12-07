@@ -444,6 +444,8 @@ export class DeliveredMessageCache {
 	 * other work is done. `durable` resolves when it commits; nothing a write decides goes out before then.
 	 */
 	private batch?: { readonly committed: Promise<void>; resolve(): void; reject(error: unknown): void; failing?: true };
+	/** The rejected wait of the last batch when its commit failed, kept until the next write opens a new batch. */
+	private failedBatch?: Promise<void>;
 
 	constructor(
 		private readonly ttlMs = DELIVERED_MESSAGE_TTL_MS,
@@ -670,11 +672,12 @@ export class DeliveredMessageCache {
 	/**
 	 * Resolves once every write made so far is durable, or rejects when its commit failed; undefined when no write is
 	 * waiting to be committed. A message forwarded or confirmed on a decision this cache made waits for it first.
-	 * Ask in the same turn as the write it covers: once that write's batch has ended, by its commit or by a failure, this
-	 * is undefined again, and an undefined answer reads as nothing left to wait for, not as "committed".
+	 * Once a batch's commit failed, this keeps rejecting until the next write opens a new batch, so a wait asked for
+	 * after the failure ended the batch is never read as durable. A wait asked for after a later write covers that
+	 * write's batch instead: ask in the same turn as the write it covers.
 	 */
 	durable(): Promise<void> | undefined {
-		return this.batch?.committed;
+		return this.batch?.committed ?? this.failedBatch;
 	}
 
 	close(): void {
@@ -688,6 +691,7 @@ export class DeliveredMessageCache {
 	private joinBatch(database: SqliteDatabase): void {
 		if (this.batch !== undefined) return;
 		database.exec("BEGIN IMMEDIATE");
+		this.failedBatch = undefined;
 		let resolve = (): void => {};
 		let reject = (_error: unknown): void => {};
 		const committed = new Promise<void>((settle, fail) => {
@@ -715,6 +719,7 @@ export class DeliveredMessageCache {
 				// SQLite already rolled the transaction back.
 			}
 			batch.reject(error);
+			this.failedBatch = batch.committed;
 			return;
 		}
 		this.restrictArtifacts();

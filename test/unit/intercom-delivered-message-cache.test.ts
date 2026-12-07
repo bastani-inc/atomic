@@ -166,6 +166,42 @@ test("a batch whose commit fails rejects the wait of every write in it", async (
 	}
 });
 
+test("a wait asked for after a failed commit has ended reads as failed until the next write, never as durable", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "intercom-delivered-late-wait-"));
+	const previous = process.env[BROKER_COMMIT_FAILS_FOR_ENV];
+	process.env[BROKER_COMMIT_FAILS_FOR_ENV] = "late";
+	try {
+		const cache = new DeliveredMessageCache(undefined, undefined, join(dir, "delivered.sqlite"));
+		assert.equal(cache.reserve("late", "signature-late"), "recorded");
+		// The batch ends, by its failed commit, before anyone asks.
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.equal(cache.lookup("late", "signature-late"), "miss", "the failed commit rolled the record back");
+		const late = cache.durable();
+		assert.ok(late !== undefined, "a wait asked for after the failed commit is not read as nothing left to wait for");
+		await assert.rejects(late, /disk I\/O error/);
+		const outcome = await new Promise<string>((resolve) =>
+			afterDurable(
+				cache,
+				() => resolve("sent"),
+				() => resolve("failed"),
+			),
+		);
+		assert.equal(outcome, "failed", "an answer decided on the failed batch's records is never sent as durable");
+
+		// The next write opens a new batch: its wait is its own, and once it commits nothing is left to wait for.
+		assert.equal(cache.reserve("after", "signature-after"), "recorded");
+		await cache.durable();
+		assert.equal(cache.durable(), undefined);
+		assert.equal(cache.lookup("after", "signature-after"), "uncertain", "the new batch's record committed");
+		cache.close();
+	} finally {
+		if (previous === undefined) delete process.env[BROKER_COMMIT_FAILS_FOR_ENV];
+		else process.env[BROKER_COMMIT_FAILS_FOR_ENV] = previous;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("an answered question is durable only once its commit runs, and an answer sent after the records are durable waits for it", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "intercom-delivered-answered-"));
 	const path = join(dir, "delivered.sqlite");
