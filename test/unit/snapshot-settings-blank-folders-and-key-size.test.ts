@@ -91,7 +91,7 @@ describe("a client-side encryption key given as bytes", () => {
 						source: layer.source,
 						field: "snapshots.encryption.key",
 						summary: "Snapshot client-side encryption key must decode to exactly 32 bytes (256 bits)",
-						hint: `Generate a key with \`openssl rand -base64 32\` and store it in ATOMIC_SNAPSHOTS_ENCRYPTION_KEY or a mode-0600 file referenced by snapshots.encryption.keyFile. See ${DOCS}`,
+						hint: `Use the key this storage was encrypted with, as 32 bytes, 64 hex digits or base64 (for new storage, make one with \`openssl rand -base64 32\`): pass it as snapshots.encryption.key. See ${DOCS}`,
 					},
 					`${layer.source}: ${key.byteLength}-byte key`,
 				);
