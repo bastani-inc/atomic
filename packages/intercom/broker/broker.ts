@@ -2546,6 +2546,7 @@ class IntercomBroker {
                 deliveredMessages: {
                   lookupForTarget: (...args) => this.deliveredMessages.lookupForTarget(...args),
                   lookupQuestionTarget: (...args) => this.deliveredMessages.lookupQuestionTarget(...args),
+                  durable: () => this.deliveredMessages.durable(),
                 },
                 dispatch: (socket, clientMessage, senderId) => this.dispatchSend(socket, clientMessage, senderId),
                 revokeReleasedReservation: (key, ownerSessionId) => this.revokeReleasedReservation(key, ownerSessionId),

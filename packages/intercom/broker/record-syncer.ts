@@ -11,32 +11,44 @@ const { DatabaseSync } = builtin("node:sqlite");
 const walPath = workerData.path + "-wal";
 let wal;
 let database;
+let commitsSinceCheckpoint = 0;
+// The log the connection writes, as it is now: opened again when the file at its path is no longer the one held. A log
+// that is not there was not written where this thread looks, so nothing it could sync is known to be durable.
+function currentLog() {
+  const atPath = fs.statSync(walPath);
+  if (wal !== undefined) {
+    const held = fs.fstatSync(wal);
+    if (held.ino === atPath.ino && held.dev === atPath.dev) return wal;
+    fs.closeSync(wal);
+    wal = undefined;
+  }
+  wal = fs.openSync(walPath, "r+");
+  return wal;
+}
 parentPort.on("message", (first) => {
   // Every request already queued is answered by the same sync: each asks that what was committed before it is durable.
   let through = first.id;
-  for (let next = receiveMessageOnPort(parentPort); next !== undefined; next = receiveMessageOnPort(parentPort))
+  let commits = first.commits;
+  for (let next = receiveMessageOnPort(parentPort); next !== undefined; next = receiveMessageOnPort(parentPort)) {
     through = next.message.id;
+    commits += next.message.commits;
+  }
   try {
     if (workerData.delayMs > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, workerData.delayMs);
     if (workerData.fails) throw new Error("disk I/O error");
-    if (wal === undefined) {
-      try {
-        wal = fs.openSync(walPath, "r+");
-      } catch (error) {
-        if (error.code !== "ENOENT") throw error;
+    fs.fsyncSync(currentLog());
+    // The writing connection never checkpoints (that would sync on its thread): the log is copied into the database
+    // here once about as much was committed as SQLite's own automatic checkpoint waits for. Counted in commits, not in
+    // the log's size: a log that was copied keeps its size as it is written over again.
+    commitsSinceCheckpoint += commits;
+    if (commitsSinceCheckpoint >= workerData.checkpointCommits) {
+      if (database === undefined) {
+        database = new DatabaseSync(workerData.path);
+        database.exec("PRAGMA busy_timeout = " + workerData.busyTimeoutMs);
       }
-    }
-    if (wal !== undefined) {
-      fs.fsyncSync(wal);
-      // The broker's connection never checkpoints (that would sync on its thread): the log is copied into the database
-      // here once it has grown, as SQLite's own automatic checkpoint would.
-      if (fs.fstatSync(wal).size > workerData.checkpointBytes) {
-        if (database === undefined) {
-          database = new DatabaseSync(workerData.path);
-          database.exec("PRAGMA busy_timeout = " + workerData.busyTimeoutMs);
-        }
-        database.prepare("PRAGMA wal_checkpoint(PASSIVE)").get();
-      }
+      const progress = database.prepare("PRAGMA wal_checkpoint(PASSIVE)").get();
+      // Copied in full, the log starts over; a reader that kept part of it back has the rest copied next time.
+      if (progress !== undefined && progress.busy === 0 && progress.log === progress.checkpointed) commitsSinceCheckpoint = 0;
     }
     parentPort.postMessage({ through, ok: true });
   } catch (error) {
@@ -45,18 +57,25 @@ parentPort.on("message", (first) => {
 });
 `;
 
-/** The log size past which the syncing thread copies it into the database: SQLite's own default, 1,000 pages. */
-const CHECKPOINT_BYTES = 4 * 1024 * 1024;
+/**
+ * How many commits the syncing thread lets pass between copies of the log into the database: about SQLite's own
+ * automatic checkpoint of 1,000 pages, with a few pages per commit. Each copy lets the log start over, and the writing
+ * connection syncs the log's header then, once.
+ */
+const CHECKPOINT_COMMITS = 250;
 
 /**
  * Syncs a SQLite database's write-ahead log on a thread of its own. The connection that writes it commits without
- * syncing (`synchronous = NORMAL`, no automatic checkpoint), so a commit never waits for the disk on that connection's
+ * syncing (`synchronous = NORMAL`, no automatic checkpoint), so a commit does not wait for the disk on that connection's
  * thread; what it committed is durable once a sync it asked for after the commit has resolved.
  */
 export interface RecordSyncer {
-	/** Resolves once everything committed before this call is durable; rejects when the sync failed. */
+	/** Resolves once everything committed before this call is durable; rejects when the sync failed or cannot run. */
 	sync(): Promise<void>;
-	/** Ends the thread. What it had not answered is left to the caller, which syncs the log itself as it closes. */
+	/**
+	 * Ends the thread. Every sync still waiting, and every later one, is rejected: the caller syncs the log itself as it
+	 * closes, and settles what waited on those syncs from that.
+	 */
 	stop(): void;
 }
 
@@ -70,12 +89,13 @@ export function startRecordSyncer(
 		// source a module. Under Node's permission model a worker is restricted only by the flags it starts with, so there
 		// it keeps them.
 		execArgv: process.permission === undefined ? [] : undefined,
-		workerData: { path, busyTimeoutMs, delayMs, fails, checkpointBytes: CHECKPOINT_BYTES },
+		workerData: { path, busyTimeoutMs, delayMs, fails, checkpointCommits: CHECKPOINT_COMMITS },
 	});
 	// Held open only while a sync is awaited, so an idle syncer never keeps the process alive.
 	worker.unref();
 	let nextId = 0;
-	let stopped = false;
+	/** Set once the thread can sync no more (it failed, exited or was stopped): every sync from then on is refused. */
+	let ended: Error | undefined;
 	const waiting = new Map<number, { resolve(): void; reject(error: Error): void }>();
 	const settleThrough = (through: number, error?: Error): void => {
 		for (const [id, waiter] of waiting) {
@@ -86,26 +106,27 @@ export function startRecordSyncer(
 		}
 		if (waiting.size === 0) worker.unref();
 	};
-	const failAll = (error: Error): void => settleThrough(Number.POSITIVE_INFINITY, error);
+	const end = (error: Error): void => {
+		ended ??= error;
+		settleThrough(Number.POSITIVE_INFINITY, ended);
+	};
 	worker.on("message", (answer: { through: number; ok: boolean; message?: string }) =>
 		settleThrough(answer.through, answer.ok ? undefined : new Error(answer.message ?? "the log could not be synced")),
 	);
-	worker.on("error", (error) => failAll(error));
-	worker.on("exit", (code) => {
-		if (!stopped) failAll(new Error(`the thread syncing the log exited with code ${code}`));
-	});
+	worker.on("error", (error) => end(error));
+	worker.on("exit", (code) => end(new Error(`the thread syncing the log exited with code ${code}`)));
 	return {
 		sync: () => {
-			if (stopped) return Promise.reject(new Error("the thread syncing the log has stopped"));
+			if (ended !== undefined) return Promise.reject(ended);
 			const id = ++nextId;
 			const answered = new Promise<void>((resolve, reject) => waiting.set(id, { resolve, reject }));
 			worker.ref();
-			worker.postMessage({ id });
+			// One request per commit: the thread counts them toward its next copy of the log into the database.
+			worker.postMessage({ id, commits: 1 });
 			return answered;
 		},
 		stop: () => {
-			stopped = true;
-			waiting.clear();
+			end(new Error("the thread syncing the log has stopped"));
 			void worker.terminate();
 		},
 	};

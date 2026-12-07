@@ -4,6 +4,7 @@ import {
 	existsSync,
 	mkdtempSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	statSync,
 	symlinkSync,
@@ -98,30 +99,58 @@ test("a failed sync rejects the wait of every write in it, and the cache then an
 	}
 });
 
-test("closing the cache while a sync runs syncs what it committed before the connection closes", async () => {
+test("closing the cache while syncs run syncs what it committed before the connection closes, and settles every batch waiting", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "intercom-delivered-sync-close-"));
 	const path = join(dir, "delivered.sqlite");
 	try {
 		await withEnv({ [BROKER_RECORD_SYNC_DELAY_ENV]: "5000" }, async () => {
 			const cache = new DeliveredMessageCache(undefined, undefined, path);
 			assert.equal(cache.reserve("closing", "signature-closing"), "recorded");
-			const durable = cache.durable();
+			const first = cache.durable();
 			await new Promise((resolve) => setImmediate(resolve));
+			assert.equal(cache.reserve("closing-too", "signature-closing-too"), "recorded");
+			const second = cache.durable();
+			await new Promise((resolve) => setImmediate(resolve));
+			assert.notEqual(first, second, "two batches, each committed and waiting for its sync");
 			const started = performance.now();
 			cache.close();
-			await durable;
+			await Promise.all([first, second]);
 			assert.ok(
 				performance.now() - started < 4_000,
-				"close synced the log itself, without waiting for the slow sync",
+				"close synced the log itself, without waiting for the slow syncs",
 			);
 			const outside = new DatabaseSync(path);
-			assert.equal(Number(outside.prepare("SELECT count(*) AS n FROM delivered_messages").get()?.n), 1);
+			assert.equal(Number(outside.prepare("SELECT count(*) AS n FROM delivered_messages").get()?.n), 2);
 			outside.close();
 		});
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+// Windows refuses to move a file SQLite holds open, so only POSIX can lose the log from under its path.
+test.skipIf(process.platform === "win32")(
+	"a sync that finds no log where the cache's connection writes it fails, never reports the records durable",
+	async () => {
+		const dir = mkdtempSync(join(tmpdir(), "intercom-delivered-sync-moved-"));
+		const path = join(dir, "delivered.sqlite");
+		try {
+			await withEnv({ [BROKER_RECORD_SYNC_DELAY_ENV]: "500" }, async () => {
+				const cache = new DeliveredMessageCache(undefined, undefined, path);
+				assert.equal(cache.reserve("moved", "signature-moved"), "recorded");
+				const durable = cache.durable() ?? Promise.resolve();
+				await new Promise((resolve) => setImmediate(resolve));
+				// The connection still writes the log it holds open; nothing is at the path the sync looks at.
+				renameSync(`${path}-wal`, join(dir, "elsewhere-wal"));
+				await assert.rejects(durable, /ENOENT|no such file/);
+				renameSync(join(dir, "elsewhere-wal"), `${path}-wal`);
+				cache.close();
+			});
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	},
+);
 
 test("a delete blocked by another writer fails within its short busy timeout, and later deletes still land (#5096)", async () => {
 	const directory = mkdtempSync(join(tmpdir(), "intercom-forget-busy-"));

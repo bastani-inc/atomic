@@ -126,7 +126,7 @@ export const DELIVERY_NOT_CONFIRMED_REASON =
  * (see {@link DeliveredMessageCache.durable}).
  */
 export function afterDurable(
-	cache: Pick<DeliveredMessageCache, "durable">,
+	cache: Partial<Pick<DeliveredMessageCache, "durable">>,
 	then: () => void,
 	failed: () => void,
 ): void {
@@ -499,8 +499,11 @@ export class DeliveredMessageCache {
 	 * other work is done. `durable` resolves when it commits; nothing a write decides goes out before then.
 	 */
 	private batch?: { readonly committed: Promise<void>; resolve(): void; reject(error: unknown): void; failing?: true };
-	/** The latest committed batch whose sync has not answered yet: every earlier one is synced when it is. */
-	private unsynced?: { readonly committed: Promise<void>; resolve(): void; reject(error: unknown): void };
+	/** The committed batches whose sync has not answered yet, oldest first. */
+	private readonly unsynced: Array<{ readonly committed: Promise<void>; resolve(): void; reject(error: unknown): void }> =
+		[];
+	/** Set as the cache closes: what it synced itself settles its batches, not the syncer's ended thread. */
+	private closing = false;
 	/** Syncs what this cache commits off the caller's thread; undefined when it commits with a sync of its own. */
 	private syncer?: RecordSyncer;
 
@@ -745,14 +748,16 @@ export class DeliveredMessageCache {
 	 * have recorded it again.
 	 */
 	durable(): Promise<void> | undefined {
-		return this.batch?.committed ?? this.unsynced?.committed;
+		return this.batch?.committed ?? this.unsynced.at(-1)?.committed;
 	}
 
 	close(): void {
 		this.commitBatch();
-		// What was committed but not yet synced is synced here, on this thread, before the connection closes.
-		if (this.unsynced !== undefined && this.storagePath !== undefined) {
-			const waiting = this.unsynced;
+		this.closing = true;
+		// What was committed but not yet synced is synced here, on this thread, before the connection closes: every batch
+		// still waiting for its sync is settled by that one.
+		if (this.unsynced.length > 0 && this.storagePath !== undefined) {
+			const waiting = this.unsynced.splice(0);
 			try {
 				const wal = openSync(`${this.storagePath}-wal`, "r+");
 				try {
@@ -760,11 +765,10 @@ export class DeliveredMessageCache {
 				} finally {
 					closeSync(wal);
 				}
-				waiting.resolve();
+				for (const batch of waiting) batch.resolve();
 			} catch (error) {
-				waiting.reject(error);
+				for (const batch of waiting) batch.reject(error);
 			}
-			this.unsynced = undefined;
 		}
 		this.syncer?.stop();
 		this.restrictArtifacts();
@@ -814,15 +818,21 @@ export class DeliveredMessageCache {
 			batch.resolve();
 			return;
 		}
-		// Syncs end in the order they were asked for, so the latest batch waiting for one stands for every earlier one.
-		this.unsynced = batch;
+		// Syncs end in the order they were asked for: each batch leaves the waiting list as its own sync answers.
+		this.unsynced.push(batch);
+		const settled = (): boolean => {
+			const index = this.unsynced.indexOf(batch);
+			if (index < 0) return false;
+			this.unsynced.splice(index, 1);
+			return true;
+		};
 		syncer.sync().then(
 			() => {
-				if (this.unsynced === batch) this.unsynced = undefined;
-				batch.resolve();
+				if (settled()) batch.resolve();
 			},
 			(error: unknown) => {
-				if (this.unsynced === batch) this.unsynced = undefined;
+				// Closing settled it already, from its own sync.
+				if (!settled() || this.closing) return;
 				// What was committed may or may not be on the disk now: the cache answers for nothing from here on, so no send
 				// is forwarded or confirmed on a record that a crash could take back.
 				this.storageInvalid = true;
