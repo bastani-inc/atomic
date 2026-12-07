@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "vitest";
@@ -122,6 +133,45 @@ describe("files the subagents package rewrites while other processes may read th
 			}
 			assert.equal(readFileSync(path).toString("utf8"), "old");
 			assert.deepEqual(readdirSync(dir), [".last-cleanup"]);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"saving an override through a settings.json that is a link updates the file it links to and keeps the link",
+		async () => {
+			const project = temporaryDirectory();
+			mkdirSync(join(project, ".agents"));
+			const dotfiles = temporaryDirectory();
+			const linked = join(dotfiles, "atomic-settings.json");
+			writeFileSync(linked, `${JSON.stringify({ theme: "dark" })}\n`);
+			mkdirSync(join(project, ".atomic"));
+			symlinkSync(linked, join(project, ".atomic", "settings.json"));
+
+			const settingsPath = await saveBuiltinAgentOverride(project, "worker", "project", { model: "chosen" });
+
+			assert.equal(settingsPath, join(project, ".atomic", "settings.json"));
+			assert.ok(lstatSync(settingsPath).isSymbolicLink(), "settings.json is still a link");
+			assert.deepEqual(JSON.parse(readFileSync(linked).toString("utf8")), {
+				theme: "dark",
+				subagents: { agentOverrides: { worker: { model: "chosen" } } },
+			});
+			assert.deepEqual(readdirSync(dotfiles), ["atomic-settings.json"]);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"saving an override keeps a settings.json readable only by its owner that way",
+		async () => {
+			const project = temporaryDirectory();
+			mkdirSync(join(project, ".agents"));
+			mkdirSync(join(project, ".atomic"));
+			const settingsPath = join(project, ".atomic", "settings.json");
+			writeFileSync(settingsPath, "{}\n", { mode: 0o600 });
+			chmodSync(settingsPath, 0o600);
+
+			await saveBuiltinAgentOverride(project, "worker", "project", { model: "chosen" });
+
+			assert.equal(statSync(settingsPath).mode & 0o777, 0o600);
 		},
 	);
 });
