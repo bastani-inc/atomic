@@ -716,10 +716,10 @@ export const MAX_STACK_LAYERS_WRITTEN = 4;
 export const LAYER_CHUNK_SIZE_BYTES = MAX_SNAPSHOT_CHUNK_SIZE_BYTES;
 
 /**
- * Data a layer may hold per bucket of snapshots.chunkSizeBytes it touches, on average, and still count as scattered
- * (see LAYER_CHUNK_SIZE_BYTES): an eighth of the default 8 MiB bucket.
+ * The share of each snapshots.chunkSizeBytes bucket it touches a layer may fill, on average, and still count as
+ * scattered (see LAYER_CHUNK_SIZE_BYTES): an eighth, 1 MiB of the default 8 MiB bucket.
  */
-export const SCATTERED_LAYER_BYTES_PER_BUCKET = 1024 * 1024;
+export const SCATTERED_LAYER_BUCKET_FILL = 1 / 8;
 
 /**
  * How many times the bytes of one diff against the base a generation's layers may hold; a save past it writes one diff

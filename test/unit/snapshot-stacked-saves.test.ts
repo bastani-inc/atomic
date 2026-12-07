@@ -134,6 +134,7 @@ function machine(
 		readonly keepGenerations?: number;
 		/** Keep prepared bases in their own storage beside the snapshot storage. */
 		readonly separateBaseStorage?: boolean;
+		readonly chunkSizeBytes?: number;
 	} = {},
 ) {
 	const agentDir = join(root, name, "agent");
@@ -147,6 +148,7 @@ function machine(
 		...(settings.maxDiffBytes !== undefined ? { maxDiffBytes: settings.maxDiffBytes } : {}),
 		...(settings.keepGenerations !== undefined ? { keepGenerations: settings.keepGenerations } : {}),
 		...(settings.separateBaseStorage ? { baseStorage: pathToFileURL(join(root, "base-store")).toString() } : {}),
+		...(settings.chunkSizeBytes !== undefined ? { chunkSizeBytes: settings.chunkSizeBytes } : {}),
 	};
 	const common = { snapshots, agentDir, env: {} };
 	return {
@@ -611,22 +613,24 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		assert.equal(await t.store.getHead("back-fork"), undefined);
 	}, 180_000);
 
-	test("a layer of dense writes keeps 8 MiB chunks, and rebuilds byte for byte", async () => {
-		const t = await setUp("atomic-stack-dense-xfs-");
-		const wt = t.mount("wt");
-		await t.init(wt, "dense");
-		// One diff against the base large enough that a dense 32 MiB layer still stacks on it.
-		writeFileSync(join(wt, "keep.bin"), randomBytes(48 * 1024 * 1024));
-		const ids = [(await t.a.save(wt, "dense")).snapshotId];
-		writeFileSync(join(wt, "dense.bin"), randomBytes(32 * 1024 * 1024));
-		const saved = await t.a.save(wt, "dense");
-		ids.push(saved.snapshotId);
-		const layers = manifestLayers(await manifestOf(t.store, saved.snapshotId));
-		assert.equal(layers.length, 2, "one layer for the dense writes");
-		// Its chunks are already large: 64 MiB ones would buy a wake nothing and hold more in memory at once.
-		assert.equal(layers[1]!.chunkSizeBytes, 8 * 1024 * 1024);
-		await assertGenerationsRebuild(t.store, ids, t.prepared.localBasePath, join(t.root, "rebuilt"));
-	}, 180_000);
+	test("a layer of dense writes keeps snapshots.chunkSizeBytes, whatever its size, and rebuilds byte for byte", async () => {
+		for (const chunkSizeBytes of [undefined, 256 * 1024]) {
+			const t = await setUp("atomic-stack-dense-xfs-", chunkSizeBytes === undefined ? {} : { chunkSizeBytes });
+			const wt = t.mount("wt");
+			await t.init(wt, "dense");
+			// One diff against the base large enough that a dense 32 MiB layer still stacks on it.
+			writeFileSync(join(wt, "keep.bin"), randomBytes(48 * 1024 * 1024));
+			const ids = [(await t.a.save(wt, "dense")).snapshotId];
+			writeFileSync(join(wt, "dense.bin"), randomBytes(32 * 1024 * 1024));
+			const saved = await t.a.save(wt, "dense");
+			ids.push(saved.snapshotId);
+			const layers = manifestLayers(await manifestOf(t.store, saved.snapshotId));
+			assert.equal(layers.length, 2, "one layer for the dense writes");
+			// Its chunks are already full: 64 MiB ones would buy a wake nothing and hold more in memory at once.
+			assert.equal(layers[1]!.chunkSizeBytes, chunkSizeBytes ?? 8 * 1024 * 1024);
+			await assertGenerationsRebuild(t.store, ids, t.prepared.localBasePath, join(t.root, "rebuilt"));
+		}
+	}, 240_000);
 
 	test("a save of thousands of scattered block writes still stacks, and rebuilds byte for byte", async () => {
 		const t = await setUp("atomic-stack-scattered-xfs-");

@@ -173,7 +173,7 @@ import {
 	type PrepareSnapshotBaseOptions,
 	type PrepareSnapshotBaseResult,
 	type SaveSnapshotOptions,
-	SCATTERED_LAYER_BYTES_PER_BUCKET,
+	SCATTERED_LAYER_BUCKET_FILL,
 	type SnapshotBaseSummary,
 	type SnapshotCheckpointContext,
 	SnapshotError,
@@ -1429,7 +1429,7 @@ function stackedManifestGrowthBound(
 
 /**
  * The chunk size of a layer with `ranges`: LAYER_CHUNK_SIZE_BYTES when its writes are scattered thinly across the image
- * (less than SCATTERED_LAYER_BYTES_PER_BUCKET in each `chunkSizeBytes` bucket it touches, on average), where a wake
+ * (filling less than SCATTERED_LAYER_BUCKET_FILL of each `chunkSizeBytes` bucket it touches, on average), where a wake
  * would otherwise request a small chunk for each of thousands of buckets; `chunkSizeBytes` when they're dense, whose
  * chunks are already large and would only hold more in memory at once as 64 MiB ones.
  */
@@ -1448,7 +1448,7 @@ function layerChunkSizeBytes(
 		lastTouched = Math.max(lastTouched, last);
 		dataBytes += range.length;
 	}
-	return touched > 0 && dataBytes < touched * SCATTERED_LAYER_BYTES_PER_BUCKET
+	return touched > 0 && dataBytes < touched * chunkSizeBytes * SCATTERED_LAYER_BUCKET_FILL
 		? LAYER_CHUNK_SIZE_BYTES
 		: chunkSizeBytes;
 }
