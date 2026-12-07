@@ -65,8 +65,9 @@ a read-only loop mount, and the XFS lane tests it (test/unit/snapshot-image-chec
 test/unit/snapshot-restore-steps-linux.test.ts); these rows were found before it did. On
 the macOS lane, test/unit/snapshot-platform-images.test.ts runs the check after the unmount ("a worktree with no edits
 since its save restores in place after another worktree saved a newer generation") and the rollback's check ("puts the
-previous image back, mounts it again and counts it clean"). No test there yet restores over a worktree whose image is not
-mounted, which the overwrite guard's check is for.
+previous image back, mounts it again and counts it clean"). The overwrite guard's check, which reads a worktree's image
+while it is not mounted, runs on the macOS and Windows lanes in "restores in place where the detached image is untouched
+since its save, and refuses where its files changed since".
 
 - packages/coding-agent/src/core/snapshots/restore.ts restoreSnapshotInternal (the overwrite guard): changing the conditions before the check of a detached image (`options.mountController === undefined`, `options.snapshots?.mountController === undefined`, `!config.mountHelper`, the controller's `isMounted` test, or the comparison of the check's answer with `undefined`) to `true`, `false` or the opposite, emptying the block that then clears `hasUnsavedLocalEdits`, or setting it to `true` there.
 - packages/coding-agent/src/core/snapshots/restore.ts restoreSnapshotInternal (after the unmount): changing the conditions before the check of the detached image (`usesBuiltInMount && …`) to `true`, `false` or `||`, comparing the marker's chain or image path with `!==`, testing `localMarker === undefined`, or changing `shownUntouched === undefined` to `true`.
