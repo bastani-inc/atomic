@@ -25,6 +25,18 @@ const VERSION_ADOPTION_ORIGIN = "https://atomic-version-adoption.bastani-atomic.
 const RELEASE_VERSION = "1.2.3";
 
 const changelogFixture = vi.hoisted(() => ({ path: "" }));
+const renameHook = vi.hoisted(() => ({ afterRename: undefined as (() => void) | undefined }));
+
+vi.mock("../src/core/rename-retry.ts", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../src/core/rename-retry.ts")>();
+	return {
+		...actual,
+		renameReplacingAsync: async (...args: Parameters<typeof actual.renameReplacingAsync>) => {
+			await actual.renameReplacingAsync(...args);
+			renameHook.afterRename?.();
+		},
+	};
+});
 
 vi.mock("../src/modes/interactive/interactive-mode-deps.js", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("../src/modes/interactive/interactive-mode-deps.js")>();
@@ -104,6 +116,7 @@ afterEach(() => {
 	vi.unstubAllEnvs();
 	vi.restoreAllMocks();
 	changelogFixture.path = "";
+	renameHook.afterRename = undefined;
 	if (tempDir) {
 		rmSync(tempDir, { recursive: true, force: true });
 		tempDir = undefined;
@@ -762,6 +775,32 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 			await new Promise((resolve) => setTimeout(resolve, 40));
 			assert.equal(writableFetch.mock.calls.length, 0);
 			chmodSync(writableAgentDir, 0o700);
+
+			const writableStateAgentDir = join(tempDir!, "world-writable-state-file-agent");
+			mkdirSync(join(writableStateAgentDir, "cache"), { recursive: true });
+			const writableStatePath = join(writableStateAgentDir, "cache", "version-adoption-state.json");
+			writeFileSync(writableStatePath, JSON.stringify({ reportedVersions: [] }));
+			chmodSync(writableStatePath, 0o666);
+			const writableStateFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
+			vi.spyOn(globalThis, "fetch").mockImplementation(writableStateFetch);
+			const writableStateManager = SettingsManager.create(cwd, writableStateAgentDir);
+			reportInstallTelemetry({ settingsManager: writableStateManager }, "4.0.8");
+			await new Promise((resolve) => setTimeout(resolve, 40));
+			assert.equal(writableStateFetch.mock.calls.length, 0);
+			chmodSync(writableStatePath, 0o600);
+
+			const writableSettingsAgentDir = join(tempDir!, "world-writable-settings-file-agent");
+			mkdirSync(writableSettingsAgentDir, { recursive: true });
+			const writableSettingsPath = join(writableSettingsAgentDir, "settings.json");
+			writeFileSync(writableSettingsPath, JSON.stringify({ enableInstallTelemetry: true }));
+			chmodSync(writableSettingsPath, 0o666);
+			const writableSettingsFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
+			vi.spyOn(globalThis, "fetch").mockImplementation(writableSettingsFetch);
+			const writableSettingsManager = SettingsManager.create(cwd, writableSettingsAgentDir);
+			reportInstallTelemetry({ settingsManager: writableSettingsManager }, "4.0.9");
+			await new Promise((resolve) => setTimeout(resolve, 40));
+			assert.equal(writableSettingsFetch.mock.calls.length, 0);
+			chmodSync(writableSettingsPath, 0o600);
 		}
 	});
 
@@ -810,20 +849,108 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 		});
 	});
 
-	it("rechecks process opt-out before dispatching an async file-backed ping", async () => {
-		const agentDir = join(tempDir!, "async-optout-agent");
-		const cwd = join(tempDir!, "async-optout-cwd");
+	it("rechecks disk consent after the state write, catching mid-flight disk opt-outs and disappearing env overrides", async () => {
+		const agentDir = join(tempDir!, "midflight-disk-optout-agent");
+		const cwd = join(tempDir!, "midflight-disk-optout-cwd");
 		mkdirSync(agentDir, { recursive: true });
 		mkdirSync(cwd, { recursive: true });
 
 		const fetchMock = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
 		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
 
+		let renameRan = false;
+		renameHook.afterRename = () => {
+			renameRan = true;
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ enableInstallTelemetry: false }, null, 2));
+		};
 		const manager = SettingsManager.create(cwd, agentDir);
 		reportInstallTelemetry({ settingsManager: manager }, "5.1.1");
-		vi.stubEnv("ATOMIC_TELEMETRY", "0");
-		await new Promise((resolve) => setTimeout(resolve, 40));
+		await vi.waitFor(() => assert.equal(renameRan, true));
+		await new Promise((resolve) => setTimeout(resolve, 30));
 		assert.equal(fetchMock.mock.calls.length, 0);
+
+		const overrideDropDir = join(tempDir!, "midflight-override-drop-agent");
+		mkdirSync(overrideDropDir, { recursive: true });
+		writeFileSync(join(overrideDropDir, "settings.json"), JSON.stringify({ enableInstallTelemetry: false }, null, 2));
+		const overrideDropManager = SettingsManager.create(cwd, overrideDropDir);
+		vi.stubEnv("ATOMIC_TELEMETRY", "1");
+		let overrideRenameRan = false;
+		renameHook.afterRename = () => {
+			overrideRenameRan = true;
+			delete process.env.ATOMIC_TELEMETRY;
+		};
+		reportInstallTelemetry({ settingsManager: overrideDropManager }, "5.1.2");
+		await vi.waitFor(() => assert.equal(overrideRenameRan, true));
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		assert.equal(fetchMock.mock.calls.length, 0);
+	});
+
+	it("does not let an earlier overlapping 2xx response clear a newer active 429 backoff", async () => {
+		let resolveFirst!: (response: Response) => void;
+		const firstPromise = new Promise<Response>((resolve) => {
+			resolveFirst = resolve;
+		});
+		const responses = [
+			firstPromise,
+			Promise.resolve(new Response(null, { status: 429, headers: { "Retry-After": "300" } })),
+		];
+		const fetchMock = vi.fn(() => responses.shift() ?? Promise.resolve(new Response(null, { status: 204 })));
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
+
+		const memManager = SettingsManager.inMemory();
+		reportInstallTelemetry({ settingsManager: memManager }, "6.0.1");
+		reportInstallTelemetry({ settingsManager: memManager }, "6.0.2");
+		await Promise.resolve();
+		await Promise.resolve();
+		assert.equal(fetchMock.mock.calls.length, 2);
+
+		resolveFirst(new Response(null, { status: 204 }));
+		await Promise.resolve();
+		await Promise.resolve();
+
+		reportInstallTelemetry({ settingsManager: memManager }, "6.0.3");
+		assert.equal(fetchMock.mock.calls.length, 2);
+
+		const agentDir = join(tempDir!, "out-of-order-agent");
+		const cwd = join(tempDir!, "out-of-order-cwd");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(cwd, { recursive: true });
+		const statePath = join(agentDir, "cache", "version-adoption-state.json");
+
+		let resolveFileFirst!: (response: Response) => void;
+		const fileFirstPromise = new Promise<Response>((resolve) => {
+			resolveFileFirst = resolve;
+		});
+		const fileResponses = [
+			fileFirstPromise,
+			Promise.resolve(new Response(null, { status: 429, headers: { "Retry-After": "300" } })),
+		];
+		const fileFetch = vi.fn(() => fileResponses.shift() ?? Promise.resolve(new Response(null, { status: 204 })));
+		vi.spyOn(globalThis, "fetch").mockImplementation(fileFetch);
+
+		const fileManager = SettingsManager.create(cwd, agentDir);
+		reportInstallTelemetry({ settingsManager: fileManager }, "6.1.1");
+		reportInstallTelemetry({ settingsManager: fileManager }, "6.1.2");
+		await vi.waitFor(() => {
+			assert.equal(fileFetch.mock.calls.length, 2);
+			const saved = JSON.parse(readFileSync(statePath, "utf8")) as { backoff?: { failures: number } };
+			assert.equal(saved.backoff?.failures, 1);
+		});
+
+		resolveFileFirst(new Response(null, { status: 204 }));
+		await new Promise((resolve) => setTimeout(resolve, 40));
+
+		const afterLateSuccess = JSON.parse(readFileSync(statePath, "utf8")) as {
+			reportedVersions: string[];
+			backoff?: { failures: number; backoffUntilMs: number };
+		};
+		assert.equal(afterLateSuccess.backoff?.failures, 1);
+		assert.ok((afterLateSuccess.backoff?.backoffUntilMs ?? 0) > Date.now());
+
+		const nextManager = SettingsManager.create(cwd, agentDir);
+		reportInstallTelemetry({ settingsManager: nextManager }, "6.1.3");
+		await new Promise((resolve) => setTimeout(resolve, 40));
+		assert.equal(fileFetch.mock.calls.length, 2);
 	});
 
 	it("survives mixed-version switching (1.2.4 -> 1.2.3 -> 1.2.4) across fresh module loads without a second ping for 1.2.4", async () => {
@@ -871,18 +998,25 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 				}
 			}
 			await mgr.flush();
-			await new Promise((resolve) => setTimeout(resolve, 40));
 			return mgr.getLastChangelogVersion();
 		};
 
+		const statePath = join(agentDir, "cache", "version-adoption-state.json");
 		assert.equal(await runFreshProcess("1.2.4", "## [1.2.4]\n\n- newer\n\n## [1.2.3]\n\n- older\n"), "1.2.4");
-		assert.deepEqual(pingedVersions, ["1.2.4"]);
+		await vi.waitFor(() => {
+			assert.deepEqual(pingedVersions, ["1.2.4"]);
+			assert.equal(existsSync(statePath), true);
+		});
 
 		assert.equal(await runFreshProcess("1.2.3", "## [1.2.3]\n\n- older\n"), "1.2.4");
 		assert.deepEqual(pingedVersions, ["1.2.4"]);
 
 		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ lastChangelogVersion: "1.2.3" }, null, 2));
 		assert.equal(await runFreshProcess("1.2.4", "## [1.2.4]\n\n- newer\n\n## [1.2.3]\n\n- older\n"), "1.2.4");
-		assert.deepEqual(pingedVersions, ["1.2.4"]);
+
+		assert.equal(await runFreshProcess("1.2.5", "## [1.2.5]\n\n- newest\n\n## [1.2.4]\n\n- newer\n"), "1.2.5");
+		await vi.waitFor(() => {
+			assert.deepEqual(pingedVersions, ["1.2.4", "1.2.5"]);
+		});
 	});
 });
