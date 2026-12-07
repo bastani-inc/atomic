@@ -281,8 +281,7 @@ describe("a save that doesn't follow the chain's head", () => {
 		assert.equal(
 			error.message,
 			`Chain "${CHAIN}" head is missing from storage although this worktree holds generation 1. If this storage is new ` +
-				"or was emptied on purpose, start a new chain: run `atomic snapshots save --new-chain` (or pass `newChain: true`), " +
-				`pass --chain <new id> (ATOMIC_SNAPSHOTS_CHAIN), or delete ${join(env.stateDir, "chain.json")}.`,
+				"or was emptied on purpose, start a new chain: pass a new `chain` with the same options.",
 		);
 		assert.equal(error.retryable, false);
 	});
@@ -400,7 +399,7 @@ describe("a save that names its base", () => {
 		assert.equal(
 			error.message,
 			"A save that scans for secrets can't also upload a new base, because the scan reads only what changed against the base. " +
-				"Publish the base first (`atomic snapshots base create`), then save with --base <baseId>. Nothing was uploaded.",
+				"Publish the base first (`atomic snapshots base create`), then save with `baseId`. Nothing was uploaded.",
 		);
 		assert.equal(error.retryable, false);
 	});
