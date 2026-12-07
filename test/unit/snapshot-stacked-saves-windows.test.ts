@@ -138,19 +138,32 @@ async function assertGenerationsRebuild(
 }
 
 describe.runIf(elevatedWindows)("Windows saves that store only what changed since the last one", () => {
-	test("stacks layers and keeps one copy on block-cloning volumes (ReFS/Dev Drive), keeps none on NTFS, and rebuilds byte for byte", async () => {
+	test("stacks layers and keeps one copy on block-cloning volumes (ReFS/Dev Drive), skips copy on unstacked turn-end, keeps none on NTFS, and rebuilds byte for byte", async () => {
 		const t = await setUp("atomic-stack-win-");
 		const canClone = (await probeQuickImageCopy(t.snapshots.imageDir)).supported;
 		writeFileSync(join(t.wt, "keep.bin"), Buffer.alloc(8 * 1024 * 1024, 0x30));
-		const first = await t.save("turn-end");
-		const ids = [first.snapshotId];
-		assert.equal((await loadImageManifest(t.store, first.snapshotId)).version, 3, "the first save is one diff");
+		// A turn-end (VSS) save before any release or wake has no kept parent yet: skip building a copy from the base.
+		const unstackedTurnEnd = await t.save("turn-end");
+		const ids = [unstackedTurnEnd.snapshotId];
+		assert.equal(
+			(await loadImageManifest(t.store, unstackedTurnEnd.snapshotId)).version,
+			3,
+			"a turn-end save without a prior copy writes one diff",
+		);
+		assert.equal((await t.keptCopies()).length, 0, "an unstacked Windows turn-end save keeps no copy");
+
+		// A release save block-clones the detached image on ReFS/Dev Drive so subsequent saves stack on it.
+		writeFileSync(join(t.wt, "one.txt"), "released baseline\n");
+		const first = await t.save("release");
+		ids.push(first.snapshotId);
+		assert.equal((await loadImageManifest(t.store, first.snapshotId)).version, 3, "the first release is one diff");
 		assert.equal(
 			(await t.keptCopies()).length,
 			canClone ? 1 : 0,
-			canClone ? "the first save on a cloning volume kept its copy" : "NTFS keeps no copy",
+			canClone ? "the release on a cloning volume kept its block-cloned copy" : "NTFS keeps no copy",
 		);
 		const firstBytes = (await loadImageManifest(t.store, first.snapshotId)).diff.diffDataBytes;
+		await t.wake();
 
 		const steps: readonly { readonly reason: "turn-end" | "release"; readonly write: () => void }[] = [
 			{ reason: "turn-end", write: () => writeFileSync(join(t.wt, "two.txt"), "second generation\n") },

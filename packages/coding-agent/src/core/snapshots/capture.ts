@@ -4084,14 +4084,25 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				await forgetCheckpointClones(stateDir);
 			});
 		}
-		const keptCopy = advanceKeptCopyAfterPublish
+		const advanceParent =
+			stacked && stackParent !== undefined && parentIdentity !== undefined ? stackParent : undefined;
+		// On Windows (ReFS / Dev Drive), a shadow-copy save without a kept parent would have to build a new copy from
+		// the base after publishing (writing every diff byte and re-hashing the base). Skip that so the first save
+		// after init or a stack reset stays no slower than a full diff: the kept copy starts only from a block clone at
+		// a release or wake, and shadow-copy saves after that apply only their small layer onto it in place.
+		const shouldAdvanceKeptCopy =
+			advanceKeptCopyAfterPublish && (process.platform !== "win32" || advanceParent !== undefined);
+		if (advanceKeptCopyAfterPublish && !shouldAdvanceKeptCopy) {
+			await forgetCheckpointClones(stateDir).catch(() => {});
+		}
+		const keptCopy = shouldAdvanceKeptCopy
 			? await advanceKeptCopy({
 					stateDir,
 					imagePath,
 					head: { chain, generation: nextGeneration, snapshotId, manifestSha256: published.manifestSha256 },
 					bdiffPath: rawBdiffPath,
-					...(stacked && stackParent !== undefined && parentIdentity !== undefined
-						? { parent: stackParent, parentIdentity }
+					...(advanceParent !== undefined && parentIdentity !== undefined
+						? { parent: advanceParent, parentIdentity }
 						: {}),
 					basePath: localBasePath,
 					baseRawSha256: baseRef.rawSha256,
