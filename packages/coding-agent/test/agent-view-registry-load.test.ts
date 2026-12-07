@@ -90,7 +90,18 @@ test("a change to the task list makes the engine check its subagents without goi
 			),
 		);
 	}
-	fixture.store.drain();
+	// The shells run real commands, which end in their own time. Wait until each one has ended and been reaped, so
+	// that no shell changes the task list while the one change below is counted.
+	await vi.waitFor(
+		() => {
+			fixture.store.drain();
+			const ended = fixture.store.tasks.filter(
+				(task) => task.kind === "command" && task.execution.kind === "settled" && task.cleanup.kind === "reaped",
+			);
+			assert.equal(ended.length, 20, "every shell has ended");
+		},
+		{ timeout: 20_000, interval: 10 },
+	);
 	await flush();
 	assert.equal(fixture.store.tasks.length, 23);
 	const shellListings = vi.spyOn(fixture.store, "tasks", "get");
