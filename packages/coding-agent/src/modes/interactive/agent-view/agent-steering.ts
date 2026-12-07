@@ -1,11 +1,17 @@
 import type { ClearedQueue, PromptDisposition } from "../../../core/agent-session-types.js";
+import { NO_QUEUED_MESSAGES } from "../../../core/queued-message-delivery.ts";
 import { latestSubagentAttempt } from "../../../core/tasks/completion.js";
 import type { TaskId, TaskRecord } from "../../../core/tasks/contracts.js";
 import { isTaskMessageError, TaskMessageError } from "../../../core/tasks/message-error.js";
 import type { QueuedTaskMessages, TaskMessageLane } from "../../../core/tasks/supervisor.js";
 import type { TaskViewResult, TaskViewSource } from "../../../core/tasks/task-view-source.js";
 import type { IsolatedInteractiveRuntime } from "../../interactive-engine/isolated-runtime.js";
-import type { SteeringLane, SteeringSubmitLane, SteeringTarget } from "../steering-queue-controller.ts";
+import type {
+	SteeringLane,
+	SteeringQueueLists,
+	SteeringSubmitLane,
+	SteeringTarget,
+} from "../steering-queue-controller.ts";
 import type { AgentSteeringPort, AgentViewStatus, PausedTaskMessages } from "./contracts.ts";
 
 /** The isolated runtime as the agent-view proxies use it. */
@@ -147,6 +153,21 @@ export function createLocalAgentSteering(ctx: LocalAgentContext): AgentSteeringP
  */
 export function createRemoteAgentSteering(ctx: RemoteAgentContext): AgentSteeringPort {
 	const { runtime, viewId } = ctx;
+	/**
+	 * Set by the answer to Alt+Up or Esc, which takes every queued message back: until the next view status, the status
+	 * the host holds still lists them, and they are in the prompt already. Cleared by the next status the engine sends.
+	 */
+	let takenBackSinceStatus = false;
+	const queueListeners = new Set<(queue: SteeringQueueLists) => void>();
+	// Before any other listener of the view's status: what they read of the queue is the new status's.
+	ctx.onStatus(() => {
+		if (!ctx.status().gone) takenBackSinceStatus = false;
+	});
+	/** The answer to a take-back is itself a listing: right after it, the queue is empty. */
+	const takenBack = () => {
+		takenBackSinceStatus = true;
+		for (const listener of [...queueListeners]) listener(NO_QUEUED_MESSAGES);
+	};
 	const steering: SteeringTarget = {
 		get busy() {
 			return ctx.status().busy;
@@ -158,7 +179,7 @@ export function createRemoteAgentSteering(ctx: RemoteAgentContext): AgentSteerin
 		// lists the message. Each status after the answer accounts for it: queued, taken (with its receipt), or done.
 		canBeLost: true,
 		listsAfterEachAnswer: true,
-		queued: () => ctx.status().queued,
+		queued: () => (takenBackSinceStatus ? NO_QUEUED_MESSAGES : ctx.status().queued),
 		prompt: async (text, options) => {
 			const lane: SteeringLane | undefined = options?.streamingBehavior;
 			let settled = false;
@@ -184,16 +205,31 @@ export function createRemoteAgentSteering(ctx: RemoteAgentContext): AgentSteerin
 		resume: async (text, lane) => {
 			await runtime.requestAgentView({ type: "agent_view_resume", viewId, message: text, lane });
 		},
-		clearQueue: () => runtime.requestAgentView<ClearedQueue>({ type: "agent_view_clear_queue", viewId }),
+		clearQueue: () =>
+			runtime.requestAgentView<ClearedQueue>({ type: "agent_view_clear_queue", viewId }, { onAnswer: takenBack }),
 		// Only the engine's own reports list the queue: the view the host closes, or whose engine it lost, lists nothing.
-		subscribeQueue: (listener) =>
-			ctx.onStatus(() => {
+		subscribeQueue: (listener) => {
+			queueListeners.add(listener);
+			const unsubscribe = ctx.onStatus(() => {
 				const status = ctx.status();
 				if (!status.gone) listener(status.queued);
-			}),
+			});
+			return () => {
+				queueListeners.delete(listener);
+				unsubscribe();
+			};
+		},
 	};
 	return {
 		steering,
-		pause: () => runtime.requestAgentView<TaskViewResult<PausedTaskMessages>>({ type: "agent_view_pause", viewId }),
+		pause: () =>
+			runtime.requestAgentView<TaskViewResult<PausedTaskMessages>>(
+				{ type: "agent_view_pause", viewId },
+				{
+					onAnswer: (paused) => {
+						if (paused?.ok === true) takenBack();
+					},
+				},
+			),
 	};
 }

@@ -97,8 +97,12 @@ async function isolatedSubagent(child: Harness) {
 		| { readonly type: AgentViewRpcCommandBody["type"]; readonly answer: "before"; readonly lost: () => void }
 		| undefined;
 	let engineLost = false;
+	/** After the answer to a command of this type, the engine's view statuses no longer reach the host. */
+	let holdStatusesAfter: AgentViewRpcCommandBody["type"] | undefined;
+	let statusesHeld = false;
 	const deliver = (message: InteractiveEngineMessage) => {
 		if (engineLost) return;
+		if (statusesHeld && message.type === "engine_agent_view_status") return;
 		if (message.type === "engine_agent_view_status") {
 			const rows = [...message.status.queued.steering, ...message.status.queued.followUp].join(",");
 			engineSteps.push(`${drewThisTurn ? "painted, then status" : "status"} ${rows}`);
@@ -159,6 +163,7 @@ async function isolatedSubagent(child: Harness) {
 			// As the RPC client reports it: where the answer arrives among the engine's messages.
 			if (response.success) options?.onAnswer?.((response as { data?: unknown }).data as T);
 			if (command.type === cut?.type) engineLost = true;
+			if (command.type === holdStatusesAfter) statusesHeld = true;
 			if (!response.success) throw new Error(response.error);
 			return (response as { data?: unknown }).data as T;
 		},
@@ -209,6 +214,10 @@ async function isolatedSubagent(child: Harness) {
 			cut = { type, answer: "after" };
 		},
 		/** Lose the engine just before its answer to the next command of `type` leaves it; `lost` is the host's report. */
+		/** From the answer to the next command of `type` on, no view status reaches the host. */
+		holdStatusesAfterAnswerTo(type: AgentViewRpcCommandBody["type"]) {
+			holdStatusesAfter = type;
+		},
 		loseEngineBeforeAnswerTo(type: AgentViewRpcCommandBody["type"], lost: () => void) {
 			cut = { type, answer: "before", lost };
 		},
@@ -403,6 +412,68 @@ describe("a message typed to the isolated engine's subagent while it works", () 
 			});
 			await assert.rejects(steering.restoreAll(() => ""));
 			assert.deepEqual(recovered, ["typed while it works"]);
+
+			toolHold.release.resolve();
+			await turn;
+		} finally {
+			toolHold.release.resolve();
+			await view.dispose();
+			await child.cleanup();
+		}
+	});
+	test("taken back with Alt+Up, is not given back again when the engine is lost the moment that answer leaves it", async () => {
+		const toolHold = createGate();
+		const child = await createHarness({ tools: [holdTool(toolHold)] });
+		child.setResponses(busyTurnResponses());
+		const view = await isolatedSubagent(child);
+		try {
+			const turn = child.session.prompt("first").catch(() => {});
+			await toolHold.entered.promise;
+			await waitFor("the subagent working on the host", () => view.port.status().busy);
+			const steering = hostSteering(view.port);
+			assert.deepEqual(await steering.submit("typed while it works", "auto"), { kind: "queued" });
+			await waitFor("the message listed on the host", () =>
+				view.port.status().queued.steering.includes("typed while it works"),
+			);
+
+			view.loseEngineAfterAnswerTo("agent_view_clear_queue");
+			assert.deepEqual((await steering.restoreAll(() => ""))?.messages, ["typed while it works"]);
+
+			// It is back in the prompt already: the engine's loss gives back nothing more.
+			steering.loseTarget();
+			assert.equal(steering.recoverTarget(), undefined);
+
+			toolHold.release.resolve();
+			await turn;
+		} finally {
+			toolHold.release.resolve();
+			await view.dispose();
+			await child.cleanup();
+		}
+	});
+
+	test("typed after Alt+Up's answer and before the next status, comes back alone when the engine is lost", async () => {
+		const toolHold = createGate();
+		const child = await createHarness({ tools: [holdTool(toolHold)] });
+		child.setResponses(busyTurnResponses());
+		const view = await isolatedSubagent(child);
+		try {
+			const turn = child.session.prompt("first").catch(() => {});
+			await toolHold.entered.promise;
+			await waitFor("the subagent working on the host", () => view.port.status().busy);
+			const steering = hostSteering(view.port);
+			assert.deepEqual(await steering.submit("taken back", "auto"), { kind: "queued" });
+			await waitFor("the message listed on the host", () =>
+				view.port.status().queued.steering.includes("taken back"),
+			);
+			// Alt+Up's answer comes, then the engine sends nothing more until it answers the next message, and is lost.
+			view.holdStatusesAfterAnswerTo("agent_view_clear_queue");
+			assert.deepEqual((await steering.restoreAll(() => ""))?.messages, ["taken back"]);
+			view.loseEngineAfterAnswerTo("agent_view_prompt");
+			assert.deepEqual(await steering.submit("typed after", "auto"), { kind: "queued" });
+
+			steering.loseTarget();
+			assert.deepEqual(steering.recoverTarget(), ["typed after"]);
 
 			toolHold.release.resolve();
 			await turn;
