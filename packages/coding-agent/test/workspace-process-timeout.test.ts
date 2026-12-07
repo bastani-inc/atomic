@@ -274,6 +274,22 @@ for (const cancel of [false, true]) {
 	});
 }
 
+if (process.platform !== "win32") {
+	for (const badPid of [0, 1, -1, 1.5, Number.NaN, 2 ** 32 + 1, process.pid]) {
+		test(`workspace timeout refuses invalid child pid ${String(badPid)} without calling process.kill`, async () => {
+			child.pid = badPid;
+			const outcome = run(100);
+			await vi.advanceTimersByTimeAsync(100);
+			assert.equal(vi.mocked(process.kill).mock.calls.length, 0);
+			assert.equal(child.kill.mock.calls.length, 0);
+			finish(null, "SIGTERM");
+			const [settled] = await outcome;
+			assert.equal(settled.status, "rejected");
+			assert.ok(settled.reason instanceof WorkspaceTimeoutError);
+		});
+	}
+}
+
 describe("Windows process-tree containment timeouts (#5332)", () => {
 	const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
 	let runWindowsWorkspaceProcess: typeof runWorkspaceProcess;

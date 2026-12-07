@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import * as atomicHost from "@bastani/atomic";
 import { hostCommandEnvironment } from "./host-command-environment.js";
+import { isSafeExternalProcessGroupId } from "./process-group-signal.js";
 import { processCreationTimeOf, recognisedProcessStart } from "./start-announcement.js";
 import { resolveSafeWindowsWorkingDirectoryAsync } from "./windows-cwd.js";
 
@@ -389,6 +390,8 @@ const UNANSWERED_BROKER_STOP_WAIT_MS = 5_000;
  * - macOS: with SIGTERM to the pid, as before, unless its start, read again just before, shows another process.
  */
 export async function endUnansweredBroker(found: BrokerProcess): Promise<void> {
+	// Never signal PID <= 1, non-integers, out-of-range 32-bit values, or our own process.
+	if (!isSafeExternalProcessGroupId(found.pid)) return;
 	// A start in a form this reader does not recognise is ended as one never read.
 	const broker: BrokerProcess = { ...found, started: recognisedProcessStart(found.started) };
 	if (process.platform === "win32") {

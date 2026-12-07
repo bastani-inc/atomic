@@ -72,4 +72,14 @@ describe("killProcessTree (pi #11252)", () => {
 
 		assert.deepEqual(vi.mocked(process.kill).mock.calls, [[-1234, "SIGKILL"]]);
 	});
+
+	it("refuses 0, 1, negatives, floats, NaN, int32 wraparound, and process.pid without calling process.kill", () => {
+		for (const platform of ["darwin", "linux"] as const) {
+			Object.defineProperty(process, "platform", { configurable: true, value: platform });
+			for (const badPid of [0, 1, -1, 1.5, Number.NaN, 0x8000_0000, 2 ** 32, 2 ** 32 + 1, process.pid]) {
+				killProcessTree(badPid);
+			}
+		}
+		assert.deepEqual(vi.mocked(process.kill).mock.calls, []);
+	});
 });

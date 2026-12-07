@@ -3,6 +3,7 @@ import { rmSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { withTestTimezone } from "../../../test/helpers/system-prompt-date-isolation.js";
+import { isSafeExternalProcessGroupId, signalProcessGroup } from "../src/utils/process-group-signal.js";
 
 const testDir = dirname(fileURLToPath(import.meta.url));
 export const cliPath = resolve(testDir, "../src/cli.ts");
@@ -45,14 +46,16 @@ export function removeTempDirs(dirs: string[]): void {
 }
 
 function killProcessTree(pid: number | undefined): void {
-	if (!pid) return;
+	if (!isSafeExternalProcessGroupId(pid)) return;
 	if (process.platform === "win32") {
 		spawnSync("taskkill", ["/F", "/T", "/PID", String(pid)], { stdio: "ignore", windowsHide: true });
 		return;
 	}
+	let groupSignalled = false;
 	try {
-		process.kill(-pid, "SIGKILL");
-	} catch {
+		groupSignalled = signalProcessGroup(pid, "SIGKILL") === "signalled";
+	} catch {}
+	if (!groupSignalled) {
 		try {
 			process.kill(pid, "SIGKILL");
 		} catch {}

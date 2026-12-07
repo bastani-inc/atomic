@@ -5,6 +5,12 @@ import { basename, dirname, isAbsolute, join, resolve, win32 } from "path";
 import { fileURLToPath } from "url";
 import { createRequire } from "module";
 import { isSocketAnswering } from "./socket-liveness.js";
+import {
+  isProcessGroupAlive,
+  isValidPositivePid,
+  type ProcessGroupSignalOutcome,
+  signalProcessGroup,
+} from "./process-group-signal.js";
 import { renameWithRetry, renameWithRetryAsync } from "./rename-retry.js";
 import {
   completeLines,
@@ -1493,12 +1499,14 @@ async function stopStartingBroker(broker: StartingBroker): Promise<void> {
     return;
   }
   const deadline = Date.now() + STARTING_BROKER_KILL_WAIT_MS;
+  let outcome: ProcessGroupSignalOutcome;
   try {
-    process.kill(-broker.pid, "SIGKILL");
+    outcome = signalProcessGroup(broker.pid, "SIGKILL");
   } catch {
     return;
   }
-  while (isProcessAlive(-broker.pid) && Date.now() < deadline) await sleep(STARTING_BROKER_KILL_POLL_MS);
+  if (outcome !== "signalled") return;
+  while (isProcessGroupAlive(broker.pid) && Date.now() < deadline) await sleep(STARTING_BROKER_KILL_POLL_MS);
 }
 
 /** How often a session waiting to upgrade the broker checks whether the spawn lock is free. */
@@ -1651,8 +1659,10 @@ async function isBrokerRunning(): Promise<boolean> {
   }
 
   try {
-    const pid = parseInt((await readFile(getBrokerPidPath(), "utf-8")).trim(), 10);
-    if (!Number.isFinite(pid)) return false;
+    const raw = (await readFile(getBrokerPidPath(), "utf-8")).trim();
+    if (!/^[1-9]\d*$/u.test(raw)) return false;
+    const pid = Number(raw);
+    if (!isValidPositivePid(pid)) return false;
     process.kill(pid, 0);
     return checkSocketConnectable();
   } catch {
@@ -1913,6 +1923,7 @@ export async function replaceStaleSpawnLockAsync(
 }
 
 function isProcessAlive(pid: number): boolean {
+  if (!isValidPositivePid(pid)) return false;
   try {
     process.kill(pid, 0);
     return true;

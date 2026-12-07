@@ -23,6 +23,7 @@ import type { SessionStore } from "../src/core/storage/session/types.js";
 import type { OperationId } from "../src/core/tasks/contracts.js";
 import type { TaskSupervisor } from "../src/core/tasks/supervisor.js";
 import type { BashToolDetails } from "../src/core/tools/bash.js";
+import { isProcessGroupAlive } from "../src/utils/process-group-signal.js";
 import { shellGate } from "./helpers/shell-gate.js";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.js";
 
@@ -31,12 +32,7 @@ const NO_BUILTINS = { subagents: false, mcp: false, "web-access": false, interco
 type Kind = "session" | "process";
 
 function groupAlive(identity: ResourceProcessIdentity): boolean {
-	try {
-		process.kill(-identity.id, 0);
-		return true;
-	} catch {
-		return false;
-	}
+	return isProcessGroupAlive(identity.id);
 }
 
 class FakeAdmission implements ResourceAdmission {

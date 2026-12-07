@@ -19,6 +19,7 @@ import {
 import { BROKER_CONTROL_TIMEOUT_MS, controlRequest } from "./control-request.js";
 import { BROKER_LEASE_STALE_AFTER_MS } from "./multinode-state-store.js";
 import { getBrokerPidPath, getBrokerSocketPath } from "./paths.js";
+import { isValidPositivePid } from "./process-group-signal.js";
 import {
 	BROKER_PROTOCOL,
 	type BrokerProtocolDecision,
@@ -81,8 +82,10 @@ function sleep(ms: number): Promise<void> {
 
 function readBrokerPid(agentDir: string): number | undefined {
 	try {
-		const pid = Number.parseInt(readFileSync(getBrokerPidPath(agentDir)).toString("utf8").trim(), 10);
-		return Number.isFinite(pid) ? pid : undefined;
+		const raw = readFileSync(getBrokerPidPath(agentDir)).toString("utf8").trim();
+		if (!/^[1-9]\d*$/u.test(raw)) return undefined;
+		const pid = Number(raw);
+		return isValidPositivePid(pid) ? pid : undefined;
 	} catch {
 		return undefined;
 	}

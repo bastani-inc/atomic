@@ -12,7 +12,7 @@ function createSyntheticChildProcess(): ChildProcess {
 		stderr: null,
 		stdin: null,
 		stdio: [null, null, null, null, null],
-		pid: 0,
+		pid: 9_999_999,
 		connected: false,
 		killed: false,
 		exitCode: null,

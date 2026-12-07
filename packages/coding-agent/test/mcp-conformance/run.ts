@@ -21,6 +21,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { withTestTimezone } from "../../../../test/helpers/system-prompt-date-isolation.js";
+import { signalProcessGroup } from "../../src/utils/process-group-signal.js";
 
 /** The pinned upstream suite. Bumping it requires reviewing and regenerating the baseline. */
 const CONFORMANCE_PACKAGE = "@modelcontextprotocol/conformance@0.2.0-alpha.11";
@@ -89,7 +90,7 @@ function runCommand(
 						// The runner spawns the client and scenario servers; end the whole group.
 						if (child.pid !== undefined) {
 							try {
-								process.kill(-child.pid, "SIGKILL");
+								signalProcessGroup(child.pid, "SIGKILL");
 							} catch {}
 						}
 					}, options.timeoutMs);

@@ -95,7 +95,7 @@ vi.mock("child_process", async (importOriginal) => {
 		if (mocks.stats.has(resolve(command)) && args?.[0] === "--version") {
 			mocks.gitProbeCalls++;
 			return {
-				pid: 0,
+				pid: 9_999_999,
 				output: [null, mocks.gitVersionOutput, ""],
 				stdout: mocks.gitVersionOutput,
 				stderr: "",

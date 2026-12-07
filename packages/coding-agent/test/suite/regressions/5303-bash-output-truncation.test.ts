@@ -110,7 +110,7 @@ function createSyntheticChildProcess(): { child: ChildProcess; stdout: PassThrou
 		stderr,
 		stdin: null,
 		stdio: [null, stdout, stderr, null, null],
-		pid: 0,
+		pid: 9_999_999,
 		connected: false,
 		killed: false,
 		exitCode: null,

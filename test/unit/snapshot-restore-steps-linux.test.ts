@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { initSnapshotWorktree, prepareSnapshotBase, restoreSnapshot, saveSnapshot } from "@bastani/atomic";
 import { afterEach, describe, test } from "vitest";
 import { resolveWorktreeStateDir, tempOwnerName } from "../../packages/coding-agent/src/core/snapshots/markers.js";
+import { signalProcessGroup } from "../../packages/coding-agent/src/utils/process-group-signal.js";
 
 /** A loopback XFS folder with `sudo -n`, `mkfs.xfs` and `bun`, as the Linux snapshot job sets up; otherwise these skip. */
 const xfsRoot = process.env.ATOMIC_BLOCKDIFF_XFS_DIR;
@@ -180,7 +181,7 @@ async function restoreInAnotherProcess(
 	const deadline = Date.now() + 90_000;
 	while (Date.now() < deadline) {
 		if (existsSync(join(steps, "reached"))) {
-			process.kill(-child.pid!, "SIGKILL");
+			assert.equal(signalProcessGroup(child.pid, "SIGKILL"), "signalled");
 			killed = true;
 			break;
 		}
