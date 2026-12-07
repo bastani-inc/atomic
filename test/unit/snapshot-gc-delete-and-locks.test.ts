@@ -543,7 +543,7 @@ describe("other collectors' locks and check objects", () => {
 			const s = newStore();
 			await s.put(EARLIER_LOCK, lockOf(30, fields), 60);
 			const result = await collectSnapshotStoreGarbage(s.store, { graceSeconds: HOUR, noActiveWriters: true });
-			assert.deepEqual([result.status, result.skipReason], ["skipped", "active-gc"], JSON.stringify(fields));
+			assert.deepEqual([result.status, result.skipReason], ["skipped", "another-cleanup-running"], JSON.stringify(fields));
 		}
 	});
 
