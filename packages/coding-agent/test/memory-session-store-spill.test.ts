@@ -386,7 +386,9 @@ describe("spill failures are typed and never lose history (#4502)", () => {
 		await releasing;
 		resume();
 		await closing;
-		await vi.waitFor(() => assert.deepEqual(spillDirectories(), []));
+		// Created after the close, then removed with the process directory, before the next test's store makes its own.
+		await vi.waitFor(() => assert.equal(mkdir.mock.settledResults[0]?.type, "fulfilled"));
+		await vi.waitFor(() => assert.deepEqual(processDirectories(), []));
 		assert.equal(open.mock.calls.length, 0, "nothing was written for a store that closed");
 		assert.deepEqual(store.spillDegradation(), []);
 	});

@@ -566,8 +566,10 @@ export function releasedHistoryFiles(agentDir: string): SessionHistoryFiles {
 					break;
 				} catch (cause) {
 					// That close can remove the process directory while this creates the store's directory in it: the
-					// recursive mkdir then fails with ENOENT, and making both again succeeds.
-					if (getErrnoCode(cause) === "ENOENT" && attempt < CREATE_DIRECTORY_ATTEMPTS) continue;
+					// recursive mkdir then fails with ENOENT, or with ENOTDIR when the removal lands after it found the
+					// process directory there and before it checked that it is a directory. Making both again succeeds.
+					const code = getErrnoCode(cause);
+					if ((code === "ENOENT" || code === "ENOTDIR") && attempt < CREATE_DIRECTORY_ATTEMPTS) continue;
 					return new SessionSpillError(
 						"spill-dir-refused",
 						{ directory: path, errno: getErrnoCode(cause) },
