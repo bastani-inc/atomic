@@ -800,6 +800,10 @@ export async function executeCodemode(
 					: []),
 			],
 			timeoutMs: Math.max(1, Math.round(deadline - waitedMs)),
+			// A model-only tool read from a script says to call it directly as a tool, not that it does not exist.
+			modelOnlyTools: (options.getModelOnlyTools?.() ?? []).filter(
+				(name) => name !== CODEMODE_TOOL_NAME && !callable.some((tool) => tool.name === name),
+			),
 			memoryLimitBytes: 256 * 1024 * 1024,
 			wasm: loadQuickJSWasm(getQuickJSWasmPath()),
 			workerUrl,

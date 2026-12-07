@@ -37,9 +37,10 @@ export async function seedLegacyResumeSession(
 			forkAt,
 			header.id,
 		);
+		// A session an earlier build wrote: no resume index in its summary state, nor in the `resume_index` column.
 		await tx.run(
-			`UPDATE ${tables.sessions} SET last_seq=?,message_count=?,
-			summary_state=json_set(json_remove(summary_state,'$.resume'),'$.messageCount',?) WHERE id=?`,
+			`UPDATE ${tables.sessions} SET last_seq=?,message_count=?,resume_index=NULL,
+			summary_state=json_set(json_remove(summary_state,'$.resume','$.resumeAt','$.resumeBytes'),'$.messageCount',?) WHERE id=?`,
 			count,
 			count,
 			count,

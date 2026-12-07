@@ -66,15 +66,24 @@ function trackTimers(): number {
 	return markAsyncResources();
 }
 
+/** A stack frame in `shell-startup-files.ts`, as `trackAsyncResources` records the stack that armed a timer. */
+const STARTUP_FILES_FRAME = /[\\/]shell-startup-files\.ts:\d+:\d+\)?$/;
+
 /**
- * The timers armed since `mark` and still armed, each with the stack that armed it. A cleared timer is reported gone a
- * turn of the event loop later, so the count waits a few turns first.
+ * The timers the startup-file code armed since `mark` and still armed, each with the stack that armed it. Vitest arms
+ * timers of its own while a test runs (its task updates are throttled with one), so only a timer with a frame in
+ * `shell-startup-files.ts` on the stack that armed it counts. A cleared timer is reported gone a turn of the event loop
+ * later, so the count waits a few turns first.
  */
 async function timersSince(mark: number): Promise<string[]> {
 	for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setImmediate(resolve));
 	return describeAsyncResourcesSince(mark)
 		.split("\n\n")
-		.filter((resource) => resource.startsWith("Timeout"));
+		.filter(
+			(resource) =>
+				resource.startsWith("Timeout") &&
+				resource.split("\n").some((frame) => STARTUP_FILES_FRAME.test(frame.trim())),
+		);
 }
 
 function environment(sessionId: string | undefined, intercomId?: string, relativeHome = false): NodeJS.ProcessEnv {

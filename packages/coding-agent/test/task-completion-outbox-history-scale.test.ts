@@ -86,6 +86,21 @@ function noticeInEntries(manager: SessionManager, completionId: string): boolean
 }
 
 describe("completion notices in a long session (#7111)", () => {
+	test("a custom message with the intent's custom type counts as a notice by its stage-admission key, never as an intent", async () => {
+		const manager = await SessionManager.create(new MemorySessionStore(), process.cwd());
+		await manager.appendMessage({ role: "user", content: "start", timestamp: 1 });
+		await manager.appendCustomMessageEntry(
+			"task-completion-intent",
+			"an extension's message",
+			false,
+			{ completionId: "completion-a" },
+			undefined,
+			undefined,
+			"stage-admission",
+		);
+		assert.equal(manager.hasTaskCompletionNotice("stage-admission"), true);
+		assert.equal(manager.hasTaskCompletionIntent("completion-a"), false);
+	});
 	test("whether a notice's intent and the notice itself are saved reads the same as the whole history, across appends, clears and reopens (#7111)", async () => {
 		const ids = ["completion-a", "completion-b", "completion-c"];
 		const asked = [...ids, "completion-never-saved"];

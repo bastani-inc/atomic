@@ -20,9 +20,13 @@ import { afterEach, describe, test, vi } from "vitest";
 const race: {
 	beforeInstallLink?: (src: string, dest: string) => void;
 	beforeMoveAside?: (from: string, to: string) => void;
+	/** Runs right after restore moves the worktree image aside. */
+	afterMoveAside?: (from: string, to: string) => void;
 	beforeChainMarkerWrite?: () => void;
 	/** Runs right after restore deletes the file at `path`. */
 	afterUnlinkOf?: { readonly path: string; readonly run: () => void };
+	/** Answers restore's next look at `path` with an error of this code, after `run`. */
+	failLstatOf?: { readonly path: string; readonly code: string; readonly run: () => void };
 } = {};
 
 vi.mock("node:fs/promises", async (original) => {
@@ -48,7 +52,21 @@ vi.mock("node:fs/promises", async (original) => {
 				race.beforeChainMarkerWrite = undefined;
 				markerHook();
 			}
-			return await fs.rename(from, to);
+			await fs.rename(from, to);
+			const after = race.afterMoveAside;
+			if (after && basename(String(to)).startsWith(".atomic-restore-prev-")) {
+				race.afterMoveAside = undefined;
+				after(from, to);
+			}
+		},
+		async lstat(path: string, options?: Parameters<typeof fs.lstat>[1]) {
+			const failing = race.failLstatOf;
+			if (failing && String(path) === failing.path) {
+				race.failLstatOf = undefined;
+				failing.run();
+				throw Object.assign(new Error(`${failing.code}: can't look at ${path}`), { code: failing.code });
+			}
+			return await fs.lstat(path, options as never);
 		},
 		async unlink(path: string) {
 			await fs.unlink(path);
@@ -85,6 +103,8 @@ const tempDirs: string[] = [];
 
 afterEach(() => {
 	race.beforeInstallLink = undefined;
+	race.failLstatOf = undefined;
+	race.afterMoveAside = undefined;
 	race.beforeMoveAside = undefined;
 	race.afterUnlinkOf = undefined;
 	race.beforeChainMarkerWrite = undefined;
@@ -285,6 +305,32 @@ describe("a restore that must put the worktree's image back only puts back and m
 		assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, backup);
 	});
 
+	test("a different file moved aside that can't go back, because yet another took its place, is kept and both are named", async () => {
+		const env = await behindHeadWorktree();
+		race.beforeMoveAside = (from) => {
+			replaceWithOtherFile(from, 0x6b);
+		};
+		let aside = "";
+		race.afterMoveAside = (from, to) => {
+			aside = to;
+			writeFileSync(from, "a third program's file");
+		};
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+			(error) =>
+				error instanceof SnapshotError &&
+				error.code === "chain-conflict" &&
+				error.message ===
+					`A different file appeared at "${env.imageB}" while the restore moved it aside, and the image it moved aside ` +
+						`to "${aside}" couldn't be put back safely: that name no longer holds the file the restore moved there, or a ` +
+						`file took its place at "${env.imageB}". Nothing was mounted or deleted. Check the files at both names: keep ` +
+						`the one that holds your work at "${env.imageB}", then retry.`,
+		);
+		assert.equal(readFileSync(env.imageB, "utf8"), "a third program's file");
+		assert.ok(readFileSync(aside).equals(Buffer.alloc(IMAGE_BYTES, 0x6b)), "the file moved aside stays there");
+	});
+
 	test("a different file found at the image path as it is moved aside goes back, unmounted", async () => {
 		const env = await behindHeadWorktree();
 		let otherBytes: Buffer = Buffer.alloc(0);
@@ -305,6 +351,32 @@ describe("a restore that must put the worktree's image back only puts back and m
 		assert.deepEqual(backupsBeside(env.imageB), []);
 		assert.equal(env.mount.mounted.has(resolve(env.workB)), false);
 		assert.notEqual(await readRestoreMarker(env.stateDir), undefined);
+	});
+
+	test("after a failed mount, a new image that can't be looked at keeps the previous image aside and its record, even once the path is free", async () => {
+		let failing = false;
+		let imageB = "";
+		const env = await behindHeadWorktree({
+			failMount: () => {
+				if (!failing) return false;
+				failing = false;
+				// The look at the new image after the detach fails for a moment, and by the time the previous image
+				// could go back, the new one is gone.
+				race.failLstatOf = { path: imageB, code: "EACCES", run: () => rmSync(imageB) };
+				return true;
+			},
+		});
+		imageB = env.imageB;
+		const original = readFileSync(env.imageB);
+		failing = true;
+
+		await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }).catch(() => undefined);
+
+		const aside = backupsBeside(env.imageB);
+		assert.equal(aside.length, 1, "the previous image stays aside");
+		assert.ok(readFileSync(aside[0]!).equals(original), "the previous image is unchanged");
+		assert.equal(existsSync(env.imageB), false, "nothing was moved into the path");
+		assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, aside[0]);
 	});
 
 	test("after a failed mount, the previous image goes back but a file that replaces it before the mount isn't mounted", async () => {

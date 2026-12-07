@@ -1,6 +1,6 @@
 import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
-import { delimiter, join } from "node:path";
+import { posix, win32 } from "node:path";
 import { type OsRelease, readOsReleaseAsync } from "../../utils/git-install-command.ts";
 import { SnapshotError } from "./types.js";
 
@@ -84,26 +84,113 @@ export async function missingToolsError(commands: readonly string[], cause?: unk
 }
 
 /**
- * The programs in `tools` that aren't an executable file in a folder of the search path in `env`. Without `PATH`,
- * a started program is looked for in `/usr/bin` and `/bin`, so these are searched.
+ * Whether `folder` names one folder wherever a program starts: on Windows a full path on a drive (`C:\bin`) or a
+ * server share (`\\server\share`), never one relative to the current drive (`\bin`) or to a drive's current folder
+ * (`C:bin`); elsewhere a path from `/`.
  */
-export async function missingTools(tools: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<string[]> {
-	const folders = (env.PATH ?? "/usr/bin:/bin").split(delimiter).filter((folder) => folder !== "");
-	const missing: string[] = [];
-	for (const tool of tools) {
-		let found = false;
-		for (const folder of folders) {
-			const candidate = join(folder, tool);
+function fullyQualified(folder: string, windows: boolean): boolean {
+	return windows ? /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/]+[^\\/]+)/u.test(folder) : posix.isAbsolute(folder);
+}
+
+/**
+ * The folders a program named without a folder is looked for in: the fully qualified folders on PATH, in order, or
+ * /usr/bin and /bin when PATH isn't set (off Windows). An empty or relative entry (`.`, `bin`, and on Windows `\bin`
+ * or `C:bin`) names a folder relative to wherever the program is started, such as a cloned repository, so it is left
+ * out.
+ */
+export function programFolders(
+	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+): string[] {
+	const windows = platform === "win32";
+	// Windows spells the variable Path as often as PATH.
+	const key = windows ? Object.keys(env).find((name) => name.toUpperCase() === "PATH") : "PATH";
+	const value = key === undefined ? undefined : env[key];
+	if (value === undefined) return windows ? [] : ["/usr/bin", "/bin"];
+	const path = windows ? win32 : posix;
+	// Windows lets a PATH entry be quoted ("C:\Program Files\Git\cmd"), as Windows itself and Node's own lookup read it.
+	const folders = value.split(path.delimiter).map((folder) => (windows ? folder.replace(/^"(.*)"$/u, "$1") : folder));
+	return folders.filter((folder) => fullyQualified(folder, windows));
+}
+
+/**
+ * Windows' System32 folder, from SystemRoot in Atomic's own environment when that is a full path on a drive;
+ * `undefined` otherwise, so that no program is started from a folder relative to the current drive or folder, or from
+ * a guessed one.
+ */
+export function windowsSystem32(env: NodeJS.ProcessEnv = process.env): string | undefined {
+	const root = Object.entries(env).find(([name]) => name.toUpperCase() === "SYSTEMROOT")?.[1];
+	return root !== undefined && /^[A-Za-z]:[\\/]/u.test(root) ? win32.join(root, "System32") : undefined;
+}
+
+/**
+ * Windows PowerShell, by its place in Windows' own folder, as icacls is run: never a `powershell.exe` in the folder a
+ * program is started in, which Windows looks in before PATH, or in a folder on PATH. `undefined` when Windows' folder
+ * isn't known ({@link windowsSystem32}).
+ */
+export function windowsPowerShell(env: NodeJS.ProcessEnv = process.env): string | undefined {
+	const system32 = windowsSystem32(env);
+	return system32 === undefined ? undefined : win32.join(system32, "WindowsPowerShell", "v1.0", "powershell.exe");
+}
+
+/**
+ * The folders where the administrator keeps the programs root runs: sudo's usual `secure_path`, and the ones NixOS
+ * keeps its system programs and its sudo in. Only root can change them.
+ */
+const LINUX_SYSTEM_FOLDERS = [
+	"/usr/local/sbin",
+	"/usr/local/bin",
+	"/usr/sbin",
+	"/usr/bin",
+	"/sbin",
+	"/bin",
+	"/run/wrappers/bin",
+	"/run/current-system/sw/bin",
+];
+
+/**
+ * The program `command` names, for Atomic to run as root on Linux (`sudo` itself, what it runs, or what runs as root):
+ * only from the system's own folders, never from PATH, whose folders another account (or this one) may be able to
+ * change. `sudo` is given that path and never looks a name up itself. `undefined` when there is none.
+ */
+export function findPrivilegedProgram(command: string): Promise<string | undefined> {
+	return findProgram(command, { PATH: LINUX_SYSTEM_FOLDERS.join(":") }, "linux");
+}
+
+/**
+ * The program `command` names, as an absolute path to run: `command` itself when it names a folder (`/bin/sh`), Windows
+ * PowerShell's own place for `powershell.exe`, else the first program file of that name in {@link programFolders}
+ * (on Windows `NAME.exe` or `NAME.com` for a name without an extension). `undefined` when there is none: the program
+ * is missing, even when the current folder has one.
+ */
+export async function findProgram(
+	command: string,
+	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+): Promise<string | undefined> {
+	const windows = platform === "win32";
+	const path = windows ? win32 : posix;
+	if (/[\\/]/u.test(command) || (windows && /^[A-Za-z]:/u.test(command))) return command;
+	if (windows && command.toLowerCase() === "powershell.exe") return windowsPowerShell();
+	const names = windows && path.extname(command) === "" ? [`${command}.exe`, `${command}.com`] : [command];
+	for (const folder of programFolders(env, platform)) {
+		for (const name of names) {
+			const candidate = path.join(folder, name);
 			try {
 				if (!(await stat(candidate)).isFile()) continue;
-				await access(candidate, constants.X_OK);
-				found = true;
-				break;
+				if (!windows) await access(candidate, constants.X_OK);
+				return candidate;
 			} catch {
 				// Not here, or not a program this account can run.
 			}
 		}
-		if (!found) missing.push(tool);
 	}
+	return undefined;
+}
+
+/** The programs of `tools` that {@link findProgram} can't find: not installed, or not in an absolute folder on PATH. */
+export async function missingTools(tools: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<string[]> {
+	const missing: string[] = [];
+	for (const tool of tools) if ((await findProgram(tool, env)) === undefined) missing.push(tool);
 	return missing;
 }

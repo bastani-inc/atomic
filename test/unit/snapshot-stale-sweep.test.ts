@@ -121,4 +121,34 @@ describe.skipIf(process.platform === "win32")("sweeping stale temporary files in
 			assert.ok(existsSync(ownStale));
 		},
 	);
+
+	test("a worktree folder other accounts can write, and a log-replay folder that is a link, are never entered", async () => {
+		const { images } = await layout(0o700);
+		const tag = await tempOwnerTag();
+		const outside = join(images, "..", "outside");
+		mkdirSync(join(outside, "mnt"), { recursive: true });
+		writeFileSync(join(outside, "image"), "keep");
+		// A worktree folder another account can write: anything in it could be a planted link.
+		const shared = join(images, "wt-aaaaaaaaaaaaaaaaaaaaaaaa");
+		mkdirSync(shared, { mode: 0o700 });
+		chmodSync(shared, 0o777);
+		const sharedStale = join(shared, `.atomic-clone-4194000-${tag}-x`);
+		writeFileSync(sharedStale, "stale");
+		// A log-replay folder that is a link, in a private worktree folder.
+		const own = join(images, "wt-bbbbbbbbbbbbbbbbbbbbbbbb");
+		mkdirSync(own, { mode: 0o700 });
+		symlinkSync(outside, join(own, `.atomic-logclean-4194000-${tag}-y`));
+		const reclaimed: string[] = [];
+
+		await sweepStaleWorktreeFolders(images, {
+			reclaimStaleMount: async (staging) => {
+				reclaimed.push(staging);
+			},
+		});
+
+		assert.ok(existsSync(sharedStale), "an entry in a folder other accounts can write was removed");
+		assert.ok(existsSync(join(outside, "mnt")), "a folder behind a linked log-replay folder was removed");
+		assert.ok(existsSync(join(outside, "image")));
+		assert.deepEqual(reclaimed, []);
+	});
 });

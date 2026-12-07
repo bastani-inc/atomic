@@ -174,6 +174,8 @@ interface ExecutionOptions {
 	code: string;
 	tools: readonly CodemodeDeclaredTool[];
 	globals: readonly CodemodeDeclaredGlobal[];
+	/** Tools the script may not call; see `CodemodeSandboxBaseOptions.modelOnlyTools`. */
+	modelOnly: readonly string[];
 	/** Run the script's calls; unused when `control` is set. */
 	executors: { tools: ReadonlyMap<string, CodemodeTool>; globals: ReadonlyMap<string, CodemodeTool> };
 	timeoutMs: number;
@@ -235,6 +237,7 @@ class Execution {
 				description: tool.description ?? "",
 			})),
 			globals: options.globals.map((global) => ({ name: global.name, spread: global.spread === true })),
+			...(options.modelOnly.length > 0 ? { modelOnly: [...options.modelOnly] } : {}),
 			memoryLimitBytes: options.memoryLimitBytes,
 			store: options.store,
 			...(options.deterministic ? { deterministic: options.deterministic } : {}),
@@ -461,6 +464,7 @@ class Execution {
 export class CodemodeSandboxBase {
 	private readonly toolsByName = new Map<string, CodemodeTool>();
 	private readonly globalsByName = new Map<string, CodemodeTool>();
+	private readonly modelOnlyTools: readonly string[];
 	private readonly timeoutMs: number;
 	private readonly memoryLimitBytes: number | undefined;
 	private readonly launch: VmLauncher;
@@ -474,6 +478,7 @@ export class CodemodeSandboxBase {
 		for (const tool of options.tools ?? []) this.registerTool(tool);
 		checkGlobals(options.globals ?? []);
 		for (const global of options.globals ?? []) this.globalsByName.set(global.name, global);
+		this.modelOnlyTools = [...(options.modelOnlyTools ?? [])];
 	}
 
 	/** Throws if a tool with the same name is already registered. */
@@ -506,6 +511,8 @@ export class CodemodeSandboxBase {
 			code,
 			tools: [...tools.values()],
 			globals: [...this.globalsByName.values()],
+			// A tool registered under the same name stays callable.
+			modelOnly: this.modelOnlyTools.filter((name) => !tools.has(name)),
 			executors: { tools, globals: this.globalsByName },
 			timeoutMs: options.timeoutMs ?? this.timeoutMs,
 			signal: options.signal,
@@ -546,6 +553,7 @@ export class CodemodeSandboxBase {
 			code,
 			tools,
 			globals,
+			modelOnly: [],
 			executors: { tools: new Map(), globals: new Map() },
 			timeoutMs: options.timeoutMs ?? Number.POSITIVE_INFINITY,
 			signal: options.signal,

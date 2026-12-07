@@ -191,15 +191,24 @@ describe("an index saved by an earlier build", () => {
 			await layouts["after a compaction boundary"]!(manager);
 			id = manager.getSessionId();
 			await SessionManager.open(store, id, undefined, { history: "tail" });
-			const row = await database.get<{ summary_state: string }>(
-				"SELECT summary_state FROM session_sessions WHERE id = ?",
+			const row = await database.get<{ summary_state: string; resume_index: string | null }>(
+				"SELECT summary_state, resume_index FROM session_sessions WHERE id = ?",
 				id,
 			);
-			const state = JSON.parse(row!.summary_state) as { resume: Record<string, unknown> };
-			assert.equal(typeof state.resume, "object");
+			// The saved index: in the row's `resume_index` column where the state names its seq (#7111), else in the
+			// state. An earlier build keeps its index in the state.
+			const {
+				resumeAt,
+				resumeBytes: _bytes,
+				...state
+			} = JSON.parse(row!.summary_state) as { resume?: Record<string, unknown>; resumeAt?: number };
+			const index = (
+				resumeAt !== undefined && row!.resume_index !== null ? JSON.parse(row!.resume_index) : state.resume
+			) as Record<string, unknown>;
+			assert.equal(typeof index, "object");
 			await database.run(
 				"UPDATE session_sessions SET summary_state = ? WHERE id = ?",
-				JSON.stringify({ ...state, resume: earlierIndex(state.resume) }),
+				JSON.stringify({ ...state, resume: earlierIndex(index) }),
 				id,
 			);
 			await store.close();

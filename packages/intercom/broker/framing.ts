@@ -30,7 +30,8 @@ export function writeMessage(socket: Socket, msg: unknown, callback?: (error?: E
  * Protocol or handler errors are reported to onError so the caller can close the socket.
  */
 export function createMessageReader(
-  onMessage: (msg: JsonWireValue) => void,
+  /** `bytes`: the frame's size on the wire, its length header included. */
+  onMessage: (msg: JsonWireValue, bytes: number) => void,
   onError: (error: Error) => void,
 ) {
   let buffer = Buffer.alloc(0);
@@ -85,7 +86,7 @@ export function createMessageReader(
       }
 
       try {
-        onMessage(msg);
+        onMessage(msg, 4 + length);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         onError(new Error(`Failed to handle intercom message: ${message}`, { cause: error }));

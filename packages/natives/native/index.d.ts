@@ -460,6 +460,35 @@ export interface BlockdiffExtentInfo {
 export declare function blockdiffHashSegments(filePath: string, segmentBytes: number): Promise<BlockdiffSegmentHashesResult>
 
 /**
+ * Measures the `.bdiff` the metadata-only engine would write for the target against `baseFile`, from the two files'
+ * extent maps alone, on a Tokio blocking thread: nothing is read from either file and nothing is written. Linux XFS
+ * (`reflink=1`) and btrfs only; elsewhere, or across devices, it rejects with code `UNSUPPORTED`.
+ */
+export declare function blockdiffMeasure(options: BlockdiffMeasureOptions): Promise<BlockdiffMeasureResult>
+
+/** Input options for [`blockdiff_measure`]. */
+export interface BlockdiffMeasureOptions {
+  /** Path to the target file. Omit when passing `targetFd`. */
+  targetFile?: string
+  /** Already-open read-only OS file descriptor for the target file, read through a duplicate and never reopened. */
+  targetFd?: number
+  /** Path to the base file to measure against, on the target's device. */
+  baseFile: string
+}
+
+/** Result returned by [`blockdiff_measure`]. */
+export interface BlockdiffMeasureResult {
+  targetSize: number
+  baseSize: number
+  /** How many ranges the `.bdiff` would carry. */
+  rangeCount: number
+  /** How many bytes of the target those ranges hold. */
+  diffDataBytes: number
+  /** True when the target shares data with the base at the same offset. */
+  sharedExtentsFound: boolean
+}
+
+/**
  * Probes the filesystem containing `directory` and returns available blockdiff primitives and
  * the recommended capture engine tier, on a Tokio blocking thread.
  */

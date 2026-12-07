@@ -68,6 +68,13 @@ describe("the RPC client's snapshot methods send each option the caller gave, an
 		]);
 	});
 
+	test("the deprecated listSnapshotGenerations sends the same request as listSnapshots", async () => {
+		const client = new RecordingRpcClient();
+		await client.listSnapshotGenerations();
+		await client.listSnapshotGenerations({ chain: "c2" });
+		assert.deepEqual(client.sent, [{ type: "list_snapshots" }, { type: "list_snapshots", chain: "c2" }]);
+	});
+
 	test("forkSnapshot sends fromChain, newChain, generation, snapshotId and chain as given", async () => {
 		const client = new RecordingRpcClient();
 		await client.forkSnapshot({});

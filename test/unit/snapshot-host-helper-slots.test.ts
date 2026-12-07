@@ -647,6 +647,7 @@ describe.skipIf(process.platform === "win32")("what the host keeps away from the
 		const restored = await restoreSnapshotInternal({ cwd: host.slot("planner-2"), chain: "chain-a", ...host.common });
 		assert.equal(restored.status, "restored", restored.status === "conversation-only" ? restored.message : "");
 		await detachSnapshotImage({ imagePath: host.image("planner-2"), ...host.common });
+		const requestsBefore = host.helper.requests.length;
 
 		const forced = await restoreSnapshotInternal({
 			cwd: host.slot("planner-2"),
@@ -655,6 +656,7 @@ describe.skipIf(process.platform === "win32")("what the host keeps away from the
 			...host.common,
 		});
 		assert.equal(forced.status, "restored", forced.status === "conversation-only" ? forced.message : "");
+		assert.deepEqual(host.helper.ops.slice(requestsBefore), ["detach", "attach"]);
 		assert.deepEqual(host.helper.requests.at(-1), { op: "attach", imageId: "planner-2", slot: "planner-2" });
 		assert.equal(existsSync(host.slot("planner-2")), false);
 	});

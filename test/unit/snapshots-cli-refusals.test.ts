@@ -296,7 +296,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		const worktree = join(tempDir, "wt");
 		restore.outcome = new SnapshotError({
 			code: "chain-conflict",
-			message: `"${worktree}" already holds generation 3 of chain "c1", and it has unsaved changes; nothing was restored. Run \`atomic snapshots fork --new-chain --worktree ${worktree}\` to keep them on a new chain, or \`atomic snapshots restore --force --into ${worktree}\` (force: true) to discard them and restore generation 3.`,
+			message: `"${worktree}" already holds generation 3 of chain "c1", and it has unsaved changes; nothing was restored. Run \`atomic snapshots fork --new-chain --worktree ${worktree}\` to keep them on a new chain, or \`atomic snapshots rollback --chain c1 --generation 3 --worktree ${worktree} --force\` (force: true) to discard them and restore generation 3.`,
 		});
 		const refused = await run(["rollback", "--generation", "3", "--worktree", worktree]);
 		assert.equal(refused.code, 1);
@@ -365,17 +365,40 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			status: "conversation-only",
 			why: "kept",
 			message:
-				'Local worktree image "/images/wt-1/worktree.img" has unsaved changes or belongs to another state; keeping local files unchanged. Run `atomic snapshots fork --new-chain` to save local edits on a new chain, or `atomic snapshots restore --force` (force: true) to discard local edits and restore.',
+				'Local worktree image "/images/wt-1/worktree.img" has unsaved changes or belongs to another state; keeping local files unchanged. Run `atomic snapshots fork --new-chain --worktree /work/wt-1` to save local edits on a new chain, or `atomic snapshots rollback --chain c1 --generation 1 --worktree /work/wt-1 --force` (force: true) to discard local edits and roll back.',
 		};
 		const refused = await run(["rollback", "--generation", "1", "--worktree", worktree]);
 		assert.equal(refused.code, 1);
 		assert.ok(
 			refused.stderr.endsWith(
-				`or \`atomic snapshots rollback --generation 1 --worktree '${worktree}' --force\` to discard local edits and restore.`,
+				`or \`atomic snapshots rollback --generation 1 --worktree '${worktree}' --force\` to discard local edits and roll back.`,
 			),
 			refused.stderr,
 		);
 		assert.doesNotMatch(refused.stderr, /force: true/u);
+	});
+
+	it("rollback --json omits head-advanced conflict fields when the refusal has none", async () => {
+		const worktree = join(tempDir, "wt-json");
+		restore.outcome = new SnapshotError({
+			code: "chain-conflict",
+			message:
+				'Local worktree image "/images/wt-1/worktree.img" has unsaved changes or belongs to another state; keeping local files unchanged. Run `atomic snapshots fork --new-chain --worktree /work/wt-1` to save local edits on a new chain, or `atomic snapshots rollback --chain c1 --generation 1 --worktree /work/wt-1 --force` (force: true) to discard local edits and roll back.',
+			retryable: false,
+		});
+		const refused = await run(["rollback", "--generation", "1", "--worktree", worktree, "--json"]);
+		assert.equal(refused.code, 1);
+		const parsed = JSON.parse(refused.stdout) as { error: Record<string, unknown> };
+		assert.equal(parsed.error.code, "chain-conflict");
+		assert.equal(parsed.error.conflict, undefined);
+		assert.equal(parsed.error.headGeneration, undefined);
+		assert.equal(parsed.error.expectedGeneration, undefined);
+		assert.ok(
+			String(parsed.error.message).endsWith(
+				`or \`atomic snapshots rollback --generation 1 --worktree ${worktree} --force\` to discard local edits and roll back.`,
+			),
+			String(parsed.error.message),
+		);
 	});
 
 	for (const refusal of REPORTED_REFUSALS) {

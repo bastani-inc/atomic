@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../../packages/coding-agent/src/config.js";
+import { worktreeInOtherImageFolderMessage } from "../../packages/coding-agent/src/core/snapshots/capture.js";
 import { quoteShellWord } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	initSnapshotWorktree,
@@ -399,6 +400,30 @@ describe("a worktree whose image is in another image folder", () => {
 				`${sandbox.imageDir} again, unmount it (\`${unmount[process.platform]}\`), and from outside it run ` +
 				`\`atomic snapshots restore --chain CHAIN_ID --into ${quoteShellWord(cwd)}\`.`,
 		});
+	});
+
+	test("names the command that unmounts it on each system", () => {
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		const mountPoint = "/work/wt one";
+		const imagePath = "/old images/wt-0123456789abcdef01234567/worktree.img";
+		const commands = {
+			linux: `sudo umount ${quoteShellWord(mountPoint, "linux")}`,
+			darwin: `hdiutil detach ${quoteShellWord(mountPoint, "darwin")}`,
+			win32: `Dismount-DiskImage -ImagePath ${quoteShellWord(imagePath, "win32")}`,
+		};
+		for (const [system, command] of Object.entries(commands)) {
+			Object.defineProperty(process, "platform", { ...platform, value: system });
+			let message: string;
+			try {
+				message = worktreeInOtherImageFolderMessage(mountPoint, "/images", { imagePath, imageDir: "/old images" });
+			} finally {
+				Object.defineProperty(process, "platform", platform);
+			}
+			assert.ok(
+				message.includes(`, unmount it (\`${command}\`), and from outside it run `),
+				`${system}: ${message}`,
+			);
+		}
 	});
 
 	for (const [label, imagePath] of [

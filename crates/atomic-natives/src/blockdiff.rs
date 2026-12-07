@@ -14,7 +14,7 @@ use std::sync::{LazyLock, Mutex};
 use blockdiff::{
 	ApplyOptions, BlockdiffError, CapabilityReport, CaptureEngine, CreateOptions, EngineRequest,
 	ViewResult, apply_diff, clone_file, compute_block_hashes, create_diff, create_diff_from_file,
-	dup_target_fd, format_view, parse_hex_offset, probe_capabilities,
+	dup_target_fd, format_view, measure_diff, parse_hex_offset, probe_capabilities,
 	segment_hash::{hash_file_segments, verify_segment_hashes},
 	view_path,
 };
@@ -158,6 +158,30 @@ pub struct BlockdiffCreateOptions {
 	pub verify: Option<bool>,
 	/// When set, a target larger than this many bytes is refused with code `TARGET_TOO_LARGE` before any of it is read.
 	pub max_target_bytes: Option<i64>,
+}
+
+/// Input options for [`blockdiff_measure`].
+#[napi(object)]
+pub struct BlockdiffMeasureOptions {
+	/// Path to the target file. Omit when passing `targetFd`.
+	pub target_file: Option<String>,
+	/// Already-open read-only OS file descriptor for the target file, read through a duplicate and never reopened.
+	pub target_fd: Option<i64>,
+	/// Path to the base file to measure against, on the target's device.
+	pub base_file: String,
+}
+
+/// Result returned by [`blockdiff_measure`].
+#[napi(object)]
+pub struct BlockdiffMeasureResult {
+	pub target_size: i64,
+	pub base_size: i64,
+	/// How many ranges the `.bdiff` would carry.
+	pub range_count: u32,
+	/// How many bytes of the target those ranges hold.
+	pub diff_data_bytes: i64,
+	/// True when the target shares data with the base at the same offset.
+	pub shared_extents_found: bool,
 }
 
 /// Input options for [`mount_helper_request`].
@@ -384,6 +408,48 @@ pub fn blockdiff_create<'env>(
 			shared_extents_found: res.shared_extents_found,
 			fallback_reason: res.fallback_reason,
 			bdiff_sha256: res.bdiff_sha256,
+		})
+	})
+}
+
+/// Measures the `.bdiff` the metadata-only engine would write for the target against `baseFile`, from the two files'
+/// extent maps alone, on a Tokio blocking thread: nothing is read from either file and nothing is written. Linux XFS
+/// (`reflink=1`) and btrfs only; elsewhere, or across devices, it rejects with code `UNSUPPORTED`.
+#[napi(js_name = "blockdiffMeasure")]
+pub fn blockdiff_measure<'env>(
+	env: &'env Env,
+	options: BlockdiffMeasureOptions,
+) -> napi::Result<PromiseRaw<'env, BlockdiffMeasureResult>> {
+	let target_file_opt = options.target_file.map(PathBuf::from);
+	let base_file = PathBuf::from(options.base_file);
+	// Duplicate `targetFd` on the calling thread, as `blockdiffCreate` does.
+	let duped_target = options.target_fd.map(|fd| (fd, dup_target_fd(fd)));
+	spawn_blockdiff(env, move || {
+		let res = match duped_target {
+			Some((fd, file_res)) => {
+				let mut file = file_res?;
+				let label = target_file_opt.unwrap_or_else(|| PathBuf::from(format!("<fd:{fd}>")));
+				measure_diff(&mut file, &label, true, &base_file)?
+			},
+			None => {
+				let target_file = target_file_opt.ok_or_else(|| {
+					BlockdiffError::invalid_input("either targetFile or targetFd is required")
+				})?;
+				let mut file = std::fs::File::open(&target_file).map_err(|err| {
+					BlockdiffError::io(
+						format!("Failed to open target file '{}'", target_file.display()),
+						err,
+					)
+				})?;
+				measure_diff(&mut file, &target_file, false, &base_file)?
+			},
+		};
+		Ok(BlockdiffMeasureResult {
+			target_size: u64_to_i64(res.target_size, "targetSize")?,
+			base_size: u64_to_i64(res.base_size, "baseSize")?,
+			range_count: crate::clamp_u32(res.range_count as u64),
+			diff_data_bytes: u64_to_i64(res.diff_data_bytes, "diffDataBytes")?,
+			shared_extents_found: res.shared_extents_found,
 		})
 	})
 }

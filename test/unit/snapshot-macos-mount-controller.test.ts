@@ -564,6 +564,71 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 
 		assert.equal(fakes.callsTo("hdiutil").length, 4);
 	});
+
+	test("restores the process working directory and clears saved escape state when detach is stopped while waiting", {
+		timeout: 10_000,
+	}, async () => {
+		const dir = makeTempDir();
+		const ctx = context(dir);
+		mkdirSync(ctx.mountPoint, { recursive: true });
+		const origCwd = process.cwd();
+		const stop = new AbortController();
+		waits.hang = true;
+		waits.onWait = () => stop.abort();
+		fakes.respond("hdiutil", { code: 16, stderr: BUSY });
+
+		const controller = createDefaultMountController("darwin");
+		process.chdir(ctx.mountPoint);
+		try {
+			await assert.rejects(controller.unmount({ ...ctx, signal: stop.signal }));
+			assert.equal(realpathSync(process.cwd()), realpathSync(ctx.mountPoint));
+
+			process.chdir(origCwd);
+			fakes.respond("hdiutil", { code: 0 });
+			await controller.mount(ctx);
+			assert.equal(realpathSync(process.cwd()), realpathSync(origCwd));
+		} finally {
+			process.chdir(origCwd);
+		}
+	});
+
+	test("leaves the process working directory untouched when detach is already stopped", async () => {
+		const dir = makeTempDir();
+		const ctx = context(dir);
+		mkdirSync(ctx.mountPoint, { recursive: true });
+		const origCwd = process.cwd();
+
+		process.chdir(ctx.mountPoint);
+		try {
+			await assert.rejects(createDefaultMountController("darwin").unmount({ ...ctx, signal: stopped() }));
+			assert.equal(realpathSync(process.cwd()), realpathSync(ctx.mountPoint));
+			assert.deepEqual(fakes.calls(), []);
+		} finally {
+			process.chdir(origCwd);
+		}
+	});
+
+	test("checks open processes while still outside the worktree and restores cwd when forced detach stays busy", async () => {
+		const dir = makeTempDir();
+		const ctx = context(dir);
+		mkdirSync(ctx.mountPoint, { recursive: true });
+		const origCwd = process.cwd();
+		fakes.respond("hdiutil", { code: 16, stderr: BUSY });
+		fakes.respond("lsof", { stdout: lsofListing([[101, "zsh"]]) });
+
+		process.chdir(ctx.mountPoint);
+		try {
+			await rejection(createDefaultMountController("darwin").unmount({ ...ctx, force: true }));
+			assert.equal(realpathSync(process.cwd()), realpathSync(ctx.mountPoint));
+			const lsofFolders = fakes.foldersOf("lsof");
+			assert.ok(lsofFolders.length >= 1);
+			for (const folder of lsofFolders) {
+				assert.notEqual(realpathSync(folder), realpathSync(ctx.mountPoint));
+			}
+		} finally {
+			process.chdir(origCwd);
+		}
+	});
 });
 
 posixDescribe("what the built-in macOS controller says is mounted", () => {

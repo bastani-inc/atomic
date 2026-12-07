@@ -1,7 +1,8 @@
 /**
  * Compile-time contract: one name per concept across the snapshot SDK, RPC and CLI. Listing a chain is `listSnapshots`
  * (CLI `snapshots list`, RPC `list_snapshots`), and a rollback names its target with `generation` or `snapshotId`, as a
- * fork does. `npm run typecheck` compiles this file.
+ * fork does. `listSnapshotGenerations` is only a deprecated alias of `listSnapshots`. `npm run typecheck` compiles
+ * this file.
  */
 
 import type { ListSnapshotsOptions, RollbackSnapshotOptions, RpcCommand } from "../../src/index.ts";
@@ -9,8 +10,9 @@ import * as atomic from "../../src/index.ts";
 
 export const list = atomic.listSnapshots;
 export const listOptions: ListSnapshotsOptions = { chain: "chain-1" };
-// @ts-expect-error the earlier name for listing a chain's generations is gone
-export const oldList = atomic.listSnapshotGenerations;
+// The alpha.1 name stays as a deprecated alias of the same function and options type, so alpha.1 code keeps compiling.
+export const oldList: typeof atomic.listSnapshots = atomic.listSnapshotGenerations;
+export const oldListOptions: atomic.ListSnapshotGenerationsOptions = listOptions;
 
 export const byGeneration: RollbackSnapshotOptions = { cwd: "/work/repo", generation: 1 };
 export const bySnapshot: RollbackSnapshotOptions = { cwd: "/work/repo", snapshotId: "snap-1" };

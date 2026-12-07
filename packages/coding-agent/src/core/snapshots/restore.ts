@@ -20,7 +20,7 @@
 import { randomUUID } from "node:crypto";
 import { chmod, link, lstat, mkdir, mkdtemp, rename, rm, rmdir, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import {
 	DEFAULT_SNAPSHOT_GRACE_SECONDS,
 	ENV_SNAPSHOTS_EXPECT,
@@ -36,7 +36,7 @@ import {
 	toOpenSnapshotObjectStoreOptions,
 } from "../snapshot-storage/index.js";
 import { ensureLocalBaseImage } from "./base-image.js";
-import { reassembleBdiffFromChunks, runBounded } from "./bdiff-chunks.js";
+import { applyBdiffInPlace, reassembleBdiffFromChunks, runBounded } from "./bdiff-chunks.js";
 import {
 	assertHeadMatchesManifest,
 	assertHistoryRecordMatchesManifest,
@@ -45,7 +45,9 @@ import {
 	assertWorktreeImagePathOption,
 	extractChainHistory,
 	formatHeadAdvancedMessage,
-	loadImageManifestV3,
+	loadImageManifest,
+	manifestLayers,
+	manifestTooLargeMessage,
 	mintWorktreeChainId,
 	ownChainInStorage,
 	recordedImagePath,
@@ -56,7 +58,10 @@ import {
 	type SnapshotSessionChainOptions,
 	saveSnapshotInternal,
 	validateImageManifestV3,
+	validateImageManifestV4,
 } from "./capture.js";
+import { bindStackParentBeforeMount } from "./checkpoint-clone.js";
+import { sha256FileStreaming } from "./compression.js";
 import {
 	assertExpectedGeneration,
 	assertExpectedSnapshotBase,
@@ -72,6 +77,7 @@ import {
 	type BackingFileStatStamp,
 	backingFileUnchanged,
 	defaultMountHelperImagePath,
+	detachStaleLogReplayCopy,
 	imageExtensionForFormat,
 	type MountHelperAttachedDisk,
 	markImageClean,
@@ -124,11 +130,15 @@ import {
 } from "./restore-slot.js";
 import {
 	type BlockdiffImageManifestV3,
+	type BlockdiffImageManifestV4,
+	type BlockdiffManifestLayer,
 	type ForkSnapshotOptions,
 	type ForkSnapshotReport,
+	MAX_MANIFEST_WRITE_BYTES,
 	type RestoreSnapshotOptions,
 	type RollbackSnapshotOptions,
 	SnapshotError,
+	type SnapshotErrorInit,
 	type SnapshotGenerationRecord,
 	type SnapshotMountController,
 	type SnapshotRestorePhase,
@@ -218,9 +228,11 @@ function parseExpectOption(explicit: unknown, env: NodeJS.ProcessEnv | undefined
 	}
 }
 
-function withoutLineage(
-	manifest: BlockdiffImageManifestV3,
-): Omit<BlockdiffImageManifestV3, "forkedFrom" | "rolledBackFromGeneration" | "attestation" | "memory"> {
+type ImageManifest = BlockdiffImageManifestV3 | BlockdiffImageManifestV4;
+
+function withoutLineage<M extends ImageManifest>(
+	manifest: M,
+): Omit<M, "forkedFrom" | "rolledBackFromGeneration" | "attestation" | "memory"> {
 	// A memory image belongs to the generation it was saved with, so a generation made from this one never names it.
 	const {
 		forkedFrom: _forkedFrom,
@@ -230,6 +242,75 @@ function withoutLineage(
 		...content
 	} = manifest;
 	return content;
+}
+
+/** Checks a manifest this restore built (a rollback's or a fork's) against the rules of its own version. */
+function validateBuiltManifest(manifest: ImageManifest, snapshotId: string): void {
+	if (manifest.version === 4) validateImageManifestV4(manifest, snapshotId);
+	else validateImageManifestV3(manifest, snapshotId);
+}
+
+/** Every stored chunk object a generation's layers read, each named once. */
+function layerChunkKeys(layers: readonly BlockdiffManifestLayer[]): string[] {
+	return [...new Set(layers.flatMap((layer) => layer.chunks.map((c) => c.dataKey)))].sort();
+}
+
+/**
+ * Builds `stagedImagePath` from the base and a generation's layers, reassembled at `layerBdiffPaths`, applied in order.
+ * The first layer starts from a copy of the base. Where that copy could share the base's blocks (reflink, block
+ * clone), each later layer starts from such a copy of the image before it, so a layer moves no more than its own
+ * ranges; elsewhere each later layer is written into the staged image in place. Only the staged image and files in
+ * `scratchDir` are written, so a stop partway changes nothing that is in use.
+ */
+async function applyLayersToStagedImage(options: {
+	readonly baseFile: string;
+	readonly layerBdiffPaths: readonly string[];
+	readonly stagedImagePath: string;
+	readonly scratchDir: string;
+	readonly verify: boolean;
+	readonly onLayerApplied: (index: number) => void;
+	readonly signal?: AbortSignal;
+}): Promise<{ readonly targetSize: number; readonly usedReflink: boolean; readonly targetSha256?: string }> {
+	const native = loadNativeBlockdiff();
+	const lastIndex = options.layerBdiffPaths.length - 1;
+	const first = await native.blockdiffApply({
+		bdiffInput: options.layerBdiffPaths[0]!,
+		targetFile: options.stagedImagePath,
+		baseFile: options.baseFile,
+		verify: options.verify && lastIndex === 0,
+	});
+	options.onLayerApplied(0);
+	if (lastIndex === 0) return first;
+	// Cached bases are stored read-only (0444): the staged copy must be writable to take later layers.
+	await chmod(options.stagedImagePath, process.platform === "win32" ? 0o666 : 0o600);
+	let result: { targetSize: number; usedReflink: boolean; targetSha256?: string } = first;
+	for (let index = 1; index <= lastIndex; index += 1) {
+		options.signal?.throwIfAborted();
+		const bdiffInput = options.layerBdiffPaths[index]!;
+		if (first.usedReflink) {
+			const next = join(options.scratchDir, `layer-${index + 1}${extname(options.stagedImagePath)}`);
+			const step = await native.blockdiffApply({
+				bdiffInput,
+				targetFile: next,
+				baseFile: options.stagedImagePath,
+				verify: options.verify && index === lastIndex,
+			});
+			await rename(next, options.stagedImagePath);
+			result = {
+				targetSize: step.targetSize,
+				usedReflink: result.usedReflink && step.usedReflink,
+				targetSha256: step.targetSha256,
+			};
+		} else {
+			const step = await applyBdiffInPlace(options.stagedImagePath, bdiffInput, { signal: options.signal });
+			result = { targetSize: step.targetSize, usedReflink: false };
+		}
+		options.onLayerApplied(index);
+	}
+	if (options.verify && result.targetSha256 === undefined) {
+		result = { ...result, targetSha256: (await sha256FileStreaming(options.stagedImagePath, options.signal)).sha256 };
+	}
+	return result;
 }
 
 function findGenerationRecord(
@@ -333,7 +414,7 @@ async function restoreMemoryOfGeneration(
 	store: SnapshotObjectStore,
 	config: ResolvedSnapshotStorageConfig,
 	restoredMemory: RestoredMemory,
-	target: { readonly chain: string; readonly generation: number; readonly manifest: BlockdiffImageManifestV3 },
+	target: { readonly chain: string; readonly generation: number; readonly manifest: ImageManifest },
 ): Promise<void> {
 	const memory = options.memory!;
 	const named = target.manifest.memory;
@@ -460,12 +541,48 @@ export function mountedAgainText(
 		: `Mounted ${folder} again (generation ${report.generation} of chain ${report.chain}, base ${report.baseId}, as saved).`;
 }
 
-/** What to do about a worktree's unsaved changes that a restore of `chain` into `mountPoint` kept. */
-function keepLocalAdvice(chain: string, mountPoint: string): string {
-	return (
-		`Run \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(mountPoint)}\` to save local edits on a new chain, ` +
-		`or \`atomic snapshots restore --chain ${quoteShellWord(chain)} --into ${quoteShellWord(mountPoint)} --force\` (force: true) to discard local edits and restore.`
-	);
+function rollbackForceCommand(
+	chain: string,
+	mountPoint: string,
+	asked: { readonly generation?: number; readonly snapshotId?: string },
+): string {
+	return [
+		"atomic snapshots rollback --chain",
+		quoteShellWord(chain),
+		...(asked.snapshotId !== undefined
+			? ["--snapshot", quoteShellWord(asked.snapshotId)]
+			: ["--generation", String(asked.generation)]),
+		"--worktree",
+		quoteShellWord(mountPoint),
+		"--force",
+	].join(" ");
+}
+
+function keepLocalAdvice(
+	chain: string,
+	mountPoint: string,
+	asked: { readonly rollback?: boolean; readonly generation?: number; readonly snapshotId?: string },
+): string {
+	const folder = quoteShellWord(mountPoint);
+	const discard =
+		asked.rollback === true
+			? `\`${rollbackForceCommand(chain, mountPoint, asked)}\` (force: true) to discard local edits and roll back.`
+			: `\`atomic snapshots restore --chain ${quoteShellWord(chain)} --into ${folder} --force\` (force: true) to discard local edits and restore.`;
+	return `Run \`atomic snapshots fork --new-chain --worktree ${folder}\` to save local edits on a new chain, or ${discard}`;
+}
+
+function keptChangesConflict(
+	chain: string,
+	localMarker: WorktreeChainMarker | undefined,
+	head: { readonly generation: number; readonly updatedAt: string },
+): Pick<SnapshotErrorInit, "conflict" | "headGeneration" | "expectedGeneration" | "headUpdatedAt"> {
+	if (localMarker?.chain !== chain || localMarker.generation === head.generation) return {};
+	return {
+		conflict: "head-advanced",
+		headGeneration: head.generation,
+		expectedGeneration: localMarker.generation,
+		headUpdatedAt: head.updatedAt,
+	};
 }
 
 /**
@@ -984,9 +1101,9 @@ async function restoreSnapshotAttempt(
 			);
 		};
 
-		let headManifest: BlockdiffImageManifestV3;
+		let headManifest: ImageManifest;
 		try {
-			headManifest = await loadImageManifestV3(
+			headManifest = await loadImageManifest(
 				store,
 				headState.head.snapshotId,
 				headState.head.manifestSha256,
@@ -1016,7 +1133,7 @@ async function restoreSnapshotAttempt(
 			manifestToApply =
 				record.snapshotId === headManifest.snapshotId
 					? headManifest
-					: await loadImageManifestV3(store, record.snapshotId, record.manifestSha256, options.signal, {
+					: await loadImageManifest(store, record.snapshotId, record.manifestSha256, options.signal, {
 							chain,
 							generation: record.generation,
 						});
@@ -1098,15 +1215,17 @@ async function restoreSnapshotAttempt(
 			};
 		}
 
+		// The generation's image is its base with these diffs applied in order: one for a generation saved against its
+		// base, several for one stacked on earlier saves.
+		const layers = manifestLayers(manifestToApply);
+		const layersDiffBytes = layers.reduce((sum, layer) => sum + layer.diffDataBytes, 0);
+		const layersStoredBytes = layers.reduce((sum, layer) => sum + layer.storedBytes, 0);
 		// Enforce configured maxDiffBytes BEFORE downloading chunks or allocating staging space. snapshots.imageSizeBytes
 		// sizes only images this machine creates, so a stored snapshot of any valid size wakes here.
-		if (
-			manifestToApply.diff.diffDataBytes > config.maxDiffBytes ||
-			manifestToApply.diff.storedBytes > config.maxDiffBytes
-		) {
+		if (layersDiffBytes > config.maxDiffBytes || layersStoredBytes > config.maxDiffBytes) {
 			throw new SnapshotError({
 				code: "image-too-large",
-				message: `Snapshot "${manifestToApply.snapshotId}" needs ${manifestToApply.diff.diffDataBytes} diff bytes (${manifestToApply.diff.storedBytes} stored), exceeding snapshots.maxDiffBytes (${config.maxDiffBytes} bytes, ${config.maxDiffBytesSource}). Raise snapshots.maxDiffBytes to restore it.`,
+				message: `Snapshot "${manifestToApply.snapshotId}" needs ${layersDiffBytes} diff bytes (${layersStoredBytes} stored), exceeding snapshots.maxDiffBytes (${config.maxDiffBytes} bytes, ${config.maxDiffBytesSource}). Raise snapshots.maxDiffBytes to restore it.`,
 				retryable: false,
 			});
 		}
@@ -1181,9 +1300,11 @@ async function restoreSnapshotAttempt(
 		// restore including one that finds the worktree already current (never sweep `.atomic-restore-prev-*` blindly;
 		// an orphaned backup may hold unsaved local work).
 		await sweepStalePidTempEntries(dirname(targetImagePath), [".atomic-restore-stage-", ".atomic-restore-discard-"]);
-		await sweepStaleImageTempFiles([dirname(targetImagePath), stateDir]);
+		await sweepStaleImageTempFiles([dirname(targetImagePath), stateDir], {
+			reclaimStaleMount: detachStaleLogReplayCopy,
+		});
 		await sweepStalePidTempEntries(join(dirname(targetImagePath), ".atomic-restore-tmp"), "wake-");
-		await sweepStaleWorktreeFolders(config.imageDir);
+		await sweepStaleWorktreeFolders(config.imageDir, { reclaimStaleMount: detachStaleLogReplayCopy });
 		await assertNoOtherImageMounted(controller, mountPoint, targetImagePath);
 		let pendingRestoreMarker = await readRestoreMarker(stateDir);
 		let targetImageStat: Awaited<ReturnType<typeof lstat>> | undefined;
@@ -1277,8 +1398,19 @@ async function restoreSnapshotAttempt(
 		// that THIS exact backing image is mounted (or mount it now if unmounted). With a mount helper, only when the file
 		// itself holds the head: the helper may attach a copy and its saves read that copy, so after one the file here
 		// can still hold the generation restored into it. Otherwise the image is built again from storage.
+		const willRebuildWithoutListing =
+			options.force === true &&
+			options.allowOverwrite !== false &&
+			(usesMountHelper || localMarker?.worktreeListingDigest === undefined);
 		const imageHoldsHead = !usesMountHelper || localMarker?.imageGeneration === headState.head.generation;
-		if (!isOlderThanHead && !pendingRestoreMarker && markerMatchesHead && targetImageExists && imageHoldsHead) {
+		if (
+			!isOlderThanHead &&
+			!pendingRestoreMarker &&
+			markerMatchesHead &&
+			targetImageExists &&
+			imageHoldsHead &&
+			!willRebuildWithoutListing
+		) {
 			let confirmedMounted = false;
 			let mountedAgain = false;
 			if (typeof controller.mountedImagePath === "function") {
@@ -1346,11 +1478,16 @@ async function restoreSnapshotAttempt(
 				};
 			}
 			if (options.force !== true) {
+				const folder = quoteShellWord(mountPoint);
+				const forced =
+					options.rollback === true
+						? rollbackForceCommand(chain, mountPoint, options)
+						: `atomic snapshots restore --force --into ${folder}`;
 				throw new SnapshotError({
 					code: "chain-conflict",
 					message:
 						`"${mountPoint}" already holds generation ${headState.head.generation} of chain "${chain}", and it has unsaved changes; nothing was restored. ` +
-						`Run \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(mountPoint)}\` to keep them on a new chain, or \`atomic snapshots restore --force --into ${quoteShellWord(mountPoint)}\` (force: true) to discard them and restore generation ${headState.head.generation}.`,
+						`Run \`atomic snapshots fork --new-chain --worktree ${folder}\` to keep them on a new chain, or \`${forced}\` (force: true) to discard them and restore generation ${headState.head.generation}.`,
 					retryable: false,
 				});
 			}
@@ -1371,21 +1508,36 @@ async function restoreSnapshotAttempt(
 		// No restore marker, in any phase, stands in for this check.
 		if (targetImageExists && options.force !== true) {
 			const ownedByMarker = localMarker !== undefined && resolve(localMarker.imagePath) === resolve(targetImagePath);
+			const usesBuiltInImageCheck =
+				options.mountController === undefined &&
+				options.snapshots?.mountController === undefined &&
+				!config.mountHelper &&
+				(localFormat === "apfs-sparseimage" || localFormat === "vhdx-ntfs");
+			const hasRecordedDeviceInode = (stamp: BackingFileStatStamp | undefined): boolean =>
+				stamp !== undefined &&
+				localMarker?.imageStamp !== undefined &&
+				stamp.dev === localMarker.imageStamp.dev &&
+				stamp.ino === localMarker.imageStamp.ino;
+			let liveStamp: BackingFileStatStamp | undefined;
 			let hasUnsavedLocalEdits = false;
 			if (!ownedByMarker || !localMarker || localMarker.chain !== chain) {
 				hasUnsavedLocalEdits = true;
 			} else {
-				const liveStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
+				liveStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
 				if (liveStamp && localMarker.imageStamp) {
 					hasUnsavedLocalEdits = !backingFileUnchanged(localMarker.imageStamp, liveStamp);
-				} else if (!markerMatchesHead && localMarker.generation > 0) {
-					// Behind-head worktree with no recorded clean stamp: treat conservatively as potentially dirty.
+				} else {
 					hasUnsavedLocalEdits = true;
 				}
-				// The image file also moves when the worktree is only paused, detached and mounted again, so for a
-				// mounted worktree the files decide (see worktree-changes.ts).
+				const identityMatchesForListing =
+					liveStamp !== undefined &&
+					localMarker.imageStamp !== undefined &&
+					(usesBuiltInImageCheck
+						? hasRecordedDeviceInode(liveStamp)
+						: sameBackingFile(localMarker.imageStamp, liveStamp));
 				if (
 					hasUnsavedLocalEdits &&
+					identityMatchesForListing &&
 					(await worktreeMatchesRecordedListing(mountPoint, localMarker.worktreeListingDigest, filesCheck))
 				) {
 					hasUnsavedLocalEdits = false;
@@ -1394,9 +1546,7 @@ async function restoreSnapshotAttempt(
 				// read from a private read-only attach.
 				if (
 					hasUnsavedLocalEdits &&
-					options.mountController === undefined &&
-					options.snapshots?.mountController === undefined &&
-					!config.mountHelper &&
+					usesBuiltInImageCheck &&
 					!(
 						typeof controller.isMounted === "function" &&
 						(await controller.isMounted(mountPoint, targetImagePath))
@@ -1422,27 +1572,31 @@ async function restoreSnapshotAttempt(
 					ownedByMarker &&
 					localMarker?.chain === chain &&
 					!pendingRestoreMarker &&
+					hasRecordedDeviceInode(liveStamp) &&
 					(typeof controller.mountedImagePath === "function"
 						? (await controller.mountedImagePath(mountPoint)) === undefined
 						: typeof controller.isMounted === "function" && !(await controller.isMounted(mountPoint)))
 				) {
 					await prepareMountFolder(controller, mountPoint);
-					await controller.mount({
-						imagePath: targetImagePath,
-						mountPoint,
-						format: localFormat,
-						...(expectPayload !== undefined ? { expect: expectPayload } : {}),
-						signal: options.signal,
-					});
-					mountedAgain = true;
+					const currentStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
+					if (hasRecordedDeviceInode(currentStamp)) {
+						await controller.mount({
+							imagePath: targetImagePath,
+							mountPoint,
+							format: localFormat,
+							...(expectPayload !== undefined ? { expect: expectPayload } : {}),
+							signal: options.signal,
+						});
+						mountedAgain = true;
+					}
 				}
 				const headMoved =
 					localMarker?.chain === chain && localMarker.generation !== headState.head.generation
 						? `Chain "${chain}" moved on to generation ${headState.head.generation} (saved ${headState.head.updatedAt} from another worktree or machine) since this worktree's generation ${localMarker.generation}. `
 						: "";
 				const keepMessage = mountedAgain
-					? `Mounted the worktree at "${mountPoint}" again from its image "${targetImagePath}", with its unsaved changes; nothing was restored. ${headMoved}${keepLocalAdvice(chain, mountPoint)}`
-					: `Local worktree image "${targetImagePath}" has unsaved changes or belongs to another state; keeping local files unchanged. ${headMoved}${keepLocalAdvice(chain, mountPoint)}`;
+					? `Mounted the worktree at "${mountPoint}" again from its image "${targetImagePath}", with its unsaved changes; nothing was restored. ${headMoved}${keepLocalAdvice(chain, mountPoint, options)}`
+					: `Local worktree image "${targetImagePath}" has unsaved changes or belongs to another state; keeping local files unchanged. ${headMoved}${keepLocalAdvice(chain, mountPoint, options)}`;
 				if (options.allowOverwrite === false) {
 					return {
 						status: "conversation-only",
@@ -1452,10 +1606,7 @@ async function restoreSnapshotAttempt(
 				}
 				throw new SnapshotError({
 					code: "chain-conflict",
-					conflict: "head-advanced",
-					headGeneration: headState.head.generation,
-					expectedGeneration: localMarker?.chain === chain ? localMarker.generation : 0,
-					headUpdatedAt: headState.head.updatedAt,
+					...keptChangesConflict(chain, localMarker, headState.head),
 					message: keepMessage,
 					retryable: false,
 				});
@@ -1499,7 +1650,11 @@ async function restoreSnapshotAttempt(
 				});
 			}
 			requiredRollbackObjects.push(
-				...manifestToApply.diff.chunks.map((c) => ({ key: c.dataKey, sha256: c.dataSha256 })),
+				...new Map(
+					layers.flatMap((layer) =>
+						layer.chunks.map((c) => [c.dataKey, { key: c.dataKey, sha256: c.dataSha256 }]),
+					),
+				).values(),
 			);
 			const storeRef = store;
 			await runBounded(
@@ -1525,11 +1680,50 @@ async function restoreSnapshotAttempt(
 		}
 
 		const restoreTimeIso = new Date().toISOString();
+		// A rollback publishes the older generation's layers as a new head with the chain's latest history, which can come
+		// to more than a reader accepts. Its manifest is built and checked here, before anything is staged or detached: a
+		// head no reader accepts would stop every later save and wake, so such a rollback changes nothing.
+		const rollbackPublish = isOlderThanHead
+			? (() => {
+					const newGen = headState.head.generation + 1;
+					const newSnapshotId = `snap-${sha256Bytes(new TextEncoder().encode(`rollback\0${restoreTimeIso}\0${manifestToApply.snapshotId}\0${randomUUID()}`)).slice(0, 32)}`;
+					const keptHistory =
+						config.keepGenerations !== undefined
+							? fullHistory.slice(Math.max(0, fullHistory.length - Math.max(0, config.keepGenerations - 1)))
+							: fullHistory;
+					const rollbackManifest = {
+						...withoutLineage(manifestToApply),
+						chain,
+						snapshotId: newSnapshotId,
+						generation: newGen,
+						baseId: manifestToApply.base.baseId,
+						createdAt: restoreTimeIso,
+						rolledBackFromGeneration: targetGenNumber,
+						history: keptHistory,
+						blobs: hasExternalBaseStore ? layerChunkKeys(layers) : manifestToApply.blobs,
+					} as ImageManifest;
+					validateBuiltManifest(rollbackManifest, newSnapshotId);
+					const rollbackManifestBytes = new TextEncoder().encode(JSON.stringify(rollbackManifest));
+					if (rollbackManifestBytes.byteLength > MAX_MANIFEST_WRITE_BYTES) {
+						throw new SnapshotError({
+							code: "image-too-large",
+							message: manifestTooLargeMessage({
+								manifest: rollbackManifest,
+								bytes: rollbackManifestBytes.byteLength,
+								what: `Rolling back to generation ${targetGenNumber}`,
+								outcome: "the chain and the worktree are unchanged",
+							}),
+							retryable: false,
+						});
+					}
+					return { newGen, newSnapshotId, rollbackManifestBytes };
+				})()
+			: undefined;
 		const targetFinalGeneration = isOlderThanHead ? headState.head.generation + 1 : headState.head.generation;
 
 		let currentPhase: SnapshotRestorePhase = "base-download";
 		let bytesDone = 0;
-		let bytesTotal = manifestToApply.diff.storedBytes;
+		let bytesTotal = layersStoredBytes;
 		const emitProgress = (override?: Partial<SnapshotRestoreProgress>): void => {
 			if (!options.onProgress) return;
 			if (override?.phase !== undefined) currentPhase = override.phase;
@@ -1564,28 +1758,36 @@ async function restoreSnapshotAttempt(
 			},
 		);
 
-		// Step 2: download all chunks in parallel, verify every chunk, and reassemble ONE `BDIFFv1\0`
-		// on the same filesystem as `targetImagePath` so `blockdiffApply` uses `copy_file_range` reflinks.
+		// Step 2: for each layer, download its chunks in parallel, verify every chunk, and reassemble its `BDIFFv1\0` on
+		// the same filesystem as `targetImagePath` so `blockdiffApply` uses `copy_file_range` reflinks. Every layer is
+		// fetched and checked before any is applied, so a missing or corrupt layer changes nothing.
 		await ensurePrivateStateFolder(stateDir);
 		await mkdir(dirname(targetImagePath), { recursive: true, mode: 0o700 });
 		const tmpRoot = join(dirname(targetImagePath), ".atomic-restore-tmp");
 		await mkdir(tmpRoot, { recursive: true, mode: 0o700 });
 		tempDir = await mkdtemp(join(tmpRoot, `wake-${await tempOwnerName()}-`));
 
-		const reassembledBdiffPath = join(tempDir, "reassembled.bdiff");
-		emitProgress({ phase: "diff-download", bytesDone: 0, bytesTotal: manifestToApply.diff.storedBytes });
+		const layerBdiffPaths: string[] = [];
+		emitProgress({ phase: "diff-download", bytesDone: 0, bytesTotal: layersStoredBytes });
 		try {
-			await reassembleBdiffFromChunks(store, {
-				targetSize: manifestToApply.imageBytes,
-				baseSize: manifestToApply.base.imageBytes,
-				chunkSizeBytes: manifestToApply.diff.chunkSizeBytes,
-				chunks: manifestToApply.diff.chunks,
-				outBdiffPath: reassembledBdiffPath,
-				maxDiffBytes: config.maxDiffBytes,
-				onChunkDone: (_chunk, done, total) =>
-					emitProgress({ phase: "diff-download", bytesDone: done, bytesTotal: total }),
-				signal: options.signal,
-			});
+			let downloadedBefore = 0;
+			for (const [index, layer] of layers.entries()) {
+				const outBdiffPath = join(tempDir, `layer-${index + 1}.bdiff`);
+				const doneBefore = downloadedBefore;
+				await reassembleBdiffFromChunks(store, {
+					targetSize: layer.imageBytes,
+					baseSize: index === 0 ? manifestToApply.base.imageBytes : layers[index - 1]!.imageBytes,
+					chunkSizeBytes: layer.chunkSizeBytes,
+					chunks: layer.chunks,
+					outBdiffPath,
+					maxDiffBytes: config.maxDiffBytes,
+					onChunkDone: (_chunk, done) =>
+						emitProgress({ phase: "diff-download", bytesDone: doneBefore + done, bytesTotal: layersStoredBytes }),
+					signal: options.signal,
+				});
+				downloadedBefore += layer.storedBytes;
+				layerBdiffPaths.push(outBdiffPath);
+			}
 		} catch (chunkErr) {
 			if (await shouldRetryStalePrunedRead(chunkErr)) {
 				await slotLock.release();
@@ -1596,24 +1798,27 @@ async function restoreSnapshotAttempt(
 			}
 			throw chunkErr;
 		}
-		emitProgress({
-			phase: "diff-download",
-			bytesDone: manifestToApply.diff.storedBytes,
-			bytesTotal: manifestToApply.diff.storedBytes,
-		});
+		emitProgress({ phase: "diff-download", bytesDone: layersStoredBytes, bytesTotal: layersStoredBytes });
 
-		// Step 3: apply `.bdiff` into a STAGED sibling image and verify checksum BEFORE unmounting or modifying `targetImagePath`.
-		emitProgress({ phase: "apply", bytesDone: 0, bytesTotal: manifestToApply.diff.diffDataBytes });
+		// Step 3: apply the layers in order into a STAGED sibling image and verify its checksum BEFORE unmounting or
+		// modifying `targetImagePath`.
+		emitProgress({ phase: "apply", bytesDone: 0, bytesTotal: layersDiffBytes });
 		stagedImagePath = join(
 			dirname(targetImagePath),
 			`.atomic-restore-stage-${await tempOwnerName()}-${randomUUID()}${imageExtensionForFormat(localFormat)}`,
 		);
-		const native = loadNativeBlockdiff();
-		const applied = await native.blockdiffApply({
-			bdiffInput: reassembledBdiffPath,
-			targetFile: stagedImagePath,
+		let appliedDiffBytes = 0;
+		const applied = await applyLayersToStagedImage({
 			baseFile: ensuredBase.filePath,
+			layerBdiffPaths,
+			stagedImagePath,
+			scratchDir: tempDir,
 			verify: Boolean(manifestToApply.diff.targetRawSha256),
+			onLayerApplied: (index) => {
+				appliedDiffBytes += layers[index]!.diffDataBytes;
+				emitProgress({ phase: "apply", bytesDone: appliedDiffBytes, bytesTotal: layersDiffBytes });
+			},
+			signal: options.signal,
 		});
 		if (manifestToApply.diff.targetRawSha256 && applied.targetSha256 !== manifestToApply.diff.targetRawSha256) {
 			throw new SnapshotError({
@@ -1630,11 +1835,9 @@ async function restoreSnapshotAttempt(
 		if ((options.mountController ?? options.snapshots?.mountController) === undefined && !config.mountHelper) {
 			await assignWorktreeImageIdentity({ imagePath: stagedImagePath, format: localFormat, chain });
 		}
-		emitProgress({
-			phase: "apply",
-			bytesDone: manifestToApply.diff.diffDataBytes,
-			bytesTotal: manifestToApply.diff.diffDataBytes,
-		});
+		emitProgress({ phase: "apply", bytesDone: layersDiffBytes, bytesTotal: layersDiffBytes });
+		// The last chance to stop before the worktree changes: everything up to here wrote only the staged image.
+		options.signal?.throwIfAborted();
 
 		// Step 4: serialize writes to this worktree slot, record a pre-swap `staged` marker,
 		// unmount and re-verify live target cleanliness, promote the marker to `swapping`, atomically
@@ -1761,10 +1964,7 @@ async function restoreSnapshotAttempt(
 				}
 				throw new SnapshotError({
 					code: "chain-conflict",
-					conflict: "head-advanced",
-					headGeneration: headState.head.generation,
-					expectedGeneration: localMarker?.chain === chain ? localMarker.generation : 0,
-					headUpdatedAt: headState.head.updatedAt,
+					...keptChangesConflict(chain, localMarker, headState.head),
 					message: keepMessage,
 					retryable: false,
 				});
@@ -1796,7 +1996,7 @@ async function restoreSnapshotAttempt(
 							: undefined;
 					if (shownUntouched === undefined) {
 						return await abortKeepLocal(
-							`Local worktree image "${targetImagePath}" had uncommitted writes flushed on unmount or changed during staging; keeping local files unchanged. ${keepLocalAdvice(chain, mountPoint)}`,
+							`Local worktree image "${targetImagePath}" had uncommitted writes flushed on unmount or changed during staging; keeping local files unchanged. ${keepLocalAdvice(chain, mountPoint, options)}`,
 						);
 					}
 					checkedStamp = shownUntouched;
@@ -1889,10 +2089,7 @@ async function restoreSnapshotAttempt(
 					// Preserve BOTH the concurrent target and our backup, and abort without overwriting either.
 					throw new SnapshotError({
 						code: "chain-conflict",
-						conflict: "head-advanced",
-						headGeneration: headState.head.generation,
-						expectedGeneration: localMarker?.chain === chain ? localMarker.generation : 0,
-						headUpdatedAt: headState.head.updatedAt,
+						...keptChangesConflict(chain, localMarker, headState.head),
 						message: `A concurrent file appeared at "${targetImagePath}" during swap; keeping both it and backup "${backupImagePath}" unchanged.`,
 						retryable: false,
 					});
@@ -1937,6 +2134,22 @@ async function restoreSnapshotAttempt(
 				installedStamp: await markImageClean(targetImagePath),
 			};
 			await writeRestoreMarker(stateDir, installedMarker);
+			// The installed image is exactly the head's until the mount writes into it: keep a copy of it as the image the
+			// next save's layer is diffed against (see checkpoint-clone.ts). A rollback has no head for it until it publishes.
+			const linuxCheckpoints = usesBuiltInMount && process.platform === "linux";
+			if (linuxCheckpoints && !isOlderThanHead) {
+				await bindStackParentBeforeMount({
+					stateDir,
+					imagePath: targetImagePath,
+					head: {
+						chain,
+						generation: headState.head.generation,
+						snapshotId: headState.head.snapshotId,
+						manifestSha256: headState.head.manifestSha256,
+					},
+					signal: options.signal,
+				});
+			}
 
 			let finalSnapshotId = headState.head.snapshotId;
 			let finalManifestSha256 = headState.head.manifestSha256;
@@ -2030,11 +2243,7 @@ async function restoreSnapshotAttempt(
 			};
 
 			try {
-				emitProgress({
-					phase: "mount",
-					bytesDone: manifestToApply.diff.diffDataBytes,
-					bytesTotal: manifestToApply.diff.diffDataBytes,
-				});
+				emitProgress({ phase: "mount", bytesDone: layersDiffBytes, bytesTotal: layersDiffBytes });
 				if (!usesMountHelper) await prepareMountFolder(controller, mountPoint);
 				mountedAt = await readClock();
 				await controller.mount({
@@ -2055,28 +2264,7 @@ async function restoreSnapshotAttempt(
 				// publish `G`'s content as new head `head + 1` via `publishSnapshot` + CAS.
 				if (isOlderThanHead) {
 					const storeRef = store!;
-					const newGen = headState.head.generation + 1;
-					const newSnapshotId = `snap-${sha256Bytes(new TextEncoder().encode(`rollback\0${restoreTimeIso}\0${manifestToApply.snapshotId}\0${randomUUID()}`)).slice(0, 32)}`;
-					const keptHistory =
-						config.keepGenerations !== undefined
-							? fullHistory.slice(Math.max(0, fullHistory.length - Math.max(0, config.keepGenerations - 1)))
-							: fullHistory;
-
-					const rollbackManifest: BlockdiffImageManifestV3 = {
-						...withoutLineage(manifestToApply),
-						chain,
-						snapshotId: newSnapshotId,
-						generation: newGen,
-						baseId: manifestToApply.base.baseId,
-						createdAt: restoreTimeIso,
-						rolledBackFromGeneration: targetGenNumber,
-						history: keptHistory,
-						blobs: hasExternalBaseStore
-							? [...new Set(manifestToApply.diff.chunks.map((c) => c.dataKey))].sort()
-							: manifestToApply.blobs,
-					};
-					validateImageManifestV3(rollbackManifest, newSnapshotId);
-					const rollbackManifestBytes = new TextEncoder().encode(JSON.stringify(rollbackManifest));
+					const { newGen, newSnapshotId, rollbackManifestBytes } = rollbackPublish!;
 					const rollbackManifestKey = manifestObjectKey(newSnapshotId);
 					const halfGraceMs = Math.floor((DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) / 2);
 					let manifestTimeMs: number | undefined;
@@ -2255,7 +2443,7 @@ async function restoreSnapshotAttempt(
 				generation: finalGeneration,
 				baseId: manifestToApply.base.baseId,
 				imagePath: targetImagePath,
-				bytes: manifestToApply.diff.storedBytes,
+				bytes: layersStoredBytes,
 				usedReflink: applied.usedReflink,
 				baseCacheHit: ensuredBase.cacheHit,
 				files: 1,
@@ -2550,7 +2738,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 			});
 		}
 		assertValidChainHead(sourceHead.head, sourceChain);
-		const sourceHeadManifest = await loadImageManifestV3(
+		const sourceHeadManifest = await loadImageManifest(
 			sourceStore,
 			sourceHead.head.snapshotId,
 			sourceHead.head.manifestSha256,
@@ -2575,7 +2763,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 		const sourceManifest =
 			sourceRecord.snapshotId === sourceHeadManifest.snapshotId
 				? sourceHeadManifest
-				: await loadImageManifestV3(
+				: await loadImageManifest(
 						sourceStore,
 						sourceRecord.snapshotId,
 						sourceRecord.manifestSha256,
@@ -2609,11 +2797,13 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 							size: sourceManifest.base.compactBytes,
 						},
 					]),
-			...sourceManifest.diff.chunks.map((c) => ({
-				key: c.dataKey,
-				sha256: c.dataSha256,
-				size: c.dataBytes,
-			})),
+			...manifestLayers(sourceManifest).flatMap((layer) =>
+				layer.chunks.map((c) => ({
+					key: c.dataKey,
+					sha256: c.dataSha256,
+					size: c.dataBytes,
+				})),
+			),
 		];
 		const uniqueObjects = [...new Map(requiredObjects.map((o) => [o.key, o])).values()];
 
@@ -2673,7 +2863,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 			generation: sourceRecord.generation,
 			snapshotId: sourceRecord.snapshotId,
 		};
-		const forkedManifest: BlockdiffImageManifestV3 = {
+		const forkedManifest = {
 			...withoutLineage(sourceManifest),
 			chain: targetChain,
 			snapshotId: forkedSnapshotId,
@@ -2682,12 +2872,22 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 			createdAt,
 			forkedFrom,
 			history: [],
-			blobs: hasExternalBaseStore
-				? [...new Set(sourceManifest.diff.chunks.map((c) => c.dataKey))].sort()
-				: sourceManifest.blobs,
-		};
-		validateImageManifestV3(forkedManifest, forkedSnapshotId);
+			blobs: hasExternalBaseStore ? layerChunkKeys(manifestLayers(sourceManifest)) : sourceManifest.blobs,
+		} as ImageManifest;
+		validateBuiltManifest(forkedManifest, forkedSnapshotId);
 		const forkedManifestBytes = new TextEncoder().encode(JSON.stringify(forkedManifest));
+		if (forkedManifestBytes.byteLength > MAX_MANIFEST_WRITE_BYTES) {
+			throw new SnapshotError({
+				code: "image-too-large",
+				message: manifestTooLargeMessage({
+					manifest: forkedManifest,
+					bytes: forkedManifestBytes.byteLength,
+					what: `Forking generation ${sourceRecord.generation} of chain "${sourceChain}"`,
+					outcome: "nothing was forked",
+				}),
+				retryable: false,
+			});
+		}
 		const forkedManifestKey = manifestObjectKey(forkedSnapshotId);
 		const halfGraceMs = Math.floor((DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) / 2);
 		let manifestTimeMs: number | undefined;

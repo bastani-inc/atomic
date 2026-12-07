@@ -430,6 +430,45 @@ describe.each(Object.keys(BACKENDS))("%s backend", (name) => {
 			).toEqual([true, false, "undefined", "{}"]);
 		});
 
+		it("tells a script to call a model-only tool directly instead of saying it does not exist", async () => {
+			const sandbox = newSandbox({ tools: [echo], modelOnlyTools: ["contact_supervisor"], timeoutMs: 10_000 });
+			const attempt = async (expression: string) => {
+				const result = await sandbox.execute(`return ${expression};`);
+				return result.ok ? result.value : result.error.message;
+			};
+			for (const expression of [
+				"tools.contact_supervisor",
+				"tools.contactSupervisor",
+				'tools["contact_supervisor"]',
+			])
+				expect(await attempt(expression)).toBe(
+					"contact_supervisor can't be called from a script; call it directly as a tool.",
+				);
+			expect(await attempt("['contact_supervisor' in tools, ALL_TOOLS.map((tool) => tool.name)]")).toEqual([
+				false,
+				["echo"],
+			]);
+			expect(await attempt("tools.nothing")).toContain("Available: echo.");
+		});
+
+		it("prefers an exact model-only name, then a callable tool, and picks no model-only tool for an ambiguous alias", async () => {
+			const fooBar = { ...echo, name: "foo_bar" };
+			const attempt = async (sandbox: ReturnType<typeof newSandbox>, expression: string) => {
+				const result = await sandbox.execute(`return ${expression};`);
+				return result.ok ? result.value : result.error.message;
+			};
+			const twoAliases = newSandbox({ tools: [echo], modelOnlyTools: ["foo_bar", "foo-bar"], timeoutMs: 10_000 });
+			expect(await attempt(twoAliases, 'tools["foo-bar"]')).toBe(
+				"foo-bar can't be called from a script; call it directly as a tool.",
+			);
+			expect(await attempt(twoAliases, "tools.fooBar")).toContain("tools.fooBar does not exist.");
+			const callableAlias = newSandbox({ tools: [fooBar], modelOnlyTools: ["foobar"], timeoutMs: 10_000 });
+			expect(await attempt(callableAlias, "tools.FOO_BAR")).toContain("Did you mean tools.foo_bar?");
+			expect(await attempt(callableAlias, "tools.foobar")).toBe(
+				"foobar can't be called from a script; call it directly as a tool.",
+			);
+		});
+
 		it("supports register and unregister between executions", async () => {
 			const sandbox = createSandbox();
 			sandbox.registerTool(echo);

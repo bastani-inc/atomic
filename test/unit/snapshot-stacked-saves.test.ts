@@ -1,0 +1,722 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+	closeSync,
+	copyFileSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	unlinkSync,
+	utimesSync,
+	writeFileSync,
+	writeSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+	forkSnapshot,
+	initSnapshotWorktree,
+	isSnapshotError,
+	prepareSnapshotBase,
+	restoreSnapshot,
+	saveSnapshot,
+	snapshotHead,
+} from "@bastani/atomic";
+import { afterEach, describe, test, vi } from "vitest";
+import {
+	collectSnapshotStoreGarbage,
+	dataObjectKey,
+	openSnapshotObjectStore,
+	type SnapshotObjectStore,
+} from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
+import { reassembleBdiffFromChunks } from "../../packages/coding-agent/src/core/snapshots/bdiff-chunks.js";
+import { loadImageManifest, manifestLayers } from "../../packages/coding-agent/src/core/snapshots/capture.js";
+import {
+	CHECKPOINT_BINDING_FILENAME,
+	readChainMarker,
+	resolveWorktreeStateDir,
+	writeChainMarker,
+	writePendingSaveMarker,
+} from "../../packages/coding-agent/src/core/snapshots/markers.js";
+import { loadNativeBlockdiff } from "../../packages/coding-agent/src/core/snapshots/native-blockdiff.js";
+import { MAX_STACK_LAYERS_WRITTEN } from "../../packages/coding-agent/src/core/snapshots/types.js";
+
+/** What a save may write as one manifest, which a test lowers instead of writing 16 MiB of chunk records. */
+const manifestWriteLimit = vi.hoisted(() => ({ bytes: undefined as number | undefined }));
+vi.mock("../../packages/coding-agent/src/core/snapshots/types.js", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/types.js")>();
+	return {
+		...actual,
+		get MAX_MANIFEST_WRITE_BYTES() {
+			return manifestWriteLimit.bytes ?? actual.MAX_MANIFEST_WRITE_BYTES;
+		},
+	};
+});
+
+const xfsRoot = process.env.ATOMIC_BLOCKDIFF_XFS_DIR;
+const canMountXfs =
+	process.platform === "linux" &&
+	xfsRoot !== undefined &&
+	((typeof process.getuid === "function" && process.getuid() === 0) ||
+		spawnSync("sudo", ["-n", "true"], { stdio: "ignore" }).status === 0) &&
+	spawnSync("which", ["mkfs.xfs"], { stdio: "ignore" }).status === 0 &&
+	spawnSync("which", ["fsfreeze"], { stdio: "ignore" }).status === 0;
+
+const IMAGE_BYTES = 512 * 1024 * 1024;
+/** A folder on another file system than the XFS one, for a base cache the image can't share blocks with. */
+const otherFileSystemRoot =
+	xfsRoot === undefined
+		? undefined
+		: [tmpdir(), "/dev/shm"].find((dir) => existsSync(dir) && statSync(dir).dev !== statSync(xfsRoot).dev);
+const tempDirs: string[] = [];
+const mounts: string[] = [];
+const stores: SnapshotObjectStore[] = [];
+
+afterEach(async () => {
+	manifestWriteLimit.bytes = undefined;
+	while (stores.length > 0) await stores.pop()!.close();
+	while (mounts.length > 0) spawnSync("sudo", ["-n", "umount", mounts.pop()!], { stdio: "ignore" });
+	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+function sha256File(path: string): string {
+	return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
+/** A machine: its own agent folder, image folder and base cache, saving to the shared store at `storeDir`. */
+function machine(
+	root: string,
+	name: string,
+	storeDir: string,
+	settings: { readonly baseCacheDir?: string; readonly maxDiffBytes?: number; readonly keepGenerations?: number } = {},
+) {
+	const agentDir = join(root, name, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	const snapshots = {
+		on: true,
+		storage: pathToFileURL(storeDir).toString(),
+		baseCacheDir: settings.baseCacheDir ?? join(root, name, "bases"),
+		imageDir: join(root, name, "images"),
+		imageSizeBytes: IMAGE_BYTES,
+		...(settings.maxDiffBytes !== undefined ? { maxDiffBytes: settings.maxDiffBytes } : {}),
+		...(settings.keepGenerations !== undefined ? { keepGenerations: settings.keepGenerations } : {}),
+	};
+	const common = { snapshots, agentDir, env: {} };
+	return {
+		snapshots,
+		common,
+		async save(cwd: string, chain: string, reason: "turn-end" | "release" = "turn-end") {
+			const saved = await saveSnapshot({ cwd, chain, reason, verifyTarget: true, ...common });
+			assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+			if (!saved.saved) throw new Error("unreachable");
+			return saved;
+		},
+		async stateDir(cwd: string): Promise<string> {
+			return (await resolveWorktreeStateDir(snapshots.imageDir, cwd)).stateDir;
+		},
+	};
+}
+
+async function setUp(prefix: string, settings: Parameters<typeof machine>[3] = {}) {
+	const root = mkdtempSync(join(xfsRoot!, prefix));
+	tempDirs.push(root);
+	const storeDir = join(root, "store");
+	const a = machine(root, "a", storeDir, settings);
+	const prepared = await prepareSnapshotBase({
+		imageSizeBytes: IMAGE_BYTES,
+		setup: (mp) => writeFileSync(join(mp, "README.md"), "base\n"),
+		...a.common,
+	});
+	const store = await openSnapshotObjectStore({ url: pathToFileURL(storeDir).toString(), cacheMaxBytes: 0 });
+	stores.push(store);
+	const mount = (name: string): string => {
+		const path = join(root, name);
+		mounts.push(path);
+		return path;
+	};
+	const init = async (cwd: string, chain: string): Promise<void> => {
+		await initSnapshotWorktree({ cwd, baseId: prepared.base.baseId, chain, ...a.common });
+	};
+	return { root, storeDir, store, a, prepared, mount, init };
+}
+
+/**
+ * Rebuilds a generation's image independently of the save path: each layer's `.bdiff` reassembled from storage and
+ * applied in order onto the base, as a restore applies them.
+ */
+async function rebuildGeneration(
+	store: SnapshotObjectStore,
+	snapshotId: string,
+	basePath: string,
+	dir: string,
+): Promise<{ readonly path: string; readonly layers: number }> {
+	const manifest = await loadImageManifest(store, snapshotId);
+	const layers = manifestLayers(manifest);
+	mkdirSync(dir, { recursive: true });
+	let current = basePath;
+	let baseSize = manifest.base.imageBytes;
+	for (const [index, layer] of layers.entries()) {
+		const bdiff = join(dir, `${snapshotId}-${index}.bdiff`);
+		await reassembleBdiffFromChunks(store, {
+			targetSize: layer.imageBytes,
+			baseSize,
+			chunkSizeBytes: layer.chunkSizeBytes,
+			chunks: layer.chunks,
+			outBdiffPath: bdiff,
+		});
+		const out = join(dir, `${snapshotId}-${index}.img`);
+		await loadNativeBlockdiff().blockdiffApply({ bdiffInput: bdiff, targetFile: out, baseFile: current });
+		if (current !== basePath) unlinkSync(current);
+		unlinkSync(bdiff);
+		current = out;
+		baseSize = layer.imageBytes;
+	}
+	return { path: current, layers: layers.length };
+}
+
+/** Asserts that every listed generation rebuilds to exactly the image its save captured. */
+async function assertGenerationsRebuild(
+	store: SnapshotObjectStore,
+	snapshotIds: readonly string[],
+	basePath: string,
+	dir: string,
+): Promise<void> {
+	for (const snapshotId of snapshotIds) {
+		const manifest = await loadImageManifest(store, snapshotId);
+		const captured = manifest.diff.targetRawSha256;
+		assert.ok(captured, `generation ${manifest.generation} recorded the SHA-256 of the image it captured`);
+		const rebuilt = await rebuildGeneration(store, snapshotId, basePath, dir);
+		assert.equal(sha256File(rebuilt.path), captured, `generation ${manifest.generation} rebuilds byte for byte`);
+		unlinkSync(rebuilt.path);
+	}
+}
+
+async function manifestOf(store: SnapshotObjectStore, snapshotId: string) {
+	return await loadImageManifest(store, snapshotId);
+}
+
+describe.skipIf(!canMountXfs)("saves that store only what changed since the last one, on a real XFS mount", () => {
+	test("each save adds one layer, holes included, and every generation rebuilds byte for byte", async () => {
+		const t = await setUp("atomic-stack-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "stack");
+		// A file that stays keeps one diff against the base large, so the hole below doesn't start the stack over.
+		writeFileSync(join(wt, "keep.bin"), Buffer.alloc(8 * 1024 * 1024, 0x30));
+		writeFileSync(join(wt, "one.bin"), Buffer.alloc(1024 * 1024, 0x31));
+		const ids = [(await t.a.save(wt, "stack")).snapshotId];
+		const first = await manifestOf(t.store, ids[0]!);
+		assert.equal(first.version, 3, "the first save is one diff against the base");
+		assert.ok(existsSync(join(await t.a.stateDir(wt), CHECKPOINT_BINDING_FILENAME)), "the save kept its copy");
+
+		const imagePath = (await readChainMarker(await t.a.stateDir(wt)))!.imagePath;
+		const allocatedBytes = (): number => statSync(imagePath).blocks * 512;
+		const holeStep = 2;
+		const steps: readonly (() => void)[] = [
+			() => writeFileSync(join(wt, "two.txt"), "second generation\n"),
+			() => writeFileSync(join(wt, "one.bin"), Buffer.alloc(256 * 1024, 0x32), { flag: "r+" }),
+			// Trimming the freed blocks punches holes in the image where its parent has data: the layer must
+			// carry them as zeros.
+			() => {
+				rmSync(join(wt, "one.bin"));
+				const before = allocatedBytes();
+				assert.equal(spawnSync("sudo", ["-n", "fstrim", wt], { stdio: "ignore" }).status, 0);
+				assert.ok(allocatedBytes() <= before - 512 * 1024, "the trim punched holes in the image");
+			},
+		];
+		for (const [index, step] of steps.entries()) {
+			step();
+			const saved = await t.a.save(wt, "stack");
+			assert.equal(saved.unchanged, false);
+			ids.push(saved.snapshotId);
+			const manifest = await manifestOf(t.store, saved.snapshotId);
+			assert.equal(manifest.version, 4, `save ${index + 2} stacks on the head`);
+			const layers = manifestLayers(manifest);
+			assert.equal(layers.length, index + 2);
+			assert.deepEqual(layers.at(-1)!.against, {
+				generation: layers.at(-2)!.generation,
+				snapshotId: layers.at(-2)!.snapshotId,
+			});
+			assert.ok(
+				layers.at(-1)!.diffDataBytes < first.diff.diffDataBytes,
+				`layer ${index + 2} holds only what changed (${layers.at(-1)!.diffDataBytes} bytes)`,
+			);
+			if (index === holeStep) {
+				assert.ok(layers.at(-1)!.diffDataBytes >= 512 * 1024, "the punched holes are in the layer");
+			}
+		}
+
+		await assertGenerationsRebuild(t.store, ids, t.prepared.localBasePath, join(t.root, "rebuilt"));
+	}, 180_000);
+
+	test("an idle save after a stacked one makes no generation, and the next write adds a layer", async () => {
+		const t = await setUp("atomic-stack-idle-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "idle");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		await t.a.save(wt, "idle");
+		writeFileSync(join(wt, "b.txt"), "b\n");
+		const stacked = await t.a.save(wt, "idle");
+		const idle = await t.a.save(wt, "idle");
+		assert.equal(idle.unchanged, true);
+		assert.equal(idle.generation, stacked.generation);
+		assert.equal(idle.uploadedBytes, 0);
+		writeFileSync(join(wt, "c.txt"), "c\n");
+		const next = await t.a.save(wt, "idle");
+		assert.equal(next.unchanged, false);
+		assert.equal(next.generation, stacked.generation + 1);
+		assert.equal(manifestLayers(await manifestOf(t.store, next.snapshotId)).length, 3);
+	}, 120_000);
+
+	test("each wake, write and save cycle adds one layer, and a save right after a wake makes no generation", async () => {
+		const t = await setUp("atomic-stack-wake-xfs-");
+		const first = t.mount("wt-0");
+		await t.init(first, "wake");
+		// Mounting a woken image rewrites about 2 MB of XFS log, which the next save's layer carries: a file that
+		// stays keeps one diff against the base large enough that five wakes don't start the stack over.
+		writeFileSync(join(first, "keep.bin"), Buffer.alloc(16 * 1024 * 1024, 0x30));
+		writeFileSync(join(first, "cycle-0.txt"), "0\n");
+		const ids = [(await t.a.save(first, "wake", "release")).snapshotId];
+		for (let cycle = 1; cycle <= 5; cycle += 1) {
+			const wt = t.mount(`wt-${cycle}`);
+			const woke = await restoreSnapshot({ cwd: wt, chain: "wake", ...t.a.common });
+			assert.equal(woke.status, "restored", JSON.stringify(woke));
+			assert.equal(readFileSync(join(wt, `cycle-${cycle - 1}.txt`), "utf8"), `${cycle - 1}\n`);
+			const idle = await t.a.save(wt, "wake");
+			assert.equal(idle.unchanged, true, `the save right after wake ${cycle} is unchanged`);
+			assert.equal(idle.snapshotId, ids.at(-1));
+			writeFileSync(join(wt, `cycle-${cycle}.txt`), `${cycle}\n`);
+			const saved = await t.a.save(wt, "wake", "release");
+			ids.push(saved.snapshotId);
+			const layers = manifestLayers(await manifestOf(t.store, saved.snapshotId));
+			// One more layer per cycle, starting over past MAX_STACK_LAYERS_WRITTEN.
+			assert.equal(layers.length, (cycle % MAX_STACK_LAYERS_WRITTEN) + 1, `cycle ${cycle} adds one layer`);
+		}
+		await assertGenerationsRebuild(t.store, ids, t.prepared.localBasePath, join(t.root, "rebuilt"));
+		const last = t.mount("wt-last");
+		const woke = await restoreSnapshot({ cwd: last, chain: "wake", ...t.a.common });
+		assert.equal(woke.status, "restored", JSON.stringify(woke));
+		for (let cycle = 0; cycle <= 5; cycle += 1) {
+			assert.equal(readFileSync(join(last, `cycle-${cycle}.txt`), "utf8"), `${cycle}\n`);
+		}
+	}, 300_000);
+
+	test("a write made right after a wake is saved, never reported unchanged", async () => {
+		const t = await setUp("atomic-stack-wake-write-xfs-");
+		const first = t.mount("wt-a");
+		await t.init(first, "wake-write");
+		writeFileSync(join(first, "a.txt"), "a\n");
+		const saved = await t.a.save(first, "wake-write", "release");
+		const wt = t.mount("wt-b");
+		const woke = await restoreSnapshot({ cwd: wt, chain: "wake-write", ...t.a.common });
+		assert.equal(woke.status, "restored", JSON.stringify(woke));
+		// The wake keeps only the copy it took before mounting: exactly the head's image. A copy taken after the mount
+		// could hold a write made before it, which then would never count as unsaved.
+		const stateDir = await t.a.stateDir(wt);
+		const binding = JSON.parse(readFileSync(join(stateDir, CHECKPOINT_BINDING_FILENAME), "utf8")) as {
+			parent?: string;
+			idle?: string;
+		};
+		assert.equal(binding.idle, undefined, "no copy of the mounted image");
+		assert.ok(binding.parent);
+		assert.equal(
+			sha256File(join(stateDir, binding.parent)),
+			(await manifestOf(t.store, saved.snapshotId)).diff.targetRawSha256,
+			"the kept copy is the head's image byte for byte",
+		);
+		writeFileSync(join(wt, "right-after-wake.txt"), "written as the wake finished\n");
+		const head = await snapshotHead({ cwd: wt, chain: "wake-write", ...t.a.common });
+		assert.equal(head.saved, false, "the write is unsaved");
+		const next = await t.a.save(wt, "wake-write");
+		assert.equal(next.unchanged, false);
+		assert.equal(next.generation, saved.generation + 1);
+		await assertGenerationsRebuild(t.store, [next.snapshotId], t.prepared.localBasePath, join(t.root, "rebuilt"));
+	}, 180_000);
+
+	test("a stack that would pass snapshots.maxDiffBytes is stored as one diff, and wakes under the same setting", async () => {
+		const maxDiffBytes = 10 * 1024 * 1024;
+		const t = await setUp("atomic-stack-max-xfs-", { maxDiffBytes });
+		const wt = t.mount("wt");
+		await t.init(wt, "max");
+		writeFileSync(join(wt, "big.bin"), Buffer.alloc(4 * 1024 * 1024, 0x40));
+		const ids = [(await t.a.save(wt, "max")).snapshotId];
+		// Rewriting the 4 MiB keeps the stack within twice one diff, but its layers would hold more than the setting.
+		writeFileSync(join(wt, "big.bin"), Buffer.alloc(4 * 1024 * 1024, 0x41), { flag: "r+" });
+		const rewritten = await t.a.save(wt, "max", "release");
+		ids.push(rewritten.snapshotId);
+		assert.equal((await manifestOf(t.store, rewritten.snapshotId)).version, 3);
+		const woke = await restoreSnapshot({ cwd: t.mount("wt-woken"), chain: "max", ...t.a.common });
+		assert.equal(woke.status, "restored", JSON.stringify(woke));
+		await assertGenerationsRebuild(t.store, ids, t.prepared.localBasePath, join(t.root, "rebuilt"));
+	}, 180_000);
+
+	test.skipIf(otherFileSystemRoot === undefined)(
+		"with the base cache on another file system, every save stores one diff against the base",
+		async () => {
+			const otherFileSystem = mkdtempSync(join(otherFileSystemRoot!, "atomic-stack-bases-"));
+			tempDirs.push(otherFileSystem);
+			const t = await setUp("atomic-stack-bases-xfs-", { baseCacheDir: otherFileSystem });
+			const wt = t.mount("wt");
+			await t.init(wt, "bases");
+			const ids: string[] = [];
+			for (const name of ["a.txt", "b.txt", "c.txt"]) {
+				writeFileSync(join(wt, name), `${name}\n`);
+				const saved = await t.a.save(wt, "bases");
+				ids.push(saved.snapshotId);
+				assert.equal((await manifestOf(t.store, saved.snapshotId)).version, 3, name);
+			}
+			await assertGenerationsRebuild(t.store, ids, t.prepared.localBasePath, join(t.root, "rebuilt"));
+		},
+		180_000,
+	);
+
+	test("a collection that runs while a save stacks on layers retention dropped keeps every layer", async () => {
+		const t = await setUp("atomic-stack-gc-xfs-", { keepGenerations: 2 });
+		const wt = t.mount("wt");
+		await t.init(wt, "gc");
+		for (const name of ["a.txt", "b.txt", "c.txt"]) {
+			writeFileSync(join(wt, name), `${name}\n`);
+			await t.a.save(wt, "gc");
+		}
+		// Every object is past the grace period, and one no generation names gives the collection something to delete.
+		const orphan = Buffer.from("named by no generation\n");
+		const orphanSha = createHash("sha256").update(orphan).digest("hex");
+		await t.store.putIfAbsent(dataObjectKey(orphanSha), orphan, { sha256: orphanSha, size: orphan.byteLength });
+		const longAgo = new Date(Date.now() - 4 * 3600 * 1000);
+		const backdate = (dir: string): void => {
+			for (const entry of readdirSync(dir, { withFileTypes: true })) {
+				const path = join(dir, entry.name);
+				if (entry.isDirectory()) backdate(path);
+				else utimesSync(path, longAgo, longAgo);
+			}
+		};
+		backdate(join(t.storeDir, "data"));
+
+		// The collection marks, then waits before it deletes anything while the save publishes generation 4.
+		let reachedDelete!: () => void;
+		const atDelete = new Promise<void>((resolveReached) => {
+			reachedDelete = resolveReached;
+		});
+		let release!: () => void;
+		const released = new Promise<void>((resolveReleased) => {
+			release = resolveReleased;
+		});
+		const pausing = new Proxy(t.store, {
+			get(target, property, receiver) {
+				if (property === "deleteMany") {
+					return async (...args: Parameters<SnapshotObjectStore["deleteMany"]>) => {
+						reachedDelete();
+						await released;
+						return target.deleteMany(...args);
+					};
+				}
+				const value = Reflect.get(target, property, receiver);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const collecting = collectSnapshotStoreGarbage(pausing, { graceSeconds: 1800 });
+		let saved: Awaited<ReturnType<typeof t.a.save>>;
+		try {
+			const first = await Promise.race([
+				atDelete.then(() => "paused" as const),
+				collecting.then(() => "finished" as const),
+			]);
+			assert.equal(first, "paused", "the collection marked and reached its delete step");
+			writeFileSync(join(wt, "d.txt"), "d\n");
+			saved = await t.a.save(wt, "gc");
+		} finally {
+			release();
+			await collecting.catch(() => {});
+		}
+		const collected = await collecting;
+
+		assert.ok(collected.deleted.includes(dataObjectKey(orphanSha)), "the collection deleted what nothing names");
+		const layers = manifestLayers(await manifestOf(t.store, saved.snapshotId));
+		assert.equal(layers.length, 4);
+		for (const chunk of layers.flatMap((layer) => layer.chunks)) {
+			assert.ok(!collected.deleted.includes(chunk.dataKey), `${chunk.dataKey} was kept`);
+			assert.ok(await t.store.head(chunk.dataKey), `${chunk.dataKey} is still stored`);
+		}
+		await assertGenerationsRebuild(t.store, [saved.snapshotId], t.prepared.localBasePath, join(t.root, "rebuilt"));
+		const woke = await restoreSnapshot({ cwd: t.mount("wt-woken"), chain: "gc", ...t.a.common });
+		assert.equal(woke.status, "restored", JSON.stringify(woke));
+	}, 180_000);
+
+	test("a layer that would make the manifest bigger than a save writes is stored as one diff, which restores", async () => {
+		const t = await setUp("atomic-stack-manifest-limit-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "limit");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		await t.a.save(wt, "limit");
+		writeFileSync(join(wt, "b.txt"), "b\n");
+		const stacked = await t.a.save(wt, "limit");
+		const stackedBytes = statSync(join(t.storeDir, "manifests", `${stacked.snapshotId}.json`)).size;
+		assert.equal((await manifestOf(t.store, stacked.snapshotId)).version, 4);
+		// Room for the head's manifest, but not for what one more layer could add to it.
+		manifestWriteLimit.bytes = stackedBytes + 2048;
+		writeFileSync(join(wt, "c.txt"), "c\n");
+		const reset = await t.a.save(wt, "limit");
+		assert.equal((await manifestOf(t.store, reset.snapshotId)).version, 3, "one diff against the base");
+		assert.ok(statSync(join(t.storeDir, "manifests", `${reset.snapshotId}.json`)).size <= manifestWriteLimit.bytes);
+		await assertGenerationsRebuild(t.store, [reset.snapshotId], t.prepared.localBasePath, join(t.root, "rebuilt"));
+		const woken = t.mount("wt-woken");
+		const woke = await restoreSnapshot({ cwd: woken, chain: "limit", ...t.a.common });
+		assert.equal(woke.status, "restored", JSON.stringify(woke));
+		assert.equal(readFileSync(join(woken, "c.txt"), "utf8"), "c\n");
+	}, 180_000);
+
+	test("a save whose one diff would make a manifest bigger than a save writes is refused, and the head stays", async () => {
+		const t = await setUp("atomic-stack-manifest-refused-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "refused");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		const first = await t.a.save(wt, "refused");
+		const manifests = readdirSync(join(t.storeDir, "manifests")).sort();
+		manifestWriteLimit.bytes = 1024;
+		writeFileSync(join(wt, "b.txt"), "b\n");
+		const refused = await saveSnapshot({ cwd: wt, chain: "refused", reason: "turn-end", ...t.a.common });
+		assert.equal(refused.saved, false);
+		if (refused.saved) throw new Error("unreachable");
+		assert.equal(refused.error.code, "image-too-large");
+		assert.equal(refused.error.retryable, false);
+		assert.match(
+			refused.error.message,
+			/more than one save can record, so nothing was saved; the last saved generation and every one before it stay restorable/u,
+		);
+		assert.equal((await t.store.getHead("refused"))?.head.snapshotId, first.snapshotId, "the head didn't move");
+		assert.deepEqual(readdirSync(join(t.storeDir, "manifests")).sort(), manifests, "no manifest was stored");
+		manifestWriteLimit.bytes = undefined;
+		const saved = await t.a.save(wt, "refused");
+		assert.equal(saved.generation, first.generation + 1);
+	}, 180_000);
+
+	test("a rollback or fork whose manifest would be bigger than a save writes is refused, and the chain stays", async () => {
+		const t = await setUp("atomic-stack-manifest-rollback-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "back");
+		writeFileSync(join(wt, "a.txt"), "first\n");
+		const first = await t.a.save(wt, "back");
+		writeFileSync(join(wt, "a.txt"), "second\n");
+		const second = await t.a.save(wt, "back");
+		manifestWriteLimit.bytes = 1024;
+		const mountId = (): string | undefined =>
+			readFileSync("/proc/self/mountinfo", "utf8")
+				.split("\n")
+				.find((line) => line.split(" ")[4] === wt)
+				?.split(" ")[0];
+		const mountedBefore = mountId();
+		assert.ok(mountedBefore !== undefined, "the worktree is mounted");
+		const rolledBack = await restoreSnapshot({
+			cwd: wt,
+			chain: "back",
+			generation: first.generation,
+			...t.a.common,
+		});
+		assert.ok(rolledBack.status === "conversation-only" && rolledBack.why === "error", JSON.stringify(rolledBack));
+		assert.equal(rolledBack.error?.code, "image-too-large");
+		assert.match(
+			rolledBack.message,
+			/^Rolling back to generation 1 would record .*so the chain and the worktree are unchanged/u,
+		);
+		assert.equal(mountId(), mountedBefore, "the worktree was never detached or mounted again");
+		assert.equal((await t.store.getHead("back"))?.head.snapshotId, second.snapshotId);
+		assert.equal(readFileSync(join(wt, "a.txt"), "utf8"), "second\n", "the worktree keeps its files");
+		const forked = await forkSnapshot({
+			fromChain: "back",
+			generation: second.generation,
+			chain: "back-fork",
+			into: t.mount("wt-fork"),
+			...t.a.common,
+		}).catch((error: unknown) => error);
+		assert.ok(isSnapshotError(forked), JSON.stringify(forked));
+		assert.equal(forked.code, "image-too-large");
+		assert.match(forked.message, /so nothing was forked/u);
+		assert.equal(await t.store.getHead("back-fork"), undefined);
+	}, 180_000);
+
+	test("a save of thousands of scattered block writes still stacks, and rebuilds byte for byte", async () => {
+		const t = await setUp("atomic-stack-scattered-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "scattered");
+		const file = join(wt, "table.db");
+		writeFileSync(file, Buffer.alloc(64 * 1024 * 1024, 0x20));
+		const ids = [(await t.a.save(wt, "scattered")).snapshotId];
+		// 8,000 single 4 KiB blocks across 16,384, no two adjacent: as many ranges as blocks.
+		const fd = openSync(file, "r+");
+		try {
+			for (let i = 0; i < 8000; i += 1) {
+				const block = ((i * 7919) % 8192) * 2;
+				writeSync(fd, Buffer.alloc(4096, (i % 250) + 1), 0, 4096, block * 4096);
+			}
+		} finally {
+			closeSync(fd);
+		}
+		const saved = await t.a.save(wt, "scattered");
+		ids.push(saved.snapshotId);
+		const layers = manifestLayers(await manifestOf(t.store, saved.snapshotId));
+		assert.equal(layers.length, 2, "one layer for the scattered writes");
+		assert.ok(layers[1]!.rangeCount >= 8000, `${layers[1]!.rangeCount} ranges`);
+		await assertGenerationsRebuild(t.store, ids, t.prepared.localBasePath, join(t.root, "rebuilt"));
+	}, 180_000);
+
+	test("a kept copy bound to another snapshot of the head's generation is never stacked on", async () => {
+		const t = await setUp("atomic-stack-sid-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "sid");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		await t.a.save(wt, "sid");
+		const stateDir = await t.a.stateDir(wt);
+		const bindingPath = join(stateDir, CHECKPOINT_BINDING_FILENAME);
+		const binding = JSON.parse(readFileSync(bindingPath, "utf8")) as { snapshotId: string };
+		writeFileSync(bindingPath, JSON.stringify({ ...binding, snapshotId: "snap-another-machine" }));
+		writeFileSync(join(wt, "b.txt"), "b\n");
+		const saved = await t.a.save(wt, "sid");
+		assert.equal((await manifestOf(t.store, saved.snapshotId)).version, 3, "a full diff against the base");
+		await assertGenerationsRebuild(t.store, [saved.snapshotId], t.prepared.localBasePath, join(t.root, "rebuilt"));
+	}, 120_000);
+
+	test("after another machine moves the head, this worktree never stacks on the copy it kept before", async () => {
+		const t = await setUp("atomic-stack-other-xfs-");
+		const b = machine(t.root, "b", t.storeDir);
+		const wtA = t.mount("wt-a");
+		const wtB = t.mount("wt-b");
+		await t.init(wtA, "shared");
+		writeFileSync(join(wtA, "a.txt"), "from a\n");
+		await t.a.save(wtA, "shared");
+
+		const woke = await restoreSnapshot({ cwd: wtB, chain: "shared", ...b.common });
+		assert.equal(woke.status, "restored", JSON.stringify(woke));
+		writeFileSync(join(wtB, "b.txt"), "from b\n");
+		const fromB = await b.save(wtB, "shared");
+
+		writeFileSync(join(wtA, "a.txt"), "a again\n");
+		const refused = await saveSnapshot({ cwd: wtA, chain: "shared", reason: "turn-end", ...t.a.common });
+		assert.equal(refused.saved, false);
+		if (refused.saved) throw new Error("unreachable");
+		assert.equal(refused.error.code, "chain-conflict");
+
+		const moved = await restoreSnapshot({ cwd: wtA, chain: "shared", force: true, ...t.a.common });
+		assert.equal(moved.status, "restored", JSON.stringify(moved));
+		writeFileSync(join(wtA, "c.txt"), "a after b\n");
+		const saved = await t.a.save(wtA, "shared");
+		const layers = manifestLayers(await manifestOf(t.store, saved.snapshotId));
+		if (layers.length > 1) {
+			assert.deepEqual(layers.at(-1)!.against, { generation: fromB.generation, snapshotId: fromB.snapshotId });
+		}
+		await assertGenerationsRebuild(
+			t.store,
+			[fromB.snapshotId, saved.snapshotId],
+			t.prepared.localBasePath,
+			join(t.root, "rebuilt"),
+		);
+	}, 180_000);
+
+	test(`the stack starts over as one diff against the base past ${MAX_STACK_LAYERS_WRITTEN} layers`, async () => {
+		const t = await setUp("atomic-stack-depth-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "depth");
+		const ids: string[] = [];
+		for (let i = 1; i <= MAX_STACK_LAYERS_WRITTEN + 2; i += 1) {
+			writeFileSync(join(wt, `file-${i}.txt`), `generation ${i}\n`);
+			ids.push((await t.a.save(wt, "depth")).snapshotId);
+		}
+		const depths = [];
+		for (const id of ids) depths.push(manifestLayers(await manifestOf(t.store, id)).length);
+		const expected = [...Array.from({ length: MAX_STACK_LAYERS_WRITTEN }, (_, i) => i + 1), 1, 2];
+		assert.deepEqual(depths, expected);
+		await assertGenerationsRebuild(t.store, ids, t.prepared.localBasePath, join(t.root, "rebuilt"));
+	}, 300_000);
+
+	test("the stack starts over when its layers would hold more than twice the bytes of one diff against the base", async () => {
+		const t = await setUp("atomic-stack-bytes-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "bytes");
+		writeFileSync(join(wt, "big.bin"), Buffer.alloc(8 * 1024 * 1024, 0x40));
+		const ids = [(await t.a.save(wt, "bytes")).snapshotId];
+		// Each rewrite of the same 8 MiB adds 8 MiB to the stack, while one diff against the base stays at 8 MiB.
+		const depths: number[] = [];
+		for (const fill of [0x41, 0x42]) {
+			writeFileSync(join(wt, "big.bin"), Buffer.alloc(8 * 1024 * 1024, fill), { flag: "r+" });
+			const saved = await t.a.save(wt, "bytes");
+			ids.push(saved.snapshotId);
+			depths.push(manifestLayers(await manifestOf(t.store, saved.snapshotId)).length);
+		}
+		assert.deepEqual(depths, [2, 1], "the second rewrite would make the stack hold three copies");
+		await assertGenerationsRebuild(t.store, ids, t.prepared.localBasePath, join(t.root, "rebuilt"));
+	}, 180_000);
+
+	test("a save killed after its head was published, before it kept its copy, leaves the next save full and exact", async () => {
+		const t = await setUp("atomic-stack-kill-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "kill");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		const first = await t.a.save(wt, "kill");
+		const stateDir = await t.a.stateDir(wt);
+		// What the state folder holds when a save is killed between the head swap and keeping its copy: the
+		// binding and copy of the generation before.
+		const kept = join(t.root, "kept-before");
+		mkdirSync(kept);
+		const cloneFiles = readdirSync(stateDir).filter((name) => /^checkpoint-.*\.img$/u.test(name));
+		assert.equal(cloneFiles.length, 1, "one copy kept");
+		for (const name of [CHECKPOINT_BINDING_FILENAME, ...cloneFiles]) {
+			copyFileSync(join(stateDir, name), join(kept, name));
+		}
+		writeFileSync(join(wt, "b.txt"), "b\n");
+		const second = await t.a.save(wt, "kill");
+		for (const name of readdirSync(stateDir).filter((n) => n.startsWith("checkpoint"))) {
+			rmSync(join(stateDir, name));
+		}
+		for (const name of readdirSync(kept)) copyFileSync(join(kept, name), join(stateDir, name));
+
+		writeFileSync(join(wt, "c.txt"), "c\n");
+		const third = await t.a.save(wt, "kill");
+		assert.equal((await manifestOf(t.store, third.snapshotId)).version, 3, "no stack on the stale copy");
+		writeFileSync(join(wt, "d.txt"), "d\n");
+		const fourth = await t.a.save(wt, "kill");
+		assert.equal(manifestLayers(await manifestOf(t.store, fourth.snapshotId)).length, 2, "stacking resumes");
+		await assertGenerationsRebuild(
+			t.store,
+			[first.snapshotId, second.snapshotId, third.snapshotId, fourth.snapshotId],
+			t.prepared.localBasePath,
+			join(t.root, "rebuilt"),
+		);
+	}, 180_000);
+
+	test("a save killed after its head swap, before its marker was written, recovers and saves in full", async () => {
+		const t = await setUp("atomic-stack-marker-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "marker");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		await t.a.save(wt, "marker");
+		const stateDir = await t.a.stateDir(wt);
+		const markerBefore = await readChainMarker(stateDir);
+		const binding = readFileSync(join(stateDir, CHECKPOINT_BINDING_FILENAME));
+		const clone = readdirSync(stateDir).find((name) => /^checkpoint-.*\.img$/u.test(name))!;
+		const cloneCopy = join(t.root, "clone-before.img");
+		copyFileSync(join(stateDir, clone), cloneCopy);
+		writeFileSync(join(wt, "b.txt"), "b\n");
+		const second = await t.a.save(wt, "marker");
+		// The head names generation 2; the worktree's marker and kept copy still name generation 1, with the save's
+		// intent recorded as it is before the head swap.
+		const markerAfter = await readChainMarker(stateDir);
+		await writePendingSaveMarker(stateDir, markerAfter!);
+		await writeChainMarker(stateDir, markerBefore!);
+		for (const name of readdirSync(stateDir).filter((n) => /^checkpoint-.*\.img$/u.test(n))) {
+			rmSync(join(stateDir, name));
+		}
+		copyFileSync(cloneCopy, join(stateDir, clone));
+		writeFileSync(join(stateDir, CHECKPOINT_BINDING_FILENAME), binding);
+
+		writeFileSync(join(wt, "c.txt"), "c\n");
+		const third = await t.a.save(wt, "marker");
+		assert.equal(third.generation, second.generation + 1);
+		assert.equal((await manifestOf(t.store, third.snapshotId)).version, 3);
+		await assertGenerationsRebuild(t.store, [third.snapshotId], t.prepared.localBasePath, join(t.root, "rebuilt"));
+	}, 180_000);
+});

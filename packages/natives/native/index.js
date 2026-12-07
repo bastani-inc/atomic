@@ -902,6 +902,7 @@ module.exports.blockdiffCloneFile = nativeBinding.blockdiffCloneFile
 module.exports.blockdiffCreate = nativeBinding.blockdiffCreate
 module.exports.BlockdiffEngine = nativeBinding.BlockdiffEngine
 module.exports.blockdiffHashSegments = nativeBinding.blockdiffHashSegments
+module.exports.blockdiffMeasure = nativeBinding.blockdiffMeasure
 module.exports.blockdiffProbe = nativeBinding.blockdiffProbe
 module.exports.blockdiffVerifySegmentHashes = nativeBinding.blockdiffVerifySegmentHashes
 module.exports.blockdiffView = nativeBinding.blockdiffView

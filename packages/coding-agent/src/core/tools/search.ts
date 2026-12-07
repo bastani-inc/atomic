@@ -11,8 +11,10 @@ import type { WaitPolicy } from "../tasks/contracts.js";
 import { withBuiltinToolBlockRenderers, withoutBlockRenderers } from "./builtin-renderers.js";
 import { literalPathLike, normalizePathLikeInput, splitPathLikeGlob } from "./glob-path-utils.ts";
 import { createGrepToolDefinition, type GrepToolOptions } from "./grep.ts";
+import { runAsHistorySearch } from "./history-admission.js";
 import { originalHistoryNote } from "./history-search-wire.js";
 import {
+	HISTORY_SEARCH_HOLD_MS,
 	HISTORY_TASK_GUIDELINE,
 	HistoryTaskRegistry,
 	type HistoryWaitInput,
@@ -610,11 +612,13 @@ export function createSearchToolDefinition(
 		signal: AbortSignal | undefined,
 		onUpdate: AgentToolUpdateCallback<SearchToolDetails | undefined> | undefined,
 		ctx: ExtensionContext | undefined,
+		resolved?: readonly SearchTarget[],
 	): Promise<AgentToolResult<SearchToolDetails | undefined>> => {
 		const resourceCtx = ctx as InternalResourceContext | undefined;
 		const executionCwd = ctx?.cwd || cwd;
 		if (params.pattern.trim() === "") throw new Error("Pattern must not be empty");
-		const targets = await normalizeSearchTargets(params.paths, executionCwd);
+		// The targets the call was routed by, when it resolved them, so it searches exactly those.
+		const targets = resolved ?? (await normalizeSearchTargets(params.paths, executionCwd));
 		const ignoreCase = params.i === true;
 		const contextBefore = options?.contextBefore ?? 1,
 			contextAfter = options?.contextAfter ?? 3,
@@ -994,15 +998,35 @@ export function createSearchToolDefinition(
 			const { wait, ...params } = input;
 			if (typeof params.pattern !== "string")
 				throw new Error("Invalid search call: pattern is required; id and budgetMs require action wait");
-			const registry = namesHistoryUrl(params.paths) ? options?.historyTasks?.() : undefined;
-			if (!registry) return runSearch(toolCallId, params, signal, onUpdate, ctx);
+			// Whether the search reads session history is decided from its paths as the search resolves them, so a
+			// quoted or joined history URL counts and a local file whose name holds "history://" doesn't; the search then
+			// searches the targets it was routed by. A path that starts with the URL resolves to it, so only the others
+			// are resolved here.
+			const resolved =
+				!namesHistoryUrl(params.paths) &&
+				(typeof params.paths === "string" ? [params.paths] : (params.paths ?? [])).some((path) =>
+					path.includes("history://"),
+				)
+					? await normalizeSearchTargets(params.paths, ctx?.cwd || cwd)
+					: undefined;
+			const history =
+				resolved === undefined
+					? namesHistoryUrl(params.paths)
+					: resolved.some((target) => target.internal?.startsWith("history://"));
+			const search = (callSignal: AbortSignal | undefined) =>
+				runSearch(toolCallId, params, callSignal, onUpdate, ctx, resolved);
+			const registry = history ? options?.historyTasks?.() : undefined;
+			if (!registry) {
+				// Without the session's history tasks, a history search still takes its place among the process's searches.
+				return history ? runAsHistorySearch(signal, HISTORY_SEARCH_HOLD_MS, () => search(signal)) : search(signal);
+			}
 			return asSearchResult(
 				await registry.run({
 					kind: "search",
 					subject: `/${params.pattern}/ in ${typeof params.paths === "string" ? params.paths : (params.paths ?? []).join(", ")}`,
 					wait,
 					signal,
-					run: (callSignal) => runSearch(toolCallId, params, callSignal, onUpdate, ctx),
+					run: (callSignal) => search(callSignal),
 				}),
 			);
 		},

@@ -410,3 +410,27 @@ test("a provider that never started watching doesn't start when resumed", async 
 		rmSync(directory, { recursive: true, force: true });
 	}
 });
+
+test("pausing git watching also closes the watches on other folders' branches, and resuming opens them again", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "footer-pause-other-"));
+	const cwd = join(directory, "wt");
+	const other = join(directory, "other");
+	await writeFileEnsuringDir(join(cwd, ".git/HEAD"), "ref: refs/heads/main\n");
+	await writeFileEnsuringDir(join(other, ".git/HEAD"), "ref: refs/heads/feature\n");
+	const provider = new FooterDataProvider(cwd);
+	const release = provider.onBranchChange(() => {}, other);
+	provider.startGitWatcher();
+	try {
+		await eventually(() => assert.equal(live(other).length, 1));
+
+		provider.pauseGitWatching();
+		assert.equal(live(other).length, 0, "nothing watches the other folder's .git while paused");
+
+		provider.resumeGitWatching();
+		await eventually(() => assert.equal(live(other).length, 1));
+	} finally {
+		release();
+		provider.dispose();
+		rmSync(directory, { recursive: true, force: true });
+	}
+});

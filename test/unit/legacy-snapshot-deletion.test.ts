@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -241,6 +242,9 @@ describe("lazy removal of snapshot data from 0.10.31", () => {
 						epoch,
 						resume: { version: 6, seq: lastSeq, epoch },
 						windowResume: { version: 6, seq: lastSeq, epoch },
+						// Where the row's `resume_index` column holds the index (#7111).
+						resumeAt: lastSeq,
+						resumeBytes: 100,
 					});
 					await tx.run(
 						`INSERT INTO session_sessions VALUES (?, '/repo', ?, ?, 0, ?, ?, 1, '"hello"', NULL, 0, NULL, NULL, ?, ?)`,
@@ -444,6 +448,7 @@ describe("lazy removal of snapshot data from 0.10.31", () => {
 				const state = JSON.parse(sessionRow.summary_state) as Record<string, unknown>;
 				assert.equal(state.resume, undefined);
 				assert.equal(state.windowResume, undefined);
+				assert.equal(state.resumeAt, undefined, "the index in the resume_index column is dropped too");
 				assert.equal(state.epoch, expectedEpoch);
 			}
 
@@ -1010,4 +1015,53 @@ await store.close();
 		},
 		SPAWNING_TEST_TIMEOUT_MS,
 	);
+
+	test("a JSONL rewrite waits for a reader that holds the session file open without the session lock", async () => {
+		const dir = makeTempDir("atomic-legacy-jsonl-reader-");
+		const sessionsDir = join(dir, "sessions");
+		mkdirSync(sessionsDir, { recursive: true });
+		const store = await JsonlSessionStore.open(sessionsDir, { exactDirectory: true });
+		const sessionId = "reader-jsonl-1";
+		const nowIso = "2026-11-01T00:00:00.000Z";
+		const entries = [
+			{
+				type: "message",
+				id: "m0",
+				parentId: null,
+				timestamp: nowIso,
+				message: { role: "user", content: "root", timestamp: 1 },
+			},
+			{
+				type: "worktree_snapshot",
+				id: "w-0",
+				parentId: "m0",
+				timestamp: nowIso,
+				root: "/repo",
+				snapshotId: "snap-0",
+				snapshot: { id: "snap-0", chain: [], payload: "x" },
+			},
+		] as unknown as SessionEntry[];
+		await store.create({ id: sessionId, version: 4, createdAt: nowIso, cwd: "/repo" }, entries);
+		const sessionFile = join(sessionsDir, readdirSync(sessionsDir).find((name) => name.endsWith(".jsonl"))!);
+		// As a load in another process does: it reads the file without taking the session lock.
+		const reader = await open(sessionFile, "r");
+		try {
+			const sweep = store.sweepLegacySession(sessionId);
+			await sleep(200);
+			await reader.close();
+			assert.equal((await sweep).tombstonedEntries, 1);
+			const final = await store.load(sessionId);
+			assert.deepEqual(
+				final.entries.map((entry) => (entry.type === "custom" ? entry.customType : entry.type)),
+				["message", LEGACY_SNAPSHOT_TOMBSTONE_TYPE],
+			);
+			assert.deepEqual(
+				readdirSync(sessionsDir).filter((name) => name.endsWith(".tmp")),
+				[],
+			);
+		} finally {
+			await reader.close().catch(() => {});
+			await store.close();
+		}
+	});
 });

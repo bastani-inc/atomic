@@ -20,6 +20,7 @@ import {
 	saveSnapshotInternal,
 	toSnapshotError,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { makeMemoryFilesFolder, memoryFilesRoot, removeMemoryFilesFolders } from "../helpers/memory-files-folder.js";
 import {
 	BLOCK,
 	createMockMount,
@@ -36,6 +37,7 @@ const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
 	while (cleanups.length > 0) await cleanups.pop()!();
 	removeSnapshotSandboxes();
+	removeMemoryFilesFolders();
 });
 
 const CHAIN = "host-memory";
@@ -43,10 +45,11 @@ const RECORD = { v: 1, keyId: "0123456789abcdef", payload: "eyJnIjoxfQ", signatu
 const MiB = 1024 * 1024;
 
 /**
- * The stand-in helper's clone and memory files (`*.helper-N`, `*.ckpt-N` under `root`) that a descriptor of this
- * process still names: what an answer handed over and nothing closed.
+ * The stand-in helper's clone and memory files (`*.helper-N`, `*.ckpt-N` under `host`'s sandbox or memory files folder)
+ * that a descriptor of this process still names: what an answer handed over and nothing closed.
  */
-function openHelperFiles(root: string): string[] {
+function openHelperFiles(host: VmHost): string[] {
+	const roots = [host.sandbox.root, host.memoryFiles];
 	return readdirSync("/proc/self/fd")
 		.map((fd) => {
 			try {
@@ -55,7 +58,10 @@ function openHelperFiles(root: string): string[] {
 				return "";
 			}
 		})
-		.filter((target) => target.startsWith(root) && /\.(helper|ckpt)-\d+( \(deleted\))?$/u.test(target));
+		.filter(
+			(target) =>
+				roots.some((root) => target.startsWith(root)) && /\.(helper|ckpt)-\d+( \(deleted\))?$/u.test(target),
+		);
 }
 
 function filesUnder(dir: string): string[] {
@@ -82,8 +88,10 @@ async function vmHost(sleepAnswer?: StandInMountHelperOptions["sleepAnswer"]) {
 	const slots = join(sandbox.root, "slots");
 	mkdirSync(images);
 	mkdirSync(slots);
+	const memoryFiles = makeMemoryFilesFolder("atomic-helper-memory-");
 	const helper = await startStandInMountHelper({
 		root: sandbox.root,
+		memoryFiles,
 		images,
 		slots,
 		makeSlots: false,
@@ -116,6 +124,7 @@ async function vmHost(sleepAnswer?: StandInMountHelperOptions["sleepAnswer"]) {
 	});
 	return {
 		sandbox,
+		memoryFiles,
 		helper,
 		common,
 		key: keyFile(sandbox.root, "memory.key"),
@@ -155,7 +164,9 @@ function expectedMemoryRanges(): Buffer {
 	return bytes;
 }
 
-describe.skipIf(process.platform !== "linux")("a host sleep save and a wake with its memory", () => {
+// The helper's memory files need tmpfs, ext4 or XFS (memoryFilesRoot): where there is none, as in an overlayfs
+// container, these skip.
+describe.skipIf(memoryFilesRoot === undefined)("a host sleep save and a wake with its memory", () => {
 	test("asks the helper for the sleeping machine's memory, publishes a generation naming it, and a wake writes it back", async () => {
 		const host = await vmHost();
 		writeImageBlock(host.image("planner-1"), BLOCK * 6, 0xbb);
@@ -287,7 +298,7 @@ describe.skipIf(process.platform !== "linux")("a host sleep save and a wake with
 			assert.deepEqual(filesUnder(host.sandbox.storeDir), storeBefore);
 			// The helper's copy was given back, and no descriptor the answer brought is left open.
 			assert.ok(host.helper.ops.includes("release"), host.helper.ops.join(", "));
-			assert.deepEqual(openHelperFiles(host.sandbox.root), []);
+			assert.deepEqual(openHelperFiles(host), []);
 		});
 	}
 
@@ -302,7 +313,7 @@ describe.skipIf(process.platform !== "linux")("a host sleep save and a wake with
 		assert.equal(error.code, "corrupt");
 		assert.match(error.message, /returned an answer that isn't a JSON object/u);
 		assert.deepEqual(await headOf(host), before);
-		assert.deepEqual(openHelperFiles(host.sandbox.root), []);
+		assert.deepEqual(openHelperFiles(host), []);
 	});
 
 	test("refuses a sleep save without a mount helper, before anything is paused", async () => {

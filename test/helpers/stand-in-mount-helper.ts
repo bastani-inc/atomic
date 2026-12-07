@@ -18,6 +18,11 @@ export interface StandInMountHelper {
 export interface StandInMountHelperOptions {
 	/** Where the socket, the request log and the helper's clones live. */
 	readonly root: string;
+	/**
+	 * Where the helper makes a sleeping machine's memory files (default `root`): a folder on tmpfs, ext4 or XFS, which
+	 * Atomic reads memory files from.
+	 */
+	readonly memoryFiles?: string;
 	/** The helper's images folder: an image is `<images>/<imageId>.img`. */
 	readonly images: string;
 	/** The helper's slots folder: a worktree is `<slots>/<slot>.root`. */
@@ -83,7 +88,7 @@ export async function startStandInMountHelper(options: StandInMountHelperOptions
 const PYTHON_HELPER = String.raw`
 import array, base64, json, os, shutil, socket, sys
 
-sock_path, log_path, images, slots, make_slots, attest, root, copy_attach, disk_memory, sleep_answer, extra_fd = sys.argv[1:12]
+sock_path, log_path, images, slots, make_slots, attest, root, copy_attach, disk_memory, sleep_answer, extra_fd, memory_root = sys.argv[1:13]
 if os.path.exists(sock_path):
     os.unlink(sock_path)
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -110,7 +115,7 @@ def memory_files(count):
     for name, size, data in (("memory-ranges", 16 * 1024 * 1024, (2 * 1024 * 1024, b"\x5a" * 65536)),
                              ("state.json", None, (0, b'{"cpus":2}')),
                              ("config.json", None, (0, b'{"memory":16}'))):
-        path = os.path.join(root, "%s.ckpt-%d" % (name, count))
+        path = os.path.join(memory_root, "%s.ckpt-%d" % (name, count))
         with open(path, "wb") as f:
             f.seek(data[0])
             f.write(data[1])
@@ -251,6 +256,7 @@ async function startSocketHelper(options: StandInMountHelperOptions, name: strin
 			options.diskMemory === true ? "1" : "0",
 			options.sleepAnswer ?? "ok",
 			options.extraDescriptor === true ? "1" : "0",
+			options.memoryFiles ?? options.root,
 		],
 		{ stdio: ["ignore", "pipe", "pipe"] },
 	);

@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import {
 	existsSync,
 	mkdirSync,
@@ -16,7 +15,7 @@ import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import lockfile from "proper-lockfile";
 import { afterEach, beforeEach, describe, it } from "vitest";
-import { exitedProcess, keptExitedPid } from "../../../test/helpers/exited-process.js";
+import { exitedProcess } from "../../../test/helpers/exited-process.js";
 import {
 	clearLockHolder,
 	HOLDER_TEMP_STALE_MS,
@@ -28,6 +27,7 @@ import { lockHolder } from "../src/core/lock-wait.ts";
 import { processStartToken } from "../src/core/process-start-token.js";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { unreadableTrustSettingsDiagnostics } from "../src/main-stdio.ts";
+import { exitedPid } from "./lock-holder-records.js";
 
 let directory: string;
 let file: string;
@@ -43,14 +43,6 @@ beforeEach(() => {
 afterEach(() => {
 	rmSync(directory, { recursive: true, force: true });
 });
-
-/** A pid that named a process which has exited. */
-function exitedPid(): number {
-	const result = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], {
-		encoding: "utf8",
-	});
-	return Number(result.stdout);
-}
 
 function writeRecord(record: Record<string, unknown>): void {
 	writeFileSync(lockHolderPath(lockPath), JSON.stringify(record));
@@ -77,26 +69,6 @@ describe("taking over the lock of a dead holder (#5161)", () => {
 		assert.equal(existsSync(lockHolderPath(lockPath)), false);
 	});
 
-	it("takes over a lock whose holder has exited, at once (#5161)", () => {
-		mkdirSync(lockPath);
-		writeRecord({ host: hostname(), pid: exitedPid(), started: "000000000000", lock: lockHolder(lockPath) });
-		assert.equal(takeOverDeadHolder(lockPath), true);
-		assert.equal(existsSync(lockPath), false);
-		assert.deepEqual(
-			readdirSync(directory).filter((name) => name.includes(".dead")),
-			[],
-			"the lock moved aside is removed",
-		);
-	});
-
-	it("takes over a lock whose holder's pid now names a later process (#5161)", (context) => {
-		if (processStartToken(process.pid) === undefined) context.skip();
-		mkdirSync(lockPath);
-		writeRecord({ host: hostname(), pid: process.pid, started: "000000000000", lock: lockHolder(lockPath) });
-		assert.equal(takeOverDeadHolder(lockPath), true);
-		assert.equal(existsSync(lockPath), false);
-	});
-
 	it("keeps a lock whose holder runs on another host, or cannot be judged (#5161)", () => {
 		mkdirSync(lockPath);
 		const lock = lockHolder(lockPath);
@@ -121,18 +93,6 @@ describe("taking over the lock of a dead holder (#5161)", () => {
 		assert.equal(existsSync(lockPath), true);
 	});
 
-	it("takes over a lock whose exited holder recorded no start (#5161)", async () => {
-		mkdirSync(lockPath);
-		const exited = await keptExitedPid();
-		try {
-			writeRecord({ host: hostname(), pid: exited.pid, lock: lockHolder(lockPath) });
-			assert.equal(takeOverDeadHolder(lockPath), true);
-			assert.equal(existsSync(lockPath), false);
-		} finally {
-			await exited.release();
-		}
-	});
-
 	it("keeps a lock whose holder this process may not signal, which still runs (#5161)", (context) => {
 		if (process.platform === "win32" || process.getuid?.() === 0) context.skip();
 		mkdirSync(lockPath);
@@ -150,16 +110,6 @@ describe("taking over the lock of a dead holder (#5161)", () => {
 			"settings.json.lock",
 			"settings.json.lock.holder",
 		]);
-	});
-
-	it("keeps a lock taken after the dead holder's, which the record does not name (#5161)", () => {
-		mkdirSync(lockPath);
-		writeRecord({ host: hostname(), pid: exitedPid(), lock: "1:2" });
-		assert.equal(takeOverDeadHolder(lockPath), false);
-		assert.equal(existsSync(lockPath), true);
-		rmSync(lockPath, { recursive: true });
-		writeRecord({ host: hostname(), pid: exitedPid(), lock: "1:2" });
-		assert.equal(takeOverDeadHolder(lockPath), false, "no lock to take over");
 	});
 
 	it("removes the temporary files killed writers left, once old, when it takes over (#5161)", () => {

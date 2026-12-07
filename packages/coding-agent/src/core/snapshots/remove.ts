@@ -27,7 +27,7 @@ import {
 	assertValidChainHead,
 	buildHeadSummary,
 	extractChainHistory,
-	loadImageManifestV3,
+	loadImageManifest,
 	resolveEffectiveSnapshotConfig,
 } from "./capture.js";
 import { quoteShellWord } from "./image-platform.js";
@@ -277,7 +277,7 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 		let head: SnapshotHeadSummary | undefined;
 		let generations: readonly SnapshotGenerationRecord[] = [];
 		if (headState) {
-			const headManifest = await loadImageManifestV3(
+			const headManifest = await loadImageManifest(
 				store,
 				headState.head.snapshotId,
 				headState.head.manifestSha256,

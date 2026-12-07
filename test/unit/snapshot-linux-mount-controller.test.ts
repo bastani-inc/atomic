@@ -77,6 +77,13 @@ const waits = vi.hoisted(() => ({
 	onWait: undefined as (() => void) | undefined,
 }));
 
+// Root's programs come only from the system's own folders, where these tests can't put their stand-ins; here they
+// come from PATH, where the stand-ins (and the stand-in sudo) are.
+vi.mock("../../packages/coding-agent/src/core/snapshots/host-tools.js", async (importOriginal) => {
+	const real = await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/host-tools.js")>();
+	return { ...real, findPrivilegedProgram: (command: string) => real.findProgram(command) };
+});
+
 vi.mock("@bastani/atomic-timers", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("@bastani/atomic-timers")>();
 	return {
@@ -420,9 +427,20 @@ describe.skipIf(process.platform !== "linux")("mounting a worktree with the buil
 
 		assert.deepEqual(fakes.calls(), [
 			["mount", "-o", "loop,nouuid,nosuid,nodev,noatime", worktree.imagePath, worktree.mountPoint],
-			["sh", "-c", 'printf 0 > "$1"', "sh", "/sys/fs/xfs/loop12/error/metadata/ENOSPC/max_retries"],
+			[
+				"sh",
+				"-c",
+				'PATH=/usr/bin:/bin; printf 0 > "$1"',
+				"sh",
+				"/sys/fs/xfs/loop12/error/metadata/ENOSPC/max_retries",
+			],
 			["chown", `${process.getuid!()}:${process.getgid!()}`, worktree.mountPoint],
 		]);
+		// sudo is given each program's path, never a name it would look up on PATH itself.
+		assert.deepEqual(
+			fakes.sudoTargets().filter((target) => basename(target) !== "true"),
+			[join(fakes.dir, "mount"), join(fakes.dir, "sh"), join(fakes.dir, "chown")],
+		);
 	});
 
 	test("hands over a root folder whose group alone isn't the user's, and leaves one the user owns alone", async () => {
@@ -664,7 +682,7 @@ describe.skipIf(process.platform !== "linux")("checkpointing a worktree with the
 	);
 
 	test.skipIf(quickCopyRoot === undefined)(
-		"a copy that stays mounted is not published, and the refusal says how to unmount it and what to remove",
+		"a copy that stays mounted is not published, and the refusal says a later save detaches it and how to do it sooner",
 		async () => {
 			const checkpoint = checkpointedWorktree(quickCopyRoot);
 			fakes.respond("umount", { code: 32, stderr: "umount: target is busy.\n" });
@@ -675,10 +693,12 @@ describe.skipIf(process.platform !== "linux")("checkpointing a worktree with the
 			assert.ok(isSnapshotError(error) && error.code === "io" && !error.retryable, String(error));
 			assert.equal(
 				error.message,
-				`A private copy of the worktree image is still mounted at "${logDir}", so this save was not published. Unmount it with \`sudo umount ${quoteShellWord(logDir)}\`, then remove the folder "${dirname(logDir)}" and save again.`,
+				`A private copy of the worktree image is still mounted at "${logDir}", so this save was not published. You can save again now; a save after this process has ended detaches the copy and removes "${dirname(logDir)}". To detach it sooner, run \`sudo umount ${quoteShellWord(logDir)}\`.`,
 			);
-			// The copy is removed; the folder it is mounted in, private to this user, stays until it is unmounted.
+			// The copy is removed; the folder it is mounted in, private to this user, stays until it is unmounted, with the
+			// record naming the copy that is mounted there.
 			assert.deepEqual(leftovers(checkpoint.imagePath), [basename(dirname(logDir))]);
+			assert.deepEqual(readdirSync(dirname(logDir)).sort(), ["image", "mnt"]);
 			assert.equal(statSync(logDir).mode & 0o777, 0o700);
 		},
 	);
@@ -849,7 +869,7 @@ describe.skipIf(process.platform !== "linux")("what the Linux controller reads f
 		assert.equal(await controller.isMounted!(mountPoint), true);
 		await controller.mount(context(worktree));
 		assert.deepEqual(fakes.callsTo("sh"), [
-			["-c", 'printf 0 > "$1"', "sh", "/sys/fs/xfs/loop9/error/metadata/ENOSPC/max_retries"],
+			["-c", 'PATH=/usr/bin:/bin; printf 0 > "$1"', "sh", "/sys/fs/xfs/loop9/error/metadata/ENOSPC/max_retries"],
 		]);
 		await controller.unmount(context(worktree));
 		assert.deepEqual(fakes.callsTo("umount"), [[mountPoint]]);

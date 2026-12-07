@@ -54,11 +54,13 @@ import { createChildProcessEnvironment } from "../../utils/child-process.ts";
 import { quoteShellWord } from "../../utils/shell-word.ts";
 import { removeAtomicCredentials } from "../atomic-credential-variables.ts";
 import { processStartTokenAsync } from "../process-start-token.js";
-import { missingToolsError } from "./host-tools.js";
+import { findPrivilegedProgram, findProgram, missingToolsError } from "./host-tools.js";
 import {
 	COPY_FOLDER_PREFIX,
 	copyFolderFileName,
+	decodeMountInfoField,
 	isPathConfinedUnder,
+	logReplayImageRecord,
 	MOUNT_HELPER_ID,
 	mountHelperSlotIn,
 	readLinuxMountPoints,
@@ -423,6 +425,11 @@ async function spawnFailure(
 	});
 }
 
+/**
+ * Runs `command` with `args` and collects its output. A command named without a folder is the program of that name in
+ * an absolute folder on PATH, found before it starts (`findProgram`): never one in the folder it runs in or the one
+ * Atomic runs in, and on Windows PowerShell is Windows' own. One that isn't there fails with `missing-tool`.
+ */
 export async function runCommandAsync(
 	command: string,
 	args: readonly string[],
@@ -434,14 +441,18 @@ export async function runCommandAsync(
 		readonly inheritFds?: readonly number[];
 	} = {},
 ): Promise<CommandResult> {
+	if (options.signal?.aborted) throw options.signal.reason ?? new Error("Aborted");
+	const env = options.env === undefined ? createChildProcessEnvironment() : removeAtomicCredentials(options.env);
+	const program = await findProgram(command, env);
+	if (program === undefined) throw await missingToolsError([command]);
 	return new Promise((resolvePromise, rejectPromise) => {
 		if (options.signal?.aborted) {
 			rejectPromise(options.signal.reason ?? new Error("Aborted"));
 			return;
 		}
-		const child = spawn(command, args, {
+		const child = spawn(program, args, {
 			cwd: options.cwd,
-			env: options.env === undefined ? createChildProcessEnvironment() : removeAtomicCredentials(options.env),
+			env,
 			stdio: ["ignore", "pipe", "pipe", ...(options.inheritFds ?? [])],
 			windowsHide: true,
 		});
@@ -580,6 +591,34 @@ export function sameBackingFile(recorded: BackingFileStatStamp, live: BackingFil
 
 /** Waits before each retry of a rename Windows refused while another program still had the file open. */
 const WINDOWS_HELD_FILE_RETRY_DELAYS_MS = [100, 200, 500, 1_000, 2_000, 3_000] as const;
+
+/**
+ * How long after its first refusal a Windows detach is tried again while something Windows doesn't name holds the
+ * worktree, the same bound as a rename of a new file another program holds.
+ */
+const WINDOWS_UNNAMED_HOLDER_WAIT_MS = 7_000;
+
+/**
+ * Whether a try of a Windows detach that something Windows doesn't name holds, run as long as the last one
+ * (`lastRunMs`), still ends within `WINDOWS_UNNAMED_HOLDER_WAIT_MS` of the first refusal, `elapsedMs` ago.
+ */
+export function windowsUnnamedHolderTryFits(elapsedMs: number, lastRunMs: number): boolean {
+	return elapsedMs + lastRunMs <= WINDOWS_UNNAMED_HOLDER_WAIT_MS;
+}
+
+/**
+ * How long to wait before trying again a Windows detach that something Windows doesn't name holds, or `undefined` to
+ * refuse it: `retry` counts the tries again so far, `elapsedMs` is the time since the first refusal and `lastRunMs` how
+ * long the last try ran. The waits are those of a held rename, shortened so that the next try still fits
+ * ({@link windowsUnnamedHolderTryFits}); when even an immediate one wouldn't, the detach is refused.
+ */
+export function windowsUnnamedHolderRetryWait(retry: number, elapsedMs: number, lastRunMs: number): number | undefined {
+	if (!windowsUnnamedHolderTryFits(elapsedMs, lastRunMs)) return undefined;
+	return Math.min(
+		WINDOWS_HELD_FILE_RETRY_DELAYS_MS[Math.min(retry, WINDOWS_HELD_FILE_RETRY_DELAYS_MS.length - 1)]!,
+		WINDOWS_UNNAMED_HOLDER_WAIT_MS - elapsedMs - lastRunMs,
+	);
+}
 
 /** The errno of `error` or its cause when it says Windows refused a file another program has open, else `undefined`. */
 function windowsHeldFileCode(error: unknown): string | undefined {
@@ -1392,21 +1431,25 @@ export function createSocketMountController(
 	};
 }
 
+/** Whether the system's sudo runs root's programs without asking for a password. */
 let cachedLinuxSudoAvailable: boolean | undefined;
 
 async function linuxNeedsPrivilegePrefix(): Promise<readonly string[] | null> {
 	if (typeof process.getuid === "function" && process.getuid() === 0) {
 		return [];
 	}
+	// sudo, and the program it is asked to run, both come from the system's own folders.
+	const sudo = await findPrivilegedProgram("sudo");
+	if (sudo === undefined) return null;
 	if (cachedLinuxSudoAvailable === undefined) {
 		try {
-			const res = await runCommandAsync("sudo", ["-n", "true"]);
-			cachedLinuxSudoAvailable = res.exitCode === 0;
+			const yes = await findPrivilegedProgram("true");
+			cachedLinuxSudoAvailable = yes !== undefined && (await runCommandAsync(sudo, ["-n", yes])).exitCode === 0;
 		} catch {
 			cachedLinuxSudoAvailable = false;
 		}
 	}
-	return cachedLinuxSudoAvailable ? ["sudo", "-n"] : null;
+	return cachedLinuxSudoAvailable ? [sudo, "-n"] : null;
 }
 
 function linuxPrivilegesError(action: string, detail?: string): SnapshotError {
@@ -1480,8 +1523,11 @@ async function runLinuxPrivileged(
 	if (prefix === null) {
 		throw linuxPrivilegesError(action);
 	}
-	const cmd = prefix.length > 0 ? prefix[0]! : command;
-	const fullArgs = prefix.length > 0 ? [...prefix.slice(1), command, ...args] : [...args];
+	// The program comes from the system's own folders, and sudo is given its path, never a name to look up itself.
+	const program = await findPrivilegedProgram(command);
+	if (program === undefined) throw await missingToolsError([command]);
+	const cmd = prefix.length > 0 ? prefix[0]! : program;
+	const fullArgs = prefix.length > 0 ? [...prefix.slice(1), program, ...args] : [...args];
 	const res = await runCommandAsync(cmd, fullArgs, { signal, ...(cwd ? { cwd } : {}) });
 	if (res.exitCode !== 0) {
 		throw await linuxCommandFailure(action, res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`);
@@ -1491,8 +1537,8 @@ async function runLinuxPrivileged(
 
 /** The error for a privileged Linux command that failed with `detail`. */
 async function linuxCommandFailure(action: string, detail: string, cause?: unknown): Promise<SnapshotError> {
-	// `sudo -n TOOL` reports a tool that isn't installed this way rather than with ENOENT.
-	const notFound = /^sudo: ([\w.+-]+): command not found/mu.exec(detail)?.[1];
+	// `sudo -n TOOL` reports a tool that isn't installed (or is gone from its path) this way rather than with ENOENT.
+	const notFound = /^sudo: ([\w./+-]+): command not found/mu.exec(detail)?.[1];
 	if (notFound !== undefined) return await missingToolsError([notFound], cause);
 	const containerRefusal = await containerLoopMountRefusal(detail);
 	if (containerRefusal !== undefined) return containerRefusal;
@@ -1602,6 +1648,8 @@ async function cleanClonedLinuxXfsLog(clonePath: string, signal?: AbortSignal): 
 	let failure: unknown;
 	try {
 		await mkdir(logCleanDir, { mode: 0o700 });
+		// Names the copy mounted here, so a later save can detach it if this process is killed or the unmount fails.
+		await writeFile(logReplayImageRecord(stagingDir), resolve(clonePath), { mode: 0o600, flag: "wx" });
 		await runLinuxPrivileged(
 			"mount",
 			["-o", "loop,nouuid,nosuid,nodev,noexec,noatime", clonePath, logCleanDir],
@@ -1633,16 +1681,60 @@ async function cleanClonedLinuxXfsLog(clonePath: string, signal?: AbortSignal): 
 				code: "io",
 				message:
 					`A private copy of the worktree image is still mounted at "${logCleanDir}", so this save was not ` +
-					`published. Unmount it with \`sudo umount ${quoteShellWord(logCleanDir)}\`, then remove the folder ` +
-					`"${stagingDir}" and save again.`,
+					"published. You can save again now; a save after this process has ended detaches the copy and removes " +
+					`"${stagingDir}". To detach it sooner, run \`sudo umount ${quoteShellWord(logCleanDir)}\`.`,
 				retryable: false,
 				...(failure !== undefined ? { cause: failure } : {}),
 			});
 		}
 	}
 	await rmdir(logCleanDir).catch(() => {});
+	await unlink(logReplayImageRecord(stagingDir)).catch(() => {});
 	await rmdir(stagingDir).catch(() => {});
 	if (failure !== undefined) throw failure;
+}
+
+/**
+ * Detaches the copy a killed save left mounted in the log-replay folder `staging` (see MOUNT_STAGING_PREFIX in
+ * markers.ts), so a sweep can then remove the folder. Detaches only when the folder is a real folder of this account
+ * (no link anywhere in its path), exactly one mount sits at its `mnt`, and that mount is an XFS loop mount of exactly
+ * the copy the folder's `image` record names; anything else stays.
+ */
+export async function detachStaleLogReplayCopy(staging: string): Promise<void> {
+	if (process.platform !== "linux") return;
+	const path = resolve(staging);
+	const st = await lstat(path).catch(() => undefined);
+	if (st === undefined || !st.isDirectory() || st.uid !== process.getuid?.()) return;
+	const recordPath = logReplayImageRecord(path);
+	const record = await lstat(recordPath).catch(() => undefined);
+	if (record === undefined || !record.isFile()) return;
+	const expected = (await readFile(recordPath, "utf8").catch(() => "")).trim();
+	if (expected === "") return;
+	const folder = join(path, "mnt");
+	const mountInfo = await readFile("/proc/self/mountinfo", "utf8").catch(() => "");
+	// mountinfo shows paths with every link resolved, so a folder path through a link matches nothing.
+	const mounts = mountInfo
+		.split("\n")
+		.map((line) => {
+			const sep = line.indexOf(" - ");
+			if (sep < 0) return undefined;
+			const left = line.slice(0, sep).split(" ");
+			const [fsType, source] = line.slice(sep + 3).split(" ");
+			return {
+				mountPoint: left[4] === undefined ? undefined : decodeMountInfoField(left[4]),
+				fsType,
+				source: source === undefined ? "" : decodeMountInfoField(source),
+			};
+		})
+		.filter((mount) => mount?.mountPoint === folder);
+	if (mounts.length !== 1) return;
+	const mount = mounts[0]!;
+	if (mount.fsType !== "xfs" || !/^\/dev\/loop\d+$/u.test(mount.source)) return;
+	const backing = (await readFile(`/sys/block/${basename(mount.source)}/loop/backing_file`, "utf8").catch(() => ""))
+		.trim()
+		.replace(/ \(deleted\)$/u, "");
+	if (backing !== expected) return;
+	await runLinuxPrivileged("umount", [folder], `detach the copy left mounted at "${folder}"`, undefined, "/");
 }
 
 /** Whether something may be mounted at `folder`: true when it is, or when the list of mounts can't be read. */
@@ -1924,7 +2016,13 @@ export async function freezeUnderGuard(
 	signal?: AbortSignal,
 ): Promise<FreezeGuard> {
 	signal?.throwIfAborted();
-	const child = spawn("/bin/sh", ["-c", FREEZE_GUARD_SCRIPT, "atomic-freeze-guard", ...command], {
+	// The guard's shell would look the program up on PATH itself, an empty or relative entry included.
+	const [name, ...rest] = command;
+	const program = name === undefined ? undefined : await findProgram(name, process.env);
+	if (program === undefined) throw await missingToolsError(name === undefined ? [] : [name]);
+	// A stop that came while the program was looked up: nothing is started.
+	signal?.throwIfAborted();
+	const child = spawn("/bin/sh", ["-c", FREEZE_GUARD_SCRIPT, "atomic-freeze-guard", program, ...rest], {
 		cwd: "/",
 		env: removeAtomicCredentials(process.env),
 		detached: true,
@@ -1987,11 +2085,14 @@ async function freezeLinuxMount(mountPoint: string, imagePath: string, signal?: 
 	const prefix = await linuxNeedsPrivilegePrefix();
 	const action = `freeze "${mountPoint}"`;
 	if (prefix === null) throw linuxPrivilegesError(action);
+	// fsfreeze comes from the system's own folders, and sudo is given its path, never a name to look up itself.
+	const fsfreeze = await findPrivilegedProgram("fsfreeze");
+	if (fsfreeze === undefined) throw await missingToolsError(["fsfreeze"]);
 	// The pause acts through the folder opened and verified right here, so it can only reach the worktree's own image.
 	const root = await openWorktreeImageRootOrRefuse(mountPoint, imagePath);
 	let guard: FreezeGuard;
 	try {
-		guard = await freezeUnderGuard(root.fd, [...prefix, "fsfreeze"], signal);
+		guard = await freezeUnderGuard(root.fd, [...prefix, fsfreeze], signal);
 	} catch (error) {
 		if (signal?.aborted) throw error;
 		const detail = error instanceof Error ? error.message : String(error);
@@ -2524,7 +2625,7 @@ export async function assertNoWorktreeWriteErrorSinceMount(
  * incomplete files. When no record can be kept, the file system is stopped instead, which fails every later flush.
  * Returns whether the flush ran.
  */
-async function syncLinuxWorktree(context: SnapshotMountContext): Promise<boolean> {
+export async function syncLinuxWorktree(context: SnapshotMountContext): Promise<boolean> {
 	if (process.platform !== "linux") return false;
 	const res = await runCommandAsync("sync", ["-f", context.mountPoint], { signal: context.signal }).catch((error) => {
 		if (context.signal?.aborted) throw error;
@@ -2578,7 +2679,13 @@ async function stopXfsOnFullDisk(mountPoint: string, signal?: AbortSignal): Prom
 	const loop = mounted?.source.match(/^\/dev\/(loop\d+)$/u)?.[1];
 	if (!loop) return;
 	const setting = `/sys/fs/xfs/${loop}/error/metadata/ENOSPC/max_retries`;
-	await runLinuxPrivileged("sh", ["-c", 'printf 0 > "$1"', "sh", setting], `set ${setting}`, signal).catch(() => {});
+	// printf is the shell's own command; PATH is set anyway, so the script looks nothing up where sudo left it.
+	await runLinuxPrivileged(
+		"sh",
+		["-c", 'PATH=/usr/bin:/bin; printf 0 > "$1"', "sh", setting],
+		`set ${setting}`,
+		signal,
+	).catch(() => {});
 }
 
 /**
@@ -4179,7 +4286,29 @@ function createWindowsMountController(): SnapshotMountController {
 			};
 			let res: CommandResult;
 			try {
-				res = await runPsRaw(windowsUnmountImageScript(imagePath, mountPoint, { force }), signal);
+				let lastRunMs = 0;
+				const detach = async (): Promise<CommandResult> => {
+					const startedAt = performance.now();
+					try {
+						return await runPsRaw(windowsUnmountImageScript(imagePath, mountPoint, { force }), signal);
+					} finally {
+						lastRunMs = performance.now() - startedAt;
+					}
+				};
+				res = await detach();
+				// Something Windows can't name, usually an antivirus scan or the search indexer reading a volume that was just
+				// written, can hold it for a few seconds: the detach is tried again for up to about 7 seconds after it was first
+				// refused, timed on a clock that changes to the time of day don't move (see windowsUnnamedHolderRetryWait),
+				// before it is refused. A program Windows names refuses it at once.
+				const refusedAt = performance.now();
+				for (let retry = 0; !force && res.exitCode === 3 && windowsHolders(res.stdout).length === 0; retry += 1) {
+					const wait = windowsUnnamedHolderRetryWait(retry, performance.now() - refusedAt, lastRunMs);
+					if (wait === undefined) break;
+					await sleepFor(wait, signal ? { signal } : undefined);
+					// A timer can wake late: no try starts once it no longer fits.
+					if (!windowsUnnamedHolderTryFits(performance.now() - refusedAt, lastRunMs)) break;
+					res = await detach();
+				}
 			} catch (error) {
 				restoreCwd();
 				throw error;
@@ -4607,6 +4736,7 @@ function createMacOsMountController(): SnapshotMountController {
 		},
 
 		async unmount({ mountPoint, force, forceWhenOnlyHeldBy, signal }) {
+			signal?.throwIfAborted();
 			// If this process's own working directory sits inside `mountPoint`, chdir out first so
 			// `hdiutil detach` does not fail with "Resource busy" caused by our own CLI process.
 			let resolvedMp: string;
@@ -4641,9 +4771,11 @@ function createMacOsMountController(): SnapshotMountController {
 			}
 			const restoreEscapedCwd = (): void => {
 				if (!escapedFrom) return;
+				const previous = escapedFrom;
+				escapedFrom = undefined;
 				escapedCwdByMount.delete(mountKey);
 				try {
-					process.chdir(escapedFrom);
+					process.chdir(previous);
 				} catch {
 					// Best-effort restore.
 				}
@@ -4675,90 +4807,94 @@ function createMacOsMountController(): SnapshotMountController {
 				throw refusal;
 			};
 
-			// Retry transient Spotlight/fseventsd/mds busy holds with backoff (1, 2, 4 s). Only `force` uses -force, after
-			// noting which programs it cuts off.
-			let res: CommandResult = { stdout: "", stderr: "", exitCode: 0 };
-			let attempts = 0;
-			const isBusy = (detail: string): boolean => /resource busy|couldn't unmount|busy/iu.test(detail);
-			for (;;) {
-				if (!(await stillShowsVerified())) return;
-				res = await runCommandAsync("hdiutil", ["detach", mountPoint], { signal });
-				attempts += 1;
-				if (res.exitCode === 0 || /no such file|not mounted/iu.test(res.stderr)) {
-					return;
+			try {
+				// Retry transient Spotlight/fseventsd/mds busy holds with backoff (1, 2, 4 s). Only `force` uses -force, after
+				// noting which programs it cuts off.
+				let res: CommandResult;
+				let attempts = 0;
+				const isBusy = (detail: string): boolean => /resource busy|couldn't unmount|busy/iu.test(detail);
+				for (;;) {
+					if (!(await stillShowsVerified())) return;
+					res = await runCommandAsync("hdiutil", ["detach", mountPoint], { signal });
+					attempts += 1;
+					if (res.exitCode === 0 || /no such file|not mounted/iu.test(res.stderr)) {
+						return;
+					}
+					const detail = res.stderr.trim() || res.stdout.trim();
+					if (force && isBusy(detail)) {
+						const holders = await macOsVolumeHolders(mountPoint);
+						if (!(await stillShowsVerified())) return;
+						res = await runCommandAsync("hdiutil", ["detach", "-force", mountPoint], { signal });
+						if (res.exitCode === 0 || /no such file|not mounted/iu.test(res.stderr)) {
+							return holders.length > 0 ? { forcedWhileInUse: holders } : undefined;
+						}
+						break;
+					}
+					const delay = MACOS_DETACH_RETRY_DELAYS_MS[attempts - 1];
+					if (!isBusy(detail) || delay === undefined) {
+						break;
+					}
+					await sleepFor(delay, { signal });
+				}
+				// Git's automatic maintenance (`git gc --auto` after a commit) can hold the worktree for a minute or two;
+				// while git is all that holds it, keep waiting for it rather than failing the save.
+				let summary: string[] = [];
+				let gitWaitedMs = 0;
+				while (!force && isBusy(res.stderr.trim() || res.stdout.trim())) {
+					summary = await macOsVolumeHolders(mountPoint);
+					if (summary.length === 0 || !summary.every(isGitProcess) || gitWaitedMs >= MACOS_GIT_WAIT_MS) break;
+					await sleepFor(MACOS_GIT_POLL_MS, { signal });
+					gitWaitedMs += MACOS_GIT_POLL_MS;
+					if (!(await stillShowsVerified())) return;
+					res = await runCommandAsync("hdiutil", ["detach", mountPoint], { signal });
+					attempts += 1;
+					if (res.exitCode === 0 || /no such file|not mounted/iu.test(res.stderr)) return;
+				}
+				// When only the processes the caller lets go hold the worktree (the shells that started Atomic, which only
+				// have their current folder there), detach anyway, as `force` does.
+				let otherHolders: readonly string[] = [];
+				if (!force && forceWhenOnlyHeldBy?.length && isBusy(res.stderr.trim() || res.stdout.trim())) {
+					const everyHolder = await macOsVolumeHolders(mountPoint, Number.POSITIVE_INFINITY);
+					if (heldOnlyBy(everyHolder, forceWhenOnlyHeldBy)) {
+						if (!(await stillShowsVerified())) return;
+						const forced = await runCommandAsync("hdiutil", ["detach", "-force", mountPoint], { signal });
+						if (forced.exitCode === 0 || /no such file|not mounted/iu.test(forced.stderr)) {
+							return { forcedWhileInUse: everyHolder };
+						}
+						res = forced;
+					}
+					otherHolders = holdersOutside(everyHolder, forceWhenOnlyHeldBy);
 				}
 				const detail = res.stderr.trim() || res.stdout.trim();
-				if (force && isBusy(detail)) {
-					const holders = await macOsVolumeHolders(mountPoint);
-					if (!(await stillShowsVerified())) return;
-					res = await runCommandAsync("hdiutil", ["detach", "-force", mountPoint], { signal });
-					if (res.exitCode === 0 || /no such file|not mounted/iu.test(res.stderr)) {
-						return holders.length > 0 ? { forcedWhileInUse: holders } : undefined;
-					}
-					break;
+				if (isBusy(detail) && summary.length > 0 && summary.every(isGitProcess)) {
+					throw new SnapshotError({
+						code: "busy",
+						message: `Cannot detach macOS worktree image at "${mountPoint}" because Git is still running in it (${summary.join(", ")}), often its automatic maintenance after a commit; Atomic waited ${waitedSeconds(MACOS_DETACH_RETRY_DELAYS_MS.length + 1) + gitWaitedMs / 1000} seconds. Wait for it to finish, then save again. (${detail})`,
+						retryable: true,
+					});
 				}
-				const delay = MACOS_DETACH_RETRY_DELAYS_MS[attempts - 1];
-				if (!isBusy(detail) || delay === undefined) {
-					break;
+				if (isBusy(detail)) {
+					if (summary.length === 0) summary = await macOsVolumeHolders(mountPoint);
+					const holders =
+						(summary.length > 0 ? ` Open processes: ${summary.join(", ")}.` : "") +
+						(otherHolders.length > 0
+							? ` Not Atomic or a shell that started it: ${otherHolders.slice(0, 6).join(", ")}.`
+							: "");
+					throw new SnapshotError({
+						code: "busy",
+						message: `Cannot detach macOS worktree image at "${mountPoint}" because it is busy (tried ${attempts} times over ${waitedSeconds(attempts)} seconds).${holders} Close shells or editors inside the worktree or run \`atomic snapshots save --worktree ${quoteShellWord(mountPoint)}\` from outside the worktree and retry; to detach anyway, run \`atomic snapshots save --force\` (those programs then lose their open files). (${detail})`,
+						retryable: true,
+					});
 				}
-				await sleepFor(delay, { signal });
-			}
-			// Git's automatic maintenance (`git gc --auto` after a commit) can hold the worktree for a minute or two;
-			// while git is all that holds it, keep waiting for it rather than failing the save.
-			let summary: string[] = [];
-			let gitWaitedMs = 0;
-			while (!force && isBusy(res.stderr.trim() || res.stdout.trim())) {
-				summary = await macOsVolumeHolders(mountPoint);
-				if (summary.length === 0 || !summary.every(isGitProcess) || gitWaitedMs >= MACOS_GIT_WAIT_MS) break;
-				await sleepFor(MACOS_GIT_POLL_MS, { signal });
-				gitWaitedMs += MACOS_GIT_POLL_MS;
-				if (!(await stillShowsVerified())) return;
-				res = await runCommandAsync("hdiutil", ["detach", mountPoint], { signal });
-				attempts += 1;
-				if (res.exitCode === 0 || /no such file|not mounted/iu.test(res.stderr)) return;
-			}
-			// When only the processes the caller lets go hold the worktree (the shells that started Atomic, which only
-			// have their current folder there), detach anyway, as `force` does.
-			let otherHolders: readonly string[] = [];
-			if (!force && forceWhenOnlyHeldBy?.length && isBusy(res.stderr.trim() || res.stdout.trim())) {
-				const everyHolder = await macOsVolumeHolders(mountPoint, Number.POSITIVE_INFINITY);
-				if (heldOnlyBy(everyHolder, forceWhenOnlyHeldBy)) {
-					if (!(await stillShowsVerified())) return;
-					const forced = await runCommandAsync("hdiutil", ["detach", "-force", mountPoint], { signal });
-					if (forced.exitCode === 0 || /no such file|not mounted/iu.test(forced.stderr)) {
-						return { forcedWhileInUse: everyHolder };
-					}
-					res = forced;
-				}
-				otherHolders = holdersOutside(everyHolder, forceWhenOnlyHeldBy);
-			}
-			restoreEscapedCwd();
-			const detail = res.stderr.trim() || res.stdout.trim();
-			if (isBusy(detail) && summary.length > 0 && summary.every(isGitProcess)) {
 				throw new SnapshotError({
-					code: "busy",
-					message: `Cannot detach macOS worktree image at "${mountPoint}" because Git is still running in it (${summary.join(", ")}), often its automatic maintenance after a commit; Atomic waited ${waitedSeconds(MACOS_DETACH_RETRY_DELAYS_MS.length + 1) + gitWaitedMs / 1000} seconds. Wait for it to finish, then save again. (${detail})`,
-					retryable: true,
+					code: "io",
+					message: `hdiutil detach failed for "${mountPoint}": ${detail}`,
+					retryable: false,
 				});
+			} catch (error) {
+				restoreEscapedCwd();
+				throw error;
 			}
-			if (isBusy(detail)) {
-				if (summary.length === 0) summary = await macOsVolumeHolders(mountPoint);
-				const holders =
-					(summary.length > 0 ? ` Open processes: ${summary.join(", ")}.` : "") +
-					(otherHolders.length > 0
-						? ` Not Atomic or a shell that started it: ${otherHolders.slice(0, 6).join(", ")}.`
-						: "");
-				throw new SnapshotError({
-					code: "busy",
-					message: `Cannot detach macOS worktree image at "${mountPoint}" because it is busy (tried ${attempts} times over ${waitedSeconds(attempts)} seconds).${holders} Close shells or editors inside the worktree or run \`atomic snapshots save --worktree ${quoteShellWord(mountPoint)}\` from outside the worktree and retry; to detach anyway, run \`atomic snapshots save --force\` (those programs then lose their open files). (${detail})`,
-					retryable: true,
-				});
-			}
-			throw new SnapshotError({
-				code: "io",
-				message: `hdiutil detach failed for "${mountPoint}": ${detail}`,
-				retryable: false,
-			});
 		},
 
 		async attachedDevices(imagePath: string): Promise<readonly string[]> {

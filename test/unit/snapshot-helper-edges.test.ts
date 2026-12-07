@@ -5,6 +5,7 @@ import { afterEach, describe, test } from "vitest";
 import {
 	initSnapshotWorktree,
 	isSnapshotError,
+	loadNativeBlockdiff,
 	readChainMarker,
 	resolveWorktreeStateDir,
 	saveSnapshotInternal,
@@ -124,14 +125,15 @@ describe.skipIf(process.platform === "win32")("a worktree the mount helper mount
 		const marker = await readChainMarker(stateDir);
 		assert.equal(marker?.generation, 1);
 		assert.equal(marker?.imageGeneration, 0);
-		// Where the diff reads changes from shared extents (Linux XFS or btrfs) it needs no fallback; where it falls back to
-		// reading the image, the reason it gives is the helper's, never a folder's limits.
-		if (saved.fallbackReason !== undefined) {
-			assert.equal(
-				saved.fallbackReason,
-				"the mount helper's copy is read through its descriptor, which has no folder to probe for shared extents; using content diffing",
-			);
-		}
+		// Where the diff reads changes from shared extents (Linux XFS or btrfs with reflinks) it needs no fallback; where it
+		// falls back to reading the image, the reason it gives is the helper's, never a folder's limits.
+		const probed = await loadNativeBlockdiff().blockdiffProbe(host.sandbox.root);
+		assert.equal(
+			saved.fallbackReason,
+			probed.recommendedEngine === "metadata-only"
+				? undefined
+				: "the mount helper's copy is read through its descriptor, which has no folder to probe for shared extents; using content diffing",
+		);
 	});
 
 	test("a save removes the image copies a killed save left in the worktree's state folder", async () => {

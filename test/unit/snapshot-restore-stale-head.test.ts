@@ -7,6 +7,7 @@ import {
 	openSync,
 	readFileSync,
 	readSync,
+	realpathSync,
 	rmSync,
 	writeFileSync,
 	writeSync,
@@ -22,7 +23,7 @@ import { afterEach, describe, test, vi } from "vitest";
  */
 const staleRead = vi.hoisted(() => ({
 	of: undefined as { path: string; from: string; reads: boolean[] } | undefined,
-	/** Runs before every open or stat. */
+	/** Runs before every open, stat or lstat. */
 	beforeAccess: undefined as ((path: string) => void) | undefined,
 }));
 vi.mock("node:fs/promises", async (original) => {
@@ -41,6 +42,11 @@ vi.mock("node:fs/promises", async (original) => {
 			staleRead.beforeAccess?.(String(path));
 			return (fs.stat as (...args: unknown[]) => unknown)(path, ...rest);
 		}) as typeof fs.stat,
+		// The local store checks an object with `lstat` before it opens it.
+		lstat: ((path: string, ...rest: unknown[]) => {
+			staleRead.beforeAccess?.(String(path));
+			return (fs.lstat as (...args: unknown[]) => unknown)(path, ...rest);
+		}) as typeof fs.lstat,
 	};
 });
 
@@ -130,7 +136,8 @@ function machineIn(root: string, store: string, name: string) {
  * was just before generation 3 was saved, whose manifest the cleanup of old generations has removed since.
  */
 async function headReadJustBeforeASave() {
-	const root = mkdtempSync(join(tmpdir(), "snap-stale-head-"));
+	// The store reads the head by its real path; on macOS the temporary folder is reached through the /var link.
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "snap-stale-head-")));
 	roots.push(root);
 	const store = join(root, "store");
 	mkdirSync(store, { recursive: true });

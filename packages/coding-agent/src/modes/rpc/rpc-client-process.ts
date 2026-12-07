@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { argumentStarts } from "../../cli/args.ts";
 import { atomicCredentialsIn } from "../../core/atomic-credential-variables.ts";
+import { reportDebugAsync } from "../../core/debug.ts";
 import { markLifecycleTiming } from "../../core/lifecycle-timings.ts";
 import type { SessionTrustDecisions, StartupExtensionCheck } from "../../core/project-trust-state.ts";
 import { ENGINE_SESSION_STORAGE_FLAG } from "../../core/session-storage.js";
@@ -19,7 +20,13 @@ import { scrubInteractiveEngineEnv } from "../../utils/interactive-engine-env.ts
 import * as shellUtils from "../../utils/shell.ts";
 import { sleep } from "../../utils/sleep.ts";
 import * as enginePrewarm from "../interactive-engine/engine-prewarm.ts";
-import { adoptPrewarmedEngine, engineLaunch, type PrewarmLaunchBasis } from "../interactive-engine/engine-prewarm.ts";
+import {
+	adoptPrewarmedEngine,
+	engineLaunch,
+	type PrewarmLaunchBasis,
+	type PrewarmWaitTimeout,
+} from "../interactive-engine/engine-prewarm.ts";
+import { DEFAULT_REQUEST_TIMEOUT_MS } from "./rpc-command-timeouts.ts";
 
 export interface PreparedRpcClientBootstrap {
 	readonly guardianFile: string;
@@ -60,13 +67,28 @@ export async function prepareRpcClientBootstrap(
 	startupExtensionCheck?: StartupExtensionCheck,
 	restarted?: boolean,
 	sessionCwdOverride?: string,
+	/**
+	 * How long a prewarmed engine child that is still running may stay silent before this host starts a fresh one: the
+	 * engine's request deadline. A fresh engine's start has no deadline (a slow start is not a failure); this bound only
+	 * ends the wait for a child that never announces itself, such as one of an older release.
+	 */
+	prewarmWaitMs = DEFAULT_REQUEST_TIMEOUT_MS,
+	/** Ends the wait for the prewarmed engine at once, as an explicit stop of the start does. */
+	signal?: AbortSignal,
 ): Promise<PreparedRpcClientBootstrap> {
 	const guardianDirectory = await mkdtemp(join(tmpdir(), "atomic-engine-guardian-"));
 	const guardianFile = join(guardianDirectory, "stop");
-	const waitForPrewarm = (enginePrewarm as { waitForPrewarmedEngineReady?: () => Promise<void> })
-		.waitForPrewarmedEngineReady;
+	// An earlier version of the prewarm module, still loaded beside this one after an update, returns nothing.
+	const waitForPrewarm = (
+		enginePrewarm as {
+			waitForPrewarmedEngineReady?: (
+				timeoutMs: number,
+				signal?: AbortSignal,
+			) => Promise<PrewarmWaitTimeout | undefined>;
+		}
+	).waitForPrewarmedEngineReady;
 	try {
-		const [bootstrap] = await Promise.all([
+		const [bootstrap, silentPrewarm] = await Promise.all([
 			writeInteractiveEngineBootstrapAsync({
 				hostPid: process.pid,
 				guardFile: guardianFile,
@@ -79,8 +101,13 @@ export async function prepareRpcClientBootstrap(
 				...(startupExtensionCheck ? { startupExtensionCheck } : {}),
 				...(restarted === true ? { restarted: true as const } : {}),
 			}),
-			typeof waitForPrewarm === "function" ? waitForPrewarm() : Promise.resolve(),
+			typeof waitForPrewarm === "function" ? waitForPrewarm(prewarmWaitMs, signal) : Promise.resolve(undefined),
 		]);
+		if (silentPrewarm)
+			void reportDebugAsync("engine", "prewarm-not-announced", {
+				childPid: silentPrewarm.pid,
+				waitedMs: silentPrewarm.waitedMs,
+			});
 		return { guardianFile, guardianDirectory, bootstrap };
 	} catch (error) {
 		await removeGuardianDirectory(guardianDirectory);

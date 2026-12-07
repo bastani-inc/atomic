@@ -22,6 +22,7 @@ import {
 	readChainMarker,
 	resolveWorktreeStateDir,
 	restoreSnapshot,
+	rollbackSnapshot,
 	SnapshotError,
 	type SnapshotMountController,
 	saveSnapshot,
@@ -141,7 +142,7 @@ async function behindHead() {
 	if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
 	edit(init.imagePath, workA, 0x20);
 	assert.equal((await saveSnapshot({ cwd: workA, chain: CHAIN, ...common })).saved, true);
-	return { root, common, workB, imageB: woke.imagePath };
+	return { root, common, workA, imageA: init.imagePath, workB, imageB: woke.imagePath };
 }
 
 async function refusal(run: Promise<unknown>): Promise<SnapshotError> {
@@ -514,6 +515,21 @@ describe("a restore installs the new image only where nothing else is at its pat
 			error.message,
 		);
 		assert.equal(readFileSync(env.imageB, "utf8"), "someone else's file");
+	});
+
+	test("a file that appears during swap of a rollback at the head reports no head-advanced conflict", async () => {
+		const env = await behindHead();
+		io.linkInto = {
+			matches: (path) => path === env.imageA,
+			code: "EEXIST",
+			before: () => writeFileSync(env.imageA, "someone else's file"),
+		};
+		const error = await refusal(rollbackSnapshot({ cwd: env.workA, chain: CHAIN, generation: 1, ...env.common }));
+		assert.equal(error.code, "chain-conflict");
+		assert.equal(error.conflict, undefined);
+		assert.equal(error.headGeneration, undefined);
+		assert.equal(error.expectedGeneration, undefined);
+		assert.equal(readFileSync(env.imageA, "utf8"), "someone else's file");
 	});
 
 	/** Restores the chain into a new folder, with the install of its image failing with `code`. */

@@ -53,6 +53,13 @@ const devFolder = vi.hoisted(() => ({
 
 // The commands run through fake tools, so the Linux controller's host check must see a host that can loop-mount images
 // (a loop device and CAP_SYS_ADMIN), whatever this machine or CI container has.
+// Root's programs come only from the system's own folders, where these tests can't put their stand-ins; here they
+// come from PATH, where the stand-ins (and the stand-in sudo) are.
+vi.mock("../../packages/coding-agent/src/core/snapshots/host-tools.js", async (importOriginal) => {
+	const real = await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/host-tools.js")>();
+	return { ...real, findPrivilegedProgram: (command: string) => real.findProgram(command) };
+});
+
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>();
 	const lstat = ((path: Parameters<typeof actual.lstat>[0], ...rest: unknown[]) =>
@@ -122,8 +129,8 @@ const FAKE_TOOL = `#!/bin/sh
 d=$(dirname "$0"); n=$(basename "$0")
 if [ "$n" = sudo ]; then
   if [ "$1" = "-n" ]; then shift; fi
-  if [ "$1" = "true" ]; then exit 0; fi
-  n=$1; shift
+  if [ "$(basename "$1")" = "true" ]; then exit 0; fi
+  n=$(basename "$1"); shift
 fi
 { printf '%s\\037' "$n"; for a in "$@"; do printf '%s\\037' "$a"; done; printf '\\036'; } >> "$d/calls.log"
 [ -f "$d/$n.stdout" ] && cat "$d/$n.stdout"
