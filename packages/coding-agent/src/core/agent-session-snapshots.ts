@@ -22,6 +22,7 @@ import { trackChatRecordSave } from "./chat-record-saves.ts";
 import { releaseQuitShutdownHooks, withholdQuitShutdownHooks } from "./extensions/runner.ts";
 import { hostNoticeForEvent, showNoticeWithoutStoring } from "./host-notices.js";
 import type { SessionManager } from "./session-manager.ts";
+import type { SnapshotCallerSurface } from "./snapshot-storage/errors.js";
 import { manifestObjectKey } from "./snapshot-storage/index.js";
 import { trustSnapshotWorktreeForGit } from "./snapshots/git-trust.js";
 import {
@@ -469,6 +470,8 @@ export async function runSessionSnapshotSave(
 		 * failure the session already reported.
 		 */
 		readonly failureNotice?: (error: SnapshotError) => string | undefined;
+		/** The surface that asked, when it isn't the SDK: the RPC host's save_snapshot passes "rpc". */
+		readonly surface?: SnapshotCallerSurface;
 	} = {},
 ): Promise<SnapshotSaveReport> {
 	const reason: SnapshotSaveReason = options.reason ?? "manual";
@@ -500,6 +503,7 @@ export async function runSessionSnapshotSave(
 			defaultChain: sessionDefaultChain(session),
 			newChain: options.newChain,
 			reason,
+			...(options.surface !== undefined ? { surface: options.surface } : {}),
 			...(options.keepMounted !== undefined ? { keepMounted: options.keepMounted } : {}),
 			...(options.forceWhenOnlyHeldBy ? { forceWhenOnlyHeldBy: options.forceWhenOnlyHeldBy } : {}),
 			...(options.onDetached ? { onDetached: options.onDetached } : {}),

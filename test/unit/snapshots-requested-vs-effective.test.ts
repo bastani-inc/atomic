@@ -33,6 +33,7 @@ import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "@basta
 import { afterEach, describe, test, vi } from "vitest";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import { APP_NAME } from "../../packages/coding-agent/src/config.js";
+import { chainHeadObjectKey } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
 import {
 	initSnapshotWorktree,
 	listSnapshots,
@@ -612,6 +613,55 @@ describe("snapshots turned on without usable storage save nothing", () => {
 			assert.match(afterSave.lastCheck?.message ?? "", /^Saved generation 1 on chain /u);
 		},
 	);
+
+	test("RPC save_snapshot after its chain's head is gone names what an RPC client sends, and that starts another chain", async () => {
+		const ws = newWorkspace("atomic-r2-rpc-head-gone-");
+		const snapshots = {
+			on: true,
+			storage: ws.storageUrl,
+			imageDir: join(ws.root, "images"),
+			baseCacheDir: join(ws.root, "bases"),
+			imageSizeBytes: IMAGE_BYTES,
+			mountController: inProcessMountController(),
+		} as unknown as SnapshotSdkOptions;
+		const prepared = await prepareSnapshotBase({
+			imageSizeBytes: IMAGE_BYTES,
+			snapshots,
+			agentDir: ws.agentDir,
+			env: {},
+		});
+		const init = await initSnapshotWorktree({
+			cwd: ws.cwd,
+			baseId: prepared.base.baseId,
+			snapshots,
+			agentDir: ws.agentDir,
+			env: {},
+		});
+		const { session } = await openSession(ws, snapshots);
+		const handler = rpcHandlerFor(ws, session);
+		writeImageBlock(init.imagePath, 4096 * 2, 0x42);
+		const first = await handler({ id: "a", type: "save_snapshot" } as never);
+		assert.ok(first?.success && first.command === "save_snapshot", JSON.stringify(first));
+		const chain = (first.data as { chain: string }).chain;
+		rmSync(join(ws.storeDir, ...chainHeadObjectKey(chain).split("/")));
+
+		writeImageBlock(init.imagePath, 4096 * 3, 0x43);
+		const refused = await handler({ id: "b", type: "save_snapshot" } as never);
+		assert.ok(refused !== undefined && !refused.success, JSON.stringify(refused));
+		assert.ok(
+			refused.error.endsWith("start a new chain: send set_snapshots with a new `chain`, then save_snapshot again."),
+			refused.error,
+		);
+
+		const renamed = await handler({ id: "c", type: "set_snapshots", chain: "fresh-chain" } as never);
+		assert.ok(renamed?.success, JSON.stringify(renamed));
+		const retried = await handler({ id: "d", type: "save_snapshot" } as never);
+		assert.ok(retried?.success && retried.command === "save_snapshot", JSON.stringify(retried));
+		assert.deepEqual(
+			[(retried.data as { chain: string }).chain, (retried.data as { generation: number }).generation],
+			["fresh-chain", 1],
+		);
+	});
 
 	test("RPC get_state reports on and active separately, and set_snapshots on uses storage the host already gave the session", async () => {
 		const ws = newWorkspace("atomic-r2-rpc-");

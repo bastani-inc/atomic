@@ -45,6 +45,19 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/mount-check.ts", () => (
 	}),
 }));
 
+/** The session's own save, as the RPC handler calls it: what it was asked, and the report it gives back. */
+const sessionSaves = vi.hoisted(() => ({
+	asked: [] as unknown[],
+	report: undefined as unknown,
+}));
+vi.mock("../../packages/coding-agent/src/core/agent-session-snapshots.ts", async (original) => ({
+	...(await original<typeof import("../../packages/coding-agent/src/core/agent-session-snapshots.ts")>()),
+	runSessionSnapshotSave: async (_session: unknown, options: unknown) => {
+		sessionSaves.asked.push(options);
+		return sessionSaves.report;
+	},
+}));
+
 const IMAGE_BYTES = 16 * 1024 * 1024;
 const tempDirs: string[] = [];
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -527,16 +540,9 @@ describe("RPC list_snapshots after a persisted set_snapshots", () => {
 
 describe("RPC save_snapshot hands the session's save what it was asked", () => {
 	function savingSession(report: unknown) {
-		const asked: unknown[] = [];
-		const session = standInSession({
-			snapshots: {
-				save: async (options: unknown) => {
-					asked.push(options);
-					return report;
-				},
-			},
-		});
-		return { session, asked };
+		sessionSaves.asked.length = 0;
+		sessionSaves.report = report;
+		return { session: standInSession(), asked: sessionSaves.asked };
 	}
 
 	test("the reason and both options reach the save", async () => {
@@ -545,7 +551,8 @@ describe("RPC save_snapshot hands the session's save what it was asked", () => {
 		const rpc = handlerFor(session, ws);
 
 		await send(rpc, { type: "save_snapshot", reason: "release", stopBackgroundWork: true, newChain: true });
-		assert.deepStrictEqual(asked, [{ reason: "release", stopBackgroundWork: true, newChain: true }]);
+		// The session's own save, asked to name what an RPC client can send in its errors.
+		assert.deepStrictEqual(asked, [{ reason: "release", stopBackgroundWork: true, newChain: true, surface: "rpc" }]);
 	});
 
 	test("nothing saved with nothing wrong is a success that says why", async () => {

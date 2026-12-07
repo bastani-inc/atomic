@@ -290,7 +290,7 @@ describe("setting up a worktree", () => {
 			error.message,
 			`"${first.imagePath}" already holds a worktree image, so init left it as it is. To keep it, mount it with ` +
 				`\`atomic snapshots restore --into ${quoteShellWord(mountA)}\`; to replace it with a fresh copy of base ` +
-				`${env.base.baseId}, losing what it holds that no snapshot saved, run init again with --force.`,
+				`${env.base.baseId}, losing what it holds that no snapshot saved, call initSnapshotWorktree again with \`force: true\`.`,
 		);
 		assert.equal(error.retryable, false);
 	});
@@ -436,16 +436,17 @@ describe("a save of a worktree set up with other snapshot storage", () => {
 		return { env, mountA, storageB, save };
 	}
 
-	test("says the base is still in the storage it was set up with", async () => {
+	test("names the storage it was set up with, without claiming the base is still there", async () => {
 		const { env, storageB, save } = await moved();
 		const saved = await save({ storage: storageB });
 		assert.ok(!saved.saved && isSnapshotError(saved.error));
 		assert.equal(saved.error.code, "base-unavailable");
 		assert.equal(
 			saved.error.message,
-			`This worktree's base "${env.base.baseId}" isn't in snapshot storage ${storageB}: the worktree was set up with ` +
-				`${env.sandbox.storeUrl}, and its base is still there. Set snapshots.baseStorage (or --base-storage) to ` +
-				`${env.sandbox.storeUrl} so saves read the base from there, or set snapshots.storage back to it.`,
+			`This worktree's base "${env.base.baseId}" isn't in snapshot storage ${storageB}; the worktree was set up with ` +
+				`${env.sandbox.storeUrl}. Set the SDK option snapshots.baseStorage (or snapshots.baseStorage in settings.json) ` +
+				`to the storage that holds that base (${env.sandbox.storeUrl}, if it still does) so saves read the base from ` +
+				`there, or set the snapshot storage from the SDK option snapshots.storage back to ${env.sandbox.storeUrl}.`,
 		);
 		assert.equal(saved.error.retryable, false);
 	});

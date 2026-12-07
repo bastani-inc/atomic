@@ -179,7 +179,7 @@ describe("a restore installs the new image only where nothing else is at its pat
 		assert.equal(
 			error.message,
 			`Filesystem for "${env.imageB}" does not support atomic no-replace install (ENOTSUP); keeping local image ` +
-				"unchanged. Pass --force (force: true) to allow overwrite.",
+				"unchanged. Pass `force: true` to allow overwrite.",
 		);
 		assert.deepEqual(readFileSync(env.imageB), before);
 		assert.deepEqual(asideNames(env.imageB), []);
@@ -246,7 +246,7 @@ describe("a restore installs the new image only where nothing else is at its pat
 		assert.equal(
 			error.message,
 			`"${env.workB}" already has another disk image mounted ("${other}"); restoring here would hide or detach it. ` +
-				"Unmount it first, or restore into another directory with --into.",
+				"Unmount it first, or restore into another directory with `into`.",
 		);
 	});
 
@@ -388,8 +388,8 @@ describe("a restore installs the new image only where nothing else is at its pat
 		assert.equal(error.retryable, false);
 		assert.equal(
 			error.message,
-			`A different file appeared at "${env.imageB}" while the restore checked it; keeping it unchanged. Pass --force ` +
-				`(force: true) to replace it. "${env.workB}" isn't mounted again, because "${env.imageB}" isn't the image ` +
+			`A different file appeared at "${env.imageB}" while the restore checked it; keeping it unchanged. Pass \`force: true\` ` +
+				`to replace it. "${env.workB}" isn't mounted again, because "${env.imageB}" isn't the image ` +
 				"that was mounted there.",
 		);
 		assert.deepEqual(readFileSync(env.imageB), before);
@@ -405,7 +405,7 @@ describe("a restore installs the new image only where nothing else is at its pat
 		assert.equal(
 			error.message,
 			`A different file appeared at "${env.imageB}" while the restore moved it aside; keeping it unchanged. Pass ` +
-				`--force (force: true) to replace it. "${env.workB}" isn't mounted again, because "${env.imageB}" isn't the ` +
+				`\`force: true\` to replace it. "${env.workB}" isn't mounted again, because "${env.imageB}" isn't the ` +
 				"image that was mounted there.",
 		);
 		assert.deepEqual(readFileSync(env.imageB), before);
@@ -554,7 +554,7 @@ describe("a restore installs the new image only where nothing else is at its pat
 		assert.equal(error.retryable, false);
 		assert.equal(
 			error.message,
-			`A local file appeared at "${target}" right before install; keeping it unchanged. Pass --force (force: true) to replace it.`,
+			`A local file appeared at "${target}" right before install; keeping it unchanged. Pass \`force: true\` to replace it.`,
 		);
 		assert.equal(readFileSync(target, "utf8"), "someone else's file");
 	});
@@ -563,14 +563,14 @@ describe("a restore installs the new image only where nothing else is at its pat
 		const appeared = await intoNewFolder("EEXIST", (path) => writeFileSync(path, "someone else's file"), false);
 		assert.equal(
 			appeared.error.message,
-			`A local file appeared at "${appeared.target}" right before install; keeping it unchanged. Pass --force (force: true) to replace it.`,
+			`A local file appeared at "${appeared.target}" right before install; keeping it unchanged. Pass \`force: true\` to replace it.`,
 		);
 		assert.equal(readFileSync(appeared.target, "utf8"), "someone else's file");
 		const unsupported = await intoNewFolder("EPERM", undefined, false);
 		assert.equal(
 			unsupported.error.message,
 			`Filesystem for "${unsupported.target}" does not support atomic no-replace install (EPERM); refusing to clobber ` +
-				`"${unsupported.target}". Pass --force (force: true) to allow overwrite.`,
+				`"${unsupported.target}". Pass \`force: true\` to allow overwrite.`,
 		);
 		assert.equal(existsSync(unsupported.target), false);
 	});
@@ -580,7 +580,7 @@ describe("a restore installs the new image only where nothing else is at its pat
 		assert.equal(
 			error.message,
 			`Filesystem for "${target}" does not support atomic no-replace install (EPERM); refusing to clobber "${target}". ` +
-				"Pass --force (force: true) to allow overwrite.",
+				"Pass `force: true` to allow overwrite.",
 		);
 	});
 });
