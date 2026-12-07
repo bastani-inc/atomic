@@ -36,8 +36,23 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/private-state.js", async
 	};
 });
 
+/** The folder holding this test's stand-in `powershell.exe`. */
+const standIn = vi.hoisted(() => ({ bin: "" }));
+
+// Windows PowerShell is started from Windows' own folder, which this machine doesn't have; here it is the stand-in.
+vi.mock("../../packages/coding-agent/src/core/snapshots/host-tools.js", async (importOriginal) => {
+	const real = await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/host-tools.js")>();
+	return {
+		...real,
+		findProgram: async (command: string, ...rest: [NodeJS.ProcessEnv?, NodeJS.Platform?]) =>
+			process.platform === "win32" && command.toLowerCase() === "powershell.exe"
+				? join(standIn.bin, "powershell.exe")
+				: real.findProgram(command, ...rest),
+	};
+});
+
 /**
- * `atomic snapshots status` on Windows, with a stand-in for `powershell.exe` on PATH. Each PowerShell start costs Windows
+ * `atomic snapshots status` on Windows, with a stand-in for `powershell.exe` in Windows' own folder. Each PowerShell start costs Windows
  * a few hundred milliseconds, so the number a status call makes is what these tests pin. A link stands in for a
  * folder with a volume mounted at it: on Windows both are reparse points, which the folder's entry shows.
  */
@@ -48,6 +63,7 @@ let bin = "";
 
 beforeEach(() => {
 	bin = makeTempDir();
+	standIn.bin = bin;
 	// PowerShell: logs each start, answers the shadow-copy probe, and names the image mounted at the worktree when the
 	// file `mounted` says which. With the file `meet` there, each start waits (for up to 10 seconds) until another has
 	// started too, and notes `alone` when none did: two starts that overlap both see the other.
