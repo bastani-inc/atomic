@@ -58,14 +58,14 @@ Atomic places stable instructions first and changing metadata last so providers 
 1. **Base prompt, tools, and guidelines:** Atomic's default instructions (or your replacement from `SYSTEM.md` or `--system-prompt`), summaries of active tools, coding guidelines, and any `APPEND_SYSTEM.md` or `--append-system-prompt` text.
 2. **Built-in documentation pointers:** Locations of Atomic's local guides so the agent can check Atomic features accurately when asked.
 3. **Project instructions:** Discovered `AGENTS.override.md`, `AGENTS.md`, or `CLAUDE.md` files loaded from your global config down through ancestor directories to your working directory. See [Add project instructions](/getting-started/project-instructions).
-4. **Skill catalog:** Short descriptions of available skills. Full `SKILL.md` instructions load on demand only when you run `/skill:<name>` or the agent reads the skill.
+4. **Skill catalog:** Short descriptions of available skills. Full `SKILL.md` instructions load on demand only when you run `/skill:SKILL_NAME` or the agent reads the skill.
 5. **Session metadata:** The active model and thinking level, current working directory, current date, and—when session memory guidance is active—the session folder.
 
 ### Conversation history and input expansion
 
 On each turn, Atomic builds the message history from your active branch:
 
-- **Input expansion:** Prompt templates (`/template`) and skill commands (`/skill:<name>`) expand before reaching the model. `@file` references, pasted images, and `!` shell command outputs enter the conversation, while `!!` shell commands run locally without entering model context.
+- **Input expansion:** Prompt templates (`/TEMPLATE_NAME`) and skill commands (`/skill:SKILL_NAME`) expand before reaching the model. `@file` references, pasted images, and `!` shell command outputs enter the conversation, while `!!` shell commands run locally without entering model context.
 - **Clean active history:** Atomic replays entries from the most recent compaction boundary forward and omits failed attempts that Atomic already recovered from (while keeping them in raw history for inspection).
 - **Extension hooks:** Extensions can inspect or adjust input and context before a request leaves Atomic.
 
@@ -77,7 +77,7 @@ Because every session is a tree of entries, you can explore alternatives without
 - **Fork or clone (`/fork`, `/clone`):** Start a separate session from an earlier user message (`/fork`) or copy your active branch (`/clone`).
 - **Subagent sessions:** [Subagents](/subagents) run in child sessions—either fresh or forked from your conversation—saved in the same store so you can inspect, resume, and export them alongside your main session.
 - **Session storage:** By default, Atomic keeps conversations in a local SQLite database (`~/.atomic/workflows/journal.sqlite`) with fast search and session history recall. You can switch to per-session JSONL files or a shared PostgreSQL database to resume sessions across machines. See [Session storage](/storage).
-- **Worktree snapshots:** Snapshots are opt-in and off by default on fresh installs and after upgrading from 0.10.x. When requested on with an explicit, valid `snapshots.storage` URL (such as `az://`, `s3://`, `gs://`, or `file://`), Atomic saves chunked disk-image diffs against a prepared repository base in external snapshot storage—never in SQLite or PostgreSQL—and restores the worktree image on the same OS alongside `.atomic/blueprint.yaml` setup steps (see [Save and restore worktree snapshots](/worktree-snapshots) and [Resume on any machine](/guides/resume-on-any-machine)). When snapshots are requested on without valid storage, no snapshot is taken anywhere and the session continues normally with one plain notice.
+- **Worktree snapshots:** Snapshots are opt-in and off by default on fresh installs and after upgrading from 0.10.x. When turned on with an explicit, valid `snapshots.storage` URL (`az://`, `s3://`, `gs://`, or `file://`), Atomic saves chunked disk-image diffs against a prepared base in external snapshot storage—never in SQLite or PostgreSQL—and restores the worktree on the same OS alongside `.atomic/blueprint.yaml` setup steps (see [Save and restore worktree snapshots](/worktree-snapshots) and [Resume on any machine](/guides/resume-on-any-machine)). When snapshots are requested on without valid storage, no snapshot is taken and the session continues normally with one plain notice.
 
 ## Context limits and compaction
 
@@ -96,7 +96,7 @@ Interactive chat, shell scripts, and embedded apps all share the same turn loop,
 | Interface | How to start it | Best for |
 | --- | --- | --- |
 | Interactive terminal UI (TUI) | `atomic` | Everyday coding, live tool inspection, `/tasks`, `/tree`, and subagents. |
-| Print mode | `atomic -p "<prompt>"` or piped stdin | One-shot scripts, CI checks, and shell pipelines. |
+| Print mode | `atomic -p "PROMPT"` or piped stdin | One-shot scripts, CI checks, and shell pipelines. |
 | JSON event stream | `atomic --mode json` | Reading structured turn, message, and tool events from stdout. |
 | Remote procedure call (RPC) mode | `atomic --mode rpc` | Driving a separate Atomic process over stdin and stdout JSON commands. |
 | TypeScript SDK | `createAgentSession()` | Embedding Atomic directly inside a Node.js or TypeScript application. |

@@ -44,7 +44,7 @@ Replace the following:
 - `SESSION_ID`: an exact session ID or unique 8-character hexadecimal prefix.
 - `CUSTOM_ID`: a custom project session ID.
 - `EXPORT_FILE`: the path to an exported `.jsonl` session file.
-- `OUT`: optional output HTML path. Defaults to `atomic-session-<name>.html` in the current directory, where `<name>` is the input file's name without `.jsonl`.
+- `OUT`: optional output HTML path. Defaults to `atomic-session-EXPORT_NAME.html` in the current directory, where `EXPORT_NAME` is the input file's name without `.jsonl`.
 
 When importing a damaged file, Atomic repairs broken parent links and duplicate entry IDs automatically and reports what it fixed without modifying the source file. Opening a damaged session directly without importing shows a warning and leaves saved history unchanged.
 
@@ -52,23 +52,23 @@ Inside interactive mode, use these slash commands (see [Slash commands](/slash-c
 
 | Command | Action |
 | --- | --- |
-| `/resume [session-id]` | Open the session picker, or resume directly by exact ID or unique 8-hex UUID prefix |
+| `/resume [SESSION_ID]` | Open the session picker, or resume directly by exact ID or unique 8-hex UUID prefix |
 | `/new` | Start a fresh session |
-| `/name [<name>]` | Set the display name, or show the current name when omitted (prints usage if unnamed) |
+| `/name [SESSION_NAME]` | Set the display name, or show the current name when omitted (prints usage if unnamed) |
 | `/session [snapshot]` | Show session ID, message counts, tokens, and cost; pass `snapshot` to inspect worktree snapshots and diffs |
 | `/tree` | Browse and branch inside the session tree |
 | `/fork` | Start a new session branching from a chosen user message |
 | `/clone` | Duplicate the active branch into a new session |
-| `/compact [instructions]` | Clear context, or compact with a configured compactor model ([Manage context and compaction](/compaction)) |
-| `/export [<path>]` | Export to HTML by default, or export the **active branch** to `.jsonl` when `<path>` ends in `.jsonl` (case-insensitive). Quote paths with spaces. Use `atomic storage export` for full multi-branch backups. |
-| `/import <path.jsonl>` | Import and resume a session from a JSONL export |
+| `/compact [INSTRUCTIONS]` | Clear context, or compact with a configured compactor model ([Manage context and compaction](/compaction)) |
+| `/export [OUTPUT_PATH]` | Export to HTML by default, or export the **active branch** to `.jsonl` when `OUTPUT_PATH` ends in `.jsonl` (case-insensitive). Quote paths with spaces. Use `atomic storage export` for full multi-branch backups. |
+| `/import EXPORT_FILE` | Import and resume a session from a `.jsonl` export |
 | `/share` | Export the session as `session.jsonl` (stripping worktree snapshot and large tool-output blobs) and upload it as a secret GitHub gist (`gh gist create --public=false`). Requires `gh` installed and signed in (`gh auth login`). |
 
 ## Resume and delete sessions {#resuming-and-deleting-sessions}
 
 Run `atomic -c` to pick up your most recent conversation in the current folder. A session with messages, a name, or a summary takes priority over a newer empty session. If every saved session is empty, Atomic opens the newest one; if none exist, it starts a new session.
 
-To pick a specific session, run `/resume` or `atomic -r`, or pass `atomic --session <id|prefix>`. If you switch sessions before quitting, the resume command printed on exit points to the session you switched to.
+To pick a specific session, run `/resume` or `atomic -r`, or pass `atomic --session SESSION_ID`. If you switch sessions before quitting, the resume command printed on exit points to the session you switched to.
 
 Every session stays bound to its original working directory so tools, `@path` references, and project settings resolve there:
 
@@ -81,7 +81,7 @@ Every session stays bound to its original working directory so tools, `@path` re
 Key resume rules:
 
 - **IDs and 8-hex prefixes:** `--session` and `--fork` check for an exact, case-sensitive ID match first. Otherwise, a case-insensitive 8-character hex prefix (for example `019f6a2e`) matches UUID-backed sessions (current project first, then all projects), listing collisions if more than one matches. Atomic rejects other hex-and-hyphen fragments (such as 6 or 12 characters) as malformed.
-- **Custom IDs and flag rules:** `--session-id <id>` opens an existing project session with that exact ID or creates a new one (printing a notice on stderr). IDs use ASCII letters, digits, `.`, `_`, and `-`, starting and ending with a letter or digit. Combining `--fork` with `--session-id` names the forked session and fails if that ID already exists. Conflicting session flags exit `1`. Combining `--import` with `--no-session` inspects the export without saving it.
+- **Custom IDs and flag rules:** `--session-id CUSTOM_ID` opens an existing project session with that exact ID or creates a new one (printing a notice on stderr). IDs use ASCII letters, digits, `.`, `_`, and `-`, starting and ending with a letter or digit. Combining `--fork` with `--session-id` names the forked session and fails if that ID already exists. Conflicting session flags exit `1`. Combining `--import` with `--no-session` inspects the export without saving it.
 - **Snapshots on resume:** [Worktree snapshots](/worktree-snapshots) are opt-in and off by default on fresh installs and after upgrading from 0.10.x. When requested on with valid `snapshots.storage`, opening or resuming restores the session's disk-image snapshot on the same OS (keeping unsaved local edits unless `--force` is passed on explicit restore or rollback). When snapshots are off, unconfigured, or from another OS, resume opens the conversation only with a plain notice. Inspect snapshot status with `atomic snapshots status` or `/session snapshot` ([Save and inspect snapshots](/worktree-snapshots#inspecting-snapshots)).
 - **Missing working directory:** If the recorded directory no longer exists and Atomic can't restore it from a snapshot, open the session from the directory you want to use. In interactive mode, choose **Continue** (use the current folder without changing the saved path), **Fork** (start a separate session here), or **Cancel**. Non-interactive runs (`-p`, RPC) and SDK calls report a missing-directory error instead of prompting.
 - **Fast resume:** Compacted sessions open from the latest compaction boundary instead of loading full history upfront. Commands that inspect older turns (`/tree`, `/fork`, `/clone`, `/export`, `/share`, and `/session`) page older history on demand. Set `ATOMIC_REDUCED_MOTION=1` for a static loading indicator.
@@ -171,13 +171,13 @@ Summaries read up to 4,000 tokens of recent conversation, cap the saved line at 
 
 Sessions marked **internal** stay hidden from `/resume`, `atomic -r`, `-c`, and `history://sessions`, while remaining openable by exact session ID. Every subagent session is internal (whether fresh or forked) and lives in the same session store as its parent session regardless of working directory or worktree:
 
-- `history://sessions/<id>` reads a subagent's session from any session sharing that store, including after resuming on another machine. Add `?project=<dir>` if the subagent ran in another folder.
+- `history://sessions/SESSION_ID` reads a subagent's session from any session sharing that store, including after resuming on another machine. Add `?project=PROJECT_DIR` if the subagent ran in another folder.
 - `/tasks` and `subagent({ action: "status" })` read transcripts from the parent session's store.
 - If an 8-hex prefix matches both a regular session and internal sessions, `--session` and `--fork` choose the regular session.
 
 ## Name sessions
 
-Set a display name inside Atomic with `/name <name>`, view the current name with bare `/name`, or pass `--name` (`-n`) from the shell:
+Set a display name inside Atomic with `/name SESSION_NAME`, view the current name with bare `/name`, or pass `--name` (`-n`) from the shell:
 
 ```bash
 atomic --name "Refactor auth module"
@@ -229,7 +229,7 @@ The following table compares Atomic's three branching commands:
 | Best for | Exploring alternatives in place | Starting a new session from an earlier prompt | Copying the current path before continuing |
 | Summary | Optional branch summary | None | None |
 
-`/fork` and `/clone` start a new session from the active path, including its worktree snapshots. `atomic --fork <id|prefix>` and choosing **Fork** on a missing directory copy every branch in the same store. Forking across different stores carries only the current context window; to copy every branch between stores, use `atomic storage export` and `atomic storage import`.
+`/fork` and `/clone` start a new session from the active path, including its worktree snapshots. `atomic --fork SESSION_ID` and choosing **Fork** on a missing directory copy every branch in the same store. Forking across different stores carries only the current context window; to copy every branch between stores, use `atomic storage export` and `atomic storage import`.
 
 ### Shared-history forks {#forks-share-history}
 
@@ -246,27 +246,34 @@ From any session or subagent, Atomic can read and search past project sessions t
 | URL | What it returns |
 | --- | --- |
 | `history://` | Overview of history sources (when read), or searches recent project sessions (when searched) |
-| `history://sessions` | Recent sessions for this project, newest first (`?limit=N` up to 200, default 25; `?offset=N`; add `?project=all` or `?project=<dir>` only when checking other projects) |
-| `history://sessions/<id>` | Full transcript, or a structured outline with `:N-M` entry ranges for large sessions (over 2,000 entries, oversized bodies, or cold JSONL files) |
-| `history://sessions/<id>:N-M` | 1-based **entry** ranges: `:N`, `:N-M`, `:N+C`, or comma-separated ranges such as `:1-20,90-120` (append `:raw` to omit the header) |
+| `history://sessions` | Recent sessions for this project, newest first (`?limit=N` up to 200, default 25; `?offset=N`; add `?project=all` or `?project=PROJECT_DIR` only when checking other projects) |
+| `history://sessions/SESSION_ID` | Full transcript, or a structured outline with `:N-M` entry ranges for large sessions (over 2,000 entries, oversized bodies, or cold JSONL files) |
+| `history://sessions/SESSION_ID:N-M` | 1-based **entry** ranges: `:N`, `:N-M`, `:N+C`, or comma-separated ranges such as `:1-20,90-120` (append `:raw` to omit the header) |
 
 Key `history://` rules:
 
-- **Project isolation:** Reading or searching a session from another project fails with a project-isolation error unless you pass `?project=<dir>` or `?project=all`.
-- **What history search covers:** History search covers one page of 25 sessions at a time, newest activity first, skips the current session unless you target `history://sessions/<id>` directly, and shows at most 10 matches per session, with a `[+N more in this session; search history://sessions/<id>?cursor=… for them]` note when a session has more. On SQLite and PostgreSQL storage, a page passes over the sessions that the [search index](#searches-across-sessions) shows can't match, and they don't count toward the 25. A search of one session, `history://sessions/<id>`, shows as many matches as fit in the call's byte budget. When the budget runs out among one entry's matching lines, the page ends with `[+N more in entry <seq>; read history://sessions/<id>?cursor=<seq>.<line>:<seq>-<seq> for them]`. That URL reads the entry from the first matching line the page didn't show. The `continue with` URL in the first line continues the search from the same match. History search omits non-conversation metadata (thinking blocks, model changes, usage records, labels, context edits, internal extension state, and worktree snapshots). After compaction, the boundary message prints the exact session URL and range to recover earlier details ([Use memory compaction](/compaction/memory-compaction)).
+- **Project isolation:** Reading or searching a session from another project fails with a project-isolation error unless you pass `?project=PROJECT_DIR` or `?project=all`.
+- **What history search covers:**
+  - Multi-session search covers 25 sessions per page (newest activity first), skips the current session unless you target `history://sessions/SESSION_ID` directly, and shows up to 10 matches per session (with a `[+N more in this session; search history://sessions/SESSION_ID?cursor=… for them]` note for overflow). On SQLite and PostgreSQL, sessions ruled out by the [search index](#searches-across-sessions) don't count toward the 25.
+  - Single-session search (`history://sessions/SESSION_ID`) returns as many matches as fit in the byte budget. If the budget ends inside one entry's matches, the page shows a cursor URL to read the remaining lines and a `continue with` URL on line 1 to resume the search.
+  - History search omits non-conversation metadata (thinking blocks, model changes, usage records, labels, context edits, internal extension state, and worktree snapshots). After compaction, the boundary message prints the exact session URL and range to recover earlier details ([Use memory compaction](/compaction/memory-compaction)).
 - **Clean terminal text:** Reads and searches strip terminal color and escape codes from tool output automatically without modifying saved sessions, while leaving user and assistant text unchanged.
-- **Output caps and continuations:** Every `history://` call caps output at **40,000 bytes** and scans at most **250,000 entries**, and a search stops after it has matched **32 MiB** of entry text in one call, after it finishes the page or index match it is on (entries the search index rules out cost nothing). A call that reaches any of these limits stops with a `continue with` URL (multi-session list continuations expire after 60 seconds). A single-session search's stop line names the entries it searched, such as `searched entries 1-480 of 9000`, `searched entries 1-479 of 9000 and part of entry 480` when it stopped among one entry's matches, or `searched no entries from entry 1 of 9000` when the store didn't answer in time. Multi-line regex patterns match across up to 16,384 characters or 256 entries.
-- **Shared engine thread:** History reads and searches run on the engine's main thread in slices of about 2 ms. A call that has used its slice, or whose store read has returned, waits in one first-come line with every other history call in the process, and one waiting call goes on per event-loop turn. The terminal and other sessions get a turn between any two of those slices, however many history calls run. Three kinds of work run outside the line: a store decoding the page it answers, the step a call takes when a pattern worker answers it, and the first slice of a call that has just started.
-- **Pattern worker:** A single-line search of a SQLite or PostgreSQL session store sends each page of entries to a pattern worker as stored JSON. The worker turns the entries into text lines and matches them. Searches share up to four pattern workers: two fewer than the CPU cores Atomic can use, and at least one. A worker starts only when the others are busy. The engine's thread receives only the numbers of the matching lines and the text of the entries the search may show. A search of an indexed session sends each page of the index's candidates to the worker the same way. The engine's thread still turns entries into lines and matches them itself for a page with an entry over 256 KB, a multi-line pattern, another store, or a worker that can't load the native search engine. In that last case Atomic shows one warning that names the path the worker tried: see [Fix history searches that match on the engine's thread](#history-searches-on-the-engine-thread). When a search's time runs out while the worker is matching lines that start in one entry, the search reports that entry as not searched and continues after it, as it does on the engine's thread. When the time runs out before the worker starts on the page, or after it has matched every line, the search reports no entry and continues from the start of the page.
-- **Pattern matching:** The native search engine keeps the last 32 regex patterns it built, so a search builds its pattern once rather than for every page, candidate, or session it matches. When the engine's thread matches lines itself and one 64 KB batch takes it more than 0.5 ms, for example a word boundary (`\b`) on text that isn't all ASCII, the search sends its later batches to a pattern worker. After the matching of all searches together has taken a tenth of the engine's thread in the current second, every batch goes to a pattern worker for the rest of that second. A batch that no pattern worker can take is matched on the engine's thread.
+- **Output caps and continuations:**
+  - Every `history://` call caps output at **40,000 bytes**, scans at most **250,000 entries**, and stops a search after matching **32 MiB** of entry text (entries ruled out by the search index don't count). Multi-line regex patterns match across up to 16,384 characters or 256 entries.
+  - Reaching any limit stops with a `continue with` URL (multi-session list continuations expire after 60 seconds). Single-session searches also report which entries were searched (`searched entries 1-480 of 9000`, `searched entries 1-479 of 9000 and part of entry 480`, or `searched no entries from entry 1 of 9000`).
+- **Responsive matching:** History reads yield cooperatively to keep the terminal responsive, and single-line searches on SQLite or PostgreSQL run pattern matching in background worker threads so the UI stays fluid. If a worker can't load the native search engine, Atomic falls back to the main thread and prints a one-time warning (see [Fix history searches that match on the engine's thread](#history-searches-on-the-engine-thread)). For internal thread-slicing and worker-routing details, see [`docs/history-search-design.md`](https://github.com/bastani-inc/atomic/blob/main/docs/history-search-design.md).
 
 ### Slow history searches {#slow-history-searches}
 
 When a `history://` read or search runs longer than 10 seconds (for example against a large or remote PostgreSQL database), Atomic moves it to the background automatically, shows a live status line such as `Search(history-3) · continues in background`, and delivers a completion notice when finished:
 
-- **Searches at once:** An Atomic process runs at most **16** history searches at once at first, across all of its sessions and subagents, and then adjusts that number to how long searches take: up to **64** while they take about as long as usual and keep more than half the places busy, and down to **4** as they take longer. A search past that number waits until an earlier one ends, in the order they came; its tool call moves to the background after its wait as any slow call does. A search you stop with `kill`, or one still running 10 seconds after its 2-minute limit, such as one waiting on a store that stopped answering, stops counting then, even before it ends. It ends for you then: a stopped search as stopped, an overdue one with a message that says it ran past its limit, and anything it finds later is dropped. At most as many searches as run at once stop counting this way while they end; past that, a stopped or overdue search keeps its place until it ends. Reads don't wait for searches.
-- **Two-minute limit:** A background history task runs for at most **2 minutes** from when it's called, shared by every `history://` URL that call names. It then returns what it found, with a `continue with` URL for each URL it didn't finish. Atomic doesn't read a URL that the call reaches after the limit: its line says `the time budget ran out before this search started` and gives its `continue with` URL. It ends sooner when it finishes, when it reaches one of the caps that **Output caps and continuations** lists (also returning a `continue with` URL), when you stop it with `kill`, or when the session closes or reloads. The 2 minutes of a search start when it's called, so time it spends waiting for its turn among the searches at once counts toward them. A search that doesn't get its turn within its 2 minutes reads nothing from history and says `the time budget ran out before this search started`, with its `continue with` URL.
-- **Separate concurrency pool:** A session runs up to **4** active history tasks at once (separate from the [shell command slots](/background-tasks#shell-command-slots)) and retains the 16 most recently finished history results for late waits.
+- **Adaptive process concurrency:**
+  - An Atomic process starts at **16** concurrent history searches across all sessions and subagents, scaling automatically up to **64** when searches stay fast and busy or down to **4** when they slow down. Extra searches queue in arrival order; reads never wait behind searches.
+  - A search stopped with `kill`—or still running 10 seconds past its 2-minute limit (such as against an unresponsive store)—releases its caller early and drops late output while fewer such searches are still draining than the current concurrency limit; past that cap, it holds its slot until it finishes.
+- **Two-minute budget:**
+  - Each background history task runs for at most **2 minutes** from when it's called (including any queue wait), shared across every `history://` URL in that call. When time runs out, Atomic returns what it found with a `continue with` URL for each unfinished URL, and marks unstarted URLs `the time budget ran out before this search started`.
+  - Tasks end sooner on completion, hitting an output/scan cap, `kill`, or session close/reload.
+- **Per-session pool:** Each session runs up to **4** active history tasks at once (separate from [shell command slots](/background-tasks#shell-command-slots)) and retains the 16 most recently finished results for late waits.
 
 For tool `wait` options and `kill({ id })`, see [Background history searches](/background-tasks#background-history-searches) and [Background tasks reference](/background-tasks/reference).
 
@@ -297,91 +304,67 @@ If the path exists and the warning appears again after a restart, report it with
 
 ### The history search index {#history-search-index}
 
-On SQLite and PostgreSQL storage, Atomic keeps a search index of your session history, so a `history://` search reads only the entries that can match, however long the session is. This section explains how the index stays current, how the catch-up of older sessions stays out of your way, and how you check or complete the index. JSONL and in-memory storage keep no index, so their searches read every entry.
+On SQLite and PostgreSQL storage, Atomic keeps a search index of your session history so `history://` searches read only entries that can match, however long the session is. JSONL and in-memory storage keep no index and scan entries directly.
 
-A search also reads the entries that the index doesn't cover yet, so a lack of coverage never leaves a match out; it only makes the search slower. The search's output, scan, and time limits, and its `continue with` URL, work the same either way.
-
-Where the index names more than a tenth of a stretch of entries as possible matches, as for a word that most tool outputs contain, the search reads that stretch in order instead: reading so many entries one by one would cost more than reading them all. It asks the index again after 1,024 entries. The results are the same either way.
+Any entry not yet covered by the index is still scanned during a search, so incomplete coverage only slows searches—it never misses matches. Output caps, time limits, and `continue with` URLs work identically either way.
 
 #### How the index stays current {#how-the-index-stays-current}
 
-- **New entries:** On a store that isn't busy, an interactive Atomic session indexes each entry it saves about a tenth of a second after it saves it. Each Atomic process paces its own index writes of what it saved: after each one, it waits seven times as long as the write took before the next (a wait under a millisecond is skipped), which leaves more of the store's time to saves and searches. During a burst of saves, as when many subagents save their results at the same time, index writes take longer to commit, the waits get longer, and new entries can take seconds to be indexed. When 32 or more of the process's sessions wait for their turn after a write, as when many subagents start at once, Atomic skips that wait to help indexing catch up. Because it checks the queue after each write, it doesn't cut short a wait already in progress, and under sustained load the queue can still grow. Meanwhile, searches read the entries that the index doesn't cover yet. When many sessions save at once, as subagents do, it indexes them in turns: each turn indexes what one session held when its turn started, so a session that keeps saving doesn't hold up the others. A session's first turn comes ahead of the others, but at most every other turn, so a new session is indexed soon even while many others save, and a session far behind still goes on every second turn. One exception: when the session next in line is the one that just had its first turn, as a session far behind is, another new session goes first, so two first turns can come in a row. Sessions that `atomic -p`, RPC, or the SDK run don't index what they save: the catch-up in an interactive session indexes those entries later, or run `atomic storage index` after a batch of scripted runs.
-- **Older sessions:** One interactive Atomic session at a time catches up the sessions that the index doesn't cover yet, the most recently modified first. A lease in the store decides which session does this, so on a shared PostgreSQL database one session across all machines does it. After a restart, the catch-up continues where it stopped. After it has caught up, it looks again every 10 minutes, so sessions that another program saves meanwhile, such as sessions you import, are indexed within about 10 minutes. To index one sooner, search or open it, or run `atomic storage index`.
-- **Your session, far behind:** When a session that saves entries is far behind in the index, as an old session you resume is, it's indexed 4,096 entries per turn, in turn with the other sessions that save, until it catches up. It doesn't wait for the catch-up of older sessions.
-- **Sessions you open or search:** When you resume, continue, or fork a session that the index doesn't fully cover, the catch-up indexes that session next. A search that reads 256 or more entries of a session that the index doesn't cover yet does the same. The catch-up takes these sessions before other older sessions. It indexes them even while your session keeps saving entries, resting four times as long as each write took (not at all after your session has saved nothing for 30 seconds), while other older sessions wait for a second without saves. A session asked for while the catch-up waits for such a second, or works on an older session, goes first right away: the catch-up checks after each write and each second of waiting, and every 5 seconds for requests from other sessions. The request is kept in the store for an hour, so the session that holds the lease takes it, on this machine or another. While a request stands, asking for the session again changes nothing, and the session keeps its place. The catch-up withdraws the request when the session is indexed. If it couldn't finish the session, for example because another session took over the lease or kept indexing it too, the request stays, and the catch-up tries again in its next pass, until the hour runs out.
-- **PostgreSQL roles:** The owner role creates the lease's table when it opens the database or runs `atomic storage migrate`. Until then, sessions that connect with a runtime role index only the entries they save.
-- **Failures:** If the store fails while Atomic indexes, your session goes on, and searches read the entries that the index doesn't cover. In [debug mode](/development#debugging), the debug log that `/debug` shows records each kind of failure once.
+- **New entries:** Interactive sessions index newly saved entries automatically within a fraction of a second on quiet stores, pacing writes during heavy bursts (such as large subagent batches) so saves and searches stay responsive. Scripted sessions (`atomic -p`, RPC, or SDK) don't index inline—background catch-up indexes them later, or you can run `atomic storage index` right after a scripted batch.
+- **Older sessions:** One interactive session at a time holds a store lease to catch up unindexed sessions (newest modified first), resuming where it stopped after restarts and rechecking every 10 minutes for newly imported or scripted sessions.
+- **Prioritized sessions:** Resuming, continuing, forking, or scanning 256 or more unindexed entries of a session moves it to the front of catch-up (with a 1-hour shared request on PostgreSQL so the lease holder picks it up across machines). Sessions far behind index in batches alongside active saves without waiting for older backlog sessions.
+- **PostgreSQL roles and failures:** On PostgreSQL, the owner role creates the lease table on open or via `atomic storage migrate` (until then, runtime-role sessions index only entries they save). If indexing fails, your session continues normally, searches scan unindexed entries, and [debug mode](/development#debugging) logs each error kind once.
 
 #### How searches across sessions use the index {#searches-across-sessions}
 
-On a SQLite or PostgreSQL store, a search of `history://sessions` uses the index to find the sessions that can hold a match before it reads any of them. It reads only those sessions, newest activity first, and the sessions that the index rules out don't count toward the page's 25. How the search finds the sessions of a page depends on how many sessions the project has:
+On SQLite and PostgreSQL, `history://sessions` searches query the index first so ruled-out sessions aren't read and don't count toward the 25-session page:
 
-- **Up to 2,048 sessions:** The search reads every session's place in the newest-first order from an index of the sessions table, without reading the sessions themselves.
-- **More than 2,048 sessions:** The search reads one page of sessions at a time from that index, starting after the last session the previous page covered, and never lists the whole project.
-- **When the search lists every session:** A store that holds a session whose times aren't in the form `2026-11-01T09:30:00.000Z`, or a default store with [legacy JSONL sessions](#session-storage) that Atomic hasn't imported yet, still lists every session of the project, as JSONL, in-memory, and custom stores without `listPage` always do. The index still rules out the sessions it covers.
-
-What you see and what it costs:
-
-- **Coverage line:** It says how many sessions the index ruled out and how many the search read without the index, for example `searched sessions 1-180 of 6308 (172 ruled out by the search index, 3 not fully indexed)`. A session isn't fully indexed while the index doesn't reach its last entry; the search reads those entries within the 32 MiB per-call limit. The numbers count the sessions as they are when each page is read, so they shift when sessions are added between pages; the `continue with` URL still starts after the right session.
-- **Sessions that change while you follow a chain:** A `continue with` URL starts after the last session its page covered. If a session's newest message time changes before you follow the URL, the session can move across that point: the chain then skips it, or, if its time moved back, searches it again. Sessions that don't change are each searched once. In a project of up to 2,048 sessions, a URL that carries the first page's order (`&o=`) keeps that order instead.
-- **Sessions table index:** The first `history://sessions` read or search on a store adds three indexes to its sessions table, once. On a store of 75,000 sessions this takes from under a second to about 5 seconds, depending on how much of the table is in memory, and other writes to the store wait meanwhile. A store opened read-only doesn't add them, but it uses them if they exist; without them, its searches read the sessions table, more slowly.
-- **PostgreSQL roles:** Only the owner role adds those indexes, when it runs `atomic storage migrate` or reads `history://sessions`. Until then, `history://sessions` reads the sessions table without them, more slowly.
+- **Up to 2,048 sessions:** Reads newest-first order from the sessions table index and preserves that order across `&o=` continuation URLs.
+- **More than 2,048 sessions:** Pages directly through the index without listing the whole project. If a session's modification time changes between pages, it might be skipped or seen again; unchanged sessions are searched once.
+- **Fallback listing:** Stores with non-ISO timestamps, unimported legacy JSONL sessions, or custom adapters without `listPage` list the project's sessions while still filtering covered sessions through the index.
+- **Coverage line and one-time index setup:** Results include a coverage note (for example `searched sessions 1-180 of 6308 (172 ruled out by the search index, 3 not fully indexed)`). On writable SQLite stores and PostgreSQL owner connections, the first `history://sessions` read or search adds three session-table indexes once (under a second to ~5 seconds on 75,000 sessions); read-only stores and PostgreSQL non-owner roles use existing indexes if present or scan the sessions table without creating them until an owner runs `atomic storage migrate` or reads `history://sessions`.
 
 #### How the catch-up stays out of your way {#catch-up-pacing}
 
-The catch-up of older sessions runs at low priority, and slows down further while your session or the machine is busy, so it doesn't slow your work. Indexing the entries that your interactive session saves isn't slowed down.
+Background catch-up runs at low priority and throttles automatically when your session is saving entries or your machine is busy, while favoring idle periods (after 30 seconds without saves). Inline indexing of your active session isn't throttled by catch-up.
 
-The catch-up paces itself by cost, as PostgreSQL's autovacuum does. It adds up the cost of each write it makes, and each time the total reaches 200, it sleeps. Listing a page of the sessions it has yet to index costs a full 200. The following constants in `history-catch-up-pacing.ts` set the pace:
+To monitor catch-up progress, run `atomic storage index status` periodically while coverage is below 100%:
 
-| Constant | Value | Meaning |
-| --- | --- | --- |
-| `CATCH_UP_COST_PER_ENTRY` | 1 | What indexing one entry costs. |
-| `CATCH_UP_COST_PER_KIB` | 1 | What indexing 1,024 characters of search text costs. |
-| `CATCH_UP_COST_LIMIT` | 200 | How much the catch-up spends before it sleeps. |
-| `CATCH_UP_COST_DELAY_MS` | 200 | How long it sleeps each time, in milliseconds. |
-| `CATCH_UP_IDLE_COST_DELAY_MS` | 50 | How long it sleeps each time while your session has saved nothing for 30 seconds, in milliseconds: the catch-up prefers idle moments. |
-| `CATCH_UP_LATE_MS` | 20 | A sleep that ends this many milliseconds late means your session's event loop is busy. |
-| `CATCH_UP_BUSY_LOAD` | 0.75 | A one-minute load average per CPU at or above this means the machine is busy. Windows reports no load average. |
-| `CATCH_UP_MAX_BACKOFF` | 32 | The most the catch-up multiplies its sleeps by while your session or the machine is busy. |
+- **`Background indexing: an Atomic session is indexing the rest now.`** Catch-up is actively advancing (small histories finish in seconds).
+- **`Background indexing: paused`** The lease-holding session is actively saving entries and resumes catch-up after saves pause.
 
-Each write adds about 262,144 characters of search text, and one part of a long entry with its 512-character overlap can make it 262,656. That's a target for the size of one write, not a limit on what the index holds.
-
-While your session or the machine is busy, the catch-up doubles its sleeps after each one, up to 32 times as long. After each sleep that ends on time on a quieter machine, it halves them again. It also waits until your session has saved nothing for a second.
-
-To watch the catch-up, run `atomic storage index status` a few seconds apart while it reports less than 100% (a few minutes apart on a large history). While a session catches up, the second line reads `Background indexing: an Atomic session is indexing the rest now.`, and the count of entries indexed goes up. On a history of a few thousand entries the catch-up can finish in seconds. If it reads `Background indexing: paused`, the session that catches up is busy saving entries, and the catch-up goes on when that session pauses.
+For the exact cost-based pacing constants and backoff schedule, see [`docs/history-search-design.md`](https://github.com/bastani-inc/atomic/blob/main/docs/history-search-design.md).
 
 #### What a search tells you {#search-index-notes}
 
-A search adds one line, labeled `:0:`, when the index didn't help it. The two kinds of line are:
+A search adds one `:0:` note line when the index couldn't narrow results (omitted when no matches exist across full coverage, or when the byte budget is too small):
 
-- **Entries the index doesn't cover yet:** A search that reads 256 or more such entries says how many it read. A search of one session that this session is catching up says so: `this session is being indexed now, so the same search will be faster in a minute or two`. Otherwise, the line suggests running `atomic storage index`, and `atomic storage index status` to check coverage. The few entries that a session saved a moment ago and hasn't indexed yet don't bring the line.
-- **Patterns the index can't narrow:** A pattern without text of 3 or more characters that every match contains, such as `q\d{4}`, makes a search read every entry. The line suggests adding such text to the pattern.
-
-Neither line appears when the search covered everything and found nothing, so the search tool reports no matches. Neither line appears when the byte budget is too small for it beside the results.
+- **Unindexed entries:** Appears when a search scans 256 or more unindexed entries (noting if the current session is being indexed now, or pointing to `atomic storage index` and `atomic storage index status`).
+- **Unindexable patterns:** Appears when every match alternative doesn't require a literal substring of at least 3 characters (for example `q\d{4}` or `invoice|q\d{4}`, whereas `invoice|receipt` narrows), suggesting adding literal text so the index can narrow candidates.
 
 #### Check and complete the index {#check-the-index}
 
-To see how much of your history the index covers, run the following command:
+To check how much of your history the index covers, run:
 
 ```sh
 atomic storage index status
 ```
 
-It prints the coverage, for example `Search index: 348 of 71,201 sessions complete, 2,060,590 of 19,036,033 entries indexed (10.8%).`, and whether an interactive session is catching up the rest right now. `atomic storage status` shows the same coverage on its `search index:` line, under Sessions. `Background indexing: paused` means the session that catches up waits until it has a second without saves, as it does while it runs many subagents; it goes on by itself when that session pauses. `Background indexing: idle` means no session is catching up right now: either the index covers everything, or the catch-up looks again within 10 minutes.
+The command prints session and entry coverage (for example `Search index: 348 of 71,201 sessions complete, 2,060,590 of 19,036,033 entries indexed (10.8%).`) plus background indexing state (`running`, `paused`, or `idle`). `atomic storage status` shows the same coverage on its `search index:` line.
 
-To index everything that's left at full speed:
+To index all remaining sessions immediately at full speed:
 
-1. Run the following command:
+1. Run the indexer:
 
    ```sh
    atomic storage index
    ```
 
-   It indexes each session up to the last entry it held when the command started, then exits; entries saved while it runs are indexed by interactive sessions, or by the next run. It prints its progress on stderr, at most every 10 seconds. Your sessions stay usable while it runs. On a test machine, a store of 20 million entries took about an hour and a half.
-2. Optional: To stop it, press Ctrl+C. The next run continues where this one stopped.
-3. Confirm that `atomic storage index status` reports 100%.
+   Atomic indexes every session up to its current last entry and prints progress to stderr at most every 10 seconds while your sessions stay usable.
+2. Optional: Press `Ctrl+C` to stop early; the next run resumes where you left off.
+3. Confirm that `atomic storage index status` reports `100%`.
 
-For every option, the JSON output, and the exit codes, see [Storage commands](/reference/cli#storage-commands) in the CLI reference.
+For every option, JSON output, and exit codes, see [Storage commands](/reference/cli#storage-commands) in the CLI reference.
 
 ## Session storage {#session-storage}
 
@@ -391,7 +374,7 @@ Keep these session storage behaviors in mind:
 
 - **Sessions from older releases:** With the default SQLite store, legacy JSONL sessions in `~/.atomic/agent/sessions` still appear in `/resume` and `--continue`. Opening one imports a copy into SQLite and leaves the original file untouched.
 - **Project settings:** Project session storage settings apply after you [trust the project](/security). New sessions use the project store, while resumed sessions remain in their original store.
-- **Importing exports:** `--import <file>` or `/import <path.jsonl>` imports a JSONL export, upgrades older formats automatically, and refuses duplicate session IDs.
+- **Importing exports:** `--import EXPORT_FILE` or `/import EXPORT_FILE` imports a `.jsonl` export, upgrades older formats automatically, and refuses duplicate session IDs.
 - **Temporary runs (`--no-session`):** Atomic writes nothing to a resumable store. If Atomic releases an idle subagent from memory during a `--no-session` run, its history stays in a temporary file deleted on exit.
 
 ### Choose a store {#choosing-a-store}
@@ -428,12 +411,12 @@ Session storage flags follow these rules:
 
 Check these fixes if opening, resuming, or reading a session fails:
 
-- **Session is already open (`exit 75`):** Another live Atomic process holds that session. Close the other window, wait for it to exit, or branch from it with `atomic --fork <id|prefix>`.
+- **Session is already open (`exit 75`):** Another live Atomic process holds that session. Close the other window, wait for it to exit, or branch from it with `atomic --fork SESSION_ID`.
 - **Ambiguous 8-hex prefix:** Pass the full session ID shown in the collision list.
-- **Project-isolation error when reading `history://`:** The target session belongs to another folder. To read across projects, pass `?project=<dir>` or `?project=all`.
+- **Project-isolation error when reading `history://`:** The target session belongs to another folder. To read across projects, pass `?project=PROJECT_DIR` or `?project=all`.
 - **Missing directory when resuming:**
   1. Change into the directory where you want to work.
-  2. Run `atomic --session <id|prefix>`.
+  2. Run `atomic --session SESSION_ID`.
   3. At the prompt, pick **Continue** or **Fork**.
 
 ## Next steps
