@@ -11,12 +11,13 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, it } from "vitest";
 import {
 	CONTAINER_MOUNT_FIX,
 	createDefaultMountController,
 	imageExtensionForFormat,
+	NEW_IMAGE_PREFIX,
 	platformImageFormat,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
 import { tempOwnerName } from "../../packages/coding-agent/src/core/snapshots/markers.ts";
@@ -150,6 +151,24 @@ describe.skipIf(process.platform === "win32")("checking that this machine can mo
 				assert.deepEqual(steps, ["createImage", "mount", "unmount", "unmount"], "detach tried again");
 		});
 	}
+
+	it("keeps its folder when a failed image creation left a new image there it couldn't settle", async () => {
+		const dir = imageDir();
+		const { controller } = recordingController();
+		const result = await checkSnapshotMounting({
+			imageDir: dir,
+			mountController: {
+				...controller,
+				async createImage({ imagePath }) {
+					mkdirSync(join(dirname(imagePath), `${NEW_IMAGE_PREFIX}1-kept`));
+					throw new SnapshotError({ code: "io", message: "the creation was refused", retryable: false });
+				},
+			},
+		});
+		assert.equal(result.ok, false);
+		assert.equal(leftovers(dir).length, 1, "the folder holding the kept image stays");
+		assert.deepEqual(readdirSync(join(dir, leftovers(dir)[0]!)), [`${NEW_IMAGE_PREFIX}1-kept`]);
+	});
 
 	it("leaves the test image and its folder alone while the image stays mounted, and says how to detach it", async () => {
 		const dir = imageDir();

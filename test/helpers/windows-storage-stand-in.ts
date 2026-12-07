@@ -31,6 +31,8 @@ export interface FakeDisk {
 	Location: string;
 	IsOffline: boolean;
 	partitions: FakePartition[];
+	/** `RAW`, `GPT` or `MBR`; without it, `GPT` when the disk has partitions and `RAW` when it has none. */
+	PartitionStyle?: string;
 }
 
 /** The whole model, kept in a JSON file between the PowerShell runs of one test. */
@@ -60,6 +62,21 @@ export interface WindowsStorageModel {
 	shadowedAfterAdd: Record<string, string>;
 	/** Images `Dismount-DiskImage` leaves attached although it reports no error. */
 	stuckAttached: string[];
+	/** Wildcard patterns (`-like`) of images `Dismount-DiskImage` leaves attached, for names a test can't know. */
+	stuckAttachedLike: string[];
+	/** Path → the file identity `AtomicFileIdentity` reads for it when opened; a path without one reads as `id:<path>`. */
+	fileIds: Record<string, string>;
+	/** Images `Get-DiskImage` answers for with nothing at all: no record and no error. */
+	diskImageSilent: string[];
+	/** Images `Get-DiskImage` answers for with a record that has no `Attached`. */
+	diskImageWithoutAttached: string[];
+	/** Identities `Mount-DiskImage` sets in `fileIds`: another file put at a name while the script works. */
+	fileIdsOnMount: Record<string, string>;
+	/**
+	 * A command that waits, once called, until the file `<state file>.release` exists (at most 30 s): its name, or
+	 * `<name>:<image path>` for `Dismount-DiskImage` of one image.
+	 */
+	hangOn: string;
 	/** Command name → the message it fails with (after logging the call). */
 	fail: Record<string, string>;
 	/** Command name → the error id it fails with, such as `HRESULT 0x80070020` for a sharing violation. */
@@ -67,6 +84,13 @@ export interface WindowsStorageModel {
 	icaclsExit: number;
 	diskpartExit: number;
 	diskpartOutput: string;
+	/** Exit codes and output for the next diskpart runs, one each, before `diskpartExit` and `diskpartOutput` apply. */
+	diskpartQueue: { exit: number; output: string }[];
+	/**
+	 * Images another program attaches at the moment a script attaches one (each needs its disk in `disks` and its
+	 * number in `images`): a disk that appears while the script works.
+	 */
+	alsoAttachedOnMount: string[];
 }
 
 /** An image's disk: a reserved partition, then its data partition with a volume name and no folder. */
@@ -95,12 +119,20 @@ export function emptyModel(): WindowsStorageModel {
 		holders: [],
 		holdersQueue: [],
 		stuckAttached: [],
+		stuckAttachedLike: [],
+		fileIds: {},
+		fileIdsOnMount: {},
+		diskImageSilent: [],
+		diskImageWithoutAttached: [],
+		hangOn: "",
 		shadowedAfterAdd: {},
 		fail: {},
 		failId: {},
 		icaclsExit: 0,
 		diskpartExit: 0,
 		diskpartOutput: "",
+		diskpartQueue: [],
+		alsoAttachedOnMount: [],
 	};
 }
 
@@ -128,13 +160,16 @@ function global:ConvertTo-FakePartition($disk, $p) {
   [pscustomobject]@{ DiskNumber = $disk.Number; PartitionNumber = $p.PartitionNumber; Guid = $p.Guid; Type = $p.Type; Size = $p.Size; AccessPaths = @($p.AccessPaths) }
 }
 function global:ConvertTo-FakeDisk($d) {
-  [pscustomobject]@{ Number = $d.Number; Guid = $d.Guid; Location = $d.Location; IsOffline = $d.IsOffline }
+  $style = if ($d.PartitionStyle) { $d.PartitionStyle } elseif (@($d.partitions).Count -gt 0) { 'GPT' } else { 'RAW' }
+  [pscustomobject]@{ Number = $d.Number; Guid = $d.Guid; Location = $d.Location; IsOffline = $d.IsOffline; PartitionStyle = $style }
 }
 function global:Get-DiskImage {
   [CmdletBinding()] param([string]$ImagePath)
   Write-FakeCall 'Get-DiskImage' @($ImagePath)
   if (Assert-FakeOk 'Get-DiskImage' $PSCmdlet) { return }
   $s = Read-FakeState
+  if (@($s.diskImageSilent) -contains $ImagePath) { return }
+  if (@($s.diskImageWithoutAttached) -contains $ImagePath) { return [pscustomobject]@{ ImagePath = $ImagePath; FakeDiskNumber = $s.images[$ImagePath] } }
   if (-not $s.images.ContainsKey($ImagePath)) { Write-Error -Message ('The system cannot find the file specified: ' + $ImagePath) -ErrorId 'HRESULT 0x80070002'; return }
   [pscustomobject]@{ ImagePath = $ImagePath; Attached = [bool]($s.attached | Where-Object { $_ -eq $ImagePath }); FakeDiskNumber = $s.images[$ImagePath] }
 }
@@ -144,15 +179,18 @@ function global:Mount-DiskImage {
   if (Assert-FakeOk 'Mount-DiskImage' $PSCmdlet) { return }
   $s = Read-FakeState
   if (-not $s.images.ContainsKey($ImagePath)) { Write-Error -Message ('No such image ' + $ImagePath); return }
-  $s.attached = @(@($s.attached) + $ImagePath | Select-Object -Unique)
+  $s.attached = @(@($s.attached) + $ImagePath + @($s.alsoAttachedOnMount) | Select-Object -Unique)
+  foreach ($k in @($s.fileIdsOnMount.Keys)) { $s.fileIds[$k] = $s.fileIdsOnMount[$k] }
   Save-FakeState $s
 }
 function global:Dismount-DiskImage {
   [CmdletBinding()] param([string]$ImagePath)
   Write-FakeCall 'Dismount-DiskImage' @($ImagePath)
+  Wait-FakeRelease 'Dismount-DiskImage' $ImagePath
   if (Assert-FakeOk 'Dismount-DiskImage' $PSCmdlet) { return }
   $s = Read-FakeState
   if ($s.stuckAttached -contains $ImagePath) { return }
+  foreach ($pattern in @($s.stuckAttachedLike)) { if ($ImagePath -like $pattern) { return } }
   $s.attached = @($s.attached | Where-Object { $_ -ne $ImagePath })
   if ($s.images.ContainsKey($ImagePath)) {
     foreach ($d in $s.disks) { if ($d.Number -eq $s.images[$ImagePath]) { foreach ($p in $d.partitions) { $p.AccessPaths = @($p.AccessPaths | Where-Object { $_ -like '\\?\Volume{*' }) } } }
@@ -175,11 +213,53 @@ function global:Get-Disk {
   }
 }
 function global:Set-Disk {
-  [CmdletBinding()] param([int]$Number, [bool]$IsOffline)
-  Write-FakeCall 'Set-Disk' @($Number, ('IsOffline=' + $IsOffline))
+  [CmdletBinding()] param([Parameter(ValueFromPipeline = $true)]$InputObject, [int]$Number, [bool]$IsOffline)
+  process {
+    if ($InputObject) { $Number = $InputObject.Number }
+    Write-FakeCall 'Set-Disk' @($Number, ('IsOffline=' + $IsOffline))
+    $s = Read-FakeState
+    foreach ($d in $s.disks) { if ($d.Number -eq $Number) { $d.IsOffline = $IsOffline } }
+    Save-FakeState $s
+  }
+}
+function global:Initialize-Disk {
+  [CmdletBinding()] param([Parameter(ValueFromPipeline = $true)]$InputObject, [string]$PartitionStyle)
+  process {
+    Write-FakeCall 'Initialize-Disk' @($InputObject.Number, $InputObject.Location, $PartitionStyle)
+    if (Assert-FakeOk 'Initialize-Disk' $PSCmdlet) { return }
+    $s = Read-FakeState
+    foreach ($d in $s.disks) { if ($d.Number -eq $InputObject.Number) { $d.PartitionStyle = $PartitionStyle } }
+    Save-FakeState $s
+  }
+}
+function global:New-Partition {
+  [CmdletBinding()] param([Parameter(ValueFromPipeline = $true)]$InputObject, [switch]$UseMaximumSize)
+  process {
+    Write-FakeCall 'New-Partition' @($InputObject.Number, $InputObject.Location)
+    if (Assert-FakeOk 'New-Partition' $PSCmdlet) { return }
+    $s = Read-FakeState
+    foreach ($d in $s.disks) {
+      if ($d.Number -ne $InputObject.Number) { continue }
+      $p = @{ PartitionNumber = @($d.partitions).Count + 1; Guid = '{N' + $d.Number + '}'; Type = 'Basic'; Size = 1073741824; AccessPaths = @('\\?\Volume{n' + $d.Number + '}\') }
+      $d.partitions = @(@($d.partitions) + $p)
+      Save-FakeState $s
+      return ConvertTo-FakePartition $d $p
+    }
+  }
+}
+function global:Wait-FakeRelease([string]$name, [string]$path = '') {
   $s = Read-FakeState
-  foreach ($d in $s.disks) { if ($d.Number -eq $Number) { $d.IsOffline = $IsOffline } }
-  Save-FakeState $s
+  if ($s.hangOn -ne $name -and $s.hangOn -ne ($name + ':' + $path)) { return }
+  for ($i = 0; $i -lt 300 -and -not (Test-Path -LiteralPath ($global:FakeStateFile + '.release')); $i++) { [System.Threading.Thread]::Sleep(100) }
+}
+function global:Format-Volume {
+  [CmdletBinding()] param([Parameter(ValueFromPipeline = $true)]$InputObject, [string]$FileSystem, [string]$NewFileSystemLabel, [switch]$Confirm)
+  process {
+    Write-FakeCall 'Format-Volume' @($InputObject.DiskNumber, $InputObject.PartitionNumber, $FileSystem, $NewFileSystemLabel)
+    Wait-FakeRelease 'Format-Volume'
+    if (Assert-FakeOk 'Format-Volume' $PSCmdlet) { return }
+    [pscustomobject]@{ FileSystem = $FileSystem; FileSystemLabel = $NewFileSystemLabel }
+  }
 }
 function global:Get-Partition {
   [CmdletBinding()] param([object]$DiskNumber, [object]$PartitionNumber)
@@ -246,8 +326,23 @@ function global:diskpart.exe {
   $s = Read-FakeState
   $file = $args[1]
   Write-FakeCall 'diskpart.exe' @((Get-Content -LiteralPath $file) -join ' | ')
-  $global:LASTEXITCODE = $s.diskpartExit
-  $s.diskpartOutput
+  $exit = $s.diskpartExit; $output = $s.diskpartOutput
+  if (@($s.diskpartQueue).Count -gt 0) {
+    $next = @($s.diskpartQueue)[0]
+    $s.diskpartQueue = @(@($s.diskpartQueue) | Select-Object -Skip 1)
+    $exit = [int]$next.exit; $output = $next.output
+  }
+  # A run that succeeds makes the image it creates: a new empty disk, shown while the image is attached.
+  $created = [regex]::Match(((Get-Content -LiteralPath $file) -join [char]10), 'create vdisk file="([^"]+)"')
+  if ($exit -eq 0 -and $created.Success -and -not $s.images.ContainsKey($created.Groups[1].Value)) {
+    $number = 10; foreach ($d in $s.disks) { if ($d.Number -ge $number) { $number = $d.Number + 1 } }
+    $s.images[$created.Groups[1].Value] = $number
+    $s.disks = @(@($s.disks) + @{ Number = $number; Guid = '{D' + $number + '}'; Location = $created.Groups[1].Value; IsOffline = $false; partitions = @(); PartitionStyle = 'RAW' })
+  }
+  if ($exit -eq 0 -and $created.Success -and -not (Test-Path -LiteralPath $created.Groups[1].Value)) { Set-Content -LiteralPath $created.Groups[1].Value -Value 'new image' }
+  Save-FakeState $s
+  $global:LASTEXITCODE = $exit
+  $output
 }
 function global:Add-Type {
   [CmdletBinding()] param([string]$TypeDefinition)
@@ -259,7 +354,7 @@ function global:Get-FakeAttributes([string]$path) {
   if ($s.staleMountPoints.ContainsKey($path + '\')) { return [System.IO.FileAttributes]::ReparsePoint -bor [System.IO.FileAttributes]::Directory }
   return [System.IO.File]::GetAttributes($path)
 }
-function global:Start-Sleep { [CmdletBinding()] param([int]$Milliseconds, [int]$Seconds) }
+function global:Start-Sleep { [CmdletBinding()] param([int]$Milliseconds, [int]$Seconds) if ($Seconds -gt 0) { Write-FakeCall 'Start-Sleep' @($Seconds) } }
 class AtomicMountPoint {
   static [string] VolumeAt([string]$folder) {
     $s = Get-Content -Raw -LiteralPath $global:FakeStateFile | ConvertFrom-Json -AsHashtable
@@ -312,6 +407,21 @@ class AtomicWorktreeVolume {
     return @($s.holders)
   }
 }
+class FakeFileHandle {
+  [string]$Path
+  [string]$Id
+  FakeFileHandle([string]$path, [string]$id) { $this.Path = $path; $this.Id = $id }
+  [void] Dispose() { }
+}
+class AtomicFileIdentity {
+  static [FakeFileHandle] Open([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { throw ('The system cannot find the file specified: ' + $path) }
+    $s = Get-Content -Raw -LiteralPath $global:FakeStateFile | ConvertFrom-Json -AsHashtable
+    $id = if ($s.fileIds.ContainsKey($path)) { $s.fileIds[$path] } else { 'id:' + $path }
+    return [FakeFileHandle]::new($path, $id)
+  }
+  static [string] Of([FakeFileHandle]$handle) { return $handle.Id }
+}
 class FakeVolumeLock {
   [string]$Volume
   FakeVolumeLock([string]$volume) { $this.Volume = $volume }
@@ -340,6 +450,7 @@ export const pwshExecutable: string | undefined = (() => {
 /** What the stand-in answers in place of Windows: the Administrator check, the SID, and a folder's attributes. */
 const SCRIPT_REWRITES: readonly (readonly [string, string])[] = [
 	[ADMIN_CHECK, "((Read-FakeState).admin)"],
+	["(Join-Path ([Environment]::SystemDirectory) 'diskpart.exe')", "'diskpart.exe'"],
 	[CURRENT_SID, `'${STAND_IN_SID}'`],
 	["[System.IO.File]::GetAttributes(", "(Get-FakeAttributes "],
 ];
@@ -431,8 +542,8 @@ export function createWindowsStorageStandIn(model: WindowsStorageModel = emptyMo
 
 /**
  * Puts a `powershell.exe` on PATH (off Windows) that runs the script the code passes to `-Command` with PowerShell 7
- * against `standIn`'s model, and logs each run as a call to `powershell.exe`. Returns the function that takes it off
- * PATH again.
+ * against `standIn`'s model, and logs each run as a call to `powershell.exe`. Stopping it stops PowerShell with it, as
+ * stopping `powershell.exe` does on Windows. Returns the function that takes it off PATH again.
  */
 export function installPowerShellShim(standIn: WindowsStorageStandIn): () => void {
 	if (pwshExecutable === undefined) throw new Error("PowerShell 7 (pwsh) is not on PATH");
@@ -443,16 +554,18 @@ export function installPowerShellShim(standIn: WindowsStorageStandIn): () => voi
 	writeFileSync(
 		shimScript,
 		[
-			'import { spawnSync } from "node:child_process";',
+			'import { spawn } from "node:child_process";',
 			'import { appendFileSync } from "node:fs";',
 			"const args = process.argv.slice(2);",
 			`appendFileSync(${JSON.stringify(standIn.logFile)}, "powershell.exe\\n");`,
 			'const script = args[args.indexOf("-Command") + 1];',
 			`const rewrites = ${JSON.stringify(SCRIPT_REWRITES)};`,
 			"const patched = rewrites.reduce((text, [from, to]) => text.replaceAll(from, to), script);",
-			`const res = spawnSync(${JSON.stringify(pwshExecutable)}, ["-NoProfile", "-NonInteractive", "-Command", \`. '${standIn.preludeFile}'; \${patched}\`], { stdio: "inherit", env: { ...process.env, ...${JSON.stringify(standIn.env)} }, timeout: ${POWERSHELL_RUN_TIMEOUT_MS} });`,
-			`if (res.error) { process.stderr.write("PowerShell 7 didn't finish the script within ${POWERSHELL_RUN_TIMEOUT_MS / 1000} s or couldn't start: " + res.error.message + "\\n"); process.exit(1); }`,
-			"process.exit(res.status ?? 1);",
+			`const child = spawn(${JSON.stringify(pwshExecutable)}, ["-NoProfile", "-NonInteractive", "-Command", \`. '${standIn.preludeFile}'; \${patched}\`], { stdio: "inherit", env: { ...process.env, ...${JSON.stringify(standIn.env)} } });`,
+			`const timer = setTimeout(() => { process.stderr.write("PowerShell 7 didn't finish the script within ${POWERSHELL_RUN_TIMEOUT_MS / 1000} s\\n"); child.kill("SIGKILL"); }, ${POWERSHELL_RUN_TIMEOUT_MS});`,
+			'for (const name of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(name, () => { child.kill("SIGKILL"); process.exit(1); });',
+			'child.on("error", (error) => { process.stderr.write("PowerShell 7 couldn\'t start: " + error.message + "\\n"); process.exit(1); });',
+			'child.on("exit", (code) => { clearTimeout(timer); process.exit(code ?? 1); });',
 		].join("\n"),
 	);
 	writeFileSync(shim, `#!/bin/sh\nexec node "${shimScript}" "$@"\n`);
