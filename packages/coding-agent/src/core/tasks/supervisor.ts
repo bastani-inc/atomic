@@ -1233,9 +1233,11 @@ const NEWS_CHECK_INTERVAL_MS = 1_000;
 /**
  * The least time between two drains a wake starts. Each drain that finds events copies the owner's task list and runs
  * every consumer's reconciliation over it, so under a swarm's steady stream of events a drain per wake cost the engine
- * thread in proportion to tasks times events (#7111); spaced drains take the events in batches instead.
+ * thread in proportion to tasks times events (#7111); spaced drains take the events in batches instead. At 50 ms, the
+ * drains of 100 busy subagents' owners still took a tenth of the engine thread, mostly in what each drain costs however
+ * few events it carries; a lone event after a quiet spell still drains at once.
  */
-const WAKE_DRAIN_SPACING_MS = 50;
+const WAKE_DRAIN_SPACING_MS = 200;
 /** How often an owner's own reconciliation looks at every record, besides the records each drain's events name. */
 const FULL_RECONCILE_INTERVAL_MS = 1_000;
 /**
