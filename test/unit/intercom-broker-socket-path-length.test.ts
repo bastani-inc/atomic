@@ -166,7 +166,7 @@ unixOnly("a per-user socket path at the limit is used, and one past it moves und
 
 	assert.equal(Buffer.byteLength(atLimit), maxUnixSocketPathBytes("linux"));
 	assert.equal(dirname(atLimit), join(fitting, `atomic-intercom-${process.getuid?.()}`));
-	assert.equal(dirname(pastLimit), join("/tmp", `atomic-intercom-${process.getuid?.()}`));
+	assert.equal(dirname(pastLimit), join(realpathSync("/tmp"), `atomic-intercom-${process.getuid?.()}`));
 	assert.equal(basename(pastLimit), basename(atLimit), "named after the same agent directory");
 	const directory = lstatSync(dirname(pastLimit));
 	assert.deepEqual(
@@ -366,7 +366,7 @@ unixOnly(
 			await waitUntilAnswering(broker, socketPath, stderr);
 			const session = await connectFrom(agentDir, directories, "pool-session");
 
-			assert.equal(dirname(socketPath), join("/tmp", `atomic-intercom-${process.getuid?.()}`));
+			assert.equal(dirname(socketPath), join(realpathSync("/tmp"), `atomic-intercom-${process.getuid?.()}`));
 			assert.ok(Buffer.byteLength(socketPath) <= maxUnixSocketPathBytes(process.platform), socketPath);
 			assert.equal(session.isConnected(), true);
 			assert.equal(broker.exitCode, null, "the broker must stay up");
@@ -772,7 +772,7 @@ unixOnly(
 			const relTmpAsync = await withDirectoriesAsync({ XDG_RUNTIME_DIR: undefined, TMPDIR: "reltmp" }, () =>
 				chooseBrokerSocketPathAsync(process.platform, agentDir),
 			);
-			assert.equal(dirname(relTmpSync), join("/tmp", expectedUidDir));
+			assert.equal(dirname(relTmpSync), join(realpathSync("/tmp"), expectedUidDir));
 			assert.equal(relTmpAsync, relTmpSync);
 			assert.equal(existsSync(join(scratchCwd, "reltmp")), false, "must not create relative TMPDIR in cwd");
 
@@ -814,7 +814,7 @@ unixOnly(
 	"a custom TMPDIR whose folder is group-writable without sticky, missing, or read-only falls back to /tmp without creating inside it",
 	async () => {
 		const agentDir = agentDirWithSocketPathBytes(maxUnixSocketPathBytes(process.platform) + 20);
-		const expectedTmpDir = join("/tmp", `atomic-intercom-${process.getuid?.()}`);
+		const expectedTmpDir = join(realpathSync("/tmp"), `atomic-intercom-${process.getuid?.()}`);
 
 		const groupWritable = tempDir("5040-0775-");
 		chmodSync(groupWritable, 0o775);
@@ -957,3 +957,126 @@ linuxOnly("a recorded socket path longer than the platform limit is ignored", as
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 	}
 });
+
+unixOnly(
+	"a writable non-sticky ancestor above an otherwise valid 0700 parent is refused for XDG_RUNTIME_DIR, skipped for custom TMPDIR, and ignored in broker.sock.path",
+	async () => {
+		const agentDir = agentDirWithSocketPathBytes(maxUnixSocketPathBytes(process.platform) + 20);
+		makeDirectorySync(getIntercomDirPath(agentDir), { recursive: true });
+		const uidDir = `atomic-intercom-${process.getuid?.()}`;
+		const expectedTmpDir = join(realpathSync("/tmp"), uidDir);
+
+		const ancestor = tempDir("5040-anc-");
+		const safeChild = join(ancestor, "safe-parent");
+		makeDirectorySync(safeChild, { recursive: true });
+		chmodSync(safeChild, 0o700);
+
+		try {
+			// Start with a valid ancestor so we can bind a real socket under safeChild for the record-reuse check.
+			chmodSync(ancestor, 0o700);
+			const recordedSocket = withDirectories({ XDG_RUNTIME_DIR: safeChild, TMPDIR: safeChild }, () =>
+				chooseBrokerSocketPath(process.platform, agentDir),
+			);
+			const server = await listen(recordedSocket);
+			try {
+				recordBrokerSocketPath(recordedSocket, agentDir);
+				assert.equal(getBrokerSocketPath(process.platform, agentDir), recordedSocket);
+
+				for (const badMode of [0o777, 0o775]) {
+					chmodSync(ancestor, badMode);
+					const refusal = (error: Error) =>
+						error.message.includes(`its ancestor ${ancestor}`) && error.message.includes("sticky");
+
+					assert.throws(
+						() =>
+							withDirectories({ XDG_RUNTIME_DIR: safeChild, TMPDIR: safeChild }, () =>
+								chooseBrokerSocketPath(process.platform, agentDir),
+							),
+						refusal,
+						`XDG_RUNTIME_DIR under mode ${badMode.toString(8)} ancestor must refuse`,
+					);
+					await assert.rejects(
+						() =>
+							withDirectoriesAsync({ XDG_RUNTIME_DIR: safeChild, TMPDIR: safeChild }, () =>
+								chooseBrokerSocketPathAsync(process.platform, agentDir),
+							),
+						refusal,
+						`async XDG_RUNTIME_DIR under mode ${badMode.toString(8)} ancestor must refuse`,
+					);
+
+					// Custom TMPDIR under a writable non-sticky ancestor skips to resolved /tmp without touching safeChild2.
+					const safeChild2 = join(ancestor, `safe-tmp-${badMode.toString(8)}`);
+					makeDirectorySync(safeChild2, { recursive: true });
+					chmodSync(safeChild2, 0o700);
+					const tmpDirs: ProcessDirectories = { XDG_RUNTIME_DIR: undefined, TMPDIR: safeChild2 };
+					const fallbackSync = withDirectories(tmpDirs, () => chooseBrokerSocketPath(process.platform, agentDir));
+					const fallbackAsync = await withDirectoriesAsync(tmpDirs, () =>
+						chooseBrokerSocketPathAsync(process.platform, agentDir),
+					);
+					assert.equal(dirname(fallbackSync), expectedTmpDir);
+					assert.equal(fallbackAsync, fallbackSync);
+					assert.equal(
+						existsSync(join(safeChild2, uidDir)),
+						false,
+						"must not create inside TMPDIR with unsafe ancestor",
+					);
+
+					// Recorded socket under an unsafe ancestor is ignored by getBrokerSocketPath(Async).
+					const safeFallback = tempDir("5040-clean-fb-");
+					chmodSync(safeFallback, 0o700);
+					const cleanDirs: ProcessDirectories = { XDG_RUNTIME_DIR: safeFallback, TMPDIR: safeFallback };
+					const recSync = withDirectories(cleanDirs, () => getBrokerSocketPath(process.platform, agentDir));
+					const recAsync = await withDirectoriesAsync(cleanDirs, () =>
+						getBrokerSocketPathAsync(process.platform, agentDir),
+					);
+					assert.equal(dirname(recSync), join(safeFallback, uidDir), "unsafe-ancestor record must be ignored");
+					assert.equal(recAsync, recSync);
+				}
+			} finally {
+				await new Promise<void>((resolve) => server.close(() => resolve()));
+			}
+		} finally {
+			chmodSync(ancestor, 0o700);
+		}
+	},
+);
+
+unixOnly(
+	"a symlinked runtime directory resolves to its real path for binding and recording, and a symlinked path in broker.sock.path is ignored",
+	async () => {
+		const agentDir = agentDirWithSocketPathBytes(maxUnixSocketPathBytes(process.platform) + 20);
+		makeDirectorySync(getIntercomDirPath(agentDir), { recursive: true });
+		const uidDir = `atomic-intercom-${process.getuid?.()}`;
+
+		const realTarget = tempDir("5040-real-");
+		chmodSync(realTarget, 0o700);
+		const linkHolder = tempDir("5040-link-holder-");
+		chmodSync(linkHolder, 0o700);
+		const alias = join(linkHolder, "rt-link");
+		symlinkSync(realTarget, alias);
+
+		const dirs: ProcessDirectories = { XDG_RUNTIME_DIR: alias, TMPDIR: alias };
+		const syncPath = withDirectories(dirs, () => chooseBrokerSocketPath(process.platform, agentDir));
+		const asyncPath = await withDirectoriesAsync(dirs, () => chooseBrokerSocketPathAsync(process.platform, agentDir));
+		assert.equal(dirname(syncPath), join(realTarget, uidDir), "must bind and return the resolved real path");
+		assert.equal(asyncPath, syncPath);
+
+		const server = await listen(syncPath);
+		try {
+			// A recorded path that uses the symlink alias instead of the real path must be ignored.
+			const symlinkedRecord = join(alias, uidDir, basename(syncPath));
+			recordBrokerSocketPath(symlinkedRecord, agentDir);
+			const otherSafe = tempDir("5040-other-safe-");
+			chmodSync(otherSafe, 0o700);
+			const otherDirs: ProcessDirectories = { XDG_RUNTIME_DIR: otherSafe, TMPDIR: otherSafe };
+			const syncResolved = withDirectories(otherDirs, () => getBrokerSocketPath(process.platform, agentDir));
+			const asyncResolved = await withDirectoriesAsync(otherDirs, () =>
+				getBrokerSocketPathAsync(process.platform, agentDir),
+			);
+			assert.equal(dirname(syncResolved), join(otherSafe, uidDir), "symlinked broker.sock.path must be ignored");
+			assert.equal(asyncResolved, syncResolved);
+		} finally {
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
+	},
+);

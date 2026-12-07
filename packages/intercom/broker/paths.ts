@@ -1,6 +1,6 @@
 import { createHash } from "crypto";
-import { type BigIntStats, lstatSync, mkdirSync, readFileSync, renameSync, type Stats, statSync, writeFileSync } from "fs";
-import { lstat, mkdir, readFile, stat } from "node:fs/promises";
+import { type BigIntStats, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, type Stats, writeFileSync } from "fs";
+import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
 import { homedir, tmpdir } from "os";
 import { basename, dirname, isAbsolute, join, resolve } from "path";
 
@@ -200,11 +200,6 @@ function inspectPrivateDirectoryStats(
   return undefined;
 }
 
-/**
- * Why the folder holding a per-user socket directory could let another user replace that directory, or undefined: it must
- * belong to root or this user, and if its group or every user can write to it, it must be sticky, as /tmp is. The folder
- * is read through a link, so macOS's /tmp, a link to /private/tmp, is checked as the folder it names.
- */
 function inspectSocketParentStats(stats: Stats | BigIntStats, uid: number | undefined): string | undefined {
   if (!stats.isDirectory()) return "it is not a directory";
   if (stats.uid !== 0 && stats.uid !== uid) return `it is owned by uid ${stats.uid}, not root or ${uid}`;
@@ -215,26 +210,46 @@ function inspectSocketParentStats(stats: Stats | BigIntStats, uid: number | unde
   return undefined;
 }
 
-function socketParentProblem(parent: string, uid: number | undefined): string | undefined {
-  let parentStats: Stats;
-  try {
-    parentStats = statSync(parent);
-  } catch {
-    return `its folder ${parent} cannot be read`;
+function socketPathAncestors(directory: string): string[] {
+  const ancestors: string[] = [];
+  let current = directory;
+  for (;;) {
+    ancestors.push(current);
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
   }
-  const parentProblem = inspectSocketParentStats(parentStats, uid);
-  return parentProblem === undefined ? undefined : `its folder ${parent}: ${parentProblem}`;
+  return ancestors;
 }
 
-async function socketParentProblemAsync(parent: string, uid: number | undefined): Promise<string | undefined> {
-  let parentStats: Stats;
-  try {
-    parentStats = await stat(parent);
-  } catch {
-    return `its folder ${parent} cannot be read`;
+function socketParentChainProblem(parent: string, uid: number | undefined): string | undefined {
+  for (const current of socketPathAncestors(parent)) {
+    const label = current === parent ? `its folder ${current}` : `its ancestor ${current}`;
+    let stats: Stats;
+    try {
+      stats = lstatSync(current);
+    } catch {
+      return `${label} cannot be read`;
+    }
+    const problem = inspectSocketParentStats(stats, uid);
+    if (problem !== undefined) return `${label}: ${problem}`;
   }
-  const parentProblem = inspectSocketParentStats(parentStats, uid);
-  return parentProblem === undefined ? undefined : `its folder ${parent}: ${parentProblem}`;
+  return undefined;
+}
+
+async function socketParentChainProblemAsync(parent: string, uid: number | undefined): Promise<string | undefined> {
+  for (const current of socketPathAncestors(parent)) {
+    const label = current === parent ? `its folder ${current}` : `its ancestor ${current}`;
+    let stats: Stats;
+    try {
+      stats = await lstat(current);
+    } catch {
+      return `${label} cannot be read`;
+    }
+    const problem = inspectSocketParentStats(stats, uid);
+    if (problem !== undefined) return `${label}: ${problem}`;
+  }
+  return undefined;
 }
 
 function privateDirectoryProblem(directory: string, uid: number | undefined): string | undefined {
@@ -246,7 +261,7 @@ function privateDirectoryProblem(directory: string, uid: number | undefined): st
   }
   const problem = inspectPrivateDirectoryStats(stats, uid);
   if (problem !== undefined) return problem;
-  return socketParentProblem(dirname(directory), uid);
+  return socketParentChainProblem(dirname(directory), uid);
 }
 
 async function privateDirectoryProblemAsync(directory: string, uid: number | undefined): Promise<string | undefined> {
@@ -258,33 +273,37 @@ async function privateDirectoryProblemAsync(directory: string, uid: number | und
   }
   const problem = inspectPrivateDirectoryStats(stats, uid);
   if (problem !== undefined) return problem;
-  return socketParentProblemAsync(dirname(directory), uid);
+  return socketParentChainProblemAsync(dirname(directory), uid);
 }
 
-interface SocketPathCandidate {
-  readonly path: string;
+interface SocketBaseCandidate {
+  readonly base: string;
   readonly skipIfParentUnusable: boolean;
+}
+
+interface ResolvedSocketBase {
+  readonly resolved: string;
+  readonly existingAncestor: string;
+  readonly existed: boolean;
 }
 
 function absoluteDirectory(value: string | undefined): string | undefined {
   return typeof value === "string" && isAbsolute(value) ? value : undefined;
 }
 
-function isReadOnlyMkdirError(error: unknown): boolean {
+function isSkippableCustomTempMkdirError(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
-  return code === "EACCES" || code === "EROFS";
+  return code === "EACCES" || code === "EROFS" || code === "ENOENT";
 }
 
-function privateSocketPathCandidates(agentDir: string): SocketPathCandidate[] {
-  const uid = process.getuid?.();
-  const name = `${agentDirDigest(agentDir)}.sock`;
-  const candidates: SocketPathCandidate[] = [];
+function privateSocketBaseCandidates(): SocketBaseCandidate[] {
+  const candidates: SocketBaseCandidate[] = [];
   const seen = new Set<string>();
   const add = (base: string, skipIfParentUnusable: boolean) => {
-    const candidate = join(base, `atomic-intercom-${uid}`, name);
-    if (seen.has(candidate)) return;
-    seen.add(candidate);
-    candidates.push({ path: candidate, skipIfParentUnusable });
+    const normalized = resolve(base);
+    if (seen.has(normalized)) return;
+    seen.add(normalized);
+    candidates.push({ base: normalized, skipIfParentUnusable });
   };
   const xdg = absoluteDirectory(process.env.XDG_RUNTIME_DIR);
   if (xdg !== undefined) {
@@ -299,6 +318,74 @@ function privateSocketPathCandidates(agentDir: string): SocketPathCandidate[] {
   return candidates;
 }
 
+function resolveSocketBase(
+  candidate: SocketBaseCandidate,
+  uid: number | undefined,
+): ResolvedSocketBase | undefined {
+  try {
+    const resolved = realpathSync(candidate.base);
+    return { resolved, existingAncestor: resolved, existed: true };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (candidate.skipIfParentUnusable) return undefined;
+    if (code !== "ENOENT") {
+      throw socketDirectoryCreateError(join(candidate.base, `atomic-intercom-${uid}`), uid, error);
+    }
+  }
+  const missing: string[] = [];
+  let current = candidate.base;
+  for (;;) {
+    missing.unshift(basename(current));
+    const parent = dirname(current);
+    if (parent === current) {
+      return { resolved: candidate.base, existingAncestor: current, existed: false };
+    }
+    current = parent;
+    try {
+      const realAncestor = realpathSync(current);
+      return { resolved: join(realAncestor, ...missing), existingAncestor: realAncestor, existed: false };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
+        throw socketDirectoryCreateError(join(candidate.base, `atomic-intercom-${uid}`), uid, error);
+      }
+    }
+  }
+}
+
+async function resolveSocketBaseAsync(
+  candidate: SocketBaseCandidate,
+  uid: number | undefined,
+): Promise<ResolvedSocketBase | undefined> {
+  try {
+    const resolved = await realpath(candidate.base);
+    return { resolved, existingAncestor: resolved, existed: true };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (candidate.skipIfParentUnusable) return undefined;
+    if (code !== "ENOENT") {
+      throw socketDirectoryCreateError(join(candidate.base, `atomic-intercom-${uid}`), uid, error);
+    }
+  }
+  const missing: string[] = [];
+  let current = candidate.base;
+  for (;;) {
+    missing.unshift(basename(current));
+    const parent = dirname(current);
+    if (parent === current) {
+      return { resolved: candidate.base, existingAncestor: current, existed: false };
+    }
+    current = parent;
+    try {
+      const realAncestor = await realpath(current);
+      return { resolved: join(realAncestor, ...missing), existingAncestor: realAncestor, existed: false };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
+        throw socketDirectoryCreateError(join(candidate.base, `atomic-intercom-${uid}`), uid, error);
+      }
+    }
+  }
+}
+
 function socketDirectoryCreateError(directory: string, uid: number | undefined, error: unknown): Error {
   return new Error(
     `Intercom cannot make the broker socket directory ${directory} (uid ${uid}): ${(error as Error).message}. Set XDG_RUNTIME_DIR to a writable, owner-only (0700) directory or shorten ATOMIC_CODING_AGENT_DIR.`,
@@ -311,42 +398,86 @@ function socketDirectoryRefusalError(directory: string, problem: string): Error 
   );
 }
 
-function prepareSocketCandidate(candidate: SocketPathCandidate): boolean {
+function prepareSocketCandidate(
+  candidate: SocketBaseCandidate,
+  platform: NodeJS.Platform,
+  name: string,
+  triedPaths: string[],
+): string | undefined {
   const uid = process.getuid?.();
-  const directory = dirname(candidate.path);
-  if (candidate.skipIfParentUnusable && socketParentProblem(dirname(directory), uid) !== undefined) {
-    return false;
+  const resolvedBase = resolveSocketBase(candidate, uid);
+  if (resolvedBase === undefined) return undefined;
+  const leafDir = join(resolvedBase.resolved, `atomic-intercom-${uid}`);
+  const socketPath = join(leafDir, name);
+  triedPaths.push(socketPath);
+  if (!fitsUnixSocketPath(socketPath, platform)) return undefined;
+
+  const ancestorProblem = socketParentChainProblem(resolvedBase.existingAncestor, uid);
+  if (ancestorProblem !== undefined) {
+    if (candidate.skipIfParentUnusable) return undefined;
+    throw socketDirectoryRefusalError(leafDir, ancestorProblem);
   }
+
   try {
-    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    if (resolvedBase.existed) {
+      mkdirSync(leafDir, { mode: 0o700 });
+    } else {
+      mkdirSync(leafDir, { recursive: true, mode: 0o700 });
+    }
   } catch (error) {
-    if (candidate.skipIfParentUnusable && isReadOnlyMkdirError(error)) return false;
-    throw socketDirectoryCreateError(directory, uid, error);
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== "EEXIST") {
+      if (candidate.skipIfParentUnusable && isSkippableCustomTempMkdirError(error)) return undefined;
+      throw socketDirectoryCreateError(leafDir, uid, error);
+    }
   }
-  const problem = privateDirectoryProblem(directory, uid);
+
+  const problem = privateDirectoryProblem(leafDir, uid);
   if (problem !== undefined) {
-    throw socketDirectoryRefusalError(directory, problem);
+    throw socketDirectoryRefusalError(leafDir, problem);
   }
-  return true;
+  return socketPath;
 }
 
-async function prepareSocketCandidateAsync(candidate: SocketPathCandidate): Promise<boolean> {
+async function prepareSocketCandidateAsync(
+  candidate: SocketBaseCandidate,
+  platform: NodeJS.Platform,
+  name: string,
+  triedPaths: string[],
+): Promise<string | undefined> {
   const uid = process.getuid?.();
-  const directory = dirname(candidate.path);
-  if (candidate.skipIfParentUnusable && (await socketParentProblemAsync(dirname(directory), uid)) !== undefined) {
-    return false;
+  const resolvedBase = await resolveSocketBaseAsync(candidate, uid);
+  if (resolvedBase === undefined) return undefined;
+  const leafDir = join(resolvedBase.resolved, `atomic-intercom-${uid}`);
+  const socketPath = join(leafDir, name);
+  triedPaths.push(socketPath);
+  if (!fitsUnixSocketPath(socketPath, platform)) return undefined;
+
+  const ancestorProblem = await socketParentChainProblemAsync(resolvedBase.existingAncestor, uid);
+  if (ancestorProblem !== undefined) {
+    if (candidate.skipIfParentUnusable) return undefined;
+    throw socketDirectoryRefusalError(leafDir, ancestorProblem);
   }
+
   try {
-    await mkdir(directory, { recursive: true, mode: 0o700 });
+    if (resolvedBase.existed) {
+      await mkdir(leafDir, { mode: 0o700 });
+    } else {
+      await mkdir(leafDir, { recursive: true, mode: 0o700 });
+    }
   } catch (error) {
-    if (candidate.skipIfParentUnusable && isReadOnlyMkdirError(error)) return false;
-    throw socketDirectoryCreateError(directory, uid, error);
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== "EEXIST") {
+      if (candidate.skipIfParentUnusable && isSkippableCustomTempMkdirError(error)) return undefined;
+      throw socketDirectoryCreateError(leafDir, uid, error);
+    }
   }
-  const problem = await privateDirectoryProblemAsync(directory, uid);
+
+  const problem = await privateDirectoryProblemAsync(leafDir, uid);
   if (problem !== undefined) {
-    throw socketDirectoryRefusalError(directory, problem);
+    throw socketDirectoryRefusalError(leafDir, problem);
   }
-  return true;
+  return socketPath;
 }
 
 function inDirectorySocketPath(agentDir: string): string {
@@ -424,8 +555,8 @@ async function recordedSocketPathAsync(agentDir: string, platform: NodeJS.Platfo
   }
 }
 
-function socketPathLengthError(platform: NodeJS.Platform, agentDir: string, candidates: SocketPathCandidate[]): Error {
-  const paths = [absoluteSocketPath(inDirectorySocketPath(agentDir)), ...candidates.map((c) => c.path)].join(", ");
+function socketPathLengthError(platform: NodeJS.Platform, agentDir: string, triedPaths: readonly string[]): Error {
+  const paths = [...new Set([absoluteSocketPath(inDirectorySocketPath(agentDir)), ...triedPaths])].join(", ");
   const sources = `uid ${process.getuid?.()}, XDG_RUNTIME_DIR=${process.env.XDG_RUNTIME_DIR ?? "(unset)"}, temp directory ${tmpdir()}`;
   return new Error(
     `Intercom broker socket paths ${paths} are all longer than the ${maxUnixSocketPathBytes(platform)} bytes a Unix socket path allows (${sources}). Set ATOMIC_CODING_AGENT_DIR or XDG_RUNTIME_DIR to a shorter directory.`,
@@ -438,12 +569,13 @@ export function chooseBrokerSocketPath(
 ): string {
   const direct = directBrokerSocketPath(platform, agentDir);
   if (direct !== undefined) return direct;
-  const candidates = privateSocketPathCandidates(agentDir);
-  const fitting = candidates.filter((candidate) => fitsUnixSocketPath(candidate.path, platform));
-  for (const candidate of fitting) {
-    if (prepareSocketCandidate(candidate)) return candidate.path;
+  const name = `${agentDirDigest(agentDir)}.sock`;
+  const triedPaths: string[] = [];
+  for (const candidate of privateSocketBaseCandidates()) {
+    const chosen = prepareSocketCandidate(candidate, platform, name, triedPaths);
+    if (chosen !== undefined) return chosen;
   }
-  throw socketPathLengthError(platform, agentDir, candidates);
+  throw socketPathLengthError(platform, agentDir, triedPaths);
 }
 
 export async function chooseBrokerSocketPathAsync(
@@ -452,12 +584,13 @@ export async function chooseBrokerSocketPathAsync(
 ): Promise<string> {
   const direct = directBrokerSocketPath(platform, agentDir);
   if (direct !== undefined) return direct;
-  const candidates = privateSocketPathCandidates(agentDir);
-  const fitting = candidates.filter((candidate) => fitsUnixSocketPath(candidate.path, platform));
-  for (const candidate of fitting) {
-    if (await prepareSocketCandidateAsync(candidate)) return candidate.path;
+  const name = `${agentDirDigest(agentDir)}.sock`;
+  const triedPaths: string[] = [];
+  for (const candidate of privateSocketBaseCandidates()) {
+    const chosen = await prepareSocketCandidateAsync(candidate, platform, name, triedPaths);
+    if (chosen !== undefined) return chosen;
   }
-  throw socketPathLengthError(platform, agentDir, candidates);
+  throw socketPathLengthError(platform, agentDir, triedPaths);
 }
 
 export function getBrokerSocketPath(

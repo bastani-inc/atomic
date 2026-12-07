@@ -468,7 +468,7 @@ The broker manages its own startup, reconnection, and delivery guarantees:
 Intercom stores runtime files in `~/.atomic/agent/intercom/`. Setting [`ATOMIC_CODING_AGENT_DIR`](https://docs.bastani.ai/environment-variables) (or legacy `PI_CODING_AGENT_DIR` when unset) relocates this directory. The main files for inspection and troubleshooting are:
 
 - `config.json`: User configuration.
-- `broker.sock`: Unix domain socket on macOS and Linux (Windows uses a named pipe). If the path exceeds the platform socket length limit, the broker creates an owner-only (`0700`) socket directory under an absolute `$XDG_RUNTIME_DIR`, else under an absolute temp directory whose folder meets the ownership and sticky-bit checks, else under `/tmp`, and records the socket path in `broker.sock.path`.
+- `broker.sock`: Unix domain socket on macOS and Linux (Windows uses a named pipe). If the path exceeds the platform socket length limit, the broker resolves an owner-only (`0700`) socket directory under an absolute `$XDG_RUNTIME_DIR`, else under an absolute temp directory whose resolved ancestor chain meets the ownership and sticky-bit checks, else under `/tmp`, and records the resolved socket path in `broker.sock.path`.
 - `broker.log`, `broker.log.previous`, and `broker-watchdog.log`: Diagnostic logs.
 - `delivered-messages.sqlite`, `away-asks.sqlite`, and `ended-child-queue.sqlite`: Local deduplication, held away-ask, and ended-subagent queue stores.
 
