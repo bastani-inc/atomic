@@ -13,7 +13,7 @@ import {
 	clearInteractiveEngineQueue,
 	getInteractiveEngineRemoteCommands,
 } from "../interactive-engine/extension-ui-bridge.ts";
-import { IsolatedInteractiveRuntime } from "../interactive-engine/isolated-runtime.js";
+import { IsolatedInteractiveRuntime, RECEIPT_LOOKUP_TIMEOUT_MS } from "../interactive-engine/isolated-runtime.js";
 import { isRpcRequestAcceptedFailure } from "../rpc/rpc-transport-error.ts";
 import { promptHandle, rewritePromptOwnText } from "./agent-view/agent-drafts.ts";
 import { viewedSteering } from "./agent-view/viewed-submit.ts";
@@ -523,8 +523,7 @@ export function queuedMessagesReturnedNotice(count: number): string {
 	return `${queuedMessagesPhrase(count)} ${count === 1 ? "wasn't" : "weren't"} sent and ${count === 1 ? "is" : "are"} back in the editor`;
 }
 
-/** How long a lost engine's replacement may take to say which of its queued messages it saved. */
-export const RECEIPT_LOOKUP_TIMEOUT_MS = 2_000;
+export { RECEIPT_LOOKUP_TIMEOUT_MS };
 
 /** What `work` resolves with if it does so within `ms`; undefined if it rejects or takes longer. */
 export async function settledWithin<T>(work: Promise<T>, ms: number): Promise<T | undefined> {

@@ -1040,6 +1040,18 @@ export const withForkFileWindow = Symbol("forkFileWindow");
 /** Used only by the owner of a view opened at an explicit file path, not by ordinary directory listings. */
 export const bindSessionFile = Symbol("bindSessionFile");
 
+/** Short-lived internal stores that read a file without taking its lock to write a `.idx` sidecar. */
+const nonPersistingIndexStores = new WeakSet<JsonlSessionStore>();
+
+/**
+ * Prevent `store` from writing `.idx` sidecar files when indexing a session on read, for short-lived lookup readers
+ * that must answer within a tight deadline without waiting on file locks or disk writes.
+ * @internal
+ */
+export function disableJsonlIndexPersistence(store: JsonlSessionStore): void {
+	nonPersistingIndexStores.add(store);
+}
+
 export class JsonlSessionStore implements SessionStore {
 	private selectedFile?: { id: string; path: string };
 
@@ -1167,6 +1179,10 @@ export class JsonlSessionStore implements SessionStore {
 		registerForkScope(this, () => ({ kind: "jsonl", directory: this.directory, exact: this.exactDirectory }));
 		this.lockFs = lockFs;
 		markPreferResumableSupported(this);
+	}
+
+	private persistsIndexes(): boolean {
+		return !nonPersistingIndexStores.has(this);
 	}
 
 	/**
@@ -2956,6 +2972,7 @@ export class JsonlSessionStore implements SessionStore {
 		}
 		const { path, header, stats } = located;
 		const { jsonl } = await this.indexFor(path, header, stats);
+		if (!this.persistsIndexes()) this.indexes.set(path, jsonl);
 		// Indexing reads the file and writes none of it: the stat taken to find it is still the file's.
 		const prior = this.fileStates.get(path);
 		await this.remember(
@@ -3005,7 +3022,7 @@ export class JsonlSessionStore implements SessionStore {
 			jsonl.torn ? jsonl.size : undefined,
 			stats,
 		);
-		if (needsPersist) await this.persistSidecarUnderLock(path, jsonl, stats);
+		if (needsPersist && this.persistsIndexes()) await this.persistSidecarUnderLock(path, jsonl, stats);
 	}
 
 	private async persistSidecarUnderLock(path: string, jsonl: JsonlIndex, stats: BigIntStats): Promise<void> {
@@ -3034,7 +3051,8 @@ export class JsonlSessionStore implements SessionStore {
 		stats: BigIntStats,
 		options?: { readonly handle?: FileHandle; readonly persist?: boolean },
 	): Promise<{ readonly jsonl: JsonlIndex; readonly needsPersist: boolean }> {
-		const persist = options?.persist !== false;
+		const reportTorn = options?.persist !== false;
+		const persist = this.persistsIndexes() && reportTorn;
 		const identity = `${stats.dev}:${stats.ino}`;
 		const headerStamp = JSON.stringify(header);
 		const epoch = fileEpochOf(stats, headerStamp);
@@ -3077,7 +3095,7 @@ export class JsonlSessionStore implements SessionStore {
 				return { jsonl: cached, needsPersist: false };
 			}
 			if (fileSize > cached.size && (await checkCached())) {
-				const grown = await this.catchUp(path, cached, stats, handle, persist);
+				const grown = await this.catchUp(path, cached, stats, handle, reportTorn);
 				if (grown !== undefined) {
 					if (!persist) return { jsonl: grown, needsPersist: true };
 					return { jsonl: await this.keepIndex(path, grown, { handle, writable }), needsPersist: false };
@@ -3091,7 +3109,7 @@ export class JsonlSessionStore implements SessionStore {
 				stats,
 				options?.handle ? { handle: options.handle } : undefined,
 				undefined,
-				false,
+				reportTorn,
 			);
 			return { jsonl: built, needsPersist: true };
 		}

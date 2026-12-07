@@ -212,6 +212,9 @@ export function isNewerEngineSession(curGen: number, curSeq: number, nextGen: nu
 	return nextGen > curGen || (nextGen === curGen && nextSeq > curSeq);
 }
 
+/** How long the host waits for a lost engine's replacement to say which of the lost engine's queued messages it saved. */
+export const RECEIPT_LOOKUP_TIMEOUT_MS = 2_000;
+
 export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 	private readonly client: RpcClient;
 	/** The host session's listeners, which get the engine's events through one ordered subscription. */
@@ -282,6 +285,10 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 	/** The receipt id of the queued user message an event line starts or saves, by its event, as the engine named it. */
 	private readonly queuedMessageIds = new WeakMap<object, string>();
 	private readonly recoveryListeners = new Set<(replaced: boolean) => void>();
+	/** The receipt lookups of a lost engine's queued messages its replacement is answering, tagged by engine generation. */
+	private readonly receiptLookups = new Set<{ readonly generation: number; promise: Promise<unknown> }>();
+	/** Callbacks waking any `startPendingRecoveryRestore` wait immediately on disposal or generation end. */
+	private readonly receiptLookupWaiters = new Set<() => void>();
 	/** Bumped by every authoritative queue_update. */
 	private queueUpdateGeneration = 0;
 	/** Bumped by local thinking mutations and thinking_level_changed events. */
@@ -451,6 +458,7 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 		this.client.onGenerationEnded((event) => {
 			if (this.compactionHold?.generation === event.generation) this.discardHeldHostEvents();
 			this.retiredResourceGenerations.add(event.generation);
+			this.wakeReceiptLookupWaiters();
 			if (event.generation === this.client.getGeneration()) {
 				this.panelCounts = { total: 0, agents: 0, needsInput: 0, shells: 0, subagents: 0 };
 				this.updateResources({});
@@ -1162,16 +1170,23 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 		const empty: SessionRecoveryReport = { replayed: 0, dropped: 0, completions: 0, notices: [] };
 		if (this.disposed) return empty;
 		const generation = this.client.getGeneration();
+		if (!this.isCurrentResourceGeneration(generation)) return empty;
+		// The restore writes the sessions of the subagents it restores, which a receipt lookup of the same recovery may be
+		// reading. A read whose file changes under it waits for those writes, past the time the host waits for its answer,
+		// and the lost messages are then reported as possibly undelivered instead of given back. So the restore starts once
+		// those lookups are answered, or once the host stopped waiting for them.
+		await this.receiptLookupsAnswered(generation);
+		if (this.disposed || !this.isCurrentResourceGeneration(generation)) return empty;
 		try {
 			const report = await this.client.requestInternal<SessionRecoveryReport>({
 				type: "start_pending_recovery_restore",
 				reason,
 			});
-			return this.disposed || generation !== this.client.getGeneration() ? empty : report;
+			return this.disposed || !this.isCurrentResourceGeneration(generation) ? empty : report;
 		} catch (error) {
 			if (
 				this.disposed ||
-				generation !== this.client.getGeneration() ||
+				!this.isCurrentResourceGeneration(generation) ||
 				isRpcTransportFailure(error) ||
 				(error instanceof Error &&
 					(error.message.includes("Unknown command: start_pending_recovery_restore") ||
@@ -1261,7 +1276,73 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 	 * session's store holds (or, with `session`, that session's, such as a subagent's), by their receipts: answers the receipt ids found saved and those provably never saved. A
 	 * message without a receipt (from an engine that keeps none) is in neither.
 	 */
-	async findQueuedMessages(
+	findQueuedMessages(
+		messages: readonly { readonly receipt?: QueuedMessageReceipt }[],
+		session?: { readonly sessionId: string; readonly sessionFile?: string },
+	): Promise<{ readonly saved: ReadonlySet<string>; readonly absent: ReadonlySet<string> }> {
+		const generation = this.client.getGeneration();
+		const entry = { generation, promise: Promise.resolve() as Promise<unknown> };
+		const tracked = this.readQueuedMessages(messages, session).finally(() => {
+			this.receiptLookups.delete(entry);
+		});
+		entry.promise = tracked;
+		this.receiptLookups.add(entry);
+		return tracked;
+	}
+
+	private wakeReceiptLookupWaiters(): void {
+		for (const wake of [...this.receiptLookupWaiters]) wake();
+	}
+
+	/**
+	 * Once the receipt lookups that the listeners of the same recovery start (they run after the one that asks for the
+	 * restore) are answered, or after {@link RECEIPT_LOOKUP_TIMEOUT_MS}, when the host no longer waits for them.
+	 * Ends immediately on disposal or once `generation` is no longer current.
+	 */
+	private async receiptLookupsAnswered(generation: number): Promise<void> {
+		const cancelled = () => this.disposed || !this.isCurrentResourceGeneration(generation);
+		const pendingForGeneration = () =>
+			[...this.receiptLookups].flatMap((entry) => (entry.generation === generation ? [entry.promise] : []));
+		await new Promise<void>((resolve) => {
+			if (cancelled()) {
+				resolve();
+				return;
+			}
+			const finish = () => {
+				clearImmediate(immediate);
+				this.receiptLookupWaiters.delete(finish);
+				resolve();
+			};
+			const immediate = setImmediate(finish);
+			this.receiptLookupWaiters.add(finish);
+		});
+		if (cancelled()) return;
+		let pending = pendingForGeneration();
+		if (pending.length === 0) return;
+		let stopped = false;
+		let bound: ReturnType<typeof setTimeout> | undefined;
+		let wake: (() => void) | undefined;
+		const stop = new Promise<void>((resolve) => {
+			const finish = () => {
+				stopped = true;
+				resolve();
+			};
+			wake = finish;
+			bound = setTimeout(finish, RECEIPT_LOOKUP_TIMEOUT_MS);
+			this.receiptLookupWaiters.add(finish);
+		});
+		try {
+			while (!stopped && !cancelled() && pending.length > 0) {
+				await Promise.race([Promise.allSettled(pending), stop]);
+				pending = pendingForGeneration();
+			}
+		} finally {
+			clearTimeout(bound);
+			if (wake !== undefined) this.receiptLookupWaiters.delete(wake);
+		}
+	}
+
+	private async readQueuedMessages(
 		messages: readonly { readonly receipt?: QueuedMessageReceipt }[],
 		session?: { readonly sessionId: string; readonly sessionFile?: string },
 	): Promise<{ readonly saved: ReadonlySet<string>; readonly absent: ReadonlySet<string> }> {
@@ -1654,6 +1735,7 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 	override dispose(options?: { fromSignal?: boolean }): Promise<void> {
 		if (this.disposePromise) return this.disposePromise;
 		this.disposed = true;
+		this.wakeReceiptLookupWaiters();
 		this.discardHeldHostEvents();
 		this.hostListeners.clear();
 		this.privateMirror = undefined;
