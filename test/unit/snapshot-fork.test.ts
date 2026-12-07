@@ -455,6 +455,21 @@ describe("forking local worktree edits", () => {
 		assert.equal(fromCli.chain, "from-flags");
 	});
 
+	test("refuses to fork local changes onto a chain that already exists, and leaves that chain as it was", async () => {
+		const env = await twoGenerations();
+		writeImageBlock(env.imageA, BLOCK * 8, 0xb8);
+		await assert.rejects(
+			forkSnapshot({ newChain: true, cwd: env.mountA, chain: SOURCE, ...env.common }),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "chain-conflict" &&
+				error.message.startsWith(`Chain "${SOURCE}" already has a live head in storage (generation 2,`) &&
+				error.message.endsWith("newChain refuses to overwrite an existing chain."),
+		);
+		const source = await listSnapshotGenerations({ cwd: env.mountA, chain: SOURCE, ...env.common });
+		assert.equal(source.head?.generation, 2);
+	});
+
 	test("passes on the reason a local fork could not be saved", async () => {
 		const env = await twoGenerations();
 		const { stateDir } = await resolveWorktreeStateDir(env.sandbox.imageDir, env.mountA);
