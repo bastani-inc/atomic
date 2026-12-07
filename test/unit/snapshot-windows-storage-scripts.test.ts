@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { existsSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
@@ -63,6 +64,49 @@ function accessPaths(standIn: WindowsStorageStandIn, disk: number, partition = 2
 	const found = standIn.read().disks.find((d) => d.Number === disk);
 	return found?.partitions.find((p) => p.PartitionNumber === partition)?.AccessPaths ?? [];
 }
+
+pwshTest("the stand-in for Windows' storage commands", () => {
+	test("keeps its model whole for a reader while its PowerShell saves the model again and again", async () => {
+		const standIn = standInWith((model) => {
+			// A model large enough that each save takes a while to write.
+			model.processes = Array.from({ length: 2_000 }, (_, i) => ({
+				ProcessId: 1_000 + i,
+				Name: `p${i}.exe`,
+				ExecutablePath: `C:\\Windows\\p${i}.exe`,
+			}));
+		});
+		const saving = spawn(
+			pwshExecutable!,
+			[
+				"-NoProfile",
+				"-NonInteractive",
+				"-Command",
+				`. '${standIn.preludeFile}'; for ($i = 0; $i -lt 40; $i++) { Save-FakeState (Read-FakeState) }`,
+			],
+			{ env: { ...process.env, ...standIn.env }, stdio: "ignore" },
+		);
+		const done = new Promise<number | null>((resolve) => saving.once("exit", resolve));
+		let exited = false;
+		void done.then(() => {
+			exited = true;
+		});
+		let reads = 0;
+		const broken: string[] = [];
+		while (!exited) {
+			reads += 1;
+			try {
+				standIn.read();
+			} catch (error) {
+				broken.push(error instanceof Error ? error.message : String(error));
+			}
+			await new Promise((resolve) => setImmediate(resolve));
+		}
+		assert.equal(await done, 0);
+		assert.ok(reads > 40, `read the model ${reads} times while it was saved`);
+		assert.deepEqual(broken, []);
+		assert.equal(standIn.read().processes.length, 2_000);
+	}, 120_000);
+});
 
 pwshTest("the Windows script that creates a worktree image", () => {
 	/** A stand-in, the image path asked for, and the new name the image is made under first. */
