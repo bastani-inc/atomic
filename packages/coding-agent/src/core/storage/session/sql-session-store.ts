@@ -862,6 +862,8 @@ export class SqlSessionStore implements SessionStore {
 	private chatStore?: SqlSessionChatRecords;
 	/** The database's reader handle, once a read opened it: see `readerDatabase`. */
 	private reader?: Promise<SqliteDatabase>;
+	/** Whether the database keeps its text as UTF-8, once a raw read asked: see `entryJsonBytes`. */
+	private textUtf8?: Promise<boolean>;
 	/** Each session's writes this store started and has not finished, each settled as its write is: see `writing`. */
 	private readonly unfinishedWrites = new Map<string, Set<Promise<void>>>();
 	/** The writes of `unfinishedWrites` that only append entries: see `readerFor`. */
@@ -3721,6 +3723,9 @@ $grant$`);
 		// this store started before it, or, with `writesAwaited`, every one but the appends started since the reader's
 		// earlier read that waited for them.
 		const database = await this.readerFor(sessionId, query.writesAwaited !== true);
+		// A raw read of a UTF-8 SQLite database takes each entry's JSON as the bytes SQLite stores, so this thread neither
+		// decodes nor encodes it: the bytes go to the reader that parses them, such as a pattern worker.
+		const entryJson = query.raw === true ? await this.entryJsonBytes(database, "e.entry_json") : "e.entry_json";
 		// The session's watermark and the page up to it, in one statement and so one snapshot: a read each, in turn, cost
 		// a search a second round trip for every page it reads (#6560). The session's row, joined to a page that may be
 		// empty, is a row with no entry; no row at all is a session that does not exist. The page reads the session's
@@ -3734,7 +3739,7 @@ $grant$`);
 						forked?: number;
 						last_seq: number | bigint;
 						seq: number | bigint | null;
-						entry_json: string | null;
+						entry_json: string | Uint8Array | null;
 						entry_head: string;
 						chunks: number | bigint;
 						remaining: number | bigint;
@@ -3755,7 +3760,7 @@ $grant$`);
 				FROM sized
 			),
 			page AS (
-				SELECT p.seq, CASE WHEN p.chunks = 0 AND p.raw_bytes <= ? THEN e.entry_json END AS entry_json,
+				SELECT p.seq, CASE WHEN p.chunks = 0 AND p.raw_bytes <= ? THEN ${entryJson} END AS entry_json,
 					substr(e.entry_json, 1, 64) AS entry_head, p.chunks, p.remaining,
 					CASE WHEN p.chunks = 0 AND p.raw_bytes > ? AND substr(e.entry_json, 1, 8) <> '{"type":'
 						THEN ${this.dialect.jsonText("e.entry_json", "type")} END AS entry_type
@@ -3817,9 +3822,12 @@ $grant$`);
 				const rawChunks = await this.readInlineEntryBytes(database, sessionId, seq);
 				entries.push({ seq, entry: STUB_ENTRY, rawChunks });
 			} else if (query.raw === true) {
-				entries.push({ seq, entry: STUB_ENTRY, rawChunks: [rawEntryEncoder.encode(row.entry_json)] });
+				const bytes = typeof row.entry_json === "string" ? rawEntryEncoder.encode(row.entry_json) : row.entry_json;
+				entries.push({ seq, entry: STUB_ENTRY, rawChunks: [bytes] });
 			} else {
-				const parsed = JSON.parse(row.entry_json) as SessionEntry;
+				const parsed = JSON.parse(
+					typeof row.entry_json === "string" ? row.entry_json : Buffer.from(row.entry_json).toString("utf8"),
+				) as SessionEntry;
 				if (!skippedSet?.has(parsed.type)) entries.push({ seq, entry: parsed });
 			}
 		}
@@ -7260,17 +7268,31 @@ $grant$`);
 		}
 	}
 
+	/**
+	 * The column `column` of entry JSON, selected as its UTF-8 bytes where the database stores them so: a SQLite database
+	 * whose text encoding is UTF-8, as it is unless whoever made it chose another. A cast to a BLOB gives the text in the
+	 * database's own encoding, so any other database, and PostgreSQL, gives the text, which the read then encodes.
+	 */
+	private async entryJsonBytes(database: SqliteDatabase, column: string): Promise<string> {
+		if (this.dialect.name !== "sqlite") return column;
+		this.textUtf8 ??= database.get<SqliteRow & { encoding: string }>("PRAGMA encoding").then(
+			(row) => row?.encoding === "UTF-8",
+			(error: unknown) => {
+				this.textUtf8 = undefined;
+				throw error;
+			},
+		);
+		return (await this.textUtf8) ? `CAST(${column} AS BLOB)` : column;
+	}
+
 	/** The JSON bytes of the entry stored whole at view seq `seq`, read outside a transaction on `database`. */
 	private async readInlineEntryBytes(database: SqliteDatabase, sessionId: string, seq: number): Promise<Uint8Array[]> {
-		const sqlite = this.dialect.name === "sqlite";
+		const data = await this.entryJsonBytes(database, "entry_json");
 		const row = await this.outsideTransaction(
 			(tables) => {
 				const view = this.entriesView(tables, sessionId, seq - 1, seq);
 				return database.get<SqliteRow & { data: Uint8Array | string }>(
-					withForkViews(
-						[view],
-						`SELECT ${sqlite ? "CAST(entry_json AS BLOB)" : "entry_json"} AS data FROM ${view.name}`,
-					),
+					withForkViews([view], `SELECT ${data} AS data FROM ${view.name}`),
 					...view.params,
 				);
 			},
