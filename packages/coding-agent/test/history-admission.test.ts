@@ -170,6 +170,35 @@ describe("history searches the process runs at once", () => {
 		await settle();
 	});
 
+	it("keeps the place of a stopped search that doesn't end while as many such searches as the limit are still ending", async () => {
+		const { started, call } = harness();
+		const first = [];
+		for (let index = 0; index < HISTORY_SEARCHES_AT_ONCE; index++) first.push(await call(`stuck-a${index}`));
+		const second = [];
+		for (let index = 0; index < HISTORY_SEARCHES_AT_ONCE; index++) second.push(await call(`stuck-b${index}`));
+		await call("waiting");
+		await settle();
+		// Every first search is stopped and doesn't end: each gives its place to a second one.
+		for (const each of first) void each.stop();
+		await settle();
+		assert.equal(started.filter((each) => each.name.startsWith("stuck-b")).length, HISTORY_SEARCHES_AT_ONCE);
+		// As many as the limit are still ending, so the second ones keep their places when stopped.
+		for (const each of second) void each.stop();
+		await settle();
+		assert.ok(
+			!started.some((each) => each.name === "waiting"),
+			"no place while the limit of searches is still ending",
+		);
+		started.find((each) => each.name === "stuck-b0")!.finish();
+		await settle();
+		assert.ok(
+			started.some((each) => each.name === "waiting"),
+			"a search that ended gave its place back",
+		);
+		for (const each of started) each.finish();
+		await settle();
+	});
+
 	it("frees the place of a search that doesn't end once its time limit is well past", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 		try {

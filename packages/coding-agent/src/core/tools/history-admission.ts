@@ -66,10 +66,20 @@ export function admitHistorySearch(signal: AbortSignal): Promise<() => void> {
 }
 
 /**
+ * The most searches that gave their place back before they ended, because they were stopped or ran far past their
+ * time limit, as one waiting on a store that stopped answering does. While this many are still ending, a search stopped
+ * or overdue keeps its place until it ends, so at most {@link HISTORY_SEARCHES_AT_ONCE} plus this many searches of the
+ * process are ever unfinished.
+ */
+export const HISTORY_SEARCHES_ENDING_AT_MOST = HISTORY_SEARCHES_AT_ONCE;
+let ending = 0;
+
+/**
  * Runs `run` as a history search: once {@link admitHistorySearch} admits it, giving its place back when it ends,
- * however it ends, and also as soon as `signal` aborts or `holdMs` after it started, whether or not it has ended then:
- * a search stuck waiting on a store that stopped answering then holds up no search behind it. A search stopped as its
- * place came, before it could start, doesn't start.
+ * however it ends. It also gives its place back as soon as `signal` aborts or `holdMs` after it started, whether or not
+ * it has ended then, while fewer than {@link HISTORY_SEARCHES_ENDING_AT_MOST} such searches are still ending: a search
+ * stuck waiting on a store that stopped answering then holds up no search behind it. A search stopped as its place
+ * came, before it could start, doesn't start.
  */
 export async function runAsHistorySearch<T>(
 	signal: AbortSignal | undefined,
@@ -78,15 +88,23 @@ export async function runAsHistorySearch<T>(
 ): Promise<T> {
 	const stop = signal ?? new AbortController().signal;
 	const release = await admitHistorySearch(stop);
-	stop.addEventListener("abort", release, { once: true });
-	const overdue = setTimeout(release, holdMs);
+	let endingEarly = false;
+	const giveBackEarly = () => {
+		if (endingEarly || ending >= HISTORY_SEARCHES_ENDING_AT_MOST) return;
+		endingEarly = true;
+		ending++;
+		release();
+	};
+	stop.addEventListener("abort", giveBackEarly, { once: true });
+	const overdue = setTimeout(giveBackEarly, holdMs);
 	overdue.unref?.();
 	try {
 		stop.throwIfAborted();
 		return await run();
 	} finally {
 		clearTimeout(overdue);
-		stop.removeEventListener("abort", release);
+		stop.removeEventListener("abort", giveBackEarly);
+		if (endingEarly) ending--;
 		release();
 	}
 }
