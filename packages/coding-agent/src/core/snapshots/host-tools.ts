@@ -1,6 +1,6 @@
 import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
-import { delimiter, join } from "node:path";
+import { posix, win32 } from "node:path";
 import { type OsRelease, readOsReleaseAsync } from "../../utils/git-install-command.ts";
 import { SnapshotError } from "./types.js";
 
@@ -84,26 +84,66 @@ export async function missingToolsError(commands: readonly string[], cause?: unk
 }
 
 /**
- * The programs in `tools` that aren't an executable file in a folder of the search path in `env`. Without `PATH`,
- * a started program is looked for in `/usr/bin` and `/bin`, so these are searched.
+ * The folders a program named without a folder is looked for in: the absolute folders on PATH, in order, or
+ * /usr/bin and /bin when PATH isn't set (off Windows). An empty or relative entry (`.`, `bin`) names a folder relative
+ * to wherever the program is started, such as a cloned repository, so it is left out.
  */
-export async function missingTools(tools: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<string[]> {
-	const folders = (env.PATH ?? "/usr/bin:/bin").split(delimiter).filter((folder) => folder !== "");
-	const missing: string[] = [];
-	for (const tool of tools) {
-		let found = false;
-		for (const folder of folders) {
-			const candidate = join(folder, tool);
+export function programFolders(
+	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+): string[] {
+	const windows = platform === "win32";
+	// Windows spells the variable Path as often as PATH.
+	const key = windows ? Object.keys(env).find((name) => name.toUpperCase() === "PATH") : "PATH";
+	const value = key === undefined ? undefined : env[key];
+	if (value === undefined) return windows ? [] : ["/usr/bin", "/bin"];
+	const path = windows ? win32 : posix;
+	return value.split(path.delimiter).filter((folder) => folder !== "" && path.isAbsolute(folder));
+}
+
+/**
+ * Windows PowerShell, by its place in Windows' own folder, as icacls is run: never a `powershell.exe` in the folder a
+ * program is started in, which Windows looks in before PATH, or in a folder on PATH.
+ */
+export function windowsPowerShell(env: NodeJS.ProcessEnv = process.env): string {
+	const root = Object.entries(env).find(([name]) => name.toUpperCase() === "SYSTEMROOT")?.[1] ?? "C:\\Windows";
+	return win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+}
+
+/**
+ * The program `command` names, as an absolute path to run: `command` itself when it names a folder (`/bin/sh`), Windows
+ * PowerShell's own place for `powershell.exe`, else the first program file of that name in {@link programFolders}
+ * (on Windows `NAME.exe` or `NAME.com` for a name without an extension). `undefined` when there is none: the program
+ * is missing, even when the current folder has one.
+ */
+export async function findProgram(
+	command: string,
+	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+): Promise<string | undefined> {
+	const windows = platform === "win32";
+	const path = windows ? win32 : posix;
+	if (/[\\/]/u.test(command) || (windows && /^[A-Za-z]:/u.test(command))) return command;
+	if (windows && command.toLowerCase() === "powershell.exe") return windowsPowerShell();
+	const names = windows && path.extname(command) === "" ? [`${command}.exe`, `${command}.com`] : [command];
+	for (const folder of programFolders(env, platform)) {
+		for (const name of names) {
+			const candidate = path.join(folder, name);
 			try {
 				if (!(await stat(candidate)).isFile()) continue;
-				await access(candidate, constants.X_OK);
-				found = true;
-				break;
+				if (!windows) await access(candidate, constants.X_OK);
+				return candidate;
 			} catch {
 				// Not here, or not a program this account can run.
 			}
 		}
-		if (!found) missing.push(tool);
 	}
+	return undefined;
+}
+
+/** The programs of `tools` that {@link findProgram} can't find: not installed, or not in an absolute folder on PATH. */
+export async function missingTools(tools: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<string[]> {
+	const missing: string[] = [];
+	for (const tool of tools) if ((await findProgram(tool, env)) === undefined) missing.push(tool);
 	return missing;
 }

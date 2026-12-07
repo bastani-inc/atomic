@@ -51,7 +51,7 @@ import { createChildProcessEnvironment } from "../../utils/child-process.ts";
 import { quoteShellWord } from "../../utils/shell-word.ts";
 import { removeAtomicCredentials } from "../atomic-credential-variables.ts";
 import { processStartTokenAsync } from "../process-start-token.js";
-import { missingToolsError } from "./host-tools.js";
+import { findProgram, missingToolsError } from "./host-tools.js";
 import {
 	isPathConfinedUnder,
 	MOUNT_HELPER_ID,
@@ -329,6 +329,11 @@ async function spawnFailure(
 	});
 }
 
+/**
+ * Runs `command` with `args` and collects its output. A command named without a folder is the program of that name in
+ * an absolute folder on PATH, found before it starts (`findProgram`): never one in the folder it runs in or the one
+ * Atomic runs in, and on Windows PowerShell is Windows' own. One that isn't there fails with `missing-tool`.
+ */
 export async function runCommandAsync(
 	command: string,
 	args: readonly string[],
@@ -340,14 +345,18 @@ export async function runCommandAsync(
 		readonly inheritFds?: readonly number[];
 	} = {},
 ): Promise<CommandResult> {
+	if (options.signal?.aborted) throw options.signal.reason ?? new Error("Aborted");
+	const env = options.env === undefined ? createChildProcessEnvironment() : removeAtomicCredentials(options.env);
+	const program = await findProgram(command, env);
+	if (program === undefined) throw await missingToolsError([command]);
 	return new Promise((resolvePromise, rejectPromise) => {
 		if (options.signal?.aborted) {
 			rejectPromise(options.signal.reason ?? new Error("Aborted"));
 			return;
 		}
-		const child = spawn(command, args, {
+		const child = spawn(program, args, {
 			cwd: options.cwd,
-			env: options.env === undefined ? createChildProcessEnvironment() : removeAtomicCredentials(options.env),
+			env,
 			stdio: ["ignore", "pipe", "pipe", ...(options.inheritFds ?? [])],
 			windowsHide: true,
 		});
@@ -1765,7 +1774,11 @@ export async function freezeUnderGuard(
 	signal?: AbortSignal,
 ): Promise<FreezeGuard> {
 	signal?.throwIfAborted();
-	const child = spawn("/bin/sh", ["-c", FREEZE_GUARD_SCRIPT, "atomic-freeze-guard", ...command], {
+	// The guard's shell would look the program up on PATH itself, an empty or relative entry included.
+	const [name, ...rest] = command;
+	const program = name === undefined ? undefined : await findProgram(name, process.env);
+	if (program === undefined) throw await missingToolsError(name === undefined ? [] : [name]);
+	const child = spawn("/bin/sh", ["-c", FREEZE_GUARD_SCRIPT, "atomic-freeze-guard", program, ...rest], {
 		cwd: "/",
 		env: removeAtomicCredentials(process.env),
 		detached: true,

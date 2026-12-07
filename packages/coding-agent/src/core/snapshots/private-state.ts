@@ -21,6 +21,7 @@ import {
 	type WindowsDirectorySecurity,
 	windowsAccessEntries,
 } from "../tools/windows-directory-security.ts";
+import { windowsPowerShell } from "./host-tools.js";
 import { SnapshotError } from "./types.js";
 
 const PRIVATE_FOLDER_MODE = 0o700;
@@ -73,7 +74,7 @@ function lookupWindowsAccountName(sid: string): Promise<string | undefined> {
 	if (process.platform !== "win32" || !/^S-1(-\d+)+$/u.test(sid)) return Promise.resolve(undefined);
 	return new Promise((done) =>
 		execFile(
-			"powershell.exe",
+			windowsPowerShell(),
 			[
 				"-NoProfile",
 				"-NonInteractive",

@@ -1,0 +1,3 @@
+### Security
+
+- Worktree snapshots never run a program from the folder they run in. On Windows, PowerShell is now always Windows' own (`System32\WindowsPowerShell\v1.0\powershell.exe`), as icacls already was. Windows looks in the current folder first, so before this a `powershell.exe` in that folder, such as a cloned repository's, could run, elevated. Elsewhere, a program named without a folder (`git`, `mount`, `hdiutil`, `mkfs.xfs`, `sudo`, ...) is looked up only in PATH's absolute folders, skipping an empty or relative entry such as `.`. A program found only in the current folder now counts as not installed ([#7570](https://github.com/bastani-inc/atomic/pull/7570)).
