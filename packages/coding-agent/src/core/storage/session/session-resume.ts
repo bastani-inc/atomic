@@ -684,6 +684,17 @@ class ResumeProtocols {
 		if (branchActive && entry.protectedReconciliation) this.keepPending(`protected:${entry.id}`, seq);
 		if (entry.stageAdmissionKey && this.intents.has(entry.stageAdmissionKey))
 			this.keepPending(`notice:${entry.stageAdmissionKey}`, seq);
+		if (entry.customType === "task-completion") {
+			const covered = Array.isArray(data.completionIds)
+				? data.completionIds.filter((value): value is string => typeof value === "string" && value.length > 0)
+				: [];
+			const ownId = text(data.completionId);
+			if (ownId) covered.push(ownId);
+			for (const id of covered) {
+				if (branchActive) this.admissions.add(id);
+				if (this.intents.has(id)) this.keepPending(`notice:${id}`, seq);
+			}
+		}
 		if (branchActive && entry.customType === "blueprint-context") this.keepLatest("blueprint-context", seq);
 		if (entry.customType === "subagent-slash-result")
 			this.keepLatest(`slash:${text(data.requestId) ?? entry.id}`, seq);

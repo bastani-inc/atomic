@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { availableParallelism, totalmem } from "node:os";
 import { type IntervalHistogram, monitorEventLoopDelay } from "node:perf_hooks";
 import v8 from "node:v8";
-import type { ExecutionScheduler, ExecutionTicket } from "./parallel-utils.js";
+import { type ExecutionScheduler, type ExecutionTicket, markMachineSlotScheduler } from "./parallel-utils.js";
 
 /**
  * Process-wide machine-bounded admission for in-process subagents.
@@ -417,10 +417,12 @@ export class ProcessSubagentSlotPool {
 			});
 		};
 
-		const scheduler: ExecutionScheduler = Object.assign(schedule, {
-			limit: Number.POSITIVE_INFINITY,
-			reserve,
-		});
+		const scheduler: ExecutionScheduler = markMachineSlotScheduler(
+			Object.assign(schedule, {
+				limit: Number.POSITIVE_INFINITY,
+				reserve,
+			}),
+		);
 		return scheduler;
 	}
 

@@ -7,11 +7,22 @@ import { afterEach, describe, test } from "vitest";
 import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
 import type { TaskId } from "../../packages/coding-agent/src/core/tasks/contracts.js";
 import type { AgentConfig } from "../../packages/subagents/src/agents/agents.js";
+import { subagentChildId } from "../../packages/subagents/src/runs/foreground/subagent-child-records.js";
+import { restoreSubagentChildren } from "../../packages/subagents/src/runs/foreground/subagent-child-restore.js";
 import { createSubagentExecutor } from "../../packages/subagents/src/runs/foreground/subagent-executor.js";
-import { createExecutionScheduler } from "../../packages/subagents/src/runs/shared/parallel-utils.js";
+import {
+	runAgentTask,
+	stopQueuedSubagentChild,
+	takeStoppedQueuedSubagentChild,
+} from "../../packages/subagents/src/runs/foreground/task-execution.js";
+import {
+	composeExecutionSchedulers,
+	createExecutionScheduler,
+} from "../../packages/subagents/src/runs/shared/parallel-utils.js";
 import {
 	machineSubagentLimit,
 	machineSubagentStartLimit,
+	ProcessSubagentSlotPool,
 	resetSharedSubagentSlotPoolForTests,
 	SubagentSlotQueue,
 	setSharedSubagentSlotPoolForTests,
@@ -451,5 +462,169 @@ describe("automatic subagent admission without fixed default cap", () => {
 		gate.resolve();
 		await allDone.promise;
 		assert.equal(forkOpens, 8, "remaining children fork lazily when dispatched");
+	});
+
+	test("cancelling a task waiting in the inner machine pool releases its outer per-run slot immediately", async () => {
+		const machine = new ProcessSubagentSlotPool({
+			activeLimit: 1,
+			startLimit: 1,
+			disableRuntimeBackpressure: true,
+		});
+		cleanups.push(() => machine.dispose());
+		const occupied = Promise.withResolvers<void>();
+		const occupying = Promise.withResolvers<void>();
+		machine.forSession("other-session")(async () => {
+			occupying.resolve();
+			await occupied.promise;
+		});
+		await occupying.promise;
+
+		const composed = composeExecutionSchedulers(createExecutionScheduler(1), machine.forSession("queued-session"));
+		const first = composed.reserve!();
+		let cancelledDispatches = 0;
+		first(async () => {
+			cancelledDispatches += 1;
+		});
+		first.onObserved();
+		// Admission settles immediately even though outer granted a slot and inner queued the task.
+		await first.admitted;
+		assert.equal(machine.waiting, 1);
+
+		const next = composed.reserve!();
+		let nextStarted = false;
+		next(async () => {
+			nextStarted = true;
+		});
+		next.onObserved();
+
+		assert.equal(first.cancel!(), true);
+		assert.equal(machine.waiting, 0);
+		occupied.resolve();
+		await new Promise((resolve) => setImmediate(resolve));
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(machine.active, 0);
+		assert.equal(cancelledDispatches, 0);
+		assert.equal(nextStarted, true, "next task starts once outer slot is freed on inner cancel");
+	});
+
+	test("resuming a queued forked child paused before dispatch preserves its captured fork context", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "atomic-engine-scale-queued-fork-"));
+		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
+		const { host } = makeHostContext(cwd, "owner-queued-fork");
+		const pool = new ProcessSubagentSlotPool({ activeLimit: 1, startLimit: 1, disableRuntimeBackpressure: true });
+		cleanups.push(() => pool.dispose());
+
+		const occupied = Promise.withResolvers<void>();
+		const occupying = Promise.withResolvers<void>();
+		pool.forSession("other")(async () => {
+			occupying.resolve();
+			await occupied.promise;
+		});
+		await occupying.promise;
+
+		const runId = "queued-fork-run";
+		let opens = 0;
+		const ran = Promise.withResolvers<SessionManager | undefined>();
+		const first = await runAgentTask({
+			host,
+			cwd,
+			agent: "worker",
+			agents: [makeAgent("worker", "fork")],
+			task: "carry fork context",
+			options: { runId, index: 0, cwd },
+			forked: true,
+			schedule: pool.forSession("owner-queued-fork").reserve!(),
+			openSessionManager: async () => {
+				opens += 1;
+				return { getSessionId: () => "captured-fork-session" } as unknown as SessionManager;
+			},
+			runtime: {
+				runSync: async (_cwd, _agents, agent, task, opts) => {
+					ran.resolve(opts?.sessionManager);
+					return makeOkResult(agent, task);
+				},
+			},
+		});
+		assert.equal(first.kind, "admitted");
+		assert.equal(opens, 0, "queued child does not materialize fork before dispatch");
+		const taskId = first.observation.taskId;
+		const cancel = await host.cancelTask(taskId, "pause");
+		assert.ok(cancel.ok);
+		assert.equal(stopQueuedSubagentChild(taskId, "paused"), true);
+		const restart = takeStoppedQueuedSubagentChild(taskId, subagentChildId(runId, 0));
+		assert.ok(restart);
+		occupied.resolve();
+		const resumed = await restart.start({ host, recordChild: { record() {} }, onTerminal() {} });
+		assert.equal(resumed.kind, "admitted");
+		const manager = await ran.promise;
+		assert.equal(opens, 1);
+		assert.equal(manager?.getSessionId(), "captured-fork-session");
+	});
+
+	test("restored children without a live sibling scheduler share the process-wide machine slot pool", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "atomic-engine-scale-restore-pool-"));
+		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
+		setSharedSubagentSlotPoolForTests({ activeLimit: 2, startLimit: 2 });
+
+		const { ctx } = makeHostContext(cwd, "owner-restore-pool");
+		const entries = ctx.sessionManager.getEntries() as unknown[];
+		for (let i = 0; i < 4; i++) {
+			entries.push({
+				type: "custom",
+				id: `rec-${i}`,
+				parentId: i === 0 ? null : `rec-${i - 1}`,
+				timestamp: new Date().toISOString(),
+				customType: "subagent-child",
+				data: {
+					version: 1,
+					childId: `restored-run-${i}:0`,
+					runId: `restored-run-${i}`,
+					index: 0,
+					agent: "worker",
+					state: "running",
+					cwd,
+					owner: { kind: "session", sessionId: "owner-restore-pool" },
+					task: `restore-${i}`,
+					title: `restore-${i}`,
+					launch: { task: `restore-${i}` },
+					inherited: {},
+				},
+			});
+		}
+		let active = 0;
+		let peak = 0;
+		let completed = 0;
+		const allDone = Promise.withResolvers<void>();
+		const pi = {
+			events: { on: () => () => {}, emit: () => {} },
+			getSessionName: () => "parent",
+			getSettings: () => ({}),
+			appendEntry: () => {},
+			sendMessage: () => {},
+		} as unknown as ExtensionAPI;
+
+		const outcomes = await restoreSubagentChildren(
+			{
+				pi,
+				config: { intercomBridge: { mode: "off" } },
+				discoverAgents: () => ({ agents: [makeAgent("worker")] }),
+				runtime: {
+					runSync: async (_cwd, _agents, agent, task) => {
+						active += 1;
+						peak = Math.max(peak, active);
+						await new Promise((r) => setTimeout(r, 20));
+						active -= 1;
+						completed += 1;
+						if (completed === 4) allDone.resolve();
+						return makeOkResult(agent, task);
+					},
+				},
+			},
+			ctx,
+		);
+		assert.equal(outcomes.length, 4);
+		await allDone.promise;
+		assert.equal(completed, 4);
+		assert.ok(peak <= 2, `restored children respected machine pool cap 2 (peak=${peak})`);
 	});
 });

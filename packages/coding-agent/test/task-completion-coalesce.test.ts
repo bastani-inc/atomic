@@ -4,6 +4,7 @@ import { afterEach, describe, test, vi } from "vitest";
 import { SessionManager } from "../src/core/session-manager.js";
 import { MemorySessionStore } from "../src/core/storage/session/memory-session-store.js";
 import {
+	pendingTaskCompletionIntents,
 	TASK_COMPLETION_MESSAGE_TYPE,
 	type TaskCompletionEnvelope,
 	TaskCompletionOutbox,
@@ -214,5 +215,70 @@ describe("live completion notice coalescing", () => {
 			return sum + (Array.isArray(d?.completionIds) ? d.completionIds.length : 1);
 		}, 0);
 		assert.equal(totalCovered, count, "all 12 completions are covered by the cards");
+	});
+
+	test("partial ack of a coalesced card survives compaction and tail reopen without re-emitting already-shown members", async () => {
+		const store = new MemorySessionStore();
+		const original = await SessionManager.create(store, process.cwd());
+		const id = original.getSessionId();
+		const listCards = (m: SessionManager) =>
+			m.getEntries().filter((e) => e.type === "custom_message" && e.customType === TASK_COMPLETION_MESSAGE_TYPE);
+
+		await original.appendMessage({ role: "user", content: "before crash", timestamp: 1 });
+		await original.appendCustomEntries(
+			Array.from({ length: 12 }, (_, i) => ({
+				customType: "task-completion-intent",
+				data: {
+					completionId: `partial-${i}`,
+					ownerId: "owner-1-0",
+					taskId: `task-1-0-${i}`,
+					terminalSequence: `${i + 1}`,
+					taskKind: "agent",
+					result: { kind: "completed", exitCode: 0 },
+					display: false,
+				},
+			})),
+		);
+
+		const first = await SessionManager.open(store, id);
+		const origAppend = first.appendCustomEntries.bind(first);
+		let acceptedAck = false;
+		first.appendCustomEntries = async (batch, options) => {
+			if (batch.some((e) => e.customType === "task-completion-ack")) {
+				if (acceptedAck) throw new Error("unable to save remaining acks");
+				acceptedAck = true;
+			}
+			return origAppend(batch, options);
+		};
+		const h1 = await createHarness({ sessionManager: first });
+		harnesses.push(h1);
+		await h1.session.startPendingRecovery("resume");
+		assert.equal(listCards(first).length, 1);
+		assert.equal(pendingTaskCompletionIntents(first).length, 11);
+
+		const keep = await first.appendMessage({ role: "user", content: "new turn kept by compaction", timestamp: 2 });
+		await first.appendCompaction("older context compacted", keep, 100, {
+			strategy: "verbatim-lines",
+			form: "cleared",
+			promptVersion: 7,
+			parameters: { query: "clear" },
+			stats: {
+				linesBefore: 1,
+				linesDeleted: 1,
+				linesKept: 0,
+				rangeCount: 1,
+				tokensBefore: 100,
+				tokensAfter: 0,
+				percentReduction: 100,
+			},
+		});
+
+		const tail = await SessionManager.open(store, id, undefined, { history: "tail" });
+		const beforeCards = listCards(tail).length;
+		const h2 = await createHarness({ sessionManager: tail });
+		harnesses.push(h2);
+		await h2.session.startPendingRecovery("resume");
+		assert.equal(listCards(tail).length, beforeCards, "no already-shown member of the coalesced card is re-emitted");
+		assert.equal(pendingTaskCompletionIntents(tail).length, 0, "remaining 11 unacked intents are acknowledged");
 	});
 });

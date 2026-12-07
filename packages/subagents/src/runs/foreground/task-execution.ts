@@ -889,6 +889,7 @@ export async function runAgentTask(input: {
 				...(launch.onEnded ? { onEnded: launch.onEnded } : {}),
 				// It waits for a slot in its run, as its original launch did.
 				...(runSchedule ? { schedule: runSchedule } : {}),
+				...(input.openSessionManager ? { openSessionManager: input.openSessionManager } : {}),
 				recordChild: launch.recordChild,
 				forked,
 				operation: `${input.options.runId}:${input.options.index ?? 0}:resume:${randomUUID()}`,
@@ -1271,6 +1272,7 @@ export async function runAgentTask(input: {
 						if (control) recordChildTask(taskId, "terminal", control);
 						if (cause === "user") {
 							const queued = queuedChildren.get(taskId);
+							queued?.cancelSlot?.();
 							queuedChildren.delete(taskId);
 							forgetRunMembership(runId, index);
 							recordChildTask(taskId, "terminal", "killed");

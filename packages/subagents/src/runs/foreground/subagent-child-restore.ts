@@ -39,13 +39,25 @@ import { childSessionStore } from "../../shared/child-session-store.js";
 import { type CwdVerdict, checkLaunchCwd } from "../../shared/launch-cwd.js";
 import { collectKnownModelProviders, toModelInfo } from "../../shared/model-info.js";
 import { createCandidateModelResolver } from "../../shared/model-resolution.js";
-import { getCurrentSubagentDepth, type IntercomEventBus, type RunSyncOptions } from "../../shared/types.js";
+import {
+	getCurrentSubagentDepth,
+	type IntercomEventBus,
+	type RunSyncOptions,
+	resolveExplicitTopLevelParallelRunningCapacity,
+} from "../../shared/types.js";
 import { noticeForUser } from "../../shared/user-notice.js";
 import { inheritedIntercomGroup } from "../shared/intercom-group.js";
 import { currentModelFullId } from "../shared/model-fallback.js";
 import { resolveSessionModelScope } from "../shared/model-scope.js";
-import { createExecutionScheduler, type ExecutionScheduler } from "../shared/parallel-utils.js";
+import {
+	composeExecutionSchedulers,
+	createExecutionScheduler,
+	type ExecutionScheduler,
+	hasMachineSlotPool,
+	markMachineSlotScheduler,
+} from "../shared/parallel-utils.js";
 import { subagentStartHoldMs } from "../shared/start-progress.js";
+import { sharedSubagentSlotPool } from "../shared/subagent-slots.js";
 import { attemptKeptHere, queueSubagentAttemptNotice, type SubagentAttemptReason } from "./attempt-notice.js";
 import { issuingCallEntries } from "./branch-read-back.js";
 import { savedNoticeIds, unreadNotices, withoutLegacyLateMessages } from "./late-tool-result-notice.js";
@@ -998,7 +1010,8 @@ function waitingOutsideWakeSlot(
 		// A run with a free slot started it synchronously, and the wake's slot stays with it.
 		if (!started) slotBack = outsideWakeSlot(granted.promise);
 	};
-	return schedule.limit === undefined ? gated : Object.assign(gated, { limit: schedule.limit });
+	const wrapped = schedule.limit === undefined ? gated : Object.assign(gated, { limit: schedule.limit });
+	return hasMachineSlotPool(schedule) ? markMachineSlotScheduler(wrapped) : wrapped;
 }
 
 async function relaunchChild(
@@ -1445,11 +1458,21 @@ async function relaunchChild(
 	const recordChild = createSubagentChildRecordSink(deps.pi, ctx);
 	const runtime = resolveSubagentExecutorRuntimeDeps(deps.runtime);
 	// It waits for a slot in its run, as its original launch did: its own scheduler, a sibling's (#4856), or, with no
-	// child of the run holding one here, a new one under the run's recorded limit. The relaunch registers what it uses
-	// before anything else runs, so a sibling woken after it shares that one.
-	const runSchedule =
-		subagentRunSchedule(record.runId) ??
+	// child of the run holding one here, a new one under the run's recorded limit. When no explicit runningCapacity
+	// overrides machine sizing, restored and woken children share the same process-wide machine slot pool as fresh tasks.
+	const existingRunSchedule = subagentRunSchedule(record.runId);
+	const perRunSchedule =
+		existingRunSchedule ??
 		(record.runConcurrency === undefined ? undefined : createExecutionScheduler(record.runConcurrency));
+	const explicitCapacity = resolveExplicitTopLevelParallelRunningCapacity(deps.config.parallel?.runningCapacity);
+	const machineSchedule =
+		explicitCapacity === undefined && !hasMachineSlotPool(perRunSchedule)
+			? sharedSubagentSlotPool().forSession(subagentChildOwner(ctx).sessionId)
+			: undefined;
+	const runSchedule =
+		perRunSchedule && machineSchedule
+			? composeExecutionSchedulers(perRunSchedule, machineSchedule)
+			: (perRunSchedule ?? machineSchedule);
 	const schedule =
 		runSchedule && resume?.outsideWakeSlot
 			? waitingOutsideWakeSlot(runSchedule, resume.outsideWakeSlot)

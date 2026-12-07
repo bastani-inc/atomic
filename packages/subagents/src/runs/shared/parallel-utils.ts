@@ -164,6 +164,18 @@ export function createExecutionScheduler(limit: number): ExecutionScheduler {
 	return scheduler;
 }
 
+const MACHINE_SLOT_POOL_MARKER = Symbol("subagent.machineSlotPool");
+
+export function markMachineSlotScheduler(scheduler: ExecutionScheduler): ExecutionScheduler {
+	return Object.assign(scheduler, { [MACHINE_SLOT_POOL_MARKER]: true });
+}
+
+export function hasMachineSlotPool(scheduler: ExecutionScheduler | undefined): boolean {
+	return (
+		scheduler !== undefined && (scheduler as unknown as Record<symbol, unknown>)[MACHINE_SLOT_POOL_MARKER] === true
+	);
+}
+
 /**
  * Composes a per-run scheduler (`outer`) with a process-wide machine scheduler (`inner`) in strict lock order
  * (`outer -> inner`), so waiting for a per-run slot never holds a machine slot and deadlock is impossible.
@@ -173,18 +185,23 @@ export function composeExecutionSchedulers(outer: ExecutionScheduler, inner: Exe
 	const wrapDispatch = (
 		dispatch: () => Promise<void>,
 		reserveInner?: () => ExecutionTicket | undefined,
+		onQueuedInInner?: () => void,
 	): { readonly run: () => Promise<void>; readonly cancelInner: () => boolean; readonly finishStart: () => void } => {
 		let innerTicket: ExecutionTicket | undefined;
 		let cancelled = false;
+		let resolveRun: (() => void) | undefined;
 		const run = () =>
 			new Promise<void>((resolve, reject) => {
+				resolveRun = resolve;
 				if (cancelled) {
 					resolve();
 					return;
 				}
 				innerTicket = reserveInner?.();
 				const target = innerTicket ?? inner;
+				let entered = false;
 				target(async () => {
+					entered = true;
 					if (cancelled) {
 						resolve();
 						return;
@@ -197,12 +214,20 @@ export function composeExecutionSchedulers(outer: ExecutionScheduler, inner: Exe
 					}
 				});
 				innerTicket?.onObserved();
+				// If outer granted a slot synchronously while inner queued this task, let outer's admission promise
+				// settle immediately so launch returns with execution: "queued" instead of blocking on inner.
+				if (!entered) onQueuedInInner?.();
 			});
 		return {
 			run,
 			cancelInner: () => {
 				cancelled = true;
-				return innerTicket?.cancel?.() ?? false;
+				const removed = innerTicket?.cancel?.() ?? false;
+				if (removed) {
+					innerTicket?.release();
+					resolveRun?.();
+				}
+				return removed;
 			},
 			finishStart: () => {
 				innerTicket?.finishStart?.();
@@ -224,7 +249,7 @@ export function composeExecutionSchedulers(outer: ExecutionScheduler, inner: Exe
 		let cancelInner: (() => boolean) | undefined;
 		let finishInnerStart: (() => void) | undefined;
 		const ticket = (dispatch: () => Promise<void>): void => {
-			const wrapped = wrapDispatch(dispatch, inner.reserve);
+			const wrapped = wrapDispatch(dispatch, inner.reserve, outerTicket.onEntered);
 			cancelInner = wrapped.cancelInner;
 			finishInnerStart = wrapped.finishStart;
 			outerTicket(wrapped.run);
@@ -251,7 +276,7 @@ export function composeExecutionSchedulers(outer: ExecutionScheduler, inner: Exe
 		...(limit === undefined ? {} : { limit }),
 		reserve,
 	});
-	return scheduler;
+	return hasMachineSlotPool(outer) || hasMachineSlotPool(inner) ? markMachineSlotScheduler(scheduler) : scheduler;
 }
 
 export async function mapConcurrent<T, R>(

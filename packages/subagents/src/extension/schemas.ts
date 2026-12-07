@@ -205,7 +205,7 @@ export const SubagentParams = Type.Object(
 		tasks: Type.Optional(
 			Type.Array(TaskItem, {
 				description:
-					"PARALLEL mode: [{agent, task, count?, output?, outputMode?, reads?, progress?}, ...]. No fixed default task cap; tasks above the machine's automatic concurrency queue in FIFO order (optional cap via parallel.maxTasks).",
+					"PARALLEL mode: [{agent, task, count?, output?, outputMode?, reads?, progress?}, ...]. No fixed default task cap; tasks above the machine's automatic concurrency queue in FIFO order (optional cap with parallel.maxTasks).",
 			}),
 		),
 		concurrency: Type.Optional(

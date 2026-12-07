@@ -325,6 +325,7 @@ function* project(
 			fields.protectedReconciliation = "truth";
 			fields.details = {
 				protectedReconciliationOf: true,
+				...(customType === "task-completion" ? { completionId: true, completionIds: true } : {}),
 				...(customType === "subagent-slash-result" ? { requestId: true } : {}),
 				...(customType === "intercom_message" ? { message: protocolMessage, historyOnly: true } : {}),
 			};
