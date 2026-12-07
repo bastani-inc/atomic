@@ -79,6 +79,8 @@ interface MountHooks {
 	unmountGate?: () => Promise<void>;
 	failMount?: (imagePath: string) => boolean;
 	failUnmount?: () => boolean;
+	/** Runs as the unmount returns, like a file system that flushes cached writes into the image. */
+	onUnmount?: (imagePath: string) => void;
 	/** Runs as the mount returns, like a program that writes to the worktree as soon as it appears. */
 	afterMount?: (imagePath: string, mountPoint: string) => void;
 }
@@ -95,10 +97,11 @@ function mountController(hooks: MountHooks = {}) {
 			mounted.set(resolve(mountPoint), resolve(imagePath));
 			hooks.afterMount?.(imagePath, mountPoint);
 		},
-		async unmount({ mountPoint }) {
+		async unmount({ imagePath, mountPoint }) {
 			await hooks.unmountGate?.();
 			if (hooks.failUnmount?.()) throw new Error("unmount failed");
 			mounted.delete(resolve(mountPoint));
+			hooks.onUnmount?.(imagePath);
 		},
 		async isMounted(mountPoint) {
 			return mounted.has(resolve(mountPoint));
@@ -225,6 +228,41 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 		assert.deepEqual(backupsBeside(env.imageB), []);
 		assert.equal(await readRestoreMarker(env.stateDir), undefined);
 		assert.equal((await readChainMarker(env.stateDir))?.generation, 2);
+	});
+
+	test("a placed replacement that is mounted and changed is kept mounted, with both images named", async () => {
+		const env = await behindHeadWorktree();
+		const backup = await crashAfterInstall(env);
+		await env.mount.controller.mount({ imagePath: env.imageB, mountPoint: env.workB, format: "xfs-raw" });
+		writeBlock(env.imageB, BLOCK * 5, 0x55);
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+			(error) =>
+				error instanceof SnapshotError && error.message.includes(`your previous image is kept at "${backup}"`),
+		);
+		assert.equal(env.mount.mounted.get(resolve(env.workB)), resolve(env.imageB));
+		assert.deepEqual(blockOf(env.imageB, BLOCK * 5), Buffer.alloc(BLOCK, 0x55));
+	});
+
+	test("a placed replacement that a write flushed as it was detached is kept, with both images named", async () => {
+		let flushes = false;
+		const env = await behindHeadWorktree({
+			onUnmount: (imagePath) => {
+				if (flushes) writeBlock(imagePath, BLOCK * 6, 0x66);
+			},
+		});
+		const backup = await crashAfterInstall(env);
+		await env.mount.controller.mount({ imagePath: env.imageB, mountPoint: env.workB, format: "xfs-raw" });
+		flushes = true;
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+			(error) =>
+				error instanceof SnapshotError && error.message.includes(`your previous image is kept at "${backup}"`),
+		);
+		assert.deepEqual(blockOf(env.imageB, BLOCK * 6), Buffer.alloc(BLOCK, 0x66));
+		assert.equal(existsSync(backup), true);
 	});
 
 	test("a crash after the replacement was placed, then a write to it, keeps both images and names both", async () => {
