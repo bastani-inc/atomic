@@ -62,3 +62,29 @@ for (const resumable of [true, false]) {
 		REAL_BROKER_TEST_TIMEOUT_MS,
 	);
 }
+
+test(
+	"a registration of the same identity that can't confirm saves doesn't keep the sender waiting when the recipient leaves",
+	async () => {
+		const sender = await connect("unconfirmed-sender-mixed", { returnAddress: randomUUID() });
+		const recipientHome = randomUUID();
+		const recipient = await connect("unconfirmed-recipient-mixed", { returnAddress: recipientHome, confirms: false });
+		// A client from before save confirmations, registered under the same identity.
+		await connect("unconfirmed-recipient-legacy", { returnAddress: recipientHome, acknowledgesReceipt: false });
+		const sent = sender.client.send(idOf(recipient.client), { messageId: randomUUID(), text: "are you there?" });
+		await vi.waitFor(() => assert.equal(recipient.received.length, 1), WAIT);
+
+		const left = performance.now();
+		await recipient.client.disconnect({ resumable: true });
+		const result = await sent;
+		const waited = performance.now() - left;
+
+		assert.equal(result.reasonCode, "outcome_unknown", JSON.stringify(result));
+		assert.match(result.reason ?? "", /left before it confirmed/);
+		assert.ok(
+			waited < RECIPIENT_RECEIPT_TIMEOUT_MS / 2,
+			`the sender waited ${Math.round(waited)} ms after its recipient left`,
+		);
+	},
+	REAL_BROKER_TEST_TIMEOUT_MS,
+);

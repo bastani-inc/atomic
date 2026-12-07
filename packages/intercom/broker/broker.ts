@@ -1415,12 +1415,13 @@ class IntercomBroker {
 
       case "unregister": {
         // A recipient that leaves confirms nothing more on this connection: whoever waits for it to confirm a save hears
-        // now, unless another registration of the same identity is still here to confirm it.
+        // now, unless another registration of the same identity that confirms saves is still here to confirm it.
         const leaving = this.sessions.get(currentId!);
         if (leaving !== undefined) {
           const identity = deliveryTargetIdentity(leaving);
           const stillHere = [...this.sessions.values()].some(
-            (session) => session !== leaving && deliveryTargetIdentity(session) === identity,
+            (session) =>
+              session !== leaving && session.acknowledgesReceipt === true && deliveryTargetIdentity(session) === identity,
           );
           if (!stillHere) this.receipts.endSenderWaitsFor(identity, RECIPIENT_LEFT_RECEIPT_REASON);
         }
