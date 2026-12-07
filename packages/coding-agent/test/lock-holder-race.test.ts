@@ -33,6 +33,14 @@ vi.mock("node:fs", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs")>();
 	race.rename = actual.renameSync;
 	const renameSync: typeof actual.renameSync = (from, to) => {
+		// A mutex's owner file is written under a name of its own and renamed into place: then it is written.
+		if (String(to).endsWith("owner")) {
+			actual.renameSync(from, to);
+			const after = race.afterOwner;
+			race.afterOwner = undefined;
+			after?.();
+			return;
+		}
 		const before = race.beforeRename;
 		race.beforeRename = undefined;
 		before?.();
