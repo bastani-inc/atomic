@@ -2151,7 +2151,12 @@ const sendOfBurst = new AsyncLocalStorage<number>();
 function storeOutage(
 	node: BrokerNode,
 	beginAfter: number,
-): { readonly began: boolean; readonly beganAt: number; end(between: () => Promise<void>): Promise<void> } {
+): {
+	readonly began: boolean;
+	readonly beganAt: number;
+	end(between: () => Promise<void>): Promise<void>;
+	remove(): void;
+} {
 	const state = node.opened.state as unknown as Record<string, unknown>;
 	const sendPath: Record<string, readonly string[]> = {
 		leases: ["listLive", "listLiveFor", "read"],
@@ -2201,11 +2206,12 @@ function storeOutage(
 		for (const method of methods) wrap(store, method);
 	}
 	wrap(state, "reserveAndEnqueue");
-	cleanups.push(async () => {
-		for (const restore of restores) restore();
+	const remove = () => {
+		for (const restore of restores.splice(0)) restore();
 		down = false;
 		for (const call of held.splice(0)) call.resume();
-	});
+	};
+	cleanups.push(async () => remove());
 	return {
 		get began() {
 			return began;
@@ -2223,69 +2229,68 @@ function storeOutage(
 			down = false;
 			for (const call of held.splice(0)) call.resume();
 		},
+		remove,
 	};
 }
 
 test("sends from one sender straight to a live child on another broker keep send order through a shared-store outage on the sender's node, wherever in the burst it begins", async () => {
+	const pause = (ms: number) => new Promise<void>((resume) => setTimeout(resume, ms));
+	const { nodes } = await cluster(2);
+	const [a, b] = [nodes[0]!, nodes[1]!];
 	let beginAfter = 0;
-	let everyOneDelivered = 0;
-	for (let began = true; began; beginAfter++) {
-		await withFakeClocks(async () => {
-			const { nodes } = await cluster(2);
-			const [a, b] = [nodes[0]!, nodes[1]!];
-			const sender = await a.connect("sender");
-			const child = await b.connect("child");
-			const outage = storeOutage(a, beginAfter);
-			const messages = [1, 2, 3, 4].map((index) => makeMessage(`direct-${index}`));
-			const saved = new Set<string>();
-			// The child confirms saving each message as it arrives, as a session does.
-			const saveArrivals = () => {
-				for (const frame of (child.socket as FakeSocket).frames) {
-					if (frame.type !== "message" || saved.has(frame.message.id)) continue;
-					saved.add(frame.message.id);
-					b.router.received(child, frame.message.id);
-				}
-			};
-			for (const [index, message] of messages.entries())
-				sendOfBurst.run(index, () => a.send(sender, "child", message));
-			const answered = () => messages.every((message) => outcomeOf(sender, message.id) !== undefined);
-			let ended = false;
-			for (let step = 0; !answered() && step < 2_000; step++) {
-				saveArrivals();
-				if (outage.began && !ended && performance.now() - outage.beganAt >= 5_000) {
-					ended = true;
-					await outage.end(async () => {
-						for (let between = 0; between < 10; between++) {
-							saveArrivals();
-							await flushImmediate(3);
-							await vi.advanceTimersByTimeAsync(BUS_POLL_INTERVAL_MS);
-						}
-					});
-				}
-				await flushImmediate(3);
-				await vi.advanceTimersByTimeAsync(100);
+	let recovered = 0;
+	for (let duringBurst = true; duringBurst; beginAfter++) {
+		const sender = await a.connect(`sender-${beginAfter}`);
+		const child = await b.connect(`child-${beginAfter}`);
+		const outage = storeOutage(a, beginAfter);
+		const messages = [1, 2, 3, 4].map((index) => makeMessage(`direct-${index}`));
+		const saved = new Set<string>();
+		// The child confirms saving each message as it arrives, as a session does.
+		const saveArrivals = () => {
+			for (const frame of (child.socket as FakeSocket).frames) {
+				if (frame.type !== "message" || saved.has(frame.message.id)) continue;
+				saved.add(frame.message.id);
+				b.router.received(child, frame.message.id);
 			}
-			assert.ok(answered(), `every send is answered (outage after ${beginAfter} store calls)`);
-			const deliveredFirstTry = messages
-				.filter((message) => outcomeOf(sender, message.id)?.type === "delivered")
-				.map((message) => message.content.text);
+		};
+		for (const [index, message] of messages.entries())
+			sendOfBurst.run(index, () => a.send(sender, `child-${beginAfter}`, message));
+		const answered = () => messages.every((message) => outcomeOf(sender, message.id) !== undefined);
+		const deadline = performance.now() + WAIT_MS;
+		let ended = false;
+		while (!answered() && performance.now() < deadline) {
+			saveArrivals();
+			if (outage.began && !ended && performance.now() - outage.beganAt >= 150) {
+				ended = true;
+				await outage.end(async () => {
+					saveArrivals();
+					await pause(BUS_POLL_INTERVAL_MS * 2);
+				});
+			}
+			await pause(5);
+		}
+		assert.ok(answered(), `every send is answered (outage after ${beginAfter} store calls)`);
+		duringBurst = ended;
+		if (ended) {
+			recovered++;
 			const arrivals = receivedTexts(child);
 			assert.equal(
 				new Set(arrivals).size,
 				arrivals.length,
 				`no send arrives twice (outage after ${beginAfter} store calls)`,
 			);
-			const arrived = arrivals.filter((text) => deliveredFirstTry.includes(text));
-			if (deliveredFirstTry.length === messages.length) everyOneDelivered++;
 			assert.deepEqual(
-				arrived,
-				deliveredFirstTry,
-				`sends answered delivered arrive in send order (outage after ${beginAfter} store calls)`,
+				messages.map((message) => outcomeOf(sender, message.id)?.type),
+				["delivered", "delivered", "delivered", "delivered"],
+				`every send is delivered once the store is back (outage after ${beginAfter} store calls)`,
 			);
-			began = outage.began;
-		});
-		for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+			assert.deepEqual(
+				arrivals,
+				messages.map((message) => message.content.text),
+				`sends arrive in send order (outage after ${beginAfter} store calls)`,
+			);
+		}
+		outage.remove();
 	}
-	assert.ok(beginAfter > 8, `the outage began at ${beginAfter - 1} points of the burst`);
-	assert.ok(everyOneDelivered > 0, "at some points every send is still answered delivered");
+	assert.ok(recovered > 8, `the burst recovered from an outage beginning at ${recovered} points`);
 });
