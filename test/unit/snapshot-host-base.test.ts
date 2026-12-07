@@ -23,7 +23,7 @@ import {
 } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import {
@@ -1002,35 +1002,62 @@ describe("fetching the base a host expects", () => {
 			}
 			assert.deepEqual(readdirSync(baseCacheDir), []);
 			assert.equal(existsSync(missingCacheDir), false);
+
+			// The cache's folder for this store is a link to a folder outside the cache folder: an output there is in the cache too.
+			const linkedCacheDir = join(root, "linked-cache");
+			mkdirSync(linkedCacheDir, { mode: 0o700 });
+			const elsewhere = join(root, "elsewhere");
+			mkdirSync(elsewhere, { mode: 0o755 });
+			chmodSync(elsewhere, 0o755);
+			const storeFolder = baseCacheDirForStore(linkedCacheDir, store.url);
+			symlinkSync(elsewhere, storeFolder);
+			const throughStoreFolder = join(
+				elsewhere,
+				basename(cachedBaseImagePath(storeFolder, base.rawSha256, base.imageFormat)),
+			);
+			await assert.rejects(
+				fetchInto(throughStoreFolder, linkedCacheDir),
+				(error) =>
+					isSnapshotError(error) &&
+					error.code === "invalid-setting" &&
+					error.message ===
+						`"${throughStoreFolder}" is in the base cache folder "${elsewhere}", where Atomic keeps and replaces its own copies of bases, so Atomic won't place a fetched base there. Choose an output outside it.`,
+			);
+			assert.deepEqual(readdirSync(elsewhere), []);
 		},
 	);
 
 	test.skipIf(!canPlaceFetchedBase)(
-		"refuses a base cache folder that is a link to a folder that isn't there, before it makes or downloads anything",
+		"refuses a base cache folder that leads through a link to no folder, before it makes or downloads anything",
 		async () => {
 			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
 			const { base, store } = await published(sandbox);
 			const root = realpathSync(sandbox.root);
 			const target = join(root, "cache-target");
-			const baseCacheDir = join(root, "cache-link");
-			symlinkSync(target, baseCacheDir);
-			// Spelled through the link's target, the output is where the cache would keep this base once the link resolves.
+			// A link straight to the missing folder, and a link to that link.
+			const direct = join(root, "cache-link");
+			symlinkSync(target, direct);
+			const chained = join(root, "cache-link-to-link");
+			symlinkSync(direct, chained);
+			// Spelled through the links' target, the output is where the cache would keep this base once the links resolve.
 			const output = cachedBaseImagePath(baseCacheDirForStore(target, store.url), base.rawSha256, base.imageFormat);
-			await assert.rejects(
-				fetchSnapshotBase({
-					snapshots: { storage: sandbox.storeUrl, baseCacheDir },
-					agentDir: sandbox.agentDir,
-					env: {},
-					output,
-					expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
-				}),
-				(error) =>
-					isSnapshotError(error) &&
-					error.code === "invalid-setting" &&
-					error.retryable === false &&
-					error.message ===
-						`The base cache folder "${baseCacheDir}" leads through "${baseCacheDir}", a link to "${target}", which doesn't exist, so Atomic can't tell whether an output is in the base cache. Create "${target}", or set snapshots.baseCacheDir to a folder that exists.`,
-			);
+			for (const baseCacheDir of [direct, chained]) {
+				await assert.rejects(
+					fetchSnapshotBase({
+						snapshots: { storage: sandbox.storeUrl, baseCacheDir },
+						agentDir: sandbox.agentDir,
+						env: {},
+						output,
+						expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+					}),
+					(error) =>
+						isSnapshotError(error) &&
+						error.code === "invalid-setting" &&
+						error.retryable === false &&
+						error.message ===
+							`The base cache folder "${baseCacheDir}" leads through "${baseCacheDir}", a link that doesn't lead to an existing folder, so Atomic can't tell whether an output is in the base cache. Point "${baseCacheDir}" at an existing folder, or set snapshots.baseCacheDir to a folder that exists.`,
+				);
+			}
 			assert.equal(existsSync(target), false);
 		},
 	);

@@ -17,7 +17,6 @@ import {
 	mkdir,
 	mkdtemp,
 	open,
-	readlink,
 	realpath,
 	rm,
 	stat,
@@ -37,6 +36,7 @@ import {
 	loadBaseRefFromStore,
 	type PublishedSnapshotBase,
 	publishSnapshotBaseFromDescriptor,
+	storeBaseCacheDir,
 } from "./base-image.js";
 import { resolveEffectiveSnapshotConfig } from "./capture.js";
 import { sha256FdStreaming } from "./compression.js";
@@ -305,12 +305,15 @@ export async function fetchSnapshotBase(
 				retryable: false,
 			});
 		}
-		const placed = await ownerOnlyOutputPath(output, await realBaseCacheDir(config.baseCacheDir));
+		// Where the cache really keeps bases: its folder, and the folder for this store in it, which may be a link elsewhere.
+		const cacheDir = await realBaseCacheDir(config.baseCacheDir);
+		const storeCacheDir = await realBaseCacheDir(storeBaseCacheDir(config.baseCacheDir, store));
+		const placed = await ownerOnlyOutputPath(output, [cacheDir, storeCacheDir]);
 		if (await holdsExactReadOnlyBase(placed, base, options.signal)) {
 			return { base, path: placed, cacheHit: true, alreadyPresent: true };
 		}
 		const ensured = await ensureLocalBaseImage(store, base, {
-			baseCacheDir: config.baseCacheDir,
+			baseCacheDir: cacheDir,
 			verifyBase: true,
 			fromBaseRecord: true,
 			...(options.signal !== undefined ? { signal: options.signal } : {}),
@@ -335,15 +338,18 @@ async function realBaseCacheDir(baseCacheDir: string): Promise<string> {
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			if ((code !== "ENOENT" && code !== "ENOTDIR") || dirname(at) === at) throw error;
-			const target = await readlink(at).catch(() => undefined);
-			if (target !== undefined) {
-				const missing = resolve(dirname(at), target);
+			if (
+				await lstat(at).then(
+					(st) => st.isSymbolicLink(),
+					() => false,
+				)
+			) {
 				throw new SnapshotError({
 					code: "invalid-setting",
 					message:
-						`The base cache folder "${baseCacheDir}" leads through "${at}", a link to "${missing}", which doesn't exist, ` +
-						`so Atomic can't tell whether an output is in the base cache. Create "${missing}", or set ` +
-						"snapshots.baseCacheDir to a folder that exists.",
+						`The base cache folder "${baseCacheDir}" leads through "${at}", a link that doesn't lead to an existing ` +
+						`folder, so Atomic can't tell whether an output is in the base cache. Point "${at}" at an existing ` +
+						"folder, or set snapshots.baseCacheDir to a folder that exists.",
 					retryable: false,
 				});
 			}
@@ -440,10 +446,10 @@ function assertOnlyOwnerRenamesIn(
  * once that folder and each folder above it are known to let no one but this user or root rename entries in them.
  * Missing folders are made one at a time, each inside a folder that passed that check, and are checked in turn. Every
  * later step uses the path returned here, so no link along the given spelling can redirect it. An output that leads
- * into `baseCacheDir` (resolved by `realBaseCacheDir`) is refused before any folder is made. Other systems
+ * into one of `cacheDirs` (resolved by `realBaseCacheDir`) is refused before any folder is made. Other systems
  * refuse: their ACLs can grant renames that a folder's mode doesn't show.
  */
-async function ownerOnlyOutputPath(output: string, baseCacheDir: string): Promise<string> {
+async function ownerOnlyOutputPath(output: string, cacheDirs: readonly string[]): Promise<string> {
 	const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
 	// On Linux a folder's mode shows every grant (a POSIX ACL's mask shows in the group bits). macOS ACLs and Windows
 	// ACLs can grant renames the mode doesn't show, so there Atomic can't vouch for the folder.
@@ -469,7 +475,7 @@ async function ownerOnlyOutputPath(output: string, baseCacheDir: string): Promis
 		}
 	}
 	// Before any folder is made: with links resolved, the output must not lead into the base cache.
-	refuseOutputInBaseCache(join(real, ...missing, basename(output)), baseCacheDir);
+	for (const cacheDir of cacheDirs) refuseOutputInBaseCache(join(real, ...missing, basename(output)), cacheDir);
 	for (let current = real; ; current = dirname(current)) {
 		assertOnlyOwnerRenamesIn(current, await lstat(current), uid, real);
 		const fileSystem = (await statfs(current)).type;
