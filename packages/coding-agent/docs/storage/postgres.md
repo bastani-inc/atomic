@@ -35,7 +35,7 @@ A default PostgreSQL server allows 100 connections, and each Atomic process open
 Atomic stores its tables in a dedicated schema named `atomic` rather than `public`. Production deployments use two roles:
 
 - **Owner role (`atomic_owner`):** owns the database and `atomic` schema; runs `atomic storage migrate` to create and upgrade tables.
-- **Runtime role (`atomic_runtime`):** used by agent machines; reads and writes rows only and cannot alter or drop schema objects.
+- **Runtime role (`atomic_runtime`):** used by agent machines; reads and writes rows only and can't alter or drop schema objects.
 
 Every machine can share one runtime role, or you can create one login role per person with the same grants. For quick single-user testing, one role that owns the database is sufficient and creates tables automatically on first open.
 
@@ -59,7 +59,7 @@ Run `atomic storage migrate` once as the owner role before starting a fleet of a
 
     Replace `OWNER_PASSWORD` and `RUNTIME_PASSWORD` with the passwords for the two roles, and `ADMIN_ROLE` with your managed service's administrator role.
 
-    On managed services where the admin role is not a superuser, uncomment the `GRANT` line so the admin can create a database owned by `atomic_owner`.
+    On managed services where the admin role isn't a superuser, uncomment the `GRANT` line so the admin can create a database owned by `atomic_owner`.
   </Step>
   <Step title="Allow TLS connections">
     On self-hosted servers, enable TLS first (see [TLS](#tls))—Atomic verifies the server's certificate and hostname by default. Allow agent machines as `atomic_runtime` and your migration host as `atomic_owner` in `pg_hba.conf`, then reload with `SELECT pg_reload_conf();`:
@@ -107,7 +107,7 @@ If the runtime role lacks a required grant—or tables are behind the running At
 
 ### After each Atomic upgrade
 
-Run `atomic storage migrate` once as the owner role after upgrading Atomic and before scaling up agents. Because the runtime role cannot run DDL, running `migrate` handles everything that requires table ownership:
+Run `atomic storage migrate` once as the owner role after upgrading Atomic and before scaling up agents. Because the runtime role can't run DDL, running `migrate` handles everything that requires table ownership:
 
 - **Schema and lazy objects:** creates new tables and columns, lazily initialized tables/functions (fork staging, chat records, the single-round-trip session append function, and Intercom's ended-child queue tables), and shared-history fork upgrades. This includes the sessions table's `resume_index` column, which lets an append skip rewriting a long session's whole resume index. Until the column exists, sessions opened with the runtime role keep that index in their summary state, as before.
 - **Non-blocking index rebuilds:** rebuilds the `snapshot_session_links` index concurrently without blocking writes (with a 6-hour statement timeout for large tables).
@@ -119,13 +119,15 @@ Running `atomic storage migrate` on an already up-to-date database is a no-op.
 
 ### Pre-0.11.0 snapshot cleanup compatibility {#enable-faster-worktree-snapshot-cleanup}
 
-Existing PostgreSQL databases upgraded from Atomic 0.10.x—including databases where an earlier Atomic enabled the retired `--snapshot-cleanup` mode—continue working without changes for normal session writes and lazy cleanup of pre-0.11.0 snapshot data (old `worktree_snapshot` entries are replaced in place with tombstones after a session's first prompt, and unreferenced legacy blobs sweep in the background after a session has stayed unchanged for 24 hours after the sweep marked it, measured on the database server's clock at the mark and at the later look, so older clients on machines with other clocks never lose a session they are using). Worktree snapshots stay off by default after upgrading until you configure `snapshots.storage` and turn them on.
+Existing PostgreSQL databases upgraded from Atomic 0.10.x—including databases where an earlier Atomic enabled the retired `--snapshot-cleanup` mode—continue working without changes for normal session writes and lazy cleanup of pre-0.11.0 snapshot data.
+
+Old `worktree_snapshot` entries are replaced in place with tombstones after a session's first prompt, and unreferenced legacy blobs sweep in the background after a session stays unchanged for 24 hours from its sweep mark (measured on the database server's clock so clients on machines with skewed clocks don't lose active data). Worktree snapshots stay off by default after upgrading until you configure `snapshots.storage` and turn them on.
 
 ### Share one database between teams
 
-Isolate teams or projects either in separate databases or with a table `prefix` (no prefix by default). Pass the same `--prefix` to `atomic storage migrate` and to every `atomic storage join` in that group; hosts with a different prefix cannot see those sessions.
+Isolate teams or projects either in separate databases or with a table `prefix` (no prefix by default). Pass the same `--prefix` to `atomic storage migrate` and to every `atomic storage join` in that group; hosts with a different prefix can't see those sessions.
 
-On PostgreSQL, a prefix may contain at most **24 lowercase ASCII characters**. Longer prefixes fail with `StoragePrefixError` (`too-long`), and uppercase letters fail with `uppercase`.
+On PostgreSQL, a prefix can contain at most **24 lowercase ASCII characters**. Longer prefixes fail with `StoragePrefixError` (`too-long`), and uppercase letters fail with `uppercase`.
 
 ### Upgrade from tables in `public` {#upgrading-from-tables-in-public}
 
@@ -185,8 +187,8 @@ Run these steps on each machine as the user who runs Atomic:
 
 | Option | Behavior |
 | --- | --- |
-| `--password-file <path>` | Copies the password into `~/.atomic/agent/storage-token.ID` (mode `600`). Safe to delete your source file afterward. |
-| `--token-file <path>` | Stores the path and re-reads the file for every new connection—ideal for Vault agents or rotating token sidecars. Strips one trailing newline only. |
+| `--password-file CREDENTIAL_PATH` | Copies the password into `~/.atomic/agent/storage-token.ID` (mode `600`). Safe to delete your source file afterward. |
+| `--token-file CREDENTIAL_PATH` | Stores the path and rereads the file for every new connection—ideal for Vault agents or rotating token sidecars. Strips one trailing newline only. |
 | `--auth azure`, `--auth aws`, or `--auth gcp` | Authenticates with the machine's [cloud identity](#cloud-identities). |
 
 <Note>
@@ -288,7 +290,7 @@ Without `sslrootcert`, `require` verifies more strictly than `psql` does. Unknow
 - **Azure Flexible Server, Azure HorizonDB, and Neon:** Trusted by Node.js's built-in CA store; no `sslrootcert` needed.
 - **Supabase:** Download the project CA from Project Settings → Database → SSL Configuration and pass `?sslrootcert=/path/to/supabase-ca.pem`.
 - **Amazon RDS and Aurora:** Download `https://truststore.pki.rds.amazonaws.com/REGION/REGION-bundle.pem`, where `REGION` is the database's AWS Region, such as `us-east-1`, and pass `?sslrootcert=/path/to/bundle.pem`.
-- **Google Cloud SQL:** Export the server CA with `gcloud sql instances describe INSTANCE --format='value(serverCaCert.cert)'`, where `INSTANCE` is the Cloud SQL instance name. Over private IP, pass `?sslmode=verify-ca&sslrootcert=/path/to/server-ca.pem` (the certificate does not list private IPs).
+- **Google Cloud SQL:** Export the server CA with `gcloud sql instances describe INSTANCE --format='value(serverCaCert.cert)'`, where `INSTANCE` is the Cloud SQL instance name. Over private IP, pass `?sslmode=verify-ca&sslrootcert=/path/to/server-ca.pem` (the certificate doesn't list private IPs).
 
 ## Connect through an HTTP proxy {#through-an-http-proxy}
 
@@ -331,7 +333,7 @@ Connections open lazily and scale back down automatically: burst connections clo
 
 Atomic supports connection poolers in **transaction mode** or **session mode** (never statement mode), including self-hosted PgBouncer, Azure Flexible Server's built-in PgBouncer (port 6432), Supabase Supavisor (port 6543), and Neon's `-pooler` endpoint.
 
-Transaction poolers cannot forward PostgreSQL `LISTEN`/`NOTIFY` notifications, so set `listenUrl` to PostgreSQL's direct endpoint (for example port 5432 on Azure, or Neon's non-`-pooler` host). Without `listenUrl`, Intercom still delivers messages by polling every 0.5 seconds (see [Wake-ups](#wake-ups)).
+Transaction poolers can't forward PostgreSQL `LISTEN`/`NOTIFY` notifications, so set `listenUrl` to PostgreSQL's direct endpoint (for example port 5432 on Azure, or Neon's non-`-pooler` host). Without `listenUrl`, Intercom still delivers messages by polling every 0.5 seconds (see [Wake-ups](#wake-ups)).
 
 For a complete TLS + SCRAM PgBouncer setup, see [PostgreSQL with PgBouncer](/storage/postgres/pgbouncer).
 
@@ -366,7 +368,7 @@ All major managed PostgreSQL services work with the roles in [Set up the databas
 ### Amazon RDS and Aurora
 
 - Connect to the writer endpoint (never a read-only replica) and pass the regional CA bundle with `?sslrootcert=/path/to/REGION-bundle.pem` (see [TLS](#tls)).
-- If using Amazon RDS Proxy, point `listenUrl` at the DB instance endpoint and set `maxPreparedStatements: 0` (RDS Proxy listens on port 5432 and does not preserve prepared statements or `LISTEN`).
+- If using Amazon RDS Proxy, point `listenUrl` at the DB instance endpoint and set `maxPreparedStatements: 0` (RDS Proxy listens on port 5432 and doesn't preserve prepared statements or `LISTEN`).
 - Supports IAM authentication with `--auth aws`.
 
 ### Google Cloud SQL
@@ -551,10 +553,10 @@ WHERE backend_type = 'client backend';
 | --- | --- | --- |
 | `sorry, too many clients already`, `remaining connection slots are reserved…`, or `too many connections for role "ROLE"` | Processes exceeded server or role connection limits. | Lower `maxConnections`/`readerMaxConnections`, raise `max_connections` or role `CONNECTION LIMIT`, or deploy [PgBouncer](/storage/postgres/pgbouncer). |
 | `timeout exceeded when trying to connect` | All connections in a process's pool stayed busy for `connectTimeoutMs`. | Raise `maxConnections` if server capacity allows, or raise `connectTimeoutMs`. |
-| `the call was queued behind an earlier call that ran 60 seconds without settling…` | A previous request did not finish, so the queued request did not run and wrote nothing. | A live session automatically retries its saves. For other commands, check database and network health before retrying. Adding connections doesn't resolve lock contention. |
+| `the call was queued behind an earlier call that ran 60 seconds without settling…` | A previous request didn't finish, so the queued request didn't run and wrote nothing. | A live session automatically retries its saves. For other commands, check database and network health before retrying. Adding connections doesn't resolve lock contention. |
 | Many connections waiting on `wait_event_type = 'Lock'` | Multiple agents writing to the same session simultaneously. | Spread concurrent agents across distinct sessions. |
 | Mostly `idle` `atomic` connections near server limit | Idle processes holding warm pool slots. | Lower `idleTimeoutMs`. |
-| `wake-ups: polling only, the listen connection failed` | Broker could not open its `atomic-listen` connection (often out of slots). | Recount connections with [Count the connections Atomic needs](#count-the-connections-atomic-needs) and check `listenUrl`. |
+| `wake-ups: polling only, the listen connection failed` | Broker couldn't open its `atomic-listen` connection (often out of slots). | Recount connections with [Count the connections Atomic needs](#count-the-connections-atomic-needs) and check `listenUrl`. |
 
 ## Troubleshooting
 
@@ -570,7 +572,7 @@ WHERE backend_type = 'client backend';
 | Password/token refused (PG `28P01`, or `28000` on Azure) | Check username, token expiry, or token format. On Azure, use `--auth azure` or request a token for `https://ossrdbms-aad.database.windows.net` (`az account get-access-token --resource-type oss-rdbms`). |
 | Could not open the database | Check credentials (`28P01`/`28000`), whether the database exists (`3D000`), and whether the server is PostgreSQL 16 or newer. |
 | `self-signed certificate in certificate chain` / `unable to get local issuer certificate` | Add `?sslrootcert=/path/to/root.crt` (see [TLS](#tls)). |
-| `INVALID_PURPOSE` | Certificate in `sslrootcert` is not a CA (`basicConstraints=CA:TRUE`) or is client-only; supply the signing CA certificate. |
+| `INVALID_PURPOSE` | Certificate in `sslrootcert` isn't a CA (`basicConstraints=CA:TRUE`) or is client-only; supply the signing CA certificate. |
 | `PATH_LENGTH_EXCEEDED` | Certificate chain exceeds the root CA's path length constraint; reissue or sign directly with the root CA. |
 | `UNSPECIFIED` (for example `key usage does not include certificate signing`) | Follow the reported TLS reason (such as reissuing the CA with `keyCertSign`). |
 | `https://` proxy certificate rejected | Proxy TLS uses Node.js's CA store, never `sslrootcert`; add the proxy CA to [`NODE_EXTRA_CA_CERTS`](/environment-variables#tls-certificates). |
@@ -579,7 +581,7 @@ WHERE backend_type = 'client backend';
 | `StorageTransientError` (`read-only-server`, PG `25006`) | `url` hits a read replica, or the server is failing over / out of disk. Use the read/write endpoint or retry after failover. |
 | `sorry, too many clients already` / `too many connections for role` (PG `53300`) | Server or role hit its connection cap (`connection-refused`). Lower `maxConnections`/`readerMaxConnections`, raise server limits, or deploy [PgBouncer](/storage/postgres/pgbouncer). |
 | `timeout exceeded when trying to connect` | Local pool saturated or connection handshake exceeded `connectTimeoutMs` (`connection-refused`). Raise `maxConnections` or `connectTimeoutMs`. |
-| `prepared statement "atomic_…" does not exist` / `already exists` behind a pooler | Pooler does not retain prepared statements. Atomic disables them automatically for the rest of the process and retries; set `maxPreparedStatements: 0`, or enable `max_prepared_statements > 0` on PgBouncer 1.21+. |
+| `prepared statement "atomic_…" does not exist` / `already exists` behind a pooler | Pooler doesn't retain prepared statements. Atomic disables them automatically for the rest of the process and retries; set `maxPreparedStatements: 0`, or enable `max_prepared_statements > 0` on PgBouncer 1.21+. |
 | `StorageTransientError` (`lock-conflict` / `transaction-timeout`) | Statement waited too long or exceeded `statementTimeoutMs`; nothing was written. Investigate server load if frequent. |
 | `wake-ups: polling only` in `atomic storage status` | Messages still arrive through polling; see [Wake-ups](#wake-ups). |
 | `StorageTransientError` (`connection-lost`) | Server or pooler closed the socket (failover, restart, or idle firewall drop); retry, or lower `keepAliveIdleMs`. |
