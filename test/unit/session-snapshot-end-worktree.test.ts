@@ -409,6 +409,15 @@ describe("the save when a person ends the session", () => {
 		assert.deepEqual(stand.saves[0]?.forceWhenOnlyHeldBy, [process.pid, process.ppid]);
 	});
 
+	test("on Windows, when those processes can't be listed, only Atomic is let go: the ID of the process that started it may name a later process", async () => {
+		onPlatform("win32");
+		const { session } = await openWorktreeSession({ controller: copyingController() });
+		stand.processIds = new Error("powershell.exe: not found");
+		stand.outcomes = [saved(5)];
+		await saveSnapshotAtSessionEnd(session);
+		assert.deepEqual(stand.saves[0]?.forceWhenOnlyHeldBy, [process.pid]);
+	});
+
 	test("on Linux no process is let go", async () => {
 		onPlatform("linux");
 		const { session } = await openWorktreeSession({ controller: copyingController() });

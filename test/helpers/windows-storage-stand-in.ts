@@ -50,8 +50,17 @@ export interface WindowsStorageModel {
 	 * one, so the stand-in answers for it.
 	 */
 	staleMountPoints: Record<string, string>;
-	/** Processes `Get-CimInstance Win32_Process` lists. */
-	processes: { ProcessId: number; Name: string; ExecutablePath: string }[];
+	/**
+	 * Processes `Get-CimInstance Win32_Process` lists; `CreationDate` is when one started, in 100-ns ticks since 1601 UTC
+	 * (as `ToFileTimeUtc` gives it), written as decimal digits so no tick is lost.
+	 */
+	processes: {
+		ProcessId: number;
+		Name: string;
+		ExecutablePath: string;
+		ParentProcessId?: number;
+		CreationDate?: string;
+	}[];
 	/** Volume name → how many lock attempts fail before `LockAndDismount` locks it; absent means it locks at once. */
 	lockFailures: Record<string, number>;
 	/**
@@ -59,7 +68,7 @@ export interface WindowsStorageModel {
 	 * every lock attempt of that run fails; `-1` means every detach does.
 	 */
 	refusedDetaches: Record<string, number>;
-	/** What Restart Manager reports as using files: `pid<TAB>name` lines. */
+	/** What Restart Manager reports as using files: `pid<TAB>name<TAB>start` lines (start as in `processes`). */
 	holders: string[];
 	/** What Restart Manager reports on its next asks, one list per ask, before it falls back to `holders`. */
 	holdersQueue: string[][];
@@ -315,7 +324,7 @@ function global:Get-CimInstance {
     foreach ($d in $s.disks) { if ((Test-FakeDiskPresent $s $d) -and ($null -eq $number -or $d.Number -eq $number)) { ConvertTo-FakeDisk $d } }
     return
   }
-  foreach ($p in $s.processes) { [pscustomobject]$p }
+  foreach ($p in $s.processes) { $o = [pscustomobject]$p; if ($p.CreationDate) { $o.CreationDate = [datetime]::FromFileTimeUtc([long]$p.CreationDate) }; $o }
 }
 function global:Get-CimAssociatedInstance {
   [CmdletBinding()] param($InputObject, [string]$ResultClassName)
