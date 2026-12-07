@@ -8,6 +8,7 @@ import {
 	readFileSync,
 	readlinkSync,
 	readSync,
+	realpathSync,
 	rmSync,
 	statSync,
 	truncateSync,
@@ -407,7 +408,17 @@ describe("a VHDX whose disk identity can't be set is refused, and left as it was
 
 	test("two whole GPT copies with the same entries whose headers name different last usable sectors", async () => {
 		const path = fixture();
-		changeGptHeader(path, "backup", (h) => h.writeBigUInt64LE(h.readBigUInt64LE(48) - 1n, 48));
+		// The data partition, in entry 1, ends one sector early in both copies, so the backup header can name one fewer
+		// usable sector and its copy stays whole.
+		changeGptEntries(path, (e) => e.writeBigUInt64LE(e.readBigUInt64LE(128 + 40) - 1n, 128 + 40));
+		changeGptHeader(path, "backup", (h) => {
+			h.writeBigUInt64LE(h.readBigUInt64LE(48) - 1n, 48);
+			const entries = readBytes(path, LAYOUT.backupEntries, 128 * 128);
+			assert.ok(
+				entries.readBigUInt64LE(128 + 40) <= h.readBigUInt64LE(48),
+				"the partition ends within the usable sectors",
+			);
+		});
 
 		await refusedAsDamaged(path, "its primary and backup GPT copies hold different partition tables.");
 	});
@@ -705,12 +716,14 @@ describe("the edges of what a VHDX may hold", () => {
 			const path = fixture();
 			const damaged = fixture();
 			for (const at of [LAYOUT.primaryHeader, LAYOUT.backupHeader]) writeBytes(damaged, at, Buffer.alloc(512));
+			// /proc shows each descriptor's file by its path with every link resolved.
+			const images = [realpathSync(path), realpathSync(damaged)];
 			/** The descriptors of this process that refer to either image. */
 			const openImages = () =>
 				readdirSync("/proc/self/fd").flatMap((fd) => {
 					try {
 						const target = readlinkSync(join("/proc/self/fd", fd));
-						return target === path || target === damaged ? [target] : [];
+						return images.includes(target) ? [target] : [];
 					} catch {
 						return [];
 					}

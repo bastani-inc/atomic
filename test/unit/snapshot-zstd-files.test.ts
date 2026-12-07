@@ -73,6 +73,21 @@ function isCorrupt(error: unknown): boolean {
 	return isSnapshotError(error) && error.code === "corrupt" && error.retryable === false;
 }
 
+/** `promise`, or a failure naming `what` once `ms` have passed without it settling. */
+async function within<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+	let timer: NodeJS.Timeout | undefined;
+	try {
+		return await Promise.race([
+			promise,
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(() => reject(new Error(`${what} took more than ${ms} ms`)), ms);
+			}),
+		]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 describe("streaming SHA-256", () => {
 	test("reports the exact size and digest of a file and of an empty file", async () => {
 		const dir = makeTempDir();
@@ -342,23 +357,28 @@ describe("zstd file compression", () => {
 			const raw = randomBytes(2 * 1024 * 1024);
 			writeFileSync(compressed, zstdCompressSync(raw));
 			// A named pipe a feeder writes the input into, 16 KiB every 50 ms (about six seconds in all), saying when it has
-			// written the first piece. It then holds the pipe open, so the input never ends. (A read waiting on a pipe that
-			// gets no more data would hold up any stream's close; the files a decompression reads always answer.)
+			// written the first piece. It never closes the pipe, so the input never ends, and once the pipe has no reader it
+			// stops writing but stays. (A read waiting on a pipe that gets no more data would hold up any stream's close; the
+			// files a decompression reads always answer.)
 			const fifo = join(dir, "slow.zst");
 			execFileSync("mkfifo", [fifo]);
 			const feeder = spawn(
 				process.execPath,
 				[
 					"-e",
-					`const fs = require("node:fs"); const data = fs.readFileSync(${JSON.stringify(compressed)}); const fd = fs.openSync(${JSON.stringify(fifo)}, "w"); let at = 0; setInterval(() => { if (at < data.length) { fs.writeSync(fd, data.subarray(at, at + 16384)); at += 16384; if (at === 16384) process.stdout.write("fed\\n"); } }, 50);`,
+					`const fs = require("node:fs"); const data = fs.readFileSync(${JSON.stringify(compressed)}); const fd = fs.openSync(${JSON.stringify(fifo)}, "w"); let at = 0; setInterval(() => { if (at >= data.length) return; try { fs.writeSync(fd, data.subarray(at, at + 16384)); } catch { at = data.length; return; } at += 16384; if (at === 16384) process.stdout.write("fed\\n"); }, 50);`,
 				],
 				{ stdio: ["ignore", "pipe", "ignore"] },
 			);
-			const exited = new Promise<void>((resolve) => feeder.once("exit", () => resolve()));
+			const gone = new Promise<void>((resolve) => {
+				feeder.once("close", () => resolve());
+				feeder.once("error", () => resolve());
+			});
 			const fed = new Promise<void>((resolve, reject) => {
 				feeder.stdout.on("data", (chunk: Buffer) => {
 					if (chunk.toString().includes("fed")) resolve();
 				});
+				feeder.once("error", reject);
 				feeder.once("exit", (code) => reject(new Error(`the feeder exited (${code}) before it wrote`)));
 			});
 			try {
@@ -373,18 +393,17 @@ describe("zstd file compression", () => {
 					}),
 					(error) => error === reason,
 				);
+				// Settled before the stop, it is reported where it is awaited below.
+				decompressing.catch(() => {});
 				// The feeder opens the pipe for writing only once the decompression has opened it to read.
-				await fed;
-				const stoppedAt = performance.now();
+				await within(fed, 10_000, "the feeder's first write");
 				stop.abort(reason);
-				await decompressing;
-				const took = performance.now() - stoppedAt;
-				assert.ok(took < 3_000, `the decompression went on for ${Math.round(took)} ms after it was stopped`);
+				await within(decompressing, 3_000, "the decompression after it was stopped");
 				assert.equal(feeder.exitCode, null, "the feeder still holds the pipe open");
 				assert.deepEqual(readdirSync(outDir), []);
 			} finally {
 				feeder.kill("SIGKILL");
-				await exited;
+				await within(gone, 5_000, "the feeder's exit");
 			}
 		},
 	);
