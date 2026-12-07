@@ -47,13 +47,22 @@ afterEach(async () => {
 
 /** Reports which timeout windows the broker asked for, when they fire (see the helper). */
 const TIMER_DELAY_PROBE = join(repoRoot, "test/helpers/timer-delay-probe.cjs");
+/** Holds the broker's event loop busy for a while, as a loaded machine can (see the helper). */
+const LOOP_STALL = join(repoRoot, "test/helpers/broker-loop-stall.cjs");
 
-function spawnBroker(agentDir: string): ChildProcess {
+function spawnBroker(agentDir: string, extraEnv: Record<string, string> = {}): ChildProcess {
 	const broker = spawn(
 		process.execPath,
-		["--require", TIMER_DELAY_PROBE, getJitiCliPath(extensionDir), join(extensionDir, "broker/broker.ts")],
+		[
+			"--require",
+			TIMER_DELAY_PROBE,
+			"--require",
+			LOOP_STALL,
+			getJitiCliPath(extensionDir),
+			join(extensionDir, "broker/broker.ts"),
+		],
 		{
-			env: { ...process.env, ATOMIC_CODING_AGENT_DIR: agentDir, PI_CODING_AGENT_DIR: undefined },
+			env: { ...process.env, ATOMIC_CODING_AGENT_DIR: agentDir, PI_CODING_AGENT_DIR: undefined, ...extraEnv },
 			stdio: ["ignore", "pipe", "pipe"],
 		},
 	);
@@ -265,6 +274,80 @@ test(
 
 		await sleep(BROKER_IDLE_SHUTDOWN_WINDOW_MS);
 		assert.equal(isBrokerAlive(broker), true, "registered broker exited while a live session was still connected");
+		socket.end();
+	},
+	REAL_BROKER_IDLE_RETIREMENT_TIMEOUT_MS,
+);
+
+test(
+	"a session that connects while the broker's event loop is held up past its idle window is registered, not refused",
+	async () => {
+		const agentDir = mkdtempSync(join(tmpdir(), "intercom-idle-stalled-"));
+		// The idle window starts as the broker listens. Its loop is held up from a second later until well after the window
+		// ends.
+		const broker = spawnBroker(agentDir, {
+			ATOMIC_TEST_BROKER_LOOP_STALL: `1000:${BROKER_IDLE_SHUTDOWN_MS + 2_000}`,
+		});
+		await waitForBrokerPid(agentDir, broker);
+		await waitForOutput(broker, (stdout) => stdout.includes(`[loop-stall ${broker.pid}] begins`), "its loop stalled");
+
+		// The connection waits in the system's queue until the loop runs again, with the idle window already over.
+		const socket = await connect(agentDir);
+		const registered = waitRegistered(socket);
+		writeMessage(socket, {
+			type: "register",
+			session: {
+				cwd: agentDir,
+				model: "test-model",
+				pid: process.pid,
+				startedAt: Date.now(),
+				lastActivity: Date.now(),
+				name: "idle-stalled",
+			},
+		});
+
+		await registered;
+		assert.equal(isBrokerAlive(broker), true, "the broker retired with a session waiting to register");
+		socket.end();
+	},
+	REAL_BROKER_IDLE_RETIREMENT_TIMEOUT_MS,
+);
+
+test(
+	"a connection whose first frame arrives while the broker's event loop is held up past its idle window gets a new window",
+	async () => {
+		const agentDir = mkdtempSync(join(tmpdir(), "intercom-idle-stalled-frame-"));
+		const broker = spawnBroker(agentDir, {
+			ATOMIC_TEST_BROKER_LOOP_STALL: `1000:${BROKER_IDLE_SHUTDOWN_MS + 2_000}`,
+		});
+		await waitForBrokerPid(agentDir, broker);
+		// Connected before the stall; its first frame is written during it and waits in the system's buffer.
+		const socket = await connect(agentDir);
+		await waitForOutput(broker, (stdout) => stdout.includes(`[loop-stall ${broker.pid}] begins`), "its loop stalled");
+		const answered = new Promise<void>((resolveAnswered, reject) => {
+			socket.on(
+				"data",
+				createMessageReader(
+					(message) => {
+						if (
+							typeof message === "object" &&
+							message !== null &&
+							"type" in message &&
+							message.type === "broker_status"
+						)
+							resolveAnswered();
+					},
+					(error) => reject(error),
+				),
+			);
+			socket.once("close", () => reject(new Error("the connection closed before the status answer")));
+		});
+		writeMessage(socket, { type: "broker_status", requestId: "stalled-status" });
+
+		await answered;
+		// The frame is the connection's first activity: the broker retires only after a whole idle window from it, on that
+		// window's timer, never right after it.
+		await assertRetiredWhenIdle(broker);
 		socket.end();
 	},
 	REAL_BROKER_IDLE_RETIREMENT_TIMEOUT_MS,
