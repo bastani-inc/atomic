@@ -52,12 +52,12 @@ Customize the native installer with CLI flags or environment variables:
 
 | Option or variable | Behavior |
 | --- | --- |
-| `ATOMIC_VERSION`, `--ref <tag>`, `-r <tag>`, `--ref=<tag>` (Unix), `-Ref <tag>` (Windows) | Pin an exact release tag (`<major>.<minor>.<patch>` or `<major>.<minor>.<patch>-alpha.<revision>`). CLI flags override `ATOMIC_VERSION`; if GitHub returns a different tag, the installer aborts before downloading. |
-| `ATOMIC_INSTALL_DIR` | Override the install root (default `~/.local/share/atomic` on macOS/Linux, `%LOCALAPPDATA%\atomic` on Windows). Relative paths resolve from the starting directory and cannot equal or sit inside the launcher path. |
-| `ATOMIC_BIN_DIR` | Override the launcher directory. Defaults to `~/.local/bin` on macOS/Linux (unchanged if `ATOMIC_INSTALL_DIR` changes) and `ATOMIC_INSTALL_DIR\bin` on Windows. Cannot sit inside `current` or `versions`. Paths containing `:` (Unix) or `;` (Windows) cannot be added as a single `PATH` entry, so the installer prints direct-run instructions instead. |
-| `ATOMIC_FORCE_INSTALL=1`, `--force` (Unix), `-Force` (Windows) | Reinstall even when the target version is already installed and healthy. Only exact `"1"` enables `ATOMIC_FORCE_INSTALL` (`true` and `yes` do not). |
+| `ATOMIC_VERSION`, `--ref RELEASE_TAG`, `-r RELEASE_TAG`, `--ref=RELEASE_TAG` (Unix), `-Ref RELEASE_TAG` (Windows) | Pin an exact release tag (`MAJOR.MINOR.PATCH` or `MAJOR.MINOR.PATCH-alpha.REVISION`). CLI flags override `ATOMIC_VERSION`; if GitHub returns a different tag, the installer stops before downloading. |
+| `ATOMIC_INSTALL_DIR` | Override the install root (default `~/.local/share/atomic` on macOS and Linux, `%LOCALAPPDATA%\atomic` on Windows). Relative paths resolve from the starting directory and can't equal or sit inside the launcher path. |
+| `ATOMIC_BIN_DIR` | Override the launcher directory. Defaults to `~/.local/bin` on macOS and Linux (unchanged if `ATOMIC_INSTALL_DIR` changes) and `ATOMIC_INSTALL_DIR\bin` on Windows. Can't sit inside `current` or `versions`. Paths containing `:` (Unix) or `;` (Windows) can't be added as one `PATH` entry, so the installer prints direct-run instructions instead. |
+| `ATOMIC_FORCE_INSTALL=1`, `--force` (Unix), `-Force` (Windows) | Reinstall even when the target version is already installed and healthy. Only exact `"1"` enables `ATOMIC_FORCE_INSTALL` (`true` and `yes` don't). |
 | `GITHUB_TOKEN`, `GH_TOKEN` | Optional token for authenticated GitHub API fallback if rate-limited (`GITHUB_TOKEN` wins over `GH_TOKEN`). `curl` and GNU `wget` pass the token through a protected temporary file rather than process arguments; BusyBox `wget` works without a token or when redirects bypass the API. |
-| `NO_COLOR` | Any value (including an empty string) switches output to plain text without color or progress bars. Plain mode also activates when stdout is not a TTY, `CI` is set, or Unix `TERM` is unset or `dumb`. |
+| `NO_COLOR` | Any value (including an empty string) switches output to plain text without color or progress bars. Plain mode also activates when stdout isn't a TTY, `CI` is set, or Unix `TERM` is unset or `dumb`. |
 | `ATOMIC_INSTALL_LOCK_TIMEOUT` | Seconds a concurrent installer waits for another install into the same directory before failing (default `1800`, 30 minutes). |
 
 To pin an exact release version, run:
@@ -150,7 +150,7 @@ The following commands handle common update tasks:
 | --- | --- |
 | Update Atomic and all installed packages | `atomic update --all` |
 | Include prereleases (previews of upcoming stable releases) | `atomic update --prerelease` |
-| Install a specific release | `atomic update --version <release>` (use a [published version](https://github.com/bastani-inc/atomic/releases) that has an archive for your platform, without a `v` prefix, for example `0.10.19-alpha.1`) |
+| Install a specific release | `atomic update --version RELEASE_TAG` (replace `RELEASE_TAG` with a [published version](https://github.com/bastani-inc/atomic/releases) that has an archive for your platform, without a `v` prefix, for example `0.10.19-alpha.1`) |
 
 Running `atomic update` without `--version` never downgrades a prerelease to an older stable release. To switch back, pass `--version` explicitly (for example `atomic update --version 0.10.18`). The oldest supported archive is `0.8.30-alpha.1`, or `0.9.11-alpha.11` on Alpine and other musl-based Linux distributions.
 
@@ -160,7 +160,7 @@ The shell installer detects Alpine (`/etc/alpine-release`) automatically and dow
 
 ## Switch to the native installer {#switch-to-the-native-installer}
 
-Installing with npm, pnpm, or Bun is not recommended. If you installed Atomic through a package manager, move to the native installer:
+Installing with npm, pnpm, or Bun isn't recommended. If you installed Atomic through a package manager, move to the native installer:
 
 <Steps>
   <Step title="Run the native installer">
@@ -205,7 +205,7 @@ Installing with npm, pnpm, or Bun is not recommended. If you installed Atomic th
     </Tabs>
   </Step>
   <Step title="Verify the switch">
-    Open a new terminal and run `atomic --version`. Your settings and sessions in `~/.atomic/` stay in place.
+    Open a new terminal and run `atomic --version`. Confirm that it prints the installed version number. Your settings and sessions in `~/.atomic/` stay in place.
   </Step>
 </Steps>
 
@@ -239,7 +239,7 @@ Keep these package-manager requirements in mind:
 
 - To update a global package-manager install, rerun the same command with `@latest` appended to `@bastani/atomic`.
 - npm lifecycle scripts aren't required; you can pass `--ignore-scripts`.
-- Keep optional dependencies enabled so your package manager installs the native package for your platform (`@bastani/atomic-natives-<platform>`, for example `@bastani/atomic-natives-linux-x64-gnu`).
+- Keep optional dependencies enabled so your package manager installs the native package for your platform (`@bastani/atomic-natives-PLATFORM`, for example `@bastani/atomic-natives-linux-x64-gnu`).
 
 ### Node.js version {#nodejs-version}
 
@@ -278,8 +278,9 @@ To inspect or control Git selection:
 
 <Accordion title="Install Git manually and platform notes">
 
-- **Version capabilities:** Git 2.33+ enables SDK workspace bindings and immediate error detection if creating a named subagent worktree is interrupted; Git 2.36+ supports restoring worktree snapshots whose paths contain line breaks.
-- **Portable Git platforms and behavior:** Available for macOS (x64, arm64), Linux with glibc 2.34+ (x64, arm64, armv7), and Windows (x64, arm64, x86). Atomic downloads it at interactive startup or on the first Git package install or update, and updates it when a release pins a newer copy. If no `git` is on `PATH`, the `bash` tool prepends portable Git so agents can run `git`; if an older system `git` is on `PATH`, your shell keeps it while Atomic uses portable Git internally. Close running Atomic sessions before deleting `~/.atomic/agent/bin/git/`.
+- **Version capabilities:** Git 2.33+ enables SDK workspace bindings and immediate error detection if creating a named subagent worktree is interrupted. Git 2.36+ supports restoring worktree snapshots whose paths contain line breaks.
+- **Portable Git platforms:** Portable Git is available for macOS (x64, arm64), Linux with glibc 2.34+ (x64, arm64, armv7), and Windows (x64, arm64, x86). Atomic downloads it at interactive startup or on the first Git package install or update, and updates it when a release pins a newer copy.
+- **Portable Git on `PATH`:** If no `git` is on `PATH`, the `bash` tool prepends portable Git so agents can run `git`. If an older system `git` is on `PATH`, your shell keeps it while Atomic uses portable Git internally. Close running Atomic sessions before deleting `~/.atomic/agent/bin/git/`.
 - **HTTPS certificates with portable Git:** Linux uses its bundled CA file (overridable with `GIT_SSL_CAINFO`, which wins over `http.sslCAInfo`) and requires system `libcurl` (for example `apt install libcurl4`) for HTTPS clones and fetches. macOS uses system trust, and Windows uses the Windows certificate store.
 
 If no suitable Git is installed and portable download is unavailable, install Git for your system (run Linux package-manager commands as root):
@@ -327,7 +328,10 @@ Check these fixes if an install or update fails:
 - **Download failed or checksum mismatch:** Atomic keeps your previous version when a download fails. Check your network connection and retry `atomic update`. If checksum verification fails repeatedly, report the error and the release version.
 - **Update can't confirm the new version:** Retry `atomic update`. If `atomic` no longer starts or fails again, rerun the [native installer](#release-archive).
 - **Install directory isn't writable:** Run `atomic update` as the operating-system account that owns the installation.
-- **Atomic exits with "Atomic can't create", "can't open" or "can't write to" a path in `~/.atomic`, with "permission denied":** Your account can't write in the folder where Atomic keeps its settings and sessions (`~/.atomic`), for example after running Atomic once as root with your `HOME` kept (`sudo -E` or `sudo env HOME=$HOME`). Run the command the message prints, then start Atomic again. It gives your account write access: `chmod` for a file or folder you own, or `sudo chown -R` to take back `~/.atomic` when another account owns part of it. Atomic prints no command when `~/.atomic` is itself a link, for a folder outside `~/.atomic` that a link inside it leads to, or for a home folder another account owns; ask whoever manages that folder. On a read-only file system, set the variable the message names to a folder on a writable file system.
+- **Permission denied in `~/.atomic`:** If Atomic exits with "Atomic can't create", "can't open", or "can't write to" a path in `~/.atomic`, your account lacks write access (for example after running Atomic as root with `sudo -E` or `sudo env HOME=$HOME`).
+  - Run the `chmod` or `sudo chown -R` command printed in the error, then start Atomic again.
+  - Atomic doesn't print a command if `~/.atomic` is a symlink, a symlink inside it points outside `~/.atomic`, or another account owns your home folder; ask whoever manages that folder for access.
+  - On a read-only file system, set the environment variable named in the error to a folder on a writable file system.
 - **`atomic --version` still prints the old version after updating:** Check which binary your shell resolves (`command -v atomic` on macOS/Linux, or `Get-Command atomic` in PowerShell) and put the updated launcher directory earlier on `PATH`.
 - **Archive update unsupported:** If your current version doesn't support archive updates (including after downgrading to `0.10.18`) or you unpacked an archive manually, rerun the [native installer](#release-archive). If another package manager installed Atomic, update through that tool or [configure a custom update command](/reference/cli#custom-update-command).
 
