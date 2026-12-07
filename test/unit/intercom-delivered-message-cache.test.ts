@@ -154,6 +154,29 @@ test.skipIf(process.platform === "win32")(
 
 // Windows refuses to replace a file SQLite holds open, so only POSIX can give the log's name to another file.
 test.skipIf(process.platform === "win32")(
+	"a first batch whose log takes another file's name before it commits is never reported durable",
+	async () => {
+		const dir = mkdtempSync(join(tmpdir(), "intercom-delivered-sync-first-"));
+		const path = join(dir, "delivered.sqlite");
+		try {
+			const cache = new DeliveredMessageCache(undefined, undefined, path);
+			assert.equal(cache.reserve("first", "signature-first"), "recorded");
+			const durable = cache.durable() ?? Promise.resolve();
+			// Before the batch commits, an empty file takes the log's name; the connection keeps writing the log it holds.
+			renameSync(`${path}-wal`, join(dir, "held-wal"));
+			writeFileSync(`${path}-wal`, "");
+			await assert.rejects(durable, /not the one the database writes/);
+			rmSync(`${path}-wal`);
+			renameSync(join(dir, "held-wal"), `${path}-wal`);
+			cache.close();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	},
+);
+
+// Windows refuses to replace a file SQLite holds open, so only POSIX can give the log's name to another file.
+test.skipIf(process.platform === "win32")(
 	"a sync never takes a file that took the log's name for the log the cache's connection writes",
 	async () => {
 		const dir = mkdtempSync(join(tmpdir(), "intercom-delivered-sync-replaced-"));

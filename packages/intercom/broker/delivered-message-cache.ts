@@ -506,7 +506,7 @@ export class DeliveredMessageCache {
 		[];
 	/** Set as the cache closes: what it synced itself settles its batches, not the syncer's ended thread. */
 	private closing = false;
-	/** The log this connection writes, opened once after its first commit: what the syncs are made on. */
+	/** The log this connection writes, opened once as the cache opened: what the syncs are made on. */
 	private walFd?: number;
 	/** Syncs what this cache commits off the caller's thread; undefined when it commits with a sync of its own. */
 	private syncer?: RecordSyncer;
@@ -563,7 +563,11 @@ export class DeliveredMessageCache {
 		// From here on a commit writes the log without syncing it on this thread: a thread of its own syncs it (and copies it
 		// into the database once it has grown), and a batch counts as durable only once that sync answered.
 		let syncer: RecordSyncer | undefined;
+		let wal: number | undefined;
 		try {
+			// The log this connection writes, opened here, right after the connection's statements above opened it: every sync
+			// is made on this file, never on one that takes its name later. Without it, commits sync on this thread.
+			wal = openSync(`${storagePath}-wal`, "r+");
 			syncer = startRecordSyncer(storagePath, {
 				busyTimeoutMs: DATABASE_BUSY_TIMEOUT_MS,
 				delayMs: recordSyncDelayMs(),
@@ -572,9 +576,11 @@ export class DeliveredMessageCache {
 			database.exec("PRAGMA synchronous = NORMAL");
 			database.exec("PRAGMA wal_autocheckpoint = 0");
 			this.syncer = syncer;
+			this.walFd = wal;
 		} catch {
 			// Without a thread to sync on, each commit syncs on this one, as before.
 			syncer?.stop();
+			if (wal !== undefined) closeSync(wal);
 			try {
 				database.exec("PRAGMA synchronous = FULL");
 			} catch {
@@ -833,7 +839,8 @@ export class DeliveredMessageCache {
 		}
 		this.restrictArtifacts();
 		const syncer = this.syncer;
-		if (syncer === undefined) {
+		const wal = this.walFd;
+		if (syncer === undefined || wal === undefined) {
 			batch.resolve();
 			return;
 		}
@@ -845,16 +852,7 @@ export class DeliveredMessageCache {
 			this.unsynced.splice(index, 1);
 			return true;
 		};
-		let sync: Promise<void>;
-		try {
-			// The log this connection now writes, opened once after its first commit made it: each sync is made on that file,
-			// never on one that later takes its name.
-			this.walFd ??= openSync(`${this.storagePath}-wal`, "r+");
-			sync = syncer.sync(this.walFd);
-		} catch (error) {
-			sync = Promise.reject(error);
-		}
-		sync.then(
+		syncer.sync(wal).then(
 			() => {
 				if (settled()) batch.resolve();
 			},
