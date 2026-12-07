@@ -4,6 +4,8 @@ All notable changes to Atomic's Intercom extension, `@bastani/intercom`, are doc
 
 ## [Unreleased]
 
+## [0.11.0-alpha.2] - 2026-12-07
+
 ### Breaking Changes
 
 - If Atomic crashed just before you upgraded, messages queued for ended subagents are reported as lost once. Each sender is told once that its message was lost, and none of those messages is delivered later. After an orderly exit, an upgrade keeps them as before.

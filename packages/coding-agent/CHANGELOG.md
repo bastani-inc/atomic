@@ -2,9 +2,47 @@
 
 ## [Unreleased]
 
+## [0.11.0-alpha.2] - 2026-12-07
+
+This prerelease fixes problems found in 0.11.0-alpha.1: Atomic starts with an unusual temporary folder, the held-file protection works on macOS, and busy sessions, subagent waits, and the message broker hold up under load. It also adds snapshot host commands for virtual machine memory images and for keys kept in files.
+
+**Breaking changes:** Before you upgrade from 0.11.0-alpha.1, check these changes:
+
+- **`atomic blockdiff` is removed.** The `create`, `apply`, `view`, and `probe` commands that 0.10.32-alpha.1 and 0.11.0-alpha.1 added are gone. Snapshots still use the `.bdiff` format. Remove `atomic blockdiff` from your scripts ([#7162](https://github.com/bastani-inc/atomic/pull/7162))
+- **Snapshot SDK names.** Listing a chain's generations is `listSnapshots`. `listSnapshotGenerations` still works as a deprecated alias until 0.12.0. `rollbackSnapshot()` and RPC `rollback_snapshot` take `generation` or `snapshotId` instead of `to`, and refuse a call that names only `to` with `invalid-setting`. `atomic snapshots rollback` refuses `--generation` together with `--snapshot` ([#7514](https://github.com/bastani-inc/atomic/pull/7514), [#7683](https://github.com/bastani-inc/atomic/pull/7683))
+- **One name per snapshot option.** `atomic snapshots` takes only the plain option names (`--storage`, `--base-storage`, `--chain`, `--credential-file`, `--base-credential-file`, `--mount-helper`), and the `--snapshots-<name>` spellings are unknown options (exit `2`). For one `atomic` run, set `ATOMIC_SNAPSHOTS_STORAGE`, `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE`, `ATOMIC_SNAPSHOTS_BASE_STORAGE`, `ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE`, or `ATOMIC_SNAPSHOTS_CHAIN` instead of the removed per-run `--snapshots-*` flags ([#7463](https://github.com/bastani-inc/atomic/pull/7463))
+- **Messages for ended subagents after a crash.** If Atomic's message broker crashed just before you upgraded, messages queued for ended subagents are reported as lost once: each sender is told once, and none is delivered later. After an orderly exit they're kept, as before ([#7524](https://github.com/bastani-inc/atomic/pull/7524))
+
+**Starting up**
+
+- **An unusual temporary folder no longer stops Atomic.** On Linux and macOS, when Atomic's folder is too deep for the message broker's socket and the broker moves its socket to a temporary folder, it ignores a relative or blank `TMPDIR` or `XDG_RUNTIME_DIR`, and it uses a private folder under `/tmp` instead of a `TMPDIR` that others can write to and that isn't sticky (such as one created under Ubuntu's default `0002` umask), or that is missing or read-only, instead of failing to start ([#7662](https://github.com/bastani-inc/atomic/pull/7662))
+- **A clear message for an unwritable state folder.** When your account can't write in `~/.atomic`, Atomic prints which file or folder it couldn't use and the command that gives your account access, instead of a stack trace ([#7592](https://github.com/bastani-inc/atomic/pull/7592))
+- **One engine on a busy machine.** Atomic waits for the engine it started early instead of starting a second one when the first is slow to answer ([#7633](https://github.com/bastani-inc/atomic/pull/7633))
+- **Windows network folders.** When a network share stops answering, the programs Atomic starts and the broker's identity commands still start in a local folder, even if Atomic was busy at that moment ([#7665](https://github.com/bastani-inc/atomic/pull/7665))
+
+**Sessions, subagents, and messages**
+
+- **Busy sessions without a UI read their messages.** A message that reaches a busy `atomic -p`, `--mode json`, or SDK session is read at its next step instead of refused, and a print run that has answered starts no new turn ([#7516](https://github.com/bastani-inc/atomic/pull/7516))
+- **Wait for a subagent by name.** `subagent` `wait` takes the ids `resume` takes: a child id, an Intercom name, or a run id ([#7405](https://github.com/bastani-inc/atomic/pull/7405))
+- **Long sessions write less.** With many subagents, an append no longer reads back the session's whole saved state or rewrites its whole resume index ([#7563](https://github.com/bastani-inc/atomic/pull/7563), [#7651](https://github.com/bastani-inc/atomic/pull/7651))
+- **The broker keeps answering on a busy disk.** It opens its message stores and hands on its start lock off its own thread ([#7507](https://github.com/bastani-inc/atomic/pull/7507), [#7524](https://github.com/bastani-inc/atomic/pull/7524))
+- **History search after a rewrite.** A session rewritten while it was being indexed is indexed from its current text ([#7685](https://github.com/bastani-inc/atomic/pull/7685))
+- **Copilot model lists.** A failed read of your GitHub Copilot model list is tried again on your next message instead of falling back to a model your account may not have ([#7578](https://github.com/bastani-inc/atomic/pull/7578))
+
+**Worktree snapshots**
+
+- **Held-file protection on macOS.** The read, write, and edit tools refuse Atomic's own open session store files on macOS too, which 0.11.0-alpha.1 listed as a known limit ([#7632](https://github.com/bastani-inc/atomic/pull/7632))
+- **Host commands for memory images and key files.** On Linux, `atomic snapshots host save --sleep --memory-encryption-key-file PATH` stores a virtual machine's memory image with the generation it saves, and `atomic snapshots host restore --memory-into DIR --memory-encryption-key-file PATH` writes it back; host commands read storage keys from files with `--encryption-key-file` and `--base-encryption-key-file` ([#7458](https://github.com/bastani-inc/atomic/pull/7458), [#7599](https://github.com/bastani-inc/atomic/pull/7599))
+- **No programs from the current folder.** Snapshots never run a program from the folder they run in, and on Windows always run Windows' own PowerShell ([#7570](https://github.com/bastani-inc/atomic/pull/7570))
+- **`atomic snapshots` in the help.** `atomic --help`, the README, and the CLI reference list `atomic snapshots` with the other subcommands ([#7496](https://github.com/bastani-inc/atomic/pull/7496))
+
+**Known limits**
+
+- On Windows, a generation saved through a shadow copy, as turn-end saves and elevated saves of a mounted worktree are, can't yet be restored into a folder, including by `fork --into`: Atomic stops with an error about the image's VHDX log. A fork that fails this way has already saved its new chain. Nothing is lost: the worktree and the saved snapshots stay intact. See [#7682](https://github.com/bastani-inc/atomic/pull/7682).
+
 ### Breaking Changes
 
-- Since 0.11.0-alpha.1, listing a chain's generations is `listSnapshots` (`ListSnapshotsOptions`, `RpcClient.listSnapshots`), as the CLI's `snapshots list` and RPC's `list_snapshots` say. A rollback names its target with exactly one of `generation` (a whole number of 1 or more) or `snapshotId` (a non-empty string) instead of `to`, in `rollbackSnapshot`, RPC `rollback_snapshot` and `RpcClient.rollbackSnapshot`; `to`, both fields or neither is refused with `invalid-setting` before anything runs. `atomic snapshots rollback` refuses `--generation` together with `--snapshot` instead of picking one ([#7514](https://github.com/bastani-inc/atomic/pull/7514))
+- Since 0.11.0-alpha.1, listing a chain's generations is `listSnapshots` (`ListSnapshotsOptions`, `RpcClient.listSnapshots`), as the CLI's `snapshots list` and RPC's `list_snapshots` say. A rollback names its target with exactly one of `generation` (a whole number of 1 or more) or `snapshotId` (a non-empty string) instead of `to`, in `rollbackSnapshot`, RPC `rollback_snapshot` and `RpcClient.rollbackSnapshot`; a call with both fields, or with neither (such as one that names only `to`), is refused with `invalid-setting` before anything runs. `atomic snapshots rollback` refuses `--generation` together with `--snapshot` instead of picking one ([#7514](https://github.com/bastani-inc/atomic/pull/7514))
 
 ### Added
 
@@ -29,6 +67,7 @@
 - `atomic -p` and `atomic --mode json` no longer start a turn for a message, task notice or task heartbeat that arrives after the run has finished its prompts: a saved session records it. A turn that such a message started a moment earlier, even one still being prepared, ends before the answer is printed, and an interrupt that was still on its way starts nothing. `atomic -p` prints the reply to your prompts, not the reply of a turn that such a message started on its own; `--mode json` streams that turn too and exits `1` when the last message it streamed is a model error.
 - When your account can't write in the folder where Atomic keeps its state (such as `~/.atomic` after running Atomic once as root with your `HOME` kept), `atomic`, `atomic -p` and the RPC mode no longer crash with a stack trace, including when the session store can't be opened. They print which file or folder Atomic couldn't create, open or write, and why, then exit with status 1. For a file or folder of Atomic's own, they also print a command that gives your account write access (`chmod`, `sudo chown -R` to take back `~/.atomic`, or `icacls` in PowerShell on Windows).
 - On Windows, when Atomic runs in a folder on a network share that stops answering, the programs it starts (git, MCP servers, shell helpers) still start in a local folder such as `C:\Windows` if Atomic itself was busy while it checked folders. Before, a busy moment could use up the whole check, and the program started in the share's folder, where it could hang.
+- On macOS, the read, write, and edit tools refuse Atomic's own open session store files, such as the SQLite store's `-shm` file, as they do on Linux and Windows. 0.11.0-alpha.1 looked for the store's open files through `/dev/fd`, which doesn't report them on macOS, and listed this as a known limit ([#7632](https://github.com/bastani-inc/atomic/pull/7632))
 
 ### Removed
 
