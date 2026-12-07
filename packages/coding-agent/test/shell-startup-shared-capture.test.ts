@@ -52,24 +52,29 @@ function reads(): number {
 	return existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean).length : 0;
 }
 
-function environment(sessionId: string | undefined): NodeJS.ProcessEnv {
+function environment(sessionId: string | undefined, intercomId?: string): NodeJS.ProcessEnv {
 	return {
 		HOME: home,
 		PATH: "/usr/bin:/bin",
 		TERM: "dumb",
 		LANG: "C.UTF-8",
 		...(sessionId === undefined ? {} : { ATOMIC_SESSION_ID: sessionId, PI_SESSION_ID: sessionId }),
+		...(intercomId === undefined ? {} : { ATOMIC_INTERCOM_SESSION_ID: intercomId }),
 	};
 }
 
 /** One session's startup files, as a subagent the same parent starts gets them: its own id and temp directory. */
-function session(id: string, cwd = sandbox, options: { withId?: boolean } = {}): ShellStartupFiles {
+function session(
+	id: string,
+	cwd = sandbox,
+	options: { withId?: boolean; intercomId?: string } = {},
+): ShellStartupFiles {
 	const tempDir = join(sandbox, `tmp-${id}`);
 	const files = new ShellStartupFiles({
 		enabled: () => true,
 		tempDir: () => tempDir,
 		cwd: () => cwd,
-		env: async () => environment(options.withId === false ? undefined : id),
+		env: async () => environment(options.withId === false ? undefined : id, options.intercomId),
 	});
 	sessions.push(files);
 	return files;
@@ -189,6 +194,17 @@ describe.runIf(process.platform !== "win32")("sessions that start together share
 		assert.equal(reads(), 1);
 		assert.equal(runWith("s1", setups[0], 'echo "$ATOMIC_SESSION_ID $PI_SESSION_ID"').trim(), "s1 s1");
 		assert.equal(runWith("s2", setups[1], 'echo "$ATOMIC_SESSION_ID $PI_SESSION_ID"').trim(), "s2 s2");
+	});
+
+	test("a session and its subagents share a read though the process's Intercom session id changed between them", async () => {
+		bashrc("alias greet='echo hi'\n");
+		const first = session("s1", sandbox, { intercomId: "parent-intercom" });
+		const second = session("s2", sandbox, { intercomId: "child-intercom" });
+
+		const setups = await Promise.all([first.prepare("bash", undefined), second.prepare("bash", undefined)]);
+
+		assert.equal(reads(), 1);
+		assert.equal(runWith("s2", setups[1], "greet").trim(), "hi");
 	});
 
 	test("a shared read names no session's own temp folder to the startup files", async () => {

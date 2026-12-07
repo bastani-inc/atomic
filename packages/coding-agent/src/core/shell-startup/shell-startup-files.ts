@@ -387,7 +387,13 @@ type SharedCaptureResult =
 const sharedCaptures = new Map<string, SharedCapture>();
 
 /** Variables that name one session: a read another session may use gets {@link SHARED_READ_SESSION_ID} in them. */
-const SESSION_VARIABLES = new Set(["ATOMIC_SESSION_ID", "PI_SESSION_ID", "ATOMIC_SESSION_FILE", "PI_SESSION_FILE"]);
+const SESSION_VARIABLES = new Set([
+	"ATOMIC_SESSION_ID",
+	"PI_SESSION_ID",
+	"ATOMIC_SESSION_FILE",
+	"PI_SESSION_FILE",
+	"ATOMIC_INTERCOM_SESSION_ID",
+]);
 
 /**
  * What the session variables hold while the shell reads the startup files for sessions that may share the read: the

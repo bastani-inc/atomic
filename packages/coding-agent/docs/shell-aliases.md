@@ -22,17 +22,17 @@ Once a model turn has run for a quarter of a second, your shell starts reading i
 
 ### Sessions that start together
 
-Sessions that start together, such as subagents that one session starts at once, share one read of your bash or zsh startup files. A session uses what another session's read recorded, instead of starting your shell again, when all of the following are true:
+Sessions that start together, such as a session and the subagents it starts at once, share one read of your bash or zsh startup files. A session uses what another session's read recorded, instead of starting your shell again, when all of the following are true:
 
 - Both run in the same Atomic process, with the same shell and working directory.
-- Both have the same environment, apart from the session's own ID. Atomic also sets the session's provider, model, and reasoning level in the environment (see [Bash and PowerShell session environment](/environment-variables#bash-and-powershell-session-environment)), so sessions that use different models read the files separately.
+- Both have the same environment, apart from the variables that name one session, such as `ATOMIC_SESSION_ID` and `PI_SESSION_ID`. Atomic also sets the session's provider, model, and reasoning level in the environment (see [Bash and PowerShell session environment](/environment-variables#bash-and-powershell-session-environment)), so sessions that use different models read the files separately.
 - The other session started reading less than 30 seconds earlier.
 
-Each session still keeps its own copy of the record, so closing one session leaves the other sessions' copies in place.
+Closing one session doesn't affect the others.
 
 A change to one of the startup files in [Which startup files Atomic reads](#which-startup-files-atomic-reads), or to the system-wide files that those shells read, reaches the next session right away, because a session never uses a read of the older files. A change to another file that they source, such as a version manager's script, can take up to 30 seconds to reach a new session.
 
-While your shell reads its startup files for sessions that can share the read, `ATOMIC_SESSION_ID` and `PI_SESSION_ID` hold an ID that those sessions have in common, not each session's own. A check that `ATOMIC_SESSION_ID` is set works as before, and commands always get their session's own ID. When something your startup files define contains that ID, for example with `export LOG_FILE="/tmp/$ATOMIC_SESSION_ID.log"`, each session reads the files again with its own ID.
+While your shell reads its startup files for sessions that can share the read, those variables hold an ID that the sessions have in common, not each session's own. A check that `ATOMIC_SESSION_ID` is set works as before, and commands get these variables exactly as they would without a shared read. When something your startup files define contains that ID, for example with `export LOG_FILE="/tmp/$ATOMIC_SESSION_ID.log"`, each session reads the files again with its own ID.
 
 Each session also reads the startup files itself in these cases:
 
