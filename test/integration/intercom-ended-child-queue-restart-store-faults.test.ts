@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	statSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, test, vi } from "vitest";
@@ -15,6 +25,11 @@ import {
 	getBrokerPidPath,
 	getBrokerSocketReplacementLockPath,
 } from "../../packages/intercom/broker/paths.js";
+import {
+	newStartIdentity,
+	pidPublication,
+	readPidPublication,
+} from "../../packages/intercom/broker/pid-publication.js";
 import { acquireSocketReplacementLock } from "../../packages/intercom/broker/socket-replacement-lock.js";
 import { sleep } from "../helpers/runtime.js";
 import {
@@ -44,8 +59,14 @@ afterAll(cleanupEndedQueueRestartFixtures);
 test(
 	"a store an older broker may have served past drops what it kept and takes a new identity: told lost once, never delivered (#5999)",
 	async () => {
-		for (const after of ["crashed", "exited", "crashed under the holder's pid"] as const) {
-			const label = `older-${after.replaceAll(" ", "-").replaceAll("'", "")}`;
+		const variants = [
+			"crashed",
+			"exited",
+			"crashed under the holder's pid",
+			"crashed under the holder's pid, of an earlier version",
+		] as const;
+		for (const after of variants) {
+			const label = `older-${variants.indexOf(after)}`;
 			const host = new Host();
 			await host.start();
 			const memory = new EndedQueueMemory();
@@ -54,14 +75,19 @@ test(
 				await host.kill();
 				// An older broker served in between and crashed: its pid file names it, not the store's holder.
 				writeFileSync(getBrokerPidPath(host.agentDir), "999999");
-			} else if (after === "crashed under the holder's pid") {
+			} else if (after.startsWith("crashed under the holder's pid")) {
 				await host.kill();
-				// An older broker that got the holder's pid again (pid reuse) served in between and crashed: it wrote the
-				// pid file as every broker does as it starts, with the same pid, a moment after the holder wrote it.
+				// A broker that got the holder's pid again (pid reuse) served in between and crashed. It wrote the pid file
+				// as every broker does as it starts: the same pid, with its own start identity or, from an earlier version,
+				// none. Its write time is set back to the holder's, so only what the file says tells the two apart.
 				const pidPath = getBrokerPidPath(host.agentDir);
-				const holderPid = readFileSync(pidPath, "utf8");
-				await sleep(50);
-				writeFileSync(pidPath, holderPid);
+				const { pid } = readPidPublication(readFileSync(pidPath, "utf8"));
+				const { atime, mtime } = statSync(pidPath);
+				writeFileSync(
+					pidPath,
+					after === "crashed under the holder's pid" ? pidPublication(Number(pid), newStartIdentity()) : pid,
+				);
+				utimesSync(pidPath, atime, mtime);
 			} else {
 				await requestShutdown(host);
 				await host.exited();
@@ -86,6 +112,40 @@ test(
 			await sleep(SETTLE_MS);
 			assert.deepEqual(continued.received, [], `${after}: what its sender was told was lost is never delivered`);
 		}
+	},
+	RESTART_TEST_TIMEOUT_MS,
+);
+
+test(
+	"a store whose holder of an earlier version crashed is dropped by the next broker: each sender is told once that its message was lost, and it is never delivered (#5999)",
+	async () => {
+		const host = new Host();
+		await host.start();
+		const memory = new EndedQueueMemory();
+		const { ownerSession, childName, sender, messageId } = await heldMessage(host, "earlier-holder", memory);
+		await host.kill();
+		// What a holder of an earlier version (0.10.31) leaves when it crashes: a holder record of the store's identity and
+		// its pid alone, and a pid file of its pid alone. A pid alone does not tell it from a later broker with its pid.
+		const holderPath = `${getBrokerEndedChildQueuePath(host.agentDir)}.holder`;
+		const { storeId, pid } = JSON.parse(readFileSync(holderPath, "utf8")) as { storeId: string; pid: string };
+		writeFileSync(holderPath, JSON.stringify({ storeId, pid }));
+		writeFileSync(getBrokerPidPath(host.agentDir), pid);
+		await host.start();
+		const senderBack = await again(host, "earlier-holder-sender", sender, { memory });
+		await vi.waitFor(
+			() =>
+				assert.deepEqual(
+					senderBack.lost.map((lost) => lost.messageId),
+					[messageId],
+				),
+			WAIT,
+		);
+		const ownerBack = await owner(host, "earlier-holder", ownerSession);
+		await markEnded(ownerBack, childName, "stopped");
+		const continued = await resume(host, ownerBack, childName);
+		await sleep(SETTLE_MS);
+		assert.deepEqual(continued.received, [], "what its sender was told was lost is never delivered");
+		assert.equal(senderBack.lost.length, 1, "told once");
 	},
 	RESTART_TEST_TIMEOUT_MS,
 );
