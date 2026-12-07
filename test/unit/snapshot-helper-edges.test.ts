@@ -125,14 +125,15 @@ describe.skipIf(process.platform === "win32")("a worktree the mount helper mount
 		const marker = await readChainMarker(stateDir);
 		assert.equal(marker?.generation, 1);
 		assert.equal(marker?.imageGeneration, 0);
-		// Where the diff reads changes from shared extents (Linux XFS or btrfs with reflinks) it needs no fallback; where it
-		// falls back to reading the image, the reason it gives is the helper's, never a folder's limits.
+		// Only Linux tries the metadata engine first. Where it reads changes from shared extents (XFS or btrfs with reflinks)
+		// it needs no fallback; where it falls back to reading the image, the reason it gives is the helper's, never a
+		// folder's limits. Elsewhere the diff reads the image from the start, with nothing to fall back from.
 		const probed = await loadNativeBlockdiff().blockdiffProbe(host.sandbox.root);
 		assert.equal(
 			saved.fallbackReason,
-			probed.recommendedEngine === "metadata-only"
-				? undefined
-				: "the mount helper's copy is read through its descriptor, which has no folder to probe for shared extents; using content diffing",
+			process.platform === "linux" && probed.recommendedEngine !== "metadata-only"
+				? "the mount helper's copy is read through its descriptor, which has no folder to probe for shared extents; using content diffing"
+				: undefined,
 		);
 	});
 
