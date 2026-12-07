@@ -41,6 +41,37 @@ async function withEnv(env: Record<string, string>, body: () => Promise<void>): 
 	}
 }
 
+test("waiting for every outstanding write stays behind a batch still syncing when a later batch fails to commit", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "intercom-delivered-settled-"));
+	const path = join(dir, "delivered.sqlite");
+	try {
+		await withEnv({ [BROKER_RECORD_SYNC_DELAY_ENV]: "1500", [BROKER_COMMIT_FAILS_FOR_ENV]: "later" }, async () => {
+			const cache = new DeliveredMessageCache(undefined, undefined, path);
+			try {
+				// The earlier batch commits and waits for its slow sync, as a held send that has not gone out yet does.
+				assert.equal(cache.reserve("earlier", "signature-earlier"), "recorded");
+				let earlierSettled = false;
+				const settle = () => {
+					earlierSettled = true;
+				};
+				cache.durable()!.then(settle, settle);
+				await new Promise((resolveTurn) => setImmediate(resolveTurn));
+				// A later batch is open, and its commit will fail.
+				assert.equal(cache.reserve("later", "signature-later"), "recorded");
+				cache.durable()!.catch(() => undefined);
+				const outstanding = cache.settled();
+				assert.ok(outstanding, "writes are outstanding");
+				await outstanding;
+				assert.equal(earlierSettled, true, "the wait ended before the earlier batch's sync answered");
+			} finally {
+				cache.close();
+			}
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("a slow sync of a commit holds no timer of the thread that wrote it, and its records count as durable only once it ends", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "intercom-delivered-sync-"));
 	const path = join(dir, "delivered.sqlite");
