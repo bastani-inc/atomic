@@ -181,7 +181,8 @@ export function armSessionQuitStops(session: object): void {
 
 /**
  * Runs `stop` once `session` starts a quit that {@link armSessionQuitStops} armed, or at once when it already has.
- * A registration outlives a reload of the session, as {@link sessionQuitSignal} does. Returns the unregistration.
+ * Unlike {@link sessionQuitSignal}, a registration outlives a reload of the session, which renews its signals.
+ * Returns the unregistration.
  */
 export function onSessionQuit(session: object, stop: () => void): () => void {
 	if (quitBegun.has(session)) {
@@ -336,6 +337,5 @@ export async function untilShutdownHandlerDeadline(
 
 export function renewSessionWork(session: object): void {
 	lifetimes.delete(session);
-	// A reload doesn't quit the session: whoever took its quit signal before the reload still hears its quit.
-	if (quitSignals.get(session)?.signal.aborted === true) quitSignals.delete(session);
+	quitSignals.delete(session);
 }

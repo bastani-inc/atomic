@@ -38,7 +38,7 @@ test("an extension's session quit signal aborts as the session starts to quit, b
 	}
 });
 
-test("a reload doesn't abort an extension's session quit signal, and a later quit still aborts the one it took before", async () => {
+test("a reload doesn't abort an extension's session quit signal, and the quit after it aborts the one it reads then", async () => {
 	const loader = createTestResourceLoader({ extensionsResult: await createTestExtensionsResult([]) });
 	loader.prepareReload = async () => {
 		throw new Error("candidate rejected");
@@ -47,14 +47,14 @@ test("a reload doesn't abort an extension's session quit signal, and a later qui
 	try {
 		await harness.session.bindExtensions({});
 		const ctx = harness.session.extensionRunner.createContext();
-		const quit = getExtensionContextQuitSignal(ctx);
-		assert.ok(quit);
+		assert.equal(getExtensionContextQuitSignal(ctx)?.aborted, false);
 		await assert.rejects(harness.session.reload(), /candidate rejected/);
-		assert.equal(quit.aborted, false);
+		const quit = getExtensionContextQuitSignal(ctx);
+		assert.equal(quit?.aborted, false);
 
 		await harness.session.dispose();
 
-		assert.equal(quit.aborted, true, "the quit after the reload aborts the signal taken before it");
+		assert.equal(quit?.aborted, true);
 	} finally {
 		await harness.cleanup();
 	}
