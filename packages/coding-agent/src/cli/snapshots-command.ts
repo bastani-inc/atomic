@@ -1331,8 +1331,9 @@ function withTypedStorageOptions(
 	if (!typedOptionsUsed(env)) return text;
 	const host = typedArgs[0] === "host";
 	const subcommand = (host ? HOST_VERBS.get(typedArgs[1] ?? "")?.[0] : typedArgs[0]) ?? "";
+	// The last of a repeated option is the one the command parsed.
 	const typedValue = (option: string): string | undefined => {
-		const at = typedArgs.indexOf(option);
+		const at = typedArgs.lastIndexOf(option);
 		return at > 0 ? typedArgs[at + 1] : undefined;
 	};
 	const worktreeNamed = WORKTREE_SUBCOMMANDS.has(subcommand) && typedValue("--worktree") !== undefined;

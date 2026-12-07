@@ -445,7 +445,8 @@ describe("a restore or fork over unsaved changes", () => {
 				`Run \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(mountB)}\` to save local edits on a new chain, ` +
 				`or \`atomic snapshots restore --chain forked-target --into ${quoteShellWord(mountB)} --force\` ` +
 				"(force: true) to discard local edits and restore. " +
-				`Fix that, then run \`atomic snapshots restore --snapshots --chain forked-target --into ${quoteShellWord(mountB)}\`.`,
+				`Fix that, then run \`atomic snapshots restore --snapshots --chain forked-target --into ${quoteShellWord(mountB)} ` +
+				`--image ${quoteShellWord(foreign)}\`.`,
 		);
 	});
 });

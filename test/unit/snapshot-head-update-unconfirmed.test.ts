@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
 	registerSnapshotObjectStoreProvider,
@@ -109,12 +110,13 @@ function escapeRegExp(text: string): string {
 	return text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 }
 
-/** The words for a head update of `chain` to `generation` that the storage may have taken. */
-function unconfirmed(chain: string, generation: number): string {
+/** The words for a head update of `chain` to `generation` that the storage may have taken, read with `folder`'s settings. */
+function unconfirmed(chain: string, generation: number, folder: string): string {
 	return (
 		"The storage throttled the request. Atomic gave up after 3 tries, waiting between them; the last one was throttled " +
 		`too. Atomic sent the update that makes generation ${generation} the head of chain "${chain}", but can't tell ` +
-		`whether the storage took it. Run \`atomic snapshots list --chain ${chain}\` to see, before you run the command again.`
+		`whether the storage took it. Run \`atomic snapshots list --chain ${chain} --worktree ${quoteShellWord(folder)}\` to see, ` +
+		"before you run the command again."
 	);
 }
 
@@ -127,7 +129,7 @@ describe("a head update the storage may have taken before it throttled", () => {
 		assert.ok(!refused.saved);
 		assert.equal(refused.error.code, "throttled");
 		assert.equal(refused.error.retryable, true);
-		assert.equal(refused.error.message, unconfirmed(CHAIN, 2));
+		assert.equal(refused.error.message, unconfirmed(CHAIN, 2, env.mountA));
 
 		env.faults.after = undefined;
 		assert.deepEqual(await generations(env), [1, 2]);
@@ -149,7 +151,7 @@ describe("a head update the storage may have taken before it throttled", () => {
 		assert.ok(isSnapshotError(error), String(error));
 		assert.equal(error.code, "throttled");
 		assert.equal(error.retryable, true);
-		assert.equal(error.message, unconfirmed(CHAIN, 3));
+		assert.equal(error.message, unconfirmed(CHAIN, 3, env.mountA));
 		assert.equal(readImageSlice(env.imageA, BLOCK * 5)[0], 0xbb);
 	});
 
@@ -163,7 +165,7 @@ describe("a head update the storage may have taken before it throttled", () => {
 		);
 		assert.ok(isSnapshotError(error), String(error));
 		assert.equal(error.code, "throttled");
-		assert.equal(error.message, unconfirmed("forked", 1));
+		assert.equal(error.message, unconfirmed("forked", 1, process.cwd()));
 	});
 
 	test("a fork whose new chain is published but whose files then can't be read names the chain it made", async () => {
@@ -172,7 +174,15 @@ describe("a head update the storage may have taken before it throttled", () => {
 		await mountFolderOlderThanRestore(into);
 		env.faults.after = "throttled-reads";
 
-		const error = await forkSnapshot({ fromChain: CHAIN, chain: "forked", into, ...env.common }).then(
+		const imagePath = join(env.sandbox.imageDir, "forked.img");
+		const error = await forkSnapshot({
+			fromChain: CHAIN,
+			chain: "forked",
+			into,
+			imagePath,
+			verifyBase: true,
+			...env.common,
+		}).then(
 			() => assert.fail("the fork put the files in the folder"),
 			(caught: unknown) => caught,
 		);
@@ -184,7 +194,11 @@ describe("a head update the storage may have taken before it throttled", () => {
 			new RegExp(
 				`^Forked chain ${CHAIN} generation 1 to the new chain forked \\(snap-[0-9a-f]+\\), but its files couldn't be put ` +
 					`in ${escapeRegExp(into)}: ${escapeRegExp("The storage throttled the request. Atomic gave up after 3 tries, waiting between them; the last one was throttled too.")} ` +
-					`${escapeRegExp(`Fix that, then run \`atomic snapshots restore --snapshots --chain forked --into ${quoteShellWord(into)}\`.`)}$`,
+					escapeRegExp(
+						`Fix that, then run \`atomic snapshots restore --snapshots --chain forked --into ${quoteShellWord(into)} ` +
+							`--image ${quoteShellWord(imagePath)} --verify-base\`.`,
+					) +
+					"$",
 				"u",
 			),
 		);

@@ -2849,7 +2849,7 @@ async function restoreSnapshotAttempt(
 							});
 						}
 						throw headSwapSent && !DEFINITE_REFUSAL_CODES.has(mapped.code)
-							? unconfirmedHeadUpdateError(casErr, chain, newGen)
+							? unconfirmedHeadUpdateError(casErr, chain, newGen, mountPoint)
 							: casErr;
 					}
 				}
@@ -3488,7 +3488,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 		} catch (publishErr) {
 			const code = toSnapshotError(publishErr).code;
 			if (!headSwapSent || code === "chain-conflict" || DEFINITE_REFUSAL_CODES.has(code)) throw publishErr;
-			throw unconfirmedHeadUpdateError(publishErr, targetChain, 1);
+			throw unconfirmedHeadUpdateError(publishErr, targetChain, 1, cwd);
 		}
 
 		// The new chain is published now: a restore into the folder that then fails names it, so the caller learns the
@@ -3522,7 +3522,9 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 					message:
 						`Forked chain ${forkedFrom.chain} generation ${forkedFrom.generation} to the new chain ${targetChain} ` +
 						`(${forkedSnapshotId}), but its files couldn't be put in ${folder}: ${failureText(failure)} Fix that, then run ` +
-						`\`atomic snapshots restore --snapshots --chain ${quoteShellWord(targetChain)} --into ${quoteShellWord(folder)}\`.`,
+						`\`atomic snapshots restore --snapshots --chain ${quoteShellWord(targetChain)} --into ${quoteShellWord(folder)}` +
+						`${options.imagePath !== undefined ? ` --image ${quoteShellWord(resolve(options.imagePath))}` : ""}` +
+						`${options.verifyBase === true ? " --verify-base" : ""}\`.`,
 					retryable: failure.retryable,
 					cause: error,
 				});

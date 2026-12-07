@@ -375,6 +375,31 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		);
 	});
 
+	it("a restore given --into twice reads a relative credential file from the folder it used, the last one", async () => {
+		const first = join(tempDir, "first");
+		const worktree = join(tempDir, "wt");
+		const folder = quoteShellWord(worktree);
+		restore.outcome = new SnapshotError({
+			code: "chain-conflict",
+			message: `Run \`atomic snapshots save --worktree ${folder} --chain a\` to keep them in this chain.`,
+		});
+		const refused = await run([
+			"restore",
+			"--chain",
+			"a",
+			"--into",
+			first,
+			"--into",
+			worktree,
+			"--credential-file",
+			"c.json",
+		]);
+		assert.equal(
+			refused.stderr,
+			`Error (chain-conflict): Run \`atomic snapshots save --worktree ${folder} --chain a --credential-file ${quoteShellWord(join(worktree, "c.json"))}\` to keep them in this chain.`,
+		);
+	});
+
 	it("a save named by --worktree suggests commands with the credential file it read from the folder it ran in", async () => {
 		const worktree = join(tempDir, "wt");
 		const folder = quoteShellWord(worktree);
@@ -408,7 +433,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		});
 		for (const json of [false, true]) {
 			restore.saveOutcomes = [
-				{ saved: false, omitted: [], error: unconfirmedHeadUpdateError(throttled, "c1", 4), ms: 1 },
+				{ saved: false, omitted: [], error: unconfirmedHeadUpdateError(throttled, "c1", 4, tempDir), ms: 1 },
 			];
 			const refused = await run([
 				"host",
@@ -428,7 +453,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			const setting = JSON.stringify({ mode: "aes-256-gcm", keyFile: join(tempDir, "keys/chain.key") });
 			assert.ok(
 				message.endsWith(
-					"Run `atomic snapshots list --chain c1 --storage s3://team-bucket/snaps` to see, before you run the command " +
+					`Run \`atomic snapshots list --chain c1 --worktree ${quoteShellWord(tempDir)} --storage s3://team-bucket/snaps\` to see, before you run the command ` +
 						"again. That command doesn't take --encryption-key-file: first set snapshots.encryption to " +
 						`${setting} in your settings.`,
 				),
@@ -613,7 +638,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			retryable: true,
 		});
 		restore.saveOutcomes = [
-			{ saved: false, omitted: [], error: unconfirmedHeadUpdateError(throttled, "c1", 4), ms: 1 },
+			{ saved: false, omitted: [], error: unconfirmedHeadUpdateError(throttled, "c1", 4, tempDir), ms: 1 },
 		];
 		const refused = await run(["save", "--chain", "c1", "--storage", "s3://team-bucket/snaps"]);
 		assert.equal(refused.code, 1);
@@ -621,12 +646,12 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			'S3 throttled requests while updating "heads/c1.json" under s3://team-bucket/snaps (SlowDown). ' +
 			"Atomic gave up after 3 tries, waiting between them; the last one was throttled too. Atomic sent the update that " +
 			'makes generation 4 the head of chain "c1", but can\'t tell whether the storage took it. Run ' +
-			"`atomic snapshots list --chain c1 --storage s3://team-bucket/snaps` to see, before you run the command again.";
+			`\`atomic snapshots list --chain c1 --worktree ${quoteShellWord(tempDir)} --storage s3://team-bucket/snaps\` to see, before you run the command again.`;
 		assert.equal(refused.stderr, `Error (throttled): ${words}`);
 
 		// A host's JSON events end with the same words.
 		restore.saveOutcomes = [
-			{ saved: false, omitted: [], error: unconfirmedHeadUpdateError(throttled, "c1", 4), ms: 1 },
+			{ saved: false, omitted: [], error: unconfirmedHeadUpdateError(throttled, "c1", 4, tempDir), ms: 1 },
 		];
 		const events = await run([
 			"host",

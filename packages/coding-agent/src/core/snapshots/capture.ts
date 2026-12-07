@@ -1566,16 +1566,21 @@ export function failureText(failure: SnapshotError): string {
  * The failure of a save or fork after it sent the update that makes generation `generation` the head of chain `chain`,
  * when nothing says whether the storage took it: a reply can be lost after the storage took the update, and the tries
  * after it can then fail. It keeps the failure's code and `retryable`, and says to look at the chain before running
- * the command again.
+ * the command again, with the settings of `folder`, the one the command read its settings in.
  */
-export function unconfirmedHeadUpdateError(error: unknown, chain: string, generation: number): SnapshotError {
+export function unconfirmedHeadUpdateError(
+	error: unknown,
+	chain: string,
+	generation: number,
+	folder: string,
+): SnapshotError {
 	const failure = toSnapshotError(error);
 	return new SnapshotError({
 		code: failure.code,
 		message:
 			`${failureText(failure)} Atomic sent the update that makes generation ${generation} the head of chain "${chain}", but can't tell ` +
-			`whether the storage took it. Run \`atomic snapshots list --chain ${quoteShellWord(chain)}\` to see, before you run ` +
-			"the command again.",
+			`whether the storage took it. Run \`atomic snapshots list --chain ${quoteShellWord(chain)} --worktree ${quoteShellWord(folder)}\` ` +
+			"to see, before you run the command again.",
 		retryable: failure.retryable,
 		cause: error,
 	});
@@ -4480,7 +4485,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					cause: publishErr,
 				});
 			}
-			throw headUntouched ? publishErr : unconfirmedHeadUpdateError(publishErr, chain, nextGenNumber);
+			throw headUntouched ? publishErr : unconfirmedHeadUpdateError(publishErr, chain, nextGenNumber, mountPoint);
 		}
 
 		const nextGeneration = published.headGeneration ?? nextGenNumber;
