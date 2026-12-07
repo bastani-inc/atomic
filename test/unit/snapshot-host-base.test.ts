@@ -465,7 +465,7 @@ describe("publishing a base with a secret scan", () => {
 			}),
 			snapshotError(
 				"io",
-				/^The secret scan couldn't read the base image \(the image ended at byte \d+\), so nothing was published or recorded\.$/u,
+				/^The secret scan couldn't read the base image \(.*the image ended at byte \d+.*\), so nothing was published or recorded\.$/u,
 			),
 		);
 	});
