@@ -164,15 +164,46 @@ async function closeBroker({ state, bus }: OpenedBrokerState): Promise<void> {
 	await state.close();
 }
 
+/** Long enough that a broker's wake-up bus never polls the database during a test. */
+const NO_POLL_MS = 3_600_000;
+/** How many times {@link openTimedBroker} opens a broker before it gives up on one whose open ran nothing again. */
+const TIMED_OPEN_ATTEMPTS = 5;
+
 /**
- * A broker on the scope's database whose connections end a wait at `statementTimeoutMs`, for the call under test.
+ * A broker on the scope's database whose connections end a wait at `statementTimeoutMs`, and which has reported no rerun
+ * yet. A database reports only its first rerun as a warning, the signal {@link outlivingLockTimeout} waits for, so the
+ * call under test must be the first statement of this broker to run again. Its open reads the schema under the same
+ * timeout: when that read ran again, the warning is spent, and the broker is closed and opened anew. Its wake-up bus never
+ * polls, so nothing but the open and the call runs on it.
  */
 async function openTimedBroker(
 	scope: PostgresScope,
 	statementTimeoutMs: number,
 ): Promise<{ opened: OpenedBrokerState; opens: number }> {
-	const opened = await openIntercomBrokerState({ openDatabase: () => scope.open({ statementTimeoutMs }) });
-	return { opened, opens: 1 };
+	const spent: string[] = [];
+	for (let opens = 1; opens <= TIMED_OPEN_ATTEMPTS; opens++) {
+		const reruns: string[] = [];
+		const listener = (warning: Error) => {
+			if (warning.name === "StorageTransientError" && warning.message.includes(scope.name))
+				reruns.push(warning.message);
+		};
+		process.on("warning", listener);
+		let opened: OpenedBrokerState;
+		try {
+			opened = await openIntercomBrokerState(
+				{ openDatabase: () => scope.open({ statementTimeoutMs }) },
+				{ pollIntervalMs: NO_POLL_MS, listeningPollIntervalMs: NO_POLL_MS },
+			);
+			// A rerun's warning is emitted a tick after the run that failed.
+			await new Promise((resolve) => setImmediate(resolve));
+		} finally {
+			process.off("warning", listener);
+		}
+		if (reruns.length === 0) return { opened, opens };
+		spent.push(...reruns);
+		await closeBroker(opened);
+	}
+	throw new Error(`every open of the timed broker ran a statement again:\n${spent.join("\n")}`);
 }
 
 describe.skipIf(postgresSkipReason !== undefined)("Intercom on PostgreSQL outlives a lock timeout", () => {
