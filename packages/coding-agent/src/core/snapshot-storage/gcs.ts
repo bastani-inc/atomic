@@ -57,6 +57,7 @@ import {
 	withSnapshotRetry,
 } from "./retry.js";
 import {
+	assertResponseSize,
 	Crc32cHasher,
 	checkRangedResponse,
 	collectStreamVerified,
@@ -66,12 +67,14 @@ import {
 	isReplayableByteSource,
 	iterateSourceChunks,
 	md5Base64Bytes,
+	objectSizeMismatch,
 	parseHttpDate,
 	RangeDownloadUnsupportedError,
 	readByteSourceToBuffer,
 	readRangedBody,
 	sha256Bytes,
 	storedByFirstByte,
+	webStreamToAsyncIterable,
 	writeStreamToFileAtomic,
 } from "./stream-utils.js";
 import {
@@ -198,22 +201,6 @@ function parseGcsErrorMessage(text: string, status: number): string {
 		// Fall back to plain body text
 	}
 	return text.trim() || `GCS returned HTTP ${status}`;
-}
-
-async function* webStreamToAsyncIterable(stream: ReadableStream<Uint8Array> | null): AsyncIterable<Uint8Array> {
-	if (stream === null) return;
-	const reader = stream.getReader();
-	try {
-		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			if (value !== undefined && value.byteLength > 0) {
-				yield value;
-			}
-		}
-	} finally {
-		reader.releaseLock();
-	}
 }
 
 export class GcsSnapshotObjectStore implements SnapshotObjectStore {
@@ -1684,10 +1671,12 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				this.objectJsonUrl(fullName, { alt: "media" }),
 				async (res, reqSignal) => {
 					const range = options?.range;
+					if (range === undefined) assertResponseSize(res, options?.sizeBytes, this.url, key);
 					const bytes =
 						range === undefined
 							? await collectStreamVerified(webStreamToAsyncIterable(res.body), {
 									expectedSha256,
+									expectedSize: options?.sizeBytes,
 									storageUrl: this.url,
 									key,
 									signal: reqSignal,
@@ -1724,6 +1713,9 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 			options?.expectedSha256 === null ? undefined : (options?.expectedSha256 ?? sha256FromDataObjectKey(key));
 		const raw = await this.headRaw(key, options?.signal);
 		if (raw === undefined) return false;
+		if (options?.sizeBytes !== undefined && raw.size !== options.sizeBytes) {
+			throw objectSizeMismatch(this.url, key, options.sizeBytes, raw.size);
+		}
 
 		const concurrency = this.tuning.multipartConcurrency ?? DEFAULT_MULTIPART_CONCURRENCY;
 		if (raw.size > this.tuning.multipartThresholdBytes && concurrency > 1) {
@@ -1753,6 +1745,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 								async (res, bodySignal) => ({
 									status: res.status,
 									bytes: await collectStreamVerified(webStreamToAsyncIterable(res.body), {
+										maxBytes: raw.size,
 										storageUrl: this.url,
 										key,
 										signal: bodySignal,
@@ -1781,16 +1774,20 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				"GET",
 				this.objectJsonUrl(fullName, { alt: "media" }),
-				async (res, reqSignal) => ({
-					written: await writeStreamToFileAtomic(webStreamToAsyncIterable(res.body), destPath, {
-						expectedSha256,
-						storageUrl: this.url,
-						key,
-						sync: options?.sync,
-						signal: reqSignal,
-					}),
-					generation: res.headers.get("x-goog-generation") ?? undefined,
-				}),
+				async (res, reqSignal) => {
+					assertResponseSize(res, options?.sizeBytes, this.url, key);
+					return {
+						written: await writeStreamToFileAtomic(webStreamToAsyncIterable(res.body), destPath, {
+							expectedSha256,
+							expectedSize: options?.sizeBytes,
+							storageUrl: this.url,
+							key,
+							sync: options?.sync,
+							signal: reqSignal,
+						}),
+						generation: res.headers.get("x-goog-generation") ?? undefined,
+					};
+				},
 				{
 					signal: options?.signal,
 				},

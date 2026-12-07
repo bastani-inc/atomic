@@ -1009,6 +1009,8 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		let delivered: { readonly etag?: string; readonly generation?: string } | undefined;
 		const envelope = await this.inner.get(this.storedObjectKey(key), {
 			expectedSha256: null,
+			// The envelope is the plaintext and a header of fixed size, so a known plaintext size bounds the read.
+			...(options?.sizeBytes !== undefined ? { sizeBytes: options.sizeBytes + HEADER_BYTES } : {}),
 			signal: options?.signal,
 			...(options?.onVersion !== undefined
 				? {
@@ -1047,6 +1049,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		}
 		const plaintext = await this.get(key, {
 			expectedSha256: options?.expectedSha256,
+			sizeBytes: options?.sizeBytes,
 			signal: options?.signal,
 		});
 		if (plaintext === undefined) return false;

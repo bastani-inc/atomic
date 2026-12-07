@@ -58,6 +58,7 @@ import {
 	withSnapshotRetry,
 } from "./retry.js";
 import {
+	assertResponseSize,
 	boundedTransferConcurrency,
 	checkRangedResponse,
 	collectStreamVerified,
@@ -67,6 +68,7 @@ import {
 	iterateSourceChunks,
 	md5Base64Bytes,
 	md5HexBytes,
+	objectSizeMismatch,
 	parseHttpDate,
 	RangeDownloadUnsupportedError,
 	readByteSourceToBuffer,
@@ -75,6 +77,7 @@ import {
 	sha256Bytes,
 	storedByFirstByte,
 	stripEtagQuotes,
+	webStreamToAsyncIterable,
 	writeStreamToFileAtomic,
 } from "./stream-utils.js";
 import {
@@ -591,22 +594,6 @@ function throwUnlessCopyResult(text: string, resultRoot: "CopyObjectResult" | "C
 	(err as { statusCode?: number }).statusCode = status;
 	(err as { errorCode?: string }).errorCode = errorCode;
 	throw err;
-}
-
-async function* webStreamToAsyncIterable(stream: ReadableStream<Uint8Array> | null): AsyncIterable<Uint8Array> {
-	if (stream === null) return;
-	const reader = stream.getReader();
-	try {
-		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			if (value !== undefined && value.byteLength > 0) {
-				yield value;
-			}
-		}
-	} finally {
-		reader.releaseLock();
-	}
 }
 
 function hasValidSubdomainPrefix(host: string, dotSuffix: string): boolean {
@@ -3092,10 +3079,12 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		try {
 			const consume = async (res: Response, reqSignal: AbortSignal) => {
 				const range = options?.range;
+				if (range === undefined) assertResponseSize(res, options?.sizeBytes, this.url, key);
 				const bytes =
 					range === undefined
 						? await collectStreamVerified(webStreamToAsyncIterable(res.body), {
 								expectedSha256,
+								expectedSize: options?.sizeBytes,
 								storageUrl: this.url,
 								key,
 								signal: reqSignal,
@@ -3154,6 +3143,9 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		const presign = await this.isPresignedMode(options?.signal);
 		const raw = await this.headRaw(key, options?.signal);
 		if (raw === undefined) return false;
+		if (options?.sizeBytes !== undefined && raw.size !== options.sizeBytes) {
+			throw objectSizeMismatch(this.url, key, options.sizeBytes, raw.size);
+		}
 
 		const concurrency = this.tuning.multipartConcurrency ?? DEFAULT_MULTIPART_CONCURRENCY;
 		if (raw.size > this.tuning.multipartThresholdBytes && concurrency > 1) {
@@ -3187,6 +3179,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 								return {
 									status: res.status,
 									bytes: await collectStreamVerified(webStreamToAsyncIterable(res.body), {
+										maxBytes: raw.size,
 										storageUrl: this.url,
 										key,
 										signal: bodySignal,
@@ -3220,8 +3213,10 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 
 		try {
 			const consume = async (res: Response, reqSignal: AbortSignal) => {
+				assertResponseSize(res, options?.sizeBytes, this.url, key);
 				const written = await writeStreamToFileAtomic(webStreamToAsyncIterable(res.body), destPath, {
 					expectedSha256,
+					expectedSize: options?.sizeBytes,
 					storageUrl: this.url,
 					key,
 					sync: options?.sync,

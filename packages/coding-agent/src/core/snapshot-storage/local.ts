@@ -39,6 +39,8 @@ import { SnapshotConfigError, type SnapshotConfigSource, SnapshotStoreError } fr
 import {
 	hashFileOffMainThread,
 	iterateSourceChunks,
+	objectSizeMismatch,
+	readExactSize,
 	readFileByteRange,
 	renameReplacing,
 	sha256Bytes,
@@ -800,7 +802,14 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			let version: string | undefined;
 			try {
 				const before = await handle.stat({ bigint: true });
-				raw = await handle.readFile();
+				const sizeBytes = options?.sizeBytes;
+				if (sizeBytes !== undefined && before.size !== BigInt(sizeBytes)) {
+					throw objectSizeMismatch(this.url, key, sizeBytes, before.size.toString());
+				}
+				raw =
+					sizeBytes === undefined
+						? await handle.readFile()
+						: await readExactSize(handle, sizeBytes, this.url, key);
 				const after = await handle.stat({ bigint: true });
 				if (localFileStamp(before) === localFileStamp(after))
 					version = localVersion(key, after, isDataObjectKey(key) ? undefined : sha256Bytes(raw));
@@ -857,6 +866,9 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			if (isErrno(error, "ENOENT", "ENOTDIR")) return false;
 			throw this.wrapFsError("getToFile", key, error);
 		}
+		if (options?.sizeBytes !== undefined && sourceSize !== options.sizeBytes) {
+			throw objectSizeMismatch(this.url, key, options.sizeBytes, sourceSize);
+		}
 		const expectedSha256 =
 			options?.expectedSha256 === null ? undefined : (options?.expectedSha256 ?? sha256FromDataObjectKey(key));
 		const stream = async function* (signal?: AbortSignal): AsyncIterable<Uint8Array> {
@@ -870,6 +882,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		};
 		await writeStreamToFileAtomic(stream(options?.signal), destPath, {
 			expectedSha256,
+			expectedSize: options?.sizeBytes,
 			storageUrl: this.url,
 			key,
 			signal: options?.signal,

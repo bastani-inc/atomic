@@ -10,6 +10,7 @@ import {
 	dataObjectKey,
 	openSnapshotObjectStore,
 	type SnapshotObjectStore,
+	SnapshotStoreError,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import {
 	type BlockdiffManifestChunk,
@@ -724,19 +725,19 @@ describe("reassembling a bdiff from stored chunks", () => {
 		await assert.rejects(
 			reassembleBdiffFromChunks(store, {
 				...base,
-				chunks: [{ ...c5, dataKey: dataObjectKey(notZstdSha), dataSha256: notZstdSha }],
+				chunks: [{ ...c5, dataKey: dataObjectKey(notZstdSha), dataSha256: notZstdSha, dataBytes: 100 }],
 				outBdiffPath: out,
 			}),
 			corruptWith(/^Failed to decompress snapshot chunk "data\/sha256\/.+": /u),
 		);
 		assert.equal(existsSync(out), false);
 
-		const shortRaw = filled(60, 3);
-		const shortSha = await uploadBytes(store, zstdCompressSync(shortRaw));
+		const short = zstdCompressSync(filled(60, 3));
+		const shortSha = await uploadBytes(store, short);
 		await assert.rejects(
 			reassembleBdiffFromChunks(store, {
 				...base,
-				chunks: [{ ...c5, dataKey: dataObjectKey(shortSha), dataSha256: shortSha }],
+				chunks: [{ ...c5, dataKey: dataObjectKey(shortSha), dataSha256: shortSha, dataBytes: short.byteLength }],
 				outBdiffPath: out,
 			}),
 			corruptWith(/^Decompressed chunk "data\/sha256\/.+" size mismatch \(expected 100, got 60\)\.$/u),
@@ -744,11 +745,12 @@ describe("reassembling a bdiff from stored chunks", () => {
 		assert.equal(existsSync(out), false);
 
 		const otherRaw = filled(100, 77);
-		const otherSha = await uploadBytes(store, zstdCompressSync(otherRaw));
+		const other = zstdCompressSync(otherRaw);
+		const otherSha = await uploadBytes(store, other);
 		await assert.rejects(
 			reassembleBdiffFromChunks(store, {
 				...base,
-				chunks: [{ ...c5, dataKey: dataObjectKey(otherSha), dataSha256: otherSha }],
+				chunks: [{ ...c5, dataKey: dataObjectKey(otherSha), dataSha256: otherSha, dataBytes: other.byteLength }],
 				outBdiffPath: out,
 			}),
 			corruptWith(
@@ -760,11 +762,12 @@ describe("reassembling a bdiff from stored chunks", () => {
 		);
 		assert.equal(existsSync(out), false);
 
-		const bombSha = await uploadBytes(store, zstdCompressSync(Buffer.alloc(5000)));
+		const bomb = zstdCompressSync(Buffer.alloc(5000));
+		const bombSha = await uploadBytes(store, bomb);
 		await assert.rejects(
 			reassembleBdiffFromChunks(store, {
 				...base,
-				chunks: [{ ...c5, dataKey: dataObjectKey(bombSha), dataSha256: bombSha }],
+				chunks: [{ ...c5, dataKey: dataObjectKey(bombSha), dataSha256: bombSha, dataBytes: bomb.byteLength }],
 				outBdiffPath: out,
 			}),
 			corruptWith(
@@ -857,7 +860,20 @@ describe("reassembling a bdiff from stored chunks", () => {
 			corruptWith(/^Manifest chunk 5 contains invalid range /u),
 		);
 		assert.equal(existsSync(out), false);
-		await reassembleBdiffFromChunks(store, { ...base, chunks: [{ ...c5, dataBytes: CHUNK + 1024 * 1024 }] });
+		// The largest stored size a chunk may declare passes the manifest's checks, and the read then refuses an object of
+		// another size.
+		await assert.rejects(
+			reassembleBdiffFromChunks(store, { ...base, chunks: [{ ...c5, dataBytes: CHUNK + 1024 * 1024 }] }),
+			(error: unknown) =>
+				error instanceof SnapshotStoreError &&
+				error.code === "corrupt" &&
+				error.retryable === false &&
+				error.message.startsWith(
+					`Size mismatch for snapshot object "${c5.dataKey}": expected ${CHUNK + 1024 * 1024} bytes, got ${c5.dataBytes} `,
+				),
+		);
+		assert.equal(existsSync(out), false);
+		await reassembleBdiffFromChunks(store, { ...base, chunks: [c5] });
 		assert.deepEqual((await readBdiffHeader(out)).ranges, c5.ranges);
 	});
 

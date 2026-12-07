@@ -2343,12 +2343,12 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 						{ ...prepared.base, compactBytes: recordedBytes },
 						{ baseCacheDir: cacheRoot },
 					),
+				// The download itself refuses an object of another length than the record names.
 				(err: unknown) =>
 					err instanceof SnapshotError &&
 					err.code === "corrupt" &&
-					err.message.includes(
-						`is ${prepared.base.compactBytes} bytes, not the ${recordedBytes} bytes its record names`,
-					),
+					err.message.includes(`doesn't match the ${recordedBytes} bytes`) &&
+					err.message.includes(`expected ${recordedBytes} bytes, got ${prepared.base.compactBytes}`),
 			);
 			assert.deepEqual(
 				(await readdir(cacheRoot)).filter((name) => !name.startsWith(".")),

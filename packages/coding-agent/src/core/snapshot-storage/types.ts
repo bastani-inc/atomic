@@ -60,6 +60,11 @@ export interface SnapshotGetOptions {
 	 * pass `null` only when an outer wrapper (such as encryption) verifies plaintext bytes itself.
 	 */
 	readonly expectedSha256?: string | null;
+	/**
+	 * For a read of the whole object: its exact size in bytes, the length `get` returns, such as a manifest records. A
+	 * response that says or carries another size is refused as `corrupt` without holding more than this many bytes.
+	 */
+	readonly sizeBytes?: number;
 	readonly signal?: AbortSignal;
 	/**
 	 * Called, for a read of the whole object, with the version of the response whose bytes `get` returns (its ETag, or
@@ -74,9 +79,10 @@ export interface SnapshotGetToFileOptions {
 	/** Flush destination file and parent directory with fsync. Default true; pass false for disposable cache staging. */
 	readonly sync?: boolean;
 	/**
-	 * The object's size in bytes when the caller already knows it, such as from a manifest. A store with a read-through
-	 * cache downloads an object too large to keep straight to `destPath` instead of through a staging file and a copy.
-	 * The SHA-256 check still decides whether the bytes are right.
+	 * The object's exact size in bytes, the length written to `destPath`, when the caller already knows it, such as from
+	 * a manifest. A stored size, `Content-Length` or body of another length is refused as `corrupt` before more than
+	 * this many bytes are read, and nothing is written to `destPath`. A store with a read-through cache also downloads
+	 * an object too large to keep straight to `destPath` instead of through a staging file and a copy.
 	 */
 	readonly sizeBytes?: number;
 	readonly signal?: AbortSignal;

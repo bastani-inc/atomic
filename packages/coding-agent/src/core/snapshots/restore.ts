@@ -3226,6 +3226,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 				const tmpObjPath = join(tempDir!, `obj-${randomUUID()}.tmp`);
 				const found = await sourceStore.getToFile(obj.key, tmpObjPath, {
 					expectedSha256: obj.sha256,
+					sizeBytes: obj.size,
 					signal: options.signal,
 				});
 				if (!found) {

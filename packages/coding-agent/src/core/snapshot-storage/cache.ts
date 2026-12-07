@@ -33,6 +33,7 @@ import { boundCacheRoot } from "./cache-root.js";
 import { SnapshotStoreError } from "./errors.js";
 import {
 	iterateSourceChunks,
+	objectSizeMismatch,
 	objectStored,
 	readFileRangeVerified,
 	sha256Bytes,
@@ -288,10 +289,11 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		key: string,
 		sha256: string,
 		signal: AbortSignal | undefined,
+		sizeBytes: number | undefined,
 		use: (path: string) => Promise<T>,
 	): Promise<CacheUse<T>> {
 		for (let attempt = 0; attempt < 2; attempt += 1) {
-			const result = await this.tryCachedFile(key, sha256, signal, use);
+			const result = await this.tryCachedFile(key, sha256, signal, sizeBytes, use);
 			if (result.kind !== "retry") return result;
 		}
 		return { kind: "bypass" };
@@ -301,6 +303,7 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		key: string,
 		sha256: string,
 		signal: AbortSignal | undefined,
+		sizeBytes: number | undefined,
 		use: (path: string) => Promise<T>,
 	): Promise<CacheUse<T>> {
 		const path = await this.entryPath(sha256);
@@ -313,7 +316,7 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 				this.hits += 1;
 			} else {
 				this.misses += 1;
-				const fill = this.fill(key, sha256, path, signal);
+				const fill = this.fill(key, sha256, path, signal, sizeBytes);
 				staging = fill.staging;
 				this.pin(staging);
 				let outcome: FillOutcome;
@@ -374,12 +377,18 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		sha256: string,
 		path: string,
 		signal: AbortSignal | undefined,
+		sizeBytes: number | undefined,
 	): { readonly staging: string; readonly done: Promise<FillOutcome>; readonly joined: boolean } {
 		const existing = this.shared.inFlightFills.get(path);
 		if (existing !== undefined) return { ...existing, joined: true };
 		const staging = join(dirname(path), `${STAGING_PREFIXES[0]}${randomUUID()}`);
 		const done = (async (): Promise<FillOutcome> => {
-			const found = await this.inner.getToFile(key, staging, { expectedSha256: sha256, sync: false, signal });
+			const found = await this.inner.getToFile(key, staging, {
+				expectedSha256: sha256,
+				sizeBytes,
+				sync: false,
+				signal,
+			});
 			if (!found) return "missing";
 			const size = (await stat(staging)).size;
 			// An object over the cap is handed out once from its staging file and never kept.
@@ -467,11 +476,15 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		if (!this.usesCache(key, digest)) {
 			return this.getFromStore(key, digest, options);
 		}
-		const result = await this.withCachedFile(key, digest, options?.signal, async (path) => {
+		const sizeBytes = options?.range === undefined ? options?.sizeBytes : undefined;
+		const result = await this.withCachedFile(key, digest, options?.signal, sizeBytes, async (path) => {
 			if (options?.range !== undefined) {
 				return readFileRangeVerified(path, options.range, digest, this.url, key, options.signal);
 			}
 			const raw = await readFile(path, { signal: options?.signal });
+			if (sizeBytes !== undefined && raw.byteLength !== sizeBytes) {
+				throw objectSizeMismatch(this.url, key, sizeBytes, raw.byteLength);
+			}
 			const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
 			if (sha256Bytes(bytes) !== digest) {
 				throw new SnapshotStoreError({
@@ -498,7 +511,7 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 			return this.inner.getToFile(key, destPath, options);
 		}
 		const sync = options?.sync !== false;
-		const result = await this.withCachedFile(key, digest, options?.signal, async (path) => {
+		const result = await this.withCachedFile(key, digest, options?.signal, options?.sizeBytes, async (path) => {
 			const destDir = dirname(destPath);
 			await mkdir(destDir, { recursive: true });
 			// Reflink or copy beside destPath, verify the copy itself, then rename: destPath only ever holds verified bytes.
@@ -507,6 +520,7 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 				await copyFile(path, tempDest, constants.COPYFILE_FICLONE).catch(() => copyFile(path, tempDest));
 				await verifyFileIntegrity(tempDest, {
 					expectedSha256: digest,
+					expectedSize: options?.sizeBytes,
 					storageUrl: this.url,
 					key,
 					signal: options?.signal,
