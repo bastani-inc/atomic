@@ -490,6 +490,9 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 			const mock = fakeMounts();
 			const { edit, save, quickCopy, root, imagePath } = await worktree(mock.controller);
 			if (quickCopy) context.skip();
+			// On Windows a save first checks that the disk can take what it may write, which refuses this one as
+			// no-space before any copy is tried.
+			if (short > 0 && process.platform === "win32") context.skip();
 			edit(8192, 0xd3);
 			mock.busy.holders = "bash (4242)";
 			imageDisk.fullUnder = join(root, "images");
@@ -540,7 +543,10 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 		assert.equal(report.error.retryable, false);
 		assert.match(
 			report.error.message,
-			/^The worktree at ".*my work" isn't mounted: the disk that holds its image ".*worktree\.[a-z]+" is full \(5(?:\.0)? MiB free\), so writes to the worktree failed and the image was detached\. Free space on /u,
+			new RegExp(
+				`^The worktree at ".*my work" isn't mounted: the disk that holds its image ".*worktree\\.[a-z]+" is full \\(5(?:\\.0)? MiB free\\), so writes to the worktree failed and ${process.platform === "win32" ? "Windows detached the image" : "the image was detached"}\\. Free space on `,
+				"u",
+			),
 		);
 		assert.ok(
 			report.error.message.endsWith(". Until then that folder is not your worktree, so nothing there can be saved."),

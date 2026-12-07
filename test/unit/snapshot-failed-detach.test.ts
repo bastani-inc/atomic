@@ -362,7 +362,8 @@ describe("a release save whose diff fails after the detach", () => {
 		},
 	);
 
-	test.skipIf(process.getuid?.() === 0)(
+	// The folder that can't be moved out is a POSIX folder without write access; Windows doesn't stop a rename that way.
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 		"off Windows, a failed mount over a folder something stays in reports the mount's failure",
 		async () => {
 			const { context, controller } = detachable(true);
@@ -380,7 +381,7 @@ describe("a release save whose diff fails after the detach", () => {
 		},
 	);
 
-	test.skipIf(process.getuid?.() === 0)(
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 		"a release save whose diff and then mount fail says what stays hidden under the mount",
 		async () => {
 			const { context, controller } = detachable(true);

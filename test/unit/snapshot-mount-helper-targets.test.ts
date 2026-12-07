@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { chmodSync, fstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
 	assertMountHelperTarget,
@@ -27,6 +27,11 @@ afterEach(async () => {
 
 const folders = { imageDir: "/srv/helper/images", slotDir: "/srv/helper/slots" };
 
+/** `path` as this system writes it: with backslashes on Windows. */
+function native(path: string): string {
+	return path.split("/").join(sep);
+}
+
 /** The error `run` throws, as the fields a caller reads. */
 function refusal(run: () => void): { code: string; message: string; retryable: boolean } {
 	try {
@@ -46,8 +51,7 @@ describe("what a worktree must be for a mount helper to attach it", () => {
 			),
 			{
 				code: "invalid-setting",
-				message:
-					"A mount helper attaches only images in its images folder, so name the image: pass --image /srv/helper/images/<imageId>.img (imagePath).",
+				message: `A mount helper attaches only images in its images folder, so name the image: pass --image ${native("/srv/helper/images/<imageId>.img")} (imagePath).`,
 				retryable: false,
 			},
 		);
@@ -58,7 +62,7 @@ describe("what a worktree must be for a mount helper to attach it", () => {
 					{ imagePath: undefined, mountPoint: "/srv/helper/slots/a.root" },
 				),
 			).message,
-			"A mount helper attaches only images in its images folder, so name the image: pass --image <mountHelperImageDir>/<imageId>.img (imagePath).",
+			`A mount helper attaches only images in its images folder, so name the image: pass --image ${native("<mountHelperImageDir>/<imageId>.img")} (imagePath).`,
 		);
 	});
 
@@ -69,8 +73,7 @@ describe("what a worktree must be for a mount helper to attach it", () => {
 			),
 			{
 				code: "invalid-setting",
-				message:
-					'"/srv/other/a.img" isn\'t directly inside the mount helper\'s images folder "/srv/helper/images", so the helper would use a different image. Use /srv/helper/images/<id>.img.',
+				message: `"/srv/other/a.img" isn't directly inside the mount helper's images folder "/srv/helper/images", so the helper would use a different image. Use ${native("/srv/helper/images/<id>.img")}.`,
 				retryable: false,
 			},
 		);
@@ -107,7 +110,10 @@ describe("what a worktree must be for a mount helper to attach it", () => {
 	});
 
 	test("a worktree in a slot uses the slot's image when none is named, and others use none", () => {
-		assert.equal(defaultMountHelperImagePath(folders, "/srv/helper/slots/b.root"), "/srv/helper/images/b.img");
+		assert.equal(
+			defaultMountHelperImagePath(folders, "/srv/helper/slots/b.root"),
+			resolve("/srv/helper/images/b.img"),
+		);
 		assert.equal(defaultMountHelperImagePath({ slotDir: folders.slotDir }, "/srv/helper/slots/b.root"), undefined);
 		assert.equal(defaultMountHelperImagePath(folders, "/srv/elsewhere/b.root"), undefined);
 	});
