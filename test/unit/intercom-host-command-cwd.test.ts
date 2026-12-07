@@ -595,6 +595,23 @@ describe("intercom systemSources().run() Windows cwd selection", () => {
 		assert.ok(elapsedMs < 1_000, `hung UNC realpath took ${elapsedMs}ms`);
 	});
 
+	test("a host command still starts in local C:\\Windows when this process's event loop runs late during the hung UNC realpath", async () => {
+		setWindowsEnv({
+			cwd: "\\\\hung-server\\share\\project",
+			systemRoot: "C:\\Windows",
+			dirs: ["\\\\hung-server\\share\\project", "C:\\Windows"],
+			realpathHangs: ["\\\\hung-server\\share\\project"],
+		});
+		await import("../../packages/intercom/broker/broker-instance.js");
+		// The process is busy for longer than the whole check is meant to take, while the realpath hangs.
+		setTimeout(() => {
+			const until = Date.now() + 200;
+			while (Date.now() < until) {}
+		}, 20);
+		const call = await runHostCommand("C:\\Tools\\node.exe");
+		assert.equal(call.options.cwd, "C:\\Windows");
+	});
+
 	test("leaves cwd unset on POSIX platforms", async () => {
 		Object.defineProperty(process, "platform", { configurable: true, value: "linux" });
 		const call = await runHostCommand("/usr/bin/env");
