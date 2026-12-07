@@ -424,11 +424,12 @@ class IntercomBroker {
   private openDeliveredMessages(): DeliveredMessageCache {
     if (this.deliveredMessageCache !== undefined) return this.deliveredMessageCache;
     // Kept in memory once the directory this broker created is gone: it never creates a removed directory again. Kept
-    // in memory too once making the files ready outlasted its wait: the thread doing it may hold them still.
-    const durable = this.holdsIntercomDirectory() && this.storeFilesNotReady === undefined;
+    // in memory too once making the files ready outlasted its wait, or while it runs: the thread may hold them.
+    const busy = this.storeFilesPreparing ? "the threads making its files ready still run" : this.storeFilesNotReady;
+    const durable = this.holdsIntercomDirectory() && busy === undefined;
     if (!durable)
       console.error(
-        `Intercom broker keeps delivered messages and away asks in memory only: ${this.storeFilesNotReady ?? "its Intercom directory was removed"}`,
+        `Intercom broker keeps delivered messages and away asks in memory only: ${busy ?? "its Intercom directory was removed"}`,
       );
     // #4751: what waits for away sessions is kept with the same lifetime as the delivered-message authority.
     try {
@@ -457,6 +458,8 @@ class IntercomBroker {
   private storesPrepared: Promise<void> | undefined;
   /** Why the files were not ready in time, once making them ready outlasted its wait: they are then never opened. */
   private storeFilesNotReady: string | undefined;
+  /** Whether threads are making the files ready now: nothing opens them meanwhile. */
+  private storeFilesPreparing = false;
   /** Whether those files are ready (or will be opened as before): frames that need them are handled at once. */
   private storesReady = false;
   /** Frames that arrived while the files were made ready: handled in arrival order once they are. */
@@ -473,8 +476,9 @@ class IntercomBroker {
    * Makes the files the broker keeps for sessions ready on threads of their own, before the first registration opens
    * them: on a busy disk, writing their schema there would hold every client's request for seconds. The threads write
    * only while the Intercom directory is still the one this broker holds. A file that could not be made ready is opened
-   * as before, which makes it ready or keeps its store in memory. Once the wait for them passed, the registrations held
-   * meanwhile go on at once, with both stores in memory: a thread that has not ended may hold the files still.
+   * as before, which makes it ready or keeps its store in memory. Once the wait for a thread passed (counted from when it
+   * started), the registrations held meanwhile go on, with both stores in memory: a thread that has not ended may hold
+   * the files still.
    */
   private prepareStores(): Promise<void> {
     if (this.storesPrepared !== undefined) return this.storesPrepared;
@@ -496,10 +500,15 @@ class IntercomBroker {
       }
       console.error(`Intercom broker could not make its ${store} file ready off its event loop, so it opens it there: ${why}`);
     };
+    this.storeFilesPreparing = true;
     this.storesPrepared = Promise.all([
       prepareAwayAsksFile(getBrokerAwayAsksPath(), options).catch(report("away-ask")),
       prepareDeliveredMessagesFile(getBrokerDeliveredMessagesPath(), true, options).catch(report("delivery-record")),
-    ]).then(() => undefined);
+    ]).then(() => {
+      // Every caller that opens the files (the first registration, multi-node routing's start) waits for this promise,
+      // so each opens them after this one decision.
+      this.storeFilesPreparing = false;
+    });
     return this.storesPrepared;
   }
 

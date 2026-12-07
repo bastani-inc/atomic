@@ -68,6 +68,7 @@ try {
           if (!columns.some((column) => column.name === added.column))
             database.exec("ALTER TABLE " + added.table + " ADD COLUMN " + added.column + " " + added.definition);
         }
+        stillHeld();
         database.exec("COMMIT");
       } catch (error) {
         try { database.exec("ROLLBACK"); } catch {}

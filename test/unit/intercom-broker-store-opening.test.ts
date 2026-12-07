@@ -13,7 +13,11 @@ import {
 	BROKER_STORE_PREPARATION_WAIT_ENV,
 } from "../../packages/intercom/broker/crash-points.js";
 import { createMessageReader, writeMessage } from "../../packages/intercom/broker/framing.js";
-import { getBrokerAwayAsksPath, getBrokerSocketPath } from "../../packages/intercom/broker/paths.js";
+import {
+	getBrokerAwayAsksPath,
+	getBrokerDeliveredMessagesKeyPath,
+	getBrokerSocketPath,
+} from "../../packages/intercom/broker/paths.js";
 import { getJitiCliPath } from "../../packages/intercom/broker/spawn.js";
 import { IntercomBrokerFixture } from "../helpers/intercom-broker-fixture.js";
 
@@ -344,7 +348,12 @@ test(
 				lastActivity: now,
 			},
 		});
-		await new Promise((resolveWait) => setTimeout(resolveWait, 300));
+		// The broker took the registration up and began making the files ready: it makes the delivery-record key first, on
+		// its own thread, before the thread that writes the files starts.
+		await vi.waitFor(() => assert.ok(existsSync(getBrokerDeliveredMessagesKeyPath(agentDir))), {
+			timeout: BROKER_WAIT_MS,
+			interval: 5,
+		});
 		// While the files are made ready, the directory goes, and a later broker makes it again under the same path.
 		const directory = join(agentDir, "intercom");
 		rmSync(directory, { recursive: true, force: true });
