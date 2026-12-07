@@ -814,8 +814,10 @@ posixDescribe("the working folder of Atomic around a macOS detach", () => {
 		process.chdir(started);
 	});
 
-	test.skipIf(process.getuid?.() === 0)(
-		"leaves a worktree whose parent folder it can't enter for the temporary folder, and goes back in on the next mount",
+	// On macOS a process can't read its own working folder while it can't enter the folder above it (`process.cwd()`
+	// fails with EACCES), so only the fake hdiutil elsewhere can set this up.
+	test.skipIf(process.getuid?.() === 0 || process.platform === "darwin")(
+		`leaves a worktree whose parent folder it can't enter for the temporary folder, and goes back in on the next mount${process.platform === "darwin" ? " (skipped on macOS, where a process can't read its working folder then)" : ""}`,
 		async () => {
 			const dir = makeTempDir();
 			const parent = join(dir, "locked");
