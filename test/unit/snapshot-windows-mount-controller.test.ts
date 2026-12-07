@@ -50,7 +50,13 @@ import {
  * A late timer: while `lateByMs` is set, the next wait doesn't sleep but moves the clock `performance.now()` reads ahead
  * by what it asked for plus `lateByMs`, as a timer that wakes that much late does. Every other wait sleeps as usual.
  */
-const lateTimer = vi.hoisted(() => ({ lateByMs: 0, clockAheadMs: 0, spacedWaits: [] as number[] }));
+const lateTimer = vi.hoisted(() => ({
+	lateByMs: 0,
+	clockAheadMs: 0,
+	spacedWaits: [] as number[],
+	/** Runs during a wait between two diskpart scripts, as what another program does meanwhile. */
+	duringSpacedWait: undefined as (() => void) | undefined,
+}));
 
 vi.mock("@bastani/atomic-timers", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("@bastani/atomic-timers")>();
@@ -60,6 +66,8 @@ vi.mock("@bastani/atomic-timers", async (importOriginal) => {
 			// The wait between two diskpart scripts (15 s) is noted and passes at once.
 			if (delayMs >= 15_000) {
 				lateTimer.spacedWaits.push(delayMs);
+				lateTimer.duringSpacedWait?.();
+				lateTimer.duringSpacedWait = undefined;
 				options?.signal?.throwIfAborted();
 				return;
 			}
@@ -1763,6 +1771,176 @@ controllerTest("the staged copy of a generation saved while its worktree was att
 		assert.equal(w.standIn.callsTo("diskpart.exe").length, 2);
 		assert.deepEqual(lateTimer.spacedWaits, [15_000]);
 		assert.deepEqual(await readVhdxIdentity(staged), want);
+	});
+
+	/** The copy a play-back moved aside under its kept name, in the staged copy's folder. */
+	function keptCopies(staged: string): string[] {
+		return readdirSync(dirname(staged))
+			.filter((name) => name.startsWith(KEPT_STAGE_PREFIX))
+			.map((name) => join(dirname(staged), name));
+	}
+
+	test("keeps the copy under its kept name, with no second play-back, when another program attaches it during the wait", async () => {
+		const w = world();
+		const staged = stagedCopy(w);
+		w.standIn.update((model) => {
+			model.diskpartWritesFromRun = 2;
+		});
+		lateTimer.duringSpacedWait = () => {
+			const [kept] = keptCopies(staged);
+			w.standIn.update((model) => {
+				model.images[kept!] = 9;
+				model.attached = [kept!];
+			});
+		};
+
+		const error = await rejection(
+			assignWorktreeImageIdentity({ imagePath: staged, format: "vhdx-ntfs", chain: "chain-c" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		const [kept] = keptCopies(staged);
+		assert.ok(kept !== undefined && error.message.includes(`Dismount-DiskImage -ImagePath '${kept}'`), error.message);
+		assert.equal(w.standIn.callsTo("diskpart.exe").length, 1);
+		assert.ok(!existsSync(staged), "nothing under the staging name for the command's clean-up");
+	});
+
+	test("a stop during the wait puts back a copy Windows still says is detached", async () => {
+		const w = world();
+		const staged = stagedCopy(w);
+		const stop = new AbortController();
+		w.standIn.update((model) => {
+			model.diskpartWritesFromRun = 2;
+		});
+		lateTimer.duringSpacedWait = () => stop.abort(new Error("the restore stopped"));
+
+		await assert.rejects(
+			assignWorktreeImageIdentity({ imagePath: staged, format: "vhdx-ntfs", chain: "chain-c", signal: stop.signal }),
+			/the restore stopped/u,
+		);
+		assert.equal(w.standIn.callsTo("diskpart.exe").length, 1);
+		assert.ok(existsSync(staged));
+		assert.deepEqual(keptCopies(staged), []);
+	});
+
+	test("a stop during the wait keeps a copy another program attached meanwhile under its kept name", async () => {
+		const w = world();
+		const staged = stagedCopy(w);
+		const stop = new AbortController();
+		w.standIn.update((model) => {
+			model.diskpartWritesFromRun = 2;
+		});
+		lateTimer.duringSpacedWait = () => {
+			const [kept] = keptCopies(staged);
+			w.standIn.update((model) => {
+				model.images[kept!] = 9;
+				model.attached = [kept!];
+			});
+			stop.abort(new Error("the restore stopped"));
+		};
+
+		const error = await rejection(
+			assignWorktreeImageIdentity({ imagePath: staged, format: "vhdx-ntfs", chain: "chain-c", signal: stop.signal }),
+		);
+
+		const [kept] = keptCopies(staged);
+		assert.ok(kept !== undefined && error.message.includes(`Dismount-DiskImage -ImagePath '${kept}'`), error.message);
+		assert.ok(!existsSync(staged));
+	});
+
+	test("keeps the copy under its kept name, with no second play-back, when Windows can't say after the wait whether it is attached", async () => {
+		const w = world();
+		const staged = stagedCopy(w);
+		w.standIn.update((model) => {
+			model.diskpartWritesFromRun = 2;
+		});
+		lateTimer.duringSpacedWait = () => {
+			const [kept] = keptCopies(staged);
+			w.standIn.update((model) => {
+				model.fail["Get-DiskImage"] = "Access is denied.";
+				model.heldOpen = [kept!];
+			});
+		};
+
+		const error = await rejection(
+			assignWorktreeImageIdentity({ imagePath: staged, format: "vhdx-ntfs", chain: "chain-c" }),
+		);
+
+		const [kept] = keptCopies(staged);
+		assert.ok(kept !== undefined && error.message.includes(`Get-DiskImage -ImagePath '${kept}'`), error.message);
+		assert.equal(w.standIn.callsTo("diskpart.exe").length, 1);
+		assert.ok(!existsSync(staged));
+	});
+
+	test("refuses without a second play-back when the copy's identity changed during the wait", async () => {
+		const w = world();
+		const staged = stagedCopy(w);
+		const changed = join(w.dir, "stage-other-identity.vhdx");
+		writeVhdxFixture(changed);
+		await assignWorktreeImageIdentity({ imagePath: changed, format: "vhdx-ntfs", chain: "chain-z" });
+		markVhdxLogPending(changed, PENDING_LOG);
+		lateTimer.spacedWaits.length = 0;
+		w.standIn.update((model) => {
+			model.diskpartWritesFromRun = 2;
+		});
+		lateTimer.duringSpacedWait = () => {
+			const [kept] = keptCopies(staged);
+			copyFileSync(changed, kept!);
+		};
+
+		const error = await rejection(
+			assignWorktreeImageIdentity({ imagePath: staged, format: "vhdx-ntfs", chain: "chain-c" }),
+		);
+
+		assert.match(error.message, /its disk identity changed while diskpart attached it/u);
+		assert.equal(w.standIn.callsTo("diskpart.exe").length, 1);
+		assert.deepEqual(lateTimer.spacedWaits, [15_000]);
+		assert.ok(existsSync(staged));
+	});
+
+	test("a second play-back in a shell that is no longer elevated puts back the copy Windows says is detached", async () => {
+		const w = world();
+		const staged = stagedCopy(w);
+		w.standIn.update((model) => {
+			model.diskpartWritesFromRun = 2;
+		});
+		lateTimer.duringSpacedWait = () => {
+			w.standIn.update((model) => {
+				model.admin = false;
+			});
+		};
+
+		const error = await rejection(
+			assignWorktreeImageIdentity({ imagePath: staged, format: "vhdx-ntfs", chain: "chain-c" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "privileges");
+		assert.equal(w.standIn.callsTo("diskpart.exe").length, 1);
+		assert.ok(existsSync(staged));
+		assert.deepEqual(keptCopies(staged), []);
+	});
+
+	test("refuses without a second play-back when the first left its log but changed the copy's identity", async () => {
+		const w = world();
+		const staged = stagedCopy(w, { playsBack: false });
+		const changed = join(w.dir, "stage-other-identity.vhdx");
+		writeVhdxFixture(changed);
+		await assignWorktreeImageIdentity({ imagePath: changed, format: "vhdx-ntfs", chain: "chain-z" });
+		markVhdxLogPending(changed, PENDING_LOG);
+		lateTimer.spacedWaits.length = 0;
+		w.standIn.update((model) => {
+			model.diskpartWritesSelected = changed;
+		});
+
+		const error = await rejection(
+			assignWorktreeImageIdentity({ imagePath: staged, format: "vhdx-ntfs", chain: "chain-c" }),
+		);
+
+		assert.match(error.message, /its disk identity changed while diskpart attached it/u);
+		assert.equal(w.standIn.callsTo("diskpart.exe").length, 1);
+		assert.deepEqual(lateTimer.spacedWaits, []);
+		assert.ok(existsSync(staged));
 	});
 
 	test("quotes what diskpart said after its banner when the log is still there", async () => {

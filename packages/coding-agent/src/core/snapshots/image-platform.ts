@@ -96,6 +96,7 @@ import {
 	readVhdxLogState,
 	setVhdxIdentity,
 	type VhdxIdentity,
+	type VhdxLogState,
 } from "./vhdx-identity.js";
 
 export { quoteShellWord };
@@ -5700,14 +5701,6 @@ async function runDiskpartPlayBack(
 }
 
 /**
- * Runs diskpart, elevated, on a script of `commands` ({@link windowsPlayBackLogScript}), written in a new folder only
- * this account can change, checked before anything is written in it; the folder is removed afterwards. On a script,
- * diskpart stops at the first command that fails and exits non-zero. When the script can't be written so, `refuse`
- * gives the error. A stopped `signal` starts nothing, checked right before diskpart starts; it stops a running diskpart
- * too unless `runsToTheEnd`. A failure once diskpart is being started is returned, not thrown: by then it may have
- * attached the image.
- */
-/**
  * What diskpart said about a failure: the last two lines of its output that hold anything, after its version banner
  * (`Microsoft DiskPart version …`, copyright, computer name), which tell what went wrong.
  */
@@ -5725,6 +5718,14 @@ export const KEPT_STAGE_PREFIX = ".atomic-kept-stage-";
 /** About how long Microsoft asks to leave between two diskpart scripts. */
 const DISKPART_SCRIPT_SPACING_MS = 15_000;
 
+/**
+ * Runs diskpart, elevated, on a script of `commands` ({@link windowsPlayBackLogScript}), written in a new folder only
+ * this account can change, checked before anything is written in it; the folder is removed afterwards. On a script,
+ * diskpart stops at the first command that fails and exits non-zero. When the script can't be written so, `refuse`
+ * gives the error. A stopped `signal` starts nothing, checked right before diskpart starts; it stops a running diskpart
+ * too unless `runsToTheEnd`. A failure once diskpart is being started is returned, not thrown: by then it may have
+ * attached the image.
+ */
 async function runDiskpartScript(
 	commands: readonly string[],
 	refuse: (why: string) => Error,
@@ -5768,8 +5769,10 @@ async function runDiskpartScript(
  * Windows says the copy isn't attached, and with one diskpart script that stops before its detach when its own attach
  * fails. Before diskpart starts, the copy is moved to a name no clean-up removes, and back once it is detached again:
  * a copy that may still be attached stays under that name, which the refusal names. A stop up to the moment diskpart
- * starts starts nothing; once started, it runs to the end. Afterwards the copy must be detached, its log gone and its
- * disk identity unchanged; otherwise the command is refused.
+ * starts starts nothing; once started, it runs to the end. When the log is still there, diskpart plays it back once
+ * more after the wait Microsoft asks between two scripts, only if Windows says again after that wait that the copy is
+ * detached and its disk identity is unchanged. Afterwards the copy must be detached, its log gone and its disk identity
+ * unchanged; otherwise the command is refused.
  */
 async function playBackStagedImageLog(imagePath: string, signal?: AbortSignal): Promise<void> {
 	const before = await readVhdxLogState(imagePath).catch(() => undefined);
@@ -5825,57 +5828,82 @@ async function playBackStagedImageLog(imagePath: string, signal?: AbortSignal): 
 			() => refuse(detail),
 			() => refuse(`${detail}; it is left at "${aside}", which you can delete`),
 		);
-	// diskpart never attached it: back where it was, or else removed, so no copy is left under a name no clean-up removes.
+	// Back where it was, or else removed, so no copy is left under a name no clean-up removes: only a copy diskpart never
+	// attached, or one Windows has said since is detached.
 	const putBack = () => rename(aside, imagePath).catch(() => unlink(aside).catch(() => {}));
+	// A check that can't run says as little as one that can't tell. It asks even once the command is stopped.
+	const probe = () => windowsImageAttachment(aside).catch(() => "unknown" as const);
+	const stillAttached = (attachment: "attached" | "unknown", ran: string) => {
+		const path = powershellLiteral(aside);
+		return attachment === "attached"
+			? refuse(
+					`the copy at "${aside}" is still attached after diskpart (${ran}); Atomic attached it to play its log back, unless another program attached it at the same moment`,
+					`No worktree folder changed. If no other program uses it, detach it in this shell with \`Dismount-DiskImage -ImagePath ${path}\`, then delete it and run the command again.`,
+				)
+			: refuse(
+					`Windows didn't say whether the copy at "${aside}" is still attached after diskpart (${ran})`,
+					`No worktree folder changed. Check with \`Get-DiskImage -ImagePath ${path}\`; if it shows Attached True and no other program uses it, detach it with \`Dismount-DiskImage -ImagePath ${path}\`. Then delete it and run the command again.`,
+				);
+	};
+	let run: CommandResult | Error | undefined;
+	const said = () => (run === undefined ? "" : run instanceof Error ? run.message : diskpartSaid(run));
+	// This run of diskpart didn't attach the copy; after an earlier run, it goes back only once Windows says it is detached.
+	const putBackUnrun = async () => {
+		if (run !== undefined) {
+			const now = await probe();
+			if (now !== "detached") throw stillAttached(now, said());
+		}
+		await putBack();
+	};
 	const playBack = async (): Promise<CommandResult | Error> => {
-		const run = await runDiskpartScript(
+		const result = await runDiskpartScript(
 			windowsPlayBackLogCommands(aside),
 			(why) => refuse(`Atomic couldn't write diskpart's commands where only this account can change them (${why})`),
 			signal,
 			true,
 		).catch(async (error: unknown) => {
 			// Nothing started.
-			await putBack();
+			await putBackUnrun();
 			throw error;
 		});
-		if (!(run instanceof Error) && /^NOTADMIN\s*$/mu.test(run.stdout)) {
-			await putBack();
+		if (!(result instanceof Error) && /^NOTADMIN\s*$/mu.test(result.stdout)) {
+			await putBackUnrun();
 			throw windowsNotAdministratorError();
 		}
-		return run;
+		return result;
 	};
-	let run = await playBack();
-	// A check that can't run says as little as one that can't tell.
-	let attachment = await windowsImageAttachment(aside).catch(() => "unknown" as const);
-	if (attachment === "detached" && (await readVhdxLogState(aside).catch(() => undefined))?.pending === true) {
-		// Once in a while a play-back doesn't take; one more, as far apart as Microsoft asks between diskpart scripts.
-		await sleepFor(DISKPART_SCRIPT_SPACING_MS, signal ? { signal } : undefined).catch(async (error: unknown) => {
+	const unchanged = (state: VhdxLogState) =>
+		state.virtualDiskId === before.virtualDiskId && sameDiskIdentity(before.identity, state.identity);
+	/** Whether Windows says the copy is attached now, and, when it is detached, its headers. */
+	const settled = async () => {
+		const attachment = await probe();
+		const state = attachment === "detached" ? await readVhdxLogState(aside).catch(() => undefined) : undefined;
+		return { attachment, state };
+	};
+	run = await playBack();
+	let { attachment, state: after } = await settled();
+	if (after?.pending === true && unchanged(after)) {
+		// Once in a while a play-back doesn't take: one more, as far apart as Microsoft asks between diskpart scripts, only
+		// when Windows says again after the wait that the copy is detached, and the copy still is what it was.
+		const stopped = await sleepFor(DISKPART_SCRIPT_SPACING_MS, signal ? { signal } : undefined).then(
+			() => undefined,
+			(error: unknown) => ({ error }),
+		);
+		({ attachment, state: after } = await settled());
+		if (stopped !== undefined && attachment === "detached") {
 			await putBack();
-			throw error;
-		});
-		run = await playBack();
-		attachment = await windowsImageAttachment(aside).catch(() => "unknown" as const);
+			throw stopped.error;
+		}
+		if (stopped === undefined && after?.pending === true && unchanged(after)) {
+			run = await playBack();
+			({ attachment, state: after } = await settled());
+		}
 	}
-	const ran = run instanceof Error ? run.message : diskpartSaid(run);
-	const path = powershellLiteral(aside);
-	if (attachment === "attached") {
-		throw refuse(
-			`the copy at "${aside}" is still attached after diskpart (${ran}); Atomic attached it to play its log back, unless another program attached it at the same moment`,
-			`No worktree folder changed. If no other program uses it, detach it in this shell with \`Dismount-DiskImage -ImagePath ${path}\`, then delete it and run the command again.`,
-		);
-	}
-	if (attachment === "unknown") {
-		throw refuse(
-			`Windows didn't say whether the copy at "${aside}" is still attached after diskpart (${ran})`,
-			`No worktree folder changed. Check with \`Get-DiskImage -ImagePath ${path}\`; if it shows Attached True and no other program uses it, detach it with \`Dismount-DiskImage -ImagePath ${path}\`. Then delete it and run the command again.`,
-		);
-	}
-	const after = await readVhdxLogState(aside).catch(() => undefined);
-	if (after === undefined) throw await backInPlace(`its headers couldn't be read after diskpart (${ran})`);
-	if (after.pending) throw await backInPlace(`its log is still there after diskpart (${ran})`);
-	if (after.virtualDiskId !== before.virtualDiskId || !sameDiskIdentity(before.identity, after.identity)) {
-		throw await backInPlace("its disk identity changed while diskpart attached it");
-	}
+	// A copy that may still be attached stays under its kept name, which the refusal names, stopped or not.
+	if (attachment !== "detached") throw stillAttached(attachment, said());
+	if (after === undefined) throw await backInPlace(`its headers couldn't be read after diskpart (${said()})`);
+	if (!unchanged(after)) throw await backInPlace("its disk identity changed while diskpart attached it");
+	if (after.pending) throw await backInPlace(`its log is still there after diskpart (${said()})`);
 	await rename(aside, imagePath).catch((error: unknown) => {
 		throw refuse(
 			`its log was played back, but it couldn't be moved back from "${aside}" (${error instanceof Error ? error.message : String(error)})`,
