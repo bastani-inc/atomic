@@ -3065,12 +3065,11 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			fixedAt = await readClock();
 		}
 		// A release that detaches a worktree Atomic mounts itself reads its files once, just before the detach and after
-		// `fixedAt`. The
-		// listing tells whether they are still the head generation's (only a sign; see above), and is what the release
-		// records with a generation it saves (a later write to any file changes what it shows), so that once the
-		// worktree is mounted again, the next save or release of the same files finds nothing changed. A write between
-		// this read and the detach is saved with the generation but not recorded, and only makes the next save run in
-		// full. It doesn't ask the controller whether the folder is the mounted worktree (a PowerShell call on
+		// `fixedAt`. The listing tells whether they are still the head generation's (only a sign; see above), and is what
+		// the release records with a generation it saves (a later write to any file changes what it shows), so that once
+		// the worktree is mounted again, the next save or release of the same files finds nothing changed. A write
+		// between this read and the detach is saved with the generation but not recorded, and only makes the next save
+		// run in full. It doesn't ask the controller whether the folder is the mounted worktree (a PowerShell call on
 		// Windows): a folder that isn't shows other files, so at worst the next save runs in full.
 		const listing =
 			releaseMount && usesBuiltInMount && fixedAt !== undefined && !hasExplicitCheckpointHost
