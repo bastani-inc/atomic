@@ -15,7 +15,7 @@ Complete [Install Atomic](/getting-started/installation) and [Authenticate a pro
 On a fresh install (when `ATOMIC_CODING_AGENT_DIR` is unset and `~/.atomic/agent/settings.json` doesn't exist yet), interactive mode shows a two-step **First-Time Setup** screen before the editor:
 
 1. **Choose a theme:** Pick **Dark**, **Light**, or **System** (matching your detected terminal appearance, with live preview as you move through options).
-2. **Choose an analytics preference:** Opt in or out of anonymous usage analytics. Atomic stores your choice and a local random tracking ID in `settings.json`; it does not transmit analytics data.
+2. **Choose an analytics preference:** Opt in or out of anonymous usage analytics. Atomic stores your choice and a local random tracking ID in `settings.json`; it doesn't transmit analytics data.
 
 Move with `↑` and `↓` (or `j` and `k`), confirm with `Enter`, or press `Esc` or `Ctrl+C` to skip setup without writing `settings.json`.
 
@@ -54,7 +54,7 @@ Use these pointer and scroll interactions while reading the transcript:
 - **Expand or collapse one block:** Click any expandable block (tool calls, grouped summaries, `!` shell blocks, finished-agent cards, or compaction boundaries) to toggle it without changing other blocks. Press `Ctrl+O` to toggle all blocks at once.
 - **See images from reads that run together:** When the agent reads several files in one step, Atomic folds the finished reads into one summary row, such as `Read 3 files`. To see an image inside the summary, click the row or press `Ctrl+O`. While other reads in the step are still running, Atomic holds back a finished read's image for up to 1 second, so an image doesn't appear just before a summary replaces it. An image already on screen stays there for at least half a second before a summary replaces it.
 - **Click key hints:** Click key hints below the prompt, in dialogs, or in `/tasks` to trigger that action without losing your draft.
-- **Scroll and jump back:** Scroll with your mouse wheel, or hold `Alt+wheel` to scroll five times faster when your terminal forwards `Alt` with wheel events. While scrolled up, the current turn's prompt stays pinned at the top, and a pill above the editor reads `↓ jump to bottom · ctrl+end`, or `↓ N new messages · ctrl+end` once messages arrive. Click the pill or press `ctrl+end` to return to the end.
+- **Scroll and jump back:** Scroll with your mouse wheel, or hold `Alt+wheel` to scroll five times faster when your terminal forwards `Alt` with wheel events. While scrolled up, the current turn's prompt stays pinned at the top, and a pill above the editor reads `↓ jump to bottom · ctrl+end`, or `↓ N new messages · ctrl+end` after messages arrive. Click the pill or press `ctrl+end` to return to the end.
 
 See [Transcript scrolling and mouse](/keybindings#transcript-scrolling-and-mouse) for mouse selection, auto-copy, right-click paste, and paging shortcuts.
 
@@ -69,8 +69,8 @@ The following table summarizes the most useful editor shortcuts:
 | Browse or search prompt history | Press `↑` / `↓` for recent prompts; press `Ctrl+R` to search past prompts and insert a match without sending |
 | Insert a newline | Press `Shift+Enter` or `Ctrl+J` |
 | Attach an image | Paste with `Cmd+V` (macOS), `Ctrl+V` (Linux or tmux on macOS), or `Alt+V` / `Ctrl+V` (Windows and WSL), or drag into supported terminals ([Terminal setup](/terminal-setup)) |
-| Run a shell command and share its output with the model | Type `!<command>` |
-| Run a shell command locally without sharing output | Type `!!<command>` |
+| Run a shell command and share its output with the model | Type `!COMMAND` |
+| Run a shell command locally without sharing output | Type `!!COMMAND` |
 | Edit your prompt in an external editor | Press `Ctrl+G` (opens `externalEditor`, `$VISUAL`, or `$EDITOR`; falls back to `notepad` on Windows or `nano` on macOS and Linux) |
 
 Key editor behaviors to know:
@@ -97,7 +97,7 @@ If a startup dialog appears (such as first-time setup, a project trust prompt, `
 
 ## Run everyday slash commands
 
-Type `/` in the editor to open command completion. [Extensions](/extensions) can register custom commands, [skills](/skills) run as `/skill:<name>`, and [prompt templates](/prompt-templates) expand as `/<template>`.
+Type `/` in the editor to open command completion. [Extensions](/extensions) can register custom commands, [skills](/skills) run as `/skill:SKILL_NAME`, and [prompt templates](/prompt-templates) expand as `/TEMPLATE_NAME`.
 
 Commands that take no arguments run only when entered by themselves; adding extra text sends the line to the model as a regular message. While viewing a subagent, built-in commands target `main` (confirming destructive actions, refusing `/model` and `/thinking`, and using `/copy` for the viewed subagent's last reply), while skills, templates, and user or project extension commands target the viewed subagent.
 
@@ -105,26 +105,26 @@ The following table lists the everyday commands you use most often:
 
 | Command | What it does |
 | --- | --- |
-| `/login [<provider>]` | Sign in with a subscription or OAuth account, or save an API key ([Authenticate a provider](/getting-started/authentication)) |
+| `/login [PROVIDER_ID]` | Sign in with a subscription or OAuth account, or save an API key ([Authenticate a provider](/getting-started/authentication)) |
 | `/usage` | Check [subscription usage](/guides/subscription-usage) across signed-in accounts without interrupting a running reply |
-| `/logout [<provider>]` | Remove saved credentials from `~/.atomic/agent/auth.json` (leaves environment variables and `models.json` untouched) |
-| `/model [<provider/model>]` | Switch models and save your startup default ([Choose a model](/models/choose-a-model)); exact matches switch immediately, and other text pre-filters the picker (`←`/`→` adjust effort, `Tab` toggles scoped or all models) |
-| `/thinking [<level>]` | Set the thinking level and save your startup default (rejects levels unsupported by the active model) |
+| `/logout [PROVIDER_ID]` | Remove saved credentials from `~/.atomic/agent/auth.json` (leaves environment variables and `models.json` untouched) |
+| `/model [PROVIDER/MODEL]` | Switch models and save your startup default ([Choose a model](/models/choose-a-model)); exact matches switch immediately, and other text pre-filters the picker (`←`/`→` adjust effort, `Tab` toggles scoped or all models) |
+| `/thinking [LEVEL]` | Set the thinking level and save your startup default (rejects levels unsupported by the active model) |
 | `/scoped-models` | Enable, disable, and reorder models for `Ctrl+P` cycling ([`enabledModels`](/settings#enabledmodels)) |
 | `/settings` | Change [theme](/themes), delivery mode, transport, and other [settings](/settings); type to search, press `Enter` or `Space` to toggle or open pickers, and `Esc` clears search before closing |
-| `/resume [session-id]` | Open a session by exact ID or unique 8-hex prefix, or browse saved sessions when omitted |
+| `/resume [SESSION_ID]` | Open a session by exact ID or unique 8-hex prefix, or browse saved sessions when omitted |
 | `/new` | Start a new session |
-| `/name [<name>]` | Set the session display name, or print the current name when omitted (warns `Usage: /name <name>` if unnamed) |
+| `/name [SESSION_NAME]` | Set the session display name, or print the current name when omitted (warns `Usage: /name <name>` if unnamed) |
 | `/session [snapshot]` | Show session ID, name, token and cache usage, and per-model cost; pass `snapshot` to inspect [worktree snapshots](/worktree-snapshots) and diffs |
 | `/tools` | Show active [tools](/tools) and why other tools are disabled |
-| `/tasks [<task-id>]` | Inspect [background tasks](/background-tasks) (subagents and shells), or open one task by ID |
+| `/tasks [TASK_ID]` | Inspect [background tasks](/background-tasks) (subagents and shells), or open one task by ID |
 | `/tree` | Browse the session tree and branch from any earlier turn |
 | `/fork` | Start a new session branching from an earlier user message |
 | `/clone` | Copy the active branch into a new session |
-| `/compact [instructions]` | Clear or compact the context window (requires at least two messages; takes over an active auto-compaction) |
+| `/compact [INSTRUCTIONS]` | Clear or compact the context window (requires at least two messages; takes over an active auto-compaction) |
 | `/copy` | Copy the viewed agent's last assistant message to your clipboard |
-| `/export [<path>]` | Export to HTML (`atomic-session-<id>.html` in the current directory by default, or named after the JSONL file on JSONL stores), or export to JSONL when `<path>` ends in `.jsonl` |
-| `/import <path.jsonl>` | Import an exported `.jsonl` session (asks for confirmation before replacing the current session) |
+| `/export [OUTPUT_PATH]` | Export to HTML (`atomic-session-SESSION_ID.html` in the current directory by default, or named after the JSONL file on JSONL stores), or export to JSONL when `OUTPUT_PATH` ends in `.jsonl` |
+| `/import EXPORT_FILE` | Import an exported `.jsonl` session (asks for confirmation before replacing the current session) |
 | `/share` | Upload `session.jsonl` as a secret GitHub gist using `gh` and print both viewer and gist URLs |
 | `/trust` | Save a [project trust](/security) decision (restart Atomic for a changed decision to apply to the current session) |
 | `/reload` | Reload keybindings, extensions, skills, prompts, themes, context files, `settings.json`, and `models.json` (refused while streaming or compacting) |
@@ -149,7 +149,9 @@ The same shortcuts work on `main` and while viewing a subagent, except `Esc` pau
 | Clear, interrupt, or exit | `Ctrl+C` | `Ctrl+C` | Clears editor text first; on an empty editor aborts work and holds queued messages in order; pressing twice within 0.8 s while idle exits |
 | Pull queued messages back | `Alt+Up` | `Alt+Q` | Returns queued messages to the editor without aborting active work or unpausing |
 
-Every steering message you queue before the current tool calls finish goes into the agent's next request, in the order you sent them. To send them one request at a time instead, set `steeringMode` to `"one-at-a-time"`. Steering messages always run ahead of follow-ups in submission order, and both run ahead of queued background notices (such as task completions or Intercom messages) so a busy backlog never delays what you typed. The agent reads a backlog of notices at most 25 per turn, so a message you send while it reads one waits for that turn only. Messages, templates, and skills submitted during compaction or retry waits queue in order until compaction ends or is cancelled, while non-prompt commands such as `/settings`, `/tasks`, and `/model` run right away.
+Every steering message you queue before the current tool calls finish goes into the agent's next request, in the order you sent them. To send them one request at a time instead, set `steeringMode` to `"one-at-a-time"`. Steering messages always run ahead of follow-ups in submission order, and both run ahead of queued background notices (such as task completions or Intercom messages) so a busy backlog never delays what you typed.
+
+The agent reads a backlog of notices at most 25 per turn, so a message you send while it reads one waits for that turn only. Messages, templates, and skills submitted during compaction or retry waits queue in order until compaction ends or is cancelled, while non-prompt commands such as `/settings`, `/tasks`, and `/model` run right away.
 
 Interrupts hold only messages still waiting in the queue. A message the agent already started stays in the transcript; if an interrupt cancels its reply before any output arrives, Atomic closes it cleanly instead of stranding it.
 
@@ -167,7 +169,7 @@ If sending fails, Atomic restores your unsent text (including pasted content) ah
 
 ## Sessions and project instructions
 
-Atomic saves sessions automatically in `~/.atomic/workflows/journal.sqlite` by default, with opt-in JSONL directories and shared PostgreSQL session storage. Resume from the shell with `atomic -c`, `atomic -r`, `atomic --session <id|prefix>`, `atomic --fork <id|prefix>`, `atomic --name "<name>"`, `atomic --import <file>`, or run ephemerally with `atomic --no-session`. See [Manage sessions](/sessions), [Manage context and compaction](/compaction), and [CLI session options](/reference/cli#session-options).
+Atomic saves sessions automatically in `~/.atomic/workflows/journal.sqlite` by default, with opt-in JSONL directories and shared PostgreSQL session storage. Resume from the shell with `atomic -c`, `atomic -r`, `atomic --session SESSION_ID`, `atomic --fork SESSION_ID`, `atomic --name "SESSION_NAME"`, `atomic --import EXPORT_FILE`, or run ephemerally with `atomic --no-session`. See [Manage sessions](/sessions), [Manage context and compaction](/compaction), and [CLI session options](/reference/cli#session-options).
 
 Atomic loads project instructions (`AGENTS.override.md`, `AGENTS.md`, or `CLAUDE.md`) automatically for trusted projects and supports `SYSTEM.md` and `APPEND_SYSTEM.md`. See [Add project instructions](/getting-started/project-instructions) or disable them for one run with `--no-context-files` (`-nc`).
 
@@ -177,8 +179,8 @@ To search or read earlier sessions from inside a conversation, use `history://`.
 
 Use these commands to export, import, or share saved sessions:
 
-- **Export to HTML or JSONL:** Run `/export [<path>]`. Without a filename, Atomic writes `atomic-session-<id>.html` in the current directory (or `atomic-session-<file>.html`, named after the JSONL file, on JSONL stores). Pass a path ending in `.jsonl` (case-insensitive) to export the active branch as JSONL. Wrap paths containing spaces in matching quotes (`"..."` or `'...'`). In exported HTML, press `T` to toggle thinking blocks, `O` to toggle tool output, and `H` to show hidden custom messages.
-- **Import a JSONL export:** Run `/import <path.jsonl>`. Atomic asks for confirmation before replacing the current session.
+- **Export to HTML or JSONL:** Run `/export [OUTPUT_PATH]`. Without a filename, Atomic writes `atomic-session-SESSION_ID.html` in the current directory (or `atomic-session-FILE_NAME.html`, named after the JSONL file, on JSONL stores). Pass a path ending in `.jsonl` (case-insensitive) to export the active branch as JSONL. Wrap paths containing spaces in matching quotes (`"..."` or `'...'`). In exported HTML, press `T` to toggle thinking blocks, `O` to toggle tool output, and `H` to show hidden custom messages.
+- **Import a JSONL export:** Run `/import EXPORT_FILE`. Atomic asks for confirmation before replacing the current session.
 - **Share with `/share`:** Exports a copy of the session as `session.jsonl` (stripping worktree snapshot contents and large tool-output blobs), uploads it as a secret GitHub gist with `gh`, and prints both:
   - **`Share URL`:** Opens the gist in `https://bastani.ai/session/` (override with [`ATOMIC_SHARE_VIEWER_URL`](/environment-variables)).
   - **`Gist`:** The raw GitHub gist URL.

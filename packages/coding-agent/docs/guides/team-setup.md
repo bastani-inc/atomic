@@ -84,7 +84,7 @@ Confirm the following before connecting your machine:
 
     Replace the following:
 
-    - `GENERATED_ID`: The ID in the `storage-token.<id>` filename that `atomic storage join` wrote; copy it exactly.
+    - `GENERATED_ID`: The ID in the `storage-token.GENERATED_ID` filename that `atomic storage join` wrote; copy it exactly.
   </Step>
   <Step title="Restart Intercom and verify">
     Restart the local Intercom broker so it connects to the shared database, then confirm the active profile reads `team`:
@@ -101,11 +101,11 @@ Confirm the following before connecting your machine:
 Keep these lifecycle details in mind:
 
 - **Running sessions:** Sessions started before joining keep their previous Intercom group until you restart them or run `/reload`.
-- **Leaving a team:** Remove `storage` and `sessions.storage` from `~/.atomic/agent/settings.json`, run `atomic intercom restart`, and delete the generated `storage-token.<id>` file in your agent directory.
+- **Leaving a team:** Remove `storage` and `sessions.storage` from `~/.atomic/agent/settings.json`, run `atomic intercom restart`, and delete the generated `storage-token.GENERATED_ID` file in your agent directory.
 
 ## Project groups
 
-When multi-node Intercom routing is enabled, sessions without an explicit group automatically join `project:<owner>/<repo>`, derived from the Git repository's `origin` remote (falling back to the repository directory name without `origin`, or the working directory name outside Git).
+When multi-node Intercom routing is enabled, sessions without an explicit group automatically join `project:OWNER/REPO`, derived from the Git repository's `origin` remote (falling back to the repository directory name without `origin`, or the working directory name outside Git).
 
 Sessions in different repositories on the same database can't see or message each other unless they join a shared group. An explicit group (`ATOMIC_INTERCOM_GROUP`, Intercom `config.json` `group`, or an inherited subagent group) always overrides the project group. Joining `default` explicitly while multi-node routing is on prints a warning because every teammate on the shared database can message `default`.
 
@@ -148,7 +148,7 @@ jobs:
 ```
 
 <Tip>
-Store `ATOMIC_DB_PASSWORD` in an encrypted secret and scope it only to the step that runs Atomic, because tools the agent runs inherit that step's environment. On Azure, AWS, or Google Cloud, set `"options": { "auth": "azure-entra" }` (or `"aws-iam"`, `"gcp-iam"`) to authenticate with the runner's cloud identity instead of a password (see [Cloud identities](/storage/postgres#cloud-identities)).
+Store `ATOMIC_DB_PASSWORD` in an encrypted secret and scope it only to the step that runs Atomic. Atomic strips storage `secrets` environment variables from shell commands and tools it starts (see [Choose which variables shell commands get](/security#shell-environment)), and step scoping keeps other workflow steps from seeing the password. On Azure, AWS, or Google Cloud, set `"options": { "auth": "azure-entra" }` (or `"aws-iam"`, `"gcp-iam"`) to authenticate with the runner's cloud identity instead of a password (see [Cloud identities](/storage/postgres#cloud-identities)).
 </Tip>
 
 ### Cache dependencies between runs {#caching-between-runs}
