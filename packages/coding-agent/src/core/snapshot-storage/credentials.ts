@@ -63,6 +63,22 @@ function parseIsoUtcExpiresAt(value: unknown, storageUrl: string, originLabel: s
 	return ms;
 }
 
+/** Refuses a credential that isn't a JSON object, before anything reads its fields. */
+export function assertCredentialObject(
+	raw: unknown,
+	storageUrl: string,
+	originLabel: string,
+): asserts raw is Record<string, unknown> {
+	if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) return;
+	throw new SnapshotStoreError({
+		code: "credentials-invalid",
+		storageUrl,
+		summary: `${originLabel} must be a JSON object`,
+		hint: `Provide a valid azure-sas, aws-session, or gcs-token JSON object. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
+		retryable: false,
+	});
+}
+
 /** Validates and normalizes a raw parsed credential object without leaking any secret value. */
 export function validateHostCredential(
 	raw: unknown,
@@ -70,16 +86,8 @@ export function validateHostCredential(
 	storageUrl: string,
 	originLabel = "Host snapshot credential",
 ): { readonly credential: SnapshotCredential; readonly expiresAtMs?: number } {
-	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-		throw new SnapshotStoreError({
-			code: "credentials-invalid",
-			storageUrl,
-			summary: `${originLabel} must be a JSON object`,
-			hint: `Provide a valid azure-sas, aws-session, or gcs-token JSON object. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
-			retryable: false,
-		});
-	}
-	const record = raw as Record<string, unknown>;
+	assertCredentialObject(raw, storageUrl, originLabel);
+	const record = raw;
 	const type = record.type;
 	const expiresAtMs = parseIsoUtcExpiresAt(record.expiresAt, storageUrl, originLabel);
 	const expiresAtIso = expiresAtMs === undefined ? undefined : new Date(expiresAtMs).toISOString();

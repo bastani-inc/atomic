@@ -17,7 +17,13 @@ import {
 	SessionAppendRecovery,
 } from "./session-append-recovery.js";
 import { SessionHistoryIndex } from "./session-history-index.ts";
-import { noteOpenedInProcess, openInProcess, SessionMovedError } from "./session-in-process-writers.ts";
+import {
+	noteOpenedInProcess,
+	openInProcess,
+	SessionMovedError,
+	sessionFileKey,
+	storeSessionKey,
+} from "./session-in-process-writers.ts";
 import { appendFailureWroteNothing } from "./session-manager-append-errors.ts";
 import { createBranchedSessionState } from "./session-manager-archive.ts";
 import { classifiedWorkflowMetadata } from "./session-manager-classification.ts";
@@ -3640,7 +3646,7 @@ export class SessionManager {
 		if (typeof pathOrStore !== "string") {
 			const store = pathOrStore;
 			const sessionId = directoryOrId!;
-			return openInProcess(store, sessionId, async () => {
+			return openInProcess(storeSessionKey(store, sessionId), async (forWrite) => {
 				const opened = await readStoredSession(store, sessionId, options);
 				const header = openedHeader(opened);
 				if (header.id !== sessionId) throw new SessionIdMismatchError(sessionId, header.id);
@@ -3654,15 +3660,22 @@ export class SessionManager {
 					store instanceof JsonlSessionStore ? await store.findFile(sessionId) : undefined,
 				);
 				if (manager.sessionFile) manager.sessionDir = dirname(manager.sessionFile);
+				if (!forWrite) noteOpenedInProcess(manager);
 				return manager;
 			});
 		}
 		const path = resolvePath(pathOrStore);
-		const directory = directoryOrId ?? dirname(path);
-		const { store, opened } = await openSessionFileWindow(path, cwdOverride, options);
-		const manager = new SessionManager(store, cwdOverride ?? openedHeader(opened).cwd, directory);
-		manager.restoreOpened(opened, path);
-		return manager;
+		return openInProcess(sessionFileKey(path), async (forWrite) => {
+			const { store, opened } = await openSessionFileWindow(path, cwdOverride, options);
+			const manager = new SessionManager(
+				store,
+				cwdOverride ?? openedHeader(opened).cwd,
+				directoryOrId ?? dirname(path),
+			);
+			manager.restoreOpened(opened, path);
+			if (!forWrite) noteOpenedInProcess(manager);
+			return manager;
+		});
 	}
 
 	static async continueRecent(

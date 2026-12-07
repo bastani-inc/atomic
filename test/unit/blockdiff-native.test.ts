@@ -356,6 +356,65 @@ describe("blockdiff native bindings", () => {
 		);
 	});
 
+	test.skipIf(process.platform === "win32")(
+		"apply refuses an output folder other accounts can change unless it is sticky, and writes nothing there",
+		async () => {
+			const dir = makeTempDir("atomic-blockdiff-folders-");
+			const targetBytes = Buffer.alloc(8192, 0x39);
+			writeFileSync(join(dir, "base.img"), Buffer.alloc(8192, 0x31));
+			writeFileSync(join(dir, "target.img"), targetBytes);
+			const bdiff = join(dir, "snap.bdiff");
+			await blockdiffCreate({
+				bdiffOutput: bdiff,
+				targetFile: join(dir, "target.img"),
+				baseFile: join(dir, "base.img"),
+				engine: "content",
+			});
+			const folder = (name: string, mode: number) => {
+				const path = join(dir, name);
+				mkdirSync(path);
+				chmodSync(path, mode);
+				return path;
+			};
+			const shared = folder("shared", 0o777);
+			const sticky = folder("sticky", 0o1777);
+			const own = folder("own", 0o755);
+
+			const refusal = await blockdiffApply({
+				bdiffInput: bdiff,
+				targetFile: join(shared, "out.img"),
+				baseFile: join(dir, "base.img"),
+			}).then(
+				() => assert.fail("expected a refusal"),
+				(error: unknown) => error as Error & { code?: unknown },
+			);
+			const real = realpathSync(shared);
+			assert.equal(refusal.code, "UNSAFE_OUTPUT_FOLDER");
+			assert.ok(refusal.message.startsWith("Atomic won't write '"), refusal.message);
+			assert.ok(
+				refusal.message.includes(
+					`the folder '${real}' can be changed by other accounts (mode 0777) and isn't sticky`,
+				),
+				refusal.message,
+			);
+			assert.ok(
+				refusal.message.includes(`Fix it with: chmod o-w ${real} (or chmod +t ${real} to keep it shared)`),
+				refusal.message,
+			);
+			assert.deepEqual(readdirSync(shared), []);
+
+			for (const ok of [sticky, own]) {
+				await blockdiffApply({
+					bdiffInput: bdiff,
+					targetFile: join(ok, "out.img"),
+					baseFile: join(dir, "base.img"),
+				});
+				assert.deepEqual(readFileSync(join(ok, "out.img")), targetBytes);
+				assert.deepEqual(readdirSync(ok), ["out.img"]);
+			}
+		},
+	);
+
 	test("survives abrupt process termination during create and apply without partial outputs or leaked temps", async () => {
 		const dir = makeTempDir("atomic-blockdiff-crash-");
 		const realDir = realpathSync(dir);
