@@ -291,7 +291,7 @@ describe("read-only copies a killed restore left attached", () => {
 </array></dict></plist>`;
 
 		assert.deepEqual(
-			attachedDiskImages(plist).map((image) => [image.imagePath, image.writeable]),
+			attachedDiskImages(plist)?.map((image) => [image.imagePath, image.writeable]),
 			[
 				["/a.sparseimage", false],
 				["/b.sparseimage", true],
@@ -300,26 +300,53 @@ describe("read-only copies a killed restore left attached", () => {
 		);
 	});
 
-	test("an image entry hdiutil lists without a path, or with spaces around it, is read as hdiutil wrote it", () => {
+	test("hdiutil's list is read entry by entry: what an image's entry says is its own, spaces around values and all", () => {
 		const plist = `<plist><dict><key>images</key><array>
-<dict><key>image-path</key><integer>7</integer><key>system-entities</key><array>
-<dict><key>dev-entry</key><string>/dev/disk9</string></dict></array></dict>
+<dict><key>system-entities</key><array></array><key>writeable</key><false/><key>image-path</key><string>/a.sparseimage</string></dict>
 <dict><key>image-path</key>
 	<string>/private/var/b/saved/generation.sparseimage</string>
 <key>system-entities</key><array>
 <dict><key>dev-entry</key>
 	<string>/dev/disk10</string><key>mount-point</key>
 	<string>/private/var/b/saved/files</string></dict></array></dict>
+<dict><key>image-path</key><string>/c.sparseimage</string><key>writeable</key><true/></dict>
 </array></dict></plist>`;
 
 		assert.deepEqual(attachedDiskImages(plist), [
+			{ imagePath: "/a.sparseimage", devices: [], mountPoints: [], writeable: false },
 			{
 				imagePath: "/private/var/b/saved/generation.sparseimage",
 				devices: ["/dev/disk10"],
 				mountPoints: ["/private/var/b/saved/files"],
 			},
+			{ imagePath: "/c.sparseimage", devices: [], mountPoints: [], writeable: true },
 		]);
 		assert.deepEqual(attachedDiskImages("<plist><dict><key>images</key><array/></dict></plist>"), []);
+	});
+
+	test("a listing hdiutil gives that can't be read in whole is no list of images", () => {
+		const listing = (entries: string) => `<plist><dict><key>images</key><array>${entries}</array></dict></plist>`;
+		const ours = "<dict><key>image-path</key><string>/a.sparseimage</string></dict>";
+
+		for (const [what, plist] of [
+			["a later entry that doesn't name its file", listing(`${ours}<dict><key>writeable</key><false/></dict>`)],
+			["an entry whose path isn't text", listing("<dict><key>image-path</key><integer>7</integer></dict>")],
+			[
+				"a writeable that isn't true or false",
+				listing("<dict><key>image-path</key><string>/a</string><key>writeable</key><string>false</string></dict>"),
+			],
+			[
+				"a device that isn't text",
+				listing(
+					"<dict><key>image-path</key><string>/a</string><key>system-entities</key><array><dict><key>dev-entry</key><integer>9</integer></dict></array></dict>",
+				),
+			],
+			["an entry that isn't a dictionary", listing("<string>/a.sparseimage</string>")],
+			["a listing cut short", listing(ours).slice(0, -20)],
+			["no listing", "hdiutil: info failed - Resource busy"],
+		] as const) {
+			assert.equal(attachedDiskImages(plist), undefined, what);
+		}
 	});
 
 	test("a folder tree is removed only when its folder is ordinary, with nothing mounted at it", async () => {
@@ -346,7 +373,7 @@ describe("read-only copies a killed restore left attached", () => {
 	});
 
 	test.skipIf(process.platform === "win32")(
-		"a copy hdiutil lists as attached writable, or without saying, is left attached and only to be looked at",
+		"a copy hdiutil lists as attached writable, without saying, or in a listing Atomic can't read in whole, is left attached and only to be looked at",
 		async () => {
 			const root = makeTempDir("atomic-macos-writable-");
 			const folder = join(root, "copy", "files");
@@ -365,16 +392,23 @@ describe("read-only copies a killed restore left attached", () => {
 				`#!/bin/sh\necho "$@" >> ${quoteShellWord(log)}\nif [ "$1" = info ]; then cat ${quoteShellWord(listing)}; fi\nexit 0\n`,
 			);
 			chmodSync(join(bin, "hdiutil"), 0o755);
-			const entry = (writeable: string) =>
-				`<?xml version="1.0"?><plist version="1.0"><dict><key>images</key><array><dict><key>image-path</key><string>${listed}</string><key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk9</string></dict></array>${writeable}</dict></array></dict></plist>`;
+			const ours = (writeable: string) =>
+				`<dict><key>image-path</key><string>${listed}</string><key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk9</string></dict></array>${writeable}</dict>`;
+			const listingOf = (...entries: string[]) =>
+				`<?xml version="1.0"?><plist version="1.0"><dict><key>images</key><array>${entries.join("")}</array></dict></plist>`;
+			const readOnly = "<key>writeable</key><false/>";
 			const previousPath = process.env.PATH;
 			process.env.PATH = `${bin}${delimiter}${previousPath ?? ""}`;
 			try {
-				for (const [writeable, refusal] of [
-					["<key>writeable</key><true/>", /is attached writable, not as a read-only copy/u],
-					["", /can't be checked/u],
+				for (const [entries, refusal] of [
+					[[ours("<key>writeable</key><true/>")], /is attached writable, not as a read-only copy/u],
+					[[ours("")], /can't be checked/u],
+					// What a later entry that doesn't name its file says is not this copy's.
+					[[ours(""), `<dict>${readOnly}</dict>`], /can't be checked/u],
+					[[ours(readOnly), ours(readOnly)], /can't be checked/u],
+					[[ours(readOnly), "<dict><key>image-path</key><integer>7</integer></dict>"], /can't be checked/u],
 				] as const) {
-					writeFileSync(listing, entry(writeable));
+					writeFileSync(listing, listingOf(...entries));
 					await assert.rejects(
 						detachLeftoverReadOnlyCopy(folder, image, "apfs-sparseimage"),
 						(error: unknown) =>
@@ -382,7 +416,7 @@ describe("read-only copies a killed restore left attached", () => {
 					);
 				}
 				assert.doesNotMatch(readFileSync(log, "utf8"), /detach/u, "nothing was detached");
-				writeFileSync(listing, entry("<key>writeable</key><false/>"));
+				writeFileSync(listing, listingOf(ours(readOnly)));
 				assert.equal(await detachLeftoverReadOnlyCopy(folder, image, "apfs-sparseimage"), true);
 				assert.match(readFileSync(log, "utf8"), /^detach \/dev\/disk9$/mu);
 			} finally {
@@ -408,7 +442,7 @@ describe("read-only copies a killed restore left attached", () => {
 			cleanups.push(() => detachOurs().catch(() => {}));
 			assert.equal(await detachLeftoverReadOnlyCopy(folder, ours, "apfs-sparseimage"), true);
 			assert.equal(
-				attachedDiskImages(spawnSync("hdiutil", ["info", "-plist"], { encoding: "utf8" }).stdout).some(
+				attachedDiskImages(spawnSync("hdiutil", ["info", "-plist"], { encoding: "utf8" }).stdout)?.some(
 					(image) => image.imagePath === realpathSync.native(ours),
 				),
 				false,

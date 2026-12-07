@@ -4897,49 +4897,51 @@ function unescapeMountInfoPath(path: string): string {
 	return path.replace(/\\([0-7]{3})/gu, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
 }
 
-/** Undoes the escapes a property list writes for `&`, `<`, `>`, `"` and `'`. */
-function unescapePlistText(text: string): string {
-	return text
-		.replace(/&lt;/gu, "<")
-		.replace(/&gt;/gu, ">")
-		.replace(/&quot;/gu, '"')
-		.replace(/&apos;/gu, "'")
-		.replace(/&amp;/gu, "&");
+/** One disk image `hdiutil info -plist` lists as attached (see `attachedDiskImages`). */
+export interface AttachedDiskImage {
+	readonly imagePath: string;
+	/** Its devices, the whole disk first. */
+	readonly devices: string[];
+	/** The folders its volumes are mounted at. */
+	readonly mountPoints: string[];
+	/** Its own `writeable`, when its entry says it. */
+	readonly writeable?: boolean;
 }
 
 /**
- * The disk images `hdiutil info -plist` lists as attached, each with its devices (the whole disk first), the folders
- * its volumes are mounted at and, when the entry says, whether it is attached writable. Within one image's entry
- * `image-path` comes before `system-entities`, which holds its `dev-entry` and `mount-point` values, and before
- * `writeable`.
+ * The disk images `hdiutil info -plist` lists as attached, each read from its own entry in `images`: `image-path`, the
+ * `dev-entry` and `mount-point` of each of its `system-entities`, and `writeable`. `undefined` when the listing isn't
+ * one Atomic can read in whole: not a property list, an entry that doesn't name its file, or a value of the wrong kind.
  */
-export function attachedDiskImages(plist: string): Array<{
-	readonly imagePath: string;
-	readonly devices: string[];
-	readonly mountPoints: string[];
-	/** The image's own `writeable`, when its entry says it. */
-	readonly writeable?: boolean;
-}> {
-	return plist
-		.split("<key>image-path</key>")
-		.slice(1)
-		.flatMap((chunk) => {
-			const imagePath = /^\s*<string>([^<]*)<\/string>/u.exec(chunk)?.[1];
-			if (imagePath === undefined) return [];
-			const values = (key: string) =>
-				[...chunk.matchAll(new RegExp(`<key>${key}</key>\\s*<string>([^<]*)</string>`, "gu"))].map((match) =>
-					unescapePlistText(match[1]!),
-				);
-			const writeable = /<key>writeable<\/key>\s*<(true|false)\s*\/>/u.exec(chunk)?.[1];
-			return [
-				{
-					imagePath: unescapePlistText(imagePath),
-					devices: values("dev-entry"),
-					mountPoints: values("mount-point"),
-					...(writeable !== undefined ? { writeable: writeable === "true" } : {}),
-				},
-			];
-		});
+export function attachedDiskImages(plist: string): AttachedDiskImage[] | undefined {
+	const listing = parsePlistXml(plist);
+	const images = isPlistDict(listing) && Object.hasOwn(listing, "images") ? listing.images : undefined;
+	if (!Array.isArray(images)) return undefined;
+	const read: AttachedDiskImage[] = [];
+	for (const image of images) {
+		if (!isPlistDict(image)) return undefined;
+		const imagePath = Object.hasOwn(image, "image-path") ? image["image-path"] : undefined;
+		const entities = Object.hasOwn(image, "system-entities") ? image["system-entities"] : [];
+		const writeable = Object.hasOwn(image, "writeable") ? image.writeable : undefined;
+		if (typeof imagePath !== "string" || imagePath === "" || !Array.isArray(entities)) return undefined;
+		if (writeable !== undefined && typeof writeable !== "boolean") return undefined;
+		const devices: string[] = [];
+		const mountPoints: string[] = [];
+		for (const entity of entities) {
+			if (!isPlistDict(entity)) return undefined;
+			for (const [key, into] of [
+				["dev-entry", devices],
+				["mount-point", mountPoints],
+			] as const) {
+				if (!Object.hasOwn(entity, key)) continue;
+				const value = entity[key];
+				if (typeof value !== "string") return undefined;
+				into.push(value);
+			}
+		}
+		read.push({ imagePath, devices, mountPoints, ...(writeable !== undefined ? { writeable } : {}) });
+	}
+	return read;
 }
 
 /**
@@ -5045,7 +5047,8 @@ export async function detachLeftoverReadOnlyCopy(
 	if (format === "apfs-sparseimage") {
 		const info = await runCommandAsync("hdiutil", ["info", "-plist"]);
 		if (info.exitCode !== 0) refuse(`can't be checked (hdiutil info: ${info.stderr.trim() || info.stdout.trim()})`);
-		const images = attachedDiskImages(info.stdout);
+		const images =
+			attachedDiskImages(info.stdout) ?? refuse("can't be checked (hdiutil info lists something Atomic can't read)");
 		const matches = images.filter(
 			(attached) => attached.imagePath === imagePath || attached.imagePath === expectedImage,
 		);
