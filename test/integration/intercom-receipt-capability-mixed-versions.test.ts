@@ -33,11 +33,13 @@ type WireFrame = { type: string } & Record<string, JsonWireValue>;
 /**
  * A broker over the real socket and framing. `legacy` behaves like a broker from before receipts existed: it never
  * echoes the capability, reports `delivered` once the socket write succeeds, and treats an unknown frame type the way
- * that broker did, by throwing and destroying the socket. `receipts` echoes the capability and accepts `received`.
+ * that broker did, by throwing and destroying the socket. `receipts` echoes the capability and accepts `received`, and
+ * treats `leaving` as unknown, as a broker from before it did. `leaving` also advertises and accepts `leaving`.
  */
 class TestBroker {
-	mode: "legacy" | "receipts" = "legacy";
+	mode: "legacy" | "receipts" | "leaving" = "legacy";
 	readonly receivedFrames: string[] = [];
+	leavingFrames = 0;
 	private readonly sessions = new Map<string, { socket: net.Socket; info: SessionInfo }>();
 	private readonly sockets = new Set<net.Socket>();
 	private readonly server = net.createServer((socket) => this.accept(socket));
@@ -79,8 +81,13 @@ class TestBroker {
 				const id = `session-${++this.nextId}`;
 				const info = { ...(frame.session as object), id } as SessionInfo;
 				this.sessions.set(id, { socket, info });
-				const echo = this.mode === "receipts" && frame.acknowledgesReceipt === true;
-				writeMessage(socket, { type: "registered", sessionId: id, ...(echo ? { acknowledgesReceipt: true } : {}) });
+				const echo = this.mode !== "legacy" && frame.acknowledgesReceipt === true;
+				writeMessage(socket, {
+					type: "registered",
+					sessionId: id,
+					...(echo ? { acknowledgesReceipt: true } : {}),
+					...(echo && this.mode === "leaving" ? { acceptsLeaving: true } : {}),
+				});
 				return id;
 			}
 			case "list": {
@@ -109,8 +116,14 @@ class TestBroker {
 				if (sessionId !== null) this.sessions.delete(sessionId);
 				return null;
 			case "received":
-				if (this.mode === "receipts") {
+				if (this.mode !== "legacy") {
 					this.receivedFrames.push(String(frame.messageId));
+					return sessionId;
+				}
+				throw new Error(`Unknown client message type: ${frame.type}`);
+			case "leaving":
+				if (this.mode === "leaving") {
+					this.leavingFrames += 1;
 					return sessionId;
 				}
 				throw new Error(`Unknown client message type: ${frame.type}`);
@@ -219,4 +232,22 @@ test("a recipient confirms saves only while its current broker echoes the capabi
 
 	assert.deepEqual(recipient.arrived, ["upgraded-0", "legacy-0", "upgraded-1"]);
 	assert.equal(recipient.disconnects, 0, "only the deliberate disconnects closed the recipient");
+});
+
+test("a quitting session tells only a broker that accepts it that it's leaving, and stays connected to one from before", async () => {
+	broker = new TestBroker();
+	await broker.listen();
+	for (const mode of ["legacy", "receipts", "leaving"] as const) {
+		broker.mode = mode;
+		const recipient = confirmingRecipient();
+		await connected(recipient.client, `quitting-${mode}`);
+
+		recipient.client.announceLeaving();
+		// The broker handles a connection's frames in order: this round trip settles the announcement.
+		await recipient.client.listSessions();
+
+		assert.equal(broker.leavingFrames, mode === "leaving" ? 1 : 0, mode);
+		assert.equal(recipient.disconnects, 0, `a ${mode} broker keeps the quitting session connected`);
+		assert.equal(recipient.client.isConnected(), true, mode);
+	}
 });
