@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
 	chmodSync,
@@ -349,6 +349,66 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		assert.equal(next.generation, stacked.generation + 1);
 		assert.equal(manifestLayers(await manifestOf(t.store, next.snapshotId)).length, 3);
 	}, 120_000);
+
+	test("a release save right after a write keeps that write", async () => {
+		const t = await setUp("atomic-stack-release-write-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "release-write");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		await t.a.save(wt, "release-write");
+		const data = randomBytes(256 * 1024);
+		writeFileSync(join(wt, "late.bin"), data);
+		await t.a.save(wt, "release-write", "release");
+		const woken = t.mount("wt-woken");
+		const woke = await restoreSnapshot({ cwd: woken, chain: "release-write", ...t.a.common });
+		assert.equal(woke.status, "restored", JSON.stringify(woke));
+		assert.ok(readFileSync(join(woken, "late.bin")).equals(data), "the write made just before the release is saved");
+	}, 180_000);
+
+	test("a release save keeps the writes made just before it while another mount namespace holds the worktree too", async () => {
+		const t = await setUp("atomic-stack-release-ns-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "release-ns");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		await t.a.save(wt, "release-ns");
+		// A process in a mount namespace of its own keeps a private copy of the worktree's mount: the unmount here no
+		// longer ends its file system, so only a flush before it puts the latest writes in the image.
+		// It runs until the test closes the pipe it reads from: nothing is ever stopped by a remembered pid.
+		const holder = spawn(
+			systemProgram("sudo"),
+			[
+				"-n",
+				systemProgram("unshare"),
+				"--mount",
+				"--propagation",
+				"private",
+				systemProgram("sh"),
+				"-c",
+				"echo ready; read line",
+			],
+			{ stdio: ["pipe", "pipe", "ignore"] },
+		);
+		const ended = new Promise<void>((done) => holder.once("exit", () => done()));
+		try {
+			await new Promise<void>((ready, reject) => {
+				holder.stdout!.once("data", () => ready());
+				holder.once("exit", () => reject(new Error("the namespace holder ended early")));
+			});
+			const data = randomBytes(256 * 1024);
+			writeFileSync(join(wt, "late.bin"), data);
+			await t.a.save(wt, "release-ns", "release");
+			const woken = t.mount("wt-woken");
+			const woke = await restoreSnapshot({ cwd: woken, chain: "release-ns", ...t.a.common });
+			assert.equal(woke.status, "restored", JSON.stringify(woke));
+			assert.ok(
+				readFileSync(join(woken, "late.bin")).equals(data),
+				"the write made just before the release is saved",
+			);
+		} finally {
+			holder.stdin!.end();
+			await ended;
+		}
+	}, 180_000);
 
 	test("each wake, write and save cycle adds one layer, and a save right after a wake makes no generation", async () => {
 		const t = await setUp("atomic-stack-wake-xfs-");
