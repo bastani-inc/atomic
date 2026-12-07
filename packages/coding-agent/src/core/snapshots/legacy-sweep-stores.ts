@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { LongTimeout } from "@bastani/atomic-timers";
 import type { SessionStore } from "../storage/session/types.js";
 
@@ -13,6 +14,17 @@ export interface StoreSweepState {
 }
 
 const storeStates = new WeakMap<SessionStore, StoreSweepState>();
+const activeSweepSignal = new AsyncLocalStorage<AbortSignal>();
+
+/** Runs `run` with `signal` visible to cooperative background legacy sweeps without changing public store options. */
+export function runWithLegacyBackgroundSweepSignal<T>(signal: AbortSignal, run: () => T): T {
+	return activeSweepSignal.run(signal, run);
+}
+
+/** The active abort signal for the current background legacy sweep pass, if started by the scheduler. */
+export function currentLegacyBackgroundSweepSignal(): AbortSignal | undefined {
+	return activeSweepSignal.getStore();
+}
 
 /** The cleanup state of `store`, made on first use. */
 export function storeSweepState(store: SessionStore): StoreSweepState {

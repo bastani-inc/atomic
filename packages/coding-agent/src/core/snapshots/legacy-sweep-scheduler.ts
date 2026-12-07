@@ -5,7 +5,7 @@ import { reportDebugAsync } from "../debug.ts";
 import type { BuiltInSessionStore } from "../storage/session/types.js";
 import { recordStorageCleanupNotice } from "../storage/storage-cleanup-notice.js";
 import { LEGACY_SWEEP_QUIET_WINDOW_MS } from "./legacy-cleanup.js";
-import { existingStoreSweepState, storeSweepState } from "./legacy-sweep-stores.js";
+import { existingStoreSweepState, runWithLegacyBackgroundSweepSignal, storeSweepState } from "./legacy-sweep-stores.js";
 
 const DEFAULT_BACKGROUND_SWEEP_DELAY_MS = 5_000;
 const DEFAULT_BACKGROUND_SWEEP_MIN_INTERVAL_MS = 15 * 60 * 1000;
@@ -63,8 +63,9 @@ function scheduleStoreBackgroundSweep(
 			let more = false;
 			const controller = new AbortController();
 			state.controller = controller;
-			const run = store
-				.sweepLegacyBackground({ quietWindowMs: LEGACY_SWEEP_QUIET_WINDOW_MS, signal: controller.signal })
+			const run = runWithLegacyBackgroundSweepSignal(controller.signal, () =>
+				store.sweepLegacyBackground!({ quietWindowMs: LEGACY_SWEEP_QUIET_WINDOW_MS }),
+			)
 				.then(
 					(res) => {
 						if (state.closed || controller.signal.aborted) return;

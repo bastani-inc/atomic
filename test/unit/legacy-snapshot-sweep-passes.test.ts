@@ -11,7 +11,11 @@ import {
 	runLegacySweepAfterFirstPrompt,
 	setLegacyBackgroundSweepTimingForTesting,
 } from "../../packages/coding-agent/src/core/snapshots/legacy-sweep-scheduler.js";
-import { existingStoreSweepState } from "../../packages/coding-agent/src/core/snapshots/legacy-sweep-stores.js";
+import {
+	currentLegacyBackgroundSweepSignal,
+	existingStoreSweepState,
+	runWithLegacyBackgroundSweepSignal,
+} from "../../packages/coding-agent/src/core/snapshots/legacy-sweep-stores.js";
 import { LegacySessionStore } from "../../packages/coding-agent/src/core/storage/session/legacy-session-store.js";
 import { areaRecords, withDebugLog } from "../helpers/debug-mode.js";
 import { makeTempDirectory, removeTempDirectory, sleep } from "../helpers/runtime.js";
@@ -331,10 +335,11 @@ describe("when pre-0.11 snapshot entries are cleared", () => {
 		};
 		const startedAt = performance.now();
 		setTimeout(() => controller.abort(), 60);
-		await sweepLegacySnapshotsBackgroundInSql(adapter, {
-			pauseFactor: 400, // 25 ms * 400 = 10 s pause unless aborted
-			signal: controller.signal,
-		});
+		await runWithLegacyBackgroundSweepSignal(controller.signal, () =>
+			sweepLegacySnapshotsBackgroundInSql(adapter, {
+				pauseFactor: 400, // 25 ms * 400 = 10 s pause unless aborted
+			}),
+		);
 		const elapsedMs = performance.now() - startedAt;
 		assert.ok(elapsedMs < 1_000, `expected abort to wake pause() promptly, took ${Math.round(elapsedMs)} ms`);
 		assert.equal(readStateCalls, 0, "aborted pass must not read database state after waking");
@@ -351,9 +356,9 @@ describe("when pre-0.11 snapshot entries are cleared", () => {
 		let started = 0;
 		let finished = 0;
 		let receivedSignal: AbortSignal | undefined;
-		store.sweepLegacyBackground = async (options) => {
+		store.sweepLegacyBackground = async () => {
 			started += 1;
-			receivedSignal = options?.signal;
+			receivedSignal = currentLegacyBackgroundSweepSignal();
 			await hold.opened;
 			finished += 1;
 			return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0, done: true };

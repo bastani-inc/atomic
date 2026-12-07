@@ -1,4 +1,5 @@
 import { sleepFor } from "@bastani/atomic-timers";
+import { currentLegacyBackgroundSweepSignal } from "./legacy-sweep-stores.js";
 
 /** The custom entry type that replaces a removed pre-0.11 snapshot entry in a session's history. */
 export const LEGACY_SNAPSHOT_TOMBSTONE_TYPE = "atomic.snapshot.removed";
@@ -179,8 +180,6 @@ export interface LegacyBackgroundSweepOptions {
 	 * 1), so a session's own writes get the database at least half the time while the cleanup runs. 0 does not wait.
 	 */
 	readonly pauseFactor?: number;
-	/** Cooperative stop signal aborted when the owning store closes so pauses wake promptly and no more work starts. */
-	readonly signal?: AbortSignal;
 }
 
 function pause(ms: number, signal?: AbortSignal): Promise<void> {
@@ -256,7 +255,7 @@ export async function sweepLegacySnapshotsBackgroundInSql(
 	const maxScanPages = options.maxScanPages ?? 64;
 	const maxEntries = options.maxEntriesPerTransaction ?? (sql.dialect === "sqlite" ? 8 : 32);
 	const pauseFactor = Math.max(0, options.pauseFactor ?? 1);
-	const signal = options.signal;
+	const signal = currentLegacyBackgroundSweepSignal();
 	const timed = async <T>(work: () => Promise<T>): Promise<T> => {
 		const started = performance.now();
 		const value = await work();

@@ -6,7 +6,10 @@ import {
 	sweepLegacySnapshotsBackgroundInSql,
 } from "../../snapshots/legacy-cleanup.js";
 import { createLegacySqlSweepAdapter } from "../../snapshots/legacy-sql-adapter.js";
-import { cancelStoreBackgroundLegacySweep } from "../../snapshots/legacy-sweep-stores.js";
+import {
+	cancelStoreBackgroundLegacySweep,
+	currentLegacyBackgroundSweepSignal,
+} from "../../snapshots/legacy-sweep-stores.js";
 import { ensureTableFillfactor, storageSchemaCurrent, transactionFinisher } from "../added-exports.js";
 import {
 	MAX_SEQUENCE_REQUEST_STATEMENTS,
@@ -6552,7 +6555,8 @@ $grant$`);
 	}
 
 	async sweepLegacyBackground(options: LegacyBackgroundSweepOptions = {}): Promise<LegacySqlSweepResult> {
-		if (this.closed || options.signal?.aborted || this.database.readOnly === true) {
+		const signal = currentLegacyBackgroundSweepSignal();
+		if (this.closed || signal?.aborted || this.database.readOnly === true) {
 			return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0 };
 		}
 		const adapter = createLegacySqlSweepAdapter(this.database, { prefix: this.prefix });
@@ -6563,12 +6567,12 @@ $grant$`);
 		// What `atomic storage cleanup` would return to the disk, once the sweep removed something or finished.
 		if (
 			!this.closed &&
-			!options.signal?.aborted &&
+			!signal?.aborted &&
 			this.dialect.name === "sqlite" &&
 			(result.deletedBlobs > 0 || result.done === true)
 		) {
 			const { reclaimableSqliteBytes } = await import("../storage-cleanup.js");
-			if (this.closed || options.signal?.aborted) return result;
+			if (this.closed || signal?.aborted) return result;
 			return {
 				...result,
 				reclaimableBytes: await reclaimableSqliteBytes(this.database),
