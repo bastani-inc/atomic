@@ -504,6 +504,44 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		);
 	});
 
+	it("a suggested command over a folder quoted with an escaped quote gets the storage options after it, and a message that only looks like one is left as it is", async () => {
+		// POSIX writes a quote inside a single-quoted word as '\'', PowerShell doubles it.
+		for (const folder of [`'${join(tempDir, "it")}'\\''s wt'`, `'${join(tempDir, "it")}''s wt'`]) {
+			restore.outcome = new SnapshotError({
+				code: "chain-conflict",
+				message: `Run \`atomic snapshots save --worktree ${folder} --chain a\` to keep them in this chain.`,
+			});
+			const refused = await run([
+				"restore",
+				"--chain",
+				"a",
+				"--into",
+				join(tempDir, "wt"),
+				"--storage",
+				"s3://team-bucket/snaps",
+			]);
+			assert.equal(
+				refused.stderr,
+				`Error (chain-conflict): Run \`atomic snapshots save --worktree ${folder} --chain a --storage s3://team-bucket/snaps\` to keep them in this chain.`,
+			);
+		}
+		// Many quoted words and no closing backtick: no command, read once.
+		const unclosed = `Run \`atomic snapshots save ${"'a' ".repeat(20_000)}and more.`;
+		restore.outcome = new SnapshotError({ code: "chain-conflict", message: unclosed });
+		const started = performance.now();
+		const refused = await run([
+			"restore",
+			"--chain",
+			"a",
+			"--into",
+			join(tempDir, "wt"),
+			"--storage",
+			"s3://team-bucket/snaps",
+		]);
+		assert.ok(performance.now() - started < 2_000);
+		assert.equal(refused.stderr, `Error (chain-conflict): ${unclosed}`);
+	});
+
 	it("a suggested command over a folder whose quoted name has a backtick or an option's name gets the storage options after the folder", async () => {
 		for (const name of ["wt `b` $(c)", "wt --storage elsewhere"]) {
 			const worktree = join(tempDir, name);

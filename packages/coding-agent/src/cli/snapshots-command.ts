@@ -1186,6 +1186,72 @@ function typedOptionsUsed(env: NodeJS.ProcessEnv | undefined): boolean {
 	}
 }
 
+/** The longest suggested command `rewriteSuggestedCommands` reads; text past it is left as it is. */
+const MAX_SUGGESTED_COMMAND_LENGTH = 8192;
+
+/**
+ * `text` with each `atomic snapshots save`, `restore`, `fork` or `list` command it suggests (between backticks) replaced
+ * by what `rewrite` returns for it, given its verb and its words as the engine quotes them (`quoteShellWord`). It reads
+ * the text once, forward, a word at a time, so its time grows only with the text's length.
+ */
+function rewriteSuggestedCommands(
+	text: string,
+	rewrite: (command: string, verb: string, words: readonly string[]) => string,
+): string {
+	const prefix = "\x60atomic snapshots ";
+	let out = "";
+	let from = 0;
+	for (let at = text.indexOf(prefix); at !== -1; at = text.indexOf(prefix, at + 1)) {
+		if (at < from) continue;
+		const verb = ["save", "restore", "fork", "list"].find((name) => {
+			const after = text[at + prefix.length + name.length];
+			return text.startsWith(name, at + prefix.length) && (after === " " || after === "\x60");
+		});
+		if (verb === undefined) continue;
+		const limit = Math.min(text.length, at + MAX_SUGGESTED_COMMAND_LENGTH);
+		const words: string[] = [];
+		let i = at + prefix.length + verb.length;
+		while (i < limit && text[i] === " ") {
+			const end = engineWordEnd(text, i + 1, limit);
+			if (end === undefined) break;
+			words.push(text.slice(i + 1, end));
+			i = end;
+		}
+		if (i >= limit || text[i] !== "\x60") continue;
+		out += text.slice(from, at) + rewrite(text.slice(at, i + 1), verb, words);
+		from = i + 1;
+	}
+	return out + text.slice(from);
+}
+
+/**
+ * Where the word starting at `start` ends, as `quoteShellWord` writes one: single-quoted (a POSIX `'\''` or a
+ * PowerShell `''` inside), double-quoted (with backslash escapes), or bare. `undefined` when there is no word there, or
+ * it doesn't end before `limit`.
+ */
+function engineWordEnd(text: string, start: number, limit: number): number | undefined {
+	const first = text[start];
+	if (first === "'") {
+		for (let i = start + 1; i < limit; i++) {
+			if (text[i] !== "'") continue;
+			if (text.startsWith("\\''", i + 1)) i += 3;
+			else if (text[i + 1] === "'") i += 1;
+			else return i + 1;
+		}
+		return undefined;
+	}
+	if (first === '"') {
+		for (let i = start + 1; i < limit; i++) {
+			if (text[i] === "\\") i += 1;
+			else if (text[i] === '"') return i + 1;
+		}
+		return undefined;
+	}
+	let i = start;
+	while (i < limit && !/[\s\x60'"]/u.test(text[i]!)) i += 1;
+	return i > start ? i : undefined;
+}
+
 /**
  * The storage URL `value` of `--storage` or `--base-storage` as a command a message suggests may name it: its canonical
  * form, which never holds the credentials a typed URL can carry, or `undefined` when it has none.
@@ -1295,18 +1361,14 @@ function withTypedStorageOptions(
 	const baseKeyFile = typedValue("--base-encryption-key-file");
 	if (typed.length === 0 && keyFile === undefined && baseKeyFile === undefined) return text;
 	let suggested = 0;
-	const withOptions = text.replace(
-		new RegExp(String.raw`\x60atomic snapshots (save|restore|fork|list)((?: ${ENGINE_QUOTED_WORD})*)\x60`, "gu"),
-		(command, verb: string, rest: string) => {
-			suggested += 1;
-			const takes = SUGGESTED_COMMAND_OPTIONS[verb]!;
-			// A quoted word is a value, never an option, whatever it holds.
-			const words: readonly string[] = rest.match(new RegExp(ENGINE_QUOTED_WORD, "gu")) ?? [];
-			const added = typed.filter(([option]) => takes.includes(option!) && !words.includes(option!)).flat();
-			if (added.length === 0) return command;
-			return `${command.slice(0, -1)} ${added.map((word) => quoteShellWord(word)).join(" ")}\``;
-		},
-	);
+	const withOptions = rewriteSuggestedCommands(text, (command, verb, words) => {
+		suggested += 1;
+		const takes = SUGGESTED_COMMAND_OPTIONS[verb]!;
+		// A quoted word is a value, never an option, whatever it holds.
+		const added = typed.filter(([option]) => takes.includes(option!) && !words.includes(option!)).flat();
+		if (added.length === 0) return command;
+		return `${command.slice(0, -1)} ${added.map((word) => quoteShellWord(word)).join(" ")}\``;
+	});
 	if (suggested === 0) return withOptions;
 	// The key options are a host's own, so a suggested command reads the key from the settings instead: never the key.
 	const subject = suggested === 1 ? "That command doesn't" : "Those commands don't";
