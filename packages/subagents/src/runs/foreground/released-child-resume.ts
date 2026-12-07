@@ -33,6 +33,13 @@ const state = processState[RESUME_STATE] ?? newResumeState();
 processState[RESUME_STATE] = state;
 const { dispatchers, waiters, untaken, active, pendingStops, relaunches, checking, admissions } = state;
 
+// The task each child was last admitted as, by wake key: kept by the process, like `admissions`, after the task host lets
+// the task go. One short entry per child this process admitted.
+const LATEST_ADMISSIONS = Symbol.for("@bastani/subagents/latest-admissions@1");
+const latestState = globalThis as { [LATEST_ADMISSIONS]?: Map<string, string> };
+const latestAdmissions = latestState[LATEST_ADMISSIONS] ?? new Map<string, string>();
+latestState[LATEST_ADMISSIONS] = latestAdmissions;
+
 export function bindResumeDispatcher(owner: string, dispatcher: AgentWakeDispatcher): () => void {
 	const binding = { dispatcher };
 	dispatchers.set(owner, binding);
@@ -233,6 +240,7 @@ export function recordSubagentAdmission(handle: object, child: AdmittedSubagentC
 	admissions.set(handle, child);
 	const { childId, taskId } = child;
 	const key = subagentWakeKey(child.ownerSessionId, childId);
+	latestAdmissions.set(key, taskId);
 	for (const running of checking.get(key) ?? []) running(taskId);
 	for (const [id, queuedOn] of untaken) {
 		if (queuedOn !== key) continue;
@@ -242,6 +250,14 @@ export function recordSubagentAdmission(handle: object, child: AdmittedSubagentC
 		waiters.delete(id);
 		waiter.refuse(taskId);
 	}
+}
+
+/**
+ * The task this process last admitted `childId` of `ownerSessionId` as, also once its task host evicted it. Task ids do
+ * not repeat within a process, so a task host that has or had this id admitted it as this child.
+ */
+export function latestSubagentAdmission(ownerSessionId: string, childId: string): string | undefined {
+	return latestAdmissions.get(subagentWakeKey(ownerSessionId, childId));
 }
 
 export function settleResumeWake(id: string, outcome: SubagentChildRestoreOutcome): void {

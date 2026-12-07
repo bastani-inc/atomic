@@ -11,7 +11,7 @@ import {
 import { subagentChildIdOfPath } from "../inprocess/control-registry.js";
 import { inheritedIntercomGroup } from "../shared/intercom-group.js";
 import { subagentStartStatus } from "../shared/start-progress.js";
-import type { SubagentAttemptReason } from "./attempt-notice.js";
+import { attemptKeptHere, type SubagentAttemptReason } from "./attempt-notice.js";
 import {
 	isLiveOwnerlessChild,
 	isQueuedOwnerlessChild,
@@ -27,6 +27,7 @@ import {
 	beginReleasedChildStop,
 	isReleasedChildStopPending,
 	isReleasedChildWakeActive,
+	latestSubagentAdmission,
 	ReleasedChildResumeInterruptedError,
 	ReleasedChildResumeRunningError,
 	releasedChildWakeDecided,
@@ -1396,13 +1397,13 @@ export function unknownSubagentWaitTarget(id: string | undefined): string {
 /**
  * The task a `wait` for `id` observes: `id` itself when the task host knows it, else the latest task of the child this
  * session launched that `id` names as `status` and `resume` take it (child id, Intercom name, the path `status` lists it
- * under, or a run that launched only that child). A task the host admitted for the child, a settled one too, is that
- * latest task while the child's records have not saved it: a resumed attempt can finish before its record is saved, and
- * its wait must not return the attempt before it. One the records saved as an earlier attempt is not, however long the
- * host kept it: the saved task is, evicted or not. A task id stays that exact task: one this session's records gave a
- * child, which this task host no longer knows (as after a reopen), is not taken for the child, and says how to wait for
- * the child instead. A run that launched several children gives the message that lists them, and a child whose task this
- * task host does not know says where it stands.
+ * under, or a run that launched only that child). The latest task this task host admitted for the child is that task,
+ * settled or evicted too: a resumed attempt can finish before its record is saved, and no record an earlier process or
+ * task host saved is newer, whatever task number it reused. With none, the task the child's records saved is, only while
+ * this task host keeps it as that child's attempt: task numbers restart in each process, so it can name another child's
+ * task here. A task id stays that exact task: one this session's records gave a child, which this task host no longer
+ * knows (as after a reopen), is not taken for the child, and says how to wait for the child instead. A run that launched
+ * several children gives the message that lists them, and a child with no task here says where it stands.
  */
 export function subagentWaitTaskId(ctx: ExtensionContext, rawId: string): string | { readonly error: string } {
 	// Every lookup below reads the same id: a child id, name or task id with spaces around it names what it would without.
@@ -1420,30 +1421,23 @@ export function subagentWaitTaskId(ctx: ExtensionContext, rawId: string): string
 			error: `Task ${JSON.stringify(id)}${child ? ` of ${label(child)}` : ""} is no longer in this session's task host, so there is nothing to wait for on it. To wait for the subagent's latest task, wait by its child id: subagent({ action: "wait", id: "${ranAs}" }).`,
 		};
 	}
-	const admitted = liveResumeAdmissions(ctx, subagentChildOwner(ctx).sessionId, true);
+	const owner = subagentChildOwner(ctx).sessionId;
+	const admitted = liveResumeAdmissions(ctx, owner, true);
 	const found = resolveRecord<OwnedChild | AdmittedSubagentChild>(owned, id, admitted);
 	if (typeof found === "string") return { error: found };
 	if (found === undefined) return id;
-	const saved = "ownerSessionId" in found ? owned.get(found.childId) : found;
-	if ("ownerSessionId" in found) {
-		const supersededBySaved =
-			saved?.taskId !== undefined &&
-			saved.taskId !== found.taskId &&
-			[...childIdsOfEarlierTask(ctx, found.taskId)].includes(found.childId);
-		if (!supersededBySaved) return found.taskId;
-	}
-	if (saved === undefined) return id;
-	const { taskId } = saved;
-	if (taskId !== undefined) {
-		const task = host?.resolveTask(taskId as TaskId);
-		if (task === undefined || task.ok || task.error.code !== "UnknownTask") return taskId;
-	}
-	const standing = statusLines(saved);
+	// Task ids do not repeat within a process: one this task host has or had is the attempt this process admitted.
+	const latest = latestSubagentAdmission(owner, found.childId);
+	const here = latest === undefined ? undefined : host?.resolveTask(latest as TaskId);
+	if (latest !== undefined && here !== undefined && (here.ok || here.error.code !== "UnknownTask")) return latest;
+	if ("ownerSessionId" in found) return found.taskId;
+	if (found.taskId !== undefined && attemptKeptHere(host, owner, found.childId, found.taskId)) return found.taskId;
+	const standing = statusLines(found);
 	return {
 		error:
 			standing.length > 0
 				? `Nothing to wait for: ${standing.join(" ")}`
-				: `${label(saved)} has no task in this session to wait for. subagent({ action: "status", id: "${saved.childId}" }) shows where it stands.`,
+				: `${label(found)} has no task in this session to wait for. subagent({ action: "status", id: "${found.childId}" }) shows where it stands.`,
 	};
 }
 

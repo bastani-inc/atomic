@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { ExtensionContext, SessionStore } from "@bastani/atomic";
+import type { CustomEntry, ExtensionContext, SessionEntry, SessionStore } from "@bastani/atomic";
 import { afterEach, test, vi } from "vitest";
 import type { VerbatimCompactionDetails } from "../../packages/coding-agent/src/core/compaction/compaction-types.js";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
@@ -3713,5 +3713,83 @@ test("a wait by a task id the reopened task host no longer knows stays on that t
 		}
 	} finally {
 		save.resolve();
+	}
+});
+
+test("a wait by child id follows the attempt this task host admitted, though earlier records gave its task id to this child and another", async () => {
+	const h = harness();
+	const { record, taskId: old } = await h.launch("wait-recycled-admitted");
+	await h.call({ action: "quit", id: record.childId });
+	await settled(h, old);
+	const prior = await h.waitForLatest(record.childId, (candidate) => candidate.terminalStatus === "quit");
+	await h.closeOwnerAndReopen("session-close");
+	// Hold the owner's record saves, so the resumed attempt's record still names the old task when it finishes.
+	const writing = Promise.withResolvers<void>();
+	const save = Promise.withResolvers<void>();
+	const sink = createSubagentChildRecordSink(
+		{
+			async appendEntry(type, data) {
+				writing.resolve();
+				await save.promise;
+				await h.sessionManager.appendCustomEntry(type, data);
+			},
+		},
+		h.ctx,
+	);
+	sink.record({ runId: "wait-recycled-sibling", index: 0, agent: "worker", state: "running", cwd: h.cwd });
+	await writing.promise;
+	try {
+		const resumed = resumedTaskId(await h.call({ action: "resume", id: record.childId, message: "finish at once" }));
+		const observed = await h.host.waitForTask(resumed as TaskId);
+		assert.ok(observed.ok && observed.value.kind === "settled", "the resumed attempt finished");
+		assert.equal(h.latest(record.childId)?.taskId, old, "its record still names the old task");
+		// Task numbers restart in each process: records an earlier process saved gave the resumed attempt's id to another
+		// child, then to this one.
+		const entries = h.sessionManager.getEntries();
+		const template = entries.find(
+			(entry): entry is CustomEntry<SubagentChildRecord> =>
+				isSubagentChildRecord(entry) && entry.data?.childId === record.childId,
+		);
+		assert.ok(template);
+		const other = { ...prior, childId: "wait-recycled-other:0", runId: "wait-recycled-other", taskId: resumed };
+		const earlier: SessionEntry[] = [
+			{ ...template, id: "earlier-other", data: other },
+			{ ...template, id: "earlier-same", data: { ...prior, taskId: resumed } },
+		];
+		vi.spyOn(h.sessionManager, "getEntries").mockReturnValue([...earlier, ...entries]);
+
+		const waited = await h.call({ action: "wait", id: record.childId, budgetMs: 0 });
+		assert.notEqual(waited.isError, true, text(waited));
+		assert.match(text(waited), new RegExp(`"kind":"settled","taskId":"${resumed}"`));
+	} finally {
+		save.resolve();
+	}
+});
+
+test("a wait by the child id of a reopened child with no attempt here does not follow another child running as its saved task id", async () => {
+	const h = harness();
+	const { record, taskId } = await h.launch("wait-recycled-closed");
+	await h.call({ action: "quit", id: record.childId });
+	await settled(h, taskId);
+	const prior = await h.waitForLatest(record.childId, (candidate) => candidate.terminalStatus === "quit");
+	await h.closeOwnerAndReopen("session-close");
+	const other = await h.launch("wait-recycled-running");
+	try {
+		// Task numbers restart in each process: the quit child's saved task id is the one another child runs as here.
+		await h.sessionManager.appendCustomEntry(SUBAGENT_CHILD_RECORD_TYPE, { ...prior, taskId: other.taskId });
+
+		const waited = await h.call({ action: "wait", id: record.childId, budgetMs: 0 });
+		assert.equal(waited.isError, true, text(waited));
+		assert.equal(
+			text(waited),
+			`Nothing to wait for: worker (wait-recycled-closed:0, ${record.intercomTarget}) quit · paused · awaiting resume. Resume it with { action: "resume", id: "wait-recycled-closed:0", message? }.`,
+		);
+		// The other child's own id still waits for the task it runs as.
+		const followed = await h.call({ action: "wait", id: other.record.childId, budgetMs: 0 });
+		assert.notEqual(followed.isError, true, text(followed));
+		assert.match(text(followed), new RegExp(`"taskId":"${other.taskId}"`));
+	} finally {
+		await h.call({ action: "quit", id: other.record.childId });
+		await settled(h, other.taskId);
 	}
 });
