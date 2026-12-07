@@ -516,3 +516,147 @@ describe("a session open on another host that shares a SQL store (#4971)", () =>
 		}
 	});
 });
+
+describe("a process that exits while managing its file marker", () => {
+	test(
+		"exiting while a marker is staged leaves neither the marker, its staged file, nor its directory",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "atomic-open-markers-exit-"));
+			try {
+				for (let run = 0; run < 5; run++) {
+					const agentDir = join(dir, `agent-${run}`);
+					mkdirSync(agentDir, { recursive: true });
+					const markers = join(agentDir, "open-sessions", "session-1");
+					const script = `const { existsSync, readdirSync } = await import("node:fs");
+const { acquireSessionOpenMarker } = await import(${JSON.stringify(markersModule)});
+let done = false;
+void (async () => {
+	while (!done) await acquireSessionOpenMarker("session-1", { agentDir: ${JSON.stringify(agentDir)} });
+})().catch(() => {});
+const deadline = Date.now() + 20000;
+const look = () => {
+	const names = existsSync(${JSON.stringify(markers)}) ? readdirSync(${JSON.stringify(markers)}) : [];
+	if (names.some((name) => name.endsWith(".tmp"))) {
+		done = true;
+		console.log("staged");
+		process.exit(1);
+	}
+	if (Date.now() > deadline) process.exit(2);
+	setImmediate(look);
+};
+look();`;
+					const child = spawn(bunExecutable(), ["-e", script], {
+						stdio: ["ignore", "pipe", "pipe"],
+						windowsHide: true,
+					});
+					let output = "";
+					child.stdout!.on("data", (chunk: Buffer) => {
+						output += chunk.toString("utf8");
+					});
+					child.stderr!.on("data", (chunk: Buffer) => {
+						output += chunk.toString("utf8");
+					});
+					await exited(child);
+					assert.equal(child.exitCode, 1, output);
+					assert.ok(output.includes("staged"), output);
+					assert.equal(
+						existsSync(markers),
+						false,
+						`left in ${markers}: ${existsSync(markers) ? readdirSync(markers) : ""}`,
+					);
+				}
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		},
+		PROCESS_TIMEOUT_MS,
+	);
+
+	test(
+		"exiting while release() is still in flight still removes the marker and its directory",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "atomic-open-markers-releasing-"));
+			try {
+				for (let run = 0; run < 5; run++) {
+					const agentDir = join(dir, `agent-${run}`);
+					mkdirSync(agentDir, { recursive: true });
+					const markers = join(agentDir, "open-sessions", "session-1");
+					const script = `const { acquireSessionOpenMarker } = await import(${JSON.stringify(markersModule)});
+const release = await acquireSessionOpenMarker("session-1", { agentDir: ${JSON.stringify(agentDir)} });
+void release();
+process.exit(1);`;
+					const child = spawn(bunExecutable(), ["-e", script], {
+						stdio: ["ignore", "pipe", "pipe"],
+						windowsHide: true,
+					});
+					let output = "";
+					child.stdout!.on("data", (chunk: Buffer) => {
+						output += chunk.toString("utf8");
+					});
+					child.stderr!.on("data", (chunk: Buffer) => {
+						output += chunk.toString("utf8");
+					});
+					await exited(child);
+					assert.equal(child.exitCode, 1, output);
+					assert.equal(
+						existsSync(markers),
+						false,
+						`left in ${markers}: ${existsSync(markers) ? readdirSync(markers) : ""}`,
+					);
+				}
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		},
+		PROCESS_TIMEOUT_MS,
+	);
+
+	test(
+		"exiting while staging beside another process's marker removes only its own files",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "atomic-open-markers-other-"));
+			try {
+				const agentDir = join(dir, "agent");
+				const markers = join(agentDir, "open-sessions", "session-1");
+				mkdirSync(markers, { recursive: true });
+				const otherName = "999999-0123456789abcdef.json";
+				writeFileSync(join(markers, otherName), JSON.stringify({ pid: 999999, host: hostname() }));
+				const script = `const { readdirSync } = await import("node:fs");
+const { acquireSessionOpenMarker } = await import(${JSON.stringify(markersModule)});
+let done = false;
+void (async () => {
+	while (!done) await acquireSessionOpenMarker("session-1", { agentDir: ${JSON.stringify(agentDir)} });
+})().catch(() => {});
+const deadline = Date.now() + 20000;
+const look = () => {
+	if (readdirSync(${JSON.stringify(markers)}).some((name) => name.endsWith(".tmp"))) {
+		done = true;
+		console.log("staged");
+		process.exit(1);
+	}
+	if (Date.now() > deadline) process.exit(2);
+	setImmediate(look);
+};
+look();`;
+				const child = spawn(bunExecutable(), ["-e", script], {
+					stdio: ["ignore", "pipe", "pipe"],
+					windowsHide: true,
+				});
+				let output = "";
+				child.stdout!.on("data", (chunk: Buffer) => {
+					output += chunk.toString("utf8");
+				});
+				child.stderr!.on("data", (chunk: Buffer) => {
+					output += chunk.toString("utf8");
+				});
+				await exited(child);
+				assert.equal(child.exitCode, 1, output);
+				assert.ok(output.includes("staged"), output);
+				assert.deepEqual(readdirSync(markers), [otherName]);
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		},
+		PROCESS_TIMEOUT_MS,
+	);
+});

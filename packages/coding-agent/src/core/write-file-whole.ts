@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, rmSync } from "node:fs";
 import { access, chmod, lstat, open, readlink, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, sep } from "node:path";
 import { realPathAsync } from "../utils/real-path.ts";
@@ -11,6 +11,38 @@ const REFUSED_RENAME_CODES: ReadonlySet<string> = new Set(["EACCES", "EPERM", "E
 const UNREPLACEABLE_FILE_CODES: ReadonlySet<string> = new Set(["EBUSY", "EXDEV"]);
 /** How many symbolic links a path may pass through, as the Linux kernel allows. */
 const MAX_SYMLINK_HOPS = 40;
+
+/** The staged file of each write not yet renamed into place or removed, mapped to the path it was asked to write. */
+const staged = new Map<string, string>();
+
+const removeAllStagedAtExit = (): void => {
+	for (const temporary of [...staged.keys()]) removeStagedFile(temporary);
+};
+
+function stage(temporary: string, path: string): void {
+	if (staged.size === 0) process.on("exit", removeAllStagedAtExit);
+	staged.set(temporary, path);
+}
+
+function unstage(temporary: string): void {
+	if (staged.delete(temporary) && staged.size === 0) process.off("exit", removeAllStagedAtExit);
+}
+
+function removeStagedFile(temporary: string): void {
+	try {
+		rmSync(temporary, { force: true });
+	} catch {
+		// Windows may refuse while a handle is closing; nothing can report it as the process ends.
+	}
+	unstage(temporary);
+}
+
+/** Removes, at once, the staged files of this process's writes of `path` still in flight. */
+export function removeStagedWritesSync(path: string): void {
+	for (const [temporary, written] of [...staged]) {
+		if (written === path) removeStagedFile(temporary);
+	}
+}
 
 export interface WriteFileWholeOptions {
 	/** The mode of a file that does not exist yet; one that exists keeps its own. */
@@ -38,28 +70,41 @@ export async function writeFileWhole(
 	if (existingMode !== undefined) await access(target, constants.W_OK);
 	const mode = existingMode ?? options.mode;
 	const temporary = `${target}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+	stage(temporary, path);
 	try {
-		const handle = await open(temporary, "wx", mode);
 		try {
-			await handle.writeFile(content, "utf8");
-			if (options.durable) await handle.datasync();
-		} finally {
-			await handle.close();
-		}
-		if (mode !== undefined) await chmod(temporary, mode);
-	} catch (error) {
-		await rm(temporary, { force: true }).catch(() => {});
-		throw error;
-	}
-	try {
-		await renameReplacingAsync(temporary, target);
-		return;
-	} catch (error) {
-		await rm(temporary, { force: true }).catch(() => {});
-		const code = (error as NodeJS.ErrnoException).code ?? "";
-		if (!UNREPLACEABLE_FILE_CODES.has(code) && !(process.platform === "win32" && REFUSED_RENAME_CODES.has(code))) {
+			if (options.durable) {
+				const handle = await open(temporary, "wx", mode);
+				try {
+					await handle.writeFile(content, "utf8");
+					await handle.datasync();
+				} finally {
+					await handle.close();
+				}
+			} else {
+				await writeFile(temporary, content, {
+					flag: "wx",
+					encoding: "utf8",
+					...(mode === undefined ? {} : { mode }),
+				});
+			}
+			if (mode !== undefined) await chmod(temporary, mode);
+		} catch (error) {
+			await rm(temporary, { force: true }).catch(() => {});
 			throw error;
 		}
+		try {
+			await renameReplacingAsync(temporary, target);
+			return;
+		} catch (error) {
+			await rm(temporary, { force: true }).catch(() => {});
+			const code = (error as NodeJS.ErrnoException).code ?? "";
+			if (!UNREPLACEABLE_FILE_CODES.has(code) && !(process.platform === "win32" && REFUSED_RENAME_CODES.has(code))) {
+				throw error;
+			}
+		}
+	} finally {
+		unstage(temporary);
 	}
 	await writeFile(target, content, { encoding: "utf8", ...(mode === undefined ? {} : { mode }) });
 }

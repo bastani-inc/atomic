@@ -13,11 +13,12 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { hostname, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, describe, it } from "vitest";
 import { findSessionOpenHolder } from "../src/core/session-open-markers.js";
 import { writeTodoFile } from "../src/core/tools/todos-storage.js";
 import { writeFileWhole } from "../src/core/write-file-whole.js";
+import { bunExecutable } from "./cli-test-helpers.js";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -168,4 +169,53 @@ describe("files Atomic rewrites while other processes may read them", () => {
 			assert.deepEqual(readdirSync(dir), ["0123abcd.md"]);
 		},
 	);
+
+	it("removes its exit listener once every staged write has settled", async () => {
+		const dir = temporaryDirectory();
+		const before = process.listenerCount("exit");
+		await writeFileWhole(join(dir, "settled.txt"), "done");
+		assert.equal(process.listenerCount("exit"), before);
+	});
+
+	it("a process that exits before a write's rename leaves no file under a name of its own", async () => {
+		const dir = temporaryDirectory();
+		const path = join(dir, "0123abcd.md");
+		const helper = resolve(import.meta.dirname, "../src/core/write-file-whole.ts");
+		// Writes continuously until a staged file is observed on disk, then exits before the rename completes.
+		const script = `const { readdirSync } = await import("node:fs");
+const { writeFileWhole } = await import(${JSON.stringify(helper)});
+let done = false;
+const payload = "x".repeat(65536);
+void (async () => {
+	while (!done) await writeFileWhole(${JSON.stringify(path)}, payload);
+})().catch(() => {});
+const deadline = Date.now() + 20000;
+const look = () => {
+	if (readdirSync(${JSON.stringify(dir)}).some((name) => name.endsWith(".tmp"))) {
+		done = true;
+		console.log("staged");
+		process.exit(1);
+	}
+	if (Date.now() > deadline) process.exit(2);
+	setImmediate(look);
+};
+look();`;
+		for (let run = 0; run < 5; run++) {
+			const child = spawn(bunExecutable(), ["-e", script], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+			let output = "";
+			child.stdout.on("data", (chunk: Buffer) => {
+				output += chunk.toString("utf8");
+			});
+			child.stderr.on("data", (chunk: Buffer) => {
+				output += chunk.toString("utf8");
+			});
+			const code = await new Promise<number | null>((resolveExit) => child.once("exit", resolveExit));
+			assert.equal(code, 1, output);
+			assert.ok(output.includes("staged"), output);
+			assert.deepEqual(
+				readdirSync(dir).filter((name) => name.endsWith(".tmp")),
+				[],
+			);
+		}
+	}, 60_000);
 });
