@@ -1,6 +1,6 @@
 import { dirname } from "node:path";
 import type { RefreshModelsContext } from "@bastani/atomic-ai";
-import { APP_NAME, ENV_AGENT_DIR } from "../config.js";
+import { ENV_AGENT_DIR } from "../config.js";
 
 /** `code` of the error that stops a request when Atomic can't read or save an account's model list on this machine. */
 export const ACCOUNT_MODEL_LIST_UNREADABLE = "account_model_list_unreadable";
@@ -13,6 +13,11 @@ export const accountModelListError = Symbol("accountModelListError");
 export const accountModelListProblems = Symbol("accountModelListProblems");
 /** `ModelRuntime[withoutGuessedModels](models)`: `models` without those Atomic must not pick by itself. */
 export const withoutGuessedModels = Symbol("withoutGuessedModels");
+/**
+ * `ModelRuntime[retryAccountModelLists](providers?, signal?)`: read again the account model list of each provider (of
+ * `providers`, or any) whose newest read failed; true when it read any again.
+ */
+export const retryAccountModelLists = Symbol("retryAccountModelLists");
 
 /**
  * A refresh failed while it fetched or saved a provider account's model list, rather than while it refreshed the
@@ -107,9 +112,9 @@ export function accountModelListUnreadable(provider: string, failure: AccountMod
 	const file = fileError(failure);
 	const fix = file
 		? file.code === "EPERM" || file.code === "EACCES"
-			? `To fix it, ${accessFix(file)}, or set ${ENV_AGENT_DIR} to a folder that account can read and write, then start the turn again.`
-			: `To fix it, resolve the ${file.code} error on ${file.path}, then start the turn again.`
-		: `To fix it, check that Atomic can write its state folder (${ENV_AGENT_DIR}), then run "${APP_NAME} update --models" or start the turn again.`;
+			? `To fix it, ${accessFix(file)}, or set ${ENV_AGENT_DIR} to a folder that account can read and write, then send your message again: Atomic reads the list again on your next message.`
+			: `To fix it, resolve the ${file.code} error on ${file.path}, then send your message again: Atomic reads the list again on your next message.`
+		: `To fix it, check that Atomic can write its state folder (${ENV_AGENT_DIR}), then send your message again: Atomic reads the list again on your next message.`;
 	return withCode(
 		`Atomic couldn't save the model list of your ${providerLabel(provider)} account (${provider}), so it runs none of that provider's built-in models: the catalog may list models the account doesn't offer. Cause: ${file?.message ?? failure.message}. ${fix}`,
 		ACCOUNT_MODEL_LIST_UNREADABLE,
@@ -120,7 +125,7 @@ export function accountModelListUnreadable(provider: string, failure: AccountMod
 /** The error that stops a turn with no chosen model while Atomic can't fetch `provider`'s account model list. */
 export function accountModelListUnfetched(provider: string, failure: AccountModelListReadError): Error {
 	return withCode(
-		`Atomic couldn't fetch your ${providerLabel(provider)} model list (${fetchFailure(failure)}). Choose a model with /model, or try again in a minute.`,
+		`Atomic couldn't read your ${providerLabel(provider)} model list (${fetchFailure(failure)}); it retries on your next message. To continue now, choose a model with /model.`,
 		ACCOUNT_MODEL_LIST_UNFETCHED,
 		failure,
 	);
@@ -137,5 +142,5 @@ export function refusedWithoutModelList(
 	failure: AccountModelListReadError,
 ): string {
 	const label = providerLabel(provider);
-	return `${label} refused ${modelId} (${code}), likely because the account doesn't offer it: Atomic couldn't fetch your ${label} model list (${fetchFailure(failure)}) to check. Choose a model with /model, or try again in a minute.`;
+	return `${label} refused ${modelId} (${code}), likely because the account doesn't offer it: Atomic couldn't read your ${label} model list (${fetchFailure(failure)}) to check, and retries on your next message. To continue now, choose another model with /model.`;
 }

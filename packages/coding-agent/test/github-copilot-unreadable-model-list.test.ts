@@ -134,9 +134,9 @@ function assertMentions(message: string | undefined, texts: readonly string[]): 
 /** The error names the provider, the folder, the OS error and what to change, and never calls it a sign-in problem. */
 const SAVE_CAUSE_AND_FIX = [PROVIDER, "C:\\Users\\pool\\.local", "EPERM", "ATOMIC_CODING_AGENT_DIR"];
 const FETCH_CAUSE_AND_FIX = [
-	"couldn't fetch your GitHub Copilot model list (HTTP 503)",
+	"couldn't read your GitHub Copilot model list (HTTP 503)",
+	"retries on your next message",
 	"/model",
-	"try again in a minute",
 ];
 
 const unreadableList = (error: unknown): boolean => {
@@ -149,7 +149,7 @@ const unfetchedList = (error: unknown): boolean => {
 	assert.equal((error as { code?: unknown }).code, "account_model_list_unfetched");
 	assert.equal(
 		(error as Error).message,
-		"Atomic couldn't fetch your GitHub Copilot model list (HTTP 503). Choose a model with /model, or try again in a minute.",
+		"Atomic couldn't read your GitHub Copilot model list (HTTP 503); it retries on your next message. To continue now, choose a model with /model.",
 	);
 	return true;
 };
@@ -290,6 +290,27 @@ describe("a GitHub Copilot account model list Atomic can't fetch", () => {
 		assert.equal(chatRequests.length > 0, true);
 		assert.equal(result.stopReason, "error");
 		assertMentions(result.errorMessage, [CATALOG_MODEL_ID, ...FETCH_CAUSE_AND_FIX]);
+	});
+
+	it("reads the list again on the next message, and runs that turn on a model the list contains once it reads", async () => {
+		stubNetwork({ list: unavailable });
+		const modelRuntime = await refreshed(KEY);
+		const { session: created } = await session(modelRuntime);
+		try {
+			await assert.rejects(created.prompt("hello"), unfetchedList);
+			assert.deepEqual(chatRequests, []);
+
+			// Copilot answers again: the next message reads the list, and nothing kept the failure. (The model call
+			// itself is refused at once, so the turn ends without retries.)
+			stubNetwork({ chat: modelNotSupported });
+			await created.prompt("hello again");
+
+			assert.deepEqual(modelRuntime[accountModelListProblems](), []);
+			assert.ok(created.model && ACCOUNT_IDS.includes(created.model.id), `ran on ${created.model?.id}`);
+			assert.ok(chatRequests.length > 0, "the turn never reached the model");
+		} finally {
+			await created.dispose();
+		}
 	});
 });
 

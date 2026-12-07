@@ -5,9 +5,10 @@
 import type { Api, Model } from "@bastani/atomic-ai/compat";
 import { fuzzyFilter } from "@bastani/atomic-tui";
 import chalk from "chalk";
-import { accountModelListProblems } from "../core/account-model-list.ts";
+import { accountModelListProblems, retryAccountModelLists } from "../core/account-model-list.ts";
 import { formatNoModelsAvailableMessage } from "../core/auth-guidance.ts";
 import { formatModelLabel, MODEL_LABEL_FIELD_SEPARATOR } from "../core/model-label.ts";
+import { INTERACTIVE_MODEL_REFRESH_TIMEOUT_MS } from "../core/model-refresh-timeout.ts";
 import type { ModelRuntime } from "../core/model-runtime.js";
 import { type ModelSwitchThinkingSettings, thinkingLevelForModelSwitch } from "../core/model-switch-thinking-level.ts";
 import { getModelSearchText } from "../modes/interactive/model-search.ts";
@@ -33,6 +34,8 @@ export async function listModels(
 	if (catalogWarning) {
 		console.error(chalk.yellow(`Warning: ${catalogWarning}`));
 	}
+	// A failed account model list read is never kept: read the list again before listing.
+	await modelRuntime[retryAccountModelLists]?.(undefined, AbortSignal.timeout(INTERACTIVE_MODEL_REFRESH_TIMEOUT_MS));
 	const unreadableLists = (modelRuntime[accountModelListProblems]?.() ?? []).filter((problem) => problem.local);
 	for (const { error } of unreadableLists) console.error(chalk.yellow(`Warning: ${error.message}`));
 
