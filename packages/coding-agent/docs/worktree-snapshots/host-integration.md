@@ -342,7 +342,7 @@ A refusal happens before `restore` mounts or writes anything, and exits `1`. A `
 
 Pass a `SnapshotMountController` as `snapshots.mountController` when your host attaches worktree images itself, from the same process as Atomic, instead of running a mount helper. Atomic then calls your controller instead of its built-in one (Linux `mount`, Windows `diskpart`, macOS `hdiutil`) and ignores `snapshots.mountHelper`.
 
-A controller needs only `mount` and `unmount`. The following Linux example also implements `isMounted`: a controller that detaches the worktree to save it should implement `isMounted` or `mountedImagePath`, because without them Atomic can't tell a detached worktree from a mounted one.
+A controller needs only `mount` and `unmount`. The following Linux example also implements `isMounted`, which a controller that detaches the worktree to save it should have: a save asks it before and after it detaches the worktree. It answers `false` only when `mountpoint` checked the folder and found no mount (exit code `32`), and throws when the check itself fails, so a failed check is never taken for an unmounted worktree.
 
 ```typescript
 import { execFile } from "node:child_process";
@@ -360,8 +360,13 @@ const mountController: SnapshotMountController = {
     await run("sudo", [diskTool, "detach", imagePath, mountPoint, ...(force ? ["--force"] : [])]);
   },
   async isMounted(mountPoint) {
-    const found = await run("findmnt", ["--noheadings", "--output", "TARGET", mountPoint]).catch(() => undefined);
-    return found !== undefined && found.stdout.trim() !== "";
+    try {
+      await run("mountpoint", ["--quiet", mountPoint]);
+      return true;
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === 32) return false;
+      throw error;
+    }
   },
 };
 
@@ -374,4 +379,4 @@ if (!report.saved) console.error(report.error.code);
 
 Replace `/usr/local/sbin/pool-disk` with your host's privileged tool that attaches an image file and mounts it at a folder (`attach`), and unmounts and detaches it (`detach`), refusing while programs still use the folder unless it gets `--force`.
 
-With only `mount`, `unmount` and `isMounted`, a save detaches the worktree while it reads the image, and turn-end saves stay off. To save after every turn, also implement `checkpoint` and `release`: `checkpoint` pauses writes, copies the image to a read-only copy, resumes writes, and returns the copy, so a save never detaches or pauses the worktree while it diffs and uploads. Every member and what Atomic passes it are in [In-process `SnapshotMountController`](/worktree-snapshots/reference#in-process-snapshotmountcontroller).
+With only `mount`, `unmount` and `isMounted`, a save detaches the worktree while it reads the image, and turn-end saves stay off. To save after every turn, also implement `checkpoint`: it pauses writes, copies the image to a read-only copy, resumes writes, and returns the copy, so a save never detaches or pauses the worktree while it diffs and uploads. Add `release` to delete each copy once Atomic has read it; without it, Atomic closes the copy's descriptor and leaves the copy where it is. Every member and what Atomic passes it are in [In-process `SnapshotMountController`](/worktree-snapshots/reference#in-process-snapshotmountcontroller).

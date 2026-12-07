@@ -15,8 +15,13 @@ const mountController: SnapshotMountController = {
 		await run("sudo", [diskTool, "detach", imagePath, mountPoint, ...(force ? ["--force"] : [])]);
 	},
 	async isMounted(mountPoint) {
-		const found = await run("findmnt", ["--noheadings", "--output", "TARGET", mountPoint]).catch(() => undefined);
-		return found !== undefined && found.stdout.trim() !== "";
+		try {
+			await run("mountpoint", ["--quiet", mountPoint]);
+			return true;
+		} catch (error) {
+			if (error instanceof Error && "code" in error && error.code === 32) return false;
+			throw error;
+		}
 	},
 };
 

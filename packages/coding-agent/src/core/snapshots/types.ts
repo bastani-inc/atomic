@@ -388,7 +388,7 @@ export interface SnapshotCheckpointResult {
  *
  * `mount` and `unmount` are required; every other member is optional. With `checkpoint`, saves take a point-in-time copy
  * without pausing writes across diffing or uploads, and turn-end saves can run. A controller that detaches the worktree
- * to save it should also implement `isMounted` or `mountedImagePath`.
+ * to save it should also implement `isMounted`, which Atomic asks before and after the detach.
  */
 export interface SnapshotMountController {
 	/**
@@ -413,9 +413,9 @@ export interface SnapshotMountController {
 	 */
 	release?(options: { readonly fd?: number; readonly handle?: unknown; readonly signal?: AbortSignal }): Promise<void>;
 	/**
-	 * Pauses writes to the file system mounted at `mountPoint`. Atomic uses `freeze` and `thaw` only when there is no
-	 * `checkpoint`, and pauses only around a copy of `imagePath`, never while it diffs or uploads; where the image folder
-	 * can't make a reflink copy, turn-end saves stay off.
+	 * Pauses writes to the file system mounted at `mountPoint`. A save calls `freeze` and `thaw` only when this controller
+	 * has no `checkpoint`: with one, every save goes through `checkpoint`. It pauses only around a copy of `imagePath`,
+	 * never while it diffs or uploads; where the image folder can't make a reflink copy, turn-end saves stay off.
 	 */
 	freeze?(context: SnapshotMountContext): Promise<void>;
 	/** Resumes writes that `freeze` paused. */
@@ -431,11 +431,17 @@ export interface SnapshotMountController {
 		readonly signal?: AbortSignal;
 	}): Promise<void>;
 	/**
-	 * Whether a file system is mounted at `mountPoint`. `expectedImagePath` is the image Atomic expects there, when it
-	 * knows; the built-in controllers answer for any image.
+	 * Whether a file system is mounted at `mountPoint`. A save asks it before and after it detaches the worktree. Answer
+	 * `false` only when you checked and nothing is mounted there; throw when you can't tell.
+	 * `expectedImagePath` is the image Atomic expects there, when it knows; the built-in controllers answer for any image.
 	 */
 	isMounted?(mountPoint: string, expectedImagePath?: string): Promise<boolean>;
-	/** Returns the actual backing image path (or device) currently mounted at `mountPoint`, or `undefined` if not mounted. */
+	/**
+	 * The image (or device) mounted at `mountPoint`, or `undefined` when nothing is. Atomic uses it to tell which image a
+	 * folder shows: a restore refuses to hide another image there, and when a session ends, the shutdown hooks of
+	 * extensions the person added run only if the folder shows the worktree's image. It doesn't replace `isMounted` for
+	 * a save's detach checks.
+	 */
 	mountedImagePath?(mountPoint: string): Promise<string | undefined>;
 	/**
 	 * The devices `imagePath` is attached as, whether or not a folder shows its volume: loop devices on Linux
