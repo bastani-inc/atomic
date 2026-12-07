@@ -29,6 +29,10 @@ const firstLine = (body) => (body ?? "").split("\n", 1)[0];
 const CODE = /^\s*\*\*(?:code review:\s*)?(approve|changes requested)\*\*/iu;
 const SECURITY = /^\s*(?:\*\*security review:\s*|security review:\s*\*\*)(clean|changes requested)\*\*/iu;
 
+function escapeRunnerCommands(text) {
+	return text.replaceAll("::", "%3A%3A").replaceAll("##[", "%23%23%5B");
+}
+
 function sanitizeInline(text, maxLen = 200) {
 	const raw = String(text ?? "");
 	let out = "";
@@ -62,6 +66,19 @@ function truncateUtf8(text, maxBytes) {
 		used += chBytes;
 	}
 	return `${out}${ellipsis}`;
+}
+
+export function canonicalShortSha(value) {
+	if (typeof value !== "string" || !/^[0-9a-f]{10,40}$/u.test(value)) {
+		return "unknown";
+	}
+	let out = "";
+	for (let i = 0; i < 10; i += 1) {
+		const nibble = Number.parseInt(value[i], 16);
+		if (Number.isNaN(nibble) || nibble < 0 || nibble > 15) return "unknown";
+		out += HEX_DIGITS[nibble];
+	}
+	return out;
 }
 
 export function parseCommitSha(value, label = "commit SHA") {
@@ -170,20 +187,47 @@ export function readBoundedUtf8(fd, maxBytes, label) {
 	return Buffer.concat(chunks, total).toString("utf8");
 }
 
-export function readEventFile(eventPath, maxBytes = MAX_EVENT_BYTES) {
-	assertSafeAbsoluteFilePath(eventPath, "GITHUB_EVENT_PATH");
-	const lstat = lstatSync(eventPath);
-	if (lstat.isSymbolicLink() || !lstat.isFile()) {
-		throw new Error("GITHUB_EVENT_PATH must be a regular file, not a symbolic link");
-	}
+function openRegularFileNoFollow(filePath, flags, label) {
+	assertSafeAbsoluteFilePath(filePath, label);
 	const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-	const fd = openSync(eventPath, fsConstants.O_RDONLY | noFollow);
+	const nonBlock = fsConstants.O_NONBLOCK ?? 0;
+	let fd;
 	try {
-		const fstat = fstatSync(fd);
-		if (!fstat.isFile()) {
-			throw new Error("GITHUB_EVENT_PATH must be a regular file");
+		fd = openSync(filePath, flags | noFollow | nonBlock);
+	} catch (error) {
+		if (error?.code === "ELOOP") {
+			throw new Error(`${label} must be a regular file, not a symbolic link`);
 		}
-		if (fstat.size > maxBytes) {
+		if (error?.code === "EISDIR" || error?.code === "ENXIO") {
+			throw new Error(`${label} must be a regular file`);
+		}
+		throw error;
+	}
+	try {
+		const fstat = fstatSync(fd, { bigint: true });
+		if (!fstat.isFile()) {
+			throw new Error(`${label} must be a regular file`);
+		}
+		if (noFollow === 0) {
+			const lstat = lstatSync(filePath, { bigint: true });
+			if (lstat.isSymbolicLink() || !lstat.isFile() || lstat.dev !== fstat.dev || lstat.ino !== fstat.ino) {
+				throw new Error(`${label} must be a regular file, not a symbolic link`);
+			}
+		}
+		return { fd, fstat };
+	} catch (error) {
+		closeSync(fd);
+		throw error;
+	}
+}
+
+export function readEventFile(eventPath, maxBytes = MAX_EVENT_BYTES) {
+	if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+		throw new Error("invalid byte limit for GITHUB_EVENT_PATH");
+	}
+	const { fd, fstat } = openRegularFileNoFollow(eventPath, fsConstants.O_RDONLY, "GITHUB_EVENT_PATH");
+	try {
+		if (fstat.size > BigInt(maxBytes)) {
 			throw new Error(`GITHUB_EVENT_PATH exceeds ${maxBytes} bytes`);
 		}
 		return JSON.parse(readBoundedUtf8(fd, maxBytes, "GITHUB_EVENT_PATH"));
@@ -193,19 +237,13 @@ export function readEventFile(eventPath, maxBytes = MAX_EVENT_BYTES) {
 }
 
 export function appendStepSummary(summaryPath, summary) {
-	assertSafeAbsoluteFilePath(summaryPath, "GITHUB_STEP_SUMMARY");
-	const lstat = lstatSync(summaryPath);
-	if (lstat.isSymbolicLink() || !lstat.isFile()) {
-		throw new Error("GITHUB_STEP_SUMMARY must be an existing regular file, not a symbolic link");
-	}
 	const text = `${truncateUtf8(String(summary), MAX_SUMMARY_BYTES - 1)}\n`;
-	const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-	const fd = openSync(summaryPath, fsConstants.O_WRONLY | fsConstants.O_APPEND | noFollow);
+	const { fd } = openRegularFileNoFollow(
+		summaryPath,
+		fsConstants.O_WRONLY | fsConstants.O_APPEND,
+		"GITHUB_STEP_SUMMARY",
+	);
 	try {
-		const fstat = fstatSync(fd);
-		if (!fstat.isFile()) {
-			throw new Error("GITHUB_STEP_SUMMARY must be a regular file");
-		}
 		writeSync(fd, Buffer.from(text, "utf8"));
 	} finally {
 		closeSync(fd);
@@ -224,12 +262,13 @@ function latest(reviews, pattern) {
 	return counted.at(-1);
 }
 
-/** Why `review` does not cover `head`, or undefined when it does. */
-function notAtHead(review, head, kind) {
-	if (review.commit_id !== head)
-		return `the latest ${kind} was posted on ${sanitizeInline(String(review.commit_id), 40).slice(0, 10)}, not on the head ${head.slice(0, 10)}`;
+/** Why `review` does not cover `safeHead`, or undefined when it does. */
+function notAtHead(review, safeHead, kind) {
+	if (review.commit_id !== safeHead) {
+		return `the latest ${kind} was posted on ${canonicalShortSha(review.commit_id)}, not on the head ${safeHead.slice(0, 10)}`;
+	}
 	const named = /\b[0-9a-f]{40}\b/u.exec(firstLine(review.body))?.[0];
-	if (named !== head) return `the latest ${kind} does not name the head ${head} on its first line`;
+	if (named !== safeHead) return `the latest ${kind} does not name the head ${safeHead} on its first line`;
 	return undefined;
 }
 
@@ -237,19 +276,33 @@ function notAtHead(review, head, kind) {
  * Decides the check for one pull request at one head commit.
  * @param {{ head: string, labels: string[], reviews: Array<{ user?: { login?: string }, state?: string, body?: string, commit_id?: string, submitted_at?: string }>, files?: string[] }} input
  *   `files`: every path the pull request changes (both paths of a rename), or null when they couldn't all be listed.
- * @returns {{ ok: boolean, reasons: string[], securityScope: boolean }}
+ * @returns {{ ok: boolean, reasons: string[], summaryReasons: string[], securityScope: boolean }}
  */
 export function decide({ head, labels, reviews, files = [] }) {
-	if (!/^[0-9a-f]{40}$/u.test(head ?? ""))
-		return { ok: false, reasons: [`not a full commit SHA: ${sanitizeInline(String(head), 64)}`] };
+	if (!/^[0-9a-f]{40}$/u.test(head ?? "")) {
+		return {
+			ok: false,
+			reasons: [`not a full commit SHA: ${sanitizeInline(String(head), 64)}`],
+			summaryReasons: ["not a full commit SHA"],
+			securityScope: false,
+		};
+	}
+	const safeHead = parseCommitSha(head, "pull request head");
 	const reasons = [];
+	const summaryReasons = [];
 	const code = latest(reviews, CODE);
-	if (!code) reasons.push("no code review verdict");
-	else if (verdict(code, CODE) !== "approve")
+	if (!code) {
+		reasons.push("no code review verdict");
+		summaryReasons.push("no code review verdict");
+	} else if (verdict(code, CODE) !== "approve") {
 		reasons.push(`the latest code review verdict is not an approval: ${sanitizeInline(firstLine(code.body))}`);
-	else {
-		const why = notAtHead(code, head, "approval");
-		if (why) reasons.push(why);
+		summaryReasons.push("the latest code review verdict is not an approval");
+	} else {
+		const why = notAtHead(code, safeHead, "approval");
+		if (why) {
+			reasons.push(why);
+			summaryReasons.push(why);
+		}
 	}
 	const security = latest(reviews, SECURITY);
 	// A change under .github/ changes what the repository's checks run, so it always needs a security review. When the
@@ -263,21 +316,42 @@ export function decide({ head, labels, reviews, files = [] }) {
 				: labels.includes(SECURITY_LABEL)
 					? `is labelled ${SECURITY_LABEL}`
 					: undefined;
+	const summaryScopeReason =
+		files === null
+			? "GitHub's comparison didn't list all its changed files (a change under .github/ can't be ruled out)"
+			: workflowFile
+				? "changes a file under .github/"
+				: labels.includes(SECURITY_LABEL)
+					? `is labelled ${SECURITY_LABEL}`
+					: undefined;
 	const securityScope = scopeReason !== undefined || security !== undefined;
 	if (securityScope) {
-		const failure = !security
-			? "it has no security verdict"
-			: verdict(security, SECURITY) !== "clean"
-				? `the latest security verdict is not clean: ${sanitizeInline(firstLine(security.body))}`
-				: notAtHead(security, head, "security verdict");
-		if (failure)
+		let failure;
+		let summaryFailure;
+		if (!security) {
+			failure = "it has no security verdict";
+			summaryFailure = failure;
+		} else if (verdict(security, SECURITY) !== "clean") {
+			failure = `the latest security verdict is not clean: ${sanitizeInline(firstLine(security.body))}`;
+			summaryFailure = "the latest security verdict is not clean";
+		} else {
+			failure = notAtHead(security, safeHead, "security verdict");
+			summaryFailure = failure;
+		}
+		if (failure) {
 			reasons.push(
 				scopeReason
 					? `${scopeReason}, so it needs a clean security verdict on the exact head: ${failure}`
 					: failure,
 			);
+			summaryReasons.push(
+				summaryScopeReason
+					? `${summaryScopeReason}, so it needs a clean security verdict on the exact head: ${summaryFailure}`
+					: summaryFailure,
+			);
+		}
 	}
-	return { ok: reasons.length === 0, reasons, securityScope };
+	return { ok: reasons.length === 0, reasons, summaryReasons, securityScope };
 }
 
 /**
@@ -329,7 +403,17 @@ export function formatSummary(number, head, result) {
 	const safeHead = parseCommitSha(head, "pull request head");
 	return result.ok
 		? `#${safeNumber} is approved at its exact head ${safeHead}${result.securityScope ? ", with a clean security review there" : ""}.`
-		: `#${safeNumber} at ${safeHead} is not approved at its exact head:\n${result.reasons.map((reason) => `- ${sanitizeInline(reason, 400)}`).join("\n")}`;
+		: `#${safeNumber} at ${safeHead} is not approved at its exact head:\n${result.reasons.map((reason) => `- ${escapeRunnerCommands(sanitizeInline(reason, 400))}`).join("\n")}`;
+}
+
+export function formatStepSummary(number, head, result) {
+	const safeNumber = parsePullNumber(number, "pull request number");
+	const safeHead = parseCommitSha(head, "pull request head");
+	if (result.ok) {
+		return `#${safeNumber} is approved at its exact head ${safeHead}${result.securityScope ? ", with a clean security review there" : ""}.`;
+	}
+	const lines = (result.summaryReasons ?? []).map((reason) => `- ${reason}`);
+	return `#${safeNumber} at ${safeHead} is not approved at its exact head:\n${lines.join("\n")}`;
 }
 
 export async function fetchGithubJson(path, token, fetchImpl = fetch) {
@@ -383,19 +467,23 @@ async function main() {
 			"pull request head",
 		);
 		if (now !== head) {
+			const moved = `the head moved from ${head.slice(0, 10)} to ${now.slice(0, 10)} while it was checked`;
 			result.ok = false;
-			result.reasons.push(`the head moved from ${head.slice(0, 10)} to ${now.slice(0, 10)} while it was checked`);
+			result.reasons.push(moved);
+			result.summaryReasons.push(moved);
 		}
 	}
-	const summary = formatSummary(number, head, result);
+	const summary = formatStepSummary(number, head, result);
 	console.log(summary);
-	if (process.env.GITHUB_STEP_SUMMARY) appendStepSummary(process.env.GITHUB_STEP_SUMMARY, summary);
+	if (process.env.GITHUB_STEP_SUMMARY) {
+		appendStepSummary(process.env.GITHUB_STEP_SUMMARY, summary);
+	}
 	if (!result.ok) process.exitCode = 1;
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
 	main().catch((error) => {
-		console.error(error);
+		console.error(escapeRunnerCommands(sanitizeInline(error?.message ?? String(error), 400)));
 		process.exitCode = 1;
 	});
 }

@@ -22,9 +22,11 @@ import { fileURLToPath } from "node:url";
 import {
 	appendStepSummary,
 	buildGithubUrl,
+	canonicalShortSha,
 	changedPaths,
 	decide,
 	fetchGithubJson,
+	formatStepSummary,
 	formatSummary,
 	parseCommitSha,
 	parsePullNumber,
@@ -255,6 +257,61 @@ test("decide strips newlines and control characters from workflow paths and revi
 	}
 });
 
+test("decide rejects arbitrary non-hex commit_id text and omits untrusted workflow/review strings from step summary reasons", () => {
+	const result = decide({
+		head: HEAD,
+		labels: [],
+		reviews: [
+			review(`**Code review: APPROVE** at \`${HEAD}\`.`, "<img src=x>"),
+			review(`**Security review: Changes requested** <script>alert(1)</script> at \`${HEAD}\`.`, HEAD),
+		],
+		files: [".github/workflows/[click](https://evil.example).yml"],
+	});
+	assert.equal(result.ok, false);
+	assert.match(result.reasons.join("\n"), /posted on unknown, not on the head/u);
+	assert.ok(Array.isArray(result.summaryReasons) && result.summaryReasons.length === 2);
+	const joinedSummary = result.summaryReasons.join("\n");
+	assert.equal(
+		joinedSummary.includes("evil.example"),
+		false,
+		`untrusted filename leaked into step summary: ${joinedSummary}`,
+	);
+	assert.equal(
+		joinedSummary.includes("<script>"),
+		false,
+		`untrusted review text leaked into step summary: ${joinedSummary}`,
+	);
+	assert.equal(
+		joinedSummary.includes("<img"),
+		false,
+		`untrusted commit_id leaked into step summary: ${joinedSummary}`,
+	);
+	assert.match(joinedSummary, /changes a file under \.github\//u);
+	assert.match(joinedSummary, /the latest security verdict is not clean$/mu);
+
+	const stepSummary = formatStepSummary(7, HEAD, result);
+	assert.equal(stepSummary.includes("evil.example"), false);
+	assert.equal(stepSummary.includes("<script>"), false);
+	assert.equal(stepSummary.includes("<img"), false);
+	assert.match(stepSummary, new RegExp(`^#7 at ${HEAD} is not approved at its exact head:`, "u"));
+	assert.equal(canonicalShortSha(OLD), "bbbbbbbbbb");
+	assert.equal(canonicalShortSha("<img src=x>"), "unknown");
+	assert.equal(canonicalShortSha("abc"), "unknown");
+
+	const cmdInjected = decide({
+		head: HEAD,
+		labels: [],
+		reviews: [review(`**Code review: Changes requested** ::error::injected ##[set-variable] at \`${HEAD}\`.`, HEAD)],
+		files: [".github/workflows/::add-mask::secret.yml"],
+	});
+	const formattedLog = formatSummary(7, HEAD, cmdInjected);
+	const formattedStep = formatStepSummary(7, HEAD, cmdInjected);
+	for (const output of [formattedLog, formattedStep]) {
+		assert.equal(output.includes("::"), false, `runner command marker leaked: ${output}`);
+		assert.equal(output.includes("##["), false, `legacy runner command marker leaked: ${output}`);
+	}
+});
+
 test("parseRepository and buildGithubUrl keep outbound API requests within https://api.github.com/repos/", () => {
 	assert.equal(parseRepository("bastani-inc/atomic"), "bastani-inc/atomic");
 	for (const badRepo of ["", "only-one", "a/b/c", "../atomic", "bastani-inc/..", "./atomic", "a/b?x=1", "a/b#frag"]) {
@@ -331,6 +388,31 @@ test("readEventFile and appendStepSummary refuse symlinks, traversal, relative p
 		assert.throws(() => appendStepSummary("relative-summary.md", "forged"), /absolute path/u);
 		assert.throws(() => appendStepSummary(`${dir}/../summary.md`, "forged"), /\.\./u);
 		assert.throws(() => appendStepSummary(dir, "forged"), /regular file/u);
+
+		if (process.platform !== "win32") {
+			const fifoPath = join(dir, "named-pipe");
+			const mkfifo = spawnSync("mkfifo", [fifoPath], { encoding: "utf8" });
+			assert.equal(mkfifo.status, 0, `mkfifo failed: ${mkfifo.stderr}`);
+			const moduleUrl = new URL("./exact-head-approvals.mjs", import.meta.url).href;
+			for (const [label, snippet] of [
+				[
+					"readEventFile",
+					`import { readEventFile } from ${JSON.stringify(moduleUrl)}; readEventFile(${JSON.stringify(fifoPath)});`,
+				],
+				[
+					"appendStepSummary",
+					`import { appendStepSummary } from ${JSON.stringify(moduleUrl)}; appendStepSummary(${JSON.stringify(fifoPath)}, "forged");`,
+				],
+			]) {
+				const probe = spawnSync(process.execPath, ["--input-type=module", "-e", snippet], {
+					encoding: "utf8",
+					timeout: 5_000,
+				});
+				assert.equal(probe.signal, null, `${label} on FIFO timed out or was killed (${probe.signal})`);
+				assert.notEqual(probe.status, 0, `${label} on FIFO should fail`);
+				assert.match(probe.stderr, /regular file/u, `${label} on FIFO should report regular-file error`);
+			}
+		}
 
 		const summaryFile = join(dir, "step_summary.md");
 		writeFileSync(summaryFile, "");
