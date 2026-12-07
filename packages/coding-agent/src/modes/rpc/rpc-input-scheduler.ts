@@ -44,6 +44,29 @@ const CONCURRENT_COMMANDS: ReadonlySet<string> = new Set([
 	"find_queued_messages",
 ]);
 
+/**
+ * Commands that give a subagent shown on the host's screen the next message the host's prompt sent it. They run one
+ * at a time per view, in the order they arrive, so the subagent queues the messages in the order they were typed;
+ * other views' commands and the rest of the concurrent lane don't wait for them.
+ */
+const VIEW_MESSAGE_COMMANDS: ReadonlySet<string> = new Set(["agent_view_prompt", "agent_view_resume"]);
+
+/** The view `line` gives a message to, when it is one of {@link VIEW_MESSAGE_COMMANDS}. */
+function viewMessageLane(line: string): string | undefined {
+	try {
+		const value = JSON.parse(line) as { type?: unknown; viewId?: unknown } | null;
+		return value !== null &&
+			typeof value === "object" &&
+			typeof value.type === "string" &&
+			VIEW_MESSAGE_COMMANDS.has(value.type) &&
+			typeof value.viewId === "string"
+			? value.viewId
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 export function isRpcInterruptCommand(type: string): boolean {
 	return INTERRUPT_COMMANDS.has(type);
 }
@@ -107,6 +130,8 @@ export function createRpcInputScheduler(
 	const ordinaryQueue: string[] = [];
 	let ordinaryActive = false;
 	let concurrentActive = 0;
+	/** Per view, when its last message command ends (see {@link VIEW_MESSAGE_COMMANDS}). */
+	const viewLanes = new Map<string, Promise<void>>();
 	let cancelled = false;
 
 	const isIdle = (): boolean => ordinaryQueue.length === 0 && !ordinaryActive && concurrentActive === 0;
@@ -149,14 +174,24 @@ export function createRpcInputScheduler(
 			if (cancelled) return;
 			if (isConcurrentRpcControlLine(line)) {
 				concurrentActive += 1;
-				void invoke(line)
-					.catch((error: unknown) => {
-						options.onError?.(error);
-					})
-					.finally(() => {
-						concurrentActive -= 1;
-						notifyIdleIfReady();
+				const viewId = viewMessageLane(line);
+				const before = viewId === undefined ? undefined : viewLanes.get(viewId);
+				// The first message to a view starts at once, as every concurrent frame does; a later one after it, unless the
+				// queued input was cancelled meanwhile, as queued ordinary frames are.
+				const run = before === undefined ? invoke(line) : before.then(() => (cancelled ? undefined : invoke(line)));
+				const settled = run.catch((error: unknown) => {
+					options.onError?.(error);
+				});
+				if (viewId !== undefined) {
+					viewLanes.set(viewId, settled);
+					void settled.then(() => {
+						if (viewLanes.get(viewId) === settled) viewLanes.delete(viewId);
 					});
+				}
+				void settled.finally(() => {
+					concurrentActive -= 1;
+					notifyIdleIfReady();
+				});
 				return;
 			}
 			ordinaryQueue.push(line);
