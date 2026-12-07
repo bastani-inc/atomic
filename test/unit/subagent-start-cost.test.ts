@@ -41,12 +41,12 @@ const HISTORY_TURNS = 150;
 
 /**
  * How many reads of the child's history may start, and saves of its session complete, before its first request. The
- * entries setup writes (model, thinking level, name, Intercom id) take one save; the prompt's system update and its
- * user message take one each, and a resumed child's prompt has no system update.
+ * entries setup writes (model, thinking level, name, Intercom id) take one save, and the prompt's system update and
+ * user message take one save together.
  */
 const BUDGET = {
-	new: { historyReads: 0, saves: 3 },
-	fork: { historyReads: 0, saves: 3 },
+	new: { historyReads: 0, saves: 2 },
+	fork: { historyReads: 0, saves: 2 },
 	resume: { historyReads: 0, saves: 2 },
 } as const;
 

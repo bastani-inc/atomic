@@ -225,6 +225,54 @@ function isStartEntry(entry: SessionEntry): boolean {
 	return entry.type === "model_change" || entry.type === "thinking_level_change" || entry.type === "session_info";
 }
 
+function isReversibleTurnEntry(entry: SessionEntry): boolean {
+	if (entry.type === "message" || entry.type === "custom_message") return true;
+	return (
+		entry.type === "custom" &&
+		entry.customType !== "subagent-child" &&
+		entry.customType !== "workflow.run.start" &&
+		entry.customType !== "workflow.run.end"
+	);
+}
+
+/** @internal Callbacks bound to an entry staged inside {@link TurnWriteHold}. */
+export interface TurnWriteCallbacks {
+	readonly onCommit?: () => void;
+	readonly onRollback?: (error: unknown) => void;
+}
+
+/** @internal Scoped write-batching handle for a turn's pre-request entries. */
+export interface TurnWriteHold {
+	withCallbacks<T>(callbacks: TurnWriteCallbacks, append: () => Promise<T>): Promise<T>;
+	flush(): Promise<void>;
+}
+
+interface PendingTurnWriteAttach {
+	readonly onCommit?: () => void;
+	readonly onRollback?: (error: unknown) => void;
+	readonly markAttached: () => void;
+}
+
+interface TurnWriteCheckpoint {
+	readonly fileEntriesLength: number;
+	readonly leafId: string | null;
+	readonly lastEntryId: string | null;
+	readonly projectedEdits: { leafId: string | null; visible: boolean } | undefined;
+}
+
+interface TurnWriteBatch {
+	readonly store: SessionStore;
+	readonly sessionId: string;
+	readonly canStage: (entry: SessionEntry) => boolean;
+	readonly entries: SessionEntry[];
+	fromSeq: number;
+	epoch?: string | undefined;
+	checkpoint?: TurnWriteCheckpoint;
+	pendingAttach?: PendingTurnWriteAttach;
+	readonly onCommit: Array<() => void>;
+	readonly onRollback: Array<(error: unknown) => void>;
+}
+
 /** The start entries of one session that a {@link SessionManager.holdStartWrites} hold has not written yet. */
 interface StartWrites {
 	readonly store: SessionStore;
@@ -620,6 +668,8 @@ export class SessionManager {
 	private startedSessionId: string | undefined;
 	/** Start entries this manager holds in memory and has not written yet; see {@link holdStartWrites}. */
 	private startWrites: StartWrites | undefined;
+	/** Turn entries this manager holds in memory until the flushing append or pre-request flush; see {@link holdTurnWrites}. */
+	private turnWrites: TurnWriteBatch | undefined;
 	/**
 	 * A store write of held start entries failed: they are part of the session in memory and not in the store, so every
 	 * later append rejects with this failure until the manager holds another session.
@@ -670,6 +720,7 @@ export class SessionManager {
 	private runMutation<T>(operation: () => Promise<T>): Promise<T> {
 		return this.runAppend(async () => {
 			await this.writeHeldStartEntries();
+			await this.writeHeldTurnEntries();
 			return operation();
 		});
 	}
@@ -798,6 +849,9 @@ export class SessionManager {
 		this.deletedFromStore = false;
 		this.appendHalt = undefined;
 		this.startWriteFailure = undefined;
+		if (this.turnWrites !== undefined && !this.holdsCurrentSession(this.turnWrites)) {
+			this.turnWrites = undefined;
+		}
 		this.historyStartSeq = partial?.fromSeq ?? 1;
 		this.answerWindowStart = 1;
 		this.branchSettingsVouchedFrom = { model: 1, thinkingLevel: 1 };
@@ -1685,8 +1739,170 @@ export class SessionManager {
 	}
 
 	/** Whether `hold` holds entries of the session this manager holds now, in the store it writes now. */
-	private holdsCurrentSession(hold: StartWrites): boolean {
+	private holdsCurrentSession(hold: Pick<StartWrites, "store" | "sessionId">): boolean {
 		return hold.store === this.store && hold.sessionId === this.sessionId && !this.deletedFromStore;
+	}
+
+	/**
+	 * @internal Stages reversible pre-request turn entries matching `canStage` in memory so they commit in one store
+	 * write with the flushing append (such as a user message) or when {@link TurnWriteHold.flush} runs. On write
+	 * failure, staged entries roll back cleanly before reconciliation or error propagation.
+	 */
+	holdTurnWrites(canStage: (entry: SessionEntry) => boolean): TurnWriteHold {
+		if (
+			this.turnWrites !== undefined &&
+			!this.holdsCurrentSession(this.turnWrites) &&
+			this.turnWrites.entries.length === 0
+		) {
+			this.turnWrites = undefined;
+		}
+		if (this.startWrites !== undefined || this.turnWrites !== undefined || this.deletedFromStore) {
+			return {
+				withCallbacks: async (callbacks, append) => {
+					const value = await append();
+					callbacks.onCommit?.();
+					return value;
+				},
+				flush: async () => {},
+			};
+		}
+		const hold: TurnWriteBatch = {
+			store: this.store,
+			sessionId: this.sessionId,
+			canStage,
+			entries: [],
+			fromSeq: this.lastSeq,
+			onCommit: [],
+			onRollback: [],
+		};
+		this.turnWrites = hold;
+		return {
+			withCallbacks: async <T>(callbacks: TurnWriteCallbacks, append: () => Promise<T>): Promise<T> => {
+				let attached = false;
+				const pending: PendingTurnWriteAttach = {
+					onCommit: callbacks.onCommit,
+					onRollback: callbacks.onRollback,
+					markAttached: () => {
+						attached = true;
+					},
+				};
+				const armed = this.runAppend(async () => {
+					if (this.turnWrites === hold) hold.pendingAttach = pending;
+				});
+				void armed.catch(() => {});
+				let result: Promise<T>;
+				try {
+					result = append();
+				} catch (error) {
+					const disarm = this.runAppend(async () => {
+						if (this.turnWrites === hold && hold.pendingAttach === pending) hold.pendingAttach = undefined;
+					});
+					void disarm.catch(() => {});
+					throw error;
+				}
+				const disarm = this.runAppend(async () => {
+					if (this.turnWrites === hold && hold.pendingAttach === pending) hold.pendingAttach = undefined;
+				});
+				void disarm.catch(() => {});
+				const value = await result;
+				if (!attached) callbacks.onCommit?.();
+				return value;
+			},
+			flush: () =>
+				this.runAppend(async () => {
+					if (this.turnWrites !== hold) return;
+					try {
+						if (hold.entries.length > 0) await this.writeTurnEntries(hold, []);
+					} finally {
+						if (this.turnWrites === hold) this.turnWrites = undefined;
+					}
+				}),
+		};
+	}
+
+	private async writeHeldTurnEntries(): Promise<void> {
+		const hold = this.turnWrites;
+		if (hold !== undefined && hold.entries.length > 0) await this.writeTurnEntries(hold, []);
+	}
+
+	private unstageTurnEntries(hold: TurnWriteBatch, staged: readonly SessionEntry[]): void {
+		const checkpoint = hold.checkpoint;
+		hold.checkpoint = undefined;
+		if (checkpoint === undefined || staged.length === 0) return;
+		this.fileEntries = this.fileEntries.slice(0, checkpoint.fileEntriesLength);
+		for (const entry of staged) this.entrySeqs.delete(entry.id);
+		this.lastEntryId = checkpoint.lastEntryId;
+		this.projectedEdits = checkpoint.projectedEdits;
+		this._buildIndex();
+		this.leafId = checkpoint.leafId;
+	}
+
+	private async writeTurnEntries(
+		hold: TurnWriteBatch,
+		entries: readonly SessionEntry[],
+	): Promise<readonly SessionEntry[]> {
+		const staged = hold.entries.splice(0);
+		const onCommit = hold.onCommit.splice(0);
+		const onRollback = hold.onRollback.splice(0);
+		if (staged.length === 0) return entries.length === 0 ? [] : this._appendEntries(entries);
+		if (!this.holdsCurrentSession(hold)) {
+			hold.checkpoint = undefined;
+			if (this.deletedFromStore) {
+				const error = new SessionDeletedError(this.sessionId);
+				for (const rollback of onRollback) rollback(error);
+				return entries.length === 0 ? [] : this._appendEntries(entries);
+			}
+			try {
+				await hold.store.append(hold.sessionId, staged, {
+					expectSeq: hold.fromSeq,
+					...(hold.epoch === undefined ? {} : { epoch: hold.epoch }),
+				});
+				for (const commit of onCommit) commit();
+			} catch (error) {
+				for (const rollback of onRollback) rollback(error);
+				throw error;
+			}
+			return entries.length === 0 ? [] : this._appendEntries(entries);
+		}
+		const combined = [...staged, ...entries];
+		let unstaged = false;
+		const unstageOnce = () => {
+			if (unstaged) return;
+			unstaged = true;
+			this.unstageTurnEntries(hold, staged);
+		};
+		let committed: {
+			readonly actual: readonly SessionEntry[];
+			readonly stagedStillApplied: boolean;
+			readonly expectSeq: number;
+			readonly writtenEntries?: readonly SessionEntry[];
+			readonly repaired?: readonly SessionParentRepair[];
+		};
+		try {
+			committed = await this.commitStoreAppend(combined, undefined, unstageOnce);
+		} catch (error) {
+			unstageOnce();
+			for (const rollback of onRollback) rollback(error);
+			throw error;
+		}
+		hold.checkpoint = undefined;
+		if (committed.stagedStillApplied) {
+			if (committed.writtenEntries !== undefined) {
+				const stagedLeaf = this.leafId;
+				const stored = new Map(committed.actual.slice(0, staged.length).map((entry) => [entry.id, entry]));
+				this.fileEntries = this.fileEntries.map((entry) =>
+					entry.type === "session" ? entry : (stored.get(entry.id) ?? entry),
+				);
+				this._buildIndex();
+				this.leafId = stagedLeaf;
+			}
+			if (entries.length > 0) {
+				this.applyAppended(committed.actual.slice(staged.length), committed.expectSeq + staged.length);
+			}
+			if (committed.repaired?.length) this.historyRepairListener?.(committed.repaired);
+		}
+		for (const commit of onCommit) commit();
+		return committed.actual.slice(staged.length);
 	}
 
 	/**
@@ -1766,6 +1982,39 @@ export class SessionManager {
 				if (hold.entries.length > 0) return this.writeStartEntries(hold, entries);
 			} else await this.writeStartEntries(hold, []);
 		}
+		const turnHold = this.turnWrites;
+		if (turnHold !== undefined) {
+			if (target === undefined && this.holdsCurrentSession(turnHold)) {
+				if (
+					entries.length > 0 &&
+					entries.every((entry) => isReversibleTurnEntry(entry) && turnHold.canStage(entry))
+				) {
+					if (turnHold.entries.length === 0) {
+						turnHold.fromSeq = this.lastSeq;
+						turnHold.epoch = this.archiveOnlyEpoch ? undefined : this.historyEpoch;
+						turnHold.checkpoint = {
+							fileEntriesLength: this.fileEntries.length,
+							leafId: this.leafId,
+							lastEntryId: this.lastEntryId,
+							projectedEdits: this.projectedEdits ? { ...this.projectedEdits } : undefined,
+						};
+					}
+					this.applyAppended(entries, this.lastSeq + turnHold.entries.length);
+					turnHold.entries.push(...entries);
+					const attach = turnHold.pendingAttach;
+					if (attach !== undefined) {
+						turnHold.pendingAttach = undefined;
+						attach.markAttached();
+						if (attach.onCommit) turnHold.onCommit.push(attach.onCommit);
+						if (attach.onRollback) turnHold.onRollback.push(attach.onRollback);
+					}
+					return entries;
+				}
+				if (turnHold.entries.length > 0) return this.writeTurnEntries(turnHold, entries);
+			} else if (turnHold.entries.length > 0) {
+				await this.writeTurnEntries(turnHold, []);
+			}
+		}
 		// #4971: the session was deleted from its store; that was reported once, and nothing more is saved.
 		if (this.deletedFromStore) {
 			if (target) this.restoreOpened({ resume: target }, this.sessionFile);
@@ -1780,11 +2029,26 @@ export class SessionManager {
 			if (prepared.repaired.length > 0) this.historyRepairListener?.(prepared.repaired);
 			return prepared.entries;
 		}
+		return (await this.commitStoreAppend(entries, target)).actual;
+	}
+
+	private async commitStoreAppend(
+		entries: readonly SessionEntry[],
+		target?: SessionResume,
+		onBeforeFirstError?: () => void,
+	): Promise<{
+		readonly actual: readonly SessionEntry[];
+		readonly stagedStillApplied: boolean;
+		readonly expectSeq: number;
+		readonly writtenEntries?: readonly SessionEntry[];
+		readonly repaired?: readonly SessionParentRepair[];
+	}> {
 		const recovery =
 			this.store.descriptor.adapter === "postgres" ? new SessionAppendRecovery(this.liveAppendRecovery) : undefined;
 		this.pendingAppendRecovery = recovery;
 		let saved = false;
 		let reconciles = 0;
+		let firstAttempt = true;
 		try {
 			for (;;) {
 				const expectSeq = this.lastSeq;
@@ -1797,6 +2061,10 @@ export class SessionManager {
 					if (target) this.restoreOpened({ resume: target }, this.sessionFile);
 					this.lastSeq = written.lastSeq;
 				} catch (error) {
+					if (firstAttempt) {
+						firstAttempt = false;
+						onBeforeFirstError?.();
+					}
 					if (error instanceof SessionNotFoundError) {
 						this.deletedFromStore = true;
 						throw new SessionDeletedError(this.sessionId, { cause: error });
@@ -1814,16 +2082,25 @@ export class SessionManager {
 						retryable?.outcome === "unknown" || (isStorageTransientError(error) && error.outcome === "unknown");
 					if (await this.reconcileAppend(entries, error, unknown, expectSeq, target, recovery)) {
 						saved = true;
-						return entries;
+						return { actual: entries, stagedStillApplied: false, expectSeq };
 					}
 					if (recovery && retryable && !(await recovery.wait(retryable))) throw error;
 					continue;
 				}
 				const actual = written.entries ?? entries;
-				this.applyAppended(actual);
 				saved = true;
+				if (firstAttempt && onBeforeFirstError !== undefined) {
+					return {
+						actual,
+						stagedStillApplied: true,
+						expectSeq,
+						writtenEntries: written.entries,
+						repaired: written.repaired,
+					};
+				}
+				this.applyAppended(actual);
 				if (written.repaired?.length) this.historyRepairListener?.(written.repaired);
-				return actual;
+				return { actual, stagedStillApplied: false, expectSeq };
 			}
 		} finally {
 			this.pendingAppendRecovery = undefined;

@@ -25,6 +25,7 @@ import { retryIsCurrent } from "./agent-session-retry.ts";
 import { cancelShellStartupPreload, preloadShellStartupFiles } from "./agent-session-shell-startup.ts";
 import { recordPromptSections } from "./agent-session-state.ts";
 import { settleTurnPause } from "./agent-session-turn-pause.ts";
+import { flushTurnWriteHold } from "./agent-session-turn-writes.ts";
 import type {
 	PromptDisposition,
 	PromptOptions,
@@ -948,6 +949,7 @@ async function settleAgentRun(session: AgentSession, keepMessageAdmissionOpen = 
 	session._cacheWarmer?.onAgentSettled();
 	try {
 		await session._agentEventQueue;
+		await flushTurnWriteHold(session);
 		// #4254: once the run stopped on an unsaved message, settling neither saves again nor rethrows its error.
 		await session._flushPendingCustomMessages(true);
 		await runLegacySweepAfterFirstPrompt(session);

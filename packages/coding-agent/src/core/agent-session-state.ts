@@ -6,6 +6,7 @@ import type { AgentSessionInternalSurface as AgentSession } from "./agent-sessio
 import { getCallableTools } from "./agent-session-nested-tools.js";
 import { isSubagentChildSession } from "./agent-session-tasks.js";
 import { syncSessionHistoryTool } from "./agent-session-tool-registry.ts";
+import { runTurnStaged } from "./agent-session-turn-writes.ts";
 import { failureDebugFields, reportDebugAsync as reportDebug } from "./debug.ts";
 import type { ToolDefinition, ToolInfo } from "./extensions/index.js";
 import { legacyWorkflowSection } from "./legacy-workflows.js";
@@ -200,14 +201,17 @@ export async function recordExplicitToolDeactivations(session: AgentSession, mes
 	if (tools.length === 0) return;
 	const data: ToolDeactivationEntryData = { tools };
 	try {
-		await session.sessionManager.appendCustomEntry(TOOL_DEACTIVATION_ENTRY_TYPE, data);
+		await runTurnStaged(session, () => session.sessionManager.appendCustomEntry(TOOL_DEACTIVATION_ENTRY_TYPE, data), {
+			onCommit: () => {
+				for (const name of tools) session._explicitToolDeactivations.delete(name);
+			},
+		});
 	} catch (error) {
 		// The turn goes on. The names stay pending, so the next system message records them again; if the session
 		// ends first, the tools come back on resume, which is the safe direction.
 		reportDebug("storage", "tool-deactivation-not-recorded", failureDebugFields(error));
 		return;
 	}
-	for (const name of tools) session._explicitToolDeactivations.delete(name);
 }
 
 export async function recordToolOrigins(session: AgentSession, message?: SystemMessage): Promise<void> {

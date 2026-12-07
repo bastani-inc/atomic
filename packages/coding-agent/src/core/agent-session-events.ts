@@ -35,6 +35,14 @@ import { ensureRetryPromise, rateLimitGuidance, retryIsCurrent } from "./agent-s
 import { disposeShellStartupFiles } from "./agent-session-shell-startup.ts";
 import { recordExplicitToolDeactivations, recordToolOrigins } from "./agent-session-state.ts";
 import {
+	consumeQueuedPreRequestMessage,
+	ensureTurnWriteHoldForBurst,
+	flushTurnWriteHold,
+	noteQueuedPreRequestMessage,
+	openTurnWriteHold,
+	runTurnStaged,
+} from "./agent-session-turn-writes.ts";
+import {
 	type AgentSessionEvent,
 	type AgentSessionEventListener,
 	customMessageExcludesContext,
@@ -291,10 +299,15 @@ export function _handleAgentEvent(this: AgentSession, received: AgentEvent): Pro
 	}
 	// What the run took from the queue and never started is queued again before anything settles on the queue.
 	if (event.type === "agent_end") requeueQueuedMessagesNotStarted(this, event);
-	const awaitProtectedPersistence =
-		event.type === "message_end" && event.message.role === "custom"
-			? markProtectedStreamingCustomMessageConsumed(this, event.message)
-			: false;
+	if (event.type === "message_end" && event.message.role === "custom") {
+		markProtectedStreamingCustomMessageConsumed(this, event.message);
+	}
+	if (
+		event.type === "message_end" &&
+		(event.message.role === "system" || event.message.role === "user" || event.message.role === "custom")
+	) {
+		noteQueuedPreRequestMessage(this);
+	}
 
 	const process = () => {
 		// The store can already hold the new row before its append promise returns. Pin the preceding leaf
@@ -338,7 +351,6 @@ export function _handleAgentEvent(this: AgentSession, received: AgentEvent): Pro
 		}
 	});
 	if (
-		awaitProtectedPersistence ||
 		// #3105: only queued custom input needs this boundary; ordinary turn listeners
 		// must remain nonblocking during fallback settlement.
 		(event.type === "turn_end" && this._pendingCustomMessages.length > 0) ||
@@ -421,6 +433,16 @@ export async function _processAgentEvent(
 		isProtectedStreamingCustomMessage(this, event.message)
 			? event.message
 			: undefined;
+	const hasMoreQueuedPreRequest =
+		event.type === "message_end" &&
+		(event.message.role === "system" || event.message.role === "user" || event.message.role === "custom")
+			? consumeQueuedPreRequestMessage(this)
+			: false;
+	if (event.type === "turn_start") {
+		openTurnWriteHold(this);
+	} else if (protectedMessage !== undefined || (event.type === "message_end" && event.message.role === "system")) {
+		ensureTurnWriteHoldForBurst(this, hasMoreQueuedPreRequest);
+	}
 	// Public notifications remain serialized behind extension events.
 	if (event.type === "agent_start") {
 		// A caller replacement prepared for a turn that never reached its provider
@@ -471,8 +493,11 @@ export async function _processAgentEvent(
 		}
 	}
 	if (event.type === "turn_end") {
+		await flushTurnWriteHold(this);
 		this._lastAssistantToolResults = event.toolResults;
 		await this._flushPendingCustomMessages(true);
+	} else if (event.type === "agent_end") {
+		await flushTurnWriteHold(this);
 	}
 
 	// Handle session persistence
@@ -504,19 +529,40 @@ export async function _processAgentEvent(
 				// Regular LLM message - persist as SessionMessageEntry. A queued message is saved with its receipt id, kept by the
 				// message object, which a message_end hook's replacement keeps.
 				const queuedMessageId = queuedMessageReceiptId(event.message);
-				entryId = await this.sessionManager.appendMessage(
-					event.message,
-					queuedMessageId === undefined ? undefined : { queuedMessageId },
-				);
-				if (event.message.role === "system") {
-					await recordExplicitToolDeactivations(this, event.message);
+				const messageToSave = event.message;
+				let rolledBack = false;
+				if (messageToSave.role === "system") {
+					entryId = await runTurnStaged(
+						this,
+						() =>
+							this.sessionManager.appendMessage(
+								messageToSave,
+								queuedMessageId === undefined ? undefined : { queuedMessageId },
+							),
+						{
+							onRollback: (error) => {
+								rolledBack = true;
+								this._entryIdsByMessage.delete(messageToSave);
+								recordPersistenceFailure(this, messageToSave, error);
+							},
+						},
+					);
+					if (rolledBack) {
+						entryId = undefined;
+					} else {
+						await recordExplicitToolDeactivations(this, messageToSave);
+					}
+				} else {
+					entryId = await this.sessionManager.appendMessage(
+						messageToSave,
+						queuedMessageId === undefined ? undefined : { queuedMessageId },
+					);
 				}
 				if (
-					event.message.role === "system" ||
-					event.message.role === "user" ||
-					event.message.role === "assistant"
+					!rolledBack &&
+					(messageToSave.role === "system" || messageToSave.role === "user" || messageToSave.role === "assistant")
 				) {
-					await recordToolOrigins(this, event.message.role === "system" ? event.message : undefined);
+					await recordToolOrigins(this, messageToSave.role === "system" ? messageToSave : undefined);
 				}
 			}
 		} catch (error) {
@@ -989,6 +1035,7 @@ export function closeAgentSession(
 		await attempt("detached calls", () => releaseDetachedCallHolds(session));
 		await attempt("events", async () => {
 			await session._agentEventQueue.catch(() => {});
+			await flushTurnWriteHold(session);
 			const failures = shutdownEventFailures.get(session);
 			if (failures?.length) throw new AggregateError(failures, "Session event callbacks failed");
 		});
