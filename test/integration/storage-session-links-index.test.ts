@@ -4,6 +4,7 @@ import type { SqliteDatabase, SqliteExecutor } from "@bastani/atomic/storage";
 import pg from "pg";
 import { describe, test } from "vitest";
 import type { SessionEntry } from "../../packages/coding-agent/src/core/session-manager-types.js";
+import { isStorageTransientError } from "../../packages/coding-agent/src/core/storage/errors.js";
 import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
 import {
 	buildHotSessionLinksIndex,
@@ -169,16 +170,18 @@ function booleanDriver(database: SqliteDatabase): SqliteDatabase {
 /**
  * `database`, whose first statement in a transaction that `matches` waits on a writer's lock another connection takes
  * on `table` just before it is sent, and releases once the statement has failed waiting: a lock held for a moment.
+ * `failure` is what that first attempt of the statement failed with, if it failed.
  */
 function lockedOnce(
 	database: SqliteDatabase,
 	url: string,
 	table: string,
 	matches: (sql: string) => boolean,
-): { database: SqliteDatabase; waited(): boolean; end(): Promise<void> } {
+): { database: SqliteDatabase; failure(): unknown; end(): Promise<void> } {
 	const holder = new pg.Client({ connectionString: url });
 	let connected: Promise<unknown> | undefined;
-	let state: "armed" | "waiting" | "done" = "armed";
+	let armed = true;
+	let failure: unknown;
 	const executor = <E extends SqliteExecutor>(target: E): E =>
 		new Proxy(target, {
 			get(object, key, receiver) {
@@ -186,19 +189,28 @@ function lockedOnce(
 				if (key === "exec" || key === "run" || key === "get" || key === "all")
 					return async (sql: string, ...params: unknown[]) => {
 						const send = () => (value as (...args: unknown[]) => Promise<unknown>).call(object, sql, ...params);
-						if (state !== "armed" || !matches(sql)) return send();
-						state = "waiting";
+						if (!armed || !matches(sql)) return send();
+						armed = false;
 						const schema = await (object as SqliteExecutor).get<{ schema: string }>(
 							"SELECT current_schema() AS schema",
 						);
 						connected ??= holder.connect();
 						await connected;
 						await holder.query("BEGIN");
-						await holder.query(`LOCK TABLE ${schema?.schema}.${table} IN ROW EXCLUSIVE MODE`);
+						try {
+							// Bounded: should this transaction already hold a lock that conflicts, taking it fails rather than hangs.
+							await holder.query("SET LOCAL lock_timeout = '5s'");
+							await holder.query(`LOCK TABLE ${schema?.schema}.${table} IN ROW EXCLUSIVE MODE`);
+						} catch (error) {
+							await holder.query("ROLLBACK");
+							throw error;
+						}
 						try {
 							return await send();
+						} catch (error) {
+							failure = error;
+							throw error;
 						} finally {
-							state = "done";
 							await holder.query("COMMIT");
 						}
 					};
@@ -214,7 +226,7 @@ function lockedOnce(
 		});
 	return {
 		database: executor(database),
-		waited: () => state === "done",
+		failure: () => failure,
 		end: async () => {
 			if (connected !== undefined) await holder.end();
 		},
@@ -559,7 +571,12 @@ describe.skipIf(postgresSkipReason !== undefined)("the session links' anchored i
 			);
 			try {
 				await saveSession(creating.database);
-				assert.ok(creating.waited(), "setting the schema up waited on the lock");
+				const failed = creating.failure();
+				assert.ok(
+					isStorageTransientError(failed),
+					`setting the schema up failed its first try waiting on the lock: ${failed}`,
+				);
+				assert.equal(failed.outcome, "not-applied");
 			} finally {
 				await creating.end();
 			}
@@ -579,7 +596,12 @@ describe.skipIf(postgresSkipReason !== undefined)("the session links' anchored i
 			);
 			try {
 				await saveSession(dropping.database);
-				assert.ok(dropping.waited(), "dropping the trigger waited on the lock");
+				const failed = dropping.failure();
+				assert.ok(
+					isStorageTransientError(failed),
+					`dropping the trigger failed its first try waiting on the lock: ${failed}`,
+				);
+				assert.equal(failed.outcome, "not-applied");
 			} finally {
 				await dropping.end();
 			}
