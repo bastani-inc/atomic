@@ -572,6 +572,13 @@ export function getImageLineRows(line: string): ImageLineRows {
 	return { above: 0, rows };
 }
 
+const IMAGE_COMMANDS = /\x1b_G[^\x1b]*\x1b\\|(?:\x1b\[\d+A)?\x1b\]1337;File=[^\x07\x1b]*(?:\x07|\x1b\\)/g;
+
+/** `line` without its Kitty and iTerm2 image commands, so the image is not drawn and the rest of the row is. */
+export function withoutImages(line: string): string {
+	return line.replace(IMAGE_COMMANDS, "");
+}
+
 function findKittyTransmissionEnd(line: string, command: RegExpExecArray): number | undefined {
 	let commandStart = command.index;
 	let commandControls = command[1];

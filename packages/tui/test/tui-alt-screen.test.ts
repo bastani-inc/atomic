@@ -1631,6 +1631,70 @@ describe("TuiAltScreen", () => {
 		}
 	});
 
+	it("keeps the rest of a row when it hides an image that starts there", async () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		try {
+			const imageId = 7_480_400;
+			registerKittyImageMetadata({ imageId, columns: 2, rows: 3, widthPx: 90, heightPx: 180 });
+			const imageLine = encodeKitty("AAAA", { columns: 2, rows: 3, imageId, moveCursor: false });
+
+			const besideText = new KittyPlacementTerminal(20, 4);
+			const chat = new TuiAltScreen(besideText);
+			chat.setLayoutRoot({ render: () => [`left ${imageLine}`, "", "", "chat 3"], invalidate: () => {} });
+			chat.start();
+			chat.renderNow();
+			chat.showOverlay({ render: () => ["view"], invalidate: () => {} }, { row: 2, col: 0, width: 8 });
+			chat.renderNow();
+			assert.deepStrictEqual(placementsOf(besideText), []);
+			assert.deepStrictEqual(
+				(await besideText.flushAndGetViewport()).map((line) => line.trimEnd()),
+				["left", "", "view", "chat 3"],
+			);
+			chat.stop();
+
+			const overLower = new KittyPlacementTerminal(20, 4);
+			const stacked = new TuiAltScreen(overLower);
+			stacked.setLayoutRoot({ render: () => ["LEFT          RIGHT", "", "", ""], invalidate: () => {} });
+			stacked.start();
+			stacked.showOverlay({ render: () => [imageLine, "", ""], invalidate: () => {} }, { row: 0, col: 6, width: 6 });
+			stacked.renderNow();
+			assert.deepStrictEqual(placementsOf(overLower), [[0, 3]]);
+			stacked.showOverlay({ render: () => ["dialog"], invalidate: () => {} }, { row: 1, col: 0, width: 10 });
+			stacked.renderNow();
+			assert.deepStrictEqual(placementsOf(overLower), []);
+			const viewport = (await overLower.flushAndGetViewport()).map((line) => line.trimEnd());
+			assert.ok(viewport[0]?.startsWith("LEFT") && viewport[0].endsWith("RIGHT"), viewport[0]);
+			assert.strictEqual(viewport[1], "dialog");
+			stacked.stop();
+		} finally {
+			resetCapabilitiesCache();
+		}
+	});
+
+	it("draws an overlay on the row of an iTerm2 image command that moved up past the image", async () => {
+		setCapabilities({ images: "iterm2", trueColor: true, hyperlinks: true });
+		try {
+			const terminal = new RecordingTerminal(20, 4);
+			const tui = new TuiAltScreen(terminal);
+			const imageLine = "\x1b[2A\x1b]1337;File=inline=1;width=2;height=1:AAAA\x07";
+			tui.setLayoutRoot({ render: () => ["chat 0", "", "", imageLine], invalidate: () => {} });
+			tui.start();
+			tui.renderNow();
+			const opened = terminal.events.length;
+			tui.showOverlay({ render: () => ["view"], invalidate: () => {} }, { row: 3, col: 0, width: 8 });
+			tui.renderNow();
+			const openWrites = terminal.events
+				.slice(opened)
+				.map((event) => (event.type === "write" ? event.data : ""))
+				.join("");
+			assert.ok(!openWrites.includes("\x1b]1337;File="));
+			assert.strictEqual((await terminal.flushAndGetViewport())[3]?.trimEnd(), "view");
+			tui.stop();
+		} finally {
+			resetCapabilitiesCache();
+		}
+	});
+
 	it("redraws Kitty images after writes to covered rows", async () => {
 		// Regression test for #10319: in WezTerm, a scrollbar update below an unchanged image anchor erased its cells.
 		let tui: TuiAltScreen | undefined;
