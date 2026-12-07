@@ -1,6 +1,7 @@
 {
 	"modules": {
 		"@bastani/atomic": {
+			"dist/cli/blockdiff-command.js": "The atomic blockdiff command, removed before 0.11.0; snapshots call the @bastani/atomic-natives blockdiff bindings directly.",
 			"dist/cli/storage-search-database.js": "`atomic storage search-session`'s database opener, removed with the command in 0.11.0.",
 			"dist/cli/storage-search-session.js": "`atomic storage search-session` removed in 0.11.0; history:// search covers it.",
 			"dist/cli/team-command.js": "`atomic team` removed in 0.11.0; `atomic storage status` shows the layout in effect.",
