@@ -76,7 +76,7 @@ Atomic normally finds the authorization server through protected resource metada
 }
 ```
 
-The document may use RFC 8414 or OpenID Connect discovery. Atomic trusts it as configured, including its issuer, so only point it at a document you trust. A metadata document you set in `authServerMetadataUrl` after signing in doesn't control where sign-out revokes the tokens; sign-out uses the issuer's own discovered metadata (or the revocation endpoint recorded when the tokens were issued if the issuer publishes no metadata). Authorization server issuers, metadata documents, and authorization, token, revocation, and registration endpoints must use HTTPS except for HTTP on `localhost`, `127.0.0.1`, or `[::1]`.
+The document can use RFC 8414 or OpenID Connect discovery. Atomic trusts it as configured, including its issuer, so only point it at a document you trust. A metadata document you set in `authServerMetadataUrl` after signing in doesn't control where sign-out revokes the tokens; sign-out uses the issuer's own discovered metadata (or the revocation endpoint recorded when the tokens were issued if the issuer publishes no metadata). Authorization server issuers, metadata documents, and authorization, token, revocation, and registration endpoints must use HTTPS except for HTTP on `localhost`, `127.0.0.1`, or `[::1]`.
 
 An authorization response's `iss` must name the flow's authorization server. If the metadata promises `authorization_response_iss_parameter_supported`, the response must include `iss`. Mismatched or required-but-missing issuers are rejected before code exchange under RFC 9207, and when no authorization server metadata was discovered any `iss` is rejected because there is no issuer to compare it with. Pasted redirect URLs have the same checks as browser callbacks.
 
@@ -114,7 +114,9 @@ Run `/login radius`, then retry the MCP call. Atomic reads the current token for
 
 This setting is accepted only in global configuration and extension registrations, not project files or package manifests. HTTPS is required except on exact loopback hosts. Tokens go only to the server's configured origin; only same-origin `307` and `308` redirects are followed.
 
-## Troubleshooting
+<a id="troubleshooting"></a>
+
+## Troubleshoot OAuth errors
 
 Use these checks when OAuth sign-in or token refresh fails:
 
@@ -131,6 +133,8 @@ Use these checks when OAuth sign-in or token refresh fails:
 For configuration, tool exposure, and connection diagnostics, see [MCP servers](https://docs.bastani.ai/mcp-servers).
 
 ## References
+
+Atomic implements the following specifications:
 
 - [MCP authorization](https://modelcontextprotocol.io/specification/2025-06-18/basic/authorization)
 - [Token revocation, RFC 7009](https://datatracker.ietf.org/doc/html/rfc7009)
