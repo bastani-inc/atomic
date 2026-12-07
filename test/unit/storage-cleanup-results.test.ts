@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { statSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, test } from "vitest";
 import {
 	cleanUpSqliteStore,
+	rewriteDuration,
 	type StorageCleanupContext,
 	type StorageCleanupStep,
 } from "../../packages/coding-agent/src/core/storage/storage-cleanup.js";
@@ -311,6 +312,56 @@ describe("the one-time rewrite of an older store", () => {
 		} finally {
 			reader.close();
 		}
+	});
+});
+
+describe("a store whose write-ahead log still holds pages", () => {
+	/** `path` with deleted rows still in its log, kept there by an idle connection that stays open. */
+	function withPagesInTheLog(path: string): DatabaseSync {
+		storeWithDeletedRows(path, 0, "INCREMENTAL");
+		const holder = new DatabaseSync(path);
+		holder.exec("PRAGMA wal_autocheckpoint=0");
+		const insert = holder.prepare("INSERT INTO filler VALUES (?)");
+		for (let row = 0; row < 4; row += 1) insert.run(new Uint8Array(MIB));
+		holder.exec("DELETE FROM filler");
+		return holder;
+	}
+
+	test("counts the log in the bytes a cleanup started from", async () => {
+		const path = join(root, "store.sqlite");
+		const holder = withPagesInTheLog(path);
+		try {
+			const log = statSync(`${path}-wal`).size;
+			assert.ok(log > MIB, `${log} bytes in the log`);
+			const before = statSync(path).size + log;
+			const result = await cleanUpSqliteStore(path, { steps: [] });
+			assert.equal(result.kind, "cleaned");
+			if (result.kind !== "cleaned") return;
+			assert.equal(result.beforeBytes, before);
+		} finally {
+			holder.close();
+		}
+	});
+
+	test("is planned by a dry run that only reads it, adding nothing beside it", async () => {
+		const path = join(root, "store.sqlite");
+		const holder = withPagesInTheLog(path);
+		try {
+			const listed = readdirSync(root).sort();
+			const result = await cleanUpSqliteStore(path, { dryRun: true, steps: [] });
+			assert.equal(result.kind, "planned");
+			assert.deepEqual(readdirSync(root).sort(), listed);
+		} finally {
+			holder.close();
+		}
+	});
+});
+
+describe("how long a rewrite may take", () => {
+	test("is its live bytes at 40 MiB a second on a fast disk and 20 on a slow one, in whole seconds", () => {
+		assert.deepEqual(rewriteDuration(400 * MIB), { fastestSeconds: 10, slowestSeconds: 20 });
+		assert.deepEqual(rewriteDuration(1), { fastestSeconds: 1, slowestSeconds: 1 });
+		assert.deepEqual(rewriteDuration(0), { fastestSeconds: 0, slowestSeconds: 0 });
 	});
 });
 

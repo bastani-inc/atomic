@@ -682,6 +682,17 @@ describe("atomic storage cleanup", () => {
 		assert.match(memory.out, /nothing to clean up/);
 	});
 
+	test("says its usage for a stray argument, and takes --dry-run for cleanup only", async () => {
+		const stray = await storage(["cleanup", "extra"]);
+		assert.equal(stray.code, 2);
+		assert.match(stray.err, /^Usage: atomic storage cleanup \[/m);
+		for (const command of ["status", "index"]) {
+			const result = await storage([command, "--dry-run"]);
+			assert.notEqual(result.code, 0, command);
+			assert.match(result.err, new RegExp(`Unknown option --dry-run for "storage ${command}"`), command);
+		}
+	});
+
 	test("exits 2 on invalid arguments", async () => {
 		assert.equal((await storage(["cleanup", "extra"])).code, 2);
 		assert.equal((await storage(["cleanup", "--force"])).code, 2);
