@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, rmSync, type Stats, statSync, writeFileSync } from "node:fs";
 import { lstat, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { setTimeout as sleepAsync } from "node:timers/promises";
 import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
+import { sleepFor } from "@bastani/atomic-timers";
 import lockfile from "proper-lockfile";
 import { CONFIG_DIR_NAMES } from "../config.js";
 import { parseJsonFileContent } from "../utils/json.ts";
@@ -308,7 +308,7 @@ async function readTrustFileUnlockedAsync(path: string): Promise<TrustFile> {
 		} catch (error) {
 			if (!isSaveGap(error)) throw error;
 			if (lastRead) return missingOrThrow(error);
-			if ((await saveInProgressAsync(path)) && performance.now() < deadline) await sleepAsync(readPollMs(deadline));
+			if ((await saveInProgressAsync(path)) && performance.now() < deadline) await sleepFor(readPollMs(deadline));
 			else lastRead = true;
 			continue;
 		}
