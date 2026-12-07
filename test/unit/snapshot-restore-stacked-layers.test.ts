@@ -608,42 +608,49 @@ describe("restoring a generation stacked from layers", () => {
 		}
 	});
 
-	test("a restore of files stages each generation byte for byte, through stacks and a restart from the base", async () => {
-		const chain = await stackedChain();
-		const { sandbox, snapshots } = chain;
-		const config = await resolveEffectiveSnapshotConfig({
-			cwd: sandbox.root,
-			agentDir: sandbox.agentDir,
+	/** The settings a restore of files reads the stacked chain with. */
+	async function restoreFilesConfig(chain: StackedChain) {
+		return await resolveEffectiveSnapshotConfig({
+			cwd: chain.sandbox.root,
+			agentDir: chain.sandbox.agentDir,
 			env: {},
-			sdk: snapshots,
+			sdk: chain.snapshots,
 			requireStorageWhenEnabled: false,
 		});
-		for (const generation of [1, 2, 3, 4, 5]) {
-			const stagingDir = join(sandbox.root, `files-${generation}`);
-			mkdirSync(stagingDir, { mode: 0o700 });
-			const staged = await stageGenerationImage({ config, chain: STACK, generation, stagingDir });
-			assert.equal(staged.generation, generation);
-			assert.ok(
-				readFileSync(staged.imagePath).equals(readFileSync(chain.images[generation - 1]!)),
-				`generation ${generation}`,
-			);
-			assert.deepEqual(
-				readdirSync(stagingDir),
-				[basename(staged.imagePath)],
-				`generation ${generation}: only the image`,
-			);
-		}
+	}
 
-		// Over snapshots.maxDiffBytes, the refusal names the diff bytes and the stored bytes, before anything is staged.
-		const tooSmall = join(sandbox.root, "files-too-small");
-		mkdirSync(tooSmall, { mode: 0o700 });
+	// On Windows a staged copy is given a disk identity of its own, which only a real VHDX file can take; this fixture's
+	// images are stand-ins.
+	test.skipIf(process.platform === "win32")(
+		"a restore of files stages each generation byte for byte, through stacks and a restart from the base",
+		async () => {
+			const chain = await stackedChain();
+			const config = await restoreFilesConfig(chain);
+			for (const generation of [1, 2, 3, 4, 5]) {
+				const stagingDir = join(chain.sandbox.root, `files-${generation}`);
+				mkdirSync(stagingDir, { mode: 0o700 });
+				const staged = await stageGenerationImage({ config, chain: STACK, generation, stagingDir });
+				assert.equal(staged.generation, generation);
+				assert.ok(
+					readFileSync(staged.imagePath).equals(readFileSync(chain.images[generation - 1]!)),
+					`generation ${generation}`,
+				);
+				assert.deepEqual(
+					readdirSync(stagingDir),
+					[basename(staged.imagePath)],
+					`generation ${generation}: only the image`,
+				);
+			}
+		},
+	);
+
+	test("a restore of files over snapshots.maxDiffBytes names the diff and stored bytes of every layer, and stages nothing", async () => {
+		const chain = await stackedChain();
+		const config = await restoreFilesConfig(chain);
+		const stagingDir = join(chain.sandbox.root, "files-too-small");
+		mkdirSync(stagingDir, { mode: 0o700 });
 		await assert.rejects(
-			stageGenerationImage({
-				config: { ...config, maxDiffBytes: 1 },
-				chain: STACK,
-				generation: 4,
-				stagingDir: tooSmall,
-			}),
+			stageGenerationImage({ config: { ...config, maxDiffBytes: 1 }, chain: STACK, generation: 4, stagingDir }),
 			(error: unknown) =>
 				isSnapshotError(error) &&
 				error.code === "image-too-large" &&
@@ -651,6 +658,6 @@ describe("restoring a generation stacked from layers", () => {
 					error.message,
 				),
 		);
-		assert.deepEqual(readdirSync(tooSmall), []);
+		assert.deepEqual(readdirSync(stagingDir), []);
 	});
 });
