@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import {
@@ -1358,8 +1358,10 @@ async function userNotices(work: () => Promise<void>): Promise<string[]> {
 const READ_FILE = "process.stdout.write(require('node:fs').readFileSync(process.argv[1], 'utf8'))";
 
 /** A worktree in the pool an earlier Atomic version restored checkouts into, under a fresh agent folder. */
-function earlierPoolWorktree(h: Harness, name = "0e2b9e19de72d07752cd4968-28"): string {
-	const agentDir = join(h.cwd, "..", `agent-${randomUUID()}`);
+function earlierPoolWorktree(name = "0e2b9e19de72d07752cd4968-28", agentSubdir = "agent"): string {
+	const root = makeTempDirectory("subagent-wake-agent-");
+	cleanups.push(() => removeTempDirectory(root));
+	const agentDir = join(root, agentSubdir);
 	vi.stubEnv("ATOMIC_CODING_AGENT_DIR", agentDir);
 	const folder = join(agentDir, "worktree-snapshots", "worktrees", name);
 	mkdirSync(folder, { recursive: true });
@@ -1371,7 +1373,7 @@ test("an edit a woken child makes after an earlier version restored its checkout
 	const record = await releasedChild(h, "wake-earlier-restore");
 	// Atomic before 0.11.0 recorded, with a child launched in a session it had restored elsewhere, a restore of the
 	// child's checkout into a worktree of its pool. That worktree is still on disk.
-	const restoredInto = earlierPoolWorktree(h);
+	const restoredInto = earlierPoolWorktree();
 	await appendRecord(h, { ...record, worktreeRootMappings: [restoreOf(h.cwd, restoredInto)] });
 	const edited = join(h.cwd, "edit-after-resume.txt");
 	const bytes = "line one\nline two: ' \" é\n";
@@ -1398,7 +1400,7 @@ test("an edit a woken child makes after an earlier version restored its checkout
 	assert.equal(h.runs.at(-1)?.options.cwd, record.cwd, "the child continues where its record says it worked");
 	assert.deepEqual(h.runs.at(-1)?.scope, []);
 	assert.deepEqual(notices, [
-		`atomic-subagents: an earlier Atomic version restored the checkout ${JSON.stringify(h.cwd)} of Background subagent \`${record.intercomTarget}\` (worker) into ${JSON.stringify(restoredInto)}, and sent the subagent's file edits under that checkout there. It now edits the checkout itself; anything it wrote before is still in ${JSON.stringify(restoredInto)}. Compare the two with: git -C '${restoredInto}' status`,
+		`atomic-subagents: an earlier Atomic version restored the checkout ${JSON.stringify(h.cwd)} of Background subagent \`${record.intercomTarget}\` (worker) into ${JSON.stringify(restoredInto)}, and sent the subagent's file edits under that checkout there. It now edits the checkout itself; anything it wrote before is still in ${JSON.stringify(restoredInto)}. Inspect it with: git -C '${restoredInto}' status`,
 	]);
 });
 
@@ -1416,14 +1418,16 @@ test("a woken child whose record holds no restores is woken as before, with no n
 	assert.deepEqual(notices, []);
 });
 
-test("a woken child names only well-formed earlier restores into its machine's pool that are still there, never a link", async () => {
+test("a woken child names only well-formed earlier restores into its machine's pool that are still there, once each and never through a link", async () => {
 	const h = harness();
 	const record = await releasedChild(h, "wake-damaged");
-	const kept = earlierPoolWorktree(h, "d07f8c3f0a49dbc7a0e72d62-5");
+	const kept = earlierPoolWorktree("d07f8c3f0a49dbc7a0e72d62-5");
 	const pool = dirname(kept);
 	const gone = join(pool, "d07f8c3f0a49dbc7a0e72d62-6");
+	const outsideRoot = makeTempDirectory("subagent-wake-outside-");
+	cleanups.push(() => removeTempDirectory(outsideRoot));
 	// A folder that exists but is not in the pool, and a link in the pool, are never looked at as earlier restores.
-	const outside = join(h.cwd, "..", `outside-${randomUUID()}`, "d07f8c3f0a49dbc7a0e72d62-8");
+	const outside = join(outsideRoot, "d07f8c3f0a49dbc7a0e72d62-8");
 	mkdirSync(outside, { recursive: true });
 	const linked = join(pool, "d07f8c3f0a49dbc7a0e72d62-7");
 	symlinkSync(outside, linked, "junction");
@@ -1435,6 +1439,10 @@ test("a woken child names only well-formed earlier restores into its machine's p
 	const { to: _d, ...withoutTo } = restoreOf("/g", "/h");
 	const damaged = [
 		restoreOf("/node-a/repo", kept),
+		restoreOf("/node-a/repo-duplicate", kept),
+		restoreOf("/node-a/repo-real-duplicate", realpathSync(kept)),
+		restoreOf("/node-a/relative", "d07f8c3f0a49dbc7a0e72d62-5"),
+		restoreOf("/node-a/unc", "\\\\example\\share\\d07f8c3f0a49dbc7a0e72d62-5"),
 		restoreOf("/node-a/gone", gone),
 		restoreOf("/node-a/outside", outside),
 		restoreOf("/node-a/linked", linked),
@@ -1456,6 +1464,94 @@ test("a woken child names only well-formed earlier restores into its machine's p
 	assert.equal(notices.length, 1, notices.join("\n"));
 	assert.ok(notices[0]?.includes(`restored the checkout "/node-a/repo" of`), notices[0]);
 	assert.ok(notices[0]?.includes(`into ${JSON.stringify(kept)},`), notices[0]);
+});
+
+test("a woken child skips earlier-restore notices when the worktree pool itself is a link", async () => {
+	const h = harness();
+	const record = await releasedChild(h, "wake-linked-pool");
+	const root = makeTempDirectory("subagent-wake-linked-pool-");
+	cleanups.push(() => removeTempDirectory(root));
+	const realTarget = join(root, "real-pool");
+	const entry = join(realTarget, "0e2b9e19de72d07752cd4968-28");
+	mkdirSync(entry, { recursive: true });
+	const agentDir = join(root, "agent");
+	const snapshotsDir = join(agentDir, "worktree-snapshots");
+	mkdirSync(snapshotsDir, { recursive: true });
+	const linkedPool = join(snapshotsDir, "worktrees");
+	symlinkSync(realTarget, linkedPool, "junction");
+	vi.stubEnv("ATOMIC_CODING_AGENT_DIR", agentDir);
+	await appendRecord(h, {
+		...record,
+		worktreeRootMappings: [restoreOf(h.cwd, join(linkedPool, "0e2b9e19de72d07752cd4968-28"))],
+	});
+
+	const notices = await userNotices(async () => {
+		await restored(h, record.childId, MESSAGE_WAKE);
+	});
+
+	assert.deepEqual(h.runs.at(-1)?.scope, []);
+	assert.deepEqual(notices, []);
+});
+
+test("an earlier-restore warning escapes control and bidi characters, quotes quotes for this platform, and omits unsafe commands", async () => {
+	const unsafePattern = /[\p{Cc}\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
+	{
+		const h = harness();
+		const record = await releasedChild(h, "wake-quotes");
+		const quotedFolder = earlierPoolWorktree("0e2b9e19de72d07752cd4968-29", "agent it's \u2018\u2019\u201a\u201b");
+		await appendRecord(h, {
+			...record,
+			intercomTarget: `${record.intercomTarget}\u009b31m\n\u202e`,
+			worktreeRootMappings: [restoreOf("/repo\u001b[31m\u009b32m\u007f\u2028\u2029\u202e", quotedFolder)],
+		});
+
+		const notices = await userNotices(async () => {
+			await restored(h, record.childId, MESSAGE_WAKE);
+		});
+
+		assert.equal(notices.length, 1, notices.join("\n"));
+		const line = notices[0]!;
+		assert.equal(unsafePattern.test(line), false, line);
+		assert.ok(line.includes('"/repo\\u001b[31m\\u009b32m\\u007f\\u2028\\u2029\\u202e"'), line);
+		assert.ok(line.includes("\\u009b31m\\u000a\\u202e"), line);
+		const commandMarker = "Inspect it with: git -C ";
+		const markerAt = line.indexOf(commandMarker);
+		assert.ok(markerAt !== -1, line);
+		assert.ok(line.endsWith(" status"), line);
+		const word = line.slice(markerAt + commandMarker.length, -" status".length);
+		if (process.platform === "win32") {
+			assert.ok(
+				word.endsWith(
+					"agent it''s \u2018\u2018\u2019\u2019\u201a\u201a\u201b\u201b\\worktree-snapshots\\worktrees\\0e2b9e19de72d07752cd4968-29'",
+				),
+				word,
+			);
+		} else {
+			assert.ok(
+				word.endsWith(
+					"agent it'\\''s \u2018\u2019\u201a\u201b/worktree-snapshots/worktrees/0e2b9e19de72d07752cd4968-29'",
+				),
+				word,
+			);
+			const roundTripped = execFileSync("/bin/sh", ["-c", `printf %s ${word}`], { encoding: "utf8" });
+			assert.equal(roundTripped, quotedFolder);
+		}
+	}
+	{
+		const h = harness();
+		const record = await releasedChild(h, "wake-unsafe-folder");
+		const unsafeFolder = earlierPoolWorktree("0e2b9e19de72d07752cd4968-30", "agent\u202edir");
+		await appendRecord(h, { ...record, worktreeRootMappings: [restoreOf(h.cwd, unsafeFolder)] });
+
+		const notices = await userNotices(async () => {
+			await restored(h, record.childId, MESSAGE_WAKE);
+		});
+
+		assert.equal(notices.length, 1, notices.join("\n"));
+		const line = notices[0]!;
+		assert.equal(unsafePattern.test(line), false, line);
+		assert.equal(line.includes("git -C"), false, line);
+	}
 });
 
 test("a woken child whose record holds something other than a list of restores is woken in place, with no notice", async () => {
