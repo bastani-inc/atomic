@@ -515,6 +515,40 @@ describe("fetching the base a host expects", () => {
 	);
 
 	test.skipIf(!canPlaceFetchedBase || runsAsRoot)(
+		"refuses an output folder it may not look inside without claiming anything is there, and writes nothing",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
+			const { base } = await published(sandbox);
+			const sealed = join(realpathSync(sandbox.root), "sealed");
+			mkdirSync(sealed);
+			chmodSync(sealed, 0o600);
+			const output = join(sealed, "b.img");
+			const refusal = `Atomic may not look inside "${sealed}" to see whether "b.img" is there, so Atomic can't place a fetched base in "${sealed}" and vouch for it. Give yourself search permission on it (\`chmod u+x -- '${sealed}'\`), or use another folder.`;
+			try {
+				await assert.rejects(
+					fetchSnapshotBase({
+						...settings(sandbox),
+						output,
+						expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+					}),
+					(error) =>
+						isSnapshotError(error) &&
+						error.code === "invalid-setting" &&
+						error.retryable === false &&
+						error.message === refusal,
+				);
+				assert.deepEqual(await hostFetch(sandbox, base, output), {
+					code: 1,
+					err: [`Error (invalid-setting): ${refusal}`],
+				});
+			} finally {
+				chmodSync(sealed, 0o755);
+			}
+			assert.deepEqual(readdirSync(sealed), []);
+		},
+	);
+
+	test.skipIf(!canPlaceFetchedBase || runsAsRoot)(
 		"reports any other error on the way to the output folder as it is",
 		async () => {
 			const sandbox = createSnapshotSandbox("atomic-host-fetch-");

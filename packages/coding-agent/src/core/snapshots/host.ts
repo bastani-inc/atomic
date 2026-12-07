@@ -475,8 +475,23 @@ async function holdsExactReadOnlyBase(
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
 		if (code === "ENOENT") return false;
-		// Something is there that Atomic may not read, or a link it doesn't follow: it can't be checked, and it stays.
-		if (code === "ELOOP" || code === "EACCES" || code === "EPERM") throw unreadableOutput(output, base);
+		// A link Atomic doesn't follow: something is there, and it stays.
+		if (code === "ELOOP") throw unreadableOutput(output, base);
+		if (code === "EACCES" || code === "EPERM") {
+			// Refused to open: either a file is there that Atomic may not read, or the folder doesn't let Atomic look in it,
+			// and then nothing says whether anything is there at all.
+			const there = await lstat(output).then(
+				() => true,
+				(lookError: NodeJS.ErrnoException) =>
+					lookError.code === "EACCES" || lookError.code === "EPERM" ? undefined : Promise.reject(error),
+			);
+			if (there) throw unreadableOutput(output, base);
+			throw unsafeFetchFolder(
+				dirname(output),
+				`Atomic may not look inside "${dirname(output)}" to see whether "${basename(output)}" is there`,
+				`Give yourself search permission on it (\`chmod u+x -- ${shellWord(dirname(output))}\`), or use another folder`,
+			);
+		}
 		throw error;
 	}
 	try {
