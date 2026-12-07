@@ -165,6 +165,16 @@ describe("a generation of a chain that has no snapshots", () => {
 				"Generation 99",
 				() => forkSnapshot({ ...machineIn(root, store, "d"), fromChain: "empty", generation: 99, chain: "c2" }),
 			],
+			[
+				'Snapshot "snap-missing"',
+				() =>
+					forkSnapshot({
+						...machineIn(root, store, "f"),
+						fromChain: "empty",
+						snapshotId: "snap-missing",
+						chain: "c3",
+					}),
+			],
 		];
 		for (const [label, run] of refusals) {
 			await assert.rejects(run, (error: unknown) => {

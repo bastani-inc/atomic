@@ -108,6 +108,23 @@ describe("forking a stored generation", () => {
 		assert.equal(byId.restored?.status, "restored");
 	});
 
+	test("restores the fork into a folder even with snapshots turned off in settings, and reports how long it took", async () => {
+		const env = await twoGenerations();
+		const before = performance.now();
+		const forked = await forkSnapshot({
+			fromChain: SOURCE,
+			chain: "restored-while-off",
+			into: env.sandbox.mount("off"),
+			...env.common,
+			snapshots: { ...env.snapshots, on: false },
+		});
+		const took = performance.now() - before;
+		assert.equal(forked.restored?.status, "restored", JSON.stringify(forked.restored));
+		if (forked.restored?.status !== "restored") return;
+		assert.deepEqual(readImageSlice(forked.restored.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xa2));
+		assert.ok(forked.ms >= 0 && forked.ms <= Math.ceil(took), `${forked.ms} ms of ${took}`);
+	});
+
 	test("mints a chain name when none is given", async () => {
 		const env = await twoGenerations();
 		const forked = await forkSnapshot({
@@ -160,7 +177,12 @@ describe("forking a stored generation", () => {
 				...env.common,
 				snapshots: { ...env.snapshots, storage: undefined },
 			}),
-			(error) => isSnapshotError(error) && error.code === "no-storage",
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "no-storage" &&
+				error.message.startsWith(
+					"Snapshots are turned on by the SDK option snapshots.on, but no snapshot storage is set, so no snapshots are being saved (no-storage).",
+				),
 		);
 		await assert.rejects(
 			forkSnapshot({
@@ -169,7 +191,12 @@ describe("forking a stored generation", () => {
 				fromSnapshots: { ...env.snapshots, storage: undefined },
 				...env.common,
 			}),
-			(error) => isSnapshotError(error) && error.code === "no-storage",
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "no-storage" &&
+				error.message.startsWith(
+					"Snapshots are turned on by the SDK option snapshots.on, but no snapshot storage is set, so no snapshots are being saved (no-storage).",
+				),
 		);
 	});
 
@@ -345,6 +372,23 @@ describe("forking local worktree edits", () => {
 		});
 		assert.deepEqual(forked.forkedFrom, { chain: "local", generation: 0, snapshotId: "" });
 		assert.equal(forked.generation, 1);
+	});
+
+	test("saves even with snapshots turned off in settings, and reports how long it took", async () => {
+		const env = await twoGenerations();
+		writeImageBlock(env.imageA, BLOCK * 8, 0xb8);
+		const before = performance.now();
+		const forked = await forkSnapshot({
+			newChain: true,
+			cwd: env.mountA,
+			chain: "while-off",
+			...env.common,
+			snapshots: { ...env.snapshots, on: false },
+		});
+		const took = performance.now() - before;
+		assert.equal(forked.chain, "while-off");
+		assert.equal(forked.generation, 1);
+		assert.ok(forked.ms >= 0 && forked.ms <= Math.ceil(took), `${forked.ms} ms of ${took}`);
 	});
 
 	test("passes on the reason a local fork could not be saved", async () => {
