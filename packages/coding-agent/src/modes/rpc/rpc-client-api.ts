@@ -303,9 +303,11 @@ export abstract class RpcClientApi {
 		return this.data(
 			await this.request({
 				type: "rollback_snapshot",
-				...(options.generation === undefined
-					? { snapshotId: options.snapshotId }
-					: { generation: options.generation }),
+				// Both fields go as given: the RPC process refuses a target that isn't exactly one well-typed one.
+				...({
+					generation: options.generation,
+					snapshotId: options.snapshotId,
+				} as import("../../core/snapshots/types.js").SnapshotRollbackTarget),
 				...(options.chain === undefined ? {} : { chain: options.chain }),
 			}),
 		);

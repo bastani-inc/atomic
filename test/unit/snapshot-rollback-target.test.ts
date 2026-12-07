@@ -1,6 +1,30 @@
 import assert from "node:assert/strict";
 import { isSnapshotError, rollbackSnapshot } from "@bastani/atomic";
 import { test } from "vitest";
+import { RpcClientApi, type RpcCommandBody } from "../../packages/coding-agent/src/modes/rpc/rpc-client-api.ts";
+import type { RpcResponse } from "../../packages/coding-agent/src/modes/rpc/rpc-types.ts";
+
+/** An RPC client that records the commands it would send, so a test sees exactly what goes on the wire. */
+class RecordingClient extends RpcClientApi {
+	readonly sent: RpcCommandBody[] = [];
+	protected async request(command: RpcCommandBody): Promise<RpcResponse> {
+		this.sent.push(JSON.parse(JSON.stringify(command)));
+		return { type: "response", command: "rollback_snapshot", success: false, error: "recorded" };
+	}
+	protected data<T>(response: RpcResponse): T {
+		return response as T;
+	}
+}
+
+test("the RPC client sends a rollback's target as given, so the RPC process refuses an ambiguous one", async () => {
+	const client = new RecordingClient();
+	await client.rollbackSnapshot({ generation: 1, snapshotId: "snap-1" } as never);
+	await client.rollbackSnapshot({ snapshotId: "snap-2", chain: "c" });
+	assert.deepEqual(client.sent, [
+		{ type: "rollback_snapshot", generation: 1, snapshotId: "snap-1" },
+		{ type: "rollback_snapshot", snapshotId: "snap-2", chain: "c" },
+	]);
+});
 
 /** Targets an untyped caller (RPC, JavaScript) can send: none names exactly one well-typed generation. */
 const MALFORMED_TARGETS: readonly Record<string, unknown>[] = [
