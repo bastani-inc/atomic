@@ -188,6 +188,42 @@ impl Actor {
 			Ok(None)
 		}
 	}
+	pub(in crate::task_supervisor) fn spool_provenance(
+		&self,
+		task: &TaskLease,
+	) -> Door<Option<SpoolProvenance>> {
+		let command = self.command_resource(task)?;
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::MetadataExt;
+			let mut store = command.output.lock().unwrap();
+			if !store.spilled
+				&& !command.finished.load(Ordering::Acquire)
+				&& command.background.load(Ordering::Acquire)
+			{
+				store.background();
+			}
+			let Some(file) = store.file.as_ref() else {
+				return Ok(None);
+			};
+			let Ok(meta) = file.metadata() else {
+				return Ok(None);
+			};
+			let Some(name) = store.path.file_name().and_then(|value| value.to_str()) else {
+				return Ok(None);
+			};
+			Ok(Some(SpoolProvenance {
+				spool_file: name.to_string().into(),
+				spool_dev: meta.dev().to_string().into(),
+				spool_ino: meta.ino().to_string().into(),
+			}))
+		}
+		#[cfg(not(unix))]
+		{
+			let _ = command;
+			Ok(None)
+		}
+	}
 	pub(super) fn command_resource(&self, task: &TaskLease) -> Door<Arc<CommandTask>> {
 		let state = self.state.lock().unwrap();
 		let (oi, ti) = state.known_task(self.id, &task.cap)?;

@@ -188,7 +188,7 @@ async function appendDisplayCardOccurrence(
 				card.display,
 				card.details,
 				true,
-				delivery === undefined ? undefined : { delivery },
+				delivery === undefined ? undefined : { delivery, sessionId: manager.getSessionId() },
 				admitted.stageAdmissionKey,
 			);
 		} catch (error) {
@@ -265,7 +265,7 @@ async function appendDurableDisplayCards(
 					display: card.display,
 					details: card.details,
 					excludeFromContext: true,
-					protectedReconciliation: { delivery },
+					protectedReconciliation: { delivery, sessionId: manager.getSessionId() },
 					...(keyOf(message) === undefined ? {} : { stageAdmissionKey: keyOf(message) }),
 				})),
 			);
@@ -345,8 +345,16 @@ function protectedDelivery(marker: unknown): ProtectedDelivery | undefined {
 	return delivery === "steer" || delivery === "followUp" ? delivery : undefined;
 }
 
+function protectedSessionId(marker: unknown): string | undefined {
+	if (marker === null || typeof marker !== "object") return undefined;
+	const sessionId = (marker as { sessionId?: unknown }).sessionId;
+	return typeof sessionId === "string" && sessionId.length > 0 ? sessionId : undefined;
+}
+
 /** Durable card intents with neither a persisted hidden completion nor a scheduled one. */
 export function pendingProtectedStreamingCustomMessages(session: AgentSession): PendingRecoveryDelivery[] {
+	const ownSessionId = session.sessionManager.getSessionId();
+	const isForkedSession = session.sessionManager.getHeader()?.parentSessionId !== undefined;
 	const branch = session.sessionManager.getBranch();
 	// A resumed window can keep a reconciled card for another reason without its reconciliation (#6168).
 	const completed = new Set([
@@ -368,6 +376,9 @@ export function pendingProtectedStreamingCustomMessages(session: AgentSession): 
 		if (entry.type !== "custom_message") continue;
 		const delivery = protectedDelivery(entry.protectedReconciliation);
 		if (delivery === undefined || completed.has(entry.id) || scheduled.has(entry.id)) continue;
+		const originSessionId = protectedSessionId(entry.protectedReconciliation);
+		if (originSessionId !== undefined && originSessionId !== ownSessionId) continue;
+		if (isForkedSession && originSessionId === undefined) continue;
 		pending.push({
 			entryId: entry.id,
 			customType: entry.customType,

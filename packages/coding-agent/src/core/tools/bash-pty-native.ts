@@ -192,7 +192,7 @@ export async function waitForSupervisedCommand(
 		const queued = observed.value.kind === "yielded" ? context.supervisor.commandSlotPlace(task) : undefined;
 		// A command its timeout stopped did not finish: the wait that sees it reports an error (#4639).
 		const timedOut = terminal?.kind === "cancelled" && terminal.cause === "execution-timeout";
-		return {
+		const toolResult = {
 			...(timedOut ? { isError: true } : {}),
 			content: [
 				{
@@ -219,6 +219,10 @@ export async function waitForSupervisedCommand(
 					: {}),
 			},
 		};
+		if (observed.value.kind === "settled") {
+			Object.assign(toolResult, { [Symbol.for("atomic.tool-result.returned-settlements.v1")]: [id] });
+		}
+		return toolResult;
 	} finally {
 		signal?.removeEventListener("abort", abort);
 		await output.closeTempFile();

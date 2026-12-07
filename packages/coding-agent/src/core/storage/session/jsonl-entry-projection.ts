@@ -25,6 +25,7 @@ const present: Spec = { kind: "present" };
 const object = (keys: Record<string, Spec>, rest: Spec = skip): Spec => ({ kind: "object", keys, rest });
 const every = (item: Spec, test: (value: unknown) => boolean): Spec => ({ kind: "every", item, test });
 const strings = every(leaf, (value) => typeof value === "string");
+const exactStrings: Spec = { kind: "array", item: exact };
 const protocolMessage = object({ id: exact, replyTo: exact, expectsReply: exact });
 
 // Every field of every entry type that entry-structure.ts, validation.ts and the fold in session-resume.ts read.
@@ -70,7 +71,11 @@ const ENTRY = object({
 		message: protocolMessage,
 		historyOnly: exact,
 		completionId: exact,
-		completionIds: { kind: "array", item: exact },
+		completionIds: exactStrings,
+		omittedIds: exactStrings,
+		omittedThroughSeq: exact,
+		omittedExcludedIds: exactStrings,
+		recipientSessionId: exact,
 	}),
 	promptVersion: exact,
 	deletedTargets: leaf,
@@ -80,6 +85,10 @@ const ENTRY = object({
 	data: object(
 		{
 			completionId: exact,
+			completionIds: exactStrings,
+			token: exact,
+			event: exact,
+			attemptKind: exact,
 			hash: leaf,
 			ownerId: exact,
 			taskId: exact,

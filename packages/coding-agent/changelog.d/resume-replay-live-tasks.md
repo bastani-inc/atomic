@@ -1,0 +1,5 @@
+### Fixed
+
+- Resuming a session after a crash or restart no longer replays completed foreground shells or floods the transcript with one card per historical completion. Genuinely new undelivered completions for the resumed session are batched into a single summary message that doesn't start a turn on its own, bounded to the newest 10 items within 24 hours (with older items summarized in one line pointing to `/tasks`), child-launched shell notices stay scoped to their child session, and a stalled child store can't delay the parent's resume summary.
+- Resuming a session no longer automatically re-runs interrupted shells or detached tool calls; interrupted calls receive a single interrupted-by-restart result so the agent can decide what to restart. If Atomic crashes again during or shortly after restoring background subagents, the next start leaves them paused until you resume them.
+- Forked sessions no longer inherit pending task notices from the source session, and resumed sessions keep child session records, compacted interrupted-command fallbacks, and interrupted shell output files scoped to the session that owns them.

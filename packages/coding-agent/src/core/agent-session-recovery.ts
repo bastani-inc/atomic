@@ -7,8 +7,9 @@ import {
 } from "./agent-session-persistent-custom-messages.ts";
 import type { SessionRecoveryReport } from "./agent-session-types.js";
 import type { SessionRecoveryReason } from "./extensions/index.js";
+import { beginSessionRecoveryLifecycle } from "./session-crash-loop.ts";
 import { assertSessionOpen, sessionGenerationClosing, trackSessionWork } from "./session-lifecycle-work.ts";
-import { pendingTaskCompletionIntents } from "./tasks/completion.js";
+import { hasOwnPendingTaskCompletionIntents, pendingTaskCompletionIntents } from "./tasks/completion.js";
 import { timeStep } from "./timings.ts";
 
 export const SESSION_RECOVERY_NOTICE_TYPE = "session-recovery-notice";
@@ -109,6 +110,28 @@ function isClosing(session: AgentSession): boolean {
 	return session._disposed || sessionGenerationClosing.has(session);
 }
 
+/**
+ * Whether this session has interrupted child subagents of its own that recovery may relaunch or wake.
+ * Used to bind the crash-loop lifecycle marker BEFORE either restore hook runs.
+ */
+function hasInterruptedSubagentWork(session: AgentSession): boolean {
+	const ownSessionId = session.sessionManager.getSessionId();
+	const latestByChild = new Map<string, { state?: unknown; terminalStatus?: unknown }>();
+	for (const entry of session.sessionManager.getEntries()) {
+		if (entry.type !== "custom" || entry.customType !== "subagent-child") continue;
+		const data = entry.data as
+			| { childId?: unknown; owner?: { sessionId?: unknown }; state?: unknown; terminalStatus?: unknown }
+			| undefined;
+		if (typeof data?.childId !== "string") continue;
+		if (data.owner?.sessionId !== ownSessionId) continue;
+		latestByChild.set(data.childId, { state: data.state, terminalStatus: data.terminalStatus });
+	}
+	for (const record of latestByChild.values()) {
+		if (record.state === "running" || record.terminalStatus === "released") return true;
+	}
+	return false;
+}
+
 function runRestartRestorePhase(
 	session: AgentSession,
 	phases: SessionRestorePhases,
@@ -117,6 +140,10 @@ function runRestartRestorePhase(
 	if (phases.restart === undefined) {
 		phases.restart = (async () => {
 			await session._waitForExtensionStart();
+			if (isClosing(session)) return [];
+			await beginSessionRecoveryLifecycle(session.sessionManager, {
+				hasRecoveryWork: hasInterruptedSubagentWork(session),
+			});
 			if (isClosing(session)) return [];
 			const restored = await session.extensionRunner.emitSessionRecovery({
 				type: "session_recovery_restore",
@@ -140,6 +167,10 @@ function runFullRestorePhase(
 			// Serialize behind any in-flight restart-only restore so extensions that restore once per session
 			// finish before full recovery runs extensions (such as Intercom) that skipped `engineRestart: true`.
 			if (phases.restart !== undefined) await phases.restart.catch(() => undefined);
+			if (isClosing(session)) return [];
+			await beginSessionRecoveryLifecycle(session.sessionManager, {
+				hasRecoveryWork: hasInterruptedSubagentWork(session),
+			});
 			if (isClosing(session)) return [];
 			const restored = await timeStep("subagent restore", "resume", () =>
 				session.extensionRunner.emitSessionRecovery({
@@ -195,8 +226,10 @@ async function recover(session: AgentSession, reason: SessionRecoveryReason): Pr
 
 	if (!isClosing(session) && pendingTaskCompletionIntents(session.sessionManager).length > 0) {
 		session.getAgentTaskHost();
-		session._taskCompletionOutbox?.adoptSavedIntents();
-		report.completions = (await session._taskCompletionOutbox?.flushRestored()) ?? 0;
+		if (hasOwnPendingTaskCompletionIntents(session.sessionManager)) {
+			session._taskCompletionOutbox?.adoptSavedIntents();
+			report.completions = (await session._taskCompletionOutbox?.flushRestored()) ?? 0;
+		}
 	}
 
 	if (replay.length === 0 || isClosing(session)) return report;

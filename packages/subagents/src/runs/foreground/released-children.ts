@@ -43,6 +43,7 @@ import {
 	holdsToolResultFor,
 	observeChildRecordFailure,
 	recordSubagentChildHeldToolResults,
+	recordSubagentChildStop,
 	SUBAGENT_CHILD_GONE_STATUS,
 	SUBAGENT_CHILD_RELEASED_STATUS,
 	type SubagentChildRecord,
@@ -173,7 +174,9 @@ export function reportInterruptedStillRunningCalls(
 	dispatcher: AgentWakeDispatcher,
 	ownerSessionId: string,
 	records: readonly SubagentChildRecord[],
+	options?: { readonly crashLoopTripped?: boolean },
 ): void {
+	const crashLoopTripped = options?.crashLoopTripped === true;
 	for (const record of records) {
 		if (!record.stillRunning?.length) continue;
 		// Read from the calls the hold actually reports, in its own read of the child's latest record.
@@ -189,6 +192,7 @@ export function reportInterruptedStillRunningCalls(
 			},
 		)
 			.then((held) => {
+				if (crashLoopTripped) return;
 				// A child released by an earlier process is woken as it always is, which hands these over too.
 				if (held === undefined || releasedByEarlierProcess(held)) return;
 				if (held.state === "terminal" && !reportsOtherThanQuestions) return;
@@ -215,20 +219,51 @@ export function wakeReleasedChildrenOfEarlierProcess(
 	dispatcher: AgentWakeDispatcher,
 	ownerSessionId: string,
 	records: readonly SubagentChildRecord[],
+	options?: {
+		readonly atomic?: Parameters<typeof recordSubagentChildHeldToolResults>[0];
+		readonly crashLoopTripped?: boolean;
+	},
 ): void {
+	const crashLoopTripped = options?.crashLoopTripped === true;
 	for (const record of records) {
 		const wakeKey = subagentWakeKey(ownerSessionId, record.childId);
-		scheduleReleasedReplyTimeouts(
-			dispatcher,
-			wakeKey,
-			(record.waitingOn ?? []).filter((call) => !holdsResultOf(record, call)),
-		);
+		if (!crashLoopTripped) {
+			scheduleReleasedReplyTimeouts(
+				dispatcher,
+				wakeKey,
+				(record.waitingOn ?? []).filter((call) => !holdsResultOf(record, call)),
+			);
+		}
 		if (!releasedByEarlierProcess(record)) continue;
-		if (needsRedispatch(record))
-			void dispatcher
-				.deliver(wakeKey, { id: `${REDISPATCH_WAKE_PREFIX}${SUBAGENT_OWNER_GENERATION}`, kind: "tool-result" })
-				.catch((error) => dispatcher.reportUnobservedFailure(error));
-		else if (waitsOnHeldResult(record))
+		if (needsRedispatch(record)) {
+			const interruptedCalls = (record.waitingOn ?? []).filter(
+				(call) => call.replyWait === undefined && !holdsResultOf(record, call),
+			);
+			const results = interruptedCalls.map((call) => interruptedStillRunningResult(call));
+			if (crashLoopTripped) {
+				if (options?.atomic !== undefined && results.length > 0) {
+					void recordSubagentChildHeldToolResults(options.atomic, ownerSessionId, record.childId, results)
+						.then(() => recordSubagentChildStop(options.atomic!, record, "paused"))
+						.catch((error: Error) =>
+							observeChildRecordFailure(ownerSessionId, wakeFailureOf(error, record.childId)),
+						);
+				}
+				continue;
+			}
+			// Never auto-rerun shells or detached tool calls after a restart: deliver each interrupted call
+			// exactly one interrupted-by-restart tool result so the subagent conversation continues cleanly.
+			for (const toolResult of results) {
+				void dispatcher
+					.deliver(wakeKey, {
+						id: `interrupted-restart:${SUBAGENT_OWNER_GENERATION}:${toolResult.toolCallId}`,
+						kind: "tool-result",
+						toolResult,
+					})
+					.catch((error) => dispatcher.reportUnobservedFailure(error));
+			}
+			continue;
+		}
+		if (waitsOnHeldResult(record) && !crashLoopTripped)
 			wakeReleasedChildWithHeldResults(dispatcher, wakeKey, SUBAGENT_OWNER_GENERATION);
 	}
 }

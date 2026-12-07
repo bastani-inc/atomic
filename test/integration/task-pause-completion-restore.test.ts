@@ -22,11 +22,12 @@ function intentOf(manager: SessionManager, taskId: string): TaskCompletionEnvelo
 /** Replay one unacknowledged intent in a new process's session, as recovery after a restart does. */
 async function replayedNotice(intent: object): Promise<string> {
 	const manager = SessionManager.inMemory();
-	// The earlier process's owner and task are gone; only the saved intent remains.
+	// The earlier process's owner and task are gone; only the saved intent for this session remains.
 	await manager.appendCustomEntry("task-completion-intent", {
 		...intent,
 		ownerId: "previous-owner",
 		taskId: "previous-task",
+		recipientSessionId: manager.getSessionId(),
 	});
 	const harness: Harness = await createHarness({ sessionManager: manager });
 	harness.setResponses(Array.from({ length: 3 }, () => fauxAssistantMessage("saw notice")));

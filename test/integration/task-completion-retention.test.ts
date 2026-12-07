@@ -254,7 +254,8 @@ test.runIf(process.platform !== "win32")(
 			assert.ok(settled.ok && settled.value.kind === "settled");
 			assert.equal((await supervisor.waitForTask(background.task, DELIVERY_TIMEOUT_MS)).ok, true);
 			finishAgents(after, AGENTS / 2);
-			await delivered(harness, AGENTS + 2);
+			// Foreground shells never record completion intents/acks; only AGENTS + background shell ack.
+			await delivered(harness, AGENTS + 1);
 			const byTask = cards(harness);
 			assert.equal(
 				byTask.has(foreground.id),

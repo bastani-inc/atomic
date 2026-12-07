@@ -35,6 +35,7 @@ import { ensureRetryPromise, rateLimitGuidance, retryIsCurrent } from "./agent-s
 import { disposeShellStartupFiles } from "./agent-session-shell-startup.ts";
 import { recordExplicitToolDeactivations, recordToolOrigins } from "./agent-session-state.ts";
 import { deliverHeldOwnTaskCompletions } from "./agent-session-tasks.js";
+import { takeReturnedCompletionIds } from "./agent-session-tool-hooks.ts";
 import {
 	consumeQueuedPreRequestMessage,
 	deferTurnPublicNotification,
@@ -583,6 +584,16 @@ export async function _processAgentEvent(
 						entryId = stagedSystem.entryId;
 					}
 				} else {
+					if (messageToSave.role === "toolResult") {
+						const returnedCompletionIds = takeReturnedCompletionIds(this, messageToSave.toolCallId);
+						if (returnedCompletionIds !== undefined && returnedCompletionIds.length > 0) {
+							const ownSessionId = this.sessionManager.getSessionId();
+							this.sessionManager.appendWithMessage(messageToSave, () => ({
+								customType: "atomic.returned-completions",
+								data: { sessionId: ownSessionId, completionIds: [...returnedCompletionIds] },
+							}));
+						}
+					}
 					entryId = await this.sessionManager.appendMessage(
 						messageToSave,
 						queuedMessageId === undefined ? undefined : { queuedMessageId },

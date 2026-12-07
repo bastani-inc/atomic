@@ -2512,6 +2512,17 @@ export class TaskSupervisor {
 		);
 		return settled.ok ? settled.value : undefined;
 	}
+	/**
+	 * Returns the exact basename and kernel `(dev, ino)` directly from this Unix background command's own output spool
+	 * handle (initializing the private spool file if not yet spilled); returns `undefined` on Windows, for non-command
+	 * tasks, or after settlement releases the file handle.
+	 */
+	taskSpoolProvenance(
+		task: TaskLease,
+	): { readonly spoolFile: string; readonly spoolDev: string; readonly spoolIno: string } | undefined {
+		const result = this.#native.taskSpoolProvenance(this.#task(task).native);
+		return result.ok && result.value !== null ? result.value : undefined;
+	}
 	async waitForTask(
 		task: TaskLease,
 		budgetMs?: number,

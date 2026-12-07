@@ -7,6 +7,7 @@ import {
 	mkdtempSync,
 	readdirSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	utimesSync,
 	writeFileSync,
@@ -96,19 +97,55 @@ async function session(): Promise<SessionManager> {
 
 describe("a background command whose process ends before it settles (#7111)", () => {
 	test("gets one notice in the next process, interrupted by a restart, and none after that", async () => {
-		const manager = await session();
-		const first = processOutbox(manager, earlier);
-		await first.outbox.saveInterruptedFallback(OWNER, TASK, { title: "npm run dev", launchedBy: "subagent-1" });
-		// The process ends here, the command with it.
+		const store = new MemorySessionStore();
+		const manager = await SessionManager.create(store, process.cwd());
+		const child = await SessionManager.create(store, process.cwd());
+		const childId = child.getSessionId();
+		const first = new TaskCompletionOutbox(
+			manager,
+			() => true,
+			async () => undefined,
+			() => {},
+			() => true,
+			() => {},
+			{ launcher: earlier, childRecords: () => child },
+		);
+		await first.saveInterruptedFallback(OWNER, TASK, { title: "npm run dev" });
+		await first.saveInterruptedFallback(OWNER, "task-1-0-4" as TaskId, {
+			title: "child server",
+			launchedBy: childId,
+		});
+		// The process ends here, both commands with it.
 
-		const next = processOutbox(manager, later);
-		await next.outbox.flushRestored();
-		assert.equal(next.admitted.length, 1);
-		const [notice] = next.admitted;
-		assert.equal(notice!.interruptedByRestart, true);
-		assert.equal(notice!.title, "npm run dev");
-		assert.equal(notice!.launchedBy, "subagent-1", "it goes to the subagent that launched the command");
+		const admitted: TaskCompletionEnvelope[] = [];
+		const next = new TaskCompletionOutbox(
+			manager,
+			() => true,
+			async (envelope) => {
+				admitted.push(envelope);
+				return undefined;
+			},
+			() => {},
+			() => true,
+			() => {},
+			{ launcher: later, launcherRuns: async () => false, childRecords: () => child },
+		);
+		// Parent flush delivers only the parent's own interrupted command, never a child's.
+		await next.flushRestored();
+		assert.equal(admitted.length, 1);
+		assert.equal(admitted[0]!.interruptedByRestart, true);
+		assert.equal(admitted[0]!.title, "npm run dev");
+		assert.equal(admitted[0]!.launchedBy, undefined);
 		assert.deepEqual(pendingTaskCompletionIntents(manager), []);
+
+		// Adopting the child's session delivers the child's interrupted command to the child route.
+		next.adoptLaunchedIntents(childId, child);
+		await next.flushRestored(childId);
+		assert.equal(admitted.length, 2);
+		assert.equal(admitted[1]!.interruptedByRestart, true);
+		assert.equal(admitted[1]!.title, "child server");
+		assert.equal(admitted[1]!.launchedBy, childId, "it goes to the subagent that launched the command");
+		assert.deepEqual(pendingTaskCompletionIntents(child), []);
 
 		const third = processOutbox(manager, { ...later, token: "303-cccccccccccccccc", pid: 303 });
 		await third.outbox.flushRestored();
@@ -364,7 +401,11 @@ test("a background command whose restart notice cannot be saved still returns it
 
 describe("the output shown with a command a restart interrupted (#7111)", () => {
 	/** An interrupted command's envelope, as a process with `pid` on this host saved it. */
-	function interrupted(pid: number, taskId: string): TaskCompletionEnvelope {
+	function interrupted(
+		pid: number,
+		taskId: string,
+		spool?: { readonly spoolFile?: string; readonly spoolDev?: string; readonly spoolIno?: string },
+	): TaskCompletionEnvelope {
 		return {
 			completionId: `restart-interrupted:${pid}:${OWNER}:${taskId}`,
 			ownerId: OWNER,
@@ -375,35 +416,58 @@ describe("the output shown with a command a restart interrupted (#7111)", () => 
 			taskKind: "command",
 			interruptedByRestart: true,
 			launcher: { token: `${pid}-dddddddddddddddd`, pid, host: hostname() },
+			...spool,
 		};
 	}
 
 	/** A file named like the output file of `taskId` of a process with `pid`, made by `make`, removed afterwards. */
-	function outputFile(pid: number, taskId: string, make: (path: string) => void): void {
-		const path = join(tmpdir(), `atomic-command-${pid}-${taskId}.1765000000000-${"0".repeat(32)}`);
+	function outputFile(pid: number, taskId: string, make: (path: string) => void, suffix = "0".repeat(32)): string {
+		const name = `atomic-command-${pid}-${taskId}.1765000000000-${suffix}`;
+		const path = join(tmpdir(), name);
 		make(path);
 		cleanups.push(() => rmSync(path, { force: true }));
+		return name;
 	}
 
-	test.skipIf(process.platform === "win32")("is the end of the file the command's process wrote", async () => {
-		const pid = 2_000_000_000 + Math.floor(Math.random() * 100_000_000);
-		outputFile(pid, "task-1-0-7", (path) => {
-			writeFileSync(path, "building\nalmost done\n", { mode: 0o600 });
-			chmodSync(path, 0o600);
-		});
-		const output = await interruptedCommandOutput(interrupted(pid, "task-1-0-7"));
-		assert.equal(output?.text, "building\nalmost done\n");
-	});
-
 	test.skipIf(process.platform === "win32")(
-		"refuses a file accessible to group or other accounts and skips decoys to find the owned private spool",
+		"is the end of the exact attempt-bound spool file the command's process wrote, and omits legacy unbound spools",
 		async () => {
 			const pid = 2_000_000_000 + Math.floor(Math.random() * 100_000_000);
-			outputFile(pid, "task-1-0-10", (path) => {
+			const spoolFile = outputFile(pid, "task-1-0-7", (path) => {
+				writeFileSync(path, "building\nalmost done\n", { mode: 0o600 });
+				chmodSync(path, 0o600);
+			});
+			const st = statSync(join(tmpdir(), spoolFile), { bigint: true });
+			// Legacy envelope without spoolFile omits output instead of scanning tmpdir by PID+taskId.
+			assert.equal(await interruptedCommandOutput(interrupted(pid, "task-1-0-7")), undefined);
+			// Basename alone without exact kernel (dev, ino) fails closed.
+			assert.equal(await interruptedCommandOutput(interrupted(pid, "task-1-0-7", { spoolFile })), undefined);
+			// Mismatched inode/device fails closed even when filename matches.
+			assert.equal(
+				await interruptedCommandOutput(
+					interrupted(pid, "task-1-0-7", { spoolFile, spoolDev: String(st.dev), spoolIno: String(st.ino + 1n) }),
+				),
+				undefined,
+			);
+			const output = await interruptedCommandOutput(
+				interrupted(pid, "task-1-0-7", { spoolFile, spoolDev: String(st.dev), spoolIno: String(st.ino) }),
+			);
+			assert.equal(output?.text, "building\nalmost done\n");
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"refuses a file accessible to group or other accounts and reads only the bound private spool among decoys",
+		async () => {
+			const pid = 2_000_000_000 + Math.floor(Math.random() * 100_000_000);
+			const wideFile = outputFile(pid, "task-1-0-10", (path) => {
 				writeFileSync(path, "forged output\n", { mode: 0o644 });
 				chmodSync(path, 0o644);
 			});
-			assert.equal(await interruptedCommandOutput(interrupted(pid, "task-1-0-10")), undefined);
+			assert.equal(
+				await interruptedCommandOutput(interrupted(pid, "task-1-0-10", { spoolFile: wideFile })),
+				undefined,
+			);
 
 			const decoyPid = pid + 1;
 			const taskId = "task-1-0-11";
@@ -413,7 +477,8 @@ describe("the output shown with a command a restart interrupted (#7111)", () => 
 			cleanups.push(() => rmSync(secretDir, { recursive: true, force: true }));
 
 			const prefix = `atomic-command-${decoyPid}-${taskId}.`;
-			const realPath = join(tmpdir(), `${prefix}1765000000000-${"b".repeat(32)}`);
+			const realName = `${prefix}1765000000000-${"b".repeat(32)}`;
+			const realPath = join(tmpdir(), realName);
 			const decoyLink = join(tmpdir(), `${prefix}1765000000000-${"0".repeat(32)}`);
 			const decoyWide = join(tmpdir(), `${prefix}1765000000000-${"a".repeat(32)}`);
 			const decoyFifo = join(tmpdir(), `${prefix}1765000000000-${"f".repeat(32)}`);
@@ -429,7 +494,10 @@ describe("the output shown with a command a restart interrupted (#7111)", () => 
 
 			const matching = readdirSync(tmpdir()).filter((entry) => entry.startsWith(prefix));
 			assert.equal(matching.length, 4);
-			const output = await interruptedCommandOutput(interrupted(decoyPid, taskId));
+			const st = statSync(realPath, { bigint: true });
+			const output = await interruptedCommandOutput(
+				interrupted(decoyPid, taskId, { spoolFile: realName, spoolDev: String(st.dev), spoolIno: String(st.ino) }),
+			);
 			assert.equal(output?.text, "real private output\n");
 		},
 	);
@@ -439,12 +507,18 @@ describe("the output shown with a command a restart interrupted (#7111)", () => 
 		writeFileSync(secret, "not the command's output\n");
 		cleanups.push(() => rmSync(join(secret, ".."), { recursive: true, force: true }));
 		const linked = 2_000_000_000 + Math.floor(Math.random() * 100_000_000);
-		outputFile(linked, "task-1-0-8", (path) => symlinkSync(secret, path));
-		assert.equal(await interruptedCommandOutput(interrupted(linked, "task-1-0-8")), undefined);
+		const linkName = outputFile(linked, "task-1-0-8", (path) => symlinkSync(secret, path));
+		assert.equal(
+			await interruptedCommandOutput(interrupted(linked, "task-1-0-8", { spoolFile: linkName })),
+			undefined,
+		);
 
 		if (process.platform === "win32") return;
 		const piped = linked + 1;
-		outputFile(piped, "task-1-0-9", (path) => execFileSync("mkfifo", [path]));
-		assert.equal(await interruptedCommandOutput(interrupted(piped, "task-1-0-9")), undefined);
+		const pipeName = outputFile(piped, "task-1-0-9", (path) => execFileSync("mkfifo", [path]));
+		assert.equal(
+			await interruptedCommandOutput(interrupted(piped, "task-1-0-9", { spoolFile: pipeName })),
+			undefined,
+		);
 	});
 });

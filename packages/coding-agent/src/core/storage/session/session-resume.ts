@@ -39,6 +39,8 @@ import { yieldTurn } from "./yield-turn.js";
 const LEAF_MOVE_TYPE = "atomic.leaf";
 const TASK_COMPLETION_INTENT_TYPE = "task-completion-intent";
 const TASK_COMPLETION_ACK_TYPE = "task-completion-ack";
+const RETURNED_COMPLETIONS_TYPE = "atomic.returned-completions";
+const SESSION_LIFECYCLE_TYPE = "atomic.session-lifecycle";
 const DELIVERY_OP_TYPE = "atomic-pooled-delivery-op";
 
 type ResumeJump = readonly [startSeq: number, endSeq: number, parentSeq: number];
@@ -242,6 +244,8 @@ const ATOMIC_CUSTOM_TYPES = new Set([
 	LEAF_MOVE_TYPE,
 	TASK_COMPLETION_INTENT_TYPE,
 	TASK_COMPLETION_ACK_TYPE,
+	RETURNED_COMPLETIONS_TYPE,
+	SESSION_LIFECYCLE_TYPE,
 	DELIVERY_OP_TYPE,
 	"atomic.fork-anchor",
 	"atomic.share",
@@ -286,6 +290,8 @@ export function isExtensionCustomState(customType: string | undefined): boolean 
 export const FORK_UNCOPIED_RECORD_TYPES: readonly string[] = Object.freeze([
 	TASK_COMPLETION_INTENT_TYPE,
 	TASK_COMPLETION_ACK_TYPE,
+	RETURNED_COMPLETIONS_TYPE,
+	SESSION_LIFECYCLE_TYPE,
 	"subagent-child",
 	"intercom_ask",
 	"intercom_ask_closed",
@@ -363,6 +369,14 @@ function isLatestProtocol(kind: string, data: Record<string, unknown>, active: b
 		case "subagent-slash-final-snapshot":
 		case "resume_timings":
 			valid = active;
+			break;
+		case SESSION_LIFECYCLE_TYPE:
+			valid =
+				typeof data.sessionId === "string" &&
+				data.sessionId.length > 0 &&
+				typeof data.token === "string" &&
+				data.token.length > 0 &&
+				(data.event === "start" || data.event === "healthy" || data.event === "clean-close");
 			break;
 	}
 	return valid;
@@ -454,6 +468,9 @@ class FoldedList<V, Item> {
 		if (!this.has(key)) return;
 		this.own().delete(key);
 		this.added = undefined;
+	}
+	values(): Iterable<Item> {
+		return this.lookup().values();
 	}
 	/**
 	 * The folded list, in the order a `Map` of every item keeps: the previous list itself when the fold changed nothing.
@@ -563,9 +580,19 @@ class ResumeProtocols {
 		this.latest.delete(`pending:${key}`);
 		this.pending.delete(key);
 	}
-	private completion(entry: SessionEntry, seq: number, data: Record<string, unknown>): void {
+	private completion(entry: SessionEntry, seq: number, data: Record<string, unknown>, branchActive: boolean): void {
+		if (entry.type !== "custom") return;
+		if (entry.customType === RETURNED_COMPLETIONS_TYPE && Array.isArray(data.completionIds)) {
+			for (const id of data.completionIds) {
+				if (typeof id !== "string") continue;
+				if (branchActive && id.length > 0) this.admissions.add(id);
+				this.intents.delete(id);
+				this.settle(`notice:${id}`);
+			}
+			return;
+		}
 		const completionId = completionIdOf(entry);
-		if (completionId === undefined || entry.type !== "custom") return;
+		if (completionId === undefined) return;
 		if (entry.customType === TASK_COMPLETION_ACK_TYPE) {
 			this.intents.delete(completionId);
 			this.settle(`notice:${completionId}`);
@@ -679,21 +706,35 @@ class ResumeProtocols {
 	): void {
 		if (branchActive && typeof entry.stageAdmissionKey === "string" && entry.stageAdmissionKey.length)
 			this.admissions.add(entry.stageAdmissionKey);
+		if (branchActive && entry.customType === "task-completion") {
+			if (typeof data.completionId === "string" && data.completionId.length > 0)
+				this.admissions.add(data.completionId);
+			if (Array.isArray(data.completionIds)) {
+				for (const id of data.completionIds) {
+					if (typeof id === "string" && id.length > 0) this.admissions.add(id);
+				}
+			}
+			if (Array.isArray(data.omittedIds)) {
+				for (const id of data.omittedIds) {
+					if (typeof id === "string" && id.length > 0) this.admissions.add(id);
+				}
+			}
+			if (typeof data.omittedThroughSeq === "number" && Number.isFinite(data.omittedThroughSeq)) {
+				const excluded = new Set(
+					Array.isArray(data.omittedExcludedIds)
+						? data.omittedExcludedIds.filter((id): id is string => typeof id === "string")
+						: [],
+				);
+				for (const [intentId, intentSeq] of this.intents.values()) {
+					if (intentSeq <= data.omittedThroughSeq && !excluded.has(intentId)) this.admissions.add(intentId);
+				}
+			}
+		}
 		const reconciled = text(data.protectedReconciliationOf);
 		if (branchActive && reconciled) this.settle(`protected:${reconciled}`);
 		if (branchActive && entry.protectedReconciliation) this.keepPending(`protected:${entry.id}`, seq);
 		if (entry.stageAdmissionKey && this.intents.has(entry.stageAdmissionKey))
 			this.keepPending(`notice:${entry.stageAdmissionKey}`, seq);
-		if (entry.customType === "task-completion") {
-			const covered = Array.isArray(data.completionIds)
-				? data.completionIds.filter((value): value is string => typeof value === "string" && value.length > 0)
-				: [];
-			const ownId = text(data.completionId);
-			if (ownId) covered.push(ownId);
-			if (branchActive) {
-				for (const id of covered) this.admissions.add(id);
-			}
-		}
 		if (branchActive && entry.customType === "blueprint-context") this.keepLatest("blueprint-context", seq);
 		if (entry.customType === "subagent-slash-result")
 			this.keepLatest(`slash:${text(data.requestId) ?? entry.id}`, seq);
@@ -715,7 +756,7 @@ class ResumeProtocols {
 		);
 		if (branchActive && entry.type === "message" && entry.message?.role === "toolResult")
 			this.settle(`wait:${entry.message.toolCallId}`);
-		this.completion(entry, seq, data);
+		this.completion(entry, seq, data, branchActive);
 		if (entry.type === "label") this.keepLatest(`label:${entry.targetId}`, seq);
 		if (entry.type === "custom") this.custom(entry, seq, data, branchActive);
 		if (entry.type === "custom_message") this.card(entry, seq, data, branchActive);

@@ -12,6 +12,7 @@ import { subagentChildIdOfPath } from "../inprocess/control-registry.js";
 import { inheritedIntercomGroup } from "../shared/intercom-group.js";
 import { subagentStartStatus } from "../shared/start-progress.js";
 import { attemptKeptHere, type SubagentAttemptReason } from "./attempt-notice.js";
+import { awaitAutomaticRecoveryGuard, beginSubagentRecoveryLifecycle } from "./crash-loop-guard.js";
 import {
 	isLiveOwnerlessChild,
 	isQueuedOwnerlessChild,
@@ -33,7 +34,7 @@ import {
 	releasedChildWakeDecided,
 	resumeReleasedChild,
 } from "./released-child-resume.js";
-import { subagentWakeKey } from "./released-children.js";
+import { SUBAGENT_OWNER_GENERATION, subagentWakeKey } from "./released-children.js";
 import {
 	childWorktreeFinishing,
 	currentChildWorktreeNote,
@@ -1145,12 +1146,24 @@ async function resumeChild(
 	}
 	const interrupted = record.state === "running" || INTERRUPTED_STATUSES.has(record.terminalStatus ?? "");
 	const reason = request.reason === undefined ? {} : { reason: request.reason };
+	const explicitUser = request.reason === undefined ? { explicitUserResume: true as const } : {};
 	const resumeRequest =
 		message && interrupted
-			? { prompt: message, continuation: SUBAGENT_RUN_CONTROL_CONTINUATION_PROMPT, message, ...reason }
+			? {
+					prompt: message,
+					continuation: SUBAGENT_RUN_CONTROL_CONTINUATION_PROMPT,
+					message,
+					...reason,
+					...explicitUser,
+				}
 			: message
-				? { prompt: message, message, ...reason }
-				: { prompt: SUBAGENT_RUN_CONTROL_CONTINUATION_PROMPT, continuationOnly: true as const, ...reason };
+				? { prompt: message, message, ...reason, ...explicitUser }
+				: {
+						prompt: SUBAGENT_RUN_CONTROL_CONTINUATION_PROMPT,
+						continuationOnly: true as const,
+						...reason,
+						...explicitUser,
+					};
 	const queued =
 		waking || isReleased(record) || ((record.waitingOn?.length ?? 0) > 0 && stoppedAs(record))
 			? resumeReleasedChild(ownerSessionId, record.childId, resumeRequest, signal)
@@ -1175,6 +1188,8 @@ async function resumeChild(
 	}
 	if (outcome === INTERRUPTED) return interruptedResume(record, false, message);
 	if (outcome.kind === "terminal") return errorResult(action, `${label(record)} is terminal and cannot be resumed.`);
+	if (outcome.kind === "crash-loop-paused")
+		return errorResult(action, `${label(record)} is paused · awaiting resume.`);
 	if (outcome.kind === "unrestorable")
 		return errorResult(action, `${label(record)} could not be resumed: ${outcome.reason}.`);
 	const intercom =
@@ -1311,14 +1326,6 @@ export async function wakeSubagentChildForMessage(
 			answer(false, "the session that launched it no longer keeps it");
 			return undefined;
 		}
-		const reopening = () =>
-			liveResumeAdmissions(ctx, ownerSessionId).has(childId) ||
-			isReleasedChildWakeActive(subagentWakeKey(ownerSessionId, childId)) ||
-			subagentChildRestoring(ownerSessionId, childId) !== undefined;
-		if (reopening()) {
-			answer(true);
-			return undefined;
-		}
 		const terminalReason =
 			record.state === "terminal" ? NON_RESUMABLE_STATUSES.get(record.terminalStatus ?? "") : undefined;
 		if (terminalReason) {
@@ -1328,6 +1335,23 @@ export async function wakeSubagentChildForMessage(
 		// A pause or quit of it in flight wins over a message that would run it again.
 		if (isReleasedChildStopPending(subagentWakeKey(ownerSessionId, childId))) {
 			answer(false, "the session that launched it is pausing or quitting it");
+			return undefined;
+		}
+		const { tripped } = await awaitAutomaticRecoveryGuard(
+			ctx.sessionManager,
+			deps.pi,
+			!("ownerGeneration" in record) || record.ownerGeneration !== SUBAGENT_OWNER_GENERATION,
+		);
+		if (tripped) {
+			answer(false, `${label(record)} is paused · awaiting resume`);
+			return undefined;
+		}
+		const reopening = () =>
+			liveResumeAdmissions(ctx, ownerSessionId).has(childId) ||
+			isReleasedChildWakeActive(subagentWakeKey(ownerSessionId, childId)) ||
+			subagentChildRestoring(ownerSessionId, childId) !== undefined;
+		if (reopening()) {
+			answer(true);
 			return undefined;
 		}
 		answer(true);
@@ -1527,6 +1551,9 @@ export async function resumeAwaitingSubagentChildren(
 	try {
 		const awaiting = [...ownedRecords(ctx).values()].filter(stoppedAs);
 		if (awaiting.length === 0) return;
+		const writer = subagentChildOwnerOperations(deps.pi, ctx).pi;
+		const { tripped } = await beginSubagentRecoveryLifecycle(ctx.sessionManager, writer, { hasRecoveryWork: true });
+		if (tripped || !isCurrent()) return;
 		if (
 			mode === "ask" &&
 			!(await ctx.ui.confirm(

@@ -1137,7 +1137,7 @@ for (const action of ["pause", "quit"] as const) {
 	});
 }
 
-test("a child still queued when Atomic exited is started fresh when its session reopens (#3784)", async () => {
+test("a child still queued when Atomic exited is paused on automatic restore and starts fresh on explicit resume (#3784)", async () => {
 	const h = harness();
 	const schedule = createExecutionScheduler(1);
 	await h.admit("fresh-exit-sibling", schedule);
@@ -1150,13 +1150,20 @@ test("a child still queued when Atomic exited is started fresh when its session 
 
 	const outcomes = await restoreSubagentChildren(h.deps, h.ctx);
 	const outcome = outcomes.find(
-		(candidate) => candidate.kind === "restored" && candidate.record.runId === "fresh-exit",
+		(candidate) => candidate.kind === "crash-loop-paused" && candidate.record.runId === "fresh-exit",
 	);
-	assert.ok(outcome?.kind === "restored", JSON.stringify(outcomes));
-	await h.waitForLatest(
-		"fresh-exit:0",
-		(candidate) => candidate.taskId === outcome.taskId && !!candidate.childSessionId,
+	assert.ok(outcome?.kind === "crash-loop-paused", JSON.stringify(outcomes));
+	assert.equal(outcome.pauseReason, "never-started");
+	assert.equal(
+		h.runs.filter((run) => run.options.runId === "fresh-exit").length,
+		0,
+		"automatic restore does not fresh-start queued child",
 	);
+
+	// Explicit user resume starts the queued child fresh with its original task.
+	const resumed = await h.call({ action: "resume", id: "fresh-exit:0" });
+	assert.notEqual(resumed.isError, true, text(resumed));
+	await h.waitForLatest("fresh-exit:0", (candidate) => !!candidate.childSessionId);
 	assert.deepEqual(
 		h.runs.filter((run) => run.options.runId === "fresh-exit").map((run) => run.task),
 		[ORIGINAL_TASK],
@@ -3140,7 +3147,7 @@ test("a child paused while it waits for its run's capacity, before its session e
 	assert.equal(relaunch?.options.resumeFollowUps, undefined, "and is not sent its task a second time");
 });
 
-test("a queued child stopped while it waits for its run's capacity is restored with its task once (#4027)", async () => {
+test("a queued child stopped while it waits for its run's capacity is paused on automatic restore and starts fresh on explicit resume with its task once (#4027)", async () => {
 	const h = harness();
 	await capacityWaitingChildren(h, "capqueued");
 	// Pausing the child that holds the second slot dispatches the queued one, which then waits for capacity.
@@ -3151,13 +3158,17 @@ test("a queued child stopped while it waits for its run's capacity is restored w
 	assert.deepEqual(kept.heldMessages?.messages, [ORIGINAL_TASK]);
 
 	const outcomes = await restoreSubagentChildren(h.deps, h.ctx);
-	const restoredOutcome = outcomes.find(
-		(outcome) => outcome.kind === "restored" && outcome.record.childId === "capqueued:2",
+	const pausedOutcome = outcomes.find(
+		(outcome) => outcome.kind === "crash-loop-paused" && outcome.record.childId === "capqueued:2",
 	);
-	assert.ok(restoredOutcome, JSON.stringify(outcomes));
-	const [notice] = subagentChildRestoreNotices([restoredOutcome]);
-	assert.match(notice ?? "", /started fresh with its task/);
-	assert.doesNotMatch(notice ?? "", /from its own session/);
+	assert.ok(pausedOutcome, JSON.stringify(outcomes));
+	const [notice] = subagentChildRestoreNotices([pausedOutcome]);
+	assert.match(notice ?? "", /never started before the restart and is paused · awaiting resume/);
+
+	// Explicit user resume starts it fresh with its task once.
+	const resumed = await h.call({ action: "resume", id: "capqueued:2" });
+	assert.notEqual(resumed.isError, true, text(resumed));
+	assert.match(text(resumed), /Started worker \(capqueued:2.*fresh with its task/);
 	const [, restored] = await runsOf(h, "capqueued", 2, 2);
 	assert.equal(restored?.task, ORIGINAL_TASK);
 	assert.equal(restored?.options.resumeFollowUps, undefined, "its held task is its launch task, not sent again");

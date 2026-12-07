@@ -61,6 +61,7 @@ import { subagentStartHoldMs } from "../shared/start-progress.js";
 import { sharedSubagentSlotPool } from "../shared/subagent-slots.js";
 import { attemptKeptHere, queueSubagentAttemptNotice, type SubagentAttemptReason } from "./attempt-notice.js";
 import { issuingCallEntries } from "./branch-read-back.js";
+import { awaitAutomaticRecoveryGuard, beginSubagentRecoveryLifecycle } from "./crash-loop-guard.js";
 import { savedNoticeIds, unreadNotices, withoutLegacyLateMessages } from "./late-tool-result-notice.js";
 import { type OwnerlessChildLaunch, runOwnerlessChild, takeStoppedQueuedOwnerlessChild } from "./ownerless-children.js";
 import { formatReleasedReplyResults } from "./released-child-replies.js";
@@ -100,6 +101,7 @@ import {
 	isSubagentChildRecord,
 	readSubagentChildRecords,
 	recordSubagentChildGone,
+	recordSubagentChildStatus,
 	SUBAGENT_CHILD_GONE_STATUS,
 	SUBAGENT_CHILD_RELEASED_STATUS,
 	type SubagentChildHeldToolResult,
@@ -205,6 +207,12 @@ export interface SubagentChildResumeRequest {
 	 * it, so other runs' wakes are not held behind it (#4856).
 	 */
 	readonly outsideWakeSlot?: (wait: Promise<void>) => Promise<void>;
+	/**
+	 * True only for explicit user/model `subagent({ action: "resume" })` calls.
+	 * Automatic recovery paths (restart restore, released-child wakes, `resumeInFlight: "auto"`) omit this so
+	 * they fail closed on path-only records and pause queued-unstarted records before any worktree effects.
+	 */
+	readonly explicitUserResume?: true;
 }
 
 export type SubagentChildRestoreOutcome =
@@ -218,6 +226,12 @@ export type SubagentChildRestoreOutcome =
 			readonly intercomLive: boolean | undefined;
 	  }
 	| { readonly kind: "terminal"; readonly record: SubagentChildRecord }
+	| {
+			readonly kind: "crash-loop-paused";
+			readonly childId: string;
+			readonly record: SubagentChildRecord;
+			readonly pauseReason?: "crash-loop" | "never-started";
+	  }
 	| {
 			readonly kind: "unrestorable";
 			readonly childId: string;
@@ -1120,7 +1134,11 @@ async function relaunchChild(
 		}
 		onReopened(undefined);
 	} else {
-		const reopened = await reopenChildSession(ctx, { ...record, cwd });
+		const reopened = await reopenChildSession(
+			ctx,
+			{ ...record, cwd },
+			{ requireChildSessionId: resume?.explicitUserResume !== true },
+		);
 		if ("reason" in reopened) return unrestorable(reopened.reason);
 		savedBranch = reopened.sessionManager.getBranch();
 		sessionManager = await continueChildWhereItWorked(ctx, cwd, reopened.sessionManager);
@@ -1812,6 +1830,7 @@ export async function restoreSubagentChild(
 		(await archivedChildRecord(ctx, ownerSessionId, id));
 	if (!record) return { kind: "unrestorable", childId: id, reason: "this session has no record of that subagent" };
 	if (!isRestorableSubagentChild(record) && !resume) return { kind: "terminal", record };
+	const automatic = resume?.explicitUserResume !== true;
 	const key = childHoldKey(ownerSessionId, record.childId);
 	const active = activeRestorations.get(key);
 	if (active) {
@@ -1844,17 +1863,6 @@ export async function restoreSubagentChild(
 		// Every sender, not only this session, is told the child is gone, for as long as this session is connected.
 		await hold?.gone(reason);
 	};
-	const worktreeResume = resumeRunWorktree(
-		record,
-		deps.config.worktreeSetupHook
-			? { hookPath: deps.config.worktreeSetupHook, timeoutMs: deps.config.worktreeSetupHookTimeoutMs }
-			: undefined,
-		{
-			onWaiting: (message) => {
-				if (ctx.hasUI) ctx.ui.setStatus(`subagent-worktree-${record.childId}`, message);
-			},
-		},
-	);
 	let releaseWorktree: ((failed?: boolean) => Promise<void>) | undefined;
 	// The resume reports only once its run's worktrees are swept, so nothing of Atomic still runs in the child's worktree
 	// when it does (#5589). A sweep that fails leaves the worktree to the next one; it never changes how the resume ends.
@@ -1871,8 +1879,59 @@ export async function restoreSubagentChild(
 			reason: note ? `${reason.replace(/\.$/, "")}. ${note.replace(/\.$/, "")}` : reason,
 		};
 	};
-	const restoration: Promise<SubagentChildRestoreOutcome> = (async () => {
-		releaseWorktree = await worktreeResume;
+	const worktreeSetupHook = deps.config.worktreeSetupHook
+		? { hookPath: deps.config.worktreeSetupHook, timeoutMs: deps.config.worktreeSetupHookTimeoutMs }
+		: undefined;
+	const restoration: Promise<SubagentChildRestoreOutcome> = (async (): Promise<SubagentChildRestoreOutcome> => {
+		// Automatic recovery/wake paths check crash-loop guard + recorded child session identity BEFORE worktree effects.
+		if (automatic) {
+			const isRestartRecovery =
+				resume === undefined ||
+				resume.reason === "session-restore" ||
+				record.ownerGeneration !== SUBAGENT_OWNER_GENERATION;
+			const { tripped } = await awaitAutomaticRecoveryGuard(ctx.sessionManager, deps.pi, isRestartRecovery);
+			if (signal?.aborted) throw new RestoreAbortedError();
+			if (tripped) {
+				await recordSubagentChildStatus(deps.pi, record, "paused").catch(() => undefined);
+				return {
+					kind: "crash-loop-paused",
+					childId: record.childId,
+					record,
+					pauseReason: "crash-loop",
+				};
+			}
+			if (record.childSessionFile !== undefined && record.childSessionId === undefined) {
+				return {
+					kind: "unrestorable",
+					childId: record.childId,
+					record,
+					reason: "its session id was not recorded",
+				};
+			}
+			if (record.childSessionId === undefined && record.childSessionFile === undefined) {
+				if (record.launch === undefined) {
+					return {
+						kind: "unrestorable",
+						childId: record.childId,
+						record,
+						reason: "no session was recorded for it",
+					};
+				}
+				// A queued-unstarted child never began executing; pause it awaiting explicit user resume without touching worktrees.
+				await recordSubagentChildStatus(deps.pi, record, "paused").catch(() => undefined);
+				return {
+					kind: "crash-loop-paused",
+					childId: record.childId,
+					record,
+					pauseReason: "never-started",
+				};
+			}
+		}
+		releaseWorktree = await resumeRunWorktree(record, worktreeSetupHook, {
+			onWaiting: (message) => {
+				if (ctx.hasUI) ctx.ui.setStatus(`subagent-worktree-${record.childId}`, message);
+			},
+		});
 		if (signal?.aborted) throw new RestoreAbortedError();
 		// Hold sends to the child before anything can fail, so no sender is told `Session not found` meanwhile.
 		// When the session already holds them since it started, that hold carries on under the same capability:
@@ -2038,6 +2097,12 @@ export async function restoreSubagentChildren(
 	if (signal?.aborted) return [];
 	const owned = readSubagentChildRecords(ctx.sessionManager.getEntries(), subagentChildOwner(ctx).sessionId);
 	const restorable = [...owned.values()].filter(isRestorableSubagentChild);
+	if (restorable.length === 0) return [];
+	const writer = subagentChildOwnerOperations(deps.pi, ctx).pi;
+	// Kick off the shared durable recovery-start entry synchronously BEFORE registering active restorations so every
+	// child is immediately observable to concurrent Intercom senders (#5097) while still awaiting the guard before
+	// worktree setup or relaunch.
+	void beginSubagentRecoveryLifecycle(ctx.sessionManager, writer, { hasRecoveryWork: true });
 	const settled = await Promise.allSettled(
 		restorable.map((record) => restoreSubagentChild(deps, ctx, record.childId)),
 	);
@@ -2216,6 +2281,15 @@ function childLabel(record: SubagentChildRecord | undefined, childId: string): s
 export function subagentChildRestoreNotices(outcomes: readonly SubagentChildRestoreOutcome[]): string[] {
 	return outcomes.flatMap((outcome) => {
 		if (outcome.kind === "terminal") return [];
+		if (outcome.kind === "crash-loop-paused") {
+			if (outcome.pauseReason === "never-started")
+				return [
+					`${childLabel(outcome.record, outcome.childId)} never started before the restart and is paused · awaiting resume. Resume it with \`subagent({ action: "resume", id: "${outcome.childId}", message: "…" })\` to start it.`,
+				];
+			return [
+				`${childLabel(outcome.record, outcome.childId)} is paused · awaiting resume because the previous recovery ended uncleanly. Resume it with \`subagent({ action: "resume", id: "${outcome.childId}", message: "…" })\` when ready.`,
+			];
+		}
 		if (outcome.kind === "unrestorable")
 			return [
 				`${childLabel(outcome.record, outcome.childId)} did not survive the restart and could not be restored: ${outcome.reason}. It is gone: do not send it Intercom messages or wait for its result.${outcome.record ? ` ${describeLostSubagentChild(outcome.record)}` : " Launch a fresh subagent if its work is still needed."}`,

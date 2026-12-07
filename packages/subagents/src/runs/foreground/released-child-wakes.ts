@@ -12,6 +12,7 @@ import {
 import { type IntercomEventBus, resolveExplicitTopLevelParallelRunningCapacity } from "../../shared/types.js";
 import { thisMachineSubagentLimit } from "../shared/subagent-slots.js";
 import { deliverLocalCompletionNotification } from "./completion-notification.js";
+import { awaitAutomaticRecoveryGuard, isSessionCrashLoopTripped } from "./crash-loop-guard.js";
 import { bindEndedChildWakes } from "./ended-child-wakes.js";
 import { isReleasedChildError, ReleasedChildError } from "./released-child-errors.js";
 import { type HoldNoticeEpisode, holdNoticeEpisode } from "./released-child-receipts.js";
@@ -42,6 +43,7 @@ import {
 	holdToolResultsInRecord,
 	isRelaunchableChildRecord,
 	reportInterruptedStillRunningCalls,
+	SUBAGENT_OWNER_GENERATION,
 	SUBAGENT_RELEASED_WAKE_PROMPT,
 	subagentWakeKey,
 	subagentWakeNamespace,
@@ -117,7 +119,7 @@ export function bindReleasedChildWakes(
 	ctx: ExtensionContext,
 	events: IntercomEventBus,
 	dispatcher: AgentWakeDispatcher = agentWakeDispatcher(),
-	start: (work: () => void) => void = (work) => work(),
+	start: (work: (crashLoopTripped?: boolean) => void) => void = (work) => work(),
 ): () => void {
 	const owner = subagentChildOwnerOperations(deps.pi, ctx);
 	// A bound owner's notices follow its live generation; without a binding they go to `events`, as the caller passed.
@@ -263,6 +265,12 @@ export function bindReleasedChildWakes(
 				if (unsaved.length > 0) await holdResults(record, unsaved);
 				heldForWake(decision.toolResults);
 				if (refuseRelaunch(record)() !== undefined) return;
+				const { tripped } = await awaitAutomaticRecoveryGuard(
+					ctx.sessionManager,
+					deps.pi,
+					record.ownerGeneration !== SUBAGENT_OWNER_GENERATION,
+				);
+				if (tripped) return;
 				// #5551: only a released child is reserved; one that ended on its own and is woken for a late result is not.
 				const reservation = releasedChildReservation(record);
 				if (reservation?.wake === true)
@@ -291,6 +299,21 @@ export function bindReleasedChildWakes(
 				heldForWake(toolResults);
 			},
 			resume: async (record, request, onAdmitted) => {
+				if (request.explicitUserResume !== true) {
+					const { tripped } = await awaitAutomaticRecoveryGuard(
+						ctx.sessionManager,
+						deps.pi,
+						request.reason === "session-restore" || record.ownerGeneration !== SUBAGENT_OWNER_GENERATION,
+					);
+					if (tripped) {
+						return {
+							kind: "crash-loop-paused",
+							childId: record.childId,
+							record,
+							pauseReason: "crash-loop",
+						};
+					}
+				}
 				// Held first, as a wake holds them: a stop before the resumed run saves them leaves them for its resume (#5012).
 				if (request.toolResults?.length) {
 					await holdResults(record, request.toolResults);
@@ -352,10 +375,16 @@ export function bindReleasedChildWakes(
 	};
 	const stopReporting = dispatcher.onUnobservedFailure(report);
 	// Route replacement is synchronous at commit. Only start background work after the previous generation retires.
-	start(() => {
+	start((trippedOverride) => {
+		const crashLoopTripped = trippedOverride ?? isSessionCrashLoopTripped(ctx.sessionManager);
 		reserveAll();
-		wakeReleasedChildrenOfEarlierProcess(dispatcher, ownerSessionId, subagentChildRecordsOf(ownerSessionId));
-		reportInterruptedStillRunningCalls(deps.pi, dispatcher, ownerSessionId, subagentChildRecordsOf(ownerSessionId));
+		wakeReleasedChildrenOfEarlierProcess(dispatcher, ownerSessionId, subagentChildRecordsOf(ownerSessionId), {
+			atomic: deps.pi,
+			crashLoopTripped,
+		});
+		reportInterruptedStillRunningCalls(deps.pi, dispatcher, ownerSessionId, subagentChildRecordsOf(ownerSessionId), {
+			crashLoopTripped,
+		});
 	});
 	const unsubscribe = events.on(SUBAGENT_RELEASED_CHILD_WAKE_EVENT, (payload) => {
 		const childName = (payload as { readonly childName?: string } | null)?.childName;

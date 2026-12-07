@@ -5794,6 +5794,10 @@ $grant$`);
 			"ownerId",
 			"taskId",
 			"terminalStatus",
+			"token",
+			"event",
+			"attemptKind",
+			"recipientSessionId",
 		];
 		const toolOutputHash = `CASE WHEN ${j("customType")} = 'atomic.tool-output' AND ${jsonType("data", "hash")} = '${sqlite ? "text" : "string"}' THEN ${j("data", "hash")} END`;
 		const op = `CASE WHEN ${jsonType("data", "op")} = '${sqlite ? "text" : "string"}' THEN ${j("data", "op")} END`;
@@ -5839,7 +5843,7 @@ $grant$`);
 			),
 			// Intercom's records of several asks at once: closed asks, and answered asks. They are parsed back from
 			// JSON text, which an extension's own text under the same name can look like: read them only as lists.
-			...["messageIds", "askIds"].map(
+			...["messageIds", "askIds", "completionIds"].map(
 				(key) => [key, `CASE WHEN ${jsonType("data", key)} = 'array' THEN ${j("data", key)} END`] as const,
 			),
 			...["queries", "urls"].map(
@@ -5849,9 +5853,12 @@ $grant$`);
 		const detailsExpr = this.dialect.jsonObject([
 			...dataKeys.map((key) => [key, j("details", key)] as const),
 			[
-				"completionIds",
-				`CASE WHEN ${jsonType("details", "completionIds")} = 'array' THEN ${j("details", "completionIds")} END`,
+				"omittedThroughSeq",
+				`CASE WHEN ${jsonType("details", "omittedThroughSeq")} IN ('integer','real','number') THEN CAST(${j("details", "omittedThroughSeq")} AS ${this.dialect.types.real}) END`,
 			],
+			...["completionIds", "omittedIds", "omittedExcludedIds"].map(
+				(key) => [key, `CASE WHEN ${jsonType("details", key)} = 'array' THEN ${j("details", key)} END`] as const,
+			),
 			[
 				"message",
 				this.dialect.jsonObject(
@@ -6138,10 +6145,25 @@ $grant$`);
 							data.message = decode(data.message as SqliteValue);
 							data.owner = decode(data.owner as SqliteValue);
 							data.tasks = decode(data.tasks as SqliteValue);
-							for (const field of ["groups", "queries", "urls", "messageIds", "askIds", "completionIds"])
+							for (const field of [
+								"groups",
+								"queries",
+								"urls",
+								"messageIds",
+								"askIds",
+								"completionIds",
+								"omittedIds",
+								"omittedExcludedIds",
+							])
 								if (field in data) data[field] = decode(data[field] as SqliteValue);
 							if (data.timestamp !== null && data.timestamp !== undefined && typeof data.timestamp === "string")
 								data.timestamp = Number(data.timestamp);
+							if (
+								data.omittedThroughSeq !== null &&
+								data.omittedThroughSeq !== undefined &&
+								typeof data.omittedThroughSeq === "string"
+							)
+								data.omittedThroughSeq = Number(data.omittedThroughSeq);
 							if (parsed.type === "custom" && parsed.customType === "subagent-child") {
 								if (data.version !== null && data.version !== undefined) data.version = Number(data.version);
 								if (data.index !== null && data.index !== undefined) data.index = Number(data.index);

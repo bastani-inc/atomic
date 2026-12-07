@@ -1881,7 +1881,10 @@ test("a child that never started and whose directory is gone here is reported un
 		launch: { task: ORIGINAL_TASK },
 	});
 
-	const outcome = await restoreSubagentChild(h.deps, h.ctx, record.childId, { prompt: "carry on" });
+	const outcome = await restoreSubagentChild(h.deps, h.ctx, record.childId, {
+		prompt: "carry on",
+		explicitUserResume: true,
+	});
 
 	assert.equal(outcome.kind, "unrestorable");
 	assert.equal(
