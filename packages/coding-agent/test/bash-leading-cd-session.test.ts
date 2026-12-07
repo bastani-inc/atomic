@@ -12,6 +12,9 @@ import type * as Shell from "../src/utils/shell.ts";
 import { getPowerShellConfigAsync } from "../src/utils/shell.ts";
 import { createHarness, type Harness } from "./suite/harness.js";
 
+/** A PowerShell start can take more than the 10 s automatic yield on a busy runner; these checks need the finished output. */
+const FINISHES = { kind: "foreground", budgetMs: 60_000 } as const;
+
 // Elsewhere than Windows, the powershell tool runs the pwsh that ATOMIC_TEST_PWSH names.
 const testPwsh = process.platform === "win32" ? undefined : process.env.ATOMIC_TEST_PWSH;
 vi.mock("../src/utils/shell.ts", async (importOriginal) => {
@@ -118,7 +121,7 @@ describe.runIf(process.platform === "win32")("a session's powershell tool and a 
 		const pwsh = basename(shell).toLowerCase() === "pwsh.exe";
 		const command = pwsh ? "cd missing && Get-ChildItem" : "cd missing; Get-ChildItem";
 
-		const output = text(await sessionTool(harness.session, "powershell").execute("cd", { command }));
+		const output = text(await sessionTool(harness.session, "powershell").execute("cd", { command, wait: FINISHES }));
 
 		assert.match(output, /Cannot find path .*missing/);
 		assert.doesNotMatch(output, /Working directory does not exist/);
@@ -136,7 +139,9 @@ describe.runIf(process.platform === "win32" || testPwsh !== undefined)("the powe
 		const command = pwsh ? "cd missing && Get-ChildItem" : "cd missing; Get-ChildItem";
 		const tool = createPowerShellToolDefinition(sandbox);
 
-		const output = text(await tool.execute("cd", { command }, undefined, undefined, {} as ExtensionContext));
+		const output = text(
+			await tool.execute("cd", { command, wait: FINISHES }, undefined, undefined, {} as ExtensionContext),
+		);
 
 		assert.match(output, /Cannot find path .*missing/);
 		assert.doesNotMatch(output, /Working directory does not exist/);
