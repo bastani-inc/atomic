@@ -52,7 +52,7 @@ import { basename, dirname, extname, join, parse, resolve } from "node:path";
 import { promisify } from "node:util";
 import { createTimeoutSignal, sleepFor } from "@bastani/atomic-timers";
 import { createChildProcessEnvironment } from "../../utils/child-process.ts";
-import { quoteShellWord } from "../../utils/shell-word.ts";
+import { powershellLiteral, quoteShellWord } from "../../utils/shell-word.ts";
 import { removeAtomicCredentials } from "../atomic-credential-variables.ts";
 import { processStartTokenAsync } from "../process-start-token.js";
 import {
@@ -3193,10 +3193,6 @@ function trimTrailingChar(value: string, charCode: number): string {
 	return end === value.length ? value : value.slice(0, end);
 }
 
-function psEscapeSingle(value: string): string {
-	return `'${value.replace(/'/gu, "''")}'`;
-}
-
 /** The diskpart commands that play back a VHDX image's pending log: attach it writable, then detach it. */
 export function windowsPlayBackLogCommands(imagePath: string): readonly string[] {
 	return [`select vdisk file="${imagePath}"`, "attach vdisk", "detach vdisk"];
@@ -3221,7 +3217,7 @@ export function diskpartCanName(imagePath: string, platform: NodeJS.Platform = p
  */
 export function windowsImageAttachmentScript(imagePath: string): string {
 	return [
-		`$img = ${psEscapeSingle(imagePath)}`,
+		`$img = ${powershellLiteral(imagePath)}`,
 		"$attached = $null",
 		"try { $attached = (Get-DiskImage -ImagePath $img -ErrorAction Stop).Attached } catch { }",
 		"if ($attached -is [bool]) { if ($attached) { 'True' } else { 'False' } } " +
@@ -3241,7 +3237,7 @@ const WINDOWS_DISKPART = "(Join-Path ([Environment]::SystemDirectory) 'diskpart.
 export function windowsPlayBackLogScript(scriptFile: string): string {
 	return [
 		WINDOWS_ADMINISTRATOR_GUARD,
-		`$out = & ${WINDOWS_DISKPART} /s ${psEscapeSingle(scriptFile)} 2>&1 | Out-String`,
+		`$out = & ${WINDOWS_DISKPART} /s ${powershellLiteral(scriptFile)} 2>&1 | Out-String`,
 		"$code = $LASTEXITCODE",
 		"Write-Output $out.Trim()",
 		"exit $code",
@@ -3406,11 +3402,11 @@ export function windowsCreateImageScript(imagePath: string, sizeBytes: number, s
 	return [
 		"$ErrorActionPreference = 'Stop'",
 		WINDOWS_ADMINISTRATOR_GUARD,
-		`$img = ${psEscapeSingle(imagePath)}`,
-		`$new = ${psEscapeSingle(stagedPath)}`,
+		`$img = ${powershellLiteral(imagePath)}`,
+		`$new = ${powershellLiteral(stagedPath)}`,
 		"$diskpart = (Join-Path ([Environment]::SystemDirectory) 'diskpart.exe')",
 		WINDOWS_ATTACHED_FUNCTION,
-		`Add-Type -TypeDefinition ${psEscapeSingle(WINDOWS_FILE_IDENTITY_SOURCE)}`,
+		`Add-Type -TypeDefinition ${powershellLiteral(WINDOWS_FILE_IDENTITY_SOURCE)}`,
 		`if (Test-Path -LiteralPath $new) { [Console]::Error.WriteLine('A file is already at the new image path ' + $new + '; nothing was created'); exit ${WINDOWS_CREATE_STAGED_TAKEN} }`,
 		"$dpFile = $new + '.diskpart'",
 		"$dpStream = [System.IO.File]::Open($dpFile, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)",
@@ -3421,7 +3417,7 @@ export function windowsCreateImageScript(imagePath: string, sizeBytes: number, s
 		"    $dpOut = (& $diskpart /s $dpFile 2>&1 | Out-String); $dpExit = $LASTEXITCODE",
 		"    if ($dpExit -eq 0) { break }",
 		`    $dpSays = @($dpOut -split "\\r?\\n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })`,
-		`    $disksChanged = ${WINDOWS_DISKPART_DISKS_CHANGED.map(({ exit, says }) => `($dpExit -eq ${exit}${says.map((line) => ` -and ($dpSays -match ${psEscapeSingle(line)})`).join("")})`).join(" -or ")}`,
+		`    $disksChanged = ${WINDOWS_DISKPART_DISKS_CHANGED.map(({ exit, says }) => `($dpExit -eq ${exit}${says.map((line) => ` -and ($dpSays -match ${powershellLiteral(line)})`).join("")})`).join(" -or ")}`,
 		`    if (-not $disksChanged -or $dpTry -ge ${WINDOWS_DISKPART_TRIES}) { throw ("diskpart failed (exit " + $dpExit + "): " + ((@($dpSays) | Select-Object -Last 2) -join ' ')) }`,
 		`    Start-Sleep -Seconds ${WINDOWS_DISKPART_GAP_SECONDS}`,
 		"  }",
@@ -3458,7 +3454,7 @@ export function windowsCreateImageScript(imagePath: string, sizeBytes: number, s
 export function windowsSettleNewImageScript(stagedPath: string): string {
 	return [
 		"$ErrorActionPreference = 'Stop'",
-		`$new = ${psEscapeSingle(stagedPath)}`,
+		`$new = ${powershellLiteral(stagedPath)}`,
 		"if (-not (Test-Path -LiteralPath $new)) { 'GONE'; exit 0 }",
 		WINDOWS_ATTACHED_FUNCTION,
 		"try { $attached = AtomicAttached $new } catch { 'UNKNOWN'; exit 0 }",
@@ -3498,8 +3494,8 @@ export function windowsUnmountImageScript(
 ): string {
 	return [
 		"$ErrorActionPreference = 'Stop'",
-		`$img = ${psEscapeSingle(imagePath)}`,
-		`$mp = ${psEscapeSingle(mountPoint.endsWith("\\") ? mountPoint : `${mountPoint}\\`)}`,
+		`$img = ${powershellLiteral(imagePath)}`,
+		`$mp = ${powershellLiteral(mountPoint.endsWith("\\") ? mountPoint : `${mountPoint}\\`)}`,
 		// Another program opening the image file while Windows detaches it makes Get-DiskImage or Dismount-DiskImage
 		// fail with a sharing violation (HRESULT 0x80070020, whatever the display language): say so, with who holds it.
 		`trap { if ([string]$_.FullyQualifiedErrorId -like 'HRESULT 0x80070020,*') { 'IMAGE_IN_USE'; try { [AtomicWorktreeVolume]::Holders(@($img)) | ForEach-Object { 'HOLDER' + [char]9 + $_ } } catch { }; exit ${WINDOWS_UNMOUNT_IMAGE_IN_USE} }; break }`,
@@ -3510,7 +3506,7 @@ export function windowsUnmountImageScript(
 		"$parts = @(if ($disk) { Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue })",
 		"$locks = @()",
 		`$force = ${options.force ? "$true" : "$false"}`,
-		`Add-Type -TypeDefinition ${psEscapeSingle(WINDOWS_VOLUME_HELPER_SOURCE)}`,
+		`Add-Type -TypeDefinition ${powershellLiteral(WINDOWS_VOLUME_HELPER_SOURCE)}`,
 		"foreach ($volume in @($parts | ForEach-Object { (Get-Volume -Partition $_ -ErrorAction SilentlyContinue).Path } | Where-Object { $_ })) { $lock = $null; for ($try = 0; $try -lt $(if ($force) { 1 } else { 3 }) -and -not $lock; $try++) { if ($try -gt 0) { Start-Sleep -Milliseconds 500 }; $lock = [AtomicWorktreeVolume]::LockAndDismount($volume.TrimEnd('\\')) }; if ($lock) { $locks += $lock; continue }; $found = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($mp, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { [string]$_.ProcessId + [char]9 + $_.Name }); $found += @([AtomicWorktreeVolume]::Holders([AtomicWorktreeVolume]::RecentFiles($mp.TrimEnd('\\'), 1000))); $found | Select-Object -Unique | ForEach-Object { 'HOLDER' + [char]9 + $_ }; if (-not $force) { foreach ($l in $locks) { $l.Dispose() }; exit 3 } }",
 		"foreach ($pt in $parts) { if ($pt.AccessPaths -and ($pt.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $mp.TrimEnd('\\') })) { Remove-PartitionAccessPath -InputObject $pt -AccessPath $mp -ErrorAction SilentlyContinue } }",
 		"try { Dismount-DiskImage -ImagePath $img | Out-Null } finally { foreach ($l in $locks) { $l.Dispose() } }",
@@ -3539,8 +3535,8 @@ function windowsFolder(mountPoint: string): string {
 export function windowsPrepareMountPointScript(mountPoint: string): string {
 	return [
 		"$ErrorActionPreference = 'Stop'",
-		`$mp = ${psEscapeSingle(windowsFolder(mountPoint))}`,
-		`Add-Type -TypeDefinition ${psEscapeSingle(WINDOWS_MOUNT_POINT_HELPER_SOURCE)}`,
+		`$mp = ${powershellLiteral(windowsFolder(mountPoint))}`,
+		`Add-Type -TypeDefinition ${powershellLiteral(WINDOWS_MOUNT_POINT_HELPER_SOURCE)}`,
 		"$attributes = $null",
 		"try { $attributes = [System.IO.File]::GetAttributes($mp.TrimEnd('\\')) } catch { }",
 		"if ($attributes -ne $null -and ($attributes -band [System.IO.FileAttributes]::ReparsePoint)) { $target = [AtomicMountPoint]::ReparseTarget($mp); if (-not ($target -like '\\??\\Volume{*')) { Write-Output ('LINK' + [char]9 + $target); exit 8 }; if (-not [AtomicMountPoint]::VolumeAt($mp)) { if (-not [AtomicMountPoint]::Remove($mp)) { throw ('Could not remove the mount point of a missing volume at ' + $mp) }; Write-Output ('REMOVED' + [char]9 + $target) } }",
@@ -3572,7 +3568,7 @@ export function windowsMountImageScript(
 	mountPoint: string,
 	expected?: WindowsExpectedIdentity,
 ): string {
-	const guids = (expected?.partitionGuids ?? []).map((g) => psEscapeSingle(`{${g}}`)).join(", ");
+	const guids = (expected?.partitionGuids ?? []).map((g) => powershellLiteral(`{${g}}`)).join(", ");
 	const attachAndCheck = [
 		"if (-not $attachedHere) { $attachedNow = $true; Mount-DiskImage -ImagePath $img -NoDriveLetter | Out-Null }",
 		"$disk = Get-DiskImage -ImagePath $img | Get-Disk",
@@ -3597,11 +3593,11 @@ export function windowsMountImageScript(
 	return [
 		"$ErrorActionPreference = 'Stop'",
 		WINDOWS_ADMINISTRATOR_GUARD,
-		`$img = ${psEscapeSingle(imagePath)}`,
-		`$mp = ${psEscapeSingle(windowsFolder(mountPoint))}`,
-		`$wantDisk = ${psEscapeSingle(expected ? `{${expected.diskGuid}}` : "")}`,
+		`$img = ${powershellLiteral(imagePath)}`,
+		`$mp = ${powershellLiteral(windowsFolder(mountPoint))}`,
+		`$wantDisk = ${powershellLiteral(expected ? `{${expected.diskGuid}}` : "")}`,
 		`$wantParts = @(${guids})`,
-		`Add-Type -TypeDefinition ${psEscapeSingle(WINDOWS_MOUNT_POINT_HELPER_SOURCE)}`,
+		`Add-Type -TypeDefinition ${powershellLiteral(WINDOWS_MOUNT_POINT_HELPER_SOURCE)}`,
 		"$ok = $false; $attachedNow = $false; $addedPath = $false; $part = $null",
 		"$pre = Get-DiskImage -ImagePath $img -ErrorAction SilentlyContinue",
 		"$attachedHere = [bool]($pre -and $pre.Attached)",
@@ -3807,9 +3803,9 @@ export class WindowsReadOnlyCheckSession {
 export function windowsReclaimReadOnlyCheckScript(imagePath: string, folder: string): string {
 	return [
 		"$ErrorActionPreference = 'Stop'",
-		`$img = ${psEscapeSingle(imagePath)}`,
-		`$mp = ${psEscapeSingle(windowsFolder(folder))}`,
-		`Add-Type -TypeDefinition ${psEscapeSingle(WINDOWS_MOUNT_POINT_HELPER_SOURCE)}`,
+		`$img = ${powershellLiteral(imagePath)}`,
+		`$mp = ${powershellLiteral(windowsFolder(folder))}`,
+		`Add-Type -TypeDefinition ${powershellLiteral(WINDOWS_MOUNT_POINT_HELPER_SOURCE)}`,
 		"$shown = [AtomicMountPoint]::VolumeAt($mp)",
 		"$at = @(Get-Partition | Where-Object { @($_.AccessPaths) -icontains $mp })",
 		"$linked = [bool]((Get-Item -LiteralPath $mp -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint)",
@@ -4842,9 +4838,9 @@ export async function checkWindowsImageAttachmentState(
 export function windowsVerifyMountScript(imagePath: string, mountPoint: string): string {
 	return [
 		"$ErrorActionPreference = 'Stop'",
-		`$img = ${psEscapeSingle(imagePath)}`,
-		`$mp = ${psEscapeSingle(windowsFolder(mountPoint))}`,
-		`Add-Type -TypeDefinition ${psEscapeSingle(WINDOWS_MOUNT_POINT_HELPER_SOURCE)}`,
+		`$img = ${powershellLiteral(imagePath)}`,
+		`$mp = ${powershellLiteral(windowsFolder(mountPoint))}`,
+		`Add-Type -TypeDefinition ${powershellLiteral(WINDOWS_MOUNT_POINT_HELPER_SOURCE)}`,
 		"$shown = [AtomicMountPoint]::VolumeAt($mp)",
 		"if (-not $shown) { exit 0 }",
 		"$part = Get-Partition | Where-Object { $_.AccessPaths -icontains $shown } | Select-Object -First 1",
@@ -5336,8 +5332,8 @@ export function windowsCheckpointImageScript(
 	const unavailable = "'UNAVAILABLE' + [char]9 + $reason; exit 4";
 	return [
 		"$ErrorActionPreference = 'Stop'",
-		`$img = ${psEscapeSingle(imagePath)}`,
-		`$mp = ${psEscapeSingle(mountPoint.endsWith("\\") ? mountPoint : `${mountPoint}\\`)}`,
+		`$img = ${powershellLiteral(imagePath)}`,
+		`$mp = ${powershellLiteral(mountPoint.endsWith("\\") ? mountPoint : `${mountPoint}\\`)}`,
 		"$principal = New-Object System.Security.Principal.WindowsPrincipal([System.Security.Principal.WindowsIdentity]::GetCurrent())",
 		"if (-not $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) { 'UNAVAILABLE' + [char]9 + 'Atomic is not running elevated'; exit 4 }",
 		"$vss = Get-Service -Name VSS -ErrorAction SilentlyContinue",
@@ -5353,7 +5349,7 @@ export function windowsCheckpointImageScript(
 		"if ($created.ReturnValue -ne 0) { 'UNAVAILABLE' + [char]9 + ('Windows could not make a shadow copy of ' + $volumeRoot + ' (code ' + $created.ReturnValue + ')'); exit 4 }",
 		...(record
 			? [
-					`[System.IO.File]::WriteAllText(${psEscapeSingle(record.markerPath)}, (${psEscapeSingle(`${JSON.stringify(record.owner).slice(0, -1)},"shadowId":"`)} + $created.ShadowID + '"}'))`,
+					`[System.IO.File]::WriteAllText(${powershellLiteral(record.markerPath)}, (${powershellLiteral(`${JSON.stringify(record.owner).slice(0, -1)},"shadowId":"`)} + $created.ShadowID + '"}'))`,
 				]
 			: []),
 		"$shadow = Get-CimInstance -ClassName Win32_ShadowCopy | Where-Object { $_.ID -eq $created.ShadowID } | Select-Object -First 1",
@@ -5372,7 +5368,7 @@ export function windowsCheckpointImageScript(
 export function windowsShadowCopyProbeScript(folder: string): string {
 	return [
 		"$ErrorActionPreference = 'Stop'",
-		`$folder = ${psEscapeSingle(folder)}`,
+		`$folder = ${powershellLiteral(folder)}`,
 		"$principal = New-Object System.Security.Principal.WindowsPrincipal([System.Security.Principal.WindowsIdentity]::GetCurrent())",
 		"if (-not $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) { 'UNAVAILABLE' + [char]9 + 'Atomic is not running elevated'; exit 0 }",
 		"$vss = Get-Service -Name VSS -ErrorAction SilentlyContinue",
@@ -5437,8 +5433,8 @@ export async function probeWindowsShadowCopy(
 export function windowsLeftoverShadowCleanupScript(imagePath: string, shadowId: string): string {
 	return [
 		"$ErrorActionPreference = 'Stop'",
-		`$target = ${psEscapeSingle(imagePath)}`,
-		`$id = ${psEscapeSingle(shadowId)}`,
+		`$target = ${powershellLiteral(imagePath)}`,
+		`$id = ${powershellLiteral(shadowId)}`,
 		...windowsTargetVolumeLines("'KEPT'; exit 0"),
 		"$shadow = Get-CimInstance -ClassName Win32_ShadowCopy | Where-Object { $_.ID -eq $id } | Select-Object -First 1",
 		"if (-not $shadow) { 'GONE'; exit 0 }",
@@ -5452,7 +5448,7 @@ export function windowsLeftoverShadowCleanupScript(imagePath: string, shadowId: 
 export function windowsReleaseCheckpointScript(shadowId: string): string {
 	return [
 		"$ErrorActionPreference = 'Stop'",
-		`$id = ${psEscapeSingle(shadowId)}`,
+		`$id = ${powershellLiteral(shadowId)}`,
 		"Get-CimInstance -ClassName Win32_ShadowCopy | Where-Object { $_.ID -eq $id } | Remove-CimInstance",
 	].join("; ");
 }
@@ -5532,8 +5528,8 @@ const WINDOWS_IMAGE_ATTACHED =
 export function windowsAttachmentScript(imagePath: string, mountPoint: string): string {
 	return [
 		"$ErrorActionPreference = 'Stop'",
-		`$target = ${psEscapeSingle(trimTrailingChar(mountPoint, 0x5c))}`,
-		`$img = ${psEscapeSingle(imagePath)}`,
+		`$target = ${powershellLiteral(trimTrailingChar(mountPoint, 0x5c))}`,
+		`$img = ${powershellLiteral(imagePath)}`,
 		`try { ${WINDOWS_PARTITION_AT_TARGET}; if ($part) { 'folder:mounted' } else { 'folder:empty' } } catch { }`,
 		`try { 'image:' + $(${WINDOWS_IMAGE_ATTACHED}) } catch { }`,
 		"exit 0",
@@ -5578,8 +5574,8 @@ export function windowsRefuseNewEntriesScript(mountPoint: string, imagePath?: st
 	// folder's own rules show afterwards decides.
 	return [
 		"$ErrorActionPreference = 'Continue'",
-		`$mp = ${psEscapeSingle(mountPoint)}`,
-		`$img = ${psEscapeSingle(imagePath ?? "")}`,
+		`$mp = ${powershellLiteral(mountPoint)}`,
+		`$img = ${powershellLiteral(imagePath ?? "")}`,
 		// A path as Windows spells it in different places (`/` or `\`, a `\\?\` prefix, a trailing `\`, any case).
 		"function Norm([string]$p) { (($p -replace '/', '\\') -replace '^\\\\\\\\\\?\\\\(?=[A-Za-z]:)', '').TrimEnd('\\') }",
 		// What is at the folder. A reparse point is a mount point only when mountvol reads a volume from the folder itself
@@ -5830,7 +5826,7 @@ async function playBackStagedImageLog(imagePath: string, signal?: AbortSignal): 
 			: powershellErrorText(run.stderr.trim() || run.stdout.trim() || `exit ${run.exitCode}`);
 	// A check that can't run says as little as one that can't tell.
 	const attachment = await windowsImageAttachment(aside).catch(() => "unknown" as const);
-	const path = psEscapeSingle(aside);
+	const path = powershellLiteral(aside);
 	if (attachment === "attached") {
 		throw refuse(
 			`the copy at "${aside}" is still attached after diskpart (${ran}); Atomic attached it to play its log back, unless another program attached it at the same moment`,
@@ -5988,7 +5984,7 @@ function createWindowsMountController(): SnapshotMountController {
 
 	const isImageAttached = async (imagePath: string): Promise<boolean> => {
 		const res = await runPs(
-			`(Get-DiskImage -ImagePath ${psEscapeSingle(imagePath)} -ErrorAction SilentlyContinue).Attached`,
+			`(Get-DiskImage -ImagePath ${powershellLiteral(imagePath)} -ErrorAction SilentlyContinue).Attached`,
 			`check whether "${imagePath}" is attached`,
 		);
 		return res.stdout.trim() === "True";
@@ -6073,7 +6069,7 @@ function createWindowsMountController(): SnapshotMountController {
 				retryable: false,
 				message:
 					`${reason.message} The new image "${staged}" ${left === "ATTACHED" ? "is still attached" : "may still be attached"}, so Atomic kept it: ` +
-					`detach it in an administrator PowerShell with \`Dismount-DiskImage -ImagePath ${psEscapeSingle(staged)}\`, then delete its folder "${stagingDir}".`,
+					`detach it in an administrator PowerShell with \`Dismount-DiskImage -ImagePath ${powershellLiteral(staged)}\`, then delete its folder "${stagingDir}".`,
 				cause: new NewImageLeftAttached(staged),
 			});
 		},
@@ -6217,7 +6213,7 @@ function createWindowsMountController(): SnapshotMountController {
 		},
 
 		async attachedDevices(imagePath: string): Promise<readonly string[]> {
-			const img = psEscapeSingle(imagePath);
+			const img = powershellLiteral(imagePath);
 			const res = await runPsRaw(`$img = ${img}; ${WINDOWS_IMAGE_ATTACHED}`);
 			const answer = res.stdout.trim().split(/\r?\n/u).at(-1);
 			if (res.exitCode !== 0 || (answer !== "attached" && answer !== "detached")) {
@@ -6281,7 +6277,7 @@ function createWindowsMountController(): SnapshotMountController {
 
 		async mountedImagePath(mountPoint: string): Promise<string | undefined> {
 			if (await windowsNothingMountedAt(mountPoint)) return undefined;
-			const mp = psEscapeSingle(trimTrailingChar(mountPoint, 0x5c));
+			const mp = powershellLiteral(trimTrailingChar(mountPoint, 0x5c));
 			// An error answers "can't tell" (exit 5), never "nothing is mounted there".
 			const script = [
 				"$ErrorActionPreference = 'Stop'",

@@ -7,11 +7,16 @@
  */
 export function quoteShellWord(value: string, platform: NodeJS.Platform = process.platform): string {
 	if (platform === "win32") {
-		// PowerShell also reads the typographic single quotes U+2018 to U+201B as quote marks; each is doubled the same way.
 		// A flag stays bare: PowerShell passes `--grace` to a program as it is. `--%` alone would stop its parsing.
-		return /^[\w.\\/:-]+$/u.test(value) && value !== "--%"
-			? value
-			: `'${value.replace(/['\u2018-\u201b]/gu, "$&$&")}'`;
+		return /^[\w.\\/:-]+$/u.test(value) && value !== "--%" ? value : powershellLiteral(value);
 	}
 	return /^[\w./:@=+-]+$/u.test(value) ? value : `'${value.replace(/'/gu, "'\\''")}'`;
+}
+
+/**
+ * `value` as a PowerShell single-quoted string, always quoted: literal, `$` and backticks included. PowerShell reads
+ * the typographic single quotes U+2018 to U+201B as quote marks too, so each of them, like `'`, is doubled.
+ */
+export function powershellLiteral(value: string): string {
+	return `'${value.replace(/['\u2018-\u201b]/gu, "$&$&")}'`;
 }
