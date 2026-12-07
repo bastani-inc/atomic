@@ -125,8 +125,9 @@ describe("resolving the auth file's real path (pi #11655)", () => {
 	});
 
 	it("reports an ENOENT for a file that no longer exists without retrying", () => {
-		realpath.override = (path) => {
-			rmSync(path, { force: true });
+		// On Windows the backend resolves the file's folder first, so remove the file itself.
+		realpath.override = () => {
+			rmSync(authPath, { force: true });
 			throw errorWithCode("ENOENT");
 		};
 
