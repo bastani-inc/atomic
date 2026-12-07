@@ -404,7 +404,13 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 				"the write made just before the release is saved",
 			);
 		} finally {
-			if (holderPid !== undefined && /^\d+$/u.test(holderPid)) {
+			// Only while the holder still runs is its pid still its own.
+			if (
+				holder.exitCode === null &&
+				holder.signalCode === null &&
+				holderPid !== undefined &&
+				/^\d+$/u.test(holderPid)
+			) {
 				spawnSync(systemProgram("sudo"), ["-n", systemProgram("kill"), holderPid], { stdio: "ignore" });
 			}
 			holder.kill();

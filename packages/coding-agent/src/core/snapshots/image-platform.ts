@@ -2325,7 +2325,17 @@ async function thawLinuxMount(mountPoint: string): Promise<void> {
 			);
 			guard?.disarm();
 			// The guard holds the worktree folder open until it ends: an unmount right after would find it busy.
-			if (guard !== undefined) await Promise.race([guard.ended, sleepFor(LINUX_THAW_TIMEOUT_MS)]);
+			if (guard !== undefined) {
+				let timer: NodeJS.Timeout | undefined;
+				await Promise.race([
+					guard.ended,
+					new Promise<void>((done) => {
+						timer = setTimeout(done, LINUX_THAW_TIMEOUT_MS);
+						timer.unref();
+					}),
+				]);
+				clearTimeout(timer);
+			}
 			return;
 		} catch (error) {
 			lastError = error;
@@ -2741,12 +2751,6 @@ const LOOP_MAJOR = "7";
 /** Most file systems kept in files inside each other that `mergedDiffRoom` follows before it gives up. */
 const MAX_LOOP_HOPS = 8;
 
-/** The source of the mount at `mountPoint` when it is a loop device (`/dev/loopN`), from this process's mount table. */
-async function linuxMountSource(mountPoint: string): Promise<string | undefined> {
-	const source = (await readLinuxMountIdentity(mountPoint))?.source;
-	return source !== undefined && /^\/dev\/loop\d+$/u.test(source) ? source : undefined;
-}
-
 /**
  * Writes every change of the mounted worktree's file system to its image before a detach: a sync of it, then a freeze
  * and thaw (the freeze writes everything first, and fails when it can't), through the system's own programs. The thaw
@@ -2757,7 +2761,8 @@ async function flushLinuxWorktreeBeforeDetach(
 	context: SnapshotCheckpointContext,
 ): Promise<void> {
 	try {
-		await runLinuxSystemTool("sync", ["-f", context.mountPoint], `flush the worktree at "${context.mountPoint}"`);
+		// Through the write-error record, so an error reported only to this sync still stops every later save.
+		if (!(await syncLinuxWorktree(context))) throw new Error("the system's sync could not be run");
 		if (typeof controller.freeze === "function" && typeof controller.thaw === "function") {
 			const unstoppable = { ...context, signal: undefined };
 			await controller.freeze(unstoppable);
@@ -2768,6 +2773,8 @@ async function flushLinuxWorktreeBeforeDetach(
 			}
 		}
 	} catch (error) {
+		// A write error the file system reported keeps its own message: it says what failed and how to recover.
+		if (error instanceof SnapshotError && error.code === "corrupt") throw error;
 		const detail = error instanceof Error ? error.message : String(error);
 		throw new SnapshotError({
 			code: "io",
@@ -2949,7 +2956,10 @@ export async function assertNoWorktreeWriteErrorSinceMount(
  */
 export async function syncLinuxWorktree(context: SnapshotMountContext): Promise<boolean> {
 	if (process.platform !== "linux") return false;
-	const res = await runCommandAsync("sync", ["-f", context.mountPoint], { signal: context.signal }).catch((error) => {
+	// The system's own `sync`, never one found on the caller's PATH.
+	const program = await findPrivilegedProgram("sync");
+	if (program === undefined) return false;
+	const res = await runCommandAsync(program, ["-f", context.mountPoint], { signal: context.signal }).catch((error) => {
 		if (context.signal?.aborted) throw error;
 		return undefined;
 	});
@@ -3032,8 +3042,11 @@ async function linuxLoopDevicesOf(imagePath: string): Promise<readonly string[]>
 	return devices;
 }
 
+/** The mount controllers Atomic itself made for Linux, whose worktrees a detach flushes first (see `detachForDiff`). */
+const builtInLinuxControllers = new WeakSet<SnapshotMountController>();
+
 function createLinuxMountController(): SnapshotMountController {
-	return {
+	const controller: SnapshotMountController = {
 		async createImage({ imagePath, sizeBytes, format, signal }) {
 			if (format !== "xfs-raw") {
 				throw new SnapshotError({
@@ -3234,6 +3247,8 @@ function createLinuxMountController(): SnapshotMountController {
 		attachedDevices: linuxLoopDevicesOf,
 		mountedImagePath: getLinuxMountedBackingImage,
 	};
+	builtInLinuxControllers.add(controller);
+	return controller;
 }
 
 function trimTrailingChar(value: string, charCode: number): string {
@@ -8321,7 +8336,7 @@ async function detachForDiff(
 	// one too: the file system would stay alive with its latest writes in memory, and the save would read an image
 	// without them. So the worktree's file system (one, whatever namespaces hold it) is flushed and frozen first, which
 	// puts every write made before the save in the image. Any failure refuses the save with the worktree still mounted.
-	if (process.platform === "linux" && wasMounted && (await linuxMountSource(context.mountPoint)) !== undefined) {
+	if (process.platform === "linux" && wasMounted && builtInLinuxControllers.has(controller)) {
 		await flushLinuxWorktreeBeforeDetach(controller, context);
 	}
 	let detached: Awaited<ReturnType<SnapshotMountController["unmount"]>>;
