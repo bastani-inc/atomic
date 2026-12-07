@@ -501,18 +501,18 @@ export class RpcClient extends RpcClientApi {
 			);
 		} finally {
 			if (this.stoppingEngine === child) this.stoppingEngine = undefined;
+			await this.beginTerminalDrain(endedGeneration, stopError, true);
+			this.stopReadingStdout?.();
+			this.stopReadingStdout = null;
+			this.generation += 1;
+			this.drainedFailure = undefined;
+			this.pendingRequests.rejectAll(stopError);
+			this.rejectEventWaits(stopError);
+			this.eventBuffer?.dispose();
+			this.eventBuffer = undefined;
+			this.activeActivityIds.clear();
+			this.notifyActivity(false);
 		}
-		await this.beginTerminalDrain(endedGeneration, stopError, true);
-		this.stopReadingStdout?.();
-		this.stopReadingStdout = null;
-		this.generation += 1;
-		this.drainedFailure = undefined;
-		this.pendingRequests.rejectAll(stopError);
-		this.rejectEventWaits(stopError);
-		this.eventBuffer?.dispose();
-		this.eventBuffer = undefined;
-		this.activeActivityIds.clear();
-		this.notifyActivity(false);
 	}
 
 	/** Subscribe to agent events. */

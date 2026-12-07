@@ -548,24 +548,78 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 
 		// 6. Passive waitForIdle() / collectEvents() disconnect without a prompt stays unassociated (no accepted claim).
 		const passiveCrashClient = new RpcClient({
-			cliPath: writeChildScript("setTimeout(() => process.exit(46), 30); process.stdin.resume();"),
+			cliPath: writeChildScript(`
+import { createInterface } from "node:readline";
+createInterface({ input: process.stdin }).on("line", (line) => {
+	const command = JSON.parse(line);
+	if (command.type === "get_state") {
+		process.stdout.write(JSON.stringify({ id: command.id, type: "response", command: "get_state", success: true, data: {} }) + "\\n");
+		return;
+	}
+	process.exit(46);
+});
+`),
+			runtimeExecutable: process.execPath,
 		});
 		clients.push(passiveCrashClient);
 		await passiveCrashClient.start();
-		const [passiveIdleErr, passiveCollectErr] = await Promise.all([
-			passiveCrashClient.waitForIdle(5_000).then(
-				() => undefined,
-				(error: unknown) => error,
-			),
-			passiveCrashClient.collectEvents(5_000).then(
-				() => undefined,
-				(error: unknown) => error,
-			),
-		]);
+		await passiveCrashClient.getState();
+		const passiveIdle = passiveCrashClient.waitForIdle(5_000).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		const passiveCollect = passiveCrashClient.collectEvents(5_000).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		void passiveCrashClient.getCommands().catch(() => {});
+		const [passiveIdleErr, passiveCollectErr] = await Promise.all([passiveIdle, passiveCollect]);
 		assert.equal(isRpcTransportFailure(passiveIdleErr), true);
 		assert.equal(isRpcRequestAcceptedFailure(passiveIdleErr), false);
 		assert.equal(isRpcTransportFailure(passiveCollectErr), true);
 		assert.equal(isRpcRequestAcceptedFailure(passiveCollectErr), false);
+
+		// 7. Failed stop() termination still runs bounded drain/rejection for in-flight requests and preserves stop error.
+		const failedStopClient = new RpcClient({
+			cliPath: writeChildScript("process.stdin.resume();"),
+			runtimeExecutable: process.execPath,
+		});
+		await failedStopClient.start();
+		const child = (failedStopClient as unknown as { process: import("node:child_process").ChildProcess }).process;
+		const realKill = child.kill.bind(child);
+		child.kill = () => {
+			throw new Error("simulated kill failure");
+		};
+		const failedStopStream = new Writable({
+			write(_chunk, _encoding, _callback) {
+				// Hold callback so the prompt stays in-flight when stop() closes the writer.
+			},
+		});
+		(failedStopClient as unknown as { stdinWriter: QueuedWriter }).stdinWriter = new QueuedWriter(failedStopStream);
+		const inFlightOnFailedStop = failedStopClient.promptAndWait("in-flight-failed-stop", undefined, 30_000).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		try {
+			await assert.rejects(failedStopClient.stop(), /simulated kill failure/);
+			const failedStopPromptErr = await Promise.race([
+				inFlightOnFailedStop,
+				new Promise<string>((resolve) => setTimeout(() => resolve("HUNG"), 2_000)),
+			]);
+			assert.notEqual(
+				failedStopPromptErr,
+				"HUNG",
+				"in-flight prompt must reject even when stop() termination fails",
+			);
+			assert.equal(isRpcTransportFailure(failedStopPromptErr), true);
+			assert.equal(isRpcRequestAcceptedFailure(failedStopPromptErr), true);
+			assert.equal(isEngineSendFailure(failedStopPromptErr), false);
+			assert.equal((failedStopClient as unknown as { eventListeners: unknown[] }).eventListeners.length, 0);
+			assert.equal((failedStopClient as unknown as { eventWaitRejectors: Set<unknown> }).eventWaitRejectors.size, 0);
+		} finally {
+			child.kill = realKill;
+			if (child.exitCode === null && child.signalCode === null) realKill("SIGKILL");
+		}
 
 		// 7. In-flight active write on an interactive engine whose bytes reached the child before shutdown:
 		//    keeping the pending request through stdout drain preserves late `engine_request_accepted` evidence.
