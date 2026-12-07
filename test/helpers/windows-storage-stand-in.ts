@@ -52,6 +52,8 @@ export interface WindowsStorageModel {
 	processes: { ProcessId: number; Name: string; ExecutablePath: string }[];
 	/** Volume name → how many lock attempts fail before `LockAndDismount` locks it; absent means it locks at once. */
 	lockFailures: Record<string, number>;
+	/** Volume name → until when (milliseconds since 1970) every lock attempt fails, as while something holds it. */
+	lockHeldUntil: Record<string, number>;
 	/** What Restart Manager reports as using files: `pid<TAB>name` lines. */
 	holders: string[];
 	/** What Restart Manager reports on its next asks, one list per ask, before it falls back to `holders`. */
@@ -92,6 +94,7 @@ export function emptyModel(): WindowsStorageModel {
 		staleMountPoints: {},
 		processes: [],
 		lockFailures: {},
+		lockHeldUntil: {},
 		holders: [],
 		holdersQueue: [],
 		stuckAttached: [],
@@ -294,6 +297,7 @@ class AtomicWorktreeVolume {
     $left = 0
     if ($s.lockFailures.ContainsKey($volume)) { $left = [int]$s.lockFailures[$volume] }
     if ($left -gt 0) { $s.lockFailures[$volume] = $left - 1; Save-FakeState $s; return $null }
+    if ($s.lockHeldUntil -and $s.lockHeldUntil.ContainsKey($volume) -and [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -lt [long]$s.lockHeldUntil[$volume]) { return $null }
     return [FakeVolumeLock]::new($volume)
   }
   static [string[]] RecentFiles([string]$root, [int]$limit) {

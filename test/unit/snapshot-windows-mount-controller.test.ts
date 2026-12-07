@@ -513,6 +513,7 @@ controllerTest("detaching a worktree image with the built-in Windows controller"
 		assert.equal(isUnnamedHolderRefusal(error), false);
 		assert.deepEqual(w.standIn.read().attached, [w.image]);
 		assert.deepEqual(folderPaths(w), [VOLUME, `${w.mountPoint}\\`]);
+		assert.equal(scriptsRun(w, "AtomicWorktreeVolume"), 1, "a program Windows names refuses the detach at once");
 	});
 
 	test("names at most eight programs that use the worktree", async () => {
@@ -529,24 +530,6 @@ controllerTest("detaching a worktree image with the built-in Windows controller"
 			error.message,
 			/using the folder: p0\.exe \(pid 100\), p1\.exe \(pid 101\), p2\.exe \(pid 102\), p3\.exe \(pid 103\), p4\.exe \(pid 104\), p5\.exe \(pid 105\), p6\.exe \(pid 106\), p7\.exe \(pid 107\)\. Stop them/u,
 		);
-	});
-
-	test("says what may use the worktree when Windows names no program", async () => {
-		const w = await attached((model) => {
-			model.lockFailures[LOCKED] = 3;
-		});
-
-		const error = await rejection(
-			w.controller.unmount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" }),
-		);
-
-		assert.ok(
-			error.message.startsWith(
-				`Windows can't detach the worktree image at "${w.mountPoint}" to save it, because programs are using the folder (a shell or editor whose current folder is inside it, or a program watching it). Stop them`,
-			),
-			error.message,
-		);
-		assert.equal(isUnnamedHolderRefusal(error), true);
 	});
 
 	test("detaches anyway when only the processes the caller lets go use the worktree, and reports them", async () => {
@@ -603,11 +586,27 @@ controllerTest("detaching a worktree image with the built-in Windows controller"
 		assert.equal(scriptsRun(w, "AtomicWorktreeVolume"), 1, "no forced detach");
 	});
 
-	test("refuses when Windows names nobody, even with processes the caller lets go", async () => {
+	test("detaches once something Windows doesn't name lets go of the worktree within about 7 seconds", async () => {
+		// As an antivirus scan or the search indexer holds a volume that was just written, for 2 seconds.
+		const started = Date.now();
 		const w = await attached((model) => {
-			model.lockFailures[LOCKED] = 6;
+			model.lockHeldUntil[LOCKED] = Date.now() + 2_000;
 		});
 
+		const outcome = await w.controller.unmount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" });
+
+		assert.equal(outcome, undefined);
+		assert.ok(Date.now() - started >= 2_000);
+		assert.deepEqual(w.standIn.read().attached, []);
+		assert.ok(scriptsRun(w, "AtomicWorktreeVolume") > 1, "the detach was tried again");
+	}, 60_000);
+
+	test("refuses when Windows names nobody for about 7 seconds, even with processes the caller lets go", async () => {
+		const w = await attached((model) => {
+			model.lockHeldUntil[LOCKED] = Date.now() + 10 * 60_000;
+		});
+
+		const started = Date.now();
 		const error = await rejection(
 			w.controller.unmount({
 				imagePath: w.image,
@@ -616,7 +615,16 @@ controllerTest("detaching a worktree image with the built-in Windows controller"
 				forceWhenOnlyHeldBy: [31],
 			}),
 		);
+		assert.ok(Date.now() - started >= 7_000, "it waited about 7 seconds");
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "busy");
 		assert.equal(isUnnamedHolderRefusal(error), true);
+		assert.ok(
+			error.message.startsWith(
+				`Windows can't detach the worktree image at "${w.mountPoint}" to save it, because programs are using the folder (a shell or editor whose current folder is inside it, or a program watching it). Stop them`,
+			),
+			error.message,
+		);
 
 		const none = await rejection(
 			w.controller.unmount({
@@ -629,7 +637,7 @@ controllerTest("detaching a worktree image with the built-in Windows controller"
 		assert.ok(isSnapshotError(none));
 		assert.equal(none.code, "busy");
 		assert.deepEqual(w.standIn.read().attached, [w.image]);
-	});
+	}, 60_000);
 
 	test("with force, detaches in one run although programs use the worktree, and reports them", async () => {
 		const w = await attached((model) => {
@@ -725,6 +733,7 @@ controllerTest("the current folder of a process inside a worktree the Windows co
 		const w = await attachedFrom();
 		w.standIn.update((model) => {
 			model.lockFailures[VOLUME.slice(0, -1)] = 3;
+			model.holders = ["40\teditor.exe"];
 		});
 
 		await rejection(w.controller.unmount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" }));

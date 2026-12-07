@@ -496,6 +496,12 @@ export function sameBackingFile(recorded: BackingFileStatStamp, live: BackingFil
 /** Waits before each retry of a rename Windows refused while another program still had the file open. */
 const WINDOWS_HELD_FILE_RETRY_DELAYS_MS = [100, 200, 500, 1_000, 2_000, 3_000] as const;
 
+/**
+ * How long a Windows detach is tried again while something Windows doesn't name holds the worktree, the same bound as a
+ * rename of a new file another program holds.
+ */
+const WINDOWS_UNNAMED_HOLDER_WAIT_MS = 7_000;
+
 /** The errno of `error` or its cause when it says Windows refused a file another program has open, else `undefined`. */
 function windowsHeldFileCode(error: unknown): string | undefined {
 	for (let e: unknown = error, depth = 0; e !== undefined && e !== null && depth < 4; depth += 1) {
@@ -4043,7 +4049,25 @@ function createWindowsMountController(): SnapshotMountController {
 			};
 			let res: CommandResult;
 			try {
-				res = await runPsRaw(windowsUnmountImageScript(imagePath, mountPoint, { force }), signal);
+				const detach = () => runPsRaw(windowsUnmountImageScript(imagePath, mountPoint, { force }), signal);
+				res = await detach();
+				// Something Windows can't name, usually an antivirus scan or the search indexer reading a volume that was just
+				// written, can hold it for a few seconds: the detach is tried again for about 7 seconds before it is refused. A
+				// program Windows names refuses it at once.
+				const deadline = Date.now() + WINDOWS_UNNAMED_HOLDER_WAIT_MS;
+				for (
+					let attempt = 0;
+					!force && res.exitCode === 3 && windowsHolders(res.stdout).length === 0;
+					attempt += 1
+				) {
+					const wait = Math.min(
+						WINDOWS_HELD_FILE_RETRY_DELAYS_MS[Math.min(attempt, WINDOWS_HELD_FILE_RETRY_DELAYS_MS.length - 1)]!,
+						deadline - Date.now(),
+					);
+					if (wait <= 0) break;
+					await sleepFor(wait, signal ? { signal } : undefined);
+					res = await detach();
+				}
 			} catch (error) {
 				restoreCwd();
 				throw error;
