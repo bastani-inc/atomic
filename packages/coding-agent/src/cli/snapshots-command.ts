@@ -218,7 +218,8 @@ Commands for a program that runs worktrees for others (a pool host), usually wit
   release     Have the helper delete its kept copy (--handle). Running it again is safe.
   fetch       Write a prepared base read-only at --output, only when its ID and SHA-256s are the expected ones and
               only in a folder no one but you or root can change (Linux only). --output must be outside
-              snapshots.baseCacheDir, where Atomic keeps and replaces its own copies of bases.
+              snapshots.baseCacheDir, where Atomic keeps and replaces its own copies of bases, and an --output
+              that isn't there yet must not hold snapshots.baseCacheDir.
   ensure      Download and verify a prepared base into snapshots.baseCacheDir.
   seed        Add a prepared base file (or a base already in storage) to snapshots.baseCacheDir.
   verify      Re-hash the cached bases that are due (all of them with --all) and remove any that no longer match.

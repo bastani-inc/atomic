@@ -1140,6 +1140,50 @@ describe.skipIf(!canPlaceFetchedBase)("the base cache a fetch uses", () => {
 		}
 		assert.deepEqual(readdirSync(here), []);
 	});
+
+	test("keeps an exact copy at the output without the base cache, even when the base cache folder is set inside the output", async () => {
+		const sandbox = createSnapshotSandbox("atomic-host-checks-");
+		const { base } = await published(sandbox);
+		const root = realpathSync(sandbox.root);
+		const output = join(root, "out", "b.img");
+		await fetchWith(sandbox, base, join(root, "cache"), output);
+
+		const kept = await fetchWith(sandbox, base, join(output, "cache"), output);
+
+		assert.deepEqual([kept.path, kept.alreadyPresent], [output, true]);
+		assert.equal(statSync(output).isFile(), true);
+	});
+
+	test("refuses a base cache folder inside the output before making anything", async () => {
+		const sandbox = createSnapshotSandbox("atomic-host-checks-");
+		const { base } = await published(sandbox);
+		const root = realpathSync(sandbox.root);
+		const output = join(root, "out", "b.img");
+		const error = await refusal(() => fetchWith(sandbox, base, join(output, "cache"), output));
+		assert.deepEqual(parts(error), {
+			code: "invalid-setting",
+			retryable: false,
+			message: `The base cache folder "${output}/cache" is in "${output}", where Atomic would place the fetched base, so Atomic won't make the base cache there. Set snapshots.baseCacheDir to a folder outside "${output}", or choose an output that doesn't hold the base cache folder.`,
+		});
+		assert.equal(existsSync(join(root, "out")), false);
+	});
+
+	test("refuses a base cache folder that reaches inside the output through a link", async () => {
+		const sandbox = createSnapshotSandbox("atomic-host-checks-");
+		const { base } = await published(sandbox);
+		const root = realpathSync(sandbox.root);
+		const out = join(root, "out");
+		mkdirSync(out);
+		symlinkSync(out, join(root, "link"));
+		const output = join(out, "b.img");
+		const error = await refusal(() => fetchWith(sandbox, base, join(root, "link", "b.img", "cache"), output));
+		assert.deepEqual(parts(error), {
+			code: "invalid-setting",
+			retryable: false,
+			message: `The base cache folder "${output}/cache" is in "${output}", where Atomic would place the fetched base, so Atomic won't make the base cache there. Set snapshots.baseCacheDir to a folder outside "${output}", or choose an output that doesn't hold the base cache folder.`,
+		});
+		assert.deepEqual(readdirSync(out), []);
+	});
 });
 
 describe.skipIf(process.platform === "linux")("fetching a base where a folder's mode doesn't show every grant", () => {
