@@ -17,6 +17,7 @@ import { lifecycleScopeForOwner } from "../session-lifecycle-scope.ts";
 import { drainSessionWork, hasCallingSessionWork, trackSessionWork } from "../session-lifecycle-work.ts";
 import { checkedCustomMessage, checkedCustomType, checkedLabel } from "../session-manager-entries.ts";
 import type { AgentPanelSource } from "../tasks/agent-panel-source.ts";
+import type { BuiltinExtensionAPI } from "./builtin-api.ts";
 import { isBuiltinMcpEntry } from "./builtin-extension-entry-labels.ts";
 import {
 	assertExtensionAction,
@@ -598,7 +599,7 @@ export function createExtensionAPI(
 		},
 
 		events,
-	} as ExtensionAPI;
+	} as BuiltinExtensionAPI;
 
 	return {
 		api,

@@ -819,7 +819,7 @@ export class ExtensionRunner {
 		return this.extensions.map((extension) => extension.path);
 	}
 
-	/** The paths of the extensions `which` selects that handle `eventType`. */
+	/** @internal The paths of the extensions `which` selects that handle `eventType`. */
 	extensionsHandling(eventType: string, which: (extension: Extension) => boolean): string[] {
 		return this.extensions
 			.filter((extension) => which(extension) && (extension.handlers.get(eventType)?.length ?? 0) > 0)

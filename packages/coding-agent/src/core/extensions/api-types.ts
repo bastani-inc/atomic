@@ -6,13 +6,7 @@ import type { KeyId } from "@bastani/atomic-tui";
 import type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../cache-warmer.ts";
 import type { EventBus } from "../event-bus.js";
 import type { ExecOptions, ExecResult } from "../exec.ts";
-import type {
-	McpServerConfig,
-	McpServerContribution,
-	McpToolCallHandler,
-	McpToolCallOptions,
-	McpToolCallResult,
-} from "../mcp-servers.ts";
+import type { McpServerConfig, McpServerContribution, McpToolCallOptions, McpToolCallResult } from "../mcp-servers.ts";
 import type { CustomMessage } from "../messages.ts";
 import type { DefaultResourceLoaderInheritanceSnapshot } from "../resource-loader.ts";
 import type { SlashCommandInfo } from "../slash-commands.js";
@@ -253,9 +247,6 @@ export interface ExtensionAPI {
 		args?: Record<string, unknown>,
 		options?: McpToolCallOptions,
 	): Promise<McpToolCallResult>;
-
-	/** Internal: the built-in MCP integration answers `callMcpTool()` through the session's connections. */
-	serveMcpToolCalls?: (handler: McpToolCallHandler) => () => void;
 
 	/**
 	 * Return the resource-loader options that child Atomic sessions should inherit without sharing this loader instance.
