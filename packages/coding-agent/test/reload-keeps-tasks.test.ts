@@ -9,12 +9,7 @@ import type { ExtensionFactory } from "../src/core/extensions/index.js";
 import { createExtensionRuntime } from "../src/core/extensions/loader.js";
 import { InMemorySettingsStorage, SettingsManager } from "../src/core/settings-manager.js";
 import type { AgentTaskHost } from "../src/core/tasks/agent-adapter.js";
-import { ChildTaskWaits, createChildCommandTaskOwner } from "../src/core/tasks/child-command-owner.js";
-import {
-	formatTaskCompletion,
-	TASK_COMPLETION_MESSAGE_TYPE,
-	waitingReleasedTools,
-} from "../src/core/tasks/completion.js";
+import { formatTaskCompletion, waitingReleasedTools } from "../src/core/tasks/completion.js";
 import type { OperationId, TaskId, TaskResult } from "../src/core/tasks/contracts.js";
 import { OwnerTaskStore } from "../src/core/tasks/owner-store.js";
 import {
@@ -25,86 +20,22 @@ import {
 	taskResumer,
 } from "../src/core/tasks/task-resumer.js";
 import { ownerTaskViewSource } from "../src/core/tasks/task-view-source.js";
-import type { BashToolDetails } from "../src/core/tools/bash.js";
-import { createHarness, type Harness } from "./suite/harness.js";
+import {
+	chat,
+	disposeHarnesses,
+	finish,
+	harnesses,
+	lease,
+	notices,
+	settled,
+	startBackground,
+	tool,
+	waitingCommand,
+} from "./reload-shells.js";
+import { createHarness } from "./suite/harness.js";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.js";
 
-const harnesses: Harness[] = [];
-afterEach(async () => {
-	while (harnesses.length > 0) {
-		const harness = harnesses.pop()!;
-		await harness.session.dispose().catch(() => {});
-		await harness.cleanup();
-	}
-});
-
-const shellName = process.platform === "win32" ? "powershell" : "bash";
-const waitingCommand =
-	process.platform === "win32"
-		? "$value = [Console]::ReadLine(); Write-Output 'shell done'"
-		: "read value; printf 'shell done'";
-
-async function chat(): Promise<Harness> {
-	const harness = await createHarness({ initialActiveToolNames: ["bash", "powershell", "kill"] });
-	harnesses.push(harness);
-	harness.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("Noted.")));
-	return harness;
-}
-
-function tool(session: AgentSession, name: string) {
-	const registered = session.agent.state.tools.find((item) => item.name === name);
-	assert.ok(registered, `${name} is registered`);
-	return registered;
-}
-
-async function startBackground(session: AgentSession, command = waitingCommand): Promise<TaskId> {
-	const result = await tool(session, shellName).execute("launch", {
-		command,
-		wait: { kind: "background" },
-		timeout: 30,
-	});
-	const observation = (result.details as BashToolDetails).observation;
-	assert.equal(observation?.kind, "yielded");
-	return observation.taskId;
-}
-
-async function finish(session: AgentSession, id: TaskId): Promise<void> {
-	const host = session.getAgentTaskHost();
-	const task = host.resolveTask(id);
-	assert.ok(task.ok);
-	const { supervisor } = host.ownerBinding;
-	const input = supervisor.taskStdin(task.value);
-	assert.ok(input.ok);
-	const written = await supervisor.writeTaskInput(input.value, crypto.randomUUID() as OperationId, {
-		kind: "bytes",
-		bytes: Buffer.from("go\n"),
-	});
-	assert.ok(written.ok);
-}
-
-function lease(session: AgentSession, id: TaskId) {
-	const task = session.getAgentTaskHost().resolveTask(id);
-	assert.ok(task.ok);
-	return task.value;
-}
-
-async function settled(session: AgentSession, id: TaskId): Promise<TaskResult> {
-	for (;;) {
-		const observed = await session.getAgentTaskHost().waitForTask(id);
-		assert.ok(observed.ok);
-		if (observed.value.kind === "settled") return observed.value.result;
-	}
-}
-
-function notices(harness: Harness): string[] {
-	return harness.sessionManager
-		.getEntries()
-		.flatMap((entry) =>
-			entry.type === "custom_message" && entry.customType === TASK_COMPLETION_MESSAGE_TYPE
-				? [typeof entry.content === "string" ? entry.content : JSON.stringify(entry.content)]
-				: [],
-		);
-}
+afterEach(disposeHarnesses);
 
 /** A subagent task that runs until it is stopped, as the subagent tool's are. */
 async function startAgent(session: AgentSession): Promise<TaskId> {
@@ -228,59 +159,6 @@ test("kill stops a shell by the id it had before /reload", async () => {
 	assert.equal(result.kind === "cancelled" ? result.cause : undefined, "user");
 });
 
-test("a shell that ends while the session reloads delivers one notice, once the reload is done", async () => {
-	const harness = await chat();
-	const { session } = harness;
-	const id = await startBackground(session);
-	let duringReload: string[] | undefined;
-	await session.reload({
-		async beforeSessionStart() {
-			await finish(session, id);
-			assert.equal((await settled(session, id)).kind, "completed");
-			await session._taskCompletionOutbox?.flush();
-			duringReload = notices(harness);
-		},
-	});
-	assert.deepEqual(duringReload, [], "no notice reaches the session while it reloads");
-	await vi.waitFor(() => assert.equal(notices(harness).length, 1), { timeout: 10_000 });
-	assert.match(notices(harness)[0]!, new RegExp(`Task: ${id}`));
-	await session._taskCompletionOutbox?.flush();
-	assert.equal(notices(harness).length, 1, "the notice is delivered once");
-});
-
-test("nothing launches in the owner while the session reloads, not even a subagent's shell; launches work again after", async () => {
-	const { session } = await chat();
-	session.pauseQueuedMessages();
-	// A subagent holds its parent's owner and launches its shells there directly, as an SDK host can.
-	const { supervisor, owner } = session.getAgentTaskHost().ownerBinding;
-	let refused: unknown;
-	await session.reload({
-		async beforeSessionStart() {
-			refused = await supervisor
-				.startCommandTask(
-					owner,
-					{ kind: "command", command: waitingCommand, terminal: { kind: "pipe" }, launchedBy: "child-session" },
-					crypto.randomUUID() as OperationId,
-					undefined,
-					"subagent-child",
-				)
-				.then(
-					() => undefined,
-					(error: unknown) => error,
-				);
-		},
-	});
-	assert.match(
-		String(refused),
-		/SessionReloading: the session is reloading; launch this again once the reload is done/,
-	);
-	assert.equal((refused as { code?: string }).code, "SessionReloading");
-	assert.equal(session.getAgentTaskHost().taskRecords().length, 0, "the refused launch left no task");
-	const id = await startBackground(session);
-	await finish(session, id);
-	assert.equal((await settled(session, id)).kind, "completed");
-});
-
 test("a /reload that raises tasks.maxShellCommands starts another session's queued shell at once", async () => {
 	const settings = new InMemorySettingsStorage();
 	settings.withLock("global", () => JSON.stringify({ tasks: { maxShellCommands: 1 } }));
@@ -307,76 +185,6 @@ test("a /reload that raises tasks.maxShellCommands starts another session's queu
 	await strict.session.reload();
 	// Nothing else launches or ends, and nothing reads the queue: the reload itself hands out the new slots.
 	await vi.waitFor(() => assert.ok(existsSync(started), "the queued shell started"), { timeout: 10_000 });
-});
-
-test("a shell still waiting for a slot when /reload runs never starts, and the next launch takes its place", async () => {
-	const harness = await createHarness({
-		initialActiveToolNames: ["bash", "powershell", "kill"],
-		settings: { tasks: { maxShellCommands: 1 } },
-	});
-	harnesses.push(harness);
-	harness.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("Noted.")));
-	const { session } = harness;
-	session.pauseQueuedMessages();
-	const running = await startBackground(session);
-	const queued = await startBackground(session);
-	assert.ok(session.getAgentTaskHost().ownerBinding.supervisor.commandSlotPlace(lease(session, queued)));
-	await session.reload();
-	assert.deepEqual(await settled(session, queued), { kind: "cancelled", cause: "owner-close", reload: true });
-	const next = await startBackground(session);
-	await finish(session, running);
-	assert.equal((await settled(session, running)).kind, "completed", "the running shell went on");
-	await finish(session, next);
-	assert.equal((await settled(session, next)).kind, "completed", "the next launch got the freed slot");
-});
-
-test("a subagent's shell that ends while its parent reloads reaches the subagent once, after the reload", async () => {
-	const { session } = await chat();
-	session.pauseQueuedMessages();
-	const delivered: string[] = [];
-	const owner = createChildCommandTaskOwner(() => session.getAgentTaskHost()).bind(
-		"child-session",
-		{
-			isOpen: () => true,
-			deliver: async (message) => {
-				delivered.push(message.details.completionId);
-			},
-		},
-		new ChildTaskWaits(),
-	);
-	const started = await owner.supervisor.startCommandTask(
-		owner.owner,
-		{ kind: "command", command: waitingCommand, terminal: { kind: "pipe" }, launchedBy: "child-session" },
-		crypto.randomUUID() as OperationId,
-		undefined,
-		"subagent-child",
-	);
-	assert.ok(started.ok);
-	const id = owner.supervisor.taskReference(started.value).taskId;
-	owner.onCommandStarted?.(id);
-	assert.ok((await owner.supervisor.initialObservation(started.value, { kind: "background" })).ok);
-	let duringReload: string[] | undefined;
-	await session.reload({
-		async beforeSessionStart() {
-			await finish(session, id);
-			assert.equal((await settled(session, id)).kind, "completed");
-			// Its notice is recorded, or already went.
-			await vi.waitFor(
-				() =>
-					assert.ok(
-						delivered.length > 0 ||
-							session._taskCompletionOutbox?.pending.some((envelope) => envelope.taskId === id),
-					),
-				{ timeout: 10_000 },
-			);
-			await session._taskCompletionOutbox?.flush();
-			duringReload = [...delivered];
-		},
-	});
-	assert.deepEqual(duringReload, [], "nothing reaches the subagent while its parent reloads");
-	await vi.waitFor(() => assert.equal(delivered.length, 1), { timeout: 10_000 });
-	await session._taskCompletionOutbox?.flush();
-	assert.equal(delivered.length, 1, "it reaches the subagent once");
 });
 
 test("/reload quits a running subagent through its extension, with one notice that names its resume call", async () => {
