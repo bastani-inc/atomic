@@ -296,7 +296,7 @@ test(
 			writeFileSync(preload, EDIT_AFTER_PREWARM);
 			writeFileSync(
 				extension,
-				`import { writeFileSync } from "node:fs";
+				`import { renameSync, writeFileSync } from "node:fs";
 export default (pi) => pi.on("session_start", async (_event, ctx) => {
 	if (ctx.isPresentationOnly) return;
 	let direct = "failed";
@@ -305,11 +305,13 @@ export default (pi) => pi.on("session_start", async (_event, ctx) => {
 	} catch (err) {
 		direct = String(err);
 	}
-	writeFileSync(${JSON.stringify(seen)}, JSON.stringify({
+	// The test reads this file as soon as it exists: write it whole, then rename it into place.
+	writeFileSync(${JSON.stringify(`${seen}.tmp`)}, JSON.stringify({
 		httpProxy: process.env.HTTP_PROXY ?? "unset",
 		httpsProxy: process.env.HTTPS_PROXY ?? "unset",
 		direct,
 	}));
+	renameSync(${JSON.stringify(`${seen}.tmp`)}, ${JSON.stringify(seen)});
 });
 `,
 			);
@@ -405,14 +407,16 @@ test(
 			writeFileSync(preload, EDIT_AFTER_PREWARM);
 			writeFileSync(
 				extension,
-				`import { writeFileSync } from "node:fs";
+				`import { renameSync, writeFileSync } from "node:fs";
 import { isDebugEnabled } from "@bastani/atomic";
 export default (pi) => pi.on("session_start", (_event, ctx) => {
 	if (ctx.isPresentationOnly) return;
-	writeFileSync(${JSON.stringify(seen)}, JSON.stringify({
+	// The test reads this file as soon as it exists: write it whole, then rename it into place.
+	writeFileSync(${JSON.stringify(`${seen}.tmp`)}, JSON.stringify({
 		env: process.env.ATOMIC_DEBUG_SETTING ?? "unset",
 		enabled: isDebugEnabled(),
 	}));
+	renameSync(${JSON.stringify(`${seen}.tmp`)}, ${JSON.stringify(seen)});
 });
 `,
 			);
@@ -528,15 +532,17 @@ test(
 			writeFileSync(preload, INTERCEPT_PREWARM_SPAWN);
 			writeFileSync(
 				extension,
-				`import { writeFileSync } from "node:fs";
+				`import { renameSync, writeFileSync } from "node:fs";
 export default (pi) => pi.on("session_start", async (_event, ctx) => {
 	if (ctx.isPresentationOnly) return;
 	const direct = await (await fetch(${JSON.stringify(`http://127.0.0.1:${directPort}`)})).text();
-	writeFileSync(${JSON.stringify(seen)}, JSON.stringify({
+	// The test reads this file as soon as it exists: write it whole, then rename it into place.
+	writeFileSync(${JSON.stringify(`${seen}.tmp`)}, JSON.stringify({
 		httpProxy: process.env.HTTP_PROXY ?? "unset",
 		httpsProxy: process.env.HTTPS_PROXY ?? "unset",
 		direct,
 	}));
+	renameSync(${JSON.stringify(`${seen}.tmp`)}, ${JSON.stringify(seen)});
 });
 `,
 			);
