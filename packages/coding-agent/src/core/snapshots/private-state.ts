@@ -9,7 +9,7 @@
 
 import { execFile } from "node:child_process";
 import type { BigIntStats, Stats } from "node:fs";
-import { lstat, mkdir, readFile, readlink, realpath, statfs } from "node:fs/promises";
+import { chmod, lstat, mkdir, readFile, readlink, realpath, rmdir, statfs } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createModuleRequire } from "../../utils/module-require.js";
@@ -207,19 +207,20 @@ async function posixFolderRefusal(path: string, st: Stats): Promise<SnapshotErro
 			`Fix it with: sudo chown "$(id -u)" ${shellWord(path)} && chmod go-w ${shellWord(path)}`,
 		);
 	}
-	const groupWriteIsPrivate = (st.mode & 0o020) !== 0 && uid !== undefined && (await isUserPrivateGroup(st.gid, uid));
-	if ((st.mode & 0o002) !== 0 || ((st.mode & 0o020) !== 0 && !groupWriteIsPrivate)) {
+	const mode = (st.mode & 0o777).toString(8).padStart(4, "0");
+	if ((st.mode & 0o002) !== 0) {
 		return notPrivate(
 			path,
-			`other accounts can write it (mode ${(st.mode & 0o777).toString(8).padStart(4, "0")})`,
+			`other accounts can write it (mode ${mode})`,
 			`Fix it with: chmod go-w ${shellWord(path)}`,
 		);
 	}
-	if (groupWriteIsPrivate) {
-		const hidden = await hiddenGroupGrants(path);
-		if (hidden !== undefined) {
-			return notPrivate(path, `its access control list ${hidden}`, `Fix it with: chmod g-w ${shellWord(path)}`);
-		}
+	if ((st.mode & 0o020) !== 0) {
+		return notPrivate(
+			path,
+			`it is group-writable (mode ${mode}; ${UMASK_002_NOTE})`,
+			`Fix it with: chmod g-w ${shellWord(path)}`,
+		);
 	}
 	if (process.platform === "darwin") {
 		const grant = await macosAclGrant(path, true);
@@ -234,6 +235,60 @@ async function posixFolderRefusal(path: string, st: Stats): Promise<SnapshotErro
 		}
 	}
 	return undefined;
+}
+
+/** Adds `start` and every folder above it to `folders` (folder -> lstat); one that can't be looked at refuses `path`. */
+async function addFolderAndAbove(path: string, folders: Map<string, Stats>, start: string): Promise<void> {
+	for (let folder = start; ; folder = dirname(folder)) {
+		const check = extendedVolumeRoot(folder);
+		if (!folders.has(check)) {
+			try {
+				folders.set(check, await lstat(check));
+			} catch (error) {
+				throw cannotCheck(path, check, error);
+			}
+		}
+		if (dirname(folder) === folder) break;
+	}
+}
+
+/**
+ * A link's target, as written, can pass through other folders and links that are on neither the path nor its real
+ * path (a -> x/b, x/b -> ../y puts x on the way): whoever can write one of them can send the path elsewhere. Adds
+ * those to `folders` too, following each link among them as the kernel does, at most 40 of them. A link whose target
+ * can't be followed safely refuses `path`. blockdiff's output-folder check walks the same way (`folders_on_the_way`).
+ */
+async function addFoldersBehindLinks(path: string, folders: Map<string, Stats>): Promise<void> {
+	const followed = new Set<string>();
+	for (let pending = [...folders.keys()]; pending.length > 0; ) {
+		const link = pending.pop()!;
+		if (!folders.get(link)!.isSymbolicLink() || followed.has(link)) continue;
+		followed.add(link);
+		if (followed.size > 40) throw cannotCheck(path, link, "ELOOP");
+		let target: string;
+		try {
+			const written = await readlink(link);
+			// The kernel takes ".." after a folder from wherever that folder leads now, so a folder that is (or becomes) a
+			// link changes where the target goes without being a folder on the way; resolving the spelling would skip it.
+			// Only ".." at the start of a relative target is taken as written: it climbs from the folder the link is
+			// really in, which holds no links.
+			const parts = written.split("/").filter((part) => part !== "" && part !== ".");
+			const firstName = parts.findIndex((part) => part !== "..");
+			if (firstName !== -1 && (isAbsolute(written) ? parts.includes("..") : parts.slice(firstName).includes(".."))) {
+				throw new Error(`a link whose target goes back up with ".." after a folder: ${written}`);
+			}
+			// The kernel reads a relative target from the folder the link is really in, not the one it was named through.
+			target = resolve(await realpath(dirname(link)), written);
+			if ((await realpath(target)) !== (await realpath(link))) {
+				throw new Error("a link whose target resolves differently from how it is written");
+			}
+		} catch (error) {
+			throw cannotCheck(path, link, error instanceof Error && !("code" in error) ? error.message : error);
+		}
+		const before = new Set(folders.keys());
+		await addFolderAndAbove(path, folders, target);
+		for (const folder of folders.keys()) if (!before.has(folder)) pending.push(folder);
+	}
 }
 
 /**
@@ -261,19 +316,6 @@ function extendedVolumeRoot(folder: string): string {
  */
 async function assertFoldersAboveKeepPath(path: string, creating: boolean): Promise<void> {
 	const folders = new Map<string, Stats>();
-	const addWithFoldersAbove = async (start: string): Promise<void> => {
-		for (let folder = start; ; folder = dirname(folder)) {
-			const check = extendedVolumeRoot(folder);
-			if (!folders.has(check)) {
-				try {
-					folders.set(check, await lstat(check));
-				} catch (error) {
-					throw cannotCheck(path, check, error);
-				}
-			}
-			if (dirname(folder) === folder) break;
-		}
-	};
 	let nearest: string | undefined;
 	for (let folder = dirname(path); ; folder = dirname(folder)) {
 		const check = extendedVolumeRoot(folder);
@@ -292,45 +334,8 @@ async function assertFoldersAboveKeepPath(path: string, creating: boolean): Prom
 	} catch (error) {
 		throw cannotCheck(path, nearest!, error);
 	}
-	await addWithFoldersAbove(resolved);
-	if (process.platform !== "win32") {
-		// A link's target, as written, can pass through other folders and links that are on neither the path nor its
-		// real path (a -> x/b, x/b -> ../y puts x on the way): whoever can write one of them can send the path
-		// elsewhere. Check those too, following links as the kernel does, at most 40 of them.
-		const followed = new Set<string>();
-		for (let pending = [...folders.keys()]; pending.length > 0; ) {
-			const link = pending.pop()!;
-			if (!folders.get(link)!.isSymbolicLink() || followed.has(link)) continue;
-			followed.add(link);
-			if (followed.size > 40) throw cannotCheck(path, link, "ELOOP");
-			let target: string;
-			try {
-				const written = await readlink(link);
-				// The kernel takes ".." after a folder from wherever that folder leads now, so a folder that is (or becomes) a
-				// link changes where the target goes without being a folder on the way; resolving the spelling would skip it.
-				// Only ".." at the start of a relative target is taken as written: it climbs from the folder the link is
-				// really in, which holds no links.
-				const parts = written.split("/").filter((part) => part !== "" && part !== ".");
-				const firstName = parts.findIndex((part) => part !== "..");
-				if (
-					firstName !== -1 &&
-					(isAbsolute(written) ? parts.includes("..") : parts.slice(firstName).includes(".."))
-				) {
-					throw new Error(`a link whose target goes back up with ".." after a folder: ${written}`);
-				}
-				// The kernel reads a relative target from the folder the link is really in, not the one it was named through.
-				target = resolve(await realpath(dirname(link)), written);
-				if ((await realpath(target)) !== (await realpath(link))) {
-					throw new Error("a link whose target resolves differently from how it is written");
-				}
-			} catch (error) {
-				throw cannotCheck(path, link, error instanceof Error && !("code" in error) ? error.message : error);
-			}
-			const before = new Set(folders.keys());
-			await addWithFoldersAbove(target);
-			for (const folder of folders.keys()) if (!before.has(folder)) pending.push(folder);
-		}
-	}
+	await addFolderAndAbove(path, folders, resolved);
+	if (process.platform !== "win32") await addFoldersBehindLinks(path, folders);
 	const refusals = await Promise.all(
 		[...folders].map(([folder, st]) =>
 			(process.platform === "win32" ? windowsFolderAboveRefusal : posixFolderAboveRefusal)(path, folder, st).catch(
@@ -348,6 +353,7 @@ async function posixFolderAboveRefusal(
 	st: Stats,
 	which = `the folder "${folder}" above it`,
 	overlays: ReadonlySet<string> = new Set(),
+	strict = false,
 ): Promise<SnapshotError | undefined> {
 	const uid = process.getuid?.();
 	if (uid === undefined) return undefined;
@@ -363,25 +369,20 @@ async function posixFolderAboveRefusal(
 		);
 	}
 	if (st.isSymbolicLink()) return undefined;
-	const sticky = (st.mode & 0o1000) !== 0;
-	const groupWriteIsPrivate = (st.mode & 0o020) !== 0 && st.uid === uid && (await isUserPrivateGroup(st.gid, uid));
-	const othersCanWrite = (st.mode & 0o002) !== 0 || ((st.mode & 0o020) !== 0 && !groupWriteIsPrivate);
-	if (othersCanWrite && !sticky) {
-		return notPrivate(
-			path,
-			`other accounts can write ${which} (mode ${(st.mode & 0o777).toString(8).padStart(4, "0")}), so they could rename or replace it`,
-			`Fix it with: chmod go-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
-		);
-	}
-	if (groupWriteIsPrivate && !sticky) {
-		const hidden = await hiddenGroupGrants(folder);
-		if (hidden !== undefined) {
+	const mode = (st.mode & 0o777).toString(8).padStart(4, "0");
+	switch (folderAboveProblem(st.mode, st.uid, uid)) {
+		case "others-can-write":
 			return notPrivate(
 				path,
-				`the access control list of ${which} ${hidden}`,
+				`other accounts can write ${which} (mode ${mode}), so they could rename or replace it`,
+				`Fix it with: chmod go-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
+			);
+		case "group-can-write":
+			return notPrivate(
+				path,
+				`${which} is group-writable and not sticky (mode ${mode}; ${UMASK_002_NOTE}), so the other members of its group could rename or replace it`,
 				`Fix it with: chmod g-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
 			);
-		}
 	}
 	if (process.platform === "darwin") {
 		const grant = await macosAclGrant(folder, false);
@@ -394,7 +395,7 @@ async function posixFolderAboveRefusal(
 			);
 		}
 	}
-	return overlayLayerRefusal(path, folder, overlays);
+	return overlayLayerRefusal(path, folder, overlays, strict);
 }
 
 /**
@@ -477,22 +478,6 @@ async function hasExtendedAttribute(folder: string, name: string): Promise<boole
 	return binding.hasExtendedAttribute(folder, name);
 }
 
-/**
- * Linux shows an access control list's mask, not the owning group's rights, in a folder's group bits, so named user
- * and group entries can let other accounts write a folder whose bits look like the user's private group's. Says what
- * such entries on `folder` allow (or that they couldn't be checked), or returns `undefined` when it has none.
- */
-async function hiddenGroupGrants(folder: string): Promise<string | undefined> {
-	if (process.platform !== "linux") return undefined;
-	let extended: boolean;
-	try {
-		extended = await hasExtendedAttribute(folder, "system.posix_acl_access");
-	} catch (error) {
-		return `could not be read (${error instanceof Error ? error.message : String(error)})`;
-	}
-	return extended ? "names other accounts or groups, and its group bits let them write" : undefined;
-}
-
 const ZFS = 0x2fc12fc1;
 const OVERLAYFS = 0x794c7630;
 /**
@@ -550,12 +535,28 @@ const LOCAL_DISK_FIX =
 const MACOS_FILE_SYSTEMS = new Set(["apfs", "hfs"]);
 const WINDOWS_FILE_SYSTEMS = new Set(["NTFS", "ReFS"]);
 
+/**
+ * Makes the folder this process just made, `dev` and `ino` as it was made, private through one descriptor of it: no
+ * access control entry, then mode 0700, checked. Atomic's native module refuses another folder at the name.
+ */
+async function makeFolderPrivate(folder: string, dev: bigint, ino: bigint): Promise<void> {
+	const binding = createModuleRequire(import.meta.url)("@bastani/atomic-natives") as {
+		makeFolderPrivate?: (path: string, expectedDevice?: string, expectedInode?: string) => Promise<void>;
+	};
+	if (typeof binding.makeFolderPrivate !== "function") {
+		throw new Error("this build of Atomic can't make a folder private; reinstall Atomic");
+	}
+	await binding.makeFolderPrivate(folder, dev.toString(), ino.toString());
+}
+
 interface NativeFileSystemBinding {
-	fileSystemOf?: (path: string) => Promise<{ name: string; local: boolean }>;
+	fileSystemOf?: (path: string) => Promise<{ name: string; local: boolean; ignoresOwnership?: boolean }>;
 }
 
 /** The file system holding `folder` on macOS or Windows, through Atomic's native module. */
-async function nativeFileSystemOf(folder: string): Promise<{ name: string; local: boolean }> {
+async function nativeFileSystemOf(
+	folder: string,
+): Promise<{ name: string; local: boolean; ignoresOwnership?: boolean }> {
 	const binding = createModuleRequire(import.meta.url)("@bastani/atomic-natives") as NativeFileSystemBinding;
 	if (typeof binding.fileSystemOf !== "function") {
 		throw new Error("this build of Atomic can't read file systems; reinstall Atomic");
@@ -575,7 +576,7 @@ function isNetworkSharePath(path: string): boolean {
  * "is on an NFS file system".
  *
  * - Linux: the statfs type must be a local file system Atomic knows (and ZFS must carry no NFSv4 access control list).
- * - macOS: the file system must be marked local and be APFS or HFS+.
+ * - macOS: the file system must be marked local, be APFS or HFS+, and not be mounted to ignore ownership.
  * - Windows: the folder's volume must be a local drive (not a network drive or share) formatted NTFS or ReFS.
  */
 async function foreignFileSystem(folder: string): Promise<string | undefined> {
@@ -598,7 +599,7 @@ async function foreignFileSystem(folder: string): Promise<string | undefined> {
 	}
 	if (process.platform !== "darwin" && process.platform !== "win32") return undefined;
 	if (isNetworkSharePath(folder)) return "is on a network share";
-	const { name, local } = await nativeFileSystemOf(folder);
+	const { name, local, ignoresOwnership } = await nativeFileSystemOf(folder);
 	if (!local) {
 		return process.platform === "win32"
 			? `is on a network drive${name === "" ? "" : ` (${name})`}`
@@ -607,11 +608,14 @@ async function foreignFileSystem(folder: string): Promise<string | undefined> {
 	if (!(process.platform === "win32" ? WINDOWS_FILE_SYSTEMS : MACOS_FILE_SYSTEMS).has(name)) {
 		return `is on a file system that doesn't keep the permissions Atomic checks (${name})`;
 	}
+	if (ignoresOwnership === true) {
+		return 'is on a volume that ignores ownership ("Ignore ownership on this volume" in Finder\'s Get Info), so who owns it means nothing';
+	}
 	return undefined;
 }
 
 /** An overlay mount as /proc/self/mountinfo lists it: where it is mounted, the folder of it mounted there, its layers. */
-interface OverlayMount {
+export interface OverlayMount {
 	mountPoint: string;
 	root: string;
 	layers: string[];
@@ -622,8 +626,12 @@ function unescapeMountInfo(text: string): string {
 	return text.replace(/\\([0-7]{3})/gu, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
 }
 
-/** The overlay mounts in mountinfo `text`, with their lower, data-only and upper layer folders. */
-function overlayMounts(text: string): OverlayMount[] {
+/**
+ * The overlay mounts in mountinfo `text`, with their lower, data-only and upper layer folders. blockdiff's output-folder
+ * check (`overlay::mounts` in crates/blockdiff/src/output_folder.rs) reads them the same way;
+ * test/fixtures/overlay-mountinfo-vectors.txt holds the cases both are tested on.
+ */
+export function overlayMounts(text: string): OverlayMount[] {
 	const mounts: OverlayMount[] = [];
 	for (const line of text.split("\n")) {
 		const separator = line.indexOf(" - ");
@@ -666,6 +674,7 @@ async function overlayLayerRefusal(
 	path: string,
 	folder: string,
 	overlays: ReadonlySet<string>,
+	strict = false,
 ): Promise<SnapshotError | undefined> {
 	if (process.platform !== "linux" || (await statfs(folder)).type !== OVERLAYFS) return undefined;
 	const real = await realpath(folder);
@@ -682,14 +691,38 @@ async function overlayLayerRefusal(
 	const inside = join(mount.root, relative(mount.mountPoint, real));
 	for (const layer of mount.layers) {
 		if (!isAbsolute(layer)) continue;
+		// The layer as its path leads here now, links followed. A path that leads nowhere here (a container's, or a link
+		// to nothing) is not visible: the merged folder's own permissions are what can be checked.
+		let resolvedLayer: string;
 		try {
-			if (!(await lstat(layer)).isDirectory()) continue;
-		} catch {
-			continue;
+			resolvedLayer = await realpath(layer);
+			if (!(await lstat(resolvedLayer)).isDirectory()) continue;
+		} catch (error) {
+			if (errorCode(error) === "ENOENT") continue;
+			return cannotCheck(path, layer, error);
+		}
+		// Named through links: every folder and link the path passes on the way to the layer, as written, as resolved,
+		// and through each link's target as the kernel follows it, must be stable too, so nobody else can point the
+		// path elsewhere.
+		if (resolvedLayer !== layer) {
+			const onTheWay = new Map<string, Stats>();
+			try {
+				await addFolderAndAbove(path, onTheWay, layer);
+				await addFolderAndAbove(path, onTheWay, resolvedLayer);
+				await addFoldersBehindLinks(path, onTheWay);
+			} catch (error) {
+				if (error instanceof SnapshotError) return error;
+				throw error;
+			}
+			for (const [above, st] of onTheWay) {
+				const which = `the folder "${above}" on the way to an overlay layer behind it`;
+				const refusal = await posixFolderAboveRefusal(path, above, st, which, checking);
+				if (refusal !== undefined) return refusal;
+			}
 		}
 		let missing = false;
 		let first = true;
-		for (let counterpart = resolve(join(layer, inside)); ; counterpart = dirname(counterpart)) {
+		for (let counterpart = resolve(join(resolvedLayer, inside)); ; counterpart = dirname(counterpart)) {
 			let st: Stats | undefined;
 			try {
 				st = await lstat(counterpart);
@@ -699,12 +732,16 @@ async function overlayLayerRefusal(
 			}
 			if (st !== undefined) {
 				const which = `the overlay layer folder "${counterpart}" behind it`;
-				if (first && (missing || folder === path)) {
+				// The first counterpart that exists: the state folder's own, or the nearest folder above one missing from
+				// this layer. No other account may add entries to it, sticky or not, and the same holds behind it when it is
+				// itself on an overlay.
+				const strictHere = first && (missing || strict || folder === path);
+				if (strictHere) {
 					const refusal = await addsNamesRefusal(path, counterpart, st, which);
 					if (refusal !== undefined) return refusal;
 				}
 				first = false;
-				const refusal = await posixFolderAboveRefusal(path, counterpart, st, which, checking);
+				const refusal = await posixFolderAboveRefusal(path, counterpart, st, which, checking, strictHere);
 				if (refusal !== undefined) return refusal;
 			}
 			if (dirname(counterpart) === counterpart) break;
@@ -715,8 +752,8 @@ async function overlayLayerRefusal(
 
 /**
  * Why another account could add a name to `folder` (its lstat `st`), even where the sticky bit stops it renaming
- * others' names, or `undefined` when none can: it is writable by other accounts or a group that isn't the user's own,
- * or that group's write hides access control entries. A read-only file system lets nobody add names through the mount.
+ * others' names, or `undefined` when none can: it is writable by other accounts or by its group (also the user's own
+ * private group; see {@link folderAboveProblem}). A read-only file system lets nobody add names through the mount.
  */
 async function addsNamesRefusal(
 	path: string,
@@ -725,24 +762,22 @@ async function addsNamesRefusal(
 	which: string,
 ): Promise<SnapshotError | undefined> {
 	if (READ_ONLY_LINUX_FILE_SYSTEMS.has((await statfs(folder)).type)) return undefined;
-	const uid = process.getuid?.();
-	const groupWriteIsPrivate =
-		(st.mode & 0o020) !== 0 && uid !== undefined && st.uid === uid && (await isUserPrivateGroup(st.gid, uid));
-	if ((st.mode & 0o002) !== 0 || ((st.mode & 0o020) !== 0 && !groupWriteIsPrivate)) {
+	const mode = (st.mode & 0o7777).toString(8).padStart(4, "0");
+	if ((st.mode & 0o002) !== 0) {
 		return notPrivate(
 			path,
-			`other accounts can add entries to ${which} (mode ${(st.mode & 0o7777).toString(8).padStart(4, "0")})`,
+			`other accounts can add entries to ${which} (mode ${mode})`,
 			`Fix it with: chmod go-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
 		);
 	}
-	const hidden = groupWriteIsPrivate ? await hiddenGroupGrants(folder) : undefined;
-	return hidden === undefined
-		? undefined
-		: notPrivate(
-				path,
-				`the access control list of ${which} ${hidden}`,
-				`Fix it with: chmod g-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
-			);
+	if ((st.mode & 0o020) !== 0) {
+		return notPrivate(
+			path,
+			`the other members of its group can add entries to ${which}, which is group-writable (mode ${mode}; ${UMASK_002_NOTE})`,
+			`Fix it with: chmod g-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
+		);
+	}
+	return undefined;
 }
 
 /** A macOS access control entry granting another account a right to change a folder, as `ls -le` prints it. */
@@ -827,6 +862,12 @@ export async function macosAclGrant(
 	return undefined;
 }
 
+/** Why a group-writable folder exists at all, for the refusal that names it. */
+const UMASK_002_NOTE = "a shell with umask 002, the Ubuntu default, creates folders like this";
+
+/** Why a folder fails {@link folderAboveProblem}'s rule. */
+export type FolderPermissionProblem = "owned-by-another" | "others-can-write" | "group-can-write";
+
 /**
  * True when the regular file at `filePath` (with `stat` from its open descriptor) is owned by trusted principals and
  * cannot be written in place by another account on the current platform.
@@ -841,54 +882,30 @@ export async function isPrivateRegularFile(filePath: string, stat: BigIntStats):
 	}
 	const uid = process.getuid?.();
 	if (uid !== undefined && stat.uid !== BigInt(uid)) return false;
-	if ((stat.mode & 0o002n) !== 0n) return false;
-	if ((stat.mode & 0o020n) !== 0n) {
-		if (uid === undefined || !(await isUserPrivateGroup(Number(stat.gid), uid))) return false;
-	}
-	if (process.platform === "linux") {
-		if ((await hiddenGroupGrants(filePath)) !== undefined) return false;
-	}
+	// Writable by other accounts or by the other members of its group, the account's own private group included, as
+	// folderAboveProblem rules for folders. On Linux the group bits show an access control list's mask, so a file they
+	// leave unwritable is unwritable by every named user and group too.
+	if ((stat.mode & 0o022n) !== 0n) return false;
 	if (process.platform === "darwin") {
 		if ((await macosAclGrant(filePath, true, MACOS_FILE_WRITE_RIGHTS)) !== undefined) return false;
 	}
 	return true;
 }
 
-const privateGroupAnswers = new Map<string, boolean>();
-
 /**
- * True when `gid` is `uid`'s own private group, as on Debian and Ubuntu where each user gets a group of the same name
- * and the default umask leaves new folders group-writable: it is `uid`'s primary group, it lists no members, and no
- * other account has it as its primary group. Judged from /etc/passwd and /etc/group (the rule Debian's OpenSSH applies
- * to StrictModes); a group known only to a directory service is not treated as private.
+ * The permission rule every folder above a state folder must meet, and every folder on the way to a blockdiff output
+ * (`folder_problem` in crates/blockdiff/src/output_folder.rs; test/fixtures/folder-permission-vectors.txt holds the
+ * cases both are tested on): owned by this account (`me`) or root, and writable by other accounts or by the other
+ * members of its group only when it is sticky. A group-writable folder is refused even when the group is the account's
+ * own private group: telling that nobody else is in a group would mean trusting every source of group membership the
+ * system has, and `chmod g-w` fixes such a folder.
  */
-async function isUserPrivateGroup(gid: number, uid: number): Promise<boolean> {
-	const key = `${uid}:${gid}`;
-	const known = privateGroupAnswers.get(key);
-	if (known !== undefined) return known;
-	let answer = false;
-	try {
-		const [passwd, group] = await Promise.all([readFile("/etc/passwd", "utf8"), readFile("/etc/group", "utf8")]);
-		const accounts = passwd
-			.split("\n")
-			.map((line) => line.split(":"))
-			.filter((fields) => fields.length >= 4);
-		const own = accounts.find((fields) => Number(fields[2]) === uid);
-		const groupFields = group
-			.split("\n")
-			.map((line) => line.split(":"))
-			.find((fields) => fields.length >= 4 && Number(fields[2]) === gid);
-		answer =
-			own !== undefined &&
-			Number(own[3]) === gid &&
-			groupFields !== undefined &&
-			groupFields[3]!.trim() === "" &&
-			!accounts.some((fields) => Number(fields[2]) !== uid && Number(fields[3]) === gid);
-	} catch {
-		answer = false;
-	}
-	privateGroupAnswers.set(key, answer);
-	return answer;
+export function folderAboveProblem(mode: number, owner: number, me: number): FolderPermissionProblem | undefined {
+	if (owner !== 0 && owner !== me) return "owned-by-another";
+	if ((mode & 0o1000) !== 0) return undefined;
+	if ((mode & 0o002) !== 0) return "others-can-write";
+	if ((mode & 0o020) !== 0) return "group-can-write";
+	return undefined;
 }
 
 /** Makes a folder this call created private, in the steps `windowsFix` gives (see there why they are separate runs). */
@@ -913,6 +930,58 @@ async function restrictWindowsFolder(path: string): Promise<void> {
 		(rule) => rule.allow && rule.sid !== after.currentSid && !TRUSTED_WINDOWS_SIDS.has(rule.sid),
 	);
 	if (others.length > 0) await run(["/remove:g", ...new Set(others.map((rule) => `*${rule.sid}`))]);
+}
+
+/**
+ * Creates `folder`, which must not exist yet, private to this account inside an existing folder, with no access
+ * control entry of its own (none taken from the folder it is in), and checks it as a state folder is checked
+ * (`assertPrivateStateFolder`: owner, ACL entries, and every folder above it). Fails with the
+ * `mkdir` error, `EEXIST` included, when it can't create the folder itself, and then changes nothing. When the folder
+ * it created fails the check, it is removed only while it is still empty, and nothing inside it is ever removed.
+ */
+export async function createPrivateFolder(folder: string): Promise<void> {
+	const path = resolve(folder);
+	// The folders it goes in are checked before anything is made: in them, no other account can rename or replace the
+	// new folder, so every later step reaches the folder this call made.
+	await assertFoldersAboveKeepPath(path, false);
+	if (process.platform === "darwin") {
+		// An entry of the folder it is made in that only passes to new folders becomes the new folder's own: one giving
+		// another account a right to change it is refused before anything is made. The folder's real path is read, not a
+		// link on the way to it: a link's own list isn't what the new folder takes.
+		const parent = await realpath(dirname(path)).catch((error: unknown) => {
+			throw cannotCheck(path, dirname(path), error);
+		});
+		const grant = await macosAclGrant(parent, true);
+		if (grant !== undefined) {
+			throw notPrivate(
+				path,
+				`the access control list of the folder "${parent}" it is made in ${grant.text}, which passes to new folders`,
+				grant.index === undefined
+					? `Fix it with: chmod -N ${shellWord(parent)}`
+					: `Fix it with: chmod -a# ${grant.index} ${shellWord(parent)}`,
+			);
+		}
+	}
+	await mkdir(path, { mode: PRIVATE_FOLDER_MODE });
+	try {
+		if (process.platform === "win32") await restrictWindowsFolder(path);
+		else if (process.platform === "linux" || process.platform === "darwin") {
+			// A new folder takes access control entries from the folder it is made in (a Linux default ACL, macOS
+			// inheritable entries), and one that only lets another account search it is enough to open a file inside, or
+			// (macOS writesecurity) to change its mode: through one descriptor of the folder this call made, drop them all,
+			// then set its mode, so only that mode decides. It is set to 0700 by name first: the umask can only take bits
+			// away, and a folder this account can't read can't be opened.
+			await chmod(path, PRIVATE_FOLDER_MODE);
+			const made = await lstat(path, { bigint: true });
+			await makeFolderPrivate(path, made.dev, made.ino).catch((error: unknown) => {
+				throw cannotCheck(path, path, error instanceof Error ? error.message : error);
+			});
+		}
+		if (!(await assertPrivateStateFolder(path))) throw cannotCheck(path, path, "ENOENT");
+	} catch (error) {
+		await rmdir(path).catch(() => {});
+		throw error;
+	}
 }
 
 /**

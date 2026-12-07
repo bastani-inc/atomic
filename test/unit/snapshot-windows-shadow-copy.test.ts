@@ -135,20 +135,23 @@ describe("saving a mounted Windows worktree through a shadow copy", () => {
 
 	test("a shadow copy that fails for another reason fails the save without detaching", async () => {
 		const root = makeTempDir("atomic-vss-error-");
-		const { controller, calls } = checkpointingController(async () => {
-			throw new SnapshotError({ code: "io", message: "VSS writer failed" });
-		});
+		for (const allowDetach of [false, true]) {
+			const { controller, calls } = checkpointingController(async () => {
+				throw new SnapshotError({ code: "io", message: "VSS writer failed" });
+			});
 
-		await assert.rejects(
-			withQuiescedImage(
-				controller,
-				context(root),
-				{ releaseMount: false, keepMountedAfterSave: true },
-				async () => 0,
-			),
-			(error: unknown) => error instanceof SnapshotError && error.code === "io",
-		);
-		assert.deepEqual(calls, ["checkpoint"]);
+			// Even the save that ends a session fails rather than detach the worktree.
+			await assert.rejects(
+				withQuiescedImage(
+					controller,
+					context(root),
+					{ releaseMount: false, keepMountedAfterSave: true, allowDetach },
+					async () => 0,
+				),
+				(error: unknown) => error instanceof SnapshotError && error.code === "io",
+			);
+			assert.deepEqual(calls, ["checkpoint"]);
+		}
 	});
 
 	test("a save that has to detach says why it couldn't copy the image when the detach is refused", async () => {

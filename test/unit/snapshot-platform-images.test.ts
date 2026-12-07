@@ -11,14 +11,17 @@ import {
 	readdirSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	statfsSync,
+	statSync,
+	symlinkSync,
 	writeFileSync,
 	writeSync,
 } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
 	initSnapshotWorktree,
@@ -27,12 +30,15 @@ import {
 	SnapshotError,
 	type SnapshotMountController,
 	saveSnapshot,
+	snapshotHead,
 } from "@bastani/atomic";
 import { afterEach, describe, test, vi } from "vitest";
 import { detachedImageShowsListing } from "../../packages/coding-agent/src/core/snapshots/detached-image.js";
 import {
 	assignWorktreeImageIdentity,
 	attachImageReadOnly,
+	type BuiltInCheckpointContext,
+	cloneImageReflinkOrCopy,
 	quoteShellWord,
 	readBackingFileStamp,
 	windowsAttachmentScript,
@@ -43,15 +49,18 @@ import {
 	windowsReclaimReadOnlyCheckScript,
 	windowsUnmountImageScript,
 	windowsVerifyMountScript,
+	withQuiescedImage,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	createDefaultMountController,
 	platformImageFormat,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import {
+	CHECKPOINT_BINDING_FILENAME,
 	readChainMarker,
 	readRestoreMarker,
 	resolveWorktreeStateDir,
+	tempOwnerTag,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import { windowsPowerShellEnvironment } from "../../packages/coding-agent/src/utils/windows-powershell.ts";
 
@@ -280,6 +289,241 @@ async function withFakeTools(
 		process.chdir(previousCwd);
 	}
 }
+
+/** Writes `f-000001`, `f-000002`, … into a folder, each synced to disk before the next, and the count after each. */
+const SYNCED_FILE_WRITER = `
+const fs = require("node:fs");
+const [dir, progress] = process.argv.slice(1);
+fs.mkdirSync(dir, { recursive: true });
+for (let i = 1; ; i += 1) {
+	const name = "f-" + String(i).padStart(6, "0");
+	const fd = fs.openSync(dir + "/" + name, "w");
+	fs.writeSync(fd, name.repeat(512));
+	fs.fsyncSync(fd);
+	fs.closeSync(fd);
+	fs.writeFileSync(progress + ".tmp", String(i));
+	fs.renameSync(progress + ".tmp", progress);
+}
+`;
+
+function writtenCount(progress: string): number {
+	return existsSync(progress) ? Number(readFileSync(progress, "utf8")) : 0;
+}
+
+describe("turn-end saves on macOS", () => {
+	test.skipIf(process.platform !== "darwin")(
+		"a turn-end save copies the mounted worktree while a program writes to it, and the copy restores",
+		async () => {
+			const root = makeTempDir("atomic-macos-turn-end-");
+			const repo = makeRepo(root, ["package.json"]);
+			const snapshots = snapshotSettings(root);
+			const agentDir = join(root, "agent");
+			mkdirSync(agentDir, { recursive: true });
+			const prepared = await prepareSnapshotBase({ repoUrl: repo.url, snapshots, agentDir, env: repo.env });
+			const worktree = join(root, "worktree");
+			const init = await initSnapshotWorktree({
+				cwd: worktree,
+				baseId: prepared.base.baseId,
+				snapshots,
+				agentDir,
+				env: repo.env,
+			});
+			unmountLater(init.imagePath, worktree);
+			const imageFolder = dirname(init.imagePath);
+			const killedSavesClone = join(
+				imageFolder,
+				`.atomic-checkpoint-${2 ** 22 + 99}-${await tempOwnerTag()}-killed.sparseimage`,
+			);
+			writeFileSync(killedSavesClone, "x");
+			writeFileSync(join(worktree, "before.txt"), "written just before the save\n");
+			const turnEnd = () =>
+				saveSnapshot({ cwd: worktree, chain: init.chain, reason: "turn-end", snapshots, agentDir, env: {} });
+			const head = () => snapshotHead({ cwd: worktree, chain: init.chain, snapshots, agentDir, env: {} });
+
+			// A save from a clone records what it saved, so a write after it shows as unsaved.
+			const first = await turnEnd();
+			assert.equal(first.saved, true, first.saved ? "" : first.error.message);
+			assert.deepEqual(
+				readdirSync(imageFolder).filter((name) => name.startsWith(".atomic-checkpoint-")),
+				[],
+			);
+			const clean = await head();
+			assert.equal(clean.saved, true, JSON.stringify(clean));
+			writeFileSync(join(worktree, "edited-after-the-save.txt"), "not saved yet\n");
+			const dirty = await head();
+			assert.equal(dirty.saved, false, JSON.stringify(dirty));
+
+			const progress = join(root, "progress.txt");
+			const writer = spawn(process.execPath, ["-e", SYNCED_FILE_WRITER, join(worktree, "w"), progress], {
+				stdio: "ignore",
+			});
+			let writtenBeforeSave = 0;
+			try {
+				for (let waited = 0; writtenCount(progress) < 20 && waited < 30_000; waited += 50) {
+					await new Promise((settle) => setTimeout(settle, 50));
+				}
+				writtenBeforeSave = writtenCount(progress);
+				assert.ok(writtenBeforeSave >= 20, `the writer wrote only ${writtenBeforeSave} files`);
+				const saved = await turnEnd();
+				assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+				if (saved.saved) {
+					assert.equal(saved.engine, "metadata-only");
+					// The save keeps its clone of the image, bound to the head it published, for the next save to diff against.
+					const { stateDir } = await resolveWorktreeStateDir(snapshots.imageDir, worktree);
+					const binding = JSON.parse(readFileSync(join(stateDir, CHECKPOINT_BINDING_FILENAME), "utf8")) as {
+						readonly snapshotId: string;
+						readonly parent: string;
+					};
+					assert.equal(binding.snapshotId, saved.snapshotId);
+					assert.ok(existsSync(join(stateDir, binding.parent)), binding.parent);
+				}
+			} finally {
+				writer.kill();
+				await new Promise((settle) => writer.once("exit", settle));
+			}
+			assert.deepEqual(
+				readdirSync(imageFolder).filter((name) => name.startsWith(".atomic-checkpoint-")),
+				[],
+			);
+			assert.equal(existsSync(killedSavesClone), false);
+			writeFileSync(join(worktree, "after.txt"), "the worktree stayed mounted\n");
+			assert.equal(readFileSync(join(worktree, "after.txt"), "utf8"), "the worktree stayed mounted\n");
+
+			const restoredDir = join(root, "restored");
+			const restored = await restoreSnapshot({ cwd: restoredDir, chain: init.chain, snapshots, agentDir, env: {} });
+			assert.equal(restored.status, "restored", JSON.stringify(restored));
+			if (restored.status === "restored") unmountLater(restored.imagePath, restoredDir);
+			assert.equal(readFileSync(join(restoredDir, "before.txt"), "utf8"), "written just before the save\n");
+			assert.equal(readFileSync(join(restoredDir, "edited-after-the-save.txt"), "utf8"), "not saved yet\n");
+			assert.equal(existsSync(join(restoredDir, "after.txt")), false);
+			const names = readdirSync(join(restoredDir, "w")).sort();
+			assert.ok(names.length >= writtenBeforeSave, `${names.length} files restored, ${writtenBeforeSave} written`);
+			names.forEach((name, index) => {
+				const expected = `f-${String(index + 1).padStart(6, "0")}`;
+				assert.equal(name, expected);
+				// The last file may have been cut off mid-write when the clone was taken, as a power cut would leave it.
+				if (index < names.length - 1) {
+					assert.equal(readFileSync(join(restoredDir, "w", name), "utf8"), expected.repeat(512));
+				}
+			});
+		},
+		300_000,
+	);
+
+	test.skipIf(process.platform !== "darwin")(
+		"a checkpoint clones only the image its folder shows, and releasing it deletes the clone",
+		async () => {
+			const root = makeTempDir("atomic-macos-checkpoint-");
+			const controller = createDefaultMountController("darwin");
+			const format = "apfs-sparseimage" as const;
+			const shown = join(root, "images", "shown.sparseimage");
+			const other = join(root, "images", "other.sparseimage");
+			const mountPoint = join(root, "worktree");
+			for (const imagePath of [shown, other]) {
+				await controller.createImage!({ imagePath, sizeBytes: 64 * 1024 * 1024, format });
+			}
+			await controller.mount({ imagePath: shown, mountPoint, format });
+			unmountLater(shown, mountPoint);
+			const context = { mountPoint, format, chain: "c", generation: 1, baseId: "b" } as const;
+			const shownFile = statSync(shown, { bigint: true });
+			// What a save passes: the image file the worktree's record names.
+			const recorded = (imagePath: string): BuiltInCheckpointContext => ({
+				...context,
+				imagePath,
+				imageIdentity: { dev: shownFile.dev, ino: shownFile.ino },
+			});
+
+			await assert.rejects(
+				controller.checkpoint!({ ...context, imagePath: other }),
+				(error: unknown) => error instanceof SnapshotError && error.code === "not-mounted",
+			);
+			const clones = () =>
+				readdirSync(join(root, "images")).filter((name) => name.startsWith(".atomic-checkpoint-"));
+			assert.deepEqual(clones(), []);
+
+			// A link to the shown image is not the image: it is refused, not followed.
+			const link = join(root, "images", "link.sparseimage");
+			symlinkSync(shown, link);
+			await assert.rejects(
+				controller.checkpoint!(recorded(link)),
+				(error: unknown) =>
+					error instanceof SnapshotError &&
+					error.code === "not-mounted" &&
+					/not the image file this worktree was set up with/u.test(error.message),
+			);
+			assert.deepEqual(clones(), []);
+
+			// Without a record of the image file, nothing ties the path to the mounted image: no copy is made, and the
+			// refusal says how to record it.
+			await assert.rejects(
+				controller.checkpoint!({ ...context, imagePath: shown }),
+				(error: unknown) =>
+					error instanceof SnapshotError &&
+					error.code === "no-quick-copy" &&
+					error.message.includes("`atomic snapshots save --worktree "),
+			);
+			assert.deepEqual(clones(), []);
+			// A save that may not detach the worktree (a turn-end save) fails on it too, and leaves the worktree mounted.
+			await assert.rejects(
+				withQuiescedImage(
+					controller,
+					{ ...context, imagePath: shown },
+					{ releaseMount: false, keepMountedAfterSave: true },
+					async () => "never",
+				),
+				(error: unknown) => error instanceof SnapshotError && error.code === "no-quick-copy",
+			);
+			assert.equal(await controller.mountedImagePath!(mountPoint), realpathSync(shown));
+			assert.deepEqual(clones(), []);
+
+			// A clone that names another file than the one the caller checked is refused and removed.
+			const otherFile = statSync(other, { bigint: true });
+			await assert.rejects(
+				cloneImageReflinkOrCopy(shown, join(root, "images", "copy.sparseimage"), {
+					requireReflink: true,
+					expectSource: { dev: otherFile.dev, ino: otherFile.ino },
+				}),
+				(error: unknown) => error instanceof SnapshotError && error.code === "not-mounted",
+			);
+			assert.deepEqual(
+				readdirSync(join(root, "images")).filter(
+					(name) => name.startsWith(".atomic-clone-") || name === "copy.sparseimage",
+				),
+				[],
+			);
+
+			// Another file put at the image's path after it was mounted is not the image: it is refused, not cloned.
+			renameSync(shown, `${shown}.moved`);
+			copyFileSync(other, shown);
+			await assert.rejects(
+				controller.checkpoint!(recorded(shown)),
+				(error: unknown) => error instanceof SnapshotError && error.code === "not-mounted",
+			);
+			assert.deepEqual(clones(), []);
+			rmSync(shown);
+
+			// A pipe at the image's path is refused at once: nothing waits for a program to open its other end.
+			assert.equal(spawnSync("mkfifo", [shown]).status, 0);
+			await assert.rejects(
+				controller.checkpoint!(recorded(shown)),
+				(error: unknown) => error instanceof SnapshotError && error.code === "not-mounted",
+			);
+			assert.deepEqual(clones(), []);
+			rmSync(shown);
+			renameSync(`${shown}.moved`, shown);
+
+			writeFileSync(join(mountPoint, "note.txt"), "flushed before the clone\n");
+			const checkpoint = await controller.checkpoint!(recorded(shown));
+			assert.ok(checkpoint.clonePath?.endsWith(".sparseimage"), JSON.stringify(checkpoint));
+			assert.equal(dirname(checkpoint.clonePath!), join(root, "images"));
+			assert.equal(statSync(checkpoint.clonePath!).mode & 0o777, 0o400);
+			assert.equal(statSync(checkpoint.clonePath!).size, statSync(shown).size);
+			await controller.release!({ handle: checkpoint.handle });
+			assert.deepEqual(clones(), []);
+		},
+		120_000,
+	);
+});
 
 describe("waking a macOS worktree back in place", () => {
 	test.skipIf(process.platform !== "darwin")(

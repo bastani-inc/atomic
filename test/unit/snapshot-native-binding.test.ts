@@ -22,6 +22,9 @@ const BLOCKDIFF_FUNCTIONS = [
 	"secretScanFind",
 	"mountHelperRequest",
 	"closeNativeFd",
+	"syncVolume",
+	"cloneFile",
+	"renameNoReplaceAsync",
 	"fileSystemTypeOfFd",
 ] as const;
 

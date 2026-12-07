@@ -707,7 +707,8 @@ export interface SessionWorktreeFolder {
 	/**
 	 * Whether a save may detach the worktree: Atomic's own controller on macOS and Windows, or an SDK controller without
 	 * a host checkpoint. On Linux the processes that run the session keep it in use, so the save copies it while paused
-	 * instead; a mount helper or a host checkpoint copies it without detaching it.
+	 * instead; a mount helper or a host checkpoint copies it without detaching it. On macOS the save clones the image
+	 * and detaches it only when that fails.
 	 */
 	readonly saveMayDetach: boolean;
 	/**
@@ -865,7 +866,7 @@ export async function saveSnapshotAtSessionEnd(
 	const extensionsPid = options.engine?.getReadyEngineChildPid?.() ?? process.pid;
 	const failureNotice = (error: SnapshotError) =>
 		reported.has(error.code) ? undefined : sessionEndSaveFailedNotice(internal._cwd, error, extensionsPid);
-	// On macOS and Windows the save detaches the worktree, and the shell that started Atomic is usually inside it,
+	// On macOS and Windows the save may detach the worktree, and the shell that started Atomic is usually inside it,
 	// holding only its current folder there: this process and the processes that started it don't stop this save. The
 	// session's background work stops first (stopBackgroundWork), and any program still using the worktree, a command
 	// Atomic started and an engine that couldn't step out included, does. Linux saves such a worktree without detaching

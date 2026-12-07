@@ -64,7 +64,8 @@ describe("blockdiff native bindings", () => {
 		assert.equal(typeof cap.platform, "string");
 		assert.equal(typeof cap.fsType, "string");
 
-		if (process.platform === "darwin" || process.platform === "win32") {
+		// Windows diffs by content; macOS reads block addresses only on APFS.
+		if (process.platform === "win32" || (process.platform === "darwin" && cap.fsType !== "apfs")) {
 			assert.equal(cap.recommendedEngine, "content");
 			assert.equal(cap.blockMap, false);
 		}
@@ -320,8 +321,18 @@ describe("blockdiff native bindings", () => {
 		);
 		assert.deepEqual(readFileSync(target), sentinel);
 
-		// Explicit unsupported engines on macOS / Windows reject with UNSUPPORTED
-		if (process.platform === "darwin" || process.platform === "win32") {
+		// An explicit metadata-only request works on macOS APFS and is refused with UNSUPPORTED on Windows and other
+		// macOS file systems.
+		const apfs = process.platform === "darwin" && (await blockdiffProbe(dir)).fsType === "apfs";
+		if (apfs) {
+			const created = await blockdiffCreate({
+				bdiffOutput: join(dir, "metadata.bdiff"),
+				targetFile: validTarget,
+				baseFile: base,
+				engine: "metadata-only",
+			});
+			assert.equal(created.engine, "metadata-only");
+		} else if (process.platform === "darwin" || process.platform === "win32") {
 			await assert.rejects(
 				() =>
 					blockdiffCreate({
@@ -345,6 +356,65 @@ describe("blockdiff native bindings", () => {
 		);
 	});
 
+	test.skipIf(process.platform === "win32")(
+		"apply refuses an output folder other accounts can change unless it is sticky, and writes nothing there",
+		async () => {
+			const dir = makeTempDir("atomic-blockdiff-folders-");
+			const targetBytes = Buffer.alloc(8192, 0x39);
+			writeFileSync(join(dir, "base.img"), Buffer.alloc(8192, 0x31));
+			writeFileSync(join(dir, "target.img"), targetBytes);
+			const bdiff = join(dir, "snap.bdiff");
+			await blockdiffCreate({
+				bdiffOutput: bdiff,
+				targetFile: join(dir, "target.img"),
+				baseFile: join(dir, "base.img"),
+				engine: "content",
+			});
+			const folder = (name: string, mode: number) => {
+				const path = join(dir, name);
+				mkdirSync(path);
+				chmodSync(path, mode);
+				return path;
+			};
+			const shared = folder("shared", 0o777);
+			const sticky = folder("sticky", 0o1777);
+			const own = folder("own", 0o755);
+
+			const refusal = await blockdiffApply({
+				bdiffInput: bdiff,
+				targetFile: join(shared, "out.img"),
+				baseFile: join(dir, "base.img"),
+			}).then(
+				() => assert.fail("expected a refusal"),
+				(error: unknown) => error as Error & { code?: unknown },
+			);
+			const real = realpathSync(shared);
+			assert.equal(refusal.code, "UNSAFE_OUTPUT_FOLDER");
+			assert.ok(refusal.message.startsWith("Atomic won't write '"), refusal.message);
+			assert.ok(
+				refusal.message.includes(
+					`the folder '${real}' can be changed by other accounts (mode 0777) and isn't sticky`,
+				),
+				refusal.message,
+			);
+			assert.ok(
+				refusal.message.includes(`Fix it with: chmod o-w ${real} (or chmod +t ${real} to keep it shared)`),
+				refusal.message,
+			);
+			assert.deepEqual(readdirSync(shared), []);
+
+			for (const ok of [sticky, own]) {
+				await blockdiffApply({
+					bdiffInput: bdiff,
+					targetFile: join(ok, "out.img"),
+					baseFile: join(dir, "base.img"),
+				});
+				assert.deepEqual(readFileSync(join(ok, "out.img")), targetBytes);
+				assert.deepEqual(readdirSync(ok), ["out.img"]);
+			}
+		},
+	);
+
 	test("survives abrupt process termination during create and apply without partial outputs or leaked temps", async () => {
 		const dir = makeTempDir("atomic-blockdiff-crash-");
 		const realDir = realpathSync(dir);
@@ -365,7 +435,8 @@ describe("blockdiff native bindings", () => {
 		const tempInFlight = (pid: number, tag: "create" | "apply"): boolean => {
 			const namedPrefix = `.blockdiff-${tag}-${pid}-`;
 			try {
-				if (readdirSync(dir).some((entry) => entry.startsWith(namedPrefix) && entry.endsWith(".tmp"))) {
+				// A named temporary file, or (on Linux and macOS) the private folder it is made in until it is published.
+				if (readdirSync(dir).some((entry) => entry.startsWith(namedPrefix) && /\.(tmp|dir)$/u.test(entry))) {
 					return true;
 				}
 			} catch {
@@ -532,11 +603,12 @@ describe("blockdiff native bindings", () => {
 			makeApplyScript(applyExistingOut),
 		);
 
-		// 3. On non-Linux (named temp files), terminated children left real `.tmp` files behind;
-		// a subsequent operation must reap every orphan temp file cleanly.
+		// 3. On non-Linux (named temp files), terminated children left real `.tmp` files behind, on macOS inside their
+		// private `.dir` staging folders; a subsequent operation must reap every orphan temp file and folder cleanly.
+		const orphans = () => readdirSync(dir).filter((f) => f.startsWith(".blockdiff-") && /\.(tmp|dir)$/u.test(f));
 		if (process.platform !== "linux") {
-			const beforeReap = readdirSync(dir).filter((f) => f.startsWith(".blockdiff-") && f.endsWith(".tmp"));
-			assert.ok(beforeReap.length > 0, "expected killed non-Linux children to leave orphan .tmp files before reap");
+			const beforeReap = orphans();
+			assert.ok(beforeReap.length > 0, "expected killed non-Linux children to leave orphan temp files before reap");
 		} else {
 			// Also plant a dead-PID sibling temp file to exercise the fallback reaper on Linux O_TMPFILE hosts.
 			writeFileSync(join(dir, ".blockdiff-apply-99999999-0-deadbeef.tmp"), "stale-orphan");
@@ -547,7 +619,7 @@ describe("blockdiff native bindings", () => {
 		writeFileSync(tinyBase, Buffer.alloc(4096, 0x11));
 		writeFileSync(tinyTarget, Buffer.alloc(4096, 0x22));
 		await blockdiffCreate({ bdiffOutput: tinyBdiff, targetFile: tinyTarget, baseFile: tinyBase, engine: "content" });
-		const leaked = readdirSync(dir).filter((f) => f.startsWith(".blockdiff-") && f.endsWith(".tmp"));
+		const leaked = orphans();
 		assert.deepEqual(leaked, [], `reaper must leave zero leaked temp files, found: ${leaked.join(", ")}`);
 	});
 

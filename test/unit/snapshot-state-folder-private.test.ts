@@ -123,7 +123,7 @@ function othersFolder(): { readonly path: string; readonly uid: number } | undef
 	return undefined;
 }
 const others = othersFolder();
-const linuxAcls = process.platform === "linux" && groupsHere.privateGid !== undefined && hasCommand("setfacl");
+const linuxAcls = process.platform === "linux" && hasCommand("setfacl");
 
 /** A Windows security descriptor as the reader returns it: SDDL entries paired with their resolved SIDs, in order. */
 function windowsSecurity(ownerSid: string, dacl: string, sids: readonly string[]): WindowsDirectorySecurity {
@@ -373,33 +373,44 @@ describe("snapshot state folders are private to this account", () => {
 		assert.equal((await readChainMarker(stateDir))?.chain, "c1");
 	});
 
-	test.skipIf(groupsHere.privateGid === undefined)(
-		"a folder only the user's own private group can write is accepted, as Debian and Ubuntu create them",
+	test.skipIf(!posix)(
+		"a group-writable state folder is refused even for the user's own group, and the suggested chmod g-w fixes it",
 		async () => {
 			const imageDir = join(tempRoot(), "images");
 			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
 			await writeChainMarker(stateDir, marker(imageDir));
-			for (const folder of [imageDir, stateDir]) {
-				chownSync(folder, process.getuid!(), groupsHere.privateGid!);
-				chmodSync(folder, 0o775);
-			}
+			// What a shell with umask 002 (the Ubuntu default) makes, in the user's own primary group.
+			chmodSync(stateDir, 0o775);
+			const refusal = refusalOf(await refusalFrom(readChainMarker(stateDir)), stateDir);
+			assert.match(
+				refusal.message,
+				/because it is group-writable \(mode 0775; a shell with umask 002, the Ubuntu default, creates folders like this\)/u,
+			);
+			const command = /Fix it with: (.*)$/u.exec(refusal.message)?.[1];
+			assert.equal(command, `chmod g-w '${stateDir}'`);
+			execFileSync("/bin/sh", ["-c", command!]);
 			assert.equal((await readChainMarker(stateDir))?.chain, "c1");
 		},
 	);
 
-	test.skipIf(groupsHere.sharedGid === undefined)(
-		"a folder a group shared with other accounts can write is refused",
+	test.skipIf(!posix)(
+		"a group-writable folder above the state folder is refused unless it is sticky, before anything is created",
 		async () => {
-			const imageDir = join(tempRoot(), "images");
+			const shared = join(tempRoot(), "shared");
+			mkdirSync(shared);
+			chmodSync(shared, 0o775);
+			const imageDir = join(shared, "images");
 			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
-			await writeChainMarker(stateDir, marker(imageDir));
-			chownSync(stateDir, process.getuid!(), groupsHere.sharedGid!);
-			chmodSync(stateDir, 0o775);
-			const error = await readChainMarker(stateDir).then(
-				() => undefined,
-				(caught: unknown) => caught,
+			const refusal = refusalOf(await refusalFrom(writeChainMarker(stateDir, marker(imageDir))), shared);
+			assert.match(
+				refusal.message,
+				/above it is group-writable and not sticky \(mode 0775; a shell with umask 002/u,
 			);
-			assert.match(refusalOf(error, stateDir).message, /other accounts can write it \(mode 0775\)/u);
+			assert.match(refusal.message, /Fix it with: chmod g-w /u);
+			assert.deepEqual(readdirSync(shared), []);
+			chmodSync(shared, 0o1775);
+			await writeChainMarker(stateDir, marker(imageDir));
+			assert.equal((await readChainMarker(stateDir))?.chain, "c1");
 		},
 	);
 
@@ -536,18 +547,15 @@ describe("snapshot state folders are private to this account", () => {
 	);
 
 	test.skipIf(!linuxAcls)(
-		"on Linux, a folder the user's private group can write is refused when its access control list names other accounts",
+		"on Linux, an access control entry that lets another account write refuses the state folder, and chmod g-w fixes it",
 		async () => {
 			const imageDir = join(tempRoot(), "images");
 			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
 			await writeChainMarker(stateDir, marker(imageDir));
-			for (const folder of [imageDir, stateDir]) {
-				chownSync(folder, process.getuid!(), groupsHere.privateGid!);
-				chmodSync(folder, 0o775);
-			}
+			// A named entry shows as group write: the folder's group bits are the ACL's mask.
 			execFileSync("setfacl", ["-m", "u:65534:rwx", stateDir]);
 			const refusal = refusalOf(await refusalFrom(readChainMarker(stateDir)), stateDir);
-			assert.match(refusal.message, /its access control list names other accounts or groups/u);
+			assert.match(refusal.message, /because it is group-writable \(mode 0770;/u);
 			const command = /Fix it with: (.*)$/u.exec(refusal.message)?.[1];
 			assert.ok(command, refusal.message);
 			execFileSync("/bin/sh", ["-c", command]);
@@ -555,7 +563,7 @@ describe("snapshot state folders are private to this account", () => {
 		},
 	);
 
-	test.skipIf(!linuxAcls)(
+	test.skipIf(!linuxAcls || groupsHere.privateGid === undefined)(
 		"on Linux, a folder above that the user's private group can write is refused, before anything is created, when its access control list names other groups",
 		async () => {
 			const shared = join(tempRoot(), "shared");
@@ -566,9 +574,16 @@ describe("snapshot state folders are private to this account", () => {
 			const imageDir = join(shared, "images");
 			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
 			const refusal = refusalOf(await refusalFrom(writeChainMarker(stateDir, marker(imageDir))), shared);
+			// A folder its group can write is refused whatever its access control list says.
+			assert.ok(
+				refusal.message.includes(
+					`because the folder "${shared}" above it is group-writable and not sticky (mode 0775;`,
+				),
+				refusal.message,
+			);
 			assert.ok(
 				refusal.message.endsWith(
-					`because the access control list of the folder "${shared}" above it names other accounts or groups, and its group bits let them write, so another account could change which disk image a save reads or a restore replaces. Fix it with: chmod g-w '${shared}', or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
+					`Fix it with: chmod g-w '${shared}', or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
 				),
 				refusal.message,
 			);

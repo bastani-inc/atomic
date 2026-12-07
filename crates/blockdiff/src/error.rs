@@ -5,6 +5,7 @@
 
 use std::fmt;
 use std::io;
+use std::path::PathBuf;
 
 /// Typed errors returned by blockdiff operations.
 #[derive(Debug)]
@@ -19,6 +20,10 @@ pub enum BlockdiffError {
 	BaseHashMismatch { expected: String, actual: String },
 	/// A source file has unsafe or unsupported extent flags (for example `DELALLOC` or `DATA_INLINE`).
 	UnsafeFileState { offset: u64, flag: &'static str, message: &'static str },
+	/// The folder an output is written in, or one above it (`folder`), doesn't meet the output-folder rule, so another
+	/// account could rename or replace the output or its temporary file. `problem` says how (for example "can be changed
+	/// by other accounts (mode 0777) and isn't sticky"), and `fix` is the sentence that says what to do.
+	UnsafeOutputFolder { folder: PathBuf, output: PathBuf, problem: String, fix: String },
 	/// Invalid arguments supplied by the caller.
 	InvalidInput { reason: String },
 	/// Another handle has a file open in a way that stops the operation, such as writing a file to be cloned.
@@ -38,6 +43,7 @@ impl BlockdiffError {
 			Self::BaseSizeMismatch { .. } => "BASE_SIZE_MISMATCH",
 			Self::BaseHashMismatch { .. } => "BASE_HASH_MISMATCH",
 			Self::UnsafeFileState { .. } => "UNSAFE_FILE_STATE",
+			Self::UnsafeOutputFolder { .. } => "UNSAFE_OUTPUT_FOLDER",
 			Self::InvalidInput { .. } => "INVALID_INPUT",
 			Self::InUse { .. } => "IN_USE",
 			Self::TargetTooLarge { .. } => "TARGET_TOO_LARGE",
@@ -95,6 +101,13 @@ impl fmt::Display for BlockdiffError {
 			Self::UnsafeFileState { offset, flag, message } => {
 				write!(f, "Unsafe file state: extent at offset {offset:#x} has {flag} flag. {message}.")
 			},
+			Self::UnsafeOutputFolder { folder, output, problem, fix } => write!(
+				f,
+				"Atomic won't write '{}': the folder '{}' {problem}, so another account could move or replace the files \
+				 Atomic writes under it. {fix}.",
+				output.display(),
+				folder.display()
+			),
 			Self::InvalidInput { reason } => write!(f, "Invalid input: {reason}"),
 			Self::InUse { reason } => write!(f, "In use: {reason}"),
 			Self::TargetTooLarge { limit, actual } => {
@@ -105,6 +118,18 @@ impl fmt::Display for BlockdiffError {
 			},
 			Self::Io { context, source } => write!(f, "{context}: {source}"),
 		}
+	}
+}
+
+/// `value` as one POSIX shell word: bare when that is safe, otherwise single-quoted.
+#[cfg(unix)]
+pub(crate) fn shell_word(value: &str) -> String {
+	if !value.is_empty()
+		&& value.chars().all(|c| c.is_ascii_alphanumeric() || "_./:@=+-".contains(c))
+	{
+		value.to_string()
+	} else {
+		format!("'{}'", value.replace('\'', "'\\''"))
 	}
 }
 

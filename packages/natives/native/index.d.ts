@@ -323,7 +323,12 @@ export declare function blockdiffApply(options: BlockdiffApplyOptions): Promise<
 export interface BlockdiffApplyOptions {
   /** Path to the `.bdiff` file to apply. */
   bdiffInput: string
-  /** Output path to materialize (written via temp file and atomic rename). */
+  /**
+   * Output path to materialize (written via a temp file in the same folder, which on macOS APFS starts as a clone
+   * of the base, and an atomic rename). On Linux and macOS, its folder and every folder above it must be owned by
+   * you or root and changeable by no other account unless sticky (as `/tmp` is); otherwise the call fails with
+   * `UNSAFE_OUTPUT_FOLDER`.
+   */
   targetFile: string
   /** Optional path to the base file. */
   baseFile?: string
@@ -392,7 +397,11 @@ export declare function blockdiffCreate(options: BlockdiffCreateOptions): Promis
 
 /** Input options for [`blockdiff_create`]. */
 export interface BlockdiffCreateOptions {
-  /** Output path for the `.bdiff` file (written via temp file and atomic rename). */
+  /**
+   * Output path for the `.bdiff` file (written via temp file and atomic rename). On Linux and macOS, its folder
+   * and every folder above it must be owned by you or root and changeable by no other account unless sticky (as
+   * `/tmp` is); otherwise the call fails with `UNSAFE_OUTPUT_FOLDER`.
+   */
   bdiffOutput: string
   /** Path to the target file to snapshot or compactify. Omit when passing `targetFd`. */
   targetFile?: string
@@ -566,6 +575,32 @@ export type Cleanup =
   | { kind: 'quarantined'; resources: Array<ResourceFailure> }
   | { kind: 'failed'; resources: Array<ResourceFailure> }
 
+/**
+ * Creates `destination` as an APFS clone of the regular file at `source`, on a worker thread. A link at `source` is
+ * refused, `destination` must not exist, and the clone is the caller's own. The source is opened once and cloned
+ * through that descriptor, and the clone is checked to be a regular file whose size lies between the source's size
+ * just before and just after the clone (a live disk image can grow meanwhile). With `expected_device` and
+ * `expected_inode` (decimal), a source that is another file is refused with `ESTALE` before anything is cloned.
+ */
+export declare function cloneFile(source: string, destination: string, expectedDevice?: string | undefined | null, expectedInode?: string | undefined | null): Promise<CloneFileOutcome>
+
+/** What `cloneFile` did: the clone was made from the regular file it reports, or it failed for the reason given. */
+export interface CloneFileOutcome {
+  /**
+   * Set when no clone was made: the cause as an error name, such as `ENOTSUP` (the volume can't clone), `EXDEV`
+   * (another volume), `EEXIST` (`destination` exists), `ELOOP` (`source` is a link), `EFTYPE` (`source` isn't a
+   * regular file), or `ENOSYS` off macOS.
+   */
+  code?: string
+  /** What failed, for messages; set with `code`. */
+  message?: string
+  /** The cloned source file's device and inode numbers, in decimal, when the clone was made. */
+  device?: string
+  inode?: string
+  /** The clone's size in bytes, when it was made. */
+  size?: number
+}
+
 /** Closes a live descriptor issued by `mountHelperRequest`. Other numbers are ignored. */
 export declare function closeNativeFd(fd: number): void
 
@@ -675,6 +710,11 @@ export interface FileSystemOf {
    * on Windows, not a network drive or share.
    */
   local: boolean
+  /**
+   * True when it is mounted to ignore ownership (`MNT_IGNORE_OWNERSHIP` on macOS, Finder's "Ignore ownership on this
+   * volume"), so every file reads as owned by whoever looks; always false on Windows.
+   */
+  ignoresOwnership: boolean
 }
 
 /**
@@ -1014,6 +1054,18 @@ export declare function invalidateFsScanCache(path?: string | undefined | null):
  * closing its task owners (#5057). Their cleanup still completes as usual. On Windows, Job objects already end them.
  */
 export declare function killSupervisedProcessTrees(): void
+
+/**
+ * Makes the folder at `path`, which the caller just made, private through one descriptor of it (a link is not
+ * followed): removes every access control entry (on Linux its access and default ACLs, on macOS its extended ACL),
+ * then sets mode 0700, and checks through that descriptor that it is a folder this account owns with exactly that
+ * mode and no entry left. With `expectedDevice` and `expectedInode` (decimal strings, as `lstat` with `bigint` gives
+ * them), a folder other than that one at the name is refused and left as it is. The folder must be readable by this
+ * account (set its mode first). A new folder takes access control entries from the folder it is made in, and one that
+ * only lets another account search it is enough to open a file inside whose mode allows it. Runs on a worker thread.
+ * Throws when the folder can't be made private or isn't the one expected, and on Windows.
+ */
+export declare function makeFolderPrivate(path: string, expectedDevice?: string | undefined | null, expectedInode?: string | undefined | null): Promise<void>
 
 /** A single match in the content. */
 export interface Match {
@@ -1416,6 +1468,14 @@ export interface SubscriptionDrain {
   events: Array<NativeEvent>
   failed: boolean
 }
+
+/**
+ * Writes everything still in memory for the volume that holds `path` to that volume's disk and waits until it is
+ * there, on a worker thread (`sync_volume_np(3)` with `SYNC_VOLUME_FULLSYNC | SYNC_VOLUME_WAIT`). A worktree snapshot
+ * on macOS runs this on the mounted worktree before it clones the disk image file, so the clone holds every write
+ * that finished before the save. Fails on other platforms.
+ */
+export declare function syncVolume(path: string): Promise<void>
 
 /**
  * Removes and returns the buffered panic messages, oldest first. When messages were dropped since the last call, the

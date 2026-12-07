@@ -539,7 +539,8 @@ export async function sweepStalePidTempEntries(
 		if (!match || match[2] !== tag) continue;
 		const pid = Number(match[1]);
 		if (isProcessAlive(pid)) continue;
-		if (options.keep !== undefined && (await options.keep(join(dir, name)))) continue;
+		const path = join(dir, name);
+		if (options.keep !== undefined && (await options.keep(path))) continue;
 		if (matched === MOUNT_STAGING_PREFIX) {
 			const staging = join(dir, name);
 			// Only a real folder of this account that no other account can change is entered: a link, or a folder someone
@@ -557,13 +558,57 @@ export async function sweepStalePidTempEntries(
 			await rmdir(staging).catch(() => {});
 			continue;
 		}
+		if (matched === COPY_FOLDER_PREFIX) {
+			// A copy folder, or a single temporary image file of the same prefix: never removed recursively. A file is
+			// unlinked, which fails on a folder put at its name since; a folder goes only as a copy folder is made.
+			if ((await lstat(path).catch(() => undefined))?.isDirectory()) {
+				await removeStaleCopyFolder(path, name).catch(() => {});
+			} else {
+				await unlink(path).catch(() => {});
+			}
+			continue;
+		}
 		// Read right before removing: without the list of mounts nothing shows that the entry holds no mounted copy.
 		const mountPoints = process.platform === "linux" ? await readLinuxMountPoints().catch(() => undefined) : [];
 		if (mountPoints === undefined) continue;
 		const entry = join(realDir, name);
 		if (mountPoints.some((mountPoint) => mountPoint === entry || mountPoint.startsWith(`${entry}${sep}`))) continue;
-		await rm(join(dir, name), { recursive: true, force: true }).catch(() => {});
+		await rm(path, { recursive: true, force: true }).catch(() => {});
 	}
+}
+
+/**
+ * The folder a copy of an image is made in before it is published (`createPrivateCopyFolder`):
+ * `.atomic-clone-<pid>-<owner tag>-<random UUID>`. The same prefix also names single temporary image files.
+ */
+export const COPY_FOLDER_PREFIX = ".atomic-clone-";
+
+/** The one file a copy folder holds: `copy` and the extension of the image it copies. */
+export function copyFolderFileName(extension: string): string {
+	return `copy${extension}`;
+}
+
+const COPY_FOLDER_NAME =
+	/^\.atomic-clone-\d+-[0-9a-f]{8}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+const COPY_FOLDER_FILE = /^copy(?:\.[A-Za-z0-9]+)?$/u;
+
+/**
+ * Removes the copy folder at `path` that a killed process left, only as a copy folder is made: a folder named as
+ * `createPrivateCopyFolder` names one, that passes the check it passed when it was made (`assertPrivateStateFolder`:
+ * a real folder, not a link, that this account owns and only it can change, on every platform), holding nothing but
+ * its one copy, a regular file. A folder that holds anything else, or more than one file, is left as it is. Nothing is
+ * followed through a link.
+ */
+async function removeStaleCopyFolder(path: string, name: string): Promise<void> {
+	if (!COPY_FOLDER_NAME.test(name)) return;
+	if (!(await assertPrivateStateFolder(path).catch(() => false))) return;
+	const entries = await readdir(path);
+	if (entries.length > 1) return;
+	for (const entry of entries) {
+		if (!COPY_FOLDER_FILE.test(entry) || !(await lstat(join(path, entry))).isFile()) return;
+		await unlink(join(path, entry));
+	}
+	await rmdir(path);
 }
 
 /** The prefix of the private folders a save mounts a copy of a worktree image in to replay its log. */

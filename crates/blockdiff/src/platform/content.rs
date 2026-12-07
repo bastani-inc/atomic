@@ -1248,43 +1248,65 @@ pub fn apply_diff_portable(options: &ApplyOptions<'_>) -> Result<ApplyResult, Bl
 		options.allow_no_base,
 	)?;
 
-	let mut temp = TempOutput::create_next_to(options.target_file, "apply")?;
-	let temp_path = temp.path().to_path_buf();
 	let mut buf = vec![0u8; COPY_BUF_LEN];
-
 	let mut base_mode = None;
 	let mut used_reflink = false;
-	if let Some(base_path) = options.base_file {
-		let mut base = File::open(base_path).map_err(|err| {
-			BlockdiffError::io(format!("Failed to open base file '{}'", base_path.display()), err)
-		})?;
-		base_mode = file_permission_mode(&base);
-		// On a Windows volume that shares clusters (ReFS, Dev Drive), the temp file starts as a block clone of the base,
-		// checked by reading the clone back, instead of a copy.
-		#[cfg(windows)]
-		let cloned = super::windows::clone_base_into(
-			base_path,
-			temp.file_mut(),
-			&temp_path,
-			header.base_size,
-			options.expected_base_sha256,
-		)?;
-		#[cfg(not(windows))]
-		let cloned = false;
-		if !cloned {
-			// Copy and verify size + SHA-256 into the private temp file in one pass (no verify-then-copy race).
-			copy_and_verify_base(
-				&mut base,
+	let mut temp = match options.base_file {
+		Some(base_path) => {
+			let mut base = File::open(base_path).map_err(|err| {
+				BlockdiffError::io(format!("Failed to open base file '{}'", base_path.display()), err)
+			})?;
+			base_mode = file_permission_mode(&base);
+			// On APFS the output starts as a clone of the base, and on a Windows volume that shares clusters (ReFS, Dev
+			// Drive) as a block clone of it; either is checked by reading the clone back, so it shares the base's blocks.
+			// Elsewhere the base is copied and checked in one pass. Either way no verify-then-copy race.
+			#[cfg(target_os = "macos")]
+			let cloned = crate::platform::macos::clone_base_for_apply(
+				&base,
 				base_path,
-				temp.file_mut(),
-				&temp_path,
+				options.target_file,
 				header.base_size,
 				options.expected_base_sha256,
-				&mut buf,
 			)?;
-		}
-		used_reflink = cloned;
-	}
+			#[cfg(not(target_os = "macos"))]
+			let cloned: Option<TempOutput> = None;
+			match cloned {
+				Some(temp) => {
+					used_reflink = true;
+					temp
+				},
+				None => {
+					let mut temp = TempOutput::create_next_to(options.target_file, "apply")?;
+					let temp_path = temp.path().to_path_buf();
+					#[cfg(windows)]
+					let block_cloned = super::windows::clone_base_into(
+						base_path,
+						temp.file_mut(),
+						&temp_path,
+						header.base_size,
+						options.expected_base_sha256,
+					)?;
+					#[cfg(not(windows))]
+					let block_cloned = false;
+					if !block_cloned {
+						copy_and_verify_base(
+							&mut base,
+							base_path,
+							temp.file_mut(),
+							&temp_path,
+							header.base_size,
+							options.expected_base_sha256,
+							&mut buf,
+						)?;
+					}
+					used_reflink = block_cloned;
+					temp
+				},
+			}
+		},
+		None => TempOutput::create_next_to(options.target_file, "apply")?,
+	};
+	let temp_path = temp.path().to_path_buf();
 
 	// Unconditionally set exact target length to cover shrink, grow, and sparse initialization.
 	temp.file().set_len(header.target_size).map_err(|err| {
@@ -1544,6 +1566,9 @@ mod seek_probe_tests {
 		use std::io::{Seek, SeekFrom, Write};
 		let dir = std::env::temp_dir().join(format!("blockdiff-sparse-sha-{}", std::process::id()));
 		std::fs::create_dir_all(&dir).unwrap();
+		// Private, whatever the umask: output folders other members of its group can write are refused.
+		#[cfg(unix)]
+		std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
 		let path = dir.join("sparse.img");
 		let mut f = std::fs::OpenOptions::new()
 			.create(true)

@@ -195,9 +195,13 @@ describe("a chunk the store lost, rebuilt from a raw diff that shrank meanwhile"
 		assert.equal(first.saved, true, first.saved ? "" : first.error.message);
 		if (!first.saved) throw new Error("unreachable");
 
-		// The store loses the 2 MiB bucket's chunk; the next save, which changes only the 5 MiB bucket, rebuilds it.
-		const lostDigest = sha256(Buffer.alloc(4096, 0xc1));
-		const lostKey = [...storeObjects(storeDir)].find(([, digest]) => digest === lostDigest)?.[0];
+		// The store loses the 2 MiB bucket's chunk; the next save, which changes only the 5 MiB bucket, rebuilds it. That
+		// chunk holds the block written there: just the block, or on macOS APFS the larger unit the file system rewrote
+		// around it, which the save's diff by block address stores whole.
+		const lostBlock = Buffer.alloc(4096, 0xc1);
+		const lostKey = [...storeObjects(storeDir).keys()].find(
+			(key) => key.startsWith("data/") && readFileSync(join(storeDir, ...key.split("/"))).includes(lostBlock),
+		);
 		if (lostKey === undefined) throw new Error("the first save stored no chunk for the 2 MiB bucket");
 		assert.ok(lostKey.startsWith("data/"), lostKey);
 		unlinkSync(join(storeDir, ...lostKey.split("/")));

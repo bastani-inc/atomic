@@ -18,6 +18,56 @@ pub async fn has_extended_attribute(path: String, name: String) -> napi::Result<
 		.map_err(|error| napi::Error::new(napi::Status::GenericFailure, error.to_string()))?
 }
 
+/// Makes the folder at `path`, which the caller just made, private through one descriptor of it (a link is not
+/// followed): removes every access control entry (on Linux its access and default ACLs, on macOS its extended ACL),
+/// then sets mode 0700, and checks through that descriptor that it is a folder this account owns with exactly that
+/// mode and no entry left. With `expectedDevice` and `expectedInode` (decimal strings, as `lstat` with `bigint` gives
+/// them), a folder other than that one at the name is refused and left as it is. The folder must be readable by this
+/// account (set its mode first). A new folder takes access control entries from the folder it is made in, and one that
+/// only lets another account search it is enough to open a file inside whose mode allows it. Runs on a worker thread.
+/// Throws when the folder can't be made private or isn't the one expected, and on Windows.
+#[napi(js_name = "makeFolderPrivate")]
+pub async fn make_folder_private(
+	path: String,
+	expected_device: Option<String>,
+	expected_inode: Option<String>,
+) -> napi::Result<()> {
+	let expect = match (expected_device, expected_inode) {
+		(Some(device), Some(inode)) => Some((
+			device.parse::<u64>().map_err(|_| {
+				napi::Error::new(napi::Status::InvalidArg, "expectedDevice is not a number")
+			})?,
+			inode.parse::<u64>().map_err(|_| {
+				napi::Error::new(napi::Status::InvalidArg, "expectedInode is not a number")
+			})?,
+		)),
+		(None, None) => None,
+		_ => {
+			return Err(napi::Error::new(
+				napi::Status::InvalidArg,
+				"pass both expectedDevice and expectedInode, or neither",
+			));
+		},
+	};
+	napi::tokio::task::spawn_blocking(move || make_folder_private_now(&path, expect))
+		.await
+		.map_err(|error| napi::Error::new(napi::Status::GenericFailure, error.to_string()))?
+}
+
+#[cfg(unix)]
+fn make_folder_private_now(path: &str, expect: Option<(u64, u64)>) -> napi::Result<()> {
+	blockdiff::make_folder_private(std::path::Path::new(path), expect)
+		.map_err(|error| napi::Error::new(napi::Status::GenericFailure, format!("{path}: {error}")))
+}
+
+#[cfg(not(unix))]
+fn make_folder_private_now(_path: &str, _expect: Option<(u64, u64)>) -> napi::Result<()> {
+	Err(napi::Error::new(
+		napi::Status::GenericFailure,
+		"makeFolderPrivate is only supported on Linux and macOS",
+	))
+}
+
 #[cfg(target_os = "linux")]
 fn extended_attribute_present(path: &str, name: &str) -> napi::Result<bool> {
 	let path = std::ffi::CString::new(path)

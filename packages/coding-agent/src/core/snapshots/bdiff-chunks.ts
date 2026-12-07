@@ -360,7 +360,7 @@ export async function splitBdiffIntoAlignedChunks(
 		}
 	}
 
-	await mkdir(options.tempDir, { recursive: true });
+	await mkdir(options.tempDir, { recursive: true, mode: 0o700 });
 	const handle = await open(rawBdiffPath, "r");
 	try {
 		const materialized = await runBounded(

@@ -88,6 +88,7 @@ import {
 	assertNoWorktreeWriteErrorSinceMount,
 	assertSaveRoom,
 	assignWorktreeImageIdentity,
+	type BuiltInCheckpointContext,
 	backingFileUnchanged,
 	cloneImageReflinkOrCopy,
 	closeMountHelperDescriptor,
@@ -3484,8 +3485,16 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						...(options.forceWhenOnlyHeldBy ? { forceWhenOnlyHeldBy: options.forceWhenOnlyHeldBy } : {}),
 						...(options.turn !== undefined ? { turn: options.turn } : {}),
 						...(options.helperBaseId !== undefined ? { helperBaseId: options.helperBaseId } : {}),
+						...(localMarker?.imageStamp !== undefined && resolve(localMarker.imagePath) === imagePath
+							? {
+									imageIdentity: {
+										dev: BigInt(localMarker.imageStamp.dev),
+										ino: BigInt(localMarker.imageStamp.ino),
+									},
+								}
+							: {}),
 						signal: options.signal,
-					},
+					} satisfies BuiltInCheckpointContext,
 					{
 						releaseMount,
 						keepMountedAfterSave,

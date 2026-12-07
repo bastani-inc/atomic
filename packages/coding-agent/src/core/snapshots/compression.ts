@@ -172,7 +172,7 @@ export async function compressFileZstd(
 	if (!Number.isSafeInteger(workers) || workers < 1) {
 		throw new RangeError(`zstd workers must be a positive whole number (got ${workers}).`);
 	}
-	await mkdir(dirname(destPath), { recursive: true });
+	await mkdir(dirname(destPath), { recursive: true, mode: 0o700 });
 	const tmpPath = join(dirname(destPath), `.atomic-zst-${process.pid}-${randomUUID()}.tmp`);
 	const { signal, expectedRawSha256 } = options;
 	const zstdOptions = {
@@ -276,7 +276,7 @@ export async function decompressFileZstd(
 		readonly signal?: AbortSignal;
 	},
 ): Promise<StreamHashResult> {
-	await mkdir(dirname(destPath), { recursive: true });
+	await mkdir(dirname(destPath), { recursive: true, mode: 0o700 });
 	const tmpPath = join(dirname(destPath), `.atomic-unzst-${process.pid}-${randomUUID()}.tmp`);
 	const hash = createHash("sha256");
 	let size = 0;

@@ -393,6 +393,56 @@ describe.skipIf(process.platform !== "linux")("snapshot state folders on Linux f
 		assert.deepEqual(readdirSync(merged), []);
 	});
 
+	test("on a host, a layer named through a link is checked where the link leads", async () => {
+		const base = tempRoot();
+		for (const layer of ["real-lower", "upper", "work"]) mkdirSync(join(base, layer), { mode: 0o700 });
+		chmodSync(join(base, "real-lower"), 0o777);
+		symlinkSync(join(base, "real-lower"), join(base, "lower"));
+		const merged = overlayAt(base, { lower: join(base, "lower"), upper: join(base, "upper") });
+		const imageDir = join(merged, "images");
+		await refusalNaming(
+			writeChainMarker(worktreeStateDir(imageDir, WORKTREE_ID), marker(imageDir)),
+			`other accounts can write the folder "${join(base, "real-lower")}" on the way to an overlay layer behind it (mode 0777)`,
+		);
+		assert.deepEqual(readdirSync(merged), []);
+	});
+
+	test("every folder a layer path passes through its links is checked, also one only a link's target reaches", async () => {
+		const base = tempRoot();
+		for (const layer of ["real-lower", "upper", "work"]) mkdirSync(join(base, layer), { mode: 0o700 });
+		// l1 -> hop, then hop/b/l2 -> real-lower: hop is on neither the path as written nor its real path.
+		mkdirSync(join(base, "hop", "b"), { recursive: true, mode: 0o700 });
+		chmodSync(join(base, "hop"), 0o777);
+		symlinkSync(join(base, "real-lower"), join(base, "hop", "b", "l2"));
+		symlinkSync(join(base, "hop"), join(base, "l1"));
+		const merged = overlayAt(base, { lower: join(base, "l1", "b", "l2"), upper: join(base, "upper") });
+		const imageDir = join(merged, "images");
+		await refusalNaming(
+			writeChainMarker(worktreeStateDir(imageDir, WORKTREE_ID), marker(imageDir)),
+			`other accounts can write the folder "${join(base, "hop")}" on the way to an overlay layer behind it (mode 0777)`,
+		);
+	});
+
+	test("the no-added-entries rule for a state folder's layer folder carries into a nested overlay", async () => {
+		const base = tempRoot();
+		for (const layer of ["upper", "work", "x"]) mkdirSync(join(base, layer), { mode: 0o700 });
+		// The merged image folder's lower layer, base/n/l, sits on another overlay at base/n made from base/x, where
+		// anyone can add entries to the folder behind the image folder (sticky 1777).
+		mkdirSync(join(base, "n", "l", "images"), { recursive: true, mode: 0o700 });
+		mkdirSync(join(base, "x", "l", "images"), { recursive: true, mode: 0o700 });
+		chmodSync(join(base, "x", "l", "images"), 0o1777);
+		const merged = overlayAt(base, { lower: join(base, "n", "l"), upper: join(base, "upper") });
+		mountInfo.text = `${mountInfo.text}62 22 0:53 / ${join(base, "n")} rw - overlay overlay rw,lowerdir=${join(base, "x")},upperdir=${join(base, "u2")},workdir=${join(base, "w2")}\n`;
+		mountInfo.overlayUnder = join(base, "n");
+		const imageDir = join(merged, "images");
+		mkdirSync(imageDir, { mode: 0o700 });
+		fileSystemTypes.set(imageDir, OVERLAYFS);
+		await refusalNaming(
+			writeChainMarker(worktreeStateDir(imageDir, WORKTREE_ID), marker(imageDir)),
+			`other accounts can add entries to the overlay layer folder "${join(base, "x", "l", "images")}" behind it (mode 1777)`,
+		);
+	});
+
 	test("on a host, an overlay whose layer folders are private is accepted", async () => {
 		const base = tempRoot();
 		for (const layer of ["lower", "upper", "work"]) mkdirSync(join(base, layer), { mode: 0o700 });
@@ -834,7 +884,7 @@ describe.skipIf(process.platform !== "linux")("the layer folders behind a state 
 			const { message } = await refusal(readChainMarker(stateDir));
 			assert.ok(
 				message.includes(
-					`other accounts can add entries to the overlay layer folder "${counterpart}" behind it (mode 1770)`,
+					`the other members of its group can add entries to the overlay layer folder "${counterpart}" behind it, which is group-writable (mode 1770;`,
 				),
 				message,
 			);
@@ -842,7 +892,7 @@ describe.skipIf(process.platform !== "linux")("the layer folders behind a state 
 	);
 
 	test.skipIf(groupsHere.privateGid === undefined)(
-		"a sticky layer folder only the user's own private group can write is accepted",
+		"a sticky layer folder only the user's own private group can write is refused too, as a shell with umask 002 makes it",
 		async () => {
 			const base = realpathSync(tempRoot());
 			const { lower, merged } = plainOverlay(base);
@@ -850,7 +900,14 @@ describe.skipIf(process.platform !== "linux")("the layer folders behind a state 
 			const [counterpart] = privateFolders(lower, "images") as [string];
 			chownSync(counterpart, process.getuid!(), groupsHere.privateGid!);
 			chmodSync(counterpart, 0o1770);
-			assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+			const { message } = await refusal(readChainMarker(stateDir));
+			assert.ok(
+				message.includes(
+					`the other members of its group can add entries to the overlay layer folder "${counterpart}" behind it, which is group-writable (mode 1770;`,
+				),
+				message,
+			);
+			assert.ok(message.includes(`Fix it with: chmod g-w '${counterpart}'`), message);
 		},
 	);
 
@@ -865,9 +922,10 @@ describe.skipIf(process.platform !== "linux")("the layer folders behind a state 
 			chmodSync(counterpart, 0o1770);
 			execFileSync("setfacl", ["-m", "u:65534:rwx", counterpart]);
 			const { message } = await refusal(readChainMarker(stateDir));
+			// A folder its group can write is refused whatever its access control list says.
 			assert.ok(
-				message.endsWith(
-					`because the access control list of the overlay layer folder "${counterpart}" behind it names other accounts or groups, and its group bits let them write, so another account could change which disk image a save reads or a restore replaces. Fix it with: chmod g-w '${counterpart}'${ADD_ENTRIES_FIX}`,
+				message.includes(
+					`the other members of its group can add entries to the overlay layer folder "${counterpart}" behind it, which is group-writable (mode 1770;`,
 				),
 				message,
 			);
@@ -910,6 +968,31 @@ test.skipIf(process.platform !== "darwin")(
 		);
 		assert.match(message, /above it is on a file system that doesn't keep the permissions Atomic checks \(msdos\)/u);
 		assert.ok(!readdirSync(mount).includes("images"), "a folder was created on the refused file system");
+	},
+);
+
+test.skipIf(process.platform !== "darwin")(
+	"on macOS, a state folder on a volume mounted to ignore ownership is refused before anything is created",
+	async () => {
+		const root = tempRoot();
+		const image = join(root, "owners-off.dmg");
+		execFileSync("hdiutil", ["create", "-size", "32m", "-fs", "APFS", "-volname", "ATOMICOWNERS", image], {
+			stdio: ["ignore", "ignore", "pipe"],
+		});
+		const mount = join(root, "mnt");
+		mkdirSync(mount);
+		// Finder's "Ignore ownership on this volume": every file reads as owned by whoever looks.
+		execFileSync("hdiutil", ["attach", "-nobrowse", "-owners", "off", "-mountpoint", mount, image], {
+			stdio: ["ignore", "ignore", "pipe"],
+		});
+		mounts.push(mount);
+		const imageDir = join(mount, "images");
+		const message = await refusalFrom(
+			writeChainMarker(worktreeStateDir(imageDir, WORKTREE_ID), marker(imageDir)),
+			mount,
+		);
+		assert.match(message, /above it is on a volume that ignores ownership/u);
+		assert.ok(!readdirSync(mount).includes("images"), "a folder was created on the refused volume");
 	},
 );
 
@@ -1072,12 +1155,8 @@ describe.skipIf(process.platform === "win32")("folders on the way that change wh
 				chmodSync(stateDir, 0o775);
 				natives.hasExtendedAttribute = undefined;
 				const message = await refusalMessage(assertPrivateStateFolder(stateDir));
-				assert.ok(
-					message.includes(
-						"its access control list could not be read (this build of Atomic can't read extended attributes; reinstall Atomic)",
-					),
-					message,
-				);
+				// A folder its group can write is refused whatever its access control list says, so nothing needs reading.
+				assert.ok(message.includes("because it is group-writable (mode 0775;"), message);
 			} finally {
 				natives.hasExtendedAttribute = original;
 			}
@@ -1111,7 +1190,7 @@ describe.skipIf(process.platform === "win32")("folders on the way that change wh
 			const message = await refusalMessage(readChainMarker(stateDir));
 			assert.ok(
 				message.includes(
-					`other accounts can add entries to the overlay layer folder "${counterpart}" behind it (mode 1770)`,
+					`the other members of its group can add entries to the overlay layer folder "${counterpart}" behind it, which is group-writable (mode 1770;`,
 				),
 				message,
 			);
@@ -1127,7 +1206,8 @@ describe.skipIf(process.platform === "win32")("folders on the way that change wh
 			lstatOverrides.set(stateDir, { uid: process.getuid!(), gid: 987_654, mode: 0o775 });
 			mountInfo.failPasswdOnce = true;
 			const message = await refusalMessage(readChainMarker(stateDir));
-			assert.ok(message.includes("other accounts can write it (mode 0775)"), message);
+			// Refused as group-writable before its group needs checking.
+			assert.ok(message.includes("because it is group-writable (mode 0775;"), message);
 		},
 	);
 

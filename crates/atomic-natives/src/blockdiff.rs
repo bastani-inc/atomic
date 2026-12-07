@@ -135,7 +135,9 @@ impl TryFrom<CapabilityReport> for BlockdiffCapabilities {
 /// Input options for [`blockdiff_create`].
 #[napi(object)]
 pub struct BlockdiffCreateOptions {
-	/// Output path for the `.bdiff` file (written via temp file and atomic rename).
+	/// Output path for the `.bdiff` file (written via temp file and atomic rename). On Linux and macOS, its folder
+	/// and every folder above it must be owned by you or root and changeable by no other account unless sticky (as
+	/// `/tmp` is); otherwise the call fails with `UNSAFE_OUTPUT_FOLDER`.
 	pub bdiff_output: String,
 	/// Path to the target file to snapshot or compactify. Omit when passing `targetFd`.
 	pub target_file: Option<String>,
@@ -230,7 +232,10 @@ pub struct BlockdiffCreateResult {
 pub struct BlockdiffApplyOptions {
 	/// Path to the `.bdiff` file to apply.
 	pub bdiff_input: String,
-	/// Output path to materialize (written via temp file and atomic rename).
+	/// Output path to materialize (written via a temp file in the same folder, which on macOS APFS starts as a clone
+	/// of the base, and an atomic rename). On Linux and macOS, its folder and every folder above it must be owned by
+	/// you or root and changeable by no other account unless sticky (as `/tmp` is); otherwise the call fails with
+	/// `UNSAFE_OUTPUT_FOLDER`.
 	pub target_file: String,
 	/// Optional path to the base file.
 	pub base_file: Option<String>,
