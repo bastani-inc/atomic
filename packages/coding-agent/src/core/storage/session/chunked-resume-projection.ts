@@ -671,14 +671,23 @@ export async function chunkedPrefixFields(
 	return { entry: value as unknown as SessionEntry, toolCalls: typeof count === "number" ? count : 0 };
 }
 
-/** Only the fields a saved task detail uses to distinguish inherited history from its own prompt and answer. */
+/**
+ * Only the fields a saved task detail uses to tell its own prompt and answer from what came before (`throughId`, the
+ * last inherited entry) and after (`runEnd`, the last entry its run wrote).
+ */
 export async function chunkedTaskDetailFields(
 	chunks: () => AsyncIterable<Uint8Array>,
 	throughId?: string,
-): Promise<{ inheritedEnd: boolean; role: string }> {
+	runEnd?: string,
+): Promise<{ inheritedEnd: boolean; endsRun: boolean; role: string }> {
 	const inheritedEnd = throughId !== undefined && (await chunkedEntryHasId(chunks(), throughId));
+	const endsRun = runEnd !== undefined && (await chunkedEntryHasId(chunks(), runEnd));
 	const type = await read(chunks(), discriminator("type"));
-	return { inheritedEnd, role: type === "message" ? await read(chunks(), discriminator("role", "message")) : "" };
+	return {
+		inheritedEnd,
+		endsRun,
+		role: type === "message" ? await read(chunks(), discriminator("role", "message")) : "",
+	};
 }
 
 export async function chunkedTreeOutline(
