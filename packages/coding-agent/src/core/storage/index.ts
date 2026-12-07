@@ -1,4 +1,4 @@
-/** @internal How a transaction of a pipelined connection sends its last writes with its commit (#6560). */
+/** How a transaction of a pipelined connection sends its last writes with its commit (#6560). */
 export { transactionFinisher } from "./added-exports.js";
 export type {
 	FencedPathId,

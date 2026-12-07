@@ -8,6 +8,7 @@ import {
 	type QuestionParams,
 	type QuestionnaireResult,
 } from "@bastani/atomic";
+import { type SqliteDatabase, type SqliteExecutor, transactionFinisher } from "@bastani/atomic/storage";
 type IsAny<T> = 0 extends 1 & T ? true : false;
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
 const sessionIdentity: Equal<CreateAgentSessionResult["session"], AgentSession> = true;
@@ -61,4 +62,24 @@ function missingMethods(
 	const e: HostInput = questionnaire;
 	void [a, b, c, d, e];
 }
-void [hostConcrete, optionsConcrete, missingMethods, sessionIdentity, sessionConcrete, probe, incomplete];
+// The Storage SDK's documented exports and the adapter hooks custom-adapters.md describes stay in the published types.
+const finisher: (executor: SqliteExecutor) => unknown = transactionFinisher;
+const finisherConcrete: IsAny<typeof transactionFinisher> = false;
+function adapterHooks(database: SqliteDatabase) {
+	const identity: string | undefined = database.databaseIdentity?.();
+	const opened = database.takeOpenedCatalog?.();
+	const ledger: string | undefined = opened?.ledger;
+	void [identity, ledger];
+}
+void [
+	hostConcrete,
+	optionsConcrete,
+	missingMethods,
+	sessionIdentity,
+	sessionConcrete,
+	probe,
+	incomplete,
+	finisher,
+	finisherConcrete,
+	adapterHooks,
+];

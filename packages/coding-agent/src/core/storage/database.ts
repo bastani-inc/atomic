@@ -27,7 +27,7 @@ export interface SqliteStatement {
 
 /** How a transaction takes its snapshot or write lock, and whether it may run again. */
 export interface SqliteTransactionOptions {
-	/** @internal A consistent read snapshot without a writer lock. The callback must only read. */
+	/** A consistent read snapshot without a writer lock. The callback must only read. */
 	readonly readOnly?: boolean;
 	/**
 	 * How long the transaction keeps waiting for the write lock while it is held and no other connection commits,
@@ -49,7 +49,7 @@ export interface SqliteTransactionOptions {
 	 */
 	readonly concurrency?: TransactionConcurrency;
 	/**
-	 * @internal The statements the callback makes first, in this order, before it acts on any answer. A driver whose
+	 * The statements the callback makes first, in this order, before it acts on any answer. A driver whose
 	 * transactions are pipelined sends them with the transaction's start, so they cost no round trip of their own, and
 	 * starts the callback once they are answered; each call of the callback that makes the next of them gets its answer.
 	 * Name only reads: a call that differs from the next of them ends the lead, and the answers of the rest go unused,
@@ -58,14 +58,14 @@ export interface SqliteTransactionOptions {
 	 */
 	readonly leading?: readonly SqliteStatement[];
 	/**
-	 * @internal The callback makes the `leading` calls, all of them in order, and no other. A pipelined driver then sends
+	 * The callback makes the `leading` calls, all of them in order, and no other. A pipelined driver then sends
 	 * the commit right behind them, so the whole transaction costs one round trip: a call the callback makes after them
 	 * fails without being sent. When a leading statement fails, the transaction rolls back and the callback's call of
 	 * that statement fails. Other drivers ignore it.
 	 */
 	readonly leadingOnly?: boolean;
 	/**
-	 * @internal With `leading`, a `serial` transaction of a domain takes its locks in its first leading statement, a read,
+	 * With `leading`, a `serial` transaction of a domain takes its locks in its first leading statement, a read,
 	 * and only when that read returns a row, instead of with its start: a transaction whose first read finds nothing
 	 * takes no lock. Every statement after it starts once the locks are held, so it sees every transaction that held them
 	 * and committed. A driver that ignores it takes the locks with the start. Other drivers ignore it.
@@ -176,7 +176,7 @@ export interface StorageNotifications {
 }
 
 /**
- * @internal What a driver read of its schema in its open's own round trip (#6560): the rows of the catalog read
+ * What a driver read of its schema in its open's own round trip (#6560): the rows of the catalog read
  * `readStorageSchemaCatalog` makes (`kind` `relation`, `trigger` or `column`, with `name` and `detail`) and the
  * versions `ledger` records, as rows of `domain` and `version`; `versions` is undefined when the ledger did not exist.
  */
@@ -195,7 +195,7 @@ export interface SqliteDatabase extends SqliteExecutor {
 	readonly readOnly?: boolean;
 	readonly descriptor: StorageDescriptor;
 	/**
-	 * @internal Which database this handle reaches, for comparison only: two handles this process opened answer the same
+	 * Which database this handle reaches, for comparison only: two handles this process opened answer the same
 	 * string only when a transaction of either reads and writes the very tables the other does (the same adapter, server
 	 * or file, database, schema or namespace). Undefined, or absent, where that cannot be told, as for a database in
 	 * memory: such a handle is the same database as itself alone.
@@ -219,7 +219,7 @@ export interface SqliteDatabase extends SqliteExecutor {
 	/** Opens a separate handle on this same database for reads. It has its own call queue; the caller must close it. */
 	openReader?(): Promise<SqliteDatabase>;
 	/**
-	 * @internal The schema the driver read when it opened, given once: the first store open answers its schema checks
+	 * The schema the driver read when it opened, given once: the first store open answers its schema checks
 	 * from it instead of reading the catalog again. Undefined after the first call, and where the driver read none.
 	 */
 	takeOpenedCatalog?(): StorageOpenedCatalog | undefined;

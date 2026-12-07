@@ -84,7 +84,7 @@ export interface SqliteDriverTransientFailure {
 
 /** How the facade asks a driver to begin a transaction. */
 export interface SqliteDriverTransactionOptions {
-	/** @internal A consistent read snapshot without acquiring the database's writer lock. */
+	/** A consistent read snapshot without acquiring the database's writer lock. */
 	readonly readOnly?: boolean;
 	/** Always present when the facade calls; `{ kind: "serial" }` unless the transaction asked for another. */
 	readonly concurrency: TransactionConcurrency;
@@ -205,7 +205,7 @@ export interface SqliteDriver extends SqliteDriverExecutor {
 	 */
 	freeBytes?(): Awaitable<number | undefined>;
 	/**
-	 * @internal Optional. Which database the driver reaches, which the facade exposes as
+	 * Optional. Which database the driver reaches, which the facade exposes as
 	 * `SqliteDatabase.databaseIdentity`: the same string from two drivers only when each one's transactions read and write
 	 * the very tables the other's do. Undefined where that cannot be told, as for a database in memory.
 	 */
