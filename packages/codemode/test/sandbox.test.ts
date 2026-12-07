@@ -430,6 +430,27 @@ describe.each(Object.keys(BACKENDS))("%s backend", (name) => {
 			).toEqual([true, false, "undefined", "{}"]);
 		});
 
+		it("tells a script to call a direct-only tool directly instead of saying it does not exist", async () => {
+			const sandbox = newSandbox({ tools: [echo], directOnlyTools: ["contact_supervisor"], timeoutMs: 10_000 });
+			const attempt = async (expression: string) => {
+				const result = await sandbox.execute(`return ${expression};`);
+				return result.ok ? result.value : result.error.message;
+			};
+			for (const expression of [
+				"tools.contact_supervisor",
+				"tools.contactSupervisor",
+				'tools["contact_supervisor"]',
+			])
+				expect(await attempt(expression)).toBe(
+					"contact_supervisor can't be called from a script; call it directly as a tool.",
+				);
+			expect(await attempt("['contact_supervisor' in tools, ALL_TOOLS.map((tool) => tool.name)]")).toEqual([
+				false,
+				["echo"],
+			]);
+			expect(await attempt("tools.nothing")).toContain("Available: echo.");
+		});
+
 		it("supports register and unregister between executions", async () => {
 			const sandbox = createSandbox();
 			sandbox.registerTool(echo);

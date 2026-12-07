@@ -16,11 +16,13 @@
  * JSON text passed in as `storeJson`, and the keys the script wrote are reported
  * with a successful "done".
  *
- * Evaluates to a function `(bridge, toolsJson, globalsJson, storeJson) => { settle, run, stalled }`.
+ * Evaluates to a function `(bridge, toolsJson, globalsJson, storeJson, directOnlyJson) => { settle, run, stalled }`.
  * `settle(id, ok, payload, propertiesJson)` settles call `id`; a rejection's `Error` gets the own properties of the
  * `propertiesJson` object, except `name`, `message`, and `stack`.
  * `toolsJson` lists `{ name, jsName, description }`: `tools[jsName]` and `tools[name]` call the
  * tool, and `ALL_TOOLS` lists `{ name: jsName, description }`.
+ * `directOnlyJson` lists the names of tools only the model calls directly: reading `tools.<name>` for one of them
+ * throws an error that says to call it directly as a tool.
  * `stalled()` reports a script that has not finished while no host call is pending: with no timers
  * or I/O in the VM, nothing can ever resume it.
  * `globalsJson` lists `{ name, spread }`; `a.b` names are grouped into a frozen `a` object.
@@ -45,7 +47,7 @@ export const MAX_OUTPUT_ITEMS = 100_000;
 const IMAGE_HELPER_EXPECTS =
 	'image expects a non-empty image URL string, an object with image_url, or an image block { type: "image", data, mimeType }';
 
-export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson, storeJson) {
+export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson, storeJson, directOnlyJson) {
 	"use strict";
 
 	// Freeze every object reachable from the built-in globals, plus the intrinsics that are only
@@ -229,13 +231,15 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 	// Reading a member that does not exist throws an error that names the close matches, instead of
 	// a later "not a function". \`in\` checks still work.
 	const comparable = (name) => name.toLowerCase().replace(/[^a-z0-9]/g, "");
-	function guard(target, label, names, hint) {
+	function guard(target, label, names, hint, directOnly = []) {
 		return new Proxy(target, {
 			get(object, property, receiver) {
 				if (typeof property !== "string" || property in object || property in Object.prototype || property === "then" || property === "toJSON") {
 					return Reflect.get(object, property, receiver);
 				}
 				const wanted = comparable(property);
+				const direct = directOnly.find((name) => name === property || comparable(name) === wanted);
+				if (direct !== undefined) throw new TypeErrorCtor(direct + " can't be called from a script; call it directly as a tool.");
 				const exact = names.filter((name) => comparable(name) === wanted);
 				const close = exact.length > 0 ? exact : names.filter((name) => wanted && (comparable(name).includes(wanted) || wanted.includes(comparable(name))));
 				let message = label + "." + property + " does not exist.";
@@ -252,6 +256,7 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 		"tools",
 		allTools.map((tool) => tool.name),
 		"ALL_TOOLS lists every tool; searchTools(query) finds tools by topic.",
+		parse(directOnlyJson ?? "[]"),
 	);
 
 	const namespaces = new Map();

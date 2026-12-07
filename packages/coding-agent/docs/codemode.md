@@ -125,7 +125,7 @@ Use the following patterns when checking tool availability and handling errors:
 
 ### Model-only tools
 
-Tools without script access (such as `ask_user_question` and `tool_search`) are absent from `tools`, `ALL_TOOLS`, and `searchTools()` rankings. Call them as top-level tools instead. Querying their exact name with `await searchTools()` or `await describeTool()` returns a hint to call them directly without making them script-callable.
+Tools without script access (such as `ask_user_question` and `tool_search`) are absent from `tools`, `ALL_TOOLS`, and `searchTools()` rankings. Call them as top-level tools instead. Querying their exact name with `await searchTools()` or `await describeTool()` returns a hint to call them directly without making them script-callable. A script that calls an active one anyway, such as `await tools.contact_supervisor({ ... })` in a subagent, fails with `contact_supervisor can't be called from a script; call it directly as a tool.`
 
 Two tools expose a script-safe subset:
 
@@ -501,7 +501,7 @@ Every codemode script runs under the following sandbox limits:
 Use the following checks when a codemode script fails before or during execution:
 
 - **`@options` rejected before execution:** Put `// @options: {...}` on line 1 followed by at least one line of JavaScript, and use only `max_output_tokens` (non-negative safe integer) and `timeout_ms` (positive safe integer).
-- **Unknown tool or model-only tool error:** Check `"name" in tools`, or run `await searchTools("keyword")` and `await describeTool("name")`. Call model-only tools (such as `ask_user_question`) as top-level tools instead of inside codemode.
+- **Unknown tool or model-only tool error:** Check `"name" in tools`, or run `await searchTools("keyword")` and `await describeTool("name")`. Call model-only tools (such as `ask_user_question` and `contact_supervisor`) as top-level tools instead of inside codemode; a script that reads one fails with `<name> can't be called from a script; call it directly as a tool.`
 - **Script waited 60 seconds and failed for a worker slot:** Increase `ATOMIC_CODEMODE_MAX_WORKERS` if you run several concurrent in-process subagents that use codemode, or wait for active scripts to finish.
 - **Image generation timed out:** Raise `timeout_ms` in line 1 `// @options:` (at least `180000` ms for SVG generation and `300000` ms for slow image providers).
 - **`store()` writes disappeared:** `store()` persists only when the script finishes without throwing (including through `exit()`). Check for uncaught exceptions or keep values within the 262,144-character per-key and 1,048,576-character total caps.

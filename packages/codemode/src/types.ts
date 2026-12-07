@@ -119,6 +119,12 @@ export interface CodemodeSandboxBaseOptions {
 	 */
 	globals?: CodemodeTool[];
 	/**
+	 * Names of tools the host offers only as direct calls, never to scripts. Reading `tools.<name>` for one of them
+	 * throws `<name> can't be called from a script; call it directly as a tool.` instead of saying it does not exist.
+	 * They are not callable, not `in tools`, and not listed in `ALL_TOOLS`. Default: none.
+	 */
+	directOnlyTools?: readonly string[];
+	/**
 	 * Overall deadline per execution, including time spent in tools. `Infinity` disables the
 	 * deadline; the execution then only ends when the script settles or is aborted.
 	 * Default: 300000.

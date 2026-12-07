@@ -33,7 +33,7 @@ const DEFAULT_INTERCOM_TARGET_PREFIX = "subagent-chat";
 export const INTERCOM_BRIDGE_MARKER = "Intercom orchestration channel:";
 const DEFAULT_INTERCOM_BRIDGE_TEMPLATE = `The inherited thread is reference-only. Do not continue that conversation or send questions, status updates, or completion handoffs to the supervisor in normal assistant text.
 
-Use contact_supervisor for the supervisor. It resolves the supervisor session "{orchestratorTarget}" and run metadata automatically.
+Use contact_supervisor for the supervisor. It resolves the supervisor session "{orchestratorTarget}" and run metadata automatically. contact_supervisor is a direct tool: call it directly as a tool, never from a codemode script.
 - Need a decision, blocked, approval, or product/API/scope ambiguity: contact_supervisor({ reason: "need_decision", message: "<question>" })
 - Blocking requests wait here and the supervisor's correlated reply lets this same child continue; siblings keep running. Do not request a replacement launch. If the tool result instead ends this child with a dynamic [TASK_CONTEXT] fresh-child handoff, follow it.
 - Do not ask for clarification when the only conflict is review-only/no-edit versus progress-writing or artifact-writing instructions. Review-only/no-edit wins; leave files unchanged and mention the conflict in your final result only if it matters.
