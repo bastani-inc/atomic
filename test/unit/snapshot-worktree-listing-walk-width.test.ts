@@ -137,11 +137,10 @@ describe("the in-process worktree listing walk", () => {
 		await until(() => walk.failedAfter !== undefined);
 		await settle();
 		assert.equal(settled, false, "it rejected while other folders were still being read");
-		const startedBeforeFailure = walk.started;
 
 		walk.open();
 		await assert.rejects(listing, (error: NodeJS.ErrnoException) => error.code === "EACCES");
 		assert.equal(walk.reading, 0);
-		assert.equal(walk.started, startedBeforeFailure, "it started reading folders after one failed");
+		assert.equal(walk.started, walk.failedAfter, "it started reading folders after one failed");
 	});
 });
