@@ -314,6 +314,46 @@ test(
 );
 
 test(
+	"a connection whose first frame arrives while the broker's event loop is held up past its idle window gets a new window",
+	async () => {
+		const agentDir = mkdtempSync(join(tmpdir(), "intercom-idle-stalled-frame-"));
+		const broker = spawnBroker(agentDir, {
+			ATOMIC_TEST_BROKER_LOOP_STALL: `1000:${BROKER_IDLE_SHUTDOWN_MS + 2_000}`,
+		});
+		await waitForBrokerPid(agentDir, broker);
+		// Connected before the stall; its first frame is written during it and waits in the system's buffer.
+		const socket = await connect(agentDir);
+		await waitForOutput(broker, (stdout) => stdout.includes(`[loop-stall ${broker.pid}] begins`), "its loop stalled");
+		const answered = new Promise<void>((resolveAnswered, reject) => {
+			socket.on(
+				"data",
+				createMessageReader(
+					(message) => {
+						if (
+							typeof message === "object" &&
+							message !== null &&
+							"type" in message &&
+							message.type === "broker_status"
+						)
+							resolveAnswered();
+					},
+					(error) => reject(error),
+				),
+			);
+			socket.once("close", () => reject(new Error("the connection closed before the status answer")));
+		});
+		writeMessage(socket, { type: "broker_status", requestId: "stalled-status" });
+
+		await answered;
+		// The frame is the connection's first activity: the broker retires only after a whole idle window from it, on that
+		// window's timer, never right after it.
+		await assertRetiredWhenIdle(broker);
+		socket.end();
+	},
+	REAL_BROKER_IDLE_RETIREMENT_TIMEOUT_MS,
+);
+
+test(
 	"every liveness probe restarts the idle window so the client behind it can still connect",
 	async () => {
 		const agentDir = mkdtempSync(join(tmpdir(), "intercom-idle-probe-"));
