@@ -6,6 +6,7 @@ import type { AgentSession } from "../src/core/agent-session.js";
 import type { ExtensionFactory } from "../src/core/extensions/index.js";
 import { createExtensionRuntime } from "../src/core/extensions/loader.js";
 import type { AgentTaskHost } from "../src/core/tasks/agent-adapter.js";
+import { ChildTaskWaits, createChildCommandTaskOwner } from "../src/core/tasks/child-command-owner.js";
 import {
 	formatTaskCompletion,
 	TASK_COMPLETION_MESSAGE_TYPE,
@@ -296,6 +297,55 @@ test("a shell still waiting for a slot when /reload runs never starts, and the n
 	assert.equal((await settled(session, running)).kind, "completed", "the running shell went on");
 	await finish(session, next);
 	assert.equal((await settled(session, next)).kind, "completed", "the next launch got the freed slot");
+});
+
+test("a subagent's shell that ends while its parent reloads reaches the subagent once, after the reload", async () => {
+	const { session } = await chat();
+	session.pauseQueuedMessages();
+	const delivered: string[] = [];
+	const owner = createChildCommandTaskOwner(() => session.getAgentTaskHost()).bind(
+		"child-session",
+		{
+			isOpen: () => true,
+			deliver: async (message) => {
+				delivered.push(message.details.completionId);
+			},
+		},
+		new ChildTaskWaits(),
+	);
+	const started = await owner.supervisor.startCommandTask(
+		owner.owner,
+		{ kind: "command", command: waitingCommand, terminal: { kind: "pipe" }, launchedBy: "child-session" },
+		crypto.randomUUID() as OperationId,
+		undefined,
+		"subagent-child",
+	);
+	assert.ok(started.ok);
+	const id = owner.supervisor.taskReference(started.value).taskId;
+	owner.onCommandStarted?.(id);
+	assert.ok((await owner.supervisor.initialObservation(started.value, { kind: "background" })).ok);
+	let duringReload: string[] | undefined;
+	await session.reload({
+		async beforeSessionStart() {
+			await finish(session, id);
+			assert.equal((await settled(session, id)).kind, "completed");
+			// Its notice is recorded, or already went.
+			await vi.waitFor(
+				() =>
+					assert.ok(
+						delivered.length > 0 ||
+							session._taskCompletionOutbox?.pending.some((envelope) => envelope.taskId === id),
+					),
+				{ timeout: 10_000 },
+			);
+			await session._taskCompletionOutbox?.flush();
+			duringReload = [...delivered];
+		},
+	});
+	assert.deepEqual(duringReload, [], "nothing reaches the subagent while its parent reloads");
+	await vi.waitFor(() => assert.equal(delivered.length, 1), { timeout: 10_000 });
+	await session._taskCompletionOutbox?.flush();
+	assert.equal(delivered.length, 1, "it reaches the subagent once");
 });
 
 test("/reload quits a running subagent through its extension, with one notice that names its resume call", async () => {
