@@ -32,6 +32,7 @@ async function startServer(): Promise<{ server: SmokeModelServer; post: (body: s
 		words: ["kalo", "miten"],
 		eventsFile: join(dir, "events.jsonl"),
 		random: () => 0.5,
+		shellClock: "$(date +%s%3N)",
 	});
 	const port = await server.listen();
 	cleanups.push(async () => {
