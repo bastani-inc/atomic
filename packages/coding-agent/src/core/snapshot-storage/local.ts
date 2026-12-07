@@ -15,7 +15,7 @@
  *   replaces it and the other is refused.
  */
 
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import {
 	copyFile,
@@ -84,86 +84,8 @@ const LOCK_WAIT_SLICE_MS = 25;
 const DEFAULT_PAGE_SIZE = 1000;
 const STREAM_CHUNK_BYTES = 1024 * 1024;
 
-/** What a `bigint` stat of a local object's file gives: a Number stat drops the low bits of a Windows file id. */
-type LocalFileStat = import("node:fs").BigIntStats;
-
-/**
- * A local file's state: its exact file id, size and modification time in nanoseconds. Not its change time: a
- * conditional delete renames the file into `.trash/` before it checks the version, and a rename moves the change time.
- * The `local2-` prefix keeps it from ever equalling a version an earlier Atomic recorded (`local-<ino>-<size>-<µs>`),
- * which has the same fields and, for a file stamped at the epoch, the same values.
- */
-function localFileStamp(st: LocalFileStat): string {
-	return `local2-${st.ino}-${st.size}-${st.mtimeNs}`;
-}
-
-/** How much of a file at a time its digest is read in, so hashing an object of any size takes bounded memory. */
-const VERSION_HASH_READ_BYTES = 1024 * 1024;
-
-/** A data object (`data/...`) is stored once and never replaced by other bytes under its key. */
-function isDataObjectKey(key: string): boolean {
-	return key.startsWith("data/");
-}
-
-/**
- * The version of the local object `key` whose file has the state `st` and, for any object but a data object, whose bytes
- * have the SHA-256 `contentSha256`. A chain head, a manifest, a record or a probe can be replaced in place by other bytes,
- * so its version carries their digest: two versions with other bytes never share one, even when the new file reuses
- * the old one's id, size and clock tick, as files can on Windows. A data object's file state alone names it.
- */
-function localVersion(key: string, st: LocalFileStat, contentSha256: string | undefined): string {
-	if (isDataObjectKey(key)) return `"${localFileStamp(st)}"`;
-	if (contentSha256 === undefined)
-		throw new Error(`The version of local object "${key}" needs the digest of its bytes`);
-	return `"${localFileStamp(st)}-${contentSha256}"`;
-}
-
-/**
- * The state and version of the regular file at `path`, which holds object `key`, or undefined when it is missing or isn't
- * a regular file. For an object other than a data object, its bytes are hashed through one handle, in pieces, and its
- * state is read from that handle, so both describe one file: a writer replaces an object by renaming a new file into
- * place. Nothing is opened before `lstat` shows a regular file; the open never follows a link (where the OS can refuse
- * one) or waits on a named pipe put there since, and the handle must be the file `lstat` saw. A path replaced between
- * the two is looked at again.
- */
-async function readLocalVersion(
-	key: string,
-	path: string,
-	signal?: AbortSignal,
-): Promise<{ readonly st: LocalFileStat; readonly etag: string } | undefined> {
-	for (let attempt = 0; attempt < 3; attempt += 1) {
-		const found = await lstat(path, { bigint: true }).catch((error: unknown) => {
-			if (isErrno(error, "ENOENT", "ENOTDIR")) return undefined;
-			throw error;
-		});
-		if (!found?.isFile()) return undefined;
-		if (isDataObjectKey(key)) return { st: found, etag: localVersion(key, found, undefined) };
-		let handle: Awaited<ReturnType<typeof open>>;
-		try {
-			handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
-		} catch (error) {
-			if (isErrno(error, "ENOENT", "ENOTDIR", "EISDIR", "ELOOP")) continue;
-			throw error;
-		}
-		try {
-			const opened = await handle.stat({ bigint: true });
-			if (!opened.isFile() || opened.dev !== found.dev || opened.ino !== found.ino) continue;
-			const hash = createHash("sha256");
-			const buffer = Buffer.alloc(VERSION_HASH_READ_BYTES);
-			for (let position = 0; ; ) {
-				signal?.throwIfAborted();
-				const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
-				if (bytesRead === 0) break;
-				hash.update(buffer.subarray(0, bytesRead));
-				position += bytesRead;
-			}
-			const st = await handle.stat({ bigint: true });
-			return { st, etag: localVersion(key, st, hash.digest("hex")) };
-		} finally {
-			await handle.close();
-		}
-	}
-	return undefined;
+function formatLocalEtag(info: { readonly ino: number; readonly size: number; readonly mtimeMs: number }): string {
+	return `"local-${info.ino}-${info.size}-${Math.trunc(info.mtimeMs * 1000)}"`;
 }
 
 function isErrno(error: unknown, ...codes: readonly string[]): boolean {
@@ -529,11 +451,11 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		const created = await publishExclusiveKeepTmpOnConflict(tmpPath, destPath);
 		if (created) {
 			await syncDirectoryBestEffort(parentDir);
-			const st = await stat(destPath, { bigint: true });
+			const st = await stat(destPath);
 			return {
 				created: true,
-				bytes: Number(st.size),
-				etag: localVersion(key, st, expectedSha256),
+				bytes: st.size,
+				etag: formatLocalEtag(st),
 				lastModified: st.mtime,
 				storeNow: new Date(),
 			};
@@ -550,11 +472,11 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				signal: options.signal,
 			});
-			const st = await stat(destPath, { bigint: true });
+			const st = await stat(destPath);
 			return {
 				created: false,
 				bytes: existing.bytes,
-				etag: localVersion(key, st, expectedSha256),
+				etag: formatLocalEtag(st),
 				lastModified: st.mtime,
 				storeNow: new Date(),
 			};
@@ -564,15 +486,14 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 				error.code === "corrupt" &&
 				sha256FromDataObjectKey(key) === expectedSha256
 			) {
-				const badStat = await stat(destPath, { bigint: true }).catch(() => undefined);
-				// Only a data object is repaired here, so its file state names the version.
-				const badEtag = badStat ? localVersion(key, badStat, undefined) : undefined;
+				const badStat = await stat(destPath).catch(() => undefined);
+				const badEtag = badStat ? formatLocalEtag(badStat) : undefined;
 				// Replace only the corrupt version observed. It is checked again before every attempt: on Windows a rename
 				// held back by an open handle is tried again later, and another writer may have put a copy in place by then.
 				const stillCorrupt = async (): Promise<boolean> => {
 					await this.resolveConfinedPath(key);
-					const current = await stat(destPath, { bigint: true }).catch(() => undefined);
-					return current !== undefined && localVersion(key, current, undefined) === badEtag;
+					const current = await stat(destPath).catch(() => undefined);
+					return current !== undefined && formatLocalEtag(current) === badEtag;
 				};
 				if (
 					badEtag !== undefined &&
@@ -586,11 +507,11 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 						key,
 						signal: options.signal,
 					});
-					const st = await stat(destPath, { bigint: true });
+					const st = await stat(destPath);
 					return {
 						created: true,
 						bytes: verified.bytes,
-						etag: localVersion(key, st, expectedSha256),
+						etag: formatLocalEtag(st),
 						lastModified: st.mtime,
 						storeNow: new Date(),
 					};
@@ -603,11 +524,11 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 					key,
 					signal: options.signal,
 				});
-				const st = await stat(destPath, { bigint: true });
+				const st = await stat(destPath);
 				return {
 					created: false,
 					bytes: rechecked.bytes,
-					etag: localVersion(key, st, expectedSha256),
+					etag: formatLocalEtag(st),
 					lastModified: st.mtime,
 					storeNow: new Date(),
 				};
@@ -636,20 +557,17 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		options?.signal?.throwIfAborted();
 		const target = await this.resolveConfinedPath(key);
 		try {
-			const read = await readLocalVersion(key, target, options?.signal);
-			if (read === undefined) return undefined;
-			const { st, etag } = read;
+			const st = await stat(target);
+			if (!st.isFile()) return undefined;
 			return {
 				key,
-				size: Number(st.size),
+				size: st.size,
 				lastModified: st.mtime,
-				etag,
+				etag: formatLocalEtag(st),
 				sha256: sha256FromDataObjectKey(key),
 				storeNow: new Date(),
 			};
 		} catch (error) {
-			// A stop while the object is being hashed is the caller's stop, as at the start, not a storage failure.
-			if (options?.signal?.aborted) throw options.signal.reason;
 			if (isErrno(error, "ENOENT", "ENOTDIR")) return undefined;
 			throw this.wrapFsError("head", key, error);
 		}
@@ -676,11 +594,10 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			let raw: Buffer;
 			let version: string | undefined;
 			try {
-				const before = await handle.stat({ bigint: true });
+				const before = await handle.stat();
 				raw = await handle.readFile();
-				const after = await handle.stat({ bigint: true });
-				if (localFileStamp(before) === localFileStamp(after))
-					version = localVersion(key, after, isDataObjectKey(key) ? undefined : sha256Bytes(raw));
+				const after = await handle.stat();
+				if (formatLocalEtag(before) === formatLocalEtag(after)) version = formatLocalEtag(after);
 			} finally {
 				await handle.close();
 			}
@@ -768,8 +685,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		const root = await this.ensureRoot();
 		const pageSize = Math.max(1, options?.pageSize ?? DEFAULT_PAGE_SIZE);
 		const cursor = options?.cursor;
-		// The files under the prefix, by key; only the ones a page returns are read for their versions.
-		const files: { readonly key: string; readonly path: string }[] = [];
+		const allKeys: SnapshotObjectMeta[] = [];
 
 		const walk = async (dir: string, relBase: string): Promise<void> => {
 			options?.signal?.throwIfAborted();
@@ -794,29 +710,26 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 				} else if (entry.isFile()) {
 					if (cleanPrefix !== "" && !relKey.startsWith(cleanPrefix)) continue;
 					if (cursor !== undefined && relKey <= cursor) continue;
-					files.push({ key: relKey, path: join(dir, entry.name) });
+					try {
+						const st = await stat(join(dir, entry.name));
+						allKeys.push({
+							key: relKey,
+							size: st.size,
+							lastModified: st.mtime,
+							etag: formatLocalEtag(st),
+							sha256: sha256FromDataObjectKey(relKey),
+						});
+					} catch (error) {
+						if (!isErrno(error, "ENOENT")) throw error;
+					}
 				}
 			}
 		};
 
 		await walk(root, "");
-		files.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-		const page: SnapshotObjectMeta[] = [];
-		let next = 0;
-		for (; next < files.length && page.length < pageSize; next += 1) {
-			const file = files[next]!;
-			// A file gone or replaced by something else since the folder was read isn't an object.
-			const read = await readLocalVersion(file.key, file.path, options?.signal);
-			if (read === undefined) continue;
-			page.push({
-				key: file.key,
-				size: Number(read.st.size),
-				lastModified: read.st.mtime,
-				etag: read.etag,
-				sha256: sha256FromDataObjectKey(file.key),
-			});
-		}
-		const hasMore = next < files.length;
+		allKeys.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+		const page = allKeys.slice(0, pageSize);
+		const hasMore = allKeys.length > pageSize;
 		return {
 			objects: page,
 			nextCursor: hasMore ? page.at(-1)?.key : undefined,
@@ -932,7 +845,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			}
 
 			try {
-				const st = await lstat(trashPath, { bigint: true });
+				const st = await lstat(trashPath);
 				if (!st.isFile()) {
 					// Another writer replaced the object with a folder after the check above: put it back untouched.
 					failed.push({
@@ -946,10 +859,8 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 					});
 					continue;
 				}
-				// The file moved to .trash is the object's own file, so its version is the object's.
-				const etagMismatch =
-					targetSpec.ifMatchEtag !== undefined &&
-					(await readLocalVersion(targetSpec.key, trashPath))?.etag !== targetSpec.ifMatchEtag;
+				const currentEtag = formatLocalEtag(st);
+				const etagMismatch = targetSpec.ifMatchEtag !== undefined && currentEtag !== targetSpec.ifMatchEtag;
 				const modifiedAfter =
 					targetSpec.ifUnmodifiedSince !== undefined &&
 					st.mtime.getTime() > targetSpec.ifUnmodifiedSince.getTime();
@@ -1024,9 +935,9 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	private async touchInner(key: string, options?: SnapshotTouchOptions): Promise<boolean> {
 		options?.signal?.throwIfAborted();
 		const target = await this.resolveConfinedPath(key);
-		let st: import("node:fs").BigIntStats;
+		let st: import("node:fs").Stats;
 		try {
-			st = await stat(target, { bigint: true });
+			st = await stat(target);
 			if (!st.isFile()) return false;
 		} catch (error) {
 			if (isErrno(error, "ENOENT", "ENOTDIR")) return false;
@@ -1048,15 +959,14 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		}
 		// Advance mtime strictly past the previous value so the local ETag token always rotates,
 		// even on filesystems with coarse (10ms or 1s) mtime resolution.
-		const prevStamp = localFileStamp(st);
-		const prevMs = Math.ceil(Number(st.mtimeNs) / 1_000_000);
-		const candidateOffsets = [Math.max(Date.now(), prevMs + 20), prevMs + 1000];
+		const prevEtag = formatLocalEtag(st);
+		const candidateOffsets = [Math.max(Date.now(), Math.ceil(st.mtimeMs) + 20), Math.ceil(st.mtimeMs) + 1000];
 		try {
 			for (const nextMs of candidateOffsets) {
 				const nextDate = new Date(nextMs);
 				await utimes(target, nextDate, nextDate);
-				const updated = await stat(target, { bigint: true });
-				if (localFileStamp(updated) !== prevStamp && updated.mtimeNs > st.mtimeNs) {
+				const updated = await stat(target);
+				if (formatLocalEtag(updated) !== prevEtag && updated.mtimeMs > st.mtimeMs) {
 					return true;
 				}
 			}
@@ -1092,18 +1002,18 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			// Read the bytes and the version from one open file: a head swap renames a new file into place, so a separate
 			// stat could give the next head's ETag with this head's bytes.
 			const handle = await open(target, "r");
-			let bytes: Buffer;
-			let st: LocalFileStat;
+			let raw: string;
+			let st: Awaited<ReturnType<typeof handle.stat>>;
 			try {
-				st = await handle.stat({ bigint: true });
-				bytes = await handle.readFile();
+				st = await handle.stat();
+				raw = await handle.readFile("utf8");
 			} finally {
 				await handle.close();
 			}
-			const head = JSON.parse(bytes.toString("utf8")) as SnapshotChainHead;
+			const head = JSON.parse(raw) as SnapshotChainHead;
 			return {
 				head,
-				etag: localVersion(key, st, sha256Bytes(bytes)),
+				etag: formatLocalEtag(st),
 				storeNow: new Date(),
 			};
 		} catch (error) {
@@ -1168,12 +1078,8 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			const target = await this.resolveConfinedPath(key);
 			let existing: SnapshotChainHeadState | undefined;
 			try {
-				// Under the head lock nothing else replaces the head, so the bytes and the state are of one file.
-				const [bytes, st] = await Promise.all([readFile(target), stat(target, { bigint: true })]);
-				existing = {
-					head: JSON.parse(bytes.toString("utf8")) as SnapshotChainHead,
-					etag: localVersion(key, st, sha256Bytes(bytes)),
-				};
+				const [raw, st] = await Promise.all([readFile(target, "utf8"), stat(target)]);
+				existing = { head: JSON.parse(raw) as SnapshotChainHead, etag: formatLocalEtag(st) };
 			} catch (error) {
 				if (!isErrno(error, "ENOENT", "ENOTDIR")) throw this.wrapFsError("compareAndSwapHead", key, error);
 			}
@@ -1217,8 +1123,8 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 				target,
 				{ storageUrl: this.url, key, signal: options.signal },
 			);
-			const st = await stat(target, { bigint: true });
-			return { etag: localVersion(key, st, sha256Bytes(payload)), storeNow: new Date() };
+			const st = await stat(target);
+			return { etag: formatLocalEtag(st), storeNow: new Date() };
 		});
 	}
 
@@ -1249,8 +1155,11 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		const parentDir = dirname(destPath);
 		await mkdir(parentDir, { recursive: true, mode: 0o700 });
 
-		const existing = await readLocalVersion(key, destPath).catch(() => undefined);
-		if (existing === undefined || (options.ifMatchEtag !== undefined && existing.etag !== options.ifMatchEtag)) {
+		const existingStat = await stat(destPath).catch(() => undefined);
+		if (
+			existingStat === undefined ||
+			(options.ifMatchEtag !== undefined && formatLocalEtag(existingStat) !== options.ifMatchEtag)
+		) {
 			throw new SnapshotStoreError({
 				code: "precondition-failed",
 				storageUrl: this.url,
@@ -1277,8 +1186,11 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			// back by an open handle is tried again later, and another writer may have replaced the object by then.
 			const stillExpected = async (): Promise<boolean> => {
 				await this.resolveConfinedPath(key);
-				const current = await readLocalVersion(key, destPath).catch(() => undefined);
-				return current !== undefined && (options.ifMatchEtag === undefined || current.etag === options.ifMatchEtag);
+				const current = await stat(destPath).catch(() => undefined);
+				return (
+					current !== undefined &&
+					(options.ifMatchEtag === undefined || formatLocalEtag(current) === options.ifMatchEtag)
+				);
 			};
 			// One lock for every conditional overwrite in this store, held from the last check through the replacing
 			// rename: two writers that both found the version they expected can't both replace it. Conditional overwrites
@@ -1307,11 +1219,11 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 				});
 			}
 			await syncDirectoryBestEffort(parentDir);
-			const st = await stat(destPath, { bigint: true });
+			const st = await stat(destPath);
 			return {
 				created: true,
-				bytes: Number(st.size),
-				etag: localVersion(key, st, expectedSha256),
+				bytes: st.size,
+				etag: formatLocalEtag(st),
 				lastModified: st.mtime,
 				storeNow: new Date(),
 			};
