@@ -1058,7 +1058,7 @@ describe("openai-codex streaming", () => {
 
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toBe("Codex SSE response headers timed out after 10ms");
+		expect(result.errorMessage).toBe("Codex SSE response headers timed out after 10 milliseconds");
 	});
 
 	it("aborts SSE body reads after response headers arrive", async () => {
@@ -2522,7 +2522,7 @@ describe("openai-codex streaming", () => {
 			websocketFailures: 1,
 			sseFallbacks: 1,
 			websocketFallbackActive: true,
-			lastWebSocketError: "WebSocket connect timeout after 50ms",
+			lastWebSocketError: "WebSocket connect timeout after 50 milliseconds",
 		});
 	});
 
@@ -2768,7 +2768,7 @@ describe("openai-codex streaming", () => {
 
 		const result = await resultPromise;
 		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toBe("WebSocket idle timeout after 25ms");
+		expect(result.errorMessage).toBe("WebSocket idle timeout after 25 milliseconds");
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
@@ -3381,7 +3381,7 @@ describe("openai-codex streaming", () => {
 		}).result();
 
 		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toBe("Server requested 2s retry delay (max: 1s)");
+		expect(result.errorMessage).toBe("Server requested a retry delay of 2 seconds (max: 1 second)");
 		assert.equal(result.retryAfterMs, 2_000);
 		assert.equal(
 			result.diagnostics?.find((item) => item.type === "provider_response_failure")?.details?.status,
@@ -3431,7 +3431,7 @@ describe("openai-codex streaming", () => {
 		}).result();
 		assert.equal(fetch.mock.calls.length, 1);
 		assert.equal(result.stopReason, "error");
-		assert.match(result.errorMessage ?? "", /ChatGPT usage limit \(plus plan\).*Try again in ~60 min/);
+		assert.match(result.errorMessage ?? "", /ChatGPT usage limit \(plus plan\)\. Try again in 1 hour\./);
 		assert.equal(
 			result.diagnostics?.find((item) => item.type === "provider_response_failure")?.details?.errorCode,
 			code,

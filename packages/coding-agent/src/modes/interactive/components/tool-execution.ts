@@ -39,6 +39,7 @@ import {
 } from "./tool-block.ts";
 import { builtinToolBlockPresentation, formatToolBlockElapsed } from "./tool-block-families.ts";
 import { drawsApartFromGroup, type ToolGroupHead } from "./tool-group-tracker.ts";
+import { registerImageHold, ToolImageHold } from "./tool-image-hold.ts";
 import {
 	blockRenderTime,
 	blockRows,
@@ -146,6 +147,7 @@ export class ToolExecutionComponent extends Container {
 	private argsPending = false;
 	private result?: RenderableToolResult;
 	private renderedImageSpecs: RenderedImageSpec[] = [];
+	private readonly imageHold: ToolImageHold;
 	private hideComponent = false;
 
 	constructor(
@@ -174,6 +176,10 @@ export class ToolExecutionComponent extends Container {
 		this.toolRendererReader = options.getToolDefinition;
 		this.ui = ui;
 		this.cwd = cwd;
+		this.imageHold = new ToolImageHold(() => {
+			if (!this.disposed) this.ui.requestRender();
+		});
+		registerImageHold(this, this.imageHold);
 
 		this.addChild(new Spacer(1));
 
@@ -358,6 +364,7 @@ export class ToolExecutionComponent extends Container {
 		if (this.disposed) return;
 		if (this.expanded === expanded) return;
 		this.expanded = expanded;
+		this.imageHold.setRowExpanded(expanded);
 		this.updateDisplay();
 	}
 
@@ -375,6 +382,7 @@ export class ToolExecutionComponent extends Container {
 		)
 			return;
 		this.groupRole = role;
+		this.imageHold.setRole(role);
 		this.ui.requestRender();
 	}
 
@@ -411,6 +419,7 @@ export class ToolExecutionComponent extends Container {
 		this.disposed = true;
 		this.stopWorkingClock?.();
 		this.stopWorkingClock = undefined;
+		this.imageHold.dispose();
 		this.disposeRendererComponent(this.callRendererComponent);
 		this.disposeRendererComponent(this.resultRendererComponent);
 		this.callRendererComponent = undefined;
@@ -436,17 +445,20 @@ export class ToolExecutionComponent extends Container {
 		if (this.argsPending) this.updateDisplay();
 		this.syncWorkingClock();
 		if (this.hideComponent || width < 1) return [];
-		if (!this.expanded && this.groupRole.kind === "hidden" && !this.drawsApart()) return [];
-		if (!this.expanded && this.groupRole.kind === "head") return this.renderGroupSummary(width, this.groupRole);
+		const drawnRole = this.imageHold.drawnRole();
+		if (!this.expanded && drawnRole.kind === "hidden" && !this.drawsApart()) return [];
+		if (!this.expanded && drawnRole.kind === "head") return this.renderGroupSummary(width, drawnRole);
 		const content = this.contentContainer.render(width);
-		if (content.length === 0 && this.imageComponents.length === 0) return [];
+		const images = this.imageHold.imagesHeld() ? [] : this.imageComponents;
+		if (content.length === 0 && images.length === 0) return [];
 		const rows = content.length > 0 ? ["", ...content] : [];
-		for (let index = 0; index < this.imageComponents.length; index += 1) {
+		for (let index = 0; index < images.length; index += 1) {
 			const spacer = this.imageSpacers[index];
 			if (spacer) rows.push(...spacer.render(width));
-			const image = this.imageComponents[index];
+			const image = images[index];
 			if (image) rows.push(...image.render(width));
 		}
+		if (images.length > 0) this.imageHold.noteDrawn();
 		return rows;
 	}
 
@@ -705,6 +717,7 @@ export class ToolExecutionComponent extends Container {
 				}
 			}
 		}
+		this.imageHold.setImages(nextSpecs.length > 0);
 
 		const unchanged =
 			nextSpecs.length === this.renderedImageSpecs.length &&

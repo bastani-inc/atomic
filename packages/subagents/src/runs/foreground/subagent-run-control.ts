@@ -138,20 +138,6 @@ function childDetails(
 	};
 }
 
-function liveTaskIds(host: AgentTaskHost | undefined): Set<string> {
-	const watched = host?.watchOwnerTasks();
-	if (!watched?.ok) return new Set();
-	try {
-		return new Set(
-			watched.value.snapshot.tasks
-				.filter((task) => task.execution.kind !== "settled")
-				.map((task) => String(task.ref.taskId)),
-		);
-	} finally {
-		watched.value.dispose();
-	}
-}
-
 /**
  * A child of this session whose records left its context window, as the session's catalog names it: where it stands,
  * without its task, held messages or results. Such a child settled and holds nothing for a later run; an action on it
@@ -189,10 +175,24 @@ interface OwnedRecordsRead {
 	readonly leafId: string | null;
 	readonly fullHistory: boolean;
 	readonly publicationRevision: number;
+	/** The session manager's change version, where it has one: it grows with every change, saved or kept in memory. */
+	readonly changeVersion: number | undefined;
 	readonly records: ReadonlyMap<string, OwnedChild>;
 }
 
 const ownedRecordReads = new WeakMap<object, OwnedRecordsRead>();
+
+/**
+ * The session manager's count of changes to its tree, kept under this global symbol and not part of the SDK. It grows
+ * with changes the saved sequence number misses, such as what a session deleted from its store appends in memory. A
+ * manager without it (one an in-place update left running) is read by the rest of the key alone.
+ */
+const sessionChangeVersion = Symbol.for("@bastani/atomic/session-manager/change-version@1");
+
+function changeVersionOf(manager: ExtensionContext["sessionManager"]): number | undefined {
+	const read = (manager as unknown as Record<symbol, unknown>)[sessionChangeVersion];
+	return typeof read === "function" ? (read as () => number).call(manager) : undefined;
+}
 
 /**
  * The children this session launched, read once per session state. A subagent's chat asks on every frame whether its
@@ -215,10 +215,12 @@ function ownedRecords(ctx: ExtensionContext): ReadonlyMap<string, OwnedChild> {
 		leafId: manager.getLeafId(),
 		fullHistory: manager.hasFullHistory(),
 		publicationRevision: worktreePublicationRevision(),
+		changeVersion: changeVersionOf(manager),
 	};
 	const read = ownedRecordReads.get(manager);
 	if (
 		read !== undefined &&
+		read.changeVersion === state.changeVersion &&
 		read.sessionId === state.sessionId &&
 		read.owner === state.owner &&
 		read.lastSeq === state.lastSeq &&
@@ -327,28 +329,55 @@ async function holdFullRecordOf(ctx: ExtensionContext, child: ArchivedChild): Pr
 }
 
 /**
- * The child an earlier record of this session gave task `taskId`: a resumed child runs as a new task, and its record
- * keeps only the latest task id, while the earlier task's chat still continues it.
+ * The child an earlier record of this session gave each task: a resumed child runs as a new task, and its record keeps
+ * only the latest task id, while the earlier task's chat still continues it. Every task's child is found in one pass,
+ * the first of the archived catalog, the archived records and the session's entries to name it: finished subagents ask
+ * about their tasks on every change to the task list, and a pass over the session's entries per task grew with both.
  */
-function childIdOfEarlierTask(ctx: ExtensionContext, taskId: string): string | undefined {
+function childrenOfEarlierTasks(
+	ctx: ExtensionContext,
+	records: ReadonlyMap<string, OwnedChild>,
+): ReadonlyMap<string, string> {
 	const owner = subagentChildOwner(ctx).sessionId;
+	const children = new Map<string, string>();
+	const name = (taskId: string | undefined, childId: string) => {
+		if (taskId !== undefined && !children.has(taskId)) children.set(taskId, childId);
+	};
 	for (const child of ctx.sessionManager.getArchivedChildCatalog?.() ?? [])
-		if (child.ownerSessionId === owner && child.taskIds.includes(taskId)) return child.childId;
-	for (const child of ownedRecords(ctx).values())
-		if (isArchivedChild(child) && child.taskIds.includes(taskId)) return child.childId;
+		if (child.ownerSessionId === owner) for (const taskId of child.taskIds) name(taskId, child.childId);
+	for (const child of records.values())
+		if (isArchivedChild(child)) for (const taskId of child.taskIds) name(taskId, child.childId);
 	for (const entry of ctx.sessionManager.getEntries()) {
 		if (!isSubagentChildRecord(entry)) continue;
 		const data = entry.data as SubagentChildRecord;
-		if (data.owner?.sessionId === owner && data.taskId === taskId) return data.childId;
+		if (data.owner?.sessionId === owner) name(data.taskId, data.childId);
 	}
-	return undefined;
+	return children;
 }
 
-/** The records of one `ownedRecords` read by task and by child, and the earlier tasks of children looked up so far. */
+/**
+ * Every child earlier records of this session gave task `taskId`, in the order {@link childrenOfEarlierTasks} reads
+ * them, so its first is the child that map names: run control asks once per call and must see them all, as task
+ * numbers restart in each process and children of one session can have run as the same task id.
+ */
+function* childIdsOfEarlierTask(ctx: ExtensionContext, taskId: string): Generator<string> {
+	const owner = subagentChildOwner(ctx).sessionId;
+	for (const child of ctx.sessionManager.getArchivedChildCatalog?.() ?? [])
+		if (child.ownerSessionId === owner && child.taskIds.includes(taskId)) yield child.childId;
+	for (const child of ownedRecords(ctx).values())
+		if (isArchivedChild(child) && child.taskIds.includes(taskId)) yield child.childId;
+	for (const entry of ctx.sessionManager.getEntries()) {
+		if (!isSubagentChildRecord(entry)) continue;
+		const data = entry.data as SubagentChildRecord;
+		if (data.owner?.sessionId === owner && data.taskId === taskId) yield data.childId;
+	}
+}
+
+/** The records of one `ownedRecords` read by task and by child, and, once a question needs them, earlier tasks' children. */
 interface OwnedRecordIndex {
 	readonly byTask: ReadonlyMap<string, OwnedChild>;
 	readonly byChild: ReadonlyMap<string, OwnedChild>;
-	readonly earlierChild: Map<string, string | undefined>;
+	earlierChildren?: ReadonlyMap<string, string>;
 }
 
 const ownedRecordIndexes = new WeakMap<ReadonlyMap<string, OwnedChild>, OwnedRecordIndex>();
@@ -367,7 +396,7 @@ function ownedRecordIndex(records: ReadonlyMap<string, OwnedChild>): OwnedRecord
 		if (record.taskId !== undefined && !byTask.has(record.taskId)) byTask.set(record.taskId, record);
 		if (!byChild.has(record.childId)) byChild.set(record.childId, record);
 	}
-	const index = { byTask, byChild, earlierChild: new Map<string, string | undefined>() };
+	const index: OwnedRecordIndex = { byTask, byChild };
 	ownedRecordIndexes.set(records, index);
 	return index;
 }
@@ -385,11 +414,8 @@ export function subagentChildOfTask(
 	const current = index.byTask.get(taskId);
 	let earlier: string | undefined;
 	if (current === undefined) {
-		if (index.earlierChild.has(taskId)) earlier = index.earlierChild.get(taskId);
-		else {
-			earlier = childIdOfEarlierTask(ctx, taskId);
-			index.earlierChild.set(taskId, earlier);
-		}
+		index.earlierChildren ??= childrenOfEarlierTasks(ctx, owned);
+		earlier = index.earlierChildren.get(taskId);
 	}
 	const record = current ?? (earlier === undefined ? undefined : index.byChild.get(earlier));
 	if (record === undefined) return undefined;
@@ -483,6 +509,51 @@ function resolveRecord<T extends Pick<SubagentChildRecord, "childId" | "runId" |
 	if (inRun.length > 1)
 		return `Run ${id} launched ${inRun.length} children; target one by its child id: ${inRun.map((record) => record.childId).join(", ")}.`;
 	return undefined;
+}
+
+/**
+ * The children whose saved records name task `taskId` as their latest while no live child runs as it, and `taskId` is
+ * no child id: task numbers restart in each process, so records from different processes can name the same one.
+ */
+function savedChildrenOfTask(
+	records: ReadonlyMap<string, Pick<SubagentChildRecord, "childId" | "taskId">>,
+	live: ReadonlyMap<string, Pick<SubagentChildRecord, "childId" | "taskId">> | undefined,
+	taskId: string,
+): string[] {
+	if (records.has(taskId) || live?.has(taskId)) return [];
+	for (const child of live?.values() ?? []) if (child.taskId === taskId) return [];
+	return [...records.values()].filter((record) => record.taskId === taskId).map((record) => record.childId);
+}
+
+/** The refusal of a task id more than one child ran as: it names none of them. */
+function ranAsManyChildren(taskId: string, childIds: readonly string[]): string {
+	return `${childIds.length} children ran as task ${taskId}; target one by its child id: ${childIds.join(", ")}.`;
+}
+
+/**
+ * The child `resume`, `pause` or `quit` targets: one {@link resolveRecord} finds, or else the child that ran earlier as
+ * task `id`, which the action reaches as it does by child id: on its current task (#7374). `wait` is not run control and
+ * keeps observing the task it names. A task id more than one child ran as, as the latest task its `saved` records name
+ * with no live child running as it, or else as an earlier task, names none of them.
+ */
+function resolveRunControlRecord<
+	T extends Pick<SubagentChildRecord, "childId" | "runId" | "taskId" | "intercomTarget">,
+>(
+	ctx: ExtensionContext,
+	records: ReadonlyMap<string, T>,
+	id: string,
+	live?: ReadonlyMap<string, T>,
+	saved: ReadonlyMap<string, Pick<SubagentChildRecord, "childId" | "taskId">> = records,
+): T | string | undefined {
+	const target = id.trim();
+	const savedAs = savedChildrenOfTask(saved, live, target);
+	if (savedAs.length > 1) return ranAsManyChildren(target, savedAs);
+	const resolved = resolveRecord(records, id, live);
+	if (resolved !== undefined) return resolved;
+	const childIds = [...new Set(childIdsOfEarlierTask(ctx, target))];
+	if (childIds.length > 1) return ranAsManyChildren(target, childIds);
+	const [childId] = childIds;
+	return childId === undefined ? undefined : (live?.get(childId) ?? records.get(childId));
 }
 
 /** A child released while it waits on detached tool calls (#4326): not running, and woken by what it waits on. */
@@ -646,11 +717,11 @@ async function stopChildren(
 	const deadline = Date.now() + WORKTREE_REPLY_WAIT_MS;
 	const status: SubagentChildStopStatus = action === "pause" ? "paused" : "quit";
 	const host = ctx.getAgentTaskHost?.();
-	const live = liveTaskIds(host);
 	const ownerSessionId = subagentChildOwner(ctx).sessionId;
 	const records = new Map(ownedRecords(ctx));
+	const admitted = liveResumeAdmissions(ctx, ownerSessionId);
 	// The new task is controllable as soon as its resume answers, even if its record is still queued for storage.
-	for (const child of liveResumeAdmissions(ctx, ownerSessionId).values()) {
+	for (const child of admitted.values()) {
 		const observed = readableSubagentChildRecordOf(ownerSessionId, child.childId);
 		if (observed?.taskId === child.taskId) records.set(child.childId, observed);
 		else {
@@ -659,10 +730,12 @@ async function stopChildren(
 				records.set(child.childId, { ...saved, taskId: child.taskId, state: "running", terminalStatus: undefined });
 		}
 	}
-	const isLive = (record: OwnedChild) =>
-		!finishingWorktreeStatus(record) &&
+	// A saved task id names the child's own live task only while that task is admitted for this child: task numbers
+	// restart in each process, so a record from an earlier one can carry the number another task runs as now (#7374).
+	const runsAs = (record: Pick<SubagentChildRecord, "childId" | "taskId">, admissions = admitted) =>
 		record.taskId !== undefined &&
-		(live.has(record.taskId) || isLiveOwnerlessChild(record.taskId));
+		(isLiveOwnerlessChild(record.taskId) || admissions.get(record.childId)?.taskId === record.taskId);
+	const isLive = (record: OwnedChild) => !finishingWorktreeStatus(record) && runsAs(record);
 	const isQueued = (record: OwnedChild) =>
 		record.taskId !== undefined && (isQueuedSubagentChild(record.taskId) || isQueuedOwnerlessChild(record.taskId));
 	let targets: OwnedChild[];
@@ -676,7 +749,11 @@ async function stopChildren(
 		if (targets.length === 0)
 			return controlResult(`No running subagent children to ${action}.`, { action, children: [] });
 	} else {
-		const resolved = resolveRecord(records, request.id ?? "");
+		// A task id a child runs as now names that child before a record from an earlier process with the same number.
+		const running = new Map([...records].filter(([, record]) => isLive(record)));
+		// The saved records decide a task id two children name, as status decides it, not the copies a resumed child's
+		// unsaved new task id was written over.
+		const resolved = resolveRunControlRecord(ctx, records, request.id ?? "", running, ownedRecords(ctx));
 		if (typeof resolved === "string") return errorResult(action, resolved);
 		if (!resolved)
 			return errorResult(action, `Unknown subagent '${request.id}': this session launched no such child.`);
@@ -748,10 +825,7 @@ async function stopChildren(
 			const latest = await stopIdleChild(deps, ctx, record, status);
 			if (latest.state !== "terminal" || latest.terminalStatus !== status) {
 				// A wake or resume ran it again, or it ended first; a run of it live here is stopped like any running child.
-				const running =
-					latest.taskId !== undefined &&
-					(liveTaskIds(host).has(latest.taskId) || isLiveOwnerlessChild(latest.taskId));
-				if (running) await stopLive(latest);
+				if (runsAs(latest, liveResumeAdmissions(ctx, ownerSessionId))) await stopLive(latest);
 				else notRunning(latest);
 				continue;
 			}
@@ -867,7 +941,8 @@ async function resumeChild(
 	if (!request.id?.trim()) return errorResult(action, "resume needs the id of the child to resume.");
 	const ownerSessionId = subagentChildOwner(ctx).sessionId;
 	// Live handles can refuse a resume without their first saved record. Only a durable record can start a restore.
-	const resolved = resolveRecord<OwnedChild | AdmittedSubagentChild>(
+	const resolved = resolveRunControlRecord<OwnedChild | AdmittedSubagentChild>(
+		ctx,
 		ownedRecords(ctx),
 		request.id,
 		liveResumeAdmissions(ctx, ownerSessionId),
@@ -1070,6 +1145,11 @@ async function resumePeerChild(
 			);
 		case "unknown":
 			return unknown;
+		case "unconfirmed":
+			return controlResult(
+				`Intercom could not confirm that your message reached ${target}: it may still arrive and resume it. ${outcome.reason ? `${outcome.reason} ` : ""}Check with ${target} before resuming it again, because a new resume sends your message again.`,
+				{ action, children: [], ...(message ? { message } : {}) },
+			);
 		default:
 			return errorResult(action, `${target} was not resumed: ${outcome.reason}`);
 	}

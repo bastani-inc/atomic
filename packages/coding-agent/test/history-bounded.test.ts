@@ -46,6 +46,14 @@ import {
 	watchEventLoopTurns,
 } from "./helpers/event-loop-turns.js";
 
+// Tests that queue a request behind a busy pattern worker need it to be the only shared one, as on a machine with three
+// cores; with more, the request runs on another worker.
+vi.mock("node:os", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:os")>();
+	const availableParallelism = () => 3;
+	return { ...actual, availableParallelism, default: { ...actual, availableParallelism } };
+});
+
 const PROJECT = resolve("/projects/bounded");
 const BASE = Date.parse("2026-11-01T00:00:00.000Z");
 const READ_TOOL_LIMIT_CHARS = 50_000;

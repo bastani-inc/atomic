@@ -89,7 +89,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshot-storage/index.js", async 
 });
 
 const { runSnapshotsCommand } = await import("../../packages/coding-agent/src/cli/snapshots-command.js");
-const { commandInFolder, quoteShellWord, SnapshotError } = await import(
+const { commandInFolder, quoteShellWord, SnapshotError, toSnapshotError } = await import(
 	"../../packages/coding-agent/src/core/snapshots/index.js"
 );
 const { SnapshotStoreError } = await import("../../packages/coding-agent/src/core/snapshot-storage/index.js");
@@ -398,6 +398,30 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			assert.equal(report.message, refusal.message);
 		});
 	}
+
+	it("a storage error reads as its summary and hint, keeping its own text that looks like its code", async () => {
+		// A storage location whose name holds the same parenthesized text as the error's code: only the marker the
+		// error's formatter added goes, never part of the location the person needs.
+		const storage = "file:///srv/backup (unreachable)/snapshots";
+		const storeError = new SnapshotStoreError({
+			code: "unreachable",
+			storageUrl: storage,
+			summary: `Snapshot storage ${storage} could not be reached`,
+			hint: `Check that ${storage} exists, then run the command again.`,
+		});
+		restore.outcome = toSnapshotError(storeError);
+		const plain = await run(["restore", "--chain", "c1"]);
+		assert.equal(plain.code, 1);
+		assert.equal(
+			plain.stderr,
+			"Error (unreachable): Snapshot storage file:///srv/backup (unreachable)/snapshots could not be reached. " +
+				"Check that file:///srv/backup (unreachable)/snapshots exists, then run the command again.",
+		);
+
+		// JSON keeps the error's own message, code and all.
+		const json = await run(["restore", "--chain", "c1", "--json"]);
+		assert.deepEqual(JSON.parse(json.stdout).error.message, storeError.message);
+	});
 
 	it("a folder that is not empty is refused with its own code, naming the folder and the fix", async () => {
 		const folder = join(tempDir, "with-work");

@@ -45,15 +45,22 @@ const MANY_FINISHED = 160;
 /** How often the drawn rows are handed their results again and drawn, as frame requests do while children run. */
 const FRAME_MS = 20;
 /**
- * What the session may still hold between 40 and 160 finished children, over the 1,800 or so frames drawn between
+ * At most this many frames are drawn for each child that has finished, until every child has. Frames paced by the
+ * clock alone took a larger share of the one thread the swarm also runs on the slower the machine was, so the swarm
+ * took longer and more frames were drawn: on a busy CI runner it did not finish in time. With the limit, a slow machine
+ * draws no more frames between two measurements than a fast one may.
+ */
+const FRAMES_PER_FINISHED_CHILD = 25;
+/**
+ * What the session may still hold between 40 and 160 finished children, over the 2,300 to 3,600 frames drawn between
  * them. A finished child keeps its record, its run's control and the session's own entries about it while its owner
- * still keeps them (the latest 256 finished tasks and runs): 13 to 15 MB here. When each drawn row kept every
- * component it drew before, the session grew 33 to 47 MB over the same frames.
+ * still keeps them (the latest 256 finished tasks and runs): at most 10 MB here. When each drawn row kept every
+ * component it drew before, the session grew 92 to 126 MB over the same frames.
  */
 const RETAINED_GROWTH_BYTES = 24 * 1024 * 1024;
 /** Frames drawn once every child has finished, with nothing left to change. */
 const IDLE_FRAMES = 1_000;
-/** What drawing them may add: nothing a frame draws is kept past the next one. Keeping them all added 38 MB. */
+/** What drawing them may add: nothing a frame draws is kept past the next one. Keeping them all added 37 to 61 MB. */
 const IDLE_GROWTH_BYTES = 3 * 1024 * 1024;
 /** Collections whose least heap in use is taken as the heap a measurement holds. */
 const HEAP_SAMPLES = 3;
@@ -135,6 +142,8 @@ let unregister: () => void;
 let stopFrames: (() => void) | undefined;
 let launched = 0;
 let frames = 0;
+/** How many frames may have been drawn so far. */
+let frameLimit = (): number => FRAMES_PER_FINISHED_CHILD * (finished.size + 1);
 const measured = new Map<number, { readonly heapBytes: number; readonly frames: number; readonly finished: number }>();
 
 /** Draw the session's `subagent` rows as the interactive engine does: each frame hands each row its result again. */
@@ -171,6 +180,7 @@ function drawSubagentRows(): () => void {
 		}
 	});
 	const timer = setInterval(() => {
+		if (frames >= frameLimit()) return;
 		frames++;
 		for (const drawn of rows.values()) {
 			if (drawn.result) drawn.row.updateResult(drawn.result, drawn.partial);
@@ -267,6 +277,8 @@ beforeAll(async () => {
 		modelRuntime,
 		model: faux.getModel(MAIN_MODEL),
 		settingsManager: SettingsManager.inMemory({
+			// Loading the user's shell startup files would start two or three more shells for each child's first command.
+			loadShellStartupFiles: false,
 			compaction: { enabled: false },
 			retry: { enabled: false },
 			sessionSummary: { enabled: false },
@@ -280,6 +292,7 @@ beforeAll(async () => {
 	await measure();
 	await vi.waitFor(() => assert.equal(finished.size, launched), { timeout: 120_000, interval: 50 });
 	await settled();
+	frameLimit = () => Number.POSITIVE_INFINITY;
 	await measure();
 	const idleFrom = frames;
 	await vi.waitFor(() => assert.ok(frames - idleFrom >= IDLE_FRAMES), { timeout: 120_000, interval: 50 });

@@ -550,3 +550,149 @@ test("a job that installs Rust only when the native binding cache misses packs t
 		}
 	}
 });
+type GithubContext = {
+	event_name: string;
+	workflow: string;
+	ref: string;
+	sha: string;
+	event: { pull_request?: { number: number; draft: boolean } };
+};
+
+/** Evaluates a workflow value such as `x-${{ a && b || c }}` with GitHub's operators, for the contexts these tests set. */
+function evaluateWorkflowValue(value: unknown, github: GithubContext): unknown {
+	if (typeof value !== "string") return value;
+	const parts = value.split(/(\$\{\{[\s\S]*?\}\})/u).filter((part) => part !== "");
+	const values = parts.map((part) => {
+		const match = /^\$\{\{([\s\S]*)\}\}$/u.exec(part);
+		if (!match) return part;
+		const source = match[1]
+			.replace(/'((?:[^']|'')*)'/gu, (_all, text: string) => JSON.stringify(text.replaceAll("''", "'")))
+			.replace(/\b(?:github|matrix)(?:\.[A-Za-z_][\w-]*)+/gu, (path) => path.replaceAll(".", "?."))
+			.replace(/!=/gu, "!==")
+			.replace(/([^!=])==(?!=)/gu, "$1===");
+		const format = (template: string, ...args: unknown[]) =>
+			template.replace(/\{(\d+)\}/gu, (_all, index: string) => String(args[Number(index)]));
+		return new Function("github", "matrix", "format", "always", `return (${source});`)(
+			github,
+			{},
+			format,
+			() => true,
+		);
+	});
+	return values.length === 1 ? values[0] : values.map((part) => String(part ?? "")).join("");
+}
+
+type TestWorkflow = {
+	on: Record<string, unknown>;
+	concurrency: { group: string; "cancel-in-progress": string };
+	jobs: Record<
+		string,
+		{
+			name?: string;
+			if?: string;
+			needs?: string | string[];
+			"runs-on"?: string;
+			strategy?: { matrix?: { include?: { runner?: string }[] } };
+			steps?: unknown[];
+		}
+	>;
+};
+
+const event = {
+	push: (sha: string): GithubContext => ({
+		event_name: "push",
+		workflow: "Tests",
+		ref: "refs/heads/main",
+		sha,
+		event: {},
+	}),
+	pullRequest: (number: number, sha: string, draft = false): GithubContext => ({
+		event_name: "pull_request",
+		workflow: "Tests",
+		ref: `refs/pull/${number}/merge`,
+		sha,
+		event: { pull_request: { number, draft } },
+	}),
+	mergeGroup: (pr: number, sha: string): GithubContext => ({
+		event_name: "merge_group",
+		workflow: "Tests",
+		ref: `refs/heads/gh-readonly-queue/main/pr-${pr}-${sha}`,
+		sha,
+		event: {},
+	}),
+};
+
+test("every push to main and every merge queue entry runs in its own group; only a newer pull request run cancels an older one", async () => {
+	const workflow = parse(await readText(join(root, ".github/workflows/test.yml"))) as TestWorkflow;
+	const group = (github: GithubContext) => evaluateWorkflowValue(workflow.concurrency.group, github);
+	const cancels = (github: GithubContext) => evaluateWorkflowValue(workflow.concurrency["cancel-in-progress"], github);
+	const pushes = [event.push("a".repeat(40)), event.push("b".repeat(40))];
+	const queue = [event.mergeGroup(7001, "c".repeat(40)), event.mergeGroup(7002, "d".repeat(40))];
+	const pr = [event.pullRequest(7001, "e".repeat(40)), event.pullRequest(7001, "f".repeat(40))];
+	// A run waiting for a busy runner must never hold back, replace or cancel a later commit's run on main.
+	assert.notEqual(group(pushes[0]), group(pushes[1]));
+	assert.notEqual(group(queue[0]), group(queue[1]));
+	for (const github of [...pushes, ...queue]) assert.equal(cancels(github), false, github.event_name);
+	assert.equal(group(pr[0]), group(pr[1]));
+	assert.equal(cancels(pr[1]), true);
+	const prGroups = new Set(pr.map(group));
+	for (const github of [...pushes, ...queue]) assert.ok(!prGroups.has(group(github)), github.ref);
+});
+
+test("a merge queue run runs every work job and reports test (all platforms) for the commit main gets", async () => {
+	const workflow = parse(await readText(join(root, ".github/workflows/test.yml"))) as TestWorkflow;
+	assert.ok("merge_group" in workflow.on, "test.yml runs for merge queue entries");
+	const queue = event.mergeGroup(7001, "c".repeat(40));
+	const ready = event.pullRequest(7001, "e".repeat(40));
+	const runs = (github: GithubContext) =>
+		Object.entries(workflow.jobs)
+			.filter(([, job]) => evaluateWorkflowValue(job.if ?? "true", github) !== false)
+			.map(([id]) => id)
+			.sort();
+	assert.deepEqual(runs(queue), runs(ready), "a queue entry runs the same jobs as a ready pull request");
+	const gates = Object.values(workflow.jobs).filter(
+		(job) => evaluateWorkflowValue(job.name, queue) === "test (all platforms)",
+	);
+	assert.equal(gates.length, 1, "a queue run reports test (all platforms)");
+});
+
+test("the approvals check runs for pull requests, their reviews and merge queue entries, with its rule from the base branch", async () => {
+	const workflow = parse(await readText(join(root, ".github/workflows/approvals.yml"))) as {
+		on: Record<string, { types?: string[] }>;
+		permissions: Record<string, string>;
+		jobs: Record<string, { name?: string; steps?: { uses?: string; with?: Record<string, string>; run?: string }[] }>;
+	};
+	assert.ok(workflow.on.merge_group, "a queue entry is checked");
+	assert.ok(workflow.on.pull_request_review?.types?.includes("submitted"), "a new review re-checks the pull request");
+	assert.ok(
+		workflow.on.pull_request_review?.types?.includes("dismissed"),
+		"a dismissed review re-checks the pull request",
+	);
+	for (const scope of Object.values(workflow.permissions)) assert.notEqual(scope, "write");
+	const jobs = Object.values(workflow.jobs);
+	assert.equal(jobs.length, 1);
+	assert.equal(jobs[0].name, "approvals (exact head)");
+	const checkout = jobs[0].steps?.find((step) => step.uses?.startsWith("actions/checkout@"));
+	assert.equal(
+		checkout?.with?.ref,
+		["$", "{{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}"].join(""),
+		"the rule is read from the base branch, not from the pull request it judges",
+	);
+	assert.match(jobs[0].steps?.at(-1)?.run ?? "", /^node scripts\/exact-head-approvals\.mjs$/u);
+});
+
+test("Mintlify's dependencies wait out the same release age as the lockfile's", async () => {
+	const npmrc = await readText(join(root, ".npmrc"));
+	const days = Number(/^min-release-age=(\d+)$/mu.exec(npmrc)?.[1]);
+	assert.ok(days > 0, ".npmrc sets min-release-age in days");
+	const files = [".github/workflows/test.yml", ".atomic/blueprint.yaml"];
+	for (const file of files) {
+		const runs = [...(await readText(join(root, file))).matchAll(/\bbunx\b[^\n`]*?\bmintlify@/gu)].map(
+			(match) => match[0],
+		);
+		assert.ok(runs.length > 0, `${file} runs mintlify through bunx`);
+		for (const run of runs) {
+			assert.match(run, new RegExp(`--minimum-release-age=${days * 86_400}(?!\\d)`, "u"), `${file}: ${run}`);
+		}
+	}
+});

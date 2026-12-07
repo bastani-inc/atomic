@@ -205,6 +205,38 @@ export function retireExtensionContextEffects(owner: object): void {
 	if (failures.length) throw new AggregateError(failures, "Extension observation retirement failed");
 }
 
+type TaskHost = import("../tasks/agent-adapter.js").AgentTaskHost;
+// Reached through a host's class, so that this module does not load the task supervisor.
+type TaskHostClass = typeof import("../tasks/agent-adapter.js").AgentTaskHost;
+/** Each extension generation's view of its session's task owner, by context owner and task owner. */
+const generationTaskHosts = new WeakMap<object, WeakMap<TaskHost, TaskHost>>();
+
+/**
+ * The session's task owner as the extension generation of `owner` holds it. The owner outlives a reload; what the
+ * retired generation kept of it refuses every use once that generation is stale, as the rest of its context does, and
+ * the task watches it opened end as the generation retires.
+ */
+function generationTaskHost(owner: object, source: ExtensionContextSource, host: TaskHost): TaskHost {
+	let hosts = generationTaskHosts.get(owner);
+	if (!hosts) {
+		hosts = new WeakMap();
+		generationTaskHosts.set(owner, hosts);
+	}
+	let held = hosts.get(host);
+	if (!held) {
+		const view = (host.constructor as TaskHostClass).generationView(host, () => source.assertActive());
+		// A retiring generation's cleanup can still watch the owner; each later retirement step ends those watches too.
+		const retire = () => {
+			view.retire();
+			registerExtensionContextRetirementEffect(owner, retire);
+		};
+		registerExtensionContextRetirementEffect(owner, retire);
+		held = view.host;
+		hosts.set(host, held);
+	}
+	return held;
+}
+
 /**
  * Create an ExtensionContext for use in event handlers and tool execution.
  * Context values are resolved at call time, so host changes are reflected.
@@ -233,7 +265,7 @@ export function createExtensionContext(source: ExtensionContextSource, owner: ob
 					getAgentTaskHost: () => {
 						source.assertActive();
 						source.assertAction?.();
-						return source.getAgentTaskHost!();
+						return generationTaskHost(owner, source, source.getAgentTaskHost!());
 					},
 				}
 			: {}),

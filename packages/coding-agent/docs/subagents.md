@@ -225,6 +225,8 @@ For the full panel layout, keybindings, and slash-command routing, see [Manage b
 
 Use `pause`, `quit`, and `resume` to control subagent runs. The `id` parameter accepts a child ID (`<runId>:<index>`), task ID, Intercom name, or single-child run ID.
 
+A subagent gets a new task ID each time it's resumed or woken. Any task ID it has run as still targets it, and the action applies to the task it runs as now. Task numbers start again when Atomic restarts, so a task ID from before a restart can also name another subagent. A subagent running as that task ID now comes first, then one whose latest task had it, then one that ran as it earlier. If two or more subagents match at the same step, the call fails, lists their child IDs, and changes nothing. Use the child ID when you aren't sure. `wait` works differently: it reports only the task you name, even after the subagent moved on to a newer task.
+
 The following examples show common run-control calls:
 
 ```ts
@@ -245,7 +247,7 @@ subagent({
 
 Replace the following:
 
-- `CHILD_ID`: The subagent's child ID, task ID, or Intercom name.
+- `CHILD_ID`: The subagent's child ID, any task ID it has run as, or its Intercom name.
 
 Run control follows these rules:
 
@@ -262,7 +264,7 @@ When an expand hint appears after resuming a subagent, press `Ctrl+O` (or your c
 
 #### Messages that resume a finished subagent
 
-Any session allowed to message a subagent under Intercom group and reach rules can wake it. A single-target `intercom` `send` or `ask` to a completed or failed subagent returns immediately with `queued: true`, and the launching session resumes the subagent to handle the message. Calling `subagent({ action: "resume", id: "<intercom-name>", message })` for a subagent launched by another session sends `message` through that same wake queue.
+Any session allowed to message a subagent under Intercom group and reach rules can wake it. A single-target `intercom` `send` or `ask` to a completed or failed subagent returns immediately with `queued: true`, and the launching session resumes the subagent to handle the message. Calling `subagent({ action: "resume", id: "<intercom-name>", message })` for a subagent launched by another session sends `message` through that same wake queue. If Intercom can't confirm that the message reached the subagent, the result says the message may still arrive and resume it. Check with the subagent before resuming it again, because a new resume sends the message again.
 
 Messages to a paused or quit subagent wait in a durable queue without resuming it until the launching session continues it. Message-triggered resumes are capped at six resumes in 10 minutes and chain depth 4 (see [Messages that resume a finished subagent](/intercom/reference#messages-that-resume-a-finished-subagent)).
 

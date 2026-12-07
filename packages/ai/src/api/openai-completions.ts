@@ -66,6 +66,7 @@ import { RetryDeadlineError } from "../utils/retry-sleep.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 import { DoneEventWatch } from "../utils/sse.ts";
 import { withBoundedProviderHooks } from "../utils/provider-stream-hooks.ts";
+import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
 import { createStreamDeadline } from "../utils/stream-deadline.ts";
 import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
 import { getSystemMessageText, renderSystemMessageUpdate } from "../utils/text.ts";
@@ -835,6 +836,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 			output.errorMessage = formatProviderError(normalizeProviderError(error));
 			appendProviderResponseFailureDiagnostic(output, error, openAIIdempotencyConflictCode(error));
 			recordTlsCertificateRefusal(output, error);
+			recordStreamDeadlineFailure(output, streamDeadline, error);
 			output.retryAfterMs = error instanceof Error ? getProviderRetryAfterMs(error) : undefined;
 			// Some providers via OpenRouter give additional information in this field.
 			// normalizeProviderError already stringifies the parsed body (error.error)

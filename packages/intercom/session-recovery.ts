@@ -70,6 +70,8 @@ export type PeerResumeOutcome =
 	| { readonly kind: "running"; readonly name: string }
 	/** No session or subagent answers to it here. */
 	| { readonly kind: "unknown" }
+	/** The message may have reached it, which Intercom could not confirm: it may still arrive and wake it. */
+	| { readonly kind: "unconfirmed"; readonly reason: string }
 	| { readonly kind: "refused"; readonly reason: string };
 
 export interface PeerResumeRequest {

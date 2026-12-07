@@ -15,7 +15,7 @@ import {
 	PAUSED_RECIPIENT_TARGET,
 	RESUMING_RECIPIENT_TARGET,
 } from "../../packages/intercom/broker/ended-child-wakes.js";
-import { getBrokerEndedChildQueuePath } from "../../packages/intercom/broker/paths.js";
+import { getBrokerDeliveredMessagesPath, getBrokerEndedChildQueuePath } from "../../packages/intercom/broker/paths.js";
 import { sleep } from "../helpers/runtime.js";
 import {
 	again,
@@ -413,6 +413,16 @@ test(
 		// the frame left the dying broker's pipe depends on the platform: either way the subagent may have it.)
 		await resume(host, ownerBefore, "subagent-worker-handed-1");
 		await host.exited();
+		// What lets the next broker know the subagent may have it: the record that it was handed over was saved before
+		// the frame left, so it does not depend on the queue's own note of the hand-over being written before the kill.
+		const { DatabaseSync } = await import("node:sqlite");
+		const records = new DatabaseSync(getBrokerDeliveredMessagesPath(host.agentDir), { readOnly: true });
+		try {
+			const row = records.prepare("SELECT state FROM delivered_messages WHERE message_id = ?").get(askId);
+			assert.equal(row?.state, "reserved", "the hand-over's record was saved before the broker died");
+		} finally {
+			records.close();
+		}
 
 		await host.start();
 		const ownerAfter = await owner(host, "handed", ownerBefore);

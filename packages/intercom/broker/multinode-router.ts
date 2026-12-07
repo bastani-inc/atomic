@@ -3709,7 +3709,11 @@ export class MultiNodeRouter {
 		}
 	}
 
-	/** Tell every origin holding a send for this reservation to read it; drop rows no live broker owns. */
+	/**
+	 * Tell every origin holding a send for this reservation to read it; drop rows no live broker owns. An origin missing
+	 * from the live brokers, as one that just restarted can be, may still hold its sends, and hands them on whether or not
+	 * their rows are still here: it is told too, rather than left to find them at its next poll (#4326).
+	 */
 	private async wakeHeldOrigins(reservationKey: string): Promise<void> {
 		const listed = await this.state.heldSends.list(reservationKey);
 		if (listed.status !== "listed" || listed.sends.length === 0) return;
@@ -3718,8 +3722,9 @@ export class MultiNodeRouter {
 		);
 		const origins = new Set<string>();
 		for (const send of listed.sends) {
-			if (live.has(send.originBrokerId) || send.originBrokerId === this.brokerId) origins.add(send.originBrokerId);
-			else await this.state.heldSends.drop(send.request.message.id);
+			origins.add(send.originBrokerId);
+			if (!live.has(send.originBrokerId) && send.originBrokerId !== this.brokerId)
+				await this.state.heldSends.drop(send.request.message.id);
 		}
 		for (const origin of origins) {
 			if (origin === this.brokerId) void this.checkHolds();
@@ -3858,15 +3863,16 @@ export class MultiNodeRouter {
 		} catch (error) {
 			this.report(error);
 			if (this.closed) return;
+			// A row that may deliver the message may have been saved: whether it arrives is unknown, not "nothing was sent",
+			// and delivering it here as well could deliver it twice.
+			if (this.mayHaveSaved.has(request.clientMessage)) {
+				this.failOutcomeUnknown(request, SAVED_SEND_STORAGE_UNAVAILABLE_REASON);
+				return;
+			}
 			// Local delivery does not depend on the shared database (spec §8).
 			if (request.localTarget !== undefined) {
 				const remainingMs = Math.max(0, startedAt + LOCAL_RETRY_LOOKUP_BOUND_MS - performance.now());
 				await this.deliverLocally(request, request.localTarget, ticket, remainingMs, openingDeadlineAt);
-				return;
-			}
-			// A row that may deliver the message may have been saved: whether it arrives is unknown, not "nothing was sent".
-			if (this.mayHaveSaved.has(request.clientMessage)) {
-				this.failOutcomeUnknown(request, SAVED_SEND_STORAGE_UNAVAILABLE_REASON);
 				return;
 			}
 			this.fail(request, SHARED_STORAGE_UNAVAILABLE_REASON, request.requirePendingReply ? "session_not_found" : undefined);
@@ -5819,14 +5825,15 @@ export class MultiNodeRouter {
 	 * the order they were held. True when the send was held, refused, or the router closed.
 	 */
 	private async holdBehindEarlierHold(request: RemoteSendRequest, ticket: SendOrderTicket): Promise<boolean> {
-		const earlier = this.earlierHoldFor(request, ticket);
-		if (earlier === undefined) return false;
+		const earlier = this.earlierHoldsFor(request, ticket);
+		const latest = earlier[0];
+		if (latest === undefined) return false;
 		await this.waitForEarlierRemote(request, ticket, {
-			targetIdentity: heldForChild(earlier.childName),
-			targetMatch: { names: [earlier.childName, request.target] },
+			targetIdentity: heldForChild(latest.childName),
+			targetMatch: { names: [...new Set(earlier.map((hold) => hold.childName)), request.target] },
 		});
 		if (this.closed) return true;
-		return this.holdBehind(request, ticket, earlier);
+		return this.holdBehind(request, ticket, this.earlierHoldsFor(request, ticket));
 	}
 
 	/**
@@ -5834,8 +5841,8 @@ export class MultiNodeRouter {
 	 * here now, or being handed on, keeps it behind (#4326). True when the send was held, refused, or the router closed.
 	 */
 	private async holdBehindHeldSend(request: RemoteSendRequest, ticket: SendOrderTicket): Promise<boolean> {
-		const earlier = this.earlierHoldFor(request, ticket);
-		return earlier !== undefined && (await this.holdBehind(request, ticket, earlier));
+		const earlier = this.earlierHoldsFor(request, ticket);
+		return earlier.length > 0 && (await this.holdBehind(request, ticket, earlier));
 	}
 
 	/**
@@ -5853,35 +5860,37 @@ export class MultiNodeRouter {
 		return this.handedOnTickets.get(ticket) ?? ticket.seq;
 	}
 
-	/** The send `request`'s sender holds here for the same target, or is handing on, that arrived before it. */
-	private earlierHoldFor(request: RemoteSendRequest, ticket: SendOrderTicket): TrackedHold | undefined {
-		if (!this.mayWaitBehindHolds(request)) return undefined;
-		return this.earlierHold(request.from.info.id, normalizeTarget(request.target), ticket, request.message.id);
+	/** The sends `request`'s sender holds here for the same target, or is handing on, that arrived before it: latest first. */
+	private earlierHoldsFor(request: RemoteSendRequest, ticket: SendOrderTicket): TrackedHold[] {
+		if (!this.mayWaitBehindHolds(request)) return [];
+		return this.earlierHolds(request.from.info.id, normalizeTarget(request.target), ticket, request.message.id);
 	}
 
-	/** Holds `request` for `earlier`'s reservation, after it, while `earlier` is still held here or being handed on. */
-	private async holdBehind(request: RemoteSendRequest, ticket: SendOrderTicket, earlier: TrackedHold): Promise<boolean> {
+	/**
+	 * Holds `request` after its sender's sends in `earlier` (latest first) while one of them is still held here or being
+	 * handed on: for the reservation of the latest one still held, or, while one is being handed on, of the latest.
+	 */
+	private async holdBehind(
+		request: RemoteSendRequest,
+		ticket: SendOrderTicket,
+		earlier: readonly TrackedHold[],
+	): Promise<boolean> {
 		const target = normalizeTarget(request.target);
 		const senderId = request.from.info.id;
-		const listed = await this.state.heldSends.list(earlier.reservationKey);
+		// A send that arrived before this one and is still held here, or that this broker is handing on, is waited for:
+		// held for the reservation of the latest of them. This broker hands on each send it holds, also one whose row
+		// another broker dropped, so what it holds is what is waited for (#4326).
+		const earlierHold = earlier.find((hold) => this.holds.get(hold.messageId) === hold) ??
+			(this.handingOn(senderId, target, ticket) ? earlier[0] : undefined);
+		if (earlierHold === undefined) return false;
+		const listed = await this.state.heldSends.list(earlierHold.reservationKey);
 		this.markRoutingProgress(request);
-		// A hold whose row is gone was taken up elsewhere, or dropped: only a send that arrived before this one and is
-		// still held here, or that this broker is handing on, is waited for.
-		const arrival = this.arrivalOf(ticket);
-		const stillHeld =
-			this.handingOn(senderId, target, ticket) ||
-			(listed.status === "listed" &&
-				listed.sends.some((send) => {
-					const held = this.holds.get(send.request.message.id);
-					return held !== undefined && holdFrom(held, senderId, target, arrival);
-				}));
-		if (!stillHeld) return false;
 		if (listed.status === "listed" && listed.sends.length >= MAX_HELD_SENDS) {
-			this.fail(request, restoringRecipientRetryReason(earlier.childName), earlier.reasonCode);
+			this.fail(request, restoringRecipientRetryReason(earlierHold.childName), earlierHold.reasonCode);
 			return true;
 		}
 		const held = {
-			reservationKey: earlier.reservationKey,
+			reservationKey: earlierHold.reservationKey,
 			originBrokerId: this.brokerId,
 			senderSessionId: senderId,
 			request: request.clientMessage as HeldSendRequest,
@@ -5893,28 +5902,30 @@ export class MultiNodeRouter {
 		}
 		this.markRoutingProgress(request);
 		if (result.status !== "held") return false;
-		this.trackHold(request, ticket, earlier.reservationKey, earlier.childName, earlier.reasonCode);
+		this.trackHold(request, ticket, earlierHold.reservationKey, earlierHold.childName, earlierHold.reasonCode);
+		// The first row its reservation has, as when the earlier send's row was dropped meanwhile, asks for the wake that
+		// send's own row asked for (#4326).
+		if (listed.status === "listed" && listed.sends.length === 0) {
+			const current = await this.activeReservation(earlierHold.reservationKey);
+			if (current?.wake === true) await this.requestWake(current, request.message.id);
+		}
 		void this.guard(this.checkHolds());
 		return true;
 	}
 
 	/**
-	 * A send other than `messageId` that `senderId` has held here for `target`, or one a check of the holds is handing on,
-	 * that arrived before the send routed under `ticket`.
+	 * The sends other than `messageId` that `senderId` has held here for `target`, or that a check of the holds is
+	 * handing on, that arrived before the send routed under `ticket`: the latest first.
 	 */
-	private earlierHold(
-		senderId: string,
-		target: string,
-		ticket: SendOrderTicket,
-		messageId: string,
-	): TrackedHold | undefined {
+	private earlierHolds(senderId: string, target: string, ticket: SendOrderTicket, messageId: string): TrackedHold[] {
 		const arrival = this.arrivalOf(ticket);
 		const earlier = (hold: TrackedHold): boolean =>
 			hold.messageId !== messageId && holdFrom(hold, senderId, target, arrival);
-		for (const hold of this.holds.values()) if (earlier(hold)) return hold;
+		const found = new Set<TrackedHold>();
+		for (const hold of this.holds.values()) if (earlier(hold)) found.add(hold);
 		for (const handOff of this.handOffs.values())
-			if (stillHandingOn(handOff, ticket) && earlier(handOff.hold)) return handOff.hold;
-		return undefined;
+			if (stillHandingOn(handOff, ticket) && earlier(handOff.hold)) found.add(handOff.hold);
+		return [...found].sort((a, b) => b.arrival - a.arrival);
 	}
 
 	/**
@@ -6042,7 +6053,9 @@ export class MultiNodeRouter {
 		if (hold === undefined) return;
 		this.holds.delete(messageId);
 		try {
-			if ((await this.state.heldSends.drop(messageId)).status !== "dropped") return;
+			// Its row may be gone already, dropped by a broker that took this one for gone: this broker still holds the send
+			// and is the one that answers its sender.
+			if ((await this.state.heldSends.drop(messageId)).status === "invalid") return;
 		} catch (error) {
 			this.report(error);
 		}
@@ -6084,7 +6097,10 @@ export class MultiNodeRouter {
 					const handOff: HandOff = { hold };
 					if (decision.kind === "dispatch") this.handOffs.set(hold.messageId, handOff);
 					try {
-						if ((await this.state.heldSends.drop(hold.messageId)).status !== "dropped") continue;
+						// A row already gone was dropped by a broker that took this one for gone: this broker still holds the send
+						// and is the one that answers its sender, so it is refused or handed on all the same. Handed on, it keeps
+						// its message id, so a copy that went out some other way is not delivered twice.
+						if ((await this.state.heldSends.drop(hold.messageId)).status === "invalid") continue;
 						if (decision.kind === "refuse") {
 							this.writeHoldFailure(hold, decision.reason);
 							continue;

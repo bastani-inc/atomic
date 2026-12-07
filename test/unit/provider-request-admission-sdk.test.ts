@@ -347,7 +347,7 @@ const headerTimeoutTransports = [
 		apiKey: "test-key",
 		options: {},
 		response: mistralResponse,
-		timeout: /Mistral response headers timed out after 20ms/,
+		timeout: /Mistral response headers timed out after 20 milliseconds/,
 		run: (options: StreamOptions) =>
 			streamMistral({ ...model, api: "mistral-conversations" }, context, options).result(),
 	},
@@ -362,7 +362,7 @@ const headerTimeoutTransports = [
 		apiKey: codexToken,
 		options: { transport: "sse" },
 		response: codexResponse,
-		timeout: /Codex SSE response headers timed out after 20ms/,
+		timeout: /Codex SSE response headers timed out after 20 milliseconds/,
 		run: (options: StreamOptions) =>
 			streamCodex(
 				{

@@ -1,15 +1,13 @@
 /**
  * A host that starts a background shell command in a saved session, then waits to be killed (#7111). Usage:
  * `<node --import resolve-ts> interrupted-command-host.ts <root> <sessionDir>`. Prints one JSON line
- * `{ file, taskId }` once the command runs in the background and its first lines are in its output file, then stays
- * alive until killed.
+ * `{ file, taskId }` once the command runs in the background and Atomic has recorded its first lines, then stays alive
+ * until killed.
  */
-import { readdir, stat } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { createAgentSession } from "../../src/core/sdk.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { SettingsManager } from "../../src/core/settings-manager.ts";
+import type { TaskId } from "../../src/core/tasks/contracts.ts";
 import type { BashToolDetails } from "../../src/core/tools/bash.ts";
 import { createTestResourceLoader } from "../utilities.ts";
 
@@ -35,13 +33,21 @@ const result = await tool.execute("launch", { command, wait: { kind: "background
 const taskId = (result.details as BashToolDetails).observation?.taskId;
 if (!taskId) throw new Error("the command did not go on in the background");
 
-// The command's output file holds its first lines before the host says it is ready.
-const prefix = `atomic-command-${process.pid}-${taskId}.`;
-for (let attempt = 0; ; attempt++) {
-	const names = (await readdir(tmpdir())).filter((name) => name.startsWith(prefix));
-	const sizes = await Promise.all(names.map(async (name) => (await stat(join(tmpdir(), name))).size));
-	if (sizes.some((size) => size >= "second line".length)) break;
-	if (attempt === 200) throw new Error("the command's output file never held its first lines");
+// Atomic writes a background command's output to its output file in the same step that records it, so once its record
+// holds the command's first lines, so does the file, unless writing it failed (the reopened session's notice then
+// shows no output, which the test catches on Linux and macOS). The record is read rather than the temporary directory,
+// which need not be where the file is: for a process running as SYSTEM, Windows keeps it in its own temporary
+// directory, not in TEMP.
+const host = session.getAgentTaskHost();
+const task = host.resolveTask(taskId as TaskId);
+if (!task.ok) throw new Error(`the command's task is not known: ${task.error.code}`);
+// A shell can take seconds to start on a loaded machine; this bounds only how long a launch that never prints fails.
+const deadline = Date.now() + 60_000;
+for (;;) {
+	const page = await host.ownerBinding.supervisor.readTaskOutput(task.value, { start: "0", maximumBytes: 4096 });
+	const text = page.ok ? Buffer.concat(page.value.chunks.map((chunk) => Buffer.from(chunk.bytes))).toString() : "";
+	if (text.includes("second line")) break;
+	if (Date.now() > deadline) throw new Error(`the command never wrote its first lines: ${JSON.stringify(text)}`);
 	await new Promise((resolve) => setTimeout(resolve, 25));
 }
 setInterval(() => {}, 60_000);

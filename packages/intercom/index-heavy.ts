@@ -90,6 +90,7 @@ import { routeIncomingReply } from "./reply-routing.js";
 import { routePeerDisconnect, type PeerDisconnectNotice } from "./peer-disconnect-routing.js";
 import { BUSY_SESSION_WAIT_BOUND_MS, INBOUND_FLUSH_DELAY_MS, INBOUND_IDLE_RETRY_MS, type InboundMessageEntry, buildPresenceIdentity, formatAttachments, readChildOrchestratorMetadata, toError } from "./intercom-utils.js";
 import { boundReceivedMessage, receivedMessageExceedsBound } from "./received-message-bound.js";
+import { outcomeUnknownResult } from "./send-outcome-text.js";
 import { readSubagentMessageSource } from "./source-ownership.js";
 import {
   buildIncomingCustomMessage,
@@ -101,12 +102,13 @@ import {
 } from "./incoming-message-delivery.js";
 import { busySessionDeliveryOptions, InboundIdleQueue, planIdleBatch } from "./inbound-idle-queue.js";
 import {
-  consumedIntercomMessageIds,
+  ConsumedIntercomMessages,
   DurableInbox,
   INTERCOM_INBOX_ENTRY,
   INTERCOM_INBOX_HANDLED_ENTRY,
   INTERCOM_INBOX_REPLAY_EVENT,
   type IntercomInboxReplayRequest,
+  showsOwnArrival,
   unconsumedIntercomInbox,
 } from "./durable-inbox.js";
 import { registerTerminalOrderingBarrier } from "./terminal-ordering-barrier.js";
@@ -379,8 +381,10 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
       return [];
     }
   }
-  // #3761: a message counts as shown once its `intercom_message` card is on the session branch.
-  const pendingIdleMessages = new InboundIdleQueue(() => consumedIntercomMessageIds(sessionBranch()));
+  // #3761: a message counts as shown once its `intercom_message` card is on the session branch. Asked for every arriving
+  // message, so the branch is followed as it grows instead of read whole each time.
+  const shownMessages = new ConsumedIntercomMessages(() => runtimeContext?.sessionManager);
+  const pendingIdleMessages = new InboundIdleQueue(() => shownMessages.ids());
   /** Every path that writes an arriving message to the session takes its place here, in arrival order. */
   const inboundOrder = new InboundAdmissionOrder();
   /** Whether this session is saved, so it can be resumed: anything but an in-memory (`--no-session`) store. */
@@ -857,8 +861,18 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     const bounded = receivedBoundsTail.then(() => boundReceived(message)).then(next, () => failed?.());
     receivedBoundsTail = bounded.catch(() => {}).finally(() => { receivedBoundsInFlight -= 1; });
   }
-  /** #3761: save an arriving message, confirm it to the broker, then handle it; a copy already saved is only confirmed. */
-  function receiveIncomingMessage(receiver: IntercomClient, from: SessionInfo, message: Message, channel?: "supervisor"): void {
+  /**
+   * #3761: save an arriving message, confirm it to the broker, then handle it; a copy already saved is only confirmed.
+   * `session`: a message this session made itself, which no broker sends again, so it is handled even when it could not
+   * be saved, and a failed save of it never ends `receiver`'s connection.
+   */
+  function receiveIncomingMessage(
+    receiver: IntercomClient,
+    from: SessionInfo,
+    message: Message,
+    channel?: "supervisor",
+    origin: "broker" | "session" = "broker",
+  ): void {
     const generation = runtimeGeneration;
     // #3983: a save that waits (a journal commit behind other writers) keeps its sender waiting.
     const saving = setInterval(() => receiver.reportSaving(message.id), RECIPIENT_SAVING_REPORT_INTERVAL_MS);
@@ -874,11 +888,12 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
       const saved = durableInbox.receive(from, bounded, channel, () => {
         clearInterval(saving);
         receiver.acknowledgeReceived(message.id, childTurnPaused());
-      }, receiver);
+      }, origin === "broker" ? receiver : undefined);
       void saved.finally(() => clearInterval(saving)).catch(() => {});
       void saved
         .then(async (arrival) => {
-          if (arrival !== "fresh") {
+          const handled = origin === "broker" ? arrival === "fresh" : showsOwnArrival(arrival);
+          if (!handled) {
             if (arrival === "unsaved") receiver.forgetUnsavedOutcome(message.id);
             place.cancel();
             return;
@@ -898,6 +913,19 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
       place.cancel();
       arrived.resolve();
     });
+  }
+  /**
+   * Saves `entry`, a message this session made itself, then shows it as a new turn. Saved first, so a restart before its
+   * card is written still shows it once; no broker sends it again, so it is shown even when it could not be saved.
+   * Resolves whether it was shown: a copy saved earlier is not shown again.
+   */
+  async function showOwnMessage(entry: InboundMessageEntry, liveContext: ExtensionContext, generation: number): Promise<boolean> {
+    if (!showsOwnArrival(await durableInbox.receive(entry.from, entry.message, undefined, () => {}))) return false;
+    await retryStableDelivery({
+      deliver: () => sendIncomingMessage(entry, "trigger", generation, false),
+      isCurrent: () => Boolean(getLiveContext(liveContext, generation)),
+    });
+    return true;
   }
   /**
    * #3761: decide about the saved messages a resumed session never showed with #3760's interrupted-card decision.
@@ -1305,6 +1333,8 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
           nextClient,
           { id: kept.to, name: kept.logicalTarget, cwd: "", model: "", pid: 0, startedAt: now, lastActivity: now },
           { id: `wake-lost:${kept.messageId}`, timestamp: now, replyTo: kept.messageId, replyError: reason, content: { text: reason } },
+          undefined,
+          "session",
         );
       }
     });
@@ -1320,14 +1350,9 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
       if (!liveContext) return;
       const generation = runtimeGeneration;
       const entry = recipientClosedAskEntry(record.ask, { sessionId: notice.peerSessionId, ...(notice.peerName === undefined ? {} : { name: notice.peerName }) });
-      // Saved like any arriving message first, so a restart before the card is written still shows it once.
-      void durableInbox.receive(entry.from, entry.message, undefined, () => {}).then(async (arrival) => {
-        if (arrival !== "fresh") return;
-        await retryStableDelivery({
-          deliver: () => sendIncomingMessage(entry, "trigger", generation, false),
-          isCurrent: () => Boolean(getLiveContext(liveContext, generation)),
-        });
-        await outboundAsks.settle(record.ask.askId, "failed");
+      // A broker from before #5004 sends this notice once: it is shown, and the ask settled, even when it could not be saved.
+      void showOwnMessage(entry, liveContext, generation).then(async (shown) => {
+        if (shown) await outboundAsks.settle(record.ask.askId, "failed");
       }).catch(() => {});
     });
     // #5607: the broker holds the id this session awaited; the next registration takes it with this hand-over.
@@ -1735,6 +1760,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
             ? { kind: "paused" }
             : { kind: "queued" };
       if (result.delivered) return { kind: "delivered" };
+      if (outcomeUnknownResult(result)) return { kind: "unconfirmed", reason: result.reason ?? "" };
       // A subagent that is gone says why; anything else is a target no session or subagent here answers to.
       if (result.error === undefined || !isIntercomRecipientGoneError(result.error)) return { kind: "unknown" };
       return { kind: "refused", reason: result.reason ?? result.error.message };
@@ -1929,20 +1955,11 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
   registerContactSupervisorTool(atomic, {
     childOrchestratorMetadata: currentChildOrchestratorMetadata,
     retrySupervisorAuthorization,
-    // Saved like any arriving message first, so a restart before the card is written still shows it once.
     reportProgressUpdateOutcome: (from, message) => {
       const liveContext = getLiveContext();
       if (!liveContext) return;
-      const generation = runtimeGeneration;
       // Built as a replay from the saved inbox builds it, so the card is the same before and after a restart.
-      const entry = buildInboundEntry(from, message);
-      void durableInbox.receive(from, message, undefined, () => {}).then(async (arrival) => {
-        if (arrival !== "fresh") return;
-        await retryStableDelivery({
-          deliver: () => sendIncomingMessage(entry, "trigger", generation, false),
-          isCurrent: () => Boolean(getLiveContext(liveContext, generation)),
-        });
-      }).catch(() => {});
+      void showOwnMessage(buildInboundEntry(from, message), liveContext, runtimeGeneration).catch(() => {});
     },
     ensureConnected,
     syncPresenceIdentity,

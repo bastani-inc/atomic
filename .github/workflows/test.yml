@@ -7,9 +7,10 @@ permissions:
   contents: read
 
 # Only `main` runs on push. Release branches use PR runs so a commit does not run the same checks twice.
-# A new PR run cancels its older run. A new push to `main` can replace a queued run, but not one already running.
+# A new PR run cancels its older run. Every push to `main` and every merge queue entry runs in its own group: a run
+# waiting for a busy runner never holds back, replaces or cancels the run of a later commit.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # A draft pull request runs none of the work jobs: each skips itself, and the result gate below reports under another
@@ -21,6 +22,10 @@ on:
     branches: [main]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+  # Each merge queue entry runs every job on the commit `main` gets if the entry merges, and reports
+  # `test (all platforms)` for it (docs/ci.md, "Merge queue").
+  merge_group:
+    types: [checks_requested]
 
 # After one shared model-data setup, each suite runs once per OS on the same runner sizes.
 # Running tests in parallel on each machine leaves more Namespace capacity for other PRs and releases.
@@ -43,7 +48,7 @@ jobs:
           package-manager-cache: false
       - name: Restore model data from main
         id: model-data
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: packages/ai/src/providers/data
@@ -255,7 +260,7 @@ jobs:
         if: matrix.binary_platform == 'windows-x64'
         shell: bash
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
         run: |
           if [ -n "$BASE_SHA" ] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null \
             && git diff --quiet "$BASE_SHA" HEAD -- crates/atomic-natives Cargo.lock; then
@@ -1089,6 +1094,11 @@ jobs:
               throw "Missing release archive path: $requiredPath"
             }
           }
+          # The binary loads the native search engine and its worker script differently from the source build.
+          bun run scripts/smoke-history-pattern-worker.ts $atomic
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
           # Run from a clean temp cwd so repo-local config (e.g. .mcp.json)
           # can't leak into the smoke run and hang startup.
           $workDir = Join-Path $env:RUNNER_TEMP "atomic-binary-smoke-cwd"
@@ -1240,10 +1250,14 @@ jobs:
         #   run in a directory where a docs.json file exists".
         # Plain bunx preserves this working-directory and the wrapper's `node`
         # child resolves to the Node 24 set up by the step above.
+        # bunx resolves mintlify's dependencies fresh, outside package-lock.json,
+        # so `--minimum-release-age` holds them to .npmrc's `min-release-age` (two
+        # days, in seconds): a brand-new or half-published version can't reach
+        # this step. test/ci/ci-workflow-contracts.test.ts keeps the two equal.
         timeout-minutes: 5
         run: |
-          bunx mintlify@4.2.731 validate
-          bunx mintlify@4.2.731 broken-links
+          bunx --minimum-release-age=172800 mintlify@4.2.731 validate
+          bunx --minimum-release-age=172800 mintlify@4.2.731 broken-links
 
   blockdiff-xfs:
     name: blockdiff-xfs (linux-x64)

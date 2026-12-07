@@ -81,6 +81,8 @@ agent-desktop get '@s8f3k2p9:e4' --property value
 agent-desktop close-app "<app>"                # a save prompt keeps the app open; see --force below
 ```
 
+On Windows, `type` and `press` don't choose which control in a window gets their keys. A `type` fails with "Target element lost focus before physical input delivery" unless its element already has keyboard focus. A `press` sends its key to whichever control has focus; with `--app` in headed mode it may bring that app's window forward, but it never picks a control in it. So where headed mode is already allowed, run `focus '<ref>' --headed` on the intended control first, then `type` or `press`. Headless, write the value with `set-value` instead.
+
 In Atomic, an app that a bash or PowerShell call launches on Windows or Linux ends when that call finishes, so the next call reports `APP_NOT_FOUND` or `STALE_REF`. Apps that `launch` opens on macOS survive. To keep an app open across calls, launch it from a call that stays open in the background, act on it from later calls, and stop that task with `kill` when you are done, which also ends the app:
 
 ```text

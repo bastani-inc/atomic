@@ -12,7 +12,7 @@ import {
 	type RecordedToolLoadout,
 	recordedToolLoadout,
 } from "./agent-session-state.ts";
-import { replaceSessionTaskOwner } from "./agent-session-tasks.js";
+import { deliverHeldTaskCompletions, stopSessionTasksForReload } from "./agent-session-tasks.js";
 import type { AgentSessionReloadOptions, ExtensionBindings } from "./agent-session-types.js";
 import { migrateCompactionModelSettings } from "./compaction/model-resolver.js";
 import { claimInteractiveBind, type InitialBind, recordClosedStart } from "./extension-startup-close.ts";
@@ -846,11 +846,15 @@ async function reloadAdmitted(this: AgentSession, options?: AgentSessionReloadOp
 		abortSessionWork(this);
 		this.abortBash();
 		this._extensionRunner.sealHostInput();
+		// The task owner outlives the reload: its shells run on. In this first synchronous step, its commands that wait
+		// for a slot are stopped, so none starts while the session reloads.
+		const retiring = this._agentTaskHost?.retireUnstartedCommands();
 		if (this.isStreaming || this._activePromptCount > 0) await this.abort();
-		await this.closeSessionTasks();
+		await stopSessionTasksForReload(this, retiring);
+		// A notice delivered as the reload began finishes first; later ones wait for the reloaded session.
+		await this._taskCompletionOutbox?.flush();
 		await drainSessionWork(this, true);
 		if (!this._disposed) renewSessionWork(this);
-		replaceSessionTaskOwner(this);
 		if (this._disposed) throw hostInputError("SessionClosed");
 		await reloadGeneration.call(this, options);
 		// A reload rereads the settings, the snapshot settings too: the next turn end looks at them again. The reload at
@@ -877,6 +881,10 @@ async function reloadAdmitted(this: AgentSession, options?: AgentSessionReloadOp
 		throw error;
 	} finally {
 		sessionGenerationClosing.delete(this);
+		// A raised `tasks.maxShellCommands` starts queued shell commands now, not at the next launch or end.
+		dispatchCommandSlots();
+		// The notices of tasks that ended while the session reloaded reach it now.
+		if (!this._disposed) deliverHeldTaskCompletions(this);
 	}
 	migrateSavedCompactionModel(this);
 	migrateSavedDecisionModel(this);
@@ -1132,8 +1140,6 @@ async function reloadOwnedGeneration(
 			},
 		);
 		await this.settingsManager.reload();
-		// A raised `tasks.maxShellCommands` starts queued shell commands now, not at the next launch or end.
-		dispatchCommandSlots();
 		resetApiProviders();
 		await this._resourceLoader.reload();
 		const powerShellAvailable = await isPowerShellAvailableAsync();

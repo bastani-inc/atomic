@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
+import { processStartTokenAsync } from "../../packages/coding-agent/src/core/process-start-token.js";
 import {
 	readWindowsAttachment,
 	windowsRefuseNewEntriesScript,
@@ -39,6 +40,16 @@ const sysBlock = vi.hoisted(() => ({
 	loops: undefined as Record<string, { path: string } | { code: string }> | undefined,
 }));
 
+/**
+ * While a test sets them: the `/dev/loopN` entries a container seems to have (a block device with its major and minor
+ * numbers, or a plain file of that name), and the host's `/sys/dev/block/MAJOR:MINOR/loop/backing_file` for each device
+ * number in use (or an error code reading it). As in Linux, a loop device not in use has no `loop` folder: not listed.
+ */
+const devFolder = vi.hoisted(() => ({
+	loops: undefined as Record<string, { block: [number, number] } | { file: true }> | undefined,
+	sysfs: {} as Record<string, { backing: string } | { code: string }>,
+}));
+
 // The commands run through fake tools, so the Linux controller's host check must see a host that can loop-mount images
 // (a loop device and CAP_SYS_ADMIN), whatever this machine or CI container has.
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -47,6 +58,30 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 		path === "/dev/loop-control"
 			? actual.lstat("/dev/null")
 			: (actual.lstat as (...args: unknown[]) => unknown)(path, ...rest)) as typeof actual.lstat;
+	const notFound = (path: string) => Promise.reject(Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" }));
+	/** What the stand-in /dev and /sys/dev/block give for `path`, or `undefined` to ask the real file system. */
+	const containerDevice = (path: string): Promise<unknown> | undefined => {
+		if (devFolder.loops === undefined) return undefined;
+		const loop = /^\/dev\/(loop\d+)$/u.exec(path)?.[1];
+		if (loop !== undefined) {
+			const entry = devFolder.loops[loop];
+			if (entry === undefined) return notFound(path);
+			const rdev = "block" in entry ? BigInt((entry.block[0] << 8) | entry.block[1]) : 0n;
+			return Promise.resolve({ isBlockDevice: () => "block" in entry, isDirectory: () => false, rdev });
+		}
+		const sys = /^\/sys\/dev\/block\/(\d+:\d+)\/loop(\/backing_file)?$/u.exec(path);
+		if (sys === null) return undefined;
+		const entry = devFolder.sysfs[sys[1]!];
+		if (entry === undefined) return notFound(path);
+		if ("code" in entry) {
+			return Promise.reject(Object.assign(new Error(`${entry.code}: ${path}`), { code: entry.code }));
+		}
+		if (sys[2] === undefined) return Promise.resolve({ isDirectory: () => true, isBlockDevice: () => false });
+		return Promise.resolve(`${entry.backing}\n`);
+	};
+	const stat = ((path: Parameters<typeof actual.stat>[0], ...rest: unknown[]) =>
+		containerDevice(String(path)) ??
+		(actual.stat as (...args: unknown[]) => unknown)(path, ...rest)) as typeof actual.stat;
 	const backingFile = (path: string): Promise<string> | undefined => {
 		const loop = /^\/sys\/block\/(loop\d+)\/loop\/backing_file$/u.exec(path)?.[1];
 		const entry = loop === undefined ? undefined : sysBlock.loops?.[loop];
@@ -60,15 +95,19 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 			: path === "/proc/self/attr/apparmor/current" && appArmor.label !== undefined
 				? Promise.resolve(`${appArmor.label}\n`)
 				: (backingFile(String(path)) ??
+					containerDevice(String(path)) ??
 					(actual.readFile as (...args: unknown[]) => unknown)(path, ...rest))) as typeof actual.readFile;
 	const readdir = ((path: Parameters<typeof actual.readdir>[0], ...rest: unknown[]) =>
 		path === "/sys/block" && sysBlock.loops !== undefined
 			? Promise.resolve(["sda", ...Object.keys(sysBlock.loops)])
-			: (actual.readdir as (...args: unknown[]) => unknown)(path, ...rest)) as typeof actual.readdir;
-	return { ...actual, lstat, readFile, readdir };
+			: path === "/dev" && devFolder.loops !== undefined
+				? Promise.resolve(["null", "loop-control", ...Object.keys(devFolder.loops)])
+				: (actual.readdir as (...args: unknown[]) => unknown)(path, ...rest)) as typeof actual.readdir;
+	return { ...actual, lstat, readFile, readdir, stat };
 });
 
 const tempDirs: string[] = [];
+const cleanupsAfter: (() => void)[] = [];
 let fakeBin = "";
 let savedPath: string | undefined;
 
@@ -122,6 +161,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	while (cleanupsAfter.length > 0) cleanupsAfter.pop()!();
 	vi.restoreAllMocks();
 	if (savedPath !== undefined) process.env.PATH = savedPath;
 	savedPath = undefined;
@@ -271,6 +311,7 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 		const busy = `mount: ${mountPoint}: /dev/loop5 already mounted or mount point busy.\n       dmesg(1) may have more information after failed mount system call.`;
 		const saved = process.env.container;
 		process.env.container = "docker";
+		devFolder.loops = {};
 		try {
 			respond("mount", { code: 32, stderr: `${noLoopNodes}\n` });
 			await assert.rejects(
@@ -310,6 +351,7 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 			}
 		} finally {
 			appArmor.label = undefined;
+			devFolder.loops = undefined;
 			if (saved === undefined) delete process.env.container;
 			else process.env.container = saved;
 		}
@@ -320,6 +362,67 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 			controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),
 			snapshotErrorWith("io", `Failed to mount "${imagePath}" at "${mountPoint}": ${noLoopNodes}`),
 		);
+	});
+
+	test("in a container whose loop devices are all in use, the refusal says so and how to add one, not the flags it has", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("linux");
+		const imagePath = join(dir, "worktree.img");
+		const mountPoint = join(dir, "mnt");
+		const setupFailed = `mount: ${mountPoint}: failed to setup loop device for ${imagePath}.`;
+		const fix =
+			"Give the container the host's next free loop device as well: on the host, `sudo losetup -f` prints it, creating it if it doesn't exist yet; add the device it printed to the container's flags, for example --device /dev/loop8.";
+		const someHave = (devices: string) =>
+			`This container has loop devices (${devices}), but mount couldn't set one up for the worktree image (${setupFailed}), as when the host already uses each of them. ${fix}`;
+		const saved = process.env.container;
+		process.env.container = "docker";
+		try {
+			respond("mount", { code: 32, stderr: `${setupFailed}\n` });
+			// Eight block devices, and the host's sysfs shows each of their device numbers as a loop device in use.
+			devFolder.loops = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`loop${i}`, { block: [7, i] }]));
+			devFolder.sysfs = Object.fromEntries(
+				Array.from({ length: 8 }, (_, i) => [`7:${i}`, { backing: `/var/lib/images/${i}.img` }]),
+			);
+			await assert.rejects(
+				controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),
+				snapshotErrorWith(
+					"privileges",
+					`Every loop device this container has (/dev/loop0 to /dev/loop7) is in use, so mount couldn't set one up for the worktree image (${setupFailed}). ${fix}`,
+				),
+			);
+			// A name doesn't make a device: /dev/loop1 maps the host's 7:12, which sysfs doesn't show, so it can't be
+			// told in use.
+			devFolder.loops = { loop0: { block: [7, 9] }, loop1: { block: [7, 12] } };
+			devFolder.sysfs = { "7:9": { backing: "/var/lib/images/a.img" } };
+			await assert.rejects(
+				controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),
+				snapshotErrorWith("privileges", someHave("/dev/loop0 to /dev/loop1")),
+			);
+			// One the host doesn't use, among devices that aren't in a row: Linux shows it with no `loop` folder, which
+			// can't be told from a device that isn't a loop device, so it isn't counted as in use.
+			devFolder.loops = { loop0: { block: [7, 0] }, loop2: { block: [7, 2] } };
+			devFolder.sysfs = { "7:0": { backing: "/var/lib/images/a.img" } };
+			await assert.rejects(
+				controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),
+				snapshotErrorWith("privileges", someHave("/dev/loop0, /dev/loop2")),
+			);
+			// A plain file named like a loop device isn't one: the container has none.
+			devFolder.loops = { loop3: { file: true } };
+			devFolder.sysfs = {};
+			await assert.rejects(
+				controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),
+				snapshotErrorWith(
+					"privileges",
+					/^This container has \/dev\/loop-control but not the loop devices themselves \(\/dev\/loop0 and so on\)/u,
+				),
+			);
+		} finally {
+			devFolder.loops = undefined;
+			devFolder.sysfs = {};
+			if (saved === undefined) delete process.env.container;
+			else process.env.container = saved;
+		}
 	});
 
 	test("unmounts and thaws only real mount points, and pauses only the worktree's own image", async () => {
@@ -796,6 +899,174 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 			controller.mount({ imagePath, mountPoint: join(dir, "m"), format: "vhdx-ntfs" }),
 			snapshotErrorWith("io", `Failed to mount VHDX "${imagePath}" at "${join(dir, "m")}": exit 5`),
 		);
+	});
+
+	describe("shadow copies a save left behind", () => {
+		const firstId = "{11111111-2222-3333-4444-555555555555}";
+		const secondId = "{66666666-7777-8888-9999-AAAAAAAAAAAA}";
+		const thirdId = "{BBBBBBBB-CCCC-DDDD-EEEE-FFFFFFFFFFFF}";
+		/** The shadow copy ids the cleanup scripts this test ran named. */
+		const cleaned = () =>
+			calls()
+				.filter((c) => c[0] === "powershell.exe" && c[6]!.includes("$_.ID -eq $id"))
+				.map((c) => /\$id = '([^']*)'/u.exec(c[6]!)?.[1]);
+		/** The answers to the cleanup calls (code 0), then the shadow copy of this save: not possible (code 4). */
+		const answer = (stdout: string, cleanups: number) => {
+			respond("powershell.exe", { stdout });
+			writeFileSync(join(fakeBin, "powershell.exe.codeseq"), `${"0\n".repeat(cleanups)}4\n`);
+		};
+		const record = (dir: string, name: string, fields: unknown) =>
+			writeFileSync(join(dir, name), typeof fields === "string" ? fields : JSON.stringify(fields));
+		/** A process id no process has any more, and one a running process has, with its start. */
+		const processes = async () => {
+			const ended = spawnSync(process.execPath, ["-e", "0"]).pid;
+			const running = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+			cleanupsAfter.push(() => running.kill());
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			const started = await processStartTokenAsync(running.pid!);
+			assert.ok(started, "the test can read a running process's start");
+			return { ended, running: { pid: running.pid!, started } };
+		};
+
+		test("a save deletes only what a save proven over recorded, and keeps every record it can't be sure of", async () => {
+			assert.equal(await fakesAnswer(), true);
+			const dir = makeTempDir();
+			const controller = createDefaultMountController("win32");
+			const imagePath = join(dir, "image.vhdx");
+			const { ended, running } = await processes();
+			const own = await processStartTokenAsync(process.pid);
+			// Over: its process ended, or another process has its id now.
+			record(dir, ".image.vhdx.shadow.1-a.json", { pid: ended, started: "1:ended", shadowId: firstId });
+			record(dir, ".image.vhdx.shadow.2-b.json", {
+				pid: running.pid,
+				started: `${running.started}x`,
+				shadowId: thirdId,
+			});
+			record(dir, ".image.vhdx.shadow.3-c.json", { pid: ended, started: "1:ended" });
+			// Not proven over: its process runs (this one too), or the record doesn't say which process made it.
+			record(dir, ".image.vhdx.shadow.4-d.json", { pid: running.pid, started: running.started, shadowId: secondId });
+			record(dir, ".image.vhdx.shadow.5-e.json", { pid: process.pid, started: own, shadowId: secondId });
+			record(dir, ".image.vhdx.shadow.6-f.json", { pid: ended, shadowId: secondId });
+			record(dir, ".image.vhdx.shadow.7-g.json", "{ not json");
+			record(dir, ".image.vhdx.shadow.8-h.json", { pid: ended, started: "1:ended", shadowId: "C:\\not-an-id" });
+			record(dir, ".other.vhdx.shadow.9-i.json", { pid: ended, started: "1:ended", shadowId: firstId });
+			answer("DELETED\n", 2);
+
+			await assert.rejects(
+				controller.checkpoint!({ imagePath, mountPoint: join(dir, "m"), format: "vhdx-ntfs" } as never),
+				snapshotErrorWith("no-quick-copy", /.*/u),
+			);
+			assert.deepEqual(cleaned().sort(), [firstId, thirdId].sort());
+			assert.deepEqual(readdirSync(dir).sort(), [
+				".image.vhdx.shadow.4-d.json",
+				".image.vhdx.shadow.5-e.json",
+				".image.vhdx.shadow.6-f.json",
+				".image.vhdx.shadow.7-g.json",
+				".image.vhdx.shadow.8-h.json",
+				".other.vhdx.shadow.9-i.json",
+			]);
+		});
+
+		test("a detach the folder didn't refuse new files through sets the refusal again before it deletes leftover shadow copies", async () => {
+			assert.equal(await fakesAnswer(), true);
+			const dir = makeTempDir();
+			const controller = createDefaultMountController("win32");
+			const { ended } = await processes();
+			record(dir, ".image.vhdx.shadow.1-a.json", { pid: ended, started: "1:ended", shadowId: firstId });
+			// The refusal before the detach doesn't take, so the folder is left taking new files until it is set again.
+			respond("powershell.exe", { stdout: "NOT_DENIED\ticacls exited 5: Access is denied.\n" });
+			await controller.unmount({
+				imagePath: join(dir, "image.vhdx"),
+				mountPoint: join(dir, "m"),
+				format: "vhdx-ntfs",
+			});
+			const steps = calls()
+				.filter((c) => c[0] === "powershell.exe")
+				.map((c) =>
+					c[6]!.includes("'*S-1-1-0:(OI)(CI)(WD,AD)'")
+						? "refuse"
+						: c[6]!.includes("$_.ID -eq $id")
+							? "cleanup"
+							: "other",
+				);
+			assert.deepEqual(steps, ["refuse", "other", "refuse", "cleanup"]);
+		});
+
+		test("a record stays when its shadow copy isn't one a save makes of the image's volume", async () => {
+			assert.equal(await fakesAnswer(), true);
+			const dir = makeTempDir();
+			const controller = createDefaultMountController("win32");
+			const { ended } = await processes();
+			record(dir, ".image.vhdx.shadow.1-a.json", { pid: ended, started: "1:ended", shadowId: firstId });
+			answer("KEPT\n", 1);
+			await assert.rejects(
+				controller.checkpoint!({
+					imagePath: join(dir, "image.vhdx"),
+					mountPoint: join(dir, "m"),
+					format: "vhdx-ntfs",
+				} as never),
+				snapshotErrorWith("no-quick-copy", /.*/u),
+			);
+			assert.deepEqual(cleaned(), [firstId]);
+			assert.deepEqual(readdirSync(dir), [".image.vhdx.shadow.1-a.json"]);
+		});
+
+		test("a shadow copy is handed out only for the image file itself, never through a link", async () => {
+			assert.equal(await fakesAnswer(), true);
+			const dir = makeTempDir();
+			const controller = createDefaultMountController("win32");
+			answer("UNAVAILABLE\tC:\\images\\wt.vhdx is a link\n", 0);
+			await assert.rejects(
+				controller.checkpoint!({
+					imagePath: join(dir, "image.vhdx"),
+					mountPoint: join(dir, "m"),
+					format: "vhdx-ntfs",
+				} as never),
+				snapshotErrorWith("no-quick-copy", /C:\\images\\wt\.vhdx is a link/u),
+			);
+			const script = calls()
+				.filter((c) => c[0] === "powershell.exe")
+				.at(-1)![6]!;
+			const linkChecks = script.match(/-band \[System\.IO\.FileAttributes\]::ReparsePoint/gu) ?? [];
+			assert.ok(script.includes("$leaf = Get-Item -LiteralPath $full -Force"), "the image itself is looked at");
+			assert.ok(
+				script.includes("([System.IO.File]::GetAttributes($copy) -band [System.IO.FileAttributes]::ReparsePoint)"),
+				"so is the image in the shadow copy",
+			);
+			assert.ok(
+				script.includes(
+					"$walk = $walk + '\\' + $part; if ([System.IO.File]::GetAttributes($walk) -band [System.IO.FileAttributes]::ReparsePoint)",
+				),
+				"and every folder down to the image inside the shadow copy, which may differ from the live one",
+			);
+			assert.equal(
+				linkChecks.length,
+				4,
+				"the folders down to the image, the image, the folders in the copy, and the image in the copy",
+			);
+		});
+
+		test("a save records itself, by its process and that process's start, before Windows makes its shadow copy", async () => {
+			assert.equal(await fakesAnswer(), true);
+			const dir = makeTempDir();
+			const controller = createDefaultMountController("win32");
+			answer("UNAVAILABLE\tthe Volume Shadow Copy service is disabled\n", 0);
+			const own = await processStartTokenAsync(process.pid);
+			await assert.rejects(
+				controller.checkpoint!({
+					imagePath: join(dir, "image.vhdx"),
+					mountPoint: join(dir, "m"),
+					format: "vhdx-ntfs",
+				} as never),
+				snapshotErrorWith("no-quick-copy", /the Volume Shadow Copy service is disabled/u),
+			);
+			const script = calls()
+				.filter((c) => c[0] === "powershell.exe")
+				.at(-1)![6]!;
+			const written = /WriteAllText\('[^']*', \('([^']*)' \+ \$created\.ShadowID/u.exec(script)?.[1];
+			assert.equal(written, `${JSON.stringify({ pid: process.pid, started: own }).slice(0, -1)},"shadowId":"`);
+			assert.deepEqual(readdirSync(dir), [], "a save that couldn't make a shadow copy leaves no record");
+		});
 	});
 
 	test("marks a refusal to detach that names no program, and not one that names them", async () => {

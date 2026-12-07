@@ -11,11 +11,12 @@ import { makeTempDirectory, moduleDir, removeTempDirectory } from "../helpers/ru
 
 const docs = resolve(moduleDir(import.meta.url), "../../packages/coding-agent/docs");
 
-/** The "Tuning for many concurrent agents" section of a backend's storage page, up to the next section. */
+/** The section of a backend's storage page whose heading carries the `#tuning-for-many-concurrent-agents` anchor, up to the next section. */
 function tuningSection(page: string): string {
 	const text = readFileSync(join(docs, page), "utf8");
-	const start = text.indexOf("\n## Tuning for many concurrent agents\n");
-	assert.ok(start >= 0, `${page} has a tuning section`);
+	const heading = /\n## [^\n]*\{#tuning-for-many-concurrent-agents\}\n/.exec(text);
+	assert.ok(heading !== null, `${page} has a tuning section`);
+	const start = heading.index;
 	const end = text.indexOf("\n## ", start + 1);
 	return text.slice(start, end < 0 ? undefined : end);
 }

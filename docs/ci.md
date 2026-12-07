@@ -1,12 +1,13 @@
 # CI guide
 
-This guide is for maintainers who change or debug Atomic's GitHub Actions workflows: what each one runs, on which runners, and how releases publish. Pull requests need `test (all platforms)`. Releases use a separate workflow that starts when a release tag is pushed.
+This guide is for maintainers who change or debug Atomic's GitHub Actions workflows: what each one runs, on which runners, and how releases publish. Pull requests reach `main` through the [merge queue](#merge-queue), which requires `test (all platforms)`. Releases use a separate workflow that starts when a release tag is pushed.
 
 ## Workflow overview
 
 The repository has the following workflows:
 
-- [Tests](../.github/workflows/test.yml) runs on pushes to `main` and when a pull request opens, gets a push, reopens or changes draft status. It runs tests and archive smoke checks on Linux and Windows, and the root unit and integration suites on macOS.
+- [Tests](../.github/workflows/test.yml) runs on pushes to `main`, for each [merge queue](#merge-queue) entry, and when a pull request opens, gets a push, reopens or changes draft status. It runs tests and archive smoke checks on Linux and Windows, and the root unit and integration suites on macOS.
+- [Approvals](../.github/workflows/approvals.yml) runs for each merge queue entry, and for a pull request when it opens, gets a push or a label, or gets a review. Its `approvals (exact head)` check reports whether the pull request is approved at its exact head commit. It is not a required check. See [Merge queue](#merge-queue).
 - [Cancel closed pull request runs](../.github/workflows/cancel-closed-pr-runs.yml) runs when a pull request closes, including after a merge. The `cancel` job stops queued and running `test.yml` runs for that PR without checking out its code.
 - [CodeQL](../.github/workflows/codeql.yml) runs once a week and on manual dispatch, not on pull requests. The `analyze` job runs the `security-and-quality` query suite across GitHub Actions, JavaScript and TypeScript, Python, and Rust. Keep both GitHub's CodeQL default setup and GitHub Code Quality default setup disabled so neither runs dynamic scans on pull requests or conflicts with this workflow's uploads.
 - [macOS tests](../.github/workflows/macos-tests.yml) runs selected root, coding-agent or native test files on a branch a maintainer dispatches. It is not a required check.
@@ -31,7 +32,34 @@ The `test (all platforms)` check requires every work job to pass. Keep `always()
 
 ### Draft pull requests
 
-Draft PRs skip the work jobs and do not report `test (all platforms)`. Keep the result gate's separate draft name so the skipped job cannot satisfy the required check. Mark a PR ready for review to start a full run. A new run cancels any in-progress run for the same PR. On `main`, a new run can replace a pending run but does not cancel one that has started.
+Draft PRs skip the work jobs and do not report `test (all platforms)`. Keep the result gate's separate draft name so the skipped job cannot satisfy the required check. Mark a PR ready for review to start a full run. A new run cancels any in-progress run for the same PR. Each push to `main` and each merge queue entry runs in its own concurrency group: a run that waits for a busy runner never holds back, replaces or cancels the run of a later commit.
+
+### Merge queue
+
+The `main` ruleset requires the merge queue. The queue squash merges pull requests in groups of up to five. For each pull request it builds a commit on a `gh-readonly-queue/main/*` branch that holds `main`, the pull requests ahead of it and this pull request: the exact tree `main` gets if they merge. A group merges only when every one of its commits passes the required `test (all platforms)` check: every job of `test.yml`, run on the queue commit with the same runners as a pull request.
+
+The [Approvals](../.github/workflows/approvals.yml) workflow reports `approvals (exact head)`: whether the pull request has an approval of its exact head commit, and a clean security review of that commit when it is in security review scope. It's a report, not a required check: a workflow file that a pull request can edit can't be the gate for that pull request's own approval. Before you queue a pull request, verify its exact-head verdicts yourself (step 1 below). It counts a review only from an account in the `REVIEWERS` list of `scripts/exact-head-approvals.mjs`, and only when the review's first line names the full head commit:
+
+- A code review verdict starts with `**APPROVE**` or `**Changes requested**`. The latest one must be `**APPROVE**`.
+- A security review verdict starts with `Security review:` followed by `**Clean**` or `**Changes requested**`. A pull request is in security review scope when it has the `security` label, has any security verdict, or changes a file under `.github/`, because workflow files decide what the checks run. It is also in scope when GitHub's comparison of its base and head doesn't list all its changed files (it lists at most 300), because a change under `.github/` can't be ruled out then. In scope, the latest security verdict must be `**Clean**`.
+- An approval of an earlier commit doesn't count after a push or a rebase. The reviewer posts a new verdict on the new head.
+
+The workflow reads its rule from `scripts/exact-head-approvals.mjs` on the base branch, so a pull request can't change that rule without also changing the workflow, which its reviewers see. Pull request runs report it, and it runs again when a review is posted or dismissed. For a merge queue entry it checks the pull request's current head commit. The queue removes an entry whose pull request gets a new commit.
+
+To land an approved pull request, add it to the queue:
+
+1. Check that the pull request's head passed `test (all platforms)`, and read its reviews yourself: the latest code review verdict must be `**APPROVE**` naming the full head commit, plus a `**Clean**` security verdict naming it when the pull request is in security review scope. The `approvals (exact head)` report helps you find them; it is not proof, because the pull request controls the workflow that produces it.
+2. Add the pull request to the queue:
+
+   ```sh
+   gh pr merge PR_NUMBER --match-head-commit HEAD_SHA
+   ```
+
+   Replace `PR_NUMBER` with the pull request number and `HEAD_SHA` with the full head commit that was approved, so a later push can't enter the queue unreviewed. The queue sets the merge method, so no `--squash` is needed. Run it only after step 1: while checks are still pending, `gh pr merge` turns on auto-merge instead of queueing.
+
+Confirm that the pull request shows **Merged** once its group passes. If a commit of the group fails, the queue removes that pull request and builds the ones after it again without it.
+
+Administrators can merge outside the queue, pinned to the head they read, with `gh pr merge PR_NUMBER --squash --admin --match-head-commit HEAD_SHA`. Use it only to repair a broken `main` when the queue can't, or while the maintainers' temporary test farm stands in for the queue's runners.
 
 ### Test suites and durations
 
@@ -85,6 +113,13 @@ Link the run from the PR if the change depends on macOS validation.
 ### Delivery smoke
 
 The `delivery-smoke (linux-x64)` job builds the Linux release archive with the same steps as `release-archive`, then runs [the delivery smoke](../scripts/perf/delivery-smoke/README.md) on the archive's binary: 20 background subagents for 10 minutes against a scripted loopback model with a 65,536-token context window, which the main session fills and compacts. The job fails when a shell notice, steer, or Intercom message is lost, duplicated, or out of order, when the engine restarts, when the main session never compacts, when the engine's memory grows more than 3.5 MB a minute, or when history matching takes more than 50% of the engine's own thread. Its job summary shows each check's verdict and numbers, and the `delivery-smoke-out` artifact holds the run's records for 14 days.
+
+The nightly run also keeps its `D4` heap growth from night to night, in the Actions cache under keys that start with `delivery-smoke-heap-history-`. Once 7 nights are recorded, a night whose growth is above the larger of 150% of the median of the last 7 and that median plus 0.5 MB a minute fails, and its summary names the limit and the median. Dispatched runs neither read nor add to this history. When a change raises the heap growth on purpose, start a new history by deleting the cache entries:
+
+```sh
+gh cache list --repo bastani-inc/atomic --key delivery-smoke-heap-history- --limit 100 --json key --jq '.[].key' \
+  | xargs -r -n1 gh cache delete --repo bastani-inc/atomic
+```
 
 A check that fails on `main` because of a known bug with an open fix is listed in `EXPECTED_FAILURES` in [`checks.ts`](../scripts/perf/delivery-smoke/checks.ts). The job passes while each listed check fails, and fails when one of them passes. The change that fixes the bug removes its entry: see [Checks expected to fail](../scripts/perf/delivery-smoke/README.md#checks-expected-to-fail).
 

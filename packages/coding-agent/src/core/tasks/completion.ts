@@ -159,7 +159,12 @@ export function taskNoticeLine(
 		return {
 			status: "paused",
 			label,
-			outcome: result.cause === "quit" ? "quit · awaiting resume" : "paused · awaiting resume",
+			outcome:
+				result.cause === "quit"
+					? result.reload
+						? "quit by /reload · awaiting resume"
+						: "quit · awaiting resume"
+					: "paused · awaiting resume",
 			...facts,
 		};
 	// A shell is stopped with kill, which the agent calls as well as the user, or from /tasks: its line names neither.
@@ -535,6 +540,9 @@ export function formatTaskCompletion(
 			? cancelReasonText(result)
 			: undefined;
 	const interruptedByRestart = envelope.interruptedByRestart === true;
+	// A reload stops a command that waits for a shell-command slot before it starts.
+	const neverStartedByReload = kind === "command" && result.kind === "cancelled" && result.reload === true;
+	const quitBy = result.kind === "cancelled" && result.reload === true ? "quit by /reload" : "quit";
 	// A subagent that completed or failed keeps its session: resume continues it with a follow-up.
 	const finishedAgent = kind === "agent" && result.kind !== "cancelled" && !interruptedByRestart;
 	const status = waitingOn
@@ -547,7 +555,7 @@ export function formatTaskCompletion(
 					? "stopped by a pause"
 					: resumable
 						? result.cause === "quit"
-							? "quit · paused, awaiting resume"
+							? `${quitBy} · paused, awaiting resume`
 							: "paused · awaiting resume"
 						: kind === "agent" && result.kind === "cancelled" && result.cause === "user"
 							? "killed (non-resumable)"
@@ -571,10 +579,13 @@ export function formatTaskCompletion(
 		lines.push("Exit status: unknown (ended without an exit code)");
 	if (result.kind === "cancelled")
 		lines.push(
-			// A shell's stop on request names no one: kill stops it for the agent as well as for the user.
+			// A shell's stop on request names no one: kill stops it for the agent as well as for the user. A reload's stop
+			// names the reload, not the internal cause it settled with.
 			kind === "command" && result.cause === "user"
 				? "Stop reason: stop requested"
-				: `Stop reason: ${waitingOn ? "released" : result.cause}${stopReason === undefined ? "" : ` (${stopReason})`}`,
+				: result.reload === true && result.cause === "owner-close"
+					? "Stop reason: session reloaded"
+					: `Stop reason: ${waitingOn ? "released" : result.cause}${stopReason === undefined ? "" : ` (${stopReason})`}`,
 		);
 	if (output?.trim()) {
 		const excerpt = completionExcerpt(output, "head", kind === "command" ? omissions : undefined);
@@ -594,12 +605,14 @@ export function formatTaskCompletion(
 					: pausedUnknownKind
 						? "A pause stopped this task before it finished; the user did not stop it for good. When work resumes, redo or continue the interrupted step as needed."
 						: resumable
-							? `It was ${result.cause === "quit" ? "quit" : "paused"}, not cancelled: it is paused and stays resumable from its own session. Resume it with subagent({ action: "resume", id: "${resumeId(envelope, task)}" }), adding message to steer it, when its work is needed; otherwise leave it paused.`
-							: timedOut
-								? `Its execution timeout stopped it${result.executionTimeoutMs === undefined ? "" : ` after ${formatTimeoutSeconds(result.executionTimeoutMs)}`}, before it finished. If its result is still needed, run it again with a larger timeout, or with none so it runs until it finishes.`
-								: finishedAgent
-									? `This execution has ended. Do not restart it merely to retrieve its result. ${finishedSubagentResumeText(resumeId(envelope, task))}${intercomTarget ? ` Once resumed, it takes Intercom messages again as ${completionTitleText(intercomTarget)}.` : ""} The user can inspect retained output with /tasks.`
-									: "This execution has ended. Do not restart it merely to retrieve its result. The user can inspect retained output with /tasks.",
+							? `It was ${result.cause === "quit" ? quitBy : "paused"}, not cancelled: it is paused and stays resumable from its own session. Resume it with subagent({ action: "resume", id: "${resumeId(envelope, task)}" }), adding message to steer it, when its work is needed; otherwise leave it paused.`
+							: neverStartedByReload
+								? "/reload stopped this command while it waited for a shell-command slot, so it never ran. If its result is still needed, run the command again."
+								: timedOut
+									? `Its execution timeout stopped it${result.executionTimeoutMs === undefined ? "" : ` after ${formatTimeoutSeconds(result.executionTimeoutMs)}`}, before it finished. If its result is still needed, run it again with a larger timeout, or with none so it runs until it finishes.`
+									: finishedAgent
+										? `This execution has ended. Do not restart it merely to retrieve its result. ${finishedSubagentResumeText(resumeId(envelope, task))}${intercomTarget ? ` Once resumed, it takes Intercom messages again as ${completionTitleText(intercomTarget)}.` : ""} The user can inspect retained output with /tasks.`
+										: "This execution has ended. Do not restart it merely to retrieve its result. The user can inspect retained output with /tasks.",
 	);
 	return lines.join("\n");
 }
@@ -649,6 +662,9 @@ export interface TaskCompletionOutboxOptions {
 	/** Whether the process a saved background command names still runs, and so still runs the command. */
 	readonly launcherRuns?: (launcher: SessionOpenMarker) => Promise<boolean>;
 }
+
+/** Which notices a live flush delivers: this session's own, or those of the shells its subagents launched. */
+type LiveLane = "own" | "launched";
 
 /** A background command, by its owner and task, as this process names it. */
 function commandKey(ownerId: OwnerId, taskId: TaskId): string {
@@ -702,13 +718,14 @@ export class TaskCompletionOutbox {
 		readonly acknowledged: PromiseWithResolvers<void>;
 	}[] = [];
 	private writingAcknowledgements = false;
-	private delivery: Promise<void> | undefined;
+	/** The live flush running in each lane, this session's own notices and those of the subagents' shells. */
+	private readonly deliveries = new Map<LiveLane, Promise<void>>();
 	private restoredDelivery: Promise<void> | undefined;
 	/**
-	 * The flushes asked for while one of the same kind (restored or not) ran: it tried some notices already, so it runs
-	 * again once it ends.
+	 * The flushes asked for while one of the same kind (restored, or a live lane) ran: it tried some notices already, so
+	 * it runs again once it ends.
 	 */
-	private readonly flushAgain = new Set<boolean>();
+	private readonly flushAgain = new Set<boolean | LiveLane>();
 	/** The kinds of flush a failed write asks to run again, the timer that runs them, and the failures in a row. */
 	private readonly retrying = new Set<boolean>();
 	private retryTimer: LongTimeout | undefined;
@@ -815,15 +832,25 @@ export class TaskCompletionOutbox {
 	 * found a notice unable to go, as when the transcript waited on a call that has its result now.
 	 */
 	flush(): Promise<void> {
-		if (this.delivery !== undefined) {
-			this.flushAgain.add(false);
-			return this.delivery;
+		return Promise.all([this.flushLane("own"), this.flushLane("launched")]).then(() => {});
+	}
+
+	/**
+	 * One lane of a live flush. A subagent's shell notice goes to that subagent's session, never into this one, so it
+	 * never waits while this session admits its own notices, which can take as long as its busy chat keeps them (#7111).
+	 */
+	private flushLane(lane: LiveLane): Promise<void> {
+		const running = this.deliveries.get(lane);
+		if (running !== undefined) {
+			this.flushAgain.add(lane);
+			return running;
 		}
-		this.delivery = this.deliver(false).finally(() => {
-			this.delivery = undefined;
-			if (this.flushAgain.delete(false)) void this.flush();
+		const delivery = this.deliver(false, lane).finally(() => {
+			this.deliveries.delete(lane);
+			if (this.flushAgain.delete(lane)) void this.flushLane(lane);
 		});
-		return this.delivery;
+		this.deliveries.set(lane, delivery);
+		return delivery;
 	}
 
 	/**
@@ -958,9 +985,10 @@ export class TaskCompletionOutbox {
 
 	/**
 	 * Admit the intents ready now as one batch: those that finish together reach the model in one request, one turn. Intents
-	 * recorded while a batch is admitted form the next one; an intent whose admission failed waits for the next flush.
+	 * recorded while a batch is admitted form the next one; an intent whose admission failed waits for the next flush. A
+	 * live flush delivers one `lane`'s intents; a restored one delivers them all.
 	 */
-	private async deliver(restored: boolean): Promise<void> {
+	private async deliver(restored: boolean, lane?: LiveLane): Promise<void> {
 		const attempted = new Set<string>();
 		// For each session (a subagent's launchedBy, or undefined for this session), the record order of its first notice
 		// that waits for a later flush in this one: its later notices wait too, so each session gets its notices in the
@@ -974,10 +1002,11 @@ export class TaskCompletionOutbox {
 			// steady stream of finishes never holds back the ones already gathered.
 			for (let pass = 0; pass < GATHER_PASSES; pass++) {
 				const fresh = [...this.entries.values()].filter(
-					({ completionId }) =>
+					({ completionId, launchedBy }) =>
 						!this.saving.has(completionId) &&
 						!attempted.has(completionId) &&
-						this.restored.has(completionId) === restored,
+						this.restored.has(completionId) === restored &&
+						(lane === undefined || (launchedBy === undefined) === (lane === "own")),
 				);
 				if (fresh.length === 0) break;
 				found = true;

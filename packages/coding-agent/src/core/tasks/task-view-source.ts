@@ -16,6 +16,7 @@ import {
 import { chunkedToolResult, chunkedToolResultEntry } from "../storage/session/chunked-tool-result.js";
 import { historyPageGeneration, transcriptCursorWithin } from "../storage/session/history-pages.js";
 import { activeToolExecutionStarts, type ToolExecutionStart } from "../tool-execution-timing.ts";
+import { queuedReason } from "../tools/shell-task-status.ts";
 import { readTaskOutputTail } from "./command-output.js";
 import type { OperationId, TaskId, TaskRecord } from "./contracts.js";
 import { bindTaskClockSource } from "./live-elapsed.js";
@@ -201,6 +202,8 @@ export interface TaskCommandCatalog {
 export interface TaskDetailText {
 	readonly prompt?: string;
 	readonly output?: string;
+	/** Why a shell command still waits for a free command slot: the limit, what set it, and what starts it. */
+	readonly queued?: string;
 }
 
 /**
@@ -521,6 +524,12 @@ export function ownerTaskViewSource(store: OwnerTaskStore): TaskViewSource {
 		taskDetailText(id, signal) {
 			const task = lease(id);
 			if (!task.ok) return {};
+			// A shell command still waiting for a free command slot: why it waits is all there is to read.
+			const record = store.getTask(id);
+			if (record?.kind === "command" && record.execution.kind === "queued") {
+				const place = store.supervisor.commandSlotPlace(task.value);
+				if (place) return { queued: queuedReason(place) };
+			}
 			const source = taskTranscriptSource(task.value);
 			if (source.ok) {
 				const { session, inheritedThroughId } = source.value;

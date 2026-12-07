@@ -10,7 +10,32 @@ const PARTIAL_FINDINGS_MAX = { bytes: 32 * 1024, lines: 200 } as const;
 
 export type CancellationRecoverySource = "progress.md" | "assistant" | "none";
 
+/** A run that `pause` or `quit` stopped. */
+export type RunControlStop = "pause" | "quit";
+
+/**
+ * The abort reason an SDK session without a task host stops a subagent's run with when `pause` or `quit` asks it to.
+ * That run's signal also carries its caller's and its session's reasons, which can be any value, a `"pause"` string
+ * included, so only an instance of this marks a run-control stop there.
+ */
+export class SubagentRunControlStop extends DOMException {
+	constructor(readonly stop: RunControlStop) {
+		super(`The subagent was stopped by ${stop}.`, "AbortError");
+	}
+}
+
+/**
+ * How run control stopped a run, from its abort reason. A task host cancels a task with the cause run control gave
+ * (`"pause"` or `"quit"`), and only run control's stop marks it without one.
+ */
+export function runControlStopOf(reason: unknown, fromTaskHost: boolean): RunControlStop | undefined {
+	if (!fromTaskHost) return reason instanceof SubagentRunControlStop ? reason.stop : undefined;
+	return reason === "pause" || reason === "quit" ? reason : undefined;
+}
+
 export interface CancellationRecoveryInput {
+	/** How run control stopped it, when it did; any other cancellation leaves it out. */
+	readonly stop?: RunControlStop;
 	readonly progressPath?: string;
 	readonly assistantText?: string;
 	readonly toolCount?: number;
@@ -88,7 +113,13 @@ export async function recoverCancelledChildOutput(input: CancellationRecoveryInp
 	const progress = await readModifiedProgress(input.progressPath);
 	const assistant = lastNonEmptyText(input.assistantText);
 	const source: CancellationRecoverySource = progress ? "progress.md" : assistant ? "assistant" : "none";
-	const lines = [`Run cancelled by parent${afterLabel(input.toolCount)}.`, ""];
+	const stopped =
+		input.stop === "pause"
+			? "Paused by parent"
+			: input.stop === "quit"
+				? "Quit by parent"
+				: "Run cancelled by parent";
+	const lines = [`${stopped}${afterLabel(input.toolCount)}.`, ""];
 	if (progress) {
 		lines.push("Partial findings from progress.md:", await boundPartial(progress, input.progressArtifactPath), "");
 	} else if (assistant) {

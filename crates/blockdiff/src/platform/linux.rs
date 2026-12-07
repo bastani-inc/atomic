@@ -1047,3 +1047,157 @@ pub fn view_file_extents(path: &Path) -> Result<Vec<FileExtent>, BlockdiffError>
 		})
 		.collect())
 }
+
+#[cfg(test)]
+mod tests {
+	use super::{
+		BLOCK_SIZE, FIEMAP_EXTENT_DATA_INLINE, FIEMAP_EXTENT_DELALLOC, FIEMAP_EXTENT_LAST,
+		FIEMAP_EXTENT_SHARED, FIEMAP_EXTENT_UNWRITTEN, RawFiemapExtent, check_unsafe_fiemap_flags,
+		fs_info_from_statfs, raw_to_extents, share_extent_at_same_offset,
+	};
+	use crate::diff::Extent;
+	use crate::error::BlockdiffError;
+
+	fn shared(logical_offset: u64, physical_offset: u64, length: u64) -> Extent {
+		Extent { logical_offset, physical_offset, length, shared: true }
+	}
+
+	fn raw(fe_logical: u64, fe_physical: u64, fe_length: u64, fe_flags: u32) -> RawFiemapExtent {
+		RawFiemapExtent { fe_logical, fe_physical, fe_length, fe_flags, ..RawFiemapExtent::ZERO }
+	}
+
+	#[test]
+	fn two_files_share_an_extent_when_one_offset_maps_to_one_physical_block_in_both() {
+		// The same physical block, at the same file offset.
+		assert!(share_extent_at_same_offset(
+			&[shared(0, 4096, 8192)],
+			&[shared(0, 4096, 8192)],
+			u64::MAX
+		));
+		// Extents that start at different offsets but map offset 4096 to the same block, either way round.
+		assert!(share_extent_at_same_offset(
+			&[shared(4096, 8192, 8192)],
+			&[shared(0, 4096, 16384)],
+			u64::MAX
+		));
+		assert!(share_extent_at_same_offset(
+			&[shared(0, 4096, 16384)],
+			&[shared(4096, 8192, 8192)],
+			u64::MAX
+		));
+		// Found past a first pair of extents that don't share, whichever file's extent ends first.
+		assert!(share_extent_at_same_offset(
+			&[shared(0, 100 * 4096, 2 * 4096), shared(2 * 4096, 50 * 4096, 4096)],
+			&[shared(0, 900 * 4096, 4096), shared(4096, 101 * 4096, 4096)],
+			u64::MAX,
+		));
+		assert!(share_extent_at_same_offset(
+			&[shared(0, 900 * 4096, 4096), shared(4096, 101 * 4096, 4096)],
+			&[shared(0, 100 * 4096, 2 * 4096), shared(2 * 4096, 50 * 4096, 4096)],
+			u64::MAX,
+		));
+	}
+
+	#[test]
+	fn two_files_share_no_extent_when_the_blocks_differ_or_aren_t_marked_shared() {
+		assert!(!share_extent_at_same_offset(
+			&[shared(0, 4096, 8192)],
+			&[shared(0, 8192, 8192)],
+			u64::MAX
+		));
+		assert!(!share_extent_at_same_offset(
+			&[shared(0, 4096, 8192)],
+			&[Extent { shared: false, ..shared(0, 4096, 8192) }],
+			u64::MAX,
+		));
+		assert!(!share_extent_at_same_offset(
+			&[Extent { shared: false, ..shared(0, 4096, 8192) }],
+			&[shared(0, 4096, 8192)],
+			u64::MAX,
+		));
+		// Extents that only touch: the target ends where the base begins, and the block after the target's last
+		// would be the base's first.
+		assert!(!share_extent_at_same_offset(
+			&[shared(0, 4096, 4096)],
+			&[shared(4096, 8192, 4096)],
+			u64::MAX
+		));
+		// A physical offset so large that the block at the shared offset can't be named.
+		assert!(!share_extent_at_same_offset(
+			&[shared(0, u64::MAX - 10, 8192)],
+			&[shared(4096, 0, 8192)],
+			u64::MAX
+		));
+	}
+
+	#[test]
+	fn only_the_part_of_two_files_below_the_limit_counts() {
+		let target = [shared(0, 100 * 4096, 4096), shared(8192, 7 * 4096, 4096)];
+		let base = [shared(0, 900 * 4096, 4096), shared(8192, 7 * 4096, 4096)];
+		assert!(share_extent_at_same_offset(&target, &base, 8192 + 1));
+		assert!(!share_extent_at_same_offset(&target, &base, 8192));
+	}
+
+	#[test]
+	fn unwritten_extents_read_as_holes_and_the_shared_flag_carries_over() {
+		let extents = raw_to_extents(&[
+			raw(0, 4096, 4096, FIEMAP_EXTENT_SHARED),
+			raw(4096, 8192, 4096, FIEMAP_EXTENT_UNWRITTEN),
+			raw(8192, 12288, 4096, FIEMAP_EXTENT_UNWRITTEN | FIEMAP_EXTENT_SHARED),
+			raw(12288, 20480, 4096, FIEMAP_EXTENT_LAST),
+		]);
+		assert_eq!(
+			extents,
+			vec![
+				Extent { logical_offset: 0, physical_offset: 4096, length: 4096, shared: true },
+				Extent { logical_offset: 12288, physical_offset: 20480, length: 4096, shared: false },
+			]
+		);
+	}
+
+	#[test]
+	fn an_unsafe_extent_inside_the_file_is_refused_and_one_past_its_end_is_ignored() {
+		let delalloc = [raw(0, 0, 4096, 0), raw(4096, 0, 4096, FIEMAP_EXTENT_DELALLOC)];
+		match check_unsafe_fiemap_flags(&delalloc, 8192) {
+			Err(BlockdiffError::UnsafeFileState { offset, flag, .. }) => {
+				assert_eq!((offset, flag), (4096, "DELALLOC"));
+			},
+			other => panic!("expected a refusal, got {other:?}"),
+		}
+		assert!(
+			check_unsafe_fiemap_flags(&delalloc, 4096).is_ok(),
+			"the extent starts at the end of the file"
+		);
+		assert!(check_unsafe_fiemap_flags(&[raw(0, 0, 4096, FIEMAP_EXTENT_UNWRITTEN)], 4096).is_ok());
+		assert!(matches!(
+			check_unsafe_fiemap_flags(&[raw(0, 0, 4096, FIEMAP_EXTENT_DATA_INLINE)], 4096),
+			Err(BlockdiffError::UnsafeFileState { flag: "DATA_INLINE", .. })
+		));
+	}
+
+	#[test]
+	fn a_file_system_is_named_by_its_magic_number_and_keeps_a_block_size_of_at_least_512() {
+		fn info(magic: i64, block_size: i64) -> (&'static str, u64) {
+			let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
+			#[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+			{
+				buf.f_type = magic as _;
+				buf.f_bsize = block_size as _;
+			}
+			let fs = fs_info_from_statfs(&buf);
+			(fs.fs_type, fs.block_size)
+		}
+		// The magic numbers of linux/magic.h.
+		assert_eq!(info(0x5846_5342, 4096), ("xfs", 4096));
+		assert_eq!(info(0x9123_683E, 4096).0, "btrfs");
+		assert_eq!(info(0xEF53, 4096).0, "ext4");
+		assert_eq!(info(0x0102_1994, 4096).0, "tmpfs");
+		assert_eq!(info(0x794C_7630, 4096).0, "overlayfs");
+		assert_eq!(info(0xFE53_4D42, 4096).0, "smb2");
+		assert_eq!(info(0xFF53_4D42, 4096).0, "cifs");
+		assert_eq!(info(0x6969, 4096).0, "nfs");
+		assert_eq!(info(0x1234, 4096).0, "other");
+		assert_eq!(info(0x5846_5342, 256).1, 512);
+		assert_eq!(info(0x5846_5342, -1).1, BLOCK_SIZE);
+	}
+}

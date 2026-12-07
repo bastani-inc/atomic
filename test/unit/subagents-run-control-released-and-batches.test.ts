@@ -903,11 +903,13 @@ test(
 			unconfirmedCleanups: 0,
 			permits: 0,
 			commandStarts: 0,
+			slotClaims: 0,
 			requestedModels: processWide.requestedModels,
 			launchHeartbeats: processWide.launchHeartbeats,
 			executionTimeouts: processWide.executionTimeouts,
 			// A retained released child keeps what it waits on for its notice; an evicted one keeps nothing (#5031).
 			releases: FINISHED_TASK_RETENTION,
+			reloadStops: 0,
 			launchers: 0,
 			launchedAt: 0,
 		});

@@ -105,7 +105,8 @@ export type DeliveryFailureReasonCode =
 	/**
 	 * The message may have reached its recipient, which did not confirm it in time, or an earlier attempt of it may have:
 	 * neither delivered nor refused, so a new send could deliver it twice. Carried as `delivery_failed.outcomeUnknown`,
-	 * not as the wire `reasonCode`, which older clients validate against the codes they know.
+	 * not as the wire `reasonCode`, which older clients validate against the codes they know. It wins over any refusal
+	 * the same answer names.
 	 */
 	| "outcome_unknown";
 
@@ -492,7 +493,10 @@ export type BrokerMessage =
 			attemptId?: string;
 			/** #4997, #5101: the refusal may not be final (`route_unavailable`); older clients ignore it. */
 			routeUnavailable?: true;
-			/** The message may have reached its recipient (`outcome_unknown`); older clients ignore it. */
+			/**
+			 * The message may have reached its recipient (`outcome_unknown`), whatever refusal the frame also names. Older
+			 * clients ignore it.
+			 */
 			outcomeUnknown?: true;
 			/** #4386: the typed refusal of a reply to a released subagent; its `code` equals `reasonCode`. */
 			error?: SerializedIntercomReleasedReplyError | SerializedIntercomHostedSessionError;

@@ -164,7 +164,9 @@ describe("platform image formats", () => {
 				note: noClone,
 			},
 		);
-		assert.equal(supportsTurnEndSnapshots("win32", createDefaultMountController("win32")).supported, false);
+		// The built-in Windows controller copies a mounted image through a shadow copy and the macOS one through a clone;
+		// a worktree's own check decides.
+		assert.equal(supportsTurnEndSnapshots("win32", createDefaultMountController("win32")).supported, true);
 		assert.equal(supportsTurnEndSnapshots("darwin", createDefaultMountController("darwin")).supported, true);
 		assert.equal(supportsTurnEndSnapshots("darwin", createDefaultMountController("linux"), quick).supported, true);
 		assert.deepEqual(supportsTurnEndSnapshots(), supportsTurnEndSnapshots(process.platform));
@@ -1086,6 +1088,8 @@ describe("quiescing an image for a save", () => {
 		);
 	});
 
+	// A controller that copies the image itself (Atomic's Windows controller, through a shadow copy) needs no quick copy
+	// of the image folder: see snapshot-windows-shadow-copy.test.ts.
 	test("refuses to pause a mounted worktree whose image folder cannot make a quick copy", async () => {
 		const { context, calls } = setup();
 		const probe = await probeQuickImageCopy(dirname(context.imagePath));
@@ -1105,12 +1109,18 @@ describe("quiescing an image for a save", () => {
 		assert.deepEqual(calls, []);
 	});
 
-	test("a controller that can only clone detaches to save where its image folder can't clone", async () => {
+	test("the macOS controller can't clone where its image folder can't, so the save detaches the worktree", async () => {
 		const { context, calls } = setup();
-		if ((await probeQuickImageCopy(dirname(context.imagePath))).supported) return;
+		const probe = await probeQuickImageCopy(dirname(context.imagePath));
+		if (probe.supported) return;
+		const cantClone = (error: unknown) =>
+			isSnapshotError(error) &&
+			error.code === "no-quick-copy" &&
+			error.message === noQuickCopyError(probe, "darwin").message;
+		await assert.rejects(createDefaultMountController("darwin").checkpoint!(context), cantClone);
 		mkdirSync(context.mountPoint);
 		const result = await withQuiescedImage(
-			recorder(calls, { checkpoint: true, release: true }),
+			recorder(calls, { checkpoint: true, release: true, checkpointError: noQuickCopyError(probe, "darwin") }),
 			context,
 			{ releaseMount: false, keepMountedAfterSave: true },
 			async (target) => {
@@ -1119,12 +1129,16 @@ describe("quiescing an image for a save", () => {
 			},
 		);
 		assert.equal(result.value, "saved");
-		assert.deepEqual(calls, [["unmount"], ["diff", { path: context.imagePath }], ["mount", undefined]]);
+		assert.deepEqual(calls, [
+			["checkpoint", "chain-a", 5, "base-a"],
+			["unmount"],
+			["diff", { path: context.imagePath }],
+			["mount", undefined],
+		]);
 	});
 
 	test("a save that keeps the worktree mounted diffs the controller's clone and never detaches it", async () => {
 		const { context, calls } = setup();
-		if (!(await probeQuickImageCopy(dirname(context.imagePath))).supported) return;
 		const controller = recorder(calls, {
 			checkpoint: true,
 			release: true,
@@ -1151,7 +1165,6 @@ describe("quiescing an image for a save", () => {
 
 	test("when the clone fails, a save that may detach saves the detached image, and any other save fails", async () => {
 		const { context, calls } = setup();
-		if (!(await probeQuickImageCopy(dirname(context.imagePath))).supported) return;
 		mkdirSync(context.mountPoint);
 		const cloneFails = {
 			checkpoint: true,

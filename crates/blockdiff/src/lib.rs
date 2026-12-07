@@ -312,6 +312,19 @@ mod tests {
 
 	use super::*;
 
+	#[cfg(unix)]
+	#[test]
+	fn a_descriptor_that_isn_t_open_can_t_be_taken_as_the_target() {
+		// Far above any descriptor this test process has open.
+		let err = dup_target_fd(987_654).unwrap_err();
+		assert_eq!(err.code(), "IO");
+		assert!(
+			err.to_string().starts_with("Failed to duplicate target file descriptor 987654"),
+			"{err}"
+		);
+		assert_eq!(dup_target_fd(-1).unwrap_err().code(), "INVALID_INPUT");
+	}
+
 	fn temp_test_dir(name: &str) -> PathBuf {
 		let dir = std::env::temp_dir().join(format!(
 			"atomic-blockdiff-unit-{name}-{}-{:x}",

@@ -8,6 +8,7 @@ import type {
 	ProviderHeaders,
 	Usage,
 } from "../types.ts";
+import { formatDurationText } from "../utils/durations/text.ts";
 import { headersToRecord, providerHeadersToRecord } from "../utils/headers.ts";
 import { type ClientIdentity, getIdentityHeaders } from "../utils/identity.ts";
 import { ProviderRetryTransport, retryProviderRequest } from "../utils/provider-retry.ts";
@@ -32,7 +33,7 @@ function httpError(label: string, response: Response, body: string): ClassifierH
 }
 
 function timeoutError(timeoutMs: number): ClassifierHttpError {
-	const error = new Error(`Request timed out after ${timeoutMs}ms`) as ClassifierHttpError;
+	const error = new Error(`Request timed out after ${formatDurationText(timeoutMs)}`) as ClassifierHttpError;
 	error.name = "TimeoutError";
 	error.status = undefined;
 	error.headers = undefined;

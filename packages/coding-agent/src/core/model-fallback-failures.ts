@@ -16,6 +16,7 @@ import {
 	getTlsCertificateRefusal,
 } from "@bastani/atomic-ai";
 import { isProviderQuotaExhaustionText, responsesErrorKind } from "@bastani/atomic-ai/utils/responses-errors/codes";
+import { STREAM_DEADLINE_ERROR_CODE } from "@bastani/atomic-ai/utils/stream-deadline-failure/diagnostic";
 import { isExtensionStartupFailure } from "./extension-startup-failure.ts";
 
 const RETRYABLE_MODEL_FAILURE_PATTERNS: readonly RegExp[] = [
@@ -358,6 +359,7 @@ function kindFromCode(code: string | number | undefined): ModelFallbackFailureKi
 		case "err_http2_stream_error":
 		case "err_http2_stream_cancel":
 		case "und_err_socket":
+		case STREAM_DEADLINE_ERROR_CODE:
 			return "transport_error";
 		case "rate_limit":
 		case "rate_limit_error":

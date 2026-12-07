@@ -241,6 +241,8 @@ interface StorageSurface {
 	readonly savesIt?: string;
 	/** How to turn snapshots off on that same surface. */
 	readonly turnOff: string;
+	/** Where a storage URL set on that surface came from, as the person would recognize it. */
+	readonly storageFrom: string;
 }
 
 const SETTINGS_SURFACE: StorageSurface = {
@@ -248,6 +250,7 @@ const SETTINGS_SURFACE: StorageSurface = {
 	setStorage: "`atomic snapshots on --storage <url>`",
 	savesIt: "as snapshots.storage in settings.json",
 	turnOff: "`atomic snapshots off`",
+	storageFrom: "snapshots.storage in settings.json",
 };
 
 const STORAGE_SURFACES: Readonly<Record<SnapshotConfigSource, StorageSurface>> = {
@@ -258,28 +261,50 @@ const STORAGE_SURFACES: Readonly<Record<SnapshotConfigSource, StorageSurface>> =
 		setStorage: "`atomic snapshots on --project --storage <url>`",
 		savesIt: "as snapshots.storage in the project's .atomic/settings.json",
 		turnOff: "`atomic snapshots off --project`",
+		storageFrom: "snapshots.storage in the project's .atomic/settings.json",
 	},
 	env: {
 		turnedOnBy: "by ATOMIC_SNAPSHOTS",
 		setStorage: "ATOMIC_SNAPSHOTS_STORAGE=<url>",
 		turnOff: "unset ATOMIC_SNAPSHOTS",
+		storageFrom: "ATOMIC_SNAPSHOTS_STORAGE",
 	},
 	cli: {
 		turnedOnBy: "by --snapshots",
 		setStorage: "--snapshots-storage <url>",
 		turnOff: "leave out --snapshots",
+		storageFrom: "--snapshots-storage",
 	},
 	sdk: {
 		turnedOnBy: "by the SDK option snapshots.on",
 		setStorage: "the SDK option snapshots.storage",
 		turnOff: "pass snapshots.on: false",
+		storageFrom: "the SDK option snapshots.storage",
 	},
 	rpc: {
 		turnedOnBy: "by the RPC command set_snapshots",
 		setStorage: "the RPC command set_snapshots",
 		turnOff: "send set_snapshots with on: false",
+		storageFrom: "the RPC command set_snapshots",
 	},
 };
+
+/**
+ * A storage setting that can't be used (an unsupported URL, or a credential in it) while snapshots are on: like the
+ * missing-storage error, it says who turned snapshots on, where the URL came from, and how to turn snapshots off.
+ */
+export function storageUnusableError(error: SnapshotConfigError, onSource: SnapshotConfigSource): SnapshotConfigError {
+	const on = STORAGE_SURFACES[onSource];
+	return new SnapshotConfigError({
+		code: error.code,
+		source: error.source,
+		field: error.field,
+		summary: `Snapshots are turned on ${on.turnedOnBy}, but the snapshot storage from ${STORAGE_SURFACES[error.source].storageFrom} can't be used, so no snapshots are being saved: ${error.summary}`,
+		// The hint can end with a link, so the turn-off sentence goes first.
+		hint: `To turn snapshots off instead: ${on.turnOff}. ${error.hint}`,
+		cause: error,
+	});
+}
 
 /** Every way to set storage, as the list after the lead fix names it. */
 const EVERY_STORAGE_SURFACE: readonly { readonly setStorage: string; readonly listed: string }[] = [

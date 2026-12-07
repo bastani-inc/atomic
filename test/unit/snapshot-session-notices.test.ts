@@ -139,7 +139,8 @@ describe("worktree snapshots never stop a session from opening, and say each pro
 		assert.ok(opened?.type === "snapshot_restored");
 		assert.equal(
 			opened.notice,
-			`The worktree snapshot was not restored, and the conversation continues with the files as they are: ${snapshotRestore.error?.message}`,
+			// This folder was never a snapshot worktree, so there was nothing to restore.
+			`Atomic couldn't open this session's snapshots, and this folder isn't a snapshot worktree, so there was nothing to restore and nothing here is saved; the conversation continues with the files as they are. ${snapshotRestore.error?.message}`,
 		);
 		assert.deepEqual(hostNoticeForEvent(opened, undefined), { level: "warning", text: `Warning: ${opened.notice}` });
 	});

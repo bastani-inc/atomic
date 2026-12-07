@@ -1,0 +1,7 @@
+### Breaking Changes
+
+- `session.reload()` keeps the session's task owner instead of closing it and opening a new one. Background shells keep running, and their task IDs keep working with `wait`, `kill`, and the reloaded generation's `ctx.getAgentTaskHost()`, where they used to answer `UnknownTask`. A task owner an extension got before the reload refuses every use after it, as the rest of its old context does. Running subagents are quit, so they stay resumable, instead of cancelled. A shell command still queued for a slot settles as `{ kind: "cancelled", cause: "owner-close", reload: true }`, and a launch while the reload runs is refused with the code `SessionReloading`. If your code reloads a session to stop its background work, call `kill` or `cancelTask()` on those tasks, or dispose the session ([#7283](https://github.com/bastani-inc/atomic/pull/7283))
+
+### Changed
+
+- `/reload` keeps background shells running: `wait` and `kill` take the task IDs they had before the reload, and their completion notices arrive after it. A shell command still queued for a slot is stopped before it starts, and its notice says to run it again. Running subagents are quit, so they stay resumable, and each one's notice names its `subagent({ action: "resume", id })` call. `/reload` used to stop every background shell and cancel every subagent without saying so ([#7283](https://github.com/bastani-inc/atomic/pull/7283))

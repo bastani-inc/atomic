@@ -850,6 +850,16 @@ export interface SessionFilterSql {
 	readonly state: string;
 }
 
+/** What {@link SqlSessionSearchIndex.extend} also takes, beyond what every store's index takes. */
+export interface SqlSearchExtendOptions extends SessionSearchExtendOptions {
+	/**
+	 * After the merges the write owes for the text it adds, go on merging the index's older segments while there are
+	 * any to merge, in transactions of their own (true when absent). Indexing what a session just saved passes false:
+	 * on a large index those merges write megabytes after every save.
+	 */
+	readonly mergeBacklog?: boolean;
+}
+
 export class SqlSessionSearchIndex implements SessionSearchIndex {
 	private readonly database: SqliteDatabase;
 	private readonly dialect: StorageDialect;
@@ -1267,7 +1277,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 		afterSeq: number,
 		throughSeq: number,
 		texts: readonly SessionSearchText[],
-		options?: SessionSearchExtendOptions,
+		options?: SqlSearchExtendOptions,
 	): Promise<boolean> {
 		if (throughSeq >= SEQ_SPACE || throughSeq < afterSeq) return false;
 		options?.signal?.throwIfAborted();
@@ -1338,7 +1348,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 				return updated.changes === 1;
 			});
 			this.notePendingChars(totalChars);
-			if (extended && backlog) await this.mergeBacklog(options?.signal, owed - MERGE_STEPS_PER_TRANSACTION);
+			if (extended && backlog) await this.mergeBacklog(options, owed - MERGE_STEPS_PER_TRANSACTION);
 			return extended;
 		}
 		const started = await this.writeTransaction(sessionId, async (tx) => {
@@ -1410,7 +1420,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 			}, txOptions);
 			if (!written) return false;
 			this.notePendingChars(batchChars);
-			if (backlog) await this.mergeBacklog(options?.signal, owed - steps);
+			if (backlog) await this.mergeBacklog(options, owed - steps);
 			start = end;
 			await yieldTurn();
 		}
@@ -1463,11 +1473,15 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 	}
 
 	/**
-	 * Runs the merge steps a write still owes, `owed`, then up to {@link MAX_MERGE_BACKLOG_WRITES} rounds more while every
-	 * step finds work, each in a short transaction of its own; it stops as soon as a step finds nothing to merge.
+	 * Runs the merge steps a write still owes, `owed`, then, unless `options.mergeBacklog` is false, up to
+	 * {@link MAX_MERGE_BACKLOG_WRITES} rounds more while every step finds work, each in a short transaction of its own;
+	 * it stops as soon as a step finds nothing to merge.
 	 */
-	private async mergeBacklog(signal?: AbortSignal, owed = 0): Promise<void> {
-		let rounds = Math.ceil(Math.max(0, owed) / MERGE_STEPS_PER_TRANSACTION) + MAX_MERGE_BACKLOG_WRITES;
+	private async mergeBacklog(options: SqlSearchExtendOptions | undefined, owed: number): Promise<void> {
+		const signal = options?.signal;
+		let rounds =
+			Math.ceil(Math.max(0, owed) / MERGE_STEPS_PER_TRANSACTION) +
+			(options?.mergeBacklog === false ? 0 : MAX_MERGE_BACKLOG_WRITES);
 		for (let left = Math.max(0, owed); rounds > 0; rounds--) {
 			await yieldTurn();
 			const steps = left > 0 ? Math.min(left, MERGE_STEPS_PER_TRANSACTION) : MERGE_STEPS_PER_WRITE;

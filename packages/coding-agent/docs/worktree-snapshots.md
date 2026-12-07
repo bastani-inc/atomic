@@ -77,6 +77,8 @@ In the following copy-paste examples, replace `ACCOUNT_NAME` with your Azure sto
          --storage az://ACCOUNT_NAME/atomic-snapshots/team-a
        ```
 
+       Confirm that it prints `Snapshots turned on in global settings (storage: URL).` If it prints `Saved snapshots on` instead, an environment variable such as `ATOMIC_SNAPSHOTS=0`, or the project's settings, keeps your setting from applying here; the same line names which one and how to use your setting.
+
     2. Check the storage, and check that this machine can mount worktree images:
 
        ```bash
@@ -189,7 +191,7 @@ Save the worktree at any quiet point (when no agent turn is running):
      ```
 
    - **Linux (non-reflink image folder: ext4, XFS `reflink=0`, tmpfs):** Run `atomic snapshots save` from outside (`--worktree DIR`) or inside the worktree. When nothing uses the worktree, Atomic detaches the image, saves, and mounts it again. When your shell or another program is inside, Atomic pauses the worktree for at most 10 seconds to copy its image and saves from the copy; if the copy can't finish in time or lacks room, `save` fails with `busy` naming blocking programs as `name (pid N)` and printing `cd PARENT_DIR && atomic snapshots save ... --worktree WORKTREE_DIR`.
-   - **Windows:** Run `atomic snapshots save` from a PowerShell prompt inside the worktree (succeeds when no other program holds a file or folder handle inside it), or from outside with `--worktree WORKTREE_DIR` (for example `C:\Users\USERNAME\work\REPO_NAME`). If another program (`cmd.exe`, Git Bash, an editor, a dev server, or a watcher) holds the worktree open, `save` refuses with `busy` without detaching: programs holding open files or running from inside the worktree are named as `name (pid N)`, while a shell, editor, or watcher holding only a folder handle can't be enumerated by Windows Restart Manager, so the error prints a hint naming those common causes instead. Close them and run from outside, or pass `--force` to detach anyway.
+   - **Windows:** From an Administrator shell, `atomic snapshots save` doesn't detach the worktree: Atomic flushes it, takes a shadow copy (Volume Shadow Copy) of the drive that holds its image, saves from that copy and deletes it, so programs keep working in the worktree, with files open or a shell inside it. That needs Atomic to run elevated, the Volume Shadow Copy service not to be disabled, and the image on a local NTFS, ReFS or Dev Drive volume with a drive letter. Otherwise the save detaches the worktree as before, and a refusal says why it couldn't use a shadow copy: run `atomic snapshots save` from a PowerShell prompt inside the worktree (succeeds when no other program holds a file or folder handle inside it), or from outside with `--worktree WORKTREE_DIR` (for example `C:\Users\USERNAME\work\REPO_NAME`). If another program (`cmd.exe`, Git Bash, an editor, a dev server, or a watcher) holds the worktree open, `save` refuses with `busy` without detaching: programs holding open files or running from inside the worktree are named as `name (pid N)`, while a shell, editor, or watcher holding only a folder handle can't be enumerated by Windows Restart Manager, so the error prints a hint naming those common causes instead. Close them and run from outside, or pass `--force` to detach anyway.
    - **macOS (image folder on APFS, such as the startup disk):** Run inside the worktree, or from outside with `--worktree WORKTREE_DIR`. Atomic clones the mounted image and saves from the clone, so shells, editors, and dev servers inside the worktree keep running (see [Turn-end saves on macOS](#macos-turn-end-saves)):
 
      ```bash
@@ -212,7 +214,13 @@ Save the worktree at any quiet point (when no agent turn is running):
    saved snap-01j... on chain chain-7c3f... generation 1 (metadata-only), 4.2 KiB uploaded; restore elsewhere with: atomic snapshots restore --chain chain-7c3f... --into <empty-folder>
    ```
 
-   If no file changed since the last save, `save` returns `unchanged: true` with zero bytes uploaded and the same generation, without pausing or detaching the worktree.
+   If no file changed since the last save, `save` uploads nothing, keeps the same generation, and doesn't pause or detach the worktree. It prints:
+
+   ```text
+   Nothing changed since generation 2 on chain CHAIN_ID; nothing uploaded. Restore elsewhere with: atomic snapshots restore --chain CHAIN_ID --into <empty-folder>
+   ```
+
+   With `--json`, and in the SDK's save report, that's `unchanged: true` with zero bytes uploaded.
 
 2. Inspect status, storage connectivity, or session snapshot timings:
 
@@ -228,6 +236,7 @@ Save the worktree at any quiet point (when no agent turn is running):
 
 - **Extension shutdown hooks:** If that save detaches the worktree and Atomic can't confirm that it's mounted again afterward, Atomic skips the shutdown hooks of extensions you added, so the files they write don't land in the folder under the worktree. Atomic's own extensions still run their hooks. Atomic prints what failed and the command that mounts the worktree again (`cd PARENT_DIR && atomic snapshots restore --chain CHAIN --into WORKTREE_DIR`), and keeps a line in the session that names the skipped extensions. If the worktree is mounted again before those hooks run, they run as usual. If Atomic can't tell whether the worktree is mounted (a custom mount controller that doesn't report it), it skips those hooks too, even when the session ends before anything was detached.
 - **Linux:** Trims free space (`fstrim`) before detaching or copying (and before any save when deleted files take 256 MiB or more, so deleting a large file after `image-too-large` lets the next save succeed). When `snapshots.imageDir` can't make a quick copy, Atomic detaches the worktree for the save and mounts it again; if your shell or another program is inside, it pauses the worktree for at most 10 seconds to copy the image, resumes it, and saves from the copy.
+- **macOS, and Windows without a shadow copy:** (With one, the save that ends a session doesn't detach the worktree at all.) Detaches even while Atomic, the processes that started it (your shell and any launcher in between), and processes it started are inside the worktree, then prints the command to re-enter the folder (`cd 'WORKTREE_DIR'`, or PowerShell `Set-Location -LiteralPath 'WORKTREE_DIR'` on Windows). Any other program holding the worktree still stops the save with `busy`. On Windows, a program that only has a folder in the worktree open, as its current folder or to watch it, isn't named when the save can't detach the worktree; Atomic then says that an extension running in Atomic, with its process ID, may be watching a folder there. Every command Atomic prints on Windows is a PowerShell command that works in Windows PowerShell 5.1 and PowerShell 7.
 - **macOS with the image folder on APFS:** Saves from a clone of the mounted image, so nothing is detached and nothing is skipped. Only if the clone or its diff fails does the save detach the worktree, as the next item describes.
 - **macOS without clones, and Windows:** Detaches even while Atomic, the processes that started it (your shell and any launcher in between), and processes it started are inside the worktree, then prints the command to re-enter the folder (`cd 'WORKTREE_DIR'`, or PowerShell `Set-Location -LiteralPath 'WORKTREE_DIR'` on Windows). Any other program holding the worktree still stops the save with `busy`. On Windows, a program that only has a folder in the worktree open, as its current folder or to watch it, isn't named when the save can't detach the worktree; Atomic then says that an extension running in Atomic, with its process ID, may be watching a folder there. Every command Atomic prints on Windows is a PowerShell command that works in Windows PowerShell 5.1 and PowerShell 7.
 
@@ -316,13 +325,13 @@ The following table summarizes snapshot support across operating systems. For fu
 | --- | --- | --- | --- | --- | --- |
 | **Linux with reflink** (XFS `reflink=1`, btrfs, or overlayfs on XFS `reflink=1`) | `xfs-raw` (`.img`) | `metadata-only` | Root (`sudo -n`) or `snapshots.mountHelper` | **On** | Brief freeze and reflink copy (guard process guarantees unfreeze on crash); never pauses across diff or upload. |
 | **Linux without reflink** (ext4, XFS `reflink=0`, tmpfs) | `xfs-raw` (`.img`) | `content` | Root (`sudo -n`) or `snapshots.mountHelper` | **Off** | Saves on `/quit`, end of `atomic -p`, close, or `save`. Detaches and remounts, or pauses up to 10 s to copy if busy. |
-| **Windows** (local NTFS, ReFS, Dev Drive) | `vhdx-ntfs` (`.vhdx`) | `content` | Administrator shell or `snapshots.mountHelper` | **Off** | Saves on `/quit`, end of `atomic -p`, close, or `save`. PowerShell inside worktree succeeds when no other program holds handles; other holders refuse with `busy`. On a Dev Drive or ReFS volume the worktree is mounted again right after a block clone of its image, before the diff; on NTFS it stays detached until the diff ends. |
+| **Windows** (local NTFS, ReFS, Dev Drive) | `vhdx-ntfs` (`.vhdx`) | `content` | Administrator shell or `snapshots.mountHelper` | **On** when elevated with the Volume Shadow Copy service available; otherwise **Off** | Saves from a shadow copy of the image's drive without detaching, so programs keep working. Without one, detaches: PowerShell inside the worktree succeeds when no other program holds handles; other holders refuse with `busy`. On a Dev Drive or ReFS volume the worktree is mounted again right after a block clone of its image, before the diff; on NTFS it stays detached until the diff ends. |
 | **macOS with APFS** (image folder on an APFS volume, such as the startup disk) | `apfs-sparseimage` (`.sparseimage`) | `metadata-only` | Unprivileged (`hdiutil`) | **On** | Clones the mounted image and diffs the clone; never detaches the worktree. See [Turn-end saves on macOS](#macos-turn-end-saves). |
 | **macOS without APFS** (image folder on HFS+) | `apfs-sparseimage` (`.sparseimage`) | `content` | Unprivileged (`hdiutil`) | **Off** | Saves on `/quit`, end of `atomic -p`, close, or `save`. Run `save` from outside the worktree (shells inside refuse with `busy`). |
 
-Automatic turn-end saves don't run on Windows, on Linux without reflink, or on macOS when the image folder isn't on APFS: on those systems, snapshots save automatically at session end (`/quit` or the end of `atomic -p`), on session release or close, or whenever you run `atomic snapshots save --worktree DIR`.
+Automatic turn-end saves don't run on Windows without a shadow copy (Atomic not elevated, or the Volume Shadow Copy service disabled), on Linux without reflink, or on macOS when the image folder isn't on APFS: on those systems, snapshots save automatically at session end (`/quit` or the end of `atomic -p`), on session release or close, or whenever you run `atomic snapshots save --worktree DIR`.
 
-Where automatic turn-end saves are on (Linux with reflink, macOS with the image folder on APFS, or a host `checkpoint` helper), Atomic saves after each turn that calls a file-writing tool (`bash`, `edit`, `write`, `powershell`, or an extension tool marked `writesFiles`) and after each reply that calls no tool, so files you change from your own shell between prompts are saved at the end of the next reply. A save decides from the worktree's files whether anything changed since the last save; if nothing did, it uploads nothing and makes no new generation. A reply that calls no tool isn't saved again when an earlier turn of the same reply already saved, so a program that turn started in the background (a dev server or a long build) can still be writing after that save: its writes are saved by the next save, or run `atomic snapshots save` to save them right away.
+Where automatic turn-end saves are on (Linux with reflink, macOS with the image folder on APFS, Windows with a shadow copy, or a host `checkpoint` helper), Atomic saves after each turn that calls a file-writing tool (`bash`, `edit`, `write`, `powershell`, or an extension tool marked `writesFiles`) and after each reply that calls no tool, so files you change from your own shell between prompts are saved at the end of the next reply. A save decides from the worktree's files whether anything changed since the last save; if nothing did, it uploads nothing and makes no new generation. A reply that calls no tool isn't saved again when an earlier turn of the same reply already saved, so a program that turn started in the background (a dev server or a long build) can still be writing after that save: its writes are saved by the next save, or run `atomic snapshots save` to save them right away.
 
 To check which engine, image format, and turn-end mode Atomic selects for your directory, run the following command:
 
@@ -381,19 +390,28 @@ Follow these steps to use worktree snapshots inside a Docker or Podman container
 
    If the container can't have either, set `snapshots.mountHelper` to a helper on the host that mounts the images (see [Mount controller and mount-helper protocol](/worktree-snapshots/reference#mount-controller-and-mount-helper-protocol)).
 
-3. For a VS Code dev container, put the same in `.devcontainer/devcontainer.json`:
+3. For a VS Code dev container, put the same in `.devcontainer/devcontainer.json`. This one also adds Node.js and installs Atomic, since the base image has neither:
 
    ```json
    {
      "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+     "features": { "ghcr.io/devcontainers/features/node:1": { "version": "24" } },
      "runArgs": ["--privileged"],
-     "postCreateCommand": "sudo apt-get update && sudo apt-get install -y xfsprogs"
+     "postCreateCommand": "sudo apt-get update && sudo apt-get install -y xfsprogs && npm install -g @bastani/atomic"
    }
    ```
 
-4. Inside the container, run `atomic snapshots status --check`. Confirm that it prints `Mount check: ok` and `Check: ok`.
+4. Inside the container, check that Atomic is 0.11.0 or later, which worktree snapshots need:
 
-Without access to loop devices, the check fails and says why, for example `Mount check: failed (12 ms) - Linux disk-image snapshots mount the worktree from a disk image, which needs a loop device (/dev/loop-control) and the CAP_SYS_ADMIN capability; …`, followed by the exact flags from the preceding steps. It says so too when the container has `/dev/loop-control` but not the loop devices, or when its AppArmor profile blocks mounts; `init`, `restore`, and the other commands that mount refuse with `privileges` and the same flags. Without `xfsprogs`, the check names the missing programs and the command that installs them on the container's distribution.
+   ```bash
+   atomic --version
+   ```
+
+   If it prints an earlier version, update it with `npm install -g @bastani/atomic@latest`.
+
+5. Run `atomic snapshots status --check`. Confirm that it prints `Mount check: ok` and `Check: ok`.
+
+Without access to loop devices, the check fails and says why, for example `Mount check: failed (12 ms) - Linux disk-image snapshots mount the worktree from a disk image, which needs a loop device (/dev/loop-control) and the CAP_SYS_ADMIN capability; …`, followed by the exact flags from the preceding steps. It says so too when the container has `/dev/loop-control` but not the loop devices, or when its AppArmor profile blocks mounts; `init`, `restore`, and the other commands that mount refuse with `privileges` and the same flags. When the container has loop devices but the host uses every one of them, it says that instead, and to pass the host's next free one, which `sudo losetup -f` on the host prints. Without `xfsprogs`, the check names the missing programs and the command that installs them on the container's distribution.
 
 ### Who can change the snapshot state folders {#state-folder-security}
 

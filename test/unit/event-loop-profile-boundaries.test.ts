@@ -14,6 +14,7 @@ import {
 const ROOT = resolve(moduleDir(import.meta.url), "../..");
 const FIXTURE = join(ROOT, "test/fixtures/event-loop-profile-boundaries.ts");
 const ROTATION_PRELOAD = join(ROOT, "test/fixtures/event-loop-profile-rotation-preload.cjs");
+const LATE_START_PRELOAD = join(ROOT, "test/fixtures/event-loop-profile-late-start-preload.cjs");
 /** Load a real monitor, run both stalls, then allow its summaries to flush. */
 const PROFILE_BOUNDARY_CHILD_TIMEOUT_MS = 20_000;
 const BLOCK_THRESHOLD_MS = 200;
@@ -22,13 +23,14 @@ const RUNTIMES = [
 	{ name: "Bun", command: () => [bunExecutable()] },
 ];
 
-function runChild(runtime: (typeof RUNTIMES)[number], mode: string): EventLoopRecord[] {
+function runChild(runtime: (typeof RUNTIMES)[number], mode: string, preload?: string): EventLoopRecord[] {
 	const root = makeTempDirectory("event-loop-phase-boundary-");
 	const log = join(root, "blocks.jsonl");
 	try {
 		const command = [
 			...runtime.command(),
 			...(mode === "rotation" ? ["--require", ROTATION_PRELOAD] : []),
+			...(preload === undefined ? [] : ["--require", preload]),
 			FIXTURE,
 			mode,
 		];
@@ -74,6 +76,32 @@ for (const runtime of RUNTIMES) {
 			);
 		});
 	}
+
+	// On macOS the profiler's clock and process.hrtime drift apart while the machine sleeps, and a monitor there that
+	// finds them apart keeps the start alignment, which a late start still moves (#6583).
+	if (runtime.name === "Node" && process.platform !== "darwin")
+		test("the profiler on Node keeps both stalls apart across a phase boundary when the profiler starts late", () => {
+			const records = runChild(runtime, "phase", LATE_START_PRELOAD);
+			const blocks = records.filter((record) => record.type === "block");
+			const counting = (name: string) =>
+				blocks.map((block) => block.hotFrames.find((entry) => entry.frame.startsWith(`${name} `))?.count ?? 0);
+			const startup = counting("holdStartupPhase");
+			const session = counting("holdSessionPhase");
+			// Each stall's block is the one most of its samples are in.
+			const startupBlock = startup.indexOf(Math.max(...startup));
+			const sessionBlock = session.indexOf(Math.max(...session));
+			assert.notEqual(startupBlock, sessionBlock, JSON.stringify(records));
+			assert.equal(
+				session[startupBlock],
+				0,
+				`the startup stall's block holds no session samples: ${JSON.stringify(records)}`,
+			);
+			assert.equal(
+				startup[sessionBlock],
+				0,
+				`the session stall's block holds no startup samples: ${JSON.stringify(records)}`,
+			);
+		});
 
 	test(`the profiler on ${runtime.name} keeps a rotation's unobserved stall samples for the next heartbeat (#5544)`, () => {
 		const records = runChild(runtime, "rotation");

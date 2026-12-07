@@ -1138,6 +1138,7 @@ export class TaskInspector implements Component {
 		if (!current()) return;
 		if (own.prompt !== undefined) this.detailContent.prompt = own.prompt;
 		if (own.output !== undefined) this.detailContent.output = own.output;
+		if (own.queued !== undefined) this.detailContent.queued = own.queued;
 		if (task.kind === "command") {
 			try {
 				const count = BigInt(task.output.byteCount);

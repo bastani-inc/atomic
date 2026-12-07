@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { isProxy } from "node:util/types";
-import type { Component } from "@bastani/atomic-tui";
+import { type Component, getCapabilities } from "@bastani/atomic-tui";
 import { registerKittyImageLines } from "@bastani/atomic-tui/dist/kitty-image-lines/index.js";
 import type { CustomMessage } from "../../core/messages.ts";
 import { savedReadLines } from "../../core/storage/session/saved-read-summary.js";
@@ -15,6 +15,7 @@ import {
 	type ToolGroupHead,
 	toolGroupRoleKey,
 } from "../interactive/components/tool-group-tracker.ts";
+import { registerImageHold, ToolImageHold } from "../interactive/components/tool-image-hold.ts";
 import { type RowRange, rowsFrom, sameRows } from "../interactive/components/transcript-block-clicks.ts";
 import type { IsolatedInteractiveRuntime } from "./isolated-runtime.js";
 import type { InteractiveEngineCommand, InteractiveEngineMessage, JsonObject, JsonValue } from "./protocol.ts";
@@ -379,6 +380,7 @@ export class RemoteToolExecutionComponent extends RemoteRenderer {
 	private showImages: boolean;
 	private imageWidthCells: number;
 	private outputPad: number;
+	private readonly imageHold = new ToolImageHold(() => this.changed());
 
 	constructor(
 		toolName: string,
@@ -403,6 +405,7 @@ export class RemoteToolExecutionComponent extends RemoteRenderer {
 		this.showImages = options.showImages ?? true;
 		this.imageWidthCells = options.imageWidthCells ?? 60;
 		this.outputPad = options.outputPad ?? 1;
+		registerImageHold(this, this.imageHold);
 	}
 
 	setOutputPad(outputPad: number): void {
@@ -427,7 +430,16 @@ export class RemoteToolExecutionComponent extends RemoteRenderer {
 	setGroupRole(role: ToolGroupRole): void {
 		if (sameToolGroupRole(this.groupRole, role)) return;
 		this.groupRole = role;
+		this.imageHold.setRole(role);
 		this.changed();
+	}
+	override setExpanded(expanded: boolean): void {
+		super.setExpanded(expanded);
+		this.imageHold.setRowExpanded(expanded);
+	}
+	override dispose(): void {
+		this.imageHold.dispose();
+		super.dispose();
 	}
 	/** The first call of the group this call is folded into, which stands for it while both have one expansion. */
 	setGroupHead(head: ToolGroupHead | undefined): void {
@@ -439,7 +451,7 @@ export class RemoteToolExecutionComponent extends RemoteRenderer {
 	}
 	/** The place in its group the engine draws this call at: on its own while it is drawn apart from its group. */
 	private drawnGroupRole(): ToolGroupRole {
-		return this.requestedApart ? { kind: "standalone" } : this.groupRole;
+		return this.requestedApart ? { kind: "standalone" } : this.imageHold.drawnRole();
 	}
 	override render(width: number): string[] {
 		const apart = this.drawsApart();
@@ -447,18 +459,19 @@ export class RemoteToolExecutionComponent extends RemoteRenderer {
 			this.requestedApart = apart;
 			this.invalidate();
 		}
-		if (!this.expanded && this.groupRole.kind === "hidden" && !apart) return [];
+		if (!this.expanded && this.imageHold.drawnRole().kind === "hidden" && !apart) return [];
 		return super.render(width);
 	}
 	override renderOffscreen(width: number): string[] | undefined {
 		const apart = this.drawsApart();
 		if (apart !== this.requestedApart) return undefined;
-		if (!this.expanded && this.groupRole.kind === "hidden" && !apart) return [];
+		if (!this.expanded && this.imageHold.drawnRole().kind === "hidden" && !apart) return [];
 		return super.renderOffscreen(width);
 	}
 	updateResult(result: RenderableToolResult, isPartial = false): void {
 		this.result = result;
 		this.isPartial = isPartial;
+		this.syncImageHold();
 		this.changed();
 		// Once what settled it in this turn has run (such as the row becoming its group's head), so the engine is asked
 		// for the row as the next paint would draw it, before that paint.
@@ -473,7 +486,17 @@ export class RemoteToolExecutionComponent extends RemoteRenderer {
 	}
 	setShowImages(show: boolean): void {
 		this.showImages = show;
+		this.syncImageHold();
 		this.changed();
+	}
+	/** Whether the engine draws images for this row's result, as `ToolExecutionComponent` decides it. */
+	private syncImageHold(): void {
+		const drawsImages =
+			this.showImages &&
+			Boolean(getCapabilities().images) &&
+			(this.result?.content.some((block) => block.type === "image" && Boolean(block.data && block.mimeType)) ??
+				false);
+		this.imageHold.setImages(drawsImages);
 	}
 	setImageWidthCells(width: number): void {
 		this.imageWidthCells = Math.max(1, Math.floor(width));
@@ -498,8 +521,11 @@ export class RemoteToolExecutionComponent extends RemoteRenderer {
 	protected command(requestId: number, width: number): RemoteRenderCommand {
 		const lines = savedReadLines(this.result?.content);
 		const action = this.resultTaskAction();
+		const imagesHeld = this.imageHold.imagesHeld();
+		this.imageHold.noteDrawn();
 		return {
 			type: "engine_tool_render",
+			...(imagesHeld ? { imagesHeld: true as const } : {}),
 			...(lines === undefined ? {} : { savedReadLines: lines }),
 			componentId: this.componentId,
 			requestId,
@@ -531,6 +557,7 @@ export class RemoteToolExecutionComponent extends RemoteRenderer {
 			this.toolCallId,
 			this.expanded,
 			toolGroupRoleKey(this.drawnGroupRole()),
+			this.imageHold.imagesHeld(),
 		]);
 	}
 }

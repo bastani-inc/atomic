@@ -311,6 +311,11 @@ function disposeCapturedResources(captured: CapturedLazyBuiltin): void {
 	captured.mcpContributionListeners.length = 0;
 }
 
+/** Whether a call of `tool` with `params` may go on after its session ends, as its `detachable` declares. */
+function callMayDetach(tool: ToolDefinition, params: ToolExecuteArgs[1]): boolean {
+	return typeof tool.detachable === "function" ? tool.detachable(params) : tool.detachable === true;
+}
+
 function waitWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
 	if (!signal) return promise;
 	signal.throwIfAborted();
@@ -959,7 +964,8 @@ export function createLazyBuiltinFactory(
 					throw error;
 				}
 				signal?.throwIfAborted();
-				handle.assertCurrent();
+				// A call that may detach outlives its session by design, so its result goes to whoever took it over (#7373).
+				if (!callMayDetach(tool, args[1])) handle.assertCurrent();
 				return result;
 			},
 			async runCommand(name, args, ctx) {

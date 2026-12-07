@@ -17,6 +17,7 @@
 import { setLongTimeout } from "@bastani/atomic-timers";
 import { raceWithAbortSignal } from "./abort.ts";
 import { type CombinedAbortSignal, combineAbortSignals } from "./abort-signals.ts";
+import { formatDurationText } from "./durations/text.ts";
 import type { AssistantMessageEventStream } from "./event-stream.ts";
 
 /**
@@ -28,16 +29,17 @@ import type { AssistantMessageEventStream } from "./event-stream.ts";
  */
 export const DEFAULT_STREAM_DEADLINE_MS = 300_000;
 
-/** Message text used when a stream exceeds its idle deadline. */
+/** Message text used when a stream exceeds its idle deadline, with the deadline in words ("5 minutes"). */
 export function streamDeadlineErrorMessage(deadlineMs: number): string {
-	return `Provider stream timed out after ${deadlineMs}ms without progress (stream deadline exceeded)`;
+	return `Provider stream timed out after ${formatDurationText(deadlineMs)} without progress (stream deadline exceeded; raise streamDeadlineMs to wait longer)`;
 }
 
 /**
  * Raised when a provider stream produces no event within its idle deadline.
  *
- * The message intentionally carries transport-timeout wording so the shared
- * transient-error classifier treats it as a retryable transport failure.
+ * Adapters record it on the failed message as a typed diagnostic that the shared transient-error
+ * classifier reads, so it is retried whatever the message says. The message also keeps its
+ * transport-timeout wording for callers that classify only the text.
  */
 export class StreamDeadlineError extends Error {
 	readonly deadlineMs: number;

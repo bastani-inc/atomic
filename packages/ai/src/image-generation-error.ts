@@ -9,6 +9,8 @@
  * `stopReason: "aborted"` and no error.
  */
 
+import { formatDurationText } from "./utils/durations/text.ts";
+
 export type ImageGenerationErrorFieldValue = string | number | boolean | readonly string[] | undefined;
 
 /** A foreign cause with its name, a safe errno code, and a redacted message. */
@@ -411,7 +413,7 @@ export class ImageGenerationTimeoutError extends ImageGenerationError {
 		super({
 			name: "ImageGenerationTimeoutError",
 			code: "timeout",
-			message: `Image generation timed out: request after ${init.elapsedMs}ms of ${init.timeoutMs}ms (timeout). Raise timeoutMs or lower the image size, count or quality.`,
+			message: `Image generation timed out: request after ${formatDurationText(init.elapsedMs)} of ${formatDurationText(init.timeoutMs)} (timeout). Raise timeoutMs or lower the image size, count or quality.`,
 			hint: "Raise timeoutMs or lower the image size, count or quality.",
 			retryable: true,
 			cause: init.cause,

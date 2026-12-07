@@ -2,11 +2,17 @@
  * Whether a worktree can take automatic turn-end snapshots: a save may pause the worktree only for
  * a point-in-time copy of its disk image, so where the folder holding the image can't make a quick
  * copy (reflink on Linux, a clone on macOS), turn-end snapshots are off and snapshots are saved when
- * the session sleeps or closes.
+ * the session sleeps or closes. On Windows the copy is a shadow copy (VSS) of the drive holding the image, which
+ * pauses nothing.
  */
 
 import { dirname } from "node:path";
-import { probeQuickImageCopy, type QuickImageCopyProbe, supportsTurnEndSnapshots } from "./image-platform.js";
+import {
+	probeQuickImageCopy,
+	probeWindowsShadowCopy,
+	type QuickImageCopyProbe,
+	supportsTurnEndSnapshots,
+} from "./image-platform.js";
 import { readChainMarker, resolveWorktreeStateDir } from "./markers.js";
 import type { SnapshotMountController } from "./types.js";
 
@@ -31,6 +37,15 @@ export async function turnEndSupportForWorktree(options: {
 }): Promise<TurnEndSupport> {
 	const os = options.os ?? process.platform;
 	const controller = options.controller;
+	if (os === "win32" && !controller && !options.mountHelper) {
+		// The built-in Windows controller copies a mounted image through a shadow copy of the drive holding it.
+		const shadowCopy = await probeWindowsShadowCopy(await worktreeImageFolder(options.imageDir, options.cwd));
+		if (shadowCopy.supported) return { supported: true };
+		return {
+			supported: false,
+			note: `Turn-end snapshots are off for this worktree: Windows can't make a shadow copy of its disk image (${shadowCopy.reason ?? "unknown"}). Snapshots are saved when the session ends or when you run \`atomic snapshots save\`.`,
+		};
+	}
 	const needsQuickCopy = controller
 		? typeof controller.checkpoint !== "function" &&
 			typeof controller.freeze === "function" &&
@@ -38,14 +53,7 @@ export async function turnEndSupportForWorktree(options: {
 		: (os === "linux" || os === "darwin") && !options.mountHelper;
 	if (!needsQuickCopy) return supportsTurnEndSnapshots(os, controller, undefined, options.mountHelper);
 
-	let imageFolder: string;
-	try {
-		const { stateDir } = await resolveWorktreeStateDir(options.imageDir, options.cwd);
-		const marker = await readChainMarker(stateDir);
-		imageFolder = marker ? dirname(marker.imagePath) : stateDir;
-	} catch {
-		imageFolder = options.imageDir;
-	}
+	const imageFolder = await worktreeImageFolder(options.imageDir, options.cwd);
 	let quickCopy: Awaited<ReturnType<typeof probeQuickImageCopy>> | undefined;
 	try {
 		quickCopy = await probeQuickImageCopy(imageFolder);
@@ -56,4 +64,15 @@ export async function turnEndSupportForWorktree(options: {
 		...supportsTurnEndSnapshots(os, controller, quickCopy, options.mountHelper),
 		...(quickCopy !== undefined ? { quickCopy } : {}),
 	};
+}
+
+/** The folder holding the image of the worktree at `cwd`: from its marker, else its state folder under `imageDir`. */
+async function worktreeImageFolder(imageDir: string, cwd: string): Promise<string> {
+	try {
+		const { stateDir } = await resolveWorktreeStateDir(imageDir, cwd);
+		const marker = await readChainMarker(stateDir);
+		return marker ? dirname(marker.imagePath) : stateDir;
+	} catch {
+		return imageDir;
+	}
 }

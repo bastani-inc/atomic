@@ -84,7 +84,7 @@ Each run reports seven checks. A check that doesn't have the data to decide fail
 | `D1` | Every background shell's completion notice reaches the subagent that started it: none missing, none duplicated, none for a shell that no subagent started, and none out of the order the shells ended in. Every acknowledgement in the main session has its matching intent. | 0 of each |
 | `D2` | Three steers typed into the main chat during a foreground tool call arrive once each, in the order typed, at the next tool boundary. A steer counts as arrived once any request to the model shows it, because a compaction can clear it from the context afterwards. | `STEER-1` within 2,000 ms of the tool's result |
 | `D3` | The main session's broadcasts reach each subagent, and the subagents' progress messages reach the main session: none missing, none duplicated, and none out of order. A message counts as arrived once any of its recipient's requests to the model shows it, because a compaction can clear it from the context afterwards. | 0 of each |
-| `D4` | The engine's heap after a full garbage collection, sampled once a minute, doesn't grow. A run shorter than an hour is judged from minute 3; a run of an hour or more from minute 30, after the engine's code has warmed up. | 3.5 MB a minute per 100 subagents, and at least 3.5: 3.5 at 20 or 100 subagents, 7 at 200 |
+| `D4` | The engine's heap after a full garbage collection, sampled once a minute, doesn't grow. A run shorter than an hour is judged from minute 3; a run of an hour or more from minute 30, after the engine's code has warmed up. The growth is fitted between the main session's compactions, so the memory a compaction frees doesn't hide growth. With `--heap-history`, as in the nightly job, it also fails a run that grows faster than the larger of 150% of the median of the last 7 recorded runs and that median plus 0.5 MB a minute. | 3.5 MB a minute per 100 subagents, and at least 3.5: 3.5 at 20 or 100 subagents, 7 at 200 |
 | `D5` | History searches finish, and their matching leaves the engine's own thread mostly free. | At most 50% of one core |
 
 Some outcomes are reported but don't fail a check:
@@ -95,6 +95,12 @@ Some outcomes are reported but don't fail a check:
 - `D3` accepts a send whose sender was told that it wasn't delivered.
 
 Each bound sits about halfway between what good and broken builds measured on the CI runner, with 20 subagents for 10 minutes. Builds without a heap leak grew their heap by 1.4 to 2.1 MB a minute, and builds with a known leak by 4.8 to 5.3 MB a minute. With compaction at its default and a 65,536-token window, a build without the leak grew 1.5 MB a minute while its main session compacted twice. Builds that match history off the engine's thread used 21% to 27% of a core on it, and builds that match on it used 80% to 83%. A smaller machine or another `--children` value can move these numbers.
+
+## Compare a run with earlier runs
+
+The 3.5 MB a minute bound leaves room for a slow leak to grow under it. To catch one, pass `--heap-history FILE`. The file holds one JSON line for each earlier run, with its `D4` growth in MB a minute, and a run whose `D4` passes adds its own line. Once the file holds 7 runs, `D4` also fails a run that grows faster than its limit: the larger of 150% of the median of the last 7 and that median plus 0.5 MB a minute, so a median near zero doesn't fail a run on noise. A run at the limit passes. The summary names the limit and the median, for example `+2.5 MB/min is above the limit the last 7 nights set, +2.3 MB/min: the larger of 150% of their median, +1.5 MB/min, and that median plus 0.5`. A failing run isn't recorded, so a leak can't raise the median it is judged against.
+
+Compare only runs of the same size: the nightly job keeps its own file, as the [CI guide](../../../docs/ci.md#delivery-smoke) describes.
 
 ## Checks expected to fail
 

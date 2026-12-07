@@ -1,4 +1,4 @@
-import type { SessionEntry } from "@bastani/atomic";
+import type { ExtensionContext, SessionEntry } from "@bastani/atomic";
 import { isMessage, isSessionInfo } from "./broker/client-message-validation.js";
 import type { RestoredIntercomPeer } from "./session-recovery.js";
 import type { Message, SessionInfo } from "./types.js";
@@ -49,12 +49,90 @@ function inboxRecord(entry: SessionEntry): IntercomInboxRecord | undefined {
 /** Ids of the Intercom messages already written to the session as `intercom_message` cards: the one consume rule. */
 export function consumedIntercomMessageIds(entries: Iterable<SessionEntry>): Set<string> {
 	const ids = new Set<string>();
-	for (const entry of entries) {
-		if (entry.type !== "custom_message" || entry.customType !== "intercom_message") continue;
-		const id = (entry.details as { message?: { id?: string } } | undefined)?.message?.id;
-		if (typeof id === "string") ids.add(id);
-	}
+	for (const entry of entries) addConsumedIntercomMessageId(ids, entry);
 	return ids;
+}
+
+function addConsumedIntercomMessageId(ids: Set<string>, entry: SessionEntry): void {
+	if (entry.type !== "custom_message" || entry.customType !== "intercom_message") return;
+	const id = (entry.details as { message?: { id?: string } } | undefined)?.message?.id;
+	if (typeof id === "string") ids.add(id);
+}
+
+/** What {@link ConsumedIntercomMessages} reads of a session. */
+export type ConsumedIntercomMessagesSession = Pick<ExtensionContext["sessionManager"], "getBranch"> &
+	Partial<Pick<ExtensionContext["sessionManager"], "getSessionId" | "getLeafId" | "hasFullHistory">>;
+
+/**
+ * {@link consumedIntercomMessageIds} of a session's current branch, kept as the branch grows. A busy session asks for
+ * every arriving message, and again when it hands queued ones out; a batch of messages saved together read a long
+ * branch whole once per message. With the session's whole history loaded, questions while the leaf stays where it was
+ * read nothing: only a new leaf changes that branch. Otherwise the branch is read again, and when it still starts with
+ * the very entries of the last read, only the entries after them are checked; anything else (the branch moved or
+ * reset, or a partly loaded history was loaded further or trimmed) is checked whole. Another session, or the same
+ * handle on another session, starts anew.
+ */
+export class ConsumedIntercomMessages {
+	private last:
+		| {
+				readonly session: ConsumedIntercomMessagesSession;
+				readonly sessionId: string | undefined;
+				readonly fullHistory: boolean | undefined;
+				leafId: string | null | undefined;
+				branch: readonly SessionEntry[];
+				readonly ids: Set<string>;
+		  }
+		| undefined;
+
+	constructor(private readonly session: () => ConsumedIntercomMessagesSession | undefined) {}
+
+	/** The ids; the set is this object's own and changes with later calls. A session that cannot be read shows none. */
+	ids(): ReadonlySet<string> {
+		try {
+			return this.read();
+		} catch {
+			this.last = undefined;
+			return new Set();
+		}
+	}
+
+	private read(): ReadonlySet<string> {
+		const session = this.session();
+		if (session === undefined) {
+			this.last = undefined;
+			return new Set();
+		}
+		const sessionId = session.getSessionId?.();
+		const fullHistory = session.hasFullHistory?.();
+		// A host without a leaf read (one an in-place update left running) reads the branch for every question, as before.
+		const leafId = session.getLeafId?.();
+		const last = this.last;
+		const same =
+			last !== undefined &&
+			last.session === session &&
+			last.sessionId === sessionId &&
+			last.fullHistory === fullHistory;
+		// A partly loaded history can load further or be trimmed with the leaf where it was.
+		if (same && fullHistory === true && leafId !== undefined && last.leafId === leafId) return last.ids;
+		const branch = session.getBranch();
+		if (same && startsWith(branch, last.branch)) {
+			for (let index = last.branch.length; index < branch.length; index++)
+				addConsumedIntercomMessageId(last.ids, branch[index]!);
+			last.leafId = leafId;
+			last.branch = branch;
+			return last.ids;
+		}
+		const ids = consumedIntercomMessageIds(branch);
+		this.last = { session, sessionId, fullHistory, leafId, branch, ids };
+		return ids;
+	}
+}
+
+/** Whether `branch` begins with the very entries of `prefix`, in order. */
+function startsWith(branch: readonly SessionEntry[], prefix: readonly SessionEntry[]): boolean {
+	if (branch.length < prefix.length) return false;
+	for (let index = 0; index < prefix.length; index++) if (branch[index] !== prefix[index]) return false;
+	return true;
 }
 
 /** Ids of saved messages handled without a card: a reply recorded by its waiting ask, or an explicit handled record. */
@@ -125,13 +203,25 @@ const SAVE_RETRY_DELAYS_MS = [100, 500] as const;
 /** `fresh`: saved now, show it. `redelivered`: already saved, only confirmed again. `unsaved`: not confirmed. */
 export type DurableInboxArrival = "fresh" | "redelivered" | "unsaved";
 
+/**
+ * Whether a message this session made itself (one received with no connection) is shown once its save settled as
+ * `arrival`. No broker sends such a message again, so it is shown even when it could not be saved; only a restart
+ * before its card is written loses it. A copy saved earlier is not shown again.
+ */
+export function showsOwnArrival(arrival: DurableInboxArrival): boolean {
+	return arrival !== "redelivered";
+}
+
 interface WaitingArrival {
 	readonly from: SessionInfo;
 	readonly message: Message;
 	readonly channel: "supervisor" | undefined;
 	readonly acknowledge: () => void;
 	readonly settle: (arrival: DurableInboxArrival) => void;
-	/** The connection it came on, when the broker sends it again on the next one if it is not confirmed on this one. */
+	/**
+	 * The connection it came on, when the broker sends it again on the next one if it is not confirmed on this one.
+	 * Undefined for a message this session made itself, which nobody sends again: see {@link showsOwnArrival}.
+	 */
 	readonly connection: object | undefined;
 }
 
@@ -215,7 +305,8 @@ export class DurableInbox {
 				}
 				// Given up: nothing of it was confirmed, so the broker sends it again. A later arrival on its connection must
 				// not be saved ahead of it, so that connection ends, and the broker sends all of it again, in order, on the
-				// next one. The senders' places in line are given up rather than left waiting.
+				// next one. The senders' places in line are given up rather than left waiting. An arrival that came on no
+				// connection is this session's own: no broker sends it again, so its caller shows it ({@link showsOwnArrival}).
 				retries = 0;
 				for (const arrival of unwritten) {
 					arrival.settle("unsaved");

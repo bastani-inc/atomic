@@ -163,7 +163,9 @@ interface StackSampler {
 
 class ProfileSampler implements StackSampler {
 	readonly source = "profiler";
+	/** When the current profile was asked to start, by the epoch clock: just before, and once the request returned. */
 	private profileStartedEpochUs = 0;
+	private profileStartReturnedEpochUs = 0;
 	private observedUs: number;
 	private queue: Promise<void> = Promise.resolve();
 	private collectionScheduled = false;
@@ -210,9 +212,17 @@ class ProfileSampler implements StackSampler {
 			// Requests arriving after this stop may need samples from the newly started profile.
 			const batch = this.requests.splice(0);
 			const profileStartedEpochUs = this.profileStartedEpochUs;
+			const profileStartReturnedEpochUs = this.profileStartReturnedEpochUs;
 			const profile = await this.stop();
 			if (profile !== undefined) {
-				const epochOffsetUs = isBunRuntime ? 0 : profileStartedEpochUs - profile.startTime;
+				const epochOffsetUs = isBunRuntime
+					? 0
+					: profileEpochOffsetUs(
+							profile.startTime,
+							profileStartedEpochUs,
+							profileStartReturnedEpochUs,
+							hrtimeEpochOffsetUs(),
+						);
 				this.completed.push({ profile, epochOffsetUs });
 			}
 			for (const request of batch) {
@@ -240,6 +250,7 @@ class ProfileSampler implements StackSampler {
 	private restart(): void {
 		this.profileStartedEpochUs = epochUs();
 		this.session.post("Profiler.start");
+		this.profileStartReturnedEpochUs = epochUs();
 	}
 
 	private stop(): Promise<Profiler.Profile | undefined> {
@@ -288,6 +299,56 @@ function createSampler(nowUs: number): StackSampler {
 }
 
 const epochUs = () => Math.round((performance.timeOrigin + performance.now()) * 1000);
+
+/** How far apart, in ns, the monotonic clock's reads around one epoch read may be for the pair to count as read together. */
+const CLOCK_PAIR_MAX_NS = 100_000n;
+
+/**
+ * The epoch clock less the monotonic clock process.hrtime reads, in µs, from an epoch read between two monotonic
+ * reads at most `CLOCK_PAIR_MAX_NS` apart; `undefined` when no attempt read them that close, as a paused thread can.
+ */
+function hrtimeEpochOffsetUs(): number | undefined {
+	for (let attempt = 0; attempt < 5; attempt++) {
+		const before = process.hrtime.bigint();
+		const epoch = epochUs();
+		const after = process.hrtime.bigint();
+		if (after - before <= CLOCK_PAIR_MAX_NS) return epoch - Number((before + after) / 2_000n);
+	}
+	return undefined;
+}
+
+/**
+ * How far, in µs, a profile's start mapped through the monotonic clock may land outside the span from the epoch read
+ * before `Profiler.start` to the one after it returned, for the monotonic mapping still to be chosen.
+ */
+const CLOCK_AGREEMENT_US = 1_000;
+
+/**
+ * How far a Node CPU profile's timestamps are behind the epoch clock. V8 stamps a profile with a monotonic clock that on
+ * Linux and Windows is normally the one process.hrtime reads. When the profile's start, mapped through
+ * `hrtimeOffsetUs`, falls in the span from the epoch read just before `Profiler.start` to the one once it returned
+ * (give or take `CLOCK_AGREEMENT_US`), the profile is mapped through that clock: exactly, when the two really are one
+ * clock, however late in that span V8 read its clock. A different or coarser clock that lands in that span by chance is
+ * off by at most the span. Otherwise the profile is aligned to the epoch read just before `Profiler.start`: on macOS,
+ * where the two clocks drift apart by the time the machine slept (#6583), and wherever `hrtimeOffsetUs` could not be
+ * read with the two clocks close together. That alignment moves every sample later by however late V8 read its clock,
+ * which on a busy machine can make a stall's report take in samples of what ran after it.
+ */
+export function profileEpochOffsetUs(
+	startTimeUs: number,
+	startRequestedEpochUs: number,
+	startReturnedEpochUs: number,
+	hrtimeOffsetUs: number | undefined,
+): number {
+	if (hrtimeOffsetUs === undefined) return startRequestedEpochUs - startTimeUs;
+	const startedEpochUs = startTimeUs + hrtimeOffsetUs;
+	if (
+		startedEpochUs >= startRequestedEpochUs - CLOCK_AGREEMENT_US &&
+		startedEpochUs <= startReturnedEpochUs + CLOCK_AGREEMENT_US
+	)
+		return hrtimeOffsetUs;
+	return startRequestedEpochUs - startTimeUs;
+}
 
 const PHASES: readonly EventLoopPhase[] = ["startup", "session", "shutdown"];
 

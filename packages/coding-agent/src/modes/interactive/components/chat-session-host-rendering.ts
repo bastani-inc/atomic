@@ -1,5 +1,13 @@
 import type { AssistantMessage } from "@bastani/atomic-ai";
-import { type Component, Spacer, Text, type TUI, truncateToWidth, visibleWidth } from "@bastani/atomic-tui";
+import {
+	type Component,
+	getCapabilities,
+	Spacer,
+	Text,
+	type TUI,
+	truncateToWidth,
+	visibleWidth,
+} from "@bastani/atomic-tui";
 import type { PublishedChatActivity } from "../../../core/session-retry-status.js";
 import type { TaskId } from "../../../core/tasks/contracts.js";
 import { getOwnerTaskSession, getOwnerTaskStore } from "../../../core/tasks/owner-store.js";
@@ -20,6 +28,7 @@ import {
 	renderHostedChatEntry,
 	type ToolChatEntry,
 	toolEntryGroupHead,
+	toolEntryProvisional,
 } from "./chat-message-renderer.ts";
 import {
 	hasChatSessionTransientModal,
@@ -47,7 +56,9 @@ import { clickableKeyTextHint } from "./nav-keys.ts";
 import { disposeRenderer } from "./renderer-disposal.js";
 import { retrySecondsLeft, retryWaitMessage } from "./retry-status-line.ts";
 import { taskDisplayText } from "./task-row.js";
+import type { ToolGroupRole } from "./tool-block.ts";
 import { drawsApartFromGroup, type ToolGroupHead, toolGroupRoleKey } from "./tool-group-tracker.ts";
+import { imageHoldOf, ToolImageHold } from "./tool-image-hold.ts";
 import { isClickExpandableBlock, sameRows, withBlockRenderTime } from "./transcript-block-clicks.ts";
 import {
 	AgentTokenMeter,
@@ -619,9 +630,17 @@ export function renderChatSessionEntry<TExtraEntry extends ChatTranscriptEntryLi
 			state.assistantCard,
 		);
 		if (entry.kind === "tool") {
-			(component as Partial<{ setGroupHead(head: ToolGroupHead | undefined): void }>).setGroupHead?.(
-				groupHeadOf(state, entry),
-			);
+			const row = component as Partial<{
+				setGroupHead(head: ToolGroupHead | undefined): void;
+				setGroupRole(role: ToolGroupRole): void;
+			}>;
+			row.setGroupHead?.(groupHeadOf(state, entry));
+			const hold = syncToolImageHold(state, entry);
+			if (hold !== undefined) {
+				row.setGroupRole?.(hold.drawnRole());
+				imageHoldOf(component)?.give(hold.imagesHeld());
+				hold.noteDrawn();
+			}
 		}
 		const echoed = resolveEchoedInitialPrompt(state);
 		if (
@@ -665,8 +684,43 @@ export function transcriptCacheKey<TExtraEntry extends ChatTranscriptEntryLike>(
 		...(message === undefined ? [] : inPlaceKeyParts(message)),
 		message?.kind === "tool" && drawnApart(state, message),
 		message?.kind === "tool" && keptTaskActionOf(state, message),
+		...(message?.kind === "tool" ? imageHoldKeyParts(syncToolImageHold(state, message)) : []),
 	];
 }
+
+function imageHoldKeyParts(hold: ToolImageHold | undefined): readonly unknown[] {
+	return hold === undefined ? [] : [toolGroupRoleKey(hold.drawnRole()), hold.imagesHeld()];
+}
+
+/**
+ * The image hold of the live call `entry`, given the entry's current place in its group, result and expansion; none
+ * for a call that has drawn no images. It outlives the rows drawn for the call, which are drawn again each time its
+ * entry changes.
+ */
+function syncToolImageHold<TExtraEntry extends ChatTranscriptEntryLike>(
+	state: ChatSessionHostState<TExtraEntry>,
+	entry: ToolChatEntry,
+): ToolImageHold | undefined {
+	const drawsImages =
+		(state.getChatRenderSettings?.()?.showImages ?? true) &&
+		Boolean(getCapabilities().images) &&
+		(entry.result?.content.some((block) => block.type === "image" && Boolean(block.data && block.mimeType)) ?? false);
+	let hold = state.toolImageHolds.get(entry.toolCallId);
+	if (hold === undefined) {
+		if (!drawsImages) return undefined;
+		hold = new ToolImageHold(() => state.requestRender?.());
+		state.toolImageHolds.set(entry.toolCallId, hold);
+	}
+	hold.observe({
+		images: drawsImages,
+		provisional: toolEntryProvisional(entry),
+		role: entry.groupRole ?? STANDALONE_ROLE,
+		expanded: drawnExpanded(state, entry as ChatSessionHostEntry<TExtraEntry>),
+	});
+	return hold;
+}
+
+const STANDALONE_ROLE: ToolGroupRole = { kind: "standalone" };
 
 /**
  * What the chat offers for the task a call's result left running, when the chat decides that: the call's block is drawn

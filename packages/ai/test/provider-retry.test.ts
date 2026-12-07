@@ -75,7 +75,7 @@ describe("provider request retries", () => {
 		const request = vi.fn<() => Promise<string>>().mockRejectedValue(providerError(429, { "retry-after": "277403" }));
 
 		await expect(retryProviderRequest(request, { maxRetries: 1, maxRetryDelayMs: 1000 })).rejects.toThrow(
-			"Server requested 277403s retry delay (max: 1s)",
+			"Server requested a retry delay of 3d 6h (max: 1 second)",
 		);
 		expect(request).toHaveBeenCalledTimes(1);
 	});

@@ -51,6 +51,7 @@ import { promisify } from "node:util";
 import { createTimeoutSignal, sleepFor } from "@bastani/atomic-timers";
 import { createChildProcessEnvironment } from "../../utils/child-process.ts";
 import { removeAtomicCredentials } from "../atomic-credential-variables.ts";
+import { processStartTokenAsync } from "../process-start-token.js";
 import { missingToolsError } from "./host-tools.js";
 import {
 	COPY_FOLDER_PREFIX,
@@ -135,6 +136,9 @@ export interface QuickImageCopyProbe {
 }
 
 const quickCopyProbeCache = new Map<string, QuickImageCopyProbe>();
+
+/** The largest cluster size a ReFS volume can have. */
+const REFS_LARGEST_CLUSTER_BYTES = 64 * 1024;
 const NO_REFLINK_ERROR_CODES = new Set(["EOPNOTSUPP", "ENOTSUP", "EXDEV", "EINVAL", "ENOSYS", "ENOTTY"]);
 
 /** The error for a copy whose source is no longer the file the caller checked. */
@@ -205,21 +209,32 @@ export async function probeQuickImageCopy(dir: string): Promise<QuickImageCopyPr
 	if (cached) return cached;
 
 	let fsType: string | undefined;
+	let clusterBytes = 0;
 	try {
-		fsType = (await loadNativeBlockdiff().blockdiffProbe(probeDir)).fsType || undefined;
+		const capabilities = await loadNativeBlockdiff().blockdiffProbe(probeDir);
+		fsType = capabilities.fsType || undefined;
+		clusterBytes = capabilities.clusterSize;
 	} catch {
-		// File system type is only used in messages.
+		// The file system type is only used in messages, and the cluster size only sizes the Windows probe.
 	}
+	// On Windows the probe holds two whole clusters, at least the largest ReFS cluster size, and the native clone
+	// answers true only when it shared a cluster: a smaller file would only have its bytes copied.
+	const probeBytes = process.platform === "win32" ? 2 * Math.max(clusterBytes || 0, REFS_LARGEST_CLUSTER_BYTES) : 4096;
 	const source = join(probeDir, `.atomic-copy-probe-${await tempOwnerName()}-${randomUUID()}`);
 	const copy = `${source}.copy`;
 	let supported = false;
 	let definitive = true;
 	let failure: string | undefined;
 	try {
-		await writeFile(source, Buffer.alloc(4096, 0x61), { flag: "wx", mode: 0o600 });
+		await writeFile(source, Buffer.alloc(probeBytes, 0x61), { flag: "wx", mode: 0o600 });
 		try {
-			await cloneNewFile(source, copy);
-			supported = true;
+			if (process.platform === "win32") {
+				// Windows copies by block cloning on ReFS and Dev Drive volumes, which Node's copyFile doesn't ask for.
+				supported = await loadNativeBlockdiff().blockdiffCloneFile(source, copy);
+			} else {
+				await cloneNewFile(source, copy);
+				supported = true;
+			}
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			definitive = code !== undefined && NO_REFLINK_ERROR_CODES.has(code);
@@ -681,14 +696,22 @@ export async function cloneImageReflinkOrCopy(
 	try {
 		let usedReflink = false;
 		try {
-			const cloned = await cloneNewFile(srcPath, copyPath, options.expectSource);
-			usedReflink = true;
-			if (
-				options.expectSource !== undefined &&
-				cloned !== undefined &&
-				(cloned.dev !== options.expectSource.dev || cloned.ino !== options.expectSource.ino)
-			) {
-				throw sourceReplacedError(srcPath);
+			if (process.platform === "win32") {
+				// A block clone on ReFS and Dev Drive volumes; `false` where the volume can't, so the copy below runs.
+				if (!(await loadNativeBlockdiff().blockdiffCloneFile(srcPath, copyPath))) {
+					throw Object.assign(new Error("this volume can't block-clone"), { code: "ENOTSUP" });
+				}
+				usedReflink = true;
+			} else {
+				const cloned = await cloneNewFile(srcPath, copyPath, options.expectSource);
+				usedReflink = true;
+				if (
+					options.expectSource !== undefined &&
+					cloned !== undefined &&
+					(cloned.dev !== options.expectSource.dev || cloned.ino !== options.expectSource.ino)
+				) {
+					throw sourceReplacedError(srcPath);
+				}
 			}
 		} catch (reflinkErr) {
 			if (usedReflink || options.requireReflink) throw reflinkErr;
@@ -1423,6 +1446,51 @@ export const CONTAINER_MOUNT_FIX =
 	"--device /dev/loop5 --device /dev/loop6 --device /dev/loop7 --security-opt apparmor=unconfined; " +
 	"or set snapshots.mountHelper to a helper on the host that mounts the images.";
 
+/** How to give a container a loop device when every one it was given is in use on the host. */
+const MORE_LOOP_DEVICES_FIX =
+	"Give the container the host's next free loop device as well: on the host, `sudo losetup -f` prints it, creating it if it doesn't exist yet; add the device it printed to the container's flags, for example --device /dev/loop8.";
+
+/** The major and minor numbers of a device number (`st_dev` or `st_rdev`), as Linux encodes them. */
+function deviceNumbers(dev: bigint): { readonly major: bigint; readonly minor: bigint } {
+	return {
+		major: ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn),
+		minor: (dev & 0xffn) | ((dev >> 12n) & ~0xffn),
+	};
+}
+
+/**
+ * The loop devices this container was given, each with whether the host uses it. A `/dev/loopN` name proves nothing
+ * (a container's device mappings can rename a device, and a plain file can have that name), so each must be a block
+ * device, and its device number is looked up in the host's `/sys/dev/block`. There, a loop device in use has a
+ * `loop/backing_file`. One not in use has no `loop` folder at all, the same as a block device that isn't a loop device,
+ * so anything but a backing file leaves `busy` `undefined`: only devices all shown in use count as all in use.
+ */
+async function containerLoopDevices(): Promise<readonly { readonly index: number; readonly busy?: boolean }[]> {
+	const names = await readdir("/dev").catch(() => [] as string[]);
+	const loops: { index: number; busy?: boolean }[] = [];
+	for (const name of names) {
+		const index = /^loop(\d+)$/u.exec(name)?.[1];
+		if (index === undefined) continue;
+		const device = await stat(`/dev/${name}`, { bigint: true }).catch(() => undefined);
+		if (device === undefined || !device.isBlockDevice()) continue;
+		const { major, minor } = deviceNumbers(device.rdev);
+		const busy = await readFile(`/sys/dev/block/${major}:${minor}/loop/backing_file`, "utf8").then(
+			(backing) => (backing.trim() !== "" ? true : undefined),
+			() => undefined,
+		);
+		loops.push({ index: Number(index), ...(busy !== undefined ? { busy } : {}) });
+	}
+	return loops.sort((a, b) => a.index - b.index);
+}
+
+/** `/dev/loop0 to /dev/loop7` for a run of loop devices, else the devices one by one. */
+function loopDeviceRange(loops: readonly { readonly index: number }[]): string {
+	const first = loops[0]!.index;
+	const last = loops.at(-1)!.index;
+	if (loops.length > 1 && last - first + 1 === loops.length) return `/dev/loop${first} to /dev/loop${last}`;
+	return loops.map((loop) => `/dev/loop${loop.index}`).join(", ");
+}
+
 /** Whether this process runs in a container (Docker, Podman, or a runtime that sets `container`). */
 export async function runsInContainer(): Promise<boolean> {
 	if (process.env.container !== undefined && process.env.container !== "") return true;
@@ -1461,6 +1529,19 @@ async function containerLoopMountRefusal(detail: string): Promise<SnapshotError 
 	const firstLine = detail.split(/\r?\n/u)[0]!.trim();
 	let cause: string | undefined;
 	if (/failed to setup loop device/iu.test(detail)) {
+		const loops = await containerLoopDevices();
+		if (loops.length > 0) {
+			// The flags that pass loop devices are in place; the host just has no free one among them.
+			const allBusy = loops.every((loop) => loop.busy === true);
+			const inUse = allBusy
+				? `Every loop device this container has (${loopDeviceRange(loops)}) is in use, so mount couldn't set one up for the worktree image (${firstLine}).`
+				: `This container has loop devices (${loopDeviceRange(loops)}), but mount couldn't set one up for the worktree image (${firstLine}), as when the host already uses each of them.`;
+			return new SnapshotError({
+				code: "privileges",
+				message: `${inUse} ${MORE_LOOP_DEVICES_FIX}`,
+				retryable: false,
+			});
+		}
 		cause = `This container has /dev/loop-control but not the loop devices themselves (/dev/loop0 and so on), so mount couldn't set one up for the worktree image (${firstLine}).`;
 	} else {
 		const profile = await enforcedAppArmorProfile();
@@ -1782,8 +1863,7 @@ async function isLinuxMountPointMounted(mountPoint: string): Promise<boolean> {
 
 /** The backing file of the loop device whose device number is `dev` (an `st_dev`), or `undefined` for any other device. */
 async function loopBackingFileOfDevice(dev: bigint): Promise<string | undefined> {
-	const major = ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn);
-	const minor = (dev & 0xffn) | ((dev >> 12n) & ~0xffn);
+	const { major, minor } = deviceNumbers(dev);
 	const backing = await readFile(`/sys/dev/block/${major}:${minor}/loop/backing_file`, "utf8").catch(() => "");
 	return backing.trim() === "" ? undefined : backing.trim();
 }
@@ -2760,6 +2840,124 @@ export async function attachImageReadOnly(
 	throw new Error(`Atomic has no read-only attach for "${format}" images.`);
 }
 
+/** The start of the names of the files where Windows saves record the shadow copies they make for `imagePath`. */
+function shadowMarkerPrefix(imagePath: string): string {
+	return `.${basename(imagePath)}.shadow.`;
+}
+
+/**
+ * A new file, next to the image, where one save records the shadow copy it is making of the drive holding
+ * `imagePath`. Each save has its own, so no save overwrites what another recorded.
+ */
+function newShadowMarkerPath(imagePath: string): string {
+	return join(dirname(imagePath), `${shadowMarkerPrefix(imagePath)}${process.pid}-${randomUUID()}.json`);
+}
+
+/**
+ * Deletes the shadow copies earlier saves of `imagePath` recorded but couldn't delete: every save's record next to
+ * the image, the one an earlier version kept for the image (`.<image>.shadow.json`) included.
+ */
+async function deleteLeftoverShadows(imagePath: string): Promise<void> {
+	const folder = dirname(imagePath);
+	const prefix = shadowMarkerPrefix(imagePath);
+	let names: string[];
+	try {
+		names = await readdir(folder);
+	} catch {
+		return;
+	}
+	for (const name of names) {
+		if (name.startsWith(prefix) && name.endsWith(".json")) await deleteLeftoverShadow(imagePath, join(folder, name));
+	}
+}
+
+/**
+ * Deletes the shadow copy this process recorded in `marker` for a save that failed, and the record. When the record
+ * has no id yet, or the copy can't be deleted, the record stays for a later save in another process.
+ */
+async function deleteOwnShadow(marker: string, signal?: AbortSignal): Promise<void> {
+	let shadowId: unknown;
+	try {
+		shadowId = (JSON.parse(await readFile(marker, "utf8")) as { readonly shadowId?: unknown }).shadowId;
+	} catch {
+		return;
+	}
+	if (shadowId === undefined) {
+		await unlink(marker).catch(() => {});
+		return;
+	}
+	if (typeof shadowId !== "string" || !/^\{[0-9A-Fa-f-]{36}\}$/u.test(shadowId)) return;
+	const res = await runCommandAsync(
+		"powershell.exe",
+		[
+			"-NoProfile",
+			"-NonInteractive",
+			"-ExecutionPolicy",
+			"Bypass",
+			"-Command",
+			`${windowsReleaseCheckpointScript(shadowId)}; exit 0`,
+		],
+		{ signal },
+	).catch(() => undefined);
+	if (res?.exitCode === 0) await unlink(marker).catch(() => {});
+}
+
+/**
+ * Deletes the shadow copy one save of `imagePath` recorded in `marker`, and the record, once that save is proven over:
+ * the record names the process that made it (its id and its start) and that process no longer runs. Anything less
+ * certain keeps both for a later save: a record that can't be read, one without its maker's start, one whose maker
+ * may still run (this process's own included), and a shadow copy that isn't one a save makes of the image's volume.
+ * A save killed in the moment between Windows making a shadow copy and the id being written leaves one Atomic can't
+ * prove is its own; it stays (`vssadmin list shadows` shows it) rather than Atomic guessing.
+ */
+async function deleteLeftoverShadow(imagePath: string, marker: string): Promise<void> {
+	let recorded: { readonly shadowId?: unknown; readonly pid?: unknown; readonly started?: unknown };
+	try {
+		recorded = JSON.parse(await readFile(marker, "utf8")) as typeof recorded;
+	} catch {
+		return;
+	}
+	if (recorded === null || typeof recorded !== "object") return;
+	const { pid, started } = recorded;
+	if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) return;
+	if (typeof started !== "string" || started.length === 0) return;
+	if (await mayStillRun(pid, started)) return;
+	if (recorded.shadowId !== undefined) {
+		const shadowId =
+			typeof recorded.shadowId === "string" && /^\{[0-9A-Fa-f-]{36}\}$/u.test(recorded.shadowId)
+				? recorded.shadowId
+				: undefined;
+		if (shadowId === undefined) return;
+		const res = await runCommandAsync("powershell.exe", [
+			"-NoProfile",
+			"-NonInteractive",
+			"-ExecutionPolicy",
+			"Bypass",
+			"-Command",
+			`${windowsLeftoverShadowCleanupScript(imagePath, shadowId)}; exit 0`,
+		]).catch(() => undefined);
+		const outcome = res?.exitCode === 0 ? res.stdout.trim().split(/\r?\n/u).at(-1) : undefined;
+		if (outcome !== "DELETED" && outcome !== "GONE") return;
+	}
+	await unlink(marker).catch(() => {});
+}
+
+/**
+ * Whether process `pid`, started at `started` (its start token, see `processStartToken`), may still run: true unless
+ * Windows shows no process with that id, or one that started at another time (a later process given the same id).
+ */
+async function mayStillRun(pid: number, started: string): Promise<boolean> {
+	try {
+		process.kill(pid, 0);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+	}
+	// A process with that id runs: it is the maker only if it started when the record says (read now, never an
+	// answer remembered for an earlier process with that id); a start that can't be read counts as the maker's.
+	const now = await processStartTokenAsync(pid, { fresh: pid !== process.pid }).catch(() => undefined);
+	return now === undefined || now === started;
+}
+
 /** `name (pid N)` for each `HOLDER<tab><pid><tab><name>` line, one per process (the first name found for it). */
 function windowsHolders(stdout: string): string[] {
 	const byPid = new Map<string, string>();
@@ -3206,6 +3404,179 @@ export function isUnnamedHolderRefusal(error: unknown): boolean {
 	return error instanceof SnapshotError && unnamedHolderRefusals.has(error);
 }
 
+/**
+ * `no-quick-copy` refusals of a controller's `checkpoint` after which only a save that may detach the worktree (the one
+ * that ends a session) detaches it, as after any other failed checkpoint; a turn-end save fails instead. Other
+ * `no-quick-copy` refusals (Windows without a shadow copy, a macOS folder that can't clone) detach as saves did before
+ * such checkpoints. One here: a macOS worktree whose record doesn't identify its image.
+ */
+const refusalsKeepingTheWorktree = new WeakSet<SnapshotError>();
+
+/**
+ * PowerShell lines that find the local volume holding the file or folder in `$target`: the partition whose folder or
+ * drive (an access path) is the longest one `$target` starts with, so a volume mounted in a folder of another drive
+ * counts as itself, never as the drive around it. They set `$hostVolume` (that volume), `$volumeRoot` (its folder,
+ * ending in `\`) and `$relative` (the path of `$target` inside it). Where that volume can't be named for certain (none,
+ * a link or another mounted folder between it and `$target`, or `$target` itself a link), or isn't a fixed NTFS or
+ * ReFS volume, they run `unavailable` with the reason in `$reason`.
+ */
+function windowsTargetVolumeLines(unavailable: string): string[] {
+	return [
+		"$full = [System.IO.Path]::GetFullPath($target)",
+		"$best = $null",
+		"foreach ($p in @(Get-Partition)) { foreach ($a in @($p.AccessPaths)) { if ($a -match '^[A-Za-z]:\\\\') { $r = if ($a.EndsWith('\\')) { $a } else { $a + '\\' }; if ($full.StartsWith($r, [System.StringComparison]::OrdinalIgnoreCase) -and (-not $best -or $r.Length -gt $best.Root.Length)) { $best = [pscustomobject]@{ Part = $p; Root = $r } } } } }",
+		`if (-not $best) { $reason = 'Windows shows no local volume that holds ' + $full; ${unavailable} }`,
+		"$volumeRoot = $best.Root",
+		"$d = [System.IO.Path]::GetDirectoryName($full)",
+		`while ($d -and ($d + '\\').Length -gt $volumeRoot.Length) { if ([System.IO.File]::GetAttributes($d) -band [System.IO.FileAttributes]::ReparsePoint) { $reason = $d + ' is a link or another mounted folder'; ${unavailable} }; $d = [System.IO.Path]::GetDirectoryName($d) }`,
+		"$hostVolume = Get-Volume -Partition $best.Part",
+		`if ([string]$hostVolume.DriveType -ne 'Fixed' -or @('NTFS', 'ReFS') -notcontains [string]$hostVolume.FileSystemType) { $reason = 'it is on a ' + $hostVolume.FileSystemType + ' ' + $hostVolume.DriveType + ' volume'; ${unavailable} }`,
+		// Nor `$target` itself, where it is there at all (a dangling link included; the probe's stand-in name isn't).
+		"$leaf = Get-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue",
+		`if ($leaf -and ($leaf.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { $reason = $full + ' is a link'; ${unavailable} }`,
+		"$relative = $full.Substring($volumeRoot.Length)",
+	];
+}
+
+/**
+ * PowerShell that makes a point-in-time copy of an attached worktree image without detaching it, the way Windows
+ * backup tools read a volume in use: it flushes the worktree volume, then takes a shadow copy (VSS) of the local
+ * NTFS or ReFS volume that holds the image file (see `windowsTargetVolumeLines`). It hands out the copy only once
+ * Windows shows it as a shadow copy of that volume, with the image in it: prints
+ * `SHADOW<tab><id><tab><image path in the shadow copy>`, after writing the id to `record.markerPath` (when given) the
+ * moment Windows returns it. Where shadow copies aren't available (not elevated, the VSS service disabled, the image
+ * not on a local NTFS or ReFS volume, or a copy that doesn't show the image), prints `UNAVAILABLE<tab><reason>` and
+ * exits with code 4.
+ */
+export function windowsCheckpointImageScript(
+	imagePath: string,
+	mountPoint: string,
+	record?: { readonly markerPath: string; readonly owner: { readonly pid: number; readonly started?: string } },
+): string {
+	const unavailable = "'UNAVAILABLE' + [char]9 + $reason; exit 4";
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		`$img = ${psEscapeSingle(imagePath)}`,
+		`$mp = ${psEscapeSingle(mountPoint.endsWith("\\") ? mountPoint : `${mountPoint}\\`)}`,
+		"$principal = New-Object System.Security.Principal.WindowsPrincipal([System.Security.Principal.WindowsIdentity]::GetCurrent())",
+		"if (-not $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) { 'UNAVAILABLE' + [char]9 + 'Atomic is not running elevated'; exit 4 }",
+		"$vss = Get-Service -Name VSS -ErrorAction SilentlyContinue",
+		"if (-not $vss -or [string]$vss.StartType -eq 'Disabled') { 'UNAVAILABLE' + [char]9 + 'the Volume Shadow Copy service is disabled'; exit 4 }",
+		"$target = $img",
+		...windowsTargetVolumeLines(`$reason = 'the image can''t be copied: ' + $reason; ${unavailable}`),
+		"$part = Get-Partition | Where-Object { $_.AccessPaths -and ($_.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $mp.TrimEnd('\\') }) } | Select-Object -First 1",
+		"if (-not $part) { 'UNAVAILABLE' + [char]9 + 'the worktree volume is not attached at its folder'; exit 4 }",
+		"$location = (Get-Disk -Number $part.DiskNumber).Location",
+		"if (-not $location -or [System.IO.Path]::GetFullPath($location) -ine $full) { 'UNAVAILABLE' + [char]9 + 'the worktree folder shows another disk than its image'; exit 4 }",
+		"Get-Volume -Partition $part | Write-VolumeCache",
+		"$created = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{ Volume = $hostVolume.Path; Context = 'ClientAccessible' }",
+		"if ($created.ReturnValue -ne 0) { 'UNAVAILABLE' + [char]9 + ('Windows could not make a shadow copy of ' + $volumeRoot + ' (code ' + $created.ReturnValue + ')'); exit 4 }",
+		...(record
+			? [
+					`[System.IO.File]::WriteAllText(${psEscapeSingle(record.markerPath)}, (${psEscapeSingle(`${JSON.stringify(record.owner).slice(0, -1)},"shadowId":"`)} + $created.ShadowID + '"}'))`,
+				]
+			: []),
+		"$shadow = Get-CimInstance -ClassName Win32_ShadowCopy | Where-Object { $_.ID -eq $created.ShadowID } | Select-Object -First 1",
+		"if (-not $shadow -or $shadow.VolumeName -ne $hostVolume.Path -or [string]$shadow.DeviceObject -notmatch '^\\\\\\\\\\?\\\\GLOBALROOT\\\\Device\\\\HarddiskVolumeShadowCopy\\d+$') { if ($shadow) { $shadow | Remove-CimInstance }; 'UNAVAILABLE' + [char]9 + ('Windows shows no shadow copy of ' + $volumeRoot + ' with that id'); exit 4 }",
+		"$copy = $shadow.DeviceObject + '\\' + $relative",
+		// Inside the copy too, every folder from its root down to the image's must be a folder, not a link: the copy is
+		// of the volume as it was when Windows made it, after the checks above.
+		"$walk = $shadow.DeviceObject",
+		"foreach ($part in @($relative.Split('\\') | Select-Object -SkipLast 1)) { $walk = $walk + '\\' + $part; if ([System.IO.File]::GetAttributes($walk) -band [System.IO.FileAttributes]::ReparsePoint) { $shadow | Remove-CimInstance; 'UNAVAILABLE' + [char]9 + ('in the shadow copy of ' + $volumeRoot + ', ' + $part + ' is a link'); exit 4 } }",
+		"if (-not [System.IO.File]::Exists($copy) -or ([System.IO.File]::GetAttributes($copy) -band [System.IO.FileAttributes]::ReparsePoint)) { $shadow | Remove-CimInstance; 'UNAVAILABLE' + [char]9 + ('the shadow copy of ' + $volumeRoot + ' does not show the image itself'); exit 4 }",
+		"'SHADOW' + [char]9 + $created.ShadowID + [char]9 + $copy",
+	].join("; ");
+}
+
+/** PowerShell that checks, without making one, whether a shadow copy of the volume holding `folder` is possible. */
+export function windowsShadowCopyProbeScript(folder: string): string {
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		`$folder = ${psEscapeSingle(folder)}`,
+		"$principal = New-Object System.Security.Principal.WindowsPrincipal([System.Security.Principal.WindowsIdentity]::GetCurrent())",
+		"if (-not $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) { 'UNAVAILABLE' + [char]9 + 'Atomic is not running elevated'; exit 0 }",
+		"$vss = Get-Service -Name VSS -ErrorAction SilentlyContinue",
+		"if (-not $vss -or [string]$vss.StartType -eq 'Disabled') { 'UNAVAILABLE' + [char]9 + 'the Volume Shadow Copy service is disabled'; exit 0 }",
+		// The image folder itself is checked too: it could be a link or a mounted folder.
+		"$target = [System.IO.Path]::Combine($folder, 'image')",
+		...windowsTargetVolumeLines(
+			"'UNAVAILABLE' + [char]9 + ('the image folder can''t be copied: ' + $reason); exit 0",
+		),
+		"'AVAILABLE'",
+	].join("; ");
+}
+
+const shadowCopyProbeCache = new Map<string, { readonly supported: boolean; readonly reason?: string }>();
+
+/**
+ * Whether Windows can make a shadow copy of the volume that holds `folder`, so a save of a mounted worktree whose
+ * image lives there can copy the image without detaching it: Atomic runs elevated, the Volume Shadow Copy service
+ * isn't disabled, and the volume is a local NTFS or ReFS volume (see `windowsTargetVolumeLines`). Remembered per
+ * folder for the process.
+ */
+export async function probeWindowsShadowCopy(
+	folder: string,
+): Promise<{ readonly supported: boolean; readonly reason?: string }> {
+	// Per folder, not per drive: a volume mounted in a folder of a drive is a volume of its own.
+	const key = resolve(folder).toUpperCase();
+	const cached = shadowCopyProbeCache.get(key);
+	if (cached) return cached;
+	let result: { readonly supported: boolean; readonly reason?: string };
+	try {
+		const res = await runCommandAsync("powershell.exe", [
+			"-NoProfile",
+			"-NonInteractive",
+			"-ExecutionPolicy",
+			"Bypass",
+			"-Command",
+			`${windowsShadowCopyProbeScript(resolve(folder))}; exit 0`,
+		]);
+		const out = res.stdout.trim();
+		result =
+			res.exitCode === 0 && out === "AVAILABLE"
+				? { supported: true }
+				: {
+						supported: false,
+						reason: out.startsWith("UNAVAILABLE\t")
+							? out.slice("UNAVAILABLE\t".length).trim()
+							: "Windows couldn't check for shadow copies",
+					};
+	} catch {
+		result = { supported: false, reason: "Windows couldn't check for shadow copies" };
+	}
+	shadowCopyProbeCache.set(key, result);
+	return result;
+}
+
+/**
+ * PowerShell that deletes the shadow copy `shadowId` a save recorded but couldn't delete (its process was killed or
+ * the machine lost power), only while it is still a shadow copy of the volume holding `imagePath` made the way a save
+ * makes them (client-accessible, without VSS writers). Prints `DELETED`, `GONE` (no shadow copy has that id) or
+ * `KEPT` (it isn't one a save makes of that volume, or that volume can't be named for certain).
+ */
+export function windowsLeftoverShadowCleanupScript(imagePath: string, shadowId: string): string {
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		`$target = ${psEscapeSingle(imagePath)}`,
+		`$id = ${psEscapeSingle(shadowId)}`,
+		...windowsTargetVolumeLines("'KEPT'; exit 0"),
+		"$shadow = Get-CimInstance -ClassName Win32_ShadowCopy | Where-Object { $_.ID -eq $id } | Select-Object -First 1",
+		"if (-not $shadow) { 'GONE'; exit 0 }",
+		"if ($shadow.VolumeName -ne $hostVolume.Path -or -not $shadow.ClientAccessible -or -not $shadow.NoWriters) { 'KEPT'; exit 0 }",
+		"$shadow | Remove-CimInstance",
+		"'DELETED'",
+	].join("; ");
+}
+
+/** PowerShell that deletes the shadow copy a checkpoint made. */
+export function windowsReleaseCheckpointScript(shadowId: string): string {
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		`$id = ${psEscapeSingle(shadowId)}`,
+		"Get-CimInstance -ClassName Win32_ShadowCopy | Where-Object { $_.ID -eq $id } | Remove-CimInstance",
+	].join("; ");
+}
+
 function windowsBusyError(mountPoint: string, holders: readonly string[]): SnapshotError {
 	const using =
 		holders.length > 0
@@ -3577,6 +3948,8 @@ function createWindowsMountController(): SnapshotMountController {
 				noteUnprotectedFolder(mountPoint, unprotectedBefore);
 				await refuseNewEntries(mountPoint);
 			}
+			// After that retry, whether or not it took, so a slow or stopped sweep never delays it.
+			await deleteLeftoverShadows(imagePath);
 			return holders.length > 0 ? { forcedWhileInUse: holders } : undefined;
 		},
 
@@ -3589,6 +3962,53 @@ function createWindowsMountController(): SnapshotMountController {
 			}
 			return answer === "attached" ? [imagePath] : [];
 		},
+
+		async checkpoint({ imagePath, mountPoint, signal }) {
+			// A shadow copy outlives a killed process or a power cut, so the save records it next to the image
+			// before making it and the next save (or detach) deletes what a crash left.
+			await deleteLeftoverShadows(imagePath);
+			const marker = newShadowMarkerPath(imagePath);
+			// The record names this process by its id and its start, so a later save can tell whether it still runs.
+			const started = await processStartTokenAsync(process.pid).catch(() => undefined);
+			const owner = { pid: process.pid, ...(started !== undefined ? { started } : {}) };
+			await writeFile(marker, JSON.stringify(owner));
+			const res = await runPsRaw(
+				windowsCheckpointImageScript(imagePath, mountPoint, { markerPath: marker, owner }),
+				signal,
+			);
+			const lines = res.stdout.split(/\r?\n/u);
+			if (res.exitCode === 4) {
+				await unlink(marker).catch(() => {});
+				const reason =
+					lines.find((line) => line.startsWith("UNAVAILABLE\t"))?.slice("UNAVAILABLE\t".length) ?? "unknown";
+				throw new SnapshotError({
+					code: "no-quick-copy",
+					message: `Windows can't make a shadow copy of the worktree image here: ${reason.trim()}.`,
+					retryable: false,
+				});
+			}
+			const shadow = lines.find((line) => line.startsWith("SHADOW\t"))?.split("\t");
+			if (res.exitCode !== 0 || !shadow?.[1] || !shadow[2]) {
+				await deleteOwnShadow(marker, signal);
+				const msg = res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`;
+				throw new SnapshotError({
+					code: "io",
+					message: `Failed to make a shadow copy of "${imagePath}": ${msg}`,
+					retryable: true,
+				});
+			}
+			const shadowId = shadow[1].trim();
+			await writeFile(marker, JSON.stringify({ ...owner, shadowId }));
+			return { clonePath: shadow[2].trim(), handle: { shadowId, marker } };
+		},
+
+		async release({ handle, signal }) {
+			const { shadowId, marker } = (handle ?? {}) as { readonly shadowId?: unknown; readonly marker?: unknown };
+			if (typeof shadowId !== "string") return;
+			await runPs(windowsReleaseCheckpointScript(shadowId), `delete shadow copy ${shadowId}`, signal);
+			if (typeof marker === "string") await unlink(marker).catch(() => {});
+		},
+
 		async isMounted(mountPoint: string): Promise<boolean> {
 			return (await this.mountedImagePath!(mountPoint)) !== undefined;
 		},
@@ -3996,6 +4416,10 @@ function createMacOsMountController(): SnapshotMountController {
 		},
 
 		async checkpoint(context) {
+			// An image folder that can't clone files has no copy to diff while the worktree stays mounted: the save detaches
+			// the worktree, as macOS saves did before clones.
+			const quickCopy = await probeQuickImageCopy(dirname(context.imagePath));
+			if (!quickCopy.supported) throw noQuickCopyError(quickCopy, "darwin");
 			// Only the image this folder shows is copied, so the volume flushed below is the worktree's own.
 			const shown = await this.mountedImagePath!(context.mountPoint);
 			const expected = await realpath(context.imagePath).catch(() => resolve(context.imagePath));
@@ -4009,13 +4433,13 @@ function createMacOsMountController(): SnapshotMountController {
 			context.signal?.throwIfAborted();
 			// The image is copied only as the regular file this worktree was set up with, as its record names it (device and
 			// inode). Without that record nothing ties the path to the mounted image, so no copy is made: the save reports
-			// `no-quick-copy`, and a save that may detach the worktree detaches it instead, which records the image. A link, a
+			// `no-quick-copy`, and only a save that may detach the worktree detaches it instead, which records the image. A link, a
 			// pipe or another file at the path is refused: the file is opened once without following links or waiting, and
 			// checked before it is flushed through that descriptor. The descriptor stays open until the clone is made, so the
 			// clone, which opens the file again and refuses one with another device or inode, copies the file flushed here.
 			const recorded = (context as BuiltInCheckpointContext).imageIdentity;
 			if (recorded === undefined) {
-				throw new SnapshotError({
+				const refusal = new SnapshotError({
 					code: "no-quick-copy",
 					message:
 						`Can't save while the worktree is mounted: the worktree's record doesn't identify its image "${context.imagePath}", ` +
@@ -4025,6 +4449,8 @@ function createMacOsMountController(): SnapshotMountController {
 						"which detaches the worktree, saves it and mounts it again.",
 					retryable: false,
 				});
+				refusalsKeepingTheWorktree.add(refusal);
+				throw refusal;
 			}
 			const notTheImage = () =>
 				new SnapshotError({
@@ -4224,14 +4650,15 @@ export interface QuiescedImageOutcome<T> {
  *   Without a quick copy it detaches, diffs and mounts again when `allowDetach` is set (a save at the
  *   end of a session, or one a person runs from outside the worktree), and otherwise fails with
  *   `no-quick-copy` before anything is paused or detached.
- * - A save that keeps the worktree mounted, with the built-in macOS controller's `checkpoint`: when the
- *   image folder can clone files, diffs a clone of the image and never detaches it. When the clone or its
- *   diff fails, a save with `allowDetach` detaches, diffs and mounts again; any other save fails. Without
- *   clones it detaches, diffs and mounts again, as below.
- * - Otherwise (Windows): detaches, diffs, and mounts again. A VHDX image on a volume that block-clones
- *   (Windows ReFS, Dev Drive) is cloned right after the detach and mounted again before the diff, which reads
- *   the clone; the clone is deleted when `fn` ends or the mount fails. A clone that fails for any other reason
- *   than the volume being unable to clone mounts the worktree again and saves nothing.
+ * - A save that keeps the worktree mounted, with the built-in macOS controller's `checkpoint` (a clone, where the
+ *   image folder can clone files) or the Windows one's (a shadow copy, where Atomic runs elevated and the Volume Shadow
+ *   Copy service is on): diffs that copy and never detaches the worktree. Where the controller can't copy
+ *   (`no-quick-copy`), it saves as below. When the copy or its diff fails otherwise, or the macOS worktree's record
+ *   doesn't identify its image, a save with `allowDetach` detaches, diffs and mounts again; any other save fails.
+ * - Otherwise (Windows without a shadow copy, macOS without clones): detaches, diffs, and mounts again. A VHDX image
+ *   on a volume that block-clones (Windows ReFS, Dev Drive) is cloned right after the detach and mounted again before
+ *   the diff, which reads the clone; the clone is deleted when `fn` ends or the mount fails. A clone that fails for any
+ *   other reason than the volume being unable to clone mounts the worktree again and saves nothing.
  *
  * A save that keeps the worktree mounted and detaches it returns only once the worktree is mounted
  * again; if that fails, it throws a `not-mounted` error that says the folder is not the worktree and
@@ -4294,27 +4721,29 @@ export async function withQuiescedImage<T>(
 	else await trimLinuxWorktreeIfWasteful(context);
 	const hasFreeze = typeof controller.freeze === "function" && typeof controller.thaw === "function";
 	let quickCopy: QuickImageCopyProbe | undefined;
-	if (hasFreeze || typeof controller.checkpoint === "function") {
+	let noCopy: SnapshotError | undefined;
+	if (hasFreeze) {
 		quickCopy = await probeQuickImageCopy(dirname(context.imagePath));
-		if (quickCopy.supported) {
-			if (hasFreeze) return await diffFrozenCopy(controller, context, fn);
-			// As for a host checkpoint: a stamp read before the copy may only make a later restore treat the image as
-			// changed, never as unchanged when it is not.
-			const cleanImageStamp = await readBackingFileStamp(context.imagePath).catch(() => undefined);
-			try {
-				const value = await diffCheckpointCopy(controller, context, fn);
-				return { value, liveStillMounted: true, ...(cleanImageStamp ? { cleanImageStamp } : {}) };
-			} catch (error) {
-				// A save that may detach the worktree (the one that ends a session) still saves it by detaching it when
-				// the copy or its diff fails; any other save fails, and publishes nothing. A folder that doesn't show the
-				// worktree's image is never detached.
-				const notMounted = error instanceof SnapshotError && error.code === "not-mounted";
-				if (!options.allowDetach || notMounted || context.signal?.aborted) throw error;
+		if (quickCopy.supported) return await diffFrozenCopy(controller, context, fn);
+		if (!options.allowDetach) throw noQuickCopyError(quickCopy);
+	} else if (typeof controller.checkpoint === "function") {
+		// The controller makes its own copy and pauses nothing here, so a stamp read first may only make a later
+		// restore treat the image as changed. A checkpoint that can't copy here (no-quick-copy) saves by detaching,
+		// unless it is one of `refusalsKeepingTheWorktree`. A save that may detach the worktree (the one that ends a
+		// session) also saves it by detaching when the copy or its diff fails otherwise; any other save fails, and
+		// publishes nothing. A folder that doesn't show the worktree's image is never detached.
+		const cleanImageStamp = await readBackingFileStamp(context.imagePath).catch(() => undefined);
+		let copied = true;
+		const value = await diffCheckpointCopy(controller, context, fn).catch((error: unknown) => {
+			const refusal = error instanceof SnapshotError ? error : undefined;
+			if (refusal?.code !== "no-quick-copy" || refusalsKeepingTheWorktree.has(refusal)) {
+				if (!options.allowDetach || refusal?.code === "not-mounted" || context.signal?.aborted) throw error;
 			}
-		} else if (!options.allowDetach && hasFreeze) {
-			// Without a quick copy, a controller that can only detach (the built-in macOS one) saves as it always did.
-			throw noQuickCopyError(quickCopy);
-		}
+			copied = false;
+			noCopy = refusal;
+			return undefined;
+		});
+		if (copied) return { value: value as T, liveStillMounted: true, ...(cleanImageStamp ? { cleanImageStamp } : {}) };
 	}
 
 	if (!options.allowDetach) await trimLinuxWorktree(context);
@@ -4322,8 +4751,19 @@ export async function withQuiescedImage<T>(
 	try {
 		detached = await detachForDiff(controller, context, options.onDetached);
 	} catch (error) {
-		if (!hasFreeze || !(error instanceof SnapshotError) || error.code !== "busy") throw error;
-		return await diffBoundedFullCopy(controller, context, fn, error, quickCopy);
+		if (hasFreeze && error instanceof SnapshotError && error.code === "busy") {
+			return await diffBoundedFullCopy(controller, context, fn, error, quickCopy);
+		}
+		if (!(noCopy && error instanceof SnapshotError && error.code === "busy")) throw error;
+		// Say why the save had to detach, next to what stopped the detach.
+		const busy = new SnapshotError({
+			code: "busy",
+			message: `${error.message} (A save without detaching wasn't possible: ${noCopy.message})`,
+			retryable: error.retryable,
+			cause: error,
+		});
+		if (isUnnamedHolderRefusal(error)) unnamedHolderRefusals.add(busy);
+		throw busy;
 	}
 	const { cleanImageStamp, forcedWhileInUse, bareFolder } = detached;
 	// Where the image's volume block-clones (Windows ReFS, Dev Drive), the worktree is away only while the save detaches it,

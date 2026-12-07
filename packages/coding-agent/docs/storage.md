@@ -4,6 +4,8 @@ sidebarTitle: "Overview"
 description: "Choose where Atomic keeps sessions and Intercom messages, share one PostgreSQL database across machines, move sessions between stores, and handle storage errors."
 ---
 
+Use this page to choose where Atomic keeps sessions and Intercom messages. It's for developers and operators who run Atomic on one machine, across a team, or in CI. By the end of this page, you can pick a store, share one PostgreSQL database across machines, select a store for a single process, and upgrade or migrate an older store.
+
 Atomic saves every session—messages, tool output, and small snapshot pointers—in **session storage**. Session storage keeps conversations, [snapshot storage](/worktree-snapshots/cloud-storage) keeps worktree snapshots, and snapshot data never goes into session storage. By default, sessions live in a local SQLite file (`~/.atomic/workflows/journal.sqlite`) and require no setup. Intercom keeps its own local files on each machine until you point machines at a shared database.
 
 <Columns cols={2}>
@@ -32,6 +34,8 @@ Two rules hold for every store:
 
 ## Which store to choose
 
+The following table matches common situations to a store:
+
 | Situation | Store | Why |
 | --- | --- | --- |
 | One person on one machine | [Local SQLite](/storage/sqlite) (default) | Zero setup, supports snapshots and shared-history forks |
@@ -41,9 +45,9 @@ Two rules hold for every store:
 | Plain-text session files on one machine | [JSONL](/storage/jsonl) | One readable file per session; holds sessions only and copies forks in full |
 | Another database backend | [Custom adapter](/storage/custom-adapters) | Implement `openDatabase` or `openSessionStore` |
 
-To move sessions between stores, see [Exporting and importing sessions](#exporting-and-importing-sessions). Atomic 0.10.11 removed Turso and libSQL support; see [Moving off libSQL](#moving-off-libsql).
+To move sessions between stores, see [Export and import sessions](/storage/export-import). Atomic 0.10.11 removed Turso and libSQL support; see [Move off libSQL](#moving-off-libsql).
 
-## Sharing storage across hosts
+## Share storage across hosts {#sharing-storage-across-hosts}
 
 To share sessions and Intercom across machines, point every machine at the same [PostgreSQL](/storage/postgres) database with the same `prefix`. A prefix prepends a namespace to every table name so several teams can share one database without seeing each other's data.
 
@@ -64,7 +68,7 @@ Sharing Intercom across machines enables **multi-node routing**: an agent on one
 - **Database read access equals full session read access.** A shared session database holds conversations, tool output, snapshot pointers, and Intercom messages in transit. Grant database access only to people and services allowed to read those sessions. Snapshot file data lives separately in [snapshot storage](/worktree-snapshots/cloud-storage) (`snapshots.storage`).
 </Warning>
 
-### Joining a machine to a shared database
+### Join a machine to a shared database {#joining-a-machine-to-a-shared-database}
 
 Create the database and roles once with [Set up the database](/storage/postgres#set-up-the-database), then connect each machine with [Join a machine](/storage/postgres#join-a-machine).
 
@@ -81,7 +85,7 @@ The URL must not include a password. Pass exactly one of `--password-file <path>
 `atomic storage join` replaces any existing top-level `storage` setting without keeping a backup copy. Save your current `storage` value first if you still need it.
 </Note>
 
-### Checking the selected storage
+### Check the selected storage {#checking-the-selected-storage}
 
 Run `atomic storage status` in your project directory (or `atomic storage status --json` for scripts). For both sessions and Intercom, it reports:
 
@@ -92,7 +96,7 @@ Run `atomic storage status` in your project directory (or `atomic storage status
 
 `atomic storage status` is read-only: it never creates files, directories, or tables, and opens local SQLite files read-only. It exits `1` when settings are unreadable, a selection is invalid, an adapter fails to load, or a database does not answer. Interactive sessions also warn at startup if the shared `storage` adapter fails to load.
 
-## Selecting storage per process
+## Select storage per process {#selecting-storage-per-process}
 
 A launcher—such as a CI job or an app running `atomic --mode rpc`—can choose a store for one process without editing `settings.json`. Each option takes the same JSON object as the `storage` setting (`adapter`, `options`, `secrets`, `prefix`):
 
@@ -102,6 +106,8 @@ A launcher—such as a CI job or an app running `atomic --mode rpc`—can choose
 | `--storage-file <path>` | Sessions and Intercom (reads JSON from file) | `storage` |
 | `ATOMIC_STORAGE` | Sessions and Intercom | `storage` |
 | `ATOMIC_SESSIONS_STORAGE` | Sessions only (also accepts `{ "dir": "..." }` for JSONL) | `sessions.storage` |
+
+For example, the following commands start an RPC process on a PostgreSQL store, first through `ATOMIC_STORAGE` and then from a file:
 
 ```bash
 ATOMIC_STORAGE='{"adapter":"@bastani/atomic-storage-postgres","options":{"url":"postgresql://atomic_runtime@db.example.com:5432/atomic"},"secrets":{"password":{"env":"ATOMIC_DB_PASSWORD"}},"prefix":"svc_"}' \
@@ -136,7 +142,9 @@ Interaction rules:
 
 Atomic validates `--storage`, `--storage-file`, `ATOMIC_STORAGE`, and `ATOMIC_SESSIONS_STORAGE` before any session starts, even when a higher-precedence selection wins. Invalid JSON, unknown fields, unreadable files, libSQL selections, or removed team-profile variables (`ATOMIC_PROFILE`, `ATOMIC_TEAM_*`) stop the CLI with exit code `1` and make the SDK throw `StorageConfigError`. Error messages name the variable or flag, never a secret.
 
-### Keeping credentials safe
+### Keep credentials safe {#keeping-credentials-safe}
+
+Follow these rules for storage credentials:
 
 - Process-level options come from the launcher, so they apply even in an untrusted project (see [Security](/security)).
 - Adapter modules run code with Atomic's privileges. Select only adapters you trust.
@@ -170,121 +178,36 @@ Processes sharing an agent directory coordinate writes to `settings.json`, `auth
 <Warning>
 Agent-directory locks work only between processes on one machine accessing the same local filesystem. Do **not** share an agent directory:
 
-- across machines via NFS, SMB, or a cloud-synced folder;
+- across machines through NFS, SMB, or a cloud-synced folder;
 - on one machine across both a host path and a container volume or bind mount.
 
-Give each machine or container its own directory via `ATOMIC_CODING_AGENT_DIR`, and share state through a [PostgreSQL database](#sharing-storage-across-hosts).
+Give each machine or container its own directory with `ATOMIC_CODING_AGENT_DIR`, and share state through a [PostgreSQL database](#sharing-storage-across-hosts).
 </Warning>
 
 If Atomic warns that it cannot open or remove a lock file (such as `settings.json.lock.takeover.lock`), another user usually owns it—often from a previous `sudo` run. Fix ownership or delete the lock file (for example, `sudo chown $USER ~/.atomic/agent/settings.json.lock.takeover.lock`). Until resolved, Atomic takes over a stale lock after 10 seconds.
 
-## Tuning for many concurrent agents
+## Tune for many concurrent agents {#tuning-for-many-concurrent-agents}
 
 Write concurrency depends on the store:
 
-- **PostgreSQL:** writes to different sessions run in parallel up to each process's connection pool limit; writes to the same session wait in line. See [Tuning for many concurrent agents](/storage/postgres#tuning-for-many-concurrent-agents) and [Server tuning](/storage/postgres/tuning).
-- **Local SQLite:** one writer at a time across the database file, with no `settings.json` knob to change. See [Tuning local SQLite](/storage/sqlite#tuning-for-many-concurrent-agents).
+- **PostgreSQL:** writes to different sessions run in parallel up to each process's connection pool limit; writes to the same session wait in line. See [Tune for many concurrent agents](/storage/postgres#tuning-for-many-concurrent-agents) and [Server tuning](/storage/postgres/tuning).
+- **Local SQLite:** one writer at a time across the database file, with no `settings.json` knob to change. See [Local SQLite with many concurrent agents](/storage/sqlite#tuning-for-many-concurrent-agents).
 - **JSONL:** writes to different sessions run in parallel; writes to the same session wait in line. Nothing to configure. See [Several Atomic processes](/storage/jsonl#several-atomic-processes).
 
-## Exporting and importing sessions
+## Export and import sessions {#exporting-and-importing-sessions}
 
-`atomic storage export <dir>` writes sessions to portable JSONL files (one per session), and `atomic storage import <dir>` loads them into a target store. Use them to migrate between stores, move sessions to another machine, or cache sessions between CI runs.
+<div id="layout" />
+<div id="export" />
+<div id="import" />
+<div id="selecting-storage-for-export-and-import" />
+<div id="session-file-format-and-redaction" />
+<div id="persisting-sessions-between-ci-runs" />
 
-```bash
-atomic storage export <dir> [--limit <n>] [--since <time>] [--storage <json> | --storage-file <path>]
-atomic storage import <dir> [--storage <json> | --storage-file <path>]
-```
+`atomic storage export` writes sessions to portable JSONL files, one per session, and `atomic storage import` loads them into a target store, within the limits that [Choose the store to export from or import into](/storage/export-import#choose-the-store-to-export-from-or-import-into) describes. Use them to move sessions between stores or machines, or to keep sessions between CI runs. See [Export and import sessions](/storage/export-import).
 
-Both commands also accept an optional `--sessions` compatibility flag (a no-op, because sessions are all they transfer).
+The sections that this page used to hold are on that page: [Export folder layout](/storage/export-import#export-folder-layout), [Export sessions](/storage/export-import#export-sessions), [Import sessions](/storage/export-import#import-sessions), [Choose the store to export from or import into](/storage/export-import#choose-the-store-to-export-from-or-import-into), [Export file format and redaction](/storage/export-import#export-file-format-and-redaction), and [Keep sessions between CI runs](/storage/export-import#keep-sessions-between-ci-runs).
 
-Each exported file is a complete, standalone copy of one session—including every branch, tool output, worktree snapshot, and the full inherited history of any [shared-history fork](#shared-history-forks). Importing writes standalone sessions, so deleting originals never affects imported copies.
-
-### Layout
-
-```text
-<dir>/
-  sessions/<encodedSessionId>.jsonl   one session per file
-```
-
-Session IDs are URL-encoded (`encodeURIComponent(id)`) in filenames so IDs containing special characters stay portable. Import reads only `*.jsonl` files in `<dir>/sessions` and ignores everything else (including temporary files from an interrupted export). If `<dir>/sessions` does not exist, import adds nothing.
-
-### Export
-
-By default, export writes every session across all projects, including hidden subagent sessions so subagent history travels with its parent.
-
-| Option | Effect |
-| --- | --- |
-| `--limit <n>` | Export only the `n` most recently modified sessions (`n >= 1`). |
-| `--since <time>` | Export only sessions modified at or after `<time>`. A bare date like `2026-11-01` means midnight UTC; a date-time without a zone (`2026-11-01T09:30:00`) uses local time. Add `Z` or an offset (`2026-11-01T09:30:00Z`) to be explicit. |
-
-Export writes each file to a temporary path and atomically renames it when complete. Unchanged files are skipped, and existing files in `<dir>` are never deleted—prune old exports yourself.
-
-### Import
-
-Import validates every file before writing anything. A malformed line, unsupported format version, or conflicting history stops the import with the filename and line number before any data changes.
-
-For each file (matched by session ID):
-
-- Sessions absent from the store are added.
-- Sessions present with fewer entries receive the newer entries.
-- Sessions already up to date are skipped.
-
-Importing the same directory twice is safe and idempotent. If a write fails partway through, import exits `1` and lists which sessions succeeded and which did not (`StorageImportIncompleteError` in the SDK); re-run the same command to finish. Imported sessions work immediately with `--session`, `/resume`, and `history://sessions`.
-
-### Selecting storage for export and import
-
-By default, both commands use the store selected in the current directory. They refuse when that store is a shared database or in-memory store (machines on a shared database already see its sessions).
-
-To export from or import into a specific store—including a shared PostgreSQL database—pass `--storage <json>` or `--storage-file <path>`:
-
-- A relative `path` in `--storage` / `--storage-file` resolves against the **current directory**, not the storage home. Make relative SQLite paths from `settings.json` absolute first. A relative `secrets.file` still resolves against the storage home so `atomic storage join`'s password file works as-is.
-- JSONL `{ "dir": "..." }` and empty `{}` selections are refused with `--storage` / `--storage-file`. (To export from a JSONL directory selected via `--session-dir`, set `ATOMIC_SESSIONS_STORAGE` instead; see [Move to SQLite or PostgreSQL](/storage/jsonl#move-to-sqlite-or-postgresql).)
-
-Example—copying local SQLite sessions into a new PostgreSQL database:
-
-```bash
-atomic storage export ~/moved
-(umask 077; printf 'Runtime password: '; read -rs password; printf '\n'; printf '%s' "$password" > ~/atomic-db-password)
-atomic storage join 'postgresql://atomic_runtime@db.example.com:5432/atomic' --password-file ~/atomic-db-password
-rm ~/atomic-db-password  # atomic storage join keeps its own copy
-jq .storage ~/.atomic/agent/settings.json > new-storage.json
-atomic storage import ~/moved --storage-file new-storage.json
-```
-
-### Session file format and redaction
-
-Export files use session format version 4 (the same format as JSONL directories and `atomic --import <file>`). Line 1 is the session header, and each subsequent line is an entry in append order:
-
-```json
-{"type":"session","version":4,"id":"...","createdAt":"2026-11-12T09:30:00.000Z","cwd":"/repo"}
-{"type":"message","id":"a1b2c3d4","parentId":null,"timestamp":"2026-11-12T09:30:05.000Z","message":{"role":"user","content":"..."}}
-```
-
-Files contain every branch of the session. Tool output and worktree snapshot blobs are embedded once each in base64 and verified by SHA-256 on import.
-
-You can redact secrets (for example replacing a token with `***`) before sharing an export file, provided every line remains valid JSON in its original order and you keep these fields unchanged:
-
-- Header: `type`, `version`, `id`, and `createdAt` (`cwd` determines the project).
-- Every entry: `id`, `parentId`, and `type`.
-- Every `base64` value and `blobs` object (hash-verified on import).
-
-### Persisting sessions between CI runs
-
-On a CI runner that caches `$STATE_DIR` between jobs:
-
-```bash
-# Start of the job, after cache restore
-mkdir -p "$STATE_DIR" && atomic storage import "$STATE_DIR"
-
-# ... run Atomic ...
-
-# End of the job, before cache save
-atomic storage export "$STATE_DIR"
-```
-
-Use `--since` or `--limit` to bound cache size, and resume an imported session with `atomic --session <id>`.
-
-## Moving off libSQL
+## Move off libSQL {#moving-off-libsql}
 
 Atomic 0.10.11 removed libSQL support (Turso, self-hosted `sqld`, and libSQL `file:` databases). To migrate existing sessions to PostgreSQL or local SQLite, export them with `0.10.11-alpha.2` (the last release that reads every libSQL schema, including stores upgraded for [shared-history forks](#shared-history-forks)) and import them with your current release. Forks retain their full history and worktree snapshots keep their content.
 
@@ -314,6 +237,8 @@ Before you start:
     ```
   </Step>
   <Step title="Export sessions with Atomic 0.10.11-alpha.2">
+    Run the export with that release, reading the libSQL setting from the file:
+
     ```bash
     npx -y @bastani/atomic@0.10.11-alpha.2 storage export ~/moved --storage-file old-storage.json
     ```
@@ -367,12 +292,12 @@ If a single database value still exceeds the backend's limit (~1 GB per value on
 
 For what happens to pre-0.11.0 worktree snapshots in existing session databases, see [Pre-0.11.0 Git-format snapshot data](#pre-0110-git-format-snapshot-data).
 
-## Upgrading older stores
+## Upgrade older stores {#upgrading-older-stores}
 
 Some Atomic releases perform one-way store layout upgrades that earlier versions cannot read:
 
 - **Large session entries:** Saving a session entry over 1 MiB on Atomic 0.9.88 or later upgrades the store; older releases then fail with `StorageSchemaVersionError`.
-- **Shared-history forks:** Atomic 0.10.11+ upgrades stores for [shared-history forks](#shared-history-forks) once no earlier release has an open session on the store. See [Older Atomic versions](#older-atomic-versions).
+- **Shared-history forks:** Atomic 0.10.11+ upgrades stores for [shared-history forks](#shared-history-forks) when no earlier release has an open session on the store. See [Older Atomic versions](#older-atomic-versions).
 
 Upgrade all machines sharing a database together.
 
@@ -424,12 +349,17 @@ In one test on Linux (Atomic built from commit `75f5719ff7`), 100 other subagent
 
 ### Older Atomic versions {#older-atomic-versions}
 
-Shared-history forks require Atomic 0.10.11 (or `0.10.11-alpha.2`) or newer. Once a store upgrades, earlier releases refuse to open it with `Unsupported sessions storage schema version 3`.
+Shared-history forks require Atomic 0.10.11 (or `0.10.11-alpha.2`) or newer. After a store upgrades, earlier releases refuse to open it with `Unsupported sessions storage schema version 3`.
 
-- Atomic upgrades a store automatically on open once no earlier release has an active session on it across any machine (crashed sessions expire after about a minute). Until then, forks remain full copies so older releases continue working.
+- Atomic upgrades a store automatically on open when no earlier release has an active session on it across any machine (crashed sessions expire after about a minute). Until then, forks remain full copies so older releases continue working.
 - On PostgreSQL, the least-privilege runtime role cannot create the shared-fork tables. Forks stay full copies without error until the owner runs `atomic storage migrate`.
 
-To upgrade cleanly: upgrade every machine sharing the database to 0.10.11+, then run `atomic storage migrate` as the owner role on PostgreSQL. To move sessions back to an earlier release after an upgrade, run `atomic storage export` (which writes full copies) and import them into a fresh store with the older release. With [debug mode](/development#debugging) enabled, Atomic logs why an upgrade was deferred.
+To upgrade a shared store cleanly:
+
+1. Upgrade every machine that shares the database to 0.10.11 or later.
+2. On PostgreSQL, run `atomic storage migrate` as the owner role.
+
+To move sessions back to an earlier release after an upgrade, run `atomic storage export` (which writes full copies) and import them into a fresh store with the older release. With [debug mode](/development#debugging) enabled, Atomic logs why an upgrade was deferred.
 
 ## Workflow data from earlier releases
 
@@ -441,95 +371,12 @@ Releases before 0.10.0 stored workflow runs under `workflows/journal/`, `workflo
 
 To migrate legacy workflow definitions, see [Migrating workflows](/orchestration/migrating-workflows).
 
-## Storage errors
+## Storage errors {#storage-errors}
 
-This reference covers the typed errors Atomic raises from storage operations. In code, inspect the error class, `code`, and structured fields rather than matching message text. Unless noted otherwise, classes are exported from `@bastani/atomic/storage` (and re-exported from `@bastani/atomic`).
+<div id="common-errors" />
+<div id="session-errors" />
+<div id="database-handle-errors" />
+<div id="handling-errors-in-code" />
+<div id="team-setup-errors" />
 
-### Common errors
-
-| Error | What it means | What to do |
-| --- | --- | --- |
-| `StorageConfigError` | Invalid storage setting, flag, or environment variable (`code: "invalid-config"`, `source`, `field`, `reason`, optional `hint`). | Fix the option named in `field`. Atomic never falls back to another store. |
-| `StorageConfigError` (`libsql-removed`) | A setting, variable, or command references libSQL, Turso, or removed team-profile variables. | Follow [Moving off libSQL](#moving-off-libsql). |
-| `StorageAdapterLoadError` | Adapter module failed to load (`module`, `cause`). | Check that the adapter package is installed and has a default export. |
-| `StorageUnavailableError` | Store could not be reached or opened (`adapter`, `location`, `cause`). | Restore connectivity or file access, then retry. |
-| `StoragePrefixError` | Invalid `prefix` (`prefix`, `reason`: `pattern`, `reserved`, `too-long` with `maxLength`, `identifier-collision` with `identifier`, or `uppercase` on PostgreSQL). | Choose a valid prefix (at most 24 lowercase characters on PostgreSQL). |
-| `StorageSchemaVersionError` | Store was upgraded by a newer Atomic release (`domain`: `sessions` \| `intercom`, `found`, `supported`). | Upgrade Atomic. See [Upgrading older stores](#upgrading-older-stores). |
-| `StoragePayloadTooLargeError` | Value or response exceeded backend limits (`code: "payload-too-large"`, `kind`: `value` \| `response`, `limitBytes`, `actualBytes`, `adapter`, `location`, `retryable: false`, `hint`, `cause`). | Do not retry. Reduce value size or raise custom backend limits. See [Size limits](#size-limits). |
-| `StorageTransientError` | Temporary network, lock, or server failure (`code`: `stream-expired`, `transaction-timeout`, `connection-refused`, `connection-lost`, `lock-conflict`, `read-only-server`; fields: `adapter`, `location`, `outcome`, `attempts`, `retryable: true`, `cause`, optional `hop` and `hopFailure`). It also covers a call that did not run because an earlier one stalled (`call-queue-stalled`, `attempts: 0`). Atomic can retry a call up to 5 total attempts if nothing was written. | Check server or proxy (`hop`) health and retry. If `outcome` is `"unknown"`, read state back before repeating a write. |
-| `StorageOutcomeUnknownError` | Driver could not confirm whether a write committed (`domain`, `id`, `key`). | Read the record back before retrying. |
-| `StorageTransferError` | Export or import failed before writing anything (`path`, optional `line`, `id`, `reason`, `cause`). Exported from `@bastani/atomic`. | Fix the reported file or line and re-run export/import. |
-| `StorageImportIncompleteError` | Import failed after writing some sessions (`written`, `notWritten`, `cause`). Exported from `@bastani/atomic`. | Fix the underlying storage error and re-run `atomic storage import` to finish remaining sessions. |
-
-### Session errors
-
-| Error | Code | What it means | What to do |
-| --- | --- | --- | --- |
-| `SessionBlobError` | `blobs-unsupported` | Store cannot hold tool output files needed by import, fork, branch, or `tool-output://` reads (`sessionId`, `adapter`). | Use SQLite or PostgreSQL, or implement `putBlob`/`getBlob` in a custom store. |
-| `SessionBlobError` | `blob-missing` | A `tool-output://<sha256>` file is missing. Copies, forks, and exports continue with a warning (`sessionId`, `hash`, optional `missing`). | Re-run the tool to regenerate output. |
-| `SessionBlobError` | `blob-incomplete` | Part of a stored tool output file is missing (`sessionId`, `hash`, `bytes`). | Re-run the tool to regenerate output. |
-| `SessionBlobError` | `blob-corrupt` | Imported tool output failed its SHA-256 check; nothing was written (`sessionId`, `hash`, `actualHash`). | Re-export the session from its source store. |
-| `SessionSpillError` | `spill-read-failed` | An in-memory store failed to read released session history spilled under `<agentDir>/released-history` (`directory`, `sessionId`, `bytes`, `errno`, `cause`). Retryable for `EMFILE`, `ENFILE`, `EAGAIN`, `EBUSY`, `EINTR`. | Check permissions and open-file limits, then reopen the session. |
-| `SessionSpillError` | `spill-missing`, `spill-corrupt` | Spilled history file is missing, truncated, or corrupt. That history is lost and the session is omitted from lists. | Leave `released-history` untouched while Atomic runs, or use a persistent store. |
-| `SessionSpillError` | `spill-write-failed`, `spill-dir-refused`, `spill-cleanup-failed` | Spilling or cleanup failed; Atomic warns once and keeps history in memory. Never thrown. The warning names the filesystem error code after the path, such as `…/released-history/…: EACCES (spill-dir-refused)`. | Free disk space or make the agent directory writable. |
-
-Other session errors: `SessionNotFoundError` (`sessionId`), `SessionExistsError` (`sessionId`), `SessionIdMismatchError` (`requested`, `found`), `SessionConflictError` (`sessionId`, `expectedSeq`, `actualSeq`), `SessionFormatVersionError` (`path`, `found`, `supported`), `SessionInvalidTextError` (`field`, `reason`), `SessionInvalidTimestampError` (`field`, `reason`, `value`), and `JsonlStoragePoisonedError` (`location`, `cause`, `rollbackCause`). After `SessionConflictError`, another process wrote first—reopen the session before writing again.
-
-<Note>
-**When a live PostgreSQL session is waiting to save:** Leave it running if you see **Waiting for PostgreSQL to save this session**. Atomic keeps retrying pending saves in order, even in print and JSON modes. See [What to do while PostgreSQL is unavailable](/storage/postgres#when-a-live-session-is-waiting-for-postgresql) for notices, wait settings, and a PgBouncer example.
-
-**When a save fails instead of waiting:** Atomic reports `could not persist the <role> message` along with the reason and stops the current run. Print and JSON modes exit `1`. Interactive mode stays open so you can fix the reported problem and try again.
-</Note>
-
-### Database handle errors
-
-Raised by direct `SqliteDatabase` handles opened in SDK applications. The first four apply to local SQLite handles only (see [SDK and local SQLite API](/storage/sqlite#sdk-and-local-sqlite-api)).
-
-| Error | Code | What it means | What to do |
-| --- | --- | --- | --- |
-| `StorageWriteLockTimeoutError` | `write-lock-timeout` | A write waited `lockWaitMs` with no commit occurring; nothing ran (`adapter`, `location`, `timeoutMs`, `elapsedMs`, `phase`, `holderPid`, `holderHeldMs` or `holderCandidates`, `retryable: true`, `cause`). | Inspect the holding process or raise `lockWaitMs`, then retry. |
-| `StorageWriterQueueUnusableError` | `writer-queue-unusable` | Cross-process queue directories next to the SQLite file (`<file>-writers`, `<file>-wakes`) were inaccessible; nothing ran (`adapter`, `location`, `errno`, `cause`). | Ensure the database directory and queue directories are readable and writable for every writer user. |
-| `StorageWriterQueueDegradedError` | `writer-queue-degraded` | Writes continue, but queue coordination degraded (`watch-unavailable`, `wake-failed`, `stale-ticket-kept`, `holder-record-unavailable`). Logged once per reason; never thrown. | Raise the OS file-watch limit, fix queue permissions, or clean abandoned queue entries. |
-| `StorageUnsupportedOperationError` | `unsupported-operation` | `getWriterQueueStats` or `getWriterQueueDegradation` was called on a non-local-SQLite handle (`operation`, `adapter`, `location`). | Pass a handle from `openNodeSqliteDatabase` or `wrapNodeSqliteDatabase`. |
-| `StorageInvalidTextError` | — | A text binding contains U+0000 (`parameterIndex`, `reason`). | Strip U+0000, or store the value as JSON or binary (`Uint8Array`). |
-| `StoreClosedError`, `StorageTransactionClosedError` | — | Store is closed, or a transaction handle was used after its callback settled. | Open a new store, or use only the active callback's transaction handle. |
-| `StorageRollbackError` | — | Rollback failed after a transaction error (`cause`, `rollbackCause`). | Do not assume the transaction rolled back cleanly. |
-
-### Handling errors in code
-
-- **Cross-process type guards:** `isStorageConfigError`, `isStorageWriteLockTimeoutError`, `isStorageUnsupportedOperationError`, `isStorageWriterQueueDegradedError`, `isStorageWriterQueueUnusableError`, `isStorageTransientError`, `isSessionBlobError`, `isSessionSpillError`, and `isStorageError`. Code lists: `STORAGE_TRANSIENT_ERROR_CODES`, `SESSION_BLOB_ERROR_CODES`, and `SESSION_SPILL_ERROR_CODES`.
-- **Cause-chain inspection:** `findStorageWriteLockTimeoutError(error)` and `isRetryableStorageError(error)` inspect up to 8 levels of `cause`.
-- **Cross-process serialization:** `serializeStorageError(error)` and `rehydrateStorageError(json)` preserve class, fields, `cause`, `rollbackCause`, and `cleanupCause`. Unknown subclasses rehydrate as `StorageError` retaining `name`, `code`, and fields.
-- **Cancellation:** Session listings accept an `AbortSignal` and reject with the signal's `reason` (such as `AbortError`).
-
-### Errors from `atomic storage join` {#team-setup-errors}
-
-`atomic storage join`, `atomic storage migrate --db`, [`atomic team status`](/guides/team-setup), and the SDK's `getTeamProfile()` raise `TeamProfileConfigError` (invalid inputs; nothing changed) or `TeamProfileError` (runtime failure after inputs validated). Error messages name variables, flags, and file paths, never credentials.
-
-| `TeamProfileConfigError` code | When |
-| --- | --- |
-| `libsql-removed` | A libSQL URL is passed, `atomic team join`/`leave` is invoked, or legacy team variables (`ATOMIC_PROFILE`, `ATOMIC_TEAM_URL`, `ATOMIC_TEAM_TOKEN`, `ATOMIC_TEAM_TOKEN_FILE`, `ATOMIC_TEAM_PREFIX`) are set. See [Moving off libSQL](#moving-off-libsql). |
-| `unsupported-url` | URL does not start with `postgres://` or `postgresql://`. |
-| `credential-in-url` | URL embeds a password. |
-| `missing-token` | None of `--password-file`, `--token-file`, or `--auth` was provided. |
-| `conflicting-token` | More than one of `--password-file`, `--token-file`, and `--auth` was provided. |
-| `unsupported-auth` | `--auth` is not `azure`, `aws`, or `gcp` (or their long forms). |
-| `unreadable-token-file` | Password or token file cannot be read (`path` names it). |
-| `empty-token` | Password or token file is empty. |
-| `invalid-prefix` | Prefix breaks PostgreSQL [prefix rules](/storage/postgres#share-one-database-between-teams). |
-| `unknown-command`, `unknown-option`, `unexpected-argument` | Invalid `atomic team` CLI arguments. |
-
-`TeamProfileError` carries `code`, `subject`, `hint`, `retryable`, and optional `detail` and `cause`:
-
-| `TeamProfileError` code | When | What to do |
-| --- | --- | --- |
-| `settings-unreadable` | Settings file (`subject`) cannot be read or parsed. Nothing changed. | Fix the settings file and retry. |
-| `adapter-not-installed` | `@bastani/atomic-storage-postgres` cannot be loaded. Nothing changed. | Run `atomic install npm:@bastani/atomic-storage-postgres`. |
-| `auth-unavailable` | Cloud IAM sign-in failed during `--auth` (missing cloud SDK library or unavailable identity). Nothing changed. Not retryable. | Install the cloud library named in the error and check the machine's cloud identity. |
-| `connection-failed` | Server refused the connection or `SELECT 1` failed. Nothing changed. Retryable. | Check the URL, credentials, and network, then retry. |
-| `connection-timeout` | Server did not answer within 15 seconds (thrown as `TeamProfileTimeoutError`). Nothing changed. Retryable. | Verify database reachability, then retry. |
-| `token-write-failed` | Private password file could not be written in the agent directory. Nothing changed. | Make the agent directory writable. |
-| `settings-write-failed` | Settings could not be saved; previous setting and password file stay intact. | Make the settings file writable or free disk space. |
-| `settings-locked` | Another process held the settings lock. Nothing changed. Retryable. | Retry after a few seconds (stale locks expire after 10 seconds). |
-
-In code, check these across processes with `isTeamProfileError()`, `isTeamProfileTimeoutError()`, `isTeamProfileConfigError()`, and `isRetryableTeamProfileError()` (walks up to 8 levels of `cause`). Use `serializeTeamError(error)` and `rehydrateTeamError(json)` to pass them across processes without credentials. `POSTGRES_STORAGE_JOIN_HINT` holds `atomic storage join <postgres-url> --password-file <path>`.
+Storage operations raise typed errors with a `code` and structured fields. For every error, what it means, and what to do, see [Storage errors](/storage/errors): [Common errors](/storage/errors#common-errors), [Session errors](/storage/errors#session-errors), [Database handle errors](/storage/errors#database-handle-errors), [Handle storage errors in code](/storage/errors#handling-errors-in-code), and [Errors from `atomic storage join`](/storage/errors#team-setup-errors).

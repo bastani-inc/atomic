@@ -75,6 +75,9 @@ Options:
   --context-window N  The scripted model's context window in tokens, 32768-10000000 (default 65536). The model
                     reports about one token per 4 bytes of each request, and Atomic compacts a session's context
                     as it nears the window. With 200000 or fewer, the main session must compact at least once
+  --heap-history FILE  JSON lines of earlier nightly runs' D4 growth. Once it holds 7, D4 also fails when this
+                    run grows faster than the larger of 150% of the last 7's median and that median plus
+                    0.5 MB/min; a run at that limit passes. A run whose D4 passes adds its line
   --seed N          Seed for the imported history and the model's choices, 0-2147483647 (default 1)
   --keep            Keep the run's temporary folder (the Atomic home and the imported sessions)
   -h, --help        Show this help
@@ -86,6 +89,7 @@ interface Options {
 	readonly children: number;
 	readonly minutes: number;
 	readonly contextWindow: number;
+	readonly heapHistory: string | undefined;
 	readonly seed: number;
 	readonly keep: boolean;
 }
@@ -102,7 +106,7 @@ function parseOptions(argv: readonly string[]): Options | "help" {
 			keep = true;
 			continue;
 		}
-		if (!["--bin", "--out", "--children", "--minutes", "--context-window", "--seed"].includes(arg))
+		if (!["--bin", "--out", "--children", "--minutes", "--context-window", "--heap-history", "--seed"].includes(arg))
 			throw new UsageError(`Unknown argument: ${arg}`);
 		const value = argv[index + 1];
 		if (value === undefined || value.startsWith("--")) throw new UsageError(`${arg} needs a value`);
@@ -126,6 +130,7 @@ function parseOptions(argv: readonly string[]): Options | "help" {
 		children: integer("children", 20, 1, 200),
 		minutes: integer("minutes", 10, 6, 120),
 		contextWindow: integer("context-window", 65_536, 32_768, 10_000_000),
+		heapHistory: values.has("heap-history") ? resolve(values.get("heap-history") as string) : undefined,
 		seed: integer("seed", 1, 0, 2 ** 31 - 1),
 		keep,
 	};
@@ -590,13 +595,16 @@ for (let round = 0; round < 3; round++) {
 }
 
 let notices: NoticeReport | { error: string };
-let compactions: { parent: number; children: number } | undefined;
+let compactions: { parent: number; children: number; parentTimes: number[] } | undefined;
 try {
 	const sessions = readSessionStore();
 	notices = countNotices(sessions.children, sessions.parent, endedAt, SHELL_DONE, CHILD_FINISHED);
 	const count = (entries: readonly StoredEntry[]): number =>
 		entries.filter((entry) => entry.type === "compaction").length;
 	compactions = {
+		parentTimes: sessions.parent
+			.filter((entry) => entry.type === "compaction" && entry.timestamp !== undefined)
+			.map((entry) => Date.parse(entry.timestamp as string)),
 		parent: count(sessions.parent),
 		children: sessions.children.reduce((sum, entries) => sum + count(entries), 0),
 	};
@@ -616,7 +624,9 @@ const jsonLines = <T>(file: string): T[] =>
 				return [];
 			}
 		});
-const probes = jsonLines<{ pid: number; role: string; minute: number; afterGc?: { heapUsed: number } }>("probe.jsonl");
+const probes = jsonLines<{ t: number; pid: number; role: string; minute: number; afterGc?: { heapUsed: number } }>(
+	"probe.jsonl",
+);
 const engineStarts = jsonLines<{ type: string; role: string; at: string; pid: number }>("event-loop-blocks.jsonl")
 	.filter((line) => line.type === "start" && line.role === "engine")
 	.map((line) => ({ at: line.at, pid: line.pid }));
@@ -626,7 +636,21 @@ for (const probe of engineProbes) heapPids.set(probe.pid, (heapPids.get(probe.pi
 const heapPid = [...heapPids].sort((a, b) => b[1] - a[1])[0]?.[0];
 const heap: HeapSample[] = engineProbes
 	.filter((probe) => probe.pid === heapPid)
-	.map((probe) => ({ minute: probe.minute, heapUsedBytes: probe.afterGc?.heapUsed ?? 0 }));
+	.map((probe) => ({ minute: probe.minute, at: probe.t, heapUsedBytes: probe.afterGc?.heapUsed ?? 0 }));
+/** Earlier nightly runs' D4 growth, oldest first: one JSON line each, `{ "at": ..., "growth": ... }`. */
+const heapHistory = (
+	options.heapHistory !== undefined && existsSync(options.heapHistory) ? readFileSync(options.heapHistory, "utf8") : ""
+)
+	.split("\n")
+	.filter(Boolean)
+	.flatMap((line) => {
+		try {
+			const growth = (JSON.parse(line) as { growth?: unknown }).growth;
+			return typeof growth === "number" && Number.isFinite(growth) ? [growth] : [];
+		} catch {
+			return [];
+		}
+	});
 const steer = server.steerReport();
 const evidence: Evidence = {
 	run: {
@@ -646,6 +670,8 @@ const evidence: Evidence = {
 		parentRequestBytes: { ...server.parentRequestBytes },
 	},
 	children: options.children,
+	compactionTimes: compactions?.parentTimes ?? [],
+	heapHistory,
 	engineStarts,
 	notices,
 	steer,
@@ -705,6 +731,12 @@ for (const result of results) {
 				? " (expected to fail: remove it from EXPECTED_FAILURES in checks.ts)"
 				: "";
 	log(`${result.name}: ${result.pass ? "PASS" : "FAIL"}${note}  ${result.detail}`);
+}
+// A night whose D4 passed joins the trend; a failing one doesn't, so a leak can't raise the median it is judged by.
+const heapCheck = results.find((result) => result.name === "D4");
+if (options.heapHistory !== undefined && heapCheck?.pass && heapCheck.heapGrowth !== undefined) {
+	appendFileSync(options.heapHistory, `${JSON.stringify({ at: endedAt, version, growth: heapCheck.heapGrowth })}\n`);
+	log(`recorded D4 growth ${heapCheck.heapGrowth.toFixed(2)} MB/min in ${options.heapHistory}`);
 }
 const code = exitCodeOf(results, EXPECTED_FAILURES);
 log(`delivery smoke ${verdictOf(results, EXPECTED_FAILURES)}`);

@@ -456,7 +456,7 @@ The following table lists the parameters for the `subagent` tool:
 | `task` | string | None | Task prompt for single mode. |
 | `action` | string | None | `models`, `list`, `get`, `create`, `update`, `delete`, `status`, `wait`, `pause`, `resume`, or `quit`. Removed actions `kill` and `interrupt` fail with an error naming `quit`. |
 | `config` | object or JSON string | None | Agent definition for `create` or `update`. |
-| `id` | string | None | Target ID for `wait` (task ID), `status` (run ID or child ID), or `pause`, `resume`, and `quit` (child ID `<runId>:<index>`, task ID, Intercom name, or single-child run ID). `runId` remains a legacy alias. |
+| `id` | string | None | Target ID for `wait` (task ID; `wait` reports only that task), `status` (run ID or child ID), or `pause`, `resume`, and `quit` (child ID `<runId>:<index>`, any task ID the child has run as, Intercom name, or single-child run ID; the action applies to the child's current task). `runId` remains a legacy alias. |
 | `budgetMs` | number | Session wait budget | Observation budget in milliseconds for `action: "wait"`; not a child execution deadline. |
 | `heartbeatMs` | number | `900000` (15 min) | Heartbeat cadence in milliseconds while a child runs (`0` disables, minimum `60000`). |
 | `message` | string | None | Optional prompt steer for `action: "resume"`. |
@@ -505,7 +505,7 @@ subagent({ action: "quit", all: true })
 Replace the following:
 
 - `RUN_ID`: The run ID returned when the subagent run started.
-- `CHILD_ID`: A child ID (`<runId>:<index>`), task ID, Intercom name, or single-child run ID.
+- `CHILD_ID`: A child ID (`<runId>:<index>`), any task ID the child has run as, Intercom name, or single-child run ID.
 
 `status` lists the children this session launched that remain active in this process, formatted as `<run-id>/<agent>_<n> — <state> (loaded|cold) · id <child-id>`, followed by the failure or interruption cause when applicable. Children launched by other sessions are not listed. A child that fails to start within `sessionStartTimeoutMs` (default 5 minutes) fails with a `SessionStartTimeoutError` whose `phase` names what blocked it (`admission`, `setup`, `dispatch`, or `event-loop`); see [subagent start timeouts](https://docs.bastani.ai/subagents#subagent-start-timeouts).
 

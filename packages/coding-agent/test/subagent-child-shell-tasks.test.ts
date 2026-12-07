@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { afterEach, test, vi } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.js";
-import { replaceSessionTaskOwner } from "../src/core/agent-session-tasks.js";
 import type { SubagentChildPolicy } from "../src/core/extensions/index.js";
 import { createAgentSession } from "../src/core/sdk.js";
 import type { CreateAgentSessionOptions } from "../src/core/sdk-types.js";
@@ -267,7 +266,7 @@ test("a child's settled and acknowledged shells leave no launch record in the pa
 	for (const shell of background) assert.equal(completionNotices(child, shell), 1);
 });
 
-test("a child acknowledgement forgets delivery in the host it used before replacement (#5342)", async () => {
+test("a child acknowledgement that lands after its parent's task owner closed still forgets the delivery (#5342)", async () => {
 	const root = tempRoot();
 	const parent = await newSession(root);
 	const { child } = await childOf(parent, root);
@@ -289,11 +288,6 @@ test("a child acknowledgement forgets delivery in the host it used before replac
 	await acknowledging.promise;
 	assert.equal(childDeliveryCount(host), 1);
 	await parent.closeSessionTasks();
-	replaceSessionTaskOwner(
-		parent as unknown as import("../src/core/agent-session-methods.ts").AgentSessionInternalSurface,
-	);
-	const replacement = parent.getAgentTaskHost();
-	assert.notEqual(replacement, host);
 	acknowledgement.resolve();
 
 	await vi.waitFor(
@@ -304,7 +298,6 @@ test("a child acknowledgement forgets delivery in the host it used before replac
 		{ timeout: 10000 },
 	);
 	assert.equal(completionNotices(child, shell), 1);
-	assert.equal(childDeliveryCount(replacement), 0);
 });
 
 test("a failed own notice in a mixed batch never repeats the child's notice (#5342)", async () => {
@@ -338,11 +331,10 @@ test("a failed own notice in a mixed batch never repeats the child's notice (#53
 	await release(parent, own);
 	await gateHit.promise;
 	await release(parent, shell);
-	const internal = parent as unknown as import("../src/core/agent-session-methods.ts").AgentSessionInternalSurface;
-	await vi.waitFor(() => assert.equal(internal._taskCompletionOutbox?.pending.length, 2), { timeout: 10000 });
+	// The child's notice goes on while the parent's own notice is still being saved (#7111).
+	await vi.waitFor(() => assert.equal(completionNotices(child, shell), 1), { timeout: 10000 });
 	gate.resolve();
 	await vi.waitFor(() => assert.ok(failures >= 1), { timeout: 10000 });
-	await vi.waitFor(() => assert.equal(completionNotices(child, shell), 1), { timeout: 10000 });
 	await vi.waitFor(() => assert.ok(acknowledgedBy(parent, shell)), { timeout: 10000 });
 	// The own notice whose save failed goes again without anyone asking for another flush (#7111).
 	await vi.waitFor(() => assert.ok(acknowledgedBy(parent, own)), { timeout: 10000 });

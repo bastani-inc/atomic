@@ -136,3 +136,56 @@ test("a returned call whose work continues in the background stays alone and spl
 	}
 	assert.equal(view(), "a=head read:2 b=hidden y=alone c=head read:2 d=hidden");
 });
+
+function provisionalHarness() {
+	const tracker = new ToolGroupTracker();
+	const provisional = new Map<string, boolean>();
+	const call = (id: string, toolName: string) =>
+		tracker.append(id, toolName, "pending", (_role, _head, value) => provisional.set(id, value));
+	const view = (ids: readonly string[]) =>
+		ids.map((id) => `${id}=${provisional.get(id) === true ? "P" : "-"}`).join(" ");
+	return { tracker, call, view };
+}
+
+test("a finished read is provisional while a read it could still group with is running", () => {
+	const { tracker, call, view } = provisionalHarness();
+	for (const id of ["a", "b", "c"]) call(id, "read");
+	tracker.settle("a", "done");
+	assert.equal(view(["a", "b", "c"]), "a=P b=- c=-");
+	tracker.settle("b", "done");
+	assert.equal(view(["a", "b", "c"]), "a=- b=- c=-");
+	tracker.settle("c", "done");
+	assert.equal(view(["a", "b", "c"]), "a=- b=- c=-");
+});
+
+test("a read that finishes before the running reads ahead of it is provisional too", () => {
+	const { tracker, call, view } = provisionalHarness();
+	for (const id of ["a", "b", "c"]) call(id, "read");
+	tracker.settle("c", "done");
+	assert.equal(view(["a", "b", "c"]), "a=- b=- c=P");
+	tracker.settle("a", "done");
+	assert.equal(view(["a", "b", "c"]), "a=P b=- c=P");
+});
+
+test("a finished read is settled once the call next to it fails or cannot group", () => {
+	const { tracker, call, view } = provisionalHarness();
+	call("a", "read");
+	call("b", "read");
+	call("e", "edit");
+	call("c", "read");
+	tracker.settle("a", "done");
+	tracker.settle("c", "done");
+	assert.equal(view(["a", "c"]), "a=P c=-");
+	tracker.settle("b", "failed");
+	assert.equal(view(["a", "c"]), "a=- c=-");
+});
+
+test("a barrier keeps a finished read from waiting on the calls after it", () => {
+	const { tracker, call, view } = provisionalHarness();
+	call("x", "edit");
+	call("a", "read");
+	tracker.settle("a", "done");
+	tracker.break();
+	call("c", "read");
+	assert.equal(view(["a", "c"]), "a=- c=-");
+});

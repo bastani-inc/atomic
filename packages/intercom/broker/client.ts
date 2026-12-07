@@ -1338,22 +1338,25 @@ export class IntercomClient extends EventEmitter {
 		) {
 			throw new Error("Invalid delivery_failed message");
 		}
+		// A message that may have reached its recipient is never reported refused: outcome unknown wins over any refusal
+		// the answer also names, such as the id conflict of a forwarded message whose id another send took meanwhile.
+		const outcomeUnknown = brokerMessage.outcomeUnknown === true;
 		// #4997, #5101: carried apart from the wire `reasonCode`, so older clients, which validate it, are not refused it.
-		const routeUnavailable = brokerMessage.routeUnavailable === true && reasonCode === undefined;
-		const outcomeUnknown = brokerMessage.outcomeUnknown === true && reasonCode === undefined && !routeUnavailable;
-		const result: SendResult = {
-			id: messageId,
-			delivered: false,
-			reason,
-			...(reasonCode === undefined ? {} : { reasonCode }),
-			...(routeUnavailable ? { reasonCode: "route_unavailable" as const } : {}),
-			...(outcomeUnknown ? { reasonCode: "outcome_unknown" as const } : {}),
-			...(releasedReplyError === undefined ? {} : { error: rehydrateIntercomReleasedReplyError(releasedReplyError) }),
-			...(hostedSessionError === undefined ? {} : { error: rehydrateIntercomHostedSessionError(hostedSessionError) }),
-			...(recipientError === undefined
-				? {}
-				: { reasonCode: recipientError.code, error: rehydrateIntercomRecipientGoneError(recipientError) }),
-		};
+		const routeUnavailable = !outcomeUnknown && brokerMessage.routeUnavailable === true && reasonCode === undefined;
+		const result: SendResult = outcomeUnknown
+			? { id: messageId, delivered: false, reason, reasonCode: "outcome_unknown" }
+			: {
+					id: messageId,
+					delivered: false,
+					reason,
+					...(reasonCode === undefined ? {} : { reasonCode }),
+					...(routeUnavailable ? { reasonCode: "route_unavailable" as const } : {}),
+					...(releasedReplyError === undefined ? {} : { error: rehydrateIntercomReleasedReplyError(releasedReplyError) }),
+					...(hostedSessionError === undefined ? {} : { error: rehydrateIntercomHostedSessionError(hostedSessionError) }),
+					...(recipientError === undefined
+						? {}
+						: { reasonCode: recipientError.code, error: rehydrateIntercomRecipientGoneError(recipientError) }),
+				};
 		if (attemptId === undefined) this.pendingSends.resolveLegacy(messageId, result);
 		else this.pendingSends.resolve(messageId, attemptId, result);
 		break;

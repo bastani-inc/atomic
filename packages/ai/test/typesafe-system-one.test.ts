@@ -393,7 +393,7 @@ describe("TypeSafe System One", () => {
 		});
 
 		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toBe("Request timed out after 5ms");
+		expect(result.errorMessage).toBe("Request timed out after 5 milliseconds");
 	});
 
 	it("creates a fresh timeout for every retry attempt", async () => {

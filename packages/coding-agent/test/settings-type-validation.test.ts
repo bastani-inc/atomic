@@ -176,6 +176,12 @@ describe("settings type validation (#4902)", () => {
 			["httpIdleTimeoutMs", "websocketConnectTimeoutMs", "streamDeadlineMs"],
 		);
 		assert.throws(() => manager.getHttpIdleTimeoutMs(), /Invalid httpIdleTimeoutMs setting/);
+		assert.throws(
+			() => manager.getSnapshotStorageConfig({ env: {}, cwd: projectDir, agentDir }),
+			(error: unknown) =>
+				error instanceof Error &&
+				error.message.startsWith(`"snapshots" in ${globalPath} must be an object, not number (invalid-setting).`),
+		);
 		assert.equal(manager.getGlobalSettings().streamDeadlineMs, true);
 	});
 

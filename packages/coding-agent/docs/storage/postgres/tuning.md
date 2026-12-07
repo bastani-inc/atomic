@@ -4,16 +4,18 @@ sidebarTitle: "Server tuning"
 description: "Server-side tuning for a PostgreSQL database shared by many Atomic agents: network distance, connections, memory and huge pages, query profiling, busy tables, compression, and upgrades."
 ---
 
-This guide covers server-side tuning for the PostgreSQL instance behind your Atomic fleet. Complete [PostgreSQL setup](/storage/postgres) first.
+This guide is for database administrators and platform engineers tuning a PostgreSQL 16 or newer instance shared by many Atomic agents. By the end of this page, you can size connections and memory, profile slow queries, and keep Atomic's busy tables and search index fast.
 
-Table names below assume the default schema (`atomic`) and no `prefix`. When a `prefix` is configured, every table name starts with it (for example, `prefix: "team_"` maps `atomic.session_sessions` to `atomic.team_session_sessions`).
+Complete [PostgreSQL setup](/storage/postgres) first. For role administration, Transport Layer Security (TLS), proxies, and PgBouncer configuration, see [PostgreSQL setup](/storage/postgres) and [Use PgBouncer with PostgreSQL](/storage/postgres/pgbouncer).
+
+Table names in this guide assume the default schema (`atomic`) and no `prefix`. When a `prefix` is configured, every table name starts with it (for example, `prefix: "team_"` maps `atomic.session_sessions` to `atomic.team_session_sessions`).
 
 ## Where the time goes
 
 Three bottlenecks typically limit multi-agent throughput on PostgreSQL:
 
 - **Round trips:** Every save waits for the server to acknowledge it; higher network latency adds directly to every save and lock hold time.
-- **Connections:** Exceeding `max_connections` rejects new work with errors.
+- **Connections:** Exceeding `max_connections` rejects incoming connections with errors.
 - **Locks:** Agents writing to the same session wait in line for each other.
 
 Run these diagnostic queries as an administrator (replace `atomic` with your database name):
@@ -46,9 +48,9 @@ FROM pg_stat_activity
 WHERE backend_type = 'client backend';
 ```
 
-On the database host itself, check `uptime`: if load average sits well below CPU core count while agents feel slow, the workload is waiting on network latency or locks rather than CPU.
+On the database host itself, check `uptime`: if load average sits well under CPU core count while agents feel slow, the workload is waiting on network latency or locks rather than CPU.
 
-If agents sharing a database frequently pause while other agents check in or recover unanswered messages, update Atomic on every machine using that database. A busy check-in should not delay unrelated sessions. The improvement also works through PgBouncer in transaction mode and needs no settings change.
+If agents sharing a database frequently pause while other agents check in or recover unanswered messages, update Atomic on every machine using that database. A busy check-in shouldn't delay unrelated sessions. The improvement also works through PgBouncer in transaction mode and needs no settings change.
 
 ## Put the database close to the agents
 
@@ -64,13 +66,15 @@ Run PostgreSQL in the same region—and ideally the same availability zone—as 
 
 ## Connections
 
-Each Atomic process opens up to `maxConnections + readerMaxConnections` connections (10 by default), plus 1 wake-up connection per Intercom broker. See [Count the connections Atomic needs](/storage/postgres#count-the-connections-atomic-needs) and [Tuning for many concurrent agents](/storage/postgres#tuning-for-many-concurrent-agents) for sizing.
+Each Atomic process opens up to `maxConnections + readerMaxConnections` connections (10 by default: 8 main plus 2 reader), plus 1 wake-up connection per Intercom broker. See [Count the connections Atomic needs](/storage/postgres#count-the-connections-atomic-needs) and [Tune for many concurrent agents](/storage/postgres#tuning-for-many-concurrent-agents) for sizing.
 
 On the server:
 
 - **`max_connections`** (requires restart): set high enough for Atomic's connections (or PgBouncer's server pool), one wake-up connection per broker, and admin/monitoring overhead.
-- **Per-role cap:** cap `atomic_runtime` to PgBouncer's pool plus broker wake-ups plus a safety margin so a fleet surge cannot starve administrators (see [Connection limits](/storage/postgres/pgbouncer#connection-limits)).
+- **Per-role cap:** cap `atomic_runtime` to PgBouncer's pool plus broker wake-ups plus a safety margin so a fleet surge can't starve administrators (see [Connection limits](/storage/postgres/pgbouncer#connection-limits)).
 - **Connection pooler:** deploy [PgBouncer](/storage/postgres/pgbouncer) when fleet demand exceeds `max_connections`.
+
+Inspect `max_connections` and cap the runtime role with the following SQL:
 
 ```sql
 SHOW max_connections;
@@ -78,6 +82,8 @@ ALTER ROLE atomic_runtime CONNECTION LIMIT 300;
 ```
 
 ## Memory
+
+Configure `shared_buffers` and Linux huge pages so PostgreSQL caches Atomic's working set without excessive page-table overhead.
 
 ### Shared buffers
 
@@ -94,21 +100,28 @@ PostgreSQL uses huge pages automatically when `huge_pages` is `try` (default) or
     Stop PostgreSQL first (`-C` reads this only while stopped), then run `postgres` as the `postgres` user (on Debian/Ubuntu, adjust `18` for your PostgreSQL version):
 
     ```bash
-    sudo -u postgres /usr/lib/postgresql/18/bin/postgres -D /var/lib/postgresql/18/main -C shared_memory_size_in_huge_pages -c config_file=/etc/postgresql/18/main/postgresql.conf
+    PGDATA=/var/lib/postgresql/18/main
+    CONF=/etc/postgresql/18/main/postgresql.conf
+    sudo -u postgres env "PATH=/usr/lib/postgresql/18/bin:$PATH" \
+      postgres -D "$PGDATA" -C shared_memory_size_in_huge_pages \
+      -c "config_file=$CONF"
     ```
 
-    Elsewhere, `postgres -D <data-dir> -C shared_memory_size_in_huge_pages` is usually enough. Note the printed count (for example `4259`).
+    Elsewhere, `postgres -D DATA_DIR -C shared_memory_size_in_huge_pages` (replacing `DATA_DIR` with your PostgreSQL data directory) is usually enough. Note the printed count (for example `4259`).
   </Step>
   <Step title="Reserve slightly more pages persistently">
     Round up with headroom (for example `4350` for `4259` needed):
 
     ```bash
-    echo 'vm.nr_hugepages = 4350' | sudo tee /etc/sysctl.d/60-postgresql-hugepages.conf
+    echo 'vm.nr_hugepages = 4350' \
+      | sudo tee /etc/sysctl.d/60-postgresql-hugepages.conf
     sudo sysctl -p /etc/sysctl.d/60-postgresql-hugepages.conf
     grep HugePages_Total /proc/meminfo
     ```
   </Step>
   <Step title="Start PostgreSQL and verify">
+    Start PostgreSQL and check its huge-page status:
+
     ```sql
     SHOW huge_pages_status;
     ```
@@ -134,6 +147,8 @@ Use `pg_stat_statements` to measure total and per-call execution time across all
     ```
   </Step>
   <Step title="Create the extension as a superuser or managed-service admin">
+    Connect to the `atomic` database and install `pg_stat_statements`:
+
     ```sql
     CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
     ```
@@ -152,7 +167,9 @@ Run these queries in the `atomic` database:
 Top queries by total execution time (start here):
 
 ```sql
-SELECT calls, round(total_exec_time) AS total_ms, round(mean_exec_time::numeric, 2) AS mean_ms,
+SELECT calls,
+       round(total_exec_time) AS total_ms,
+       round(mean_exec_time::numeric, 2) AS mean_ms,
        left(query, 100) AS query
 FROM pg_stat_statements
 ORDER BY total_exec_time DESC
@@ -162,7 +179,9 @@ LIMIT 10;
 Slowest frequent queries on average:
 
 ```sql
-SELECT calls, round(mean_exec_time::numeric, 2) AS mean_ms, round(max_exec_time::numeric, 2) AS max_ms,
+SELECT calls,
+       round(mean_exec_time::numeric, 2) AS mean_ms,
+       round(max_exec_time::numeric, 2) AS max_ms,
        left(query, 100) AS query
 FROM pg_stat_statements
 WHERE calls > 50
@@ -173,8 +192,12 @@ LIMIT 10;
 Share of total execution time spent waiting on Atomic's advisory locks (`pg_advisory_xact_lock`—a high percentage means agents are contending on the same data rather than waiting on PostgreSQL):
 
 ```sql
-SELECT round((100 * sum(total_exec_time) FILTER (WHERE query LIKE '%pg_advisory%')
-             / nullif(sum(total_exec_time), 0))::numeric, 1) AS lock_share_percent
+SELECT round(
+         (100 * sum(total_exec_time)
+            FILTER (WHERE query LIKE '%pg_advisory%')
+          / nullif(sum(total_exec_time), 0))::numeric,
+         1
+       ) AS lock_share_percent
 FROM pg_stat_statements;
 ```
 
@@ -192,13 +215,13 @@ Three small tables receive frequent updates:
 | --- | --- |
 | `atomic.session_sessions` | One row per session, updated on every save |
 | `atomic.intercom_leases` | Broker membership and presence leases renewed every 10 seconds |
-| `atomic.snapshot_session_links` | Parent/child worktree snapshot links updated as sessions append entries |
+| `atomic.snapshot_session_links` | Parent/child session entry links updated as sessions append entries (retains its historical table name) |
 
 ### Clean them up sooner
 
-Because PostgreSQL uses MVCC, every update leaves a dead tuple until autovacuum reclaims it. PostgreSQL's default 20% dead-tuple ratio can let thousands of dead versions accumulate on small, hot tables.
+Because PostgreSQL uses multiversion concurrency control (MVCC), every update leaves a dead tuple until autovacuum reclaims it. PostgreSQL's default 20% dead-tuple ratio can let thousands of dead versions accumulate on small, hot tables.
 
-`atomic storage migrate` (run as the owner role) automatically configures fixed dead-tuple autovacuum thresholds: `500` for `session_sessions` and `intercom_leases`, and `1000` for `snapshot_session_links`. No restart is needed, and `migrate` preserves any custom threshold you have set manually:
+`atomic storage migrate` (run as the owner role) automatically configures fixed dead-tuple vacuum and analyze autovacuum thresholds (`scale_factor = 0`): `500` for `session_sessions` and `intercom_leases`, and `1000` for `snapshot_session_links`. No restart is needed, and `migrate` preserves any custom threshold you have set manually:
 
 ```sql
 ALTER TABLE atomic.session_sessions SET (autovacuum_vacuum_threshold = 2000);
@@ -209,18 +232,22 @@ Inspect live and dead tuples and last cleanup time:
 ```sql
 SELECT relname, n_live_tup, n_dead_tup, last_autovacuum
 FROM pg_stat_user_tables
-WHERE relname IN ('session_sessions', 'intercom_leases', 'snapshot_session_links');
+WHERE relname IN (
+  'session_sessions',
+  'intercom_leases',
+  'snapshot_session_links'
+);
 ```
 
 Append-only tables like `session_entries` keep PostgreSQL's default autovacuum settings.
 
 ### Updates that stay on their page
 
-When an updated row version fits on the same 8 KB page and modifies no indexed column, PostgreSQL performs a **HOT (Heap-Only Tuple)** update—skipping index writes and reducing bloat.
+When an updated row version fits on the same 8 KB page and modifies no indexed column, PostgreSQL performs a **Heap-Only Tuple (HOT)** update—skipping index writes and reducing bloat.
 
 `atomic storage migrate` configures this automatically:
 
-- Sets `fillfactor = 80` on `session_sessions` and `intercom_leases`, and `fillfactor = 85` on `intercom_outbox`, leaving free space on new pages for in-place HOT updates. (Rewriting pre-existing pages via `VACUUM FULL`—which locks the table—or `pg_repack` is optional.)
+- Sets `fillfactor = 80` on `session_sessions` and `intercom_leases`, and `fillfactor = 85` on `intercom_outbox`, leaving free space on future pages for in-place HOT updates. (Rewriting pre-existing pages with `VACUUM FULL`—which locks the table—or `pg_repack` is optional.)
 - Replaces the legacy `snapshot_session_links_leaves` partial index (which filtered on `children = 0`) with `snapshot_session_links_anchored` (`WHERE anchor_seq IS NOT NULL`), built concurrently without blocking writes. Because no index references `children` anymore, parent-link `children` increments on session appends stay HOT updates whenever the page has free space. Combined with the autovacuum threshold (`1000`), this keeps `snapshot_session_links` compact and fast.
 
 Check HOT update ratios per table:
@@ -229,14 +256,19 @@ Check HOT update ratios per table:
 SELECT relname, n_tup_upd, n_tup_hot_upd,
        round(100.0 * n_tup_hot_upd / nullif(n_tup_upd, 0), 1) AS hot_percent
 FROM pg_stat_user_tables
-WHERE relname IN ('session_sessions', 'intercom_leases', 'intercom_outbox', 'snapshot_session_links');
+WHERE relname IN (
+  'session_sessions',
+  'intercom_leases',
+  'intercom_outbox',
+  'snapshot_session_links'
+);
 ```
 
 ### The search index
 
-Atomic indexes session history text with a GIN trigram index (`atomic.session_search_trgm` on `atomic.session_search_entries`). New writes land in the GIN pending list (immediately searchable) and merge in bulk.
+Atomic indexes session history text with a Generalized Inverted Index (GIN) trigram index (`atomic.session_search_trgm` on `atomic.session_search_entries`). Incoming writes land in the GIN pending list (immediately searchable) and merge in bulk.
 
-`atomic storage migrate` sets `gin_pending_list_limit` to **64 MB** (replacing PostgreSQL's 4 MB default or any previous 1 MB limit) so foreground writes rarely trigger an inline merge, and configures autovacuum on `atomic.session_search_entries` to run after every **1,000** inserted rows so pending entries flush regularly. Agents connecting as the index owner also clean the pending list asynchronously in the background; agents connecting as the least-privilege `atomic_runtime` role rely on autovacuum to perform those merges—so **keep autovacuum enabled**. Search indexing does not hold session write locks.
+`atomic storage migrate` sets `gin_pending_list_limit` to **64 MB** (replacing PostgreSQL's 4 MB default or any previous 1 MB limit) so foreground writes rarely trigger an inline merge, and configures autovacuum on `atomic.session_search_entries` to run after every **1,000** inserted rows so pending entries flush regularly. Agents connecting as the index owner also clean the pending list asynchronously in the background; agents connecting as the least-privilege `atomic_runtime` role rely on autovacuum to perform those merges—so **keep autovacuum enabled**. Search indexing doesn't hold session write locks.
 
 <Warning>
 Leave `fastupdate = on` on `atomic.session_search_trgm`. Turning `fastupdate` off forces every write straight into the GIN tree and slows search indexing dramatically.
@@ -254,20 +286,21 @@ Inspect pending-list size (each page is 8 KB; creating `pgstattuple` requires a 
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS pgstattuple;
-SELECT pending_pages, pending_tuples FROM pgstatginindex('atomic.session_search_trgm');
+SELECT pending_pages, pending_tuples
+FROM pgstatginindex('atomic.session_search_trgm');
 ```
 
 ### Intercom's wake-up notices
 
-When a broker sends a cross-host message, it writes a short wake-up hint to `atomic.intercom_wakeups` alongside the durable message in `atomic.intercom_outbox`. Atomic marks `intercom_wakeups` as `UNLOGGED` (either on creation or during `atomic storage migrate`) to eliminate WAL writes and disk flushes for ephemeral hints.
+When a broker sends a cross-host message, it writes a short wake-up hint to `atomic.intercom_wakeups` alongside the durable message in `atomic.intercom_outbox`. Atomic marks `intercom_wakeups` as `UNLOGGED` (either on creation or during `atomic storage migrate`) to eliminate write-ahead log (WAL) writes and disk flushes for ephemeral hints.
 
 Normally, brokers receive `LISTEN/NOTIFY` notifications immediately and poll `intercom_wakeups` every **5 seconds** (or every **0.5 seconds** if `LISTEN/NOTIFY` is unavailable; see [Wake-ups](/storage/postgres#wake-ups)). If PostgreSQL crashes or fails over to a standby, the unlogged `intercom_wakeups` table empties—losing only hints while messages remain safely in `intercom_outbox`. Independently of wake-up hints, every broker scans `intercom_outbox` directly every **30 seconds** as a backup safety net, so every message still arrives within at most 30 seconds.
 
 ## Compression of large values
 
-`atomic storage migrate` automatically switches large text, JSON, and binary columns (`session_entries`, chunk tables, snapshot blobs, chat records, and `intercom_outbox`) from PostgreSQL's default `pglz` compression to **`lz4`** whenever the server supports it (standard in most PostgreSQL 14+ builds).
+`atomic storage migrate` automatically switches large text, JSON, and binary columns (`session_entries`, `session_entry_chunks`, `session_blob_chunks`, `session_chat_v1`, and `intercom_outbox`) from PostgreSQL's default `pglz` compression to **`lz4`** whenever the server supports it (standard in most PostgreSQL 14+ builds).
 
-`lz4` compresses and decompresses roughly 2–4× faster than `pglz`—especially on already-compressed content like images and archives—for only a few percent more disk space on plain text, while avoiding the ~2× storage overhead of disabling compression (`SET STORAGE EXTERNAL`). Existing rows remain readable as-is; new writes use `lz4`. If your server was compiled without `lz4`, `migrate` reports this and leaves columns unchanged.
+`lz4` compresses and decompresses roughly 2–4× faster than `pglz`—especially on already-compressed content like images and archives—for only a few percent more disk space on plain text, while avoiding the ~2× storage overhead of disabling compression (`SET STORAGE EXTERNAL`). Existing rows remain readable as-is; subsequent writes use `lz4`. If your server was compiled without `lz4`, `migrate` reports this and leaves columns unchanged.
 
 Check active compression methods on `session_entries` (`NULL` means a value was small enough to store inline uncompressed):
 
@@ -278,7 +311,7 @@ FROM atomic.session_entries GROUP BY 1;
 
 ## Settings you can usually leave alone
 
-- **`synchronous_commit`:** Keep `on` server-wide so crashes cannot drop committed session entries or messages. Atomic already sets `synchronous_commit = off` per transaction for repeatable broker lease heartbeats (every 10 seconds), where losing one write is harmless.
+- **`synchronous_commit`:** Keep `on` server-wide so crashes can't drop committed session entries or messages. Atomic already sets `synchronous_commit = off` per transaction for repeatable broker lease heartbeats (every 10 seconds), where losing one write is harmless.
 - **`wal_compression`:** Keep your server default.
 - **`deadlock_timeout`:** Leave at default; Atomic's expected lock waits use its own timeouts. Keeping `log_lock_waits = on` is helpful for diagnosing long waits.
 
@@ -287,16 +320,20 @@ FROM atomic.session_entries GROUP BY 1;
 Run `atomic storage migrate` once as the owner role after every Atomic upgrade, before launching your agent fleet:
 
 ```bash
-atomic storage migrate --db 'postgresql://atomic_owner@db.example.com:5432/atomic' --password-file ~/atomic-owner-password
+atomic storage migrate \
+  --db 'postgresql://atomic_owner@db.example.com:5432/atomic' \
+  --password-file ~/atomic-owner-password
 ```
 
 Running `migrate` as the owner role ensures:
 
 - **Fast startup:** Agents open an up-to-date database in a couple of round trips with no schema-init contention.
 - **Owner-only optimizations and lazy objects:** Applies `fillfactor`, autovacuum thresholds, `lz4` compression, search index tuning, unlogged `intercom_wakeups`, the concurrent `snapshot_session_links_anchored` index rebuild (up to a 6-hour statement timeout for large tables without blocking writes), the single-round-trip session append function, and lazily initialized tables (fork staging, chat records, Intercom ended-child queue). Each table tuning `ALTER TABLE` uses a 2-second `lock_timeout` and gracefully skips busy tables without failing the migration—re-run later if any table was skipped.
-- **Worktree snapshot storage separation:** Starting in Atomic 0.11.0, worktree snapshot data lives in external object storage (`snapshots.storage`), not in PostgreSQL. Pre-0.11.0 `worktree_snapshot` entries and legacy `session_capture_headings` / `snapshot_blobs` rows are cleaned up lazily without blocking startup or normal session writes. See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
+- **Worktree snapshot storage separation:** Starting in Atomic 0.11.0, worktree snapshot data lives in external object storage (`snapshots.storage`), not in PostgreSQL. Pre-0.11.0 `worktree_snapshot` entries and legacy snapshot tables (such as `session_capture_headings` and `snapshot_blobs`) are cleaned up lazily without blocking startup or normal session writes. See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
 
 ## Checklist
+
+Use the following checklist to verify every tuning step and whether it requires a PostgreSQL restart:
 
 | Step | Restart required |
 | --- | --- |
@@ -313,5 +350,5 @@ On managed services (Amazon RDS, Azure Database for PostgreSQL, Google Cloud SQL
 ## Related pages
 
 - [PostgreSQL setup](/storage/postgres): database roles, TLS, proxies, and troubleshooting.
-- [Tuning for many concurrent agents](/storage/postgres#tuning-for-many-concurrent-agents): client pool arithmetic and `maxConnections`.
+- [Tune for many concurrent agents](/storage/postgres#tuning-for-many-concurrent-agents): client pool arithmetic and `maxConnections`.
 - [Use PgBouncer with PostgreSQL](/storage/postgres/pgbouncer): transaction pooling configuration and health checks.

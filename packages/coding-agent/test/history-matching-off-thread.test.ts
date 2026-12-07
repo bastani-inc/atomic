@@ -21,6 +21,14 @@ import {
 } from "../src/core/tools/search-native.js";
 import { cpuMs } from "./helpers/event-loop-turns.js";
 
+// Tests that queue a request behind a busy pattern worker need it to be the only shared one, as on a machine with three
+// cores; with more, the request runs on another worker.
+vi.mock("node:os", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:os")>();
+	const availableParallelism = () => 3;
+	return { ...actual, availableParallelism, default: { ...actual, availableParallelism } };
+});
+
 const PROJECT = resolve("/projects/matching-off-thread");
 /** Calls of the native engine compared with one pattern and with a new pattern each. */
 const CALLS = 200;

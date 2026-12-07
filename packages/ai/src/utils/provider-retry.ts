@@ -1,4 +1,5 @@
 import type { RetryDeadline } from "../types.ts";
+import { formatDurationText } from "./durations/text.ts";
 import { normalizeProviderError } from "./error-body.ts";
 import { wrapFetchPreservingAdmission } from "./request-admission.ts";
 import { isProviderQuotaCode, isProviderQuotaExhaustionText } from "./responses-errors/codes.ts";
@@ -104,7 +105,7 @@ function validateServerRetryDelayMs(
 		// Keep the server's hint and the original failure so callers can still schedule around the reset.
 		throw Object.assign(
 			new Error(
-				`Server requested ${Math.ceil(delayMs / 1000)}s retry delay (max: ${Math.ceil(maxDelayMs / 1000)}s). ${error.message}`,
+				`Server requested a retry delay of ${formatDurationText(delayMs, "up")} (max: ${formatDurationText(maxDelayMs, "down")}). ${error.message}`,
 				{ cause: error },
 			),
 			{ status: error.status, retryAfterMs: delayMs },

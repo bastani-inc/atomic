@@ -1,0 +1,40 @@
+name: Approvals
+
+# The `approvals (exact head)` report: whether a pull request has an approval of its exact head commit, plus a clean
+# security verdict on that commit when it is in security review scope. It is not a required check (this file runs from
+# the commit it judges); maintainers check it before queueing. It runs for queue entries and pull requests, and again
+# when a review is posted or dismissed. See docs/ci.md ("Merge queue").
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  approvals:
+    name: approvals (exact head)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # The rule comes from the base branch, never from the pull request under review, so a pull request can't change
+      # how its own approval is checked.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/exact-head-approvals.mjs
+          sparse-checkout-cone-mode: false
+      - name: Check the approvals of the exact head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/exact-head-approvals.mjs

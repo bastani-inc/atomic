@@ -39,6 +39,7 @@ Confirm the following prerequisites before configuring a provider:
 - Atomic 0.11.0 or later installed on every machine that saves or restores snapshots.
 - Permission to create a bucket, container, or local directory and assign a least-privilege role or policy.
 - Your cloud CLI installed (`az`, `aws`, or `gcloud`) if you plan to use the cloud's ambient credential chain.
+- To [test locally with an emulator](#test-locally-with-an-emulator): Docker, and the Azure CLI for Azurite or the AWS CLI for MinIO, which create the container or bucket.
 
 ## Configure a storage provider {#quick-setup-by-provider}
 
@@ -265,6 +266,8 @@ Use an `s3://BUCKET_NAME/PREFIX` URL together with `snapshots.s3` endpoint setti
        ```
   </Tab>
   <Tab title="MinIO">
+    MinIO no longer publishes community binaries: its downloads answer `410 Gone`. To run a MinIO server yourself, use its container image, as in [Test locally with an emulator](#test-locally-with-an-emulator).
+
     1. Set `"forcePathStyle": true` for MinIO in `~/.atomic/agent/settings.json`:
 
        ```json
@@ -446,7 +449,7 @@ A host that sleeps sessions and wakes them on fresh machines shouldn't give a wo
 
 ### Restrict configuration sources
 
-Set `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags` on host-launched processes so Atomic ignores project `.atomic/settings.json` and user `~/.atomic/agent/settings.json` completely and reads only environment variables and CLI flags. Accepted comma-separated tokens are `env`, `flags` (or `cli`), `sdk`, `rpc`, `project`, and `user` (or `global`).
+Set `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags` on host-launched processes so Atomic ignores project `.atomic/settings.json` and user `~/.atomic/agent/settings.json` completely and reads only environment variables and CLI flags. Accepted comma-separated tokens are `env`, `flags` (or `cli`), `sdk`, `rpc`, `project`, and `user` (or `global`). Under `env,flags`, `atomic snapshots on`, `off`, and `storage` change no `settings.json` file: they exit `1` and give the `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` value that adds the file. Pass settings to host-launched processes as environment variables or flags instead.
 
 ### Share read-only prepared bases separately (`snapshots.baseStorage`)
 
@@ -658,6 +661,8 @@ You can test cloud snapshot storage locally without a cloud account by running A
 
 <Tabs>
   <Tab title="Azurite (Azure Blob)">
+    This tab creates the container with the Azure CLI (`az`); see [Install the Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli).
+
     Start Azurite, create the container, and verify access:
 
     ```bash
@@ -673,6 +678,22 @@ You can test cloud snapshot storage locally without a cloud account by running A
     ```
   </Tab>
   <Tab title="MinIO (S3-compatible)">
+    MinIO no longer publishes community binaries (its downloads answer `410 Gone`), so this tab runs MinIO from a container image. On a machine without a container runtime, such as GitHub's macOS runners or a Windows VM without Docker, test with a cloud bucket or with `file://` storage instead.
+
+    This tab creates the bucket with the AWS CLI. Install it first: `brew install awscli` on macOS, `winget install -e --id Amazon.AWSCLI` on Windows, or AWS's installer on Linux:
+
+    ```bash
+    curl -o awscliv2.zip https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip
+    unzip awscliv2.zip && sudo ./aws/install
+    ```
+
+    On Linux you can run the AWS CLI from its container image instead of installing it: replace the `aws s3 mb` line below with:
+
+    ```bash
+    docker run --rm --network host -e AWS_ACCESS_KEY_ID=minioadmin -e AWS_SECRET_ACCESS_KEY=minioadmin \
+      -e AWS_REGION=us-east-1 amazon/aws-cli s3 mb s3://atomic-snapshots --endpoint-url http://127.0.0.1:9000
+    ```
+
     Start MinIO, create the bucket, and verify access:
 
     ```bash

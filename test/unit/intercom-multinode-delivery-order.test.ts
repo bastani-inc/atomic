@@ -1373,7 +1373,11 @@ test("a correlated reply still adopts its shared route when the local asker reco
 		timeout: WAIT_MS,
 		interval: 15,
 	});
-	assert.equal(outcomeOf(replier, reply.id)?.type, "delivered");
+	// The replier hears "delivered" once the broker has saved the delivery, which can be a moment after the asker reads it.
+	await vi.waitFor(() => assert.equal(outcomeOf(replier, reply.id)?.type, "delivered"), {
+		timeout: WAIT_MS,
+		interval: 15,
+	});
 });
 
 test("a plain local send behind a local reply parked behind a hung remote reply still completes within LOCAL_RETRY_LOOKUP_BOUND_MS", async () => {

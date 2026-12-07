@@ -345,11 +345,11 @@ test.each([
 		assert.deepEqual(dispatched, []);
 		const message = refused.errorMessage ?? "";
 		if (status === 429) {
-			assert.match(message, /^429 Too Many Requests: .*\b360s\b/);
+			assert.match(message, /^429 Too Many Requests: .*\b6 minutes more\b/);
 			assert.equal(normalizeModelFailureSignal(refused).kind, "rate_limit");
 			return;
 		}
-		assert.match(message, /^503 Service Unavailable: .*\b360s\b.*\b60s retry limit\b/);
+		assert.match(message, /^503 Service Unavailable: .*\b6 minutes more\b.*\b1 minute retry limit\b/);
 		assert.doesNotMatch(message, /rate.?limit/i);
 		assert.equal(normalizeModelFailureSignal(refused).kind, "provider_unavailable");
 	},

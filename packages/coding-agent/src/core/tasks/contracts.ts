@@ -14,6 +14,8 @@ export type Failure<Code extends string> = { code: Code; message: string };
 export type OwnerError = Failure<"ScopeMismatch" | "EnvironmentClosing">;
 export type StartError =
 	| "OwnerClosing"
+	/** The owning session reloaded before the launch started its command: launch it again once the reload is done. */
+	| "SessionReloading"
 	| "UnknownAgent"
 	| "InvalidCwd"
 	| "DepthExceeded"
@@ -145,6 +147,11 @@ export type TaskResult =
 			executionTimeoutMs?: number;
 			/** Set when `cause` is `pause` because the agent was released while it waited, not paused (#5031). */
 			released?: TaskReleased;
+			/**
+			 * Set when `/reload` stopped it: a command still waiting for a shell-command slot, which never started, or a
+			 * subagent, quit (`cause` is `quit`) or, when it could not be quit, cancelled (`cause` is `owner-close`).
+			 */
+			reload?: true;
 	  };
 export type Execution =
 	| { kind: "queued" }

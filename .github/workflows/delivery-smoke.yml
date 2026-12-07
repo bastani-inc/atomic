@@ -185,6 +185,17 @@ jobs:
           mkdir -p "$RUNNER_TEMP/delivery-smoke-binary"
           tar -xzf packages/coding-agent/binaries/atomic-linux-x64.tar.gz -C "$RUNNER_TEMP/delivery-smoke-binary"
           "$RUNNER_TEMP/delivery-smoke-binary/atomic/atomic" --version
+      # The nightly's D4 growth on earlier nights, one line each. Each nightly run restores the latest copy and saves
+      # its own under a new key; D4 fails a night more than 50% above the median of the last 7. Dispatched runs, with
+      # other sizes, neither read nor add to it. See docs/ci.md ("Delivery smoke").
+      - name: Restore the nightly heap history
+        if: github.event_name == 'schedule'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/delivery-smoke-heap-history.jsonl
+          key: delivery-smoke-heap-history-${{ github.run_id }}
+          restore-keys: |
+            delivery-smoke-heap-history-
       # Dispatch inputs reach the script only through the environment; smoke.ts refuses anything but a whole number in
       # range. The nightly run uses the defaults.
       - name: Run the delivery smoke
@@ -194,10 +205,25 @@ jobs:
           CHILDREN: ${{ inputs.children || 20 }}
           MINUTES: ${{ inputs.minutes || 10 }}
           CONTEXT_WINDOW: ${{ inputs.context_window || 65536 }}
+          HEAP_HISTORY: ${{ github.event_name == 'schedule' && format('{0}/delivery-smoke-heap-history.jsonl', runner.temp) || '' }}
         run: |
+          history=()
+          if [ -n "$HEAP_HISTORY" ]; then history=(--heap-history "$HEAP_HISTORY"); fi
           bun run scripts/perf/delivery-smoke/smoke.ts --bin "$RUNNER_TEMP/delivery-smoke-binary/atomic/atomic" \
             --out "$RUNNER_TEMP/delivery-smoke-out" --children "$CHILDREN" --minutes "$MINUTES" \
-            --context-window "$CONTEXT_WINDOW"
+            --context-window "$CONTEXT_WINDOW" "${history[@]}"
+      - name: Check the nightly heap history
+        id: heap-history
+        if: ${{ always() && github.event_name == 'schedule' }}
+        shell: bash
+        run: |
+          if [ -s "$RUNNER_TEMP/delivery-smoke-heap-history.jsonl" ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; fi
+      - name: Save the nightly heap history
+        if: ${{ always() && steps.heap-history.outputs.exists == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/delivery-smoke-heap-history.jsonl
+          key: delivery-smoke-heap-history-${{ github.run_id }}
       - name: Write the job summary
         if: ${{ always() && steps.smoke.outcome != 'skipped' }}
         shell: bash

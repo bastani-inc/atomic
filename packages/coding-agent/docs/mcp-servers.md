@@ -312,7 +312,7 @@ Replace the following:
 
 Configure pre-registered OAuth fields as follows:
 
-- `clientSecret`: optional; supports `${NAME}`, `$NAME`, and `!command` expansion (escape literal `$` as `$$`).
+- `clientSecret`: optional; supports `${NAME}`, `$NAME`, and `!command` expansion (escape literal `$` as `$$`). When the authorization server takes the client secret in an HTTP `Basic` header (`client_secret_basic`), Atomic form-encodes `clientId` and `clientSecret` before joining them, as [RFC 6749 §2.3.1](https://www.rfc-editor.org/rfc/rfc6749#section-2.3.1) requires. If either value holds a character the encoding changes, such as `:`, `+`, `&`, `=`, `/`, or a space, and the server answers `invalid_client`, Atomic sends that request once more with the values as you set them, for servers that don't decode them.
 - `callbackPort`: integer `1`–`65535`; uses `http://127.0.0.1:<port>/callback`.
 - `callbackUrl`: specifies another registered redirect URI (HTTP on `localhost`, `127.0.0.1`, or `[::1]`, with no `?` query string or `#` fragment). If `callbackUrl` omits a port, Atomic adds `callbackPort` or picks a free port; if both specify ports, they must match.
 - `oauth.clientName`: use when a server requires a specific dynamic client registration name (sign out before signing in again after changing it).

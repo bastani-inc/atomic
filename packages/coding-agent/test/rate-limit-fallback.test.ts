@@ -45,7 +45,7 @@ const windowsCliTimeoutMs = 90_000;
 const unixCliTestTimeoutMs = unixCliTimeoutMs + 5_000;
 const windowsCliTestTimeoutMs = windowsCliTimeoutMs + 5_000;
 const longAfter = { "retry-after": "305" };
-const capGuidance = /rate limit reached.*305s wait exceeds.*60s retry limit.*Switch models or try again/i;
+const capGuidance = /rate limit reached.*5m 5s wait exceeds.*1 minute retry limit.*Switch models or try again/i;
 const shortAfter = { "retry-after": "0.05" };
 
 function success(response: ServerResponse): void {

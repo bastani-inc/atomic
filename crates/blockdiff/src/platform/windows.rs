@@ -124,8 +124,9 @@ const FILE_SUPPORTS_BLOCK_REFCOUNTING: u32 = 0x0800_0000;
 ///
 /// The source is opened denying writers for the whole clone: while another handle has it open for writing (an
 /// attached VHDX, for example), the call fails with `InUse` and creates nothing. Returns `Ok(false)`, leaving
-/// nothing behind, when the source's volume can't share clusters (NTFS) or its file system refuses this clone
-/// (`ERROR_NOT_SUPPORTED`, `ERROR_INVALID_FUNCTION`). `destination` must not exist, and an existing file there is
+/// nothing behind, when the source's volume can't share clusters (NTFS), the source is shorter than one cluster (so
+/// nothing would be shared), or its file system refuses this clone (`ERROR_NOT_SUPPORTED`, `ERROR_INVALID_FUNCTION`):
+/// `Ok(true)` always means at least one cluster is shared. `destination` must not exist, and an existing file there is
 /// never touched; a clone that fails part way removes the destination this call created. The steps follow Microsoft's block-cloning rules: the destination is sparse while clusters
 /// are cloned, carries the source's integrity-stream setting, has the source's length before any cluster is cloned,
 /// and each call clones less than 4 GiB that begin and end on cluster boundaries within the destination's end of
@@ -158,6 +159,10 @@ pub fn clone_file(source: &Path, destination: &Path) -> Result<bool, BlockdiffEr
 		.metadata()
 		.map_err(|error| BlockdiffError::io(format!("stat '{}'", source.display()), error))?;
 	let length = metadata.len();
+	// A file shorter than one cluster has no cluster to share: its "clone" would only copy bytes.
+	if length < cluster {
+		return Ok(false);
+	}
 	let source_sparse = metadata.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE != 0;
 
 	let dest = OpenOptions::new()
@@ -167,26 +172,7 @@ pub fn clone_file(source: &Path, destination: &Path) -> Result<bool, BlockdiffEr
 		.share_mode(0)
 		.open(destination)
 		.map_err(|error| BlockdiffError::io(format!("create '{}'", destination.display()), error))?;
-	let cloned = (|| -> io::Result<()> {
-		set_sparse(&dest, true)?;
-		// Dev Drive may refuse the setting; the clone then says whether the volume needed it.
-		let _ = set_integrity_information(&dest, &integrity);
-		dest.set_len(length)?;
-		let (regions, tail) = clone_regions(length, cluster);
-		for (offset, count) in regions {
-			duplicate_extents(&src, &dest, offset, count)?;
-		}
-		copy_range(
-			|buf, at| src.seek_read(buf, at),
-			|buf, at| dest.seek_write(buf, at),
-			tail,
-			length - tail,
-		)?;
-		if !source_sparse {
-			set_sparse(&dest, false)?;
-		}
-		Ok(())
-	})();
+	let cloned = clone_contents(&src, &dest, length, &integrity, cluster, source_sparse);
 	if let Err(error) = cloned {
 		drop(dest);
 		// Only the destination this call created is removed: an existing file there failed `create_new` above.
@@ -205,6 +191,112 @@ pub fn clone_file(source: &Path, destination: &Path) -> Result<bool, BlockdiffEr
 		));
 	}
 	Ok(true)
+}
+
+/// Clones the first `length` bytes of `src` into `dest`, which must be open for writing on the same volume: `dest`
+/// becomes sparse while clusters are cloned, takes `integrity`'s setting and `length`, shares the whole clusters, and
+/// gets the bytes of a last partial cluster copied. It stays sparse only when `sparse` (the source is).
+fn clone_contents(
+	src: &File,
+	dest: &File,
+	length: u64,
+	integrity: &FSCTL_GET_INTEGRITY_INFORMATION_BUFFER,
+	cluster: u64,
+	sparse: bool,
+) -> io::Result<()> {
+	set_sparse(dest, true)?;
+	// Dev Drive may refuse the setting; the clone then says whether the volume needed it.
+	let _ = set_integrity_information(dest, integrity);
+	dest.set_len(length)?;
+	let (regions, tail) = clone_regions(length, cluster);
+	for (offset, count) in regions {
+		duplicate_extents(src, dest, offset, count)?;
+	}
+	copy_range(
+		|buf, at| src.seek_read(buf, at),
+		|buf, at| dest.seek_write(buf, at),
+		tail,
+		length - tail,
+	)?;
+	if !sparse {
+		set_sparse(dest, false)?;
+	}
+	Ok(())
+}
+
+/// Fills `dest`, an empty file open for reading and writing, with a block clone of the base image at `base_path` and
+/// checks it, so applying a diff starts from the base without copying it: `Ok(true)` once `dest` holds the base's
+/// `expected_size` bytes, whose SHA-256 (read back from `dest`) is `expected_sha256` when given. `Ok(false)`, with
+/// `dest` empty again, when the base can't be cloned into it: its volume can't share clusters, it is shorter than one
+/// cluster, the two are on different volumes, another program has the base open for writing, or the clone fails; the
+/// caller then copies it.
+pub fn clone_base_into(
+	base_path: &Path,
+	dest: &mut File,
+	dest_path: &Path,
+	expected_size: u64,
+	expected_sha256: Option<&str>,
+) -> Result<bool, BlockdiffError> {
+	let Ok(base) = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(base_path) else {
+		return Ok(false);
+	};
+	if volume_flags(&base, base_path)? & FILE_SUPPORTS_BLOCK_REFCOUNTING == 0 {
+		return Ok(false);
+	}
+	let Ok(integrity) = integrity_information(&base) else { return Ok(false) };
+	let cluster = u64::from(integrity.ClusterSizeInBytes);
+	if cluster == 0 || !cluster.is_power_of_two() {
+		return Ok(false);
+	}
+	let metadata = base
+		.metadata()
+		.map_err(|error| BlockdiffError::io(format!("stat '{}'", base_path.display()), error))?;
+	if metadata.len() != expected_size {
+		return Err(BlockdiffError::BaseSizeMismatch {
+			expected: expected_size,
+			actual: metadata.len(),
+		});
+	}
+	if expected_size < cluster {
+		return Ok(false);
+	}
+	let sparse = metadata.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE != 0;
+	if clone_contents(&base, dest, expected_size, &integrity, cluster, sparse).is_err() {
+		// Empty again, so the caller's copy starts from nothing.
+		let reset = dest.set_len(0).and_then(|()| set_sparse(dest, false));
+		return reset.map(|()| false).map_err(|error| {
+			BlockdiffError::io(format!("empty '{}' after a failed clone", dest_path.display()), error)
+		});
+	}
+	if let Some(expected) = expected_sha256 {
+		let actual = sha256_of(dest, dest_path)?;
+		let expected = expected.to_ascii_lowercase();
+		if actual != expected {
+			return Err(BlockdiffError::BaseHashMismatch { expected, actual });
+		}
+	}
+	Ok(true)
+}
+
+/// Lowercase hex SHA-256 of every byte of `file`, read from its start.
+fn sha256_of(file: &mut File, path: &Path) -> Result<String, BlockdiffError> {
+	use sha2::{Digest, Sha256};
+	use std::io::{Read, Seek, SeekFrom};
+	file
+		.seek(SeekFrom::Start(0))
+		.map_err(|error| BlockdiffError::io(format!("seek '{}'", path.display()), error))?;
+	let mut hasher = Sha256::new();
+	let mut buf = vec![0u8; 1 << 20];
+	loop {
+		let n = file
+			.read(&mut buf)
+			.map_err(|error| BlockdiffError::io(format!("read '{}'", path.display()), error))?;
+		if n == 0 {
+			break;
+		}
+		hasher.update(&buf[..n]);
+	}
+	Ok(crate::platform::content::hex_lower(&hasher.finalize()))
 }
 
 /// The regions to block-clone for a file of `length` bytes on a volume with `cluster`-byte clusters, as `(offset,
@@ -482,18 +574,24 @@ mod tests {
 	#[test]
 	fn clone_file_shares_the_whole_file_where_the_volume_can_and_creates_nothing_elsewhere() {
 		let (dir, on_refs) = clone_test_dir("copy");
-		// Lengths that end inside a cluster (all of a 1-byte file; one byte past 4 KiB; part way into a 64 KiB
-		// cluster) and one that ends on a cluster boundary.
+		// Lengths that end inside a cluster (one byte past 4 KiB; part way into a 64 KiB cluster) and one that ends on
+		// a cluster boundary. A file shorter than one cluster is never cloned: it would share nothing.
 		for length in [1, 4_097, 3 * 65_536 + 12_345, 2 * 65_536] {
 			let source = dir.join(format!("image-{length}.vhdx"));
 			let bytes = pattern(length);
 			fs::write(&source, &bytes).unwrap();
 			let dest = dir.join(format!("clone-{length}.vhdx"));
+			let cluster = integrity_information(&File::open(&source).unwrap())
+				.map_or(0, |info| u64::from(info.ClusterSizeInBytes));
 
 			let cloned = clone_file(&source, &dest).unwrap();
 
 			if on_refs {
-				assert!(cloned, "ATOMIC_BLOCKDIFF_REFS_DIR is on a volume that can't block-clone");
+				assert_eq!(
+					cloned,
+					length as u64 >= cluster,
+					"a {length}-byte file on {cluster}-byte clusters is cloned exactly when it holds a whole cluster"
+				);
 			}
 			if cloned {
 				assert_eq!(fs::read(&dest).unwrap(), bytes, "a clone of {length} bytes");
@@ -540,6 +638,60 @@ mod tests {
 			assert!(!matches!(outcome, Ok(true)));
 		}
 		assert_eq!(fs::read(&dest).unwrap(), b"keep");
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn applying_a_diff_starts_from_a_block_clone_of_the_base_where_the_volume_can_and_checks_it() {
+		let (dir, on_refs) = clone_test_dir("apply");
+		let base = dir.join("base.img");
+		let target = dir.join("target.img");
+		let base_bytes = pattern(5 * 65_536 + 4_096);
+		fs::write(&base, &base_bytes).unwrap();
+		let mut target_bytes = base_bytes.clone();
+		target_bytes[70_000..74_096].fill(0x5a);
+		fs::write(&target, &target_bytes).unwrap();
+		let bdiff = dir.join("diff.bdiff");
+		create_diff(&CreateOptions {
+			bdiff_output: &bdiff,
+			target_file: &target,
+			base_file: Some(&base),
+			engine: EngineRequest::Auto,
+			base_block_hashes: None,
+			base_size: None,
+			verify: false,
+		})
+		.unwrap();
+		let base_sha = crate::sha256_file(&base).unwrap();
+		let restored = dir.join("restored.img");
+
+		let applied = apply_diff(&ApplyOptions {
+			bdiff_input: &bdiff,
+			target_file: &restored,
+			base_file: Some(&base),
+			expected_base_sha256: Some(&base_sha),
+			allow_no_base: false,
+			verify: true,
+		})
+		.unwrap();
+
+		assert_eq!(applied.used_reflink, on_refs, "the base is cloned exactly where the volume can");
+		assert_eq!(fs::read(&restored).unwrap(), target_bytes);
+		assert_eq!(fs::read(&base).unwrap(), base_bytes, "the base is left as it was");
+
+		// A base whose bytes aren't the expected ones is refused, cloned or copied.
+		let wrong = "0".repeat(64);
+		let err = apply_diff(&ApplyOptions {
+			bdiff_input: &bdiff,
+			target_file: &dir.join("refused.img"),
+			base_file: Some(&base),
+			expected_base_sha256: Some(&wrong),
+			allow_no_base: false,
+			verify: false,
+		})
+		.unwrap_err();
+		assert_eq!(err.code(), "BASE_HASH_MISMATCH");
+		assert!(!dir.join("refused.img").exists());
 		let _ = fs::remove_dir_all(&dir);
 	}
 

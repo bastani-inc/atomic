@@ -48,6 +48,7 @@ import {
 	windowsPrepareMountPointScript,
 	windowsUnmountImageScript,
 	windowsVerifyMountScript,
+	withQuiescedImage,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	createDefaultMountController,
@@ -450,6 +451,18 @@ describe("turn-end saves on macOS", () => {
 					error.code === "no-quick-copy" &&
 					error.message.includes("`atomic snapshots save --worktree "),
 			);
+			assert.deepEqual(clones(), []);
+			// A save that may not detach the worktree (a turn-end save) fails on it too, and leaves the worktree mounted.
+			await assert.rejects(
+				withQuiescedImage(
+					controller,
+					{ ...context, imagePath: shown },
+					{ releaseMount: false, keepMountedAfterSave: true },
+					async () => "never",
+				),
+				(error: unknown) => error instanceof SnapshotError && error.code === "no-quick-copy",
+			);
+			assert.equal(await controller.mountedImagePath!(mountPoint), realpathSync(shown));
 			assert.deepEqual(clones(), []);
 
 			// A clone that names another file than the one the caller checked is refused and removed.
@@ -1152,12 +1165,15 @@ describe("worktree images on Windows", () => {
 	);
 
 	test.skipIf(!isElevatedWindows())(
-		"a program running from the worktree stops a save, which names it; a forced save detaches anyway",
+		"a program running from the worktree stops a save that detaches it, which names it; a forced save detaches anyway",
 		{ timeout: 300_000 },
 		async () => {
 			const root = makeTempDir("atomic-windows-busy-");
 			const repo = makeRepo(root, ["README.md"]);
-			const snapshots = snapshotSettings(root);
+			// Atomic's Windows controller without shadow copies, as where Windows can't make one (not elevated, or the
+			// Volume Shadow Copy service disabled): the save detaches the worktree.
+			const { checkpoint: _checkpoint, release: _release, ...detaching } = createDefaultMountController("win32");
+			const snapshots = snapshotSettings(root, detaching);
 			const prepared = await prepareSnapshotBase({ repoUrl: repo.url, snapshots, env: repo.env });
 			const worktree = join(root, "worktree");
 			const init = await initSnapshotWorktree({

@@ -98,6 +98,40 @@ describe.runIf(process.platform !== "win32")("a session's commands and the user'
 		);
 	});
 
+	test("! adds the line about a name its command couldn't run to the output and its stream", async () => {
+		fakePython3();
+		bashrc("alias testpy=test-python3\n");
+		harness = await createHarness({ cwd: sandbox });
+		const streamed: string[] = [];
+
+		const result = await harness.session.executeBash("env testpy -V", (chunk, channel) => {
+			if (channel === "stderr") streamed.push(chunk);
+		});
+
+		const line =
+			"`testpy` is an alias for `test-python3` in your interactive shell; aliases expand only at the start of a command the shell reads, not after `sudo`, `xargs` or `timeout`, or in a new shell, so run `test-python3` there instead.";
+		assert.equal(result.exitCode, 127);
+		assert.ok(result.output.endsWith(`\n${line}\n`), result.output);
+		assert.ok(streamed.includes(`${line}\n`), JSON.stringify(streamed));
+	});
+
+	test("! says once per session why its commands run without the startup files", async () => {
+		bashrc("alias hi='echo hi'\n");
+		harness = await createHarness({ cwd: sandbox, settings: { shellPath: "/bin/sh" } });
+		const streamed: string[] = [];
+
+		const first = await harness.session.executeBash("printf ok", (chunk, channel) => {
+			if (channel === "stderr") streamed.push(chunk);
+		});
+		const second = await harness.session.executeBash("printf ok");
+
+		const note =
+			"Note: commands run without the aliases, functions and PATH from your shell's startup files because they run in sh, and Atomic loads startup files only for bash and zsh. To fix this, see https://docs.bastani.ai/shell-aliases#troubleshooting.";
+		assert.equal(first.output, `ok\n${note}\n`);
+		assert.deepEqual(streamed, [`${note}\n`]);
+		assert.equal(second.output, "ok");
+	});
+
 	test("what a startup file prints reaches neither the result nor the session's history", async () => {
 		bashrc("echo SECRET-MARKER-$((6*7))\necho SECRET-MARKER-err >&2\nalias hi='echo hi'\n");
 		harness = await createHarness({ cwd: sandbox });
