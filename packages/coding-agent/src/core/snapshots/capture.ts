@@ -3542,12 +3542,25 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 							measurable = (error as { code?: unknown } | undefined)?.code !== "UNSUPPORTED";
 							return undefined;
 						});
-					// Where extent maps can't measure the layer (no reflink, macOS, a copy that shares no blocks), it is made
-					// against the verified open parent descriptor by whichever engine the files allow. A full diff isn't
-					// measured there (that would read the whole image again), so the stack's first layer, the full diff when
-					// the stack began, stands in for it: the stack's raw bytes stay within MAX_STACK_BYTES_PER_FULL_DIFF times
-					// that layer's. The stack must also fit in snapshots.maxDiffBytes, raw and stored (the new layer counted
-					// raw), as restore checks, and its manifest must stay within what a save writes.
+					const full =
+						delta === undefined || delta.usedBaseFd !== true
+							? undefined
+							: await native
+									.blockdiffMeasure({ targetFile: targetPath, baseFile: localBasePath })
+									.catch(() => undefined);
+					// On macOS a worktree image made by a full copy (before Atomic cloned images there) shares no blocks with
+					// its base, and a base cache on another volume can't be measured against: the stack is bounded as where
+					// extent maps can't measure, rather than every save storing one diff against the base.
+					if (process.platform === "darwin" && delta !== undefined && full?.sharedExtentsFound !== true) {
+						measurable = false;
+					}
+					// Where extent maps can't measure the layer (no reflink, a Mac volume that isn't APFS, a copy that shares
+					// no blocks), it is made against the verified open parent descriptor by whichever engine the files allow.
+					// A full diff isn't measured there (that would read the whole image again), so the stack's first layer, the
+					// full diff when the stack began, stands in for it: the stack's raw bytes stay within
+					// MAX_STACK_BYTES_PER_FULL_DIFF times that layer's. The stack must also fit in snapshots.maxDiffBytes, raw
+					// and stored (the new layer counted raw), as restore checks, and its manifest must stay within what a save
+					// writes.
 					if (!measurable) {
 						const created = await native
 							.blockdiffCreate({
@@ -3588,12 +3601,6 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 							await unlink(rawBdiffPath).catch(() => {});
 						}
 					}
-					const full =
-						delta === undefined || delta.usedBaseFd !== true
-							? undefined
-							: await native
-									.blockdiffMeasure({ targetFile: targetPath, baseFile: localBasePath })
-									.catch(() => undefined);
 					// The bounds need both measures: without the one against the base (a base cache on another file system), or
 					// when the image shares no blocks with the base (then a full diff compares contents, and can be smaller than
 					// the extent maps say), the save stores one diff against the base. A wake downloads every layer, so the

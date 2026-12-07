@@ -21,6 +21,7 @@ import {
 	blockdiffApply,
 	blockdiffBlockHashes,
 	blockdiffCreate,
+	blockdiffMeasure,
 	blockdiffProbe,
 	blockdiffView,
 } from "@bastani/atomic-natives";
@@ -70,6 +71,19 @@ describe("blockdiff native bindings", () => {
 			assert.equal(cap.blockMap, false);
 		}
 	});
+
+	test.skipIf(process.platform === "win32")(
+		"measure refuses a target that isn't a regular file at once, without waiting for a writer",
+		{ timeout: 20_000 },
+		async () => {
+			const dir = makeTempDir("atomic-blockdiff-measure-fifo-");
+			const base = join(dir, "base.img");
+			writeFileSync(base, Buffer.alloc(8192, 0x5a));
+			const fifo = join(dir, "target.fifo");
+			assert.equal(spawnSyncCollect(["mkfifo", fifo]).exitCode, 0);
+			await assert.rejects(blockdiffMeasure({ targetFile: fifo, baseFile: base }), hasErrorCode("INVALID_INPUT"));
+		},
+	);
 
 	test("round-trips empty, unaligned, read-only, grown, shrunk, verified, and block-hashed files", async () => {
 		const dir = makeTempDir("atomic-blockdiff-rt-");

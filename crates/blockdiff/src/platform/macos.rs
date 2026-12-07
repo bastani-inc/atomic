@@ -12,7 +12,7 @@ use std::io::{self, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::macos::fs::MetadataExt as _;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
@@ -365,19 +365,37 @@ pub fn create_diff_metadata_from_file_with_base(
 	)
 }
 
+/// What the metadata-only engine finds for one target against one base, from their block maps alone: the ranges a
+/// `.bdiff` must carry, before any of the target's bytes are read or anything is written.
+struct MetadataDiffPlan {
+	target_size: u64,
+	base_size: u64,
+	header: BDiffHeader,
+	shared_extents_found: bool,
+}
+
+/// Where a plan learns how the target's volume clones: by running the clone probe (scratch files in the target's
+/// folder, else the output's or the base's), or only from what an earlier probe in this process found.
+enum VolumeProbe<'a> {
+	Run { output_dir: &'a Path },
+	CachedOnly,
+}
+
+/// Plans a metadata-only `.bdiff`: learns how the volume clones (`probe`), reads both files' block maps
+/// (`F_LOG2PHYS_EXT`) and compares device offsets. With `check_skipped_holes`, it also reads every region the diff
+/// leaves out that neither file maps and refuses one that isn't zeros in both (`check_skipped_holes_read_zero`).
 #[allow(clippy::too_many_arguments)]
-fn create_diff_metadata_with_cache(
-	bdiff_output: &Path,
+fn plan_diff_metadata(
 	target: &mut File,
 	target_path: &Path,
 	is_fd_only: bool,
 	base: Option<crate::DiffBase<'_>>,
 	require_shared_with_base: bool,
-	verify: bool,
 	max_target_bytes: Option<u64>,
-	range_budget: Option<RangeBudget>,
+	probe: VolumeProbe<'_>,
+	check_skipped_holes: bool,
 	cache: &ProbeCache,
-) -> Result<CreateResult, BlockdiffError> {
+) -> Result<MetadataDiffPlan, BlockdiffError> {
 	let target_meta = target.metadata().map_err(|err| {
 		BlockdiffError::io(format!("Failed to stat '{}'", target_path.display()), err)
 	})?;
@@ -403,29 +421,43 @@ fn create_diff_metadata_with_cache(
 	}
 	check_block_map_describes_bytes(&target_meta, target_path)?;
 
-	// The probe needs a writable folder on the target's volume: the target's own, else the output's or the base's.
-	let mut candidates = Vec::new();
-	if !is_fd_only {
-		candidates.push(parent_dir_of(target_path));
-	}
-	candidates.push(parent_dir_of(bdiff_output));
-	if let Some(crate::DiffBase::Path(bp)) = &base {
-		candidates.push(parent_dir_of(bp));
-	}
-	let mut facts = None;
-	for dir in candidates {
-		if std::fs::metadata(dir).is_ok_and(|meta| meta.dev() == target_meta.dev())
-			&& let CowProbeOutcome::Measured(measured) = probe_device(dir, target_meta.dev(), cache)
-		{
-			facts = Some(measured);
-			break;
-		}
-	}
-	let Some(facts) = facts else {
-		return Err(BlockdiffError::unsupported(format!(
-			"could not run the clone probe on the volume of '{}' (no writable folder on it)",
-			target_path.display()
-		)));
+	let facts = match probe {
+		VolumeProbe::Run { output_dir } => {
+			// The probe needs a writable folder on the target's volume: the target's own, else the output's or the base's.
+			let mut candidates = Vec::new();
+			if !is_fd_only {
+				candidates.push(parent_dir_of(target_path));
+			}
+			candidates.push(output_dir);
+			if let Some(crate::DiffBase::Path(bp)) = &base {
+				candidates.push(parent_dir_of(bp));
+			}
+			let mut facts = None;
+			for dir in candidates {
+				if std::fs::metadata(dir).is_ok_and(|meta| meta.dev() == target_meta.dev())
+					&& let CowProbeOutcome::Measured(measured) = probe_device(dir, target_meta.dev(), cache)
+				{
+					facts = Some(measured);
+					break;
+				}
+			}
+			facts.ok_or_else(|| {
+				BlockdiffError::unsupported(format!(
+					"could not run the clone probe on the volume of '{}' (no writable folder on it)",
+					target_path.display()
+				))
+			})?
+		},
+		VolumeProbe::CachedOnly => cache
+			.lock()
+			.ok()
+			.and_then(|guard| guard.get(&target_meta.dev()).copied())
+			.ok_or_else(|| {
+				BlockdiffError::unsupported(format!(
+					"the volume of '{}' hasn't been probed in this process yet (a diff created on it, or a probe, does that)",
+					target_path.display()
+				))
+			})?,
 	};
 	check_metadata(&facts)?;
 
@@ -434,9 +466,15 @@ fn create_diff_metadata_with_cache(
 	let owned_base: File;
 	let base_ref: Option<(&File, &Path)> = match base {
 		Some(crate::DiffBase::Path(bp)) => {
-			owned_base = File::open(bp).map_err(|err| {
-				BlockdiffError::io(format!("Failed to open base file '{}'", bp.display()), err)
-			})?;
+			// Opened without waiting (a FIFO or device at the path would block a plain open); anything but a regular
+			// file is refused below.
+			owned_base = std::fs::OpenOptions::new()
+				.read(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(bp)
+				.map_err(|err| {
+					BlockdiffError::io(format!("Failed to open base file '{}'", bp.display()), err)
+				})?;
 			Some((&owned_base, bp))
 		},
 		Some(crate::DiffBase::File(f, label)) => Some((&*f, label)),
@@ -485,14 +523,82 @@ fn create_diff_metadata_with_cache(
 		target_size,
 		&ranges,
 	);
-	check_skipped_holes_read_zero(target, target_path, base_ref, &skipped, base_size)?;
+	if check_skipped_holes {
+		check_skipped_holes_read_zero(target, target_path, base_ref, &skipped, base_size)?;
+	}
+	Ok(MetadataDiffPlan {
+		target_size,
+		base_size,
+		header: BDiffHeader::new(target_size, base_size, ranges),
+		shared_extents_found,
+	})
+}
 
-	// Merged gaps are copied from the target with positioned reads, within the size checked above.
-	let ranges = match &range_budget {
-		Some(budget) => coalesce_ranges(ranges, budget),
-		None => ranges,
+/// Measures the `.bdiff` [`create_diff_metadata_from_file`] would write for `target` against `base`, from the two
+/// files' block maps alone: no `.bdiff` is written and neither file's bytes are read. Each file is flushed (`fsync`)
+/// before its map is read. It runs no clone probe, so it writes no scratch file: it takes how the volume clones from a
+/// probe that ran on that volume earlier in this process (a create's, or [`probe`]), and is `Unsupported` before one
+/// has. Needs APFS, as the metadata-only engine does; holes and a size change count as changed. Unlike a create, it
+/// doesn't read the regions both files report as holes to check that they hold zeros.
+pub fn measure_diff_metadata_with_base(
+	target: &mut File,
+	target_label: &Path,
+	is_fd_only: bool,
+	base: crate::DiffBase<'_>,
+) -> Result<crate::MeasureResult, BlockdiffError> {
+	let plan = plan_diff_metadata(
+		target,
+		target_label,
+		is_fd_only,
+		Some(base),
+		false,
+		None,
+		VolumeProbe::CachedOnly,
+		false,
+		global_probe_cache(),
+	)?;
+	Ok(crate::MeasureResult {
+		target_size: plan.target_size,
+		base_size: plan.base_size,
+		range_count: plan.header.ranges.len(),
+		diff_data_bytes: plan.header.total_diff_bytes()?,
+		shared_extents_found: plan.shared_extents_found,
+	})
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_diff_metadata_with_cache(
+	bdiff_output: &Path,
+	target: &mut File,
+	target_path: &Path,
+	is_fd_only: bool,
+	base: Option<crate::DiffBase<'_>>,
+	require_shared_with_base: bool,
+	verify: bool,
+	max_target_bytes: Option<u64>,
+	range_budget: Option<RangeBudget>,
+	cache: &ProbeCache,
+) -> Result<CreateResult, BlockdiffError> {
+	let MetadataDiffPlan { target_size, base_size, header, shared_extents_found } =
+		plan_diff_metadata(
+			target,
+			target_path,
+			is_fd_only,
+			base,
+			require_shared_with_base,
+			max_target_bytes,
+			VolumeProbe::Run { output_dir: parent_dir_of(bdiff_output) },
+			true,
+			cache,
+		)?;
+
+	// Merged gaps are copied from the target with positioned reads, within the size the plan checked.
+	let header = match &range_budget {
+		Some(budget) => {
+			BDiffHeader::new(target_size, base_size, coalesce_ranges(header.ranges, budget))
+		},
+		None => header,
 	};
-	let header = BDiffHeader::new(target_size, base_size, ranges);
 	let header_bytes = serialize_header(&header)?;
 	let diff_data_bytes = header.total_diff_bytes()?;
 	let bdiff_file_bytes = (header_bytes.len() as u64)
@@ -735,6 +841,15 @@ mod tests {
 		})
 	}
 
+	fn names_in(dir: &Path) -> Vec<String> {
+		let mut names: Vec<String> = fs::read_dir(dir)
+			.unwrap()
+			.map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+			.collect();
+		names.sort();
+		names
+	}
+
 	fn apply(bdiff: &Path, base: &Path, out: &Path) {
 		apply_diff(&ApplyOptions {
 			bdiff_input: bdiff,
@@ -871,6 +986,20 @@ mod tests {
 			let by_content = dir.0.join(format!("content-{case}.bdiff"));
 			let created = create(EngineRequest::Auto, &by_address, &target, &base).unwrap();
 			assert_eq!(created.engine, CaptureEngine::MetadataOnly, "case {case}: {created:?}");
+			// Measuring from the block maps alone gives the diff that was just written.
+			let measured =
+				crate::measure_diff(&mut File::open(&target).unwrap(), &target, false, &base).unwrap();
+			assert_eq!(
+				(
+					measured.target_size,
+					measured.base_size,
+					measured.range_count,
+					measured.diff_data_bytes
+				),
+				(created.target_size, created.base_size, created.range_count, created.diff_data_bytes),
+				"case {case}"
+			);
+			assert!(measured.shared_extents_found, "case {case}");
 			create(EngineRequest::Content, &by_content, &target, &base).unwrap();
 
 			let address_blocks = blocks_in(&ranges_of(&by_address));
@@ -890,6 +1019,81 @@ mod tests {
 				);
 			}
 		}
+	}
+
+	#[test]
+	fn measuring_a_full_copy_finds_no_shared_block_and_counts_every_mapped_block_as_changed() {
+		let dir = TempDir::new("measure-copy");
+		if !on_apfs(&dir.0) {
+			eprintln!("skipped: {} is not on APFS", dir.0.display());
+			return;
+		}
+		let base = dir.0.join("base.img");
+		fs::write(&base, vec![0x5au8; (8 * BLOCK_SIZE) as usize]).unwrap();
+		let copy = dir.0.join("copy.img");
+		fs::write(&copy, fs::read(&base).unwrap()).unwrap();
+		// The create probes the volume; the measure after it uses what that probe found.
+		let created =
+			create(EngineRequest::MetadataOnly, &dir.0.join("copy.bdiff"), &copy, &base).unwrap();
+		let measured =
+			crate::measure_diff(&mut File::open(&copy).unwrap(), &copy, false, &base).unwrap();
+		assert!(!measured.shared_extents_found, "{measured:?}");
+		assert_eq!(measured.diff_data_bytes, 8 * BLOCK_SIZE, "{measured:?}");
+		assert_eq!(
+			(measured.range_count, measured.diff_data_bytes),
+			(created.range_count, created.diff_data_bytes)
+		);
+	}
+
+	#[test]
+	fn a_measure_on_a_volume_not_probed_yet_runs_no_probe_and_writes_nothing() {
+		let dir = TempDir::new("measure-cold");
+		if !on_apfs(&dir.0) {
+			eprintln!("skipped: {} is not on APFS", dir.0.display());
+			return;
+		}
+		let base = dir.0.join("base.img");
+		fs::write(&base, vec![0x5au8; (4 * BLOCK_SIZE) as usize]).unwrap();
+		let target = dir.0.join("target.img");
+		clone_file(&base, &target);
+		let before = names_in(&dir.0);
+		let cold = Mutex::new(HashMap::new());
+		let res = plan_diff_metadata(
+			&mut File::open(&target).unwrap(),
+			&target,
+			false,
+			Some(crate::DiffBase::Path(&base)),
+			false,
+			None,
+			VolumeProbe::CachedOnly,
+			false,
+			&cold,
+		);
+		assert!(
+			matches!(res, Err(BlockdiffError::Unsupported { .. })),
+			"{:?}",
+			res.map(|plan| plan.header)
+		);
+		assert_eq!(names_in(&dir.0), before);
+		assert!(cold.lock().unwrap().is_empty());
+	}
+
+	#[test]
+	fn a_base_that_is_not_a_regular_file_is_refused_without_waiting_on_it() {
+		let dir = TempDir::new("measure-fifo");
+		if !on_apfs(&dir.0) {
+			eprintln!("skipped: {} is not on APFS", dir.0.display());
+			return;
+		}
+		let target = dir.0.join("target.img");
+		fs::write(&target, vec![0x5au8; (4 * BLOCK_SIZE) as usize]).unwrap();
+		create(EngineRequest::MetadataOnly, &dir.0.join("warm.bdiff"), &target, &target).unwrap();
+		let fifo = dir.0.join("base.fifo");
+		let path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+		// SAFETY: `path` is a valid NUL-terminated path.
+		assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+		let res = crate::measure_diff(&mut File::open(&target).unwrap(), &target, false, &fifo);
+		assert!(matches!(res, Err(BlockdiffError::InvalidInput { .. })), "{res:?}");
 	}
 
 	#[test]
