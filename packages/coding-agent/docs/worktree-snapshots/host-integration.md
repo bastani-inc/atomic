@@ -223,16 +223,19 @@ A host re-restoring the head into a worktree it already holds passes `--force` (
 
 A usage mistake exits `2`. With `--json-events` alone it prints one line on stderr, with `--json` alone a JSON error on stdout, and with both one `{"type":"result","error":{"code":"usage",...}}` line on stdout.
 
-A failure exits `1`. With `--json`, or in the `--json-events` result line, the command prints the error as JSON. When the mount helper refuses the request, the error also has `helperCode`, the helper's own code, beside `code`, Atomic's code for it. Atomic's code is `io` for a helper code it doesn't know. For example, for a helper that refuses with `save-too-large`:
+A failure exits `1`. With `--json`, or in the `--json-events` result line, the command prints the error as JSON, always with `code`, `message`, and `retryable`. Most commands print `{"error": ERROR}`. `save` prints its report instead, with `"saved": false` and the same error object under `"error"`, and so do `restore` and `rollback` when they report their outcome (`"status": "conversation-only"`). When the mount helper refuses the request, the error also has `helperCode`, the helper's own code, beside `code`, Atomic's code for it. Atomic's code is `io` for a helper code it doesn't know. For example, `host save --json` prints this for a helper that refuses its checkpoint with `save-too-large`:
 
 ```json
 {
+  "saved": false,
+  "omitted": [],
   "error": {
     "code": "io",
     "message": "The save is over the document's 2 GiB limit.",
     "retryable": false,
     "helperCode": "save-too-large"
-  }
+  },
+  "ms": 122
 }
 ```
 

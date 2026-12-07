@@ -483,7 +483,11 @@ describe("atomic snapshots usage and argument errors", () => {
 				? {
 						code: 2,
 						out: [
-							JSON.stringify({ error: { code: "usage", message: refusal.slice("Error: ".length) } }, null, 2),
+							JSON.stringify(
+								{ error: { code: "usage", message: refusal.slice("Error: ".length), retryable: false } },
+								null,
+								2,
+							),
 						],
 						err: [],
 					}

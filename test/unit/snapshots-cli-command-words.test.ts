@@ -184,6 +184,7 @@ describe("atomic snapshots words its messages for the command line", () => {
 						code: "usage",
 						message:
 							'Unknown option for "atomic snapshots host save": --bogus. Run "atomic snapshots host --help" for usage.',
+						retryable: false,
 					},
 				}),
 			],
@@ -196,7 +197,12 @@ describe("atomic snapshots words its messages for the command line", () => {
 		stubs.results.save = [new Error("the store went away")];
 		assert.deepEqual(await run(["host", "save", "--json-events"]), {
 			code: 1,
-			out: [JSON.stringify({ type: "result", error: { code: "error", message: "the store went away" } })],
+			out: [
+				JSON.stringify({
+					type: "result",
+					error: { code: "error", message: "the store went away", retryable: false },
+				}),
+			],
 			err: [],
 		});
 		stopDuringTheCall();

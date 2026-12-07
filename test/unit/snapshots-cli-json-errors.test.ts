@@ -1,0 +1,109 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { afterEach, describe, test } from "vitest";
+import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
+
+const roots: string[] = [];
+afterEach(() => {
+	while (roots.length > 0) rmSync(roots.pop()!, { recursive: true, force: true });
+});
+
+/** A machine with an empty store, set only by environment variables and flags, as a host runs commands. */
+function machine() {
+	const root = mkdtempSync(join(tmpdir(), "atomic-json-errors-"));
+	roots.push(root);
+	const store = join(root, "store");
+	mkdirSync(store);
+	const agentDir = join(root, "agent");
+	mkdirSync(agentDir);
+	const env = {
+		ATOMIC_SNAPSHOTS: "1",
+		ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env,flags",
+		ATOMIC_SNAPSHOTS_STORAGE: pathToFileURL(store).href,
+		ATOMIC_SNAPSHOTS_IMAGE_DIR: join(root, "images"),
+		ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: join(root, "bases"),
+	};
+	const run = async (args: string[], extraEnv: Record<string, string> = {}) => {
+		const out: string[] = [];
+		const code = await runSnapshotsCommand(args, {
+			cwd: root,
+			agentDir,
+			env: { ...env, ...extraEnv },
+			stdout: (line) => out.push(line),
+			stderr: () => {},
+			signals: { on() {}, off() {} },
+			confirm: async () => false,
+		});
+		return { code, out };
+	};
+	return { root, run };
+}
+
+describe("every --json error has the same fields", () => {
+	test("a usage mistake, a failed command and a failed save, restore or rollback all print code, message and retryable", async () => {
+		const m = machine();
+		const folder = (name: string) => join(m.root, name);
+		const base = `base-${"0".repeat(32)}`;
+		const cases: { readonly name: string; readonly args: string[]; readonly env?: Record<string, string> }[] = [
+			{ name: "usage mistake", args: ["host", "save", "--bogus", "--json"] },
+			{ name: "usage mistake as a result line", args: ["host", "save", "--bogus", "--json", "--json-events"] },
+			{
+				name: "storage URL that isn't valid",
+				args: ["list", "--chain", "c", "--json"],
+				env: { ATOMIC_SNAPSHOTS_STORAGE: "nope://x" },
+			},
+			{ name: "save report", args: ["save", "--worktree", folder("not-set-up"), "--chain", "c", "--json"] },
+			{
+				name: "save result line",
+				args: ["host", "save", "--worktree", folder("not-set-up"), "--chain", "c", "--json-events"],
+			},
+			{ name: "restore", args: ["restore", "--chain", "c", "--into", folder("r"), "--json"] },
+			{ name: "rollback report", args: ["rollback", "--chain", "c", "--generation", "1", "--json"] },
+			{ name: "host init", args: ["host", "init", "--base", base, "--worktree", folder("i"), "--json"] },
+			{
+				name: "host fork",
+				args: [
+					"host",
+					"fork",
+					"--from-chain",
+					"c",
+					"--from-storage",
+					pathToFileURL(folder("store")).href,
+					"--into",
+					folder("f"),
+					"--json",
+				],
+			},
+			{
+				name: "host fetch",
+				args: [
+					"host",
+					"fetch",
+					base,
+					"--expect-raw-sha256",
+					"0".repeat(64),
+					"--output",
+					folder("fetched.img"),
+					"--json",
+				],
+			},
+			{ name: "host detach without a helper", args: ["host", "detach", "--image", folder("x.img"), "--json"] },
+		];
+		for (const { name, args, env } of cases) {
+			const { code, out } = await m.run(args, env);
+			assert.notEqual(code, 0, `${name} fails: ${out.join("\n")}`);
+			const lines = args.includes("--json-events") ? out : [out.join("\n")];
+			const printed = JSON.parse(lines.at(-1)!) as { readonly error?: Record<string, unknown> };
+			assert.ok(printed.error, `${name} prints an error: ${out.join("\n")}`);
+			assert.deepEqual(
+				Object.keys(printed.error).sort(),
+				["code", "message", "retryable"],
+				`${name}: ${out.join("\n")}`,
+			);
+			assert.equal(typeof printed.error.retryable, "boolean", name);
+		}
+	});
+});

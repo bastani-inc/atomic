@@ -1688,6 +1688,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 				code: "conditional-delete-unsupported",
 				message:
 					"Nothing was deleted. s3://bucket/prefix can't refuse a delete that happens while a save reuses the same object, so cleanup won't delete while saves might run (conditional-delete-unsupported). When no machine is saving snapshots to this storage, run `atomic snapshots cleanup --json --no-active-writers`.",
+				retryable: false,
 			},
 		});
 	});
@@ -1736,7 +1737,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		assert.equal(plain.stderr, "Error: Cannot read properties of undefined (reading 'chain')");
 		const json = await run(["restore", "--chain", "c1", "--json"]);
 		assert.deepEqual(JSON.parse(json.stdout), {
-			error: { code: "error", message: "Cannot read properties of undefined (reading 'chain')" },
+			error: { code: "error", message: "Cannot read properties of undefined (reading 'chain')", retryable: false },
 		});
 	});
 });
