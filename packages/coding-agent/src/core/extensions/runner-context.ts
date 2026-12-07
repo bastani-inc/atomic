@@ -54,7 +54,7 @@ export interface ExtensionContextSource {
 	isProjectTrusted(): boolean;
 	getSignal(): AbortSignal | undefined;
 	getSessionSignal(): AbortSignal;
-	getSessionQuitSignal?(): AbortSignal | undefined;
+	watchSessionQuit?(watcher: () => void): (() => void) | undefined;
 	abort(): void;
 	hasPendingMessages(): boolean;
 	isSessionSummaryEnabled?(): boolean;
@@ -138,18 +138,23 @@ export function getExtensionContextOwner(context: object): object {
 	return contextOwners.get(context) ?? context;
 }
 
-// Private host/builtin bridge, also read by intercom/context-quit-signal.ts: the owning session's quit signal, which
-// aborts as its quit begins, before it closes its tasks and runs `session_shutdown` handlers, and not on a reload.
-const CONTEXT_QUIT_SIGNALS_KEY = Symbol.for("atomic-coding-agent/extension-context-quit-signals@1");
-const contextQuitSignalBag = globalThis as typeof globalThis & {
-	[CONTEXT_QUIT_SIGNALS_KEY]?: WeakMap<object, () => AbortSignal | undefined>;
+// Private host/builtin bridge, also read by intercom/context-quit.ts: watches for the owning session's quit, which runs
+// the watcher as the quit begins, before the session closes its tasks and runs `session_shutdown` handlers, and not on a
+// reload. A registration outlives a reload, including one the host rejects.
+type QuitWatch = (watcher: () => void) => (() => void) | undefined;
+const CONTEXT_QUIT_WATCHES_KEY = Symbol.for("atomic-coding-agent/extension-context-quit-watches@1");
+const contextQuitWatchBag = globalThis as typeof globalThis & {
+	[CONTEXT_QUIT_WATCHES_KEY]?: WeakMap<object, QuitWatch>;
 };
-contextQuitSignalBag[CONTEXT_QUIT_SIGNALS_KEY] ??= new WeakMap<object, () => AbortSignal | undefined>();
-const contextQuitSignals = contextQuitSignalBag[CONTEXT_QUIT_SIGNALS_KEY];
+contextQuitWatchBag[CONTEXT_QUIT_WATCHES_KEY] ??= new WeakMap<object, QuitWatch>();
+const contextQuitWatches = contextQuitWatchBag[CONTEXT_QUIT_WATCHES_KEY];
 
-/** The quit signal of the session that owns `context`, or undefined when its host offers none. */
-export function getExtensionContextQuitSignal(context: object): AbortSignal | undefined {
-	return contextQuitSignals.get(context)?.();
+/**
+ * Runs `watcher` once the session that owns `context` starts to quit. Returns the unregistration, or undefined when its
+ * host offers no such watch.
+ */
+export function watchExtensionContextQuit(context: object, watcher: () => void): (() => void) | undefined {
+	return contextQuitWatches.get(context)?.(watcher);
 }
 
 type ContextEffect = () => void | Promise<void>;
@@ -453,7 +458,7 @@ export function createExtensionContext(source: ExtensionContextSource, owner: ob
 			: {}),
 	};
 	contextOwners.set(context, owner);
-	contextQuitSignals.set(context, () => source.getSessionQuitSignal?.());
+	contextQuitWatches.set(context, (watcher) => source.watchSessionQuit?.(watcher));
 	return context;
 }
 
@@ -502,6 +507,6 @@ export function createExtensionCommandContext(
 		return source.reload();
 	};
 	contextOwners.set(context, owner);
-	contextQuitSignals.set(context, () => source.getSessionQuitSignal?.());
+	contextQuitWatches.set(context, (watcher) => source.watchSessionQuit?.(watcher));
 	return context;
 }

@@ -5,8 +5,8 @@ import {
 	hasCallingSessionWork,
 	onSessionQuit,
 	sessionLifetime,
-	sessionQuitSignal,
 	trackSessionWork,
+	watchSessionQuit,
 } from "../session-lifecycle-work.ts";
 import { hostInputError } from "./host-input.js";
 import { STALE_EXTENSION_CONTEXT_MESSAGE } from "./stale-context.ts";
@@ -25,7 +25,7 @@ interface WorkBinding {
 	/** Absent on a binding made by an earlier version of this module. */
 	onQuit?(stop: () => void): () => void;
 	/** Absent on a binding made by an earlier version of this module. */
-	quitSignal?(): AbortSignal;
+	watchQuit?(watcher: () => void): () => void;
 }
 type OwnedRuntime = ExtensionRuntime & { [workBinding]?: WorkBinding };
 
@@ -37,7 +37,7 @@ export function bindExtensionWork(runtime: ExtensionRuntime, owner: object): voi
 		drain: () => drainSessionWork(runtime),
 		signal: () => sessionLifetime(owner),
 		onQuit: (stop) => onSessionQuit(owner, stop),
-		quitSignal: () => sessionQuitSignal(owner),
+		watchQuit: (watcher) => watchSessionQuit(owner, watcher),
 	};
 }
 
@@ -61,12 +61,12 @@ export function extensionSessionSignal(runtime: ExtensionRuntime): AbortSignal {
 }
 
 /**
- * Aborts when the session that owns this runtime's work starts to quit, before it closes its tasks; a reload or a
- * replacement doesn't abort it. Undefined for a binding an earlier version made.
+ * Runs `watcher` once the session that owns this runtime's work starts to quit, before it closes its tasks; a reload
+ * or a replacement doesn't run it. Returns the unregistration, or undefined for a binding an earlier version made.
  */
-export function extensionSessionQuitSignal(runtime: ExtensionRuntime): AbortSignal | undefined {
+export function watchExtensionSessionQuit(runtime: ExtensionRuntime, watcher: () => void): (() => void) | undefined {
 	const binding = (runtime as OwnedRuntime)[workBinding];
-	return binding ? binding.quitSignal?.() : sessionQuitSignal(runtime);
+	return binding ? binding.watchQuit?.(watcher) : watchSessionQuit(runtime, watcher);
 }
 
 export function sealExtensionWork(runtime: ExtensionRuntime): void {

@@ -34,13 +34,13 @@ import {
 	assertExtensionAction,
 	bindExtensionWork,
 	drainExtensionWork,
-	extensionSessionQuitSignal,
 	extensionSessionSignal,
 	extensionWorkOpen,
 	resumeExtensionWork,
 	revokeExtensionAuthority,
 	runExtensionCleanup,
 	sealExtensionWork,
+	watchExtensionSessionQuit,
 } from "./extension-work.ts";
 import {
 	childPresentationInput,
@@ -1113,7 +1113,7 @@ export class ExtensionRunner {
 			isProjectTrusted: () => this.isProjectTrustedFn(),
 			getSignal: () => this.getSignalFn(),
 			getSessionSignal: () => extensionSessionSignal(this.runtime),
-			getSessionQuitSignal: () => extensionSessionQuitSignal(this.runtime),
+			watchSessionQuit: (watcher) => watchExtensionSessionQuit(this.runtime, watcher),
 			abort: () => this.abortFn(),
 			hasPendingMessages: () => this.hasPendingMessagesFn(),
 			isSessionSummaryEnabled: () => this.isSessionSummaryEnabledFn?.() ?? false,

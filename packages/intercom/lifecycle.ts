@@ -2,7 +2,7 @@ import { reportOwnedIntercomDiagnostic } from "./diagnostics.js";
 import type { ExtensionAPI, ExtensionContext } from "@bastani/atomic";
 import type { IntercomClient } from "./broker/client.js";
 import type { IntercomConfig } from "./config.js";
-import { getExtensionContextQuitSignal } from "./context-quit-signal.js";
+import { watchExtensionContextQuit } from "./context-quit.js";
 import { buildPresenceIdentity } from "./intercom-utils.js";
 import type { InboundIdleQueue } from "./inbound-idle-queue.js";
 import type { ReplyTracker } from "./reply-tracker.js";
@@ -90,16 +90,14 @@ export function registerIntercomLifecycle(atomic: ExtensionAPI, deps: LifecycleD
   function announceLeavingWhenSessionQuits(ctx: ExtensionContext): void {
     stopWatchingQuit?.();
     stopWatchingQuit = undefined;
-    // A host from before this signal doesn't offer it: its senders keep the whole wait, as before.
-    const quit = getExtensionContextQuitSignal(ctx);
-    if (quit === undefined) return;
-    const leaving = () => {
+    let watching = true;
+    const stop = watchExtensionContextQuit(ctx, () => {
+      watching = false;
       stopWatchingQuit = undefined;
       if (hasActiveSession) deps.client()?.announceLeaving?.();
-    };
-    if (quit.aborted) return leaving();
-    quit.addEventListener("abort", leaving, { once: true });
-    stopWatchingQuit = () => quit.removeEventListener("abort", leaving);
+    });
+    // A host from before this watch doesn't offer it: its senders keep the whole wait, as before.
+    if (watching) stopWatchingQuit = stop;
   }
 
   atomic.on("session_start", async (_event, ctx) => {

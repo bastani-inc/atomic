@@ -9,13 +9,12 @@ interface TestContext {
 	model: { id: string };
 }
 
-// As the host's runner context does: the private bridge a context's quit signal is read through.
-const QUIT_SIGNALS_KEY = Symbol.for("atomic-coding-agent/extension-context-quit-signals@1");
-const quitSignalBag = globalThis as typeof globalThis & {
-	[QUIT_SIGNALS_KEY]?: WeakMap<object, () => AbortSignal | undefined>;
-};
-quitSignalBag[QUIT_SIGNALS_KEY] ??= new WeakMap();
-const quitSignals = quitSignalBag[QUIT_SIGNALS_KEY];
+// As the host's runner context does: the private bridge a context's session quit is watched through.
+type QuitWatch = (watcher: () => void) => (() => void) | undefined;
+const QUIT_WATCHES_KEY = Symbol.for("atomic-coding-agent/extension-context-quit-watches@1");
+const quitWatchBag = globalThis as typeof globalThis & { [QUIT_WATCHES_KEY]?: WeakMap<object, QuitWatch> };
+quitWatchBag[QUIT_WATCHES_KEY] ??= new WeakMap();
+const quitWatches = quitWatchBag[QUIT_WATCHES_KEY];
 type Handler = (event: Record<string, never>, ctx: TestContext) => void | Promise<void>;
 
 function fixture(disconnectRejects = false) {
@@ -89,7 +88,11 @@ function fixture(disconnectRejects = false) {
 	registerIntercomLifecycle(pi as never, deps as never);
 	const ctx = (id: string, quit?: AbortSignal): TestContext => {
 		const context = { sessionManager: { getSessionId: () => id }, model: { id: "model" } };
-		if (quit !== undefined) quitSignals.set(context, () => quit);
+		if (quit !== undefined)
+			quitWatches.set(context, (watcher) => {
+				quit.addEventListener("abort", watcher, { once: true });
+				return () => quit.removeEventListener("abort", watcher);
+			});
 		return context;
 	};
 	const connect = async () => {

@@ -155,6 +155,8 @@ export function sessionQuitSignal(session: object): AbortSignal {
 const quitStopsArmed = new WeakSet<object>();
 const quitBegun = new WeakSet<object>();
 const quitStops = new WeakMap<object, Set<() => void>>();
+const quitStarted = new WeakSet<object>();
+const quitWatchers = new WeakMap<object, Set<() => void>>();
 
 export function abortSessionWork(session: object, quitting = false): void {
 	sessionLifetime(session);
@@ -162,6 +164,10 @@ export function abortSessionWork(session: object, quitting = false): void {
 	if (quitting) {
 		sessionQuitSignal(session);
 		quitSignals.get(session)!.abort();
+		quitStarted.add(session);
+		const watchers = quitWatchers.get(session);
+		quitWatchers.delete(session);
+		for (const watcher of watchers ?? []) watcher();
 		if (!quitStopsArmed.has(session)) return;
 		quitBegun.add(session);
 		const stops = quitStops.get(session);
@@ -177,6 +183,27 @@ export function abortSessionWork(session: object, quitting = false): void {
  */
 export function armSessionQuitStops(session: object): void {
 	quitStopsArmed.add(session);
+}
+
+/**
+ * Runs `watcher` once `session` starts to quit, before it closes its tasks, whether or not the quit is armed; at once
+ * when it already has. A reload doesn't run it, and unlike {@link sessionQuitSignal}, which a reload renews, a
+ * registration outlives the reload. Returns the unregistration.
+ */
+export function watchSessionQuit(session: object, watcher: () => void): () => void {
+	if (quitStarted.has(session)) {
+		watcher();
+		return () => {};
+	}
+	let watchers = quitWatchers.get(session);
+	if (!watchers) {
+		watchers = new Set();
+		quitWatchers.set(session, watchers);
+	}
+	watchers.add(watcher);
+	return () => {
+		quitWatchers.get(session)?.delete(watcher);
+	};
 }
 
 /**
