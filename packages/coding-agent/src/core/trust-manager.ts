@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { existsSync, lstatSync, mkdirSync, rmSync, type Stats, statSync, writeFileSync } from "node:fs";
+import { lstat, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
+import { sleepFor } from "@bastani/atomic-timers";
 import lockfile from "proper-lockfile";
 import { CONFIG_DIR_NAMES } from "../config.js";
 import { parseJsonFileContent } from "../utils/json.ts";
@@ -12,7 +13,7 @@ import { readTextFileSync } from "../utils/read-text-file.ts";
 import { realPathAsync, realPathSync } from "../utils/real-path.ts";
 import { releaseLock, releaseLockSync } from "./lock-release.ts";
 import { inLockTurn, type LockWait, waitForLock, waitForLockSync } from "./lock-wait.ts";
-import { renameReplacing, renameReplacingAsync } from "./rename-retry.ts";
+import { RENAME_RETRY_BUDGET_MS, renameReplacing, renameReplacingAsync } from "./rename-retry.ts";
 
 export type ProjectTrustDecision = boolean | null;
 
@@ -159,6 +160,14 @@ const TRUST_LOCK_POLL_MIN_MS = 10;
 const TRUST_LOCK_POLL_MAX_MS = 50;
 /** How old a trust store lock must be before it is judged left by a killed process: proper-lockfile's default. */
 const TRUST_LOCK_STALE_MS = 10_000;
+/**
+ * How long a read without the lock waits for a save in progress that left trust.json missing or refused: as long as the
+ * save's rename keeps trying. On Windows, a rename over a file another process has open deletes the file the name held
+ * and fails, so the name is missing until a later attempt succeeds (#4952).
+ */
+export const TRUST_READ_SAVE_WAIT_MS = RENAME_RETRY_BUDGET_MS;
+const TRUST_READ_SAVE_POLL_MS = 10;
+const readSleeper = new Int32Array(new SharedArrayBuffer(4));
 
 /** A trust.json that exists but is not a valid trust store. */
 class CorruptTrustFileError extends Error {}
@@ -175,8 +184,9 @@ function reportCorruptTrustFile(path: string, error: Error): void {
 }
 
 /**
- * Reads trust.json without a lock: writers replace it whole with a rename, so a read sees the last complete file. A
- * missing file is empty. A file that is not a valid trust store throws {@link CorruptTrustFileError}.
+ * Reads trust.json for a save, under the lock, so no other save is replacing it: a missing file is empty. Writers
+ * replace it whole with a rename, so a read sees a complete file. A file that is not a valid trust store throws
+ * {@link CorruptTrustFileError}.
  */
 function readTrustFileStrict(path: string): TrustFile {
 	let content: string;
@@ -226,10 +236,96 @@ function parseTrustFile(path: string, content: string): TrustFile {
 	return data;
 }
 
+/**
+ * Whether reading trust.json failed as it can while another process saves it on Windows: missing (the rename deleted
+ * the file the name held and has not put the new one there yet), or refused (that file is still being deleted).
+ */
+function isSaveGap(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException).code;
+	return code === "ENOENT" || (process.platform === "win32" && (code === "EPERM" || code === "EACCES"));
+}
+
+/**
+ * Whether a save holds the trust store lock now: its lock folder (not a file or a link of that name) exists and is not
+ * stale. Its age is by the wall clock, as the folder's time is.
+ */
+function saveInProgress(path: string): boolean {
+	try {
+		return isFreshLock(lstatSync(`${path}.lock`));
+	} catch {
+		return false;
+	}
+}
+
+async function saveInProgressAsync(path: string): Promise<boolean> {
+	try {
+		return isFreshLock(await lstat(`${path}.lock`));
+	} catch {
+		return false;
+	}
+}
+
+function isFreshLock(lock: Stats): boolean {
+	return lock.isDirectory() && Date.now() - lock.mtimeMs < TRUST_LOCK_STALE_MS;
+}
+
+/** How long a read waits before it reads again: a poll, or what is left of its wait if that is less. */
+function readPollMs(deadline: number): number {
+	return Math.max(0, Math.min(TRUST_READ_SAVE_POLL_MS, deadline - performance.now()));
+}
+
+/**
+ * Reads trust.json without the lock. A read that finds it missing, or refused on Windows, while a save holds the lock
+ * waits for that save, up to {@link TRUST_READ_SAVE_WAIT_MS} by the monotonic clock, and reads again. When it stops
+ * waiting (no save in progress, or the time is up) it reads once more, as a save may have just ended; a store missing
+ * then is empty.
+ */
+function readTrustFileUnlocked(path: string): TrustFile {
+	const deadline = performance.now() + TRUST_READ_SAVE_WAIT_MS;
+	for (let lastRead = false; ; ) {
+		let content: string;
+		try {
+			content = readTextFileSync(path);
+		} catch (error) {
+			if (!isSaveGap(error)) throw error;
+			if (lastRead) return missingOrThrow(error);
+			if (saveInProgress(path) && performance.now() < deadline)
+				Atomics.wait(readSleeper, 0, 0, readPollMs(deadline));
+			// The save may have ended between this read and the check: read once more before taking it as missing.
+			else lastRead = true;
+			continue;
+		}
+		return parseTrustFile(path, content);
+	}
+}
+
+async function readTrustFileUnlockedAsync(path: string): Promise<TrustFile> {
+	const deadline = performance.now() + TRUST_READ_SAVE_WAIT_MS;
+	for (let lastRead = false; ; ) {
+		let content: string;
+		try {
+			content = await readFile(path, "utf-8");
+		} catch (error) {
+			if (!isSaveGap(error)) throw error;
+			if (lastRead) return missingOrThrow(error);
+			if ((await saveInProgressAsync(path)) && performance.now() < deadline) await sleepFor(readPollMs(deadline));
+			else lastRead = true;
+			continue;
+		}
+		return parseTrustFile(path, content);
+	}
+}
+
+/** A store missing when a read stops waiting is empty; a read still refused fails as before. */
+function missingOrThrow(error: unknown): TrustFile {
+	if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+	throw error;
+}
+
 /** Reads trust.json for a caller that only reads: any failure is reported once and read as an empty store. */
 function readTrustFileForRead(path: string): TrustFile {
 	try {
-		return readTrustFileStrict(path);
+		return readTrustFileUnlocked(path);
 	} catch (error) {
 		reportCorruptTrustFile(path, error instanceof Error ? error : new Error(String(error)));
 		return {};
@@ -238,7 +334,7 @@ function readTrustFileForRead(path: string): TrustFile {
 
 async function readTrustFileForReadAsync(path: string): Promise<TrustFile> {
 	try {
-		return await readTrustFileStrictAsync(path);
+		return await readTrustFileUnlockedAsync(path);
 	} catch (error) {
 		reportCorruptTrustFile(path, error instanceof Error ? error : new Error(String(error)));
 		return {};

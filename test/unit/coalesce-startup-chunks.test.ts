@@ -511,8 +511,10 @@ console.log(JSON.stringify({ shared, files, kb: Math.round(bytes / 1024), extern
 		);
 		// 402 KB once child-process.ts leaves Atomic's credentials out of every program it starts (#7298), 404 KB
 		// once the trust store's lock-wait error reads its wait in words through atomic-ai's duration formatter (#7467), and
-		// 408 KB once the trust and settings stores resolve their files without reading the folders above them (#7452).
-		assert.ok(elig.kb <= 410, `expected startup-shell-eligibility <= 410 KB, got ${elig.kb} KB`);
+		// 408 KB once the trust and settings stores resolve their files without reading the folders above them (#7452), and
+		// 412 KB once a read of the trust store without its lock waits for a save that left trust.json missing on Windows
+		// (#4952).
+		assert.ok(elig.kb <= 414, `expected startup-shell-eligibility <= 414 KB, got ${elig.kb} KB`);
 
 		const shell = audit("modes/interactive/startup-shell.js");
 		assert.equal(
