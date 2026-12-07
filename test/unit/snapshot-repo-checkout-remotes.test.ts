@@ -351,7 +351,7 @@ describe("what a base checkout refuses before Git runs", () => {
 	});
 });
 
-describe("a base checkout on a filesystem that ignores letter case", () => {
+describe("a base checkout with Git's case-insensitive setting", () => {
 	test("checks out a tree none of whose paths differ only in letter case", async () => {
 		const apart = makeBareRepoWithFiles(["README.md", "notes.md"]);
 		const dir = emptyMountedVolume();

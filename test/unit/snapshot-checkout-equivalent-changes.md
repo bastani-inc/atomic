@@ -8,7 +8,7 @@ can't change what Atomic does, with the reason. Paths are under `packages/coding
 
 ## Which paths would be one name (`findPathCollisions`)
 
-The folded name of a path is only a key that groups paths: two paths collide exactly when their keys are equal.
+The folded name of a path is only a key: paths in one folder whose keys are equal are the candidates, and the image volume itself decides which of them it stores as one name.
 
 - repo-checkout.ts upperCaseEachCharacter: changing the starting `""` to `"Stryker was here!"` can't change behaviour because every key then starts with the same text, so equal keys stay equal and different keys stay different.
 - repo-checkout.ts parentOf: changing the `""` returned for a path without a folder to `"Stryker was here!"` can't change behaviour because it only sorts paths that fold to one name into their folders, and those paths all have the same depth (folding keeps each `/`), so paths without a folder still share one folder either way.
