@@ -2,15 +2,10 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-	type AgentSession,
-	type AgentSessionEvent,
-	createAgentSession,
-	SessionManager,
-	SNAPSHOT_POINTER_CUSTOM_TYPE,
-} from "@bastani/atomic";
+import { type AgentSession, type AgentSessionEvent, createAgentSession, SessionManager } from "@bastani/atomic";
 import { afterEach, describe, test } from "vitest";
 import { announceSessionSnapshots } from "../../packages/coding-agent/src/core/agent-session-snapshots.js";
+import { SNAPSHOT_POINTER_CUSTOM_TYPE } from "../../packages/coding-agent/src/core/snapshots/types.js";
 
 const tempDirs: string[] = [];
 const cleanups: (() => Promise<void> | void)[] = [];

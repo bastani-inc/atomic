@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LEGACY_SNAPSHOT_TOMBSTONE_TYPE, SessionManager } from "@bastani/atomic";
+import { SessionManager } from "@bastani/atomic";
 import { afterEach, describe, test } from "vitest";
+import { LEGACY_SNAPSHOT_TOMBSTONE_TYPE } from "../../packages/coding-agent/src/core/snapshots/legacy-cleanup.js";
 
 const tempDirs: string[] = [];
 
