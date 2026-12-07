@@ -413,7 +413,7 @@ Supported options and response:
 
 #### rollback_snapshot
 
-Restore an earlier (or specified) generation on the named chain, or else the session's chain (as for `list_snapshots`), mounting first and then publishing a new head at `head + 1` without deleting prior generations.
+Restore an earlier (or specified) generation on the named chain, or else the session's chain (as for `list_snapshots`), mounting it first. When that generation is older than the current head, the rollback then publishes it as a new head at `head + 1`, which keeps the chain's earlier generations in its history, as many as `snapshots.keepGenerations` allows when it is set. Naming the current head itself publishes nothing.
 
 Example request:
 
