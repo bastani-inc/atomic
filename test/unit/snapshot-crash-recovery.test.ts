@@ -301,6 +301,7 @@ describe("restore re-checks the worktree right before replacing it", () => {
 			(error) =>
 				isSnapshotError(error) &&
 				error.code === "chain-conflict" &&
+				error.retryable === false &&
 				error.message === `Target image path "${dir}" exists and is not a regular file; refusing to overwrite it.`,
 		);
 	});

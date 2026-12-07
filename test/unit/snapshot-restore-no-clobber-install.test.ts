@@ -443,6 +443,28 @@ describe("a restore installs the new image only where nothing else is at its pat
 		);
 	});
 
+	test("an image path that can't be looked at when the restore starts is refused, saying why", async () => {
+		const env = await behindHead();
+		// The image's path is looked at first to confirm it lies in the image folder, then to inspect what is there.
+		let looks = 0;
+		io.lstatOf = {
+			path: env.imageB,
+			run: () => {
+				looks += 1;
+				if (looks === 2) {
+					throw Object.assign(new Error(`EACCES: permission denied, lstat '${env.imageB}'`), { code: "EACCES" });
+				}
+			},
+		};
+		const error = await refusal(restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }));
+		assert.equal(error.code, "chain-conflict");
+		assert.equal(error.retryable, false);
+		assert.equal(
+			error.message,
+			`Cannot inspect existing target image "${env.imageB}": EACCES: permission denied, lstat '${env.imageB}'`,
+		);
+	});
+
 	test("forced, it replaces the existing image there", async () => {
 		const env = await behindHead();
 		io.linkInto = { matches: (path) => path === env.imageB, code: "ENOTSUP" };
