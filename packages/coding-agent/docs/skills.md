@@ -339,7 +339,7 @@ The following table lists common skill loading and invocation issues and how to 
 | Project skill doesn't appear after `/reload` | Project isn't trusted yet, or `SKILL.md` is missing a `description` field. | Grant trust with `/trust` (or start with `--approve`), confirm `description` is non-empty in YAML frontmatter, and run `/reload`. |
 | Sibling skills in a folder disappeared | A `SKILL.md` file was placed directly inside `~/.atomic/agent/skills/` or `.atomic/skills/`. | Move that `SKILL.md` into its own named subdirectory (for example `.atomic/skills/my-skill/SKILL.md`) and run `/reload`. |
 | YAML parse warning on `SKILL.md` | An unquoted `: ` appears inside `description`, such as `description: Search docs: local`. | Wrap the value in double quotes (`description: "Search docs: local"`) and run `/reload`. |
-| `/skill:SKILL_NAME@source` sends verbatim text instead of expanding | Only one skill has that name (no collision exists), or the qualifier is misspelled or ambiguous. | Use bare `/skill:SKILL_NAME` when there's no collision, or pick an exact qualified command from autocomplete. |
+| `/skill:SKILL_NAME@SOURCE` sends verbatim text instead of expanding | Only one skill has that name (no collision exists), or the qualifier is misspelled or ambiguous. | Use bare `/skill:SKILL_NAME` when there's no collision, or pick an exact qualified command from autocomplete. |
 | Model never loads a skill automatically | `disable-model-invocation: true` is set, both `read` and `bash` are disabled, or the description is too vague. | Invoke `/skill:SKILL_NAME` directly, make `description` specific about when to trigger, and confirm `read` or `bash` is active. |
 
 ## Skill repositories
