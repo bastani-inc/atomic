@@ -719,17 +719,20 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		await files.dispose();
 	});
 
-	test("a command keeps its own variables that share a name with what the load used to set", async () => {
+	test("a command keeps its own variables, and its own functions, that share a name with what the load uses", async () => {
 		bashrc("alias hi='echo hi'\n");
 		const files = startupFiles();
 		const setup = await files.prepare("bash", undefined);
+		const bashEnv = join(sandbox, "bash-env.sh");
+		writeFileSync(bashEnv, "__atomic_eval_check() { echo own-check; }\n");
 
-		const result = runWith(setup, 'hi; echo "$__atomic_read $__atomic_trace"', {
+		const result = runWith(setup, 'hi; echo "$__atomic_read $__atomic_trace"; __atomic_eval_check', {
 			__atomic_read: "kept-read",
 			__atomic_trace: "kept-trace",
+			BASH_ENV: bashEnv,
 		});
 
-		assert.equal(result.output, "hi\nkept-read kept-trace\n");
+		assert.equal(result.output, "hi\nkept-read kept-trace\nown-check\n");
 		await files.dispose();
 	});
 

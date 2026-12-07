@@ -6,6 +6,7 @@
  * merged into the command's environment by {@link mergePathList} instead, where an explicit value still wins. The one
  * exception is Git Bash, where {@link pathOrderLine} only reorders entries the command's PATH already has.
  */
+import { createHash } from "node:crypto";
 import { posixQuote, powerShellQuote, type ShellDefinitions, type ShellFunction } from "./definitions.ts";
 
 /**
@@ -103,8 +104,13 @@ function bashEvalIsOwn(builtin: "\\builtin" | "builtin", caller: string): string
 	return `${builtin} eval '[[ $\{FUNCNAME-} == ${caller} ]]' 2>/dev/null && ! ${builtin} eval '[[ $\{FUNCNAME-} != ${caller} ]]' 2>/dev/null`;
 }
 
-/** The function a command's first line defines to run {@link bashEvalIsOwn}; it removes itself as it runs. */
-const EVAL_CHECK = "__atomic_eval_check";
+/**
+ * The function a command's first line defines to run {@link bashEvalIsOwn} for the replay at `file`; it removes itself as
+ * it runs. Its name ends in a hash of the path, so it is no function the command already has from its environment.
+ */
+function evalCheckName(file: string): string {
+	return `__atomic_eval_check_${createHash("sha256").update(file).digest("hex").slice(0, 16)}`;
+}
 
 /**
  * The bash command that runs what `file` holds at a command's top level: `eval` of its text, where `.` would source it.
@@ -120,7 +126,8 @@ const EVAL_CHECK = "__atomic_eval_check";
  */
 export function bashReadFile(file: string): string {
 	const path = posixQuote(file);
-	return `${EVAL_CHECK}() { \\builtin unset -f ${EVAL_CHECK}; ${bashEvalIsOwn("\\builtin", EVAL_CHECK)}; }; if ${EVAL_CHECK}; then \\builtin eval "$(< ${path})"; else \\builtin . ${path}; fi`;
+	const check = evalCheckName(file);
+	return `${check}() { \\builtin unset -f ${check}; ${bashEvalIsOwn("\\builtin", check)}; }; if ${check}; then \\builtin eval "$(< ${path})"; else \\builtin . ${path}; fi`;
 }
 
 function definitionLine(definition: string, isolate: boolean): string {
