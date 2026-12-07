@@ -1354,6 +1354,8 @@ async function runSnapshotsSubcommand(
 		}
 		settings.setSnapshotStorageSettings({ on: false }, scope);
 		await settings.flush();
+		const stopped = reportIfStopped(false);
+		if (stopped !== undefined) return stopped;
 		out(`Snapshots turned off in ${scope} settings.`);
 		return 0;
 	}
@@ -1385,6 +1387,8 @@ async function runSnapshotsSubcommand(
 			const parsed = parseSnapshotStorageUrl(urlArg, "cli", "snapshots.storage");
 			settings.setSnapshotStorageSettings({ storage: parsed.canonicalUrl }, scope);
 			await settings.flush();
+			const stopped = reportIfStopped(false);
+			if (stopped !== undefined) return stopped;
 			out(`Saved snapshot storage ${parsed.canonicalUrl} (${parsed.storageType}) in ${scope} settings.`);
 			return 0;
 		} catch (error) {
@@ -1472,6 +1476,8 @@ async function runSnapshotsSubcommand(
 						...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
 					},
 				});
+				const stopped = reportIfStopped(asJson);
+				if (stopped !== undefined) return stopped;
 				if (asJson) {
 					out(JSON.stringify({ base: res.base, localBasePath: res.localBasePath, reused: res.reused }, null, 2));
 				} else {
@@ -1505,6 +1511,8 @@ async function runSnapshotsSubcommand(
 				{ requireStorageWhenEnabled: false },
 			);
 			const result = await verifyLocalBaseCache(config.baseCacheDir, { all });
+			const stopped = reportIfStopped(asJson);
+			if (stopped !== undefined) return stopped;
 			if (asJson) {
 				out(JSON.stringify({ baseCacheDir: config.baseCacheDir, ...result }, null, 2));
 			} else if (result.cached === 0) {
@@ -1574,6 +1582,8 @@ async function runSnapshotsSubcommand(
 							...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
 						},
 					});
+					const stopped = reportIfStopped(asJson);
+					if (stopped !== undefined) return stopped;
 					if (asJson) out(JSON.stringify({ base: seeded.base, localBasePath: seeded.localBasePath }, null, 2));
 					else out(`seeded base ${seeded.base.baseId} at ${seeded.localBasePath}`);
 					return 0;
@@ -1590,6 +1600,8 @@ async function runSnapshotsSubcommand(
 						...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
 					},
 				});
+				const stopped = reportIfStopped(asJson);
+				if (stopped !== undefined) return stopped;
 				if (asJson) {
 					out(
 						JSON.stringify(
@@ -1672,6 +1684,8 @@ async function runSnapshotsSubcommand(
 						throw new SnapshotsUsageError(`"${named("base checkpoint")}" needs --image <path>`);
 					}
 					const ckpt = await checkpointSnapshotBase({ ...hostOptions, imagePath });
+					const stopped = reportIfStopped(asJson);
+					if (stopped !== undefined) return stopped;
 					if (asJson) out(JSON.stringify(ckpt, null, 2));
 					else {
 						const handle = JSON.stringify(ckpt.handle ?? null);
@@ -1689,11 +1703,15 @@ async function runSnapshotsSubcommand(
 					const handle = parseJsonOrText(handleText);
 					if (action === "release") {
 						const released = await releaseSnapshotBaseCheckpoint({ ...hostOptions, handle });
+						const stopped = reportIfStopped(asJson);
+						if (stopped !== undefined) return stopped;
 						if (asJson) out(JSON.stringify(released, null, 2));
 						else out(released.alreadyReleased ? "the mount helper had already released it" : "released");
 						return 0;
 					}
 					const published = await publishSnapshotBaseFromHandle({ ...hostOptions, handle, ...metadata });
+					const stopped = reportIfStopped(asJson);
+					if (stopped !== undefined) return stopped;
 					if (asJson) out(JSON.stringify(published, null, 2));
 					else
 						out(
@@ -1715,6 +1733,8 @@ async function runSnapshotsSubcommand(
 						...(expectCompactSha256 !== undefined ? { compactSha256: expectCompactSha256 } : {}),
 					},
 				});
+				const stopped = reportIfStopped(asJson);
+				if (stopped !== undefined) return stopped;
 				if (asJson) out(JSON.stringify(fetched, null, 2));
 				else
 					out(
@@ -2091,6 +2111,8 @@ async function runSnapshotsSubcommand(
 				...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
 			},
 		});
+		const stopped = reportIfStopped(asJson);
+		if (stopped !== undefined) return stopped;
 		if (!report.saved && !report.chain) {
 			out(asJson ? "null" : "No snapshot chain for this worktree yet.");
 			return 0;
@@ -2168,6 +2190,8 @@ async function runSnapshotsSubcommand(
 					...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
 				},
 			});
+			const stopped = reportIfStopped(asJson);
+			if (stopped !== undefined) return stopped;
 			if (asJson) {
 				out(cliJson(listed));
 			} else if (listed.generations.length === 0) {
@@ -2843,30 +2867,33 @@ async function runSnapshotsSubcommand(
 				{ requireStorageWhenEnabled: false },
 			);
 			const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, context.env));
+			const storeUrl = store.url;
+			let result: Awaited<ReturnType<typeof collectSnapshotStoreGarbage>>;
 			try {
-				const result = await collectSnapshotStoreGarbage(store, { graceSeconds, dryRun, noActiveWriters });
-				const stopped = reportIfStopped(asJson);
-				if (stopped !== undefined) return stopped;
-				if (asJson) {
-					out(JSON.stringify(result, null, 2));
-				} else if (result.status === "skipped") {
-					out(`Snapshot collection skipped (${result.skipReason ?? "busy"}) on ${store.url}.`);
-				} else if (result.dryRun) {
-					out(
-						`Dry run on ${store.url}: scanned ${result.manifestsScanned} manifest(s) and ${result.dataObjectsScanned} data object(s); ` +
-							`${result.liveObjects} live, ${result.candidateObjects.length} eligible for deletion (${result.bytesReclaimed} bytes) with grace ${graceSeconds}s.` +
-							(noActiveWriters ? "" : " A real run checks whether this storage needs --no-active-writers."),
-					);
-				} else {
-					out(
-						`Collected ${result.deleted.length} unreferenced object(s) (${result.bytesReclaimed} bytes) from ${store.url} ` +
-							`(${result.liveObjects} live retained, ${result.skippedPrecondition.length} kept because a save was using them, ${result.failed.length} failed).`,
-					);
-				}
-				return result.failed.length > 0 ? 1 : 0;
+				result = await collectSnapshotStoreGarbage(store, { graceSeconds, dryRun, noActiveWriters });
 			} finally {
 				await store.close();
 			}
+			// After the store is closed, so a signal during the close is reported too.
+			const stopped = reportIfStopped(asJson);
+			if (stopped !== undefined) return stopped;
+			if (asJson) {
+				out(JSON.stringify(result, null, 2));
+			} else if (result.status === "skipped") {
+				out(`Snapshot collection skipped (${result.skipReason ?? "busy"}) on ${storeUrl}.`);
+			} else if (result.dryRun) {
+				out(
+					`Dry run on ${storeUrl}: scanned ${result.manifestsScanned} manifest(s) and ${result.dataObjectsScanned} data object(s); ` +
+						`${result.liveObjects} live, ${result.candidateObjects.length} eligible for deletion (${result.bytesReclaimed} bytes) with grace ${graceSeconds}s.` +
+						(noActiveWriters ? "" : " A real run checks whether this storage needs --no-active-writers."),
+				);
+			} else {
+				out(
+					`Collected ${result.deleted.length} unreferenced object(s) (${result.bytesReclaimed} bytes) from ${storeUrl} ` +
+						`(${result.liveObjects} live retained, ${result.skippedPrecondition.length} kept because a save was using them, ${result.failed.length} failed).`,
+				);
+			}
+			return result.failed.length > 0 ? 1 : 0;
 		} catch (error) {
 			if (
 				!context.signal.aborted &&

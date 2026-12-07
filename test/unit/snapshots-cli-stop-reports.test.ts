@@ -3,7 +3,7 @@
  * its own, or finishes: what stopped the run is the stop.
  */
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
@@ -16,14 +16,24 @@ const stubs = vi.hoisted(() => ({
 
 vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/index.js")>();
-	const stoppedThenFails = async () => {
+	/** Stops the run, then fails, or finishes with what the test set in `stubs.after` for this step. */
+	const step = (name: string) => async () => {
 		stubs.stop?.();
-		throw new Error("The storage read failed.");
+		const after = stubs.after[name] ?? new Error("The storage read failed.");
+		if (after instanceof Error) throw after;
+		return after;
 	};
 	return {
 		...actual,
-		fetchSnapshotBase: stoppedThenFails,
-		initSnapshotWorktreeInternal: stoppedThenFails,
+		fetchSnapshotBase: step("fetch"),
+		initSnapshotWorktreeInternal: step("init"),
+		listSnapshotGenerationsInternal: step("list"),
+		snapshotHeadInternal: step("head"),
+		prepareSnapshotBaseInternal: step("prepare"),
+		ensureSnapshotBaseInternal: step("ensure"),
+		checkpointSnapshotBase: step("checkpoint"),
+		releaseSnapshotBaseCheckpoint: step("release"),
+		publishSnapshotBaseFromHandle: step("publish"),
 	};
 });
 
@@ -31,17 +41,54 @@ vi.mock("../../packages/coding-agent/src/core/snapshot-storage/index.js", async 
 	const actual =
 		await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshot-storage/index.js")>();
 	const step = (name: string) => async () => {
-		stubs.stop?.();
+		if (stubs.after.stopOnClose !== true) stubs.stop?.();
 		const after = stubs.after[name];
 		if (after instanceof Error) throw after;
 		return after;
 	};
 	return {
 		...actual,
-		openSnapshotObjectStore: async () => ({ url: "az://acct/container/stop-reports", close: async () => undefined }),
+		openSnapshotObjectStore: async () => ({
+			url: "az://acct/container/stop-reports",
+			close: async () => {
+				if (stubs.after.stopOnClose === true) stubs.stop?.();
+			},
+		}),
 		probeSnapshotStorage: step("probe"),
 		collectSnapshotStoreGarbage: step("collect"),
 	};
+});
+
+vi.mock("../../packages/coding-agent/src/core/snapshots/base-image.js", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/base-image.js")>();
+	return {
+		...actual,
+		verifyLocalBaseCache: async () => {
+			stubs.stop?.();
+			return stubs.after.verify;
+		},
+	};
+});
+
+vi.mock("../../packages/coding-agent/src/core/settings-manager.js", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../../packages/coding-agent/src/core/settings-manager.js")>();
+	const createAsync = actual.SettingsManager.createAsync.bind(actual.SettingsManager);
+	/** The settings of a run, whose writes stop the run once they are flushed when the test asks for that. */
+	const SettingsManager = new Proxy(actual.SettingsManager, {
+		get(target, property, receiver) {
+			if (property !== "createAsync") return Reflect.get(target, property, receiver);
+			return async (...args: Parameters<typeof createAsync>) => {
+				const manager = await createAsync(...args);
+				const flush = manager.flush.bind(manager);
+				manager.flush = async () => {
+					await flush();
+					if (stubs.after.stopOnFlush === true) stubs.stop?.();
+				};
+				return manager;
+			};
+		},
+	});
+	return { ...actual, SettingsManager };
 });
 
 vi.mock("../../packages/coding-agent/src/core/snapshots/mount-check.js", () => ({
@@ -102,7 +149,7 @@ describe("a command stopped by a signal", () => {
 		});
 	});
 
-	it("while collect fails or finishes reports the stop, not the failure's own advice or the result", async () => {
+	it("while collect fails, finishes, or closes the store reports the stop, not the failure's own advice or the result", async () => {
 		stubs.after.collect = new SnapshotStoreError({
 			code: "invalid-setting",
 			storageUrl: STORAGE,
@@ -135,6 +182,49 @@ describe("a command stopped by a signal", () => {
 			bytesReclaimed: 0,
 		};
 		assert.deepEqual(await run(["collect"]), { code: 143, out: [], err: [`Error (aborted): ${STOPPED}`] });
+
+		stubs.after.stopOnClose = true;
+		assert.deepEqual(await run(["collect", "--dry-run", "--json"]), { code: 143, out: [STOPPED_JSON], err: [] });
+	});
+
+	it("after list, head or a host base fetch finishes reports the stop, not the result", async () => {
+		stubs.after.list = { chain: "c1", generations: [] };
+		assert.deepEqual(await run(["list", "--chain", "c1", "--json"]), { code: 143, out: [STOPPED_JSON], err: [] });
+		stubs.after.head = { saved: true, chain: "c1", generation: 2, snapshotId: "s2" };
+		assert.deepEqual(await run(["head", "--json"]), { code: 143, out: [STOPPED_JSON], err: [] });
+		stubs.after.fetch = { alreadyPresent: false, base: { baseId: "b1" }, path: join(root, "b1.img") };
+		const fetch = ["host", "fetch", "b1", "--output", join(root, "b1.img"), "--expect-raw-sha256", SHA];
+		assert.deepEqual(await run(fetch), { code: 143, out: [], err: [`Error (aborted): ${STOPPED}`] });
+	});
+
+	it("after base create or a host base step finishes reports the stop, not the result", async () => {
+		const base = { baseId: "b1" };
+		stubs.after.prepare = { base, localBasePath: join(root, "b1.img"), reused: false };
+		stubs.after.ensure = { base, localBasePath: join(root, "b1.img"), cacheHit: true };
+		stubs.after.verify = { cached: 0, checked: 0, notDue: 0, evicted: [], failed: [] };
+		stubs.after.checkpoint = { handle: "h1" };
+		stubs.after.release = { alreadyReleased: false };
+		stubs.after.publish = { base };
+		const handle = JSON.stringify({ handle: "h1" });
+		const SEED_IMAGE = join(root, "seed.img");
+		await writeFile(SEED_IMAGE, "image");
+		for (const args of [
+			["base", "create", "--repo", "https://example.com/r.git", "--json"],
+			["host", "ensure", "b1", "--json"],
+			["host", "seed", SEED_IMAGE, "--json"],
+			["host", "verify", "--json"],
+			["host", "checkpoint", "--image", join(root, "base.img"), "--json"],
+			["host", "release", "--handle", handle, "--json"],
+			["host", "publish", "--handle", handle, "--json"],
+		]) {
+			assert.deepEqual(await run(args), { code: 143, out: [STOPPED_JSON], err: [] }, args.join(" "));
+		}
+	});
+
+	it("while off or storage saves the setting reports the stop", async () => {
+		stubs.after.stopOnFlush = true;
+		assert.deepEqual(await run(["off"]), { code: 143, out: [], err: [`Error (aborted): ${STOPPED}`] });
+		assert.deepEqual(await run(["storage", STORAGE]), { code: 143, out: [], err: [`Error (aborted): ${STOPPED}`] });
 	});
 
 	it("while status --check checks the storage reports the stop instead of the report", async () => {
