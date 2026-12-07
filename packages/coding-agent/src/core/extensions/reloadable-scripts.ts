@@ -197,7 +197,7 @@ function manifestDirOf(directory: string, context: LoadContext): string | undefi
 function readUnrecorded(file: string): string {
 	const descriptor = fsExports.openSync(file, "r");
 	try {
-		return fsExports.readFileSync(descriptor, "utf8");
+		return fsExports.readFileSync(descriptor).toString("utf8");
 	} finally {
 		fsExports.closeSync(descriptor);
 	}
@@ -327,7 +327,7 @@ function readJson(filename: string, require: Jiti, context: LoadContext): unknow
 }
 
 function evaluate(jiti: Jiti, filename: string, async: boolean, cache: ModuleCache): unknown {
-	return jiti.evalModule(fsExports.readFileSync(filename, "utf8"), {
+	return jiti.evalModule(fsExports.readFileSync(filename).toString("utf8"), {
 		filename,
 		async,
 		forceTranspile: true,
@@ -438,7 +438,7 @@ function packageTypeOf(filePath: string): unknown {
 		const manifest = path.join(dir, "package.json");
 		if (fsExports.existsSync(manifest)) {
 			try {
-				return (JSON.parse(fsExports.readFileSync(manifest, "utf8")) as { type?: unknown }).type;
+				return (JSON.parse(fsExports.readFileSync(manifest).toString("utf8")) as { type?: unknown }).type;
 			} catch {
 				return undefined;
 			}

@@ -1,19 +1,5 @@
-/**
- * Loads the modules an interactive session needs in stages, with a turn of the event loop between them, while the
- * early editor shows (`modes/interactive/startup-shell.ts`): on Node, importing a module graph runs all of it without a
- * turn of the event loop, so the early editor could not answer a key until the whole session had loaded.
- *
- * The build writes the stages (`scripts/write-startup-stages.mjs`) next to this build's modules, in `startup-stages/`:
- * loading them in order, then the session's entry modules, runs every module exactly once and in the order the runtime
- * the build ran on runs them for the entry modules alone. `cli.js` imports its entry modules at the same time, and
- * runtimes differ in which of their module graphs they run first (Node 22 does not run them in the order Node 24
- * does): the stages run them in the build runtime's order everywhere, one of the orders the language lets any runtime
- * run them in. None of them awaits at its top level in this build (the build checks it), so
- * each stage has run in full by the turn after it; a stage that has not (an installed package awaiting at its top level)
- * ends the stages there, so that nothing waits on a later stage.
- */
-import { readFileSync } from "node:fs";
 import { startupNodeOptions } from "@bastani/atomic-codemode/node-options";
+import { readTextFileSync } from "./read-text-file.ts";
 
 interface StartupStages {
 	readonly version: 1;
@@ -48,7 +34,7 @@ const STAGES_DIR = new URL("../startup-stages/", import.meta.url);
 
 function readStageCount(): number {
 	try {
-		const stages = JSON.parse(readFileSync(new URL("stages.json", STAGES_DIR), "utf8")) as StartupStages;
+		const stages = JSON.parse(readTextFileSync(new URL("stages.json", STAGES_DIR))) as StartupStages;
 		return stages.version === 1 && Number.isInteger(stages.stages) ? stages.stages : 0;
 	} catch {
 		return 0;

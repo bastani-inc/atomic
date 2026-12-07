@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
@@ -8,6 +8,7 @@ import { CONFIG_DIR_NAMES } from "../config.js";
 import { parseJsonFileContent } from "../utils/json.ts";
 import { pathExists } from "../utils/path-exists.ts";
 import { canonicalizePath, canonicalizePathAsync, getHomeDir, pathsEqual, resolvePath } from "../utils/paths.ts";
+import { readTextFileSync } from "../utils/read-text-file.ts";
 import { realPathAsync, realPathSync } from "../utils/real-path.ts";
 import { releaseLock, releaseLockSync } from "./lock-release.ts";
 import { inLockTurn, type LockWait, waitForLock, waitForLockSync } from "./lock-wait.ts";
@@ -180,7 +181,7 @@ function reportCorruptTrustFile(path: string, error: Error): void {
 function readTrustFileStrict(path: string): TrustFile {
 	let content: string;
 	try {
-		content = readFileSync(path, "utf-8");
+		content = readTextFileSync(path);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
 		throw error;

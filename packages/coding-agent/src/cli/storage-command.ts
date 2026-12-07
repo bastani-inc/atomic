@@ -5,7 +5,7 @@
  * storage export` and `atomic storage import` move sessions between their storage and JSONL files (#4716, #4720).
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { APP_NAME } from "../config.js";
@@ -65,6 +65,7 @@ import {
 } from "../core/storage/transfer-files.js";
 import { importStorage, sessionsTransferDirectory } from "../core/storage-transfer.ts";
 import { createGitEnvironment } from "../utils/git-env.ts";
+import { readTextFileSync } from "../utils/read-text-file.ts";
 
 /** Removed with libSQL support; see `core/storage/libsql-removed.ts` for why it is still exported. */
 export { LIBSQL_ADAPTER_PACKAGE } from "../core/storage/libsql-removed.js";
@@ -417,7 +418,7 @@ function namedSelection(command: NamedStorage, cwd: string): StorageSelection | 
 		const path = resolve(cwd, command.storageFile);
 		let text: string;
 		try {
-			text = readFileSync(path, "utf8");
+			text = readTextFileSync(path);
 		} catch (error) {
 			throw new StorageCommandError(`--storage-file ${path} cannot be read: ${errorText(error as Error)}.`);
 		}

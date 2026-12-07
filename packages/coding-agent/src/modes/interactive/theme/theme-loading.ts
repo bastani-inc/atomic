@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getCustomThemesDir, getThemesDir } from "../../../config.js";
+import { readTextFileSync } from "../../../utils/read-text-file.ts";
 import { type ColorMode, detectColorMode, resolveThemeColors } from "./color-utils.ts";
 import { generateSystemThemeColors, SYSTEM_THEME_NAME } from "./system-theme.js";
 import { areTerminalColorsPending, getTerminalColors, getTerminalTheme } from "./terminal-colors.js";
@@ -42,7 +43,7 @@ function readBuiltinThemes(): { directory: string; themes: Record<string, ThemeJ
 			continue;
 		}
 		const themePath = path.join(themesDir, file);
-		const themeJson = parseThemeJsonContent(themePath, fs.readFileSync(themePath, "utf-8"));
+		const themeJson = parseThemeJsonContent(themePath, readTextFileSync(themePath));
 		themes[themeJson.name] = themeJson;
 	}
 	return { directory: themesDir, themes };
@@ -70,7 +71,7 @@ function readCustomThemeFiles(customThemesDir: string): Map<string, CustomThemeF
 		}
 		const themePath = path.join(customThemesDir, file);
 		try {
-			files.set(file, { path: themePath, content: fs.readFileSync(themePath, "utf-8") });
+			files.set(file, { path: themePath, content: readTextFileSync(themePath) });
 		} catch {}
 	}
 	return files;
@@ -207,7 +208,7 @@ function createTheme(themeJson: ThemeJson, mode?: ColorMode, sourcePath?: string
 }
 
 export function loadThemeFromPath(themePath: string, mode?: ColorMode): Theme {
-	const content = fs.readFileSync(themePath, "utf-8");
+	const content = readTextFileSync(themePath);
 	return loadThemeFromContent(themePath, content, mode);
 }
 

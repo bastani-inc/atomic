@@ -1,8 +1,9 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "fs";
+import { existsSync, readdirSync, statSync } from "fs";
 import { basename, dirname, join, relative, resolve, sep } from "path";
 import { CONFIG_DIR_NAME, getAgentDir } from "../config.js";
 import { parseFrontmatter } from "../utils/frontmatter.ts";
 import { isPathWithin, resolvePath } from "../utils/paths.ts";
+import { readTextFileSync } from "../utils/read-text-file.ts";
 import type { ResourceDiagnostic } from "./diagnostics.ts";
 import { NestedGitignore } from "./gitignore-rules.ts";
 import { createSyntheticSourceInfo, getResourcePathKey, type SourceInfo } from "./source-info.ts";
@@ -26,7 +27,7 @@ function withIgnoreRules(rules: IgnoreMatcher, dir: string, rootDir: string): Ig
 	const contents: string[] = [];
 	for (const filename of IGNORE_FILE_NAMES) {
 		try {
-			contents.push(readFileSync(join(dir, filename), "utf-8"));
+			contents.push(readTextFileSync(join(dir, filename)));
 		} catch {}
 	}
 	return rules.within(toPosixPath(relative(rootDir, dir)), contents);
@@ -252,7 +253,7 @@ function loadSkillFromFile(
 
 	let rawContent: string;
 	try {
-		rawContent = readFileSync(filePath, "utf-8");
+		rawContent = readTextFileSync(filePath);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : "failed to read skill file";
 		diagnostics.push({ type: "warning", message, path: filePath });

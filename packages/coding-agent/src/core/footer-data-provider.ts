@@ -6,7 +6,6 @@ import {
 	type FSWatcher,
 	fstatSync,
 	openSync,
-	readFileSync,
 	type Stats,
 	unwatchFile,
 	watchFile,
@@ -22,6 +21,7 @@ import {
 } from "../utils/fs-watch.ts";
 import { createGitEnvironment } from "../utils/git-env.ts";
 import { isGitProvisionError } from "../utils/git-errors.ts";
+import { readTextFileSync } from "../utils/read-text-file.ts";
 import { type ResolvedGit, resolveInstalledGit } from "../utils/tools-manager.ts";
 import { pathExists } from "./tools/path-utils.ts";
 
@@ -33,7 +33,7 @@ export type GitPaths = {
 
 function readCommonGitDirSync(gitDir: string): string {
 	try {
-		return resolve(gitDir, readFileSync(join(gitDir, "commondir"), "utf8").trim());
+		return resolve(gitDir, readTextFileSync(join(gitDir, "commondir")).trim());
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return gitDir;
 		throw error;
@@ -90,7 +90,7 @@ export function findGitPaths(cwd: string): GitPaths | null {
 			try {
 				const gitStat = fstatSync(fd);
 				if (gitStat.isFile()) {
-					fileContent = readFileSync(fd, "utf8").trim();
+					fileContent = readTextFileSync(fd).trim();
 				} else if (gitStat.isDirectory()) {
 					kind = "dir";
 				} else {

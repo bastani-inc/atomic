@@ -1,5 +1,5 @@
-import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { readTextFileSync } from "./read-text-file.ts";
 
 /** The fields of os-release(5) that decide which package manager installs git. */
 export interface OsRelease {
@@ -42,7 +42,7 @@ export function readOsRelease(paths: readonly string[] = OS_RELEASE_PATHS): OsRe
 	let value: OsRelease | undefined;
 	for (const path of paths) {
 		try {
-			value = parseOsRelease(readFileSync(path, "utf-8"));
+			value = parseOsRelease(readTextFileSync(path));
 			break;
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") break;

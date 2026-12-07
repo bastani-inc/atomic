@@ -1774,7 +1774,7 @@ function readOwnership(owner: string, lockPath: string): OwnershipRead {
   let backoff = OWNERSHIP_READ_BACKOFF_START_MS;
   for (;;) {
     try {
-      return readFileSync(lockPath, "utf-8").startsWith(owner) ? "owned" : "other";
+      return readFileSync(lockPath).toString("utf8").startsWith(owner) ? "owned" : "other";
     } catch (error) {
       if (!TRANSIENT_OWNERSHIP_READ_CODES.has((error as NodeJS.ErrnoException).code ?? "")) return "other";
       if (performance.now() - started + backoff > OWNERSHIP_READ_RETRY_BUDGET_MS) return "unreadable";

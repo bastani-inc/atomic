@@ -3,7 +3,7 @@
  */
 
 import chalk from "chalk";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "fs";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "fs/promises";
 import { dirname, join } from "path";
 import { CONFIG_DIR_NAME, getAgentConfigPaths, getAgentDir, getBinDir } from "./config.js";
@@ -32,6 +32,7 @@ import {
 } from "./utils/deprecation.js";
 import { parseJsonFileContent } from "./utils/json.ts";
 import { pathExists } from "./utils/path-exists.ts";
+import { readTextFileSync } from "./utils/read-text-file.ts";
 import { stripBom } from "./utils/text.ts";
 
 const EXTENSIONS_DOC_URL = "https://docs.bastani.ai/extensions";
@@ -53,7 +54,7 @@ export function migrateAuthToAuthJson(): string[] {
 	let updatedSettings: string | undefined;
 
 	try {
-		const oauth = JSON.parse(stripBom(readFileSync(oauthPath, "utf-8")));
+		const oauth = JSON.parse(stripBom(readTextFileSync(oauthPath)));
 		for (const [provider, cred] of Object.entries(oauth)) {
 			migrated[provider] = { type: "oauth", ...(cred as object) };
 			providers.push(provider);
@@ -62,7 +63,7 @@ export function migrateAuthToAuthJson(): string[] {
 	} catch {}
 
 	try {
-		const content = readFileSync(settingsPath, "utf-8");
+		const content = readTextFileSync(settingsPath);
 		const settings = JSON.parse(stripBom(content));
 		if (settings.apiKeys && typeof settings.apiKeys === "object") {
 			for (const [provider, key] of Object.entries(settings.apiKeys)) {
@@ -229,7 +230,7 @@ export function migrateSessionsFromAgentRoot(): void {
 	for (const file of files) {
 		try {
 			// Read first line to get session header
-			const content = readFileSync(file, "utf8");
+			const content = readTextFileSync(file);
 			const firstLine = stripBom(content).split("\n")[0];
 			if (!firstLine?.trim()) continue;
 
@@ -343,7 +344,7 @@ async function migrateCommandsToPromptsAsync(baseDir: string, label: string): Pr
 function migrateKeybindingsConfigFile(): void {
 	const configPath = join(getAgentDir(), "keybindings.json");
 	try {
-		const parsed = JSON.parse(stripBom(readFileSync(configPath, "utf-8"))) as unknown;
+		const parsed = JSON.parse(stripBom(readTextFileSync(configPath))) as unknown;
 		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
 			return;
 		}
@@ -637,7 +638,7 @@ function hasRoutingSettings(content: string): boolean {
 
 function savesRoutingSettings(path: string): boolean {
 	try {
-		return hasRoutingSettings(readFileSync(path, "utf-8"));
+		return hasRoutingSettings(readTextFileSync(path));
 	} catch {
 		return false;
 	}

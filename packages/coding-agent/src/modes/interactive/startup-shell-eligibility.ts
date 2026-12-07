@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
 	ENV_AGENT_DIR,
@@ -10,6 +10,7 @@ import {
 	getSettingsPath,
 } from "../../config.js";
 import { hasProjectTrustInputs, ProjectTrustStore } from "../../core/trust-manager.ts";
+import { readTextFileSync } from "../../utils/read-text-file.ts";
 import { shouldUseFullscreenTui } from "./fullscreen-environment.ts";
 
 /**
@@ -52,7 +53,7 @@ export interface StartupShellPlan {
 function readSettingsFile(path: string): Record<string, unknown> | undefined | "unreadable" {
 	if (!existsSync(path)) return undefined;
 	try {
-		const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+		const parsed: unknown = JSON.parse(readTextFileSync(path));
 		return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
 			? (parsed as Record<string, unknown>)
 			: "unreadable";

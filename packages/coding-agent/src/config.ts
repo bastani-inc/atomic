@@ -55,6 +55,7 @@ import {
 	type SelfUpdateRuntime,
 } from "./config-self-update.ts";
 import { pathExists } from "./utils/path-exists.ts";
+import { readTextFileSync } from "./utils/read-text-file.ts";
 
 export type { InstallMethod, SelfUpdateCommand, SelfUpdateTarget } from "./config-self-update.ts";
 
@@ -231,7 +232,7 @@ export function detectInstallChange(packageJsonPath = startupPackageJsonPath): I
 	if (isBunBinary || !packageJsonPath) return undefined;
 	let installed: PackageJson;
 	try {
-		installed = JSON.parse(stripBom(readFileSync(packageJsonPath, "utf-8"))) as PackageJson;
+		installed = JSON.parse(stripBom(readTextFileSync(packageJsonPath))) as PackageJson;
 	} catch (error) {
 		return (error as NodeJS.ErrnoException).code === "ENOENT" ? { kind: "removed" } : undefined;
 	}
@@ -365,7 +366,7 @@ let pkg: PackageJson = {};
 let startupPackageJsonPath: string | undefined;
 try {
 	const packageJsonPath = getPackageJsonPath();
-	pkg = JSON.parse(stripBom(readFileSync(packageJsonPath, "utf-8"))) as PackageJson;
+	pkg = JSON.parse(stripBom(readTextFileSync(packageJsonPath))) as PackageJson;
 	startupPackageJsonPath = packageJsonPath;
 } catch (e: unknown) {
 	const err = e as NodeJS.ErrnoException;

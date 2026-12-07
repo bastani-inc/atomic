@@ -325,9 +325,12 @@ describe("aged spawn lock acquisition (#5220)", () => {
 
 		fsModule.readFileSync = ((...args: Parameters<typeof fsModule.readFileSync>) => {
 			const result = realReadFileSync(...args);
-			if (!replacedAfterReadback && args[0] === lockPath && typeof result === "string") {
+			// The spawner reads its lock as bytes and decodes them.
+			const text =
+				typeof result === "string" ? result : Buffer.isBuffer(result) ? result.toString("utf8") : undefined;
+			if (!replacedAfterReadback && args[0] === lockPath && text !== undefined) {
 				replacedAfterReadback = true;
-				replaceStaleSpawnLock(result, lockPath);
+				replaceStaleSpawnLock(text, lockPath);
 				writeTextSync(lockPath, competingOwner);
 			}
 			return result;

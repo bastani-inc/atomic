@@ -1,8 +1,9 @@
-import { lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, type Stats, writeFileSync } from "node:fs";
+import { lstatSync, mkdtempSync, renameSync, rmSync, type Stats, writeFileSync } from "node:fs";
 import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import type { SessionTrustDecisions, StartupExtensionCheck } from "../core/project-trust-state.ts";
+import { readTextFileSync } from "./read-text-file.ts";
 
 /**
  * Private startup channel for the isolated interactive engine.
@@ -192,7 +193,7 @@ export function readInteractiveEngineBootstrap(argvPath: string): InteractiveEng
 	if (!isHostBootstrapFile(path)) return undefined;
 	let raw: string;
 	try {
-		raw = readFileSync(path, "utf8");
+		raw = readTextFileSync(path);
 	} catch {
 		return undefined;
 	} finally {

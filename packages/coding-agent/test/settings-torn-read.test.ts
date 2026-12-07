@@ -12,7 +12,8 @@ vi.mock("fs", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("fs")>();
 	const readFileSync = ((path: Parameters<typeof actual.readFileSync>[0], options?: unknown) => {
 		const content = actual.readFileSync(path, options as BufferEncoding);
-		if (path === torn.path && typeof content === "string") {
+		// Settings are read as bytes and decoded (readTextFileSync); a read with an encoding gets text.
+		if (path === torn.path && (typeof content === "string" || Buffer.isBuffer(content))) {
 			torn.reads++;
 			if (torn.reads === 1) return content.slice(0, Math.floor(content.length / 2));
 		}

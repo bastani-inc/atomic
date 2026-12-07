@@ -3,7 +3,6 @@ import {
 	constants,
 	fstatSync,
 	openSync,
-	readFileSync,
 	realpath as realpathCallback,
 	realpathSync,
 	statSync,
@@ -15,6 +14,7 @@ import { getAgentDir, getAgentDirs } from "../config.js";
 import { warnDeprecation } from "../utils/deprecation.js";
 import { pathExists as exists } from "../utils/path-exists.ts";
 import { canonicalizePath, resolvePath } from "../utils/paths.ts";
+import { readTextFileSync } from "../utils/read-text-file.ts";
 import { stripBom } from "../utils/text.ts";
 import { findGitPaths, findGitPathsAsync } from "./footer-data-provider.ts";
 
@@ -89,7 +89,7 @@ function loadContextFileFromDir(dir: string): ContextFile | null {
 				if (!fstatSync(fd).isFile()) continue;
 				return {
 					path: filePath,
-					content: stripBom(readFileSync(fd, "utf-8")),
+					content: stripBom(readTextFileSync(fd)),
 				};
 			} finally {
 				closeSync(fd);

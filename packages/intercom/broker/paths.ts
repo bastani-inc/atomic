@@ -576,7 +576,7 @@ function isWellFormedRecordedSocketPath(
 function recordedSocketPath(agentDir: string, platform: NodeJS.Platform): string | undefined {
   let recorded: string;
   try {
-    recorded = readFileSync(getBrokerSocketPathRecordPath(agentDir), "utf-8").trim();
+    recorded = readFileSync(getBrokerSocketPathRecordPath(agentDir)).toString("utf8").trim();
   } catch {
     return undefined;
   }

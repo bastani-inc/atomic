@@ -5,7 +5,6 @@ import {
 	linkSync,
 	mkdirSync,
 	readdirSync,
-	readFileSync,
 	renameSync,
 	rmdirSync,
 	rmSync,
@@ -19,6 +18,7 @@ import { basename, dirname, join, resolve, toNamespacedPath } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createModuleRequire } from "../utils/module-require.js";
 import { pathExists } from "../utils/path-exists.ts";
+import { readTextFileSync } from "../utils/read-text-file.ts";
 import {
 	processStartToken,
 	processStartTokenAsync,
@@ -229,7 +229,7 @@ interface MutexOwner extends ProcessRecord {
 
 function readMutexOwner(mutexPath: string): MutexOwner | undefined {
 	try {
-		return parseMutexOwner(readFileSync(mutexOwnerPath(mutexPath), "utf8"));
+		return parseMutexOwner(readTextFileSync(mutexOwnerPath(mutexPath)));
 	} catch {
 		return undefined;
 	}

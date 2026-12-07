@@ -1,8 +1,9 @@
-import { chmodSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import chalk from "chalk";
 import lockfile from "proper-lockfile";
 import { normalizePath } from "./paths.ts";
+import { readTextFileSync } from "./read-text-file.ts";
 
 /**
  * Process-global state shared with the bundled packages that warn about the same removed options (settings,
@@ -252,7 +253,7 @@ function noticeHash(once: string, message: string): string {
 
 function readShownNotices(path: string): string[] {
 	try {
-		const parsed = JSON.parse(readFileSync(path, "utf-8")) as { shown?: unknown };
+		const parsed = JSON.parse(readTextFileSync(path)) as { shown?: unknown };
 		return Array.isArray(parsed.shown) ? parsed.shown.filter((entry) => typeof entry === "string") : [];
 	} catch {
 		return [];

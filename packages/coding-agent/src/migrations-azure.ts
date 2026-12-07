@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { getAgentConfigPaths, getProjectConfigPaths } from "./config.js";
 import { FileAuthStorageBackend } from "./core/auth-storage-backends.ts";
@@ -7,6 +7,7 @@ import { failureDebugFields, reportDebug, reportDebugAsync } from "./core/debug.
 import type { Settings } from "./core/settings-types.ts";
 import { parseJsonFileContent, stripJsonComments } from "./utils/json.ts";
 import { pathExists as exists } from "./utils/path-exists.ts";
+import { readTextFileSync } from "./utils/read-text-file.ts";
 
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 type JsonObject = { [key: string]: JsonValue };
@@ -33,7 +34,7 @@ export function migrateAzureProvider(cwd: string, options?: { projectTrusted?: b
 			if (!existsSync(path)) continue;
 			try {
 				new FileAuthStorageBackend(path, []).withLock(() => {
-					const content = readFileSync(path, "utf-8");
+					const content = readTextFileSync(path);
 					const next = transformAzureConfigContent(filename, content);
 					return {
 						result: undefined,

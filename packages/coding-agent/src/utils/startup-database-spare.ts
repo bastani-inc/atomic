@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Args, parseArgs } from "../cli/args.ts";
 import { CONFIG_DIR_NAME, ENV_AGENT_DIR, getEnvNames } from "../config.js";
@@ -8,6 +7,7 @@ import { parsePackageCommand } from "../package-manager-cli-parser.ts";
 import { INTERACTIVE_ENGINE_PREWARM_NO_DATABASE } from "./interactive-engine-bootstrap.ts";
 import { type InvocationTerminal, isPlainInteractiveSessionInvocation } from "./interactive-invocation.ts";
 import { normalizePath } from "./paths.ts";
+import { readTextFileSync } from "./read-text-file.ts";
 import { stripBom } from "./text.ts";
 
 const DIRECT_SUBCOMMANDS = new Set(["auth", "mcp", "storage", "blueprint", "intercom"]);
@@ -59,7 +59,7 @@ function resolveAgentDirFromEnv(env: NodeJS.ProcessEnv): string | undefined {
 function settingsSelectSqlite(agentDir: string): boolean {
 	let text: string;
 	try {
-		text = readFileSync(join(agentDir, "settings.json"), "utf8");
+		text = readTextFileSync(join(agentDir, "settings.json"));
 	} catch (error) {
 		return (error as NodeJS.ErrnoException).code === "ENOENT";
 	}

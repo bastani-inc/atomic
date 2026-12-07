@@ -1,8 +1,9 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { getPackageDir, isBunBinary } from "../config.js";
 import { pathExists as exists } from "../utils/path-exists.ts";
+import { readTextFileSync } from "../utils/read-text-file.ts";
 import { moduleDirFromMetaUrl } from "../utils/split-launcher.ts";
 import { stripBom } from "../utils/text.ts";
 import { type BuiltinPackageDirName, requiredEntriesForBuiltin } from "./builtin-install-layout.ts";
@@ -68,7 +69,7 @@ function packageNameOf(packageJson: string): string | undefined {
 
 function readPackageName(packageJsonPath: string): string | undefined {
 	try {
-		return packageNameOf(readFileSync(packageJsonPath, "utf-8"));
+		return packageNameOf(readTextFileSync(packageJsonPath));
 	} catch {
 		return undefined;
 	}
@@ -143,7 +144,7 @@ function manifestExtensionPathsOf(packageDir: string, packageJson: string): stri
 
 function readManifestExtensionPaths(packageDir: string): string[] {
 	try {
-		return manifestExtensionPathsOf(packageDir, readFileSync(join(packageDir, "package.json"), "utf-8"));
+		return manifestExtensionPathsOf(packageDir, readTextFileSync(join(packageDir, "package.json")));
 	} catch {
 		return [];
 	}

@@ -160,7 +160,7 @@ export function loadConfig(): IntercomConfig {
   }
 
   try {
-    return parseConfig(readFileSync(configPath, "utf-8"));
+    return parseConfig(readFileSync(configPath).toString("utf8"));
   } catch (error) {
     if (!reportOwnedIntercomDiagnostic()) reportIgnoredIntercomConfig(configPath, error);
     return defaultConfig();

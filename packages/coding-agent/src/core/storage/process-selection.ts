@@ -1,9 +1,9 @@
-import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type { Static, TSchema } from "@bastani/atomic-ai/utils/typebox/index";
 import { Value } from "@bastani/atomic-ai/utils/typebox/value";
 import { ENV_SESSION_DIR } from "../../config.js";
 import { resolvePath } from "../../utils/paths.ts";
+import { readTextFileSync } from "../../utils/read-text-file.ts";
 import { SessionStorageSelectionSchema, StorageSelectionSchema } from "../settings-schema.ts";
 import { StorageConfigError, StoragePrefixError } from "./errors.js";
 import {
@@ -71,7 +71,7 @@ function parseCliStorageArgument(argument: StorageFlagArgument, cwd: string): Sh
 	let text = argument.value;
 	if (argument.flag === "--storage-file") {
 		try {
-			text = readFileSync(resolvePath(argument.value, cwd), "utf8");
+			text = readTextFileSync(resolvePath(argument.value, cwd));
 		} catch {
 			throw new StorageConfigError("cli", argument.flag, "unreadable-file");
 		}

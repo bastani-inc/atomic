@@ -12,7 +12,6 @@ import {
 	type NoParamCallback,
 	openSync,
 	type PathLike,
-	readFileSync,
 	readlinkSync,
 	renameSync,
 	rmdirSync,
@@ -26,6 +25,7 @@ import { CONFIG_DIR_NAME } from "../config.js";
 import { parseJsonFileContent } from "../utils/json.ts";
 import { pathExists } from "../utils/path-exists.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
+import { readTextFileSync } from "../utils/read-text-file.ts";
 import { realPathAsync, realPathSync } from "../utils/real-path.ts";
 import { normalizeAzureSettings } from "./azure-provider-compat.js";
 import {
@@ -95,7 +95,7 @@ function privateAgentFolder(scope: SettingsScope): { recursive: true; mode?: num
 
 function contentIfPresent(path: string): string | undefined {
 	try {
-		return readFileSync(path, "utf-8");
+		return readTextFileSync(path);
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
 		if (code === "ENOENT" || code === "ENOTDIR") return undefined;

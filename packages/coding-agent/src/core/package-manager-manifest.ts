@@ -1,6 +1,7 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { APP_NAME } from "../config.js";
+import { readTextFileSync } from "../utils/read-text-file.ts";
 import { stripBom } from "../utils/text.ts";
 import type { McpServerConfig } from "./mcp-servers.ts";
 import type { FileKind, PackageFilter, PiManifest } from "./package-manager-types.ts";
@@ -49,7 +50,7 @@ export function getManifestFromPackageJson(pkg: unknown): PiManifest | null {
 
 export function readPiManifestFile(packageJsonPath: string): PiManifest | null {
 	try {
-		const content = readFileSync(packageJsonPath, "utf-8");
+		const content = readTextFileSync(packageJsonPath);
 		const pkg = JSON.parse(stripBom(content)) as Record<string, unknown>;
 		return getManifestFromPackageJson(pkg);
 	} catch {

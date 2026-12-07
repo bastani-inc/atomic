@@ -1,13 +1,14 @@
 import { createHash } from "node:crypto";
 import { type Credential, OAUTH_REFRESH_LOCK_HOLD_MS, OAUTH_REFRESH_TIMEOUT_MS } from "@bastani/atomic-ai";
 import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, rmSync, statSync, writeFileSync } from "fs";
 import { chmod, lstat, mkdir, readFile, rm, stat, writeFile } from "fs/promises";
 import { basename, dirname, join } from "path";
 import lockfile, { type LockOptions } from "proper-lockfile";
 import { getAgentDir } from "../config.js";
 import { pathExists } from "../utils/path-exists.ts";
 import { normalizePath } from "../utils/paths.ts";
+import { readTextFileSync } from "../utils/read-text-file.ts";
 import { realPathAsync, realPathSync } from "../utils/real-path.ts";
 import { stripBom } from "../utils/text.ts";
 import type { AuthStorageData } from "./auth-storage.ts";
@@ -365,7 +366,7 @@ export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStor
 		for (let i = this.readPaths.length - 1; i >= 0; i--) {
 			const readPath = this.readPaths[i]!;
 			if (!existsSync(readPath)) continue;
-			const parsed = JSON.parse(stripBom(readFileSync(readPath, "utf-8"))) as AuthStorageData;
+			const parsed = JSON.parse(stripBom(readTextFileSync(readPath))) as AuthStorageData;
 			merged = { ...merged, ...normalizeProviderKeys(parsed) };
 			found = true;
 		}
@@ -471,7 +472,7 @@ export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStor
 		try {
 			for (const path of paths) releases.push({ path, release: this.acquireLockSyncWithRetry(path) });
 			for (const path of paths) {
-				const data = JSON.parse(stripBom(readFileSync(path, "utf-8"))) as AuthStorageData;
+				const data = JSON.parse(stripBom(readTextFileSync(path))) as AuthStorageData;
 				if (!(provider in data)) continue;
 				delete data[provider];
 				this.writeAtomic(JSON.stringify(data, null, 2), path);

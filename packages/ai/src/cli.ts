@@ -18,7 +18,7 @@ function prompt(rl: ReturnType<typeof createInterface>, question: string): Promi
 
 function loadAuth(): Record<string, OAuthCredential> {
 	try {
-		return JSON.parse(readFileSync(AUTH_FILE, "utf-8")) as Record<string, OAuthCredential>;
+		return JSON.parse(readFileSync(AUTH_FILE).toString("utf8")) as Record<string, OAuthCredential>;
 	} catch {
 		return {};
 	}
