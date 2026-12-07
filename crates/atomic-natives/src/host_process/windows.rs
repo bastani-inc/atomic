@@ -24,9 +24,9 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use windows_sys::Win32::Foundation::{
-	self, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, FILETIME,
-	GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
-	WAIT_OBJECT_0, WAIT_TIMEOUT,
+	self, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED,
+	FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+	SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Globalization::{CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
@@ -39,19 +39,19 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
 use windows_sys::Win32::System::JobObjects::{
 	AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
-	JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-	JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+	JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+	JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+	SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
 	CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
 	CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessW, DETACHED_PROCESS,
-	DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess,
-	GetProcessId, GetProcessTimes, INFINITE, InitializeProcThreadAttributeList, OpenProcess,
-	PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
-	PROCESS_INFORMATION,
-	PROCESS_QUERY_LIMITED_INFORMATION,
+	DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+	GetExitCodeProcess, GetProcessId, GetProcessTimes, INFINITE, InitializeProcThreadAttributeList,
+	OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+	PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
 	PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, ResumeThread, STARTF_USESHOWWINDOW,
 	STARTF_USESTDHANDLES, STARTUPINFOEXW, SetEvent, TerminateProcess, UpdateProcThreadAttribute,
 	WaitForMultipleObjects, WaitForSingleObject,
@@ -148,7 +148,8 @@ fn handle_host() -> Option<Arc<HandleHost>> {
 
 fn start_handle_host() -> io::Result<HandleHost> {
 	let mut directory = vec![0u16; MAX_PATH + 1];
-	let length = unsafe { GetSystemDirectoryW(directory.as_mut_ptr(), directory.len() as u32) } as usize;
+	let length =
+		unsafe { GetSystemDirectoryW(directory.as_mut_ptr(), directory.len() as u32) } as usize;
 	if length == 0 || length >= directory.len() {
 		return Err(io::Error::last_os_error());
 	}
@@ -208,7 +209,10 @@ fn start_handle_host() -> io::Result<HandleHost> {
 			null(),
 			null(),
 			0,
-			CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+			CREATE_SUSPENDED
+				| CREATE_NO_WINDOW
+				| CREATE_UNICODE_ENVIRONMENT
+				| EXTENDED_STARTUPINFO_PRESENT,
 			environment.as_ptr().cast(),
 			working.as_ptr(),
 			&startup.StartupInfo,
@@ -264,7 +268,15 @@ impl Drop for HostCopies<'_> {
 	fn drop(&mut self) {
 		for &copy in &self.handles {
 			unsafe {
-				DuplicateHandle(raw(&self.host.process), copy, null_mut(), null_mut(), 0, 0, DUPLICATE_CLOSE_SOURCE);
+				DuplicateHandle(
+					raw(&self.host.process),
+					copy,
+					null_mut(),
+					null_mut(),
+					0,
+					0,
+					DUPLICATE_CLOSE_SOURCE,
+				);
 			}
 		}
 	}
@@ -870,7 +882,10 @@ pub(super) fn start(
 	// never holds an inheritable handle that a process started on another thread at the same time could inherit.
 	// Without a host nothing was connected yet, and the caller can start it on the JavaScript thread instead.
 	let host = if off_thread {
-		Some(handle_host().ok_or_else(|| code_error("ENOHOST", "no handle host to start a process from"))?)
+		Some(
+			handle_host()
+				.ok_or_else(|| code_error("ENOHOST", "no handle host to start a process from"))?,
+		)
 	} else {
 		None
 	};
@@ -879,20 +894,22 @@ pub(super) fn start(
 	let stdout_child = stream(&options, options.pipe_stdout, 1)?;
 	let stderr_child = stream(&options, options.pipe_stderr, 2)?;
 	let children = [raw(&stdin_child), raw(&stdout_child), raw(&stderr_child)];
-	let copies = match host.as_deref() {
-		Some(host) => Some(
-			HostCopies::make(host, &children)
-				.map_err(|_| code_error("ENOHOST", "the handle host ended before the process started"))?,
-		),
-		None => {
-			for handle in children {
-				if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
-					return Err(os_error(io::Error::last_os_error()));
+	let copies =
+		match host.as_deref() {
+			Some(host) => Some(HostCopies::make(host, &children).map_err(|_| {
+				code_error("ENOHOST", "the handle host ended before the process started")
+			})?),
+			None => {
+				for handle in children {
+					if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }
+						== 0
+					{
+						return Err(os_error(io::Error::last_os_error()));
+					}
 				}
-			}
-			None
-		},
-	};
+				None
+			},
+		};
 	let inherited: [HANDLE; 3] = match &copies {
 		Some(copies) => [copies.handles[0], copies.handles[1], copies.handles[2]],
 		None => children,
@@ -905,7 +922,10 @@ pub(super) fn start(
 	}
 	let mut attributes = vec![0usize; attribute_size.div_ceil(std::mem::size_of::<usize>())];
 	let attribute_list = attributes.as_mut_ptr().cast();
-	if unsafe { InitializeProcThreadAttributeList(attribute_list, attribute_count, 0, &mut attribute_size) } == 0 {
+	if unsafe {
+		InitializeProcThreadAttributeList(attribute_list, attribute_count, 0, &mut attribute_size)
+	} == 0
+	{
 		return Err(os_error(io::Error::last_os_error()));
 	}
 	if host.is_some()

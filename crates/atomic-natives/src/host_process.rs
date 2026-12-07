@@ -4,8 +4,8 @@
 //! job of its own, which holds it and every process it starts until the host ends them or lets them go (see
 //! `windows`). Elsewhere `startHostProcess` refuses, and the host starts them through Node's `child_process` as before.
 use napi::bindgen_prelude::{
-	AsyncTask, Buffer, Either, FromNapiValue, Object, ToNapiValue, TypeName, Unknown, ValidateNapiValue,
-	ValueType,
+	AsyncTask, Buffer, Either, FromNapiValue, Object, ToNapiValue, TypeName, Unknown,
+	ValidateNapiValue, ValueType,
 };
 use napi::sys;
 use napi::threadsafe_function::ThreadsafeFunction;
