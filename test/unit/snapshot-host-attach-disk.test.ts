@@ -485,6 +485,48 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 		assert.deepEqual(vm.helper.ops, ["detach", "attach"]);
 	});
 
+	test("a disk restore over a slot's interrupted restore of the same image detaches nothing, even forced", async () => {
+		const vm = await vmHost();
+		const image = join(vm.images, "disk-1.img");
+		writeFileSync(image, "the previous disk");
+		// A slot restore whose attach answer is lost: it placed the image, and its record says nothing of a disk.
+		vm.helper.garble("attach");
+		const slot = await restoreSnapshotInternal({
+			cwd: vm.sandbox.root,
+			chain: CHAIN,
+			imagePath: image,
+			into: join(vm.slots, "disk-1.root"),
+			expect: RECORD,
+			expectGeneration: 1,
+			force: true,
+			...vm.host,
+		}).then(
+			() => assert.fail("the restore went ahead"),
+			(error: unknown) => error,
+		);
+		assert.ok(isSnapshotError(slot), String(slot));
+		const placed = readFileSync(image);
+		vm.helper.answerNormally("attach");
+		vm.helper.clear();
+		const disk = await restoreSnapshotInternal({
+			cwd: vm.sandbox.root,
+			chain: CHAIN,
+			imagePath: image,
+			attachDisk: true,
+			expect: RECORD,
+			expectGeneration: 1,
+			force: true,
+			...vm.host,
+		}).then(
+			() => assert.fail("the restore went ahead"),
+			(error: unknown) => error,
+		);
+		assert.ok(isSnapshotError(disk), String(disk));
+		assert.equal(disk.code, "chain-conflict");
+		assert.deepEqual(vm.helper.ops, []);
+		assert.ok(readFileSync(image).equals(placed), "the image the slot restore placed is still at the path");
+	});
+
 	test("a disk restore interrupted before it moved anything leaves nothing to settle: the retry restores", async () => {
 		const vm = await vmHost();
 		const image = join(vm.images, "disk-1.img");

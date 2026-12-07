@@ -1711,7 +1711,9 @@ async function restoreSnapshotAttempt(
 					installedStamp !== undefined &&
 					backingFileUnchanged(installedStamp, await readBackingFileStamp(targetImagePath));
 				if (ownReplacement && installedStamp !== undefined) {
-					// Unmounting can flush writes into the image, so it counts as untouched only if it still is after.
+					// Unmounting can flush writes into the image, so it counts as untouched only if it still is after. A
+					// virtual machine's disk never gets here: the branch above refuses any interrupted restore that placed an
+					// image when this restore or the interrupted one attaches a disk, so this never detaches one by name.
 					await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat });
 					ownReplacement = backingFileUnchanged(installedStamp, await readBackingFileStamp(targetImagePath));
 				}
