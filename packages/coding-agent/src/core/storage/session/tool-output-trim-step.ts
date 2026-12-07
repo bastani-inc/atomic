@@ -16,6 +16,8 @@ const TRIM_BATCH_ENTRIES = 32;
 const TRIM_BATCH_BYTES = 16 * 1024 * 1024;
 
 type Tables = ReturnType<typeof tablesOf>;
+/** Entries by session: each session's seqs. */
+export type TrimSelection = Map<string, Set<number>>;
 type StoredEntry = ReturnType<typeof storedEntry>;
 
 /**
@@ -54,11 +56,17 @@ interface SessionTrim {
  * that no running session can read. A session counts as in use while it, or any fork that reads its entries, has an
  * open marker whose process runs; each transaction checks that, then trims, so no session that opens meanwhile sees an
  * entry change. A transaction trims a bounded batch of one session's entries: a cleanup stopped at any point leaves
- * every entry whole or trimmed. The search index keeps what it held for a trimmed entry: it may offer the entry for
- * text that was in the removed part, which a search then doesn't find there. SQLite stores only.
+ * every entry whole or trimmed. The transaction that trims a session's entries also drops the session's history search
+ * index, which the catch-up builds again from what the session now holds. SQLite stores only.
+ *
+ * With `only`, it trims no entry outside it: the entries a dry run counted, by session, so that a trim someone agreed
+ * to after a preview never reaches further than that preview. A dry run adds the entries it counts to `counted`.
  */
-export function toolOutputTrimStep(olderThanDays: number, now = Date.now()): StorageCleanupStep {
-	const cutoffMs = now - olderThanDays * DAY_MS;
+export function toolOutputTrimStep(
+	olderThanDays: number,
+	options: { readonly now?: number; readonly only?: TrimSelection; readonly counted?: TrimSelection } = {},
+): StorageCleanupStep {
+	const cutoffMs = (options.now ?? Date.now()) - olderThanDays * DAY_MS;
 	const cutoff = new Date(cutoffMs).toISOString();
 	const totals = async (context: StorageCleanupContext, write: boolean): Promise<StorageCleanupStepResult> => {
 		const { database } = context;
@@ -85,7 +93,15 @@ export function toolOutputTrimStep(olderThanDays: number, now = Date.now()): Sto
 		let trimmedSessions = 0;
 		let inUse = 0;
 		for (const { id } of sessions) {
-			const trim = await trimSession(database, place, id, cutoffMs, write);
+			const only = options.only?.get(id);
+			if (options.only !== undefined && only === undefined) continue;
+			let counted: Set<number> | undefined;
+			if (!write && options.counted !== undefined) {
+				counted = new Set();
+				options.counted.set(id, counted);
+			}
+			const trim = await trimSession(database, place, id, cutoffMs, write, only, counted);
+			if (counted?.size === 0) options.counted?.delete(id);
 			if (trim.inUse) inUse++;
 			if (trim.results === 0) continue;
 			results += trim.results;
@@ -147,6 +163,8 @@ async function trimSession(
 	sessionId: string,
 	cutoffMs: number,
 	write: boolean,
+	only: ReadonlySet<number> | undefined,
+	counted: Set<number> | undefined,
 ): Promise<SessionTrim> {
 	let afterSeq = 0;
 	let results = 0;
@@ -154,7 +172,7 @@ async function trimSession(
 	for (;;) {
 		const batch = async (tx: SqliteExecutor) => {
 			if (await readInUse(tx, place, sessionId)) return undefined;
-			return await trimBatch(tx, place, sessionId, afterSeq, cutoffMs, write);
+			return await trimBatch(tx, place, sessionId, afterSeq, cutoffMs, write, only, counted);
 		};
 		const done = write ? await database.transaction(batch) : await database.transaction(batch, { readOnly: true });
 		if (done === undefined) return { results, bytesFreed, inUse: true };
@@ -182,6 +200,8 @@ async function trimBatch(
 	afterSeq: number,
 	cutoffMs: number,
 	write: boolean,
+	only: ReadonlySet<number> | undefined,
+	counted: Set<number> | undefined,
 ): Promise<{ readonly results: number; readonly bytesFreed: number; readonly throughSeq?: number }> {
 	const { tables, dialect } = place;
 	// An inline entry that can't hold a text long enough to trim, or isn't a tool result, is never read: its UTF-8 bytes
@@ -213,6 +233,7 @@ async function trimBatch(
 		read += bytes;
 		const seq = Number(row.seq);
 		throughSeq = seq;
+		if (only !== undefined && !only.has(seq)) continue;
 		const entry = await readEntry(tx, tables, sessionId, seq, Number(row.chunks));
 		if (!(Date.parse(entry.timestamp) < cutoffMs)) continue;
 		const trimmed = trimToolResultEntry(entry);
@@ -220,11 +241,22 @@ async function trimBatch(
 		const stored = storedEntry(trimmed, JSON.stringify(trimmed));
 		results++;
 		bytesFreed += bytes - storedBytes(stored);
+		counted?.add(seq);
 		if (write) await writeEntry(tx, tables, sessionId, seq, stored);
 	}
-	// The index no longer matches the trimmed entries: it would miss the note's text. The session's index goes in the
-	// same transaction, so searches read the session until the catch-up indexes it again, and find what it now holds.
-	if (write && results > 0) await place.searchIndex?.forget(tx, sessionId);
+	// The index no longer matches the trimmed entries: it would miss the note's text. The index of the session, and of
+	// every fork that reads its entries, goes in the same transaction, so searches read those sessions until the
+	// catch-up indexes them again, and find what they now hold.
+	if (write && results > 0 && place.searchIndex !== undefined) {
+		const readers = place.forks
+			? await tx.all<SqliteRow & { session_id: string }>(
+					`SELECT DISTINCT session_id FROM ${tables.forkSegments} WHERE source_id = ? AND session_id <> ?`,
+					sessionId,
+					sessionId,
+				)
+			: [];
+		for (const id of [sessionId, ...readers.map((row) => row.session_id)]) await place.searchIndex.forget(tx, id);
+	}
 	return { results, bytesFreed, ...(full && throughSeq !== undefined ? { throughSeq } : {}) };
 }
 

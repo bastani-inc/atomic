@@ -285,6 +285,55 @@ describe("atomic storage cleanup --trim-tool-output", () => {
 		});
 	});
 
+	test("trims only what it showed before asking, even if more becomes trimmable meanwhile", async () => {
+		const marker = sessionOpenProcessMarker();
+		await withStore(async (store) => {
+			await saveSession(store, "shown");
+			await saveSession(store, "busy");
+			await store.openMarkers.put("busy", marker);
+		});
+		const result = await cleanup(["--trim-tool-output", "90", "--json"], async () => {
+			// The busy session closes while the question is on the screen.
+			await withStore((store) => store.openMarkers.remove("busy", marker.token));
+			return true;
+		});
+		assert.equal(result.code, 0, result.err);
+		assert.deepEqual(result.asked, ["Trim 2 tool results? This can't be undone."]);
+		await withStore(async (store) => {
+			assert.match(textOf((await store.load("shown")).entries.find((entry) => entry.id === "shown-long")!), NOTE);
+			assert.doesNotMatch(
+				textOf((await store.load("busy")).entries.find((entry) => entry.id === "busy-long")!),
+				NOTE,
+				"the session that closed during the question isn't trimmed",
+			);
+		});
+	});
+
+	test("leaves a fork that shares a trimmed session's entries finding the trimmed text too", async () => {
+		await withStore(async (store) => {
+			await saveSession(store, "parent");
+			const head = await store.readEntrySizes("parent", 1, 0);
+			await store.createFork(
+				{ id: "fork", version: 4, createdAt: OLD, cwd: "/repo" },
+				completeSessionForkStream("parent", head.epoch, 5),
+				{ store, sessionId: "parent", epoch: head.epoch, hashes: [], receipts: new Map() },
+			);
+			for (const id of ["parent", "fork"]) assert.equal((await indexSessionHistory(store, id)).outcome, "complete");
+		});
+		assert.equal((await cleanup(["--trim-tool-output", "90", "--yes"])).code, 0);
+		await withStore(async (store) => {
+			const history = createHistoryRouter({ cwd: "/repo", sessionStore: () => store });
+			const found = await history.search?.("history://sessions/fork", {
+				pattern: "characters of this tool output were removed",
+				ignoreCase: false,
+				literal: true,
+				contextBefore: 0,
+				contextAfter: 0,
+			});
+			assert.match(found ?? "", /fork:2: /);
+		});
+	});
+
 	test("asks before trimming on a terminal, and changes nothing when the answer is no", async () => {
 		const before = await withStore(async (store) => {
 			await saveSession(store, "old");

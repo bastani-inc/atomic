@@ -1113,8 +1113,9 @@ async function cleanUpSessionStorage(
 	let steps: readonly StorageCleanupStep[] | undefined;
 	if (trimDays !== undefined) {
 		const { toolOutputTrimStep } = await import("../core/storage/session/tool-output-trim-step.js");
-		const trim = toolOutputTrimStep(trimDays);
-		steps = [...STORAGE_CLEANUP_STEPS, trim];
+		type TrimSelection = import("../core/storage/session/tool-output-trim-step.js").TrimSelection;
+		const now = Date.now();
+		steps = [...STORAGE_CLEANUP_STEPS, toolOutputTrimStep(trimDays, { now })];
 		if (!command.dryRun && !command.yes) {
 			const confirm =
 				options.confirm ??
@@ -1127,9 +1128,11 @@ async function cleanUpSessionStorage(
 				);
 				return output.finish(STORAGE_CLEANUP_EXIT_CODES.usage, { kind: "usage" });
 			}
+			// What the question covers: the trim then reaches no entry the preview didn't count.
+			const previewed: TrimSelection = new Map();
 			const planned = await cleanUpSqliteStore(path, {
 				dryRun: true,
-				steps: [trim],
+				steps: [toolOutputTrimStep(trimDays, { now, counted: previewed })],
 				...(selection.prefix === undefined ? {} : { prefix: selection.prefix }),
 			});
 			const [report] = planned.steps;
@@ -1148,6 +1151,7 @@ async function cleanUpSessionStorage(
 					output.diagnostic("Nothing changed.");
 					return output.finish(STORAGE_CLEANUP_EXIT_CODES.failed, { kind: "declined" });
 				}
+				steps = [...STORAGE_CLEANUP_STEPS, toolOutputTrimStep(trimDays, { now, only: previewed })];
 			}
 		}
 	}
