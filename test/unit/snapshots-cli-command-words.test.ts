@@ -131,6 +131,18 @@ describe("atomic snapshots words its messages for the command line", () => {
 			(JSON.parse(json.out.join("\n")) as { error: { message: string } }).error.message,
 			"Unsaved changes. Run `atomic snapshots rollback --generation 2 --force` to drop them.",
 		);
+
+		stubs.results.rollback = [
+			new SnapshotError({
+				code: "busy",
+				message:
+					"Run `atomic snapshots rollback --generation 2 --force` now, or `atomic snapshots rollback --generation 2 --force` once you've copied them.",
+				retryable: false,
+			}),
+		];
+		assert.deepEqual((await run(["rollback", "--generation", "2", "--chain", "c1"])).err, [
+			"Error (busy): Run `atomic snapshots rollback --generation 2 --chain c1 --force` now, or `atomic snapshots rollback --generation 2 --chain c1 --force` once you've copied them.",
+		]);
 	});
 
 	it("rewrites only the message fields of a JSON report", async () => {
@@ -223,6 +235,41 @@ describe("atomic snapshots words its messages for the command line", () => {
 			{ status: "restored", chain: "c1", generation: 2, snapshotId: "s2", baseId: "b1", bytes: 0, ms: 1 },
 		];
 		assert.deepEqual(await run(["restore"]), { code: 143, out: [], err: [`Error (aborted): ${STOPPED}`] });
+	});
+
+	it("a second SIGTERM from the process while the first stop waits exits 143 with the result event of --json-events", async () => {
+		const others = process.listeners("SIGTERM");
+		process.removeAllListeners("SIGTERM");
+		const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+		try {
+			stubs.during = () => {
+				process.emit("SIGTERM", "SIGTERM");
+				process.emit("SIGTERM", "SIGTERM");
+			};
+			stubs.results.save = [{ saved: true, snapshotId: "s1", generation: 1, chain: "c1", omitted: [], ms: 1 }];
+			const out: string[] = [];
+			await runSnapshotsCommand(["host", "save", "--json-events"], {
+				cwd,
+				agentDir,
+				env: {},
+				stdout: (line) => out.push(line),
+				stderr: () => undefined,
+			});
+			assert.deepEqual(exit.mock.calls, [[143]]);
+			assert.deepEqual(JSON.parse(out[0] ?? ""), {
+				type: "result",
+				error: {
+					code: "aborted",
+					message:
+						"Stopped by a second SIGTERM, before it finished and before it released any checkpoint it held: the mount helper keeps that copy until it lets it go. If it got as far as updating the chain head, `atomic snapshots head` shows it.",
+					retryable: true,
+				},
+			});
+		} finally {
+			exit.mockRestore();
+			process.removeAllListeners("SIGTERM");
+			for (const listener of others) process.on("SIGTERM", listener);
+		}
 	});
 
 	it("host help is printed for host, host -h and host help, and host actions aren't status options", async () => {
