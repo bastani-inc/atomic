@@ -2339,7 +2339,8 @@ export async function loopBackingFile(dir: string): Promise<string | undefined> 
  * on a loop device (or not on Linux), and undefined when that can't be told: no mount in the mount table holds it, or
  * the mount table or the loop device's backing file can't be read. A mount is on a loop device, or a partition of one,
  * when its source names one (`/dev/loopN` or `/dev/loopNpM`, which btrfs shows though its device number is its own),
- * when its device number is a loop device's (major 7), or when the device behind its number is one.
+ * when its device number is a loop device's (major 7), or when the device behind its number is one. A block device
+ * whose entry under `/sys/dev/block` can't be read is unknown.
  */
 async function readLoopBacking(dir: string): Promise<{ readonly file?: string } | undefined> {
 	if (process.platform !== "linux") return {};
@@ -2365,21 +2366,20 @@ async function readLoopBacking(dir: string): Promise<{ readonly file?: string } 
 		} else {
 			const device = holder.device.match(/^(\d+):\d+$/u);
 			if (!device) return undefined;
-			const isLoop = device[1] === LOOP_MAJOR;
-			// A device's own loop entry, or for a partition its disk's; a device with neither isn't a loop device.
-			const entries = [
-				`/sys/dev/block/${holder.device}/loop/backing_file`,
-				`/sys/dev/block/${holder.device}/../loop/backing_file`,
-			];
-			backing = null;
-			for (const entry of entries) {
-				backing = await readFile(entry, "utf8").catch((error: unknown) => {
-					if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-					throw error;
-				});
-				if (backing !== null) break;
-			}
-			if (backing === null) return isLoop ? undefined : {};
+			// Device number 0 is no block device (tmpfs, overlay; btrfs, whose loop device its source names).
+			if (device[1] === "0") return {};
+			const node = `/sys/dev/block/${holder.device}`;
+			const missing = (error: unknown) => {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+				throw error;
+			};
+			// A block device whose entry can't be seen (as in some containers) may be a loop device.
+			if ((await readFile(`${node}/dev`, "utf8").catch(missing)) === null) return undefined;
+			// The device's own loop entry, or for a partition its disk's.
+			backing =
+				(await readFile(`${node}/loop/backing_file`, "utf8").catch(missing)) ??
+				(await readFile(`${node}/../loop/backing_file`, "utf8").catch(missing));
+			if (backing === null) return device[1] === LOOP_MAJOR ? undefined : {};
 		}
 		return backing.trim().length > 0 ? { file: backing.trim() } : undefined;
 	} catch {

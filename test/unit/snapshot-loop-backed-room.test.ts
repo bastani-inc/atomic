@@ -81,6 +81,8 @@ function loopBackedFolder(options: {
 		`98 22 7:7 / ${folder.replace(/ /gu, "\\040")} rw,noatime - xfs ${options.source ?? "/dev/loop7"} rw,attr2`,
 	].join("\n");
 	stub.backing.set("/sys/block/loop7/loop/backing_file", loopFile);
+	// The root file system's disk, as sysfs lists every block device.
+	stub.backing.set("/sys/dev/block/8:1/dev", "8:1");
 	stub.freeBytes.set(folder, options.folderFree);
 	stub.freeBytes.set(disk, options.diskFree);
 	return { folder, disk, loopFile };
@@ -206,7 +208,11 @@ describe.runIf(process.platform === "linux")("room checks for an image folder st
 		assert.equal(await mergedDiffRoom(folder, measured), undefined, "no mount holds the folder");
 		// A folder on a disk of its own is measured there alone.
 		stub.mountInfo = "22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw";
+		stub.backing.set("/sys/dev/block/8:1/dev", "8:1");
 		assert.equal(await mergedDiffRoom(folder, measured), measured, "a disk of its own");
+		// A disk whose entry can't be seen may be a loop device under another name.
+		stub.backing.delete("/sys/dev/block/8:1/dev");
+		assert.equal(await mergedDiffRoom(folder, measured), undefined, "a disk whose entry can't be seen");
 	});
 
 	test("a merged diff leaves the spare free on every disk behind loop files kept in loop files", async () => {
@@ -222,13 +228,21 @@ describe.runIf(process.platform === "linux")("room checks for an image folder st
 		// A loop device known by its device number, whatever its source is called.
 		stub.mountInfo = stub.mountInfo.replace("7:5 / ", "7:9 / ").replace("/dev/loop5", "/dev/mapper/disk");
 		stub.backing.delete("/sys/block/loop5/loop/backing_file");
+		stub.backing.set("/sys/dev/block/7:9/dev", "7:9");
 		stub.backing.set("/sys/dev/block/7:9/loop/backing_file", join(outer, "disk.xfs"));
 		assert.equal(await mergedDiffRoom(folder, measured), 5 * 1024 * 1024, "by device number");
 		// A loop device's number with no backing file to read is unknown, not a device of another kind.
 		stub.backing.delete("/sys/dev/block/7:9/loop/backing_file");
 		assert.equal(await mergedDiffRoom(folder, measured), undefined, "a loop device with no backing file");
+		// A partition of a loop device under another name, found through its disk's entry, unless its own can't be seen.
+		stub.mountInfo = stub.mountInfo.replace("7:9 / ", "259:3 / ");
+		stub.backing.set("/sys/dev/block/259:3/dev", "259:3");
+		stub.backing.set("/sys/dev/block/259:3/../loop/backing_file", join(outer, "disk.xfs"));
+		assert.equal(await mergedDiffRoom(folder, measured), 5 * 1024 * 1024, "a loop partition by its disk's entry");
+		stub.backing.delete("/sys/dev/block/259:3/dev");
+		assert.equal(await mergedDiffRoom(folder, measured), undefined, "a partition whose entry can't be seen");
 		// A partition of a loop device, named by its source.
-		stub.mountInfo = stub.mountInfo.replace("7:9 / ", "259:3 / ").replace("/dev/mapper/disk", "/dev/loop5p1");
+		stub.mountInfo = stub.mountInfo.replace("/dev/mapper/disk", "/dev/loop5p1");
 		stub.backing.set("/sys/block/loop5/loop/backing_file", join(outer, "disk.xfs"));
 		assert.equal(await mergedDiffRoom(folder, measured), 5 * 1024 * 1024, "a loop device's partition");
 		// A loop file kept inside the file system it holds makes no progress.
