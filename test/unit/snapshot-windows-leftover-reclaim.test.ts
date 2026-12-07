@@ -811,6 +811,47 @@ describe("Windows leftover attached chain-image reclaim", () => {
 		await afterLock.release();
 	});
 
+	test("a rollback of a mount path this attempt added says what Windows showed after it, not that Atomic removed the path", async () => {
+		const root = mkdtempSync(join(tmpdir(), "atomic-win-extra-path-only-"));
+		tempDirs.push(root);
+		const w = await makeRecordedWorktree(root, "chain-path-only", "wt");
+		const f3 = join(root, "f3");
+		const { stateDir: f3State } = await resolveWorktreeStateDir(w.imageDir, f3);
+		const f3Image = join(f3State, "worktree.vhdx");
+		const unknownPath = join(root, "someone-else-mount");
+		// The image was attached before this attempt, which only added the target's mount path. The rollback's first read
+		// can find the image detached by then, and answers as it does after removing the path itself.
+		psMock.handler = (script) => {
+			if (script.includes("Write-Output ('ACCESS'")) {
+				return { exitCode: 0, stdout: `ACCESS\t2\t${unknownPath}\\\nACCESS\t2\t${f3}\\\nCHECKED\n`, stderr: "" };
+			}
+			if (script.includes("ROLLED_BACK")) return { exitCode: 0, stdout: "ROLLED_BACK\t0\t1\n", stderr: "" };
+			assert.fail(`unexpected script: ${script.slice(0, 120)}`);
+		};
+		const err = await verifyAndCleanWindowsAttachedAccessPaths({
+			imageDir: w.imageDir,
+			chain: "chain-path-only",
+			targetImagePath: f3Image,
+			targetMountPoint: f3,
+			mountDelta: { ...SAMPLE_RECEIPT, attachedNow: false, addedPath: true },
+			platform: "win32",
+		}).then(
+			() => assert.fail("expected refusal"),
+			(e: unknown) => e,
+		);
+		assert.ok(isSnapshotError(err) && err.code === "mount-mismatch", String(err));
+		assert.ok(
+			err.message.includes(
+				`Windows reports that "${f3}" no longer shows the volume of "${f3Image}" after the rollback, and Atomic didn't ` +
+					`detach that image, which this attempt didn't attach; "${unknownPath}\\" was not changed.`,
+			),
+			err.message,
+		);
+		for (const claim of ["Atomic removed", "Atomic detached", "left the previously attached image"]) {
+			assert.ok(!err.message.includes(claim), `the message says what Windows showed: ${err.message}`);
+		}
+	});
+
 	test("post-attach check refuses on an unknown extra path, removes nothing there, and detaches the target image", async () => {
 		const root = mkdtempSync(join(tmpdir(), "atomic-win-extra-unknown-"));
 		tempDirs.push(root);
