@@ -77,6 +77,13 @@ const waits = vi.hoisted(() => ({
 	onWait: undefined as (() => void) | undefined,
 }));
 
+// Root's programs come only from the system's own folders, where these tests can't put their stand-ins; here they
+// come from PATH, where the stand-ins (and the stand-in sudo) are.
+vi.mock("../../packages/coding-agent/src/core/snapshots/host-tools.js", async (importOriginal) => {
+	const real = await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/host-tools.js")>();
+	return { ...real, findPrivilegedProgram: (command: string) => real.findProgram(command) };
+});
+
 vi.mock("@bastani/atomic-timers", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("@bastani/atomic-timers")>();
 	return {

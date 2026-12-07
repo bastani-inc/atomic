@@ -91,29 +91,37 @@ describe.skipIf(process.platform === "win32")("a program the snapshot code runs 
 });
 
 describe.skipIf(process.platform === "win32")("a program the snapshot code runs as root on Linux", () => {
-	test("comes from the system folders when PATH leaves them out, as a user's PATH often leaves out /usr/sbin", async () => {
-		const empty = makeTempDir();
-		const found = await findPrivilegedProgram("sh", { PATH: empty });
-		assert.ok(
-			found !== undefined &&
-				["/usr/local/sbin/", "/usr/local/bin/", "/usr/sbin/", "/usr/bin/", "/sbin/", "/bin/"].some((folder) =>
-					found.startsWith(folder),
-				),
-			found,
-		);
+	const SYSTEM = [
+		"/usr/local/sbin/",
+		"/usr/local/bin/",
+		"/usr/sbin/",
+		"/usr/bin/",
+		"/sbin/",
+		"/bin/",
+		"/run/wrappers/bin/",
+		"/run/current-system/sw/bin/",
+	];
+	const savedPath = process.env.PATH;
+	afterEach(() => {
+		process.env.PATH = savedPath;
 	});
 
-	test("comes from PATH's fully qualified folders, never from the current folder that an empty or relative entry names", async () => {
+	test("comes only from the system's own folders: a same-named program in a folder on PATH is ignored", async () => {
+		const early = makeTempDir();
+		program(early, "sh", "impostor");
+		program(early, "atomic-root-probe", "impostor");
+		process.env.PATH = `${early}:${savedPath ?? ""}`;
+		const sh = await findPrivilegedProgram("sh");
+		assert.ok(sh !== undefined && SYSTEM.some((folder) => sh.startsWith(folder)), sh);
+		assert.equal(await findPrivilegedProgram("atomic-root-probe"), undefined);
+	});
+
+	test("never comes from the current folder", async () => {
 		const repo = makeTempDir();
-		const real = makeTempDir();
 		program(repo, "atomic-root-probe", "repo");
 		process.chdir(repo);
-		assert.equal(await findPrivilegedProgram("atomic-root-probe", { PATH: ".::bin" }), undefined);
-		program(real, "atomic-root-probe", "real");
-		assert.equal(
-			await findPrivilegedProgram("atomic-root-probe", { PATH: `.:${real}` }),
-			join(real, "atomic-root-probe"),
-		);
+		process.env.PATH = ".::bin";
+		assert.equal(await findPrivilegedProgram("atomic-root-probe"), undefined);
 	});
 });
 

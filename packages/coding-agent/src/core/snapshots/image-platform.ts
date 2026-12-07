@@ -1242,22 +1242,25 @@ export function createSocketMountController(
 	};
 }
 
+/** Whether the system's sudo runs root's programs without asking for a password. */
 let cachedLinuxSudoAvailable: boolean | undefined;
 
 async function linuxNeedsPrivilegePrefix(): Promise<readonly string[] | null> {
 	if (typeof process.getuid === "function" && process.getuid() === 0) {
 		return [];
 	}
+	// sudo, and the program it is asked to run, both come from the system's own folders.
+	const sudo = await findPrivilegedProgram("sudo");
+	if (sudo === undefined) return null;
 	if (cachedLinuxSudoAvailable === undefined) {
 		try {
-			// A path for sudo to run, so it never looks `true` up itself.
 			const yes = await findPrivilegedProgram("true");
-			cachedLinuxSudoAvailable = yes !== undefined && (await runCommandAsync("sudo", ["-n", yes])).exitCode === 0;
+			cachedLinuxSudoAvailable = yes !== undefined && (await runCommandAsync(sudo, ["-n", yes])).exitCode === 0;
 		} catch {
 			cachedLinuxSudoAvailable = false;
 		}
 	}
-	return cachedLinuxSudoAvailable ? ["sudo", "-n"] : null;
+	return cachedLinuxSudoAvailable ? [sudo, "-n"] : null;
 }
 
 function linuxPrivilegesError(action: string, detail?: string): SnapshotError {
@@ -1331,7 +1334,7 @@ async function runLinuxPrivileged(
 	if (prefix === null) {
 		throw linuxPrivilegesError(action);
 	}
-	// sudo is given the program's path: it never looks the name up on PATH itself.
+	// The program comes from the system's own folders, and sudo is given its path, never a name to look up itself.
 	const program = await findPrivilegedProgram(command);
 	if (program === undefined) throw await missingToolsError([command]);
 	const cmd = prefix.length > 0 ? prefix[0]! : program;
@@ -1847,7 +1850,7 @@ async function freezeLinuxMount(mountPoint: string, imagePath: string, signal?: 
 	const prefix = await linuxNeedsPrivilegePrefix();
 	const action = `freeze "${mountPoint}"`;
 	if (prefix === null) throw linuxPrivilegesError(action);
-	// sudo is given fsfreeze's path, so it never looks the name up on PATH itself.
+	// fsfreeze comes from the system's own folders, and sudo is given its path, never a name to look up itself.
 	const fsfreeze = await findPrivilegedProgram("fsfreeze");
 	if (fsfreeze === undefined) throw await missingToolsError(["fsfreeze"]);
 	// The pause acts through the folder opened and verified right here, so it can only reach the worktree's own image.

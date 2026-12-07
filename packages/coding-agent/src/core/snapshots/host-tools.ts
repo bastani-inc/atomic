@@ -131,21 +131,28 @@ export function windowsPowerShell(env: NodeJS.ProcessEnv = process.env): string 
 	return system32 === undefined ? undefined : win32.join(system32, "WindowsPowerShell", "v1.0", "powershell.exe");
 }
 
-/** The folders Linux keeps the programs root runs in, as sudo's usual `secure_path` lists them. */
-const LINUX_SYSTEM_FOLDERS = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"];
+/**
+ * The folders where the administrator keeps the programs root runs: sudo's usual `secure_path`, and the ones NixOS
+ * keeps its system programs and its sudo in. Only root can change them.
+ */
+const LINUX_SYSTEM_FOLDERS = [
+	"/usr/local/sbin",
+	"/usr/local/bin",
+	"/usr/sbin",
+	"/usr/bin",
+	"/sbin",
+	"/bin",
+	"/run/wrappers/bin",
+	"/run/current-system/sw/bin",
+];
 
 /**
- * The program `command` names, for Atomic to run as root on Linux (through `sudo -n`, or as root): from PATH's fully
- * qualified folders, then the system folders a user's PATH often leaves out (`/usr/sbin`, `/sbin`), so `sudo` is given
- * a path and never looks the name up itself, where an empty or relative entry would name the current folder.
- * `undefined` when there is none.
+ * The program `command` names, for Atomic to run as root on Linux (`sudo` itself, what it runs, or what runs as root):
+ * only from the system's own folders, never from PATH, whose folders another account (or this one) may be able to
+ * change. `sudo` is given that path and never looks a name up itself. `undefined` when there is none.
  */
-export function findPrivilegedProgram(
-	command: string,
-	env: NodeJS.ProcessEnv = process.env,
-): Promise<string | undefined> {
-	const folders = [...new Set([...programFolders(env, "linux"), ...LINUX_SYSTEM_FOLDERS])];
-	return findProgram(command, { PATH: folders.join(":") }, "linux");
+export function findPrivilegedProgram(command: string): Promise<string | undefined> {
+	return findProgram(command, { PATH: LINUX_SYSTEM_FOLDERS.join(":") }, "linux");
 }
 
 /**
