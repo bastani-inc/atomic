@@ -8,8 +8,28 @@ import { afterEach, describe, test, vi } from "vitest";
 const hooks = vi.hoisted(() => ({
 	targetManifestPath: undefined as string | undefined,
 	manifestOpenAttempts: 0,
+	manifestReadAttempts: 0,
 	onAfterManifestStat: undefined as (() => void) | undefined,
+	onAfterManifestCanonicalize: undefined as (() => void) | undefined,
 }));
+
+vi.mock("../../packages/coding-agent/src/utils/canonical-path.ts", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../../packages/coding-agent/src/utils/canonical-path.ts")>();
+	const canonicalizePathAsync = async (filePath: string): Promise<string> => {
+		const result = await actual.canonicalizePathAsync(filePath);
+		if (
+			hooks.targetManifestPath !== undefined &&
+			resolve(filePath) === hooks.targetManifestPath &&
+			hooks.onAfterManifestCanonicalize !== undefined
+		) {
+			const hook = hooks.onAfterManifestCanonicalize;
+			hooks.onAfterManifestCanonicalize = undefined;
+			hook();
+		}
+		return result;
+	};
+	return { ...actual, canonicalizePathAsync };
+});
 
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>();
@@ -23,6 +43,13 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 		const isTarget = matchesTarget(filePath);
 		if (isTarget) hooks.manifestOpenAttempts += 1;
 		const handle = await actual.open(...args);
+		if (isTarget) {
+			const origRead = handle.read.bind(handle);
+			handle.read = ((...readArgs: Parameters<typeof handle.read>) => {
+				hooks.manifestReadAttempts += 1;
+				return origRead(...readArgs);
+			}) as typeof handle.read;
+		}
 		if (isTarget && hooks.onAfterManifestStat !== undefined) {
 			const hook = hooks.onAfterManifestStat;
 			hooks.onAfterManifestStat = undefined;
@@ -51,7 +78,9 @@ const envRestores: Array<() => void> = [];
 afterEach(() => {
 	hooks.targetManifestPath = undefined;
 	hooks.manifestOpenAttempts = 0;
+	hooks.manifestReadAttempts = 0;
 	hooks.onAfterManifestStat = undefined;
+	hooks.onAfterManifestCanonicalize = undefined;
 	clearBuiltinResourceCache();
 	while (envRestores.length > 0) envRestores.pop()?.();
 	while (tempDirs.length > 0) {
@@ -328,5 +357,62 @@ describe("builtin-resource-cache manifest reading", () => {
 			});
 			assert.equal(danglingCalls, 2, "dangling symlink package.json must not populate cache");
 		}
+	});
+
+	test("refuses caching when package.json is replaced during the containment check", async () => {
+		const { intercomRoot, manifestPath, skillFile, validManifest } = setupBuiltinRoot();
+		writeFileSync(manifestPath, validManifest);
+
+		let hookFired = false;
+		hooks.targetManifestPath = manifestPath;
+		hooks.onAfterManifestCanonicalize = () => {
+			hookFired = true;
+			const moved = join(intercomRoot, "package.json.containment-prev");
+			renameSync(manifestPath, moved);
+			writeFileSync(manifestPath, validManifest);
+		};
+
+		let calls = 0;
+		await getOrLoadBuiltinDiscovery([intercomRoot], async () => {
+			calls += 1;
+			return makeDiscovery(skillFile, `call-${calls}`);
+		});
+		assert.equal(hooks.manifestReadAttempts, 0, "must refuse replaced canonical manifest before reading bytes");
+		await getOrLoadBuiltinDiscovery([intercomRoot], async () => {
+			calls += 1;
+			return makeDiscovery(skillFile, `call-${calls}`);
+		});
+
+		assert.equal(hookFired, true, "expected containment-phase swap hook to fire");
+		assert.equal(calls, 2, "manifest replaced during containment must not populate cache");
+	});
+
+	test("refuses caching without reading when the canonical manifest path becomes unavailable during containment", async () => {
+		const { intercomRoot, manifestPath, skillFile, validManifest } = setupBuiltinRoot();
+		writeFileSync(manifestPath, validManifest);
+		const moved = join(intercomRoot, "package.json.containment-gone");
+
+		let hookFired = false;
+		hooks.targetManifestPath = manifestPath;
+		hooks.onAfterManifestCanonicalize = () => {
+			hookFired = true;
+			renameSync(manifestPath, moved);
+		};
+
+		let calls = 0;
+		await getOrLoadBuiltinDiscovery([intercomRoot], async () => {
+			calls += 1;
+			// Restore package.json before post-compute checks so only the pre-compute containment check sees it missing.
+			if (calls === 1) renameSync(moved, manifestPath);
+			return makeDiscovery(skillFile, `call-${calls}`);
+		});
+		assert.equal(hooks.manifestReadAttempts, 0, "must refuse unavailable canonical manifest before reading bytes");
+		await getOrLoadBuiltinDiscovery([intercomRoot], async () => {
+			calls += 1;
+			return makeDiscovery(skillFile, `call-${calls}`);
+		});
+
+		assert.equal(hookFired, true, "expected containment-phase removal hook to fire");
+		assert.equal(calls, 2, "unavailable canonical manifest during containment must not populate cache");
 	});
 });

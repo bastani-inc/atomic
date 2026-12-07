@@ -238,16 +238,19 @@ async function readContainedManifest(manifestPath: string, generation: number): 
 		const fdStat = await handle.stat({ bigint: true });
 		if (!fdStat.isFile() || fdStat.size > BigInt(MAX_BUILTIN_MANIFEST_BYTES)) return { ok: false };
 
-		const linkStat = await lstat(manifestPath, { bigint: true });
+		const canonicalManifestPath = await verifyContainedRealPath(manifestPath, generation);
+		if (canonicalManifestPath === undefined) return { ok: false };
+
+		const canonicalStat = await lstat(canonicalManifestPath, { bigint: true });
 		if (
-			linkStat.isSymbolicLink() ||
-			!linkStat.isFile() ||
-			linkStat.dev !== fdStat.dev ||
-			linkStat.ino !== fdStat.ino
+			canonicalStat.isSymbolicLink() ||
+			!canonicalStat.isFile() ||
+			fdStat.ino === 0n ||
+			canonicalStat.dev !== fdStat.dev ||
+			canonicalStat.ino !== fdStat.ino
 		) {
 			return { ok: false };
 		}
-		if ((await verifyContainedRealPath(manifestPath, generation)) === undefined) return { ok: false };
 
 		const chunks: Buffer[] = [];
 		let total = 0;
