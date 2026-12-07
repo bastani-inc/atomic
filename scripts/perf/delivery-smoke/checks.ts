@@ -512,7 +512,9 @@ function checkHeap(evidence: Evidence, bounds: Bounds): CheckResult {
 			name: "D4",
 			title,
 			pass: false,
-			detail: `the main session compacted between every two heap samples, so no growth can be fitted between compactions`,
+			detail:
+				"the main session compacted between every two heap samples, so no growth can be fitted between compactions: " +
+				"run with a larger --context-window, such as the release gate's 200000, so it compacts less often",
 		};
 	const bound = heapBound(bounds, evidence.children);
 	const trend = heapTrendLimit(evidence.heapHistory);

@@ -220,8 +220,9 @@ async function importSessions(files: readonly string[]): Promise<{ imported: num
 				done(code);
 			});
 		});
-	// The first import creates the session store alone. Eight first opens of a new store at once have failed on macOS
-	// with a SQLite disk I/O error, a race in creating the store that this smoke doesn't measure.
+	// The first import creates the session store alone. Eight first opens of a new store at once failed on macOS with a
+	// SQLite disk I/O error in binaries before #7391, which a --bin or a dispatched release can still name, and the
+	// smoke doesn't measure creating the store.
 	const first = files[next++];
 	if (first !== undefined) {
 		if ((await one(first)) === 0) imported++;
