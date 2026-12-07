@@ -216,7 +216,11 @@ function parseHeader(slot: number, bytes: Buffer): VhdxHeader | undefined {
 	return { slot, bytes, sequence: bytes.readBigUInt64LE(8) };
 }
 
-async function readLayout(handle: FileHandle, imagePath: string): Promise<VhdxLayout> {
+async function readLayout(
+	handle: FileHandle,
+	imagePath: string,
+	options: { readonly pendingLog?: "refuse" | "read" } = {},
+): Promise<VhdxLayout> {
 	const id = await readAt(handle, 0, 8);
 	if (id.toString("latin1") !== "vhdxfile") throw identityError(imagePath, "it is not a VHDX file.");
 
@@ -236,7 +240,7 @@ async function readLayout(handle: FileHandle, imagePath: string): Promise<VhdxLa
 		);
 	}
 	const current = headers.reduce((a, b) => (b.sequence > a.sequence ? b : a));
-	if (!isZeroGuid(current.bytes, 48)) {
+	if (options.pendingLog !== "read" && !isZeroGuid(current.bytes, 48)) {
 		throw new SnapshotError({
 			code: "io",
 			message:
@@ -548,6 +552,38 @@ export async function readVhdxIdentity(imagePath: string): Promise<VhdxIdentity>
 			virtualDiskId: readGuid(await readAt(handle, layout.virtualDiskIdOffset, 16), 0),
 			partitions: partitionsOf(source),
 		};
+	} finally {
+		await handle.close();
+	}
+}
+
+/** Whether a VHDX image's log holds changes not yet written back into it, and the identity the file holds. */
+export interface VhdxLogState {
+	/** The current header names a log: a shutdown left it attached, and Windows plays the log back on a writable attach. */
+	readonly pending: boolean;
+	readonly virtualDiskId: GuidText;
+	/**
+	 * The disk and partition identity in the file as it is, without what a pending log would change; `undefined` when
+	 * the file's partition table can't be read that way.
+	 */
+	readonly identity: VhdxIdentity | undefined;
+}
+
+/** Reads, without attaching it, whether `imagePath`'s current VHDX header names a log still to be played back. */
+export async function readVhdxLogState(imagePath: string): Promise<VhdxLogState> {
+	const handle = await open(imagePath, "r");
+	try {
+		const layout = await readLayout(handle, imagePath, { pendingLog: "read" });
+		const virtualDiskId = readGuid(await readAt(handle, layout.virtualDiskIdOffset, 16), 0);
+		const identity = await readGpt(handle, layout, imagePath).then(
+			({ source }): VhdxIdentity => ({
+				diskGuid: readGuid(source.header, 56),
+				virtualDiskId,
+				partitions: partitionsOf(source),
+			}),
+			() => undefined,
+		);
+		return { pending: !isZeroGuid(layout.current.bytes, 48), virtualDiskId, identity };
 	} finally {
 		await handle.close();
 	}

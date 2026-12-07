@@ -74,7 +74,7 @@ import {
 	tempOwnerName,
 } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
-import { assertPrivateStateFolder, createPrivateFolder } from "./private-state.js";
+import { assertPrivateStateFolder, createPrivateFolder, ensurePrivateStateFolder } from "./private-state.js";
 import {
 	type SnapshotCheckpointContext,
 	SnapshotError,
@@ -86,7 +86,14 @@ import {
 	toSnapshotError,
 	type WorktreeImageFormat,
 } from "./types.js";
-import { chainVhdxIdentity, randomVhdxIdentity, readVhdxIdentity, setVhdxIdentity } from "./vhdx-identity.js";
+import {
+	chainVhdxIdentity,
+	randomVhdxIdentity,
+	readVhdxIdentity,
+	readVhdxLogState,
+	setVhdxIdentity,
+	type VhdxIdentity,
+} from "./vhdx-identity.js";
 
 export { quoteShellWord };
 
@@ -1508,10 +1515,20 @@ function powershellErrorText(text: string): string {
 }
 
 /** The error for a PowerShell script that failed doing `action`. */
-function windowsCommandFailure(action: string, res: CommandResult): SnapshotError {
+function windowsCommandFailure(
+	action: string,
+	res: CommandResult,
+	options: {
+		/** The script checked that it runs elevated (WINDOWS_ADMINISTRATOR_GUARD): a denial then isn't about privileges. */
+		readonly elevated?: boolean;
+	} = {},
+): SnapshotError {
 	if (/^NOTADMIN\s*$/mu.test(res.stdout)) return windowsNotAdministratorError();
 	const msg = powershellErrorText(res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`);
-	if (/access is denied|access denied|requires elevation|administrator|unauthorized/iu.test(msg)) {
+	if (
+		!options.elevated &&
+		/access is denied|access denied|requires elevation|administrator|unauthorized/iu.test(msg)
+	) {
 		return windowsPrivilegesError(action, msg);
 	}
 	return new SnapshotError({ code: "io", message: `Failed to ${action}: ${msg}`, retryable: false });
@@ -2556,6 +2573,8 @@ export async function persistWorktreeWriteError(
 		const temp = `${target}.${process.pid}-${randomUUID()}.tmp`;
 		try {
 			await writeFile(temp, `${JSON.stringify(record)}\n`, { mode: 0o600, flag: "wx" });
+			// Its bytes reach the disk before its name does, so a power cut never leaves an empty or zero-filled record.
+			await fdatasyncFile(temp).catch(() => {});
 			await rename(temp, target);
 			return true;
 		} catch {
@@ -2958,6 +2977,113 @@ function trimTrailingChar(value: string, charCode: number): string {
 
 function psEscapeSingle(value: string): string {
 	return `'${value.replace(/'/gu, "''")}'`;
+}
+
+/** The diskpart commands that play back a VHDX image's pending log: attach it writable, then detach it. */
+export function windowsPlayBackLogCommands(imagePath: string): readonly string[] {
+	return [`select vdisk file="${imagePath}"`, "attach vdisk", "detach vdisk"];
+}
+
+/**
+ * Whether diskpart's commands name `imagePath` exactly: a fully qualified path (on Windows, on a drive or a server
+ * share) of printable ASCII. diskpart reads one command per line and the file name up to the next double quote, and
+ * Atomic types the commands into it as ASCII, so a path with a double quote, a line break or any other character could
+ * name another file.
+ */
+export function diskpartCanName(imagePath: string, platform: NodeJS.Platform = process.platform): boolean {
+	const qualified = platform === "win32" ? /^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+\\)/u : /^\//u;
+	return qualified.test(imagePath) && /^[\x20-\x7e]*$/u.test(imagePath) && !imagePath.includes('"');
+}
+
+/**
+ * PowerShell that prints whether Windows has `imagePath` attached: `True` or `False` as `Get-DiskImage` says, or, when
+ * it can't say (Windows refuses to describe an image whose log a shutdown left pending: "Access is denied"), `False`
+ * only when the file opens for this process alone: an attached image's file is held open by Windows. Otherwise
+ * `UNKNOWN`.
+ */
+export function windowsImageAttachmentScript(imagePath: string): string {
+	return [
+		`$img = ${psEscapeSingle(imagePath)}`,
+		"$attached = $null",
+		"try { $attached = (Get-DiskImage -ImagePath $img -ErrorAction Stop).Attached } catch { }",
+		"if ($attached -is [bool]) { if ($attached) { 'True' } else { 'False' } } " +
+			"else { try { $f = [System.IO.File]::Open($img, 'Open', 'Read', 'None'); $f.Dispose(); 'False' } catch { 'UNKNOWN' } }",
+	].join("; ");
+}
+
+/** diskpart from Windows' system folder, as Windows reports it (GetSystemDirectory): never one found by name. */
+const WINDOWS_DISKPART = "(Join-Path ([Environment]::SystemDirectory) 'diskpart.exe')";
+
+/**
+ * PowerShell that runs diskpart, elevated, on the script file `scriptFile` holding {@link windowsPlayBackLogCommands},
+ * prints what diskpart said and exits with its code. Run on a script file, diskpart stops at the first command that
+ * fails, so it detaches the image only after its own `attach vdisk` succeeded: an attachment something else made
+ * meanwhile is never detached.
+ */
+export function windowsPlayBackLogScript(scriptFile: string): string {
+	return [
+		WINDOWS_ADMINISTRATOR_GUARD,
+		`$out = & ${WINDOWS_DISKPART} /s ${psEscapeSingle(scriptFile)} 2>&1 | Out-String`,
+		"$code = $LASTEXITCODE",
+		"Write-Output $out.Trim()",
+		"exit $code",
+	].join("; ");
+}
+
+/** Whether `identity` isn't the disk identity Atomic gives the images of `chain` (`chainVhdxIdentity`). */
+function foreignTo(identity: VhdxIdentity, chain: string): boolean {
+	const own = chainVhdxIdentity(chain);
+	return (
+		identity.diskGuid !== own.diskGuid ||
+		identity.virtualDiskId !== own.virtualDiskId ||
+		identity.partitions.some((p) => p.uniqueGuid !== own.partitionGuid(p.index))
+	);
+}
+
+/** Whether `after` shows the disk and partitions `before` showed; true when `before` couldn't be read. */
+function sameDiskIdentity(before: VhdxIdentity | undefined, after: VhdxIdentity | undefined): boolean {
+	if (before === undefined) return true;
+	return (
+		after !== undefined &&
+		after.diskGuid === before.diskGuid &&
+		after.partitions.length === before.partitions.length &&
+		after.partitions.every(
+			(p, i) => p.index === before.partitions[i]?.index && p.uniqueGuid === before.partitions[i]?.uniqueGuid,
+		)
+	);
+}
+
+/**
+ * The refusal for a worktree image whose VHDX log a shutdown left unfinished and that Atomic didn't play back: what
+ * happened; the diskpart commands that play it back by hand only for an image shown to be the worktree's own
+ * (`shownOwn`: its chain's disk identity, and detached) at a path they name exactly, otherwise what to confirm first;
+ * then the restore that mounts the worktree again.
+ */
+function pendingLogError(
+	imagePath: string,
+	mountPoint: string,
+	chain: string | undefined,
+	detail: string,
+	shownOwn: boolean,
+): SnapshotError {
+	const restore =
+		chain === undefined
+			? `atomic snapshots restore --into ${quoteShellWord(mountPoint)}`
+			: `atomic snapshots restore --chain ${quoteShellWord(chain)} --into ${quoteShellWord(mountPoint)}`;
+	const playBack =
+		shownOwn && diskpartCanName(imagePath)
+			? `In an administrator shell, run \`diskpart\` and enter ${windowsPlayBackLogCommands(imagePath)
+					.map((line) => `\`${line}\``)
+					.join(", then ")}, then run \`${restore}\`.`
+			: "First confirm that it is this worktree's own image and that nothing has it attached (`Get-DiskImage` or Disk Management, in an administrator shell). " +
+				`Then attaching it read-write once and detaching it plays its log back; then run \`${restore}\`.`;
+	return new SnapshotError({
+		code: "io",
+		message:
+			`The worktree image "${imagePath}" has an unfinished log from a shutdown that didn't detach it cleanly (a power cut or a crash), and Atomic didn't play it back: ${detail}. ` +
+			`Its unsaved changes are kept in the image. ${playBack}`,
+		retryable: false,
+	});
 }
 
 /**
@@ -4940,6 +5066,100 @@ function createWindowsMountController(): SnapshotMountController {
 		if (res.exitCode !== 0) throw windowsCommandFailure(`prepare the mount folder "${mountPoint}"`, res);
 	};
 
+	/**
+	 * Plays back the log of a worktree image a shutdown left attached, as Windows' own virtual disk service and qemu do
+	 * on a writable open: Windows refuses to attach an image whose header names a pending log ("Access is denied"), and
+	 * diskpart's attach and detach write the log into the image. Only on the way to the writable attach the caller asked
+	 * for, which writes into the image anyway; a read-only check never comes here. It runs only when Windows says the
+	 * image isn't attached, the image carries the disk identity of the caller's chain (when the caller names one), and
+	 * diskpart's commands name its path exactly. Afterwards the header must name no log, the identity must be unchanged
+	 * and Windows must say the image is detached again; otherwise the mount is refused, saying what to run by hand.
+	 */
+	const playBackPendingLog = async (
+		imagePath: string,
+		mountPoint: string,
+		chain: string | undefined,
+		signal?: AbortSignal,
+	): Promise<void> => {
+		const before = await readVhdxLogState(imagePath).catch(() => undefined);
+		if (!before?.pending) return;
+		const refuse = (detail: string, shownOwn = false) =>
+			pendingLogError(imagePath, mountPoint, chain, detail, shownOwn);
+		const attachment = await imageAttachment(imagePath, signal);
+		// Attached, its log is in use rather than left over.
+		if (attachment === "attached") return;
+		if (attachment === "unknown") {
+			throw refuse(
+				"Windows didn't say whether the image is attached, and its file couldn't be opened for Atomic alone",
+			);
+		}
+		if (chain !== undefined && (before.identity === undefined || foreignTo(before.identity, chain))) {
+			throw refuse(`it doesn't carry the disk identity of chain ${chain}`);
+		}
+		if (!diskpartCanName(imagePath)) throw refuse("its path can't be written into diskpart's commands exactly");
+		// Detached, and its chain's own when the caller named the chain.
+		const shownOwn = chain !== undefined;
+		// diskpart reads its commands from a file in a folder only this account can change, checked before it is
+		// written, and removed afterwards.
+		const folder = join(tmpdir(), `atomic-diskpart-${randomUUID()}`);
+		const scriptFile = join(folder, "play-back-log.txt");
+		let res: CommandResult;
+		try {
+			try {
+				await ensurePrivateStateFolder(folder);
+				await writeFile(scriptFile, `${windowsPlayBackLogCommands(imagePath).join("\r\n")}\r\n`, {
+					encoding: "ascii",
+					flag: "wx",
+					mode: 0o600,
+				});
+			} catch (error) {
+				const why = error instanceof Error ? error.message : String(error);
+				throw refuse(
+					`Atomic couldn't write diskpart's commands where only this account can change them (${why})`,
+					shownOwn,
+				);
+			}
+			res = await runPsRaw(windowsPlayBackLogScript(scriptFile), signal);
+		} finally {
+			await rm(folder, { recursive: true, force: true }).catch(() => {});
+		}
+		if (/^NOTADMIN\s*$/mu.test(res.stdout)) throw windowsNotAdministratorError();
+		const after = await readVhdxLogState(imagePath).catch(() => undefined);
+		const detached = await imageAttachment(imagePath, signal);
+		const said = powershellErrorText(res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`);
+		if (after === undefined) throw refuse(`Atomic couldn't read its headers after diskpart (${said})`);
+		if (after.pending) {
+			// The commands to run by hand only for an image that still shows its chain's identity and is detached.
+			const stillOwn =
+				shownOwn &&
+				detached === "detached" &&
+				after.identity !== undefined &&
+				after.virtualDiskId === before.virtualDiskId &&
+				sameDiskIdentity(before.identity, after.identity);
+			throw refuse(`its log is still there after diskpart (${said})`, stillOwn);
+		}
+		if (after.virtualDiskId !== before.virtualDiskId || !sameDiskIdentity(before.identity, after.identity)) {
+			throw refuse("its disk identity changed while diskpart attached it");
+		}
+		if (detached !== "detached") {
+			throw refuse(
+				detached === "attached"
+					? "diskpart left it attached"
+					: "Windows didn't say whether diskpart detached it again",
+			);
+		}
+	};
+
+	/** Whether Windows has `imagePath` attached ({@link windowsImageAttachmentScript}); `unknown` when nothing says. */
+	const imageAttachment = async (
+		imagePath: string,
+		signal?: AbortSignal,
+	): Promise<"attached" | "detached" | "unknown"> => {
+		const res = await runPsRaw(windowsImageAttachmentScript(imagePath), signal);
+		const answer = res.exitCode === 0 ? res.stdout.trim() : "";
+		return answer === "True" ? "attached" : answer === "False" ? "detached" : "unknown";
+	};
+
 	const isImageAttached = async (imagePath: string): Promise<boolean> => {
 		const res = await runPs(
 			`(Get-DiskImage -ImagePath ${psEscapeSingle(imagePath)} -ErrorAction SilentlyContinue).Attached`,
@@ -5034,16 +5254,12 @@ function createWindowsMountController(): SnapshotMountController {
 
 		async mount({ imagePath, mountPoint, chain, signal }) {
 			await prepareMountPoint(mountPoint);
+			await playBackPendingLog(imagePath, mountPoint, chain, signal);
 			// A file whose log wasn't written back can't be read before attaching; the checks after attaching still run.
 			let identity = await readVhdxIdentity(imagePath).catch(() => undefined);
 			if (identity && chain !== undefined) {
-				const own = chainVhdxIdentity(chain);
-				const foreign =
-					identity.diskGuid !== own.diskGuid ||
-					identity.virtualDiskId !== own.virtualDiskId ||
-					identity.partitions.some((p) => p.uniqueGuid !== own.partitionGuid(p.index));
-				if (foreign && !(await isImageAttached(imagePath))) {
-					await setVhdxIdentity(imagePath, own);
+				if (foreignTo(identity, chain) && !(await isImageAttached(imagePath))) {
+					await setVhdxIdentity(imagePath, chainVhdxIdentity(chain));
 					identity = await readVhdxIdentity(imagePath);
 				}
 			}
@@ -5053,7 +5269,10 @@ function createWindowsMountController(): SnapshotMountController {
 			const res = await runPsRaw(windowsMountImageScript(imagePath, mountPoint, expected), signal);
 			const refusal = windowsMountRefusal(res.exitCode, res.stdout, { imagePath, mountPoint });
 			if (refusal) throw refusal;
-			if (res.exitCode !== 0) throw windowsCommandFailure(`mount VHDX "${imagePath}" at "${mountPoint}"`, res);
+			// The script stops with NOTADMIN first when it doesn't run elevated, so a refusal after that isn't about privileges.
+			if (res.exitCode !== 0) {
+				throw windowsCommandFailure(`mount VHDX "${imagePath}" at "${mountPoint}"`, res, { elevated: true });
+			}
 			const previousCwd = cwdToRestoreByMount.get(resolve(mountPoint).toUpperCase());
 			if (previousCwd !== undefined) {
 				cwdToRestoreByMount.delete(resolve(mountPoint).toUpperCase());
@@ -5178,6 +5397,8 @@ function createWindowsMountController(): SnapshotMountController {
 			const started = await processStartTokenAsync(process.pid).catch(() => undefined);
 			const owner = { pid: process.pid, ...(started !== undefined ? { started } : {}) };
 			await writeFile(marker, JSON.stringify(owner));
+			// On the disk before the shadow copy exists, so a save cut off by a power loss leaves the record that deletes it.
+			await fdatasyncFile(marker).catch(() => {});
 			const res = await runPsRaw(
 				windowsCheckpointImageScript(imagePath, mountPoint, { markerPath: marker, owner }),
 				signal,
@@ -5205,6 +5426,7 @@ function createWindowsMountController(): SnapshotMountController {
 			}
 			const shadowId = shadow[1].trim();
 			await writeFile(marker, JSON.stringify({ ...owner, shadowId }));
+			await fdatasyncFile(marker).catch(() => {});
 			return { clonePath: shadow[2].trim(), handle: { shadowId, marker } };
 		},
 

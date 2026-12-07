@@ -96,6 +96,20 @@ export interface WindowsStorageModel {
 	 * number in `images`): a disk that appears while the script works.
 	 */
 	alsoAttachedOnMount: string[];
+	/**
+	 * File → the file diskpart copies over it when it runs: an image whose pending log diskpart plays back by attaching
+	 * and detaching it becomes the same image with its log written in.
+	 */
+	diskpartWrites: Record<string, string>;
+	/** Images diskpart leaves attached when it runs, as if its `detach vdisk` failed. */
+	diskpartLeavesAttached: string[];
+	/**
+	 * Images Windows refuses to describe or attach ("Access is denied"), as it refuses one whose log a shutdown left
+	 * pending, until diskpart plays their log back (`diskpartWrites`).
+	 */
+	deniedUntilPlayedBack: string[];
+	/** Files another program holds open, so that opening one for this process alone fails. */
+	heldOpen: string[];
 }
 
 /** An image's disk: a reserved partition, then its data partition with a volume name and no folder. */
@@ -139,6 +153,10 @@ export function emptyModel(): WindowsStorageModel {
 		diskpartOutput: "",
 		diskpartQueue: [],
 		alsoAttachedOnMount: [],
+		diskpartWrites: {},
+		diskpartLeavesAttached: [],
+		deniedUntilPlayedBack: [],
+		heldOpen: [],
 	};
 }
 
@@ -155,6 +173,19 @@ function global:Assert-FakeOk([string]$name, $cmdlet) {
   $id = if ($s.failId.ContainsKey($name)) { $s.failId[$name] } else { 'FakeFailure' }
   $cmdlet.WriteError([System.Management.Automation.ErrorRecord]::new([Exception]::new($s.fail[$name]), $id, [System.Management.Automation.ErrorCategory]::NotSpecified, $null))
   return $true
+}
+function global:Assert-FakeNotDenied([string]$image, $cmdlet) {
+  $s = Read-FakeState
+  if (-not ($s.ContainsKey('deniedUntilPlayedBack') -and @($s.deniedUntilPlayedBack) -contains $image)) { return $false }
+  $cmdlet.WriteError([System.Management.Automation.ErrorRecord]::new([Exception]::new('Access is denied.'), 'HRESULT 0x80070005', [System.Management.Automation.ErrorCategory]::PermissionDenied, $null))
+  return $true
+}
+function global:Open-FakeExclusive($a) {
+  $path = @($a)[0]
+  Write-FakeCall 'Open-Exclusive' @($path)
+  $s = Read-FakeState
+  if ($s.ContainsKey('heldOpen') -and @($s.heldOpen) -contains $path) { throw [System.IO.IOException]::new("The process cannot access the file '$path' because it is being used by another process.") }
+  return [System.IO.MemoryStream]::new()
 }
 function global:Test-FakeDiskPresent($s, $disk) {
   $image = $null
@@ -173,6 +204,7 @@ function global:Get-DiskImage {
   [CmdletBinding()] param([string]$ImagePath)
   Write-FakeCall 'Get-DiskImage' @($ImagePath)
   if (Assert-FakeOk 'Get-DiskImage' $PSCmdlet) { return }
+  if (Assert-FakeNotDenied $ImagePath $PSCmdlet) { return }
   $s = Read-FakeState
   if (@($s.diskImageSilent) -contains $ImagePath) { return }
   if (@($s.diskImageWithoutAttached) -contains $ImagePath) { return [pscustomobject]@{ ImagePath = $ImagePath; FakeDiskNumber = $s.images[$ImagePath] } }
@@ -183,6 +215,7 @@ function global:Mount-DiskImage {
   [CmdletBinding()] param([string]$ImagePath, [switch]$NoDriveLetter, [string]$Access)
   Write-FakeCall 'Mount-DiskImage' @($ImagePath, $(if ($Access) { 'Access=' + $Access } else { 'Access=ReadWrite' }))
   if (Assert-FakeOk 'Mount-DiskImage' $PSCmdlet) { return }
+  if (Assert-FakeNotDenied $ImagePath $PSCmdlet) { return }
   $s = Read-FakeState
   if (-not $s.images.ContainsKey($ImagePath)) { Write-Error -Message ('No such image ' + $ImagePath); return }
   $s.attached = @(@($s.attached) + $ImagePath + @($s.alsoAttachedOnMount) | Select-Object -Unique)
@@ -330,8 +363,11 @@ function global:icacls.exe {
 }
 function global:diskpart.exe {
   $s = Read-FakeState
-  $file = $args[1]
-  Write-FakeCall 'diskpart.exe' @((Get-Content -LiteralPath $file) -join ' | ')
+  # Commands come from a script file (diskpart /s FILE), where diskpart stops at the first command that fails, or
+  # typed into its input, where it goes on with the next one.
+  $fromFile = $args.Count -ge 2
+  $lines = if ($fromFile) { @(Get-Content -LiteralPath $args[1]) } else { @($input) }
+  Write-FakeCall 'diskpart.exe' @($lines -join ' | ')
   $exit = $s.diskpartExit; $output = $s.diskpartOutput
   if (@($s.diskpartQueue).Count -gt 0) {
     $next = @($s.diskpartQueue)[0]
@@ -339,7 +375,7 @@ function global:diskpart.exe {
     $exit = [int]$next.exit; $output = $next.output
   }
   # A run that succeeds makes the image it creates: a new empty disk, shown while the image is attached.
-  $created = [regex]::Match(((Get-Content -LiteralPath $file) -join [char]10), 'create vdisk file="([^"]+)"')
+  $created = [regex]::Match(($lines -join [char]10), 'create vdisk file="([^"]+)"')
   if ($exit -eq 0 -and $created.Success -and -not $s.images.ContainsKey($created.Groups[1].Value)) {
     $number = 10; foreach ($d in $s.disks) { if ($d.Number -ge $number) { $number = $d.Number + 1 } }
     $s.images[$created.Groups[1].Value] = $number
@@ -348,6 +384,27 @@ function global:diskpart.exe {
   if ($exit -eq 0 -and $created.Success -and -not (Test-Path -LiteralPath $created.Groups[1].Value)) { Set-Content -LiteralPath $created.Groups[1].Value -Value 'new image' }
   Save-FakeState $s
   $global:LASTEXITCODE = $exit
+  $selected = $null
+  $failed = $false
+  foreach ($line in $lines) {
+    if ($line -match '^select vdisk file="(.*)"$') { $selected = $Matches[1] }
+    elseif ($line -eq 'attach vdisk' -and $null -ne $selected -and @($s.attached) -contains $selected) {
+      'Virtual Disk Service error: The virtual disk is already attached.'
+      $global:LASTEXITCODE = -2147212246
+      $failed = $true
+      if ($fromFile) { return }
+    }
+    elseif ($line -eq 'detach vdisk' -and $failed) {
+      $s.attached = @(@($s.attached) | Where-Object { $_ -ne $selected })
+      Save-FakeState $s
+    }
+  }
+  if ($failed) { return }
+  if ($exit -eq 0 -and $s.ContainsKey('diskpartWrites')) {
+    foreach ($k in $s.diskpartWrites.Keys) { Copy-Item -LiteralPath $s.diskpartWrites[$k] -Destination $k -Force }
+    if ($s.ContainsKey('deniedUntilPlayedBack')) { $s.deniedUntilPlayedBack = @(@($s.deniedUntilPlayedBack) | Where-Object { -not $s.diskpartWrites.ContainsKey($_) }); Save-FakeState $s }
+  }
+  if ($s.ContainsKey('diskpartLeavesAttached') -and @($s.diskpartLeavesAttached).Count -gt 0) { $s.attached = @(@($s.attached) + @($s.diskpartLeavesAttached) | Select-Object -Unique); Save-FakeState $s }
   $output
 }
 function global:Add-Type {
@@ -470,6 +527,8 @@ const SCRIPT_REWRITES: readonly (readonly [string, string])[] = [
 	["(Join-Path ([Environment]::SystemDirectory) 'diskpart.exe')", "'diskpart.exe'"],
 	[CURRENT_SID, `'${STAND_IN_SID}'`],
 	["[System.IO.File]::GetAttributes(", "(Get-FakeAttributes "],
+	// The open that tells a file no other program holds open.
+	["[System.IO.File]::Open($img, 'Open', 'Read', 'None')", "(Open-FakeExclusive $img)"],
 	// The stand-in defines the Storage commands itself.
 	["Import-Module Storage", "$null = $null"],
 ];
