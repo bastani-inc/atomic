@@ -8,6 +8,7 @@ import type {
 	SqliteValue,
 } from "../database.js";
 import { dialectOf, type StorageDialect, type StorageTrigger } from "../dialect.js";
+import { StoragePayloadTooLargeError, StorageUnavailableError } from "../errors.js";
 import * as migrations from "../migrations.js";
 import { applyStorageMigrations, ensureStorageSchema, withShortSchemaLockWaits } from "../migrations.js";
 import { renderStorageIdentifiers, storageMigrationTable } from "../prefix.js";
@@ -105,6 +106,41 @@ const SEQ_MASK = SEQ_SPACE - 1;
 const MAX_SID = 8_388_607;
 const MAX_LITERALS_PER_SET = 8;
 const MAX_TERMS_PER_SET = 24;
+const MAX_QUERY_SHAPE_CAUSE_DEPTH = 8;
+const SQLITE_ERROR_CODE = 1;
+const SQLITE_QUERY_SHAPE_MESSAGE =
+	/\b(?:VIEWs and\/or subqueries nested too deep|Expression tree is too large|too many terms in (?:compound SELECT|ORDER BY|GROUP BY)|too many SQL variables|too many columns|parser stack overflow)\b|\bfts5:/i;
+const POSTGRES_QUERY_SHAPE_CODES = new Set(["54000", "54001", "54011", "54023"]);
+
+/**
+ * Whether `error`, or a cause of it, is a deterministic SQL query-shape or complexity rejection from a search
+ * prefilter (such as SQLite nesting/expression/FTS5 limits or PostgreSQL program-limit codes), rather than a
+ * storage outage, lock, corruption, or cancellation.
+ */
+export function isSearchQueryShapeError(error: unknown): boolean {
+	let current: unknown = error;
+	for (
+		let depth = 0;
+		depth < MAX_QUERY_SHAPE_CAUSE_DEPTH && typeof current === "object" && current !== null;
+		depth++
+	) {
+		if (current instanceof StoragePayloadTooLargeError) return true;
+		const { code, errcode, message, cause } = current as {
+			readonly code?: unknown;
+			readonly errcode?: unknown;
+			readonly message?: unknown;
+			readonly cause?: unknown;
+		};
+		if (typeof code === "string" && POSTGRES_QUERY_SHAPE_CODES.has(code)) return true;
+		if (typeof message === "string" && SQLITE_QUERY_SHAPE_MESSAGE.test(message)) {
+			if (typeof errcode === "number" && (errcode & 0xff) === SQLITE_ERROR_CODE) return true;
+			if (code === "SQLITE_ERROR" && typeof errcode !== "number") return true;
+			if (current instanceof StorageUnavailableError && /\(SQLite code 1\)/.test(message)) return true;
+		}
+		current = cause;
+	}
+	return false;
+}
 const INSERT_ROWS_PER_STATEMENT = 32;
 const MAX_LITERAL_CHARS = 200;
 /**
@@ -1637,8 +1673,14 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 		const sets = normalizeSets(anyOf);
 		const literals = [...new Set(sets.flat())];
 		const hits = literals.map((literal) => this.engine.sessionHits(this.tables, literal));
-		// A set left without a literal the index can look up gives no session the index can rule out.
-		if (sets.length === 0 || sets.length !== anyOf.length || hits.some((hit) => hit === undefined))
+		// A set left without a literal the index can look up, or more disjunction sets than the statement cap, gives
+		// no session the index can rule out.
+		if (
+			sets.length === 0 ||
+			sets.length !== anyOf.length ||
+			sets.length > MAX_TERMS_PER_SET ||
+			hits.some((hit) => hit === undefined)
+		)
 			return {
 				ctes: [],
 				covered,
@@ -1693,6 +1735,9 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 			params: [sessionId],
 		};
 		const sets = normalizeSets(anyOf);
+		// More disjunction sets than the statement cap, or an unindexable branch beside indexable ones, cannot drop a
+		// set without risking missed matches: fall back to a scan.
+		if (sets.length > MAX_TERMS_PER_SET || (sets.length > 0 && sets.length !== anyOf.length)) return undefined;
 		const cappedTo = Math.min(toSeq, SEQ_SPACE - 1);
 		const sqlFrom = Math.max(0, fromSeq);
 		// The index's rows, which appends to the session don't change: no wait for those in flight, which on a session
@@ -1713,46 +1758,51 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 			return mergeCandidateSeqs([], wholeSeqs, limit);
 		}
 		const firstWindow = this.engine.firstCandidatesWindow(this.tables, sessionId, sets, sqlFrom, cappedTo, limit);
-		const initial = await database.transaction<{
-			readonly state: SearchStateRow | undefined;
-			readonly rows: readonly SeqRow[];
-		}>(
-			async (tx) => {
-				const state = await tx.get<SearchStateRow>(stateStatement.sql, ...stateStatement.params);
-				if (!state) return { state, rows: [] };
-				const indexedSeq = Number(state.indexed_seq);
-				if (generation !== undefined && (state.generation !== generation || indexedSeq < toSeq)) {
-					return { state, rows: [] };
-				}
-				if (fromSeq > Math.min(cappedTo, indexedSeq)) return { state, rows: [] };
-				const rows = await tx.all<SeqRow>(firstWindow.sql, ...firstWindow.params);
-				return { state, rows };
-			},
-			{ readOnly: true, retryTransientFailures: true, leading: [stateStatement, firstWindow], leadingOnly: true },
-		);
-		signal?.throwIfAborted();
-		const { state } = initial;
-		if (!state) return generation !== undefined ? undefined : [];
-		const indexedSeq = Number(state.indexed_seq);
-		if (generation !== undefined && (state.generation !== generation || indexedSeq < toSeq)) {
-			return undefined;
+		try {
+			const initial = await database.transaction<{
+				readonly state: SearchStateRow | undefined;
+				readonly rows: readonly SeqRow[];
+			}>(
+				async (tx) => {
+					const state = await tx.get<SearchStateRow>(stateStatement.sql, ...stateStatement.params);
+					if (!state) return { state, rows: [] };
+					const indexedSeq = Number(state.indexed_seq);
+					if (generation !== undefined && (state.generation !== generation || indexedSeq < toSeq)) {
+						return { state, rows: [] };
+					}
+					if (fromSeq > Math.min(cappedTo, indexedSeq)) return { state, rows: [] };
+					const rows = await tx.all<SeqRow>(firstWindow.sql, ...firstWindow.params);
+					return { state, rows };
+				},
+				{ readOnly: true, retryTransientFailures: true, leading: [stateStatement, firstWindow], leadingOnly: true },
+			);
+			signal?.throwIfAborted();
+			const { state } = initial;
+			if (!state) return generation !== undefined ? undefined : [];
+			const indexedSeq = Number(state.indexed_seq);
+			if (generation !== undefined && (state.generation !== generation || indexedSeq < toSeq)) {
+				return undefined;
+			}
+			const through = Math.min(cappedTo, indexedSeq);
+			if (fromSeq > through) return [];
+			const engineSeqs = await this.engine.candidatesFromFirstWindow(
+				database,
+				this.tables,
+				Number(state.sid),
+				sets,
+				sqlFrom,
+				through,
+				limit,
+				initial.rows,
+				signal,
+			);
+			signal?.throwIfAborted();
+			const wholeSeqs = parseWholeSeqs(state.whole_seqs).filter((seq) => seq >= fromSeq && seq <= through);
+			return mergeCandidateSeqs(engineSeqs, wholeSeqs, limit);
+		} catch (error) {
+			if (!signal?.aborted && isSearchQueryShapeError(error)) return undefined;
+			throw error;
 		}
-		const through = Math.min(cappedTo, indexedSeq);
-		if (fromSeq > through) return [];
-		const engineSeqs = await this.engine.candidatesFromFirstWindow(
-			database,
-			this.tables,
-			Number(state.sid),
-			sets,
-			sqlFrom,
-			through,
-			limit,
-			initial.rows,
-			signal,
-		);
-		signal?.throwIfAborted();
-		const wholeSeqs = parseWholeSeqs(state.whole_seqs).filter((seq) => seq >= fromSeq && seq <= through);
-		return mergeCandidateSeqs(engineSeqs, wholeSeqs, limit);
 	}
 }
 
