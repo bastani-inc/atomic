@@ -1006,6 +1006,36 @@ describe("fetching the base a host expects", () => {
 	);
 
 	test.skipIf(!canPlaceFetchedBase)(
+		"refuses a base cache folder that is a link to a folder that isn't there, before it makes or downloads anything",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
+			const { base, store } = await published(sandbox);
+			const root = realpathSync(sandbox.root);
+			const target = join(root, "cache-target");
+			const baseCacheDir = join(root, "cache-link");
+			symlinkSync(target, baseCacheDir);
+			// Spelled through the link's target, the output is where the cache would keep this base once the link resolves.
+			const output = cachedBaseImagePath(baseCacheDirForStore(target, store.url), base.rawSha256, base.imageFormat);
+			await assert.rejects(
+				fetchSnapshotBase({
+					snapshots: { storage: sandbox.storeUrl, baseCacheDir },
+					agentDir: sandbox.agentDir,
+					env: {},
+					output,
+					expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+				}),
+				(error) =>
+					isSnapshotError(error) &&
+					error.code === "invalid-setting" &&
+					error.retryable === false &&
+					error.message ===
+						`The base cache folder "${baseCacheDir}" leads through "${baseCacheDir}", a link to "${target}", which doesn't exist, so Atomic can't tell whether an output is in the base cache. Create "${target}", or set snapshots.baseCacheDir to a folder that exists.`,
+			);
+			assert.equal(existsSync(target), false);
+		},
+	);
+
+	test.skipIf(!canPlaceFetchedBase)(
 		"a socket at the output, there from the start or put there while a fetch downloads, is refused and kept",
 		async () => {
 			const sandbox = createSnapshotSandbox("atomic-host-fetch-");

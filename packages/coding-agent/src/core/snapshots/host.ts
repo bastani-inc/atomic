@@ -17,6 +17,7 @@ import {
 	mkdir,
 	mkdtemp,
 	open,
+	readlink,
 	realpath,
 	rm,
 	stat,
@@ -304,7 +305,7 @@ export async function fetchSnapshotBase(
 				retryable: false,
 			});
 		}
-		const placed = await ownerOnlyOutputPath(output, await realPathAsFarAsItExists(config.baseCacheDir));
+		const placed = await ownerOnlyOutputPath(output, await realBaseCacheDir(config.baseCacheDir));
 		if (await holdsExactReadOnlyBase(placed, base, options.signal)) {
 			return { base, path: placed, cacheHit: true, alreadyPresent: true };
 		}
@@ -322,17 +323,30 @@ export async function fetchSnapshotBase(
 }
 
 /**
- * `path` with the links in the part of it that exists resolved: the real path of its longest existing prefix, then the
- * rest as given.
+ * The base cache folder with the links in the part of it that exists resolved: the real path of its longest existing
+ * prefix, then the rest as given. Refuses a link on the way to something that doesn't exist: making a folder could
+ * bring it to life and move the base cache somewhere this path doesn't show.
  */
-async function realPathAsFarAsItExists(path: string): Promise<string> {
+async function realBaseCacheDir(baseCacheDir: string): Promise<string> {
 	const rest: string[] = [];
-	for (let at = resolve(path); ; at = dirname(at)) {
+	for (let at = resolve(baseCacheDir); ; at = dirname(at)) {
 		try {
 			return join(await realpath(at), ...rest);
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			if ((code !== "ENOENT" && code !== "ENOTDIR") || dirname(at) === at) throw error;
+			const target = await readlink(at).catch(() => undefined);
+			if (target !== undefined) {
+				const missing = resolve(dirname(at), target);
+				throw new SnapshotError({
+					code: "invalid-setting",
+					message:
+						`The base cache folder "${baseCacheDir}" leads through "${at}", a link to "${missing}", which doesn't exist, ` +
+						`so Atomic can't tell whether an output is in the base cache. Create "${missing}", or set ` +
+						"snapshots.baseCacheDir to a folder that exists.",
+					retryable: false,
+				});
+			}
 			rest.unshift(basename(at));
 		}
 	}
@@ -426,7 +440,7 @@ function assertOnlyOwnerRenamesIn(
  * once that folder and each folder above it are known to let no one but this user or root rename entries in them.
  * Missing folders are made one at a time, each inside a folder that passed that check, and are checked in turn. Every
  * later step uses the path returned here, so no link along the given spelling can redirect it. An output that leads
- * into `baseCacheDir` (as far as it exists, with links resolved) is refused before any folder is made. Other systems
+ * into `baseCacheDir` (resolved by `realBaseCacheDir`) is refused before any folder is made. Other systems
  * refuse: their ACLs can grant renames that a folder's mode doesn't show.
  */
 async function ownerOnlyOutputPath(output: string, baseCacheDir: string): Promise<string> {
