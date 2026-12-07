@@ -41,6 +41,11 @@ on:
         required: true
         default: 50
         type: number
+      profile:
+        description: Also stacks, and log each Atomic process's most-sampled frames every 5 s (Atomic that supports it)
+        required: false
+        default: false
+        type: boolean
       stacks:
         description: Also sample each stall's stack with Atomic's CPU profiler (slows Atomic a little)
         required: false
@@ -316,6 +321,7 @@ jobs:
           CONTEXT_WINDOW: ${{ inputs.context_window || 65536 }}
           BLOCK_MS: ${{ inputs.block_ms || 50 }}
           STACKS: ${{ inputs.stacks && '--stacks' || '' }}
+          PROFILE: ${{ inputs.profile && '--profile' || '' }}
           BIN: ${{ steps.unpack.outputs.bin || steps.unpack-windows.outputs.bin }}
           HEAP_HISTORY: ${{ github.event_name == 'schedule' && format('{0}/delivery-smoke-heap-history.jsonl', runner.temp) || '' }}
         run: |
@@ -323,6 +329,7 @@ jobs:
           if [ -n "$HEAP_HISTORY" ]; then history=(--heap-history "$HEAP_HISTORY"); fi
           stacks=()
           if [ "$STACKS" = "--stacks" ]; then stacks=(--stacks); fi
+          if [ "$PROFILE" = "--profile" ]; then stacks+=(--profile); fi
           bun run scripts/perf/delivery-smoke/smoke.ts --bin "$BIN" \
             --out "$RUNNER_TEMP/delivery-smoke-out" --children "$CHILDREN" --minutes "$MINUTES" \
             --context-window "$CONTEXT_WINDOW" --block-ms "$BLOCK_MS" "${history[@]}" "${stacks[@]}"
