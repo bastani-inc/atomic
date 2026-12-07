@@ -5403,26 +5403,34 @@ export function holdersOutside(holders: readonly string[], pids: readonly number
 	});
 }
 
+/** A listed process: its parent, and on Windows when it started (100-ns ticks), when the listing says. */
+interface ListedProcess {
+	readonly parent: number;
+	readonly started?: number;
+}
+
 /** Every process's parent, from one listing of the process table (empty when it can't be read). */
-async function readParentProcessIds(): Promise<Map<number, number>> {
-	const parentOf = new Map<number, number>();
+async function readParentProcessIds(): Promise<Map<number, ListedProcess>> {
+	const listedProcesses = new Map<number, ListedProcess>();
 	const listed =
 		process.platform === "win32"
 			? await runCommandAsync("powershell.exe", [
 					"-NoProfile",
 					"-NonInteractive",
 					"-Command",
-					'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }',
+					'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $(if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().Ticks })" }',
 				]).catch(() => undefined)
 			: // An absolute path first: a session can run with a PATH that doesn't list /bin.
 				await runCommandAsync("/bin/ps", ["-A", "-o", "pid=,ppid="])
 					.catch(() => runCommandAsync("ps", ["-A", "-o", "pid=,ppid="]))
 					.catch(() => undefined);
 	for (const line of listed?.stdout.split(/\r?\n/u) ?? []) {
-		const [pid, parent] = line.trim().split(/\s+/u).map(Number);
-		if (Number.isInteger(pid) && Number.isInteger(parent)) parentOf.set(pid!, parent!);
+		const [pid, parent, started] = line.trim().split(/\s+/u).map(Number);
+		if (Number.isInteger(pid) && Number.isInteger(parent)) {
+			listedProcesses.set(pid!, { parent: parent!, ...(Number.isFinite(started) ? { started } : {}) });
+		}
 	}
-	return parentOf;
+	return listedProcesses;
 }
 
 /** The processes that started this one, nearest first: its parent, that one's parent, and so on (at most 32). */
@@ -5430,10 +5438,22 @@ export async function ancestorProcessIds(): Promise<number[]> {
 	return ancestorsIn(await readParentProcessIds());
 }
 
-function ancestorsIn(parentOf: ReadonlyMap<number, number>): number[] {
+function ancestorsIn(listed: ReadonlyMap<number, ListedProcess>): number[] {
+	// Without a listing, only the parent the operating system gave this process is known.
+	if (listed.size === 0) return process.ppid > 1 ? [process.ppid] : [];
 	const ids: number[] = [];
-	for (let pid = process.ppid; pid > 1 && !ids.includes(pid) && ids.length < 32; pid = parentOf.get(pid) ?? 0) {
+	let child = process.pid;
+	for (let pid = process.ppid; pid > 1 && !ids.includes(pid) && ids.length < 32; pid = listed.get(pid)?.parent ?? 0) {
+		// Windows keeps the ID of a process's parent after that parent exits, and gives the ID to later processes: a
+		// listed parent that started after its child, or whose start isn't listed, is not known to have started it, and
+		// the walk stops before it.
+		if (process.platform === "win32") {
+			const childStarted = listed.get(child)?.started;
+			const parentStarted = listed.get(pid)?.started;
+			if (childStarted === undefined || parentStarted === undefined || parentStarted > childStarted) break;
+		}
 		ids.push(pid);
+		child = pid;
 	}
 	return ids;
 }
