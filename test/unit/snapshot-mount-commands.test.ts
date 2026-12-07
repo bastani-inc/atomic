@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
+import { processStartTokenAsync } from "../../packages/coding-agent/src/core/process-start-token.js";
 import {
 	readWindowsAttachment,
 	windowsRefuseNewEntriesScript,
@@ -106,6 +107,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 });
 
 const tempDirs: string[] = [];
+const cleanupsAfter: (() => void)[] = [];
 let fakeBin = "";
 let savedPath: string | undefined;
 
@@ -159,6 +161,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	while (cleanupsAfter.length > 0) cleanupsAfter.pop()!();
 	vi.restoreAllMocks();
 	if (savedPath !== undefined) process.env.PATH = savedPath;
 	savedPath = undefined;
@@ -896,6 +899,174 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 			controller.mount({ imagePath, mountPoint: join(dir, "m"), format: "vhdx-ntfs" }),
 			snapshotErrorWith("io", `Failed to mount VHDX "${imagePath}" at "${join(dir, "m")}": exit 5`),
 		);
+	});
+
+	describe("shadow copies a save left behind", () => {
+		const firstId = "{11111111-2222-3333-4444-555555555555}";
+		const secondId = "{66666666-7777-8888-9999-AAAAAAAAAAAA}";
+		const thirdId = "{BBBBBBBB-CCCC-DDDD-EEEE-FFFFFFFFFFFF}";
+		/** The shadow copy ids the cleanup scripts this test ran named. */
+		const cleaned = () =>
+			calls()
+				.filter((c) => c[0] === "powershell.exe" && c[6]!.includes("$_.ID -eq $id"))
+				.map((c) => /\$id = '([^']*)'/u.exec(c[6]!)?.[1]);
+		/** The answers to the cleanup calls (code 0), then the shadow copy of this save: not possible (code 4). */
+		const answer = (stdout: string, cleanups: number) => {
+			respond("powershell.exe", { stdout });
+			writeFileSync(join(fakeBin, "powershell.exe.codeseq"), `${"0\n".repeat(cleanups)}4\n`);
+		};
+		const record = (dir: string, name: string, fields: unknown) =>
+			writeFileSync(join(dir, name), typeof fields === "string" ? fields : JSON.stringify(fields));
+		/** A process id no process has any more, and one a running process has, with its start. */
+		const processes = async () => {
+			const ended = spawnSync(process.execPath, ["-e", "0"]).pid;
+			const running = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+			cleanupsAfter.push(() => running.kill());
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			const started = await processStartTokenAsync(running.pid!);
+			assert.ok(started, "the test can read a running process's start");
+			return { ended, running: { pid: running.pid!, started } };
+		};
+
+		test("a save deletes only what a save proven over recorded, and keeps every record it can't be sure of", async () => {
+			assert.equal(await fakesAnswer(), true);
+			const dir = makeTempDir();
+			const controller = createDefaultMountController("win32");
+			const imagePath = join(dir, "image.vhdx");
+			const { ended, running } = await processes();
+			const own = await processStartTokenAsync(process.pid);
+			// Over: its process ended, or another process has its id now.
+			record(dir, ".image.vhdx.shadow.1-a.json", { pid: ended, started: "1:ended", shadowId: firstId });
+			record(dir, ".image.vhdx.shadow.2-b.json", {
+				pid: running.pid,
+				started: `${running.started}x`,
+				shadowId: thirdId,
+			});
+			record(dir, ".image.vhdx.shadow.3-c.json", { pid: ended, started: "1:ended" });
+			// Not proven over: its process runs (this one too), or the record doesn't say which process made it.
+			record(dir, ".image.vhdx.shadow.4-d.json", { pid: running.pid, started: running.started, shadowId: secondId });
+			record(dir, ".image.vhdx.shadow.5-e.json", { pid: process.pid, started: own, shadowId: secondId });
+			record(dir, ".image.vhdx.shadow.6-f.json", { pid: ended, shadowId: secondId });
+			record(dir, ".image.vhdx.shadow.7-g.json", "{ not json");
+			record(dir, ".image.vhdx.shadow.8-h.json", { pid: ended, started: "1:ended", shadowId: "C:\\not-an-id" });
+			record(dir, ".other.vhdx.shadow.9-i.json", { pid: ended, started: "1:ended", shadowId: firstId });
+			answer("DELETED\n", 2);
+
+			await assert.rejects(
+				controller.checkpoint!({ imagePath, mountPoint: join(dir, "m"), format: "vhdx-ntfs" } as never),
+				snapshotErrorWith("no-quick-copy", /.*/u),
+			);
+			assert.deepEqual(cleaned().sort(), [firstId, thirdId].sort());
+			assert.deepEqual(readdirSync(dir).sort(), [
+				".image.vhdx.shadow.4-d.json",
+				".image.vhdx.shadow.5-e.json",
+				".image.vhdx.shadow.6-f.json",
+				".image.vhdx.shadow.7-g.json",
+				".image.vhdx.shadow.8-h.json",
+				".other.vhdx.shadow.9-i.json",
+			]);
+		});
+
+		test("a detach the folder didn't refuse new files through sets the refusal again before it deletes leftover shadow copies", async () => {
+			assert.equal(await fakesAnswer(), true);
+			const dir = makeTempDir();
+			const controller = createDefaultMountController("win32");
+			const { ended } = await processes();
+			record(dir, ".image.vhdx.shadow.1-a.json", { pid: ended, started: "1:ended", shadowId: firstId });
+			// The refusal before the detach doesn't take, so the folder is left taking new files until it is set again.
+			respond("powershell.exe", { stdout: "NOT_DENIED\ticacls exited 5: Access is denied.\n" });
+			await controller.unmount({
+				imagePath: join(dir, "image.vhdx"),
+				mountPoint: join(dir, "m"),
+				format: "vhdx-ntfs",
+			});
+			const steps = calls()
+				.filter((c) => c[0] === "powershell.exe")
+				.map((c) =>
+					c[6]!.includes("'*S-1-1-0:(OI)(CI)(WD,AD)'")
+						? "refuse"
+						: c[6]!.includes("$_.ID -eq $id")
+							? "cleanup"
+							: "other",
+				);
+			assert.deepEqual(steps, ["refuse", "other", "refuse", "cleanup"]);
+		});
+
+		test("a record stays when its shadow copy isn't one a save makes of the image's volume", async () => {
+			assert.equal(await fakesAnswer(), true);
+			const dir = makeTempDir();
+			const controller = createDefaultMountController("win32");
+			const { ended } = await processes();
+			record(dir, ".image.vhdx.shadow.1-a.json", { pid: ended, started: "1:ended", shadowId: firstId });
+			answer("KEPT\n", 1);
+			await assert.rejects(
+				controller.checkpoint!({
+					imagePath: join(dir, "image.vhdx"),
+					mountPoint: join(dir, "m"),
+					format: "vhdx-ntfs",
+				} as never),
+				snapshotErrorWith("no-quick-copy", /.*/u),
+			);
+			assert.deepEqual(cleaned(), [firstId]);
+			assert.deepEqual(readdirSync(dir), [".image.vhdx.shadow.1-a.json"]);
+		});
+
+		test("a shadow copy is handed out only for the image file itself, never through a link", async () => {
+			assert.equal(await fakesAnswer(), true);
+			const dir = makeTempDir();
+			const controller = createDefaultMountController("win32");
+			answer("UNAVAILABLE\tC:\\images\\wt.vhdx is a link\n", 0);
+			await assert.rejects(
+				controller.checkpoint!({
+					imagePath: join(dir, "image.vhdx"),
+					mountPoint: join(dir, "m"),
+					format: "vhdx-ntfs",
+				} as never),
+				snapshotErrorWith("no-quick-copy", /C:\\images\\wt\.vhdx is a link/u),
+			);
+			const script = calls()
+				.filter((c) => c[0] === "powershell.exe")
+				.at(-1)![6]!;
+			const linkChecks = script.match(/-band \[System\.IO\.FileAttributes\]::ReparsePoint/gu) ?? [];
+			assert.ok(script.includes("$leaf = Get-Item -LiteralPath $full -Force"), "the image itself is looked at");
+			assert.ok(
+				script.includes("([System.IO.File]::GetAttributes($copy) -band [System.IO.FileAttributes]::ReparsePoint)"),
+				"so is the image in the shadow copy",
+			);
+			assert.ok(
+				script.includes(
+					"$walk = $walk + '\\' + $part; if ([System.IO.File]::GetAttributes($walk) -band [System.IO.FileAttributes]::ReparsePoint)",
+				),
+				"and every folder down to the image inside the shadow copy, which may differ from the live one",
+			);
+			assert.equal(
+				linkChecks.length,
+				4,
+				"the folders down to the image, the image, the folders in the copy, and the image in the copy",
+			);
+		});
+
+		test("a save records itself, by its process and that process's start, before Windows makes its shadow copy", async () => {
+			assert.equal(await fakesAnswer(), true);
+			const dir = makeTempDir();
+			const controller = createDefaultMountController("win32");
+			answer("UNAVAILABLE\tthe Volume Shadow Copy service is disabled\n", 0);
+			const own = await processStartTokenAsync(process.pid);
+			await assert.rejects(
+				controller.checkpoint!({
+					imagePath: join(dir, "image.vhdx"),
+					mountPoint: join(dir, "m"),
+					format: "vhdx-ntfs",
+				} as never),
+				snapshotErrorWith("no-quick-copy", /the Volume Shadow Copy service is disabled/u),
+			);
+			const script = calls()
+				.filter((c) => c[0] === "powershell.exe")
+				.at(-1)![6]!;
+			const written = /WriteAllText\('[^']*', \('([^']*)' \+ \$created\.ShadowID/u.exec(script)?.[1];
+			assert.equal(written, `${JSON.stringify({ pid: process.pid, started: own }).slice(0, -1)},"shadowId":"`);
+			assert.deepEqual(readdirSync(dir), [], "a save that couldn't make a shadow copy leaves no record");
+		});
 	});
 
 	test("marks a refusal to detach that names no program, and not one that names them", async () => {
