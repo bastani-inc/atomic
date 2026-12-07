@@ -219,7 +219,7 @@ type PrewarmHandoffState =
 
 interface PrewarmHandoffMonitor {
 	readonly drain: () => PrewarmHandoffState;
-	readonly waitUntilSettled: (timeoutMs: number) => Promise<PrewarmHandoffState>;
+	readonly waitUntilSettled: (timeoutMs: number, signal?: AbortSignal) => Promise<PrewarmHandoffState>;
 	readonly cleanup: () => void;
 }
 
@@ -246,8 +246,10 @@ function attachPrewarmReadyReader(
 		detached = true;
 		stdout.off("readable", onReadable);
 		stdout.off("end", onEnd);
+		stdout.off("close", onEnd);
 		stdout.off("error", onError);
 		child.off("exit", onExit);
+		child.off("error", onError);
 	};
 
 	const cleanup = (): void => {
@@ -323,19 +325,29 @@ function attachPrewarmReadyReader(
 		cleanup();
 	};
 
-	const waitUntilSettled = (timeoutMs: number): Promise<PrewarmHandoffState> => {
+	const waitUntilSettled = (timeoutMs: number, signal?: AbortSignal): Promise<PrewarmHandoffState> => {
 		const current = readAvailable();
-		if (current.status !== "pending" || timeoutMs <= 0) return Promise.resolve(current);
+		if (current.status !== "pending" || timeoutMs <= 0 || signal?.aborted) return Promise.resolve(current);
 		return new Promise((resolve) => {
 			let settled = false;
+			let afterPoll: ReturnType<typeof setImmediate> | undefined;
 			const finish = () => {
 				if (settled) return;
 				settled = true;
 				timer.clear();
+				if (afterPoll !== undefined) clearImmediate(afterPoll);
+				signal?.removeEventListener("abort", finish);
 				waiters.delete(finish);
 				resolve(state);
 			};
-			const timer = setLongTimeout(finish, timeoutMs);
+			signal?.addEventListener("abort", finish, { once: true });
+			// A host still busy when the wait runs out, as one evaluating its modules is, runs this timer before it has read
+			// the child's stdout (Node runs expired timers ahead of I/O), and the readiness line may be waiting there. Settle
+			// after the next I/O poll, so a line that arrived before the host looked is counted. The immediate stays
+			// referenced: an unreferenced one lets that poll block until some other event arrives.
+			const timer = setLongTimeout(() => {
+				afterPoll = setImmediate(finish);
+			}, timeoutMs);
 			timer.unref?.();
 			waiters.add(finish);
 		});
@@ -344,8 +356,10 @@ function attachPrewarmReadyReader(
 	// Pull-mode reads: once the ready line is consumed and these listeners detach, stdout stays clean for RpcClient.
 	stdout.on("readable", onReadable);
 	stdout.on("end", onEnd);
+	stdout.on("close", onEnd);
 	stdout.on("error", onError);
 	child.once("exit", onExit);
+	child.once("error", onError);
 	return { drain: readAvailable, waitUntilSettled, cleanup };
 }
 
@@ -535,18 +549,35 @@ function applyPrewarmedEngineEnv(env: Readonly<Record<string, string | null>> | 
 	}
 }
 
+/** A prewarmed child that was still running and had not announced itself when its host stopped waiting for it. */
+export interface PrewarmWaitTimeout {
+	readonly pid: number;
+	readonly waitedMs: number;
+}
+
 /**
- * Wait briefly for an already-spawned prewarmed child to finish emitting its `prewarm_ready` announcement before
- * `adoptPrewarmedEngine()` runs. Returns immediately with no timer when no prewarm is active or when the child has
- * already announced (the normal case); bounded so an older release that never announces is discarded without stalling.
+ * Wait for an already-spawned prewarmed child to announce itself with its `prewarm_ready` line before
+ * `adoptPrewarmedEngine()` runs. The child started before this host began waiting, so it is nearly always ready before
+ * a fresh engine would be: the wait ends as soon as the child announces, exits, fails or closes its stdout, and returns
+ * at once with no timer when no prewarm is active or the child already announced (the normal case). Only a child that
+ * stays running and silent, such as an older release that never announces, is waited for up to `timeoutMs`; the host
+ * then discards it and starts a fresh engine, and this returns how long it waited. `signal` ends the wait at once, for
+ * a start that is abandoned; this then returns nothing. A line that reached this process's
+ * pipe by the end of the wait counts, even when this process was too busy to read it before the wait ran out.
  */
-export async function waitForPrewarmedEngineReady(timeoutMs = 200): Promise<void> {
+export async function waitForPrewarmedEngineReady(
+	timeoutMs: number,
+	signal?: AbortSignal,
+): Promise<PrewarmWaitTimeout | undefined> {
 	const prewarm = prewarmState[PREWARM_KEY];
-	if (!prewarm?.handoff) return;
+	if (!prewarm?.handoff) return undefined;
 	const { child } = prewarm;
 	const alive = child.pid !== undefined && child.exitCode === null && child.signalCode === null && !child.killed;
-	if (!alive) return;
-	await prewarm.handoff.waitUntilSettled(timeoutMs);
+	if (!alive) return undefined;
+	const startedAt = performance.now();
+	const settled = await prewarm.handoff.waitUntilSettled(timeoutMs, signal);
+	if (settled.status !== "pending" || child.pid === undefined || signal?.aborted) return undefined;
+	return { pid: child.pid, waitedMs: Math.round(performance.now() - startedAt) };
 }
 
 /**
