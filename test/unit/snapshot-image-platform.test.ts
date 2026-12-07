@@ -125,8 +125,8 @@ describe("platform image formats", () => {
 		const noCopy = `Turn-end snapshots are off for this worktree: the folder that holds its disk image (/img, ext4) can't make a quick copy, so a save would pause the worktree until the whole diff finished. Snapshots are saved when the session sleeps or closes. For snapshots at every turn end, ${fix}.`;
 		const noClone =
 			"Turn-end snapshots are off for this worktree: the folder that holds its disk image (/img, hfs) can't clone files, so a save would have to detach the worktree. Snapshots are saved when the session sleeps or closes. For snapshots at every turn end, set snapshots.imageDir to a folder on an APFS volume, such as the startup disk.";
-		const detachWindows =
-			"Turn-end snapshots are off on Windows: saving needs the worktree image detached, so snapshots are saved when the session ends or when you run `atomic snapshots save`.";
+		const windowsUnchecked =
+			"Turn-end snapshots are off: Atomic couldn't check whether Windows can make a shadow copy of this worktree's disk image, which needs Atomic running elevated, the Volume Shadow Copy service on, and the image on a local NTFS, ReFS or Dev Drive volume with a drive letter. Snapshots are saved when the session ends or when you run `atomic snapshots save`.";
 		const hostCannot =
 			"Turn-end snapshots are off: the host's mount controller can't copy or pause the worktree image while it is mounted, so snapshots are saved when the session ends or when you run `atomic snapshots save`.";
 
@@ -153,8 +153,16 @@ describe("platform image formats", () => {
 			supported: false,
 			note: hostCannot,
 		});
-		assert.deepEqual(supportsTurnEndSnapshots("win32"), { supported: false, note: detachWindows });
-		assert.deepEqual(supportsTurnEndSnapshots("win32", undefined, quick), { supported: false, note: detachWindows });
+		assert.deepEqual(supportsTurnEndSnapshots("win32"), { supported: false, note: windowsUnchecked });
+		assert.deepEqual(supportsTurnEndSnapshots("win32", undefined, quick), {
+			supported: false,
+			note: windowsUnchecked,
+		});
+		assert.deepEqual(supportsTurnEndSnapshots("win32", undefined, undefined, "\\\\.\\pipe\\helper"), {
+			supported: false,
+			note: "Turn-end snapshots are off on Windows with a mount helper (snapshots.mountHelper): snapshots are saved when the session ends or when you run `atomic snapshots save`.",
+		});
+		assert.deepEqual(supportsTurnEndSnapshots("win32", base), { supported: false, note: hostCannot });
 		assert.deepEqual(supportsTurnEndSnapshots("darwin", undefined, quick), { supported: true });
 		assert.deepEqual(supportsTurnEndSnapshots("darwin"), { supported: false, note: unknown });
 		assert.deepEqual(
@@ -1245,6 +1253,53 @@ describe("quiescing an image for a save", () => {
 			elsewhere.map((c) => c[0]),
 			["checkpoint"],
 		);
+	});
+
+	test("a macOS save checks again, right before it detaches, that the folder shows the worktree's image", async () => {
+		const { context: elsewhereContext } = setup();
+		const context: SnapshotCheckpointContext = { ...elsewhereContext, format: "apfs-sparseimage" };
+		const darwin = createDefaultMountController("darwin");
+		// No volume (a worktree already detached) and the worktree's own image pass; another volume is refused.
+		darwin.mountedImagePath = async () => undefined;
+		await darwin.verifyMountIdentity!(context);
+		darwin.mountedImagePath = async () => realpathSync(context.imagePath);
+		await darwin.verifyMountIdentity!(context);
+		darwin.mountedImagePath = async () => "/images/another.sparseimage";
+		const otherVolume = (error: unknown) =>
+			isSnapshotError(error) &&
+			error.code === "mount-mismatch" &&
+			error.message.includes("shows another volume (/images/another.sparseimage), not this worktree's image \"");
+		await assert.rejects(darwin.verifyMountIdentity!(context), otherVolume);
+
+		// The folder showed another volume by the time a session-end save fell back to detaching after a failed clone:
+		// nothing is detached.
+		const calls: string[] = [];
+		const controller: SnapshotMountController = {
+			async mount() {
+				calls.push("mount");
+			},
+			async unmount() {
+				calls.push("unmount");
+			},
+			async checkpoint() {
+				calls.push("checkpoint");
+				throw new Error("clone failed");
+			},
+			async verifyMountIdentity(mountContext) {
+				calls.push("verify");
+				await darwin.verifyMountIdentity!(mountContext);
+			},
+		};
+		await assert.rejects(
+			withQuiescedImage(
+				controller,
+				context,
+				{ releaseMount: false, keepMountedAfterSave: true, allowDetach: true },
+				async () => 0,
+			),
+			otherVolume,
+		);
+		assert.deepEqual(calls, ["checkpoint", "verify"]);
 	});
 
 	test("a session-end save that has to detach after a failed clone says why when the detach is refused", async () => {

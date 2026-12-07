@@ -326,7 +326,8 @@ export function noQuickCopyError(
  * - a host `mountController` with `checkpoint`, or a mount helper, makes that copy itself;
  * - the built-in Linux and macOS controllers, or a host controller with only `freeze`/`thaw`, need the
  *   image folder to make a quick copy (reflink on Linux, a clone on macOS), so pass the folder's `quickCopy` probe;
- * - Windows has to detach the image to save it, so turn-end snapshots are off.
+ * - on Windows, the built-in controller copies the mounted image through a shadow copy, which `turnEndSupportForWorktree`
+ *   checks for each worktree; without that check, turn-end snapshots are off.
  */
 export function supportsTurnEndSnapshots(
 	os: NodeJS.Platform = process.platform,
@@ -359,10 +360,12 @@ export function supportsTurnEndSnapshots(
 				`For snapshots at every turn end, ${quickCopyFix(os)}.`,
 		};
 	}
-	if (os === "win32") {
+	if (os === "win32" && !controller) {
 		return {
 			supported: false,
-			note: "Turn-end snapshots are off on Windows: saving needs the worktree image detached, so snapshots are saved when the session ends or when you run `atomic snapshots save`.",
+			note: mountHelper
+				? "Turn-end snapshots are off on Windows with a mount helper (snapshots.mountHelper): snapshots are saved when the session ends or when you run `atomic snapshots save`."
+				: "Turn-end snapshots are off: Atomic couldn't check whether Windows can make a shadow copy of this worktree's disk image, which needs Atomic running elevated, the Volume Shadow Copy service on, and the image on a local NTFS, ReFS or Dev Drive volume with a drive letter. Snapshots are saved when the session ends or when you run `atomic snapshots save`.",
 		};
 	}
 	if (os === "darwin" && !controller && mountHelper) {
@@ -4517,6 +4520,23 @@ function createMacOsMountController(): SnapshotMountController {
 
 		async isMounted(mountPoint: string): Promise<boolean> {
 			return (await this.mountedImagePath!(mountPoint)) !== undefined;
+		},
+
+		async verifyMountIdentity({ imagePath, mountPoint }: SnapshotMountContext): Promise<void> {
+			// Checked right before a save detaches the worktree: a folder that shows another volume than this worktree's
+			// image is never detached, however long ago the save last checked it. One that shows no volume (a worktree
+			// already detached) is left to the save.
+			const shown = await this.mountedImagePath!(mountPoint);
+			if (shown === undefined) return;
+			const expected = await realpath(imagePath).catch(() => resolve(imagePath));
+			if (shown === expected) return;
+			throw new SnapshotError({
+				code: "mount-mismatch",
+				message:
+					`The folder "${mountPoint}" shows another volume (${shown}), not this worktree's image "${imagePath}". ` +
+					`Atomic didn't detach or save anything there. Check that volume for edits made in the folder, detach it (hdiutil detach ${quoteShellWord(mountPoint)}), and try again.`,
+				retryable: false,
+			});
 		},
 
 		async mountedImagePath(mountPoint: string): Promise<string | undefined> {
