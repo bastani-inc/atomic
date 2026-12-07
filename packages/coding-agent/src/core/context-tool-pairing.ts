@@ -131,9 +131,27 @@ export function uniquifyToolCallIds<TMessage extends AgentMessage>(messages: TMe
 	return state.changed ? uniquified : messages;
 }
 
+/**
+ * The tool call ids taken so far, in the order they were first taken, so they can go back to what they were at an
+ * earlier point: a conversation takes ids as it grows, and copying all of them to keep that point grew with it.
+ */
+export class TakenToolCallIds extends Set<string> {
+	private readonly order: string[] = [];
+
+	override add(id: string): this {
+		if (!this.has(id)) this.order.push(id);
+		return super.add(id);
+	}
+
+	/** Leave only the first `count` ids taken. */
+	keepFirst(count: number): void {
+		while (this.order.length > count) this.delete(this.order.pop()!);
+	}
+}
+
 /** What {@link uniquifyToolCallIds} knows after some messages: the ids taken, the latest turn's renames and its number. */
 export interface UniquifyState {
-	readonly used: Set<string>;
+	readonly used: TakenToolCallIds;
 	/** Each renamed id of the latest assistant message, by original id, in call order; its results take them in turn. */
 	renamed: Map<string, string[]> | undefined;
 	turn: number;
@@ -142,17 +160,30 @@ export interface UniquifyState {
 }
 
 export function newUniquifyState(): UniquifyState {
-	return { used: new Set(), renamed: undefined, turn: 0, changed: false };
+	return { used: new TakenToolCallIds(), renamed: undefined, turn: 0, changed: false };
 }
 
-/** A copy of `state` that later messages can advance without changing `state`. */
-export function copyUniquifyState(state: UniquifyState): UniquifyState {
-	return {
-		used: new Set(state.used),
-		renamed: state.renamed && new Map([...state.renamed].map(([original, ids]) => [original, [...ids]])),
-		turn: state.turn,
-		changed: state.changed,
-	};
+/**
+ * `state` at this point, sharing its taken ids, which `state` goes on taking: {@link resumeUniquifyState} takes those
+ * back. The point can be resumed while `state` is no longer advanced, as a pairing resumes the previous call's.
+ */
+export interface UniquifyPoint {
+	readonly state: UniquifyState;
+	readonly taken: number;
+}
+
+export function markUniquifyState(state: UniquifyState): UniquifyPoint {
+	return { state: { ...state, renamed: copyRenamed(state.renamed) }, taken: state.used.size };
+}
+
+/** The state `point` marked, to advance from there; the ids taken since are given back. */
+export function resumeUniquifyState(point: UniquifyPoint): UniquifyState {
+	point.state.used.keepFirst(point.taken);
+	return { ...point.state, renamed: copyRenamed(point.state.renamed) };
+}
+
+function copyRenamed(renamed: Map<string, string[]> | undefined): Map<string, string[]> | undefined {
+	return renamed && new Map([...renamed].map(([original, ids]) => [original, [...ids]]));
 }
 
 /** `message` as {@link uniquifyToolCallIds} returns it after the messages `state` has seen; advances `state`. */

@@ -8,8 +8,10 @@
 import type { AgentMessage } from "@bastani/atomic-agent-core";
 import type { ImageContent, Message, TextContent, ToolResultMessage } from "@bastani/atomic-ai/compat";
 import {
-	copyUniquifyState,
+	markUniquifyState,
 	newUniquifyState,
+	resumeUniquifyState,
+	type UniquifyPoint,
 	type UniquifyState,
 	uniquifyNext,
 	uniquifyToolCallIds,
@@ -478,9 +480,9 @@ function newRepairState(): RepairState {
 	};
 }
 
-function copyRepairState(state: RepairState): RepairState {
+/** What {@link RepairState} holds besides its ids, copied: the latest tool batch's calls and answers. */
+function copyRepairBatch(state: Omit<RepairState, "ids">): Omit<RepairState, "ids"> {
 	return {
-		ids: copyUniquifyState(state.ids),
 		allowedToolCallIds: state.allowedToolCallIds && new Set(state.allowedToolCallIds),
 		answeredToolCallIds: state.answeredToolCallIds && new Set(state.answeredToolCallIds),
 		pendingToolCalls: [...state.pendingToolCalls],
@@ -593,7 +595,7 @@ export class ToolPairing {
 		| {
 				readonly index: number;
 				readonly outputLength: number;
-				readonly state: PairingState;
+				readonly state: PairingPoint;
 				readonly inFlightToolCallIds: readonly string[];
 				/** Where the system messages before `index` are in the messages, and where pairing put them. */
 				readonly systemInputs: readonly number[];
@@ -611,7 +613,7 @@ export class ToolPairing {
 		let systemOutputs: number[] = [];
 		if (saved && samePrefix(this.input, messages, saved.index) && sameIds(saved.inFlightToolCallIds, inFlight)) {
 			start = saved.index;
-			state = copyPairingState(saved.state);
+			state = resumePairingState(saved.state);
 			output = this.output.slice(0, saved.outputLength);
 			systemInputs = saved.systemInputs.slice();
 			systemOutputs = saved.systemOutputs.slice();
@@ -639,7 +641,7 @@ export class ToolPairing {
 				resume = {
 					index,
 					outputLength: output.length,
-					state: copyPairingState(state),
+					state: markPairingState(state),
 					inFlightToolCallIds: inFlight ? [...inFlight] : [],
 					systemInputs: systemInputs.slice(),
 					systemOutputs: systemOutputs.slice(),
@@ -659,6 +661,56 @@ export class ToolPairing {
 	}
 }
 
+/**
+ * A context transform's per-message form (`Symbol.for` key on the transform): the message it makes of each message alone,
+ * or `undefined` to leave the message out. A transform that has one changes no message it is given and depends on
+ * nothing but the message, so a session applies it to what was appended since its previous call.
+ */
+export const PER_MESSAGE_CONTEXT_TRANSFORM = Symbol.for("atomic.context-transform/per-message@1");
+
+export type PerMessageContextTransform = (message: AgentMessage) => AgentMessage | undefined;
+
+/** The per-message form of `transform`, when it has one. */
+export function perMessageContextTransform(
+	transform: ((messages: AgentMessage[]) => AgentMessage[]) | undefined,
+): PerMessageContextTransform | undefined {
+	return (transform as { [PER_MESSAGE_CONTEXT_TRANSFORM]?: PerMessageContextTransform } | undefined)?.[
+		PER_MESSAGE_CONTEXT_TRANSFORM
+	];
+}
+
+/**
+ * A per-message transform applied to one list after another, reusing what it made of the messages the list shares with
+ * the previous one from the start: a session's context grows by appends, and transforming all of it again on every
+ * update grew with its history. Each message keeps the same result from one call to the next.
+ */
+export class PerMessageTransformRun {
+	private transform: PerMessageContextTransform | undefined;
+	private input: AgentMessage[] = [];
+	private output: (AgentMessage | undefined)[] = [];
+
+	apply(messages: readonly AgentMessage[], transform: PerMessageContextTransform): AgentMessage[] {
+		if (transform !== this.transform) {
+			this.transform = transform;
+			this.input = [];
+			this.output = [];
+		}
+		const shared = Math.min(this.input.length, messages.length);
+		let kept = 0;
+		while (kept < shared && this.input[kept] === messages[kept]) kept++;
+		this.input.length = kept;
+		this.output.length = kept;
+		for (let index = kept; index < messages.length; index++) {
+			const message = messages[index]!;
+			this.input.push(message);
+			this.output.push(transform(message));
+		}
+		const result: AgentMessage[] = [];
+		for (const message of this.output) if (message !== undefined) result.push(message);
+		return result;
+	}
+}
+
 /** Each stage's state in {@link ToolPairing}: unique ids, then deferral, then repair. */
 interface PairingState {
 	readonly ids: UniquifyState;
@@ -670,11 +722,31 @@ function newPairingState(): PairingState {
 	return { ids: newUniquifyState(), defer: newDeferState(), repair: newRepairState() };
 }
 
-function copyPairingState(state: PairingState): PairingState {
+/**
+ * A point of a {@link PairingState} that pairing resumes from. Its ids are shared with the state it marks, which goes
+ * on taking ids; resuming gives those back (see {@link markUniquifyState}), so keeping the point copies no ids.
+ */
+interface PairingPoint {
+	readonly ids: UniquifyPoint;
+	readonly defer: DeferState<AgentMessage>;
+	readonly repairIds: UniquifyPoint;
+	readonly repair: Omit<RepairState, "ids">;
+}
+
+function markPairingState(state: PairingState): PairingPoint {
 	return {
-		ids: copyUniquifyState(state.ids),
+		ids: markUniquifyState(state.ids),
 		defer: copyDeferState(state.defer),
-		repair: copyRepairState(state.repair),
+		repairIds: markUniquifyState(state.repair.ids),
+		repair: copyRepairBatch(state.repair),
+	};
+}
+
+function resumePairingState(point: PairingPoint): PairingState {
+	return {
+		ids: resumeUniquifyState(point.ids),
+		defer: copyDeferState(point.defer),
+		repair: { ...copyRepairBatch(point.repair), ids: resumeUniquifyState(point.repairIds) },
 	};
 }
 

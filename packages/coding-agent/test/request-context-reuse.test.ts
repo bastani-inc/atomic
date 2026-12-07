@@ -1,6 +1,7 @@
 import { isProxy } from "node:util/types";
 import type { AgentMessage } from "@bastani/atomic-agent-core";
 import type { Message } from "@bastani/atomic-ai/compat";
+import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { describe, expect, it } from "vitest";
 import type { VerbatimCompactionDetails } from "../src/core/compaction/index.ts";
 import { uniquifyToolCallIds } from "../src/core/context-tool-pairing.ts";
@@ -8,6 +9,7 @@ import {
 	convertToLlmWithForkBoundaries,
 	deferMessagesInterleavedWithToolBatch,
 	LlmConversion,
+	PER_MESSAGE_CONTEXT_TRANSFORM,
 	repairOrphanToolResults,
 	type ToolCallPairRepairOptions,
 	ToolPairing,
@@ -530,6 +532,89 @@ describe("a session whose context goes through a projection transform it was giv
 			harness.session.refreshContext();
 			harness.session.refreshContext();
 			expect(card()?.content).toBe("a card (seen)");
+		} finally {
+			await harness.cleanup();
+		}
+	});
+});
+
+/** A transform with a per-message form, as a subagent's child session has: leaves out "parent-only" cards, takes `b` calls out of assistant turns. */
+function perMessageTransform(calls: { count: number }) {
+	const each = (message: AgentMessage): AgentMessage | undefined => {
+		calls.count++;
+		if (message.role === "custom" && message.customType === "parent-only") return undefined;
+		if (message.role !== "assistant" || !Array.isArray(message.content)) return message;
+		const content = message.content.filter((block) => !(block.type === "toolCall" && block.id === "b"));
+		if (content.length === message.content.length) return message;
+		return content.length === 0 ? undefined : { ...message, content };
+	};
+	const list = (messages: AgentMessage[]) =>
+		messages.flatMap((message) => {
+			const made = each(message);
+			return made === undefined ? [] : [made];
+		});
+	return Object.assign(list, { [PER_MESSAGE_CONTEXT_TRANSFORM]: each });
+}
+
+describe("a session whose context transform has a per-message form", () => {
+	it("refreshes its context exactly as projecting, pairing and transforming its whole branch again", async () => {
+		for (let seed = 1; seed <= 25; seed++) {
+			const next = random(seed * 7919);
+			let clock = 0;
+			const time = () => ++clock;
+			const calls = { count: 0 };
+			const transform = perMessageTransform(calls);
+			const harness = await createHarness({ initialContextTransform: transform });
+			try {
+				const manager = harness.sessionManager;
+				for (let step = 0; step < 40; step++) {
+					if (next() < 0.15)
+						await manager.appendCustomMessageEntry("parent-only", `for the parent ${time()}`, true);
+					else await randomOperation(next, manager, time);
+					harness.session.refreshContext();
+					const expected = transform(pairEverything(projectAgain(manager).messages, { repairTrailing: true }));
+					expect(JSON.stringify(harness.session.messages), `seed ${seed} step ${step}`).toBe(
+						JSON.stringify(expected),
+					);
+				}
+			} finally {
+				await harness.cleanup();
+			}
+		}
+	});
+
+	it("gives each request a list of its own, which its run adds to without changing what the next request extends", async () => {
+		for (const initialContextTransform of [undefined, perMessageTransform({ count: 0 })]) {
+			const harness = await createHarness({ initialContextTransform });
+			try {
+				const manager = harness.sessionManager;
+				for (const message of longConversation(3)) await manager.appendMessage(message as Message);
+				harness.setResponses([
+					fauxAssistantMessage([fauxToolCall("read", { path: "a" })], { stopReason: "toolUse" }),
+					fauxAssistantMessage("done"),
+				]);
+				await harness.session.prompt("go on");
+				expect(shape(manager.buildRequestProjection())).toBe(shape(projectAgain(manager)));
+			} finally {
+				await harness.cleanup();
+			}
+		}
+	});
+
+	it("transforms only the messages appended since the previous update, however long the conversation", async () => {
+		const calls = { count: 0 };
+		const harness = await createHarness({ initialContextTransform: perMessageTransform(calls) });
+		try {
+			const manager = harness.sessionManager;
+			for (const message of longConversation(300)) await manager.appendMessage(message as Message);
+			harness.session.refreshContext();
+			calls.count = 0;
+			for (const message of longConversation(1, 300)) await manager.appendMessage(message as Message);
+			await manager.appendCustomMessageEntry("parent-only", "for the parent", true);
+			harness.session.refreshContext();
+			// The latest turn, paired again with what follows it, and the appended turn and card.
+			expect(calls.count).toBeLessThanOrEqual(6);
+			expect(harness.session.messages.some((message) => message.role === "custom")).toBe(false);
 		} finally {
 			await harness.cleanup();
 		}
