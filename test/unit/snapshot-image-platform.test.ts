@@ -25,6 +25,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, test } from "vitest";
+import { LINUX_SYSTEM_FOLDERS } from "../../packages/coding-agent/src/core/snapshots/host-tools.js";
 import {
 	ancestorProcessIds,
 	heldOnlyBy,
@@ -328,6 +329,67 @@ describe("whether an image file may be attached", () => {
 			asRoot(["umount", "-l", alias]);
 		}
 		assert.equal(await imageMayBeAttached(image), false, "detached");
+	});
+
+	test("a loop device another program sets up while the devices are read doesn't count", async (context) => {
+		const xfsRoot = privilegedXfsRoot();
+		const bun = spawnSync("sh", ["-c", "command -v bun"], { encoding: "utf8" }).stdout.trim();
+		if (xfsRoot === undefined || bun === "" || spawnSync("sh", ["-c", "command -v unshare"]).status !== 0) {
+			return context.skip();
+		}
+		const root = realpathSync(mkdtempSync(join(xfsRoot, "atomic-image-busy-machine-")));
+		tempDirs.push(root);
+		const image = join(root, "generation.img");
+		const other = join(root, "other.img");
+		writeFileSync(image, Buffer.alloc(1024 * 1024));
+		writeFileSync(other, Buffer.alloc(1024 * 1024));
+		const script = join(root, "attached.ts");
+		const module = fileURLToPath(
+			new URL("../../packages/coding-agent/src/core/snapshots/image-platform.ts", import.meta.url),
+		);
+		writeFileSync(
+			script,
+			`import { imageMayBeAttached } from ${JSON.stringify(module)};\nconsole.log(String(await imageMayBeAttached(process.argv[2])));\n`,
+		);
+		const found = asRoot(["sh", "-c", `PATH=${LINUX_SYSTEM_FOLDERS.join(":")}; readlink -f "$(command -v losetup)"`]);
+		const losetup = String(found.stdout).trim();
+		assert.ok(losetup !== "", String(found.stderr));
+		const realCopy = join(root, "real-losetup");
+		const setUp = join(root, "set-up.txt");
+		// A stand-in losetup: it lists the devices, then sets up a new one for another image before it exits, as another
+		// program can between losetup's listing and Atomic's look at sysfs.
+		const standIn = join(root, "losetup");
+		writeFileSync(
+			standIn,
+			`#!/bin/sh\n${quoteShellWord(realCopy)} "$@"\nstatus=$?\n${quoteShellWord(realCopy)} -f --show ${quoteShellWord(other)} >> ${quoteShellWord(setUp)}\nexit $status\n`,
+		);
+		chmodSync(standIn, 0o755);
+		const copied = asRoot(["cp", losetup, realCopy]);
+		assert.equal(copied.status, 0, String(copied.stderr));
+		try {
+			const run = asRoot([
+				"unshare",
+				"-m",
+				"sh",
+				"-c",
+				'mount --bind "$1" "$2" && cd "$3" && exec "$4" "$5" "$6"',
+				"sh",
+				standIn,
+				losetup,
+				process.cwd(),
+				bun,
+				script,
+				image,
+			]);
+			assert.equal(String(run.stdout).trim().split("\n").at(-1), "false", String(run.stderr));
+			assert.ok(
+				readFileSync(setUp, "utf8").trim().split("\n").length >= 2,
+				"a device was set up after each listing",
+			);
+		} finally {
+			const devices = existsSync(setUp) ? readFileSync(setUp, "utf8").trim().split("\n") : [];
+			for (const device of devices.filter((line) => line !== "")) asRoot(["losetup", "-d", device]);
+		}
 	});
 });
 
