@@ -300,11 +300,26 @@ pub fn start_host_process(
 	options: HostProcessOptions,
 	#[napi(ts_arg_type = "(event: HostProcessEvent) => void")] on_event: EventCallback,
 ) -> napi::Result<HostProcess, String> {
-	#[cfg(any(target_os = "linux", windows))]
-	return platform::start(options, on_event);
+	start_on(options, on_event, false)
+}
+
+/// Starts a host process, from a thread of the pool when `off_thread`: on Windows that start never lets this process hold
+/// an inheritable handle, so a process another thread starts at the same time cannot inherit the new one's streams.
+fn start_on(
+	options: HostProcessOptions,
+	on_event: EventCallback,
+	off_thread: bool,
+) -> napi::Result<HostProcess, String> {
+	#[cfg(windows)]
+	return platform::start(options, on_event, off_thread);
+	#[cfg(target_os = "linux")]
+	{
+		let _ = off_thread;
+		platform::start(options, on_event)
+	}
 	#[cfg(not(any(target_os = "linux", windows)))]
 	{
-		let _ = (options, on_event);
+		let _ = (options, on_event, off_thread);
 		Err(napi::Error::new("ENOSYS".to_string(), "host processes start through child_process here"))
 	}
 }
@@ -331,7 +346,7 @@ impl napi::Task for StartHostProcess {
 			return Err(napi::Error::from_reason("this start already ran"));
 		};
 		let started =
-			std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| start_host_process(options, on_event)));
+			std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| start_on(options, on_event, true)));
 		Ok(match started {
 			Ok(Ok(process)) => Either::A(process),
 			Ok(Err(error)) => {
@@ -350,9 +365,12 @@ impl napi::Task for StartHostProcess {
 }
 
 /// [`start_host_process`] on a thread of the pool, so that the JavaScript thread runs on while the system creates the
-/// process: on Windows, creating it, putting it in its job and connecting its streams can take a second on a machine
-/// whose antivirus checks each new process. Resolves with the process, or with the code and message the synchronous
-/// start throws with; the process's events reach `on_event` as they would from the synchronous start.
+/// process: on Windows, creating it can take a second on a machine whose antivirus checks each new process. There the
+/// process inherits its streams from a process that never runs, kept for the purpose, so this process never holds an
+/// inheritable handle a process started at the same time on another thread could take. Resolves with the process, or
+/// with the code and message the synchronous start throws with, or `ENOHOST` when that process cannot be started
+/// (nothing was connected; start it with [`start_host_process`]). A detached start is refused with `ENOTSUP`. The
+/// process's events reach `on_event` as they would from the synchronous start.
 #[napi(
 	js_name = "startHostProcessAsync",
 	ts_return_type = "Promise<HostProcess | HostProcessStartFailure>"

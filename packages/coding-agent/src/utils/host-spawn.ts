@@ -128,9 +128,13 @@ async function startContained(
 ): Promise<native.HostProcess | { readonly code: string }> {
 	const startAsync = loadNativeStartAsync();
 	try {
-		if (startAsync === null) return start(options, onEvent);
-		const started = await startAsync(options, onEvent);
-		return "pid" in started ? started : { code: started.code };
+		if (startAsync !== null) {
+			const started = await startAsync(options, onEvent);
+			if ("pid" in started) return started;
+			// No process to inherit the streams from, and nothing connected yet: start it here, where no other start runs.
+			if (started.code !== "ENOHOST") return { code: started.code };
+		}
+		return start(options, onEvent);
 	} catch (failure) {
 		return { code: (failure as NodeJS.ErrnoException).code ?? "EIO" };
 	}

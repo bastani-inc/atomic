@@ -1570,9 +1570,12 @@ export declare function startHostProcess(options: HostProcessOptions, onEvent: (
 
 /**
  * [`start_host_process`] on a thread of the pool, so that the JavaScript thread runs on while the system creates the
- * process: on Windows, creating it, putting it in its job and connecting its streams can take a second on a machine
- * whose antivirus checks each new process. Resolves with the process, or with the code and message the synchronous
- * start throws with; the process's events reach `on_event` as they would from the synchronous start.
+ * process: on Windows, creating it can take a second on a machine whose antivirus checks each new process. There the
+ * process inherits its streams from a process that never runs, kept for the purpose, so this process never holds an
+ * inheritable handle a process started at the same time on another thread could take. Resolves with the process, or
+ * with the code and message the synchronous start throws with, or `ENOHOST` when that process cannot be started
+ * (nothing was connected; start it with [`start_host_process`]). A detached start is refused with `ENOTSUP`. The
+ * process's events reach `on_event` as they would from the synchronous start.
  */
 export declare function startHostProcessAsync(options: HostProcessOptions, onEvent: (event: HostProcessEvent) => void): Promise<HostProcess | HostProcessStartFailure>
 

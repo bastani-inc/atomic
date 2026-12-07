@@ -321,6 +321,34 @@ describe("a host process started in a job of its own", () => {
 	});
 
 	test.runIf(process.platform === "win32")(
+		"a process child_process starts while contained processes start never holds their output open",
+		async () => {
+			// Ordinary children start every few milliseconds while the contained ones start, and run for longer than
+			// the test waits: one that inherited a contained process's output would keep it open, so its close would
+			// come late.
+			const ordinary: ReturnType<typeof spawn>[] = [];
+			const spawner = setInterval(() => {
+				ordinary.push(spawn(node, ["-e", "setTimeout(() => {}, 20000)"], { stdio: "ignore", windowsHide: true }));
+			}, 2);
+			try {
+				const children = await Promise.all(
+					Array.from({ length: 16 }, () =>
+						contained(node, ["-e", "process.stdout.write('done')"], { stdio: ["ignore", "pipe", "pipe"] }),
+					),
+				);
+				const closed = Promise.all(children.map((child) => ended(child)));
+				const outcome = await Promise.race([closed, sleep(CLOSE_TIMEOUT_MS).then(() => "late" as const)]);
+				assert.notEqual(outcome, "late", "a contained process's output stayed open after it exited");
+				if (outcome !== "late") for (const { stdout } of outcome) assert.equal(stdout, "done");
+			} finally {
+				clearInterval(spawner);
+				for (const child of ordinary) child.kill();
+			}
+		},
+		60_000,
+	);
+
+	test.runIf(process.platform === "win32")(
 		"endTree ends what the process started, also once the process itself exited",
 		async () => {
 			const { child, program } = await leavingAProgramRunning();
