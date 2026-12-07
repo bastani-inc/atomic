@@ -303,6 +303,61 @@ describe("restoring or rolling back to one generation of a chain that keeps seve
 		assert.ok(error.message.startsWith('The head of chain "c1" is generation 3'), error.message);
 	}, 120_000);
 
+	test("an older generation refused after another save moved the head reads no more from storage once it is cancelled", async () => {
+		const root = mkdtempSync(join(tmpdir(), "snap-generation-raced-cancelled-"));
+		roots.push(root);
+		const store = join(root, "store");
+		mkdirSync(store, { recursive: true });
+		const a = machineIn(root, store, "a");
+		const prepared = await prepareSnapshotBase({ imageSizeBytes: IMAGE, envHash: "sha256:test", ...a });
+		const init = await initSnapshotWorktree({ ...a, baseId: prepared.base.baseId, chain: "c1" });
+		for (let generation = 1; generation <= 2; generation += 1) {
+			writeBlock(init.imagePath, generation, 0x10 + generation);
+			const saved = await saveSnapshot({ ...a, chain: "c1" });
+			assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+		}
+
+		// While machine B mounts generation 1 to publish it as the head, machine A saves generations 3 and 4; B is
+		// cancelled as storage refuses its publish.
+		const b = machineIn(root, store, "b");
+		const stop = new AbortController();
+		const controller = b.snapshots.mountController;
+		const mount = controller.mount.bind(controller);
+		let raced = false;
+		controller.mount = async (request) => {
+			await mount(request);
+			if (raced) return;
+			raced = true;
+			for (let generation = 3; generation <= 4; generation += 1) {
+				writeBlock(init.imagePath, generation, 0x10 + generation);
+				const saved = await saveSnapshot({ ...a, chain: "c1" });
+				assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+			}
+			const swap = LocalSnapshotObjectStore.prototype.compareAndSwapHead;
+			vi.spyOn(LocalSnapshotObjectStore.prototype, "compareAndSwapHead").mockImplementation(async function (
+				this: LocalSnapshotObjectStore,
+				...args
+			) {
+				try {
+					return await swap.apply(this, args);
+				} catch (error) {
+					stop.abort();
+					throw error;
+				}
+			});
+		};
+		const error = await restoreSnapshot({ ...b, chain: "c1", generation: 1, signal: stop.signal }).then(
+			() => assert.fail("the restore published over the new head"),
+			(caught: unknown) => caught,
+		);
+		assert.ok(error instanceof SnapshotError, String(error));
+		assert.equal(error.code, "chain-conflict");
+		assert.equal(error.conflict, "head-advanced");
+		// Only a read of the new head tells when it was updated: none was made after the cancel.
+		assert.equal(error.headUpdatedAt, undefined);
+		assert.equal((await listSnapshots({ ...a, chain: "c1" })).head?.generation, 4);
+	}, 120_000);
+
 	test("a rollback raced by another save that can't undo its swap keeps both images and says why, naming the new head", async () => {
 		const root = mkdtempSync(join(tmpdir(), "snap-generation-raced-kept-"));
 		roots.push(root);
