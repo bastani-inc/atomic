@@ -47,3 +47,8 @@ changes that no test can catch because they can't change what Atomic does, with 
   because its only caller, `createUnstartedAgentSessionFromServices`, always passes a value.
 - settings-manager-basic-accessors.ts setSnapshotStorageSettings: changing the default scope `"global"` to `""` can't
   change behaviour because every branch tests `scope === "project"`, so any other scope is the global one.
+- settings-manager-basic-accessors.ts setSnapshotStorageSettings (`applyPatch`, the parse that gives the URL it
+  writes): changing the setting's source (`scope === "project"`, `"project"` or `"global"`) or its field
+  (`"snapshots.storage"`) can't change behaviour because the same URL was parsed with the same source and field at the
+  top of `setSnapshotStorageSettings`, which refuses a bad one before anything is written. So this parse never
+  refuses, and `parseSnapshotStorageUrl` reads the source and the field only to word a refusal.
