@@ -77,6 +77,7 @@ import {
 	readRangedBody,
 	readRangePart,
 	readsWholeInOneGet,
+	reportedByteCount,
 	sha256Bytes,
 	storedByFirstByte,
 	writeStreamToFileAtomic,
@@ -140,6 +141,8 @@ interface GcsJsonObject {
 
 interface GcsRawObjectMeta {
 	readonly size: number;
+	/** The size exactly as the service reported it: NaN when it reported none, or something that isn't a byte count. */
+	readonly reportedSize: number;
 	readonly lastModified: Date;
 	readonly etag?: string;
 	readonly metadataSha256?: string;
@@ -941,6 +944,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 			const updated = bodyObj.updated ?? bodyObj.timeCreated;
 			return {
 				size: Number(bodyObj.size),
+				reportedSize: reportedByteCount(bodyObj.size),
 				lastModified: updated ? new Date(updated) : new Date(0),
 				etag: bodyObj.etag,
 				generation: bodyObj.generation !== undefined ? String(bodyObj.generation) : undefined,
@@ -1623,6 +1627,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 			const updated = meta.updated ?? meta.timeCreated;
 			return {
 				size: Number(meta.size ?? 0),
+				reportedSize: reportedByteCount(meta.size),
 				lastModified: updated ? new Date(updated) : new Date(0),
 				etag: meta.etag,
 				metadataSha256: meta.metadata?.sha256,
@@ -1727,7 +1732,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 		if (!readsWholeInOneGet(options?.sizeBytes, this.tuning.multipartThresholdBytes, concurrency)) {
 			raw = await this.headRaw(key, options?.signal);
 			if (raw === undefined) return false;
-			assertReportedSize(raw.size, this.url, key);
+			assertReportedSize(raw.reportedSize, this.url, key);
 			if (options?.sizeBytes !== undefined && raw.size !== options.sizeBytes) {
 				throw objectSizeMismatch(this.url, key, options.sizeBytes, raw.size);
 			}

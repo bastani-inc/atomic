@@ -82,6 +82,7 @@ import {
 	readRangedBody,
 	readRangePart,
 	readsWholeInOneGet,
+	reportedByteCount,
 	sha256Bytes,
 	storedByFirstByte,
 	writeStreamToFileAtomic,
@@ -143,6 +144,8 @@ const azureAuthDetails = new WeakMap<object, string>();
 
 interface AzureRawObjectMeta {
 	readonly size: number;
+	/** The size exactly as the service reported it: NaN when it reported none, or something that isn't a byte count. */
+	readonly reportedSize: number;
 	readonly lastModified: Date;
 	readonly etag?: string;
 	readonly metadataSha256?: string;
@@ -1865,6 +1868,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 			);
 			return {
 				size: Number(res.headers.get("content-length") ?? 0),
+				reportedSize: reportedByteCount(res.headers.get("content-length")),
 				lastModified: parseHttpDate(res.headers.get("last-modified") ?? undefined) ?? new Date(0),
 				etag: res.headers.get("etag") ?? undefined,
 				metadataSha256: res.headers.get("x-ms-meta-sha256") ?? undefined,
@@ -2000,7 +2004,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 		if (!readsWholeInOneGet(options?.sizeBytes, this.tuning.multipartThresholdBytes, concurrency)) {
 			raw = await this.headRaw(key, options?.signal);
 			if (raw === undefined) return false;
-			assertReportedSize(raw.size, this.url, key);
+			assertReportedSize(raw.reportedSize, this.url, key);
 			if (options?.sizeBytes !== undefined && raw.size !== options.sizeBytes) {
 				throw objectSizeMismatch(this.url, key, options.sizeBytes, raw.size);
 			}

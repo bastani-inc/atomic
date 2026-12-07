@@ -477,10 +477,23 @@ export function assertReportedSize(size: number, storageUrl: string, key: string
 		code: "corrupt",
 		storageUrl,
 		key,
-		summary: `Snapshot storage reported a size of ${size} bytes for "${key}", which isn't a whole number of bytes`,
+		summary: Number.isNaN(size)
+			? `Snapshot storage reported no size for "${key}" that is a whole number of bytes`
+			: `Snapshot storage reported a size of ${size} bytes for "${key}", which isn't a whole number of bytes`,
 		hint: "Nothing was downloaded. Check the storage service, or a proxy in front of it, for a damaged answer.",
 		retryable: false,
 	});
+}
+
+/**
+ * A byte count as a storage service reported it, in a header or as a JSON string of decimal digits (or a JSON whole
+ * number). Anything else, or nothing, is NaN, never a number JavaScript would make of it, such as 1 for `true`, 0 for
+ * `""` or 4 for `"0x4"`.
+ */
+export function reportedByteCount(value: unknown): number {
+	if (typeof value === "string" && /^\d+$/u.test(value)) return Number(value);
+	if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return value;
+	return Number.NaN;
 }
 
 /** The refusal of an object whose size isn't the one its manifest records. */

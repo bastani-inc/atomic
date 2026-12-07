@@ -69,12 +69,41 @@ async function gcsServer(
 	return { url: `http://127.0.0.1:${address.port}`, mediaGets: () => mediaGets };
 }
 
-function isReportedSizeRefusal(size: unknown) {
+function isReportedSizeRefusal(size: number) {
 	return (error: unknown): boolean =>
 		error instanceof SnapshotStoreError &&
 		error.code === "corrupt" &&
-		error.message.includes(`reported a size of ${size} bytes`) &&
-		error.message.includes("isn't a whole number of bytes");
+		(Number.isNaN(size)
+			? error.message.includes("reported no size for") && error.message.includes("that is a whole number of bytes")
+			: error.message.includes(`reported a size of ${size} bytes`) &&
+				error.message.includes("isn't a whole number of bytes"));
+}
+
+/** An Azure-like server whose HEAD gives no Content-Length, and whose GET serves `body`. */
+async function headWithoutLength(body: Buffer): Promise<{ readonly url: string; readonly gets: () => number }> {
+	let gets = 0;
+	const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+		req.resume();
+		if (req.method === "HEAD") {
+			res.writeHead(200, { etag: '"v1"' });
+			res.end();
+			return;
+		}
+		gets += 1;
+		res.writeHead(200, { etag: '"v1"', "content-length": String(body.length) });
+		res.end(body);
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	closers.push(
+		() =>
+			new Promise<void>((resolve) => {
+				server.closeAllConnections?.();
+				server.close(() => resolve());
+			}),
+	);
+	const address = server.address();
+	assert.ok(address && typeof address === "object");
+	return { url: `http://127.0.0.1:${address.port}`, gets: () => gets };
 }
 
 describe("a download planned from the size the storage reports", () => {
@@ -99,17 +128,26 @@ describe("a download planned from the size the storage reports", () => {
 		closers.push(() => store.close());
 		const dest = join(dir, "object");
 
+		// Only a JSON string of decimal digits (or a JSON whole number) is a byte count: nothing is made of anything else.
 		for (const [size, shown] of [
 			["not a size", Number.NaN],
-			["-5", -5],
-			["1.5", 1.5],
+			["-5", Number.NaN],
+			["1.5", Number.NaN],
+			["0x4", Number.NaN],
+			["", Number.NaN],
+			[true, Number.NaN],
+			[null, Number.NaN],
+			[[], Number.NaN],
+			[undefined, Number.NaN],
+			[-5, Number.NaN],
+			[1.5, Number.NaN],
 			["100000000000000000000", 1e20],
 		] as const) {
 			reported = size;
 			await assert.rejects(
 				store.getToFile("manifests/object.json", dest, { expectedSha256: null }),
 				isReportedSizeRefusal(shown),
-				size,
+				JSON.stringify(size),
 			);
 		}
 		assert.equal(server.mediaGets(), 0, "nothing was downloaded");
@@ -119,7 +157,47 @@ describe("a download planned from the size the storage reports", () => {
 		assert.equal(await store.getToFile("manifests/object.json", dest, { expectedSha256: null }), true);
 		assert.deepEqual(await readFile(dest), body);
 		assert.equal(server.mediaGets(), 4, "the object came in four ranges");
+		// Zero is a byte count: it plans one whole read, not a refusal.
+		reported = "0";
+		assert.equal(await store.getToFile("manifests/object.json", dest, { expectedSha256: null }), true);
+		assert.equal(server.mediaGets(), 5);
 	});
+
+	for (const service of ["S3", "Azure Blob Storage"] as const) {
+		test(`${service}: a HEAD that gives no Content-Length is no size, and nothing is downloaded`, async () => {
+			const dir = await tempDir();
+			const server = await headWithoutLength(body);
+			const store =
+				service === "S3"
+					? await openSnapshotObjectStore({
+							url: "s3://plan-bucket/prefix",
+							s3: { endpoint: server.url, region: "us-east-1", forcePathStyle: true },
+							env: {
+								AWS_ACCESS_KEY_ID: "testkey",
+								AWS_SECRET_ACCESS_KEY: "testsecret",
+								AWS_REGION: "us-east-1",
+							},
+							tuning: { maxRetries: 0 },
+						})
+					: await openSnapshotObjectStore({
+							url: "az://devstoreaccount1/snapshots/prefix",
+							azure: { endpoint: server.url },
+							credential: {
+								type: "azure-sas",
+								sas: "sv=2025-01-05&se=2099-01-01T00%3A00%3A00Z&sp=rcw&sig=OK",
+								expiresAt: "2099-01-01T00:00:00Z",
+							},
+							tuning: { maxRetries: 0 },
+						});
+			closers.push(() => store.close());
+			await assert.rejects(
+				store.getToFile("manifests/object.json", join(dir, "object"), { expectedSha256: null }),
+				isReportedSizeRefusal(Number.NaN),
+			);
+			assert.equal(server.gets(), 0, "nothing was downloaded");
+			assert.deepEqual(await readdir(dir), [], "no file is left behind");
+		});
+	}
 
 	test("the download in ranges refuses a total size that isn't a whole number of bytes before asking for any range", async () => {
 		const dir = await tempDir();
