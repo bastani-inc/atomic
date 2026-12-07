@@ -3005,7 +3005,8 @@ export async function syncLinuxWorktree(context: SnapshotMountContext, target = 
 	if (!res) return false;
 	if (res.exitCode === 0) return true;
 	const detail = (res.stderr.trim() || res.stdout.trim() || `sync exited ${res.exitCode}`).split(/\r?\n/u)[0]!;
-	const mounted = await readLinuxMountIdentity(context.mountPoint);
+	// A sync through a descriptor can't name its mount by the folder, which may show another one by now.
+	const mounted = target === context.mountPoint ? await readLinuxMountIdentity(context.mountPoint) : undefined;
 	const record: WorktreeWriteErrorRecord = {
 		version: 1,
 		// An error whose mount can't be named blocks every save until the image is mounted again.
