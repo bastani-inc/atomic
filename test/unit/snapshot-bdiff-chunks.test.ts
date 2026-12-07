@@ -706,7 +706,7 @@ describe("reassembling a bdiff from stored chunks", () => {
 			};
 			const out = join(dir, "wrong-length.bdiff");
 			await assert.rejects(
-				reassembleBdiffFromChunks(store, {
+				reassembleChunks(store, {
 					targetSize: 4 * CHUNK,
 					baseSize: 4 * CHUNK,
 					chunkSizeBytes: CHUNK,
