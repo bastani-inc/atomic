@@ -219,7 +219,7 @@ const SnapshotSettingsSchema = Type.Object({
 	maxDiffBytes: Type.Optional(
 		positiveSafeInteger({
 			description:
-				"Maximum stored snapshot diff size in bytes before save fails with image-too-large (default 4 GiB).",
+				"Maximum stored snapshot diff size in bytes before save fails with image-too-large (default 4 GiB); also caps a generation's layers together.",
 			default: SETTINGS_DEFAULTS.snapshots.maxDiffBytes,
 		}),
 	),
@@ -242,7 +242,7 @@ const SnapshotSettingsSchema = Type.Object({
 			minimum: 1,
 			maximum: Number.MAX_SAFE_INTEGER,
 			description:
-				"Optional maximum number of generations retained per chain; unset keeps every generation of a live chain.",
+				"Optional maximum number of generations retained per chain; unset keeps every generation of a live chain. A dropped generation's layer stays stored while a kept generation is made of it.",
 		}),
 	),
 	baseCacheDir: Type.Optional(

@@ -19,12 +19,15 @@ This page is a task guide for day-to-day workflows. For cloud storage setup, rol
 
 ## How disk-image snapshots work
 
-Disk-image snapshots use the block-level diff format from Cognition's open-source [blockdiff](https://github.com/CognitionAI/blockdiff) ([design post](https://cognition.com/blog/blockdiff)), and follow the design that post describes:
+Disk-image snapshots follow the design Cognition describes in [Blockdiff: How we built our own file format for VM disk snapshots](https://cognition.com/blog/blockdiff), and store every save in the open `BDIFFv1` file format of Cognition's [blockdiff](https://github.com/CognitionAI/blockdiff) tool:
 
 1. **One prepared base image per repository and OS:** Atomic builds one shared sparse disk image holding a checkout and installed dependencies, stores it once as a compact `.bdiff`, and caches a verified read-only copy on each machine running that OS.
 2. **Copy-on-write worktrees:** Initializing or restoring a worktree makes a copy-on-write copy of the cached base image so each worktree gets its own writable disk image without duplicating unchanged blocks.
-3. **Block-level diffs (`BDIFFv1`):** Each save compares the worktree image against its base using Cognition's open `BDIFFv1` format, groups changed 4 KiB blocks into 8 MiB zstd-compressed chunks, and uploads only new chunks. On Linux with a reflink image folder (XFS `reflink=1` or btrfs), Atomic keeps a copy-on-write copy of the image as of the last save, and the next save compares the image with that copy instead: it finds the blocks written since from the file system's block maps without reading them, and stores them as one more layer on that generation. A generation is then its base plus up to 4 layers applied in order; when a save would pass 4 layers, or its layers would hold more than twice what one diff against the base holds or more than `snapshots.maxDiffBytes` together, it stores one diff against the base again. Layers need `snapshots.baseCacheDir` on the same file system as the image folder, as [Use a reflink file system for your snapshot folders](#reflink-folders) recommends; otherwise every save stores one diff against the base.
-4. **Stacked generations and compare-and-swap heads:** Every save adds a new generation without erasing earlier ones (so rollbacks and forks never alter prior history) and advances the chain head atomically by compare-and-swap (CAS), preventing two machines from silently overwriting each other.
+3. **One `.bdiff` per save, against the save before it:** Each save writes one `BDIFFv1` file (a `.bdiff`) that holds the 4 KiB blocks of the worktree image written since the last save. Atomic finds them by comparing the image with a copy of it that the worktree kept from that save. On Linux with an XFS (`reflink=1`) or btrfs image folder, the comparison reads only the file system's block maps, never the blocks themselves. That `.bdiff` is a *layer*.
+4. **A generation is a stack of layers on its base:** Each save publishes a new generation made of the layers of the generation before it plus its own. After 4 layers, or when the worktree has no copy of the last save to compare with, a save writes one `.bdiff` against the base instead, which starts a new stack; see [How saves stack](#how-saves-stack). Saved generations never change, so a rollback or fork never alters an earlier one. The chain head moves to the new generation atomically by compare-and-swap (CAS), so two machines can't overwrite each other's saves.
+5. **Wake, restore, rollback, and fork apply the layers in order:** Atomic downloads a generation's layers, makes a copy-on-write (reflink) copy of the cached base, and applies the layers to it, oldest first. A rollback, or a fork in the same snapshot storage, publishes a new generation that names the same layers, so it uploads no data.
+6. **Chunks and compression only store and move a layer:** To upload a layer, Atomic cuts its `.bdiff` into 8 MiB pieces (chunks), compresses each with zstd, and names each by its SHA-256, so a chunk that's already stored isn't uploaded again. Putting a layer's chunks back together gives one standard `BDIFFv1` file, the format upstream `blockdiff` reads.
+7. **One format on every OS:** Saves on Linux, macOS, and Windows all write `BDIFFv1` layers. A snapshot still restores only on the OS that saved it, because its image holds that OS's own file system (see the next list).
 
 Atomic differs from whole-VM snapshot systems in three intentional ways:
 
@@ -43,6 +46,49 @@ Requested: on (global settings: ~/.atomic/agent/settings.json) · Storage: not c
 ```
 
 Running `atomic snapshots status` in a folder that isn't a snapshot worktree yet tells you plainly that nothing in that folder is saved and prints the `base create` and `init` commands to set one up, whether snapshots are on or off.
+
+### How saves stack {#how-saves-stack}
+
+The following table shows the generations that six saves make in a new worktree on Linux with an XFS (`reflink=1`) image folder. Before each save, a 300 KB file of random bytes was added, so each layer holds about 300 KB. The **Stored** column is what `atomic snapshots list` prints for each generation: the size of the layer its own save uploaded.
+
+| Generation | What its save wrote | Layers the generation is made of | Stored |
+| --- | --- | --- | --- |
+| 1 | One `.bdiff` against the base | 1 | 304.3 KiB |
+| 2 | The blocks written since generation 1 | 1, 2 | 295.8 KiB |
+| 3 | The blocks written since generation 2 | 1, 2, 3 | 296.0 KiB |
+| 4 | The blocks written since generation 3 | 1, 2, 3, 4 | 296.0 KiB |
+| 5 | One `.bdiff` against the base, because generation 4 already has 4 layers | 5 | 1.4 MiB |
+| 6 | The blocks written since generation 5 | 5, 6 | 296.3 KiB |
+
+Restoring a generation downloads every layer it's made of: generation 4 needs the layers of generations 1 to 4. A save writes one `.bdiff` against the base, which starts a new stack, when any of the following is true:
+
+- The generation it builds on already has 4 layers.
+- The layers would hold more than twice what one `.bdiff` against the base holds, or more than `snapshots.maxDiffBytes` together.
+- The generation's manifest, which lists every layer's chunks, would grow past the most a save writes as one manifest (just under 16 MiB). That takes a stack of saves that each changed the image in very many separate places.
+- The worktree has no copy of the last save to compare with: on the first save after `init`, the first save after a rollback, and the save after one that warned that the disk had no room for the copy (see [What snapshots cost](#what-snapshots-cost)).
+- The worktree is on Windows, or uses a mount helper or an SDK mount controller. Every save there writes one `.bdiff` against the base.
+
+On Linux with a reflink image folder, layers also need `snapshots.baseCacheDir` on the same file system as the image folder, as [Use a reflink file system for your snapshot folders](#reflink-folders) recommends; otherwise every save writes one `.bdiff` against the base.
+
+On Linux with an XFS (`reflink=1`) or btrfs image folder, a wake, a restore, or a fork into a folder keeps a copy of the image taken before it mounts it, so the first save after it adds a layer too. That layer also holds the blocks that mounting the image rewrote in its XFS log, which compress well: after a wake, a save of a one-line edit wrote 2.1 MB of blocks and uploaded 11 KB. Where the image folder can't clone files, no copy is kept until a save, so the first save after a wake writes one `.bdiff` against the base.
+
+To see which layers a generation is made of when snapshot storage is a `file://` folder without client-side encryption (which encrypts manifests), read the generation's manifest with `jq`. From inside the worktree, run the following commands:
+
+```bash
+manifest=$(atomic snapshots list --json | jq -r '.generations[-1].manifestKey')
+jq -c '.layers[]? | {generation, storedBytes}' "STORE_DIR/$manifest"
+```
+
+Replace `STORE_DIR` with the folder in your storage URL, such as `/srv/atomic-snapshots` for `file:///srv/atomic-snapshots`. When generation 4 of the example is the newest, the output is:
+
+```text
+{"generation":1,"storedBytes":311606}
+{"generation":2,"storedBytes":302880}
+{"generation":3,"storedBytes":303120}
+{"generation":4,"storedBytes":303143}
+```
+
+A generation stored as one `.bdiff` against its base (manifest `version` 3) prints nothing. For every manifest field, see [Storage layout and garbage collection](/worktree-snapshots/reference#storage-layout-and-garbage-collection).
 
 ## Before you begin
 
@@ -342,32 +388,43 @@ Replace `npm run dev` with the command that starts your program. Project extensi
 
 ### Remove a deleted file from your snapshots
 
-A file you delete from the worktree can stay in snapshot storage: the generations saved before you deleted it still hold it, and on macOS and Windows its blocks can stay in the worktree's image, so later generations hold it too. If the file held a credential, revoke or rotate the credential first; removing the file from storage doesn't undo a copy someone already made.
+A file you delete from the worktree can stay in snapshot storage: the generations saved before you deleted it still hold it, a generation saved after it can be made of layers saved before (see [How saves stack](#how-saves-stack)), and on macOS and Windows its blocks can stay in the worktree's image, so later generations hold it too. If the file held a credential, revoke or rotate the credential first; removing the file from storage doesn't undo a copy someone already made.
 
 Choose the steps for your case:
 
-- **Linux:** Trim the deleted file's blocks and keep fewer generations; see [On Linux](#on-linux).
+- **Linux:** Trim the deleted file's blocks, save the worktree as the first generation of a new chain, and remove the old chain; see [On Linux](#on-linux).
 - **macOS and Windows:** Atomic can't remove a deleted file's blocks from the image, so move to a fresh chain and remove the old one; see [Start a fresh chain and remove the old one](#start-a-fresh-chain-and-remove-the-old-one).
 
 #### On Linux
 
-1. In `~/.atomic/agent/settings.json`, add `"keepGenerations": 1` to the `snapshots` object, next to any snapshot settings you already have, so only the newest generation is kept.
-2. Delete the file. Then, from the worktree's top folder, check that the folder is the mounted worktree:
+Keeping fewer generations doesn't remove the file: the generation you keep is made of layers that earlier saves wrote, and those still hold the file's bytes. Instead, save the trimmed worktree as one `.bdiff` against the base on a new chain, then remove the old chain. The worktree's chain ID changes, so anything that names the old chain, such as `snapshots.chain` in a project's settings or a `--chain` option in your scripts, must name the new one.
+
+1. Delete the file. Then check that the worktree folder is the mounted worktree:
 
    ```bash
-   findmnt --mountpoint "$PWD"
+   findmnt --mountpoint WORKTREE_DIR
    ```
 
-   Confirm that the output shows a `/dev/loop` device with file system `xfs`. If it prints nothing or shows another device, stop: the folder isn't the mounted worktree.
+   Replace `WORKTREE_DIR` with the worktree folder's full path. Confirm that the output shows a `/dev/loop` device with file system `xfs`. If it prints nothing or shows another device, stop: the folder isn't the mounted worktree.
 
-3. Trim the worktree's free space, which frees the deleted file's blocks in the image, and save; the save runs only if the trim succeeded:
+2. From the worktree's parent folder, trim the worktree's free space, which frees the deleted file's blocks in the image, and save the worktree as generation 1 of a new chain; the fork runs only if the trim succeeded:
 
    ```bash
-   sudo fstrim "$PWD" && atomic snapshots save
+   sudo fstrim WORKTREE_DIR && atomic snapshots fork --new-chain --worktree WORKTREE_DIR
    ```
 
-4. If the save printed `Nothing changed since generation N`, it saved and pruned nothing, because a trim alone doesn't count as a change. Change any file in the worktree, for example `touch .snapshot-prune`, and run `atomic snapshots save` again.
-5. Delete the objects no kept generation refers to, as described in [Delete what removed generations and chains leave](#delete-what-removed-generations-and-chains-leave).
+   Confirm that it prints `Saved this worktree's current files, edits since generation N of chain OLD_CHAIN included, as generation 1 of the new chain NEW_CHAIN` and `This worktree now saves to NEW_CHAIN`. Note `OLD_CHAIN`.
+
+3. See what removing the old chain removes, and then remove it:
+
+   ```bash
+   atomic snapshots remove --chain OLD_CHAIN --dry-run
+   atomic snapshots remove --chain OLD_CHAIN --yes
+   ```
+
+   Replace `OLD_CHAIN` with the chain you noted. If the removal stops partway, run the same command again with `--no-active-writers` while nothing saves to the old chain: it deletes what the first run left. A worktree elsewhere that still saves to the old chain, such as a copy restored on another machine, then fails to save with `chain-conflict` because the chain's head is gone; restore the new chain there instead.
+
+4. Delete the objects no chain refers to any more, as described in [Delete what removed generations and chains leave](#delete-what-removed-generations-and-chains-leave).
 
 #### Start a fresh chain and remove the old one
 
@@ -677,9 +734,10 @@ Worktree snapshots use both local disk space and external object storage:
 - **The copy of the last save:** With Atomic's own mount on Linux and macOS, a save usually stores only what changed since the save before it, compared with a copy of the last save that the worktree keeps in its state folder under `snapshots.imageDir`. It stores everything that changed since the base instead when there's no copy of the last save to compare with (as for the first save), or when the stack of saves on the base would pass its limits: 4 saves, twice the size of a full diff, or `snapshots.maxDiffBytes`. Where the file system can't measure a full diff without reading the whole image, the stack's first save, a full diff when the stack began, stands in for it. On Windows, and with a mount helper or your own mount controller, each save stores everything that changed since the base. Where the image folder can clone files (Linux XFS `reflink=1` or btrfs, APFS on macOS), the copy shares the image's blocks and costs only what changed since. Elsewhere (such as Linux ext4) it is a full copy, as large as the image's used size, which Atomic brings up to date after each save by writing only the changed blocks into it. When the disk doesn't have room for it, Atomic keeps no copy, the next save stores the whole worktree again, and `atomic snapshots save` warns, for example: "Not enough room in /home/me/.atomic/agent/snapshot-images/wt-5c1e0d9a7b3f4e2a1c6d8b0e to keep a copy of this save (needs 21.4 GiB, 8.0 GiB free), so the next save stores the whole worktree again instead of only what changed. Free up space there, or set snapshots.imageDir to a folder on a disk with room."
 - **When the disk fills anyway:** On Linux, XFS stops on the first out-of-space metadata write and Atomic publishes nothing while a write error is on record. Free space, close programs using the worktree, unmount (`sudo umount DIR`), and from the parent folder run `atomic snapshots restore --into DIR` (then `cd DIR`) to save what the disk holds, or `atomic snapshots restore --force --into DIR` to discard edits since the last save. On Windows, a full image disk causes Windows to detach the image so the folder looks empty; `save` reports the full disk—free space on that drive, then run `atomic snapshots restore --chain CHAIN_ID --into DIR` from outside the folder.
 - **When snapshot storage is full:** A full disk under `file://` snapshot storage, or cloud storage that answers it's full or over its quota (HTTP `507`, or a MinIO or Ceph storage-full or quota code), fails `save` with `no-space` without changing earlier saves; Atomic doesn't retry it. Free space (or raise the storage's quota), then save again; run `atomic snapshots cleanup` (or `atomic snapshots cleanup --grace 0 --no-active-writers` while nothing saves) to delete chunks left by a stopped save.
-- **Cloud storage and transfer:** Only changed 4 KiB blocks grouped into 8 MiB zstd-compressed chunks upload, capped at `4 GiB` per diff (`snapshots.maxDiffBytes`) and deduplicated by SHA-256. On Linux with reflink, a save during a session uploads only the blocks written since the last save (tens of KB for a small edit); the first save after a wake also uploads about 2 MB that mounting the image wrote to its XFS log. Keep storage in the same cloud region as your machines to avoid egress charges.
-- **Typical speed (Linux XFS `reflink=1` + Azure Blob):** On a medium TypeScript repository (such as `nestjs/nest`), `init` from a cached base takes ~1–2 s, `save` takes ~1–5 s (~3.5 MB for small edits), and `restore` on a fresh VM takes ~3 s warm (or 40–60 s cold).
+- **Cloud storage and transfer:** Only changed 4 KiB blocks grouped into 8 MiB zstd-compressed chunks upload, capped at `4 GiB` per diff (`snapshots.maxDiffBytes`) and deduplicated by SHA-256. On Linux with reflink, a save during a session stores only the blocks written since the last save: for a one-line edit, 32 KB of blocks, of which 2 KB was uploaded after compression. The first save after a wake also stores the blocks that mounting the image rewrote in its XFS log: 2.1 MB of blocks, of which 11 KB was uploaded. Keep storage in the same cloud region as your machines to avoid egress charges.
+- **Typical speed (Linux XFS `reflink=1` + Azure Blob):** On a medium TypeScript repository (such as `nestjs/nest`), `init` from a cached base takes ~1–2 s, `save` takes ~1–5 s (~3.5 MB for small edits when the save writes one `.bdiff` against the base, and far less when it adds a layer), and `restore` on a fresh VM takes ~3 s warm (or 40–60 s cold).
 - **Retention and cleanup:** Every generation of a live chain is kept unless you set `snapshots.keepGenerations`. Run `atomic snapshots cleanup` periodically (default `--grace 3600` s; `--grace` under `1800` s or stores that can't refuse a stale delete—which exit `3` without deleting—require `--no-active-writers`). See [Manage the local cache and run garbage collection](/worktree-snapshots/cloud-storage#manage-the-local-cache-and-run-garbage-collection). A file you delete can stay in snapshot storage; see [Remove a deleted file from your snapshots](#remove-a-deleted-file-from-your-snapshots).
+- **Layers outlive the generation that wrote them:** A generation's layers stay stored while any kept generation is made of them, even after `snapshots.keepGenerations` drops the generation whose save wrote them. With the example in [How saves stack](#how-saves-stack), keeping only generation 4 still keeps the layers of generations 1 to 4. Cleanup deletes them only when no kept generation is made of them any more, such as after generation 5 starts a new stack and `snapshots.keepGenerations: 1` drops generation 4.
 
 ## Upgrading from Atomic 0.10.x
 

@@ -683,7 +683,8 @@ atomic snapshots cleanup --grace 600 --no-active-writers
 Garbage collection follows these safety rules:
 
 - **Marks all live references:** Collection scans all chain heads, every retained generation in each chain's history, and every published prepared base (`bases/BASE_ID.json`), keeping every referenced chunk and compact base object alive.
-- **Prunes superseded manifests:** Collection removes superseded version-3 manifests past the grace window when their chain's live head is newer, while preserving every active generation's manifest.
+- **Keeps every layer a kept generation is made of:** A generation can be its base with several `.bdiff` layers applied in order, one per save (see [How saves stack](/worktree-snapshots#how-saves-stack)). A layer stays stored while any kept generation of any chain is made of it, even after `snapshots.keepGenerations` drops the generation whose save wrote it.
+- **Prunes superseded manifests:** Collection removes superseded version-3 and version-4 manifests past the grace window when their chain's live head is newer, while preserving every active generation's manifest.
 - **Respects server clocks and the grace window:** Object ages, re-stamps, and collection locks use the storage service's clock, not the local machine's clock. Passing `--grace` under `1800` seconds (including `0`, half the 3600-second default) requires `--no-active-writers` (SDK `noActiveWriters: true`), an assertion by the caller that no snapshot save runs against this storage during collection (`--dry-run` doesn't require `--no-active-writers`).
 - **Retiring unused prepared bases:** Because published bases in `bases/` are kept live even before any snapshot uses them, retire an old prepared base by deleting its `bases/BASE_ID.json` metadata object (replace `BASE_ID` with the base identifier). The next `cleanup` run removes its compact data object after no manifest references it.
 
@@ -778,7 +779,7 @@ You can test cloud snapshot storage locally without a cloud account by running A
 
 ## Cost estimates
 
-Because snapshots store only changed 8 MiB chunks compressed with zstd and deduplicate identical content by SHA-256, storage usage stays proportional to changed blocks rather than full virtual disk sizes. The following table gives approximate monthly cloud storage footprints:
+Because snapshots store only changed 8 MiB chunks compressed with zstd and deduplicate identical content by SHA-256, storage usage stays proportional to changed blocks rather than full virtual disk sizes. With Atomic's own mount on Linux and macOS, a save after the first stores only the blocks written since the last save, as one more layer; every few saves, one save stores everything that differs from the base again (see [How saves stack](/worktree-snapshots#how-saves-stack)). The following table gives approximate monthly cloud storage footprints:
 
 | Workload | Typical stored size | Approximate cloud storage cost per month |
 | --- | --- | --- |
