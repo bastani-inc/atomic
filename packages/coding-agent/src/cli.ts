@@ -175,10 +175,10 @@ if (heapArgs.length > 0) {
 				});
 			return Promise.all([loaded, mainArgs]);
 		})
-		.then(([[{ configureHttpDispatcher }, { main }, { exitOnDecisionConfigError }], runArgs]) => {
+		.then(([[{ configureHttpDispatcher }, { main }, { exitOnStartupFailure }], runArgs]) => {
 			mainStarted = true;
 			configureHttpDispatcher();
-			main(runArgs).catch(exitOnDecisionConfigError);
+			main(runArgs).catch(exitOnStartupFailure);
 		})
 		// An update that replaced the installation while this process started leaves modules that no longer load: say
 		// to start again instead of failing with the runtime's error. Any other failure stays the runtime's own.
