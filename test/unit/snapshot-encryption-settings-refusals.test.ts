@@ -5,7 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, test } from "vitest";
-import { EncryptedSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/encryption.js";
+import {
+	assertSnapshotEncryptionKey,
+	EncryptedSnapshotObjectStore,
+	loadSnapshotEncryptionKey,
+	SNAPSHOT_ENCRYPTION_KEY_ENV,
+} from "../../packages/coding-agent/src/core/snapshot-storage/encryption.js";
 import { SnapshotConfigError } from "../../packages/coding-agent/src/core/snapshot-storage/errors.js";
 import { LocalSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/local.js";
 import { openSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/registry.js";
@@ -126,4 +131,43 @@ describe("client-side encryption covers snapshot content and leaves bookkeeping 
 			assert.equal(await storedFirstBytes(key), '{"payl');
 		});
 	}
+});
+
+describe("snapshot encryption key decoding", () => {
+	test("accepts 32-byte raw, hex, padded base64, and unpadded base64 keys and refuses malformed inputs", async () => {
+		const key = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
+		const hex = Buffer.from(key).toString("hex");
+		const padded = Buffer.from(key).toString("base64");
+		const unpadded = padded.slice(0, -1);
+
+		assert.doesNotThrow(() => assertSnapshotEncryptionKey(key, "sdk", "snapshots.encryption.key"));
+		assert.doesNotThrow(() => assertSnapshotEncryptionKey(`  ${hex}  `, "env", SNAPSHOT_ENCRYPTION_KEY_ENV));
+		assert.doesNotThrow(() => assertSnapshotEncryptionKey(padded, "env", SNAPSHOT_ENCRYPTION_KEY_ENV));
+		assert.doesNotThrow(() => assertSnapshotEncryptionKey(unpadded, "env", SNAPSHOT_ENCRYPTION_KEY_ENV));
+		assert.doesNotThrow(() => assertSnapshotEncryptionKey(`${unpadded}===`, "env", SNAPSHOT_ENCRYPTION_KEY_ENV));
+		assert.deepEqual(
+			await loadSnapshotEncryptionKey({ mode: "aes-256-gcm" }, { [SNAPSHOT_ENCRYPTION_KEY_ENV]: unpadded }),
+			key,
+		);
+
+		const nonCanonicalLastChar = `${unpadded.slice(0, -1)}B=`;
+		for (const bad of ["", "not-a-key", hex.slice(0, 62), `${padded}x`, nonCanonicalLastChar, `${unpadded}=x`]) {
+			assert.throws(
+				() => assertSnapshotEncryptionKey(bad, "env", SNAPSHOT_ENCRYPTION_KEY_ENV),
+				(err: unknown) => err instanceof SnapshotConfigError && err.code === "invalid-setting",
+				`expected refusal for ${JSON.stringify(bad)}`,
+			);
+		}
+	});
+
+	test("refuses crafted base64 keys with long '=' runs in linear time", () => {
+		const adversarial = `${"A".repeat(43)}${"=".repeat(80_000)}x`;
+		const start = performance.now();
+		assert.throws(
+			() => assertSnapshotEncryptionKey(adversarial, "env", SNAPSHOT_ENCRYPTION_KEY_ENV),
+			(err: unknown) => err instanceof SnapshotConfigError && err.code === "invalid-setting",
+		);
+		const elapsedMs = performance.now() - start;
+		assert.ok(elapsedMs < 250, `Expected linear-time key validation, took ${elapsedMs.toFixed(1)} ms`);
+	});
 });
