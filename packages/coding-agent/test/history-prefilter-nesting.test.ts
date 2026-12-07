@@ -235,6 +235,16 @@ describe("history search prefilter flattening and query-shape fallback", () => {
 							state: "search_state",
 						},
 					});
+					const plan = raw
+						.prepare(`EXPLAIN QUERY PLAN ${stmt.sql}`)
+						.all(...(stmt.params as never[]))
+						.map((row) => String((row as { detail?: unknown }).detail ?? ""));
+					const rangeScans = plan.filter((line) => /SEARCH w USING COVERING INDEX .*modified_at>\?/.test(line));
+					assert.equal(
+						rangeScans.length,
+						2,
+						`listed=${listed} limit=${limit}: both found and walk must use modified_at>? covering-index bounds:\n${plan.join("\n")}`,
+					);
 					probes = 0;
 					const rows = raw.prepare(stmt.sql).all(...(stmt.params as never[])) as { walked: number }[];
 					assert.equal(rows.length, limit + 1);
