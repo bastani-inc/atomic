@@ -313,6 +313,33 @@ describe("interactive engine resource readiness", () => {
 		}
 	});
 
+	it("answers set_snapshots before optional resources are ready, so a host can set snapshots before its first prompt", async () => {
+		const harness = await createHarness();
+		const waitForResources = vi.fn(async () => {});
+		const runtime = new AgentSessionRuntime(
+			harness.session,
+			{ cwd: harness.tempDir, agentDir: harness.tempDir } as never,
+			async () => {
+				throw new Error("unused runtime factory");
+			},
+		);
+		const handle = createRpcCommandHandler({
+			runtimeHost: runtime,
+			getSession: () => harness.session,
+			rebindSession: async () => {},
+			output: vi.fn(),
+			waitForResources,
+		});
+
+		try {
+			const response = await handle({ id: "snapshots", type: "set_snapshots", on: false });
+			assert.ok(response?.success && response.command === "set_snapshots", JSON.stringify(response));
+			assert.equal(waitForResources.mock.calls.length, 0);
+		} finally {
+			harness.cleanup();
+		}
+	});
+
 	it("holds resource-dependent control commands and reacquires the current session", async () => {
 		const harness = await createHarness();
 		const replacement = await createHarness();
