@@ -150,6 +150,34 @@ describe("a fork within one storage checks the objects it re-stamped again befor
 		assert.equal(head?.snapshotId, outcome.report.snapshotId);
 	});
 
+	test("and publishes without stamping them again when they were stamped within half the grace period", async () => {
+		const env = await chainWith(() => {});
+		const putIfAbsent = LocalSnapshotObjectStore.prototype.putIfAbsent;
+		const touch = LocalSnapshotObjectStore.prototype.touch;
+		let published = false;
+		const restamped: string[] = [];
+		vi.spyOn(LocalSnapshotObjectStore.prototype, "putIfAbsent").mockImplementation(async function (
+			this: LocalSnapshotObjectStore,
+			...args: Parameters<typeof putIfAbsent>
+		) {
+			const result = await putIfAbsent.apply(this, args);
+			if (args[0].startsWith("manifests/")) published = true;
+			return result;
+		});
+		vi.spyOn(LocalSnapshotObjectStore.prototype, "touch").mockImplementation(async function (
+			this: LocalSnapshotObjectStore,
+			...args: Parameters<typeof touch>
+		) {
+			if (published) restamped.push(args[0]);
+			return await touch.apply(this, args);
+		});
+
+		const forked = await forkSnapshot({ fromChain: SOURCE, chain: "forked", ...env.common });
+
+		assert.equal((await env.headOf("forked"))?.snapshotId, forked.snapshotId);
+		assert.deepEqual(restamped, []);
+	});
+
 	test("and publishes nothing when one was removed meanwhile, saying the fork can be retried", async () => {
 		const { outcome, head, dataKey } = await forkWith((dataFile) => rmSync(dataFile));
 		assert.ok("error" in outcome, "the fork published");
