@@ -297,6 +297,9 @@ interface BucketSlice {
 	readonly srcFileOffset: number;
 }
 
+/** Bytes the buckets a split compresses at once may hold in memory together (see `splitBdiffIntoAlignedChunks`). */
+const MAX_SPLIT_IN_FLIGHT_BYTES = 512 * 1024 * 1024;
+
 /**
  * Splits a raw `BDIFFv1\0` file into fixed logical `chunkSizeBytes` bucket chunks, reusing
  * already-stored chunks from `previousChunks` whenever `(rawSha256, encoding)` matches so
@@ -363,9 +366,20 @@ export async function splitBdiffIntoAlignedChunks(
 	await mkdir(options.tempDir, { recursive: true, mode: 0o700 });
 	const handle = await open(rawBdiffPath, "r");
 	try {
+		// Each bucket in flight holds its bytes and their compressed copy: as many at once as fit in
+		// MAX_SPLIT_IN_FLIGHT_BYTES, counting the largest bucket, so large chunks of dense data don't take gigabytes.
+		const largestBucketBytes = sortedBuckets.reduce(
+			(largest, [, slices]) =>
+				Math.max(
+					largest,
+					slices.reduce((sum, s) => sum + s.range.length, 0),
+				),
+			0,
+		);
+		const memoryBound = Math.max(1, Math.floor(MAX_SPLIT_IN_FLIGHT_BYTES / (2 * largestBucketBytes + 1024 * 1024)));
 		const materialized = await runBounded(
 			sortedBuckets,
-			options.concurrency ?? 16,
+			Math.min(options.concurrency ?? 16, memoryBound),
 			async ([bucket, slices]): Promise<MaterializedBdiffChunk> => {
 				const rawBytes = slices.reduce((sum, s) => sum + s.range.length, 0);
 				const rawBuf = Buffer.alloc(rawBytes);
