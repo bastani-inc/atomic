@@ -10,8 +10,8 @@ import {
 } from "../../shared/types.js";
 import { subagentChildIdOfPath } from "../inprocess/control-registry.js";
 import { inheritedIntercomGroup } from "../shared/intercom-group.js";
-import type { SubagentAttemptReason } from "./attempt-notice.js";
 import { subagentStartStatus } from "../shared/start-progress.js";
+import type { SubagentAttemptReason } from "./attempt-notice.js";
 import {
 	isLiveOwnerlessChild,
 	isQueuedOwnerlessChild,
