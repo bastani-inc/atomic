@@ -449,6 +449,11 @@ class IntercomBroker {
   private storesReady = false;
   /** Frames that arrived while the files were made ready: handled in arrival order once they are. */
   private heldInput: Array<() => void> | undefined;
+  /**
+   * The connections a held frame came on: they are read no further until the frames are released, so a client that
+   * keeps writing meanwhile waits on its own socket, and what is held stays within what one read brought in.
+   */
+  private readonly pausedForHeldInput = new Set<net.Socket>();
 
   /**
    * Makes the files the broker keeps for sessions ready on threads of their own, before the first registration opens
@@ -490,6 +495,8 @@ class IntercomBroker {
       handle();
       return;
     }
+    socket.pause();
+    this.pausedForHeldInput.add(socket);
     const held = (): void => {
       if (socket.destroyed || socket.writableEnded) return;
       try {
@@ -507,12 +514,18 @@ class IntercomBroker {
     void this.prepareStores().then(() => this.releaseHeldInput());
   }
 
-  /** The files are ready: the frames held meanwhile are handled now, in one go, before any frame that comes later. */
+  /**
+   * The files are ready: the frames held meanwhile are handled now, in one go, before any frame that comes later, and
+   * the connections they came on are read again.
+   */
   private releaseHeldInput(): void {
     this.storesReady = true;
     const held = this.heldInput ?? [];
     this.heldInput = undefined;
     for (const handle of held) handle();
+    const paused = [...this.pausedForHeldInput];
+    this.pausedForHeldInput.clear();
+    for (const socket of paused) if (!socket.destroyed) socket.resume();
     this.scheduleShutdownCheck();
   }
 
@@ -2395,6 +2408,10 @@ class IntercomBroker {
       const { opener, source } = startup;
       for (let attempt = 0; !this.shuttingDown; attempt++) {
         try {
+          // The files opened below with the delivered-message authority (the away store) are made ready off the event
+          // loop first, as for the first registration: awaited here, before the router starts, so that the reservations
+          // mirrored below and the router's installation still follow each other with no wait between them.
+          await this.prepareStores();
           const opened = await opener.openIntercomBrokerState(source);
           this.openSharedEndedQueue = opened.state.openEndedChildQueue;
           let router: MultiNodeRouter;
@@ -2467,9 +2484,7 @@ class IntercomBroker {
           }
           // #4997: the asks a crashed or stopped broker left here between two top-level sessions move to the shared
           // state, as an away session's do, since either session may come back on another broker.
-          // The away store opens with the delivered-message authority, at the first registration otherwise; its files are
-          // made ready off the event loop first, as for that registration.
-          await this.prepareStores();
+          // The away store opens with the delivered-message authority, at the first registration otherwise.
           this.openDeliveredMessages();
           void router.publishAwayRoutes(this.pendingQuestions.movableDormant());
           if (this.shuttingDown) await router.close().catch(() => {});

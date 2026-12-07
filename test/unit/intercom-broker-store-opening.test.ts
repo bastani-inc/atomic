@@ -210,3 +210,55 @@ test(
 	},
 	SCENARIO_TIMEOUT_MS,
 );
+
+test(
+	"a connection that keeps writing while the first registration's files open is read no further until they are, then each of its frames is handled in order",
+	async () => {
+		const { root, socketPath } = await startBroker();
+		const first = await connected(socketPath);
+		const firstFrames = frames(first);
+		const now = Date.now();
+		writeMessage(first, {
+			type: "register",
+			session: {
+				name: "first",
+				cwd: root,
+				model: "test/model",
+				pid: process.pid,
+				startedAt: now,
+				lastActivity: now,
+			},
+		});
+		// 16 MiB written behind the registration: a broker that kept reading would hold all of it in memory meanwhile.
+		const pad = "x".repeat(1024 * 1024);
+		const requestIds = Array.from({ length: 16 }, () => randomUUID());
+		for (const requestId of requestIds) writeMessage(first, { type: "health", requestId, pad });
+		await new Promise((resolveWait) => setTimeout(resolveWait, 1_500));
+		assert.deepEqual(
+			firstFrames.received.map((frame) => frame.type),
+			[],
+			"nothing written behind the held registration was read while the files opened",
+		);
+		assert.ok(
+			first.writableLength > 8 * 1024 * 1024,
+			`the client still holds what the broker did not read (${first.writableLength} bytes)`,
+		);
+
+		const answered = () =>
+			firstFrames.received.flatMap((frame) =>
+				frame.type === "health" ? [frame.requestId] : frame.type === "registered" ? ["registered"] : [],
+			);
+		await vi.waitFor(() => assert.equal(answered().length, 1 + requestIds.length), {
+			timeout: BROKER_WAIT_MS,
+			interval: 20,
+		});
+		assert.deepEqual(
+			answered(),
+			["registered", ...requestIds],
+			"once the files are ready, the registration and then each frame behind it are handled in the order they were sent",
+		);
+		assert.equal(firstFrames.closed, false);
+		first.destroy();
+	},
+	SCENARIO_TIMEOUT_MS,
+);
