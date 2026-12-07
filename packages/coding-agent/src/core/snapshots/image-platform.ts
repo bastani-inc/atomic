@@ -2326,13 +2326,14 @@ async function thawLinuxMount(mountPoint: string): Promise<void> {
 			);
 			guard?.disarm();
 			// The guard holds the worktree folder open until it ends: an unmount right after would find it busy.
+			// The guard never keeps this process running, so the wait's timer does: a process that only saves would
+			// otherwise end here, before its save is stored.
 			if (guard !== undefined) {
 				let timer: NodeJS.Timeout | undefined;
 				await Promise.race([
 					guard.ended,
 					new Promise<void>((done) => {
 						timer = setTimeout(done, LINUX_THAW_TIMEOUT_MS);
-						timer.unref();
 					}),
 				]);
 				clearTimeout(timer);
