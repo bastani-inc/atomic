@@ -10,7 +10,8 @@ import {
 	deliverToLaunchingSession,
 	type TaskCompletionMessage,
 } from "../../packages/coding-agent/src/core/tasks/child-command-owner.js";
-import type { OperationId, TaskId } from "../../packages/coding-agent/src/core/tasks/contracts.js";
+import type { TaskId } from "../../packages/coding-agent/src/core/tasks/contracts.js";
+import { shellGate } from "../../packages/coding-agent/test/helpers/shell-gate.js";
 import type { AgentConfig } from "../../packages/subagents/src/agents/agent-types.ts";
 import { runSync } from "../../packages/subagents/src/runs/foreground/execution.js";
 import { runSingleInProcess } from "../../packages/subagents/src/runs/foreground/inprocess-run-sync.ts";
@@ -28,9 +29,8 @@ import { clearSubagentControls } from "../../packages/subagents/src/runs/inproce
 import { liveChildEnvironment } from "../helpers/live-child-environment.js";
 
 const LIVE_CHILD_TIMEOUT_MS = 120_000;
-const shellCommand =
-	process.platform === "win32" ? "$v = [Console]::ReadLine(); Write-Output 'built'" : "read v; printf built";
 const shellTool = process.platform === "win32" ? "powershell" : "bash";
+const shellPrint = shellTool === "powershell" ? "Write-Output 'built'" : "printf built";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -58,12 +58,13 @@ test(
 		const parentCommandTaskOwner = createChildCommandTaskOwner(() => host);
 		const store = new MemorySessionStore();
 		const childSession = await SessionManager.create(store, env.root);
+		const gate = shellGate(shellTool, shellPrint);
 		env.faux.setResponses([
 			fauxAssistantMessage(
 				[
 					fauxToolCall(
 						shellTool,
-						{ command: shellCommand, wait: { kind: "background" }, timeout: 30 },
+						{ command: gate.command, wait: { kind: "background" }, timeout: 30 },
 						{ id: "sh-1" },
 					),
 				],
@@ -100,13 +101,7 @@ test(
 
 		const task = host.resolveTask(taskId);
 		assert.ok(task.ok);
-		const { supervisor } = host.ownerBinding;
-		const input = supervisor.taskStdin(task.value);
-		assert.ok(input.ok);
-		await supervisor.writeTaskInput(input.value, crypto.randomUUID() as OperationId, {
-			kind: "bytes",
-			bytes: Buffer.from("go\n"),
-		});
+		gate.open();
 		await host.waitForTask(taskId);
 		const [record] = host.taskRecords(new Set([taskId]));
 		assert.equal(record?.launchedBy, childSession.getSessionId(), "the shell names the child's session");
@@ -124,18 +119,6 @@ test(
 	LIVE_CHILD_TIMEOUT_MS,
 );
 
-async function writeLine(host: AgentTaskHost, taskId: TaskId): Promise<void> {
-	const task = host.resolveTask(taskId);
-	assert.ok(task.ok);
-	const { supervisor } = host.ownerBinding;
-	const input = supervisor.taskStdin(task.value);
-	assert.ok(input.ok);
-	await supervisor.writeTaskInput(input.value, crypto.randomUUID() as OperationId, {
-		kind: "bytes",
-		bytes: Buffer.from("go\n"),
-	});
-}
-
 test(
 	"a released background subagent's finished shell task is held in its record and wakes it, not its launcher (#4326)",
 	async () => {
@@ -150,12 +133,13 @@ test(
 		dispatcher.handle(subagentWakeNamespace(ownerSessionId), async (_key, batch) => void wakes.push(...batch));
 		const store = new MemorySessionStore();
 		const childSession = await SessionManager.create(store, env.root);
+		const gate = shellGate(shellTool, shellPrint);
 		env.faux.setResponses([
 			fauxAssistantMessage(
 				[
 					fauxToolCall(
 						shellTool,
-						{ command: shellCommand, wait: { kind: "background" }, timeout: 30 },
+						{ command: gate.command, wait: { kind: "background" }, timeout: 30 },
 						{ id: "sh-1" },
 					),
 				],
@@ -203,7 +187,7 @@ test(
 			)[0];
 		assert.ok(taskId);
 
-		await writeLine(host, taskId);
+		gate.open();
 		await host.waitForTask(taskId);
 		await deliverToLaunchingSession(host, childSession.getSessionId(), taskId, {
 			customType: "task_completion",

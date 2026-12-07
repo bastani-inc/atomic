@@ -30,7 +30,6 @@ import {
 	settled,
 	startBackground,
 	tool,
-	waitingCommand,
 } from "./reload-shells.js";
 import { createHarness } from "./suite/harness.js";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.js";
@@ -176,9 +175,7 @@ test("a /reload that raises tasks.maxShellCommands starts another session's queu
 	const started = join(strict.tempDir, "queued-shell-started");
 	const queued = await startBackground(
 		session,
-		process.platform === "win32"
-			? `New-Item -ItemType File -Path '${started}' | Out-Null; ${waitingCommand}`
-			: `touch '${started}'; ${waitingCommand}`,
+		process.platform === "win32" ? `New-Item -ItemType File -Path '${started}' | Out-Null; ` : `touch '${started}'; `,
 	);
 	assert.ok(session.getAgentTaskHost().ownerBinding.supervisor.commandSlotPlace(lease(session, queued)));
 	settings.withLock("global", () => JSON.stringify({ tasks: { maxShellCommands: 4 } }));
@@ -310,7 +307,7 @@ test("an extension's task owner from before /reload refuses every use after it, 
 	const current = held[1];
 	assert.ok(current, "the reloaded generation reached the owner");
 	assert.ok(current.resolveTask(id).ok, "the reloaded generation reaches the shell from before the reload");
-	await finish(session, id);
+	finish(id);
 	assert.equal((await settled(session, id)).kind, "completed");
 });
 
@@ -398,7 +395,7 @@ test("a task watch an extension kept from before /reload sees nothing the reload
 		"the reloaded generation watches the owner",
 	);
 	current.value.dispose();
-	await finish(session, id);
+	finish(id);
 	assert.equal((await settled(session, id)).kind, "completed");
 });
 
@@ -554,12 +551,12 @@ test("what an extension set in its task owner's binding lasts until /reload reti
 		};
 		const { session, harness } = await generations(rebinding);
 		const before = await startBackground(session);
-		await finish(session, before);
+		finish(before);
 		await settled(session, before);
 		await vi.waitFor(() => assert.deepEqual(settledSeen, [before]), { timeout: 10_000 });
 		await session.reload();
 		const after = await startBackground(session);
-		await finish(session, after);
+		finish(after);
 		await settled(session, after);
 		// The session's own callback is back: the shell's notice arrives.
 		await vi.waitFor(

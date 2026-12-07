@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { afterEach, test, vi } from "vitest";
 import { ChildTaskWaits, createChildCommandTaskOwner } from "../src/core/tasks/child-command-owner.js";
 import type { OperationId } from "../src/core/tasks/contracts.js";
-import { chat, disposeHarnesses, finish, notices, settled, startBackground, waitingCommand } from "./reload-shells.js";
+import { chat, disposeHarnesses, finish, gatedShell, notices, settled, startBackground } from "./reload-shells.js";
 
 afterEach(disposeHarnesses);
 
@@ -14,7 +14,7 @@ test("a shell that ends while the session reloads delivers one notice, once the 
 	let duringReload: string[] | undefined;
 	await session.reload({
 		async beforeSessionStart() {
-			await finish(session, id);
+			finish(id);
 			assert.equal((await settled(session, id)).kind, "completed");
 			await session._taskCompletionOutbox?.flush();
 			duringReload = notices(harness);
@@ -41,21 +41,23 @@ test("a subagent's shell that ends while its parent reloads reaches the subagent
 		},
 		new ChildTaskWaits(),
 	);
+	const shell = gatedShell();
 	const started = await owner.supervisor.startCommandTask(
 		owner.owner,
-		{ kind: "command", command: waitingCommand, terminal: { kind: "pipe" }, launchedBy: "child-session" },
+		{ kind: "command", command: shell.command, terminal: { kind: "pipe" }, launchedBy: "child-session" },
 		crypto.randomUUID() as OperationId,
 		undefined,
 		"subagent-child",
 	);
 	assert.ok(started.ok);
 	const id = owner.supervisor.taskReference(started.value).taskId;
+	shell.track(id);
 	owner.onCommandStarted?.(id);
 	assert.ok((await owner.supervisor.initialObservation(started.value, { kind: "background" })).ok);
 	let duringReload: string[] | undefined;
 	await session.reload({
 		async beforeSessionStart() {
-			await finish(session, id);
+			finish(id);
 			assert.equal((await settled(session, id)).kind, "completed");
 			// Its notice is recorded, or already went.
 			await vi.waitFor(

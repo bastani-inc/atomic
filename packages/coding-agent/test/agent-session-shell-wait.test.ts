@@ -8,8 +8,9 @@ import { createAgentSession } from "../src/core/sdk.js";
 import type { CreateAgentSessionOptions } from "../src/core/sdk-types.js";
 import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
-import type { OperationId, TaskId } from "../src/core/tasks/contracts.js";
+import type { TaskId } from "../src/core/tasks/contracts.js";
 import type { BashToolDetails } from "../src/core/tools/bash.js";
+import { type ShellGate, shellGate } from "./helpers/shell-gate.js";
 import { createHarness } from "./suite/harness.js";
 import { createTestResourceLoader } from "./utilities.js";
 
@@ -35,10 +36,12 @@ vi.mock("../src/utils/shell.js", async (importOriginal) => {
 
 const NO_BUILTINS = { subagents: false, mcp: false, "web-access": false, intercom: false } as const;
 const launchShell = process.platform === "win32" ? "powershell" : "bash";
-const commands = {
-	powershell: "$value = [Console]::ReadLine(); Write-Output 'registry completed once'; exit 7",
-	bash: "read value; printf 'registry completed once'; exit 7",
+const then = {
+	powershell: "Write-Output 'registry completed once'; exit 7",
+	bash: "printf 'registry completed once'; exit 7",
 };
+/** The gates each shell still waits at, in order, by its task ID: `release` opens the next. */
+const gates = new Map<TaskId, ShellGate[]>();
 
 function tool(session: AgentSession, name: "bash" | "powershell") {
 	const registered = session.agent.state.tools.find((item) => item.name === name);
@@ -47,29 +50,23 @@ function tool(session: AgentSession, name: "bash" | "powershell") {
 }
 
 async function start(session: AgentSession, name: "bash" | "powershell" = launchShell) {
+	const gate = shellGate(name, then[name]);
 	const result = await tool(session, name).execute("launch", {
-		command: commands[name],
+		command: gate.command,
 		wait: { kind: "background" },
 		timeout: 20,
 	});
 	const observation = (result.details as BashToolDetails).observation;
 	assert.equal(observation?.kind, "yielded");
 	assert.ok(observation);
+	gates.set(observation.taskId, [gate]);
 	return observation.taskId;
 }
 
-async function release(session: AgentSession, id: TaskId) {
-	const host = session.getAgentTaskHost();
-	const task = host.resolveTask(id);
-	assert.ok(task.ok);
-	const { supervisor } = host.ownerBinding;
-	const input = supervisor.taskStdin(task.value);
-	assert.ok(input.ok);
-	const written = await supervisor.writeTaskInput(input.value, crypto.randomUUID() as OperationId, {
-		kind: "bytes",
-		bytes: Buffer.from("ready\n"),
-	});
-	assert.ok(written.ok);
+function release(id: TaskId) {
+	const gate = gates.get(id)?.shift();
+	assert.ok(gate, `${id} waits at a gate`);
+	gate.open();
 }
 
 for (const name of ["bash", "powershell"] as const) {
@@ -82,16 +79,19 @@ for (const name of ["bash", "powershell"] as const) {
 		const { session } = harness;
 		session.pauseQueuedMessages();
 		try {
+			const firstGate = shellGate(launchShell);
+			const lastGate = shellGate(launchShell);
 			const launched = await tool(session, launchShell).execute("launch", {
 				command:
 					launchShell === "powershell"
-						? "$value = [Console]::ReadLine(); [Console]::Write(('a' * 8192) + 'later-page'); $value = [Console]::ReadLine(); [Console]::Write('terminal'); exit 7"
-						: "read value; printf '%8192s' '' | tr ' ' a; printf 'later-page'; read value; printf terminal; exit 7",
+						? `${firstGate.command}; [Console]::Write(('a' * 8192) + 'later-page'); ${lastGate.command}; [Console]::Write('terminal'); exit 7`
+						: `${firstGate.command}; printf '%8192s' '' | tr ' ' a; printf 'later-page'; ${lastGate.command}; printf terminal; exit 7`,
 				wait: { kind: "background" },
 				timeout: 20,
 			});
 			const id = (launched.details as BashToolDetails).observation!.taskId;
-			await release(session, id);
+			gates.set(id, [firstGate, lastGate]);
+			release(id);
 			const host = session.getAgentTaskHost();
 			const task = host.resolveTask(id);
 			assert.ok(task.ok);
@@ -118,7 +118,7 @@ for (const name of ["bash", "powershell"] as const) {
 			assert.match(second.content[0].type === "text" ? second.content[0].text : "", /^later-page\n\n/);
 			const empty = await tool(session, name).execute("caught-up", { action: "wait", id, budgetMs: 0 });
 			assert.match(empty.content[0].type === "text" ? empty.content[0].text : "", /^\(no output\)\n\n/);
-			await release(session, id);
+			release(id);
 			const terminal = await tool(session, name).execute("settle", { action: "wait", id, budgetMs: 10000 });
 			assert.equal((terminal.details as BashToolDetails).exitCode, 7);
 			assert.match(
@@ -145,7 +145,7 @@ for (const name of ["bash", "powershell"] as const) {
 				assert.equal(observation?.kind, "yielded");
 				assert.equal(observation?.taskId, id);
 			}
-			await release(session, id);
+			release(id);
 			const result = await tool(session, name).execute("settle", { action: "wait", id, budgetMs: 10000 });
 			const details = result.details as BashToolDetails;
 			assert.equal(details.observation?.kind, "settled");
@@ -177,7 +177,7 @@ for (const name of ["bash", "powershell"] as const) {
 			const owner = session.getAgentTaskHost();
 			await session.reload();
 			assert.equal(session.getAgentTaskHost(), owner, "the reload keeps the task owner");
-			await release(session, id);
+			release(id);
 			const result = await tool(session, name).execute("after-reload", { action: "wait", id, budgetMs: 10000 });
 			const details = result.details as BashToolDetails;
 			assert.equal(details.observation?.kind, "settled");
@@ -189,7 +189,7 @@ for (const name of ["bash", "powershell"] as const) {
 			);
 			const newId = await start(session);
 			assert.notEqual(newId, id);
-			await release(session, newId);
+			release(newId);
 			// The first shell's notice can reach the session during this wait, and a message for the session releases a
 			// wait without stopping the command: wait again until it settles.
 			let next = await tool(session, name).execute("new", { action: "wait", id: newId, budgetMs: 10000 });
@@ -229,7 +229,7 @@ for (const name of ["bash", "powershell"] as const) {
 			assert.equal(observation?.kind, "yielded");
 			assert.equal(observation?.taskId, id);
 			if (observation?.kind === "yielded") assert.equal(observation.reason, "input-needed");
-			await release(session, id);
+			release(id);
 			const result = await tool(session, name).execute("settle", { action: "wait", id });
 			assert.equal((result.details as BashToolDetails).exitCode, 7);
 		} finally {
@@ -309,7 +309,7 @@ for (const name of ["bash", "powershell"] as const) {
 			});
 			assert.equal((result.details as BashToolDetails).observation?.kind, "yielded");
 			assert.equal((result.details as BashToolDetails).observation?.taskId, currentId);
-			await release(replacement, currentId);
+			release(currentId);
 			const terminal = await tool(replacement, name).execute("settle", {
 				action: "wait",
 				id: currentId,
@@ -338,7 +338,7 @@ test.runIf(process.platform === "win32" || !!process.env.ATOMIC_TEST_PWSH)(
 			const id = await start(session, "powershell");
 			const polled = await tool(session, "powershell").execute("poll", { action: "wait", id, budgetMs: 0 });
 			assert.equal((polled.details as BashToolDetails).observation?.taskId, id);
-			await release(session, id);
+			release(id);
 			const result = await tool(session, "powershell").execute("settle", { action: "wait", id, budgetMs: 10000 });
 			assert.equal((result.details as BashToolDetails).exitCode, 7);
 			assert.match(

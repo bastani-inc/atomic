@@ -17,8 +17,7 @@ import { runAgentTask } from "../../packages/subagents/src/runs/foreground/task-
 import type { liveChildEnvironment } from "./live-child-environment.js";
 
 export const SHELL_TOOL = process.platform === "win32" ? "powershell" : "bash";
-const SHELL_COMMAND =
-	process.platform === "win32" ? "$v = [Console]::ReadLine(); Write-Output 'built'" : "read v; printf built";
+const SHELL_COMMAND = process.platform === "win32" ? "Start-Sleep -Seconds 600" : "sleep 600";
 const SHELL_TIMEOUT_SECONDS = 120;
 
 const builder: AgentConfig = {

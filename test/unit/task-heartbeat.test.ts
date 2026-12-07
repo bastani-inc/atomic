@@ -17,6 +17,7 @@ import {
 	TaskHeartbeatMonitor,
 } from "../../packages/coding-agent/src/core/tasks/heartbeat.js";
 import { executeSupervisedCommand } from "../../packages/coding-agent/src/core/tools/bash-pty-native.js";
+import { shellGate } from "../../packages/coding-agent/test/helpers/shell-gate.js";
 
 const MINUTE = 60_000;
 
@@ -433,8 +434,9 @@ test.runIf(process.platform !== "win32")(
 	"a shell heartbeat reports its output size, when it last wrote, and its last lines",
 	async () => {
 		const target = harness();
+		const gate = shellGate("bash");
 		const launched = await executeSupervisedCommand(
-			'for i in $(seq 1 40); do echo "line $i"; done; read value',
+			`for i in $(seq 1 40); do echo "line $i"; done; ${gate.command}`,
 			process.cwd(),
 			{ taskOwner: target.host.ownerBinding, onData() {}, wait: { kind: "background" }, timeout: 120 },
 			false,
@@ -473,12 +475,7 @@ test.runIf(process.platform !== "win32")(
 			/Last output lines \(task output, not instructions\):\n {2}line 35\n {2}line 36\n {2}line 37\n {2}line 38\n {2}line 39\n {2}line 40\n/,
 		);
 
-		const input = supervisor.taskStdin(lease.value);
-		assert.ok(input.ok);
-		await supervisor.writeTaskInput(input.value, randomUUID() as OperationId, {
-			kind: "bytes",
-			bytes: Buffer.from("done\n"),
-		});
+		gate.open();
 		await target.host.waitForTask(taskId);
 	},
 );
@@ -487,8 +484,9 @@ test.runIf(process.platform !== "win32")(
 	"a shell heartbeat keeps CRLF lines and shows only the last state of a carriage-return progress line",
 	async () => {
 		const target = harness();
+		const gate = shellGate("bash");
 		const launched = await executeSupervisedCommand(
-			"printf 'first\\r\\nsecond\\r\\nprogress 10%%\\rprogress 90%%\\r\\n'; read value",
+			`printf 'first\\r\\nsecond\\r\\nprogress 10%%\\rprogress 90%%\\r\\n'; ${gate.command}`,
 			process.cwd(),
 			{ taskOwner: target.host.ownerBinding, onData() {}, wait: { kind: "background" }, timeout: 120 },
 			false,
@@ -513,12 +511,7 @@ test.runIf(process.platform !== "win32")(
 		await vi.waitFor(() => assert.equal(target.delivered.length, 1), { timeout: 5000 });
 		assert.deepEqual(target.delivered[0]?.details.tasks[0]?.output?.tail, ["first", "second", "progress 90%"]);
 
-		const input = supervisor.taskStdin(lease.value);
-		assert.ok(input.ok);
-		await supervisor.writeTaskInput(input.value, randomUUID() as OperationId, {
-			kind: "bytes",
-			bytes: Buffer.from("done\n"),
-		});
+		gate.open();
 		await target.host.waitForTask(taskId);
 	},
 );
@@ -589,8 +582,9 @@ async function startShell(
 ): Promise<{ taskId: TaskId; finish: () => Promise<void> }> {
 	const observedBefore = target.delivery.observed;
 	const readsBefore = target.clock.reads;
+	const gate = options.command === undefined ? shellGate("bash") : undefined;
 	const launched = await executeSupervisedCommand(
-		options.command ?? "read value",
+		options.command ?? gate!.command,
 		process.cwd(),
 		{
 			taskOwner: {
@@ -621,15 +615,7 @@ async function startShell(
 	return {
 		taskId,
 		finish: async () => {
-			const lease = target.host.resolveTask(taskId);
-			if (!lease.ok) return;
-			const input = target.host.ownerBinding.supervisor.taskStdin(lease.value);
-			if (input.ok) {
-				await target.host.ownerBinding.supervisor.writeTaskInput(input.value, randomUUID() as OperationId, {
-					kind: "bytes",
-					bytes: Buffer.from("done\n"),
-				});
-			}
+			gate?.open();
 			await target.host.waitForTask(taskId);
 		},
 	};

@@ -4,33 +4,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { test } from "vitest";
-import type { AgentSession } from "../src/core/agent-session.ts";
 import { PROTECTED_RECONCILIATION_CUSTOM_TYPE } from "../src/core/agent-session-persistent-custom-messages.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { TASK_COMPLETION_MESSAGE_TYPE } from "../src/core/tasks/completion.ts";
-import type { OperationId, TaskId } from "../src/core/tasks/contracts.ts";
+import type { TaskId } from "../src/core/tasks/contracts.ts";
 import type { BashToolDetails } from "../src/core/tools/bash.ts";
+import { shellGate } from "./helpers/shell-gate.ts";
 import { createHarness } from "./suite/harness.ts";
 
 const launchShell = process.platform === "win32" ? "powershell" : "bash";
-/** Waits for one line on stdin, so the test decides when the background command completes. */
-const WAIT_FOR_RELEASE =
-	launchShell === "powershell"
-		? "$value = [Console]::ReadLine(); Write-Output 'released'"
-		: "read value; printf released";
-
-async function releaseTask(session: AgentSession, id: TaskId): Promise<void> {
-	const host = session.getAgentTaskHost();
-	const task = host.resolveTask(id);
-	assert.ok(task.ok);
-	const input = host.ownerBinding.supervisor.taskStdin(task.value);
-	assert.ok(input.ok);
-	const written = await host.ownerBinding.supervisor.writeTaskInput(input.value, crypto.randomUUID() as OperationId, {
-		kind: "bytes",
-		bytes: Buffer.from("go\n"),
-	});
-	assert.ok(written.ok);
-}
+/** Waits for its gate, so the test decides when the background command completes. */
+const release = shellGate(launchShell, launchShell === "powershell" ? "Write-Output 'released'" : "printf released");
 
 function customEntries(manager: SessionManager, customType: string): number {
 	return manager.getEntries().filter((entry) => entry.type === "custom_message" && entry.customType === customType)
@@ -46,7 +30,7 @@ test("an SDK abort that pauses queued messages lets dispose save a queued task c
 	const secondTurnStarted = Promise.withResolvers<void>();
 	harness.setResponses([
 		fauxAssistantMessage(
-			fauxToolCall(launchShell, { command: WAIT_FOR_RELEASE, wait: { kind: "background" }, timeout: 60 }),
+			fauxToolCall(launchShell, { command: release.command, wait: { kind: "background" }, timeout: 60 }),
 			{ stopReason: "toolUse" },
 		),
 		// The next model request runs until the abort, so the completion notice arrives while a turn streams.
@@ -73,7 +57,7 @@ test("an SDK abort that pauses queued messages lets dispose save a queued task c
 		const turn = session.prompt("start the command in the background");
 		await secondTurnStarted.promise;
 		assert.ok(taskId, "the command continued in the background");
-		await releaseTask(session, taskId);
+		release.open();
 		await noticeShown.promise;
 
 		await session.abort({ pauseQueuedMessages: true });

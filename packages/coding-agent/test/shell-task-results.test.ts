@@ -6,13 +6,14 @@ import { stripVTControlCharacters } from "node:util";
 import type { Component, TUI } from "@bastani/atomic-tui";
 import { afterEach, beforeAll, describe, test, vi } from "vitest";
 import { AgentTaskHost } from "../src/core/tasks/agent-adapter.js";
-import type { CancelReceipt, OperationId, TaskId, WaitOutcome } from "../src/core/tasks/contracts.js";
+import type { CancelReceipt, TaskId, WaitOutcome } from "../src/core/tasks/contracts.js";
 import type { BashToolDetails } from "../src/core/tools/bash.js";
 import { createBashToolDefinition } from "../src/core/tools/bash.js";
 import { createKillToolDefinition } from "../src/core/tools/kill.js";
 import { createPowerShellToolDefinition } from "../src/core/tools/powershell.js";
 import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
 import { initTheme, theme } from "../src/modes/interactive/theme/theme.js";
+import { shellGate } from "./helpers/shell-gate.js";
 
 const WIDTH = 120;
 const FORBIDDEN_IN_UI = /"kind"|ownerId|artifactId|byteCount|omittedRanges|waitId|UnknownTask: UnknownTask/;
@@ -63,29 +64,15 @@ async function outputContains(owner: AgentTaskHost, id: TaskId, text: string) {
 	);
 }
 
-async function release(owner: AgentTaskHost, id: TaskId) {
-	const task = owner.resolveTask(id);
-	assert.ok(task.ok);
-	const input = owner.ownerBinding.supervisor.taskStdin(task.value);
-	assert.ok(input.ok);
-	assert.ok(
-		(
-			await owner.ownerBinding.supervisor.writeTaskInput(input.value, crypto.randomUUID() as OperationId, {
-				kind: "bytes",
-				bytes: Buffer.from("ready\n"),
-			})
-		).ok,
-	);
-}
-
 /**
  * Launch a command in the background and let it run only once the launch has yielded. A command that
  * settles before its background yield is observed returns its result inline, with no task to wait on,
  * and a trivial command can settle within milliseconds of admission.
  */
 async function launchReleased(owner: AgentTaskHost, command: string): Promise<TaskId> {
-	const id = await launch(owner, `read value; ${command}`);
-	await release(owner, id);
+	const gate = shellGate("bash", command);
+	const id = await launch(owner, gate.command);
+	gate.open();
 	return id;
 }
 
@@ -197,7 +184,7 @@ describe("shell task results are friendly (#3828)", () => {
 			async () => {
 				const owner = host();
 				try {
-					const id = await launch(owner, "printf 'compiling\\n'; read value");
+					const id = await launch(owner, "printf 'compiling\\n'; sleep 600");
 					await outputContains(owner, id, "compiling");
 					const tool = factory(process.cwd(), { taskOwner: owner.ownerBinding });
 					const args = { action: "wait", id, budgetMs: 0 } as const;
@@ -212,7 +199,6 @@ describe("shell task results are friendly (#3828)", () => {
 						"⧗ still running · showing output so far",
 						"compiling",
 					]);
-					await release(owner, id);
 				} finally {
 					await owner.close("session-close");
 				}
@@ -222,7 +208,7 @@ describe("shell task results are friendly (#3828)", () => {
 		test.runIf(process.platform !== "win32")(`${factory.name} renders a cancelled task (#3828)`, async () => {
 			const owner = host();
 			try {
-				const id = await launch(owner, "printf 'started\\n'; read value");
+				const id = await launch(owner, "printf 'started\\n'; sleep 600");
 				await outputContains(owner, id, "started");
 				const kill = createKillToolDefinition({ taskOwner: () => owner.ownerBinding });
 				await kill.execute("stop", { id });
@@ -271,7 +257,7 @@ describe("shell task results are friendly (#3828)", () => {
 			async () => {
 				const owner = host();
 				try {
-					const id = await launch(owner, "printf 'x\\n'; read value");
+					const id = await launch(owner, "printf 'x\\n'; sleep 600");
 					const observation: WaitOutcome = {
 						kind: "settled",
 						taskId: id,
@@ -290,7 +276,6 @@ describe("shell task results are friendly (#3828)", () => {
 					const lines = row(tool, args, outcome);
 					assert.equal(lines[1], "✗ failed · could not execute shell");
 					for (const line of lines) assert.doesNotMatch(line, FORBIDDEN_IN_UI);
-					await release(owner, id);
 				} finally {
 					await owner.close("session-close");
 				}
@@ -491,7 +476,7 @@ describe("kill results are friendly (#3828)", () => {
 	async function killWith(build: Receipt) {
 		const owner = host();
 		try {
-			const id = await launch(owner, "printf 'x'; read value");
+			const id = await launch(owner, "printf 'x'; sleep 600");
 			const cancel = vi
 				.spyOn(owner.ownerBinding.supervisor, "cancelTask")
 				.mockResolvedValue({ ok: true, value: build(id) });
@@ -600,7 +585,7 @@ describe("kill results are friendly (#3828)", () => {
 		async () => {
 			const owner = host();
 			try {
-				const id = await launch(owner, "printf 'x'; read value");
+				const id = await launch(owner, "printf 'x'; sleep 600");
 				const cancel = vi
 					.spyOn(owner.ownerBinding.supervisor, "cancelTask")
 					.mockResolvedValue({ ok: false, error: { code: "CleanupFailed", message: "termination denied" } });

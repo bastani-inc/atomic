@@ -6,7 +6,7 @@ import type { AgentSessionInternalSurface } from "../src/core/agent-session-meth
 import type { SessionManager } from "../src/core/session-manager.js";
 import type { AgentTaskHost } from "../src/core/tasks/agent-adapter.js";
 import { pendingTaskCompletionIntents, TASK_COMPLETION_MESSAGE_TYPE } from "../src/core/tasks/completion.js";
-import type { OperationId, TaskId } from "../src/core/tasks/contracts.js";
+import type { TaskId } from "../src/core/tasks/contracts.js";
 import {
 	type SettledShell,
 	SettledShellPool,
@@ -14,6 +14,7 @@ import {
 	SHELL_OUTPUT_NOT_KEPT,
 } from "../src/core/tasks/settled-shells.js";
 import type { BashToolDetails } from "../src/core/tools/bash.js";
+import { type ShellGate, shellGate } from "./helpers/shell-gate.js";
 import { createHarness, type Harness } from "./suite/harness.js";
 
 const harnesses: Harness[] = [];
@@ -28,10 +29,8 @@ afterEach(async () => {
 
 const shellName = process.platform === "win32" ? "powershell" : "bash";
 const MARKER = "notice-output-marker-7f3a";
-const command =
-	process.platform === "win32"
-		? `$value = [Console]::ReadLine(); Write-Output '${MARKER}'`
-		: `read value; printf '${MARKER}'`;
+/** Each shell's gate, by its task ID: `finish` opens it. */
+const gates = new Map<TaskId, ShellGate>();
 
 async function chat(options?: Parameters<typeof createHarness>[0]): Promise<Harness> {
 	const harness = await createHarness(options);
@@ -42,24 +41,25 @@ async function chat(options?: Parameters<typeof createHarness>[0]): Promise<Harn
 async function startBackground(session: AgentSession): Promise<TaskId> {
 	const shell = session.agent.state.tools.find((tool) => tool.name === shellName);
 	assert.ok(shell, `${shellName} is registered`);
-	const result = await shell.execute("launch", { command, wait: { kind: "background" }, timeout: 30 });
+	const gate = shellGate(shellName, process.platform === "win32" ? `Write-Output '${MARKER}'` : `printf '${MARKER}'`);
+	const result = await shell.execute("launch", { command: gate.command, wait: { kind: "background" }, timeout: 30 });
 	const observation = (result.details as BashToolDetails).observation;
 	assert.equal(observation?.kind, "yielded");
+	gates.set(observation.taskId, gate);
 	return observation.taskId;
 }
 
-async function finish(session: AgentSession, id: TaskId): Promise<void> {
-	const host = session.getAgentTaskHost();
-	const task = host.resolveTask(id);
-	assert.ok(task.ok);
-	const { supervisor } = host.ownerBinding;
-	const input = supervisor.taskStdin(task.value);
-	assert.ok(input.ok);
-	const written = await supervisor.writeTaskInput(input.value, crypto.randomUUID() as OperationId, {
-		kind: "bytes",
-		bytes: Buffer.from("go\n"),
-	});
-	assert.ok(written.ok);
+/** The command a shell ran. */
+function commandOf(id: TaskId): string {
+	const gate = gates.get(id);
+	assert.ok(gate, `${id} was started with a gate`);
+	return gate.command;
+}
+
+function finish(id: TaskId): void {
+	const gate = gates.get(id);
+	assert.ok(gate, `${id} was started with a gate`);
+	gate.open();
 }
 
 /** What the owner shows once it evicts a finished task: no record, and a lookup that refuses with `TaskEvicted`. */
@@ -117,7 +117,7 @@ test("a shell notice built after its task's record was evicted still shows the c
 
 	// Under load the notice is built long after the task settled: hold the intent's save until the record is gone.
 	const held = holdIntentSaves(sessionManager);
-	await finish(session, id);
+	finish(id);
 	await held.saving;
 	evict(host, id);
 	held.release();
@@ -127,7 +127,7 @@ test("a shell notice built after its task's record was evicted still shows the c
 	await session.agent.waitForIdle();
 	const [notice] = noticeTexts(sessionManager);
 	assert.ok(notice?.includes(MARKER), `the notice shows the output: ${notice}`);
-	assert.ok(notice?.includes(command.slice(0, 20)), `the notice names the command: ${notice}`);
+	assert.ok(notice?.includes(commandOf(id).slice(0, 20)), `the notice names the command: ${notice}`);
 	assert.ok(requests[0]?.includes(MARKER), "the model request carried the output");
 });
 
@@ -169,8 +169,8 @@ test("a shell notice whose output was dropped past the memory budget, with its t
 	const held = holdIntentSaves(sessionManager);
 	// Past the budget the store keeps only the command; the owner has removed the task too.
 	vi.spyOn(SettledShells.prototype, "read").mockReturnValue(undefined);
-	vi.spyOn(SettledShells.prototype, "droppedCommand").mockReturnValue(command);
-	await finish(session, id);
+	vi.spyOn(SettledShells.prototype, "droppedCommand").mockReturnValue(commandOf(id));
+	finish(id);
 	await held.saving;
 	evict(host, id);
 	held.release();
@@ -180,7 +180,7 @@ test("a shell notice whose output was dropped past the memory budget, with its t
 	await session.agent.waitForIdle();
 	const [notice] = noticeTexts(sessionManager);
 	assert.ok(notice?.includes("Output not kept"), `the notice says its output was not kept: ${notice}`);
-	assert.ok(notice?.includes(command.slice(0, 20)), `the notice names the command: ${notice}`);
+	assert.ok(notice?.includes(commandOf(id).slice(0, 20)), `the notice names the command: ${notice}`);
 });
 
 test("a shell notice lets go of its kept output once it is handed over, before it is acknowledged", async () => {
@@ -198,7 +198,7 @@ test("a shell notice lets go of its kept output once it is handed over, before i
 		}
 		return append(entries);
 	});
-	await finish(session, await startBackground(session));
+	finish(await startBackground(session));
 	await acknowledging.promise;
 
 	assert.equal(noticeTexts(sessionManager).length, 1, "the notice is in the transcript");
@@ -218,7 +218,7 @@ test("once shell notices are delivered or skipped, nothing is kept for them", as
 		await shellTool.execute(`run-${index}`, {
 			command: process.platform === "win32" ? `Write-Output 'fg ${index}'` : `printf 'fg ${index}'`,
 		});
-	for (let index = 0; index < 2; index++) await finish(session, await startBackground(session));
+	for (let index = 0; index < 2; index++) finish(await startBackground(session));
 
 	// Every notice record is acknowledged, whether its notice was delivered or skipped. A background shell may also save
 	// a record for a restart to deliver, which its own notice acknowledges, so the acknowledgements are not counted.

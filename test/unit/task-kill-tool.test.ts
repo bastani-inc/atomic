@@ -5,6 +5,7 @@ import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-
 import type { CancelReceipt, OperationId, TaskId } from "../../packages/coding-agent/src/core/tasks/contracts.js";
 import type { BashToolDetails } from "../../packages/coding-agent/src/core/tools/bash.js";
 import { createAllTools, getDefaultToolNames } from "../../packages/coding-agent/src/core/tools/index.js";
+import { shellGate } from "../../packages/coding-agent/test/helpers/shell-gate.js";
 import { sleep } from "../helpers/runtime.js";
 
 test("kill is registered by default with only a required task ID and refuses unbound execution", async () => {
@@ -148,40 +149,27 @@ test("registered kill rejects malformed, unknown, foreign and agent IDs without 
 	}
 });
 
-/** Write one line to the task's stdin; the refusal is returned, since a cancellation may win the race. */
-async function finish(owner: AgentTaskHost, id: TaskId) {
-	const task = owner.resolveTask(id);
-	assert.ok(task.ok);
-	const input = owner.ownerBinding.supervisor.taskStdin(task.value);
-	if (!input.ok) return input;
-	return owner.ownerBinding.supervisor.writeTaskInput(input.value, crypto.randomUUID() as OperationId, {
-		kind: "bytes",
-		bytes: Buffer.from("go\n"),
-	});
-}
-
 test("kill preserves natural completion and the winner of concurrent completion/cancellation", async () => {
 	const owner = host();
 	const registered = tools(owner);
 	try {
 		for (const finishFirst of [true, false]) {
-			// The command finishes only when the test writes its stdin, so the launch yields first: a command that
+			// The command finishes only when the test opens its gate, so the launch yields first: a command that
 			// settles before its background yield is observed returns its result inline, with no task to kill.
+			const gate = shellGate("bash", "printf original-result");
 			const launch = await registered.bash.execute("quick", {
-				command: "read value; printf original-result",
+				command: gate.command,
 				wait: { kind: "background" },
 			});
 			const observation = (launch.details as BashToolDetails).observation;
 			assert.ok(observation?.kind === "yielded");
 			const id = observation.taskId;
-			const finishing = finish(owner, id);
-			if (finishFirst) assert.ok((await finishing).ok);
+			gate.open();
 			const original = finishFirst ? await settled(owner, id) : undefined;
 			const results = await Promise.all([
 				registered.kill.execute("race-a", { id }),
 				registered.kill.execute("race-b", { id }),
 			]);
-			await finishing;
 			const final = await settled(owner, id);
 			assert.ok(final.execution.kind === "settled");
 			if (original) {

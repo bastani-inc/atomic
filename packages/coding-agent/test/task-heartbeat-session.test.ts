@@ -19,10 +19,11 @@ import { createAgentSession } from "../src/core/sdk.js";
 import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import { TASK_COMPLETION_MESSAGE_TYPE } from "../src/core/tasks/completion.js";
-import type { OperationId, TaskId } from "../src/core/tasks/contracts.js";
+import type { TaskId } from "../src/core/tasks/contracts.js";
 import type { TaskHeartbeatDetails } from "../src/core/tasks/heartbeat.js";
 import type { BashToolDetails } from "../src/core/tools/bash.js";
 import { linkSharedTranspileCache } from "./helpers/shared-transpile-cache.js";
+import { type ShellGate, shellGate } from "./helpers/shell-gate.js";
 import { createHarness, type Harness } from "./suite/harness.js";
 import { createTestResourceLoader } from "./utilities.js";
 
@@ -55,10 +56,23 @@ function bash(session: AgentSession) {
 	return registered;
 }
 
-async function launch(session: AgentSession, args: Record<string, unknown>): Promise<TaskId> {
-	const result = await bash(session).execute("launch", { wait: { kind: "background" }, timeout: 600, ...args });
+/** Where a launched shell waits until its test releases it. */
+const GATE = "<gate>";
+/** Each shell's gate, by its task ID: `release` opens it. */
+const gates = new Map<TaskId, ShellGate>();
+
+async function launch(session: AgentSession, args: { command: string; heartbeatMs?: number }): Promise<TaskId> {
+	const gate = shellGate("bash");
+	const command = args.command.replaceAll(GATE, gate.command);
+	const result = await bash(session).execute("launch", {
+		wait: { kind: "background" },
+		timeout: 600,
+		...args,
+		command,
+	});
 	const observation = (result.details as BashToolDetails).observation;
 	assert.equal(observation?.kind, "yielded");
+	gates.set(observation.taskId, gate);
 	return observation.taskId;
 }
 
@@ -72,17 +86,10 @@ function taskRecord(session: AgentSession, taskId: TaskId) {
 	}
 }
 
-async function release(session: AgentSession, taskId: TaskId): Promise<void> {
-	const host = session.getAgentTaskHost();
-	const task = host.resolveTask(taskId);
-	assert.ok(task.ok);
-	const { supervisor } = host.ownerBinding;
-	const input = supervisor.taskStdin(task.value);
-	assert.ok(input.ok);
-	await supervisor.writeTaskInput(input.value, crypto.randomUUID() as OperationId, {
-		kind: "bytes",
-		bytes: Buffer.from("done\n"),
-	});
+function release(taskId: TaskId): void {
+	const gate = gates.get(taskId);
+	assert.ok(gate, `${taskId} was launched with a gate`);
+	gate.open();
 }
 
 function heartbeatCards(session: AgentSession): TaskHeartbeatDetails[] {
@@ -100,11 +107,11 @@ test.runIf(process.platform !== "win32")(
 	async () => {
 		const { session } = await sessionHarness({ settings: { tasks: { heartbeatMs: 30 * MINUTE } } });
 		session.pauseQueuedMessages();
-		const taskId = await launch(session, { command: "read value", heartbeatMs: 2 * MINUTE });
+		const taskId = await launch(session, { command: GATE, heartbeatMs: 2 * MINUTE });
 		assert.equal(taskRecord(session, taskId)?.heartbeatMs, 2 * MINUTE);
-		const defaulted = await launch(session, { command: "read value" });
+		const defaulted = await launch(session, { command: GATE });
 		assert.equal(taskRecord(session, defaulted)?.heartbeatMs, 30 * MINUTE, "the chat default is fixed at launch");
-		const disabled = await launch(session, { command: "read value", heartbeatMs: 0 });
+		const disabled = await launch(session, { command: GATE, heartbeatMs: 0 });
 		assert.equal(taskRecord(session, disabled)?.heartbeatMs, 0);
 		for (const heartbeatMs of [1000, -1, Number.POSITIVE_INFINITY])
 			await assert.rejects(
@@ -119,9 +126,9 @@ test.runIf(process.platform !== "win32")(
 		assert.ok(watched.ok);
 		assert.equal(watched.value.snapshot.tasks.length, 3, "a refused call admits no task");
 		watched.value.dispose();
-		await release(session, taskId);
-		await release(session, defaulted);
-		await release(session, disabled);
+		release(taskId);
+		release(defaulted);
+		release(disabled);
 	},
 );
 
@@ -136,7 +143,7 @@ test.runIf(process.platform !== "win32")(
 		const { session } = harness;
 		// Hold model turns so the first card stays unread.
 		session.pauseQueuedMessages();
-		const taskId = await launch(session, { command: "echo building; read value" });
+		const taskId = await launch(session, { command: `echo building; ${GATE}` });
 		await vi.advanceTimersByTimeAsync(MINUTE + 1000);
 		await vi.waitFor(() => assert.equal(heartbeatCards(session).length, 1), { timeout: 5000 });
 		const [card] = heartbeatCards(session);
@@ -156,7 +163,7 @@ test.runIf(process.platform !== "win32")(
 			(message) =>
 				message.role === "custom" &&
 				message.customType === "atomic:protected-streaming-reconciliation" &&
-				JSON.stringify(message.content).includes(`♥ Task heartbeat (shell ${taskId}: echo building; read value)`),
+				JSON.stringify(message.content).includes(`♥ Task heartbeat (shell ${taskId}: echo building; until [ -e `),
 		);
 		assert.equal(read.length, 1, "the model context received the heartbeat once");
 		harness.setResponses([fauxAssistantMessage("Still fine.")]);
@@ -167,7 +174,7 @@ test.runIf(process.platform !== "win32")(
 			/still running after 4m, on a 1-minute cadence/,
 		);
 
-		await release(session, taskId);
+		release(taskId);
 		await session.getAgentTaskHost().waitForTask(taskId);
 		const settled = heartbeatCards(session).length;
 		await vi.advanceTimersByTimeAsync(5 * MINUTE);
@@ -181,7 +188,7 @@ test.runIf(process.platform !== "win32")(
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"], shouldAdvanceTime: true });
 		const harness = await sessionHarness();
 		const { session } = harness;
-		const taskId = await launch(session, { command: "read value", heartbeatMs: MINUTE });
+		const taskId = await launch(session, { command: GATE, heartbeatMs: MINUTE });
 		harness.setResponses([
 			fauxAssistantMessage([fauxToolCall("bash", { action: "wait", id: taskId, budgetMs: 3_600_000 })], {
 				stopReason: "toolUse",
@@ -208,7 +215,7 @@ test.runIf(process.platform !== "win32")(
 		assert.equal(observation.kind === "yielded" && observation.reason, "intercom-coordination");
 		assert.equal(taskRecord(session, taskId)?.execution.kind, "running");
 		assert.equal(heartbeatCards(session).length, 1);
-		await release(session, taskId);
+		release(taskId);
 	},
 );
 
@@ -335,9 +342,9 @@ test.runIf(process.platform !== "win32")(
 		parent.pauseQueuedMessages();
 		parentFaux.setResponses([fauxAssistantMessage("Main ok.")]);
 
-		const mainShell = await launch(parent, { command: "echo main-work; read value", heartbeatMs: MINUTE });
+		const mainShell = await launch(parent, { command: `echo main-work; ${GATE}`, heartbeatMs: MINUTE });
 		const { child } = await spawnChild();
-		const childShell = await launch(child, { command: "echo sub-work; read value", heartbeatMs: MINUTE });
+		const childShell = await launch(child, { command: `echo sub-work; ${GATE}`, heartbeatMs: MINUTE });
 
 		childFaux.setResponses([
 			fauxAssistantMessage([fauxToolCall("bash", { action: "wait", id: childShell, budgetMs: 3_600_000 })], {
@@ -378,8 +385,8 @@ test.runIf(process.platform !== "win32")(
 			"main receives only its own shell heartbeat, never the subagent's shell",
 		);
 
-		await release(parent, mainShell);
-		await release(parent, childShell);
+		release(mainShell);
+		release(childShell);
 	},
 );
 
@@ -415,9 +422,9 @@ test.runIf(process.platform !== "win32")(
 			},
 		};
 
-		const mainShell = await launch(parent, { command: "read value", heartbeatMs: MINUTE });
+		const mainShell = await launch(parent, { command: GATE, heartbeatMs: MINUTE });
 		const { child } = await spawnChild({ customTools: [holdTool] });
-		const childShell = await launch(child, { command: "read value", heartbeatMs: MINUTE });
+		const childShell = await launch(child, { command: GATE, heartbeatMs: MINUTE });
 
 		// Keep the subagent running a blocking tool while heartbeats arrive.
 		childFaux.setResponses([
@@ -456,8 +463,8 @@ test.runIf(process.platform !== "win32")(
 
 		gate.release();
 		await turn;
-		await release(parent, mainShell);
-		await release(parent, childShell);
+		release(mainShell);
+		release(childShell);
 	},
 );
 
@@ -471,7 +478,7 @@ test.runIf(process.platform !== "win32")(
 		});
 		const childManager = SessionManager.inMemory(parent.sessionManager.getCwd());
 		const { child, endExecution } = await spawnChild({ sessionManager: childManager });
-		const childShell = await launch(child, { command: "read value", heartbeatMs: MINUTE });
+		const childShell = await launch(child, { command: GATE, heartbeatMs: MINUTE });
 
 		// Phase A: Esc turn-pause on the live subagent drops transient heartbeats and never falls back to main.
 		await child.pauseTurn();
@@ -524,7 +531,7 @@ test.runIf(process.platform !== "win32")(
 		await resumedTurn;
 		// Completion notice still delivers separately to the subagent and never to main.
 		const { child: finalChild } = await spawnChild({ sessionManager: childManager });
-		await release(parent, childShell);
+		release(childShell);
 		await vi.waitFor(() => assert.ok(completionCardIds(finalChild).includes(childShell)), { timeout: 5000 });
 		assert.equal(completionCardIds(parent).includes(childShell), false);
 	},
@@ -543,7 +550,7 @@ test.runIf(process.platform !== "win32")(
 		for (const detachAfterMs of [undefined, 2 * MINUTE]) {
 			const { child } = await spawnChild();
 			if (detachAfterMs !== undefined) child.setToolDetachment({ afterMs: detachAfterMs });
-			const childShell = await launch(child, { command: "echo waiting; read value", heartbeatMs: MINUTE });
+			const childShell = await launch(child, { command: `echo waiting; ${GATE}`, heartbeatMs: MINUTE });
 			// Advance close to the 1m boundary before starting the wait so the heartbeat fires well inside the 10s native wait budget.
 			await vi.advanceTimersByTimeAsync(55_000);
 
@@ -578,7 +585,7 @@ test.runIf(process.platform !== "win32")(
 				[childShell],
 			);
 			assert.equal(heartbeatCards(parent).length, 0);
-			await release(parent, childShell);
+			release(childShell);
 			await parent.getAgentTaskHost().waitForTask(childShell);
 		}
 
@@ -599,7 +606,7 @@ test.runIf(process.platform !== "win32")(
 		};
 		const { child: detachingChild } = await spawnChild({ customTools: [waitExternalTool] });
 		detachingChild.setToolDetachment({ afterMs: 2 * MINUTE });
-		const shellForDetaching = await launch(detachingChild, { command: "read value", heartbeatMs: MINUTE });
+		const shellForDetaching = await launch(detachingChild, { command: GATE, heartbeatMs: MINUTE });
 		childFaux.setResponses([
 			fauxAssistantMessage([fauxToolCall("wait_external", {})], { stopReason: "toolUse" }),
 			fauxAssistantMessage("External finished."),
@@ -617,7 +624,7 @@ test.runIf(process.platform !== "win32")(
 
 		releaseExternal.resolve();
 		await externalTurn;
-		await release(parent, shellForDetaching);
+		release(shellForDetaching);
 		await parent.getAgentTaskHost().waitForTask(shellForDetaching);
 
 		// Subcase 4 & 5: once a call detaches, and while a reopened child sits idle awaiting detached results, heartbeats drop.
@@ -639,7 +646,7 @@ test.runIf(process.platform !== "win32")(
 			customTools: [detachTool],
 		});
 		releasingChild.setToolDetachment({ afterMs: 50 });
-		const detachedShell = await launch(releasingChild, { command: "read value", heartbeatMs: MINUTE });
+		const detachedShell = await launch(releasingChild, { command: GATE, heartbeatMs: MINUTE });
 		childFaux.setResponses([fauxAssistantMessage([fauxToolCall("wait_detach", {})], { stopReason: "toolUse" })]);
 		const releasingTurn = releasingChild.prompt("Detach a call.");
 		await vi.advanceTimersByTimeAsync(100);
@@ -665,7 +672,7 @@ test.runIf(process.platform !== "win32")(
 
 		detachedRelease.resolve();
 		for (const call of detachedCalls) call.abort("cleanup");
-		await release(parent, detachedShell);
+		release(detachedShell);
 		await parent.getAgentTaskHost().waitForTask(detachedShell);
 	},
 );
@@ -679,7 +686,7 @@ test.runIf(process.platform !== "win32")(
 			heartbeatWakesIdleSession: false,
 		});
 		const { child } = await spawnChild();
-		const childShell = await launch(child, { command: "read value", heartbeatMs: MINUTE });
+		const childShell = await launch(child, { command: GATE, heartbeatMs: MINUTE });
 
 		const supervisor = parent.getAgentTaskHost().ownerBinding.supervisor;
 		const originalRead = supervisor.readTaskOutput.bind(supervisor);
@@ -706,6 +713,6 @@ test.runIf(process.platform !== "win32")(
 		assert.equal(heartbeatCards(child).length, 0, "resuming must not replay boundaries that passed while paused");
 		assert.equal(heartbeatCards(parent).length, 0);
 
-		await release(parent, childShell);
+		release(childShell);
 	},
 );

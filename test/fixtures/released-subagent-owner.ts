@@ -65,8 +65,11 @@ const RELEASE_AFTER_MS = 5_000;
 const STATUS_POLL_MS = 100;
 const RUN_ID = "rerelease";
 const SHELL_TOOL = process.platform === "win32" ? "powershell" : "bash";
-/** Reads its standard input, so it runs until its owner's process is gone and its pipe closes. */
-const SHELL_COMMAND = process.platform === "win32" ? "$v = [Console]::ReadLine()" : "read v";
+/** Runs until its owner's process is gone. */
+const SHELL_COMMAND =
+	process.platform === "win32"
+		? `while (Get-Process -Id ${process.pid} -ErrorAction SilentlyContinue) { Start-Sleep -Seconds 1 }`
+		: `while kill -0 ${process.pid} 2>/dev/null; do sleep 1; done`;
 const cwd = join(dir, "project");
 mkdirSync(cwd, { recursive: true });
 const agentDir = process.env.ATOMIC_CODING_AGENT_DIR;

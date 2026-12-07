@@ -7,11 +7,11 @@ import {
 	chat,
 	disposeHarnesses,
 	finish,
+	gatedShell,
 	harnesses,
 	lease,
 	settled,
 	startBackground,
-	waitingCommand,
 } from "./reload-shells.js";
 import { createHarness } from "./suite/harness.js";
 
@@ -28,7 +28,12 @@ test("nothing launches in the owner while the session reloads, not even a subage
 			refused = await supervisor
 				.startCommandTask(
 					owner,
-					{ kind: "command", command: waitingCommand, terminal: { kind: "pipe" }, launchedBy: "child-session" },
+					{
+						kind: "command",
+						command: gatedShell().command,
+						terminal: { kind: "pipe" },
+						launchedBy: "child-session",
+					},
 					crypto.randomUUID() as OperationId,
 					undefined,
 					"subagent-child",
@@ -46,7 +51,7 @@ test("nothing launches in the owner while the session reloads, not even a subage
 	assert.equal((refused as { code?: string }).code, "SessionReloading");
 	assert.equal(session.getAgentTaskHost().taskRecords().length, 0, "the refused launch left no task");
 	const id = await startBackground(session);
-	await finish(session, id);
+	finish(id);
 	assert.equal((await settled(session, id)).kind, "completed");
 });
 
@@ -65,8 +70,8 @@ test("a shell still waiting for a slot when /reload runs never starts, and the n
 	await session.reload();
 	assert.deepEqual(await settled(session, queued), { kind: "cancelled", cause: "owner-close", reload: true });
 	const next = await startBackground(session);
-	await finish(session, running);
+	finish(running);
 	assert.equal((await settled(session, running)).kind, "completed", "the running shell went on");
-	await finish(session, next);
+	finish(next);
 	assert.equal((await settled(session, next)).kind, "completed", "the next launch got the freed slot");
 });

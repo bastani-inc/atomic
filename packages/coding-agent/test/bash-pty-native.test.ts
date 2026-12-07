@@ -210,25 +210,47 @@ describe("native bash PTY execution", () => {
 });
 
 // RFC #2884: owner-aware execution uses native task admission, never the legacy spawn fallback.
+function ownerContext() {
+	const supervisor = new TaskSupervisor();
+	const scope = { kind: "session" as const, sessionId: crypto.randomUUID() };
+	let authorized = 0;
+	const host = supervisor.bindHostSession({
+		scope,
+		authorizeLaunch() {},
+		authorizeCommandLaunch() {
+			authorized++;
+		},
+		createRunner() {
+			throw new Error("not an agent");
+		},
+	});
+	const opened = supervisor.openTaskOwner(host, scope);
+	assert.ok(opened.ok);
+	return { supervisor, owner: opened.value, authorized: () => authorized };
+}
+
+describe("supervised bash command without a terminal", () => {
+	it("reads the end of its input at once, so cat and grep with no file end instead of waiting", async () => {
+		const context = ownerContext();
+		try {
+			for (const [command, exitCode] of [
+				["cat", 0],
+				["grep x", 1],
+			] as const) {
+				const result = await createLocalBashOperations({ taskOwner: context }).exec(command, process.cwd(), {
+					wait: { kind: "foreground", budgetMs: 10_000 },
+					onData() {},
+				});
+				assert.equal(result.observation?.kind, undefined, `${command} ended instead of waiting for input`);
+				assert.equal(result.exitCode, exitCode, command);
+			}
+		} finally {
+			assert.ok((await context.supervisor.closeTaskOwner(context.owner, "session-close")).ok);
+		}
+	});
+});
+
 describe.runIf(process.platform !== "win32")("supervised bash command seam", () => {
-	function ownerContext() {
-		const supervisor = new TaskSupervisor();
-		const scope = { kind: "session" as const, sessionId: crypto.randomUUID() };
-		let authorized = 0;
-		const host = supervisor.bindHostSession({
-			scope,
-			authorizeLaunch() {},
-			authorizeCommandLaunch() {
-				authorized++;
-			},
-			createRunner() {
-				throw new Error("not an agent");
-			},
-		});
-		const opened = supervisor.openTaskOwner(host, scope);
-		assert.ok(opened.ok);
-		return { supervisor, owner: opened.value, authorized: () => authorized };
-	}
 	it("preserves configured bash, cwd, environment and PTY terminal behavior", async () => {
 		const context = ownerContext();
 		try {
