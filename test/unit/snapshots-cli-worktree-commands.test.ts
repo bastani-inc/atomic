@@ -281,7 +281,7 @@ describe("atomic snapshots worktree commands: what they pass and what they print
 			chain: "c1",
 			generation: 3,
 			snapshotId: "s3",
-			engine: "reflink",
+			engine: "clone-base",
 			uploadedBytes: 2 * 1024 * 1024,
 			omitted: [],
 			ms: 10,
@@ -398,12 +398,12 @@ describe("atomic snapshots worktree commands: what they pass and what they print
 			stubs.results.save = [SAVED];
 			assert.deepEqual(await run(["save"]), {
 				code: 0,
-				out: [`saved s3 on chain c1 generation 3 (reflink), 2 MiB uploaded; ${restoreHint}`],
+				out: [`saved s3 on chain c1 generation 3 (clone-base), 2 MiB uploaded; ${restoreHint}`],
 				err: [],
 			});
-			stubs.results.save = [{ ...SAVED, engine: "copy", fallbackReason: "no FIEMAP" }];
+			stubs.results.save = [{ ...SAVED, engine: "content", fallbackReason: "no FIEMAP" }];
 			assert.deepEqual((await run(["save"])).out, [
-				`saved s3 on chain c1 generation 3 (copy: this file system can't report which blocks changed, so Atomic compared them all), 2 MiB uploaded; ${restoreHint}`,
+				`saved s3 on chain c1 generation 3 (content: this file system can't report which blocks changed, so Atomic compared them all), 2 MiB uploaded; ${restoreHint}`,
 			]);
 			stubs.results.save = [{ ...SAVED, unchanged: true }];
 			assert.deepEqual((await run(["save"])).out, [
