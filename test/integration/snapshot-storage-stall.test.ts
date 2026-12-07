@@ -29,7 +29,10 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const STALL_CLIENT = join(ROOT, "test/fixtures/snapshot-storage-stall-client.ts");
 const execFileAsync = promisify(execFile);
 
-const IDLE_MS = 1000;
+// On Windows, spawning a fresh Bun process per test under parallel integration shards can spend ~500-1000 ms on cold
+// HTTP client setup before the mock server sees the request, so Windows uses 2 s (still 10x under REQUEST_TIMEOUT_MS).
+const IDLE_MS = process.platform === "win32" ? 2000 : 1000;
+const TIMER_TOLERANCE_MS = 50;
 const REQUEST_TIMEOUT_MS = 20_000;
 const TEST_TIMEOUT_MS = 60_000;
 
@@ -392,20 +395,21 @@ async function lifetimes(recorded: readonly number[], from: number, count: numbe
  */
 function assertEachAttemptGivenUpAfterIdle(callMs: number, attempts: number): void {
 	assert.ok(
-		callMs >= attempts * IDLE_MS && callMs < REQUEST_TIMEOUT_MS / 2,
+		callMs >= attempts * IDLE_MS - TIMER_TOLERANCE_MS && callMs < REQUEST_TIMEOUT_MS / 2,
 		`${attempts} attempts on unanswered CONNECTs took ${Math.round(callMs)} ms with idleTimeoutMs ${IDLE_MS} and requestTimeoutMs ${REQUEST_TIMEOUT_MS}`,
 	);
 }
 
 /**
  * Asserts that each stalled exchange in `ms` was given up because nothing moved for idleTimeoutMs (at least that long
- * after the server saw it stall), and not when requestTimeoutMs (20 s) ran out, the other way it could end. Timed on
- * the server, so a retry's transfer and a busy machine's slower file and connection work don't count.
+ * after the server saw it stall, allowing for timer quantization and request arrival latency), and not when
+ * requestTimeoutMs (20 s) ran out, the other way it could end. Timed on the server, so a retry's transfer and a busy
+ * machine's slower file and connection work don't count.
  */
 function assertGivenUpAfterIdle(ms: readonly number[], what: string): void {
 	for (const value of ms) {
 		assert.ok(
-			value >= IDLE_MS && value < REQUEST_TIMEOUT_MS / 2,
+			value >= IDLE_MS - TIMER_TOLERANCE_MS && value < REQUEST_TIMEOUT_MS / 2,
 			`${what} stayed open ${Math.round(value)} ms with idleTimeoutMs ${IDLE_MS} and requestTimeoutMs ${REQUEST_TIMEOUT_MS}`,
 		);
 	}
