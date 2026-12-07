@@ -2,19 +2,26 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
 	chmodSync,
+	closeSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	openSync,
+	readdirSync,
 	readFileSync,
+	readSync,
 	realpathSync,
 	rmSync,
 	truncateSync,
+	utimesSync,
 	writeFileSync,
+	writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
+import { LocalSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/local.js";
 import {
 	runCommandAsync as actualRunCommandAsync,
 	checkWindowsImageAttachmentState,
@@ -27,6 +34,7 @@ import {
 	prepareSnapshotBase,
 	restoreSnapshot,
 	restoreSnapshotInternal,
+	rollbackSnapshot,
 	SnapshotError,
 	type SnapshotMountContext,
 	type SnapshotMountController,
@@ -51,6 +59,8 @@ const mockState = vi.hoisted(() => ({
 	mountHook: undefined as ((ctx: SnapshotMountContext) => Promise<void> | void) | undefined,
 	unmountHook: undefined as ((ctx: SnapshotMountContext) => Promise<void> | void) | undefined,
 	unmountCalls: 0,
+	/** When set, the stand-in controller reports what it has mounted, as Windows' does. */
+	mounted: undefined as Set<string> | undefined,
 }));
 
 vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", async (importOriginal) => {
@@ -81,13 +91,15 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", asyn
 					async mount(ctx: SnapshotMountContext) {
 						mkdirSync(ctx.mountPoint, { recursive: true });
 						await mockState.mountHook?.(ctx);
+						mockState.mounted?.add(ctx.mountPoint);
 					},
 					async unmount(ctx: SnapshotMountContext) {
 						mockState.unmountCalls += 1;
 						await mockState.unmountHook?.(ctx);
+						mockState.mounted?.delete(ctx.mountPoint);
 					},
-					async isMounted() {
-						return false;
+					async isMounted(mountPoint: string) {
+						return mockState.mounted?.has(mountPoint) ?? false;
 					},
 				} satisfies SnapshotMountController;
 			}
@@ -107,6 +119,9 @@ afterEach(async () => {
 	mockState.mountHook = undefined;
 	mockState.unmountHook = undefined;
 	mockState.unmountCalls = 0;
+	mockState.mounted = undefined;
+	vi.useRealTimers();
+	vi.restoreAllMocks();
 	while (standIns.length > 0) standIns.pop()!.dispose();
 	while (cleanups.length > 0) await Promise.resolve(cleanups.pop()!()).catch(() => {});
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
@@ -377,6 +392,161 @@ describe("Windows interrupted-restore attachment ownership fence", () => {
 		const recovered = await restoreSnapshot({ cwd: wt2, chain: "c-fence", ...winCommon });
 		assert.equal(recovered.status, "restored");
 		assert.equal(await readRestoreMarker(wt2State), undefined, "restore.json cleared once recovered");
+	});
+});
+
+describe("a Windows rollback whose publish fails after its mount", () => {
+	/**
+	 * Worktree wt2 holding generation 2 of a chain of two, mounted through the Windows stand-in controller; generation g
+	 * writes byte 0x10 + g at offset 4096 * g of the image.
+	 */
+	async function rolledForward() {
+		const root = mkdtempSync(join(tmpdir(), "atomic-win-rollback-publish-"));
+		tempDirs.push(root);
+		const storeDir = join(root, "store");
+		const agentDir = join(root, "agent");
+		mkdirSync(storeDir, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		const imageSizeBytes = 16 * 1024 * 1024;
+		const snapshots = {
+			on: true,
+			storage: pathToFileURL(storeDir).href,
+			baseCacheDir: join(root, "bases"),
+			imageDir: join(root, "images"),
+			imageSizeBytes,
+		};
+		const setupMounted = new Set<string>();
+		const setupController: SnapshotMountController = {
+			async createImage({ imagePath, sizeBytes }) {
+				writeFileSync(imagePath, Buffer.alloc(4096, 1));
+				truncateSync(imagePath, sizeBytes);
+			},
+			async mount({ mountPoint }) {
+				mkdirSync(mountPoint, { recursive: true });
+				setupMounted.add(mountPoint);
+			},
+			async unmount({ mountPoint }) {
+				setupMounted.delete(mountPoint);
+			},
+			async isMounted(mountPoint) {
+				return setupMounted.has(mountPoint);
+			},
+		};
+		mockState.win32Mode = true;
+		const setupCommon = { snapshots, agentDir, env: {}, mountController: setupController };
+		const prepared = await prepareSnapshotBase({ imageSizeBytes, ...setupCommon });
+		const wt1 = join(root, "wt1");
+		const init = await initSnapshotWorktree({
+			cwd: wt1,
+			baseId: prepared.base.baseId,
+			chain: "c-roll",
+			...setupCommon,
+		});
+		for (let generation = 1; generation <= 2; generation += 1) {
+			const fd = openSync(init.imagePath, "r+");
+			writeSync(fd, Buffer.alloc(4096, 0x10 + generation), 0, 4096, 4096 * generation);
+			closeSync(fd);
+			const saved = await saveSnapshot({ cwd: wt1, chain: "c-roll", reason: "release", ...setupCommon });
+			assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+		}
+		mockState.mounted = new Set();
+		const common = { snapshots, agentDir, env: {} };
+		const wt2 = join(root, "wt2");
+		const current = await restoreSnapshot({ cwd: wt2, chain: "c-roll", ...common });
+		assert.equal(current.status, "restored");
+		const { stateDir } = await resolveWorktreeStateDir(snapshots.imageDir, wt2);
+		return { common, wt2, stateDir, image: join(stateDir, "worktree.vhdx") };
+	}
+
+	/** The byte generation g wrote in `imagePath`, for g = 1 and 2. */
+	function generationBytes(imagePath: string): number[] {
+		const fd = openSync(imagePath, "r");
+		try {
+			return [1, 2].map((generation) => {
+				const byte = Buffer.alloc(1);
+				readSync(fd, byte, 0, 1, 4096 * generation);
+				return byte[0]!;
+			});
+		} finally {
+			closeSync(fd);
+		}
+	}
+
+	/** The store refuses the rollback's new manifest with `error`. */
+	function manifestRefused(error: Error): void {
+		const put = LocalSnapshotObjectStore.prototype.putIfAbsent;
+		vi.spyOn(LocalSnapshotObjectStore.prototype, "putIfAbsent").mockImplementation(async function (
+			this: LocalSnapshotObjectStore,
+			...args
+		) {
+			if (args[0].startsWith("manifests/")) throw error;
+			return await put.apply(this, args);
+		});
+	}
+
+	test("with the clock stepped back, mounts the previous image again and keeps the rolled-back one aside, named", async () => {
+		const { common, wt2, stateDir, image } = await rolledForward();
+		// The worktree's files, written before the clock is stepped back: later than anything the stepped clock reads.
+		writeFileSync(join(wt2, "notes.txt"), "written before the step\n");
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		const mounts: string[] = [];
+		mockState.mountHook = (ctx) => {
+			mounts.push(ctx.imagePath);
+			if (mounts.length > 1) return;
+			// Windows' attach rewrites the image's own bookkeeping.
+			const later = new Date(Date.now() + 60_000);
+			utimesSync(ctx.imagePath, later, later);
+		};
+		manifestRefused(new Error("RequestTimeTooSkewed"));
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(Date.now() - 2 * 60 * 60 * 1000);
+
+		const outcome = await rollbackSnapshot({ cwd: wt2, chain: "c-roll", generation: 1, force: true, ...common });
+
+		vi.useRealTimers();
+		assert.equal(outcome.status, "conversation-only");
+		if (outcome.status !== "conversation-only") throw new Error("unreachable");
+		const kept = readdirSync(stateDir)
+			.filter((name) => name.startsWith(".atomic-restore-kept-"))
+			.map((name) => join(stateDir, name));
+		assert.equal(kept.length, 1, outcome.message);
+		assert.equal(
+			outcome.message,
+			`RequestTimeTooSkewed Your previous image is back at "${image}"; the rolled-back image may have been written to ` +
+				`while mounted, so it is kept at "${kept[0]}" for you to delete once you don't need it.`,
+		);
+		assert.deepEqual(generationBytes(image), [0x11, 0x12]);
+		assert.deepEqual(generationBytes(kept[0]!), [0x11, 0]);
+		assert.deepEqual(mounts, [image, image], "the previous image is mounted again");
+		assert.equal(mockState.mounted?.has(wt2), true);
+		assert.deepEqual(
+			readdirSync(stateDir).filter((name) => name.startsWith(".atomic-restore-prev-")),
+			[],
+		);
+		assert.equal(await readRestoreMarker(stateDir), undefined);
+	});
+
+	test("with the store unreachable, mounts the previous image again and deletes the rolled-back one it shows untouched", async () => {
+		const { common, wt2, stateDir, image } = await rolledForward();
+		const mounts: string[] = [];
+		mockState.mountHook = (ctx) => {
+			mounts.push(ctx.imagePath);
+		};
+		manifestRefused(new Error("connect ECONNREFUSED 127.0.0.1:9000"));
+
+		const outcome = await rollbackSnapshot({ cwd: wt2, chain: "c-roll", generation: 1, force: true, ...common });
+
+		assert.equal(outcome.status, "conversation-only");
+		if (outcome.status !== "conversation-only") throw new Error("unreachable");
+		assert.equal(outcome.message, "connect ECONNREFUSED 127.0.0.1:9000");
+		assert.deepEqual(generationBytes(image), [0x11, 0x12]);
+		assert.deepEqual(mounts, [image, image], "the previous image is mounted again");
+		assert.equal(mockState.mounted?.has(wt2), true);
+		assert.deepEqual(
+			readdirSync(stateDir).filter((name) => /^\.atomic-restore-(kept|prev|discard)-/u.test(name)),
+			[],
+		);
+		assert.equal(await readRestoreMarker(stateDir), undefined);
 	});
 });
 
