@@ -53,11 +53,11 @@ describe.runIf(bashWords !== undefined && zshWords !== undefined)(
 		 * precommand modifiers a translation drops, and the completion builtins only work inside a completion function.
 		 */
 		const notTranslated = new Set(["which", "log", "nocorrect", "noglob", "-"]);
-		const zshOnly = zshWords!.filter(
-			(word) => !bashWords!.includes(word) && !notTranslated.has(word) && !/^comp[a-z]+$/.test(word),
-		);
 
 		test("runs through zsh, for every builtin and reserved word bash has no command for", () => {
+			const zshOnly = zshWords!.filter(
+				(word) => !bashWords!.includes(word) && !notTranslated.has(word) && !/^comp[a-z]+$/.test(word),
+			);
 			assert.ok(zshOnly.length > 30, zshOnly.join(" "));
 			for (const word of zshOnly) assert.deepEqual(translateZshAlias("zz", `${word} x`), { kind: "zsh" }, word);
 		});
@@ -168,70 +168,74 @@ const bashOptions = shellWords("bash", 'shopt | while read -r name _; do echo "$
 // biome-ignore lint/suspicious/noTemplateCurlyInString: zsh's own parameter expansion, run by zsh
 const zshOptions = shellWords("zsh", "print -l ${(k)options}");
 
-describe.runIf(bashOptions !== undefined)("the user's bash options a command gets", () => {
-	/**
-	 * Left out on purpose: options for the prompt, history, completion, job control and spelling, which a command never
-	 * uses; read-only ones; compatibility levels, which change many things at once; and `expand_aliases`, which the
-	 * replay always turns on itself.
-	 */
-	const leftOut = new Set([
-		"autocd",
-		"cdspell",
-		"checkjobs",
-		"checkwinsize",
-		"cmdhist",
-		"compat31",
-		"compat32",
-		"compat40",
-		"compat41",
-		"compat42",
-		"compat43",
-		"compat44",
-		"complete_fullquote",
-		"direxpand",
-		"dirspell",
-		"expand_aliases",
-		"extdebug",
-		"force_fignore",
-		"gnu_errfmt",
-		"histappend",
-		"histreedit",
-		"histverify",
-		"hostcomplete",
-		"huponexit",
-		"lithist",
-		"login_shell",
-		"mailwarn",
-		"no_empty_cmd_completion",
-		"progcomp",
-		"progcomp_alias",
-		"promptvars",
-		"restricted_shell",
-	]);
+// Git Bash adds options of its own, such as `completion_strip_exe`, to those bash has elsewhere.
+describe.runIf(bashOptions !== undefined && process.platform !== "win32")(
+	"the user's bash options a command gets",
+	() => {
+		/**
+		 * Left out on purpose: options for the prompt, history, completion, job control and spelling, which a command never
+		 * uses; read-only ones; compatibility levels, which change many things at once; and `expand_aliases`, which the
+		 * replay always turns on itself.
+		 */
+		const leftOut = new Set([
+			"autocd",
+			"cdspell",
+			"checkjobs",
+			"checkwinsize",
+			"cmdhist",
+			"compat31",
+			"compat32",
+			"compat40",
+			"compat41",
+			"compat42",
+			"compat43",
+			"compat44",
+			"complete_fullquote",
+			"direxpand",
+			"dirspell",
+			"expand_aliases",
+			"extdebug",
+			"force_fignore",
+			"gnu_errfmt",
+			"histappend",
+			"histreedit",
+			"histverify",
+			"hostcomplete",
+			"huponexit",
+			"lithist",
+			"login_shell",
+			"mailwarn",
+			"no_empty_cmd_completion",
+			"progcomp",
+			"progcomp_alias",
+			"promptvars",
+			"restricted_shell",
+		]);
 
-	test("are every option bash has, except those left out on purpose, both on and off", () => {
-		const replayed = (on: boolean) => {
-			const replay = renderBashReplay(
-				withOptions(
-					"bash",
-					bashOptions!.map((name) => ({ name, on })),
-				),
-				{
-					isolate: false,
-				},
-			);
-			const line = replay.split("\n").find((text) => text.startsWith(`\\builtin shopt -${on ? "s" : "u"} `));
-			return (line ?? "")
-				.replace(/^\\builtin shopt -[su] /, "")
-				.replace(/ 2>\/dev\/null$/, "")
-				.split(" ");
-		};
-		const expected = bashOptions!.filter((name) => !leftOut.has(name));
+		test("are every option bash has, except those left out on purpose, both on and off", () => {
+			const replayed = (on: boolean) => {
+				const replay = renderBashReplay(
+					withOptions(
+						"bash",
+						bashOptions!.map((name) => ({ name, on })),
+					),
+					{
+						isolate: false,
+					},
+				);
+				const line = replay.split("\n").find((text) => text.startsWith(`\\builtin shopt -${on ? "s" : "u"} `));
+				return (line ?? "")
+					.replace(/^\\builtin shopt -[su] /, "")
+					.replace(/ 2>\/dev\/null$/, "")
+					.split(" ");
+			};
+			const expected = bashOptions!.filter((name) => !leftOut.has(name));
 
-		assert.deepEqual(replayed(true), expected);
-		assert.deepEqual(replayed(false), expected);
-	});
-});
+			assert.deepEqual(replayed(true), expected);
+			assert.deepEqual(replayed(false), expected);
+		});
+	},
+);
 
 describe.runIf(zshOptions !== undefined)("the user's zsh options a command gets", () => {
 	/**
