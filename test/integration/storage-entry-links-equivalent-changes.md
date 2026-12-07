@@ -1,12 +1,13 @@
 # Entry links: changes mutation testing can't tell apart
 
-Mutation testing of `packages/coding-agent/src/core/storage/session/entry-links.ts` leaves these changes alive. Each one gives the same result as the code it replaces, for the reason given. The tests that kill the rest are `storage-legacy-fork-links.test.ts`, `storage-session-links-index.test.ts` and the fork-link files beside them.
+Mutation testing of `packages/coding-agent/src/core/storage/session/entry-links.ts` leaves these changes alive. The tests that kill the rest are `storage-legacy-fork-links.test.ts`, `storage-session-links-index.test.ts` and the fork-link files beside them.
+
+The first sections list changes that give the same rows, the same writes and the same locks as the code they replace, for the reason given. The last section lists changes that give the same rows but write more. Each entry there says what changes and why no test checks it.
 
 ## Defaults no caller uses
 
 - `sessionLinkTables`: changing the default prefix `""` can't change behaviour, because every caller passes a prefix.
 - `forkLinksCheck`: changing `options.hasSegments ?? true` to `&& true`, or its default `true` to `false`, can't change behaviour, because every caller passes `hasSegments`.
-- `ensureSessionEntryLinksSchema`: changing the default entries table (`"sessions"` or `{ entries: "entries" }`) can't change behaviour, because the session store always passes its entries table.
 
 ## Names
 
@@ -19,20 +20,26 @@ Mutation testing of `packages/coding-agent/src/core/storage/session/entry-links.
 - `forkSessionLink`: changing `{ isAnchorOut: "t.is_anchor = 1" }` to `{}` can't change behaviour. Every caller passes the false literal as `isAnchor`, so `is_anchor` is 0, and both `t.is_anchor = 1` and the default (that literal) are false.
 - `forkLinksCheck`, the SQLite form without segments: changing the anchor condition `"r.own_anchor = r.seq"` to `""`, or its options to `{}` or `hasSegments: true`, can't change behaviour. That form takes only `parent` from `forkLinkValues`, and `parent` depends on neither. `parentPerRow` is false there, because the form runs only on SQLite.
 - `materializedForkLinks`: changing `dialectName === "postgres"` (to `true`, `false` or `!==`, or `"postgres"` to `""`) can't change behaviour. The two statements write the same links, one written for each database's planner: PostgreSQL's counts children with a window over a union, and the portable one with a grouped join. Both run on both databases.
-- `sessionEntryLinks`: changing `materializePlain = dialect.name === "postgres"` to `true` or `false` can't change behaviour. The materialized and plain forms of the check without segments compute the same verdict, and `settle` passes each form its own parameters.
+- `sessionEntryLinks`: changing `materializePlain = dialect.name === "postgres"` to `true` or `false` can't change behaviour. The materialized and plain forms of the check without segments compute the same verdict, a read, and `settle` passes each form its own parameters.
 
 ## Relinking
 
-- `relinkSessionEntries`: changing `forked` to `true` can't change behaviour, because the fork statement inserts only for a session with a fork segment (`WHERE EXISTS … any_segment`).
-- `relinkSessionEntries`: changing `Number(linked) === 1` to `false` can't change behaviour. For a row that already has its link, the children update skips it (`NOT EXISTS … own`). The insert is the relink itself, and the fork statement writes what the relink of a forked session writes, or nothing without segments.
-- `relinkSessionEntries`: changing `Number(link.children) !== children` to `true` can't change behaviour, because writing a count equal to the stored one leaves it as it was.
-- `relinkSessionEntries`: changing `link.parent_id !== null` to `true` can't change behaviour. A link without a parent puts a `null` key in the map of counts, which no link reads, because an entry id is never null.
-- `linkThrough`: changing `first?.seq === null || first?.seq === undefined` to `&&` can't change behaviour. With every stored row through `seq` linked, the rows it links again get the values they hold.
+- `relinkSessionEntries`: changing `forked` to `true` can't change behaviour. The fork statement inserts only for a session with a fork segment (`WHERE EXISTS … any_segment`), so for one without, it writes no row.
+- `relinkSessionEntries`: changing `Number(linked) === 1` to `false` can't change behaviour. A row that already has its link gets three statements instead of its relink:
+  - the children update, which matches no row (`NOT EXISTS … own`);
+  - the insert, which is the relink itself;
+  - the fork statement, which is the second statement of a forked session's relink anyway, and writes no row for a session without segments.
+- `relinkSessionEntries`: changing `link.parent_id !== null` to `true` can't change behaviour. A link without a parent puts a `null` key in the in-memory map of counts, which no link reads, because an entry id is never null.
 
 ## The anchored index on PostgreSQL
 
 - `sessionLinksState`: dropping `value === true ||` can't change behaviour, because `Number(true)` is 1, so `Number(value) === 1` alone answers the same for booleans and numbers.
 - `checkHotSessionLinks`: changing `found === undefined` to `false` can't change behaviour. The check runs only after the store created the links table or found it in the catalog, so the table's state is never undefined there.
-- `checkHotSessionLinks`: changing `retryTransientFailures: true` to `false` can't change behaviour, because PostgreSQL ignores the option and the check runs only on PostgreSQL.
 - `ensureHotSessionLinks`: changing `database.readOnly === true` to `false` can't change behaviour, because `ensureSessionEntryLinksSchema`, its only caller, returns first for a read-only database.
-- `buildHotSessionLinksIndex`: changing `found.anchored !== true` to `true` can't change behaviour, because `CREATE INDEX CONCURRENTLY IF NOT EXISTS` does nothing when the valid index is there.
+
+## Same rows, more writes
+
+These changes leave every link as it was, but write a row again with the values it already holds. On PostgreSQL that is a new tuple version, so it costs a write and vacuum work, not a different result. A test could tell them apart only by counting writes, which none of these tests does.
+
+- `relinkSessionEntries`: changing `Number(link.children) !== children` to `true` updates every relinked row's count of children, including a count that is already right.
+- `linkThrough`: changing `first?.seq === null || first?.seq === undefined` to `&&` relinks, from seq 0, a session whose rows through `seq` are all linked. Each row it writes gets the values it holds, and the forks it relinks get theirs.

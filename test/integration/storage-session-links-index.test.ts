@@ -400,8 +400,15 @@ describe.skipIf(postgresSkipReason !== undefined)("the session links' anchored i
 					await new Promise((resolve) => setTimeout(resolve, 50));
 					theirs = await anchoredIndex(database);
 				}
-				const built = buildHotSessionLinksIndex(database);
-				await new Promise((resolve) => setTimeout(resolve, 1_000));
+				const statements: string[] = [];
+				const built = buildHotSessionLinksIndex(recording(database, statements));
+				// It has read the other build in progress, still unfinished, twice: it is waiting for it.
+				for (let wait = 0; ownerChecks(statements) < 2; wait++) {
+					assert.ok(wait < 200, "building the index reads the other build twice");
+					await new Promise((resolve) => setTimeout(resolve, 50));
+				}
+				assert.deepEqual(await anchoredIndex(database), theirs, "the other build is still running");
+				assert.equal(theirs.valid, false);
 				await snapshot.query("COMMIT");
 				await other;
 				assert.equal(await built, "built");
@@ -410,6 +417,72 @@ describe.skipIf(postgresSkipReason !== undefined)("the session links' anchored i
 			} finally {
 				await snapshot.end();
 				await builder.end();
+			}
+		});
+	}, 60_000);
+
+	test("building the index keeps a valid anchored index without asking for a lock another build holds", async () => {
+		await withPostgresDatabase(async (scope) => {
+			const database = await scope.open({ statementTimeoutMs: 2_000 });
+			await saveSession(database);
+			await database.run("DELETE FROM atomic_migrations WHERE domain = ?", STEP);
+			const url = new URL(scope.url);
+			if (postgresTestPassword !== undefined) url.password = postgresTestPassword;
+			const holder = new pg.Client({ connectionString: url.href });
+			await holder.connect();
+			try {
+				await holder.query(`SET search_path TO ${await schemaOf(database)}`);
+				// The lock a concurrent index build or VACUUM holds on the table.
+				await holder.query("BEGIN");
+				await holder.query(`LOCK TABLE ${LINKS} IN SHARE UPDATE EXCLUSIVE MODE`);
+				const kept = await anchoredIndex(database);
+				assert.equal(await buildHotSessionLinksIndex(database), "built");
+				assert.deepEqual(await anchoredIndex(database), kept);
+				assert.ok((await steps(database)).includes(STEP));
+			} finally {
+				await holder.query("ROLLBACK");
+				await holder.end();
+			}
+		});
+	}, 60_000);
+
+	test("a store whose swap of the index waits on a lock past its lock wait tries again, and swaps it once the lock is gone", async () => {
+		await withPostgresDatabase(async (scope) => {
+			const database = await scope.open();
+			await saveSession(database);
+			await asEarlierRelease(database);
+			const url = new URL(scope.url);
+			if (postgresTestPassword !== undefined) url.password = postgresTestPassword;
+			const holder = new pg.Client({ connectionString: url.href });
+			await holder.connect();
+			try {
+				await holder.query(`SET search_path TO ${await schemaOf(database)}`);
+				// A writer's lock: rows still go in, but no index can be built until it commits.
+				await holder.query("BEGIN");
+				await holder.query(`LOCK TABLE ${LINKS} IN ROW EXCLUSIVE MODE`);
+				const opened = saveSession(await scope.open({ statementTimeoutMs: 500 }));
+				const waiting = async () =>
+					Number(
+						(
+							await database.get<{ n: number }>(
+								"SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'CREATE INDEX%'",
+							)
+						)?.n,
+					);
+				for (let wait = 0; (await waiting()) === 0; wait++) {
+					assert.ok(wait < 200, "the store's build waits on the lock");
+					await new Promise((resolve) => setTimeout(resolve, 20));
+				}
+				for (let wait = 0; (await waiting()) > 0; wait++) {
+					assert.ok(wait < 200, "the store's build gives up waiting");
+					await new Promise((resolve) => setTimeout(resolve, 20));
+				}
+				await holder.query("COMMIT");
+				await opened;
+				assert.deepEqual(await indexes(database), HOT);
+				assert.ok((await steps(database)).includes(STEP));
+			} finally {
+				await holder.end();
 			}
 		});
 	}, 60_000);
