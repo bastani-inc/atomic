@@ -62,9 +62,13 @@ import {
 	assignWorktreeImageIdentity,
 	checkpointMountHelperImage,
 	closeMountHelperDescriptor,
+	completeWindowsMountCwdRestore,
 	defaultMountHelperImagePath,
+	deferWindowsMountCwdRestore,
 	detachMountHelperImage,
+	getWindowsMountReceipt,
 	imageExtensionForFormat,
+	isBuiltInWindowsController,
 	isMountHelperRefusal,
 	type MountHelperCheckpoint,
 	mountHelperFoldersOf,
@@ -109,6 +113,11 @@ import {
 	type SnapshotSdkOptions,
 	toSnapshotError,
 } from "./types.js";
+import {
+	reclaimOrRefuseWindowsAttachedChainImage,
+	verifyAndCleanWindowsAttachedAccessPaths,
+	type WindowsMountRollbackOutcome,
+} from "./windows-leftover-reclaim.js";
 import { type RecordedListing, readClock, readListingToRecord } from "./worktree-changes.js";
 
 /** Options every host base operation takes: the snapshot settings layers it resolves its configuration from. */
@@ -1120,6 +1129,7 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 		if (!usesMountHelper) {
 			await assertMountPointEmptyBeforeFreshMount(mountPoint, { surface: "cli", withoutForce: true });
 		}
+		const isWindowsBuiltIn = isBuiltInWindowsController(controller) && format === "vhdx-ntfs";
 		await ensurePrivateStateFolder(stateDir);
 		await assertImageHostRoom(dirname(imagePath), manifest.imageBytes);
 
@@ -1193,6 +1203,20 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 		if (builtInController) {
 			await assignWorktreeImageIdentity({ imagePath: stagedImagePath, format, chain, signal: options.signal });
 		}
+		// The fork's image has the chain's disk identity, which another image of the chain still attached would share:
+		// as init does, such a leftover is reclaimed, or the fork refuses before it places its image. Only now, once the
+		// base and the generation checked out and the image is staged, so a fork that fails at any of those never detaches
+		// anything. Later steps (the folder's recheck and preparation, the placing, the mount) can still fail after it.
+		if (isWindowsBuiltIn) {
+			await reclaimOrRefuseWindowsAttachedChainImage({
+				imageDir: config.imageDir,
+				chain,
+				targetImagePath: imagePath,
+				targetMountPoint: mountPoint,
+				signal: options.signal,
+				platform: "win32",
+			});
+		}
 		// The folder Atomic mounts itself, checked again now that the downloads are done: nothing mounted on it and no
 		// files written into it meanwhile, before anything is placed.
 		if (!usesMountHelper) {
@@ -1219,7 +1243,7 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 				listingBeforeMount = await readListingBeforeMount(imagePath, format, options.signal);
 			} catch (readError) {
 				// The read-only check of the image may still hold it.
-				throw unattachedForkError(readError, imagePath, true);
+				throw unattachedForkError(readError, imagePath, "unknown", false);
 			}
 			// The read can take a while: the folder is checked again, so the mount still hides nothing.
 			try {
@@ -1245,18 +1269,50 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 			}
 		}
 		const mountedAt = readsImage || usesMountHelper ? undefined : await readClock();
+		const mountContext: Parameters<typeof controller.mount>[0] = {
+			imagePath,
+			mountPoint,
+			format,
+			...(options.expect !== undefined ? { expect: options.expect, generation: 0, chain } : {}),
+			signal: options.signal,
+		};
+		if (isWindowsBuiltIn) deferWindowsMountCwdRestore(mountContext);
 		try {
-			await controller.mount({
-				imagePath,
-				mountPoint,
-				format,
-				...(options.expect !== undefined ? { expect: options.expect, generation: 0, chain } : {}),
-				signal: options.signal,
-			});
+			await controller.mount(mountContext);
 		} catch (mountError) {
 			// Only a mount helper's refusal says this fork didn't attach the image: a mount that failed partway may have
 			// attached it anywhere, which a look at the folder can't rule out.
-			throw unattachedForkError(mountError, imagePath, !(usesMountHelper && isMountHelperRefusal(mountError)));
+			throw unattachedForkError(
+				mountError,
+				imagePath,
+				usesMountHelper && isMountHelperRefusal(mountError) ? "helper-refused" : "unknown",
+				usesMountHelper,
+			);
+		}
+		if (isWindowsBuiltIn) {
+			// As after init's mount: Windows may have bound another folder to the volume too (a dangling mount point of
+			// another worktree of the chain, which shares its disk identity). Ours are removed; anything else refuses, and
+			// the check tries to undo only what this mount added.
+			const receipt = getWindowsMountReceipt(mountContext);
+			let rollback: WindowsMountRollbackOutcome | undefined;
+			try {
+				await verifyAndCleanWindowsAttachedAccessPaths({
+					imageDir: config.imageDir,
+					chain,
+					targetImagePath: imagePath,
+					targetMountPoint: mountPoint,
+					signal: options.signal,
+					platform: "win32",
+					mountDelta: receipt,
+					onRollbackOutcome: (outcome) => {
+						rollback = outcome;
+					},
+				});
+			} catch (checkError) {
+				const detached = receipt?.attachedNow === true && rollback?.ok === true && rollback.detached;
+				throw unattachedForkError(checkError, imagePath, detached ? "detached" : "unknown", false);
+			}
+			completeWindowsMountCwdRestore(mountContext);
 		}
 		const imageStamp = await readBackingFileStamp(imagePath).catch(() => undefined);
 		const recordedListing =
@@ -1309,19 +1365,30 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 /**
  * The error of a fork whose attach failed, after the fork put its image at `imagePath`. The image always stays: Atomic
  * can't tie a later delete to the very file it placed in a folder others write. Its record of the worktree isn't
- * written, and the error says how to go on: the helper's own refusal shows only that this fork didn't attach the
- * image, and any other failure leaves even that open, so nothing holding it comes first either way.
+ * written, and the error says how to go on. `attach` is what is known of the fork's own attach: the helper refused it,
+ * or Windows confirmed the image detached when the fork rolled back what it attached; either shows only that this fork
+ * doesn't hold the image. Any other failure leaves even that open. Nothing holding the image comes first either way.
+ * `viaHelper`: the fork attached through a mount helper, which may be the one that holds it.
  */
-function unattachedForkError(failure: unknown, imagePath: string, mayBeAttached: boolean): SnapshotError {
+function unattachedForkError(
+	failure: unknown,
+	imagePath: string,
+	attach: "helper-refused" | "detached" | "unknown",
+	viaHelper: boolean,
+): SnapshotError {
 	const cause = toSnapshotError(failure);
+	const notHeldHere =
+		`Atomic left it at "${imagePath}" and wrote no record of the worktree. Check that nothing else holds it before ` +
+		"you delete it and fork again, or fork to another image path.";
 	return new SnapshotError({
 		code: cause.code,
-		message: mayBeAttached
-			? `${cause.message} The fork's image may be attached all the same, so Atomic left it at "${imagePath}" and wrote no record ` +
-				"of the worktree. Make sure nothing holds that image (ask the mount helper, or detach it where it is attached), then delete it and fork again."
-			: `${cause.message} The mount helper refused the image, which shows only that this fork didn't attach it: Atomic left it at ` +
-				`"${imagePath}" and wrote no record of the worktree. Check that nothing else holds it before you delete it and fork again, ` +
-				"or fork to another image path.",
+		message:
+			attach === "unknown"
+				? `${cause.message} The fork's image may be attached all the same, so Atomic left it at "${imagePath}" and wrote no record ` +
+					`of the worktree. Make sure nothing holds that image (${viaHelper ? "ask the mount helper, or detach it where it is attached" : "detach it where it is attached"}), then delete it and fork again.`
+				: attach === "helper-refused"
+					? `${cause.message} The mount helper refused the image, which shows only that this fork didn't attach it: ${notHeldHere}`
+					: `${cause.message} Windows confirmed that the image was detached when the fork rolled back its attach, which shows only that this fork doesn't hold it: ${notHeldHere}`,
 		retryable: false,
 		...(cause.helperCode !== undefined ? { helperCode: cause.helperCode } : {}),
 		cause: failure,

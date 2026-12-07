@@ -1,0 +1,3 @@
+### Fixed
+
+- On Windows, `atomic snapshots host fork` into a worktree Atomic mounts itself now runs the checks `init` and `restore` run around the attach. Before it places its image, it detaches a leftover image of the same chain that is still attached with nothing mounted from it, or refuses with `mount-mismatch` when it can't. After the attach, it removes mount points that other worktrees of the chain left, which Windows binds to the new volume too, and refuses with `mount-mismatch` on any other folder the volume shows. On a refusal after the image is placed, the image stays and Atomic writes no record of the worktree. ([#7892](https://github.com/bastani-inc/atomic/pull/7892))

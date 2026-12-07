@@ -634,13 +634,15 @@ export function formatWindowsMountRollbackClause(options: {
 	if (!mountDelta.attachedNow && !mountDelta.addedPath) {
 		return `Atomic left the previously attached image "${targetImagePath}" and its mount paths unchanged${badClause}.`;
 	}
+	// What Windows reported once the rollback ended, not what Atomic did: the rollback finds an image already detached
+	// (and so a folder that no longer shows its volume) as it finds one it detaches or a path it removes.
 	if (!mountDelta.attachedNow && rollback.ok) {
-		return `Atomic removed the mount path it added at "${targetMountPoint}" and left the previously attached image "${targetImagePath}" attached${badClause}.`;
+		return `Windows reports that "${targetMountPoint}" no longer shows the volume of "${targetImagePath}" after the rollback, and Atomic didn't detach that image, which this attempt didn't attach${badClause}.`;
 	}
 	if (mountDelta.attachedNow && rollback.ok && rollback.detached) {
 		return badPath
-			? `Atomic detached "${targetImagePath}" without changing "${badPath}".`
-			: `Atomic detached "${targetImagePath}".`;
+			? `Windows reports "${targetImagePath}" detached after the rollback; "${badPath}" was not changed.`
+			: `Windows reports "${targetImagePath}" detached after the rollback.`;
 	}
 	return `Atomic could not confirm rollback of "${targetImagePath}" (${rollback.detail ?? "state unknown"})${badClause}. ${recoveryHint}`;
 }
