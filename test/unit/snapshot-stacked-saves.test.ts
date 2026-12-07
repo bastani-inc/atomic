@@ -126,14 +126,18 @@ function machine(
 	};
 }
 
-async function setUp(prefix: string, settings: Parameters<typeof machine>[3] = {}) {
+async function setUp(
+	prefix: string,
+	settings: Parameters<typeof machine>[3] = {},
+	baseFiles: (mountPoint: string) => void = (mp) => writeFileSync(join(mp, "README.md"), "base\n"),
+) {
 	const root = mkdtempSync(join(xfsRoot!, prefix));
 	tempDirs.push(root);
 	const storeDir = join(root, "store");
 	const a = machine(root, "a", storeDir, settings);
 	const prepared = await prepareSnapshotBase({
 		imageSizeBytes: IMAGE_BYTES,
-		setup: (mp) => writeFileSync(join(mp, "README.md"), "base\n"),
+		setup: baseFiles,
 		...a.common,
 	});
 	const store = await openSnapshotObjectStore({ url: pathToFileURL(storeDir).toString(), cacheMaxBytes: 0 });
@@ -682,6 +686,36 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		assert.equal(readFileSync(join(woken, "other.txt"), "utf8"), "kept\n");
 		await assertGenerationsRebuild(t.store, [full.snapshotId], t.prepared.localBasePath, join(t.root, "rebuilt"));
 	}, 180_000);
+
+	test("one diff changed in more places than a record can list merges its nearest ranges, and saves and restores", async () => {
+		// The base holds a 64 MiB file; the worktree rewrites 4,000 single blocks of it, no two adjacent.
+		const t = await setUp("atomic-stack-merge-xfs-", {}, (mp) =>
+			writeFileSync(join(mp, "table.db"), Buffer.alloc(64 * 1024 * 1024, 0x20)),
+		);
+		const wt = t.mount("wt");
+		await t.init(wt, "merge");
+		const fd = openSync(join(wt, "table.db"), "r+");
+		try {
+			for (let i = 0; i < 4000; i += 1) {
+				writeSync(fd, Buffer.alloc(4096, (i % 250) + 1), 0, 4096, ((i * 7919) % 8192) * 2 * 4096);
+			}
+		} finally {
+			closeSync(fd);
+		}
+		// Room for about a thousand ranges: the 4,000 can't all be listed.
+		manifestWriteLimit.bytes = 160 * 1024;
+		const saved = await t.a.save(wt, "merge");
+		const manifest = await manifestOf(t.store, saved.snapshotId);
+		assert.equal(manifest.version, 3);
+		assert.ok(manifest.diff.rangeCount < 4000, `${manifest.diff.rangeCount} ranges, merged`);
+		assert.ok(statSync(join(t.storeDir, "manifests", `${saved.snapshotId}.json`)).size <= manifestWriteLimit.bytes);
+		await assertGenerationsRebuild(t.store, [saved.snapshotId], t.prepared.localBasePath, join(t.root, "rebuilt"));
+		manifestWriteLimit.bytes = undefined;
+		const woken = t.mount("wt-woken");
+		const woke = await restoreSnapshot({ cwd: woken, chain: "merge", ...t.a.common });
+		assert.equal(woke.status, "restored", JSON.stringify(woke));
+		assert.ok(readFileSync(join(woken, "table.db")).equals(readFileSync(join(wt, "table.db"))));
+	}, 240_000);
 
 	test("a kept copy bound to another snapshot of the head's generation is never stacked on", async () => {
 		const t = await setUp("atomic-stack-sid-xfs-");

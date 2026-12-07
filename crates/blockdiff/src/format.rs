@@ -37,6 +37,40 @@ pub struct DiffRange {
 	pub length: u64,
 }
 
+/// Merges neighbouring `ranges` (sorted, not overlapping) across the smallest gaps first until there are at most
+/// `max_ranges` (and at least one when there were any). A merged range also covers its gaps, whose bytes are written from
+/// the target like any other: they are the same in target and base, so applying them changes nothing, except that a
+/// hole in such a gap is written as zeros (only its sparseness is lost). The `.bdiff` stays plain `BDIFFv1`.
+pub fn coalesce_ranges(ranges: Vec<DiffRange>, max_ranges: usize) -> Vec<DiffRange> {
+	let max_ranges = max_ranges.max(1);
+	if ranges.len() <= max_ranges {
+		return ranges;
+	}
+	// The gap after range `i`, and which gaps to close: the smallest, the earliest first among equals.
+	let mut gaps: Vec<(u64, usize)> = ranges
+		.windows(2)
+		.enumerate()
+		.map(|(i, pair)| (pair[1].logical_offset - (pair[0].logical_offset + pair[0].length), i))
+		.collect();
+	gaps.sort_unstable();
+	let mut close = vec![false; ranges.len() - 1];
+	for &(_, i) in gaps.iter().take(ranges.len() - max_ranges) {
+		close[i] = true;
+	}
+	let mut merged = Vec::with_capacity(max_ranges);
+	let mut current = ranges[0];
+	for (i, next) in ranges.iter().enumerate().skip(1) {
+		if close[i - 1] {
+			current.length = next.logical_offset + next.length - current.logical_offset;
+		} else {
+			merged.push(current);
+			current = *next;
+		}
+	}
+	merged.push(current);
+	merged
+}
+
 /// Represents the header of a bdiff file. The file format is:
 /// - Header:
 ///   - 8 bytes: magic string ("BDIFFv1\0")

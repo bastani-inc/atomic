@@ -158,6 +158,10 @@ pub struct BlockdiffCreateOptions {
 	pub verify: Option<bool>,
 	/// When set, a target larger than this many bytes is refused with code `TARGET_TOO_LARGE` before any of it is read.
 	pub max_target_bytes: Option<i64>,
+	/// When set, the `.bdiff` carries at most this many ranges (at least 1): neighbouring ranges are merged across the
+	/// smallest gaps first, the gaps' bytes copied from the target, which equal the base's there. A hole in a merged gap
+	/// is stored as zeros. The file stays plain `BDIFFv1`.
+	pub max_ranges: Option<u32>,
 }
 
 /// Input options for [`blockdiff_measure`].
@@ -348,6 +352,7 @@ pub fn blockdiff_create<'env>(
 	let base_block_hashes = options.base_block_hashes.map(|b| b.to_vec());
 	let base_size_raw = options.base_size;
 	let max_target_bytes_raw = options.max_target_bytes;
+	let max_ranges = options.max_ranges.map(|v| v as usize);
 	let verify = options.verify.unwrap_or(false);
 
 	// Duplicate `targetFd` synchronously on the calling thread so the Tokio worker owns an
@@ -379,6 +384,7 @@ pub fn blockdiff_create<'env>(
 						base_size,
 						verify,
 						max_target_bytes,
+						max_ranges,
 					},
 				)?
 			},
@@ -395,6 +401,7 @@ pub fn blockdiff_create<'env>(
 					base_size,
 					verify,
 					max_target_bytes,
+					max_ranges,
 				})?
 			},
 		};

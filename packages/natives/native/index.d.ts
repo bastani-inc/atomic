@@ -424,6 +424,12 @@ export interface BlockdiffCreateOptions {
   verify?: boolean
   /** When set, a target larger than this many bytes is refused with code `TARGET_TOO_LARGE` before any of it is read. */
   maxTargetBytes?: number
+  /**
+   * When set, the `.bdiff` carries at most this many ranges (at least 1): neighbouring ranges are merged across the
+   * smallest gaps first, the gaps' bytes copied from the target, which equal the base's there. A hole in a merged gap
+   * is stored as zeros. The file stays plain `BDIFFv1`.
+   */
+  maxRanges?: number
 }
 
 /** Result returned by [`blockdiff_create`]. */

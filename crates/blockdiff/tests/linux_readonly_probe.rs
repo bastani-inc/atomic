@@ -85,6 +85,7 @@ fn block_maps_are_probed_beside_the_output_when_the_target_directory_is_read_onl
 		base_size: None,
 		verify: false,
 		max_target_bytes: None,
+		max_ranges: None,
 	})
 	.unwrap();
 	assert_eq!(made.engine, CaptureEngine::MetadataOnly, "{made:?}");
