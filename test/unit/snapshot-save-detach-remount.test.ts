@@ -947,6 +947,23 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 		}
 	});
 
+	test("an RPC save refused because snapshots are off leaves git watching alone", async () => {
+		const mock = fakeMounts({ noMountQuery: true });
+		const { cwd, root, snapshots, agentDir } = await worktree(mock.controller);
+		const { handler, dispose } = await rpcSession({ root, cwd, agentDir, snapshots, calls: mock.calls });
+		try {
+			assert.ok((await handler({ id: "o", type: "set_snapshots", on: false } as never))?.success);
+			const before = mock.calls.length;
+
+			const refused = await handler({ id: "s", type: "save_snapshot" } as never);
+
+			assert.ok(refused !== undefined && !refused.success, JSON.stringify(refused));
+			assert.deepEqual(mock.calls.slice(before), []);
+		} finally {
+			await dispose();
+		}
+	});
+
 	test("git watching a failed save left stopped starts again once the worktree is mounted from another image", async (context) => {
 		const mock = fakeMounts({ reportsImage: true });
 		const { cwd, edit, quickCopy, root, snapshots, agentDir } = await worktree(mock.controller);

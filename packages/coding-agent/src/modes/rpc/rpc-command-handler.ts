@@ -360,6 +360,8 @@ export function createRpcCommandHandler({
 		command: "save" | "release" | "restore",
 		work: () => Promise<T>,
 		worked: (result: T) => boolean = () => true,
+		/** Whether the command runs with snapshots on whatever the automatic switch says, as an explicit fork does. */
+		forcesSnapshotsOn = false,
 	): Promise<T> => {
 		if (quitStarted) {
 			throw new SnapshotError({
@@ -372,7 +374,9 @@ export function createRpcCommandHandler({
 		try {
 			// The command takes its turn as it arrives, before anything is awaited: a step back into the worktree that
 			// arrives after it waits for it. One that can't detach the worktree gives the turn back and runs outside it.
-			const inTurn = await inWorktreeFolderTurn(() => pausingGitWatching(session, command, work, worked));
+			const inTurn = await inWorktreeFolderTurn(() =>
+				pausingGitWatching(session, command, work, worked, forcesSnapshotsOn),
+			);
 			return inTurn.ran ? inTurn.result : await work();
 		} finally {
 			snapshotCommandsRunning -= 1;
@@ -383,10 +387,11 @@ export function createRpcCommandHandler({
 		command: "save" | "release" | "restore",
 		work: () => Promise<T>,
 		worked: (result: T) => boolean,
+		forcesSnapshotsOn: boolean,
 	): Promise<{ readonly ran: true; readonly result: T } | { readonly ran: false }> => {
-		// While automatic snapshots are off too: a fork runs its save or restore with them on.
+		// A command that honours the automatic switch touches nothing while it is off; a fork runs with snapshots on.
 		const worktree =
-			gitWatching !== undefined ? await sessionSnapshotWorktree(session, { whenOff: true }) : undefined;
+			gitWatching !== undefined ? await sessionSnapshotWorktree(session, { whenOff: forcesSnapshotsOn }) : undefined;
 		if (worktree === undefined || (command !== "release" && !worktree.mayDetach[command])) return { ran: false };
 		gitWatching?.pause();
 		// Until this command ends, it alone decides when watching starts again.
@@ -585,25 +590,29 @@ export function createRpcCommandHandler({
 						"Leaving the worktree folder requires an interactive host",
 					);
 				}
-				const worktree = await sessionSnapshotWorktree(session);
-				// Its git watching is in the worktree whatever its own folder is: it stops until the engine is back.
-				if (worktree !== undefined) {
-					gitWatching?.pause();
-					gitWatchingAwayForQuit = true;
-				}
-				const left = leaveWorktreeFolder(worktree);
-				// From now until it is back in the mounted worktree, a quit (the host gone, a signal) runs the shutdown hooks
-				// of extensions the person added only if the engine then gets back into the worktree it sees mounted: they'd
-				// run from the folder that holds it.
-				if (left && worktree !== undefined) {
-					withholdAddedQuitHooks(session, worktree, async () => {
-						// No snapshot command starts from now on. A quit can't wait for one that arrived before and may be
-						// detaching the worktree, or waiting to: the engine then stays out, and the hooks stay withheld.
-						quitStarted = true;
-						if (snapshotCommandsRunning > 0 || worktreeFolderTurns > 0) return false;
-						return (await inWorktreeFolderTurn(() => returnToWorktreeFolder({ checkMount: true }))) === "back";
-					});
-				}
+				// In turn with the engine's steps back and the snapshot commands: a step back still under way can't undo it.
+				const left = await inWorktreeFolderTurn(async () => {
+					const worktree = await sessionSnapshotWorktree(session);
+					// Its git watching is in the worktree whatever its own folder is: it stops until the engine is back.
+					if (worktree !== undefined) {
+						gitWatching?.pause();
+						gitWatchingAwayForQuit = true;
+					}
+					const left = leaveWorktreeFolder(worktree);
+					// From now until it is back in the mounted worktree, a quit (the host gone, a signal) runs the shutdown hooks
+					// of extensions the person added only if the engine then gets back into the worktree it sees mounted: they'd
+					// run from the folder that holds it.
+					if (left && worktree !== undefined) {
+						withholdAddedQuitHooks(session, worktree, async () => {
+							// No snapshot command starts from now on. A quit can't wait for one that arrived before and may be
+							// detaching the worktree, or waiting to: the engine then stays out, and the hooks stay withheld.
+							quitStarted = true;
+							if (snapshotCommandsRunning > 0 || worktreeFolderTurns > 0) return false;
+							return (await inWorktreeFolderTurn(() => returnToWorktreeFolder({ checkMount: true }))) === "back";
+						});
+					}
+					return left;
+				});
 				return createRpcSuccessResponse(id, command.type, { left });
 			}
 			case "return_to_worktree_folder": {
@@ -620,11 +629,13 @@ export function createRpcCommandHandler({
 					if (quitStarted) return false;
 					// A save that didn't detach the worktree left it as it was: the engine only has to get back in, unless a
 					// snapshot command of its own left it unmounted.
+					// A quit that starts while it checks the mount decides instead: the engine then leaves the folder again.
 					const where = await returnToWorktreeFolder({
 						checkMount: command.detached !== false || unmountedWithGitWatchingPaused !== undefined,
+						stillWanted: () => !quitStarted,
 					});
 					// Only back in the mounted worktree do all shutdown hooks run again, and does git watching start again.
-					if (where !== "back" || quitStarted) return false;
+					if (where !== "back") return false;
 					releaseQuitShutdownHooks(session.extensionRunner);
 					gitWatchingAwayForQuit = false;
 					// What a snapshot command left unmounted is mounted now: the engine checked the mount to get back in.
@@ -1329,6 +1340,8 @@ export function createRpcCommandHandler({
 									session,
 									command.newChain && command.fromChain === undefined ? "save" : "restore",
 									fork,
+									undefined,
+									true,
 								);
 					return createRpcSuccessResponse(id, "fork_snapshot", report);
 				} catch (error) {

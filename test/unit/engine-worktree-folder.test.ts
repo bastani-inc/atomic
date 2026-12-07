@@ -482,7 +482,7 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 
 	test("a step back still checking the mount when a quit starts leaves the quit's decision alone", async () => {
 		state.engine = true;
-		const { folder, inside } = worktree();
+		const { parent, folder, inside } = worktree();
 		const { handle, hooks, watching, quit, imagePath } = await handlerFor(folder);
 		state.marker = { imagePath, chain: "c" };
 		state.mountedImage = imagePath;
@@ -500,6 +500,7 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 		answer();
 
 		assert.deepEqual(dataOf(await back), { returned: false });
+		assert.equal(process.cwd(), parent, "the engine left the folder again");
 		assert.deepEqual(hooks, ["own"]);
 		assert.deepEqual(watching, ["pause"]);
 	});
@@ -533,6 +534,35 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 		} finally {
 			waits.mockRestore();
 		}
+	});
+
+	test("a step out that arrives while a step back is still checking the mount waits for it, so the step back can't undo it", async () => {
+		state.engine = true;
+		const { parent, folder, inside } = worktree();
+		const { handle, watching, imagePath } = await handlerFor(folder);
+		state.marker = { imagePath, chain: "c" };
+		state.mountedImage = imagePath;
+		process.chdir(inside);
+		assert.deepEqual(dataOf(await handle({ id: "l1", type: "leave_worktree_folder" })), { left: true });
+		let answer = () => {};
+		state.mountCheckWaits = new Promise<void>((resolve) => {
+			answer = resolve;
+		});
+		const back = handle({ id: "r1", type: "return_to_worktree_folder" });
+		await new Promise((resolve) => setTimeout(resolve, 50));
+
+		// The host steps the engine out again while the step back still waits for the mount.
+		const leftAgain = handle({ id: "l2", type: "leave_worktree_folder" });
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		answer();
+
+		assert.deepEqual(dataOf(await back), { returned: true });
+		assert.deepEqual(dataOf(await leftAgain), { left: true });
+		assert.equal(process.cwd(), parent);
+		assert.deepEqual(watching, ["pause", "resume", "pause"]);
+		// The second step out is the one in force: the next step back brings the engine in again.
+		assert.deepEqual(dataOf(await handle({ id: "r2", type: "return_to_worktree_folder" })), { returned: true });
+		assert.equal(process.cwd(), inside);
 	});
 
 	test('an engine whose "come back" request never arrives gets back into the worktree itself before the hooks run', async () => {
