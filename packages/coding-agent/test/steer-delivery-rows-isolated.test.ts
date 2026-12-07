@@ -306,6 +306,8 @@ describe("a message typed to the isolated engine's subagent while it works", () 
 
 			view.loseEngineAfterAnswerTo("agent_view_prompt");
 			assert.deepEqual(await steering.submit("typed while it works", "auto"), { kind: "queued" });
+			// Its queued row is still on the host's screen after the answer.
+			assert.deepEqual(steering.allQueued(), { steering: ["typed while it works"], followUp: [] });
 
 			// What the host gives back when the engine is lost (`attachLostAgentQueueNotices`): what the subagent listed, what
 			// it accepted unlisted, and what was still on its way.
