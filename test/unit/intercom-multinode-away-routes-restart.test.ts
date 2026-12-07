@@ -107,6 +107,8 @@ async function setupRestartPair() {
 				deliveredMessages: deliveredB,
 				dispatch: () => {},
 				revokeReleasedReservation: () => {},
+				holdsReservation: () => false,
+				fence: () => {},
 			},
 		}).then((router) => {
 			routersToClose.push(router);
