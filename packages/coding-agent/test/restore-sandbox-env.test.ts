@@ -55,11 +55,12 @@ describe("restoreSandboxEnv", () => {
 			delete process.env[key];
 		}
 
-		readFileSync.mockReturnValue("FOO=bar\0BAZ=qux\0");
+		readFileSync.mockReturnValue(Buffer.from("FOO=bar\0BAZ=qux\0"));
 
 		restoreSandboxEnv();
 
-		expect(readFileSync).toHaveBeenCalledWith("/proc/self/environ", "utf-8");
+		// Read as bytes, with no encoding: Node 24.21 to 24.23 can crash on the UTF-8 fast path when a read comes back short.
+		expect(readFileSync).toHaveBeenCalledWith("/proc/self/environ");
 		expect(process.env.FOO).toBe("bar");
 		expect(process.env.BAZ).toBe("qux");
 
