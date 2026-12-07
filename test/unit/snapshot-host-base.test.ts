@@ -264,6 +264,39 @@ describe("publishing a base from a read-only descriptor", () => {
 		},
 	);
 
+	test.skipIf(process.platform === "win32")(
+		"stores no object for an image already published when the image changes while its object is packed again",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-base-");
+			const image = writeBuilderImage(sandbox);
+			const store = await openStore(sandbox);
+			const options = {
+				tempDir: join(sandbox.root, "tmp"),
+				compression: "none" as const,
+				format: "xfs-raw" as const,
+			};
+			const first = await publishSnapshotBaseFromDescriptor(store, { ...options, fd: openReadOnly(image.path) });
+			const objectPath = join(sandbox.storeDir, first.base.compactKey);
+			rmSync(objectPath);
+			const native = loadNativeBlockdiff();
+			const create = native.blockdiffCreate;
+			native.blockdiffCreate = (async (...args: Parameters<typeof create>) => {
+				const created = await create(...args);
+				appendFileSync(image.path, "x");
+				return created;
+			}) as typeof create;
+			try {
+				await assert.rejects(
+					publishSnapshotBaseFromDescriptor(store, { ...options, fd: openReadOnly(image.path) }),
+					snapshotError("changed-during-save", /changed while it was read, so no base was published/u),
+				);
+			} finally {
+				native.blockdiffCreate = create;
+			}
+			assert.equal(existsSync(objectPath), false);
+		},
+	);
+
 	test("refuses a descriptor that is not a regular file", async () => {
 		const sandbox = createSnapshotSandbox("atomic-host-base-");
 		const store = await openStore(sandbox);

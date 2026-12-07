@@ -1577,8 +1577,8 @@ async function reusePublishedBase(
 	},
 	workDir: string,
 	signal: AbortSignal | undefined,
-	/** Runs right before the image is packed again, after the waits on storage above. */
-	beforePack?: () => Promise<void>,
+	/** Checks the image is unchanged right before it is packed again and right before that pack is uploaded. */
+	assertUnchanged?: () => Promise<void>,
 ): Promise<BlockdiffImageBaseRef> {
 	const key = baseMetadataObjectKey(existing.baseId);
 	if (
@@ -1594,13 +1594,14 @@ async function reusePublishedBase(
 	if (await store.touch(existing.compactKey, { expectedSha256: existing.compactSha256, signal })) {
 		return existing;
 	}
-	await beforePack?.();
+	await assertUnchanged?.();
 	const rebuilt = await buildCompactBaseBlob(
 		image.source,
 		workDir,
 		existing.compactEncoding === "bdiff+zstd" ? "zstd" : "none",
 		signal,
 	);
+	await assertUnchanged?.();
 	if (rebuilt.compactKey !== existing.compactKey) {
 		throw new SnapshotError({
 			code: "base-unavailable",
