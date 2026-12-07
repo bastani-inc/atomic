@@ -15,7 +15,7 @@ import {
 	type TerminalColorScheme,
 	type TerminalColors,
 } from "./terminal-colors.ts";
-import { getCapabilities, isImageLine, setCellDimensions } from "./terminal-image.ts";
+import { getCapabilities, getImageLineRows, isImageLine, setCellDimensions } from "./terminal-image.ts";
 import {
 	extractSegments,
 	HINT_CLOSE,
@@ -536,6 +536,23 @@ const SEGMENT_RESET = "\x1b[0m\x1b]8;;\x07";
  * writing the line.
  */
 const HINT_SEGMENT_RESET = SEGMENT_RESET + HINT_CLOSE;
+
+/**
+ * An image cannot be drawn under part of an overlay: the terminal draws it over the overlay's text. Each image whose
+ * rows meet a row an overlay covers is left out of the frame, so the renderer removes it, and it comes back in the
+ * first frame no overlay covers it.
+ */
+function hideImagesUnder(lines: string[], overlays: readonly { first: number; last: number }[]): void {
+	if (overlays.length === 0) return;
+	for (let row = 0; row < lines.length; row++) {
+		const line = lines[row]!;
+		if (!isImageLine(line)) continue;
+		const { above, below } = getImageLineRows(line);
+		const first = row - above;
+		const last = below === undefined ? lines.length - 1 : row + below;
+		if (overlays.some((overlay) => overlay.first <= last && overlay.last >= first)) lines[row] = "";
+	}
+}
 
 /** Composite overlay content into a terminal line at a fixed column. */
 export function compositeTuiLine(
@@ -1743,6 +1760,13 @@ export abstract class TuiBase extends Container implements TUI {
 		}
 
 		const viewportStart = Math.max(0, workingHeight - termHeight);
+		hideImagesUnder(
+			result,
+			rendered.map(({ row, overlayLines }) => ({
+				first: viewportStart + row,
+				last: viewportStart + row + overlayLines.length - 1,
+			})),
+		);
 
 		// Composite each overlay
 		for (const { overlayLines, row, col, w } of rendered) {

@@ -520,8 +520,6 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private exitWrites = 0;
 	private previousScreenWidth = 0;
 	private previousScreenHeight = 0;
-	/** The last layout drawn had image lines, which an overlay does not cover. */
-	private coveredLayoutHasImages = false;
 	private layoutRoot: Component | undefined;
 	private currentLayout: LayoutFrame | undefined;
 	private readonly implicitDocument: Component;
@@ -3054,14 +3052,12 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	/**
 	 * The layout and the overlays composited over it. An overlay that covered the whole screen last frame and still
 	 * shows hides the layout under it, so the layout is not drawn again until the overlay stops covering it: a
-	 * full-screen view's frames cost only the view. A layout with images is always drawn, because an image line
-	 * shows through an overlay.
+	 * full-screen view's frames cost only the view.
 	 */
 	private renderScreen(width: number, height: number): { layout: LayoutFrame; screen: string[] } {
 		const covered = this.currentLayout;
 		if (
 			covered !== undefined &&
-			!this.coveredLayoutHasImages &&
 			this.previousScreenWidth === width &&
 			this.previousScreenHeight === height &&
 			this.overlaysCoverScreen(width, height)
@@ -3083,7 +3079,6 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const root = this.layoutRoot ?? this.implicitScrollView;
 		let layout = renderLayoutFrame(root, width, height, () => this.requestRender());
 		if (this.refreshSearch(layout)) layout = renderLayoutFrame(root, width, height, () => this.requestRender());
-		this.coveredLayoutHasImages = layout.lines.some(isImageLine);
 		return layout;
 	}
 

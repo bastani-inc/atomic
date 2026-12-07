@@ -538,6 +538,38 @@ export function getKittyImagePlacementRows(line: string): number | undefined {
 	return controls === undefined ? undefined : readKittyImageRows(controls);
 }
 
+/** The rows an image line draws on, counted from its own row; `below` is undefined when its height is unknown. */
+export interface ImageLineRows {
+	above: number;
+	below: number | undefined;
+}
+
+const KITTY_COMMANDS = /\x1b_G([^;\x1b]*);/g;
+const KITTY_DISPLAY_ACTION = /(?:^|,)a=[Tp](?:,|$)/;
+const ITERM2_ANCHOR = /(?:\x1b\[(\d+)A)?\x1b\]1337;File=([^:\x07]*)/;
+
+/**
+ * Where an image line draws. A Kitty placement reaches down over the rows it places (`r=`). An iTerm2 image is drawn
+ * from the row its cursor-up prefix moves to, as `Image` writes it, down to its `height` in cells, or to its own row
+ * when it has the prefix and no height.
+ */
+export function getImageLineRows(line: string): ImageLineRows {
+	const iterm = ITERM2_ANCHOR.exec(line);
+	if (iterm) {
+		const above = Number(iterm[1] ?? 0);
+		const height = /(?:^|;)height=(\d+)(?:;|$)/.exec(iterm[2]!)?.[1];
+		if (height !== undefined) return { above, below: Math.max(0, Number(height) - 1 - above) };
+		return { above, below: above > 0 ? 0 : undefined };
+	}
+	let below: number | undefined = 0;
+	for (const [, controls] of line.matchAll(KITTY_COMMANDS)) {
+		if (!KITTY_DISPLAY_ACTION.test(controls!)) continue;
+		const rows = readKittyImageRows(controls!);
+		below = rows === undefined || below === undefined ? undefined : Math.max(below, rows - 1);
+	}
+	return { above: 0, below };
+}
+
 function findKittyTransmissionEnd(line: string, command: RegExpExecArray): number | undefined {
 	let commandStart = command.index;
 	let commandControls = command[1];
