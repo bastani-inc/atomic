@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -10,6 +10,22 @@ const roots: string[] = [];
 afterEach(() => {
 	while (roots.length > 0) rmSync(roots.pop()!, { recursive: true, force: true });
 });
+
+const DOCS = join(import.meta.dirname, "../../packages/coding-agent/docs");
+
+/**
+ * The codes the docs give an error: every `SnapshotError` code the reference's table lists, and the CLI's own `usage`
+ * and `error`, which the CLI reference names.
+ */
+function documentedCodes(): ReadonlySet<string> {
+	const reference = readFileSync(join(DOCS, "worktree-snapshots/reference.md"), "utf8");
+	const table = reference.slice(reference.indexOf("## `SnapshotError` codes"), reference.indexOf("## Storage layout"));
+	const codes = [...table.matchAll(/^\| `([a-z-]+)` \|/gmu)].map((match) => match[1]!);
+	assert.ok(codes.length > 30, "the reference lists the SnapshotError codes");
+	const cli = readFileSync(join(DOCS, "reference/cli.md"), "utf8");
+	for (const own of ["usage", "error"]) assert.ok(cli.includes(`\`${own}\` for`), `the CLI reference names ${own}`);
+	return new Set([...codes, "usage", "error"]);
+}
 
 /** A machine with an empty store, set only by environment variables and flags, as a host runs commands. */
 function machine() {
@@ -45,6 +61,7 @@ function machine() {
 describe("every --json error has the same fields", () => {
 	test("a usage mistake, a failed command and a failed save, restore or rollback all print code, message and retryable", async () => {
 		const m = machine();
+		const documented = documentedCodes();
 		const folder = (name: string) => join(m.root, name);
 		const base = `base-${"0".repeat(32)}`;
 		const cases: { readonly name: string; readonly args: string[]; readonly env?: Record<string, string> }[] = [
@@ -104,6 +121,7 @@ describe("every --json error has the same fields", () => {
 				`${name}: ${out.join("\n")}`,
 			);
 			assert.equal(typeof printed.error.retryable, "boolean", name);
+			assert.ok(documented.has(String(printed.error.code)), `${name}: "${printed.error.code}" is a documented code`);
 		}
 	});
 
@@ -129,6 +147,7 @@ describe("every --json error has the same fields", () => {
 				{ code: "snapshots-off", message: printed.message, retryable: false },
 				args.join(" "),
 			);
+			assert.ok(documentedCodes().has(String(printed.error.code)), args.join(" "));
 		}
 	});
 });

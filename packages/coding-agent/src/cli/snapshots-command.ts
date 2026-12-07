@@ -81,6 +81,7 @@ import {
 	type ForkSnapshotReport,
 	type SnapshotBaseProgress,
 	type SnapshotErrorCode,
+	type SnapshotRestoreReport,
 	type SnapshotSaveEvent,
 	type SnapshotSaveReport,
 	type SnapshotSdkOptions,
@@ -676,14 +677,15 @@ function errorPayload(error: unknown): Record<string, unknown> & {
 
 /**
  * A restore or rollback report as `--json` prints it: one that ends `conversation-only` (exit 1) always carries an
- * error, so a script reads every failure the same way. A report with no error of its own, such as snapshots turned
- * off, gets one named by why it ended.
+ * error, so a script reads every failure the same way. Of the reports with no error of their own, only snapshots turned
+ * off reaches a command: "older-format" and "kept" come back error-less only to a session opening its worktree
+ * (`hadLegacySnapshots`, `allowOverwrite: false`), which no command passes. `snapshots-off` is a code of its own.
  */
-function withReportedError<
-	T extends { readonly status: string; readonly why?: string; readonly message?: string; readonly error?: unknown },
->(report: T): T {
-	if (report.status !== "conversation-only" || report.error !== undefined) return report;
-	return { ...report, error: { code: report.why ?? "error", message: report.message ?? "", retryable: false } };
+function withReportedError(report: SnapshotRestoreReport) {
+	if (report.status !== "conversation-only" || report.error !== undefined || report.why !== "snapshots-off") {
+		return report;
+	}
+	return { ...report, error: { code: report.why, message: report.message, retryable: false } };
 }
 
 /** What a command had done when the storage throttled it until Atomic gave up. */
