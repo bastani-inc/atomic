@@ -190,8 +190,8 @@ If Atomic warns that it cannot open or remove a lock file (such as `settings.jso
 
 Write concurrency depends on the store:
 
-- **PostgreSQL:** writes to different sessions run in parallel up to each process's connection pool limit; writes to the same session wait in line. See [Tuning for many concurrent agents](/storage/postgres#tuning-for-many-concurrent-agents) and [Server tuning](/storage/postgres/tuning).
-- **Local SQLite:** one writer at a time across the database file, with no `settings.json` knob to change. See [Tuning local SQLite](/storage/sqlite#tuning-for-many-concurrent-agents).
+- **PostgreSQL:** writes to different sessions run in parallel up to each process's connection pool limit; writes to the same session wait in line. See [Tune for many concurrent agents](/storage/postgres#tuning-for-many-concurrent-agents) and [Server tuning](/storage/postgres/tuning).
+- **Local SQLite:** one writer at a time across the database file, with no `settings.json` knob to change. See [Local SQLite with many concurrent agents](/storage/sqlite#tuning-for-many-concurrent-agents).
 - **JSONL:** writes to different sessions run in parallel; writes to the same session wait in line. Nothing to configure. See [Several Atomic processes](/storage/jsonl#several-atomic-processes).
 
 ## Export and import sessions {#exporting-and-importing-sessions}

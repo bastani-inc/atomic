@@ -66,7 +66,7 @@ Run PostgreSQL in the same region—and ideally the same availability zone—as 
 
 ## Connections
 
-Each Atomic process opens up to `maxConnections + readerMaxConnections` connections (10 by default: 8 main plus 2 reader), plus 1 wake-up connection per Intercom broker. See [Count the connections Atomic needs](/storage/postgres#count-the-connections-atomic-needs) and [Tuning for many concurrent agents](/storage/postgres#tuning-for-many-concurrent-agents) for sizing.
+Each Atomic process opens up to `maxConnections + readerMaxConnections` connections (10 by default: 8 main plus 2 reader), plus 1 wake-up connection per Intercom broker. See [Count the connections Atomic needs](/storage/postgres#count-the-connections-atomic-needs) and [Tune for many concurrent agents](/storage/postgres#tuning-for-many-concurrent-agents) for sizing.
 
 On the server:
 
@@ -350,5 +350,5 @@ On managed services (Amazon RDS, Azure Database for PostgreSQL, Google Cloud SQL
 ## Related pages
 
 - [PostgreSQL setup](/storage/postgres): database roles, TLS, proxies, and troubleshooting.
-- [Tuning for many concurrent agents](/storage/postgres#tuning-for-many-concurrent-agents): client pool arithmetic and `maxConnections`.
+- [Tune for many concurrent agents](/storage/postgres#tuning-for-many-concurrent-agents): client pool arithmetic and `maxConnections`.
 - [Use PgBouncer with PostgreSQL](/storage/postgres/pgbouncer): transaction pooling configuration and health checks.
