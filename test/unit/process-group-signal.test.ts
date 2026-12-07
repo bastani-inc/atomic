@@ -359,6 +359,7 @@ describe("guarded process-group call sites (mocked process.kill)", () => {
 	test.skipIf(process.platform === "win32")(
 		"legacy Intercom broker control rejects invalid broker.pid values without probing or signalling process.kill",
 		async () => {
+			if (platformDescriptor) Object.defineProperty(process, "platform", platformDescriptor);
 			const agentDir = makeTempDirectory("pgkill-legacy-");
 			const socketPath = getBrokerSocketPath(process.platform, agentDir);
 			const pidPath = getBrokerPidPath(agentDir);
@@ -366,8 +367,20 @@ describe("guarded process-group call sites (mocked process.kill)", () => {
 			const server = createServer((socket) => {
 				socket.once("data", () => socket.destroy());
 			});
-			await new Promise<void>((resolve) => server.listen(socketPath, resolve));
 			try {
+				await new Promise<void>((resolve, reject) => {
+					const onError = (error: Error): void => {
+						server.off("listening", onListening);
+						reject(error);
+					};
+					const onListening = (): void => {
+						server.off("error", onError);
+						resolve();
+					};
+					server.once("error", onError);
+					server.once("listening", onListening);
+					server.listen(socketPath);
+				});
 				for (const badContent of ["-1\n", "0\n", "1.5\n", "4294967297\n", "2147483648\n", "123abc\n"]) {
 					writeFileSync(pidPath, badContent, "utf8");
 					const query = await queryIntercomBroker(agentDir, 500);
@@ -383,7 +396,9 @@ describe("guarded process-group call sites (mocked process.kill)", () => {
 				}
 				assert.deepEqual(vi.mocked(process.kill).mock.calls, []);
 			} finally {
-				await new Promise<void>((resolve) => server.close(() => resolve()));
+				if (server.listening) {
+					await new Promise<void>((resolve) => server.close(() => resolve()));
+				}
 				removeTempDirectory(agentDir);
 			}
 		},
