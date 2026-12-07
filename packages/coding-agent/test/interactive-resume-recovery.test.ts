@@ -60,6 +60,29 @@ describe("interactive resume recovery (#3760)", () => {
 		assert.deepEqual(order, []);
 	});
 
+	it("/resume shows what the resume left to say, after the resumed transcript and before recovery", async () => {
+		const order: string[] = [];
+		const mode = {
+			...resumeMode(order, () => {}),
+			showWarning: (message: string) => order.push(`warning:${message}`),
+		};
+		mode.runtimeHost.takeResumeNotices = () =>
+			[{ type: "warning", message: "The worktree snapshot of this session could not be restored." }] as never;
+
+		await InteractiveMode.prototype.handleResumeSession.call(
+			mode as unknown as InteractiveModeBase,
+			"resumed-session",
+		);
+
+		assert.deepEqual(order, [
+			"switch",
+			"render",
+			"status:Resumed session",
+			"warning:The worktree snapshot of this session could not be restored.",
+			"recover",
+		]);
+	});
+
 	it("startSessionRecovery reports what recovery did in the status line (#3760)", async () => {
 		const statuses: string[] = [];
 		const recovery = Promise.withResolvers<SessionRecoveryReport>();
