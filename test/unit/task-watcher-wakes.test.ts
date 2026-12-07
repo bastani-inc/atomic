@@ -293,8 +293,35 @@ test("a wake's held drain that throws leaves the subscription's periodic check a
 		vi.spyOn(native.TaskSupervisor.prototype, "drainOwnerTasks").mockImplementationOnce(() => {
 			throw new Error("cannot read the drain");
 		});
-		assert.throws(() => vi.advanceTimersByTime(100), /cannot read the drain/);
+		// Past the spacing a held drain waits for (200 ms), short of the periodic check (1 s).
+		assert.throws(() => vi.advanceTimersByTime(300), /cannot read the drain/);
 		assert.equal(vi.getTimerCount(), armed, "the periodic check is armed again");
+	} finally {
+		subscription.dispose();
+		vi.useRealTimers();
+	}
+});
+
+test("under a steady stream of wakes, a task subscription drains at most five times a second, and a lone wake after it at once (#7111)", () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+	const host = new AgentTaskHost({ scope: { kind: "session", sessionId: randomUUID() }, authorizeLaunch() {} });
+	const watched = host.watchOwnerTasks();
+	assert.ok(watched.ok);
+	const subscription = watched.value;
+	try {
+		const drains = vi.spyOn(native.TaskSupervisor.prototype, "drainOwnerTasks");
+		// A wake every 10 ms for a second, as a hundred busy subagents' events bring.
+		for (let elapsed = 0; elapsed < 1_000; elapsed += 10) {
+			subscription.wake(null);
+			vi.advanceTimersByTime(10);
+		}
+		assert.ok(drains.mock.calls.length <= 6, `${drains.mock.calls.length} drains in a second`);
+		assert.ok(drains.mock.calls.length >= 4, `${drains.mock.calls.length} drains in a second`);
+		// After a quiet spell, a wake drains at once.
+		vi.advanceTimersByTime(500);
+		const before = drains.mock.calls.length;
+		subscription.wake(null);
+		assert.equal(drains.mock.calls.length, before + 1, "a lone wake drains at once");
 	} finally {
 		subscription.dispose();
 		vi.useRealTimers();
