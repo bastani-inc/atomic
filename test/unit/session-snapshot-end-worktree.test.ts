@@ -501,26 +501,30 @@ describe("the line saying which shutdown hooks a quit skipped", () => {
 describe("getting back into the worktree after a save that detached it", () => {
 	const original = process.cwd();
 
-	test("when the folder Atomic was in is gone after the save, it can't confirm the worktree is back", async () => {
-		const { session } = await openWorktreeSession({
-			controller: {
-				mount: async () => assert.fail("the saves are stand-ins"),
-				unmount: async () => assert.fail("the saves are stand-ins"),
-				mountedImagePath: async () => stand.marker?.imagePath as string,
-			},
-		});
-		const before = makeTempDir("atomic-end-folder-before-");
-		process.chdir(before);
-		cleanups.push(() => process.chdir(original));
-		stand.detaches = true;
-		stand.duringSave = () => rmSync(before, { recursive: true, force: true });
-		stand.outcomes = [saved(10)];
+	// Windows can't remove a folder a process is in, so there the folder can't be gone.
+	test.skipIf(process.platform === "win32")(
+		"when the folder Atomic was in is gone after the save, it can't confirm the worktree is back",
+		async () => {
+			const { session } = await openWorktreeSession({
+				controller: {
+					mount: async () => assert.fail("the saves are stand-ins"),
+					unmount: async () => assert.fail("the saves are stand-ins"),
+					mountedImagePath: async () => stand.marker?.imagePath as string,
+				},
+			});
+			const before = makeTempDir("atomic-end-folder-before-");
+			process.chdir(before);
+			cleanups.push(() => process.chdir(original));
+			stand.detaches = true;
+			stand.duringSave = () => rmSync(before, { recursive: true, force: true });
+			stand.outcomes = [saved(10)];
 
-		const ended = await saveSnapshotAtSessionEnd(session);
+			const ended = await saveSnapshotAtSessionEnd(session);
 
-		assert.equal(ended?.report.saved, true);
-		assert.match(ended?.shutdownHooksSkipped ?? "", /it skipped the shutdown hooks of extensions you added/u);
-	});
+			assert.equal(ended?.report.saved, true);
+			assert.match(ended?.shutdownHooksSkipped ?? "", /it skipped the shutdown hooks of extensions you added/u);
+		},
+	);
 
 	test("a worktree image that can't be checked counts as not mounted", async () => {
 		const { session } = await openWorktreeSession({

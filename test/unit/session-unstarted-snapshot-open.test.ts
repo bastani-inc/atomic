@@ -110,7 +110,7 @@ describe("an unstarted session, as the CLI assembles it", () => {
 		assert.ok(file !== undefined);
 
 		for (let open = 0; open < 2; open++) {
-			const sessionManager = await SessionManager.open(file, ws.sessionDir);
+			const sessionManager: SessionManager = await SessionManager.open(file, ws.sessionDir);
 			const { session } = await createUnstartedAgentSessionFromServices(
 				{ services: created, sessionManager, model },
 				false,

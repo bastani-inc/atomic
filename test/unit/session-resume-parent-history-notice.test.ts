@@ -50,7 +50,6 @@ async function runtimeFactory(root: string): Promise<CreateAgentSessionRuntimeFa
 			cwd,
 			agentDir: root,
 			modelRuntime,
-			model,
 			resourceLoaderOptions: {
 				builtinPackagePaths: [],
 				noSkills: true,
