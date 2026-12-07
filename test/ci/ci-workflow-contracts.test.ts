@@ -3,6 +3,7 @@ import { delimiter, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "vitest";
 import { parse } from "yaml";
+import { docsChecks, MINTLIFY_NODE_RANGE } from "../../scripts/release/release-docs-lib.js";
 import {
 	canonicalReleaseBaseRef,
 	parseReleaseBaseTrailers,
@@ -692,5 +693,36 @@ test("Mintlify's dependencies wait out the same release age as the lockfile's", 
 		for (const run of runs) {
 			assert.match(run, new RegExp(`--minimum-release-age=${days * 86_400}(?!\\d)`, "u"), `${file}: ${run}`);
 		}
+	}
+});
+
+test("the release docs check runs Mintlify as static-checks does", async () => {
+	const workflow = parse(await readText(join(root, ".github/workflows/test.yml"))) as {
+		jobs: Record<
+			string,
+			{ steps?: { name?: string; run?: string; "working-directory"?: string; with?: Record<string, unknown> }[] }
+		>;
+	};
+	const steps = workflow.jobs["static-checks"]?.steps ?? [];
+	const step = steps.find((candidate) => candidate.name === "Mintlify docs validation");
+	const node = steps.find((candidate) => candidate.name === "Node.js 24 for Mintlify");
+	assert.equal(
+		MINTLIFY_NODE_RANGE,
+		node?.with?.["node-version"],
+		"the release check needs the Node range CI installs",
+	);
+	const ciRuns = (step?.run ?? "")
+		.split("\n")
+		.map((line) => line.trim())
+		.filter((line) => line !== "");
+	assert.ok(ciRuns.length > 0, "static-checks runs Mintlify");
+	const releaseChecks = docsChecks().filter((check) => check.args.some((arg) => arg.startsWith("mintlify@")));
+	assert.deepEqual(
+		releaseChecks.map((check) => [check.command, ...check.args].join(" ")),
+		ciRuns,
+		"same commands, pin and release age",
+	);
+	for (const check of releaseChecks) {
+		assert.equal(relative(root, check.cwd), step?.["working-directory"], `${check.label} runs from the docs folder`);
 	}
 });
