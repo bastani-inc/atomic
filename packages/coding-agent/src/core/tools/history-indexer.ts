@@ -299,9 +299,8 @@ async function indexSessions(
 const WRITE_INDEX_DELAY_MS = 100;
 /**
  * After each index write of a session this process wrote, its indexing rests this many times as long as the write took
- * (a rest under a millisecond is skipped), so this process's index writes of what it saved take about an eighth of its
- * time at most. On a store busy with other writes each index write waits longer to commit, so the indexing rests longer
- * too, which leaves more of the store's time to saves and searches. Measured with 30 subagents saving and searching at
+ * (a rest under a millisecond is skipped). On a store busy with other writes each index write waits longer to commit, so
+ * the indexing rests longer too, which leaves more of the store's time to saves and searches. Measured with 30 subagents saving and searching at
  * once on a 2.8 GB indexed SQLite store, 16 minutes per run, search p95 / slowest: no rest 12-17 s / 41-52 s, three
  * times 5.9 s / 11.7 s, seven times 5.5-5.6 s / 5.9-6.2 s, and the same store without an index 5.3 s / 5.8 s.
  */
