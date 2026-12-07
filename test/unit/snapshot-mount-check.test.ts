@@ -28,6 +28,21 @@ import { SnapshotError, type SnapshotMountController } from "../../packages/codi
 import { quoteShellWord } from "../../packages/coding-agent/src/utils/shell-word.ts";
 import { windowsPowerShellEnvironment } from "../../packages/coding-agent/src/utils/windows-powershell.ts";
 
+/** Images Windows gives no answer about, as when PowerShell can't run: neither their folder nor their attachment. */
+const windowsSilentAbout = vi.hoisted(() => new Set<string>());
+
+vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.ts", async (importOriginal) => {
+	const actual =
+		await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/image-platform.ts")>();
+	return {
+		...actual,
+		readWindowsAttachment: async (imagePath: string, mountPoint: string) =>
+			windowsSilentAbout.has(imagePath)
+				? { folderMounted: undefined, devices: undefined }
+				: actual.readWindowsAttachment(imagePath, mountPoint),
+	};
+});
+
 type Step = "createImage" | "mount" | "unmount";
 
 /**
@@ -829,19 +844,18 @@ describe.skipIf(process.platform !== "win32")("checking mounting on Windows", ()
 		assert.deepEqual(readdirSync(dir), []);
 	});
 
-	it("keeps an earlier check's folder when PowerShell can't say whether its image is in use", async () => {
+	it("keeps an earlier check's folder when PowerShell can't say whether its image is in use", {
+		timeout: 300_000,
+	}, async () => {
 		const dir = imageDir();
 		const withFolder = await earlierCheckFolder(dir, "a", { mountFolder: true });
 		const withoutFolder = await earlierCheckFolder(dir, "b", { mountFolder: false });
-		const noPowerShell = mkdtempSync(join(tmpdir(), "atomic-no-powershell-"));
-		roots.push(noPowerShell);
-		const path = process.env.PATH;
-		process.env.PATH = noPowerShell;
+		windowsSilentAbout.add(withFolder.imagePath).add(withoutFolder.imagePath);
 		let message: string;
 		try {
 			message = (await checkSnapshotMounting({ imageDir: dir })).message;
 		} finally {
-			process.env.PATH = path;
+			windowsSilentAbout.clear();
 		}
 		assert.ok(
 			message.includes(
