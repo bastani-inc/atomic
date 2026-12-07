@@ -30,7 +30,7 @@ import {
 	isSnapshotError,
 	quoteShellWord,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
-import { type FakeCommands, installFakeCommands } from "../helpers/fake-commands.js";
+import { type FakeCommands, type FakeReply, installFakeCommands } from "../helpers/fake-commands.js";
 
 /**
  * The built-in Linux controller, run against fake system commands (`sudo`, `mount`, `umount`, `fuser`, `lsof`,
@@ -812,6 +812,57 @@ describe.skipIf(process.platform !== "linux")("flushing a worktree's writes befo
 			`the checkpoint waited ${Math.round(performance.now() - abortedAt)} ms after the abort`,
 		);
 		assert.deepEqual(fakes.callsTo("fsfreeze"), []);
+	});
+
+	/** Whether a process with `pid` exists, one that exited and wasn't waited for yet included. */
+	function processExists(pid: number): boolean {
+		try {
+			process.kill(pid, 0);
+			return true;
+		} catch (error) {
+			return (error as NodeJS.ErrnoException).code !== "ESRCH";
+		}
+	}
+
+	/**
+	 * Stops a checkpoint whose flush (`sync`) answers with `reply` and leaves a process holding its output, once
+	 * `flushing` says the flush is where the case needs it, and returns how long the checkpoint took to stop.
+	 */
+	async function stoppedCheckpointMs(reply: FakeReply, flushing: () => boolean): Promise<number> {
+		const checkpoint = checkpointedWorktree();
+		fakes.respond("sync", { ...reply, leftBehindSeconds: 30 });
+		const stop = new AbortController();
+		const stopped = rejection(
+			createDefaultMountController("linux").checkpoint!({ ...checkpoint, signal: stop.signal }),
+		);
+		await vi.waitFor(() => assert.ok(fakes.leftBehind("sync").length === 1 && flushing()), {
+			timeout: 10_000,
+			interval: 20,
+		});
+		const abortedAt = performance.now();
+		stop.abort(new Error("stopped by the test"));
+		const error = await stopped;
+		assert.equal(error.message, "stopped by the test");
+		assert.deepEqual(fakes.callsTo("fsfreeze"), []);
+		return performance.now() - abortedAt;
+	}
+
+	test("a stopped checkpoint stops waiting for the flush, though a process the flush started still holds its output", {
+		timeout: 20_000,
+	}, async () => {
+		const waited = await stoppedCheckpointMs({ sleepSeconds: 30 }, () => true);
+		assert.ok(waited < 10_000, `the checkpoint waited ${Math.round(waited)} ms after the abort`);
+	});
+
+	test("a checkpoint stopped after its flush exited stops waiting, though a process the flush started still holds its output", {
+		timeout: 20_000,
+	}, async () => {
+		// The flush answers at once, and the stop comes once its process is gone: this process has seen it exit.
+		const waited = await stoppedCheckpointMs({}, () => {
+			const [flush] = fakes.ended("sync");
+			return flush !== undefined && !processExists(flush);
+		});
+		assert.ok(waited < 10_000, `the checkpoint waited ${Math.round(waited)} ms after the abort`);
 	});
 
 	test.skipIf(process.getuid?.() === 0)(
