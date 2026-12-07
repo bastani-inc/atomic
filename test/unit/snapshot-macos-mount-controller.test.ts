@@ -1071,8 +1071,12 @@ posixDescribe("what the built-in macOS controller says is mounted", () => {
 	/** A worktree image, another image, and the folder the worktree is mounted at. */
 	function worktree() {
 		const dir = makeTempDir();
-		const image = join(dir, "wt.sparseimage");
-		const other = join(dir, "other.sparseimage");
+		// The images sit one folder below the private temporary folder, so the folder above the worktree's state folder
+		// (its record is written beside its image) is this account's, never a shared /tmp.
+		const images = join(dir, "images");
+		mkdirSync(images, { mode: 0o700 });
+		const image = join(images, "wt.sparseimage");
+		const other = join(images, "other.sparseimage");
 		writeFileSync(image, "");
 		writeFileSync(other, "");
 		const folder = join(dir, "wt");
