@@ -21,6 +21,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { zstdDecompressSync } from "node:zlib";
 import {
 	forkSnapshot,
 	initSnapshotWorktree,
@@ -628,6 +629,58 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		assert.ok(existsSync(bindingPath), "the copy is kept");
 		const saved = await t.a.save(wt, "unreadable");
 		assert.equal(manifestLayers(await manifestOf(t.store, saved.snapshotId)).length, 3);
+	}, 180_000);
+
+	test("a full save lets cleanup free the bytes of a file deleted since, on the same chain", async () => {
+		const t = await setUp("atomic-stack-full-xfs-", { keepGenerations: 1 });
+		const wt = t.mount("wt");
+		await t.init(wt, "full");
+		const marker = Buffer.from("PLANTED-SECRET-0123456789abcdef!");
+		writeFileSync(join(wt, "secret.bin"), Buffer.concat(Array.from({ length: 32 * 1024 }, () => marker)));
+		await t.a.save(wt, "full");
+		writeFileSync(join(wt, "other.txt"), "kept\n");
+		const stacked = await t.a.save(wt, "full");
+		assert.equal(manifestLayers(await manifestOf(t.store, stacked.snapshotId)).length, 2);
+		rmSync(join(wt, "secret.bin"));
+		assert.equal(spawnSync("sudo", ["-n", "fstrim", wt], { stdio: "ignore" }).status, 0);
+
+		const full = await saveSnapshot({
+			cwd: wt,
+			chain: "full",
+			reason: "turn-end",
+			full: true,
+			verifyTarget: true,
+			...t.a.common,
+		});
+		assert.equal(full.saved, true, full.saved ? "" : full.error.message);
+		if (!full.saved) throw new Error("unreachable");
+		assert.equal((await manifestOf(t.store, full.snapshotId)).version, 3, "one diff against the base");
+		await collectSnapshotStoreGarbage(t.store, { graceSeconds: 0, noActiveWriters: true });
+
+		const holding: string[] = [];
+		const scan = (dir: string): void => {
+			for (const entry of readdirSync(dir, { withFileTypes: true })) {
+				const path = join(dir, entry.name);
+				if (entry.isDirectory()) {
+					scan(path);
+					continue;
+				}
+				const stored = readFileSync(path);
+				let bytes = stored;
+				try {
+					bytes = zstdDecompressSync(stored);
+				} catch {}
+				if (bytes.includes(marker)) holding.push(path);
+			}
+		};
+		scan(join(t.storeDir, "data"));
+		assert.deepEqual(holding, [], "no stored object holds the deleted file's bytes");
+		const woken = t.mount("wt-woken");
+		const woke = await restoreSnapshot({ cwd: woken, chain: "full", ...t.a.common });
+		assert.equal(woke.status, "restored", JSON.stringify(woke));
+		assert.equal(existsSync(join(woken, "secret.bin")), false);
+		assert.equal(readFileSync(join(woken, "other.txt"), "utf8"), "kept\n");
+		await assertGenerationsRebuild(t.store, [full.snapshotId], t.prepared.localBasePath, join(t.root, "rebuilt"));
 	}, 180_000);
 
 	test("a kept copy bound to another snapshot of the head's generation is never stacked on", async () => {

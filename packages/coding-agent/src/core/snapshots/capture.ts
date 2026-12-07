@@ -3253,6 +3253,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// full diff's bytes or more than snapshots.maxDiffBytes (see the bounds below for where extent maps can't measure).
 		const headLayers = headManifest ? manifestLayers(headManifest) : [];
 		let stackParent =
+			options.full !== true &&
 			keptCheckpoints &&
 			headCheckpoint !== undefined &&
 			headManifest !== undefined &&

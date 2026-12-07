@@ -262,6 +262,7 @@ export type RpcCommand =
 			reason?: import("../../core/snapshots/types.js").SnapshotSaveReason;
 			stopBackgroundWork?: boolean;
 			newChain?: boolean;
+			full?: boolean;
 	  }
 	| {
 			id?: string;

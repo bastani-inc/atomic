@@ -1270,6 +1270,9 @@ export function createRpcCommandHandler({
 				if (command.newChain !== undefined && typeof command.newChain !== "boolean") {
 					return createRpcErrorResponse(id, "save_snapshot", "Invalid newChain option: expected boolean.");
 				}
+				if (command.full !== undefined && typeof command.full !== "boolean") {
+					return createRpcErrorResponse(id, "save_snapshot", "Invalid full option: expected boolean.");
+				}
 				let report: Awaited<ReturnType<AgentSession["snapshots"]["save"]>>;
 				try {
 					report = await withGitWatchingPaused(
@@ -1282,6 +1285,7 @@ export function createRpcCommandHandler({
 								stopBackgroundWork: command.stopBackgroundWork,
 								newChain: command.newChain,
 								surface: "rpc",
+								...(command.full === true ? { full: true } : {}),
 							}),
 						(saved) => saved.saved,
 					);

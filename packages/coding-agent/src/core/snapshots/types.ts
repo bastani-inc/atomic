@@ -1024,6 +1024,12 @@ export interface SaveSnapshotOptions {
 	/** The chain to use; takes precedence over `snapshots.chain`. */
 	readonly chain?: string;
 	readonly newChain?: boolean;
+	/**
+	 * Store everything that changed since the base, not only what changed since the last save: one diff against the base,
+	 * which starts the chain's stack of layers over. Older saves then stop keeping data deleted since, once cleanup drops
+	 * them.
+	 */
+	readonly full?: boolean;
 	readonly reason?: SnapshotSaveReason;
 	/** Pre-mounted / host-managed mode: explicit backing image path. */
 	readonly imagePath?: string;
@@ -1397,6 +1403,8 @@ export interface AgentSessionSnapshotsHandle {
 		readonly reason?: SnapshotSaveReason;
 		readonly stopBackgroundWork?: boolean;
 		readonly newChain?: boolean;
+		/** Store everything that changed since the base (see `SaveSnapshotOptions.full`). */
+		readonly full?: boolean;
 		readonly signal?: AbortSignal;
 	}): Promise<SnapshotSaveReport>;
 	status(): Promise<SnapshotStatusReport>;
