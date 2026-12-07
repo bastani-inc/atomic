@@ -133,9 +133,9 @@ describe("atomic snapshots on", () => {
 		]);
 	});
 
-	it("without --storage uses the storage the environment sets, and writes only on: true", async () => {
+	it("without --storage uses the storage the environment sets, names where it comes from, and writes only on: true", async () => {
 		assert.deepEqual((await on([], { ATOMIC_SNAPSHOTS_STORAGE: storage })).out, [
-			`Snapshots turned on in global settings (storage: ${storage}).`,
+			`Snapshots turned on in global settings (storage: ${storage}, from environment variable).`,
 			MOUNTED,
 		]);
 		assert.deepEqual(globalSnapshots(), { on: true });
