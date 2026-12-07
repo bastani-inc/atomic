@@ -6,6 +6,7 @@ import {
 	mkdtempSync,
 	openSync,
 	readdirSync,
+	realpathSync,
 	rmSync,
 	writeFileSync,
 	writeSync,
@@ -160,7 +161,9 @@ function fakeMounts(options: { readonly checkpoint?: boolean; readonly reportsIm
 }
 
 async function worktree(controller: SnapshotMountController, folder = "work") {
-	const root = mkdtempSync(join(tmpdir(), "atomic-detach-remount-"));
+	// The folder's real path: on macOS the temporary folder is under a link (/var is /private/var), and a process's
+	// current folder is always the real one, which the engine compares with the session's folder.
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "atomic-detach-remount-")));
 	tempDirs.push(root);
 	const agentDir = join(root, "agent");
 	mkdirSync(agentDir, { recursive: true });
