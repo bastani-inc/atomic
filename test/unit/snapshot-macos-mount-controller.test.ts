@@ -40,6 +40,23 @@ vi.mock("@bastani/atomic-timers", async (importOriginal) => {
 
 const BUSY = "hdiutil: couldn't unmount disk4 - Resource busy";
 
+/** Folders whose listing fails with an error code, as the root of a volume whose disk image stopped responding. */
+const unreadableFolders = vi.hoisted(() => new Map<string, string>());
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:fs/promises")>();
+	return {
+		...actual,
+		opendir: (async (...args: Parameters<typeof actual.opendir>) => {
+			const code = unreadableFolders.get(String(args[0]));
+			if (code !== undefined) {
+				throw Object.assign(new Error(`${code}: simulated failure, opendir '${String(args[0])}'`), { code });
+			}
+			return actual.opendir(...args);
+		}) as typeof actual.opendir,
+	};
+});
+
 /** The fake hdiutil, lsof and mount are shell scripts, which Windows can't run as commands. */
 function posixDescribe(title: string, body: () => void): void {
 	if (process.platform === "win32")
@@ -54,6 +71,7 @@ beforeEach(() => {
 	waits.delays = [];
 	waits.hang = false;
 	waits.onWait = undefined;
+	unreadableFolders.clear();
 	if (process.platform !== "win32") fakes = installFakeCommands(["hdiutil", "lsof", "mount"]);
 });
 
@@ -1129,6 +1147,84 @@ posixDescribe("what the built-in macOS controller says is mounted", () => {
 		assert.equal(error.code, "mount-mismatch");
 		assert.ok(!fakes.callsTo("hdiutil").some((args) => args.includes("-force")));
 	});
+
+	test("a worktree whose disk image stopped responding is reported with the detach and restore commands, and nothing is detached", async () => {
+		const { image, folder, ctx } = worktree();
+		const darwin = createDefaultMountController("darwin");
+		const stoppedResponding = (code: string) =>
+			`The worktree's disk image stopped responding: macOS still lists "${image}" as mounted at "${folder}", but its files can't be read (${code}). ` +
+			`Atomic left it as it is. Detach it with \`hdiutil detach -force /dev/disk4\`, then run ` +
+			`\`atomic snapshots restore --into ${quoteShellWord(folder)}\`, which mounts the worktree again with the changes it hasn't saved.`;
+		fakes.respond("hdiutil", { stdout: hdiutilInfo([{ path: image, mountPoint: folder }]) });
+
+		// EIO and ENXIO, and EACCES on a folder whose mode lets this account list it, mean the image stopped responding.
+		for (const code of ["EIO", "ENXIO", "EACCES"]) {
+			unreadableFolders.set(folder, code);
+			for (const check of [
+				() => darwin.mountedImagePath!(folder),
+				() => darwin.isMounted!(folder),
+				() => darwin.verifyMountIdentity!(ctx),
+			]) {
+				const error = await rejection(check());
+				assert.ok(isSnapshotError(error), code);
+				assert.equal(error.code, "io", code);
+				assert.equal(error.retryable, false, code);
+				assert.equal(error.message, stoppedResponding(code));
+			}
+		}
+
+		// A save stops at its first check: it detaches nothing and mounts nothing.
+		const calls: string[] = [];
+		const controller = {
+			async mount() {
+				calls.push("mount");
+			},
+			unmount: darwin.unmount.bind(darwin),
+			isMounted: darwin.isMounted!.bind(darwin),
+			mountedImagePath: darwin.mountedImagePath!.bind(darwin),
+			verifyMountIdentity: darwin.verifyMountIdentity!.bind(darwin),
+			async checkpoint(): Promise<never> {
+				calls.push("checkpoint");
+				throw new Error("unreachable");
+			},
+		};
+		const saved = await rejection(
+			withQuiescedImage(
+				controller,
+				{ ...ctx, chain: "c1", generation: 2, baseId: "base-1" },
+				{ releaseMount: false, keepMountedAfterSave: true, allowDetach: true },
+				async () => 0,
+			),
+		);
+		assert.equal(saved.message, stoppedResponding("EACCES"));
+		assert.deepEqual(calls, []);
+		assert.ok(!fakes.callsTo("hdiutil").some(([op]) => op === "detach"));
+	});
+
+	test.skipIf(process.getuid?.() === 0)(
+		"a worktree folder that denies this account is reported as a read error, without detach advice",
+		async () => {
+			const { image, folder, ctx } = worktree();
+			const darwin = createDefaultMountController("darwin");
+			fakes.respond("hdiutil", { stdout: hdiutilInfo([{ path: image, mountPoint: folder }]) });
+			chmodSync(folder, 0o000);
+			try {
+				for (const check of [() => darwin.mountedImagePath!(folder), () => darwin.verifyMountIdentity!(ctx)]) {
+					const error = await rejection(check());
+					assert.ok(isSnapshotError(error));
+					assert.equal(error.code, "io");
+					assert.match(
+						error.message,
+						/^Atomic can't read the worktree folder ".*" \(EACCES: permission denied, opendir '.*'\), so it left the worktree as it is\.$/u,
+					);
+					assert.ok(!error.message.includes("hdiutil detach"), error.message);
+				}
+			} finally {
+				chmodSync(folder, 0o755);
+			}
+			assert.ok(!fakes.callsTo("hdiutil").some(([op]) => op === "detach"));
+		},
+	);
 
 	test("a session-end save that falls back to detaching leaves the folder alone when its check refuses", async () => {
 		const { image, other, folder, ctx } = worktree();

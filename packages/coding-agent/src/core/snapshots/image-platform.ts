@@ -33,6 +33,7 @@ import {
 	mkdir,
 	mkdtemp,
 	open,
+	opendir,
 	readdir,
 	readFile,
 	readlink,
@@ -5782,12 +5783,74 @@ async function macOsVolumeHolders(mountPoint: string, limit = 6): Promise<string
 /**
  * What a macOS folder shows: the disk image `hdiutil info` lists mounted there (its real path), else the device the
  * mount table lists there, else nothing. `unknown` when neither can tell, so a missing answer is never taken for
- * "nothing is mounted".
+ * "nothing is mounted". `unreadable` when hdiutil lists an image there but the folder can't be read.
  */
 type MacOsFolderShows =
 	| { readonly kind: "volume"; readonly volume: string }
+	| ({ readonly kind: "unreadable"; readonly volume: string; readonly disk: string } & MacOsUnreadableRoot)
 	| { readonly kind: "nothing" }
 	| { readonly kind: "unknown"; readonly reason: string };
+
+/** Why a mounted worktree's folder can't be read, and whether its disk image stopped responding. */
+interface MacOsUnreadableRoot {
+	readonly code: string;
+	readonly message: string;
+	readonly stoppedResponding: boolean;
+}
+
+/**
+ * Whether the folder `root`, where hdiutil lists a mounted image, can't be read. EIO and ENXIO mean the image stopped
+ * responding (as when the program serving it was killed). EACCES means that too only when the folder's mode and owner
+ * let this account read it, or when its attributes can't be read either; otherwise it is a plain permission problem.
+ */
+async function macOsUnreadableRoot(root: string): Promise<MacOsUnreadableRoot | undefined> {
+	try {
+		const dir = await opendir(root);
+		try {
+			await dir.read();
+		} finally {
+			await dir.close().catch(() => {});
+		}
+		return undefined;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code !== "EACCES" && code !== "EIO" && code !== "ENXIO") return undefined;
+		const message = error instanceof Error ? error.message : String(error);
+		if (code !== "EACCES") return { code, message, stoppedResponding: true };
+		const st = await lstat(root).catch(() => undefined);
+		return { code, message, stoppedResponding: st === undefined || modeLetsThisAccountList(st) };
+	}
+}
+
+/** Whether a folder's mode and owner let this account list it. */
+function modeLetsThisAccountList(st: { readonly mode: number; readonly uid: number; readonly gid: number }): boolean {
+	const uid = process.getuid?.();
+	if (uid === undefined) return false;
+	if (uid === 0) return true;
+	const inGroup = process.getgid?.() === st.gid || (process.getgroups?.() ?? []).includes(st.gid);
+	const need = st.uid === uid ? 0o500 : inGroup ? 0o050 : 0o005;
+	return (st.mode & need) === need;
+}
+
+/**
+ * The refusal for a mounted worktree whose folder can't be read: with the commands that detach a disk image that
+ * stopped responding and mount the worktree again with its unsaved changes, or else the read error itself. Nothing is
+ * detached here, and neither `--force` nor a fork is offered: the image file holds every change.
+ */
+function macOsUnreadableError(
+	mountPoint: string,
+	shows: { readonly volume: string; readonly disk: string } & MacOsUnreadableRoot,
+): SnapshotError {
+	return new SnapshotError({
+		code: "io",
+		message: shows.stoppedResponding
+			? `The worktree's disk image stopped responding: macOS still lists "${shows.volume}" as mounted at "${mountPoint}", but its files can't be read (${shows.code}). ` +
+				`Atomic left it as it is. Detach it with \`hdiutil detach -force ${shows.disk}\`, then run ` +
+				`\`atomic snapshots restore --into ${quoteShellWord(mountPoint)}\`, which mounts the worktree again with the changes it hasn't saved.`
+			: `Atomic can't read the worktree folder "${mountPoint}" (${shows.message}), so it left the worktree as it is.`,
+		retryable: false,
+	});
+}
 
 async function macOsFolderShows(mountPoint: string): Promise<MacOsFolderShows> {
 	let target: string;
@@ -5800,6 +5863,8 @@ async function macOsFolderShows(mountPoint: string): Promise<MacOsFolderShows> {
 		const info = await runCommandAsync("hdiutil", ["info"]);
 		if (info.exitCode === 0) {
 			let currentImagePath: string | undefined;
+			// The first device of an image's block is its whole disk; detaching it detaches the image.
+			let blockDisk: string | undefined;
 			for (const line of info.stdout.split("\n")) {
 				if (line.startsWith("image-path")) {
 					const colon = line.indexOf(":");
@@ -5811,13 +5876,20 @@ async function macOsFolderShows(mountPoint: string): Promise<MacOsFolderShows> {
 				}
 				if (line.startsWith("===")) {
 					currentImagePath = undefined;
+					blockDisk = undefined;
 					continue;
 				}
 				const cols = line.split("\t");
+				const device = /^\/dev\/disk\d+/u.exec(cols[0] ?? "")?.[0];
+				if (device !== undefined && blockDisk === undefined) blockDisk = device;
 				const mp = cols[cols.length - 1]?.trim();
 				if (mp && mp === target && currentImagePath) {
 					const image = currentImagePath;
-					return { kind: "volume", volume: await realpath(image).catch(() => resolve(image)) };
+					const volume = await realpath(image).catch(() => resolve(image));
+					const unreadable = await macOsUnreadableRoot(target);
+					return unreadable
+						? { kind: "unreadable", volume, disk: blockDisk ?? cols[0]!.trim(), ...unreadable }
+						: { kind: "volume", volume };
 				}
 			}
 		}
@@ -6173,13 +6245,15 @@ function createMacOsMountController(): SnapshotMountController {
 				const refusal =
 					shows.kind === "unknown"
 						? macOsFolderUnknownError(mountPoint, shows.reason)
-						: new SnapshotError({
-								code: "mount-mismatch",
-								message:
-									`The folder "${mountPoint}" showed ${verified === null || verified === undefined ? "no volume" : `"${verified}"`} when Atomic checked it before detaching, but shows another volume (${shows.volume}) now. ` +
-									"Atomic didn't detach it or save anything. Check that volume for edits made in the folder, then run the command again.",
-								retryable: false,
-							});
+						: shows.kind === "unreadable"
+							? macOsUnreadableError(mountPoint, shows)
+							: new SnapshotError({
+									code: "mount-mismatch",
+									message:
+										`The folder "${mountPoint}" showed ${verified === null || verified === undefined ? "no volume" : `"${verified}"`} when Atomic checked it before detaching, but shows another volume (${shows.volume}) now. ` +
+										"Atomic didn't detach it or save anything. Check that volume for edits made in the folder, then run the command again.",
+									retryable: false,
+								});
 				detachIdentityRefusals.add(refusal);
 				throw refusal;
 			};
@@ -6403,6 +6477,7 @@ function createMacOsMountController(): SnapshotMountController {
 				return;
 			}
 			if (shows.kind === "unknown") throw macOsFolderUnknownError(mountPoint, shows.reason);
+			if (shows.kind === "unreadable") throw macOsUnreadableError(mountPoint, shows);
 			const expected = await realpath(imagePath).catch(() => resolve(imagePath));
 			if (shows.volume === expected) {
 				verifiedVolumeByMount.set(resolve(mountPoint), shows.volume);
@@ -6419,6 +6494,8 @@ function createMacOsMountController(): SnapshotMountController {
 
 		async mountedImagePath(mountPoint: string): Promise<string | undefined> {
 			const shows = await macOsFolderShows(mountPoint);
+			// A worktree whose folder can't be read is reported as it is, never taken for mounted or not mounted.
+			if (shows.kind === "unreadable") throw macOsUnreadableError(mountPoint, shows);
 			return shows.kind === "volume" ? shows.volume : undefined;
 		},
 	};
