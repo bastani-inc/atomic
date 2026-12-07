@@ -638,6 +638,20 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		},
 	);
 
+	it("a busy worktree that refused to detach is told it can also be named with --worktree", async () => {
+		const worktree = join(tempDir, "wt-busy");
+		const engine = `Cannot unmount "${worktree}" because it is busy. Active processes holding the mount: sleep (pid 4242). Change directory outside the worktree, close running processes inside it, and retry.`;
+		restore.saveOutcomes = [
+			{ saved: false, omitted: [], error: new SnapshotError({ code: "busy", message: engine }), ms: 1 },
+		];
+		const result = await run(["save", "--worktree", worktree]);
+		assert.equal(result.code, 1);
+		assert.equal(
+			result.stderr,
+			`Error (busy): Cannot unmount "${worktree}" because it is busy. Active processes holding the mount: sleep (pid 4242). Change directory outside the worktree (or pass --worktree <dir>), close running processes inside it, and retry.`,
+		);
+	});
+
 	it.skipIf(process.platform === "win32")(
 		"save from inside a worktree it can't save without detaching says why and gives the command to run from outside",
 		async () => {

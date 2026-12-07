@@ -4,8 +4,10 @@
 //! ranges a save or a publish would upload. One Aho-Corasick automaton finds every pattern in a single read of each
 //! part, so the cost of a scan doesn't grow with the number of patterns. A match counts when it, widened by its
 //! pattern's `edge` on both sides, overlaps an uploaded byte: a form that leaves out the encoded characters it shares
-//! with its neighbours is widened by what it left out. The parts are read in 8 MiB windows on up to 8 threads, on
-//! Tokio's blocking pool like the blockdiff bindings, and the result is the counted match that starts first.
+//! with its neighbours is widened by what it left out. The parts are read in 8 MiB windows on up to 8 threads of the
+//! scan's own, one fewer than the machine's cores, each of which asks the operating system for below-normal priority so
+//! the scan gives way to other work; the call waits for them on Tokio's blocking pool like the blockdiff bindings. The
+//! result is the counted match that starts first.
 
 use std::fs::File;
 use std::sync::Mutex;
@@ -22,8 +24,59 @@ use crate::task::CancelToken;
 const SCAN_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 /// The most threads one scan reads and matches on, each with its own window buffer.
 const MAX_SCAN_THREADS: usize = 8;
+
+/// How many threads a scan reads and matches on, on a machine with `cores` cores: one fewer than that, leaving room for
+/// other work, at most `MAX_SCAN_THREADS` and at least one.
+fn scan_threads(cores: usize) -> usize {
+	cores.saturating_sub(1).clamp(1, MAX_SCAN_THREADS)
+}
+
+/// Asks the operating system to run the calling thread below normal priority, so the scan gives way to other work: its
+/// nice value up by 10 (to 19 at most) on Linux, where each thread has its own; the utility QoS class on macOS;
+/// `THREAD_PRIORITY_BELOW_NORMAL` on Windows; nothing elsewhere. Best effort: if the operating system refuses, the
+/// thread keeps the priority it had. Only a thread that ends with the scan calls it, since an unprivileged Linux thread
+/// can't take its nice value back down.
+fn lower_thread_priority() {
+	#[cfg(target_os = "linux")]
+	// SAFETY: with `who` 0, getpriority and setpriority read and set the calling thread's nice value (Linux keeps one per
+	// thread; no gettid, which the glibc the release links against doesn't have); errno is this thread's own.
+	unsafe {
+		*libc::__errno_location() = 0;
+		let nice = libc::getpriority(libc::PRIO_PROCESS, 0);
+		if nice != -1 || *libc::__errno_location() == 0 {
+			libc::setpriority(libc::PRIO_PROCESS, 0, (nice + 10).min(19));
+		}
+	}
+	#[cfg(target_vendor = "apple")]
+	// SAFETY: sets only the calling thread's QoS class.
+	unsafe {
+		libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+	}
+	#[cfg(windows)]
+	// SAFETY: GetCurrentThread is a pseudo-handle to the calling thread; nothing needs closing.
+	unsafe {
+		use windows_sys::Win32::System::Threading::{
+			GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+		};
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+	}
+}
 /// How many matches a window reports between two checks of the scan's signal.
 const MATCHES_PER_SIGNAL_CHECK: usize = 4096;
+
+/// Runs `work` on `threads` threads of its own, each of which first asks for below-normal priority
+/// (`lower_thread_priority`), and returns once every one has finished. The calling thread only waits, so it keeps its
+/// priority.
+fn on_scan_threads(threads: usize, work: impl Fn() + Sync) {
+	std::thread::scope(|scope| {
+		for _ in 0..threads {
+			scope.spawn(|| {
+				lower_thread_priority();
+				work();
+			});
+		}
+	});
+}
 
 fn stopped() -> BlockdiffError {
 	BlockdiffError::io("the scan was stopped", std::io::Error::from(std::io::ErrorKind::Interrupted))
@@ -261,12 +314,9 @@ fn scan(job: ScanJob) -> Result<Option<(u32, u64)>, BlockdiffError> {
 			}
 		}
 	};
-	std::thread::scope(|scope| {
-		for _ in 1..threads {
-			scope.spawn(scan_windows);
-		}
-		scan_windows();
-	});
+	// Every window is read on a thread of the scan's own, so the thread that called it, one of Tokio's blocking pool,
+	// keeps its priority.
+	on_scan_threads(threads, scan_windows);
 	if let Some(error) = first_error.into_inner().unwrap_or_else(|poison| poison.into_inner()) {
 		return Err(error);
 	}
@@ -310,8 +360,7 @@ pub fn secret_scan_find<'env>(
 					patterns,
 					edges: edges.into_iter().map(u64::from).collect(),
 					cancel,
-					threads: MAX_SCAN_THREADS
-						.min(std::thread::available_parallelism().map_or(1, usize::from)),
+					threads: scan_threads(std::thread::available_parallelism().map_or(1, usize::from)),
 				})
 			})
 			.await
@@ -371,6 +420,74 @@ mod tests {
 		edges: &[u64],
 	) -> Result<Option<(u32, u64)>, BlockdiffError> {
 		find_on(MAX_SCAN_THREADS, contents, changed, patterns, edges)
+	}
+
+	/// The calling thread's priority as the platform reports it: its nice value on Linux, its QoS class on macOS, its
+	/// priority on Windows.
+	fn thread_priority() -> i64 {
+		#[cfg(target_os = "linux")]
+		// SAFETY: reads this thread's nice value (`who` 0 is the calling thread); errno is this thread's own.
+		unsafe {
+			*libc::__errno_location() = 0;
+			let nice = libc::getpriority(libc::PRIO_PROCESS, 0);
+			assert!(nice != -1 || *libc::__errno_location() == 0, "getpriority failed");
+			i64::from(nice)
+		}
+		#[cfg(target_vendor = "apple")]
+		// SAFETY: reads this thread's QoS class into locals.
+		unsafe {
+			let mut class = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+			let mut relative = 0;
+			assert_eq!(
+				libc::pthread_get_qos_class_np(libc::pthread_self(), &mut class, &mut relative),
+				0
+			);
+			class as i64
+		}
+		#[cfg(windows)]
+		// SAFETY: GetCurrentThread is a pseudo-handle to the calling thread.
+		unsafe {
+			use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+			i64::from(GetThreadPriority(GetCurrentThread()))
+		}
+	}
+
+	#[test]
+	fn a_scan_takes_one_thread_fewer_than_the_cores_from_one_to_eight() {
+		for (cores, threads) in
+			[(0, 1), (1, 1), (2, 1), (3, 2), (4, 3), (8, 7), (9, 8), (16, 8), (128, 8)]
+		{
+			assert_eq!(scan_threads(cores), threads, "{cores} cores");
+		}
+	}
+
+	#[test]
+	fn every_scan_thread_asks_for_below_normal_priority_and_the_caller_keeps_its_own() {
+		let before = thread_priority();
+		let seen = Mutex::new(Vec::new());
+		on_scan_threads(3, || seen.lock().unwrap().push(thread_priority()));
+		let seen = seen.into_inner().unwrap();
+		// Each thread starts at its creator's priority, so on Linux it ends 10 nice steps below this one.
+		#[cfg(target_os = "linux")]
+		let lowered = (before + 10).min(19);
+		#[cfg(target_vendor = "apple")]
+		let lowered = libc::qos_class_t::QOS_CLASS_UTILITY as i64;
+		#[cfg(windows)]
+		let lowered = i64::from(windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL);
+		assert_eq!(seen, vec![lowered; 3], "from {before}");
+		assert_eq!(thread_priority(), before);
+	}
+
+	#[test]
+	fn a_scan_reads_on_threads_of_its_own_and_leaves_the_calling_thread_s_priority_as_it_was() {
+		let before = thread_priority();
+		let mut contents = vec![b' '; 64 * 1024];
+		contents[1000..1008].copy_from_slice(b"NEEDLE!!");
+		for threads in [1, MAX_SCAN_THREADS] {
+			let found = find_on(threads, &contents, &[(0, 65_536)], &[b"NEEDLE!!"], &[0]).unwrap();
+			assert_eq!(found, Some((0, 1000)));
+			assert_eq!(thread_priority(), before, "{threads} threads");
+		}
 	}
 
 	#[test]

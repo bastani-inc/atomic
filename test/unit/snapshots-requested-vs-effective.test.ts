@@ -33,6 +33,7 @@ import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapsho
 import { APP_NAME } from "../../packages/coding-agent/src/config.js";
 import {
 	initSnapshotWorktree,
+	listSnapshots,
 	prepareSnapshotBase,
 	SNAPSHOT_POINTER_CUSTOM_TYPE,
 	type SnapshotMountController,
@@ -1111,4 +1112,478 @@ describe("opening and restoring when the storage or the local image says no", ()
 		assert.equal(snapshotRestore?.status, "conversation-only");
 		if (snapshotRestore?.status === "conversation-only") assert.equal(snapshotRestore.why, "kept");
 	});
+});
+
+/**
+ * A worktree on chain `chain-of-the-worktree` with generations 1 and 2 saved in `ws`'s storage, set up with the
+ * in-process mount controller in `ws`'s image folder.
+ */
+async function worktreeWithTwoGenerations(ws: Workspace) {
+	const snapshots = {
+		on: true,
+		storage: ws.storageUrl,
+		imageDir: join(ws.root, "images"),
+		baseCacheDir: join(ws.root, "bases"),
+		imageSizeBytes: IMAGE_BYTES,
+		mountController: inProcessMountController(),
+	} as unknown as SnapshotSdkOptions;
+	const prepared = await prepareSnapshotBase({
+		imageSizeBytes: IMAGE_BYTES,
+		snapshots,
+		agentDir: ws.agentDir,
+		env: {},
+	});
+	const init = await initSnapshotWorktree({
+		cwd: ws.cwd,
+		baseId: prepared.base.baseId,
+		chain: "chain-of-the-worktree",
+		snapshots,
+		agentDir: ws.agentDir,
+		env: {},
+	});
+	for (const fill of [0x41, 0x42]) {
+		writeImageBlock(init.imagePath, 4096 * 2, fill);
+		const saved = await saveSnapshot({ cwd: ws.cwd, snapshots, agentDir: ws.agentDir, env: {} });
+		assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+	}
+	return { snapshots, prepared };
+}
+
+describe("RPC snapshot commands in a snapshot worktree", () => {
+	test.skipIf(process.platform === "win32")(
+		"get_state, list_snapshots and rollback_snapshot without a chain use the worktree's chain, not the session ID",
+		async () => {
+			const ws = newWorkspace("atomic-rpc-worktree-chain-");
+			const snapshots = {
+				on: true,
+				storage: ws.storageUrl,
+				imageDir: join(ws.root, "images"),
+				baseCacheDir: join(ws.root, "bases"),
+				imageSizeBytes: IMAGE_BYTES,
+				mountController: inProcessMountController(),
+			} as unknown as SnapshotSdkOptions;
+			const prepared = await prepareSnapshotBase({
+				imageSizeBytes: IMAGE_BYTES,
+				snapshots,
+				agentDir: ws.agentDir,
+				env: {},
+			});
+			const init = await initSnapshotWorktree({
+				cwd: ws.cwd,
+				baseId: prepared.base.baseId,
+				chain: "chain-of-the-worktree",
+				snapshots,
+				agentDir: ws.agentDir,
+				env: {},
+			});
+			for (const fill of [0x41, 0x42]) {
+				writeImageBlock(init.imagePath, 4096 * 2, fill);
+				const saved = await saveSnapshot({ cwd: ws.cwd, snapshots, agentDir: ws.agentDir, env: {} });
+				assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+			}
+			const { session } = await openSession(ws, snapshots);
+			assert.notEqual(session.sessionId, "chain-of-the-worktree");
+			const handler = rpcHandlerFor(ws, session);
+
+			const state = await handler({ id: "s", type: "get_state" } as never);
+			assert.ok(state?.success && state.command === "get_state", JSON.stringify(state));
+			assert.equal((state.data.snapshots as { chain?: string }).chain, "chain-of-the-worktree");
+
+			const listed = await handler({ id: "l", type: "list_snapshots" } as never);
+			assert.ok(listed?.success && listed.command === "list_snapshots", JSON.stringify(listed));
+			const list = listed.data as { chain: string; generations: readonly { generation: number }[] };
+			assert.equal(list.chain, "chain-of-the-worktree");
+			assert.deepEqual(
+				list.generations.map((generation) => generation.generation),
+				[1, 2],
+			);
+
+			// The host has detached the worktree, as on sleep. Atomic keeps no record of the files of a worktree a host's
+			// controller mounted, so a rollback into it while it is mounted would refuse without force.
+			await snapshots.mountController?.unmount({ imagePath: init.imagePath, mountPoint: ws.cwd } as never);
+			const rolledBack = await handler({ id: "r", type: "rollback_snapshot", generation: 1 } as never);
+			assert.ok(rolledBack?.success && rolledBack.command === "rollback_snapshot", JSON.stringify(rolledBack));
+			const report = rolledBack.data as { status: string; chain?: string };
+			assert.equal(report.status, "restored");
+			assert.equal(report.chain, "chain-of-the-worktree");
+		},
+	);
+	test.skipIf(process.platform === "win32")(
+		"under a settings-source filter, list_snapshots and rollback_snapshot take the chain from the layers it keeps, as get_state does",
+		async () => {
+			const ws = newWorkspace("atomic-rpc-filtered-chain-");
+			const { snapshots } = await worktreeWithTwoGenerations(ws);
+			const { session } = await openSession(ws, { ...snapshots, chain: "chain-from-sdk" } as SnapshotSdkOptions);
+			const handler = rpcHandlerFor(ws, session);
+			const named = await handler({ id: "n", type: "set_snapshots", chain: "chain-from-rpc" } as never);
+			assert.ok(named?.success, JSON.stringify(named));
+			// Storage and the image folder come from the environment, which both filters keep.
+			vi.stubEnv("ATOMIC_SNAPSHOTS", "1");
+			vi.stubEnv("ATOMIC_SNAPSHOTS_STORAGE", ws.storageUrl);
+			vi.stubEnv("ATOMIC_SNAPSHOTS_IMAGE_DIR", join(ws.root, "images"));
+			vi.stubEnv("ATOMIC_SNAPSHOTS_BASE_CACHE_DIR", join(ws.root, "bases"));
+			cleanups.push(async () => {
+				vi.unstubAllEnvs();
+			});
+
+			for (const [sources, chain] of [
+				["env,rpc", "chain-from-rpc"],
+				["env,sdk", "chain-from-sdk"],
+			] as const) {
+				vi.stubEnv("ATOMIC_SNAPSHOTS_SETTINGS_SOURCES", sources);
+				const state = await handler({ id: "s", type: "get_state" } as never);
+				assert.ok(state?.success && state.command === "get_state", JSON.stringify(state));
+				assert.equal((state.data.snapshots as { chain?: string }).chain, chain, sources);
+
+				const listed = await handler({ id: "l", type: "list_snapshots" } as never);
+				assert.ok(listed?.success && listed.command === "list_snapshots", JSON.stringify(listed));
+				assert.equal((listed.data as { chain: string }).chain, chain, sources);
+
+				const rolledBack = await handler({ id: "r", type: "rollback_snapshot", generation: 1 } as never);
+				assert.ok(rolledBack !== undefined && !rolledBack.success, JSON.stringify(rolledBack));
+				assert.match(rolledBack.error, new RegExp(`Generation 1 does not exist on chain "${chain}"`, "u"), sources);
+			}
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"after the storage changes, commands without a chain don't act on the worktree's chain name in the new storage",
+		async () => {
+			const ws = newWorkspace("atomic-rpc-other-storage-");
+			const { snapshots, prepared } = await worktreeWithTwoGenerations(ws);
+			// Another storage holds a chain of the same name, with one generation, saved from another folder.
+			const other = newWorkspace("atomic-rpc-other-storage-b-");
+			const otherSnapshots = { ...snapshots, storage: other.storageUrl } as SnapshotSdkOptions;
+			const otherPrepared = await prepareSnapshotBase({
+				imageSizeBytes: IMAGE_BYTES,
+				snapshots: otherSnapshots,
+				agentDir: other.agentDir,
+				env: {},
+			});
+			assert.equal(otherPrepared.base.baseId, prepared.base.baseId);
+			const otherInit = await initSnapshotWorktree({
+				cwd: other.cwd,
+				baseId: otherPrepared.base.baseId,
+				chain: "chain-of-the-worktree",
+				snapshots: otherSnapshots,
+				agentDir: other.agentDir,
+				env: {},
+			});
+			writeImageBlock(otherInit.imagePath, 4096 * 3, 0x77);
+			const otherSaved = await saveSnapshot({
+				cwd: other.cwd,
+				snapshots: otherSnapshots,
+				agentDir: other.agentDir,
+				env: {},
+			});
+			assert.ok(otherSaved.saved, otherSaved.saved ? "" : otherSaved.error.message);
+
+			const { session } = await openSession(ws, snapshots);
+			const handler = rpcHandlerFor(ws, session);
+			const before = await handler({ id: "b", type: "get_state" } as never);
+			assert.ok(before?.success && before.command === "get_state", JSON.stringify(before));
+			assert.equal((before.data.snapshots as { last?: { generation: number } }).last?.generation, 2);
+			const moved = await handler({ id: "m", type: "set_snapshots", storage: other.storageUrl } as never);
+			assert.ok(moved?.success, JSON.stringify(moved));
+
+			const state = await handler({ id: "s", type: "get_state" } as never);
+			assert.ok(state?.success && state.command === "get_state", JSON.stringify(state));
+			const reported = state.data.snapshots as { chain?: string; last?: unknown };
+			assert.equal(reported.chain, session.sessionId);
+			assert.equal(reported.last, undefined, "the last save went to the other storage");
+			const listed = await handler({ id: "l", type: "list_snapshots" } as never);
+			assert.ok(listed?.success && listed.command === "list_snapshots", JSON.stringify(listed));
+			assert.equal((listed.data as { chain: string }).chain, session.sessionId);
+			const rolledBack = await handler({ id: "r", type: "rollback_snapshot", generation: 1 } as never);
+			assert.ok(rolledBack !== undefined && !rolledBack.success, JSON.stringify(rolledBack));
+			assert.match(rolledBack.error, new RegExp(`does not exist on chain "${session.sessionId}"`, "u"));
+
+			// The other storage's chain of that name is as it was: one generation, the head untouched.
+			const theirs = await handler({ id: "t", type: "list_snapshots", chain: "chain-of-the-worktree" } as never);
+			assert.ok(theirs?.success && theirs.command === "list_snapshots", JSON.stringify(theirs));
+			const theirList = theirs.data as {
+				head?: { generation: number };
+				generations: readonly { generation: number }[];
+			};
+			assert.deepEqual(
+				theirList.generations.map((generation) => generation.generation),
+				[1],
+			);
+			assert.equal(theirList.head?.generation, 1);
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"fork_snapshot without fromChain or newChain forks a generation of the worktree's chain",
+		async () => {
+			const ws = newWorkspace("atomic-rpc-fork-default-");
+			const { snapshots } = await worktreeWithTwoGenerations(ws);
+			const { session } = await openSession(ws, snapshots);
+			const handler = rpcHandlerFor(ws, session);
+
+			const forked = await handler({ id: "f", type: "fork_snapshot", generation: 1, chain: "chain-copy" } as never);
+
+			assert.ok(forked?.success && forked.command === "fork_snapshot", JSON.stringify(forked));
+			const report = forked.data as {
+				chain: string;
+				generation: number;
+				forkedFrom: { chain: string; generation: number };
+			};
+			assert.equal(report.chain, "chain-copy");
+			assert.deepEqual(report.forkedFrom, { ...report.forkedFrom, chain: "chain-of-the-worktree", generation: 1 });
+		},
+	);
+	test.skipIf(process.platform === "win32")(
+		"fork_snapshot without fromChain reads the session's chain and its storage from the session folder's settings, wherever the process runs",
+		async () => {
+			const ws = newWorkspace("atomic-rpc-fork-bound-");
+			writeFileSync(join(ws.agentDir, "settings.json"), JSON.stringify({ defaultProjectTrust: "always" }));
+			const { snapshots } = await worktreeWithTwoGenerations(ws);
+			const theirs = await listSnapshots({
+				chain: "chain-of-the-worktree",
+				snapshots: { storage: ws.storageUrl },
+				agentDir: ws.agentDir,
+				env: {},
+			});
+			const generationOne = theirs.generations.find((generation) => generation.generation === 1)?.snapshotId;
+			assert.ok(generationOne, JSON.stringify(theirs));
+			// Another storage holds a chain of the same name, and the process runs in a project that points there.
+			const other = newWorkspace("atomic-rpc-fork-bound-b-");
+			const otherSnapshots = { ...snapshots, storage: other.storageUrl } as SnapshotSdkOptions;
+			const otherPrepared = await prepareSnapshotBase({
+				imageSizeBytes: IMAGE_BYTES,
+				snapshots: otherSnapshots,
+				agentDir: other.agentDir,
+				env: {},
+			});
+			const otherInit = await initSnapshotWorktree({
+				cwd: other.cwd,
+				baseId: otherPrepared.base.baseId,
+				chain: "chain-of-the-worktree",
+				snapshots: otherSnapshots,
+				agentDir: other.agentDir,
+				env: {},
+			});
+			writeImageBlock(otherInit.imagePath, 4096 * 3, 0x77);
+			const otherSaved = await saveSnapshot({
+				cwd: other.cwd,
+				snapshots: otherSnapshots,
+				agentDir: other.agentDir,
+				env: {},
+			});
+			assert.ok(otherSaved.saved, otherSaved.saved ? "" : otherSaved.error.message);
+			const elsewhere = join(other.root, "elsewhere");
+			mkdirSync(join(elsewhere, ".atomic"), { recursive: true });
+			writeFileSync(
+				join(elsewhere, ".atomic", "settings.json"),
+				JSON.stringify({ snapshots: { on: true, storage: other.storageUrl } }),
+			);
+			// The session's own storage comes from its folder's project settings, not from the SDK options.
+			mkdirSync(join(ws.cwd, ".atomic"), { recursive: true });
+			writeFileSync(
+				join(ws.cwd, ".atomic", "settings.json"),
+				JSON.stringify({ snapshots: { on: true, storage: ws.storageUrl } }),
+			);
+			const { storage: _storage, ...withoutStorage } = snapshots as SnapshotSdkOptions & { storage?: string };
+			const { session } = await openSession(ws, withoutStorage as SnapshotSdkOptions);
+			const handler = rpcHandlerFor(ws, session);
+
+			const processCwd = vi.spyOn(process, "cwd").mockReturnValue(elsewhere);
+			let forked: Awaited<ReturnType<typeof handler>>;
+			try {
+				forked = await handler({ id: "f", type: "fork_snapshot", generation: 1, chain: "chain-copy" } as never);
+			} finally {
+				processCwd.mockRestore();
+			}
+
+			assert.ok(forked?.success && forked.command === "fork_snapshot", JSON.stringify(forked));
+			const report = forked.data as { forkedFrom: { chain: string; generation: number; snapshotId: string } };
+			assert.deepEqual(report.forkedFrom, {
+				chain: "chain-of-the-worktree",
+				generation: 1,
+				snapshotId: generationOne,
+			});
+			const copies = await listSnapshots({
+				chain: "chain-copy",
+				snapshots: { storage: ws.storageUrl },
+				agentDir: ws.agentDir,
+				env: {},
+			});
+			assert.deepEqual(
+				copies.generations.map((generation) => generation.generation),
+				[1],
+			);
+		},
+	);
+	test.skipIf(process.platform === "win32")(
+		"fork_snapshot without fromChain reads its chain, its source and its target from one reading of the settings",
+		async () => {
+			const ws = newWorkspace("atomic-rpc-fork-one-reading-");
+			const { snapshots } = await worktreeWithTwoGenerations(ws);
+			const ours = await listSnapshots({
+				chain: "chain-of-the-worktree",
+				snapshots: { storage: ws.storageUrl },
+				agentDir: ws.agentDir,
+				env: {},
+			});
+			assert.equal(ours.generations.length, 2);
+			// Another storage holds a chain of the same name.
+			const other = newWorkspace("atomic-rpc-fork-one-reading-b-");
+			const otherSnapshots = { ...snapshots, storage: other.storageUrl } as SnapshotSdkOptions;
+			const otherPrepared = await prepareSnapshotBase({
+				imageSizeBytes: IMAGE_BYTES,
+				snapshots: otherSnapshots,
+				agentDir: other.agentDir,
+				env: {},
+			});
+			const otherInit = await initSnapshotWorktree({
+				cwd: other.cwd,
+				baseId: otherPrepared.base.baseId,
+				chain: "chain-of-the-worktree",
+				snapshots: otherSnapshots,
+				agentDir: other.agentDir,
+				env: {},
+			});
+			writeImageBlock(otherInit.imagePath, 4096 * 3, 0x77);
+			const otherSaved = await saveSnapshot({
+				cwd: other.cwd,
+				snapshots: otherSnapshots,
+				agentDir: other.agentDir,
+				env: {},
+			});
+			assert.ok(otherSaved.saved, otherSaved.saved ? "" : otherSaved.error.message);
+
+			const { session } = await openSession(ws, snapshots);
+			const handler = rpcHandlerFor(ws, session);
+			// The session's storage setting is the other storage on the fork's one reading of it, which reads it twice
+			// (whether it is set, then its value), and the worktree's own storage on every read after it, also in the same
+			// turn. Only the other storage counts, where the worktree's chain name is someone else's chain.
+			const live = (session as unknown as { _snapshotsOptions: Record<string, unknown> })._snapshotsOptions;
+			let reads = 0;
+			Object.defineProperty(live, "storage", {
+				configurable: true,
+				enumerable: true,
+				get() {
+					reads += 1;
+					return reads <= 2 ? other.storageUrl : ws.storageUrl;
+				},
+			});
+
+			const forked = await handler({ id: "f", type: "fork_snapshot", generation: 1, chain: "chain-copy" } as never);
+
+			assert.ok(forked !== undefined && !forked.success, JSON.stringify(forked));
+			assert.match(forked.error, new RegExp(`does not exist on chain "${session.sessionId}"`, "u"));
+			const theirs = await listSnapshots({
+				chain: "chain-of-the-worktree",
+				snapshots: { storage: other.storageUrl },
+				agentDir: other.agentDir,
+				env: {},
+			});
+			assert.deepEqual(
+				theirs.generations.map((generation) => generation.generation),
+				[1],
+			);
+			const copies = await listSnapshots({
+				chain: "chain-copy",
+				snapshots: { storage: other.storageUrl },
+				agentDir: other.agentDir,
+				env: {},
+			});
+			assert.deepEqual(copies.generations, []);
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"fork_snapshot without fromChain takes the target chain it names through the same settings-source filter as any fork",
+		async () => {
+			const ws = newWorkspace("atomic-rpc-fork-filtered-target-");
+			const { snapshots } = await worktreeWithTwoGenerations(ws);
+			const { session } = await openSession(ws, snapshots);
+			const handler = rpcHandlerFor(ws, session);
+			// Storage and the image folder come from the environment, which the filter keeps.
+			vi.stubEnv("ATOMIC_SNAPSHOTS", "1");
+			vi.stubEnv("ATOMIC_SNAPSHOTS_STORAGE", ws.storageUrl);
+			vi.stubEnv("ATOMIC_SNAPSHOTS_IMAGE_DIR", join(ws.root, "images"));
+			vi.stubEnv("ATOMIC_SNAPSHOTS_BASE_CACHE_DIR", join(ws.root, "bases"));
+			cleanups.push(async () => {
+				vi.unstubAllEnvs();
+			});
+
+			// The RPC layer is kept: the chain the command names is the target.
+			vi.stubEnv("ATOMIC_SNAPSHOTS_SETTINGS_SOURCES", "env,rpc");
+			const kept = await handler({ id: "k", type: "fork_snapshot", generation: 1, chain: "chain-copy" } as never);
+			assert.ok(kept?.success && kept.command === "fork_snapshot", JSON.stringify(kept));
+			assert.equal((kept.data as { chain: string }).chain, "chain-copy");
+
+			// The RPC layer is left out: the command's chain goes with it, as for a fork that names its source, and the
+			// fork gets a new chain.
+			vi.stubEnv("ATOMIC_SNAPSHOTS_SETTINGS_SOURCES", "env,sdk");
+			for (const command of [
+				{ type: "fork_snapshot", generation: 1, chain: "chain-dropped" },
+				{ type: "fork_snapshot", fromChain: "chain-of-the-worktree", generation: 1, chain: "chain-dropped" },
+			]) {
+				const dropped = await handler({ id: "d", ...command } as never);
+				assert.ok(dropped?.success && dropped.command === "fork_snapshot", JSON.stringify(dropped));
+				const report = dropped.data as { chain: string; forkedFrom: { chain: string } };
+				assert.match(report.chain, /^chain-[0-9a-f]+$/u, JSON.stringify(command));
+				assert.equal(report.forkedFrom.chain, "chain-of-the-worktree");
+			}
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"fork_snapshot without fromChain never forks the session's configured chain onto itself",
+		async () => {
+			const ws = newWorkspace("atomic-rpc-fork-configured-");
+			const { snapshots } = await worktreeWithTwoGenerations(ws);
+			const { session } = await openSession(ws, {
+				...snapshots,
+				chain: "chain-of-the-worktree",
+			} as SnapshotSdkOptions);
+			const handler = rpcHandlerFor(ws, session);
+
+			const forked = await handler({ id: "f", type: "fork_snapshot", generation: 1 } as never);
+
+			assert.ok(forked?.success && forked.command === "fork_snapshot", JSON.stringify(forked));
+			const report = forked.data as { chain: string; forkedFrom: { chain: string; generation: number } };
+			assert.match(report.chain, /^chain-[0-9a-f]+$/u);
+			assert.notEqual(report.chain, "chain-of-the-worktree");
+			assert.deepEqual(
+				{ chain: report.forkedFrom.chain, generation: report.forkedFrom.generation },
+				{ chain: "chain-of-the-worktree", generation: 1 },
+			);
+		},
+	);
+	test.skipIf(process.platform === "win32")(
+		"fork_snapshot without fromChain drops a target chain whose layer the filter drops, even when another layer names the same chain",
+		async () => {
+			const ws = newWorkspace("atomic-rpc-fork-dropped-layer-");
+			const { snapshots } = await worktreeWithTwoGenerations(ws);
+			const { session } = await openSession(ws, snapshots);
+			const handler = rpcHandlerFor(ws, session);
+			// The environment names the worktree's chain, and the filter keeps the environment but not RPC.
+			vi.stubEnv("ATOMIC_SNAPSHOTS", "1");
+			vi.stubEnv("ATOMIC_SNAPSHOTS_STORAGE", ws.storageUrl);
+			vi.stubEnv("ATOMIC_SNAPSHOTS_IMAGE_DIR", join(ws.root, "images"));
+			vi.stubEnv("ATOMIC_SNAPSHOTS_BASE_CACHE_DIR", join(ws.root, "bases"));
+			vi.stubEnv("ATOMIC_SNAPSHOTS_CHAIN", "chain-of-the-worktree");
+			vi.stubEnv("ATOMIC_SNAPSHOTS_SETTINGS_SOURCES", "env,sdk");
+			cleanups.push(async () => {
+				vi.unstubAllEnvs();
+			});
+
+			const forked = await handler({
+				id: "f",
+				type: "fork_snapshot",
+				generation: 1,
+				chain: "chain-of-the-worktree",
+			} as never);
+
+			assert.ok(forked?.success && forked.command === "fork_snapshot", JSON.stringify(forked));
+			const report = forked.data as { chain: string; forkedFrom: { chain: string } };
+			assert.match(report.chain, /^chain-[0-9a-f]+$/u);
+			assert.notEqual(report.chain, "chain-of-the-worktree");
+			assert.equal(report.forkedFrom.chain, "chain-of-the-worktree");
+		},
+	);
 });

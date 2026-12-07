@@ -83,4 +83,44 @@ describe("git trusts a restored snapshot worktree for the session's own commands
 			GIT_CONFIG_VALUE_1: "C:/wt/c3",
 		});
 	});
+
+	test("a folder given with several trailing slashes is trusted by its path without them, which older Git compares as written", () => {
+		assert.deepEqual(withSnapshotWorktreeTrustedByGit({}, "/wt/c3///"), {
+			GIT_CONFIG_COUNT: "1",
+			GIT_CONFIG_KEY_0: "safe.directory",
+			GIT_CONFIG_VALUE_0: "/wt/c3",
+		});
+	});
+
+	test("a GIT_CONFIG_COUNT Git can't use is replaced, so git works in the worktree", () => {
+		const { repo, env } = repoOwnedByAnotherAccount();
+		for (const count of ["many", "-1"]) {
+			const trusted = gitStatus(repo, withSnapshotWorktreeTrustedByGit({ ...env, GIT_CONFIG_COUNT: count }, repo));
+			assert.equal(trusted.status, 0, `${count}: ${trusted.stderr}`);
+		}
+	});
+
+	test("only a safe.directory entry Git reads for this folder counts as trusting it already", () => {
+		const { repo, env } = repoOwnedByAnotherAccount();
+		for (const [label, given] of [
+			[
+				"past GIT_CONFIG_COUNT, where Git doesn't read it",
+				{
+					GIT_CONFIG_COUNT: "1",
+					GIT_CONFIG_KEY_0: "core.autocrlf",
+					GIT_CONFIG_VALUE_0: "false",
+					GIT_CONFIG_KEY_1: "safe.directory",
+					GIT_CONFIG_VALUE_1: repo,
+				},
+			],
+			[
+				"another setting with the folder as its value",
+				{ GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_VALUE_0: repo },
+			],
+		] as const) {
+			assert.notEqual(gitStatus(repo, { ...env, ...given }).status, 0, `${label}: git refuses before`);
+			const trusted = gitStatus(repo, withSnapshotWorktreeTrustedByGit({ ...env, ...given }, repo));
+			assert.equal(trusted.status, 0, `${label}: ${trusted.stderr}`);
+		}
+	});
 });

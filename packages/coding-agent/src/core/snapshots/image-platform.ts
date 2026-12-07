@@ -2729,7 +2729,7 @@ function createLinuxMountController(): SnapshotMountController {
 					: " Another process (such as an open shell or running command) still has files or its working directory inside the worktree.";
 			throw new SnapshotError({
 				code: "busy",
-				message: `Cannot unmount "${mountPoint}" because it is busy.${detail} Change directory outside the worktree (or pass --worktree <dir>), close running processes inside it, and retry.`,
+				message: `Cannot unmount "${mountPoint}" because it is busy.${detail} Change directory outside the worktree, close running processes inside it, and retry.`,
 				retryable: true,
 				cause: lastError,
 			});

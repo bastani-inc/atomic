@@ -50,6 +50,7 @@ import {
 	type SnapshotSaveReport,
 	type SnapshotSdkOptions,
 	saveSnapshotInternal,
+	saveSnapshotOrDetachToSave,
 	sessionProcessIds,
 	snapshotHeadInternal,
 	snapshotStatusInternal,
@@ -493,7 +494,8 @@ export async function runSessionSnapshotSave(
 
 	let report: SnapshotSaveReport;
 	try {
-		report = await saveSnapshotInternal({
+		// A manual save where the worktree can't make a quick copy detaches it to save, as Atomic's CLI does.
+		const attempt = await saveSnapshotOrDetachToSave(saveSnapshotInternal, {
 			cwd: session._cwd,
 			defaultChain: sessionDefaultChain(session),
 			newChain: options.newChain,
@@ -506,6 +508,7 @@ export async function runSessionSnapshotSave(
 			agentDir: session._storageAgentDir,
 			signal: options.signal,
 		});
+		report = attempt.report;
 	} catch (error) {
 		report = { saved: false, omitted: [], error: toSnapshotError(error), ms: 0 };
 	}

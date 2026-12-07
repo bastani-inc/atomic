@@ -61,6 +61,7 @@ import {
 	rollbackSnapshotInternal,
 	SnapshotError,
 	saveSnapshotInternal,
+	saveSnapshotOrDetachToSave,
 	snapshotHeadInternal,
 	snapshotStatusInternal,
 	toSnapshotError,
@@ -972,6 +973,11 @@ function commandLineText(message: string, typedArgs: readonly string[]): string 
 					.replace(/ ?Pass --force \(force: true\) to [^.]*\./gu, "")
 					// A restore the message gives in full is a command of its own, whatever command refused.
 					.replace(/(\x60atomic snapshots restore [^\x60]*\x60) \(force: true(?: in the SDK)?\)/gu, "$1");
+	// A command run from inside a busy worktree can name it from outside instead.
+	text = text.replace(
+		"Change directory outside the worktree, close running processes inside it, and retry.",
+		"Change directory outside the worktree (or pass --worktree <dir>), close running processes inside it, and retry.",
+	);
 	if (subcommand === "restore" || subcommand === "rollback") {
 		const forced = typedArgs.includes("--force") ? typedArgs : [...typedArgs, "--force"];
 		const rerun = [
@@ -2418,12 +2424,12 @@ async function runSnapshotsSubcommand(
 				...helperDirs,
 			},
 		};
-		let saved = await saveSnapshotInternal({ ...saveOptions, reason: "manual" });
-		if (!saved.saved && saved.error.code === "no-quick-copy") {
-			// Without a quick copy the worktree can't stay mounted while it saves: detach it, save, and mount it again,
-			// as a save on macOS or Windows does. When the shell running this or another program keeps the worktree
-			// busy, the save pauses it briefly to copy its image instead, as the save at the end of a session does.
-			saved = await saveSnapshotInternal({ ...saveOptions, reason: "release", keepMounted: true });
+		// Without a quick copy the worktree can't stay mounted while it saves: the save detaches it, saves, and mounts it
+		// again, as a save on macOS or Windows does. When the shell running this or another program keeps the worktree
+		// busy, the save pauses it briefly to copy its image instead, as the save at the end of a session does.
+		const attempt = await saveSnapshotOrDetachToSave(saveSnapshotInternal, { ...saveOptions, reason: "manual" });
+		let saved = attempt.report;
+		if (attempt.detachedToSave) {
 			const shellInside = mountCoversShell(context.cwd);
 			if (!saved.saved && saved.error.code === "busy" && shellInside !== undefined) {
 				saved = {

@@ -1,8 +1,19 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import {
+	chmodSync,
+	chownSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
 import {
 	readChainMarker,
@@ -12,8 +23,10 @@ import {
 	type WorktreeChainMarker,
 	worktreeStateDir,
 	writeChainMarker,
+	writeRestoreMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.js";
+import { hasCommand, localGroups } from "../helpers/local-groups.js";
 
 /**
  * Atomic trusts a snapshot state folder's permissions only on a local disk whose file system keeps the permissions it
@@ -25,6 +38,13 @@ import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/ty
 const fileSystemTypes = vi.hoisted(() => new Map<string, number>());
 /** Folders whose next lstat reports them missing, as if another process had not created them yet. */
 const missingOnce = vi.hoisted(() => new Set<string>());
+/**
+ * What the next realpath of a path gives instead of its real path, as if another process changed a folder on the way
+ * meanwhile: another path, or an error code it fails with.
+ */
+const realpathOnce = vi.hoisted(() => new Map<string, { readonly path: string } | { readonly code: string }>());
+/** What the next readlink of a link gives instead of its target, as if another process changed the link meanwhile. */
+const readlinkOnce = vi.hoisted(() => new Map<string, string>());
 /** What /proc/self/mountinfo reads as, when set, and a folder every path under which reports overlayfs. */
 const mountInfo = vi.hoisted(() => ({
 	text: undefined as string | undefined,
@@ -43,6 +63,29 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 			}
 			return actual.lstat(path, options);
 		}) as typeof actual.lstat,
+		readlink: (async (
+			path: Parameters<typeof actual.readlink>[0],
+			options?: Parameters<typeof actual.readlink>[1],
+		) => {
+			const once = readlinkOnce.get(String(path));
+			if (once !== undefined) {
+				readlinkOnce.delete(String(path));
+				return once;
+			}
+			return actual.readlink(path, options);
+		}) as typeof actual.readlink,
+		realpath: (async (
+			path: Parameters<typeof actual.realpath>[0],
+			options?: Parameters<typeof actual.realpath>[1],
+		) => {
+			const once = realpathOnce.get(String(path));
+			if (once !== undefined) {
+				realpathOnce.delete(String(path));
+				if ("path" in once) return once.path;
+				throw Object.assign(new Error(`${once.code}: realpath '${String(path)}'`), { code: once.code });
+			}
+			return actual.realpath(path, options);
+		}) as typeof actual.realpath,
 		readFile: (async (
 			path: Parameters<typeof actual.readFile>[0],
 			options?: Parameters<typeof actual.readFile>[1],
@@ -75,6 +118,8 @@ const mounts: string[] = [];
 afterEach(() => {
 	fileSystemTypes.clear();
 	missingOnce.clear();
+	realpathOnce.clear();
+	readlinkOnce.clear();
 	mountInfo.text = undefined;
 	mountInfo.overlayUnder = undefined;
 	for (const mount of mounts.splice(0)) execFileSync("hdiutil", ["detach", mount, "-force"], { stdio: "ignore" });
@@ -390,6 +435,467 @@ describe.skipIf(process.platform !== "linux")("snapshot state folders on Linux f
 		fileSystemTypes.set(stateDir, ZFS);
 		assert.equal((await readChainMarker(stateDir))?.chain, "c1");
 	});
+
+	test("a folder on a ZFS build that keeps an NFSv4 access control list is refused, under either name the list has", async () => {
+		// What extended attributes a folder carries comes from Atomic's native module; only ZFS and NFS can hold these two.
+		const natives = createRequire(import.meta.url)("@bastani/atomic-natives") as {
+			hasExtendedAttribute: (path: string, name: string) => Promise<boolean>;
+		};
+		const original = natives.hasExtendedAttribute;
+		try {
+			for (const attribute of ["system.nfs4_acl", "system.nfs4_acl_xdr"]) {
+				const imageDir = join(tempRoot(), "images");
+				const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+				await writeChainMarker(stateDir, marker(imageDir));
+				fileSystemTypes.set(stateDir, ZFS);
+				natives.hasExtendedAttribute = async (path, name) =>
+					(path === stateDir && name === attribute) || original(path, name);
+				const message = await refusalFrom(readChainMarker(stateDir), stateDir);
+				assert.match(message, /because it has an NFSv4 access control list, which its permissions don't describe/u);
+			}
+		} finally {
+			natives.hasExtendedAttribute = original;
+		}
+	});
+});
+
+const groupsHere = localGroups();
+const linuxAcls = groupsHere.privateGid !== undefined && hasCommand("setfacl");
+
+/**
+ * On a host, whoever can write the folders of an overlay's layers can change what the overlay shows, whatever the
+ * merged view's owner and mode say. A folder on an overlay is reported here by its file system type, and the overlays
+ * by what /proc/self/mountinfo lists; the layer folders are real folders whose permissions each test sets.
+ */
+describe.skipIf(process.platform !== "linux")("the layer folders behind a state folder on an overlay", () => {
+	const ADD_ENTRIES_FIX = ", or choose a snapshot folder under your home folder (set snapshots.imageDir).";
+
+	/** Private folders `names` under `base`. */
+	function privateFolders(base: string, ...names: string[]): string[] {
+		return names.map((name) => {
+			const folder = join(base, name);
+			mkdirSync(folder, { recursive: true, mode: 0o700 });
+			return folder;
+		});
+	}
+
+	/**
+	 * Mountinfo listing an ext4 root and then `mounts`, in that order. Each is an overlay with `options` unless it names
+	 * another `type`; an overlay reports overlayfs at its mount point.
+	 */
+	function mountOverlays(...mounts: { at: string; options: string; type?: string }[]): void {
+		mountInfo.text = [
+			"22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw",
+			...mounts.map(
+				({ at, options, type }, index) =>
+					`${61 + index} 22 0:${52 + index} / ${at} rw,relatime shared:${30 + index} - ${type ?? "overlay"} ${type === undefined ? "overlay" : "/dev/sdb1"} ${["rw", options].filter((option) => option !== "").join(",")}`,
+			),
+			"",
+		].join("\n");
+		for (const { at, type } of mounts) if (type === undefined) fileSystemTypes.set(at, OVERLAYFS);
+	}
+
+	/** An overlay at `base/merged` with a lower, an upper and a work folder, all private. */
+	function plainOverlay(base: string): { lower: string; upper: string; work: string; merged: string } {
+		const [lower, upper, work, merged] = privateFolders(base, "lower", "upper", "work", "merged") as [
+			string,
+			string,
+			string,
+			string,
+		];
+		mountOverlays({ at: merged, options: `lowerdir=${lower},upperdir=${upper},workdir=${work}` });
+		return { lower, upper, work, merged };
+	}
+
+	/** A state folder under `imageDir` with a marker in it, written first and then reported as being on the overlay. */
+	async function stateOnOverlay(imageDir: string): Promise<string> {
+		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+		await writeChainMarker(stateDir, marker(imageDir));
+		for (const folder of [imageDir, stateDir]) fileSystemTypes.set(folder, OVERLAYFS);
+		return stateDir;
+	}
+
+	async function refusal(work: Promise<unknown>): Promise<SnapshotError> {
+		const error = await work.then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		assert.ok(error instanceof SnapshotError && error.code === "state-folder-not-private", String(error));
+		return error;
+	}
+
+	/** A folder `mode` allows, made under `parent`. */
+	function folderWithMode(parent: string, name: string, mode: number): string {
+		const folder = join(parent, name);
+		mkdirSync(folder, { recursive: true });
+		chmodSync(folder, mode);
+		return folder;
+	}
+
+	test("a counterpart in the upper layer that other accounts can add to is refused, and the command given fixes it", async () => {
+		const base = realpathSync(tempRoot());
+		const { upper, merged } = plainOverlay(base);
+		const imageDir = join(merged, "images");
+		const stateDir = await stateOnOverlay(imageDir);
+		const upperImages = folderWithMode(upper, "images", 0o777);
+		const error = await refusal(readChainMarker(stateDir));
+		assert.equal(
+			error.message,
+			`Atomic won't use the snapshot state folder "${imageDir}" because other accounts can add entries to the overlay layer folder "${upperImages}" behind it (mode 0777), so another account could change which disk image a save reads or a restore replaces. Fix it with: chmod go-w '${upperImages}', or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
+		);
+		assert.equal(error.retryable, false);
+		execFileSync("/bin/sh", ["-c", /Fix it with: (.*), or choose/u.exec(error.message)![1]!]);
+		assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+	});
+
+	test("layers given as lowerdir+ and datadir+, as newer kernels list them, are checked like the others", async () => {
+		for (const open of ["first", "second", "data"]) {
+			const base = realpathSync(tempRoot());
+			const [first, second, data, upper, work, merged] = privateFolders(
+				base,
+				"first",
+				"second",
+				"data",
+				"upper",
+				"work",
+				"merged",
+			) as [string, string, string, string, string, string];
+			mountOverlays({
+				at: merged,
+				options: `lowerdir+=${first},lowerdir+=${second},datadir+=${data},upperdir=${upper},workdir=${work}`,
+			});
+			const stateDir = await stateOnOverlay(join(merged, "images"));
+			const openImages = folderWithMode(join(base, open), "images", 0o777);
+			const { message } = await refusal(readChainMarker(stateDir));
+			assert.ok(
+				message.includes(
+					`other accounts can add entries to the overlay layer folder "${openImages}" behind it (mode 0777)`,
+				),
+				message,
+			);
+		}
+	});
+
+	test("the overlay's work folder and its other options are not taken for layers", async () => {
+		const base = realpathSync(tempRoot());
+		const [lower, upper, work, merged] = privateFolders(base, "lower", "upper", "work", "merged") as [
+			string,
+			string,
+			string,
+			string,
+		];
+		mountOverlays({
+			at: merged,
+			options: `lowerdir=${lower},upperdir=${upper},workdir=${work},index=off,redirect_dir=on`,
+		});
+		const stateDir = await stateOnOverlay(join(merged, "images"));
+		folderWithMode(work, "images", 0o777);
+		assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+	});
+
+	test("only the overlay holding the state folder is checked, not one mounted beside it at a longer path", async () => {
+		const base = realpathSync(tempRoot());
+		const [lower, upper, work, merged, besideLower, besideUpper, besideWork, beside] = privateFolders(
+			base,
+			"lower",
+			"upper",
+			"work",
+			"merged",
+			"beside-lower",
+			"beside-upper",
+			"beside-work",
+			"merged-beside",
+		) as [string, string, string, string, string, string, string, string];
+		mountOverlays(
+			{ at: merged, options: `lowerdir=${lower},upperdir=${upper},workdir=${work}` },
+			{ at: beside, options: `lowerdir=${besideLower},upperdir=${besideUpper},workdir=${besideWork}` },
+		);
+		const stateDir = await stateOnOverlay(join(merged, "images"));
+		const openImages = folderWithMode(lower, "images", 0o777);
+		const { message } = await refusal(readChainMarker(stateDir));
+		assert.ok(message.includes(`the overlay layer folder "${openImages}" behind it`), message);
+	});
+
+	test("of overlays mounted one inside another, the innermost one holding the state folder is checked, in either listed order", async () => {
+		for (const innerFirst of [true, false]) {
+			const base = realpathSync(tempRoot());
+			const [outerLower, outerUpper, outerWork, innerLower, innerUpper, innerWork] = privateFolders(
+				base,
+				"outer-lower",
+				"outer-upper",
+				"outer-work",
+				"inner-lower",
+				"inner-upper",
+				"inner-work",
+			) as [string, string, string, string, string, string];
+			const [outer, inner] = privateFolders(base, "outer", join("outer", "inner")) as [string, string];
+			const outerMount = {
+				at: outer,
+				options: `lowerdir=${outerLower},upperdir=${outerUpper},workdir=${outerWork}`,
+			};
+			const innerMount = {
+				at: inner,
+				options: `lowerdir=${innerLower},upperdir=${innerUpper},workdir=${innerWork}`,
+			};
+			mountOverlays(...(innerFirst ? [innerMount, outerMount] : [outerMount, innerMount]));
+			const stateDir = await stateOnOverlay(join(inner, "images"));
+			const openImages = folderWithMode(innerLower, "images", 0o777);
+			const { message } = await refusal(readChainMarker(stateDir));
+			assert.ok(message.includes(`the overlay layer folder "${openImages}" behind it`), `${innerFirst}: ${message}`);
+		}
+	});
+
+	test("an overlay mounted over a folder that already held another mount is checked by its own layers", async () => {
+		const base = realpathSync(tempRoot());
+		const [lower, upper, work, merged] = privateFolders(base, "lower", "upper", "work", "merged") as [
+			string,
+			string,
+			string,
+			string,
+		];
+		const imageDir = join(merged, "images");
+		// The disk mounted at merged/images first is out of sight once the overlay is mounted at merged, but is still listed.
+		mountOverlays(
+			{ at: imageDir, type: "ext4", options: "" },
+			{ at: merged, options: `lowerdir=${lower},upperdir=${upper},workdir=${work}` },
+		);
+		const stateDir = await stateOnOverlay(imageDir);
+		const openImages = folderWithMode(lower, "images", 0o777);
+		const { message } = await refusal(readChainMarker(stateDir));
+		assert.ok(message.includes(`the overlay layer folder "${openImages}" behind it`), message);
+	});
+
+	test("of two overlays mounted on the same folder, only the one mounted last, which hides the other, is checked", async () => {
+		const base = realpathSync(tempRoot());
+		const [hiddenLower, shownLower, upper, work, merged] = privateFolders(
+			base,
+			"hidden-lower",
+			"shown-lower",
+			"upper",
+			"work",
+			"merged",
+		) as [string, string, string, string, string];
+		mountOverlays(
+			{ at: merged, options: `lowerdir=${hiddenLower},upperdir=${upper},workdir=${work}` },
+			{ at: merged, options: `lowerdir=${shownLower},upperdir=${upper},workdir=${work}` },
+		);
+		const stateDir = await stateOnOverlay(join(merged, "images"));
+		folderWithMode(hiddenLower, "images", 0o777);
+		assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+	});
+
+	test("on a live system whose root is an overlay, a writable layer other accounts can add to is refused", async () => {
+		const base = realpathSync(tempRoot());
+		const imageDir = join(base, "images");
+		const rootfs = join(base, "run", "live", "rootfs");
+		const rw = join(base, "run", "live", "overlay", "rw");
+		mkdirSync(rootfs, { recursive: true, mode: 0o700 });
+		mkdirSync(rw, { recursive: true, mode: 0o700 });
+		mountInfo.text = [
+			`20 1 0:30 / / rw,relatime shared:1 - overlay overlay rw,lowerdir=${rootfs},upperdir=${rw},workdir=${join(base, "run", "live", "overlay", "work")}`,
+			"",
+		].join("\n");
+		fileSystemTypes.set("/", OVERLAYFS);
+		fileSystemTypes.set(base, OVERLAYFS);
+		mountInfo.overlayUnder = base;
+		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+		await writeChainMarker(stateDir, marker(imageDir));
+		chmodSync(rw, 0o777);
+		const { message } = await refusal(readChainMarker(stateDir));
+		assert.ok(
+			message.includes(`other accounts can add entries to the overlay layer folder "${rw}" behind it (mode 0777)`),
+			message,
+		);
+	});
+
+	test("layers on overlays nested more than eight deep are refused as too deep to check", async () => {
+		const base = realpathSync(tempRoot());
+		const mounts = privateFolders(base, "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9");
+		const [lastLayer] = privateFolders(base, "last-layer");
+		// Each overlay's layer is the next overlay's mount point; the ninth's is a plain folder.
+		mountOverlays(...mounts.map((at, index) => ({ at, options: `lowerdir=${mounts[index + 1] ?? lastLayer}` })));
+		const imageDir = join(mounts[0]!, "images");
+		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+		const ninth = mounts[8]!;
+		const error = await refusal(writeChainMarker(stateDir, marker(imageDir)));
+		assert.equal(
+			error.message,
+			`Atomic won't use the snapshot state folder "${stateDir}" because Atomic couldn't check who can change the folder "${ninth}" above it (ELOOP), so another account could change which disk image a save reads or a restore replaces. Check that you can open "${ninth}", or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
+		);
+		assert.deepEqual(readdirSync(mounts[0]!), []);
+	});
+
+	test("a layer that names a file rather than a folder is skipped", async () => {
+		const base = realpathSync(tempRoot());
+		const [upper, work, merged] = privateFolders(base, "upper", "work", "merged") as [string, string, string];
+		const file = join(base, "layer-file");
+		writeFileSync(file, "");
+		mountOverlays({ at: merged, options: `lowerdir=${file},upperdir=${upper},workdir=${work}` });
+		const stateDir = await stateOnOverlay(join(merged, "images"));
+		assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+	});
+
+	test("a layer folder that isn't here is skipped, even inside a folder other accounts can write", async () => {
+		const base = realpathSync(tempRoot());
+		const [upper, work, merged] = privateFolders(base, "upper", "work", "merged") as [string, string, string];
+		const open = folderWithMode(base, "open", 0o777);
+		mountOverlays({ at: merged, options: `lowerdir=${join(open, "gone")},upperdir=${upper},workdir=${work}` });
+		const stateDir = await stateOnOverlay(join(merged, "images"));
+		assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+	});
+
+	test("a folder above the state folder that a lower layer lacks is refused when the layer folder that would hold it lets others add names, even a sticky one", async () => {
+		const base = realpathSync(tempRoot());
+		const { lower, upper, merged } = plainOverlay(base);
+		const [tmp] = privateFolders(merged, "tmp") as [string];
+		privateFolders(upper, "tmp");
+		fileSystemTypes.set(tmp, OVERLAYFS);
+		// The image folder is on another disk mounted inside the overlay, so only the folders above it are on the overlay.
+		const imageDir = join(tmp, "images");
+		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+		await writeChainMarker(stateDir, marker(imageDir));
+		chmodSync(lower, 0o1777);
+		const { message } = await refusal(readChainMarker(stateDir));
+		assert.ok(
+			message.startsWith(
+				`Atomic won't use the snapshot state folder "${imageDir}" because other accounts can add entries to the overlay layer folder "${lower}" behind it (mode 1777)`,
+			),
+			message,
+		);
+	});
+
+	test.skipIf(process.getuid?.() === 0)(
+		"a layer folder Atomic can't look into is refused with the reason",
+		async () => {
+			const base = realpathSync(tempRoot());
+			const { lower, merged } = plainOverlay(base);
+			const [locked] = privateFolders(lower, "locked") as [string];
+			const [mergedLocked] = privateFolders(merged, "locked") as [string];
+			fileSystemTypes.set(mergedLocked, OVERLAYFS);
+			const stateDir = await stateOnOverlay(join(mergedLocked, "images"));
+			chmodSync(locked, 0o000);
+			try {
+				const { message } = await refusal(readChainMarker(stateDir));
+				assert.ok(
+					message.includes(
+						`because Atomic couldn't check who can change the folder "${join(locked, "images")}" above it (EACCES)`,
+					),
+					message,
+				);
+			} finally {
+				chmodSync(locked, 0o700);
+			}
+		},
+	);
+
+	test("a state folder whose counterpart in a layer is on a network file system is refused", async () => {
+		const base = realpathSync(tempRoot());
+		const { lower, merged } = plainOverlay(base);
+		const stateDir = await stateOnOverlay(join(merged, "images"));
+		const [counterpart] = privateFolders(lower, relative(merged, stateDir)) as [string];
+		fileSystemTypes.set(counterpart, NFS);
+		const { message } = await refusal(readChainMarker(stateDir));
+		assert.ok(
+			message.startsWith(
+				`Atomic won't use the snapshot state folder "${stateDir}" because the overlay layer folder "${counterpart}" behind it is on an NFS file system, where the permissions Atomic can see don't decide who can change it`,
+			),
+			message,
+		);
+	});
+
+	test("a layer inside a folder other accounts can write is refused, naming that folder, before anything is created", async () => {
+		const base = realpathSync(tempRoot());
+		const open = folderWithMode(base, "open", 0o777);
+		const [lower, upper, work, merged] = privateFolders(base, join("open", "lower"), "upper", "work", "merged") as [
+			string,
+			string,
+			string,
+			string,
+		];
+		mountOverlays({ at: merged, options: `lowerdir=${lower},upperdir=${upper},workdir=${work}` });
+		const imageDir = join(merged, "images");
+		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+		const error = await refusal(writeChainMarker(stateDir, marker(imageDir)));
+		assert.equal(
+			error.message,
+			`Atomic won't use the snapshot state folder "${stateDir}" because other accounts can write the overlay layer folder "${open}" behind it (mode 0777), so they could rename or replace it, so another account could change which disk image a save reads or a restore replaces. Fix it with: chmod go-w '${open}'${ADD_ENTRIES_FIX}`,
+		);
+		assert.deepEqual(readdirSync(merged), []);
+	});
+
+	test.skipIf(groupsHere.sharedGid === undefined)(
+		"a sticky layer folder that a group shared with other accounts can write is refused, since they can add names to it",
+		async () => {
+			const base = realpathSync(tempRoot());
+			const { lower, merged } = plainOverlay(base);
+			const stateDir = await stateOnOverlay(join(merged, "images"));
+			const [counterpart] = privateFolders(lower, "images") as [string];
+			chownSync(counterpart, process.getuid!(), groupsHere.sharedGid!);
+			chmodSync(counterpart, 0o1770);
+			const { message } = await refusal(readChainMarker(stateDir));
+			assert.ok(
+				message.includes(
+					`the other members of its group can add entries to the overlay layer folder "${counterpart}" behind it, which is group-writable (mode 1770;`,
+				),
+				message,
+			);
+		},
+	);
+
+	test.skipIf(groupsHere.privateGid === undefined)(
+		"a sticky layer folder only the user's own private group can write is refused too, as a shell with umask 002 makes it",
+		async () => {
+			const base = realpathSync(tempRoot());
+			const { lower, merged } = plainOverlay(base);
+			const stateDir = await stateOnOverlay(join(merged, "images"));
+			const [counterpart] = privateFolders(lower, "images") as [string];
+			chownSync(counterpart, process.getuid!(), groupsHere.privateGid!);
+			chmodSync(counterpart, 0o1770);
+			const { message } = await refusal(readChainMarker(stateDir));
+			assert.ok(
+				message.includes(
+					`the other members of its group can add entries to the overlay layer folder "${counterpart}" behind it, which is group-writable (mode 1770;`,
+				),
+				message,
+			);
+			assert.ok(message.includes(`Fix it with: chmod g-w '${counterpart}'`), message);
+		},
+	);
+
+	test.skipIf(!linuxAcls)(
+		"a sticky layer folder the user's private group can write is refused when its access control list names other accounts",
+		async () => {
+			const base = realpathSync(tempRoot());
+			const { lower, merged } = plainOverlay(base);
+			const stateDir = await stateOnOverlay(join(merged, "images"));
+			const [counterpart] = privateFolders(lower, "images") as [string];
+			chownSync(counterpart, process.getuid!(), groupsHere.privateGid!);
+			chmodSync(counterpart, 0o1770);
+			execFileSync("setfacl", ["-m", "u:65534:rwx", counterpart]);
+			const { message } = await refusal(readChainMarker(stateDir));
+			// A folder its group can write is refused whatever its access control list says.
+			assert.ok(
+				message.includes(
+					`the other members of its group can add entries to the overlay layer folder "${counterpart}" behind it, which is group-writable (mode 1770;`,
+				),
+				message,
+			);
+		},
+	);
+
+	test.skipIf(!linuxAcls)(
+		"a layer folder its group can't write is accepted, whatever reading its access control list grants",
+		async () => {
+			const base = realpathSync(tempRoot());
+			const { lower, merged } = plainOverlay(base);
+			const stateDir = await stateOnOverlay(join(merged, "images"));
+			const [counterpart] = privateFolders(lower, "images") as [string];
+			chownSync(counterpart, process.getuid!(), groupsHere.privateGid!);
+			chmodSync(counterpart, 0o750);
+			execFileSync("setfacl", ["-m", "u:65534:rx", counterpart]);
+			assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+		},
+	);
 });
 
 test.skipIf(process.platform !== "darwin")(
@@ -459,7 +965,15 @@ test.skipIf(process.platform === "win32")(
 		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
 		await writeChainMarker(stateDir, marker(imageDir));
 		await registerMountBinding(imageDir, join(imageDir, "mnt"), WORKTREE_ID);
+		await writeRestoreMarker(stateDir, {
+			version: 2,
+			chain: "c1",
+			snapshotId: "snap-1",
+			generation: 1,
+			startedAt: "2026-12-05T12:00:00.000Z",
+		});
 		assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+		assert.equal((await readRestoreMarker(stateDir))?.snapshotId, "snap-1");
 		missingOnce.add(stateDir);
 		assert.equal(await readChainMarker(stateDir), undefined);
 		missingOnce.add(stateDir);
@@ -469,3 +983,86 @@ test.skipIf(process.platform === "win32")(
 		assert.deepEqual(await readMountsIndex(imageDir), {});
 	},
 );
+
+/** Folders on the way to a state folder that another process changes while Atomic checks them, which it refuses. */
+describe.skipIf(process.platform === "win32")("folders on the way that change while Atomic checks them", () => {
+	/** A state folder with a marker, reached through the link `base/a` to `base/t`. */
+	async function stateThroughLink(base: string): Promise<string> {
+		mkdirSync(join(base, "t"), { mode: 0o700 });
+		symlinkSync("t", join(base, "a"));
+		const imageDir = join(base, "a", "images");
+		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+		await writeChainMarker(stateDir, marker(imageDir));
+		return stateDir;
+	}
+
+	async function refusalMessage(work: Promise<unknown>): Promise<string> {
+		const error = await work.then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		assert.ok(error instanceof SnapshotError && error.code === "state-folder-not-private", String(error));
+		return error.message;
+	}
+
+	test("a folder on a link's real path that is gone when Atomic looks at it is refused, naming it", async () => {
+		const base = realpathSync(tempRoot());
+		const stateDir = await stateThroughLink(base);
+		missingOnce.add(join(base, "t"));
+		const message = await refusalMessage(readChainMarker(stateDir));
+		assert.ok(
+			message.includes(`Atomic couldn't check who can change the folder "${join(base, "t")}" above it (ENOENT)`),
+			message,
+		);
+	});
+
+	test("a link whose target can no longer be resolved is refused with the error's code", async () => {
+		const base = realpathSync(tempRoot());
+		const stateDir = await stateThroughLink(base);
+		realpathOnce.set(join(base, "t"), { code: "EACCES" });
+		const message = await refusalMessage(readChainMarker(stateDir));
+		assert.ok(
+			message.includes(
+				`Atomic couldn't check who can change the folder "${join(base, "a")}" above it (EACCES), so another account`,
+			),
+			message,
+		);
+	});
+
+	// The 40 links each resolve on their own only where the system follows 40 links in one path, as Linux does; macOS
+	// stops at 32, so there the walk fails at a link of its own before Atomic's count is reached.
+	test.skipIf(process.platform !== "linux")(
+		"a link changed to lead through more links than the system follows is refused once Atomic has followed 40",
+		async () => {
+			const base = realpathSync(tempRoot());
+			symlinkSync(".", join(base, "a"));
+			const imageDir = join(base, "a", "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			await writeChainMarker(stateDir, marker(imageDir));
+			// After Atomic resolved the path, base/a is changed to lead through 40 more links, each of them back to base.
+			const names = [...Array.from({ length: 39 }, (_, index) => `n${index + 1}`), "x"];
+			for (const name of names) symlinkSync(".", join(base, name));
+			readlinkOnce.set(join(base, "a"), names.join("/"));
+			const message = await refusalMessage(readChainMarker(stateDir));
+			assert.ok(
+				message.includes(
+					`Atomic couldn't check who can change the folder "${join(base, ...names)}" above it (ELOOP)`,
+				),
+				message,
+			);
+		},
+	);
+
+	test("a link whose target resolves elsewhere than the link itself by the time Atomic checks it is refused", async () => {
+		const base = realpathSync(tempRoot());
+		const stateDir = await stateThroughLink(base);
+		realpathOnce.set(join(base, "t"), { path: join(base, "elsewhere") });
+		const message = await refusalMessage(readChainMarker(stateDir));
+		assert.ok(
+			message.includes(
+				`Atomic couldn't check who can change the folder "${join(base, "a")}" above it (a link whose target resolves differently from how it is written)`,
+			),
+			message,
+		);
+	});
+});
