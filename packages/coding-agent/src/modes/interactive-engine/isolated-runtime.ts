@@ -212,6 +212,9 @@ export function isNewerEngineSession(curGen: number, curSeq: number, nextGen: nu
 	return nextGen > curGen || (nextGen === curGen && nextSeq > curSeq);
 }
 
+/** How long the host waits for a lost engine's replacement to say which of the lost engine's queued messages it saved. */
+export const RECEIPT_LOOKUP_TIMEOUT_MS = 2_000;
+
 export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 	private readonly client: RpcClient;
 	/** The host session's listeners, which get the engine's events through one ordered subscription. */
@@ -282,6 +285,8 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 	/** The receipt id of the queued user message an event line starts or saves, by its event, as the engine named it. */
 	private readonly queuedMessageIds = new WeakMap<object, string>();
 	private readonly recoveryListeners = new Set<(replaced: boolean) => void>();
+	/** The receipt lookups of a lost engine's queued messages its replacement is answering (see `findQueuedMessages`). */
+	private readonly receiptLookups = new Set<Promise<unknown>>();
 	/** Bumped by every authoritative queue_update. */
 	private queueUpdateGeneration = 0;
 	/** Bumped by local thinking mutations and thinking_level_changed events. */
@@ -1161,6 +1166,12 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 	async startPendingRecoveryRestore(reason: SessionRecoveryReason = "resume"): Promise<SessionRecoveryReport> {
 		const empty: SessionRecoveryReport = { replayed: 0, dropped: 0, completions: 0, notices: [] };
 		if (this.disposed) return empty;
+		// The restore writes the sessions of the subagents it restores, which a receipt lookup of the same recovery may be
+		// reading. A read whose file changes under it waits for those writes, past the time the host waits for its answer,
+		// and the lost messages are then reported as possibly undelivered instead of given back. So the restore starts once
+		// those lookups are answered, or once the host stopped waiting for them.
+		await this.receiptLookupsAnswered();
+		if (this.disposed) return empty;
 		const generation = this.client.getGeneration();
 		try {
 			const report = await this.client.requestInternal<SessionRecoveryReport>({
@@ -1262,6 +1273,36 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 	 * message without a receipt (from an engine that keeps none) is in neither.
 	 */
 	async findQueuedMessages(
+		messages: readonly { readonly receipt?: QueuedMessageReceipt }[],
+		session?: { readonly sessionId: string; readonly sessionFile?: string },
+	): Promise<{ readonly saved: ReadonlySet<string>; readonly absent: ReadonlySet<string> }> {
+		const lookup = this.readQueuedMessages(messages, session);
+		this.receiptLookups.add(lookup);
+		try {
+			return await lookup;
+		} finally {
+			this.receiptLookups.delete(lookup);
+		}
+	}
+
+	/**
+	 * Once the receipt lookups that the listeners of the same recovery start (they run after the one that asks for the
+	 * restore) are answered, or after {@link RECEIPT_LOOKUP_TIMEOUT_MS}, when the host no longer waits for them.
+	 */
+	private async receiptLookupsAnswered(): Promise<void> {
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		if (this.receiptLookups.size === 0) return;
+		let bound: ReturnType<typeof setTimeout> | undefined;
+		await Promise.race([
+			Promise.allSettled([...this.receiptLookups]),
+			new Promise<void>((resolve) => {
+				bound = setTimeout(resolve, RECEIPT_LOOKUP_TIMEOUT_MS);
+			}),
+		]);
+		clearTimeout(bound);
+	}
+
+	private async readQueuedMessages(
 		messages: readonly { readonly receipt?: QueuedMessageReceipt }[],
 		session?: { readonly sessionId: string; readonly sessionFile?: string },
 	): Promise<{ readonly saved: ReadonlySet<string>; readonly absent: ReadonlySet<string> }> {
