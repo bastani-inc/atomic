@@ -63,14 +63,20 @@ function client(scope: PostgresScope): pg.Client {
 	return new pg.Client({ connectionString: url.href });
 }
 
-/** Whether some transaction waits for the advisory lock `key`, polled until `ms` passes. */
-async function advisoryLockAwaited(observer: pg.Client, key: string, ms: number): Promise<boolean> {
+/**
+ * Whether a transaction waits for the advisory lock `key` exclusively, blocked by the backend `holderPid`, polled until
+ * `ms` passes.
+ */
+async function exclusiveWaitBehind(observer: pg.Client, key: string, holderPid: number, ms: number): Promise<boolean> {
 	const deadline = Date.now() + ms;
 	for (;;) {
 		// A bigint advisory key shows in pg_locks as its high half (classid) and low half (objid), with objsubid 1.
 		const { rows } = await observer.query<{ waiting: string }>(
-			"SELECT count(*) AS waiting FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint) = $1::bigint",
-			[key],
+			`SELECT count(*) AS waiting FROM pg_locks
+			WHERE locktype = 'advisory' AND NOT granted AND mode = 'ExclusiveLock' AND objsubid = 1
+				AND ((classid::bigint << 32) | objid::bigint) = $1::bigint
+				AND $2::int = ANY (pg_blocking_pids(pid))`,
+			[key, holderPid],
 		);
 		if (Number(rows[0]?.waiting) > 0) return true;
 		if (Date.now() >= deadline) return false;
@@ -91,10 +97,10 @@ describe.skipIf(postgresSkipReason !== undefined)("a write to the whole PostgreS
 				await holder.query("BEGIN");
 				// The store's transactions run in its schema, which the lock key names.
 				await holder.query(`SET LOCAL search_path TO "${STORE_SCHEMA}"`);
-				const { rows } = await holder.query<{ key: string }>(
-					`SELECT ${STORE_WIDE_LOCK}::text AS key, pg_advisory_xact_lock_shared(${STORE_WIDE_LOCK})`,
+				const { rows } = await holder.query<{ key: string; pid: number }>(
+					`SELECT ${STORE_WIDE_LOCK}::text AS key, pg_backend_pid() AS pid, pg_advisory_xact_lock_shared(${STORE_WIDE_LOCK})`,
 				);
-				const key = rows[0]!.key;
+				const { key, pid } = rows[0]!;
 
 				let settled = false;
 				const detaching = store.detachForks("p").finally(() => {
@@ -102,7 +108,7 @@ describe.skipIf(postgresSkipReason !== undefined)("a write to the whole PostgreS
 				});
 				detaching.catch(() => {});
 				assert.equal(
-					await advisoryLockAwaited(observer, key, WAIT_SEEN_WITHIN_MS),
+					await exclusiveWaitBehind(observer, key, pid, WAIT_SEEN_WITHIN_MS),
 					true,
 					"PostgreSQL never had the detach waiting for the store-wide lock",
 				);
