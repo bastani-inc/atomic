@@ -1095,5 +1095,91 @@ describe("a host fork into a folder Atomic mounts itself", () => {
 				assert.notEqual(marker.worktreeListingDigest, (await readWorktreeListing(into, { os: "darwin" })).digest);
 			},
 		);
+
+		/**
+		 * Forks chain "doc" into a new folder while `duringRead` runs as the fork reads its image before the mount, and
+		 * returns what the fork refused with, where it left the image, and whether anything mounted the folder.
+		 */
+		const forkStoppedWhileReading = async (
+			duringRead: (into: string, imagePath: string, mounted: Set<string>) => void,
+		) => {
+			const { hostForkSnapshot } = await import("../../packages/coding-agent/src/core/snapshots/index.js");
+			image.linuxFormat = format;
+			const w = await savedWorktree();
+			const into = join(w.root, "forked");
+			let mountedThere = false;
+			w.hooks.afterMount = () => {
+				if (w.mounted.has(into)) mountedThere = true;
+			};
+			image.onListingRead = (imagePath) => duringRead(into, imagePath, w.mounted);
+			const refused = await hostForkSnapshot({
+				into,
+				fromChain: "doc",
+				from: { storage: w.snapshots.storage },
+				snapshots: w.snapshots,
+				agentDir: w.agentDir,
+				env: {},
+			}).then(
+				() => assert.fail("the fork went ahead"),
+				(error: unknown) => error as { readonly code?: string; readonly message?: string },
+			);
+			const left = /at "([^"]+)"/u.exec(String(refused.message).split("Atomic left it")[1] ?? "")?.[1];
+			return { refused, left, mountedThere };
+		};
+
+		test.skipIf(!formatsHere.includes(format))(
+			`whose read-only check of its image may leave it attached stops before the mount, leaves the image and writes no record (${format})`,
+			async () => {
+				const { ReadOnlyCheckLeftAttached } = await import(
+					"../../packages/coding-agent/src/core/snapshots/image-platform.js"
+				);
+				const { refused, left, mountedThere } = await forkStoppedWhileReading((_into, imagePath) => {
+					throw new ReadOnlyCheckLeftAttached(imagePath, format, "FOLDER", new Error("busy"));
+				});
+
+				assert.equal(refused.code, "busy", String(refused.message));
+				assert.match(
+					String(refused.message),
+					/may be attached all the same, so Atomic left it at ".+" and wrote no record/u,
+				);
+				assert.ok(left !== undefined && readFileSync(left).length > 0, "the image stays where the fork placed it");
+				assert.equal(readdirSync(dirname(left)).includes("chain.json"), false, "and no record of the worktree");
+				assert.equal(mountedThere, false, "nothing is mounted");
+			},
+		);
+
+		for (const [what, duringRead, code] of [
+			[
+				"files are written into its folder",
+				(into: string, _mounted: Set<string>) => writeFileSync(join(into, "written"), "x"),
+				"target-not-empty",
+			],
+			[
+				"something is mounted at its folder",
+				(into: string, mounted: Set<string>) => mounted.add(into),
+				"chain-conflict",
+			],
+		] as const) {
+			test.skipIf(!formatsHere.includes(format))(
+				`that ${what} while it reads its image stops before the mount, leaves the image and writes no record (${format})`,
+				async () => {
+					const { refused, left, mountedThere } = await forkStoppedWhileReading((into, _imagePath, mounted) =>
+						duringRead(into, mounted),
+					);
+
+					assert.equal(refused.code, code, String(refused.message));
+					assert.match(
+						String(refused.message),
+						/This fork didn't mount its image: Atomic left it at ".+" and wrote no record of the worktree\. Check that nothing else holds it before you delete it/u,
+					);
+					assert.ok(
+						left !== undefined && readFileSync(left).length > 0,
+						"the image stays where the fork placed it",
+					);
+					assert.equal(readdirSync(dirname(left)).includes("chain.json"), false, "and no record of the worktree");
+					assert.equal(mountedThere, false, "the fork mounts nothing over it");
+				},
+			);
+		}
 	}
 });
