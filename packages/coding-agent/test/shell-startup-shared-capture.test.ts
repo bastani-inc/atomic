@@ -52,25 +52,24 @@ function reads(): number {
 	return existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean).length : 0;
 }
 
-function environment(sessionId: string): NodeJS.ProcessEnv {
+function environment(sessionId: string | undefined): NodeJS.ProcessEnv {
 	return {
 		HOME: home,
 		PATH: "/usr/bin:/bin",
 		TERM: "dumb",
 		LANG: "C.UTF-8",
-		ATOMIC_SESSION_ID: sessionId,
-		PI_SESSION_ID: sessionId,
+		...(sessionId === undefined ? {} : { ATOMIC_SESSION_ID: sessionId, PI_SESSION_ID: sessionId }),
 	};
 }
 
 /** One session's startup files, as a subagent the same parent starts gets them: its own id and temp directory. */
-function session(id: string, cwd = sandbox): ShellStartupFiles {
+function session(id: string, cwd = sandbox, options: { withId?: boolean } = {}): ShellStartupFiles {
 	const tempDir = join(sandbox, `tmp-${id}`);
 	const files = new ShellStartupFiles({
 		enabled: () => true,
 		tempDir: () => tempDir,
 		cwd: () => cwd,
-		env: async () => environment(id),
+		env: async () => environment(options.withId === false ? undefined : id),
 	});
 	sessions.push(files);
 	return files;
@@ -190,6 +189,34 @@ describe.runIf(process.platform !== "win32")("sessions that start together share
 		assert.equal(reads(), 1);
 		assert.equal(runWith("s1", setups[0], 'echo "$ATOMIC_SESSION_ID $PI_SESSION_ID"').trim(), "s1 s1");
 		assert.equal(runWith("s2", setups[1], 'echo "$ATOMIC_SESSION_ID $PI_SESSION_ID"').trim(), "s2 s2");
+	});
+
+	test("a shared read names no session's own temp folder to the startup files", async () => {
+		bashrc('export SEEN="$BASH_EXECUTION_STRING"\n');
+
+		const setups = await Promise.all(["s1", "s2"].map((id) => session(id).prepare("bash", undefined)));
+
+		assert.equal(reads(), 1);
+		for (const [index, id] of ["s1", "s2"].entries()) {
+			const seen = runWith(id, setups[index], 'echo "$SEEN"');
+			assert.ok(seen.includes("shell-startup-bash.record"), seen);
+			assert.doesNotMatch(seen, /tmp-s[12]/);
+		}
+	});
+
+	test("a session without ATOMIC_SESSION_ID doesn't share a read with one that has it", async () => {
+		bashrc(
+			"if [ -n \"$ATOMIC_SESSION_ID\" ]; then alias where='echo atomic'; else alias where='echo terminal'; fi\n",
+		);
+
+		const [withId, withoutId] = await Promise.all([
+			session("s1").prepare("bash", undefined),
+			session("s2", sandbox, { withId: false }).prepare("bash", undefined),
+		]);
+
+		assert.equal(reads(), 2);
+		assert.equal(runWith("s1", withId, "where").trim(), "atomic");
+		assert.equal(runWith("s2", withoutId, "where").trim(), "terminal");
 	});
 
 	test("a pipe in place of a startup file doesn't hold the load, and each session reads the files itself", async () => {

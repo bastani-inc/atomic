@@ -31,7 +31,12 @@ import {
 } from "../../utils/shell.ts";
 import { bashPath } from "../resume/blueprint/envrc.ts";
 import { pathExists } from "../tools/path-utils.ts";
-import { ensureSessionTempDirAsync, SESSION_TEMP_DIR_MODE, SESSION_TEMP_FILE_MODE } from "../tools/session-temp-dir.ts";
+import {
+	ensureSessionTempDirAsync,
+	resolveSessionTempDirPath,
+	SESSION_TEMP_DIR_MODE,
+	SESSION_TEMP_FILE_MODE,
+} from "../tools/session-temp-dir.ts";
 import {
 	bashCaptureScript,
 	parsePosixCapture,
@@ -463,8 +468,9 @@ async function keyedFileContents(file: string): Promise<Buffer | "missing" | "de
 
 /**
  * What two reads must share for one to stand in for the other: the shells, the directory the shell starts in, the
- * environment except the variables that name one session, and the contents of the startup files. Undefined when a
- * startup file can't be read for the key: then the session reads the files itself.
+ * environment the shared read runs with (the session variables set or unset, holding the shared ID when set), and the
+ * contents of the startup files. Undefined when a startup file can't be read for the key: then the session reads the
+ * files itself.
  */
 async function captureKey(
 	target: ShellStartupTarget,
@@ -474,9 +480,12 @@ async function captureKey(
 	const hash = createHash("sha256");
 	const add = (value: string | Buffer) => hash.update(value).update("\0");
 	for (const part of [target.family, target.source, target.runner, target.runnerPath, run.cwd]) add(part);
-	for (const name of Object.keys(run.env).sort()) {
-		const value = run.env[name];
-		if (value === undefined || SESSION_VARIABLES.has(name.toUpperCase())) continue;
+	const env = withSharedSessionId(run.env);
+	const entries = Object.entries(env)
+		.filter((entry): entry is [string, string] => entry[1] !== undefined)
+		.map(([name, value]) => [process.platform === "win32" ? name.toUpperCase() : name, value] as const)
+		.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+	for (const [name, value] of entries) {
 		add(name);
 		add(value);
 	}
@@ -516,7 +525,8 @@ function afresh(run: RunOptions): RunOptions {
  * The definitions of `target`'s startup files: those another session read under the same key within
  * {@link SHARED_CAPTURE_WINDOW_MS}, or this session's own read, which it offers to the sessions that start after it.
  *
- * A read others may use runs with {@link SHARED_READ_SESSION_ID} in the session variables. When what it records
+ * A read others may use runs with {@link SHARED_READ_SESSION_ID} in the session variables, and writes its record in
+ * this process's own private folder rather than a session's. When what it records
  * contains that value, the definitions depend on the session's ID: this session and the ones after it read the files
  * with their own. A read that fails or stops because its session closed is never shared: a session waiting on it reads
  * the files itself. A session that reads them after waiting gets the full time limit of a load of its own, which the
@@ -554,7 +564,7 @@ async function sharedCapture(
 	try {
 		const definitions = await captureDefinitions(
 			target,
-			dir,
+			await ensureSessionTempDirAsync(resolveSessionTempDirPath(`pid-${process.pid}`)),
 			{ ...ownRun, env: withSharedSessionId(ownRun.env) },
 			files,
 		);
