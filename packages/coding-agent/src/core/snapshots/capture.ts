@@ -151,6 +151,7 @@ import {
 	type InitSnapshotWorktreeOptions,
 	isSnapshotError,
 	type ListSnapshotsOptions,
+	MAX_STACK_BYTES_PER_FULL_DIFF,
 	MAX_STACK_LAYERS,
 	type PreparedSnapshotBase,
 	type PrepareSnapshotBaseOptions,
@@ -3016,7 +3017,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					marker.imageStamp !== undefined &&
 					(await linuxImageUnchangedSince(idleContext, marker.imageStamp))) ||
 				(await worktreeMatchesRecordedListing(mountPoint, marker.worktreeListingDigest, {
-					...(typeof controller.isMounted === "function" ? { isMounted: controller.isMounted.bind(controller) } : {}),
+					...(typeof controller.isMounted === "function"
+						? { isMounted: controller.isMounted.bind(controller) }
+						: {}),
 					signal: options.signal,
 				}))
 			);
@@ -3077,7 +3080,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// With the built-in Linux mount on a reflink host, this save diffs against the copy of the head's image this
 		// worktree keeps, so it stores only what was written since: one more layer on the head's stack. It writes a
 		// full .bdiff against the base instead when no copy is bound to exactly this head and image, when the stack
-		// would pass MAX_STACK_LAYERS, or when the stack's layers would hold more bytes than a full diff.
+		// would pass MAX_STACK_LAYERS, or when the stack's layers would hold more than MAX_STACK_BYTES_PER_FULL_DIFF
+		// times the bytes of a full diff.
 		const headLayers = headManifest ? manifestLayers(headManifest) : [];
 		const stackParent =
 			linuxCheckpoints &&
@@ -3110,10 +3114,15 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				const full =
 					delta === undefined
 						? undefined
-						: await native.blockdiffMeasure({ targetFile: targetPath, baseFile: localBasePath }).catch(() => undefined);
+						: await native
+								.blockdiffMeasure({ targetFile: targetPath, baseFile: localBasePath })
+								.catch(() => undefined);
 				const stackBytes =
 					headLayers.reduce((sum, layer) => sum + layer.diffDataBytes, 0) + (delta?.diffDataBytes ?? 0);
-				if (delta !== undefined && (full === undefined || stackBytes <= full.diffDataBytes)) {
+				if (
+					delta !== undefined &&
+					(full === undefined || stackBytes <= MAX_STACK_BYTES_PER_FULL_DIFF * full.diffDataBytes)
+				) {
 					const created = await native
 						.blockdiffCreate({
 							bdiffOutput: rawBdiffPath,

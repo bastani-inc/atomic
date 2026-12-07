@@ -664,6 +664,15 @@ export interface BlockdiffImageManifestV4 extends Omit<BlockdiffImageManifestV3,
 /** Most layers one generation's image may stack on its base; a save past it writes one diff against the base instead. */
 export const MAX_STACK_LAYERS = 16;
 
+/**
+ * How many times the bytes of one diff against the base a generation's layers may hold; a save past it writes one diff
+ * against the base instead. Each save rewrites some blocks a lower layer already holds (file system metadata at
+ * least), so a stack always holds a little more than one diff: on XFS, a save that writes one small file adds a 61 KB
+ * layer to a 5.29 MB one while one diff grows by 4 KB. Past this bound a restore would download too much for what the
+ * image holds.
+ */
+export const MAX_STACK_BYTES_PER_FULL_DIFF = 2;
+
 /** Free space on the disk that holds a worktree image, and the space the image may still take there. */
 export interface SnapshotImageDiskSpace {
 	/** The folder measured: the nearest existing folder at or above the image's folder. */
