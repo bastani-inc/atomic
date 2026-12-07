@@ -272,6 +272,19 @@ describe("what a release save reports and checks", () => {
 		assert.deepEqual(checked, [w.context.imagePath]);
 	});
 
+	test("a save that detaches a worktree it keeps mounted has the controller check the image it diffs", async () => {
+		const w = worktree();
+		const checked: unknown[] = [];
+		w.controller.checkImage = async ({ path }) => {
+			checked.push(path);
+		};
+
+		const outcome = await withQuiescedImage(w.controller, w.context, keepMounted, async () => 1);
+
+		assert.equal(outcome.value, 1);
+		assert.deepEqual(checked, [w.context.imagePath]);
+	});
+
 	test("the check of the image it diffs can be stopped with the save", async () => {
 		const w = worktree();
 		const stop = new AbortController();

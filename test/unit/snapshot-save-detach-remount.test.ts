@@ -49,6 +49,13 @@ const imageDisk = vi.hoisted(() => ({
 	/** The free space of the disk under `fullUnder`. */
 	freeBytes: 5 * 1024 * 1024,
 	volumeAt: undefined as string | undefined,
+	/** Folders whose own details can't be read (`stat` fails), as one another account just took away. */
+	unreadable: new Set<string>(),
+	/**
+	 * While set, the file system `folder` is on is the file `file` on another disk (loop device 9), as an XFS folder kept
+	 * in a file is; `fullUnder` can then be that file's folder.
+	 */
+	loopBacked: undefined as { readonly folder: string; readonly file: string } | undefined,
 }));
 
 /** While set, this process runs as the terminal UI's engine, which may step out of its worktree and back. */
@@ -86,12 +93,23 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 		return { ...real, bavail: Math.floor(imageDisk.freeBytes / Number(real.bsize)) };
 	}) as typeof actual.statfs;
 	const stat = (async (...args: Parameters<typeof actual.stat>) => {
+		if (imageDisk.unreadable.has(String(args[0]))) {
+			throw Object.assign(new Error(`EACCES: permission denied, stat '${String(args[0])}'`), { code: "EACCES" });
+		}
 		const real = await actual.stat(...args);
 		const volume = imageDisk.volumeAt;
 		if (volume === undefined || !String(args[0]).startsWith(volume)) return real;
 		return Object.assign(Object.create(Object.getPrototypeOf(real)), real, { dev: 424242 });
 	}) as typeof actual.stat;
-	return { ...actual, default: { ...actual, statfs, stat }, statfs, stat };
+	const readFile = (async (...args: Parameters<typeof actual.readFile>) => {
+		const loop = imageDisk.loopBacked;
+		if (loop !== undefined && args[0] === "/proc/self/mountinfo") {
+			return `21 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n500 21 7:9 / ${loop.folder} rw - xfs /dev/loop9 rw\n`;
+		}
+		if (loop !== undefined && args[0] === "/sys/block/loop9/loop/backing_file") return `${loop.file}\n`;
+		return await actual.readFile(...args);
+	}) as typeof actual.readFile;
+	return { ...actual, default: { ...actual, statfs, stat, readFile }, statfs, stat, readFile };
 });
 
 const tempDirs: string[] = [];
@@ -104,6 +122,8 @@ afterEach(() => {
 	imageDisk.fullUnder = undefined;
 	imageDisk.freeBytes = 5 * 1024 * 1024;
 	imageDisk.volumeAt = undefined;
+	imageDisk.unreadable.clear();
+	imageDisk.loopBacked = undefined;
 	copyTimer.expired = false;
 	copyTimer.deadlines = [];
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
@@ -507,13 +527,52 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 			assert.equal(report.error.code, "busy");
 			assert.match(
 				report.error.message,
-				/ Saving it without detaching it failed too: a copy of its image needs .+ free in the folder that holds its disk image \(.+\), and .+ is free\.$/u,
+				/ Saving it without detaching it failed too: a copy of its image needs 1\.0 GiB free in the folder that holds its disk image \(.+\), and 1\.0 GiB is free\.$/u,
 			);
 			assert.match(
 				String((report.error.cause as Error | undefined)?.message),
 				/^Cannot unmount ".+" because it is busy\./u,
 			);
 		});
+	}
+
+	for (const [what, short] of [
+		["exactly enough room", 0],
+		["4 KiB too little room", 4096],
+	] as const) {
+		test.skipIf(process.platform !== "linux")(
+			`a copy of a busy worktree's image ${short ? "is refused" : "goes ahead"} with ${what} on the disk holding the file its image folder is stored in`,
+			async (context) => {
+				const mock = fakeMounts();
+				const { edit, save, quickCopy, root, imagePath, snapshots } = await worktree(mock.controller);
+				if (quickCopy) context.skip();
+				edit(8192, 0xd5);
+				mock.busy.holders = "bash (4242)";
+				const outer = join(root, "outer");
+				mkdirSync(outer);
+				const loopFile = join(outer, "images.xfs");
+				imageDisk.loopBacked = { folder: join(root, "images"), file: loopFile };
+				imageDisk.fullUnder = outer;
+				// What a save may write fits on that disk (8 KiB at most), so only the copy of the whole image doesn't.
+				Object.assign(snapshots, { maxDiffBytes: 8192 });
+				imageDisk.freeBytes = statSync(imagePath).blocks * 512 + IMAGE_HOST_SPARE_BYTES - short;
+
+				const report = await save({ reason: "release", keepMounted: true });
+				if (short === 0) {
+					assert.equal(report.saved, true, report.saved ? "" : report.error.message);
+					return;
+				}
+				if (report.saved)
+					throw new Error("saved without room for the copy on the disk holding the image folder's file");
+				assert.equal(report.error.code, "busy");
+				assert.ok(
+					report.error.message.endsWith(
+						` Saving it without detaching it failed too: a copy of its image needs 1.0 GiB free on the disk holding "${loopFile}", the file the image folder is stored in (${outer}), and 1.0 GiB is free.`,
+					),
+					report.error.message,
+				);
+			},
+		);
 	}
 
 	test("saves a worktree programs keep too busy to detach by pausing it only while its image is copied", async (context) => {
@@ -572,6 +631,23 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 		assert.equal(report.error.code, "not-mounted");
 		assert.equal(report.error.retryable, false);
 		assert.doesNotMatch(report.error.message, /is full/u);
+	});
+
+	test("a full disk whose image folder can't be looked at more closely is named by that folder", async () => {
+		const mock = fakeMounts();
+		const { cwd, save, root, imagePath } = await worktree(mock.controller, "my work");
+		mock.mounted.delete(cwd);
+		imageDisk.fullUnder = join(root, "images");
+		imageDisk.unreadable.add(dirname(imagePath));
+
+		const report = await save({ reason: "manual", keepMounted: true });
+		if (report.saved) throw new Error("saved a worktree that was not mounted");
+		assert.ok(
+			report.error.message.includes(
+				`Free space on the disk that holds ${dirname(imagePath)}, then mount the worktree again`,
+			),
+			report.error.message,
+		);
 	});
 
 	test("a full disk that is a whole drive is named by its root", async () => {

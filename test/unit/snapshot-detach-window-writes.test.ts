@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import {
 	createDefaultMountController,
 	prepareMountFolder,
@@ -40,9 +40,31 @@ import {
 	writeImageBlock,
 } from "../helpers/snapshot-image-fixtures.js";
 
+/**
+ * While `folder` is set, `listed` runs each time Atomic lists that folder, before it is listed: it can write into it,
+ * as a program that keeps writing does, or throw, as a listing that fails.
+ */
+const listing = vi.hoisted(() => ({
+	folder: undefined as string | undefined,
+	listed: undefined as ((count: number) => void) | undefined,
+	count: 0,
+}));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:fs/promises")>();
+	const readdir = (async (path: Parameters<typeof actual.readdir>[0], ...rest: unknown[]) => {
+		if (listing.folder !== undefined && String(path) === listing.folder) listing.listed?.(++listing.count);
+		return await (actual.readdir as (...args: unknown[]) => Promise<unknown>)(path, ...rest);
+	}) as typeof actual.readdir;
+	return { ...actual, readdir };
+});
+
 const tempDirs: string[] = [];
 
 afterEach(() => {
+	listing.folder = undefined;
+	listing.listed = undefined;
+	listing.count = 0;
 	removeSnapshotSandboxes();
 	while (tempDirs.length > 0) {
 		const dir = tempDirs.pop()!;
@@ -483,6 +505,27 @@ describe("files written into a worktree's folder while a save has its image deta
 	);
 
 	test.runIf(process.platform === "linux")(
+		"elsewhere, where a folder can't be listed through a handle once something is mounted over it, Atomic doesn't try",
+		async () => {
+			const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+			const w = worktree({
+				beforeMount: (mount) => {
+					if (mount === 2) writeAsRoot(w.mountPoint, "just-in-time.txt", "written as the mount began");
+				},
+			});
+			await w.mount();
+			Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+			try {
+				const outcome = await saveDetaching(w, () => {});
+				assert.equal(outcome.writtenWhileDetached, undefined);
+			} finally {
+				Object.defineProperty(process, "platform", platform);
+			}
+			assert.deepEqual(w.hidden(), ["just-in-time.txt"], "it stays under the mount, as macOS leaves it");
+		},
+	);
+
+	test.runIf(process.platform === "linux")(
 		"the same name written again on a later look is kept in its own subfolder, never over the first one",
 		async () => {
 			const w = worktree({
@@ -612,6 +655,78 @@ describe("files written into a worktree's folder while a save has its image deta
 				message,
 			);
 		});
+
+		test("names what is in the folder in the same order on every system", async () => {
+			// Sorted by bytes, as the system lists them, the two would come the other way round.
+			const { w, message } = await refusal(["\uFF21.txt", "\u{1F600}.txt"], []);
+			assert.ok(
+				message.includes(`These are in "${w.mountPoint}": \u{1F600}.txt, \uFF21.txt. Stop the program`),
+				message,
+			);
+		});
+
+		/** The error of a save on Windows whose mount fails, with `late` written into the folder as the mount began. */
+		async function failedMount(late: readonly string[], options: { readonly unreadable?: boolean } = {}) {
+			const w = worktree({
+				beforeMount: (mount) => {
+					if (mount !== 2) return;
+					for (const name of late) writeFileSync(join(w.mountPoint, name), "written as the mount began");
+					if (options.unreadable) chmodSync(w.mountPoint, 0o000);
+					throw new Error("Add-PartitionAccessPath : The requested access path is already in use.");
+				},
+			});
+			await w.mount();
+			Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+			const error = await saveDetaching(w, () => {}).then(
+				() => assert.fail("the save went through"),
+				(e: unknown) => e as Error,
+			);
+			Object.defineProperty(process, "platform", platform);
+			return error;
+		}
+
+		test("a mount that fails with nothing written into the folder reports Windows' own failure", async () => {
+			const error = await failedMount([]);
+			assert.match(error.message, /Add-PartitionAccessPath : The requested access path is already in use/u);
+			assert.doesNotMatch(error.message, /won't mount the worktree there/u);
+		});
+
+		test.runIf(posix && !asRoot)("a folder it can't list counts as one nothing was written into", async () => {
+			const error = await failedMount(["late.txt"], { unreadable: true });
+			assert.match(error.message, /Add-PartitionAccessPath : The requested access path is already in use/u);
+			assert.doesNotMatch(error.message, /won't mount the worktree there/u);
+		});
+
+		test("a release save whose diff fails says what keeps Windows from mounting the worktree again", async () => {
+			const w = worktree({
+				beforeMount: (mount) => {
+					if (mount !== 2) return;
+					writeFileSync(join(w.mountPoint, "late.txt"), "written as the mount began");
+					throw new Error("Add-PartitionAccessPath : The requested access path is already in use.");
+				},
+			});
+			await w.mount();
+			Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+			const error = await withQuiescedImage(
+				w.controller,
+				w.context,
+				{ releaseMount: true, keepMountedAfterSave: false },
+				async () => {
+					throw new Error("The diff failed.");
+				},
+			).then(
+				() => assert.fail("the save went through"),
+				(e: unknown) => e as Error,
+			);
+			Object.defineProperty(process, "platform", platform);
+
+			assert.ok(
+				error.message.startsWith(
+					`The diff failed. Something wrote into "${w.mountPoint}" while the save had the worktree detached, so Windows won't mount the worktree there. These are in "${w.mountPoint}": late.txt.`,
+				),
+				error.message,
+			);
+		});
 	});
 
 	test.runIf(process.platform === "linux" && !asRoot)(
@@ -694,5 +809,91 @@ describe("the notice about files written while a save had the worktree detached"
 		);
 		assert.ok(notice.startsWith(`${first} These couldn't be taken out`), notice);
 		assert.ok(notice.includes("leave the worktree, unmount it, move them out of"), notice);
+	});
+});
+
+describe("a folder under the worktree that keeps changing while a save has it detached", () => {
+	test.runIf(posix)(
+		"isn't mounted over when new files keep appearing: Atomic looks five times, keeps what it took out, and names what is there",
+		async () => {
+			const w = worktree();
+			await w.mount();
+			listing.folder = w.mountPoint;
+			// A program that writes two new files into the folder before every look at it.
+			listing.listed = (count) => {
+				writeAsRoot(w.mountPoint, `\uFF21-${count}.txt`, "still written");
+				writeAsRoot(w.mountPoint, `\u{1F600}-${count}.txt`, "still written");
+			};
+
+			const error = await saveDetaching(w, () => {}).then(
+				() => assert.fail("the worktree was mounted over a folder something keeps writing into"),
+				(e: unknown) => e as Error,
+			);
+
+			const kept = readdirSync(w.root).find((name) => name.startsWith(".wt.written-while-detached-"));
+			assert.ok(kept, "what was taken out is kept beside the worktree");
+			assert.deepEqual(readdirSync(join(w.root, kept)).sort(), ["1", "2", "3", "4", "5"], "one folder per look");
+			assert.ok(
+				error.message.startsWith(
+					`Nothing was saved. Something kept writing into "${w.mountPoint}" while the save had the worktree detached, so Atomic didn't mount the worktree over it. ` +
+						`Atomic kept what it found in "${join(w.root, kept)}"; these are still in "${w.mountPoint}": \u{1F600}-6.txt, \uFF21-6.txt. `,
+				),
+				error.message,
+			);
+		},
+	);
+
+	test.runIf(posix)("a last look that can't list the folder still refuses to mount over it", async () => {
+		const w = worktree();
+		await w.mount();
+		listing.folder = w.mountPoint;
+		listing.listed = (count) => {
+			if (count > 5) throw Object.assign(new Error("EACCES: permission denied, scandir"), { code: "EACCES" });
+			writeAsRoot(w.mountPoint, `new-${count}.txt`, "still written");
+		};
+
+		const error = await saveDetaching(w, () => {}).then(
+			() => assert.fail("the worktree was mounted over a folder something keeps writing into"),
+			(e: unknown) => e as Error,
+		);
+
+		// The folder can't be listed any more, so the refusal names nothing in it.
+		assert.ok(
+			error.message.includes(
+				`Something kept writing into "${w.mountPoint}" while the save had the worktree detached, so Atomic didn't mount the worktree over it.`,
+			),
+			error.message,
+		);
+		assert.ok(error.message.includes(`; these are still in "${w.mountPoint}": . Stop the program`), error.message);
+	});
+
+	test("a folder that is gone by the time Atomic looks counts as empty, and the worktree is mounted again", async () => {
+		const w = worktree();
+		await w.mount();
+		listing.folder = w.mountPoint;
+		listing.listed = (count) => {
+			if (count === 1)
+				throw Object.assign(new Error("ENOENT: no such file or directory, scandir"), { code: "ENOENT" });
+		};
+
+		const outcome = await saveDetaching(w, () => {});
+
+		assert.equal(outcome.writtenWhileDetached, undefined);
+	});
+
+	test("a folder Atomic can't list for another reason stops the save before the worktree is mounted over it", async () => {
+		const w = worktree();
+		await w.mount();
+		listing.folder = w.mountPoint;
+		listing.listed = (count) => {
+			if (count === 1) throw Object.assign(new Error("EIO: i/o error, scandir"), { code: "EIO" });
+		};
+
+		const error = await saveDetaching(w, () => {}).then(
+			() => assert.fail("the save went through"),
+			(e: unknown) => e as Error,
+		);
+
+		assert.match(error.message, /EIO: i\/o error, scandir/u);
 	});
 });
