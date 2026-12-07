@@ -83,6 +83,7 @@ builtTest(
 			0,
 			`expected 0 external @anthropic-ai/sdk files: ${JSON.stringify(anthropic.byPackage)}`,
 		);
+		assert.equal(anthropic.byPackage["@opentelemetry/api"] ?? 0, 0);
 		assert.equal(anthropic.byPackage.standardwebhooks ?? 0, 0);
 		assert.equal(anthropic.byPackage["@stablelib/base64"] ?? 0, 0);
 		assert.equal(anthropic.byPackage["fast-sha256"] ?? 0, 0);
@@ -160,6 +161,7 @@ test("packages/ai keeps SDK dependencies declared and ships third-party licenses
 		"typebox-LICENSE",
 		"openai-LICENSE",
 		"anthropic-sdk-LICENSE",
+		"opentelemetry-api-LICENSE",
 		"partial-json-LICENSE",
 		"standardwebhooks-LICENSE",
 		"stablelib-base64-LICENSE",

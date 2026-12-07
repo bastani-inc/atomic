@@ -66,10 +66,7 @@ for (const api of ["openai-completions", "anthropic-messages"] as const) {
 			const transport = vi.fn<(...args: Parameters<typeof fetch>) => ReturnType<typeof fetch>>(
 				async (input, init) => {
 					const request = new Request(input, init);
-					assert.equal(
-						request.headers.get(api === "anthropic-messages" ? "x-api-key" : "authorization"),
-						api === "anthropic-messages" ? "mock-key" : "Bearer mock-key",
-					);
+					assert.equal(request.headers.get("authorization"), "Bearer mock-key");
 					const payload = await request.json();
 					assert.equal(payload.model, model.id);
 					assert.equal(payload.fallbacks, undefined);

@@ -822,6 +822,8 @@ function providerCodeOf(error: ProviderFailure): string | undefined {
 	);
 }
 
+const ANTHROPIC_SDK_ERROR_METADATA_SUFFIX = / \((?:(?:error_code|request_id|path|type): [^,)]+(?:, )?)+\)$/;
+
 /** The provider's error text: the parsed body's message, else the SDK message without its status prefix. */
 function providerDetailOf(error: ProviderFailure, status: number | undefined): string | undefined {
 	const body = structural(error.error) as { message?: unknown; error?: unknown } | undefined;
@@ -833,10 +835,13 @@ function providerDetailOf(error: ProviderFailure, status: number | undefined): s
 		const text = nonEmptyString(error.error);
 		return text === undefined ? undefined : truncate(text);
 	}
-	const message =
+	let message =
 		status !== undefined && error.message.startsWith(`${status} `)
 			? error.message.slice(`${status} `.length)
 			: error.message;
+	if ("apiMessage" in error || "request" in error || "requestID" in error) {
+		message = message.replace(ANTHROPIC_SDK_ERROR_METADATA_SUFFIX, "");
+	}
 	const text = nonEmptyString(message);
 	return text === undefined ? undefined : truncate(text);
 }

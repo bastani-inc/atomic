@@ -65,6 +65,129 @@ async function capturePayload(
 	return capturedPayload;
 }
 
+async function captureWireRequest(
+	model: Model<"anthropic-messages">,
+	options?: SimpleStreamOptions,
+): Promise<{ headers: Headers; body: Record<string, unknown> }> {
+	let capturedHeaders: Headers | undefined;
+	let capturedBody: Record<string, unknown> | undefined;
+
+	const s = streamSimple({ ...model, baseUrl: "http://127.0.0.1:9" }, makeContext(), {
+		apiKey: "fake-key",
+		...options,
+		maxRetries: 0,
+		fetch: async (input, init) => {
+			const request = new Request(input, init);
+			capturedHeaders = new Headers(request.headers);
+			capturedBody = JSON.parse(await request.text()) as Record<string, unknown>;
+			const sse = [
+				`event: message_start\ndata: ${JSON.stringify({
+					type: "message_start",
+					message: { id: "msg_wire", usage: { input_tokens: 1, output_tokens: 0 } },
+				})}\n`,
+				`event: message_delta\ndata: ${JSON.stringify({
+					type: "message_delta",
+					delta: { stop_reason: "end_turn" },
+					usage: { output_tokens: 1 },
+				})}\n`,
+				`event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n`,
+			].join("\n");
+			return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+		},
+	});
+
+	const result = await s.result();
+	expect(result.stopReason).toBe("stop");
+	if (!capturedHeaders || !capturedBody) {
+		throw new Error("Expected wire request to be captured");
+	}
+	return { headers: capturedHeaders, body: capturedBody };
+}
+
+describe("Anthropic API version and auth headers (@anthropic-ai/sdk v1)", () => {
+	it("uses anthropic-version 2026-10-21 when no sampling parameter is sent", async () => {
+		const { headers, body } = await captureWireRequest(getFixtureModel("anthropic", "claude-opus-4-7"), {
+			temperature: 0,
+		});
+
+		expect(body.temperature).toBeUndefined();
+		expect(headers.get("anthropic-version")).toBe("2026-10-21");
+		expect(headers.get("authorization")).toBe("Bearer fake-key");
+	});
+
+	it("falls back to anthropic-version 2023-06-01 when temperature is sent on a supported model", async () => {
+		const { headers, body } = await captureWireRequest(getFixtureModel("anthropic", "claude-sonnet-4-6"), {
+			temperature: 0,
+		});
+
+		expect(body.temperature).toBe(0);
+		expect(headers.get("anthropic-version")).toBe("2023-06-01");
+	});
+
+	it("uses anthropic-version 2026-10-21 on a temperature-capable model when temperature is omitted", async () => {
+		const { headers, body } = await captureWireRequest(getFixtureModel("anthropic", "claude-sonnet-4-6"));
+
+		expect(body.temperature).toBeUndefined();
+		expect(headers.get("anthropic-version")).toBe("2026-10-21");
+	});
+
+	it("respects an explicit caller anthropic-version header even when temperature is set", async () => {
+		const fromOptions = await captureWireRequest(getFixtureModel("anthropic", "claude-sonnet-4-6"), {
+			temperature: 0,
+			headers: { "anthropic-version": "2026-10-21" },
+		});
+		expect(fromOptions.headers.get("anthropic-version")).toBe("2026-10-21");
+
+		const fromModel = await captureWireRequest(
+			{
+				...getFixtureModel("anthropic", "claude-sonnet-4-6"),
+				headers: { "Anthropic-Version": "2025-01-01" },
+			},
+			{ temperature: 0 },
+		);
+		expect(fromModel.headers.get("anthropic-version")).toBe("2025-01-01");
+	});
+
+	it("respects explicit anthropic-version null override without re-injecting 2023-06-01", async () => {
+		const { headers } = await captureWireRequest(
+			{
+				...getFixtureModel("anthropic", "claude-sonnet-4-6"),
+				headers: { "Anthropic-Version": "2025-01-01" },
+			},
+			{
+				temperature: 0,
+				headers: { "anthropic-version": null },
+			},
+		);
+
+		expect(headers.has("anthropic-version")).toBe(false);
+	});
+
+	it("switches to 2023-06-01 when onPayload adds top_p or top_k", async () => {
+		const { headers, body } = await captureWireRequest(getFixtureModel("anthropic", "claude-sonnet-4-6"), {
+			onPayload: (payload) => ({ ...(payload as Record<string, unknown>), top_p: 0.9 }),
+		});
+
+		expect(body.top_p).toBe(0.9);
+		expect(headers.get("anthropic-version")).toBe("2023-06-01");
+	});
+
+	it("keeps header-owned Cloudflare gateway auth without sending Authorization or x-api-key", async () => {
+		const { headers } = await captureWireRequest(getFixtureModel("anthropic", "claude-sonnet-4-6"), {
+			apiKey: undefined,
+			headers: {
+				"cf-aig-authorization": "Bearer gateway-token",
+				Authorization: null,
+				"x-api-key": null,
+			},
+		});
+
+		expect(headers.get("cf-aig-authorization")).toBe("Bearer gateway-token");
+		expect(headers.has("authorization")).toBe(false);
+		expect(headers.has("x-api-key")).toBe(false);
+	});
+});
+
 describe("Anthropic temperature compatibility", () => {
 	it("omits temperature for Claude Opus 4.7", async () => {
 		const payload = await capturePayload(getFixtureModel("anthropic", "claude-opus-4-7"), { temperature: 0 });
