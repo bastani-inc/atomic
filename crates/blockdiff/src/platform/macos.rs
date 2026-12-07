@@ -707,6 +707,56 @@ mod tests {
 	}
 
 	#[test]
+	fn a_clone_on_apfs_merges_its_ranges_within_a_budget_and_rebuilds_the_target() {
+		let dir = TempDir::new("merged");
+		if !on_apfs(&dir.0) {
+			eprintln!("skipped: {} is not on APFS", dir.0.display());
+			return;
+		}
+		let base = dir.0.join("base.img");
+		let bytes: Vec<u8> =
+			(0..64u8).flat_map(|block| std::iter::repeat_n(block + 1, BLOCK_SIZE as usize)).collect();
+		fs::write(&base, &bytes).unwrap();
+		let target = dir.0.join("target.img");
+		clone_file(&base, &target);
+		{
+			let file = OpenOptions::new().write(true).open(&target).unwrap();
+			for block in [2u64, 5, 9, 11, 20, 29, 31, 40, 63] {
+				file.write_all_at(&[0xee; BLOCK_SIZE as usize], block * BLOCK_SIZE).unwrap();
+			}
+			file.sync_all().unwrap();
+		}
+		let plain =
+			create(EngineRequest::MetadataOnly, &dir.0.join("plain.bdiff"), &target, &base).unwrap();
+		assert!(plain.range_count > 2, "{plain:?}");
+		// Buckets of 32 blocks and a budget of one piece per bucket: every gap within a bucket closes.
+		let merged_bdiff = dir.0.join("merged.bdiff");
+		let merged = create_diff(&CreateOptions {
+			bdiff_output: &merged_bdiff,
+			target_file: &target,
+			base_file: Some(&base),
+			engine: EngineRequest::MetadataOnly,
+			base_block_hashes: None,
+			base_size: None,
+			verify: true,
+			max_target_bytes: None,
+			range_budget: Some(RangeBudget {
+				bucket_size: 32 * BLOCK_SIZE,
+				piece_bytes: 1,
+				bucket_record_bytes: 0,
+				max_record_bytes: 2,
+				max_diff_bytes: None,
+			}),
+		})
+		.unwrap();
+		assert_eq!(merged.engine, CaptureEngine::MetadataOnly);
+		assert_eq!(merged.range_count, 2, "{merged:?}");
+		let restored = dir.0.join("restored.img");
+		apply(&merged_bdiff, &base, &restored);
+		assert_eq!(fs::read(&restored).unwrap(), fs::read(&target).unwrap());
+	}
+
+	#[test]
 	fn a_clone_on_apfs_is_diffed_by_block_addresses_and_matches_a_content_diff() {
 		let dir = TempDir::new("differential");
 		if !on_apfs(&dir.0) {
