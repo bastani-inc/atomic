@@ -124,6 +124,41 @@ describe("a backlog of one batch", () => {
 			["user steer", "card 1", "card 2", "card 3", "card 4", "card 5"],
 		]);
 	});
+
+	it("keeps what queued follow-ups that start a run took of a batch for the run's first turn", async () => {
+		const batches = new WeakMap<AgentMessage, object>();
+		const batch = {};
+		const requests: string[][] = [];
+		const agent = new Agent({
+			steeringMode: "all",
+			followUpMode: "all",
+			queuedMessageBatch: (message) => batches.get(message),
+			queuedBatchLimit: 2,
+			streamFn: text((context) => requests.push(texts(context))),
+		});
+		const card = (name: string) => {
+			const message = userMessage(name);
+			batches.set(message, batch);
+			return message;
+		};
+		agent.followUp(card("follow-up card 1"));
+		agent.followUp(card("follow-up card 2"));
+		// More of the batch arrives while the run starts, before its first turn polls steering.
+		let steered = false;
+		agent.subscribe((event) => {
+			if (event.type !== "agent_start" || steered) return;
+			steered = true;
+			agent.steer(card("steered card 1"));
+			agent.steer(card("steered card 2"));
+		});
+
+		await agent.promptQueuedMessages();
+
+		expect(requests).toEqual([
+			["follow-up card 1", "follow-up card 2"],
+			["follow-up card 1", "follow-up card 2", "steered card 1", "steered card 2"],
+		]);
+	});
 });
 
 describe("a follow-up while steering keeps coming", () => {

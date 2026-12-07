@@ -656,6 +656,8 @@ export class Agent {
 		const nextTurn = () => {
 			batchBudget = this.queuedBatchLimit;
 		};
+		/** Whether the loop has yet to poll steering for its first turn, whose share the run's start may have spent. */
+		let firstPoll = true;
 		return {
 			model: this._state.model,
 			reasoning: this._state.thinkingLevel === "off" ? undefined : this._state.thinkingLevel,
@@ -688,10 +690,13 @@ export class Agent {
 			getSteeringMessages: async () => {
 				if (skipInitialSteeringPoll) {
 					skipInitialSteeringPoll = false;
+					firstPoll = false;
 					steeringHeld = this.steeringQueue.hasItems();
 					return [];
 				}
-				nextTurn();
+				// The first poll is for the turn the run starts, which keeps what its queued start already took of a batch.
+				if (firstPoll) firstPoll = false;
+				else nextTurn();
 				// Follow-ups that waited through enough turns steering started go before more steering, after the user's own.
 				if (this.followUpsOverdue(steeredPastFollowUps) && !this.steeringQueue.hasPriorityItems()) {
 					steeredPastFollowUps = 0;
