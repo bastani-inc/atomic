@@ -1,5 +1,14 @@
 import assert from "node:assert/strict";
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
+import {
+	copyFileSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	truncateSync,
+	writeFileSync,
+} from "node:fs";
 import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -151,6 +160,61 @@ describe("applying a .bdiff in place", () => {
 		const stop = new AbortController();
 		stop.abort(new Error("stopped"));
 		await assert.rejects(applyBdiffInPlace(base, layer, { signal: stop.signal }), /stopped/u);
+		assert.ok(readFileSync(base).equals(Buffer.alloc(4 * KIB4, 7)));
+	});
+
+	test("copies a range larger than its buffer whole, and a stop after the first write writes nothing more", async () => {
+		const dir = tempDir();
+		const base = join(dir, "base.img");
+		const target = join(dir, "target.img");
+		const baseBytes = Buffer.alloc((3 * 1024 * KIB4) / 4, 3);
+		writeFileSync(base, baseBytes);
+		const targetBytes = Buffer.from(baseBytes);
+		for (let i = KIB4; i < targetBytes.byteLength - KIB4; i += 1) targetBytes[i] = (i * 31 + (i >>> 12)) & 0xff;
+		writeFileSync(target, targetBytes);
+		const layer = join(dir, "layer.bdiff");
+		await blockdiffCreate({ bdiffOutput: layer, targetFile: target, baseFile: base, engine: "content" });
+
+		const whole = join(dir, "whole.img");
+		copyFileSync(base, whole);
+		await applyBdiffInPlace(whole, layer);
+		assert.ok(readFileSync(whole).equals(targetBytes));
+
+		// A stop that comes as soon as the file shows a write takes effect before the next one.
+		const stopped = join(dir, "stopped.img");
+		copyFileSync(base, stopped);
+		const stopOnceWritten = {
+			throwIfAborted() {
+				if (!readFileSync(stopped).equals(baseBytes)) throw new Error("stopped");
+			},
+		} as AbortSignal;
+		await assert.rejects(applyBdiffInPlace(stopped, layer, { signal: stopOnceWritten }), /stopped/u);
+		const after = readFileSync(stopped);
+		assert.ok(!after.equals(baseBytes) && !after.equals(targetBytes));
+		assert.ok(after.subarray(KIB4 + 1024 * 1024).equals(baseBytes.subarray(KIB4 + 1024 * 1024)));
+	});
+
+	test("refuses a path that is a link, and leaves the file it points to alone", async (context) => {
+		const dir = tempDir();
+		const base = join(dir, "base.img");
+		const target = join(dir, "target.img");
+		writeFileSync(base, Buffer.alloc(4 * KIB4, 7));
+		writeFileSync(target, Buffer.alloc(4 * KIB4, 8));
+		const layer = join(dir, "layer.bdiff");
+		await blockdiffCreate({ bdiffOutput: layer, targetFile: target, baseFile: base, engine: "content" });
+		const link = join(dir, "link.img");
+		try {
+			symlinkSync(base, link, "file");
+		} catch {
+			context.skip("this account can't make links here");
+		}
+		const refusal = await applyBdiffInPlace(link, layer).then(
+			() => assert.fail("expected a refusal"),
+			(error: unknown) => error,
+		);
+		assert.ok(isSnapshotError(refusal));
+		assert.equal(refusal.code, "corrupt");
+		assert.equal(refusal.message, `"${link}" is not a regular file; nothing was written.`);
 		assert.ok(readFileSync(base).equals(Buffer.alloc(4 * KIB4, 7)));
 	});
 });

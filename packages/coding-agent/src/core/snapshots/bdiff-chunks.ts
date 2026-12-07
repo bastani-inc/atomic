@@ -9,7 +9,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { type FileHandle, mkdir, open, unlink, writeFile } from "node:fs/promises";
+import { type FileHandle, lstat, mkdir, open, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { constants as zlibConstants, zstdCompress } from "node:zlib";
@@ -203,9 +203,11 @@ const IN_PLACE_BUFFER_BYTES = 1024 * 1024;
  * the whole base.
  *
  * The header is read and checked first, and a file whose size isn't the diff's base size is refused (`corrupt`), both
- * before anything is written. It checks no digest: the caller checks the diff before and the image after. A stop
- * (`signal`) or a failure partway leaves the file part-written, so apply only to a file nothing names as an image
- * meanwhile, such as a private staged copy, or a kept copy whose binding was removed first.
+ * before anything is written. So is a path that is a link or anything but a regular file: on every system, including
+ * Windows where opening can't refuse a link, the opened file must be the one the path names itself. It checks no
+ * digest: the caller checks the diff before and the image after. A stop (`signal`), checked before each write, or a
+ * failure partway leaves the file part-written, so apply only to a file nothing names as an image meanwhile, such as a
+ * private staged copy, or a kept copy whose binding was removed first.
  */
 export async function applyBdiffInPlace(
 	filePath: string,
@@ -217,15 +219,26 @@ export async function applyBdiffInPlace(
 	try {
 		// The header and the bytes of its ranges come from this one open file, which it checked is exactly their size.
 		const header = await readBdiffHeader(bdiffPath, diff);
-		const target = await open(filePath, fsConstants.O_RDWR | (fsConstants.O_NOFOLLOW ?? 0));
+		const notRegular = () =>
+			new SnapshotError({
+				code: "corrupt",
+				message: `"${filePath}" is not a regular file; nothing was written.`,
+				retryable: false,
+			});
+		const noFollow = process.platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) : 0;
+		const target = await open(filePath, fsConstants.O_RDWR | noFollow).catch((error: unknown) => {
+			throw (error as NodeJS.ErrnoException).code === "ELOOP" ? notRegular() : error;
+		});
 		try {
-			const st = await target.stat();
-			if (!st.isFile() || st.size !== header.baseSize) {
+			// Where opening follows a link (Windows), a link at the path shows here: the path must name the opened file itself.
+			const [opened, named] = await Promise.all([target.stat({ bigint: true }), lstat(filePath, { bigint: true })]);
+			if (!opened.isFile() || !named.isFile() || opened.dev !== named.dev || opened.ino !== named.ino) {
+				throw notRegular();
+			}
+			if (opened.size !== BigInt(header.baseSize)) {
 				throw new SnapshotError({
 					code: "corrupt",
-					message: st.isFile()
-						? `bdiff "${bdiffPath}" applies to a ${header.baseSize}-byte image, but "${filePath}" is ${st.size} bytes; nothing was written.`
-						: `"${filePath}" is not a regular file; nothing was written.`,
+					message: `bdiff "${bdiffPath}" applies to a ${header.baseSize}-byte image, but "${filePath}" is ${opened.size} bytes; nothing was written.`,
 					retryable: false,
 				});
 			}
@@ -235,9 +248,9 @@ export async function applyBdiffInPlace(
 			let source = header.dataStartOffset;
 			for (const range of header.ranges) {
 				for (let done = 0; done < range.length; ) {
-					options.signal?.throwIfAborted();
 					const length = Math.min(buffer.byteLength, range.length - done);
 					await readFully(diff, buffer, 0, length, source, BDIFF_RANGE_EOF);
+					options.signal?.throwIfAborted();
 					await writeAllAt(target, buffer.subarray(0, length), range.offset + done);
 					done += length;
 					source += length;
