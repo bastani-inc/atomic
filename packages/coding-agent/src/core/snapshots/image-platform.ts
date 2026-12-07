@@ -4759,6 +4759,64 @@ function windowsHolders(stdout: string): string[] {
 }
 
 /**
+ * PowerShell that positively queries whether `$env:ATOMIC_CHECK_IMAGE` is currently attached (`ATTACHED` or
+ * `DETACHED`) via `Get-DiskImage`: keeps the image path strictly as data (never interpolated into PowerShell syntax),
+ * requires administrator elevation, requires exactly one record whose `Attached` property is a strict `[bool]`, and
+ * fails closed on any CIM/Storage error (never inferring detached from file absence alone).
+ */
+export function windowsImageAttachmentStateScript(): string {
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		WINDOWS_ADMINISTRATOR_GUARD,
+		"$img = $env:ATOMIC_CHECK_IMAGE",
+		"if (-not $img) { throw 'Missing image path' }",
+		"$records = @(Get-DiskImage -ImagePath $img)",
+		"if ($records.Count -ne 1) { throw ('Expected one disk image record, got ' + $records.Count + ' for: ' + $img) }",
+		"$di = $records[0]",
+		"if ($null -eq $di -or -not ($di.Attached -is [bool])) { throw ('Could not determine boolean attach state for: ' + $img) }",
+		"if ($di.Attached) { Write-Output 'ATTACHED' } else { Write-Output 'DETACHED' }",
+	].join("; ");
+}
+
+/**
+ * Positively queries Windows for whether `imagePath` is currently attached: returns `"detached"` only on a confirmed
+ * `DETACHED` (`Attached` strictly `[bool]` `false` on a single `Get-DiskImage` record), `"attached"` on `ATTACHED`,
+ * and `"unknown"` on any elevation failure, ambiguous record count, non-boolean property, CIM error, or unexpected
+ * output.
+ */
+export async function checkWindowsImageAttachmentState(
+	imagePath: string,
+	signal?: AbortSignal,
+	platform: NodeJS.Platform = process.platform,
+): Promise<"detached" | "attached" | "unknown"> {
+	if (platform !== "win32") return "detached";
+	try {
+		const res = await runCommandAsync(
+			"powershell.exe",
+			[
+				"-NoProfile",
+				"-NonInteractive",
+				"-ExecutionPolicy",
+				"Bypass",
+				"-Command",
+				`${windowsImageAttachmentStateScript()}; exit 0`,
+			],
+			{
+				env: { ...createChildProcessEnvironment(), ATOMIC_CHECK_IMAGE: imagePath },
+				signal,
+			},
+		);
+		if (res.exitCode !== 0) return "unknown";
+		const answer = res.stdout.trim().split(/\r?\n/u).at(-1)?.trim() ?? "";
+		if (answer === "DETACHED") return "detached";
+		if (answer === "ATTACHED") return "attached";
+		return "unknown";
+	} catch {
+		return "unknown";
+	}
+}
+
+/**
  * PowerShell that checks a folder shows the volume of the disk attached from `imagePath`, or no volume at all. When
  * it shows another disk's volume it prints `FOREIGN<tab><that disk's image or volume>` and exits with code 7.
  */
