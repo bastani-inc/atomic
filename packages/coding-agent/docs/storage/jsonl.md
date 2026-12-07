@@ -36,10 +36,10 @@ You can also select a JSONL directory from the environment or CLI:
 
 | Source | Setting / flag | Relative path resolves from |
 | --- | --- | --- |
-| Settings | `sessions.storage` set to `{ "dir": "<directory>" }` | [Storage home](/storage#storage-home) |
-| Environment | `ATOMIC_SESSIONS_STORAGE='{"dir":"<directory>"}'` | [Storage home](/storage#storage-home) |
-| Environment | `ATOMIC_CODING_AGENT_SESSION_DIR=<directory>` | Current working directory |
-| Command line | `atomic --session-dir <directory>` | Current working directory |
+| Settings | `sessions.storage` set to `{ "dir": "SESSION_DIR" }` | [Storage home](/storage#storage-home) |
+| Environment | `ATOMIC_SESSIONS_STORAGE='{"dir":"SESSION_DIR"}'` | [Storage home](/storage#storage-home) |
+| Environment | `ATOMIC_CODING_AGENT_SESSION_DIR=SESSION_DIR` | Current working directory |
+| Command line | `atomic --session-dir SESSION_DIR` | Current working directory |
 
 Use an absolute path to avoid path-resolution surprises. Atomic creates the directory automatically if it doesn't exist. From the SDK, pass `sessionStore: { kind: "jsonl", dir }` (see [SDK session storage](/sdk/storage)).
 
@@ -67,10 +67,10 @@ Alongside `.jsonl` files, Atomic maintains these sidecars and folders:
 
 | Entry | Purpose |
 | --- | --- |
-| `<session>.jsonl.idx` | Index sidecar that accelerates reopening and history reads (verified against the `.jsonl` file on cold load). Deleting through `/resume` (`Ctrl+D`) removes it automatically; if you delete a `.jsonl` file manually, remove its `.idx` file too (orphaned `.idx` files are otherwise ignored). |
-| `.atomic-chat-<sha256>` | Sidecar files storing reader-only chat metadata (such as subagent child records) outside the main conversation file. |
+| `SESSION_FILE.jsonl.idx` | Index sidecar that accelerates reopening and history reads (verified against the `.jsonl` file on cold load). Deleting through `/resume` (`Ctrl+D`) removes it automatically; if you delete a `.jsonl` file manually, remove its `.idx` file too (orphaned `.idx` files are otherwise ignored). |
+| `.atomic-chat-SHA256` | Sidecar files storing reader-only chat metadata (such as subagent child records) outside the main conversation file. |
 | `.session.lock` and `.session.lock.*` | Lock directory and striped OS advisory lock files coordinating concurrent writers. |
-| `<session>.<timestamp>.<label>.bak` | Pre-[compaction](/compaction) backup saved before writing a compaction boundary. Never auto-deleted—prune old backups yourself. |
+| `SESSION_FILE.TIMESTAMP.LABEL.bak` | Pre-[compaction](/compaction) backup saved before writing a compaction boundary. Never auto-deleted—prune old backups yourself. |
 | `tool-results/` | Overflow files for long tool output. Deleted automatically after the newest file in `tool-results/` is over 30 days old. |
 
 To delete a session, select it in `/resume` and press `Ctrl+D` (moves to trash when a `trash` command is installed), or delete its `.jsonl` and `.jsonl.idx` files directly.
@@ -100,7 +100,7 @@ Compared with local SQLite or PostgreSQL, a JSONL directory store:
 
 <Steps>
   <Step title="Export your JSONL sessions">
-    Run `atomic storage export` while the JSONL store is still selected. If you normally select it with `--session-dir`, pass `ATOMIC_SESSIONS_STORAGE` for this command instead (`atomic storage export` does not accept `--session-dir`):
+    Run `atomic storage export` while the JSONL store is still selected. If you normally select it with `--session-dir`, pass `ATOMIC_SESSIONS_STORAGE` for this command instead (`atomic storage export` doesn't accept `--session-dir`):
 
     ```bash
     ATOMIC_SESSIONS_STORAGE='{"dir":"/home/me/atomic-sessions"}' atomic storage export ~/moved
