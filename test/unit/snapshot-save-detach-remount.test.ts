@@ -23,6 +23,7 @@ import {
 	quoteShellWord,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
 import { readChainMarker, resolveWorktreeStateDir } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { forkSnapshotInternal } from "../../packages/coding-agent/src/core/snapshots/restore.js";
 import { createRpcCommandHandler } from "../../packages/coding-agent/src/modes/rpc/rpc-command-handler.js";
 
 /**
@@ -482,5 +483,28 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 		assert.equal(report.saved, true, report.saved ? "" : report.error.message);
 		assert.ok(mock.mounted.has(cwd));
 		assert.deepEqual(mock.calls.slice(before), ["checkpoint"]);
+	});
+});
+
+describe("a fork of a worktree's local changes, where the image folder can't make a quick copy", () => {
+	test("saves by detaching and mounting the worktree again only when asked to, and refuses otherwise", async (context) => {
+		const mock = fakeMounts();
+		const { cwd, edit, quickCopy, snapshots, agentDir } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		edit(8192, 0xaa);
+		const common = { cwd, newChain: true, snapshots, agentDir, env: {} };
+
+		await assert.rejects(
+			forkSnapshotInternal({ ...common, chain: "kept-mounted" }),
+			(error) => error instanceof SnapshotError && error.code === "no-quick-copy",
+		);
+		assert.ok(mock.mounted.has(cwd), "the refused fork left the worktree mounted");
+
+		const before = mock.calls.length;
+		const forked = await forkSnapshotInternal({ ...common, chain: "detached-to-save", detachToSave: true });
+		assert.equal(forked.chain, "detached-to-save");
+		assert.equal(forked.generation, 1);
+		assert.deepEqual(mock.calls.slice(before), ["unmount", "mount"], "detached for the diff, then mounted again");
+		assert.ok(mock.mounted.has(cwd), "the folder is the mounted worktree again");
 	});
 });
