@@ -835,6 +835,18 @@ class SentWrites {
 	}
 }
 
+/** What {@link SqlSessionStore.readEntryRange} also takes, beyond what every store's `readEntryRange` takes. */
+export interface SqlEntriesQuery extends SessionEntriesQuery {
+	/**
+	 * The reader already waited, at an earlier read of the session, for the writes of it that this store had started:
+	 * read without waiting for the appends started since, which only add entries after the ones it read. Any other write
+	 * in flight, which can change entries it read, such as a replace, is still waited for. A history call that reads a
+	 * session page after page passes it after its first read, so a session saved to many times a second doesn't hold
+	 * every page of the call for its newest save.
+	 */
+	readonly writesAwaited?: boolean;
+}
+
 export class SqlSessionStore implements SessionStore {
 	private readonly database: SqliteDatabase;
 	private readonly dialect: StorageDialect;
@@ -852,6 +864,8 @@ export class SqlSessionStore implements SessionStore {
 	private reader?: Promise<SqliteDatabase>;
 	/** Each session's writes this store started and has not finished, each settled as its write is: see `writing`. */
 	private readonly unfinishedWrites = new Map<string, Set<Promise<void>>>();
+	/** The writes of `unfinishedWrites` that only append entries: see `readerFor`. */
+	private readonly unfinishedAppends = new WeakSet<Promise<void>>();
 	/** The sessions schema version each transaction read first, by its handle: see `sharedHistoryForks`. */
 	private readonly schemaVersions = new WeakMap<SqliteExecutor, Promise<number>>();
 	/** The fork tables under this store's prefix, which exist once its sessions schema is version 3 (#6560). */
@@ -956,7 +970,7 @@ export class SqlSessionStore implements SessionStore {
 		this.legacyBlobData = legacyBlobData;
 		if (searchIndex !== undefined) {
 			this.searchIndex = searchIndex;
-			searchIndex.readOn((sessionId) => this.readerFor(sessionId));
+			searchIndex.readOn((sessionId, waitForAppends) => this.readerFor(sessionId, waitForAppends));
 		}
 		registerHistorySnapshot(this, (sessionId, project) => {
 			this.assertOpen();
@@ -1590,7 +1604,7 @@ export class SqlSessionStore implements SessionStore {
 	 * for the reads of the session that start meanwhile to wait for (`readTransaction`). No write waits for a read, and
 	 * no write of this store reads through `readTransaction`, so the wait never comes back to the write.
 	 */
-	private writing<T>(sessionId: string, write: Promise<T>): Promise<T> {
+	private writing<T>(sessionId: string, write: Promise<T>, appends = false): Promise<T> {
 		const writes = this.unfinishedWrites.get(sessionId) ?? new Set<Promise<void>>();
 		this.unfinishedWrites.set(sessionId, writes);
 		const settled = write.then(
@@ -1602,6 +1616,7 @@ export class SqlSessionStore implements SessionStore {
 			() => {},
 		);
 		writes.add(settled);
+		if (appends) this.unfinishedAppends.add(settled);
 		void settled.then(() => {
 			writes.delete(settled);
 			if (writes.size === 0 && this.unfinishedWrites.get(sessionId) === writes)
@@ -1631,9 +1646,12 @@ export class SqlSessionStore implements SessionStore {
 	 * once every write of the session this store started has settled, so the read sees them as a read on the writer
 	 * would have.
 	 */
-	private async readerFor(sessionId: string): Promise<SqliteDatabase> {
+	private async readerFor(sessionId: string, waitForAppends = true): Promise<SqliteDatabase> {
 		const unfinished = this.unfinishedWrites.get(sessionId);
-		if (unfinished !== undefined) await Promise.all(unfinished);
+		if (unfinished !== undefined)
+			await Promise.all(
+				waitForAppends ? unfinished : [...unfinished].filter((write) => !this.unfinishedAppends.has(write)),
+			);
 		return this.readerDatabase();
 	}
 
@@ -3216,7 +3234,7 @@ export class SqlSessionStore implements SessionStore {
 	}
 
 	async append(sessionId: string, entries: readonly SessionEntry[], options: SessionWriteOptions) {
-		return this.writing(sessionId, this.writeAppend(sessionId, entries, options));
+		return this.writing(sessionId, this.writeAppend(sessionId, entries, options), true);
 	}
 
 	private async writeAppend(
@@ -3680,7 +3698,7 @@ $grant$`);
 		);
 	}
 
-	async readEntryRange(sessionId: string, query: SessionEntriesQuery): Promise<SessionEntriesPage> {
+	async readEntryRange(sessionId: string, query: SqlEntriesQuery): Promise<SessionEntriesPage> {
 		this.assertOpen();
 		validateSessionText("sessionId", sessionId);
 		query.signal?.throwIfAborted();
@@ -3700,8 +3718,9 @@ $grant$`);
 			query.maxChars !== undefined && query.maxChars <= 0 ? 0 : (query.maxChars ?? Number.MAX_SAFE_INTEGER);
 		// The page is read on the store's reader connection, beside its writes: a burst of history searches would otherwise
 		// queue ahead of every append on the one connection that writes (#7111). It still sees every write of the session
-		// this store started before it.
-		const database = await this.readerFor(sessionId);
+		// this store started before it, or, with `writesAwaited`, every one but the appends started since the reader's
+		// earlier read that waited for them.
+		const database = await this.readerFor(sessionId, query.writesAwaited !== true);
 		// The session's watermark and the page up to it, in one statement and so one snapshot: a read each, in turn, cost
 		// a search a second round trip for every page it reads (#6560). The session's row, joined to a page that may be
 		// empty, is a row with no entry; no row at all is a session that does not exist. The page reads the session's
