@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
 	chmodSync,
 	copyFileSync,
@@ -95,6 +96,44 @@ function imageIdentity(imagePath: string): { readonly bytes: Buffer; readonly in
 }
 
 describe("restore stages and verifies before replacing the worktree image", () => {
+	test("keeps the current image when the built image doesn't hash to what the generation recorded", async () => {
+		const env = await savedChain();
+		const mountB = env.sandbox.mount("b");
+		const initB = await initSnapshotWorktree({
+			cwd: mountB,
+			baseId: env.prepared.base.baseId,
+			chain: CHAIN,
+			...env.common,
+		});
+		const before = imageIdentity(initB.imagePath);
+		// The generation's record names other bytes than its diff builds, with the head naming that record.
+		const headFile = join(env.sandbox.storeDir, "heads", `${CHAIN}.json`);
+		const head = JSON.parse(readFileSync(headFile, "utf8")) as { manifestKey: string; manifestSha256: string };
+		const manifestPath = join(env.sandbox.storeDir, ...head.manifestKey.split("/"));
+		const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { diff: { targetRawSha256: string } };
+		const built = manifest.diff.targetRawSha256;
+		manifest.diff.targetRawSha256 = "ab".repeat(32);
+		const tampered = Buffer.from(JSON.stringify(manifest));
+		writeFileSync(manifestPath, tampered);
+		head.manifestSha256 = createHash("sha256").update(tampered).digest("hex");
+		writeFileSync(headFile, JSON.stringify(head));
+		const callsBefore = env.mock.calls.length;
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: mountB, chain: CHAIN, force: true, ...env.common }),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "corrupt" &&
+				error.retryable === false &&
+				error.message === `Restored worktree image checksum mismatch (expected ${"ab".repeat(32)}, got ${built}).`,
+		);
+
+		assert.deepEqual(imageIdentity(initB.imagePath), before);
+		assert.deepEqual(env.mock.calls.slice(callsBefore), []);
+		assert.equal(env.mock.mounted.get(mountB), initB.imagePath);
+		assert.deepEqual(stagingLeftovers(initB.imagePath), []);
+	});
+
 	test("keeps the current image, mount and markers when a stored chunk is missing", async () => {
 		const env = await savedChain();
 		const mountB = env.sandbox.mount("b");
