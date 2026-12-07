@@ -164,6 +164,28 @@ test("sends that retry after different numbers of attempts go out again in the o
 	assert.equal((await second).isError, false);
 });
 
+test("a send waiting for its turn on a connection that is lost goes out on the new one right after the earlier send", async () => {
+	const intercom = broker();
+	const target = tool(intercom.ensureConnected);
+	const first = send(target, "first");
+	await vi.advanceTimersByTimeAsync(0);
+	intercom.drop();
+	await vi.advanceTimersByTimeAsync(0);
+	// The second send connects on connection 2 and waits there for the first send's retry.
+	const second = send(target, "second");
+	await vi.advanceTimersByTimeAsync(0);
+	intercom.drop();
+	await vi.advanceTimersByTimeAsync(1_000);
+	assert.deepEqual(
+		intercom.textsOn(3),
+		["first", "second"],
+		"the second send moves to connection 3 and goes out before the first send is answered",
+	);
+	intercom.answerAll();
+	assert.equal((await first).isError, false);
+	assert.equal((await second).isError, false);
+});
+
 test("an ask waiting for its reply does not hold later sends after a reconnect", async () => {
 	const intercom = broker();
 	const target = tool(intercom.ensureConnected);

@@ -73,7 +73,7 @@ A built-in watchdog stops an unresponsive broker if it stops answering health ch
 
 For `send`, `ask`, and `reply`, the `intercom` tool retries recoverable disconnects internally: one initial attempt plus up to three retries (waiting 1, 2, and 5 seconds) within an 11-minute deadline. Retries reuse the same message ID, arguments, attachments, and reply thread; each new tool call is a fresh operation. If startup fails before delivery begins, the tool returns `outcome: "not_sent"`. Cancelling a call stops retries without undoing an already accepted delivery.
 
-A session's `send`, `ask`, and `reply` calls reach the broker in the order the session made them, also after a reconnect and while Intercom is still starting: a call made while an earlier call waits to be sent again goes after it. A call doesn't wait for earlier calls' answers, and an `ask` waiting for its reply doesn't hold later calls.
+A session's `send`, `ask`, and `reply` calls reach the broker in the order the session made them, also after a reconnect and while Intercom is still starting: a call made while an earlier call waits to retry goes after it. A call doesn't wait for earlier calls' answers, and an `ask` waiting for its reply doesn't hold later calls.
 
 ### Delivery receipts and crash recovery {#delivery-receipts-and-crash-recovery}
 

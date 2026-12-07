@@ -1,3 +1,8 @@
+/** A broker connection, as far as the send order needs it. */
+export interface SendConnection {
+	isConnected?(): boolean;
+}
+
 /**
  * The order of one session's sends, asks and replies. A call takes its place when it is made. Its write on a broker
  * connection waits until every earlier call that has not finished has written on that same connection and is not
@@ -17,7 +22,7 @@ export class SendOrder {
 	}
 
 	/** Whether every unfinished place before `place` lets a write on `connection` go ahead. */
-	clearBefore(place: SendPlace, connection: object): boolean {
+	clearBefore(place: SendPlace, connection: SendConnection): boolean {
 		for (const earlier of this.places) {
 			if (earlier === place) return true;
 			if (!earlier.letsWrite(connection)) return false;
@@ -25,6 +30,7 @@ export class SendOrder {
 		return true;
 	}
 
+	/** Resolves once `check` holds after a change, or once `signal` aborts. */
 	wait(check: () => boolean, signal: AbortSignal | undefined): Promise<void> {
 		if (check() || signal?.aborted) return Promise.resolve();
 		return new Promise((resolve) => {
@@ -47,9 +53,11 @@ export class SendOrder {
 	}
 }
 
+const connected = (connection: SendConnection): boolean => connection.isConnected?.() !== false;
+
 /** One call's place in its session's {@link SendOrder}. */
 export class SendPlace {
-	private writtenOn: object | undefined;
+	private writtenOn: SendConnection | undefined;
 	private finished = false;
 	private parts: SendPlace[] | undefined;
 
@@ -58,17 +66,23 @@ export class SendPlace {
 		private readonly whole?: SendPlace,
 	) {}
 
+	/** Whether this call may write on `connection` now. */
+	mayWrite(connection: SendConnection): boolean {
+		return this.order.clearBefore(this.whole ?? this, connection);
+	}
+
 	/**
-	 * Resolves once this call may write on `connection`, or once `signal` aborts. Write right after it resolves, with
-	 * no `await` in between, then call {@link wrote}.
+	 * Resolves once this call may write on `connection`, once `connection` is lost (connect again and wait on the new
+	 * connection), or once `signal` aborts. It checks again each time it resumes, so when it resolves with
+	 * {@link mayWrite} true, writing right away, with no `await` in between, keeps the order. Then call {@link wrote}.
 	 */
-	ready(connection: object, signal?: AbortSignal): Promise<void> {
-		const turn = this.whole ?? this;
-		return this.order.wait(() => this.order.clearBefore(turn, connection), signal);
+	async ready(connection: SendConnection, signal?: AbortSignal): Promise<void> {
+		const settled = () => this.mayWrite(connection) || !connected(connection);
+		while (!settled() && !signal?.aborted) await this.order.wait(settled, signal);
 	}
 
 	/** This call wrote on `connection`, so later calls may write after it there. */
-	wrote(connection: object): void {
+	wrote(connection: SendConnection): void {
 		this.writtenOn = connection;
 		this.order.changed();
 	}
@@ -97,7 +111,7 @@ export class SendPlace {
 		return this.parts;
 	}
 
-	letsWrite(connection: object): boolean {
+	letsWrite(connection: SendConnection): boolean {
 		if (this.finished) return true;
 		if (this.parts !== undefined) return this.parts.every((part) => part.letsWrite(connection));
 		return this.writtenOn === connection;

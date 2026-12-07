@@ -52,7 +52,7 @@ import { isWorkflowTarget, workflowTargetFailure } from "./broker/legacy-workflo
 import { isRecoverableIntercomDisconnect } from "./recoverable-disconnect.js";
 import { RetryIdentityReservations, type RetryIdentityAttempt, RetryTokenError } from "./retry-identity.js";
 import { runIntercomOperation, type IntercomAttemptResult } from "./tool-retry.js";
-import { SendOrder, type SendPlace } from "./send-order.js";
+import { type SendConnection, SendOrder, type SendPlace } from "./send-order.js";
 import { PendingSendTimeoutError } from "./broker/pending-send-registry.js";
 import { intercomMessageSizeError } from "./message-size.js";
 import { intercomScriptAccess, scriptSendOutcome, scriptSessionEntry } from "./codemode-access.js";
@@ -477,6 +477,21 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
         fanOut?: { readonly recipient: string; readonly sendTo: string; readonly broadcastId: string; readonly place: SendPlace },
       ): Promise<IntercomAttemptResult> => {
       const place = fanOut?.place ?? callPlace;
+      /**
+       * Waits for this call's turn in the session's send order and returns the live connection to write on. A connection
+       * lost while waiting is replaced by a new one. No `await` may come between this and the write.
+       */
+      const turnOn = async (client: IntercomClient): Promise<IntercomClient> => {
+        let current = client;
+        if (place === undefined) return current;
+        for (;;) {
+          await place.ready(current, _signal);
+          if (_signal?.aborted || (place.mayWrite(current) && (current as SendConnection).isConnected?.() !== false)) {
+            return current;
+          }
+          current = await ensureConnected("tool", _signal);
+        }
+      };
       const fanOutRecipient = fanOut?.recipient;
       const broadcastId = fanOut?.broadcastId;
       const to = fanOutRecipient ?? params.to;
@@ -785,7 +800,7 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
               };
             }
             const sendTo = fanOut?.sendTo ?? await resolveRecipient(connectedClient, to);
-            await place?.ready(connectedClient, _signal);
+            connectedClient = await turnOn(connectedClient);
             if (_signal?.aborted) {
               const retained = retainInconclusiveRetry(retryIdentities, retryIdentity);
               retryIdentity = undefined;
@@ -1062,7 +1077,7 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
               };
             }
 
-            await place?.ready(connectedClient, _signal);
+            connectedClient = await turnOn(connectedClient);
             if (_signal?.aborted) {
               const retained = retainInconclusiveRetry(retryIdentities, retryIdentity);
               retryIdentity = undefined;
@@ -1380,7 +1395,7 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
                 details: retryErrorDetails(retained.retryToken),
               };
             }
-            await place?.ready(connectedClient, _signal);
+            connectedClient = await turnOn(connectedClient);
             if (_signal?.aborted) {
               const retained = retainInconclusiveRetry(retryIdentities, retryIdentity);
               retryIdentity = undefined;
@@ -1402,6 +1417,7 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
             if (!mayResendByName) place?.wrote(connectedClient);
             let result = await replying;
             if (mayResendByName && result.delivered === false && result.reasonCode === "session_not_found") {
+              connectedClient = await turnOn(connectedClient);
               result = await sendReply(route.senderName!);
             }
             place?.wrote(connectedClient);
