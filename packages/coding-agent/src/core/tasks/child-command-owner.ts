@@ -72,6 +72,28 @@ export interface ChildCommandTaskOwner {
 	routeReleased(childId: string, route: ChildTaskCompletionRoute): boolean;
 	clearHeartbeatState?(childId: string): void;
 	hasOpenHost(): boolean;
+	/** Whether `childId` has any already-settled shell notice waiting to reach it. */
+	hasSettled?(childId: string): boolean;
+	/** Flush already-settled shell notices for `childId` into its live route before it ends, bounded by `signal`. */
+	flushSettled?(childId: string, signal?: AbortSignal): Promise<void>;
+}
+
+/** Outbox hook connecting a parent task host's child routes to its completion outbox. */
+export interface ChildNoticeDelivery {
+	hasPending(childId: string): boolean;
+	waitForPending(childId: string, signal?: AbortSignal): Promise<void>;
+}
+
+function raceSignal(promise: Promise<void>, signal: AbortSignal): Promise<void> {
+	if (signal.aborted) return Promise.resolve();
+	return new Promise<void>((resolve) => {
+		const done = () => {
+			signal.removeEventListener("abort", done);
+			resolve();
+		};
+		signal.addEventListener("abort", done, { once: true });
+		void promise.then(done, done);
+	});
 }
 
 /** A completion notice kept for a child that could not take it, until it is bound again or released. */
@@ -87,7 +109,7 @@ class ChildCommandTaskRoutes {
 	private readonly running = new Map<string, Set<TaskId>>();
 	private readonly kept = new Map<string, KeptNotice[]>();
 	private readonly deliveries = new Map<string, Promise<void>>();
-	private readonly flushes = new Map<string, { again: boolean }>();
+	private readonly flushes = new Map<string, { again: boolean; readonly done: Promise<void> }>();
 	/**
 	 * Where each child's session was when it was last bound, its store and the file it is kept in if it has one of its
 	 * own, so its records are found there once it closed.
@@ -100,6 +122,8 @@ class ChildCommandTaskRoutes {
 	private readonly adopted = new WeakSet<ChildNoticeSession>();
 	/** Takes in the notice records the session of the child `childId` saved, as it is bound. */
 	adopt: ((childId: string, records: ChildNoticeSession) => void) | undefined;
+	/** Connects child end-path holds to the parent's completion outbox. */
+	outbox: ChildNoticeDelivery | undefined;
 
 	bind(childId: string, route: ChildTaskCompletionRoute): void {
 		this.routes.set(childId, route);
@@ -209,6 +233,10 @@ class ChildCommandTaskRoutes {
 		return (this.running.get(childId)?.size ?? 0) > 0;
 	}
 
+	hasPendingKept(childId: string): boolean {
+		return this.kept.has(childId) || this.flushes.has(childId);
+	}
+
 	heartbeatTarget(childId: string): TaskHeartbeatTarget | undefined {
 		if (this.liveHeartbeatRoute(childId) === undefined) return undefined;
 		return {
@@ -240,14 +268,15 @@ class ChildCommandTaskRoutes {
 	}
 
 	/** Deliver the notices kept for a child, in order, while its route takes them. */
-	private flushKept(childId: string): void {
+	private flushKept(childId: string): Promise<void> | undefined {
 		const running = this.flushes.get(childId);
 		if (running !== undefined) {
 			running.again = true;
-			return;
+			return running.done;
 		}
-		if (!this.kept.has(childId)) return;
-		const flush = { again: false };
+		if (!this.kept.has(childId)) return undefined;
+		const finished = Promise.withResolvers<void>();
+		const flush = { again: false, done: finished.promise };
 		this.flushes.set(childId, flush);
 		void (async () => {
 			try {
@@ -258,8 +287,22 @@ class ChildCommandTaskRoutes {
 				} while (flush.again);
 			} finally {
 				this.flushes.delete(childId);
+				finished.resolve();
 			}
 		})();
+		return flush.done;
+	}
+
+	/** Waits for any kept notices of `childId` to finish delivering into its current route, bounded by `signal`. */
+	async drainKept(childId: string, signal?: AbortSignal): Promise<void> {
+		if (signal?.aborted) return;
+		const running = this.flushKept(childId) ?? this.flushes.get(childId)?.done;
+		if (running === undefined) return;
+		if (signal === undefined) {
+			await running;
+			return;
+		}
+		await raceSignal(running, signal);
 	}
 
 	/** Whether every kept notice was delivered; false when the child's route is gone or refused one, which stays kept. */
@@ -329,6 +372,11 @@ export function adoptChildNoticeRecords(
 	adopt: (childId: string, records: ChildNoticeSession) => void,
 ): void {
 	routesFor(host).adopt = adopt;
+}
+
+/** Connects `host`'s child routes to its completion outbox so ending subagents can flush already-settled shell notices. */
+export function bindChildNoticeDelivery(host: AgentTaskHost, delivery: ChildNoticeDelivery): void {
+	routesFor(host).outbox = delivery;
 }
 
 /** Live heartbeat target for the child session `childId`, or undefined when paused, released, closed, or absent. */
@@ -412,6 +460,41 @@ export function createChildCommandTaskOwner(
 			boundHosts.get(childId)?.clearSessionHeartbeatState(childId);
 		},
 		hasOpenHost: () => peekHost() !== undefined,
+		hasSettled: (childId) => {
+			const host = boundHosts.get(childId);
+			if (host === undefined) return false;
+			const routes = routesByHost.get(host);
+			if (routes === undefined) return false;
+			if (routes.hasRunning(childId)) {
+				try {
+					host.reportSettledTasks();
+				} catch {
+					// Fail closed if the parent task owner closed concurrently.
+					return false;
+				}
+			}
+			return routes.outbox?.hasPending(childId) === true || routes.hasPendingKept(childId);
+		},
+		flushSettled: async (childId, signal) => {
+			if (signal?.aborted) return;
+			const host = boundHosts.get(childId);
+			if (host === undefined) return;
+			const routes = routesByHost.get(host);
+			if (routes === undefined) return;
+			if (routes.hasRunning(childId)) {
+				try {
+					host.reportSettledTasks();
+				} catch {
+					return;
+				}
+			}
+			if (signal?.aborted) return;
+			if (routes.outbox?.hasPending(childId) === true) {
+				await routes.outbox.waitForPending(childId, signal);
+			}
+			if (signal?.aborted) return;
+			await routes.drainKept(childId, signal);
+		},
 		bind(childId, route, waits) {
 			const host = resolveHost();
 			if (boundHosts.get(childId) !== host) dropRoute(childId);
