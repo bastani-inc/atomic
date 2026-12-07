@@ -57,10 +57,39 @@ test("a checked rename refused for a moment is made on a later try while what al
 	assert.equal(fs.existsSync(to), true);
 });
 
-test("a store opened to be retired by a broker that no longer owns its records drops nothing: its identity and rows stay", async () => {
+test("a store opened to be retired by a broker that no longer owns its records drops nothing: the next broker loads the message it kept", async () => {
 	const path = join(root, "ended-child-queue.sqlite");
 	const first = await openLocalEndedChildQueueStore(path, "broker-earlier");
 	const id = first.id;
+	const request = {
+		type: "send",
+		to: "kept-child-1",
+		message: { id: "kept-message", content: { text: "kept" } },
+	};
+	const sender = { info: { id: "peer", name: "peer" } };
+	assert.equal(
+		await first.add({
+			messageId: "kept-message",
+			ownerSessionId: "owner-session",
+			ownerHost: "owner-host",
+			childKey: "kept-child-1",
+			child: {
+				childName: "kept-child-1",
+				group: "default",
+				aliases: [],
+				childId: "kept-child-1:0",
+				outcome: "stopped",
+				messages: "hold",
+			},
+			sender,
+			request,
+			requestJson: JSON.stringify(request),
+			senderJson: JSON.stringify(sender),
+			bytes: 1024,
+			queuedAt: 1,
+		}),
+		"added",
+	);
 	await first.close();
 
 	await assert.rejects(
@@ -69,13 +98,18 @@ test("a store opened to be retired by a broker that no longer owns its records d
 	);
 
 	const again = await openLocalEndedChildQueueStore(path, "broker-newer");
-	assert.equal(again.id, id, "the store keeps the identity its rows are kept under");
-	await again.close();
-	const { DatabaseSync } = await import("node:sqlite");
-	const database = new DatabaseSync(path);
 	try {
-		assert.equal(Number(database.prepare("SELECT count(*) AS n FROM intercom_ended_child_meta").get()?.n), 1);
+		assert.equal(again.id, id, "the store keeps the identity its rows are kept under");
+		const { rows } = await again.load();
+		assert.deepEqual(
+			rows.map((row) => [
+				row.messageId,
+				row.childKey,
+				(row.request as { message?: { content?: { text?: string } } }).message?.content?.text,
+			]),
+			[["kept-message", "kept-child-1", "kept"]],
+		);
 	} finally {
-		database.close();
+		await again.close();
 	}
 });

@@ -4,7 +4,20 @@ import "./bounded-stderr-install.js";
 // MUST stay second: it announces the broker's pid before the rest of the module graph loads (see start-announcement.ts).
 import "./announce-on-import.js";
 import net from "net";
-import { chmodSync, existsSync, writeFileSync, unlinkSync, mkdirSync, readFileSync, renameSync, rmSync } from "fs";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  fstatSync,
+  openSync,
+  writeFileSync,
+  unlinkSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from "fs";
 import { access, rm, writeFile } from "fs/promises";
 import { hostname } from "os";
 import { dirname } from "path";
@@ -218,7 +231,16 @@ let SOCKET_PATH = BROKER_SOCKET_PATH_OVERRIDE ?? getBrokerSocketPath();
 const BROKER_IDLE_TIMEOUT_MS = 5_000;
 const UNCLASSIFIED_CONNECTION_RECHECK_MS = 100;
 const PID_PATH = getBrokerPidPath();
+
 const SOCKET_REPLACEMENT_LOCK_PATH = getBrokerSocketReplacementLockPath();
+
+/**
+ * A file system that keeps write times only to 10 ms or coarser (as broker-process.ts reads them) can give two writes of
+ * the pid file the same time, so such a time does not tell which broker wrote it.
+ */
+function writeTimeTellsWritesApart(writtenNs: string): boolean {
+  return BigInt(writtenNs) % 10_000_000n !== 0n;
+}
 
 const LISTEN_ATTEMPTS = 5;
 const LISTEN_RETRY_DELAY_MS = 100;
@@ -483,13 +505,16 @@ class IntercomBroker {
     delivered: (held) => this.queuedMessageState(held),
     log: (text) => console.error(text),
   });
-  /** #5999 durable wake queue: the broker before this one: the pid it recorded, and the socket lock generation it left. */
-  private predecessor: { readonly pid?: string; readonly generationBefore?: number } = {};
   /**
-   * #5999 durable wake queue: the socket lock generation this broker took to start, recorded with the store it holds, so
-   * a later broker can tell this broker from another with the same pid.
+   * #5999 durable wake queue: the broker before this one: the pid it recorded and when that record was written, and the
+   * socket lock generation it left.
    */
-  private startGeneration: number | undefined;
+  private predecessor: { readonly pid?: string; readonly pidWritten?: string; readonly generationBefore?: number } = {};
+  /**
+   * #5999 durable wake queue: when this broker wrote its pid file, recorded with the store it holds. Every broker writes
+   * the pid file as it starts, so a later broker that gets the same pid leaves another write time there.
+   */
+  private pidWritten: string | undefined;
   /** Multi-node: opens the durable wake queue in the shared database, once routing is on. */
   private openSharedEndedQueue:
     | ((owner: { readonly home: string; readonly holder: string; readonly retire?: boolean }) => Promise<EndedChildQueueStore>)
@@ -607,15 +632,15 @@ class IntercomBroker {
       exitBecauseLiveBrokerOwnsSocket();
     }
     SOCKET_PATH = BROKER_SOCKET_PATH_OVERRIDE ?? chooseBrokerSocketPath();
-    // #5999 durable wake queue: which broker served before this one, as every version leaves it: the pid it recorded
-    // (kept when it crashed), and the socket lock generation before the one this broker took.
+    // #5999 durable wake queue: which broker served before this one, as every version leaves it: the pid file it wrote
+    // (kept when it crashed) and when it wrote it, and the socket lock generation before the one this broker took.
     const taken = latestSocketReplacementGeneration(SOCKET_REPLACEMENT_LOCK_PATH);
     this.predecessor = {
-      pid: this.readPidRecord(),
+      ...this.readPidRecord(),
       ...(taken === undefined ? {} : { generationBefore: taken - 1 }),
     };
-    this.startGeneration = taken;
     writeFileSync(PID_PATH, String(process.pid));
+    this.pidWritten = this.pidRecordWritten();
     this.recordSocketPath();
     this.listen(1);
     if (this.sharedStorageSetting !== undefined) this.startMultiNode(this.sharedStorageSetting);
@@ -2644,7 +2669,7 @@ class IntercomBroker {
         JSON.stringify({
           storeId: store.id,
           pid: String(process.pid),
-          ...(this.startGeneration === undefined ? {} : { generation: this.startGeneration }),
+          ...(this.pidWritten === undefined ? {} : { pidWritten: this.pidWritten }),
         }),
         {
         mode: 0o600,
@@ -2665,36 +2690,36 @@ class IntercomBroker {
   /**
    * Durable wake queue: whether a broker other than the store's last holder (its holder record names it) may have served
    * this agent directory since: an earlier version keeps no such queue, and told its sessions their messages were lost.
-   * Proven not when the last holder crashed (the pid file still names it, and nothing started after it: the socket lock
-   * generation before this broker's is the one the holder left as it started serving), or exited in order with nothing
-   * started since (its exit record names it and the socket lock generation it left is the one before this broker's).
-   * The generation tells the holder apart from a later broker that got the same pid. Unproven, it may have served.
+   * Proven not when the last holder crashed (the pid file is still the one it wrote: its pid, written when the holder
+   * recorded), or exited in order with nothing started since (its exit record names it and the socket lock generation it
+   * left is the one before this broker's). A later broker that got the holder's pid wrote the pid file again, at another
+   * time; a broker that only tried to start, found the holder answering and left, wrote nothing. Unproven, it may have
+   * served.
    */
   private servedSinceLastHolder(storeId: string): boolean {
     let lastHolderPid: string | undefined;
-    let lastHolderGeneration: number | undefined;
+    let lastHolderPidWritten: string | undefined;
     try {
       const holder = JSON.parse(readFileSync(this.endedQueueHolderRecord(), "utf-8")) as {
         storeId?: unknown;
         pid?: unknown;
-        generation?: unknown;
+        pidWritten?: unknown;
       };
       if (holder.storeId === storeId && typeof holder.pid === "string") {
         lastHolderPid = holder.pid;
-        if (typeof holder.generation === "number") lastHolderGeneration = holder.generation;
+        if (typeof holder.pidWritten === "string") lastHolderPidWritten = holder.pidWritten;
       }
     } catch {
       // No record: nothing proves which broker held the store last.
     }
     if (lastHolderPid === undefined) return true;
-    const { pid, generationBefore } = this.predecessor;
-    // The holder handed its start lock on (one generation up) once it listened, before it opened the store.
+    const { pid, pidWritten, generationBefore } = this.predecessor;
     if (pid !== undefined)
-      return (
-        pid !== lastHolderPid ||
-        lastHolderGeneration === undefined ||
-        generationBefore === undefined ||
-        generationBefore !== lastHolderGeneration + 1
+      return !(
+        pid === lastHolderPid &&
+        pidWritten !== undefined &&
+        pidWritten === lastHolderPidWritten &&
+        writeTimeTellsWritesApart(pidWritten)
       );
     try {
       const exit = JSON.parse(readFileSync(this.endedQueueCleanExitMarker(), "utf-8")) as {
@@ -3538,9 +3563,35 @@ class IntercomBroker {
     }
   }
 
-  private readPidRecord(): string | undefined {
+  /** The pid file as the broker before this one left it: the pid it names and when it was written, unless it changed while read. */
+  private readPidRecord(): { readonly pid?: string; readonly pidWritten?: string } {
+    let fd: number;
     try {
-      return readFileSync(PID_PATH, "utf-8").trim();
+      fd = openSync(PID_PATH, "r");
+    } catch {
+      return {};
+    }
+    try {
+      const before = fstatSync(fd, { bigint: true });
+      const pid = readFileSync(fd, "utf-8").trim();
+      const after = fstatSync(fd, { bigint: true });
+      const unchanged = before.mtimeNs === after.mtimeNs && before.size === after.size;
+      return unchanged ? { pid, pidWritten: String(after.mtimeNs) } : { pid };
+    } catch {
+      return {};
+    } finally {
+      try {
+        closeSync(fd);
+      } catch {
+        // Closed with the process.
+      }
+    }
+  }
+
+  /** When this broker's pid file was written, as the file system records it. */
+  private pidRecordWritten(): string | undefined {
+    try {
+      return String(statSync(PID_PATH, { bigint: true }).mtimeNs);
     } catch {
       return undefined;
     }

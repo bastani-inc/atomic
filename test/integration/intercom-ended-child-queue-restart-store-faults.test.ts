@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, test, vi } from "vitest";
@@ -56,10 +56,12 @@ test(
 				writeFileSync(getBrokerPidPath(host.agentDir), "999999");
 			} else if (after === "crashed under the holder's pid") {
 				await host.kill();
-				// An older broker that got the holder's pid again (pid reuse) served in between and crashed: the pid file
-				// still names that pid, and only the socket lock generation it took tells it from the holder.
-				const lock = await acquireSocketReplacementLock(getBrokerSocketReplacementLockPath(host.agentDir));
-				lock();
+				// An older broker that got the holder's pid again (pid reuse) served in between and crashed: it wrote the
+				// pid file as every broker does as it starts, with the same pid, a moment after the holder wrote it.
+				const pidPath = getBrokerPidPath(host.agentDir);
+				const holderPid = readFileSync(pidPath, "utf8");
+				await sleep(50);
+				writeFileSync(pidPath, holderPid);
 			} else {
 				await requestShutdown(host);
 				await host.exited();
@@ -84,6 +86,36 @@ test(
 			await sleep(SETTLE_MS);
 			assert.deepEqual(continued.received, [], `${after}: what its sender was told was lost is never delivered`);
 		}
+	},
+	RESTART_TEST_TIMEOUT_MS,
+);
+
+test(
+	"a store whose holder crashed is kept when a broker that never served took the start lock since: its senders are not told it was lost (#5999)",
+	async () => {
+		const host = new Host();
+		await host.start();
+		const memory = new EndedQueueMemory();
+		const { ownerSession, childName, sender, messageId } = await heldMessage(host, "contended", memory);
+		await host.kill();
+		// A broker started, took the start lock, found a broker answering and left without serving, as one does while the
+		// holder still runs: the lock's generation moved on, and the pid file is still the one the holder wrote.
+		const lock = await acquireSocketReplacementLock(getBrokerSocketReplacementLockPath(host.agentDir));
+		lock();
+		await host.start();
+		const ownerBack = await owner(host, "contended", ownerSession);
+		const senderBack = await again(host, "contended-sender", sender, { memory });
+		await markEnded(ownerBack, childName, "stopped");
+		const continued = await resume(host, ownerBack, childName);
+		await vi.waitFor(
+			() =>
+				assert.deepEqual(
+					continued.received.map(({ message }) => message.id),
+					[messageId],
+				),
+			WAIT,
+		);
+		assert.deepEqual(senderBack.lost, [], "nothing was lost");
 	},
 	RESTART_TEST_TIMEOUT_MS,
 );
