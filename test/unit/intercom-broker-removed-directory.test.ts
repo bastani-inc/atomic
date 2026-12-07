@@ -80,8 +80,9 @@ function healthy(socket: net.Socket): Promise<void> {
 
 /**
  * Waits until the broker has handed on the lock it took to start. It does that in the background once it listens, after
- * it may already have answered a request: it writes the released generation under a staging name, renames it into place
- * and removes what it retired. The directory goes only then, as a person's removal of it comes long after a broker started.
+ * it may already have answered a request: it writes the released generation under a staging name, renames it into place,
+ * then renames its own generation aside and removes it. Handed on, the released generation is the only one left. The
+ * directory goes only then, as a person's removal of it comes long after a broker started.
  */
 async function startLockHandedOn(agentDir: string): Promise<void> {
 	const directory = join(agentDir, "intercom");
@@ -92,13 +93,13 @@ async function startLockHandedOn(agentDir: string): Promise<void> {
 				!names.some((name) => /^broker\.sock\.replace\.lock\.(staging|trash)-/.test(name)),
 				"still handing on",
 			);
-			assert.ok(
-				names.some(
-					(name) =>
-						/^broker\.sock\.replace\.lock\.gen\d+$/.test(name) &&
-						readFileSync(join(directory, name, "owner"), "utf8") === "released\n",
-				),
-				"the start lock is not handed on yet",
+			// Published and retired by two renames: until the second, the broker's own generation is still there too.
+			const generations = names.filter((name) => /^broker\.sock\.replace\.lock\.gen\d+$/.test(name));
+			assert.equal(generations.length, 1, "the start lock is not handed on yet");
+			assert.equal(
+				readFileSync(join(directory, generations[0]!, "owner"), "utf8"),
+				"released\n",
+				"not released yet",
 			);
 		},
 		{ timeout: BROKER_WAIT_MS, interval: 20 },
