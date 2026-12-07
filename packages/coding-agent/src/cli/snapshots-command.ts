@@ -241,7 +241,8 @@ Host options (only these commands take them; the same commands without \`host\` 
                         then have the helper attach it to a virtual machine (attach-disk) instead of mounting a slot:
                         no --into, and --expect is required. Atomic keeps its record of the disk as the slot named
                         by the image ID, so save it with --worktree <slot dir>/<imageId>.root. The report's
-                        "attachedDisk" says whether the helper also verified a memory snapshot ("memory").
+                        "attachedDisk" says whether the machine resumes from a memory snapshot the helper also
+                        verified ("resumesFromMemory").
 
 The other options are those of \`${APP_NAME} snapshots --help\`.
 
@@ -324,8 +325,8 @@ export const FORK_MOUNT_PATH_OPTIONS = {
 } as const satisfies Readonly<Record<string, "process" | "worktree">>;
 
 /** The line a host restore with `--attach-disk` prints about the disk it had the mount helper attach. */
-function attachedDiskText(imagePath: string | undefined, attached: { readonly memory: boolean }): string {
-	return `The mount helper attached ${imagePath ?? "the disk"} as a virtual machine's disk; ${attached.memory ? "it also verified a memory snapshot to start it from" : "it has no memory snapshot to start it from"}.`;
+function attachedDiskText(imagePath: string | undefined, attached: { readonly resumesFromMemory: boolean }): string {
+	return `The mount helper attached ${imagePath ?? "the disk"} as a virtual machine's disk; ${attached.resumesFromMemory ? "the machine resumes from a memory snapshot the helper also verified" : "the machine boots the disk, with no memory snapshot"}.`;
 }
 
 /** The commands that take the host options under `snapshots host`, and refuse them without it. */

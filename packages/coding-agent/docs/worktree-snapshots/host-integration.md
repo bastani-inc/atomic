@@ -207,7 +207,7 @@ A host that runs worktrees in virtual machines restores a generation into the di
 - The image is built as for a slot: from the generation's base and its changes, with the same `--expect`, `--expect-generation`, `--head-must-be` and `--expect-base` checks and the same refusals and exit codes. Then the helper is asked to attach it as the virtual machine's disk: `attach-disk` with the image ID, the generation and the record, and no slot. Nothing is mounted on the host, and no folder is made.
 - `--attach-disk` needs a mount helper, `--image` in its images folder and `--expect`; `--into` is a usage error.
 - Atomic keeps its record of the disk (its chain and generation) as the helper slot named by the image ID, without making or reading that slot's folder, so it needs `--mount-helper-slot-dir`. Settings are read once, where the command runs, and never from that slot's folder, so the helper checked before anything happens is the one asked to attach the disk. Save the disk with `atomic snapshots host save --worktree HELPER_SLOT_DIR/IMAGE_ID.root --image HELPER_IMAGE_DIR/IMAGE_ID.img`.
-- The report (`--json`) carries `attachedDisk: { memory }`: whether the helper also verified a memory snapshot to start the virtual machine from.
+- The report (`--json`) carries `attachedDisk: { resumesFromMemory }`: whether the helper also verified a memory snapshot of the virtual machine, so it resumes its running programs rather than booting the disk.
 
 ### Mount helper slots
 

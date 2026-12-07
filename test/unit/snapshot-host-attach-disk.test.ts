@@ -92,7 +92,7 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 		});
 		assert.equal(report.status, "restored", report.status === "conversation-only" ? report.message : "");
 		if (report.status !== "restored") throw new Error("unreachable");
-		assert.deepEqual(report.attachedDisk, { memory: false });
+		assert.deepEqual(report.attachedDisk, { resumesFromMemory: false });
 		const attaches = vm.helper.requests.filter((request) => request.op === "attach-disk");
 		assert.deepEqual(attaches, [{ op: "attach-disk", imageId: "disk-1", generation: 1, record: RECORD }]);
 		assert.ok(!vm.helper.ops.includes("attach"), vm.helper.ops.join(", "));
@@ -149,7 +149,7 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 		});
 		assert.equal(report.status, "restored");
 		if (report.status !== "restored") throw new Error("unreachable");
-		assert.deepEqual(report.attachedDisk, { memory: true });
+		assert.deepEqual(report.attachedDisk, { resumesFromMemory: true });
 	});
 
 	test("a save of the attached disk names the same record, as the slot named by the image's ID", async () => {

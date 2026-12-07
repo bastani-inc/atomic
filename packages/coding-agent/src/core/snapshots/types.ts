@@ -677,7 +677,7 @@ export type SnapshotRestoreReport =
 			readonly omitted: readonly SnapshotOmission[];
 			readonly notPreserved: readonly SnapshotNotPreserved[];
 			/** A host restore with `--attach-disk`: what the mount helper answered when it attached the disk. */
-			readonly attachedDisk?: { readonly memory: boolean };
+			readonly attachedDisk?: { readonly resumesFromMemory: boolean };
 	  }
 	| {
 			readonly status: "current";
@@ -691,7 +691,7 @@ export type SnapshotRestoreReport =
 			 */
 			readonly mountedAgain?: { readonly unsavedChanges: boolean };
 			/** A host restore with `--attach-disk`: what the mount helper answered when it attached the disk. */
-			readonly attachedDisk?: { readonly memory: boolean };
+			readonly attachedDisk?: { readonly resumesFromMemory: boolean };
 	  }
 	| {
 			readonly status: "none";

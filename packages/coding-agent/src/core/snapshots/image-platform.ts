@@ -967,8 +967,11 @@ export interface MountHelperControllerOptions {
 
 /** What a mount helper answered to `attach-disk`. */
 export interface MountHelperAttachedDisk {
-	/** Whether the helper also verified a memory snapshot it can start the disk's virtual machine from. */
-	readonly memory: boolean;
+	/**
+	 * Whether the helper also verified a memory snapshot of the disk's virtual machine, so the machine resumes its
+	 * running programs from it rather than booting the disk (the helper's `"memory"` answer).
+	 */
+	readonly resumesFromMemory: boolean;
 }
 
 /**
@@ -1009,7 +1012,7 @@ export async function attachMountHelperDisk(
 			retryable: false,
 		});
 	}
-	return { memory: data.memory };
+	return { resumesFromMemory: data.memory };
 }
 
 /**
