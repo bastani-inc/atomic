@@ -183,7 +183,20 @@ A host re-restoring the head into a worktree it already holds passes `--force` (
 
 A usage mistake exits `2`. With `--json-events` alone it prints one line on stderr, with `--json` alone a JSON error on stdout, and with both one `{"type":"result","error":{"code":"usage",...}}` line on stdout.
 
-A failure exits `1`, and with `--json` (or in the `--json-events` result line) prints `{"error": {"code", "message", "retryable", ...}}`. When the mount helper refused the request, the error also has `helperCode`, the helper's own code, such as `save-too-large`: `code` is Atomic's code for it, which is `io` for a helper code Atomic doesn't know. See [`SnapshotError` codes](/worktree-snapshots/reference#errors).
+A failure exits `1`. With `--json`, or in the `--json-events` result line, the command prints the error as JSON. When the mount helper refuses the request, the error also has `helperCode`, the helper's own code, beside `code`, Atomic's code for it. Atomic's code is `io` for a helper code it doesn't know. For example, for a helper that refuses with `save-too-large`:
+
+```json
+{
+  "error": {
+    "code": "io",
+    "message": "The save is over the document's 2 GiB limit.",
+    "retryable": false,
+    "helperCode": "save-too-large"
+  }
+}
+```
+
+Without `--json`, the command prints only Atomic's code and the helper's message. See [`SnapshotError` codes](/worktree-snapshots/reference#errors).
 
 ### Scan a save for secrets
 

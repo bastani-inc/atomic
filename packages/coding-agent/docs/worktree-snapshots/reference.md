@@ -256,7 +256,7 @@ The following table lists every snapshot command and streamed event in RPC mode:
 
 Every snapshot failure throws or returns a `SnapshotError` with a stable `code`, plain `message`, and `retryable` boolean.
 
-When a mount helper refused a request, the error also has `helperCode`: the code the helper answered with, exactly as it sent it, such as `save-too-large` or `other-document`. Atomic maps the helper codes it knows onto its own codes in the table below, and any other onto `io`. `helperCode` keeps the helper's code either way, so a host can tell its helper's refusals apart. It's absent when the error didn't come from a helper's refusal, or when the helper sent no code or one that isn't lowercase letters, digits, and dashes, at most 64.
+When a mount helper refuses a request, the error also has `helperCode`: the code the helper answers with, exactly as it sends it, such as `save-too-large` or `other-document`. Atomic maps the helper codes it knows onto its own codes in the table below, and any other onto `io`. `helperCode` keeps the helper's code either way, so a host can tell its helper's refusals apart. It's absent when the error didn't come from a helper's refusal, or when the helper sent no code or one that isn't lowercase letters, digits, and dashes, at most 64.
 
 The following table lists every `SnapshotError` code:
 
