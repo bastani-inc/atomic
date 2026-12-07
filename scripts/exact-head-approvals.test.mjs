@@ -392,9 +392,25 @@ test("readEventFile and appendStepSummary refuse symlinks, traversal, relative p
 		if (process.platform !== "win32") {
 			const fifoPath = join(dir, "named-pipe");
 			const mkfifo = spawnSync("mkfifo", [fifoPath], { encoding: "utf8" });
-			if (mkfifo.status === 0) {
-				assert.throws(() => readEventFile(fifoPath), /regular file/u);
-				assert.throws(() => appendStepSummary(fifoPath, "forged"), /regular file/u);
+			assert.equal(mkfifo.status, 0, `mkfifo failed: ${mkfifo.stderr}`);
+			const moduleUrl = new URL("./exact-head-approvals.mjs", import.meta.url).href;
+			for (const [label, snippet] of [
+				[
+					"readEventFile",
+					`import { readEventFile } from ${JSON.stringify(moduleUrl)}; readEventFile(${JSON.stringify(fifoPath)});`,
+				],
+				[
+					"appendStepSummary",
+					`import { appendStepSummary } from ${JSON.stringify(moduleUrl)}; appendStepSummary(${JSON.stringify(fifoPath)}, "forged");`,
+				],
+			]) {
+				const probe = spawnSync(process.execPath, ["--input-type=module", "-e", snippet], {
+					encoding: "utf8",
+					timeout: 5_000,
+				});
+				assert.equal(probe.signal, null, `${label} on FIFO timed out or was killed (${probe.signal})`);
+				assert.notEqual(probe.status, 0, `${label} on FIFO should fail`);
+				assert.match(probe.stderr, /regular file/u, `${label} on FIFO should report regular-file error`);
 			}
 		}
 
