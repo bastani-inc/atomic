@@ -38,7 +38,6 @@ import {
 	reasonOf,
 	runCleanups,
 	sendAndSettle,
-	settleFileIo,
 	startConnectionTracking,
 	stopConnectionTracking,
 	waitFor,
@@ -1516,17 +1515,61 @@ test("re-entrant local-to-remote fallback enables progress reporting and queued 
 	});
 	const m1 = message({ content: { text: "reentrant-m1" } });
 	const m2 = message({ content: { text: "queued-m2" } });
-	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], shouldAdvanceTime: true });
+	// Keep fake time frozen during real SQLite handover setup so LOCAL_RETRY_LOOKUP_BOUND_MS (300 ms)
+	// cannot expire while a!.leave / b!.connect run under Windows I/O load; the loop below drives fake time via advance().
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
 	const now = performance.now.bind(performance);
 	const basePerf = now();
 	const baseDate = Date.now();
 	const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => basePerf + (Date.now() - baseDate));
+	const pollRealTime = (check: () => boolean | Promise<boolean>) =>
+		new Promise<void>((resolve, reject) => {
+			const started = now();
+			let checking = false;
+			const timer = setInterval(() => {
+				if (checking) return;
+				checking = true;
+				void Promise.resolve()
+					.then(check)
+					.then(
+						(done) => {
+							if (done) {
+								clearInterval(timer);
+								resolve();
+							} else if (now() - started > CROSS_NODE_WAIT_MS) {
+								clearInterval(timer);
+								reject(new Error("timed out waiting for handover setup"));
+							}
+						},
+						(error) => {
+							clearInterval(timer);
+							reject(error);
+						},
+					)
+					.finally(() => {
+						checking = false;
+					});
+			}, 10);
+		});
 	try {
 		// m1 starts as localTarget = recipientA; while its outbox lookup runs, recipient moves to broker b.
+		// Poll with unfaked setInterval (not vi.waitFor, which advances fake timers) so LOCAL_RETRY_LOOKUP_BOUND_MS
+		// (300 ms) cannot expire before recipientB's presence lease is live.
 		a!.send(sender, "target", m1);
-		await settleFileIo();
+		await pollRealTime(() => blockFirstRead !== undefined);
 		a!.leave(recipientA);
+		await pollRealTime(
+			async () =>
+				!(await leases.listLive("presence", 30_000)).some(
+					(lease) => lease.subject.kind === "presence" && lease.subject.session.id === recipientA.info.id,
+				),
+		);
 		const recipientB = await b!.connect("target", { returnAddress: "stable-target" });
+		await pollRealTime(async () =>
+			(await leases.listLive("presence", 30_000)).some(
+				(lease) => lease.subject.kind === "presence" && lease.subject.session.id === recipientB.info.id,
+			),
+		);
 		slowStep = true;
 		// Release m1's local lookup so commitLocalNotFound re-enters remote routing on slow DB,
 		// and concurrently send m2 directly to remote target so m2 queues in SendOrderGate.waitForEarlier behind m1.
