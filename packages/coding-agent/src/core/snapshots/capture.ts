@@ -100,6 +100,7 @@ import {
 	type BackingFileStatStamp,
 	type BuiltInCheckpointContext,
 	backingFileUnchanged,
+	builtInWorktreeMountState,
 	cloneImageReflinkOrCopy,
 	closeMountHelperDescriptor,
 	completeWindowsMountCwdRestore,
@@ -2550,33 +2551,64 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 			reason: "unverified",
 			message: WORKTREE_UNMOUNTED_SINCE_SAVE,
 		};
+		const mountUnknown: SnapshotOmission = {
+			reason: "unverified",
+			message:
+				"Atomic couldn't tell whether this worktree's image is mounted, so it can't tell whether its files changed since the last save or restore.",
+		};
+		const noMountedBaseline: SnapshotOmission = {
+			reason: "unverified",
+			message:
+				"Atomic has no checkpoint copy or recorded file listing for this mounted worktree, so it can't tell whether its files changed since the last save or restore.",
+		};
 		/**
-		 * Whether the worktree holds what `marker` recorded. With the built-in Linux mount and a copy of the image kept
-		 * for the marker's generation, the image's extent maps against that copy decide while mounted (see
-		 * checkpoint-clone.ts). Otherwise: its backing image is untouched since, or (when still mounted and the image
-		 * file moved, or when the marker recorded no stamp) its files match the listing it recorded. When the worktree
-		 * was saved/set up while mounted and is now unmounted with the same backing image file whose stamp moved,
-		 * Atomic cannot distinguish unmount bookkeeping from unsaved edits and reports `"unmounted-after-mounted-save"`.
+		 * Whether the worktree holds what `marker` recorded. With Atomic's own mount: a tri-state probe
+		 * (`builtInWorktreeMountState`) keeps lookup failures separate from confirmed detachment. While mounted, Linux
+		 * checks the verified checkpoint clone first (see checkpoint-clone.ts), then every platform compares the mounted
+		 * files against the recorded listing and reports `"no-baseline"` (unverified) if neither is usable — never
+		 * trusting an unsynced backing-file timestamp while mounted. Only when confirmed detached (or for an SDK
+		 * `mountController`) does an untouched backing image stamp prove unchanged; when a worktree saved/set up while
+		 * mounted is now confirmed detached with the same backing image file whose stamp moved, Atomic reports
+		 * `"unmounted-after-mounted-save"`.
 		 */
 		const checkWorktreeState = async (
 			marker: WorktreeChainMarker,
-		): Promise<"unchanged" | "changed" | "unmounted-after-mounted-save"> => {
+		): Promise<"unchanged" | "changed" | "unmounted-after-mounted-save" | "mount-unknown" | "no-baseline"> => {
 			const controller = resolveMountController({
 				mountController: options.snapshots?.mountController,
 				mountHelper: config.mountHelper,
 			});
 			const hasIsMounted = typeof controller.isMounted === "function";
-			const mounted = hasIsMounted ? await controller.isMounted!(mountPoint).catch(() => undefined) : undefined;
-			if (mounted === true && options.snapshots?.mountController === undefined && config.mountHelper === undefined) {
-				const byCheckpoint = await mountedImageUnchangedSinceCheckpoint({
-					stateDir,
-					imagePath: marker.imagePath,
-					mountPoint,
-					format: marker.imageFormat,
-					head: marker,
-					signal: options.signal,
-				});
-				if (byCheckpoint !== undefined) return byCheckpoint ? "unchanged" : "changed";
+			const usesBuiltIn = options.snapshots?.mountController === undefined && config.mountHelper === undefined;
+			let mounted: boolean | undefined;
+			if (usesBuiltIn) {
+				const state = await builtInWorktreeMountState(mountPoint, controller, options.signal);
+				if (state === "unknown") return "mount-unknown";
+				if (state === "mounted") {
+					if (process.platform === "linux" && marker.imageFormat === "xfs-raw") {
+						const byCheckpoint = await mountedImageUnchangedSinceCheckpoint({
+							stateDir,
+							imagePath: marker.imagePath,
+							mountPoint,
+							format: marker.imageFormat,
+							head: marker,
+							signal: options.signal,
+						});
+						if (byCheckpoint !== undefined) return byCheckpoint ? "unchanged" : "changed";
+					}
+					const recorded = recordedListingOf(marker);
+					if (recorded === undefined) return "no-baseline";
+					return (await worktreeMatchesRecordedListing(mountPoint, recorded, {
+						isMounted: (mp) =>
+							builtInWorktreeMountState(mp, controller, options.signal).then((s) => s === "mounted"),
+						signal: options.signal,
+					}))
+						? "unchanged"
+						: "changed";
+				}
+				mounted = false;
+			} else {
+				mounted = hasIsMounted ? await controller.isMounted!(mountPoint).catch(() => undefined) : undefined;
 			}
 			// A marker that recorded no image stamp proves nothing by itself: only a matching listing says unchanged.
 			const liveStamp: BackingFileStatStamp | undefined = await readBackingFileStamp(marker.imagePath).catch(
@@ -2649,15 +2681,22 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 							changedCount: 0,
 						};
 					}
-					if ((await checkWorktreeState(localMarker)) !== "unchanged") {
+					const gen0State = await checkWorktreeState(localMarker);
+					if (gen0State !== "unchanged") {
+						const omission =
+							gen0State === "mount-unknown"
+								? mountUnknown
+								: gen0State === "no-baseline"
+									? noMountedBaseline
+									: undefined;
 						return {
 							saved: false,
 							snapshotId: null,
 							chain,
 							baseId: localMarker.baseId,
-							omitted: [],
-							changedPaths: [localMarker.imagePath],
-							changedCount: 1,
+							omitted: omission ? [omission] : [],
+							changedPaths: omission ? [] : [localMarker.imagePath],
+							changedCount: omission ? 0 : 1,
 						};
 					}
 					return {
@@ -2742,14 +2781,20 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 						...(headSummary ? { head: headSummary } : {}),
 					};
 				}
-				if (state === "unmounted-after-mounted-save") {
+				if (state === "unmounted-after-mounted-save" || state === "mount-unknown" || state === "no-baseline") {
+					const omission =
+						state === "mount-unknown"
+							? mountUnknown
+							: state === "no-baseline"
+								? noMountedBaseline
+								: unmountedSinceSave;
 					return {
 						saved: false,
 						snapshotId: headState.head.snapshotId,
 						chain,
 						baseId: effectiveMarker.baseId,
 						...(headSummary ? { head: headSummary } : {}),
-						omitted: [unmountedSinceSave],
+						omitted: [omission],
 						changedPaths: [],
 						changedCount: 0,
 						...(headManifestError ? { error: headManifestError } : {}),

@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import {
 	attachImageReadOnly,
+	builtInWorktreeMountState,
 	holderName,
 	readWindowsAttachment,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
@@ -232,6 +233,40 @@ posixDescribe("what the Windows controller says is attached and mounted, from Po
 			`${prefix}: Get-Partition : Access is denied.`,
 		);
 		assert.equal((await rejection(controller.mountedImagePath!(folder))).message, `${prefix}: PowerShell exited 5`);
+	});
+
+	test("builtInWorktreeMountState resolves a parent alias before querying PowerShell, preserves leaf, and reports unknown on unresolved parent or PowerShell failure", async () => {
+		const w = world();
+		const realParent = join(w.dir, "real-parent");
+		const aliasParent = join(w.dir, "alias-parent");
+		mkdirSync(realParent);
+		symlinkSync(realParent, aliasParent, "dir");
+		const volumeTarget = join(w.dir, "volume");
+		mkdirSync(volumeTarget);
+		const canonicalFolder = join(realParent, "mounted");
+		symlinkSync(volumeTarget, canonicalFolder, "dir");
+		const aliasedFolder = join(aliasParent, "mounted");
+
+		const controller = createDefaultMountController("win32");
+
+		// 1. Reached through a parent alias: PowerShell must receive the canonical parent + leaf spelling and return "mounted".
+		fakes.queue("powershell.exe", [{ code: 0, stdout: `${w.imagePath}\n` }]);
+		assert.equal(await builtInWorktreeMountState(aliasedFolder, controller), "mounted");
+		const psCalls = fakes.callsTo("powershell.exe");
+		assert.equal(psCalls.length, 1);
+		assert.ok(
+			psCalls[0]!.join(" ").includes(canonicalFolder),
+			`expected PowerShell query to use canonical parent spelling "${canonicalFolder}", got: ${psCalls[0]!.join(" ")}`,
+		);
+
+		// 2. PowerShell failure (exit 5) returns "unknown", never "detached".
+		fakes.queue("powershell.exe", [{ code: 5, stdout: "UNKNOWN\tThe RPC server is unavailable.\n" }]);
+		assert.equal(await builtInWorktreeMountState(aliasedFolder, controller), "unknown");
+
+		// 3. Unresolvable parent returns "unknown" without claiming detached or calling PowerShell.
+		fakes.clearCalls();
+		assert.equal(await builtInWorktreeMountState(join(w.dir, "missing-parent", "mounted"), controller), "unknown");
+		assert.equal(fakes.callsTo("powershell.exe").length, 0);
 	});
 });
 

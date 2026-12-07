@@ -2497,7 +2497,7 @@ async function getLinuxMountedBackingImage(mountPoint: string): Promise<string |
 			const sep = line.indexOf(" - ");
 			if (sep < 0) continue;
 			const left = line.slice(0, sep).split(" ");
-			const mp = left[4]?.replace(/\\040/gu, " ");
+			const mp = left[4] === undefined ? undefined : mountInfoPath(left[4]);
 			if (mp !== target) continue;
 			const right = line.slice(sep + 3).split(" ");
 			matchedSource = right[1];
@@ -2523,6 +2523,107 @@ async function getLinuxMountedBackingImage(mountPoint: string): Promise<string |
 
 async function isLinuxMountPointMounted(mountPoint: string): Promise<boolean> {
 	return (await getLinuxMountedBackingImage(mountPoint)) !== undefined;
+}
+
+/** Tri-state mount status of a worktree folder for Atomic's built-in mount controllers: never conflates lookup failure with detached. */
+export type BuiltInMountState = "mounted" | "detached" | "unknown";
+
+function stripWindowsDevicePrefix(path: string): string {
+	if (path.startsWith("\\\\?\\UNC\\")) return `\\\\${path.slice(8)}`;
+	return path.startsWith("\\\\?\\") ? path.slice(4) : path;
+}
+
+/**
+ * Resolves `mountPoint` to its canonical POSIX path for mount-table lookup.
+ * Returns `resolved: true` only when `realpath(mountPoint)` succeeded or every component below a canonical existing
+ * ancestor is confirmed `ENOENT` by `lstat` (never a dangling symlink or `EACCES`/`EIO`/`ELOOP` failure). When
+ * `resolved` is `false`, a missing mount-table entry must be treated as `"unknown"`, never `"detached"`.
+ */
+async function resolvePosixMountLookupTarget(
+	mountPoint: string,
+): Promise<{ readonly target: string; readonly resolved: boolean; readonly reason?: string }> {
+	const abs = resolve(mountPoint);
+	try {
+		return { target: await realpath(abs), resolved: true };
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException | undefined)?.code;
+		const reason = error instanceof Error ? error.message : String(error);
+		if (code !== "ENOENT") return { target: abs, resolved: false, reason };
+		// Confirm the leaf itself is genuinely missing (not a dangling symlink) and resolve its nearest existing ancestor.
+		const missing: string[] = [];
+		let cur = abs;
+		for (;;) {
+			let curExists = false;
+			try {
+				await lstat(cur);
+				curExists = true;
+			} catch (lstatErr) {
+				const lstatCode = (lstatErr as NodeJS.ErrnoException | undefined)?.code;
+				if (lstatCode !== "ENOENT") {
+					return {
+						target: abs,
+						resolved: false,
+						reason: lstatErr instanceof Error ? lstatErr.message : String(lstatErr),
+					};
+				}
+			}
+			if (curExists) {
+				// `cur` exists: if it is the original leaf, it is a dangling symlink (lstat succeeded while realpath failed).
+				// If it is an ancestor, `realpath(cur)` must succeed: any failure (including ENOENT on a dangling-symlink
+				// ancestor or transient race) stays unresolved (`resolved: false`).
+				if (missing.length === 0) return { target: abs, resolved: false, reason };
+				try {
+					const canonicalAncestor = await realpath(cur);
+					return { target: join(canonicalAncestor, ...missing), resolved: true };
+				} catch (ancestorErr) {
+					return {
+						target: abs,
+						resolved: false,
+						reason: ancestorErr instanceof Error ? ancestorErr.message : String(ancestorErr),
+					};
+				}
+			}
+			const parent = dirname(cur);
+			if (parent === cur) return { target: abs, resolved: false, reason };
+			missing.unshift(basename(cur));
+			cur = parent;
+		}
+	}
+}
+
+/**
+ * Resolves the parent folder of a Windows mount point through junctions/symlinks while preserving the leaf name
+ * (which on Windows is the volume mount point itself). Returns `resolved: false` if the parent cannot be resolved.
+ */
+async function resolveWindowsMountLookupTarget(
+	mountPoint: string,
+): Promise<{ readonly target: string; readonly resolved: boolean }> {
+	const abs = resolve(stripWindowsDevicePrefix(mountPoint).replace(/(?<=[^:\\/])[\\/]+$/u, ""));
+	const parent = dirname(abs);
+	if (parent === abs) return { target: abs, resolved: true };
+	try {
+		const canonicalParent = stripWindowsDevicePrefix(await realpath(parent));
+		return { target: join(canonicalParent, basename(abs)), resolved: true };
+	} catch {
+		return { target: abs, resolved: false };
+	}
+}
+
+async function readLinuxWorktreeMountState(mountPoint: string): Promise<BuiltInMountState> {
+	const { target, resolved } = await resolvePosixMountLookupTarget(mountPoint);
+	try {
+		const mountInfo = await readFile("/proc/self/mountinfo", "utf8");
+		for (const line of mountInfo.split("\n")) {
+			if (!line) continue;
+			const sep = line.indexOf(" - ");
+			if (sep < 0) continue;
+			const left = line.slice(0, sep).split(" ");
+			if (left[4] !== undefined && mountInfoPath(left[4]) === target) return "mounted";
+		}
+		return resolved ? "detached" : "unknown";
+	} catch {
+		return "unknown";
+	}
 }
 
 /** The backing file of the loop device whose device number is `dev` (an `st_dev`), or `undefined` for any other device. */
@@ -7024,6 +7125,8 @@ const windowsMountReceipts = new WeakMap<SnapshotMountContext, WindowsMountAttem
 const deferredCwdRestoreContexts = new WeakSet<SnapshotMountContext>();
 const windowsDeferredMountCwd = new WeakMap<SnapshotMountContext, string>();
 const ownWindowsControllers = new WeakSet<SnapshotMountController>();
+const ownLinuxControllers = new WeakSet<SnapshotMountController>();
+const ownMacOsControllers = new WeakSet<SnapshotMountController>();
 
 /** True only for a controller returned by {@link createDefaultMountController} on Windows. */
 export function isBuiltInWindowsController(controller: SnapshotMountController): boolean {
@@ -7710,13 +7813,78 @@ function macOsUnreadableError(
 	return new SnapshotError({ code: "io", message, retryable: false });
 }
 
-async function macOsFolderShows(mountPoint: string, signal?: AbortSignal): Promise<MacOsFolderShows> {
-	let target: string;
-	try {
-		target = await realpath(mountPoint);
-	} catch {
-		target = resolve(mountPoint);
+function macOsFoldedKey(path: string): string {
+	return path.normalize("NFD").toUpperCase();
+}
+
+/**
+ * Matches one line of macOS `mount` output (`<device> on <mountpoint> (<options>)`) against exact `target` without a
+ * greedy regex, rejecting carriage returns and handling mount paths containing `" on "` or `" ("`.
+ */
+function matchMacOsMountLineExact(line: string, target: string): string | undefined {
+	if (line.includes("\r")) return undefined;
+	const optsStart = line.lastIndexOf(" (");
+	if (optsStart <= 0 || !line.endsWith(")")) return undefined;
+	const head = line.slice(0, optsStart);
+	const suffix = ` on ${target}`;
+	if (!head.endsWith(suffix) || head.length <= suffix.length) return undefined;
+	return head.slice(0, head.length - suffix.length);
+}
+
+/**
+ * Extracts a case/NFD-similar `(device, mountPoint)` candidate from a macOS `mount` line for filesystem-identity
+ * verification when no exact match was found.
+ */
+function matchMacOsMountLineSimilar(
+	line: string,
+	normalizedTarget: string,
+): { readonly volume: string; readonly mountPoint: string } | undefined {
+	if (line.includes("\r")) return undefined;
+	const optsStart = line.lastIndexOf(" (");
+	if (optsStart <= 0 || !line.endsWith(")")) return undefined;
+	const head = line.slice(0, optsStart);
+	const suffix = ` ON ${normalizedTarget}`;
+	const normalizedHead = macOsFoldedKey(head);
+	if (!normalizedHead.endsWith(suffix) || normalizedHead.length <= suffix.length) return undefined;
+	for (let pos = head.indexOf(" on "); pos > 0; pos = head.indexOf(" on ", pos + 1)) {
+		const candidateMp = head.slice(pos + 4);
+		if (macOsFoldedKey(candidateMp) === normalizedTarget) {
+			return { volume: head.slice(0, pos), mountPoint: candidateMp };
+		}
 	}
+	return undefined;
+}
+
+/**
+ * Whether `candidate` and `target` are proven by the filesystem to be the exact same non-symlink directory (`dev` + `ino`).
+ * Returns `"same"`, `"different"`, or `"unknown"` when either path cannot be verified cleanly.
+ */
+async function sameMacOsMountDirectory(candidate: string, target: string): Promise<"same" | "different" | "unknown"> {
+	try {
+		const [candStat, targetStat] = await Promise.all([
+			lstat(candidate, { bigint: true }),
+			lstat(target, { bigint: true }),
+		]);
+		return candStat.isDirectory() &&
+			targetStat.isDirectory() &&
+			candStat.dev === targetStat.dev &&
+			candStat.ino === targetStat.ino
+			? "same"
+			: "different";
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException | undefined)?.code;
+		return code === "ENOENT" ? "different" : "unknown";
+	}
+}
+
+async function macOsFolderShows(mountPoint: string, signal?: AbortSignal): Promise<MacOsFolderShows> {
+	const { target, resolved, reason: resolveReason } = await resolvePosixMountLookupTarget(mountPoint);
+	const normalizedTarget = macOsFoldedKey(target);
+	const similarHdiutilCandidates: {
+		readonly mp: string;
+		readonly image: string;
+		readonly blockProcess: number | undefined;
+	}[] = [];
 	try {
 		const info = await runCommandAsync("hdiutil", ["info"], signal ? { signal } : {});
 		if (info.exitCode === 0) {
@@ -7745,19 +7913,47 @@ async function macOsFolderShows(mountPoint: string, signal?: AbortSignal): Promi
 				}
 				const cols = line.split("\t");
 				const mp = cols[cols.length - 1]?.trim();
-				if (mp && mp === target && currentImagePath) {
-					const image = currentImagePath;
-					const volume = await realpath(image).catch(() => resolve(image));
-					const unreadable = macOsImageServerGone(blockProcess) ?? (await macOsUnreadableRoot(target));
+				if (mp && currentImagePath) {
+					if (mp === target) {
+						const image = currentImagePath;
+						const volume = await realpath(image).catch(() => resolve(image));
+						const unreadable = macOsImageServerGone(blockProcess) ?? (await macOsUnreadableRoot(target));
+						return unreadable
+							? {
+									kind: "unreadable",
+									volume,
+									// Only a hint for the message: failing to find it never changes what the folder shows.
+									...(await macOsWorktreeChain(image, target).catch(() => ({}))),
+									...unreadable,
+								}
+							: { kind: "volume", volume };
+					}
+					if (macOsFoldedKey(mp) === normalizedTarget) {
+						similarHdiutilCandidates.push({ mp, image: currentImagePath, blockProcess });
+					}
+				}
+			}
+			// Only after checking all exact rows: check any case/NFD-similar row by filesystem directory identity
+			// so distinct `work` and `WORK` folders on case-sensitive APFS are never conflated.
+			for (const cand of similarHdiutilCandidates) {
+				const relation = await sameMacOsMountDirectory(cand.mp, target);
+				if (relation === "same") {
+					const volume = await realpath(cand.image).catch(() => resolve(cand.image));
+					const unreadable = macOsImageServerGone(cand.blockProcess) ?? (await macOsUnreadableRoot(target));
 					return unreadable
 						? {
 								kind: "unreadable",
 								volume,
-								// Only a hint for the message: failing to find it never changes what the folder shows.
-								...(await macOsWorktreeChain(image, target).catch(() => ({}))),
+								...(await macOsWorktreeChain(cand.image, target).catch(() => ({}))),
 								...unreadable,
 							}
 						: { kind: "volume", volume };
+				}
+				if (relation === "unknown") {
+					return {
+						kind: "unknown",
+						reason: `cannot confirm whether "${cand.mp}" and "${target}" are the same folder`,
+					};
 				}
 			}
 		}
@@ -7773,9 +7969,25 @@ async function macOsFolderShows(mountPoint: string, signal?: AbortSignal): Promi
 		return { kind: "unknown", reason: error instanceof Error ? error.message : String(error) };
 	}
 	if (res.exitCode !== 0) return { kind: "unknown", reason: res.stderr.trim() || `mount exited ${res.exitCode}` };
+	const similarMountCandidates: { readonly volume: string; readonly mountPoint: string }[] = [];
 	for (const line of res.stdout.split("\n")) {
-		const match = line.match(/^(.+) on (.+) \(/u);
-		if (match?.[2] === target) return { kind: "volume", volume: match[1]! };
+		const exactVolume = matchMacOsMountLineExact(line, target);
+		if (exactVolume !== undefined) return { kind: "volume", volume: exactVolume };
+		const similar = matchMacOsMountLineSimilar(line, normalizedTarget);
+		if (similar !== undefined) similarMountCandidates.push(similar);
+	}
+	for (const cand of similarMountCandidates) {
+		const relation = await sameMacOsMountDirectory(cand.mountPoint, target);
+		if (relation === "same") return { kind: "volume", volume: cand.volume };
+		if (relation === "unknown") {
+			return {
+				kind: "unknown",
+				reason: `cannot confirm whether "${cand.mountPoint}" and "${target}" are the same folder`,
+			};
+		}
+	}
+	if (!resolved) {
+		return { kind: "unknown", reason: resolveReason ?? `cannot resolve canonical path for "${mountPoint}"` };
 	}
 	return { kind: "nothing" };
 }
@@ -8547,6 +8759,8 @@ export function createDefaultMountController(os: NodeJS.Platform = process.platf
 	if (controller !== undefined) {
 		ownControllers.add(controller);
 		if (os === "win32") ownWindowsControllers.add(controller);
+		else if (os === "linux") ownLinuxControllers.add(controller);
+		else if (os === "darwin") ownMacOsControllers.add(controller);
 		return controller;
 	}
 	throw new SnapshotError({
@@ -8554,6 +8768,49 @@ export function createDefaultMountController(os: NodeJS.Platform = process.platf
 		message: `No disk-image mount controller available for platform "${os}".`,
 		retryable: false,
 	});
+}
+
+/**
+ * Whether `mountPoint` is confirmed mounted, confirmed detached, or unknown on Atomic's built-in mount controller.
+ * Unlike `isMounted` (which maps Linux `/proc/self/mountinfo` read errors and macOS `mount` fallback failures to
+ * `false`), this preserves `"unknown"` separately so callers never treat a failed probe as confirmed detached.
+ */
+export async function builtInWorktreeMountState(
+	mountPoint: string,
+	controller: SnapshotMountController,
+	signal?: AbortSignal,
+): Promise<BuiltInMountState> {
+	if (ownControllers.has(controller)) {
+		if (ownWindowsControllers.has(controller)) {
+			const { target, resolved } = await resolveWindowsMountLookupTarget(mountPoint);
+			if (!resolved) return "unknown";
+			try {
+				return (await controller.isMounted!(target)) ? "mounted" : "detached";
+			} catch {
+				return "unknown";
+			}
+		}
+		if (ownMacOsControllers.has(controller)) {
+			try {
+				const shows = await macOsFolderShows(mountPoint, signal);
+				if (shows.kind === "volume") return "mounted";
+				if (shows.kind === "nothing") return "detached";
+				return "unknown";
+			} catch (error) {
+				if (signal?.aborted) throw error;
+				return "unknown";
+			}
+		}
+		if (ownLinuxControllers.has(controller)) {
+			return await readLinuxWorktreeMountState(mountPoint);
+		}
+	}
+	if (typeof controller.isMounted !== "function") return "unknown";
+	try {
+		return (await controller.isMounted(mountPoint)) ? "mounted" : "detached";
+	} catch {
+		return "unknown";
+	}
 }
 
 /** The mount helper folders a resolved configuration names. */
