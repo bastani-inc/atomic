@@ -327,6 +327,7 @@ describe("splitting a bdiff into fixed buckets", () => {
 			assert.equal(m.chunk.dataBytes, stored.byteLength);
 			assert.equal(m.chunk.dataSha256, sha256(stored));
 			assert.equal(m.chunk.dataKey, dataObjectKey(m.chunk.dataSha256));
+			assert.equal(m.filePath, join(tempDir, `chunk-${m.chunk.bucket}-${m.chunk.dataSha256.slice(0, 16)}.bin`));
 			assert.deepEqual(zstdDecompressSync(stored), expectedRaw[i]);
 			assert.equal(m.chunk.rawSha256, sha256(expectedRaw[i]!));
 			if (process.platform !== "win32") assert.equal(statSync(m.filePath!).mode & 0o777, 0o600);

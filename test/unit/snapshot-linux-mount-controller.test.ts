@@ -30,6 +30,7 @@ import {
 	loopBackingFile,
 	persistWorktreeWriteError,
 	readBackingFileStamp,
+	syncLinuxWorktree,
 	withQuiescedImage,
 	worktreeWriteErrorDirs,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
@@ -1492,6 +1493,36 @@ describe.skipIf(process.platform !== "linux")("keeping a worktree's write errors
 		assert.equal(readdirSync(records).length, 1, "the record is left alone");
 	});
 
+	test("leaves an unreadable write-error record file untouched when no valid record is read", async () => {
+		const dir = makeTempDir();
+		const imagePath = join(dir, "worktree.img");
+		const records = join(dir, "records");
+		const record = { version: 1 as const, mountId: "377", at: "2026-12-05T00:00:00Z", detail: "EIO" };
+		assert.equal(await persistWorktreeWriteError(imagePath, record, [records]), true);
+		const [name] = readdirSync(records);
+		writeFileSync(join(records, name!), "not-json\n");
+
+		await assertNoWorktreeWriteErrorSinceMount(imagePath, join(dir, "wt"), [records]);
+
+		assert.equal(existsSync(join(records, name!)), true, "no valid record means no clear sweep runs");
+	});
+
+	test("syncLinuxWorktree returns false off Linux and when sync can't be started", async () => {
+		const worktree = mountedWorktree();
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+		try {
+			assert.equal(await syncLinuxWorktree(context(worktree)), false);
+		} finally {
+			Object.defineProperty(process, "platform", platform);
+		}
+
+		writeFileSync(join(fakes.dir, "sync"), "#!/nonexistent/atomic-test-interp\n", { mode: 0o755 });
+		await withOnlyFakesOnPath(async () => {
+			assert.equal(await syncLinuxWorktree(context(worktree)), false);
+		});
+	});
+
 	test("keeps no record through a link in place of its folder", async () => {
 		const dir = makeTempDir();
 		const elsewhere = join(dir, "elsewhere");
@@ -1667,6 +1698,19 @@ describe.skipIf(process.platform !== "linux")(
 				writeFileSync(join(fakes.dir, "sudo"), fakeSudo, { mode: 0o755 });
 				assert.equal((await rejection(controller.unmount(context(worktree)))).message, refusal.message);
 			});
+			assert.deepEqual(fakes.callsTo("umount"), []);
+		});
+
+		test("a sudo that can't be started is refused and remembered until Atomic restarts", async () => {
+			const worktree = mountedWorktree();
+			const controller = await freshController();
+			const fakeSudo = readFileSync(join(fakes.dir, "sudo"));
+			writeFileSync(join(fakes.dir, "sudo"), "#!/nonexistent/atomic-test-interp\n", { mode: 0o755 });
+			const refusal = await rejection(controller.unmount(context(worktree)));
+			assert.equal(refusal.code, "privileges");
+
+			writeFileSync(join(fakes.dir, "sudo"), fakeSudo, { mode: 0o755 });
+			assert.equal((await rejection(controller.unmount(context(worktree)))).message, refusal.message);
 			assert.deepEqual(fakes.callsTo("umount"), []);
 		});
 	},

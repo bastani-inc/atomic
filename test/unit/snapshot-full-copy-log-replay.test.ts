@@ -62,6 +62,7 @@ async function busyWorktree(format: WorktreeImageFormat, checks: boolean) {
 	};
 	writeFileSync(context.imagePath, "image");
 	truncateSync(context.imagePath, 1024 * 1024);
+	const checked: (string | undefined)[] = [];
 	const controller: SnapshotMountController = {
 		async mount() {},
 		async unmount() {
@@ -72,11 +73,18 @@ async function busyWorktree(format: WorktreeImageFormat, checks: boolean) {
 		},
 		async freeze() {},
 		async thaw() {},
-		...(checks ? { async checkImage() {} } : {}),
+		...(checks
+			? {
+					async checkImage({ path }) {
+						checked.push(path);
+					},
+				}
+			: {}),
 	};
 	return {
 		context,
 		controller,
+		checked,
 		quickCopy: (await probeQuickImageCopy(root)).supported,
 		save: () =>
 			withQuiescedImage(
@@ -128,6 +136,28 @@ describe.skipIf(process.platform !== "linux")("a full copy of a busy worktree's 
 
 			assert.equal(outcome.value, "diffed", `${format}, checks copies: ${checks}`);
 			assert.deepEqual(mounts.runs, [], `${format}, checks copies: ${checks}`);
+			if (checks) {
+				assert.equal(w.checked.length, 1);
+				assert.match(w.checked[0] ?? "", /\.atomic-checkpoint-/u);
+			}
 		}
+	});
+
+	test("reports a non-retryable io error when resuming the worktree fails after the copy", async (context) => {
+		const w = await busyWorktree("vhdx-ntfs", false);
+		if (w.quickCopy) context.skip();
+		w.controller.thaw = async () => {
+			throw new Error("stuck");
+		};
+
+		await assert.rejects(
+			w.save(),
+			(error) =>
+				error instanceof SnapshotError &&
+				error.code === "io" &&
+				error.retryable === false &&
+				error.message ===
+					`The worktree at "${w.context.mountPoint}" may still be paused: the mount controller's thaw failed (stuck).`,
+		);
 	});
 });
