@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, it } from "vitest";
+import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import { exitOnStartupFailure, type StartupFailureIo } from "../src/cli/settings-startup.js";
 
 class Exited extends Error {
@@ -58,12 +58,15 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 		beforeEach(() => {
 			// A space and an apostrophe, so the printed command must quote the folder to work.
 			home = mkdtempSync(join(tmpdir(), "atomic home it's "));
+			// Atomic's state folder is the one in HOME: the message covers only refusals of Atomic's own state.
+			vi.stubEnv("HOME", home);
 			atomicHome = join(home, ".atomic");
 			mkdirSync(atomicHome);
 			chmodSync(atomicHome, 0o555);
 		});
 
 		afterEach(() => {
+			vi.unstubAllEnvs();
 			chmodSync(atomicHome, 0o755);
 			rmSync(home, { recursive: true, force: true });
 		});
@@ -105,9 +108,51 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 	},
 );
 
+describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+	"a startup whose home folder refuses the state folder Atomic hasn't made yet",
+	() => {
+		let home: string;
+
+		beforeEach(() => {
+			home = mkdtempSync(join(tmpdir(), "atomic home it's "));
+			vi.stubEnv("HOME", home);
+			chmodSync(home, 0o555);
+		});
+
+		afterEach(() => {
+			vi.unstubAllEnvs();
+			chmodSync(home, 0o755);
+			rmSync(home, { recursive: true, force: true });
+		});
+
+		it("changes only the home folder itself, not what is in it", async () => {
+			const agentDir = join(home, ".atomic", "agent");
+			const refusal = mkdirFailure(agentDir);
+			assert.equal(refusal?.code, "EACCES");
+
+			const { printed, code } = await startupFailure(refusal);
+
+			assert.equal(code, 1);
+			const command = fixCommand(printed);
+			assert.doesNotMatch(command, /-R\b/);
+			execFileSync("sh", ["-c", command]);
+			assert.equal(mkdirFailure(agentDir), undefined);
+		});
+	},
+);
+
 describe("other startup failures", () => {
 	it("still rethrows an error that isn't a refused file or folder", async () => {
 		const unexpected = new Error("something else");
 		await assert.rejects(startupFailure(unexpected), unexpected);
+	});
+
+	it("still rethrows a refused file or folder outside Atomic's state, with no command for it", async () => {
+		const outside = Object.assign(new Error("EACCES: permission denied, open '/usr/lib/example/settings.json'"), {
+			code: "EACCES",
+			syscall: "open",
+			path: "/usr/lib/example/settings.json",
+		});
+		await assert.rejects(startupFailure(outside), outside);
 	});
 });
