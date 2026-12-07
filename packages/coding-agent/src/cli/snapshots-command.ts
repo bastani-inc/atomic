@@ -5,7 +5,7 @@
 
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { stat } from "node:fs/promises";
-import { dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { APP_NAME } from "../config.js";
 import { SettingsManager } from "../core/settings-manager.ts";
@@ -85,6 +85,7 @@ import {
 	UNUSABLE_STORAGE_ERROR_CODES,
 } from "../core/snapshots/types.js";
 import { projectTrust } from "../core/storage/storage-status.js";
+import { realPathSync } from "../utils/real-path.ts";
 
 const HELP = `Usage:
   ${APP_NAME} snapshots status [--check] [--json] [--worktree <dir>] [--snapshots | --no-snapshots] [--storage <url>] [--base-storage <url>] [--chain <chain-id>] [--credential-file <path>] [--base-credential-file <path>] [--mount-helper <path>]
@@ -705,13 +706,32 @@ const WORKTREE_SUBCOMMANDS: ReadonlySet<string> = new Set([
 
 /**
  * The folder a mount at `mountPoint` would cover while this process (and the shell that started it) is inside it, on
- * systems where a shell keeps its old folder after something is mounted over it.
+ * systems where a shell keeps its old folder after something is mounted over it. The folders are compared by their
+ * real path, as the system reports the current folder (on macOS the temporary folder under `/var` is reported under
+ * `/private/var`). `mountPoint`'s own name is kept: a link there is not a folder a worktree is mounted on, and the
+ * mount refuses it.
  */
 function mountCoversShell(mountPoint: string): string | undefined {
 	if (process.platform === "win32") return undefined;
 	const target = resolve(mountPoint);
-	const shellCwd = resolve(process.cwd());
-	return shellCwd === target || shellCwd.startsWith(`${target}${sep}`) ? target : undefined;
+	const realTarget = inRealParent(target);
+	const shellCwd = realPathOr(process.cwd());
+	return shellCwd === realTarget || shellCwd.startsWith(`${realTarget}${sep}`) ? target : undefined;
+}
+
+/** `path` with the folders that hold it replaced by their real path, or `path` as it is when they can't be resolved. */
+function inRealParent(path: string): string {
+	const parent = dirname(path);
+	return parent === path ? path : join(realPathOr(parent), basename(path));
+}
+
+/** The real path of `path`, or `path` resolved as it is when a part of it doesn't exist or can't be read. */
+function realPathOr(path: string): string {
+	try {
+		return realPathSync(path);
+	} catch {
+		return resolve(path);
+	}
 }
 
 /** Whether `folder` is where a file system is mounted (its device differs from its parent's). */
@@ -802,6 +822,52 @@ function commandFromOutside(
  */
 const ENGINE_QUOTED_WORD = String.raw`(?:'[^']*'(?:\\''[^']*')*|"(?:[^"\\]|\\.)*"|'(?:[^'\u2018-\u201b]|['\u2018-\u201b]{2})*'|[^\s\x60'"]+)`;
 
+function replacePhraseToDelimiter(
+	text: string,
+	options: {
+		readonly marker: string;
+		readonly suffixes?: readonly string[];
+		readonly optionalLeadingCharCode?: number;
+		readonly delimiter: string;
+		readonly replacement: string;
+		readonly global: boolean;
+	},
+): string {
+	const { marker, suffixes = [""], optionalLeadingCharCode, delimiter, replacement, global } = options;
+	let cursor = 0;
+	let searchFrom = 0;
+	let output = "";
+	let changed = false;
+	while (searchFrom <= text.length) {
+		const idx = text.indexOf(marker, searchFrom);
+		if (idx === -1) break;
+		const afterMarker = idx + marker.length;
+		let matchedSuffixLength = -1;
+		for (const suffix of suffixes) {
+			if (text.startsWith(suffix, afterMarker)) {
+				matchedSuffixLength = suffix.length;
+				break;
+			}
+		}
+		if (matchedSuffixLength === -1) {
+			searchFrom = idx + 1;
+			continue;
+		}
+		const end = text.indexOf(delimiter, afterMarker + matchedSuffixLength);
+		if (end === -1) break;
+		const start =
+			optionalLeadingCharCode !== undefined && idx > cursor && text.charCodeAt(idx - 1) === optionalLeadingCharCode
+				? idx - 1
+				: idx;
+		output += text.slice(cursor, start) + replacement;
+		changed = true;
+		cursor = end + delimiter.length;
+		searchFrom = cursor;
+		if (!global) break;
+	}
+	return changed ? output + text.slice(cursor) : text;
+}
+
 /**
  * A refusal to detach the worktree for `fork --new-chain`, in fork's words: the engine's busy text suggests saving,
  * and `save --force`, which fork doesn't take. It gives the fork command to run from outside the worktree instead,
@@ -814,9 +880,20 @@ function forkBusyError(error: SnapshotError, args: readonly string[], worktree: 
 		shellInside === undefined
 			? `run \`${commandFromOutside(`${APP_NAME} snapshots fork`, args, "--worktree", worktree, ranIn)}\``
 			: "fork it from outside the worktree";
-	const message = error.message
-		.replace(/ ?To detach anyway, run `atomic snapshots save --force`: [^.]*\./u, "")
-		.replace(/; to detach anyway, run `atomic snapshots save --force` \([^)]*\)/u, "")
+	const withoutSentenceForce = replacePhraseToDelimiter(error.message, {
+		marker: "To detach anyway, run `atomic snapshots save --force`: ",
+		optionalLeadingCharCode: 0x20,
+		delimiter: ".",
+		replacement: "",
+		global: false,
+	});
+	const withoutParenForce = replacePhraseToDelimiter(withoutSentenceForce, {
+		marker: "; to detach anyway, run `atomic snapshots save --force` (",
+		delimiter: ")",
+		replacement: "",
+		global: false,
+	});
+	const message = withoutParenForce
 		.replace(
 			new RegExp(
 				String.raw`run \x60atomic snapshots save --worktree ${ENGINE_QUOTED_WORD}\x60 from outside the worktree`,
@@ -967,9 +1044,23 @@ function commandLineText(message: string, typedArgs: readonly string[]): string 
 	let text =
 		subcommand === "save" || subcommand === "restore" || subcommand === "rollback"
 			? message.replace(/ \(force: true(?: in the SDK)?\)/gu, "")
-			: message
-					.replace(/,? or pass --force \(force: true(?: in the SDK)?\) to [^.]*\./gu, ".")
-					.replace(/ ?Pass --force \(force: true\) to [^.]*\./gu, "")
+			: replacePhraseToDelimiter(
+					replacePhraseToDelimiter(message, {
+						marker: " or pass --force (force: true",
+						suffixes: [") to ", " in the SDK) to "],
+						optionalLeadingCharCode: 0x2c,
+						delimiter: ".",
+						replacement: ".",
+						global: true,
+					}),
+					{
+						marker: "Pass --force (force: true) to ",
+						optionalLeadingCharCode: 0x20,
+						delimiter: ".",
+						replacement: "",
+						global: true,
+					},
+				)
 					// A restore the message gives in full is a command of its own, whatever command refused.
 					.replace(/(\x60atomic snapshots restore [^\x60]*\x60) \(force: true(?: in the SDK)?\)/gu, "$1");
 	// A command run from inside a busy worktree can name it from outside instead.

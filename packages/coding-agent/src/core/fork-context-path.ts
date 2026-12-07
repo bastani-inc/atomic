@@ -14,8 +14,14 @@ import { parentIdInEarlierRows } from "./storage/session/parent-links.js";
 import { isExtensionCustomState } from "./storage/session/session-resume.js";
 import type { OversizedSessionEntry, SessionBranchSpan } from "./storage/session/types.js";
 import { TOOL_DEACTIVATION_ENTRY_TYPE } from "./tool-deactivation.ts";
+import { TOOL_ORIGINS_ENTRY_TYPE } from "./tool-origins.ts";
 
-const forkSettings = new Set(["workspace_binding", TOOL_DEACTIVATION_ENTRY_TYPE, "codemode-store"]);
+const forkSettings = new Set([
+	"workspace_binding",
+	TOOL_DEACTIVATION_ENTRY_TYPE,
+	TOOL_ORIGINS_ENTRY_TYPE,
+	"codemode-store",
+]);
 
 /** A fork at a specific point can inherit only ancestor receipts. An unqualified current-leaf fork can also
  * keep a named output that the same session stored on another branch before the boundary. Neither copies

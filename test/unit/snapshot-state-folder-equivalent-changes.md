@@ -23,7 +23,3 @@ line per change, with the reason it can't make a difference.
 - markers.ts tempOwnerTag: changing the empty text used for an unreadable machine ID or process ID namespace to `"Stryker was here!"` can't change behaviour because the tag is only compared with the tag the same code computes on the same machine, which uses the same stand-in.
 - markers.ts sweepStalePidTempEntries: changing `force: true` to `false` can't change behaviour because the entry was just listed; if another process removed it meanwhile, the error is ignored either way.
 - markers.ts sweepStaleWorktreeFolders: changing `() => false` to `() => true` for a worktree folder that can't be looked at can't change behaviour because a folder that can't be read has nothing to sweep: each sweep of it lists nothing and returns.
-
-## Known gaps
-
-On Windows, an existing state folder given in extended-length form (`\\?\C:\...`) passes `isNetworkSharePath` and its own checks, then fails when `assertFoldersAboveKeepPath` calls `lstat("\\\\?\\C:\\")` and Windows/libuv returns `EISDIR`. That case is tracked separately as a product fix rather than pinned as expected behaviour here.

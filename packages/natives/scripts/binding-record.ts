@@ -8,11 +8,27 @@
  * built from. A release archive packs a binding only when that record shows it was built this way from the checkout's
  * sources (run this file with the bindings to check: `bun packages/natives/scripts/binding-record.ts FILE...`).
  */
-import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import {
+	closeSync,
+	constants,
+	fstatSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BINDING_SOURCES } from "./native-sources.mjs";
+
+function errnoCode(error: unknown): string | undefined {
+	return typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
+		? error.code
+		: undefined;
+}
 
 /** The repository's root directory. */
 export const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
@@ -62,8 +78,14 @@ export function repoRustflags(config: CargoConfig, target: string): string[] {
 /** The Rust flags this repository's `.cargo/config.toml` sets for `target`. */
 export function readRepoRustflags(target: string, root = repoRoot): string[] {
 	const file = `${root}/.cargo/config.toml`;
-	const config = existsSync(file) ? (Bun.TOML.parse(readFileSync(file, "utf8")) as CargoConfig) : {};
-	return repoRustflags(config, target);
+	let raw: string;
+	try {
+		raw = readFileSync(file, "utf8");
+	} catch (error) {
+		if (errnoCode(error) === "ENOENT") return repoRustflags({}, target);
+		throw error;
+	}
+	return repoRustflags(Bun.TOML.parse(raw) as CargoConfig, target);
 }
 
 /**
@@ -94,19 +116,52 @@ const SKIPPED_DIRECTORIES = new Set([".git", "node_modules", "target", "dist"]);
  */
 export function nativeSourcesDigest(root = repoRoot): string {
 	const hash = createHash("sha256");
+	const nonBlock = process.platform !== "win32" && typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0;
 	const visit = (relative: string): void => {
 		const absolute = join(root, relative);
-		if (!existsSync(absolute)) {
-			hash.update(`${relative}\0<missing>\n`);
-			return;
+		for (let attempt = 0; attempt < 3; attempt += 1) {
+			try {
+				const entries = readdirSync(absolute).sort();
+				for (const entry of entries) if (!SKIPPED_DIRECTORIES.has(entry)) visit(`${relative}/${entry}`);
+				return;
+			} catch (error) {
+				const code = errnoCode(error);
+				if (code === "ENOENT") {
+					hash.update(`${relative}\0<missing>\n`);
+					return;
+				}
+				if (code !== "ENOTDIR") throw error;
+			}
+			let fd: number;
+			try {
+				fd = openSync(absolute, constants.O_RDONLY | nonBlock);
+			} catch (error) {
+				const code = errnoCode(error);
+				if (code === "ENOENT") {
+					hash.update(`${relative}\0<missing>\n`);
+					return;
+				}
+				if (code === "EISDIR") continue;
+				throw error;
+			}
+			let isDirectory = false;
+			try {
+				const info = fstatSync(fd);
+				if (info.isDirectory()) {
+					isDirectory = true;
+				} else if (!info.isFile()) {
+					throw new Error(`Refusing to hash non-regular file in native sources: ${absolute}`);
+				} else {
+					const content = readFileSync(fd).toString("latin1").replaceAll("\r\n", "\n");
+					hash.update(`${relative}\0${createHash("sha256").update(content, "latin1").digest("hex")}\n`);
+					return;
+				}
+			} finally {
+				closeSync(fd);
+			}
+			if (isDirectory) continue;
 		}
-		if (statSync(absolute).isDirectory()) {
-			for (const entry of readdirSync(absolute).sort())
-				if (!SKIPPED_DIRECTORIES.has(entry)) visit(`${relative}/${entry}`);
-			return;
-		}
-		const content = readFileSync(absolute).toString("latin1").replaceAll("\r\n", "\n");
-		hash.update(`${relative}\0${createHash("sha256").update(content, "latin1").digest("hex")}\n`);
+		throw new Error(`Path changed repeatedly while hashing native sources: ${absolute}`);
 	};
 	for (const source of BINDING_SOURCES) visit(source);
 	return hash.digest("hex");
@@ -123,14 +178,29 @@ export function writeBindingRecord(file: string, target: string, rustflags: read
 		rustflags,
 		sources: nativeSourcesDigest(root),
 	};
-	writeFileSync(`${file}.build.json`, `${JSON.stringify(record, null, "\t")}\n`);
+	const recordFile = `${file}.build.json`;
+	const tmpFile = join(dirname(recordFile), `.${basename(recordFile)}.${process.pid}.${randomUUID()}.tmp`);
+	const fd = openSync(tmpFile, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+	let closed = false;
+	try {
+		writeFileSync(fd, `${JSON.stringify(record, null, "\t")}\n`, "utf8");
+		closeSync(fd);
+		closed = true;
+		renameSync(tmpFile, recordFile);
+	} catch (error) {
+		if (!closed) closeSync(fd);
+		try {
+			unlinkSync(tmpFile);
+		} catch {}
+		throw error;
+	}
 }
 
-/** The record in `recordFile`, or `undefined` when it is not a whole record. */
-function readRecord(recordFile: string): BindingRecord | undefined {
+/** Parses `raw` as a whole build record, or returns `undefined` when invalid. */
+function parseRecord(raw: string): BindingRecord | undefined {
 	let record: Partial<BindingRecord>;
 	try {
-		record = JSON.parse(readFileSync(recordFile, "utf8"));
+		record = JSON.parse(raw);
 	} catch {
 		return undefined;
 	}
@@ -156,19 +226,35 @@ function readRecord(recordFile: string): BindingRecord | undefined {
 export function bindingProblems(file: string, root = repoRoot): string[] {
 	const name = basename(file);
 	const recordFile = `${file}.build.json`;
-	if (!existsSync(file)) return [`${name} is missing`];
-	if (!existsSync(recordFile))
-		return [`${name} has no build record (${name}.build.json beside it), so nothing shows how it was built`];
-	const record = readRecord(recordFile);
+	let actualSha256: string;
+	try {
+		actualSha256 = sha256(file);
+	} catch (error) {
+		if (errnoCode(error) === "ENOENT") return [`${name} is missing`];
+		throw error;
+	}
+	let rawRecord: string;
+	try {
+		rawRecord = readFileSync(recordFile, "utf8");
+	} catch (error) {
+		if (errnoCode(error) === "ENOENT")
+			return [`${name} has no build record (${name}.build.json beside it), so nothing shows how it was built`];
+		return [
+			`the build record beside ${name} (${name}.build.json) cannot be read, as after a build that stopped while writing it`,
+		];
+	}
+	const record = parseRecord(rawRecord);
 	if (record === undefined)
-		return [`the build record beside ${name} (${name}.build.json) cannot be read, as after a build that stopped while writing it`];
+		return [
+			`the build record beside ${name} (${name}.build.json) cannot be read, as after a build that stopped while writing it`,
+		];
 	const problems: string[] = [];
 	const targetBinding = /^(?:x86_64|aarch64)-\w+-(?:darwin|windows|linux)/u.test(record.target)
 		? bindingName(record.target)
 		: undefined;
 	if (record.binding !== name || targetBinding !== name)
 		problems.push(`the record beside ${name} is for ${record.binding}, built for ${record.target}`);
-	if (record.sha256 !== sha256(file)) problems.push(`${name} has other bytes than the build its record describes`);
+	if (record.sha256 !== actualSha256) problems.push(`${name} has other bytes than the build its record describes`);
 	const flags = readRepoRustflags(record.target, root);
 	if (JSON.stringify(record.rustflags) !== JSON.stringify(flags))
 		problems.push(

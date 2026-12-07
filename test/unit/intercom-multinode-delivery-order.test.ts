@@ -35,6 +35,55 @@ import { makeTempDirectory, removeTempDirectory } from "../helpers/runtime.js";
 
 const BUS_POLL_INTERVAL_MS = 20;
 const WAIT_MS = 10_000;
+/** The real timer, taken before any test fakes it. */
+const realSetTimeout = globalThis.setTimeout;
+/** How long one fake step waits, in real time, for the store work still in flight. */
+const STORE_WORK_STEP_WAIT_MS = 1_000;
+/** Shared-store calls still running, and the brokers whose delivered-message records may still be syncing. */
+const storeCalls = new Set<Promise<unknown>>();
+const storeNodes = new Set<BrokerNode>();
+
+/** Records each call on `database`, and on the readers it opens, in {@link storeCalls} until it settles. */
+function trackStoreCalls(database: SqliteDatabase): SqliteDatabase {
+	const target = database as unknown as Record<string, unknown>;
+	for (const method of ["run", "get", "all", "exec", "transaction", "batch"]) {
+		const original = target[method];
+		if (typeof original !== "function") continue;
+		target[method] = (...args: unknown[]) => {
+			const call = (original as (...callArgs: unknown[]) => Promise<unknown>).apply(database, args);
+			storeCalls.add(call);
+			void call.then(
+				() => storeCalls.delete(call),
+				() => storeCalls.delete(call),
+			);
+			return call;
+		};
+	}
+	const openReader = target.openReader;
+	if (typeof openReader === "function") {
+		target.openReader = async () =>
+			trackStoreCalls(await (openReader as () => Promise<SqliteDatabase>).call(database));
+	}
+	return database;
+}
+
+/**
+ * Waits in real time, up to {@link STORE_WORK_STEP_WAIT_MS}, for the store work in flight: shared-store calls and the
+ * delivered-message records' syncs. Fake time that runs on while a slow disk holds a store call would let every bound
+ * expire before the store answers: a store slower than every bound, which is not what these tests check. A call
+ * that waits for a fake timer itself is waited for no longer than one step allows.
+ */
+async function storeWorkSettled(): Promise<void> {
+	const until = process.hrtime.bigint() + BigInt(STORE_WORK_STEP_WAIT_MS) * 1_000_000n;
+	const pending = () => [...storeCalls, ...[...storeNodes].flatMap((node) => node.deliveredMessages.durable() ?? [])];
+	for (let work = pending(); work.length > 0 && process.hrtime.bigint() < until; work = pending()) {
+		await Promise.race([
+			Promise.allSettled(work),
+			new Promise((resolve) => realSetTimeout(resolve, Number(until - process.hrtime.bigint()) / 1e6)),
+		]);
+		await flushImmediate(3);
+	}
+}
 
 type FakeSocket = net.Socket & { frames: BrokerOutboundFrame[] };
 
@@ -221,7 +270,10 @@ async function waitImmediate(check: () => void | Promise<void>, maxRealMs = WAIT
 	throw lastError ?? new Error("waitImmediate timed out");
 }
 
-/** Advance fake timers in `stepMs` increments until `check` passes, bounded by a real-clock safety cap. */
+/**
+ * Advance fake timers in `stepMs` increments until `check` passes, bounded by a real-clock safety cap. Each step first
+ * lets the store work in flight finish (see {@link storeWorkSettled}).
+ */
 async function waitWithFakeStep(
 	check: () => void | Promise<void>,
 	stepMs = BUS_POLL_INTERVAL_MS,
@@ -236,6 +288,7 @@ async function waitWithFakeStep(
 			return;
 		} catch (error) {
 			lastError = error;
+			await storeWorkSettled();
 			await vi.advanceTimersByTimeAsync(stepMs);
 		}
 	}
@@ -244,15 +297,18 @@ async function waitWithFakeStep(
 
 async function cluster(count = 2): Promise<{ nodes: BrokerNode[]; shared: SqliteDatabase }> {
 	const directory = makeTempDirectory("intercom-multinode-order-");
-	const shared = await openNodeSqliteDatabase(join(directory, "shared.sqlite"));
+	const shared = trackStoreCalls(await openNodeSqliteDatabase(join(directory, "shared.sqlite")));
 	const nodes: BrokerNode[] = [];
 	cleanups.push(async () => {
+		for (const node of nodes) storeNodes.delete(node);
 		for (const node of nodes) await node.close();
 		await shared.close();
 		removeTempDirectory(directory);
 	});
 	for (let index = 0; index < count; index++) {
-		nodes.push(await BrokerNode.start(`node-${index}`, directory, shared));
+		const node = await BrokerNode.start(`node-${index}`, directory, shared);
+		nodes.push(node);
+		storeNodes.add(node);
 	}
 	return { nodes, shared };
 }

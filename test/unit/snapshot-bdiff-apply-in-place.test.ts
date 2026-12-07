@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import {
 	copyFileSync,
+	linkSync,
+	lstatSync,
 	mkdtempSync,
 	readFileSync,
 	rmSync,
@@ -244,5 +246,41 @@ describe("applying a .bdiff in place", () => {
 		assert.equal(refusal.code, "corrupt");
 		assert.equal(refusal.message, `"${link}" is not a regular file; nothing was written.`);
 		assert.ok(readFileSync(base).equals(Buffer.alloc(4 * KIB4, 7)));
+	});
+
+	test("told which file it must write, refuses another file at that name, or that file under a second name", async (context) => {
+		const dir = tempDir();
+		const staged = join(dir, "staged.img");
+		const target = join(dir, "target.img");
+		writeFileSync(staged, Buffer.alloc(4 * KIB4, 7));
+		writeFileSync(target, Buffer.alloc(4 * KIB4, 8));
+		const layer = join(dir, "layer.bdiff");
+		await blockdiffCreate({ bdiffOutput: layer, targetFile: target, baseFile: staged, engine: "content" });
+		const made = lstatSync(staged, { bigint: true });
+		const expectFile = { dev: made.dev, ino: made.ino };
+		const refusedWith = async (path: string): Promise<string> => {
+			const error = await applyBdiffInPlace(path, layer, { expectFile }).then(
+				() => assert.fail("expected a refusal"),
+				(caught: unknown) => caught,
+			);
+			assert.ok(isSnapshotError(error) && error.code === "corrupt", String(error));
+			return error.message;
+		};
+		// Another file put at the staged file's name.
+		const other = join(dir, "other.img");
+		writeFileSync(other, Buffer.alloc(4 * KIB4, 9));
+		assert.equal(
+			await refusedWith(other),
+			`"${other}" is no longer the file this restore made there, or has another name too; nothing was written.`,
+		);
+		assert.ok(readFileSync(other).equals(Buffer.alloc(4 * KIB4, 9)));
+		// The staged file itself, once it has a second name somewhere.
+		try {
+			linkSync(staged, join(dir, "second-name.img"));
+		} catch {
+			context.skip("this account can't make hard links here");
+		}
+		await refusedWith(staged);
+		assert.ok(readFileSync(staged).equals(Buffer.alloc(4 * KIB4, 7)));
 	});
 });

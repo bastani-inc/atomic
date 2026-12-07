@@ -340,7 +340,15 @@ describe("main-chat retry of a Copilot stream cut after a long attempt (#4626)",
 			_isEmptyCompletion: () => false,
 			_isSafetyRefusal: () => false,
 			_lengthContinuationAttempts: 0,
-			sessionManager: { appendMessage: async () => "entry-1" },
+			getActiveToolNames: () => [],
+			_toolDefinitions: new Map(),
+			_baseToolDefinitions: new Map(),
+			_toolOriginsChecked: false,
+			sessionManager: {
+				appendMessage: async () => "entry-1",
+				getBranch: () => [],
+				appendCustomEntry: async () => "entry-2",
+			},
 		};
 
 		await _processAgentEvent.call(session as never, { type: "message_end", message: answered } as never);

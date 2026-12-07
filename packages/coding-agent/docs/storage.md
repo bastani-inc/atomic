@@ -377,6 +377,43 @@ If you stop a cleanup, for example with Ctrl+C, the store stays valid: a rewrite
 
 After the one-time rewrite, you don't need to close sessions again: run `atomic storage cleanup` whenever Atomic says it freed space, or whenever the store has grown more than you want.
 
+#### Trim old tool output
+
+Tool output is most of what a long session store holds: the full text of every command, file read and search a session ran. `atomic storage cleanup --trim-tool-output <days>` also shortens each tool result older than `<days>` days to its first and last part, about 4,000 characters of each, with a note between them that says how many characters were removed. The space it frees goes back to the disk in the same cleanup. Use it when a store has grown large and you don't need old tool output in full.
+
+The following stay as they were:
+
+- Every entry, its place in the session, and its links, so sessions, forks and `/tree` work as before.
+- User and assistant messages, summaries, images, and each tool result's details.
+- Tool results newer than `<days>` days, and tool output of about 16,000 characters or less.
+- Sessions a running Atomic session has open, and sessions whose entries a running fork reads. The report counts them as in use.
+
+A trim can't be undone. A `history://` search still finds what each trimmed result kept, but not what was removed.
+
+Trimming works on SQLite session stores. On PostgreSQL, and on JSONL and in-memory storage, the command refuses `--trim-tool-output` with exit code `3` and changes nothing.
+
+1. See what it would trim. A dry run changes nothing:
+
+   ```bash
+   atomic storage cleanup --trim-tool-output 90 --dry-run
+   ```
+
+   The output includes a line like this:
+
+   ```text
+   Would trim 1,284 tool results older than 90 days in 212 sessions to their first and last part (about 2.1 GB).
+   ```
+
+2. Run it. On a terminal, the command shows what it will trim and asks before it changes anything. In a script, add `--yes`:
+
+   ```bash
+   atomic storage cleanup --trim-tool-output 90 --yes
+   ```
+
+3. Confirm that the report says `Trimmed …` and that the command exits `0`. Run it again whenever you like: tool results it already trimmed are short enough to be left alone.
+
+`<days>` is a whole number of days, 1 or more. With `--json`, the report holds `trimmedToolOutput: { sessions, results, bytesFreed, sessionsInUse }`. Without a terminal to ask on and without `--yes`, the command exits `2` and changes nothing; answering no exits `1`.
+
 #### PostgreSQL
 
 On PostgreSQL, `atomic storage cleanup` runs a plain `VACUUM (ANALYZE)` on Atomic's tables. Plain `VACUUM` makes the space of deleted rows reusable while other sessions keep reading and writing, and it returns empty pages at the end of a table to the disk. Their writes can slow down while it runs, as they do while PostgreSQL's autovacuum runs. Atomic skips a table that another `VACUUM` or a schema change holds, and a table your database role may not vacuum (its owner, the database's owner, and a superuser may, and from PostgreSQL 17 a role with the `MAINTAIN` privilege). Atomic never runs `VACUUM FULL`, which locks each table while it rewrites it: that decision belongs to the database operator. A dry run reports how many tables it would vacuum and their size, without running anything.

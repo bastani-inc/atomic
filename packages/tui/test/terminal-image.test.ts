@@ -21,6 +21,7 @@ import {
 	hyperlink,
 	imageFallback,
 	isImageLine,
+	registerKittyImageLines,
 	registerKittyImageMetadata,
 	renderImage,
 	resetCapabilitiesCache,
@@ -967,5 +968,28 @@ describe("hyperlink", () => {
 		const result = hyperlink("README.md", "file:///home/user/README.md");
 		assert.ok(result.includes("file:///home/user/README.md"));
 		assert.ok(result.includes("README.md"));
+	});
+});
+
+describe("Kitty command parsing linear-time and equivalence checks", () => {
+	it("preserves accepted and refused Kitty command lines", () => {
+		assert.strictEqual(getKittyImagePlacementRows("prefix \x1b_Ga=T,f=100,i=11,c=4,r=3;AAAA\x1b\\ suffix"), 3);
+		assert.strictEqual(getKittyImagePlacementRows("\x1b_G;AAAA\x1b\\"), undefined);
+		assert.strictEqual(getKittyImagePlacementRows("\x1b_Gfoo\x1b_Ga=T,r=5;AAAA\x1b\\"), 5);
+		assert.strictEqual(getKittyImagePlacementRows("plain text without kitty sequence"), undefined);
+		assert.strictEqual(getKittyImagePlacementRows("\x1b_Ga=T,r=3"), undefined);
+		assert.strictEqual(getKittyImagePlacement("\x1b_Ga=T,r=3"), undefined);
+		assert.strictEqual(cropKittyImageLine("\x1b_Ga=T,r=3", 1, 1), "\x1b_Ga=T,r=3");
+	});
+
+	it("handles repeated unterminated Kitty prefixes in linear time", () => {
+		const adversarial = "\x1b_G:".repeat(30_000);
+		const start = performance.now();
+		registerKittyImageLines([adversarial]);
+		assert.strictEqual(getKittyImagePlacementRows(adversarial), undefined);
+		assert.strictEqual(getKittyImagePlacement(adversarial), undefined);
+		assert.strictEqual(cropKittyImageLine(adversarial, 0, 1), adversarial);
+		const elapsedMs = performance.now() - start;
+		assert.ok(elapsedMs < 250, `Expected linear-time handling, took ${elapsedMs.toFixed(1)} ms`);
 	});
 });

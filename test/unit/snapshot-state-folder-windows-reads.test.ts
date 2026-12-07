@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
 import {
 	readChainMarker,
@@ -12,6 +12,7 @@ import {
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { assertPrivateStateFolder } from "../../packages/coding-agent/src/core/snapshots/private-state.js";
 import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.js";
+import type { WindowsDirectorySecurity } from "../../packages/coding-agent/src/core/tools/windows-directory-security.ts";
 
 /**
  * Windows reads a folder's security descriptor once for every check that asks while that read is in flight, unless a
@@ -27,6 +28,10 @@ const reads = vi.hoisted(() => ({
 	fresh: new Set<Promise<unknown>>(),
 	/** Reads that have their answer and are being held. */
 	answered: 0,
+	/** Paths whose security descriptor was read, in order. */
+	paths: [] as string[],
+	/** Optional descriptor overrides keyed by exact folder path. */
+	overrideFor: new Map<string, WindowsDirectorySecurity>(),
 }));
 
 vi.mock("../../packages/coding-agent/src/core/tools/windows-directory-security.ts", async (importOriginal) => {
@@ -38,6 +43,9 @@ vi.mock("../../packages/coding-agent/src/core/tools/windows-directory-security.t
 			path: string,
 			options: Parameters<typeof actual.readWindowsDirectorySecurityAsync>[1] = {},
 		) => {
+			reads.paths.push(path);
+			const overridden = reads.overrideFor.get(path);
+			if (overridden !== undefined) return Promise.resolve(overridden);
 			// Without an identity the real reader keys a read by the folder's file ID and creation time, which a
 			// permission change leaves alone; a fresh read shares with nothing.
 			const key = `${options.identity ?? "file-id"}\0${path}`;
@@ -66,6 +74,8 @@ const roots: string[] = [];
 afterEach(() => {
 	reads.hold = undefined;
 	reads.answered = 0;
+	reads.paths.length = 0;
+	reads.overrideFor.clear();
 	for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -129,5 +139,35 @@ describe.skipIf(process.platform !== "win32")("Windows state folder reads that o
 		// Nothing that was read before the grant is kept as a pass for the folder as it is now.
 		const after = await outcome(readChainMarker(stateDir));
 		assert.ok(after instanceof SnapshotError && after.code === "state-folder-not-private", String(after));
+	});
+
+	test("an extended-length local path still checks the volume root as X:\\ and refuses when that root is untrusted", async () => {
+		const root = realpathSync(mkdtempSync(join(tmpdir(), "snap-win-ext-root-")));
+		roots.push(root);
+		const imageDir = join(root, "images");
+		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+		await writeChainMarker(stateDir, marker(imageDir));
+		const extendedImageDir = `\\\\?\\${imageDir}`;
+		const driveRoot = `${root.slice(0, 2)}\\`;
+
+		reads.paths.length = 0;
+		assert.equal(await assertPrivateStateFolder(extendedImageDir), true);
+		assert.ok(reads.paths.includes(extendedImageDir), `kept prefix on target: ${reads.paths.join(", ")}`);
+		assert.ok(reads.paths.includes(dirname(extendedImageDir)), `kept prefix on parent: ${reads.paths.join(", ")}`);
+		assert.ok(reads.paths.includes(driveRoot), `checked plain volume root ${driveRoot}: ${reads.paths.join(", ")}`);
+		assert.ok(!reads.paths.includes(`\\\\?\\${driveRoot}`), `never passed \\\\?\\${driveRoot} to security read`);
+
+		reads.overrideFor.set(driveRoot, {
+			currentSid: "S-1-5-21-1-2-3-500",
+			ownerSid: "S-1-5-20",
+			dacl: "D:(A;OICI;FA;;;SY)",
+			accessRules: [{ allow: true, sid: "S-1-5-18" }],
+		});
+		const refused = await outcome(assertPrivateStateFolder(extendedImageDir));
+		assert.ok(refused instanceof SnapshotError && refused.code === "state-folder-not-private", String(refused));
+		assert.ok(
+			refused.message.includes(`the folder "${driveRoot}" above it belongs to another account or group`),
+			refused.message,
+		);
 	});
 });

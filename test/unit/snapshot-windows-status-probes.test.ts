@@ -226,4 +226,21 @@ describe.skipIf(process.platform === "win32")("what is mounted at a folder, told
 		assert.equal(await mountedImage("/"), undefined);
 		assert.equal(powershellStarts().length, 1, "the root folder has no folder above it to read its entry from");
 	});
+
+	test("mountedImagePath trims trailing backslashes and handles long backslash runs in linear time", async () => {
+		const root = makeTempDir();
+		mkdirSync(join(root, "volume"));
+		const link = join(root, "repo");
+		symlinkSync(join(root, "volume"), link, "dir");
+		writeFileSync(join(bin, "mounted"), "D:\\images\\wt.vhdx\n");
+		assert.equal(await mountedImage(`${link}\\\\\\`), "D:\\images\\wt.vhdx");
+		const logLine = readFileSync(join(bin, "powershell.log"), "utf8").trim().split("\n").at(-1) ?? "";
+		assert.ok(logLine.includes(`$target = '${link}';`), logLine);
+
+		const adversarial = `C:\\${"\\".repeat(60_000)}x`;
+		const start = performance.now();
+		await mountedImage(adversarial);
+		const elapsedMs = performance.now() - start;
+		assert.ok(elapsedMs < 500, `Expected linear-time mountPoint trimming, took ${elapsedMs.toFixed(1)} ms`);
+	});
 });

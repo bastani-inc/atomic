@@ -711,7 +711,7 @@ describe("atomic storage cleanup", () => {
 		assert.deepEqual(JSON.parse(short.out), JSON.parse(long.out));
 		assert.deepEqual(readFileSync(path), before);
 		const help = await storage(["cleanup", "--help"]);
-		assert.match(help.out, /storage cleanup \[-n \| --dry-run\] \[--json\]/);
+		assert.match(help.out, /storage cleanup \[-n \| --dry-run\] \[--trim-tool-output <days> \[--yes\]\] \[--json\]/);
 		assert.match(help.out, /^ {2}-n, --dry-run +cleanup: say what it would do/m);
 	});
 });

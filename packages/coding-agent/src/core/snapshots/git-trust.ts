@@ -11,9 +11,16 @@
 import { resolve } from "node:path";
 import { canonicalWorktreePath } from "./markers.js";
 
+function normalizeGitSafeDirectory(worktree: string): string {
+	const normalized = worktree.replaceAll("\\", "/");
+	let end = normalized.length;
+	while (end > 1 && normalized.charCodeAt(end - 1) === 0x2f) end -= 1;
+	return end === normalized.length ? normalized : normalized.slice(0, end);
+}
+
 /** Returns `env` with `safe.directory` set to `worktree` for Git, added after any config entries already there. */
 export function withSnapshotWorktreeTrustedByGit(env: NodeJS.ProcessEnv, worktree: string): NodeJS.ProcessEnv {
-	const value = worktree.replace(/\\/gu, "/").replace(/(.)\/+$/u, "$1");
+	const value = normalizeGitSafeDirectory(worktree);
 	const count = Number.parseInt(env.GIT_CONFIG_COUNT ?? "0", 10);
 	const existing = Number.isSafeInteger(count) && count > 0 ? count : 0;
 	for (let index = 0; index < existing; index += 1) {

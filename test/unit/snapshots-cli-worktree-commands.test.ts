@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
@@ -563,6 +563,44 @@ describe("atomic snapshots worktree commands: what they pass and what they print
 
 				stubs.results.save = [noQuickCopy, busy];
 				assert.deepEqual((await run(["save"])).err, ["Error (busy): The worktree is busy."]);
+			},
+		);
+
+		it.skipIf(process.platform === "win32")(
+			"a shell inside the worktree gets that advice when the worktree's path goes through a link, as the temporary folder's does on macOS",
+			async () => {
+				await mkdir(join(root, "real", "wt"), { recursive: true });
+				await symlink(join(root, "real"), join(root, "link"));
+				cwd = join(root, "link", "wt");
+				stubs.results.save = [
+					{
+						saved: false,
+						omitted: [],
+						error: new SnapshotError({ code: "no-quick-copy", message: "no quick copy", retryable: false }),
+						ms: 1,
+					},
+					{
+						saved: false,
+						omitted: [],
+						error: new SnapshotError({ code: "busy", message: "The worktree is busy.", retryable: true }),
+						ms: 1,
+					},
+				];
+				const before = process.cwd();
+				process.chdir(cwd);
+				let inside: Awaited<ReturnType<typeof run>>;
+				try {
+					inside = await run(["save"]);
+				} finally {
+					process.chdir(before);
+				}
+				assert.equal(inside.code, 1);
+				assert.ok(
+					inside.err[0]?.startsWith(
+						"Error (busy): The worktree is busy. Your shell is inside the worktree; to save it from outside instead, run `",
+					),
+					inside.err[0],
+				);
 			},
 		);
 	});

@@ -5,6 +5,7 @@ import { isTaskMessageError, TaskMessageError } from "../../../core/tasks/messag
 import type { QueuedTaskMessages, TaskMessageLane } from "../../../core/tasks/supervisor.js";
 import type { TaskViewResult, TaskViewSource } from "../../../core/tasks/task-view-source.js";
 import type { IsolatedInteractiveRuntime } from "../../interactive-engine/isolated-runtime.js";
+import { type JsonValue, parseAgentViewStatus } from "../../interactive-engine/protocol.ts";
 import type { SteeringLane, SteeringSubmitLane, SteeringTarget } from "../steering-queue-controller.ts";
 import type { AgentSteeringPort, AgentViewStatus, PausedTaskMessages } from "./contracts.ts";
 
@@ -29,6 +30,8 @@ export interface RemoteAgentContext {
 	readonly viewId: string;
 	status(): AgentViewStatus;
 	onStatus(listener: () => void): () => void;
+	/** Take `status`, which the engine sent with an answer, as the view's status, as a status event of its own is taken. */
+	adoptStatus?(status: AgentViewStatus): void;
 }
 
 function taskRecord(source: TaskViewSource, id: TaskId): TaskRecord | undefined {
@@ -147,6 +150,17 @@ export function createLocalAgentSteering(ctx: LocalAgentContext): AgentSteeringP
  */
 export function createRemoteAgentSteering(ctx: RemoteAgentContext): AgentSteeringPort {
 	const { runtime, viewId } = ctx;
+	/**
+	 * Alt+Up's and Esc's answers carry the view's status as the engine read it as it answered, after it took the queue
+	 * back, in the same line as the answer: the host takes it as the view's status there, so the queue it lists no longer
+	 * holds what the answer gives back, and still holds what was queued since. An engine that sends none leaves the status
+	 * as it was.
+	 */
+	const adoptStatusOf = (answer: object | undefined) => {
+		const sent = (answer as { readonly status?: JsonValue } | undefined)?.status;
+		const status = sent === undefined ? undefined : parseAgentViewStatus(sent);
+		if (status !== undefined) ctx.adoptStatus?.(status);
+	};
 	const steering: SteeringTarget = {
 		get busy() {
 			return ctx.status().busy;
@@ -184,7 +198,11 @@ export function createRemoteAgentSteering(ctx: RemoteAgentContext): AgentSteerin
 		resume: async (text, lane) => {
 			await runtime.requestAgentView({ type: "agent_view_resume", viewId, message: text, lane });
 		},
-		clearQueue: () => runtime.requestAgentView<ClearedQueue>({ type: "agent_view_clear_queue", viewId }),
+		clearQueue: () =>
+			runtime.requestAgentView<ClearedQueue>(
+				{ type: "agent_view_clear_queue", viewId },
+				{ onAnswer: adoptStatusOf },
+			),
 		// Only the engine's own reports list the queue: the view the host closes, or whose engine it lost, lists nothing.
 		subscribeQueue: (listener) =>
 			ctx.onStatus(() => {
@@ -194,6 +212,10 @@ export function createRemoteAgentSteering(ctx: RemoteAgentContext): AgentSteerin
 	};
 	return {
 		steering,
-		pause: () => runtime.requestAgentView<TaskViewResult<PausedTaskMessages>>({ type: "agent_view_pause", viewId }),
+		pause: () =>
+			runtime.requestAgentView<TaskViewResult<PausedTaskMessages>>(
+				{ type: "agent_view_pause", viewId },
+				{ onAnswer: adoptStatusOf },
+			),
 	};
 }

@@ -452,6 +452,8 @@ export class SteeringQueueController {
 	async clearAll(options?: SteeringClearOptions): Promise<SteeringQueuedTexts> {
 		// Leave the editor queue now, so nothing sends these messages while the target answers.
 		const held = this.editor.takeHeld();
+		// What the target accepted before it was asked: all of it was in its queue for the take-back to remove.
+		const acceptedBefore = new Set(this.acceptedUnlisted);
 		let removed: ClearedQueue;
 		try {
 			const clearing = Promise.resolve(this.target.clearQueue(options));
@@ -462,8 +464,13 @@ export class SteeringQueueController {
 			this.editor.changed();
 			throw error;
 		}
-		// The target's answer holds the messages it accepted before listing them.
-		this.acceptedUnlisted = [];
+		// The target's answer holds the messages it accepted before listing them. A target that lists after each answer has
+		// already accounted, where its answer arrived, for those it answered before; one it answered after (read with the
+		// answer, before this line runs) may have been queued after the take-back, and stays until a listing accounts for it.
+		this.acceptedUnlisted =
+			this.target.listsAfterEachAnswer === true
+				? this.acceptedUnlisted.filter((message) => !acceptedBefore.has(message))
+				: [];
 		// Each message goes back as it was typed, so sending it again runs `input` hooks and expansions once (#4284).
 		// A session from before `typed` was added gives back only the text it queued.
 		const typed = removed.typed ?? removed;

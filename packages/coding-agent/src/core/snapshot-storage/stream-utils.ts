@@ -6,7 +6,8 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, rename, stat, unlink } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, rename, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { sleepFor } from "@bastani/atomic-timers";
 import { createModuleRequire } from "../../utils/module-require.js";
@@ -652,6 +653,79 @@ function assertValidByteRange(
 	}
 }
 
+const MAX_OPEN_IDENTITY_ATTEMPTS = 5;
+
+async function tryOpenRegularFileReadOnlyOnce(
+	filePath: string,
+	storageUrl: string,
+	key: string,
+): Promise<
+	| { readonly kind: "ok"; readonly handle: Awaited<ReturnType<typeof open>>; readonly size: number }
+	| { readonly kind: "changed" }
+> {
+	const noFollow = process.platform !== "win32" && typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
+	const nonBlock = process.platform !== "win32" && typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0;
+	const handle = await open(filePath, constants.O_RDONLY | noFollow | nonBlock);
+	try {
+		const info = await handle.stat({ bigint: true });
+		if (!info.isFile()) {
+			throw new SnapshotStoreError({
+				code: "invalid-key",
+				storageUrl,
+				key,
+				operation: "get",
+				summary: `Refusing to read snapshot object "${key}": path is not a regular file`,
+				hint: "Snapshot storage objects must be regular files.",
+				retryable: false,
+			});
+		}
+		if (process.platform === "win32") {
+			const listed = await lstat(filePath, { bigint: true });
+			if (listed.isSymbolicLink() || !listed.isFile()) {
+				throw new SnapshotStoreError({
+					code: "invalid-key",
+					storageUrl,
+					key,
+					operation: "get",
+					summary: `Refusing to read snapshot object "${key}": path is a symbolic link or not a regular file`,
+					hint: "Snapshot storage objects must be regular files, not links.",
+					retryable: false,
+				});
+			}
+			if (listed.dev !== info.dev || listed.ino !== info.ino) {
+				await handle.close();
+				return { kind: "changed" };
+			}
+		}
+		return { kind: "ok", handle, size: Number(info.size) };
+	} catch (error) {
+		await handle.close().catch(() => {});
+		throw error;
+	}
+}
+
+async function openRegularFileReadOnly(
+	filePath: string,
+	storageUrl: string,
+	key: string,
+	signal?: AbortSignal,
+): Promise<{ readonly handle: Awaited<ReturnType<typeof open>>; readonly size: number }> {
+	for (let attempt = 0; attempt < MAX_OPEN_IDENTITY_ATTEMPTS; attempt += 1) {
+		signal?.throwIfAborted();
+		const opened = await tryOpenRegularFileReadOnlyOnce(filePath, storageUrl, key);
+		if (opened.kind === "ok") return opened;
+	}
+	throw new SnapshotStoreError({
+		code: "unreachable",
+		storageUrl,
+		key,
+		operation: "get",
+		summary: `Snapshot object "${key}" changed repeatedly while it was being opened`,
+		hint: "Retry reading the snapshot object.",
+		retryable: true,
+	});
+}
+
 /**
  * Hashes a whole local file in one pass and returns the bytes of `[start, endInclusive]` read during that same
  * pass, so every returned byte is covered by the checked digest. Throws `corrupt` when the file doesn't hash to
@@ -667,9 +741,9 @@ export async function readFileRangeVerified(
 ): Promise<Uint8Array> {
 	assertValidByteRange(range, storageUrl, key);
 	assertSha256Hex(expectedSha256, storageUrl, key);
-	const handle = await open(filePath, "r");
+	signal?.throwIfAborted();
+	const { handle, size } = await openRegularFileReadOnly(filePath, storageUrl, key, signal);
 	try {
-		const { size } = await handle.stat();
 		const start = Math.min(range.start, size);
 		const end = Math.min(range.endInclusive + 1, size);
 		const out = new Uint8Array(Math.max(0, end - start));
@@ -713,14 +787,14 @@ export async function readFileByteRange(
 	signal?: AbortSignal,
 ): Promise<Uint8Array> {
 	assertValidByteRange(range, storageUrl, key);
-	const info = await stat(filePath);
-	if (info.size === 0 || range.start >= info.size) {
-		return new Uint8Array(0);
-	}
-	const clampedEnd = Math.min(range.endInclusive, info.size - 1);
-	const length = clampedEnd - range.start + 1;
-	const handle = await open(filePath, "r");
+	signal?.throwIfAborted();
+	const { handle, size } = await openRegularFileReadOnly(filePath, storageUrl, key, signal);
 	try {
+		if (size === 0 || range.start >= size) {
+			return new Uint8Array(0);
+		}
+		const clampedEnd = Math.min(range.endInclusive, size - 1);
+		const length = clampedEnd - range.start + 1;
 		const buffer = Buffer.allocUnsafe(length);
 		let readTotal = 0;
 		while (readTotal < length) {
@@ -840,7 +914,7 @@ export async function downloadRangesToFileAtomic(options: {
 	}
 
 	const workerCount = Math.min(boundedTransferConcurrency(options.concurrency, rangeBytes), ranges.length);
-	const handle = await open(tmpPath, "w+", 0o600);
+	const handle = await open(tmpPath, "wx+", 0o600);
 	let closed = false;
 	const abort = new AbortController();
 	const onCallerAbort = () => abort.abort(signal?.reason ?? new Error("Operation aborted"));

@@ -4,7 +4,9 @@ import { sleepFor } from "@bastani/atomic-timers";
 import { LINUX_IMAGE_TOOLS, missingTools, missingToolsError } from "./host-tools.js";
 import {
 	CONTAINER_MOUNT_FIX,
+	holdsKeptNewImage,
 	imageExtensionForFormat,
+	NewImageLeftAttached,
 	platformImageFormat,
 	prepareMountFolder,
 	quoteShellWord,
@@ -258,6 +260,7 @@ export async function checkSnapshotMounting(options: {
 		// never walk it then, and say so.
 		await sweepStalePidTempEntries(options.imageDir, CHECK_PREFIX, {
 			keep: async (folder) => {
+				if (await holdsKeptNewImage(folder)) return true;
 				const earlier = { folder, imagePath: join(folder, imageName), mountPoint: join(folder, "mnt") };
 				const attachment = await readAttachment(earlier.imagePath, earlier.mountPoint, false);
 				if (!inUse(attachment)) return false;
@@ -296,7 +299,11 @@ export async function checkSnapshotMounting(options: {
 		}
 		if (inUse(attachment)) left = attachment;
 	}
-	if (staging !== undefined && left === undefined)
+	// A creation that couldn't detach what it attached (or tell) names the image it kept: its folder stays, too.
+	const creationLeft =
+		failure?.cause instanceof NewImageLeftAttached ||
+		(staging !== undefined && (await holdsKeptNewImage(staging.folder)));
+	if (staging !== undefined && left === undefined && !creationLeft)
 		await rm(staging.folder, { recursive: true, force: true }).catch(() => {});
 
 	const earlierText = earlierLeft.map((text) => ` ${text}`).join("");

@@ -851,7 +851,7 @@ describe("worktree images on Windows", () => {
 
 	test.skipIf(powershell === undefined)("the PowerShell that creates and detaches a worktree image parses", () => {
 		const imagePath = "C:\\Users\\O'Brien\\atomic images\\wt-1.vhdx";
-		const createScript = windowsCreateImageScript(imagePath, 20 * 1024 ** 3);
+		const createScript = windowsCreateImageScript(imagePath, 20 * 1024 ** 3, `${imagePath}.new`);
 
 		assert.equal(parseErrors(createScript), "");
 		assert.equal(parseErrors(windowsUnmountImageScript(imagePath, "C:\\Users\\O'Brien\\wt")), "");
@@ -861,6 +861,19 @@ describe("worktree images on Windows", () => {
 		assert.equal(parseErrors(windowsReclaimReadOnlyCheckScript(imagePath, "C:\\Users\\O'Brien\\check")), "");
 		assert.equal(parseErrors(windowsAttachmentScript(imagePath, "C:\\Users\\O'Brien\\wt\\")), "");
 		assert.match(createScript, /maximum=20480 type=expandable/u);
+	});
+
+	test("windowsAttachmentScript strips trailing backslashes in linear time", () => {
+		assert.ok(windowsAttachmentScript("C:\\img.vhdx", "C:\\wt\\repo\\\\\\").includes("$target = 'C:\\wt\\repo';"));
+		assert.ok(windowsAttachmentScript("C:\\img.vhdx", "C:\\wt\\repo").includes("$target = 'C:\\wt\\repo';"));
+		assert.ok(windowsAttachmentScript("C:\\img.vhdx", "\\\\\\").includes("$target = '';"));
+
+		const adversarial = `C:\\${"\\".repeat(80_000)}x`;
+		const start = performance.now();
+		const script = windowsAttachmentScript("C:\\img.vhdx", adversarial);
+		const elapsedMs = performance.now() - start;
+		assert.ok(script.includes(`$target = '${adversarial}';`));
+		assert.ok(elapsedMs < 250, `Expected linear-time backslash trimming, took ${elapsedMs.toFixed(1)} ms`);
 	});
 
 	test.skipIf(powershell === undefined)(
