@@ -113,38 +113,51 @@ async function outlivingLockTimeout<T>(
 	}
 }
 
+/**
+ * Runs `body` with two brokers on the scope's database: `state`, for the test's own setup, whose connections wait as long
+ * as they need, and `timed`, for the call that must outlive a held lock, whose connections end a wait at
+ * `statementTimeoutMs`. A database reports only its first rerun as a warning, the signal {@link outlivingLockTimeout}
+ * waits for: a setup statement that ran into the timeout on a loaded machine would spend it before the call, so nothing
+ * but the call runs under the timeout.
+ */
 async function withBroker<T>(
 	scope: PostgresScope,
-	body: (state: IntercomBrokerStateStore) => Promise<T>,
+	body: (state: IntercomBrokerStateStore, timed: IntercomBrokerStateStore) => Promise<T>,
 	statementTimeoutMs = LOCK_TIMEOUT_MS,
 ) {
-	const { state, bus } = await openIntercomBrokerState({ openDatabase: () => scope.open({ statementTimeoutMs }) });
-	// A busy database, as on a loaded machine: as the test sets up, another session holds target-a's send lock past the
-	// lock timeout, so a setup write to target-a waits that long too.
-	const busy = await holder(scope);
-	await busy.hold(SEND_LOCK_SQL);
-	const idle = new Promise((resolve) => setTimeout(resolve, 2 * LOCK_TIMEOUT_MS))
-		.then(() => busy.release())
-		.finally(() => busy.end());
+	const setUp = await openIntercomBrokerState({ openDatabase: () => scope.open() });
 	try {
-		return await body(state);
+		const timed = await openIntercomBrokerState({ openDatabase: () => scope.open({ statementTimeoutMs }) });
+		// A busy database, as on a loaded machine: as the test sets up, another session holds target-a's send lock past
+		// the lock timeout, so a setup write to target-a waits that long too.
+		const busy = await holder(scope);
+		await busy.hold(SEND_LOCK_SQL);
+		const idle = new Promise((resolve) => setTimeout(resolve, 2 * LOCK_TIMEOUT_MS))
+			.then(() => busy.release())
+			.finally(() => busy.end());
+		try {
+			return await body(setUp.state, timed.state);
+		} finally {
+			await idle;
+			await timed.bus.close();
+			await timed.state.close();
+		}
 	} finally {
-		await idle;
-		await bus.close();
-		await state.close();
+		await setUp.bus.close();
+		await setUp.state.close();
 	}
 }
 
 describe.skipIf(postgresSkipReason !== undefined)("Intercom on PostgreSQL outlives a lock timeout", () => {
 	test("a send whose recipient's lock is held past the lock timeout is queued once the lock is free", async () => {
 		await withPostgresDatabase(async (scope) => {
-			await withBroker(scope, async (state) => {
+			await withBroker(scope, async (state, timed) => {
 				assert.equal((await state.reserveAndEnqueue!(...send("m-warm"))).status, "inserted");
 				const { answer, failure } = await outlivingLockTimeout(
 					scope,
 					// The lock domain of the recipient's sends, in the adapter's default schema.
 					{ sql: SEND_LOCK_SQL },
-					() => state.reserveAndEnqueue!(...send("m-1")),
+					() => timed.reserveAndEnqueue!(...send("m-1")),
 				);
 				assert.deepEqual([failure.code, failure.outcome], ["lock-conflict", "not-applied"]);
 				assert.equal(answer.status, "inserted");
@@ -166,7 +179,7 @@ describe.skipIf(postgresSkipReason !== undefined)("Intercom on PostgreSQL outliv
 		await withPostgresDatabase(async (scope) => {
 			await withBroker(
 				scope,
-				async (state) => {
+				async (state, timed) => {
 					const subject = {
 						kind: "presence",
 						targetIdentity: "target-a",
@@ -180,7 +193,7 @@ describe.skipIf(postgresSkipReason !== undefined)("Intercom on PostgreSQL outliv
 						{
 							sql: "SELECT 1 FROM atomic.intercom_leases WHERE kind = 'presence' AND key = 'target-a' FOR UPDATE",
 						},
-						() => state.leases.renewMany!([{ lease: acquired.lease, subject }]),
+						() => timed.leases.renewMany!([{ lease: acquired.lease, subject }]),
 					);
 					assert.deepEqual([failure.code, failure.outcome], ["lock-conflict", "not-applied"]);
 					assert.deepEqual(answer, [{ status: "renewed" }]);
@@ -199,14 +212,14 @@ describe.skipIf(postgresSkipReason !== undefined)("Intercom on PostgreSQL outliv
 
 	test("a claim that waits for a queued row past the lock timeout claims it once the row is free", async () => {
 		await withPostgresDatabase(async (scope) => {
-			await withBroker(scope, async (state) => {
+			await withBroker(scope, async (state, timed) => {
 				for (const id of ["m-1", "m-2"])
 					assert.equal((await state.reserveAndEnqueue!(...send(id))).status, "inserted");
 				const { answer, failure } = await outlivingLockTimeout(
 					scope,
 					{ sql: "SELECT 1 FROM atomic.intercom_outbox WHERE message_id = 'm-2' FOR UPDATE" },
 					() =>
-						state.outbox.claim({
+						timed.outbox.claim({
 							claimantId: "broker-b",
 							targetIdentity: "target-a",
 							staleAfterMs: OUTBOX_CLAIM_STALE_AFTER_MS,
@@ -227,7 +240,7 @@ describe.skipIf(postgresSkipReason !== undefined)("Intercom on PostgreSQL outliv
 
 	test("a delivery that waits for its claimed row past the lock timeout settles it once the row is free", async () => {
 		await withPostgresDatabase(async (scope) => {
-			await withBroker(scope, async (state) => {
+			await withBroker(scope, async (state, timed) => {
 				assert.equal((await state.reserveAndEnqueue!(...send("m-1"))).status, "inserted");
 				const claimed = await state.outbox.claim({
 					claimantId: "broker-b",
@@ -241,7 +254,7 @@ describe.skipIf(postgresSkipReason !== undefined)("Intercom on PostgreSQL outliv
 					// The database's lock, as a whole-database writer such as snapshot garbage collection holds it: a delivery
 					// waits for it with its start.
 					{ sql: "SELECT pg_advisory_xact_lock(hashtextextended('atomic:atomic', 0))" },
-					() => state.outbox.markDelivered(claimed.rows[0]!.claim),
+					() => timed.outbox.markDelivered(claimed.rows[0]!.claim),
 				);
 				assert.deepEqual([failure.code, failure.outcome], ["lock-conflict", "not-applied"]);
 				assert.equal(answer.status === "delivered" ? answer.row.state : answer.status, "delivered");
