@@ -297,8 +297,11 @@ interface BucketSlice {
 	readonly srcFileOffset: number;
 }
 
-/** Bytes the buckets a split compresses at once may hold in memory together (see `splitBdiffIntoAlignedChunks`). */
-const MAX_SPLIT_IN_FLIGHT_BYTES = 512 * 1024 * 1024;
+/**
+ * Bytes the buckets a split compresses at once may hold in memory together (see `splitBdiffIntoAlignedChunks`): what
+ * sixteen 8 MiB buckets of dense data held at most, raw and compressed, before layers used 64 MiB buckets.
+ */
+const MAX_SPLIT_IN_FLIGHT_BYTES = 256 * 1024 * 1024;
 
 /**
  * Splits a raw `BDIFFv1\0` file into fixed logical `chunkSizeBytes` bucket chunks, reusing
