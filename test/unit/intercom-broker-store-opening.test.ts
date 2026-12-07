@@ -330,7 +330,7 @@ test(
 
 test(
 	"a broker whose Intercom directory is removed and made again while the first registration's files are made ready writes nothing into the new one",
-	async () => {
+	async ({ skip }) => {
 		// An agent directory whose path is too long for a Unix socket in it: the broker's socket is elsewhere (as a Windows
 		// pipe always is), so the broker still serves once its Intercom directory is gone.
 		const { root, agentDir, socketPath } = await startBroker({}, `agent-${"d".repeat(96)}`);
@@ -356,7 +356,19 @@ test(
 		});
 		// While the files are made ready, the directory goes, and a later broker makes it again under the same path.
 		const directory = join(agentDir, "intercom");
-		rmSync(directory, { recursive: true, force: true });
+		try {
+			// Windows refuses to remove a file a process holds open, or a folder a file was just made in: the removal is tried
+			// again for about a second, as the thread making the files lets go of each one.
+			rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (process.platform !== "win32" || (code !== "EPERM" && code !== "EBUSY" && code !== "ENOTEMPTY"))
+				throw error;
+			// The broker held a file open throughout: on Windows the directory cannot go from under it, so there is no new
+			// directory to check.
+			first.destroy();
+			skip(`Windows kept the directory: ${code}`);
+		}
 		mkdirSync(directory);
 
 		await vi.waitFor(() => assert.ok(firstFrames.received.some((frame) => frame.type === "registered")), {
