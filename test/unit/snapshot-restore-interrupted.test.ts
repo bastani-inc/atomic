@@ -491,6 +491,72 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 		assert.deepEqual(readFileSync(aside[0]!), original);
 	});
 
+	test("a restore that recorded its image with nothing aside finishes on the next open", async () => {
+		const env = await behindHeadWorktree();
+		const done = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+		assert.equal(done.status, "restored");
+		await writeRestoreMarker(env.stateDir, {
+			version: 2,
+			chain: CHAIN,
+			snapshotId: "snap-finished",
+			generation: 2,
+			targetImagePath: env.imageB,
+			phase: "installed",
+			installedStamp: await readBackingFileStamp(env.imageB),
+			startedAt: new Date().toISOString(),
+		});
+
+		const reopened = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+
+		assert.equal(reopened.status, "current");
+		assert.equal(await readRestoreMarker(env.stateDir), undefined);
+	});
+
+	test("an image an earlier restore left aside is kept unless that restore finished with this worktree's record of the image", async () => {
+		const variants: [string, (marker: Record<string, unknown>) => Record<string, unknown> | undefined, string?][] = [
+			["the restore had not placed its image", (marker) => marker, "swapping"],
+			["the record is of another chain", (marker) => ({ ...marker, chain: "another-chain" })],
+			["the record is of another generation", (marker) => ({ ...marker, generation: 1 })],
+			[
+				"the record names another image",
+				(marker) => ({ ...marker, imagePath: `${String(marker.imagePath)}.other` }),
+			],
+			["the record keeps no stamp of the image", ({ imageStamp: _stamp, ...marker }) => marker],
+			["there is no record", () => undefined],
+		];
+		for (const [what, recordOf, phase] of variants) {
+			const env = await behindHeadWorktree();
+			const done = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+			assert.equal(done.status, "restored", what);
+			const leftover = join(dirname(env.imageB), `.atomic-restore-prev-1-${randomUUID()}${extname(env.imageB)}`);
+			copyFileSync(env.imageB, leftover);
+			await writeRestoreMarker(env.stateDir, {
+				version: 2,
+				chain: CHAIN,
+				snapshotId: "snap-finished",
+				generation: 2,
+				targetImagePath: env.imageB,
+				backupImagePath: leftover,
+				phase: phase === "swapping" ? "swapping" : "installed",
+				originalStamp: await readBackingFileStamp(leftover),
+				originalClean: false,
+				installedStamp: await readBackingFileStamp(leftover),
+				startedAt: new Date().toISOString(),
+			});
+			const chainMarker = join(env.stateDir, "chain.json");
+			const record = recordOf(JSON.parse(readFileSync(chainMarker, "utf8")) as Record<string, unknown>);
+			if (record === undefined) rmSync(chainMarker);
+			else writeFileSync(chainMarker, JSON.stringify(record));
+
+			await assert.rejects(
+				restoreSnapshot({ cwd: env.workB, chain: CHAIN, imagePath: env.imageB, ...env.common }),
+				(error) => error instanceof SnapshotError && error.code === "chain-conflict",
+				what,
+			);
+			assert.equal(existsSync(leftover), true, what);
+		}
+	});
+
 	test("a restore that recorded its image but crashed before cleaning up finishes the cleanup on the next open", async () => {
 		const env = await behindHeadWorktree();
 		const done = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
@@ -538,6 +604,32 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 
 		assert.equal(existsSync(stray), true);
 		assert.deepEqual(readFileSync(stray), strayBytes);
+	});
+
+	test("a marker that names another image as its target never moves the image it names aside", async () => {
+		const env = await behindHeadWorktree();
+		await env.mount.controller.unmount({ imagePath: env.imageB, mountPoint: env.workB, format: "xfs-raw" });
+		const originalStamp = await readBackingFileStamp(env.imageB);
+		const backup = join(dirname(env.imageB), `.atomic-restore-prev-1-${randomUUID()}${extname(env.imageB)}`);
+		renameSync(env.imageB, backup);
+		const backupBytes = readFileSync(backup);
+		await writeRestoreMarker(env.stateDir, {
+			version: 2,
+			chain: CHAIN,
+			snapshotId: "snap-elsewhere",
+			generation: 2,
+			targetImagePath: join(dirname(env.imageB), `elsewhere${extname(env.imageB)}`),
+			backupImagePath: backup,
+			phase: "swapping",
+			originalStamp,
+			originalClean: true,
+			startedAt: new Date().toISOString(),
+		});
+
+		await restoreSnapshot({ cwd: env.workB, chain: CHAIN, force: true, ...env.common }).catch(() => undefined);
+
+		assert.equal(existsSync(backup), true);
+		assert.deepEqual(readFileSync(backup), backupBytes);
 	});
 });
 

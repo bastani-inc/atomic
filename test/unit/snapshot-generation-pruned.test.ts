@@ -141,6 +141,17 @@ describe("rolling back or forking to a generation the chain does not have", () =
 				return true;
 			});
 		}
+
+		// No generation comes before the first, so generation 0 was never kept, not pruned.
+		await assert.rejects(
+			rollbackSnapshot({ ...machineIn(root, store, "h"), chain: "c1", to: 0 }),
+			(error: unknown) => {
+				assert.ok(error instanceof SnapshotError, String(error));
+				assert.equal(error.code, "generation-not-found", error.message);
+				assert.match(error.message, /^Generation 0 does not exist on chain "c1"; its newest generation is 5/u);
+				return true;
+			},
+		);
 	}, 120_000);
 });
 
