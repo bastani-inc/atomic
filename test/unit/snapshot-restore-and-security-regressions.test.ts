@@ -215,7 +215,15 @@ describe("snapshot restore, fork, security, and platform regressions", () => {
 		const s2 = await saveSnapshot({ cwd: workA, chain: "c1", agentDir, env: {}, snapshots });
 		assert.equal(s2.saved, true);
 
-		const rb = await rollbackSnapshot({ cwd: workA, chain: "c1", generation: 1, force: true, agentDir, env: {}, snapshots });
+		const rb = await rollbackSnapshot({
+			cwd: workA,
+			chain: "c1",
+			generation: 1,
+			force: true,
+			agentDir,
+			env: {},
+			snapshots,
+		});
 		assert.equal(rb.status, "restored");
 		if (rb.status === "restored") {
 			assert.equal(rb.generation, 3);

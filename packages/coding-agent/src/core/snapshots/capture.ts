@@ -1093,9 +1093,7 @@ export async function listSnapshots(options: ListSnapshotsOptions = {}): Promise
 	return listSnapshotsInternal(options);
 }
 
-export async function listSnapshotsInternal(
-	options: ListSnapshotsOptions & SnapshotCliLayerOptions = {},
-): Promise<{
+export async function listSnapshotsInternal(options: ListSnapshotsOptions & SnapshotCliLayerOptions = {}): Promise<{
 	readonly chain: string;
 	readonly head?: SnapshotHeadSummary;
 	readonly generations: readonly SnapshotGenerationRecord[];
