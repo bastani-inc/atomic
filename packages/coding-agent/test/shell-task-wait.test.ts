@@ -5,11 +5,12 @@ import { Value } from "typebox/value";
 import { test, vi } from "vitest";
 import type { AgentTaskHostBinding } from "../src/core/tasks/agent-adapter.js";
 import { AgentTaskHost } from "../src/core/tasks/agent-adapter.js";
-import type { OperationId, TaskId, WaitOutcome } from "../src/core/tasks/contracts.js";
+import type { TaskId, WaitOutcome } from "../src/core/tasks/contracts.js";
 import { createBashToolDefinition } from "../src/core/tools/bash.js";
 import { executeSupervisedCommand } from "../src/core/tools/bash-pty-native.js";
 import { createPowerShellToolDefinition } from "../src/core/tools/powershell.js";
 import { initTheme } from "../src/modes/interactive/theme/theme.js";
+import { type ShellGate, shellGate } from "./helpers/shell-gate.js";
 
 function host(
 	wait: NonNullable<NonNullable<AgentTaskHostBinding["tasks"]>["wait"]> = { kind: "automatic", commandBudgetMs: 0 },
@@ -29,29 +30,32 @@ function acceptsShellInput(tool: ReturnType<typeof createBashToolDefinition>, in
 	}
 }
 
-async function release(owner: AgentTaskHost, id: TaskId) {
-	const task = owner.resolveTask(id);
-	assert.ok(task.ok);
-	const input = owner.ownerBinding.supervisor.taskStdin(task.value);
-	assert.ok(input.ok);
-	assert.ok(
-		(
-			await owner.ownerBinding.supervisor.writeTaskInput(input.value, crypto.randomUUID() as OperationId, {
-				kind: "bytes",
-				bytes: Buffer.from("ready\n"),
-			})
-		).ok,
-	);
+/** Where a launched command waits until its test releases it. */
+const GATE = "<gate>";
+/** The gates each command still waits at, in order, by its task ID: `release` opens the next. */
+const gates = new Map<TaskId, ShellGate[]>();
+
+function release(id: TaskId) {
+	const gate = gates.get(id)?.shift();
+	assert.ok(gate, `${id} waits at a gate`);
+	gate.open();
 }
 
-async function launch(owner: AgentTaskHost, command = "read value; printf 'hello'; exit 7", timeout = 10) {
+async function launch(owner: AgentTaskHost, command = `${GATE}; printf 'hello'; exit 7`, timeout = 10) {
+	const waits: ShellGate[] = [];
 	const result = await createBashToolDefinition(process.cwd(), { taskOwner: owner.ownerBinding }).execute("launch", {
-		command,
+		command: command.replaceAll(GATE, () => {
+			const gate = shellGate("bash");
+			waits.push(gate);
+			return gate.command;
+		}),
 		timeout,
 		wait: { kind: "background" },
 	});
 	assert.equal(result.details?.observation?.kind, "yielded");
-	return result.details!.observation!.taskId;
+	const id = result.details!.observation!.taskId;
+	gates.set(id, waits);
+	return id;
 }
 
 for (const factory of [createBashToolDefinition, createPowerShellToolDefinition]) {
@@ -229,7 +233,7 @@ for (const factory of [createBashToolDefinition, createPowerShellToolDefinition]
 				} as never);
 				assert.equal(yielded.details?.observation?.kind, "yielded");
 				assert.equal(yielded.details?.observation?.taskId, id);
-				await release(owner, id);
+				release(id);
 				const settled = await tool.execute("wait-finish", {
 					action: "wait",
 					id,
@@ -282,7 +286,7 @@ for (const factory of [createBashToolDefinition, createPowerShellToolDefinition]
 					assert.equal(result.details?.observation?.taskId, id);
 					assert.equal(result.details?.observation?.kind, "yielded");
 				}
-				await release(owner, id);
+				release(id);
 				const result = await tool.execute("wait", { action: "wait", id, budgetMs: 5000 });
 				assert.equal(result.details?.observation?.kind, "settled");
 				assert.equal(result.details?.exitCode, 7);
@@ -299,7 +303,7 @@ for (const factory of [createBashToolDefinition, createPowerShellToolDefinition]
 		async () => {
 			const owner = host({ kind: "until-settled" });
 			try {
-				const id = await launch(owner, "read value; printf survived");
+				const id = await launch(owner, `${GATE}; printf survived`);
 				const tool = factory(process.cwd(), { taskOwner: owner.ownerBinding });
 				const controller = new AbortController();
 				const waiting = tool.execute("wait", { action: "wait", id }, controller.signal);
@@ -309,7 +313,7 @@ for (const factory of [createBashToolDefinition, createPowerShellToolDefinition]
 				const messageWait = tool.execute("wait", { action: "wait", id });
 				owner.yieldTaskWaits("input-needed");
 				assert.equal((await messageWait).details?.observation?.kind, "yielded");
-				await release(owner, id);
+				release(id);
 				const result = await tool.execute("wait", { action: "wait", id });
 				assert.equal(result.details?.observation?.kind, "settled");
 				assert.match(result.content[0].text, /survived/);
@@ -367,7 +371,7 @@ for (const factory of [createBashToolDefinition, createPowerShellToolDefinition]
 			const owner = host();
 			try {
 				const id = await launch(owner);
-				await release(owner, id);
+				release(id);
 				const tool = factory(process.cwd(), { taskOwner: owner.ownerBinding });
 				const result = await tool.execute("wait", { action: "wait", id, budgetMs: 10_000 });
 				assert.equal(result.details?.exitCode, 7);
@@ -381,7 +385,7 @@ for (const factory of [createBashToolDefinition, createPowerShellToolDefinition]
 		`${factory.name} owner closure does not wait for observation budget`,
 		async () => {
 			const owner = host({ kind: "until-settled" });
-			const id = await launch(owner, "read value");
+			const id = await launch(owner, GATE);
 			const tool = factory(process.cwd(), { taskOwner: owner.ownerBinding });
 			const waiting = tool.execute("wait", { action: "wait", id, budgetMs: 60000 });
 			// Attach rejection handling before closure can dispose the native wait.
@@ -407,9 +411,9 @@ for (const factory of [createBashToolDefinition, createPowerShellToolDefinition]
 			try {
 				const id = await launch(
 					owner,
-					"read value; printf '\\377\\000'; printf 'a\\n%.0s' {1..4094}; printf 'a\\342\\202\\254\\033[31mred\\033[0m\\n'; read value",
+					`${GATE}; printf '\\377\\000'; printf 'a\\n%.0s' {1..4094}; printf 'a\\342\\202\\254\\033[31mred\\033[0m\\n'; ${GATE}`,
 				);
-				await release(owner, id);
+				release(id);
 				const task = owner.resolveTask(id);
 				assert.ok(task.ok);
 				await vi.waitFor(
@@ -460,10 +464,10 @@ for (const factory of [createBashToolDefinition, createPowerShellToolDefinition]
 		async () => {
 			const owner = host();
 			try {
-				const id = await launch(owner, "read value; printf '%100000s' x; printf '\\nretained-end\\n'");
+				const id = await launch(owner, `${GATE}; printf '%100000s' x; printf '\\nretained-end\\n'`);
 				const { supervisor, owner: lease } = owner.ownerBinding;
 				const tool = factory(process.cwd(), { taskOwner: { supervisor, owner: lease } });
-				await release(owner, id);
+				release(id);
 				const result = await tool.execute("wait", { action: "wait", id, budgetMs: 5000 });
 				assert.equal(result.details?.observation?.kind, "settled");
 				assert.match(result.content[0].text, /retained-end/);
@@ -482,7 +486,7 @@ test.runIf(process.platform !== "win32")(
 		try {
 			const tool = createBashToolDefinition(process.cwd(), { taskOwner: owner.ownerBinding });
 			const timed = await tool.execute("launch", {
-				command: "read value",
+				command: "sleep 600",
 				timeout: 2,
 				wait: { kind: "background" },
 			});
@@ -494,7 +498,7 @@ test.runIf(process.platform !== "win32")(
 				),
 				timed.content[0].text,
 			);
-			const open = await tool.execute("launch", { command: "read value", wait: { kind: "background" } });
+			const open = await tool.execute("launch", { command: "sleep 600", wait: { kind: "background" } });
 			const openId = open.details?.observation?.taskId;
 			assert.ok(openId);
 			assert.ok(
@@ -536,8 +540,9 @@ test.runIf(process.platform === "win32" || !!process.env.ATOMIC_TEST_PWSH)(
 								),
 						};
 			const tool = createPowerShellToolDefinition(process.cwd(), { taskOwner, operations });
+			const gate = shellGate("powershell", "Write-Output 'héllo €'; exit 7");
 			const started = await tool.execute("launch", {
-				command: "$value = [Console]::ReadLine(); Write-Output 'héllo €'; exit 7",
+				command: gate.command,
 				wait: { kind: "background" },
 				timeout: 20,
 			});
@@ -547,7 +552,7 @@ test.runIf(process.platform === "win32" || !!process.env.ATOMIC_TEST_PWSH)(
 				(await tool.execute("wait", { action: "wait", id, budgetMs: 0 })).details?.observation?.taskId,
 				id,
 			);
-			await release(owner, id);
+			gate.open();
 			const result = await tool.execute("wait", { action: "wait", id, budgetMs: 10000 });
 			assert.equal(result.details?.observation?.kind, "settled");
 			assert.equal(result.details?.exitCode, 7);

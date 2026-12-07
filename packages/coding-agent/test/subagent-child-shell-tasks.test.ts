@@ -13,10 +13,11 @@ import type { SessionEntry } from "../src/core/session-manager-types.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import { childDeliveryCount, childLaunchCount, keptChildNoticeCount } from "../src/core/tasks/child-command-owner.js";
 import { TASK_COMPLETION_MESSAGE_TYPE } from "../src/core/tasks/completion.js";
-import type { OperationId, TaskId } from "../src/core/tasks/contracts.js";
+import type { TaskId } from "../src/core/tasks/contracts.js";
 import { getOwnerTaskStore } from "../src/core/tasks/owner-store.js";
 import type { BashToolDetails } from "../src/core/tools/bash.js";
 import { linkSharedTranspileCache } from "./helpers/shared-transpile-cache.ts";
+import { type ShellGate, shellGate } from "./helpers/shell-gate.js";
 import { createTestResourceLoader } from "./utilities.js";
 
 vi.mock("../src/utils/shell.js", async (importOriginal) => {
@@ -55,10 +56,12 @@ const nativeShell: ShellName = process.platform === "win32" ? "powershell" : "ba
 const powerShellRunnable = process.platform === "win32" || !!process.env.ATOMIC_TEST_PWSH;
 const runnableShells: ShellName[] =
 	powerShellRunnable && nativeShell === "bash" ? ["bash", "powershell"] : [nativeShell];
-const waitingCommands: Record<ShellName, string> = {
-	powershell: "$value = [Console]::ReadLine(); Write-Output 'child shell done'; exit 3",
-	bash: "read value; printf 'child shell done'; exit 3",
+const afterGate: Record<ShellName, string> = {
+	powershell: "Write-Output 'child shell done'; exit 3",
+	bash: "printf 'child shell done'; exit 3",
 };
+/** Each shell's gate, by its task ID: `release` opens it. */
+const gates = new Map<TaskId, ShellGate>();
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -124,29 +127,23 @@ async function childOf(parent: AgentSession, root: string, sessionManager = Sess
 }
 
 async function startBackground(session: AgentSession, name: ShellName): Promise<TaskId> {
+	const gate = shellGate(name, afterGate[name]);
 	const result = await tool(session, name).execute("launch", {
-		command: waitingCommands[name],
+		command: gate.command,
 		wait: { kind: "background" },
 		timeout: 20,
 	});
 	const observation = (result.details as BashToolDetails).observation;
 	assert.equal(observation?.kind, "yielded");
 	assert.ok(observation);
+	gates.set(observation.taskId, gate);
 	return observation.taskId;
 }
 
-async function release(owner: AgentSession, id: TaskId) {
-	const host = owner.getAgentTaskHost();
-	const task = host.resolveTask(id);
-	assert.ok(task.ok);
-	const { supervisor } = host.ownerBinding;
-	const input = supervisor.taskStdin(task.value);
-	assert.ok(input.ok);
-	const written = await supervisor.writeTaskInput(input.value, crypto.randomUUID() as OperationId, {
-		kind: "bytes",
-		bytes: Buffer.from("go\n"),
-	});
-	assert.ok(written.ok);
+function release(id: TaskId) {
+	const gate = gates.get(id);
+	assert.ok(gate, `${id} was started with a gate`);
+	gate.open();
 }
 
 function ownerTaskIds(owner: AgentSession): string[] {
@@ -210,7 +207,7 @@ test("a resumed child receives a prior run's shell notice without another shell 
 	child.dispose();
 
 	const { child: resumed } = await childOf(parent, root, manager);
-	await release(parent, shell);
+	release(shell);
 
 	await vi.waitFor(() => assert.equal(completionNotices(resumed, shell), 1), { timeout: 10000 });
 	await vi.waitFor(() => assert.ok(acknowledgedBy(parent, shell)), { timeout: 10000 });
@@ -232,7 +229,7 @@ test("a taken child notice retries until acknowledgement and is then forgotten (
 		return appendEntries(entries);
 	});
 
-	await release(parent, shell);
+	release(shell);
 	await vi.waitFor(() => assert.equal(failedAcknowledgements, 1), { timeout: 10000 });
 	assert.equal(completionNotices(child, shell), 1);
 	assert.equal(acknowledgedBy(parent, shell), false);
@@ -269,7 +266,7 @@ test("a child's settled and acknowledged shells leave no launch record in the pa
 	}
 	await vi.waitFor(() => assert.equal(childLaunchCount(host), background.length), { timeout: 10000 });
 
-	for (const shell of background) await release(parent, shell);
+	for (const shell of background) release(shell);
 	await vi.waitFor(
 		() => {
 			for (const shell of background) assert.ok(acknowledgedBy(parent, shell));
@@ -298,7 +295,7 @@ test("a child acknowledgement that lands after its parent's task owner closed st
 		return appendEntries(entries);
 	});
 
-	await release(parent, shell);
+	release(shell);
 	await acknowledging.promise;
 	assert.equal(childDeliveryCount(host), 1);
 	await parent.closeSessionTasks();
@@ -342,9 +339,9 @@ test("a failed own notice in a mixed batch never repeats the child's notice (#53
 		return appendMessage(...args);
 	});
 
-	await release(parent, own);
+	release(own);
 	await gateHit.promise;
-	await release(parent, shell);
+	release(shell);
 	// The child's notice goes on while the parent's own notice is still being saved (#7111).
 	await vi.waitFor(() => assert.equal(completionNotices(child, shell), 1), { timeout: 10000 });
 	gate.resolve();
@@ -436,7 +433,7 @@ for (const name of runnableShells) {
 		const polled = await tool(child, name).execute("poll", { action: "wait", id, budgetMs: 0 });
 		assert.equal((polled.details as BashToolDetails).observation?.kind, "yielded");
 
-		await release(parent, id);
+		release(id);
 		const settled = await tool(child, name).execute("settle", { action: "wait", id, budgetMs: 10000 });
 		assert.equal((settled.details as BashToolDetails).exitCode, 3);
 		assert.match(text(settled), /child shell done/);
@@ -459,7 +456,7 @@ test("a subagent does not get its shell's notice again when the engine stopped b
 		acknowledging.resolve();
 		return new Promise<string[]>(() => {});
 	});
-	await release(parent, shell);
+	release(shell);
 	await acknowledging.promise;
 	assert.equal(completionNotices(child, shell), 1);
 	endExecution();
@@ -524,7 +521,7 @@ test("a subagent's shell notice reaches only that subagent: while it runs, and w
 	const childId = child.sessionManager.getSessionId();
 
 	const whileRunning = await startBackground(child, nativeShell);
-	await release(parent, whileRunning);
+	release(whileRunning);
 	await vi.waitFor(() => assert.equal(completionNotices(child, whileRunning), 1), { timeout: 10000 });
 	assert.equal(completionNotices(parent, whileRunning), 0);
 
@@ -532,7 +529,7 @@ test("a subagent's shell notice reaches only that subagent: while it runs, and w
 	endExecution();
 	await child.closeSessionTasks();
 	child.dispose();
-	await release(parent, afterEnd);
+	release(afterEnd);
 	await vi.waitFor(() => assert.ok(intentRecorded(parent, afterEnd)), { timeout: 10000 });
 	await vi.waitFor(() => assert.equal(keptChildNoticeCount(parent.getAgentTaskHost(), childId), 1), {
 		timeout: 10000,
@@ -563,11 +560,11 @@ test("an ended subagent's shell notice waits for its next run across a restart a
 	ended.child.dispose();
 
 	// The ended subagent's shell finishes first: its notice waits for it, and the running subagent's goes on.
-	await release(parent, endedShell);
+	release(endedShell);
 	await vi.waitFor(() => assert.equal(keptChildNoticeCount(parent.getAgentTaskHost(), endedId), 1), {
 		timeout: 10000,
 	});
-	await release(parent, runningShell);
+	release(runningShell);
 	await vi.waitFor(() => assert.ok(acknowledgedBy(parent, runningShell)), { timeout: 10000 });
 	assert.equal(completionNotices(running.child, runningShell), 1);
 	assert.equal(acknowledgedBy(parent, endedShell), false, "the ended subagent's notice still waits for it");
@@ -609,9 +606,9 @@ test("a subagent gets its shell's notice while its parent waits on a detached ca
 
 	const parentShell = await startBackground(parent, nativeShell);
 	const childShell = await startBackground(child, nativeShell);
-	await release(parent, parentShell);
+	release(parentShell);
 	await vi.waitFor(() => assert.ok(intentRecorded(parent, parentShell)), { timeout: 10000 });
-	await release(parent, childShell);
+	release(childShell);
 	await vi.waitFor(() => assert.equal(completionNotices(child, childShell), 1), { timeout: 10000 });
 	await vi.waitFor(() => assert.ok(acknowledgedBy(parent, childShell)), { timeout: 10000 });
 
@@ -651,7 +648,7 @@ test("a subagent's shell notices are recorded in the subagent's session, never t
 	const { child } = await childOf(parent, root, await inParentStore(parent, root));
 	const shells: TaskId[] = [];
 	for (let index = 0; index < 3; index++) shells.push(await startBackground(child, nativeShell));
-	for (const shell of shells) await release(parent, shell);
+	for (const shell of shells) release(shell);
 	for (const shell of shells)
 		await vi.waitFor(() => assert.equal(completionNotices(child, shell), 1), { timeout: 10000 });
 	await vi.waitFor(() => assert.deepEqual(noticeRecords(child, shells), { real: 3, fallback: 3, acknowledged: 6 }), {
@@ -701,7 +698,7 @@ test("a subagent kept in a file of its own has its shell notices recorded in tha
 	const { child } = await childOf(parent, root, manager);
 	const shells: TaskId[] = [];
 	for (let index = 0; index < 2; index++) shells.push(await startBackground(child, nativeShell));
-	for (const shell of shells) await release(parent, shell);
+	for (const shell of shells) release(shell);
 	for (const shell of shells)
 		await vi.waitFor(() => assert.equal(completionNotices(child, shell), 1), { timeout: 10000 });
 	await vi.waitFor(
@@ -722,7 +719,7 @@ test("a shell of a subagent kept in a file of its own that finishes after its ru
 	const store = parent.sessionManager.getSessionStore();
 	const { childFile, shell } = await endWhileShellRuns(parent, root, await inOwnFile(root));
 	assert.ok(childFile);
-	await release(parent, shell);
+	release(shell);
 	await vi.waitFor(() => assert.equal(noticeRecords(fileEntries(childFile), [shell]).real, 1), { timeout: 10000 });
 	await parent.closeSessionTasks();
 	parent.dispose();
@@ -748,7 +745,7 @@ test("a shell notice of a subagent whose session file was deleted is saved nowhe
 	assert.ok(childFile);
 	rmSync(childFile);
 	const reported = debugEvents.length;
-	await release(parent, shell);
+	release(shell);
 
 	await vi.waitFor(() => assert.deepEqual(debugEvents.slice(reported), ["task-notice-without-session"]), {
 		timeout: 10000,
@@ -762,7 +759,7 @@ test("a subagent's shell that finishes after its run ended is recorded in its se
 	const root = tempRoot();
 	const parent = await newSession(root);
 	const { childId, shell } = await endWhileShellRuns(parent, root);
-	await release(parent, shell);
+	release(shell);
 	await vi.waitFor(async () => assert.equal(noticeRecords(await storedEntries(parent, childId), [shell]).real, 1), {
 		timeout: 10000,
 	});
@@ -784,7 +781,7 @@ test("a subagent's shell notice saved in its session reaches it once after its p
 	const parent = await newSession(root);
 	const store = parent.sessionManager.getSessionStore();
 	const { childId, shell } = await endWhileShellRuns(parent, root);
-	await release(parent, shell);
+	release(shell);
 	await vi.waitFor(async () => assert.equal(noticeRecords(await storedEntries(parent, childId), [shell]).real, 1), {
 		timeout: 10000,
 	});
@@ -814,7 +811,7 @@ test("a subagent's shell notice whose session was deleted is saved nowhere, and 
 	const { childId, shell } = await endWhileShellRuns(parent, root);
 	await parent.sessionManager.deleteSession(childId);
 	const reported = debugEvents.length;
-	await release(parent, shell);
+	release(shell);
 
 	await vi.waitFor(() => assert.deepEqual(debugEvents.slice(reported), ["task-notice-without-session"]), {
 		timeout: 10000,
@@ -872,7 +869,7 @@ test("child shells outlive the child session in the parent's owner", async () =>
 	child.dispose();
 
 	assert.deepEqual(ownerTaskIds(parent), [id]);
-	await release(parent, id);
+	release(id);
 	const settled = await tool(parent, nativeShell).execute("settle", { action: "wait", id, budgetMs: 10000 });
 	assert.equal((settled.details as BashToolDetails).exitCode, 3);
 });

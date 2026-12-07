@@ -36,13 +36,13 @@ function harness(slots: CommandSlotSettings, resourceAdmission?: ResourceAdmissi
 		...(resourceAdmission ? { resourceAdmission } : {}),
 	});
 	const { supervisor, owner } = host.ownerBinding;
-	/** Starts a command that marks `name` when it runs, then waits for its input, as a dev server would. */
+	/** Starts a command that marks `name` when it runs, then runs on, as a dev server would. */
 	const launch = async (name: string, launchedBy?: string): Promise<TaskLease> => {
 		const started = await supervisor.startCommandTask(
 			owner,
 			{
 				kind: "command",
-				command: `touch '${join(dir, name)}'; read value`,
+				command: `touch '${join(dir, name)}'; sleep 600`,
 				terminal: { kind: "pipe" },
 				...(launchedBy ? { launchedBy } : {}),
 			},
@@ -194,7 +194,7 @@ test.runIf(posix)(
 			const first = await run.launch("first");
 			const launching = run.supervisor.startCommandTask(
 				run.host.ownerBinding.owner,
-				{ kind: "command", command: `touch '${run.dir}/late'; read value`, terminal: { kind: "pipe" } },
+				{ kind: "command", command: `touch '${run.dir}/late'; sleep 600`, terminal: { kind: "pipe" } },
 				crypto.randomUUID() as OperationId,
 			);
 			// The claim is made at once; its task is admitted later.
@@ -387,7 +387,7 @@ test.runIf(posix)("a session's tasks.maxShellCommands setting queues its shells 
 		const bash = harness.session.agent.state.tools.find((tool) => tool.name === "bash");
 		assert.ok(bash);
 		const launch = (id: string) =>
-			bash.execute(id, { command: "read value", wait: { kind: "background" }, timeout: 30 }) as Promise<{
+			bash.execute(id, { command: "sleep 600", wait: { kind: "background" }, timeout: 30 }) as Promise<{
 				details?: BashToolDetails;
 			}>;
 		const first = await launch("first");
@@ -638,7 +638,7 @@ test.runIf(posix)("a queued launch given its slot before its task is admitted st
 		// The claim is made before the native admission is awaited, so this launch waits in the queue meanwhile.
 		const pending = run.supervisor.startCommandTask(
 			run.host.ownerBinding.owner,
-			{ kind: "command", command: `touch '${join(run.dir, "early")}'; read value`, terminal: { kind: "pipe" } },
+			{ kind: "command", command: `touch '${join(run.dir, "early")}'; sleep 600`, terminal: { kind: "pipe" } },
 			crypto.randomUUID() as OperationId,
 		);
 		slots.maxShellCommands = 2;
