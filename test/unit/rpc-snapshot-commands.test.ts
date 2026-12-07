@@ -430,7 +430,7 @@ describe("RPC rollback_snapshot and fork_snapshot use the session's snapshot set
 		);
 	});
 
-	test("fork with newChain forks the session's own folder, and without a source or newChain says what to pass", async () => {
+	test("fork with newChain forks the session's own folder, and without a source or newChain forks a generation of the session's chain", async () => {
 		const ws = newWorkspace("atomic-rpc-fork-new-chain-");
 		const { rpc } = await rpcSession(ws, { on: true, storage: ws.storageUrl } as SnapshotSdkOptions);
 		const fromFolder = await send(rpc, { type: "fork_snapshot", newChain: true });
@@ -443,6 +443,14 @@ describe("RPC rollback_snapshot and fork_snapshot use the session's snapshot set
 			],
 		);
 		const nothing = await send(rpc, { type: "fork_snapshot", generation: 1 });
-		assert.deepEqual([nothing.success, nothing.errorDetails], [false, { code: "no-chain", retryable: false }]);
+		// Without a source or newChain, the fork reads the session's own chain, as list_snapshots does; it has no generations yet.
+		assert.deepEqual(
+			[nothing.success, nothing.errorDetails],
+			[false, { code: "generation-not-found", retryable: false }],
+		);
+		assert.match(
+			nothing.success ? "" : (nothing.error ?? ""),
+			/^Generation 1 does not exist on chain "[^"]+", which has no snapshots in this storage\./u,
+		);
 	});
 });

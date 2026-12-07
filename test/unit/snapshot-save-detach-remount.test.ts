@@ -4,14 +4,18 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+	AuthStorage,
+	createAgentSession,
 	initSnapshotWorktree,
 	listSnapshots,
+	ModelRuntime,
 	prepareSnapshotBase,
 	SnapshotError,
 	type SnapshotMountContext,
 	type SnapshotMountController,
 	saveSnapshot,
 } from "@bastani/atomic";
+import { registerFauxProvider } from "@bastani/atomic-ai/compat";
 import { afterEach, describe, test, vi } from "vitest";
 import {
 	commandInFolder,
@@ -19,6 +23,7 @@ import {
 	quoteShellWord,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
 import { readChainMarker, resolveWorktreeStateDir } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { createRpcCommandHandler } from "../../packages/coding-agent/src/modes/rpc/rpc-command-handler.js";
 
 /**
  * While `fullUnder` is set, the file system under that folder reports 5 MiB free, as a full disk does. While
@@ -172,7 +177,7 @@ async function worktree(controller: SnapshotMountController, folder = "work") {
 		saveSnapshot({ cwd: folderPath, chain: "doc", reason: "manual", snapshots, agentDir, env: {} });
 	const recordedChain = async () =>
 		(await readChainMarker((await resolveWorktreeStateDir(snapshots.imageDir, cwd)).stateDir))?.chain;
-	return { cwd, edit, save, saveAt, generations, quickCopy, root, recordedChain };
+	return { cwd, edit, save, saveAt, generations, quickCopy, root, recordedChain, snapshots, agentDir };
 }
 
 const restoreCommand = (cwd: string) => `\`atomic snapshots restore --chain doc --into ${quoteShellWord(cwd)}\``;
@@ -347,21 +352,113 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 		assert.doesNotMatch(report.error.message, /restore --chain/u);
 	});
 
-	test("a turn-end or manual save never detaches a worktree whose image folder can't make a quick copy", async (context) => {
+	test("a turn-end save never detaches a worktree whose image folder can't make a quick copy", async (context) => {
 		const mock = fakeMounts();
 		const { cwd, edit, save, generations, quickCopy } = await worktree(mock.controller);
 		if (quickCopy) context.skip();
 		edit(8192, 0xdd);
 		const before = mock.calls.length;
 
-		for (const reason of ["turn-end", "manual"] as const) {
-			const report = await save({ reason });
-			if (report.saved) throw new Error(`a ${reason} save detached the worktree`);
-			assert.equal(report.error.code, "no-quick-copy");
-		}
+		const report = await save({ reason: "turn-end" });
+		if (report.saved) throw new Error("a turn-end save detached the worktree");
+		assert.equal(report.error.code, "no-quick-copy");
 		assert.deepEqual(mock.calls.slice(before), []);
 		assert.ok(mock.mounted.has(cwd));
 		assert.deepEqual(await generations(), []);
+	});
+
+	test("a manual save where the image folder can't make a quick copy detaches the worktree, saves it and mounts it again", async (context) => {
+		const mock = fakeMounts();
+		const { cwd, edit, save, generations, quickCopy } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		edit(8192, 0xdd);
+
+		// As the reference's minimal example calls it: no reason, so a manual save.
+		let before = mock.calls.length;
+		const first = await save({});
+		assert.equal(first.saved, true, first.saved ? "" : first.error.message);
+		assert.deepEqual(mock.calls.slice(before), ["unmount", "mount"], "detached to save, then mounted again");
+		assert.ok(mock.mounted.has(cwd));
+
+		edit(12288, 0xde);
+		before = mock.calls.length;
+		const second = await save({ reason: "manual" });
+		assert.equal(second.saved, true, second.saved ? "" : second.error.message);
+		assert.deepEqual(mock.calls.slice(before), ["unmount", "mount"]);
+		assert.ok(mock.mounted.has(cwd));
+		assert.deepEqual(await generations(), [1, 2]);
+	});
+
+	test("a manual save a host checkpoints never detaches the worktree", async () => {
+		const mock = fakeMounts({ checkpoint: true });
+		const { cwd, edit, save, generations } = await worktree(mock.controller);
+		edit(8192, 0xd1);
+		const before = mock.calls.length;
+
+		const report = await save({});
+
+		assert.equal(report.saved, true, report.saved ? "" : report.error.message);
+		assert.deepEqual(mock.calls.slice(before), ["checkpoint"]);
+		assert.ok(mock.mounted.has(cwd));
+		assert.deepEqual(await generations(), [1]);
+	});
+
+	test("a manual save where the image folder makes quick copies keeps the worktree mounted and never detaches it", async (context) => {
+		const mock = fakeMounts();
+		const { cwd, edit, save, generations, quickCopy } = await worktree(mock.controller);
+		if (!quickCopy) context.skip();
+		edit(8192, 0xd2);
+		const before = mock.calls.length;
+
+		const report = await save({});
+
+		assert.equal(report.saved, true, report.saved ? "" : report.error.message);
+		assert.ok(!mock.calls.slice(before).includes("unmount"), mock.calls.slice(before).join(", "));
+		assert.ok(mock.mounted.has(cwd));
+		assert.deepEqual(await generations(), [1]);
+	});
+
+	test("an RPC save_snapshot where the image folder can't make a quick copy saves and mounts the worktree again", async (context) => {
+		const mock = fakeMounts();
+		const { cwd, edit, generations, quickCopy, root, snapshots, agentDir } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		const faux = registerFauxProvider();
+		const credentials = AuthStorage.inMemory();
+		await credentials.modify(faux.getModel().provider, async () => ({ type: "api_key", key: "faux-key" }));
+		const modelRuntime = await ModelRuntime.create({ credentials, modelsPath: join(root, "models.json") });
+		const model = faux.getModel();
+		modelRuntime.registerProvider(model.provider, { baseUrl: model.baseUrl, api: model.api, models: [{ ...model }] });
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			modelRuntime,
+			model,
+			noTools: "all",
+			builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
+			snapshots,
+		});
+		try {
+			const handler = createRpcCommandHandler({
+				runtimeHost: { services: { agentDir, cwd } } as never,
+				getSession: () => session as never,
+				rebindSession: async () => {},
+				output: () => {},
+				inputForm: {} as never,
+			});
+			edit(8192, 0xdf);
+			const before = mock.calls.length;
+
+			const saved = await handler({ id: "s", type: "save_snapshot" } as never);
+
+			assert.ok(saved?.success && saved.command === "save_snapshot", JSON.stringify(saved));
+			assert.equal((saved.data as { generation: number }).generation, 1);
+			assert.deepEqual(mock.calls.slice(before), ["unmount", "mount"], "detached to save, then mounted again");
+			assert.ok(mock.mounted.has(cwd));
+			assert.deepEqual(await generations(), [1]);
+		} finally {
+			await session.dispose();
+			faux.unregister();
+		}
 	});
 
 	test("a release save that does not keep the worktree mounted still leaves it detached", async () => {

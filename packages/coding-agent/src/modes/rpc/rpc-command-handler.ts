@@ -41,14 +41,15 @@ import {
 	validateHostCredential,
 } from "../../core/snapshot-storage/index.js";
 import {
-	forkSnapshot,
+	forkSnapshotInternal,
 	isSnapshotError,
-	listSnapshots,
+	listSnapshotsInternal,
+	ownChainInStorage,
 	readChainMarker,
 	resolveEffectiveSnapshotConfig,
 	resolveEffectiveSnapshotsOnRequest,
 	resolveWorktreeStateDir,
-	rollbackSnapshot,
+	rollbackSnapshotInternal,
 	type SnapshotSdkOptions,
 	toSnapshotError,
 } from "../../core/snapshots/index.js";
@@ -259,6 +260,16 @@ export function createRpcCommandHandler({
 		};
 	};
 	/**
+	 * The chain the session's snapshot commands act on when they name none: a chain a setting names, then the worktree's
+	 * own when it was recorded with the storage in use (the same name in another storage is another chain), then the
+	 * session ID. `get_state` reports it, and `fork_snapshot` without `fromChain` or `newChain` forks from it.
+	 */
+	const sessionSnapshotChain = (
+		session: AgentSession,
+		cfg: { readonly chain?: string; readonly storage?: string },
+		marker: { readonly chain: string; readonly storageUrl?: string } | undefined,
+	): string | undefined => cfg.chain ?? ownChainInStorage(marker, cfg.storage) ?? (session.sessionId || undefined);
+	/**
 	 * Writes and reads back one test object in the session's snapshot storage, as `atomic snapshots status --check`
 	 * does, giving up after {@link SET_SNAPSHOTS_CHECK_MS}. The result is reported in `check` only: `active` and
 	 * `configError` keep describing the settings, as `get_state.snapshots` does, because storage that refuses now (an
@@ -302,16 +313,16 @@ export function createRpcCommandHandler({
 		try {
 			const cfg = await resolveEffectiveSnapshotConfig({ ...layers, requireStorageWhenEnabled: false });
 			const storageError = cfg.storageError ? toSnapshotError(cfg.storageError) : undefined;
-			const effectiveChain = cfg.chain ?? (session.sessionId || undefined);
-			const effectiveChainSource = cfg.chain !== undefined ? cfg.chainSource : ("default" as const);
 			const credential =
 				cfg.credentialSummary ??
 				(cfg.credentialFile !== undefined ? { type: "file", source: "file" as const } : undefined);
 			let last: RpcSnapshotsState["last"];
+			let marker: Awaited<ReturnType<typeof readChainMarker>>;
 			try {
 				const { stateDir } = await resolveWorktreeStateDir(cfg.imageDir, layers.cwd, cfg);
-				const marker = await readChainMarker(stateDir);
-				if (marker?.snapshotId) {
+				marker = await readChainMarker(stateDir);
+				// The worktree's last save, when it went to the storage in use: one in another storage is another chain's.
+				if (marker?.snapshotId && ownChainInStorage(marker, cfg.storage) !== undefined) {
 					last = {
 						snapshotId: marker.snapshotId,
 						savedAt: marker.updatedAt,
@@ -323,6 +334,8 @@ export function createRpcCommandHandler({
 			} catch {
 				// No disk-image chain marker yet: leave `last` unset.
 			}
+			const effectiveChain = sessionSnapshotChain(session, cfg, marker);
+			const effectiveChainSource = cfg.chain !== undefined ? cfg.chainSource : ("default" as const);
 			return {
 				on: cfg.on,
 				active: cfg.active,
@@ -1072,11 +1085,16 @@ export function createRpcCommandHandler({
 			case "list_snapshots": {
 				try {
 					const sdkOptions = (session as unknown as { _snapshotsOptions?: SnapshotSdkOptions })._snapshotsOptions;
-					const listed = await listSnapshots({
+					// The chain the command names wins, then a setting's, then the worktree's own in this storage, then the
+					// session ID; the SDK and RPC layers stay apart, as the session's saves keep them.
+					const listed = await listSnapshotsInternal({
 						cwd: runtimeHost.services.cwd,
-						chain: command.chain ?? rpcSnapshotsOverride.chain ?? sdkOptions?.chain ?? session.sessionId,
+						chain: command.chain,
+						defaultChain: session.sessionId || undefined,
+						ownChainInStorageOnly: true,
 						agentDir: runtimeHost.services.agentDir,
-						snapshots: { ...(sdkOptions ?? {}), ...(rpcSnapshotsOverride ?? {}) },
+						...(sdkOptions !== undefined ? { snapshots: sdkOptions } : {}),
+						rpc: rpcSnapshotsOverride,
 					});
 					return createRpcSuccessResponse(id, "list_snapshots", listed);
 				} catch (error) {
@@ -1086,16 +1104,19 @@ export function createRpcCommandHandler({
 			case "rollback_snapshot": {
 				try {
 					const sdkOptions = (session as unknown as { _snapshotsOptions?: SnapshotSdkOptions })._snapshotsOptions;
-					const report = await rollbackSnapshot({
+					const report = await rollbackSnapshotInternal({
 						cwd: runtimeHost.services.cwd,
-						chain: command.chain ?? rpcSnapshotsOverride.chain ?? sdkOptions?.chain ?? session.sessionId,
+						chain: command.chain,
+						defaultChain: session.sessionId || undefined,
+						ownChainInStorageOnly: true,
 						// The command came over the wire untyped: rollbackSnapshot checks it names one well-typed target.
 						...({
 							generation: command.generation,
 							snapshotId: command.snapshotId,
 						} as import("../../core/snapshots/types.js").SnapshotRollbackTarget),
 						agentDir: runtimeHost.services.agentDir,
-						snapshots: { ...(sdkOptions ?? {}), ...(rpcSnapshotsOverride ?? {}) },
+						...(sdkOptions !== undefined ? { snapshots: sdkOptions } : {}),
+						rpc: rpcSnapshotsOverride,
 					});
 					return createRpcSuccessResponse(id, "rollback_snapshot", report);
 				} catch (error) {
@@ -1105,8 +1126,12 @@ export function createRpcCommandHandler({
 			case "fork_snapshot": {
 				try {
 					const sdkOptions = (session as unknown as { _snapshotsOptions?: SnapshotSdkOptions })._snapshotsOptions;
-					const report = await forkSnapshot({
+					const report = await forkSnapshotInternal({
 						...(command.fromChain !== undefined ? { fromChain: command.fromChain } : {}),
+						// Without `fromChain` or `newChain`, a fork copies a generation of the session's chain, read from
+						// the same settings, in the session's folder, as the storage it is read from.
+						configCwd: runtimeHost.services.cwd,
+						sourceFromSession: { defaultChain: session.sessionId || undefined },
 						...(command.newChain !== undefined
 							? { newChain: command.newChain, cwd: runtimeHost.services.cwd }
 							: {}),
@@ -1114,7 +1139,8 @@ export function createRpcCommandHandler({
 						snapshotId: command.snapshotId,
 						chain: command.chain,
 						agentDir: runtimeHost.services.agentDir,
-						snapshots: { ...(sdkOptions ?? {}), ...(rpcSnapshotsOverride ?? {}) },
+						...(sdkOptions !== undefined ? { snapshots: sdkOptions } : {}),
+						rpc: rpcSnapshotsOverride,
 					});
 					return createRpcSuccessResponse(id, "fork_snapshot", report);
 				} catch (error) {

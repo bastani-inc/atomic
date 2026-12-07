@@ -259,7 +259,7 @@ Key fields on `data`:
   - `source`, `storageSource`, `chainSource?` (`"rpc" | "sdk" | "cli" | "env" | "project" | "global" | "default"`): setting provenance.
   - `storage?` (`string`), `storageType?` (`"azure" | "s3" | "gcs" | "local"`), `chain?` (`string`).
   - `credential?` (`{ type: string, expiresAt?: string, source: "file" | "sdk" | "rpc" }`): non-secret credential metadata.
-  - `last?` (`{ snapshotId: string, savedAt: string, generation: number, baseId?: string, engine?: string }`): last saved snapshot.
+  - `last?` (`{ snapshotId: string, savedAt: string, generation: number, baseId?: string, engine?: string }`): the worktree's last saved snapshot, left out when it was saved to another storage than the one in use.
   - `configError?` (`{ code: SnapshotErrorCode, message: string }`): present when snapshot settings don't resolve.
   - `lastCheck?` (`{ ok: boolean, code?: string, message: string, at: string }`): outcome of the session's last storage check (from `set_snapshots`) or save, with `at` as an ISO 8601 UTC timestamp. A failed save or check records `ok: false`, its `code`, and its `message`, and a later successful save or check replaces it with `ok: true`. Absent until a check or save runs; never changes `active`. Secrets are never included.
 
@@ -387,7 +387,7 @@ Example request:
 
 Supported options:
 
-- `reason` (optional): `"manual"` (default), `"release"`, or `"turn-end"`.
+- `reason` (optional): `"manual"` (default), `"release"`, or `"turn-end"`. A manual save where the worktree's image folder can't make a quick reflink copy (such as ext4) detaches the worktree, saves, and mounts it again, as `atomic snapshots save` does.
 - `stopBackgroundWork` (optional boolean): when `true`, stops background subagents and shells before capturing.
 - `newChain` (optional boolean): when `true`, starts a fresh chain at generation 1 when the prior chain head is missing (`conflict: "head-missing"`). Always refuses with `chain-conflict` (`conflict: "head-advanced"`) if a live head exists in storage.
 
@@ -395,7 +395,7 @@ Refuses with `errorCode: "snapshot_error"` (`errorDetails: { code, retryable, co
 
 #### list_snapshots
 
-List every retained generation and the current store head summary (including opaque `attestation`) for the active or named chain.
+List every retained generation and the current store head summary (including opaque `attestation`) for the named chain, or else the session's chain: a configured chain, then the worktree's own (`chain.json`) when it was recorded with the storage in use, then the session ID.
 
 Example request:
 
@@ -413,7 +413,7 @@ Supported options and response:
 
 #### rollback_snapshot
 
-Restore an earlier (or specified) generation on the active or named chain, mounting first and then publishing a new head at `head + 1` without deleting prior generations.
+Restore an earlier (or specified) generation on the named chain, or else the session's chain (as for `list_snapshots`), mounting it first. When that generation is older than the current head, the rollback then publishes it as a new head at `head + 1`, which keeps the chain's earlier generations in its history, as many as `snapshots.keepGenerations` allows when it is set. Naming the current head itself publishes nothing.
 
 Example request:
 
@@ -448,7 +448,7 @@ Example request:
 
 Supported options and response:
 
-- `fromChain` (optional string): source chain to fork from.
+- `fromChain` (optional string): source chain to fork from. Without it and without `newChain`, the fork copies a generation of the session's chain (as for `list_snapshots`).
 - `newChain` (optional boolean): when `true` without `fromChain`, saves the current local worktree image as generation 1 of a new chain.
 - `generation` / `snapshotId` (optional): specific source generation or snapshot ID to fork.
 - `chain` (optional string): target chain ID (mints a random `chain-HEX` ID when omitted).

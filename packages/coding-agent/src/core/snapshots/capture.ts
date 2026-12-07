@@ -534,6 +534,12 @@ async function loadSnapshotSettingLayers(options: EffectiveSnapshotConfigOptions
 	readonly settings: SettingsManager;
 	readonly overrides: Pick<SnapshotConfigResolutionInput, "env" | "cli" | "sdk" | "rpc" | "agentDir" | "cwd">;
 }> {
+	const settings = await loadSnapshotSettingsFiles(options);
+	return { settings, overrides: snapshotSettingOverrides(options) };
+}
+
+/** The settings files snapshot settings come from, unless `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` leaves them out. */
+async function loadSnapshotSettingsFiles(options: EffectiveSnapshotConfigOptions): Promise<SettingsManager> {
 	const env = options.env ?? process.env;
 	const agentDir = options.agentDir ?? getAgentDir();
 	const allowedSources = parseAllowedSettingsSources(env);
@@ -552,31 +558,51 @@ async function loadSnapshotSettingLayers(options: EffectiveSnapshotConfigOptions
 	} else {
 		settings = SettingsManager.inMemory();
 	}
-	// The chain a call names goes in its caller's layer: the CLI's flags layer for Atomic's CLI, so a filter of settings
-	// sources keeps it with the other flags, and the SDK's otherwise, or when the SDK layer names a chain of its own,
-	// which it overrides as before.
-	const chainInCli =
-		options.chainOverride !== undefined && options.cli !== undefined && options.sdk?.chain === undefined;
-	const cliInput = sdkOptionsToRawInput(
-		chainInCli ? { ...options.cli, chain: options.chainOverride } : (options.cli ?? cliSnapshotFlags),
-	);
+	return settings;
+}
+
+type SnapshotSettingOverrides = Pick<SnapshotConfigResolutionInput, "env" | "cli" | "sdk" | "rpc" | "agentDir" | "cwd">;
+
+/** The layers besides the settings files: the environment, and the CLI's, SDK's and RPC's options. */
+function snapshotSettingOverrides(options: EffectiveSnapshotConfigOptions): SnapshotSettingOverrides {
+	return withChainInCallersLayer(readSnapshotSettingOverrides(options), options).layers;
+}
+
+/**
+ * The environment and the CLI's, SDK's and RPC's options as they are now, each read once, without the chain a call
+ * names.
+ */
+function readSnapshotSettingOverrides(options: EffectiveSnapshotConfigOptions): SnapshotSettingOverrides {
+	const cliInput = sdkOptionsToRawInput(options.cli ?? cliSnapshotFlags);
 	const sdkInput = sdkOptionsToRawInput(options.sdk);
 	const rpcInput = sdkOptionsToRawInput(options.rpc);
-	const sdkWithChain: RawSnapshotSettingsInput | undefined =
-		options.chainOverride !== undefined && !chainInCli
-			? { ...(sdkInput ?? {}), chain: options.chainOverride }
-			: sdkInput;
 	return {
-		settings,
-		overrides: {
-			env,
-			cwd: options.cwd,
-			agentDir,
-			...(cliInput ? { cli: cliInput } : {}),
-			...(sdkWithChain ? { sdk: sdkWithChain } : {}),
-			...(rpcInput ? { rpc: rpcInput } : {}),
-		},
+		env: options.env ?? process.env,
+		cwd: options.cwd,
+		agentDir: options.agentDir ?? getAgentDir(),
+		...(cliInput ? { cli: cliInput } : {}),
+		...(sdkInput ? { sdk: sdkInput } : {}),
+		...(rpcInput ? { rpc: rpcInput } : {}),
 	};
+}
+
+/**
+ * `layers` with the chain the call names (`chainOverride`) in its caller's layer, so a filter of settings sources keeps
+ * it with that caller's other settings: RPC's for an RPC command, which it overrides as the highest layer; the CLI's
+ * flags layer for Atomic's CLI; and the SDK's otherwise, or when the SDK layer names a chain of its own, which it
+ * overrides as before. It reads none of the caller's options again.
+ */
+function withChainInCallersLayer(
+	layers: SnapshotSettingOverrides,
+	options: Pick<EffectiveSnapshotConfigOptions, "chainOverride" | "rpc" | "cli">,
+): { readonly layers: SnapshotSettingOverrides; readonly layer?: "rpc" | "cli" | "sdk" } {
+	const chain = options.chainOverride;
+	if (chain === undefined) return { layers };
+	if (options.rpc !== undefined) return { layers: { ...layers, rpc: { ...(layers.rpc ?? {}), chain } }, layer: "rpc" };
+	if (options.cli !== undefined && layers.sdk?.chain === undefined) {
+		return { layers: { ...layers, cli: { ...(layers.cli ?? {}), chain } }, layer: "cli" };
+	}
+	return { layers: { ...layers, sdk: { ...(layers.sdk ?? {}), chain } }, layer: "sdk" };
 }
 
 /** Loads SettingsManager (unless disabled by `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES`) and resolves unified snapshot configuration. */
@@ -588,6 +614,43 @@ export async function resolveEffectiveSnapshotConfig(
 		return settings.getSnapshotStorageConfig(overrides, {
 			requireStorageWhenEnabled: options.requireStorageWhenEnabled ?? true,
 		});
+	} catch (error) {
+		throw toSnapshotError(error);
+	}
+}
+
+/**
+ * One resolved configuration (`withoutChain`), from one reading of the settings files and of the caller's options, and
+ * the same configuration with only its chain resolved again with the chain the call names (`chainOverride`, in its
+ * caller's layer, so a filter of settings sources applies to it) (`withChain`). Everything but `chain` and
+ * `chainSource` is the same object's. `namedChainKept` says whether the chain the call names is the one `withChain`
+ * took, from the layer it was put in: a filter that drops that layer drops it, even when another layer names the same
+ * chain.
+ */
+export async function resolveEffectiveSnapshotConfigWithAndWithoutChain(
+	options: EffectiveSnapshotConfigOptions,
+): Promise<{
+	readonly withChain: ResolvedSnapshotStorageConfig;
+	readonly withoutChain: ResolvedSnapshotStorageConfig;
+	readonly namedChainKept: boolean;
+}> {
+	try {
+		const settings = await loadSnapshotSettingsFiles(options);
+		const resolution = { requireStorageWhenEnabled: options.requireStorageWhenEnabled ?? true };
+		const layers = readSnapshotSettingOverrides(options);
+		const withoutChain = settings.getSnapshotStorageConfig(layers, resolution);
+		if (options.chainOverride === undefined) return { withChain: withoutChain, withoutChain, namedChainKept: false };
+		const placed = withChainInCallersLayer(layers, options);
+		const chained = settings.getSnapshotStorageConfig(placed.layers, resolution);
+		return {
+			withChain: {
+				...withoutChain,
+				...(chained.chain !== undefined ? { chain: chained.chain } : {}),
+				chainSource: chained.chainSource,
+			},
+			withoutChain,
+			namedChainKept: placed.layer !== undefined && chained.chainSource === placed.layer,
+		};
 	} catch (error) {
 		throw toSnapshotError(error);
 	}
@@ -1368,6 +1431,28 @@ export interface SnapshotCliLayerOptions {
 }
 
 /**
+ * What a session's command passes besides its SDK options: its RPC layer, and the chain it falls back to, the session
+ * ID, when no setting names a chain and the worktree has none of its own in the storage in use.
+ */
+export interface SnapshotSessionChainOptions {
+	readonly rpc?: SnapshotSdkOptions;
+	readonly defaultChain?: string;
+	/** Take the worktree's recorded chain only when it was recorded with the storage in use (see `ownChainInStorage`). */
+	readonly ownChainInStorageOnly?: boolean;
+}
+
+/**
+ * The worktree's own chain, from its marker, when the marker was written with `storage`: the same chain name in another
+ * storage is another chain, so a command that names no chain must not act on it there.
+ */
+export function ownChainInStorage(
+	marker: Pick<WorktreeChainMarker, "chain" | "storageUrl"> | undefined,
+	storage: string | undefined,
+): string | undefined {
+	return marker !== undefined && storage !== undefined && marker.storageUrl === storage ? marker.chain : undefined;
+}
+
+/**
  * Lists every retained generation on a chain (`atomic snapshots list --json`), requiring only
  * hot-path read permissions (no `list` permission needed).
  */
@@ -1379,7 +1464,9 @@ export async function listSnapshots(options: ListSnapshotsOptions = {}): Promise
 	return listSnapshotsInternal(options);
 }
 
-export async function listSnapshotsInternal(options: ListSnapshotsOptions & SnapshotCliLayerOptions = {}): Promise<{
+export async function listSnapshotsInternal(
+	options: ListSnapshotsOptions & SnapshotCliLayerOptions & SnapshotSessionChainOptions = {},
+): Promise<{
 	readonly chain: string;
 	readonly head?: SnapshotHeadSummary;
 	readonly generations: readonly SnapshotGenerationRecord[];
@@ -1391,6 +1478,7 @@ export async function listSnapshotsInternal(options: ListSnapshotsOptions & Snap
 		env: options.env,
 		cli: options.cli,
 		sdk: options.snapshots,
+		rpc: options.rpc,
 		chainOverride: options.chain,
 		requireStorageWhenEnabled: false,
 	});
@@ -1401,7 +1489,8 @@ export async function listSnapshotsInternal(options: ListSnapshotsOptions & Snap
 	const localMarker = await readChainMarker(stateDir);
 	const chain = resolveChainKey({
 		config,
-		markerChain: localMarker?.chain,
+		markerChain: options.ownChainInStorageOnly ? ownChainInStorage(localMarker, config.storage) : localMarker?.chain,
+		defaultChain: options.defaultChain,
 		mintIfMissing: false,
 	});
 	const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, options.env));
@@ -2292,7 +2381,24 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
  * against concurrent garbage collection, and advances the fenced chain head with history.
  */
 export async function saveSnapshot(options: SaveSnapshotOptions): Promise<SnapshotSaveReport> {
-	return saveSnapshotInternal(options);
+	return (await saveSnapshotOrDetachToSave(saveSnapshotInternal, options)).report;
+}
+
+/**
+ * A save made with `save` (`saveSnapshotInternal`), except that a manual save whose worktree image folder can't make
+ * a quick copy (`no-quick-copy`) detaches the worktree, saves it and mounts it again, as a release save that keeps it
+ * mounted does, so the same call saves on every file system. Atomic's CLI, the SDK's `saveSnapshot` and a session's
+ * save all go through it. `detachedToSave` says whether it took that second path.
+ */
+export async function saveSnapshotOrDetachToSave(
+	save: (options: InternalSaveSnapshotOptions) => Promise<SnapshotSaveReport>,
+	options: InternalSaveSnapshotOptions,
+): Promise<{ readonly report: SnapshotSaveReport; readonly detachedToSave: boolean }> {
+	const report = await save(options);
+	if (report.saved || report.error.code !== "no-quick-copy" || (options.reason ?? "manual") !== "manual") {
+		return { report, detachedToSave: false };
+	}
+	return { report: await save({ ...options, reason: "release", keepMounted: true }), detachedToSave: true };
 }
 
 /** `unprotectedFolder` for a save report: the first time Windows wouldn't make the worktree's folder refuse new files. */
