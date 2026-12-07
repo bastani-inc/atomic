@@ -16,7 +16,8 @@ import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/ty
 const tempDirs: string[] = [];
 
 afterEach(() => {
-	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+	while (tempDirs.length > 0)
+		rmSync(tempDirs.pop()!, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
 
 function makeTempDir(prefix: string): string {
@@ -553,7 +554,9 @@ describe("paths the image's filesystem would store as one name", () => {
 					error.message,
 				);
 			} finally {
-				await controller.unmount({ imagePath, mountPoint, format: "vhdx-ntfs" });
+				// What this test checks is the names; a program still reading the files it just wrote mustn't keep the image.
+				await controller.unmount({ imagePath, mountPoint, format: "vhdx-ntfs", force: true });
+				assert.equal(await controller.isMounted?.(mountPoint, imagePath), false, "the image is detached");
 			}
 		},
 	);
