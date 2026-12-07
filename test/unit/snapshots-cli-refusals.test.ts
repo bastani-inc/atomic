@@ -401,7 +401,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		}
 	});
 
-	it("a suggested command never repeats a credential a typed storage URL holds", async () => {
+	it("a suggested command names a typed storage URL only in its canonical form, and no option the settings sources leave out", async () => {
 		const worktree = join(tempDir, "wt");
 		const folder = quoteShellWord(worktree);
 		const refusal = new SnapshotError({
@@ -424,7 +424,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			const refused = await run(json ? [...typed, "--json"] : typed);
 			assert.equal(refused.code, 1);
 			const shown = `${refused.stdout}\n${refused.stderr}`;
-			// The suggested commands leave out a storage URL that has no form without its credentials.
+			// A storage URL the settings resolver can't read has no canonical form, so the suggested commands leave it out.
 			assert.ok(shown.includes(`atomic snapshots save --worktree ${folder} --chain a\``), shown);
 			assert.ok(shown.includes(`atomic snapshots fork --new-chain --worktree ${folder}\``), shown);
 			assert.doesNotMatch(shown, /topsecret|LEAKME|BASELEAK/u);
