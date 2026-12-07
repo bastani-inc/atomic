@@ -18,8 +18,8 @@
 
 import { lstat } from "node:fs/promises";
 import { basename, dirname, join, resolve, win32 } from "node:path";
-import { createChildProcessEnvironment } from "../../utils/child-process.js";
-import { powershellLiteral } from "../../utils/shell-word.js";
+import { createChildProcessEnvironment } from "../../utils/child-process.ts";
+import { powershellLiteral } from "../../utils/shell-word.ts";
 import {
 	quoteShellWord,
 	runCommandAsync,
