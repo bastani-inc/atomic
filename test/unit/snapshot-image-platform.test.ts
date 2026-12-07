@@ -1258,18 +1258,11 @@ describe("quiescing an image for a save", () => {
 	test("a macOS save checks again, right before it detaches, that the folder shows the worktree's image", async () => {
 		const { context: elsewhereContext } = setup();
 		const context: SnapshotCheckpointContext = { ...elsewhereContext, format: "apfs-sparseimage" };
-		const darwin = createDefaultMountController("darwin");
-		// No volume (a worktree already detached) and the worktree's own image pass; another volume is refused.
-		darwin.mountedImagePath = async () => undefined;
-		await darwin.verifyMountIdentity!(context);
-		darwin.mountedImagePath = async () => realpathSync(context.imagePath);
-		await darwin.verifyMountIdentity!(context);
-		darwin.mountedImagePath = async () => "/images/another.sparseimage";
-		const otherVolume = (error: unknown) =>
-			isSnapshotError(error) &&
-			error.code === "mount-mismatch" &&
-			error.message.includes("shows another volume (/images/another.sparseimage), not this worktree's image \"");
-		await assert.rejects(darwin.verifyMountIdentity!(context), otherVolume);
+		const otherVolume = new SnapshotError({
+			code: "mount-mismatch",
+			message: "the folder shows another volume",
+			retryable: false,
+		});
 
 		// The folder showed another volume by the time a session-end save fell back to detaching after a failed clone:
 		// nothing is detached.
@@ -1285,9 +1278,9 @@ describe("quiescing an image for a save", () => {
 				calls.push("checkpoint");
 				throw new Error("clone failed");
 			},
-			async verifyMountIdentity(mountContext) {
+			async verifyMountIdentity() {
 				calls.push("verify");
-				await darwin.verifyMountIdentity!(mountContext);
+				throw otherVolume;
 			},
 		};
 		await assert.rejects(
@@ -1297,7 +1290,7 @@ describe("quiescing an image for a save", () => {
 				{ releaseMount: false, keepMountedAfterSave: true, allowDetach: true },
 				async () => 0,
 			),
-			otherVolume,
+			(error) => error === otherVolume,
 		);
 		assert.deepEqual(calls, ["checkpoint", "verify"]);
 	});

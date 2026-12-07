@@ -103,9 +103,10 @@ Commands:
   save     Quiesce the worktree image, compute chunked .bdiff against its base, upload durably, and
            advance the fenced chain head. Pass --new-chain to recover when a head is missing.
            On macOS a save clones the mounted image (APFS) and diffs the clone, so the worktree stays mounted.
-           On Windows run elevated, a save copies the image through a shadow copy (Volume Shadow Copy), so the
-           worktree stays mounted too. On Windows without a shadow copy, and on macOS where the image folder
-           can't clone files, a save detaches the image and
+           On Windows a save copies the image through a shadow copy (Volume Shadow Copy) when Windows can make one,
+           so the worktree stays mounted too. That needs Atomic running elevated, the Volume Shadow Copy service on,
+           and the image on a local NTFS, ReFS or Dev Drive volume with a drive letter. On Windows without a shadow
+           copy, and on macOS where the image folder can't clone files, a save detaches the image and
            refuses while programs use the worktree; pass --force to detach anyway (those programs lose their
            open files and fail their writes).
            On Linux without quick copies (ext4, XFS without reflink) a save detaches the image and mounts it

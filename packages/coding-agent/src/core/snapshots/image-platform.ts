@@ -4123,6 +4123,74 @@ async function macOsVolumeHolders(mountPoint: string, limit = 6): Promise<string
 }
 
 /**
+ * What a macOS folder shows: the disk image `hdiutil info` lists mounted there (its real path), else the device the
+ * mount table lists there, else nothing. `unknown` when neither can tell, so a missing answer is never taken for
+ * "nothing is mounted".
+ */
+type MacOsFolderShows =
+	| { readonly kind: "volume"; readonly volume: string }
+	| { readonly kind: "nothing" }
+	| { readonly kind: "unknown"; readonly reason: string };
+
+async function macOsFolderShows(mountPoint: string): Promise<MacOsFolderShows> {
+	let target: string;
+	try {
+		target = await realpath(mountPoint);
+	} catch {
+		target = resolve(mountPoint);
+	}
+	try {
+		const info = await runCommandAsync("hdiutil", ["info"]);
+		if (info.exitCode === 0) {
+			let currentImagePath: string | undefined;
+			for (const line of info.stdout.split("\n")) {
+				if (line.startsWith("image-path")) {
+					const colon = line.indexOf(":");
+					if (colon >= 0 && line.slice("image-path".length, colon).trim() === "") {
+						const value = line.slice(colon + 1).trim();
+						if (value.length > 0) currentImagePath = value;
+						continue;
+					}
+				}
+				if (line.startsWith("===")) {
+					currentImagePath = undefined;
+					continue;
+				}
+				const cols = line.split("\t");
+				const mp = cols[cols.length - 1]?.trim();
+				if (mp && mp === target && currentImagePath) {
+					const image = currentImagePath;
+					return { kind: "volume", volume: await realpath(image).catch(() => resolve(image)) };
+				}
+			}
+		}
+	} catch {
+		// The mount table below answers instead.
+	}
+	let res: CommandResult;
+	try {
+		res = await runCommandAsync("mount", []);
+	} catch (error) {
+		return { kind: "unknown", reason: error instanceof Error ? error.message : String(error) };
+	}
+	if (res.exitCode !== 0) return { kind: "unknown", reason: res.stderr.trim() || `mount exited ${res.exitCode}` };
+	for (const line of res.stdout.split("\n")) {
+		const match = line.match(/^(.+) on (.+) \(/u);
+		if (match?.[2] === target) return { kind: "volume", volume: match[1]! };
+	}
+	return { kind: "nothing" };
+}
+
+/** The refusal of a detach where Atomic can't tell what a macOS folder shows. */
+function macOsFolderUnknownError(mountPoint: string, reason: string): SnapshotError {
+	return new SnapshotError({
+		code: "io",
+		message: `Atomic couldn't tell what "${mountPoint}" shows (${reason}), so it didn't detach or save anything there. Run the command again.`,
+		retryable: true,
+	});
+}
+
+/**
  * Whether `holders` (`name (pid N)` entries, as a detach lists the programs using a worktree) name at least one
  * process and only processes in `pids`. An entry without a process ID never counts as one of them.
  */
@@ -4199,6 +4267,9 @@ interface MacOsCheckpointHandle {
 
 function createMacOsMountController(): SnapshotMountController {
 	const escapedCwdByMount = new Map<string, string>();
+	// The volume `verifyMountIdentity` found at a folder, for the detach that follows it: each of that detach's later
+	// attempts first checks that the folder still shows that volume.
+	const verifiedVolumeByMount = new Map<string, string>();
 	return {
 		async createImage({ imagePath, sizeBytes, format, signal }) {
 			if (format !== "apfs-sparseimage") {
@@ -4320,6 +4391,26 @@ function createMacOsMountController(): SnapshotMountController {
 					// Best-effort restore.
 				}
 			};
+			// A detach that follows `verifyMountIdentity` (a save's) checks before each later attempt, which may come after
+			// waiting or after looking for the programs that use the folder, that the folder still shows the volume that
+			// check found: one detached meanwhile is done, and another volume, or one Atomic can't identify, is left alone.
+			const verified = verifiedVolumeByMount.get(mountKey);
+			verifiedVolumeByMount.delete(mountKey);
+			const stillShowsVerified = async (): Promise<boolean> => {
+				if (verified === undefined) return true;
+				const shows = await macOsFolderShows(mountPoint);
+				if (shows.kind === "nothing") return false;
+				if (shows.kind === "volume" && shows.volume === verified) return true;
+				restoreEscapedCwd();
+				if (shows.kind === "unknown") throw macOsFolderUnknownError(mountPoint, shows.reason);
+				throw new SnapshotError({
+					code: "mount-mismatch",
+					message:
+						`The folder "${mountPoint}" showed "${verified}" when Atomic started detaching it, but shows another volume (${shows.volume}) now. ` +
+						"Atomic didn't detach it or save anything. Check that volume for edits made in the folder, then run the command again.",
+					retryable: false,
+				});
+			};
 
 			// Retry transient Spotlight/fseventsd/mds busy holds with backoff (1, 2, 4 s). Only `force` uses -force, after
 			// noting which programs it cuts off.
@@ -4327,6 +4418,7 @@ function createMacOsMountController(): SnapshotMountController {
 			let attempts = 0;
 			const isBusy = (detail: string): boolean => /resource busy|couldn't unmount|busy/iu.test(detail);
 			for (;;) {
+				if (attempts > 0 && !(await stillShowsVerified())) return;
 				res = await runCommandAsync("hdiutil", ["detach", mountPoint], { signal });
 				attempts += 1;
 				if (res.exitCode === 0 || /no such file|not mounted/iu.test(res.stderr)) {
@@ -4335,6 +4427,7 @@ function createMacOsMountController(): SnapshotMountController {
 				const detail = res.stderr.trim() || res.stdout.trim();
 				if (force && isBusy(detail)) {
 					const holders = await macOsVolumeHolders(mountPoint);
+					if (!(await stillShowsVerified())) return;
 					res = await runCommandAsync("hdiutil", ["detach", "-force", mountPoint], { signal });
 					if (res.exitCode === 0 || /no such file|not mounted/iu.test(res.stderr)) {
 						return holders.length > 0 ? { forcedWhileInUse: holders } : undefined;
@@ -4356,6 +4449,7 @@ function createMacOsMountController(): SnapshotMountController {
 				if (summary.length === 0 || !summary.every(isGitProcess) || gitWaitedMs >= MACOS_GIT_WAIT_MS) break;
 				await sleepFor(MACOS_GIT_POLL_MS, { signal });
 				gitWaitedMs += MACOS_GIT_POLL_MS;
+				if (!(await stillShowsVerified())) return;
 				res = await runCommandAsync("hdiutil", ["detach", mountPoint], { signal });
 				attempts += 1;
 				if (res.exitCode === 0 || /no such file|not mounted/iu.test(res.stderr)) return;
@@ -4366,6 +4460,7 @@ function createMacOsMountController(): SnapshotMountController {
 			if (!force && forceWhenOnlyHeldBy?.length && isBusy(res.stderr.trim() || res.stdout.trim())) {
 				const everyHolder = await macOsVolumeHolders(mountPoint, Number.POSITIVE_INFINITY);
 				if (heldOnlyBy(everyHolder, forceWhenOnlyHeldBy)) {
+					if (!(await stillShowsVerified())) return;
 					const forced = await runCommandAsync("hdiutil", ["detach", "-force", mountPoint], { signal });
 					if (forced.exitCode === 0 || /no such file|not mounted/iu.test(forced.stderr)) {
 						return { forcedWhileInUse: everyHolder };
@@ -4524,66 +4619,28 @@ function createMacOsMountController(): SnapshotMountController {
 
 		async verifyMountIdentity({ imagePath, mountPoint }: SnapshotMountContext): Promise<void> {
 			// Checked right before a save detaches the worktree: a folder that shows another volume than this worktree's
-			// image is never detached, however long ago the save last checked it. One that shows no volume (a worktree
-			// already detached) is left to the save.
-			const shown = await this.mountedImagePath!(mountPoint);
-			if (shown === undefined) return;
+			// image is never detached, however long ago the save last checked it, and neither is one Atomic can't identify.
+			// One confirmed to show no volume (a worktree already detached) is left to the save.
+			const shows = await macOsFolderShows(mountPoint);
+			if (shows.kind === "nothing") return;
+			if (shows.kind === "unknown") throw macOsFolderUnknownError(mountPoint, shows.reason);
 			const expected = await realpath(imagePath).catch(() => resolve(imagePath));
-			if (shown === expected) return;
+			if (shows.volume === expected) {
+				verifiedVolumeByMount.set(resolve(mountPoint), shows.volume);
+				return;
+			}
 			throw new SnapshotError({
 				code: "mount-mismatch",
 				message:
-					`The folder "${mountPoint}" shows another volume (${shown}), not this worktree's image "${imagePath}". ` +
+					`The folder "${mountPoint}" shows another volume (${shows.volume}), not this worktree's image "${imagePath}". ` +
 					`Atomic didn't detach or save anything there. Check that volume for edits made in the folder, detach it (hdiutil detach ${quoteShellWord(mountPoint)}), and try again.`,
 				retryable: false,
 			});
 		},
 
 		async mountedImagePath(mountPoint: string): Promise<string | undefined> {
-			let target: string;
-			try {
-				target = await realpath(mountPoint);
-			} catch {
-				target = resolve(mountPoint);
-			}
-			try {
-				const info = await runCommandAsync("hdiutil", ["info"]);
-				if (info.exitCode === 0) {
-					let currentImagePath: string | undefined;
-					for (const line of info.stdout.split("\n")) {
-						if (line.startsWith("image-path")) {
-							const colon = line.indexOf(":");
-							if (colon >= 0 && line.slice("image-path".length, colon).trim() === "") {
-								const value = line.slice(colon + 1).trim();
-								if (value.length > 0) currentImagePath = value;
-								continue;
-							}
-						}
-						if (line.startsWith("===")) {
-							currentImagePath = undefined;
-							continue;
-						}
-						const cols = line.split("\t");
-						const mp = cols[cols.length - 1]?.trim();
-						if (mp && mp === target && currentImagePath) {
-							return await realpath(currentImagePath).catch(() => resolve(currentImagePath!));
-						}
-					}
-				}
-			} catch {
-				// Fall back to mount table check below.
-			}
-			try {
-				const res = await runCommandAsync("mount", []);
-				if (res.exitCode !== 0) return undefined;
-				for (const line of res.stdout.split("\n")) {
-					const match = line.match(/^(.+) on (.+) \(/u);
-					if (match?.[2] === target) return match[1];
-				}
-			} catch {
-				// Best-effort mount lookup.
-			}
-			return undefined;
+			const shows = await macOsFolderShows(mountPoint);
+			return shows.kind === "volume" ? shows.volume : undefined;
 		},
 	};
 }
