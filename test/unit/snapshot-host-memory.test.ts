@@ -14,6 +14,7 @@ import { join, relative } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
 	initSnapshotWorktree,
+	isSnapshotError,
 	listSnapshots,
 	restoreSnapshotInternal,
 	rollbackSnapshotInternal,
@@ -268,11 +269,15 @@ describe.skipIf(memoryFilesRoot === undefined)("a host sleep save and a wake wit
 
 		// The helper may have started the machine from the folder: Atomic can't tell, so the folder stays.
 		host.helper.garble("attach-disk");
-		await wake("vm-lost");
+		const lost = await wake("vm-lost");
 		assert.deepEqual(
 			readFileSync(join(host.sandbox.root, "helper-images", "vm-lost.memory", "state.json"), "utf8"),
 			'{"cpus":2}',
 		);
+		// The error names the folder with what it kept, and the host moves it aside with the image before a retry.
+		assert.ok(isSnapshotError(lost), String(lost));
+		assert.match(lost.message, /, the memory folder ".*vm-lost\.memory" and its record of the restore/u);
+		assert.match(lost.message, /Then move ".*vm-lost\.img" and ".*vm-lost\.memory" somewhere else to keep them/u);
 
 		// A refusal says the helper did nothing: the folder goes.
 		host.helper.refuse("attach-disk", "attached", "The disk is still attached.");

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
+import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import {
 	initSnapshotWorktree,
 	isSnapshotError,
@@ -23,6 +24,13 @@ import {
 import { startStandInMountHelper } from "../helpers/stand-in-mount-helper.js";
 
 const cleanups: (() => Promise<void> | void)[] = [];
+
+/** The words of a command line as a POSIX shell splits them: `'...'` quoting, as error messages write it. */
+function shellWords(command: string): string[] {
+	return (command.match(/(?:'(?:[^']|'\\'')*'|\S)+/gu) ?? []).map((word) =>
+		word.startsWith("'") ? word.slice(1, -1).replace(/'\\''/gu, "'") : word,
+	);
+}
 
 afterEach(async () => {
 	while (cleanups.length > 0) await cleanups.pop()!();
@@ -253,7 +261,14 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 		assert.match(lost.message, /may have attached the restored image at ".*disk-1\.img" all the same/u);
 		assert.match(lost.message, /your previous image at ".*\.atomic-restore-prev-/u);
 		assert.match(lost.message, /restore\.json/u);
-		assert.match(lost.message, /detach it first with `atomic snapshots host detach --image /u);
+		assert.match(
+			lost.message,
+			/detach it first through the same mount helper with `atomic snapshots host detach --image \S+ --mount-helper \S+ --mount-helper-image-dir \S+`, and go on only once that helper reports it detached or not attached/u,
+		);
+		assert.match(
+			lost.message,
+			/A memory folder a restore of that disk wrote with --memory-into stays as well: move it too, or name a new one/u,
+		);
 		assert.match(
 			lost.message,
 			/move ".*disk-1\.img" and ".*\.atomic-restore-prev-[^"]*" somewhere else to keep them, delete the record/u,
@@ -299,8 +314,43 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 		assert.ok(readFileSync(image).equals(restored), "the restored image is still at the path");
 		assert.deepEqual(vm.helper.ops, []);
 
-		// The advice works, and keeps a copy of both images: with them moved aside and the record deleted, the restore
-		// builds the generation again.
+		// The advice works. The detach it names goes to the helper the restore went through, even run from elsewhere with
+		// another default helper and images folder.
+		const command = /`(atomic snapshots host detach [^`]+)`/u.exec(kept.message)?.[1];
+		assert.ok(command !== undefined, kept.message);
+		const defaultImages = join(vm.sandbox.root, "default-images");
+		mkdirSync(defaultImages);
+		const defaultHelper = await startStandInMountHelper({
+			root: join(vm.sandbox.root, "default-helper"),
+			images: defaultImages,
+			slots: vm.slots,
+			name: "default",
+			makeSlots: false,
+			onCleanup: (cleanup) => cleanups.push(cleanup),
+		});
+		const elsewhere = join(vm.sandbox.root, "elsewhere");
+		mkdirSync(elsewhere);
+		const lines: string[] = [];
+		const detached = await runSnapshotsCommand(shellWords(command).slice(2), {
+			cwd: elsewhere,
+			agentDir: vm.sandbox.agentDir,
+			env: {
+				ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env,flags",
+				ATOMIC_SNAPSHOTS_MOUNT_HELPER: defaultHelper.path,
+				ATOMIC_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR: defaultImages,
+			},
+			stdout: (line) => lines.push(line),
+			stderr: (line) => lines.push(line),
+		});
+		assert.equal(detached, 0, lines.join("\n"));
+		assert.deepEqual(
+			vm.helper.requests.filter((request) => request.op === "detach"),
+			[{ op: "detach", imageId: "disk-1" }],
+		);
+		assert.deepEqual(defaultHelper.ops, []);
+		vm.helper.clear();
+
+		// With both images moved aside to keep them and the record deleted, the restore builds the generation again.
 		const keptCopies = join(vm.sandbox.root, "kept-images");
 		mkdirSync(keptCopies);
 		renameSync(image, join(keptCopies, "restored.img"));
@@ -323,7 +373,7 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 		assert.equal(readFileSync(join(keptCopies, "previous.img"), "utf8"), "the previous disk");
 	});
 
-	test("when the helper's answer to a slot's attach is lost, the advice is a slot's: no detach, no --attach-disk", async () => {
+	test("when the helper's answer to a slot's attach is lost, the advice is a slot's: it never mentions --attach-disk or a disk", async () => {
 		const vm = await vmHost();
 		vm.helper.garble("attach");
 		const lost = await restoreSnapshotInternal({
