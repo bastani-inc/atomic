@@ -6,7 +6,12 @@ import type { QueuedTaskMessages, TaskMessageLane } from "../../../core/tasks/su
 import type { TaskViewResult, TaskViewSource } from "../../../core/tasks/task-view-source.js";
 import type { IsolatedInteractiveRuntime } from "../../interactive-engine/isolated-runtime.js";
 import { type JsonValue, parseAgentViewStatus } from "../../interactive-engine/protocol.ts";
-import type { SteeringLane, SteeringSubmitLane, SteeringTarget } from "../steering-queue-controller.ts";
+import type {
+	SteeringLane,
+	SteeringQueueLists,
+	SteeringSubmitLane,
+	SteeringTarget,
+} from "../steering-queue-controller.ts";
 import type { AgentSteeringPort, AgentViewStatus, PausedTaskMessages } from "./contracts.ts";
 
 /** The isolated runtime as the agent-view proxies use it. */
@@ -144,6 +149,20 @@ export function createLocalAgentSteering(ctx: LocalAgentContext): AgentSteeringP
 }
 
 /**
+ * The queue a subagent in the isolated engine lists, with what an Esc on its way took out of it first: those messages
+ * reach the prompt only with Esc's answer, so until then the host keeps them as queued, and gives them back if it loses
+ * the engine before that answer.
+ */
+function withTakingBack(status: AgentViewStatus): SteeringQueueLists {
+	const taking = status.takingBack;
+	if (taking === undefined) return status.queued;
+	return {
+		steering: [...taking.steering, ...status.queued.steering],
+		followUp: [...taking.followUp, ...status.queued.followUp],
+	};
+}
+
+/**
  * The same steering for a subagent in the isolated engine: each call is the engine's `agent_view_*` command for view
  * `viewId`, which runs {@link createLocalAgentSteering} on its port there; the queue it lists arrives with the view's
  * status events.
@@ -172,7 +191,7 @@ export function createRemoteAgentSteering(ctx: RemoteAgentContext): AgentSteerin
 		// lists the message. Each status after the answer accounts for it: queued, taken (with its receipt), or done.
 		canBeLost: true,
 		listsAfterEachAnswer: true,
-		queued: () => ctx.status().queued,
+		queued: () => withTakingBack(ctx.status()),
 		prompt: async (text, options) => {
 			const lane: SteeringLane | undefined = options?.streamingBehavior;
 			let settled = false;
@@ -207,7 +226,7 @@ export function createRemoteAgentSteering(ctx: RemoteAgentContext): AgentSteerin
 		subscribeQueue: (listener) =>
 			ctx.onStatus(() => {
 				const status = ctx.status();
-				if (!status.gone) listener(status.queued);
+				if (!status.gone) listener(withTakingBack(status));
 			}),
 	};
 	return {

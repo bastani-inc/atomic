@@ -151,6 +151,8 @@ export class LocalAgentViewPort implements AgentViewPort {
 	 * the next update sends an event when the status differs from it too.
 	 */
 	private answeredKey: string | undefined;
+	/** What an Esc on its way took out of the subagent's queue, until its answer (see {@link AgentViewStatus.takingBack}). */
+	private takingBack: AgentViewStatus["queued"] | undefined;
 	private listChanged = false;
 	private readonly requestRenderOf: () => void;
 	private readonly unsubscribeSource: () => void;
@@ -233,7 +235,15 @@ export class LocalAgentViewPort implements AgentViewPort {
 	}
 
 	pause() {
-		return this.steeringPort.pause();
+		// What Esc takes back leaves the subagent's queue at once, and comes back only with Esc's answer, once the turn has
+		// ended: until then the status lists it as taking back, so an engine lost meanwhile still has it somewhere.
+		const queued = this.readStatus().queued;
+		const taking = queued.steering.length > 0 || queued.followUp.length > 0 ? queued : undefined;
+		if (taking === undefined) return this.steeringPort.pause();
+		this.takingBack = taking;
+		return this.steeringPort.pause().finally(() => {
+			if (this.takingBack === taking) this.takingBack = undefined;
+		});
 	}
 
 	prompts(): Promise<readonly string[]> {
@@ -310,7 +320,8 @@ export class LocalAgentViewPort implements AgentViewPort {
 
 	private readStatus(): AgentViewStatus {
 		const status = this.page.viewStatus(this.agentKey);
-		return !status.gone && this.isDismissed?.(status.taskId) === true ? { ...status, gone: true } : status;
+		const shown = !status.gone && this.isDismissed?.(status.taskId) === true ? { ...status, gone: true } : status;
+		return this.takingBack === undefined ? shown : { ...shown, takingBack: this.takingBack };
 	}
 
 	private dispose(): void {

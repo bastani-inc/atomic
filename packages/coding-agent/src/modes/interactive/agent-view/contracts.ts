@@ -51,6 +51,12 @@ export interface AgentViewStatus {
 	/** The subagent's own queue as it last listed it. */
 	readonly queued: SteeringQueueLists;
 	/**
+	 * Messages an Esc on its way took out of `queued`, which come back with its answer, once the turn has ended. Until then
+	 * they are in neither the subagent's queue nor an answer: a host that loses the engine gives them back from here.
+	 * Left out when there are none.
+	 */
+	readonly takingBack?: SteeringQueueLists;
+	/**
 	 * Messages it took from its queue whose own row its transcript does not show yet: drawn as queued rows ahead of
 	 * `queued` until it does, so a message is never off screen. Drawing only; left out when there are none.
 	 */
