@@ -1014,7 +1014,15 @@ function alreadyRunning(record: ChildLabel, taskId: string): SubagentToolResult 
 	return errorResult("resume", `${label(record)} is already running as task ${taskId}; pause or quit it first.`);
 }
 
-function liveResumeAdmissions(ctx: ExtensionContext, owner: string): Map<string, AdmittedSubagentChild> {
+/**
+ * The latest task each child of `owner` was admitted as, by child id: running ones only, or settled ones too with
+ * `settled`, for a wait that must find an attempt that already finished before its record was saved.
+ */
+function liveResumeAdmissions(
+	ctx: ExtensionContext,
+	owner: string,
+	settled = false,
+): Map<string, AdmittedSubagentChild> {
 	const live = new Map<string, AdmittedSubagentChild>();
 	for (const child of liveOwnerlessAdmissions(owner)) live.set(child.childId, child);
 	const host = ctx.getAgentTaskHost?.();
@@ -1023,7 +1031,7 @@ function liveResumeAdmissions(ctx: ExtensionContext, owner: string): Map<string,
 	if (!watched.ok) return live;
 	try {
 		for (const task of watched.value.snapshot.tasks) {
-			if (task.kind !== "agent" || task.execution.kind === "settled") continue;
+			if (task.kind !== "agent" || (!settled && task.execution.kind === "settled")) continue;
 			const lease = host.resolveTask(task.ref.taskId);
 			const child = lease.ok ? admittedSubagentChild(lease.value, owner) : undefined;
 			if (child) live.set(child.childId, child);
@@ -1378,6 +1386,65 @@ export function subagentChildStoppedForResume(ctx: ExtensionContext, id: string)
 	const resolved = resolveRecord(ownedRecords(ctx), id);
 	if (typeof resolved !== "object" || isReleased(resolved)) return false;
 	return stoppedAs(resolved) !== undefined || currentWakeFailure(resolved) !== undefined;
+}
+
+/** What a wait for `id` that names no task or subagent of this session answers: the ids a wait takes. */
+export function unknownSubagentWaitTarget(id: string | undefined): string {
+	return `${id === undefined ? "A wait needs an id." : `No task or subagent ${JSON.stringify(id)} in this session.`} A wait takes the task id a launch or resume returned (it starts with task-), a child id <runId>:<index>, a subagent's Intercom name, or the run id of a run that launched one subagent; subagent({ action: "status" }) lists this session's subagents.`;
+}
+
+/**
+ * The task a `wait` for `id` observes: `id` itself when the task host knows it, else the latest task of the child this
+ * session launched that `id` names as `status` and `resume` take it (child id, Intercom name, the path `status` lists it
+ * under, or a run that launched only that child). A task the host admitted for the child, a settled one too, is that
+ * latest task while the child's records have not saved it: a resumed attempt can finish before its record is saved, and
+ * its wait must not return the attempt before it. One the records saved as an earlier attempt is not, however long the
+ * host kept it: the saved task is, evicted or not. A task id stays that exact task: one this session's records gave a
+ * child, which this task host no longer knows (as after a reopen), is not taken for the child, and says how to wait for
+ * the child instead. A run that launched several children gives the message that lists them, and a child whose task this
+ * task host does not know says where it stands.
+ */
+export function subagentWaitTaskId(ctx: ExtensionContext, rawId: string): string | { readonly error: string } {
+	// Every lookup below reads the same id: a child id, name or task id with spaces around it names what it would without.
+	const id = rawId.trim();
+	const host = ctx.getAgentTaskHost?.();
+	const known = host?.resolveTask(id as TaskId);
+	if (known !== undefined && (known.ok || known.error.code !== "UnknownTask")) return id;
+	const owned = ownedRecords(ctx);
+	const index = ownedRecordIndex(owned);
+	index.earlierChildren ??= childrenOfEarlierTasks(ctx, owned);
+	const ranAs = index.byTask.get(id)?.childId ?? index.earlierChildren.get(id);
+	if (ranAs !== undefined && host !== undefined) {
+		const child = owned.get(ranAs);
+		return {
+			error: `Task ${JSON.stringify(id)}${child ? ` of ${label(child)}` : ""} is no longer in this session's task host, so there is nothing to wait for on it. To wait for the subagent's latest task, wait by its child id: subagent({ action: "wait", id: "${ranAs}" }).`,
+		};
+	}
+	const admitted = liveResumeAdmissions(ctx, subagentChildOwner(ctx).sessionId, true);
+	const found = resolveRecord<OwnedChild | AdmittedSubagentChild>(owned, id, admitted);
+	if (typeof found === "string") return { error: found };
+	if (found === undefined) return id;
+	const saved = "ownerSessionId" in found ? owned.get(found.childId) : found;
+	if ("ownerSessionId" in found) {
+		const supersededBySaved =
+			saved?.taskId !== undefined &&
+			saved.taskId !== found.taskId &&
+			[...childIdsOfEarlierTask(ctx, found.taskId)].includes(found.childId);
+		if (!supersededBySaved) return found.taskId;
+	}
+	if (saved === undefined) return id;
+	const { taskId } = saved;
+	if (taskId !== undefined) {
+		const task = host?.resolveTask(taskId as TaskId);
+		if (task === undefined || task.ok || task.error.code !== "UnknownTask") return taskId;
+	}
+	const standing = statusLines(saved);
+	return {
+		error:
+			standing.length > 0
+				? `Nothing to wait for: ${standing.join(" ")}`
+				: `${label(saved)} has no task in this session to wait for. subagent({ action: "status", id: "${saved.childId}" }) shows where it stands.`,
+	};
 }
 
 /**

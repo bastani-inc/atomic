@@ -3582,3 +3582,136 @@ test("a launched child paused while it waits for its run's slot keeps the hold o
 	qGate.resolve();
 	await Promise.race([launched, sleep(RECORD_WAIT_MS)]);
 });
+
+test("a wait by child id finds a resumed attempt that finished before its record was saved, not the attempt before it", async () => {
+	const h = harness();
+	const completed = await completedChild(h, "wait-fast-resume");
+	// Hold the owner's record saves: a sibling's append is in flight, so the resumed attempt's record waits behind it.
+	const writing = Promise.withResolvers<void>();
+	const save = Promise.withResolvers<void>();
+	const sink = createSubagentChildRecordSink(
+		{
+			async appendEntry(type, data) {
+				writing.resolve();
+				await save.promise;
+				await h.sessionManager.appendCustomEntry(type, data);
+			},
+		},
+		h.ctx,
+	);
+	sink.record({ runId: "wait-held-sibling", index: 0, agent: "worker", state: "running", cwd: h.cwd });
+	await writing.promise;
+	try {
+		const resumed = await h.call({ action: "resume", id: completed.childId, message: "finish at once" });
+		assert.notEqual(resumed.isError, true, text(resumed));
+		const taskId = resumedTaskId(resumed);
+		const observed = await h.host.waitForTask(taskId as TaskId);
+		assert.ok(observed.ok && observed.value.kind === "settled", "the resumed attempt finished");
+		assert.equal(h.latest(completed.childId)?.taskId, completed.taskId, "its record is not saved yet");
+
+		const waited = await h.call({ action: "wait", id: completed.childId, budgetMs: 0 });
+		assert.notEqual(waited.isError, true, text(waited));
+		assert.match(text(waited), new RegExp(`"kind":"settled","taskId":"${taskId}"`));
+	} finally {
+		save.resolve();
+	}
+});
+
+test("a wait by the child id of a quit child of a reopened session says it awaits resume, not that no such subagent exists", async () => {
+	const h = harness();
+	const { record, taskId } = await h.launch("wait-quit-reopen");
+	await h.call({ action: "quit", id: record.childId });
+	await settled(h, taskId);
+	await h.waitForLatest(record.childId, (candidate) => candidate.terminalStatus === "quit");
+	await h.closeOwnerAndReopen("session-close");
+
+	const waited = await h.call({ action: "wait", id: record.childId, budgetMs: 0 });
+	assert.equal(waited.isError, true);
+	assert.equal(
+		text(waited),
+		`Nothing to wait for: worker (wait-quit-reopen:0, ${record.intercomTarget}) quit · paused · awaiting resume. Resume it with { action: "resume", id: "wait-quit-reopen:0", message? }.`,
+	);
+});
+
+test("a wait by child id reports its saved latest attempt's eviction, not an older attempt the task host still holds", async () => {
+	const h = harness();
+	const { record, taskId: first } = await h.launch("wait-evicted-newer");
+	await h.call({ action: "quit", id: record.childId });
+	await settled(h, first);
+	// The first attempt's record stays held, as a completion notice holds it.
+	h.host.retainTaskRecord(first as TaskId);
+	const second = resumedTaskId(await h.call({ action: "resume", id: record.childId, message: "wrap up" }));
+	await settled(h, second);
+	await h.waitForLatest(record.childId, (candidate) => candidate.taskId === second && candidate.state === "terminal");
+	// Retention then evicts the newer attempt, which nothing holds, and keeps the held one.
+	const evicted = {
+		ok: false as const,
+		error: { code: "TaskEvicted" as const, message: `Task ${second} was evicted` },
+	};
+	const resolveTask = h.host.resolveTask.bind(h.host);
+	const waitForTask = h.host.waitForTask.bind(h.host);
+	const watchOwnerTasks = h.host.watchOwnerTasks.bind(h.host);
+	vi.spyOn(h.host, "resolveTask").mockImplementation((id) => (id === second ? evicted : resolveTask(id)));
+	vi.spyOn(h.host, "waitForTask").mockImplementation((id, ...rest) =>
+		id === second ? Promise.resolve(evicted) : waitForTask(id, ...rest),
+	);
+	vi.spyOn(h.host, "watchOwnerTasks").mockImplementation(() => {
+		const watched = watchOwnerTasks();
+		if (!watched.ok) return watched;
+		const snapshot = watched.value.snapshot as { tasks: typeof watched.value.snapshot.tasks };
+		snapshot.tasks = snapshot.tasks.filter((task) => task.ref.taskId !== second);
+		return watched;
+	});
+
+	const waited = await h.call({ action: "wait", id: record.childId, budgetMs: 0 });
+	assert.equal(waited.isError, true, text(waited));
+	assert.match(text(waited), /"code":"TaskEvicted"/);
+	assert.doesNotMatch(text(waited), new RegExp(first), "the held earlier attempt is not what the child id waits for");
+});
+
+test("a wait by a task id the reopened task host no longer knows stays on that task, not the child's newer attempt", async () => {
+	const h = harness();
+	const { record, taskId: old } = await h.launch("wait-literal-reopen");
+	await h.call({ action: "quit", id: record.childId });
+	await settled(h, old);
+	await h.waitForLatest(record.childId, (candidate) => candidate.terminalStatus === "quit");
+	await h.closeOwnerAndReopen("session-close");
+	// Hold the owner's record saves, so the resumed attempt's record still names the old task when it finishes.
+	const writing = Promise.withResolvers<void>();
+	const save = Promise.withResolvers<void>();
+	const sink = createSubagentChildRecordSink(
+		{
+			async appendEntry(type, data) {
+				writing.resolve();
+				await save.promise;
+				await h.sessionManager.appendCustomEntry(type, data);
+			},
+		},
+		h.ctx,
+	);
+	sink.record({ runId: "wait-literal-sibling", index: 0, agent: "worker", state: "running", cwd: h.cwd });
+	await writing.promise;
+	try {
+		const resumed = resumedTaskId(await h.call({ action: "resume", id: record.childId, message: "finish at once" }));
+		const observed = await h.host.waitForTask(resumed as TaskId);
+		assert.ok(observed.ok && observed.value.kind === "settled", "the resumed attempt finished");
+		assert.equal(h.latest(record.childId)?.taskId, old, "its record still names the old task");
+
+		for (const id of [old, ` ${old} `, `\t${old}\n`]) {
+			const waited = await h.call({ action: "wait", id, budgetMs: 0 });
+			assert.equal(waited.isError, true, text(waited));
+			assert.equal(
+				text(waited),
+				`Task "${old}" of worker (wait-literal-reopen:0, ${record.intercomTarget}) is no longer in this session's task host, so there is nothing to wait for on it. To wait for the subagent's latest task, wait by its child id: subagent({ action: "wait", id: "wait-literal-reopen:0" }).`,
+				JSON.stringify(id),
+			);
+		}
+		// The child id, padded or not, follows the subagent to its resumed attempt.
+		for (const id of [record.childId, ` ${record.childId} `]) {
+			const followed = await h.call({ action: "wait", id, budgetMs: 0 });
+			assert.match(text(followed), new RegExp(`"kind":"settled","taskId":"${resumed}"`), JSON.stringify(id));
+		}
+	} finally {
+		save.resolve();
+	}
+});
