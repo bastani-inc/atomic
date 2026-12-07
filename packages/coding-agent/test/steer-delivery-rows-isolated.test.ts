@@ -105,6 +105,8 @@ async function isolatedSubagent(child: Harness) {
 	let holdStatusesAfter: AgentViewRpcCommandBody["type"] | undefined;
 	let statusesHeld = false;
 	/** Just before the answer to a command of this type, the host reads again a status the engine sent before it. */
+	/** The host takes only status events, as one from before answers carried a status: it ignores an answer's. */
+	let ignoreAnswerStatus = false;
 	let staleStatusBefore:
 		| { readonly type: AgentViewRpcCommandBody["type"]; readonly status: InteractiveEngineMessage }
 		| undefined;
@@ -172,7 +174,11 @@ async function isolatedSubagent(child: Harness) {
 			}
 			if (command.type === staleStatusBefore?.type) deliver(staleStatusBefore.status);
 			// As the RPC client reports it: where the answer arrives among the engine's messages.
-			if (response.success) options?.onAnswer?.((response as { data?: unknown }).data as T);
+			if (response.success) {
+				const data = (response as { data?: unknown }).data;
+				const { status: _status, ...withoutStatus } = (data ?? {}) as { status?: unknown };
+				options?.onAnswer?.((ignoreAnswerStatus && typeof data === "object" ? withoutStatus : data) as T);
+			}
 			if (command.type === cut?.type) engineLost = true;
 			if (command.type === holdStatusesAfter) statusesHeld = true;
 			if (!response.success) throw new Error(response.error);
@@ -232,6 +238,10 @@ async function isolatedSubagent(child: Harness) {
 		readStaleStatusBeforeAnswerTo(type: AgentViewRpcCommandBody["type"]) {
 			if (lastStatus === undefined) throw new Error("no status yet");
 			staleStatusBefore = { type, status: lastStatus };
+		},
+		/** The host ignores the status an answer carries, as a host from before answers carried one. */
+		ignoreStatusInAnswers() {
+			ignoreAnswerStatus = true;
 		},
 		/** From the answer to the next command of `type` on, no view status reaches the host. */
 		holdStatusesAfterAnswerTo(type: AgentViewRpcCommandBody["type"]) {
@@ -628,6 +638,34 @@ describe("a message typed to the isolated engine's subagent while it works", () 
 			assert.deepEqual(child.session.getSteeringMessages(), ["same text"]);
 			await flush();
 			assert.deepEqual(view.port.status().queued.steering, ["same text"]);
+
+			toolHold.release.resolve();
+			await turn;
+		} finally {
+			toolHold.release.resolve();
+			await view.dispose();
+			await child.cleanup();
+		}
+	});
+	test("taken back with Alt+Up, leaves the queue empty on a host that takes only status events", async () => {
+		const toolHold = createGate();
+		const child = await createHarness({ tools: [holdTool(toolHold)] });
+		child.setResponses(busyTurnResponses());
+		const view = await isolatedSubagent(child);
+		try {
+			const turn = child.session.prompt("first").catch(() => {});
+			await toolHold.entered.promise;
+			await waitFor("the subagent working on the host", () => view.port.status().busy);
+			const steering = hostSteering(view.port);
+			assert.deepEqual(await steering.submit("taken back", "auto"), { kind: "queued" });
+			await waitFor("the message listed on the host", () =>
+				view.port.status().queued.steering.includes("taken back"),
+			);
+
+			view.ignoreStatusInAnswers();
+			assert.deepEqual((await steering.restoreAll(() => ""))?.messages, ["taken back"]);
+			await flush();
+			assert.deepEqual(view.port.status().queued.steering, []);
 
 			toolHold.release.resolve();
 			await turn;

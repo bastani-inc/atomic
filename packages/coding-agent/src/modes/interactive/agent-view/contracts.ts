@@ -146,8 +146,8 @@ export interface AgentViewPort extends AgentSteeringPort {
 	/** Keep the port alive while it is shown or has messages on their way. The last release disposes it. */
 	retain(): () => void;
 	/**
-	 * Its status read again now, without telling its listeners: a port in the engine sends it with an answer, and its next
-	 * status event compares with it, as with a status it sent.
+	 * Its status read again now, which a port in the engine sends with an answer. Its listeners still hear it in the next
+	 * status event, and that event also goes out when the status went back to the last one they heard.
 	 */
 	readStatusNow?(): AgentViewStatus;
 }

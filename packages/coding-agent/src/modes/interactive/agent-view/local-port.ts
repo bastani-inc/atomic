@@ -146,6 +146,11 @@ export class LocalAgentViewPort implements AgentViewPort {
 	private retained = 0;
 	private disposed = false;
 	private updateScheduled = false;
+	/**
+	 * The status an answer carried since the last status event ({@link readStatusNow}): the host that took it holds it, so
+	 * the next update sends an event when the status differs from it too.
+	 */
+	private answeredKey: string | undefined;
 	private listChanged = false;
 	private readonly requestRenderOf: () => void;
 	private readonly unsubscribeSource: () => void;
@@ -214,10 +219,11 @@ export class LocalAgentViewPort implements AgentViewPort {
 
 	readStatusNow(): AgentViewStatus {
 		if (this.disposed) return this.current;
-		// Sent with the engine's answer instead of as a status event: the next event compares with it, as with one sent.
 		const next = this.readStatus();
-		this.current = next;
-		this.currentKey = JSON.stringify(next);
+		// Sent with the engine's answer as well as in the status event that follows it, for a host that takes only events:
+		// the next update sends one when the status differs from either the last event or this one.
+		this.answeredKey = JSON.stringify(next);
+		this.scheduleUpdate(false);
 		return next;
 	}
 
@@ -287,7 +293,9 @@ export class LocalAgentViewPort implements AgentViewPort {
 		if (this.disposed) return false;
 		const next = this.readStatus();
 		const key = JSON.stringify(next);
-		if (key === this.currentKey) return false;
+		const answered = this.answeredKey;
+		this.answeredKey = undefined;
+		if (key === this.currentKey && (answered === undefined || key === answered)) return false;
 		this.current = next;
 		this.currentKey = key;
 		for (const listener of [...this.listeners]) {
