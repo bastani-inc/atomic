@@ -3394,9 +3394,13 @@ export class WindowsReadOnlyCheckSession {
 		this.child?.stdin?.write(`${line}\n`);
 	}
 
-	/** Attaches the image read-only at `folder`; resolves with the session's outcome line, `undefined` if it gave none. */
+	/**
+	 * Attaches the image read-only at `folder`; resolves with the session's outcome line, `undefined` if it gave none
+	 * once it had the folder. A session that ends before it is ready to read the folder, or that never started (see
+	 * `start`), never had a folder to attach the image at: that is `ATOMIC_CHECK_NOT_ATTACHED`.
+	 */
 	async attach(folder: string): Promise<string | undefined> {
-		if ((await this.next(["ATOMIC_CHECK_READY"])) === undefined) return undefined;
+		if ((await this.next(["ATOMIC_CHECK_READY"])) === undefined) return "ATOMIC_CHECK_NOT_ATTACHED";
 		// As Base64 of its UTF-8 bytes: PowerShell reads its input in the console's code page, which may not be UTF-8.
 		this.send(Buffer.from(folder, "utf8").toString("base64"));
 		return await this.next(["ATOMIC_CHECK_ATTACHED", "ATOMIC_CHECK_ATTACHED_ELSEWHERE", "ATOMIC_CHECK_NOT_ATTACHED"]);
