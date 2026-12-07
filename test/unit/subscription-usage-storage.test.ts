@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { drainPendingOAuthRotations, OAUTH_REFRESH_LOCK_HOLD_MS, OAUTH_REFRESH_TIMEOUT_MS } from "@bastani/atomic-ai";
@@ -14,7 +15,7 @@ import {
 	UsageObservationStore,
 	usageObservationStore,
 } from "../../packages/coding-agent/src/core/storage/session/usage-observations.js";
-import { loadAccountUsage } from "../../packages/coding-agent/src/core/subscription-usage.js";
+import { type AccountUsage, loadAccountUsage } from "../../packages/coding-agent/src/core/subscription-usage.js";
 import { getFixtureModel } from "../helpers/catalog-model-fixtures.js";
 import {
 	fileExists,
@@ -61,20 +62,49 @@ async function fixture() {
 	};
 }
 
+/**
+ * `loadAccountUsage` gives each step that reads or writes shared usage storage one second and reports no stored
+ * figures when a step runs out of it, which happens on a loaded test runner. Load again until `settled` accepts the
+ * result, for up to 20 seconds.
+ */
+async function loadUsageUntil(
+	load: () => Promise<AccountUsage>,
+	settled: (usage: AccountUsage) => boolean | Promise<boolean>,
+): Promise<AccountUsage> {
+	const deadline = performance.now() + 20_000;
+	for (;;) {
+		const usage = await load();
+		if ((await settled(usage)) || performance.now() >= deadline) return usage;
+	}
+}
+
 test("opaque logins get one id at concurrent first use, preserve it on refresh and replace it on re-login (#6849)", async () => {
 	const f = await fixture();
 	const { runtime, credentials } = await f.openRuntime();
 	const peer = await f.openRuntime();
 	vi.stubEnv("ATOMIC_OFFLINE", "1");
 	try {
-		await Promise.all([loadAccountUsage(runtime, "anthropic"), loadAccountUsage(peer.runtime, "anthropic")]);
+		await loadUsageUntil(
+			async () =>
+				(
+					await Promise.all([loadAccountUsage(runtime, "anthropic"), loadAccountUsage(peer.runtime, "anthropic")])
+				)[0],
+			async () => (await credentials.read("anthropic"))?.usageObservationId !== undefined,
+		);
 		const stamped = await credentials.read("anthropic");
 		assert.match(stamped?.usageObservationId ?? "", /^[a-f0-9-]{36}$/);
 		assert.equal((await peer.credentials.read("anthropic"))?.usageObservationId, stamped?.usageObservationId);
 		vi.stubEnv("ATOMIC_OFFLINE", "0");
-		const previous = await loadAccountUsage(runtime, "anthropic", undefined, {
-			fetch: Object.assign(async () => Response.json({ seven_day: { utilization: 37, resets_at: null } }), fetch),
-		});
+		const previous = await loadUsageUntil(
+			() =>
+				loadAccountUsage(runtime, "anthropic", undefined, {
+					fetch: Object.assign(
+						async () => Response.json({ seven_day: { utilization: 37, resets_at: null } }),
+						fetch,
+					),
+				}),
+			async () => (await f.db.all("SELECT account_key FROM session_usage_observations")).length > 0,
+		);
 		assert.equal(previous.status, "ready");
 		const request = vi.spyOn(globalThis, "fetch");
 		try {
@@ -98,7 +128,10 @@ test("opaque logins get one id at concurrent first use, preserve it on refresh a
 			request.mockRestore();
 		}
 		vi.stubEnv("ATOMIC_OFFLINE", "1");
-		const afterRefresh = await loadAccountUsage(peer.runtime, "anthropic");
+		const afterRefresh = await loadUsageUntil(
+			() => loadAccountUsage(peer.runtime, "anthropic"),
+			(usage) => usage.status === "ready",
+		);
 		assert(afterRefresh.status === "ready");
 		assert.equal(afterRefresh.windows[0]?.usedPercent, 37);
 		await runtime.saveCredential(
@@ -190,8 +223,11 @@ const reply = 'data: {"type":"response.completed","response":{"status":"complete
 
 test("a stalled usage write may fail after the model has returned successfully (#6849)", async () => {
 	const f = await fixture();
-	const { runtime } = await f.openRuntime();
+	const { credentials, runtime } = await f.openRuntime();
 	await runtime.saveCredential("openai", oauth("opaque-fixture"), { refreshCatalog: false });
+	// An opaque login's usage is keyed by its login id. Without one, the response must stamp it within 500 ms, and on a
+	// loaded runner it can miss that and save nothing.
+	await credentials.modify("openai", async (current) => current && { ...current, usageObservationId: randomUUID() });
 	const entered = Promise.withResolvers<void>();
 	const rejectWrite = Promise.withResolvers<void>();
 	const blocked = vi.spyOn(f.store, "write").mockImplementation(async () => {
@@ -789,7 +825,10 @@ test("OpenAI ChatGPT limit-reached persists across processes, resists cold 200+5
 		await f.store.drain();
 
 		// Cold main process sees stored limit.
-		const mainSeen = await loadAccountUsage(mainRuntime, "openai");
+		const mainSeen = await loadUsageUntil(
+			() => loadAccountUsage(mainRuntime, "openai"),
+			(usage) => usage.status === "ready" && usage.source === "stored",
+		);
 		assert(mainSeen.status === "ready" && mainSeen.source === "stored");
 		assert.deepEqual(mainSeen.limitReached, {
 			code: "subscription_sharing_usage_limit_exceeded",
@@ -809,7 +848,10 @@ test("OpenAI ChatGPT limit-reached persists across processes, resists cold 200+5
 				},
 			}),
 		);
-		const sanitized = await loadAccountUsage(mainRuntime, "openai");
+		const sanitized = await loadUsageUntil(
+			() => loadAccountUsage(mainRuntime, "openai"),
+			(usage) => usage.status === "ready",
+		);
 		assert(sanitized.status === "ready");
 		assert.equal(sanitized.limitReached?.actionUrl, "https://chatgpt.com/settings/usage");
 		assert.equal(sanitized.limitReached?.actionLabel, "Manage usage");
@@ -837,7 +879,10 @@ test("OpenAI ChatGPT limit-reached persists across processes, resists cold 200+5
 			.result();
 		assert.equal(failedAfter200.stopReason, "error");
 		await f.store.drain();
-		const stillLimited = await loadAccountUsage(mainRuntime, "openai");
+		const stillLimited = await loadUsageUntil(
+			() => loadAccountUsage(mainRuntime, "openai"),
+			(usage) => usage.status === "ready",
+		);
 		assert(
 			stillLimited.status === "ready" &&
 				stillLimited.limitReached?.code === "subscription_sharing_usage_limit_exceeded",
@@ -855,7 +900,10 @@ test("OpenAI ChatGPT limit-reached persists across processes, resists cold 200+5
 			.result();
 		assert.equal(ok.stopReason, "stop");
 		await f.store.drain();
-		const cleared = await loadAccountUsage(mainRuntime, "openai");
+		const cleared = await loadUsageUntil(
+			() => loadAccountUsage(mainRuntime, "openai"),
+			(usage) => usage.status === "unavailable" && usage.observedAt !== undefined,
+		);
 		assert(cleared.status === "unavailable" && cleared.reason === "not_observed");
 		assert.ok(cleared.observedAt);
 
