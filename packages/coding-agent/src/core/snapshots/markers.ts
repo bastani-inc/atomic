@@ -9,6 +9,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import { lstat, open, readdir, readFile, readlink, realpath, rename, rm, rmdir, unlink } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -412,30 +413,66 @@ export async function resolveWorktreeStateDir(
 export async function readChainMarker(stateDir: string): Promise<WorktreeChainMarker | undefined> {
 	if (!(await assertPrivateMarkerFolders(stateDir))) return undefined;
 	try {
-		const raw = await readFile(chainMarkerPath(stateDir), "utf8");
-		const parsed = JSON.parse(raw) as Partial<WorktreeChainMarker>;
-		if (
-			parsed.version === 2 &&
-			typeof parsed.chain === "string" &&
-			typeof parsed.generation === "number" &&
-			Number.isSafeInteger(parsed.generation) &&
-			parsed.generation >= 0 &&
-			typeof parsed.snapshotId === "string" &&
-			typeof parsed.baseId === "string" &&
-			typeof parsed.baseRawSha256 === "string" &&
-			SHA256_HEX_PATTERN.test(parsed.baseRawSha256) &&
-			(parsed.manifestSha256 === "" ||
-				(typeof parsed.manifestSha256 === "string" && SHA256_HEX_PATTERN.test(parsed.manifestSha256))) &&
-			typeof parsed.imagePath === "string" &&
-			(parsed.savedWhileMounted === undefined || typeof parsed.savedWhileMounted === "boolean")
-		) {
-			return parsed as WorktreeChainMarker;
-		}
-		return undefined;
+		return chainMarkerFrom(JSON.parse(await readFile(chainMarkerPath(stateDir), "utf8")));
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
 		throw error;
 	}
+}
+
+/** The largest chain record {@link readChainMarkerNoFollow} reads. */
+const CHAIN_MARKER_MAX_BYTES = 64 * 1024;
+
+/**
+ * The chain record in `stateDir`, as {@link readChainMarker} reads it, for a check that reads it beside an image it
+ * hasn't verified: the record itself is opened without following a link, and only a regular file up to 64 KiB is
+ * read. Undefined when the folders aren't private or the record isn't there, isn't such a file, or isn't a record.
+ */
+export async function readChainMarkerNoFollow(stateDir: string): Promise<WorktreeChainMarker | undefined> {
+	if (!(await assertPrivateMarkerFolders(stateDir))) return undefined;
+	let handle: Awaited<ReturnType<typeof open>>;
+	try {
+		handle = await open(
+			chainMarkerPath(stateDir),
+			fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+		);
+	} catch {
+		return undefined;
+	}
+	try {
+		const st = await handle.stat();
+		if (!st.isFile() || st.size > CHAIN_MARKER_MAX_BYTES) return undefined;
+		const buffer = Buffer.alloc(CHAIN_MARKER_MAX_BYTES + 1);
+		const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+		if (bytesRead > CHAIN_MARKER_MAX_BYTES) return undefined;
+		return chainMarkerFrom(JSON.parse(buffer.subarray(0, bytesRead).toString("utf8")));
+	} catch {
+		return undefined;
+	} finally {
+		await handle.close().catch(() => {});
+	}
+}
+
+/** `parsed` as a chain record, when it is one. */
+function chainMarkerFrom(parsed: Partial<WorktreeChainMarker>): WorktreeChainMarker | undefined {
+	if (
+		parsed.version === 2 &&
+		typeof parsed.chain === "string" &&
+		typeof parsed.generation === "number" &&
+		Number.isSafeInteger(parsed.generation) &&
+		parsed.generation >= 0 &&
+		typeof parsed.snapshotId === "string" &&
+		typeof parsed.baseId === "string" &&
+		typeof parsed.baseRawSha256 === "string" &&
+		SHA256_HEX_PATTERN.test(parsed.baseRawSha256) &&
+		(parsed.manifestSha256 === "" ||
+			(typeof parsed.manifestSha256 === "string" && SHA256_HEX_PATTERN.test(parsed.manifestSha256))) &&
+		typeof parsed.imagePath === "string" &&
+		(parsed.savedWhileMounted === undefined || typeof parsed.savedWhileMounted === "boolean")
+	) {
+		return parsed as WorktreeChainMarker;
+	}
+	return undefined;
 }
 
 export async function writeChainMarker(stateDir: string, marker: WorktreeChainMarker): Promise<void> {

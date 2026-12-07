@@ -728,7 +728,7 @@ describe("detaching a macOS worktree image", () => {
 			await withFakeTools(
 				root,
 				{
-					hdiutil: `echo "$1" >> "${calls}"; echo 'hdiutil: couldn'"'"'t unmount "disk11" - Resource busy' >&2; exit 16`,
+					hdiutil: `[ "$*" = info ] && exit 0; echo "$1" >> "${calls}"; echo 'hdiutil: couldn'"'"'t unmount "disk11" - Resource busy' >&2; exit 16`,
 					lsof: 'printf "p4242\\ncnvim\\np4343\\nczsh\\n"',
 				},
 				async () => {
@@ -768,7 +768,7 @@ describe("detaching a macOS worktree image", () => {
 		await withFakeTools(
 			root,
 			{
-				hdiutil: `echo "$1" >> "${calls}"; if [ "$(wc -l < "${calls}")" -lt 2 ]; then echo 'hdiutil: couldn'"'"'t unmount "disk11" - Resource busy' >&2; exit 16; fi; exit 0`,
+				hdiutil: `[ "$*" = info ] && exit 0; echo "$1" >> "${calls}"; if [ "$(wc -l < "${calls}")" -lt 2 ]; then echo 'hdiutil: couldn'"'"'t unmount "disk11" - Resource busy' >&2; exit 16; fi; exit 0`,
 			},
 			async () => {
 				await createDefaultMountController("darwin").unmount({
@@ -793,7 +793,7 @@ describe("detaching a macOS worktree image", () => {
 			await withFakeTools(
 				root,
 				{
-					hdiutil: `echo "$1" >> "${calls}"; if [ "$(wc -l < "${calls}")" -lt 5 ]; then echo 'hdiutil: couldn'"'"'t unmount "disk11" - Resource busy' >&2; exit 16; fi; exit 0`,
+					hdiutil: `[ "$*" = info ] && exit 0; echo "$1" >> "${calls}"; if [ "$(wc -l < "${calls}")" -lt 5 ]; then echo 'hdiutil: couldn'"'"'t unmount "disk11" - Resource busy' >&2; exit 16; fi; exit 0`,
 					lsof: 'printf "p32691\\ncgit\\np32692\\ncgit\\n"',
 				},
 				async () => {
@@ -903,7 +903,7 @@ describe("detaching a macOS worktree image", () => {
 				await withFakeTools(
 					root,
 					{
-						hdiutil: `echo "$*" >> "${calls}"; if [ "$1" = attach ]; then ${testCase.attach}; fi; if [ "$1" = detach ]; then ${testCase.detach}; fi; if [ "$1" = info ]; then echo '<plist><dict><key>images</key><array/></dict></plist>'; fi; exit 0`,
+						hdiutil: `[ "$*" = info ] && exit 0; echo "$*" >> "${calls}"; if [ "$1" = attach ]; then ${testCase.attach}; fi; if [ "$1" = detach ]; then ${testCase.detach}; fi; if [ "$1" = info ]; then echo '<plist><dict><key>images</key><array/></dict></plist>'; fi; exit 0`,
 					},
 					async () => {
 						const checked = detachedImageShowsListing(
@@ -959,18 +959,22 @@ describe("detaching a macOS worktree image", () => {
 			writeFileSync(calls, "");
 			const stopped = new AbortController();
 			stopped.abort(new Error("caller stopped"));
-			await withFakeTools(root, { hdiutil: `echo "$*" >> "${calls}"; exit 0` }, async () => {
-				await assert.rejects(
-					detachedImageShowsListing(
-						imagePath,
-						"apfs-sparseimage",
-						marker.worktreeListingDigest,
-						marker.imageStamp,
-						stopped.signal,
-					),
-					/caller stopped/u,
-				);
-			});
+			await withFakeTools(
+				root,
+				{ hdiutil: `[ "$*" = info ] && exit 0; echo "$*" >> "${calls}"; exit 0` },
+				async () => {
+					await assert.rejects(
+						detachedImageShowsListing(
+							imagePath,
+							"apfs-sparseimage",
+							marker.worktreeListingDigest,
+							marker.imageStamp,
+							stopped.signal,
+						),
+						/caller stopped/u,
+					);
+				},
+			);
 			assert.equal(readFileSync(calls, "utf8"), "");
 
 			// Stopped while the attach runs: whatever it attached at the private folder is detached, then the abort stands.
@@ -979,7 +983,7 @@ describe("detaching a macOS worktree image", () => {
 			await withFakeTools(
 				root,
 				{
-					hdiutil: `echo "$*" >> "${calls}"; if [ "$1" = attach ]; then sleep 5; fi; if [ "$1" = info ]; then echo '<plist><dict><key>images</key><array/></dict></plist>'; fi; exit 0`,
+					hdiutil: `[ "$*" = info ] && exit 0; echo "$*" >> "${calls}"; if [ "$1" = attach ]; then sleep 5; fi; if [ "$1" = info ]; then echo '<plist><dict><key>images</key><array/></dict></plist>'; fi; exit 0`,
 				},
 				async () => {
 					setTimeout(() => midway.abort(new Error("caller stopped midway")), 300);
@@ -1024,7 +1028,7 @@ describe("detaching a macOS worktree image", () => {
 			await withFakeTools(
 				root,
 				{
-					hdiutil: `echo "$1" >> "${calls}"; if [ "$(wc -l < "${calls}")" -lt 2 ]; then echo 'hdiutil: create failed - Resource busy' >&2; exit 1; fi; exit 0`,
+					hdiutil: `[ "$*" = info ] && exit 0; echo "$1" >> "${calls}"; if [ "$(wc -l < "${calls}")" -lt 2 ]; then echo 'hdiutil: create failed - Resource busy' >&2; exit 1; fi; exit 0`,
 				},
 				async () => {
 					await createDefaultMountController("darwin").createImage!({
@@ -1049,7 +1053,7 @@ describe("detaching a macOS worktree image", () => {
 			await withFakeTools(
 				root,
 				{
-					hdiutil: `echo "$*" >> "${calls}"; if [ "$2" = "-force" ]; then exit 0; fi; echo 'hdiutil: couldn'"'"'t unmount "disk11" - Resource busy' >&2; exit 16`,
+					hdiutil: `[ "$*" = info ] && exit 0; echo "$*" >> "${calls}"; if [ "$2" = "-force" ]; then exit 0; fi; echo 'hdiutil: couldn'"'"'t unmount "disk11" - Resource busy' >&2; exit 16`,
 					lsof: 'printf "p4242\\ncvim\\n"',
 				},
 				async () => {

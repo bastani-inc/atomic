@@ -1578,6 +1578,9 @@ describe.skipIf(scriptShell === undefined)("the script that makes a worktree fol
 });
 
 describe.skipIf(process.platform === "win32")("macOS mount controller commands", () => {
+	/** The calls, without the `hdiutil info` (and the mount table it falls back to) that a detach no save checked runs first. */
+	const detachCalls = () =>
+		calls().filter(([tool, op]) => !(tool === "hdiutil" && op === "info") && !(tool === "mount" && op === undefined));
 	const advice = (mountPoint: string) =>
 		`Close shells or editors inside the worktree or run \`atomic snapshots save --worktree ${quoteShellWord(mountPoint)}\` from outside the worktree and retry; to detach anyway, run \`atomic snapshots save --force\` (those programs then lose their open files).`;
 
@@ -1594,7 +1597,7 @@ describe.skipIf(process.platform === "win32")("macOS mount controller commands",
 
 		assert.ok(existsSync(dirname(imagePath)));
 		assert.ok(statSync(mountPoint).isDirectory());
-		assert.deepEqual(calls(), [
+		assert.deepEqual(detachCalls(), [
 			[
 				"hdiutil",
 				"create",
@@ -1684,7 +1687,7 @@ describe.skipIf(process.platform === "win32")("macOS mount controller commands",
 		await controller.unmount(context);
 		respond("hdiutil", { code: 1, stderr: "disk is not mounted" });
 		await controller.unmount(context);
-		assert.equal(calls().length, 2);
+		assert.equal(detachCalls().length, 2);
 	});
 
 	test("retries a busy detach, then names the processes holding the worktree", async () => {
@@ -1705,16 +1708,17 @@ describe.skipIf(process.platform === "win32")("macOS mount controller commands",
 				true,
 			),
 		);
-		assert.equal(calls().filter((c) => c[0] === "hdiutil").length, 4);
+		assert.equal(detachCalls().filter((c) => c[0] === "hdiutil").length, 4);
 		assert.deepEqual(
 			calls().find((c) => c[0] === "lsof"),
 			["lsof", "-F", "pc", "+f", "--", mountPoint],
 		);
 
 		clearCalls();
-		writeFileSync(join(fakeBin, "hdiutil.codeseq"), "16\n0\n");
+		// The first exit code answers the `hdiutil info` that runs before the detach.
+		writeFileSync(join(fakeBin, "hdiutil.codeseq"), "0\n16\n0\n");
 		await controller.unmount(context);
-		assert.equal(calls().filter((c) => c[0] === "hdiutil").length, 2);
+		assert.equal(detachCalls().filter((c) => c[0] === "hdiutil").length, 2);
 		rmSync(join(fakeBin, "hdiutil.codeseq"), { force: true });
 	});
 
@@ -1730,7 +1734,7 @@ describe.skipIf(process.platform === "win32")("macOS mount controller commands",
 			controller.unmount(context),
 			snapshotErrorWith("io", `hdiutil detach failed for "${mountPoint}": hdiutil: detach failed - unexpected`),
 		);
-		assert.equal(calls().length, 1);
+		assert.equal(detachCalls().length, 1);
 
 		respond("hdiutil", { code: 16, stderr: "busy" });
 		respond("lsof", { code: 1 });

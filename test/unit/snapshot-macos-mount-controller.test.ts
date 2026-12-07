@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	renameSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
@@ -12,7 +22,7 @@ import {
 	withQuiescedImage,
 	writeChainMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
-import { type FakeCommands, installFakeCommands } from "../helpers/fake-commands.ts";
+import { type FakeCommands, type FakeReply, installFakeCommands } from "../helpers/fake-commands.ts";
 
 /**
  * The waits of the controller, which these tests record instead of sitting through: `hang` makes a wait last until
@@ -326,6 +336,16 @@ posixDescribe("mounting a worktree image with the built-in macOS controller", ()
 });
 
 posixDescribe("detaching a worktree image with the built-in macOS controller", () => {
+	/** Replies for the detach runs, after an empty answer to the `hdiutil info` a detach no save checked runs first. */
+	function queueDetaches(replies: readonly FakeReply[]): void {
+		fakes.queue("hdiutil", [{ code: 0 }, ...replies]);
+	}
+
+	/** The hdiutil runs that detach, without the `hdiutil info` that looks at the folder first. */
+	function detachRuns(): string[][] {
+		return fakes.callsTo("hdiutil").filter(([op]) => op !== "info");
+	}
+
 	test("a stopped detach runs nothing", async () => {
 		const dir = makeTempDir();
 
@@ -337,7 +357,7 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 	test("with force, detaches a busy worktree at once and reports who used it", async () => {
 		const dir = makeTempDir();
 		const { mountPoint } = context(dir);
-		fakes.queue("hdiutil", [{ code: 16, stderr: BUSY }, { code: 0 }]);
+		queueDetaches([{ code: 16, stderr: BUSY }, { code: 0 }]);
 		fakes.respond("lsof", {
 			stdout: lsofListing([
 				[101, "zsh"],
@@ -348,7 +368,7 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 		const outcome = await createDefaultMountController("darwin").unmount({ ...context(dir), force: true });
 
 		assert.deepEqual(outcome, { forcedWhileInUse: ["zsh (pid 101)", "vim (pid 202)"] });
-		assert.deepEqual(fakes.callsTo("hdiutil"), [
+		assert.deepEqual(detachRuns(), [
 			["detach", mountPoint],
 			["detach", "-force", mountPoint],
 		]);
@@ -357,7 +377,7 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 
 	test("with force, reports nothing forced when no program is named", async () => {
 		const dir = makeTempDir();
-		fakes.queue("hdiutil", [{ code: 16, stderr: BUSY }, { code: 0 }]);
+		queueDetaches([{ code: 16, stderr: BUSY }, { code: 0 }]);
 		fakes.respond("lsof", { code: 1 });
 
 		assert.equal(await createDefaultMountController("darwin").unmount({ ...context(dir), force: true }), undefined);
@@ -382,7 +402,7 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 	test("with force, a forced detach that fails otherwise is reported with what hdiutil said", async () => {
 		const dir = makeTempDir();
 		const { mountPoint } = context(dir);
-		fakes.queue("hdiutil", [
+		queueDetaches([
 			{ code: 16, stderr: BUSY },
 			{ code: 1, stderr: "hdiutil: detach failed - unexpected" },
 		]);
@@ -396,7 +416,7 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 
 	test("keeps waiting while only Git holds the worktree, and detaches once it lets go", async () => {
 		const dir = makeTempDir();
-		fakes.queue("hdiutil", [
+		queueDetaches([
 			{ code: 16, stderr: BUSY },
 			{ code: 16, stderr: BUSY },
 			{ code: 16, stderr: BUSY },
@@ -413,7 +433,7 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 
 		assert.equal(await createDefaultMountController("darwin").unmount(context(dir)), undefined);
 
-		assert.equal(fakes.callsTo("hdiutil").length, 6);
+		assert.equal(detachRuns().length, 6);
 		assert.deepEqual(waits.delays, [1000, 2000, 4000, 2000, 2000]);
 	});
 
@@ -429,7 +449,7 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 		} finally {
 			cwd.mockRestore();
 		}
-		assert.ok(fakes.callsTo("hdiutil").some(([op]) => op === "detach"));
+		assert.ok(detachRuns().some(([op]) => op === "detach"));
 	});
 
 	test("gives up on Git after two minutes and says how long it waited", async () => {
@@ -448,7 +468,7 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 			`Cannot detach macOS worktree image at "${mountPoint}" because Git is still running in it (git-lfs (pid 300)), often its automatic maintenance after a commit; Atomic waited 127 seconds. Wait for it to finish, then save again. (${BUSY})`,
 		);
 		assert.equal(waits.delays.filter((ms) => ms === 2000).length, 61);
-		assert.equal(fakes.callsTo("hdiutil").length, 64);
+		assert.equal(detachRuns().length, 64);
 	});
 
 	for (const [name, holder] of [
@@ -490,7 +510,7 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 
 	test("with force, forces the detach only once, even when only the processes the caller lets go hold it", async () => {
 		const dir = makeTempDir();
-		fakes.queue("hdiutil", [{ code: 16, stderr: BUSY }, { code: 16, stderr: BUSY }, { code: 0 }]);
+		queueDetaches([{ code: 16, stderr: BUSY }, { code: 16, stderr: BUSY }, { code: 0 }]);
 		fakes.respond("lsof", { stdout: lsofListing([[101, "zsh"]]) });
 
 		const error = await rejection(
@@ -499,7 +519,7 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 
 		assert.ok(isSnapshotError(error));
 		assert.equal(error.code, "busy");
-		assert.equal(fakes.callsTo("hdiutil").filter((args) => args.includes("-force")).length, 1);
+		assert.equal(detachRuns().filter((args) => args.includes("-force")).length, 1);
 	});
 
 	test("doesn't wait for Git when another program holds the worktree too", async () => {
@@ -526,7 +546,7 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 		const dir = makeTempDir();
 		const { mountPoint } = context(dir);
 		const shells = Array.from({ length: 8 }, (_, i) => [500 + i, `zsh${i}`] as const);
-		fakes.queue("hdiutil", [
+		queueDetaches([
 			{ code: 16, stderr: BUSY },
 			{ code: 16, stderr: BUSY },
 			{ code: 16, stderr: BUSY },
@@ -541,12 +561,12 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 		});
 
 		assert.deepEqual(outcome, { forcedWhileInUse: shells.map(([pid, name]) => `${name} (pid ${pid})`) });
-		assert.deepEqual(fakes.callsTo("hdiutil").at(-1), ["detach", "-force", mountPoint]);
+		assert.deepEqual(detachRuns().at(-1), ["detach", "-force", mountPoint]);
 	});
 
 	test("a forced detach that finds the worktree detached already counts as done", async () => {
 		const dir = makeTempDir();
-		fakes.queue("hdiutil", [
+		queueDetaches([
 			{ code: 16, stderr: BUSY },
 			{ code: 16, stderr: BUSY },
 			{ code: 16, stderr: BUSY },
@@ -578,13 +598,13 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 			error.message,
 			`Cannot detach macOS worktree image at "${mountPoint}" because it is busy (tried 4 times over 7 seconds). Open processes: zsh (pid 101), tool0 (pid 600), tool1 (pid 601), tool2 (pid 602), tool3 (pid 603), tool4 (pid 604). Not Atomic or a shell that started it: tool0 (pid 600), tool1 (pid 601), tool2 (pid 602), tool3 (pid 603), tool4 (pid 604), tool5 (pid 605). ${advice(mountPoint)} (${BUSY})`,
 		);
-		assert.ok(!fakes.callsTo("hdiutil").some((args) => args.includes("-force")));
+		assert.ok(!detachRuns().some((args) => args.includes("-force")));
 	});
 
 	test("reports what the forced detach said when it fails too", async () => {
 		const dir = makeTempDir();
 		const { mountPoint } = context(dir);
-		fakes.queue("hdiutil", [
+		queueDetaches([
 			{ code: 16, stderr: BUSY },
 			{ code: 16, stderr: BUSY },
 			{ code: 16, stderr: BUSY },
@@ -609,7 +629,7 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 		await rejection(createDefaultMountController("darwin").unmount({ ...context(dir), forceWhenOnlyHeldBy: [101] }));
 
 		assert.deepEqual(fakes.callsTo("lsof"), []);
-		assert.equal(fakes.callsTo("hdiutil").length, 1);
+		assert.equal(detachRuns().length, 1);
 	});
 
 	test("refuses without forcing when nobody the caller lets go is listed", async () => {
@@ -622,7 +642,7 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 		);
 
 		assert.ok(!error.message.includes("Not Atomic"), error.message);
-		assert.ok(!fakes.callsTo("hdiutil").some((args) => args.includes("-force")));
+		assert.ok(!detachRuns().some((args) => args.includes("-force")));
 	});
 
 	test("stops waiting for a busy worktree as soon as it is stopped", { timeout: 10_000 }, async () => {
@@ -634,7 +654,7 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 
 		await assert.rejects(createDefaultMountController("darwin").unmount({ ...context(dir), signal: stop.signal }));
 
-		assert.equal(fakes.callsTo("hdiutil").length, 1);
+		assert.equal(detachRuns().length, 1);
 	});
 
 	test("stops waiting for Git as soon as it is stopped", { timeout: 10_000 }, async () => {
@@ -651,7 +671,7 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 
 		await assert.rejects(createDefaultMountController("darwin").unmount({ ...context(dir), signal: stop.signal }));
 
-		assert.equal(fakes.callsTo("hdiutil").length, 4);
+		assert.equal(detachRuns().length, 4);
 	});
 
 	test("restores the process working directory and clears saved escape state when detach is stopped while waiting", {
@@ -1168,18 +1188,18 @@ posixDescribe("what the built-in macOS controller says is mounted", () => {
 		assert.ok(!fakes.callsTo("hdiutil").some((args) => args.includes("-force")));
 	});
 
-	test("a worktree whose disk image stopped responding is reported with what clears it and how to keep working, and nothing is detached", async () => {
+	test("a worktree whose disk image fails to read is reported with what detaches it and how to keep working, and nothing is detached", async () => {
 		const { image, folder, ctx } = worktree();
 		const darwin = createDefaultMountController("darwin");
-		const stoppedResponding = (code: string) =>
-			`The worktree's disk image stopped responding: macOS still lists "${image}" as mounted at "${folder}", but its files can't be read (${code}). ` +
-			"macOS's detach commands can't remove it, and restarting the Mac clears it; Atomic left it as it is. " +
-			`After the restart, run \`atomic snapshots restore --into ${quoteShellWord(folder)}\`, which mounts the worktree again with what reached its image. ` +
+		const notResponding = (code: string) =>
+			`The worktree's disk image isn't responding: macOS lists "${image}" as mounted at "${folder}", but reading its files fails (${code}). ` +
+			`Atomic left it as it is. Detach it with \`hdiutil detach -force ${quoteShellWord(folder)}\`, or restart the Mac if that doesn't remove it. ` +
+			`Then run \`atomic snapshots restore --into ${quoteShellWord(folder)}\`, which mounts the worktree again with what reached its image. ` +
 			"To keep working before then, restore the last save into an empty folder: `atomic snapshots restore --chain CHAIN_ID --into NEW_FOLDER`, where CHAIN_ID is the worktree's chain.";
 		fakes.respond("hdiutil", { stdout: hdiutilInfo([{ path: image, mountPoint: folder }]) });
 
-		// EIO and ENXIO, and EACCES on a folder whose mode lets this account list it, mean the image stopped responding.
-		for (const code of ["EIO", "ENXIO", "EACCES"]) {
+		// EIO and ENXIO are I/O errors from the image; its serving process may still run, so a detach may still work.
+		for (const code of ["EIO", "ENXIO"]) {
 			unreadableFolders.set(folder, code);
 			for (const check of [
 				() => darwin.mountedImagePath!(folder),
@@ -1190,7 +1210,7 @@ posixDescribe("what the built-in macOS controller says is mounted", () => {
 				assert.ok(isSnapshotError(error), code);
 				assert.equal(error.code, "io", code);
 				assert.equal(error.retryable, false, code);
-				assert.equal(error.message, stoppedResponding(code));
+				assert.equal(error.message, notResponding(code));
 			}
 		}
 
@@ -1217,7 +1237,7 @@ posixDescribe("what the built-in macOS controller says is mounted", () => {
 				async () => 0,
 			),
 		);
-		assert.equal(saved.message, stoppedResponding("EACCES"));
+		assert.equal(saved.message, notResponding("ENXIO"));
 		assert.deepEqual(calls, []);
 		assert.ok(!fakes.callsTo("hdiutil").some(([op]) => op === "detach"));
 	});
@@ -1229,39 +1249,61 @@ posixDescribe("what the built-in macOS controller says is mounted", () => {
 		assert.equal(ended.status, 0);
 		const gone = ended.pid!;
 		fakes.respond("hdiutil", { stdout: hdiutilInfo([{ path: image, mountPoint: folder, processId: gone }]) });
+		const record = (chain: string, imagePath: string, mountPoint: string) =>
+			writeChainMarker(dirname(image), {
+				version: 2,
+				worktreeId: "wt-0123456789abcdef01234567",
+				chain,
+				generation: 1,
+				snapshotId: "snap-1",
+				manifestSha256: "a".repeat(64),
+				baseId: "base-1",
+				baseRawSha256: "b".repeat(64),
+				imagePath,
+				mountPoint,
+				imageFormat: "apfs-sparseimage",
+				imageBytes: 1024,
+				updatedAt: "2026-12-07T05:00:00.000Z",
+			});
 		// The worktree's record beside its image names its chain, which the message passes on.
-		await writeChainMarker(dirname(image), {
-			version: 2,
-			worktreeId: "wt-0123456789abcdef01234567",
-			chain: "chain-5c1e0d9a7b3f4e2a",
-			generation: 1,
-			snapshotId: "snap-1",
-			manifestSha256: "a".repeat(64),
-			baseId: "base-1",
-			baseRawSha256: "b".repeat(64),
-			imagePath: image,
-			mountPoint: folder,
-			imageFormat: "apfs-sparseimage",
-			imageBytes: 1024,
-			updatedAt: "2026-12-07T05:00:00.000Z",
-		});
-		const expected =
+		await record("chain-5c1e0d9a7b3f4e2a", image, folder);
+		const expected = (chain: string) =>
 			`The worktree's disk image stopped responding: macOS still lists "${image}" as mounted at "${folder}", but the program serving it (process ${gone}) has stopped. ` +
 			"macOS's detach commands can't remove it, and restarting the Mac clears it; Atomic left it as it is. " +
 			`After the restart, run \`atomic snapshots restore --into ${quoteShellWord(folder)}\`, which mounts the worktree again with what reached its image. ` +
-			"To keep working before then, restore the last save into an empty folder: `atomic snapshots restore --chain chain-5c1e0d9a7b3f4e2a --into NEW_FOLDER`.";
+			`To keep working before then, restore the last save into an empty folder: \`atomic snapshots restore --chain ${chain} --into NEW_FOLDER\`` +
+			(chain === "CHAIN_ID" ? ", where CHAIN_ID is the worktree's chain." : ".");
 		for (const check of [
 			() => darwin.mountedImagePath!(folder),
 			() => darwin.isMounted!(folder),
 			() => darwin.verifyMountIdentity!(ctx),
+			// A detach no save checked first looks too, and runs no detach command.
+			() => darwin.unmount({ ...ctx, force: true }),
 		]) {
 			const error = await rejection(check());
 			assert.ok(isSnapshotError(error));
 			assert.equal(error.code, "io");
 			assert.equal(error.retryable, false);
-			assert.equal(error.message, expected);
+			assert.equal(error.message, expected("chain-5c1e0d9a7b3f4e2a"));
 		}
 		assert.ok(!fakes.callsTo("hdiutil").some(([op]) => op === "detach"));
+
+		// A record that names another image or another folder, holds a chain ID storage refuses, or is a link, gives no
+		// chain.
+		for (const [chain, imagePath, mountPoint] of [
+			["chain-other", join(dirname(image), "other.sparseimage"), folder],
+			["chain-other", image, join(dirname(folder), "elsewhere")],
+			["chain\nother", image, folder],
+		] as const) {
+			await record(chain, imagePath, mountPoint);
+			assert.equal((await rejection(darwin.mountedImagePath!(folder))).message, expected("CHAIN_ID"));
+		}
+		const recordFile = join(dirname(image), "chain.json");
+		const elsewhere = join(dirname(image), "chain-elsewhere.json");
+		await record("chain-5c1e0d9a7b3f4e2a", image, folder);
+		renameSync(recordFile, elsewhere);
+		symlinkSync(elsewhere, recordFile);
+		assert.equal((await rejection(darwin.mountedImagePath!(folder))).message, expected("CHAIN_ID"));
 
 		// While that process runs, the worktree is mounted as before.
 		fakes.respond("hdiutil", { stdout: hdiutilInfo([{ path: image, mountPoint: folder, processId: process.pid }]) });
@@ -1274,21 +1316,34 @@ posixDescribe("what the built-in macOS controller says is mounted", () => {
 			const { image, folder, ctx } = worktree();
 			const darwin = createDefaultMountController("darwin");
 			fakes.respond("hdiutil", { stdout: hdiutilInfo([{ path: image, mountPoint: folder }]) });
-			chmodSync(folder, 0o000);
-			try {
-				for (const check of [() => darwin.mountedImagePath!(folder), () => darwin.verifyMountIdentity!(ctx)]) {
-					const error = await rejection(check());
-					assert.ok(isSnapshotError(error));
-					assert.equal(error.code, "io");
-					assert.match(
-						error.message,
-						/^Atomic can't read the worktree folder ".*" \(EACCES: permission denied, opendir '.*'\), so it left the worktree as it is\.$/u,
-					);
-					assert.ok(!error.message.includes("hdiutil detach"), error.message);
+			const denied = (path: string) =>
+				`Atomic can't read the worktree folder "${folder}" (EACCES: permission denied, opendir '${path}'), so it left the worktree as it is. ` +
+				"Make sure your account can open that folder and every folder above it, then run the command again.";
+			// The folder itself, then a folder above it that can't be entered: a permission problem either way, whatever
+			// the folder's own mode says, and never a disk image that stopped responding.
+			for (const [locked, mode] of [
+				[folder, 0o000],
+				[dirname(folder), 0o600],
+			] as const) {
+				chmodSync(locked, mode);
+				try {
+					for (const check of [() => darwin.mountedImagePath!(folder), () => darwin.verifyMountIdentity!(ctx)]) {
+						const error = await rejection(check());
+						assert.ok(isSnapshotError(error));
+						assert.equal(error.code, "io");
+						assert.equal(error.message, denied(folder));
+					}
+				} finally {
+					chmodSync(locked, locked === folder ? 0o755 : 0o700);
 				}
-			} finally {
-				chmodSync(folder, 0o755);
 			}
+			// A denied listing, as an access control list gives on a folder whose mode allows it, is the same.
+			unreadableFolders.set(folder, "EACCES");
+			assert.equal(
+				(await rejection(darwin.mountedImagePath!(folder))).message,
+				`Atomic can't read the worktree folder "${folder}" (EACCES: simulated failure, opendir '${folder}'), so it left the worktree as it is. ` +
+					"Make sure your account can open that folder and every folder above it, then run the command again.",
+			);
 			assert.ok(!fakes.callsTo("hdiutil").some(([op]) => op === "detach"));
 		},
 	);

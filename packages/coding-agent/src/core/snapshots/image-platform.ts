@@ -71,7 +71,7 @@ import {
 	logReplayImageRecord,
 	MOUNT_HELPER_ID,
 	mountHelperSlotIn,
-	readChainMarker,
+	readChainMarkerNoFollow,
 	readLinuxMountPoints,
 	sweepStalePidTempEntries,
 	tempOwnerName,
@@ -5792,17 +5792,21 @@ type MacOsFolderShows =
 	| { readonly kind: "nothing" }
 	| { readonly kind: "unknown"; readonly reason: string };
 
-/** Why a mounted worktree's folder can't be read, and whether its disk image stopped responding. */
+/**
+ * Why a mounted worktree's folder can't be read: the program serving its disk image has ended (`server-ended`), reading
+ * the folder fails with an I/O error (`read-failed`), or this account may not open it or a folder above it
+ * (`permission`).
+ */
 interface MacOsUnreadableRoot {
 	readonly code: string;
 	readonly message: string;
-	readonly stoppedResponding: boolean;
+	readonly reason: "server-ended" | "read-failed" | "permission";
 }
 
 /**
- * Whether the folder `root`, where hdiutil lists a mounted image, can't be read. EIO and ENXIO mean the image stopped
- * responding (as when the program serving it was killed). EACCES means that too only when the folder's mode and owner
- * let this account read it, or when its attributes can't be read either; otherwise it is a plain permission problem.
+ * Whether the folder `root`, where hdiutil lists a mounted image, can't be read. EIO and ENXIO are I/O errors from the
+ * image. EACCES is a permission problem: the folder's or an ancestor's mode or access control list denies this
+ * account, which says nothing about the image itself.
  */
 async function macOsUnreadableRoot(root: string): Promise<MacOsUnreadableRoot | undefined> {
 	try {
@@ -5817,9 +5821,7 @@ async function macOsUnreadableRoot(root: string): Promise<MacOsUnreadableRoot | 
 		const code = (error as NodeJS.ErrnoException).code;
 		if (code !== "EACCES" && code !== "EIO" && code !== "ENXIO") return undefined;
 		const message = error instanceof Error ? error.message : String(error);
-		if (code !== "EACCES") return { code, message, stoppedResponding: true };
-		const st = await lstat(root).catch(() => undefined);
-		return { code, message, stoppedResponding: st === undefined || modeLetsThisAccountList(st) };
+		return { code, message, reason: code === "EACCES" ? "permission" : "read-failed" };
 	}
 }
 
@@ -5838,42 +5840,38 @@ function macOsImageServerGone(processId: number | undefined): MacOsUnreadableRoo
 		return {
 			code: "ESRCH",
 			message: `the program serving it (process ${processId}) has stopped`,
-			stoppedResponding: true,
+			reason: "server-ended",
 		};
 	}
 }
 
-/** Whether a folder's mode and owner let this account list it. */
-function modeLetsThisAccountList(st: { readonly mode: number; readonly uid: number; readonly gid: number }): boolean {
-	const uid = process.getuid?.();
-	if (uid === undefined) return false;
-	if (uid === 0) return true;
-	const inGroup = process.getgid?.() === st.gid || (process.getgroups?.() ?? []).includes(st.gid);
-	const need = st.uid === uid ? 0o500 : inGroup ? 0o050 : 0o005;
-	return (st.mode & need) === need;
-}
-
 /**
- * The refusal for a mounted worktree whose folder can't be read: with the commands that detach a disk image that
- * stopped responding and mount the worktree again with its unsaved changes, or else the read error itself. Nothing is
- * detached here, and neither `--force` nor a fork is offered: the image file holds every change.
+ * The refusal for a mounted worktree whose folder can't be read. Nothing is detached here, and neither `--force` nor a
+ * fork is offered: the image file holds every change. When the program serving the image has ended, macOS's detach
+ * commands can't remove the mount and only a restart clears it; after an I/O error, a forced detach may; a permission
+ * problem gets the read error and what to check.
  */
 function macOsUnreadableError(
 	mountPoint: string,
 	shows: { readonly volume: string; readonly chain?: string } & MacOsUnreadableRoot,
 ): SnapshotError {
 	const folder = quoteShellWord(mountPoint);
-	return new SnapshotError({
-		code: "io",
-		message: shows.stoppedResponding
-			? `The worktree's disk image stopped responding: macOS still lists "${shows.volume}" as mounted at "${mountPoint}", but ${shows.code === "ESRCH" ? shows.message : `its files can't be read (${shows.code})`}. ` +
+	const remount = `\`atomic snapshots restore --into ${folder}\`, which mounts the worktree again with what reached its image. `;
+	const meanwhile =
+		`To keep working before then, restore the last save into an empty folder: \`atomic snapshots restore --chain ${shows.chain !== undefined ? quoteShellWord(shows.chain) : "CHAIN_ID"} --into NEW_FOLDER\`` +
+		`${shows.chain !== undefined ? "" : ", where CHAIN_ID is the worktree's chain"}.`;
+	const message =
+		shows.reason === "server-ended"
+			? `The worktree's disk image stopped responding: macOS still lists "${shows.volume}" as mounted at "${mountPoint}", but ${shows.message}. ` +
 				"macOS's detach commands can't remove it, and restarting the Mac clears it; Atomic left it as it is. " +
-				`After the restart, run \`atomic snapshots restore --into ${folder}\`, which mounts the worktree again with what reached its image. ` +
-				`To keep working before then, restore the last save into an empty folder: \`atomic snapshots restore --chain ${shows.chain !== undefined ? quoteShellWord(shows.chain) : "CHAIN_ID"} --into NEW_FOLDER\`` +
-				`${shows.chain !== undefined ? "" : ", where CHAIN_ID is the worktree's chain"}.`
-			: `Atomic can't read the worktree folder "${mountPoint}" (${shows.message}), so it left the worktree as it is.`,
-		retryable: false,
-	});
+				`After the restart, run ${remount}${meanwhile}`
+			: shows.reason === "read-failed"
+				? `The worktree's disk image isn't responding: macOS lists "${shows.volume}" as mounted at "${mountPoint}", but reading its files fails (${shows.code}). ` +
+					`Atomic left it as it is. Detach it with \`hdiutil detach -force ${folder}\`, or restart the Mac if that doesn't remove it. ` +
+					`Then run ${remount}${meanwhile}`
+				: `Atomic can't read the worktree folder "${mountPoint}" (${shows.message}), so it left the worktree as it is. ` +
+					"Make sure your account can open that folder and every folder above it, then run the command again.";
+	return new SnapshotError({ code: "io", message, retryable: false });
 }
 
 async function macOsFolderShows(mountPoint: string): Promise<MacOsFolderShows> {
@@ -5919,7 +5917,7 @@ async function macOsFolderShows(mountPoint: string): Promise<MacOsFolderShows> {
 						? {
 								kind: "unreadable",
 								volume,
-								...(await macOsWorktreeChain(image)),
+								...(await macOsWorktreeChain(image, volume, target)),
 								...unreadable,
 							}
 						: { kind: "volume", volume };
@@ -5943,10 +5941,23 @@ async function macOsFolderShows(mountPoint: string): Promise<MacOsFolderShows> {
 	return { kind: "nothing" };
 }
 
-/** The chain the worktree whose image is at `imagePath` saves to, from the record beside it, when it can be read. */
-async function macOsWorktreeChain(imagePath: string): Promise<{ readonly chain?: string }> {
-	const marker = await readChainMarker(dirname(imagePath)).catch(() => undefined);
-	return marker?.chain !== undefined ? { chain: marker.chain } : {};
+/**
+ * The chain the worktree mounted at `mountPoint` from the image at `imagePath` (real path `volume`) saves to, from the
+ * record beside the image: only a record that names this image and this folder, with a chain ID storage accepts.
+ * Otherwise none, and the message asks for the chain instead.
+ */
+async function macOsWorktreeChain(
+	imagePath: string,
+	volume: string,
+	mountPoint: string,
+): Promise<{ readonly chain?: string }> {
+	const marker = await readChainMarkerNoFollow(dirname(imagePath)).catch(() => undefined);
+	if (typeof marker?.mountPoint !== "string") return {};
+	const { mountPoint: markedFolder, imagePath: markedImage } = marker;
+	if ((await realpath(markedFolder).catch(() => resolve(markedFolder))) !== mountPoint) return {};
+	if ((await realpath(markedImage).catch(() => resolve(markedImage))) !== volume) return {};
+	const chain = marker.chain;
+	return /^[A-Za-z0-9._-]{1,128}$/u.test(chain) && chain !== "." && chain !== ".." ? { chain } : {};
 }
 
 /** The refusal of a detach where Atomic can't tell what a macOS folder shows. */
@@ -6225,6 +6236,14 @@ function createMacOsMountController(): SnapshotMountController {
 
 		async unmount({ mountPoint, force, forceWhenOnlyHeldBy, signal }) {
 			signal?.throwIfAborted();
+			// A detach no save checked first (the release after a mounted save, a forced cleanup) still looks once: when the
+			// program serving the image has ended, macOS's detach commands can't remove it, so none is run.
+			if (!verifiedVolumeByMount.has(resolve(mountPoint))) {
+				const shows = await macOsFolderShows(mountPoint);
+				if (shows.kind === "unreadable" && shows.reason === "server-ended") {
+					throw macOsUnreadableError(mountPoint, shows);
+				}
+			}
 			// If this process's own working directory sits inside `mountPoint`, chdir out first so
 			// `hdiutil detach` does not fail with "Resource busy" caused by our own CLI process.
 			let resolvedMp: string;
