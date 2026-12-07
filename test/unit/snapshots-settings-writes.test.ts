@@ -434,8 +434,11 @@ describe("on, off and storage across settings sources, ATOMIC_SNAPSHOTS and proj
 		return [ws.globalFile, ws.projectFile].map((file) => (existsSync(file) ? readFileSync(file, "utf8") : ""));
 	}
 
-	test("each refuses exactly when its file is left out or untrusted, writes only on success, and says what is true", async () => {
-		for (const sources of SOURCES) {
+	// One test per sources value, so each stays well inside its time budget on a slow Windows runner. The line `on` ends
+	// with is checked against what precedence says applies; the tests above compare it with `status` itself, which on
+	// Windows takes seconds a call.
+	for (const sources of SOURCES) {
+		test(`each refuses exactly when its file is left out or untrusted, writes only on success, and says what is true (ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=${sources ?? "unset"})`, async () => {
 			for (const onVariable of ON_VARIABLE) {
 				for (const [project, engine] of PROJECTS.flatMap((p) => ENGINE.map((e) => [p, e] as const))) {
 					const ws = newWorkspace();
@@ -540,12 +543,26 @@ describe("on, off and storage across settings sources, ATOMIC_SNAPSHOTS and proj
 							unresolved,
 							shown,
 						);
-						if (wanted && (unresolved || !appliedOn)) {
-							assert.equal(run.out.at(-1), await statusLine(ws, env), shown);
+						if (wanted) {
+							const label =
+								envOn !== undefined
+									? "environment variable"
+									: projectOn !== undefined
+										? `project settings: ${ws.projectFile}`
+										: `global settings: ${ws.globalFile}`;
+							if (appliedOn && !unresolved) {
+								// Saving here: `on` ends with its mount check, in whichever image folder the sources allow.
+								assert.match(run.out.at(-1)!, /^Mount check: ok /u, shown);
+							} else {
+								const last = !appliedOn
+									? `Snapshots: off (${label})`
+									: `Requested: on (${label}) · Storage: invalid (invalid-setting) · Snapshots: off, nothing is being saved`;
+								assert.equal(run.out.at(-1), last, shown);
+							}
 						}
 					}
 				}
 			}
-		}
-	}, 120_000);
+		});
+	}
 });
