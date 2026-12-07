@@ -262,6 +262,7 @@ describe("RPC set_snapshots checks the storage it makes active", () => {
 		const check = set.data?.check as Record<string, unknown>;
 		assert.deepStrictEqual(Object.keys(check).sort(), ["latencyMs", "message", "ok"]);
 		assert.equal(check.ok, true);
+		assert.equal(check.message, `Storage ${set.data?.storage} is reachable (read and write verified).`);
 		const lastCheck = set.data?.lastCheck as Record<string, unknown>;
 		assert.equal(lastCheck.ok, true);
 		assert.equal(lastCheck.message, check.message);
