@@ -859,7 +859,7 @@ describe("Windows leftover attached chain-image reclaim", () => {
 		);
 		assert.ok(isSnapshotError(err) && err.code === "mount-mismatch");
 		assert.ok(err.message.includes(unknownPath), err.message);
-		assert.ok(err.message.includes("Atomic detached"), err.message);
+		assert.ok(err.message.includes(`Windows reports "${f3Image}" detached after the rollback`), err.message);
 		assert.equal(detachedTarget, true);
 
 		// Also refuses if W's own image is still attached.
@@ -952,11 +952,11 @@ describe("Windows leftover attached chain-image reclaim", () => {
 				mountDelta: SAMPLE_RECEIPT,
 				platform: "win32",
 			}),
-			(e: unknown) => isSnapshotError(e) && e.code === "io" && /Atomic detached/u.test(e.message),
+			(e: unknown) => isSnapshotError(e) && e.code === "io" && /detached after the rollback/u.test(e.message),
 		);
 		assert.equal(detachedTarget, true);
 
-		// Refusal rollback never claims "Atomic detached" when detach fails or read-back is missing,
+		// Refusal rollback never reports the image detached when detach fails or read-back is missing,
 		// and cleanup runs without the caller's cancelled AbortSignal even if an audit call throws.
 		const abort = new AbortController();
 		let cleanupSawSignal: AbortSignal | undefined;
@@ -989,7 +989,7 @@ describe("Windows leftover attached chain-image reclaim", () => {
 		);
 		assert.ok(isSnapshotError(failedDetachErr) && failedDetachErr.code === "mount-mismatch");
 		assert.equal(cleanupSawSignal, undefined, "rollback cleanup must not inherit cancelled caller signal");
-		assert.ok(!failedDetachErr.message.includes("Atomic detached"), failedDetachErr.message);
+		assert.ok(!failedDetachErr.message.includes("detached after the rollback"), failedDetachErr.message);
 		assert.ok(failedDetachErr.message.includes("could not confirm rollback"), failedDetachErr.message);
 		assert.ok(failedDetachErr.message.includes("Get-DiskImage"), failedDetachErr.message);
 		assert.ok(!failedDetachErr.message.includes("Dismount-DiskImage"), failedDetachErr.message);
@@ -2126,6 +2126,16 @@ describe("a host fork into a folder Atomic mounts itself on Windows", () => {
 			),
 			detached.message,
 		);
+		assert.ok(
+			detached.message.includes(`Windows reports "${confirmedState.image}" detached after the rollback`),
+			detached.message,
+		);
+		for (const actor of ["Atomic detached", "fork detached", "the fork detaches"]) {
+			assert.ok(
+				!detached.message.includes(actor),
+				`the message says what Windows reported, not who detached it: ${detached.message}`,
+			);
+		}
 		assert.ok(existsSync(confirmedState.image), "the fork's image stays");
 		assert.equal(confirmedState.record, undefined, "no record of the worktree");
 
@@ -2166,7 +2176,7 @@ describe("a host fork into a folder Atomic mounts itself on Windows", () => {
 			() => assert.fail("expected the fork to refuse"),
 			(e: unknown) => e,
 		);
-		assert.ok(isSnapshotError(refused), String(refused));
+		assert.ok(isSnapshotError(refused) && refused.code === "base-unavailable", String(refused));
 		assert.deepEqual(psMock.scripts, [], "no Windows command ran");
 	});
 

@@ -1205,7 +1205,8 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 		}
 		// The fork's image has the chain's disk identity, which another image of the chain still attached would share:
 		// as init does, such a leftover is reclaimed, or the fork refuses before it places its image. Only now, once the
-		// base and the generation checked out, so a fork that fails on its own never detaches anything.
+		// base and the generation checked out and the image is staged, so a fork that fails at any of those never detaches
+		// anything. Later steps (the folder's recheck and preparation, the placing, the mount) can still fail after it.
 		if (isWindowsBuiltIn) {
 			await reclaimOrRefuseWindowsAttachedChainImage({
 				imageDir: config.imageDir,
