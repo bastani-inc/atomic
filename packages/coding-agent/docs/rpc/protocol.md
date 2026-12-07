@@ -463,7 +463,7 @@ atomic snapshots rollback --snapshot SNAPSHOT_ID --chain CHAIN --storage STORAGE
 Replace the following placeholders when running the command in a shell:
 
 - `SNAPSHOT_ID`, `CHAIN`, and `WORKTREE_DIR`: the requested snapshot, chain, and worktree folder. Because the command names the snapshot directly, it restores that exact snapshot or refuses—even when shell settings select a different chain or storage (for example when `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` excludes CLI flags).
-- `--storage STORAGE_URL`: included only when session settings specify the storage (never prints secrets; shows `SESSION_STORAGE_URL` when an address held a secret). Session-only credentials aren't printed either, so supply the same credential to the shell (for example with `--credential-file`). Forced rollback discards unsaved changes.
+- `--storage STORAGE_URL`: included only when storage was supplied through RPC or the SDK (which a shell doesn't inherit; never prints secrets—shows `SESSION_STORAGE_URL` when an address held a secret). Session-only credentials aren't printed either, so supply the same credential to the shell (for example with `--credential-file`). Forced rollback discards unsaved changes.
 
 When Atomic can't name the snapshot to restore, such as in a mount helper's slot, the refusal gives no shell command. It says to keep changes with `fork_snapshot`, and to discard them with a forced rollback that uses this session's settings, from the SDK or the CLI.
 
@@ -547,9 +547,9 @@ Response:
 }
 ```
 
-`status` is `"restored"`, `"restored-with-differences"` (some paths in `differences` changed during or after restore, or `programs` lists `name (pid N)` processes that entered the worktree meanwhile), or `"already-current"`. `keptIn`, when present, names the top-level worktree folder holding replaced files (under `kept/` at their original paths), and `previousGeneration` holds the prior version for undo.
+`status` is `"restored"`, `"restored-with-differences"` (some paths in `differences` changed during or after restore, or `programs` lists `name (pid N)` processes that started using the worktree meanwhile), or `"already-current"`. `keptIn`, when present, names a relative folder at the worktree root where Atomic kept replaced files instead of deleting them (under `kept/` at their original paths), and `previousGeneration` holds the prior version for undo.
 
-The command fails with `busy` while a turn runs or another program uses the worktree (naming each program and suggesting `atomic snapshots fork`), and with `privileges` when a mount controller or `snapshots.mountHelper` mounts the worktree.
+The command fails with `busy` while a turn runs, or while another program uses the worktree (in which case the message names each program and gives the `atomic snapshots fork` command that puts the requested version's files in a new folder instead), and with `privileges` when a mount controller or `snapshots.mountHelper` mounts the worktree.
 
 #### get_usage
 
@@ -2264,7 +2264,7 @@ Emitted when the agent begins an attempt. `turnStartedAt` records when the turn'
 {"type": "agent_end", "messages": []}
 ```
 
-`agent_settled` fires after no automatic retries, compaction continuations, or queued turns remain:
+`agent_settled` fires when no automatic retries, compaction continuations, or queued turns remain:
 
 ```json
 {"type": "agent_settled", "aborted": false}
