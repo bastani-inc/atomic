@@ -58,4 +58,18 @@ describe.skipIf(process.platform === "win32")("sweeping stale temporary files in
 		assert.ok(existsSync(behindLink), "a file behind a worktree-named link was removed");
 		assert.ok(!existsSync(ownStale), "a stale entry in a worktree folder was kept");
 	});
+
+	test.skipIf(process.getuid?.() === 0)(
+		"an image folder Atomic may pass through but not list is left as it is, without an error",
+		async () => {
+			const { images, ownStale } = await layout(0o700);
+			chmodSync(images, 0o300);
+			try {
+				await sweepStaleWorktreeFolders(images);
+			} finally {
+				chmodSync(images, 0o700);
+			}
+			assert.ok(existsSync(ownStale));
+		},
+	);
 });
