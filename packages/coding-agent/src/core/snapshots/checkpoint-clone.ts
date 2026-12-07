@@ -27,6 +27,7 @@ import { basename, join } from "node:path";
 import { applyBdiffInPlace, readBdiffHeader } from "./bdiff-chunks.js";
 import { cloneImageReflinkOrCopy, fdatasyncFile, measureImageHostSpace, syncLinuxWorktree } from "./image-platform.js";
 import {
+	CHECKPOINT_BINDING_FILENAME,
 	type CheckpointCloneBinding,
 	readCheckpointBinding,
 	removeCheckpointBinding,
@@ -174,7 +175,7 @@ export type KeptCopyAdvance =
  *
  * The binding is removed before anything is written, and written again for `head` only once the copy holds its image and
  * is flushed, so a stop or failure partway leaves no binding and the next save is full. The copy is never written while
- * a binding names it. It leaves no copy, and says why, when the disk under the state folder hasn't room for what it
+ * a binding names it: when the binding can't be removed, nothing is changed. It leaves no copy, and says why, when the disk under the state folder hasn't room for what it
  * would write on top of what the live image may still take (see {@link measureImageHostSpace}). Never throws.
  */
 export async function advanceKeptCopy(options: {
@@ -187,8 +188,14 @@ export async function advanceKeptCopy(options: {
 	readonly signal?: AbortSignal;
 }): Promise<KeptCopyAdvance> {
 	const { stateDir } = options;
+	// The binding must be gone before the copy is touched: one that can't be removed still names the copy as it is, so
+	// it is left as it is, and the next save, finding the binding names an older head, is full.
 	try {
-		await removeCheckpointBinding(stateDir);
+		await unlink(join(stateDir, CHECKPOINT_BINDING_FILENAME));
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") return { kept: false };
+	}
+	try {
 		const image = await stat(options.imagePath, { bigint: true });
 		if (!image.isFile()) throw new Error("the image isn't a regular file");
 		const header = await readBdiffHeader(options.bdiffPath);
