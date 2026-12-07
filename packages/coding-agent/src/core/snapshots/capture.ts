@@ -1402,6 +1402,21 @@ export async function prepareSnapshotBase(options: PrepareSnapshotBaseOptions): 
 export async function prepareSnapshotBaseInternal(
 	options: PrepareSnapshotBaseOptions & SnapshotCliLayerOptions,
 ): Promise<PrepareSnapshotBaseResult> {
+	if (
+		options.rebuild === true &&
+		(!options.repoUrl ||
+			options.sourceImagePath !== undefined ||
+			(options.setup !== undefined && options.blueprintHash === undefined))
+	) {
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message:
+				"rebuild replaces the stored base of a repository source, and only a base made from repoUrl, without " +
+				"sourceImagePath, and with a blueprintHash when setup runs is looked up by its source, so there is no stored " +
+				"base to replace. Pass repoUrl (and blueprintHash with setup) without sourceImagePath, or leave rebuild out.",
+			retryable: false,
+		});
+	}
 	const config = await resolveEffectiveSnapshotConfig({
 		cwd: process.cwd(),
 		agentDir: options.agentDir,
@@ -1441,6 +1456,7 @@ export async function prepareSnapshotBaseInternal(
 			sourceImagePath: options.sourceImagePath,
 			envHash: options.envHash,
 			blueprintHash: options.blueprintHash,
+			...(options.rebuild === true ? { rebuild: true } : {}),
 			mountController,
 			env: options.env,
 			// A source record's name is a digest of the repository and commit that storage can see and guess at; with
