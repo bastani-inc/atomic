@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import { runIntercomCommand } from "../../packages/coding-agent/src/cli/intercom-command.js";
 import { runStorageCommand } from "../../packages/coding-agent/src/cli/storage-command.js";
-import { parseTeamCommand, runTeamCommand } from "../../packages/coding-agent/src/cli/team-command.js";
 import type {
 	IntercomBrokerControl,
 	RestartOutcome,
@@ -68,13 +67,13 @@ function control(outcome: RestartOutcome | Error, projectGroup?: string): Interc
 	};
 }
 
-async function team(
+async function storageStatus(
 	args: string[],
 	broker: IntercomBrokerControl | undefined,
 ): Promise<{ code: number; out: string; err: string }> {
 	const out: string[] = [];
 	const err: string[] = [];
-	const code = await runTeamCommand(args, {
+	const code = await runStorageCommand(["status", ...args], {
 		cwd: project,
 		agentDir,
 		log: (line) => out.push(line),
@@ -92,48 +91,7 @@ function writeSettings(settings: object): void {
 	writeFileSync(join(agentDir, "settings.json"), JSON.stringify(settings, null, 2));
 }
 
-describe("atomic team output (#4320)", () => {
-	test("parses every command and option exactly (#4320)", () => {
-		for (const args of [[], ["help"], ["--help"], ["status", "-h"], ["join", "--help"]]) {
-			assert.deepEqual(parseTeamCommand(args), { kind: "help" }, args.join(" "));
-		}
-		assert.deepEqual(parseTeamCommand(["status"]), { kind: "status", json: false });
-		assert.deepEqual(parseTeamCommand(["status", "--json"]), { kind: "status", json: true });
-		const rejects = (args: string[], message: string) =>
-			assert.throws(
-				() => parseTeamCommand(args),
-				(error: Error) => error.message === message,
-				args.join(" "),
-			);
-		rejects(
-			["doctor"],
-			'Invalid team command: <command> (unknown-command). Use status. Use "atomic team --help" for usage.',
-		);
-		rejects(
-			["status", "--prefix", "x"],
-			'Invalid team command: --prefix (unknown-option). "atomic team status" does not take it. Use "atomic team --help" for usage.',
-		);
-		rejects(
-			["status", "now"],
-			'Invalid team command: arguments after status (unexpected-argument). "atomic team status" takes none. Use "atomic team --help" for usage.',
-		);
-	});
-
-	test("team join and team leave were removed with libSQL and point to storage join on PostgreSQL", async () => {
-		for (const command of ["join", "leave"]) {
-			for (const args of [[command], [command, "libsql://db.example.turso.io", "--token-file", "token"]]) {
-				const result = await team(args, control({ status: "not-running" }));
-				assert.equal(result.code, 1, args.join(" "));
-				assert.equal(result.out, "");
-				assert.equal(
-					result.err,
-					`Invalid storage configuration: atomic team ${command} (libsql-removed). \`atomic team join\` and \`atomic team leave\` were removed with libSQL support in Atomic 0.10.11. To share sessions or Intercom routing, join a PostgreSQL database with atomic storage join postgres://…; to leave it, remove the \`storage\` setting. To move sessions off libSQL, see https://docs.bastani.ai/storage#moving-off-libsql`,
-				);
-			}
-		}
-		assert.deepEqual(restarts, []);
-	});
-
+describe("atomic storage status: profile and Intercom group (#4320)", () => {
 	test("paths under the temp root are named <root> with forward slashes whatever the platform separator (#4320)", () => {
 		assert.equal(
 			underRoot(`Set in ${root}\\agent\\settings.json; kept ${root}/sessions and \\unrelated\\text`),
@@ -141,23 +99,13 @@ describe("atomic team output (#4320)", () => {
 		);
 	});
 
-	test("help goes to standard output by default (#4320)", async () => {
-		const printed = vi.spyOn(console, "log").mockImplementation(() => {});
-		assert.equal(await runTeamCommand(["--help"], { cwd: project, agentDir }), 0);
-		assert.match(String(printed.mock.calls[0]?.[0]), /^Usage:\n {2}atomic team status \[--json\]\n/);
-		assert.doesNotMatch(String(printed.mock.calls[0]?.[0]), /team join|team leave|libSQL/);
-		const failed = vi.spyOn(console, "error").mockImplementation(() => {});
-		assert.equal(await runTeamCommand(["doctor"], { cwd: project, agentDir }), 1);
-		assert.match(String(failed.mock.calls[0]?.[0]), /\(unknown-command\)/);
-	});
-
 	test("status reports an invalid selection as an unknown profile and exits 1 (#4320)", async () => {
 		vi.stubEnv("ATOMIC_STORAGE", "{not json");
-		const text = await team(["status"], control({ status: "not-running" }));
+		const text = await storageStatus([], control({ status: "not-running" }));
 		assert.equal(text.code, 1);
 		assert.match(text.out, /^Profile: unknown \(Invalid storage configuration: ATOMIC_STORAGE \(invalid-json\)\)$/m);
 		assert.doesNotMatch(text.out, /Intercom group:/);
-		const json = await team(["status", "--json"], control({ status: "not-running" }));
+		const json = await storageStatus(["--json"], control({ status: "not-running" }));
 		assert.equal(json.code, 1);
 		const parsed = JSON.parse(json.out);
 		assert.equal(parsed.profile, null);
@@ -167,7 +115,7 @@ describe("atomic team output (#4320)", () => {
 
 	test("status without a loadable broker control reports the broker as unknown (#4320)", async () => {
 		const out: string[] = [];
-		const code = await runTeamCommand(["status", "--json"], {
+		const code = await runStorageCommand(["status", "--json"], {
 			cwd: project,
 			agentDir,
 			log: (line) => out.push(line),
@@ -183,15 +131,6 @@ describe("atomic team output (#4320)", () => {
 		});
 		assert.deepEqual(parsed.broker, { state: "unknown", error: "intercom package missing" });
 		assert.equal(parsed.projectGroup, undefined);
-	});
-
-	test("an untyped failure is printed as an error and exits 1 (#4320)", async () => {
-		mkdirSync(join(project, ".atomic"), { recursive: true });
-		writeFileSync(join(project, ".atomic", "settings.json"), "{ broken");
-		new ProjectTrustStore(agentDir).set(project, true);
-		const result = await team(["status"], control({ status: "not-running" }));
-		assert.equal(result.code, 1);
-		assert.match(result.err, /^Error: Cannot load settings: project settings: /);
 	});
 });
 
@@ -299,7 +238,7 @@ describe("atomic storage join and broker reports (#4320)", () => {
 		assert.match(untyped.err, /^Error: Cannot load settings: project settings: /);
 	});
 
-	test("team status reads the given directories, reports the broker, and fails when any domain fails (#4320)", async () => {
+	test("storage status reads the given directories, reports the profile, group and broker, and fails when any domain fails (#4320)", async () => {
 		const elsewhere = join(root, "elsewhere-agent");
 		mkdirSync(elsewhere);
 		vi.stubEnv("ATOMIC_CODING_AGENT_DIR", elsewhere);
@@ -307,13 +246,13 @@ describe("atomic storage join and broker reports (#4320)", () => {
 		writeFileSync(join(project, ".atomic", "settings.json"), JSON.stringify({ sessions: { storage: { dir: "s" } } }));
 		new ProjectTrustStore(agentDir).set(project, true);
 		writeSettings({ sessions: { storage: LOCAL_SESSIONS_STORAGE }, storage: { adapter: "./missing-adapter.ts" } });
-		const json = await team(["status", "--json"], control({ status: "not-running" }, "project:x/y"));
+		const json = await storageStatus(["--json"], control({ status: "not-running" }, "project:x/y"));
 		assert.equal(json.code, 1);
 		const parsed = JSON.parse(json.out);
 		assert.equal(parsed.profile.profile, "custom");
 		assert.equal(parsed.projectGroup, "project:x/y");
 		assert.deepEqual(parsed.broker, { state: "stopped" });
-		const text = await team(["status"], control({ status: "not-running" }, "project:x/y"));
+		const text = await storageStatus([], control({ status: "not-running" }, "project:x/y"));
 		assert.match(text.out, /^Profile: custom \(matches no preset; see the selections below\)$/m);
 		assert.match(text.out, /^Sessions: /m);
 		assert.deepEqual(
@@ -326,14 +265,6 @@ describe("atomic storage join and broker reports (#4320)", () => {
 				["intercom", false],
 			],
 		);
-		const usage = (() => {
-			try {
-				parseTeamCommand(["doctor"]);
-			} catch (error) {
-				return error as { source: string };
-			}
-			return undefined;
-		})();
-		assert.equal(usage?.source, "cli");
+		assert.match(text.out, /^Intercom group: sessions in <root>\/project join "project:x\/y" unless /m);
 	});
 });

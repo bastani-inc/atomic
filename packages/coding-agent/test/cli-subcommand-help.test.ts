@@ -7,7 +7,6 @@ import { runAuthCommand } from "../src/cli/auth-cli.ts";
 import { runBlueprintCommand } from "../src/cli/blueprint-command.ts";
 import { runIntercomCommand } from "../src/cli/intercom-command.ts";
 import { runStorageCommand } from "../src/cli/storage-command.ts";
-import { runTeamCommand } from "../src/cli/team-command.ts";
 import { runMcpCommand } from "../src/extensions/mcp/cli.ts";
 import { handleConfigCommand } from "../src/package-manager-cli.ts";
 import { handlePackageCommandParseOutcome, parsePackageCommand } from "../src/package-manager-cli-parser.ts";
@@ -181,8 +180,6 @@ describe("CLI subcommand and sub-subcommand --help / -h sweep", () => {
 		[["export", "-h"]],
 		[["import", "--help"]],
 		[["import", "-h"]],
-		[["search-session", "--help"]],
-		[["search-session", "-h"]],
 	])("storage %j prints help to stdout and exits 0", async (args) => {
 		const dir = mkdtempSync(join(tmpdir(), "atomic-help-storage-"));
 		tempDirs.push(dir);
@@ -190,34 +187,6 @@ describe("CLI subcommand and sub-subcommand --help / -h sweep", () => {
 		const stderr: string[] = [];
 
 		const exitCode = await runStorageCommand(args, {
-			cwd: dir,
-			agentDir: join(dir, "agent"),
-			log: (line) => stdout.push(line),
-			error: (line) => stderr.push(line),
-		});
-		assert.equal(exitCode, 0);
-		assert.match(stdout.join("\n"), /Usage:/);
-		assert.equal(stderr.join(""), "");
-	});
-
-	test.each([
-		[[]],
-		[["help"]],
-		[["--help"]],
-		[["-h"]],
-		[["join", "--help"]],
-		[["join", "-h"]],
-		[["status", "--help"]],
-		[["status", "-h"]],
-		[["leave", "--help"]],
-		[["leave", "-h"]],
-	])("team %j prints help to stdout and exits 0", async (args) => {
-		const dir = mkdtempSync(join(tmpdir(), "atomic-help-team-"));
-		tempDirs.push(dir);
-		const stdout: string[] = [];
-		const stderr: string[] = [];
-
-		const exitCode = await runTeamCommand(args, {
 			cwd: dir,
 			agentDir: join(dir, "agent"),
 			log: (line) => stdout.push(line),

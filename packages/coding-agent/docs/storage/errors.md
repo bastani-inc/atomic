@@ -73,13 +73,13 @@ The storage modules export these helpers for checking and passing errors:
 
 ## Errors from `atomic storage join` {#team-setup-errors}
 
-`atomic storage join`, `atomic storage migrate --db`, [`atomic team status`](/guides/team-setup), and the SDK's `getTeamProfile()` raise `TeamProfileConfigError` (invalid inputs; nothing changed) or `TeamProfileError` (runtime failure after inputs validated). Error messages name variables, flags, and file paths, never credentials.
+`atomic storage join`, `atomic storage migrate --db`, `atomic storage status`, and the SDK's `getTeamProfile()` raise `TeamProfileConfigError` (invalid inputs; nothing changed) or `TeamProfileError` (runtime failure after inputs validated). Error messages name variables, flags, and file paths, never credentials.
 
 The following table lists the codes of `TeamProfileConfigError`:
 
 | `TeamProfileConfigError` code | When |
 | --- | --- |
-| `libsql-removed` | A libSQL URL is passed, `atomic team join`/`leave` is invoked, or legacy team variables (`ATOMIC_PROFILE`, `ATOMIC_TEAM_URL`, `ATOMIC_TEAM_TOKEN`, `ATOMIC_TEAM_TOKEN_FILE`, `ATOMIC_TEAM_PREFIX`) are set. See [Move off libSQL](/storage#moving-off-libsql). |
+| `libsql-removed` | A libSQL URL is passed, or legacy team variables (`ATOMIC_PROFILE`, `ATOMIC_TEAM_URL`, `ATOMIC_TEAM_TOKEN`, `ATOMIC_TEAM_TOKEN_FILE`, `ATOMIC_TEAM_PREFIX`) are set. See [Move off libSQL](/storage#moving-off-libsql). |
 | `unsupported-url` | URL does not start with `postgres://` or `postgresql://`. |
 | `credential-in-url` | URL embeds a password. |
 | `missing-token` | None of `--password-file`, `--token-file`, or `--auth` was provided. |
@@ -88,7 +88,6 @@ The following table lists the codes of `TeamProfileConfigError`:
 | `unreadable-token-file` | Password or token file cannot be read (`path` names it). |
 | `empty-token` | Password or token file is empty. |
 | `invalid-prefix` | Prefix breaks PostgreSQL [prefix rules](/storage/postgres#share-one-database-between-teams). |
-| `unknown-command`, `unknown-option`, `unexpected-argument` | Invalid `atomic team` CLI arguments. |
 
 `TeamProfileError` carries `code`, `subject`, `hint`, `retryable`, and optional `detail` and `cause`. The following table lists its codes:
 

@@ -1,5 +1,5 @@
 /**
- * The layout in effect (`getTeamProfile`, `atomic team status`) and the shared PostgreSQL database join that
+ * The layout in effect (`getTeamProfile`, `atomic storage status`) and the shared PostgreSQL database join that
  * `atomic storage join` runs.
  */
 

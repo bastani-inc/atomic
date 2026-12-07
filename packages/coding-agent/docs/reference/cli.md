@@ -27,7 +27,6 @@ A subcommand does one job and exits without starting a session. The following ta
 | [`atomic usage [--json]`](#subscription-usage) | Show usage for signed-in accounts |
 | [`atomic mcp <command>`](#mcp-commands) | Configure MCP servers, check connections, and sign in |
 | [`atomic storage <command>`](#storage-commands) | Check and set up session storage; export and import sessions; free disk space |
-| [`atomic team status [--json]`](#team-status) | Show the storage layout in effect (individual, team, ci, or custom) |
 | [`atomic intercom <command>`](#intercom-commands) | Show, restart, or upgrade this machine's Intercom broker |
 | [`atomic blueprint cache-key`](#blueprint-commands) | Print cache keys and paths for a runner's cache action (actions/cache) |
 | [`atomic blueprint prebuild`](#blueprint-commands) | Prebuild a repository into an idle worktree for later resume |
@@ -546,18 +545,16 @@ The following table lists the exit codes of the `atomic mcp` subcommands:
 
 ## Storage and Intercom commands
 
-The storage, team, and Intercom subcommands have the following syntax:
+The storage and Intercom subcommands have the following syntax:
 
 ```bash
-atomic storage status [--json]                                       # Selection, source, adapter, and connection per domain
+atomic storage status [--json]                                       # Layout, then selection, source, adapter, and connection per domain
 atomic storage join <postgres-url> --password-file <path>|--token-file <path>|--auth azure|aws|gcp [--prefix <prefix>]
 atomic storage migrate [--db <url> [--password-file <path> | --token-file <path> | --auth azure|aws|gcp]] [--prefix <prefix>]
-atomic storage search-session <sqlite-file> <session-id> <pattern> [cursor]
 atomic storage export <dir> [--sessions] [--limit <n>] [--since <time>] [--storage <json> | --storage-file <path>]
 atomic storage import <dir> [--sessions] [--storage <json> | --storage-file <path>]
 atomic storage index [status] [--json] [--storage <json> | --storage-file <path>]  # History search index coverage
 atomic storage cleanup [--dry-run] [--json] [--storage <json> | --storage-file <path>]  # Return free space in the store to the disk
-atomic team status [--json]                                          # Profile in effect plus the storage report
 atomic intercom status [--json]                                      # This machine's Intercom broker and multi-node state
 atomic intercom restart                                              # Replace the broker so it reads the current selection
 atomic intercom upgrade                                              # Replace a broker an older Atomic started, when safe
@@ -569,13 +566,12 @@ Every `atomic storage` command exits `2` on a usage mistake, such as an unknown 
 
 The storage subcommands do the following:
 
-- **`atomic storage status [--json]`:** Reports the selected storage for sessions and Intercom, where each selection came from (environment variable, project settings, global settings, or default), any outranked selections, whether each adapter loads, and whether each database answers `SELECT 1`. For sessions on SQLite or PostgreSQL, a `search index:` line shows how much of your history the [history search index](/sessions#history-search-index) covers and whether a session is catching up the rest (with `--json`, `searchIndex` on the sessions entry of `domains`, with `sessions`, `completeSessions`, `entries`, `indexedEntries`, `percent`, and `backgroundIndexing`: `running`, `paused`, or `idle`). Also shows the running Intercom broker, its multi-node state, and peer brokers live in the shared database. Modifies nothing and exits `1` if a selection is invalid, an adapter fails to load, or a database does not answer.
+- **`atomic storage status [--json]`:** Reports the storage layout in effect (`individual`, `team`, `ci`, or `custom`; see [Team and CI setup](/guides/team-setup)), the Intercom group of sessions started in the current folder, and the selected storage for sessions and Intercom, where each selection came from (environment variable, project settings, global settings, or default), any outranked selections, whether each adapter loads, and whether each database answers `SELECT 1`. For sessions on SQLite or PostgreSQL, a `search index:` line shows how much of your history the [history search index](/sessions#history-search-index) covers and whether a session is catching up the rest (with `--json`, `searchIndex` on the sessions entry of `domains`, with `sessions`, `completeSessions`, `entries`, `indexedEntries`, `percent`, and `backgroundIndexing`: `running`, `paused`, or `idle`). Also shows the running Intercom broker, its multi-node state, and peer brokers live in the shared database. Modifies nothing and exits `1` if the layout or a selection is invalid, an adapter fails to load, or a database does not answer. With `--json`, `profile` is `{ profile, sessions, intercom }`, or `null` with the reason in `profileError` when the configuration is invalid, and `projectGroup` names the Intercom group.
 - **`atomic storage join <postgres-url> ...`:** Verifies the credential and connection (`SELECT 1` with a 15-second timeout) using `@bastani/atomic-storage-postgres` (for `postgres://` or `postgresql://` URLs), writes only the global `storage` setting, and reports any environment variables or settings that override it. Creates no tables and prints the install command if the adapter package is missing. Pass exactly one of `--password-file` (copied to a mode `600` `storage-token.<id>` file), `--token-file` (referenced in place and re-read on every new connection), or `--auth azure|aws|gcp`. Passwords in the URL are rejected.
 - **`atomic storage migrate ...`:** Creates or upgrades session and Intercom tables in the selected shared database (or `--db`). Run it as the database owner after joining or upgrading Atomic so runtime roles do not need schema-creation privileges (DDL).
   - `--password-file`, `--token-file`, `--auth`, and `--prefix` are rejected unless `--db` is also passed.
   - When no shared adapter storage is configured (or local SQLite/JSONL is selected), `migrate` exits `0` with a no-op message.
   - On PostgreSQL (when no explicit `schema` option is set), `migrate` moves legacy tables from `public` into schema `atomic` (older Atomic processes still using `public` are refused until upgraded), rebuilds the session entry-links index concurrently without blocking writes (6-hour statement timeout), creates lazy fork/chat/Intercom tables, tunes autovacuum and `lz4` compression, warns if `pg_trgm` is unavailable, and **exits `1`** if stray Atomic tables are found in `public` after the move.
-- **`atomic storage search-session <sqlite-file> <session-id> <pattern> [cursor]`:** Searches entries of a stored session in an existing local SQLite database by regex pattern. Rejects `:memory:` and URLs, restricts `<session-id>` to ASCII letters, digits, `-`, and `_`, accepts a numeric entry cursor (`seq`, `seq.match`, or `seq.match.line`), and fails if the session changes during the search. See [Recalling earlier work](/sessions#recalling-earlier-work).
 - **`atomic storage export <dir>` and `atomic storage import <dir>`:** Export writes sessions to `<dir>/sessions/<sessionId>.jsonl` (compatible with `atomic --import`), skipping identical files and deleting nothing; `--limit <n>` requires a positive integer (`>= 1`) and exports the `n` most recently modified sessions, while `--since <time>` requires a parseable date or timestamp (such as `2026-11-01` or `2026-11-01T09:30:00Z`). Import validates every file in `<dir>/sessions` before writing, then adds new sessions and newer entries for existing sessions; partial failures list what was and was not written so you can rerun safely.
   - `--sessions` is an optional no-op compatibility flag (both commands always transfer sessions).
   - **Both** `export` and `import` refuse in-memory storage, and **both** refuse a selected shared PostgreSQL database unless you explicitly target it with `--storage <json>` or `--storage-file <path>`.
@@ -589,12 +585,8 @@ The storage subcommands do the following:
   - Exit codes: `0` done, nothing to do, or a dry run; `1` it didn't finish (the rewrite ran out of disk and was undone, a reader outside Atomic still holds the old pages, or other sessions kept the store busy and the report's `remainingBytes` says what is left); `2` invalid arguments; `3` refused with nothing changed (another account could change the store's folder or one above it, other Atomic processes have the store open, too little free disk, another process is writing, or no file locks). See [Return free space to the disk](/storage#return-free-space-to-the-disk).
 
 <Note>
-**libSQL:** Atomic 0.10.11 and later don't support libSQL (`libsql://`, `https://`, `http://`, `wss://`, `ws://`, or `file:` URLs in `storage join`). Passing a libSQL URL to `storage join`, or running `atomic team join` or `atomic team leave`, exits `1`. See [Moving off libSQL](/storage#moving-off-libsql).
+**libSQL:** Atomic 0.10.11 and later don't support libSQL (`libsql://`, `https://`, `http://`, `wss://`, `ws://`, or `file:` URLs in `storage join`). Passing a libSQL URL to `storage join` exits `1`. See [Moving off libSQL](/storage#moving-off-libsql).
 </Note>
-
-### Team status
-
-`atomic team status [--json]` prints the active profile (`individual`, `team`, `ci`, or `custom`), project Intercom group, and the full storage status report. See [Team and CI setup](/guides/team-setup).
 
 ### Intercom commands
 

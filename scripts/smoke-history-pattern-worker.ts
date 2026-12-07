@@ -6,21 +6,18 @@
  * The script searches one session whose text keeps the regex engine off its fast path. Matching the whole session takes
  * over a second of CPU; a check passes when the process's other threads used more of it than its main thread did.
  *
- * - On every platform, an extension in Atomic's engine searches the session after the native search engine's package
- *   is registered as a runtime module, as Atomic registers its own packages once a built-in extension loads. Resolving
- *   the package then answers with its name instead of its file, which no pattern worker can load (#7111). The extension
- *   reads the engine's own CPU time and its main thread's around the search.
- * - On Linux, `atomic storage search-session` searches a store file that holds the session, while the script reads the
- *   CPU time of each of that process's threads from /proc. That command loads no extension.
+ * An extension in Atomic's engine searches the session after the native search engine's package is registered as a
+ * runtime module, as Atomic registers its own packages once a built-in extension loads. Resolving the package then
+ * answers with its name instead of its file, which no pattern worker can load (#7111). The extension reads the engine's
+ * own CPU time and its main thread's around the search.
  *
  * Usage: bun run scripts/smoke-history-pattern-worker.ts <path-to-atomic-binary>
  *
- * Under Node, as the macOS and Alpine archive smokes run it, `node scripts/smoke-history-pattern-worker.ts
- * <path-to-atomic-binary>` runs the engine check only: the `storage search-session` check writes its store with
- * Atomic's sources, which need Bun.
+ * The macOS and Alpine archive smokes run it under Node: `node scripts/smoke-history-pattern-worker.ts
+ * <path-to-atomic-binary>`.
  */
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -32,7 +29,6 @@ const PATTERN = "\\w+\\b \\d{7}q";
 const SESSION_ID = "slow";
 const MATCH = `history://sessions/${SESSION_ID}:${ENTRIES}: code 1234567q`;
 const BASE = Date.parse("2026-11-01T00:00:00.000Z");
-const STORAGE = resolve(import.meta.dirname, "..", "packages/coding-agent/src/core/storage");
 const SAMPLE_MS = 20;
 /** The most history calls the engine check makes, following each call's continue URL, before it gives up. */
 const MAX_SEARCH_CALLS = 20;
@@ -40,48 +36,10 @@ const TIMEOUT_MS = 120_000;
 /** Importing the session writes about 30 MB into a new store; well under a minute anywhere. */
 const IMPORT_TIMEOUT_MS = 60_000;
 
-interface ThreadTime {
-	readonly name: string;
-	readonly ticks: number;
-}
-
 interface SearchTimes {
 	readonly mainMs: number;
 	/** The CPU time of the process's other threads: its pattern workers, when the search uses them. */
 	readonly otherMs: number;
-}
-
-/** Each live thread's CPU time in clock ticks (user + system), read from /proc/<pid>/task/<tid>/stat. */
-function threadTimes(pid: number): Map<string, ThreadTime> {
-	const times = new Map<string, ThreadTime>();
-	let tids: string[];
-	try {
-		tids = readdirSync(`/proc/${pid}/task`);
-	} catch {
-		return times;
-	}
-	for (const tid of tids) {
-		try {
-			const stat = readFileSync(`/proc/${pid}/task/${tid}/stat`, "utf8");
-			const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-			const name = readFileSync(`/proc/${pid}/task/${tid}/comm`, "utf8").trim();
-			// Fields after the name start at field 3 (state); utime and stime are fields 14 and 15.
-			times.set(tid, { name, ticks: Number(fields[11]) + Number(fields[12]) });
-		} catch {}
-	}
-	return times;
-}
-
-/** The CPU time the threads of `pid` used, the last time each was seen: its main thread's and its workers'. */
-function searchTimes(pid: number, last: ReadonlyMap<string, ThreadTime>): SearchTimes {
-	const msPerTick = 1000 / 100;
-	let mainMs = 0;
-	let otherMs = 0;
-	for (const [tid, { name, ticks }] of last) {
-		if (tid === String(pid)) mainMs += ticks * msPerTick;
-		else if (name === "Worker") otherMs += ticks * msPerTick;
-	}
-	return { mainMs, otherMs };
 }
 
 function sessionHeader(cwd: string, version: number) {
@@ -100,20 +58,6 @@ function sessionEntries() {
 			timestamp: BASE + (index + 1) * 1000,
 		},
 	}));
-}
-
-async function createStore(file: string, cwd: string): Promise<void> {
-	const { openNodeSqliteDatabase } = await import(join(STORAGE, "node-sqlite.ts"));
-	const { SqlSessionStore } = await import(join(STORAGE, "session/sql-session-store.ts"));
-	const { SESSION_FORMAT_VERSION } = await import(join(STORAGE, "session/types.ts"));
-	const raw = await openNodeSqliteDatabase(file);
-	const store = await SqlSessionStore.open(raw);
-	try {
-		await store.create(sessionHeader(cwd, SESSION_FORMAT_VERSION), sessionEntries());
-	} finally {
-		await store.close();
-		await raw.close();
-	}
 }
 
 /**
@@ -235,27 +179,6 @@ function finished(
 	}).finally(() => clearTimeout(timeout));
 }
 
-async function searchWithCommand(binary: string, dir: string, env: Record<string, string>): Promise<SearchTimes> {
-	const file = join(dir, "sessions.sqlite");
-	await createStore(file, dir);
-	const child = spawn(binary, ["storage", "search-session", file, SESSION_ID, PATTERN], {
-		cwd: dir,
-		env,
-		stdio: ["ignore", "pipe", "pipe"],
-	});
-	const output = collectOutput(child);
-	const last = new Map<string, ThreadTime>();
-	const sampler = setInterval(() => {
-		if (child.pid === undefined) return;
-		for (const [tid, time] of threadTimes(child.pid)) last.set(tid, time);
-	}, SAMPLE_MS);
-	const { code } = await finished(child, TIMEOUT_MS).finally(() => clearInterval(sampler));
-	if (code !== 0 || !output().includes(MATCH)) {
-		throw new Error(`The search exited ${code} without the expected match ${JSON.stringify(MATCH)}:\n${output()}`);
-	}
-	return searchTimes(child.pid!, last);
-}
-
 async function searchInEngine(
 	binary: string,
 	dir: string,
@@ -322,23 +245,8 @@ async function main(): Promise<void> {
 	const dir = mkdtempSync(join(tmpdir(), "atomic-pattern-worker-smoke-"));
 	try {
 		const tmp = join(dir, "tmp");
-		const commandHome = join(dir, "home");
 		const engineHome = join(dir, "engine-home");
-		for (const each of [tmp, commandHome, engineHome]) mkdirSync(each);
-		if (process.platform !== "linux") {
-			console.log(
-				"atomic storage search-session: skipped, as another process's threads are read from /proc on Linux only.",
-			);
-		} else if (process.versions.bun === undefined) {
-			console.log(
-				"atomic storage search-session: skipped, as its store is written with Atomic's sources, which need Bun.",
-			);
-		} else {
-			check(
-				"atomic storage search-session",
-				await searchWithCommand(resolve(binary), dir, atomicEnv(commandHome, tmp)),
-			);
-		}
+		for (const each of [tmp, engineHome]) mkdirSync(each);
 		check(
 			"A search in the engine",
 			await searchInEngine(resolve(binary), dir, engineHome, atomicEnv(engineHome, tmp)),

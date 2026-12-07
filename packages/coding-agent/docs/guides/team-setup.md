@@ -17,16 +17,15 @@ The following table compares the four team and CI layouts Atomic recognizes:
 | `ci` | Shared PostgreSQL | Shared PostgreSQL, per-run group (`ATOMIC_INTERCOM_GROUP`) | CI runners, shared swarms, or syncing your own sessions across machines. |
 | `custom` | Any other combination (JSON Lines (JSONL), non-default SQLite path, project override, or mismatched prefixes) | Varies | Custom per-project or split-database layouts. |
 
-To inspect your active layout at any time, run `atomic team status`:
+To see the layout in effect, run the following command:
 
 ```bash
-# Human-readable profile, project group, and storage report
-atomic team status
-# Machine-readable JSON output
-atomic team status --json
+atomic storage status
 ```
 
-`atomic team status --json` prints `{ profile, profileError?, projectGroup?, ...storageStatus }`, where `profile` is `{ profile, sessions, intercom }` (or `null` when configuration is invalid) and the remaining fields match `atomic storage status --json`. The command exits `1` if the `storage` selection is invalid, the adapter fails to load, or the database doesn't answer.
+The first line names the profile, for example `Profile: team (sessions on this machine; Intercom on the shared database)`. When Atomic can work out the Intercom group that sessions started in the current folder join, an `Intercom group:` line names it. The storage report for sessions and Intercom follows.
+
+For scripts, run `atomic storage status --json`. Its `profile` field is `{ profile, sessions, intercom }`, or `null` with the reason in `profileError` when the configuration is invalid, and `projectGroup` names the Intercom group. The command exits `1` if the `storage` selection is invalid, the adapter fails to load, or the database doesn't answer.
 
 ## Join a team
 
@@ -92,10 +91,10 @@ Confirm the following before connecting your machine:
 
     ```bash
     atomic intercom restart
-    atomic team status
+    atomic storage status
     ```
 
-    Confirm that `atomic team status` reports the `team` profile and shows the shared database and multi-node routing as connected.
+    Confirm that `atomic storage status` reports the `team` profile and shows the shared database and multi-node routing as connected.
   </Step>
 </Steps>
 
@@ -229,7 +228,7 @@ Runner cache keys follow these rules:
 
 ## Query the team layout from the SDK
 
-`@bastani/atomic/storage` (and `@bastani/atomic`) exports `getTeamProfile(options?)`, which resolves the active layout matching `atomic team status`:
+`@bastani/atomic/storage` (and `@bastani/atomic`) exports `getTeamProfile(options?)`, which resolves the layout that `atomic storage status` reports:
 
 - **Options (`TeamProfileOptions`):** `{ agentDir?, cwd? }` (both optional; default to the resolved agent directory and `process.cwd()`).
 - **Return value (`Promise<TeamProfile>`):** `{ profile, sessions, intercom }`, where `profile` is `"individual" | "team" | "ci" | "custom"`, `sessions` describes active session storage, and `intercom` describes shared Intercom storage (or `"off"` when local only).
@@ -237,7 +236,7 @@ Runner cache keys follow these rules:
 The following snippet reads the active team layout in TypeScript:
 
 ```typescript
-import { getTeamProfile, inMemorySecret } from "@bastani/atomic/storage";
+import { getTeamProfile } from "@bastani/atomic/storage";
 
 const layout = await getTeamProfile({ cwd: process.cwd() });
 // layout: { profile: "team", sessions: "...", intercom: "..." }
@@ -259,7 +258,7 @@ Follow these safeguards for shared team and CI databases:
 
 ### Migrate from libSQL or Turso
 
-Atomic removed libSQL support together with `atomic team join`, `atomic team leave`, and `ATOMIC_PROFILE=ci`. Follow [Moving off libSQL](/storage#moving-off-libsql) to export existing sessions and move to PostgreSQL or local SQLite.
+Atomic 0.10.11 and later don't support libSQL or `ATOMIC_PROFILE=ci`. Follow [Moving off libSQL](/storage#moving-off-libsql) to export existing sessions and move to PostgreSQL or local SQLite.
 
 ## Troubleshoot team and CI setup
 
@@ -267,9 +266,8 @@ The following table lists common team and CI setup issues and how to resolve the
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `atomic team status` exits with code `1` | The `storage` selection is invalid, the PostgreSQL storage adapter isn't installed, or the database isn't reachable. | Run `atomic install npm:@bastani/atomic-storage-postgres` and verify the URL, password, and network access. |
+| `atomic storage status` exits with code `1` | The `storage` selection is invalid, the PostgreSQL storage adapter isn't installed, or the database isn't reachable. | Run `atomic install npm:@bastani/atomic-storage-postgres` and verify the URL, password, and network access. |
 | Teammates in the same repo can't see each other in `intercom list` | Their Git `origin` URLs differ in casing, their broker predates the config change, or `--prefix` values don't match. | Match remote URL casing (or set `ATOMIC_INTERCOM_GROUP`), align `--prefix`, and run `atomic intercom restart`. |
-| `atomic team join` or `atomic team leave` fails | Those commands were removed with libSQL support. | Use `atomic storage join` to connect to PostgreSQL, or remove `storage` from `settings.json` to leave. |
 | Spawned `atomic` subprocesses can't connect using `inMemorySecret` | In-memory secrets serialize as `[redacted]` across child processes. | Pass `{ "env": "ATOMIC_DB_PASSWORD" }` inside `ATOMIC_STORAGE` for subprocesses. |
 
 ## Next steps
