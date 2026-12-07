@@ -1,3 +1,0 @@
-### Security
-
-- `atomic snapshots base create --repo` and the SDK's `prepareSnapshotBase` no longer show a token from the repository URL. Their progress line and errors name the repository by its URL without credentials, query, or fragment. When the URL carries credentials, including Git's `transport::address` spelling, a failed fetch doesn't repeat what Git printed, which can hold the URL or what the remote sent; the error gives Git's exit code instead. A Git that doesn't start isn't reported with its command. A URL or ref with a control character is refused without quoting it. Without credentials, the error keeps Git's first three non-empty lines, so Git's advice is no longer cut off at a blank line ([#7427](https://github.com/bastani-inc/atomic/pull/7427)).

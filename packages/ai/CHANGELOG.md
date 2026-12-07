@@ -9,6 +9,13 @@ This package is Atomic's fork of `@earendil-works/pi-ai`, published as `@bastani
 - `getApiKeyEnvVars(providerId)` returns the environment variables a built-in provider reads its API key from, for example `["OPENAI_API_KEY"]` for `openai`, so a tool can name the exact variable to set ([#7168](https://github.com/bastani-inc/atomic/pull/7168)).
 - `observeRequestAuth`, an option of every `Models` request method, receives the API key, headers, and environment a request is sent with, after `transformHeaders`, without changing them ([#7065](https://github.com/bastani-inc/atomic/pull/7065))
 
+### Changed
+
+- An OpenAI Codex request encodes its JSON body only when it goes over SSE or a transport failure report needs its size: a request sent over WebSocket, which sends its own frame, no longer serializes the whole body a second time ([#7304](https://github.com/bastani-inc/atomic/pull/7304)).
+- Timeout and retry-delay errors give durations in words instead of raw milliseconds or seconds. A stalled stream now reads `Provider stream timed out after 5 minutes without progress (stream deadline exceeded; raise streamDeadlineMs to wait longer)`, and a server wait over the retry limit reads `Server requested a retry delay of 5d 11h (max: 1 minute)`. A requested wait is rounded up and a configured limit is rounded down, so a wait over its limit never reads as equal to it. The same applies to request, response-header, error-body, WebSocket connect and idle, image generation and ChatGPT usage-limit messages ([#7467](https://github.com/bastani-inc/atomic/issues/7467)).
+- A failed attempt that its stream deadline ended now carries a `provider_stream_deadline` diagnostic, and `isRetryableAssistantError()` retries it by that diagnostic instead of by its message text ([#7467](https://github.com/bastani-inc/atomic/issues/7467)).
+- `declarationsEqual()` compares two tools without copying their parameter schemas: it serializes each schema once per call, where it used to copy and serialize both. Its answers are unchanged ([#7273](https://github.com/bastani-inc/atomic/pull/7273)).
+
 ### Fixed
 
 - `convertResponsesTools()` declares every function tool it doesn't send strict with `strict: false`, on OpenAI Responses, Azure OpenAI Responses and Codex requests alike. A tool sent without the field, as GitHub Copilot's GPT models got, was treated as strict by the backend, which then required each of its optional properties; Codex requests sent `strict: null`, which the option now reads as `false`. `strict: true` in the options no longer makes a tool strict when `supportsStrictMode` is `false` ([#7188](https://github.com/bastani-inc/atomic/issues/7188))

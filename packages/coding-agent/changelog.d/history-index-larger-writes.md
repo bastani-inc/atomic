@@ -1,3 +1,0 @@
-### Changed
-
-- The `history://` search index is built about twice as fast: the indexer writes about 262,144 characters of text per transaction instead of 12,288 (up to 262,656 for one part of a long entry with its overlap), in pages of up to 1,024 entries. A write owes as much index merging per character as before, and runs at most 16 merge steps per transaction; the rest run in transactions of their own. While its session has saved nothing for 30 seconds, the background catch-up sleeps 50 ms instead of 200 ms after each 200 units of work (`CATCH_UP_IDLE_COST_DELAY_MS`), still backing off while the engine or the machine is busy ([#7116](https://github.com/bastani-inc/atomic/issues/7116))
