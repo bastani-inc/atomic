@@ -1500,6 +1500,9 @@ async function runSnapshotsSubcommand(
 				? `Snapshots turned on in ${scope} settings (storage: ${storageText}).`
 				: `Saved snapshots on in ${scope} settings (storage: ${storageText}).${overridden.map((notice) => ` ${notice}`).join("")}`,
 		);
+		// A stop that came meanwhile is reported once the saved setting is said, before any warning or check.
+		const stoppedAfterSave = reportIfStopped(false);
+		if (stoppedAfterSave !== undefined) return stoppedAfterSave;
 		if (effective === undefined) {
 			errOut(
 				`Warning: Atomic can't read the snapshot settings here, so nothing is saved until they're fixed: ${unresolved?.message} Check again with \`${APP_NAME} snapshots status --check\`.`,

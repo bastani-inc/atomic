@@ -117,7 +117,7 @@ describe("a command stopped by a signal", () => {
 		await rm(root, { recursive: true, force: true });
 	});
 
-	const run = async (args: readonly string[]) => {
+	const run = async (args: readonly string[], env: NodeJS.ProcessEnv = {}) => {
 		const listeners: ((signal: "SIGTERM" | "SIGINT") => void)[] = [];
 		stubs.stop = () => {
 			for (const listener of listeners) listener("SIGTERM");
@@ -127,7 +127,7 @@ describe("a command stopped by a signal", () => {
 		const code = await runSnapshotsCommand(args, {
 			cwd: root,
 			agentDir: join(root, "agent"),
-			env: { ATOMIC_SNAPSHOTS_STORAGE: STORAGE },
+			env: { ATOMIC_SNAPSHOTS_STORAGE: STORAGE, ...env },
 			stdout: (line) => out.push(line),
 			stderr: (line) => err.push(line),
 			signals: { on: (_event, listener) => listeners.push(listener), off: () => undefined },
@@ -238,6 +238,20 @@ describe("a command stopped by a signal", () => {
 		assert.deepEqual(await run(["storage", STORAGE]), {
 			code: 143,
 			out: [`Saved snapshot storage ${STORAGE} (azure) in global settings.`],
+			err: [`Error (aborted): ${STOPPED}`],
+		});
+	});
+
+	it("while on saves the setting says it saved it, then reports the stop, even when another setting doesn't resolve", async () => {
+		stubs.after.stopOnFlush = true;
+		assert.deepEqual(await run(["on", "--storage", STORAGE], { ATOMIC_SNAPSHOTS_COMPRESSION: "bogus" }), {
+			code: 143,
+			out: [`Saved snapshots on in global settings (storage: ${STORAGE}).`],
+			err: [`Error (aborted): ${STOPPED}`],
+		});
+		assert.deepEqual(await run(["on", "--storage", STORAGE]), {
+			code: 143,
+			out: [`Snapshots turned on in global settings (storage: ${STORAGE}).`],
 			err: [`Error (aborted): ${STOPPED}`],
 		});
 	});
