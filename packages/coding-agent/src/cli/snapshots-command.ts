@@ -2564,6 +2564,11 @@ async function runSnapshotsSubcommand(
 		if (generationNum === undefined && snapshotId === undefined) {
 			throw new SnapshotsUsageError(`"${named("rollback")}" needs --generation <n> or --snapshot <id>`);
 		}
+		if (generationNum !== undefined && snapshotId !== undefined) {
+			throw new SnapshotsUsageError(
+				`"${named("rollback")}" takes --generation <n> or --snapshot <id>, not both: name one generation to roll back to`,
+			);
+		}
 		const rollbackTarget = resolve(intoDir ?? context.cwd);
 		if (mountCoversShell(rollbackTarget) !== undefined && (await isMountPoint(rollbackTarget))) {
 			return reportFailure(
