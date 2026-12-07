@@ -454,6 +454,8 @@ export async function runCommandAsync(
 		readonly cwd?: string;
 		readonly env?: NodeJS.ProcessEnv;
 		readonly signal?: AbortSignal;
+		/** Stopped, it keeps the command from starting, up to the moment it starts; it never stops a started command. */
+		readonly startSignal?: AbortSignal;
 		/** Descriptors the command inherits as its fd 3, 4, …, for example to read a file through `/dev/fd/3`. */
 		readonly inheritFds?: readonly number[];
 	} = {},
@@ -462,6 +464,7 @@ export async function runCommandAsync(
 	const env = options.env === undefined ? createChildProcessEnvironment() : removeAtomicCredentials(options.env);
 	const program = await findProgram(command, env);
 	if (program === undefined) throw await missingToolsError([command]);
+	options.startSignal?.throwIfAborted();
 	return new Promise((resolvePromise, rejectPromise) => {
 		if (options.signal?.aborted) {
 			rejectPromise(options.signal.reason ?? new Error("Aborted"));
@@ -4696,14 +4699,18 @@ function windowsMountRefusal(
  * Gives a worktree image the disk identity of its chain before it is attached (Windows VHDX images only; other formats
  * mount by path and keep theirs): two chains never share an identity, and every image of one chain carries the same
  * one; without a chain it gets a fresh random identity. Call it only after the image's bytes were checked against
- * what they should be: it changes the identity fields.
+ * what they should be: it changes the identity fields. A staged copy whose VHDX log is still pending (a generation saved
+ * through a shadow copy of the attached image) has its log played back first ({@link playBackStagedImageLog}).
  */
 export async function assignWorktreeImageIdentity(options: {
 	readonly imagePath: string;
 	readonly format: WorktreeImageFormat;
 	readonly chain?: string;
+	/** A stop before a staged copy's log play-back starts it nothing. */
+	readonly signal?: AbortSignal;
 }): Promise<void> {
 	if (options.format !== "vhdx-ntfs") return;
+	await playBackStagedImageLog(options.imagePath, options.signal);
 	await setVhdxIdentity(
 		options.imagePath,
 		options.chain !== undefined ? chainVhdxIdentity(options.chain) : randomVhdxIdentity(),
@@ -5459,14 +5466,197 @@ export function unprotectedWorktreeFolder(mountPoint: string): string | undefine
 	return reason;
 }
 
+/** Runs `script` in Windows PowerShell, as the built-in Windows controller runs its scripts. */
+function runWindowsPowerShell(script: string, signal?: AbortSignal, startSignal?: AbortSignal): Promise<CommandResult> {
+	return runCommandAsync(
+		"powershell.exe",
+		["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", `${script}; exit 0`],
+		{ signal, ...(startSignal ? { startSignal } : {}) },
+	);
+}
+
+/** Whether Windows has `imagePath` attached ({@link windowsImageAttachmentScript}); `unknown` when nothing says. */
+async function windowsImageAttachment(
+	imagePath: string,
+	signal?: AbortSignal,
+): Promise<"attached" | "detached" | "unknown"> {
+	const res = await runWindowsPowerShell(windowsImageAttachmentScript(imagePath), signal);
+	const answer = res.exitCode === 0 ? res.stdout.trim() : "";
+	return answer === "True" ? "attached" : answer === "False" ? "detached" : "unknown";
+}
+
+/**
+ * Runs diskpart on a script of {@link windowsPlayBackLogCommands} for `imagePath` ({@link windowsPlayBackLogScript}).
+ * The script is written in a new folder only this account can change, checked before anything is written in it, and
+ * the folder is removed afterwards; when it can't be written so, `refuse` gives the error.
+ */
+async function runDiskpartPlayBack(
+	imagePath: string,
+	refuse: (why: string) => Error,
+	signal?: AbortSignal,
+): Promise<CommandResult> {
+	const res = await runDiskpartScript(windowsPlayBackLogCommands(imagePath), refuse, signal);
+	if (res instanceof Error) throw res;
+	return res;
+}
+
+/**
+ * Runs diskpart, elevated, on a script of `commands` ({@link windowsPlayBackLogScript}), written in a new folder only
+ * this account can change, checked before anything is written in it; the folder is removed afterwards. On a script,
+ * diskpart stops at the first command that fails and exits non-zero. When the script can't be written so, `refuse`
+ * gives the error. A stopped `signal` starts nothing, checked right before diskpart starts; it stops a running diskpart
+ * too unless `runsToTheEnd`. A failure once diskpart is being started is returned, not thrown: by then it may have
+ * attached the image.
+ */
+async function runDiskpartScript(
+	commands: readonly string[],
+	refuse: (why: string) => Error,
+	signal?: AbortSignal,
+	runsToTheEnd = false,
+): Promise<CommandResult | Error> {
+	const folder = join(tmpdir(), `atomic-diskpart-${randomUUID()}`);
+	const scriptFile = join(folder, "play-back-log.txt");
+	try {
+		try {
+			await ensurePrivateStateFolder(folder);
+			await writeFile(scriptFile, `${commands.join("\r\n")}\r\n`, {
+				encoding: "ascii",
+				flag: "wx",
+				mode: 0o600,
+			});
+		} catch (error) {
+			throw refuse(error instanceof Error ? error.message : String(error));
+		}
+		signal?.throwIfAborted();
+		// A stop up to the moment PowerShell starts starts nothing (thrown); a failure after that is returned.
+		return await runWindowsPowerShell(
+			windowsPlayBackLogScript(scriptFile),
+			runsToTheEnd ? undefined : signal,
+			runsToTheEnd ? signal : undefined,
+		).catch((error: unknown) => {
+			if (signal?.aborted && error === signal.reason) throw error;
+			return error instanceof Error ? error : new Error(String(error));
+		});
+	} finally {
+		await rm(folder, { recursive: true, force: true }).catch(() => {});
+	}
+}
+
+/**
+ * Plays back the VHDX log a staged copy of a saved worktree image carries. A generation saved while its worktree was
+ * attached was read through a shadow copy of the attached image, whose header names the log Windows was writing; the
+ * copy a restore or fork unpacks is Atomic's own new file in its private staging folder, so Atomic plays its log back
+ * itself, as for a worktree image a power cut left behind: only in a folder no other account can change, only when
+ * Windows says the copy isn't attached, and with one diskpart script that stops before its detach when its own attach
+ * fails. Before diskpart starts, the copy is moved to a name no clean-up removes, and back once it is detached again:
+ * a copy that may still be attached stays under that name, which the refusal names. A stop up to the moment diskpart
+ * starts starts nothing; once started, it runs to the end. Afterwards the copy must be detached, its log gone and its
+ * disk identity unchanged; otherwise the command is refused.
+ */
+async function playBackStagedImageLog(imagePath: string, signal?: AbortSignal): Promise<void> {
+	const before = await readVhdxLogState(imagePath).catch(() => undefined);
+	if (!before?.pending) return;
+	const refuse = (detail: string, fix = "No worktree folder changed; run the command again.") =>
+		new SnapshotError({
+			code: "io",
+			message:
+				"The saved worktree image this command unpacked still holds changes in its VHDX log (the save read the worktree through a shadow copy while it was attached), " +
+				`and Atomic couldn't write them into its copy: ${detail}. ${fix}`,
+			retryable: false,
+		});
+	const aside = join(dirname(imagePath), `.atomic-kept-stage-${randomUUID()}${parse(imagePath).ext}`);
+	if (!diskpartCanName(imagePath) || !diskpartCanName(aside)) {
+		throw refuse(
+			"the copy's path has characters diskpart's commands can't carry exactly",
+			"No worktree folder changed. Set snapshots.imageDir to a folder whose path is plain ASCII, then run the command again.",
+		);
+	}
+	// diskpart opens the copy by its path, elevated: only in a folder no other account can change or replace.
+	const holder = await assertPrivateStateFolder(dirname(imagePath)).then(
+		(exists) => (exists ? undefined : "the folder holding the copy is gone"),
+		(error: unknown) => (error instanceof Error ? error.message : String(error)),
+	);
+	if (holder !== undefined) {
+		throw refuse(
+			`Atomic plays a copy's log back only in a folder no other account can change (${holder})`,
+			"No worktree folder changed. Keep worktree images in a folder only your account can change (snapshots.imageDir, or the --image path's folder), then run the command again.",
+		);
+	}
+	// The identity is compared in full afterwards, so it must be readable before.
+	if (before.identity === undefined) {
+		throw refuse(
+			"its partition table can't be read before the play-back, so its disk identity couldn't be compared after it",
+		);
+	}
+	const attachedBefore = await windowsImageAttachment(imagePath, signal);
+	if (attachedBefore !== "detached") {
+		throw refuse(
+			attachedBefore === "attached"
+				? "Windows says the copy is attached already, and Atomic plays back only a copy it attaches itself"
+				: "Windows didn't say whether the copy is attached, and its file couldn't be opened for Atomic alone",
+		);
+	}
+	// Under a name no clean-up removes from here: if it ends up attached, it stays where the refusal says.
+	await rename(imagePath, aside).catch((error: unknown) => {
+		throw refuse(
+			`it couldn't be moved aside before the play-back (${error instanceof Error ? error.message : String(error)})`,
+		);
+	});
+	const backInPlace = (detail: string) =>
+		rename(aside, imagePath).then(
+			() => refuse(detail),
+			() => refuse(`${detail}; it is left at "${aside}", which you can delete`),
+		);
+	const run = await runDiskpartScript(
+		windowsPlayBackLogCommands(aside),
+		(why) => refuse(`Atomic couldn't write diskpart's commands where only this account can change them (${why})`),
+		signal,
+		true,
+	).catch(async (error: unknown) => {
+		// Nothing started: the copy goes back where it was.
+		await rename(aside, imagePath).catch(() => {});
+		throw error;
+	});
+	if (!(run instanceof Error) && /^NOTADMIN\s*$/mu.test(run.stdout)) {
+		await rename(aside, imagePath).catch(() => {});
+		throw windowsNotAdministratorError();
+	}
+	const ran =
+		run instanceof Error
+			? run.message
+			: powershellErrorText(run.stderr.trim() || run.stdout.trim() || `exit ${run.exitCode}`);
+	// A check that can't run says as little as one that can't tell.
+	const attachment = await windowsImageAttachment(aside).catch(() => "unknown" as const);
+	const path = psEscapeSingle(aside);
+	if (attachment === "attached") {
+		throw refuse(
+			`the copy at "${aside}" is still attached after diskpart (${ran}); Atomic attached it to play its log back, unless another program attached it at the same moment`,
+			`No worktree folder changed. If no other program uses it, detach it in this shell with \`Dismount-DiskImage -ImagePath ${path}\`, then delete it and run the command again.`,
+		);
+	}
+	if (attachment === "unknown") {
+		throw refuse(
+			`Windows didn't say whether the copy at "${aside}" is still attached after diskpart (${ran})`,
+			`No worktree folder changed. Check with \`Get-DiskImage -ImagePath ${path}\`; if it shows Attached True and no other program uses it, detach it with \`Dismount-DiskImage -ImagePath ${path}\`. Then delete it and run the command again.`,
+		);
+	}
+	const after = await readVhdxLogState(aside).catch(() => undefined);
+	if (after === undefined) throw await backInPlace(`its headers couldn't be read after diskpart (${ran})`);
+	if (after.pending) throw await backInPlace(`its log is still there after diskpart (${ran})`);
+	if (after.virtualDiskId !== before.virtualDiskId || !sameDiskIdentity(before.identity, after.identity)) {
+		throw await backInPlace("its disk identity changed while diskpart attached it");
+	}
+	await rename(aside, imagePath).catch((error: unknown) => {
+		throw refuse(
+			`its log was played back, but it couldn't be moved back from "${aside}" (${error instanceof Error ? error.message : String(error)})`,
+			"No worktree folder changed; delete that file and run the command again.",
+		);
+	});
+}
+
 function createWindowsMountController(): SnapshotMountController {
 	const cwdToRestoreByMount = new Map<string, string>();
-	const runPsRaw = (script: string, signal?: AbortSignal): Promise<CommandResult> =>
-		runCommandAsync(
-			"powershell.exe",
-			["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", `${script}; exit 0`],
-			{ signal },
-		);
+	const runPsRaw = runWindowsPowerShell;
 	const runPs = async (script: string, action: string, signal?: AbortSignal): Promise<CommandResult> => {
 		const res = await runPsRaw(script, signal);
 		if (res.exitCode !== 0) throw windowsCommandFailure(action, res);
@@ -5554,30 +5744,15 @@ function createWindowsMountController(): SnapshotMountController {
 		if (!diskpartCanName(imagePath)) throw refuse("its path can't be written into diskpart's commands exactly");
 		// Detached, and its chain's own when the caller named the chain.
 		const shownOwn = chain !== undefined;
-		// diskpart reads its commands from a file in a folder only this account can change, checked before it is
-		// written, and removed afterwards.
-		const folder = join(tmpdir(), `atomic-diskpart-${randomUUID()}`);
-		const scriptFile = join(folder, "play-back-log.txt");
-		let res: CommandResult;
-		try {
-			try {
-				await ensurePrivateStateFolder(folder);
-				await writeFile(scriptFile, `${windowsPlayBackLogCommands(imagePath).join("\r\n")}\r\n`, {
-					encoding: "ascii",
-					flag: "wx",
-					mode: 0o600,
-				});
-			} catch (error) {
-				const why = error instanceof Error ? error.message : String(error);
-				throw refuse(
+		const res = await runDiskpartPlayBack(
+			imagePath,
+			(why) =>
+				refuse(
 					`Atomic couldn't write diskpart's commands where only this account can change them (${why})`,
 					shownOwn,
-				);
-			}
-			res = await runPsRaw(windowsPlayBackLogScript(scriptFile), signal);
-		} finally {
-			await rm(folder, { recursive: true, force: true }).catch(() => {});
-		}
+				),
+			signal,
+		);
 		if (/^NOTADMIN\s*$/mu.test(res.stdout)) throw windowsNotAdministratorError();
 		const after = await readVhdxLogState(imagePath).catch(() => undefined);
 		const detached = await imageAttachment(imagePath, signal);
@@ -5606,14 +5781,7 @@ function createWindowsMountController(): SnapshotMountController {
 	};
 
 	/** Whether Windows has `imagePath` attached ({@link windowsImageAttachmentScript}); `unknown` when nothing says. */
-	const imageAttachment = async (
-		imagePath: string,
-		signal?: AbortSignal,
-	): Promise<"attached" | "detached" | "unknown"> => {
-		const res = await runPsRaw(windowsImageAttachmentScript(imagePath), signal);
-		const answer = res.exitCode === 0 ? res.stdout.trim() : "";
-		return answer === "True" ? "attached" : answer === "False" ? "detached" : "unknown";
-	};
+	const imageAttachment = windowsImageAttachment;
 
 	const isImageAttached = async (imagePath: string): Promise<boolean> => {
 		const res = await runPs(

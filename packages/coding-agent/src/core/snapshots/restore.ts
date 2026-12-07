@@ -2175,7 +2175,12 @@ async function restoreSnapshotAttempt(
 		// Only images Atomic's own controller attaches get the chain's disk identity: a host's controller or mount helper
 		// owns its image bytes.
 		if ((options.mountController ?? options.snapshots?.mountController) === undefined && !config.mountHelper) {
-			await assignWorktreeImageIdentity({ imagePath: stagedImagePath, format: localFormat, chain });
+			await assignWorktreeImageIdentity({
+				imagePath: stagedImagePath,
+				format: localFormat,
+				chain,
+				signal: options.signal,
+			});
 		}
 		emitProgress({ phase: "apply", bytesDone: layersDiffBytes, bytesTotal: layersDiffBytes });
 		// The last chance to stop before the worktree changes: everything up to here wrote only the staged image.

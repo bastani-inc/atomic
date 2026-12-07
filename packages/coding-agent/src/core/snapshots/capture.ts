@@ -2203,7 +2203,9 @@ export async function initSnapshotWorktreeInternal(
 			// helper owns its image bytes.
 			const builtInController =
 				(options.mountController ?? options.snapshots?.mountController) === undefined && !config.mountHelper;
-			if (builtInController) await assignWorktreeImageIdentity({ imagePath: stagedImagePath, format, chain });
+			if (builtInController) {
+				await assignWorktreeImageIdentity({ imagePath: stagedImagePath, format, chain, signal: options.signal });
+			}
 			// The image path never has another image replaced by surprise: one there (an earlier init, or a file that
 			// appeared meanwhile) is kept unless the caller forces a fresh copy of the base.
 			if (options.force === true) {

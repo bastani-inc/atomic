@@ -1,0 +1,3 @@
+### Fixed
+
+- On Windows, a generation saved by a turn-end save while its worktree was attached (read through a shadow copy) restores into a new folder and forks again. Its image carries the attached image's unfinished VHDX log, and restore and fork refused to give the unpacked copy its chain's disk identity, asking you to attach a file Atomic had made and removes. Atomic now plays that copy's log back itself with `diskpart` first, only in a folder no other account can change and never detaching an attachment it didn't make, then checks the log is gone, the disk identity unchanged and the copy detached, and otherwise refuses, saying how to detach its own attachment when one is left ([#7682](https://github.com/bastani-inc/atomic/pull/7682)).
