@@ -52,6 +52,9 @@ import {
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import { loadNativeBlockdiff } from "../../packages/coding-agent/src/core/snapshots/native-blockdiff.js";
 import { MAX_STACK_LAYERS_WRITTEN } from "../../packages/coding-agent/src/core/snapshots/types.js";
+import { NODE_TS_SOURCE_HOOK } from "../helpers/node-ts-sources.js";
+
+const SNAPSHOTS_MODULE = new URL("../../packages/coding-agent/src/core/snapshots/index.ts", import.meta.url).href;
 
 /** What a save may write as one manifest, which a test lowers instead of writing 16 MiB of chunk records. */
 const manifestWriteLimit = vi.hoisted(() => ({ bytes: undefined as number | undefined }));
@@ -408,6 +411,51 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 			holder.stdin!.end();
 			await ended;
 		}
+	}, 180_000);
+
+	test("a process that only saves ends once its saves are stored, a turn-end save and then a release", async () => {
+		const t = await setUp("atomic-stack-own-process-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "own-process");
+		// Nothing else runs in the saving process, as with `atomic snapshots save` or a script that awaits one save: if
+		// a save waits on something that doesn't keep the process running, the process ends before the save is stored.
+		const script = join(t.root, "save.mjs");
+		writeFileSync(
+			script,
+			[
+				NODE_TS_SOURCE_HOOK,
+				'import { writeFileSync } from "node:fs";',
+				'import { join } from "node:path";',
+				`const { saveSnapshot } = await import(${JSON.stringify(SNAPSHOTS_MODULE)});`,
+				`const options = ${JSON.stringify({ cwd: wt, chain: "own-process", ...t.a.common })};`,
+				'for (const reason of ["turn-end", "release"]) {',
+				'\twriteFileSync(join(options.cwd, reason + ".txt"), reason + "\\n");',
+				"\tconst saved = await saveSnapshot({ ...options, reason });",
+				"\tconsole.log(JSON.stringify({ reason, generation: saved.saved ? saved.generation : saved.error.message }));",
+				"}",
+			].join("\n"),
+		);
+		const child = spawnSync(process.execPath, [script], {
+			encoding: "utf8",
+			timeout: 120_000,
+			env: { ...process.env, ATOMIC_CODING_AGENT_DIR: t.a.common.agentDir },
+		});
+		assert.equal(child.signal, null, `the saving process didn't end by itself: ${child.stderr}`);
+		assert.equal(child.status, 0, `the saving process ended before its saves were stored: ${child.stderr}`);
+		assert.deepEqual(
+			child.stdout
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line)),
+			[
+				{ reason: "turn-end", generation: 1 },
+				{ reason: "release", generation: 2 },
+			],
+		);
+		const woken = t.mount("wt-woken");
+		const woke = await restoreSnapshot({ cwd: woken, chain: "own-process", ...t.a.common });
+		assert.equal(woke.status, "restored", JSON.stringify(woke));
+		assert.equal(readFileSync(join(woken, "release.txt"), "utf8"), "release\n");
 	}, 180_000);
 
 	test("each wake, write and save cycle adds one layer, and a save right after a wake makes no generation", async () => {
