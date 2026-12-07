@@ -343,13 +343,33 @@ describe("a store whose write-ahead log still holds pages", () => {
 		}
 	});
 
-	test("is planned by a dry run that only reads it, adding nothing beside it", async () => {
+	test("is planned by a dry run on a connection that refuses writes, adding nothing beside it", async () => {
 		const path = join(root, "store.sqlite");
 		const holder = withPagesInTheLog(path);
 		try {
 			const listed = readdirSync(root).sort();
-			const result = await cleanUpSqliteStore(path, { dryRun: true, steps: [] });
+			let refused: unknown;
+			const result = await cleanUpSqliteStore(path, {
+				dryRun: true,
+				steps: [
+					{
+						label: "a write attempt",
+						async plan(context: StorageCleanupContext) {
+							// The connection a dry run plans on reads only: a write through it is refused.
+							refused = await context.database.exec("INSERT INTO kept VALUES (3)").then(
+								() => undefined,
+								(error: unknown) => error,
+							);
+							return { count: 0 };
+						},
+						async run() {
+							return { count: 0 };
+						},
+					},
+				],
+			});
 			assert.equal(result.kind, "planned");
+			assert.match(String(refused), /readonly|read-only|read only/i);
 			assert.deepEqual(readdirSync(root).sort(), listed);
 		} finally {
 			holder.close();
