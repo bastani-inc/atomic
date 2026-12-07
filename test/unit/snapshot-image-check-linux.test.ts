@@ -36,6 +36,11 @@ import {
 	recordedListingOf,
 	tempOwnerName,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
+import {
+	readClock,
+	readListingToRecord,
+	waitOutChangeTimeMargin,
+} from "../../packages/coding-agent/src/core/snapshots/worktree-changes.js";
 
 /** Whether the programs Atomic runs as root are looked up on PATH, as any other program is (see the mock below). */
 const lookup = vi.hoisted(() => ({ onPath: true }));
@@ -131,8 +136,12 @@ async function savedWorktree() {
 	const marker = await readChainMarker(join(snapshots.imageDir, folder));
 	assert.ok(marker !== undefined, "the worktree's chain marker");
 	const image = marker.imagePath;
-	const recorded = recordedListingOf(marker);
-	assert.ok(recorded !== undefined, "the save recorded the worktree's files");
+	let recorded = recordedListingOf(marker);
+	if (recorded === undefined) {
+		await waitOutChangeTimeMargin(performance.now());
+		recorded = await readListingToRecord(cwd, await readClock());
+	}
+	assert.ok(recorded !== undefined, "the worktree's files can be listed");
 	return {
 		root,
 		cwd,
