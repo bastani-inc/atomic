@@ -128,6 +128,10 @@ export interface WindowsStorageModel {
 	diskpartWritesSelected?: string;
 	/** diskpart leaves whichever image it selected attached when it runs, as if its `detach vdisk` failed. */
 	diskpartLeavesSelectedAttached?: boolean;
+	/** The first diskpart run (counting from 1) that applies `diskpartWritesSelected`; earlier runs leave it as it was. */
+	diskpartWritesFromRun?: number;
+	/** How many times diskpart has run. */
+	diskpartRuns?: number;
 }
 
 /** An image's disk: a reserved partition, then its data partition with a volume name and no folder. */
@@ -430,7 +434,9 @@ function global:diskpart.exe {
     foreach ($k in $s.diskpartWrites.Keys) { Copy-Item -LiteralPath $s.diskpartWrites[$k] -Destination $k -Force }
     if ($s.ContainsKey('deniedUntilPlayedBack')) { $s.deniedUntilPlayedBack = @(@($s.deniedUntilPlayedBack) | Where-Object { -not $s.diskpartWrites.ContainsKey($_) }); Save-FakeState $s }
   }
-  if ($exit -eq 0 -and $s.ContainsKey('diskpartWritesSelected') -and $s.diskpartWritesSelected -and $null -ne $selected) { Copy-Item -LiteralPath $s.diskpartWritesSelected -Destination $selected -Force }
+  $s.diskpartRuns = $(if ($s.ContainsKey('diskpartRuns')) { [int]$s.diskpartRuns } else { 0 }) + 1; Save-FakeState $s
+  $fromRun = $(if ($s.ContainsKey('diskpartWritesFromRun') -and $s.diskpartWritesFromRun) { [int]$s.diskpartWritesFromRun } else { 1 })
+  if ($exit -eq 0 -and $s.diskpartRuns -ge $fromRun -and $s.ContainsKey('diskpartWritesSelected') -and $s.diskpartWritesSelected -and $null -ne $selected) { Copy-Item -LiteralPath $s.diskpartWritesSelected -Destination $selected -Force }
   if ($s.ContainsKey('diskpartLeavesAttached') -and @($s.diskpartLeavesAttached).Count -gt 0) { $s.attached = @(@($s.attached) + @($s.diskpartLeavesAttached) | Select-Object -Unique); Save-FakeState $s }
   if ($s.ContainsKey('diskpartLeavesSelectedAttached') -and $s.diskpartLeavesSelectedAttached -and $null -ne $selected) { $s.images[$selected] = 9; $s.attached = @(@($s.attached) + $selected | Select-Object -Unique); Save-FakeState $s }
   $output
