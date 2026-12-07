@@ -3,6 +3,7 @@ import {
 	chmodSync,
 	closeSync,
 	copyFileSync,
+	cpSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -1326,12 +1327,7 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 
 			assert.ok(refused !== undefined && !refused.success, JSON.stringify(refused));
 			assert.ok(!refused.error.includes("release"), refused.error);
-			assert.ok(
-				refused.error.includes(
-					"run `atomic snapshots rollback --generation 1 --chain chain-of-the-worktree --storage ",
-				),
-				refused.error,
-			);
+			assert.ok(refused.error.includes("--chain chain-of-the-worktree --storage "), refused.error);
 		},
 	);
 	test.skipIf(process.platform === "win32")(
@@ -1358,6 +1354,46 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 		},
 	);
 	test.skipIf(process.platform === "win32")(
+		"an RPC rollback while the session uses other storage than the worktree was saved to says to point the session back before forking",
+		async () => {
+			const { ws, handler } = await hostMountedWorktreeWithoutListing(
+				"atomic-rpc-rollback-host-other-storage-",
+				inProcessMountController(),
+			);
+			// A copy of the store elsewhere, which the session now uses: the worktree's record still names the first.
+			const otherStore = join(ws.root, "other-store");
+			cpSync(ws.storeDir, otherStore, { recursive: true });
+			const moved = await handler({
+				id: "s",
+				type: "set_snapshots",
+				storage: pathToFileURL(otherStore).toString(),
+			} as never);
+			assert.ok(moved?.success, JSON.stringify(moved));
+
+			const refused = await handler({
+				id: "r1",
+				type: "rollback_snapshot",
+				chain: "chain-of-the-worktree",
+				to: 1,
+			} as never);
+
+			assert.ok(refused !== undefined && !refused.success, JSON.stringify(refused));
+			assert.ok(!refused.error.includes("release"), refused.error);
+			assert.ok(
+				refused.error.includes(
+					`To keep any changes, first send \`set_snapshots\` with \`"storage": ${JSON.stringify(ws.storageUrl)}\` and then \`fork_snapshot\` with \`"newChain": true\`, which saves them on a new chain there;`,
+				),
+				refused.error,
+			);
+
+			// The steps the refusal gives keep the changes.
+			const back = await handler({ id: "b", type: "set_snapshots", storage: ws.storageUrl } as never);
+			assert.ok(back?.success, JSON.stringify(back));
+			const forked = await handler({ id: "f", type: "fork_snapshot", newChain: true } as never);
+			assert.ok(forked?.success, JSON.stringify(forked));
+		},
+	);
+	test.skipIf(process.platform === "win32")(
 		"an RPC rollback into a worktree whose host's controller can't say what it has mounted gives the forced CLI rollback, not a release",
 		async () => {
 			const { isMounted: _isMounted, ...cannotSay } = inProcessMountController();
@@ -1373,11 +1409,22 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 			// A shell sees neither the session's chain nor its storage: the command names both.
 			assert.ok(
 				refused.error.includes(
-					'To keep any changes, send `fork_snapshot` with `"newChain": true` first, which saves them on a new chain; to discard them and restore generation 1 of chain "chain-of-the-worktree", run `atomic snapshots rollback --generation 1 --chain chain-of-the-worktree --storage ',
+					'To keep any changes, send `fork_snapshot` with `"newChain": true` first, which saves them on a new chain; to discard them and restore generation 1 of chain "chain-of-the-worktree", run `atomic snapshots rollback --snapshot snap-',
 				),
 				refused.error,
 			);
 			assert.ok(refused.error.includes(` --worktree ${ws.cwd} --force\` from a shell.`), refused.error);
+			// The command names generation 1's own snapshot, so a shell whose settings choose another chain or storage refuses.
+			const listed = await handler({ id: "l", type: "list_snapshots" } as never);
+			assert.ok(listed?.success && listed.command === "list_snapshots", JSON.stringify(listed));
+			const first = (
+				listed.data as { generations: readonly { generation: number; snapshotId: string }[] }
+			).generations.find((entry) => entry.generation === 1);
+			assert.ok(first !== undefined);
+			assert.ok(
+				refused.error.includes(`--snapshot ${first.snapshotId} --chain chain-of-the-worktree --storage `),
+				refused.error,
+			);
 		},
 	);
 	test.skipIf(process.platform === "win32")(
@@ -1401,12 +1448,7 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 
 			assert.ok(refused !== undefined && !refused.success, JSON.stringify(refused));
 			assert.ok(!refused.error.includes("release"), refused.error);
-			assert.ok(
-				refused.error.includes(
-					'to discard them and restore generation 1 of chain "other", run `atomic snapshots rollback --generation 1 --chain other --storage ',
-				),
-				refused.error,
-			);
+			assert.ok(refused.error.includes("--chain other --storage "), refused.error);
 		},
 	);
 	test.skipIf(process.platform === "win32")(

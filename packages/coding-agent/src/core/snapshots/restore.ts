@@ -529,6 +529,16 @@ export function unconfirmedWorktreeError(
 		readonly releaseWorks?: boolean;
 		/** Storage only the session's settings name, which a shell command needs spelled out. */
 		readonly sessionStorage?: string;
+		/**
+		 * The snapshot the restore would apply, which binds a shell command to it whatever chain and storage the shell's
+		 * settings choose: there it either finds that very snapshot or refuses.
+		 */
+		readonly targetSnapshotId?: string;
+		/**
+		 * The storage the worktree was saved to, when the session uses another: a fork from this session saves there and
+		 * finds no base for the worktree's image, so keeping the changes starts by pointing the session back at it.
+		 */
+		readonly worktreeStorage?: string;
 	},
 ): SnapshotError {
 	const refused = `"${mountPoint}" holds a worktree of chain "${chain}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ${why} Nothing was restored.`;
@@ -551,6 +561,57 @@ export function unconfirmedWorktreeError(
 			retryable: false,
 		});
 	}
+	const overRpc = asked.overRpc === true && asked.rollback === true;
+	if (overRpc) {
+		// A fork onto a new chain saves the worktree as it is whatever chain the session saves to and wherever its head is,
+		// in the session's storage, which must hold the worktree's base. A storage address with a secret in it is never
+		// printed: the message then says where it goes.
+		const fork = `\`fork_snapshot\` with \`"newChain": true\``;
+		const worktreeStorage = host?.worktreeStorage;
+		const worktreeStorageShown =
+			worktreeStorage !== undefined && redactStorageSecrets(worktreeStorage) === worktreeStorage;
+		const keepChanges =
+			worktreeStorage === undefined
+				? `${refused} To keep any changes, send ${fork} first, which saves them on a new chain`
+				: `${refused} It was saved to other snapshot storage than this session uses, and only that storage has its base. ` +
+					`To keep any changes, first send \`set_snapshots\` with \`"storage": ${worktreeStorageShown ? JSON.stringify(worktreeStorage) : '"WORKTREE_STORAGE_URL"'}\` ` +
+					`${worktreeStorageShown ? "" : "(the storage the worktree was saved to) "}and then ${fork}, which saves them on a new chain there`;
+		// RPC takes no force. Without the very snapshot to name, no shell command is given: one built from the shell's own
+		// settings could reach another snapshot.
+		if (host?.targetSnapshotId === undefined) {
+			return new SnapshotError({
+				code: "chain-conflict",
+				message: `${keepChanges}. RPC takes no \`force\`: discarding them takes a forced rollback with this session's settings, from the SDK or the CLI.`,
+				retryable: false,
+			});
+		}
+		// The command names the snapshot itself, the chain the rollback read, and the storage when only the session's
+		// settings name it. A storage address with a secret in it is never printed: the command then says where it goes.
+		const storageShown =
+			host.sessionStorage !== undefined && redactStorageSecrets(host.sessionStorage) === host.sessionStorage;
+		const forced = [
+			"atomic snapshots rollback",
+			"--snapshot",
+			quoteShellWord(host.targetSnapshotId),
+			"--chain",
+			quoteShellWord(restoreChain),
+			...(host.sessionStorage === undefined
+				? []
+				: ["--storage", storageShown ? quoteShellWord(host.sessionStorage) : "SESSION_STORAGE_URL"]),
+			"--worktree",
+			quoteShellWord(mountPoint),
+			"--force",
+		].join(" ");
+		return new SnapshotError({
+			code: "chain-conflict",
+			message:
+				`${keepChanges}; to discard them and restore generation ${generation} of chain "${restoreChain}", run \`${forced}\` from a shell` +
+				(host.sessionStorage !== undefined && !storageShown
+					? `, where SESSION_STORAGE_URL is the snapshot storage the session uses.`
+					: "."),
+			retryable: false,
+		});
+	}
 	const target =
 		asked.snapshotId !== undefined
 			? ["--snapshot", quoteShellWord(asked.snapshotId)]
@@ -559,36 +620,14 @@ export function unconfirmedWorktreeError(
 				: [];
 	// The folder is named, so the command forces the same worktree from any folder it is run in.
 	const folder = [asked.rollback === true ? "--worktree" : "--into", quoteShellWord(mountPoint)];
-	const overRpc = asked.overRpc === true && asked.rollback === true;
-	// RPC takes no force, so the forced rollback is the CLI's. A shell doesn't see the session's own settings: the command
-	// names the chain the rollback read, and the storage when only the session's settings name it.
-	// A storage address with a secret in it is never printed: the command then says where to put it.
-	const storageShown =
-		host?.sessionStorage !== undefined && redactStorageSecrets(host.sessionStorage) === host.sessionStorage;
-	const fromSession = overRpc
-		? [
-				"--chain",
-				quoteShellWord(restoreChain),
-				...(host?.sessionStorage === undefined
-					? []
-					: ["--storage", storageShown ? quoteShellWord(host.sessionStorage) : "SESSION_STORAGE_URL"]),
-			]
-		: [];
 	const forced = [
 		"atomic snapshots",
 		asked.rollback === true ? "rollback" : "restore",
 		...target,
-		...fromSession,
 		...folder,
 		"--force",
 	].join(" ");
-	// A fork onto a new chain saves the worktree as it is whatever chain the session saves to and wherever its head is.
-	const message = overRpc
-		? `${refused} To keep any changes, send \`fork_snapshot\` with \`"newChain": true\` first, which saves them on a new chain; to discard them and restore generation ${generation} of chain "${restoreChain}", run \`${forced}\` from a shell` +
-			(host?.sessionStorage !== undefined && !storageShown
-				? `, where SESSION_STORAGE_URL is the snapshot storage the session uses.`
-				: ".")
-		: `${refused} To keep any changes, save the worktree first; to discard them and restore generation ${generation}, run \`${forced}\` (force: true).`;
+	const message = `${refused} To keep any changes, save the worktree first; to discard them and restore generation ${generation}, run \`${forced}\` (force: true).`;
 	return new SnapshotError({ code: "chain-conflict", message, retryable: false });
 }
 
@@ -1384,6 +1423,10 @@ async function restoreSnapshotAttempt(
 						mount: live === true ? "mounted" : "unknown",
 						restoreChain: chain,
 						releaseWorks,
+						targetSnapshotId: manifestToApply.snapshotId,
+						...(localMarker.storageUrl !== undefined && localMarker.storageUrl !== config.storage
+							? { worktreeStorage: localMarker.storageUrl }
+							: {}),
 						...(config.storage !== undefined && (config.storageSource === "rpc" || config.storageSource === "sdk")
 							? { sessionStorage: config.storage }
 							: {}),

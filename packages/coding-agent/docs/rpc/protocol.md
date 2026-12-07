@@ -452,13 +452,15 @@ For example, to roll back to generation 1, send these two requests:
 
 If `snapshots.keepGenerations` caps the chain, a release that saves changes adds a generation and can drop the one you're rolling back to. The refusal then says so, and names the least `snapshots.keepGenerations` that keeps it. Raise the setting to that first, then release and roll back.
 
-In any other case, releasing doesn't reliably help: a release saves the session's own chain, and a save refuses once another save has moved the chain's head. To keep any changes, the refusal says to send `fork_snapshot` with `"newChain": true` first, which saves the worktree as it is onto a new chain. It also names the forced CLI rollback to run from a shell:
+In any other case, releasing doesn't reliably help: a release saves the session's own chain, and a save refuses once another save has moved the chain's head. To keep any changes, the refusal says to send `fork_snapshot` with `"newChain": true` first, which saves the worktree as it is onto a new chain. A fork saves to the session's storage, which must hold the worktree's base. So when the session uses other storage than the worktree was saved to, the refusal first says to send `set_snapshots` with that storage. It also names the forced CLI rollback to run from a shell:
 
 ```bash
-atomic snapshots rollback --generation GENERATION --chain CHAIN --storage STORAGE_URL --worktree WORKTREE_DIR --force
+atomic snapshots rollback --snapshot SNAPSHOT_ID --chain CHAIN --storage STORAGE_URL --worktree WORKTREE_DIR --force
 ```
 
-`GENERATION` is the generation to roll back to, `CHAIN` is the chain the rollback names, and `WORKTREE_DIR` is the worktree's folder. `--storage STORAGE_URL` appears only when the session's own settings name the storage, which a shell doesn't see. It is never a secret: when the address carries one, the refusal shows `SESSION_STORAGE_URL` for you to fill in. A credential that only the session holds isn't passed on either, so give the shell the same storage credential, for example with `--credential-file`. The forced rollback discards changes no save holds.
+`SNAPSHOT_ID` is the snapshot of the generation you asked for, `CHAIN` is the chain the rollback names, and `WORKTREE_DIR` is the worktree's folder. Because the command names the snapshot itself, it either restores that very snapshot or refuses. That holds even when the shell's settings choose another chain or storage, for example when `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` leaves out command-line flags. `--storage STORAGE_URL` appears only when the session's own settings name the storage, which a shell doesn't see. It is never a secret: when the address carries one, the refusal shows `SESSION_STORAGE_URL` for you to fill in. A credential that only the session holds isn't passed on either, so give the shell the same storage credential, for example with `--credential-file`. The forced rollback discards changes no save holds.
+
+When Atomic can't name the snapshot to restore, such as in a mount helper's slot, the refusal gives no shell command. It says to keep changes with `fork_snapshot`, and to discard them with a forced rollback that uses this session's settings, from the SDK or the CLI.
 
 #### fork_snapshot
 
