@@ -157,12 +157,9 @@ describe("provider retry classification", () => {
 		"Unknown field ETIMEDOUTX",
 		"Invalid key ERR_EPIPE_ID",
 		"Invalid code MY_UND_ERR_SOCKET_X",
-	])(
-		"does not match socket error codes inside longer identifiers (#12128): %s",
-		(errorMessage) => {
-			assert.equal(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage })), false);
-		},
-	);
+	])("does not match socket error codes inside longer identifiers (#12128): %s", (errorMessage) => {
+		assert.equal(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage })), false);
+	});
 
 	it("matches OpenAI Responses streams that end before terminal events", () => {
 		expect(

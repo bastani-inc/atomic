@@ -90,7 +90,10 @@ const TEXT_ERROR_DESCRIPTION_PATTERNS = [
 	new RegExp(String.raw`"error_description"\s*:\s*${JSON_STRING}`),
 	new RegExp(String.raw`"error"\s*:\s*\{[^{}]*?"message"\s*:\s*${JSON_STRING}`),
 ];
-const BARE_PERMANENT_REFRESH_ERROR_CODE = new RegExp(String.raw`\b(${[...PERMANENT_REFRESH_ERROR_CODES].join("|")})\b`, "i");
+const BARE_PERMANENT_REFRESH_ERROR_CODE = new RegExp(
+	String.raw`\b(${[...PERMANENT_REFRESH_ERROR_CODES].join("|")})\b`,
+	"i",
+);
 
 function jsonStringContent(escaped: string): string | undefined {
 	try {

@@ -49,7 +49,9 @@ describe("provider stream hooks (#6790)", () => {
 						entered.resolve();
 						return release.promise;
 					},
-				}).result().then((message) => done.push(message));
+				})
+					.result()
+					.then((message) => done.push(message));
 				try {
 					await entered.promise;
 					if (endBy === "Esc") {

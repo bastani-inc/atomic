@@ -13,7 +13,9 @@ function assertMatches(actual: unknown, expected: unknown, path = "value"): void
 	if (Array.isArray(expected)) {
 		assert.ok(Array.isArray(actual), `${path} is not an array`);
 		assert.equal(actual.length, expected.length, `${path} length`);
-		expected.forEach((item, index) => assertMatches(actual[index], item, `${path}[${index}]`));
+		for (const [index, item] of expected.entries()) {
+			assertMatches(actual[index], item, `${path}[${index}]`);
+		}
 		return;
 	}
 	if (expected !== null && typeof expected === "object") {
@@ -308,16 +310,16 @@ describe("Anthropic message threads", () => {
 		messages.push(user("second"));
 		await say(h, messages, { model, options: { thinkingEnabled: true, effort: "low" } });
 
-		assert.deepEqual(h.requests[0].body.messages.map((message) => message.output_config?.effort ?? message.role), [
-			"user",
-			"high",
-		]);
+		assert.deepEqual(
+			h.requests[0].body.messages.map((message) => message.output_config?.effort ?? message.role),
+			["user", "high"],
+		);
 		const next = h.requests[1];
 		assert.deepEqual(next.body.thread, { type: "continue", previous_message_id: "msg_a" });
-		assert.deepEqual(next.body.messages.map((message) => message.output_config?.effort ?? message.role), [
-			"user",
-			"low",
-		]);
+		assert.deepEqual(
+			next.body.messages.map((message) => message.output_config?.effort ?? message.role),
+			["user", "low"],
+		);
 	});
 
 	it("continues when a system message with a native tool change follows the reply", async () => {
@@ -333,7 +335,10 @@ describe("Anthropic message threads", () => {
 
 		const next = h.requests[1];
 		assert.equal(next.body.thread?.type, "continue");
-		assert.deepEqual(next.body.messages.map((message) => message.role), ["user", "system"]);
+		assert.deepEqual(
+			next.body.messages.map((message) => message.role),
+			["user", "system"],
+		);
 		assert.ok(JSON.stringify(next.body.messages[1].content).includes("tool_addition"));
 	});
 
@@ -474,8 +479,14 @@ describe("Anthropic message threads", () => {
 		const result = await turn(h, [user("first")], { model, tools: [strictTool] });
 		assert.equal(result.stopReason, "stop");
 		assert.equal(h.requests.length, 2);
-		assert.deepEqual(h.requests.map((request) => threadOf(request)?.type), ["create", "create"]);
-		assert.deepEqual(result.diagnostics?.map((diagnostic) => diagnostic.type), ["anthropic_strict_tools_fallback"]);
+		assert.deepEqual(
+			h.requests.map((request) => threadOf(request)?.type),
+			["create", "create"],
+		);
+		assert.deepEqual(
+			result.diagnostics?.map((diagnostic) => diagnostic.type),
+			["anthropic_strict_tools_fallback"],
+		);
 	});
 
 	it("starts a new thread when a retried continue finds the thread in flight", async () => {
@@ -489,12 +500,10 @@ describe("Anthropic message threads", () => {
 		);
 		const result = await say(h, messages, { options: { maxRetries: 1 } });
 		assert.equal(result.stopReason, "stop");
-		assert.deepEqual(h.requests.map((request) => threadOf(request)?.type), [
-			"create",
-			"continue",
-			"continue",
-			"create",
-		]);
+		assert.deepEqual(
+			h.requests.map((request) => threadOf(request)?.type),
+			["create", "continue", "continue", "create"],
+		);
 	});
 
 	it.each<[string, string | null]>([
@@ -513,7 +522,10 @@ describe("Anthropic message threads", () => {
 		assert.equal(result.stopReason, "stop");
 		messages.push(user("second"));
 		await say(h, messages, { options });
-		assert.deepEqual(h.requests.map((request) => threadOf(request)?.type), ["create", undefined, undefined]);
+		assert.deepEqual(
+			h.requests.map((request) => threadOf(request)?.type),
+			["create", undefined, undefined],
+		);
 	});
 
 	it.each<[string, ReplySpec | "abort"]>([
@@ -576,7 +588,10 @@ describe("Anthropic message threads", () => {
 		const options: AnthropicOptions = { apiKey: "sk-ant-oat-test" };
 		const messages = [user("read it")];
 		const first = await say(h, messages, { tools: [tool("read")], options });
-		assertMatches(first.content.find((block) => block.type === "toolCall"), { name: "read" });
+		assertMatches(
+			first.content.find((block) => block.type === "toolCall"),
+			{ name: "read" },
+		);
 		messages.push(toolResult("toolu_1", "read"));
 		await say(h, messages, { tools: [tool("read")], options });
 		assert.deepEqual(threadOf(h.requests[1]), { type: "continue", previous_message_id: "msg_oauth" });

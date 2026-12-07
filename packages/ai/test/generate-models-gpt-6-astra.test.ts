@@ -346,7 +346,12 @@ test("generates only the three Codex-advertised Bedrock IDs with safe zero prici
 });
 
 test("gives Bedrock GPT-6.1 Sol, GPT-6 Sol, and GPT-6 Luna routes their published reasoning efforts", () => {
-	const fixture = { name: "fixture", reasoning: true, tool_call: true, limit: { context: 1_050_000, output: 128_000 } };
+	const fixture = {
+		name: "fixture",
+		reasoning: true,
+		tool_call: true,
+		limit: { context: 1_050_000, output: 128_000 },
+	};
 	const solIds = ["openai.gpt-6.1-sol", "us.openai.gpt-6.1-sol", "global.openai.gpt-6.1-sol"];
 	const gpt6Ids = ["openai.gpt-6-sol", "global.openai.gpt-6-sol", "us.openai.gpt-6-luna"];
 	const bedrock = generate([], [], {

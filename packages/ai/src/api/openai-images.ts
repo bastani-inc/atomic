@@ -36,8 +36,8 @@ import { formatProviderError, normalizeProviderError } from "../utils/error-body
 import { headersToRecord, providerHeadersToRecord } from "../utils/headers.ts";
 import { ProviderRetryTransport, retryProviderRequest } from "../utils/provider-retry.ts";
 import { RetryDeadlineError } from "../utils/retry-sleep.ts";
-import { sdkTimerBackstop } from "../utils/sdk-timeout.js";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
+import { sdkTimerBackstop } from "../utils/sdk-timeout.js";
 import {
 	DEFAULT_SVG_AUTHOR_MODEL,
 	type OpenAIImagesOptions,

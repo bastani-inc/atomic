@@ -125,7 +125,12 @@ describe("OpenAI Decisions", () => {
 		});
 		assert(result.usage);
 		assert.deepEqual(
-			{ input: result.usage.input, output: result.usage.output, cacheRead: result.usage.cacheRead, totalTokens: result.usage.totalTokens },
+			{
+				input: result.usage.input,
+				output: result.usage.output,
+				cacheRead: result.usage.cacheRead,
+				totalTokens: result.usage.totalTokens,
+			},
 			{ input: 164, output: 0, cacheRead: 0, totalTokens: 164 },
 		);
 		assert(Math.abs(result.usage.cost.total - 0.0000164) < 1e-12);
@@ -232,7 +237,10 @@ describe("OpenAI Decisions", () => {
 
 		assert.equal(result.stopReason, "stop");
 		assert.equal(Object.hasOwn(result.answers, "__proto__"), true);
-		assert.deepEqual(result.answers.__proto__, { type: "bool", probability: 0.75 });
+		assert.deepEqual(Object.getOwnPropertyDescriptor(result.answers, "__proto__")?.value, {
+			type: "bool",
+			probability: 0.75,
+		});
 	});
 
 	it.each([
@@ -265,11 +273,18 @@ describe("OpenAI Decisions", () => {
 	it.each([0, 1])("accepts probability/confidence boundary %s and score boundaries", async (boundary) => {
 		const result = await classify(model, context, {
 			apiKey: "secret",
-			fetch: async () => Response.json({ answers: [
-				{ ...wireAnswers[0], probabilities: [{ value: "success", probability: boundary }], confidence: boundary },
-				{ ...wireAnswers[1], score: boundary * 2, confidence: boundary },
-				{ ...wireAnswers[2], probability: boundary },
-			] }),
+			fetch: async () =>
+				Response.json({
+					answers: [
+						{
+							...wireAnswers[0],
+							probabilities: [{ value: "success", probability: boundary }],
+							confidence: boundary,
+						},
+						{ ...wireAnswers[1], score: boundary * 2, confidence: boundary },
+						{ ...wireAnswers[2], probability: boundary },
+					],
+				}),
 		});
 		assert.equal(result.stopReason, "stop");
 		assert.deepEqual(result.answers, {
@@ -280,9 +295,12 @@ describe("OpenAI Decisions", () => {
 	});
 
 	it.each([
-		["fetch", null], ["fetch", undefined],
-		["onPayload", null], ["onPayload", undefined],
-		["onResponse", null], ["onResponse", undefined],
+		["fetch", null],
+		["fetch", undefined],
+		["onPayload", null],
+		["onPayload", undefined],
+		["onResponse", null],
+		["onResponse", undefined],
 	] as const)("normalizes %s throwing %s without rejecting", async (source, thrown) => {
 		const result = await classify(model, context, {
 			apiKey: "secret",

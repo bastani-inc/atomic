@@ -171,7 +171,9 @@ async function lateExchangeThenRejectedRefresh(
 	const oauth = fakeOAuth(async (presented) => {
 		exchanges++;
 		if (exchanges === 1) {
-			await new Promise((resolve) => setTimeout(resolve, OAUTH_REFRESH_LOCK_HOLD_MS + LATE_RESPONSE_AFTER_LOCK_HOLD_MS));
+			await new Promise((resolve) =>
+				setTimeout(resolve, OAUTH_REFRESH_LOCK_HOLD_MS + LATE_RESPONSE_AFTER_LOCK_HOLD_MS),
+			);
 			return lateResult();
 		}
 		throw new OAuthRefreshRejectedError(
@@ -244,12 +246,20 @@ it("a late exchange that itself fails leaves no unsaved-rotation note", async ()
 
 it("an unsaved rotation in one credential store is not reported against another store's login", async () => {
 	const { message, otherStoreMessage } = await lateExchangeThenRejectedRefresh(
-		async () => ({ type: "oauth", access: "fake-access-2", refresh: "fake-refresh-2", expires: Date.now() + 3_600_000 }),
+		async () => ({
+			type: "oauth",
+			access: "fake-access-2",
+			refresh: "fake-refresh-2",
+			expires: Date.now() + 3_600_000,
+		}),
 		true,
 	);
 
 	assert.ok(otherStoreMessage !== undefined);
 	assert.match(otherStoreMessage, /invalid_grant/);
 	assert.equal(otherStoreMessage.includes("could not be saved"), false, "another store's login gets the note");
-	assert.match(message, /An earlier refresh for openai-1 succeeded, but its new login could not be saved \(ELOCKED\)\./);
+	assert.match(
+		message,
+		/An earlier refresh for openai-1 succeeded, but its new login could not be saved \(ELOCKED\)\./,
+	);
 });

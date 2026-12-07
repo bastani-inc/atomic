@@ -55,15 +55,15 @@ import {
 } from "../utils/openrouter-cost.ts";
 import { getAtomicEnvValue, getProviderEnvValue } from "../utils/provider-env.ts";
 import { ProviderRetryTransport, retryProviderRequest } from "../utils/provider-retry.ts";
+import { withBoundedProviderHooks } from "../utils/provider-stream-hooks.ts";
 import { getFetchAdmission } from "../utils/request-admission.js";
 import { getProviderRetryAfterMs } from "../utils/retry-hints.ts";
 import { RetryDeadlineError } from "../utils/retry-sleep.ts";
-import { sdkTimerBackstop } from "../utils/sdk-timeout.js";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
+import { sdkTimerBackstop } from "../utils/sdk-timeout.js";
 import { type ServerSentEvent, ServerSentEventDecoder } from "../utils/sse.ts";
-import { withBoundedProviderHooks } from "../utils/provider-stream-hooks.ts";
-import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
 import { createStreamDeadline } from "../utils/stream-deadline.ts";
+import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
 import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
 import { getSystemMessageText, renderSystemMessageUpdate } from "../utils/text.ts";
 import { appendThinkingOffFallbackDiagnostic, getThinkingOffFallbackLevel } from "../utils/thinking-off.ts";
@@ -1143,7 +1143,11 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				client = created.client;
 				isOAuth = created.isOAuthToken;
 			}
-			const requestOptions = { ...sdkTimerBackstop(options?.timeoutMs), signal: streamDeadline.signal, maxRetries: 0 };
+			const requestOptions = {
+				...sdkTimerBackstop(options?.timeoutMs),
+				signal: streamDeadline.signal,
+				maxRetries: 0,
+			};
 			let serializedBody: Middleware | undefined;
 			const send = (body: ThreadedParams) =>
 				retryProviderRequest(

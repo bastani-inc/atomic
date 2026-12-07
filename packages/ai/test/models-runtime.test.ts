@@ -620,8 +620,18 @@ describe("Models runtime", () => {
 
 	it("lets a network refresh update the login it used, but not a login that replaced it", async () => {
 		const credentials = new InMemoryCredentialStore();
-		const login: OAuthCredential = { type: "oauth", access: "valid", refresh: "refresh", expires: Number.MAX_SAFE_INTEGER };
-		const otherLogin: OAuthCredential = { type: "oauth", access: "other", refresh: "other", expires: Number.MAX_SAFE_INTEGER };
+		const login: OAuthCredential = {
+			type: "oauth",
+			access: "valid",
+			refresh: "refresh",
+			expires: Number.MAX_SAFE_INTEGER,
+		};
+		const otherLogin: OAuthCredential = {
+			type: "oauth",
+			access: "other",
+			refresh: "other",
+			expires: Number.MAX_SAFE_INTEGER,
+		};
 		await credentials.modify("oauth-dynamic", async () => login);
 		let replaceLoginDuringRefresh = false;
 		const models = createModels({ credentials });
@@ -689,40 +699,37 @@ describe("Models runtime", () => {
 	it.each([
 		["with a model source", true],
 		["without a model source", false],
-	])(
-		"renews a stored login that lacks data only a refresh restores, %s (#4627)",
-		async (_label, hasModelSource) => {
-			const credentials = new InMemoryCredentialStore();
-			await credentials.modify("repaired", async () => ({
-				type: "oauth",
-				access: "valid",
-				refresh: "refresh",
-				expires: Number.MAX_SAFE_INTEGER,
-			}));
-			const models = createModels({ credentials });
-			models.setProvider(
-				testProvider({
-					id: "repaired",
-					auth: {
-						oauth: testOAuth({
-							needsRefresh: (current) => current.availableModelIds === undefined,
-							refresh: async (current) => ({ ...current, availableModelIds: ["restored"] }),
-						}),
-					},
-					refreshModels: hasModelSource ? async () => {} : undefined,
-				}),
-			);
+	])("renews a stored login that lacks data only a refresh restores, %s (#4627)", async (_label, hasModelSource) => {
+		const credentials = new InMemoryCredentialStore();
+		await credentials.modify("repaired", async () => ({
+			type: "oauth",
+			access: "valid",
+			refresh: "refresh",
+			expires: Number.MAX_SAFE_INTEGER,
+		}));
+		const models = createModels({ credentials });
+		models.setProvider(
+			testProvider({
+				id: "repaired",
+				auth: {
+					oauth: testOAuth({
+						needsRefresh: (current) => current.availableModelIds === undefined,
+						refresh: async (current) => ({ ...current, availableModelIds: ["restored"] }),
+					}),
+				},
+				refreshModels: hasModelSource ? async () => {} : undefined,
+			}),
+		);
 
-			assert.equal((await models.refresh()).errors.size, 0);
-			assert.deepEqual(await credentials.read("repaired"), {
-				type: "oauth",
-				access: "valid",
-				refresh: "refresh",
-				expires: Number.MAX_SAFE_INTEGER,
-				availableModelIds: ["restored"],
-			});
-		},
-	);
+		assert.equal((await models.refresh()).errors.size, 0);
+		assert.deepEqual(await credentials.read("repaired"), {
+			type: "oauth",
+			access: "valid",
+			refresh: "refresh",
+			expires: Number.MAX_SAFE_INTEGER,
+			availableModelIds: ["restored"],
+		});
+	});
 
 	it("saves nothing to the stored API key once the refresh was aborted (#4627)", async () => {
 		const credentials = new InMemoryCredentialStore();
@@ -738,7 +745,10 @@ describe("Models runtime", () => {
 				refreshModels: async (context) => {
 					if (!context.allowNetwork) return;
 					controller.abort();
-					saving = context.updateCredential?.((current) => ({ ...current, availableModelIds: ["read-by-refresh"] }));
+					saving = context.updateCredential?.((current) => ({
+						...current,
+						availableModelIds: ["read-by-refresh"],
+					}));
 					await saving;
 				},
 			}),

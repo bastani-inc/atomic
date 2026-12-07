@@ -105,7 +105,10 @@ export async function startOAuthCallbackServer<T>(
 	}
 	server.on("error", (error) => finish({ error }));
 	if (options.timeoutMs !== undefined) {
-		timer = setLongTimeout(() => finish({ error: new Error(`${providerName} sign-in timed out`) }), options.timeoutMs);
+		timer = setLongTimeout(
+			() => finish({ error: new Error(`${providerName} sign-in timed out`) }),
+			options.timeoutMs,
+		);
 	}
 	signal?.addEventListener("abort", onAbort, { once: true });
 	if (signal?.aborted) onAbort();

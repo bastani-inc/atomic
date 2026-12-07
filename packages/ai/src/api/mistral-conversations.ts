@@ -17,23 +17,23 @@ import type {
 import { combineAbortSignals } from "../utils/abort-signals.ts";
 import { formatDurationText } from "../utils/durations/text.ts";
 import { appendProviderResponseFailureDiagnostic, truncateErrorText } from "../utils/error-body.ts";
-import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
-import { recordTlsCertificateRefusal, transportFetch } from "../utils/tls-certificate.ts";
-import { getProviderRetryAfterMs } from "../utils/retry-hints.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { shortHash } from "../utils/hash.ts";
 import { headersToRecord } from "../utils/headers.ts";
 import { getIdentityHeaders } from "../utils/identity.ts";
-import { admitFetch } from "../utils/request-admission.ts";
-import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
-import { ServerSentEventDecoder } from "../utils/sse.ts";
 import { withBoundedProviderHooks } from "../utils/provider-stream-hooks.ts";
 import { withResponseTimeout } from "../utils/provider-waits/timeout.ts";
+import { admitFetch } from "../utils/request-admission.ts";
+import { getProviderRetryAfterMs } from "../utils/retry-hints.ts";
+import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
+import { ServerSentEventDecoder } from "../utils/sse.ts";
 import { createStreamDeadline } from "../utils/stream-deadline.ts";
+import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
 import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
-import { TOOL_RESULTS_BRIDGE_TEXT } from "../utils/tool-results-bridge.ts";
 import { getSystemMessageText, renderSystemMessageUpdate } from "../utils/text.ts";
 import { recordThinkingOffFallback } from "../utils/thinking-off.ts";
+import { recordTlsCertificateRefusal, transportFetch } from "../utils/tls-certificate.ts";
+import { TOOL_RESULTS_BRIDGE_TEXT } from "../utils/tool-results-bridge.ts";
 import { getCurrentTools, resolveRequestTranscript } from "../utils/transcript.ts";
 import { getJsonSchemaToolParameters, resolveJsonSchemaStrictSampling } from "./constrained-sampling.ts";
 import { buildBaseOptions } from "./simple-options.ts";
@@ -347,12 +347,18 @@ async function requestMistralStream(
 	// must not be cut off by a fixed deadline; body stalls are left to the stream idle deadline.
 	const timeoutMs = options?.timeoutMs ?? 60_000;
 	const fetch = transportFetch(await admitFetch(options?.fetch, requestSignal));
-	const response = await withResponseTimeout(timeoutMs, requestSignal, (signal) => fetch(url, {
-		method: "POST",
-		headers,
-		body: JSON.stringify(toMistralWirePayload(payload)),
-		signal,
-	}), "Mistral");
+	const response = await withResponseTimeout(
+		timeoutMs,
+		requestSignal,
+		(signal) =>
+			fetch(url, {
+				method: "POST",
+				headers,
+				body: JSON.stringify(toMistralWirePayload(payload)),
+				signal,
+			}),
+		"Mistral",
+	);
 
 	await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
 

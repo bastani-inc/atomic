@@ -53,7 +53,10 @@ describe("API-key-only providers", () => {
 
 		expect((await models.checkAuth("openai"))?.type).toBe("oauth");
 		expect((await models.checkAuth("anthropic"))?.type).toBe("oauth");
-		expect(await models.getAuth("openai-api")).toMatchObject({ auth: { apiKey: "sk-openai" }, source: "OPENAI_API_KEY" });
+		expect(await models.getAuth("openai-api")).toMatchObject({
+			auth: { apiKey: "sk-openai" },
+			source: "OPENAI_API_KEY",
+		});
 		expect(await models.getAuth("anthropic-api")).toMatchObject({
 			auth: { apiKey: "sk-ant-api" },
 			source: "ANTHROPIC_API_KEY",

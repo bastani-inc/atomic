@@ -44,7 +44,8 @@ export const ModelCostSchema = Type.Object(
 		...ModelCostRatesProperties,
 		tiers: Type.Optional(
 			Type.Array(ModelCostTierSchema, {
-				description: "Request-wide pricing tiers. The highest matching input threshold applies to the full request.",
+				description:
+					"Request-wide pricing tiers. The highest matching input threshold applies to the full request.",
 			}),
 		),
 	},

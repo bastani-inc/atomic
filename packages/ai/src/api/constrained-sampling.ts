@@ -49,7 +49,18 @@ export const ANTHROPIC_STRICT_JSON_SCHEMA_PROFILE: StrictJsonSchemaProfile = Obj
 		"maxItems",
 	]),
 	maxMinItems: 1,
-	supportedStringFormats: Object.freeze(["date-time", "time", "date", "duration", "email", "hostname", "uri", "ipv4", "ipv6", "uuid"]),
+	supportedStringFormats: Object.freeze([
+		"date-time",
+		"time",
+		"date",
+		"duration",
+		"email",
+		"hostname",
+		"uri",
+		"ipv4",
+		"ipv6",
+		"uuid",
+	]),
 });
 
 function isJsonSchemaObject(value: unknown): value is JsonSchemaObject {
@@ -97,12 +108,18 @@ function makeJsonSchemaNodeStrict(
 	if (
 		profile?.maxMinItems !== undefined &&
 		schema.minItems !== undefined &&
-		(typeof schema.minItems !== "number" || !Number.isInteger(schema.minItems) || schema.minItems < 0 || schema.minItems > profile.maxMinItems)
+		(typeof schema.minItems !== "number" ||
+			!Number.isInteger(schema.minItems) ||
+			schema.minItems < 0 ||
+			schema.minItems > profile.maxMinItems)
 	) {
 		throw new UnsupportedStrictJsonSchemaError(`minItems must be an integer from 0 to ${profile.maxMinItems}`);
 	}
-	if (profile?.supportedStringFormats && schema.format !== undefined &&
-		(typeof schema.format !== "string" || !profile.supportedStringFormats.includes(schema.format))) {
+	if (
+		profile?.supportedStringFormats &&
+		schema.format !== undefined &&
+		(typeof schema.format !== "string" || !profile.supportedStringFormats.includes(schema.format))
+	) {
 		throw new UnsupportedStrictJsonSchemaError(`format: ${JSON.stringify(schema.format)} is unsupported`);
 	}
 

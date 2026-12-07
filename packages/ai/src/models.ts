@@ -683,7 +683,8 @@ class ModelsImpl implements MutableModels {
 		try {
 			await this.credentials.modify(
 				providerId,
-				async (current) => (current !== undefined && holdsSameSecret(current, refreshed) ? update(current) : undefined),
+				async (current) =>
+					current !== undefined && holdsSameSecret(current, refreshed) ? update(current) : undefined,
 				{ signal },
 			);
 		} catch (error) {
@@ -1143,12 +1144,21 @@ class ModelsImpl implements MutableModels {
 		const providerId = normalizeProviderId(model.provider);
 		if (providerId !== model.provider) model = { ...model, provider: providerId };
 		const transcript = normalizeContext(context);
-		return lazyStream(model, async (signal) => {
-			const provider = this.requireChatProvider(model);
-			const { requestModel, requestOptions } = await this.applyAuth(model, options as ModelsApiStreamOptions<Api> | undefined, signal);
-			signal.throwIfAborted();
-			return provider.stream(requestModel, transcript, requestOptions as ApiStreamOptions<TApi>);
-		}, options?.signal, options?.timeoutMs);
+		return lazyStream(
+			model,
+			async (signal) => {
+				const provider = this.requireChatProvider(model);
+				const { requestModel, requestOptions } = await this.applyAuth(
+					model,
+					options as ModelsApiStreamOptions<Api> | undefined,
+					signal,
+				);
+				signal.throwIfAborted();
+				return provider.stream(requestModel, transcript, requestOptions as ApiStreamOptions<TApi>);
+			},
+			options?.signal,
+			options?.timeoutMs,
+		);
 	}
 
 	async complete<TApi extends Api>(
@@ -1163,12 +1173,17 @@ class ModelsImpl implements MutableModels {
 		const providerId = normalizeProviderId(model.provider);
 		if (providerId !== model.provider) model = { ...model, provider: providerId };
 		const transcript = normalizeContext(context);
-		return lazyStream(model, async (signal) => {
-			const provider = this.requireChatProvider(model);
-			const { requestModel, requestOptions } = await this.applyAuth(model, options, signal);
-			signal.throwIfAborted();
-			return provider.streamSimple(requestModel, transcript, requestOptions as SimpleStreamOptions);
-		}, options?.signal, options?.timeoutMs);
+		return lazyStream(
+			model,
+			async (signal) => {
+				const provider = this.requireChatProvider(model);
+				const { requestModel, requestOptions } = await this.applyAuth(model, options, signal);
+				signal.throwIfAborted();
+				return provider.streamSimple(requestModel, transcript, requestOptions as SimpleStreamOptions);
+			},
+			options?.signal,
+			options?.timeoutMs,
+		);
 	}
 
 	async completeSimple(
@@ -1184,15 +1199,20 @@ class ModelsImpl implements MutableModels {
 		handle: DeferredHandle,
 		options?: ModelsDeferredFetchOptions,
 	): Promise<AssistantMessage> {
-		return lazyStream(model, async (signal) => {
-			const provider = this.requireChatProvider(model);
-			if (!provider.fetchDeferred) {
-				throw new ModelsError("provider", `Provider ${model.provider} does not support deferred responses`);
-			}
-			const { requestModel, requestOptions } = await this.applyAuth(model, options, signal);
-			signal.throwIfAborted();
-			return provider.fetchDeferred(requestModel, handle, requestOptions as DeferredFetchOptions);
-		}, options?.signal, options?.timeoutMs).result();
+		return lazyStream(
+			model,
+			async (signal) => {
+				const provider = this.requireChatProvider(model);
+				if (!provider.fetchDeferred) {
+					throw new ModelsError("provider", `Provider ${model.provider} does not support deferred responses`);
+				}
+				const { requestModel, requestOptions } = await this.applyAuth(model, options, signal);
+				signal.throwIfAborted();
+				return provider.fetchDeferred(requestModel, handle, requestOptions as DeferredFetchOptions);
+			},
+			options?.signal,
+			options?.timeoutMs,
+		).result();
 	}
 
 	async cancelDeferred(
@@ -1397,16 +1417,20 @@ export function createProvider<TApi extends Api = Api>(input: CreateProviderOpti
 
 	if (streams.some((entry) => entry.fetchDeferred !== undefined)) {
 		provider.fetchDeferred = (model, handle, options) =>
-			lazyStream(model, async () => {
-				const implementation = apiFor(model);
-				if (!implementation?.fetchDeferred) {
-					throw new ModelsError(
-						"provider",
-						`Provider ${input.id} does not support deferred responses for "${model.api}"`,
-					);
-				}
-				return implementation.fetchDeferred(model, handle, options);
-			}, options?.signal);
+			lazyStream(
+				model,
+				async () => {
+					const implementation = apiFor(model);
+					if (!implementation?.fetchDeferred) {
+						throw new ModelsError(
+							"provider",
+							`Provider ${input.id} does not support deferred responses for "${model.api}"`,
+						);
+					}
+					return implementation.fetchDeferred(model, handle, options);
+				},
+				options?.signal,
+			);
 	}
 	if (streams.some((entry) => entry.cancelDeferred !== undefined)) {
 		provider.cancelDeferred = async (model, handle, options) => {

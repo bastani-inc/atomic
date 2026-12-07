@@ -300,7 +300,8 @@ export function transportFailure(error: unknown, url: string | URL | undefined):
 	const host = hostOf(url);
 	if (host === undefined || !carriesVerificationError(error)) return error;
 	const message = error instanceof Error ? error.message : String(error);
-	const refusal = error instanceof TypeError ? new TypeError(message, { cause: error }) : new Error(message, { cause: error });
+	const refusal =
+		error instanceof TypeError ? new TypeError(message, { cause: error }) : new Error(message, { cause: error });
 	const proxy = proxyOfRefusal(error);
 	transportRefusals.set(refusal, proxy === undefined ? { host, proxy: false } : { host: proxy, proxy: true });
 	return refusal;
@@ -317,26 +318,26 @@ function requestUrl(input: Parameters<typeof globalThis.fetch>[0]): string | URL
  * ignores it. If the SDK reads unsuccessful bodies itself, optionally bound that read here too.
  * Successful response bodies remain untouched.
  */
-export function transportFetch(fetch: typeof globalThis.fetch | undefined, sdkReadsErrorBody = false): typeof globalThis.fetch {
-	return Object.assign(
-		async (input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
-			const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-			let pending: Promise<Response> | undefined;
-			try {
-				signal?.throwIfAborted();
-				pending = (fetch ?? globalThis.fetch)(input, init);
-				const response = await (signal ? raceWithAbortSignal(pending, signal) : pending);
-				return sdkReadsErrorBody ? boundProviderErrorResponse(response, signal) : response;
-			} catch (error) {
-				if (signal?.aborted && pending) {
-					// A late response from an uncooperative fetch no longer has a consumer.
-					void pending.then((response) => response.body?.cancel()).catch(() => {});
-				}
-				throw transportFailure(error, requestUrl(input));
+export function transportFetch(
+	fetch: typeof globalThis.fetch | undefined,
+	sdkReadsErrorBody = false,
+): typeof globalThis.fetch {
+	return Object.assign(async (input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
+		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+		let pending: Promise<Response> | undefined;
+		try {
+			signal?.throwIfAborted();
+			pending = (fetch ?? globalThis.fetch)(input, init);
+			const response = await (signal ? raceWithAbortSignal(pending, signal) : pending);
+			return sdkReadsErrorBody ? boundProviderErrorResponse(response, signal) : response;
+		} catch (error) {
+			if (signal?.aborted && pending) {
+				// A late response from an uncooperative fetch no longer has a consumer.
+				void pending.then((response) => response.body?.cancel()).catch(() => {});
 			}
-		},
-		fetch ?? globalThis.fetch,
-	);
+			throw transportFailure(error, requestUrl(input));
+		}
+	}, fetch ?? globalThis.fetch);
 }
 
 /**
@@ -365,7 +366,9 @@ export function findTlsCertificateRefusal(error: unknown): TlsCertificateRefusal
 		) {
 			// Bun's fetch names the code and the URL instead of a reason; the URL can carry credentials.
 			const reason = text.startsWith(code) || text.includes("://") ? "" : text;
-			refusal = origin.proxy ? { code, reason, host: origin.host, proxy: true } : { code, reason, host: origin.host };
+			refusal = origin.proxy
+				? { code, reason, host: origin.host, proxy: true }
+				: { code, reason, host: origin.host };
 		}
 		current = (current as { cause?: unknown }).cause;
 	}

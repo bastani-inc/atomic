@@ -150,7 +150,9 @@ export function appendSystemMessageUpdates(context: TranscriptContext): Transcri
 	const messages = context.messages;
 	const firstSystem = messages.findIndex(isSystemMessage);
 	const firstInput =
-		firstSystem === -1 ? -1 : messages.findIndex((message, index) => index > firstSystem && message.role !== "system");
+		firstSystem === -1
+			? -1
+			: messages.findIndex((message, index) => index > firstSystem && message.role !== "system");
 	const cut = firstInput === -1 ? messages.length : firstInput;
 	const folded = getCurrentSystemMessage(messages.slice(0, cut));
 	const tools = getCurrentTools(messages);

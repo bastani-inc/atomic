@@ -110,7 +110,8 @@ async function assertRejectedLoginMessage(
 			`the presented refresh token leaked: ${error.message}`,
 		);
 		assert.match(error.message, new RegExp(`run /login ${providerId} to sign in again`));
-		if (code !== undefined) assert.match(error.message, new RegExp(`^OAuth refresh failed for ${providerId}: ${code}`));
+		if (code !== undefined)
+			assert.match(error.message, new RegExp(`^OAuth refresh failed for ${providerId}: ${code}`));
 		return true;
 	});
 }
@@ -154,7 +155,11 @@ describe("built-in OAuth refreshers", () => {
 			oauth: openaiCodexOAuth,
 			status: 401,
 			body: {
-				error: { code, message: `Refresh token ${ECHOED_REFRESH_TOKEN} cannot be used`, type: "invalid_request_error" },
+				error: {
+					code,
+					message: `Refresh token ${ECHOED_REFRESH_TOKEN} cannot be used`,
+					type: "invalid_request_error",
+				},
 			},
 			code,
 		})),
@@ -202,8 +207,13 @@ describe("built-in OAuth refreshers", () => {
 	it.each(rejectedLogins)(
 		"tells the user to sign in again, without the token, on a $shape rejection",
 		async ({ providerId, oauth, stored, status, body, code }) => {
-			vi.stubGlobal("fetch", async () => Response.json({ ...body, refresh_token: ECHOED_REFRESH_TOKEN }, { status }));
-			const { models } = await modelsWithExpiredLogin(providerId, oauth, { refresh: ECHOED_REFRESH_TOKEN, ...stored });
+			vi.stubGlobal("fetch", async () =>
+				Response.json({ ...body, refresh_token: ECHOED_REFRESH_TOKEN }, { status }),
+			);
+			const { models } = await modelsWithExpiredLogin(providerId, oauth, {
+				refresh: ECHOED_REFRESH_TOKEN,
+				...stored,
+			});
 
 			await assertRejectedLoginMessage(models, providerId, code);
 		},

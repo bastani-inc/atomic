@@ -1,15 +1,18 @@
+import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { crc32 } from "node:zlib";
-import assert from "node:assert/strict";
 import { afterEach, describe, it, vi } from "vitest";
 import { stream as streamBedrock } from "../src/api/bedrock-converse-stream.ts";
 import { stream as streamGoogle } from "../src/api/google-generative-ai.ts";
 import { stream as streamVertex } from "../src/api/google-vertex.ts";
 import { getApiProvider, getApiProviders } from "../src/compat.ts";
 import type { AssistantMessage, AssistantMessageEventStream, KnownApi, Model, StreamOptions } from "../src/types.ts";
-import { isStreamDeadlineFailure, STREAM_DEADLINE_DIAGNOSTIC } from "../src/utils/stream-deadline-failure/diagnostic.ts";
+import {
+	isStreamDeadlineFailure,
+	STREAM_DEADLINE_DIAGNOSTIC,
+} from "../src/utils/stream-deadline-failure/diagnostic.ts";
 import { normalizeContext } from "../src/utils/transcript.ts";
 
 /**
@@ -308,15 +311,18 @@ describe("response header timeout (#6790)", () => {
 			const provider = getApiProvider(api);
 			assert.ok(provider);
 			const baseUrl = "https://unresponsive.test";
-			const result = provider.stream(stallCase.model(baseUrl), context, {
-				...stallCase.options(baseUrl),
-				timeoutMs: 25,
-				maxRetries: 0,
-				fetch: () => {
-					dispatched.resolve();
-					return stalled.promise;
-				},
-			}).result().then((message) => messages.push(message));
+			const result = provider
+				.stream(stallCase.model(baseUrl), context, {
+					...stallCase.options(baseUrl),
+					timeoutMs: 25,
+					maxRetries: 0,
+					fetch: () => {
+						dispatched.resolve();
+						return stalled.promise;
+					},
+				})
+				.result()
+				.then((message) => messages.push(message));
 			try {
 				await dispatched.promise;
 				await vi.advanceTimersByTimeAsync(25);
@@ -372,17 +378,31 @@ describe("provider error response body timeout (#6790)", () => {
 					const messages: AssistantMessage[] = [];
 					let body: ReadableStreamDefaultController<Uint8Array> | undefined;
 					let cancelled = false;
-					const result = provider.stream(stallCase.model(baseUrl), context, {
-						...stallCase.options(baseUrl),
-						timeoutMs: 25,
-						maxRetries: 0,
-						signal: controller.signal,
-						fetch: async () => new Response(new ReadableStream<Uint8Array>({
-							start: (stream) => { body = stream; },
-							pull: () => reading.resolve(),
-							cancel: () => { cancelled = true; },
-						}, { highWaterMark: 0 }), { status: 503 }),
-					}).result().then((message) => messages.push(message));
+					const result = provider
+						.stream(stallCase.model(baseUrl), context, {
+							...stallCase.options(baseUrl),
+							timeoutMs: 25,
+							maxRetries: 0,
+							signal: controller.signal,
+							fetch: async () =>
+								new Response(
+									new ReadableStream<Uint8Array>(
+										{
+											start: (stream) => {
+												body = stream;
+											},
+											pull: () => reading.resolve(),
+											cancel: () => {
+												cancelled = true;
+											},
+										},
+										{ highWaterMark: 0 },
+									),
+									{ status: 503 },
+								),
+						})
+						.result()
+						.then((message) => messages.push(message));
 					try {
 						await reading.promise;
 						if (endBy === "Esc") controller.abort();

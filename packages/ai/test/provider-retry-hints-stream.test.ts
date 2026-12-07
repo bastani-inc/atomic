@@ -210,10 +210,11 @@ test("a Responses stream reporting a spend limit is not retried by the assistant
 		sequence_number: 0,
 		response: { status: "failed", error: { code: "project_spend_limit_exceeded", message: "429 Request rejected" } },
 	};
-	const fetch = vi.fn(async () =>
-		new Response(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`, {
-			headers: { "content-type": "text/event-stream" },
-		}),
+	const fetch = vi.fn(
+		async () =>
+			new Response(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`, {
+				headers: { "content-type": "text/event-stream" },
+			}),
 	);
 	const result = await retryAssistantCall(
 		() => streamOpenAIResponses(responsesModel, context, { apiKey: "k", maxRetries: 0, fetch }).result(),
@@ -257,35 +258,38 @@ const responsesAdviceCases: {
 	{ name: "response.error.retryAfterMs in the event", error: { retryAfterMs: 1_000 }, headers: {}, hint: 1_000 },
 ];
 
-test.each(responsesAdviceCases)("a failed Responses stream reports its provider advice from the $name (#7012)", async ({ error, headers, hint }) => {
-	const fetch = failedResponsesStream({ message: "Rate limit reached.", ...error }, headers);
-	const initialFailures: (number | undefined)[] = [];
-	const onRetryScheduled = vi.fn();
-	const result = await retryAssistantCall(
-		async () => {
-			const failure = await streamOpenAIResponses(responsesModel, context, {
-				apiKey: "k",
-				maxRetries: 0,
-				maxRetryDelayMs: 100,
-				fetch,
-			}).result();
-			initialFailures.push(failure.retryAfterMs);
-			return failure;
-		},
-		{ enabled: true, maxRetries: 1, baseDelayMs: 10, maxRetryDelayMs: 100 },
-		undefined,
-		{ onRetryScheduled },
-	);
-	assert.equal(result.stopReason, "error");
-	assert.equal(initialFailures[0], hint);
-	if (hint === undefined) {
-		assert.equal(onRetryScheduled.mock.calls.length, 1);
-		return;
-	}
-	assert.deepEqual(initialFailures, [hint]);
-	assert.equal(fetch.mock.calls.length, 1);
-	assert.equal(onRetryScheduled.mock.calls.length, 0);
-});
+test.each(responsesAdviceCases)(
+	"a failed Responses stream reports its provider advice from the $name (#7012)",
+	async ({ error, headers, hint }) => {
+		const fetch = failedResponsesStream({ message: "Rate limit reached.", ...error }, headers);
+		const initialFailures: (number | undefined)[] = [];
+		const onRetryScheduled = vi.fn();
+		const result = await retryAssistantCall(
+			async () => {
+				const failure = await streamOpenAIResponses(responsesModel, context, {
+					apiKey: "k",
+					maxRetries: 0,
+					maxRetryDelayMs: 100,
+					fetch,
+				}).result();
+				initialFailures.push(failure.retryAfterMs);
+				return failure;
+			},
+			{ enabled: true, maxRetries: 1, baseDelayMs: 10, maxRetryDelayMs: 100 },
+			undefined,
+			{ onRetryScheduled },
+		);
+		assert.equal(result.stopReason, "error");
+		assert.equal(initialFailures[0], hint);
+		if (hint === undefined) {
+			assert.equal(onRetryScheduled.mock.calls.length, 1);
+			return;
+		}
+		assert.deepEqual(initialFailures, [hint]);
+		assert.equal(fetch.mock.calls.length, 1);
+		assert.equal(onRetryScheduled.mock.calls.length, 0);
+	},
+);
 
 test("a failed Codex stream reports response.error.retry_after (#7012)", async () => {
 	const fetch = failedResponsesStream({ message: "Rate limit reached.", retry_after: 1 });

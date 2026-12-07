@@ -26,7 +26,11 @@ const url = new URL("https://api.openai.com/v1/decisions");
 const context: ClassifierContext = {
 	state: { text: "The order arrived." },
 	questions: {
-		order: { type: "choice", instructions: "Classify order status", criteria: { arrived: "Delivered", late: "Late" } },
+		order: {
+			type: "choice",
+			instructions: "Classify order status",
+			criteria: { arrived: "Delivered", late: "Late" },
+		},
 	},
 };
 
@@ -47,10 +51,13 @@ function classifierRejection(code: string, retryAfter: string) {
 		}
 		if (path === "/apply-template") return Response.json({ prompt: "Order status: " });
 		attempts++;
-		return Response.json({ error: { code, message: "Request rejected" } }, {
-			status: 429,
-			headers: { "Retry-After": retryAfter },
-		});
+		return Response.json(
+			{ error: { code, message: "Request rejected" } },
+			{
+				status: 429,
+				headers: { "Retry-After": retryAfter },
+			},
+		);
 	};
 	return { fetch, attempts: () => attempts };
 }
@@ -66,15 +73,20 @@ describe.each(classifierApis)("%s retry advice", (api, classify) => {
 	it.each([
 		["0.001", 1, 3],
 		["360", 360_000, 1],
-	] as const)("retains Retry-After: %s after exhausting or skipping retries (#6783)", async (header, delay, attempts) => {
-		const rejected = classifierRejection("rate_limit_exceeded", header);
-		const result = await classify({ ...model, api }, context, {
-			apiKey: "secret", fetch: rejected.fetch, maxRetryDelayMs: 5,
-		});
-		assert.equal(result.stopReason, "error");
-		assert.equal(rejected.attempts(), attempts);
-		assert.equal(result.retryAfterMs, delay);
-	});
+	] as const)(
+		"retains Retry-After: %s after exhausting or skipping retries (#6783)",
+		async (header, delay, attempts) => {
+			const rejected = classifierRejection("rate_limit_exceeded", header);
+			const result = await classify({ ...model, api }, context, {
+				apiKey: "secret",
+				fetch: rejected.fetch,
+				maxRetryDelayMs: 5,
+			});
+			assert.equal(result.stopReason, "error");
+			assert.equal(rejected.attempts(), attempts);
+			assert.equal(result.retryAfterMs, delay);
+		},
+	);
 });
 
 describe("postClassifierRequest transport retries", () => {

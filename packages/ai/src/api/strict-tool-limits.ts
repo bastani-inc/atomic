@@ -76,7 +76,10 @@ export function recordsStrictToolLimits(messages: readonly { role: string }[]): 
  * definitions, and so the prompt cache, unchanged. A transcript record is remembered for the session like a rejection.
  * Pass the transcript before its system messages are folded: folding keeps only the prompt and tools.
  */
-export function strictToolLimitsExceeded(sessionId: string | undefined, messages: readonly { role: string }[]): boolean {
+export function strictToolLimitsExceeded(
+	sessionId: string | undefined,
+	messages: readonly { role: string }[],
+): boolean {
 	if (hasExceededStrictToolLimits(sessionId)) return true;
 	const recorded = recordsStrictToolLimits(messages);
 	if (recorded) markStrictToolLimitsExceeded(sessionId);

@@ -178,7 +178,9 @@ describe("google-vertex api key resolution", () => {
 		await stream.result();
 
 		expect(googleGenAiMock.constructorCalls).toHaveLength(1);
-		const { fetch, ...rest } = googleGenAiMock.constructorCalls[0]?.httpOptions as { fetch: FetchFunction };
+		const httpOptions = googleGenAiMock.constructorCalls[0]?.httpOptions;
+		assert.ok(httpOptions !== undefined);
+		const { fetch, ...rest } = httpOptions as { fetch: FetchFunction };
 		expect(rest).toEqual({ headers: { "User-Agent": PI_USER_AGENT } });
 		assert.deepEqual(await globalFetchCalls(fetch), ["https://vertex.test/v1"]);
 	});
@@ -193,7 +195,9 @@ describe("google-vertex api key resolution", () => {
 		await stream.result();
 
 		expect(googleGenAiMock.constructorCalls).toHaveLength(1);
-		const { fetch, ...rest } = googleGenAiMock.constructorCalls[0]?.httpOptions as { fetch: FetchFunction };
+		const httpOptions = googleGenAiMock.constructorCalls[0]?.httpOptions;
+		assert.ok(httpOptions !== undefined);
+		const { fetch, ...rest } = httpOptions as { fetch: FetchFunction };
 		expect(rest).toEqual({ headers: { "User-Agent": "custom-agent" } });
 		assert.deepEqual(await globalFetchCalls(fetch), ["https://vertex.test/v1"]);
 	});
@@ -213,7 +217,9 @@ describe("google-vertex api key resolution", () => {
 		await stream.result();
 
 		assert.equal(googleGenAiMock.constructorCalls.length, 1);
-		const { fetch, ...rest } = googleGenAiMock.constructorCalls[0]?.httpOptions as { fetch: FetchFunction };
+		const httpOptions = googleGenAiMock.constructorCalls[0]?.httpOptions;
+		assert.ok(httpOptions !== undefined);
+		const { fetch, ...rest } = httpOptions as { fetch: FetchFunction };
 		assert.deepEqual(rest, { headers: { "User-Agent": PI_USER_AGENT } });
 		const before = customCalls.length;
 		await fetch("https://vertex.test/v1");
@@ -229,7 +235,9 @@ describe("google-vertex api key resolution", () => {
 			await streamGoogleVertex(model, context).result();
 
 			assert.equal(googleGenAiMock.constructorCalls.length, 1);
-			const { fetch, ...rest } = googleGenAiMock.constructorCalls[0]?.httpOptions as { fetch: FetchFunction };
+			const httpOptions = googleGenAiMock.constructorCalls[0]?.httpOptions;
+			assert.ok(httpOptions !== undefined);
+			const { fetch, ...rest } = httpOptions as { fetch: FetchFunction };
 			assert.deepEqual(rest, { headers: { "User-Agent": PI_USER_AGENT } });
 			assert.deepEqual(await globalFetchCalls(fetch), ["https://vertex.test/v1"]);
 		} finally {

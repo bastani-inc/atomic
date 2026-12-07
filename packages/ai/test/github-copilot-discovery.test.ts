@@ -635,7 +635,9 @@ describe("refreshGitHubCopilotAccountModelLists", () => {
 		assert.equal(requests[0]?.url, "https://api.githubcopilot.com/models");
 		assert.equal(requests[0]?.headers.get("Authorization"), "Bearer github-token");
 		assert.equal(updates.length, 1);
-		assert.deepEqual((updates[0]?.(key) as ApiKeyCredential).fastModelIds, [
+		const update = updates[0];
+		assert.ok(update !== undefined);
+		assert.deepEqual((update(key) as ApiKeyCredential).fastModelIds, [
 			"example-static-model-fast",
 			"example-model-fast",
 		]);

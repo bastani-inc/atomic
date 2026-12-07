@@ -113,17 +113,27 @@ export function lazyApi(load: () => Promise<ProviderStreams>, capabilities?: Laz
 
 	const api: ProviderStreams = {
 		stream: (model, context, options) =>
-			lazyStream(model, async (signal) => {
-				const implementation = await loadOnce();
-				signal.throwIfAborted();
-				return implementation.stream(model, context, options);
-			}, options?.signal, options?.timeoutMs),
+			lazyStream(
+				model,
+				async (signal) => {
+					const implementation = await loadOnce();
+					signal.throwIfAborted();
+					return implementation.stream(model, context, options);
+				},
+				options?.signal,
+				options?.timeoutMs,
+			),
 		streamSimple: (model, context, options) =>
-			lazyStream(model, async (signal) => {
-				const implementation = await loadOnce();
-				signal.throwIfAborted();
-				return implementation.streamSimple(model, context, options);
-			}, options?.signal, options?.timeoutMs),
+			lazyStream(
+				model,
+				async (signal) => {
+					const implementation = await loadOnce();
+					signal.throwIfAborted();
+					return implementation.streamSimple(model, context, options);
+				},
+				options?.signal,
+				options?.timeoutMs,
+			),
 	};
 
 	if (capabilities?.fetchDeferred) {

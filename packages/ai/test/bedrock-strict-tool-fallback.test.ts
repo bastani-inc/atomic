@@ -134,7 +134,10 @@ describe("Bedrock preferred strict tool fallback (earendil-works/pi#11416)", () 
 		assert.equal(payloadCalls, 2);
 		const [first, second] = bedrockMock.inputs;
 		assert.equal(first.toolConfig.tools[0].toolSpec.strict, true);
-		assert.notDeepEqual(first.toolConfig.tools[0].toolSpec.inputSchema.json, second.toolConfig.tools[0].toolSpec.inputSchema.json);
+		assert.notDeepEqual(
+			first.toolConfig.tools[0].toolSpec.inputSchema.json,
+			second.toolConfig.tools[0].toolSpec.inputSchema.json,
+		);
 		assert.equal(second.toolConfig.tools[0].toolSpec.strict, undefined);
 		assert.deepEqual(second.toolConfig.tools[0].toolSpec.inputSchema.json, {
 			type: "object",

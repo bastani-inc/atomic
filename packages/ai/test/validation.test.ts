@@ -256,9 +256,9 @@ describe("validateToolArguments", () => {
 			"not a url",
 		);
 		expect(() => validateToolArguments(tool, toolCall)).toThrow("Validation failed");
-		expect(
-			validateToolArguments(tool, { ...toolCall, arguments: { value: "https://example.com/a" } }),
-		).toEqual({ value: "https://example.com/a" });
+		expect(validateToolArguments(tool, { ...toolCall, arguments: { value: "https://example.com/a" } })).toEqual({
+			value: "https://example.com/a",
+		});
 	});
 
 	it("keeps validating TypeBox schemas with TypeBox, refinements included", () => {
@@ -266,7 +266,11 @@ describe("validateToolArguments", () => {
 			name: "echo",
 			description: "Echo tool",
 			parameters: Type.Object({
-				count: Type.Refine(Type.Number(), (value) => value > 0, () => "count must be positive"),
+				count: Type.Refine(
+					Type.Number(),
+					(value) => value > 0,
+					() => "count must be positive",
+				),
 			}),
 		};
 		const call = (count: JsonValue): ToolCall => ({
@@ -300,10 +304,14 @@ describe("validateToolArguments", () => {
 			arguments: args,
 		});
 
-		expect(() => validateToolArguments(tool, call({ action: "wait", id: "task-1-0-2", timeout: 120, cwd: "/tmp" }))).toThrow(
+		expect(() =>
+			validateToolArguments(tool, call({ action: "wait", id: "task-1-0-2", timeout: 120, cwd: "/tmp" })),
+		).toThrow(
 			'Validation failed for tool "bash":\n  - root: unknown fields "timeout", "cwd"; allowed fields: action, id, wait\n\nReceived arguments:',
 		);
-		expect(() => validateToolArguments(tool, call({ action: "wait", wait: { kind: "foreground", budgetMs: 10 } }))).toThrow(
+		expect(() =>
+			validateToolArguments(tool, call({ action: "wait", wait: { kind: "foreground", budgetMs: 10 } })),
+		).toThrow(
 			'Validation failed for tool "bash":\n  - wait: unknown field "budgetMs"; allowed fields: kind\n\nReceived arguments:',
 		);
 		const env: Tool = {

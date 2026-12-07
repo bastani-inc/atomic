@@ -215,8 +215,7 @@ async function refreshXaiToken(refreshToken: string, signal: AbortSignal): Promi
 		const rejection = {
 			status: response.status,
 			code: typeof response.body.error === "string" ? response.body.error : undefined,
-			description:
-				typeof response.body.error_description === "string" ? response.body.error_description : undefined,
+			description: typeof response.body.error_description === "string" ? response.body.error_description : undefined,
 		};
 		if (isPermanentRefreshRejection(rejection)) {
 			throw new OAuthRefreshRejectedError(`xAI OAuth token refresh failed (HTTP ${response.status})`, rejection, [

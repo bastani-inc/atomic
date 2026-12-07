@@ -51,11 +51,16 @@ export function withResponseTimeout<T>(
 }
 
 /** Fetch override used by SDKs that don't offer a headers-only timeout. */
-export function fetchWithResponseTimeout(fetch: typeof globalThis.fetch | undefined, timeoutMs?: number): typeof globalThis.fetch {
+export function fetchWithResponseTimeout(
+	fetch: typeof globalThis.fetch | undefined,
+	timeoutMs?: number,
+): typeof globalThis.fetch {
 	return Object.assign(async (input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
 		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
 		const startedAt = performance.now();
-		const response = await withResponseTimeout(timeoutMs, signal, (signal) => (fetch ?? globalThis.fetch)(input, { ...init, signal }));
+		const response = await withResponseTimeout(timeoutMs, signal, (signal) =>
+			(fetch ?? globalThis.fetch)(input, { ...init, signal }),
+		);
 		return boundProviderErrorResponse(response, signal, remainingRequestTimeoutMs(startedAt, timeoutMs));
 	}, fetch ?? globalThis.fetch);
 }
@@ -69,15 +74,20 @@ export async function readBoundedErrorBody(
 	const reader = response.clone().body?.getReader();
 	if (!reader) return "";
 	try {
-		return await withProviderTimeout(Math.min(timeoutMs, ERROR_BODY_WAIT_MS), signal, async () => {
-			const decoder = new TextDecoder();
-			let text = "";
-			for (;;) {
-				const chunk = await reader.read();
-				if (chunk.done) return text + decoder.decode();
-				text += decoder.decode(chunk.value, { stream: true });
-			}
-		}, "Provider HTTP error body");
+		return await withProviderTimeout(
+			Math.min(timeoutMs, ERROR_BODY_WAIT_MS),
+			signal,
+			async () => {
+				const decoder = new TextDecoder();
+				let text = "";
+				for (;;) {
+					const chunk = await reader.read();
+					if (chunk.done) return text + decoder.decode();
+					text += decoder.decode(chunk.value, { stream: true });
+				}
+			},
+			"Provider HTTP error body",
+		);
 	} catch (error) {
 		if (!signal?.aborted && !(error instanceof ProviderWaitTimeoutError)) throw error;
 		// Both branches need cancelling. Neither cancellation is allowed to hold up the request.
@@ -94,7 +104,11 @@ const unreadErrorBodies = new WeakSet<object>();
 
 /** `response` without its error body, dropped unread; {@link hasUnreadErrorBody} recognizes it by its headers. */
 export function responseWithoutBody(response: Response): Response {
-	const unread = new Response(null, { status: response.status, statusText: response.statusText, headers: response.headers });
+	const unread = new Response(null, {
+		status: response.status,
+		statusText: response.statusText,
+		headers: response.headers,
+	});
 	unreadErrorBodies.add(unread.headers);
 	return unread;
 }
@@ -108,7 +122,11 @@ export function hasUnreadErrorBody(headers: unknown): boolean {
 }
 
 /** A slow error body must not hide the response status or Retry-After from the SDK. */
-export async function boundProviderErrorResponse(response: Response, signal?: AbortSignal, timeoutMs?: number): Promise<Response> {
+export async function boundProviderErrorResponse(
+	response: Response,
+	signal?: AbortSignal,
+	timeoutMs?: number,
+): Promise<Response> {
 	if (response.ok || !response.body) return response;
 	const body = await readBoundedErrorBody(response, signal, timeoutMs).catch(() => "");
 	return body === undefined ? responseWithoutBody(response) : response;

@@ -26,17 +26,19 @@ import {
 	formatProviderError,
 	normalizeProviderError,
 } from "../utils/error-body.ts";
-import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
-import { recordTlsCertificateRefusal, transportFetch } from "../utils/tls-certificate.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { providerHeadersToRecord } from "../utils/headers.ts";
 import { type ClientIdentity, getIdentityHeaders } from "../utils/identity.ts";
-import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
+import { ProviderRetryTransport } from "../utils/provider-retry.ts";
 import { withBoundedProviderHooks } from "../utils/provider-stream-hooks.ts";
 import { fetchWithResponseTimeout } from "../utils/provider-waits/timeout.ts";
 import { getProviderRetryAfterMs } from "../utils/retry-hints.ts";
+import { RetryDeadlineError } from "../utils/retry-sleep.ts";
+import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 import { createStreamDeadline } from "../utils/stream-deadline.ts";
+import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
 import { getSystemMessageText } from "../utils/text.ts";
+import { recordTlsCertificateRefusal, transportFetch } from "../utils/tls-certificate.ts";
 import { appendSystemMessageUpdates, getCurrentTools, getInitialSystemMessage } from "../utils/transcript.ts";
 import type { GoogleApiThinkingLevel, ResolvedGoogleThinkingLevel } from "./google-shared.ts";
 import {
@@ -44,12 +46,12 @@ import {
 	convertMessages,
 	convertTools,
 	getDisabledGoogleThinkingConfig,
+	googleErrorStatus,
 	isThinkingPart,
 	recordGoogleThinkingOffFallback,
 	resolveGoogleFunctionCallingMode,
 	resolveGoogleThinkingLevel,
 	retainThoughtSignature,
-	googleErrorStatus,
 	retryGoogleRequest,
 	supportsGoogleStrictToolSampling,
 	toGoogleSdkThinkingLevel,
@@ -57,8 +59,6 @@ import {
 	trackGoogleErrorHeaders,
 	usesGoogleThinkingLevel,
 } from "./google-shared.ts";
-import { ProviderRetryTransport } from "../utils/provider-retry.ts";
-import { RetryDeadlineError } from "../utils/retry-sleep.ts";
 import { buildBaseOptions } from "./simple-options.ts";
 
 export interface GoogleOptions extends StreamOptions {
@@ -110,7 +110,9 @@ export const stream: StreamFunction<"google-generative-ai", GoogleOptions> = (
 				throw new Error(`No API key for provider: ${model.provider}`);
 			}
 			const retryTransport = ProviderRetryTransport.for(options);
-			const http = trackGoogleErrorHeaders(fetchWithResponseTimeout(retryTransport?.fetch ?? options?.fetch, options?.timeoutMs));
+			const http = trackGoogleErrorHeaders(
+				fetchWithResponseTimeout(retryTransport?.fetch ?? options?.fetch, options?.timeoutMs),
+			);
 			const client = createClient(model, apiKey, options?.headers, options?.identity, http.fetch);
 			recordGoogleThinkingOffFallback(model, options, output, (level) =>
 				getGoogleBudget(model, level, options?.thinkingBudgets),

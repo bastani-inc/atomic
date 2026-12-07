@@ -141,7 +141,10 @@ interface AnthropicWireBlock {
 
 function anthropicReply(): Response {
 	const events = [
-		{ type: "message_start", message: { id: "msg_1", model: "claude-test", usage: { input_tokens: 1, output_tokens: 0 } } },
+		{
+			type: "message_start",
+			message: { id: "msg_1", model: "claude-test", usage: { input_tokens: 1, output_tokens: 0 } },
+		},
 		{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
 		{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "done" } },
 		{ type: "content_block_stop", index: 0 },
@@ -295,7 +298,7 @@ test("a Gemini request built from history holding an SVG carries a placeholder i
 
 	const wire = JSON.stringify(convertGoogleMessages(model, historyWithSvg(model)));
 
-	assert.ok(!wire.includes("image/svg+xml\""), wire);
+	assert.ok(!wire.includes('image/svg+xml"'), wire);
 	assert.ok(!wire.includes(SVG_BASE64), wire);
 	assert.equal(wire.split(JSON.stringify(SVG_PLACEHOLDER).slice(1, -1)).length - 1, 2, wire);
 	assert.ok(wire.includes(PNG_BASE64), wire);

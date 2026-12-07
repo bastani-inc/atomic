@@ -83,7 +83,7 @@ function createGeneratorFixture(): ReturnType<typeof createFixture> {
 			"\tCOSTS,",
 			'} from "../src/utils/catalog-transform.js";',
 			'import type { Shape } from "../src/utils/shape.ts";',
-			"const output = `import values from \"./data/test-provider.json\" with { type: \"json\" };`;",
+			'const output = `import values from "./data/test-provider.json" with { type: "json" };`;',
 			"export const USED = [HELPER, COSTS, output] satisfies Shape[];",
 			"",
 		].join("\n"),
@@ -313,7 +313,10 @@ describe("generated model data validation", () => {
 
 		// A generated provider shard, the aggregator, and a template string that only looks like an import are not inputs.
 		writeFileSync(join(packageRoot, "src", "providers", "test-provider.models.ts"), "// regenerated\n");
-		writeFileSync(join(packageRoot, "src", "models.generated.ts"), `${readFileSync(join(packageRoot, "src", "models.generated.ts"), "utf8")}// regenerated\n`);
+		writeFileSync(
+			join(packageRoot, "src", "models.generated.ts"),
+			`${readFileSync(join(packageRoot, "src", "models.generated.ts"), "utf8")}// regenerated\n`,
+		);
 		writeFileSync(join(packageRoot, "src", "unrelated.ts"), "export const UNRELATED = 1;\n");
 		// A module reached only through `import type` cannot change the generated data.
 		writeFileSync(join(packageRoot, "src", "utils", "shape.ts"), "export type Shape = string;\n");

@@ -224,7 +224,10 @@ it("sends reasoning.effort for a subscription bearer token behind a custom base 
 	const { payload, message } = await runOpenAI([user("one"), first.message, user("two")], "low", options);
 
 	assert.equal(payload.reasoning?.effort, "low");
-	assert.equal(payload.input.some((item) => item.type === "configuration_update"), false);
+	assert.equal(
+		payload.input.some((item) => item.type === "configuration_update"),
+		false,
+	);
 	assert.equal(message.providerThinkingLevel, undefined);
 });
 

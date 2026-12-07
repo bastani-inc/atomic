@@ -350,9 +350,7 @@ describe("Anthropic raw SSE parsing", () => {
 		expect(result.usage.cost.input).toBeCloseTo(0.0003, 10);
 		expect(result.usage.cost.output).toBeCloseTo(0.0001, 10);
 	});
-});
 
-describe("Anthropic raw SSE parsing", () => {
 	it("records one redacted diagnostic using the serving model's dropped-thinking report", async () => {
 		const events = minimalAnthropicEvents.map((event) => ({ ...event }));
 		events[0].data = JSON.stringify({

@@ -14,7 +14,11 @@ if (typeof process !== "undefined" && (process.versions?.node || process.version
 }
 
 import { getAtomicEnvValue } from "../../utils/provider-env.ts";
-import { isPermanentRefreshRejection, OAuthRefreshRejectedError, parseOAuthErrorBody } from "../oauth-refresh-errors.ts";
+import {
+	isPermanentRefreshRejection,
+	OAuthRefreshRejectedError,
+	parseOAuthErrorBody,
+} from "../oauth-refresh-errors.ts";
 import type { LoginOptions, OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.js";
 import { startOAuthCallbackServer, waitForCallbackOrManualInput } from "./callback-server.ts";
 import { pollOAuthDeviceCodeFlow } from "./device-code.ts";

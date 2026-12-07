@@ -17,7 +17,6 @@ import {
 	requiredNumber,
 } from "./classifier-shared.ts";
 
-
 const LABEL = "OpenAI Decisions";
 
 const MAX_IMAGES = 128;
@@ -102,7 +101,11 @@ function choiceProbabilities(value: unknown, id: string, criteria: Record<string
 function parseAnswer(id: string, question: ClassifierQuestion, answer: Record<string, unknown>): ClassifierAnswer {
 	if (answer.type === "refusal") throw new Error(`${LABEL} refused to answer ${id}`);
 	if (question.type === "choice") {
-		if (answer.type !== "choice" || typeof answer.choice !== "string" || !Object.hasOwn(question.criteria, answer.choice)) {
+		if (
+			answer.type !== "choice" ||
+			typeof answer.choice !== "string" ||
+			!Object.hasOwn(question.criteria, answer.choice)
+		) {
 			throw new Error(`${LABEL} did not return a choice answer for ${id}`);
 		}
 		return {
@@ -115,7 +118,8 @@ function parseAnswer(id: string, question: ClassifierQuestion, answer: Record<st
 	if (question.type === "score") {
 		if (answer.type !== "score") throw new Error(`${LABEL} did not return a score answer for ${id}`);
 		const score = requiredNumber(LABEL, answer.score, `score for ${id}`);
-		if (score < 0 || score > question.criteria.length - 1) throw new Error(`${LABEL} returned invalid score for ${id}`);
+		if (score < 0 || score > question.criteria.length - 1)
+			throw new Error(`${LABEL} returned invalid score for ${id}`);
 		return {
 			type: "score",
 			score,
