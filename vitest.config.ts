@@ -82,6 +82,15 @@ const project = (
 	},
 });
 
+/**
+ * Unit files that write gigabytes to the disk. snapshot-base-image-check builds, cold-wakes and hashes an image of 1 GiB
+ * and 4 MiB. On NTFS the stand-in image is not sparse, so on Windows that test writes several GiB and flushes them, and
+ * holds the disk at its throughput limit for about 20 s. On the Windows unit shards of 12-06, the end-to-end snapshot
+ * tests that ran beside it, which flush their own images, ran several times slower and timed out at 30 s in 27 of 948
+ * runs, against 0 of 708 runs with it elsewhere. It runs after the rest of its shard, beside nothing else.
+ */
+const largeImageUnit = ["test/unit/snapshot-base-image-check.test.ts"];
+
 const uiGate = "test/integration/interactive-event-loop-guard.test.ts";
 /**
  * Integration files that pack, build or install packages: each keeps the runner's CPUs and disk busy for minutes.
@@ -115,7 +124,8 @@ export default defineConfig({
 		// Longest files first, and duration-balanced `--shard` when requested locally.
 		sequence: { sequencer: DurationSequencer },
 		projects: [
-			project("unit", "test/unit/**/*.test.ts"),
+			project("unit", "test/unit/**/*.test.ts", { exclude: largeImageUnit }),
+			project("unit-large-images", largeImageUnit, { groupOrder: 1 }),
 			project("integration", "test/integration/**/*.test.ts", {
 				exclude: [uiGate, ...packingIntegration],
 			}),
