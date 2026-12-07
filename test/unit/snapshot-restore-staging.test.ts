@@ -565,6 +565,13 @@ describe("restore of a worktree that is already current", () => {
 			[{ ATOMIC_SNAPSHOTS_EXPECT: '{"digest":"d1"}' }, { explicit: true }, { explicit: true }],
 			[{ ATOMIC_SNAPSHOTS_EXPECT: "   " }, undefined, undefined],
 		];
+		// The record the host expects reaches the mount with the generation and chain it names, and only when there is one.
+		const mount = env.mock.controller.mount.bind(env.mock.controller);
+		let mounted: Record<string, unknown> = {};
+		env.mock.controller.mount = async (ctx) => {
+			mounted = { ...ctx };
+			await mount(ctx);
+		};
 		for (const [env2, expect, seen] of cases) {
 			env.mock.mounted.delete(mountB);
 			const current = await restoreSnapshot({
@@ -578,6 +585,9 @@ describe("restore of a worktree that is already current", () => {
 			assert.equal(current.status, "current");
 			assert.equal(env.mock.mounted.get(mountB), woke.imagePath);
 			assert.deepEqual(env.mock.expects.at(-1), seen);
+			const named = seen === undefined ? [undefined, undefined] : [1, CHAIN];
+			assert.deepEqual([mounted.generation, mounted.chain], named);
+			assert.equal("generation" in mounted || "chain" in mounted, seen !== undefined);
 		}
 	});
 
