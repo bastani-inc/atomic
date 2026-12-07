@@ -1499,8 +1499,11 @@ async function restoreSnapshotAttempt(
 					installedStamp !== undefined &&
 					backingFileUnchanged(installedStamp, await readBackingFileStamp(targetImagePath));
 				if (ownReplacement && installedStamp !== undefined) {
-					// Unmounting can flush writes into the image, so it counts as untouched only if it still is after.
-					await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat });
+					// Unmounting can flush writes into the image, so it counts as untouched only if it still is after. A
+					// virtual machine's disk is never detached on the way to a restore (see below).
+					if (attachedDisk === undefined) {
+						await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat });
+					}
 					ownReplacement = backingFileUnchanged(installedStamp, await readBackingFileStamp(targetImagePath));
 				}
 				if (ownReplacement) {
@@ -2044,12 +2047,17 @@ async function restoreSnapshotAttempt(
 				options.mountController === undefined &&
 				options.snapshots?.mountController === undefined &&
 				!config.mountHelper;
-			await controller.unmount({
-				imagePath: targetImagePath,
-				mountPoint,
-				format: localFormat,
-				signal: options.signal,
-			});
+			// A virtual machine's disk is never detached on the way to a restore: the helper detaches one only by its
+			// image ID, and the disk it holds there may be one a host still needs, such as the disk kept after a failed
+			// sleep. If the helper holds one, its attach-disk refuses below, and the restore puts the previous image back.
+			if (attachedDisk === undefined) {
+				await controller.unmount({
+					imagePath: targetImagePath,
+					mountPoint,
+					format: localFormat,
+					signal: options.signal,
+				});
+			}
 
 			// Post-unmount live re-check: unmounting flushes any mounted filesystem page-cache writes
 			// into the backing image, and a concurrent actor may have created or modified targetImagePath
@@ -2313,6 +2321,9 @@ async function restoreSnapshotAttempt(
 			let finalGeneration = headState.head.generation;
 			let skippedUnacknowledged: number | undefined;
 
+			// Whether this restore's own mount of the restored image went through. A mount helper that refused it may hold
+			// another owner's disk or worktree under the same image ID, so only a mount that went through is detached.
+			let mountedHere = false;
 			// Puts the previous image back, `false` when it can't be sure the restored image is still untouched (it
 			// stays, the previous image stays aside, and restore.json keeps naming both). A read-only check it left
 			// attached is named in the error the restore fails with.
@@ -2320,7 +2331,11 @@ async function restoreSnapshotAttempt(
 			const rollbackLocalSwap = async (): Promise<boolean> => {
 				const installedStamp = installedMarker.installedStamp!;
 				try {
-					await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat });
+					// A helper names what it detaches only by the image ID: after a refused attach, what it holds there isn't
+					// this restore's, and detaching it would throw away another owner's disk.
+					if (!usesMountHelper || mountedHere) {
+						await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat });
+					}
 				} catch {
 					return false;
 				}
@@ -2405,6 +2420,7 @@ async function restoreSnapshotAttempt(
 					...(expectPayload !== undefined ? { expect: expectPayload, generation: attachGeneration, chain } : {}),
 					signal: options.signal,
 				});
+				mountedHere = true;
 				// The restored generation's files, read before anything below waits on storage: a write that lands
 				// while a rollback publishes is not part of the generation, so it must not become the baseline.
 				// A helper's slot is the helper's: the host never walks it, so it keeps no listing of it.

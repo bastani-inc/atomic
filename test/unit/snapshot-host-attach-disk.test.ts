@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
 	initSnapshotWorktree,
+	isSnapshotError,
 	restoreSnapshotInternal,
 	saveSnapshot,
 	saveSnapshotInternal,
@@ -197,6 +198,53 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 		assert.equal(report.error?.code, "io");
 		assert.equal(report.error?.helperCode, "other-document");
 		assert.match(report.message, /The disk belongs to another document\./u);
+	});
+
+	test("a restore into a virtual machine's disk detaches nothing: one the helper still holds refuses it, and the image file stays as it was", async () => {
+		const vm = await vmHost();
+		// The disk a host kept after a failed sleep: the helper still holds it, and its image file has the machine's data.
+		const image = join(vm.images, "disk-1.img");
+		writeFileSync(image, "the kept disk");
+		vm.helper.refuse("attach-disk", "attached", "The disk is still attached.");
+		// The helper's `attached` maps to `busy`, which a restore throws for the caller to try again.
+		const refused = await restoreSnapshotInternal({
+			cwd: vm.sandbox.root,
+			chain: CHAIN,
+			imagePath: image,
+			attachDisk: true,
+			expect: RECORD,
+			expectGeneration: 1,
+			force: true,
+			...vm.host,
+		}).then(
+			() => assert.fail("the restore went ahead"),
+			(error: unknown) => error,
+		);
+		assert.ok(isSnapshotError(refused), String(refused));
+		assert.equal(refused.code, "busy");
+		assert.equal(refused.helperCode, "attached");
+		assert.deepEqual(vm.helper.ops, ["attach-disk"]);
+		assert.equal(readFileSync(image, "utf8"), "the kept disk");
+	});
+
+	test("a refused attach of a slot sends the helper no detach after it; the detach before the swap stays", async () => {
+		const vm = await vmHost();
+		vm.helper.refuse("attach", "attached", "The slot is still attached.");
+		const refused = await restoreSnapshotInternal({
+			cwd: vm.sandbox.root,
+			chain: CHAIN,
+			imagePath: join(vm.images, "disk-1.img"),
+			into: join(vm.slots, "disk-1.root"),
+			expect: RECORD,
+			expectGeneration: 1,
+			...vm.host,
+		}).then(
+			() => assert.fail("the restore went ahead"),
+			(error: unknown) => error,
+		);
+		assert.ok(isSnapshotError(refused), String(refused));
+		assert.equal(refused.helperCode, "attached");
+		assert.deepEqual(vm.helper.ops, ["detach", "attach"]);
 	});
 
 	test("a refusal of a save's checkpoint keeps the helper's own code, beside the code Atomic maps it to", async () => {

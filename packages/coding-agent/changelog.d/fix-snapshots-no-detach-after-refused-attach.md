@@ -1,0 +1,3 @@
+### Fixed
+
+- A restore through a mount helper no longer asks the helper to detach an image it didn't attach. After the helper refuses to attach the image (`attach` or `attach-disk`), the restore puts the previous image back and detaches nothing, and `host restore --attach-disk` no longer detaches the image before it replaces the file either. The helper detaches only by image ID, so either detach could throw away a disk or worktree the helper still held under that ID, such as a virtual machine's disk kept after a failed sleep. A restore into a slot still detaches the slot's image before it replaces it, and a restore still detaches what it attached itself when a later step fails.
