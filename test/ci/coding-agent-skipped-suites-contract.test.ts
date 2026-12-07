@@ -3,6 +3,7 @@ import { realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parse } from "@babel/parser";
+import { glob } from "tinyglobby";
 import { test } from "vitest";
 import { makeDirectorySync, makeTempDirectory, removeTempDirectory, writeTextSync } from "../helpers/runtime.js";
 import { readText } from "./workflow-text.js";
@@ -104,6 +105,23 @@ async function validateCodingAgentSkippedSuites(
 		barrelEntries.push(entry);
 	}
 
+	const barrelEntrySet = new Set(barrelEntries);
+	const nonBarrelExcludes = exclude.filter((entry) => !barrelEntrySet.has(entry));
+	const globOptions = (ignore: readonly string[]) => ({
+		cwd: packageRoot,
+		ignore: [...ignore],
+		dot: true,
+		expandDirectories: false,
+	});
+	const [collectedWithoutBarrels, collectedFiles] = await Promise.all([
+		glob([...include], globOptions(nonBarrelExcludes)).then(
+			(files) => new Set(files.map((file) => toPosix(relative(packageRoot, resolve(packageRoot, file))))),
+		),
+		glob([...include], globOptions(exclude)).then(
+			(files) => new Set(files.map((file) => toPosix(relative(packageRoot, resolve(packageRoot, file))))),
+		),
+	]);
+
 	for (const entry of barrelEntries) {
 		const barrelPath = resolve(packageRoot, entry);
 		if (!isContainedPath(testRoot, barrelPath)) {
@@ -117,6 +135,16 @@ async function validateCodingAgentSkippedSuites(
 		if (!isContainedPath(realTestRoot, realpathSync(barrelPath))) {
 			violations.push(`exclude entry escapes test/ through a link: ${entry}`);
 			continue;
+		}
+
+		const barrelRelFromPkg = toPosix(relative(packageRoot, barrelPath));
+		if (!collectedWithoutBarrels.has(barrelRelFromPkg)) {
+			violations.push(
+				`excluded barrel is not collected by the agent project even without skippedSuites: ${barrelRelFromPkg}`,
+			);
+		}
+		if (collectedFiles.has(barrelRelFromPkg)) {
+			violations.push(`excluded barrel is still collected by the agent project: ${barrelRelFromPkg}`);
 		}
 
 		const source = await readText(barrelPath);
@@ -173,6 +201,10 @@ async function validateCodingAgentSkippedSuites(
 			const targetRelFromPkg = toPosix(relative(packageRoot, targetPath));
 			if (excludedEntries.has(targetRelFromPkg)) {
 				violations.push(`${entry}: imported suite file is itself excluded: ${targetRelFromPkg}`);
+				continue;
+			}
+			if (!collectedFiles.has(targetRelFromPkg)) {
+				violations.push(`${entry}: imported suite file is not collected by the agent project: ${targetRelFromPkg}`);
 			}
 		}
 	}
@@ -214,6 +246,24 @@ test("coding-agent skippedSuites contract rejects stale, non-barrel, escaping, a
 		writeTextSync(join(testDir, "helper.ts"), "export const value = 1;\n");
 		writeTextSync(join(tempRoot, "outside.suite.ts"), "export {};\n");
 		writeTextSync(join(testDir, "escaping.test.ts"), 'import "../outside.suite.ts";\n');
+		const ignoredNodeModulesDir = join(testDir, "node_modules");
+		makeDirectorySync(ignoredNodeModulesDir, { recursive: true });
+		writeTextSync(
+			join(ignoredNodeModulesDir, "hidden.suite.ts"),
+			'import { test } from "vitest";\ntest("nm", () => {});\n',
+		);
+		writeTextSync(join(ignoredNodeModulesDir, "ignored-barrel.test.ts"), 'import "../part-01.suite.ts";\n');
+		writeTextSync(join(testDir, "node-modules-target.test.ts"), 'import "./node_modules/hidden.suite.ts";\n');
+		const ignoredScratchDir = join(testDir, ".tmp-test-suite-runner-real-case");
+		makeDirectorySync(ignoredScratchDir, { recursive: true });
+		writeTextSync(
+			join(ignoredScratchDir, "hidden.suite.ts"),
+			'import { test } from "vitest";\ntest("sc", () => {});\n',
+		);
+		writeTextSync(
+			join(testDir, "scratch-target.test.ts"),
+			'import "./.tmp-test-suite-runner-real-case/hidden.suite.ts";\n',
+		);
 
 		const baseInclude = ["test/**/*.test.ts", "test/**/*.spec.ts", SUITE_INCLUDE];
 		const baseExclude = [NODE_MODULES_EXCLUDE, SCRATCH_SUITES_EXCLUDE];
@@ -294,6 +344,21 @@ test("coding-agent skippedSuites contract rejects stale, non-barrel, escaping, a
 				label: "direct suite file excluded",
 				exclude: [...baseExclude, "test/part-01.suite.ts"],
 				match: /suite file must not be excluded directly: test\/part-01\.suite\.ts/u,
+			},
+			{
+				label: "barrel inside ignored node_modules directory",
+				exclude: [...baseExclude, "test/node_modules/ignored-barrel.test.ts"],
+				match: /not collected by the agent project even without skippedSuites: test\/node_modules\/ignored-barrel\.test\.ts/u,
+			},
+			{
+				label: "suite target under ignored node_modules directory",
+				exclude: [...baseExclude, "test/node-modules-target.test.ts"],
+				match: /imported suite file is not collected by the agent project: test\/node_modules\/hidden\.suite\.ts/u,
+			},
+			{
+				label: "suite target under ignored scratch directory",
+				exclude: [...baseExclude, "test/scratch-target.test.ts"],
+				match: /imported suite file is not collected by the agent project: test\/\.tmp-test-suite-runner-real-case\/hidden\.suite\.ts/u,
 			},
 		];
 
