@@ -1,5 +1,4 @@
 import {
-	currentWorktreeRootMappings,
 	type DetachedToolResult,
 	type ExtensionAPI,
 	type ExtensionContext,
@@ -289,9 +288,9 @@ export interface SubagentChildRecord {
 	readonly ownerGeneration?: string;
 	readonly wakeFailure?: SubagentChildWakeFailure;
 	/**
-	 * The restores of the session or run the child was launched in, which the child follows for every path its tools
-	 * resolve, also when it is woken outside that work. A wake adds those the owner recorded since, such as a worktree
-	 * restored on another machine. Absent when the launch had none.
+	 * The restores of the session the child was launched in, which Atomic before 0.11.0 recorded and the child's file
+	 * tools followed: a checkout the session no longer had, restored into a worktree elsewhere. A child no longer follows
+	 * them and new records hold none; a resume names each such worktree still on disk.
 	 */
 	readonly worktreeRootMappings?: readonly WorktreeRootMapping[];
 }
@@ -741,7 +740,6 @@ export function createSubagentChildRecordSink(
 	const owner = subagentChildOwner(ctx);
 	atomic = subagentChildOwnerWriter(atomic, ctx.sessionManager);
 	registerSubagentChildRecordReader(ctx.sessionManager);
-	const worktreeRootMappings = currentWorktreeRootMappings();
 	let appended: Promise<boolean> = Promise.resolve(true);
 	return {
 		ownerSessionId: owner.sessionId,
@@ -750,7 +748,6 @@ export function createSubagentChildRecordSink(
 				version: 1,
 				childId: subagentChildId(input.runId, input.index),
 				owner,
-				...(worktreeRootMappings.length > 0 ? { worktreeRootMappings } : {}),
 				...input,
 			};
 			appended = appendInOrder(atomic, record);

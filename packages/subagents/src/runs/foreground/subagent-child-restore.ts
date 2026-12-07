@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp } from "node:fs/promises";
+import { type BigIntStats, close, constants, fstat, open } from "node:fs";
+import { lstat, mkdtemp, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { promisify } from "node:util";
 import {
 	type AgentTaskHost,
 	continueSessionWhereItWorked,
@@ -22,7 +24,6 @@ import {
 	savedProjectTrustAsync,
 	sessionResumeOptions,
 	type WorktreeRootMapping,
-	withWorktreeRootMappings,
 } from "@bastani/atomic";
 import { setLongTimeout } from "@bastani/atomic-timers";
 import type { ModelSingleResponse } from "../../../../coding-agent/src/core/tasks/contracts.js";
@@ -695,7 +696,7 @@ function launchIntercomGroup(record: SubagentChildRecord, ctx: ExtensionContext)
 	return record.inherited ? record.intercomGroup : (record.intercomGroup ?? inheritedIntercomGroup(ctx));
 }
 
-/** The restores recorded with the child's launch, leaving out anything a damaged record holds. */
+/** The restores an earlier version recorded with the child's launch, leaving out anything a damaged record holds. */
 function recordedWorktreeRootMappings(
 	record: Pick<SubagentChildRecord, "worktreeRootMappings">,
 ): WorktreeRootMapping[] {
@@ -710,6 +711,173 @@ function recordedWorktreeRootMappings(
 			typeof entry.tree === "string" &&
 			typeof entry.restoredAt === "string",
 	);
+}
+
+const UNSAFE_TERMINAL_CHARS_GLOBAL = /[\p{Cc}\u061c\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
+const POOL_WORKTREE_NAME = /^[0-9a-f]+-[0-9]+$/;
+
+function escapeUnsafeTerminalChars(text: string): string {
+	return text.replace(
+		UNSAFE_TERMINAL_CHARS_GLOBAL,
+		(character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
+	);
+}
+
+function singleLineQuoted(value: string): string {
+	return escapeUnsafeTerminalChars(JSON.stringify(value));
+}
+
+function pathKey(value: string): string {
+	return process.platform === "win32" ? value.toLowerCase() : value;
+}
+
+function sameDirectoryIdentity(a: BigIntStats, b: BigIntStats): boolean {
+	return (
+		a.isDirectory() &&
+		!a.isSymbolicLink() &&
+		b.isDirectory() &&
+		!b.isSymbolicLink() &&
+		a.dev === b.dev &&
+		a.ino === b.ino
+	);
+}
+
+const openDirectory = promisify(open);
+const closeDirectory = promisify(close);
+const statOpenDirectory = promisify(fstat) as (fd: number, options: { bigint: true }) => Promise<BigIntStats>;
+
+interface VerifiedWorktreePool {
+	readonly pool: string;
+	readonly realPool: string;
+	readonly snapshotsStat: BigIntStats;
+	readonly poolStat: BigIntStats;
+	release(): Promise<void>;
+}
+
+async function resolveVerifiedWorktreePool(
+	agentDir: string,
+	signal?: AbortSignal,
+): Promise<VerifiedWorktreePool | undefined> {
+	const snapshotsDir = resolve(agentDir, "worktree-snapshots");
+	const pool = join(snapshotsDir, "worktrees");
+	const snapshotsStat = await lstat(snapshotsDir, { bigint: true }).catch(() => undefined);
+	if (!snapshotsStat?.isDirectory() || snapshotsStat.isSymbolicLink() || signal?.aborted) return undefined;
+	const poolStat = await lstat(pool, { bigint: true }).catch(() => undefined);
+	if (!poolStat?.isDirectory() || poolStat.isSymbolicLink() || signal?.aborted) return undefined;
+	const realPool = await realpath(pool).catch(() => undefined);
+	if (realPool === undefined || signal?.aborted) return undefined;
+	if (pathKey(basename(realPool)) !== "worktrees" || pathKey(basename(dirname(realPool))) !== "worktree-snapshots") {
+		return undefined;
+	}
+	const realSnapshotsStat = await lstat(dirname(realPool), { bigint: true }).catch(() => undefined);
+	if (realSnapshotsStat === undefined || !sameDirectoryIdentity(snapshotsStat, realSnapshotsStat) || signal?.aborted) {
+		return undefined;
+	}
+	const realPoolStat = await lstat(realPool, { bigint: true }).catch(() => undefined);
+	if (realPoolStat === undefined || !sameDirectoryIdentity(poolStat, realPoolStat) || signal?.aborted) {
+		return undefined;
+	}
+	if (process.platform === "win32") {
+		return {
+			pool,
+			realPool,
+			snapshotsStat: realSnapshotsStat,
+			poolStat: realPoolStat,
+			release: () => Promise.resolve(),
+		};
+	}
+	const fd = await openDirectory(realPool, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW).catch(
+		() => undefined,
+	);
+	if (fd === undefined) return undefined;
+	const closeHeld = () => closeDirectory(fd).catch(() => undefined);
+	const heldStat = await statOpenDirectory(fd, { bigint: true }).catch(() => undefined);
+	if (heldStat === undefined || !sameDirectoryIdentity(realPoolStat, heldStat) || signal?.aborted) {
+		await closeHeld();
+		return undefined;
+	}
+	const confirmedPoolStat = await lstat(realPool, { bigint: true }).catch(() => undefined);
+	if (confirmedPoolStat === undefined || !sameDirectoryIdentity(heldStat, confirmedPoolStat) || signal?.aborted) {
+		await closeHeld();
+		return undefined;
+	}
+	let closing: Promise<void> | undefined;
+	return {
+		pool,
+		realPool,
+		snapshotsStat: realSnapshotsStat,
+		poolStat: heldStat,
+		release() {
+			closing ??= closeHeld();
+			return closing;
+		},
+	};
+}
+
+async function verifiedPoolStillMatches(verified: VerifiedWorktreePool, signal?: AbortSignal): Promise<boolean> {
+	if (signal?.aborted) return false;
+	const currentSnapshotsStat = await lstat(dirname(verified.realPool), { bigint: true }).catch(() => undefined);
+	if (
+		currentSnapshotsStat === undefined ||
+		!sameDirectoryIdentity(verified.snapshotsStat, currentSnapshotsStat) ||
+		signal?.aborted
+	) {
+		return false;
+	}
+	const currentPoolStat = await lstat(verified.realPool, { bigint: true }).catch(() => undefined);
+	return (
+		currentPoolStat !== undefined && sameDirectoryIdentity(verified.poolStat, currentPoolStat) && !signal?.aborted
+	);
+}
+
+/**
+ * Atomic before 0.11.0 restored a checkout a resumed session no longer had into a worktree of its own pool, and sent
+ * the session's file tools there but never its shell, also after the checkout was back. A child now continues where its
+ * records say it worked, as a resumed session does. Each such pool worktree its record names that is still on disk is
+ * named once in an informational warning, for whatever the child's file tools wrote there. Only a folder directly in
+ * this machine's verified canonical pool is looked at, and never through a link: a record names other paths too, which
+ * are not looked up.
+ */
+async function noticeEarlierRestores(
+	ctx: ExtensionContext,
+	record: SubagentChildRecord,
+	signal?: AbortSignal,
+): Promise<void> {
+	const restores = recordedWorktreeRootMappings(record);
+	if (restores.length === 0 || signal?.aborted) return;
+	const agentDir = ctx.getChildSessionOptions?.({})?.agentDir ?? getAgentDir();
+	const verified = await resolveVerifiedWorktreePool(agentDir, signal);
+	if (verified === undefined || signal?.aborted) {
+		await verified?.release();
+		return;
+	}
+	try {
+		const allowedParents = new Set<string>([pathKey(verified.pool), pathKey(verified.realPool)]);
+		const seen = new Set<string>();
+		const label = escapeUnsafeTerminalChars(childLabel(record, record.childId));
+		for (const restore of restores) {
+			if (signal?.aborted) return;
+			if (!isAbsolute(restore.to)) continue;
+			const resolved = resolve(restore.to);
+			const name = basename(resolved);
+			if (!allowedParents.has(pathKey(dirname(resolved))) || !POOL_WORKTREE_NAME.test(name) || seen.has(name))
+				continue;
+			seen.add(name);
+			if (!(await verifiedPoolStillMatches(verified, signal))) return;
+			const folder = join(verified.realPool, name);
+			const entryStat = await lstat(folder, { bigint: true }).catch(() => undefined);
+			if (!(await verifiedPoolStillMatches(verified, signal))) return;
+			if (!entryStat?.isDirectory() || entryStat.isSymbolicLink() || signal?.aborted) continue;
+			const fromText = singleLineQuoted(restore.from);
+			const folderText = singleLineQuoted(folder);
+			noticeForUser(
+				`atomic-subagents: an earlier Atomic version restored the checkout ${fromText} of ${label} into ${folderText}, and sent the subagent's file edits under that checkout there. It now edits the checkout itself; inspect anything it wrote before in ${folderText}.`,
+				"warning",
+			);
+		}
+	} finally {
+		await verified.release();
+	}
 }
 
 /**
@@ -1673,13 +1841,9 @@ export async function restoreSubagentChild(
 			);
 		}
 		if (signal?.aborted) throw new RestoreAbortedError();
-		// The child follows the restores of the session that owns it, after those it was launched in: a wake comes from
-		// outside any work, so neither is in scope here.
-		return withWorktreeRootMappings(
-			[],
-			() => relaunchChild(deps, ctx, record, hold, release, onReopened, resume, refuseRelaunch, onAdmitted),
-			recordedWorktreeRootMappings(record),
-		);
+		await noticeEarlierRestores(ctx, record, signal);
+		if (signal?.aborted) throw new RestoreAbortedError();
+		return relaunchChild(deps, ctx, record, hold, release, onReopened, resume, refuseRelaunch, onAdmitted);
 	})().then(
 		async (outcome) => {
 			previousIntercomId.resolve(undefined);

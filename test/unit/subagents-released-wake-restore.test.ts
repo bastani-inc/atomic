@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import type * as FsPromises from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import {
@@ -17,6 +18,7 @@ import { SessionManager } from "../../packages/coding-agent/src/core/session-man
 import { SessionSpillError } from "../../packages/coding-agent/src/core/storage/errors.js";
 import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
 import type { TaskId } from "../../packages/coding-agent/src/core/tasks/contracts.js";
+import { createWriteToolDefinition } from "../../packages/coding-agent/src/core/tools/write.js";
 import type { AgentConfig } from "../../packages/subagents/src/agents/agents.js";
 import { SUBAGENT_SUPERVISOR_AUTHORIZATION_EVENT } from "../../packages/subagents/src/intercom/supervisor-authorization.js";
 import {
@@ -124,6 +126,8 @@ interface Harness {
 	releasedWaits: readonly SubagentChildWaitingCall[];
 	/** When set, a woken run that is not stopped ends in an error, before it reports the results it saved. */
 	wokenFails?: true;
+	/** Work a woken run does in its own context before it ends, as its tools would. */
+	wokenWork?: (options: RunSyncOptions) => Promise<void>;
 	/** When set, a woken run that is not stopped is released again, waiting on these calls. */
 	wokenReleasedOn?: readonly SubagentChildWaitingCall[];
 	/** Every tool result a woken run saved into the child's transcript, in order. */
@@ -137,10 +141,48 @@ interface Harness {
 	waitForLatest(childId: string, accept: (record: SubagentChildRecord) => boolean): Promise<SubagentChildRecord>;
 }
 
+const fsHooks = vi.hoisted(() => ({
+	lstat: undefined as
+		| ((
+				target: Parameters<typeof FsPromises.lstat>[0],
+				options: Parameters<typeof FsPromises.lstat>[1],
+				actual: typeof FsPromises.lstat,
+		  ) => ReturnType<typeof FsPromises.lstat>)
+		| undefined,
+	realpath: undefined as
+		| ((
+				target: Parameters<typeof FsPromises.realpath>[0],
+				options: Parameters<typeof FsPromises.realpath>[1],
+				actual: typeof FsPromises.realpath,
+		  ) => ReturnType<typeof FsPromises.realpath>)
+		| undefined,
+}));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const actual = await importOriginal<typeof FsPromises>();
+	return {
+		...actual,
+		lstat: ((target: Parameters<typeof FsPromises.lstat>[0], options?: Parameters<typeof FsPromises.lstat>[1]) =>
+			fsHooks.lstat
+				? fsHooks.lstat(target, options, actual.lstat)
+				: actual.lstat(target, options)) as typeof FsPromises.lstat,
+		realpath: ((
+			target: Parameters<typeof FsPromises.realpath>[0],
+			options?: Parameters<typeof FsPromises.realpath>[1],
+		) =>
+			fsHooks.realpath
+				? fsHooks.realpath(target, options, actual.realpath)
+				: actual.realpath(target, options)) as typeof FsPromises.realpath,
+	};
+});
+
 const cleanups: Array<() => Promise<void> | void> = [];
 
 afterEach(async () => {
+	fsHooks.lstat = undefined;
+	fsHooks.realpath = undefined;
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+	vi.unstubAllEnvs();
 });
 
 function newHost(): AgentTaskHost {
@@ -264,6 +306,7 @@ function harness(options: { sessionManager?: SessionManager } = {}): Harness {
 	const runtime = async (...args: Parameters<typeof runSync>): Promise<SingleResult> => {
 		const [parentCwd, agents, agentName, task, options] = args;
 		runs.push({ task, options, scope: currentWorktreeRootMappings() });
+		if (task !== ORIGINAL_TASK) await state.wokenWork?.(options);
 		if (task !== ORIGINAL_TASK) {
 			const { resumeToolResults: results, skipTaskPrompt, ...rest } = options;
 			// As the real runner: a woken run's results are saved into its transcript only once nothing stopped it first, and
@@ -1336,36 +1379,115 @@ const restoreOf = (from: string, to: string): WorktreeRootMapping => ({
 	restoredAt: "2026-11-07T00:00:00.000Z",
 });
 
-test("a released child woken outside the work it was launched in still follows that work's restores (#4329)", async () => {
+/** What `work` tells the user through the host's warnings, in order. */
+async function userNotices(work: () => Promise<void>): Promise<string[]> {
+	const notices: string[] = [];
+	const registry = globalThis as { __atomicWarnDeprecation?: (message: string) => void };
+	const previous = registry.__atomicWarnDeprecation;
+	registry.__atomicWarnDeprecation = (message) => notices.push(message);
+	try {
+		await work();
+	} finally {
+		registry.__atomicWarnDeprecation = previous;
+	}
+	return notices;
+}
+
+const READ_FILE = "process.stdout.write(require('node:fs').readFileSync(process.argv[1], 'utf8'))";
+
+/** A worktree in the pool an earlier Atomic version restored checkouts into, under a fresh agent folder. */
+function earlierPoolWorktree(name = "0e2b9e19de72d07752cd4968-28", agentSubdir = "agent"): string {
+	const root = makeTempDirectory("subagent-wake-agent-");
+	cleanups.push(() => removeTempDirectory(root));
+	const agentDir = join(root, agentSubdir);
+	vi.stubEnv("ATOMIC_CODING_AGENT_DIR", agentDir);
+	const folder = join(agentDir, "worktree-snapshots", "worktrees", name);
+	mkdirSync(folder, { recursive: true });
+	return folder;
+}
+
+test("an edit a woken child makes after an earlier version restored its checkout elsewhere is what its shell reads, byte for byte", async () => {
 	const h = harness();
-	const launchRestore = restoreOf("/node-a/repo", join(h.cwd, "restored-for-the-launch"));
+	const record = await releasedChild(h, "wake-earlier-restore");
+	// Atomic before 0.11.0 recorded, with a child launched in a session it had restored elsewhere, a restore of the
+	// child's checkout into a worktree of its pool. That worktree is still on disk.
+	const restoredInto = earlierPoolWorktree();
+	await appendRecord(h, { ...record, worktreeRootMappings: [restoreOf(h.cwd, restoredInto)] });
+	const edited = join(h.cwd, "edit-after-resume.txt");
+	const bytes = "line one\nline two: ' \" é\n";
+	let read: string | undefined;
+	h.wokenWork = async (options) => {
+		// As the woken child's tools, in its run: its write tool, then its shell reading the same path.
+		const cwd = options.cwd ?? h.cwd;
+		const write = createWriteToolDefinition(cwd);
+		const toolContext = { cwd } as unknown as Parameters<typeof write.execute>[4];
+		await write.execute("w", { path: edited, content: bytes }, undefined, undefined, toolContext);
+		// Another process reads it at the path the model named, as the shell does: bash, or a plain process on Windows.
+		read =
+			process.platform === "win32"
+				? execFileSync(process.execPath, ["-e", READ_FILE, edited], { encoding: "utf8" })
+				: execFileSync("bash", ["-c", 'cat -- "$0"', edited], { encoding: "utf8" });
+	};
 
-	const record = await withWorktreeRootMappings([launchRestore], () => releasedChild(h, "wake-scope"));
+	const notices = await userNotices(async () => {
+		await restored(h, record.childId, MESSAGE_WAKE);
+	});
 
-	assert.deepEqual(record.worktreeRootMappings, [launchRestore]);
-	assert.deepEqual(
-		h.runs[0]?.scope,
-		[launchRestore],
-		"the original launch ran inside the restores it was launched in",
-	);
-	assert.deepEqual(currentWorktreeRootMappings(), [], "the test itself is outside any work");
-	await restored(h, record.childId, MESSAGE_WAKE);
-	assert.deepEqual(h.runs.at(-1)?.scope, [launchRestore]);
-	assert.deepEqual(h.latest(record.childId)?.worktreeRootMappings, [launchRestore], "a later wake keeps them too");
+	const canonicalRestoredInto = realpathSync(restoredInto);
+	assert.equal(read, bytes);
+	assert.equal(existsSync(join(restoredInto, "edit-after-resume.txt")), false, "nothing went to the earlier restore");
+	assert.equal(h.runs.at(-1)?.options.cwd, record.cwd, "the child continues where its record says it worked");
+	assert.deepEqual(h.runs.at(-1)?.scope, []);
+	assert.deepEqual(notices, [
+		`atomic-subagents: an earlier Atomic version restored the checkout ${JSON.stringify(h.cwd)} of Background subagent \`${record.intercomTarget}\` (worker) into ${JSON.stringify(canonicalRestoredInto)}, and sent the subagent's file edits under that checkout there. It now edits the checkout itself; inspect anything it wrote before in ${JSON.stringify(canonicalRestoredInto)}.`,
+	]);
 });
 
-test("a woken child follows only the well-formed restores its record holds (#4329)", async () => {
+test("a woken child whose record holds no restores is woken as before, with no notice", async () => {
 	const h = harness();
-	const valid = restoreOf("/node-a/repo", join(h.cwd, "restored-for-the-launch"));
-	const record = await withWorktreeRootMappings([valid], () => releasedChild(h, "wake-damaged"));
-	const { restoredAt: _a, ...withoutRestoredAt } = restoreOf("/a", "/b");
-	const { tree: _b, ...withoutTree } = restoreOf("/c", "/d");
-	const { snapshotId: _c, ...withoutSnapshot } = restoreOf("/e", "/f");
+	const record = await releasedChild(h, "wake-no-restore");
+	assert.equal("worktreeRootMappings" in record, false);
+
+	const notices = await userNotices(async () => {
+		await restored(h, record.childId, MESSAGE_WAKE);
+	});
+
+	assert.equal(h.runs.at(-1)?.options.cwd, record.cwd);
+	assert.deepEqual(h.runs.at(-1)?.scope, []);
+	assert.deepEqual(notices, []);
+});
+
+test("a woken child names only well-formed earlier restores into its machine's pool that are still there, once each and never through a link", async () => {
+	const h = harness();
+	const record = await releasedChild(h, "wake-damaged");
+	const kept = earlierPoolWorktree("d07f8c3f0a49dbc7a0e72d62-5");
+	const pool = dirname(kept);
+	const gone = join(pool, "d07f8c3f0a49dbc7a0e72d62-6");
+	const outsideRoot = makeTempDirectory("subagent-wake-outside-");
+	cleanups.push(() => removeTempDirectory(outsideRoot));
+	// A folder that exists but is not in the pool, and a link in the pool, are never looked at as earlier restores.
+	const outside = join(outsideRoot, "d07f8c3f0a49dbc7a0e72d62-8");
+	mkdirSync(outside, { recursive: true });
+	const linked = join(pool, "d07f8c3f0a49dbc7a0e72d62-7");
+	symlinkSync(outside, linked, "junction");
+	const unnamed = join(pool, "not-a-pool-name");
+	mkdirSync(unnamed);
+	const { restoredAt: _a, ...withoutRestoredAt } = restoreOf("/a", kept);
+	const { tree: _b, ...withoutTree } = restoreOf("/c", kept);
+	const { snapshotId: _c, ...withoutSnapshot } = restoreOf("/e", kept);
 	const { to: _d, ...withoutTo } = restoreOf("/g", "/h");
 	const damaged = [
-		valid,
+		restoreOf("/node-a/repo", kept),
+		restoreOf("/node-a/repo-duplicate", kept),
+		restoreOf("/node-a/repo-real-duplicate", realpathSync(kept)),
+		restoreOf("/node-a/relative", "d07f8c3f0a49dbc7a0e72d62-5"),
+		restoreOf("/node-a/unc", "\\\\example\\share\\d07f8c3f0a49dbc7a0e72d62-5"),
+		restoreOf("/node-a/gone", gone),
+		restoreOf("/node-a/outside", outside),
+		restoreOf("/node-a/linked", linked),
+		restoreOf("/node-a/unnamed", unnamed),
 		null,
-		{ ...restoreOf("/i", "/j"), from: 42 },
+		{ ...restoreOf("/i", kept), from: 42 },
 		withoutTo,
 		withoutSnapshot,
 		withoutTree,
@@ -1373,35 +1495,300 @@ test("a woken child follows only the well-formed restores its record holds (#432
 	] as unknown as SubagentChildRecord["worktreeRootMappings"];
 	await appendRecord(h, { ...record, worktreeRootMappings: damaged });
 
-	await restored(h, record.childId, MESSAGE_WAKE);
+	const notices = await userNotices(async () => {
+		await restored(h, record.childId, MESSAGE_WAKE);
+	});
 
-	assert.deepEqual(h.runs.at(-1)?.scope, [valid]);
+	const canonicalKept = realpathSync(kept);
+	assert.deepEqual(h.runs.at(-1)?.scope, []);
+	assert.equal(notices.length, 1, notices.join("\n"));
+	assert.ok(notices[0]?.includes(`restored the checkout "/node-a/repo" of`), notices[0]);
+	assert.ok(notices[0]?.includes(`into ${JSON.stringify(canonicalKept)},`), notices[0]);
+	assert.equal(notices[0]?.includes("git -C"), false, notices[0]);
 });
 
-test("a woken child whose record holds something other than a list of restores follows none (#4329)", async () => {
+test("a woken child skips earlier-restore notices when the worktree pool itself is a link", async () => {
 	const h = harness();
-	const record = await withWorktreeRootMappings([restoreOf("/node-a/repo", "/node-b/repo")], () =>
-		releasedChild(h, "wake-not-a-list"),
-	);
+	const record = await releasedChild(h, "wake-linked-pool");
+	const root = makeTempDirectory("subagent-wake-linked-pool-");
+	cleanups.push(() => removeTempDirectory(root));
+	const realTarget = join(root, "real-pool");
+	const entry = join(realTarget, "0e2b9e19de72d07752cd4968-28");
+	mkdirSync(entry, { recursive: true });
+	const agentDir = join(root, "agent");
+	const snapshotsDir = join(agentDir, "worktree-snapshots");
+	mkdirSync(snapshotsDir, { recursive: true });
+	const linkedPool = join(snapshotsDir, "worktrees");
+	symlinkSync(realTarget, linkedPool, "junction");
+	vi.stubEnv("ATOMIC_CODING_AGENT_DIR", agentDir);
+	await appendRecord(h, {
+		...record,
+		worktreeRootMappings: [restoreOf(h.cwd, join(linkedPool, "0e2b9e19de72d07752cd4968-28"))],
+	});
+
+	const notices = await userNotices(async () => {
+		await restored(h, record.childId, MESSAGE_WAKE);
+	});
+
+	assert.deepEqual(h.runs.at(-1)?.scope, []);
+	assert.deepEqual(notices, []);
+});
+
+test("an earlier-restore warning is purely informational and escapes control, line-separator, and bidi characters", async () => {
+	const unsafePattern = /[\p{Cc}\u061c\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
+	const h = harness();
+	const record = await releasedChild(h, "wake-escaped");
+	const folder = earlierPoolWorktree("0e2b9e19de72d07752cd4968-29", "agent\u202e it's \u2019dir");
+	await appendRecord(h, {
+		...record,
+		intercomTarget: `${record.intercomTarget}\u009b31m\n\u202e`,
+		worktreeRootMappings: [restoreOf("/repo\u001b[31m\u009b32m\u007f\u061c\u2028\u2029\u202e", folder)],
+	});
+
+	const notices = await userNotices(async () => {
+		await restored(h, record.childId, MESSAGE_WAKE);
+	});
+
+	assert.equal(notices.length, 1, notices.join("\n"));
+	const line = notices[0]!;
+	assert.equal(unsafePattern.test(line), false, line);
+	assert.ok(line.includes('"/repo\\u001b[31m\\u009b32m\\u007f\\u061c\\u2028\\u2029\\u202e"'), line);
+	assert.ok(line.includes("\\u009b31m\\u000a\\u202e"), line);
+	assert.ok(line.includes("agent\\u202e it's \u2019dir"), line);
+	assert.equal(line.includes("git -C"), false, line);
+	assert.equal(line.includes("git status"), false, line);
+});
+
+test("an earlier-restore check refuses an unresolved or swapped pool and probes only beneath the verified canonical parent", async () => {
+	const idA = 175_000_000_000_000_001n;
+	const idB = 175_000_000_000_000_002n;
+
+	// 1. Unresolved realpath(pool): must refuse without falling back to the unverified spelling or probing children.
+	{
+		const h = harness();
+		const record = await releasedChild(h, "wake-realpath-fails");
+		const kept = earlierPoolWorktree("0e2b9e19de72d07752cd4968-31");
+		const pool = dirname(kept);
+		const probed: string[] = [];
+		fsHooks.lstat = (target, options, actual) => {
+			probed.push(String(target));
+			return actual(target, options);
+		};
+		fsHooks.realpath = async (target, options, actual) => {
+			if (String(target) === pool) throw new Error("EIO");
+			return actual(target, options);
+		};
+		await appendRecord(h, { ...record, worktreeRootMappings: [restoreOf(h.cwd, kept)] });
+
+		const notices = await userNotices(async () => {
+			await restored(h, record.childId, MESSAGE_WAKE);
+		});
+
+		assert.deepEqual(notices, []);
+		assert.equal(
+			probed.some((path) => path.endsWith("0e2b9e19de72d07752cd4968-31")),
+			false,
+			probed.join("\n"),
+		);
+		fsHooks.lstat = undefined;
+		fsHooks.realpath = undefined;
+	}
+
+	// 2. Pool directory swapped across realpath with a 64-bit inode colliding as Number: must refuse and never probe children.
+	{
+		const h = harness();
+		const record = await releasedChild(h, "wake-pool-swapped");
+		const kept = earlierPoolWorktree("0e2b9e19de72d07752cd4968-32");
+		const pool = dirname(kept);
+		const realPool = realpathSync(pool);
+		const probed: string[] = [];
+		let poolCalls = 0;
+		fsHooks.lstat = async (target, options, actual) => {
+			const text = String(target);
+			probed.push(text);
+			const result = await actual(target, options);
+			if ((text === pool || text === realPool) && (options as { bigint?: boolean } | undefined)?.bigint === true) {
+				poolCalls += 1;
+				const ino = poolCalls === 1 ? idA : idB;
+				return new Proxy(result, {
+					get(obj, prop, receiver) {
+						if (prop === "ino") return ino;
+						const value = Reflect.get(obj, prop, receiver);
+						return typeof value === "function" ? value.bind(obj) : value;
+					},
+				});
+			}
+			return result;
+		};
+		await appendRecord(h, { ...record, worktreeRootMappings: [restoreOf(h.cwd, kept)] });
+
+		const notices = await userNotices(async () => {
+			await restored(h, record.childId, MESSAGE_WAKE);
+		});
+
+		assert.deepEqual(notices, []);
+		assert.equal(
+			probed.some((path) => path.endsWith("0e2b9e19de72d07752cd4968-32")),
+			false,
+			probed.join("\n"),
+		);
+		fsHooks.lstat = undefined;
+	}
+
+	// 3. When agentDir sits under a symlinked ancestor, matching a lexical record probes only beneath the verified canonical parent.
+	{
+		const h = harness();
+		const record = await releasedChild(h, "wake-canonical-parent");
+		const root = makeTempDirectory("subagent-wake-canonical-");
+		cleanups.push(() => removeTempDirectory(root));
+		const realAgent = join(root, "real-agent");
+		const name = "0e2b9e19de72d07752cd4968-33";
+		const realFolder = join(realAgent, "worktree-snapshots", "worktrees", name);
+		mkdirSync(realFolder, { recursive: true });
+		const aliasAgent = join(root, "alias-agent");
+		symlinkSync(realAgent, aliasAgent, "junction");
+		vi.stubEnv("ATOMIC_CODING_AGENT_DIR", aliasAgent);
+		const lexicalFolder = join(aliasAgent, "worktree-snapshots", "worktrees", name);
+		const canonicalFolder = realpathSync(realFolder);
+		const probed: string[] = [];
+		fsHooks.lstat = (target, options, actual) => {
+			probed.push(String(target));
+			return actual(target, options);
+		};
+		await appendRecord(h, { ...record, worktreeRootMappings: [restoreOf(h.cwd, lexicalFolder)] });
+
+		const notices = await userNotices(async () => {
+			await restored(h, record.childId, MESSAGE_WAKE);
+		});
+
+		assert.equal(notices.length, 1, notices.join("\n"));
+		assert.ok(notices[0]?.includes(`into ${JSON.stringify(canonicalFolder)},`), notices[0]);
+		assert.equal(probed.includes(lexicalFolder), false, probed.join("\n"));
+		assert.equal(probed.includes(canonicalFolder), true, probed.join("\n"));
+		fsHooks.lstat = undefined;
+	}
+
+	// 4. Pool replaced after initial verification and before probing the first child: child must never be probed.
+	{
+		const h = harness();
+		const record = await releasedChild(h, "wake-pre-probe-swap");
+		const kept = earlierPoolWorktree("0e2b9e19de72d07752cd4968-34");
+		const pool = dirname(kept);
+		const realPool = realpathSync(pool);
+		const initPoolLstats = process.platform === "win32" ? 2 : 3;
+		const probed: string[] = [];
+		let poolCalls = 0;
+		fsHooks.lstat = async (target, options, actual) => {
+			const text = String(target);
+			probed.push(text);
+			const result = await actual(target, options);
+			if ((text === pool || text === realPool) && (options as { bigint?: boolean } | undefined)?.bigint === true) {
+				poolCalls += 1;
+				if (poolCalls > initPoolLstats) {
+					return new Proxy(result, {
+						get(obj, prop, receiver) {
+							if (prop === "ino") return idB;
+							const value = Reflect.get(obj, prop, receiver);
+							return typeof value === "function" ? value.bind(obj) : value;
+						},
+					});
+				}
+			}
+			return result;
+		};
+		await appendRecord(h, { ...record, worktreeRootMappings: [restoreOf(h.cwd, kept)] });
+
+		const notices = await userNotices(async () => {
+			await restored(h, record.childId, MESSAGE_WAKE);
+		});
+
+		assert.deepEqual(notices, []);
+		assert.equal(
+			probed.some((path) => path.endsWith("0e2b9e19de72d07752cd4968-34")),
+			false,
+			probed.join("\n"),
+		);
+		fsHooks.lstat = undefined;
+	}
+
+	// 5. Pool replaced during a missing child's lstat: post-probe recheck must stop even on a miss and never probe later children.
+	{
+		const h = harness();
+		const record = await releasedChild(h, "wake-miss-swap");
+		const kept = earlierPoolWorktree("0e2b9e19de72d07752cd4968-36");
+		const pool = dirname(kept);
+		const realPool = realpathSync(pool);
+		const missing = join(pool, "0e2b9e19de72d07752cd4968-35");
+		const probed: string[] = [];
+		let sawMissingProbe = false;
+		fsHooks.lstat = async (target, options, actual) => {
+			const text = String(target);
+			probed.push(text);
+			if (text.endsWith("0e2b9e19de72d07752cd4968-35")) sawMissingProbe = true;
+			const result = await actual(target, options);
+			if (
+				sawMissingProbe &&
+				(text === pool || text === realPool) &&
+				(options as { bigint?: boolean } | undefined)?.bigint === true
+			) {
+				return new Proxy(result, {
+					get(obj, prop, receiver) {
+						if (prop === "ino") return idB;
+						const value = Reflect.get(obj, prop, receiver);
+						return typeof value === "function" ? value.bind(obj) : value;
+					},
+				});
+			}
+			return result;
+		};
+		await appendRecord(h, {
+			...record,
+			worktreeRootMappings: [restoreOf(h.cwd, missing), restoreOf(h.cwd, kept)],
+		});
+
+		const notices = await userNotices(async () => {
+			await restored(h, record.childId, MESSAGE_WAKE);
+		});
+
+		assert.deepEqual(notices, []);
+		assert.equal(
+			probed.some((path) => path.endsWith("0e2b9e19de72d07752cd4968-35")),
+			true,
+			probed.join("\n"),
+		);
+		assert.equal(
+			probed.some((path) => path.endsWith("0e2b9e19de72d07752cd4968-36")),
+			false,
+			probed.join("\n"),
+		);
+		fsHooks.lstat = undefined;
+	}
+});
+
+test("a woken child whose record holds something other than a list of restores is woken in place, with no notice", async () => {
+	const h = harness();
+	const record = await releasedChild(h, "wake-not-a-list");
 	await appendRecord(h, {
 		...record,
 		worktreeRootMappings: "oops" as unknown as SubagentChildRecord["worktreeRootMappings"],
 	});
 
-	await restored(h, record.childId, MESSAGE_WAKE);
+	const notices = await userNotices(async () => {
+		await restored(h, record.childId, MESSAGE_WAKE);
+	});
 
 	assert.deepEqual(h.runs.at(-1)?.scope, []);
+	assert.deepEqual(notices, []);
 });
 
-test("a child launched outside any restores records none, and one launched inside records exactly those (#4329)", async () => {
+test("a child launched inside restores runs inside them and records none of them", async () => {
 	const h = harness();
-	const plain = await releasedChild(h, "launch-plain");
-	assert.equal("worktreeRootMappings" in plain, false);
 	const restore = restoreOf("/node-a/repo", "/node-b/repo");
 
 	const scoped = await withWorktreeRootMappings([restore], () => releasedChild(h, "launch-scoped"));
 
-	assert.deepEqual(scoped.worktreeRootMappings, [restore]);
+	assert.deepEqual(h.runs[0]?.scope, [restore], "the launch itself ran inside the restores it was launched in");
+	assert.equal("worktreeRootMappings" in scoped, false);
 });
 
 test("a woken child whose agent is no longer defined is reported unrestorable, naming the agent (#4329)", async () => {
