@@ -496,7 +496,7 @@ Every codemode script runs under the following sandbox limits:
 **Cancellation in standalone binaries:** Stopping a script or hitting `timeout_ms` cancels execution promptly. In the standalone binary release, a single long-running native built-in operation (such as a catastrophic regular expression) finishes before the worker exits.
 </Note>
 
-## Troubleshooting
+## Troubleshoot codemode {#troubleshooting}
 
 Use the following checks when a codemode script fails before or during execution:
 
