@@ -1,0 +1,54 @@
+language js
+
+// Node 24.21 to 24.23 can abort the whole process when `readFileSync` decodes UTF-8 on its fast path and the read comes
+// back short, as when another process rewrites the file in place or the input is a pipe (nodejs/node#66341). Node takes
+// that path only for the encodings spelled "utf8" and "utf-8", given as the second argument or as the `encoding` of an
+// options object. Product code reads the bytes and decodes them instead: `readTextFileSync` in
+// packages/coding-agent/src (src/utils/read-text-file.ts), `readFileSync(path).toString("utf8")` elsewhere, keeping
+// any other read options in the call.
+//
+// The allowlist is a comment on the line above a read: `// biome-ignore lint/plugin/text-file-read: <reason>`. Its
+// reason must say why that read cannot come back short. Who writes a file is not reason enough, and a /proc file can
+// hand over its text in several reads. An allowance whose read is gone fails `biome check --error-on-warnings`.
+//
+// The check covers code under packages/ that Biome lints (biome.json), apart from test, examples and fixtures folders,
+// *.test files, and each package's own scripts folder (packages/<name>/scripts, build steps that do not ship). Paths
+// match with either separator. A call through a renamed import of readFileSync, or with an encoding held in a
+// variable, is not recognized.
+private pattern fast_path_encoding() {
+	or { `"utf8"`, `"utf-8"`, `'utf8'`, `'utf-8'` }
+}
+
+or {
+	`$read($path, $encoding)` where {
+		$read <: or { `readFileSync`, `$fs.readFileSync` },
+		$encoding <: fast_path_encoding()
+	},
+	`$read($path, { $options })` where {
+		$read <: or { `readFileSync`, `$fs.readFileSync` },
+		$options <: some or { `encoding: $encoding`, `"encoding": $encoding`, `'encoding': $encoding` },
+		$encoding <: fast_path_encoding()
+	}
+} as $call where {
+	$filename <: r".*packages[/\\].*",
+	not $filename <: or {
+		r".*[/\\]test[/\\].*",
+		r".*[/\\]examples[/\\].*",
+		r".*[/\\]fixtures[/\\].*",
+		r".*packages[/\\][^/\\]+[/\\]scripts[/\\].*",
+		r".*[.]test[.][cm]?[jt]s"
+	},
+	or {
+		and {
+			$filename <: r".*packages[/\\]coding-agent[/\\]src[/\\].*",
+			register_diagnostic(
+				span = $call,
+				message = "readFileSync decoding UTF-8 can abort the process when the read comes back short (Node 24.21 to 24.23, nodejs/node#66341). Use readTextFileSync from src/utils/read-text-file.ts, or, with other read options, readFileSync(path, options without encoding).toString('utf8'). A read that cannot come back short says why on the line above it: // biome-ignore lint/plugin/text-file-read: <reason>"
+			)
+		},
+		register_diagnostic(
+			span = $call,
+			message = "readFileSync decoding UTF-8 can abort the process when the read comes back short (Node 24.21 to 24.23, nodejs/node#66341). Read the bytes and decode them: readFileSync(path).toString('utf8'), keeping any other read options. A read that cannot come back short says why on the line above it: // biome-ignore lint/plugin/text-file-read: <reason>"
+		)
+	}
+}

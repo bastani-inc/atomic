@@ -225,7 +225,7 @@ export function hostIdentity(): string {
     let source = `host:${hostname()}`;
     if (process.platform === "linux") {
       try {
-        const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf-8").trim();
+        const boot = readFileSync("/proc/sys/kernel/random/boot_id").toString("utf8").trim();
         source = `linux:${boot}:${readlinkSync("/proc/self/ns/pid")}`;
       } catch {
       }
@@ -372,9 +372,9 @@ export function processStart(pid: number): string | undefined {
   if (process.platform === "win32" || process.platform === "darwin") return processCreationTimeOf(pid);
   if (process.platform !== "linux") return undefined;
   try {
-    const stat = readFileSync(`/proc/${pid}/stat`, "utf-8");
+    const stat = readFileSync(`/proc/${pid}/stat`).toString("utf8");
     const started = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
-    const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf-8").trim();
+    const boot = readFileSync("/proc/sys/kernel/random/boot_id").toString("utf8").trim();
     if (started === undefined || !/^\d+$/.test(started) || boot === "") return undefined;
     return `${boot}/${started}`;
   } catch {

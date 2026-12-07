@@ -4,8 +4,9 @@
  */
 
 import { execFile, spawnSync } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
+import { readTextFileSync } from "../utils/read-text-file.ts";
 import { removeAtomicCredentials } from "./atomic-credential-variables.ts";
 
 /**
@@ -51,7 +52,7 @@ async function linuxProcess(pid: number): Promise<ProcessRow | undefined> {
 /** {@link linuxProcess}, read at once, with the process's state. */
 function linuxProcessNow(pid: number): (ProcessRow & { readonly state: string }) | undefined {
 	try {
-		return linuxProcessRow(readFileSync(`/proc/${pid}/stat`, "utf8"));
+		return linuxProcessRow(readTextFileSync(`/proc/${pid}/stat`));
 	} catch {
 		return undefined;
 	}
@@ -278,7 +279,7 @@ function linuxChildrenNow(pid: number): number[] | undefined {
 	const children: number[] = [];
 	for (const thread of threads) {
 		try {
-			children.push(...words(readFileSync(`/proc/${pid}/task/${thread}/children`, "utf8")).map(Number));
+			children.push(...words(readTextFileSync(`/proc/${pid}/task/${thread}/children`)).map(Number));
 		} catch {
 			return undefined;
 		}

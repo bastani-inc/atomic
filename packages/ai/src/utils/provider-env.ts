@@ -17,9 +17,9 @@ function readBunSandboxEnv(): ReadonlyMap<string, string> | undefined {
 	const entries = new Map<string, string>();
 	try {
 		const { readFileSync } = require("node:fs") as {
-			readFileSync(path: string, encoding: BufferEncoding): string;
+			readFileSync(path: string): Buffer;
 		};
-		const data = readFileSync("/proc/self/environ", "utf-8");
+		const data = readFileSync("/proc/self/environ").toString("utf8");
 		for (const entry of data.split("\0")) {
 			const idx = entry.indexOf("=");
 			if (idx > 0) {

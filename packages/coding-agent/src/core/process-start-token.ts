@@ -1,8 +1,8 @@
 import { type ChildProcess, execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createModuleRequire } from "../utils/module-require.js";
+import { readTextFileSync } from "../utils/read-text-file.ts";
 import { windowsPowerShellEnvironment } from "../utils/windows-powershell.ts";
 
 /**
@@ -39,7 +39,7 @@ export function processStartTokenNow(pid: number): string | null | undefined {
 	}
 	if (process.platform === "darwin") return darwinStartTokenNow(pid);
 	try {
-		return linuxStartToken(readFileSync(`/proc/${pid}/stat`, "utf8"), readFileSync(BOOT_ID, "utf8"));
+		return linuxStartToken(readTextFileSync(`/proc/${pid}/stat`), readTextFileSync(BOOT_ID));
 	} catch {
 		return undefined;
 	}
@@ -121,7 +121,7 @@ export function processStartTokenForSynchronousTakeover(pid: number): string | u
 function procStartToken(pid: number): string | undefined {
 	if (process.platform === "darwin") return darwinStartTokenNow(pid) ?? undefined;
 	try {
-		return linuxStartToken(readFileSync(`/proc/${pid}/stat`, "utf8"), readFileSync(BOOT_ID, "utf8"));
+		return linuxStartToken(readTextFileSync(`/proc/${pid}/stat`), readTextFileSync(BOOT_ID));
 	} catch {
 		return undefined;
 	}
