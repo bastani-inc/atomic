@@ -1,8 +1,9 @@
 /**
- * #7111: a session's saved row carries its summary state, whose resume index grows with the session: a long-running
- * main session's reached 2.4 MB. Each append read it back from the database, parsed it, and wrote it again. A store
- * keeps the state of the sessions it wrote last, so an append to one of them reads none of it back, unless another
- * writer has changed the row since.
+ * #7111: a session's saved row carries its summary state and its resume index, which grows with the session: a
+ * long-running main session's reached 2.4 MB. Each append read it back from the database, parsed it, and wrote it again.
+ * A store keeps the state of the sessions it wrote last, so an append to one of them reads none of it back, unless
+ * another writer has changed the row since; and the index sits in the row's `resume_index` column, which an append
+ * writes only every few appends, a read folding the entries after it in.
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -23,7 +24,7 @@ afterEach(async () => {
 	while (cleanups.length > 0) await cleanups.pop()?.();
 });
 
-async function fixture() {
+async function fixture(children = CHILDREN) {
 	const directory = mkdtempSync(join(tmpdir(), "atomic-append-state-"));
 	const database = await openNodeSqliteDatabase(join(directory, "sessions.sqlite"));
 	const store = await SqlSessionStore.open(database);
@@ -68,7 +69,7 @@ async function fixture() {
 		const { lastSeq } = await into.append(sessionId, entries, { expectSeq: seq });
 		seq = lastSeq;
 	};
-	for (let n = 0; n < CHILDREN; n += 50)
+	for (let n = 0; n < children; n += 50)
 		await append(
 			store,
 			Array.from({ length: 50 }, (_, i) => child(n + i)),
@@ -79,7 +80,24 @@ async function fixture() {
 				summary_state: string;
 			}
 		).summary_state;
-	return { directory, database, store, sessionId, append, message, child, savedState, seq: () => seq };
+	const savedIndex = async () =>
+		(
+			(await database.get(`SELECT resume_index FROM session_sessions WHERE id = ?`, sessionId)) as {
+				resume_index: string | null;
+			}
+		).resume_index;
+	return {
+		directory,
+		database,
+		store,
+		sessionId,
+		append,
+		message,
+		child,
+		savedState,
+		savedIndex,
+		seq: () => seq,
+	};
 }
 
 /** How many strings at least `bytes` long `JSON.parse` reads while `run` runs. */
@@ -100,14 +118,36 @@ async function largeParses(bytes: number, run: () => Promise<void>): Promise<num
 	return count;
 }
 
-test("an append to a session this store wrote last reads none of its saved state back (#7111)", async () => {
-	const { store, append, message, savedState } = await fixture();
-	const state = await savedState();
-	assert.ok(state.length > 20_000, `the saved state is ${state.length} bytes`);
-	const parses = await largeParses(state.length / 2, () => append(store, [message("one more")]));
-	assert.equal(parses, 0, "the append parsed the session's saved state");
+test("an append to a session this store wrote last reads none of its saved state or index back, and leaves the index where it is (#7111)", async () => {
+	const { store, append, message, savedState, savedIndex } = await fixture();
+	const index = (await savedIndex())!;
+	assert.ok(index.length > 20_000, `the resume index is ${index.length} bytes`);
+	assert.ok((await savedState()).length < 1_000, "the summary state holds no index");
+	const parses = await largeParses(index.length / 2, () => append(store, [message("one more")]));
+	assert.equal(parses, 0, "the append parsed the session's resume index");
+	assert.equal(await savedIndex(), index, "one append leaves the stored index as it was");
 	assert.equal(JSON.parse(await savedState()).messageCount, 2, "the append still counted its message");
 });
+
+test("an append to a long session reads none of its saved index back after writes to many short sessions in between (#7111)", async () => {
+	const { store, append, message, savedIndex } = await fixture(1_500);
+	const index = (await savedIndex())!;
+	assert.ok(index.length > 64 * 1024, `the resume index is ${index.length} bytes`);
+	// A hundred short sessions written in between, as a hundred subagents' own sessions are.
+	const at = new Date(0).toISOString();
+	for (let n = 0; n < 100; n++)
+		await store.create({ id: crypto.randomUUID(), cwd: "/repo", version: 4, createdAt: at } as never, [
+			{
+				type: "message",
+				id: `short-${n}`,
+				parentId: null,
+				timestamp: at,
+				message: { role: "user", content: [{ type: "text", text: "short" }], timestamp: 0 },
+			} as never,
+		]);
+	const parses = await largeParses(index.length / 2, () => append(store, [message("after the short sessions")]));
+	assert.equal(parses, 0, "the append parsed the long session's resume index");
+}, 60_000);
 
 test("an append after another store's write to the session builds on that write (#7111)", async () => {
 	const { database, store, append, message, savedState } = await fixture();
@@ -127,16 +167,47 @@ test("an append after another writer changed the saved state in place builds on 
 });
 
 test("an append after a resume rebuilt the session's resume index in place builds on the rebuilt index (#7111)", async () => {
-	const { database, store, sessionId, append, message, savedState } = await fixture();
-	// Another build's index, as an older client leaves one: the same revision, which this build's next resume rebuilds
+	const { database, store, sessionId, append, message, savedIndex } = await fixture();
+	// Another build's index: the same revision, which the next resume by a store that doesn't hold the index rebuilds
 	// and saves in place.
-	await database.run(`UPDATE session_sessions SET summary_state = json_set(summary_state, '$.resume.version', 11)`);
-	await store.readResume(sessionId);
-	const rebuilt = JSON.parse(await savedState()).resume;
+	await database.run(`UPDATE session_sessions SET resume_index = json_set(resume_index, '$.version', 11)`);
+	const resumer = await SqlSessionStore.open(database);
+	cleanups.push(() => resumer.close());
+	await resumer.readResume(sessionId);
+	const rebuilt = JSON.parse((await savedIndex())!) as { version: number; fields: object };
+	assert.notEqual(rebuilt.version, 11, "the resume saved the index it rebuilt");
 	await append(store, [message("after the rebuild")]);
-	const after = JSON.parse(await savedState()).resume;
-	assert.deepEqual(after.fields, rebuilt.fields, "the append kept the rebuilt index's records of the subagents");
-	assert.equal(after.epoch, rebuilt.epoch);
+	const other = await SqlSessionStore.open(database);
+	cleanups.push(() => other.close());
+	assert.deepEqual(
+		normalizedResume(await store.readResume(sessionId)),
+		normalizedResume(await other.readResume(sessionId)),
+		"the store that rebuilt the index and a fresh one resume the session alike",
+	);
+});
+
+/** A resume with its generation, which every store gives its own way, left out. */
+function normalizedResume(resume: object): string {
+	return JSON.stringify(resume, (key, value) => (key === "epoch" ? "<epoch>" : value));
+}
+
+test("a resume of a session whose index is a few appends behind folds them in, and gives what a rebuild gives (#7111)", async () => {
+	const { database, store, sessionId, append, message, child, savedState, savedIndex, seq } = await fixture();
+	for (let n = 0; n < 5; n++) await append(store, [n % 2 ? child(CHILDREN + n) : message(`behind ${n}`)]);
+	const at = JSON.parse(await savedState()).resumeAt as number;
+	assert.equal(seq() - at, 5, "the stored index is five appends behind");
+	const stored = await savedIndex();
+	const reader = await SqlSessionStore.open(database);
+	cleanups.push(() => reader.close());
+	const folded = await reader.readResume(sessionId);
+	assert.equal(await savedIndex(), stored, "the resume folded the entries in without rebuilding the index");
+	// The same session with no stored index: the next resume rebuilds it from every entry.
+	await database.run(
+		`UPDATE session_sessions SET resume_index = NULL, summary_state = json_remove(summary_state, '$.resumeAt', '$.resumeBytes')`,
+	);
+	const rebuilder = await SqlSessionStore.open(database);
+	cleanups.push(() => rebuilder.close());
+	assert.equal(normalizedResume(folded), normalizedResume(await rebuilder.readResume(sessionId)));
 });
 
 test("a store that keeps the state its appends left saves the same state as one that reads it back each time (#7111)", async () => {
@@ -247,12 +318,12 @@ test("a store that keeps the state its appends left saves the same state as one 
 		batches.push(() => [intent(n), child(n, "terminal"), ack(n)]);
 	}
 	const normalized = async (database: SqliteDatabase) => {
-		const { summary_state } = (await database.get(
-			`SELECT summary_state FROM session_sessions WHERE id = ?`,
+		const { summary_state, resume_index } = (await database.get(
+			`SELECT summary_state, resume_index FROM session_sessions WHERE id = ?`,
 			sessionId,
-		)) as { summary_state: string };
+		)) as { summary_state: string; resume_index: string | null };
 		const { epoch } = JSON.parse(summary_state) as { epoch: string };
-		return summary_state.replaceAll(epoch, "<epoch>");
+		return `${summary_state}\n${resume_index}`.replaceAll(epoch, "<epoch>");
 	};
 	let seq = 1;
 	for (const [step, batch] of batches.entries()) {
@@ -272,9 +343,11 @@ test("a store that keeps the state its appends left saves the same state as one 
 			`the saved states after step ${step}`,
 		);
 	}
-	const saved = JSON.parse(await normalized(kept.database)) as { resume?: { seq: number; fields: object } };
-	assert.equal(saved.resume?.seq, seq, "the saved state holds a current resume index");
-	assert.ok(Object.keys(saved.resume.fields).length >= 10, "with the subagents' records");
+	const [state, index] = (await normalized(kept.database)).split("\n") as [string, string];
+	const saved = JSON.parse(index) as { seq: number; fields: object };
+	assert.equal(saved.seq, JSON.parse(state).resumeAt, "the summary state names the seq of the stored index");
+	assert.ok(seq - saved.seq < 16, `the stored index is ${seq - saved.seq} appends behind`);
+	assert.ok(Object.keys(saved.fields).length >= 10, "with the subagents' records");
 }, 60_000);
 
 test("an append that expects the session's generation is refused once another writer changed it in place (#7111)", async () => {

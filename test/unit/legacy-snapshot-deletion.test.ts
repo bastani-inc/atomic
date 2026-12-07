@@ -242,6 +242,9 @@ describe("lazy removal of snapshot data from 0.10.31", () => {
 						epoch,
 						resume: { version: 6, seq: lastSeq, epoch },
 						windowResume: { version: 6, seq: lastSeq, epoch },
+						// Where the row's `resume_index` column holds the index (#7111).
+						resumeAt: lastSeq,
+						resumeBytes: 100,
 					});
 					await tx.run(
 						`INSERT INTO session_sessions VALUES (?, '/repo', ?, ?, 0, ?, ?, 1, '"hello"', NULL, 0, NULL, NULL, ?, ?)`,
@@ -445,6 +448,7 @@ describe("lazy removal of snapshot data from 0.10.31", () => {
 				const state = JSON.parse(sessionRow.summary_state) as Record<string, unknown>;
 				assert.equal(state.resume, undefined);
 				assert.equal(state.windowResume, undefined);
+				assert.equal(state.resumeAt, undefined, "the index in the resume_index column is dropped too");
 				assert.equal(state.epoch, expectedEpoch);
 			}
 

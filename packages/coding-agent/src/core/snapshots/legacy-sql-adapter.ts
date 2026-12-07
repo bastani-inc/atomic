@@ -175,6 +175,9 @@ function stripCachedResumeFromSummaryState(rawSummaryState: string): string {
 	const copy: Record<string, unknown> = { ...(parsed as Record<string, unknown>) };
 	delete copy.resume;
 	delete copy.windowResume;
+	// The seq of the index in the row's `resume_index` column (#7111): without it, a read ignores that index too.
+	delete copy.resumeAt;
+	delete copy.resumeBytes;
 	return JSON.stringify(copy);
 }
 

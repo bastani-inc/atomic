@@ -144,21 +144,31 @@ async function onDatabase<T>(path: string, body: (database: SqliteDatabase) => P
 	}
 }
 
+/** The row as an earlier build left it: no resume index in its summary state or in its `resume_index` column. */
 async function dropResumeIndex(database: SqliteDatabase): Promise<void> {
 	const row = await database.get<SqliteRow & { summary_state: string }>(
 		"SELECT summary_state FROM session_sessions WHERE id = ?",
 		"session",
 	);
-	const { resume: _resume, ...state } = JSON.parse(row!.summary_state) as Record<string, unknown>;
-	await database.run("UPDATE session_sessions SET summary_state = ? WHERE id = ?", JSON.stringify(state), "session");
+	const {
+		resume: _resume,
+		resumeAt: _at,
+		resumeBytes: _bytes,
+		...state
+	} = JSON.parse(row!.summary_state) as Record<string, unknown>;
+	await database.run(
+		"UPDATE session_sessions SET summary_state = ?, resume_index = NULL WHERE id = ?",
+		JSON.stringify(state),
+		"session",
+	);
 }
 
 async function hasResumeIndex(database: SqliteDatabase): Promise<boolean> {
-	const row = await database.get<SqliteRow & { summary_state: string }>(
-		"SELECT summary_state FROM session_sessions WHERE id = ?",
+	const row = await database.get<SqliteRow & { summary_state: string; resume_index: string | null }>(
+		"SELECT summary_state, resume_index FROM session_sessions WHERE id = ?",
 		"session",
 	);
-	return "resume" in (JSON.parse(row!.summary_state) as Record<string, unknown>);
+	return "resume" in (JSON.parse(row!.summary_state) as Record<string, unknown>) || row!.resume_index !== null;
 }
 
 /**
@@ -729,12 +739,14 @@ describe("SqlSessionStore tail reads (#5249)", () => {
 		await onDatabase(path, async (db) => {
 			const store = await SqlSessionStore.open(db);
 			await store.readResume(header.id);
-			const row = await db.get<{ summary_state: string }>(
-				"SELECT summary_state FROM session_sessions WHERE id = ?",
+			const row = await db.get<{ summary_state: string; resume_index: string | null }>(
+				"SELECT summary_state, resume_index FROM session_sessions WHERE id = ?",
 				header.id,
 			);
+			const index =
+				row!.resume_index === null ? JSON.parse(row!.summary_state).resume : JSON.parse(row!.resume_index);
 			// An uninterrupted fold overflows to Infinity, which the published JSON index represents as null.
-			assert.equal(JSON.parse(row!.summary_state).resume.totals.auxiliary.input, null);
+			assert.equal(index.totals.auxiliary.input, null);
 			await store.close();
 		});
 	});

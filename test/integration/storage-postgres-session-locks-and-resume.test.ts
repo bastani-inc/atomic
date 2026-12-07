@@ -106,7 +106,7 @@ async function clone(store: SqlSessionStore, parent: string, child: string) {
 async function clearStoredResumeIndex(database: SqliteDatabase, sessionId: string, prefix?: string): Promise<void> {
 	const sessions = renderStorageIdentifiers("sessions", SESSION_TABLES, prefix).sessions;
 	await database.run(
-		`UPDATE ${sessions} SET summary_state = ((summary_state::jsonb) - 'resume' - 'windowResume')::text WHERE id = ?`,
+		`UPDATE ${sessions} SET summary_state = ((summary_state::jsonb) - 'resume' - 'windowResume' - 'resumeAt' - 'resumeBytes')::text WHERE id = ?`,
 		sessionId,
 	);
 }
@@ -117,13 +117,18 @@ async function storedResumeSeq(
 	prefix?: string,
 ): Promise<number | undefined> {
 	const sessions = renderStorageIdentifiers("sessions", SESSION_TABLES, prefix).sessions;
-	const row = await database.get<SqliteRow & { summary_state: string }>(
-		`SELECT summary_state FROM ${sessions} WHERE id = ?`,
+	const row = await database.get<SqliteRow & { summary_state: string; resume_index: string | null }>(
+		`SELECT summary_state, resume_index FROM ${sessions} WHERE id = ?`,
 		sessionId,
 	);
 	if (row === undefined) return undefined;
-	const parsed = JSON.parse(row.summary_state) as { resume?: { seq?: number }; windowResume?: { seq?: number } };
-	return parsed.windowResume?.seq ?? parsed.resume?.seq;
+	const parsed = JSON.parse(row.summary_state) as {
+		resume?: { seq?: number };
+		windowResume?: { seq?: number };
+		resumeAt?: number;
+	};
+	// The index in the row's `resume_index` column, which the state names the seq of (#7111), or the one it holds.
+	return parsed.resumeAt ?? parsed.windowResume?.seq ?? parsed.resume?.seq;
 }
 
 function isDeadlock(error: unknown): boolean {
@@ -379,7 +384,7 @@ describe.skipIf(postgresSkipReason !== undefined)(
 								if (
 									inTransaction ||
 									!sql.includes(
-										"SET summary_state = ? WHERE id = ? AND revision = ? AND last_seq = ? RETURNING",
+										"SET summary_state = ?, resume_index = ? WHERE id = ? AND revision = ? AND last_seq = ? RETURNING",
 									)
 								)
 									return undefined;
@@ -431,7 +436,7 @@ describe.skipIf(postgresSkipReason !== undefined)(
 									!armedStandalone ||
 									inTransaction ||
 									!sql.includes(
-										"SET summary_state = ? WHERE id = ? AND revision = ? AND last_seq = ? RETURNING",
+										"SET summary_state = ?, resume_index = ? WHERE id = ? AND revision = ? AND last_seq = ? RETURNING",
 									)
 								)
 									return undefined;

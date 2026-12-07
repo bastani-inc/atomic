@@ -397,7 +397,10 @@ describe.skipIf(postgresSkipReason !== undefined)(
 						await parent.appendMessage({ role: "user", content: `turn ${index}`, timestamp: index });
 						perAppend.push(trips.take());
 					}
-					assert.deepEqual(new Set(perAppend), new Set([1]), "every append went through the function");
+					// Every append went through the function but one in 16 or so, which also saves the session's resume index in
+					// its own column and takes a transaction's two round trips (#7111).
+					const slower = perAppend.filter((trips) => trips !== 1);
+					assert.ok(slower.length <= 2 && slower.every((trips) => trips === 2), `round trips: ${perAppend}`);
 
 					const clone = (await parent.forkTo("/work", store)).getSessionId();
 

@@ -77,9 +77,12 @@ test("session rows, blobs and legacy deletions read and write as before (#4793)"
 	const rows = await database.all<SqliteRow & { revision: string }>("SELECT * FROM session_sessions ORDER BY id");
 	for (const row of rows) assert.match(row.revision, /^[0-9a-f]{32}$/);
 	assertGolden("sessions", {
-		sessions: rows.map(({ revision: _revision, ...row }) => {
+		// The resume index, in the summary state or in its own column with the seq the state names (#7111), is left out.
+		sessions: rows.map(({ revision: _revision, resume_index: _index, ...row }) => {
 			const {
 				resume: _resume,
+				resumeAt: _resumeAt,
+				resumeBytes: _resumeBytes,
 				epoch: _epoch,
 				parentLinksCheckedThrough: _parentLinksCheckedThrough,
 				...summary
