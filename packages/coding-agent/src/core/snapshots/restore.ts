@@ -955,6 +955,7 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 	let attemptOptions = options;
 	let attachedDisk: AttachedDiskAttempt | undefined;
 	let attached: MountHelperAttachedDisk | undefined;
+	let askedToAttach = false;
 	if (options.attachDisk === true) {
 		let target: { readonly into: string; readonly config: ResolvedSnapshotStorageConfig };
 		try {
@@ -966,25 +967,33 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 		attemptOptions = { ...options, into: target.into };
 		attachedDisk = {
 			config: target.config,
+			onAsk: () => {
+				askedToAttach = true;
+			},
 			onAnswer: (answer) => {
 				attached = answer;
 			},
 		};
 	}
+	// The memory folder is this restore's own: one whose disk wasn't restored is no use to anyone. Unless the helper may
+	// have attached the disk all the same (it was asked, and answered with no refusal Atomic could read): then it may
+	// start the machine from that folder, so the folder stays.
+	const memoryMayBeInUse = (failure: unknown): boolean =>
+		askedToAttach && attached === undefined && !isMountHelperRefusal(failure);
 	const restoredMemory: RestoredMemory = {};
 	let report: SnapshotRestoreReport;
 	try {
 		report = await restoreSnapshotAttempt(attemptOptions, true, restoredMemory, attachedDisk);
 	} catch (error) {
-		// The memory folder is this restore's own: one whose disk wasn't restored is no use to anyone.
-		if (restoredMemory.image !== undefined) {
+		if (restoredMemory.image !== undefined && !memoryMayBeInUse(error)) {
 			await removeMemoryFolder(restoredMemory.image.image.folder).catch(() => {});
 		}
 		throw error;
 	}
 	const written = restoredMemory.image;
 	if (report.status !== "restored" && report.status !== "current") {
-		if (written !== undefined) await removeMemoryFolder(written.image.folder);
+		const failure = report.status === "conversation-only" ? report.error : undefined;
+		if (written !== undefined && !memoryMayBeInUse(failure)) await removeMemoryFolder(written.image.folder);
 		return report;
 	}
 	return {
@@ -998,6 +1007,8 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 interface AttachedDiskAttempt {
 	/** The settings resolved once, where the restore was asked from, with the mount helper they name checked. */
 	readonly config: ResolvedSnapshotStorageConfig;
+	/** Called right before the restore asks the helper to attach the disk. */
+	readonly onAsk: () => void;
 	readonly onAnswer: (answer: MountHelperAttachedDisk) => void;
 }
 
@@ -1103,13 +1114,23 @@ async function restoreSnapshotAttempt(
 	if (options.imagePath !== undefined && (explicitController !== undefined || config.mountHelper === undefined)) {
 		await assertWorktreeImagePathOption(config.imageDir, options.imagePath, explicitController === undefined);
 	}
-	const controller = resolveMountController({
+	const resolvedController = resolveMountController({
 		mountController: explicitController,
 		mountHelper: config.mountHelper,
 		mountHelperImageDir: config.mountHelperImageDir,
 		mountHelperSlotDir: config.mountHelperSlotDir,
 		...(attachedDisk !== undefined ? { attachDisk: attachedDisk.onAnswer } : {}),
 	});
+	// Every attach of the disk is noted before it is asked for (see `AttachedDiskAttempt.onAsk`).
+	const controller: SnapshotMountController =
+		attachedDisk === undefined
+			? resolvedController
+			: Object.assign(Object.create(resolvedController) as SnapshotMountController, {
+					mount: async (context: Parameters<SnapshotMountController["mount"]>[0]) => {
+						attachedDisk.onAsk();
+						return await resolvedController.mount(context);
+					},
+				});
 	// The host's mount helper owns its slot folder: Atomic never makes, lists or resolves it.
 	const usesMountHelper = explicitController === undefined && config.mountHelper !== undefined;
 	const expectPayload = parseExpectOption(options.expect, options.env);

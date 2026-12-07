@@ -244,6 +244,42 @@ describe.skipIf(memoryFilesRoot === undefined)("a host sleep save and a wake wit
 		assert.equal(readFileSync(join(into, "state.json"), "utf8"), '{"cpus":2}');
 	});
 
+	test("a wake whose attach-disk answer is lost keeps the memory folder it wrote; one the helper refuses removes it", async () => {
+		const host = await vmHost();
+		writeImageBlock(host.image("planner-1"), BLOCK * 6, 0xbb);
+		const saved = await sleepSave(host);
+		if (!saved.saved) throw saved.error;
+		const memory = saved.memory;
+		assert.ok(memory !== undefined);
+		const wake = (name: string) =>
+			restoreSnapshotInternal({
+				cwd: host.sandbox.root,
+				chain: CHAIN,
+				imagePath: host.image(name),
+				attachDisk: true,
+				expect: RECORD,
+				expectGeneration: 1,
+				memory: { into: join(host.sandbox.root, "helper-images", `${name}.memory`), keyFile: host.key },
+				...host.common,
+			}).then(
+				(report) => report,
+				(error: unknown) => error,
+			);
+
+		// The helper may have started the machine from the folder: Atomic can't tell, so the folder stays.
+		host.helper.garble("attach-disk");
+		await wake("vm-lost");
+		assert.deepEqual(
+			readFileSync(join(host.sandbox.root, "helper-images", "vm-lost.memory", "state.json"), "utf8"),
+			'{"cpus":2}',
+		);
+
+		// A refusal says the helper did nothing: the folder goes.
+		host.helper.refuse("attach-disk", "attached", "The disk is still attached.");
+		await wake("vm-refused");
+		assert.equal(existsSync(join(host.sandbox.root, "helper-images", "vm-refused.memory")), false);
+	});
+
 	test("a wake whose memory folder still holds an older image refuses, keeps that folder as it was and attaches nothing", async () => {
 		const host = await vmHost();
 		writeImageBlock(host.image("planner-1"), BLOCK * 6, 0xbb);
