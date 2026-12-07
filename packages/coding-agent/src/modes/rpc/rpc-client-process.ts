@@ -73,13 +73,18 @@ export async function prepareRpcClientBootstrap(
 	 * ends the wait for a child that never announces itself, such as one of an older release.
 	 */
 	prewarmWaitMs = DEFAULT_REQUEST_TIMEOUT_MS,
+	/** Ends the wait for the prewarmed engine at once, as an explicit stop of the start does. */
+	signal?: AbortSignal,
 ): Promise<PreparedRpcClientBootstrap> {
 	const guardianDirectory = await mkdtemp(join(tmpdir(), "atomic-engine-guardian-"));
 	const guardianFile = join(guardianDirectory, "stop");
 	// An earlier version of the prewarm module, still loaded beside this one after an update, returns nothing.
 	const waitForPrewarm = (
 		enginePrewarm as {
-			waitForPrewarmedEngineReady?: (timeoutMs: number) => Promise<PrewarmWaitTimeout | undefined>;
+			waitForPrewarmedEngineReady?: (
+				timeoutMs: number,
+				signal?: AbortSignal,
+			) => Promise<PrewarmWaitTimeout | undefined>;
 		}
 	).waitForPrewarmedEngineReady;
 	try {
@@ -96,7 +101,7 @@ export async function prepareRpcClientBootstrap(
 				...(startupExtensionCheck ? { startupExtensionCheck } : {}),
 				...(restarted === true ? { restarted: true as const } : {}),
 			}),
-			typeof waitForPrewarm === "function" ? waitForPrewarm(prewarmWaitMs) : Promise.resolve(undefined),
+			typeof waitForPrewarm === "function" ? waitForPrewarm(prewarmWaitMs, signal) : Promise.resolve(undefined),
 		]);
 		if (silentPrewarm)
 			void reportDebugAsync("engine", "prewarm-not-announced", {

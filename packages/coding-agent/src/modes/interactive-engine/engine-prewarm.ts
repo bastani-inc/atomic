@@ -219,7 +219,7 @@ type PrewarmHandoffState =
 
 interface PrewarmHandoffMonitor {
 	readonly drain: () => PrewarmHandoffState;
-	readonly waitUntilSettled: (timeoutMs: number) => Promise<PrewarmHandoffState>;
+	readonly waitUntilSettled: (timeoutMs: number, signal?: AbortSignal) => Promise<PrewarmHandoffState>;
 	readonly cleanup: () => void;
 }
 
@@ -325,9 +325,9 @@ function attachPrewarmReadyReader(
 		cleanup();
 	};
 
-	const waitUntilSettled = (timeoutMs: number): Promise<PrewarmHandoffState> => {
+	const waitUntilSettled = (timeoutMs: number, signal?: AbortSignal): Promise<PrewarmHandoffState> => {
 		const current = readAvailable();
-		if (current.status !== "pending" || timeoutMs <= 0) return Promise.resolve(current);
+		if (current.status !== "pending" || timeoutMs <= 0 || signal?.aborted) return Promise.resolve(current);
 		return new Promise((resolve) => {
 			let settled = false;
 			let afterPoll: ReturnType<typeof setImmediate> | undefined;
@@ -336,9 +336,11 @@ function attachPrewarmReadyReader(
 				settled = true;
 				timer.clear();
 				if (afterPoll !== undefined) clearImmediate(afterPoll);
+				signal?.removeEventListener("abort", finish);
 				waiters.delete(finish);
 				resolve(state);
 			};
+			signal?.addEventListener("abort", finish, { once: true });
 			// A host still busy when the wait runs out, as one evaluating its modules is, runs this timer before it has read
 			// the child's stdout (Node runs expired timers ahead of I/O), and the readiness line may be waiting there. Settle
 			// after the next I/O poll, so a line that arrived before the host looked is counted. The immediate stays
@@ -559,18 +561,22 @@ export interface PrewarmWaitTimeout {
  * a fresh engine would be: the wait ends as soon as the child announces, exits, fails or closes its stdout, and returns
  * at once with no timer when no prewarm is active or the child already announced (the normal case). Only a child that
  * stays running and silent, such as an older release that never announces, is waited for up to `timeoutMs`; the host
- * then discards it and starts a fresh engine, and this returns how long it waited. A line that reached this process's
+ * then discards it and starts a fresh engine, and this returns how long it waited. `signal` ends the wait at once, for
+ * a start that is abandoned; this then returns nothing. A line that reached this process's
  * pipe by the end of the wait counts, even when this process was too busy to read it before the wait ran out.
  */
-export async function waitForPrewarmedEngineReady(timeoutMs: number): Promise<PrewarmWaitTimeout | undefined> {
+export async function waitForPrewarmedEngineReady(
+	timeoutMs: number,
+	signal?: AbortSignal,
+): Promise<PrewarmWaitTimeout | undefined> {
 	const prewarm = prewarmState[PREWARM_KEY];
 	if (!prewarm?.handoff) return undefined;
 	const { child } = prewarm;
 	const alive = child.pid !== undefined && child.exitCode === null && child.signalCode === null && !child.killed;
 	if (!alive) return undefined;
 	const startedAt = performance.now();
-	const settled = await prewarm.handoff.waitUntilSettled(timeoutMs);
-	if (settled.status !== "pending" || child.pid === undefined) return undefined;
+	const settled = await prewarm.handoff.waitUntilSettled(timeoutMs, signal);
+	if (settled.status !== "pending" || child.pid === undefined || signal?.aborted) return undefined;
 	return { pid: child.pid, waitedMs: Math.round(performance.now() - startedAt) };
 }
 
