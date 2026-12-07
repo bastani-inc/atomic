@@ -248,6 +248,49 @@ describe("forking a stored generation", () => {
 		assert.deepEqual(cold.generations, []);
 		assert.deepEqual(forkTempLeftovers(env.sandbox.imageDir), []);
 	});
+
+	test("forks a chain whose base is kept in other storage, or publishes an older generation of it again, and either restores from both", async () => {
+		const sandbox = createSnapshotSandbox("atomic-fork-base-elsewhere-");
+		const mock = createMockMount();
+		const prepared = await prepareTestBase(sandbox, mock.controller);
+		const chainsDir = join(sandbox.root, "chains-store");
+		const snapshots = {
+			...snapshotSettings(sandbox, mock.controller),
+			storage: pathToFileURL(chainsDir).toString(),
+			baseStorage: sandbox.storeUrl,
+		};
+		const common = { snapshots, agentDir: sandbox.agentDir, env: {} };
+		const mountA = sandbox.mount("a");
+		const init = await initSnapshotWorktree({ cwd: mountA, baseId: prepared.base.baseId, chain: SOURCE, ...common });
+		writeImageBlock(init.imagePath, BLOCK * 4, 0xb1);
+		writeImageBlock(init.imagePath, BLOCK * 9, 0xb2);
+		const saved = await saveSnapshot({ cwd: mountA, chain: SOURCE, ...common });
+		if (!saved.saved) throw saved.error;
+
+		const forked = await forkSnapshot({ fromChain: SOURCE, chain: "forked", ...common });
+		assert.equal(forked.generation, 1);
+		const woke = await restoreSnapshot({ cwd: sandbox.mount("b"), chain: "forked", ...common });
+		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xb1));
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 9), Buffer.alloc(BLOCK, 0xb2));
+		assert.equal(
+			existsSync(join(chainsDir, ...prepared.base.compactKey.split("/"))),
+			false,
+			"the base stays where it is",
+		);
+
+		// An older generation of such a chain is published again as its head, and restores from both storages too.
+		writeImageBlock(init.imagePath, BLOCK * 4, 0xb3);
+		const second = await saveSnapshot({ cwd: mountA, chain: SOURCE, ...common });
+		if (!second.saved) throw second.error;
+		const rolledBack = await restoreSnapshot({ cwd: sandbox.mount("c"), chain: SOURCE, generation: 1, ...common });
+		if (rolledBack.status !== "restored") throw new Error(`unexpected ${rolledBack.status}`);
+		assert.equal(rolledBack.generation, 3);
+		const again = await restoreSnapshot({ cwd: sandbox.mount("d"), chain: SOURCE, ...common });
+		if (again.status !== "restored") throw new Error(`unexpected ${again.status}`);
+		assert.equal(again.generation, 3);
+		assert.deepEqual(readImageSlice(again.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xb1));
+	});
 });
 
 describe("forking local worktree edits", () => {

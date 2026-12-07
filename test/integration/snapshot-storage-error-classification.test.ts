@@ -481,6 +481,11 @@ describe("snapshot storage error classification", () => {
 			res.writeHead(status, { "content-type": "application/xml" });
 			res.end(`<Error><Code>${code}</Code><Message>unused</Message></Error>`);
 		};
+		const s3Bodiless = (status: number) => async (req: IncomingMessage, res: ServerResponse) => {
+			await drain(req);
+			res.writeHead(status);
+			res.end();
+		};
 
 		it("says what each refusal means, what to do, and which answer caused it", async () => {
 			const cases: [string, ReturnType<typeof s3Answer>, Partial<ReturnType<typeof described>>][] = [
@@ -537,6 +542,55 @@ describe("snapshot storage error classification", () => {
 						hint: "The service or S3-compatible server does not implement this request; retrying won't help.",
 					},
 				],
+				[
+					"credentials the service doesn't know",
+					s3Answer(403, "InvalidAccessKeyId"),
+					{
+						code: "credentials-invalid",
+						retryable: false,
+						summary: `S3 rejected the credentials while reading ${s3Target} (InvalidAccessKeyId)`,
+					},
+				],
+				[
+					"an HTTP 401 without a code",
+					s3Bodiless(401),
+					{
+						code: "credentials-invalid",
+						summary: `S3 rejected the credentials while reading ${s3Target} (InvalidCredentials)`,
+					},
+				],
+				[
+					"a refusal with a code",
+					s3Answer(403, "AccessDenied"),
+					{
+						code: "access-denied",
+						retryable: false,
+						summary: `S3 access denied while reading ${s3Target} (AccessDenied)`,
+					},
+				],
+				[
+					"a refusal without a code",
+					s3Bodiless(403),
+					{ code: "access-denied", summary: `S3 access denied while reading ${s3Target} (AccessDenied)` },
+				],
+				[
+					"a failed precondition",
+					s3Answer(412, "PreconditionFailed"),
+					{
+						code: "precondition-failed",
+						retryable: false,
+						summary: `Precondition failed while reading ${s3Target}`,
+					},
+				],
+				[
+					"an upload the service found corrupted",
+					s3Answer(400, "BadDigest"),
+					{
+						code: "corrupt",
+						retryable: true,
+						summary: `S3 rejected a request while reading ${s3Target} due to checksum mismatch (BadDigest)`,
+					},
+				],
 			];
 			for (const [what, onRequest, expected] of cases) {
 				const srv = await startHttpServer(onRequest);
@@ -546,6 +600,34 @@ describe("snapshot storage error classification", () => {
 				for (const [field, value] of Object.entries(expected)) {
 					assert.deepEqual(refusal[field as keyof typeof refusal], value, `${what}: ${field}`);
 				}
+				await store.close();
+			}
+		});
+
+		it("says a host credential expired when S3 refuses it as unauthorized or expired, naming the answer's code", async () => {
+			const openWithHostCredential = (endpoint: string) =>
+				openSnapshotObjectStore({
+					url: "s3://classified-bucket/prefix",
+					s3: { endpoint, region: "us-east-1", forcePathStyle: true },
+					credential: {
+						type: "aws-session",
+						accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+						secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+						expiresAt: "2099-01-01T00:00:00Z",
+					},
+					tuning: fastRetries,
+				});
+			for (const [onRequest, code] of [
+				[s3Bodiless(401), "Unauthorized"],
+				[s3Answer(403, "ExpiredToken"), "ExpiredToken"],
+			] as const) {
+				const srv = await startHttpServer(onRequest);
+				closers.push(srv.close);
+				const store = await openWithHostCredential(srv.url);
+				const expired = described(await rejection(() => store.get("manifests/a.json")));
+				assert.equal(expired.code, "credentials-expired", code);
+				assert.equal(expired.retryable, true, code);
+				assert.equal(expired.summary, `S3 host credentials expired while reading ${s3Target} (${code})`);
 				await store.close();
 			}
 		});
@@ -1396,6 +1478,95 @@ describe("snapshot storage error classification", () => {
 			await notAFirewallStore.close();
 		});
 
+		it("says which refusals are about the credential, and names a corrupted upload and a stale block list", async () => {
+			const openWithKey = (endpoint: string) =>
+				openSnapshotObjectStore({
+					url: "az://devstoreaccount1/snapshots/prefix",
+					azure: { endpoint },
+					env: {
+						AZURE_STORAGE_CONNECTION_STRING: `DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=${Buffer.from("not a real key").toString("base64")};BlobEndpoint=${endpoint}`,
+					},
+					tuning: fastRetries,
+				});
+			const bodiless = (status: number) => async (req: IncomingMessage, res: ServerResponse) => {
+				await drain(req);
+				res.writeHead(status);
+				res.end();
+			};
+			const cases: [
+				string,
+				(req: IncomingMessage, res: ServerResponse) => Promise<void>,
+				typeof openAzure,
+				Partial<ReturnType<typeof described>>,
+			][] = [
+				[
+					"an expired host SAS",
+					answer(401, "NoAuthenticationInformation", "unused"),
+					openAzure,
+					{
+						code: "credentials-expired",
+						retryable: true,
+						summary: `Azure authentication failed while reading ${target}`,
+					},
+				],
+				[
+					"a refusal of the account key with a code",
+					answer(403, "AuthorizationPermissionMismatch", "unused"),
+					openWithKey,
+					{
+						code: "access-denied",
+						summary: `Azure access denied while reading ${target} (AuthorizationPermissionMismatch)`,
+					},
+				],
+				[
+					"a refusal of the account key without a code",
+					bodiless(403),
+					openWithKey,
+					{ code: "access-denied", summary: `Azure access denied while reading ${target} (AuthorizationFailure)` },
+				],
+				[
+					"a failed condition",
+					answer(412, "ConditionNotMet", "unused"),
+					openAzure,
+					{
+						code: "precondition-failed",
+						retryable: false,
+						summary: `Precondition failed while reading ${target}`,
+					},
+				],
+				[
+					"an upload the service found corrupted",
+					answer(400, "Md5Mismatch", "unused"),
+					openAzure,
+					{
+						code: "corrupt",
+						retryable: true,
+						summary: `Azure rejected a request while reading ${target} due to Content-MD5 mismatch`,
+					},
+				],
+				[
+					"a block list left by another writer",
+					answer(400, "InvalidBlockList", "unused"),
+					openAzure,
+					{
+						code: "corrupt",
+						retryable: false,
+						summary: `Azure rejected a request while reading ${target} (InvalidBlockList: incompatible uncommitted block list)`,
+					},
+				],
+			];
+			for (const [what, onRequest, open, expected] of cases) {
+				const srv = await startHttpServer(onRequest);
+				closers.push(srv.close);
+				const store = await open(srv.url);
+				const refusal = described(await rejection(() => store.get("manifests/a.json")));
+				for (const [field, value] of Object.entries(expected)) {
+					assert.deepEqual(refusal[field as keyof typeof refusal], value, `${what}: ${field}`);
+				}
+				await store.close();
+			}
+		});
+
 		it("never reports a signature refusal as a bad host SAS when no host credential is in use", async () => {
 			const srv = await startHttpServer(answer(403, "AuthenticationFailed", "Signature did not match."));
 			closers.push(srv.close);
@@ -1603,6 +1774,59 @@ describe("snapshot storage error classification", () => {
 				cause: { message: "GCS answered HTTP 404", statusCode: 404, errorCode: undefined },
 			});
 			await store.close();
+		});
+
+		it("says which refusals are about the credential, and that an object changed under a read", async () => {
+			const openAnonymous = (endpoint: string) =>
+				openSnapshotObjectStore({ url: "gs://classified-bucket/prefix", gcs: { endpoint }, tuning: fastRetries });
+			const cases: [string, ReturnType<typeof answer>, typeof openGcs, Partial<ReturnType<typeof described>>][] = [
+				[
+					"an expired host credential",
+					answer(401, "Invalid Credentials"),
+					openGcs,
+					{
+						code: "credentials-expired",
+						retryable: true,
+						summary: `GCS authentication failed while reading ${target}`,
+					},
+				],
+				[
+					"a refusal of an unexpired host credential",
+					answer(403, "Forbidden"),
+					openGcs,
+					{
+						code: "access-denied",
+						retryable: false,
+						summary: `The snapshot credential was refused while reading ${target}`,
+					},
+				],
+				[
+					"a refusal without a host credential",
+					answer(403, "Forbidden"),
+					openAnonymous,
+					{ code: "access-denied", retryable: false, summary: `GCS access denied while reading ${target}` },
+				],
+				[
+					"a failed precondition",
+					answer(412, "Precondition Failed"),
+					openGcs,
+					{
+						code: "precondition-failed",
+						retryable: false,
+						summary: `Precondition failed while reading ${target}`,
+					},
+				],
+			];
+			for (const [what, onRequest, open, expected] of cases) {
+				const srv = await startHttpServer(onRequest);
+				closers.push(srv.close);
+				const store = await open(srv.url);
+				const refusal = described(await rejection(() => store.get("manifests/a.json")));
+				for (const [field, value] of Object.entries(expected)) {
+					assert.deepEqual(refusal[field as keyof typeof refusal], value, `${what}: ${field}`);
+				}
+				await store.close();
+			}
 		});
 
 		it("retries a 5xx answer as an outage, and doesn't report a 3xx answer as a refused request", async () => {

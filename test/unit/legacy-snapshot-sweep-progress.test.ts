@@ -198,6 +198,25 @@ describe("background removal of snapshot data from older versions", () => {
 		}
 	});
 
+	test("a transaction whose old entries exactly fill its share still reads the rest of its page", async () => {
+		const db = await openLegacyStore();
+		try {
+			const nowMs = Date.now();
+			await insertLegacySession(db, "full", new Date(nowMs - 2 * LEGACY_SWEEP_QUIET_WINDOW_MS).toISOString(), {
+				lastSeq: 10,
+			});
+			for (let seq = 1; seq <= 7; seq += 1) await insertLegacySnapshotEntry(db, "full", seq, [blobHash(seq)]);
+			for (let seq = 8; seq <= 10; seq += 1) await insertMessageEntry(db, "full", seq);
+			await look(db, nowMs);
+			const result = await sweep(db, { nowMs, maxScanPages: 1, maxEntriesPerTransaction: 7 });
+			assert.equal(result.tombstonedEntries, 7);
+			assert.equal(result.scannedRows, 10, "the three entries after the old ones are read in the same page");
+			assert.equal(await countLegacyEntries(db), 0);
+		} finally {
+			await db.close();
+		}
+	});
+
 	test("a walk that read only new rows never allows blob removal, and is followed by a whole walk while old data remains", async () => {
 		const db = await openLegacyStore();
 		try {
@@ -484,6 +503,77 @@ describe("background removal of snapshot data from older versions", () => {
 				LEGACY_SWEEP_STATE_SOURCES.clean,
 			);
 			assert.equal(clean, undefined, "no walk ended clean");
+		} finally {
+			await db.close();
+		}
+	});
+
+	test("a blob stored while a whole walk ran is removed only after a later whole walk, never after one that read only new rows", async () => {
+		const db = await openLegacyStore();
+		try {
+			const quietIso = new Date(Date.now() - 2 * LEGACY_SWEEP_QUIET_WINDOW_MS).toISOString();
+			for (const id of ["a", "b"]) {
+				await insertLegacySession(db, id, quietIso);
+				await insertMessageEntry(db, id, 1);
+				await insertMessageEntry(db, id, 2);
+			}
+			const pass = (maxScanPages: number) =>
+				sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), {
+					graceSeconds: 1,
+					scanPageSize: 2,
+					maxScanPages,
+				});
+
+			// A whole walk over three passes: the blob is stored after its first page, and the later two passes run more
+			// than three seconds after that.
+			assert.equal((await pass(1)).scannedRows, 2);
+			await insertLegacyBlob(db, blobHash(1), Math.floor(Date.now() / 1000));
+			await sleep(3_100);
+			assert.equal((await pass(1)).scannedRows, 2);
+			assert.equal((await pass(1)).deletedBlobs, 0);
+			// The next walk reads only rows added since: it ends clean at once, but proves nothing about older rows.
+			const incremental = await pass(1);
+			assert.equal(incremental.scannedRows, 0);
+			assert.equal(incremental.deletedBlobs, 0);
+			assert.equal(await countRows(db, "snapshot_blobs"), 1);
+			// A whole walk that began after the blob was stored removes it.
+			const whole = await pass(3);
+			assert.equal(whole.scannedRows, 4);
+			assert.equal(whole.deletedBlobs, 1);
+			assert.equal(await countRows(db, "snapshot_blobs"), 0);
+		} finally {
+			await db.close();
+		}
+	});
+
+	test("without a progress table, the last clean walk is kept in memory, so blob removal goes on over later passes", async () => {
+		const db = await openLegacyStore();
+		try {
+			await db.exec("DROP TABLE snapshot_index_sources");
+			const quietIso = new Date(Date.now() - 2 * LEGACY_SWEEP_QUIET_WINDOW_MS).toISOString();
+			for (const id of ["a", "b"]) {
+				await insertLegacySession(db, id, quietIso);
+				await insertMessageEntry(db, id, 1);
+				await insertMessageEntry(db, id, 2);
+			}
+			const anHourAgo = Math.floor(Date.now() / 1000) - 3_600;
+			for (let blob = 1; blob <= 3; blob += 1) await insertLegacyBlob(db, blobHash(blob), anHourAgo);
+			const pass = (maxScanPages: number) =>
+				sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), {
+					graceSeconds: 1,
+					scanPageSize: 2,
+					maxScanPages,
+					maxBlobsPerPass: 1,
+				});
+
+			const whole = await pass(3);
+			assert.equal(whole.scannedRows, 4, "a whole walk, ended clean");
+			assert.equal(whole.deletedBlobs, 1);
+			// A walk that reads only new rows, then the first page of the whole walk after it.
+			assert.deepEqual([(await pass(1)).deletedBlobs, await countRows(db, "snapshot_blobs")], [1, 1]);
+			const firstPage = await pass(1);
+			assert.equal(firstPage.scannedRows, 2);
+			assert.deepEqual([firstPage.deletedBlobs, await countRows(db, "snapshot_blobs")], [1, 0]);
 		} finally {
 			await db.close();
 		}

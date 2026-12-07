@@ -134,6 +134,13 @@ describe("snapshot storage URL parsing, key validation, and error redaction", ()
 		const offErr = storageNotConfiguredError("cli", false);
 		assert.match(offErr.message, /^No snapshot storage is set \(no-storage\)\./);
 		assert.doesNotMatch(offErr.message, /turned on|atomic snapshots off/);
+		assert.equal(
+			offErr.hint,
+			"Set an az://, s3://, gs://, or file:// URL with --snapshots-storage <url>. Other ways to set it: " +
+				"`atomic snapshots on --storage <url>` (snapshots.storage in settings.json); ATOMIC_SNAPSHOTS_STORAGE=<url>; " +
+				"the SDK option snapshots.storage; or the RPC command set_snapshots. " +
+				"See https://docs.bastani.ai/worktree-snapshots/cloud-storage",
+		);
 	});
 
 	it("rejects database URLs and unknown schemes with bad-storage-url", () => {
