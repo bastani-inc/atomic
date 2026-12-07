@@ -2186,6 +2186,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			ranges: header.ranges,
 			size: header.targetSize,
 			values: secretValues,
+			...(config.threads !== undefined ? { threads: config.threads } : {}),
 			signal: options.signal,
 		});
 	};

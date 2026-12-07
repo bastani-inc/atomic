@@ -9,6 +9,7 @@ pub mod error;
 pub mod format;
 pub mod platform;
 pub mod segment_hash;
+pub mod threads;
 pub mod view;
 
 use std::fs::File;

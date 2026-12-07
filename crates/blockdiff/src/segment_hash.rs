@@ -17,6 +17,7 @@ use sha2::block_api::compress256;
 
 use crate::error::BlockdiffError;
 use crate::platform::content::hex_lower;
+use crate::threads::{available_cpus, lower_thread_priority, worker_threads};
 
 /// SHA-256's initial state (FIPS 180-4, 5.3.3).
 const INITIAL_STATE: [u32; 8] = [
@@ -390,8 +391,7 @@ pub fn block_digests(
 	];
 	let blocks_per_run = BLOCK_DIGEST_RUN / BLOCK;
 	let runs = blocks.div_ceil(blocks_per_run);
-	let threads =
-		hashing_threads(threads, runs, std::thread::available_parallelism().map_or(1, usize::from));
+	let threads = worker_threads(threads, runs, available_cpus());
 	let slots: Vec<Mutex<&mut [u8]>> =
 		digests.chunks_mut((blocks_per_run * 32) as usize).map(Mutex::new).collect();
 	let next = AtomicUsize::new(0);
@@ -449,41 +449,6 @@ pub fn block_digests(
 	}
 	drop(slots);
 	Ok(digests)
-}
-
-/// How many threads [`block_digests`] hashes `runs` runs on: `requested`, or `available` (the CPUs the process may use)
-/// when there is no request, and never more than `available` or than there are runs, nor fewer than one.
-fn hashing_threads(requested: Option<usize>, runs: u64, available: usize) -> usize {
-	requested
-		.unwrap_or(available)
-		.min(available)
-		.min(usize::try_from(runs).unwrap_or(usize::MAX))
-		.max(1)
-}
-
-/// Lowers the calling thread's scheduling priority below normal, so that threads hashing a diff leave the CPU to the
-/// engine's own threads whenever both want it: nice 10 on Linux, the utility quality of service on macOS, and
-/// `THREAD_PRIORITY_BELOW_NORMAL` on Windows. Best effort: where the system refuses, the priority stays as it was.
-fn lower_thread_priority() {
-	#[cfg(target_os = "linux")]
-	// SAFETY: `setpriority` with this thread's id changes only this thread's nice value.
-	unsafe {
-		let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
-		libc::setpriority(libc::PRIO_PROCESS, tid, 10);
-	}
-	#[cfg(target_vendor = "apple")]
-	// SAFETY: sets the quality of service of the calling thread only.
-	unsafe {
-		libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
-	}
-	#[cfg(windows)]
-	// SAFETY: `GetCurrentThread` returns a pseudo-handle to the calling thread, valid for this call.
-	unsafe {
-		use windows_sys::Win32::System::Threading::{
-			GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-		};
-		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-	}
 }
 
 #[cfg(test)]
@@ -553,17 +518,6 @@ mod tests {
 		let before = nice();
 		block_digests(file.path(), 0, Some(3)).unwrap();
 		assert_eq!(nice(), before);
-	}
-
-	#[test]
-	fn hashing_uses_every_cpu_by_default_and_never_more_than_the_cpus_or_the_runs() {
-		assert_eq!(hashing_threads(None, 1000, 8), 8);
-		assert_eq!(hashing_threads(Some(3), 1000, 8), 3);
-		// A cap above what the process may use doesn't add threads.
-		assert_eq!(hashing_threads(Some(64), 1000, 8), 8);
-		assert_eq!(hashing_threads(Some(usize::MAX), u64::MAX, 8), 8);
-		assert_eq!(hashing_threads(None, 3, 8), 3);
-		assert_eq!(hashing_threads(Some(64), 0, 8), 1);
 	}
 
 	#[test]

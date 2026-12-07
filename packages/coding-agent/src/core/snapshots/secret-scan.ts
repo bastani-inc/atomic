@@ -216,6 +216,8 @@ export interface SecretScanOptions {
 	readonly size: number;
 	/** Each value's UTF-8 bytes; the scan also looks for the other forms in `SCANNED_ENCODINGS`. */
 	readonly values: readonly Buffer[];
+	/** The most threads the scan reads on: the save's `snapshots.threads`. Without it, up to 8. */
+	readonly threads?: number;
 	readonly signal?: AbortSignal;
 }
 
@@ -267,6 +269,7 @@ export async function assertNoSecretsInChangedRanges(options: SecretScanOptions)
 			changed: changed.map(({ offset, length }) => ({ offset, length })),
 			patterns: forms.map((form) => form.bytes),
 			edges: forms.map((form) => form.edge),
+			...(options.threads !== undefined ? { maxThreads: options.threads } : {}),
 			signal: scanSignal,
 		});
 	} catch (error) {

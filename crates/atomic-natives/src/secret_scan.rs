@@ -4,14 +4,16 @@
 //! ranges a save or a publish would upload. One Aho-Corasick automaton finds every pattern in a single read of each
 //! part, so the cost of a scan doesn't grow with the number of patterns. A match counts when it, widened by its
 //! pattern's `edge` on both sides, overlaps an uploaded byte: a form that leaves out the encoded characters it shares
-//! with its neighbours is widened by what it left out. The parts are read in 8 MiB windows on up to 8 threads, on
-//! Tokio's blocking pool like the blockdiff bindings, and the result is the counted match that starts first.
+//! with its neighbours is widened by what it left out. The parts are read in 8 MiB windows on up to `maxThreads`
+//! threads (`snapshots.threads`), or up to 8 without it, each at below-normal priority, while a thread of Tokio's
+//! blocking pool waits for them like the blockdiff bindings do. The result is the counted match that starts first.
 
 use std::fs::File;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use aho_corasick::AhoCorasick;
+use blockdiff::threads::{available_cpus, lower_thread_priority, worker_threads};
 use blockdiff::{BlockdiffError, dup_target_fd};
 use napi::bindgen_prelude::{Buffer, Env, JsObjectValue, PromiseRaw, ToNapiValue, Unknown};
 use napi_derive::napi;
@@ -20,8 +22,8 @@ use crate::task::CancelToken;
 
 /// How much of the image one read covers, besides the overlap with the next read.
 const SCAN_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
-/// The most threads one scan reads and matches on, each with its own window buffer.
-const MAX_SCAN_THREADS: usize = 8;
+/// The most threads one scan reads and matches on when the caller sets no `maxThreads`, each with its own window buffer.
+const DEFAULT_SCAN_THREADS: usize = 8;
 /// How many matches a window reports between two checks of the scan's signal.
 const MATCHES_PER_SIGNAL_CHECK: usize = 4096;
 
@@ -53,6 +55,9 @@ pub struct SecretScanOptions<'env> {
 	pub patterns: Vec<Buffer>,
 	/// How far each pattern's match is widened on both sides before the overlap check, by pattern index.
 	pub edges: Vec<u32>,
+	/// The most threads the scan reads and matches on: the save's `snapshots.threads`. Without it, up to 8. Never more
+	/// than the CPUs the process may use or than there are 8 MiB windows to read; `0` rejects.
+	pub max_threads: Option<u32>,
 	/// An `AbortSignal` that stops the scan when it aborts during the call; the scan then rejects. Only an abort after
 	/// the call starts is seen, so check the signal before calling. The binding sets the signal's `onabort`, so pass a
 	/// signal of the caller's own rather than one a caller handed in.
@@ -134,7 +139,7 @@ struct ScanJob {
 	patterns: Vec<Vec<u8>>,
 	edges: Vec<u64>,
 	cancel: CancelToken,
-	/// The most threads to read and match on.
+	/// The most threads to read and match on, before the CPUs and the windows cap it.
 	threads: usize,
 }
 
@@ -161,6 +166,9 @@ fn windows(reads: &[(u64, u64)], overlap: u64) -> Vec<(u64, u64)> {
 fn scan(job: ScanJob) -> Result<Option<(u32, u64)>, BlockdiffError> {
 	if job.patterns.is_empty() || job.patterns.iter().any(Vec::is_empty) {
 		return Err(BlockdiffError::invalid_input("every pattern must have at least one byte"));
+	}
+	if job.threads == 0 {
+		return Err(BlockdiffError::invalid_input("a secret scan needs at least one thread"));
 	}
 	if job.edges.len() != job.patterns.len() {
 		return Err(BlockdiffError::invalid_input("edges must list one edge per pattern"));
@@ -191,7 +199,7 @@ fn scan(job: ScanJob) -> Result<Option<(u32, u64)>, BlockdiffError> {
 	let longest = job.patterns.iter().map(Vec::len).max().unwrap_or(1) as u64;
 	let overlap = longest - 1;
 	let windows = windows(&job.reads, overlap);
-	let threads = job.threads.min(windows.len()).max(1);
+	let threads = worker_threads(Some(job.threads), windows.len() as u64, available_cpus());
 
 	let next = AtomicUsize::new(0);
 	let stop = AtomicBool::new(false);
@@ -261,11 +269,20 @@ fn scan(job: ScanJob) -> Result<Option<(u32, u64)>, BlockdiffError> {
 			}
 		}
 	};
+	// Every window is read on a thread of its own at below-normal priority, and this thread only waits: it is the
+	// caller's (a pool thread that goes back to other work), so its priority stays as it was.
 	std::thread::scope(|scope| {
-		for _ in 1..threads {
-			scope.spawn(scan_windows);
+		for _ in 0..threads {
+			let spawned = std::thread::Builder::new().spawn_scoped(scope, || {
+				lower_thread_priority();
+				scan_windows();
+			});
+			if let Err(err) = spawned {
+				// The threads already started stop at their next window; the error is what the caller gets.
+				fail(BlockdiffError::io("can't start a thread to scan for secret values", err));
+				break;
+			}
 		}
-		scan_windows();
 	});
 	if let Some(error) = first_error.into_inner().unwrap_or_else(|poison| poison.into_inner()) {
 		return Err(error);
@@ -289,7 +306,8 @@ pub fn secret_scan_find<'env>(
 	env: &'env Env,
 	options: SecretScanOptions<'env>,
 ) -> napi::Result<PromiseRaw<'env, Option<SecretScanMatch>>> {
-	let SecretScanOptions { file, fd, reads, changed, patterns, edges, signal } = options;
+	let SecretScanOptions { file, fd, reads, changed, patterns, edges, max_threads, signal } =
+		options;
 	let patterns: Vec<Vec<u8>> = patterns.iter().map(|pattern| pattern.to_vec()).collect();
 	let cancel = CancelToken::new(None, signal);
 	// Duplicate `fd` on the calling thread, so the worker owns its own descriptor whatever the caller does with its.
@@ -310,8 +328,7 @@ pub fn secret_scan_find<'env>(
 					patterns,
 					edges: edges.into_iter().map(u64::from).collect(),
 					cancel,
-					threads: MAX_SCAN_THREADS
-						.min(std::thread::available_parallelism().map_or(1, usize::from)),
+					threads: max_threads.map_or(DEFAULT_SCAN_THREADS, |threads| threads as usize),
 				})
 			})
 			.await
@@ -370,7 +387,7 @@ mod tests {
 		patterns: &[&[u8]],
 		edges: &[u64],
 	) -> Result<Option<(u32, u64)>, BlockdiffError> {
-		find_on(MAX_SCAN_THREADS, contents, changed, patterns, edges)
+		find_on(DEFAULT_SCAN_THREADS, contents, changed, patterns, edges)
 	}
 
 	#[test]
@@ -441,6 +458,44 @@ mod tests {
 		let whole = [(0, size as u64)];
 		let found = find_on(1, &contents, &whole, &[b"BAB", b"B"], &[0, 0]).unwrap();
 		assert_eq!(found, Some((0, SCAN_WINDOW_BYTES)));
+	}
+
+	#[test]
+	fn finds_the_same_first_match_on_one_three_every_cpu_and_64_threads() {
+		let size = (SCAN_WINDOW_BYTES as usize) * 6;
+		let mut contents = vec![b' '; size];
+		for window in [5usize, 3, 1] {
+			let at = SCAN_WINDOW_BYTES as usize * window + 77;
+			contents[at..at + 8].copy_from_slice(b"REPEATED");
+		}
+		let whole = [(0, size as u64)];
+		for threads in [1, 3, available_cpus(), 64] {
+			assert_eq!(
+				find_on(threads, &contents, &whole, &[b"REPEATED"], &[0]).unwrap(),
+				Some((0, SCAN_WINDOW_BYTES + 77)),
+				"{threads} threads"
+			);
+		}
+	}
+
+	#[test]
+	fn a_scan_on_no_threads_is_refused() {
+		let error = find_on(0, &[b' '; 4096], &[(0, 4096)], &[b"anything"], &[0]).unwrap_err();
+		assert_eq!(error.to_string(), "Invalid input: a secret scan needs at least one thread");
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_scan_leaves_the_calling_threads_priority_as_it_was() {
+		// SAFETY: reads the nice value of this thread only.
+		let nice = || unsafe {
+			let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+			libc::getpriority(libc::PRIO_PROCESS, tid)
+		};
+		let contents = vec![b' '; SCAN_WINDOW_BYTES as usize * 3];
+		let before = nice();
+		find_on(3, &contents, &[(0, contents.len() as u64)], &[b"anything"], &[0]).unwrap();
+		assert_eq!(nice(), before);
 	}
 
 	#[test]

@@ -1324,6 +1324,11 @@ export interface SecretScanOptions {
   /** How far each pattern's match is widened on both sides before the overlap check, by pattern index. */
   edges: Array<number>
   /**
+   * The most threads the scan reads and matches on: the save's `snapshots.threads`. Without it, up to 8. Never more
+   * than the CPUs the process may use or than there are 8 MiB windows to read; `0` rejects.
+   */
+  maxThreads?: number
+  /**
    * An `AbortSignal` that stops the scan when it aborts during the call; the scan then rejects. Only an abort after
    * the call starts is seen, so check the signal before calling. The binding sets the signal's `onabort`, so pass a
    * signal of the caller's own rather than one a caller handed in.
