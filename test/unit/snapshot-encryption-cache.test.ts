@@ -25,8 +25,6 @@ describe("the read-through cache never answers an encrypted store with plaintext
 		const plain = await openSnapshotObjectStore({ url: sandbox.storeUrl, cacheDir, env: {} });
 		await plain.putIfAbsent(key, bytes, { sha256, size: bytes.byteLength });
 		assert.deepEqual(await plain.get(key, { expectedSha256: sha256 }), bytes);
-		// Reopened: one folder is open under one key at a time.
-		await plain.close();
 
 		const encrypted = await openSnapshotObjectStore({
 			url: sandbox.storeUrl,
