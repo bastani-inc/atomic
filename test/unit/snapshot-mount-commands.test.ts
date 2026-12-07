@@ -679,7 +679,7 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 		assert.ok(existsSync(dirname(imagePath)));
 		assert.ok(script.includes(`$img = '${imagePath.replace(/'/gu, "''")}'`), script);
 		assert.ok(script.includes(" maximum=101 type=expandable"), script);
-		assert.ok(script.includes("format fs=ntfs quick label=AtomicWorktree"), script);
+		assert.ok(script.includes("Format-Volume -FileSystem NTFS -NewFileSystemLabel AtomicWorktree"), script);
 		assert.ok(script.startsWith("$ErrorActionPreference = 'Stop'"), script);
 
 		await controller.createImage!({ imagePath, sizeBytes: 1024, format: "vhdx-ntfs" });

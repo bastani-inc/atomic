@@ -31,6 +31,8 @@ export interface FakeDisk {
 	Location: string;
 	IsOffline: boolean;
 	partitions: FakePartition[];
+	/** `RAW`, `GPT` or `MBR`; without it, `GPT` when the disk has partitions and `RAW` when it has none. */
+	PartitionStyle?: string;
 }
 
 /** The whole model, kept in a JSON file between the PowerShell runs of one test. */
@@ -74,6 +76,11 @@ export interface WindowsStorageModel {
 	diskpartOutput: string;
 	/** Exit codes and output for the next diskpart runs, one each, before `diskpartExit` and `diskpartOutput` apply. */
 	diskpartQueue: { exit: number; output: string }[];
+	/**
+	 * Images another program attaches at the moment a script attaches one (each needs its disk in `disks` and its
+	 * number in `images`): a disk that appears while the script works.
+	 */
+	alsoAttachedOnMount: string[];
 }
 
 /** An image's disk: a reserved partition, then its data partition with a volume name and no folder. */
@@ -110,6 +117,7 @@ export function emptyModel(): WindowsStorageModel {
 		diskpartExit: 0,
 		diskpartOutput: "",
 		diskpartQueue: [],
+		alsoAttachedOnMount: [],
 	};
 }
 
@@ -137,7 +145,8 @@ function global:ConvertTo-FakePartition($disk, $p) {
   [pscustomobject]@{ DiskNumber = $disk.Number; PartitionNumber = $p.PartitionNumber; Guid = $p.Guid; Type = $p.Type; Size = $p.Size; AccessPaths = @($p.AccessPaths) }
 }
 function global:ConvertTo-FakeDisk($d) {
-  [pscustomobject]@{ Number = $d.Number; Guid = $d.Guid; Location = $d.Location; IsOffline = $d.IsOffline }
+  $style = if ($d.PartitionStyle) { $d.PartitionStyle } elseif (@($d.partitions).Count -gt 0) { 'GPT' } else { 'RAW' }
+  [pscustomobject]@{ Number = $d.Number; Guid = $d.Guid; Location = $d.Location; IsOffline = $d.IsOffline; PartitionStyle = $style }
 }
 function global:Get-DiskImage {
   [CmdletBinding()] param([string]$ImagePath)
@@ -153,7 +162,7 @@ function global:Mount-DiskImage {
   if (Assert-FakeOk 'Mount-DiskImage' $PSCmdlet) { return }
   $s = Read-FakeState
   if (-not $s.images.ContainsKey($ImagePath)) { Write-Error -Message ('No such image ' + $ImagePath); return }
-  $s.attached = @(@($s.attached) + $ImagePath | Select-Object -Unique)
+  $s.attached = @(@($s.attached) + $ImagePath + @($s.alsoAttachedOnMount) | Select-Object -Unique)
   Save-FakeState $s
 }
 function global:Dismount-DiskImage {
@@ -184,11 +193,47 @@ function global:Get-Disk {
   }
 }
 function global:Set-Disk {
-  [CmdletBinding()] param([int]$Number, [bool]$IsOffline)
-  Write-FakeCall 'Set-Disk' @($Number, ('IsOffline=' + $IsOffline))
-  $s = Read-FakeState
-  foreach ($d in $s.disks) { if ($d.Number -eq $Number) { $d.IsOffline = $IsOffline } }
-  Save-FakeState $s
+  [CmdletBinding()] param([Parameter(ValueFromPipeline = $true)]$InputObject, [int]$Number, [bool]$IsOffline)
+  process {
+    if ($InputObject) { $Number = $InputObject.Number }
+    Write-FakeCall 'Set-Disk' @($Number, ('IsOffline=' + $IsOffline))
+    $s = Read-FakeState
+    foreach ($d in $s.disks) { if ($d.Number -eq $Number) { $d.IsOffline = $IsOffline } }
+    Save-FakeState $s
+  }
+}
+function global:Initialize-Disk {
+  [CmdletBinding()] param([Parameter(ValueFromPipeline = $true)]$InputObject, [string]$PartitionStyle)
+  process {
+    Write-FakeCall 'Initialize-Disk' @($InputObject.Number, $InputObject.Location, $PartitionStyle)
+    if (Assert-FakeOk 'Initialize-Disk' $PSCmdlet) { return }
+    $s = Read-FakeState
+    foreach ($d in $s.disks) { if ($d.Number -eq $InputObject.Number) { $d.PartitionStyle = $PartitionStyle } }
+    Save-FakeState $s
+  }
+}
+function global:New-Partition {
+  [CmdletBinding()] param([Parameter(ValueFromPipeline = $true)]$InputObject, [switch]$UseMaximumSize)
+  process {
+    Write-FakeCall 'New-Partition' @($InputObject.Number, $InputObject.Location)
+    if (Assert-FakeOk 'New-Partition' $PSCmdlet) { return }
+    $s = Read-FakeState
+    foreach ($d in $s.disks) {
+      if ($d.Number -ne $InputObject.Number) { continue }
+      $p = @{ PartitionNumber = @($d.partitions).Count + 1; Guid = '{N' + $d.Number + '}'; Type = 'Basic'; Size = 1073741824; AccessPaths = @('\\?\Volume{n' + $d.Number + '}\') }
+      $d.partitions = @(@($d.partitions) + $p)
+      Save-FakeState $s
+      return ConvertTo-FakePartition $d $p
+    }
+  }
+}
+function global:Format-Volume {
+  [CmdletBinding()] param([Parameter(ValueFromPipeline = $true)]$InputObject, [string]$FileSystem, [string]$NewFileSystemLabel, [switch]$Confirm)
+  process {
+    Write-FakeCall 'Format-Volume' @($InputObject.DiskNumber, $InputObject.PartitionNumber, $FileSystem, $NewFileSystemLabel)
+    if (Assert-FakeOk 'Format-Volume' $PSCmdlet) { return }
+    [pscustomobject]@{ FileSystem = $FileSystem; FileSystemLabel = $NewFileSystemLabel }
+  }
 }
 function global:Get-Partition {
   [CmdletBinding()] param([object]$DiskNumber, [object]$PartitionNumber)
@@ -255,15 +300,22 @@ function global:diskpart.exe {
   $s = Read-FakeState
   $file = $args[1]
   Write-FakeCall 'diskpart.exe' @((Get-Content -LiteralPath $file) -join ' | ')
+  $exit = $s.diskpartExit; $output = $s.diskpartOutput
   if (@($s.diskpartQueue).Count -gt 0) {
     $next = @($s.diskpartQueue)[0]
     $s.diskpartQueue = @(@($s.diskpartQueue) | Select-Object -Skip 1)
-    Save-FakeState $s
-    $global:LASTEXITCODE = [int]$next.exit
-    return $next.output
+    $exit = [int]$next.exit; $output = $next.output
   }
-  $global:LASTEXITCODE = $s.diskpartExit
-  $s.diskpartOutput
+  # A run that succeeds makes the image it creates: a new empty disk, shown while the image is attached.
+  $created = [regex]::Match(((Get-Content -LiteralPath $file) -join [char]10), 'create vdisk file="([^"]+)"')
+  if ($exit -eq 0 -and $created.Success -and -not $s.images.ContainsKey($created.Groups[1].Value)) {
+    $number = 10; foreach ($d in $s.disks) { if ($d.Number -ge $number) { $number = $d.Number + 1 } }
+    $s.images[$created.Groups[1].Value] = $number
+    $s.disks = @(@($s.disks) + @{ Number = $number; Guid = '{D' + $number + '}'; Location = $created.Groups[1].Value; IsOffline = $false; partitions = @(); PartitionStyle = 'RAW' })
+  }
+  Save-FakeState $s
+  $global:LASTEXITCODE = $exit
+  $output
 }
 function global:Add-Type {
   [CmdletBinding()] param([string]$TypeDefinition)

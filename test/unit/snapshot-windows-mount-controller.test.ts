@@ -971,7 +971,7 @@ controllerTest("creating a worktree image with the built-in Windows controller",
 		assert.equal(powershellRuns(w), 0);
 	});
 
-	test("makes the image's folder, then asks diskpart for the disk", async () => {
+	test("makes the image's folder, then asks diskpart for the file", async () => {
 		const w = world();
 		const image = join(w.dir, "new", "images", "wt.vhdx");
 
@@ -981,7 +981,7 @@ controllerTest("creating a worktree image with the built-in Windows controller",
 		assert.equal(w.standIn.callsTo("diskpart.exe").length, 1);
 		assert.match(
 			w.standIn.callsTo("diskpart.exe")[0]?.[0] ?? "",
-			/^create vdisk file=".*wt\.vhdx" maximum=64 type=expandable \| /u,
+			/^create vdisk file=".*wt\.vhdx" maximum=64 type=expandable$/u,
 		);
 	});
 

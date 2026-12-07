@@ -75,32 +75,107 @@ pwshTest("the Windows script that creates a worktree image", () => {
 		assert.deepEqual(standIn.calls(), []);
 	});
 
-	test("asks diskpart for an expandable GPT disk with one quick-formatted NTFS partition, sized in whole MiB", () => {
+	test("asks diskpart only for the file, then sets up the disk Windows shows for that image: GPT, one NTFS partition", () => {
 		const standIn = standInWith();
 		const image = join(standIn.dir, "wt.vhdx");
 		const res = standIn.run(windowsCreateImageScript(image, 100 * 1024 * 1024 + 1));
 		assert.equal(res.exitCode, 0, res.stderr);
-		assert.deepEqual(standIn.callsTo("diskpart.exe"), [
+		assert.deepEqual(standIn.callsTo("diskpart.exe"), [[`create vdisk file="${image}" maximum=101 type=expandable`]]);
+		const disk = String(standIn.read().images[image]);
+		assert.deepEqual(
+			standIn
+				.calls()
+				.filter(([name]) => name !== "Get-DiskImage" && name !== "diskpart.exe")
+				.map((call) => call.join(" ")),
 			[
-				[
-					`create vdisk file="${image}" maximum=101 type=expandable`,
-					`select vdisk file="${image}"`,
-					"attach vdisk",
-					"convert gpt",
-					"create partition primary",
-					"format fs=ntfs quick label=AtomicWorktree",
-					"detach vdisk",
-				].join(" | "),
+				`Mount-DiskImage ${image} Access=ReadWrite`,
+				`Initialize-Disk ${disk} ${image} GPT`,
+				`New-Partition ${disk} ${image}`,
+				`Format-Volume ${disk} 1 NTFS AtomicWorktree`,
+				`Dismount-DiskImage ${image}`,
 			],
-		]);
+		);
 	});
+
+	test("never touches a disk another program attaches while the image is set up", () => {
+		const other = "D:\\images\\other.vhdx";
+		const standIn = standInWith((model) => {
+			model.images[other] = 2;
+			model.disks.push({
+				Number: 2,
+				Guid: "{D2}",
+				Location: other,
+				IsOffline: false,
+				partitions: [],
+				PartitionStyle: "RAW",
+			});
+			model.alsoAttachedOnMount = [other];
+		});
+		const image = join(standIn.dir, "wt.vhdx");
+		const res = standIn.run(windowsCreateImageScript(image, 1024));
+		assert.equal(res.exitCode, 0, res.stderr);
+		const writes = standIn
+			.calls()
+			.filter(([name]) => ["Set-Disk", "Initialize-Disk", "New-Partition", "Format-Volume"].includes(name ?? ""));
+		assert.equal(writes.length, 3);
+		for (const [, number] of writes) assert.notEqual(number, "2", writes.join(" / "));
+		assert.deepEqual(standIn.read().disks.find((d) => d.Number === 2)?.partitions, []);
+	});
+
+	for (const [why, setUp, says] of [
+		[
+			"Windows shows another image's disk for it",
+			(model: WindowsStorageModel, image: string) => {
+				model.images[image] = 7;
+				model.disks.push({
+					Number: 7,
+					Guid: "{D7}",
+					Location: "/elsewhere/other.vhdx",
+					IsOffline: false,
+					partitions: [],
+					PartitionStyle: "RAW",
+				});
+			},
+			"the disk of /elsewhere/other.vhdx",
+		],
+		[
+			"Windows shows no disk for it",
+			(model: WindowsStorageModel, image: string) => {
+				model.images[image] = 7;
+			},
+			"no disk",
+		],
+		[
+			"its disk already holds partitions",
+			(model: WindowsStorageModel, image: string) => {
+				model.images[image] = 7;
+				model.disks.push(imageDisk(7, image, "{P7}", "\\\\?\\Volume{p7}\\"));
+			},
+			"is not empty (GPT)",
+		],
+	] as const) {
+		test(`refuses when ${why}, writes to no disk, and detaches the image`, () => {
+			const standIn = standInWith();
+			const image = join(standIn.dir, "wt.vhdx");
+			standIn.update((model) => setUp(model, image));
+			const res = standIn.run(windowsCreateImageScript(image, 1024));
+			assert.notEqual(res.exitCode, 0);
+			assert.ok(res.stderr.includes(says), res.stderr);
+			assert.ok(res.stderr.includes("nothing was written to any disk"), res.stderr);
+			const names = standIn.calls().map(([name]) => name);
+			for (const write of ["Set-Disk", "Initialize-Disk", "New-Partition", "Format-Volume"]) {
+				assert.ok(!names.includes(write), `${write} ran: ${names.join(", ")}`);
+			}
+			assert.deepEqual(standIn.callsTo("Dismount-DiskImage").at(-1), [image]);
+		});
+	}
 
 	test("never asks for an image smaller than 16 MiB", () => {
 		const standIn = standInWith();
 		const image = join(standIn.dir, "wt.vhdx");
 		standIn.run(windowsCreateImageScript(image, 1));
 		const [[script = ""] = []] = standIn.callsTo("diskpart.exe");
-		assert.match(script, / maximum=16 type=expandable \|/u);
+		assert.match(script, / maximum=16 type=expandable$/u);
 	});
 
 	test("detaches and deletes an image left at the path before creating the new one", () => {

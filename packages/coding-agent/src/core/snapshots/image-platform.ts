@@ -2766,9 +2766,18 @@ const WINDOWS_DISKPART_DISKS_CHANGED: readonly { readonly exit: number; readonly
 const WINDOWS_DISKPART_TRIES = 3;
 
 /**
- * PowerShell that creates a dynamic VHDX with one NTFS partition using only diskpart and the Storage module. diskpart
- * runs again from the start, after anything left of the image is detached and removed, only when it couldn't start
- * because another program changed the machine's disks meanwhile ({@link WINDOWS_DISKPART_DISKS_CHANGED}), up to
+ * PowerShell that creates a dynamic VHDX with one NTFS partition, using diskpart for the file and the Storage module for
+ * the disk.
+ *
+ * diskpart only makes the file. Whatever it did to "the disk" after `attach vdisk` acted on the disk it had in focus,
+ * and a disk another program attached at that moment could take the focus: diskpart then converted, partitioned and
+ * formatted that disk instead. So the image is attached with `Mount-DiskImage`, its disk is the one Windows shows for
+ * this image file, and it is set up only when that disk's location is this image file and it holds nothing yet. Every
+ * step acts on that checked disk object, never on a disk picked by number or by focus. A disk that can't be told, or
+ * isn't the image's own empty disk, stops the script before anything is written, and the image is detached.
+ *
+ * diskpart runs again from the start, after anything left of the image is removed, only when it couldn't start because
+ * another program changed the machine's disks meanwhile ({@link WINDOWS_DISKPART_DISKS_CHANGED}), up to
  * {@link WINDOWS_DISKPART_TRIES} times in all. Any other failure stops the script with diskpart's exit code and its
  * last two lines of output, which say what went wrong after its version banner.
  */
@@ -2781,7 +2790,7 @@ export function windowsCreateImageScript(imagePath: string, sizeBytes: number): 
 		`if (Test-Path -LiteralPath $img) { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null; Remove-Item -LiteralPath $img -Force }`,
 		`$dpFile = Join-Path ([System.IO.Path]::GetTempPath()) ("atomic-dp-" + [Guid]::NewGuid().ToString("N") + ".txt")`,
 		`try {`,
-		`  $dpLines = @(('create vdisk file="' + $img + '" maximum=${maxMiB} type=expandable'), ('select vdisk file="' + $img + '"'), 'attach vdisk', 'convert gpt', 'create partition primary', 'format fs=ntfs quick label=AtomicWorktree', 'detach vdisk')`,
+		`  $dpLines = @(('create vdisk file="' + $img + '" maximum=${maxMiB} type=expandable'))`,
 		`  [System.IO.File]::WriteAllLines($dpFile, $dpLines, [System.Text.Encoding]::ASCII)`,
 		`  for ($dpTry = 1; ; $dpTry++) {`,
 		`    $dpOut = (& diskpart.exe /s $dpFile 2>&1 | Out-String); $dpExit = $LASTEXITCODE`,
@@ -2792,6 +2801,16 @@ export function windowsCreateImageScript(imagePath: string, sizeBytes: number): 
 		`    try { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null } catch { }`,
 		`    Remove-Item -LiteralPath $img -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds (500 * $dpTry)`,
 		`  }`,
+		`  Mount-DiskImage -ImagePath $img -NoDriveLetter | Out-Null`,
+		`  $disks = @(Get-DiskImage -ImagePath $img | Get-Disk)`,
+		`  $shown = if ($disks.Count -eq 1 -and $disks[0].Location) { [System.IO.Path]::GetFullPath([string]$disks[0].Location) } else { '' }`,
+		`  if ($disks.Count -ne 1 -or $shown -ine [System.IO.Path]::GetFullPath($img)) { throw ('Windows shows ' + $(if ($disks.Count -eq 0) { 'no disk' } elseif ($disks.Count -gt 1) { [string]$disks.Count + ' disks' } else { 'the disk of ' + $(if ($shown) { $shown } else { 'another device' }) }) + ' for the new image ' + $img + ', not its own disk; nothing was written to any disk') }`,
+		`  $disk = $disks[0]`,
+		`  if ([string]$disk.PartitionStyle -ne 'RAW') { throw ('The disk Windows shows for the new image ' + $img + ' is not empty (' + $disk.PartitionStyle + '); nothing was written to any disk') }`,
+		`  if ($disk.IsOffline) { $disk | Set-Disk -IsOffline $false }`,
+		`  $disk | Initialize-Disk -PartitionStyle GPT`,
+		`  $part = $disk | New-Partition -UseMaximumSize`,
+		`  $part | Format-Volume -FileSystem NTFS -NewFileSystemLabel AtomicWorktree -Confirm:$false | Out-Null`,
 		`} finally {`,
 		// A cleanup that fails must not replace the error that stopped the script.
 		`  try { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null } catch { }`,
