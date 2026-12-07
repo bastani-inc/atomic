@@ -126,6 +126,32 @@ describe.runIf(zsh !== undefined)("zsh startup files, bash commands", () => {
 		await off.files.dispose();
 	});
 
+	test("variables ~/.zshrc exports or unsets reach bash commands as they would a zsh one", async () => {
+		zshrc("export FROM_ZSHRC=yes\nunset DROPPED_BY_ZSHRC\n");
+		const started = () => ({ ...environment(), DROPPED_BY_ZSHRC: "1" });
+		const files = new ShellStartupFiles({
+			enabled: () => true,
+			tempDir: () => sessionTemp,
+			cwd: () => home,
+			env: async () => started(),
+		});
+		try {
+			const setup = await files.prepare("bash", undefined);
+			const env = started();
+			setup?.applyEnvironment(env);
+
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: bash's own parameter expansion, run by bash
+			const result = spawnSync("/bin/bash", ["-c", 'echo "$FROM_ZSHRC ${DROPPED_BY_ZSHRC-unset}"'], {
+				env,
+				encoding: "utf8",
+			});
+
+			assert.equal(result.stdout, "yes unset\n");
+		} finally {
+			await files.dispose();
+		}
+	});
+
 	test("the python heredoc runs through an alias in ~/.zshrc", async () => {
 		executable(join(bin, "test-python3"), '#!/bin/sh\necho "python3 read:"; cat\n');
 		zshrc("alias python=test-python3\n");
