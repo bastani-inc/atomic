@@ -21,10 +21,6 @@ let cacheGeneration = 0;
 let cachedPackageDir: string | undefined;
 let canonicalShippedRootsState: { readonly generation: number; readonly promise: Promise<string[]> } | undefined;
 const builtinDiscoveryCache = new Map<string, PackageDiscovery>();
-const builtinDiscoveryInFlight = new Map<
-	string,
-	{ readonly generation: number; readonly promise: Promise<PackageDiscovery> }
->();
 const builtinCanonicalPathCache = new Map<string, string>();
 const builtinSkillPathMapCache = new Map<string, string>();
 const builtinSkillLoadCache = new Map<string, LoadSkillsResult>();
@@ -345,46 +341,43 @@ export async function getOrLoadBuiltinDiscovery(
 	const cached = builtinDiscoveryCache.get(key);
 	if (cached !== undefined) return clonePackageDiscovery(cached);
 
-	const inFlight = builtinDiscoveryInFlight.get(key);
-	if (inFlight !== undefined && inFlight.generation === generation) {
-		return clonePackageDiscovery(await inFlight.promise);
+	const canonicalRoots = await getCanonicalShippedRoots(generation);
+	const inputsContainedBefore = (
+		await Promise.all(resolvedSources.map((dir) => areDiscoveryInputsContained(dir, canonicalRoots, generation)))
+	).every(Boolean);
+	if (!inputsContainedBefore || !isCurrentGeneration(generation)) {
+		return compute();
 	}
 
-	const promise = (async () => {
-		const discovery = await compute();
-		if (!isCurrentGeneration(generation)) return discovery;
-		const canonicalRoots = await getCanonicalShippedRoots(generation);
-		const inputsContained = (
-			await Promise.all(resolvedSources.map((dir) => areDiscoveryInputsContained(dir, canonicalRoots, generation)))
-		).every(Boolean);
-		if (!inputsContained) return discovery;
+	const discovery = await compute();
+	if (!isCurrentGeneration(generation)) return discovery;
 
-		const allPaths = [
-			...discovery.extensions.map((r) => r.path),
-			...discovery.skills.map((r) => r.path),
-			...discovery.prompts.map((r) => r.path),
-			...discovery.themes.map((r) => r.path),
-			...discovery.legacyWorkflowFiles.map((r) => r.path),
-			...discovery.agents.map((r) => r.path),
-			...discovery.mcpServers.map((r) => r.path),
-		];
-		const allContained = (await Promise.all(allPaths.map((path) => verifyContainedRealPath(path, generation)))).every(
-			(canonical) => canonical !== undefined,
+	const inputsContainedAfter = (
+		await Promise.all(resolvedSources.map((dir) => areDiscoveryInputsContained(dir, canonicalRoots, generation)))
+	).every(Boolean);
+	if (!inputsContainedAfter) return discovery;
+
+	const allPaths = [
+		...discovery.extensions.map((r) => r.path),
+		...discovery.skills.map((r) => r.path),
+		...discovery.prompts.map((r) => r.path),
+		...discovery.themes.map((r) => r.path),
+		...discovery.legacyWorkflowFiles.map((r) => r.path),
+		...discovery.agents.map((r) => r.path),
+		...discovery.mcpServers.map((r) => r.path),
+	];
+	const allContained = (await Promise.all(allPaths.map((path) => verifyContainedRealPath(path, generation)))).every(
+		(canonical) => canonical !== undefined,
+	);
+	const skillsClean =
+		allContained &&
+		(await Promise.all(discovery.skills.map((r) => hasSymlinkOrEscape(r.path, canonicalRoots, generation)))).every(
+			(escaped) => !escaped,
 		);
-		const skillsClean =
-			allContained &&
-			(await Promise.all(discovery.skills.map((r) => hasSymlinkOrEscape(r.path, canonicalRoots, generation)))).every(
-				(escaped) => !escaped,
-			);
-		if (allContained && skillsClean && isCurrentGeneration(generation)) {
-			builtinDiscoveryCache.set(key, clonePackageDiscovery(discovery));
-		}
-		return discovery;
-	})().finally(() => {
-		if (builtinDiscoveryInFlight.get(key)?.promise === promise) builtinDiscoveryInFlight.delete(key);
-	});
-	builtinDiscoveryInFlight.set(key, { generation, promise });
-	return clonePackageDiscovery(await promise);
+	if (allContained && skillsClean && isCurrentGeneration(generation)) {
+		builtinDiscoveryCache.set(key, clonePackageDiscovery(discovery));
+	}
+	return discovery;
 }
 
 export async function getOrMapBuiltinSkillPath(filePath: string, compute: () => Promise<string>): Promise<string> {
@@ -473,7 +466,6 @@ export function clearBuiltinResourceCache(): void {
 	cacheGeneration += 1;
 	canonicalShippedRootsState = undefined;
 	builtinDiscoveryCache.clear();
-	builtinDiscoveryInFlight.clear();
 	builtinCanonicalPathCache.clear();
 	builtinSkillPathMapCache.clear();
 	builtinSkillLoadCache.clear();

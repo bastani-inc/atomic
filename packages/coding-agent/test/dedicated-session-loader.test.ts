@@ -750,6 +750,44 @@ describe("dedicated session resource loader reuse and bundled asset cache", () =
 			["s1", "s2"],
 			"discovery must not cache choices from a linked external package.json manifest",
 		);
+
+		// Overlapping loads against a linked external manifest must each run independently rather than sharing
+		// an unverified in-flight discovery result.
+		clearExtensionCache();
+		const firstStarted = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		const makeDiscovery = (tag: string) => ({
+			extensions: [],
+			skills: [
+				{
+					path: join(skillOneDir, "SKILL.md"),
+					enabled: true,
+					metadata: { source: tag, scope: "temporary" as const, origin: "package" as const },
+				},
+			],
+			prompts: [],
+			themes: [],
+			legacyWorkflowFiles: [],
+			agents: [],
+			mcpServers: [],
+		});
+		const overlappingFirst = getOrLoadBuiltinDiscovery([intercomRoot], async () => {
+			firstStarted.resolve();
+			await releaseFirst.promise;
+			return makeDiscovery("first-call");
+		});
+		await firstStarted.promise;
+		let secondComputeCalls = 0;
+		const overlappingSecond = getOrLoadBuiltinDiscovery([intercomRoot], async () => {
+			secondComputeCalls += 1;
+			return makeDiscovery("second-call");
+		});
+		const secondResult = await overlappingSecond;
+		assert.equal(secondComputeCalls, 1, "overlapping caller must run its own discovery for uncontained manifest");
+		assert.equal(secondResult.skills[0]?.metadata.source, "second-call");
+		releaseFirst.resolve();
+		const firstResult = await overlappingFirst;
+		assert.equal(firstResult.skills[0]?.metadata.source, "first-call");
 	});
 
 	it("does not allow pre-clear in-flight builtin cache reads to overwrite a cleared cache", async () => {
