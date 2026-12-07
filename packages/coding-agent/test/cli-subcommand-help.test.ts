@@ -7,9 +7,15 @@ import { runAuthCommand } from "../src/cli/auth-cli.ts";
 import { runBlueprintCommand } from "../src/cli/blueprint-command.ts";
 import { runIntercomCommand } from "../src/cli/intercom-command.ts";
 import { runStorageCommand } from "../src/cli/storage-command.ts";
+import { USAGE_COMMAND_HELP, USAGE_COMMAND_USAGE } from "../src/cli/usage-help.ts";
 import { runMcpCommand } from "../src/extensions/mcp/cli.ts";
 import { handleConfigCommand } from "../src/package-manager-cli.ts";
-import { handlePackageCommandParseOutcome, parsePackageCommand } from "../src/package-manager-cli-parser.ts";
+import {
+	handlePackageCommandParseOutcome,
+	type PackageCommand,
+	parsePackageCommand,
+	printPackageCommandHelp,
+} from "../src/package-manager-cli-parser.ts";
 
 const tempDirs: string[] = [];
 
@@ -246,5 +252,96 @@ describe("CLI subcommand and sub-subcommand --help / -h sweep", () => {
 		assert.equal(exitCode, 0);
 		assert.match(stdout.join(""), /Usage:/);
 		assert.equal(stderr.join(""), "");
+	});
+
+	test("usage --help includes synopsis, options, examples, and exit codes", () => {
+		assert.match(USAGE_COMMAND_USAGE, /^Usage: \S+ usage \[--json\] \[--offline\]\n$/);
+		for (const expected of ["Usage:", "Options:", "--json", "--offline", "-h, --help", "Examples:", "Exit codes:"]) {
+			assert.ok(USAGE_COMMAND_HELP.includes(expected), `usage --help missing ${expected}`);
+		}
+	});
+
+	test("package commands list per-command exit codes, -h/--help, and realistic examples", async () => {
+		const stripAnsi = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, "");
+		const commands: readonly PackageCommand[] = ["install", "remove", "update", "list"];
+		for (const command of commands) {
+			const spy = vi.spyOn(console, "log").mockImplementation(() => {});
+			try {
+				printPackageCommandHelp(command);
+				const text = stripAnsi(spy.mock.calls.map(([line]) => String(line)).join("\n"));
+				assert.ok(text.includes("Options:"), `${command} missing Options:`);
+				assert.ok(text.includes("-h, --help"), `${command} missing -h, --help`);
+				assert.ok(text.includes("Examples:"), `${command} missing Examples:`);
+				assert.ok(text.includes("Exit codes:"), `${command} missing Exit codes:`);
+				assert.ok(!text.includes("config has no terminal"), `${command} shouldn't mention config terminal error`);
+				assert.ok(!text.includes("@foo/bar"), `${command} shouldn't use @foo/bar placeholder`);
+			} finally {
+				spy.mockRestore();
+			}
+		}
+
+		const configSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+		try {
+			const handled = await handleConfigCommand(["config", "--help"]);
+			assert.equal(handled, true);
+			const text = stripAnsi(configSpy.mock.calls.map(([line]) => String(line)).join("\n"));
+			assert.ok(text.includes("Exit codes:"));
+			assert.ok(text.includes("config has no terminal"));
+		} finally {
+			configSpy.mockRestore();
+		}
+	});
+
+	test("storage --help documents every option from its usage block plus examples and exit codes", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "atomic-help-storage-opts-"));
+		tempDirs.push(dir);
+		const stdout: string[] = [];
+		const exitCode = await runStorageCommand(["--help"], {
+			cwd: dir,
+			agentDir: join(dir, "agent"),
+			log: (line) => stdout.push(line),
+		});
+		assert.equal(exitCode, 0);
+		const text = stdout.join("\n").replace(/\x1b\[[0-9;]*m/g, "");
+		const usageBlock = text.split("Commands:")[0] ?? "";
+		const optionsBlock = text.split("Options:")[1]?.split("Examples:")[0] ?? "";
+		assert.ok(text.includes("Examples:"), "storage --help missing Examples:");
+		assert.ok(text.includes("Exit codes:"), "storage --help missing Exit codes:");
+		const usageFlags = [...new Set([...usageBlock.matchAll(/--[a-z][a-z0-9-]*/gu)].map((match) => match[0]))].sort();
+		const missing = usageFlags.filter((flag) => !optionsBlock.includes(flag));
+		assert.deepEqual(missing, [], `storage --help Options missing flags from Usage: ${missing.join(", ")}`);
+	});
+
+	test("blueprint --help and mcp --help include examples and exit codes", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "atomic-help-contracts-"));
+		tempDirs.push(dir);
+		let blueprintOut = "";
+		assert.equal(
+			await runBlueprintCommand(["--help"], {
+				cwd: dir,
+				agentDir: join(dir, "agent"),
+				stdout: (chunk) => {
+					blueprintOut += chunk;
+				},
+			}),
+			0,
+		);
+		for (const expected of ["Usage:", "Options:", "--format", "Examples:", "Exit codes:"]) {
+			assert.ok(blueprintOut.includes(expected), `blueprint --help missing ${expected}`);
+		}
+
+		const mcpLines: string[] = [];
+		assert.equal(
+			await runMcpCommand(["--help"], {
+				cwd: dir,
+				agentDir: join(dir, "agent"),
+				log: (line) => mcpLines.push(line),
+			}),
+			0,
+		);
+		const mcpText = mcpLines.join("\n").replace(/\x1b\[[0-9;]*m/g, "");
+		for (const expected of ["Usage:", "Commands:", "Examples:", "Exit codes:", "client ID"]) {
+			assert.ok(mcpText.includes(expected), `mcp --help missing ${expected}`);
+		}
 	});
 });

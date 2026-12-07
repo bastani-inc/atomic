@@ -27,7 +27,16 @@ Commands:
 
 Options:
   --format <format>  text (default), json, or github-output: <name>-key, <name>-restore-prefix and
-                     <name>-paths lines to append to $GITHUB_OUTPUT`;
+                     <name>-paths lines to append to $GITHUB_OUTPUT
+
+Examples:
+  ${APP_NAME} blueprint cache-key
+  ${APP_NAME} blueprint cache-key --format github-output
+
+Exit codes:
+  0  Cache keys were printed.
+  1  Cache keys couldn't be computed.
+  2  An option or argument was invalid.`;
 
 const FORMATS: readonly BlueprintCacheKeyFormat[] = ["text", "json", "github-output"];
 

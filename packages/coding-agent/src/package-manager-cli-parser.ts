@@ -41,8 +41,14 @@ export function getPackageCommandUsage(command: PackageCommand): string {
 	}
 }
 
-/** The exit codes every package command and `config` lists in its help. */
+/** The exit codes package commands (`install`, `remove`, `update`, `list`) list in their help. */
 export const PACKAGE_COMMAND_EXIT_CODES = `Exit codes:
+  0  The command succeeded.
+  1  The command failed, or the project isn't trusted for a project-local change.
+  2  An option or argument was invalid or missing.`;
+
+/** The exit codes `config` lists in its help (adds the terminal requirement). */
+export const CONFIG_COMMAND_EXIT_CODES = `Exit codes:
   0  The command succeeded.
   1  The command failed, or the project isn't trusted for a project-local change.
   2  An option or argument was invalid or missing, or config has no terminal.`;
@@ -62,13 +68,14 @@ Options:
   -l, --local       Install project-locally (${CONFIG_DIR_NAME}/settings.json)
   -a, --approve     Trust project-local files for this command
   -na, --no-approve Ignore project-local files for this command
+  -h, --help        Show this help
 
 Examples:
-  ${APP_NAME} install npm:@foo/bar
-  ${APP_NAME} install git:github.com/user/repo
-  ${APP_NAME} install git:git@github.com:user/repo
-  ${APP_NAME} install https://github.com/user/repo
-  ${APP_NAME} install ssh://git@github.com/user/repo
+  ${APP_NAME} install npm:@scope/atomic-tools
+  ${APP_NAME} install git:github.com/org/repo
+  ${APP_NAME} install git:git@github.com:org/repo
+  ${APP_NAME} install https://github.com/org/repo
+  ${APP_NAME} install ssh://git@github.com/org/repo
   ${APP_NAME} install ./local/path
 
 ${PACKAGE_COMMAND_EXIT_CODES}
@@ -86,10 +93,11 @@ Options:
   -l, --local       Remove from project settings (${CONFIG_DIR_NAME}/settings.json)
   -a, --approve     Trust project-local files for this command
   -na, --no-approve Ignore project-local files for this command
+  -h, --help        Show this help
 
 Examples:
-  ${APP_NAME} remove npm:@foo/bar
-  ${APP_NAME} uninstall npm:@foo/bar
+  ${APP_NAME} remove npm:@scope/atomic-tools
+  ${APP_NAME} uninstall npm:@scope/atomic-tools
 
 ${PACKAGE_COMMAND_EXIT_CODES}
 `);
@@ -112,13 +120,14 @@ Options:
   --force                 Reinstall ${APP_NAME} even if the current version is latest
   --version <release>     Install an exact release (release archive installs only)
   --prerelease            Include prereleases (release archive installs only)
+  -h, --help              Show this help
 
 Examples:
-  ${APP_NAME} update                Update ${APP_NAME} only
-  ${APP_NAME} update --all          Update ${APP_NAME} and every installed package
-  ${APP_NAME} update --models       Force-refresh configured provider model catalogs
-  ${APP_NAME} update npm:@foo/bar   Update one package
-  ${APP_NAME} update self           Update ${APP_NAME} only (${APP_NAME} works in place of self)
+  ${APP_NAME} update                         Update ${APP_NAME} only
+  ${APP_NAME} update --all                   Update ${APP_NAME} and every installed package
+  ${APP_NAME} update --models                Force-refresh configured provider model catalogs
+  ${APP_NAME} update npm:@scope/atomic-tools Update one package
+  ${APP_NAME} update self                    Update ${APP_NAME} only (${APP_NAME} works in place of self)
 
 ${PACKAGE_COMMAND_EXIT_CODES}
 `);
@@ -135,6 +144,7 @@ Options:
                      package has source, scope, filtered, and installedPath
   -a, --approve      Trust project-local files for this command
   -na, --no-approve  Ignore project-local files for this command
+  -h, --help         Show this help
 
 Examples:
   ${APP_NAME} list

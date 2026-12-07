@@ -37,8 +37,8 @@ import { formatPackageInstallWarning } from "./core/resource-loader-extension-wa
 import { SettingsManager } from "./core/settings-manager.ts";
 import { hasProjectTrustInputs, ProjectTrustStore } from "./core/trust-manager.ts";
 import {
+	CONFIG_COMMAND_EXIT_CODES,
 	handlePackageCommandParseOutcome,
-	PACKAGE_COMMAND_EXIT_CODES,
 	PACKAGE_COMMAND_USAGE_EXIT_CODE,
 	parsePackageCommand,
 	type UpdateTarget,
@@ -412,7 +412,7 @@ export async function handleConfigCommand(
 	const usage = `${APP_NAME} config [-l] [--approve|--no-approve]`;
 	if (options.help) {
 		console.log(
-			`${chalk.bold("Usage:")}\n  ${usage}\n\nOpen the resource configuration TUI. Without -l, starts in global settings (~/${CONFIG_DIR_NAME}/agent/settings.json).\n\n${chalk.bold("Options:")}\n  -l, --local       Start in project-local settings\n  -a, --approve     Trust this project\n  -na, --no-approve Do not trust this project\n  -h, --help        Show this help\n\nExamples:\n  ${APP_NAME} config\n  ${APP_NAME} config -l\n\n${PACKAGE_COMMAND_EXIT_CODES}`,
+			`${chalk.bold("Usage:")}\n  ${usage}\n\nOpen the resource configuration TUI. Without -l, starts in global settings (~/${CONFIG_DIR_NAME}/agent/settings.json).\n\n${chalk.bold("Options:")}\n  -l, --local       Start in project-local settings\n  -a, --approve     Trust this project\n  -na, --no-approve Don't trust this project\n  -h, --help        Show this help\n\nExamples:\n  ${APP_NAME} config\n  ${APP_NAME} config -l\n\n${CONFIG_COMMAND_EXIT_CODES}`,
 		);
 		return true;
 	}
