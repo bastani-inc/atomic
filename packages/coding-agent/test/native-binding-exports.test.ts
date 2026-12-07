@@ -82,6 +82,7 @@ const EXPECTED_NATIVE_EXPORTS = [
 	"setPanicOutput",
 	"signalIgnored",
 	"startHostProcess",
+	"startHostProcessAsync",
 	"syncVolume",
 	"takePanicMessages",
 	"terminateProcessCreatedAt",
