@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { constants as zlibConstants, zstdCompressSync } from "node:zlib";
@@ -12,7 +13,9 @@ import {
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 
 const fixedUuid = vi.hoisted(() => ({ value: undefined as string | undefined }));
-const afterCloseTmp = vi.hoisted(() => ({ fn: undefined as (() => void) | undefined }));
+const handleHook = vi.hoisted(() => ({
+	fn: undefined as ((path: string, handle: FileHandle) => void) | undefined,
+}));
 
 vi.mock("node:crypto", async (importOriginal) => {
 	const real = await importOriginal<typeof import("node:crypto")>();
@@ -28,15 +31,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 		...real,
 		open: async (...args: Parameters<typeof real.open>) => {
 			const handle = await real.open(...args);
-			const hook = afterCloseTmp.fn;
-			if (hook !== undefined && String(args[0]).endsWith(".tmp")) {
-				afterCloseTmp.fn = undefined;
-				const origClose = handle.close.bind(handle);
-				handle.close = async () => {
-					await origClose();
-					hook();
-				};
-			}
+			handleHook.fn?.(String(args[0]), handle);
 			return handle;
 		},
 	};
@@ -46,7 +41,7 @@ const tempDirs: string[] = [];
 
 afterEach(() => {
 	fixedUuid.value = undefined;
-	afterCloseTmp.fn = undefined;
+	handleHook.fn = undefined;
 	while (tempDirs.length > 0) {
 		rmSync(tempDirs.pop()!, { recursive: true, force: true });
 	}
@@ -125,8 +120,8 @@ describe.skipIf(process.platform !== "linux")("zstd files stopped after the last
 	});
 });
 
-describe("zstd decompression stopped while closing the output", () => {
-	test("never publishes the output when the caller stops after the stream finishes and before rename", async () => {
+describe("zstd compression and decompression stop checks and worker bound", () => {
+	test("decompression never publishes the output when the caller stops after the stream finishes and before rename", async () => {
 		const dir = makeTempDir();
 		const outDir = join(dir, "out");
 		mkdirSync(outDir);
@@ -136,9 +131,15 @@ describe("zstd decompression stopped while closing the output", () => {
 		const controller = new AbortController();
 		const reason = new Error("stopped during close");
 		let abortedOnClose = false;
-		afterCloseTmp.fn = () => {
-			abortedOnClose = true;
-			controller.abort(reason);
+		handleHook.fn = (path, handle) => {
+			if (path.endsWith(".tmp") && !abortedOnClose) {
+				const origClose = handle.close.bind(handle);
+				handle.close = async () => {
+					await origClose();
+					abortedOnClose = true;
+					controller.abort(reason);
+				};
+			}
 		};
 
 		await assert.rejects(
@@ -150,6 +151,109 @@ describe("zstd decompression stopped while closing the output", () => {
 		);
 
 		assert.equal(abortedOnClose, true);
+		assert.deepEqual(readdirSync(outDir), []);
+	});
+
+	test("compression stops with the caller's reason before reading the next segment when aborted", async () => {
+		const dir = makeTempDir();
+		const outDir = join(dir, "out");
+		mkdirSync(outDir);
+		const rawPath = join(dir, "raw.bin");
+		writeFileSync(rawPath, "");
+
+		const controller = new AbortController();
+		const reason = new Error("stopped before next read");
+		let readCalls = 0;
+		handleHook.fn = (path, handle) => {
+			if (path !== rawPath) return;
+			handle.read = (async (buffer: Uint8Array, offset: number, length: number) => {
+				readCalls += 1;
+				if (readCalls === 1) {
+					buffer.fill(0x61, offset, offset + length);
+					controller.abort(reason);
+					return { bytesRead: length, buffer };
+				}
+				const err = Object.assign(new Error("simulated read failure"), { code: "EIO" });
+				throw err;
+			}) as FileHandle["read"];
+		};
+
+		await assert.rejects(
+			compressFileZstd(rawPath, join(outDir, "out.zst"), { workers: 2, signal: controller.signal }),
+			(error) => error === reason,
+		);
+
+		assert.equal(readCalls, 1);
+		assert.deepEqual(readdirSync(outDir), []);
+	});
+
+	test("compression stops with the caller's reason before writing a frame when aborted during compression", async () => {
+		const dir = makeTempDir();
+		const outDir = join(dir, "out");
+		mkdirSync(outDir);
+		const rawPath = join(dir, "raw.bin");
+		writeFileSync(rawPath, text(64 * 1024));
+
+		const controller = new AbortController();
+		const reason = new Error("stopped before write");
+		let writeCalls = 0;
+		handleHook.fn = (path, handle) => {
+			if (path === rawPath) {
+				const origRead = handle.read.bind(handle);
+				handle.read = (async (...args: Parameters<FileHandle["read"]>) => {
+					const result = await origRead(...args);
+					if (!controller.signal.aborted) controller.abort(reason);
+					return result;
+				}) as FileHandle["read"];
+			} else if (path.endsWith(".tmp")) {
+				handle.write = (async () => {
+					writeCalls += 1;
+					throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+				}) as FileHandle["write"];
+			}
+		};
+
+		await assert.rejects(
+			compressFileZstd(rawPath, join(outDir, "out.zst"), { workers: 1, signal: controller.signal }),
+			(error) => error === reason,
+		);
+
+		assert.equal(writeCalls, 0);
+		assert.deepEqual(readdirSync(outDir), []);
+	});
+
+	test("compression with one worker finishes the first segment before reading the second", async () => {
+		const dir = makeTempDir();
+		const outDir = join(dir, "out");
+		mkdirSync(outDir);
+		const rawPath = join(dir, "raw.bin");
+		writeFileSync(rawPath, "");
+
+		const diskFull = Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+		let readCalls = 0;
+		handleHook.fn = (path, handle) => {
+			if (path === rawPath) {
+				handle.read = (async (buffer: Uint8Array, offset: number, length: number) => {
+					readCalls += 1;
+					if (readCalls === 1) {
+						buffer.fill(0x62, offset, offset + length);
+						return { bytesRead: length, buffer };
+					}
+					throw Object.assign(new Error("simulated second-segment read failure"), { code: "EIO" });
+				}) as FileHandle["read"];
+			} else if (path.endsWith(".tmp")) {
+				handle.write = (async () => {
+					throw diskFull;
+				}) as FileHandle["write"];
+			}
+		};
+
+		await assert.rejects(
+			compressFileZstd(rawPath, join(outDir, "out.zst"), { workers: 1 }),
+			(error) => error === diskFull,
+		);
+
+		assert.equal(readCalls, 1);
 		assert.deepEqual(readdirSync(outDir), []);
 	});
 });
