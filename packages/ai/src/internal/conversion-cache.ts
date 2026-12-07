@@ -14,11 +14,14 @@ type MarkedPayloadHook = { [READONLY_PAYLOAD_HOOK]?: ReadonlyPayloadHookPredicat
 
 /**
  * Whether a provider converter may reuse immutable cached wire message objects for a request with
- * the given `onPayload` hook. Returns `true` when there is no hook, or when the hook carries a
- * live read-only predicate that currently evaluates to `true`.
+ * the given `onPayload` hook. Returns `true` ONLY when `hook` carries an explicit internal
+ * predicate asserting both that the caller's settled input messages are immutable and that `hook`
+ * never mutates the payload in place, and that predicate currently evaluates to `true`.
+ *
+ * Public callers with no `onPayload` hook (or any unmarked hook) own a mutable `Context`, so they
+ * stay uncached and always observe in-place edits to their `Message` objects.
  */
 export function isReadonlyPayloadHook(hook: unknown): boolean {
-	if (hook === undefined) return true;
 	if (typeof hook !== "function") return false;
 	const predicate = (hook as MarkedPayloadHook)[READONLY_PAYLOAD_HOOK];
 	return typeof predicate === "function" && predicate() === true;
@@ -27,12 +30,9 @@ export function isReadonlyPayloadHook(hook: unknown): boolean {
 /**
  * Preserve the read-only payload hook marker when wrapping an inner `onPayload` callback in a
  * wrapper that itself never mutates `payload.messages` / `payload.input` or their items in place.
+ * Never fabricates a marker when `inner` had none.
  */
 export function preserveReadonlyPayloadHook<T extends (...args: never[]) => unknown>(wrapper: T, inner: unknown): T {
-	if (inner === undefined) {
-		(wrapper as unknown as MarkedPayloadHook)[READONLY_PAYLOAD_HOOK] = () => true;
-		return wrapper;
-	}
 	if (typeof inner === "function") {
 		const predicate = (inner as MarkedPayloadHook)[READONLY_PAYLOAD_HOOK];
 		if (typeof predicate === "function") {

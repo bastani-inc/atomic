@@ -760,5 +760,53 @@ describe("provider conversion cache read-only payload hook predicate in createAg
 		} finally {
 			withExt.session.dispose();
 		}
+
+		const contextExtResult = await createTestExtensionsResult(
+			[
+				(api) => {
+					api.on("context", (event) => ({ messages: event.messages }));
+				},
+			],
+			cwd,
+		);
+		const withContextExt = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			sessionManager: SessionManager.inMemory(cwd),
+			settingsManager: SettingsManager.inMemory(),
+			authStorage: AuthStorage.inMemory(),
+			resourceLoader: createTestResourceLoader({ extensionsResult: contextExtResult }),
+			builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
+			noTools: "builtin",
+		});
+		try {
+			const hook = withContextExt.session.agent.onPayload as unknown as Record<symbol, (() => boolean) | undefined>;
+			expect(typeof hook?.[readonlyKey]).toBe("function");
+			expect(hook[readonlyKey]!()).toBe(false);
+		} finally {
+			withContextExt.session.dispose();
+		}
+
+		const withCustomTransform = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			sessionManager: SessionManager.inMemory(cwd),
+			settingsManager: SettingsManager.inMemory(),
+			authStorage: AuthStorage.inMemory(),
+			resourceLoader: createTestResourceLoader(),
+			initialContextTransform: (messages) => messages,
+			builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
+			noTools: "builtin",
+		});
+		try {
+			const hook = withCustomTransform.session.agent.onPayload as unknown as Record<
+				symbol,
+				(() => boolean) | undefined
+			>;
+			expect(typeof hook?.[readonlyKey]).toBe("function");
+			expect(hook[readonlyKey]!()).toBe(false);
+		} finally {
+			withCustomTransform.session.dispose();
+		}
 	});
 });

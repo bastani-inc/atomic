@@ -202,9 +202,7 @@ export function withChatGptCodexTransportRouting<TOptions extends StreamOptions>
 		return finalPayload;
 	};
 	const readonlyKey = Symbol.for("atomic.ai.readonly-payload-hook@1");
-	if (onPayload === undefined) {
-		(wrappedOnPayload as unknown as Record<symbol, () => boolean>)[readonlyKey] = () => true;
-	} else {
+	if (onPayload !== undefined) {
 		const innerPredicate = (onPayload as unknown as Record<symbol, unknown>)[readonlyKey];
 		if (typeof innerPredicate === "function") {
 			(wrappedOnPayload as unknown as Record<symbol, unknown>)[readonlyKey] = innerPredicate;

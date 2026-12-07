@@ -622,9 +622,12 @@ describe("provider conversion cache equivalence (anthropic-messages)", () => {
 			].join("\n\n")}\n\n`;
 			return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
 		};
+		const readonlyNoop = () => undefined;
+		(readonlyNoop as unknown as Record<symbol, () => boolean>)[READONLY_PAYLOAD_HOOK] = () => true;
 		const result = await streamAnthropic(model, { messages } as TranscriptContext, {
 			apiKey: "test-key",
 			fetch: fetchMock as never,
+			onPayload: readonlyNoop,
 		}).result();
 		expect(result.stopReason).toBe("stop");
 		expect(seenPayloads.length).toBe(2);
@@ -1144,6 +1147,80 @@ describe("provider conversion cache mutation isolation and security", () => {
 		const after = JSON.stringify(await captureCompletions(model, messages, true));
 		expect(after).toBe(baseline);
 		expect(after).not.toContain("POISONED");
+	});
+
+	it("keeps public mutable Context callers uncached when no internal read-only marker is present", async () => {
+		const configs = [
+			{
+				label: "openai-completions",
+				streamFn: streamCompletions as (
+					m: Model<Api>,
+					c: TranscriptContext,
+					o: Record<string, unknown>,
+				) => { result: () => Promise<unknown> },
+				model: makeCompletionsModel(),
+			},
+			{
+				label: "anthropic-messages",
+				streamFn: streamAnthropic as (
+					m: Model<Api>,
+					c: TranscriptContext,
+					o: Record<string, unknown>,
+				) => { result: () => Promise<unknown> },
+				model: makeAnthropicModel(),
+			},
+			{
+				label: "openai-responses",
+				streamFn: streamResponses as (
+					m: Model<Api>,
+					c: TranscriptContext,
+					o: Record<string, unknown>,
+				) => { result: () => Promise<unknown> },
+				model: makeResponsesModel(),
+			},
+		];
+
+		for (const { label, streamFn, model } of configs) {
+			const messages: Message[] = [{ role: "system", content: "sys", timestamp: 0 }];
+			for (let t = 0; t < 25; t++) {
+				messages.push(
+					{ role: "user", content: `draft-${t}`, timestamp: t * 2 + 1 },
+					{
+						role: "assistant",
+						content: [{ type: "text", text: `reply-${t}` }],
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						usage: USAGE,
+						stopReason: "stop",
+						timestamp: t * 2 + 2,
+					},
+				);
+			}
+			const sendRaw = async (): Promise<string> => {
+				let wire = "";
+				await streamFn(model, { messages } as TranscriptContext, {
+					apiKey: "test-key",
+					fetch: async (request: Request | string, init?: RequestInit) => {
+						wire = typeof init?.body === "string" ? init.body : await (request as Request).text();
+						return new Response(JSON.stringify({ error: { message: "not sent" } }), {
+							status: 400,
+							headers: { "content-type": "application/json" },
+						});
+					},
+				}).result();
+				return wire;
+			};
+
+			const first = await sendRaw();
+			expect(first, label).toContain("draft-0");
+			// Mutate an earlier message in place: public callers without the internal immutable-input
+			// marker must observe the edit on the next request.
+			(messages[1] as { content: string }).content = "edited-visible-message";
+			const second = await sendRaw();
+			expect(second, label).toContain("edited-visible-message");
+			expect(second, label).not.toContain("draft-0");
+		}
 	});
 
 	it("keeps exported convertMessages and convertResponsesMessages isolated from caller mutations", async () => {

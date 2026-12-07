@@ -792,7 +792,15 @@ async function constructAgentSession(
 		return sanitizedPayload;
 	};
 	const READONLY_PAYLOAD_HOOK = Symbol.for("atomic.ai.readonly-payload-hook@1");
-	const isPreparePayloadReadonly = (): boolean => !extensionRunnerRef.current?.hasHandlers("before_provider_request");
+	const PER_MESSAGE_TRANSFORM = Symbol.for("atomic.context-transform/per-message@1");
+	const hasUntrustedContextTransform =
+		options.initialContextTransform !== undefined &&
+		typeof (options.initialContextTransform as unknown as Record<symbol, unknown>)[PER_MESSAGE_TRANSFORM] !==
+			"function";
+	const isPreparePayloadReadonly = (): boolean =>
+		!hasUntrustedContextTransform &&
+		!extensionRunnerRef.current?.hasHandlers("before_provider_request") &&
+		!extensionRunnerRef.current?.hasHandlers("context");
 	const onPayload: NonNullable<ModelRuntimeSimpleStreamOptions["onPayload"]> = (payload, model) =>
 		preparePayload(payload, model);
 	(onPayload as unknown as Record<symbol, () => boolean>)[READONLY_PAYLOAD_HOOK] = isPreparePayloadReadonly;
