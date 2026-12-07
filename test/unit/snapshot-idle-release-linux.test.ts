@@ -2,14 +2,18 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
 	chmodSync,
+	closeSync,
 	copyFileSync,
 	existsSync,
+	fsyncSync,
 	mkdirSync,
 	mkdtempSync,
+	openSync,
 	readdirSync,
 	readFileSync,
 	rmSync,
 	writeFileSync,
+	writeSync,
 } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -22,7 +26,9 @@ import {
 	saveSnapshot,
 } from "@bastani/atomic";
 import { afterEach, describe, test, vi } from "vitest";
-import { tempOwnerName } from "../../packages/coding-agent/src/core/snapshots/markers.js";
+import { detachedImageShowsListing } from "../../packages/coding-agent/src/core/snapshots/detached-image.js";
+import { readBackingFileStamp } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
+import { readChainMarker, tempOwnerName } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 
 /**
  * Runs right after a release save has read the mounted worktree's files (and, here, found them unchanged), as a
@@ -204,7 +210,7 @@ describe.runIf(canMount)("a Linux release save", () => {
 			join(bin, "sudo"),
 			[
 				"#!/bin/sh",
-				'case "$*" in *loop,ro,norecovery*)',
+				'case "$*" in *loop,ro,nouuid*)',
 				`  mv "${image}" "${image}.aside" && mv "${copy}" "${image}"`,
 				`  "${realSudo}" "$@"; status=$?`,
 				`  mv "${image}" "${copy}" && mv "${image}.aside" "${image}"`,
@@ -241,7 +247,7 @@ describe.runIf(canMount)("a Linux release save", () => {
 		const mountCheck = (owner: number, name: string) => {
 			const folder = join(dirname(image), `.atomic-image-check-${owner}-${tag}-${name}`);
 			mkdirSync(folder);
-			const mounted = spawnSync("sudo", ["-n", "mount", "-o", "loop,ro,norecovery,nouuid", image, folder]);
+			const mounted = spawnSync("sudo", ["-n", "mount", "-o", "loop,ro,nouuid", image, folder]);
 			assert.equal(mounted.status, 0, String(mounted.stderr));
 			return folder;
 		};
@@ -264,5 +270,46 @@ describe.runIf(canMount)("a Linux release save", () => {
 		assert.equal(isMountPoint(w.cwd), true);
 		assert.equal(existsSync(left), false, "the killed process's check is detached and removed");
 		assert.deepEqual(checksLeftMounted(w.root), []);
+	}, 120_000);
+
+	test("never shows a detached image unchanged while its log still holds a write, and its next mount replays it", async () => {
+		const w = await savedWorktree();
+		// The recorded files, on the file system itself: a release unmounts the worktree cleanly, then it is mounted again.
+		const idle = await w.release();
+		assert.equal(idle.saved && idle.unchanged, true, idle.saved ? "" : idle.error.message);
+		await w.mountAgain();
+		const image = w.imagePath();
+		const marker = await readChainMarker(dirname(image));
+		assert.ok(marker?.worktreeListingDigest !== undefined, "the worktree's files are recorded");
+		const file = await readBackingFileStamp(image);
+
+		// A write that reaches the log but not the file system, then a crash: shut it down and detach it.
+		const late = openSync(join(w.cwd, "late.txt"), "w");
+		writeSync(late, "late");
+		fsyncSync(late);
+		closeSync(late);
+		// `shutdown -f` writes the log first and then nothing more, so the new file is in the log only.
+		for (const command of [
+			["xfs_io", "-x", "-c", "shutdown -f", w.cwd],
+			["umount", w.cwd],
+		]) {
+			const ran = spawnSync("sudo", ["-n", ...command], { encoding: "utf8" });
+			assert.equal(ran.status, 0, `${command.join(" ")}: ${ran.stderr}`);
+		}
+		// The kernel releases the worktree's loop device in the background after the unmount.
+		const deadline = Date.now() + 10_000;
+		while (spawnSync("losetup", ["-j", image], { encoding: "utf8" }).stdout.trim() !== "" && Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, 100));
+		}
+		assert.equal(spawnSync("losetup", ["-j", image], { encoding: "utf8" }).stdout.trim(), "");
+
+		// Read without replaying the log, the image would show the recorded files: the check must not take that view.
+		assert.equal(
+			await detachedImageShowsListing(image, "xfs-raw", marker.worktreeListingDigest, file, undefined),
+			undefined,
+		);
+		assert.deepEqual(checksLeftMounted(w.root), []);
+		await w.mountAgain();
+		assert.equal(readFileSync(join(w.cwd, "late.txt"), "utf8"), "late");
 	}, 120_000);
 });

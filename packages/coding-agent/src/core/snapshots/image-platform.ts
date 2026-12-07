@@ -3404,10 +3404,11 @@ export interface ReadOnlyAttach {
 /**
  * Attaches the detached worktree image at `imagePath` read-only at `folder` (an empty folder only this process uses),
  * with the operating system's own tools: `hdiutil attach -readonly` on macOS, `Mount-DiskImage -Access ReadOnly` on
- * Windows, and on Linux a read-only loop mount (`mount -o loop,ro,norecovery`, as root or through `sudo -n`). Returns
+ * Windows, and on Linux a read-only loop mount (`mount -o loop,ro`, as root or through `sudo -n`). Returns
  * where its files show and the function that detaches it again, which throws `ReadOnlyCheckLeftAttached` unless the
- * detach is confirmed. Nothing is written to the image file: on Linux the loop device itself is read-only and XFS
- * doesn't replay its log. Throws when the image can't be attached read-only (already attached on macOS or Windows,
+ * detach is confirmed. Nothing is written to the image file: on Linux the loop device itself is read-only. An XFS
+ * image whose log still holds writes (one detached by a crash) doesn't mount read-only, since replaying the log would
+ * write to it: then the check can't run, instead of showing the files as they were before those writes. Throws when the image can't be attached read-only (already attached on macOS or Windows,
  * refused, the tool or the privileges are missing), so a caller that needs this to prove something falls back to its
  * stricter rule; and throws `ReadOnlyCheckLeftAttached` when an attach that failed or was stopped part way may have
  * left something attached that couldn't be detached.
@@ -3473,7 +3474,7 @@ export async function attachImageReadOnly(
 						"sh",
 						[
 							"-c",
-							'mount -o loop,ro,norecovery,nouuid,nosuid,nodev,noexec "$1" "$2" && losetup --list --noheadings --raw --output BACK-MAJ:MIN,BACK-INO,RO "$(findmnt -n -o SOURCE --mountpoint "$2")"',
+							'mount -o loop,ro,nouuid,nosuid,nodev,noexec "$1" "$2" && losetup --list --noheadings --raw --output BACK-MAJ:MIN,BACK-INO,RO "$(findmnt -n -o SOURCE --mountpoint "$2")"',
 							"sh",
 							imagePath,
 							folder,
