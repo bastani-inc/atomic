@@ -3,6 +3,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, 
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { test, vi } from "vitest";
+import { DEFAULT_REQUEST_TIMEOUT_MS } from "../../packages/coding-agent/src/modes/rpc/rpc-command-timeouts.js";
 import { removeTempRootReleasingBroker } from "../helpers/detached-broker.js";
 import { prepareAgentDir, prepareInstalledPackage } from "../helpers/event-loop-guard-fixture.js";
 import { type PtyProgram, startPtyProgram } from "../helpers/pty-program.js";
@@ -504,6 +505,8 @@ childProcess.spawn = function (command, args, ...rest) {
 require("node:module").syncBuiltinESMExports();
 `;
 
+// This child never announces itself, as an older release's would not, so the host waits for it as long as it waits for
+// any answer from its engine (DEFAULT_REQUEST_TIMEOUT_MS) before it starts a fresh one: the test runs that much longer.
 test(
 	"an older prewarmed child that does not advertise verified handoff is discarded even across an httpProxy edit",
 	async () => {
@@ -561,12 +564,12 @@ export default (pi) => pi.on("session_start", async (_event, ctx) => {
 					TERM: "xterm-256color",
 					CI: "0",
 				},
-				timeoutMs: REAL_STARTUP_TIMEOUT_MS,
+				timeoutMs: REAL_STARTUP_TIMEOUT_MS + DEFAULT_REQUEST_TIMEOUT_MS,
 				cols: 120,
 				rows: 40,
 			});
 			await program.waitForScreen((screen) => screen.includes("❯"), REAL_STARTUP_TIMEOUT_MS, "the prompt");
-			const deadline = Date.now() + REAL_STARTUP_TIMEOUT_MS;
+			const deadline = Date.now() + REAL_STARTUP_TIMEOUT_MS + DEFAULT_REQUEST_TIMEOUT_MS;
 			while (!existsSync(seen)) {
 				assert.ok(Date.now() < deadline, "the engine never started its session");
 				await sleep(50);
@@ -600,7 +603,7 @@ export default (pi) => pi.on("session_start", async (_event, ctx) => {
 			await removeTempRootReleasingBroker(root, agentDir);
 		}
 	},
-	REAL_STARTUP_TEST_TIMEOUT_MS,
+	REAL_STARTUP_TEST_TIMEOUT_MS + DEFAULT_REQUEST_TIMEOUT_MS,
 );
 
 test(
