@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { renameSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
@@ -16,6 +16,14 @@ import {
 } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
 
 type Hook = ((path: string) => Promise<void> | void) | undefined;
+type OpenHook =
+	| ((
+			path: string,
+			handle: Awaited<ReturnType<typeof import("node:fs/promises").open>>,
+	  ) =>
+			| Promise<Awaited<ReturnType<typeof import("node:fs/promises").open>>>
+			| Awaited<ReturnType<typeof import("node:fs/promises").open>>)
+	| undefined;
 
 const faults = vi.hoisted(() => ({
 	/** Runs after a successful read, so a paused reader holds what it read. */
@@ -24,6 +32,8 @@ const faults = vi.hoisted(() => ({
 	unlink: undefined as Hook,
 	/** Runs before the rename, with its source path. */
 	rename: undefined as Hook,
+	/** Runs after open resolves, letting a test wrap the returned FileHandle. */
+	open: undefined as OpenHook,
 }));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -45,7 +55,11 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 		await faults.rename?.(String(args[0]));
 		return actual.rename(...args);
 	}) as typeof actual.rename;
-	const replaced = { readFile, lstat, unlink, rename };
+	const open = (async (...args: Parameters<typeof actual.open>) => {
+		const handle = await actual.open(...args);
+		return faults.open ? await faults.open(String(args[0]), handle) : handle;
+	}) as typeof actual.open;
+	const replaced = { readFile, lstat, unlink, rename, open };
 	return { ...actual, ...replaced, default: { ...actual, ...replaced } };
 });
 
@@ -120,6 +134,7 @@ describe("local snapshot store under slow writers and failing file calls", () =>
 		faults.lstat = undefined;
 		faults.unlink = undefined;
 		faults.rename = undefined;
+		faults.open = undefined;
 		await rm(tempDir, { recursive: true, force: true });
 	});
 
@@ -415,6 +430,69 @@ describe("local snapshot store under slow writers and failing file calls", () =>
 		} finally {
 			natives.renameReplacingAsync = nativeRename;
 		}
+	});
+
+	it("closes a staged temp file once and removes it when handle.close fails during putIfAbsent", async () => {
+		const store = new LocalSnapshotObjectStore(rootDir);
+		const payload = new TextEncoder().encode("staged payload");
+		const sha256 = sha256Bytes(payload);
+		const key = dataObjectKey(sha256);
+		let closeCalls = 0;
+		const events: string[] = [];
+		faults.open = (path, handle) => {
+			if (!path.includes(".put-")) return handle;
+			const origClose = handle.close.bind(handle);
+			handle.close = async () => {
+				closeCalls += 1;
+				events.push("close");
+				await origClose();
+				throw errnoError("EIO");
+			};
+			return handle;
+		};
+		faults.unlink = (path) => {
+			if (path.includes(".put-")) events.push("unlink");
+		};
+
+		await assert.rejects(
+			() => store.putIfAbsent(key, payload, { sha256, size: payload.byteLength }),
+			(error: unknown) => error instanceof SnapshotStoreError && error.code === "unreachable",
+		);
+		assert.equal(closeCalls, 1);
+		assert.deepEqual(events, ["close", "unlink"]);
+		assert.deepEqual(await readdir(join(rootDir, ".tmp")), []);
+		assert.equal(await store.head(key), undefined);
+	});
+
+	it("closes the staged temp handle once before unlinking it when verification rejects a mismatched payload", async () => {
+		const store = new LocalSnapshotObjectStore(rootDir);
+		const payload = new TextEncoder().encode("actual bytes");
+		const wrongSha = sha256Bytes(new TextEncoder().encode("other bytes"));
+		const key = dataObjectKey(wrongSha);
+		let closeCalls = 0;
+		const events: string[] = [];
+		faults.open = (path, handle) => {
+			if (!path.includes(".put-")) return handle;
+			const origClose = handle.close.bind(handle);
+			handle.close = async () => {
+				closeCalls += 1;
+				await origClose();
+				events.push("close");
+			};
+			return handle;
+		};
+		faults.unlink = (path) => {
+			if (path.includes(".put-")) events.push("unlink");
+		};
+
+		await assert.rejects(
+			() => store.putIfAbsent(key, payload, { sha256: wrongSha, size: payload.byteLength }),
+			(error: unknown) => error instanceof SnapshotStoreError && error.code === "corrupt",
+		);
+		assert.equal(closeCalls, 1);
+		assert.deepEqual(events, ["close", "unlink"]);
+		assert.deepEqual(await readdir(join(rootDir, ".tmp")), []);
+		assert.equal(await store.head(key), undefined);
 	});
 });
 

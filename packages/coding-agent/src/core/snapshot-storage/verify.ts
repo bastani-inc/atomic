@@ -35,8 +35,12 @@ const PROBE_RECORD_FORMAT = "atomic-storage-probe";
 const PROBE_RECORD_MAX_BYTES = 1024;
 /** Write-and-read attempts before the probe reports that it never read its own record back. */
 const PROBE_ATTEMPTS = 3;
+interface InFlightProbe {
+	readonly done: Promise<void>;
+}
+
 /** Probes of one storage location in this process run one at a time, so they never overwrite each other. */
-const probesInFlight = new Map<string, Promise<unknown>>();
+const probesInFlight = new Map<string, InFlightProbe>();
 
 function probeRecord(nonce: string, writtenAt: Date): Uint8Array {
 	return new TextEncoder().encode(
@@ -66,18 +70,14 @@ function parseProbeRecord(bytes: Uint8Array | undefined): { readonly nonce: stri
 	return Number.isFinite(Date.parse(record.writtenAt)) ? { nonce: record.nonce } : undefined;
 }
 
-/** Waits for another probe to settle, but rejects as soon as this caller's own `signal` aborts. */
-function waitUnlessAborted(running: Promise<unknown>, signal: AbortSignal | undefined): Promise<void> {
-	const settled = running.then(
-		() => undefined,
-		() => undefined,
-	);
-	if (signal === undefined) return settled;
+/** Waits for another probe to finish, but rejects as soon as this caller's own `signal` aborts. */
+function waitUnlessAborted(done: Promise<void>, signal: AbortSignal | undefined): Promise<void> {
+	if (signal === undefined) return done;
 	signal.throwIfAborted();
 	return new Promise<void>((resolve, reject) => {
 		const onAbort = () => reject(signal.reason);
 		signal.addEventListener("abort", onAbort, { once: true });
-		void settled.then(() => {
+		void done.then(() => {
 			signal.removeEventListener("abort", onAbort);
 			resolve();
 		});
@@ -107,14 +107,19 @@ export async function probeSnapshotStorage(
 	for (;;) {
 		const running = probesInFlight.get(location);
 		if (running === undefined) break;
-		await waitUnlessAborted(running, options?.signal);
+		await waitUnlessAborted(running.done, options?.signal);
 	}
-	const probe = probeStorageOnce(store, options?.signal);
-	probesInFlight.set(location, probe);
+	let finish!: () => void;
+	const done = new Promise<void>((resolve) => {
+		finish = resolve;
+	});
+	const entry: InFlightProbe = { done };
+	probesInFlight.set(location, entry);
 	try {
-		return await probe;
+		return await probeStorageOnce(store, options?.signal);
 	} finally {
-		if (probesInFlight.get(location) === probe) probesInFlight.delete(location);
+		if (probesInFlight.get(location) === entry) probesInFlight.delete(location);
+		finish();
 	}
 }
 
