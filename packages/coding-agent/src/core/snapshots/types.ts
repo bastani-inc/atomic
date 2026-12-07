@@ -17,6 +17,7 @@ import {
 	type SnapshotSettingLayer,
 	type SnapshotStorageKind,
 	type SnapshotStorageTuning,
+	type SnapshotStoreErrorCode,
 } from "../snapshot-storage/index.js";
 
 export type {
@@ -192,7 +193,7 @@ export function toSnapshotError(error: unknown): SnapshotError {
 				cause: error,
 			});
 		}
-		const codeMap: Record<string, SnapshotErrorCode> = {
+		const codeMap: Partial<Record<SnapshotStoreErrorCode, SnapshotErrorCode>> = {
 			"credentials-missing": "credentials-missing",
 			"credentials-invalid": "credentials-invalid",
 			"credentials-expired": "credentials-expired",
@@ -203,15 +204,12 @@ export function toSnapshotError(error: unknown): SnapshotError {
 			corrupt: "corrupt",
 			"invalid-setting": "invalid-setting",
 			"size-limit-exceeded": "image-too-large",
-			"encryption-key-missing": "invalid-setting",
-			"encryption-key-invalid": "invalid-setting",
 			"invalid-key": "corrupt",
 			"not-found": "corrupt",
 			"precondition-failed": "chain-conflict",
 			"storage-not-found": "storage-not-found",
 			"no-space": "no-space",
 			"request-rejected": "request-rejected",
-			unsupported: "io",
 		};
 		const mappedCode = codeMap[error.code] ?? "io";
 		return new SnapshotError({
