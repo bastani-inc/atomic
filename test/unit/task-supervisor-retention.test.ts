@@ -24,6 +24,7 @@ import {
 import { ownerTaskViewSource } from "../../packages/coding-agent/src/core/tasks/task-view-source.js";
 import { lookupOwnedTask } from "../../packages/coding-agent/src/core/tools/bash-pty-native.js";
 import { TaskToolError } from "../../packages/coding-agent/src/core/tools/shell-task-status.js";
+import { shellGate } from "../../packages/coding-agent/test/helpers/shell-gate.js";
 import { sleep } from "../helpers/runtime.js";
 
 /** Thousands of finished tasks, many times the retention, so a missing bound cannot pass. */
@@ -429,13 +430,17 @@ test.runIf(process.platform !== "win32")(
 	async () => {
 		const h = await harness({ dispatch: true });
 		try {
-			const intent: C.CommandIntent = { kind: "command", command: "cat", terminal: { kind: "pipe" } };
+			const gate = shellGate("bash", "printf kept");
+			const intent: C.CommandIntent = {
+				kind: "command",
+				command: gate.command,
+				terminal: { kind: "pty", columns: 80, rows: 24 },
+			};
 			const command = value(await h.supervisor.startCommandTask(h.owner, intent, "shell" as C.OperationId));
 			const stdin = value(h.supervisor.taskStdin(command));
 			const write = (operation: string, data: C.InputData) =>
 				h.supervisor.writeTaskInput(stdin, operation as C.OperationId, data);
-			value(await write("kept", { kind: "bytes", bytes: Buffer.from("kept") }));
-			value(await write("eof", { kind: "eof" }));
+			gate.open();
 			assert.equal(value(await h.supervisor.waitForTask(command, CONVERGE_TIMEOUT_MS)).kind, "settled");
 			const id = idOf(h, command) as C.TaskId;
 			const view = ownerTaskViewSource(h.store);

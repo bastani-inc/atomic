@@ -15,7 +15,7 @@ import {
 	formatTaskCompletion,
 	withoutSupersededAttempts,
 } from "../../packages/coding-agent/src/core/tasks/completion.js";
-import type { OperationId, OwnerId, Sequence, TaskId } from "../../packages/coding-agent/src/core/tasks/contracts.js";
+import type { OwnerId, Sequence, TaskId } from "../../packages/coding-agent/src/core/tasks/contracts.js";
 import { OwnerTaskStore } from "../../packages/coding-agent/src/core/tasks/owner-store.js";
 import { loadTaskOwnTranscriptHistory } from "../../packages/coding-agent/src/core/tasks/supervisor.js";
 import { taskBoardGroups } from "../../packages/coding-agent/src/modes/interactive/components/task-board.js";
@@ -24,6 +24,7 @@ import { renderTaskFooter } from "../../packages/coding-agent/src/modes/interact
 import { TaskNavigation } from "../../packages/coding-agent/src/modes/interactive/components/task-navigation.js";
 import { ToolExecutionComponent } from "../../packages/coding-agent/src/modes/interactive/components/tool-execution.js";
 import { initTheme } from "../../packages/coding-agent/src/modes/interactive/theme/theme.js";
+import { shellGate } from "../../packages/coding-agent/test/helpers/shell-gate.js";
 import type { AgentConfig } from "../../packages/subagents/src/agents/agent-types.ts";
 import { SubagentParams } from "../../packages/subagents/src/extension/schemas.js";
 import {
@@ -67,8 +68,7 @@ import { stripVTControlCharacters } from "../helpers/visible-text.ts";
 const LIVE_CHILD_TIMEOUT_MS = 120_000;
 const RECORD_WAIT_MS = 30_000;
 const shellTool = process.platform === "win32" ? "powershell" : "bash";
-const shellCommand =
-	process.platform === "win32" ? "$v = [Console]::ReadLine(); Write-Output 'built'" : "read v; printf built";
+const shellPrint = shellTool === "powershell" ? "Write-Output 'built'" : "printf built";
 
 /** Alt+W as a terminal sends it: Esc, then the key. */
 const ALT_W = "\x1bw";
@@ -235,12 +235,13 @@ test(
 		);
 		cleanups.push(stopWakes);
 		let waitedOn = "";
+		const gate = shellGate(shellTool, shellPrint);
 		env.faux.setResponses([
 			fauxAssistantMessage(
 				[
 					fauxToolCall(
 						shellTool,
-						{ command: shellCommand, wait: { kind: "background" }, timeout: 60 },
+						{ command: gate.command, wait: { kind: "background" }, timeout: 60 },
 						{ id: "sh-1" },
 					),
 				],
@@ -363,7 +364,11 @@ test(
 		inspector.handleInput(ALT_W);
 		await settle();
 		const shellPage = screen(100);
-		assert.match(shellPage, /^▔+\n {2}.+\n {2}shell\b/, `alt+w opens the shell the child waits on: ${shellPage}`);
+		assert.match(
+			shellPage,
+			/^▔+\n(?: {2}.+\n)+ {2}shell\b/,
+			`alt+w opens the shell the child waits on: ${shellPage}`,
+		);
 		assert.match(shellPage, /Retained shell output/, "alt+w opens the shell's output");
 		assert.match(shellPage, /← builder/, "back leads to the waiting child");
 		inspector.handleInput("\x1b[D");
@@ -380,7 +385,7 @@ test(
 		const shellFromRow = screen(100);
 		assert.match(
 			shellFromRow,
-			/^▔+\n {2}.+\n {2}shell\b/,
+			/^▔+\n(?: {2}.+\n)+ {2}shell\b/,
 			`alt+w on the Waiting row opens its shell: ${shellFromRow}`,
 		);
 		assert.match(shellFromRow, /Retained shell output/);
@@ -430,12 +435,7 @@ test(
 		assert.deepEqual(waitedOnCalls(released.waitingOn), [{ toolCallId: "wait-1", toolName: shellTool }]);
 		const shellTask = host.resolveTask(waitedOn as TaskId);
 		assert.ok(shellTask.ok);
-		const input = host.ownerBinding.supervisor.taskStdin(shellTask.value);
-		assert.ok(input.ok);
-		await host.ownerBinding.supervisor.writeTaskInput(input.value, randomUUID() as OperationId, {
-			kind: "bytes",
-			bytes: Buffer.from("go\n"),
-		});
+		gate.open();
 
 		const finished = await recordUntil(
 			owner,
