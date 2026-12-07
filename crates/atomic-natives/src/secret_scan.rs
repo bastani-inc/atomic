@@ -56,7 +56,7 @@ pub struct SecretScanOptions<'env> {
 	/// How far each pattern's match is widened on both sides before the overlap check, by pattern index.
 	pub edges: Vec<u32>,
 	/// The most threads the scan reads and matches on: the save's `snapshots.threads`. Without it, up to 8. Never more
-	/// than the CPUs the process may use or than there are 8 MiB windows to read; `0` rejects.
+	/// than the CPUs the process may use nor, when there are any, than there are 8 MiB windows to read; `0` rejects.
 	pub max_threads: Option<u32>,
 	/// An `AbortSignal` that stops the scan when it aborts during the call; the scan then rejects. Only an abort after
 	/// the call starts is seen, so check the signal before calling. The binding sets the signal's `onabort`, so pass a

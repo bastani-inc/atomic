@@ -1325,7 +1325,7 @@ export interface SecretScanOptions {
   edges: Array<number>
   /**
    * The most threads the scan reads and matches on: the save's `snapshots.threads`. Without it, up to 8. Never more
-   * than the CPUs the process may use or than there are 8 MiB windows to read; `0` rejects.
+   * than the CPUs the process may use nor, when there are any, than there are 8 MiB windows to read; `0` rejects.
    */
   maxThreads?: number
   /**

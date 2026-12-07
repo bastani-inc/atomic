@@ -352,13 +352,13 @@ fn verify_open_file_segments(
 }
 
 /// Bytes of a file's 4 KiB blocks that [`block_digests`] hands to a thread at a time; it never starts more threads
-/// than there are runs.
+/// than there are runs, except the one thread it starts when there are none.
 const BLOCK_DIGEST_RUN: u64 = 4 * 1024 * 1024;
 
 /// The SHA-256 of every 4 KiB block of the file at `path` from byte `start` to its end, the last block possibly
 /// partial, as concatenated 32-byte digests. Runs of blocks are hashed on as many threads as the process may use
 /// ([`std::thread::available_parallelism`], which follows its CPU affinity and, on Linux, its cgroup CPU quota), or on
-/// at most `threads` of them; never more than there are 4 MiB runs. Each thread reads 1 MiB at a time, and each
+/// at most `threads` of them; never more than there are 4 MiB runs, or one when there are none. Each thread reads 1 MiB at a time, and each
 /// digest depends only on its own block, so the result is the same for any number of threads.
 pub fn block_digests(
 	path: &Path,

@@ -8,7 +8,8 @@ pub fn available_cpus() -> usize {
 }
 
 /// How many threads a job splits `units` pieces of work over: `requested`, or `available` (the CPUs the process may
-/// use) when there is no request, and never more than `available` or than there are units, nor fewer than one.
+/// use) when there is no request. Never more than `available`, never more than `units` when there is any work, and
+/// never fewer than one, so a job with no work still gets one thread.
 pub fn worker_threads(requested: Option<usize>, units: u64, available: usize) -> usize {
 	requested
 		.unwrap_or(available)
