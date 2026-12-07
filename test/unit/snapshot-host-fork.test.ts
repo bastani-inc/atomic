@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
@@ -208,7 +208,7 @@ describe.skipIf(process.platform === "win32")("a host fork", () => {
 		assert.ok(readFileSync(pool.image("w1")).equals(pool.generations[1]!));
 	});
 
-	test("keeps an image already at its path, and refuses as the commands it mirrors do", async () => {
+	test("forks only into a new worktree, and refuses as the commands it mirrors do", async () => {
 		const pool = await forkHost();
 		const fork = (extra: object = {}) =>
 			hostForkSnapshot({
@@ -224,6 +224,18 @@ describe.skipIf(process.platform === "win32")("a host fork", () => {
 		assert.equal(kept.code, "chain-conflict");
 		assert.equal(readFileSync(pool.image("w1"), "utf8"), "a worktree already here");
 		assert.deepEqual(pool.helper.ops, []);
+
+		// A worktree Atomic already has: the second fork into a slot changes nothing there.
+		const first = await fork({ into: pool.slot("w3") });
+		const placed = readFileSync(pool.image("w3"));
+		pool.helper.clear();
+		const again = await refusal(() => fork({ into: pool.slot("w3"), imagePath: pool.image("w3b") }));
+		assert.equal(again.code, "chain-conflict");
+		assert.match(again.message, /Atomic already has a worktree at/u);
+		assert.ok(readFileSync(pool.image("w3")).equals(placed));
+		assert.equal(existsSync(pool.image("w3b")), false);
+		assert.deepEqual(pool.helper.ops, []);
+		assert.equal(first.generation, 0);
 
 		const missing = await refusal(() => fork({ into: pool.slot("w2"), fromChain: "nowhere" }));
 		assert.equal(missing.code, "no-chain");
@@ -261,7 +273,7 @@ describe.skipIf(process.platform === "win32")("a host fork", () => {
 		const record = join(pool.sandbox.root, "record.json");
 		writeFileSync(record, JSON.stringify(RECORD));
 		const flags = ["--from-chain", "src", "--from-storage", pool.sourceUrl, "--into", pool.slot("w1")];
-		for (const refused of [["--head-must-be", "0"], ["--new-chain"], ["--expect-generation", "1"]]) {
+		for (const refused of [["--head-must-be", "0"], ["--new-chain"], ["--expect-generation", "1"], ["--force"]]) {
 			const { code, out } = await run(["host", "fork", ...flags, ...refused]);
 			assert.equal(code, 2, out);
 		}
@@ -294,5 +306,67 @@ describe.skipIf(process.platform === "win32")("a host fork", () => {
 		assert.deepEqual(storeContents(pool.sourceDir), sourceBefore);
 		assert.deepEqual(storeContents(pool.destDir), {});
 		assert.ok(readFileSync(pool.image("w1")).equals(pool.generations[0]!));
+	});
+
+	test("refuses a stack over snapshots.maxDiffBytes before it fetches or places anything", async () => {
+		const pool = await forkHost();
+		const cacheBefore = storeContents(pool.host.snapshots.baseCacheDir);
+		const over = await refusal(() =>
+			hostForkSnapshot({
+				into: pool.slot("w1"),
+				fromChain: "src",
+				from: { storage: pool.sourceUrl },
+				expect: RECORD,
+				...pool.host,
+				snapshots: { ...pool.host.snapshots, maxDiffBytes: 1024 },
+			}),
+		);
+		assert.equal(over.code, "image-too-large");
+		assert.equal(existsSync(pool.image("w1")), false);
+		assert.deepEqual(storeContents(pool.host.snapshots.baseCacheDir), cacheBefore);
+		assert.deepEqual(pool.helper.ops, []);
+	});
+
+	test("makes nothing in a local store that isn't there, the source's or the base store's", async () => {
+		const pool = await forkHost();
+		const gone = join(pool.sandbox.root, "no-such-store");
+		const fork = (extra: object) =>
+			hostForkSnapshot({
+				into: pool.slot("w1"),
+				fromChain: "src",
+				from: { storage: pool.sourceUrl },
+				expect: RECORD,
+				...pool.host,
+				...extra,
+			});
+		const source = await refusal(() => fork({ from: { storage: pathToFileURL(gone).toString() } }));
+		assert.equal(source.code, "invalid-setting");
+		assert.equal(existsSync(gone), false);
+		const base = await refusal(() =>
+			fork({ snapshots: { ...pool.host.snapshots, baseStorage: pathToFileURL(gone).toString() } }),
+		);
+		assert.equal(base.code, "invalid-setting");
+		assert.equal(existsSync(gone), false);
+		assert.deepEqual(pool.helper.ops, []);
+	});
+
+	test("needs the base's record in the worktree's own base store, which its first save reads", async () => {
+		const pool = await forkHost();
+		const baseRecords = readdirSync(pool.sandbox.storeDir, { recursive: true, encoding: "utf8" }).filter((name) =>
+			/bases[\\/]base-[0-9a-f]+\.json$/u.test(name),
+		);
+		assert.equal(baseRecords.length, 1, baseRecords.join(", "));
+		rmSync(join(pool.sandbox.storeDir, baseRecords[0]!));
+		await refusal(() =>
+			hostForkSnapshot({
+				into: pool.slot("w1"),
+				fromChain: "src",
+				from: { storage: pool.sourceUrl },
+				expect: RECORD,
+				...pool.host,
+			}),
+		);
+		assert.equal(existsSync(pool.image("w1")), false);
+		assert.deepEqual(pool.helper.ops, []);
 	});
 });

@@ -210,7 +210,7 @@ const HOST_HELP = `Usage:
   ${APP_NAME} snapshots host seed <file|baseId> [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--json]
   ${APP_NAME} snapshots host verify [--all] [--json]
   ${APP_NAME} snapshots host detach --image <path> [--mount-helper <socket>] [--mount-helper-image-dir <dir>] [--json]
-  ${APP_NAME} snapshots host fork --from-chain <chain-id> [--generation <n> | --snapshot <id>] --from-storage <url> [--from-credential-file <path>] [--from-encryption-key-file <path>] --into <dir> [--chain <chain-id>] [--image <path>] [--force] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--expect <file|json>] [--expect-generation <n>] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--json]
+  ${APP_NAME} snapshots host fork --from-chain <chain-id> [--generation <n> | --snapshot <id>] --from-storage <url> [--from-credential-file <path>] [--from-encryption-key-file <path>] --into <dir> [--chain <chain-id>] [--image <path>] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--expect <file|json>] [--expect-generation <n>] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--json]
   ${APP_NAME} snapshots host init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--force] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n>] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--json]
   ${APP_NAME} snapshots host save [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--turn <id>] [--helper-base-id <id>] [--head-must-be <n>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--scan-secrets-file <path>] [--sleep --memory-encryption-key-file <path> [--memory-snapshot <id>]] [--json] [--json-events]
   ${APP_NAME} snapshots host restore [--snapshots | --no-snapshots] [--chain <chain-id>] [--generation <n> | --snapshot <id>] [--force] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n> [--skip-unacknowledged]] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--into <dir> | --attach-disk] [--image <path>] [--verify-base] [--memory-into <dir> --memory-encryption-key-file <path> [--memory-snapshot <id>]] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--json]
@@ -237,7 +237,8 @@ Commands for a program that runs worktrees for others (a pool host), usually wit
               --generation or --snapshot), read from --from-storage only: the image is that generation's base with
               its layers, attached against the record of generation 0 (--expect). It publishes nothing and writes to
               no store; the worktree's next host save publishes generation 1 of the chain it names, diffed against
-              the base. An image already at the image path is kept unless --force.
+              the base. The worktree must be new: nothing at its image path or mounted at its folder, and no
+              record of it, so a fork never replaces anything.
   init, save, restore, rollback
               The commands of the same name, with the host options below. host restore doesn't fork: host fork
               does, publishing nothing.
@@ -3485,7 +3486,6 @@ async function runSnapshotsSubcommand(
 
 	if (subcommand === "host-fork") {
 		let asJson = false;
-		let force = false;
 		let verifyBase = false;
 		let fromChain: string | undefined;
 		let generation: number | undefined;
@@ -3510,7 +3510,6 @@ async function runSnapshotsSubcommand(
 		for (let i = 1; i < args.length; i++) {
 			const arg = args[i]!;
 			if (arg === "--json") asJson = true;
-			else if (arg === "--force") force = true;
 			else if (arg === "--verify-base") verifyBase = true;
 			else if (arg === "--from-chain") {
 				fromChain = parseFlagValue(args, i, arg);
@@ -3618,7 +3617,6 @@ async function runSnapshotsSubcommand(
 					...(fromEncryptionKeyFile !== undefined ? { encryptionKeyFile: fromEncryptionKeyFile } : {}),
 				},
 				...(imagePath !== undefined ? { imagePath } : {}),
-				...(force ? { force: true } : {}),
 				...(verifyBase ? { verifyBase: true } : {}),
 				...(expectValue !== undefined ? { expect: expectValue } : {}),
 				...(expectGeneration !== undefined ? { expectGeneration } : {}),
