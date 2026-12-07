@@ -1283,14 +1283,18 @@ export async function runAgentTask(input: {
 		queuedAtAdmission ? subagentChildLaunch(input.task, input.intentTask, input.options) : undefined,
 	);
 	if (input.recordChild?.ownerSessionId !== undefined)
-		recordSubagentAdmission(started.value.lease, {
-			ownerSessionId: input.recordChild.ownerSessionId,
-			childId: subagentChildId(runId, index),
-			runId,
-			agent: input.agent,
-			taskId: started.value.taskId,
-			intercomTarget: input.options.intercomSessionName,
-		});
+		recordSubagentAdmission(
+			started.value.lease,
+			{
+				ownerSessionId: input.recordChild.ownerSessionId,
+				childId: subagentChildId(runId, index),
+				runId,
+				agent: input.agent,
+				taskId: started.value.taskId,
+				intercomTarget: input.options.intercomSessionName,
+			},
+			input.host,
+		);
 	if (queuedAtAdmission)
 		queuedChildren.set(started.value.taskId, {
 			childId: subagentChildId(runId, index),

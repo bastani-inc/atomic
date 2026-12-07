@@ -46,6 +46,7 @@ export interface NativeBlockdiffBinding {
 	): Promise<CloneFileOutcome>;
 	/** Moves `from` to `to` only while nothing is at `to`; `false`, with nothing moved, when something is there. */
 	renameNoReplaceAsync(from: string, to: string): Promise<boolean>;
+	fileSystemTypeOfFd(fd: number): number;
 }
 
 const NATIVE_PACKAGE = "@bastani/atomic-natives";
@@ -66,7 +67,8 @@ export function loadNativeBlockdiff(): NativeBlockdiffBinding {
 		typeof binding.closeNativeFd !== "function" ||
 		typeof binding.syncVolume !== "function" ||
 		typeof binding.cloneFile !== "function" ||
-		typeof binding.renameNoReplaceAsync !== "function"
+		typeof binding.renameNoReplaceAsync !== "function" ||
+		typeof binding.fileSystemTypeOfFd !== "function"
 	) {
 		throw new Error("Atomic's native module does not export blockdiff bindings. Rebuild or reinstall Atomic.");
 	}

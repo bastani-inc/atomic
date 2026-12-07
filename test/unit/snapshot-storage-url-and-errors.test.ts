@@ -112,7 +112,7 @@ describe("snapshot storage URL parsing, key validation, and error redaction", ()
 				assert.ok(err instanceof SnapshotConfigError);
 				assert.equal(err.code, "no-storage");
 				assert.match(err.message, /snapshots\.storage/);
-				assert.match(err.message, /--snapshots-storage/);
+				assert.doesNotMatch(err.message, /--snapshots-storage/);
 				assert.match(err.message, /ATOMIC_SNAPSHOTS_STORAGE/);
 				assert.match(err.message, /atomic snapshots on --storage <url>/);
 				assert.match(err.message, /the SDK option snapshots\.storage/);
@@ -136,8 +136,8 @@ describe("snapshot storage URL parsing, key validation, and error redaction", ()
 		assert.doesNotMatch(offErr.message, /turned on|atomic snapshots off/);
 		assert.equal(
 			offErr.hint,
-			"Set an az://, s3://, gs://, or file:// URL with --snapshots-storage <url>. Other ways to set it: " +
-				"`atomic snapshots on --storage <url>` (snapshots.storage in settings.json); ATOMIC_SNAPSHOTS_STORAGE=<url>; " +
+			"Set an az://, s3://, gs://, or file:// URL with ATOMIC_SNAPSHOTS_STORAGE=<url>. Other ways to set it: " +
+				"`atomic snapshots on --storage <url>` (snapshots.storage in settings.json); " +
 				"the SDK option snapshots.storage; or the RPC command set_snapshots. " +
 				"See https://docs.bastani.ai/worktree-snapshots/cloud-storage",
 		);

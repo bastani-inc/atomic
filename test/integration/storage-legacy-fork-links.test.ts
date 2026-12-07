@@ -179,6 +179,8 @@ async function forksOfUnlinkedRows(
 			unlinkedFrom,
 			unlinkedTo,
 		);
+		// The rows after them, each the child of the one before, were linked with their parent missing: broken.
+		await database.run(`UPDATE ${links} SET broken = 1 WHERE session_id = ? AND seq > ?`, "root", unlinkedTo);
 		const source = { store, sessionId: "root", epoch: root.epoch, hashes: [], receipts: new Map() };
 		const reader = await store.createFork(
 			sessionHeader("reader"),
@@ -261,6 +263,32 @@ for (const backend of storageBackends.filter((candidate) => ["SQLite file", "Pos
 			withScope(backend, (database, prefix) =>
 				forksOfUnlinkedRows(database, prefix, { unlinkedFrom: 3, unlinkedTo: 3, legacyShares: 6 }),
 			));
+
+		test("a fork written while the entries index is still being filled in leaves its links to that fill (#6560)", () =>
+			withScope(backend, async (database, prefix) => {
+				const store = await SqlSessionStore.open(database, { prefix });
+				try {
+					const rootEntries = chain("root", 3, null);
+					await store.create(sessionHeader("root"), rootEntries);
+					// As an upgrade leaves the index until it has linked every row stored before it.
+					const sources = sessionLinkTables(prefix).sources;
+					await database.run(
+						`UPDATE ${sources} SET watermark = watermark + 1000000 WHERE source = 'session-entries'`,
+					);
+					await seedLegacyHistory(
+						database,
+						prefix,
+						store,
+						"legacy",
+						[...rootEntries, messageEntry("legacy", rootEntries[2]!.id)],
+						{ donor: "root" },
+					);
+					assert.deepEqual([...(await linksOf(database, prefix, "legacy")).values()], []);
+					assert.equal((await store.load("legacy")).entries.length, 4);
+				} finally {
+					await store.close();
+				}
+			}));
 
 		test("a fork's unlinked rows are linked after the unlinked rows its own segments read (#6560)", () =>
 			withScope(backend, async (database, prefix) => {

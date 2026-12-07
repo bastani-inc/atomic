@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { GITHUB_COPILOT_MODELS } from "@bastani/atomic-ai/providers/github-copilot.models";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { FileAuthStorageBackend } from "../src/core/auth-storage-backends.js";
+import { findInitialModel } from "../src/core/model-resolver.js";
+import { ModelRuntime } from "../src/core/model-runtime.js";
 import { FileModelsStore } from "../src/core/models-store.js";
 import { claimSession } from "../src/core/session-claims.js";
 import { settingsFileTarget, settingsFileTargetAsync } from "../src/core/settings-storage.js";
@@ -126,6 +129,44 @@ describe("Atomic's state files below a folder whose attributes the account can't
 	it("claims a session before resuming it", () => {
 		const release = claimSession("session-1", { agentDir });
 		release();
+	});
+
+	it("reads and saves a GitHub Copilot account's model list there, and starts on a model the list contains", async () => {
+		// The Windows pool case: a guest Atomic's state deep inside another account's profile.
+		const listed = Object.keys(GITHUB_COPILOT_MODELS)[0] ?? "";
+		const entry = (id: string) => ({
+			id,
+			name: id,
+			model_picker_enabled: true,
+			policy: { state: "enabled" },
+			supported_endpoints: ["/chat/completions"],
+			capabilities: { family: id, type: "chat", supports: { streaming: true, tool_calls: true } },
+		});
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+			const request = input instanceof Request ? input : new Request(input, init);
+			if (request.url.endsWith("/models")) return Response.json({ object: "list", data: [entry(listed)] });
+			return new Response("not found", { status: 404 });
+		});
+		try {
+			fs.writeFileSync(
+				join(agentDir, "auth.json"),
+				JSON.stringify({ "github-copilot": { type: "api_key", key: "github_pat_example" } }),
+			);
+			const modelRuntime = await ModelRuntime.create({
+				authPath: join(agentDir, "auth.json"),
+				modelsPath: join(agentDir, "models.json"),
+				allowModelNetwork: false,
+			});
+			const result = await modelRuntime.refresh({ providers: ["github-copilot"], allowNetwork: true });
+
+			assert.equal(result.errors.get("github-copilot")?.message, undefined);
+			const saved = JSON.parse(fs.readFileSync(join(agentDir, "auth.json"), "utf8"));
+			assert.deepEqual(saved["github-copilot"].availableModelIds, [listed]);
+			const initial = await findInitialModel({ scopedModels: [], isContinuing: false, modelRuntime });
+			assert.equal(initial.model?.id, listed);
+		} finally {
+			vi.restoreAllMocks();
+		}
 	});
 });
 

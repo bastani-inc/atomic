@@ -120,6 +120,7 @@ export {
 	type SnapshotHeadOptions,
 	type SnapshotHeadReport,
 	type SnapshotHeadSummary,
+	type SnapshotMemoryImageReport,
 	type SnapshotMountContext,
 	type SnapshotMountController,
 	type SnapshotNotPreserved,

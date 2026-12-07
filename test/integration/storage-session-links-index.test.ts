@@ -121,7 +121,7 @@ function recording(database: SqliteDatabase, statements: string[], anonymous = f
 		new Proxy(target, {
 			get(object, key, receiver) {
 				const value = Reflect.get(object, key, receiver);
-				if (anonymous && key === "databaseIdentity") return () => undefined;
+				if (anonymous && key === "databaseIdentity") return undefined;
 				if (key === "exec" || key === "run" || key === "get" || key === "all")
 					return (sql: string, ...params: unknown[]) => {
 						statements.push(sql);
@@ -168,8 +168,9 @@ function booleanDriver(database: SqliteDatabase): SqliteDatabase {
 }
 
 /**
- * `database`, whose first statement in a transaction that `matches` waits on a writer's lock another connection takes
- * on `table` just before it is sent, and releases once the statement has failed waiting: a lock held for a moment.
+ * `database`, whose first statement in a transaction that `matches` waits on a lock (`mode`, a writer's by default)
+ * another connection takes on `table` just before it is sent, and releases once the statement has failed waiting: a
+ * lock held for a moment.
  * `failure` is what that first attempt of the statement failed with, if it failed.
  */
 function lockedOnce(
@@ -177,6 +178,7 @@ function lockedOnce(
 	url: string,
 	table: string,
 	matches: (sql: string) => boolean,
+	mode = "ROW EXCLUSIVE",
 ): { database: SqliteDatabase; failure(): unknown; end(): Promise<void> } {
 	const holder = new pg.Client({ connectionString: url });
 	let connected: Promise<unknown> | undefined;
@@ -200,7 +202,7 @@ function lockedOnce(
 						try {
 							// Bounded: should this transaction already hold a lock that conflicts, taking it fails rather than hangs.
 							await holder.query("SET LOCAL lock_timeout = '5s'");
-							await holder.query(`LOCK TABLE ${schema?.schema}.${table} IN ROW EXCLUSIVE MODE`);
+							await holder.query(`LOCK TABLE ${schema?.schema}.${table} IN ${mode} MODE`);
 						} catch (error) {
 							await holder.query("ROLLBACK");
 							throw error;
@@ -231,6 +233,33 @@ function lockedOnce(
 			if (connected !== undefined) await holder.end();
 		},
 	};
+}
+
+/** Runs `body` while another store's write on `database` holds its own domain's lock, until it commits. */
+async function duringAnotherWrite(database: SqliteDatabase, body: () => Promise<unknown>): Promise<void> {
+	let release!: () => void;
+	const released = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	let holding!: () => void;
+	const held = new Promise<void>((resolve) => {
+		holding = resolve;
+	});
+	const write = database.transaction(
+		async (transaction) => {
+			await transaction.get("SELECT 1 AS one");
+			holding();
+			await released;
+		},
+		{ concurrency: { kind: "serial", domain: "another_store_table" } },
+	);
+	await held;
+	try {
+		await body();
+	} finally {
+		release();
+		await write;
+	}
 }
 
 /** A store opened as a role that may read and write the tables, but owns none of them. */
@@ -275,6 +304,34 @@ describe.skipIf(postgresSkipReason !== undefined)("the session links' anchored i
 			assert.ok(recorded.includes(STEP), recorded.join(", "));
 		});
 	});
+
+	test("a store swaps the index of a table of exactly 16 MiB itself", async () => {
+		await withPostgresDatabase(async ({ open }) => {
+			const database = await open();
+			await saveSession(database);
+			const limit = 16 * 1024 * 1024;
+			const size = async () =>
+				Number(
+					(await database.get<{ bytes: number }>("SELECT pg_relation_size(?::regclass) AS bytes", LINKS))?.bytes,
+				);
+			let next = 1;
+			const fill = (rows: number) => {
+				const from = next;
+				next += rows;
+				return database.exec(
+					`INSERT INTO ${LINKS} (session_id, seq, entry_id, parent_id, anchor_seq, children, broken) SELECT 'bulk', g, 'entry-' || g, NULL, NULL, 0, 0 FROM generate_series(${from}, ${from + rows - 1}) AS g`,
+				);
+			};
+			while ((await size()) < limit - 2 * 1024 * 1024) await fill(20_000);
+			// Fewer rows than a page holds, so the table grows a page at a time and stops at the limit exactly.
+			while ((await size()) < limit) await fill(20);
+			assert.equal(await size(), limit);
+			await asEarlierRelease(database);
+			assert.equal(await size(), limit);
+			await saveSession(await open());
+			assert.deepEqual(await indexes(database), HOT);
+		});
+	}, 120_000);
 
 	test("a store opening a small table it owns swaps the earlier leaves' index for the anchored one and records the step", async () => {
 		await withPostgresDatabase(async ({ open }) => {
@@ -516,44 +573,19 @@ describe.skipIf(postgresSkipReason !== undefined)("the session links' anchored i
 	test("a store sets the links schema up, and drops an earlier release's fork trigger, beside another store's write", async () => {
 		await withPostgresDatabase(async (scope) => {
 			const other = await scope.open();
-			const holdOtherWrite = async (body: () => Promise<void>) => {
-				let release!: () => void;
-				const released = new Promise<void>((resolve) => {
-					release = resolve;
-				});
-				let holding!: () => void;
-				const held = new Promise<void>((resolve) => {
-					holding = resolve;
-				});
-				// Another store's write, which holds its own domain's lock until it commits.
-				const write = other.transaction(
-					async (transaction) => {
-						await transaction.get("SELECT 1 AS one");
-						holding();
-						await released;
-					},
-					{ concurrency: { kind: "serial", domain: "another_store_table" } },
-				);
-				await held;
-				try {
-					await body();
-				} finally {
-					release();
-					await write;
-				}
-			};
+			const holdOtherWrite = (body: () => Promise<unknown>) => duringAnotherWrite(other, body);
 			await holdOtherWrite(async () => saveSession(await scope.open({ statementTimeoutMs: 2_000 })));
 			const database = await scope.open();
 			assert.deepEqual(await indexes(database), HOT);
 			await database.exec(
-				"CREATE FUNCTION fork_links_v1() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+				"CREATE FUNCTION session_entries_fork_links_v1_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
 			);
 			await database.exec(
-				"CREATE TRIGGER session_entries_fork_links_v1 AFTER INSERT ON session_entries FOR EACH ROW EXECUTE FUNCTION fork_links_v1()",
+				"CREATE TRIGGER session_entries_fork_links_v1 AFTER INSERT ON session_entries FOR EACH ROW EXECUTE FUNCTION session_entries_fork_links_v1_fn()",
 			);
 			await holdOtherWrite(async () => saveSession(await scope.open({ statementTimeoutMs: 2_000 })));
 			const triggers = await database.all<{ name: string }>(
-				"SELECT tgname AS name FROM pg_trigger WHERE tgname = 'session_entries_fork_links_v1'",
+				"SELECT tgname AS name FROM pg_trigger WHERE tgname = 'session_entries_fork_links_v1' UNION ALL SELECT proname FROM pg_proc WHERE proname = 'session_entries_fork_links_v1_fn'",
 			);
 			assert.deepEqual(triggers, []);
 		});
@@ -583,10 +615,10 @@ describe.skipIf(postgresSkipReason !== undefined)("the session links' anchored i
 			const database = await scope.open();
 			assert.deepEqual(await indexes(database), HOT);
 			await database.exec(
-				"CREATE FUNCTION fork_links_v1() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+				"CREATE FUNCTION session_entries_fork_links_v1_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
 			);
 			await database.exec(
-				"CREATE TRIGGER session_entries_fork_links_v1 AFTER INSERT ON session_entries FOR EACH ROW EXECUTE FUNCTION fork_links_v1()",
+				"CREATE TRIGGER session_entries_fork_links_v1 AFTER INSERT ON session_entries FOR EACH ROW EXECUTE FUNCTION session_entries_fork_links_v1_fn()",
 			);
 			const dropping = lockedOnce(
 				await scope.open({ statementTimeoutMs: 500 }),
@@ -606,7 +638,9 @@ describe.skipIf(postgresSkipReason !== undefined)("the session links' anchored i
 				await dropping.end();
 			}
 			assert.deepEqual(
-				await database.all("SELECT tgname FROM pg_trigger WHERE tgname = 'session_entries_fork_links_v1'"),
+				await database.all(
+					"SELECT tgname AS name FROM pg_trigger WHERE tgname = 'session_entries_fork_links_v1' UNION ALL SELECT proname FROM pg_proc WHERE proname = 'session_entries_fork_links_v1_fn'",
+				),
 				[],
 			);
 		});
@@ -653,6 +687,113 @@ describe.skipIf(postgresSkipReason !== undefined)("the session links' anchored i
 		});
 	}, 60_000);
 
+	test("building the index records its step beside another store's write, and waits out a lock held on the ledger by trying again", async () => {
+		await withPostgresDatabase(async (scope) => {
+			const database = await scope.open();
+			await saveSession(database);
+			await asEarlierRelease(database);
+			await duringAnotherWrite(await scope.open(), async () =>
+				assert.equal(await buildHotSessionLinksIndex(await scope.open({ statementTimeoutMs: 2_000 })), "built"),
+			);
+			assert.deepEqual(await indexes(database), HOT);
+			assert.ok((await steps(database)).includes(STEP));
+
+			await asEarlierRelease(database);
+			const url = new URL(scope.url);
+			if (postgresTestPassword !== undefined) url.password = postgresTestPassword;
+			const recording = lockedOnce(
+				await scope.open({ statementTimeoutMs: 500 }),
+				url.href,
+				"atomic_migrations",
+				(sql) => sql.startsWith("INSERT INTO") && sql.includes("atomic_migrations"),
+				"SHARE",
+			);
+			try {
+				assert.equal(await buildHotSessionLinksIndex(recording.database), "built");
+				const failed = recording.failure();
+				assert.ok(
+					isStorageTransientError(failed),
+					`recording the step failed its first try on the lock: ${failed}`,
+				);
+				assert.equal(failed.outcome, "not-applied");
+			} finally {
+				await recording.end();
+			}
+			assert.ok((await steps(database)).includes(STEP));
+		});
+	}, 60_000);
+
+	test("setting the links schema up outside a store's open drops an earlier release's fork trigger with its function", async () => {
+		await withPostgresDatabase(async ({ open }) => {
+			const database = await open();
+			const store = await SqlSessionStore.open(database, { prefix: "other_" });
+			await store.close();
+			await database.exec(
+				"CREATE FUNCTION other_session_entries_fork_links_v1_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+			);
+			await database.exec(
+				"CREATE TRIGGER other_session_entries_fork_links_v1 AFTER INSERT ON other_session_entries FOR EACH ROW EXECUTE FUNCTION other_session_entries_fork_links_v1_fn()",
+			);
+			// As a release before the ledger recorded the links' setup left it: no record of it, and the leaves' index.
+			await database.exec("DROP INDEX other_snapshot_session_links_anchored");
+			await database.exec(
+				"CREATE INDEX other_snapshot_session_links_leaves ON other_snapshot_session_links (session_id, anchor_seq) WHERE children = 0 AND anchor_seq IS NOT NULL",
+			);
+			await database.run(
+				"DELETE FROM other_atomic_migrations WHERE domain IN ('schema:session-entry-links', 'schema:snapshot-links-hot')",
+			);
+			await ensureSessionEntryLinksSchema(await open(), "other_");
+			// The setup leaves the index alone: only the checked swap, or migrate, builds the anchored one.
+			assert.deepEqual(
+				(
+					await database.all<{ name: string }>(
+						"SELECT indexname AS name FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'other_snapshot_session_links' AND indexname LIKE '%_anchored' OR indexname = 'other_snapshot_session_links_leaves' ORDER BY indexname",
+					)
+				).map((index) => index.name),
+				["other_snapshot_session_links_leaves"],
+			);
+			assert.deepEqual(
+				await database.all<{ name: string }>(
+					"SELECT tgname AS name FROM pg_trigger WHERE tgname LIKE 'other_session_entries_snapshot%' OR tgname LIKE 'other_session_entries_fork%' UNION ALL SELECT proname FROM pg_proc WHERE proname LIKE 'other_session_entries_snapshot%' OR proname LIKE 'other_session_entries_fork%' ORDER BY name",
+				),
+				[
+					{ name: "other_session_entries_snapshot_links" },
+					{ name: "other_session_entries_snapshot_links_fn" },
+					{ name: "other_session_entries_snapshot_pending" },
+					{ name: "other_session_entries_snapshot_pending_fn" },
+					{ name: "other_session_entries_snapshot_refs_delete" },
+					{ name: "other_session_entries_snapshot_refs_delete_fn" },
+				],
+			);
+			assert.ok(
+				(
+					await database.all(
+						"SELECT domain FROM other_atomic_migrations WHERE domain = 'schema:session-entry-links'",
+					)
+				).length === 1,
+			);
+		});
+	});
+
+	test("a role that may not change the schema sets up a complete links schema the ledger has no record of, without DDL", async () => {
+		await withPostgresDatabase(async (scope) => {
+			const database = await scope.open();
+			await saveSession(database);
+			// As a release before the ledger recorded the links' setup left a complete schema.
+			await database.run("DELETE FROM atomic_migrations WHERE domain = ?", "schema:session-entry-links");
+			await withNonOwner(scope, async (writer) => {
+				const statements: string[] = [];
+				await ensureSessionEntryLinksSchema(recording(writer, statements));
+				assert.deepEqual(
+					statements.filter((sql) => /^\s*(CREATE|DROP|ALTER)\b/i.test(sql)),
+					[],
+					"no DDL for objects that are there",
+				);
+			});
+			assert.ok((await steps(database)).includes("schema:session-entry-links"));
+		});
+	});
+
 	test("building the index answers absent where no session was stored, and not-owner for a role that does not own the table", async () => {
 		await withPostgresDatabase(async (scope) => {
 			assert.equal(await buildHotSessionLinksIndex(await scope.open()), "absent");
@@ -672,6 +813,32 @@ describe.skipIf(postgresSkipReason !== undefined)("the session links' anchored i
 			assert.deepEqual(await indexes(database), EARLIER);
 		});
 	});
+});
+
+test("a SQLite store whose entry-links trigger is missing has it again once it is opened", async () => {
+	const directory = makeTempDirectory("atomic-links-trigger-");
+	try {
+		const database = await openNodeSqliteDatabase(`${directory}/sessions.sqlite`);
+		try {
+			await saveSession(database);
+			await database.exec("DROP TRIGGER session_entries_snapshot_pending");
+			await saveSession(database);
+			assert.deepEqual(
+				await database.all(
+					"SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name LIKE 'session_entries_snapshot%' ORDER BY name",
+				),
+				[
+					{ name: "session_entries_snapshot_links" },
+					{ name: "session_entries_snapshot_pending" },
+					{ name: "session_entries_snapshot_refs_delete" },
+				],
+			);
+		} finally {
+			await database.close();
+		}
+	} finally {
+		removeTempDirectory(directory);
+	}
 });
 
 test("building the index answers current on SQLite, which has no such index to build", async () => {

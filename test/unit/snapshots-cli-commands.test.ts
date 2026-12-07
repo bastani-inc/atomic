@@ -652,17 +652,6 @@ describe("atomic snapshots status", () => {
 		const ws = newWorkspace("atomic-cli-status-flags-");
 		const credentialFile = join(ws.root, "cred.json");
 		const helper = join(ws.root, "helper.sock");
-		const longFlags = [
-			"--snapshots",
-			"--snapshots-storage",
-			ws.storageUrl,
-			"--snapshots-chain",
-			"c1",
-			"--snapshots-credential-file",
-			credentialFile,
-			"--snapshots-mount-helper",
-			helper,
-		];
 		const shortFlags = [
 			"--snapshots",
 			"--storage",
@@ -674,7 +663,16 @@ describe("atomic snapshots status", () => {
 			"--mount-helper",
 			helper,
 		];
-		for (const flags of [longFlags, shortFlags]) {
+		for (const second of [
+			"--snapshots-storage",
+			"--snapshots-chain",
+			"--snapshots-credential-file",
+			"--snapshots-mount-helper",
+		]) {
+			const refused = await cli(ws, ["status", second, "value"], { env: {} });
+			assert.equal(refused.code, 2, second);
+		}
+		for (const flags of [shortFlags]) {
 			const result = await cli(ws, ["status", "--json", ...flags], { env: {} });
 			assert.equal(result.code, 0, result.err.join("\n"));
 			const payload = json(result);
@@ -1035,7 +1033,7 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 		assert.ok(helper.ops.includes("checkpoint"), helper.ops.join(","));
 
 		writeImageBlock(a.imagePath, 4096 * 3, 0x32);
-		const secondText = await cli(ws, ["save", "--snapshots-storage", ws.storageUrl, "--chain", "c1"], { env });
+		const secondText = await cli(ws, ["save", "--storage", ws.storageUrl, "--chain", "c1"], { env });
 		assert.equal(secondText.code, 0, secondText.err.join("\n"));
 		assert.deepEqual(secondText.err, []);
 		assert.equal(secondText.out.length, 1);
@@ -1057,13 +1055,9 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 			],
 			err: [],
 		});
-		const stateJson = await cli(
-			ws,
-			["head", "--json", "--snapshots-storage", ws.storageUrl, "--snapshots-chain", "c1"],
-			{
-				env,
-			},
-		);
+		const stateJson = await cli(ws, ["head", "--json", "--storage", ws.storageUrl, "--chain", "c1"], {
+			env,
+		});
 		assert.equal(stateJson.code, 1);
 		assert.equal(json<{ snapshotId: string }>(stateJson).snapshotId, secondId);
 		assert.equal(json<{ head: { generation: number } }>(stateJson).head.generation, 2);
@@ -1082,7 +1076,7 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 				[2, secondId],
 			],
 		);
-		const listText = await cli(ws, ["list", "--snapshots-storage", ws.storageUrl, "--snapshots-chain", "c1"], {
+		const listText = await cli(ws, ["list", "--storage", ws.storageUrl, "--chain", "c1"], {
 			env,
 		});
 		assert.equal(listText.code, 0);
@@ -1458,13 +1452,9 @@ describe("atomic snapshots base and init", () => {
 		const otherSource = join(ws.root, "other.img");
 		writeSparseImage(otherSource);
 		writeImageBlock(otherSource, 4096 * 2, 0x77);
-		const createdText = await cli(
-			ws,
-			["base", "create", "--source-image", otherSource, "--snapshots-storage", ws.storageUrl],
-			{
-				env,
-			},
-		);
+		const createdText = await cli(ws, ["base", "create", "--source-image", otherSource, "--storage", ws.storageUrl], {
+			env,
+		});
 		assert.equal(createdText.code, 0, createdText.err.join("\n"));
 		assert.match(
 			createdText.out[0]!,
@@ -1482,7 +1472,7 @@ describe("atomic snapshots base and init", () => {
 		const freshEnv = { ...env, ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: freshCache };
 		const downloaded = await cli(
 			ws,
-			["host", "ensure", base.base.baseId, "--json", "--verify-base", "--snapshots-storage", ws.storageUrl],
+			["host", "ensure", base.base.baseId, "--json", "--verify-base", "--storage", ws.storageUrl],
 			{
 				env: freshEnv,
 			},
@@ -1543,18 +1533,7 @@ describe("atomic snapshots base and init", () => {
 		const imagePath = join(ws.helperImageDir, "custom.img");
 		const asJson = await cli(
 			ws,
-			[
-				"init",
-				"--json",
-				"--base",
-				baseId,
-				"--snapshots-chain",
-				"c10",
-				"--image",
-				imagePath,
-				"--snapshots-storage",
-				ws.storageUrl,
-			],
+			["init", "--json", "--base", baseId, "--chain", "c10", "--image", imagePath, "--storage", ws.storageUrl],
 			{ cwd: cwdB, env },
 		);
 		assert.equal(asJson.code, 0, asJson.out.join("\n"));
@@ -1646,29 +1625,11 @@ describe("atomic snapshots flags reach the operation they name", () => {
 				`^Error \\(bad-storage-url\\): Snapshots are turned on by --snapshots, but the snapshot storage from ${flag} can't be used, so no snapshots are being saved: Unsupported snapshot storage URL scheme\\. To turn snapshots off instead: leave out --snapshots\\. `,
 				"u",
 			);
-		for (const flag of ["--storage", "--snapshots-storage"]) {
+		for (const flag of ["--storage"]) {
 			const saved = await cli(ws, ["save", "--worktree", worktree, "--snapshots", flag, "foo://x"]);
 			assert.equal(saved.code, 1, saved.err.join("\n"));
 			assert.equal(saved.err.length, 1, saved.err.join("\n"));
 			assert.match(saved.err[0]!, unusable(flag));
-		}
-		// Given both, the last one sets the storage, and that's the one named.
-		for (const [first, last] of [
-			["--snapshots-storage", "--storage"],
-			["--storage", "--snapshots-storage"],
-		] as const) {
-			const saved = await cli(ws, [
-				"save",
-				"--worktree",
-				worktree,
-				"--snapshots",
-				first,
-				ws.storageUrl,
-				last,
-				"foo://x",
-			]);
-			assert.equal(saved.code, 1, saved.err.join("\n"));
-			assert.match(saved.err[0]!, unusable(last), `${first} then ${last}`);
 		}
 	});
 
@@ -1742,7 +1703,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		const image = join(ws.root, "worktree.img");
 		writeSparseImage(image);
 
-		for (const flag of ["--credential-file", "--snapshots-credential-file"]) {
+		for (const flag of ["--credential-file"]) {
 			const errCases: string[][] = [
 				["list", "--storage", cloud, "--chain", "c1", flag, missing],
 				["base", "create", "--source-image", source, "--storage", cloud, flag, missing],
@@ -1894,7 +1855,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		const viaFlag = await cli(ws, ["save", "--json", "--mount-helper", flagged.path], { env });
 		assert.equal(viaFlag.code, 0, viaFlag.out.join("\n"));
 		writeImageBlock(a.imagePath, 4096 * 3, 0x62);
-		const viaLongFlag = await cli(ws, ["save", "--json", "--snapshots-mount-helper", flagged.path], { env });
+		const viaLongFlag = await cli(ws, ["save", "--json", "--mount-helper", flagged.path], { env });
 		assert.equal(viaLongFlag.code, 0, viaLongFlag.out.join("\n"));
 		assert.equal(json(viaLongFlag).generation, 2);
 		assert.deepEqual(
@@ -1928,7 +1889,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		const head = json<{ generations: unknown[] }>(await cli(ws, ["list", "--json"], { env }));
 		assert.equal(head.generations.length, 3);
 
-		const otherChain = await cli(ws, ["save", "--json", "--snapshots-chain", "c7", "--new-chain"], { env });
+		const otherChain = await cli(ws, ["save", "--json", "--chain", "c7", "--new-chain"], { env });
 		assert.equal(otherChain.code, 0, otherChain.out.join("\n"));
 		assert.equal(json(otherChain).chain, "c7");
 		assert.equal(json(otherChain).generation, 1);
@@ -1969,7 +1930,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 				"host",
 				"restore",
 				"--json",
-				"--snapshots-chain",
+				"--chain",
 				"c1",
 				"--into",
 				intoB,
@@ -2013,9 +1974,9 @@ describe("atomic snapshots flags reach the operation they name", () => {
 				intoC,
 				"--expect",
 				'{"digest":"d10"}',
-				"--snapshots-mount-helper",
+				"--mount-helper",
 				flagged.path,
-				"--snapshots-storage",
+				"--storage",
 				ws.storageUrl,
 			],
 			{ env },
@@ -2057,7 +2018,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 			ws,
 			[
 				"rollback",
-				"--snapshots-chain",
+				"--chain",
 				"c1",
 				"--generation",
 				"13",
@@ -2065,7 +2026,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 				intoD,
 				"--mount-helper",
 				flagged.path,
-				"--snapshots-storage",
+				"--storage",
 				ws.storageUrl,
 			],
 			{ env },
@@ -2075,7 +2036,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 			code: 1,
 			out: [],
 			err: [
-				`Error (chain-conflict): "${intoD}" holds a worktree of chain "c1" that Atomic set up, and Atomic can't tell whether it has unsaved changes: it keeps no record of the files in a mount helper's slot, and the helper may keep them in a copy of the image. Nothing was restored. To keep any changes, save the worktree first; to discard them and restore generation 13, run \`atomic snapshots rollback --snapshots-chain c1 --generation 13 --into ${intoD} --mount-helper ${flagged.path} --snapshots-storage ${ws.storageUrl} --force\`.`,
+				`Error (chain-conflict): "${intoD}" holds a worktree of chain "c1" that Atomic set up, and Atomic can't tell whether it has unsaved changes: it keeps no record of the files in a mount helper's slot, and the helper may keep them in a copy of the image. Nothing was restored. To keep any changes, save the worktree first; to discard them and restore generation 13, run \`atomic snapshots rollback --chain c1 --generation 13 --into ${intoD} --mount-helper ${flagged.path} --storage ${ws.storageUrl} --force\`.`,
 			],
 		});
 
@@ -2097,7 +2058,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 				imageE,
 				"--expect",
 				'["x"]',
-				"--snapshots-mount-helper",
+				"--mount-helper",
 				flagged.path,
 				"--verify-base",
 				"--storage",
@@ -2125,16 +2086,16 @@ describe("atomic snapshots flags reach the operation they name", () => {
 				"c1",
 				"--snapshot",
 				ids[1]!,
-				"--snapshots-chain",
+				"--chain",
 				"c2",
 				"--into",
 				intoF,
 				"--image",
 				imageF,
-				"--snapshots-mount-helper",
+				"--mount-helper",
 				flagged.path,
 				"--verify-base",
-				"--snapshots-storage",
+				"--storage",
 				ws.storageUrl,
 				"--from-storage",
 				ws.storageUrl,
@@ -2249,10 +2210,10 @@ describe("atomic snapshots flags reach the operation they name", () => {
 				intoG,
 				"--image",
 				imageG,
-				"--snapshots-mount-helper",
+				"--mount-helper",
 				flagged.path,
 				"--verify-base",
-				"--snapshots-storage",
+				"--storage",
 				ws.storageUrl,
 			],
 			{ env },

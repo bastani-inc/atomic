@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import type { DetachedToolCall, ExtensionContext } from "@bastani/atomic";
 import { vi } from "vitest";
 import type { AgentWakeDispatcher } from "../../packages/coding-agent/src/core/agent-wake-dispatcher.js";
+import { installBuiltinTaskOwnerIdentity } from "../../packages/coding-agent/src/core/extensions/builtin-subagent-task-owner.js";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
 import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
 import type { TaskId } from "../../packages/coding-agent/src/core/tasks/contracts.js";
@@ -25,6 +26,7 @@ import {
 	SUBAGENT_DROP_RELEASED_CHILDREN_EVENT,
 	SUBAGENT_RESERVE_RELEASED_CHILDREN_EVENT,
 } from "../../packages/subagents/src/runs/foreground/released-child-reservations.js";
+import { bindTaskOwnerIdentity } from "../../packages/subagents/src/runs/foreground/released-child-resume.js";
 import {
 	currentChildWorktreeNote,
 	finishingWorktreeStatus,
@@ -241,6 +243,9 @@ export function harness(options: { ownerless?: boolean; answer?: (task: string) 
 		},
 		getSessionName: () => "parent",
 	} as unknown as ExecutorDeps["pi"];
+	// As Atomic's loader gives the shipped extension, and its factory takes, how to find a task owner's identity.
+	installBuiltinTaskOwnerIdentity(atomic);
+	bindTaskOwnerIdentity(atomic);
 	const neverReleased = Promise.withResolvers<void>();
 	const state: Harness = {
 		cwd,

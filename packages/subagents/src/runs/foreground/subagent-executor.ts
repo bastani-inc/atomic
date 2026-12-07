@@ -57,6 +57,8 @@ import {
 	subagentRunsLaunchedBy,
 	subagentScriptChildren,
 	subagentStatusChildren,
+	subagentWaitTaskId,
+	unknownSubagentWaitTarget,
 } from "./subagent-run-control.js";
 import {
 	handingSettlements,
@@ -150,14 +152,22 @@ async function handleManagementRequest(input: {
 			typeof params.id === "string" ? params.id : SUBAGENT_WAIT_ACTION.exampleTaskId,
 		);
 		if (isScriptSubagentCall(ctx)) return waitForScriptChild(ctx, { ...params, budgetMs }, signal);
-		const tree = params.id && subagentChildCardRecord(undefined, params.id);
-		const deadline = tree && tree.taskId === params.id ? worktreeWaitDeadline(tree) : undefined;
+		// A wait takes the ids status and resume take: a child's id or Intercom name waits for the task it runs.
+		const target = params.id === undefined ? undefined : subagentWaitTaskId(ctx, params.id);
+		if (typeof target === "object")
+			return {
+				content: [{ type: "text", text: target.error }],
+				isError: true,
+				details: { mode: "management", results: [], taskError: target.error },
+			};
+		const tree = target && subagentChildCardRecord(undefined, target);
+		const deadline = tree && tree.taskId === target ? worktreeWaitDeadline(tree) : undefined;
 		const waitSignal = deadline ? AbortSignal.any([signal, deadline.signal]) : signal;
 		const host = ctx.getAgentTaskHost?.();
 		const observed =
-			host && params.id !== undefined
+			host && target !== undefined
 				? await host
-						.waitForTask(params.id as import("@bastani/atomic").TaskId, budgetMs, undefined, waitSignal)
+						.waitForTask(target as import("@bastani/atomic").TaskId, budgetMs, undefined, waitSignal)
 						.finally(() => deadline?.dispose())
 				: { ok: false as const, error: { code: "UnknownTask", message: "Task not found in this owner" } };
 		if (
@@ -183,6 +193,14 @@ async function handleManagementRequest(input: {
 				],
 				details: { mode: "management", results: [] },
 			};
+		if (!observed.ok && observed.error.code === "UnknownTask") {
+			const unknown = unknownSubagentWaitTarget(params.id);
+			return {
+				content: [{ type: "text", text: unknown }],
+				isError: true,
+				details: { mode: "management", results: [], taskError: unknown },
+			};
+		}
 		const settled =
 			observed.ok && observed.value.kind === "settled"
 				? [{ taskId: observed.value.taskId, result: observed.value.result }]

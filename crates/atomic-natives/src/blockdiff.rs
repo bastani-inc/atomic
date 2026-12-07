@@ -176,6 +176,12 @@ pub struct MountHelperResponse {
 	pub response_json: String,
 	/// Optional read-only file descriptor received via Unix `SCM_RIGHTS`. Release it only with `closeNativeFd`.
 	pub fd: Option<i64>,
+	/// Every descriptor received with the answer, in the order the helper sent them (`fd` is the first). Release
+	/// each only with `closeNativeFd`.
+	pub fds: Vec<i64>,
+	/// True when the answer carried more than four descriptors, or more than fit: every one was closed, so `fd` and
+	/// `fds` are empty, and only the answer's text is left, for the caller to give back what it names and refuse.
+	pub descriptors_refused: bool,
 }
 
 /// Result returned by [`blockdiff_create`].
@@ -602,7 +608,10 @@ fn send_mount_helper_request_sync(
 
 	let sock_fd = stream.as_raw_fd();
 	let mut response_bytes = Vec::with_capacity(512);
-	let mut received_fd = None;
+	let mut received_fds: Vec<OwnedFd> = Vec::new();
+	// An answer that carried more descriptors than an answer may (or more than fit, so the kernel dropped some) gives
+	// none: every descriptor it brought is closed, and the caller gets only its text, marked, to refuse it.
+	let mut surplus_fds = false;
 	let mut read_buf = [0u8; 4096];
 
 	#[cfg(target_os = "linux")]
@@ -637,6 +646,9 @@ fn send_mount_helper_request_sync(
 				err,
 			));
 		}
+		if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+			surplus_fds = true;
+		}
 
 		// Extract any SCM_RIGHTS file descriptors.
 		// SAFETY: walking cmsg headers populated by kernel recvmsg on `msg`.
@@ -663,8 +675,11 @@ fn send_mount_helper_request_sync(
 								{
 									libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
 								}
-								if received_fd.is_none() {
-									received_fd = Some(fd);
+								// At most four: a checkpoint's clone and, with a memory save, its three memory files.
+								if received_fds.len() < 4 {
+									received_fds.push(fd);
+								} else {
+									surplus_fds = true;
 								}
 							}
 						}
@@ -696,14 +711,30 @@ fn send_mount_helper_request_sync(
 	let response_json = String::from_utf8(line.to_vec()).map_err(|err| {
 		BlockdiffError::corrupt(format!("mount helper response is not valid UTF-8: {err}"))
 	})?;
-	let fd = received_fd.map(|fd| {
+	if surplus_fds {
+		// Dropping `received_fds` closes every descriptor the answer brought.
+		drop(received_fds);
+		return Ok(MountHelperResponse {
+			response_json,
+			fd: None,
+			fds: Vec::new(),
+			descriptors_refused: true,
+		});
+	}
+	let fds: Vec<i64> = {
 		let mut issued = MOUNT_HELPER_FDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-		let raw = i64::from(fd.into_raw_fd());
-		issued.insert(raw);
-		raw
-	});
+		received_fds
+			.into_iter()
+			.map(|fd| {
+				let raw = i64::from(fd.into_raw_fd());
+				issued.insert(raw);
+				raw
+			})
+			.collect()
+	};
+	let fd = fds.first().copied();
 
-	Ok(MountHelperResponse { response_json, fd })
+	Ok(MountHelperResponse { response_json, fd, fds, descriptors_refused: false })
 }
 
 #[cfg(windows)]
@@ -899,6 +930,8 @@ fn send_mount_helper_request_sync(
 	Ok(MountHelperResponse {
 		response_json: line.trim_end_matches(['\r', '\n']).to_owned(),
 		fd: None,
+		fds: Vec::new(),
+		descriptors_refused: false,
 	})
 }
 
@@ -931,6 +964,35 @@ pub fn close_native_fd(fd: i64) -> napi::Result<()> {
 	#[cfg(windows)]
 	let _ = fd;
 	Ok(())
+}
+
+/// The type of the file system holding the file open at descriptor `fd`: Linux's `fstatfs` `f_type`, a magic number
+/// such as `0x58465342` for XFS. It only reads the descriptor's file system, and throws off Linux.
+#[napi(js_name = "fileSystemTypeOfFd")]
+pub fn file_system_type_of_fd(fd: i64) -> napi::Result<i64> {
+	#[cfg(target_os = "linux")]
+	{
+		let raw = libc::c_int::try_from(fd)
+			.ok()
+			.filter(|raw| *raw >= 0)
+			.ok_or_else(|| napi::Error::from_reason(format!("invalid file descriptor {fd}")))?;
+		// SAFETY: `statfs` is plain data, so all zeroes is a valid value for the call to fill in.
+		let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+		// SAFETY: `fstatfs` only reads the descriptor; a closed or invalid one fails with EBADF. `info` is writable.
+		if unsafe { libc::fstatfs(raw, &mut info) } != 0 {
+			return Err(napi::Error::from_reason(format!(
+				"fstatfs: {}",
+				std::io::Error::last_os_error()
+			)));
+		}
+		#[allow(clippy::unnecessary_cast)]
+		Ok(info.f_type as i64)
+	}
+	#[cfg(not(target_os = "linux"))]
+	{
+		let _ = fd;
+		Err(napi::Error::from_reason("the file system of a descriptor is read only on Linux"))
+	}
 }
 
 #[cfg(test)]

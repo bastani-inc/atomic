@@ -30,12 +30,14 @@ The first sections list changes that give the same rows, the same writes and the
   - the insert, which is the relink itself;
   - the fork statement, which is the second statement of a forked session's relink anyway, and writes no row for a session without segments.
 - `relinkSessionEntries`: changing `link.parent_id !== null` to `true` can't change behaviour. A link without a parent puts a `null` key in the in-memory map of counts, which no link reads, because an entry id is never null.
+- `linkThrough`: changing `first?.seq` to `first.seq`, or `first?.seq === undefined` to `false`, can't change behaviour. The statement is an aggregate (`min`) without `GROUP BY`, so it always answers exactly one row, and `first` is never undefined.
 
 ## The anchored index on PostgreSQL
 
 - `sessionLinksState`: dropping `value === true ||` can't change behaviour, because `Number(true)` is 1, so `Number(value) === 1` alone answers the same for booleans and numbers.
 - `checkHotSessionLinks`: changing `found === undefined` to `false` can't change behaviour. The check runs only after the store created the links table or found it in the catalog, so the table's state is never undefined there.
 - `ensureHotSessionLinks`: changing `database.readOnly === true` to `false` can't change behaviour, because `ensureSessionEntryLinksSchema`, its only caller, returns first for a read-only database.
+- `ensureHotSessionLinks`, `forget`: changing `hotSessionLinksChecks.get(key) === made` to `true` can't change behaviour. Only `forget` removes an entry, and a check is made only for a key with no entry, so when a check's `forget` runs, the entry is still that check's.
 
 ## Same rows, more writes
 

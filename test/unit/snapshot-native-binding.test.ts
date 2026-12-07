@@ -24,6 +24,7 @@ const BLOCKDIFF_FUNCTIONS = [
 	"syncVolume",
 	"cloneFile",
 	"renameNoReplaceAsync",
+	"fileSystemTypeOfFd",
 ] as const;
 
 function completeBinding(): Record<string, unknown> {

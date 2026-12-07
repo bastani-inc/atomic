@@ -136,7 +136,7 @@ function credentialInUrl(source: SnapshotConfigSource, field: string, detail: st
 		summary: `The snapshot storage URL contains a credential (${detail})`,
 		hint:
 			"Put the credential-free URL in snapshots.storage and supply credentials through your cloud's standard credential chain " +
-			`(DefaultAzureCredential, AWS credentials/profile/IMDS, or Google ADC), or via ATOMIC_SNAPSHOTS_CREDENTIAL_FILE / --snapshots-credential-file. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
+			`(DefaultAzureCredential, AWS credentials/profile/IMDS, or Google ADC), or via ATOMIC_SNAPSHOTS_CREDENTIAL_FILE (or --credential-file on an atomic snapshots command). See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
 	});
 }
 
