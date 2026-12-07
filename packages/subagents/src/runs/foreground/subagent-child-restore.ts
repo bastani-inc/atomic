@@ -23,7 +23,7 @@ import {
 	sessionResumeOptions,
 } from "@bastani/atomic";
 import { setLongTimeout } from "@bastani/atomic-timers";
-import type { WorktreeRootMapping } from "../../../../coding-agent/src/core/resume/path-mapping.js";
+import type { WorktreeRootMapping } from "../../../../coding-agent/src/core/resume/path-mapping.ts";
 import type { ModelSingleResponse } from "../../../../coding-agent/src/core/tasks/contracts.js";
 import { resolveExecutionAgentScope } from "../../agents/agent-scope.js";
 import type { AgentConfig, AgentScope, AgentSource } from "../../agents/agent-types.js";

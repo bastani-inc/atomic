@@ -7,7 +7,7 @@ import {
 	sliceHead,
 	type TaskElapsedSpan,
 } from "@bastani/atomic";
-import type { WorktreeRootMapping } from "../../../../coding-agent/src/core/resume/path-mapping.js";
+import type { WorktreeRootMapping } from "../../../../coding-agent/src/core/resume/path-mapping.ts";
 import type { AgentSource } from "../../agents/agent-types.js";
 import type { MaxOutputConfig, OutputMode, RunSyncOptions } from "../../shared/types.js";
 import { launchRequestedModel } from "../shared/model-fallback.js";
