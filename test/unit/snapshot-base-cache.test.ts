@@ -354,7 +354,7 @@ describe("local base cache", () => {
 			ensureLocalBaseImage(store, base, { baseCacheDir: fresh }),
 			snapshotErrorWith(
 				"base-unavailable",
-				`Base image object "${base.compactKey}" for base "${base.baseId}" is missing from snapshot storage.`,
+				`Base image object "${base.compactKey}" for base "${base.baseId}" is missing from ${store.url}.`,
 			),
 		);
 		assert.deepEqual(readdirSync(join(fresh, ".tmp")), []);
