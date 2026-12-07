@@ -2751,6 +2751,12 @@ function createLinuxMountController(): SnapshotMountController {
 	};
 }
 
+function trimTrailingChar(value: string, charCode: number): string {
+	let end = value.length;
+	while (end > 0 && value.charCodeAt(end - 1) === charCode) end -= 1;
+	return end === value.length ? value : value.slice(0, end);
+}
+
 function psEscapeSingle(value: string): string {
 	return `'${value.replace(/'/gu, "''")}'`;
 }
@@ -3832,7 +3838,7 @@ const WINDOWS_IMAGE_ATTACHED =
 export function windowsAttachmentScript(imagePath: string, mountPoint: string): string {
 	return [
 		"$ErrorActionPreference = 'Stop'",
-		`$target = ${psEscapeSingle(mountPoint.replace(/\\+$/u, ""))}`,
+		`$target = ${psEscapeSingle(trimTrailingChar(mountPoint, 0x5c))}`,
 		`$img = ${psEscapeSingle(imagePath)}`,
 		`try { ${WINDOWS_PARTITION_AT_TARGET}; if ($part) { 'folder:mounted' } else { 'folder:empty' } } catch { }`,
 		`try { 'image:' + $(${WINDOWS_IMAGE_ATTACHED}) } catch { }`,
@@ -4244,7 +4250,7 @@ function createWindowsMountController(): SnapshotMountController {
 
 		async mountedImagePath(mountPoint: string): Promise<string | undefined> {
 			if (await windowsNothingMountedAt(mountPoint)) return undefined;
-			const mp = psEscapeSingle(mountPoint.replace(/\\+$/u, ""));
+			const mp = psEscapeSingle(trimTrailingChar(mountPoint, 0x5c));
 			// An error answers "can't tell" (exit 5), never "nothing is mounted there".
 			const script = [
 				"$ErrorActionPreference = 'Stop'",
@@ -5557,7 +5563,7 @@ export async function remountAfterFailedRelease(
 			return withMoreMessage(error, mountError.message, mountError);
 		}
 		// The reason ends a sentence here: a period of its own (Windows ends its messages with one) isn't doubled.
-		const detail = (mountError instanceof Error ? mountError.message : String(mountError)).replace(/\.+$/u, "");
+		const detail = trimTrailingChar(mountError instanceof Error ? mountError.message : String(mountError), 0x2e);
 		const written = mountError instanceof Error ? writtenBeforeFailedMount.get(mountError) : undefined;
 		return withMoreMessage(
 			error,

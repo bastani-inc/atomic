@@ -816,6 +816,19 @@ describe("worktree images on Windows", () => {
 		assert.match(createScript, /maximum=20480 type=expandable/u);
 	});
 
+	test("windowsAttachmentScript strips trailing backslashes in linear time", () => {
+		assert.ok(windowsAttachmentScript("C:\\img.vhdx", "C:\\wt\\repo\\\\\\").includes("$target = 'C:\\wt\\repo';"));
+		assert.ok(windowsAttachmentScript("C:\\img.vhdx", "C:\\wt\\repo").includes("$target = 'C:\\wt\\repo';"));
+		assert.ok(windowsAttachmentScript("C:\\img.vhdx", "\\\\\\").includes("$target = '';"));
+
+		const adversarial = `C:\\${"\\".repeat(80_000)}x`;
+		const start = performance.now();
+		const script = windowsAttachmentScript("C:\\img.vhdx", adversarial);
+		const elapsedMs = performance.now() - start;
+		assert.ok(script.includes(`$target = '${adversarial}';`));
+		assert.ok(elapsedMs < 250, `Expected linear-time backslash trimming, took ${elapsedMs.toFixed(1)} ms`);
+	});
+
 	test.skipIf(powershell === undefined)(
 		"the C# the detach check loads compiles, and finds the most recently written files",
 		{ timeout: 60_000 },

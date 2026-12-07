@@ -209,8 +209,13 @@ function escapeXml(text: string): string {
 }
 
 function extractXmlTag(xml: string, tag: string): string | undefined {
-	const match = new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, "u").exec(xml);
-	return match ? unescapeXml(match[1]!) : undefined;
+	const open = `<${tag}>`;
+	const start = xml.indexOf(open);
+	if (start === -1) return undefined;
+	const contentStart = start + open.length;
+	const end = xml.indexOf(`</${tag}>`, contentStart);
+	if (end === -1) return undefined;
+	return unescapeXml(xml.slice(contentStart, end));
 }
 
 function sha256HexToBase64(sha256Hex: string): string {
@@ -420,20 +425,113 @@ function sameS3Version(a: string | undefined, b: string | undefined): boolean {
 	return left !== undefined && left === strongEtag(b);
 }
 
+function isXmlWhitespace(text: string, index: number): boolean {
+	if (index >= text.length) return false;
+	const code = text.charCodeAt(index);
+	if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) return true;
+	if (code < 0x80) return false;
+	return /\s/u.test(text[index]!);
+}
+
+function skipXmlWhitespace(text: string, index: number): number {
+	let pos = index;
+	while (pos < text.length && isXmlWhitespace(text, pos)) pos += 1;
+	return pos;
+}
+
+function isXmlNameStart(code: number): boolean {
+	return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a) || code === 0x5f;
+}
+
+function isXmlNameChar(code: number): boolean {
+	return isXmlNameStart(code) || (code >= 0x30 && code <= 0x39) || code === 0x2e || code === 0x2d;
+}
+
+function readXmlQualifiedName(
+	text: string,
+	start: number,
+): { readonly localName: string; readonly end: number } | undefined {
+	if (start >= text.length || !isXmlNameStart(text.charCodeAt(start))) return undefined;
+	let pos = start + 1;
+	while (pos < text.length && isXmlNameChar(text.charCodeAt(pos))) pos += 1;
+	if (pos < text.length && text.charCodeAt(pos) === 0x3a) {
+		const localStart = pos + 1;
+		if (localStart >= text.length || !isXmlNameStart(text.charCodeAt(localStart))) return undefined;
+		pos = localStart + 1;
+		while (pos < text.length && isXmlNameChar(text.charCodeAt(pos))) pos += 1;
+		return { localName: text.slice(localStart, pos), end: pos };
+	}
+	return { localName: text.slice(start, pos), end: pos };
+}
+
+function trimTrailingSlashes(value: string): string {
+	let end = value.length;
+	while (end > 0 && value.charCodeAt(end - 1) === 0x2f) end -= 1;
+	return end === value.length ? value : value.slice(0, end);
+}
+
 /** The text of the first element with this local name, whatever its namespace prefix. */
 function extractXmlLocalTag(xml: string, localName: string): string | undefined {
-	const match = new RegExp(
-		`<(?:[A-Za-z_][\\w.-]*:)?${localName}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/(?:[A-Za-z_][\\w.-]*:)?${localName}>`,
-		"u",
-	).exec(xml);
-	return match ? unescapeXml(match[1]!) : undefined;
+	let pos = 0;
+	let contentStart = -1;
+	while (pos < xml.length) {
+		const lt = xml.indexOf("<", pos);
+		if (lt === -1) return undefined;
+		const parsed = readXmlQualifiedName(xml, lt + 1);
+		if (parsed === undefined || parsed.localName !== localName) {
+			pos = lt + 1;
+			continue;
+		}
+		if (parsed.end < xml.length && xml.charCodeAt(parsed.end) === 0x3e) {
+			contentStart = parsed.end + 1;
+			break;
+		}
+		if (parsed.end < xml.length && isXmlWhitespace(xml, parsed.end)) {
+			const gt = xml.indexOf(">", parsed.end + 1);
+			if (gt === -1) return undefined;
+			contentStart = gt + 1;
+			break;
+		}
+		pos = lt + 1;
+	}
+	if (contentStart === -1) return undefined;
+	let closeSearch = contentStart;
+	while (closeSearch < xml.length) {
+		const closeLt = xml.indexOf("</", closeSearch);
+		if (closeLt === -1) return undefined;
+		const parsed = readXmlQualifiedName(xml, closeLt + 2);
+		if (
+			parsed !== undefined &&
+			parsed.localName === localName &&
+			parsed.end < xml.length &&
+			xml.charCodeAt(parsed.end) === 0x3e
+		) {
+			return unescapeXml(xml.slice(contentStart, closeLt));
+		}
+		closeSearch = closeLt + 2;
+	}
+	return undefined;
 }
 
 /** The local name of an XML document's root element, or undefined when the text starts with no element. */
 function xmlRootLocalName(text: string): string | undefined {
-	return /^\s*(?:<\?xml[^>]*\?>\s*)?(?:<!--[\s\S]*?-->\s*)*<(?:[A-Za-z_][\w.-]*:)?([A-Za-z_][\w.-]*)[\s/>]/u.exec(
-		text,
-	)?.[1];
+	let pos = skipXmlWhitespace(text, 0);
+	if (text.startsWith("<?xml", pos)) {
+		const gt = text.indexOf(">", pos + 5);
+		if (gt < pos + 6 || text.charCodeAt(gt - 1) !== 0x3f) return undefined;
+		pos = skipXmlWhitespace(text, gt + 1);
+	}
+	while (text.startsWith("<!--", pos)) {
+		const end = text.indexOf("-->", pos + 4);
+		if (end === -1) return undefined;
+		pos = skipXmlWhitespace(text, end + 3);
+	}
+	if (pos >= text.length || text.charCodeAt(pos) !== 0x3c) return undefined;
+	const name = readXmlQualifiedName(text, pos + 1);
+	if (name === undefined || name.end >= text.length) return undefined;
+	const next = text.charCodeAt(name.end);
+	if (next !== 0x2f && next !== 0x3e && !isXmlWhitespace(text, name.end)) return undefined;
+	return name.localName;
 }
 
 /**
@@ -607,7 +705,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 			: "";
 		let base: string;
 		if (this.endpoint !== undefined) {
-			const cleanEp = this.endpoint.replace(/\/+$/u, "");
+			const cleanEp = trimTrailingSlashes(this.endpoint);
 			if (this.forcePathStyle) {
 				base = encodedKey
 					? `${cleanEp}/${encodeRfc3986(this.parsed.bucket)}/${encodedKey}`
