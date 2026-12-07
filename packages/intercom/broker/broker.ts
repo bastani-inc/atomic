@@ -1717,9 +1717,9 @@ class IntercomBroker {
         };
         // Held startup sends wait on the open delivery-authority batch before writing to the child's socket, so wait
         // for any open batch first so `barrier_ack` never overtakes a startup delivery on the wire.
-        const pendingDelivery = this.deliveredMessages.durable();
+        const pendingDelivery = this.deliveredMessages.settled();
         if (pendingDelivery === undefined) reply();
-        else void pendingDelivery.then(reply, reply);
+        else void pendingDelivery.then(reply);
         break;
       }
 
@@ -2639,6 +2639,7 @@ class IntercomBroker {
                 deliveredMessages: {
                   lookupForTarget: (...args) => this.deliveredMessages.lookupForTarget(...args),
                   lookupQuestionTarget: (...args) => this.deliveredMessages.lookupQuestionTarget(...args),
+                  durable: () => this.deliveredMessages.durable(),
                 },
                 dispatch: (socket, clientMessage, senderId) => this.dispatchSend(socket, clientMessage, senderId),
                 revokeReleasedReservation: (key, ownerSessionId) => this.revokeReleasedReservation(key, ownerSessionId),
@@ -3290,10 +3291,22 @@ class IntercomBroker {
             if (isHeldWhilePaused(send)) clientMessage.message = message;
             return clientMessage;
           })();
+    // An ask whose asker is away as it is dispatched: its route is kept for the asker as the subagent gets it. The
+    // subagent may answer before the sender would be told it arrived, which waits for the delivery's record to be durable.
+    const forgetAwayAsker =
+      message.expectsReply === true && send.senderReturnAddress !== undefined && this.queuedSenderOf(send) === undefined
+        ? this.pendingQuestions.keepForAwayAskerWhenRecorded(
+            send.messageId,
+            send.senderId,
+            send.senderReturnAddress,
+            () => this.queuedSenderOf(send) === undefined,
+          )
+        : undefined;
     const write = (socket: net.Socket, frame: BrokerMessage): boolean => {
       if (socket !== send.socket) return writeMessageIfOpen(socket, frame);
       const about = (frame as { readonly messageId?: unknown }).messageId;
       if (about !== send.messageId) return writeMessageIfOpen(socket, frame);
+      if (frame.type === "delivered" || frame.type === "delivery_failed" || frame.type === "queued") forgetAwayAsker?.();
       if (frame.type === "delivery_failed")
         this.failQueuedForWake([{ held: send, childName, reason: frame.reason }]);
       // The sender stops keeping the message as queued: it reached the subagent.
