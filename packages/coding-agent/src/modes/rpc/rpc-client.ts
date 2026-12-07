@@ -103,6 +103,24 @@ export type RpcEventListener = (event: RpcEvent) => void;
 /** Longest an explicit quit waits for the child to acknowledge it before stopping an unresponsive engine anyway. */
 const EXPLICIT_QUIT_ACK_TIMEOUT_MS = 1000;
 
+/** Per command sent with {@link requestAnsweredInPlace}, what sees its response in place. */
+const responsesInPlace = new WeakMap<object, (response: RpcResponse) => void>();
+
+/**
+ * Send `command` through `client`, as `requestInternal` does, and also hand its response to `onResponse` where it arrives
+ * among the engine's lines: before any later line reaches its listeners, and before the returned promise settles. A
+ * caller that must take the answer in order with the engine's messages, also when both arrive in one read, uses it.
+ * Internal to the host's runtime; the package does not export it.
+ */
+export function requestAnsweredInPlace<T>(
+	client: Pick<RpcClient, "requestInternal">,
+	command: RpcCommandBody,
+	onResponse: (response: RpcResponse) => void,
+): Promise<T> {
+	responsesInPlace.set(command, onResponse);
+	return client.requestInternal<T>(command);
+}
+
 export class RpcClient extends RpcClientApi {
 	private process: ChildProcess | null = null;
 	private stopReadingStdout: (() => void) | null = null;
@@ -634,17 +652,8 @@ export class RpcClient extends RpcClientApi {
 		await this.waitForInteractiveEngineBound();
 	}
 
-	/**
-	 * Send `command` and answer its response's data. `onResponse`, when given, sees the response where it arrives among the
-	 * engine's lines, before any later line reaches its listeners and before the returned promise settles: a caller
-	 * that must take the answer in order with the engine's messages, even when both arrive in one read, uses it.
-	 */
-	async requestInternal<T>(
-		command: RpcCommandBody,
-		onRequestId?: (id: string) => void,
-		onResponse?: (response: RpcResponse) => void,
-	): Promise<T> {
-		return this.data<T>(await this.request(command, onRequestId, onResponse));
+	async requestInternal<T>(command: RpcCommandBody, onRequestId?: (id: string) => void): Promise<T> {
+		return this.data<T>(await this.request(command, onRequestId));
 	}
 	userBashWithUpdates(
 		command: string,
@@ -914,11 +923,9 @@ export class RpcClient extends RpcClientApi {
 			});
 		});
 	}
-	protected async request(
-		command: RpcCommandBody,
-		onRequestId?: (id: string) => void,
-		onResponse?: (response: RpcResponse) => void,
-	): Promise<RpcResponse> {
+	protected async request(command: RpcCommandBody, onRequestId?: (id: string) => void): Promise<RpcResponse> {
+		const onResponse = responsesInPlace.get(command);
+		responsesInPlace.delete(command);
 		const childProcess = this.process;
 		if (!childProcess) throw rpcTransportError("Client not started");
 		if (this.exitError) throw this.exitError;
