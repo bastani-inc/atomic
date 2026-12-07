@@ -1016,20 +1016,31 @@ jobs:
         run: |
           head=$(git rev-parse HEAD)
           [[ "$head" == "$VERIFIED_SHA" ]] || { echo "Tag $RELEASE_TAG resolves to $head, not verified commit $VERIFIED_SHA" >&2; exit 1; }
+      # Release tooling comes from the workflow's own commit, not the verified tag
+      # commit, so a recovery dispatch from a repaired branch runs that branch's
+      # nsc gate and archive-input checks against the unchanged tagged payload.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-tooling
+          sparse-checkout: scripts
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: package.json
           package-manager-cache: false
-      - uses: namespace-actions/download-artifact@7cbad919e4b0e09f17e9d6311a444ff002992b5b # v2.0.1
+      - name: Require hardened nsc for artifact extraction
+        run: release-tooling/scripts/release/check-nsc-version.sh 0.0.599
+      - uses: namespace-actions/download-artifact@fbf216ada51833b8c5b42f629ca2191ed520a111 # v3.0.0
         with:
           name: release-assets-${{ env.RELEASE_TAG }}
           path: release-assets
       - name: Smoke Apple silicon archive
-        run: ./scripts/smoke-macos-archive.sh release-assets/atomic-darwin-arm64.tar.gz arm64
+        run: SMOKE_TAG_ROOT="$PWD" release-tooling/scripts/smoke-macos-archive.sh release-assets/atomic-darwin-arm64.tar.gz arm64
       - name: Verify Rosetta for the Intel archive
         run: test "$(/usr/bin/arch -x86_64 /usr/bin/uname -m)" = x86_64
       - name: Smoke Intel archive under Rosetta
-        run: ./scripts/smoke-macos-archive.sh release-assets/atomic-darwin-x64.tar.gz x86_64
+        run: SMOKE_TAG_ROOT="$PWD" release-tooling/scripts/smoke-macos-archive.sh release-assets/atomic-darwin-x64.tar.gz x86_64
 
   stage-github-release:
     name: Stage draft GitHub Release
@@ -1056,11 +1067,13 @@ jobs:
           path: release-tooling
           sparse-checkout: scripts/release
           persist-credentials: false
-      - uses: namespace-actions/download-artifact@7cbad919e4b0e09f17e9d6311a444ff002992b5b # v2.0.1
+      - name: Require hardened nsc for artifact extraction
+        run: release-tooling/scripts/release/check-nsc-version.sh 0.0.599
+      - uses: namespace-actions/download-artifact@fbf216ada51833b8c5b42f629ca2191ed520a111 # v3.0.0
         with:
           name: release-assets-${{ env.RELEASE_TAG }}
           path: release-assets
-      - uses: namespace-actions/download-artifact@7cbad919e4b0e09f17e9d6311a444ff002992b5b # v2.0.1
+      - uses: namespace-actions/download-artifact@fbf216ada51833b8c5b42f629ca2191ed520a111 # v3.0.0
         with:
           name: atomic-windows-archives
           path: release-assets
