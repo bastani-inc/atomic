@@ -68,12 +68,13 @@ describe("LocalSnapshotObjectStore readLocalVersion single-open and consistency"
 	let store: LocalSnapshotObjectStore;
 
 	beforeEach(async () => {
-		tempDir = await mkdtemp(join(tmpdir(), "atomic-local-version-race-"));
+		const baseTmp = join(tmpdir(), "al-XXXXXX", "s", "heads", "c.json").length <= 95 ? tmpdir() : "/tmp";
+		tempDir = await mkdtemp(join(baseTmp, "al-"));
 		onOpenHook = undefined;
 		onFirstReadHook = undefined;
 		onPostOpenLstatHook = undefined;
 		sawOpenForHook = false;
-		store = new LocalSnapshotObjectStore(join(tempDir, "store"));
+		store = new LocalSnapshotObjectStore(join(tempDir, "s"));
 		await store.open();
 	});
 
@@ -107,7 +108,7 @@ describe("LocalSnapshotObjectStore readLocalVersion single-open and consistency"
 	it.skipIf(process.platform === "win32")(
 		"refuses a symlink or FIFO swapped into place before open without following links or blocking",
 		async () => {
-			const key = chainHeadObjectKey("chain-2");
+			const key = chainHeadObjectKey("c");
 			const body = '{"generation":1}';
 			await store.putIfAbsent(key, new TextEncoder().encode(body), {
 				sha256: sha256Hex(body),
@@ -125,13 +126,14 @@ describe("LocalSnapshotObjectStore readLocalVersion single-open and consistency"
 			assert.equal(await store.head(key), undefined);
 
 			// Replace symlink with a FIFO and verify head() does not block.
-			const targetPath = join(tempDir, "store", ...key.split("/"));
+			const targetPath = join(tempDir, "s", ...key.split("/"));
 			await rm(targetPath, { force: true });
 			execFileSync("mkfifo", [targetPath]);
 			assert.equal(await store.head(key), undefined);
 
 			// Replace FIFO with a Unix domain socket and verify head() returns undefined (not unreachable/ENXIO).
 			await rm(targetPath, { force: true });
+			assert.ok(Buffer.byteLength(targetPath) <= 95, `socket path too long for macOS: ${targetPath}`);
 			const sockServer = createServer();
 			await new Promise<void>((resolve, reject) => {
 				sockServer.once("error", reject);
@@ -162,7 +164,7 @@ describe("LocalSnapshotObjectStore readLocalVersion single-open and consistency"
 
 			const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
 			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
-			const targetPath = join(tempDir, "store", ...key.split("/"));
+			const targetPath = join(tempDir, "s", ...key.split("/"));
 			try {
 				// Case 1: regular file replaced with symlink right before open, then swapped back to regular before post-open lstat.
 				sawOpenForHook = false;
