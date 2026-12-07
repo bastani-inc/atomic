@@ -7,13 +7,13 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
-	readFileSync,
 	realpathSync,
 	rmSync,
 	symlinkSync,
+	writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir, userInfo } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
 import {
@@ -29,6 +29,7 @@ import {
 	evaluateWindowsDirectoryAbove,
 	type WindowsDirectorySecurity,
 } from "../../packages/coding-agent/src/core/tools/windows-directory-security.ts";
+import { hasCommand, localGroups } from "../helpers/local-groups.js";
 
 /**
  * Snapshot state folders decide which disk image a save reads and a restore replaces. Atomic creates them private to
@@ -93,50 +94,31 @@ function refusalOf(error: unknown, folder: string): SnapshotError {
 const posix = process.platform !== "win32";
 const darwin = process.platform === "darwin";
 
-/** Account and group entries from the local files, to find a private and a shared group for this user. */
-function localGroups(): { readonly privateGid?: number; readonly sharedGid?: number } {
-	if (!posix || typeof process.getuid !== "function" || typeof process.getgroups !== "function") return {};
-	try {
-		const rows = (file: string) =>
-			readFileSync(file, "utf8")
-				.split("\n")
-				.map((line) => line.split(":"))
-				.filter((fields) => fields.length >= 4);
-		const accounts = rows("/etc/passwd");
-		const groups = rows("/etc/group");
-		const uid = process.getuid();
-		const own = accounts.find((fields) => Number(fields[2]) === uid);
-		const name = own?.[0];
-		const members = (gid: number) =>
-			(groups.find((fields) => Number(fields[2]) === gid)?.[3] ?? "").split(",").filter((m) => m.trim() !== "");
-		const primaryOfOthers = (gid: number) =>
-			accounts.some((fields) => Number(fields[2]) !== uid && Number(fields[3]) === gid);
-		const primary = own ? Number(own[3]) : undefined;
-		const privateGid =
-			primary !== undefined &&
-			groups.some((fields) => Number(fields[2]) === primary) &&
-			members(primary).length === 0 &&
-			!primaryOfOthers(primary)
-				? primary
-				: undefined;
-		const sharedGid = process
-			.getgroups()
-			.find((gid) => gid !== primary && (members(gid).some((m) => m !== name) || primaryOfOthers(gid)));
-		return { privateGid, sharedGid };
-	} catch {
-		return {};
-	}
-}
 const groupsHere = localGroups();
 
-function hasCommand(command: string): boolean {
-	try {
-		execFileSync("sh", ["-c", `command -v ${command}`], { stdio: "ignore" });
-		return true;
-	} catch {
-		return false;
+/** A folder another account owns that this one can pass through, from the usual system folders, if there is one. */
+function othersFolder(): { readonly path: string; readonly uid: number } | undefined {
+	if (!posix || process.getuid?.() === 0) return undefined;
+	for (const parent of ["/var/cache", "/var/lib", "/var/spool", "/var/log", "/home", "/opt"]) {
+		let names: string[];
+		try {
+			names = readdirSync(parent).sort();
+		} catch {
+			continue;
+		}
+		for (const name of names) {
+			const path = join(parent, name);
+			try {
+				const st = lstatSync(path);
+				if (st.isDirectory() && st.uid !== 0 && st.uid !== process.getuid!() && (st.mode & 0o001) !== 0) {
+					return { path, uid: st.uid };
+				}
+			} catch {}
+		}
 	}
+	return undefined;
 }
+const others = othersFolder();
 const linuxAcls = process.platform === "linux" && groupsHere.privateGid !== undefined && hasCommand("setfacl");
 
 /** A Windows security descriptor as the reader returns it: SDDL entries paired with their resolved SIDs, in order. */
@@ -319,6 +301,58 @@ describe("snapshot state folders are private to this account", () => {
 		},
 	);
 
+	test.skipIf(!posix)(
+		'a link whose absolute target goes back up with ".." after a folder is refused too',
+		async () => {
+			const base = realpathSync(tempRoot());
+			mkdirSync(join(base, "s"), { mode: 0o700 });
+			mkdirSync(join(base, "t", "images"), { recursive: true, mode: 0o700 });
+			const written = `${join(base, "s")}/../t`;
+			symlinkSync(written, join(base, "a"));
+			const imageDir = join(base, "a", "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			const refusal = refusalOf(await refusalFrom(writeChainMarker(stateDir, marker(imageDir))), join(base, "a"));
+			assert.ok(
+				refusal.message.includes(
+					`because Atomic couldn't check who can change the folder "${join(base, "a")}" above it (a link whose target goes back up with ".." after a folder: ${written})`,
+				),
+				refusal.message,
+			);
+		},
+	);
+
+	test.skipIf(!posix)(
+		'a link whose target only climbs with "..", or starts with "./" (even with a doubled slash) before climbing, is followed as the system does',
+		async () => {
+			const base = realpathSync(tempRoot());
+			mkdirSync(join(base, "sub", "deep"), { recursive: true, mode: 0o700 });
+			mkdirSync(join(base, "t"), { mode: 0o700 });
+			symlinkSync("../..", join(base, "sub", "deep", "up"));
+			symlinkSync(".//../t", join(base, "sub", "dot"));
+			for (const imageDir of [join(base, "sub", "deep", "up", "images"), join(base, "sub", "dot", "images")]) {
+				const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+				await writeChainMarker(stateDir, marker(imageDir));
+				assert.equal((await readChainMarker(stateDir))?.chain, "c1", imageDir);
+			}
+		},
+	);
+
+	test.skipIf(process.platform !== "linux")(
+		"a path through 40 links, as many as Linux follows in one path, is accepted",
+		async () => {
+			const base = realpathSync(tempRoot());
+			let folder = base;
+			for (let index = 1; index <= 40; index += 1) {
+				symlinkSync(".", join(base, `l${index}`));
+				folder = join(folder, `l${index}`);
+			}
+			const imageDir = join(folder, "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			await writeChainMarker(stateDir, marker(imageDir));
+			assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+		},
+	);
+
 	test.skipIf(!posix)("the suggested command fixes a folder whose name the shell would otherwise expand", async () => {
 		const imageDir = join(tempRoot(), 'it\'s $HOME `id` "x"; y');
 		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
@@ -379,7 +413,23 @@ describe("snapshot state folders are private to this account", () => {
 		},
 	);
 
-	test.skipIf(!posix)("a state folder that is a link is refused", async () => {
+	test.skipIf(others === undefined)(
+		"a state folder below a folder another account owns is refused before anything is created, saying who can fix it",
+		async () => {
+			const { path, uid } = others!;
+			const imageDir = join(path, "atomic-test-never-created", "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			const refusal = refusalOf(await refusalFrom(writeChainMarker(stateDir, marker(imageDir))), path);
+			assert.ok(
+				refusal.message.endsWith(
+					`because the folder "${path}" above it belongs to another account (uid ${uid}), which could replace it, so another account could change which disk image a save reads or a restore replaces. Choose a snapshot folder under your home folder (set snapshots.imageDir), or have that folder's owner hand it to you or to root.`,
+				),
+				refusal.message,
+			);
+		},
+	);
+
+	test.skipIf(!posix)("a state folder that is a link is refused, with how to get a real one", async () => {
 		const root = tempRoot();
 		const imageDir = join(root, "images");
 		const elsewhere = join(root, "elsewhere");
@@ -391,8 +441,34 @@ describe("snapshot state folders are private to this account", () => {
 			() => undefined,
 			(caught: unknown) => caught,
 		);
-		assert.match(refusalOf(error, stateDir).message, /it is not a real folder/u);
+		assert.equal(
+			refusalOf(error, stateDir).message,
+			`Atomic won't use the snapshot state folder "${stateDir}" because it is not a real folder, so another account could change which disk image a save reads or a restore replaces. Move it aside and let Atomic create the folder again.`,
+		);
+		assert.equal(refusalOf(error, stateDir).retryable, false);
 	});
+
+	test.skipIf(process.platform === "win32")(
+		"off Windows, an account Atomic has no English name for is shown by its SID alone, without asking a PowerShell found on PATH",
+		async () => {
+			const bin = tempRoot();
+			writeFileSync(join(bin, "powershell.exe"), "#!/bin/sh\necho 'CONTOSO\\someone'\n", { mode: 0o755 });
+			const path = process.env.PATH;
+			process.env.PATH = `${bin}${delimiter}${path ?? ""}`;
+			try {
+				assert.equal(await windowsAccountLabel("S-1-5-21-1-2-3-1001"), "S-1-5-21-1-2-3-1001");
+			} finally {
+				process.env.PATH = path;
+			}
+		},
+	);
+
+	test.skipIf(process.platform !== "win32")(
+		"on Windows, an account Atomic has no English name for is named as Windows names it, with its SID",
+		async () => {
+			assert.equal(await windowsAccountLabel("S-1-5-32-544"), "BUILTIN\\Administrators, S-1-5-32-544");
+		},
+	);
 
 	test.skipIf(!posix)("a save with an image folder other accounts can write reports the refusal", async () => {
 		const root = tempRoot();
@@ -486,7 +562,12 @@ describe("snapshot state folders are private to this account", () => {
 			const imageDir = join(shared, "images");
 			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
 			const refusal = refusalOf(await refusalFrom(writeChainMarker(stateDir, marker(imageDir))), shared);
-			assert.match(refusal.message, /above it names other accounts or groups/u);
+			assert.ok(
+				refusal.message.endsWith(
+					`because the access control list of the folder "${shared}" above it names other accounts or groups, and its group bits let them write, so another account could change which disk image a save reads or a restore replaces. Fix it with: chmod g-w '${shared}', or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
+				),
+				refusal.message,
+			);
 			assert.deepEqual(readdirSync(shared), []);
 		},
 	);
