@@ -70,8 +70,10 @@ import {
 	backingFileUnchanged,
 	defaultMountHelperImagePath,
 	imageExtensionForFormat,
+	type MountHelperAttachedDisk,
 	markImageClean,
 	mountHelperFoldersOf,
+	mountHelperImageId,
 	platformImageFormat,
 	prepareMountFolder,
 	quoteShellWord,
@@ -290,6 +292,13 @@ export interface InternalRestoreSnapshotOptions extends RestoreSnapshotOptions {
 	 * refusal names the rollback to force rather than a restore.
 	 */
 	readonly rollback?: boolean;
+	/**
+	 * A host restore of a virtual machine's disk (`host restore --attach-disk`): the image `imagePath` names in the
+	 * mount helper's images folder is built as for a slot, then the helper is asked to attach it as the disk
+	 * (`attach-disk`), with no slot and nothing mounted on the host. Needs a mount helper, `imagePath` and `expect`;
+	 * `into` must be left out. Atomic keeps its record of the disk as the helper slot named by the image ID.
+	 */
+	readonly attachDisk?: boolean;
 }
 
 /**
@@ -580,12 +589,85 @@ async function readoptCleanOriginal(
 }
 
 export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOptions): Promise<SnapshotRestoreReport> {
-	return await restoreSnapshotAttempt(options, true);
+	if (options.attachDisk !== true) return await restoreSnapshotAttempt(options, true);
+	let target: { readonly into: string; readonly config: ResolvedSnapshotStorageConfig };
+	try {
+		target = await attachedDiskTarget(options);
+	} catch (error) {
+		const err = toSnapshotError(error);
+		return { status: "conversation-only", why: "error", message: err.message, error: err };
+	}
+	let attached: MountHelperAttachedDisk | undefined;
+	const report = await restoreSnapshotAttempt({ ...options, into: target.into }, true, {
+		config: target.config,
+		onAnswer: (answer) => {
+			attached = answer;
+		},
+	});
+	return (report.status === "restored" || report.status === "current") && attached !== undefined
+		? { ...report, attachedDisk: attached }
+		: report;
+}
+
+/** How a restore attaches a virtual machine's disk: the settings it runs with, and what the helper answered. */
+interface AttachedDiskAttempt {
+	/** The settings resolved once, where the restore was asked from, with the mount helper they name checked. */
+	readonly config: ResolvedSnapshotStorageConfig;
+	readonly onAnswer: (answer: MountHelperAttachedDisk) => void;
+}
+
+/**
+ * The settings a restore that attaches a virtual machine's disk runs with, resolved once where the restore was asked
+ * from and naming a mount helper with its slots folder, and where Atomic keeps its record of the disk: the helper slot
+ * named by the image's ID, `<slotDir>/<imageId>.root`. That folder is only the record's name: it is never made, read
+ * or resolved, and no settings are read from it. `host save --worktree` names the same one.
+ */
+async function attachedDiskTarget(
+	options: InternalRestoreSnapshotOptions,
+): Promise<{ readonly into: string; readonly config: ResolvedSnapshotStorageConfig }> {
+	const refuse = (message: string): never => {
+		throw new SnapshotError({ code: "invalid-setting", message, retryable: false });
+	};
+	if (options.into !== undefined) {
+		refuse(
+			"A virtual machine's disk is attached with no worktree folder: leave out --into (into) with --attach-disk.",
+		);
+	}
+	if (options.imagePath === undefined) {
+		refuse(
+			"Name the disk with --image <mountHelperImageDir>/<imageId>.img (imagePath): the mount helper attaches only images in its images folder.",
+		);
+	}
+	const config = await resolveEffectiveSnapshotConfig({
+		cwd: options.cwd,
+		agentDir: options.agentDir,
+		env: options.env,
+		cli: options.cli,
+		sdk: options.snapshots,
+		rpc: options.rpc,
+		chainOverride: options.chain,
+		requireStorageWhenEnabled: false,
+	});
+	if (
+		config.mountHelper === undefined ||
+		(options.mountController ?? options.snapshots?.mountController) !== undefined
+	) {
+		refuse("--attach-disk asks a mount helper to attach the disk: set --mount-helper (snapshots.mountHelper).");
+	}
+	if (config.mountHelperSlotDir === undefined) {
+		refuse(
+			"Atomic keeps its record of an attached disk under the mount helper's slots folder, named by the image ID: set " +
+				"--mount-helper-slot-dir (snapshots.mountHelperSlotDir).",
+		);
+	}
+	const imageId = mountHelperImageId(options.imagePath!, mountHelperFoldersOf(config));
+	return { into: join(config.mountHelperSlotDir!, `${imageId}.root`), config };
 }
 
 async function restoreSnapshotAttempt(
 	options: InternalRestoreSnapshotOptions,
 	allowStaleHeadRetry: boolean,
+	attachedDisk?: AttachedDiskAttempt,
 ): Promise<SnapshotRestoreReport> {
 	const started = performance.now();
 	const mountPoint = resolve(options.into ?? options.cwd);
@@ -593,16 +675,18 @@ async function restoreSnapshotAttempt(
 
 	let config: ResolvedSnapshotStorageConfig;
 	try {
-		config = await resolveEffectiveSnapshotConfig({
-			cwd: mountPoint,
-			agentDir: options.agentDir,
-			env: options.env,
-			cli: options.cli,
-			sdk: options.snapshots,
-			rpc: options.rpc,
-			chainOverride: options.chain,
-			requireStorageWhenEnabled: false,
-		});
+		config =
+			attachedDisk?.config ??
+			(await resolveEffectiveSnapshotConfig({
+				cwd: mountPoint,
+				agentDir: options.agentDir,
+				env: options.env,
+				cli: options.cli,
+				sdk: options.snapshots,
+				rpc: options.rpc,
+				chainOverride: options.chain,
+				requireStorageWhenEnabled: false,
+			}));
 	} catch (error) {
 		const err = toSnapshotError(error);
 		return { status: "conversation-only", why: "error", message: err.message, error: err };
@@ -638,6 +722,7 @@ async function restoreSnapshotAttempt(
 		mountHelper: config.mountHelper,
 		mountHelperImageDir: config.mountHelperImageDir,
 		mountHelperSlotDir: config.mountHelperSlotDir,
+		...(attachedDisk !== undefined ? { attachDisk: attachedDisk.onAnswer } : {}),
 	});
 	// The host's mount helper owns its slot folder: Atomic never makes, lists or resolves it.
 	const usesMountHelper = explicitController === undefined && config.mountHelper !== undefined;
@@ -758,7 +843,7 @@ async function restoreSnapshotAttempt(
 			if (await shouldRetryStalePrunedRead(loadErr)) {
 				await worktreeLock?.release();
 				worktreeLock = undefined;
-				return await restoreSnapshotAttempt(options, false);
+				return await restoreSnapshotAttempt(options, false, attachedDisk);
 			}
 			throw loadErr;
 		}
@@ -1344,7 +1429,7 @@ async function restoreSnapshotAttempt(
 				slotLock = undefined;
 				await worktreeLock?.release();
 				worktreeLock = undefined;
-				return await restoreSnapshotAttempt(options, false);
+				return await restoreSnapshotAttempt(options, false, attachedDisk);
 			}
 			throw chunkErr;
 		}
