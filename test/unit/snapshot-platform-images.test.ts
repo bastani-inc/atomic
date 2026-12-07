@@ -366,6 +366,20 @@ describe("read-only copies a killed restore left attached", () => {
 			assert.equal(await detachLeftoverReadOnlyCopy(folder, ours, "vhdx-ntfs"), true);
 			assert.equal(attached(), "False");
 			assert.equal(await detachLeftoverReadOnlyCopy(folder, ours, "vhdx-ntfs"), false, "nothing left");
+
+			// Attached writable, the image isn't a copy a restore attached: it is left attached.
+			const powershell = (command: string) =>
+				spawnSync("powershell.exe", ["-NoProfile", "-Command", command], {
+					encoding: "utf8",
+					env: windowsPowerShellEnvironment({ ...process.env, ATOMIC_TEST_IMAGE: ours }),
+				});
+			const mounted = powershell("Mount-DiskImage -ImagePath $env:ATOMIC_TEST_IMAGE -NoDriveLetter | Out-Null");
+			assert.equal(mounted.status, 0, mounted.stderr);
+			cleanups.push(async () => {
+				powershell("Dismount-DiskImage -ImagePath $env:ATOMIC_TEST_IMAGE | Out-Null");
+			});
+			await assert.rejects(detachLeftoverReadOnlyCopy(folder, ours, "vhdx-ntfs"), /attached writable/u);
+			assert.equal(attached(), "True");
 		},
 	);
 });

@@ -4948,7 +4948,8 @@ export function detachCopyCommand(
 
 /**
  * PowerShell that detaches a read-only copy a restore of files attached at `folder` on Windows: removes the folder's
- * mount of `imagePath`'s disk, then detaches that image. Only the copy's own disk is touched.
+ * mount of `imagePath`'s disk, then detaches that image, and fails unless Windows then reports the image detached. Only
+ * the copy's own disk is touched.
  */
 function windowsDetachCopyScript(imagePath: string, folder: string): string {
 	return [
@@ -4958,6 +4959,9 @@ function windowsDetachCopyScript(imagePath: string, folder: string): string {
 		"$disk = Get-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Get-Disk -ErrorAction SilentlyContinue",
 		"if ($disk) { foreach ($part in @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue)) { if (@($part.AccessPaths) -icontains $mp) { Remove-PartitionAccessPath -InputObject $part -AccessPath $mp -ErrorAction SilentlyContinue } } }",
 		"Dismount-DiskImage -ImagePath $img | Out-Null",
+		// Detached only when Windows says so of the image itself.
+		"$after = (Get-DiskImage -ImagePath $img).Attached",
+		"if ($after -isnot [bool] -or $after) { throw ('The copy is still attached, or Windows does not say it is detached: ' + $img) }",
 	].join("; ");
 }
 
@@ -4969,7 +4973,8 @@ function windowsDetachCopyScript(imagePath: string, folder: string): string {
  *
  * - Linux: exactly one read-only file system mounted at the folder, from a loop device backed by `imagePath`.
  * - macOS: `hdiutil info` shows `imagePath` attached, and nothing else is mounted at the folder.
- * - Windows: Windows lists `imagePath` as attached; the folder's mount of it is removed, then the image detached.
+ * - Windows: Windows lists `imagePath` as attached, read-only; the folder's mount of it is removed, then the image
+ *   detached, and Windows must then list it as detached. A state Windows doesn't report as true or false is refused.
  */
 export async function detachLeftoverReadOnlyCopy(
 	folder: string,
@@ -5026,9 +5031,11 @@ export async function detachLeftoverReadOnlyCopy(
 			]);
 		// A lookup that fails is not "not attached": only a definite answer counts.
 		const state = await powershell(
-			`$ErrorActionPreference = 'Stop'; $img = ${psEscapeSingle(imagePath)}; if (-not (Test-Path -LiteralPath $img)) { 'MISSING' } elseif ((Get-DiskImage -ImagePath $img).Attached) { 'ATTACHED' } else { 'DETACHED' }`,
+			`$ErrorActionPreference = 'Stop'; $img = ${psEscapeSingle(imagePath)}; if (-not (Test-Path -LiteralPath $img)) { 'MISSING' } else { $a = (Get-DiskImage -ImagePath $img).Attached; if ($a -isnot [bool]) { 'UNKNOWN' } elseif (-not $a) { 'DETACHED' } elseif ((Get-DiskImage -ImagePath $img | Get-Disk).IsReadOnly -eq $true) { 'ATTACHED' } else { 'WRITABLE' } }`,
 		);
 		const answer = state.stdout.trim().split(/\r?\n/u).at(-1);
+		// A copy a restore attached is read-only; one attached writable is something else, left as it is.
+		if (state.exitCode === 0 && answer === "WRITABLE") refuse("is attached writable, not as a read-only copy");
 		if (state.exitCode !== 0 || (answer !== "ATTACHED" && answer !== "DETACHED" && answer !== "MISSING")) {
 			refuse(`can't be checked (${state.stderr.trim() || state.stdout.trim() || `exit ${state.exitCode}`})`);
 		}
