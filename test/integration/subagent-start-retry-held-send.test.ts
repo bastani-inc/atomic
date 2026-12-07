@@ -168,6 +168,7 @@ for (const { stallAt, resume } of [
 				models: [model],
 				streamSimple: (requestModel, context) => {
 					contexts.push(JSON.stringify(context.messages));
+					console.error(`HSTRACE ${Date.now()} model request ${contexts.length} held=${contexts.at(-1)!.includes("HELD-1")} gap=${contexts.at(-1)!.includes("GAP-2")}`);
 					const stream = createAssistantMessageEventStream();
 					const message: AssistantMessage = {
 						role: "assistant",
@@ -261,6 +262,8 @@ for (const { stallAt, resume } of [
 			});
 			fixture.onCleanup(() => peer.disconnect().catch(() => undefined));
 			const heldSend = peer.send(childName, { text: "HELD-1 before the child registered" });
+			void heldSend.then((r) => console.error(`HSTRACE ${Date.now()} HELD-1 answered ${JSON.stringify(r)}`));
+			peer.on("disconnected", () => console.error(`HSTRACE ${Date.now()} peer disconnected`));
 			const resumedSession = resume ? await SessionManager.create(cwd, join(cwd, "resumed-child")) : undefined;
 			if (resumedSession) {
 				await resumedSession.appendMessage({ role: "user", content: "previous task", timestamp: Date.now() });
@@ -286,6 +289,7 @@ for (const { stallAt, resume } of [
 				reportActivity() {},
 				reportStart: (progress) => {
 					if (progress === undefined) return;
+					console.error(`HSTRACE ${Date.now()} start attempt ${progress.attempt}: ${progress.step}`);
 					reports.push(`attempt ${progress.attempt}: ${progress.step}`);
 					attempt = progress.attempt;
 					if (progress.attempt === 2) retryReported.resolve();
