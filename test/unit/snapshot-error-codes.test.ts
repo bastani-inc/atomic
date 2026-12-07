@@ -12,6 +12,7 @@ import {
 	isSnapshotError,
 	SnapshotError,
 	toSnapshotError,
+	UNUSABLE_STORAGE_ERROR_CODES,
 } from "../../packages/coding-agent/src/core/snapshots/types.js";
 
 function storeError(code: SnapshotStoreErrorCode, retryable?: boolean): SnapshotStoreError {
@@ -150,6 +151,12 @@ describe("converting failures into snapshot errors", () => {
 			["gc-active", "io"],
 			["writer-expired", "io"],
 			["aborted", "io"],
+			["invalid-setting", "invalid-setting"],
+			["size-limit-exceeded", "image-too-large"],
+			["storage-not-found", "storage-not-found"],
+			["no-space", "no-space"],
+			["request-rejected", "request-rejected"],
+			["conditional-delete-unsupported", "io"],
 		];
 		for (const [storeCode, snapshotCode] of expected) {
 			const original = storeError(storeCode);
@@ -251,6 +258,42 @@ describe("converting failures into snapshot errors", () => {
 
 		assert.equal(toSnapshotError(nativeError(42)).code, "io");
 		assert.equal(toSnapshotError(new Error("plain")).code, "io");
+	});
+
+	test("a full disk or a used-up quota says so, names the file when it is known, and isn't retried", () => {
+		for (const code of ["ENOSPC", "EDQUOT"]) {
+			const named = toSnapshotError(Object.assign(new Error("full"), { code, path: "/var/images/wt.img" }));
+			assert.equal(named.code, "no-space", code);
+			assert.equal(named.retryable, false, code);
+			assert.equal(
+				named.message,
+				`There's no space left on the disk that holds "/var/images/wt.img" (${code}), so nothing was saved. ` +
+					"Free space on that disk and try again.",
+			);
+		}
+		assert.equal(
+			toSnapshotError(Object.assign(new Error("full"), { code: "ENOSPC" })).message,
+			"There's no space left on the disk that holds a file Atomic was writing (ENOSPC), so nothing was saved. " +
+				"Free space on that disk and try again.",
+		);
+	});
+
+	test("storage problems that need a change of the storage settings are told apart from ones that can pass", () => {
+		for (const code of [
+			"no-storage",
+			"bad-storage-url",
+			"credentials-missing",
+			"credentials-invalid",
+			"credentials-expired",
+			"access-denied",
+			"storage-not-found",
+			"request-rejected",
+		]) {
+			assert.equal(UNUSABLE_STORAGE_ERROR_CODES.has(code), true, code);
+		}
+		for (const code of ["unreachable", "throttled", "io", "chain-conflict", "no-space", "corrupt"]) {
+			assert.equal(UNUSABLE_STORAGE_ERROR_CODES.has(code), false, code);
+		}
 	});
 
 	test("a thrown value that is not an error becomes an I/O error carrying its text", () => {

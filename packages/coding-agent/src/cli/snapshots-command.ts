@@ -79,7 +79,7 @@ const HELP = `Usage:
   ${APP_NAME} snapshots on [--storage <url>] [--project]
   ${APP_NAME} snapshots off [--project]
   ${APP_NAME} snapshots storage <url> [--project]
-  ${APP_NAME} snapshots base create [--repo <url|path>] [--ref <ref>] [--source-image <path>] [--size <bytes>] [--env-hash <hash>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots base create [--repo <url|path>] [--ref <ref>] [--source-image <path>] [--size <bytes>] [--env-hash <hash>] [--rebuild] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--force] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots save [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots restore [--snapshots | --no-snapshots] [--chain <chain-id>] [--generation <n> | --snapshot <id>] [--force] [--mount-helper <path>] [--from-chain <chain-id> --new-chain] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
@@ -102,6 +102,9 @@ Commands:
   storage  Validate and save snapshots.storage (az://, abfss://, https://<acct>.blob.core.windows.net/...,
            s3://, gs://, or file://) without storing any credentials.
   base     \`base create\` prepares a disk-image base from a repository (or packages --source-image) and stores it.
+           For a repository source that already has a stored base it returns that base; --rebuild (with --repo)
+           doesn't reuse it but makes a new one, in the current image format, and records it for the source, so
+           later creates return it (unless another create recorded one meanwhile); it names the base it replaced.
   init     Clone a prepared base image into an empty worktree folder and mount it ready for snapshots. Run it
            from outside that folder (--worktree <dir>), then cd into it.
   save     Quiesce the worktree image, compute chunked .bdiff against its base, upload durably, and
@@ -968,14 +971,16 @@ async function runSnapshotsSubcommand(
 			(key, field: unknown) => (key === "message" && typeof field === "string" ? cliText(field) : field),
 			2,
 		);
-	const reportFailure = (error: unknown, asJson: boolean): number => {
-		// What a signal stopped reports the stop, as the top-level handler does, whatever the step it was in then failed with.
-		const failure = context.signal.aborted ? toSnapshotError(context.signal.reason) : error;
+	/** Prints `failure` as this run's error and returns the exit code `1`. */
+	const printFailure = (failure: unknown, asJson: boolean): number => {
 		const payload = errorPayload(failure);
 		if (asJson) out(cliJson({ error: payload }));
 		else errOut(errorLine(payload.code, cliText(humanMessage(failure, payload.message))));
 		return 1;
 	};
+	const reportFailure = (error: unknown, asJson: boolean): number =>
+		// What a signal stopped reports the stop, as the top-level handler does, whatever the step it was in then failed with.
+		printFailure(context.signal.aborted ? toSnapshotError(context.signal.reason) : error, asJson);
 	/** A run stopped by SIGTERM or SIGINT never reports success, even when its last step finished. */
 	const reportIfStopped = (asJson: boolean): number | undefined =>
 		context.signal.aborted ? reportFailure(toSnapshotError(context.signal.reason), asJson) : undefined;
@@ -1511,9 +1516,11 @@ async function runSnapshotsSubcommand(
 			let credFileOverride: string | undefined;
 			let baseStorageOverride: string | undefined;
 			let baseCredFileOverride: string | undefined;
+			let rebuild = false;
 			for (let i = 2; i < args.length; i++) {
 				const arg = args[i]!;
 				if (arg === "--json") asJson = true;
+				else if (arg === "--rebuild") rebuild = true;
 				else if (arg === "--repo") {
 					repoUrl = parseFlagValue(args, i, arg);
 					i += 1;
@@ -1554,6 +1561,13 @@ async function runSnapshotsSubcommand(
 					throw new SnapshotsUsageError(`Unknown option for "${APP_NAME} snapshots base create": ${arg}`);
 				}
 			}
+			if (rebuild && (repoUrl === undefined || sourceImagePath !== undefined)) {
+				throw new SnapshotsUsageError(
+					"--rebuild replaces the stored base of a --repo source, so it needs --repo and can't be used with --source-image: " +
+						"a base packaged from --source-image is never looked up by its source, so there is no stored base to replace. " +
+						"Pass --repo <url|path> (with --ref <ref>), or leave --rebuild out",
+				);
+			}
 			try {
 				const res = await prepareSnapshotBaseInternal({
 					repoUrl,
@@ -1561,6 +1575,7 @@ async function runSnapshotsSubcommand(
 					sourceImagePath,
 					imageSizeBytes: sizeBytes,
 					envHash,
+					...(rebuild ? { rebuild: true } : {}),
 					agentDir: context.agentDir,
 					env: context.env,
 					...(asJson
@@ -1579,11 +1594,26 @@ async function runSnapshotsSubcommand(
 				const stopped = reportIfStopped(asJson);
 				if (stopped !== undefined) return stopped;
 				if (asJson) {
-					out(JSON.stringify({ base: res.base, localBasePath: res.localBasePath, reused: res.reused }, null, 2));
+					out(
+						JSON.stringify(
+							{
+								base: res.base,
+								localBasePath: res.localBasePath,
+								reused: res.reused,
+								...(res.replacedBaseId !== undefined ? { replacedBaseId: res.replacedBaseId } : {}),
+							},
+							null,
+							2,
+						),
+					);
 				} else {
 					const commit = res.base.head !== undefined ? ` from commit ${res.base.head.slice(0, 12)}` : "";
+					const replaced =
+						res.replacedBaseId !== undefined
+							? `, replacing base ${res.replacedBaseId} for this source; worktrees made from ${res.replacedBaseId} keep using it`
+							: "";
 					out(
-						`${res.reused ? `reused base ${res.base.baseId}, prepared before${commit}` : `created base ${res.base.baseId}`} (${res.base.imageFormat}, ${formatBytesHuman(res.base.compactBytes)} stored, cached at ${res.localBasePath})`,
+						`${res.reused ? `reused base ${res.base.baseId}, prepared before${commit}` : `created base ${res.base.baseId}`} (${res.base.imageFormat}, ${formatBytesHuman(res.base.compactBytes)} stored, cached at ${res.localBasePath})${replaced}`,
 					);
 				}
 				return 0;
@@ -2968,11 +2998,11 @@ async function runSnapshotsSubcommand(
 			...(credFileOverride !== undefined ? ["--credential-file", quoteShellWord(credFileOverride)] : []),
 		].join(" ");
 		const withTarget = (command: string) => (targetArgs === "" ? command : `${command} ${targetArgs}`);
-		/** The report of a removal stopped before it deleted anything. */
+		/** The report of a removal stopped before it deleted anything: the stop, saying that nothing was removed. */
 		const reportStoppedBeforeRemoving = (): number | undefined => {
 			if (!context.signal.aborted) return undefined;
 			const by = context.stoppedBy();
-			return reportFailure(
+			return printFailure(
 				new SnapshotError({
 					code: "aborted",
 					message: `Stopped${by ? ` by ${by}` : ""} before removing anything; nothing was removed.`,

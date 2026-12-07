@@ -265,7 +265,7 @@ import type {
 // }
 ```
 
-When `query.seqs` is provided, return only entries at those sequence numbers so `history://` search fetches matches and surrounding context in a single call (returning the whole `[fromSeq, toSeq]` range remains valid but reads more). Return freshly owned UTF-8 buffers for `rawChunks` rather than falling back to whole-session `load()`.
+When `query.seqs` is provided, return only entries at those sequence numbers so `history://` search fetches matches and surrounding context in a single call (returning the whole `[fromSeq, toSeq]` range remains valid but reads more). Return freshly owned UTF-8 buffers for `rawChunks` rather than falling back to whole-session `load()`. Atomic may hand a buffer that a chunk fills whole to a worker thread, which leaves it empty in your process, so never keep, cache, or return the same buffer again.
 
 #### Optional capability hooks
 

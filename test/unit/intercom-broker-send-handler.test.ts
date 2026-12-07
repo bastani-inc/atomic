@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import type net from "node:net";
 import { test, vi } from "vitest";
+import { BROKER_COMMIT_FAILS_FOR_ENV } from "../../packages/intercom/broker/crash-points.js";
 import {
 	DELIVERED_MESSAGE_MAX_ENTRIES,
 	DeliveredMessageCache,
@@ -1699,6 +1700,81 @@ test("a retry whose earlier attempt's record could not be saved is told the outc
 		"the sender's tool reports the outcome as unknown, not as not delivered",
 	);
 	assert.equal(writes.filter(({ socket }) => socket === recipientSocket).length, 1);
+});
+
+test("a send resent on a new connection while its reservation for a recipient that doesn't confirm saves commits is answered once that commit ends, and a failed commit ends that connection too", async () => {
+	const { mkdtempSync, rmSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const dir = mkdtempSync(join(tmpdir(), "intercom-resent-reserved-"));
+	const previous = process.env[BROKER_COMMIT_FAILS_FOR_ENV];
+	process.env[BROKER_COMMIT_FAILS_FOR_ENV] = "resent";
+	const cache = new DeliveredMessageCache(undefined, undefined, join(dir, "delivered.sqlite"));
+	try {
+		// The sender's first connection dropped after the broker read its send; its client sends it again on a new one.
+		const droppedSocket = {} as net.Socket;
+		const senderSocket = {} as net.Socket;
+		const recipientSocket = {} as net.Socket;
+		const sender = session("sender", "sender", senderSocket);
+		const recipient = session("recipient", "recipient", recipientSocket);
+		const sessions = new Map([
+			[sender.info.id, sender],
+			[recipient.info.id, recipient],
+		]);
+		const writes: Array<{ socket: net.Socket; message: BrokerMessage }> = [];
+		const ended: net.Socket[] = [];
+		const sendOn = (socket: net.Socket) =>
+			handleBrokerSend(
+				socket,
+				{ type: "send", to: "recipient", message: message("resent") },
+				sender.info.id,
+				sessions,
+				cache,
+				(target, outgoing) => {
+					writes.push({ socket: target, message: outgoing });
+					return true;
+				},
+				new SupervisorChannelCache(),
+				new PendingQuestionIndex(),
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				(socket) => ended.push(socket),
+			);
+		const answers = () => writes.flatMap(({ socket, message: frame }) => (socket === senderSocket ? [frame] : []));
+		sendOn(droppedSocket);
+		sendOn(senderSocket);
+		assert.deepEqual(
+			answers(),
+			[],
+			"the resent copy waits for the commit of the reservation it found: a send behind it on that connection is not handled first",
+		);
+		await cache.durable()?.catch(() => {});
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.deepEqual(
+			answers().map((frame) => [frame.type, frame.type === "delivery_failed" ? frame.outcomeUnknown : undefined]),
+			[["delivery_failed", true]],
+			"once the commit failed, the resent copy is told the outcome is unknown",
+		);
+		assert.ok(
+			ended.includes(senderSocket),
+			"and its connection ends, so what the sender sent behind it goes again after it, in order, on a new one",
+		);
+		assert.deepEqual(
+			writes.filter(({ socket }) => socket === recipientSocket),
+			[],
+			"nothing reached the recipient",
+		);
+	} finally {
+		cache.close();
+		if (previous === undefined) delete process.env[BROKER_COMMIT_FAILS_FOR_ENV];
+		else process.env[BROKER_COMMIT_FAILS_FOR_ENV] = previous;
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 test("a send whose recipient leaves the sender's group while its delivery record commits is refused, not forwarded, and can be sent again", async () => {

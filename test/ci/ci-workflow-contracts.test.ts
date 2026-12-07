@@ -728,3 +728,43 @@ test("the release docs check runs Mintlify as static-checks does", async () => {
 		assert.equal(relative(root, check.cwd), step?.["working-directory"], `${check.label} runs from the docs folder`);
 	}
 });
+
+test("the nightly release dry run starts the Publish workflow only as a dry run of the commit it runs on", async () => {
+	const text = await readText(join(root, ".github", "workflows", "nightly-release-dry-run.yml"));
+	const workflow = parse(text) as {
+		on: Record<string, unknown>;
+		permissions: Record<string, string>;
+		jobs: Record<
+			string,
+			{ permissions?: Record<string, string>; steps: { if?: string; env?: Record<string, string>; run?: string }[] }
+		>;
+	};
+	assert.deepEqual(
+		Object.keys(workflow.on).sort(),
+		["schedule", "workflow_dispatch"],
+		"never a pull request or push check",
+	);
+	assert.deepEqual(workflow.permissions, { contents: "read" });
+	assert.doesNotMatch(text, /\bsecrets\./u, "it needs no secret: the run's own token starts the dry run");
+	const jobs = Object.values(workflow.jobs);
+	assert.equal(jobs.length, 1);
+	const [job] = jobs;
+	assert.deepEqual(job?.permissions, { actions: "write", contents: "read" });
+	const starts = (job?.steps ?? []).filter((step) => /\/dispatches\b/u.test(step.run ?? ""));
+	assert.equal(starts.length, 1, "one step starts a workflow");
+	const [start] = starts;
+	assert.match(start?.run ?? "", /actions\/workflows\/publish\.yml\/dispatches/u);
+	assert.equal((start?.run ?? "").match(/actions\/workflows\/[^/]+\/dispatches/gu)?.length, 1, "and only publish.yml");
+	assert.match(start?.run ?? "", /-f "ref=main"/u, "main's Publish workflow, whose dry-run guard is reviewed");
+	assert.match(start?.run ?? "", /-f "inputs\[dry_run\]=true"/u);
+	assert.match(start?.run ?? "", /-f "inputs\[source_ref\]=\$SHA"/u);
+	assert.equal(start?.env?.SHA, ["$", "{{ github.sha }}"].join(""));
+	const steps = job?.steps ?? [];
+	const guard = steps.findIndex(
+		(step) => step.if === "github.ref != 'refs/heads/main'" && /^\s*exit 1\s*$/mu.test(step.run ?? ""),
+	);
+	assert.ok(
+		guard >= 0 && guard < steps.indexOf(start as (typeof steps)[number]),
+		"a run off main fails before it starts one",
+	);
+});

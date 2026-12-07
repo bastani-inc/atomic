@@ -1075,7 +1075,9 @@ async function buildCompactBaseBlob(
  *
  * With `reuseSameSource`, a repository base is also looked up by its source (see `BaseSource`) right after the
  * checkout: when `bases/sources/<source digest>.json` names a stored base made from the same source, that base is
- * cached locally and returned without hashing or uploading this image. A new base records itself there.
+ * cached locally and returned without hashing or uploading this image. A new base records itself there. With
+ * `rebuild`, the base found there isn't reused: the new base replaces the source's record, unless another create
+ * changed the record meanwhile.
  */
 export async function buildAndUploadSnapshotBase(
 	store: SnapshotObjectStore,
@@ -1094,6 +1096,8 @@ export async function buildAndUploadSnapshotBase(
 		readonly env?: NodeJS.ProcessEnv;
 		/** Look up and record the base made from the same repository source (off under client-side encryption). */
 		readonly reuseSameSource?: boolean;
+		/** Don't reuse a base the source has: build a new one and record it for the source in its place. */
+		readonly rebuild?: boolean;
 		readonly onProgress?: (progress: SnapshotBaseProgress) => void;
 		readonly signal?: AbortSignal;
 	},
@@ -1184,7 +1188,12 @@ export async function buildAndUploadSnapshotBase(
 					}
 				: undefined;
 		let staleSourceRecord: SnapshotObjectMeta | undefined;
-		if (source !== undefined) {
+		let replacedBaseId: string | undefined;
+		if (source !== undefined && options.rebuild === true) {
+			const found = await findBaseForSource(store, source, options.signal);
+			replacedBaseId = found.base?.baseId;
+			staleSourceRecord = found.base !== undefined ? found.meta : found.stale;
+		} else if (source !== undefined) {
 			const found = await findBaseForSource(store, source, options.signal);
 			if (found.base !== undefined) {
 				progress({ phase: "reusing", baseId: found.base.baseId });
@@ -1272,9 +1281,14 @@ export async function buildAndUploadSnapshotBase(
 				reused = true;
 			}
 		}
-		if (source !== undefined) {
-			await recordBaseForSource(store, source, base.baseId, staleSourceRecord, options.signal);
-		}
+		// Name the replaced base only when this create's record took its place: one another create wrote meanwhile stays.
+		const replaced =
+			source !== undefined &&
+			(await recordBaseForSource(store, source, base.baseId, staleSourceRecord, options.signal)) &&
+			replacedBaseId !== undefined &&
+			replacedBaseId !== base.baseId
+				? replacedBaseId
+				: undefined;
 
 		progress({ phase: "caching" });
 		const storeNamespace = (store as { readonly cacheNamespace?: string }).cacheNamespace ?? store.url;
@@ -1285,7 +1299,12 @@ export async function buildAndUploadSnapshotBase(
 			{ rawSha256: base.rawSha256, imageBytes: base.imageBytes },
 		);
 
-		return { base, localBasePath, reused };
+		return {
+			base,
+			localBasePath,
+			reused,
+			...(replaced !== undefined ? { replacedBaseId: replaced } : {}),
+		};
 	} finally {
 		await rm(workDir, { recursive: true, force: true }).catch(() => {});
 	}
@@ -1338,7 +1357,12 @@ async function findBaseForSource(
 	store: SnapshotObjectStore,
 	source: BaseSource,
 	signal: AbortSignal | undefined,
-): Promise<{ readonly base?: BlockdiffImageBaseRef; readonly stale?: SnapshotObjectMeta }> {
+): Promise<{
+	readonly base?: BlockdiffImageBaseRef;
+	/** The record naming `base`, as read. */
+	readonly meta?: SnapshotObjectMeta;
+	readonly stale?: SnapshotObjectMeta;
+}> {
 	const key = baseSourceRecordKey(source);
 	const meta = await store.head(key, { signal });
 	if (meta === undefined) return {};
@@ -1389,12 +1413,13 @@ async function findBaseForSource(
 	) {
 		return { stale: meta };
 	}
-	return { base };
+	return { base, meta };
 }
 
 /**
  * Records `baseId` as the base made from `source`: only where no record exists yet, or in place of the `stale` one
- * read before, and only if that record is still unchanged. A record another create wrote meanwhile stays.
+ * read before, and only if that record is still unchanged. A record another create wrote meanwhile stays. Returns
+ * whether this call wrote the record.
  */
 async function recordBaseForSource(
 	store: SnapshotObjectStore,
@@ -1402,7 +1427,7 @@ async function recordBaseForSource(
 	baseId: string,
 	stale: SnapshotObjectMeta | undefined,
 	signal: AbortSignal | undefined,
-): Promise<void> {
+): Promise<boolean> {
 	const bytes = new TextEncoder().encode(
 		JSON.stringify({ version: 1, ...source, baseId, createdAt: new Date().toISOString() }),
 	);
@@ -1411,20 +1436,25 @@ async function recordBaseForSource(
 	try {
 		if (stale === undefined) {
 			try {
-				await store.putIfAbsent(key, bytes, put);
+				return (await store.putIfAbsent(key, bytes, put)).created;
 			} catch (error) {
 				// A store refuses a second, different record under the key: another create recorded its base first.
 				if ((await store.head(key, { signal })) === undefined) throw error;
+				return false;
 			}
-		} else if (store.putConditional !== undefined && (stale.etag !== undefined || stale.generation !== undefined)) {
+		}
+		if (store.putConditional !== undefined && (stale.etag !== undefined || stale.generation !== undefined)) {
 			await store.putConditional(key, bytes, {
 				...put,
 				...(stale.etag !== undefined ? { ifMatchEtag: stale.etag } : {}),
 				...(stale.generation !== undefined ? { ifGenerationMatch: stale.generation } : {}),
 			});
+			return true;
 		}
+		return false;
 	} catch (error) {
 		if (!isSnapshotStoreError(error) || error.code !== "precondition-failed") throw error;
+		return false;
 	}
 }
 

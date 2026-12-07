@@ -14,9 +14,9 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, describe, test } from "vitest";
+import { tmpdir, uptime } from "node:os";
+import { join, sep } from "node:path";
+import { afterEach, describe, test, vi } from "vitest";
 import {
 	CHANGE_TIME_MARGIN_MS,
 	readClock,
@@ -27,9 +27,28 @@ import {
 	worktreeMatchesRecordedListing,
 } from "../../packages/coding-agent/src/core/snapshots/worktree-changes.js";
 
+/** A change time, in nanoseconds, that the next `lstat`s of `path` report in place of the real one. */
+const changeTime = vi.hoisted(() => ({
+	of: undefined as { readonly path: string; readonly ctimeNs: bigint } | undefined,
+}));
+vi.mock("node:fs/promises", async (original) => {
+	const fs = await original<typeof import("node:fs/promises")>();
+	return {
+		...fs,
+		lstat: (async (path: string, options?: unknown) => {
+			const stats = await fs.lstat(path, options as never);
+			const set = changeTime.of;
+			if (set === undefined || String(path) !== set.path) return stats;
+			return Object.assign(Object.create(Object.getPrototypeOf(stats)), stats, { ctimeNs: set.ctimeNs });
+		}) as typeof fs.lstat,
+	};
+});
+
 const tempDirs: string[] = [];
 
 afterEach(() => {
+	changeTime.of = undefined;
+	vi.restoreAllMocks();
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
@@ -165,6 +184,101 @@ describe("what counts as a change to a mounted worktree", () => {
 		const readBeforeAStepBack = { ...now, wallMs: now.wallMs + 30_000 };
 		assert.equal(await readListingToRecord(root, readBeforeAStepBack), undefined);
 		assert.ok(CHANGE_TIME_MARGIN_MS < 30_000);
+	});
+
+	test("a listing is not recorded when the machine restarted, or its monotonic clock reads earlier, since the content was fixed", async () => {
+		const root = makeWorktree();
+		await sleep(SETTLE_MS);
+		const now = await readClock();
+		assert.equal(await readListingToRecord(root, { ...now, bootId: "an earlier boot" }), undefined);
+		assert.equal(await readListingToRecord(root, { ...now, monotonicMs: now.monotonicMs + 60_000 }), undefined);
+	});
+
+	test("a wall clock that fell behind the monotonic clock by at most 20 ms still records the listing", async () => {
+		const root = makeWorktree();
+		await sleep(SETTLE_MS);
+		// Both clocks stand still: the wall clock an hour ahead, so every entry is older than the content.
+		const wallMs = Date.now() + 60 * 60 * 1000;
+		vi.spyOn(Date, "now").mockReturnValue(wallMs);
+		vi.spyOn(process.hrtime, "bigint").mockReturnValue(5_000_000_000n);
+		// Read with the clocks standing still: elsewhere than Linux the boot is named from the wall clock.
+		const { bootId } = await readClock();
+		const fixedAt = (behindMs: number) => ({ wallMs, monotonicMs: 5_000 - behindMs, bootId });
+		assert.equal(await readListingToRecord(root, fixedAt(20)), (await readWorktreeListing(root)).digest);
+		assert.equal(await readListingToRecord(root, fixedAt(21)), undefined);
+	});
+
+	test("an entry whose change time is exactly the margin before the content was fixed is too recent to record", async () => {
+		// An empty worktree spelled with a trailing separator, so its listing is read on this thread, where the change
+		// time of its only entry, the folder itself, is set to a whole millisecond ten seconds ago.
+		const root = mkdtempSync(join(tmpdir(), "atomic-worktree-changes-"));
+		tempDirs.push(root);
+		const mountPoint = `${root}${sep}`;
+		const changedAtMs = Date.now() - 10_000;
+		changeTime.of = { path: mountPoint, ctimeNs: BigInt(changedAtMs) * 1_000_000n };
+		const clock = await readClock();
+		const fixedAt = (wallMs: number) => ({ ...clock, wallMs });
+		assert.equal(await readListingToRecord(mountPoint, fixedAt(changedAtMs + CHANGE_TIME_MARGIN_MS)), undefined);
+		assert.equal(
+			await readListingToRecord(mountPoint, fixedAt(changedAtMs + CHANGE_TIME_MARGIN_MS + 1)),
+			(await readWorktreeListing(mountPoint)).digest,
+		);
+	});
+
+	test("the boot a clock reading names is this boot of the machine", async () => {
+		const first = await readClock();
+		const second = await readClock();
+		assert.equal(first.bootId, second.bootId);
+		if (process.platform === "linux") {
+			assert.equal(first.bootId, readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim());
+		} else {
+			assert.match(first.bootId, /^boot-\d+$/u);
+		}
+	});
+
+	test.skipIf(process.platform !== "linux")(
+		"elsewhere than Linux, the boot is named by the minute the machine started, the same for every reading",
+		async () => {
+			const realPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+			Object.defineProperty(process, "platform", { ...realPlatform, value: "darwin" });
+			try {
+				const first = await readClock();
+				const bootMinute = Math.round((Date.now() - uptime() * 1000) / 60_000);
+				assert.ok(
+					[bootMinute - 1, bootMinute, bootMinute + 1].map((minute) => `boot-${minute}`).includes(first.bootId),
+					first.bootId,
+				);
+				assert.equal((await readClock()).bootId, first.bootId);
+			} finally {
+				Object.defineProperty(process, "platform", realPlatform);
+			}
+		},
+	);
+
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"a folder that can't be read makes the listing fail, and the worktree doesn't count as unchanged",
+		async () => {
+			const root = makeWorktree();
+			const recorded = await settledListing(root);
+			chmodSync(join(root, "src", "deep"), 0o000);
+			try {
+				await assert.rejects(readWorktreeListing(root), /Permission denied/u);
+				assert.equal(await worktreeMatchesRecordedListing(root, recorded), false);
+			} finally {
+				chmodSync(join(root, "src", "deep"), 0o755);
+			}
+		},
+	);
+
+	test("a worktree that isn't mounted, or whose mount can't be checked, doesn't count as unchanged", async () => {
+		const root = makeWorktree();
+		const recorded = await settledListing(root);
+		assert.equal(await worktreeMatchesRecordedListing(root, recorded, { isMounted: async () => true }), true);
+		assert.equal(await worktreeMatchesRecordedListing(root, recorded, { isMounted: async () => false }), false);
+		const failing = async (): Promise<boolean> => {
+			throw new Error("mount table unreadable");
+		};
+		assert.equal(await worktreeMatchesRecordedListing(root, recorded, { isMounted: failing }), false);
 	});
 });
 

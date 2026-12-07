@@ -14,6 +14,7 @@ The repository has the following workflows:
 - [Delivery smoke](../.github/workflows/delivery-smoke.yml) runs every night on `main` and on manual dispatch, never on pull requests. It builds the Linux release archive and checks its binary's delivery and memory guarantees under load. It is not a required check. See [Delivery smoke](#delivery-smoke).
 - [Warm toolchain cache](../.github/workflows/warm-toolchain-cache.yml) warms Linux and Windows release caches on pushes to `main` or a manual dispatch on `main`.
 - [Warm macOS release cache](../.github/workflows/warm-macos-release-cache.yml) warms the macOS release cache on pushes to `main` or a manual dispatch on `main`.
+- [Nightly release dry run](../.github/workflows/nightly-release-dry-run.yml) runs every night on `main` and on manual dispatch, never on pull requests. It starts a [dry run](#dry-run) of `publish.yml` on `main`'s head and fails when the dry run fails. It is not a required check. See [Nightly release dry run](#nightly-release-dry-run).
 - [Publish](../.github/workflows/publish.yml) runs on release tag pushes. Use manual dispatch only for [recovery](#direct-release-trigger-and-recovery).
 
 ## Tests
@@ -145,6 +146,20 @@ gh workflow run delivery-smoke.yml --ref RELEASE_REF -f children=100 -f minutes=
 ```
 
 Replace `RELEASE_REF` with the release candidate's branch or tag. The gate runs on Linux, where its bound was measured. Each run takes about 100 minutes, and the second starts when the first ends, because the workflow runs one run at a time for each ref.
+
+### Nightly release dry run
+
+The `Publish dry run` job starts a [dry run](#dry-run) of `main`'s `publish.yml` on the commit at the head of `main`, waits for it, and fails when the dry run does. The dry run builds every native binding and release archive as a release does, then smokes each binary on its own platform: the macOS archives run on a Mac, Apple silicon natively and Intel under Rosetta (`scripts/smoke-macos-archive.sh`). A regression in a release archive then shows up within a day of the change that caused it, instead of when a release is cut. The dry run stages and publishes nothing.
+
+The job runs at 02:41 UTC every night and when a maintainer dispatches it on `main`. Dispatched on any other branch, it fails at once and prints the command that dry-runs that branch. It never runs as a pull request check. It runs on GitHub-hosted `ubuntu-24.04`, because it only calls the GitHub API and waits. The dry run takes 12 to 14 minutes. The job waits for it for up to 50 minutes, which leaves room for it to wait behind another dry run. The job summary links the dry run as soon as it starts, then says whether it passed, failed, or was still running when the wait ended, and lists each failed job.
+
+A failed nightly run has one of three causes. The dry run failed, so a release built from that commit would fail. The dry run was still running when the wait ended, after 50 minutes or because the wait itself hit an error. Or the job couldn't start the dry run, as when a GitHub API call fails. The job summary says which of the first two happened. In the third case it links no dry run, and the job's log shows the error. When the dry run failed, open it from the job summary and read its failed job's log. When it was still running, open it and wait for its result. To check a fix before you merge it, start a dry run of your branch with the branch's own `publish.yml`:
+
+```sh
+gh workflow run publish.yml --ref BRANCH_NAME -f tag=0.0.0 -f source_ref=BRANCH_NAME -f dry_run=true
+```
+
+Replace `BRANCH_NAME` with your branch. `tag` is the branch's package version, `0.0.0` on a branch of `main`. Confirm that the run's `Smoke macOS binaries` job and every other job pass.
 
 ## Runners
 

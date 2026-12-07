@@ -903,6 +903,25 @@ export function handleBrokerSend(
 		afterDurable(() => write(socket, { type: "delivered", messageId: message.id, attemptId }), notConfirmed);
 		return;
 	}
+	// Another attempt's reservation for a recipient that doesn't confirm saves: this copy is refused as possibly delivered,
+	// but only once that reservation's commit has ended, as every answer decided on a record waits. When the commit failed,
+	// this copy is told its outcome is unknown (its call settles on that) and its connection ends too, so a send behind it
+	// there is not handled ahead of it: the calls on that connection still unanswered go again, in order, on a new one.
+	const refuseReserved = (): void =>
+		afterDurable(
+			() =>
+				write(socket, {
+					type: "delivery_failed",
+					messageId: message.id,
+					attemptId,
+					reason: "Intercom cannot prove whether this reserved operation reached its recipient; refusing redelivery",
+					outcomeUnknown: true,
+				}),
+			() => {
+				notConfirmed();
+				endConnection?.(socket);
+			},
+		);
 	if (requirePendingReply && deliveredMatch === "conflict") {
 		write(socket, {
 			type: "delivery_failed",
@@ -923,13 +942,7 @@ export function handleBrokerSend(
 		return;
 	}
 	if (requirePendingReply && deliveredMatch === "uncertain" && !confirmsSaves) {
-		write(socket, {
-			type: "delivery_failed",
-			messageId: message.id,
-			attemptId,
-			reason: "Intercom cannot prove whether this reserved operation reached its recipient; refusing redelivery",
-			outcomeUnknown: true,
-		});
+		refuseReserved();
 		return;
 	}
 	const correlatedReply =
@@ -1101,13 +1114,7 @@ export function handleBrokerSend(
 		return;
 	}
 	if (deliveredMatch === "uncertain" && !confirmsSaves) {
-		write(socket, {
-			type: "delivery_failed",
-			messageId: message.id,
-			attemptId,
-			reason: "Intercom cannot prove whether this reserved operation reached its recipient; refusing redelivery",
-			outcomeUnknown: true,
-		});
+		refuseReserved();
 		return;
 	}
     const outbound = messageFrameFor(target, fromSession.info, message, supervisorSend ? "supervisor" : undefined);

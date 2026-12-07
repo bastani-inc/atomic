@@ -1069,6 +1069,11 @@ export interface PrepareSnapshotBaseResult {
 	 * repository commit and branch, image size, environment, OS and architecture, or from an identical image.
 	 */
 	readonly reused: boolean;
+	/**
+	 * With `rebuild`: the base the source's record named before this create's record took its place. Absent when another
+	 * create changed the record meanwhile, since that record stays. Worktrees made from the replaced base keep using it.
+	 */
+	readonly replacedBaseId?: string;
 }
 
 export interface PrepareSnapshotBaseOptions {
@@ -1084,6 +1089,15 @@ export interface PrepareSnapshotBaseOptions {
 	readonly envHash?: string;
 	/** Optional blueprint digest recorded in the base manifest. */
 	readonly blueprintHash?: string;
+	/**
+	 * Don't reuse a base made before from the same repository source (for example to get a base in the current image
+	 * format): build a new one and record it for the source, so later creates return it, unless another create records
+	 * a base for the source meanwhile, whose record then stays. The earlier base stays
+	 * stored for the worktrees made from it. Only a base looked up by its source can be rebuilt: one made from
+	 * `repoUrl`, without `sourceImagePath`, and with a `blueprintHash` when `setup` runs; anything else refuses with
+	 * `invalid-setting`.
+	 */
+	readonly rebuild?: boolean;
 	readonly imageSizeBytes?: number;
 	readonly snapshots?: SnapshotSdkOptions;
 	readonly mountController?: SnapshotMountController;
