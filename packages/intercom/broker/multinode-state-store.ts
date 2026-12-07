@@ -1133,6 +1133,7 @@ export interface IntercomBrokerStateStore {
 		readonly holder: string;
 		readonly retire?: boolean;
 		readonly servedSinceLastHolder?: (storeId: string) => boolean;
+		readonly stillOwned?: () => boolean;
 		readonly pid?: string;
 	}): Promise<EndedChildQueueStore>;
 	close(): Promise<void>;

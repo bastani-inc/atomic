@@ -32,6 +32,7 @@ import type {
  * shared `storage`, it counts from when multi-node routing has started: the store opens in its database.
  */
 export const ENDED_QUEUE_OPEN_WAIT_MS = 2_000;
+
 /**
  * Test-only override of {@link ENDED_QUEUE_OPEN_WAIT_MS} for the decision at the first registration, in milliseconds. A
  * longer wait also lengthens {@link ENDED_QUEUE_TOTAL_WAIT_MS} to it, so it holds while routing starts too.
@@ -119,9 +120,11 @@ export interface DurableEndedQueueHost {
 	readonly storeCodeLoaded?: () => Promise<unknown> | undefined;
 	/**
 	 * This broker keeps the queue in memory although a store may hold messages: its sessions are told those were lost, so
-	 * the next broker that opens the store must drop them rather than deliver them.
+	 * the next broker that opens the store must drop them rather than deliver them. The marker this writes says so; it is
+	 * written off the broker's thread, and the sessions are told without waiting for it, since the next broker also drops
+	 * them when the store's last holder is not the broker that served since.
 	 */
-	readonly retireStore: () => void;
+	readonly retireStore: () => void | Promise<void>;
 	readonly budget: EndedChildWakeBudget;
 	/**
 	 * What the delivered-message authority knows of this message: its recipient confirmed it (`delivered`), or it was
@@ -395,20 +398,35 @@ export class DurableEndedQueue {
 			}
 		};
 		const timers: ReturnType<typeof setTimeout>[] = [];
+		const openWaitMs = endedQueueOpenWaitMs();
+		// Set once the store is given up: a store that opens while the marker saying so is written is too late, as one that
+		// opens after this broker told its sessions.
+		let retiring = false;
+		const retire = (): void => {
+			retiring = true;
+			// The marker is written off the broker's thread, and the decision does not wait for it: it stays within its
+			// documented wait. Until the marker is in place, and if it never is, the next broker still drops what the store
+			// kept: the store's holder record names an earlier broker than the one that served since (`servedSinceLastHolder`),
+			// and a store this broker opens late is closed before it changes that record.
+			try {
+				void Promise.resolve(this.host.retireStore()).catch(() => {});
+			} catch {
+				// Logged by the host; the decision stands.
+			}
+			transitionToReady();
+			resolveDecided();
+		};
 		const wait = (ms: number) => {
 			const timer = setTimeout(() => {
-				if (this.restoreState.phase !== "deciding") return;
+				if (this.restoreState.phase !== "deciding" || retiring) return;
 				this.host.log(
 					`Intercom broker keeps messages for subagents that ended in memory only: their store did not open within ${ms} ms`,
 				);
-				this.host.retireStore();
-				transitionToReady();
-				resolveDecided();
+				retire();
 			}, ms);
 			timer.unref();
 			timers.push(timer);
 		};
-		const openWaitMs = endedQueueOpenWaitMs();
 		const waitToOpen = () => {
 			if (this.restoreState.phase === "deciding") wait(openWaitMs);
 		};
@@ -427,17 +445,15 @@ export class DurableEndedQueue {
 					`Intercom broker keeps messages for subagents that ended in memory only: ${error instanceof Error ? error.message : String(error)}`,
 				);
 			}
-			if (this.restoreState.phase !== "deciding") {
-				// Too late: this broker already told its sessions their messages are kept in memory.
+			if (this.restoreState.phase !== "deciding" || retiring) {
+				// Too late: this broker already told its sessions their messages are kept in memory, or is telling them.
 				await store?.close().catch(() => {});
 				return;
 			}
 			for (const timer of timers) clearTimeout(timer);
 			this.store = store;
 			if (store === undefined) {
-				this.host.retireStore();
-				transitionToReady();
-				resolveDecided();
+				retire();
 				return;
 			}
 			this.journalBudget(store);
