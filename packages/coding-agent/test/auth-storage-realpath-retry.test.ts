@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import * as nodeFs from "node:fs";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
@@ -125,9 +125,8 @@ describe("resolving the auth file's real path (pi #11655)", () => {
 	});
 
 	it("reports an ENOENT for a file that no longer exists without retrying", () => {
-		// The backend resolves the folder that holds the file, then the file's own name.
-		realpath.override = () => {
-			rmSync(authPath, { force: true });
+		realpath.override = (path) => {
+			rmSync(path, { force: true });
 			throw errorWithCode("ENOENT");
 		};
 
@@ -153,12 +152,9 @@ describe("resolving the auth file's real path (pi #11655)", () => {
 	});
 
 	posixOnly("locks the resolved path exactly, so a synchronous lock is not resolved a second time", () => {
-		// The first resolution of the folder answers another folder holding a file of the same name.
-		const elsewhere = join(directory, "elsewhere");
-		mkdirSync(elsewhere);
-		writeFileSync(join(elsewhere, "auth.json"), "{}");
-		const aliasPath = join(elsewhere, "auth.json");
-		realpath.override = (_path, call) => (call === 1 ? elsewhere : realpath.os!(_path));
+		const aliasPath = join(directory, "alias.json");
+		symlinkSync(authPath, aliasPath);
+		realpath.override = (_path, call) => (call === 1 ? aliasPath : realpath.os!(_path));
 		let lockedAlias = false;
 		let lockedTarget = false;
 
@@ -173,12 +169,9 @@ describe("resolving the auth file's real path (pi #11655)", () => {
 	});
 
 	posixOnly("locks the resolved path exactly, so an asynchronous lock is not resolved a second time", async () => {
-		// The first resolution of the folder answers another folder holding a file of the same name.
-		const elsewhere = join(directory, "elsewhere");
-		mkdirSync(elsewhere);
-		writeFileSync(join(elsewhere, "auth.json"), "{}");
-		const aliasPath = join(elsewhere, "auth.json");
-		realpath.override = (_path, call) => (call === 1 ? elsewhere : realpath.os!(_path));
+		const aliasPath = join(directory, "alias.json");
+		symlinkSync(authPath, aliasPath);
+		realpath.override = (_path, call) => (call === 1 ? aliasPath : realpath.os!(_path));
 		let lockedAlias = false;
 		let lockedTarget = false;
 
