@@ -16,7 +16,9 @@ export {
 	scheduleIdleBaseReverify,
 } from "./base-image.js";
 export {
+	applyBdiffInPlace,
 	DEFAULT_BDIFF_CHUNK_SIZE_BYTES,
+	type InPlaceBdiffApply,
 	type MaterializedBdiffChunk,
 	materializeSingleChunkFromBdiff,
 	type ParsedBdiffHeader,
