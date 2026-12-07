@@ -418,6 +418,13 @@ mod tests {
 		use std::io::{Seek, SeekFrom};
 		use std::sync::atomic::{AtomicBool, Ordering};
 
+		struct StopOnDrop<'a>(&'a AtomicBool);
+		impl Drop for StopOnDrop<'_> {
+			fn drop(&mut self) {
+				self.0.store(true, Ordering::Relaxed);
+			}
+		}
+
 		let dir = temp_test_dir("shared-cursor");
 		let target = dir.join("target.bin");
 		let base = dir.join("base.bin");
@@ -451,7 +458,9 @@ mod tests {
 							let _ = other_holder.seek(SeekFrom::Start(size));
 						}
 					});
-					let created = create_diff_from_file(
+					// Stops the other holder when the diff returns or panics, before the scope waits for it.
+					let _stop = StopOnDrop(&done);
+					create_diff_from_file(
 						&mut file,
 						&target,
 						&CreateOptions {
@@ -464,9 +473,7 @@ mod tests {
 							verify: false,
 							max_target_bytes: Some(size),
 						},
-					);
-					done.store(true, Ordering::Relaxed);
-					created
+					)
 				});
 				created.unwrap_or_else(|err| panic!("{label} {engine:?}: {err}"));
 				let restored = dir.join(format!("{label}-{engine:?}.restored"));
