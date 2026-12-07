@@ -13,14 +13,41 @@ import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { blockdiffApply, blockdiffCreate } from "@bastani/atomic-natives";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import { applyBdiffInPlace, isSnapshotError } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { spawnSyncCollect } from "../helpers/runtime.js";
 
 const KIB4 = 4096;
 const tempDirs: string[] = [];
 
+/** Runs `onRead` with the position of each read of the file at `path`, before the read starts. */
+const reads = vi.hoisted(() => ({ path: undefined as string | undefined, onRead: (_position: number) => {} }));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:fs/promises")>();
+	return {
+		...actual,
+		open: (async (...args: Parameters<typeof actual.open>) => {
+			const handle = await actual.open(...args);
+			if (reads.path === undefined || String(args[0]) !== reads.path) return handle;
+			return new Proxy(handle, {
+				get(target, property) {
+					if (property === "read") {
+						return (buffer: Buffer, offset: number, length: number, position: number) => {
+							reads.onRead(position);
+							return target.read(buffer, offset, length, position);
+						};
+					}
+					const value = Reflect.get(target, property, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+		}) as typeof actual.open,
+	};
+});
+
 afterEach(() => {
+	reads.path = undefined;
 	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -163,7 +190,7 @@ describe("applying a .bdiff in place", () => {
 		assert.ok(readFileSync(base).equals(Buffer.alloc(4 * KIB4, 7)));
 	});
 
-	test("copies a range larger than its buffer whole, and a stop after the first write writes nothing more", async () => {
+	test("copies a range larger than its buffer whole, and a stop during a read writes nothing more", async () => {
 		const dir = tempDir();
 		const base = join(dir, "base.img");
 		const target = join(dir, "target.img");
@@ -180,17 +207,18 @@ describe("applying a .bdiff in place", () => {
 		await applyBdiffInPlace(whole, layer);
 		assert.ok(readFileSync(whole).equals(targetBytes));
 
-		// A stop that comes as soon as the file shows a write takes effect before the next one.
+		// A stop that comes while the second buffer is being read writes nothing more: the first buffer is in the file,
+		// the rest is as it was.
 		const stopped = join(dir, "stopped.img");
 		copyFileSync(base, stopped);
-		const stopOnceWritten = {
-			throwIfAborted() {
-				if (!readFileSync(stopped).equals(baseBytes)) throw new Error("stopped");
-			},
-		} as AbortSignal;
-		await assert.rejects(applyBdiffInPlace(stopped, layer, { signal: stopOnceWritten }), /stopped/u);
+		const stop = new AbortController();
+		reads.path = layer;
+		reads.onRead = (position) => {
+			if (position >= KIB4 + 1024 * 1024) stop.abort(new Error("stopped"));
+		};
+		await assert.rejects(applyBdiffInPlace(stopped, layer, { signal: stop.signal }), /stopped/u);
 		const after = readFileSync(stopped);
-		assert.ok(!after.equals(baseBytes) && !after.equals(targetBytes));
+		assert.ok(after.subarray(0, 2 * KIB4).equals(targetBytes.subarray(0, 2 * KIB4)));
 		assert.ok(after.subarray(KIB4 + 1024 * 1024).equals(baseBytes.subarray(KIB4 + 1024 * 1024)));
 	});
 
