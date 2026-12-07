@@ -308,12 +308,7 @@ async function readStoredSession(
 	};
 }
 
-async function openSessionFileWindow(
-	path: string,
-	cwd: string | undefined,
-	options?: SessionOpenOptions,
-	create = true,
-) {
+async function openSessionFileWindow(path: string, cwd: string | undefined, options?: SessionOpenOptions) {
 	const store = await JsonlSessionStore.open(dirname(path), { exactDirectory: true, scanExisting: false });
 	let id: string;
 	try {
@@ -321,7 +316,6 @@ async function openSessionFileWindow(
 	} catch (error) {
 		if (!(error instanceof StorageUnavailableError) || (error.cause as NodeJS.ErrnoException).code !== "ENOENT")
 			throw error;
-		if (!create) throw new SessionNotFoundError(path);
 		const { type: _type, ...header } = createSessionHeader(createSessionId(), resolvePath(cwd ?? process.cwd()));
 		await store.create(header, [], path);
 		id = header.id;
@@ -3671,9 +3665,8 @@ export class SessionManager {
 			});
 		}
 		const path = resolvePath(pathOrStore);
-		// A write that has the session on its own never makes its file again: a file that is gone stays gone.
 		return openInProcess(sessionFileKey(path), async (forWrite) => {
-			const { store, opened } = await openSessionFileWindow(path, cwdOverride, options, !forWrite);
+			const { store, opened } = await openSessionFileWindow(path, cwdOverride, options);
 			const manager = new SessionManager(
 				store,
 				cwdOverride ?? openedHeader(opened).cwd,

@@ -5,7 +5,7 @@
  * that open returns.
  */
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import v8 from "node:v8";
@@ -219,6 +219,69 @@ test("a notice record for a closed session file that is gone makes no file", asy
 	assert.equal(existsSync(missing), false);
 });
 
+/** A session file of its own that no manager of this process holds any more, and its session's id. */
+async function closedSessionFile(
+	root: string,
+	folder: string,
+): Promise<{ readonly file: string; readonly id: string }> {
+	const { inProcessSessionCount } = await import("../src/core/session-in-process-writers.ts");
+	const before = inProcessSessionCount();
+	const saved = await (async () => {
+		const child = await SessionManager.create(root, join(root, folder));
+		await child.appendCustomEntry("before", {});
+		const file = child.getSessionFile();
+		assert.ok(file);
+		return { file, id: child.getSessionId() };
+	})();
+	await vi.waitFor(
+		async () => {
+			collectGarbage();
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			assert.ok(inProcessSessionCount() <= before, "the manager that created the session is still held");
+		},
+		{ timeout: 10_000, interval: 50 },
+	);
+	return saved;
+}
+
+test("a notice record for a closed session file is saved in it, and the write's own open is no open of the session", async () => {
+	const { inProcessSessionCount } = await import("../src/core/session-in-process-writers.ts");
+	const root = tempRoot();
+	const { file, id } = await closedSessionFile(root, "subagent-sessions");
+	const before = inProcessSessionCount();
+
+	await childSessionNoticeRecords({ file }, id, { agentDir: root }).appendCustomEntries([intent]);
+
+	assert.equal(inProcessSessionCount(), before, "the write noted no manager of the session");
+	assert.equal(intents((await SessionManager.open(file)).getEntries()), 1);
+});
+
+test("a closed session file deleted as its notice record is written is not made again, even by an open that makes a missing file it opens by path", async () => {
+	const root = tempRoot();
+	const { file, id } = await closedSessionFile(root, "subagent-sessions");
+	const { file: otherFile } = await closedSessionFile(root, "other-sessions");
+	const open = SessionManager.open;
+	let deleted = false;
+	// The file is deleted after the write found it there, as its open starts. A process an in-place update caught may
+	// still run an earlier release's session manager, whose open of a missing file by its path makes a session file there.
+	const opens = vi.spyOn(SessionManager, "open").mockImplementation(async (...args: Parameters<typeof open>) => {
+		if (!deleted) {
+			deleted = true;
+			rmSync(file);
+		}
+		const [from] = args as unknown[];
+		if (typeof from === "string" && !existsSync(from)) copyFileSync(otherFile, from);
+		return open.apply(SessionManager, args);
+	});
+	try {
+		await childSessionNoticeRecords({ file }, id, { agentDir: root }).appendCustomEntries([intent]);
+		assert.ok(deleted, "the write opened the session");
+	} finally {
+		opens.mockRestore();
+	}
+	assert.equal(existsSync(file), false);
+});
+
 test("a record for a session no manager of this process holds is written by opening it with SessionManager.open, and an open meanwhile waits for the record", async () => {
 	const { inProcessSessionCount } = await import("../src/core/session-in-process-writers.ts");
 	const root = tempRoot();
@@ -360,4 +423,25 @@ test("a notice record for a closed session file never goes through a manager tha
 
 	assert.equal(intents(child.getEntries()), 0, "nothing went into the session the manager moved to");
 	assert.equal(intents((await SessionManager.open(file)).getEntries()), 1);
+});
+
+test("a notice record for a closed session file never goes through a manager whose file now holds another session", async () => {
+	const root = tempRoot();
+	const child = await SessionManager.create(root, join(root, "subagent-sessions"));
+	await child.appendCustomEntry("before", {});
+	const file = child.getSessionFile();
+	assert.ok(file);
+	const id = child.getSessionId();
+	const other = await SessionManager.create(root, join(root, "other-sessions"));
+	await other.appendCustomEntry("other", {});
+	const otherFile = other.getSessionFile();
+	assert.ok(otherFile);
+	copyFileSync(otherFile, file);
+	await child.setSessionFile(file);
+	assert.equal(child.getSessionId(), other.getSessionId());
+
+	await childSessionNoticeRecords({ file }, id, { agentDir: root }).appendCustomEntries([intent]);
+
+	assert.equal(intents(child.getEntries()), 0, "the session now in that file took nothing");
+	assert.equal(intents((await SessionManager.open(file)).getEntries()), 0);
 });

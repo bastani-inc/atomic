@@ -1,9 +1,11 @@
 import { access } from "node:fs/promises";
+import { dirname } from "node:path";
 import { reportDebugAsync } from "../debug.ts";
 import { acquireLiveSessionClaim } from "../session-claims.js";
 import {
 	holdsSession,
 	type InProcessSession,
+	type OpenForWrite,
 	SessionMovedError,
 	sessionFileKey,
 	storeSessionKey,
@@ -12,6 +14,7 @@ import {
 import { SessionManager } from "../session-manager.ts";
 import { SessionDeletedError } from "../session-manager-errors.js";
 import { SessionNotFoundError } from "../storage/session/errors.js";
+import { bindSessionFile, JsonlSessionStore } from "../storage/session/jsonl-session-store.js";
 import { MemorySessionStore } from "../storage/session/memory-session-store.js";
 import type { SessionStore } from "../storage/session/types.js";
 import type { NoticeRecords } from "./completion.js";
@@ -68,14 +71,27 @@ export function childSessionNoticeRecords(
 		}
 	};
 	/**
-	 * Opens the closed session for one write with `SessionManager.open`, which every release has, so a process an in-place
-	 * update caught, still running an earlier session manager, writes it the same way. Within the write, the open never
-	 * makes a file that is gone.
+	 * Opens the closed session for one write with `SessionManager.open` by its id, which every release has and which never
+	 * makes a session, also in a process an in-place update caught that still runs an earlier session manager. A file of
+	 * its own is opened through a store of its folder that knows the file: an earlier release opening it by its path would
+	 * make it again if it were deleted meanwhile.
 	 */
-	const openClosed = (): Promise<SessionManager> =>
-		location.store
-			? SessionManager.open(location.store, childId, undefined, { history: "tail" })
-			: SessionManager.open(location.file, undefined, undefined, { history: "tail" });
+	const openClosed = async (openForWrite: OpenForWrite): Promise<SessionManager> => {
+		if (location.store) {
+			const { store } = location;
+			return openForWrite(() => SessionManager.open(store, childId, undefined, { history: "tail" }));
+		}
+		const store = await JsonlSessionStore.open(dirname(location.file), {
+			exactDirectory: true,
+			scanExisting: false,
+			createDirectory: false,
+		});
+		store[bindSessionFile](childId, location.file);
+		return openForWrite(
+			() => SessionManager.open(store, childId, undefined, { history: "tail" }),
+			[storeSessionKey(store, childId)],
+		);
+	};
 	/** Runs `write` under the session's claim, which no other process holds while it runs the session. */
 	const claimed = async (write: () => Promise<void>): Promise<void> => {
 		const release =
@@ -127,7 +143,11 @@ export function childSessionNoticeRecords(
 								await fileExists();
 								await manager.appendCustomEntries(entries, holds);
 							}),
-						(openForWrite) => claimed(async () => append(await openForWrite(openClosed))),
+						(openForWrite) =>
+							claimed(async () => {
+								await fileExists();
+								await append(await openClosed(openForWrite));
+							}),
 					);
 			} catch (error) {
 				if (

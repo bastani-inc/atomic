@@ -36,7 +36,7 @@ const opening = new Map<string, Set<Promise<unknown>>>();
 const writing = new Map<string, Promise<unknown>>();
 /**
  * The session names whose own write is opening them in the current async context: only the open {@link writeInProcess}'s
- * `alone` runs through `openForWrite`, never what the write starts after it.
+ * `alone` runs through {@link OpenForWrite}, never what the write starts after it.
  */
 const writingAlone = asyncScope<ReadonlySet<string>>();
 let nextOrder = 0;
@@ -143,6 +143,12 @@ function registered(key: string): Opened[] {
 }
 
 /**
+ * Runs `open`, the `SessionManager.open` of the session a write has on its own, as that write's own open. `also` names
+ * the session by any other name `open` opens it by, such as a store the write opened for it.
+ */
+export type OpenForWrite = <R>(open: () => Promise<R>, also?: readonly string[]) => Promise<R>;
+
+/**
  * Writes to the session `sessionId`, which `keys` name, once no manager of this process is being opened on it by any of them and no other
  * such write runs: through the manager last opened on it that still holds it (`through`), or else on its own (`alone`),
  * which opens the session itself with `SessionManager.open` inside `openForWrite`: that open, and only it, does not wait
@@ -157,7 +163,7 @@ export async function writeInProcess<M extends InProcessSession, T>(
 	sessionId: string,
 	keys: readonly string[],
 	through: (manager: M, holds: () => boolean) => Promise<T>,
-	alone: (openForWrite: <R>(open: () => Promise<R>) => Promise<R>) => Promise<T>,
+	alone: (openForWrite: OpenForWrite) => Promise<T>,
 ): Promise<T> {
 	for (;;) {
 		const pending = keys.flatMap((key) => [...(opening.get(key) ?? [])]);
@@ -186,7 +192,9 @@ export async function writeInProcess<M extends InProcessSession, T>(
 		const manager = newest?.manager.deref() as M | undefined;
 		const run =
 			manager === undefined
-				? alone((open) => writingAlone.run(new Set([...(writingAlone.getStore() ?? []), ...keys]), open))
+				? alone((open, also = []) =>
+						writingAlone.run(new Set([...(writingAlone.getStore() ?? []), ...keys, ...also]), open),
+					)
 				: through(manager, () => holdsSession(manager, sessionId, keys));
 		for (const key of keys) writing.set(key, run);
 		try {
