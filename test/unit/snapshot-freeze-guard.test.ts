@@ -145,6 +145,19 @@ describe.skipIf(process.platform !== "linux")("the guard that pauses a worktree 
 		]);
 	});
 
+	test('fails with "Aborted" when the save stops without a reason while the pause is still running', async () => {
+		const fake = fakeFsfreeze({ slow: true });
+		const stop = new AbortController();
+		const pausing = freezeUnderGuard(fake.rootFd, [fake.command], stop.signal);
+		assert.ok(await until(() => fake.calls().length === 1), "the pause started");
+		// A stop given `null` keeps it as its reason, so there is no reason to fail with.
+		stop.abort(null);
+		await assert.rejects(pausing, (error) => error instanceof Error && error.message === "Aborted");
+
+		assert.ok(await until(() => fake.calls().length === 4), fake.calls().join("\n"));
+		assert.deepEqual(fake.calls().slice(2), [`--unfreeze ${fake.mountPoint}`, `--unfreeze ${fake.mountPoint} done`]);
+	});
+
 	test("runs the pause without Atomic's own credentials", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "atomic-freeze-guard-env-"));
 		tempDirs.push(dir);
