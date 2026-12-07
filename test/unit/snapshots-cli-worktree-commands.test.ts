@@ -605,12 +605,12 @@ describe("atomic snapshots worktree commands: what they pass and what they print
 			]);
 		});
 
-		it("prints the head in each state, and exits 1 when the worktree has unsaved changes", async () => {
+		it("prints the head in each state, and exits 0 only when the head is saved", async () => {
 			const cases: [unknown, number, string][] = [
 				[
 					{ saved: false, snapshotId: null, chain: "", omitted: [], changedPaths: [], changedCount: 0 },
-					0,
-					"No snapshot chain for this worktree yet.",
+					1,
+					"head: unknown (no snapshot chain).",
 				],
 				[
 					{ saved: true, snapshotId: null, chain: "c1", generation: 0, baseId: "b1" },
@@ -706,10 +706,11 @@ describe("atomic snapshots worktree commands: what they pass and what they print
 				stubs.results.head = [report];
 				assert.deepEqual(await run(["head"]), { code, out: [line], err: [] }, line);
 			}
-			stubs.results.head = [
-				{ saved: false, snapshotId: null, chain: "", omitted: [], changedPaths: [], changedCount: 0 },
-			];
-			assert.deepEqual(await run(["head", "--json"]), { code: 0, out: ["null"], err: [] });
+			const noChain = { saved: false, snapshotId: null, chain: "", omitted: [], changedPaths: [], changedCount: 0 };
+			stubs.results.head = [noChain];
+			const noChainJson = await run(["head", "--json"]);
+			assert.deepEqual([noChainJson.code, noChainJson.err], [1, []]);
+			assert.deepEqual(JSON.parse(noChainJson.out.join("\n")), noChain);
 			stubs.results.head = [{ saved: true, snapshotId: "s3", chain: "c1", generation: 3 }];
 			assert.deepEqual(JSON.parse((await run(["head", "--json"])).out.join("\n")), {
 				saved: true,

@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
 
 type Call = Record<string, unknown>;
+
+// collect checks its storage flag as a URL, so it must name an absolute folder on this platform (with a drive on Windows).
+const STORE = pathToFileURL(resolve("/srv/store")).href;
 
 const stubs = vi.hoisted(() => ({
 	calls: [] as [string, Record<string, unknown>][],
@@ -315,7 +319,7 @@ describe("atomic snapshots fork, restore, detach and collect: what they pass and
 					"--base-storage",
 					"file:///srv/bases",
 					"--image",
-					"/img/wt.img",
+					resolve("/img/wt.img"),
 					"--verify-base",
 				]
 					.map((word) => quoteShellWord(word))
@@ -789,11 +793,11 @@ describe("atomic snapshots fork, restore, detach and collect: what they pass and
 				"--dry-run",
 				"--no-active-writers",
 				"--storage",
-				"file:///srv/store",
+				STORE,
 				"--credential-file",
 				"/creds/store.json",
 			]);
-			await run(["collect", "--snapshots-storage", "file:///srv/store"]);
+			await run(["collect", "--snapshots-storage", STORE]);
 			assert.deepEqual(callsTo("collect"), [
 				{ graceSeconds: 7200, dryRun: true, noActiveWriters: true },
 				{ graceSeconds: 3600, dryRun: false, noActiveWriters: false },
@@ -801,8 +805,8 @@ describe("atomic snapshots fork, restore, detach and collect: what they pass and
 			assert.deepEqual(
 				callsTo("open").map((options) => [options.url, options.credentialFile]),
 				[
-					["file:///srv/store", "/creds/store.json"],
-					["file:///srv/store", undefined],
+					[STORE, resolve("/creds/store.json")],
+					[STORE, undefined],
 				],
 			);
 			assert.equal(stubs.closed, 2);
@@ -814,13 +818,13 @@ describe("atomic snapshots fork, restore, detach and collect: what they pass and
 
 		it("works with snapshots on in settings and the storage given on the command line", async () => {
 			stubs.results.collect = [COLLECTED];
-			const result = await run(["collect", "--storage", "file:///srv/store"], { ATOMIC_SNAPSHOTS: "1" });
+			const result = await run(["collect", "--storage", STORE], { ATOMIC_SNAPSHOTS: "1" });
 			assert.deepEqual([result.code, result.err], [0, []]);
 		});
 
 		it("says what it collected, skipped or would collect, and exits 1 when a delete failed", async () => {
 			stubs.results.collect = [COLLECTED];
-			const storage = ["--storage", "file:///srv/store"];
+			const storage = ["--storage", STORE];
 			assert.deepEqual(await run(["collect", ...storage]), {
 				code: 0,
 				out: [
@@ -861,8 +865,8 @@ describe("atomic snapshots fork, restore, detach and collect: what they pass and
 					hint: "",
 					retryable: false,
 				});
-			const storage = ["--storage", "file:///srv/store"];
-			const command = `atomic snapshots collect --storage ${quoteShellWord("file:///srv/store")} --no-active-writers`;
+			const storage = ["--storage", STORE];
+			const command = `atomic snapshots collect --storage ${quoteShellWord(STORE)} --no-active-writers`;
 
 			stubs.results.collect = [storeError("conditional-delete-unsupported", "collectGarbage")];
 			const unsupported = `Nothing was deleted. file:///srv/store can't refuse a delete that happens while a save reuses the same object, so collect won't delete while saves might run (conditional-delete-unsupported). When no machine is saving snapshots to this storage, run \`${command}\`.`;
@@ -870,7 +874,7 @@ describe("atomic snapshots fork, restore, detach and collect: what they pass and
 			assert.deepEqual(JSON.parse((await run(["collect", ...storage, "--json"])).out.join("\n")), {
 				error: {
 					code: "conditional-delete-unsupported",
-					message: `Nothing was deleted. file:///srv/store can't refuse a delete that happens while a save reuses the same object, so collect won't delete while saves might run (conditional-delete-unsupported). When no machine is saving snapshots to this storage, run \`atomic snapshots collect --storage ${quoteShellWord("file:///srv/store")} --json --no-active-writers\`.`,
+					message: `Nothing was deleted. file:///srv/store can't refuse a delete that happens while a save reuses the same object, so collect won't delete while saves might run (conditional-delete-unsupported). When no machine is saving snapshots to this storage, run \`atomic snapshots collect --storage ${quoteShellWord(STORE)} --json --no-active-writers\`.`,
 				},
 			});
 
@@ -880,7 +884,7 @@ describe("atomic snapshots fork, restore, detach and collect: what they pass and
 				code: 1,
 				out: [],
 				err: [
-					`Error: --grace 60 is shorter than 1800 seconds, the shortest grace that is safe while saves might run (invalid-setting). Nothing was deleted. Use --grace 1800 or longer, or, when no machine is saving snapshots to this storage, run \`atomic snapshots collect --storage ${quoteShellWord("file:///srv/store")} --grace 60 --no-active-writers\`.`,
+					`Error: --grace 60 is shorter than 1800 seconds, the shortest grace that is safe while saves might run (invalid-setting). Nothing was deleted. Use --grace 1800 or longer, or, when no machine is saving snapshots to this storage, run \`atomic snapshots collect --storage ${quoteShellWord(STORE)} --grace 60 --no-active-writers\`.`,
 				],
 			});
 			const longEnough = await run(["collect", ...storage, "--grace", "1800"]);

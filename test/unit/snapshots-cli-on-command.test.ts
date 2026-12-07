@@ -89,7 +89,7 @@ describe("atomic snapshots on", () => {
 			? (JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8")) as { snapshots?: unknown }).snapshots
 			: undefined;
 	const checking = () =>
-		`Checking that this machine can mount a worktree image in "${join(agentDir, "snapshot-images")}"...`;
+		`Checking that this machine can mount a worktree image in "${join(agentDir, "snapshot-images")}"${process.platform === "win32" ? " (about 10 seconds on Windows)" : ""}...`;
 
 	it("checks that it can write to the storage it turned on, and closes it", async () => {
 		assert.deepEqual(await on(["--storage", storage]), {

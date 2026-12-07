@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
+
+// A storage flag is checked as a URL, so it must name an absolute folder on this platform (with a drive on Windows).
+const STORE = pathToFileURL(resolve("/srv/store")).href;
 
 const stubs = vi.hoisted(() => ({
 	report: undefined as unknown,
@@ -282,7 +286,7 @@ describe("atomic snapshots status prints each part of the report", () => {
 		};
 		stubs.probe = { ok: true, latencyMs: 12, message: "wrote and read the check record" };
 		stubs.mount = { ok: true, ms: 3, message: "mounted a test image" };
-		const storage = ["--storage", "file:///srv/store"];
+		const storage = ["--storage", STORE];
 		const ok = await status(["--check", ...storage]);
 		assert.equal(ok.code, 0);
 		assert.deepEqual(ok.err, [
@@ -364,7 +368,7 @@ describe("atomic snapshots status prints each part of the report", () => {
 			hint: "Check the network.",
 			retryable: true,
 		});
-		const result = await status(["--check", "--storage", "file:///srv/store"]);
+		const result = await status(["--check", "--storage", STORE]);
 		assert.equal(result.code, 1);
 		assert.deepEqual(result.err, [`Check failed: ${stubs.probeError.message}`]);
 		assert.equal(
@@ -431,7 +435,7 @@ describe("atomic snapshots status prints each part of the report", () => {
 	it("--check on snapshots that are off reports the check, not a request to turn them on", async () => {
 		stubs.report = { ...OFF_REPORT, storage: "file:///srv/store", storageType: "local" };
 		stubs.probe = { ok: false, latencyMs: 2, message: "the storage didn't answer", errorCode: "unreachable" };
-		const result = await status(["--check", "--storage", "file:///srv/store"]);
+		const result = await status(["--check", "--storage", STORE]);
 		assert.equal(result.code, 1);
 		assert.equal(result.out[0], "Snapshots: off (default)");
 	});
@@ -439,7 +443,7 @@ describe("atomic snapshots status prints each part of the report", () => {
 	it("--check without an image folder checks only the storage, and says mounting wasn't checked", async () => {
 		stubs.report = { ...OFF_REPORT, on: true, active: true, source: "cli", storage: "file:///srv/store" };
 		stubs.probe = { ok: true, latencyMs: 5, message: "wrote and read the check record" };
-		const result = await status(["--check", "--storage", "file:///srv/store"]);
+		const result = await status(["--check", "--storage", STORE]);
 		assert.deepEqual(
 			[result.code, result.err, result.out[0], result.out.slice(-2)],
 			[
@@ -456,7 +460,7 @@ describe("atomic snapshots status prints each part of the report", () => {
 		stubs.report = { ...OFF_REPORT, on: true, active: true, source: "cli", storage: "file:///srv/store" };
 		stubs.probe = { ok: true, latencyMs: 5, message: "wrote and read the check record" };
 		stubs.closeError = new Error("the connection didn't close");
-		const closeFails = await status(["--check", "--storage", "file:///srv/store"]);
+		const closeFails = await status(["--check", "--storage", STORE]);
 		assert.deepEqual(
 			[closeFails.code, closeFails.err, closeFails.out.slice(-2)],
 			[
@@ -474,7 +478,7 @@ describe("atomic snapshots status prints each part of the report", () => {
 			source: "cli",
 			configError: { code: "no-storage", message: "No storage is set." },
 		};
-		const notSaving = await status(["--check", "--storage", "file:///srv/store"]);
+		const notSaving = await status(["--check", "--storage", STORE]);
 		assert.deepEqual(
 			[notSaving.code, notSaving.err, notSaving.out.at(-1)],
 			[1, [], "Check: storage ok; mounting not checked"],
@@ -498,7 +502,7 @@ describe("atomic snapshots status prints each part of the report", () => {
 		stubs.report = { ...OFF_REPORT, imageDir: join(root, "images") };
 		stubs.probe = { ok: true, latencyMs: 1, message: "ok" };
 		stubs.mount = { ok: true, ms: 2, message: "mounted" };
-		const result = await status(["--json", "--check", "--storage", "file:///srv/store"]);
+		const result = await status(["--json", "--check", "--storage", STORE]);
 		assert.deepEqual(result.err, []);
 		const json = JSON.parse(result.out.join("\n")) as Record<string, unknown>;
 		assert.deepEqual(json, {
