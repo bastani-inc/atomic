@@ -571,6 +571,7 @@ class AgentSessionBase {
 }
 
 export interface AgentSession extends AgentSessionBase, AgentSessionPublicSurface {
+	_hasActiveChildShellHold(): boolean;
 	_sealMessageAdmissionIfDrained(): boolean;
 	/** The tool status without its Git section, which only running git can fill: the startup notice reads `missing`. */
 	_getToolStatusWithoutGit(): ToolStatusReport;

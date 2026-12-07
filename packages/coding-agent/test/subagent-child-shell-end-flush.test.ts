@@ -1263,3 +1263,411 @@ test("pressing Esc (pauseTurn) during _sealMessageAdmissionIfDrained cancels the
 		"polling drain while paused must not seal admission",
 	);
 });
+
+test("overlapping second admission entering during bounded join stays bounded by CHILD_END_HOLD_TIMEOUT_MS", async () => {
+	const root = tempRoot();
+	const parent = await createParent(root);
+	const gatePath = join(root, "overlap-admission-go");
+	const intentStarted = Promise.withResolvers<void>();
+	const releaseIntent = Promise.withResolvers<void>();
+	const firstAdmissionEntered = Promise.withResolvers<void>();
+	const releaseFirstAdmission = Promise.withResolvers<void>();
+	const secondAdmissionEntered = Promise.withResolvers<void>();
+	const releaseSecondAdmission = Promise.withResolvers<void>();
+	const turn2Gate = Promise.withResolvers<void>();
+
+	let turns = 0;
+	const { child, manager } = await createChild(parent, root, [
+		() => {
+			turns++;
+			return fauxAssistantMessage(
+				fauxToolCall(shellTool, {
+					command: waitForFileCommand(gatePath, "OVERLAP_FIRST"),
+					wait: { kind: "background" },
+					timeout: 20,
+				}),
+				{ stopReason: "toolUse" },
+			);
+		},
+		async () => {
+			turns++;
+			writeFileSync(gatePath, "go");
+			await intentStarted.promise;
+			await turn2Gate.promise;
+			return fauxAssistantMessage("initial answer");
+		},
+		() => {
+			turns++;
+			return fauxAssistantMessage("should not run after timeout");
+		},
+	]);
+	cleanups.push(() => {
+		vi.useRealTimers();
+		turn2Gate.resolve();
+		releaseIntent.resolve();
+		releaseFirstAdmission.resolve();
+		releaseSecondAdmission.resolve();
+	});
+
+	const origAppendEntries = manager.appendCustomEntries.bind(manager);
+	let intentGated = false;
+	vi.spyOn(manager, "appendCustomEntries").mockImplementation(async (entries, holds) => {
+		if (
+			!intentGated &&
+			entries.some(
+				(e) =>
+					e.customType === "task-completion-intent" &&
+					(e.data as { launcher?: unknown } | undefined)?.launcher === undefined,
+			)
+		) {
+			intentGated = true;
+			intentStarted.resolve();
+			await releaseIntent.promise;
+		}
+		return origAppendEntries(entries, holds);
+	});
+
+	let promptResolved = false;
+	const promptDone = child.prompt("run shell with overlapping admission").then(() => {
+		promptResolved = true;
+	});
+	await intentStarted.promise;
+
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+	turn2Gate.resolve();
+	await vi.advanceTimersByTimeAsync(20);
+	assert.equal(promptResolved, false, "child must be in end hold");
+
+	// Register admission #1 before flushSettled completes, so waitForPendingDeliveries snapshots { admission #1 }.
+	const internal = child as unknown as import("../src/core/agent-session-methods.ts").AgentSessionInternalSurface;
+	const firstAdmission = internal._subagentMessageAdmission!.admit(
+		undefined,
+		async () => {
+			firstAdmissionEntered.resolve();
+			await releaseFirstAdmission.promise;
+		},
+		() => {
+			throw new Error("closed");
+		},
+	);
+	await firstAdmissionEntered.promise;
+
+	// Complete parent flushSettled cleanly so holdSettledChildShells enters waitForPendingDeliveries({ firstAdmission }).
+	releaseIntent.resolve();
+	await vi.advanceTimersByTimeAsync(20);
+	assert.equal(promptResolved, false, "hold must be awaiting firstAdmission inside waitForPendingDeliveries");
+
+	// Now register admission #2 while waitForPendingDeliveries is awaiting its snapshot of { firstAdmission },
+	// then let firstAdmission finish while secondAdmission stalls indefinitely.
+	const secondAdmission = internal._subagentMessageAdmission!.admit(
+		undefined,
+		async () => {
+			secondAdmissionEntered.resolve();
+			await releaseSecondAdmission.promise;
+		},
+		() => {
+			throw new Error("closed");
+		},
+	);
+	await secondAdmissionEntered.promise;
+	releaseFirstAdmission.resolve();
+	await firstAdmission;
+
+	await vi.advanceTimersByTimeAsync(CHILD_END_HOLD_TIMEOUT_MS - 100);
+	assert.equal(promptResolved, false, "child must stay within the hold deadline while waiting on secondAdmission");
+
+	await vi.advanceTimersByTimeAsync(500);
+	await promptDone;
+	assert.equal(promptResolved, true, "overlapping stalled admission must not defeat the hold deadline");
+	assert.equal(turns, 2, "timed-out overlapping admission must not start another turn");
+	assert.equal(internal._subagentMessageAdmission?.isOpen(), false, "admission seals on timeout");
+	vi.useRealTimers();
+
+	releaseSecondAdmission.resolve();
+	await secondAdmission;
+});
+
+test("overlapping second admission on _sealMessageAdmissionIfDrained expires without starting a continuation", async () => {
+	const root = tempRoot();
+	const parent = await createParent(root);
+	const gatePath = join(root, "overlap-drain-admission-go");
+	const intentStarted = Promise.withResolvers<void>();
+	const releaseIntent = Promise.withResolvers<void>();
+	const firstAdmissionEntered = Promise.withResolvers<void>();
+	const releaseFirstAdmission = Promise.withResolvers<void>();
+	const secondAdmissionEntered = Promise.withResolvers<void>();
+	const releaseSecondAdmission = Promise.withResolvers<void>();
+
+	let taskPending = true;
+	let drainedEvents = 0;
+	let turns = 0;
+	const { child, manager } = await createChild(
+		parent,
+		root,
+		[
+			() => {
+				turns++;
+				return fauxAssistantMessage(
+					fauxToolCall(shellTool, {
+						command: waitForFileCommand(gatePath, "OVERLAP_DRAIN_FIRST"),
+						wait: { kind: "background" },
+						timeout: 20,
+					}),
+					{ stopReason: "toolUse" },
+				);
+			},
+			async () => {
+				turns++;
+				writeFileSync(gatePath, "go");
+				await intentStarted.promise;
+				return fauxAssistantMessage("initial answer");
+			},
+			() => {
+				turns++;
+				return fauxAssistantMessage("should not start continuation after timeout");
+			},
+		],
+		{
+			taskPending: () => taskPending,
+			onTurnDrained: () => {
+				drainedEvents++;
+			},
+		},
+	);
+	cleanups.push(() => {
+		vi.useRealTimers();
+		releaseIntent.resolve();
+		releaseFirstAdmission.resolve();
+		releaseSecondAdmission.resolve();
+	});
+
+	const origAppendEntries = manager.appendCustomEntries.bind(manager);
+	let intentGated = false;
+	vi.spyOn(manager, "appendCustomEntries").mockImplementation(async (entries, holds) => {
+		if (
+			!intentGated &&
+			entries.some(
+				(e) =>
+					e.customType === "task-completion-intent" &&
+					(e.data as { launcher?: unknown } | undefined)?.launcher === undefined,
+			)
+		) {
+			intentGated = true;
+			intentStarted.resolve();
+			await releaseIntent.promise;
+		}
+		return origAppendEntries(entries, holds);
+	});
+
+	await child.prompt("run shell under taskPending");
+	taskPending = false;
+	const drainedBefore = drainedEvents;
+
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+	assert.equal(child._sealMessageAdmissionIfDrained(), false, "must start end hold");
+
+	const internal = child as unknown as import("../src/core/agent-session-methods.ts").AgentSessionInternalSurface;
+	const firstAdmission = internal._subagentMessageAdmission!.admit(
+		undefined,
+		async () => {
+			firstAdmissionEntered.resolve();
+			await releaseFirstAdmission.promise;
+		},
+		() => {
+			throw new Error("closed");
+		},
+	);
+	await firstAdmissionEntered.promise;
+
+	releaseIntent.resolve();
+	await vi.advanceTimersByTimeAsync(20);
+	assert.equal(child._sealMessageAdmissionIfDrained(), false, "must be awaiting firstAdmission");
+
+	const secondAdmission = internal._subagentMessageAdmission!.admit(
+		undefined,
+		async () => {
+			secondAdmissionEntered.resolve();
+			await releaseSecondAdmission.promise;
+		},
+		() => {
+			throw new Error("closed");
+		},
+	);
+	await secondAdmissionEntered.promise;
+	releaseFirstAdmission.resolve();
+	await firstAdmission;
+
+	await vi.advanceTimersByTimeAsync(CHILD_END_HOLD_TIMEOUT_MS - 100);
+	assert.equal(child._sealMessageAdmissionIfDrained(), false, "must stay held before timeout");
+
+	await vi.advanceTimersByTimeAsync(500);
+	assert.equal(child._sealMessageAdmissionIfDrained(), true, "must seal admission once hold times out");
+	assert.ok(drainedEvents > drainedBefore, "must notify turnDrained on timeout");
+	assert.equal(turns, 2, "must not start a settling continuation on timeout");
+	vi.useRealTimers();
+
+	releaseSecondAdmission.resolve();
+	await secondAdmission;
+});
+
+test("interruptTurn mid-hold cancels the hold immediately without sealing admission and allows a next prompt", async () => {
+	const root = tempRoot();
+	const parent = await createParent(root);
+	const gatePath = join(root, "interrupt-hold-go");
+	const intentStarted = Promise.withResolvers<void>();
+	const releaseIntent = Promise.withResolvers<void>();
+	const finalTurnStarted = Promise.withResolvers<void>();
+
+	let turns = 0;
+	const { child, manager } = await createChild(parent, root, [
+		() => {
+			turns++;
+			return fauxAssistantMessage(
+				fauxToolCall(shellTool, {
+					command: waitForFileCommand(gatePath, "INTERRUPTED_MID_HOLD"),
+					wait: { kind: "background" },
+					timeout: 20,
+				}),
+				{ stopReason: "toolUse" },
+			);
+		},
+		async () => {
+			turns++;
+			writeFileSync(gatePath, "go");
+			await intentStarted.promise;
+			finalTurnStarted.resolve();
+			return fauxAssistantMessage("initial answer");
+		},
+		() => {
+			turns++;
+			return fauxAssistantMessage("follow-up answer after interrupt");
+		},
+	]);
+	cleanups.push(() => releaseIntent.resolve());
+
+	const origAppend = manager.appendCustomEntries.bind(manager);
+	let gated = false;
+	vi.spyOn(manager, "appendCustomEntries").mockImplementation(async (entries, holds) => {
+		if (
+			!gated &&
+			entries.some(
+				(e) =>
+					e.customType === "task-completion-intent" &&
+					(e.data as { launcher?: unknown } | undefined)?.launcher === undefined,
+			)
+		) {
+			gated = true;
+			intentStarted.resolve();
+			await releaseIntent.promise;
+		}
+		return origAppend(entries, holds);
+	});
+
+	let promptSettled = false;
+	const promptDone = child.prompt("run shell then interrupt mid-hold").then(() => {
+		promptSettled = true;
+	});
+	await finalTurnStarted.promise;
+	await new Promise((resolve) => setTimeout(resolve, 80));
+	assert.equal(promptSettled, false, "child must be actively holding before interruptTurn");
+	assert.equal(child._hasActiveChildShellHold(), true, "active hold must be observable for interruptTurn");
+
+	const interruptAt = performance.now();
+	await child.interruptTurn();
+	await promptDone;
+	assert.ok(performance.now() - interruptAt < 2000, "interruptTurn must cancel the active end hold immediately");
+	assert.equal(child._hasActiveChildShellHold(), false, "hold clears once interruptTurn cancels it");
+	assert.equal(promptSettled, true, "original prompt must settle before the gated flush is released");
+	assert.equal(turns, 2, "interruptTurn mid-hold must not start a turn immediately");
+
+	const internal = child as unknown as import("../src/core/agent-session-methods.ts").AgentSessionInternalSurface;
+	assert.equal(
+		internal._subagentMessageAdmission?.isOpen(),
+		true,
+		"nonterminal interruptTurn must keep message admission open",
+	);
+
+	// Release the gated flush and verify the child accepts its next prompt instead of failing with SubagentExecutionEnded.
+	releaseIntent.resolve();
+	await child.prompt("continue after interrupt");
+	assert.equal(turns, 3, "interrupted child must run its next prompt cleanly");
+	const taskId = findBackgroundTaskId(child);
+	await vi.waitFor(() => assert.deepEqual(completionNoticeIds(child), [taskId]), { timeout: 10000 });
+	await vi.waitFor(() => assert.ok(acknowledgedTaskIds(child).has(taskId)), { timeout: 10000 });
+});
+
+test("interruptTurn during _sealMessageAdmissionIfDrained cancels the hold without sealing admission", async () => {
+	const root = tempRoot();
+	const parent = await createParent(root);
+	const gatePath = join(root, "interrupt-drain-hold-go");
+	const intentStarted = Promise.withResolvers<void>();
+	const releaseIntent = Promise.withResolvers<void>();
+
+	let taskPending = true;
+	const drained = Promise.withResolvers<void>();
+	const { child, manager } = await createChild(
+		parent,
+		root,
+		[
+			() =>
+				fauxAssistantMessage(
+					fauxToolCall(shellTool, {
+						command: waitForFileCommand(gatePath, "INTERRUPTED_DRAIN_HOLD"),
+						wait: { kind: "background" },
+						timeout: 20,
+					}),
+					{ stopReason: "toolUse" },
+				),
+			async () => {
+				writeFileSync(gatePath, "go");
+				await intentStarted.promise;
+				return fauxAssistantMessage("initial answer");
+			},
+		],
+		{
+			taskPending: () => taskPending,
+			onTurnDrained: () => {
+				if (!taskPending) drained.resolve();
+			},
+		},
+	);
+	cleanups.push(() => releaseIntent.resolve());
+
+	const origAppend = manager.appendCustomEntries.bind(manager);
+	let gated = false;
+	vi.spyOn(manager, "appendCustomEntries").mockImplementation(async (entries, holds) => {
+		if (
+			!gated &&
+			entries.some(
+				(e) =>
+					e.customType === "task-completion-intent" &&
+					(e.data as { launcher?: unknown } | undefined)?.launcher === undefined,
+			)
+		) {
+			gated = true;
+			intentStarted.resolve();
+			await releaseIntent.promise;
+		}
+		return origAppend(entries, holds);
+	});
+
+	await child.prompt("run shell under taskPending");
+	taskPending = false;
+	assert.equal(child._sealMessageAdmissionIfDrained(), false, "must start end hold");
+	assert.equal(child._hasActiveChildShellHold(), true, "drain hold must report active");
+
+	const interruptAt = performance.now();
+	await child.interruptTurn();
+	await drained.promise;
+	assert.ok(performance.now() - interruptAt < 2000, "interruptTurn must cancel the drain hold immediately");
+	assert.equal(child._hasActiveChildShellHold(), false, "drain hold clears after interruptTurn");
+
+	const internal = child as unknown as import("../src/core/agent-session-methods.ts").AgentSessionInternalSurface;
+	assert.equal(internal._subagentMessageAdmission?.isOpen(), true, "drain hold interrupt must keep admission open");
+	assert.equal(child._sealMessageAdmissionIfDrained(), true, "drain check sees no active work after interrupt");
+	assert.equal(
+		internal._subagentMessageAdmission?.isOpen(),
+		true,
+		"polling drain after interrupt must not seal admission",
+	);
+});

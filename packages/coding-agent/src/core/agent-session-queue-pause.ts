@@ -97,10 +97,17 @@ export function abort(this: AgentSession, options?: SessionAbortOptions): Promis
  * retry nothing streams, and the interrupt cancels the retry, as Esc does in the main chat.
  */
 function interruptTurnInternal(this: AgentSession): Promise<void> {
-	cancelActiveChildShellHolds(this);
-	if (!this.isStreaming && !this.isRetrying) return Promise.resolve();
+	const holding = hasActiveChildShellHold(this);
+	if (!this.isStreaming && !this.isRetrying) {
+		if (!holding) return Promise.resolve();
+		this._turnInterruptedByUser = true;
+		this._awaitingMessageAfterInterrupt = false;
+		cancelActiveChildShellHolds(this);
+		return Promise.resolve();
+	}
 	this._turnInterruptedByUser = true;
 	this._awaitingMessageAfterInterrupt = false;
+	cancelActiveChildShellHolds(this);
 	this._extensionRunner.cancelHostInput();
 	abortTurnRetries.call(this);
 	if (this._isPreparingRun === "custom" && !this.agent.state.isStreaming) this._abortPreparedRunAtStart = true;

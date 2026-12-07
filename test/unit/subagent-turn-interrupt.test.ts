@@ -630,3 +630,93 @@ test.each(["initial", "woken", "fallback-end"] as const)(
 	},
 	LIVE_CHILD_TIMEOUT_MS,
 );
+
+test(
+	"interruptTurn on an in-process subagent during an active end-path shell hold cancels the hold and keeps the child open for its next message",
+	async () => {
+		const env = await liveChildEnvironment(cleanups);
+		env.faux.setResponses([
+			fauxAssistantMessage("initial answer before shell hold"),
+			fauxAssistantMessage("resumed after shell-hold interrupt"),
+		]);
+		let source: TaskTranscriptSource | undefined;
+		const stop = new AbortController();
+		const holdEntered = Promise.withResolvers<void>();
+		const releaseHold = Promise.withResolvers<void>();
+		let hasSettled = true;
+		let holdAborted = false;
+		const baseOptions = env.options("interrupt-shell-hold");
+		let settled = false;
+		const run = runSingleInProcess(env.root, agent(), "finish then hold", {
+			...baseOptions,
+			signal: stop.signal,
+			getChildSessionOptions: (childOptions) => ({
+				...baseOptions.getChildSessionOptions!(childOptions),
+				parentCommandTaskOwner: {
+					bind: () => {
+						throw new Error("unused in this test");
+					},
+					unbind() {},
+					routeReleased: () => false,
+					hasOpenHost: () => false,
+					hasSettled: () => hasSettled,
+					flushSettled: (_childId, signal) =>
+						new Promise<void>((resolve) => {
+							holdEntered.resolve();
+							const finish = () => {
+								signal?.removeEventListener("abort", onAbort);
+								resolve();
+							};
+							const onAbort = () => {
+								holdAborted = true;
+								finish();
+							};
+							if (signal?.aborted) {
+								onAbort();
+								return;
+							}
+							signal?.addEventListener("abort", onAbort, { once: true });
+							void releaseHold.promise.then(finish);
+						}),
+				},
+			}),
+			taskExecution: {
+				signal: stop.signal,
+				reportActivity() {},
+				bindTranscript(bound) {
+					source = bound;
+				},
+				onExecution() {},
+			},
+		}).finally(() => {
+			settled = true;
+		});
+		try {
+			await holdEntered.promise;
+			const session = source!.chatSession as unknown as AgentSession;
+			assert.equal(session._hasActiveChildShellHold(), true, "child must be in its active end-path hold");
+			assert.equal(settled, false);
+
+			await source!.interruptTurn!();
+			assert.equal(holdAborted, true, "runner interruptTurn must cancel the active end-path hold");
+			assert.equal(session._hasActiveChildShellHold(), false);
+			await new Promise<void>((resolve) => setTimeout(resolve, 50));
+			assert.equal(settled, false, "interrupted child must stay open for its next message instead of ending");
+
+			hasSettled = false;
+			await session.sendCustomMessage(
+				{ customType: "intercom", content: "continue after hold interrupt", display: true },
+				{ triggerTurn: true },
+			);
+			const result = await run;
+			assert.equal(result.status, "ok");
+			assert.equal(result.finalOutput, "resumed after shell-hold interrupt");
+		} finally {
+			hasSettled = false;
+			releaseHold.resolve();
+			stop.abort("user");
+			await Promise.allSettled([run]);
+		}
+	},
+	LIVE_CHILD_TIMEOUT_MS,
+);

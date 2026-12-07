@@ -1033,6 +1033,10 @@ export function hasActiveChildShellHold(session: AgentSession): boolean {
 	return activeChildShellHolds.has(session);
 }
 
+export function _hasActiveChildShellHold(this: AgentSession): boolean {
+	return activeChildShellHolds.has(this);
+}
+
 /** Immediately cancel any active end-path shell hold on `session` (for example on user pause or interrupt). */
 export function cancelActiveChildShellHolds(session: AgentSession): void {
 	const holds = activeChildShellHolds.get(session);
@@ -1107,10 +1111,8 @@ async function holdSettledChildShells(
 		if (holds.size === 0) activeChildShellHolds.delete(session);
 		for (const signal of signals) signal.removeEventListener("abort", stop);
 	}
-	if (controller.signal.aborted) return "stopped";
-	return admission.hasPendingDeliveries() || session._priorityInterruptPending || session.agent.hasQueuedMessages()
-		? "delivered"
-		: "empty";
+	if (controller.signal.aborted || admission.hasPendingDeliveries()) return "stopped";
+	return session._priorityInterruptPending || session.agent.hasQueuedMessages() ? "delivered" : "empty";
 }
 
 async function settleSubagentMessages(session: AgentSession, keepMessageAdmissionOpen = false): Promise<void> {
@@ -1217,7 +1219,9 @@ export function _sealMessageAdmissionIfDrained(this: AgentSession): boolean {
 		admission === undefined ||
 		!admission.isOpen() ||
 		holdsTurnsForDetachedResults(this) ||
-		this._turnPause !== undefined
+		this._turnPause !== undefined ||
+		this._turnInterruptedByUser ||
+		this._awaitingStartAfterInterrupt
 	)
 		return true;
 	if (awaitsSubagentAnswer(this, admission)) {
@@ -1753,6 +1757,7 @@ export const agentSessionPromptMethods = {
 	_runAgentContinue,
 	_runAgentContinuation,
 	_continueQueuedAgentMessages,
+	_hasActiveChildShellHold,
 	_sealMessageAdmissionIfDrained,
 	_tryExecuteExtensionCommand,
 	_expandSkillCommand,
