@@ -4381,6 +4381,7 @@ function createMacOsMountController(): SnapshotMountController {
 		},
 
 		async unmount({ mountPoint, force, forceWhenOnlyHeldBy, signal }) {
+			signal?.throwIfAborted();
 			// If this process's own working directory sits inside `mountPoint`, chdir out first so
 			// `hdiutil detach` does not fail with "Resource busy" caused by our own CLI process.
 			let resolvedMp: string;
@@ -4415,94 +4416,100 @@ function createMacOsMountController(): SnapshotMountController {
 			}
 			const restoreEscapedCwd = (): void => {
 				if (!escapedFrom) return;
+				const previous = escapedFrom;
+				escapedFrom = undefined;
 				escapedCwdByMount.delete(mountKey);
 				try {
-					process.chdir(escapedFrom);
+					process.chdir(previous);
 				} catch {
 					// Best-effort restore.
 				}
 			};
 
-			// Retry transient Spotlight/fseventsd/mds busy holds with backoff (1, 2, 4 s). Only `force` uses -force, after
-			// noting which programs it cuts off.
-			let res: CommandResult = { stdout: "", stderr: "", exitCode: 0 };
-			let attempts = 0;
-			const isBusy = (detail: string): boolean => /resource busy|couldn't unmount|busy/iu.test(detail);
-			for (;;) {
-				res = await runCommandAsync("hdiutil", ["detach", mountPoint], { signal });
-				attempts += 1;
-				if (res.exitCode === 0 || /no such file|not mounted/iu.test(res.stderr)) {
-					return;
+			try {
+				// Retry transient Spotlight/fseventsd/mds busy holds with backoff (1, 2, 4 s). Only `force` uses -force, after
+				// noting which programs it cuts off.
+				let res: CommandResult;
+				let attempts = 0;
+				const isBusy = (detail: string): boolean => /resource busy|couldn't unmount|busy/iu.test(detail);
+				for (;;) {
+					res = await runCommandAsync("hdiutil", ["detach", mountPoint], { signal });
+					attempts += 1;
+					if (res.exitCode === 0 || /no such file|not mounted/iu.test(res.stderr)) {
+						return;
+					}
+					const detail = res.stderr.trim() || res.stdout.trim();
+					if (force && isBusy(detail)) {
+						const holders = await macOsVolumeHolders(mountPoint);
+						res = await runCommandAsync("hdiutil", ["detach", "-force", mountPoint], { signal });
+						if (res.exitCode === 0 || /no such file|not mounted/iu.test(res.stderr)) {
+							return holders.length > 0 ? { forcedWhileInUse: holders } : undefined;
+						}
+						break;
+					}
+					const delay = MACOS_DETACH_RETRY_DELAYS_MS[attempts - 1];
+					if (!isBusy(detail) || delay === undefined) {
+						break;
+					}
+					await sleepFor(delay, { signal });
+				}
+				// Git's automatic maintenance (`git gc --auto` after a commit) can hold the worktree for a minute or two;
+				// while git is all that holds it, keep waiting for it rather than failing the save.
+				let summary: string[] = [];
+				let gitWaitedMs = 0;
+				while (!force && isBusy(res.stderr.trim() || res.stdout.trim())) {
+					summary = await macOsVolumeHolders(mountPoint);
+					if (summary.length === 0 || !summary.every(isGitProcess) || gitWaitedMs >= MACOS_GIT_WAIT_MS) break;
+					await sleepFor(MACOS_GIT_POLL_MS, { signal });
+					gitWaitedMs += MACOS_GIT_POLL_MS;
+					res = await runCommandAsync("hdiutil", ["detach", mountPoint], { signal });
+					attempts += 1;
+					if (res.exitCode === 0 || /no such file|not mounted/iu.test(res.stderr)) return;
+				}
+				// When only the processes the caller lets go hold the worktree (the shells that started Atomic, which only
+				// have their current folder there), detach anyway, as `force` does.
+				let otherHolders: readonly string[] = [];
+				if (!force && forceWhenOnlyHeldBy?.length && isBusy(res.stderr.trim() || res.stdout.trim())) {
+					const everyHolder = await macOsVolumeHolders(mountPoint, Number.POSITIVE_INFINITY);
+					if (heldOnlyBy(everyHolder, forceWhenOnlyHeldBy)) {
+						const forced = await runCommandAsync("hdiutil", ["detach", "-force", mountPoint], { signal });
+						if (forced.exitCode === 0 || /no such file|not mounted/iu.test(forced.stderr)) {
+							return { forcedWhileInUse: everyHolder };
+						}
+						res = forced;
+					}
+					otherHolders = holdersOutside(everyHolder, forceWhenOnlyHeldBy);
 				}
 				const detail = res.stderr.trim() || res.stdout.trim();
-				if (force && isBusy(detail)) {
-					const holders = await macOsVolumeHolders(mountPoint);
-					res = await runCommandAsync("hdiutil", ["detach", "-force", mountPoint], { signal });
-					if (res.exitCode === 0 || /no such file|not mounted/iu.test(res.stderr)) {
-						return holders.length > 0 ? { forcedWhileInUse: holders } : undefined;
-					}
-					break;
+				if (isBusy(detail) && summary.length > 0 && summary.every(isGitProcess)) {
+					throw new SnapshotError({
+						code: "busy",
+						message: `Cannot detach macOS worktree image at "${mountPoint}" because Git is still running in it (${summary.join(", ")}), often its automatic maintenance after a commit; Atomic waited ${waitedSeconds(MACOS_DETACH_RETRY_DELAYS_MS.length + 1) + gitWaitedMs / 1000} seconds. Wait for it to finish, then save again. (${detail})`,
+						retryable: true,
+					});
 				}
-				const delay = MACOS_DETACH_RETRY_DELAYS_MS[attempts - 1];
-				if (!isBusy(detail) || delay === undefined) {
-					break;
+				if (isBusy(detail)) {
+					if (summary.length === 0) summary = await macOsVolumeHolders(mountPoint);
+					const holders =
+						(summary.length > 0 ? ` Open processes: ${summary.join(", ")}.` : "") +
+						(otherHolders.length > 0
+							? ` Not Atomic or a shell that started it: ${otherHolders.slice(0, 6).join(", ")}.`
+							: "");
+					throw new SnapshotError({
+						code: "busy",
+						message: `Cannot detach macOS worktree image at "${mountPoint}" because it is busy (tried ${attempts} times over ${waitedSeconds(attempts)} seconds).${holders} Close shells or editors inside the worktree or run \`atomic snapshots save --worktree ${quoteShellWord(mountPoint)}\` from outside the worktree and retry; to detach anyway, run \`atomic snapshots save --force\` (those programs then lose their open files). (${detail})`,
+						retryable: true,
+					});
 				}
-				await sleepFor(delay, { signal });
-			}
-			// Git's automatic maintenance (`git gc --auto` after a commit) can hold the worktree for a minute or two;
-			// while git is all that holds it, keep waiting for it rather than failing the save.
-			let summary: string[] = [];
-			let gitWaitedMs = 0;
-			while (!force && isBusy(res.stderr.trim() || res.stdout.trim())) {
-				summary = await macOsVolumeHolders(mountPoint);
-				if (summary.length === 0 || !summary.every(isGitProcess) || gitWaitedMs >= MACOS_GIT_WAIT_MS) break;
-				await sleepFor(MACOS_GIT_POLL_MS, { signal });
-				gitWaitedMs += MACOS_GIT_POLL_MS;
-				res = await runCommandAsync("hdiutil", ["detach", mountPoint], { signal });
-				attempts += 1;
-				if (res.exitCode === 0 || /no such file|not mounted/iu.test(res.stderr)) return;
-			}
-			// When only the processes the caller lets go hold the worktree (the shells that started Atomic, which only
-			// have their current folder there), detach anyway, as `force` does.
-			let otherHolders: readonly string[] = [];
-			if (!force && forceWhenOnlyHeldBy?.length && isBusy(res.stderr.trim() || res.stdout.trim())) {
-				const everyHolder = await macOsVolumeHolders(mountPoint, Number.POSITIVE_INFINITY);
-				if (heldOnlyBy(everyHolder, forceWhenOnlyHeldBy)) {
-					const forced = await runCommandAsync("hdiutil", ["detach", "-force", mountPoint], { signal });
-					if (forced.exitCode === 0 || /no such file|not mounted/iu.test(forced.stderr)) {
-						return { forcedWhileInUse: everyHolder };
-					}
-					res = forced;
-				}
-				otherHolders = holdersOutside(everyHolder, forceWhenOnlyHeldBy);
-			}
-			restoreEscapedCwd();
-			const detail = res.stderr.trim() || res.stdout.trim();
-			if (isBusy(detail) && summary.length > 0 && summary.every(isGitProcess)) {
 				throw new SnapshotError({
-					code: "busy",
-					message: `Cannot detach macOS worktree image at "${mountPoint}" because Git is still running in it (${summary.join(", ")}), often its automatic maintenance after a commit; Atomic waited ${waitedSeconds(MACOS_DETACH_RETRY_DELAYS_MS.length + 1) + gitWaitedMs / 1000} seconds. Wait for it to finish, then save again. (${detail})`,
-					retryable: true,
+					code: "io",
+					message: `hdiutil detach failed for "${mountPoint}": ${detail}`,
+					retryable: false,
 				});
+			} catch (error) {
+				restoreEscapedCwd();
+				throw error;
 			}
-			if (isBusy(detail)) {
-				if (summary.length === 0) summary = await macOsVolumeHolders(mountPoint);
-				const holders =
-					(summary.length > 0 ? ` Open processes: ${summary.join(", ")}.` : "") +
-					(otherHolders.length > 0
-						? ` Not Atomic or a shell that started it: ${otherHolders.slice(0, 6).join(", ")}.`
-						: "");
-				throw new SnapshotError({
-					code: "busy",
-					message: `Cannot detach macOS worktree image at "${mountPoint}" because it is busy (tried ${attempts} times over ${waitedSeconds(attempts)} seconds).${holders} Close shells or editors inside the worktree or run \`atomic snapshots save --worktree ${quoteShellWord(mountPoint)}\` from outside the worktree and retry; to detach anyway, run \`atomic snapshots save --force\` (those programs then lose their open files). (${detail})`,
-					retryable: true,
-				});
-			}
-			throw new SnapshotError({
-				code: "io",
-				message: `hdiutil detach failed for "${mountPoint}": ${detail}`,
-				retryable: false,
-			});
 		},
 
 		async attachedDevices(imagePath: string): Promise<readonly string[]> {
