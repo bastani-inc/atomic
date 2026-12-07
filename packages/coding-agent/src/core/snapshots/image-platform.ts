@@ -36,7 +36,7 @@ import {
 	readlink,
 	realpath,
 	rename,
-	rm,
+	rmdir,
 	stat,
 	statfs,
 	unlink,
@@ -52,7 +52,13 @@ import { quoteShellWord } from "../../utils/shell-word.ts";
 import { removeAtomicCredentials } from "../atomic-credential-variables.ts";
 import { processStartTokenAsync } from "../process-start-token.js";
 import { missingToolsError } from "./host-tools.js";
-import { isPathConfinedUnder, MOUNT_HELPER_ID, mountHelperSlotIn, tempOwnerName } from "./markers.js";
+import {
+	isPathConfinedUnder,
+	MOUNT_HELPER_ID,
+	mountHelperSlotIn,
+	readLinuxMountPoints,
+	tempOwnerName,
+} from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
 import {
 	type SnapshotCheckpointContext,
@@ -1215,19 +1221,24 @@ export function holderName(raw: string): string {
 /**
  * Replays and cleanly seals the XFS log of an already-cloned private checkpoint image while the
  * live worktree is unfrozen and running, so stored snapshots always carry a clean filesystem log.
+ * The copy is mounted for an instant inside a private folder that only this account can open (the
+ * mount covers its own mount point, not that folder), without running programs from it. Its folders
+ * are removed one by one, never recursively, and only once the copy is no longer mounted; when that
+ * can't be confirmed they stay, and the error names them.
  */
 async function cleanClonedLinuxXfsLog(clonePath: string, signal?: AbortSignal): Promise<void> {
-	const logCleanDir = await mkdtemp(join(dirname(clonePath), `.atomic-logclean-${await tempOwnerName()}-`));
-	let mounted = false;
+	const stagingDir = await mkdtemp(join(dirname(clonePath), `.atomic-logclean-${await tempOwnerName()}-`));
+	const logCleanDir = join(stagingDir, "mnt");
+	let failure: unknown;
 	try {
+		await mkdir(logCleanDir, { mode: 0o700 });
 		await runLinuxPrivileged(
 			"mount",
-			["-o", "loop,nouuid,nosuid,nodev,noatime", clonePath, logCleanDir],
+			["-o", "loop,nouuid,nosuid,nodev,noexec,noatime", clonePath, logCleanDir],
 			`replay XFS log on checkpoint "${clonePath}"`,
 			signal,
 			"/",
 		);
-		mounted = true;
 		await runLinuxPrivileged(
 			"umount",
 			[logCleanDir],
@@ -1235,20 +1246,42 @@ async function cleanClonedLinuxXfsLog(clonePath: string, signal?: AbortSignal): 
 			undefined,
 			"/",
 		);
-		mounted = false;
 		await fdatasyncFile(clonePath);
-	} finally {
-		if (mounted) {
-			await runLinuxPrivileged(
-				"umount",
-				[logCleanDir],
-				`unmount log-cleaned checkpoint "${clonePath}"`,
-				undefined,
-				"/",
-			).catch(() => {});
-		}
-		await rm(logCleanDir, { recursive: true, force: true }).catch(() => {});
+	} catch (error) {
+		failure = error ?? new Error("replaying the copy's log failed");
 	}
+	if (await mountMaybeAt(logCleanDir)) {
+		await runLinuxPrivileged(
+			"umount",
+			[logCleanDir],
+			`unmount log-cleaned checkpoint "${clonePath}"`,
+			undefined,
+			"/",
+		).catch(() => {});
+		if (await mountMaybeAt(logCleanDir)) {
+			throw new SnapshotError({
+				code: "io",
+				message:
+					`A private copy of the worktree image is still mounted at "${logCleanDir}", so this save was not ` +
+					`published. Unmount it with \`sudo umount ${quoteShellWord(logCleanDir)}\`, then remove the folder ` +
+					`"${stagingDir}" and save again.`,
+				retryable: false,
+				...(failure !== undefined ? { cause: failure } : {}),
+			});
+		}
+	}
+	await rmdir(logCleanDir).catch(() => {});
+	await rmdir(stagingDir).catch(() => {});
+	if (failure !== undefined) throw failure;
+}
+
+/** Whether something may be mounted at `folder`: true when it is, or when the list of mounts can't be read. */
+async function mountMaybeAt(folder: string): Promise<boolean> {
+	const target = await realpath(folder).catch(() => resolve(folder));
+	return await readLinuxMountPoints().then(
+		(mountPoints) => mountPoints.includes(target),
+		() => true,
+	);
 }
 
 /** Facts about this process that decide whether it can loop-mount a disk image. */
