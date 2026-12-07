@@ -246,8 +246,8 @@ Host options (only these commands take them; the same commands without \`host\` 
                         is exactly this one.
   --skip-unacknowledged  (restore, with --head-must-be) Restore an older --generation over that newer head: its
                         files become the next generation. Without it, restore refuses rather than replace the head.
-  --scan-secrets-file <path>  (save, publish) A file listing values that must never be uploaded: JSON
-                        {"values": ["..."]}; each value at least 8 bytes in every form scanned. On Linux and macOS it
+  --scan-secrets-file <path>  (save, publish) A file listing values that must never be uploaded in a disk image:
+                        JSON {"values": ["..."]}; each value at least 8 bytes in every form scanned. On Linux and macOS it
                         must be a regular file with mode 0600, owned by you, and not a link; on Windows only that it is
                         a regular file is checked. Before uploading, save reads every changed part of the disk image,
                         and publish reads the whole base image; either refuses with secret-in-diff if a listed value
