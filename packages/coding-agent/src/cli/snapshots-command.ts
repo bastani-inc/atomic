@@ -963,14 +963,16 @@ async function runSnapshotsSubcommand(
 			(key, field: unknown) => (key === "message" && typeof field === "string" ? cliText(field) : field),
 			2,
 		);
-	const reportFailure = (error: unknown, asJson: boolean): number => {
-		// What a signal stopped reports the stop, as the top-level handler does, whatever the step it was in then failed with.
-		const failure = context.signal.aborted ? toSnapshotError(context.signal.reason) : error;
+	/** Prints `failure` as this run's error and returns the exit code `1`. */
+	const printFailure = (failure: unknown, asJson: boolean): number => {
 		const payload = errorPayload(failure);
 		if (asJson) out(cliJson({ error: payload }));
 		else errOut(errorLine(payload.code, cliText(humanMessage(failure, payload.message))));
 		return 1;
 	};
+	const reportFailure = (error: unknown, asJson: boolean): number =>
+		// What a signal stopped reports the stop, as the top-level handler does, whatever the step it was in then failed with.
+		printFailure(context.signal.aborted ? toSnapshotError(context.signal.reason) : error, asJson);
 	/** A run stopped by SIGTERM or SIGINT never reports success, even when its last step finished. */
 	const reportIfStopped = (asJson: boolean): number | undefined =>
 		context.signal.aborted ? reportFailure(toSnapshotError(context.signal.reason), asJson) : undefined;
@@ -2962,11 +2964,11 @@ async function runSnapshotsSubcommand(
 			...(credFileOverride !== undefined ? ["--credential-file", quoteShellWord(credFileOverride)] : []),
 		].join(" ");
 		const withTarget = (command: string) => (targetArgs === "" ? command : `${command} ${targetArgs}`);
-		/** The report of a removal stopped before it deleted anything. */
+		/** The report of a removal stopped before it deleted anything: the stop, saying that nothing was removed. */
 		const reportStoppedBeforeRemoving = (): number | undefined => {
 			if (!context.signal.aborted) return undefined;
 			const by = context.stoppedBy();
-			return reportFailure(
+			return printFailure(
 				new SnapshotError({
 					code: "aborted",
 					message: `Stopped${by ? ` by ${by}` : ""} before removing anything; nothing was removed.`,
