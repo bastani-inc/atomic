@@ -298,14 +298,15 @@ interface BucketSlice {
 }
 
 /**
- * Bytes the buckets a split compresses at once may hold in memory together (see `splitBdiffIntoAlignedChunks`): what
- * sixteen 8 MiB buckets of dense data held at most, raw and compressed, before layers used 64 MiB buckets.
+ * The budget for the buckets a split prepares at once (see `splitBdiffIntoAlignedChunks`), counting one raw and one
+ * compressed buffer per bucket: what sixteen 8 MiB buckets of dense data took before layers used 64 MiB buckets. It
+ * bounds how many run at once, not the process's memory: the compressor's own workspace and copies come on top.
  */
 const MAX_SPLIT_IN_FLIGHT_BYTES = 256 * 1024 * 1024;
 
 /**
- * Waits until `bytes` more fit within MAX_SPLIT_IN_FLIGHT_BYTES held by chunk rebuilds in this process, counting them
- * held until the returned release is called. One request larger than the cap runs alone.
+ * Waits until `bytes` more fit the MAX_SPLIT_IN_FLIGHT_BYTES budget shared by chunk rebuilds in this process, counting
+ * them until the returned release is called. One request larger than the budget runs alone.
  */
 const holdRebuildBytes = (() => {
 	let held = 0;
@@ -391,8 +392,8 @@ export async function splitBdiffIntoAlignedChunks(
 	await mkdir(options.tempDir, { recursive: true, mode: 0o700 });
 	const handle = await open(rawBdiffPath, "r");
 	try {
-		// Each bucket in flight holds its bytes and their compressed copy: as many at once as fit in
-		// MAX_SPLIT_IN_FLIGHT_BYTES, counting the largest bucket, so large chunks of dense data don't take gigabytes.
+		// Each bucket in flight holds its bytes and their compressed copy: as many at once as that budget allows for the
+		// largest bucket (MAX_SPLIT_IN_FLIGHT_BYTES), so large chunks of dense data don't run sixteen at a time.
 		const largestBucketBytes = sortedBuckets.reduce(
 			(largest, [, slices]) =>
 				Math.max(
