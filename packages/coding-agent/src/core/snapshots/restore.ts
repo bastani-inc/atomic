@@ -374,7 +374,38 @@ function keepLocalAdvice(chain: string, mountPoint: string): string {
 	);
 }
 
-/** Convenience wrapper for explicit rollback to an earlier (or later) generation or snapshotId. */
+/**
+ * The one generation a rollback names, checked before anything runs: a caller that isn't typed (RPC, JavaScript) can
+ * send both, neither, or a value of the wrong type, and none of those may reach the store.
+ */
+function rollbackTarget(options: {
+	readonly generation?: unknown;
+	readonly snapshotId?: unknown;
+}): { readonly generation: number } | { readonly snapshotId: string } {
+	const { generation, snapshotId } = options;
+	if (
+		generation !== undefined &&
+		snapshotId === undefined &&
+		Number.isSafeInteger(generation) &&
+		(generation as number) >= 1
+	)
+		return { generation: generation as number };
+	if (
+		snapshotId !== undefined &&
+		generation === undefined &&
+		typeof snapshotId === "string" &&
+		snapshotId.trim() !== ""
+	)
+		return { snapshotId };
+	throw new SnapshotError({
+		code: "invalid-setting",
+		message:
+			"A rollback needs exactly one of `generation` (a whole number of 1 or more) or `snapshotId` (a non-empty string): name the generation to roll back to.",
+		retryable: false,
+	});
+}
+
+/** Rolls back (or forward) to one earlier or later generation of the chain, named by `generation` or `snapshotId`. */
 export async function rollbackSnapshot(options: RollbackSnapshotOptions): Promise<SnapshotRestoreReport> {
 	return rollbackSnapshotInternal(options);
 }
@@ -382,10 +413,11 @@ export async function rollbackSnapshot(options: RollbackSnapshotOptions): Promis
 export async function rollbackSnapshotInternal(
 	options: RollbackSnapshotOptions & SnapshotCliLayerOptions,
 ): Promise<SnapshotRestoreReport> {
+	const target = rollbackTarget(options as { readonly generation?: unknown; readonly snapshotId?: unknown });
 	return restoreSnapshotInternal({
 		cwd: options.cwd,
 		chain: options.chain,
-		...(typeof options.to === "number" ? { generation: options.to } : { snapshotId: options.to }),
+		...target,
 		into: options.into,
 		imagePath: options.imagePath,
 		expect: options.expect,

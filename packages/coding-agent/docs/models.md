@@ -92,7 +92,7 @@ Confirm that Atomic loaded your provider by opening `/model` (or running `atomic
 
 Keep these validation rules in mind:
 
-- **`apiKey` is optional in the schema:** You can omit `apiKey` and save a key later with `/login <provider>`. However, Atomic lists a provider's models as available only when some credential is present, which is why local servers such as Ollama use a placeholder like `"apiKey": "ollama"`.
+- **`apiKey` is optional in the schema:** You can omit `apiKey` and save a key later with `/login PROVIDER`, where `PROVIDER` is the provider's name in `models.json`. However, Atomic lists a provider's models as available only when some credential is present, which is why local servers such as Ollama use a placeholder like `"apiKey": "ollama"`.
 - **Every provider entry must be non-empty:** Include at least one of `baseUrl`, `headers`, `compat`, non-empty `models` or `modelOverrides`, `apiKey`, or `authHeader`. An empty `{}` object, or an entry containing only `"models": []` or `"modelOverrides": {}`, fails validation.
 - **Required fields for custom `models`:** Any custom provider defining `models` requires `baseUrl` (unless overriding a built-in provider that already has one) and an `api` at either the provider or model level.
 
@@ -150,7 +150,7 @@ For example, [OP Inference supports idempotency keys for Chat Completions](https
 }
 ```
 
-OP Inference returns `409 idempotency_conflict` for a duplicate chat completion instead of replaying the answer. Atomic stops retrying that request when it receives this error. If you configured a fallback model, Atomic can still try the fallback as a separate request, which might incur a separate charge. Don't set a static `Idempotency-Key` in `headers`: a key must never be shared between unrelated requests.
+OP Inference returns `409 idempotency_conflict` for a duplicate chat completion instead of replaying the answer. Atomic stops retrying that request when it receives this error. It also stops when a `409`'s error body arrives too late for Atomic to read, since a retry with the same key would most likely meet the same conflict. A `409` whose body Atomic reads and that names another error is retried as usual. If you configured a fallback model, Atomic can still try the fallback as a separate request, which might incur a separate charge. Don't set a static `Idempotency-Key` in `headers`: a key must never be shared between unrelated requests.
 
 ### Set prompt cache lifetimes {#prompt-cache-lifetimes}
 
@@ -233,7 +233,7 @@ Export `GEMINI_API_KEY`, start Atomic from that shell, then open `/model` and se
 
 Catalog refreshes and startup defaults follow these rules:
 
-- **Direct `/model <provider/model>`:** Without an active model scope (`enabledModels` or `--models`), `/model <provider/model>` checks cached models first and waits for a network refresh only on a miss. With a scope active, `/model <provider/model>` searches only scoped models without triggering a refresh.
+- **Direct `/model PROVIDER/MODEL`:** `PROVIDER` and `MODEL` are the provider's name and the model's `id`. Without an active model scope (`enabledModels` or `--models`), `/model PROVIDER/MODEL` checks cached models first and waits for a network refresh only on a miss. With a scope active, it searches only scoped models without triggering a refresh.
 - **Failed or slow refreshes:** If a refresh times out or fails, Atomic keeps showing cached models; you don't need to reset `auth.json` or `~/.atomic`. Sign-in and sign-out changes stay in effect even if an earlier background refresh finishes afterward.
 - **Unsupported `defaultProvider` or `defaultModel`:** Saved defaults resolve after built-in, `models.json`, and extension providers finish loading. If the saved provider is still unsupported, interactive mode warns and leaves model selection open, print and JSON modes write the error to stderr and exit nonzero (keeping JSON stdout valid JSON Lines (JSONL)), and remote procedure call (RPC) mode rejects `prompt` until you select a valid model.
 

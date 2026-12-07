@@ -796,6 +796,10 @@ describe("store options carry exactly what the settings resolved", () => {
 			s3,
 			gcs,
 			encryption,
+			// Refusals name where its key came from: the storage's, from the SDK. The base store has no key of its own,
+			// so a refusal of a base it can't read names the setting that gives it one.
+			encryptionKeyNames: { source: "sdk", keyFile: "encryption.keyFile", key: "encryption.key" },
+			ownKeyNames: { keyFile: "baseEncryption.keyFile", key: "baseEncryption.key" },
 			tuning: resolved.tuning,
 			env,
 		});
@@ -809,7 +813,13 @@ describe("store options carry exactly what the settings resolved", () => {
 
 		const bare = resolveSnapshotStorageConfig({ sdk: { baseStorage: BASE_STORAGE }, env: {}, agentDir: "/agent" });
 		const bareOptions = toOpenSnapshotBaseStoreOptions(bare);
-		assert.deepEqual(Object.keys(bareOptions ?? {}).sort(), ["agentDir", "cacheMaxBytes", "tuning", "url"]);
+		assert.deepEqual(Object.keys(bareOptions ?? {}).sort(), [
+			"agentDir",
+			"cacheMaxBytes",
+			"ownKeyNames",
+			"tuning",
+			"url",
+		]);
 		assert.equal(toOpenSnapshotBaseStoreOptions(resolveSnapshotStorageConfig({ env: {} })), undefined);
 	});
 

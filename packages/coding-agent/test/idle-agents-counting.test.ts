@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { queryObjects } from "node:v8";
@@ -18,6 +18,7 @@ import {
 	createAgentSessionRuntime,
 	createAgentSessionServices,
 } from "../src/core/agent-session-runtime.ts";
+import { SHELL_STARTUP_PRELOAD_DELAY_MS } from "../src/core/agent-session-shell-startup.ts";
 import { AgentWakeDispatcher } from "../src/core/agent-wake-dispatcher.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { createEventBus } from "../src/core/event-bus.ts";
@@ -39,6 +40,11 @@ import { resetSessionTempCleanupScheduleForTesting } from "../src/core/tools/ses
 const AGENTS_PER_WAVE = 12;
 const TURNS = 3;
 const WAIT_TOOL = "wait_for_ci";
+/**
+ * How long a late model answer takes: longer than a turn runs before its session starts work in the background, as a
+ * real model or a loaded machine answers.
+ */
+const LATE_ANSWER_MS = SHELL_STARTUP_PRELOAD_DELAY_MS + 100;
 
 const agentDir = useTemporaryAgentDir();
 
@@ -124,6 +130,11 @@ interface HostOptions {
 async function host(longCall: LongCall = NEVER_ENDING, options: HostOptions = {}) {
 	const tempDir = join(tmpdir(), `atomic-idle-count-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 	mkdirSync(tempDir, { recursive: true });
+	// The agents never run a command. Loaded, the shell's startup files would be read whenever a turn runs past
+	// SHELL_STARTUP_PRELOAD_DELAY_MS: on a loaded machine, during some waves and not others. Those reads fill Node's
+	// Buffer pool, and a full pool that module constants still point into stays alive beside the next one: 64 KiB more
+	// buffers in whichever wave the reads fell in.
+	writeFileSync(join(tempDir, "settings.json"), JSON.stringify({ loadShellStartupFiles: false }));
 	vi.stubEnv("PI_CACHE_RETENTION", "none");
 	const faux = registerFauxProvider();
 	const model = faux.getModel();
@@ -205,7 +216,16 @@ async function host(longCall: LongCall = NEVER_ENDING, options: HostOptions = {}
 			});
 		return fauxAssistantMessage(last?.toolName === WAIT_TOOL ? "ci passed" : "turn done");
 	};
-	const script = (requests: number) => faux.appendResponses(Array.from({ length: requests }, () => respond));
+	/** An agent's first answer comes after {@link LATE_ANSWER_MS}; the rest at once. */
+	const answerFirstLate = async (context: Parameters<typeof respond>[0]) => {
+		const users = context.messages.filter((message) => message.role === "user").length;
+		if (users === 1 && context.messages.at(-1)?.role === "user")
+			await new Promise((resolve) => setTimeout(resolve, LATE_ANSWER_MS));
+		return respond(context);
+	};
+	/** Answers for the next `requests` model requests; with `lateFirstAnswers`, each agent's first comes late. */
+	const script = (requests: number, lateFirstAnswers = false) =>
+		faux.appendResponses(Array.from({ length: requests }, () => (lateFirstAnswers ? answerFirstLate : respond)));
 	const store = countingStore(
 		new MemorySessionStore(undefined, releasedHistoryFiles(agentDir)),
 		options.spill ?? true,
@@ -615,7 +635,9 @@ const LONGER_PROMPT_BYTES = 12_000;
 describe("a released agent's history leaves process memory (#4502)", () => {
 	/**
 	 * One host whose agents are released in groups of two waves; `group(promptBytes)` runs a group with prompts that
-	 * much longer and returns what each of its agents added, after a full collection, since the group before.
+	 * much longer and returns what each of its agents added, after a full collection, since the group before. A group's
+	 * agents each get their first answer late ({@link LATE_ANSWER_MS}), as on a loaded machine, and the first wave's
+	 * agents get theirs at once: what a slow turn starts must not count as anything the released agents keep.
 	 */
 	async function releasedGroups(spill: boolean) {
 		const h = await host(NEVER_ENDING, { spill });
@@ -629,19 +651,19 @@ describe("a released agent's history leaves process memory (#4502)", () => {
 				held: h.store.inner.historyBytes(),
 			};
 		};
-		const waves = async (count: number, promptBytes: number) => {
+		const waves = async (count: number, promptBytes: number, lateFirstAnswers: boolean) => {
 			for (let wave = 0; wave < count; wave++) {
-				h.script(AGENTS_PER_WAVE * TURNS * 2);
+				h.script(AGENTS_PER_WAVE * TURNS * 2, lateFirstAnswers);
 				const sessions = await Promise.all(
 					Array.from({ length: AGENTS_PER_WAVE }, () => h.runAgent(next++, promptBytes)),
 				);
 				for (const session of sessions) last = (await session.release()).sessionId;
 			}
 		};
-		await waves(1, 0);
+		await waves(1, 0, false);
 		let before = await sample();
 		return async (promptBytes: number) => {
-			await waves(2, promptBytes);
+			await waves(2, promptBytes, true);
 			const after = await sample();
 			const agents = AGENTS_PER_WAVE * 2;
 			const { entries } = await h.store.inner.load(last);

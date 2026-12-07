@@ -16,7 +16,7 @@ import {
 	forkSnapshot,
 	initSnapshotWorktree,
 	isSnapshotError,
-	listSnapshotGenerations,
+	listSnapshots,
 	quoteShellWord,
 	readChainMarker,
 	readRestoreMarker,
@@ -241,7 +241,7 @@ describe("restore stages and verifies before replacing the worktree image", () =
 
 		const failed = await restoreSnapshot({ cwd: mountD, chain: CHAIN, generation: 1, ...env.common });
 		assert.equal(failed.status, "conversation-only");
-		const afterFailure = await listSnapshotGenerations({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		const afterFailure = await listSnapshots({ cwd: env.mountA, chain: CHAIN, ...env.common });
 		assert.equal(afterFailure.head?.generation, 2);
 		assert.deepEqual(
 			afterFailure.generations.map((g) => g.generation),
@@ -255,7 +255,7 @@ describe("restore stages and verifies before replacing the worktree image", () =
 		assert.equal(rolled.skippedUnacknowledged, 2);
 		assert.deepEqual(readImageSlice(rolled.imagePath, BLOCK * 6), Buffer.alloc(BLOCK, 0));
 		assert.deepEqual(readImageSlice(rolled.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xaa));
-		const afterRollback = await listSnapshotGenerations({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		const afterRollback = await listSnapshots({ cwd: env.mountA, chain: CHAIN, ...env.common });
 		assert.equal(afterRollback.head?.generation, 3);
 	});
 
@@ -511,11 +511,11 @@ describe("an explicit restore or rollback over a worktree a host's controller mo
 			refusal(mountB, 2, `atomic snapshots restore --into ${quoteShellWord(mountB)} --force`),
 		);
 		await assert.rejects(
-			rollbackSnapshot({ cwd: mountB, chain: CHAIN, to: 1, ...common }),
+			rollbackSnapshot({ cwd: mountB, chain: CHAIN, generation: 1, ...common }),
 			refusal(mountB, 1, `atomic snapshots rollback --generation 1 --worktree ${quoteShellWord(mountB)} --force`),
 		);
 		await assert.rejects(
-			rollbackSnapshot({ cwd: mountB, chain: CHAIN, to: env.gen1.snapshotId, ...common }),
+			rollbackSnapshot({ cwd: mountB, chain: CHAIN, snapshotId: env.gen1.snapshotId, ...common }),
 			refusal(
 				mountB,
 				1,
@@ -529,7 +529,7 @@ describe("an explicit restore or rollback over a worktree a host's controller mo
 
 		assert.deepEqual(calls.slice(callsBefore), []);
 		assert.deepEqual(readImageSlice(copy, BLOCK * 6), Buffer.alloc(BLOCK, 0xcc));
-		assert.equal((await listSnapshotGenerations({ chain: CHAIN, ...env.common })).generations.length, 2);
+		assert.equal((await listSnapshots({ chain: CHAIN, ...env.common })).generations.length, 2);
 	});
 
 	test("--force replaces it with the generation asked for", async () => {

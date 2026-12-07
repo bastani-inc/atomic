@@ -420,14 +420,14 @@ Example request:
 ```json
 {
   "type": "rollback_snapshot",
-  "to": 1,
+  "generation": 1,
   "chain": "workspace-1"
 }
 ```
 
 Supported options and response:
 
-- `to` (required number or string): target generation number or snapshot ID.
+- `generation` (a whole number of 1 or more) or `snapshotId` (a non-empty string): the generation to roll back (or forward) to. Give exactly one; both, neither, or a value of the wrong type is refused with `invalid-setting` before anything runs.
 - `chain` (optional string): chain identifier (defaults to the active session chain).
 - Returns `data` matching `SnapshotRestoreReport`.
 

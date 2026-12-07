@@ -49,6 +49,8 @@ See [Project trust](/security#project-trust) for the full list of trust-gated in
 
 See [Choose a model](/models/choose-a-model) for everyday model selection, [Model providers](/providers) for credentials, and [Configure custom models](/models) for custom endpoints and overrides.
 
+The following settings choose the startup model and thinking level, and how thinking appears:
+
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `defaultProvider` | string | unset | Startup provider, saved automatically on interactive model switch |
@@ -72,9 +74,9 @@ See [Choose a model](/models/choose-a-model) for everyday model selection, [Mode
 
 ### Claude progress updates and reasoning summaries
 
-On Anthropic's API, Claude Opus 5.5, Sonnet 5.5, Fable 5/5.1/5.2, and Mythos 5.1/5.2 previously mixed the model's progress updates into its reasoning summaries. For these models, Atomic now asks Anthropic for progress updates only (`display: "updates"`). The updates appear as assistant text before tool calls, even when `hideThinkingBlock` is on. No change to your settings is needed to see them. Print mode writes progress to stderr and leaves only the final answer on stdout.
+On Anthropic's API, Atomic asks Claude Opus 5.5, Sonnet 5.5, Fable 5/5.1/5.2, and Mythos 5.1/5.2 for progress updates only (`display: "updates"`), because in summarized mode these models mix the model's progress updates into their reasoning summaries. The updates appear as assistant text before tool calls, even when `hideThinkingBlock` is on. No change to your settings is needed to see them. Print mode writes progress to stderr and leaves only the final answer on stdout.
 
-Anthropic sends a short summary of each update, not the full note, and does not send reasoning summaries in the new default mode. To get the old reasoning summaries back, add these settings to `~/.atomic/agent/settings.json`:
+Anthropic sends a short summary of each update, not the full note, and doesn't send reasoning summaries in this mode. To get reasoning summaries instead, add these settings to `~/.atomic/agent/settings.json`:
 
 ```json
 {
@@ -90,6 +92,8 @@ SDK callers can override the display per request with `anthropicThinkingDisplay`
 ### Model scope (enabledModels) {#enabledmodels}
 
 `enabledModels` (and the one-run CLI flag `--models`) restricts the active set of authenticated models for a session. Omit it or set `[]` to leave every authenticated model active.
+
+The following example limits the scope to one Claude model, every GPT-6 model from OpenAI Codex, and one Qwen model:
 
 ```json
 {
@@ -121,7 +125,7 @@ Additional matching rules:
 - **`Ctrl+P` cycling and `/model`.** `Ctrl+P` cycles only through scoped models in order. `/model` opens filtered to scoped models (`Tab` switches between scoped and all models; `←`/`→` adjusts thinking effort before selecting). Direct `/model <name>` searches only scoped models.
 - **Subagent allowlist.** Child subagents inherit the active `enabledModels` / `--models` scope. Any subagent start model (`model: "auto"`, agent frontmatter, or per-call override) or child fallback outside scope is rejected. When a requested Fast or Ultrafast ID is out of scope while its base model is in scope, the error names the exact ID to add to `enabledModels`. If patterns match zero available models, subagent launches fail instead of widening to all models. Nonexistent catalog IDs report `no such model in the catalog.` instead of a scope error.
 - **Main-chat fallbacks stay independent.** Main-chat `fallbackModels` is independent of `enabledModels`, so you can keep an out-of-scope emergency fallback for main chat while child subagent fallback chains remain bound by `enabledModels`.
-- **Extensions and SDK.** Extensions read the resolved scope via [`ctx.scopedModels`](/extensions/api-reference#ctx-modelregistry-ctx-model-ctx-scopedmodels), and SDK hosts can resolve patterns with `resolveModelScopeFromModels()` ([Resolving scoped models](/sdk/reference#resolving-scoped-models)).
+- **Extensions and SDK.** Extensions read the resolved scope through [`ctx.scopedModels`](/extensions/api-reference#ctx-modelregistry-ctx-model-ctx-scopedmodels), and SDK hosts can resolve patterns with `resolveModelScopeFromModels()` ([Resolving scoped models](/sdk/reference#resolving-scoped-models)).
 
 #### Side effects from `/model` and `/scoped-models`
 
@@ -132,6 +136,8 @@ Additional matching rules:
 #### Model-matching comparison
 
 See [CLI model options](/reference/cli#model-options) for CLI flag precedence.
+
+The following table compares how each setting and command matches a model name:
 
 | Mechanism | Matching rules | Globs | Fuzzy | `:thinking` suffix | Ambiguous bare ID |
 | --- | --- | --- | --- | --- | --- |
@@ -169,13 +175,15 @@ Ordered fallback chain for main-chat turns when the active model fails:
   - **The model cannot serve the request.** Authentication failures, missing models, incompatible requests, and refused TLS certificates skip same-model retries. A custom `pi-messages` gateway's HTTP 404 means the model is unavailable, and HTTP 400 means the request is incompatible unless the gateway provides a more specific error.
   - **Same-model retries run out.** Short rate limits, transient server or network errors, timeouts, empty completions, and provider-intercepted zero-output canned refusals retry first. An unrecognized error retries first only if you have configured `fallbackModels`. With `retry.enabled: false`, these failures advance without agent-level retries.
   - **The request is too large and compaction cannot fix it.** Atomic tries compaction first, then falls back only if compaction is off, fails, or does not clear the context overflow. `Esc` cancellations and non-fallbackable task errors never advance the chain.
-- **When several models use the same account.** A rejected login or key (HTTP 401, or HTTP 403 that explicitly rejects the credential) excludes the entire account for the rest of the turn. An account-wide rate-limit wait above your retry limit skips other models on that account while that wait still exceeds the limit, as long as a later fallback uses another account. A rate limit (HTTP 429) that does not name its model may limit only that model, so if every remaining fallback is on that account, Atomic tries the next one once instead of ending the turn. A wait from a server error's retry advice still skips the whole account. A cooldown or access restriction for one model does not disqualify other models on the account.
+- **When several models use the same account.** A rejected sign-in or key (HTTP 401, or HTTP 403 that explicitly rejects the credential) excludes the entire account for the rest of the turn. An account-wide rate-limit wait above your retry limit skips other models on that account while that wait still exceeds the limit, as long as a later fallback uses another account. A rate limit (HTTP 429) that does not name its model may limit only that model, so if every remaining fallback is on that account, Atomic tries the next one once instead of ending the turn. A wait from a server error's retry advice still skips the whole account. A cooldown or access restriction for one model does not disqualify other models on the account.
 - **How Atomic matches accounts.** Two models share account limits if they use the same API endpoint (`baseUrl`) and the same API key or sign-in token, even when they have different provider names. A trailing slash on the URL does not make it a different endpoint. For Codex, Atomic matches the ChatGPT account itself, even after a token is renewed. For cloud sign-ins without a key, it uses the configured identity, such as an AWS profile or the Vertex project, location, and credential file (if set).
 - **Choosing an independent backup.** No settings change is needed. For a backup that can serve the request when an account runs out of quota, use a separate account or a different provider, as in the preceding example. A new provider name alone is not a backup account.
 - **Missing credentials and incompatible requests.** Atomic skips providers that aren't signed in or configured with a key. If none of the models has credentials, it stops and lists the missing providers. An incompatible request excludes only the model that rejected it, including variants of that model with different reasoning levels.
-- **Persistence, print output, and billing.** Once a fallback runs, it stays active for later turns (keeping thinking-level changes) until you switch with `/model` or model cycling. In print mode (`-p`), fallback notices and the final `Model: ran on <fallback>, not the requested <model>.` line go to **stderr** so stdout stays clean. Because switching providers changes billing and data-handling terms, list only approved providers.
+- **Persistence, print output, and billing.** After a fallback runs, it stays active for later turns (keeping thinking-level changes) until you switch with `/model` or model cycling. In print mode (`-p`), fallback notices and the final `Model: ran on <fallback>, not the requested <model>.` line go to **stderr** so stdout stays clean. Because switching providers changes billing and data-handling terms, list only approved providers.
 
 ### decisionModel
+
+By default, no classifier is set:
 
 ```json
 { "decisionModel": "" }
@@ -185,7 +193,7 @@ Selects the classifier model used for `decide()` and for `structured_output` cal
 
 - **Choose a classifier.** Open `/settings` → **Decision model** to pick from your registered classifier models (such as `google-decisions/gemini-decision-1`, `openai-decisions/gpt-6-luna`, `github-copilot/microsoft-decision-1.1`, `github-copilot/gpt-6-luna-decisions`, `typesafe/jev-latest`, or a local `llama.cpp/<id>` classifier), or update it through the SDK (`session.setDecisionModel()`) or RPC (`set_decision_model`). Changes made through `/settings`, the SDK, or RPC take effect right away without `/reload`. If you edit `settings.json` directly on disk, run `/reload` to pick up the change.
 - **Classifier-only validation.** `decisionModel` accepts `""` (unset) or an exact case-sensitive `provider/model` ID of a registered classifier. Chat models, image models, compactors, bare IDs without `provider/`, and unknown IDs are rejected by the SDK, RPC, and at decision time. In `/settings`, an unavailable saved ID stays visible so you can replace or clear it without crashing.
-- **Credentials and scope.** Sign in to the classifier's provider (for example `/login typesafe` or `TYPESAFE_API_KEY`); classifiers do not appear in `/model`. When a trusted project defines `decisionModel`, changes without an explicit scope update the project setting; otherwise they save globally. Once a classifier is selected, temporary runtime failures during `decide()` can fall back to your active chat model unless `requireProbabilities: true` is set.
+- **Credentials and scope.** Sign in to the classifier's provider (for example `/login typesafe` or `TYPESAFE_API_KEY`); classifiers do not appear in `/model`. When a trusted project defines `decisionModel`, changes without an explicit scope update the project setting; otherwise they save globally. After you select a classifier, temporary runtime failures during `decide()` can fall back to your active chat model unless `requireProbabilities: true` is set.
 
 See [Structured decisions](/sdk/structured-decisions), [Classifier models](/models#use-classifier-models), [Local classification](/llama-cpp#classification), and [TypeSafe Jev](/providers#typesafe-jev).
 
@@ -207,6 +215,8 @@ Set a budget, in tokens, for any of the four levels:
 Changes apply to new sessions. Resumed sessions keep the budget last used on the same model and thinking level so the provider does not re-bill the cached conversation; switching models or thinking levels applies the new setting.
 
 ## Interface and display
+
+The following settings change how interactive mode looks and behaves:
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -230,6 +240,8 @@ Interactive mode runs fullscreen with stacked transient notices; closing an over
 
 ### Terminal and images
 
+The following settings control inline images and other terminal features:
+
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `terminal.showImages` | boolean | `true` | Render inline images when supported |
@@ -246,6 +258,8 @@ Explicit JSON values for `terminal.hyperlinks`, `terminal.images`, and `terminal
 
 ### Markdown
 
+The following settings control how Markdown renders in the transcript:
+
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `markdown.codeBlockIndent` | string | `"  "` | Indentation for code blocks |
@@ -254,15 +268,19 @@ Explicit JSON values for `terminal.hyperlinks`, `terminal.images`, and `terminal
 
 ### Warnings
 
+The following setting turns a warning on or off:
+
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
-| `warnings.anthropicExtraUsage` | boolean | `true` | Warn when Anthropic subscription auth may incur paid extra usage |
+| `warnings.anthropicExtraUsage` | boolean | `true` | Warn when Anthropic subscription auth might incur paid extra usage |
 
 ### Managed state keys
 
 <Note>
 Atomic writes these keys automatically in global `settings.json`. Leave them unchanged unless troubleshooting.
 </Note>
+
+The following table lists the keys Atomic manages:
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -274,6 +292,8 @@ Atomic writes these keys automatically in global `settings.json`. Leave them unc
 | `deviceId` | string | unset | Global install ID created when a provider sign-in needs one (project values ignored) |
 
 ## Message delivery
+
+The following settings control how queued messages are delivered, which transport a provider uses, and how long Atomic waits on a provider connection:
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -293,11 +313,15 @@ For the global HTTP idle timeout, see [HTTP](#http) (`httpIdleTimeoutMs`).
 
 ## Compaction
 
+The following settings control automatic compaction:
+
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `compaction.enabled` | boolean | `true` | Enable automatic compaction |
 | `compaction.reserveTokens` | number | `16384` | Non-negative safe integer; triggers auto-compaction when usage exceeds `contextWindow - reserveTokens` |
 | `compactionModel` | string | `""` | `""` or `"auto"` uses [memory compaction](/compaction/memory-compaction); an exact case-sensitive registered compactor ID (such as `morph/morph-compactor`) sends context to that model. See [Custom compaction models](/compaction/custom-compactors) |
+
+The following example uses memory compaction with the default reserve:
 
 ```json
 {
@@ -315,6 +339,8 @@ For the global HTTP idle timeout, see [HTTP](#http) (`httpIdleTimeoutMs`).
 
 ### Branch summary
 
+The following settings control the summary Atomic offers when you switch branches in `/tree`:
+
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `branchSummary.reserveTokens` | number | `16384` | Tokens reserved when selecting branch history for summary |
@@ -322,11 +348,15 @@ For the global HTTP idle timeout, see [HTTP](#http) (`httpIdleTimeoutMs`).
 
 ### Session summary
 
+The following setting controls one-line session summaries:
+
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `sessionSummary.enabled` | boolean | `true` | Generate one-line summaries for saved sessions in `/resume` when idle (runs in interactive and RPC modes; skipped for `--no-session`, print mode `-p`, `--mode json`, and internal sessions) |
 
 ## Retry
+
+The following settings control retries and request timeouts:
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -337,10 +367,10 @@ For the global HTTP idle timeout, see [HTTP](#http) (`httpIdleTimeoutMs`).
 | `retry.fallbackOnContentFilter` | boolean | `true` | Advance to next `fallbackModels` entry on content-filter refusals (such as OpenAI HTTP 422 `cyber_policy`); `false` retries on the same model |
 | `retry.provider.timeoutMs` | number | `httpIdleTimeoutMs` | Time limit in ms for request setup and for receiving HTTP response headers after sending. Defaults to `httpIdleTimeoutMs` (10 min). Disabling that setting disables Atomic's default request deadline. Passing `0` times out immediately |
 | `retry.provider.maxRetries` | number | unset | Provider client retries. Most providers default to `0` so agent-level retry controls backoff; Amazon Bedrock keeps AWS SDK defaults when unset, and classifier APIs default to `2` |
-| `retry.provider.maxRetryDelayMs` | number | `60000` (60 seconds) | Longest server-requested retry wait across providers, including Amazon Bedrock. A longer wait advances chat to the next fallback; `0` disables that limit and waits the full time the server requests. The old `retry.maxDelayMs` setting migrates here. |
+| `retry.provider.maxRetryDelayMs` | number | `60000` (60 seconds) | Longest server-requested retry wait across providers, including Amazon Bedrock. A longer wait advances chat to the next fallback; `0` disables that limit and waits the full time the server requests. The legacy `retry.maxDelayMs` setting migrates here. |
 
 <Warning>
-Do not set `retry.provider.timeoutMs` to `0` to disable timeouts. It makes an HTTP request time out immediately; setup still uses the default limit. Leave `retry.provider.timeoutMs` unset and set `httpIdleTimeoutMs` to `0` or `"disabled"` instead. The OpenAI, Azure OpenAI, and Anthropic SDKs still enforce their own request timeout of at most about 24.8 days. If that timeout expires, Atomic treats it as an ordinary transient request failure. The OpenAI and Anthropic SDKs still enforce a limit of about 25 days; Atomic treats it as a retryable timeout.
+Do not set `retry.provider.timeoutMs` to `0` to disable timeouts. It makes an HTTP request time out immediately; setup still uses the default limit. Leave `retry.provider.timeoutMs` unset and set `httpIdleTimeoutMs` to `0` or `"disabled"` instead. The OpenAI, Azure OpenAI, and Anthropic SDKs still enforce their own request timeout of at most about 24.8 days. If that timeout expires, Atomic treats it as an ordinary transient request failure.
 </Warning>
 
 - **Server retry hints.** Chat applies `retry.provider.maxRetryDelayMs` to server hints across providers, including provider-client retries on Amazon Bedrock. For example, if a gateway's HTTP 503 response asks for a six-minute wait in its headers or body, the default 60-second limit sends chat to the next available fallback immediately. When retrying, chat shows a countdown for the full server wait; press `Esc` to cancel it. Without a hint, Atomic uses its ordinary backoff. Recognized hints include `Retry-After-Ms`, `Retry-After`, Bedrock's `X-Amz-Retry-After`, Cloudflare's `retry_after`, and Google's `RetryInfo.retryDelay`. For an Anthropic HTTP 429 with no explicit delay, Atomic uses the reset time for the depleted rate-limit bucket. If there is no eligible fallback, the error is shown instead of waiting above the limit.
@@ -404,17 +434,23 @@ Setting `retry.provider.maxRetryDelayMs` to `0` allows the full server-requested
 
 ## Tools
 
+The following settings choose the tools a session starts with and how codemode declares them:
+
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `defaultTools` | string[] | unset | Initial built-in tools: plain names replace defaults; `+name` and `-name` modify them |
 | `codemode.mode` | `"on" \| "only"` | `"on"` | `"on"` keeps direct tools declared alongside codemode; `"only"` hides ordinary direct tools so the model uses scripts (model-only tools stay top-level) |
-| `codemode.inlineBudget` | number | `3000` | Estimated token budget for inline codemode tool declarations (`0` lists namespaces only; omitted tools remain discoverable via `searchTools()`) |
+| `codemode.inlineBudget` | number | `3000` | Estimated token budget for inline codemode tool declarations (`0` lists namespaces only; omitted tools remain discoverable through `searchTools()`) |
 
 Built-in tool names include `read`, `bash`, `powershell`, `kill`, `edit`, `write`, `find`, `search`, `ask_user_question`, `todo`, `codemode`, `tool_search`, and `ls`.
+
+To start with only some built-in tools, list them by name:
 
 ```json
 { "defaultTools": ["bash", "edit", "write"] }
 ```
+
+To adjust the defaults instead, add or remove tools with `+` and `-`:
 
 ```json
 { "defaultTools": ["-bash", "+ls"] }
@@ -425,6 +461,8 @@ Built-in tool names include `read`, `bash`, `powershell`, `kill`, `edit`, `write
 - **CLI and `/reload`.** Plain `--tools` replaces the set as an allowlist; modifier-only `--tools` adjusts the resolved selection (including on `/reload`). `--no-tools` disables every tool even with an allowlist or modifiers. `--no-builtin-tools` suppresses coding defaults only when no allowlist is given. `--exclude-tools` filters the result. `/reload` adds newly enabled `defaultTools` without re-enabling tools disabled mid-session.
 
 ## Shell
+
+The following settings control how Atomic runs shell commands, search, and package-manager commands:
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -447,11 +485,15 @@ On Windows, write JSON paths with forward slashes or escaped backslashes:
 { "shellPath": "C:/Program Files/Git/bin/bash.exe" }
 ```
 
+Or escape each backslash:
+
 ```json
 { "shellPath": "C:\\Program Files\\Git\\bin\\bash.exe" }
 ```
 
 ## Tasks
+
+The following settings control background tasks and how many shell commands run at once:
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -460,16 +502,22 @@ On Windows, write JSON paths with forward slashes or escaped backslashes:
 | `tasks.maxShellCommands` | integer | four per CPU, at least 32 | Shell commands Atomic runs at once across its sessions and subagents (at least `1`). A command launched past the limit waits in a queue and starts by itself when one ends. Unset, the default also stays within one-eighth of the open-file limit and one-quarter of the process limit on Linux. When sessions that share one Atomic process set different values, the smallest applies. See [Shell command slots](/background-tasks#shell-command-slots) |
 | `tasks.maxShellCommandsPerSession` | integer | half of `tasks.maxShellCommands` | Shell commands one session, or one subagent, runs at once (at least `1`, at most `tasks.maxShellCommands`), so commands that never end can't hold every slot |
 
+For example, to send task heartbeats every 30 minutes:
+
 ```json
 { "tasks": { "heartbeatMs": 1800000 } }
 ```
 
 ## Sessions
 
+The following settings choose where sessions are stored:
+
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `sessions.storage` | object | Local SQLite | Session-only store: `{ "path": "...", "prefix"?: "..." }`, `{ "dir": "..." }` (JSONL; no `prefix`), `{ "memory": true }`, or `{ "adapter": "...", "options"?: {}, "secrets"?: {}, "prefix"?: "..." }` |
 | `storage` | object | Local SQLite | Shared storage default (sessions when `sessions.storage` is unset; in global settings also selects Intercom broker storage, see [Running Intercom across machines](/intercom/operations#running-intercom-across-machines)). Same forms except `dir` |
+
+For example, the following setting stores sessions in a SQLite file named `sessions.sqlite`, in tables whose names start with `work_`:
 
 ```json
 { "sessions": { "storage": { "path": "sessions.sqlite", "prefix": "work_" } } }
@@ -544,7 +592,7 @@ Atomic rejects secrets and host credential paths placed inside `settings.json` (
 
 If your `settings.json` contains snapshot or resume settings removed in 0.11.0, Atomic doesn't crash; `atomic snapshots status` prints one plain notice per key naming what replaces it:
 
-- **`snapshots.enabled`:** Atomic 0.10's switch is ignored and no longer turns snapshots on, even if `snapshots.storage` is set. Run `atomic snapshots on --storage URL` (which writes `snapshots.on` and removes `snapshots.enabled`), or delete the key.
+- **`snapshots.enabled`:** Atomic 0.10's switch is ignored and doesn't turn snapshots on, even if `snapshots.storage` is set. Run `atomic snapshots on --storage URL` (which writes `snapshots.on` and removes `snapshots.enabled`), or delete the key.
 - **`snapshots.includeUntracked`, `snapshots.includeIgnored`:** Disk-image snapshots capture every file inside the mounted image, including untracked files and build artifacts.
 - **`snapshots.maxFileBytes`, `snapshots.maxSnapshotBytes`:** Set `snapshots.imageSizeBytes` and `snapshots.maxDiffBytes`.
 - **`snapshots.exclude`:** Disk-image snapshots capture the entire image. Keep credentials outside the mounted image and optionally enable `snapshots.encryption`.
@@ -569,6 +617,8 @@ The following table lists the supported `resume.*` settings in `settings.json`:
 
 ## HTTP
 
+The following setting controls the HTTP idle timeout:
+
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `httpIdleTimeoutMs` | number or string | `600000` | Global HTTP dispatcher idle timeout in ms, integer duration string (`"30s"`, `"5m"`, `"1h"`), or `"disabled"`/`0` |
@@ -584,9 +634,13 @@ Accepted duration forms for `httpIdleTimeoutMs`, `websocketConnectTimeoutMs`, an
 
 ## Network proxy
 
+The following setting sets an HTTP proxy:
+
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `httpProxy` | string | unset | HTTP proxy URL applied as `HTTP_PROXY` and `HTTPS_PROXY` when those environment variables are unset. Global setting only |
+
+For example, to send requests through a local proxy on port 7890:
 
 ```json
 { "httpProxy": "http://127.0.0.1:7890" }
@@ -600,6 +654,8 @@ Paths in `~/.atomic/agent/settings.json` resolve from `~/.atomic/agent`; paths i
 
 All five resource lists (`packages`, `extensions`, `skills`, `prompts`, and `themes`) combine global and project entries rather than replacing them.
 
+The following settings list the resources to load:
+
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `packages` | array | `[]` | npm, git, or local packages (string or object filter form) |
@@ -611,7 +667,7 @@ All five resource lists (`packages`, `extensions`, `skills`, `prompts`, and `the
 
 For one run, `--no-extensions` loads none of these resources' extensions and keeps the built-in extensions, and `--no-builtin-extensions` does the reverse. A built-in extension resource that `extensions` turns on still stays out with `--no-builtin-extensions`. See [Resource options](/reference/cli#resource-options).
 
-Legacy `workflows` settings no longer run workflows. Atomic reads their paths only when you ask to [convert a workflow to a skill](/orchestration/migrating-workflows).
+Legacy `workflows` settings don't run workflows. Atomic reads their paths only when you ask to [convert a workflow to a skill](/orchestration/migrating-workflows).
 
 ### packages
 
@@ -647,6 +703,8 @@ See [Atomic packages](/packages).
 
 ### Herdr
 
+The following setting controls Herdr status reporting:
+
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `herdr.enabled` | boolean | `true` | Enable the built-in Herdr status reporter in interactive terminal sessions running inside a Herdr pane (disabled for subagents and non-interactive modes). Run `/reload` or restart after changing; setting `false` releases the pane registration cleanly on `/reload` |
@@ -654,6 +712,8 @@ See [Atomic packages](/packages).
 See [Herdr](/herdr) for state aggregation, reporter conflicts, and privacy.
 
 ## Telemetry and update checks
+
+The following setting controls version-adoption telemetry:
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -664,6 +724,8 @@ See [Herdr](/herdr) for state aggregation, reporter conflicts, and privacy.
 - **Offline mode.** `--offline` or `ATOMIC_OFFLINE=1` (`1`, `true`, or `yes`, falling back to `PI_OFFLINE`; `0` or `false` keeps network checks enabled) disables all startup network requests (update checks, package update checks, version-adoption telemetry, and model catalog refreshes).
 
 ## Debug mode
+
+The following setting turns on debug logging:
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |

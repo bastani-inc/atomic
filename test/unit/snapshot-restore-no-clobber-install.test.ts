@@ -15,7 +15,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
 import {
 	initSnapshotWorktree,
-	listSnapshotGenerations,
+	listSnapshots,
 	prepareSnapshotBase,
 	quoteShellWord,
 	readChainMarker,
@@ -274,7 +274,7 @@ describe("a restore installs the new image only where nothing else is at its pat
 		const before = readFileSync(env.imageB);
 
 		const error = await refusal(restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }));
-		const head = (await listSnapshotGenerations({ cwd: env.workB, chain: CHAIN, ...env.common })).head;
+		const head = (await listSnapshots({ cwd: env.workB, chain: CHAIN, ...env.common })).head;
 		assert.equal(error.code, "chain-conflict");
 		assert.equal(
 			error.message,

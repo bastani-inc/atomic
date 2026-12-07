@@ -173,3 +173,67 @@ it.each([
 	assert.equal(result.stopReason, "error");
 	assert.ok(result.errorMessage?.includes(code));
 });
+
+/** A response body that sends `text` only after `delayMs`, or never if the reader gives up first. */
+function bodyAfter(text: string, delayMs: number): ReadableStream<Uint8Array> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	return new ReadableStream({
+		start(controller) {
+			timer = setTimeout(() => {
+				controller.enqueue(new TextEncoder().encode(text));
+				controller.close();
+			}, delayMs);
+		},
+		cancel() {
+			clearTimeout(timer);
+		},
+	});
+}
+
+const INFERRED_CONFLICT = { status: 409, errorCode: "idempotency_conflict", errorCodeInferred: true };
+
+it.each([
+	["chat", "late", true, 1, INFERRED_CONFLICT],
+	["responses", "late", true, 1, INFERRED_CONFLICT],
+	["chat", "late", false, 3, { status: 409 }],
+	["responses", "late", false, 3, { status: 409 }],
+	["chat", "plain text", true, 3, { status: 409 }],
+	["responses", "plain text", true, 3, { status: 409 }],
+] as const)(
+	"counts a %s HTTP 409 with a %s body as an idempotency conflict only when the key's body went unread (sent key: %s; %i attempt(s)) (#6794)",
+	async (api, body, sendIdempotencyKey, expectedAttempts, expectedDetails) => {
+		let attempts = 0;
+		const fetch = Object.assign(async () => {
+			attempts++;
+			if (body === "plain text") {
+				return new Response("Request conflict, please retry", {
+					status: 409,
+					headers: { "content-type": "text/plain", "retry-after-ms": "1" },
+				});
+			}
+			const conflict = JSON.stringify({ error: { code: "idempotency_conflict", message: "Request conflict" } });
+			return new Response(bodyAfter(conflict, 60_000), {
+				status: 409,
+				headers: { "content-type": "application/json", "retry-after-ms": "1" },
+			});
+		}, globalThis.fetch);
+		const gateway = {
+			...model,
+			baseUrl: "https://gateway.example/v1",
+			provider: "example",
+			compat: { sendIdempotencyKey },
+		};
+		const options = { apiKey: "test", fetch, maxRetries: 2 };
+		const stream =
+			api === "chat"
+				? streamChat({ ...gateway, api: "openai-completions" }, context, options)
+				: streamResponses(gateway, context, options);
+		const result = await stream.result();
+		assert.equal(attempts, expectedAttempts);
+		assert.equal(result.stopReason, "error");
+		assert.deepEqual(
+			result.diagnostics?.find((diagnostic) => diagnostic.type === "provider_response_failure")?.details,
+			expectedDetails,
+		);
+	},
+);

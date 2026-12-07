@@ -5,7 +5,7 @@ import { afterEach, describe, test, vi } from "vitest";
 import {
 	initSnapshotWorktree,
 	isSnapshotError,
-	listSnapshotGenerations,
+	listSnapshots,
 	resolveWorktreeStateDir,
 	restoreSnapshot,
 	saveSnapshot,
@@ -125,7 +125,7 @@ describe("objects shared with earlier generations that age while a save or rollb
 		vi.useRealTimers();
 		env.hooks.onMount = undefined;
 
-		const listed = await listSnapshotGenerations({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		const listed = await listSnapshots({ cwd: env.mountA, chain: CHAIN, ...env.common });
 		assert.equal(listed.head?.generation, 2);
 		const { stateDir } = await resolveWorktreeStateDir(env.sandbox.imageDir, mountD);
 		assert.equal(existsSync(join(stateDir, "worktree.img")), false);

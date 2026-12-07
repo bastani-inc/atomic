@@ -17,7 +17,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
 import {
 	initSnapshotWorktree,
-	listSnapshotGenerations,
+	listSnapshots,
 	prepareSnapshotBase,
 	restoreSnapshot,
 	rollbackSnapshot,
@@ -126,7 +126,7 @@ describe("restoring or rolling back to one generation of a chain that keeps seve
 			assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
 		}
 
-		const rolledBack = await rollbackSnapshot({ ...machineIn(root, store, "b"), chain: "c1", to: 2 });
+		const rolledBack = await rollbackSnapshot({ ...machineIn(root, store, "b"), chain: "c1", generation: 2 });
 		assert.equal(rolledBack.status, "restored", JSON.stringify(rolledBack));
 		assert.ok(rolledBack.status === "restored");
 		assert.deepEqual(blockBytes(rolledBack.imagePath, 4), [0, 0x11, 0x12, 0]);
@@ -154,9 +154,9 @@ describe("restoring or rolling back to one generation of a chain that keeps seve
 			assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
 		}
 
-		const rolledBack = await rollbackSnapshot({ ...keeping("b"), chain: "c1", to: 2 });
+		const rolledBack = await rollbackSnapshot({ ...keeping("b"), chain: "c1", generation: 2 });
 		assert.equal(rolledBack.status, "restored", JSON.stringify(rolledBack));
-		const listed = await listSnapshotGenerations({ ...keeping("c"), chain: "c1" });
+		const listed = await listSnapshots({ ...keeping("c"), chain: "c1" });
 		assert.deepEqual(
 			listed.generations.map((g) => g.generation),
 			[2, 3, 4],
@@ -176,7 +176,7 @@ describe("restoring or rolling back to one generation of a chain that keeps seve
 			const saved = await saveSnapshot({ ...a, chain: "c1" });
 			assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
 		}
-		const first = (await listSnapshotGenerations({ ...a, chain: "c1" })).generations.find((g) => g.generation === 1);
+		const first = (await listSnapshots({ ...a, chain: "c1" })).generations.find((g) => g.generation === 1);
 		assert.ok(first, "generation 1 is listed");
 		const manifest = JSON.parse(readFileSync(join(store, first.manifestKey), "utf8")) as {
 			diff: { chunks: { dataKey: string }[] };
@@ -197,7 +197,7 @@ describe("restoring or rolling back to one generation of a chain that keeps seve
 			`Cannot restore chain "c1" generation 1: object "${chunk.dataKey}" is no longer in storage.`,
 		);
 		assert.equal(error.retryable, false);
-		assert.equal((await listSnapshotGenerations({ ...b, chain: "c1" })).head?.generation, 2);
+		assert.equal((await listSnapshots({ ...b, chain: "c1" })).head?.generation, 2);
 		assert.equal(existsSync(b.cwd), false, "nothing was mounted");
 	}, 120_000);
 
@@ -234,7 +234,7 @@ describe("restoring or rolling back to one generation of a chain that keeps seve
 			() => assert.fail("the restore published over the new head"),
 			(caught: unknown) => caught,
 		);
-		const listed = await listSnapshotGenerations({ ...a, chain: "c1" });
+		const listed = await listSnapshots({ ...a, chain: "c1" });
 		assert.equal(listed.head?.generation, 4);
 		assert.ok(error instanceof SnapshotError, String(error));
 		assert.equal(error.code, "chain-conflict");

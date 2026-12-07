@@ -5,8 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
+import { createDefaultMountController } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	checkoutBaseRepository,
+	findPathCollisions,
 	volumeRootGitExcludes,
 } from "../../packages/coding-agent/src/core/snapshots/repo-checkout.js";
 import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.js";
@@ -290,68 +292,128 @@ describe("a base checkout that can't fetch", () => {
 	});
 });
 
+/** Whether this host's temp filesystem, where these tests' volumes are, stores `a` and `b` as one file. */
+function oneFileHere(a: string, b: string): boolean {
+	const probe = makeTempDir("atomic-name-probe-");
+	writeFileSync(join(probe, a), "a");
+	writeFileSync(join(probe, b), "b");
+	return readdirSync(probe).length === 1;
+}
+
+const quotedPairs = (groups: readonly (readonly string[])[]): string =>
+	groups.map((group) => group.map((path) => `"${path}"`).join(" and ")).join("; ");
+
+/** The scratch folders a checkout left in its `.git`; it should leave none. */
+const scratchLeftIn = (dir: string): string[] =>
+	readdirSync(join(dir, ".git")).filter((name) => name.startsWith("atomic-names-"));
+
 describe("paths the image's filesystem would store as one name", () => {
 	const commitOf = (url: string, env: NodeJS.ProcessEnv): string =>
 		git(fileURLToPath(url), env, ["rev-parse", "main"]);
 
-	test("are refused before checkout, naming every pair and what they differ in", async () => {
-		const files = ["README.md", "readme.md", "Docs/a.txt", "docs/b.txt", "caf\u00e9.txt", "cafe\u0301.txt"];
-		const repo = makeBareRepoWithFiles(files);
-		const commit = commitOf(repo.url, repo.env).slice(0, 12);
+	// Git's settings name the candidates, and the volume decides. These tests' volumes are on this host's temp
+	// filesystem, so the expected refusals are the pairs it stores as one file: none on Linux, the letter-case pairs on
+	// Windows and macOS, and the normalization pair on macOS too. The macOS and Windows unit jobs run the refusals.
+	test("are refused before checkout where the volume stores them as one name, naming every such pair and what they differ in", async () => {
+		const caseGroups = [
+			["Docs", "docs"],
+			["README.md", "readme.md"],
+		];
+		const caseFiles = ["README.md", "readme.md", "Docs/a.txt", "docs/b.txt"];
+		const normalizationGroups = [["cafe\u0301.txt", "caf\u00e9.txt"]];
+		const normalizationFiles = ["caf\u00e9.txt", "cafe\u0301.txt"];
 		// Each case sets both, because `git init` writes the temp folder's own behaviour into the new repository's config.
-		for (const [settings, differ, pairs] of [
-			[
-				{ "core.ignorecase": "true", "core.precomposeunicode": "false" },
-				"letter case",
-				'"Docs" and "docs"; "README.md" and "readme.md"',
-			],
+		for (const [settings, differ, candidates, files] of [
+			[{ "core.ignorecase": "true", "core.precomposeunicode": "false" }, "letter case", caseGroups, caseFiles],
 			[
 				{ "core.ignorecase": "false", "core.precomposeunicode": "true" },
 				"Unicode normalization",
-				'"cafe\u0301.txt" and "caf\u00e9.txt"',
+				normalizationGroups,
+				normalizationFiles,
 			],
 			[
 				{ "core.ignorecase": "true", "core.precomposeunicode": "true" },
 				"letter case or Unicode normalization",
-				'"Docs" and "docs"; "README.md" and "readme.md"; "cafe\u0301.txt" and "caf\u00e9.txt"',
+				[...caseGroups, ...normalizationGroups],
+				[...caseFiles, ...normalizationFiles],
 			],
 		] as const) {
+			const repo = makeBareRepoWithFiles(files);
+			const commit = commitOf(repo.url, repo.env).slice(0, 12);
+			const merged = candidates.filter(([a, b]) => oneFileHere(a!, b!));
 			const dir = emptyMountedVolume();
-			const error = await refusal(
-				checkoutBaseRepository({
-					dir,
-					repoUrl: repo.url,
-					originUrl: repo.url,
-					env: withGitSettings(repo.env, settings),
-				}),
-			);
-			assert.equal(error.code, "path-collision");
-			assert.equal(
-				error.message,
-				`The repository at ${commit} has paths that differ only in ${differ}, which this worktree image's filesystem stores as one name: ${pairs}. Nothing was checked out. Rename one path of each pair in the repository, then run the command again.`,
-				differ,
-			);
-			assert.deepEqual(
-				readdirSync(dir).filter((name) => name !== ".git"),
-				[],
-			);
+			const run = checkoutBaseRepository({
+				dir,
+				repoUrl: repo.url,
+				originUrl: repo.url,
+				env: withGitSettings(repo.env, settings),
+			});
+			if (merged.length === 0) {
+				await run;
+				assert.deepEqual(
+					readdirSync(dir)
+						.filter((name) => name !== ".git")
+						.sort(),
+					[...new Set(files.map((file) => file.split("/")[0]!))].sort(),
+					differ,
+				);
+			} else {
+				const error = await refusal(run);
+				assert.equal(error.code, "path-collision");
+				assert.equal(error.retryable, false);
+				assert.equal(
+					error.message,
+					`The repository at ${commit} has paths that differ only in ${differ}, which this worktree image's filesystem stores as one name: ${quotedPairs(merged)}. Nothing was checked out. Rename one path of each pair in the repository, then run the command again.`,
+					differ,
+				);
+				assert.deepEqual(
+					readdirSync(dir).filter((name) => name !== ".git"),
+					[],
+				);
+			}
+			assert.deepEqual(scratchLeftIn(dir), [], differ);
 		}
 	});
 
-	test("names the first ten pairs and counts the rest", async () => {
+	test("a pair in one folder stays a candidate when its folder only folds like another folder", () => {
+		assert.deepEqual(
+			findPathCollisions(
+				[
+					"\u03bb\u03cc\u03b3\u03bf\u03c2/README.md",
+					"\u03bb\u03cc\u03b3\u03bf\u03c2/readme.md",
+					"\u03bb\u03cc\u03b3\u03bf\u03c3/readme.md",
+				],
+				{
+					ignoreCase: true,
+					ignoreNormalization: false,
+				},
+			),
+			[
+				["\u03bb\u03cc\u03b3\u03bf\u03c2", "\u03bb\u03cc\u03b3\u03bf\u03c3"],
+				["\u03bb\u03cc\u03b3\u03bf\u03c2/README.md", "\u03bb\u03cc\u03b3\u03bf\u03c2/readme.md"],
+			],
+		);
+	});
+
+	test("names the first ten pairs and counts the rest, where the volume stores them as one name", async () => {
 		const files = Array.from({ length: 12 }, (_, i) => [
 			`f${String(i).padStart(2, "0")}.txt`,
 			`F${String(i).padStart(2, "0")}.txt`,
 		]).flat();
 		const repo = makeBareRepoWithFiles(files);
-		const error = await refusal(
-			checkoutBaseRepository({
-				dir: emptyMountedVolume(),
-				repoUrl: repo.url,
-				originUrl: repo.url,
-				env: withGitSettings(repo.env, { "core.ignorecase": "true" }),
-			}),
-		);
+		const dir = emptyMountedVolume();
+		const run = checkoutBaseRepository({
+			dir,
+			repoUrl: repo.url,
+			originUrl: repo.url,
+			env: withGitSettings(repo.env, { "core.ignorecase": "true" }),
+		});
+		if (!oneFileHere("f00.txt", "F00.txt")) {
+			await run;
+			assert.equal(readdirSync(dir).filter((name) => name !== ".git").length, 24);
+			return;
+		}
+		const error = await refusal(run);
 		const named = Array.from(
 			{ length: 10 },
 			(_, i) => `"F${String(i).padStart(2, "0")}.txt" and "f${String(i).padStart(2, "0")}.txt"`,
@@ -361,6 +423,140 @@ describe("paths the image's filesystem would store as one name", () => {
 			error.message,
 		);
 	});
+
+	test("a check the volume can't answer refuses with the reason, never as a collision, and leaves nothing behind", async () => {
+		const upper = `${"A".repeat(300)}.txt`;
+		const lower = `${"a".repeat(300)}.txt`;
+		const repo = makeBareRepoWithFiles([upper, lower]);
+		const dir = emptyMountedVolume();
+
+		const error = await refusal(
+			checkoutBaseRepository({
+				dir,
+				repoUrl: repo.url,
+				originUrl: repo.url,
+				env: withGitSettings(repo.env, { "core.ignorecase": "true" }),
+			}),
+		);
+
+		assert.equal(error.code, "io");
+		assert.equal(error.retryable, false);
+		assert.ok(
+			error.message.startsWith(
+				`Atomic couldn't check whether this worktree image's filesystem stores "${upper}" and "${lower}" as one name: `,
+			),
+			error.message,
+		);
+		assert.ok(error.message.endsWith(". Nothing was checked out."), error.message);
+		assert.deepEqual(
+			readdirSync(dir).filter((name) => name !== ".git"),
+			[],
+		);
+		assert.deepEqual(scratchLeftIn(dir), []);
+	});
+
+	// The names come from the repository, so on Windows they are refused before the check opens any file with them. The
+	// check runs as on Windows here, by reporting the platform as win32, the way other tests in this repository stand in.
+	test("names Windows changes or reserves are refused before anything is created, as Git for Windows refuses them", async () => {
+		const reason =
+			'a name Windows changes or reserves (a "\\", a control character, one of < > : " | ? *, a trailing "." or space, or a device name such as CON or NUL)';
+		for (const [first, second] of [
+			["..\\..\\ESCAPED.txt", "..\\..\\escaped.txt"],
+			["CON.txt", "con.txt"],
+			["NUL .txt", "nul .txt"],
+			["STREAM:A", "stream:a"],
+			["TRAILING.", "trailing."],
+			["TAB\tX", "tab\tx"],
+		] as const) {
+			const repo = makeBareRepoWithFiles([first, second]);
+			const dir = emptyMountedVolume();
+			const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+			Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+			let error: SnapshotError;
+			try {
+				error = await refusal(
+					checkoutBaseRepository({
+						dir,
+						repoUrl: repo.url,
+						originUrl: repo.url,
+						env: withGitSettings(repo.env, { "core.ignorecase": "true" }),
+					}),
+				);
+			} finally {
+				Object.defineProperty(process, "platform", platform);
+			}
+
+			assert.equal(error.code, "io", first);
+			assert.equal(
+				error.message,
+				`Atomic couldn't check whether this worktree image's filesystem stores "${first}" and "${second}" as one name: "${first}" is ${reason}. Nothing was checked out.`,
+			);
+			assert.deepEqual(
+				readdirSync(join(dir, ".git")).filter((name) => name.startsWith("atomic-names-")),
+				[],
+				first,
+			);
+		}
+	});
+
+	test.skipIf(!isElevatedWindows())(
+		"on Atomic's own Windows image, letters NTFS keeps apart are checked out and letter case is refused",
+		{ timeout: 300_000 },
+		async () => {
+			const root = makeTempDir("atomic-ntfs-names-");
+			const imagePath = join(root, "worktree.vhdx");
+			const mountPoint = join(root, "worktree");
+			mkdirSync(mountPoint);
+			const controller = createDefaultMountController("win32");
+			await controller.createImage!({ imagePath, sizeBytes: 256 * 1024 * 1024, format: "vhdx-ntfs" });
+			await controller.mount({ imagePath, mountPoint, format: "vhdx-ntfs" });
+			try {
+				const pairs: readonly (readonly [string, string, boolean])[] = [
+					["\u03bb\u03cc\u03b3\u03bf\u03c2.txt", "\u03bb\u03cc\u03b3\u03bf\u03c3.txt", false],
+					["\u0131.txt", "i.txt", false],
+					["\u212a.txt", "k.txt", false],
+					["README.txt", "readme.txt", true],
+				];
+				for (const [index, [first, second, oneName]] of pairs.entries()) {
+					const repo = makeBareRepoWithFiles([first, second]);
+					const dir = join(mountPoint, `checkout-${index}`);
+					mkdirSync(dir);
+					const run = checkoutBaseRepository({ dir, repoUrl: repo.url, originUrl: repo.url, env: repo.env });
+					if (oneName) {
+						assert.equal((await refusal(run)).code, "path-collision", first);
+					} else {
+						await run;
+						assert.deepEqual(
+							readdirSync(dir)
+								.filter((name) => name !== ".git")
+								.sort(),
+							[first, second].sort(),
+							first,
+						);
+					}
+					assert.deepEqual(scratchLeftIn(dir), [], first);
+				}
+				const nested = makeBareRepoWithFiles([
+					"\u03bb\u03cc\u03b3\u03bf\u03c2/README.txt",
+					"\u03bb\u03cc\u03b3\u03bf\u03c2/readme.txt",
+					"\u03bb\u03cc\u03b3\u03bf\u03c3/x.txt",
+				]);
+				const dir = join(mountPoint, "checkout-nested");
+				mkdirSync(dir);
+				const error = await refusal(
+					checkoutBaseRepository({ dir, repoUrl: nested.url, originUrl: nested.url, env: nested.env }),
+				);
+				assert.ok(
+					error.message.includes(
+						'stores as one name: "\u03bb\u03cc\u03b3\u03bf\u03c2/README.txt" and "\u03bb\u03cc\u03b3\u03bf\u03c2/readme.txt". Nothing was checked out.',
+					),
+					error.message,
+				);
+			} finally {
+				await controller.unmount({ imagePath, mountPoint, format: "vhdx-ntfs" });
+			}
+		},
+	);
 
 	test.skipIf(!keepsLetterCaseApart(tmpdir()))(
 		"are checked out as they are where the filesystem keeps them apart (not on a case-insensitive temp folder)",
@@ -382,6 +578,10 @@ describe("paths the image's filesystem would store as one name", () => {
 		},
 	);
 });
+
+function isElevatedWindows(): boolean {
+	return process.platform === "win32" && spawnSync("net", ["session"], { stdio: "ignore" }).status === 0;
+}
 
 function keepsLetterCaseApart(folder: string): boolean {
 	const probe = mkdtempSync(join(folder, "atomic-case-probe-"));

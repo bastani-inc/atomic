@@ -21,7 +21,7 @@ import { afterEach, describe, test, vi } from "vitest";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import {
 	initSnapshotWorktree,
-	listSnapshotGenerations,
+	listSnapshots,
 	restoreSnapshotInternal,
 	type SnapshotSaveEvent,
 	saveSnapshot,
@@ -113,7 +113,7 @@ async function savedChain(mockOptions: MockMountOptions = {}, extraSettings: obj
 }
 
 async function headGeneration(env: Awaited<ReturnType<typeof savedChain>>): Promise<number | undefined> {
-	return (await listSnapshotGenerations({ cwd: env.mountA, chain: CHAIN, ...env.common })).head?.generation;
+	return (await listSnapshots({ cwd: env.mountA, chain: CHAIN, ...env.common })).head?.generation;
 }
 
 describe("the secrets file a host passes to save", () => {
@@ -1022,7 +1022,7 @@ describe("the head a host save expects", () => {
 		assert.equal(report.saved, false);
 		if (report.saved) throw new Error("unreachable");
 		assert.equal(report.error.code, "chain-conflict");
-		const listed = await listSnapshotGenerations({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		const listed = await listSnapshots({ cwd: env.mountA, chain: CHAIN, ...env.common });
 		assert.equal(listed.head?.generation, 2);
 		assert.equal(listed.head?.snapshotId, competing?.saved ? competing.snapshotId : undefined);
 	});

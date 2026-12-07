@@ -387,7 +387,37 @@ type WrittenRow = {
 /** What the session append function answers: what it did, and the value its outcome names. */
 type AppendOutcomeRow = SqliteRow & { outcome: string; detail: string | null };
 /** A session's row as `forWrite` reads it: `forked` where the read asked whether the session has fork segments. */
-type HeaderRow = SqliteRow & { header_json: string; last_seq: number; forked?: number | null };
+type HeaderRow = SqliteRow & {
+	header_json: string;
+	last_seq: number;
+	forked?: number | null;
+	/** Where the read was told the state a write of this store left (see `headRead`). */
+	revision?: string;
+	state_bytes?: number | string;
+};
+/** A session's summary state as a write of this store left it, and the row values that identify it there. */
+type WrittenState = {
+	readonly revision: string;
+	readonly lastSeq: number;
+	/** The UTF-8 bytes of the state as stored: an in-place rewrite of the state that keeps the revision changes these. */
+	readonly bytes: number;
+	/**
+	 * The end of the state's text, `,"epoch":"<generation>"}`: its generation is the object's last member. A stored text
+	 * that ends with the same characters holds the same generation: a JSON string cannot contain an unescaped quote, so
+	 * these characters are the top-level object's last member, which `JSON.parse` keeps over an earlier one of that name.
+	 */
+	readonly tail: string;
+	readonly state: StoredSummaryState;
+};
+
+/** Whether `row`, as `headRead` read it, holds the state `written` describes. */
+function isWrittenState(row: HeaderRow, written: WrittenState): boolean {
+	return (
+		row.revision === written.revision &&
+		Number(row.last_seq) === written.lastSeq &&
+		Number(row.state_bytes) === written.bytes
+	);
+}
 type SummaryStateRow = HeaderRow & { summary_state: string; parent_facts?: string };
 type ResumeRow = SummaryStateRow & { revision: string };
 
@@ -694,6 +724,11 @@ const STATEMENT_BATCH_BYTES = 1024 * 1024;
 
 /** The most sessions whose last written row a store remembers for appends through the append function. */
 const WRITTEN_ROWS = 64;
+/**
+ * The most bytes of summary state text a store keeps from its writes for later appends (#7111). The parsed states take
+ * several times their text's bytes in memory.
+ */
+const WRITTEN_STATE_BYTES = 8 * 1024 * 1024;
 /** Larger sessions use the existing database indexes rather than retaining their IDs in the writer. */
 const WRITTEN_PARENT_POSITIONS = 16_384;
 
@@ -940,6 +975,14 @@ export class SqlSessionStore implements SessionStore {
 	private readonly appendFunction?: string;
 	/** The row each recent write of this store left for its session, which an append through the function plans from. */
 	private readonly writtenRows = new Map<string, WrittenRow>();
+	/**
+	 * The summary state each recent write of this store left for its session, and what identifies that state in the row
+	 * (#7111): the next append to the session reads it from here rather than from the database, unless the row's
+	 * revision, last seq or state length shows another writer changed it since. A long session's state is megabytes.
+	 */
+	private readonly writtenStates = new Map<string, WrittenState>();
+	/** The bytes of the states {@link writtenStates} holds, at most {@link WRITTEN_STATE_BYTES}. */
+	private writtenStateBytes = 0;
 
 	private constructor(
 		database: SqliteDatabase,
@@ -3255,12 +3298,22 @@ export class SqlSessionStore implements SessionStore {
 			if (parentId !== null) wanted.add(parentId);
 		}
 		const candidates = [...wanted];
-		const leading = this.headRead(sessionId, options, true, true, this.parentFacts(sessionId, candidates));
+		const stateWritten = this.writtenStates.get(sessionId);
+		const leading = this.headRead(
+			sessionId,
+			options,
+			true,
+			true,
+			this.parentFacts(sessionId, candidates),
+			stateWritten,
+		);
 		let written: WrittenEntry[] = [];
 		let writtenRow: WrittenRow | undefined;
+		let writtenState: StoredSummaryState | undefined;
 		const appended = await this.transactionCheckedAlongside(
 			async (tx, checked) => {
 				writtenRow = undefined;
+				writtenState = undefined;
 				const { row: previous, state: summaryState } = await this.forWrite(
 					tx,
 					sessionId,
@@ -3268,6 +3321,7 @@ export class SqlSessionStore implements SessionStore {
 					true,
 					true,
 					leading,
+					stateWritten,
 				);
 				// A logical fork can see earlier rows stored by a donor; its own rows are not the whole session.
 				const forked =
@@ -3301,6 +3355,7 @@ export class SqlSessionStore implements SessionStore {
 				// A session with fork segments links its entries itself, behind them in the same batch (see `forkLinks`).
 				// Its appends go through a transaction, never the append function, which writes no link.
 				writtenRow = forked ? undefined : summary.row;
+				writtenState = forked ? undefined : summary.state;
 				const links = forked
 					? entries.map((_, index) => this.forkLinks().entry(sessionId, previous.last_seq + index + 1))
 					: [];
@@ -3314,23 +3369,53 @@ export class SqlSessionStore implements SessionStore {
 				return { lastSeq, epoch: summary.epoch, ...repairedWriteResult(prepared) };
 			},
 			this.sessionWrite(sessionId, leading),
-		);
+		).catch((error: unknown) => {
+			// Nothing is known of the row a failed write left: the next append reads it.
+			this.forgetWritten(sessionId);
+			throw error;
+		});
 		this.noteWritten(sessionId, appended.epoch, written);
-		this.rememberWritten(sessionId, writtenRow);
+		this.rememberWritten(sessionId, writtenRow, writtenState);
 		const { epoch: _epoch, ...result } = appended;
 		return result;
 	}
 
 	/**
 	 * Remembers `row`, the session's row a committed write of this store left, for the next append to plan from, where
-	 * appends go through the append function; forgets the session's row when `row` is undefined. At most
-	 * {@link WRITTEN_ROWS} sessions are remembered, the latest written.
+	 * appends go through the append function, and `state`, the summary state it stores, for the next append to read
+	 * rather than the database (#7111); forgets both when `row` is undefined. At most {@link WRITTEN_ROWS} sessions are
+	 * remembered, the latest written, and states of at most {@link WRITTEN_STATE_BYTES} bytes together.
 	 */
-	private rememberWritten(sessionId: string, row: WrittenRow | undefined): void {
-		this.writtenRows.delete(sessionId);
-		if (row === undefined || this.appendFunction === undefined) return;
+	private rememberWritten(sessionId: string, row: WrittenRow | undefined, state?: StoredSummaryState): void {
+		this.forgetWritten(sessionId);
+		if (row === undefined) return;
+		if (state !== undefined) {
+			const bytes = Buffer.byteLength(row.summary_state, "utf8");
+			const tail = typeof state.epoch === "string" ? `,"epoch":${JSON.stringify(state.epoch)}}` : undefined;
+			// Only a state whose generation ends its text can be told apart from a rewrite that starts another one.
+			if (bytes <= WRITTEN_STATE_BYTES && tail !== undefined && row.summary_state.endsWith(tail)) {
+				this.writtenStates.set(sessionId, { revision: row.revision, lastSeq: row.last_seq, bytes, tail, state });
+				this.writtenStateBytes += bytes;
+				while (this.writtenStateBytes > WRITTEN_STATE_BYTES || this.writtenStates.size > WRITTEN_ROWS)
+					this.forgetWrittenState(this.writtenStates.keys().next().value!);
+			}
+		}
+		if (this.appendFunction === undefined) return;
 		this.writtenRows.set(sessionId, row);
 		while (this.writtenRows.size > WRITTEN_ROWS) this.writtenRows.delete(this.writtenRows.keys().next().value!);
+	}
+
+	/** Forgets the row and the summary state this store's last write of `sessionId` left. */
+	private forgetWritten(sessionId: string): void {
+		this.writtenRows.delete(sessionId);
+		this.forgetWrittenState(sessionId);
+	}
+
+	private forgetWrittenState(sessionId: string): void {
+		const state = this.writtenStates.get(sessionId);
+		if (state === undefined) return;
+		this.writtenStates.delete(sessionId);
+		this.writtenStateBytes -= state.bytes;
 	}
 
 	/**
@@ -3353,7 +3438,12 @@ export class SqlSessionStore implements SessionStore {
 		const previous = this.writtenRows.get(sessionId);
 		if (fn === undefined || autocommit === undefined || previous === undefined) return undefined;
 		if (previous.last_seq !== options.expectSeq) return undefined;
-		const state = JSON.parse(previous.summary_state) as StoredSummaryState;
+		const remembered = this.writtenStates.get(sessionId);
+		// The function checks the stored row against `previous` before it writes, so the state it was written from will do.
+		const state =
+			remembered?.revision === previous.revision && remembered.lastSeq === previous.last_seq
+				? remembered.state
+				: (JSON.parse(previous.summary_state) as StoredSummaryState);
 		if (options.epoch !== undefined && state.epoch !== options.epoch) return undefined;
 		const window = windowIndex(state, previous.last_seq);
 		// An entry whose resume fold looks up an earlier entry's seq reads in the append's transaction.
@@ -3431,8 +3521,8 @@ export class SqlSessionStore implements SessionStore {
 				this.noteWritten(sessionId, summary.epoch, written);
 				if (parents !== undefined && lastSeq <= WRITTEN_PARENT_POSITIONS) {
 					for (const { entry, seq } of written) parents.note(entry, seq);
-					this.rememberWritten(sessionId, { ...summary.row, parents });
-				} else this.rememberWritten(sessionId, summary.row);
+					this.rememberWritten(sessionId, { ...summary.row, parents }, summary.state);
+				} else this.rememberWritten(sessionId, summary.row, summary.state);
 				return { lastSeq };
 			case "version":
 				assertStorageSchemaVersion(
@@ -3448,7 +3538,7 @@ export class SqlSessionStore implements SessionStore {
 				throw new SessionConflictError(sessionId, options.expectSeq, Number(answer.detail));
 		}
 		// The stored row is not the one planned from: another writer, or a refresh of its resume index, wrote it since.
-		this.writtenRows.delete(sessionId);
+		this.forgetWritten(sessionId);
 		return undefined;
 	}
 
@@ -3574,7 +3664,7 @@ $grant$`);
 	): Promise<SessionWriteResult> {
 		this.assertOpen();
 		validateSessionText("sessionId", sessionId);
-		this.writtenRows.delete(sessionId);
+		this.forgetWritten(sessionId);
 		let released: readonly string[] = [];
 		let entriesWritten: WrittenEntry[] = [];
 		const pinReads = this.sharedHistorySeen
@@ -3656,7 +3746,7 @@ $grant$`);
 	): Promise<SessionWriteResult> {
 		this.assertOpen();
 		validateSessionHeader(header);
-		this.writtenRows.delete(header.id);
+		this.forgetWritten(header.id);
 		return this.transaction(
 			async (tx) => {
 				const { row, state } = await this.forWrite(tx, header.id, options, true);
@@ -3853,7 +3943,7 @@ $grant$`);
 	private async writeDelete(sessionId: string): Promise<void> {
 		this.assertOpen();
 		validateSessionText("sessionId", sessionId);
-		this.writtenRows.delete(sessionId);
+		this.forgetWritten(sessionId);
 		let released: readonly string[] = [];
 		// Where this store has seen shared history, the session's fork history is read with the transaction's start.
 		// Otherwise lock the session's row for update on concurrent backends so a concurrent fork of it waits until
@@ -5172,7 +5262,7 @@ $grant$`);
 		this.cacheResumeIndex(sessionId, row.revision, index);
 		// The summary state changed without a new revision: its generation and planned append row are read again.
 		this.generations.delete(sessionId);
-		this.writtenRows.delete(sessionId);
+		this.forgetWritten(sessionId);
 		return true;
 	}
 
@@ -6137,7 +6227,7 @@ $grant$`);
 
 	private invalidateSweptSessionCaches(sessionIds: readonly string[]): void {
 		for (const id of sessionIds) {
-			this.writtenRows.delete(id);
+			this.forgetWritten(id);
 			this.generations.delete(id);
 			this.resumeIndexes.delete(id);
 			if (this.lastForkCut?.sessionId === id) this.lastForkCut = undefined;
@@ -7309,6 +7399,7 @@ $grant$`);
 		includeSummaryState: true,
 		forked?: boolean,
 		leading?: SqliteStatement,
+		written?: WrittenState,
 	): Promise<{ readonly row: SummaryStateRow; readonly state: StoredSummaryState }>;
 	private forWrite(
 		tx: SqliteExecutor,
@@ -7323,12 +7414,26 @@ $grant$`);
 		includeSummaryState = false,
 		forked = false,
 		leading?: SqliteStatement,
+		written?: WrittenState,
 	): Promise<{ readonly row: HeaderRow; readonly state?: StoredSummaryState }> {
 		const read = leading ?? this.headRead(sessionId, options, includeSummaryState, forked);
 		const row = await tx.get<HeaderRow>(read.sql, ...read.params);
 		if (!row) throw new SessionNotFoundError(sessionId);
+		let stored: unknown = row.summary_state;
+		// The read left the state out: it is the one `written` holds, unless the row says otherwise after all.
+		if (stored === null && !(written !== undefined && isWrittenState(row, written)))
+			stored = (
+				await tx.get<SqliteRow & { summary_state: string }>(
+					`SELECT summary_state FROM ${this.tables.sessions} WHERE id = ?`,
+					sessionId,
+				)
+			)?.summary_state;
 		const state =
-			row.summary_state === undefined ? undefined : (JSON.parse(String(row.summary_state)) as StoredSummaryState);
+			stored === undefined
+				? undefined
+				: stored === null
+					? written!.state
+					: (JSON.parse(String(stored)) as StoredSummaryState);
 		if (row.last_seq !== options.expectSeq || (options.epoch !== undefined && state?.epoch !== options.epoch)) {
 			throw new SessionConflictError(sessionId, options.expectSeq, row.last_seq);
 		}
@@ -7337,7 +7442,9 @@ $grant$`);
 
 	/**
 	 * The read of the session's row that `forWrite` checks a write against; with `forked`, once this store has seen
-	 * shared history, it also reads whether the session has fork segments (#6560).
+	 * shared history, it also reads whether the session has fork segments (#6560). With `written`, the state a write of
+	 * this store left, it reads the summary state only where the row's revision, last seq or state length differ from
+	 * that write's (#7111): a long session's state is megabytes, which every append would otherwise read and parse.
 	 */
 	private headRead(
 		sessionId: string,
@@ -7345,11 +7452,33 @@ $grant$`);
 		includeSummaryState: boolean,
 		forked = false,
 		facts?: SqliteStatement,
+		written?: WrittenState,
 	): SqliteStatement {
+		const withState = includeSummaryState || options.epoch !== undefined;
+		const bytes = this.entryByteLength("summary_state");
+		// The stored state ends as the written one did, with its generation as the object's last member (see
+		// `WrittenState.tail`): an in-place rewrite that starts a new generation can keep the revision, the seq and the length.
+		const tail =
+			written === undefined
+				? ""
+				: this.dialect.name === "sqlite"
+					? ` AND substr(CAST(summary_state AS BLOB), -${written.tail.length}) = CAST(? AS BLOB)`
+					: ` AND right(summary_state, ${written.tail.length}) = ?`;
+		const state = !withState
+			? ""
+			: written === undefined
+				? ", summary_state"
+				: `, revision, ${bytes} AS state_bytes, CASE WHEN revision = ? AND last_seq = ? AND ${bytes} = ?${tail} THEN NULL ELSE summary_state END AS summary_state`;
 		return {
-			sql: `SELECT header_json, last_seq${includeSummaryState || options.epoch !== undefined ? ", summary_state" : ""}${forked ? this.outsideForkedColumn("id") : ""}${facts === undefined ? "" : `, (${facts.sql}) AS parent_facts`}
+			sql: `SELECT header_json, last_seq${state}${forked ? this.outsideForkedColumn("id") : ""}${facts === undefined ? "" : `, (${facts.sql}) AS parent_facts`}
 			 FROM ${this.tables.sessions} WHERE id = ?`,
-			params: [...(facts?.params ?? []), sessionId],
+			params: [
+				...(withState && written !== undefined
+					? [written.revision, written.lastSeq, written.bytes, written.tail]
+					: []),
+				...(facts?.params ?? []),
+				sessionId,
+			],
 		};
 	}
 
@@ -7556,6 +7685,8 @@ $grant$`);
 		readonly texts: readonly SessionSummaryText[];
 		readonly epoch: string;
 		readonly row: WrittenRow;
+		/** The summary state `row` stores, as an object. */
+		readonly state: StoredSummaryState;
 	} {
 		const { header, lastSeq } = snapshot;
 		const { state: listed, texts } = applySessionSummaryEntries(previous, snapshot.entries);
@@ -7608,7 +7739,7 @@ $grant$`);
 			row.summary_state,
 			row.revision,
 		];
-		return { statement: { sql, params }, texts, epoch, row };
+		return { statement: { sql, params }, texts, epoch, row, state };
 	}
 
 	/**

@@ -884,6 +884,11 @@ export interface SnapshotSdkOptions {
 	readonly baseCredential?: SnapshotCredential | SnapshotCredentialProvider;
 	/** Client-side encryption of stored snapshot data, with the key given as bytes, a key file or the environment. */
 	readonly encryption?: SnapshotEncryptionOptions;
+	/**
+	 * Client-side encryption of the base store (`baseStorage`) with a key of its own, as bytes or a key file; without
+	 * it the base store uses `encryption`. Not read from settings files or the environment.
+	 */
+	readonly baseEncryption?: SnapshotEncryptionOptions;
 	readonly azure?: AzureSnapshotStorageOptions;
 	readonly s3?: S3SnapshotStorageOptions;
 	readonly gcs?: GcsSnapshotStorageOptions;
@@ -1004,7 +1009,7 @@ export interface RestoreSnapshotOptions {
 	readonly expectBase?: ExpectedSnapshotBase;
 }
 
-export interface ListSnapshotGenerationsOptions {
+export interface ListSnapshotsOptions {
 	readonly cwd?: string;
 	/** The chain to use; takes precedence over `snapshots.chain`. */
 	readonly chain?: string;
@@ -1014,12 +1019,29 @@ export interface ListSnapshotGenerationsOptions {
 	readonly signal?: AbortSignal;
 }
 
-export interface RollbackSnapshotOptions {
+/**
+ * The generation a rollback goes to: exactly one of `generation` or `snapshotId`, as a fork names its source. Both or
+ * neither, or a value of the wrong type, is refused with `invalid-setting` before anything else runs.
+ */
+export type SnapshotRollbackTarget =
+	| {
+			/** The generation on the chain to roll back (or forward) to. */
+			readonly generation: number;
+			readonly snapshotId?: never;
+	  }
+	| {
+			/** The snapshot ID on the chain to roll back (or forward) to. */
+			readonly snapshotId: string;
+			readonly generation?: never;
+	  };
+
+export type RollbackSnapshotOptions = RollbackSnapshotBaseOptions & SnapshotRollbackTarget;
+
+/** The options of {@link RollbackSnapshotOptions} other than its target. */
+export interface RollbackSnapshotBaseOptions {
 	readonly cwd: string;
 	/** The chain to use; takes precedence over `snapshots.chain`. */
 	readonly chain?: string;
-	/** Target generation number or snapshotId on this chain to roll back (or forward) to. */
-	readonly to: number | string;
 	readonly into?: string;
 	readonly imagePath?: string;
 	readonly expect?: unknown;

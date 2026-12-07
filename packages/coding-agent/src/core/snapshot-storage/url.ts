@@ -21,6 +21,7 @@
 
 import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isWindowsChangedOrReservedName } from "../../utils/windows-file-names.js";
 import {
 	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
 	SnapshotConfigError,
@@ -111,8 +112,6 @@ const URL_PARTS = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/?#]*)([^?#]*)(?:\?([^#]*))
 const BACKSLASH_OR_CONTROL = /[\\\p{Cc}]/u;
 const CONTROL_CHARACTER = /\p{Cc}/u;
 const WINDOWS_DRIVE = /^[A-Za-z]:$/u;
-const WINDOWS_RESERVED_CHARACTER = /[<>:"|?*]/u;
-const WINDOWS_DEVICE_STEM = /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)$/iu;
 
 function invalidUrl(
 	source: SnapshotConfigSource,
@@ -273,21 +272,10 @@ function validateAzureAccountName(account: string, source: SnapshotConfigSource,
 	return account;
 }
 
-/** Windows opens a device for its name before the first "." or ":", ignoring trailing spaces (`nul .txt`, `CONIN$`). */
-function isWindowsDeviceName(segment: string): boolean {
-	const stem = segment.split(/[.:]/u, 1)[0]!.replace(/ +$/u, "");
-	return WINDOWS_DEVICE_STEM.test(stem);
-}
-
 function assertWindowsFolderNames(segments: readonly string[], source: SnapshotConfigSource, field: string): void {
 	for (const [index, segment] of segments.entries()) {
 		if (index === 0 && WINDOWS_DRIVE.test(segment)) continue;
-		if (
-			WINDOWS_RESERVED_CHARACTER.test(segment) ||
-			segment.endsWith(".") ||
-			segment.endsWith(" ") ||
-			isWindowsDeviceName(segment)
-		) {
+		if (isWindowsChangedOrReservedName(segment)) {
 			invalidUrl(
 				source,
 				field,
@@ -358,6 +346,22 @@ function parseLocalStorageUrl(
 		);
 	}
 	return { storageType: "local", rootDir, canonicalUrl: localCanonicalUrl(rootDir) };
+}
+
+/**
+ * Where a store's objects are, the same for every URL spelling of one store: an Azure container and prefix on one
+ * endpoint (`az://`, `abfss://` and `https://` alike), a bucket and prefix, or a local folder.
+ */
+export function snapshotStoreLocation(parsed: ParsedSnapshotStorageUrl): string {
+	switch (parsed.storageType) {
+		case "azure":
+			return `azure\0${parsed.endpoint}\0${parsed.container}\0${parsed.prefix}`;
+		case "s3":
+		case "gcs":
+			return `${parsed.storageType}\0${parsed.bucket}\0${parsed.prefix}`;
+		case "local":
+			return parsed.canonicalUrl;
+	}
 }
 
 /**

@@ -385,7 +385,7 @@ describe("RPC rollback_snapshot and fork_snapshot use the session's snapshot set
 	test("rollback reads the command's chain, then set_snapshots' chain, then the SDK's chain, then the session id", async () => {
 		const ws = newWorkspace("atomic-rpc-rollback-chain-");
 		const bySession = await rpcSession(ws, { on: true, storage: ws.storageUrl } as SnapshotSdkOptions);
-		const sessionChain = await send(bySession.rpc, { type: "rollback_snapshot", to: 1 });
+		const sessionChain = await send(bySession.rpc, { type: "rollback_snapshot", generation: 1 });
 		assert.deepEqual(
 			[sessionChain.success, sessionChain.command, sessionChain.error, sessionChain.errorDetails],
 			[
@@ -401,11 +401,11 @@ describe("RPC rollback_snapshot and fork_snapshot use the session's snapshot set
 			storage: ws.storageUrl,
 			chain: "sdk-chain",
 		} as SnapshotSdkOptions);
-		assert.equal((await send(rpc, { type: "rollback_snapshot", to: 1 })).error, noGenerationOne("sdk-chain"));
+		assert.equal((await send(rpc, { type: "rollback_snapshot", generation: 1 })).error, noGenerationOne("sdk-chain"));
 		assert.equal((await send(rpc, { type: "set_snapshots", chain: "rpc-chain" })).success, true);
-		assert.equal((await send(rpc, { type: "rollback_snapshot", to: 1 })).error, noGenerationOne("rpc-chain"));
+		assert.equal((await send(rpc, { type: "rollback_snapshot", generation: 1 })).error, noGenerationOne("rpc-chain"));
 		assert.equal(
-			(await send(rpc, { type: "rollback_snapshot", to: 1, chain: "asked-chain" })).error,
+			(await send(rpc, { type: "rollback_snapshot", generation: 1, chain: "asked-chain" })).error,
 			noGenerationOne("asked-chain"),
 		);
 	});
@@ -415,7 +415,7 @@ describe("RPC rollback_snapshot and fork_snapshot use the session's snapshot set
 		const { rpc } = await rpcSession(ws, { on: true } as SnapshotSdkOptions);
 		assert.equal((await send(rpc, { type: "set_snapshots", storage: ws.storageUrl })).success, true);
 		assert.equal(
-			(await send(rpc, { type: "rollback_snapshot", to: 1, chain: "empty-chain" })).error,
+			(await send(rpc, { type: "rollback_snapshot", generation: 1, chain: "empty-chain" })).error,
 			noGenerationOne("empty-chain"),
 		);
 		const fork = await send(rpc, { type: "fork_snapshot", fromChain: "empty-chain" });

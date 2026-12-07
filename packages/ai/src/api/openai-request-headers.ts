@@ -9,6 +9,11 @@ export function isOpenAITracingEndpoint(baseUrl: string): boolean {
 	return URL.parse(baseUrl)?.origin === "https://api.openai.com";
 }
 
+/** Whether each request to `model` carries an Idempotency-Key header. */
+export function sendsIdempotencyKey(model: Model<"openai-completions" | "openai-responses">): boolean {
+	return model.compat?.sendIdempotencyKey === true;
+}
+
 /** Attach request identity to the serialized HTTP attempt without changing session affinity. */
 export function openAIRequestFetch(
 	model: Model<"openai-completions" | "openai-responses">,
@@ -22,8 +27,7 @@ export function openAIRequestFetch(
 		!Object.keys(explicitHeaders).some((name) => name.toLowerCase() === CLIENT_REQUEST_ID);
 	const tracesInBody =
 		model.api === "openai-completions" && (model.provider === "zai" || model.provider === "zai-coding-cn");
-	const idempotencySeed =
-		model.compat?.sendIdempotencyKey === true ? (logicalRequestId ?? crypto.randomUUID()) : undefined;
+	const idempotencySeed = sendsIdempotencyKey(model) ? (logicalRequestId ?? crypto.randomUUID()) : undefined;
 	if (!tracesRequests && !tracesInBody && idempotencySeed === undefined) return send;
 
 	return Object.assign((input: Parameters<typeof send>[0], init?: RequestInit) => {

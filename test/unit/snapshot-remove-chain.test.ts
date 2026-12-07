@@ -16,7 +16,7 @@ import {
 	forkSnapshot,
 	initSnapshotWorktree,
 	isSnapshotError,
-	listSnapshotGenerations,
+	listSnapshots,
 	removeSnapshotChain,
 	resolveWorktreeStateDir,
 	restoreSnapshot,
@@ -85,7 +85,7 @@ describe("removing a chain", () => {
 		// Generation 2's block 5 is named by no other chain; generation 1's objects are shared with the fork.
 		assert.ok(report.reclaimableBytes > 0, `reclaimable ${report.reclaimableBytes}`);
 		assert.match(report.collectCommand, /^atomic snapshots collect --storage file:\/\//u);
-		const listed = await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common });
+		const listed = await listSnapshots({ cwd: env.outside, chain: SOURCE, ...env.common });
 		assert.equal(listed.head?.generation, 2);
 	});
 
@@ -93,10 +93,7 @@ describe("removing a chain", () => {
 		const env = await twoChains();
 		const report = await removeSnapshotChain({ chain: SOURCE, cwd: env.outside, ...env.common });
 		assert.equal(report.removed, true);
-		assert.deepEqual(
-			(await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common })).generations,
-			[],
-		);
+		assert.deepEqual((await listSnapshots({ cwd: env.outside, chain: SOURCE, ...env.common })).generations, []);
 
 		const store = await openSnapshotObjectStore({ url: env.common.snapshots.storage as string });
 		try {
@@ -120,10 +117,7 @@ describe("removing a chain", () => {
 			removeSnapshotChain({ chain: SOURCE, cwd: env.mountA, ...env.common }),
 			(error) => isSnapshotError(error) && error.code === "busy" && /again with --force/u.test(error.message),
 		);
-		assert.equal(
-			(await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation,
-			2,
-		);
+		assert.equal((await listSnapshots({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation, 2);
 
 		const report = await removeSnapshotChain({ chain: SOURCE, cwd: env.mountA, force: true, ...env.common });
 		assert.equal(report.worktreeChain, "yes");
@@ -131,7 +125,7 @@ describe("removing a chain", () => {
 		const next = await saveSnapshot({ cwd: env.mountA, chain: SOURCE, ...env.common });
 		if (!next.saved) throw next.error;
 		assert.equal(next.generation, 1);
-		const listed = await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common });
+		const listed = await listSnapshots({ cwd: env.outside, chain: SOURCE, ...env.common });
 		assert.deepEqual(
 			listed.generations.map((g) => g.generation),
 			[1],
@@ -212,10 +206,7 @@ describe("removing a chain", () => {
 				error.code === "busy" &&
 				/is the chain this worktree saves to/u.test(error.message),
 		);
-		assert.equal(
-			(await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation,
-			2,
-		);
+		assert.equal((await listSnapshots({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation, 2);
 		const removed = await removeSnapshotChain({ chain: SOURCE, cwd: env.mountA, force: true, ...viaLink });
 		assert.equal(removed.worktreeChain, "yes");
 		writeImageBlock(env.imageA, BLOCK * 6, 0xa3);
@@ -254,10 +245,7 @@ describe("removing a chain", () => {
 				/is the chain this worktree saves to/u.test(error.message),
 		);
 		vi.restoreAllMocks();
-		assert.equal(
-			(await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation,
-			2,
-		);
+		assert.equal((await listSnapshots({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation, 2);
 	});
 
 	test("a marker whose storage URL can't be read is unknown even when this chain lists its generation, and is left as it is", async () => {
@@ -460,10 +448,7 @@ describe("removing a chain", () => {
 			(error) => error === reason,
 		);
 		vi.restoreAllMocks();
-		assert.equal(
-			(await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation,
-			2,
-		);
+		assert.equal((await listSnapshots({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation, 2);
 		for (const key of before.manifestKeys)
 			assert.equal(existsSync(join(env.sandbox.storeDir, ...key.split("/"))), true);
 	});
@@ -489,10 +474,7 @@ describe("removing a chain", () => {
 				error.code === "chain-conflict" &&
 				/wasn't there when it was shown/u.test(error.message),
 		);
-		assert.equal(
-			(await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation,
-			2,
-		);
+		assert.equal((await listSnapshots({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation, 2);
 	});
 
 	test("a save that lands after the head was read makes the removal fail and keeps the chain", async () => {
@@ -518,10 +500,7 @@ describe("removing a chain", () => {
 				isSnapshotError(error) && error.code === "chain-conflict" && /nothing was removed/u.test(error.message),
 		);
 		vi.restoreAllMocks();
-		assert.equal(
-			(await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation,
-			2,
-		);
+		assert.equal((await listSnapshots({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation, 2);
 	});
 });
 
@@ -547,7 +526,7 @@ describe("atomic snapshots remove", () => {
 	};
 
 	const headOf = async (env: Awaited<ReturnType<typeof twoChains>>) =>
-		(await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation;
+		(await listSnapshots({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation;
 
 	test("a stop at the question removes nothing and exits with the stop's code, even when the answer was yes", async () => {
 		const env = await twoChains();
@@ -642,10 +621,7 @@ describe("atomic snapshots remove", () => {
 		});
 		assert.equal(moved.code, 1);
 		assert.match(moved.stderr, /is at generation 3, not the generation 2 shown before; nothing was removed/u);
-		assert.equal(
-			(await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation,
-			3,
-		);
+		assert.equal((await listSnapshots({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation, 3);
 	});
 
 	test("typing n at the question removes nothing and exits 1; only y or yes removes", async () => {
@@ -673,10 +649,7 @@ describe("atomic snapshots remove", () => {
 		});
 		assert.equal(declined.code, 1);
 		assert.match(declined.stdout, /Nothing was removed\.$/u);
-		assert.equal(
-			(await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation,
-			2,
-		);
+		assert.equal((await listSnapshots({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation, 2);
 	});
 
 	test("Ctrl+C at the terminal question closes it as a no and calls back to stop as SIGINT does", async () => {

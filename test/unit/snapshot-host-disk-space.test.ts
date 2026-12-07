@@ -17,7 +17,7 @@ import {
 	forkSnapshot,
 	initSnapshotWorktree,
 	isSnapshotError,
-	listSnapshotGenerations,
+	listSnapshots,
 	resolveWorktreeStateDir,
 	restoreSnapshot,
 	saveSnapshot,
@@ -123,7 +123,7 @@ describe("a worktree image only goes where its disk can hold it at full size", (
 			(error) => assertNoRoomError(error, 0),
 		);
 		disk.freeBytes = undefined;
-		const copy = await listSnapshotGenerations({ cwd: env.mountA, chain: "copy", ...env.common });
+		const copy = await listSnapshots({ cwd: env.mountA, chain: "copy", ...env.common });
 		assert.equal(copy.head, undefined, "a refused fork leaves no chain behind");
 	});
 
@@ -276,7 +276,7 @@ describe("a save publishes only an image copy whose file system passed the contr
 				: typeof copy?.fd === "number",
 			`the checkpoint's read-only copy is what gets checked: ${JSON.stringify(copy)}`,
 		);
-		const generations = await listSnapshotGenerations({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		const generations = await listSnapshots({ cwd: env.mountA, chain: CHAIN, ...env.common });
 		assert.equal(generations.head?.generation, env.gen1.generation, "no generation was published");
 	});
 });
