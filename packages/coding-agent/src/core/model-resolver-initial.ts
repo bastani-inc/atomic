@@ -3,6 +3,7 @@ import { normalizeProviderId } from "@bastani/atomic-ai";
 import type { Api, Model } from "@bastani/atomic-ai/compat";
 import chalk from "chalk";
 import { APP_NAME } from "../config.js";
+import { accountModelListProblems, withoutGuessedModels } from "./account-model-list.ts";
 import { normalizeProviderKeys } from "./azure-provider-compat.js";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
 import { formatModelLabel } from "./model-label.ts";
@@ -29,6 +30,15 @@ export function uncachedCopilotModelHint(
 	if (provider !== "github-copilot" || modelRuntime.getModel(provider, modelId)) return undefined;
 	if (!modelRuntime.hasConfiguredAuth(provider)) return undefined;
 	return `it is not in the cached GitHub Copilot model list; run "${APP_NAME} update --models" to refresh it`;
+}
+
+/**
+ * The available models Atomic may pick by itself: not the built-in models of a provider whose account model list it
+ * couldn't fetch (see `withoutGuessedModels`). A ModelRuntime-shaped object of an SDK caller offers them all.
+ */
+function pickableModels(modelRuntime: ModelRuntime): Model<Api>[] {
+	const available = modelRuntime.getAvailableSnapshot();
+	return [...(modelRuntime[withoutGuessedModels]?.(available) ?? available)];
 }
 
 async function buildConfiguredProviderFallbackModel(
@@ -158,7 +168,9 @@ export async function findInitialModel(options: {
 		}
 	}
 
-	const availableModels = await [...modelRuntime.getAvailableSnapshot()];
+	// A model picked here is one the account offers: not a built-in model of a provider whose account model list Atomic
+	// couldn't save (unavailable) or fetch (left out of the pick). Without one, say why instead of how to sign in.
+	const availableModels = pickableModels(modelRuntime);
 	if (availableModels.length > 0) {
 		return {
 			model: findPreferredAvailableModel(availableModels),
@@ -167,10 +179,11 @@ export async function findInitialModel(options: {
 		};
 	}
 
+	const [unlisted] = modelRuntime[accountModelListProblems]?.() ?? [];
 	return {
 		model: undefined,
 		thinkingLevel: DEFAULT_THINKING_LEVEL,
-		fallbackMessage: undefined,
+		fallbackMessage: unlisted?.error.message,
 	};
 }
 
@@ -216,7 +229,7 @@ export async function restoreModelFromSession(
 		};
 	}
 
-	const availableModels = await [...modelRuntime.getAvailableSnapshot()];
+	const availableModels = pickableModels(modelRuntime);
 	const fallbackModel = findPreferredAvailableModel(availableModels);
 	if (fallbackModel) {
 		if (shouldPrintMessages) {
@@ -229,5 +242,9 @@ export async function restoreModelFromSession(
 		};
 	}
 
-	return { model: undefined, fallbackMessage: undefined };
+	const [unlisted] = modelRuntime[accountModelListProblems]?.() ?? [];
+	return {
+		model: undefined,
+		fallbackMessage: unlisted && `Could not restore model ${savedLabel} (${reason}). ${unlisted.error.message}`,
+	};
 }

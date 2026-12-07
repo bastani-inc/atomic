@@ -5,6 +5,7 @@
 import type { Api, Model } from "@bastani/atomic-ai/compat";
 import { fuzzyFilter } from "@bastani/atomic-tui";
 import chalk from "chalk";
+import { accountModelListProblems } from "../core/account-model-list.ts";
 import { formatNoModelsAvailableMessage } from "../core/auth-guidance.ts";
 import { formatModelLabel, MODEL_LABEL_FIELD_SEPARATOR } from "../core/model-label.ts";
 import type { ModelRuntime } from "../core/model-runtime.js";
@@ -32,11 +33,14 @@ export async function listModels(
 	if (catalogWarning) {
 		console.error(chalk.yellow(`Warning: ${catalogWarning}`));
 	}
+	const unreadableLists = (modelRuntime[accountModelListProblems]?.() ?? []).filter((problem) => problem.local);
+	for (const { error } of unreadableLists) console.error(chalk.yellow(`Warning: ${error.message}`));
 
 	const models = modelRuntime.getAvailableSnapshot();
 
 	if (models.length === 0) {
-		console.log(formatNoModelsAvailableMessage());
+		// The warnings above already say why a provider lists no models and what to change.
+		if (unreadableLists.length === 0) console.log(formatNoModelsAvailableMessage());
 		return;
 	}
 

@@ -1,6 +1,7 @@
 import type { AgentMessage } from "@bastani/atomic-agent-core";
 import type { ImageContent, TextContent } from "@bastani/atomic-ai/compat";
 import { processImage } from "../utils/image-process.ts";
+import { accountModelListError, accountModelListProblems } from "./account-model-list.ts";
 import { AgentSessionBusyError } from "./agent-session-busy-error.ts";
 import { holdsTurnsForDetachedResults } from "./agent-session-detached-tools.ts";
 import {
@@ -60,6 +61,7 @@ import { runLegacySweepAfterFirstPrompt } from "./snapshots/legacy-sweep-schedul
 import { prepareSessionMemoryGuideline } from "./system-prompt.ts";
 import { ToolDetachmentError } from "./tool-detachment-errors.ts";
 import { holdToolAbortGraceWhenObserved } from "./tools/tool-abort-grace.ts";
+import { isUnknownModel } from "./unknown-model.ts";
 import { noteUserMessageOrigin } from "./user-message-origin.js";
 
 const customPreparations = new WeakMap<AgentSession, Promise<void>>();
@@ -598,7 +600,7 @@ async function promptInternal(this: AgentSession, text: string, options?: Prompt
 
 		// Validate model
 		if (!this.model) {
-			throw new Error(formatNoModelSelectedMessage());
+			throw this._modelRuntime[accountModelListProblems]?.()[0]?.error ?? new Error(formatNoModelSelectedMessage());
 		}
 
 		// Defensive guard: a model that never resolved to a real provider
@@ -610,6 +612,13 @@ async function promptInternal(this: AgentSession, text: string, options?: Prompt
 		if (typeof resolvedProvider !== "string" || resolvedProvider.length === 0) {
 			throw new Error(formatUnresolvedModelMessage(this.model));
 		}
+		// A session starts on the unknown model when Atomic picked none, as when it left out the built-in models of a
+		// provider whose account model list it couldn't save or fetch: that error says why and what to do. A built-in model
+		// of a list Atomic couldn't save is only a guess at what the account offers, so no turn runs on it.
+		const unlisted = isUnknownModel(this.model)
+			? this._modelRuntime[accountModelListProblems]?.()[0]?.error
+			: this._modelRuntime[accountModelListError]?.(resolvedProvider, this.model.id);
+		if (unlisted) throw unlisted;
 
 		if (!this._modelRuntime.hasConfiguredAuth(this.model.provider)) {
 			// A failed credential-store load (for example auth.json briefly locked

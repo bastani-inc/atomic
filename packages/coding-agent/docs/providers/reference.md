@@ -83,3 +83,7 @@ The following SDK helpers inspect, classify, and serialize these errors (exporte
 - `isGitHubCopilotError()` / `isRetryableGitHubCopilotError()` / `isGitHubCopilot*Error()`: Checks whether an error matches the base class, is retryable, or matches a specific subclass. Returns `true` if the error matches; `false` otherwise.
 - `GITHUB_COPILOT_ERROR_DIAGNOSTIC` (from `@bastani/atomic` and `@bastani/atomic-ai`) and `GITHUB_COPILOT_INFERRED_STOP_REASON_DIAGNOSTIC` (from `@bastani/atomic-ai`): Diagnostic entry type constants recorded on assistant messages.
 </Accordion>
+
+### Account model list errors
+
+When Atomic can't save a GitHub Copilot account's model list on this machine, `session.prompt()` rejects before the turn starts with an `Error` whose `code` is `account_model_list_unreadable`, and a direct `ModelRuntime` request for one of the provider's built-in models ends with `stopReason: "error"` and the same message. When Atomic can't fetch the list and no model was chosen, `session.prompt()` rejects with `code` `account_model_list_unfetched`. Each message names the cause and the fix; see [Troubleshooting](/models/choose-a-model#troubleshooting).

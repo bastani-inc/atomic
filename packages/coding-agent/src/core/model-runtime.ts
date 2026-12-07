@@ -23,6 +23,7 @@ import {
 	type CredentialInfo,
 	createModels,
 	type DeferredHandle,
+	getGitHubCopilotError,
 	type ImageApi,
 	type ImageModel,
 	type ImagesContext,
@@ -52,6 +53,16 @@ import { personalizeOpenRouterCatalog } from "@bastani/atomic-ai/providers/openr
 import { ENV_MODEL_CATALOG_URL, getAgentDir, getEnvValue } from "../config.js";
 import { operationSignal, raceWithAbortSignal } from "../utils/abort.js";
 import { normalizePath } from "../utils/paths.ts";
+import {
+	AccountModelListReadError,
+	accountModelListError,
+	accountModelListProblems,
+	accountModelListUnfetched,
+	accountModelListUnreadable,
+	readingAccountModelList,
+	refusedWithoutModelList,
+	withoutGuessedModels,
+} from "./account-model-list.ts";
 import { AuthStorage as DefaultAuthStorage } from "./auth-storage.ts";
 import { normalizeModelProvider } from "./azure-provider-compat.js";
 import { containsAuthConfig } from "./credential-screening.ts";
@@ -208,6 +219,15 @@ export class ModelRuntime implements Models {
 	private readonly modelNetworkEnabled: boolean;
 	#sessionDiscoveryEnabled = false;
 	#accountCatalog?: AccountCatalogObservation;
+	/**
+	 * The outcome of the newest network refresh, by the order refreshes started, of each provider whose account model
+	 * list decides its models: the failure when the list couldn't be fetched or saved.
+	 */
+	private readonly accountListReads = new Map<
+		string,
+		{ readonly started: number; readonly failure?: AccountModelListReadError }
+	>();
+	private accountListReadsStarted = 0;
 	private config: ModelConfig;
 	private snapshot: ModelRuntimeSnapshot = createEmptyModelRuntimeSnapshot();
 	private snapshotGeneration = 0;
@@ -273,6 +293,8 @@ export class ModelRuntime implements Models {
 				};
 			},
 			(provider) => this.credentials.peek(provider),
+			(model) => this[accountModelListError](model.provider, model.id),
+			(model, message) => this.explainRefusal(model, message),
 		);
 		this.rebuildProviders();
 	}
@@ -301,7 +323,9 @@ export class ModelRuntime implements Models {
 				);
 			}
 			const catalog = withRemoteCatalog(provider, catalogBaseUrl, builtinModelDataGeneratedAt);
-			return provider.id === "github-copilot" ? withDiscoveredModels(catalog, discoverGitHubCopilotModels) : catalog;
+			return provider.id === "github-copilot"
+				? withDiscoveredModels(catalog, readingAccountModelList(discoverGitHubCopilotModels))
+				: catalog;
 		});
 		const runtime = new ModelRuntime(
 			credentials,
@@ -697,10 +721,12 @@ export class ModelRuntime implements Models {
 		providerId?: string,
 		options?: AuthOperationOptions,
 	): Promise<readonly ModelTypeMap[TType][]> {
-		return this.models.getAvailableOfType(type, providerId, options);
+		return this.models
+			.getAvailableOfType(type, providerId, options)
+			.then((models) => this.withoutUnlistedModels(models));
 	}
 	getAllAvailable(providerId?: string, options?: AuthOperationOptions): Promise<readonly AnyModel[]> {
-		return this.models.getAllAvailable(providerId, options);
+		return this.models.getAllAvailable(providerId, options).then((models) => this.withoutUnlistedModels(models));
 	}
 
 	async checkAuth(providerId: string, options?: AuthOperationOptions): Promise<AuthCheck | undefined> {
@@ -712,7 +738,7 @@ export class ModelRuntime implements Models {
 			try {
 				const available = await this.models.getAvailable(providerId, options);
 				if (errorSeq === this.availabilityErrorSeq) this.availabilityError = undefined;
-				return available;
+				return this.withoutUnlistedModels(available);
 			} catch (error) {
 				if (errorSeq === this.availabilityErrorSeq && !options?.signal?.aborted)
 					this.availabilityError = error instanceof Error ? error.message : String(error);
@@ -720,10 +746,134 @@ export class ModelRuntime implements Models {
 			}
 		}
 		for (let attempt = 0; attempt < 3 && !(await this.queueAvailabilityRefresh(options?.signal)); attempt++);
-		return this.snapshot.available;
+		return this.getAvailableSnapshot();
 	}
 	getAvailableSnapshot(): readonly Model<Api>[] {
-		return this.snapshot.available;
+		return this.withoutUnlistedModels(this.snapshot.available);
+	}
+
+	/**
+	 * The failure of the newest network refresh of `providerId`'s account model list (GitHub Copilot's, or that of an
+	 * extension alias of it) while the credential holds no list saved before, or undefined. A later refresh that reads the
+	 * list, or a credential that holds one, clears it. A model the user defines in models.json (`modelId`) is their
+	 * explicit choice, which no account model list hides, so no failure applies to it.
+	 */
+	private accountListFailure(providerId: string, modelId?: string): AccountModelListReadError | undefined {
+		const failure = this.accountListReads.get(providerId)?.failure;
+		return failure && this.lacksSavedModelList(providerId) && !this.isConfiguredModel(providerId, modelId)
+			? failure
+			: undefined;
+	}
+
+	/**
+	 * Why a request for `modelId` of `providerId` must not be sent: Atomic couldn't save the account's model list on this
+	 * machine, so a built-in model is only a guess at what the account offers. A list it failed to fetch stops nothing
+	 * here (see {@link withoutGuessedModels}).
+	 */
+	[accountModelListError](providerId: string, modelId?: string): Error | undefined {
+		providerId = normalizeProviderId(providerId);
+		const failure = this.accountListFailure(providerId, modelId);
+		return failure?.local ? accountModelListUnreadable(providerId, failure) : undefined;
+	}
+
+	/** Each provider whose account model list Atomic couldn't save or fetch, with the error that says so: saving first. */
+	[accountModelListProblems](): readonly {
+		readonly provider: string;
+		readonly local: boolean;
+		readonly error: Error;
+	}[] {
+		return [...this.accountListReads.keys()]
+			.flatMap((provider) => {
+				const failure = this.accountListFailure(provider);
+				if (!failure) return [];
+				const error = failure.local
+					? accountModelListUnreadable(provider, failure)
+					: accountModelListUnfetched(provider, failure);
+				return [{ provider, local: failure.local, error }];
+			})
+			.sort((left, right) => Number(right.local) - Number(left.local));
+	}
+
+	/**
+	 * `models` without the built-in models of a provider whose account model list Atomic couldn't fetch: they stay
+	 * available to choose, but a model Atomic picks by itself must be one the account offers.
+	 */
+	[withoutGuessedModels]<TModel extends AnyModel>(models: readonly TModel[]): readonly TModel[] {
+		return this.withoutModels(models, (failure) => !failure.local);
+	}
+
+	/** A failed refused request for `model` that a list Atomic couldn't fetch may explain, with that said in its message. */
+	private explainRefusal(model: Model<Api>, message: AssistantMessage): AssistantMessage {
+		const failure = this.accountListFailure(normalizeProviderId(model.provider), model.id);
+		if (!failure || failure.local) return message;
+		const refusal = getGitHubCopilotError(message);
+		if (refusal?.code !== "model-unavailable") return message;
+		return { ...message, errorMessage: refusedWithoutModelList(model.provider, model.id, refusal.code, failure) };
+	}
+
+	private lacksSavedModelList(providerId: string): boolean {
+		const saved = (this.credentials.peek(providerId) as { availableModelIds?: unknown } | undefined)
+			?.availableModelIds;
+		return !Array.isArray(saved) || !saved.every((id) => typeof id === "string");
+	}
+
+	private isConfiguredModel(providerId: string, modelId: string | undefined): boolean {
+		return (
+			modelId !== undefined &&
+			this.config.getProvider(providerId)?.models?.some((model) => model.id === modelId) === true
+		);
+	}
+
+	/** `models` without the chat models of a provider whose account list failure `drops` selects, models.json's kept. */
+	private withoutModels<TModel extends AnyModel>(
+		models: readonly TModel[],
+		drops: (failure: AccountModelListReadError) => boolean,
+	): readonly TModel[] {
+		const dropped = new Set(
+			[...this.accountListReads.keys()].filter((providerId) => {
+				const failure = this.accountListFailure(providerId);
+				return failure !== undefined && drops(failure);
+			}),
+		);
+		return dropped.size === 0
+			? models
+			: models.filter(
+					(model) =>
+						!dropped.has(model.provider) ||
+						!isModelType(model, "chat") ||
+						this.isConfiguredModel(model.provider, model.id),
+				);
+	}
+
+	/** `models` without the built-in models {@link accountModelListError} stops. */
+	private withoutUnlistedModels<TModel extends AnyModel>(models: readonly TModel[]): readonly TModel[] {
+		return this.withoutModels(models, (failure) => failure.local);
+	}
+
+	/** Whether `providerId`'s chat models are the ones its account's model list names (see `filterModels`). */
+	private readsAccountModelList(providerId: string): boolean {
+		return providerId === "github-copilot" || this.extensionProviders.get(providerId)?.aliasOf === "github-copilot";
+	}
+
+	/**
+	 * Keep the outcome of a network refresh that started as the `started`-th for each list-reading provider it covered,
+	 * unless a refresh that started later already reported: a failure to read or save the account's list, or no failure.
+	 * Any other failure (of the catalog, or before the list was read), a superseded read, and a refresh its caller
+	 * aborted say nothing about the list.
+	 */
+	private recordAccountListReads(
+		started: number,
+		providerIds: readonly string[] | undefined,
+		result: ModelsRefreshResult,
+	): void {
+		if (result.aborted) return;
+		for (const providerId of providerIds ?? this.models.getProviders().map((provider) => provider.id)) {
+			if (!this.readsAccountModelList(providerId)) continue;
+			if ((this.accountListReads.get(providerId)?.started ?? 0) > started) continue;
+			const error = result.errors.get(providerId);
+			if (error && !(error instanceof AccountModelListReadError)) continue;
+			this.accountListReads.set(providerId, error ? { started, failure: error } : { started });
+		}
 	}
 	getError(): string | undefined {
 		const errors: string[] = [];
@@ -1541,11 +1691,13 @@ export class ModelRuntime implements Models {
 		)
 			observation.publishing = receipt;
 		let result: ModelsRefreshResult;
+		const listReadStarted = refreshOptions.allowNetwork ? ++this.accountListReadsStarted : undefined;
 		try {
 			result = await this.models.refresh(refreshOptions);
 		} finally {
 			if (observation && observation.publishing === receipt) observation.publishing = undefined;
 		}
+		if (listReadStarted !== undefined) this.recordAccountListReads(listReadStarted, refreshOptions.providers, result);
 		const errors = new Map(result.errors);
 		this.updateModelSnapshot();
 		if (options.providers) {

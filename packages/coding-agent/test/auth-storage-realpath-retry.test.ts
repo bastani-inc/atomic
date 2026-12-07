@@ -9,45 +9,44 @@ import { FileAuthStorageBackend } from "../src/core/auth-storage-backends.js";
 
 type RealpathOverride = (path: string, call: number) => string;
 
-const realpath = vi.hoisted(() => ({ override: undefined as RealpathOverride | undefined, calls: 0 }));
+const realpath = vi.hoisted(() => ({
+	override: undefined as RealpathOverride | undefined,
+	calls: 0,
+	/** The unmocked `realpathSync.native`, for overrides that resolve after all. */
+	os: undefined as ((path: string) => string) | undefined,
+}));
 const resolved = realpath;
 
-vi.mock("fs", async (importOriginal) => {
-	const actual = await importOriginal<typeof nodeFs>();
-	const realpathSync = Object.assign(
-		(path: nodeFs.PathLike) => {
-			realpath.calls += 1;
-			return realpath.override ? realpath.override(String(path), realpath.calls) : actual.realpathSync(path);
-		},
-		{ native: actual.realpathSync.native },
-	) as typeof actual.realpathSync;
-	// The asynchronous lock resolves with the callback form, which matches realpathSync's result on every platform.
-	const realpathCallback = Object.assign(
-		(path: nodeFs.PathLike, callback: (error: NodeJS.ErrnoException | null, resolvedPath?: string) => void) => {
-			realpath.calls += 1;
-			if (!realpath.override) return actual.realpath(path, callback);
-			let resolvedPath: string;
-			try {
-				resolvedPath = realpath.override(String(path), realpath.calls);
-			} catch (error) {
-				queueMicrotask(() => callback(error as NodeJS.ErrnoException));
-				return;
-			}
-			queueMicrotask(() => callback(null, resolvedPath));
-		},
-		{ native: actual.realpath.native },
-	) as typeof actual.realpath;
-	return { ...actual, realpathSync, realpath: realpathCallback };
+/** The auth backend resolves with the OS's own call (`realpathSync.native`, and `realpath` from fs/promises). */
+const withOverriddenRealpath = vi.hoisted(() => (actual: typeof import("node:fs")) => {
+	realpath.os = (path) => actual.realpathSync.native(path);
+	const native = ((path: import("node:fs").PathLike) => {
+		realpath.calls += 1;
+		return realpath.override ? realpath.override(String(path), realpath.calls) : actual.realpathSync.native(path);
+	}) as typeof actual.realpathSync.native;
+	const realpathSync = Object.assign((path: import("node:fs").PathLike) => actual.realpathSync(path), {
+		native,
+	}) as typeof actual.realpathSync;
+	return { ...actual, realpathSync, default: { ...actual, realpathSync } };
 });
 
-vi.mock("fs/promises", async (importOriginal) => {
-	const actual = await importOriginal<typeof import("node:fs/promises")>();
-	const realpath = (async (path: nodeFs.PathLike) => {
+vi.mock("fs", async (importOriginal) => withOverriddenRealpath(await importOriginal<typeof nodeFs>()));
+vi.mock("node:fs", async (importOriginal) => withOverriddenRealpath(await importOriginal<typeof nodeFs>()));
+
+const withOverriddenPromises = vi.hoisted(() => (actual: typeof import("node:fs/promises")) => {
+	const realpath = (async (path: import("node:fs").PathLike) => {
 		resolved.calls += 1;
 		return resolved.override ? resolved.override(String(path), resolved.calls) : actual.realpath(path);
 	}) as typeof actual.realpath;
 	return { ...actual, realpath, default: { ...actual, realpath } };
 });
+
+vi.mock("fs/promises", async (importOriginal) =>
+	withOverriddenPromises(await importOriginal<typeof import("node:fs/promises")>()),
+);
+vi.mock("node:fs/promises", async (importOriginal) =>
+	withOverriddenPromises(await importOriginal<typeof import("node:fs/promises")>()),
+);
 
 const RUNAWAY_CALLS = 50;
 
@@ -99,7 +98,7 @@ describe("resolving the auth file's real path (pi #11655)", () => {
 	it("retries an ENOENT from realpath while the auth file still exists", () => {
 		realpath.override = (path, call) => {
 			if (call <= 2) throw errorWithCode("ENOENT");
-			return nodeFs.realpathSync.native(path);
+			return realpath.os!(path);
 		};
 
 		lockWithoutWriting();
@@ -126,8 +125,9 @@ describe("resolving the auth file's real path (pi #11655)", () => {
 	});
 
 	it("reports an ENOENT for a file that no longer exists without retrying", () => {
-		realpath.override = (path) => {
-			rmSync(path, { force: true });
+		// On Windows the backend resolves the file's folder first, so remove the file itself.
+		realpath.override = () => {
+			rmSync(authPath, { force: true });
 			throw errorWithCode("ENOENT");
 		};
 
@@ -155,7 +155,7 @@ describe("resolving the auth file's real path (pi #11655)", () => {
 	posixOnly("locks the resolved path exactly, so a synchronous lock is not resolved a second time", () => {
 		const aliasPath = join(directory, "alias.json");
 		symlinkSync(authPath, aliasPath);
-		realpath.override = (_path, call) => (call === 1 ? aliasPath : nodeFs.realpathSync.native(_path));
+		realpath.override = (_path, call) => (call === 1 ? aliasPath : realpath.os!(_path));
 		let lockedAlias = false;
 		let lockedTarget = false;
 
@@ -172,7 +172,7 @@ describe("resolving the auth file's real path (pi #11655)", () => {
 	posixOnly("locks the resolved path exactly, so an asynchronous lock is not resolved a second time", async () => {
 		const aliasPath = join(directory, "alias.json");
 		symlinkSync(authPath, aliasPath);
-		realpath.override = (_path, call) => (call === 1 ? aliasPath : nodeFs.realpathSync.native(_path));
+		realpath.override = (_path, call) => (call === 1 ? aliasPath : realpath.os!(_path));
 		let lockedAlias = false;
 		let lockedTarget = false;
 

@@ -1,25 +1,14 @@
 import { createHash } from "node:crypto";
-import { promisify } from "node:util";
 import { type Credential, OAUTH_REFRESH_LOCK_HOLD_MS, OAUTH_REFRESH_TIMEOUT_MS } from "@bastani/atomic-ai";
 import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
-import {
-	chmodSync,
-	existsSync,
-	lstatSync,
-	mkdirSync,
-	readFileSync,
-	realpath as realpathCallback,
-	realpathSync,
-	rmSync,
-	statSync,
-	writeFileSync,
-} from "fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "fs";
 import { chmod, lstat, mkdir, readFile, rm, stat, writeFile } from "fs/promises";
 import { basename, dirname, join } from "path";
 import lockfile, { type LockOptions } from "proper-lockfile";
 import { getAgentDir } from "../config.js";
 import { pathExists } from "../utils/path-exists.ts";
 import { normalizePath } from "../utils/paths.ts";
+import { realPathAsync, realPathSync } from "../utils/real-path.ts";
 import { stripBom } from "../utils/text.ts";
 import type { AuthStorageData } from "./auth-storage.ts";
 import { normalizeProviderKeys } from "./azure-provider-compat.js";
@@ -78,7 +67,7 @@ const REALPATH_ATTEMPTS = 20;
  */
 function resolveAuthLockPath(path: string): string {
 	return lstatSync(path, { throwIfNoEntry: false }) === undefined
-		? join(realpathSync(dirname(path)), basename(path))
+		? join(realPathSync(dirname(path)), basename(path))
 		: resolveExistingAuthPath(path);
 }
 
@@ -87,7 +76,7 @@ async function resolveAuthLockPathAsync(path: string): Promise<string> {
 		() => resolveExistingAuthPathAsync(path),
 		async (error: NodeJS.ErrnoException) => {
 			if (error.code !== "ENOENT") throw error;
-			return join(await realpathAsync(dirname(path)), basename(path));
+			return join(await realPathAsync(dirname(path)), basename(path));
 		},
 	);
 }
@@ -96,7 +85,7 @@ async function resolveAuthLockPathAsync(path: string): Promise<string> {
 function resolveExistingAuthPath(path: string): string {
 	for (let attempt = 1; ; attempt++) {
 		try {
-			return realpathSync(path);
+			return realPathSync(path);
 		} catch (error) {
 			const code = error instanceof Error && "code" in error ? error.code : undefined;
 			if (code !== "ENOENT" || attempt === REALPATH_ATTEMPTS || !existsSync(path)) throw error;
@@ -104,12 +93,10 @@ function resolveExistingAuthPath(path: string): string {
 	}
 }
 
-const realpathAsync = promisify(realpathCallback);
-
 async function resolveExistingAuthPathAsync(path: string): Promise<string> {
 	for (let attempt = 1; ; attempt++) {
 		try {
-			return await realpathAsync(path);
+			return await realPathAsync(path);
 		} catch (error) {
 			const code = error instanceof Error && "code" in error ? error.code : undefined;
 			if (code !== "ENOENT" || attempt === REALPATH_ATTEMPTS || !(await pathExists(path))) throw error;

@@ -96,6 +96,10 @@ export class ModelRuntimeStreaming {
 	private readonly reloadCredentials: () => Promise<void>;
 	private readonly usagePublisher?: (provider: string, token: string) => UsageObservationPublisher | undefined;
 	private readonly credentialPeek?: (provider: string) => Credential | undefined;
+	/** Why a request for `model` must not be sent at all, checked before its credentials are resolved. */
+	private readonly refusal?: (model: Model<Api>) => Error | undefined;
+	/** A failed request's message for `model`, with what Atomic knows about the failure's likely cause added. */
+	private readonly explainFailure?: (model: Model<Api>, message: AssistantMessage) => AssistantMessage;
 	constructor(
 		models: MutableModels,
 		resolveAuth: ResolveAuth,
@@ -104,6 +108,8 @@ export class ModelRuntimeStreaming {
 		reloadCredentials: () => Promise<void> = async () => {},
 		usagePublisher?: (provider: string, token: string) => UsageObservationPublisher | undefined,
 		credentialPeek?: (provider: string) => Credential | undefined,
+		refusal?: (model: Model<Api>) => Error | undefined,
+		explainFailure?: (model: Model<Api>, message: AssistantMessage) => AssistantMessage,
 	) {
 		this.models = models;
 		this.resolveAuth = resolveAuth;
@@ -112,6 +118,8 @@ export class ModelRuntimeStreaming {
 		this.reloadCredentials = reloadCredentials;
 		this.usagePublisher = usagePublisher;
 		this.credentialPeek = credentialPeek;
+		this.refusal = refusal;
+		this.explainFailure = explainFailure;
 	}
 
 	/**
@@ -147,6 +155,8 @@ export class ModelRuntimeStreaming {
 		model = normalizeModelProvider(model);
 		const provider = this.models.getProvider(model.provider);
 		if (!provider) throw new ModelsError("provider", `Unknown provider: ${model.provider}`);
+		const refused = this.refusal?.(model);
+		if (refused) throw refused;
 		const { transformHeaders, preparedRequestAuth, ...providerOptions } = options ?? {};
 		const resolution = preparedRequestAuth
 			? preparedRequestAuth.resolution
@@ -320,6 +330,10 @@ export class ModelRuntimeStreaming {
 				return next.authIdentity !== previous.authIdentity ? next : undefined;
 			}).catch(() => undefined);
 		const ownsTransport = (requestModel: Model<Api>) => this.ownsExtensionTransport(requestModel);
+		const explainFailure = this.explainFailure;
+		const refuseModel = this.refusal;
+		const explained = (event: AssistantMessageEvent): AssistantMessageEvent =>
+			event.type === "error" && explainFailure ? { ...event, error: explainFailure(model, event.error) } : event;
 		const iterate = async function* (): AsyncGenerator<AssistantMessageEvent> {
 			let prepared = await prepare();
 			for (let attempt = 0; attempt < 2; attempt++) {
@@ -334,6 +348,10 @@ export class ModelRuntimeStreaming {
 					);
 					prepared = { ...prepared, options: admission.options };
 					options?.signal?.throwIfAborted();
+					// Checked again with nothing awaited before the dispatch: a refusal that became known while the request was
+					// preparing (credentials, headers, admission) still stops it.
+					const refused = refuseModel?.(model);
+					if (refused) throw refused;
 					const source = admission.run(() => invoke(prepared));
 					let terminal = false;
 					for await (const event of source) {
@@ -355,7 +373,7 @@ export class ModelRuntimeStreaming {
 						yield* pending.splice(0);
 						if (event.type === "done") prepared.usageTerminal?.onComplete(event.message);
 						else if (event.type === "error") prepared.usageTerminal?.onError(event.error);
-						yield event;
+						yield explained(event);
 						terminal = event.type === "done" || event.type === "error";
 						deliveredContent = true;
 					}
@@ -382,7 +400,7 @@ export class ModelRuntimeStreaming {
 							yield* pending;
 							if (event.type === "done") prepared.usageTerminal?.onComplete(event.message);
 							else if (event.type === "error") prepared.usageTerminal?.onError(event.error);
-							yield event;
+							yield explained(event);
 						}
 					}
 				} catch (error) {
