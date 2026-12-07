@@ -98,10 +98,11 @@ Options:
                     logs each stall's busiest sampled frames as hotFrames; a stall with few samples lists few or
                     none. Each process's start line says stacks "profiler", or "unavailable" when its runtime has
                     no profiler (default off, as the nightly runs)
-  --profile         Also --stacks, and every 5 s each Atomic process logs a profile line to
-                    event-loop-blocks.jsonl: the frames its CPU profiler sampled most, by self time and inclusive,
-                    whether or not they stalled the event loop. Needs an Atomic that writes them
-                    (ATOMIC_EVENT_LOOP_PROFILE_SUMMARY); an older one writes none (default off)
+  --profile         Also --stacks, and each Atomic process logs a profile line to event-loop-blocks.jsonl for each
+                    window of profiler samples, up to 5 s long (a stall can end one sooner): the frames its CPU
+                    profiler sampled most, by self time and inclusive, whether or not they stalled the event loop.
+                    Needs an Atomic that writes them (ATOMIC_EVENT_LOOP_PROFILE_SUMMARY); an older one writes none
+                    (default off)
   --seed N          Seed for the imported history and the model's choices, 0-2147483647 (default 1)
   --keep            Keep the run's temporary folder (the Atomic home and the imported sessions)
   -h, --help        Show this help

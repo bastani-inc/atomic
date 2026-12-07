@@ -42,7 +42,7 @@ on:
         default: 50
         type: number
       profile:
-        description: Also stacks, and log each Atomic process's most-sampled frames every 5 s (Atomic that supports it)
+        description: Also stacks, and log each Atomic process's most-sampled frames for each profiler window of up to 5 s (Atomic that supports it)
         required: false
         default: false
         type: boolean
