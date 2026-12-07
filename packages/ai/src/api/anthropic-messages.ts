@@ -18,7 +18,22 @@ import {
 	ANTHROPIC_SERVICE_ACCOUNT_ID_ENV,
 	ANTHROPIC_WORKSPACE_ID_ENV,
 } from "../env-api-keys.ts";
+import {
+	appendSystemUpdatesRange,
+	CONVERSION_CHUNK_MIN_MESSAGES,
+	type ConversionChunk,
+	type ConversionChunkCache,
+	collectSystemMessagesRange,
+	isReadonlyPayloadHook,
+	isSafeCheckpointAnchor,
+	lookupConversionPrefix,
+	materializeChunkOutputs,
+	recordConversionChunk,
+	splitLeadingSystemRun,
+} from "../internal/conversion-cache.ts";
+import { type TransformSegmentState, transformMessageSegment } from "../internal/transform-messages-core.ts";
 import { calculateCost } from "../models.ts";
+import { normalizeProviderId } from "../provider-id.ts";
 import { recordGitHubCopilotFailure } from "../providers/github-copilot-errors.ts";
 import { GitHubCopilotStreamAttempt } from "../providers/github-copilot-stream-attempt.ts";
 import { registerSessionResourceCleanup } from "../session-resources.ts";
@@ -73,6 +88,7 @@ import { appendThinkingOffFallbackDiagnostic, getThinkingOffFallbackLevel } from
 import { recordTlsCertificateRefusal, transportFetch } from "../utils/tls-certificate.ts";
 import {
 	followsToolResults,
+	getCurrentSystemMessage,
 	getCurrentTools,
 	getInitialSystemMessage,
 	resolveRequestTranscript,
@@ -1114,8 +1130,11 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 ): AssistantMessageEventStream => {
 	const stream = new AssistantMessageEventStream();
 	const compat = getAnthropicCompat(model);
-	const normalizedContext = resolveRequestTranscript(context, compat.supportsMidConvoSystemMessages);
-	const currentTools = getCurrentTools(normalizedContext.messages);
+	const copilotContext =
+		model.provider === "github-copilot"
+			? resolveRequestTranscript(context, compat.supportsMidConvoSystemMessages)
+			: context;
+	const currentTools = getCurrentTools(context.messages);
 
 	(async () => {
 		const output: AssistantMessage = {
@@ -1171,11 +1190,11 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 
 				let copilotDynamicHeaders: Record<string, string> | undefined;
 				if (model.provider === "github-copilot") {
-					const hasImages = hasCopilotVisionInput(normalizedContext.messages);
+					const hasImages = hasCopilotVisionInput(copilotContext.messages);
 					copilotDynamicHeaders = preserveCopilotIntegrationHeader(
 						model.headers,
 						buildCopilotDynamicHeaders({
-							messages: normalizedContext.messages,
+							messages: copilotContext.messages,
 							hasImages,
 							apiKey,
 						}),
@@ -1194,7 +1213,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					cacheSessionId,
 					compat.supportsMidConvoToolChanges &&
 						compat.supportsMidConvoSystemMessages &&
-						(getInitialSystemMessage(normalizedContext.messages)?.toolsAdded?.length ?? 0) > 0,
+						(getInitialSystemMessage(context.messages)?.toolsAdded?.length ?? 0) > 0,
 					federation,
 					options?.identity,
 					threadSessionId !== undefined,
@@ -1250,7 +1269,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 			let thread: PreparedThreadRequest | undefined;
 			for (;;) {
 				streamDeadline.signal?.throwIfAborted();
-				const built = buildParams(model, normalizedContext, isOAuth, options, {
+				const built = buildParams(model, context, isOAuth, options, {
 					disablePreferredStrictTools,
 					messageThreads: threadSessionId !== undefined,
 				});
@@ -1901,10 +1920,21 @@ function buildParams(
 } {
 	const { cacheControl } = getCacheControl(model, options?.cacheRetention, options?.env);
 	const compat = getAnthropicCompat(model);
-	const initialSystemMessage = getInitialSystemMessage(context.messages);
+	const useCache = isReadonlyPayloadHook(options?.onPayload);
+	const split = useCache ? splitLeadingSystemRun(context.messages, compat.supportsMidConvoSystemMessages) : undefined;
+	const normalizedContext = split
+		? undefined
+		: resolveRequestTranscript(context, compat.supportsMidConvoSystemMessages);
+	const initialSystemMessage = split
+		? compat.supportsMidConvoSystemMessages
+			? split.cut === 1 && context.messages[0]?.role === "system"
+				? context.messages[0]
+				: undefined
+			: split.cut > 0
+				? getCurrentSystemMessage(context.messages.slice(0, split.cut))
+				: undefined
+		: getInitialSystemMessage(normalizedContext!.messages);
 	const initialSystemText = initialSystemMessage ? getSystemMessageText(initialSystemMessage) : "";
-	const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId);
-	const conversationMessages = initialSystemMessage ? transformedMessages.slice(1) : transformedMessages;
 	let hasPreferredStrictTools = false;
 	const convertToolDefinitions = (tools: Tool[], toolCacheControl?: CacheControlEphemeral): BetaTool[] => {
 		if (isOAuthToken) tools = [...new Map(tools.map((tool) => [toClaudeCodeName(tool.name), tool])).values()];
@@ -1924,7 +1954,10 @@ function buildParams(
 			hasPreferredStrictTools = true;
 		return definitions;
 	};
-	const initialTools = initialSystemMessage?.toolsAdded ?? [];
+	const initialTools =
+		compat.supportsMidConvoSystemMessages && initialSystemMessage?.role === "system"
+			? (initialSystemMessage.toolsAdded ?? [])
+			: [];
 	const nativeToolChanges =
 		compat.supportsMidConvoSystemMessages && compat.supportsMidConvoToolChanges && initialTools.length > 0;
 	const thinkingOffFallback = getAnthropicThinkingOffFallback(model, options);
@@ -1940,16 +1973,34 @@ function buildParams(
 		model.compat?.forceAdaptiveThinking !== true
 			? options?.thinkingBudgetTokens || 1024
 			: undefined;
-	const converted = convertMessages(
-		conversationMessages,
-		isOAuthToken,
-		cacheControl,
-		compat.allowEmptySignature,
-		effortMessages ? model.provider : undefined,
-		nativeToolChanges ? convertToolDefinitions : undefined,
-		model,
-		thinkingBudget,
-	);
+	const converted = split
+		? convertMessagesCached(
+				context,
+				split.cut,
+				compat,
+				isOAuthToken,
+				cacheControl,
+				effortMessages ? model.provider : undefined,
+				nativeToolChanges ? convertToolDefinitions : undefined,
+				disablePreferredStrictTools,
+				model,
+				thinkingBudget,
+				() => {
+					hasPreferredStrictTools = true;
+				},
+			)
+		: convertMessages(
+				initialSystemMessage
+					? transformMessages(normalizedContext!.messages, model, normalizeToolCallId).slice(1)
+					: transformMessages(normalizedContext!.messages, model, normalizeToolCallId),
+				isOAuthToken,
+				cacheControl,
+				compat.allowEmptySignature,
+				effortMessages ? model.provider : undefined,
+				nativeToolChanges ? convertToolDefinitions : undefined,
+				model,
+				thinkingBudget,
+			);
 	const activeEffort = options?.effort ?? thinkingOffFallback?.effort ?? "high";
 	const params: AnthropicRequestParams = {
 		model: upstreamModelId(model),
@@ -2156,71 +2207,133 @@ function convertToolResult(msg: ToolResultMessage, content = msg.content): Conte
 	};
 }
 
-function convertMessages(
-	transformedMessages: Message[],
+interface AnthropicPrefixState {
+	readonly transform: TransformSegmentState;
+	readonly pendingSystemMessages: readonly MessageParam[];
+	readonly lastInputCut: CacheCut | undefined;
+	readonly checkpoint: CacheCut | undefined;
+	readonly replyCut: CacheCut | undefined;
+	readonly replyFromModel: boolean;
+	readonly hasPreferredStrictTools: boolean;
+	readonly chunkAssistantLevels: readonly (readonly [number, AnthropicEffort])[];
+}
+
+const anthropicChunkCache: ConversionChunkCache<MessageParam, AnthropicPrefixState> = new WeakMap();
+
+type ResolvedAnthropicCompat = ReturnType<typeof getAnthropicCompat>;
+
+function anthropicSettingsKey(
+	model: Model<"anthropic-messages">,
+	compat: ResolvedAnthropicCompat,
 	isOAuthToken: boolean,
-	cacheControl?: CacheControlEphemeral,
-	allowEmptySignature = false,
-	managedProvider?: string,
-	convertToolDefinitions?: (tools: Tool[]) => BetaTool[],
-	/** The model the request goes to; without it, no breakpoint is put where an earlier request ended. */
-	model?: Model<"anthropic-messages">,
-	/** The fixed thinking budget the request sends, when it thinks with one. */
-	thinkingBudget?: number,
-): ConvertedAnthropicMessages {
-	// The Claude API counts a run of tool calls or tool results as one lookback position.
-	const countsToolRuns = model !== undefined && isAnthropicApiHost(model.baseUrl);
-	const params: MessageParam[] = [];
-	const assistantLevels = new Map<number, AnthropicEffort>();
-	// Later system messages are held back and emitted directly before the next assistant
-	// message that is sent (or at the end of the transcript). Assistant messages that convert to
-	// no blocks are dropped, so holding past them keeps an update from landing before a user
-	// message (pi #11091). Anthropic requires `tool_result` blocks to
-	// immediately follow their `tool_use`, so a system message between them is rejected; this
-	// also mirrors where the managed-effort system messages are inserted. As a result an
-	// update placed before a user message in the transcript lands after it on the wire.
-	const pendingSystemMessages: MessageParam[] = [];
-	const flushPendingSystemMessages = (): void => {
-		params.push(...pendingSystemMessages);
-		pendingSystemMessages.length = 0;
-	};
-	// The input sent up to a message with a `cacheBreakpoint` hint ends with the last user or system message
-	// converted so far once that message is converted. For an assistant message, that is after the held-back system
-	// messages are flushed, where the request it answered ended. The block count keeps that end when later blocks
-	// join the same message.
-	let checkpoint: CacheCut | undefined;
-	// Where the request the last sent reply answered ended: its newest input got that request's last breakpoint.
-	let replyCut: CacheCut | undefined;
-	// Whether that reply came from this request's model with the same fixed thinking budget, which is part of the cached
-	// prefix, so that prefix is cached where this request can read it.
-	let replyFromModel = false;
+	managedProvider: string | undefined,
+	nativeToolChanges: boolean,
+	disablePreferredStrictTools: boolean,
+	thinkingBudget: number | undefined,
+): string {
+	return JSON.stringify([
+		model.provider,
+		normalizeProviderId(model.provider),
+		model.api,
+		model.id,
+		model.input.includes("image"),
+		model.input.includes("pdf"),
+		model.compat?.delegatesThinkingModelBinding === true,
+		compat.supportsMidConvoSystemMessages,
+		isOAuthToken,
+		compat.allowEmptySignature,
+		managedProvider ?? "",
+		nativeToolChanges,
+		nativeToolChanges ? compat.supportsEagerToolInputStreaming : false,
+		nativeToolChanges ? compat.supportsStrictTools : false,
+		nativeToolChanges ? disablePreferredStrictTools : false,
+		thinkingBudget ?? null,
+	]);
+}
+
+interface AnthropicLoopState {
+	readonly pendingSystemMessages: readonly MessageParam[];
+	readonly lastInputCut: CacheCut | undefined;
+	readonly checkpoint: CacheCut | undefined;
+	readonly replyCut: CacheCut | undefined;
+	readonly replyFromModel: boolean;
+	readonly hasPreferredStrictTools: boolean;
+}
+
+function convertAnthropicSegment(
+	transformedMessages: readonly Message[],
+	isOAuthToken: boolean,
+	allowEmptySignature: boolean,
+	managedProvider: string | undefined,
+	convertToolDefinitions: ((tools: Tool[]) => BetaTool[]) | undefined,
+	model: Model<"anthropic-messages"> | undefined,
+	thinkingBudget: number | undefined,
+	initialState: AnthropicLoopState,
+	baseOutputOffset: number,
+	out: MessageParam[],
+	segmentLevels: Array<readonly [number, AnthropicEffort]>,
+): { readonly state: AnthropicLoopState; readonly newBytes: number } {
+	const pendingSystemMessages: MessageParam[] = initialState.pendingSystemMessages.slice();
+	let lastInputCut: CacheCut | undefined = initialState.lastInputCut;
+	let checkpoint: CacheCut | undefined = initialState.checkpoint;
+	let replyCut: CacheCut | undefined = initialState.replyCut;
+	let replyFromModel = initialState.replyFromModel;
+	let hasPreferredStrictTools = initialState.hasPreferredStrictTools;
+	let newBytes = 0;
+
 	const answeredBy = (reply: AssistantMessage): boolean =>
 		model !== undefined &&
 		reply.api === model.api &&
 		reply.provider === model.provider &&
 		reply.model === model.id &&
 		reply.thinkingBudgetTokens === thinkingBudget;
-	const inputCut = (): CacheCut | undefined => {
-		const index = params.length - 1;
-		const last = params[index];
-		return last?.role === "user" || last?.role === "system"
-			? { message: last, index, blocks: blockCount(last) }
-			: undefined;
-	};
-	const markCheckpoint = (): void => {
-		checkpoint = inputCut() ?? checkpoint;
+
+	const pushOut = (message: MessageParam): void => {
+		const index = baseOutputOffset + out.length;
+		out.push(message);
+		lastInputCut =
+			message.role === "user" || message.role === "system" ? { index, blocks: blockCount(message) } : undefined;
 	};
 
+	const flushPendingSystemMessages = (): void => {
+		for (let p = 0; p < pendingSystemMessages.length; p++) {
+			pushOut(pendingSystemMessages[p]!);
+		}
+		pendingSystemMessages.length = 0;
+	};
+
+	const markCheckpoint = (): void => {
+		checkpoint = lastInputCut ?? checkpoint;
+	};
+
+	const wrappedConvertTools = convertToolDefinitions
+		? (tools: Tool[]): BetaTool[] => {
+				const defs = convertToolDefinitions(tools);
+				if (
+					defs.some(
+						(definition, index) => definition.strict === true && prefersJsonSchemaStrictSampling(tools[index]),
+					)
+				) {
+					hasPreferredStrictTools = true;
+				}
+				return defs;
+			}
+		: undefined;
+
 	for (let i = 0; i < transformedMessages.length; i++) {
-		const msg = transformedMessages[i];
+		const msg = transformedMessages[i]!;
 
 		if (msg.role === "system") {
 			// Later system messages only reach this point when the model accepts them natively;
 			// otherwise the transcript was collapsed into the leading message before conversion.
 			const text = renderSystemMessageUpdate(msg);
 			const blocks: Array<BetaTextBlockParam | BetaRequestToolAdditionBlock | BetaRequestToolRemovalBlock> = [];
-			if (text.length > 0) blocks.push({ type: "text", text: sanitizeSurrogates(text) });
-			if (convertToolDefinitions) {
+			if (text.length > 0) {
+				const sanitized = sanitizeSurrogates(text);
+				if (sanitized !== text) newBytes += sanitized.length * 2;
+				blocks.push({ type: "text", text: sanitized });
+			}
+			if (wrappedConvertTools) {
 				const added = msg.toolsAdded ?? [];
 				const redefined = new Set(added.map((tool) => tool.name));
 				for (const tool of msg.toolsRemoved ?? []) {
@@ -2230,7 +2343,7 @@ function convertMessages(
 						tool: { type: "tool_reference", name: isOAuthToken ? toClaudeCodeName(tool.name) : tool.name },
 					});
 				}
-				for (const definition of convertToolDefinitions(added)) {
+				for (const definition of wrappedConvertTools(added)) {
 					blocks.push({ type: "tool_addition", tool: { type: "tool_definition", definition } });
 				}
 			}
@@ -2238,26 +2351,33 @@ function convertMessages(
 		} else if (msg.role === "user") {
 			if (typeof msg.content === "string") {
 				if (msg.content.trim().length > 0) {
-					params.push({
+					const sanitized = sanitizeSurrogates(msg.content);
+					if (sanitized !== msg.content) newBytes += sanitized.length * 2;
+					pushOut({
 						role: "user",
-						content: sanitizeSurrogates(msg.content),
+						content: sanitized,
 					});
 				}
 			} else {
-				const blocks: ContentBlockParam[] = msg.content.map((item) => {
+				const filteredBlocks: ContentBlockParam[] = [];
+				for (let b = 0; b < msg.content.length; b++) {
+					const item = msg.content[b]!;
 					if (item.type === "text") {
-						return {
-							type: "text",
-							text: sanitizeSurrogates(item.text),
-						};
-					}
-					if (item.type === "document") {
+						const sanitized = sanitizeSurrogates(item.text);
+						if (sanitized.trim().length > 0) {
+							if (sanitized !== item.text) newBytes += sanitized.length * 2;
+							filteredBlocks.push({
+								type: "text",
+								text: sanitized,
+							});
+						}
+					} else if (item.type === "document") {
 						// `BetaBase64PDFSource`. PDFs ride Claude's vision path, so no beta header.
 						// The media type is a fixed literal in that SDK type, so it is hardcoded here
 						// and the block's own field is verified rather than read.
 						// https://platform.claude.com/docs/en/build-with-claude/pdf-support
 						assertSupportedDocumentMimeType(item);
-						return {
+						filteredBlocks.push({
 							type: "document",
 							source: {
 								type: "base64",
@@ -2265,17 +2385,12 @@ function convertMessages(
 								data: item.data,
 							},
 							...(item.name ? { title: item.name } : {}),
-						};
+						});
+					} else {
+						filteredBlocks.push(convertImageBlock(item));
 					}
-					return convertImageBlock(item);
-				});
-				const filteredBlocks = blocks.filter((b) => {
-					if (b.type === "text") {
-						return b.text.trim().length > 0;
-					}
-					return true;
-				});
-				const last = params.at(-1);
+				}
+				const last = out.at(-1);
 				if (
 					filteredBlocks.length > 0 &&
 					followsToolResults(msg) &&
@@ -2283,10 +2398,12 @@ function convertMessages(
 					Array.isArray(last.content) &&
 					last.content.some((block) => block.type === "tool_result")
 				) {
-					// A prompt update after tool results: its own text blocks after the tool results, in the same message.
-					last.content.push(...filteredBlocks);
+					// A prompt update after tool results: its own text blocks after the tool results, in the same message (COW).
+					const merged: MessageParam = { ...last, content: [...last.content, ...filteredBlocks] };
+					out[out.length - 1] = merged;
+					lastInputCut = { index: baseOutputOffset + out.length - 1, blocks: blockCount(merged) };
 				} else if (filteredBlocks.length > 0) {
-					params.push({
+					pushOut({
 						role: "user",
 						content: filteredBlocks,
 					});
@@ -2302,18 +2419,18 @@ function convertMessages(
 				if (msg.cacheBreakpoint) markCheckpoint();
 				// A reply that sends nothing still answered its request. Held system messages ended that request, and
 				// they now follow later input instead, so then the request's end is not in this one.
-				if (pendingSystemMessages.length === 0 && inputCut()) {
-					replyCut = inputCut();
+				if (pendingSystemMessages.length === 0 && lastInputCut) {
+					replyCut = lastInputCut;
 					replyFromModel = answeredBy(msg);
 				}
 				continue;
 			}
 			flushPendingSystemMessages();
 			if (msg.cacheBreakpoint) markCheckpoint();
-			replyCut = inputCut();
+			replyCut = lastInputCut;
 			replyFromModel = answeredBy(msg);
-			const messageIndex = params.length;
-			params.push({
+			const messageIndex = baseOutputOffset + out.length;
+			pushOut({
 				role: "assistant",
 				content: blocks,
 			});
@@ -2323,7 +2440,7 @@ function convertMessages(
 				msg.provider === managedProvider &&
 				isAnthropicEffort(msg.providerThinkingLevel)
 			) {
-				assistantLevels.set(messageIndex, msg.providerThinkingLevel);
+				segmentLevels.push([messageIndex, msg.providerThinkingLevel]);
 			}
 		} else if (msg.role === "toolResult") {
 			// Collect all consecutive toolResult messages, needed for z.ai Anthropic endpoint.
@@ -2333,7 +2450,7 @@ function convertMessages(
 			const errorImages: ContentBlockParam[] = [];
 			let j = i;
 			let breakpoint = false;
-			while (j < transformedMessages.length && transformedMessages[j].role === "toolResult") {
+			while (j < transformedMessages.length && transformedMessages[j]!.role === "toolResult") {
 				const toolMsg = transformedMessages[j] as ToolResultMessage;
 				const split = splitErrorToolResultImages(toolMsg);
 				toolResults.push(convertToolResult(toolMsg, split?.content));
@@ -2347,7 +2464,7 @@ function convertMessages(
 			// Skip the messages we've already processed.
 			i = j - 1;
 
-			params.push({
+			pushOut({
 				role: "user",
 				content: [...toolResults, ...errorImages],
 			});
@@ -2355,15 +2472,42 @@ function convertMessages(
 		}
 	}
 
-	flushPendingSystemMessages();
+	return {
+		state: {
+			pendingSystemMessages,
+			lastInputCut,
+			checkpoint,
+			replyCut,
+			replyFromModel,
+			hasPreferredStrictTools,
+		},
+		newBytes,
+	};
+}
 
-	// Add cache_control to the last user or system message to cache conversation history
-	const lastMessage = params.at(-1);
-	const tailBlock = cacheControl && lastMessage ? addCacheControl(lastMessage, cacheControl) : undefined;
+function finalizeAnthropicMessages(
+	params: MessageParam[],
+	pendingSystemMessages: readonly MessageParam[],
+	assistantLevels: Map<number, AnthropicEffort>,
+	checkpoint: CacheCut | undefined,
+	replyCut: CacheCut | undefined,
+	replyFromModel: boolean,
+	cacheControl: CacheControlEphemeral | undefined,
+	model: Model<"anthropic-messages"> | undefined,
+): ConvertedAnthropicMessages {
+	const countsToolRuns = model !== undefined && isAnthropicApiHost(model.baseUrl);
+	for (let p = 0; p < pendingSystemMessages.length; p++) {
+		params.push(pendingSystemMessages[p]!);
+	}
+
+	// Add cache_control to the last user or system message to cache conversation history (copy-on-write).
+	const lastIndex = params.length - 1;
+	const lastMessage = lastIndex >= 0 ? params[lastIndex] : undefined;
+	const tailBlock = cacheControl && lastIndex >= 0 ? addCacheControlAt(params, lastIndex, cacheControl) : undefined;
 	const outOfReach = (from: CacheCut, to: CacheCut): boolean =>
 		positionsBetween(params, from, to, assistantLevels, countsToolRuns) >= CACHE_LOOKBACK_POSITIONS;
 	const checkpointBlock =
-		cacheControl && checkpoint ? addCacheControlAtCut(checkpoint, lastMessage, cacheControl) : undefined;
+		cacheControl && checkpoint ? addCacheControlAtCut(params, checkpoint, cacheControl) : undefined;
 	// The newest breakpoint before which the last answered request's prefix has to be found: the checkpoint's, or the
 	// last message's. A checkpoint ends a request no reply answered, so its prefix may never have been cached; the last
 	// answered request's is, when this model answered it.
@@ -2373,12 +2517,12 @@ function convertMessages(
 				? checkpoint
 				: undefined
 			: lastMessage && tailBlock
-				? { message: lastMessage, index: params.length - 1, blocks: blockCount(lastMessage) }
+				? { index: lastIndex, blocks: blockCount(params[lastIndex]!) }
 				: undefined;
 	// One turn can add so many blocks that the newest breakpoint no longer reaches back to the last answered request's.
 	const replyBlock =
 		cacheControl && newest && replyCut && precedes(replyCut, newest) && outOfReach(replyCut, newest)
-			? addCacheControlAtCut(replyCut, lastMessage, cacheControl)
+			? addCacheControlAtCut(params, replyCut, cacheControl)
 			: undefined;
 
 	return {
@@ -2389,11 +2533,223 @@ function convertMessages(
 	};
 }
 
-/** The end of the input a request sent: a message, its index, and how many of its blocks were sent then. */
+function convertMessagesCached(
+	context: TranscriptContext,
+	cut: number,
+	compat: ResolvedAnthropicCompat,
+	isOAuthToken: boolean,
+	cacheControl: CacheControlEphemeral | undefined,
+	managedProvider: string | undefined,
+	convertToolDefinitions: ((tools: Tool[]) => BetaTool[]) | undefined,
+	disablePreferredStrictTools: boolean,
+	model: Model<"anthropic-messages">,
+	thinkingBudget: number | undefined,
+	onPreferredStrictTools: () => void,
+): ConvertedAnthropicMessages {
+	const rawMessages = context.messages;
+	const supportsMidConvo = compat.supportsMidConvoSystemMessages;
+	const settingsKey = anthropicSettingsKey(
+		model,
+		compat,
+		isOAuthToken,
+		managedProvider,
+		convertToolDefinitions !== undefined,
+		disablePreferredStrictTools,
+		thinkingBudget,
+	);
+	const hit = lookupConversionPrefix(anthropicChunkCache, rawMessages, cut, settingsKey);
+
+	const params: MessageParam[] = [];
+	const assistantLevels = new Map<number, AnthropicEffort>();
+	let currentChunk: ConversionChunk<MessageParam, AnthropicPrefixState> | undefined = hit;
+	let outputOffset = 0;
+	let segStart = cut;
+	let transformState: TransformSegmentState = { toolCallIdMap: undefined, droppedToolCallIds: undefined };
+	let loopState: AnthropicLoopState = {
+		pendingSystemMessages: [],
+		lastInputCut: undefined,
+		checkpoint: undefined,
+		replyCut: undefined,
+		replyFromModel: false,
+		hasPreferredStrictTools: false,
+	};
+
+	if (hit) {
+		materializeChunkOutputs(hit, params, 0);
+		if (managedProvider !== undefined) {
+			let cur: ConversionChunk<MessageParam, AnthropicPrefixState> | undefined = hit;
+			while (cur !== undefined) {
+				const levels = cur.state.chunkAssistantLevels;
+				for (let l = 0; l < levels.length; l++) {
+					const [idx, eff] = levels[l]!;
+					assistantLevels.set(idx, eff);
+				}
+				cur = cur.prev;
+			}
+		}
+		outputOffset = hit.outputOffset + hit.outputs.length;
+		segStart = hit.endIndex;
+		transformState = hit.state.transform;
+		loopState = {
+			pendingSystemMessages: hit.state.pendingSystemMessages,
+			lastInputCut: hit.state.lastInputCut,
+			checkpoint: hit.state.checkpoint,
+			replyCut: hit.state.replyCut,
+			replyFromModel: hit.state.replyFromModel,
+			hasPreferredStrictTools: hit.state.hasPreferredStrictTools,
+		};
+	}
+
+	let canRecordChunks = true;
+	while (segStart < rawMessages.length) {
+		let segEnd = rawMessages.length;
+		if (canRecordChunks) {
+			for (let idx = segStart + CONVERSION_CHUNK_MIN_MESSAGES; idx < rawMessages.length; idx++) {
+				if (isSafeCheckpointAnchor(rawMessages[idx])) {
+					segEnd = idx;
+					break;
+				}
+			}
+		}
+		const hasAssistantAfter = segEnd < rawMessages.length;
+		const prepared = supportsMidConvo
+			? rawMessages.slice(segStart, segEnd)
+			: appendSystemUpdatesRange(rawMessages, segStart, segEnd, hasAssistantAfter);
+		const tx = transformMessageSegment(prepared, model, normalizeToolCallId, transformState, segStart > cut);
+		if (!tx) {
+			// Suffix fallback introduced a new dropped tool call id: fail closed to full conversion.
+			const normalized = resolveRequestTranscript(context, supportsMidConvo);
+			const initial = getInitialSystemMessage(normalized.messages);
+			const fullTransformed = transformMessages(normalized.messages, model, normalizeToolCallId);
+			return convertMessages(
+				initial ? fullTransformed.slice(1) : fullTransformed,
+				isOAuthToken,
+				cacheControl,
+				compat.allowEmptySignature,
+				managedProvider,
+				convertToolDefinitions,
+				model,
+				thinkingBudget,
+			);
+		}
+		const segOut: MessageParam[] = [];
+		const segLevels: Array<readonly [number, AnthropicEffort]> = [];
+		const converted = convertAnthropicSegment(
+			tx.messages,
+			isOAuthToken,
+			compat.allowEmptySignature,
+			managedProvider,
+			convertToolDefinitions,
+			model,
+			thinkingBudget,
+			loopState,
+			outputOffset,
+			segOut,
+			segLevels,
+		);
+		transformState = tx.state;
+		loopState = converted.state;
+
+		if (hasAssistantAfter && canRecordChunks) {
+			const nextState: AnthropicPrefixState = {
+				transform: transformState,
+				...loopState,
+				chunkAssistantLevels: segLevels,
+			};
+			const newChunk: ConversionChunk<MessageParam, AnthropicPrefixState> = {
+				settingsKey,
+				cut,
+				prev: currentChunk,
+				startIndex: segStart,
+				endIndex: segEnd,
+				inputs: rawMessages.slice(segStart, segEnd),
+				outputs: segOut,
+				outputOffset,
+				state: nextState,
+				systemMessages: collectSystemMessagesRange(rawMessages, segStart, segEnd),
+				newBytes: converted.newBytes,
+			};
+			if (recordConversionChunk(anthropicChunkCache, rawMessages[segEnd]!, newChunk)) {
+				currentChunk = newChunk;
+			} else {
+				canRecordChunks = false;
+			}
+		}
+
+		for (let i = 0; i < segOut.length; i++) params.push(segOut[i]!);
+		for (let l = 0; l < segLevels.length; l++) {
+			const [idx, eff] = segLevels[l]!;
+			assistantLevels.set(idx, eff);
+		}
+		outputOffset += segOut.length;
+		segStart = segEnd;
+	}
+
+	if (loopState.hasPreferredStrictTools) onPreferredStrictTools();
+
+	return finalizeAnthropicMessages(
+		params,
+		loopState.pendingSystemMessages,
+		assistantLevels,
+		loopState.checkpoint,
+		loopState.replyCut,
+		loopState.replyFromModel,
+		cacheControl,
+		model,
+	);
+}
+
+function convertMessages(
+	transformedMessages: Message[],
+	isOAuthToken: boolean,
+	cacheControl?: CacheControlEphemeral,
+	allowEmptySignature = false,
+	managedProvider?: string,
+	convertToolDefinitions?: (tools: Tool[]) => BetaTool[],
+	/** The model the request goes to; without it, no breakpoint is put where an earlier request ended. */
+	model?: Model<"anthropic-messages">,
+	/** The fixed thinking budget the request sends, when it thinks with one. */
+	thinkingBudget?: number,
+): ConvertedAnthropicMessages {
+	const params: MessageParam[] = [];
+	const segLevels: Array<readonly [number, AnthropicEffort]> = [];
+	const { state } = convertAnthropicSegment(
+		transformedMessages,
+		isOAuthToken,
+		allowEmptySignature,
+		managedProvider,
+		convertToolDefinitions,
+		model,
+		thinkingBudget,
+		{
+			pendingSystemMessages: [],
+			lastInputCut: undefined,
+			checkpoint: undefined,
+			replyCut: undefined,
+			replyFromModel: false,
+			hasPreferredStrictTools: false,
+		},
+		0,
+		params,
+		segLevels,
+	);
+	const assistantLevels = new Map<number, AnthropicEffort>(segLevels);
+	return finalizeAnthropicMessages(
+		params,
+		state.pendingSystemMessages,
+		assistantLevels,
+		state.checkpoint,
+		state.replyCut,
+		state.replyFromModel,
+		cacheControl,
+		model,
+	);
+}
+
+/** The end of the input a request sent: a message's index in `params`, and how many of its blocks were sent then. */
 interface CacheCut {
-	message: MessageParam;
-	index: number;
-	blocks: number;
+	readonly index: number;
+	readonly blocks: number;
 }
 
 function blockCount(message: MessageParam): number {
@@ -2439,34 +2795,44 @@ function positionsBetween(
 		}
 		return positions;
 	};
-	if (from.index === to.index) return positionsOf(from.message, from.blocks, to.blocks, 0);
-	let positions = positionsOf(from.message, from.blocks, blockCount(from.message), 0);
+	const fromMessage = messages[from.index]!;
+	const toMessage = messages[to.index]!;
+	if (from.index === to.index) return positionsOf(fromMessage, from.blocks, to.blocks, 0);
+	let positions = positionsOf(fromMessage, from.blocks, blockCount(fromMessage), 0);
 	for (let index = from.index + 1; index < to.index && positions < CACHE_LOOKBACK_POSITIONS; index++) {
 		const message = messages[index]!;
 		positions += assistantLevels.has(index) ? 1 : 0;
 		positions += positionsOf(message, 0, blockCount(message), positions);
 	}
 	if (positions >= CACHE_LOOKBACK_POSITIONS) return positions;
-	return positions + positionsOf(to.message, 0, to.blocks, positions);
+	return positions + positionsOf(toMessage, 0, to.blocks, positions);
 }
 
 /**
- * Puts `cacheControl` on the last block `cut` sent, where that request's last breakpoint was, unless it is the last
- * block of `lastMessage`, which has one already. Returns the block, or undefined if it can't take one.
+ * Puts `cacheControl` on the last block `cut` sent (copy-on-write), where that request's last breakpoint was, unless
+ * it is the last block of the last message, which has one already. Returns the block, or undefined if it can't take one.
  */
 function addCacheControlAtCut(
+	params: MessageParam[],
 	cut: CacheCut,
-	lastMessage: MessageParam | undefined,
 	cacheControl: CacheControlEphemeral,
 ): { cache_control?: CacheControlEphemeral | null } | undefined {
-	const { message, blocks } = cut;
-	if (message === lastMessage && blocks === blockCount(message)) return undefined;
-	if (message.content === undefined) return undefined;
+	const { index, blocks } = cut;
+	const message = params[index];
+	if (!message || message.content === undefined) return undefined;
+	if (index === params.length - 1 && blocks === blockCount(message)) return undefined;
 	if (typeof message.content === "string" || blocks === message.content.length) {
-		return addCacheControl(message, cacheControl);
+		return addCacheControlAt(params, index, cacheControl);
 	}
 	const block = message.content[blocks - 1];
-	return block && acceptsCacheControl(block) ? Object.assign(block, { cache_control: cacheControl }) : undefined;
+	if (!block || !acceptsCacheControl(block)) return undefined;
+	const clonedBlock = { ...block, cache_control: cacheControl } as ContentBlockParam & {
+		cache_control?: CacheControlEphemeral | null;
+	};
+	const nextContent = message.content.slice();
+	nextContent[blocks - 1] = clonedBlock;
+	params[index] = { ...message, content: nextContent } as MessageParam;
+	return clonedBlock;
 }
 
 /** Anthropic rejects a request with more cache breakpoints than this. */
@@ -2509,23 +2875,30 @@ function fitCheckpointInBreakpointLimit(
 	}
 }
 
-/** Puts `cacheControl` on the last block of a user or system message; returns that block, or undefined if it can't take one. */
-function addCacheControl(
-	message: MessageParam,
+/** Puts `cacheControl` on the last block of a user or system message (copy-on-write); returns that block, or undefined if it can't take one. */
+function addCacheControlAt(
+	params: MessageParam[],
+	index: number,
 	cacheControl: CacheControlEphemeral,
 ): { cache_control?: CacheControlEphemeral | null } | undefined {
-	if (message.role !== "user" && message.role !== "system") return undefined;
+	const message = params[index];
+	if (!message || (message.role !== "user" && message.role !== "system")) return undefined;
 	if (message.content === undefined) return undefined;
 	if (typeof message.content === "string") {
 		const block = { type: "text" as const, text: message.content, cache_control: cacheControl };
-		message.content = [block];
+		params[index] = { ...message, content: [block] };
 		return block;
 	}
-	const lastBlock = message.content[message.content.length - 1];
+	const lastIdx = message.content.length - 1;
+	const lastBlock = message.content[lastIdx];
 	if (lastBlock && acceptsCacheControl(lastBlock)) {
-		const block = lastBlock as { cache_control?: CacheControlEphemeral | null };
-		block.cache_control = cacheControl;
-		return block;
+		const clonedBlock = { ...lastBlock, cache_control: cacheControl } as ContentBlockParam & {
+			cache_control?: CacheControlEphemeral | null;
+		};
+		const nextContent = message.content.slice();
+		nextContent[lastIdx] = clonedBlock;
+		params[index] = { ...message, content: nextContent } as MessageParam;
+		return clonedBlock;
 	}
 	return undefined;
 }

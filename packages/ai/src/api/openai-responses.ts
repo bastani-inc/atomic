@@ -1,4 +1,5 @@
 import type { ResponseCreateParamsStreaming } from "openai/resources/responses/responses.js";
+import { isReadonlyPayloadHook, markUseConversionCache } from "../internal/conversion-cache.ts";
 import { clampThinkingLevel } from "../models.ts";
 import { githubCopilotEmptyResponse, recordGitHubCopilotFailure } from "../providers/github-copilot-errors.ts";
 import { GitHubCopilotStreamAttempt } from "../providers/github-copilot-stream-attempt.ts";
@@ -35,7 +36,12 @@ import { createStreamDeadline } from "../utils/stream-deadline.ts";
 import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
 import { recordThinkingOffFallback } from "../utils/thinking-off.ts";
 import { recordTlsCertificateRefusal } from "../utils/tls-certificate.ts";
-import { getDeclaredTools, resolveRequestTranscript, resolveTranscriptTools } from "../utils/transcript.ts";
+import {
+	getCurrentTools,
+	getDeclaredTools,
+	resolveRequestTranscript,
+	resolveTranscriptTools,
+} from "../utils/transcript.ts";
 import { createGrammarToolInputProperties } from "./constrained-sampling.ts";
 import {
 	buildCopilotDynamicHeaders,
@@ -194,11 +200,14 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 	options?: OpenAIResponsesOptions,
 ): AssistantMessageEventStream => {
 	const stream = new AssistantMessageEventStream();
-	const normalizedContext = resolveRequestTranscript(context, getCompat(model).supportsMidConvoSystemMessages);
+	const compat = getCompat(model);
+	const copilotContext =
+		model.provider === "github-copilot"
+			? resolveRequestTranscript(context, compat.supportsMidConvoSystemMessages)
+			: context;
 
 	// Start async processing
 	(async () => {
-		const compat = getCompat(model);
 		const output: AssistantMessage = {
 			role: "assistant",
 			content: [],
@@ -236,14 +245,18 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 			const chatGPTBackend = isChatGPTSubscriptionToken(bearerToken(options?.apiKey, options?.headers));
 			const cacheRetention = resolveCacheRetention(options?.cacheRetention, options?.env);
 			const cacheSessionId = cacheRetention === "none" ? undefined : options?.sessionId;
-			const grammarToolInputProperties = createGrammarToolInputProperties(
-				getDeclaredTools(normalizedContext.messages),
-				compat.supportsOpenAIGrammarTools,
-			);
+			const grammarToolInputProperties = compat.supportsOpenAIGrammarTools
+				? createGrammarToolInputProperties(
+						compat.supportsMidConvoSystemMessages
+							? getDeclaredTools(context.messages)
+							: getCurrentTools(context.messages),
+						true,
+					)
+				: new Map<string, string>();
 			const retryTransport = ProviderRetryTransport.for(options);
 			const client = createClient(
 				model,
-				normalizedContext,
+				copilotContext,
 				apiKey,
 				options?.headers,
 				options?.identity,
@@ -254,7 +267,7 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 			);
 			let params = buildParams(
 				model,
-				normalizedContext,
+				context,
 				reasoningOptions,
 				compat,
 				grammarToolInputProperties,
@@ -532,7 +545,7 @@ function buildParams(
 	configurationUpdateEffort: string | undefined,
 ) {
 	const transcriptTools = resolveTranscriptTools(context.messages, getResponsesToolSupport(compat));
-	const messages = convertResponsesMessages(model, context, OPENAI_TOOL_CALL_PROVIDERS, {
+	const convertOptions = {
 		grammarToolInputProperties,
 		supportsMidConvoSystemMessages: compat.supportsMidConvoSystemMessages,
 		supportsAdditionalTools: compat.supportsAdditionalTools,
@@ -542,7 +555,13 @@ function buildParams(
 			supportsOpenAIGrammarTools: compat.supportsOpenAIGrammarTools,
 		},
 		configurationUpdateEffort,
-	});
+	};
+	const messages = convertResponsesMessages(
+		model,
+		context,
+		OPENAI_TOOL_CALL_PROVIDERS,
+		isReadonlyPayloadHook(options?.onPayload) ? markUseConversionCache(convertOptions) : convertOptions,
+	);
 
 	const cacheRetention = resolveCacheRetention(options?.cacheRetention, options?.env);
 	const sendPromptCacheKey = cacheRetention !== "none" && compat.promptCacheKeyMode !== "disabled";

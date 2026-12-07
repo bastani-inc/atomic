@@ -791,8 +791,11 @@ async function constructAgentSession(
 		notifySessionProviderRequestDispatched(session);
 		return sanitizedPayload;
 	};
+	const READONLY_PAYLOAD_HOOK = Symbol.for("atomic.ai.readonly-payload-hook@1");
+	const isPreparePayloadReadonly = (): boolean => !extensionRunnerRef.current?.hasHandlers("before_provider_request");
 	const onPayload: NonNullable<ModelRuntimeSimpleStreamOptions["onPayload"]> = (payload, model) =>
 		preparePayload(payload, model);
+	(onPayload as unknown as Record<symbol, () => boolean>)[READONLY_PAYLOAD_HOOK] = isPreparePayloadReadonly;
 	// A forked subagent keeps the prompt-cache key of the session whose conversation it continues.
 	const requestSessionId = () => options.systemPromptSections?.fork?.sessionId ?? sessionManager.getSessionId();
 
@@ -1000,7 +1003,7 @@ async function constructAgentSession(
 			if (first) {
 				let withdraw: (() => void) | undefined;
 				let closed = false;
-				requestOptions.onPayload = (payload, target) => {
+				const openingPayloadHook: NonNullable<ModelRuntimeSimpleStreamOptions["onPayload"]> = (payload, target) => {
 					const receipt = first;
 					first = undefined;
 					return preparePayload(payload, target, receipt, (wire) => {
@@ -1009,6 +1012,9 @@ async function constructAgentSession(
 						}
 					});
 				};
+				(openingPayloadHook as unknown as Record<symbol, () => boolean>)[READONLY_PAYLOAD_HOOK] =
+					isPreparePayloadReadonly;
+				requestOptions.onPayload = openingPayloadHook;
 				const release = () => {
 					closed = true;
 					first = undefined;
