@@ -25,12 +25,16 @@ function write(file: string, content: string): void {
 	writeFileSync(file, content);
 }
 
+/** A blueprint that applies on every platform, whose knowledge is `contents`. */
+const blueprintKnowing = (name: string, contents: string): string =>
+	`runs-on: [linux, macos, windows]\nknowledge:\n  - name: ${name}\n    contents: ${contents}\n`;
+
 /** A repository whose blueprint knows how to test it, a session that works in it, and an agent folder. */
 async function sessionInRepositoryWithBlueprint() {
 	sandbox = realpathSync(mkdtempSync(join(tmpdir(), "atomic-resume-blueprint-")));
 	const repo = join(sandbox, "repo");
 	mkdirSync(join(repo, ".git"), { recursive: true });
-	write(join(repo, ".atomic", "blueprint.yaml"), "knowledge:\n  - name: test\n    contents: npm run test:repo\n");
+	write(join(repo, ".atomic", "blueprint.yaml"), blueprintKnowing("test", "npm run test:repo"));
 	const agentDir = join(sandbox, "agent");
 	mkdirSync(agentDir);
 	const sessionManager = await SessionManager.create(new MemorySessionStore(), repo);
@@ -81,10 +85,7 @@ describe("a resumed session is told about the blueprints of the checkout it work
 
 	test("the CLI's resume options read the global blueprint from the agent folder they are given", async () => {
 		const { repo, agentDir, sessionManager } = await sessionInRepositoryWithBlueprint();
-		write(
-			join(agentDir, "blueprint.yaml"),
-			"knowledge:\n  - name: everywhere\n    contents: echo global-knowledge\n",
-		);
+		write(join(agentDir, "blueprint.yaml"), blueprintKnowing("everywhere", "echo global-knowledge"));
 
 		const prepared = await prepareSessionResume(
 			sessionManager,
