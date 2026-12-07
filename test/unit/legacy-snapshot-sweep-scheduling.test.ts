@@ -62,6 +62,7 @@ describe("when pre-0.11 snapshot entries are cleared", () => {
 			deferredAt - firstAt >= intervalMs - TIMER_SLACK_MS,
 			`the deferred pass started ${deferredAt - firstAt} ms after the first`,
 		);
+		await waitFor(() => observed.backgroundPasses.finished === 2, "the deferred pass to end");
 	});
 
 	test("a pending background pass does not keep the process alive", async () => {
