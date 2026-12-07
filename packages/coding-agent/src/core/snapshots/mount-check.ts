@@ -300,7 +300,9 @@ export async function checkSnapshotMounting(options: {
 		if (inUse(attachment)) left = attachment;
 	}
 	// A creation that couldn't detach what it attached (or tell) names the image it kept: its folder stays, too.
-	const creationLeft = failure?.cause instanceof NewImageLeftAttached;
+	const creationLeft =
+		failure?.cause instanceof NewImageLeftAttached ||
+		(staging !== undefined && (await holdsKeptNewImage(staging.folder)));
 	if (staging !== undefined && left === undefined && !creationLeft)
 		await rm(staging.folder, { recursive: true, force: true }).catch(() => {});
 

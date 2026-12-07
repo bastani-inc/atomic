@@ -2768,6 +2768,14 @@ const WINDOWS_DISKPART_DISKS_CHANGED: readonly { readonly exit: number; readonly
 /** How many times the image script runs diskpart before it gives up on {@link WINDOWS_DISKPART_DISKS_CHANGED}. */
 const WINDOWS_DISKPART_TRIES = 3;
 
+/**
+ * PowerShell function `AtomicAttached $path` answering `$true` or `$false` only when Windows returns exactly one disk
+ * image record for `$path` whose `Attached` is a boolean, and throwing otherwise: no record, several, or a record
+ * without that answer never pass for "detached".
+ */
+const WINDOWS_ATTACHED_FUNCTION =
+	"function AtomicAttached([string]$path) { $records = @(Get-DiskImage -ImagePath $path -ErrorAction Stop); if ($records.Count -ne 1 -or $records[0].Attached -isnot [bool]) { throw ('Windows did not say whether ' + $path + ' is attached') }; return $records[0].Attached }";
+
 /** Exit code of the image script when a file is already at the new name it would make the image under. */
 const WINDOWS_CREATE_STAGED_TAKEN = 8;
 
@@ -2852,6 +2860,7 @@ export function windowsCreateImageScript(imagePath: string, sizeBytes: number, s
 		`$img = ${psEscapeSingle(imagePath)}`,
 		`$new = ${psEscapeSingle(stagedPath)}`,
 		"$diskpart = (Join-Path ([Environment]::SystemDirectory) 'diskpart.exe')",
+		WINDOWS_ATTACHED_FUNCTION,
 		`Add-Type -TypeDefinition ${psEscapeSingle(WINDOWS_FILE_IDENTITY_SOURCE)}`,
 		`if (Test-Path -LiteralPath $new) { [Console]::Error.WriteLine('A file is already at the new image path ' + $new + '; nothing was created'); exit ${WINDOWS_CREATE_STAGED_TAKEN} }`,
 		"$dpFile = $new + '.diskpart'",
@@ -2883,11 +2892,11 @@ export function windowsCreateImageScript(imagePath: string, sizeBytes: number, s
 		"  $part = $disk | New-Partition -UseMaximumSize",
 		"  $part | Format-Volume -FileSystem NTFS -NewFileSystemLabel AtomicWorktree -Confirm:$false | Out-Null",
 		"  Dismount-DiskImage -ImagePath $new | Out-Null",
-		"  if ((Get-DiskImage -ImagePath $new).Attached) { throw ('The new image is still attached after Dismount-DiskImage: ' + $new) }",
+		"  if ((AtomicAttached $new) -ne $false) { throw ('The new image is still attached after Dismount-DiskImage: ' + $new) }",
 		"} finally { $own.Dispose() }",
 		// An image already at the path asked for is detached, so the caller can rename the new one over it: only when
 		// Windows confirms it is detached, never when it can't say.
-		"if (Test-Path -LiteralPath $img) { try { $old = Get-DiskImage -ImagePath $img -ErrorAction Stop; if ($old.Attached) { Dismount-DiskImage -ImagePath $img -ErrorAction Stop | Out-Null; $old = Get-DiskImage -ImagePath $img -ErrorAction Stop } } catch { throw ('Windows cannot tell whether the image to replace is detached: ' + $img + ' (' + $_.Exception.Message + '); nothing was replaced') }; if ($old.Attached) { throw ('The image to replace is still attached: ' + $img + '; nothing was replaced') } }",
+		"if (Test-Path -LiteralPath $img) { try { $oldAttached = AtomicAttached $img; if ($oldAttached -ne $false) { Dismount-DiskImage -ImagePath $img -ErrorAction Stop | Out-Null; $oldAttached = AtomicAttached $img } } catch { throw ('Windows cannot tell whether the image to replace is detached: ' + $img + ' (' + $_.Exception.Message + '); nothing was replaced') }; if ($oldAttached -ne $false) { throw ('The image to replace is still attached: ' + $img + '; nothing was replaced') } }",
 	].join("; ");
 }
 
@@ -2902,10 +2911,10 @@ export function windowsSettleNewImageScript(stagedPath: string): string {
 		"$ErrorActionPreference = 'Stop'",
 		`$new = ${psEscapeSingle(stagedPath)}`,
 		"if (-not (Test-Path -LiteralPath $new)) { 'GONE'; exit 0 }",
-		"$di = Get-DiskImage -ImagePath $new -ErrorAction SilentlyContinue",
-		"if (-not $di) { 'UNKNOWN'; exit 0 }",
-		"if ($di.Attached) { try { Dismount-DiskImage -ImagePath $new | Out-Null } catch { }; $di = Get-DiskImage -ImagePath $new -ErrorAction SilentlyContinue }",
-		"if (-not $di) { 'UNKNOWN' } elseif ($di.Attached) { 'ATTACHED' } else { 'DETACHED' }",
+		WINDOWS_ATTACHED_FUNCTION,
+		"try { $attached = AtomicAttached $new } catch { 'UNKNOWN'; exit 0 }",
+		"if ($attached) { try { Dismount-DiskImage -ImagePath $new | Out-Null } catch { }; try { $attached = AtomicAttached $new } catch { 'UNKNOWN'; exit 0 } }",
+		"if ($attached) { 'ATTACHED' } else { 'DETACHED' }",
 	].join("; ");
 }
 
