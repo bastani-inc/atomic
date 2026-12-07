@@ -4842,7 +4842,11 @@ function unescapeMountInfoPath(path: string): string {
  * anything else attached there, or a `folder` that is a link, is refused rather than detached.
  */
 export async function detachLeftoverReadOnlyCopy(folder: string, imagePath: string): Promise<void> {
-	const here = await lstat(folder).catch(() => undefined);
+	// Only a folder that isn't there is nothing to detach: one that can't be looked at may hold a copy.
+	const here = await lstat(folder).catch((error: NodeJS.ErrnoException) => {
+		if (error.code === "ENOENT") return undefined;
+		throw error;
+	});
 	if (here === undefined) return;
 	if (!here.isDirectory()) throw new Error(`"${folder}" isn't a folder, so Atomic leaves it as it is.`);
 	const mountPoint = join(await realpath(dirname(folder)), basename(folder));

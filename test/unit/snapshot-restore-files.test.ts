@@ -53,7 +53,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", asyn
 	};
 });
 
-const { attachPrivateLinuxCopyReadOnly } = await import(
+const { attachPrivateLinuxCopyReadOnly, detachLeftoverReadOnlyCopy } = await import(
 	"../../packages/coding-agent/src/core/snapshots/image-platform.js"
 );
 
@@ -408,6 +408,14 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 		const linked = join(stateDir, `.atomic-restore-files-2147483645-${tag}-AbCdEf`);
 		mkdirSync(join(linked, "target"), { recursive: true });
 		symlinkSync(outside, join(linked, "target", "files"));
+		// A killed restore's folder whose copy can't be looked at is left alone too: it may hold an attached copy.
+		const unprivileged = process.getuid?.() !== 0;
+		const locked = join(stateDir, `.atomic-restore-files-2147483644-${tag}-AbCdEf`);
+		mkdirSync(join(locked, "target", "files"), { recursive: true });
+		if (unprivileged) {
+			chmodSync(join(locked, "target"), 0o000);
+			cleanups.push(() => chmodSync(join(locked, "target"), 0o755));
+		}
 
 		const report = await restoreFilesInPlace({
 			cwd: wt.cwd,
@@ -424,6 +432,7 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 		assert.equal(existsSync(running), true);
 		assert.equal(existsSync(linked), true);
 		assert.equal(readFileSync(join(outside, "keep.txt"), "utf8"), "outside\n");
+		if (unprivileged) assert.equal(existsSync(join(locked, "target")), true, "a folder it can't look into stays");
 	});
 
 	test("a file a running program writes after the first save is kept and reported, never overwritten", async (context) => {
@@ -546,6 +555,24 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
 		assert.equal(await readRestoreFilesMarker(stateDir), undefined);
 	});
+});
+
+describe("a copy a killed restore left", () => {
+	test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)(
+		"whose folder can't be looked at is never taken for one with nothing attached",
+		async () => {
+			const root = mkdtempSync(join(tmpdir(), "atomic-restore-files-locked-"));
+			tempDirs.push(root);
+			mkdirSync(join(root, "target", "files"), { recursive: true });
+			chmodSync(join(root, "target"), 0o000);
+			cleanups.push(() => chmodSync(join(root, "target"), 0o755));
+
+			await assert.rejects(
+				detachLeftoverReadOnlyCopy(join(root, "target", "files"), join(root, "target", "generation.img")),
+				(error: NodeJS.ErrnoException) => error.code === "EACCES",
+			);
+		},
+	);
 });
 
 describe("restoring files in place where it isn't available", () => {

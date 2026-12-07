@@ -210,9 +210,10 @@ async function removeLeftoverStaging(stateDir: string): Promise<void> {
 				await detachLeftoverReadOnlyCopy(join(staging, copy, "files"), join(staging, copy, "generation.img"));
 			}
 		} catch {
-			// Something other than its own copy is there: leave the folder as it is.
+			// Something other than its own copy is there, or it can't be looked at: leave the folder as it is.
 			continue;
 		}
+		if (await mayHoldMount(staging)) continue;
 		await rm(staging, { recursive: true, force: true });
 	}
 }
