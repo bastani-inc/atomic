@@ -92,20 +92,19 @@ export function bashUntraced(body: string): string {
 }
 
 /**
- * A test that holds only when `<builtin> eval` runs bash's own `eval`, enabled, where it is called: in the function
- * `caller`, or at a command's top level. Its text then reaches no function. The evidence comes from bash itself, in
- * `FUNCNAME`: `builtin` replaced by a function that passes its arguments on runs them a frame deeper, where `FUNCNAME`
- * names that function, and one that does nothing or only prints them can't make the first test hold and the second
- * fail. A disabled `eval` fails the first. At the top level `FUNCNAME` is unset, unless the environment brought a
- * variable of that name, which fails the test too.
+ * A test, run in the function `caller`, that holds only when `<builtin> eval` runs bash's own `eval`, enabled, in that
+ * function's frame. Its text then reaches no function. The evidence is bash's own name for the frame, in `FUNCNAME`:
+ * `builtin` replaced by a function that passes its arguments on runs them a frame deeper, where `FUNCNAME` names that
+ * function, and one that does nothing or only prints them can't make the first test hold and the second fail. A
+ * disabled `eval` fails the first, and so does a `FUNCNAME` that was unset or replaced by a variable, which no longer
+ * names the frame.
  */
-function bashEvalIsOwn(builtin: "\\builtin" | "builtin", caller?: string): string {
-	const [here, elsewhere] =
-		caller === undefined
-			? [`-z $\{FUNCNAME+x}`, `-n $\{FUNCNAME+x}`]
-			: [`$\{FUNCNAME-} == ${caller}`, `$\{FUNCNAME-} != ${caller}`];
-	return `${builtin} eval '[[ ${here} ]]' 2>/dev/null && ! ${builtin} eval '[[ ${elsewhere} ]]' 2>/dev/null`;
+function bashEvalIsOwn(builtin: "\\builtin" | "builtin", caller: string): string {
+	return `${builtin} eval '[[ $\{FUNCNAME-} == ${caller} ]]' 2>/dev/null && ! ${builtin} eval '[[ $\{FUNCNAME-} != ${caller} ]]' 2>/dev/null`;
 }
+
+/** The function a command's first line defines to run {@link bashEvalIsOwn}; it removes itself as it runs. */
+const EVAL_CHECK = "__atomic_eval_check";
 
 /**
  * The bash command that runs what `file` holds at a command's top level: `eval` of its text, where `.` would source it.
@@ -115,13 +114,13 @@ function bashEvalIsOwn(builtin: "\\builtin" | "builtin", caller?: string): strin
  * shell's path as the command's own do (`/bin/bash: line 7: cd: …`), or with `environment:` in bash 5.1 and 5.2. The
  * deferred loader reads its file with `eval` too.
  *
- * The text is an argument of `builtin`, so it is read only when {@link bashEvalIsOwn} holds. Otherwise, as when the
- * environment brings a `builtin` function or BASH_ENV disables `eval`, the file is sourced with `.`, which hands
- * `builtin` only its path, and errors name it again.
+ * The text is an argument of `builtin`, so it is read only when {@link bashEvalIsOwn} holds in a function of its own.
+ * Otherwise, as when the environment brings a `builtin` function or BASH_ENV disables `eval`, the file is sourced with
+ * `.`, which hands `builtin` only its path, and errors name it again.
  */
 export function bashReadFile(file: string): string {
 	const path = posixQuote(file);
-	return `if ${bashEvalIsOwn("\\builtin")}; then \\builtin eval "$(< ${path})"; else \\builtin . ${path}; fi`;
+	return `${EVAL_CHECK}() { \\builtin unset -f ${EVAL_CHECK}; ${bashEvalIsOwn("\\builtin", EVAL_CHECK)}; }; if ${EVAL_CHECK}; then \\builtin eval "$(< ${path})"; else \\builtin . ${path}; fi`;
 }
 
 function definitionLine(definition: string, isolate: boolean): string {

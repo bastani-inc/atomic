@@ -685,7 +685,7 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		await files.dispose();
 	});
 
-	test("a `builtin` function that passes its arguments on, where `declare` is disabled, never gets the text", async () => {
+	test("a `builtin` function that passes its arguments on never gets the text, even with `declare` disabled or FUNCNAME unset", async () => {
 		bashrc(
 			[
 				"alias hi='echo hi'",
@@ -698,17 +698,24 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		);
 		const files = startupFiles();
 		const setup = await files.prepare("bash", undefined);
-		const bashEnv = join(sandbox, "bash-env.sh");
-		writeFileSync(bashEnv, "enable -n declare\n");
+		const noDeclare = join(sandbox, "no-declare.sh");
+		writeFileSync(noDeclare, "enable -n declare\n");
+		const noFuncname = join(sandbox, "no-funcname.sh");
+		writeFileSync(noFuncname, "unset FUNCNAME\n");
 		const forward = '() { echo "builtin $*"; command builtin "$@"; }';
 
-		const inherited = runWith(setup, "hi", { BASH_ENV: bashEnv, "BASH_FUNC_builtin%%": forward });
-		const defined = runWith(setup, `enable -n declare; builtin${forward}; run h`);
+		const results = [
+			runWith(setup, "hi", { BASH_ENV: noDeclare, "BASH_FUNC_builtin%%": forward }),
+			runWith(setup, "hi", { BASH_ENV: noFuncname, "BASH_FUNC_builtin%%": forward }),
+			runWith(setup, `enable -n declare; builtin${forward}; run h`),
+			runWith(setup, `unset FUNCNAME; builtin${forward}; run h`),
+		];
 
-		for (const result of [inherited, defined])
+		for (const result of results)
 			for (const marker of ["TOP-MARKER", "DEFERRED-MARKER"])
 				assert.ok(!result.output.includes(marker), result.output);
-		assert.match(inherited.output, /^hi$/m);
+		assert.match(results[0].output, /^hi$/m);
+		assert.match(results[1].output, /^hi$/m);
 		await files.dispose();
 	});
 
