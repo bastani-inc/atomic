@@ -26,8 +26,8 @@ function folder(): string {
 	return directory;
 }
 
-const MOVE_FIX =
-	"Keep snapshots.imageDir on a local file system (ext4, XFS, APFS or NTFS), or pass --force (force: true) to replace what is at the target.";
+// Called without a caller's force option, as here, the move offers only the fix that needs none.
+const MOVE_FIX = "Keep snapshots.imageDir on a local file system (ext4, XFS, APFS or NTFS).";
 
 describe("the restore slot", () => {
 	test("a move that the file system can't make without replacing is refused as an I/O error that names both paths and the fix", async () => {
