@@ -346,7 +346,8 @@ export async function resolveSessionStore(cwd: string, options: SessionStorageOp
 		options.sessionStorePath === undefined &&
 		options.sessionDir === undefined
 	) {
-		await mkdir(agentDir, { recursive: true });
+		// Private whatever the umask, as `main` makes it: the store's folders must be ones no other account can change.
+		await mkdir(agentDir, { recursive: true, mode: 0o700 });
 		selection = (await select()) as StorageSelection;
 	}
 	// Released sessions' history that a killed process left in this agent directory goes, once per process (#4502).

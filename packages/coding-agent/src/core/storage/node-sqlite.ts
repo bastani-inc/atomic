@@ -2979,7 +2979,9 @@ export async function openNodeSqliteDatabase(
 	let connection: SqliteConnection | undefined;
 	let opening: NodeSqliteDatabase | undefined;
 	try {
-		if (!readOnly && targetFile !== undefined) await mkdir(dirname(targetFile), { recursive: true });
+		// A store's missing folders are made private whatever the umask (one that is there keeps its mode): `atomic storage
+		// cleanup` refuses a store in a folder another account, or another member of its group, could change.
+		if (!readOnly && targetFile !== undefined) await mkdir(dirname(targetFile), { recursive: true, mode: 0o700 });
 		heldOpenLock = await acquireOpenLock(targetFile, readOnly, busyTimeoutMs);
 		// The directory of this connection's write-lock record, made ready while the connection opens. It is named after
 		// the file the open lock names, which is the database's own unless a link takes the open elsewhere.

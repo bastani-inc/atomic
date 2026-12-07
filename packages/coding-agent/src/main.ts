@@ -1,3 +1,4 @@
+import { mkdir } from "node:fs/promises";
 import type { ThinkingLevel } from "@bastani/atomic-agent-core";
 import { drainPendingOAuthRotations, normalizeProviderId } from "@bastani/atomic-ai";
 import { setCapabilityOverrides } from "@bastani/atomic-tui";
@@ -482,6 +483,12 @@ export async function main(argv: string[], options?: MainOptions) {
 	validateForkFlags(parsed);
 	validateSessionIdFlags(parsed);
 
+	// Before a session's startup writes to it, Atomic's folder, and the folder above it, are requested with mode 700, so
+	// a shell with umask 002, Ubuntu's default, doesn't make them writable by the group: `atomic storage cleanup` refuses
+	// a store in a folder another account could change. A folder that is there keeps its mode, and one that can't be
+	// made is left to the code that writes to it, as before. Help and the model list only print, so they make nothing.
+	if (!parsed.help && parsed.listModels === undefined && !usageCommand)
+		await mkdir(agentDir, { recursive: true, mode: 0o700 }).catch(() => undefined);
 	const projectTrustStore = new ProjectTrustStore(agentDir);
 	const startupHasTrustInputs = hasProjectTrustInputs(cwd);
 	const startupStoredProjectTrust = startupHasTrustInputs ? projectTrustStore.get(cwd) : null;
