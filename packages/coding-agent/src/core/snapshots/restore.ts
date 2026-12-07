@@ -20,7 +20,7 @@
 import { randomUUID } from "node:crypto";
 import { chmod, link, lstat, mkdir, mkdtemp, rename, rm, rmdir, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import {
 	DEFAULT_SNAPSHOT_GRACE_SECONDS,
 	ENV_SNAPSHOTS_EXPECT,
@@ -257,23 +257,20 @@ function layerChunkKeys(layers: readonly BlockdiffManifestLayer[]): string[] {
 
 /**
  * Builds `stagedImagePath` from the base and a generation's layers, reassembled at `layerBdiffPaths`, applied in order.
- * The first layer starts from a copy of the base. Where that copy could share the base's blocks (reflink, block
- * clone), each later layer starts from such a copy of the image before it, so a layer moves no more than its own
- * ranges; elsewhere each later layer is written into the staged image in place. Only the staged image and files in
- * `scratchDir` are written, so a stop partway changes nothing that is in use.
+ * The first layer starts from a copy of the base, which shares the base's blocks where the file system can (reflink,
+ * block clone). Each later layer is written into the staged image in place, so it costs only its own ranges, never a
+ * copy of the whole image. Only the staged image is written, so a stop partway changes nothing that is in use.
  */
 async function applyLayersToStagedImage(options: {
 	readonly baseFile: string;
 	readonly layerBdiffPaths: readonly string[];
 	readonly stagedImagePath: string;
-	readonly scratchDir: string;
 	readonly verify: boolean;
 	readonly onLayerApplied: (index: number) => void;
 	readonly signal?: AbortSignal;
 }): Promise<{ readonly targetSize: number; readonly usedReflink: boolean; readonly targetSha256?: string }> {
-	const native = loadNativeBlockdiff();
 	const lastIndex = options.layerBdiffPaths.length - 1;
-	const first = await native.blockdiffApply({
+	const first = await loadNativeBlockdiff().blockdiffApply({
 		bdiffInput: options.layerBdiffPaths[0]!,
 		targetFile: options.stagedImagePath,
 		baseFile: options.baseFile,
@@ -283,34 +280,21 @@ async function applyLayersToStagedImage(options: {
 	if (lastIndex === 0) return first;
 	// Cached bases are stored read-only (0444): the staged copy must be writable to take later layers.
 	await chmod(options.stagedImagePath, process.platform === "win32" ? 0o666 : 0o600);
-	let result: { targetSize: number; usedReflink: boolean; targetSha256?: string } = first;
+	let targetSize = first.targetSize;
 	for (let index = 1; index <= lastIndex; index += 1) {
 		options.signal?.throwIfAborted();
-		const bdiffInput = options.layerBdiffPaths[index]!;
-		if (first.usedReflink) {
-			const next = join(options.scratchDir, `layer-${index + 1}${extname(options.stagedImagePath)}`);
-			const step = await native.blockdiffApply({
-				bdiffInput,
-				targetFile: next,
-				baseFile: options.stagedImagePath,
-				verify: options.verify && index === lastIndex,
-			});
-			await rename(next, options.stagedImagePath);
-			result = {
-				targetSize: step.targetSize,
-				usedReflink: result.usedReflink && step.usedReflink,
-				targetSha256: step.targetSha256,
-			};
-		} else {
-			const step = await applyBdiffInPlace(options.stagedImagePath, bdiffInput, { signal: options.signal });
-			result = { targetSize: step.targetSize, usedReflink: false };
-		}
+		targetSize = (
+			await applyBdiffInPlace(options.stagedImagePath, options.layerBdiffPaths[index]!, { signal: options.signal })
+		).targetSize;
 		options.onLayerApplied(index);
 	}
-	if (options.verify && result.targetSha256 === undefined) {
-		result = { ...result, targetSha256: (await sha256FileStreaming(options.stagedImagePath, options.signal)).sha256 };
-	}
-	return result;
+	return {
+		targetSize,
+		usedReflink: first.usedReflink,
+		...(options.verify
+			? { targetSha256: (await sha256FileStreaming(options.stagedImagePath, options.signal)).sha256 }
+			: {}),
+	};
 }
 
 function findGenerationRecord(
@@ -1812,7 +1796,6 @@ async function restoreSnapshotAttempt(
 			baseFile: ensuredBase.filePath,
 			layerBdiffPaths,
 			stagedImagePath,
-			scratchDir: tempDir,
 			verify: Boolean(manifestToApply.diff.targetRawSha256),
 			onLayerApplied: (index) => {
 				appliedDiffBytes += layers[index]!.diffDataBytes;

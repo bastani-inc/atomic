@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { blockdiffCreate } from "@bastani/atomic-natives";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import {
 	manifestObjectKey,
 	openSnapshotObjectStore,
@@ -18,6 +18,7 @@ import {
 	restoreSnapshot,
 	saveSnapshot,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { loadNativeBlockdiff } from "../../packages/coding-agent/src/core/snapshots/native-blockdiff.js";
 import { spawnSyncCollect } from "../helpers/runtime.js";
 import {
 	BLOCK,
@@ -36,6 +37,7 @@ type Json = Record<string, unknown>;
 const stores: SnapshotObjectStore[] = [];
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	while (stores.length > 0) await stores.pop()!.close();
 	removeSnapshotSandboxes();
 });
@@ -261,6 +263,33 @@ describe("restoring a generation stacked from layers", () => {
 				`generation ${generation}`,
 			);
 		}
+	});
+
+	test("where the first layer shares the base's blocks, the later layers are written in place, not through image copies", async () => {
+		const chain = await stackedChain();
+		const { sandbox, snapshots } = chain;
+		const native = loadNativeBlockdiff();
+		const apply = native.blockdiffApply.bind(native);
+		const layerApplies: string[] = [];
+		// Report every apply as sharing blocks, as XFS, btrfs and ReFS do, whatever this machine's file system can.
+		vi.spyOn(native, "blockdiffApply").mockImplementation(async (options) => {
+			if (/layer-\d+\.bdiff$/u.test(options.bdiffInput)) layerApplies.push(options.bdiffInput);
+			return { ...(await apply(options)), usedReflink: true };
+		});
+		const head = await restoreSnapshot({
+			cwd: sandbox.mount("shared-blocks"),
+			chain: STACK,
+			snapshots,
+			agentDir: sandbox.agentDir,
+			env: {},
+		});
+		assert.ok(head.status === "restored" && readFileSync(head.imagePath).equals(readFileSync(chain.images[4]!)));
+		assert.equal(head.status === "restored" && head.usedReflink, true);
+		// Generation 5 stacks three layers: only the first goes through a copy of the base.
+		assert.deepEqual(
+			layerApplies.map((path) => path.split(/[\\/]/u).at(-1)),
+			["layer-1.bdiff"],
+		);
 	});
 
 	test("a rollback to a stacked generation restores it and publishes its layers as the new head", async () => {
