@@ -34,6 +34,17 @@ const FUTURE: SerializedIntercomBrokerError = {
 	fields: { attempts: [1, 2], phase: "later" },
 };
 
+test("an Intercom broker successor timeout gives its attempts, the time they took rounded up and the limit rounded down (#7467)", () => {
+	assert.equal(
+		new IntercomBrokerSuccessorTimeoutError({ timeoutMs: 15_000, elapsedMs: 15_020, attempts: 3 }).message,
+		`Intercom registration timed out waiting for a broker to replace a retiring one: 3 attempts over 16 seconds (limit 15 seconds) (broker-successor-timeout). ${HINT}`,
+	);
+	assert.match(
+		new IntercomBrokerSuccessorTimeoutError(FIELDS).message,
+		/14 attempts over 11 seconds \(limit 10 seconds\)/,
+	);
+});
+
 test("an Intercom broker successor timeout serializes its fields and rehydrates as itself with the given cause (#4496)", () => {
 	const form = serialized();
 	assert.deepEqual(form, {

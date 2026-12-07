@@ -4,7 +4,7 @@ sidebarTitle: "Extension API"
 description: "Reference for ExtensionContext, ExtensionToolContext, ExtensionCommandContext, ExtensionAPI methods, and typed errors."
 ---
 
-Use this reference to look up `ExtensionContext`, `ExtensionToolContext`, `ExtensionCommandContext`, `ExtensionAPI` methods, and typed error classes exported from `@bastani/atomic`.
+This reference is for extension authors. Use it to look up `ExtensionContext`, `ExtensionToolContext`, `ExtensionCommandContext`, `ExtensionAPI` methods, and typed error classes exported from `@bastani/atomic`.
 
 For setup and discovery locations, see [Build extensions](/extensions). For extension structure and custom tools, see [Write an extension](/extensions/authoring). For embedding Atomic in Node.js, see [TypeScript SDK](/sdk), [SDK extensions](/sdk/reference#extensions), and [Structured decisions](/sdk/structured-decisions).
 
@@ -283,7 +283,7 @@ atomic.on("session_start", (_event, ctx) => {
 });
 ```
 
-`atomic.getCommands()` returns the same advertised `/skill:<name>` and `/skill:<name>@<source>` names. See [Skill commands](/skills#skill-commands).
+`atomic.getCommands()` returns the same advertised `/skill:NAME` and `/skill:NAME@SOURCE` names, where `NAME` is the skill's name and `SOURCE` is the qualifier Atomic adds when two skills share that name, such as `builtin`. See [Skill commands](/skills#skill-commands).
 
 ### Additional optional context properties
 
@@ -684,7 +684,7 @@ Flag registration and parsing follow these rules:
 - `default`, if supplied, must match `type` (`boolean` or `string`) or `registerFlag()` throws.
 - Across extensions, the **first** extension registering a flag name wins.
 - `atomic.getFlag(name)` reads **only** flags registered by that same extension; it returns `undefined` for other extensions' flags or built-in CLI flags.
-- Passing a `type: "string"` flag without a value produces `Extension flag "--<name>" requires a value`. Passing an unregistered `--flag` produces `Unknown option: --<name>` (or `Unknown options: ...` when multiple flags are unknown).
+- Passing a `type: "string"` flag without a value produces `Extension flag "--NAME" requires a value`, where `NAME` is the flag's name. Passing an unregistered `--flag` produces `Unknown option: --NAME` (or `Unknown options: ...` when multiple flags are unknown).
 
 <Warning>
 **Boolean flag parsing pitfalls:** CLI arguments are parsed before extensions load, so an unknown flag followed by a non-flag word (`atomic --plan "fix bug"`) consumes `"fix bug"` as the flag's value. When `plan` later resolves as `type: "boolean"`, `"fix bug"` is **silently discarded** and `plan` is set to `true`. Likewise, `--plan=false` still sets a boolean flag to `true`. Place positional prompts before boolean extension flags, or separate them with `--` (`atomic --plan -- "fix bug"`).
@@ -754,7 +754,7 @@ The following table describes every `AgentPanelItem` field:
 | `question`, `choices`, `promptId` | Prompt details for `input` items (change `promptId` for every new question). |
 | `reason`, `waitingOn`, `queued`, `endedAt`, `runGeneration` | Failure summary, waiting label, queued message count, finish timestamp (epoch ms), and monotonic per-item run counter. |
 
-Optional actions (`open`, `stop`, and `answer`) return `{ ok: true }` or `{ ok: false, reason }` (for `open`, `false` keeps `/tasks` open and shows `Could not open <name>`). Check `options.promptId` and `options.choiceIndex` in `answer()` rather than matching display labels.
+Optional actions (`open`, `stop`, and `answer`) return `{ ok: true }` or `{ ok: false, reason }` (for `open`, `false` keeps `/tasks` open and shows `Could not open NAME`, where `NAME` is the item's name). Check `options.promptId` and `options.choiceIndex` in `answer()` rather than matching display labels.
 
 Exported types and standalone helpers are `AgentPanelSource`, `AgentPanelItem`, `AgentPanelState`, `AgentPanelActionResult`, `AgentPanelOpenOptions`, `AgentPanelAnswerOptions`, `AgentPanelSourceRegistration`, `AgentPanelSession`, `agentPanelItems(session)`, `subscribeAgentPanel(session, listener)`, `openAgentPanelItem`, `stopAgentPanelItem`, `answerAgentPanelItem`, `dismissedAgentPanelItems(session)`, and `agentPanelTaskId(id)`.
 
@@ -914,7 +914,7 @@ await atomic.registerProvider("corporate-ai", {
 - `streamSimple`: Custom streaming implementation for non-standard APIs.
 - `oauth`: OAuth configuration with `name`, optional `loginLabel`, optional `usesCallbackServer`, `login(callbacks, signal)`, `refreshToken(credentials, signal)`, `getApiKey(credentials)`, and optional `modifyModels(models, credentials)`.
 
-**OAuth refresh contract:** Atomic doesn't abort the `refreshToken` `signal` on timeout because a provider might already have rotated the refresh token after receiving the request. Callers stop waiting after 60 seconds while the exchange keeps running and saves rotated credentials when done (on normal exit, Atomic waits up to three seconds). Don't add your own timeout or retry a rotated refresh token. If the provider permanently rejects the sign-in (such as `invalid_grant`), throw `OAuthRefreshRejectedError` (exported from `@bastani/atomic`) so Atomic prompts for `/login <provider>`.
+**OAuth refresh contract:** Atomic doesn't abort the `refreshToken` `signal` on timeout because a provider might already have rotated the refresh token after receiving the request. Callers stop waiting after 60 seconds while the exchange keeps running and saves rotated credentials when done (on normal exit, Atomic waits up to three seconds). Don't add your own timeout or retry a rotated refresh token. If the provider permanently rejects the sign-in (such as `invalid_grant`), throw `OAuthRefreshRejectedError` (exported from `@bastani/atomic`) so Atomic prompts for `/login PROVIDER`, where `PROVIDER` is your provider's name.
 
 See [Custom providers](/custom-provider) for full details.
 
@@ -1054,6 +1054,6 @@ The following table lists the error classes, codes, and type guards exported fro
 | Host input errors (`Error & { code }`) | `HumanInputUnavailable`, `HumanInputCancelled`, `InvalidHostInput`, `SessionClosed` | Dialog (`select`, `confirm`, `input`, `editor`) or `custom()` called without an available UI or `humanInput` adapter, cancelled by host or session teardown, invalid adapter response, or closed session. | Check `error.code` (for example `HumanInputUnavailable` in print or JSON mode without `humanInput`). |
 | `LlamaServerUnreachableError` (`LlamaServerError`) | `server-unreachable` | A `llama.cpp` router request failed before any response (connection refused, DNS error, or TLS mismatch). | `serverUrl`, `detail`; `retryable: true`. Start `llama serve` or fix URL with `/login llama.cpp` or `LLAMA_BASE_URL`. |
 | `LlamaServerRequestError` (`LlamaServerError`) | `request-rejected` | The runtime refused to send a `llama.cpp` request (credentials in URL or blocked port such as `6000`). | `serverUrl`, `detail`; `retryable: false`. Use a plain `http` or `https` URL without embedded credentials. |
-| `OAuthRefreshRejectedError` | *(OAuth refresh)* | Thrown by an extension's `oauth.refreshToken()` when the provider permanently rejects stored credentials (such as `invalid_grant`). | Prompts for re-authentication with `/login <provider>`. |
+| `OAuthRefreshRejectedError` | *(OAuth refresh)* | Thrown by an extension's `oauth.refreshToken()` when the provider permanently rejects stored credentials (such as `invalid_grant`). | Prompts for re-authentication with `/login PROVIDER`, where `PROVIDER` is the provider's name. |
 | `DecisionModelUnavailableError` | *(decision model)* | `ctx.getDecisionModel()` called in a host without decision-model support (`reason: "host-unsupported"`). | Check host support or handle gracefully before invoking decision helpers. |
 | `MissingSessionCwdError` | `session-cwd-missing` | `ctx.switchSession()` targeted a session whose recorded working directory no longer exists. | Guard with `isMissingSessionCwdError(error)`. |

@@ -171,7 +171,7 @@ export class IntercomBrokerSuccessorTimeoutError extends IntercomBrokerError {
 	constructor(fields: IntercomBrokerSuccessorTimeoutFields, options?: ErrorOptions) {
 		super(
 			SUCCESSOR_TIMEOUT_CODE,
-			`Intercom registration timed out waiting for a broker to replace a retiring one: ${fields.attempts} attempts over ${formatDurationText(fields.elapsedMs)} of ${formatDurationText(fields.timeoutMs)} (${SUCCESSOR_TIMEOUT_CODE}). ${SUCCESSOR_TIMEOUT_HINT}`,
+			`Intercom registration timed out waiting for a broker to replace a retiring one: ${fields.attempts} attempts over ${formatDurationText(fields.elapsedMs, "up")} (limit ${formatDurationText(fields.timeoutMs, "down")}) (${SUCCESSOR_TIMEOUT_CODE}). ${SUCCESSOR_TIMEOUT_HINT}`,
 			{
 				...options,
 				hint: SUCCESSOR_TIMEOUT_HINT,
