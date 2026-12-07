@@ -467,9 +467,13 @@ describe("descriptors and clones a mount helper hands over", () => {
 			dirs.push(dir);
 			const socket = join(dir, "helper.sock");
 			const openConnections = new Set<import("node:net").Socket>();
+			let receivedOp: string | undefined;
 			const server = createServer((connection) => {
 				openConnections.add(connection);
 				connection.on("close", () => openConnections.delete(connection));
+				connection.once("data", (chunk) => {
+					receivedOp = (JSON.parse(String(chunk)) as { op?: string }).op;
+				});
 			});
 			await new Promise<void>((resolve) => server.listen(socket, resolve));
 			cleanups.push(async () => {
@@ -484,9 +488,14 @@ describe("descriptors and clones a mount helper hands over", () => {
 			);
 			const elapsedMs = performance.now() - startedAt;
 
+			assert.equal(receivedOp, "release");
 			assert.ok(isSnapshotError(error), String(error));
 			assert.equal(error.code, "io");
-			assert.ok(elapsedMs < 14_000, `expected 5s release timeout, got ${Math.round(elapsedMs)}ms`);
+			assert.match(error.message, /timed out|Resource temporarily unavailable|EAGAIN/iu);
+			assert.ok(
+				elapsedMs >= 4_000 && elapsedMs < 14_000,
+				`expected ~5s release read timeout, got ${Math.round(elapsedMs)}ms`,
+			);
 		},
 	);
 });
