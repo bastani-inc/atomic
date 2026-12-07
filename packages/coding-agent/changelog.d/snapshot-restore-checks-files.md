@@ -1,3 +1,0 @@
-### Fixed
-
-- Worktree snapshot restores, rollbacks, and interrupted-restore recoveries no longer trust file timestamps alone to replace or delete an existing local image without `--force`. Built-in Linux compares extent maps against the checkpoint copy bound to the worktree's own local marker generation (refusing as "can't tell" when none is bound, re-checking right before unmounting, and keeping both images when a rollback head swap fails after mounting); built-in macOS and Windows check file listings; SDK `mountController` and `snapshots.mountHelper` use content digests (`imageDigest` / `image-digest`), and an interrupted first restore into a mount-helper slot refuses unforced restores until `--force` is passed.
