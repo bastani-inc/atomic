@@ -56,6 +56,13 @@ function taskHost(owner: string): AgentTaskHost {
 	});
 }
 const RECORD_WAIT_MS = 5_000;
+/**
+ * How long a launch may take to record its child's session and launch. The product gives a child's start 5 minutes
+ * (SUBAGENT_SESSION_START_TIMEOUT_MS); this stays inside the test's own 30 s budget. On a loaded Windows machine,
+ * opening the child's session files, or recording the launch, sometimes took 5 s or more while the event loop stayed
+ * free, though half the launches took about 30 ms.
+ */
+const LAUNCH_RECORD_WAIT_MS = 20_000;
 /** Long enough that a target matched only at the deadline is plainly late, short enough to stay inside the test budget. */
 const UNMATCHED_TARGET_WAIT_MS = 10_000;
 /** A wait that ends while a restoration is still blocked. */
@@ -154,14 +161,15 @@ async function waitForRecord(
 	parent: Parent,
 	state: SubagentChildRecord["state"],
 	accept: (record: SubagentChildRecord) => boolean = () => true,
+	waitMs = RECORD_WAIT_MS,
 ): Promise<SubagentChildRecord> {
-	const deadline = Date.now() + RECORD_WAIT_MS;
+	const deadline = Date.now() + waitMs;
 	while (Date.now() < deadline) {
 		const record = records(parent).find((candidate) => candidate.state === state && accept(candidate));
 		if (record) return record;
 		await sleep(RECORD_POLL_MS);
 	}
-	throw new Error(`No ${state} child record within ${RECORD_WAIT_MS}ms`);
+	throw new Error(`No ${state} child record within ${waitMs}ms`);
 }
 
 async function launchInterruptedChild(
@@ -204,7 +212,12 @@ async function launchInterruptedChild(
 	});
 	assert.equal(response.kind, "admitted");
 	// The launch model and thinking level follow the first record once the child's session exists.
-	const running = await waitForRecord(parent, "running", (record) => record.launchLeafId !== undefined);
+	const running = await waitForRecord(
+		parent,
+		"running",
+		(record) => record.launchLeafId !== undefined,
+		LAUNCH_RECORD_WAIT_MS,
+	);
 	await host.close("session-close");
 	// Closing records the child's last state after it returns; a copy of the session must see that record.
 	await recordChild.flushed?.();
