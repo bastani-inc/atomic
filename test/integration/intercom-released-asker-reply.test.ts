@@ -526,25 +526,36 @@ test.skipIf(process.platform === "win32")(
 		const handed: ReleasedChildReply[] = [];
 		released.owner.on("released_child_reply", (notice: ReleasedChildReply) => handed.push(notice));
 		const sent = performance.now();
-		const reply = replierClient.send(released.childSessionId, {
-			text: "never confirmed",
-			replyTo: released.questionId,
-			requirePendingReply: true,
-			expectedRecipientId: released.childSessionId,
-		});
+		// Observed from the start, so a call that fails while the broker is stopped is seen as failed, not as unhandled.
+		const outcome = replierClient
+			.send(released.childSessionId, {
+				text: "never confirmed",
+				replyTo: released.questionId,
+				requirePendingReply: true,
+				expectedRecipientId: released.childSessionId,
+			})
+			.then(
+				(result) => ({ result }),
+				(error: unknown) => ({ error }),
+			);
 		await vi.waitFor(() => assert.equal(handed.length, 1), WAIT);
 		// A busy machine holds the broker up from before the owner's confirmation wait ends until after the call's own
 		// deadline: the broker's "uncertain" comes only then.
 		await sleep(Math.max(0, RECIPIENT_RECEIPT_TIMEOUT_MS - 2_000 - (performance.now() - sent)));
+		const stoppedAt = performance.now() - sent;
+		// The broker armed its confirmation timer after the reply was sent, so it can't have fired yet.
+		assert.ok(stoppedAt < RECIPIENT_RECEIPT_TIMEOUT_MS - 500, `stopped ${Math.round(stoppedAt)} ms after the reply`);
 		process.kill(brokerPid, "SIGSTOP");
 		try {
 			await sleep(Math.max(0, SEND_RESPONSE_TIMEOUT_MS + 1_000 - (performance.now() - sent)));
 		} finally {
 			process.kill(brokerPid, "SIGCONT");
 		}
-		const result = await reply;
-		assert.equal(result.delivered, false);
-		assert.match(result.reason ?? "", /uncertain/);
+		assert.ok(performance.now() - sent > SEND_RESPONSE_TIMEOUT_MS, "held up past the call's own deadline");
+		const settled = await outcome;
+		assert.ok("result" in settled, `the call failed: ${"error" in settled ? String(settled.error) : ""}`);
+		assert.equal(settled.result.delivered, false);
+		assert.match(settled.result.reason ?? "", /uncertain/);
 		released.call.abort();
 	},
 	STALLED_OWNER_TEST_TIMEOUT_MS,
