@@ -1495,6 +1495,49 @@ describe("quick copy probe", () => {
 		assert.equal(probe.dir, dir);
 	});
 
+	const onCloningFolder = process.env.ATOMIC_BLOCKDIFF_XFS_DIR;
+	const permissionsApply = typeof process.getuid === "function" && process.getuid() !== 0;
+	const onCloningFolderWithPermissions = onCloningFolder && permissionsApply ? test : test.skip;
+	const cloningTitle = (title: string): string =>
+		onCloningFolder && permissionsApply
+			? title
+			: `${title} (skipped: needs ATOMIC_BLOCKDIFF_XFS_DIR on a cloning file system, and a user file modes stop)`;
+
+	onCloningFolderWithPermissions(
+		cloningTitle("names the cloning file system, and keeps its answer for the folder once it has one"),
+		async () => {
+			const dir = mkdtempSync(join(onCloningFolder!, "probe-kept-"));
+			tempDirs.push(dir);
+			const probe = await probeQuickImageCopy(dir);
+			assert.deepEqual(probe, { supported: true, dir, fsType: "xfs" });
+
+			// A folder nobody can write could no longer be probed: the answer is the one kept.
+			chmodSync(dir, 0o500);
+			try {
+				assert.deepEqual(await probeQuickImageCopy(dir), probe);
+			} finally {
+				chmodSync(dir, 0o700);
+			}
+		},
+	);
+
+	onCloningFolderWithPermissions(
+		cloningTitle("doesn't keep an answer it couldn't get, and asks again next time"),
+		async () => {
+			const dir = mkdtempSync(join(onCloningFolder!, "probe-retry-"));
+			tempDirs.push(dir);
+			chmodSync(dir, 0o500);
+			try {
+				assert.equal((await probeQuickImageCopy(dir)).supported, false);
+			} finally {
+				chmodSync(dir, 0o700);
+			}
+
+			assert.equal((await probeQuickImageCopy(dir)).supported, true);
+			assert.deepEqual(readdirSync(dir), []);
+		},
+	);
+
 	test("explains how to get saves at any time", () => {
 		const fix = "set snapshots.imageDir to a folder on XFS (formatted with reflink=1) or btrfs";
 		assert.deepEqual(noQuickCopyError({ supported: false, dir: "/img", fsType: "ext4" }).toJSON(), {
