@@ -78,6 +78,10 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", asyn
 			options.mountController === undefined && options.mountHelper === undefined && image.builtIn !== undefined
 				? image.builtIn
 				: real.resolveMountController(options),
+		// Every image here is the stand-in's plain file, not a VHDX: on Windows, Atomic's own controller would give it its
+		// chain's disk identity, which only a VHDX has.
+		assignWorktreeImageIdentity: async (...args: Parameters<typeof real.assignWorktreeImageIdentity>) =>
+			args[0].format === "vhdx-ntfs" ? undefined : await real.assignWorktreeImageIdentity(...args),
 	};
 });
 
