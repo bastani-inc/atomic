@@ -182,3 +182,51 @@ test("a record for a session no manager of this process holds is written by open
 		opens.mockRestore();
 	}
 });
+
+test("a notice record never goes through a manager that moved to another session since it was opened", async () => {
+	const root = tempRoot();
+	const store = SessionManager.inMemory(root).getSessionStore();
+	const child = await SessionManager.create(store, root);
+	const id = child.getSessionId();
+	await child.newSession();
+
+	await childSessionNoticeRecords(store, id, { agentDir: root }).appendCustomEntries([intent]);
+
+	assert.equal(intents(child.getEntries()), 0, "nothing went into the session the manager moved to");
+	assert.equal(intents((await store.load(id)).entries), 1);
+});
+
+test("a notice record that waits behind its manager's move to another session goes to its own session instead", async () => {
+	const root = tempRoot();
+	const store = SessionManager.inMemory(root).getSessionStore();
+	const child = await SessionManager.create(store, root);
+	const id = child.getSessionId();
+	const append = store.append.bind(store);
+	const holding = gate();
+	store.append = async (...args) => {
+		if (args[1].some((entry) => entry.type === "custom" && entry.customType === "hold")) await holding.hold();
+		return append(...args);
+	};
+	const held = child.appendCustomEntry("hold", {});
+	await holding.entered;
+	// Queued behind the held append: the manager still holds the session when the record's write picks it.
+	const moving = child.newSession();
+	const write = childSessionNoticeRecords(store, id, { agentDir: root }).appendCustomEntries([intent]);
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	holding.release();
+	await Promise.all([held, moving, write]);
+
+	assert.notEqual(child.getSessionId(), id);
+	assert.equal(intents(child.getEntries()), 0, "nothing went into the session the manager moved to");
+	assert.equal(intents((await store.load(id)).entries), 1);
+});
+
+test("a notice record for a session of one store in memory never goes through a manager of another", async () => {
+	const root = tempRoot();
+	const other = await SessionManager.create(SessionManager.inMemory(root).getSessionStore(), root);
+	const store = SessionManager.inMemory(root).getSessionStore();
+
+	await childSessionNoticeRecords(store, other.getSessionId(), { agentDir: root }).appendCustomEntries([intent]);
+
+	assert.equal(intents(other.getEntries()), 0, "the other store's session took nothing");
+});

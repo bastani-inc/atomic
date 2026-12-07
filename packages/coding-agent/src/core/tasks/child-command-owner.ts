@@ -80,8 +80,8 @@ class ChildCommandTaskRoutes {
 	private readonly stores = new Map<string, WeakRef<SessionStore>>();
 	/** The child sessions whose saved notice records were taken in, once per session opened. */
 	private readonly adopted = new WeakSet<ChildNoticeSession>();
-	/** Takes in the notice records a child's session saved, as it is bound. */
-	adopt: ((records: ChildNoticeSession) => void) | undefined;
+	/** Takes in the notice records the session of the child `childId` saved, as it is bound. */
+	adopt: ((childId: string, records: ChildNoticeSession) => void) | undefined;
 
 	bind(childId: string, route: ChildTaskCompletionRoute): void {
 		this.routes.set(childId, route);
@@ -90,7 +90,7 @@ class ChildCommandTaskRoutes {
 			this.stores.set(childId, new WeakRef(records.getSessionStore()));
 			if (!this.adopted.has(records)) {
 				this.adopted.add(records);
-				this.adopt?.(records);
+				this.adopt?.(childId, records);
 			}
 		}
 		this.flushKept(childId);
@@ -297,7 +297,10 @@ export function childNoticeSession(
 }
 
 /** Takes in, through `adopt`, the notice records each child session saved, once per session, as it is bound. */
-export function adoptChildNoticeRecords(host: AgentTaskHost, adopt: (records: ChildNoticeSession) => void): void {
+export function adoptChildNoticeRecords(
+	host: AgentTaskHost,
+	adopt: (childId: string, records: ChildNoticeSession) => void,
+): void {
 	routesFor(host).adopt = adopt;
 }
 

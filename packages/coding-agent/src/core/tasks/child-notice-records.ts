@@ -14,7 +14,8 @@ import type { NoticeRecords } from "./completion.js";
  * later run takes them in.
  *
  * While the subagent's session runs, `live`, its manager, saves them and tells what the session holds. Once it stopped,
- * a record goes through the manager this process last opened on the session, when one is held, and otherwise through
+ * a record goes through the manager this process last opened on the session, when one is held and still holds that
+ * session rather than one it moved to since, and otherwise through
  * one opened for that write alone, under the session's claim, so no other process writes the session meanwhile: one
  * that runs it makes the write fail, and it is tried again later. Either way, a manager opened meanwhile reads the
  * session after the record. A session that no longer exists takes nothing: the notice has no session to go to, which is
@@ -60,7 +61,11 @@ export function childSessionNoticeRecords(
 					await writeInProcess<SessionManager, void>(
 						store,
 						childId,
-						(manager) => claimed(() => append(manager)),
+						// Only while that manager still holds the session: one that moved to another writes nothing there.
+						(manager, holds) =>
+							claimed(async () => {
+								await manager.appendCustomEntries(entries, holds);
+							}),
 						(openForWrite) =>
 							claimed(async () =>
 								append(

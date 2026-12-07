@@ -31,6 +31,11 @@ export type TaskCompletionEnvelope = {
 	 * owner's own tasks, whose notices this session receives. Intents saved by earlier versions lack it.
 	 */
 	launchedBy?: string;
+	/**
+	 * The session whose task owner ran the task `launchedBy` launched there, which alone delivers its notice: saved with
+	 * the intents kept in that subagent's session, which another session's owner may also have run its tasks in.
+	 */
+	launchedIn?: string;
 	/** How long a command ran, from its launch to its settlement; its notice line shows it. */
 	elapsedMs?: number;
 	/** The command's title, saved where no task record can give it: with the notice of a command a restart interrupted. */
@@ -727,8 +732,16 @@ export class TaskCompletionOutbox {
 		void released.then(release, release);
 		const records = await this.records(receipt.launchedBy);
 		await records.appendCustomEntries([
-			{ customType: "task-completion-intent", data: taskCompletionEnvelope(ownerId, receipt, "agent") },
+			{
+				customType: "task-completion-intent",
+				data: this.launchedHere(taskCompletionEnvelope(ownerId, receipt, "agent")),
+			},
 		]);
+	}
+
+	/** `envelope`, naming this session as the one that delivers it when a subagent launched its task here. */
+	private launchedHere(envelope: TaskCompletionEnvelope): TaskCompletionEnvelope {
+		return envelope.launchedBy === undefined ? envelope : { ...envelope, launchedIn: this.session.getSessionId() };
 	}
 
 	/** The session that keeps the records of notices for `launchedBy`: a subagent's own, or this one (#7111). */
@@ -866,21 +879,30 @@ export class TaskCompletionOutbox {
 	 * command's own intent was saved is only acknowledged, and this process's own are its commands still running.
 	 */
 	adoptSavedIntents(): void {
-		this.adopt(this.session, true);
+		// Those of shells this session launched as a subagent in its parent's owner are the parent's to deliver.
+		const own = this.session.getSessionId();
+		this.adopt(this.session, true, (envelope) => envelope.launchedBy !== own);
 	}
 
 	/**
-	 * Take in, as restored, the intents saved in the session of a subagent that launched shells in this owner and runs
-	 * again: those an earlier process left unacknowledged are delivered to it, as this session's are to this session.
+	 * Take in, as restored, the intents saved in the session of the subagent `childId` that launched shells in this owner
+	 * and runs again: those an earlier process left unacknowledged are delivered to it, as this session's are to this
+	 * session. Only those of its shells this session's owner ran are taken: never the subagent's own, another
+	 * subagent's, or those of its shells another session's owner ran.
 	 */
-	adoptLaunchedIntents(records: NoticeRecordsSource): void {
-		this.adopt(records, false);
+	adoptLaunchedIntents(childId: string, records: NoticeRecordsSource): void {
+		const here = this.session.getSessionId();
+		this.adopt(records, false, (envelope) => envelope.launchedBy === childId && envelope.launchedIn === here);
 	}
 
-	private adopt(source: NoticeRecordsSource, here: boolean): void {
+	private adopt(
+		source: NoticeRecordsSource,
+		here: boolean,
+		takes: (envelope: TaskCompletionEnvelope) => boolean,
+	): void {
 		const { pending, replaced } = pendingTaskCompletions(source);
 		for (const envelope of pending) {
-			if (this.entries.has(envelope.completionId)) continue;
+			if (this.entries.has(envelope.completionId) || !takes(envelope)) continue;
 			if (here && envelope.launchedBy !== undefined && this.childRecords !== undefined)
 				this.legacy.add(envelope.completionId);
 			if (envelope.launcher !== undefined) {
@@ -919,7 +941,7 @@ export class TaskCompletionOutbox {
 	 */
 	record(ownerId: OwnerId, receipt: SettlementReceipt, taskKind?: TaskRecord["kind"], restored = false): void {
 		if (this.entries.has(receipt.completionId)) return;
-		const envelope = taskCompletionEnvelope(ownerId, receipt, taskKind);
+		const envelope = this.launchedHere(taskCompletionEnvelope(ownerId, receipt, taskKind));
 		// A command's own intent names the interrupted-by-a-restart one it replaces, whether or not that one was saved:
 		// the two can be saved in either order.
 		if (taskKind === "command" && this.launcher !== undefined)
@@ -986,7 +1008,9 @@ export class TaskCompletionOutbox {
 			interruptedByRestart: true,
 			launcher,
 			...(command.title === undefined ? {} : { title: command.title.slice(0, 240) }),
-			...(command.launchedBy === undefined ? {} : { launchedBy: command.launchedBy }),
+			...(command.launchedBy === undefined
+				? {}
+				: { launchedBy: command.launchedBy, launchedIn: this.session.getSessionId() }),
 		};
 		try {
 			await records.appendCustomEntries([{ customType: "task-completion-intent", data: envelope }]);

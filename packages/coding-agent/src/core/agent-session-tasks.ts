@@ -367,8 +367,8 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 	});
 	this._agentTaskHost = host;
 	// A subagent that runs again takes the notices of its shells that an earlier process left unacknowledged.
-	adoptChildNoticeRecords(host, (records) => {
-		outbox.adoptLaunchedIntents(records);
+	adoptChildNoticeRecords(host, (childId, records) => {
+		outbox.adoptLaunchedIntents(childId, records);
 		void outbox.flushRestored();
 	});
 	const { supervisor, owner } = host.ownerBinding;
