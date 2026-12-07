@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import { open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { renameReplacingAsync } from "../rename-retry.ts";
 import { isLegacySnapshotEntry, LEGACY_SNAPSHOT_ENTRY_TYPE, tombstoneLegacyEntry } from "./legacy-cleanup.js";
 
 export interface LegacyJsonlSweepResult {
@@ -105,7 +106,14 @@ export async function sweepLegacySessionInJsonl(
 			throw error;
 		}
 		await handle.close();
-		await rename(tmp, sessionFilePath);
+		try {
+			// A load takes no lock: on Windows a reader that holds the session file open for a moment, in this process or
+			// another, refuses the rename until it lets go.
+			await renameReplacingAsync(tmp, sessionFilePath);
+		} catch (error) {
+			await unlink(tmp).catch(() => {});
+			throw error;
+		}
 
 		const idxPath = options.indexFilePath ?? `${sessionFilePath}.idx`;
 		await unlink(idxPath).catch(() => {});
