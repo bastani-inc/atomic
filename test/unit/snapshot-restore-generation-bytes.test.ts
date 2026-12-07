@@ -289,7 +289,7 @@ describe("restoring or rolling back to one generation of a chain that keeps seve
 			() => assert.fail("the restore published over the new head"),
 			(caught: unknown) => caught,
 		);
-		const listed = await listSnapshotGenerations({ ...a, chain: "c1" });
+		const listed = await listSnapshots({ ...a, chain: "c1" });
 		const folder = dirname(current.imagePath);
 		const [aside] = readdirSync(folder).filter((name) => name.startsWith(".atomic-restore-prev-"));
 		assert.ok(aside, "the image moved aside is kept");

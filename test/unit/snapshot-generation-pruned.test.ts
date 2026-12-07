@@ -144,7 +144,7 @@ describe("rolling back or forking to a generation the chain does not have", () =
 
 		// No generation comes before the first, so generation 0 was never kept, not pruned.
 		await assert.rejects(
-			rollbackSnapshot({ ...machineIn(root, store, "h"), chain: "c1", to: 0 }),
+			forkSnapshot({ ...machineIn(root, store, "h"), fromChain: "c1", generation: 0, chain: "c4" }),
 			(error: unknown) => {
 				assert.ok(error instanceof SnapshotError, String(error));
 				assert.equal(error.code, "generation-not-found", error.message);

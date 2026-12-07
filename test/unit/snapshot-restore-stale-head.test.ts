@@ -44,14 +44,8 @@ vi.mock("node:fs/promises", async (original) => {
 	};
 });
 
-const {
-	initSnapshotWorktree,
-	listSnapshotGenerations,
-	prepareSnapshotBase,
-	restoreSnapshot,
-	SnapshotError,
-	saveSnapshot,
-} = await import("../../packages/coding-agent/src/core/snapshots/index.js");
+const { initSnapshotWorktree, listSnapshots, prepareSnapshotBase, restoreSnapshot, SnapshotError, saveSnapshot } =
+	await import("../../packages/coding-agent/src/core/snapshots/index.js");
 type SnapshotMountController =
 	import("../../packages/coding-agent/src/core/snapshots/index.js").SnapshotMountController;
 const { checkpointOfCopy, releaseCheckpointCopy } = await import("../helpers/snapshot-image-fixtures.js");
@@ -151,7 +145,7 @@ async function headReadJustBeforeASave() {
 		assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
 		if (generation === 2) copyFileSync(headPath, staleHead);
 	}
-	const generations = (await listSnapshotGenerations({ ...a, chain: "c1" })).generations;
+	const generations = (await listSnapshots({ ...a, chain: "c1" })).generations;
 	const second = generations.find((g) => g.generation === 2);
 	assert.ok(second, "generation 2 is listed");
 	const secondManifest = readFileSync(join(store, second.manifestKey), "utf8");

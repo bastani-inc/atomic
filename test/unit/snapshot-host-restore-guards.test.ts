@@ -170,7 +170,7 @@ describe("restore with --expect-generation", () => {
 		const env = await twoGenerations();
 		const callsBefore = env.mock.calls.length;
 		const wrongGeneration = await refusal(() =>
-			rollbackSnapshot({ cwd: env.mountA, chain: CHAIN, to: 1, expectGeneration: 2, ...env.common }),
+			rollbackSnapshot({ cwd: env.mountA, chain: CHAIN, generation: 1, expectGeneration: 2, ...env.common }),
 		);
 		assert.equal(wrongGeneration.code, "chain-conflict");
 		assert.match(wrongGeneration.message, /names generation 2 .* would mount generation 1/u);
@@ -178,7 +178,7 @@ describe("restore with --expect-generation", () => {
 			rollbackSnapshot({
 				cwd: env.mountA,
 				chain: CHAIN,
-				to: 1,
+				generation: 1,
 				expectBase: { baseId: env.prepared.base.baseId, rawSha256: "0".repeat(64) },
 				...env.common,
 			}),

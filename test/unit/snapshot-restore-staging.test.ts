@@ -481,7 +481,7 @@ describe("a worktree with unsaved changes is mounted again before a restore refu
 		const mountZ = env.sandbox.mount("z");
 		await initSnapshotWorktree({ cwd: mountZ, baseId: env.prepared.base.baseId, chain: CHAIN, ...env.common });
 
-		const report = await rollbackSnapshot({ cwd: mountZ, chain: CHAIN, to: 1, force: true, ...env.common });
+		const report = await rollbackSnapshot({ cwd: mountZ, chain: CHAIN, generation: 1, force: true, ...env.common });
 
 		assert.equal(report.status, "restored", JSON.stringify(report));
 		if (report.status !== "restored") return;
@@ -497,7 +497,7 @@ describe("a worktree with unsaved changes is mounted again before a restore refu
 		writeImageBlock(env.imageA, BLOCK * 8, 0xdd);
 		writeFileSync(join(env.mountA, "unsaved.txt"), "not saved yet");
 
-		const error = await rollbackSnapshot({ cwd: env.mountA, chain: CHAIN, to: 1, ...env.common }).then(
+		const error = await rollbackSnapshot({ cwd: env.mountA, chain: CHAIN, generation: 1, ...env.common }).then(
 			() => assert.fail("the rollback went ahead"),
 			(caught: unknown) => caught,
 		);

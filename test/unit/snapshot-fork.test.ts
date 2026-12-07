@@ -256,7 +256,7 @@ describe("forking a stored generation", () => {
 					`Checksum mismatch reading snapshot object "${manifest.diff.chunks[0]!.dataKey}"`,
 				),
 		);
-		const listed = await listSnapshotGenerations({
+		const listed = await listSnapshots({
 			cwd: env.mountA,
 			chain: "damaged",
 			snapshots: other,
@@ -466,7 +466,7 @@ describe("forking local worktree edits", () => {
 				error.message.startsWith(`Chain "${SOURCE}" already has a live head in storage (generation 2,`) &&
 				error.message.endsWith("newChain refuses to overwrite an existing chain."),
 		);
-		const source = await listSnapshotGenerations({ cwd: env.mountA, chain: SOURCE, ...env.common });
+		const source = await listSnapshots({ cwd: env.mountA, chain: SOURCE, ...env.common });
 		assert.equal(source.head?.generation, 2);
 	});
 
