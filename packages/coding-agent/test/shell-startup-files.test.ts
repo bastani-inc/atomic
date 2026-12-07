@@ -74,9 +74,14 @@ function startupFiles(enabled = () => true): ShellStartupFiles {
 }
 
 /** Run `command` the way the bash tool does: the setup's prefix on its own line, then the command. */
-function runWith(setup: CommandShellSetup | undefined, command: string): { output: string; status: number | null } {
+function runWith(
+	setup: CommandShellSetup | undefined,
+	command: string,
+	extra: NodeJS.ProcessEnv = {},
+): { output: string; status: number | null } {
 	const env = environment();
 	setup?.applyEnvironment(env);
+	Object.assign(env, extra);
 	const script = setup?.prefix === undefined ? command : `${setup.prefix}\n${command}`;
 	// Input from /dev/null as the tool gives it: bash reads ~/.bashrc itself when its input is a socket, as Node's pipes are.
 	const result = spawnSync("/bin/bash", ["-c", script], {
@@ -654,6 +659,70 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 
 		assert.equal(setup?.notice, undefined);
 		assert.equal(result.output, "deferred ran\nenable -n eval\n");
+		await files.dispose();
+	});
+
+	test("a command whose shell has eval disabled, by BASH_ENV or by the command itself, still gets every definition", async () => {
+		bashrc(
+			[
+				"alias hi='echo hi'",
+				'own() { echo "own ran"; }',
+				'_h_helper() { echo "deferred ran"; }',
+				'run() { "_$1_helper"; }',
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+		const bashEnv = join(sandbox, "bash-env.sh");
+		writeFileSync(bashEnv, "enable -n eval\n");
+
+		const fromBashEnv = runWith(setup, "hi; own; run h", { BASH_ENV: bashEnv });
+		const fromCommand = runWith(setup, "enable -n eval; run h");
+
+		assert.equal(fromBashEnv.output, "hi\nown ran\ndeferred ran\n");
+		assert.equal(fromCommand.output, "deferred ran\n");
+		await files.dispose();
+	});
+
+	test("a `builtin` function that passes its arguments on, where `declare` is disabled, never gets the text", async () => {
+		bashrc(
+			[
+				"alias hi='echo hi'",
+				"never() { echo TOP-MARKER; }",
+				'_h_helper() { echo "deferred ran"; }',
+				"_unused_helper() { echo DEFERRED-MARKER; }",
+				'run() { "_$1_helper"; }',
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+		const bashEnv = join(sandbox, "bash-env.sh");
+		writeFileSync(bashEnv, "enable -n declare\n");
+		const forward = '() { echo "builtin $*"; command builtin "$@"; }';
+
+		const inherited = runWith(setup, "hi", { BASH_ENV: bashEnv, "BASH_FUNC_builtin%%": forward });
+		const defined = runWith(setup, `enable -n declare; builtin${forward}; run h`);
+
+		for (const result of [inherited, defined])
+			for (const marker of ["TOP-MARKER", "DEFERRED-MARKER"])
+				assert.ok(!result.output.includes(marker), result.output);
+		assert.match(inherited.output, /^hi$/m);
+		await files.dispose();
+	});
+
+	test("a command keeps its own variables that share a name with what the load used to set", async () => {
+		bashrc("alias hi='echo hi'\n");
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, 'hi; echo "$__atomic_read $__atomic_trace"', {
+			__atomic_read: "kept-read",
+			__atomic_trace: "kept-trace",
+		});
+
+		assert.equal(result.output, "hi\nkept-read kept-trace\n");
 		await files.dispose();
 	});
 

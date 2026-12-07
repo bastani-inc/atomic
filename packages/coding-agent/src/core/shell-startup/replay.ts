@@ -85,27 +85,43 @@ export interface BashReplayOptions {
  * (`+ builtin eval $'…'`). Only the `builtin set +x` that turns tracing off is traced. `body` runs only once `$-` shows
  * tracing off: a `set` or `builtin` function, or a disabled `set`, can leave it on, and then nothing is read. `body`
  * defines the startup files' functions, `unset` or `set` among them, so what runs after it goes through `\builtin`.
+ * The command's own variables are left alone: which branch runs records whether tracing was on.
  */
 export function bashUntraced(body: string): string {
-	return `case $- in *x*) \\builtin set +x; __atomic_trace=x ;; *) __atomic_trace= ;; esac; case $- in *x*) ;; *) ${body} ;; esac; case $__atomic_trace in x) \\builtin unset __atomic_trace; \\builtin set -x ;; *) \\builtin unset __atomic_trace ;; esac`;
+	return `case $- in *x*) \\builtin set +x; case $- in *x*) ;; *) ${body} ;; esac; \\builtin set -x ;; *) ${body} ;; esac`;
 }
 
 /**
- * The bash command that runs what `file` holds: `eval` of its text, where `.` would source it. bash starts every error it
- * reports in a non-interactive shell with the file the running function came from, so functions read with `.` would name
- * Atomic's private copy (`/tmp/atomic-1000/…/shell-startup.sh-…: line 6998: cd: …`), a path a reader or a model then goes
- * looking for. Read with `eval` they name no file: their errors start with the shell's path as the command's own do
- * (`/bin/bash: line 7: cd: …`), or with `environment:` in bash 5.1 and 5.2. The deferred loader reads its file with
- * `eval` too.
+ * A test that holds only when `<builtin> eval` runs bash's own `eval`, enabled, where it is called: in the function
+ * `caller`, or at a command's top level. Its text then reaches no function. The evidence comes from bash itself, in
+ * `FUNCNAME`: `builtin` replaced by a function that passes its arguments on runs them a frame deeper, where `FUNCNAME`
+ * names that function, and one that does nothing or only prints them can't make the first test hold and the second
+ * fail. A disabled `eval` fails the first. At the top level `FUNCNAME` is unset, unless the environment brought a
+ * variable of that name, which fails the test too.
+ */
+function bashEvalIsOwn(builtin: "\\builtin" | "builtin", caller?: string): string {
+	const [here, elsewhere] =
+		caller === undefined
+			? [`-z $\{FUNCNAME+x}`, `-n $\{FUNCNAME+x}`]
+			: [`$\{FUNCNAME-} == ${caller}`, `$\{FUNCNAME-} != ${caller}`];
+	return `${builtin} eval '[[ ${here} ]]' 2>/dev/null && ! ${builtin} eval '[[ ${elsewhere} ]]' 2>/dev/null`;
+}
+
+/**
+ * The bash command that runs what `file` holds at a command's top level: `eval` of its text, where `.` would source it.
+ * bash starts every error it reports in a non-interactive shell with the file the running function came from, so
+ * functions read with `.` would name Atomic's private copy (`/tmp/atomic-1000/…/shell-startup.sh-…: line 6998: cd: …`),
+ * a path a reader or a model then goes looking for. Read with `eval` they name no file: their errors start with the
+ * shell's path as the command's own do (`/bin/bash: line 7: cd: …`), or with `environment:` in bash 5.1 and 5.2. The
+ * deferred loader reads its file with `eval` too.
  *
- * The text is an argument of `builtin`, so it is read only once `builtin` is known to be bash's own: a `builtin` function
- * inherited from the environment would get every definition. `printf -v` must set its variable, which a function that
- * does nothing doesn't, and `declare -F builtin` must find no function, which a function that passes its arguments on
- * does. Otherwise the file is sourced with `.`, which hands `builtin` only its path.
+ * The text is an argument of `builtin`, so it is read only when {@link bashEvalIsOwn} holds. Otherwise, as when the
+ * environment brings a `builtin` function or BASH_ENV disables `eval`, the file is sourced with `.`, which hands
+ * `builtin` only its path, and errors name it again.
  */
 export function bashReadFile(file: string): string {
 	const path = posixQuote(file);
-	return `__atomic_read=; \\builtin printf -v __atomic_read %s 1; \\builtin declare -F builtin >/dev/null && __atomic_read=; if [[ $__atomic_read == 1 ]]; then \\builtin unset __atomic_read; \\builtin eval "$(< ${path})"; else \\builtin unset __atomic_read; \\builtin . ${path}; fi`;
+	return `if ${bashEvalIsOwn("\\builtin")}; then \\builtin eval "$(< ${path})"; else \\builtin . ${path}; fi`;
 }
 
 function definitionLine(definition: string, isolate: boolean): string {
@@ -531,18 +547,14 @@ export function renderBashReplay(definitions: ShellDefinitions, options: BashRep
 		// command then shows the stub's call, bash's `case` before `builtin set +x` and that command, and after a failed
 		// load its final `[[ ]]`; a load that succeeds turns tracing back on as its last step. It keeps its state in its
 		// own positional parameters, which nothing outside it sees: the trace flag, the status, and the text of its file.
-		// It reads and evaluates that text (see {@link bashReadFile}) only once `builtin set` has set its parameters and no
-		// `builtin` function exists, so no function gets the text; otherwise, or when the startup files disabled `eval` or
-		// `declare`, it sources the file with `.`. Startup files can define `eval`, `.`, `unset` or `set` functions, so it
-		// calls those through `builtin`; its once-only guard and its status come from an assignment and `[[ ]]`, which no
-		// function can replace.
+		// It reads and evaluates that text only when {@link bashEvalIsOwn} holds where it runs, so no function gets the
+		// text; otherwise, as when the startup files or the command disabled `eval`, it sources the file with `.`. Startup
+		// files can define `eval`, `.`, `unset` or `set` functions, so it calls those through `builtin`; its once-only guard
+		// and its status come from an assignment and `[[ ]]`, which no function can replace.
 		if (file !== undefined && deferred.size > 0) {
 			const ran = `${loader}_ran`;
 			const path = posixQuote(file);
-			const source = `builtin . ${path} 2>/dev/null; builtin set -- "$\{1-}" "$?"`;
-			const read = definitions.disabledBuiltins.some((name) => name === "eval" || name === "declare")
-				? source
-				: `if [[ $\{2-} == 1 ]] && ! builtin declare -F builtin >/dev/null; then { builtin set -- "$\{1-}" 1 "$(< ${path})"; } 2>/dev/null; if [[ -n $\{3-} ]]; then { builtin eval "$3"; } 2>/dev/null; builtin set -- "$\{1-}" "$?"; fi; else ${source}; fi`;
+			const read = `if ${bashEvalIsOwn("builtin", loader)}; then { builtin set -- "$\{1-}" 1 "$(< ${path})"; } 2>/dev/null; if [[ -n $\{3-} ]]; then { builtin eval "$3"; } 2>/dev/null; builtin set -- "$\{1-}" "$?"; fi; else builtin . ${path} 2>/dev/null; builtin set -- "$\{1-}" "$?"; fi`;
 			lines.push(
 				`${loader}() { case $- in *x*) builtin set +x; builtin set -- x 1 ;; *) builtin set -- '' 1 ;; esac; case $- in *x*) ;; *) [[ -n $\{${ran}-} ]] || { ${ran}=1; builtin unset -f ${loader}; ${read}; } ;; esac; if [[ $\{2-} == 0 ]]; then [[ $\{1-} != x ]] || builtin set -x; else [[ $\{1-} != x ]] || builtin set -x; [[ $\{2-} == 0 ]]; fi; }`,
 			);

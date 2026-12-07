@@ -67,7 +67,7 @@ function startupFiles(enabled = () => true, cwd = sandbox): ShellStartupFiles {
 function whatACommandGets(setup: CommandShellSetup | undefined) {
 	const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin" };
 	setup?.applyEnvironment(env);
-	const replay = setup?.prefix?.match(/'([^']+)'/)?.[1];
+	const replay = setup?.prefix?.match(/'(\/[^']+)'/)?.[1];
 	return {
 		replay: replay === undefined ? undefined : readFileSync(replay, "utf8"),
 		path: env.PATH,
