@@ -50,9 +50,9 @@ Keep these timing rules in mind:
 
 ### Send a prompt and wait for it to settle
 
-`promptAndWait()`, `waitForIdle()`, and `collectEvents()` wait for `agent_settled` rather than `agent_end`, so they cover automatic retries (`retryPending: true`), post-compaction continuations, and queued turns, and leave the session idle for an immediate follow-up `prompt()`. `promptAndWait()` returns early with collected events when `prompt` responds with `disposition: "handled"`, and all three reject promptly after stdout drains if the child process exits before settling.
+`promptAndWait()`, `waitForIdle()`, and `collectEvents()` wait for `agent_settled` rather than `agent_end`, so they cover automatic retries (`retryPending: true`), post-compaction continuations, and queued turns, and leave the session idle for an immediate follow-up `prompt()`. `promptAndWait()` returns early with collected events when `prompt` responds with `disposition: "handled"`, rejects if `prompt` responds with `disposition: "queued"` (for example when the queue is paused or compaction is running), and all three reject promptly after stdout drains if the child process exits before settling.
 
-To stream text deltas during the run, attach `client.onEvent()` before calling `promptAndWait()`. When calling `waitForIdle()` directly, start it before `client.prompt()` so fast turns can't settle before the listener attaches.
+To stream text deltas during the run, attach `client.onEvent()` before calling `promptAndWait()`. For prompts that might be handled without starting a turn or queued behind active work, use `promptAndWait()`, or subscribe to `client.onEvent()` before calling `client.prompt()` so you can unsubscribe when `disposition === "handled"` (`waitForIdle()` has no cancellation method).
 
 The following example streams text deltas, sends one prompt through `promptAndWait()`, and stops the child in `finally`:
 
@@ -302,7 +302,7 @@ Use the following table to resolve common RPC client errors:
 | Error or symptom | Cause | Fix |
 | --- | --- | --- |
 | `client.start()` fails with `ENOENT` for `bun` or `dist/cli.js` | `RpcClient` defaults to `runtimeExecutable: "bun"` and `cliPath: "dist/cli.js"`. | Set `runtimeExecutable: process.execPath` and `cliPath: fileURLToPath(import.meta.resolve("@bastani/atomic/rpc-entry"))`, or set `runtimeExecutable: "atomic"` and `cliPath: ""`. |
-| `waitForIdle()` times out after `client.prompt()` | The turn settled before `waitForIdle()` subscribed, or the prompt returned `disposition: "handled"` and started no turn. | Use `client.promptAndWait()`, or start `waitForIdle()` before `client.prompt()` and stop waiting when `disposition === "handled"`. |
+| `waitForIdle()` times out after `client.prompt()` | The turn settled before `waitForIdle()` subscribed, or the prompt returned `disposition: "handled"` and started no turn. | Use `client.promptAndWait()` for prompts that might be handled, or subscribe to `client.onEvent()` before calling `client.prompt()` so you can unsubscribe when `disposition === "handled"`. |
 | `client.loginProvider()` fails in standalone RPC mode | `loginProvider()` omits `authType` and defaults to `"api_key"`, which requires an interactive host. | Use `client.saveProviderCredential()` for API keys, or `client.requestInternal({ type: "login_provider", provider, authType: "oauth", loginId })` for OAuth. |
 | Subprocess exits immediately with `StorageConfigError` in `client.getStderr()` | Invalid `--storage`, `--storage-file`, `--session-store`, or `ATOMIC_STORAGE` configuration. | Inspect `client.getStderr()` and fix the session storage flag or environment variable. |
 

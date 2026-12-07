@@ -1,12 +1,38 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import v8 from "node:v8";
+import vm from "node:vm";
 import { afterEach, describe, test } from "vitest";
+import { isEngineSendFailure } from "../src/modes/interactive/interactive-prompt-restore.ts";
 import { RpcClient } from "../src/modes/rpc/rpc-client.ts";
 import { collectRpcEvents, waitForRpcIdle } from "../src/modes/rpc/rpc-client-waits.ts";
+import { isRpcRequestAcceptedFailure, isRpcTransportFailure } from "../src/modes/rpc/rpc-transport-error.ts";
 import type { RpcEvent } from "../src/modes/rpc/rpc-types.ts";
 import { bunExecutable, cliPath } from "./cli-test-helpers.ts";
+
+function resolveCollect(): () => void {
+	const existing = (globalThis as { gc?: unknown }).gc;
+	if (typeof existing === "function") return existing as () => void;
+	v8.setFlagsFromString("--expose-gc");
+	try {
+		return vm.runInNewContext("gc") as () => void;
+	} finally {
+		v8.setFlagsFromString("--no-expose-gc");
+	}
+}
+const runGc = resolveCollect();
+
+async function isGarbageCollected(target: WeakRef<object>): Promise<boolean> {
+	for (let round = 0; round < 10; round++) {
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		runGc();
+		if (target.deref() === undefined) return true;
+	}
+	return false;
+}
 
 const CLI_BOOT_TIMEOUT_MS = 120_000;
 const RPC_PROMPT_TIMEOUT_MS = 60_000;
@@ -414,4 +440,277 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 		await assert.rejects(collectRpcEvents(source, 15), /Timeout collecting events\. Stderr: boom-stderr/);
 		assert.equal(listeners.size, 0);
 	});
+
+	test("promptAndWait classifies failures as retry-safe only when proven before transport write", async () => {
+		// 1. Pre-write failure: client never started -> unmarked transport error (retry-safe).
+		const unstarted = new RpcClient({ cliPath: writeChildScript("process.stdin.resume();") });
+		let unstartedErr: unknown;
+		try {
+			await unstarted.promptAndWait("never-sent", undefined, 5_000);
+		} catch (error) {
+			unstartedErr = error;
+		}
+		assert.equal(isRpcTransportFailure(unstartedErr), true);
+		assert.equal(isRpcRequestAcceptedFailure(unstartedErr), false);
+		assert.equal(isEngineSendFailure(unstartedErr), true);
+
+		// 2. Post-write disconnect BEFORE response: prompt was written to transport, so outcome is unknown (NOT retry-safe).
+		const exitBeforeResponse = new RpcClient({
+			cliPath: writeChildScript(`
+import { createInterface } from "node:readline";
+createInterface({ input: process.stdin }).on("line", () => {
+	process.exit(44);
+});
+`),
+		});
+		clients.push(exitBeforeResponse);
+		await exitBeforeResponse.start();
+		let beforeRespErr: unknown;
+		try {
+			await exitBeforeResponse.promptAndWait("written-then-crash", undefined, 5_000);
+		} catch (error) {
+			beforeRespErr = error;
+		}
+		assert.equal(isRpcTransportFailure(beforeRespErr), true);
+		assert.equal(isRpcRequestAcceptedFailure(beforeRespErr), true);
+		assert.equal(isEngineSendFailure(beforeRespErr), false);
+
+		// 3. Already-dead child before a subsequent promptAndWait -> fails BEFORE write (retry-safe).
+		let afterDeadErr: unknown;
+		try {
+			await exitBeforeResponse.promptAndWait("after-already-dead", undefined, 5_000);
+		} catch (error) {
+			afterDeadErr = error;
+		}
+		assert.equal(isRpcTransportFailure(afterDeadErr), true);
+		assert.equal(isRpcRequestAcceptedFailure(afterDeadErr), false);
+		assert.equal(isEngineSendFailure(afterDeadErr), true);
+
+		// 4. Post-response disconnect BEFORE agent_settled: prompt was accepted, so NOT retry-safe.
+		const exitAfterResponse = new RpcClient({
+			cliPath: writeChildScript(`
+import { createInterface } from "node:readline";
+createInterface({ input: process.stdin }).on("line", (line) => {
+	const command = JSON.parse(line);
+	process.stdout.write(JSON.stringify({ id: command.id, type: "response", command: command.type, success: true, data: { disposition: "started" } }) + "\\n");
+	setTimeout(() => process.exit(45), 20);
+});
+`),
+		});
+		clients.push(exitAfterResponse);
+		await exitAfterResponse.start();
+		let afterRespErr: unknown;
+		try {
+			await exitAfterResponse.promptAndWait("accepted-then-crash", undefined, 5_000);
+		} catch (error) {
+			afterRespErr = error;
+		}
+		assert.equal(isRpcTransportFailure(afterRespErr), true);
+		assert.equal(isRpcRequestAcceptedFailure(afterRespErr), true);
+		assert.equal(isEngineSendFailure(afterRespErr), false);
+	});
+
+	test("timed-out promptAndWait and collectRpcEvents immediately drop listeners and buffered event payloads", async () => {
+		const client = new RpcClient({
+			cliPath: writeChildScript(`
+import { createInterface } from "node:readline";
+createInterface({ input: process.stdin }).on("line", (line) => {
+	const command = JSON.parse(line);
+	if (command.type === "get_state") {
+		process.stdout.write(JSON.stringify({ id: command.id, type: "response", command: "get_state", success: true, data: {} }) + "\\n");
+		return;
+	}
+	// Emit a payload without answering the prompt; keep the child alive so the pending request stays in pendingRequests.
+	process.stdout.write(JSON.stringify({ type: "agent_end", messages: [{ role: "user", content: "x".repeat(65536), timestamp: 1 }] }) + "\\n");
+});
+`),
+		});
+		clients.push(client);
+		await client.start();
+		await client.getState();
+
+		const runTimedOutPrompt = async (): Promise<WeakRef<object>> => {
+			let captured: WeakRef<object> | undefined;
+			const unsub = client.onEvent((event) => {
+				if (event.type === "agent_end") captured = new WeakRef(event);
+			});
+			let timeoutErr: unknown;
+			try {
+				await client.promptAndWait("never-acked", undefined, 250);
+			} catch (error) {
+				timeoutErr = error;
+			} finally {
+				unsub();
+			}
+			assert.match(String(timeoutErr), /Timeout collecting events/);
+			assert.equal(isRpcTransportFailure(timeoutErr), false);
+			assert.equal(isEngineSendFailure(timeoutErr), false);
+			assert.ok(captured, "expected event to be observed before timeout");
+			return captured;
+		};
+
+		const weakEvent = await runTimedOutPrompt();
+		assert.equal((client as unknown as { eventListeners: unknown[] }).eventListeners.length, 0);
+		assert.equal((client as unknown as { eventWaitRejectors: Set<unknown> }).eventWaitRejectors.size, 0);
+		assert.equal(
+			await isGarbageCollected(weakEvent),
+			true,
+			"timed-out promptAndWait must not retain collected event payloads via pending request hooks",
+		);
+
+		// Also verify collectRpcEvents releases its buffered payloads on timeout.
+		const listeners = new Set<(event: RpcEvent) => void>();
+		const source = {
+			onEvent(listener: (event: RpcEvent) => void) {
+				listeners.add(listener);
+				return () => {
+					listeners.delete(listener);
+				};
+			},
+			getStderr: () => "",
+		};
+		const runTimedOutCollect = async (): Promise<WeakRef<object>> => {
+			const pending = collectRpcEvents(source, 30);
+			const payload: RpcEvent = { type: "agent_end", messages: [] };
+			const ref = new WeakRef(payload);
+			for (const listener of [...listeners]) listener(payload);
+			await assert.rejects(pending, /Timeout collecting events/);
+			return ref;
+		};
+		const weakCollectEvent = await runTimedOutCollect();
+		assert.equal(listeners.size, 0);
+		assert.equal(await isGarbageCollected(weakCollectEvent), true);
+	});
+
+	test(
+		"real RPC server: promptAndWait rejects on queued disposition instead of resolving on an earlier run's agent_settled",
+		async () => {
+			const gateRequest = Promise.withResolvers<import("node:http").ServerResponse>();
+			const server = createServer((_request, response) => gateRequest.resolve(response));
+			await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+			const address = server.address();
+			if (!address || typeof address === "string") throw new Error("expected tcp address");
+
+			const root = mkdtempSync(join(tmpdir(), "atomic-rpc-waits-queued-"));
+			tempDirs.push(root);
+			const agentDir = join(root, "agent");
+			mkdirSync(agentDir, { recursive: true });
+			const extensionPath = join(root, "paused-ext.ts");
+			writeFileSync(
+				extensionPath,
+				`import type { ExtensionAPI } from "@bastani/atomic";
+import { createAssistantMessageEventStream } from "@bastani/atomic-ai/compat";
+let turns = 0;
+export default function (pi: ExtensionAPI): void {
+	pi.on("agent_before_settle", async () => {
+		if (turns === 1) await fetch("http://127.0.0.1:${address.port}/allow-settle");
+	});
+	pi.registerProvider("waits-test", {
+		baseUrl: "https://waits.invalid/v1",
+		api: "openai-completions",
+		apiKey: "local-test-key",
+		models: [{
+			id: "deterministic",
+			name: "Deterministic",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 4096,
+			maxTokens: 256,
+		}],
+		streamSimple: (model) => {
+			turns += 1;
+			const reply = \`reply-\${turns}\`;
+			const stream = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const partial = {
+					role: "assistant" as const,
+					content: [] as Array<{ type: "text"; text: string }>,
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					usage: {
+						input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop" as const,
+					timestamp: 0,
+				};
+				stream.push({ type: "start", partial: structuredClone(partial) });
+				partial.content = [{ type: "text", text: reply }];
+				stream.push({ type: "text_start", contentIndex: 0, partial: structuredClone(partial) });
+				stream.push({ type: "text_delta", contentIndex: 0, delta: reply, partial: structuredClone(partial) });
+				stream.push({ type: "text_end", contentIndex: 0, content: reply, partial: structuredClone(partial) });
+				stream.push({ type: "done", reason: "stop", message: structuredClone(partial) });
+			});
+			return stream;
+		},
+	});
+}
+`,
+			);
+
+			const client = new RpcClient({
+				cliPath,
+				cwd: process.cwd(),
+				runtimeExecutable: bunExecutable(),
+				provider: "waits-test",
+				model: "deterministic",
+				env: {
+					ANTHROPIC_API_KEY: "",
+					ANTHROPIC_OAUTH_TOKEN: "",
+					ATOMIC_CODING_AGENT_DIR: agentDir,
+					PI_CODING_AGENT_DIR: "",
+				},
+				args: [
+					"--no-session",
+					"--no-extensions",
+					"--no-builtin-extensions",
+					"--extension",
+					extensionPath,
+					"--no-tools",
+				],
+				requestTimeoutMs: CLI_BOOT_TIMEOUT_MS,
+			});
+			clients.push(client);
+			try {
+				await client.start();
+				await client.getState();
+
+				const firstSettled = client.waitForIdle(RPC_PROMPT_TIMEOUT_MS);
+				assert.equal(await client.prompt("FIRST"), "started");
+				const gate = await gateRequest.promise;
+
+				await client.requestInternal({ type: "pause_queued_messages" });
+				// Release FIRST shortly after SECOND is sent; pre-fix code falsely resolved SECOND on FIRST's agent_settled.
+				const secondWait = client.promptAndWait("SECOND", undefined, 10_000);
+				setTimeout(() => gate.end("ok"), 100);
+				let queuedErr: unknown;
+				try {
+					await secondWait;
+				} catch (error) {
+					queuedErr = error;
+				}
+				assert.match(String(queuedErr), /Prompt was queued/);
+				assert.equal(isRpcTransportFailure(queuedErr), false);
+				assert.equal(isEngineSendFailure(queuedErr), false);
+
+				await firstSettled;
+				assert.equal((client as unknown as { eventListeners: unknown[] }).eventListeners.length, 0);
+
+				const pausedState = await client.getState();
+				assert.equal(pausedState.pendingMessageCount, 1);
+
+				await client.requestInternal({ type: "resume_queued_messages" });
+				const cleared = await client.clearQueue();
+				assert.deepEqual(cleared.steering, ["SECOND"]);
+				const thirdEvents = await client.promptAndWait("THIRD", undefined, RPC_PROMPT_TIMEOUT_MS);
+				assert.equal(thirdEvents.at(-1)?.type, "agent_settled");
+			} finally {
+				server.closeAllConnections();
+				server.close();
+			}
+		},
+		REAL_RPC_TEST_TIMEOUT_MS,
+	);
 });

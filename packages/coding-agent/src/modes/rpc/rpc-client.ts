@@ -48,7 +48,12 @@ import { RpcEventBuffer } from "./rpc-event-buffer.ts";
 import { GenerationBuffer } from "./rpc-generation-buffer.ts";
 import { RpcPendingRequests } from "./rpc-pending-requests.ts";
 import { RpcTerminalDrain } from "./rpc-terminal-drain.ts";
-import { markRpcTransportFailure, rpcTransportError } from "./rpc-transport-error.ts";
+import {
+	asAcceptedRequestFailure,
+	isRpcTransportFailure,
+	markRpcTransportFailure,
+	rpcTransportError,
+} from "./rpc-transport-error.ts";
 import type { RpcCommand, RpcEvent, RpcExtensionUIRequest, RpcExtensionUIResponse, RpcResponse } from "./rpc-types.ts";
 
 export type { ModelInfo, RpcCommandBody } from "./rpc-client-api.ts";
@@ -105,8 +110,13 @@ export type RpcEventListener = (event: RpcEvent) => void;
 /** Longest an explicit quit waits for the child to acknowledge it before stopping an unresponsive engine anyway. */
 const EXPLICIT_QUIT_ACK_TIMEOUT_MS = 1000;
 
-/** Per command sent with {@link requestAnsweredInPlace}, what sees its response in place. */
-const responsesInPlace = new WeakMap<object, (response: RpcResponse) => void>();
+interface InPlaceRequestHooks {
+	onWritten?: () => void;
+	onResponse?: (response: RpcResponse) => void;
+}
+
+/** Per command sent with in-place hooks; mutable ref so timed-out waiters can detach closures immediately. */
+const requestHooks = new WeakMap<object, { current: InPlaceRequestHooks | undefined }>();
 
 /**
  * Send `command` through `client`, as `requestInternal` does, and also hand its response to `onResponse` where it arrives
@@ -119,7 +129,7 @@ export function requestAnsweredInPlace<T>(
 	command: RpcCommandBody,
 	onResponse: (response: RpcResponse) => void,
 ): Promise<T> {
-	responsesInPlace.set(command, onResponse);
+	requestHooks.set(command, { current: { onResponse } });
 	return client.requestInternal<T>(command);
 }
 
@@ -704,7 +714,8 @@ export class RpcClient extends RpcClientApi {
 		return {
 			onEvent: (listener) => this.onEvent(listener),
 			getStderr: () => this.stderr,
-			onEventWaitFailure: (reject) => this.registerEventWaitFailure(reject),
+			onEventWaitFailure: (reject) =>
+				this.registerEventWaitFailure((error) => reject(asAcceptedRequestFailure(error))),
 		};
 	}
 
@@ -718,11 +729,13 @@ export class RpcClient extends RpcClientApi {
 	}
 	/**
 	 * Send a prompt and collect events until `agent_settled`.
-	 * Returns immediately with collected events when the prompt is handled without starting a turn.
+	 * Returns immediately with collected events when the prompt is handled without starting a turn,
+	 * and rejects if the prompt is queued instead of starting a turn.
 	 */
 	async promptAndWait(message: string, images?: ImageContent[], timeout = 60000): Promise<RpcEvent[]> {
-		const events: RpcEvent[] = [];
-		let promptAccepted = false;
+		let events: RpcEvent[] | undefined = [];
+		let requestWritten = false;
+		let runStarted = false;
 		let settled = false;
 		let finishWait!: (result: { ok: true; events: RpcEvent[] } | { ok: false; error: Error }) => void;
 		const waitOutcome = new Promise<{ ok: true; events: RpcEvent[] } | { ok: false; error: Error }>((resolve) => {
@@ -730,38 +743,37 @@ export class RpcClient extends RpcClientApi {
 		});
 		let unsubscribe = () => {};
 		let unsubscribeFailure = () => {};
+		const hookRef: { current: InPlaceRequestHooks | undefined } = { current: undefined };
 		const stop = (result: { ok: true; events: RpcEvent[] } | { ok: false; error: Error }): void => {
 			if (settled) return;
 			settled = true;
 			timer.clear();
 			unsubscribe();
 			unsubscribeFailure();
+			hookRef.current = undefined;
+			if (!result.ok && events) events.length = 0;
+			events = undefined;
 			finishWait(result);
 		};
 		const timer = setLongTimeout(() => {
 			stop({ ok: false, error: new Error(`Timeout collecting events. Stderr: ${this.stderr}`) });
 		}, timeout);
 		unsubscribe = this.onEvent((event) => {
-			if (!promptAccepted && event.type === "agent_settled") {
+			if (!runStarted && event.type === "agent_settled") {
 				// Ignore a previous run's settlement that arrived before this prompt's response.
-				events.length = 0;
+				if (events) events.length = 0;
 				return;
 			}
-			events.push(event);
+			events?.push(event);
 			if (event.type !== "agent_settled") return;
-			stop({ ok: true, events });
+			stop({ ok: true, events: events ?? [] });
 		});
-		unsubscribeFailure = this.registerEventWaitFailure((error) => stop({ ok: false, error }));
-		if (settled) {
-			const early = await waitOutcome;
-			if (!early.ok) throw early.error;
-			return early.events;
-		}
 		const command: RpcCommandBody = { type: "prompt", message, images };
-		const accepted = requestAnsweredInPlace<{ disposition?: PromptDisposition } | undefined>(
-			this,
-			command,
-			(response) => {
+		hookRef.current = {
+			onWritten: () => {
+				requestWritten = true;
+			},
+			onResponse: (response) => {
 				if (!response.success) return;
 				const disposition =
 					"data" in response &&
@@ -771,12 +783,26 @@ export class RpcClient extends RpcClientApi {
 						? response.data.disposition
 						: undefined;
 				if (disposition === "handled") {
-					stop({ ok: true, events });
+					stop({ ok: true, events: events ?? [] });
 					return;
 				}
-				promptAccepted = true;
+				if (disposition === "queued") {
+					stop({
+						ok: false,
+						error: new Error(
+							"Prompt was queued instead of starting a turn; use prompt() and wait for agent_settled after the queued turn runs.",
+						),
+					});
+					return;
+				}
+				runStarted = true;
+				unsubscribeFailure = this.registerEventWaitFailure((error) =>
+					stop({ ok: false, error: asAcceptedRequestFailure(error) }),
+				);
 			},
-		);
+		};
+		requestHooks.set(command, hookRef);
+		const accepted = this.requestInternal<{ disposition?: PromptDisposition } | undefined>(command);
 		// A prompt has no request deadline, so `timeout` must also end the wait while
 		// the prompt is still unacknowledged. Whichever settles first decides; both are
 		// observed so the loser's later rejection is never an unhandled rejection.
@@ -785,7 +811,8 @@ export class RpcClient extends RpcClientApi {
 			accepted.then(
 				() => waitOutcome,
 				(error: unknown) => {
-					const failure = error instanceof Error ? error : new Error(String(error));
+					const raw = error instanceof Error ? error : new Error(String(error));
+					const failure = requestWritten && isRpcTransportFailure(raw) ? asAcceptedRequestFailure(raw) : raw;
 					stop({ ok: false, error: failure });
 					return { ok: false as const, error: failure };
 				},
@@ -1040,8 +1067,9 @@ export class RpcClient extends RpcClientApi {
 		});
 	}
 	protected async request(command: RpcCommandBody, onRequestId?: (id: string) => void): Promise<RpcResponse> {
-		const onResponse = responsesInPlace.get(command);
-		responsesInPlace.delete(command);
+		const hookRef = requestHooks.get(command);
+		requestHooks.delete(command);
+		const onWritten = hookRef?.current?.onWritten;
 		const childProcess = this.process;
 		if (!childProcess) throw rpcTransportError("Client not started");
 		if (this.exitError) throw this.exitError;
@@ -1060,6 +1088,8 @@ export class RpcClient extends RpcClientApi {
 			this.pendingRequests.add(id, {
 				resolve: (value) => {
 					timeout?.clear();
+					const onResponse = hookRef?.current?.onResponse;
+					if (hookRef) hookRef.current = undefined;
 					if (onResponse !== undefined) {
 						try {
 							onResponse(value);
@@ -1071,6 +1101,7 @@ export class RpcClient extends RpcClientApi {
 				},
 				reject: (error) => {
 					timeout?.clear();
+					if (hookRef) hookRef.current = undefined;
 					reject(error);
 				},
 			});
@@ -1079,15 +1110,15 @@ export class RpcClient extends RpcClientApi {
 			await this.requireWriter().write(serializeJsonLine(fullCommand));
 		} catch (error) {
 			this.pendingRequests.delete(id);
-			// Idempotent: the writer already classified this, but a caller-supplied
-			// stream can reject with anything, and a send that never left the host
-			// is a transport failure whatever it threw.
+			if (hookRef) hookRef.current = undefined;
 			rejectResponse(markRpcTransportFailure(error));
 			return response;
 		}
+		onWritten?.();
 		if (this.pendingRequests.has(id) && !LONG_LIVED_COMMANDS.has(command.type)) {
 			timeout = setLongTimeout(() => {
 				this.pendingRequests.delete(id);
+				if (hookRef) hookRef.current = undefined;
 				rejectResponse(new Error(`Timeout waiting for response to ${command.type}. Stderr: ${this.stderr}`));
 			}, this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
 		}

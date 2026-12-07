@@ -35,7 +35,7 @@ export function waitForRpcIdle(source: RpcEventSource, timeout: number): Promise
 
 export function collectRpcEvents(source: RpcEventSource, timeout: number): Promise<RpcEvent[]> {
 	return new Promise((resolve, reject) => {
-		const events: RpcEvent[] = [];
+		let events: RpcEvent[] | undefined = [];
 		let settled = false;
 		let unsubscribe = () => {};
 		let unsubscribeFailure = () => {};
@@ -48,14 +48,29 @@ export function collectRpcEvents(source: RpcEventSource, timeout: number): Promi
 			outcome();
 		};
 		const timer = setLongTimeout(() => {
-			finish(() => reject(new Error(`Timeout collecting events. Stderr: ${source.getStderr()}`)));
+			finish(() => {
+				if (events) events.length = 0;
+				events = undefined;
+				reject(new Error(`Timeout collecting events. Stderr: ${source.getStderr()}`));
+			});
 		}, timeout);
 		unsubscribe = source.onEvent((event) => {
-			events.push(event);
+			events?.push(event);
 			if (event.type !== "agent_settled") return;
-			finish(() => resolve(events));
+			finish(() => {
+				const collected = events ?? [];
+				events = undefined;
+				resolve(collected);
+			});
 		});
-		unsubscribeFailure = source.onEventWaitFailure?.((error) => finish(() => reject(error))) ?? (() => {});
+		unsubscribeFailure =
+			source.onEventWaitFailure?.((error) =>
+				finish(() => {
+					if (events) events.length = 0;
+					events = undefined;
+					reject(error);
+				}),
+			) ?? (() => {});
 	});
 }
 
