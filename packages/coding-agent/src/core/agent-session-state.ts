@@ -6,6 +6,7 @@ import type { AgentSessionInternalSurface as AgentSession } from "./agent-sessio
 import { getCallableTools } from "./agent-session-nested-tools.js";
 import { isSubagentChildSession } from "./agent-session-tasks.js";
 import { syncSessionHistoryTool } from "./agent-session-tool-registry.ts";
+import { stageTurnCustomEntry } from "./agent-session-turn-writes.ts";
 import { failureDebugFields, reportDebugAsync as reportDebug } from "./debug.ts";
 import type { ToolDefinition, ToolInfo } from "./extensions/index.js";
 import { legacyWorkflowSection } from "./legacy-workflows.js";
@@ -195,14 +196,19 @@ export async function recordExplicitToolDeactivations(session: AgentSession, mes
 	if (tools.length === 0) return;
 	const data: ToolDeactivationEntryData = { tools };
 	try {
-		await session.sessionManager.appendCustomEntry(TOOL_DEACTIVATION_ENTRY_TYPE, data);
+		const clearDeactivations = () => {
+			for (const name of tools) session._explicitToolDeactivations.delete(name);
+		};
+		const result = await stageTurnCustomEntry(session, TOOL_DEACTIVATION_ENTRY_TYPE, data, {
+			onCommit: clearDeactivations,
+		});
+		if (!result.staged) clearDeactivations();
 	} catch (error) {
 		// The turn goes on. The names stay pending, so the next system message records them again; if the session
 		// ends first, the tools come back on resume, which is the safe direction.
 		reportDebug("storage", "tool-deactivation-not-recorded", failureDebugFields(error));
 		return;
 	}
-	for (const name of tools) session._explicitToolDeactivations.delete(name);
 }
 
 export function _setActiveTools(this: AgentSession, toolNames: string[]): void {
@@ -466,7 +472,11 @@ export function _preparePromptAndToolLoadout(
 	options: NormalizedBuildSystemPromptOptions,
 	messages: AgentMessage[] = this.agent.state.messages,
 ): SystemMessageWithTransformedPrompt | undefined {
-	const current = getCurrentSystemMessage(messages);
+	const persisted =
+		messages === this.agent.state.messages
+			? messages.filter((message) => !this._messagesWithFailedPersistence.has(message))
+			: messages;
+	const current = getCurrentSystemMessage(persisted);
 	options.sessionFolderInGuidelines = namesSessionFolderInGuidelines(current, Boolean(options.customPrompt));
 	const selected = [...new Set(options.selectedTools)].filter((name) => this._toolRegistry.has(name));
 	const recorded = (current?.toolsAdded ?? []).map((tool) => tool.name).filter((name) => selected.includes(name));
@@ -474,7 +484,7 @@ export function _preparePromptAndToolLoadout(
 	options.selectedTools = applyToolLoadout(this, options.selectedTools).map((tool) => tool.name);
 	options.hiddenTools = options.selectedTools.filter((name) => isToolDeclarationHidden(this, name));
 	const sections = diffSystemPromptSections(current?.sections ?? {}, buildSystemPromptSections(options));
-	const transformedPrompt = nextTransformedPrompt(this, messages);
+	const transformedPrompt = nextTransformedPrompt(this, persisted);
 	if (!sections && !transformedPrompt) return undefined;
 	const update: SystemMessageWithTransformedPrompt = {
 		role: "system",

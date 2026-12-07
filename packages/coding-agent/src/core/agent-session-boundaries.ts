@@ -13,6 +13,7 @@ import type { AssistantMessage, ToolResultMessage } from "@bastani/atomic-ai/com
 import { isDetachedToolCall } from "./agent-session-detached-tools.ts";
 import { persistenceStopError } from "./agent-session-events.ts";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
+import { flushTurnWriteHold } from "./agent-session-turn-writes.ts";
 import {
 	autoDetectCompactionQuery,
 	estimateProjectedContextTokens,
@@ -147,6 +148,7 @@ export function _installAgentRequestProjection(this: AgentSession): void {
 		// so the last message_end cannot settle before earlier handlers. A failed listener
 		// is reported through the queue's own recovery, never through the request.
 		await this._agentEventQueue.catch(() => {});
+		await flushTurnWriteHold(this);
 		// #4226: a run with a message that could not be saved sends no further request.
 		const stop = persistenceStopError(this);
 		if (stop) throw stop;

@@ -1,6 +1,7 @@
 import { waitsOnDetachedResults } from "./agent-session-detached-tools.ts";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
-import { noteMessageSaved } from "./agent-session-persistence-failures.ts";
+import { noteMessageSaved, recordPersistenceFailure } from "./agent-session-persistence-failures.ts";
+import { flushTurnWriteHold, stageTurnCustomMessageEntry } from "./agent-session-turn-writes.ts";
 import type { DrainedAgentQueues } from "./agent-session-types.js";
 import { customMessageExcludesContext } from "./agent-session-types.js";
 import type { PendingRecoveryDelivery } from "./extensions/index.js";
@@ -673,24 +674,41 @@ export function isProtectedStreamingCustomMessage(session: AgentSession, message
 export async function persistProtectedStreamingCustomMessage(
 	session: AgentSession,
 	message: CustomMessage,
-): Promise<boolean> {
+	onStagedCommit?: () => void,
+): Promise<"skipped" | "committed" | "staged"> {
 	const pending = protectedMessages(session);
 	const index = pending.findIndex((entry) => entry.message === message);
-	if (index === -1) return false;
+	if (index === -1) return "skipped";
 	const entry = pending[index];
 	const admitted = message as StageAdmittedCustomMessage;
-	if (entry.phase !== "consumed-unpersisted" && entry.phase !== "persistence-failed") return true;
-	await session.sessionManager.appendCustomMessageEntry(
+	if (entry.phase !== "consumed-unpersisted" && entry.phase !== "persistence-failed") return "skipped";
+	const retire = () => {
+		const list = protectedMessages(session);
+		const pos = list.findIndex((candidate) => candidate.message === message);
+		if (pos !== -1) list.splice(pos, 1);
+	};
+	const result = await stageTurnCustomMessageEntry(
+		session,
 		message.customType,
 		message.content,
 		message.display,
 		message.details,
 		customMessageExcludesContext(message),
-		undefined,
 		admitted.stageAdmissionKey,
+		{
+			onCommit: () => {
+				retire();
+				onStagedCommit?.();
+			},
+			onRollback: (error) => {
+				markProtectedStreamingCustomMessagePersistenceFailed(session, message);
+				recordPersistenceFailure(session, message, error);
+			},
+		},
 	);
-	pending.splice(index, 1);
-	return true;
+	if (result.staged) return "staged";
+	retire();
+	return "committed";
 }
 
 /** Retry only hidden reconciliation persistence; never queue another alias. */
@@ -718,15 +736,38 @@ function refusedByConflictHalt(session: AgentSession, error: unknown): boolean {
 
 /** Flush consumed reconciliations before session state can be discarded. */
 export async function flushConsumedProtectedStreamingCustomMessages(session: AgentSession): Promise<void> {
-	for (const entry of [...protectedMessages(session)]) {
-		if (entry.phase === "queued") continue;
-		// Do not swallow the final write failure: callers must keep this session
-		// alive rather than discard the only remaining recovery state.
+	await flushTurnWriteHold(session);
+	const toFlush = protectedMessages(session).filter((entry) => entry.phase !== "queued");
+	if (toFlush.length === 0) return;
+	if (toFlush.length === 1) {
 		try {
-			await persistProtectedStreamingCustomMessage(session, entry.message);
+			await persistProtectedStreamingCustomMessage(session, toFlush[0]!.message);
 		} catch (error) {
 			if (!refusedByConflictHalt(session, error)) throw error;
 		}
+		return;
+	}
+	try {
+		await session.sessionManager.appendCustomMessageEntries(
+			toFlush.map(({ message }) => {
+				const admitted = message as StageAdmittedCustomMessage;
+				return {
+					customType: message.customType,
+					content: message.content,
+					display: message.display,
+					details: message.details,
+					excludeFromContext: customMessageExcludesContext(message),
+					...(admitted.stageAdmissionKey === undefined ? {} : { stageAdmissionKey: admitted.stageAdmissionKey }),
+				};
+			}),
+		);
+		const flushed = new Set(toFlush.map((entry) => entry.message));
+		const list = protectedMessages(session);
+		for (let index = list.length - 1; index >= 0; index -= 1) {
+			if (flushed.has(list[index]!.message)) list.splice(index, 1);
+		}
+	} catch (error) {
+		if (!refusedByConflictHalt(session, error)) throw error;
 	}
 }
 
