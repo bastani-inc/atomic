@@ -56,7 +56,8 @@ beforeEach(() => {
 		[
 			"#!/bin/sh",
 			'd=$(dirname "$0"); script=$6',
-			'printf "%s\\n" "$script" | head -c 200 >> "$d/powershell.log"; printf "\\n" >> "$d/powershell.log"',
+			// One write per start, line and newline together, so two starts that overlap never splice their lines.
+			'printf "%.200s\\n" "$script" >> "$d/powershell.log"',
 			'if [ -f "$d/meet" ]; then',
 			'  echo start >> "$d/powershell.starts"; i=0',
 			'  while [ "$(grep -c start "$d/powershell.starts")" -lt 2 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done',
