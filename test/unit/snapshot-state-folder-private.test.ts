@@ -16,6 +16,7 @@ import { homedir, tmpdir, userInfo } from "node:os";
 import { delimiter, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
+import { windowsPowerShell, windowsSystem32 } from "../../packages/coding-agent/src/core/snapshots/host-tools.js";
 import {
 	readChainMarker,
 	saveSnapshot,
@@ -801,18 +802,39 @@ describe("snapshot state folders are private to this account", () => {
 		},
 	);
 
+	function windowsSystemTools(): {
+		readonly icacls: string;
+		readonly powershell: string;
+		readonly env: NodeJS.ProcessEnv;
+	} {
+		const system32 = windowsSystem32();
+		const powershell = windowsPowerShell();
+		assert.ok(system32, "Windows System32 folder is available");
+		assert.ok(powershell, "Windows PowerShell is available");
+		const env: NodeJS.ProcessEnv = {
+			...Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== "PATH")),
+			PATH: system32,
+		};
+		return { icacls: join(system32, "icacls.exe"), powershell, env };
+	}
+
 	test.skipIf(posix)(
 		"on Windows, a state folder with a single quote in its name produces a PowerShell fix command that repairs it",
 		async () => {
+			const { icacls, powershell, env } = windowsSystemTools();
 			const loose = join(tempRoot(), "bob's-loose");
 			mkdirSync(loose);
-			execFileSync("icacls", [loose, "/grant", "*S-1-5-32-545:(OI)(CI)M"], { windowsHide: true });
+			execFileSync(icacls, [loose, "/grant", "*S-1-5-32-545:(OI)(CI)M"], { windowsHide: true });
 			const looseState = worktreeStateDir(loose, WORKTREE_ID);
 			const refusal = refusalOf(await refusalFrom(readChainMarker(looseState)), loose);
 			const command = /Fix it in PowerShell with: (.*)$/u.exec(refusal.message)?.[1];
 			assert.ok(command, refusal.message);
 			assert.ok(command.includes("bob''s-loose"), command);
-			execFileSync("powershell.exe", ["-NoProfile", "-Command", command], { windowsHide: true });
+			execFileSync(powershell, ["-NoProfile", "-NonInteractive", "-Command", command], {
+				cwd: tempRoot(),
+				env,
+				windowsHide: true,
+			});
 			assert.equal((await readChainMarker(looseState))?.chain ?? "none", "none");
 		},
 	);
@@ -841,9 +863,10 @@ describe("snapshot state folders are private to this account", () => {
 	test.skipIf(posix)(
 		"on Windows, a folder above that grants another account delete-child or change-permissions is refused with that reason",
 		async () => {
+			const { icacls } = windowsSystemTools();
 			const dcShared = join(tempRoot(), "dc-shared");
 			mkdirSync(dcShared);
-			execFileSync("icacls", [dcShared, "/grant", "*S-1-5-32-545:(DC)"], { windowsHide: true });
+			execFileSync(icacls, [dcShared, "/grant", "*S-1-5-32-545:(DC)"], { windowsHide: true });
 			const dcState = worktreeStateDir(join(dcShared, "images"), WORKTREE_ID);
 			const dcRefusal = refusalOf(
 				await refusalFrom(writeChainMarker(dcState, marker(join(dcShared, "images")))),
@@ -853,7 +876,7 @@ describe("snapshot state folders are private to this account", () => {
 
 			const wdacShared = join(tempRoot(), "wdac-shared");
 			mkdirSync(wdacShared);
-			execFileSync("icacls", [wdacShared, "/grant", "*S-1-5-32-545:(WDAC)"], { windowsHide: true });
+			execFileSync(icacls, [wdacShared, "/grant", "*S-1-5-32-545:(WDAC)"], { windowsHide: true });
 			const wdacState = worktreeStateDir(join(wdacShared, "images"), WORKTREE_ID);
 			const wdacRefusal = refusalOf(
 				await refusalFrom(writeChainMarker(wdacState, marker(join(wdacShared, "images")))),
