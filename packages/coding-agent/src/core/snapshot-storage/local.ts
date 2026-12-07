@@ -648,6 +648,8 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 				storeNow: new Date(),
 			};
 		} catch (error) {
+			// A stop while the object is being hashed is the caller's stop, as at the start, not a storage failure.
+			if (options?.signal?.aborted) throw options.signal.reason;
 			if (isErrno(error, "ENOENT", "ENOTDIR")) return undefined;
 			throw this.wrapFsError("head", key, error);
 		}

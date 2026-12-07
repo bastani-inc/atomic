@@ -24,6 +24,8 @@ const sameFile = vi.hoisted(() => ({
 	reads: undefined as { lengths: number[]; whole: boolean } | undefined,
 	/** While set, the path of every file opened. */
 	opened: undefined as string[] | undefined,
+	/** While set, called before every positional read through a handle. */
+	beforeRead: undefined as (() => void) | undefined,
 }));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -56,6 +58,14 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 			const statOf = handle.stat.bind(handle);
 			handle.stat = (async (...statArgs: Parameters<typeof handle.stat>) =>
 				asOneFile(args[0], await statOf(...statArgs))) as typeof handle.stat;
+			const beforeRead = sameFile.beforeRead;
+			if (beforeRead !== undefined) {
+				const readOf = handle.read.bind(handle) as (...readArgs: unknown[]) => Promise<unknown>;
+				handle.read = ((...readArgs: unknown[]) => {
+					beforeRead();
+					return readOf(...readArgs);
+				}) as typeof handle.read;
+			}
 			const reads = sameFile.reads;
 			if (reads !== undefined) {
 				const readOf = handle.read.bind(handle) as (...readArgs: unknown[]) => Promise<unknown>;
@@ -97,6 +107,7 @@ afterEach(async () => {
 	sameFile.root = undefined;
 	sameFile.reads = undefined;
 	sameFile.opened = undefined;
+	sameFile.beforeRead = undefined;
 	await rm(tempDir, { recursive: true, force: true });
 });
 
@@ -212,6 +223,23 @@ describe("local snapshot store versions", () => {
 			[join("manifests", "a.json")],
 		);
 		await assert.rejects(store.listPage("manifests/", { pageSize: 1, signal: AbortSignal.abort() }));
+	});
+
+	it("stop hashing an object when the caller stops, with the caller's reason", async () => {
+		const root = join(tempDir, "store");
+		const store = new LocalSnapshotObjectStore(root);
+		const big = new Uint8Array(3 * 1024 * 1024).fill(0x5d);
+		await store.putIfAbsent("manifests/big.json", big, { sha256: sha256(big), size: big.byteLength });
+		for (const read of [
+			(signal: AbortSignal) => store.head("manifests/big.json", { signal }),
+			(signal: AbortSignal) => store.listPage("manifests/", { signal }),
+		]) {
+			const stop = new AbortController();
+			const reason = new Error("stopped while hashing");
+			sameFile.beforeRead = () => stop.abort(reason);
+			await assert.rejects(read(stop.signal), (error: unknown) => error === reason);
+			sameFile.beforeRead = undefined;
+		}
 	});
 
 	it.skipIf(process.platform === "win32")(
