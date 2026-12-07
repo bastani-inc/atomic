@@ -242,12 +242,14 @@ describe.skipIf(process.platform === "win32")("snapshot Git commands", () => {
 	});
 
 	test("end the running Git process before reporting the cancel, and for a remote command the helpers it started", async () => {
-		const pids = join(tempDir(), "pids");
-		useFakeGit(`sleep 30 >/dev/null 2>&1 &\nprintf '%s %s' "$$" "$!" > '${pids}'\nwait`);
+		const cwd = tempDir();
+		const pids = join(cwd, "pids");
+		// Written to the folder Git runs in, so no path is put into the script.
+		useFakeGit(`sleep 30 >/dev/null 2>&1 &\nprintf '%s %s' "$$" "$!" > pids\nwait`);
 		for (const nonInteractive of [false, true]) {
 			rmSync(pids, { force: true });
 			const cancel = new AbortController();
-			const running = runGit(["fetch"], { cwd: tempDir(), signal: cancel.signal, nonInteractive });
+			const running = runGit(["fetch"], { cwd, signal: cancel.signal, nonInteractive });
 			const [git, helper] = await startedProcesses(pids);
 			try {
 				assert.deepEqual([stillRuns(git), stillRuns(helper)], [true, true], "both run until the cancel");
