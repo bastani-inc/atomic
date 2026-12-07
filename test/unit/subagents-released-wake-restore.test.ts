@@ -17,6 +17,7 @@ import { SessionManager } from "../../packages/coding-agent/src/core/session-man
 import { SessionSpillError } from "../../packages/coding-agent/src/core/storage/errors.js";
 import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
 import type { TaskId } from "../../packages/coding-agent/src/core/tasks/contracts.js";
+import { createWriteToolDefinition } from "../../packages/coding-agent/src/core/tools/write.js";
 import type { AgentConfig } from "../../packages/subagents/src/agents/agents.js";
 import { SUBAGENT_SUPERVISOR_AUTHORIZATION_EVENT } from "../../packages/subagents/src/intercom/supervisor-authorization.js";
 import {
@@ -124,6 +125,8 @@ interface Harness {
 	releasedWaits: readonly SubagentChildWaitingCall[];
 	/** When set, a woken run that is not stopped ends in an error, before it reports the results it saved. */
 	wokenFails?: true;
+	/** Work a woken run does in its own context before it ends, as its tools would. */
+	wokenWork?: (options: RunSyncOptions) => Promise<void>;
 	/** When set, a woken run that is not stopped is released again, waiting on these calls. */
 	wokenReleasedOn?: readonly SubagentChildWaitingCall[];
 	/** Every tool result a woken run saved into the child's transcript, in order. */
@@ -264,6 +267,7 @@ function harness(options: { sessionManager?: SessionManager } = {}): Harness {
 	const runtime = async (...args: Parameters<typeof runSync>): Promise<SingleResult> => {
 		const [parentCwd, agents, agentName, task, options] = args;
 		runs.push({ task, options, scope: currentWorktreeRootMappings() });
+		if (task !== ORIGINAL_TASK) await state.wokenWork?.(options);
 		if (task !== ORIGINAL_TASK) {
 			const { resumeToolResults: results, skipTaskPrompt, ...rest } = options;
 			// As the real runner: a woken run's results are saved into its transcript only once nothing stopped it first, and
@@ -1336,36 +1340,82 @@ const restoreOf = (from: string, to: string): WorktreeRootMapping => ({
 	restoredAt: "2026-11-07T00:00:00.000Z",
 });
 
-test("a released child woken outside the work it was launched in still follows that work's restores (#4329)", async () => {
+/** What `work` tells the user through the host's warnings, in order. */
+async function userNotices(work: () => Promise<void>): Promise<string[]> {
+	const notices: string[] = [];
+	const registry = globalThis as { __atomicWarnDeprecation?: (message: string) => void };
+	const previous = registry.__atomicWarnDeprecation;
+	registry.__atomicWarnDeprecation = (message) => notices.push(message);
+	try {
+		await work();
+	} finally {
+		registry.__atomicWarnDeprecation = previous;
+	}
+	return notices;
+}
+
+test("an edit a woken child makes after an earlier version restored its checkout elsewhere is what its shell reads, byte for byte", async () => {
 	const h = harness();
-	const launchRestore = restoreOf("/node-a/repo", join(h.cwd, "restored-for-the-launch"));
+	const record = await releasedChild(h, "wake-earlier-restore");
+	// Atomic before 0.11.0 recorded, with a child launched in a session it had restored elsewhere, a restore of the
+	// child's checkout into a worktree of its own. That worktree is still on disk.
+	const restoredInto = join(h.cwd, "..", `earlier-restore-${randomUUID()}`);
+	mkdirSync(restoredInto, { recursive: true });
+	await appendRecord(h, { ...record, worktreeRootMappings: [restoreOf(h.cwd, restoredInto)] });
+	const edited = join(h.cwd, "edit-after-resume.txt");
+	const bytes = "line one\nline two: ' \" é\n";
+	let read: string | undefined;
+	h.wokenWork = async (options) => {
+		// As the woken child's tools, in its run: its write tool, then its shell reading the same path.
+		const cwd = options.cwd ?? h.cwd;
+		const write = createWriteToolDefinition(cwd);
+		const toolContext = { cwd } as unknown as Parameters<typeof write.execute>[4];
+		await write.execute("w", { path: edited, content: bytes }, undefined, undefined, toolContext);
+		read = execFileSync("bash", ["-c", 'cat -- "$0"', edited], { encoding: "utf8" });
+	};
 
-	const record = await withWorktreeRootMappings([launchRestore], () => releasedChild(h, "wake-scope"));
+	const notices = await userNotices(async () => {
+		await restored(h, record.childId, MESSAGE_WAKE);
+	});
 
-	assert.deepEqual(record.worktreeRootMappings, [launchRestore]);
-	assert.deepEqual(
-		h.runs[0]?.scope,
-		[launchRestore],
-		"the original launch ran inside the restores it was launched in",
-	);
-	assert.deepEqual(currentWorktreeRootMappings(), [], "the test itself is outside any work");
-	await restored(h, record.childId, MESSAGE_WAKE);
-	assert.deepEqual(h.runs.at(-1)?.scope, [launchRestore]);
-	assert.deepEqual(h.latest(record.childId)?.worktreeRootMappings, [launchRestore], "a later wake keeps them too");
+	assert.equal(read, bytes);
+	assert.equal(existsSync(join(restoredInto, "edit-after-resume.txt")), false, "nothing went to the earlier restore");
+	assert.equal(h.runs.at(-1)?.options.cwd, record.cwd, "the child continues where its record says it worked");
+	assert.deepEqual(h.runs.at(-1)?.scope, []);
+	assert.deepEqual(notices, [
+		`atomic-subagents: Background subagent \`${record.intercomTarget}\` (worker) continues in ${h.cwd}. An earlier Atomic version restored that checkout into ${restoredInto} and sent the subagent's file edits there, not to ${h.cwd}. Compare the two with: git -C '${restoredInto}' status`,
+	]);
 });
 
-test("a woken child follows only the well-formed restores its record holds (#4329)", async () => {
+test("a woken child whose record holds no restores is woken as before, with no notice", async () => {
 	const h = harness();
-	const valid = restoreOf("/node-a/repo", join(h.cwd, "restored-for-the-launch"));
-	const record = await withWorktreeRootMappings([valid], () => releasedChild(h, "wake-damaged"));
-	const { restoredAt: _a, ...withoutRestoredAt } = restoreOf("/a", "/b");
-	const { tree: _b, ...withoutTree } = restoreOf("/c", "/d");
-	const { snapshotId: _c, ...withoutSnapshot } = restoreOf("/e", "/f");
+	const record = await releasedChild(h, "wake-no-restore");
+	assert.equal("worktreeRootMappings" in record, false);
+
+	const notices = await userNotices(async () => {
+		await restored(h, record.childId, MESSAGE_WAKE);
+	});
+
+	assert.equal(h.runs.at(-1)?.options.cwd, record.cwd);
+	assert.deepEqual(h.runs.at(-1)?.scope, []);
+	assert.deepEqual(notices, []);
+});
+
+test("a woken child names only the well-formed earlier restores its record holds that are still on disk", async () => {
+	const h = harness();
+	const record = await releasedChild(h, "wake-damaged");
+	const kept = join(h.cwd, "..", `earlier-restore-${randomUUID()}`);
+	mkdirSync(kept, { recursive: true });
+	const gone = join(h.cwd, "..", `earlier-restore-${randomUUID()}`);
+	const { restoredAt: _a, ...withoutRestoredAt } = restoreOf("/a", kept);
+	const { tree: _b, ...withoutTree } = restoreOf("/c", kept);
+	const { snapshotId: _c, ...withoutSnapshot } = restoreOf("/e", kept);
 	const { to: _d, ...withoutTo } = restoreOf("/g", "/h");
 	const damaged = [
-		valid,
+		restoreOf("/node-a/repo", kept),
+		restoreOf("/node-a/other", gone),
 		null,
-		{ ...restoreOf("/i", "/j"), from: 42 },
+		{ ...restoreOf("/i", kept), from: 42 },
 		withoutTo,
 		withoutSnapshot,
 		withoutTree,
@@ -1373,35 +1423,39 @@ test("a woken child follows only the well-formed restores its record holds (#432
 	] as unknown as SubagentChildRecord["worktreeRootMappings"];
 	await appendRecord(h, { ...record, worktreeRootMappings: damaged });
 
-	await restored(h, record.childId, MESSAGE_WAKE);
+	const notices = await userNotices(async () => {
+		await restored(h, record.childId, MESSAGE_WAKE);
+	});
 
-	assert.deepEqual(h.runs.at(-1)?.scope, [valid]);
+	assert.deepEqual(h.runs.at(-1)?.scope, []);
+	assert.equal(notices.length, 1);
+	assert.match(notices[0] ?? "", new RegExp(`continues in /node-a/repo\\. .* restored that checkout into ${kept} `));
 });
 
-test("a woken child whose record holds something other than a list of restores follows none (#4329)", async () => {
+test("a woken child whose record holds something other than a list of restores is woken in place, with no notice", async () => {
 	const h = harness();
-	const record = await withWorktreeRootMappings([restoreOf("/node-a/repo", "/node-b/repo")], () =>
-		releasedChild(h, "wake-not-a-list"),
-	);
+	const record = await releasedChild(h, "wake-not-a-list");
 	await appendRecord(h, {
 		...record,
 		worktreeRootMappings: "oops" as unknown as SubagentChildRecord["worktreeRootMappings"],
 	});
 
-	await restored(h, record.childId, MESSAGE_WAKE);
+	const notices = await userNotices(async () => {
+		await restored(h, record.childId, MESSAGE_WAKE);
+	});
 
 	assert.deepEqual(h.runs.at(-1)?.scope, []);
+	assert.deepEqual(notices, []);
 });
 
-test("a child launched outside any restores records none, and one launched inside records exactly those (#4329)", async () => {
+test("a child launched inside restores runs inside them and records none of them", async () => {
 	const h = harness();
-	const plain = await releasedChild(h, "launch-plain");
-	assert.equal("worktreeRootMappings" in plain, false);
 	const restore = restoreOf("/node-a/repo", "/node-b/repo");
 
 	const scoped = await withWorktreeRootMappings([restore], () => releasedChild(h, "launch-scoped"));
 
-	assert.deepEqual(scoped.worktreeRootMappings, [restore]);
+	assert.deepEqual(h.runs[0]?.scope, [restore], "the launch itself ran inside the restores it was launched in");
+	assert.equal("worktreeRootMappings" in scoped, false);
 });
 
 test("a woken child whose agent is no longer defined is reported unrestorable, naming the agent (#4329)", async () => {

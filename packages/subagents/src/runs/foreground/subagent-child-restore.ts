@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -22,7 +22,6 @@ import {
 	savedProjectTrustAsync,
 	sessionResumeOptions,
 	type WorktreeRootMapping,
-	withWorktreeRootMappings,
 } from "@bastani/atomic";
 import { setLongTimeout } from "@bastani/atomic-timers";
 import type { ModelSingleResponse } from "../../../../coding-agent/src/core/tasks/contracts.js";
@@ -695,7 +694,7 @@ function launchIntercomGroup(record: SubagentChildRecord, ctx: ExtensionContext)
 	return record.inherited ? record.intercomGroup : (record.intercomGroup ?? inheritedIntercomGroup(ctx));
 }
 
-/** The restores recorded with the child's launch, leaving out anything a damaged record holds. */
+/** The restores an earlier version recorded with the child's launch, leaving out anything a damaged record holds. */
 function recordedWorktreeRootMappings(
 	record: Pick<SubagentChildRecord, "worktreeRootMappings">,
 ): WorktreeRootMapping[] {
@@ -710,6 +709,31 @@ function recordedWorktreeRootMappings(
 			typeof entry.tree === "string" &&
 			typeof entry.restoredAt === "string",
 	);
+}
+
+/**
+ * Atomic before 0.11.0 restored a checkout a resumed session no longer had into a worktree of its own, and sent the
+ * session's file tools there but never its shell, also after the checkout was back. A child now continues where its
+ * records say it worked, as a resumed session does. Each such worktree its record names that is still on disk is named
+ * once, with how to compare it, for whatever the child's file tools wrote there.
+ */
+async function noticeEarlierRestores(record: SubagentChildRecord): Promise<void> {
+	for (const restore of recordedWorktreeRootMappings(record)) {
+		const kept = await stat(restore.to).then(
+			(found) => found.isDirectory(),
+			() => false,
+		);
+		if (!kept) continue;
+		noticeForUser(
+			`atomic-subagents: ${childLabel(record, record.childId)} continues in ${restore.from}. An earlier Atomic version restored that checkout into ${restore.to} and sent the subagent's file edits there, not to ${restore.from}. Compare the two with: git -C ${shellQuoted(restore.to)} status`,
+			"warning",
+		);
+	}
+}
+
+/** `value` as one POSIX shell word. */
+function shellQuoted(value: string): string {
+	return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 /**
@@ -1673,13 +1697,8 @@ export async function restoreSubagentChild(
 			);
 		}
 		if (signal?.aborted) throw new RestoreAbortedError();
-		// The child follows the restores of the session that owns it, after those it was launched in: a wake comes from
-		// outside any work, so neither is in scope here.
-		return withWorktreeRootMappings(
-			[],
-			() => relaunchChild(deps, ctx, record, hold, release, onReopened, resume, refuseRelaunch, onAdmitted),
-			recordedWorktreeRootMappings(record),
-		);
+		await noticeEarlierRestores(record);
+		return relaunchChild(deps, ctx, record, hold, release, onReopened, resume, refuseRelaunch, onAdmitted);
 	})().then(
 		async (outcome) => {
 			previousIntercomId.resolve(undefined);
