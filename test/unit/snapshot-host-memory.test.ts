@@ -14,6 +14,7 @@ import { join, relative } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
 	initSnapshotWorktree,
+	isSnapshotError,
 	listSnapshots,
 	restoreSnapshotInternal,
 	rollbackSnapshotInternal,
@@ -241,6 +242,78 @@ describe.skipIf(memoryFilesRoot === undefined)("a host sleep save and a wake wit
 			["vm-2"],
 		);
 		assert.deepEqual(readFileSync(join(into, "memory-ranges")), expectedMemoryRanges());
+		assert.equal(readFileSync(join(into, "state.json"), "utf8"), '{"cpus":2}');
+	});
+
+	test("a wake whose attach-disk answer is lost keeps the memory folder it wrote; one the helper refuses removes it", async () => {
+		const host = await vmHost();
+		writeImageBlock(host.image("planner-1"), BLOCK * 6, 0xbb);
+		const saved = await sleepSave(host);
+		if (!saved.saved) throw saved.error;
+		const memory = saved.memory;
+		assert.ok(memory !== undefined);
+		const wake = (name: string) =>
+			restoreSnapshotInternal({
+				cwd: host.sandbox.root,
+				chain: CHAIN,
+				imagePath: host.image(name),
+				attachDisk: true,
+				expect: RECORD,
+				expectGeneration: 1,
+				memory: { into: join(host.sandbox.root, "helper-images", `${name}.memory`), keyFile: host.key },
+				...host.common,
+			}).then(
+				(report) => report,
+				(error: unknown) => error,
+			);
+
+		// The helper may have started the machine from the folder: Atomic can't tell, so the folder stays.
+		host.helper.garble("attach-disk");
+		const lost = await wake("vm-lost");
+		assert.deepEqual(
+			readFileSync(join(host.sandbox.root, "helper-images", "vm-lost.memory", "state.json"), "utf8"),
+			'{"cpus":2}',
+		);
+		// The error names the folder with what it kept, and the host moves it aside with the image before a retry.
+		assert.ok(isSnapshotError(lost), String(lost));
+		assert.match(lost.message, /, the memory folder ".*vm-lost\.memory" and its record of the restore/u);
+		assert.match(lost.message, /Then move ".*vm-lost\.img" and ".*vm-lost\.memory" somewhere else to keep them/u);
+
+		// A refusal says the helper did nothing: the folder goes.
+		host.helper.refuse("attach-disk", "attached", "The disk is still attached.");
+		await wake("vm-refused");
+		assert.equal(existsSync(join(host.sandbox.root, "helper-images", "vm-refused.memory")), false);
+	});
+
+	test("a wake that fails after the helper attached the disk keeps the memory folder: nothing detached the disk", async () => {
+		const host = await vmHost();
+		writeImageBlock(host.image("planner-1"), BLOCK * 6, 0xbb);
+		const saved = await sleepSave(host);
+		if (!saved.saved) throw saved.error;
+		// The restore's record of which worktree a folder holds can't be written, a step after the attach.
+		const mountsIndex = join(host.common.snapshots.imageDir, "mounts.json");
+		rmSync(mountsIndex, { force: true });
+		mkdirSync(mountsIndex);
+		host.helper.clear();
+		const into = join(host.sandbox.root, "helper-images", "vm-attached.memory");
+		const outcome = await restoreSnapshotInternal({
+			cwd: host.sandbox.root,
+			chain: CHAIN,
+			imagePath: host.image("vm-attached"),
+			attachDisk: true,
+			expect: RECORD,
+			expectGeneration: 1,
+			memory: { into, keyFile: host.key },
+			...host.common,
+		}).then(
+			(report) => report,
+			(error: unknown) => error,
+		);
+		assert.ok(
+			outcome instanceof Error || (outcome as { status?: string }).status === "conversation-only",
+			String(outcome),
+		);
+		assert.deepEqual(host.helper.ops, ["attach-disk"]);
 		assert.equal(readFileSync(join(into, "state.json"), "utf8"), '{"cpus":2}');
 	});
 

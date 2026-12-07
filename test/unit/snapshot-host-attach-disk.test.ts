@@ -1,9 +1,20 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
+import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import {
 	initSnapshotWorktree,
+	isSnapshotError,
 	restoreSnapshotInternal,
 	saveSnapshot,
 	saveSnapshotInternal,
@@ -22,6 +33,13 @@ import {
 import { startStandInMountHelper } from "../helpers/stand-in-mount-helper.js";
 
 const cleanups: (() => Promise<void> | void)[] = [];
+
+/** The words of a command line as a POSIX shell splits them: `'...'` quoting, as error messages write it. */
+function shellWords(command: string): string[] {
+	return (command.match(/(?:'(?:[^']|'\\'')*'|\S)+/gu) ?? []).map((word) =>
+		word.startsWith("'") ? word.slice(1, -1).replace(/'\\''/gu, "'") : word,
+	);
+}
 
 afterEach(async () => {
 	while (cleanups.length > 0) await cleanups.pop()!();
@@ -197,6 +215,318 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 		assert.equal(report.error?.code, "io");
 		assert.equal(report.error?.helperCode, "other-document");
 		assert.match(report.message, /The disk belongs to another document\./u);
+	});
+
+	test("a restore into a virtual machine's disk detaches nothing: one the helper still holds refuses it, and the image file stays as it was", async () => {
+		const vm = await vmHost();
+		// The disk a host kept after a failed sleep: the helper still holds it, and its image file has the machine's data.
+		const image = join(vm.images, "disk-1.img");
+		writeFileSync(image, "the kept disk");
+		vm.helper.refuse("attach-disk", "attached", "The disk is still attached.");
+		// The helper's `attached` maps to `busy`, which a restore throws for the caller to try again.
+		const refused = await restoreSnapshotInternal({
+			cwd: vm.sandbox.root,
+			chain: CHAIN,
+			imagePath: image,
+			attachDisk: true,
+			expect: RECORD,
+			expectGeneration: 1,
+			force: true,
+			...vm.host,
+		}).then(
+			() => assert.fail("the restore went ahead"),
+			(error: unknown) => error,
+		);
+		assert.ok(isSnapshotError(refused), String(refused));
+		assert.equal(refused.code, "busy");
+		assert.equal(refused.helperCode, "attached");
+		assert.deepEqual(vm.helper.ops, ["attach-disk"]);
+		assert.equal(readFileSync(image, "utf8"), "the kept disk");
+	});
+
+	test("when the helper's answer to attach-disk is lost, the restore keeps both images and its record, and a retry, even forced, keeps them", async () => {
+		const vm = await vmHost();
+		const image = join(vm.images, "disk-1.img");
+		writeFileSync(image, "the previous disk");
+		// The helper may have attached the restored image: its answer doesn't say.
+		vm.helper.garble("attach-disk");
+		// Another helper over the same images and slots, which a retry or a shell may name instead.
+		const other = await startStandInMountHelper({
+			root: join(vm.sandbox.root, "other-helper"),
+			images: vm.images,
+			slots: vm.slots,
+			name: "other",
+			makeSlots: false,
+			onCleanup: (cleanup) => cleanups.push(cleanup),
+		});
+		const restore = (mountHelper = vm.helper.path) =>
+			restoreSnapshotInternal({
+				cwd: vm.sandbox.root,
+				chain: CHAIN,
+				imagePath: image,
+				attachDisk: true,
+				expect: RECORD,
+				expectGeneration: 1,
+				force: true,
+				...vm.host,
+				snapshots: { ...vm.host.snapshots, mountHelper },
+			}).then(
+				() => assert.fail("the restore went ahead"),
+				(error: unknown) => error,
+			);
+		const lost = await restore();
+		assert.ok(isSnapshotError(lost), String(lost));
+		// It names what it kept, and asks for a detach before anything there is deleted.
+		assert.match(lost.message, /may have attached the restored image at ".*disk-1\.img" all the same/u);
+		assert.match(lost.message, /your previous image at ".*\.atomic-restore-prev-/u);
+		assert.match(lost.message, /restore\.json/u);
+		assert.match(
+			lost.message,
+			/detach it first through that same helper with `atomic snapshots host detach --image \S+ --mount-helper \S+ --mount-helper-image-dir \S+`, run where ATOMIC_SNAPSHOTS_SETTINGS_SOURCES is unset or includes flags so that helper is the one asked, and go on only once it reports the image detached or not attached/u,
+		);
+		assert.match(
+			lost.message,
+			/A memory folder a restore of that disk wrote with --memory-into stays as well: move it too, or name a new one/u,
+		);
+		assert.match(
+			lost.message,
+			/move ".*disk-1\.img" and ".*\.atomic-restore-prev-[^"]*" somewhere else to keep them, delete the record/u,
+		);
+		const restored = readFileSync(image);
+		assert.notEqual(restored.toString("utf8"), "the previous disk", "the restored image stays at the path");
+		const aside = readdirSync(vm.images).filter((name) => name.startsWith(".atomic-restore-prev-"));
+		assert.equal(aside.length, 1, readdirSync(vm.images).join(", "));
+		assert.equal(readFileSync(join(vm.images, aside[0]!), "utf8"), "the previous disk");
+		assert.deepEqual(vm.helper.ops, ["attach-disk"]);
+
+		// The retry, through the other helper, finds the interrupted restore's record and touches nothing, even forced.
+		vm.helper.clear();
+		const kept = await restore(other.path);
+		assert.ok(isSnapshotError(kept), String(kept));
+		assert.equal(kept.code, "chain-conflict");
+		assert.match(
+			kept.message,
+			/was interrupted after it placed the image, and the mount helper may have attached it/u,
+		);
+		const record = /delete the record "([^"]+)"/u.exec(kept.message)?.[1];
+		assert.ok(record !== undefined && existsSync(record), kept.message);
+		assert.ok(readFileSync(image).equals(restored), "the restored image is still at the path");
+		assert.equal(readFileSync(join(vm.images, aside[0]!), "utf8"), "the previous disk");
+		assert.deepEqual(vm.helper.ops, []);
+		assert.deepEqual(other.ops, []);
+		// Its advice names the helper the interrupted restore went through, not the retry's.
+		assert.ok(kept.message.includes(`--mount-helper ${vm.helper.path} `), kept.message);
+		assert.ok(!kept.message.includes(other.path), kept.message);
+
+		// A restore into the slot that shares the disk's record keeps them as well: it doesn't detach the disk by name.
+		const slotRetry = await restoreSnapshotInternal({
+			cwd: vm.sandbox.root,
+			chain: CHAIN,
+			imagePath: image,
+			into: join(vm.slots, "disk-1.root"),
+			expect: RECORD,
+			expectGeneration: 1,
+			force: true,
+			...vm.host,
+		}).then(
+			() => assert.fail("the restore went ahead"),
+			(error: unknown) => error,
+		);
+		assert.ok(isSnapshotError(slotRetry), String(slotRetry));
+		assert.match(slotRetry.message, /was interrupted after it placed the image/u);
+		assert.ok(readFileSync(image).equals(restored), "the restored image is still at the path");
+		assert.deepEqual(vm.helper.ops, []);
+
+		// The advice works. The detach it names goes to the helper the restore went through, even run from elsewhere where
+		// the default helper is the other one.
+		const command = /`(atomic snapshots host detach [^`]+)`/u.exec(kept.message)?.[1];
+		assert.ok(command !== undefined, kept.message);
+		const elsewhere = join(vm.sandbox.root, "elsewhere");
+		mkdirSync(elsewhere);
+		const lines: string[] = [];
+		const detached = await runSnapshotsCommand(shellWords(command).slice(2), {
+			cwd: elsewhere,
+			agentDir: vm.sandbox.agentDir,
+			env: {
+				ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env,flags",
+				ATOMIC_SNAPSHOTS_MOUNT_HELPER: other.path,
+				ATOMIC_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR: vm.images,
+			},
+			stdout: (line) => lines.push(line),
+			stderr: (line) => lines.push(line),
+		});
+		assert.equal(detached, 0, lines.join("\n"));
+		assert.deepEqual(
+			vm.helper.requests.filter((request) => request.op === "detach"),
+			[{ op: "detach", imageId: "disk-1" }],
+		);
+		assert.deepEqual(other.ops, []);
+		vm.helper.clear();
+
+		// A record that doesn't name its helper gets no ready-made command: the host has to find that helper.
+		const { mountHelper: _recorded, ...unnamed } = JSON.parse(readFileSync(record!, "utf8")) as Record<
+			string,
+			unknown
+		>;
+		assert.ok(_recorded !== undefined, "the record names the helper the restore went through");
+		writeFileSync(record!, JSON.stringify(unnamed));
+		const noRoute = await restore(other.path);
+		assert.ok(isSnapshotError(noRoute), String(noRoute));
+		assert.match(
+			noRoute.message,
+			/Atomic has no record of the mount helper the restore that placed it went through/u,
+		);
+		assert.doesNotMatch(noRoute.message, /--mount-helper \//u);
+		assert.doesNotMatch(noRoute.message, /`atomic snapshots host detach --image/u);
+		assert.match(noRoute.message, /where ATOMIC_SNAPSHOTS_SETTINGS_SOURCES is unset or includes flags/u);
+		assert.deepEqual(other.ops, []);
+
+		// With both images moved aside to keep them and the record deleted, the restore builds the generation again.
+		const keptCopies = join(vm.sandbox.root, "kept-images");
+		mkdirSync(keptCopies);
+		renameSync(image, join(keptCopies, "restored.img"));
+		renameSync(join(vm.images, aside[0]!), join(keptCopies, "previous.img"));
+		rmSync(record!);
+		vm.helper.answerNormally("attach-disk");
+		const settled = await restoreSnapshotInternal({
+			cwd: vm.sandbox.root,
+			chain: CHAIN,
+			imagePath: image,
+			attachDisk: true,
+			expect: RECORD,
+			expectGeneration: 1,
+			force: true,
+			...vm.host,
+		});
+		assert.equal(settled.status, "restored", settled.status === "conversation-only" ? settled.message : "");
+		assert.deepEqual(vm.helper.ops, ["attach-disk"]);
+		assert.ok(readFileSync(join(keptCopies, "restored.img")).equals(restored));
+		assert.equal(readFileSync(join(keptCopies, "previous.img"), "utf8"), "the previous disk");
+	});
+
+	test('the advice names the helper as the restore reached it, through a symbolic link and ".." as given', async () => {
+		const vm = await vmHost();
+		// "wrong/hop/.." goes back through the link to the sandbox, where the helper listens; dropping "hop/.." by hand
+		// would name "wrong/helper.sock", where another helper listens.
+		const nested = join(vm.sandbox.root, "nested");
+		const wrong = join(vm.sandbox.root, "wrong");
+		mkdirSync(nested);
+		mkdirSync(wrong);
+		symlinkSync(nested, join(wrong, "hop"));
+		const decoy = await startStandInMountHelper({
+			root: wrong,
+			images: vm.images,
+			slots: vm.slots,
+			makeSlots: false,
+			onCleanup: (cleanup) => cleanups.push(cleanup),
+		});
+		const named = `${wrong}/hop/../helper.sock`;
+		assert.equal(vm.helper.path, join(vm.sandbox.root, "helper.sock"));
+		vm.helper.garble("attach-disk");
+		const lost = await restoreSnapshotInternal({
+			cwd: vm.sandbox.root,
+			chain: CHAIN,
+			imagePath: join(vm.images, "disk-1.img"),
+			attachDisk: true,
+			expect: RECORD,
+			expectGeneration: 1,
+			...vm.host,
+			snapshots: { ...vm.host.snapshots, mountHelper: named },
+		}).then(
+			() => assert.fail("the restore went ahead"),
+			(error: unknown) => error,
+		);
+		assert.ok(isSnapshotError(lost), String(lost));
+		assert.deepEqual(vm.helper.ops, ["attach-disk"]);
+		assert.deepEqual(decoy.ops, []);
+		const command = /`(atomic snapshots host detach [^`]+)`/u.exec(lost.message)?.[1];
+		assert.ok(command?.includes(`--mount-helper ${named} `), lost.message);
+		const lines: string[] = [];
+		const code = await runSnapshotsCommand(shellWords(command!).slice(2), {
+			cwd: vm.sandbox.root,
+			agentDir: vm.sandbox.agentDir,
+			env: { ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env,flags" },
+			stdout: (line) => lines.push(line),
+			stderr: (line) => lines.push(line),
+		});
+		assert.equal(code, 0, lines.join("\n"));
+		assert.deepEqual(vm.helper.ops, ["attach-disk", "detach"]);
+		assert.deepEqual(decoy.ops, []);
+	});
+
+	test("when the helper's answer to a slot's attach is lost, the advice is a slot's: it never mentions --attach-disk or a disk", async () => {
+		const vm = await vmHost();
+		vm.helper.garble("attach");
+		const lost = await restoreSnapshotInternal({
+			cwd: vm.sandbox.root,
+			chain: CHAIN,
+			imagePath: join(vm.images, "disk-1.img"),
+			into: join(vm.slots, "disk-1.root"),
+			expect: RECORD,
+			expectGeneration: 1,
+			...vm.host,
+		}).then(
+			() => assert.fail("the restore went ahead"),
+			(error: unknown) => error,
+		);
+		assert.ok(isSnapshotError(lost), String(lost));
+		assert.match(lost.message, /may have mounted the restored image at ".*disk-1\.img" all the same/u);
+		assert.match(lost.message, /whether it holds that image/u);
+		assert.doesNotMatch(lost.message, /--attach-disk|that disk/u);
+		assert.deepEqual(vm.helper.ops, ["detach", "attach"]);
+	});
+
+	test("a disk restore interrupted before it moved anything leaves nothing to settle: the retry restores", async () => {
+		const vm = await vmHost();
+		const image = join(vm.images, "disk-1.img");
+		writeFileSync(image, "the previous disk");
+		const restore = (onAfterMarkerWritten?: () => void) =>
+			restoreSnapshotInternal({
+				cwd: vm.sandbox.root,
+				chain: CHAIN,
+				imagePath: image,
+				attachDisk: true,
+				expect: RECORD,
+				expectGeneration: 1,
+				force: true,
+				...(onAfterMarkerWritten !== undefined ? { onAfterMarkerWritten } : {}),
+				...vm.host,
+			});
+		// As a restore killed right after it recorded what it was about to do.
+		const interrupted = await restore(() => {
+			throw new Error("killed");
+		}).then(
+			(report) =>
+				report.status === "conversation-only" ? report.message : `the restore went ahead: ${report.status}`,
+			(error: unknown) => String(error),
+		);
+		assert.match(interrupted, /killed/u);
+		assert.equal(readFileSync(image, "utf8"), "the previous disk");
+		assert.deepEqual(vm.helper.ops, []);
+
+		const retried = await restore();
+		assert.equal(retried.status, "restored", retried.status === "conversation-only" ? retried.message : "");
+		assert.deepEqual(vm.helper.ops, ["attach-disk"]);
+	});
+
+	test("a refused attach of a slot sends the helper no detach after it; the detach before the swap stays", async () => {
+		const vm = await vmHost();
+		vm.helper.refuse("attach", "attached", "The slot is still attached.");
+		const refused = await restoreSnapshotInternal({
+			cwd: vm.sandbox.root,
+			chain: CHAIN,
+			imagePath: join(vm.images, "disk-1.img"),
+			into: join(vm.slots, "disk-1.root"),
+			expect: RECORD,
+			expectGeneration: 1,
+			...vm.host,
+		}).then(
+			() => assert.fail("the restore went ahead"),
+			(error: unknown) => error,
+		);
+		assert.ok(isSnapshotError(refused), String(refused));
+		assert.equal(refused.helperCode, "attached");
+		assert.deepEqual(vm.helper.ops, ["detach", "attach"]);
 	});
 
 	test("a refusal of a save's checkpoint keeps the helper's own code, beside the code Atomic maps it to", async () => {

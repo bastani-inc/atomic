@@ -119,6 +119,16 @@ export interface WorktreeRestoreMarker {
 	readonly originalClean?: boolean;
 	/** The restored image right after it was put in place, marked clean before anything mounted it. */
 	readonly installedStamp?: BackingFileStatStamp;
+	/**
+	 * `true` when this restore attaches the image as a virtual machine's disk (`attach-disk`): a mount helper may hold
+	 * the disk it placed, so no later restore at this path detaches or deletes it on its own.
+	 */
+	readonly attachedDisk?: true;
+	/**
+	 * The mount helper the restore went through, as it resolved it: its socket and its images folder. Only that helper can
+	 * say whether it holds the image the restore placed, so a later restore's advice names it, never its own helper.
+	 */
+	readonly mountHelper?: { readonly socket: string; readonly imageDir?: string };
 	readonly startedAt: string;
 }
 

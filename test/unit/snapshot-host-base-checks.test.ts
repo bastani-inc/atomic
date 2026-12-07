@@ -406,6 +406,22 @@ describe.skipIf(process.platform === "win32")("publishing the copy the helper ke
 		}
 	});
 
+	test("an answer that says neither ok true nor ok false is no refusal: Atomic can't tell what the helper did", async () => {
+		const sandbox = createSnapshotSandbox("atomic-host-checks-");
+		const helper = await startHelper(sandbox, () => ({ code: "busy", message: "The helper is busy." }));
+		const error = await refusal(() =>
+			publishSnapshotBaseFromHandle({
+				handle: "h-1",
+				snapshots: { mountHelper: helper.socketPath, storage: sandbox.storeUrl },
+				agentDir: sandbox.agentDir,
+				env: {},
+			}),
+		);
+		assert.equal(error.code, "corrupt");
+		assert.equal(error.helperCode, undefined);
+		assert.match(error.message, /without saying whether it was done/u);
+	});
+
 	test("a copy the helper no longer keeps is not worth retrying, and neither is an open with no descriptor", async () => {
 		const sandbox = createSnapshotSandbox("atomic-host-checks-");
 		const forgotten = await startHelper(sandbox, () => ({ ok: false, code: "not-found", message: "no clone" }));

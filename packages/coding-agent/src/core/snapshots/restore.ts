@@ -19,11 +19,12 @@
 
 import { randomUUID } from "node:crypto";
 import { chmod, link, lstat, mkdir, mkdtemp, rename, rm, unlink } from "node:fs/promises";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
 import { snapshotOptionWords } from "../snapshot-storage/errors.js";
 import {
 	DEFAULT_SNAPSHOT_GRACE_SECONDS,
 	ENV_SNAPSHOTS_EXPECT,
+	ENV_SNAPSHOTS_SETTINGS_SOURCES,
 	manifestObjectKey,
 	openSnapshotObjectStore,
 	type PublishSnapshotBlobInput,
@@ -82,6 +83,7 @@ import {
 	defaultMountHelperImagePath,
 	detachStaleLogReplayCopy,
 	imageExtensionForFormat,
+	isMountHelperRefusal,
 	type MountHelperAttachedDisk,
 	markImageClean,
 	mountHelperFoldersOf,
@@ -102,6 +104,7 @@ import {
 	readRestoreMarker,
 	registerMountBinding,
 	resolveWorktreeStateDir,
+	restoreMarkerPath,
 	sweepStaleImageTempFiles,
 	sweepStalePidTempEntries,
 	sweepStaleWorktreeFolders,
@@ -884,6 +887,113 @@ function interruptedRestoreKept(
 	});
 }
 
+/** A mount helper as a restore resolved it: its socket, an absolute path, and its images folder. */
+interface MountHelperRoute {
+	readonly socket: string;
+	readonly imageDir?: string;
+}
+
+/** The mount helper an interrupted restore recorded that it went through, when its record names one. */
+function recordedMountHelper(marker: WorktreeRestoreMarker): MountHelperRoute | undefined {
+	const route = marker.mountHelper as { readonly socket?: unknown; readonly imageDir?: unknown } | undefined;
+	if (typeof route?.socket !== "string" || route.socket === "") return undefined;
+	if (route.imageDir !== undefined && typeof route.imageDir !== "string") return undefined;
+	return { socket: route.socket, ...(route.imageDir !== undefined ? { imageDir: route.imageDir } : {}) };
+}
+
+/**
+ * What a restore through a mount helper left for the host to settle when the helper may hold the image it placed: the
+ * image, the previous one beside it, the memory folder it wrote, its record, and the helper it went through.
+ */
+interface HeldImage {
+	readonly targetImagePath: string;
+	readonly backupPath: string | undefined;
+	readonly record: string;
+	/** A virtual machine's disk (`--attach-disk`), not a slot. */
+	readonly disk: boolean;
+	/**
+	 * The helper the restore that placed the image went through, `undefined` when Atomic has no record of it: only that
+	 * helper's answer counts.
+	 */
+	readonly helper: MountHelperRoute | undefined;
+	/** The `--memory-into` folder this restore wrote and kept, when it did. */
+	readonly memoryFolder?: string;
+}
+
+/**
+ * How a host goes on when the mount helper may hold the image a restore placed: nothing in it detaches or deletes that
+ * image, the previous one or a memory folder before the same helper confirms the detach and the host has kept copies.
+ */
+function heldImageAdvice(held: HeldImage): string {
+	const what = held.disk ? "that disk" : "that image";
+	const detach = `atomic snapshots host detach --image ${quoteShellWord(held.targetImagePath)}`;
+	const confirmed = "and go on only once it reports the image detached or not attached";
+	const helper =
+		held.helper !== undefined
+			? `Ask the mount helper the restore that placed it went through whether it holds ${what}: if it does, it stays usable as it is. ` +
+				`To restore again, detach it first through that same helper with \`${detach} ${mountHelperFlags(held.helper)}\`, ` +
+				`run where ${ENV_SNAPSHOTS_SETTINGS_SOURCES} is unset or includes flags so that helper is the one asked, ${confirmed}. `
+			: `Atomic has no record of the mount helper the restore that placed it went through. Find that helper and ask it whether it holds ${what}: ` +
+				`if it does, it stays usable as it is. To restore again, detach "${held.targetImagePath}" first through that helper, with the atomic snapshots host detach command ` +
+				`and that helper's socket and images folder as --mount-helper and --mount-helper-image-dir, where ${ENV_SNAPSHOTS_SETTINGS_SOURCES} is unset or includes flags, ` +
+				`${confirmed}: another helper's answer says nothing about it. `;
+	const kept = [held.targetImagePath, held.backupPath, held.memoryFolder]
+		.filter((path): path is string => path !== undefined)
+		.map((path) => `"${path}"`);
+	const keptList = kept.length > 1 ? `${kept.slice(0, -1).join(", ")} and ${kept.at(-1)}` : kept[0];
+	return (
+		helper +
+		`Then move ${keptList} somewhere else to keep ${kept.length > 1 ? "them" : "it"}, delete the record "${held.record}", ` +
+		`and run the restore again: it builds the generation from storage.` +
+		(held.disk && held.memoryFolder === undefined
+			? " A memory folder a restore of that disk wrote with --memory-into stays as well: move it too, or name a new one."
+			: "")
+	);
+}
+
+/** The `--mount-helper` and `--mount-helper-image-dir` flags that name `route`. */
+function mountHelperFlags(route: MountHelperRoute): string {
+	return [
+		"--mount-helper",
+		quoteShellWord(route.socket),
+		...(route.imageDir !== undefined ? ["--mount-helper-image-dir", quoteShellWord(route.imageDir)] : []),
+	].join(" ");
+}
+
+/**
+ * The error of a restore through a mount helper whose attach failed without the helper's own refusal (its answer was
+ * lost, or wasn't one Atomic could read): the helper may hold the restored image, so it, the previous one beside it and
+ * the restore's record all stay.
+ */
+function attachOutcomeUnknownKept(failure: unknown, held: HeldImage): SnapshotError {
+	const cause = toSnapshotError(failure);
+	const previous = held.backupPath !== undefined ? `, your previous image at "${held.backupPath}"` : "";
+	const memory = held.memoryFolder !== undefined ? `, the memory folder "${held.memoryFolder}"` : "";
+	return new SnapshotError({
+		code: cause.code,
+		message:
+			`${cause.message} The mount helper may have ${held.disk ? "attached" : "mounted"} the restored image at "${held.targetImagePath}" all the same, so Atomic left it there` +
+			`${previous}${memory} and its record of the restore at "${held.record}". ${heldImageAdvice(held)}`,
+		retryable: false,
+		cause: failure,
+	});
+}
+
+/**
+ * The refusal of a restore at a virtual machine's disk after an earlier restore into it was interrupted once the image
+ * was placed: the mount helper may have attached it, and Atomic can't tell, so it keeps every image and the record.
+ */
+function interruptedDiskRestoreKept(marker: WorktreeRestoreMarker, held: HeldImage): SnapshotError {
+	return new SnapshotError({
+		code: "chain-conflict",
+		message:
+			`An earlier restore of generation ${marker.generation} of chain "${marker.chain}" into the virtual machine's disk "${held.targetImagePath}" was interrupted ` +
+			`after it placed the image, and the mount helper may have attached it, so Atomic doesn't detach, replace or delete anything there, even with --force (force: true). ` +
+			heldImageAdvice(held),
+		retryable: false,
+	});
+}
+
 /**
  * Moves an interrupted restore's backup back to the target, never replacing anything there. When it is the image the
  * worktree's last clean save recorded, unchanged, the chain marker is stamped again so it still counts as clean
@@ -931,6 +1041,8 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 	let attemptOptions = options;
 	let attachedDisk: AttachedDiskAttempt | undefined;
 	let attached: MountHelperAttachedDisk | undefined;
+	let askedToAttach = false;
+	let detachedAfterAsking = false;
 	if (options.attachDisk === true) {
 		let target: { readonly into: string; readonly config: ResolvedSnapshotStorageConfig };
 		try {
@@ -942,25 +1054,37 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 		attemptOptions = { ...options, into: target.into };
 		attachedDisk = {
 			config: target.config,
+			onAsk: () => {
+				askedToAttach = true;
+				detachedAfterAsking = false;
+			},
+			onDetached: () => {
+				if (askedToAttach) detachedAfterAsking = true;
+			},
 			onAnswer: (answer) => {
 				attached = answer;
 			},
 		};
 	}
+	// The memory folder is this restore's own: one whose disk wasn't restored is no use to anyone. Unless the helper may
+	// hold the disk: it was asked to attach it, didn't refuse, and nothing detached it since. Then the helper may start
+	// the machine from that folder, so the folder stays.
+	const memoryMayBeInUse = (failure: unknown): boolean =>
+		askedToAttach && !detachedAfterAsking && !isMountHelperRefusal(failure);
 	const restoredMemory: RestoredMemory = {};
 	let report: SnapshotRestoreReport;
 	try {
 		report = await restoreSnapshotAttempt(attemptOptions, true, restoredMemory, attachedDisk);
 	} catch (error) {
-		// The memory folder is this restore's own: one whose disk wasn't restored is no use to anyone.
-		if (restoredMemory.image !== undefined) {
+		if (restoredMemory.image !== undefined && !memoryMayBeInUse(error)) {
 			await removeMemoryFolder(restoredMemory.image.image.folder).catch(() => {});
 		}
 		throw error;
 	}
 	const written = restoredMemory.image;
 	if (report.status !== "restored" && report.status !== "current") {
-		if (written !== undefined) await removeMemoryFolder(written.image.folder);
+		const failure = report.status === "conversation-only" ? report.error : undefined;
+		if (written !== undefined && !memoryMayBeInUse(failure)) await removeMemoryFolder(written.image.folder);
 		return report;
 	}
 	return {
@@ -974,6 +1098,10 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 interface AttachedDiskAttempt {
 	/** The settings resolved once, where the restore was asked from, with the mount helper they name checked. */
 	readonly config: ResolvedSnapshotStorageConfig;
+	/** Called right before the restore asks the helper to attach the disk. */
+	readonly onAsk: () => void;
+	/** Called once the helper detached the disk the restore attached. */
+	readonly onDetached: () => void;
 	readonly onAnswer: (answer: MountHelperAttachedDisk) => void;
 }
 
@@ -1079,15 +1207,43 @@ async function restoreSnapshotAttempt(
 	if (options.imagePath !== undefined && (explicitController !== undefined || config.mountHelper === undefined)) {
 		await assertWorktreeImagePathOption(config.imageDir, options.imagePath, explicitController === undefined);
 	}
-	const controller = resolveMountController({
+	const resolvedController = resolveMountController({
 		mountController: explicitController,
 		mountHelper: config.mountHelper,
 		mountHelperImageDir: config.mountHelperImageDir,
 		mountHelperSlotDir: config.mountHelperSlotDir,
 		...(attachedDisk !== undefined ? { attachDisk: attachedDisk.onAnswer } : {}),
 	});
+	// Every attach of the disk is noted before it is asked for, and every detach once it is done (see
+	// `AttachedDiskAttempt`).
+	const controller: SnapshotMountController =
+		attachedDisk === undefined
+			? resolvedController
+			: Object.assign(Object.create(resolvedController) as SnapshotMountController, {
+					mount: async (context: Parameters<SnapshotMountController["mount"]>[0]) => {
+						attachedDisk.onAsk();
+						return await resolvedController.mount(context);
+					},
+					unmount: async (context: Parameters<SnapshotMountController["unmount"]>[0]) => {
+						const outcome = await resolvedController.unmount(context);
+						attachedDisk.onDetached();
+						return outcome;
+					},
+				});
 	// The host's mount helper owns its slot folder: Atomic never makes, lists or resolves it.
 	const usesMountHelper = explicitController === undefined && config.mountHelper !== undefined;
+	// The helper this restore goes through, as its record names it: a later restore's advice must name this one. A
+	// relative socket path is connected to from the process's working folder, so the record puts that folder in front of
+	// it as it is: normalizing `..` away could name another socket past a symbolic link.
+	const mountHelperRoute: MountHelperRoute | undefined =
+		usesMountHelper && config.mountHelper !== undefined
+			? {
+					socket: isAbsolute(config.mountHelper)
+						? config.mountHelper
+						: `${process.cwd()}${sep}${config.mountHelper}`,
+					...(config.mountHelperImageDir !== undefined ? { imageDir: config.mountHelperImageDir } : {}),
+				}
+			: undefined;
 	const expectPayload = parseExpectOption(options.expect, options.env);
 	try {
 		assertGenerationOption("headMustBe", options.headMustBe);
@@ -1493,6 +1649,25 @@ async function restoreSnapshotAttempt(
 			if (finishedButNotCleaned) {
 				// The restore finished and recorded its image; only deleting the previous image and the marker was left.
 				if (backupPath) await unlink(backupPath);
+			} else if (
+				targetImageExists &&
+				boundMarker.phase === "installed" &&
+				(attachedDisk !== undefined || boundMarker.attachedDisk === true)
+			) {
+				// The helper may have attached the disk the interrupted restore placed, and Atomic can't tell: nothing here is
+				// detached, replaced or deleted, even with force, until the host has checked the helper and set the images
+				// aside. That holds for a slot restore too, which shares the disk's record and would detach it by name.
+				const kept = interruptedDiskRestoreKept(boundMarker, {
+					targetImagePath,
+					backupPath,
+					record: restoreMarkerPath(stateDir),
+					disk: true,
+					helper: recordedMountHelper(boundMarker),
+				});
+				if (options.allowOverwrite === false) {
+					return { status: "conversation-only", why: "kept", message: kept.message };
+				}
+				throw kept;
 			} else if (targetImageExists) {
 				const installedStamp = boundMarker.phase === "installed" ? boundMarker.installedStamp : undefined;
 				let ownReplacement =
@@ -2025,6 +2200,8 @@ async function restoreSnapshotAttempt(
 				targetImagePath,
 				backupImagePath: plannedBackupPath,
 				phase: "staged",
+				...(attachedDisk !== undefined ? { attachedDisk: true as const } : {}),
+				...(mountHelperRoute !== undefined ? { mountHelper: mountHelperRoute } : {}),
 				startedAt: restoreTimeIso,
 			});
 			if (options.onAfterMarkerWritten) {
@@ -2044,12 +2221,17 @@ async function restoreSnapshotAttempt(
 				options.mountController === undefined &&
 				options.snapshots?.mountController === undefined &&
 				!config.mountHelper;
-			await controller.unmount({
-				imagePath: targetImagePath,
-				mountPoint,
-				format: localFormat,
-				signal: options.signal,
-			});
+			// A virtual machine's disk is never detached on the way to a restore: the helper detaches one only by its
+			// image ID, and the disk it holds there may be one a host still needs, such as the disk kept after a failed
+			// sleep. If the helper holds one, its attach-disk refuses below, and the restore puts the previous image back.
+			if (attachedDisk === undefined) {
+				await controller.unmount({
+					imagePath: targetImagePath,
+					mountPoint,
+					format: localFormat,
+					signal: options.signal,
+				});
+			}
 
 			// Post-unmount live re-check: unmounting flushes any mounted filesystem page-cache writes
 			// into the backing image, and a concurrent actor may have created or modified targetImagePath
@@ -2181,6 +2363,8 @@ async function restoreSnapshotAttempt(
 				targetImagePath,
 				backupImagePath: plannedBackupPath,
 				phase: "swapping",
+				...(attachedDisk !== undefined ? { attachedDisk: true as const } : {}),
+				...(mountHelperRoute !== undefined ? { mountHelper: mountHelperRoute } : {}),
 				...(originalStamp
 					? {
 							originalStamp,
@@ -2313,6 +2497,9 @@ async function restoreSnapshotAttempt(
 			let finalGeneration = headState.head.generation;
 			let skippedUnacknowledged: number | undefined;
 
+			// Whether this restore's own mount of the restored image went through. A mount helper that refused it may hold
+			// another owner's disk or worktree under the same image ID, so only a mount that went through is detached.
+			let mountedHere = false;
 			// Puts the previous image back, `false` when it can't be sure the restored image is still untouched (it
 			// stays, the previous image stays aside, and restore.json keeps naming both). A read-only check it left
 			// attached is named in the error the restore fails with.
@@ -2320,7 +2507,11 @@ async function restoreSnapshotAttempt(
 			const rollbackLocalSwap = async (): Promise<boolean> => {
 				const installedStamp = installedMarker.installedStamp!;
 				try {
-					await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat });
+					// A helper names what it detaches only by the image ID: after a refused attach, what it holds there isn't
+					// this restore's, and detaching it would throw away another owner's disk.
+					if (!usesMountHelper || mountedHere) {
+						await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat });
+					}
 				} catch {
 					return false;
 				}
@@ -2405,6 +2596,7 @@ async function restoreSnapshotAttempt(
 					...(expectPayload !== undefined ? { expect: expectPayload, generation: attachGeneration, chain } : {}),
 					signal: options.signal,
 				});
+				mountedHere = true;
 				// The restored generation's files, read before anything below waits on storage: a write that lands
 				// while a rollback publishes is not part of the generation, so it must not become the baseline.
 				// A helper's slot is the helper's: the host never walks it, so it keeps no listing of it.
@@ -2529,6 +2721,21 @@ async function restoreSnapshotAttempt(
 					}
 				}
 			} catch (mountOrCasErr) {
+				// A mount through a helper that failed without the helper's own refusal (its answer was lost, or wasn't one
+				// Atomic could read) may have attached the restored image all the same: everything stays as it is.
+				if (usesMountHelper && !mountedHere && !isMountHelperRefusal(mountOrCasErr)) {
+					const disk = attachedDisk !== undefined;
+					throw attachOutcomeUnknownKept(mountOrCasErr, {
+						targetImagePath,
+						backupPath: backupImagePath,
+						record: restoreMarkerPath(stateDir),
+						disk,
+						helper: mountHelperRoute,
+						...(disk && restoredMemory.image !== undefined
+							? { memoryFolder: restoredMemory.image.image.folder.path }
+							: {}),
+					});
+				}
 				const rolledBack = await rollbackLocalSwap();
 				const stillAttached = rollbackLeftAttached !== undefined ? ` ${rollbackLeftAttached}` : "";
 				if (!rolledBack && backupImagePath) {

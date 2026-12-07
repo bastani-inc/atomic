@@ -15,6 +15,13 @@ export interface StandInMountHelper {
 	clear(): void;
 	/** Has every later `op` request refused with `{ ok: false, code, message }`, as a helper refuses it. */
 	refuse(op: string, code: string, message: string): void;
+	/**
+	 * Has every later `op` request answered with a line that isn't JSON, as when an answer is lost or garbled: the
+	 * caller can't tell whether the helper did what it asked.
+	 */
+	garble(op: string): void;
+	/** Answers later `op` requests as usual again, after `refuse` or `garble`. */
+	answerNormally(op: string): void;
 }
 
 export interface StandInMountHelperOptions {
@@ -146,7 +153,9 @@ while True:
             log.write(json.dumps(req) + "\n")
         op = req.get("op")
         refusals = json.load(open(refusals_path)) if os.path.exists(refusals_path) else {}
-        if op in refusals:
+        if op in refusals and refusals[op].get("garble"):
+            conn.sendall(b"{garbled\n")
+        elif op in refusals:
             answer(conn, {"ok": False, "code": refusals[op]["code"], "message": refusals[op]["message"]})
         elif op == "attach":
             if make_slots == "1":
@@ -306,6 +315,17 @@ async function startSocketHelper(options: StandInMountHelperOptions, name: strin
 			const refusals = existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>) : {};
 			writeFileSync(path, JSON.stringify({ ...refusals, [op]: { code, message } }));
 		},
+		garble(op) {
+			const path = join(options.root, `${name}-refusals.json`);
+			const refusals = existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>) : {};
+			writeFileSync(path, JSON.stringify({ ...refusals, [op]: { garble: true } }));
+		},
+		answerNormally(op) {
+			const path = join(options.root, `${name}-refusals.json`);
+			const refusals = existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>) : {};
+			delete refusals[op];
+			writeFileSync(path, JSON.stringify(refusals));
+		},
 	};
 }
 
@@ -315,6 +335,7 @@ async function startPipeHelper(options: StandInMountHelperOptions, name: string)
 	const clones = new Map<string, string>();
 	const attached = new Set<string>();
 	const refusals = new Map<string, { readonly code: string; readonly message: string }>();
+	const garbled = new Set<string>();
 	let count = 0;
 	const server = createServer((socket) => {
 		let raw = "";
@@ -327,6 +348,10 @@ async function startPipeHelper(options: StandInMountHelperOptions, name: string)
 			received.push(request);
 			let response: Record<string, unknown> = { ok: true, op: request.op };
 			const refused = refusals.get(request.op!);
+			if (garbled.has(request.op!)) {
+				socket.end("{garbled\n");
+				return;
+			}
 			if (refused !== undefined) {
 				response = { ok: false, ...refused };
 			} else if (request.op === "attach") {
@@ -396,6 +421,13 @@ async function startPipeHelper(options: StandInMountHelperOptions, name: string)
 		},
 		refuse(op, code, message) {
 			refusals.set(op, { code, message });
+		},
+		garble(op) {
+			garbled.add(op);
+		},
+		answerNormally(op) {
+			garbled.delete(op);
+			refusals.delete(op);
 		},
 	};
 }
