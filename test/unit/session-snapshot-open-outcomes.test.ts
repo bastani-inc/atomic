@@ -516,6 +516,30 @@ describe("keeping an open's notice in the transcript once", () => {
 		assert.equal((await keptLines(ws, file)).length, 1);
 	});
 
+	test("an error line with the same words after the kept notice doesn't stand for it", async () => {
+		const ws = workspace("atomic-notice-kept-error-line-");
+		stand.elsewhere = null;
+		const file = await savedSession(ws);
+		await openSaved(ws, await SessionManager.open(file, ws.sessionDir));
+
+		const reopened = await SessionManager.open(file, ws.sessionDir);
+		const scope = reopened.chatRecordScope();
+		assert.ok(scope);
+		const anchor = reopened.getLeafId() ?? "";
+		// An automatic compaction's error is kept as its words alone, whatever they are.
+		await scope.store.append(scope.owner, anchor, {
+			kind: "line",
+			level: "error",
+			text: `Warning: ${NOT_A_WORKTREE_NOTICE}`,
+		});
+		await openSaved(ws, reopened);
+
+		const levels = (await scope.store.read(scope.owner, [anchor])).flatMap(({ record }) =>
+			record.kind === "line" && record.text.includes("not a snapshot worktree") ? [record.level] : [],
+		);
+		assert.deepEqual(levels, ["warning", "error", "warning"]);
+	});
+
 	test("when the transcript's lines can't be read, the notice is kept rather than lost", async () => {
 		const ws = workspace("atomic-notice-kept-unreadable-");
 		stand.elsewhere = null;

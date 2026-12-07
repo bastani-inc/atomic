@@ -24,14 +24,14 @@ with the reason. Paths are under `packages/coding-agent/src/`.
 
 ## Keeping an open's notice once (`openNoticeStored`)
 
-`openNoticeStored` runs only for a non-empty notice, and `hostNoticeForEvent` always makes a `warning` line `Warning: <notice>` for one. So `line` is never `undefined`, the line found is always a line record (the filter keeps only those), and two lines with the same text always have the same level, since no other level stores a text that starts with `Warning: `.
+`openNoticeStored` runs only for a non-empty notice, and `hostNoticeForEvent` always makes a line for one. So `line` is never `undefined`, the record found is always a line (the filter keeps only those), and `expected` is always a line.
 
 - agent-session-snapshots.ts openNoticeStored: changing `line === undefined` to `false`, the whole `line === undefined || scope === undefined` to `false`, `||` to `&&`, or `scope === undefined` to `false` can't change behaviour because `line` is always set, and with no chat-record scope reading `scope.store` throws inside the `try`, whose `catch` returns `false`, as the early return does.
 - agent-session-snapshots.ts openNoticeStored: changing the early `return false` to `return true` can't change behaviour because it is reached only for a session with no chat-record scope (its store is a proxy, or the session was deleted from its store), which never gets one later, so its notice line can't be stored either way.
 - agent-session-snapshots.ts openNoticeStored: changing `.at(-1)?.record` to `.at(-1).record` can't change behaviour because with no line at that point reading `.record` throws inside the `try`, whose `catch` returns `false`, as a missing record does.
 - agent-session-snapshots.ts openNoticeStored: changing `stored.anchor === anchor` to `true` can't change behaviour because `read` returns only the records kept at the anchors it is given, and it is given this one.
-- agent-session-snapshots.ts openNoticeStored: changing `last?.kind === "line"` to `true`, `last?.kind` to `last.kind`, `expected.kind === "line"` to `true`, or `last.level === expected.level` to `true` can't change behaviour because a record found is always a line, `expected` is always a line, and the levels of two lines with the same text are the same; with no record, reading `last.level` or `last.text` throws inside the `try`, whose `catch` returns `false`, as the original does.
-- agent-session-snapshots.ts openNoticeStored: changing the first two or three conditions together to `true`, or joining the first two (or the first three) with `||` instead of `&&`, can't change behaviour, for the same reasons.
+- agent-session-snapshots.ts openNoticeStored: changing `last?.kind === "line"` to `true`, `last?.kind` to `last.kind`, or `expected.kind === "line"` to `true` can't change behaviour because a record found is always a line and `expected` is always a line; with no record, reading `last.level` throws inside the `try`, whose `catch` returns `false`, as the original does.
+- agent-session-snapshots.ts openNoticeStored: changing the first two conditions together to `true`, or joining them with `||` instead of `&&`, can't change behaviour, for the same reasons.
 - agent-session-snapshots.ts openNoticeStored: emptying the `catch` block can't change behaviour because the function then returns `undefined`, and its one caller only tests the result for truth.
 
 ## Saves (`runSessionSnapshotSave`, `recordSessionSnapshotPointer`, `sessionCwdIsSnapshotWorktree`)
@@ -57,7 +57,6 @@ A worktree is not mounted after the save only after a save that detached it, and
 
 - agent-session-snapshots.ts saveSnapshotAtSessionEnd: changing `internal._snapshotNotices === undefined` to `false` can't change behaviour because every `AgentSession` sets `_snapshotNotices` in its constructor.
 - agent-session-snapshots.ts saveSnapshotAtSessionEnd: changing `requireStorageWhenEnabled: false` to `true` can't change behaviour because with snapshots on and no storage the settings then fail to resolve, and the `catch` leaves `active` false, as the original reads it.
-- agent-session-snapshots.ts saveSnapshotAtSessionEnd: changing `session.isStreaming` to `true` can't change behaviour because stopping a session that runs no turn does nothing.
 - agent-session-snapshots.ts saveSnapshotAtSessionEnd: changing `endWorktree !== undefined` to `true`, the whole `endWorktree !== undefined && saveMayDetach` to `true`, or its `&&` to `||` can't change behaviour because the shutdown hooks it holds back when the save can't detach the worktree are let go right after the save (`back` is true when `saveMayDetach` is false), before anything quits.
 - agent-session-snapshots.ts saveSnapshotAtSessionEnd: changing `.catch(() => false)` to `.catch(() => undefined)` after asking the engine to leave can't change behaviour because the result is only tested for truth.
 - agent-session-snapshots.ts saveSnapshotAtSessionEnd: changing `options.engine?.returnToWorktreeFolder` to `options.engine.returnToWorktreeFolder` can't change behaviour because it runs only when the engine left, which needs `options.engine`.

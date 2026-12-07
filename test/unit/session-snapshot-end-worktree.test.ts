@@ -298,6 +298,51 @@ describe("the save when a person ends the session", () => {
 		assert.equal(stand.saves.length, 0);
 	});
 
+	test("a question an extension asked while no turn runs is left open by the save", async () => {
+		let asked!: () => void;
+		const questionAsked = new Promise<void>((resolve) => {
+			asked = resolve;
+		});
+		let cancelled = false;
+		const askOnCommand: InlineExtension = (atomic) => {
+			atomic.registerCommand("ask", {
+				description: "Asks a question",
+				handler: async (_args, ctx) => {
+					await ctx.ui.input("Name?").catch(() => undefined);
+				},
+			});
+		};
+		const { session } = await openWorktreeSession({ controller: copyingController(), extensions: [askOnCommand] });
+		const { noOpUIContext } = await import("../../packages/coding-agent/src/core/extensions/runner-ui.js");
+		await session.bindExtensions({
+			uiContext: {
+				...noOpUIContext,
+				input: (_title: string, _placeholder?: string, options?: { signal?: AbortSignal }) => {
+					asked();
+					return new Promise<string | undefined>((resolve) => {
+						options?.signal?.addEventListener(
+							"abort",
+							() => {
+								cancelled = true;
+								resolve(undefined);
+							},
+							{ once: true },
+						);
+					});
+				},
+			},
+		});
+		void session.prompt("/ask").catch(() => {});
+		await questionAsked;
+		assert.equal(session.isStreaming, false);
+		stand.outcomes = [saved(12)];
+
+		const ended = await saveSnapshotAtSessionEnd(session);
+
+		assert.equal(ended?.report.saved, true);
+		assert.equal(cancelled, false, "the question is still open");
+	});
+
 	test("snapshots set in the session's own settings folder are saved from there", async () => {
 		onPlatform("linux");
 		const { session } = await openWorktreeSession({ settings: true });
