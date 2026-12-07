@@ -14,7 +14,7 @@ import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/sto
 import { JsonlSessionStore } from "../../packages/coding-agent/src/core/storage/session/jsonl-session-store.js";
 import { LegacySessionStore } from "../../packages/coding-agent/src/core/storage/session/legacy-session-store.js";
 import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
-import type { SessionStore } from "../../packages/coding-agent/src/core/storage/session/types.js";
+import type { BuiltInSessionStore, SessionStore } from "../../packages/coding-agent/src/core/storage/session/types.js";
 import { sleep } from "../helpers/runtime.js";
 
 const at = "2026-11-01T00:00:00.000Z";
@@ -133,7 +133,7 @@ describe("clearing a session's old snapshot entries in a SQL store", () => {
 		cleanups.push(() => readOnly.close());
 		const reader = (await SqlSessionStore.openTranscriptReader(
 			readOnly as SqliteDatabase & { readonly readOnly: true },
-		)) as SessionStore;
+		)) as BuiltInSessionStore;
 		assert.deepEqual(await reader.sweepLegacySession!("s"), zero);
 		assert.deepEqual(await reader.sweepLegacyBackground!({ lookIntervalMs: 0 }), zero);
 		assert.deepEqual(kinds((await store.load("s")).entries), ["message", "worktree_snapshot"]);
@@ -183,7 +183,7 @@ describe("clearing old snapshot entries through the default store, which also li
 });
 
 describe("closing a store cancels its pending background clearing", () => {
-	function shellOf(store: SessionStore): AgentSessionInternalSurface {
+	function shellOf(store: BuiltInSessionStore): AgentSessionInternalSurface {
 		return {
 			_disposed: false,
 			sessionManager: {
@@ -195,10 +195,10 @@ describe("closing a store cancels its pending background clearing", () => {
 		} as unknown as AgentSessionInternalSurface;
 	}
 
-	async function passesAfterClose(store: SessionStore, close: () => Promise<void>): Promise<number> {
+	async function passesAfterClose(store: BuiltInSessionStore, close: () => Promise<void>): Promise<number> {
 		let passes = 0;
 		const sweep = store.sweepLegacyBackground!.bind(store);
-		(store as { sweepLegacyBackground: SessionStore["sweepLegacyBackground"] }).sweepLegacyBackground = async (
+		(store as { sweepLegacyBackground: BuiltInSessionStore["sweepLegacyBackground"] }).sweepLegacyBackground = async (
 			options,
 		) => {
 			passes += 1;

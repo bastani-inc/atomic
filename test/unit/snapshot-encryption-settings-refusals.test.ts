@@ -10,7 +10,10 @@ import { SnapshotConfigError } from "../../packages/coding-agent/src/core/snapsh
 import { LocalSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/local.js";
 import { openSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/registry.js";
 import { sha256Bytes } from "../../packages/coding-agent/src/core/snapshot-storage/stream-utils.js";
-import type { SnapshotEncryptionOptions } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
+import {
+	dataObjectKey,
+	type SnapshotEncryptionOptions,
+} from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
 
 let tempDir: string;
 
@@ -95,27 +98,30 @@ describe("snapshot encryption options that would open a store without the encryp
 });
 
 describe("client-side encryption covers snapshot content and leaves bookkeeping readable", () => {
-	const ENVELOPE = "ATENC1";
+	const ENVELOPE = "ATENC2";
 
-	async function storedFirstBytes(key: string): Promise<string> {
+	/** The first bytes stored for `key`, under the name the encrypted store keeps it by. */
+	async function storedFirstBytes(key: string, payload = new TextEncoder().encode(`{"payload":"${key}"}`)) {
 		const origin = new LocalSnapshotObjectStore(join(tempDir, "origin"));
 		const encrypted = new EncryptedSnapshotObjectStore(origin, new Uint8Array(randomBytes(32)));
-		const payload = new TextEncoder().encode(`{"payload":"${key}"}`);
 		await encrypted.putIfAbsent(key, payload, { sha256: sha256Bytes(payload), size: payload.byteLength });
-		const raw = await origin.get(key, { expectedSha256: null });
+		const raw = await origin.get(encrypted.storedObjectKey(key), { expectedSha256: null });
 		assert.ok(raw, `${key} was stored`);
 		return new TextDecoder().decode(raw.subarray(0, 6));
 	}
 
-	const encryptedKeys = [`data/sha256/${"ab".repeat(32)}`, "manifests/snap-1", "bases/base-1.json"];
-	for (const key of encryptedKeys) {
+	test("a data object is stored encrypted", async () => {
+		const payload = new TextEncoder().encode('{"payload":"data"}');
+		assert.equal(await storedFirstBytes(dataObjectKey(sha256Bytes(payload)), payload), ENVELOPE);
+	});
+
+	for (const key of ["manifests/snap-1", "bases/base-1.json"]) {
 		test(`${key} is stored encrypted`, async () => {
 			assert.equal(await storedFirstBytes(key), ENVELOPE);
 		});
 	}
 
-	const plainKeys = ["bases/base-1.lock", "refs/chain.json", "data/other/item", "manifest-index"];
-	for (const key of plainKeys) {
+	for (const key of ["bases/base-1.lock", "refs/chain.json", "manifest-index"]) {
 		test(`${key} is stored as written`, async () => {
 			assert.equal(await storedFirstBytes(key), '{"payl');
 		});

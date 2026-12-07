@@ -227,7 +227,7 @@ describe("what counts as a change to a mounted worktree", () => {
 			const recorded = await settledListing(root);
 			chmodSync(join(root, "src", "deep"), 0o000);
 			try {
-				await assert.rejects(readWorktreeListing(root), { code: "EACCES" });
+				await assert.rejects(readWorktreeListing(root), /Permission denied/u);
 				assert.equal(await worktreeMatchesRecordedListing(root, recorded), false);
 			} finally {
 				chmodSync(join(root, "src", "deep"), 0o755);

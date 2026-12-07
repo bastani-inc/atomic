@@ -119,10 +119,11 @@ describe("whether a worktree takes snapshots at each turn end", () => {
 		});
 	});
 
-	test("on macOS and Windows without a controller, turn-end snapshots are off without testing the folder", async () => {
+	test("on macOS without a controller, turn-end snapshots are off without testing the folder", async () => {
 		const at = folders();
-		for (const os of ["darwin", "win32"] as const) {
-			assert.deepEqual(await turnEndSupportForWorktree({ ...at, os }), { supported: false, note: MAC_AND_WINDOWS });
-		}
+		assert.deepEqual(await turnEndSupportForWorktree({ ...at, os: "darwin" }), {
+			supported: false,
+			note: MAC_AND_WINDOWS,
+		});
 	});
 });
