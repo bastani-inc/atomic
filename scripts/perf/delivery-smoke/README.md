@@ -138,6 +138,8 @@ Some outcomes are reported but don't fail a check:
 - `D3` expects a broadcast only at a subagent that started at least 10 seconds before it and still sent a request 60 seconds or more after it. It expects a progress message only when the main session sent a request 60 seconds or more after it.
 - `D3` accepts a send whose sender was told that it wasn't delivered.
 
+With 100 subagents or more and the default 65,536-token window, the main session can compact more than once a minute. Then no two of `D4`'s heap samples fall between the same compactions, so `D4` has no growth to judge and fails, saying so. To measure the heap at that scale, start with `--context-window 200000`, as the release gate does, and raise it if `D4` still says so. Run for an hour or more, too: a shorter run is judged from minute 3, which at 100 subagents includes the heap's warm-up, and a run of an hour or more is judged from minute 30.
+
 Each bound sits about halfway between what good and broken builds measured on the CI runner, with 20 subagents for 10 minutes. Builds without a heap leak grew their heap by 1.4 to 2.1 MB a minute, and builds with a known leak by 4.8 to 5.3 MB a minute. With compaction at its default and a 65,536-token window, a build without the leak grew 1.5 MB a minute while its main session compacted twice. Builds that match history off the engine's thread used 21% to 27% of a core on it, and builds that match on it used 80% to 83%. The bounds were set on Linux; with the same build, the macOS and Windows runners measured heap growth of 1.7 and 1.0 MB a minute and 11% and 28% of a core on the engine's own thread. A smaller machine or another `--children` value can move these numbers.
 
 ## Compare a run with earlier runs

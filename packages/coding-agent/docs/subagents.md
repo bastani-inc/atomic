@@ -178,7 +178,12 @@ Named worktrees differ from temporary worktrees in five ways:
 
 ## Background launches and waiting {#background-launches-and-waiting}
 
-Every `subagent` launch runs in the background and returns immediately with each subagent's `taskId` and `intercomTarget` (for example `subagent-worker-1a2b3c4d-1`). Use `intercomTarget` verbatim when messaging a subagent.
+Every `subagent` launch runs in the background and returns immediately with each subagent's `childId`, `taskId`, `intercomTarget`, and `intercomGroup`:
+
+- `childId` (for example `1a2b3c4d:0`) is the subagent's permanent ID. Store it and use it for `status`, `pause`, `quit`, and `resume`.
+- `taskId` (for example `task-1-0-2`) names one run of the subagent and is what `wait` takes. Resuming, waking, or restoring the subagent starts a new run with a new `taskId`; read the current one from `status` before you wait again.
+- `intercomTarget` (for example `subagent-codebase-analyzer-1a2b3c4d-1`) is its Intercom address. Use it verbatim when messaging a subagent, never a `taskId`.
+- `intercomGroup` is the Intercom group it joined. After `group: true`, the launching session isn't in that group (see [Message subagents in another group](/orchestration#message-subagents-in-another-group)). When `intercomTarget` is present and `intercomGroup` is absent, the subagent joined the launching session's own home group. A subagent without `intercomTarget` has no Intercom.
 
 Subagents return their results directly. Atomic doesn't infer acceptance gates, so put required tests, commands, or evidence checks directly in the task prompt.
 
@@ -190,16 +195,17 @@ subagent({
   task: "Trace the auth flow with file references.",
 });
 subagent({ action: "wait", id: "TASK_ID", budgetMs: 120000 });
-subagent({ action: "status", id: "TASK_ID" });
+subagent({ action: "status", id: "CHILD_ID" });
 ```
 
 Replace the following:
 
-- `TASK_ID`: The `taskId` returned by the launch (for example `task-1-0-2`).
+- `TASK_ID`: The `taskId` returned by the launch or by the latest `status` (for example `task-1-0-2`).
+- `CHILD_ID`: The `childId` returned by the launch (for example `1a2b3c4d:0`). `status` with a child ID lists the subagent under **Children** with its state (for example `starting`, `running`, or `completed`), its current `taskId`, `intercomTarget`, and `intercomGroup`, and the `resume` call when it can be resumed. It reads the subagent's saved records, so it answers while the subagent starts and after you reopen the session.
 
 Keep these launch and wait behaviors in mind:
 
-- **Waiting.** `subagent({ action: "wait", id: "<taskId>", budgetMs? })` observes an existing task launched by this session for up to `budgetMs` milliseconds (default `30000` ms). Ending a wait on budget, pressing `Esc`, user steering (`input-needed`), or an inbound Intercom message (`intercom-coordination`) leaves the subagent running. Wait again when you need its result (see [Observation and wait matrix](/background-tasks/reference#choose-how-long-to-wait)). A wait reads only `id` and `budgetMs` and ignores other fields. A call with a task ID and no `action` waits too. A call with `action: "wait"`, a `task` or `tasks`, and no task ID launches; with a task ID it waits and ignores the launch fields. A call with a task ID and a `task` but no `action` is refused with both corrected calls.
+- **Waiting.** `subagent({ action: "wait", id: "<taskId>", budgetMs? })` observes an existing task launched by this session for up to `budgetMs` milliseconds (default `30000` ms). A wait on an earlier `taskId` reports only that run, never a newer run of the same subagent; don't resume or relaunch a subagent because an earlier run settled (see [Track subagents across runs](/orchestration#track-subagents-across-runs)). Ending a wait on budget, pressing `Esc`, user steering (`input-needed`), or an inbound Intercom message (`intercom-coordination`) leaves the subagent running. Wait again when you need its result (see [Observation and wait matrix](/background-tasks/reference#choose-how-long-to-wait)). A wait reads only `id` and `budgetMs` and ignores other fields. A call with a task ID and no `action` waits too. A call with `action: "wait"`, a `task` or `tasks`, and no task ID launches; with a task ID it waits and ignores the launch fields. A call with a task ID and a `task` but no `action` is refused with both corrected calls.
 - **Repeating tasks (`count`).** In parallel `tasks`, set `count` (integer `>= 1`) on an item to repeat it `N` times. Expanded items count toward `parallel.maxTasks`.
 - **Concurrency.** Multiple single-agent calls emitted in one assistant message combine into one parallel run sharing `concurrency` (shared options must match across those calls; prefer one explicit `{ tasks: [...] }` call). Returning from launch or ending a wait doesn't free a running slot.
 - **Heartbeats.** Running subagents send [task heartbeats](/background-tasks#task-heartbeats) every 15 minutes by default. Override with `heartbeatMs` (`0` disables; minimum `60000` ms).
@@ -207,7 +213,7 @@ Keep these launch and wait behaviors in mind:
 - **Output files (`output` and `outputMode`).** When `output` is set, Atomic injects `**Output:** Write your findings to: <path>`. If the subagent writes or updates that file, Atomic reads it back; otherwise Atomic writes the subagent's final text there (creating parent directories). Pass `output: true` to use frontmatter `output`, or `output: false` (or `"false"`) to disable it. `outputMode: "file-only"` requires an `output` path and returns only the saved-file reference inline on success (failures still return inline details). Duplicate `output` paths in one parallel batch are rejected.
 - **Progress files (`progress` and `includeProgress`).** `progress: true` creates an isolated run-scoped `progress.md` in an artifacts directory outside your repository and child `cwd`. Omitting `progress` inherits `defaultProgress`, suppressed automatically when the prompt uses read-only phrasing (`review-only`, `no edits`, `do not edit`, or `leave files unchanged`). `includeProgress: true` adds progress telemetry only on direct blocking SDK runs without a background task host.
 - **Settled output.** `wait` and `status` return up to 16 KB inline, plus `Full output: <path>` (Atomic keeps the 256 most recent copies in a private temporary directory cleaned on exit) and `Requested output:` when `output` was set.
-- **Startup progress and retries.** Before a subagent's first turn, `status` reports its exact startup step (`opening its session`, `loading its resources`, waiting for a session-startup slot, `creating its agent session`, `registering on Intercom`, or `dispatching its task`) with elapsed time. If startup exceeds `sessionStartTimeoutMs` (default 5 minutes), Atomic marks the attempt stalled and retries once after releasing its session (failing without retry if the stalled attempt still holds its session after half the budget, capped at 30 seconds).
+- **Startup progress and retries.** Before the first turn of a new subagent that a background task host runs (the default), `status` reports it `starting` with its exact startup step (`opening its session`, `loading its resources`, waiting for a session-startup slot, `creating its agent session`, `registering on Intercom`, or `dispatching its task`) with elapsed time. If startup exceeds `sessionStartTimeoutMs` (default 5 minutes), Atomic marks the attempt stalled and retries once after releasing its session (failing without retry if the stalled attempt still holds its session after half the budget, capped at 30 seconds).
 - **Session close and reopen.** Closing a session stops running subagents; reopening the same session restores them automatically.
 
 ### Inspect and switch to tasks
@@ -301,12 +307,12 @@ By default (`intercomBridge.mode: "always"` in `config.json`), Atomic injects bo
 
 - **Decision waits versus `intercom` `ask`.** `contact_supervisor({ reason: "need_decision", message })` and `interview_request` wait inside the requesting subagent and continue that same subagent when you answer with `intercom({ action: "reply", message: "..." })` (use `pending` and `replyTo` when multiple asks are open). Never relaunch a subagent just to answer it. By contrast, `intercom` `ask` returns at delivery and delivers late replies as messages.
 - **Non-blocking updates.** `intercom` `send` and `contact_supervisor({ reason: "progress_update", message })` return immediately without interrupting siblings or worktrees.
-- **Messaging a running subagent.** Subagents register on Intercom before their first turn. Address a subagent by its `intercomTarget` or ID from `intercom list`, and set `delivery` to `"steer"` (default), `"followUp"`, or `"interrupt"` (see [The `intercom` tool](/intercom/reference#the-intercom-tool)).
+- **Messaging a running subagent.** Subagents register on Intercom before their first turn. Address a subagent by its `intercomTarget` or ID from `intercom list`, and set `delivery` to `"steer"` (default), `"followUp"`, or `"interrupt"` (see [The `intercom` tool](/intercom/reference#the-intercom-tool)). A subagent launched with `group: true` or a `group` name is in a group the launching session hasn't joined: outside it you can answer its questions and send it up to 3 messages within 30 minutes of its latest message to you. To send more, join its `intercomGroup` first. A session with a host-set [reach policy](/intercom/reference#reach-policies) already reaches its subagents' groups and can't join groups outside its reach (see [Message subagents in another group](/orchestration#message-subagents-in-another-group)).
 - **Embedded SDK sessions without background task management.** When an SDK host runs a single subagent directly without a background task host, `subagent` blocks until completion and a blocking `contact_supervisor` ends the subagent with `[TASK_CONTEXT]` so the caller can launch a fresh subagent with the supervisor's answer.
 
 ### Peer coordination {#peer-coordination}
 
-Peer-to-peer coordination is the default. Siblings in a parallel batch—or sharing an explicit `group`—discover each other with `intercom({ action: "list" })` and communicate directly with `send` and `ask` instead of routing peer updates through the supervisor.
+Peer-to-peer coordination is the default. Siblings in a parallel batch—or sharing an explicit `group`—discover each other with `intercom({ action: "list" })` and communicate directly with `send` and `ask` instead of routing peer updates through the supervisor. Without `group`, subagents join the launching session's current Intercom group, so the launching session can message them too.
 
 Use peer coordination to share findings, divide file ownership or slow test runs, pass reproductions, and challenge disagreements with evidence. Each subagent still returns its own complete result. Reserve `contact_supervisor` for supervisor decisions. Peer asks and one blocking supervisor ask can wait concurrently. Run `/skill:intercom` for peer patterns.
 
@@ -341,7 +347,7 @@ subagent({
 Tune parallel limits and group boundaries when running large subagent batches:
 
 - **Parallel limits.** `parallel.maxTasks`, `parallel.concurrency`, and `parallel.runningCapacity` each default to `1000` with no hard upper cap. Adjust all three in `config.json` to raise limits, or lower `parallel.concurrency` to throttle. Provider rate limits and host memory are the practical bounds.
-- **Teams.** Intercom groups have no member cap. Give each team a named `group` (or `group: true` for a unique shared universally unique identifier (UUID) group); members can still reach the supervisor through `contact_supervisor`.
+- **Teams.** Intercom groups have no member cap. Give each team a named `group` (or `group: true` for a unique shared universally unique identifier (UUID) group); members can still reach the supervisor through `contact_supervisor`. The supervisor isn't a member of a team's group unless it joins the team's `intercomGroup`.
 
 ### Launch subagents from codemode scripts {#from-codemode-scripts}
 
@@ -361,13 +367,13 @@ store("checks", tasks);
 return tasks;
 ```
 
-Single and parallel launches both return `{ action: "launch", tasks }`. Each slot contains `agent`, `state` (`"admitted"`, `"queued"`, or `"refused"` with `reason`), `taskId`, `childId`, and `intercomTarget` when available. Don't retry already-started siblings if one slot is refused.
+Single and parallel launches both return `{ action: "launch", tasks }`. Each slot contains `agent`, `state` (`"admitted"`, `"queued"`, or `"refused"` with `reason`), `taskId`, `childId`, and `intercomTarget` and `intercomGroup` when available. Both workers in the preceding script report the same `intercomGroup`. Don't retry already-started siblings if one slot is refused.
 
 Keep these script-mode rules in mind:
 
 - **Use `id`, not `runId`.** Passing the legacy `runId` alias fails in codemode (`"Use id instead of runId in subagent scripts."`). In `wait`, `budgetMs` takes a finite non-negative number or plain decimal string such as `"2000"` (defaults to `30000` ms even when a host configures unlimited foreground waits; `0` checks immediately).
 - **`wait` outcomes.** `wait` returns `outcome: "settled"`, `"running"`, or `"stopped-waiting"` (when the script's signal aborts; script timeouts cancel `wait`, not the subagent). On settled results, non-released `pause` and `quit` stops resolve to `result.status: "paused"` (with `result.reason: "pause"` or `"quit"`), while a released child resolves to `result.status: "cancelled"`. A released attempt keeps no output of its own, because its session continues in the attempt that wakes it: its `result.reason` says so and names `/tasks <task id>`, where you can read its transcript. A `wait` reports only the task it names: when the child runs again as a newer task, the settled result keeps that earlier attempt's `result` and adds `currentTaskId` and `currentState` (a `status` state such as `"running"`). A direct `wait` adds the same facts as its last line.
-- **Inspect and control.** Call `list`, `get`, `models`, `status` (reconcile `children` after reopening a session), and `pause`, `quit`, or `resume` with `id` (or `all: true` for `pause` and `quit`). Creating, updating, or deleting agent definitions requires a direct tool call.
+- **Inspect and control.** Call `list`, `get`, `models`, `status` (reconcile `children` after reopening a session, and read each subagent's current `taskId` there), and `pause`, `quit`, or `resume` with `id` (or `all: true` for `pause` and `quit`). Creating, updating, or deleting agent definitions requires a direct tool call.
 - **Temporary worktrees.** `status` can report `finishing` while `wait` still returns `running`. Check `worktreeNote` or `worktreeNotes` in script results before deleting any temporary worktree directory.
 
 ## Configure defaults and start timeouts
@@ -412,6 +418,7 @@ The following table lists common subagent launch and control issues and how to f
 | `worktree: true` fails before launch | Tracked files have uncommitted edits, or tasks in the batch set different `cwd` values. | Commit or stash tracked edits and use one shared `cwd`, or use a named `worktree: { branch }`. |
 | `worktree: true` doesn't create a worktree | Single-agent `{ agent, task }` launches ignore `worktree: true`. | Use `worktree: { branch: "<branch>" }` for an isolated single-agent checkout. |
 | `resume` fails on a subagent | The subagent is still running, permanently cancelled (`killed`), or unrestorable (`gone`). | Message a running subagent over Intercom (or `pause`/`quit` it first). Launch a fresh subagent if it is `killed` or `gone`. |
+| An Intercom send to a subagent fails with `join it to send` or `its return path has closed` | The subagent is in an Intercom group the launching session hasn't joined, for example after `group: true`. | Run `intercom({ action: "join", group: "<intercomGroup>" })` with the `intercomGroup` from its launch or `status` result, then send again. |
 | A fresh sibling ran in forked context | Another task in the same batch used an agent with `defaultContext: fork` (such as `worker`) while `context` was omitted. | Pass `context: "fresh"` explicitly or launch `worker` in a separate call. |
 | `reads: true` is rejected | Single-agent mode accepts only an array of paths or `false`. | Pass an array of paths in single-agent mode, or use parallel `tasks[]` to apply `defaultReads`. |
 | Subagent launch fails naming `enabledModels` | The requested model is outside your active `--models` / `/scoped-models` allowlist, or `enabledModels` matches zero models. | Check `subagent({ action: "models" })` and widen your model scope or pick an allowed model. |

@@ -1545,11 +1545,10 @@ On Windows, the native module reads directory ownership and access lists directl
     isWorkspaceSandboxError, isWorkspaceTimeoutError
 
     // Worktree snapshots
-    prepareSnapshotBase, ensureSnapshotBase, verifyLocalBaseCache, initSnapshotWorktree
+    prepareSnapshotBase, initSnapshotWorktree
     saveSnapshot, restoreSnapshot, rollbackSnapshot, forkSnapshot
     listSnapshotGenerations, snapshotHead, snapshotStatus
     SnapshotError, isSnapshotError
-    SNAPSHOT_POINTER_CUSTOM_TYPE, LEGACY_SNAPSHOT_TOMBSTONE_TYPE, type SessionSnapshotPointer
     type PrepareSnapshotBaseResult, type SnapshotBasePhase, type SnapshotBaseProgress
 
     // Intercom policies and errors

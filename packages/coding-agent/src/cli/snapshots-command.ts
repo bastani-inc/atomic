@@ -5,7 +5,7 @@
 
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { stat } from "node:fs/promises";
-import { dirname, resolve, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { APP_NAME } from "../config.js";
 import { SettingsManager } from "../core/settings-manager.ts";
@@ -14,6 +14,9 @@ import {
 	CachedSnapshotObjectStore,
 	collectSnapshotStoreGarbage,
 	DEFAULT_SNAPSHOT_GRACE_SECONDS,
+	ENV_SNAPSHOTS,
+	ENV_SNAPSHOTS_SETTINGS_SOURCES,
+	ENV_SNAPSHOTS_STORAGE,
 	formatSnapshotSettingSource,
 	isSnapshotConfigError,
 	isSnapshotStoreError,
@@ -22,6 +25,11 @@ import {
 	parseAllowedSettingsSources,
 	parseSnapshotStorageUrl,
 	probeSnapshotStorage,
+	type RawSnapshotSettingsInput,
+	type ResolvedSnapshotStorageConfig,
+	resolveSnapshotStorageRequest,
+	type SnapshotConfigError,
+	type SnapshotSettingLayer,
 	type SnapshotStorageProbeResult,
 	snapshotStorageError,
 	toOpenSnapshotObjectStoreOptions,
@@ -191,7 +199,7 @@ const HOST_HELP = `Usage:
   ${APP_NAME} snapshots host detach --image <path> [--mount-helper <socket>] [--mount-helper-image-dir <dir>] [--json]
   ${APP_NAME} snapshots host init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--force] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n>] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots host save [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--turn <id>] [--helper-base-id <id>] [--head-must-be <n>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--scan-secrets-file <path>] [--json] [--json-events]
-  ${APP_NAME} snapshots host restore [--snapshots | --no-snapshots] [--chain <chain-id>] [--generation <n> | --snapshot <id>] [--force] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n> [--skip-unacknowledged]] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots host restore [--snapshots | --no-snapshots] [--chain <chain-id>] [--generation <n> | --snapshot <id>] [--force] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n> [--skip-unacknowledged]] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--into <dir> | --attach-disk] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots host rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--force] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n>] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
 
 Commands for a program that runs worktrees for others (a pool host), usually with a mount helper:
@@ -242,6 +250,12 @@ Host options (only these commands take them; the same commands without \`host\` 
                         base64 or base64url of any of those three; it never prints a value.
   --json-events         (save) Print JSON lines: one {"type":"event","event":"checkpoint-captured",...} as soon as the
                         copy being saved exists, then one {"type":"result",...} with the report.
+  --attach-disk         (restore, with a mount helper) Build the disk --image names in the helper's images folder,
+                        then have the helper attach it to a virtual machine (attach-disk) instead of mounting a slot:
+                        no --into, and --expect is required. Atomic keeps its record of the disk as the slot named
+                        by the image ID, so save it with --worktree <slot dir>/<imageId>.root. The report's
+                        "attachedDisk" says whether the machine resumes from a memory snapshot the helper also
+                        verified ("resumesFromMemory").
 
 The other options are those of \`${APP_NAME} snapshots --help\`.
 
@@ -323,6 +337,11 @@ export const FORK_MOUNT_PATH_OPTIONS = {
 	"--base-credential-file": "worktree",
 } as const satisfies Readonly<Record<string, "process" | "worktree">>;
 
+/** The line a host restore with `--attach-disk` prints about the disk it had the mount helper attach. */
+function attachedDiskText(imagePath: string | undefined, attached: { readonly resumesFromMemory: boolean }): string {
+	return `The mount helper attached ${imagePath ?? "the disk"} as a virtual machine's disk; ${attached.resumesFromMemory ? "the machine resumes from a memory snapshot the helper also verified" : "the machine boots the disk, with no memory snapshot"}.`;
+}
+
 /** The commands that take the host options under `snapshots host`, and refuse them without it. */
 const HOST_OPTION_COMMANDS: ReadonlySet<string> = new Set(["init", "save", "restore", "rollback"]);
 
@@ -355,6 +374,7 @@ const HOST_ONLY_FLAGS: ReadonlySet<string> = new Set([
 	"--helper-base-id",
 	"--mount-helper-image-dir",
 	"--mount-helper-slot-dir",
+	"--attach-disk",
 ]);
 
 function stoppedError(signal: StopSignal): SnapshotError {
@@ -707,11 +727,75 @@ function forkBusyError(error: SnapshotError, args: readonly string[], worktree: 
 	});
 }
 
-function untrustedProjectMessage(): string {
+/** The refusal to change an untrusted project's settings; `orGlobal` offers the global settings when they can be changed. */
+function untrustedProjectMessage(orGlobal: string): string {
 	return (
 		"This project is not trusted, so Atomic won't change its .atomic/settings.json. Open Atomic in this folder " +
-		"and choose to trust the project, or leave out --project to change your global settings."
+		`and choose to trust the project${orGlobal}.`
 	);
+}
+
+/**
+ * The line `status` starts with when no storage check ran: what is requested, from where, and whether anything is
+ * being saved. `on` ends with it when nothing is being saved.
+ */
+function snapshotsStateLine(
+	state: {
+		readonly on: boolean;
+		readonly active: boolean;
+		readonly configError?: { readonly code: string } | undefined;
+		readonly removedSettings?: readonly { readonly key: string }[] | undefined;
+	},
+	requestLabel: string,
+): string {
+	if (state.on && !state.active) {
+		const storageState =
+			state.configError?.code === "no-storage" || state.configError === undefined
+				? "not configured"
+				: state.configError.code === "access-denied"
+					? "not writable"
+					: `invalid (${state.configError.code})`;
+		return `Requested: on (${requestLabel}) · Storage: ${storageState} · Snapshots: off, nothing is being saved`;
+	}
+	if (!state.on && state.removedSettings?.some((removed) => removed.key === "snapshots.enabled")) {
+		return "Requested: off (snapshots.enabled from Atomic 0.10 is ignored) · Snapshots: off";
+	}
+	return `Snapshots: ${state.active ? "on" : "off"} (${requestLabel})`;
+}
+
+/**
+ * Why `snapshots.on`, just saved as `saved`, isn't what applies here, in a sentence that names what overrides it and how
+ * to use the setting; `undefined` when it applies. `requested` is read leniently, so an invalid unrelated setting
+ * doesn't hide it. Only the environment, or trusted project settings over global settings, rank above the file `on`
+ * and `off` write.
+ */
+function onOverrideNotice(
+	saved: boolean,
+	requested: { readonly on: boolean; readonly source: SnapshotSettingLayer },
+	env: NodeJS.ProcessEnv,
+	cwd: string,
+): string | undefined {
+	if (requested.on === saved) return undefined;
+	const kept = requested.on ? "on" : "off";
+	const wanted = saved ? "on" : "off";
+	return requested.source === "env"
+		? `${ENV_SNAPSHOTS}=${env[ENV_SNAPSHOTS]?.trim()} in this shell keeps snapshots ${kept} here; unset it to use the setting.`
+		: `The project settings in ${join(cwd, ".atomic", "settings.json")} keep snapshots ${kept} here; run \`${APP_NAME} snapshots ${wanted} --project\` to turn them ${wanted} here too.`;
+}
+
+/**
+ * Why the storage just saved as `saved` isn't the one used here, as {@link onOverrideNotice} words it. The overriding
+ * value isn't shown: an environment variable that doesn't parse as a storage URL may carry a credential.
+ */
+function storageOverrideNotice(
+	saved: string,
+	requested: { readonly storage?: string; readonly source: SnapshotSettingLayer },
+	cwd: string,
+): string | undefined {
+	if (requested.storage === saved) return undefined;
+	return requested.source === "env"
+		? `${ENV_SNAPSHOTS_STORAGE} in this shell sets another storage here; unset it to use the setting.`
+		: `The project settings in ${join(cwd, ".atomic", "settings.json")} set another storage here; run \`${APP_NAME} snapshots storage --project ${quoteShellWord(saved)}\` to use this one here too.`;
 }
 
 /** The stderr line `base create` prints as each step of preparing a base starts. */
@@ -1068,26 +1152,52 @@ async function runSnapshotsSubcommand(
 		`${APP_NAME} snapshots ${context.hostVerb !== undefined ? `host ${context.hostVerb}` : command}`;
 
 	const allowedSources = parseAllowedSettingsSources(context.env ?? process.env);
-	const readDiskSettings =
-		allowedSources === undefined || allowedSources.has("global") || allowedSources.has("project");
+	const globalReadable = allowedSources === undefined || allowedSources.has("global");
+	const projectReadable = allowedSources === undefined || allowedSources.has("project");
 	let settings: SettingsManager;
 	let projectTrusted = false;
-	if (readDiskSettings) {
-		projectTrusted =
-			allowedSources === undefined || allowedSources.has("project")
-				? projectTrust(context.cwd, context.agentDir)
-				: false;
+	if (globalReadable || projectReadable) {
+		projectTrusted = projectReadable ? projectTrust(context.cwd, context.agentDir) : false;
 		settings = await SettingsManager.createAsync(context.cwd, context.agentDir, { projectTrusted });
 	} else {
 		settings = SettingsManager.inMemory();
 	}
-	/** Why project settings can't be written here, or `undefined` when they can. */
-	const projectWriteRefusal = (): string | undefined =>
-		allowedSources !== undefined && !allowedSources.has("project")
-			? "ATOMIC_SNAPSHOTS_SETTINGS_SOURCES leaves out project settings, so Atomic won't change .atomic/settings.json here. Leave out --project to change your global settings."
-			: projectTrusted
-				? undefined
-				: untrustedProjectMessage();
+	/** The ATOMIC_SNAPSHOTS_SETTINGS_SOURCES setting that adds `source` to the sources it names. */
+	const sourcesWith = (source: "user" | "project"): string =>
+		`${ENV_SNAPSHOTS_SETTINGS_SOURCES}=${[
+			...(context.env ?? process.env)
+				[ENV_SNAPSHOTS_SETTINGS_SOURCES]!.split(",")
+				.map((part) => part.trim())
+				.filter((part) => part !== ""),
+			source,
+		].join(",")}`;
+	/**
+	 * Why `scope`'s settings file can't be changed here, or `undefined` when it can: a file Atomic doesn't read here
+	 * isn't changed. Each refusal offers only fixes that make the command work.
+	 */
+	const settingsWriteRefusal = (scope: "global" | "project"): string | undefined => {
+		if (scope === "global") {
+			if (globalReadable) return undefined;
+			const orProject =
+				projectReadable && projectTrusted ? ", or add --project to change this project's settings" : "";
+			return `${ENV_SNAPSHOTS_SETTINGS_SOURCES} leaves out user settings, so Atomic won't change ${join(context.agentDir, "settings.json")} here. Unset ${ENV_SNAPSHOTS_SETTINGS_SOURCES} or add user to it (${sourcesWith("user")})${orProject}.`;
+		}
+		const orGlobal = globalReadable ? ", or leave out --project to change your global settings" : "";
+		if (!projectReadable) {
+			return `${ENV_SNAPSHOTS_SETTINGS_SOURCES} leaves out project settings, so Atomic won't change .atomic/settings.json here. Unset ${ENV_SNAPSHOTS_SETTINGS_SOURCES} or add project to it (${sourcesWith("project")})${orGlobal}.`;
+		}
+		return projectTrusted ? undefined : untrustedProjectMessage(orGlobal);
+	};
+	/** The layers `on`, `off` and `storage` read what applies here from, besides the settings files. */
+	const settingsHere = { env: context.env, cwd: context.cwd, agentDir: context.agentDir };
+	/** The storage the highest layer here names, read without resolving the other snapshot settings. */
+	const storageRequest = () =>
+		resolveSnapshotStorageRequest({
+			globalSettings: settings.getGlobalSettings().snapshots as RawSnapshotSettingsInput | undefined,
+			projectSettings: settings.getProjectSettings().snapshots as RawSnapshotSettingsInput | undefined,
+			projectTrusted: settings.isProjectTrusted(),
+			...settingsHere,
+		});
 
 	if (subcommand === "status") {
 		let check = false;
@@ -1221,24 +1331,14 @@ async function runSnapshotsSubcommand(
 				),
 			);
 		} else {
-			if (shown.on && !shown.active) {
-				const storageState =
-					shown.configError?.code === "no-storage" || shown.configError === undefined
-						? "not configured"
-						: shown.configError.code === "access-denied"
-							? "not writable"
-							: `invalid (${shown.configError.code})`;
-				out(`Requested: on (${requestLabel}) · Storage: ${storageState} · Snapshots: off, nothing is being saved`);
-			} else if (shown.active && check && checkCode !== undefined) {
+			if (shown.active && check && checkCode !== undefined) {
 				// The settings are usable, but this check couldn't reach or use the storage: nothing saves until it can.
 				const storageState = checkCode === "unreachable" ? "unreachable" : `failing (${checkCode})`;
 				out(
 					`Requested: on (${requestLabel}) · Storage: ${storageState} · Snapshots: not saving until the storage answers`,
 				);
-			} else if (!shown.on && shown.removedSettings?.some((removed) => removed.key === "snapshots.enabled")) {
-				out("Requested: off (snapshots.enabled from Atomic 0.10 is ignored) · Snapshots: off");
 			} else {
-				out(`Snapshots: ${shown.active ? "on" : "off"} (${requestLabel})`);
+				out(snapshotsStateLine(shown, requestLabel));
 			}
 			if (shown.storage !== undefined) {
 				out(
@@ -1359,24 +1459,32 @@ async function runSnapshotsSubcommand(
 				throw new SnapshotsUsageError(`Unknown option for "${APP_NAME} snapshots on": ${arg}`);
 			}
 		}
-		const refusal = scope === "project" ? projectWriteRefusal() : undefined;
+		const refusal = settingsWriteRefusal(scope);
 		if (refusal !== undefined) {
 			errOut(`Error: ${refusal}`);
 			return 1;
 		}
 
+		const sourcePaths = { agentDir: context.agentDir, cwd: context.cwd };
+		// The storage the setting uses: the one given, or the one already configured, named with where it comes from
+		// when that isn't the file this writes.
 		let canonicalStorage: string | undefined;
+		let storageText: string;
 		if (storageUrl !== undefined) {
 			canonicalStorage = parseSnapshotStorageUrl(storageUrl, "cli", "snapshots.storage").canonicalUrl;
+			storageText = canonicalStorage;
 		} else {
-			const resolved = settings.getSnapshotStorageConfig(
-				{ env: context.env, cwd: context.cwd, agentDir: context.agentDir },
-				{ requireStorageWhenEnabled: false },
-			);
-			if (!resolved.storage) {
-				errOut(`Snapshots weren't turned on. ${snapshotStorageError({ ...resolved, on: false }).message}`);
+			const configured = storageRequest();
+			if (configured.storage === undefined) {
+				const onSource = settings.getSnapshotsOnRequest(settingsHere).source;
+				const why = snapshotStorageError({ on: false, onSource, storageError: configured.storageError });
+				errOut(`Snapshots weren't turned on. ${why.message}`);
 				return 1;
 			}
+			storageText =
+				configured.source === scope
+					? configured.storage
+					: `${configured.storage}, from ${formatSnapshotSettingSource(configured.source, sourcePaths)}`;
 		}
 
 		settings.setSnapshotStorageSettings(
@@ -1387,11 +1495,39 @@ async function runSnapshotsSubcommand(
 			scope,
 		);
 		await settings.flush();
-		const effective = settings.getSnapshotStorageConfig(
-			{ env: context.env, cwd: context.cwd, agentDir: context.agentDir },
-			{ requireStorageWhenEnabled: false },
+		// What applies here: read in full for the checks below, and leniently for the notices, so that another snapshot
+		// setting that doesn't resolve can't hide them.
+		let effective: ResolvedSnapshotStorageConfig | undefined;
+		let unresolved: SnapshotConfigError | undefined;
+		try {
+			effective = settings.getSnapshotStorageConfig(settingsHere, { requireStorageWhenEnabled: false });
+		} catch (error) {
+			if (!isSnapshotConfigError(error)) throw error;
+			unresolved = error;
+		}
+		const requested = settings.getSnapshotsOnRequest(settingsHere);
+		const overridden = [
+			onOverrideNotice(true, requested, context.env ?? process.env, context.cwd),
+			canonicalStorage !== undefined
+				? storageOverrideNotice(canonicalStorage, storageRequest(), context.cwd)
+				: undefined,
+		].filter((notice) => notice !== undefined);
+		out(
+			overridden.length === 0 && unresolved === undefined
+				? `Snapshots turned on in ${scope} settings (storage: ${storageText}).`
+				: `Saved snapshots on in ${scope} settings (storage: ${storageText}).${overridden.map((notice) => ` ${notice}`).join("")}`,
 		);
-		out(`Snapshots turned on in ${scope} settings (storage: ${effective.storage}).`);
+		// A stop that came meanwhile is reported once the saved setting is said, before any warning or check.
+		const stoppedAfterSave = reportIfStopped(false);
+		if (stoppedAfterSave !== undefined) return stoppedAfterSave;
+		if (effective === undefined) {
+			errOut(
+				`Warning: Atomic can't read the snapshot settings here, so nothing is saved until they're fixed: ${unresolved?.message} Check again with \`${APP_NAME} snapshots status --check\`.`,
+			);
+			const label = formatSnapshotSettingSource(requested.source, sourcePaths);
+			out(snapshotsStateLine({ on: requested.on, active: false, configError: unresolved }, label));
+			return 0;
+		}
 		if (effective.active) {
 			let problem: string | undefined;
 			try {
@@ -1428,9 +1564,8 @@ async function runSnapshotsSubcommand(
 			out(mountCheckLine(mountCheck));
 		}
 		if (!effective.active) {
-			out(
-				`Requested: on (${formatSnapshotSettingSource(effective.onSource, { agentDir: context.agentDir, cwd: context.cwd })}) · Snapshots: off, nothing is being saved`,
-			);
+			const label = formatSnapshotSettingSource(effective.onSource, sourcePaths);
+			out(snapshotsStateLine({ ...effective, configError: effective.storageError }, label));
 		}
 		return 0;
 	}
@@ -1447,15 +1582,25 @@ async function runSnapshotsSubcommand(
 				throw new SnapshotsUsageError(`Unknown option for "${APP_NAME} snapshots off": ${arg}`);
 			}
 		}
-		const refusal = scope === "project" ? projectWriteRefusal() : undefined;
+		const refusal = settingsWriteRefusal(scope);
 		if (refusal !== undefined) {
 			errOut(`Error: ${refusal}`);
 			return 1;
 		}
 		settings.setSnapshotStorageSettings({ on: false }, scope);
 		await settings.flush();
-		// The setting is saved: say so, then report a stop that came meanwhile, as `on` does.
-		out(`Snapshots turned off in ${scope} settings.`);
+		const overridden = onOverrideNotice(
+			false,
+			settings.getSnapshotsOnRequest(settingsHere),
+			context.env ?? process.env,
+			context.cwd,
+		);
+		out(
+			overridden === undefined
+				? `Snapshots turned off in ${scope} settings.`
+				: `Saved snapshots off in ${scope} settings. ${overridden}`,
+		);
+		// A stop that came meanwhile is reported once the saved setting is said, as `on` does.
 		const stopped = reportIfStopped(false);
 		if (stopped !== undefined) return stopped;
 		return 0;
@@ -1479,7 +1624,7 @@ async function runSnapshotsSubcommand(
 			}
 		}
 		if (!urlArg) throw new SnapshotsUsageError(`"${APP_NAME} snapshots storage" needs a storage URL`);
-		const refusal = scope === "project" ? projectWriteRefusal() : undefined;
+		const refusal = settingsWriteRefusal(scope);
 		if (refusal !== undefined) {
 			errOut(`Error: ${refusal}`);
 			return 1;
@@ -1488,8 +1633,11 @@ async function runSnapshotsSubcommand(
 			const parsed = parseSnapshotStorageUrl(urlArg, "cli", "snapshots.storage");
 			settings.setSnapshotStorageSettings({ storage: parsed.canonicalUrl }, scope);
 			await settings.flush();
-			// The setting is saved: say so, then report a stop that came meanwhile, as `on` does.
-			out(`Saved snapshot storage ${parsed.canonicalUrl} (${parsed.storageType}) in ${scope} settings.`);
+			const overridden = storageOverrideNotice(parsed.canonicalUrl, storageRequest(), context.cwd);
+			out(
+				`Saved snapshot storage ${parsed.canonicalUrl} (${parsed.storageType}) in ${scope} settings.${overridden !== undefined ? ` ${overridden}` : ""}`,
+			);
+			// A stop that came meanwhile is reported once the saved setting is said, as `on` does.
 			const stopped = reportIfStopped(false);
 			if (stopped !== undefined) return stopped;
 			return 0;
@@ -2653,6 +2801,7 @@ async function runSnapshotsSubcommand(
 		let credFileOverride: string | undefined;
 		let baseStorageOverride: string | undefined;
 		let baseCredFileOverride: string | undefined;
+		let attachDisk = false;
 		for (let i = 1; i < args.length; i++) {
 			const arg = args[i]!;
 			if ((arg === "--from-chain" || arg === "--new-chain") && context.hostVerb !== undefined) {
@@ -2662,6 +2811,7 @@ async function runSnapshotsSubcommand(
 				);
 			}
 			if (arg === "--json") asJson = true;
+			else if (arg === "--attach-disk") attachDisk = true;
 			else if (arg === "--snapshots") onOverride = true;
 			else if (arg === "--no-snapshots") onOverride = false;
 			else if (arg === "--verify-base") verifyBase = true;
@@ -2788,6 +2938,23 @@ async function runSnapshotsSubcommand(
 				asJson,
 			);
 		}
+		if (attachDisk) {
+			if (intoDir !== undefined) {
+				throw new SnapshotsUsageError(
+					"--attach-disk attaches a virtual machine's disk, with no worktree folder: leave out --into",
+				);
+			}
+			if (imagePath === undefined) {
+				throw new SnapshotsUsageError(
+					"--attach-disk needs --image <mount helper images folder>/<imageId>.img: the disk to build and attach",
+				);
+			}
+			if (expectValue === undefined) {
+				throw new SnapshotsUsageError(
+					"--attach-disk needs --expect: the mount helper attaches a disk only against the host's record of its generation",
+				);
+			}
+		}
 		const report = await restoreSnapshotInternal({
 			cwd: context.cwd,
 			generation: generationNum,
@@ -2797,6 +2964,7 @@ async function runSnapshotsSubcommand(
 			into: intoDir,
 			imagePath,
 			expect: expectValue,
+			...(attachDisk ? { attachDisk: true } : {}),
 			verifyBase,
 			force,
 			agentDir: context.agentDir,
@@ -2847,7 +3015,7 @@ async function runSnapshotsSubcommand(
 				asJson,
 			);
 		}
-		warnUnprotectedFolder(resolve(intoDir ?? context.cwd), errOut);
+		if (!attachDisk) warnUnprotectedFolder(resolve(intoDir ?? context.cwd), errOut);
 		if (asJson) {
 			out(cliJson(report));
 			return report.status === "conversation-only" ? 1 : 0;
@@ -2864,6 +3032,10 @@ async function runSnapshotsSubcommand(
 				out(
 					`Restored ${report.snapshotId} (chain ${report.chain}, generation ${report.generation}${skippedNote}, base ${report.baseId}) in ${formatDuration(report.ms)}: ${copied} and applied ${formatBytesHuman(report.bytes)} of changes.`,
 				);
+				if (report.attachedDisk !== undefined) {
+					out(attachedDiskText(imagePath, report.attachedDisk));
+					return 0;
+				}
 				const covered = mountCoversShell(intoDir ?? context.cwd);
 				if (covered !== undefined) {
 					out(
@@ -2875,6 +3047,7 @@ async function runSnapshotsSubcommand(
 			case "current": {
 				if (report.mountedAgain === undefined) {
 					out(`current ${report.snapshotId} (generation ${report.generation}, base ${report.baseId})`);
+					if (report.attachedDisk !== undefined) out(attachedDiskText(imagePath, report.attachedDisk));
 					return 0;
 				}
 				const folder = resolve(intoDir ?? context.cwd);

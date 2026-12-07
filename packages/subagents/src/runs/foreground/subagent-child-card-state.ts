@@ -921,15 +921,6 @@ export function subagentChildStandingsOf(ownerSessionId: string): (SubagentChild
 	return found;
 }
 
-/** The Intercom name of the child of `ownerSessionId` that runs or ran as task `taskId`, read from the index alone. */
-export function subagentChildIntercomTargetOfTask(ownerSessionId: string, taskId: string): string | undefined {
-	for (const entry of entries.values()) {
-		if (entry.ownerSessionId !== ownerSessionId || entry.taskId !== taskId) continue;
-		if (readableRecordOf(entry) !== undefined || archiveReadersOf(entry).length > 0) return entry.intercomTarget;
-	}
-	return undefined;
-}
-
 /**
  * Every child of `ownerSessionId` in the index whose latest record can be read. Walks the whole index: for a restart or a
  * reconnect, not a wake. A child whose record is in a session not open in this process is left out, so it does not stop

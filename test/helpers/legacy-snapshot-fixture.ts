@@ -1,4 +1,7 @@
-import { LEGACY_SNAPSHOT_TOMBSTONE_TYPE, SNAPSHOT_POINTER_CUSTOM_TYPE } from "@bastani/atomic";
+import {
+	LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
+	SNAPSHOT_POINTER_CUSTOM_TYPE,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
 import type { SqliteDatabase, SqliteRow } from "../../packages/coding-agent/src/core/storage/database.js";
 import { dialectOf } from "../../packages/coding-agent/src/core/storage/dialect.js";
 

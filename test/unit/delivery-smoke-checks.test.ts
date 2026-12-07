@@ -654,6 +654,11 @@ test("a compaction's drop in the heap doesn't hide growth: D4 fits it between th
 	).find((result) => result.name === "D4");
 	assert.equal(everyMinute?.pass, false);
 	assert.match(everyMinute?.detail ?? "", /compacted between every two heap samples/);
+	assert.match(
+		everyMinute?.detail ?? "",
+		/run with a larger --context-window, such as the release gate's 200000, so it compacts less often/,
+		"says how to get a run D4 can judge",
+	);
 });
 
 test("the nightly fails when its heap growth is above the larger of 150% of the last 7 nights' median and that median plus 0.5", () => {

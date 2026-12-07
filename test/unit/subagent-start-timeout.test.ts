@@ -39,6 +39,7 @@ import { type AttemptOutcome, SubagentControlRuntime } from "../../packages/suba
 import {
 	SATURATED_LOOP_TURN_MS,
 	SESSION_START_MIN_LOOP_TURNS,
+	type SessionStartProgress,
 } from "../../packages/subagents/src/runs/inprocess/session-start-budget.js";
 import {
 	describeSubagentStart,
@@ -1103,6 +1104,8 @@ async function testSessionAttempt(
 		readonly terminalBeforeStart?: boolean;
 		readonly failPromptWrite?: boolean;
 		readonly failBeforeSession?: boolean;
+		readonly onStartProgress?: (progress: SessionStartProgress | undefined) => void;
+		readonly promptFailsBeforeTurn?: boolean;
 	} = {},
 ) {
 	const root = mkdtempSync(join(tmpdir(), "atomic-subagent-dispose-"));
@@ -1136,7 +1139,13 @@ async function testSessionAttempt(
 				: undefined,
 			testSession: options.failBeforeSession
 				? false
-				: { output: "done", dispose, promptLogPath: options.failPromptWrite ? root : undefined },
+				: {
+						output: "done",
+						dispose,
+						promptLogPath: options.failPromptWrite ? root : undefined,
+						...(options.promptFailsBeforeTurn ? { promptFailsBeforeTurn: true } : {}),
+					},
+			...(options.onStartProgress ? { onStartProgress: options.onStartProgress } : {}),
 		},
 		{ path: "parent", depth: 0 },
 	);
@@ -1323,6 +1332,25 @@ test("a non-timeout dispatch failure still waits for session disposal (#4319)", 
 	assert.equal(outcome.cleanupCause, undefined);
 });
 
+test("only a turn that started ends a start as running; a start that ends without one keeps where it was", async () => {
+	const started: (SessionStartProgress | undefined)[] = [];
+	const ok = await testSessionAttempt(() => undefined, { onStartProgress: (progress) => started.push(progress) });
+	assert.equal(ok.status, "ok", JSON.stringify(ok));
+	assert.equal(started.at(-1), undefined, "a child whose first turn started reports its start over");
+
+	// A prompt that fails before its turn ends dispatch without a turn; a setup failure ends the start before a session.
+	for (const failure of [{ promptFailsBeforeTurn: true }, { failBeforeSession: true }] as const) {
+		const reports: (SessionStartProgress | undefined)[] = [];
+		const outcome = await testSessionAttempt(() => undefined, {
+			...failure,
+			onStartProgress: (progress) => reports.push(progress),
+		});
+		assert.equal(outcome.status, "error", JSON.stringify(outcome));
+		assert.ok(reports.length > 0, `${JSON.stringify(failure)}: its start was reported`);
+		assert.ok(!reports.includes(undefined), `${JSON.stringify(failure)}: ${JSON.stringify(reports)}`);
+	}
+});
+
 test("a setup failure before session construction has no agent session to dispose (#4319)", async () => {
 	let cleanup: Parameters<NonNullable<TestSessionCleanupCallback>>[0] | undefined;
 	const outcome = await testSessionAttempt(() => assert.fail("no session was constructed"), {
@@ -1435,6 +1463,7 @@ test(
 		});
 		let disposing = false;
 		let starts = 0;
+		const reports: (SubagentStartProgress | undefined)[] = [];
 		globals[STALL_HOOK] = (point) => {
 			if (point === "session_start") starts += 1;
 			if (point !== "session_shutdown") return originalHook(point);
@@ -1447,6 +1476,7 @@ test(
 					signal: new AbortController().signal,
 					reportActivity() {},
 					reportStart(progress) {
+						reports.push(progress);
 						if (progress?.awaitingRelease) firstStart.release();
 					},
 					onExecution() {},
@@ -1457,6 +1487,13 @@ test(
 			assert.match(
 				result.error ?? "",
 				/It was not retried: the stalled start did not let go of its session in time/,
+			);
+			// Until its task settles, a start that was not retried reads as stalled, never as a start that is over.
+			const last = reports.at(-1);
+			assert.equal(last?.notRetried, true, JSON.stringify(reports));
+			assert.match(
+				describeSubagentStart(last).summary,
+				/^stalled: .+ and was not retried; it ends without running a turn/,
 			);
 			assert.deepEqual(fixture.requests, []);
 		} finally {

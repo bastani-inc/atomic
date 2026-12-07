@@ -10,7 +10,7 @@ import { type InvocationTerminal, isPlainInteractiveSessionInvocation } from "./
 import { normalizePath } from "./paths.ts";
 import { stripBom } from "./text.ts";
 
-const DIRECT_SUBCOMMANDS = new Set(["auth", "mcp", "storage", "blueprint", "team", "intercom"]);
+const DIRECT_SUBCOMMANDS = new Set(["auth", "mcp", "storage", "blueprint", "intercom"]);
 
 function nonEmptyEnv(env: NodeJS.ProcessEnv, name: string): string | undefined {
 	const value = env[name];

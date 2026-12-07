@@ -18,16 +18,16 @@ import {
 	mkdirSync,
 	openSync,
 	readFileSync,
-	realpathSync,
 	renameSync,
 	rmSync,
 	writeSync,
 } from "node:fs";
-import { link, mkdir, open, realpath, rename, rm, utimes } from "node:fs/promises";
+import { link, mkdir, open, rename, rm, utimes } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { canonicalizePathAsync } from "../utils/canonical-path.ts";
+import { realPathAsync, realPathSync } from "../utils/real-path.ts";
 import {
 	prepareTakeoverMutex,
 	processMayRunAsync,
@@ -372,7 +372,7 @@ async function claimHolderAsync(path: string): Promise<ClaimRecord | undefined> 
 export function claimSession(sessionId: string, options: { readonly agentDir: string }): () => void {
 	const requested = claimPath(options.agentDir, sessionId);
 	mkdirSync(dirname(requested), { recursive: true });
-	const path = join(realpathSync(dirname(requested)), basename(requested));
+	const path = join(realPathSync(dirname(requested)), basename(requested));
 	const existing = held.get(path);
 	if (existing !== undefined) {
 		rememberClaimPath(existing, requested);
@@ -460,7 +460,7 @@ export async function acquireLiveSessionClaim(
 		if (!options.mirror) await mkdir(dirname(requested), { recursive: true });
 		const directory = options.mirror
 			? await canonicalizePathAsync(dirname(requested))
-			: await realpath(dirname(requested));
+			: await realPathAsync(dirname(requested));
 		const path = join(directory, basename(requested));
 		claim = held.get(path);
 		if (claim === undefined) {

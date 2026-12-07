@@ -24,7 +24,6 @@ import {
 	ModelRuntime,
 	prepareSnapshotBase,
 	SessionManager,
-	SNAPSHOT_POINTER_CUSTOM_TYPE,
 	type SnapshotMountController,
 	type SnapshotSaveReport,
 	type SnapshotSdkOptions,
@@ -34,6 +33,7 @@ import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "@basta
 import { afterEach, describe, test } from "vitest";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import { SettingsSchema } from "../../packages/coding-agent/src/core/settings-schema.js";
+import { SNAPSHOT_POINTER_CUSTOM_TYPE } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { getOwnerTaskStore } from "../../packages/coding-agent/src/core/tasks/owner-store.js";
 import { createRpcCommandHandler } from "../../packages/coding-agent/src/modes/rpc/rpc-command-handler.js";
 import { moduleDir, readJson, sleep } from "../helpers/runtime.js";

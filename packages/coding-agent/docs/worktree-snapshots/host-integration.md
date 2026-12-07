@@ -1,7 +1,7 @@
 ---
 title: "Host integration for worktree snapshots"
 sidebarTitle: "Host integration"
-description: "The atomic snapshots host commands, the host SDK functions, and what a host keeps between sleep and wake."
+description: "The atomic snapshots host commands, the host SDK functions, what a host keeps between sleep and wake, and how to bring your own mount controller."
 ---
 
 Use this page if you write a program that runs worktrees for other people, such as a pool host: it builds bases, wakes worktrees on any machine, and saves them after each turn, usually through its own privileged mount helper. To save and restore your own worktrees, use the commands in the [CLI reference](/reference/cli#snapshots-commands) instead. The mount helper's requests are in the [Worktree snapshots reference](/worktree-snapshots/reference#mount-controller-and-mount-helper-protocol).
@@ -107,7 +107,7 @@ atomic snapshots host verify [--all] [--json]
 atomic snapshots host detach --image PATH [--mount-helper PATH] [--mount-helper-image-dir DIR] [--json]
 atomic snapshots host init --base BASE_ID [--worktree DIR] [--chain CHAIN_ID] [--image PATH] [--force] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--expect FILE_OR_JSON] [--expect-generation N] [--head-must-be N] [--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--json]
 atomic snapshots host save [--worktree DIR] [--snapshots | --no-snapshots] [--chain CHAIN_ID] [--new-chain] [--force] [--base BASE_ID] [--image PATH] [--base-image PATH] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--turn TURN_ID] [--helper-base-id HELPER_BASE_ID] [--head-must-be N] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--scan-secrets-file PATH] [--json] [--json-events]
-atomic snapshots host restore [--snapshots | --no-snapshots] [--chain CHAIN_ID] [--generation N | --snapshot SNAPSHOT_ID] [--force] [--expect FILE_OR_JSON] [--expect-generation N] [--head-must-be N [--skip-unacknowledged]] [--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--into DIR] [--image PATH] [--verify-base] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--json]
+atomic snapshots host restore [--snapshots | --no-snapshots] [--chain CHAIN_ID] [--generation N | --snapshot SNAPSHOT_ID] [--force] [--expect FILE_OR_JSON] [--expect-generation N] [--head-must-be N [--skip-unacknowledged]] [--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--into DIR | --attach-disk] [--image PATH] [--verify-base] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--json]
 atomic snapshots host rollback (--generation N | --snapshot SNAPSHOT_ID) [--worktree DIR] [--snapshots | --no-snapshots] [--chain CHAIN_ID] [--force] [--expect FILE_OR_JSON] [--expect-generation N] [--head-must-be N] [--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--into DIR] [--image PATH] [--verify-base] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--json]
 ```
 
@@ -166,6 +166,7 @@ It works on Linux only, and only on ext4, XFS, btrfs, or tmpfs, for the output f
 | `--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]` | `init`, `restore`, `rollback` | Refuses with `wrong-base` before any image is made unless the base (for `restore` and `rollback`, the base of the generation restored) is exactly this one. |
 | `--turn TURN_ID`, `--helper-base-id HELPER_BASE_ID` | `save` | Go into the helper's `checkpoint`: your host's ID for the turn, and the base ID the helper knows the worktree's base by. |
 | `--scan-secrets-file PATH` | `save` | Refuses with `secret-in-diff` before any upload when a listed value appears in a changed part of the image, in any of the encodings in [Scan a save for secrets](#scan-a-save-for-secrets). See [Scan a save for secrets](#scan-a-save-for-secrets). |
+| `--attach-disk` | `restore` | With a mount helper: builds the disk `--image` names and has the helper attach it to a virtual machine instead of mounting a slot. See [Attach a virtual machine's disk](#attach-a-virtual-machines-disk). |
 | `--json-events` | `save` | Prints one `{"type":"event","event":"checkpoint-captured",...}` line once the copy being saved exists, then one `{"type":"result",...}` line, which is always the last. |
 | `--mount-helper-image-dir DIR`, `--mount-helper-slot-dir DIR` | `init`, `save`, `restore`, `rollback` | The helper's folders. See [Mount helper slots](#mount-helper-slots). |
 
@@ -193,6 +194,28 @@ Deleting the file that holds the value doesn't clear it: the file's bytes stay i
 
 A save with `--scan-secrets-file` that would also upload a new base refuses with `invalid-setting`, because the scan reads only what changed against the base.
 
+### Attach a virtual machine's disk
+
+If your host runs worktrees in virtual machines, restore a generation into a virtual machine's disk image, which the mount helper attaches to the machine, instead of into a slot's folder. You need a mount helper that answers `attach-disk`, its images and slots folders, and the signed record it checks for the generation.
+
+1. Restore the generation into the disk image and have the helper attach it:
+
+   ```bash
+   atomic snapshots host restore --attach-disk --chain CHAIN_ID --image HELPER_IMAGE_DIR/IMAGE_ID.img --expect RECORD_FILE --expect-generation GENERATION --json
+   ```
+
+   Confirm that the output has `attachedDisk.resumesFromMemory` and `"status": "restored"`, or `"status": "current"` when the image already held that generation.
+
+Replace `IMAGE_ID` with the name your helper gave the virtual machine's disk image. The other placeholders are as in [Run the host steps from the CLI](#run-the-host-steps-from-the-cli).
+
+What the restore does:
+
+- Atomic builds the image as for a slot: from the generation's base and its changes, with the same `--expect`, `--expect-generation`, `--head-must-be`, and `--expect-base` checks, and the same refusals and exit codes. Then it asks the helper to attach the image as the virtual machine's disk: `attach-disk` with the image ID, the generation, and the record, and no slot. Atomic mounts nothing on the host and makes no folder.
+- `--attach-disk` needs a mount helper, `--image` in its images folder, and `--expect`; `--into` is a usage error.
+- Atomic keeps its record of the disk (its chain and generation) as the helper slot named by the image ID, without making or reading that slot's folder, so it needs `--mount-helper-slot-dir`. Atomic reads the settings once, where the command runs, and never from that slot's folder, so the helper it checks before anything happens is the one it asks to attach the disk.
+- To save the disk later, run `atomic snapshots host save --worktree HELPER_SLOT_DIR/IMAGE_ID.root --image HELPER_IMAGE_DIR/IMAGE_ID.img`.
+- The report (`--json`) carries `attachedDisk: { resumesFromMemory }`: whether the helper also verified a memory snapshot of the virtual machine, so it resumes its running programs rather than booting the disk.
+
 ### Mount helper slots
 
 `--mount-helper-image-dir DIR` and `--mount-helper-slot-dir DIR` (or `snapshots.mountHelperImageDir` and `snapshots.mountHelperSlotDir`) name the helper's folders. With a mount helper:
@@ -212,26 +235,22 @@ Set `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags` so host commands ignore projec
 
 ## Host commands and SDK functions
 
-The following table maps each host command to the TypeScript SDK function that does the same; the SDK options are in the [Worktree snapshots reference](/worktree-snapshots/reference#standalone-sdk-functions):
+The following table maps each host command to the TypeScript SDK function that does the same, where there is one; rows marked None (CLI) run only from the CLI. The SDK options are in the [Worktree snapshots reference](/worktree-snapshots/reference#standalone-sdk-functions):
 
 | Operation | CLI (`atomic snapshots ...`) | TypeScript SDK (`@bastani/atomic`) | RPC command |
 | --- | --- | --- | --- |
-| Cache or verify a base image | `host ensure\|seed\|verify [--all]` | `ensureSnapshotBase`, `verifyLocalBaseCache` | None (CLI) |
+| Cache or verify a base image | `host ensure\|seed\|verify [--all]` | None (CLI) | None (CLI) |
 | Detach one image through the mount helper | `host detach --image PATH --mount-helper PATH` | None (CLI) | None (CLI) |
-| Keep, publish, or release a mount helper's copy of a base | `host checkpoint\|publish\|release` | `checkpointSnapshotBase`, `publishSnapshotBaseFromHandle`, `releaseSnapshotBaseCheckpoint` | None (CLI) |
-| Fetch the base a host expects | `host fetch BASE_ID --expect-raw-sha256 HEX --output PATH` | `fetchSnapshotBase` | None (CLI) |
+| Keep, publish, or release a mount helper's copy of a base | `host checkpoint\|publish\|release` | None (CLI) | None (CLI) |
+| Fetch the base a host expects | `host fetch BASE_ID --expect-raw-sha256 HEX --output PATH` | None (CLI) | None (CLI) |
 | Start, save, restore, or roll back with host checks | `host init\|save\|restore\|rollback` | `initSnapshotWorktree`, `restoreSnapshot`, and `rollbackSnapshot` with `expect`, `expectGeneration`, `headMustBe`, and `expectBase`; `saveSnapshot` with `headMustBe`, `scanSecretsFile`, and `onEvent` | None (CLI) |
 
 ## Run the host steps from the SDK
 
-A pool host that runs worktree images through its own root mount helper builds bases on one machine, wakes and saves worktrees on others, and expects each step to touch only what it names. The following example shows the three host steps, with the same settings a host passes to the CLI as flags or environment variables:
+A pool host that runs worktree images through its own root mount helper builds bases on one machine, wakes and saves worktrees on others, and expects each step to touch only what it names. The SDK has no functions for the host base steps that go through the helper: keeping, publishing, and releasing the helper's copy of a base, and fetching an expected base to a path you name. Run those with the [host commands](#host-commands) (`atomic snapshots host checkpoint`, `publish`, `release`, and `fetch`). `prepareSnapshotBase` still builds, publishes, and caches a repository base from the SDK when no helper's copy is involved. The following example starts after `host fetch` wrote the base the host expects, and runs the worktree steps with the same settings a host passes to the CLI as flags or environment variables:
 
 ```typescript
 import {
-  checkpointSnapshotBase,
-  publishSnapshotBaseFromHandle,
-  releaseSnapshotBaseCheckpoint,
-  fetchSnapshotBase,
   initSnapshotWorktree,
   saveSnapshot,
   restoreSnapshot,
@@ -250,17 +269,13 @@ const snapshots = {
   chain: "doc-42",
 };
 
-// 1. Build machine: keep the helper's copy of a built image, publish it as a base, then let the helper delete it.
-const { handle } = await checkpointSnapshotBase({ imagePath: "/srv/pool/images/base-job-1.img", snapshots });
-const { base } = await publishSnapshotBaseFromHandle({ handle, repoUrl: "https://github.com/OWNER/REPO.git", snapshots });
-await releaseSnapshotBaseCheckpoint({ handle, snapshots });
-const expectBase = { baseId: base.baseId, rawSha256: base.rawSha256, compactSha256: base.compactSha256 };
+// The base `atomic snapshots host publish` printed and `atomic snapshots host fetch` wrote on this machine.
+const expectBase = { baseId: "BASE_ID", rawSha256: "RAW_SHA256", compactSha256: "COMPACT_SHA256" };
 
-// 2. Fresh machine: fetch exactly that base, then start generation 0 in a slot against the host's signed record.
-await fetchSnapshotBase({ expected: expectBase, output: "/srv/pool/images/base-1.img", snapshots });
+// 1. Start generation 0 in a slot against the host's signed record.
 await initSnapshotWorktree({
   cwd: "/srv/pool/slots/planner-1.root",
-  baseId: base.baseId,
+  baseId: expectBase.baseId,
   expect: SIGNED_RECORD,
   expectGeneration: 0,
   headMustBe: 0,
@@ -268,7 +283,7 @@ await initSnapshotWorktree({
   snapshots,
 });
 
-// 3. After a turn: save generation 1 only, refuse if a launch credential is in the changed data.
+// 2. After a turn: save generation 1 only, refuse if a launch credential is in the changed data.
 const saved = await saveSnapshot({
   cwd: "/srv/pool/slots/planner-1.root",
   turn: "TURN_ID",
@@ -300,11 +315,11 @@ try {
 Replace the following:
 
 - `ACCOUNT_NAME`: your storage account name.
-- `OWNER/REPO`: the repository the base was built from.
+- `BASE_ID`, `RAW_SHA256`, and `COMPACT_SHA256`: the base ID and SHA-256s that `host publish` printed.
 - `SIGNED_RECORD` and `SIGNED_RECORD_OF_GENERATION_1`: the signed records your host's helper checks before it attaches generation 0 and generation 1.
 - `TURN_ID` and `HELPER_BASE_ID`: the host's ID for the turn and the base ID the helper adopted, which the helper signs into the checkpoint.
 
-The CLI runs the same steps with the [host commands](#host-commands): `atomic snapshots host checkpoint`, `publish`, `release`, and `fetch`, then `host init`, `host save`, and `host restore`.
+The CLI runs the same worktree steps with `atomic snapshots host init`, `host save`, and `host restore`.
 
 ## What a host keeps between sleep and wake
 
@@ -337,3 +352,60 @@ A refusal happens before `restore` mounts or writes anything, and exits `1`. A `
 
 - **No head:** ``Chain "CHAIN_ID" has no head, but this restore expected generation GENERATION (--head-must-be GENERATION); nothing was mounted or changed. Run `atomic snapshots list --chain CHAIN_ID` to see the chain.``
 - **Another head:** the message starts `Chain "CHAIN_ID" head is at generation HEAD_GENERATION, but this restore expected generation GENERATION`, or `expected no head` with `--head-must-be 0`.
+
+## Bring your own mount controller
+
+Pass a `SnapshotMountController` as `snapshots.mountController` when your host attaches worktree images itself, from the same process as Atomic, instead of running a mount helper. Atomic then makes its mount calls through your controller instead of its built-in one (Linux `mount`, Windows `diskpart`, macOS `hdiutil`) or a mount helper. Leave `snapshots.mountHelper`, `snapshots.mountHelperImageDir`, and `snapshots.mountHelperSlotDir` unset: with them set, Atomic still names a worktree in the helper's slots folder by its slot.
+
+A controller needs only `mount` and `unmount`. The following Linux example also implements `isMounted`, which a controller that detaches the worktree to save it should have: a save calls it before and after it detaches the worktree. It answers `false` only when `mountpoint` checked the folder and found no mount (exit code `32`) or the folder doesn't exist (Atomic calls it for a worktree folder before `initSnapshotWorktree` creates it). It throws when the check itself fails, so a failed check is never taken for an unmounted worktree.
+
+Before you run the example, you need the following:
+
+- A disk tool your host installs, that `sudo` runs without a password: `attach IMAGE FOLDER` attaches the image file and mounts its file system at the folder, and `detach IMAGE FOLDER [--force]` unmounts and detaches it, refusing while programs still use the folder unless it gets `--force`.
+- A worktree at `/srv/pool/worktrees/doc-42` that `initSnapshotWorktree` set up with the same `snapshots` settings, including this `mountController`, so its image is mounted there.
+
+The example saves that worktree:
+
+```typescript
+import { execFile } from "node:child_process";
+import { stat } from "node:fs/promises";
+import { promisify } from "node:util";
+import { type SnapshotMountController, saveSnapshot } from "@bastani/atomic";
+
+const run = promisify(execFile);
+const diskTool = "/usr/local/sbin/pool-disk";
+const codeOf = (error: unknown) => (error instanceof Error && "code" in error ? error.code : undefined);
+
+const mountController: SnapshotMountController = {
+  async mount({ imagePath, mountPoint }) {
+    await run("sudo", [diskTool, "attach", imagePath, mountPoint]);
+  },
+  async unmount({ imagePath, mountPoint, force }) {
+    await run("sudo", [diskTool, "detach", imagePath, mountPoint, ...(force ? ["--force"] : [])]);
+  },
+  async isMounted(mountPoint) {
+    try {
+      await run("mountpoint", ["--quiet", mountPoint]);
+      return true;
+    } catch (error) {
+      if (codeOf(error) === 32) return false;
+      const folderMissing = await stat(mountPoint).then(
+        () => false,
+        (statError: unknown) => codeOf(statError) === "ENOENT",
+      );
+      if (folderMissing) return false;
+      throw error;
+    }
+  },
+};
+
+const report = await saveSnapshot({
+  cwd: "/srv/pool/worktrees/doc-42",
+  snapshots: { on: true, storage: "file:///srv/pool/snapshots", chain: "doc-42", mountController },
+});
+if (!report.saved) console.error(report.error.code);
+```
+
+Replace `/usr/local/sbin/pool-disk` with your disk tool's path. A save that succeeds returns `saved: true` and the generation it saved, and leaves the worktree mounted. When nothing changed since the last save, it reports `unchanged: true` and returns the existing generation.
+
+With only `mount`, `unmount`, and `isMounted`, a save detaches the worktree while it reads the image, and turn-end saves stay off. To save after every turn, also implement `checkpoint`: it pauses writes, copies the image to a read-only copy, resumes writes, and returns the copy, so a save never detaches or pauses the worktree while it diffs and uploads. Add `release` to delete each copy once Atomic has read it; without it, Atomic closes the copy's descriptor and leaves the copy where it is. Every member and what Atomic passes it are in [In-process `SnapshotMountController`](/worktree-snapshots/reference#in-process-snapshotmountcontroller).

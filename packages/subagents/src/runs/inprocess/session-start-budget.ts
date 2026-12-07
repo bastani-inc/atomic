@@ -74,6 +74,10 @@ export class SessionStartBudget {
 	private readonly startedAtWall = Date.now();
 	private stepStartedAtWall = this.startedAtWall;
 	private ended = false;
+	/** The start was reported over, the child running: by {@link end}, or by a turn after {@link abandon}. */
+	private reportedRunning = false;
+	/** {@link abandon} ended the start, not {@link end} or running out of its budget. */
+	private abandoned = false;
 	private readonly onProgress: ((progress: SessionStartProgress | undefined) => void) | undefined;
 
 	constructor(
@@ -103,6 +107,7 @@ export class SessionStartBudget {
 	}
 
 	private report(): void {
+		if (this.ended) this.reportedRunning = true;
 		try {
 			this.onProgress?.(
 				this.ended
@@ -134,9 +139,27 @@ export class SessionStartBudget {
 		this.enter(waiting ? "awaiting-admission" : "creating-session");
 	}
 
-	/** The start is over, started or failed: its budget no longer runs. */
+	/** The start is over and the child runs: its budget no longer runs. */
 	end(): void {
 		this.stop(true);
+	}
+
+	/**
+	 * The start ended without its first turn, failed or stopped: its budget no longer runs, and where it was stays
+	 * reported until its task settles, so it is never shown as running. A start that already ended is left as it is.
+	 */
+	abandon(): void {
+		if (!this.ended) this.abandoned = true;
+		this.stop(false);
+	}
+
+	/**
+	 * A turn of the child started. A start that was abandoned first, its prompt settled before any turn, is over now,
+	 * the child running; a start still under way ends by {@link end} as before.
+	 */
+	turnStarted(): void {
+		if (!this.abandoned || this.reportedRunning) return;
+		this.report();
 	}
 
 	/** Stop the budget; a start that ran out of it is not over, so its progress stays where it stalled. */

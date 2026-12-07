@@ -561,7 +561,7 @@ WHERE backend_type = 'client backend';
 | Error | Fix |
 | --- | --- |
 | `credential-in-url` | Strip the password from `url` and pass `--password-file` or `--token-file`. |
-| `libsql-removed` | Legacy libSQL URL or removed `atomic team join` command; use `postgres://` with `atomic storage join`, or see [Moving off libSQL](/storage#moving-off-libsql). |
+| `libsql-removed` | Legacy libSQL URL; use `postgres://` with `atomic storage join`, or see [Moving off libSQL](/storage#moving-off-libsql). |
 | `unsupported-auth` | Use `azure`, `aws`, or `gcp` (or `azure-entra`, `aws-iam`, `gcp-iam`). |
 | `adapter-not-installed` | Run `atomic install npm:@bastani/atomic-storage-postgres` as the Atomic user. |
 | `auth-unavailable` | Install the cloud SDK library named in the error and confirm the host has a valid cloud identity (not retried). |

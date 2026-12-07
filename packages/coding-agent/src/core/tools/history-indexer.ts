@@ -63,7 +63,7 @@ export interface HistoryIndexOptions {
 	 * took, and the characters of search text it added. The indexer waits for it before the next read, so it can keep
 	 * the indexer to a share of the machine.
 	 */
-	readonly afterWrite?: (entries: number, elapsedMs: number, chars: number) => Promise<void> | void;
+	readonly afterWrite?: (entries: number, elapsedMs: number, chars: number, writeMs: number) => Promise<void> | void;
 	/** Indexes no further than this entry, as when the session held only this many: a list of sessions taken earlier. */
 	readonly untilSeq?: number;
 	/** Merges the index's older segments after each write too: see `SqlSearchExtendOptions.mergeBacklog`. */
@@ -163,6 +163,7 @@ export async function indexSessionHistory(
 					? {}
 					: { mergeBacklog: options.mergeBacklog }),
 			};
+			const writeStarted = performance.now();
 			const extended = await index.extend(
 				sessionId,
 				HISTORY_TEXT_FORMAT,
@@ -171,12 +172,13 @@ export async function indexSessionHistory(
 				texts,
 				extendOptions,
 			);
+			const writeMs = performance.now() - writeStarted;
 			if (extended) {
 				const entries = throughSeq - indexedSeq;
 				addedEntries += entries;
 				indexedSeq = throughSeq;
 				refused = 0;
-				await options.afterWrite?.(entries, performance.now() - started, searchTextChars(texts));
+				await options.afterWrite?.(entries, performance.now() - started, searchTextChars(texts), writeMs);
 				continue;
 			}
 			// Another writer moved the index, or the session was rewritten or deleted: go on from what the index holds now.
@@ -295,6 +297,14 @@ async function indexSessions(
 
 /** How long after a write its session is indexed, so a burst of writes is indexed together. */
 const WRITE_INDEX_DELAY_MS = 100;
+/**
+ * After each index write of a session this process wrote, its indexing rests this many times as long as the write took
+ * (a rest under a millisecond is skipped). On a store busy with other writes each index write waits longer to commit, so
+ * the indexing rests longer too, which leaves more of the store's time to saves and searches. Measured with 30 subagents saving and searching at
+ * once on a 2.8 GB indexed SQLite store, 16 minutes per run, search p95 / slowest: no rest 12-17 s / 41-52 s, three
+ * times 5.9 s / 11.7 s, seven times 5.5-5.6 s / 5.9-6.2 s, and the same store without an index 5.3 s / 5.8 s.
+ */
+const WRITE_INDEX_REST_FACTOR = 7;
 /**
  * The most entries one turn indexes of a session this process wrote. A session far behind goes on in its next turn,
  * after the sessions written before it, so it catches up while they keep theirs current.
@@ -521,6 +531,12 @@ export class HistoryIndexing implements SessionIndexingQueue {
 		this.writeTimer.unref?.();
 	}
 
+	/** Waits `ms` before the next index write, unless the indexing stops first; a rest under a millisecond is none. */
+	private async restAfterWrite(ms: number): Promise<void> {
+		if (ms < 1) return;
+		await sleepFor(ms, { ref: false, signal: this.controller.signal }).catch(() => undefined);
+	}
+
 	/** Indexes the sessions this process wrote. Never rejects. */
 	private async indexWritten(): Promise<void> {
 		while ((this.fresh.size > 0 || this.written.size > 0) && !this.stopped) {
@@ -534,6 +550,8 @@ export class HistoryIndexing implements SessionIndexingQueue {
 					signal: this.controller.signal,
 					untilSeq: coverage.indexedSeq + WRITE_TURN_ENTRIES,
 					mergeBacklog: false,
+					afterWrite: (_entries, _elapsedMs, _chars, writeMs) =>
+						this.restAfterWrite(WRITE_INDEX_REST_FACTOR * writeMs),
 				});
 				if (ended.outcome === "complete" && ended.indexedSeq < coverage.lastSeq) this.written.add(sessionId);
 			} catch (error) {

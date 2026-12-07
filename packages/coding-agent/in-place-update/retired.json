@@ -1,6 +1,9 @@
 {
 	"modules": {
 		"@bastani/atomic": {
+			"dist/cli/storage-search-database.js": "`atomic storage search-session`'s database opener, removed with the command in 0.11.0.",
+			"dist/cli/storage-search-session.js": "`atomic storage search-session` removed in 0.11.0; history:// search covers it.",
+			"dist/cli/team-command.js": "`atomic team` removed in 0.11.0; `atomic storage status` shows the layout in effect.",
 			"dist/core/worktree-snapshot/blob-store.js": "Legacy git-patch worktree snapshot blob store removed in 0.11.0.",
 			"dist/core/worktree-snapshot/errors.js": "Legacy git-patch worktree snapshot error module removed in 0.11.0.",
 			"dist/core/worktree-snapshot/session-index-reset.js": "Legacy git-patch worktree snapshot index reset removed in 0.11.0.",

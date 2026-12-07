@@ -878,7 +878,12 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 	/** False once a merge found that this role may not merge the pending list, which autovacuum then merges. */
 	private mayMerge = true;
 	/** The connection the index's queries of a session read on; see `readOn`. */
-	private reads: (sessionId: string) => Promise<SqliteDatabase> | SqliteDatabase = () => this.database;
+	/**
+	 * The connection reads of session `sessionId` go to, once the writes of the session that the store started before
+	 * the read have finished; without `waitForAppends`, every one of them but the appends.
+	 */
+	private reads: (sessionId: string, waitForAppends: boolean) => Promise<SqliteDatabase> | SqliteDatabase = () =>
+		this.database;
 	private readonly watchers = new Set<SessionSearchWriteWatcher>();
 	/** Set once the store's close began: no watcher is added after it. */
 	private closing = false;
@@ -1023,7 +1028,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 	 * as a store's reader connection beside its writes once the session's own writes have settled; writes stay on the
 	 * database the index opened on.
 	 */
-	readOn(reader: (sessionId: string) => Promise<SqliteDatabase> | SqliteDatabase): void {
+	readOn(reader: (sessionId: string, waitForAppends: boolean) => Promise<SqliteDatabase> | SqliteDatabase): void {
 		this.reads = reader;
 	}
 
@@ -1320,7 +1325,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 	}
 
 	async coverage(sessionId: string, format: number): Promise<SessionSearchCoverage | undefined> {
-		const row = await (await this.reads(sessionId)).get<CoverageRow>(
+		const row = await (await this.reads(sessionId, true)).get<CoverageRow>(
 			`SELECT s.last_seq, s.revision AS session_revision, st.sid, st.format, st.indexed_seq, st.revision AS generation
 			FROM ${this.sessionTables.sessions} s
 			LEFT JOIN ${this.tables.state} st ON st.session_id = s.id
@@ -1675,7 +1680,10 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 		const sets = normalizeSets(anyOf);
 		const cappedTo = Math.min(toSeq, SEQ_SPACE - 1);
 		const sqlFrom = Math.max(0, fromSeq);
-		const database = await this.reads(sessionId);
+		// The index's rows, which appends to the session don't change: no wait for those in flight, which on a session
+		// saved to many times a second would hold every window of a search. Any other write of the session in flight, such
+		// as a replace that moves its text, is waited for, so the rows read match the entries the search then reads.
+		const database = await this.reads(sessionId, false);
 		if (sets.length === 0 || limit <= 0 || sqlFrom > cappedTo) {
 			const state = await database.get<SearchStateRow>(stateStatement.sql, ...stateStatement.params);
 			signal?.throwIfAborted();

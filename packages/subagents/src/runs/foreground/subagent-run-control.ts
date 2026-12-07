@@ -10,6 +10,7 @@ import {
 } from "../../shared/types.js";
 import { subagentChildIdOfPath } from "../inprocess/control-registry.js";
 import { inheritedIntercomGroup } from "../shared/intercom-group.js";
+import { subagentStartStatus } from "../shared/start-progress.js";
 import type { SubagentAttemptReason } from "./attempt-notice.js";
 import {
 	isLiveOwnerlessChild,
@@ -141,6 +142,7 @@ function childDetails(
 		state,
 		...(taskId ? { taskId } : {}),
 		...(record.intercomTarget ? { intercomTarget: record.intercomTarget } : {}),
+		...(record.intercomTarget && record.intercomGroup ? { intercomGroup: record.intercomGroup } : {}),
 		...(record.childSessionId ? { childSessionId: record.childSessionId } : {}),
 		...(record.childSessionFile ? { childSessionFile: record.childSessionFile } : {}),
 	};
@@ -506,21 +508,44 @@ export function subagentChildOfTask(
 
 /** A script can rediscover its session's children even after their original host tasks are gone. */
 export async function subagentScriptChildren(ctx: ExtensionContext, id?: string) {
+	const found = await subagentStatusChildren(ctx, id);
+	if ("reason" in found) throw new Error(found.reason);
+	return found;
+}
+
+/**
+ * Where each child of this session stands, as `status` reports it: every child, or the one `id` names. A task id a
+ * child runs as now names that child; one that only saved records name, and more than one child of them, names none.
+ * When `id` names none, the reason, and whether it names several children rather than none.
+ */
+export async function subagentStatusChildren(ctx: ExtensionContext, id?: string) {
 	const owner = subagentChildOwner(ctx).sessionId;
 	await subagentChildRecordsAppended(owner);
 	const records = ownedRecords(ctx);
 	const live = liveResumeAdmissions(ctx, owner);
 	const all = new Map<string, OwnedChild | AdmittedSubagentChild>([...records, ...live]);
-	const found = id === undefined ? undefined : resolveRecord(all, id);
+	const ranAs = id === undefined ? [] : savedChildrenOfTask(records, live, id.trim());
+	if (ranAs.length > 1) return { reason: ranAsManyChildren(id?.trim() ?? "", ranAs), ambiguous: true };
+	const found = id === undefined ? undefined : resolveRecord(all, id, live);
 	if (id !== undefined && typeof found !== "object")
-		throw new Error(typeof found === "string" ? found : `No child found in this session for '${id}'.`);
+		return typeof found === "string"
+			? { reason: found, ambiguous: true }
+			: { reason: `No child found in this session for '${id}'.`, ambiguous: false };
 	const children = typeof found === "object" ? [found] : [...all.values()];
 	return children.map((record) => {
 		const saved = records.get(record.childId);
 		const tree = saved && hasManagedWorktree(saved) && saved.taskId === record.taskId ? saved : undefined;
 		let state: string;
 		if (tree && finishingWorktreeStatus(tree)) state = "finishing";
-		else if ("ownerSessionId" in record) state = isQueuedSubagentChild(record.taskId) ? "starting" : "running";
+		// A child that has not started its first turn is starting, never merely running. A child run without a task host
+		// reports no start steps: it is starting while it waits for its slot, then running.
+		else if ("ownerSessionId" in record)
+			state =
+				isQueuedSubagentChild(record.taskId) ||
+				isQueuedOwnerlessChild(record.taskId) ||
+				subagentStartStatus(record.taskId) !== undefined
+					? "starting"
+					: "running";
 		else if (record.state === "running")
 			state = subagentChildRestoring(owner, record.childId) ? "starting" : "awaiting-resume";
 		else if (stoppedAs(record) || record.terminalStatus === "interrupted") state = "awaiting-resume";
@@ -547,6 +572,7 @@ export async function subagentScriptChildren(ctx: ExtensionContext, id?: string)
 			...(worktreeNote ? { worktreeNote } : {}),
 			...(record.taskId ? { taskId: record.taskId } : {}),
 			...(record.intercomTarget ? { intercomTarget: record.intercomTarget } : {}),
+			...(record.intercomTarget && saved?.intercomGroup ? { intercomGroup: saved.intercomGroup } : {}),
 			...(resumable ? { resumeCall: { action: "resume", id: record.childId } } : {}),
 		};
 	});
@@ -1369,7 +1395,11 @@ export function subagentChildrenAwaitingResume(ctx: ExtensionContext, id?: strin
 				? failure.message
 				: `Subagent ${failure.childId}: ${failure.message}`;
 	if (id?.trim()) {
-		const resolved = resolveRecord(records, id);
+		// A task number more than one saved child ran as names none of them (see savedChildrenOfTask).
+		const ambiguous =
+			savedChildrenOfTask(records, liveResumeAdmissions(ctx, subagentChildOwner(ctx).sessionId), id.trim()).length >
+			1;
+		const resolved = ambiguous ? undefined : resolveRecord(records, id);
 		return [...(typeof resolved === "object" ? statusLines(resolved) : []), ...(failureLine ? [failureLine] : [])];
 	}
 	return [...[...records.values()].flatMap(statusLines), ...(failureLine ? [failureLine] : [])];

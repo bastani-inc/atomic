@@ -1,3 +1,4 @@
+import { withoutGuessedModels } from "../../core/account-model-list.ts";
 import { formatModelLabel } from "../../core/model-label.ts";
 import { findProviderDefaultModel } from "../../core/model-resolver-defaults.ts";
 import { CredentialSynchronizationError } from "../../core/model-runtime.js";
@@ -41,7 +42,9 @@ InteractiveModeBase.prototype.completeProviderAuthentication = async function (
 	let selectedModel: Model<Api> | undefined;
 	let selectionError: string | undefined;
 	if (providerId !== "typesafe" && isUnknownModel(previousModel)) {
-		const availableModels = this.session.modelRuntime.getAvailableSnapshot();
+		// Never a built-in model of an account whose model list Atomic couldn't fetch: it may not offer it.
+		const snapshot = this.session.modelRuntime.getAvailableSnapshot();
+		const availableModels = this.session.modelRuntime[withoutGuessedModels]?.(snapshot) ?? snapshot;
 		const providerModels = availableModels.filter((model) => model.provider === providerId);
 		if (providerId === "llama.cpp") {
 			selectionError = llamaCppPostLoginGuidance(actionLabel, providerModels.length);

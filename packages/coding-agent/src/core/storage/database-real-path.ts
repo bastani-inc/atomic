@@ -19,7 +19,9 @@ const MAX_LINKS = 40;
  * `link/..` is the folder above the link's target), and a name that is not a folder ends the path or fails it with
  * ENOTDIR. On macOS each name is spelled as its folder lists it, as `realpath` gives it, so two spellings of one file on
  * a volume that ignores case resolve to one path. A missing name fails with ENOENT, more than 40 links with ELOOP.
- * Windows locks belong to the handle that took them, so there `realpath` resolves the file as before.
+ * Windows locks belong to the handle that took them, so there the system's own resolution (`realpath` from
+ * `node:fs/promises`, or `realpathSync.native`) resolves the file, for synchronous and asynchronous callers alike: it
+ * needs no permission on the folders above the file, which `fs.realpathSync`'s walk reads the attributes of.
  */
 export async function databaseRealPath(path: string): Promise<string> {
 	if (process.platform === "win32") return realpath(path);
@@ -46,7 +48,7 @@ export async function databaseRealPath(path: string): Promise<string> {
 
 /** `databaseRealPath` for a synchronous caller. */
 export function databaseRealPathSync(path: string): string {
-	if (process.platform === "win32") return realpathSync(path);
+	if (process.platform === "win32") return realpathSync.native(path);
 	const steps = resolveSteps(path);
 	let next = steps.next();
 	while (!next.done) {

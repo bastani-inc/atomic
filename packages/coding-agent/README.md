@@ -559,7 +559,6 @@ A subcommand does one job and exits without starting a session. `atomic --help` 
   atomic usage [--json]            Show usage for signed-in accounts
   atomic mcp <command>             Configure MCP servers, check connections, and sign in
   atomic storage <command>         Check and set up session storage; export and import sessions; free disk space
-  atomic team status [--json]      Show the storage layout in effect (individual, team, ci, or custom)
   atomic intercom <command>        Show, restart, or upgrade this machine's Intercom broker
   atomic blueprint cache-key       Print cache keys and paths for a runner's cache action (actions/cache)
   atomic blueprint prebuild        Prebuild a repository into an idle worktree for later resume

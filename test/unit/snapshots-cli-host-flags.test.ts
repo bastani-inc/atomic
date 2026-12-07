@@ -241,6 +241,42 @@ describe("atomic snapshots host: the flags a host passes", () => {
 		});
 	});
 
+	it("restore --attach-disk passes the disk's image and the record, and no worktree folder", async () => {
+		await run([
+			"restore",
+			"--chain",
+			"c1",
+			"--attach-disk",
+			"--image",
+			"/images/disk-1.img",
+			"--expect",
+			'{"v":1}',
+			"--expect-generation",
+			"3",
+		]);
+		const recorded = calls.restore.at(-1) as Record<string, unknown>;
+		assert.equal(recorded.attachDisk, true);
+		assert.equal(recorded.imagePath, "/images/disk-1.img");
+		assert.deepEqual(recorded.expect, { v: 1 });
+		assert.equal(recorded.into, undefined);
+	});
+
+	it("restore --attach-disk with --into, or without --image or --expect, is a usage error before anything runs", async () => {
+		for (const [args, message] of [
+			[
+				["--into", join(tempDir, "slot"), "--image", "/images/d.img", "--expect", "{}"],
+				/--attach-disk attaches a virtual machine's disk, with no worktree folder: leave out --into/u,
+			],
+			[["--expect", "{}"], /--attach-disk needs --image/u],
+			[["--image", "/images/d.img"], /--attach-disk needs --expect/u],
+		] as const) {
+			const result = await run(["restore", "--chain", "c1", "--attach-disk", ...args]);
+			assert.equal(result.code, 2, args.join(" "));
+			assert.match(result.stderr, message, args.join(" "));
+		}
+		assert.deepEqual(calls.restore, []);
+	});
+
 	for (const flag of ["--head-must-be", "--expect-generation"]) {
 		it(`init ${flag} other than 0 is a usage error`, async () => {
 			const result = await run(["init", "--base", "b1", "--worktree", join(tempDir, "slot"), flag, "2"]);
@@ -373,6 +409,7 @@ describe("atomic snapshots without host: the user commands", () => {
 		["--helper-base-id", "hb1"],
 		["--mount-helper-image-dir", "/images"],
 		["--mount-helper-slot-dir", "/slots"],
+		["--attach-disk"],
 	];
 	const COMMANDS: readonly (readonly string[])[] = [
 		["init", "--base", "b1"],

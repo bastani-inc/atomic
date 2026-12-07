@@ -319,9 +319,10 @@ console.log(JSON.stringify({ shared, files, kb: Math.round(bytes / 1024), extern
 			0,
 			`startup-shell-eligibility pulled startup-* chunks: ${elig.shared.join(", ")}`,
 		);
-		// 402 KB once child-process.ts leaves Atomic's credentials out of every program it starts (#7298), and 404 KB
-		// once the trust store's lock-wait error reads its wait in words through atomic-ai's duration formatter (#7467).
-		assert.ok(elig.kb <= 407, `expected startup-shell-eligibility <= 407 KB, got ${elig.kb} KB`);
+		// 402 KB once child-process.ts leaves Atomic's credentials out of every program it starts (#7298), 404 KB
+		// once the trust store's lock-wait error reads its wait in words through atomic-ai's duration formatter (#7467), and
+		// 408 KB once the trust and settings stores resolve their files without reading the folders above them (#7452).
+		assert.ok(elig.kb <= 410, `expected startup-shell-eligibility <= 410 KB, got ${elig.kb} KB`);
 
 		const shell = audit("modes/interactive/startup-shell.js");
 		assert.equal(

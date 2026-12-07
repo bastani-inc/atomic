@@ -26,7 +26,13 @@ import {
 	resetCapabilitiesCache,
 	setCapabilities,
 } from "../src/terminal-image.ts";
-import { type Component, CURSOR_MARKER, renderFakeCursor, type TuiMouseEvent } from "../src/tui.ts";
+import {
+	type Component,
+	CURSOR_MARKER,
+	type OverlayOptions,
+	renderFakeCursor,
+	type TuiMouseEvent,
+} from "../src/tui.ts";
 import { TuiAltScreen } from "../src/tui-alt-screen.ts";
 import { stripTerminalSequences, visibleWidth } from "../src/utils.ts";
 import { pngHeaderBase64 } from "./kitty-test-images.ts";
@@ -104,6 +110,10 @@ class KittyPlacementTerminal extends VirtualTerminal {
 		}
 		super.write(data);
 	}
+}
+
+function placementsOf(terminal: KittyPlacementTerminal): number[][] {
+	return terminal.placements.map((placement) => [placement.row, placement.rows]);
 }
 
 describe("TuiAltScreen", () => {
@@ -1405,6 +1415,297 @@ describe("TuiAltScreen", () => {
 					}
 				}
 			}
+		} finally {
+			resetCapabilitiesCache();
+		}
+	});
+
+	it("never shows a Kitty image under an overlay, and places it again once the overlay closes", async () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		try {
+			const height = 6;
+			const overlays: { name: string; options: OverlayOptions; lines: number; rows: number[] }[] = [
+				{
+					name: "full-screen view",
+					options: { anchor: "center", width: "100%", maxHeight: "100%", margin: 0 },
+					lines: height,
+					rows: [0, 1, 2, 3, 4, 5],
+				},
+				{ name: "top row", options: { row: 0, col: 0, width: 8 }, lines: 1, rows: [0] },
+				{ name: "narrow box", options: { row: 3, col: 10, width: 8 }, lines: 2, rows: [3, 4] },
+				{ name: "bottom toast", options: { anchor: "bottom-left", width: "100%" }, lines: 1, rows: [5] },
+				{ name: "empty view", options: { row: 1, col: 0, width: 8 }, lines: 0, rows: [] },
+			];
+			let nextImageId = 7_480_100;
+			for (const imageRows of [1, 3]) {
+				for (const anchor of [0, 2, 3]) {
+					for (const overlay of overlays) {
+						const imageId = nextImageId++;
+						registerKittyImageMetadata({ imageId, columns: 2, rows: imageRows, widthPx: 90, heightPx: 180 });
+						const imageLine = encodeKitty("AAAA", { columns: 2, rows: imageRows, imageId, moveCursor: false });
+						const content = Array.from({ length: height }, (_, row) =>
+							row === anchor ? imageLine : row > anchor && row < anchor + imageRows ? "" : `chat ${row}`,
+						);
+						const terminal = new KittyPlacementTerminal(20, height);
+						const tui = new TuiAltScreen(terminal);
+						tui.setLayoutRoot({ render: () => content, invalidate: () => {} });
+						tui.start();
+						tui.renderNow();
+						const shown = [[anchor, imageRows]];
+						const context = JSON.stringify({ imageRows, anchor, overlay: overlay.name });
+						assert.deepStrictEqual(placementsOf(terminal), shown, context);
+
+						const overlayLines = Array.from({ length: overlay.lines }, (_, index) => `view ${index}`);
+						const handle = tui.showOverlay({ render: () => overlayLines, invalidate: () => {} }, overlay.options);
+						tui.renderNow();
+						const covered = overlay.rows.some((row) => row >= anchor && row < anchor + imageRows);
+						assert.deepStrictEqual(placementsOf(terminal), covered ? [] : shown, context);
+						const viewport = await terminal.flushAndGetViewport();
+						overlay.rows.forEach((row, index) => {
+							assert.ok(viewport[row]?.includes(`view ${index}`), `${context} row ${row}: ${viewport[row]}`);
+						});
+
+						handle.hide();
+						tui.renderNow();
+						assert.deepStrictEqual(placementsOf(terminal), shown, context);
+						assert.deepStrictEqual(
+							(await terminal.flushAndGetViewport()).map((line) => line.trimEnd()),
+							content.map((line) => (line === imageLine ? "" : line)),
+							context,
+						);
+						tui.stop();
+					}
+				}
+			}
+		} finally {
+			resetCapabilitiesCache();
+		}
+	});
+
+	it("keeps an image that arrives under a full-screen overlay hidden until the overlay closes", async () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		try {
+			const imageId = 7_480_200;
+			registerKittyImageMetadata({ imageId, columns: 2, rows: 2, widthPx: 90, heightPx: 180 });
+			const imageLine = encodeKitty("AAAA", { columns: 2, rows: 2, imageId, moveCursor: false });
+			let content = ["chat 0", "chat 1", "chat 2", "chat 3"];
+			const terminal = new KittyPlacementTerminal(20, 4);
+			const tui = new TuiAltScreen(terminal);
+			tui.setLayoutRoot({ render: () => content, invalidate: () => {} });
+			tui.start();
+			tui.renderNow();
+			const handle = tui.showOverlay(
+				{ render: () => ["view 0", "view 1", "view 2", "view 3"], invalidate: () => {} },
+				{ anchor: "center", width: "100%", maxHeight: "100%", margin: 0 },
+			);
+			tui.renderNow();
+
+			content = ["chat 0", imageLine, "", "chat 3"];
+			tui.requestRender();
+			tui.renderNow();
+			assert.deepStrictEqual(placementsOf(terminal), []);
+			assert.deepStrictEqual(
+				(await terminal.flushAndGetViewport()).map((line) => line.trimEnd()),
+				["view 0", "view 1", "view 2", "view 3"],
+			);
+
+			terminal.resize(20, 5);
+			tui.renderNow();
+			assert.deepStrictEqual(placementsOf(terminal), []);
+
+			handle.hide();
+			tui.renderNow();
+			assert.deepStrictEqual(placementsOf(terminal), [[1, 2]]);
+			tui.stop();
+		} finally {
+			resetCapabilitiesCache();
+		}
+	});
+
+	it("does not draw an iTerm2 image over an overlay that covers its rows", async () => {
+		setCapabilities({ images: "iterm2", trueColor: true, hyperlinks: true });
+		try {
+			const terminal = new RecordingTerminal(20, 4);
+			const tui = new TuiAltScreen(terminal);
+			const imageLine = "\x1b[2A\x1b]1337;File=inline=1;width=2;height=3:AAAA\x07";
+			tui.setLayoutRoot({ render: () => ["", "", imageLine, "chat 3"], invalidate: () => {} });
+			tui.start();
+			tui.renderNow();
+			const writes = (from: number) =>
+				terminal.events
+					.slice(from)
+					.map((event) => (event.type === "write" ? event.data : ""))
+					.join("");
+			assert.ok(writes(0).includes("\x1b]1337;File="));
+
+			const opened = terminal.events.length;
+			const handle = tui.showOverlay(
+				{ render: () => ["view 0"], invalidate: () => {} },
+				{ row: 0, col: 0, width: "100%" },
+			);
+			tui.renderNow();
+			const openWrites = writes(opened);
+			assert.ok(!openWrites.includes("\x1b]1337;File="));
+			assert.ok(openWrites.includes("\x1b[2J"));
+			assert.strictEqual((await terminal.flushAndGetViewport())[0]?.trimEnd(), "view 0");
+
+			const closed = terminal.events.length;
+			handle.hide();
+			tui.renderNow();
+			assert.ok(writes(closed).includes("\x1b]1337;File="));
+			tui.stop();
+		} finally {
+			resetCapabilitiesCache();
+		}
+	});
+
+	it("hides an image an overlay draws when a higher overlay covers its rows", async () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		try {
+			const imageId = 7_480_300;
+			registerKittyImageMetadata({ imageId, columns: 2, rows: 3, widthPx: 90, heightPx: 180 });
+			const imageLine = encodeKitty("AAAA", { columns: 2, rows: 3, imageId, moveCursor: false });
+			const terminal = new KittyPlacementTerminal(20, 5);
+			const tui = new TuiAltScreen(terminal);
+			tui.setLayoutRoot({ render: () => ["chat 0", "chat 1", "chat 2", "chat 3", "chat 4"], invalidate: () => {} });
+			tui.start();
+			tui.showOverlay(
+				{ render: () => [imageLine, "", "", "view 3", "view 4"], invalidate: () => {} },
+				{ anchor: "center", width: "100%", maxHeight: "100%", margin: 0 },
+			);
+			tui.renderNow();
+			assert.deepStrictEqual(placementsOf(terminal), [[0, 3]]);
+
+			const dialog = tui.showOverlay(
+				{ render: () => ["dialog"], invalidate: () => {} },
+				{ row: 2, col: 0, width: 10 },
+			);
+			tui.renderNow();
+			assert.deepStrictEqual(placementsOf(terminal), []);
+			assert.strictEqual((await terminal.flushAndGetViewport())[2]?.trimEnd(), "dialog");
+
+			dialog.hide();
+			tui.renderNow();
+			assert.deepStrictEqual(placementsOf(terminal), [[0, 3]]);
+			tui.stop();
+		} finally {
+			resetCapabilitiesCache();
+		}
+	});
+
+	it("counts the rows an iTerm2 image covers from the screen's top when its cursor-up move reaches past it", async () => {
+		setCapabilities({ images: "iterm2", trueColor: true, hyperlinks: true });
+		try {
+			const terminal = new RecordingTerminal(20, 6);
+			const tui = new TuiAltScreen(terminal);
+			const imageLine = "\x1b[4A\x1b]1337;File=inline=1;width=2;height=auto:AAAA\x07";
+			const content = ["", "", "", "", imageLine, "after 5", "after 6", "after 7"];
+			const transcript = new ScrollView({ render: () => content, invalidate: () => {} }, { primary: true });
+			tui.setLayoutRoot(transcript);
+			tui.start();
+			tui.renderNow();
+			transcript.scrollTo(2);
+			tui.renderNow();
+			assert.strictEqual((await terminal.flushAndGetViewport())[3]?.trimEnd(), "after 5");
+			const writes = (from: number) =>
+				terminal.events
+					.slice(from)
+					.map((event) => (event.type === "write" ? event.data : ""))
+					.join("");
+			assert.ok(writes(0).includes("\x1b]1337;File="));
+
+			const opened = terminal.events.length;
+			const handle = tui.showOverlay({ render: () => ["view"], invalidate: () => {} }, { row: 4, col: 0, width: 8 });
+			tui.renderNow();
+			const openWrites = writes(opened);
+			assert.ok(openWrites.includes("\x1b[2J"));
+			assert.ok(!openWrites.includes("\x1b]1337;File="));
+
+			const closed = terminal.events.length;
+			handle.hide();
+			tui.renderNow();
+			assert.ok(writes(closed).includes("\x1b]1337;File="));
+			tui.stop();
+		} finally {
+			resetCapabilitiesCache();
+		}
+	});
+
+	it("keeps the rest of a row when it hides an image that starts there", async () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		try {
+			const imageId = 7_480_400;
+			registerKittyImageMetadata({ imageId, columns: 2, rows: 3, widthPx: 90, heightPx: 180 });
+			const imageLine = encodeKitty("AAAA", { columns: 2, rows: 3, imageId, moveCursor: false });
+
+			const besideText = new KittyPlacementTerminal(20, 4);
+			const chat = new TuiAltScreen(besideText);
+			chat.setLayoutRoot({ render: () => [`left ${imageLine}`, "", "", "chat 3"], invalidate: () => {} });
+			chat.start();
+			chat.renderNow();
+			chat.showOverlay({ render: () => ["view"], invalidate: () => {} }, { row: 2, col: 0, width: 8 });
+			chat.renderNow();
+			assert.deepStrictEqual(placementsOf(besideText), []);
+			assert.deepStrictEqual(
+				(await besideText.flushAndGetViewport()).map((line) => line.trimEnd()),
+				["left", "", "view", "chat 3"],
+			);
+			chat.stop();
+
+			const overLower = new KittyPlacementTerminal(20, 4);
+			const stacked = new TuiAltScreen(overLower);
+			stacked.setLayoutRoot({ render: () => ["LEFT          RIGHT", "", "", ""], invalidate: () => {} });
+			stacked.start();
+			stacked.showOverlay({ render: () => [imageLine, "", ""], invalidate: () => {} }, { row: 0, col: 6, width: 6 });
+			stacked.renderNow();
+			assert.deepStrictEqual(placementsOf(overLower), [[0, 3]]);
+			stacked.showOverlay({ render: () => ["dialog"], invalidate: () => {} }, { row: 1, col: 0, width: 10 });
+			stacked.renderNow();
+			assert.deepStrictEqual(placementsOf(overLower), []);
+			const viewport = (await overLower.flushAndGetViewport()).map((line) => line.trimEnd());
+			assert.ok(viewport[0]?.startsWith("LEFT") && viewport[0].endsWith("RIGHT"), viewport[0]);
+			assert.strictEqual(viewport[1], "dialog");
+			stacked.stop();
+		} finally {
+			resetCapabilitiesCache();
+		}
+	});
+
+	it("draws an overlay on the row of an iTerm2 image command that moved up past the image, and keeps the image under an overlay between them", async () => {
+		setCapabilities({ images: "iterm2", trueColor: true, hyperlinks: true });
+		try {
+			const terminal = new RecordingTerminal(20, 4);
+			const tui = new TuiAltScreen(terminal);
+			const imageLine = "\x1b[2A\x1b]1337;File=inline=1;width=2;height=1:AAAA\x07";
+			tui.setLayoutRoot({ render: () => ["chat 0", "", "", imageLine], invalidate: () => {} });
+			tui.start();
+			tui.renderNow();
+			const opened = terminal.events.length;
+			tui.showOverlay({ render: () => ["view"], invalidate: () => {} }, { row: 3, col: 0, width: 8 });
+			tui.renderNow();
+			const openWrites = terminal.events
+				.slice(opened)
+				.map((event) => (event.type === "write" ? event.data : ""))
+				.join("");
+			assert.ok(!openWrites.includes("\x1b]1337;File="));
+			assert.strictEqual((await terminal.flushAndGetViewport())[3]?.trimEnd(), "view");
+			tui.stop();
+
+			const gap = new RecordingTerminal(20, 4);
+			const between = new TuiAltScreen(gap);
+			between.setLayoutRoot({ render: () => ["chat 0", "", "", imageLine], invalidate: () => {} });
+			between.start();
+			between.renderNow();
+			const shown = gap.events.length;
+			between.showOverlay({ render: () => ["view"], invalidate: () => {} }, { row: 2, col: 0, width: 8 });
+			between.renderNow();
+			const gapWrites = gap.events
+				.slice(shown)
+				.map((event) => (event.type === "write" ? event.data : ""))
+				.join("");
+			assert.ok(!gapWrites.includes("\x1b[2J"));
+			assert.strictEqual((await gap.flushAndGetViewport())[2]?.trimEnd(), "view");
+			between.stop();
 		} finally {
 			resetCapabilitiesCache();
 		}

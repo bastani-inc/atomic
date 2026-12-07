@@ -82,6 +82,7 @@ describe("the entries of a Windows folder's access control list", () => {
 		["an entry whose rule names another account", "D:(A;;FA;;;SY)", [allow(EVERYONE)]],
 		["more rules than entries", "D:(A;;FA;;;SY)", [allow(SYSTEM), allow(ME)]],
 		["text between entries", "D:(A;;FA;;;SY)x(A;;FA;;;SY)", [allow(SYSTEM), allow(SYSTEM)]],
+		["list flags followed by something that isn't an entry", "D:PAI)", []],
 	] as const) {
 		test(`can't be read from ${what}`, () => {
 			assert.equal(windowsAccessEntries(security(dacl, rules)), undefined);
