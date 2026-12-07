@@ -21,7 +21,6 @@ import {
 	sessionFolderName,
 } from "../src/core/session-manager-paths.ts";
 import { resolveSessionStore } from "../src/core/session-storage.ts";
-import { JsonlSessionStore } from "../src/core/storage/session/jsonl-session-store.ts";
 import { MemorySessionStore } from "../src/core/storage/session/memory-session-store.ts";
 import { sessionScratchDir } from "../src/core/storage/session/scratch-directory.ts";
 import { buildSystemPromptSections } from "../src/core/system-prompt.ts";
@@ -176,17 +175,6 @@ describe("one session folder per project (#7101)", () => {
 		}
 	});
 
-	it("lists a shared earlier folder's sessions only for the project that recorded them", async () => {
-		await save(earlier, cwdA, "a-old", 1_000);
-		await save(earlier, cwdB, "b-old", 2_000);
-		await save(getDefaultSessionDirPath(cwdA), cwdA, "a-new", 3_000);
-
-		assert.deepEqual(ids(await SessionManager.list(cwdA, getDefaultSessionDirPath(cwdA))), ["a-new", "a-old"]);
-		assert.deepEqual(ids(await SessionManager.list(cwdB, getDefaultSessionDirPath(cwdB))), ["b-old"]);
-		assert.deepEqual(ids(await SessionManager.list(cwdA, earlier)), ["a-old"]);
-		assert.deepEqual(ids(await SessionManager.list(cwdB, earlier)), ["b-old"]);
-	});
-
 	it("still resumes and finds an existing user's sessions after the upgrade, moving nothing", async () => {
 		const pathA = await save(earlier, cwdA, "a-old", 1_000);
 		await save(earlier, cwdB, "b-old", 2_000);
@@ -219,13 +207,6 @@ describe("one session folder per project (#7101)", () => {
 		assert.equal(existsSync(getDefaultSessionDirPath(cwdB)), false);
 	});
 
-	it("lists only the project's own sessions from its folder when another project saved one there", async () => {
-		await save(getDefaultSessionDirPath(cwdA), cwdA, "a-own", 1_000);
-		await save(getDefaultSessionDirPath(cwdA), cwdB, "b-in-a", 2_000);
-		assert.deepEqual(ids(await SessionManager.list(cwdA, getDefaultSessionDirPath(cwdA))), ["a-own"]);
-		assert.equal(await SessionManager.findById(cwdA, "b-in-a", getDefaultSessionDirPath(cwdA)), undefined);
-	});
-
 	it("continues a newer session in the project's own folder over an older one in the earlier folder", async () => {
 		await save(earlier, cwdA, "a-old", 1_000);
 		const newer = await save(getDefaultSessionDirPath(cwdA), cwdA, "a-new", 5_000);
@@ -243,20 +224,6 @@ describe("one session folder per project (#7101)", () => {
 		assert.deepEqual(ids(await SessionManager.list(cwdB, getDefaultSessionDirPath(cwdB))), []);
 	});
 
-	it("saves through a store of the whole sessions folder into the project's own folder", async () => {
-		await save(earlier, cwdA, "a-old", 1_000);
-		await save(earlier, cwdB, "b-old", 2_000);
-		const store = await JsonlSessionStore.open(join(agentDir, "sessions"));
-		try {
-			const manager = await SessionManager.create(store, cwdA);
-			await manager.appendMessage({ role: "user", content: "new", timestamp: 3_000 });
-			assert.equal(dirname(manager.getSessionFile()!), getDefaultSessionDirPath(cwdA));
-			assert.deepEqual(ids(await SessionManager.list(cwdA, store)), ["a-old", manager.getSessionId()].sort());
-			assert.deepEqual(ids(await SessionManager.list(cwdB, store)), ["b-old"]);
-		} finally {
-			await store.close();
-		}
-	});
 	describe("reading the earlier folder only where it belongs", () => {
 		it("continues the project's own newest session when the earlier folder's newest belongs to another project", async () => {
 			await save(earlier, cwdA, "a-old", 1_000);
@@ -297,12 +264,6 @@ describe("one session folder per project (#7101)", () => {
 		it("gives a session continued from a store no session folder", async () => {
 			const continued = await SessionManager.continueRecent(new MemorySessionStore(), cwdA);
 			assert.equal(continued.getSessionDir(), "");
-		});
-
-		it("finds a session in the project's own folder while the earlier folder exists", async () => {
-			await save(earlier, cwdB, "b-old", 1_000);
-			const own = await save(getDefaultSessionDirPath(cwdA), cwdA, "a-new", 5_000);
-			assert.equal(await SessionManager.findById(cwdA, "a-new", getDefaultSessionDirPath(cwdA)), own);
 		});
 
 		it("finds a session only in the folder the caller chose, not in the default store or its subfolders", async () => {

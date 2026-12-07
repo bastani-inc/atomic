@@ -16,11 +16,10 @@ import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.j
 import { SESSION_FORMAT_VERSION, type SessionSearchIndex } from "../src/core/storage/session/types.js";
 import { indexSessionHistory } from "../src/core/tools/history-indexer.js";
 import { HISTORY_TEXT_FORMAT } from "../src/core/tools/history-session.js";
+import { LEASE_MS } from "./history-search-index-stores.js";
 
 const PROJECT = resolve("/projects/history-search-index-lease");
 const BASE = Date.parse("2026-11-01T00:00:00.000Z");
-const LEASE_MS = 60_000;
-
 function users(count: number): SessionEntry[] {
 	return Array.from({ length: count }, (_, index) => ({
 		type: "message",
@@ -80,29 +79,6 @@ describe("the history search index of a SQLite store", () => {
 	}
 
 	describe("its catch-up lease", () => {
-		it("goes to one holder at a time, who renews it and gives it up", async () => {
-			assert.equal(await index.backfillLeased!(), false);
-			assert.equal(await index.claimBackfill!("a", LEASE_MS), true);
-			assert.equal(await index.claimBackfill!("b", LEASE_MS), false, "a has it");
-			assert.equal(await index.claimBackfill!("a", LEASE_MS), true, "a takes it again");
-			assert.equal(await index.renewBackfill!("a", LEASE_MS), true);
-			assert.equal(await index.renewBackfill!("b", LEASE_MS), false, "b cannot renew a's lease");
-			await index.releaseBackfill!("b");
-			assert.equal(await index.backfillLeased!(), true, "b cannot give up a's lease");
-			await index.releaseBackfill!("a");
-			assert.equal(await index.backfillLeased!(), false);
-			assert.equal(await index.renewBackfill!("a", LEASE_MS), false, "a renewal never brings a lease back");
-			assert.equal(await index.claimBackfill!("b", LEASE_MS), true);
-		});
-
-		it("can be taken by another holder once it runs out, and is not renewed then", async () => {
-			assert.equal(await index.claimBackfill!("a", 1), true);
-			await sleep(20);
-			assert.equal(await index.backfillLeased!(), false);
-			assert.equal(await index.renewBackfill!("a", LEASE_MS), false);
-			assert.equal(await index.claimBackfill!("b", LEASE_MS), true);
-		});
-
 		it("is created for a store that has no table for it yet, and refused where it cannot be", async () => {
 			await raw.exec("DROP TABLE IF EXISTS session_search_lease");
 			assert.equal(await index.backfillLeased!(), false);
