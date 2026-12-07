@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { pbkdf2 } from "node:crypto";
 import {
 	chmodSync,
@@ -22,12 +22,14 @@ import {
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, test } from "vitest";
 import {
 	ancestorProcessIds,
 	heldOnlyBy,
 	holdersOutside,
+	imageMayBeAttached,
 	noQuickCopyError,
 	noQuickCopyStatusNote,
 	quoteShellWord,
@@ -203,6 +205,129 @@ describe("platform image formats", () => {
 			);
 			assert.equal(existsSync(join(dir, os)), false);
 		}
+	});
+});
+
+/**
+ * The folder the privileged XFS tests run in (`ATOMIC_BLOCKDIFF_XFS_DIR`, set by the job that can mount and set up
+ * loop devices), when root or `sudo -n` can run there; `undefined` otherwise.
+ */
+function privilegedXfsRoot(): string | undefined {
+	const root = process.env.ATOMIC_BLOCKDIFF_XFS_DIR;
+	if (process.platform !== "linux" || !root) return undefined;
+	const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+	return isRoot || spawnSync("sudo", ["-n", "true"], { stdio: "ignore" }).status === 0 ? root : undefined;
+}
+
+/** Runs `args` as root: directly when this process is root, else through `sudo -n`. */
+function asRoot(args: readonly string[]): ReturnType<typeof spawnSync> {
+	if (typeof process.getuid === "function" && process.getuid() === 0) {
+		return spawnSync(args[0]!, args.slice(1), { encoding: "utf8" });
+	}
+	return spawnSync("sudo", ["-n", ...args], { encoding: "utf8" });
+}
+
+describe("whether an image file may be attached", () => {
+	test("a loop device backed by the image counts, by any path to the file, also once the path it was set up through is gone", async (context) => {
+		const xfsRoot = privilegedXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const root = realpathSync(mkdtempSync(join(xfsRoot, "atomic-image-attached-")));
+		tempDirs.push(root);
+		const folder = join(root, "images");
+		const [first, second] = [join(root, "first"), join(root, "second")];
+		for (const dir of [folder, first, second]) mkdirSync(dir);
+		const image = join(folder, "generation.img");
+		writeFileSync(image, Buffer.alloc(1024 * 1024));
+		const devices: string[] = [];
+		const mounted: string[] = [];
+		try {
+			for (const alias of [first, second]) {
+				const bound = asRoot(["mount", "--bind", folder, alias]);
+				assert.equal(bound.status, 0, String(bound.stderr));
+				mounted.push(alias);
+			}
+			const loop = asRoot(["losetup", "-f", "--show", join(first, "generation.img")]);
+			assert.equal(loop.status, 0, String(loop.stderr));
+			devices.push(String(loop.stdout).trim());
+			assert.equal(await imageMayBeAttached(image), true, "by its own path");
+			assert.equal(await imageMayBeAttached(join(second, "generation.img")), true, "through another path");
+			// The path the loop device was set up through goes away; the device still reads the same file.
+			const lazy = asRoot(["umount", "-l", first]);
+			assert.equal(lazy.status, 0, String(lazy.stderr));
+			mounted.splice(mounted.indexOf(first), 1);
+			assert.equal(await imageMayBeAttached(join(second, "generation.img")), true, "once that path is gone");
+			const freed = asRoot(["losetup", "-d", devices.pop()!]);
+			assert.equal(freed.status, 0, String(freed.stderr));
+			assert.equal(await imageMayBeAttached(image), false, "detached");
+			assert.equal(
+				await imageMayBeAttached(join(second, "generation.img")),
+				false,
+				"detached, through another path",
+			);
+		} finally {
+			for (const device of devices) asRoot(["losetup", "-d", device]);
+			for (const alias of mounted) asRoot(["umount", "-l", alias]);
+		}
+	});
+
+	test("a loop device in use that losetup can't describe counts, whatever file its path names now", async (context) => {
+		const xfsRoot = privilegedXfsRoot();
+		const bun = spawnSync("sh", ["-c", "command -v bun"], { encoding: "utf8" }).stdout.trim();
+		if (xfsRoot === undefined || bun === "" || spawnSync("sh", ["-c", "command -v unshare"]).status !== 0) {
+			return context.skip();
+		}
+		const root = realpathSync(mkdtempSync(join(xfsRoot, "atomic-image-undescribed-")));
+		tempDirs.push(root);
+		const folder = join(root, "images");
+		const alias = join(root, "alias");
+		mkdirSync(folder);
+		mkdirSync(alias);
+		const image = join(folder, "generation.img");
+		writeFileSync(image, Buffer.alloc(1024 * 1024));
+		const script = join(root, "attached.ts");
+		const module = fileURLToPath(
+			new URL("../../packages/coding-agent/src/core/snapshots/image-platform.ts", import.meta.url),
+		);
+		writeFileSync(
+			script,
+			`import { imageMayBeAttached } from ${JSON.stringify(module)};\nconsole.log(String(await imageMayBeAttached(process.argv[2])));\n`,
+		);
+		// The device is set up through another path to the image, a bind mount of its folder.
+		const bound = asRoot(["mount", "--bind", folder, alias]);
+		assert.equal(bound.status, 0, String(bound.stderr));
+		const loop = asRoot(["losetup", "-f", "--show", join(alias, "generation.img")]);
+		const device = String(loop.stdout).trim();
+		try {
+			assert.equal(loop.status, 0, String(loop.stderr));
+			const check = (masks: string) =>
+				asRoot([
+					"unshare",
+					"-m",
+					"sh",
+					"-c",
+					`${masks} && cd "$2" && exec "$3" "$4" "$5"`,
+					"sh",
+					device,
+					process.cwd(),
+					bun,
+					script,
+					image,
+					alias,
+					join(alias, "generation.img"),
+				]);
+			const answer = (run: ReturnType<typeof asRoot>) => String(run.stdout).trim().split("\n").at(-1);
+			// In a mount namespace where the device's node is hidden, as a container that wasn't given it sees it: losetup
+			// lists it without a backing file, and sysfs still shows it in use.
+			const hidden = check('mount --bind /dev/null "$1"');
+			assert.equal(answer(hidden), "true", String(hidden.stderr));
+			// There, the path sysfs gives for it can also name another file now: it still counts.
+			const masked = check('mount --bind /dev/null "$1" && mount -t tmpfs tmpfs "$6" && : > "$7"');
+			assert.equal(answer(masked), "true", String(masked.stderr));
+		} finally {
+			if (loop.status === 0) asRoot(["losetup", "-d", device]);
+			asRoot(["umount", "-l", alias]);
+		}
+		assert.equal(await imageMayBeAttached(image), false, "detached");
 	});
 });
 

@@ -160,6 +160,7 @@ import {
 	type SnapshotRestoreReport,
 	type SnapshotSdkOptions,
 	toSnapshotError,
+	type WorktreeImageFormat,
 } from "./types.js";
 import { readClock, readListingToRecord, worktreeMatchesRecordedListing } from "./worktree-changes.js";
 
@@ -3546,5 +3547,156 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 		if (tempDir) await rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
 		await targetStore.close().catch(() => {});
 		if (!sameStore) await sourceStore.close().catch(() => {});
+	}
+}
+
+/** A verified private copy of one stored generation's disk image, made without touching any mounted worktree. */
+export interface StagedGenerationImage {
+	readonly imagePath: string;
+	readonly format: WorktreeImageFormat;
+	readonly generation: number;
+	readonly snapshotId: string;
+}
+
+/** The history record and manifest of generation `generation` of `chain`; `generation-not-found` when there is none. */
+async function findStoredGeneration(
+	store: Awaited<ReturnType<typeof openSnapshotObjectStore>>,
+	chain: string,
+	generation: number,
+	signal: AbortSignal | undefined,
+) {
+	const headState = await store.getHead(chain, { signal });
+	if (!headState) {
+		throw new SnapshotError({
+			code: "generation-not-found",
+			message: `Chain "${chain}" has no saved versions in snapshot storage.`,
+			retryable: false,
+		});
+	}
+	assertValidChainHead(headState.head, chain);
+	const headManifest = await loadImageManifest(
+		store,
+		headState.head.snapshotId,
+		headState.head.manifestSha256,
+		signal,
+		{ chain, generation: headState.head.generation, isHead: true },
+	);
+	assertHeadMatchesManifest(chain, headState.head, headManifest);
+	const history = extractChainHistory(headManifest, headState.head.generation, headState.head.manifestSha256);
+	const record = findGenerationRecord(history, { generation }, chain);
+	const manifest =
+		record.snapshotId === headManifest.snapshotId
+			? headManifest
+			: await loadImageManifest(store, record.snapshotId, record.manifestSha256, signal, {
+					chain,
+					generation: record.generation,
+				});
+	assertHistoryRecordMatchesManifest(chain, record, manifest);
+	return { record, manifest };
+}
+
+/** Throws `generation-not-found` unless generation `generation` of `chain` is in snapshot storage. */
+export async function assertGenerationStored(options: {
+	readonly config: ResolvedSnapshotStorageConfig;
+	readonly chain: string;
+	readonly generation: number;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly signal?: AbortSignal;
+}): Promise<void> {
+	const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(options.config, options.env));
+	try {
+		await findStoredGeneration(store, options.chain, options.generation, options.signal);
+	} finally {
+		await store.close().catch(() => {});
+	}
+}
+
+/**
+ * Downloads, checks and applies generation `generation` of `chain` into a new image inside `stagingDir` (which the
+ * caller made private), with a disk identity of its own, so it can be attached read-only while the chain's worktree
+ * stays mounted. Every chunk and the resulting image are checked against the stored checksums.
+ */
+export async function stageGenerationImage(options: {
+	readonly config: ResolvedSnapshotStorageConfig;
+	readonly chain: string;
+	readonly generation: number;
+	readonly stagingDir: string;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly signal?: AbortSignal;
+	readonly onProgress?: (progress: SnapshotRestoreProgress) => void;
+}): Promise<StagedGenerationImage> {
+	const { config, chain, signal } = options;
+	const localFormat = platformImageFormat();
+	const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, options.env));
+	const baseStoreOpts = toOpenSnapshotBaseStoreOptions(config, options.env);
+	const baseStore = baseStoreOpts ? await openSnapshotObjectStore(baseStoreOpts) : store;
+	try {
+		const { record, manifest } = await findStoredGeneration(store, chain, options.generation, signal);
+		if (manifest.os !== process.platform || manifest.imageFormat !== localFormat) {
+			throw new SnapshotError({
+				code: "os-mismatch",
+				message: `Version ${record.generation} was saved on ${manifest.os} (${manifest.imageFormat}) and can't be read on ${process.platform} (${localFormat}).`,
+				retryable: false,
+			});
+		}
+		// The version's image is its base with these diffs applied in order, as a restore rebuilds it.
+		const layers = manifestLayers(manifest);
+		const layersDiffBytes = layers.reduce((sum, layer) => sum + layer.diffDataBytes, 0);
+		const layersStoredBytes = layers.reduce((sum, layer) => sum + layer.storedBytes, 0);
+		if (layersDiffBytes > config.maxDiffBytes || layersStoredBytes > config.maxDiffBytes) {
+			throw new SnapshotError({
+				code: "image-too-large",
+				message: `Version ${record.generation} needs ${layersDiffBytes} diff bytes (${layersStoredBytes} stored), more than snapshots.maxDiffBytes (${config.maxDiffBytes}) allows. Raise snapshots.maxDiffBytes to restore it.`,
+				retryable: false,
+			});
+		}
+		await assertImageHostRoom(options.stagingDir, manifest.imageBytes);
+		const ensuredBase = await ensureLocalBaseImage(
+			baseStore,
+			{ ...manifest.base, imageFormat: manifest.imageFormat },
+			{ baseCacheDir: config.baseCacheDir, onProgress: options.onProgress, signal },
+		);
+		// Every layer is fetched and checked before any is applied.
+		const layerBdiffPaths: string[] = [];
+		for (const [index, layer] of layers.entries()) {
+			const outBdiffPath = join(options.stagingDir, `layer-${index + 1}.bdiff`);
+			await reassembleBdiffFromChunks(store, {
+				targetSize: layer.imageBytes,
+				baseSize: index === 0 ? manifest.base.imageBytes : layers[index - 1]!.imageBytes,
+				chunkSizeBytes: layer.chunkSizeBytes,
+				chunks: layer.chunks,
+				outBdiffPath,
+				maxDiffBytes: config.maxDiffBytes,
+				concurrency: 16,
+				signal,
+			});
+			layerBdiffPaths.push(outBdiffPath);
+		}
+		const imagePath = join(options.stagingDir, `generation${imageExtensionForFormat(localFormat)}`);
+		const applied = await applyLayersToStagedImage({
+			baseFile: ensuredBase.filePath,
+			layerBdiffPaths,
+			stagedImagePath: imagePath,
+			scratchDir: options.stagingDir,
+			// The caller made the staging folder private to this account, so no one else can rename or link files in it.
+			inPlace: true,
+			verify: Boolean(manifest.diff.targetRawSha256),
+			onLayerApplied: () => {},
+			signal,
+		});
+		for (const path of layerBdiffPaths) await rm(path, { force: true });
+		if (manifest.diff.targetRawSha256 && applied.targetSha256 !== manifest.diff.targetRawSha256) {
+			throw new SnapshotError({
+				code: "corrupt",
+				message: `Version ${record.generation}'s image doesn't match its stored checksum (expected ${manifest.diff.targetRawSha256}, got ${applied.targetSha256 ?? "none"}).`,
+				retryable: false,
+			});
+		}
+		await chmod(imagePath, process.platform === "win32" ? 0o666 : 0o600);
+		await assignWorktreeImageIdentity({ imagePath, format: localFormat });
+		return { imagePath, format: localFormat, generation: record.generation, snapshotId: record.snapshotId };
+	} finally {
+		await store.close().catch(() => {});
+		if (baseStore !== store) await baseStore.close().catch(() => {});
 	}
 }

@@ -21,6 +21,7 @@ import {
 } from "./interactive-mode-deps.ts";
 import { ANTHROPIC_SUBSCRIPTION_AUTH_WARNING, isAnthropicSubscriptionAuthKey } from "./interactive-mode-helpers.ts";
 import { mergeRestoredDraft } from "./interactive-prompt-restore.ts";
+import { askToRestoreFiles, showFilesRestoreOutcome } from "./interactive-session-routing.ts";
 import { onPreliminaryCatalogWithdrawn } from "./interactive-startup-trust.ts";
 import { refreshModelCatalogs } from "./model-catalog-refresh.ts";
 import { withSessionLoading } from "./session-loading.js";
@@ -435,7 +436,10 @@ InteractiveModeBase.prototype.showUserMessageSelector = async function (this: In
 				done();
 				try {
 					await this.ensureDeferredStartupComplete();
-					const result = await withSessionLoading(this, "Forking session", () => this.runtimeHost.fork(entryId));
+					const restoreFiles = await askToRestoreFiles(this, entryId);
+					const result = await withSessionLoading(this, "Forking session", () =>
+						restoreFiles ? this.runtimeHost.fork(entryId, { restoreFiles }) : this.runtimeHost.fork(entryId),
+					);
 					if (result.cancelled) {
 						this.ui.requestRender();
 						return;
@@ -447,6 +451,7 @@ InteractiveModeBase.prototype.showUserMessageSelector = async function (this: In
 						prompt.setText(mergeRestoredDraft(result.selectedText ?? "", prompt.getExpandedText()));
 					} else this.editor.setText(result.selectedText ?? "");
 					this.showStatus("Forked to new session");
+					showFilesRestoreOutcome(this, result, "fork");
 				} catch (error: unknown) {
 					this.showError(error instanceof Error ? error.message : String(error));
 				}

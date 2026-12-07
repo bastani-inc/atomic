@@ -4236,6 +4236,63 @@ export async function macImageAttached(
 	return unknown ? undefined : false;
 }
 
+/**
+ * Whether the image file at `imagePath` may be attached, whatever a folder shows: an attach that failed part way can
+ * leave it attached with nothing mounted where it was to show. Linux: `losetup` lists a loop device whose backing file
+ * has its device and inode, whatever path names it now, or a loop device in use is one `losetup` doesn't describe
+ * (which may read it). macOS: `hdiutil info` lists it (`macImageAttached`).
+ * Windows: `Get-DiskImage` doesn't say plainly that it is detached. `true` when that can't be read.
+ */
+export async function imageMayBeAttached(imagePath: string): Promise<boolean> {
+	if (process.platform === "darwin") return (await macImageAttached(imagePath)) !== false;
+	if (process.platform === "win32") {
+		const state = await runCommandAsync("powershell.exe", [
+			"-NoProfile",
+			"-NonInteractive",
+			"-ExecutionPolicy",
+			"Bypass",
+			"-Command",
+			`$ErrorActionPreference = 'Stop'; $a = (Get-DiskImage -ImagePath ${powershellLiteral(imagePath)}).Attached; if ($a -is [bool]) { if ($a) { 'ATTACHED' } else { 'DETACHED' } } else { 'UNKNOWN' }`,
+		]).catch(() => undefined);
+		return state?.exitCode !== 0 || state.stdout.trim().split(/\r?\n/u).at(-1) !== "DETACHED";
+	}
+	// The kernel's own record of each loop device's backing file, its device and inode, not the path sysfs shows: that
+	// path can be another name for the file, or one that no longer resolves (a folder unmounted since).
+	const image = await stat(imagePath, { bigint: true }).catch((error: NodeJS.ErrnoException) =>
+		error.code === "ENOENT" ? null : undefined,
+	);
+	if (image === null) return false;
+	if (image === undefined) return true;
+	const listed = await runLinuxSystemTool(
+		"losetup",
+		["--list", "--noheadings", "--raw", "--output", "NAME,BACK-MAJ:MIN,BACK-INO"],
+		"list the loop devices",
+	).catch(() => undefined);
+	if (listed === undefined) return true;
+	const identity = `${linuxDeviceNumber(image.dev.toString())} ${image.ino}`;
+	const described = new Set<string>();
+	for (const line of listed.stdout.split("\n")) {
+		const [name = "", ...backing] = line.trim().split(/\s+/u);
+		if (name === "") continue;
+		if (backing.join(" ") === identity) return true;
+		if (backing.length === 2) described.add(basename(name));
+	}
+	// losetup can leave out a device it can't open (one a container wasn't given). A loop device sysfs shows in use that
+	// losetup didn't describe may read this image: the path sysfs gives can't rule that out (it can name another file
+	// now, or a deleted name of this one), so it counts.
+	const devices = await readdir("/sys/block").catch(() => undefined);
+	if (devices === undefined) return true;
+	for (const device of devices) {
+		if (!/^loop\d+$/u.test(device) || described.has(device)) continue;
+		const backing = await readFile(`/sys/block/${device}/loop/backing_file`, "utf8").catch(
+			(error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? "" : undefined),
+		);
+		// A device not in use has no backing file.
+		if (backing === undefined || backing.trim() !== "") return true;
+	}
+	return false;
+}
+
 function isPlistDict(value: unknown): value is Readonly<Record<string, unknown>> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -4561,6 +4618,75 @@ export async function attachImageReadOnly(
 	throw new Error(`Atomic has no read-only attach for "${format}" images.`);
 }
 
+/**
+ * Attaches the private copy of a Linux worktree image at `copyPath` (one only the caller opens) at `folder` as a
+ * read-only copy: read-write first, so XFS replays the copy's log (a read-only attach refuses a log that needs replaying), then
+ * remounted read-only, so nothing writes the copy while the caller reads it and a later sweep finds it attached
+ * read-only (see detachLeftoverReadOnlyCopy). Returns the function that detaches it. When the remount fails, it
+ * detaches the copy; when that fails too, the error says the copy may still be attached and how to detach it, and the
+ * caller keeps its folder.
+ */
+export async function attachPrivateLinuxCopyReadOnly(
+	copyPath: string,
+	folder: string,
+	signal?: AbortSignal,
+): Promise<() => Promise<void>> {
+	const detach = await attachLinuxLoop(copyPath, folder, "rw", signal);
+	try {
+		await runLinuxPrivileged(
+			"mount",
+			["-o", "remount,ro", folder],
+			`make the copy of "${copyPath}" at "${folder}" read-only`,
+			signal,
+			"/",
+		);
+	} catch (error) {
+		const detachFailure = await detach().then(
+			() => undefined,
+			(detachError: unknown) => detachError,
+		);
+		if (detachFailure === undefined) throw error;
+		// It may still be attached, read-write: say so, with the command that detaches it. The caller keeps its folder.
+		throw new SnapshotError({
+			code: "io",
+			message:
+				`The copy of a saved version at "${folder}" may still be attached: making it read-only failed ` +
+				`(${error instanceof Error ? error.message : String(error)}), and so did detaching it ` +
+				`(${detachFailure instanceof Error ? detachFailure.message : String(detachFailure)}). Atomic left it and its ` +
+				`folder as they are. Detach it with \`sudo umount ${quoteShellWord(folder, "linux")}\`, then restore again.`,
+			retryable: false,
+			cause: error,
+		});
+	}
+	return detach;
+}
+
+async function attachLinuxLoop(
+	imagePath: string,
+	folder: string,
+	access: "ro" | "rw",
+	signal?: AbortSignal,
+): Promise<() => Promise<void>> {
+	const what = access === "ro" ? "read-only" : "private copy";
+	const undoPartialAttach = () =>
+		runLinuxPrivileged("umount", [folder], `unmount "${folder}"`, undefined, "/").catch(() => undefined);
+	try {
+		await runLinuxPrivileged(
+			"mount",
+			["-o", `loop,${access === "ro" ? "ro," : ""}nouuid,nosuid,nodev,noexec,noatime`, imagePath, folder],
+			access === "ro" ? `attach "${imagePath}" read-only at "${folder}"` : `attach "${imagePath}" at "${folder}"`,
+			signal,
+			"/",
+		);
+	} catch (error) {
+		if (await isLinuxMountPointMounted(folder).catch(() => false)) await undoPartialAttach();
+		throw error;
+	}
+	return async () => {
+		await runLinuxPrivileged("umount", [folder], `unmount the ${what} attach of "${imagePath}"`, undefined, "/");
+	};
+}
+
 /** The start of the names of the files where Windows saves record the shadow copies they make for `imagePath`. */
 function shadowMarkerPrefix(imagePath: string): string {
 	return `.${basename(imagePath)}.shadow.`;
@@ -4764,6 +4890,49 @@ const LINUX_READ_ONLY_CHECK_ATTACH = [
 	'mount -t xfs -o ro,nouuid,nosuid,nodev,noexec "$dev" "$2" || exit',
 	'echo "$id"',
 ].join("\n");
+
+/** Undoes the octal escapes `/proc/self/mountinfo` writes for spaces, tabs, newlines and backslashes in paths. */
+function unescapeMountInfoPath(path: string): string {
+	return path.replace(/\\([0-7]{3})/gu, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
+}
+
+/**
+ * Detaches the read-only copy of `imagePath` still attached at `folder` (`attachImageReadOnly` attached it there, and
+ * the process that did ended before it could detach it). Linux only. Nothing happens when nothing is attached there;
+ * anything else attached there, or a `folder` that is a link, is refused rather than detached.
+ */
+export async function detachLeftoverReadOnlyCopy(folder: string, imagePath: string): Promise<void> {
+	// Only a folder that isn't there is nothing to detach: one that can't be looked at may hold a copy.
+	const here = await lstat(folder).catch((error: NodeJS.ErrnoException) => {
+		if (error.code === "ENOENT") return undefined;
+		throw error;
+	});
+	if (here === undefined) return;
+	if (!here.isDirectory()) throw new Error(`"${folder}" isn't a folder, so Atomic leaves it as it is.`);
+	const mountPoint = join(await realpath(dirname(folder)), basename(folder));
+	const mounts = (await readFile("/proc/self/mountinfo", "utf8"))
+		.split("\n")
+		.map((line) => line.split(" "))
+		.filter((fields) => fields.length > 4 && unescapeMountInfoPath(fields[4]!) === mountPoint);
+	if (mounts.length === 0) return;
+	const refuse = (what: string): never => {
+		throw new Error(`"${folder}" ${what}, so Atomic leaves it attached.`);
+	};
+	if (mounts.length > 1) refuse("has more than one file system mounted on it");
+	const mount = mounts[0]!;
+	if (!mount[5]!.split(",").includes("ro")) refuse("is mounted writable, not as a read-only copy");
+	const source = mount[mount.indexOf("-") + 2] ?? "";
+	const loop = /^\/dev\/(loop\d+)$/u.exec(source)?.[1];
+	if (loop === undefined) refuse(`holds "${source}", not a restore's copy`);
+	const image = await lstat(imagePath).catch(() => undefined);
+	if (image?.isFile() !== true) refuse(`has no copy file "${imagePath}" beside it`);
+	const expected = join(await realpath(dirname(imagePath)), basename(imagePath));
+	const backing = (await readFile(`/sys/block/${loop}/loop/backing_file`, "utf8").catch(() => "")).trim();
+	if (backing !== expected && backing !== `${expected} (deleted)`) {
+		refuse(`holds "${backing || source}", not the copy "${imagePath}" a restore attached there`);
+	}
+	await runLinuxPrivileged("umount", [mountPoint], `detach the read-only copy left at "${folder}"`);
+}
 
 /** `name (pid N)` for each `HOLDER<tab><pid><tab><name>` line, one per process (the first name found for it). */
 function windowsHolders(stdout: string): string[] {
@@ -6761,6 +6930,70 @@ export interface BuiltInCheckpointContext extends SnapshotCheckpointContext {
 /** The clone a macOS checkpoint made beside the worktree image; `release` deletes it. */
 interface MacOsCheckpointHandle {
 	readonly clonePath: string;
+}
+
+/**
+ * Whether process `pid` has its current folder, root, program, an open file or a mapped file on device `dev`
+ * (`undefined` when it ended meanwhile). A process that hides its details from this account (`EACCES`, `EPERM`: one
+ * of another account, or one that made itself undumpable like `ssh-agent`) can't be judged and isn't counted; any
+ * other error reading what it uses counts it in.
+ */
+async function linuxProcessUsesDevice(pid: string, dev: number, devText: string): Promise<boolean | undefined> {
+	const hidden = (error: unknown) => ["EACCES", "EPERM"].includes(errorCodeOf(error) ?? "");
+	let unsure = false;
+	const on = async (path: string): Promise<boolean> => {
+		try {
+			return (await stat(path)).dev === dev;
+		} catch (error) {
+			// A closed file or an entry that points nowhere (a deleted folder, a socket) uses nothing here.
+			if (errorCodeOf(error) !== "ENOENT" && !hidden(error)) unsure = true;
+			return false;
+		}
+	};
+	for (const entry of ["cwd", "root", "exe"]) if (await on(`/proc/${pid}/${entry}`)) return true;
+	let fds: string[];
+	let maps: string;
+	try {
+		fds = await readdir(`/proc/${pid}/fd`);
+		for (const fd of fds) if (await on(`/proc/${pid}/fd/${fd}`)) return true;
+		maps = await readFile(`/proc/${pid}/maps`, "utf8");
+	} catch (error) {
+		if (errorCodeOf(error) === "ENOENT") return undefined;
+		return !hidden(error);
+	}
+	return unsure || maps.split("\n").some((line) => line.split(/\s+/u)[3] === devText);
+}
+
+function errorCodeOf(error: unknown): string | undefined {
+	return (error as NodeJS.ErrnoException | undefined)?.code;
+}
+
+/**
+ * The programs of this account other than this session (this process and the ones that started it, see
+ * `sessionProcessIds`) that use the file system mounted at `mountPoint` on Linux, as `name (pid N)`: their current
+ * folder or program is there, or they have a file there open or mapped. Read from `/proc`, so only processes this
+ * account may inspect are seen: not other accounts' (root's services, other users; unless this runs as root), nor
+ * ones that hide their details (see `linuxProcessUsesDevice`).
+ */
+export async function programsUsingWorktree(mountPoint: string): Promise<string[]> {
+	const dev = (await stat(mountPoint)).dev;
+	// `/proc/<pid>/maps` names a device as hexadecimal major:minor.
+	const major = ((dev >>> 8) & 0xfff) | (Math.floor(dev / 2 ** 32) & ~0xfff);
+	const minor = (dev & 0xff) | ((dev >>> 12) & ~0xff);
+	const devText = `${major.toString(16).padStart(2, "0")}:${minor.toString(16).padStart(2, "0")}`;
+	const own = new Set((await sessionProcessIds()).map(String));
+	const found: string[] = [];
+	const uid = process.getuid?.();
+	for (const pid of await readdir("/proc")) {
+		if (!/^\d+$/u.test(pid) || own.has(pid)) continue;
+		const owner = await stat(`/proc/${pid}`).catch(() => undefined);
+		if (owner === undefined || (uid !== 0 && owner.uid !== uid)) continue;
+		if ((await linuxProcessUsesDevice(pid, dev, devText)) !== true) continue;
+		const name = await readFile(`/proc/${pid}/comm`, "utf8").catch(() => undefined);
+		// A process that ended meanwhile uses nothing any more.
+		if (name !== undefined) found.push(`${holderName(name)} (pid ${pid})`);
+	}
+	return found;
 }
 
 function createMacOsMountController(): SnapshotMountController {

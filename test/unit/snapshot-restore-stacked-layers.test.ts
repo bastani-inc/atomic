@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { blockdiffCreate } from "@bastani/atomic-natives";
 import { afterEach, describe, test, vi } from "vitest";
 import {
@@ -11,6 +11,7 @@ import {
 	sha256Bytes,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import { splitBdiffIntoAlignedChunks } from "../../packages/coding-agent/src/core/snapshots/bdiff-chunks.js";
+import { resolveEffectiveSnapshotConfig } from "../../packages/coding-agent/src/core/snapshots/capture.js";
 import {
 	forkSnapshot,
 	initSnapshotWorktree,
@@ -19,6 +20,7 @@ import {
 	saveSnapshot,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { loadNativeBlockdiff } from "../../packages/coding-agent/src/core/snapshots/native-blockdiff.js";
+import { stageGenerationImage } from "../../packages/coding-agent/src/core/snapshots/restore.js";
 import { spawnSyncCollect } from "../helpers/runtime.js";
 import {
 	BLOCK,
@@ -604,5 +606,86 @@ describe("restoring a generation stacked from layers", () => {
 			);
 			assert.deepEqual(stagedLeftovers(sandbox.imageDir), [], `${label}: nothing staged is left`);
 		}
+	});
+
+	/** The settings a restore of files reads the stacked chain with. */
+	async function restoreFilesConfig(chain: StackedChain) {
+		return await resolveEffectiveSnapshotConfig({
+			cwd: chain.sandbox.root,
+			agentDir: chain.sandbox.agentDir,
+			env: {},
+			sdk: chain.snapshots,
+			requireStorageWhenEnabled: false,
+		});
+	}
+
+	// On Windows a staged copy is given a disk identity of its own, which only a real VHDX file can take; this fixture's
+	// images are stand-ins.
+	test.skipIf(process.platform === "win32")(
+		"a restore of files stages each generation byte for byte, through stacks and a restart from the base",
+		async () => {
+			const chain = await stackedChain();
+			const config = await restoreFilesConfig(chain);
+			for (const generation of [1, 2, 3, 4, 5]) {
+				const stagingDir = join(chain.sandbox.root, `files-${generation}`);
+				mkdirSync(stagingDir, { mode: 0o700 });
+				const staged = await stageGenerationImage({ config, chain: STACK, generation, stagingDir });
+				assert.equal(staged.generation, generation);
+				assert.ok(
+					readFileSync(staged.imagePath).equals(readFileSync(chain.images[generation - 1]!)),
+					`generation ${generation}`,
+				);
+				assert.deepEqual(
+					readdirSync(stagingDir),
+					[basename(staged.imagePath)],
+					`generation ${generation}: only the image`,
+				);
+			}
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"a restore of files writes a stack's later layers into its private staged copy, not through image copies",
+		async () => {
+			const chain = await stackedChain();
+			const config = await restoreFilesConfig(chain);
+			const native = loadNativeBlockdiff();
+			const apply = native.blockdiffApply.bind(native);
+			const layerApplies: string[] = [];
+			// Report every apply as sharing blocks, as XFS, btrfs and ReFS do, whatever this machine's file system can.
+			vi.spyOn(native, "blockdiffApply").mockImplementation(async (options) => {
+				if (/layer-\d+\.bdiff$/u.test(options.bdiffInput)) layerApplies.push(options.bdiffInput);
+				return { ...(await apply(options)), usedReflink: true };
+			});
+			const stagingDir = join(chain.sandbox.root, "files-in-place");
+			mkdirSync(stagingDir, { mode: 0o700 });
+
+			const staged = await stageGenerationImage({ config, chain: STACK, generation: 5, stagingDir });
+
+			assert.ok(readFileSync(staged.imagePath).equals(readFileSync(chain.images[4]!)));
+			// Generation 5 stacks three layers: only the first goes through a copy of the base.
+			assert.deepEqual(
+				layerApplies.map((path) => path.split(/[\\/]/u).at(-1)),
+				["layer-1.bdiff"],
+			);
+			assert.deepEqual(readdirSync(stagingDir), [basename(staged.imagePath)]);
+		},
+	);
+
+	test("a restore of files over snapshots.maxDiffBytes names the diff and stored bytes of every layer, and stages nothing", async () => {
+		const chain = await stackedChain();
+		const config = await restoreFilesConfig(chain);
+		const stagingDir = join(chain.sandbox.root, "files-too-small");
+		mkdirSync(stagingDir, { mode: 0o700 });
+		await assert.rejects(
+			stageGenerationImage({ config: { ...config, maxDiffBytes: 1 }, chain: STACK, generation: 4, stagingDir }),
+			(error: unknown) =>
+				isSnapshotError(error) &&
+				error.code === "image-too-large" &&
+				/^Version 4 needs \d+ diff bytes \(\d+ stored\), more than snapshots\.maxDiffBytes \(1\) allows\./u.test(
+					error.message,
+				),
+		);
+		assert.deepEqual(readdirSync(stagingDir), []);
 	});
 });

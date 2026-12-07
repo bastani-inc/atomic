@@ -1,10 +1,17 @@
 import { dirname } from "node:path";
 import type { Focusable } from "@bastani/atomic-tui";
+import {
+	interruptedRestoreChoicesText,
+	type RestoreFilesAfter,
+	restoreFilesResultText,
+} from "../../core/agent-session-snapshots.js";
+import type { FilesRestoreError } from "../../core/agent-session-tree.ts";
 import { isResumeFailure } from "../../core/resume/failure.ts";
 import { acquireLiveSessionClaim } from "../../core/session-claims.js";
 import type { SessionInfo } from "../../core/session-manager.ts";
 import { SessionAlreadyOpenError } from "../../core/session-manager-errors.js";
 import { createSessionId } from "../../core/session-manager-validation.ts";
+import { inPlaceFilesSupported, type RestoreFilesReport } from "../../core/snapshots/index.js";
 import { canonicalizePathAsync } from "../../utils/paths.ts";
 import { loadOnDemand } from "../../utils/updated-install.ts";
 import { withHostProjectTrustPrompt } from "../interactive-engine/extension-ui-bridge.ts";
@@ -38,6 +45,42 @@ import { resolveResumeTarget } from "./resume-catalog.ts";
 import { screenHoldOf } from "./screen-hold.ts";
 import { withSessionLoading } from "./session-loading.js";
 import { showSessionNotices } from "./session-notices.ts";
+
+/**
+ * Offers once to restore the files saved at the point a move to `entryId` lands on, when they differ from the current
+ * ones. Keeping the current files is the default and what Esc chooses.
+ */
+export async function askToRestoreFiles(mode: InteractiveModeBase, entryId: string): Promise<boolean> {
+	if (!inPlaceFilesSupported()) return false;
+	const saved = await mode.session.snapshots?.savedFilesAt?.(entryId).catch(() => undefined);
+	if (saved === undefined || saved.isCurrent) return false;
+	const restore = `Restore files (version ${saved.generation}, saved ${new Date(saved.savedAt).toLocaleString()})`;
+	const choice = await mode.showExtensionSelector(
+		"Restore the files from this point? Stop dev servers and watchers in the worktree first. Atomic saves your current files before it restores, so you can go back to them.",
+		["Keep current files", restore],
+	);
+	return choice === restore;
+}
+
+/** Says what restoring the files with a move did, when it was asked for. */
+export function showFilesRestoreOutcome(
+	mode: InteractiveModeBase,
+	result: { readonly filesRestored?: RestoreFilesReport; readonly filesRestoreError?: FilesRestoreError },
+	after: RestoreFilesAfter = "move",
+): void {
+	if (result.filesRestored !== undefined) {
+		const text = restoreFilesResultText(result.filesRestored, after);
+		if (result.filesRestored.status === "restored-with-differences") mode.showWarning(text);
+		else mode.showStatus(text);
+	} else if (result.filesRestoreError !== undefined) {
+		const { message, previousGeneration } = result.filesRestoreError;
+		mode.showError(
+			previousGeneration === undefined
+				? `The files weren't restored, and nothing in the worktree changed: ${message.replace(/\.?$/u, ".")} To try again, open /tree, select the point you went to, and choose Restore files.`
+				: `Restoring the files stopped part way: ${message.replace(/\.?$/u, ".")} Some files are from the restored version and some from before. ${interruptedRestoreChoicesText(previousGeneration, after)}`,
+		);
+	}
+}
 
 InteractiveModeBase.prototype.handleCloneCommand = async function (this: InteractiveModeBase): Promise<void> {
 	// The prompt the command was typed in: a subagent's, when the clone was asked for from its view.
@@ -220,7 +263,18 @@ InteractiveModeBase.prototype.showTreeSelector = async function (
 				// selector was open may have advanced it past the captured value.
 				if (entryId === this.sessionManager.getLeafId()) {
 					done();
-					this.showStatus("Already at this point");
+					// The files can differ from this point's saved ones only after a restore of them was refused or stopped.
+					if (!(await askToRestoreFiles(this, entryId))) {
+						this.showStatus("Already at this point");
+						return;
+					}
+					try {
+						showFilesRestoreOutcome(this, await this.session.navigateTree(entryId, { restoreFiles: true }), {
+							here: this.sessionManager.getCwd(),
+						});
+					} catch (error) {
+						this.showError(error instanceof Error ? error.message : String(error));
+					}
 					return;
 				}
 
@@ -260,6 +314,8 @@ InteractiveModeBase.prototype.showTreeSelector = async function (
 						break;
 					}
 				}
+
+				const restoreFiles = await askToRestoreFiles(this, entryId);
 
 				if (this.session.isStreaming) {
 					// The clear goes out before the abort. The editor fills when the session answers, so a clear that
@@ -301,6 +357,7 @@ InteractiveModeBase.prototype.showTreeSelector = async function (
 					const result = await this.session.navigateTree(entryId, {
 						summarize: wantsSummary,
 						customInstructions,
+						...(restoreFiles ? { restoreFiles } : {}),
 					});
 
 					if (result.aborted) {
@@ -321,6 +378,7 @@ InteractiveModeBase.prototype.showTreeSelector = async function (
 						mainPrompt.setText(result.editorText);
 					}
 					this.showStatus("Navigated to selected point");
+					showFilesRestoreOutcome(this, result);
 				} catch (error) {
 					this.showError(error instanceof Error ? error.message : String(error));
 				} finally {

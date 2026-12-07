@@ -147,7 +147,6 @@ const REMOVED_NO_OP_COMMANDS: ReadonlySet<string> = new Set([
 	"set_background_compaction_threshold",
 ]);
 
-/** The fields set_snapshots applies; any other field is refused rather than ignored. */
 /** How long `set_snapshots` waits for its storage check before it reports the storage as not answering. */
 const SET_SNAPSHOTS_CHECK_MS = 15_000;
 
@@ -157,6 +156,7 @@ interface RpcSnapshotsResolution {
 	readonly activeConfig?: Awaited<ReturnType<typeof resolveEffectiveSnapshotConfig>>;
 }
 
+/** The fields set_snapshots applies; any other field is refused rather than ignored. */
 const SET_SNAPSHOTS_FIELDS: ReadonlySet<string> = new Set([
 	"id",
 	"type",
@@ -1348,6 +1348,23 @@ export function createRpcCommandHandler({
 					return createRpcErrorResponse(id, "rollback_snapshot", formatRpcErrorMessage(error), error);
 				}
 			}
+			case "get_saved_files": {
+				try {
+					const saved = await session.snapshots.savedFilesAt(command.entryId);
+					return createRpcSuccessResponse(id, "get_saved_files", { saved: saved ?? null });
+				} catch (error) {
+					return createRpcErrorResponse(id, "get_saved_files", formatRpcErrorMessage(error), error);
+				}
+			}
+			case "restore_files": {
+				try {
+					// A refused save names what an RPC client can send.
+					const report = await session.snapshots.restoreFiles({ generation: command.generation, surface: "rpc" });
+					return createRpcSuccessResponse(id, "restore_files", report);
+				} catch (error) {
+					return createRpcErrorResponse(id, "restore_files", formatRpcErrorMessage(error), error);
+				}
+			}
 			case "fork_snapshot": {
 				try {
 					const sdkOptions = (session as unknown as { _snapshotsOptions?: SnapshotSdkOptions })._snapshotsOptions;
@@ -1513,11 +1530,19 @@ export function createRpcCommandHandler({
 			}
 
 			case "fork": {
-				const result = await runtimeHost.fork(command.entryId);
+				const result = await runtimeHost.fork(
+					command.entryId,
+					command.restoreFiles === true ? { restoreFiles: true, surface: "rpc" } : undefined,
+				);
 				if (!result.cancelled) {
 					await rebindSession();
 				}
-				return createRpcSuccessResponse(id, "fork", { text: result.selectedText, cancelled: result.cancelled });
+				return createRpcSuccessResponse(id, "fork", {
+					text: result.selectedText,
+					cancelled: result.cancelled,
+					...(result.filesRestored !== undefined ? { filesRestored: result.filesRestored } : {}),
+					...(result.filesRestoreError !== undefined ? { filesRestoreError: result.filesRestoreError } : {}),
+				});
 			}
 
 			case "clone": {
@@ -1674,12 +1699,17 @@ export function createRpcCommandHandler({
 			}
 
 			case "navigate_tree": {
-				const result = await session.navigateTree(command.targetId, command.options);
+				const result = await session.navigateTree(
+					command.targetId,
+					command.options?.restoreFiles === true ? { ...command.options, surface: "rpc" } : command.options,
+				);
 				return createRpcSuccessResponse(id, "navigate_tree", {
 					cancelled: result.cancelled,
 					aborted: result.aborted,
 					editorText: result.editorText,
 					summaryEntry: result.summaryEntry,
+					...(result.filesRestored !== undefined ? { filesRestored: result.filesRestored } : {}),
+					...(result.filesRestoreError !== undefined ? { filesRestoreError: result.filesRestoreError } : {}),
 				});
 			}
 
