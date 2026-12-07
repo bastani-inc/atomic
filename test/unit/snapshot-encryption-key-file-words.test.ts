@@ -85,7 +85,10 @@ describe("a key file that can't be read", () => {
 	test("a missing file is reported as unreadable, with the fix and the error behind it", async () => {
 		const path = join(folder(), "absent.key");
 		const error = await refusal(path);
-		assert.equal(error.summary, `Snapshot encryption key file "${path}" could not be read`);
+		assert.equal(
+			error.summary,
+			`Snapshot encryption key file "${path}", given as snapshots.encryption.keyFile, could not be read`,
+		);
 		assert.equal(error.hint, "Verify the key file exists and is readable by this user, with mode 0600.");
 		assert.equal((error.cause as NodeJS.ErrnoException | undefined)?.code, "ENOENT");
 	});
@@ -98,14 +101,20 @@ describe.skipIf(process.platform === "win32")("a key file that isn't the key its
 		const link = join(dir, "dangling.key");
 		symlinkSync(join(dir, "gone.key"), link);
 		const error = await refusal(link);
-		assert.equal(error.summary, `Snapshot encryption key file "${link}" is a symbolic link`);
+		assert.equal(
+			error.summary,
+			`Snapshot encryption key file "${link}", given as snapshots.encryption.keyFile, is a symbolic link`,
+		);
 		assert.equal(error.hint, "Set snapshots.encryption.keyFile to the key file itself, not a link to it.");
 	});
 
 	test("a folder is refused, telling the person to point the setting at the key file", async () => {
 		const dir = folder();
 		const error = await refusal(dir);
-		assert.equal(error.summary, `Snapshot encryption key file "${dir}" is not a regular file`);
+		assert.equal(
+			error.summary,
+			`Snapshot encryption key file "${dir}", given as snapshots.encryption.keyFile, is not a regular file`,
+		);
 		assert.equal(error.hint, "Point snapshots.encryption.keyFile at the key file.");
 	});
 
@@ -115,7 +124,10 @@ describe.skipIf(process.platform === "win32")("a key file that isn't the key its
 		pipes.push(pipe);
 		const loading = refusal(pipe);
 		assert.equal(await settlesWithin(loading, 3_000), true, "the key file load waits on the pipe");
-		assert.equal((await loading).summary, `Snapshot encryption key file "${pipe}" is not a regular file`);
+		assert.equal(
+			(await loading).summary,
+			`Snapshot encryption key file "${pipe}", given as snapshots.encryption.keyFile, is not a regular file`,
+		);
 	});
 
 	test("a quote in the path is escaped in the chmod that fixes the mode", async () => {
