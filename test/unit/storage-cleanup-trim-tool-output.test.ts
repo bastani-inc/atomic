@@ -309,6 +309,26 @@ describe("atomic storage cleanup --trim-tool-output", () => {
 		});
 	});
 
+	test("trims every result it showed before asking, across several batches of one session", async () => {
+		await withStore(async (store) => {
+			const entries: SessionEntry[] = [user("many-u", null, OLD, "go")];
+			for (let index = 0; index < 40; index++)
+				entries.push(toolResult(`many-${index}`, entries.at(-1)!.id, OLD, output(20_000)));
+			await store.create({ id: "many", version: 4, createdAt: OLD, cwd: "/repo" }, entries);
+		});
+		const result = await cleanup(["--trim-tool-output", "90", "--json"], async () => true);
+		assert.equal(result.code, 0, result.err);
+		assert.deepEqual(result.asked, ["Trim 40 tool results? This can't be undone."]);
+		assert.equal(
+			(JSON.parse(result.out) as { trimmedToolOutput: { results: number } }).trimmedToolOutput.results,
+			40,
+		);
+		await withStore(async (store) => {
+			const trimmed = (await store.load("many")).entries.filter((entry) => NOTE.test(textOf(entry)));
+			assert.equal(trimmed.length, 40);
+		});
+	});
+
 	test("trims nothing of a session rewritten while the question waits, even where the preview counted an entry", async () => {
 		await withStore((store) => saveSession(store, "moved"));
 		const result = await cleanup(["--trim-tool-output", "90", "--json"], async () => {

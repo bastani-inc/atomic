@@ -32,7 +32,16 @@ interface TrimPlace {
 	readonly dialect: StorageDialect;
 	readonly forks: boolean;
 	readonly markers: boolean;
-	readonly searchIndex: SqlSessionSearchIndex | undefined;
+	/** The table of the history search index's coverage: the index exists once it does. */
+	readonly searchState: string;
+	readonly prefix: string;
+	/** The index, opened once its tables exist: see `searchIndexOf`. */
+	searchIndex: SqlSessionSearchIndex | undefined;
+}
+
+/** A new session revision: 32 random hex digits, the form every write of a session gives it. */
+function newRevision(): string {
+	return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function tablesOf(prefix: string) {
@@ -80,11 +89,9 @@ export function toolOutputTrimStep(
 			dialect: dialectOf(database),
 			forks: await tableExists(database, tables.forkSegments),
 			markers: await tableExists(database, tables.open),
-			// Only a store that has an index already: the step never makes one.
-			searchIndex:
-				write && (await tableExists(database, searchTables.state))
-					? await SqlSessionSearchIndex.open(database, tables, context.prefix)
-					: undefined,
+			searchState: searchTables.state,
+			prefix: context.prefix,
+			searchIndex: undefined,
 		};
 		// A session made after the cutoff holds no entry older than it.
 		const sessions = await database.all<SqliteRow & { id: string }>(
@@ -121,10 +128,10 @@ export function toolOutputTrimStep(
 	};
 }
 
-/** Whether `table` exists in `database`. */
-async function tableExists(database: SqliteDatabase, table: string): Promise<boolean> {
-	const probe = dialectOf(database).tableExists(table);
-	return (await database.get(probe.sql, ...probe.params)) !== undefined;
+/** Whether `table` exists, read on `executor`, a database or one of its transactions. */
+async function tableExists(executor: SqliteExecutor, table: string): Promise<boolean> {
+	const probe = dialectOf(executor as SqliteDatabase).tableExists(table);
+	return (await executor.get(probe.sql, ...probe.params)) !== undefined;
 }
 
 /**
@@ -169,21 +176,53 @@ async function trimSession(
 	only: { readonly revision: string; readonly seqs: ReadonlySet<number> } | undefined,
 	counted: { revision: string; readonly seqs: Set<number> } | undefined,
 ): Promise<SessionTrim> {
+	if (!write) {
+		// A preview reads the session in one snapshot, so what it counts belongs to one revision of it.
+		const done = await database.transaction(
+			async (tx) => {
+				if (await readInUse(tx, place, sessionId)) return undefined;
+				let afterSeq = 0;
+				let results = 0;
+				let bytesFreed = 0;
+				for (;;) {
+					const batch = await trimBatch(tx, place, sessionId, afterSeq, cutoffMs, false, undefined, counted);
+					results += batch.results;
+					bytesFreed += batch.bytesFreed;
+					if (batch.throughSeq === undefined) return { results, bytesFreed };
+					afterSeq = batch.throughSeq;
+				}
+			},
+			{ readOnly: true },
+		);
+		return done === undefined ? { results: 0, bytesFreed: 0, inUse: true } : { ...done, inUse: false };
+	}
 	let afterSeq = 0;
 	let results = 0;
 	let bytesFreed = 0;
+	// The revision the session should hold: the preview's, then the one each batch of this trim gave it.
+	let expected = only?.revision;
 	for (;;) {
-		const batch = async (tx: SqliteExecutor) => {
-			if (await readInUse(tx, place, sessionId)) return undefined;
-			return await trimBatch(tx, place, sessionId, afterSeq, cutoffMs, write, only, counted);
-		};
-		const done = write ? await database.transaction(batch) : await database.transaction(batch, { readOnly: true });
-		if (done === undefined) return { results, bytesFreed, inUse: true };
+		await openSearchIndexIfMade(database, place);
+		const done = await database.transaction(async (tx) => {
+			if (await readInUse(tx, place, sessionId)) return "in use" as const;
+			// An index made since the check above needs opening first: this batch waits for it.
+			if (place.searchIndex === undefined && (await tableExists(tx, place.searchState))) return "index" as const;
+			return await trimBatch(tx, place, sessionId, afterSeq, cutoffMs, true, only, undefined, expected);
+		});
+		if (done === "in use") return { results, bytesFreed, inUse: true };
+		if (done === "index") continue;
 		results += done.results;
 		bytesFreed += done.bytesFreed;
+		if (done.revision !== undefined) expected = done.revision;
 		if (done.throughSeq === undefined) return { results, bytesFreed, inUse: false };
 		afterSeq = done.throughSeq;
 	}
+}
+
+/** Opens the store's history search index, if it has one now and the step hasn't opened it yet. */
+async function openSearchIndexIfMade(database: SqliteDatabase, place: TrimPlace): Promise<void> {
+	if (place.searchIndex !== undefined || !(await tableExists(database, place.searchState))) return;
+	place.searchIndex = await SqlSessionSearchIndex.open(database, place.tables, place.prefix);
 }
 
 /** The bytes `stored` takes in the entries and entry chunks tables. */
@@ -205,14 +244,20 @@ async function trimBatch(
 	write: boolean,
 	only: { readonly revision: string; readonly seqs: ReadonlySet<number> } | undefined,
 	counted: { revision: string; readonly seqs: Set<number> } | undefined,
-): Promise<{ readonly results: number; readonly bytesFreed: number; readonly throughSeq?: number }> {
+	expected?: string,
+): Promise<{
+	readonly results: number;
+	readonly bytesFreed: number;
+	readonly throughSeq?: number;
+	readonly revision?: string;
+}> {
 	const { tables, dialect } = place;
-	// A trim someone agreed to after a preview reaches only a session that hasn't changed since: a rewrite may have put
-	// other entries at the seqs the preview counted.
+	// A trim someone agreed to after a preview reaches only a session that hasn't changed since but by this trim: a
+	// rewrite may have put other entries at the seqs the preview counted.
 	const revision = (
 		await tx.get<SqliteRow & { revision: string }>(`SELECT revision FROM ${tables.sessions} WHERE id = ?`, sessionId)
 	)?.revision;
-	if (revision === undefined || (only !== undefined && revision !== only.revision))
+	if (revision === undefined || (expected !== undefined && revision !== expected))
 		return { results: 0, bytesFreed: 0 };
 	if (counted !== undefined) counted.revision = revision;
 	// An inline entry that can't hold a text long enough to trim, or isn't a tool result, is never read: its UTF-8 bytes
@@ -255,25 +300,34 @@ async function trimBatch(
 		counted?.seqs.add(seq);
 		if (write) await writeEntry(tx, tables, sessionId, seq, stored);
 	}
-	// The index no longer matches the trimmed entries: it would miss the note's text. The index of the session, and of
-	// every fork that reads its entries, goes in the same transaction, so searches read those sessions until the
-	// catch-up indexes them again, and find what they now hold.
-	if (write && results > 0 && place.searchIndex !== undefined) {
-		const readers = place.forks
-			? await tx.all<SqliteRow & { session_id: string }>(
-					`SELECT DISTINCT session_id FROM ${tables.forkSegments} WHERE source_id = ? AND session_id <> ?`,
-					sessionId,
-					sessionId,
-				)
-			: [];
-		for (const id of [sessionId, ...readers.map((row) => row.session_id)]) {
-			await place.searchIndex.forget(tx, id);
-			// A new revision, as any write of the session gives it: an indexer that read the session before this trim
-			// names the old one when it writes, and is refused, so it can't write the text from before the trim.
-			await tx.run(`UPDATE ${tables.sessions} SET revision = lower(hex(randomblob(16))) WHERE id = ?`, id);
-		}
+	if (!write || results === 0)
+		return { results, bytesFreed, ...(full && throughSeq !== undefined ? { throughSeq } : {}) };
+	// The trimmed text is new text. The session, and every fork that reads its entries, gets a new revision, as any
+	// write gives it: an indexer that read their entries before this trim names the old revision when it writes, and is
+	// refused. Their history search index goes too, in the same transaction, so searches read them until the catch-up
+	// indexes them again, and find what they now hold.
+	const readers = place.forks
+		? await tx.all<SqliteRow & { session_id: string }>(
+				`SELECT DISTINCT session_id FROM ${tables.forkSegments} WHERE source_id = ? AND session_id <> ?`,
+				sessionId,
+				sessionId,
+			)
+		: [];
+	const written = newRevision();
+	for (const id of [sessionId, ...readers.map((row) => row.session_id)]) {
+		await place.searchIndex?.forget(tx, id);
+		await tx.run(
+			`UPDATE ${tables.sessions} SET revision = ? WHERE id = ?`,
+			id === sessionId ? written : newRevision(),
+			id,
+		);
 	}
-	return { results, bytesFreed, ...(full && throughSeq !== undefined ? { throughSeq } : {}) };
+	return {
+		results,
+		bytesFreed,
+		revision: written,
+		...(full && throughSeq !== undefined ? { throughSeq } : {}),
+	};
 }
 
 /** Session `sessionId`'s entry `seq`, from its row or, with `chunks`, from its chunks. */
