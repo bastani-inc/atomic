@@ -575,7 +575,8 @@ export function unconfirmedWorktreeError(
 				? `${refused} To keep any changes, send ${fork} first, which saves them on a new chain`
 				: `${refused} It last saved to other snapshot storage than this session uses, where a fork from this session may not find its base. ` +
 					`To keep any changes, first send \`set_snapshots\` with \`"storage": ${worktreeStorageShown ? JSON.stringify(worktreeStorage) : '"WORKTREE_STORAGE_URL"'}\` ` +
-					`${worktreeStorageShown ? "" : "(the storage the worktree last saved to) "}and the credential and base storage it saved with, ` +
+					`${worktreeStorageShown ? "" : "(the storage the worktree last saved to) "}and, if it needs one, its \`credential\` ` +
+					`(a base kept in other storage is set with \`snapshots.baseStorage\` in the environment, the settings or the SDK), ` +
 					`then send ${fork}, which saves them on a new chain there, and check that it saved`;
 		// RPC takes no force. Without the very snapshot to name, no shell command is given: one built from the shell's own
 		// settings could reach another snapshot.
