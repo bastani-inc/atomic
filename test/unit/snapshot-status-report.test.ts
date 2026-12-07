@@ -9,7 +9,7 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, parse, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../../packages/coding-agent/src/config.js";
@@ -40,19 +40,21 @@ import {
 	writeImageBlock,
 } from "../helpers/snapshot-image-fixtures.js";
 
-/** A folder whose file system answers a check for write access as a read-only file system does. */
-const readOnly = vi.hoisted(() => ({ folder: undefined as string | undefined }));
+/**
+ * What the file system answers differently in a test: a folder whose write check answers as a read-only file system
+ * does, and folders that can't be looked at.
+ */
+const fsFaults = vi.hoisted(() => ({
+	readOnlyFolder: undefined as string | undefined,
+	unreadable: undefined as ((path: string) => boolean) | undefined,
+}));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>();
 	return {
 		...actual,
 		access: (async (path: Parameters<typeof actual.access>[0], mode?: number) => {
-			if (
-				readOnly.folder !== undefined &&
-				resolve(String(path)) === readOnly.folder &&
-				mode === actual.constants.W_OK
-			) {
+			if (resolve(String(path)) === fsFaults.readOnlyFolder && mode === actual.constants.W_OK) {
 				throw Object.assign(new Error(`EROFS: read-only file system, access '${String(path)}'`), {
 					code: "EROFS",
 					path: String(path),
@@ -60,11 +62,24 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 			}
 			return actual.access(path, mode);
 		}) as typeof actual.access,
+		stat: (async (path: Parameters<typeof actual.stat>[0], ...rest: unknown[]) => {
+			if (fsFaults.unreadable?.(resolve(String(path)))) {
+				// Failing only after a real look at the disk, as an I/O error does, so a caller that keeps asking still lets
+				// timers run.
+				await actual.stat(path).catch(() => undefined);
+				throw Object.assign(new Error(`EIO: i/o error, stat '${String(path)}'`), {
+					code: "EIO",
+					path: String(path),
+				});
+			}
+			return (actual.stat as (...args: unknown[]) => unknown)(path, ...rest);
+		}) as typeof actual.stat,
 	};
 });
 
 afterEach(() => {
-	readOnly.folder = undefined;
+	fsFaults.readOnlyFolder = undefined;
+	fsFaults.unreadable = undefined;
 	setCliSnapshotFlags(undefined);
 	vi.unstubAllEnvs();
 	removeSnapshotSandboxes();
@@ -166,7 +181,7 @@ describe("the status report", () => {
 		const sandbox = createSnapshotSandbox("atomic-status-");
 		const folder = resolve(sandbox.root, "read-only");
 		mkdirSync(folder);
-		readOnly.folder = folder;
+		fsFaults.readOnlyFolder = folder;
 		const report = await snapshotStatus({
 			cwd: sandbox.mount("a"),
 			agentDir: sandbox.agentDir,
@@ -180,6 +195,25 @@ describe("the status report", () => {
 				"folder you own: for snapshot storage set snapshots.storage (for example `atomic snapshots on --storage " +
 				"file://$HOME/atomic-snapshots`), and for worktree images set snapshots.imageDir.",
 		});
+	});
+
+	test("stops at the root when no folder on the way up to the storage folder can be looked at", async () => {
+		const sandbox = createSnapshotSandbox("atomic-status-");
+		const storage = resolve(sandbox.root, "unreadable", "atomic-store");
+		const root = parse(storage).root;
+		fsFaults.unreadable = (path) => path === root || storage === path || storage.startsWith(`${path}${sep}`);
+		fsFaults.readOnlyFolder = root;
+		const report = await snapshotStatus({
+			cwd: sandbox.mount("a"),
+			agentDir: sandbox.agentDir,
+			env: {},
+			snapshots: { on: true, storage: pathToFileURL(storage).toString() },
+		});
+		assert.equal(report.configError?.code, "access-denied");
+		assert.ok(
+			report.configError?.message.startsWith(`Atomic can't write to ${root}: the file system is read-only.`),
+			report.configError?.message,
+		);
 	});
 
 	test.skipIf(process.platform !== "win32")(
