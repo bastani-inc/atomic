@@ -4,8 +4,8 @@ import "./bounded-stderr-install.js";
 // MUST stay second: it announces the broker's pid before the rest of the module graph loads (see start-announcement.ts).
 import "./announce-on-import.js";
 import net from "net";
-import { chmodSync, existsSync, writeFileSync, unlinkSync, mkdirSync, readFileSync, rmSync } from "fs";
-import { access, writeFile } from "fs/promises";
+import { chmodSync, existsSync, writeFileSync, unlinkSync, mkdirSync, readFileSync, renameSync, rmSync } from "fs";
+import { access, rm, writeFile } from "fs/promises";
 import { hostname } from "os";
 import { dirname } from "path";
 import { createHash, randomUUID } from "crypto";
@@ -2700,9 +2700,19 @@ class IntercomBroker {
   private async retireEndedQueueStore(): Promise<void> {
     // A directory removed while this broker ran held nothing to retire, and one created since is another broker's.
     if (!this.holdsIntercomDirectory()) return;
+    const marker = this.endedQueueRetiredMarker();
+    // Written off the broker's thread under a name no broker reads, then put in place on it only while the directory is
+    // still this broker's: a directory replaced during the write never gets a marker that would drop its store.
+    const staged = `${marker}.${process.pid}.${randomUUID()}.staged`;
     try {
-      await writeFile(this.endedQueueRetiredMarker(), "retired\n", { mode: 0o600 });
+      await writeFile(staged, "retired\n", { mode: 0o600, flag: "wx" });
+      if (!this.holdsIntercomDirectory()) {
+        await rm(staged, { force: true }).catch(() => {});
+        return;
+      }
+      renameSync(staged, marker);
     } catch (error) {
+      await rm(staged, { force: true }).catch(() => {});
       console.error(
         `Intercom broker could not mark its store of messages for subagents that ended as retired: ${error instanceof Error ? error.message : String(error)}`,
       );
