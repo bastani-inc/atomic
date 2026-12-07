@@ -3499,8 +3499,9 @@ async function windowsNothingMountedAt(mountPoint: string): Promise<boolean> {
 	const name = basename(folder).toLowerCase();
 	const matching = entries.filter((entry) => entry.name.toLowerCase() === name);
 	if (matching.length === 0) {
-		// Missing for certain, or listed under another name (a short 8.3 name), which only the folder itself can tell.
-		return await stat(folder).then(
+		// Missing for certain, or listed under another name (a short 8.3 name): the entry itself tells, without following
+		// a reparse point on it, whose target may be gone while the entry is there.
+		return await lstat(folder).then(
 			() => false,
 			(error: NodeJS.ErrnoException) => error.code === "ENOENT",
 		);
