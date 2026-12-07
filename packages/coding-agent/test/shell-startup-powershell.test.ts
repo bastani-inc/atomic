@@ -320,6 +320,33 @@ describe.runIf(editions.length > 0).each(suites)("PowerShell replay (%s)", (shel
 
 		assert.equal(result.output, "works runs\n2\n3\n11\n12\n0\n");
 	});
+
+	test("what the profile removed is removed, and a built-in alias it changed runs the new command", async () => {
+		const definitions: ShellDefinitions = {
+			family: "powershell",
+			options: [],
+			disabledBuiltins: [],
+			functions: [{ name: "works", definition: "'works runs'" }],
+			aliases: [{ name: "sl", value: "works" }],
+			globalAliases: [],
+			suffixAliases: [],
+			functionPath: [],
+			completionFunctions: [],
+			removedAliases: ["gci"],
+			removedFunctions: ["Clear-Host"],
+		};
+		mkdirSync(sessionTemp);
+		const replayFile = join(sessionTemp, "replay.ps1");
+		writeFileSync(replayFile, renderPowerShellReplay(definitions, { isolate: false }));
+
+		const result = run(
+			shell,
+			"@(Get-Alias gci -ErrorAction Ignore).Count; @(Get-Command Clear-Host -ErrorAction Ignore).Count; sl; $Error.Count",
+			{ replayFile, definitions },
+		);
+
+		assert.equal(result.output, "0\n0\nworks runs\n0\n");
+	});
 });
 
 describe.runIf(windows && canWriteProfiles)("PowerShell profile through a session", () => {

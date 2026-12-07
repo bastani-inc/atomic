@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "vitest";
@@ -100,6 +100,58 @@ async function loaded(): Promise<{ files: ShellStartupFiles; setup: CommandShell
 
 describe.runIf(zsh !== undefined)("zsh startup files, bash commands", () => {
 	// Programs named so no system has them: macOS's login zsh puts /usr/bin ahead of the test's PATH directory.
+	test("closing the session deletes every file the load wrote, whichever shell runs commands", async () => {
+		zshrc("alias hi='echo hi'\n");
+		for (const shellPath of [undefined, zsh]) {
+			const files = startupFiles();
+			assert.ok((await files.prepare("bash", shellPath))?.notice === undefined);
+
+			await files.dispose();
+
+			assert.deepEqual(readdirSync(sessionTemp), [], `shellPath ${shellPath}`);
+		}
+	});
+
+	test("an alias that would prompt, or any alias when ~/.zshrc turns aliases off, isn't carried to bash commands", async () => {
+		writeFileSync(join(home, "scratch"), "");
+		zshrc("alias rm='rm -i'\nalias hi='echo hi'\n");
+		const prompting = await loaded();
+
+		assert.equal(runInBash(prompting.setup, "rm scratch && [ ! -e scratch ] && hi").output, "hi\n");
+		await prompting.files.dispose();
+		zshrc("alias hi='echo hi'\nzf() { echo zf ran; }\nunsetopt aliases\n");
+		const off = await loaded();
+
+		assert.equal(runInBash(off.setup, "type hi >/dev/null 2>&1 || zf").output, "zf ran\n");
+		await off.files.dispose();
+	});
+
+	test("variables ~/.zshrc exports or unsets reach bash commands as they would a zsh one", async () => {
+		zshrc("export FROM_ZSHRC=yes\nunset DROPPED_BY_ZSHRC\n");
+		const started = () => ({ ...environment(), DROPPED_BY_ZSHRC: "1" });
+		const files = new ShellStartupFiles({
+			enabled: () => true,
+			tempDir: () => sessionTemp,
+			cwd: () => home,
+			env: async () => started(),
+		});
+		try {
+			const setup = await files.prepare("bash", undefined);
+			const env = started();
+			setup?.applyEnvironment(env);
+
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: bash's own parameter expansion, run by bash
+			const result = spawnSync("/bin/bash", ["-c", 'echo "$FROM_ZSHRC ${DROPPED_BY_ZSHRC-unset}"'], {
+				env,
+				encoding: "utf8",
+			});
+
+			assert.equal(result.stdout, "yes unset\n");
+		} finally {
+			await files.dispose();
+		}
+	});
+
 	test("the python heredoc runs through an alias in ~/.zshrc", async () => {
 		executable(join(bin, "test-python3"), '#!/bin/sh\necho "python3 read:"; cat\n');
 		zshrc("alias python=test-python3\n");
@@ -244,6 +296,93 @@ describe.runIf(zsh !== undefined)("zsh startup files, bash commands", () => {
 		assert.match(suffixLines[0] ?? "", /run `viewer notes\.txt` instead\.$/);
 		assert.match(global[0] ?? "", /^`LINES` is a zsh global alias/);
 		assert.doesNotMatch(launched.join("\n"), /alias/);
+		await files.dispose();
+	});
+});
+
+describe.runIf(zsh !== undefined)("zsh startup files, commands run by zsh (`shellPath` set to zsh)", () => {
+	/** Run `command` the way the bash tool does with a zsh `shellPath`: `zsh -c`, the setup's prefix on its own line. */
+	function runInZshTool(setup: CommandShellSetup | undefined, command: string, base = environment()) {
+		const env = { ...base };
+		setup?.applyEnvironment(env);
+		const script = setup?.prefix === undefined ? command : `${setup.prefix}\n${command}`;
+		const result = spawnSync(zsh!, ["-c", script], {
+			env,
+			cwd: home,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		return { output: `${result.stdout}${result.stderr}`, status: result.status };
+	}
+
+	function startupFilesWith(env: NodeJS.ProcessEnv): ShellStartupFiles {
+		return new ShellStartupFiles({
+			enabled: () => true,
+			tempDir: () => sessionTemp,
+			cwd: () => home,
+			env: async () => env,
+		});
+	}
+
+	test("aliases, global aliases, functions and PATH from ~/.zshrc work, and the user's .zshenv runs once", async () => {
+		mkdirSync(join(home, "zbin"));
+		executable(join(home, "zbin", "test-zt"), "#!/bin/sh\necho zt ran\n");
+		writeFileSync(join(home, ".zshenv"), "export FROM_ZSHENV=yes\necho run >> ~/zshenv-runs\n");
+		zshrc("alias hi='echo hi'\nalias -g UP='| tr a-z A-Z'\ngreet() { echo \"greet $1\"; }\npath=(~/zbin $path)\n");
+		const files = startupFiles();
+		const setup = await files.prepare("bash", zsh);
+		rmSync(join(home, "zshenv-runs"), { force: true });
+
+		const result = runInZshTool(
+			setup,
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: zsh's own parameter expansion, run by zsh
+			'hi; greet x; echo abc UP; test-zt; echo "$FROM_ZSHENV ${ZDOTDIR-unset} $(( $(wc -l < ~/zshenv-runs) ))"',
+		);
+
+		assert.equal(result.output, "hi\ngreet x\nABC\nzt ran\nyes unset 1\n");
+		await files.dispose();
+	});
+
+	test("the user's own ZDOTDIR is where zsh reads from, and commands see it", async () => {
+		const zdotdir = join(home, "zdot");
+		mkdirSync(zdotdir);
+		writeFileSync(join(zdotdir, ".zshenv"), "export FROM_ZSHENV=zdot\n");
+		writeFileSync(join(zdotdir, ".zshrc"), "alias hi='echo hi from zdot'\n");
+		const env = { ...environment(), ZDOTDIR: zdotdir };
+		const files = startupFilesWith(env);
+		const setup = await files.prepare("bash", zsh);
+
+		const result = runInZshTool(setup, 'hi; echo "$FROM_ZSHENV $ZDOTDIR"', env);
+
+		assert.equal(result.output, `hi from zdot\nzdot ${zdotdir}\n`);
+		await files.dispose();
+	});
+
+	test("~/.zshrc applies when the login shell is bash", async () => {
+		process.env.SHELL = "/bin/bash";
+		writeFileSync(join(home, ".bashrc"), "alias hi='echo hi from bashrc'\n");
+		zshrc("alias hi='echo hi from zshrc'\n");
+		const files = startupFiles();
+		const setup = await files.prepare("bash", zsh);
+
+		assert.equal(runInZshTool(setup, "hi").output, "hi from zshrc\n");
+		await files.dispose();
+	});
+
+	test("what ~/.zshrc removed or turned off stays so, and an alias that would prompt is left out", async () => {
+		writeFileSync(join(home, ".zshenv"), "alias gone='echo still here'\nalias -s old=cat\n");
+		zshrc("unalias gone\nunalias -s old\nunsetopt nomatch\nalias rm='rm -i'\nalias -s txt=cat\n");
+		writeFileSync(join(home, "notes.txt"), "notes\n");
+		writeFileSync(join(home, "scratch"), "");
+		const files = startupFiles();
+		const setup = await files.prepare("bash", zsh);
+
+		const result = runInZshTool(
+			setup,
+			"(( $+aliases[gone] + $+saliases[old] )) && echo kept; echo *.none; rm scratch && [[ ! -e scratch ]] && echo removed; notes.txt",
+		);
+
+		assert.equal(result.output, "*.none\nremoved\nnotes\n");
 		await files.dispose();
 	});
 });
