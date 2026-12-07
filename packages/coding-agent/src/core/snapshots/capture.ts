@@ -3572,6 +3572,10 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// MAX_STACK_BYTES_PER_FULL_DIFF times a full diff's bytes or more than snapshots.maxDiffBytes (see the bounds
 		// below for where extent maps can't measure).
 		const headLayers = headManifest ? manifestLayers(headManifest) : [];
+		const retryableIoFallback = (error: unknown): undefined => {
+			if (isSnapshotError(error) && error.code === "io" && error.retryable) return undefined;
+			throw error;
+		};
 		let canStack =
 			options.full !== true &&
 			keptCheckpoints &&
@@ -3579,14 +3583,16 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			headManifest !== undefined &&
 			headManifest.base.rawSha256 === baseRef.rawSha256 &&
 			headLayers.length < MAX_STACK_LAYERS_WRITTEN &&
-			(await keptStackParent(stateDir, headCheckpoint, imagePath)) !== undefined;
+			(await keptStackParent(stateDir, headCheckpoint, imagePath).catch(retryableIoFallback)) !== undefined;
 		// The layers under the head stay stored while it is kept (a collection marks its manifest whole), but something
 		// outside Atomic can delete one. Once per grace period a stacked save checks that every chunk of them is still
 		// there, and when one isn't, stores one diff against the base instead of a layer on a stack that can't be
 		// restored. A check that can't reach storage fails the save.
 		let lowerLayersCheckedAt: string | undefined;
 		if (canStack && headCheckpoint !== undefined) {
-			const checkedAt = await keptLowerLayersCheckedAt(stateDir, headCheckpoint, imagePath);
+			const checkedAt = await keptLowerLayersCheckedAt(stateDir, headCheckpoint, imagePath).catch(
+				retryableIoFallback,
+			);
 			const age = checkedAt === undefined ? undefined : Date.now() - checkedAt.getTime();
 			if (age !== undefined && age >= 0 && age < DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) {
 				lowerLayersCheckedAt = checkedAt!.toISOString();
