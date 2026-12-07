@@ -20,14 +20,11 @@ const PROTOCOL_ERROR_CODES = new Set([
 
 export class OAuthError extends Error {
 	readonly code: string;
-	/**
-	 * The code the server sent, when it is one the OAuth specifications define; `undefined` otherwise. Decisions
-	 * read this: `code` is redacted for display, and a configured secret that overlaps a code changes it there.
-	 */
-	readonly protocolCode: string | undefined;
 	readonly errorUri: string | undefined;
 	/** HTTP status of the response that reported the error. */
 	readonly status: number | undefined;
+	/** Private so that logging or serializing the error shows only the redacted `code`. */
+	readonly #protocolCode: string | undefined;
 
 	/** `sentCode` is the code exactly as the server sent it, before redaction; it defaults to `code`. */
 	constructor(code: string, message: string, errorUri?: string, status?: number, sentCode = code) {
@@ -36,9 +33,17 @@ export class OAuthError extends Error {
 		super(safeMessage);
 		this.name = "OAuthError";
 		this.code = safeCode;
-		this.protocolCode = PROTOCOL_ERROR_CODES.has(sentCode) ? sentCode : undefined;
+		this.#protocolCode = PROTOCOL_ERROR_CODES.has(sentCode) ? sentCode : undefined;
 		this.errorUri = errorUri === undefined ? undefined : redactUrlForDisplay(errorUri);
 		this.status = status;
+	}
+
+	/**
+	 * Whether the server sent exactly one of `codes`, each one the OAuth specifications define. Decisions use this:
+	 * `code` is redacted for display, and a configured secret that overlaps a code changes it there.
+	 */
+	isProtocolCode(...codes: string[]): boolean {
+		return this.#protocolCode !== undefined && codes.includes(this.#protocolCode);
 	}
 }
 

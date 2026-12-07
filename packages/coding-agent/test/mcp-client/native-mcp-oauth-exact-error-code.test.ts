@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { inspect } from "node:util";
 import { afterEach, describe, it } from "vitest";
 import { FileAuthStorageBackend } from "../../src/core/auth-storage.ts";
 import { runMcpCommand } from "../../src/extensions/mcp/cli.ts";
+import { OAuthError, OAuthTemporarilyUnavailableError } from "../../src/extensions/mcp/client/oauth/errors.ts";
 import { McpOAuthCredentialStore } from "../../src/extensions/mcp/oauth.ts";
 import { closeServers } from "./helpers.js";
 import { startOAuthMcpServer } from "./native-oauth-server.js";
@@ -75,5 +77,18 @@ describe("OAuth decisions read the exact error code, not its redacted display (#
 		const result = await run(["logout", "issues"]);
 		assert.match(result.stderr, /revoked its refresh token/);
 		assert.doesNotMatch(result.stderr, /didn't revoke/);
+	});
+
+	it("keeps the exact code out of the error's logged and serialized forms (#7504)", () => {
+		const error = new OAuthError("invalid_[redacted]", "invalid_[redacted]", undefined, 400, "invalid_grant");
+		assert.equal(error.isProtocolCode("invalid_grant"), true);
+		const shown = [
+			JSON.stringify(error),
+			JSON.stringify({ ...error }),
+			inspect(error, { showHidden: true, depth: 5 }),
+			inspect(new OAuthTemporarilyUnavailableError(error), { showHidden: true, depth: 5 }),
+			JSON.stringify(structuredClone(error)),
+		];
+		for (const text of shown) assert.ok(!text.includes("invalid_grant"), text);
 	});
 });
