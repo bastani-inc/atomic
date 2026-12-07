@@ -165,23 +165,22 @@ describe("history searches the process runs at once", () => {
 		);
 	});
 
-	it("ends a search that gets no place within its time limit as a search out of time, without a place", async () => {
+	it("ends a search that gets no place within its time limit as one past its limit, without running it", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
 		try {
 			const { started, call } = harness();
 			const places = historySearchPlaces();
 			for (let index = 0; index < places; index++) await call(`stuck${index}`);
-			await call("starved");
+			const starved = await call("starved");
 			await vi.advanceTimersByTimeAsync(BACKGROUND_HISTORY_TIME_MS - 1_000);
-			assert.ok(!started.some((each) => each.name === "starved"), "it waits while its time lasts");
-			await vi.advanceTimersByTimeAsync(1_000);
-			const starved = started.find((each) => each.name === "starved");
-			assert.ok(starved, "it ended its wait when its time ran out");
-			assert.ok(starved.limitLeftMs <= 0, `it had ${starved.limitLeftMs} ms left, so it reads nothing`);
-			starved.finish();
-			// It took no place: the next search still waits for one.
 			await call("later");
-			await vi.advanceTimersByTimeAsync(20);
+			await vi.advanceTimersByTimeAsync(1_000);
+			assert.match(
+				JSON.stringify((await starved.wait()).content),
+				/still running 120 seconds after it started, past its time limit/,
+			);
+			assert.ok(!started.some((each) => each.name === "starved"), "it never ran: nothing was searched for it");
+			// It took no place: the next search still waits for one.
 			assert.ok(!started.some((each) => each.name === "later"), "every place is still taken");
 			for (const each of started) each.finish();
 			await vi.advanceTimersByTimeAsync(100);
@@ -190,6 +189,19 @@ describe("history searches the process runs at once", () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+
+	it("doesn't count searches that fail toward how many run at once", async () => {
+		const { started, call } = harness();
+		const places = historySearchPlaces();
+		for (let round = 0; round < 4; round++) {
+			const from = started.length;
+			for (let index = 0; index < places; index++) await call(`fail${round}-${index}`);
+			await settle();
+			for (const each of started.slice(from)) each.finish(new Error("the store failed"));
+			await settle();
+		}
+		assert.equal(historySearchPlaces(), places);
 	});
 
 	it("frees the place of a search that doesn't end once it is stopped", async () => {
@@ -306,14 +318,18 @@ describe("history searches the process runs at once", () => {
 		const places = historySearchPlaces();
 		for (let index = 0; index < places; index++) await call(`s${index}`);
 		let ran = false;
+		let leftMs = Number.POSITIVE_INFINITY;
+		const asked = performance.now();
 		const direct = runAsHistorySearch(undefined, 60_000, async () => {
 			ran = true;
+			leftMs = (historyTaskDeadline.getStore() ?? Number.POSITIVE_INFINITY) - asked;
 		});
 		await settle();
 		assert.equal(ran, false);
 		started[0]!.finish();
 		await direct;
 		assert.equal(ran, true);
+		assert.ok(leftMs <= 60_050, `its limit ran from its call: ${leftMs} ms after it`);
 		for (const each of started.slice(1)) each.finish();
 		await settle();
 	});
@@ -383,6 +399,28 @@ describe("history searches the process runs at once", () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+
+	it("reads nothing for a URL its call reaches after its time ran out, not even which store holds it", async () => {
+		let asked = 0;
+		const router = createHistoryRouter({
+			cwd: tmpdir(),
+			sessionStore: () => {
+				asked++;
+				throw new Error("the store isn't there");
+			},
+		});
+		const out = await historyTaskDeadline.run(performance.now() - 1, () =>
+			router.search!("history://sessions", {
+				pattern: "needle",
+				ignoreCase: false,
+				literal: false,
+				contextBefore: 0,
+				contextAfter: 0,
+			}),
+		);
+		assert.match(out ?? "", /the time budget ran out before this search started; continue with history:\/\/sessions/);
+		assert.equal(asked, 0, "no store was asked for");
 	});
 
 	it("lets reads start while every search place is taken", async () => {

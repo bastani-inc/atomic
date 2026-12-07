@@ -10,7 +10,7 @@ import {
 } from "../tasks/completion.js";
 import type { WaitPolicy } from "../tasks/contracts.js";
 import { runAsHistorySearch } from "./history-admission.js";
-import { historyTaskDeadline } from "./history-session.js";
+import { DEFAULT_HISTORY_BUDGET, historyTaskDeadline } from "./history-session.js";
 import {
 	formatTaskId,
 	isHistoryTaskId,
@@ -197,7 +197,7 @@ function completionMessage(task: HistoryTask, outcome: Outcome): HistoryTaskComp
 /**
  * Runs `call` once the process admits it: a search waits for its place among the searches the process runs at once
  * (`runAsHistorySearch`), a read starts at once. Its {@link BACKGROUND_HISTORY_TIME_MS} start now, so time spent waiting
- * for a place counts against them, and a search that gets no place in that time stops as one out of time.
+ * for a place counts against them, and a search that gets no place in that time stops as one past its time limit.
  */
 function runAdmitted<R extends ToolResult>(call: HistoryTaskCall<R>, signal: AbortSignal): Promise<R> {
 	const deadline = performance.now() + BACKGROUND_HISTORY_TIME_MS;
@@ -236,7 +236,7 @@ export class HistoryTaskRegistry {
 	async run<R extends ToolResult>(call: HistoryTaskCall<R>): Promise<R | AgentToolResult<HistoryTaskDetails>> {
 		if (this.closed)
 			return call.kind === "search"
-				? runAsHistorySearch(call.signal, BACKGROUND_HISTORY_TIME_MS, () => call.run(call.signal))
+				? runAsHistorySearch(call.signal, DEFAULT_HISTORY_BUDGET.timeMs, () => call.run(call.signal))
 				: call.run(call.signal);
 		if (this.running.size + this.observing >= MAX_ACTIVE_HISTORY_TASKS) throw new Error(HISTORY_TASK_LIMIT_MESSAGE);
 		call.signal?.throwIfAborted();

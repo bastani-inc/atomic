@@ -24,10 +24,14 @@ describe("how many history searches a process runs at once", () => {
 		);
 	});
 
-	it("doesn't grow while at most half its places are taken", () => {
-		const limit = new HistorySearchLimit();
-		for (let search = 0; search < 300; search++) limit.record(1_000, HISTORY_SEARCHES_AT_ONCE / 2 - 1);
-		assert.equal(limit.places, HISTORY_SEARCHES_AT_ONCE);
+	it("doesn't grow while at most half its places are taken, at the usual time or a little slower", () => {
+		const usual = new HistorySearchLimit();
+		for (let search = 0; search < 300; search++) usual.record(1_000, HISTORY_SEARCHES_AT_ONCE / 2);
+		assert.equal(usual.places, HISTORY_SEARCHES_AT_ONCE);
+		const slower = new HistorySearchLimit();
+		for (let search = 0; search < 50; search++) slower.record(1_000, 1);
+		for (let search = 0; search < 50; search++) slower.record(1_800, 1);
+		assert.equal(slower.places, HISTORY_SEARCHES_AT_ONCE, "one search running, each 1.8 times its usual time");
 	});
 
 	it("shrinks, down to 4 and no further, while searches take ten times as long as they usually do", () => {

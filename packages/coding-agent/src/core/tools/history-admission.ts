@@ -42,16 +42,19 @@ export class HistorySearchLimit {
 		return Math.floor(this.value);
 	}
 
-	/** Takes in a search that held its place for `ms`, as it gave the place back with `running` searches running. */
+	/**
+	 * Takes in a search that held its place for `ms` and ended with its result, or ran past its time limit, as it gave the
+	 * place back with `running` searches running.
+	 */
 	record(ms: number, running: number): void {
 		const sample = Math.max(1, ms);
 		this.recentMs = this.recentMs === undefined ? sample : this.recentMs + RECENT_WEIGHT * (sample - this.recentMs);
 		this.usualMs = this.usualMs === undefined ? sample : this.usualMs + USUAL_WEIGHT * (sample - this.usualMs);
 		if (this.usualMs > 2 * this.recentMs) this.usualMs *= 0.95;
 		const gradient = Math.min(1, Math.max(0.5, (TOLERANCE * this.usualMs) / this.recentMs));
+		let next = this.value * gradient + Math.sqrt(this.value);
 		// With at most half its places taken, the limit isn't what searches wait for: it doesn't grow.
-		if (gradient >= 1 && running <= this.value / 2) return;
-		const next = this.value * gradient + Math.sqrt(this.value);
+		if (running <= this.value / 2) next = Math.min(next, this.value);
 		this.value = Math.min(
 			HISTORY_SEARCHES_AT_MOST,
 			Math.max(HISTORY_SEARCHES_AT_LEAST, this.value + SMOOTHING * (next - this.value)),
@@ -155,15 +158,17 @@ export class HistorySearchOverdueError extends Error {
 
 /**
  * Runs `run` as a history search whose time limit, `limitMs`, runs from now: it waits for a place among the searches
- * the process runs at once ({@link admitHistorySearch}), and that wait counts toward its limit. A search that gets no
- * place before its limit runs out runs without one, with no time left (`historyTaskDeadline`), so it reads nothing and
- * reports that its time ran out, as any search out of time does. A search that gets its place gives it back when it
- * ends, however it ends. It also gives it back as soon as `signal` aborts, or {@link HOLD_PAST_LIMIT_MS} past its limit,
- * whether or not it has ended then, while fewer such searches are still ending than the process lets run at once: a
- * search stuck waiting on a store that stopped answering then holds up no search behind it. Such a search ends for its
- * caller then, with `signal`'s reason or a {@link HistorySearchOverdueError}, and what it finds later is dropped; it
- * counts among the searches still ending until it really ends. A search stopped as its place came, before it could
- * start, doesn't start. How long each search held its place sets how many run at once ({@link HistorySearchLimit}).
+ * the process runs at once ({@link admitHistorySearch}), and that wait counts toward its limit. Once it has its place,
+ * `run` runs with what is left of the limit (`historyTaskDeadline`). A search that gets no place before its limit runs
+ * out doesn't run: it ends at once with a {@link HistorySearchOverdueError}, as a search still running past its limit
+ * does. A search that gets its place gives it back when it ends, however it ends. It also gives it back as soon as
+ * `signal` aborts, or {@link HOLD_PAST_LIMIT_MS} past its limit, whether or not it has ended then, while fewer such
+ * searches are still ending than the process lets run at once: a search stuck waiting on a store that stopped
+ * answering then holds up no search behind it. Such a search ends for its caller then, with `signal`'s reason or a
+ * {@link HistorySearchOverdueError}, and what it finds later is dropped; it counts among the searches still ending
+ * until it really ends. A search stopped as its place came, before it could start, doesn't start. How long each search
+ * that ended with its result, or ran past its limit, held its place sets how many run at once
+ * ({@link HistorySearchLimit}).
  */
 export async function runAsHistorySearch<T>(
 	signal: AbortSignal | undefined,
@@ -173,7 +178,7 @@ export async function runAsHistorySearch<T>(
 	const stop = signal ?? new AbortController().signal;
 	const asked = performance.now();
 	const release = await admitHistorySearch(stop, limitMs);
-	if (release === undefined) return await historyTaskDeadline.run(asked + limitMs, run);
+	if (release === undefined) throw new HistorySearchOverdueError(limitMs);
 	const admitted = performance.now();
 	const holdMs = limitMs + HOLD_PAST_LIMIT_MS;
 	return await new Promise<T>((resolve, reject) => {
@@ -195,14 +200,16 @@ export async function runAsHistorySearch<T>(
 		);
 		const ran = (async () => {
 			stop.throwIfAborted();
-			return await run();
+			return await historyTaskDeadline.run(asked + limitMs, run);
 		})();
 		// A search that already ended for its caller drops what it finds; otherwise its result or failure is the caller's.
-		ran.then(resolve, reject).finally(() => {
+		ran.then((value) => {
+			if (!endingEarly && !stop.aborted) limit.record(performance.now() - admitted, running);
+			resolve(value);
+		}, reject).finally(() => {
 			overdue.clear();
 			stop.removeEventListener("abort", onAbort);
 			if (endingEarly) ending--;
-			else if (!stop.aborted) limit.record(performance.now() - admitted, running);
 			release();
 		});
 	});
