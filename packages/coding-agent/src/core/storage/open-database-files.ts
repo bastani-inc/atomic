@@ -1,19 +1,19 @@
-import { stat } from "node:fs/promises";
+import { readdir, stat } from "node:fs/promises";
 import { resolvePhysicalPathAsync } from "../../utils/physical-path.ts";
 
 /**
- * One connection's hold on its database file, with the identities of the files that carry its locks, read while it
- * holds them: a rename or replacement of their paths changes neither the files SQLite holds open nor what is recorded.
+ * One connection's hold on its database file, with the identities of the two files that carry its locks: the database
+ * file, which SQLite opens with the connection, and its `-shm`, which SQLite opens at the connection's first read in
+ * WAL mode. Each is looked up by its path, and kept only once this process holds the file found there open, so a file
+ * put at the path in its place is never taken for it. Once kept, it stays for the hold's lifetime, so a later rename
+ * or replacement of the path changes nothing.
  */
 interface Hold {
 	readonly path: string;
-	/** The database file's identity, read as the connection opened it. */
-	readonly database: Promise<string | undefined>;
-	/**
-	 * The identity of its `-shm`, which SQLite names after the database's opened path. Read once that file exists while
-	 * the hold lasts, then kept.
-	 */
-	sidecar: string | undefined;
+	database?: string;
+	sidecar?: string;
+	/** The lookup of the identities still unknown, while one runs. */
+	binding?: Promise<void>;
 }
 
 /** The holds of this process's SQLite connections on their database files. */
@@ -21,7 +21,7 @@ interface Registry {
 	readonly holds: Set<Hold>;
 }
 
-const REGISTRY = Symbol.for("atomic-storage/open-database-files@2");
+const REGISTRY = Symbol.for("atomic-storage/open-database-files@3");
 const registryBag = globalThis as typeof globalThis & Record<symbol, Registry | undefined>;
 const registry: Registry = registryBag[REGISTRY] ?? { holds: new Set() };
 registryBag[REGISTRY] = registry;
@@ -48,10 +48,43 @@ async function identityOf(path: string): Promise<string | undefined> {
 	}
 }
 
-/** The identity of a hold's `-shm`, read the first time the file exists and kept for the hold's lifetime. */
-async function sidecarOf(hold: Hold): Promise<string | undefined> {
-	hold.sidecar ??= await identityOf(`${hold.path}-shm`);
-	return hold.sidecar;
+/**
+ * The identities of the files this process holds open, from its descriptors, each read with `stat`, which opens
+ * nothing; undefined where the process's descriptors can't be listed.
+ */
+async function heldFiles(): Promise<ReadonlySet<string> | undefined> {
+	const directory = process.platform === "linux" ? "/proc/self/fd" : "/dev/fd";
+	let descriptors: string[];
+	try {
+		descriptors = await readdir(directory);
+	} catch {
+		return undefined;
+	}
+	const files = await Promise.all(descriptors.map((descriptor) => deviceAndInode(`${directory}/${descriptor}`)));
+	return new Set(files.flatMap((file) => (file === undefined ? [] : [`${file.dev}:${file.ino}`])));
+}
+
+/**
+ * The identity of the file at `path` when this process holds it open, so it can be a file a connection holds; a file
+ * with no inode, or any file where the descriptors can't be listed, is taken as found.
+ */
+async function heldIdentityOf(path: string, held: ReadonlySet<string> | undefined): Promise<string | undefined> {
+	const identity = await identityOf(path);
+	if (identity === undefined || held === undefined || identity.startsWith("path:")) return identity;
+	return held.has(identity) ? identity : undefined;
+}
+
+/** Looks up the identities of a hold's files that are still unknown. */
+function bind(hold: Hold): Promise<void> {
+	if (hold.database !== undefined && hold.sidecar !== undefined) return Promise.resolve();
+	hold.binding ??= (async () => {
+		const held = await heldFiles();
+		hold.database ??= await heldIdentityOf(hold.path, held);
+		hold.sidecar ??= await heldIdentityOf(`${hold.path}-shm`, held);
+	})().finally(() => {
+		hold.binding = undefined;
+	});
+	return hold.binding;
 }
 
 /**
@@ -63,48 +96,65 @@ async function sidecarOf(hold: Hold): Promise<string | undefined> {
  */
 export function holdOpenDatabaseFile(path: string): { release(): void } {
 	if (process.platform === "win32") return { release: () => {} };
-	const hold: Hold = { path, database: identityOf(path), sidecar: undefined };
+	const hold: Hold = { path };
 	registry.holds.add(hold);
-	void sidecarOf(hold);
+	void bind(hold);
 	return { release: () => registry.holds.delete(hold) };
 }
 
-/** A file that carries an open database's locks: the database file itself, or its `-shm` (a `sidecar`). */
-export interface LockedFile {
-	readonly database: string;
-	readonly sidecar: boolean;
+/**
+ * What a file is to the databases this process has open: the `database` file of one of them or its `-shm`
+ * (`sidecar`), under any name, with the path the database was opened as and, in `at`, that path again when it still
+ * reaches that database's file; or an `unidentified` file this process holds open while it can't tell the files of
+ * the database opened as `opened`, which may be one of them.
+ */
+export type LockedFile =
+	| { readonly kind: "database" | "sidecar"; readonly opened: string; readonly at: string | undefined }
+	| { readonly kind: "unidentified"; readonly opened: string };
+
+/** The open databases' holds, each once the identities of its files have been looked up again where unknown. */
+async function boundHolds(): Promise<Hold[]> {
+	const holds = [...registry.holds];
+	await Promise.all(holds.map(bind));
+	return holds;
 }
 
-/** The identities of the files that carry the open databases' locks, each with the database it belongs to. */
-async function lockCarriers(): Promise<{ readonly identity: string; readonly locked: LockedFile }[]> {
-	const carriers: { readonly identity: string; readonly locked: LockedFile }[] = [];
-	for (const hold of registry.holds) {
-		const database = await hold.database;
-		if (database !== undefined)
-			carriers.push({ identity: database, locked: { database: hold.path, sidecar: false } });
-		const sidecar = await sidecarOf(hold);
-		if (sidecar !== undefined) carriers.push({ identity: sidecar, locked: { database: hold.path, sidecar: true } });
-	}
-	return carriers;
-}
+/** The identities of a hold's two files, or undefined while one of them is unknown. */
+const identitiesOf = (hold: Hold): [string, string] | undefined =>
+	hold.database === undefined || hold.sidecar === undefined ? undefined : [hold.database, hold.sidecar];
 
 /**
  * What `path` is to the databases this process has open, compared by identity, so any spelling, link or hard link
- * counts: the file of one of them, its `-shm`, or undefined for any other file. Nothing is opened.
+ * counts; undefined for a file that can't be one of their files. Nothing is opened.
  */
 export async function lockedFileOf(path: string): Promise<LockedFile | undefined> {
 	if (registry.holds.size === 0) return undefined;
 	const identity = await identityOf(path);
 	if (identity === undefined) return undefined;
-	return (await lockCarriers()).find((carrier) => carrier.identity === identity)?.locked;
+	const holds = await boundHolds();
+	for (const hold of holds) {
+		const kind = hold.database === identity ? "database" : hold.sidecar === identity ? "sidecar" : undefined;
+		if (kind === undefined) continue;
+		const at = (await identityOf(hold.path)) === hold.database ? hold.path : undefined;
+		return { kind, opened: hold.path, at };
+	}
+	const unknown = holds.find((hold) => identitiesOf(hold) === undefined);
+	if (unknown === undefined) return undefined;
+	const held = await heldFiles();
+	return held === undefined || held.has(identity) ? { kind: "unidentified", opened: unknown.path } : undefined;
 }
 
 /**
  * The files that carry the open databases' locks, as `device:inode` in decimal, for code that walks folders in this
- * process and leaves them unopened whatever names them; undefined when one is on a file system that reports no inode,
- * which only keeping such a walk out of this process can protect.
+ * process and leaves them unopened whatever names them; undefined while one of them is unknown, or is on a file system
+ * that reports no inode, which only keeping such a walk out of this process can protect.
  */
 export async function lockedFileIdentities(): Promise<string[] | undefined> {
-	const identities = (await lockCarriers()).map((carrier) => carrier.identity);
-	return identities.some((identity) => identity.startsWith("path:")) ? undefined : identities;
+	const identities: string[] = [];
+	for (const hold of await boundHolds()) {
+		const files = identitiesOf(hold);
+		if (files === undefined || files.some((identity) => identity.startsWith("path:"))) return undefined;
+		identities.push(...files);
+	}
+	return identities;
 }
