@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { describe, expect, test, vi } from "vitest";
 import { parseArgs, printHelp } from "../src/cli/args.ts";
 import { allToolNames, defaultToolSelectionFor } from "../src/core/tools/index.ts";
@@ -52,7 +53,7 @@ describe("parseArgs", () => {
 			}
 		});
 
-		test("lists the storage and intercom commands (#3857, #4320)", () => {
+		test("lists the storage, intercom and snapshots commands (#3857, #4320)", () => {
 			const output = vi.spyOn(console, "log").mockImplementation(() => {});
 			try {
 				printHelp();
@@ -64,11 +65,56 @@ describe("parseArgs", () => {
 				assert.doesNotMatch(help, /\bteam status\b/);
 				assert.doesNotMatch(help, /worker <command>|\/worker\/|workflow/i);
 				assert.match(help, /intercom <command>\s+Show, restart, or upgrade this machine's Intercom broker/);
+				assert.match(help, /snapshots <command>\s+Save, restore, and roll back worktree snapshots/);
 				assert.match(help, /<command> --help\s+Show help for a command/);
 				assert.doesNotMatch(help, /ATOMIC_PROFILE|ATOMIC_TEAM_|libSQL|team join/);
 			} finally {
 				output.mockRestore();
 			}
+		});
+
+		test("the README and the CLI reference list the same subcommands, in the same words, as --help", () => {
+			const output = vi.spyOn(console, "log").mockImplementation(() => {});
+			let help: string;
+			try {
+				printHelp();
+				help = output.mock.calls.map(([text]) => String(text)).join("\n");
+			} finally {
+				output.mockRestore();
+			}
+			const plain = (text: string) =>
+				text
+					.replace(/\u001b\[[0-9;]*m/g, "")
+					.replaceAll("`", "")
+					.replace(/\s+/g, " ")
+					.trim();
+			const commands = help
+				.slice(help.indexOf("Commands:"), help.indexOf("Options:"))
+				.split("\n")
+				.map((line) => line.trim())
+				.filter((line) => line.startsWith("atomic ") && !line.startsWith("atomic <command> --help"))
+				.map((line) => {
+					const [command = "", description = ""] = line.split(/\s{2,}/);
+					return `${plain(command)} | ${plain(description)}`;
+				});
+			const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+			const block = readme.slice(readme.indexOf("`atomic --help` lists the following subcommands:"));
+			const readmeLines = block
+				.slice(block.indexOf("```text") + "```text".length, block.indexOf("```", block.indexOf("```text") + 3))
+				.split("\n")
+				.map((line) => line.trim())
+				.filter((line) => line.startsWith("atomic ") && !line.startsWith("atomic <command> --help"))
+				.map((line) => {
+					const [command = "", description = ""] = line.split(/\s{2,}/);
+					return `${plain(command)} | ${plain(description)}`;
+				});
+			const reference = readFileSync(new URL("../docs/reference/cli.md", import.meta.url), "utf8");
+			const tableRows = [...reference.matchAll(/^\| \[`(atomic [^`]+)`\]\(#[^)]+\) \| (.+) \|$/gm)].map(
+				([, command = "", description = ""]) => `${plain(command)} | ${plain(description)}`,
+			);
+			assert.ok(commands.length > 10, help);
+			assert.deepEqual(readmeLines, commands);
+			assert.deepEqual(tableRows, commands);
 		});
 
 		test("lists blueprint cache-key and no longer lists the removed blueprint prebuild command", () => {
