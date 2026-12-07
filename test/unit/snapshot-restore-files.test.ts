@@ -12,6 +12,7 @@ import {
 	readdirSync,
 	readFileSync,
 	readlinkSync,
+	realpathSync,
 	renameSync,
 	rmSync,
 	statSync,
@@ -29,7 +30,7 @@ import {
 	type SnapshotSdkOptions,
 	saveSnapshot,
 } from "@bastani/atomic";
-import { afterEach, describe, test, vi } from "vitest";
+import { afterEach, describe, type TestContext, vi, test as vitestTest } from "vitest";
 
 /**
  * `remountAndDetachFail`: attaching a staged copy mounts it read-write and then fails as a remount and a detach that both
@@ -97,8 +98,45 @@ import {
 } from "../../packages/coding-agent/src/core/snapshots/restore-files.js";
 
 const IMAGE_BYTES = 512 * 1024 * 1024;
+// Each test restores a real worktree on loopback XFS, which on a busy runner takes longer than the default: as the other
+// XFS suites, 120 s.
+vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
+
 const cleanups: Array<() => void> = [];
 const tempDirs: string[] = [];
+
+/** The bodies of this file's tests still running: one that timed out goes on running in this worker after it fails. */
+const running = new Set<Promise<unknown>>();
+
+/** Vitest's `test`, with its body kept in `running` until it ends. */
+function test(name: string, body: (context: TestContext) => unknown): void {
+	vitestTest(name, (context) => {
+		const run = (async () => await body(context))();
+		running.add(run);
+		const ended = () => running.delete(run);
+		run.then(ended, ended);
+		return run;
+	});
+}
+test.skipIf =
+	(condition: boolean) =>
+	(name: string, body: (context: TestContext) => unknown): void => {
+		if (condition) vitestTest.skip(name, () => {});
+		else test(name, body);
+	};
+
+/** Whether every one of `bodies` ended within `ms`. */
+async function endWithin(bodies: readonly Promise<unknown>[], ms: number): Promise<boolean> {
+	let timer: NodeJS.Timeout | undefined;
+	const late = new Promise<false>((resolve) => {
+		timer = setTimeout(() => resolve(false), ms);
+	});
+	try {
+		return await Promise.race([Promise.allSettled(bodies).then(() => true as const), late]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
 
 /** Detaches the loop devices `attachFault.loopWithoutMount` set up. */
 function detachFaultLoops(): void {
@@ -110,14 +148,74 @@ function detachFaultLoops(): void {
 	}
 }
 
-afterEach(() => {
+afterEach(async () => {
+	// A test that timed out is still restoring in this worker: it ends before anything it uses is undone or removed.
+	if (!(await endWithin([...running], 60_000))) {
+		const left = tempDirs.splice(0);
+		cleanups.splice(0);
+		throw new Error(
+			`A test that timed out was still running 60 s later, so its folders are left: ${left.join(", ")}`,
+		);
+	}
 	attachFault.remountAndDetachFail = false;
 	attachFault.loopWithoutMount = false;
 	attachFault.keptStage = false;
 	detachFaultLoops();
 	while (cleanups.length > 0) cleanups.pop()!();
-	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+	const stillMounted: string[] = [];
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop()!;
+		const left = releaseMountsUnder(dir);
+		if (left.length === 0) rmSync(dir, { recursive: true, force: true });
+		else stillMounted.push(...left);
+	}
+	if (stillMounted.length > 0) {
+		throw new Error(`Still mounted, so their folders are left: ${stillMounted.join(", ")}`);
+	}
 });
+
+/** Runs `args` as root: directly when this process is root, else through `sudo -n`. */
+function asRoot(args: readonly string[]): ReturnType<typeof spawnSync> {
+	if (typeof process.getuid === "function" && process.getuid() === 0) {
+		return spawnSync(args[0]!, args.slice(1), { encoding: "utf8" });
+	}
+	return spawnSync("sudo", ["-n", ...args], { encoding: "utf8" });
+}
+
+/** The mount points at or under `root`, deepest first. */
+function mountsUnder(root: string): string[] {
+	return readFileSync("/proc/self/mountinfo", "utf8")
+		.split("\n")
+		.flatMap((line) => {
+			const field = line.split(" ")[4];
+			return field === undefined
+				? []
+				: [field.replace(/\\([0-7]{3})/gu, (_, code: string) => String.fromCharCode(Number.parseInt(code, 8)))];
+		})
+		.filter((path) => path === root || path.startsWith(`${root}/`))
+		.sort((a, b) => b.length - a.length);
+}
+
+/**
+ * Unmounts what is mounted under `root`, deepest first, lazily when a plain unmount fails, and returns what is still
+ * mounted there. Loop devices are left alone: the worktree's and the copies' are freed with their mounts, and a device
+ * number listed here may be another test's by the time it would be detached.
+ */
+function releaseMountsUnder(root: string): string[] {
+	if (process.platform !== "linux") return [];
+	// The mount table names folders by their absolute, resolved paths; `root` can be relative or reached through a link.
+	let resolved: string;
+	try {
+		resolved = realpathSync(root);
+	} catch (error) {
+		// Gone is nothing mounted; anything else can't be checked, so the folder is left.
+		return (error as NodeJS.ErrnoException).code === "ENOENT" ? [] : [root];
+	}
+	for (const mountPoint of mountsUnder(resolved)) {
+		if (asRoot(["umount", mountPoint]).status !== 0) asRoot(["umount", "-l", mountPoint]);
+	}
+	return mountsUnder(resolved);
+}
 
 function linuxXfsRoot(): string | undefined {
 	const xfsRoot = process.env.ATOMIC_BLOCKDIFF_XFS_DIR;
