@@ -442,10 +442,12 @@ type StoredSummaryState = SessionSummaryState & {
 
 /**
  * The fewest appends a session's resume index in the `resume_index` column falls behind before an append writes it again
- * (#7111). A larger index is written less often: about {@link RESUME_INDEX_BYTES_PER_APPEND} of its text per append.
+ * (#7111). A larger index is written less often: about {@link RESUME_INDEX_BYTES_PER_APPEND} of its text per append, so a
+ * long main session's 2.4 MB index is written once every 150 appends. A reader that doesn't hold the index folds the
+ * entries after it in, which since the fold copies only what they change costs little per entry.
  */
 const RESUME_INDEX_MIN_LAG = 16;
-const RESUME_INDEX_BYTES_PER_APPEND = 64 * 1024;
+const RESUME_INDEX_BYTES_PER_APPEND = 16 * 1024;
 /** The most entries a read folds into a stored index to bring it up to the session's last entry; past that it rebuilds. */
 const RESUME_FOLD_FORWARD_MAX = 4096;
 
