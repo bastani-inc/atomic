@@ -159,9 +159,9 @@ The following variables control debug logging, startup profiling, memory limits,
 | `ATOMIC_TUI_DEBUG`, `ATOMIC_TUI_DEBUG_REDRAW` | `PI_TUI_DEBUG`, `PI_TUI_DEBUG_REDRAW` | Exact `1` enables TUI debug and redraw diagnostics ([Debug logging](/tui/reference#debug-logging)) |
 | `ATOMIC_EXPERIMENTAL` | `PI_EXPERIMENTAL` | Exact `1` enables experimental features and stricter JSON-schema tool-argument validation for additional built-in tools (`read`, `edit`, `write`, `bash`, and `powershell` already prefer strict schemas by default). The footer shows an `xp` badge |
 | `ATOMIC_NO_PTY` | `PI_NO_PTY` | Exact `1` disables PTY allocation for `bash` and `powershell` tool commands and forces pipe execution |
-| `ATOMIC_HEAP_MB` | `PI_HEAP_MB` | Node.js heap cap in MiB for interactive and non-interactive Node runs (unused by standalone binaries). Defaults to half of available system or container cgroup memory when larger than Node's default; `0` keeps Node's default; invalid values auto-size. Explicit Node heap flags (`--max-old-space-size`, `--max-old-space-size-percentage`, `--max-heap-size`) in `NODE_OPTIONS` or on the command line take precedence. A non-interactive run that changes the heap size runs as a second Node.js process, which on Linux and macOS stops as it does on `SIGTERM` when the first one ends, even by `SIGKILL` (on Windows it normally ends with the first one, through a job Node.js creates) |
+| `ATOMIC_HEAP_MB` | `PI_HEAP_MB` | Node.js heap cap in MiB for Node runs (unused by standalone binaries). Defaults to half of system or container cgroup memory when larger than Node's default; `0` keeps Node's default; invalid values auto-size. Explicit Node heap flags (`--max-old-space-size`, `--max-old-space-size-percentage`, `--max-heap-size`) in `NODE_OPTIONS` or on the command line take precedence. Non-interactive runs that change heap size spawn a second Node.js process that stops on `SIGTERM` when the first ends on Linux and macOS (even on `SIGKILL`) and through Node's job object on Windows |
 | `ATOMIC_STDIN_TIMEOUT_MS` | `PI_STDIN_TIMEOUT_MS` | Milliseconds a print-mode run (`-p`, `--mode json`) waits for the first piped byte or EOF before starting with a prompt argument (default `2000`, `0` waits until EOF; invalid values fall back to `2000`). See [Modes](/reference/cli#modes) |
-| `ATOMIC_TOOL_ABORT_GRACE_MS` | None | Milliseconds (digits only) an interrupted tool call may keep running before the turn moves on with `Operation aborted` (default `10000`, `0` stops waiting immediately; invalid values fall back to `10000`). See [Message queue](/usage#message-queue) |
+| `ATOMIC_TOOL_ABORT_GRACE_MS` | None | Milliseconds (digits only) an interrupted tool call can keep running before the turn moves on with `Operation aborted` (default `10000`, `0` stops waiting immediately; invalid values fall back to `10000`). See [Message queue](/usage#message-queue) |
 | `ATOMIC_CODEMODE_MAX_WORKERS` | `PI_CODEMODE_MAX_WORKERS` | Positive integer maximum live codemode workers per Atomic process (default `2`, each capped at 256 MiB; invalid values fall back to `2`). Extra scripts queue until a slot opens. See [Codemode](/codemode) |
 | `ATOMIC_HOST_SPAWN` | None | Set to `child-process` to start Atomic's helper processes through Node's `child_process` instead of its native start. On Linux, that's helper processes such as `rg`, `fd`, worktree setup, and standalone shell commands. On Windows, it's shell commands and Git, which otherwise run in a job object of their own. macOS always uses `child_process`. Useful for troubleshooting process-spawning issues on Linux or Windows |
 | `ATOMIC_TASK_CGROUP` | None | Exact `0` disables Linux cgroup v2 process-tree containment for background shell tasks. See [Lifetime, retention, and process cleanup](/background-tasks/reference#lifetime-retention-and-cleanup) |
@@ -177,11 +177,11 @@ Atomic defaults to **long** prompt-cache retention in main chat and subagents wh
 ATOMIC_CACHE_RETENTION=short atomic
 ```
 
-Values are **case-sensitive** (`"long"`, `"short"`, or `"none"`). Any unrecognized non-empty value silently falls back to **`short`** (not `long`).
+Values are **case-sensitive** (`"long"`, `"short"`, or `"none"`). Any unrecognized non-empty value silently falls back to **`short`** (not `long`). The following values are supported:
 
 - **`short`:** shorter retention (5 minutes on Anthropic).
 - **`long`:** extended retention (1 hour on Anthropic).
-- **`none`:** disables Atomic's optional cache controls where supported (providers may still apply automatic caching).
+- **`none`:** disables Atomic's optional cache controls where supported (providers might still apply automatic caching).
 
 When unset, OpenAI models without known extended-retention support (such as GPT-4o) use ordinary caching, and Bedrock Claude models without known one-hour support (such as Claude 3.7) use five-minute caching. Supported OpenAI models and Bedrock Claude 4.5+ keep extended caching. For Bedrock application inference profiles, set an accurate model name in [`models.json`](/models) so Atomic recognizes its capabilities. Custom OpenAI-compatible models can set `compat.supportsLongCacheRetention` in [`models.json`](/models-configuration).
 
@@ -201,7 +201,7 @@ Requests refused for an untrusted certificate fail immediately without retrying 
 
 Provider API keys and cloud auth variables (such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `AZURE_OPENAI_API_KEY`, `GEMINI_API_KEY`, and AWS/Bedrock credentials) are documented in [Model providers](/providers#environment-variables-or-auth-file).
 
-Additional provider auth overrides:
+Use these variables for additional provider authentication overrides:
 
 - **`ANTHROPIC_AUTH_TOKEN`:** supplies a header-only bearer token (`Authorization: Bearer ...`) for Anthropic-compatible gateways without requiring an API key, across main chat turns, subagents, and branch summaries.
 - **`KIMI_CODE_OAUTH_HOST` / `KIMI_OAUTH_HOST`:** overrides the OAuth host for Kimi Code device-code sign-in and token refresh (default `https://auth.kimi.com`; trailing slashes are stripped). `KIMI_CODE_OAUTH_HOST` takes precedence when both are set.
