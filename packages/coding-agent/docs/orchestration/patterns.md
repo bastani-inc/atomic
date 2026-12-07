@@ -215,7 +215,7 @@ Because `worker` defaults to `context: "fork"`, each slice inherits the main cha
 Before you delegate, make each subagent prompt self-contained so it doesn't rely on unspoken assumptions:
 
 - **Objective and deliverable:** Name the decision or change that depends on the output, exact files to inspect, edit boundaries, and expected output shape (`file:line` citations, output file, or verified commit).
-- **Done criteria:** Name observable outcomes and proof checks rather than effort. Distinguish "checked and found nothing" from "could not verify", and re-run key checks in your main session (see [Verify changes with evidence](/verification)).
+- **Done criteria:** Name observable outcomes and proof checks rather than effort. Distinguish "checked and found nothing" from "couldn't verify", and rerun key checks in your main session (see [Verify changes with evidence](/verification)).
 - **Stop conditions:** State attempt caps, missing-prerequisite halts, and user-approval gates (such as API breaks, migrations, or publishing) up front. On a failed check, pass the exact observed failure to the next attempt rather than broadening scope.
 - **Fit and isolation:** Confirm a single direct command wouldn't be faster. Give parallel writers distinct worktrees or disjoint files, pass file paths instead of raw transcripts, and save child IDs and commit SHAs before repeating side effects.
 
@@ -238,6 +238,6 @@ Check the Windows install instructions in docs/install.md against the CLI flags 
     Choose real checks and capture reproducible proof for delegated work.
   </Card>
   <Card title="Skills" href="/skills#skills-as-workflows">
-    Turn a proven pattern into a reusable `/skill:<name>` command.
+    Turn a proven pattern into a reusable `/skill:SKILL_NAME` command.
   </Card>
 </Columns>
