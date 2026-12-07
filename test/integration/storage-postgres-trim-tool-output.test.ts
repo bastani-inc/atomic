@@ -6,7 +6,6 @@ import pg from "pg";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import { runStorageCommand } from "../../packages/coding-agent/src/cli/storage-command.js";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
-import { admitSessionManagerOpen } from "../../packages/coding-agent/src/core/session-manager-core.js";
 import type { SessionEntry } from "../../packages/coding-agent/src/core/session-manager-types.js";
 import {
 	acquireSessionOpenMarker,
@@ -15,6 +14,7 @@ import {
 } from "../../packages/coding-agent/src/core/session-open-markers.js";
 import { POSTGRES_ADAPTER_PACKAGE } from "../../packages/coding-agent/src/core/storage/selection.js";
 import { completeSessionForkStream } from "../../packages/coding-agent/src/core/storage/session/branch-fork-source.js";
+import { admitSessionManagerOpen } from "../../packages/coding-agent/src/core/storage/session/session-open-fence.js";
 import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
 import { toolOutputTrimStep } from "../../packages/coding-agent/src/core/storage/session/tool-output-trim-step.js";
 import { indexSessionHistory } from "../../packages/coding-agent/src/core/tools/history-indexer.js";
@@ -1285,7 +1285,7 @@ describe.skipIf(postgresSkipReason !== undefined)("atomic storage cleanup --trim
 		});
 	});
 
-	test("refuses (exit 2) on PostgreSQL when sessions schema_version is below 3", async () => {
+	test("refuses (exit 3) on PostgreSQL when sessions schema_version is below 3", async () => {
 		await withPostgresDatabase(async (scope) => {
 			const store = await SqlSessionStore.open(await scope.open());
 			await saveSession(store, "old");
@@ -1302,7 +1302,7 @@ describe.skipIf(postgresSkipReason !== undefined)("atomic storage cleanup --trim
 
 			const named = namedStorage(scope);
 			const refused = await cleanup(named, ["--trim-tool-output", "90", "--yes"]);
-			assert.equal(refused.code, 2, refused.err);
+			assert.equal(refused.code, 3, refused.err);
 			assert.match(refused.err, /schema version is 2.*requires 3 or newer.*0\.11\.0/i);
 
 			const verify = await SqlSessionStore.open(await scope.open());
@@ -1311,7 +1311,7 @@ describe.skipIf(postgresSkipReason !== undefined)("atomic storage cleanup --trim
 		});
 	});
 
-	test("refuses (exit 2, naming session and build) while any live session_open row is older than 0.11.0, and proceeds once upgraded or stale", async () => {
+	test("refuses (exit 3, naming sanitized session and build) while any live session_open row is older than 0.11.0 or an unfenced dev build", async () => {
 		await withPostgresDatabase(async (scope) => {
 			const store = await SqlSessionStore.open(await scope.open());
 			await saveSession(store, "idle-target");
@@ -1327,12 +1327,13 @@ describe.skipIf(postgresSkipReason !== undefined)("atomic storage cleanup --trim
 				build: string | null,
 				schemaVersion: number | null,
 				ageOffsetMs = 0,
+				host = "remote-host",
 			) => {
 				await admin.query(
 					`INSERT INTO "${STORE_SCHEMA}".session_open (session_id, token, pid, host, heartbeat_at, schema_version, build)
-					 VALUES ($1, $2, 999999, 'remote-host', (floor(extract(epoch from clock_timestamp()) * 1000))::bigint - $3, $4, $5)
-					 ON CONFLICT(session_id, token) DO UPDATE SET heartbeat_at = excluded.heartbeat_at, schema_version = excluded.schema_version, build = excluded.build`,
-					[sessionId, token, ageOffsetMs, schemaVersion, build],
+					 VALUES ($1, $2, 999999, $6, (floor(extract(epoch from clock_timestamp()) * 1000))::bigint - $3, $4, $5)
+					 ON CONFLICT(session_id, token) DO UPDATE SET host = excluded.host, heartbeat_at = excluded.heartbeat_at, schema_version = excluded.schema_version, build = excluded.build`,
+					[sessionId, token, ageOffsetMs, schemaVersion, build, host],
 				);
 			};
 			try {
@@ -1340,16 +1341,37 @@ describe.skipIf(postgresSkipReason !== undefined)("atomic storage cleanup --trim
 					["0.10.31", 2, /other-session \(build 0\.10\.31/],
 					["0.11.0-alpha.1", 3, /other-session \(build 0\.11\.0-alpha\.1/],
 					["0.11.0-alpha.2", 3, /other-session \(build 0\.11\.0-alpha\.2/],
+					["0.0.0", 3, /other-session \(build 0\.0\.0/],
 					[null, 3, /other-session \(build earlier than 0\.11\.0/],
 				] as const) {
 					await admin.query(`DELETE FROM "${STORE_SCHEMA}".session_open`);
 					await insertMarker("other-session", "old-tok", build, schemaVer, 0);
 					const refused = await cleanup(named, ["--trim-tool-output", "90", "--yes"]);
-					assert.equal(refused.code, 2, `build=${String(build)} err=${refused.err}`);
+					assert.equal(refused.code, 3, `build=${String(build)} err=${refused.err}`);
 					assert.match(refused.err, expectedText);
 					assert.match(refused.err, /Upgrade every machine that opens this store to 0\.11\.0/);
+					assert.match(refused.err, /Nothing changed\.$/);
 					assert.deepEqual((await store.load("idle-target")).entries, before);
 				}
+
+				// Database-supplied session ID, build, and host strings are sanitized and bounded on stderr.
+				await admin.query(`DELETE FROM "${STORE_SCHEMA}".session_open`);
+				await insertMarker(
+					"evil\x1b[31m\nid",
+					"ctrl-tok",
+					`bad\x1b[2J\r\n${"x".repeat(200)}`,
+					3,
+					0,
+					"host\x07\nline2",
+				);
+				const sanitized = await cleanup(named, ["--trim-tool-output", "90", "--yes"]);
+				assert.equal(sanitized.code, 3, sanitized.err);
+				assert.doesNotMatch(
+					sanitized.err,
+					/[\x00-\x1f\x7f-\x9f]/,
+					`raw controls leaked: ${JSON.stringify(sanitized.err)}`,
+				);
+				assert.ok(sanitized.err.length < 500, `diagnostic was not bounded: ${sanitized.err.length}`);
 
 				// A stale remote marker from an older build is ignored; a live 0.11.0 marker only marks its own session
 				// in use and allows trimming idle sessions.
@@ -1364,6 +1386,101 @@ describe.skipIf(postgresSkipReason !== undefined)("atomic storage cleanup --trim
 				assert.equal(report.trimmedToolOutput.sessionsInUse, 1);
 			} finally {
 				await admin.end();
+				await store.close();
+			}
+		});
+	});
+
+	test("reports committed progress with exit 1 (never 'Nothing changed') when a live older build appears after an earlier session committed", async () => {
+		await withPostgresDatabase(async (scope) => {
+			const store = await SqlSessionStore.open(await scope.open());
+			await saveSession(store, "a-first");
+			await saveSession(store, "b-next");
+			const beforeB = (await store.load("b-next")).entries;
+			const named = namedStorage(scope);
+
+			const gateKey = 78410503;
+			const control = rawClient(scope);
+			const lateOld = rawClient(scope);
+			await control.connect();
+			await lateOld.connect();
+			let released = false;
+			const release = async () => {
+				if (released) return;
+				released = true;
+				await control.query("COMMIT");
+			};
+			try {
+				await control.query(`SET search_path TO "${STORE_SCHEMA}"`);
+				await control.query(`
+					CREATE FUNCTION pause_first_session_trim() RETURNS trigger LANGUAGE plpgsql AS $$
+					BEGIN
+						IF NEW.session_id = 'a-first' AND NEW.seq = 2 THEN
+							PERFORM pg_catalog.pg_advisory_xact_lock_shared(${gateKey});
+						END IF;
+						RETURN NEW;
+					END $$;
+					CREATE TRIGGER pause_first_session_trim_tr BEFORE UPDATE ON session_entries
+						FOR EACH ROW EXECUTE FUNCTION pause_first_session_trim();
+				`);
+				await control.query("BEGIN");
+				await control.query(`SELECT pg_catalog.pg_advisory_xact_lock(${gateKey})`);
+
+				const running = cleanup(named, ["--trim-tool-output", "90", "--yes", "--json"]);
+				await vi.waitFor(
+					async () => {
+						const probe = rawClient(scope);
+						await probe.connect();
+						try {
+							const { rows } = await probe.query<{ waiting: string }>(
+								`SELECT count(*)::text AS waiting FROM pg_locks
+								 WHERE locktype = 'advisory' AND NOT granted AND mode = 'ShareLock'`,
+							);
+							assert.ok(Number(rows[0]?.waiting ?? 0) >= 1);
+						} finally {
+							await probe.end();
+						}
+					},
+					{ timeout: 10_000, interval: 50 },
+				);
+
+				// While `a-first` is mid-update, an older build opens an unrelated session and commits.
+				await lateOld.query(
+					`INSERT INTO "${STORE_SCHEMA}".session_open (session_id, token, pid, host, heartbeat_at, schema_version, build)
+					 VALUES ('z-unrelated', 'late-old-tok', 999999, 'remote-host', (floor(extract(epoch from clock_timestamp()) * 1000))::bigint, 3, '0.11.0-alpha.2')`,
+				);
+
+				await release();
+				const stopped = await running;
+				assert.equal(stopped.code, 1, `expected exit 1 on partial stop, got ${stopped.code}: ${stopped.err}`);
+				assert.doesNotMatch(stopped.err, /Nothing changed/i);
+				assert.match(
+					stopped.err,
+					/Stopped trimming tool output on PostgreSQL after trimming 2 tool results in 1 session/,
+				);
+				assert.match(stopped.err, /z-unrelated \(build 0\.11\.0-alpha\.2/);
+				const report = JSON.parse(stopped.out) as {
+					kind: string;
+					reason: string;
+					exitCode: number;
+					trimmedToolOutput: Record<string, number>;
+				};
+				assert.equal(report.kind, "stopped");
+				assert.equal(report.reason, "older-build");
+				assert.equal(report.exitCode, 1);
+				assert.equal(report.trimmedToolOutput.sessions, 1);
+				assert.equal(report.trimmedToolOutput.results, 2);
+
+				// `a-first` was trimmed and committed; `b-next` stayed untouched.
+				assert.match(
+					textOf((await store.load("a-first")).entries.find((entry) => entry.id === "a-first-long")!),
+					NOTE,
+				);
+				assert.deepEqual((await store.load("b-next")).entries, beforeB);
+			} finally {
+				await release().catch(() => {});
+				await lateOld.end();
+				await control.end();
 				await store.close();
 			}
 		});

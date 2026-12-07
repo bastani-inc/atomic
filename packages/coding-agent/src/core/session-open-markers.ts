@@ -180,7 +180,14 @@ let heldCount = 0;
 let heartbeat: ReturnType<typeof setInterval> | undefined;
 
 function ownMarker(): SessionOpenMarker {
-	return { token: ownToken(), pid: process.pid, host: hostname(), build: VERSION };
+	// Published releases >= 0.11.0 carry reader fencing by version; source-checkout dev builds (0.0.0) stamp explicit
+	// build metadata so PostgreSQL trim distinguishes fenced dev builds from pre-change 0.0.0 builds.
+	return {
+		token: ownToken(),
+		pid: process.pid,
+		host: hostname(),
+		build: VERSION === "0.0.0" ? "0.0.0+trim-fence" : VERSION,
+	};
 }
 
 function startMarkerPut(marker: HeldMarker): Promise<void> {

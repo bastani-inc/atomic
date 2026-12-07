@@ -1419,11 +1419,41 @@ async function cleanUpPostgresSessions(
 		});
 	} catch (caught) {
 		if (caught instanceof Error && caught.name === "ToolOutputTrimRefusedError") {
-			const reason = (caught as { readonly reason?: string }).reason;
+			const refused = caught as {
+				readonly reason?: string;
+				readonly partial?: {
+					readonly sessions: number;
+					readonly results: number;
+					readonly bytesFreed: number;
+					readonly sessionsInUse: number;
+				};
+			};
+			if (refused.partial !== undefined && refused.partial.results > 0) {
+				const days = command.trimToolOutputDays ?? 0;
+				output.report(
+					trimLine(
+						{
+							label: `tool results older than ${days} ${days === 1 ? "day" : "days"}`,
+							key: "trimmedToolOutput",
+							count: refused.partial.results,
+							bytes: refused.partial.bytesFreed,
+							sessions: refused.partial.sessions,
+							inUse: refused.partial.sessionsInUse,
+						},
+						false,
+					),
+				);
+				output.diagnostic(caught.message);
+				return output.finish(STORAGE_CLEANUP_EXIT_CODES.failed, {
+					kind: "stopped",
+					...(refused.reason === undefined ? {} : { reason: refused.reason }),
+					trimmedToolOutput: refused.partial,
+				});
+			}
 			output.diagnostic(caught.message);
-			return output.finish(STORAGE_CLEANUP_EXIT_CODES.usage, {
+			return output.finish(STORAGE_CLEANUP_EXIT_CODES.refused, {
 				kind: "refused",
-				...(reason === undefined ? {} : { reason }),
+				...(refused.reason === undefined ? {} : { reason: refused.reason }),
 			});
 		}
 		throw caught;

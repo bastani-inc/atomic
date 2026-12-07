@@ -6,13 +6,13 @@ import { renderStorageIdentifiers } from "../prefix.js";
 import type { StorageCleanupContext, StorageCleanupStep, StorageCleanupStepResult } from "../storage-cleanup.js";
 import { sessionForkTables } from "./fork-schema.js";
 import { inJsonList } from "./json-list.js";
-import { SESSION_SEARCH_TABLES, SqlSessionSearchIndex } from "./session-search-index.js";
 import {
 	hasActiveSessionOpenTrimFence,
 	postgresSessionOpenExclusiveLock,
 	renderSessionOpenTrimFenceTrigger,
-	sessionWriteTransaction,
-} from "./session-transactions.js";
+} from "./session-open-fence.js";
+import { SESSION_SEARCH_TABLES, SqlSessionSearchIndex } from "./session-search-index.js";
+import { sessionWriteTransaction } from "./session-transactions.js";
 import { SESSION_PRESENCE_TABLES, SESSION_TABLES, storedEntry } from "./sql-session-store.js";
 import { TRIM_MIN_CHARS, trimToolResultEntry } from "./tool-output-trim.js";
 
@@ -25,23 +25,42 @@ const TRIM_BATCH_BYTES = 16 * 1024 * 1024;
 const TRIM_LOCK_WAIT_MS = 30_000;
 /** How many times a batch retries when new sharing forks appear before its row lock settles. */
 const MAX_READER_RETRIES = 16;
-/** Minimum sessions schema version required before trimming tool output on PostgreSQL (locks out 0.10.x clients). */
+/**
+ * Minimum sessions schema version required before trimming tool output on PostgreSQL. Schema version 3 predates 0.11.0
+ * (0.10.11+ also reads it), so upgrading every machine to 0.11.0 is an operator prerequisite backed by this check and
+ * live pre-0.11.0 open-marker detection.
+ */
 const MIN_POSTGRES_TRIM_SCHEMA_VERSION = 3;
 
-/** Refusal raised when a PostgreSQL store is not safe to trim (older schema, live pre-0.11.0 client, or missing trigger). */
+/** Committed trim totals before a mid-cleanup safety stop. */
+export interface ToolOutputTrimPartial {
+	readonly sessions: number;
+	readonly results: number;
+	readonly bytesFreed: number;
+	readonly sessionsInUse: number;
+}
+
+/** Refusal or mid-run safety stop raised when a PostgreSQL store is not safe to trim. */
 export class ToolOutputTrimRefusedError extends Error {
 	readonly reason: "older-schema" | "older-build" | "missing-fence";
+	/** Present when earlier batches already committed before the safety stop fired. */
+	readonly partial?: ToolOutputTrimPartial;
 
-	constructor(reason: "older-schema" | "older-build" | "missing-fence", message: string, options?: ErrorOptions) {
+	constructor(
+		reason: "older-schema" | "older-build" | "missing-fence",
+		message: string,
+		options?: ErrorOptions & { readonly partial?: ToolOutputTrimPartial },
+	) {
 		super(message, options);
 		this.name = "ToolOutputTrimRefusedError";
 		this.reason = reason;
+		if (options?.partial !== undefined) this.partial = options.partial;
 	}
 }
 
 /**
- * Whether an open-session marker comes from a build older than 0.11.0 (including `0.11.0-alpha.1/2` and builds with no
- * recorded version or `schema_version < 3`). Local development builds (`0.0.0`) with `schema_version >= 3` are allowed.
+ * Whether an open-session marker comes from a build older than 0.11.0 (including `0.11.0-alpha.1/2`, pre-change `0.0.0`
+ * development builds without `+trim-fence`, and rows with no recorded version or `schema_version < 3`).
  */
 export function isBuildOlderThanPostgresTrim(
 	build: string | null | undefined,
@@ -54,18 +73,31 @@ export function isBuildOlderThanPostgresTrim(
 	)
 		return true;
 	if (build === null || build === undefined || build.trim() === "") return true;
-	const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(build.trim());
+	const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/.exec(build.trim());
 	if (match === null) return true;
 	const major = Number(match[1]);
 	const minor = Number(match[2]);
 	const patch = Number(match[3]);
 	const prerelease = match[4];
-	// Local development checkouts run with package version 0.0.0 (already gated on schema_version >= 3 above).
-	if (major === 0 && minor === 0 && patch === 0 && prerelease === undefined) return false;
+	const buildMeta = match[5];
+	// Development checkouts (0.0.0) are admitted only when they carry explicit reader-fencing build metadata.
+	if (major === 0 && minor === 0 && patch === 0 && prerelease === undefined)
+		return !buildMeta?.split(".").includes("trim-fence");
 	if (major !== 0) return major < 0;
 	if (minor !== 11) return minor < 11;
 	if (patch === 0 && prerelease !== undefined) return true;
 	return false;
+}
+
+const MAX_REFUSAL_FIELD_CHARS = 80;
+const MAX_REFUSAL_HOLDERS = 10;
+
+/** Renders database-supplied diagnostic text as bounded single-line text without terminal control sequences. */
+function safeDiagnosticText(value: string, maxChars = MAX_REFUSAL_FIELD_CHARS): string {
+	const withoutAnsi = value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
+	const cleaned = withoutAnsi.replace(/[\x00-\x1f\x7f-\x9f]+/g, " ").trim();
+	if (cleaned.length === 0) return "<empty>";
+	return cleaned.length <= maxChars ? cleaned : `${cleaned.slice(0, maxChars - 1)}…`;
 }
 
 type Tables = ReturnType<typeof tablesOf>;
@@ -176,7 +208,35 @@ export function toolOutputTrimStep(
 				counted = { revision: "", seqs: new Set() };
 				options.counted.set(id, counted);
 			}
-			const trim = await trimSession(database, place, id, cutoffMs, write, only, counted);
+			let trim: SessionTrim;
+			try {
+				trim = await trimSession(database, place, id, cutoffMs, write, only, counted);
+			} catch (error) {
+				if (error instanceof ToolOutputTrimRefusedError) {
+					const partial = error.partial;
+					const totalResults = results + (partial?.results ?? 0);
+					const totalBytes = bytesFreed + (partial?.bytesFreed ?? 0);
+					const totalSessions = trimmedSessions + (partial !== undefined && partial.results > 0 ? 1 : 0);
+					const totalInUse = inUse + (partial?.sessionsInUse ?? 0);
+					if (totalResults > 0) {
+						const detail = error.message.replace(/\s*Nothing changed\.$/, "");
+						throw new ToolOutputTrimRefusedError(
+							error.reason,
+							`Stopped trimming tool output on PostgreSQL after trimming ${totalResults.toLocaleString("en-US")} tool ${totalResults === 1 ? "result" : "results"} in ${totalSessions.toLocaleString("en-US")} ${totalSessions === 1 ? "session" : "sessions"}; no further sessions were trimmed. ${detail}`,
+							{
+								cause: error,
+								partial: {
+									sessions: totalSessions,
+									results: totalResults,
+									bytesFreed: totalBytes,
+									sessionsInUse: totalInUse,
+								},
+							},
+						);
+					}
+				}
+				throw error;
+			}
 			if (counted?.seqs.size === 0) options.counted?.delete(id);
 			if (trim.inUse) inUse++;
 			if (trim.results === 0) continue;
@@ -315,58 +375,69 @@ async function trimSession(
 		: {};
 	for (;;) {
 		await openSearchIndexIfMade(database, place);
-		const done = await database.transaction<BatchOutcome>(async (tx) => {
-			if (!isPostgres) {
+		let done: BatchOutcome;
+		try {
+			done = await database.transaction<BatchOutcome>(async (tx) => {
+				if (!isPostgres) {
+					const readers = await readForkReaders(tx, place, sessionId);
+					const affected = [...new Set([sessionId, ...readers])].sort();
+					if (await readInUse(tx, place, affected)) return { kind: "in-use" };
+					// An index made since the check above needs opening first: this batch waits for it.
+					if (place.searchIndex === undefined && (await tableExists(tx, place.dialect, place.searchState)))
+						return { kind: "index" };
+					const batch = await trimBatch(tx, place, sessionId, afterSeq, cutoffMs, true, only, undefined, affected);
+					return { kind: "done", ...batch };
+				}
+				// PostgreSQL strict lock hierarchy (no cycles with openMarkers.put, replace, delete, createFork, extend):
+				// 1. sessionWriteTransaction (domain sessions:sessionId) taken by begin
+				// 2. searchIndex.writeLock(id) in ascending id order
+				// 3. sessions rows FOR UPDATE in ascending id order (blocks concurrent createFork)
+				// 4. exclusive open-marker advisory locks in ascending id order (serializes with openMarkers.put)
+				const targets = [...new Set([sessionId, ...knownReaders])].sort();
+				const targetSet = new Set(targets);
+				if (place.searchIndex !== undefined) {
+					for (const id of targets) {
+						const lock = place.searchIndex.writeLock(id);
+						if (lock !== undefined) await tx.get(lock.sql, ...lock.params);
+					}
+				}
+				const lockedRows = await tx.all<SqliteRow & { id: string }>(
+					`SELECT id FROM ${place.tables.sessions} WHERE ${inJsonList(place.dialect, "id")} ORDER BY id${place.dialect.lockClause("update")}`,
+					JSON.stringify(targets),
+				);
+				if (!lockedRows.some((row) => String(row.id) === sessionId))
+					return { kind: "done", results: 0, bytesFreed: 0, revisionUpdates: [] };
+				// With sessionId locked FOR UPDATE, no new fork of sessionId can commit before this transaction ends.
 				const readers = await readForkReaders(tx, place, sessionId);
+				if (readers.some((reader) => !targetSet.has(reader))) return { kind: "retry-readers", readers };
+				if (!(await tableExists(tx, place.dialect, place.tables.open))) return { kind: "in-use" };
+				// Hold ROW EXCLUSIVE on session_open while verifying the trigger is enabled: ROW EXCLUSIVE allows ordinary
+				// concurrent SELECT/INSERT/UPDATE/DELETE marker operations while conflicting with SHARE ROW EXCLUSIVE
+				// (ALTER TABLE ... DISABLE TRIGGER / DROP TRIGGER), so maintenance cannot disable the fence mid-batch.
+				await tx.exec(`LOCK TABLE ${place.tables.open} IN ROW EXCLUSIVE MODE`);
+				if (!(await hasActiveSessionOpenTrimFence(tx, place.dialect, place.tables.open)))
+					throw new ToolOutputTrimRefusedError("missing-fence", openTrimFenceMissingMessage(place.tables.open));
 				const affected = [...new Set([sessionId, ...readers])].sort();
+				for (const id of affected) {
+					const lock = postgresSessionOpenExclusiveLock(place.tables.open, id);
+					await tx.get(lock.sql, ...lock.params);
+				}
+				await assertPostgresTrimCompatible(tx, place);
 				if (await readInUse(tx, place, affected)) return { kind: "in-use" };
-				// An index made since the check above needs opening first: this batch waits for it.
 				if (place.searchIndex === undefined && (await tableExists(tx, place.dialect, place.searchState)))
 					return { kind: "index" };
 				const batch = await trimBatch(tx, place, sessionId, afterSeq, cutoffMs, true, only, undefined, affected);
 				return { kind: "done", ...batch };
+			}, writeOptions);
+		} catch (error) {
+			if (error instanceof ToolOutputTrimRefusedError && results > 0) {
+				throw new ToolOutputTrimRefusedError(error.reason, error.message, {
+					cause: error,
+					partial: { sessions: 1, results, bytesFreed, sessionsInUse: 0 },
+				});
 			}
-			// PostgreSQL strict lock hierarchy (no cycles with openMarkers.put, replace, delete, createFork, extend):
-			// 1. sessionWriteTransaction (domain sessions:sessionId) taken by begin
-			// 2. searchIndex.writeLock(id) in ascending id order
-			// 3. sessions rows FOR UPDATE in ascending id order (blocks concurrent createFork)
-			// 4. exclusive open-marker advisory locks in ascending id order (serializes with openMarkers.put)
-			const targets = [...new Set([sessionId, ...knownReaders])].sort();
-			const targetSet = new Set(targets);
-			if (place.searchIndex !== undefined) {
-				for (const id of targets) {
-					const lock = place.searchIndex.writeLock(id);
-					if (lock !== undefined) await tx.get(lock.sql, ...lock.params);
-				}
-			}
-			const lockedRows = await tx.all<SqliteRow & { id: string }>(
-				`SELECT id FROM ${place.tables.sessions} WHERE ${inJsonList(place.dialect, "id")} ORDER BY id${place.dialect.lockClause("update")}`,
-				JSON.stringify(targets),
-			);
-			if (!lockedRows.some((row) => String(row.id) === sessionId))
-				return { kind: "done", results: 0, bytesFreed: 0, revisionUpdates: [] };
-			// With sessionId locked FOR UPDATE, no new fork of sessionId can commit before this transaction ends.
-			const readers = await readForkReaders(tx, place, sessionId);
-			if (readers.some((reader) => !targetSet.has(reader))) return { kind: "retry-readers", readers };
-			if (!(await tableExists(tx, place.dialect, place.tables.open))) return { kind: "in-use" };
-			// Hold ROW EXCLUSIVE on session_open while verifying the trigger is enabled: ROW EXCLUSIVE allows ordinary
-			// concurrent SELECT/INSERT/UPDATE/DELETE marker operations while conflicting with SHARE ROW EXCLUSIVE
-			// (ALTER TABLE ... DISABLE TRIGGER / DROP TRIGGER), so maintenance cannot disable the fence mid-batch.
-			await tx.exec(`LOCK TABLE ${place.tables.open} IN ROW EXCLUSIVE MODE`);
-			if (!(await hasActiveSessionOpenTrimFence(tx, place.dialect, place.tables.open)))
-				throw new ToolOutputTrimRefusedError("missing-fence", openTrimFenceMissingMessage(place.tables.open));
-			const affected = [...new Set([sessionId, ...readers])].sort();
-			for (const id of affected) {
-				const lock = postgresSessionOpenExclusiveLock(place.tables.open, id);
-				await tx.get(lock.sql, ...lock.params);
-			}
-			await assertPostgresTrimCompatible(tx, place);
-			if (await readInUse(tx, place, affected)) return { kind: "in-use" };
-			if (place.searchIndex === undefined && (await tableExists(tx, place.dialect, place.searchState)))
-				return { kind: "index" };
-			const batch = await trimBatch(tx, place, sessionId, afterSeq, cutoffMs, true, only, undefined, affected);
-			return { kind: "done", ...batch };
-		}, writeOptions);
+			throw error;
+		}
 		if (done.kind === "in-use") return { results, bytesFreed, inUse: true };
 		if (done.kind === "index") continue;
 		if (done.kind === "retry-readers") {
@@ -390,9 +461,10 @@ function openTrimFenceMissingMessage(openTable: string): string {
 }
 
 /**
- * Verifies a PostgreSQL store is safe to trim: requires sessions `schema_version >= 3` (which locks out 0.10.x
- * clients) and refuses while any live `session_open` row reports a build older than `0.11.0` (including
- * `0.11.0-alpha.1/2` or missing build metadata).
+ * Checks PostgreSQL trim prerequisites: requires sessions `schema_version >= 3` and refuses while any live
+ * `session_open` row reports a build older than `0.11.0` (including `0.11.0-alpha.1/2` or missing build metadata).
+ * Because schema version 3 predates 0.11.0 (0.10.11+ also reads it), upgrading every machine to 0.11.0 remains an
+ * operator prerequisite; live marker detection catches active pre-0.11.0 readers.
  */
 async function assertPostgresTrimCompatible(executor: SqliteExecutor, place: TrimPlace): Promise<void> {
 	const { tables, dialect } = place;
@@ -434,13 +506,20 @@ async function assertPostgresTrimCompatible(executor: SqliteExecutor, place: Tri
 			ageMs: Number(row.age_ms),
 		});
 		if (!live) continue;
-		const label = row.build && row.build.trim() !== "" ? row.build.trim() : "earlier than 0.11.0";
-		older.push(`${row.session_id} (build ${label}, pid ${Number(row.pid)} on ${row.host})`);
+		const session = safeDiagnosticText(String(row.session_id));
+		const host = safeDiagnosticText(String(row.host));
+		const label =
+			row.build !== null && row.build.trim() !== "" ? safeDiagnosticText(row.build) : "earlier than 0.11.0";
+		older.push(`${session} (build ${label}, pid ${Number(row.pid)} on ${host})`);
 	}
 	if (older.length > 0) {
+		const listed =
+			older.length <= MAX_REFUSAL_HOLDERS
+				? older.join(", ")
+				: `${older.slice(0, MAX_REFUSAL_HOLDERS).join(", ")}, and ${older.length - MAX_REFUSAL_HOLDERS} more`;
 		throw new ToolOutputTrimRefusedError(
 			"older-build",
-			`Cannot trim tool output on PostgreSQL while an older Atomic build has a session open: ${older.join(", ")}. Upgrade every machine that opens this store to 0.11.0 before trimming tool output on PostgreSQL. Nothing changed.`,
+			`Cannot trim tool output on PostgreSQL while an older Atomic build has a session open: ${listed}. Upgrade every machine that opens this store to 0.11.0 before trimming tool output on PostgreSQL. Nothing changed.`,
 		);
 	}
 }

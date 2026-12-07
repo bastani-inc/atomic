@@ -102,7 +102,7 @@ import {
 } from "./session-lifecycle-work.ts";
 import { observeSessionLoadHistory, type SessionLoadPhase, withInitialSessionLoad } from "./session-load-events.js";
 import { SessionManager } from "./session-manager.ts";
-import { admitSessionManagerOpen, physicalForkHeader } from "./session-manager-core.ts";
+import { physicalForkHeader } from "./session-manager-core.ts";
 import { createSessionId } from "./session-manager-validation.ts";
 import { prepareSessionOpenMarkers } from "./session-open-markers.js";
 import { registerStartupRollback, rollbackStartup } from "./session-startup-rollback.ts";
@@ -115,6 +115,7 @@ import { defaultSessionDatabasePathAsync } from "./storage/file-identity.js";
 import { validateProcessStorageAsync } from "./storage/process-selection.js";
 import { selectStorageAsync } from "./storage/selection.js";
 import { MemorySessionStore } from "./storage/session/memory-session-store.js";
+import { admitSessionManagerOpen } from "./storage/session/session-open-fence.js";
 import type { SessionStore } from "./storage/session/types.js";
 import { setUsageObservationStore, usageObservationStore } from "./storage/session/usage-observations.js";
 import { migrateDecisionModelSettings } from "./structured-output/resolver.js";

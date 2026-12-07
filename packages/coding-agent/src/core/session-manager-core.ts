@@ -86,11 +86,8 @@ import {
 	generateId,
 	validateSessionFileEntries,
 } from "./session-manager-validation.ts";
-import {
-	acquireSessionOpenMarker,
-	assertSessionNotOpenElsewhere,
-	holdSessionOpenMarker,
-} from "./session-open-markers.js";
+import * as sessionOpenMarkers from "./session-open-markers.js";
+import { assertSessionNotOpenElsewhere, holdSessionOpenMarker } from "./session-open-markers.js";
 import { listSessionStore } from "./session-store-list.js";
 import {
 	assertSessionBlobStore,
@@ -150,6 +147,7 @@ import {
 	type SessionParentRepair,
 	warnDamagedHistoryLinks,
 } from "./storage/session/parent-links.js";
+import { ADMIT_SESSION_MANAGER_OPEN, sqlSessionStoreOpenInfo } from "./storage/session/session-open-fence.js";
 import {
 	addEntryToHistoryTotals,
 	EMPTY_SESSION_HISTORY_TOTALS,
@@ -160,7 +158,6 @@ import {
 	witnessedIn,
 } from "./storage/session/session-resume.js";
 import { findMostRecentResumable, isBetterMostRecentCandidate } from "./storage/session/session-summary.js";
-import { sqlSessionStoreOpenInfo } from "./storage/session/session-transactions.js";
 import type {
 	BuiltInSessionStore,
 	OversizedSessionEntry,
@@ -345,32 +342,14 @@ interface OpenedSessionFence {
 }
 const openedSessionFences = new WeakMap<SessionManager, OpenedSessionFence>();
 
-/**
- * Admits a persisted `SessionManager` for live execution: commits and awaits its open marker before the session
- * becomes usable, fails closed if marker publication fails, and reloads the session under the committed marker if a
- * concurrent trim or rewrite changed its revision since it was opened.
- */
-export async function admitSessionManagerOpen(
-	manager: SessionManager,
-	agentDir = getAgentDir(),
+/** Acquires and awaits the open marker when this build's `session-open-markers` module provides it (safe across in-place updates). */
+function acquireOpenMarkerIfAvailable(
+	sessionId: string,
+	options: { readonly store?: SessionStore; readonly agentDir?: string },
 ): Promise<() => Promise<void>> {
-	if (!manager.isPersisted()) return async () => {};
-	const store = manager.getSessionStore();
-	const info = sqlSessionStoreOpenInfo(store);
-	if (store.openMarkers === undefined || info?.isReadOnly === true) return async () => {};
-	const sessionId = manager.getSessionId();
-	const release = await acquireSessionOpenMarker(sessionId, { store, agentDir });
-	try {
-		const fence = openedSessionFences.get(manager);
-		if (fence !== undefined && info !== undefined) {
-			const currentRevision = await info.readRevision(sessionId);
-			if (currentRevision !== undefined && currentRevision !== fence.revision) await fence.reload();
-		}
-		return release;
-	} catch (error) {
-		await release();
-		throw error;
-	}
+	const acquire = (sessionOpenMarkers as Partial<Pick<typeof sessionOpenMarkers, "acquireSessionOpenMarker">>)
+		.acquireSessionOpenMarker;
+	return acquire === undefined ? Promise.resolve(async () => {}) : acquire(sessionId, options);
 }
 interface SessionOpenHold {
 	count: number;
@@ -446,7 +425,7 @@ async function readStoredSession(
 	if (store.openMarkers === undefined || info?.isReadOnly === true) return read();
 	// Fence the read against concurrent tool-output trims: the open marker commits before any entry is read (waiting
 	// for an active trim batch on this session or any sharing parent to finish) and blocks new trims while reading.
-	const release = await acquireSessionOpenMarker(sessionId, { store });
+	const release = await acquireOpenMarkerIfAvailable(sessionId, { store });
 	try {
 		return await read();
 	} finally {
@@ -1407,6 +1386,30 @@ export class SessionManager {
 
 	getOmittedHistoryTotals(): SessionHistoryTotals | undefined {
 		return this.omittedTotals;
+	}
+
+	/**
+	 * @internal Admits a persisted `SessionManager` for live execution (commits and awaits its open marker before the
+	 * session becomes usable, fails closed on marker write error, and reloads if a trim changed its revision since open).
+	 */
+	async [ADMIT_SESSION_MANAGER_OPEN](agentDir = getAgentDir()): Promise<() => Promise<void>> {
+		if (!this.isPersisted()) return async () => {};
+		const store = this.store;
+		const info = sqlSessionStoreOpenInfo(store);
+		if (store.openMarkers === undefined || info?.isReadOnly === true) return async () => {};
+		const sessionId = this.sessionId;
+		const release = await acquireOpenMarkerIfAvailable(sessionId, { store, agentDir });
+		try {
+			const fence = openedSessionFences.get(this);
+			if (fence !== undefined && info !== undefined) {
+				const currentRevision = await info.readRevision(sessionId);
+				if (currentRevision !== undefined && currentRevision !== fence.revision) await fence.reload();
+			}
+			return release;
+		} catch (error) {
+			await release();
+			throw error;
+		}
 	}
 
 	/**

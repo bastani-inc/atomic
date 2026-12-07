@@ -113,6 +113,12 @@ import {
 	validateSessionParentWrites,
 } from "./parent-links.js";
 import {
+	POSTGRES_SCOPED_LOCK_KEY_SQL,
+	registerSqlSessionStoreOpenInfo,
+	renderSessionOpenTrimFenceTrigger,
+	sessionOpenLockDomain,
+} from "./session-open-fence.js";
+import {
 	SESSION_PAGE_INDEXES,
 	SESSION_PAGES_DOMAIN,
 	SESSION_PAGES_REVISION,
@@ -157,13 +163,7 @@ import {
 	type SessionSummaryState,
 	type SessionSummaryText,
 } from "./session-summary.js";
-import {
-	POSTGRES_SCOPED_LOCK_KEY_SQL,
-	registerSqlSessionStoreOpenInfo,
-	renderSessionOpenTrimFenceTrigger,
-	sessionOpenLockDomain,
-	sessionWriteTransaction,
-} from "./session-transactions.js";
+import { sessionWriteTransaction } from "./session-transactions.js";
 import { sharedHistorySwitchHost } from "./shared-history-switch.js";
 import { snapshotEpochFunctionPrelude, snapshotReferenceTransaction } from "./snapshot-epoch.js";
 import { noteSnapshotGeneration, registerArchiveLoad } from "./snapshot-generation.ts";
