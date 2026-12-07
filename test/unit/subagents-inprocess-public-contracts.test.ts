@@ -459,6 +459,49 @@ test("wait and status report OutputUnavailable for SDK output that never had a p
 	}
 });
 
+test("a wait on a released attempt says why its output was not kept and where its transcript continues", async () => {
+	const cwd = makeRoot();
+	const { execute } = executor(cwd, new TestEvents());
+	const host = new AgentTaskHost({ scope: { kind: "session", sessionId: cwd }, authorizeLaunch() {} });
+	const ctx = { ...context(cwd), getAgentTaskHost: () => host };
+	try {
+		const started = await host.startAgentTask(
+			{ kind: "agent", agent: "worker", task: "build, then wait for it" },
+			"released-output" as OperationId,
+			({ ref }) => {
+				const [record] = host.taskRecords(new Set([ref.taskId]));
+				assert.ok(record);
+				return {
+					result: Promise.resolve({
+						kind: "cancelled",
+						cause: "pause",
+						released: { waitingOn: [{ toolCallId: "call_5", toolName: "bash" }] },
+						output: { ...record.output, byteCount: "159" },
+					}),
+					cleanup: Promise.resolve({ kind: "reaped" }),
+				};
+			},
+		);
+		assert.ok(started.ok);
+		const id = started.value.taskId;
+
+		const result = await execute.execute(
+			"wait",
+			{ action: "wait", id },
+			new AbortController().signal,
+			undefined,
+			ctx,
+		);
+
+		assert.equal(
+			text(result).split("\n\n").at(-1),
+			`Output of ${id} (released · waiting on bash (call_5)) is unavailable: it was released while it waited, so this attempt keeps no output of its own; its session continues in its next attempt. Open /tasks ${id} to read its transcript.`,
+		);
+	} finally {
+		await host.close("session-close");
+	}
+});
+
 test("owner task cancellation reaches a real child and wait preserves raw cancellation under a killed receipt", async () => {
 	{
 		const field = "owner";

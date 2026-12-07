@@ -275,6 +275,11 @@ export async function readSettledOutput(
 					`The private copy is no longer in the recent output cache. See the earlier result or open /tasks ${settled.taskId} for the child's transcript.`,
 				);
 			}
+			// A released attempt keeps no output: its session goes on in the attempt that wakes it.
+			if (page.error.code === "OutputUnavailable" && settled.result.kind === "cancelled" && settled.result.released)
+				return unavailable(
+					`it was released while it waited, so this attempt keeps no output of its own; its session continues in its next attempt. Open /tasks ${settled.taskId} to read its transcript.`,
+				);
 			return unavailable(page.error.message);
 		}
 		const decoder = new TextDecoder();
