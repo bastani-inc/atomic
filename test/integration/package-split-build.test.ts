@@ -672,6 +672,29 @@ test(
 			noneRetired.stderr,
 			/split-dist: \S+ imports dist\/\S+ on demand, and no module of this package compiles to \S+; keep a module at that path or declare dist\/\S+ in in-place-update\/retired\.json/,
 		);
+		// A key retires the module at exactly the path it names in dist: one with dist/ in another place retires nothing.
+		const misnamed = join(dirname(nodeModules), "misnamed-retired-module");
+		compiledPackage(misnamed);
+		const retiredFile = join(misnamed, "in-place-update", "retired.json");
+		const retired = JSON.parse(fs.readFileSync(retiredFile, "utf8")) as {
+			modules: Record<string, Record<string, string>>;
+		};
+		const modules = retired.modules["@bastani/atomic"]!;
+		assert.ok(
+			"dist/cli/storage-search-session.js" in modules,
+			"0.10.3 imports this module on demand, and it is retired",
+		);
+		modules["cli/dist/storage-search-session.js"] = modules["dist/cli/storage-search-session.js"]!;
+		delete modules["dist/cli/storage-search-session.js"];
+		fs.writeFileSync(retiredFile, JSON.stringify(retired));
+		const misnamedSplit = spawnSync(process.execPath, [join(misnamed, "scripts", "split-dist.mjs")], {
+			encoding: "utf8",
+		});
+		assert.notEqual(misnamedSplit.status, 0);
+		assert.match(
+			misnamedSplit.stderr,
+			/split-dist: \S+ imports dist\/cli\/storage-search-session\.js on demand, and no module of this package compiles to it; keep a module at that path or declare dist\/cli\/storage-search-session\.js in in-place-update\/retired\.json/,
+		);
 	},
 	LAYOUT_TIMEOUT_MS,
 );
