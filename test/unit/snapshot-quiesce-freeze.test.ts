@@ -1533,7 +1533,7 @@ describe("what counts as a change on a real XFS mount", () => {
 	);
 
 	test.skipIf(!canMountXfs)(
-		"wake with no save since, then restore refuses as can't tell without --force and replaces with --force",
+		"wake with its checkpoint binding missing refuses as can't tell without --force and replaces with --force",
 		async () => {
 			const wt = await xfsWorktree("atomic-xfs-wake-cant-tell-");
 			try {
@@ -1541,7 +1541,7 @@ describe("what counts as a change on a real XFS mount", () => {
 				const gen1 = await wt.save();
 				if (!gen1.saved) throw new Error(gen1.error.message);
 
-				// Wake B at gen 1: binds parent only, no idle reference until its first save.
+				// Wake B at gen 1, then remove its checkpoint binding so no verified reference exists.
 				const mountB = join(wt.root, "mnt-b");
 				wt.mounts.push(mountB);
 				const wokeB = await restoreSnapshot({
@@ -1552,6 +1552,8 @@ describe("what counts as a change on a real XFS mount", () => {
 					env: {},
 				});
 				assert.equal(wokeB.status, "restored");
+				const { stateDir: stateB } = await resolveWorktreeStateDir(wt.snapshots.imageDir, mountB);
+				rmSync(join(stateB, "checkpoint.json"), { force: true });
 
 				// A advances chain to gen 2.
 				writeFileSync(join(wt.mountA, "work.txt"), "second\n");
@@ -1568,7 +1570,7 @@ describe("what counts as a change on a real XFS mount", () => {
 				}).catch((error: unknown) => error);
 				assert.ok(isSnapshotError(refused) && refused.code === "chain-conflict", String(refused));
 				assert.match(refused.message, /can't tell whether it has unsaved changes/u);
-				assert.match(refused.message, /saved checkpoint copy/u);
+				assert.match(refused.message, /verified checkpoint copy/u);
 				assert.equal(readFileSync(join(mountB, "work.txt"), "utf8"), "first\n");
 
 				// With --force it replaces cleanly.

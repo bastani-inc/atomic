@@ -847,6 +847,96 @@ export async function cloneImageReflinkOrCopy(
 	}
 }
 
+/**
+ * Reflink-clones a verified open regular-file descriptor (`sourceHandle`) on Linux directly through
+ * `/proc/<pid>/fd/<fd>` (never reopening the source pathname), seals the destination on an open
+ * `O_RDONLY | O_NOFOLLOW` descriptor, and returns that still-open verified descriptor of the single-link copy.
+ * When `publish` is true (default), stages inside a private `0o700` folder beside `destPath`, publishes without
+ * replacing, and removes the staging folder before verifying `nlink === 1`. When `publish` is false, clones directly
+ * into `destPath` (caller already created a private `0o700` parent folder). Caller must close `handle`.
+ */
+export async function cloneLinuxFdReflink(options: {
+	readonly sourceHandle: FileHandle;
+	readonly destPath: string;
+	readonly expectedSize: bigint;
+	readonly mode?: number;
+	readonly publish?: boolean;
+	readonly signal?: AbortSignal;
+}): Promise<{ readonly handle: FileHandle; readonly stat: BigIntStats }> {
+	if (process.platform !== "linux") {
+		throw new Error("cloneLinuxFdReflink is supported on Linux only");
+	}
+	const mode = options.mode ?? 0o400;
+	const procSrc = `/proc/${process.pid}/fd/${options.sourceHandle.fd}`;
+	const openFlags = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW;
+	if (options.publish === false) {
+		let handle: FileHandle | undefined;
+		try {
+			await copyFile(procSrc, options.destPath, fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE_FORCE);
+			handle = await open(options.destPath, openFlags);
+			await handle.chmod(mode);
+			const [finalStat, pathStat] = await Promise.all([
+				handle.stat({ bigint: true }),
+				lstat(options.destPath, { bigint: true }),
+			]);
+			if (
+				!finalStat.isFile() ||
+				!pathStat.isFile() ||
+				finalStat.nlink !== 1n ||
+				finalStat.dev !== pathStat.dev ||
+				finalStat.ino !== pathStat.ino ||
+				finalStat.size !== options.expectedSize ||
+				Number(finalStat.mode & 0o7777n) !== mode
+			) {
+				throw new Error(`"${options.destPath}" is not the private single-link clone Atomic created`);
+			}
+			return { handle, stat: finalStat };
+		} catch (error) {
+			await handle?.close().catch(() => {});
+			await unlink(options.destPath).catch(() => {});
+			throw error;
+		}
+	}
+	await mkdir(dirname(options.destPath), { recursive: true, mode: 0o700 });
+	const staging = await createPrivateCopyFolder(dirname(options.destPath));
+	const stagedPath = join(staging, copyFolderFileName(extname(options.destPath)));
+	let handle: FileHandle | undefined;
+	let published = false;
+	try {
+		await copyFile(procSrc, stagedPath, fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE_FORCE);
+		handle = await open(stagedPath, openFlags);
+		const stagedStat = await handle.stat({ bigint: true });
+		if (!stagedStat.isFile() || stagedStat.nlink !== 1n || stagedStat.size !== options.expectedSize) {
+			throw new Error(`"${stagedPath}" is not the private single-link clone Atomic created`);
+		}
+		await handle.chmod(mode);
+		await publishWithoutReplacing(stagedPath, options.destPath, options.signal);
+		published = true;
+		await rm(staging, { recursive: true, force: true });
+		const [finalStat, pathStat] = await Promise.all([
+			handle.stat({ bigint: true }),
+			lstat(options.destPath, { bigint: true }),
+		]);
+		if (
+			!finalStat.isFile() ||
+			!pathStat.isFile() ||
+			finalStat.nlink !== 1n ||
+			finalStat.dev !== pathStat.dev ||
+			finalStat.ino !== pathStat.ino ||
+			finalStat.size !== options.expectedSize ||
+			Number(finalStat.mode & 0o7777n) !== mode
+		) {
+			throw new Error(`"${options.destPath}" is not the private single-link clone Atomic published`);
+		}
+		return { handle, stat: finalStat };
+	} catch (error) {
+		await handle?.close().catch(() => {});
+		await rm(staging, { recursive: true, force: true }).catch(() => {});
+		if (published) await unlink(options.destPath).catch(() => {});
+		throw error;
+	}
+}
+
 /** Copies `srcPath` into `dst`, an empty file the caller opened for writing, writing only the blocks that aren't all zeros. */
 async function copyFileSparsePortable(srcPath: string, dst: FileHandle, signal?: AbortSignal): Promise<void> {
 	const src = await open(srcPath, "r");
@@ -2305,7 +2395,12 @@ const linuxFreezeGuards = new Map<string, FreezeGuard>();
  * Freezes `mountPoint` through a guard that unfreezes it if this process stops before {@link thawLinuxMount}, even
  * while the freeze is still running. Refuses with `busy` when the worktree is already frozen.
  */
-async function freezeLinuxMount(mountPoint: string, imagePath: string, signal?: AbortSignal): Promise<void> {
+export async function freezeLinuxMount(
+	mountPoint: string,
+	imagePath: string,
+	signal?: AbortSignal,
+	expectBacking?: FileIdentity,
+): Promise<void> {
 	const prefix = await linuxNeedsPrivilegePrefix();
 	const action = `freeze "${mountPoint}"`;
 	if (prefix === null) throw linuxPrivilegesError(action);
@@ -2313,7 +2408,10 @@ async function freezeLinuxMount(mountPoint: string, imagePath: string, signal?: 
 	const fsfreeze = await findPrivilegedProgram("fsfreeze");
 	if (fsfreeze === undefined) throw await missingToolsError(["fsfreeze"]);
 	// The pause acts through the folder opened and verified right here, so it can only reach the worktree's own image.
-	const root = await openWorktreeImageRootOrRefuse(mountPoint, imagePath);
+	const root = await openWorktreeImageRootOrRefuse(mountPoint, imagePath, {
+		...(expectBacking ? { expectBacking } : {}),
+		...(signal ? { signal } : {}),
+	});
 	let guard: FreezeGuard;
 	try {
 		guard = await freezeUnderGuard(root.fd, [...prefix, fsfreeze], signal);
@@ -2343,7 +2441,7 @@ async function freezeLinuxMount(mountPoint: string, imagePath: string, signal?: 
  * but bounding each attempt. If both attempts fail the error names the exact command that resumes writes,
  * and the freeze's guard tries once more.
  */
-async function thawLinuxMount(mountPoint: string): Promise<void> {
+export async function thawLinuxMount(mountPoint: string): Promise<void> {
 	const guard = linuxFreezeGuards.get(resolve(mountPoint));
 	linuxFreezeGuards.delete(resolve(mountPoint));
 	let lastError: unknown;
@@ -2434,13 +2532,39 @@ async function loopBackingFileOfDevice(dev: bigint): Promise<string | undefined>
 	return backing.trim() === "" ? undefined : backing.trim();
 }
 
+/** Verifies in the kernel via system `losetup` that loop block device `loopDev` backs `expected` `(dev, ino)`. */
+async function loopDeviceBacksInode(loopDev: bigint, expected: FileIdentity, signal?: AbortSignal): Promise<boolean> {
+	const { major, minor } = deviceNumbers(loopDev);
+	if (String(major) !== LOOP_MAJOR) return false;
+	const sysBlock = await realpath(`/sys/dev/block/${major}:${minor}`).catch(() => undefined);
+	if (sysBlock === undefined) return false;
+	const loopName = basename(sysBlock);
+	if (!/^loop\d+$/u.test(loopName)) return false;
+	const listed = await runLinuxSystemTool(
+		"losetup",
+		["--list", "--noheadings", "--raw", "--output", "BACK-MAJ:MIN,BACK-INO", `/dev/${loopName}`],
+		`verify backing file of "/dev/${loopName}"`,
+		signal,
+	).catch((error) => {
+		if (signal?.aborted) throw error;
+		return undefined;
+	});
+	if (listed === undefined) return false;
+	return listed.stdout.trim() === `${linuxDeviceNumber(expected.dev.toString())} ${expected.ino}`;
+}
+
 /**
  * Opens the worktree folder `mountPoint` when the file system it shows is the worktree's own disk image: a loop device
- * whose backing file resolves to `imagePath`. Any other file system, or one Atomic can't identify, gives `undefined`.
+ * whose backing file resolves to `imagePath` (and, when `expectBacking` is given, whose kernel loop backing `(dev, ino)`
+ * matches `expectBacking`). Any other file system, or one Atomic can't identify, gives `undefined`.
  * A privileged pause or trim then acts through this open folder (`/proc/<pid>/fd/<fd>`), so it reaches that file
  * system only, whatever is mounted at the folder afterwards.
  */
-export async function openWorktreeImageRoot(mountPoint: string, imagePath: string): Promise<FileHandle | undefined> {
+export async function openWorktreeImageRoot(
+	mountPoint: string,
+	imagePath: string,
+	options?: { readonly expectBacking?: FileIdentity; readonly signal?: AbortSignal },
+): Promise<FileHandle | undefined> {
 	const root = await open(mountPoint, "r").catch(() => undefined);
 	if (root === undefined) return undefined;
 	try {
@@ -2451,17 +2575,31 @@ export async function openWorktreeImageRoot(mountPoint: string, imagePath: strin
 			),
 			realpath(imagePath).catch(() => undefined),
 		]);
-		if (shown.isDirectory() && backing !== undefined && backing === image) return root;
-	} catch {
-		// Not identified: refused below.
+		if (
+			shown.isDirectory() &&
+			backing !== undefined &&
+			backing === image &&
+			(options?.expectBacking === undefined ||
+				(await loopDeviceBacksInode(shown.dev, options.expectBacking, options.signal)))
+		) {
+			return root;
+		}
+	} catch (error) {
+		await root.close().catch(() => {});
+		if (options?.signal?.aborted) throw error;
+		return undefined;
 	}
 	await root.close().catch(() => {});
 	return undefined;
 }
 
 /** {@link openWorktreeImageRoot}, refusing with `not-mounted` and what the folder shows when it isn't the image. */
-async function openWorktreeImageRootOrRefuse(mountPoint: string, imagePath: string): Promise<FileHandle> {
-	const root = await openWorktreeImageRoot(mountPoint, imagePath);
+async function openWorktreeImageRootOrRefuse(
+	mountPoint: string,
+	imagePath: string,
+	options?: { readonly expectBacking?: FileIdentity; readonly signal?: AbortSignal },
+): Promise<FileHandle> {
+	const root = await openWorktreeImageRoot(mountPoint, imagePath, options);
 	if (root !== undefined) return root;
 	const mounted = await getLinuxMountedBackingImage(mountPoint);
 	throw new SnapshotError({
