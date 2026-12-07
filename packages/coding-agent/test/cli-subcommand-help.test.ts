@@ -21,6 +21,7 @@ const tempDirs: string[] = [];
 
 afterEach(() => {
 	process.exitCode = undefined;
+	vi.unstubAllEnvs();
 	vi.restoreAllMocks();
 	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -275,9 +276,14 @@ describe("CLI subcommand and sub-subcommand --help / -h sweep", () => {
 			}) as typeof stream.write);
 			return () => chunks.join("");
 		};
+		const dir = mkdtempSync(join(tmpdir(), "atomic-help-usage-"));
+		tempDirs.push(dir);
 		const runUsage = async (argv: string[]) => {
 			process.exitCode = undefined;
 			vi.restoreAllMocks();
+			vi.stubEnv("ATOMIC_CODING_AGENT_DIR", join(dir, "agent"));
+			vi.stubEnv("ATOMIC_OFFLINE", "1");
+			vi.stubEnv("ATOMIC_SKIP_VERSION_CHECK", "1");
 			const stdout = capture(process.stdout);
 			const stderr = capture(process.stderr);
 			vi.spyOn(process, "exit").mockImplementation(((code?: number | string | null) => {
