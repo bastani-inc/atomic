@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
+	chmodSync,
 	copyFileSync,
 	existsSync,
 	mkdirSync,
@@ -1679,6 +1680,167 @@ describe("giving a worktree image its disk identity", () => {
 		await assignWorktreeImageIdentity({ imagePath: image, format: "apfs-sparseimage", chain: "chain-c" });
 
 		assert.equal(sha256(image), before);
+	});
+});
+
+controllerTest("the staged copy of a generation saved while its worktree was attached", () => {
+	/**
+	 * A staged copy as a restore or fork unpacks a generation a turn-end save read through a shadow copy of the attached
+	 * image: its header names the log Windows was writing. diskpart's attach and detach leave the same copy with its log
+	 * written in, unless `playsBack` is false.
+	 */
+	function stagedCopy(w: World, options: { readonly playsBack?: boolean } = {}): string {
+		const staged = join(w.dir, "images", ".atomic-restore-stage-1.vhdx");
+		writeVhdxFixture(staged);
+		const playedBack = join(w.dir, "stage-played-back.vhdx");
+		copyFileSync(staged, playedBack);
+		markVhdxLogPending(staged, PENDING_LOG);
+		if (options.playsBack !== false) {
+			w.standIn.update((model) => {
+				model.diskpartWritesSelected = playedBack;
+			});
+		}
+		return staged;
+	}
+
+	test("has its log played back, then gets its chain's identity", async () => {
+		const w = world();
+		const staged = stagedCopy(w);
+		const want = await identityOfChain(w, "chain-c");
+
+		await assignWorktreeImageIdentity({ imagePath: staged, format: "vhdx-ntfs", chain: "chain-c" });
+
+		const calls = w.standIn.callsTo("diskpart.exe");
+		assert.equal(calls.length, 1);
+		// diskpart plays back the copy moved aside under a name no clean-up removes; it is moved back after.
+		assert.match(
+			calls[0]![0]!,
+			/^select vdisk file=".*\.atomic-kept-stage-[0-9a-f-]+\.vhdx" \| attach vdisk \| detach vdisk$/u,
+		);
+		assert.deepEqual(await readVhdxIdentity(staged), want);
+		assert.deepEqual(
+			readdirSync(dirname(staged)).filter((name) => name.startsWith(".atomic-kept-stage-")),
+			[],
+		);
+	});
+
+	test("refuses when diskpart fails, with one script that stops at its failed step", async () => {
+		const w = world();
+		const staged = stagedCopy(w);
+		w.standIn.update((model) => {
+			model.diskpartExit = 4;
+		});
+
+		const error = await rejection(
+			assignWorktreeImageIdentity({ imagePath: staged, format: "vhdx-ntfs", chain: "chain-c" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.match(error.message, /its log is still there after diskpart/u);
+		assert.equal(w.standIn.callsTo("diskpart.exe").length, 1);
+		assert.ok(existsSync(staged), "the copy is back where the command's clean-up removes it");
+	});
+
+	test("plays nothing back in a copy Windows says is attached already", async () => {
+		const w = world();
+		const staged = stagedCopy(w);
+		w.standIn.update((model) => {
+			model.images[staged] = 9;
+			model.attached = [staged];
+		});
+
+		const error = await rejection(
+			assignWorktreeImageIdentity({ imagePath: staged, format: "vhdx-ntfs", chain: "chain-c" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.match(error.message, /Windows says the copy is attached already/u);
+		assert.deepEqual(w.standIn.callsTo("diskpart.exe"), []);
+		assert.deepEqual(w.standIn.read().attached, [staged], "the attachment is left as it was");
+	});
+
+	test("keeps the copy and says how to detach it when it is still attached after diskpart", async () => {
+		const w = world();
+		const staged = stagedCopy(w);
+		w.standIn.update((model) => {
+			model.diskpartLeavesSelectedAttached = true;
+		});
+
+		const error = await rejection(
+			assignWorktreeImageIdentity({ imagePath: staged, format: "vhdx-ntfs", chain: "chain-c" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		const kept = /Dismount-DiskImage -ImagePath '([^']*\.atomic-kept-stage-[0-9a-f-]+\.vhdx)'/u.exec(
+			error.message,
+		)?.[1];
+		assert.ok(kept !== undefined, error.message);
+		assert.ok(existsSync(kept), "the copy is kept where the message says, under a name no clean-up removes");
+		assert.ok(!existsSync(staged), "nothing is left under the staging name for the command's clean-up");
+		assert.doesNotMatch(error.message, /Nothing was mounted|administrator shell/u);
+		assert.equal(w.standIn.callsTo("diskpart.exe").length, 1);
+	});
+
+	test("runs no diskpart when the copy can't be moved aside first", async () => {
+		const w = world();
+		const staged = stagedCopy(w);
+		chmodSync(dirname(staged), 0o500);
+		cleanups.push(() => chmodSync(dirname(staged), 0o700));
+
+		const error = await rejection(
+			assignWorktreeImageIdentity({ imagePath: staged, format: "vhdx-ntfs", chain: "chain-c" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.match(error.message, /it couldn't be moved aside before the play-back/u);
+		assert.deepEqual(w.standIn.callsTo("diskpart.exe"), []);
+		assert.ok(existsSync(staged));
+	});
+
+	test("plays nothing back in a copy whose folder another account can change", async () => {
+		const w = world();
+		const staged = stagedCopy(w);
+		chmodSync(dirname(staged), 0o777);
+
+		const error = await rejection(
+			assignWorktreeImageIdentity({ imagePath: staged, format: "vhdx-ntfs", chain: "chain-c" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.match(error.message, /Atomic plays a copy's log back only in a folder no other account can change/u);
+		assert.deepEqual(w.standIn.callsTo("diskpart.exe"), []);
+	});
+
+	test("starts no play-back when the command was stopped before it", async () => {
+		const w = world();
+		const staged = stagedCopy(w);
+		const stop = new AbortController();
+		stop.abort(new Error("the restore stopped"));
+
+		await assert.rejects(
+			assignWorktreeImageIdentity({ imagePath: staged, format: "vhdx-ntfs", chain: "chain-c", signal: stop.signal }),
+			/the restore stopped/u,
+		);
+		assert.deepEqual(w.standIn.callsTo("diskpart.exe"), []);
+	});
+
+	test("refuses, without sending anyone to the staged copy, when its log can't be played back", async () => {
+		const w = world();
+		const staged = stagedCopy(w, { playsBack: false });
+		const before = sha256(staged);
+
+		const error = await rejection(
+			assignWorktreeImageIdentity({ imagePath: staged, format: "vhdx-ntfs", chain: "chain-c" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "io");
+		assert.match(error.message, /still holds changes in its VHDX log/u);
+		assert.match(error.message, /its log is still there after diskpart/u);
+		assert.match(error.message, /No worktree folder changed; run the command again\./u);
+		assert.ok(!error.message.includes(staged), error.message);
+		assert.doesNotMatch(error.message, /select vdisk|Mount-DiskImage|Dismount-DiskImage/u);
+		assert.equal(sha256(staged), before, "its identity is left as it was");
 	});
 });
 
