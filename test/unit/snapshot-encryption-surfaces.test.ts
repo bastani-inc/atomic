@@ -12,10 +12,14 @@ import {
 	openSnapshotObjectStore,
 	registerSnapshotObjectStoreProvider,
 	type SnapshotEncryptionOptions,
+	type SnapshotObjectStore,
+	sha256Bytes,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import {
+	baseMetadataObjectKey,
 	ensureSnapshotBase,
 	initSnapshotWorktree,
+	loadBaseRefFromStore,
 	prepareSnapshotBase,
 	restoreSnapshot,
 	type SnapshotSdkOptions,
@@ -657,5 +661,47 @@ describe("a base store with its own key", () => {
 		namesOnlyTheBaseKey(refused.output, "--base-encryption-key-file");
 		const ensured = await host("--base-encryption-key-file", baseKeyFile);
 		assert.equal(ensured.code, 0, ensured.output);
+	});
+
+	test("names the base store's key through a provider's frozen, shared store, and leaves that store as it was", async () => {
+		const sandbox = createSnapshotSandbox("atomic-base-key-provider-");
+		const baseDir = join(sandbox.root, "base-store");
+		mkdirSync(baseDir, { mode: 0o700 });
+		const url = pathToFileURL(baseDir).toString();
+		const baseId = `base-${"ab".repeat(16)}`;
+		const record = new TextEncoder().encode("{}");
+		const keyed = await openSnapshotObjectStore({ url, encryption: { mode: "aes-256-gcm", key: KEY } });
+		await keyed.putIfAbsent(baseMetadataObjectKey(baseId), record, {
+			sha256: sha256Bytes(record),
+			size: record.byteLength,
+		});
+		await keyed.close();
+		const real = await openSnapshotObjectStore({ url });
+		// A provider may hand out one frozen store for every open.
+		const shared = Object.freeze({
+			storageType: real.storageType,
+			url: real.url,
+			get: (key: string, options?: Parameters<SnapshotObjectStore["get"]>[1]) => real.get(key, options),
+			close: async () => {},
+		}) as unknown as SnapshotObjectStore;
+		const unregister = registerSnapshotObjectStoreProvider("file", () => shared);
+		try {
+			const base = await openSnapshotObjectStore({
+				url,
+				ownKeyNames: { keyFile: "--base-encryption-key-file", key: "--base-encryption-key-file" },
+			});
+			await assert.rejects(loadBaseRefFromStore(base, baseId), (error: unknown) => {
+				assert.ok(error instanceof Error);
+				assert.equal((error as { code?: string }).code, "invalid-setting");
+				assert.ok(error.message.includes("pass its path as --base-encryption-key-file"), error.message);
+				return true;
+			});
+			assert.equal(Object.hasOwn(shared, "ownKeySetting"), false);
+			const storage = await openSnapshotObjectStore({ url });
+			assert.equal(storage.ownKeySetting, undefined);
+		} finally {
+			unregister();
+			await real.close();
+		}
 	});
 });

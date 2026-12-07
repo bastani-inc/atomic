@@ -164,8 +164,7 @@ export async function openSnapshotObjectStore(options: OpenSnapshotObjectStoreOp
 		);
 	} else {
 		const own = ownKeySetting(options, false);
-		// A store without a key reads what client-side encryption wrote as bytes; its readers refuse them, naming this.
-		if (own !== undefined) Object.defineProperty(store, "ownKeySetting", { value: own, enumerable: true });
+		if (own !== undefined) store = new KeylessBaseStore(store, own);
 	}
 
 	if (options.cacheDir !== undefined && options.cacheDir.trim() !== "") {
@@ -177,4 +176,83 @@ export async function openSnapshotObjectStore(options: OpenSnapshotObjectStoreOp
 	}
 
 	return store;
+}
+
+/**
+ * A separate base store opened without a key, for this open only: it names `ownKeySetting`, the setting that gives the
+ * base store its own key, so a reader of what client-side encryption wrote refuses it naming that setting. Everything
+ * else goes to the store it wraps, which is never changed: a provider may hand out one frozen store for every open.
+ */
+class KeylessBaseStore implements SnapshotObjectStore {
+	readonly storageType: SnapshotObjectStore["storageType"];
+	readonly url: string;
+	readonly cacheNamespace?: string;
+	readonly usesHostCredential?: boolean;
+	readonly dataObjectPrefix?: string;
+	readonly storedObjectKey?: (key: string) => string;
+	readonly putConditional?: SnapshotObjectStore["putConditional"];
+	readonly writeProbe?: SnapshotObjectStore["writeProbe"];
+	private readonly inner: SnapshotObjectStore;
+	readonly ownKeySetting: string;
+
+	constructor(inner: SnapshotObjectStore, ownKeySetting: string) {
+		this.inner = inner;
+		this.ownKeySetting = ownKeySetting;
+		this.storageType = inner.storageType;
+		this.url = inner.url;
+		this.cacheNamespace = inner.cacheNamespace;
+		this.usesHostCredential = inner.usesHostCredential;
+		this.dataObjectPrefix = inner.dataObjectPrefix;
+		const { storedObjectKey, putConditional, writeProbe } = inner;
+		if (typeof storedObjectKey === "function") this.storedObjectKey = (key) => storedObjectKey.call(inner, key);
+		if (typeof putConditional === "function") {
+			this.putConditional = (key, source, options) => putConditional.call(inner, key, source, options);
+		}
+		if (typeof writeProbe === "function")
+			this.writeProbe = (payload, signal) => writeProbe.call(inner, payload, signal);
+	}
+
+	putIfAbsent(...args: Parameters<SnapshotObjectStore["putIfAbsent"]>) {
+		return this.inner.putIfAbsent(...args);
+	}
+
+	head(...args: Parameters<SnapshotObjectStore["head"]>) {
+		return this.inner.head(...args);
+	}
+
+	get(...args: Parameters<SnapshotObjectStore["get"]>) {
+		return this.inner.get(...args);
+	}
+
+	getToFile(...args: Parameters<SnapshotObjectStore["getToFile"]>) {
+		return this.inner.getToFile(...args);
+	}
+
+	listPage(...args: Parameters<SnapshotObjectStore["listPage"]>) {
+		return this.inner.listPage(...args);
+	}
+
+	list(...args: Parameters<SnapshotObjectStore["list"]>) {
+		return this.inner.list(...args);
+	}
+
+	deleteMany(...args: Parameters<SnapshotObjectStore["deleteMany"]>) {
+		return this.inner.deleteMany(...args);
+	}
+
+	touch(...args: Parameters<SnapshotObjectStore["touch"]>) {
+		return this.inner.touch(...args);
+	}
+
+	getHead(...args: Parameters<SnapshotObjectStore["getHead"]>) {
+		return this.inner.getHead(...args);
+	}
+
+	compareAndSwapHead(...args: Parameters<SnapshotObjectStore["compareAndSwapHead"]>) {
+		return this.inner.compareAndSwapHead(...args);
+	}
+
+	close() {
+		return this.inner.close();
+	}
 }
