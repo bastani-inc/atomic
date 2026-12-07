@@ -33,6 +33,8 @@ export interface FakeDisk {
 	partitions: FakePartition[];
 	/** `RAW`, `GPT` or `MBR`; without it, `GPT` when the disk has partitions and `RAW` when it has none. */
 	PartitionStyle?: string;
+	/** Whether `Get-Disk` reports the disk read-only; without it, `Get-Disk` reports no `IsReadOnly`. */
+	IsReadOnly?: boolean;
 }
 
 /** The whole model, kept in a JSON file between the PowerShell runs of one test. */
@@ -221,7 +223,7 @@ function global:ConvertTo-FakePartition($disk, $p) {
 }
 function global:ConvertTo-FakeDisk($d) {
   $style = if ($d.PartitionStyle) { $d.PartitionStyle } elseif (@($d.partitions).Count -gt 0) { 'GPT' } else { 'RAW' }
-  [pscustomobject]@{ Number = $d.Number; Guid = $d.Guid; Location = $d.Location; IsOffline = $d.IsOffline; PartitionStyle = $style }
+  [pscustomobject]@{ Number = $d.Number; Guid = $d.Guid; Location = $d.Location; IsOffline = $d.IsOffline; PartitionStyle = $style; IsReadOnly = $d.IsReadOnly }
 }
 function global:Get-DiskImage {
   [CmdletBinding()] param([string]$ImagePath)

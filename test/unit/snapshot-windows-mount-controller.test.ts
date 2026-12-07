@@ -19,6 +19,7 @@ import { afterEach, describe, test, vi } from "vitest";
 import {
 	assignWorktreeImageIdentity,
 	attachImageReadOnly,
+	detachLeftoverReadOnlyCopy,
 	diskpartCanName,
 	KEPT_STAGE_PREFIX,
 	NewImageLeftAttached,
@@ -2180,3 +2181,30 @@ describe("the image paths diskpart's commands name exactly", () => {
 function escapeRegExp(text: string): string {
 	return text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 }
+
+controllerTest("detaching the read-only copy a killed restore left attached, on Windows", () => {
+	test("a copy whose folder and image path hold typographic apostrophes is checked and detached by that path", async () => {
+		const w = world();
+		// PowerShell reads U+2018 to U+201B as quote marks, as it reads '.
+		const copy = join(w.dir, "O\u2019Brien\u2018s \u201acopy\u201b it's");
+		const folder = join(copy, "files");
+		mkdirSync(folder, { recursive: true });
+		const image = join(copy, "generation.vhdx");
+		copyFileSync(w.image, image);
+		w.standIn.update((model) => {
+			knowImage(model, image, "{P3}", { folder });
+			const disk = model.disks.find((each) => each.Number === 3);
+			assert.ok(disk);
+			disk.IsReadOnly = true;
+		});
+
+		assert.equal(await detachLeftoverReadOnlyCopy(folder, image, "vhdx-ntfs"), true);
+
+		const looked = w.standIn.callsTo("Get-DiskImage");
+		assert.ok(looked.length > 0);
+		assert.deepEqual(new Set(looked.map(([path]) => path)), new Set([image]));
+		assert.deepEqual(w.standIn.callsTo("Remove-PartitionAccessPath"), [["3", "2", `${folder}\\`]]);
+		assert.deepEqual(w.standIn.callsTo("Dismount-DiskImage"), [[image]]);
+		assert.deepEqual(w.standIn.read().attached, []);
+	});
+});
