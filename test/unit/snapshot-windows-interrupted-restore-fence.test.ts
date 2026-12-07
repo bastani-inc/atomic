@@ -477,6 +477,16 @@ describe("a Windows rollback whose publish fails after its mount", () => {
 		}
 	}
 
+	/**
+	 * As Windows' attach does, rewrites the image's own bookkeeping; and a file is written in the worktree right after the
+	 * mount, so the listing read then can't show the image untouched on any host.
+	 */
+	function rewriteAndWrite(ctx: SnapshotMountContext): void {
+		const later = new Date(Date.now() + 60_000);
+		utimesSync(ctx.imagePath, later, later);
+		writeFileSync(join(ctx.mountPoint, "written-while-mounted.txt"), "new\n");
+	}
+
 	/** The store refuses the rollback's new manifest with `error`. */
 	function manifestRefused(error: Error): void {
 		const put = LocalSnapshotObjectStore.prototype.putIfAbsent;
@@ -538,8 +548,7 @@ describe("a Windows rollback whose publish fails after its mount", () => {
 		mockState.mountHook = (ctx) => {
 			mounts += 1;
 			if (mounts === 1) {
-				const later = new Date(Date.now() + 60_000);
-				utimesSync(ctx.imagePath, later, later);
+				rewriteAndWrite(ctx);
 				return;
 			}
 			throw new Error("The volume couldn't be mounted.");
@@ -567,10 +576,7 @@ describe("a Windows rollback whose publish fails after its mount", () => {
 
 	test("keeps both images in place when Windows can't say the rolled-back image is detached", async () => {
 		const { common, wt2, stateDir, image } = await rolledForward();
-		mockState.mountHook = (ctx) => {
-			const later = new Date(Date.now() + 60_000);
-			utimesSync(ctx.imagePath, later, later);
-		};
+		mockState.mountHook = rewriteAndWrite;
 		manifestRefused(new Error("RequestTimeTooSkewed"));
 		mockState.attachmentAnswer = "unknown";
 
