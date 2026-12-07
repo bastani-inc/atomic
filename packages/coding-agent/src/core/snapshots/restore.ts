@@ -3796,22 +3796,20 @@ export async function stageGenerationImage(options: {
 			{ ...manifest.base, imageFormat: manifest.imageFormat },
 			{ baseCacheDir: config.baseCacheDir, onProgress: options.onProgress, signal },
 		);
-		// Every layer is fetched and checked before any is applied.
-		const layerBdiffPaths: string[] = [];
-		for (const [index, layer] of layers.entries()) {
-			const outBdiffPath = join(options.stagingDir, `layer-${index + 1}.bdiff`);
-			await reassembleBdiffFromChunks(store, {
+		// Every layer is fetched and checked before any is applied, all of them in one pool, as a restore does.
+		const layerBdiffPaths = layers.map((_, index) => join(options.stagingDir, `layer-${index + 1}.bdiff`));
+		await reassembleBdiffsFromChunks(store, {
+			bdiffs: layers.map((layer, index) => ({
 				targetSize: layer.imageBytes,
 				baseSize: index === 0 ? manifest.base.imageBytes : layers[index - 1]!.imageBytes,
 				chunkSizeBytes: layer.chunkSizeBytes,
 				chunks: layer.chunks,
-				outBdiffPath,
-				maxDiffBytes: config.maxDiffBytes,
-				concurrency: 16,
-				signal,
-			});
-			layerBdiffPaths.push(outBdiffPath);
-		}
+				outBdiffPath: layerBdiffPaths[index]!,
+			})),
+			maxDiffBytes: config.maxDiffBytes,
+			concurrency: 16,
+			signal,
+		});
 		const imagePath = join(options.stagingDir, `generation${imageExtensionForFormat(localFormat)}`);
 		const applied = await applyLayersToStagedImage({
 			baseFile: ensuredBase.filePath,
