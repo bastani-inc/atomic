@@ -213,7 +213,12 @@ export class LocalAgentViewPort implements AgentViewPort {
 	}
 
 	readStatusNow(): AgentViewStatus {
-		return this.readStatus();
+		if (this.disposed) return this.current;
+		// Sent with the engine's answer instead of as a status event: the next event compares with it, as with one sent.
+		const next = this.readStatus();
+		this.current = next;
+		this.currentKey = JSON.stringify(next);
+		return next;
 	}
 
 	subscribe(listener: () => void): () => void {

@@ -606,4 +606,35 @@ describe("a message typed to the isolated engine's subagent while it works", () 
 			await child.cleanup();
 		}
 	});
+	test("typed again with the same text after Alt+Up took it back, is listed on the host at the engine's next update", async () => {
+		const toolHold = createGate();
+		const child = await createHarness({ tools: [holdTool(toolHold)] });
+		child.setResponses(busyTurnResponses());
+		const view = await isolatedSubagent(child);
+		try {
+			const turn = child.session.prompt("first").catch(() => {});
+			await toolHold.entered.promise;
+			await waitFor("the subagent working on the host", () => view.port.status().busy);
+			const steering = hostSteering(view.port);
+			assert.deepEqual(await steering.submit("same text", "auto"), { kind: "queued" });
+			await waitFor("the message listed on the host", () =>
+				view.port.status().queued.steering.includes("same text"),
+			);
+			assert.deepEqual((await steering.restoreAll(() => ""))?.messages, ["same text"]);
+			assert.deepEqual(view.port.status().queued.steering, []);
+
+			// The subagent's queue is as it was before Alt+Up: the engine still tells the host, which took the empty one.
+			assert.deepEqual(await steering.submit("same text", "auto"), { kind: "queued" });
+			assert.deepEqual(child.session.getSteeringMessages(), ["same text"]);
+			await flush();
+			assert.deepEqual(view.port.status().queued.steering, ["same text"]);
+
+			toolHold.release.resolve();
+			await turn;
+		} finally {
+			toolHold.release.resolve();
+			await view.dispose();
+			await child.cleanup();
+		}
+	});
 });
