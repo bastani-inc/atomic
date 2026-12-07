@@ -172,6 +172,24 @@ export class CustomMessageComponent extends Container {
 		return rowsFrom(this.spacer.render(width).length, this.render(width).length);
 	}
 
+	rendererClickTargetAtRow(
+		row: number,
+		_width: number,
+		height: number,
+	): { readonly component: Component; readonly row: number; readonly height: number } | null | undefined {
+		if (this.disposed) return null;
+		const role = this.noticeGroupRole;
+		if (role.kind === "standalone") return undefined;
+		if (!role.group.groupExpanded || !isNoticeMemberExpanded(role, this.memberExpanded, this.memberExpandedEpoch)) {
+			return null;
+		}
+		if (role.kind === "head") {
+			if (row < 2) return null;
+			return { component: this, row: row - 1, height: Math.max(1, height - 1) };
+		}
+		return { component: this, row: row + 1, height: height + 1 };
+	}
+
 	toggleClickAtRow(row: number, _width: number): boolean | undefined {
 		if (this.disposed) return undefined;
 		const role = this.noticeGroupRole;

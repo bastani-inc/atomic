@@ -99,7 +99,7 @@ import { TaskInspector } from "./task-inspector.js";
 import { renderTaskFooter } from "./task-list.js";
 import { pagedNotices } from "./task-transcript-notices.ts";
 import type { TaskTranscriptEnvironment } from "./task-transcript-page.ts";
-import { isClickedGroup } from "./transcript-block-clicks.ts";
+import { isClickedGroup, offerBlockRendererClick } from "./transcript-block-clicks.ts";
 import { type AgentTokenMeterSnapshot, type MeteredRunMessage, runInProgress } from "./working-run-meter.ts";
 
 export interface SavedPageHandle {
@@ -908,6 +908,11 @@ export class ChatSessionHost<TExtraEntry extends ChatTranscriptEntryLike = never
 		if (hit === undefined || hit.component !== state.transcriptComponent) return undefined;
 		const clicked = state.transcriptComponent.clickedEntries(hit.width, hit.row);
 		if (clicked === undefined) return undefined;
+		const targetBlock = clicked.blocks[0];
+		if (targetBlock !== undefined) {
+			const offered = offerBlockRendererClick(targetBlock, hit.width, clicked.bodyRow, clicked.bodyHeight, event);
+			if (offered) return offered;
+		}
 		// The entries are drawn again with the click's expansion.
 		const expandEntries = (entries: readonly ChatSessionHostEntry<TExtraEntry>[], expand: boolean) => {
 			for (const entry of entries) {

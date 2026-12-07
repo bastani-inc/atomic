@@ -22,6 +22,26 @@ interface RendererClickTarget {
 	firstRow: number;
 }
 let rendererTargets: WeakMap<Component, RendererClickTarget> | undefined;
+export function offerBlockRendererClick(
+	block: ClickExpandableBlock,
+	width: number,
+	row: number,
+	height: number,
+	event: TuiMouseEvent,
+): ContainerMouseResult {
+	const nestedTarget = block.rendererClickTargetAtRow?.(row, width, height);
+	if (nestedTarget === null) return undefined;
+	const target = rendererTargets?.get(nestedTarget ? nestedTarget.component : block);
+	const targetRow = nestedTarget ? nestedTarget.row : row;
+	const targetHeight = nestedTarget ? nestedTarget.height : height;
+	if (!target || targetRow < target.firstRow) return undefined;
+	return target.container.handleMouse({
+		...event,
+		y: targetRow - target.top,
+		height: targetHeight - target.top,
+	});
+}
+
 export function setRendererClickTarget(block: Component, target?: RendererClickTarget): void {
 	if (target) {
 		rendererTargets ??= new WeakMap();
@@ -63,6 +83,11 @@ export interface ClickExpandableBlock extends Component {
 	 */
 	expandByClick?(expanded: boolean, changed: () => void, width: number, signal?: AbortSignal): void;
 	toggleClickAtRow?(row: number, width: number, signal?: AbortSignal): boolean | undefined;
+	rendererClickTargetAtRow?(
+		row: number,
+		width: number,
+		height: number,
+	): { readonly component: Component; readonly row: number; readonly height: number } | null | undefined;
 }
 
 export function isClickExpandableBlock(component: Component | undefined): component is ClickExpandableBlock {
@@ -255,16 +280,22 @@ function clickUnitAt(
 	if (!hit || !container.children.includes(hit.component)) return undefined;
 	if (isClickExpandableBlock(hit.component)) {
 		let area: RowRange | undefined;
-		const target = offer && rendererTargets?.get(hit.component);
-		if (offer && target && hit.row >= target.firstRow) {
-			if (target.top > 0) {
+		const nestedTarget = offer ? hit.component.rendererClickTargetAtRow?.(hit.row, width, hit.height) : undefined;
+		const target =
+			offer && nestedTarget !== null
+				? rendererTargets?.get(nestedTarget ? nestedTarget.component : hit.component)
+				: undefined;
+		const targetRow = nestedTarget ? nestedTarget.row : hit.row;
+		const targetHeight = nestedTarget ? nestedTarget.height : hit.height;
+		if (offer && target && targetRow >= target.firstRow) {
+			if (!nestedTarget && target.top > 0) {
 				area = hit.component.clickArea(width);
 				if (!area || hit.row < area.start || hit.row >= area.end) return undefined;
 			}
 			const result = offer(target.container, {
 				...event,
-				y: hit.row - target.top,
-				height: hit.height - target.top,
+				y: targetRow - target.top,
+				height: targetHeight - target.top,
 			});
 			if (result) return result;
 		}

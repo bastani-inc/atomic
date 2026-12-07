@@ -1,4 +1,4 @@
-import type { Component } from "@bastani/atomic-tui";
+import type { Component, TuiMouseEvent } from "@bastani/atomic-tui";
 import type { MessageRenderer } from "../../../core/extensions/types.ts";
 import { CustomMessageComponent } from "./custom-message.ts";
 import {
@@ -21,6 +21,7 @@ interface MountedMember {
 	expanded: boolean;
 	expandedEpoch: number;
 	syncedExpanded: boolean;
+	strippedLeadingBlank: boolean;
 }
 
 type ExpandableMember = Partial<{
@@ -63,6 +64,7 @@ export class NoticeGroupComponent implements ClickExpandableBlock {
 				expanded: startExpanded,
 				expandedEpoch: this.group.collapseEpoch,
 				syncedExpanded: false,
+				strippedLeadingBlank: false,
 			});
 		}
 	}
@@ -80,6 +82,7 @@ export class NoticeGroupComponent implements ClickExpandableBlock {
 			expanded: startExpanded,
 			expandedEpoch: this.group.collapseEpoch,
 			syncedExpanded: false,
+			strippedLeadingBlank: false,
 		});
 		this.renderRevision += 1;
 		this.requestRender();
@@ -94,6 +97,7 @@ export class NoticeGroupComponent implements ClickExpandableBlock {
 			expanded: startExpanded,
 			expandedEpoch: this.group.collapseEpoch,
 			syncedExpanded: false,
+			strippedLeadingBlank: false,
 		});
 		this.renderRevision += 1;
 	}
@@ -151,6 +155,40 @@ export class NoticeGroupComponent implements ClickExpandableBlock {
 
 	clickArea(width: number): RowRange | undefined {
 		return rowsFrom(1, this.render(width).length);
+	}
+
+	rendererClickTargetAtRow(
+		row: number,
+		width: number,
+		_height?: number,
+	): { readonly component: Component; readonly row: number; readonly height: number } | null {
+		if (this.disposed || !this.group.groupExpanded || row <= 1) return null;
+		if (this.spansWidth !== width || this.spansRevision !== this.renderRevision) {
+			this.render(width);
+		}
+		const index = this.findMemberAtRow(row);
+		if (index < 0) return null;
+		const member = this.members[index]!;
+		if (!(member.expanded && member.expandedEpoch === this.group.collapseEpoch)) return null;
+		const span = this.memberSpans[index]!;
+		const bodyHeight = span.end - span.start;
+		const localRow = row - span.start;
+		const offset = member.strippedLeadingBlank ? 1 : 0;
+		return {
+			component: member.component,
+			row: localRow + offset,
+			height: bodyHeight + offset,
+		};
+	}
+
+	handleMouse(event: TuiMouseEvent) {
+		const target = this.rendererClickTargetAtRow(event.y, event.width, event.height);
+		if (!target?.component.handleMouse) return undefined;
+		return target.component.handleMouse({
+			...event,
+			y: target.row,
+			height: target.height,
+		});
 	}
 
 	toggleClickAtRow(row: number, width: number): boolean | undefined {
@@ -228,15 +266,19 @@ export class NoticeGroupComponent implements ClickExpandableBlock {
 					member.syncedExpanded = true;
 				}
 				const rendered = member.component.render(width);
-				const body = rendered.length > 0 && rendered[0] === "" ? rendered.slice(1) : rendered;
+				const hadBlank = rendered.length > 0 && rendered[0] === "";
+				member.strippedLeadingBlank = hadBlank;
+				const body = hadBlank ? rendered.slice(1) : rendered;
 				if (body.length > 0) {
 					for (const line of body) rows.push(line);
 				} else {
+					member.strippedLeadingBlank = false;
 					for (const line of renderNoticeGroupMemberRow(member.summary, width, this.outputPad, index === 0)) {
 						rows.push(line);
 					}
 				}
 			} else {
+				member.strippedLeadingBlank = false;
 				for (const line of renderNoticeGroupMemberRow(member.summary, width, this.outputPad, index === 0)) {
 					rows.push(line);
 				}

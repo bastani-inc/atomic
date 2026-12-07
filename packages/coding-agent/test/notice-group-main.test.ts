@@ -17,6 +17,7 @@ import { themedChatHostStyle } from "../src/modes/interactive/components/task-tr
 import { handleTranscriptBlockClick } from "../src/modes/interactive/components/transcript-block-clicks.js";
 import { WorkingRunMeter } from "../src/modes/interactive/components/working-run-meter.js";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.js";
+import { StartupChatContainer } from "../src/modes/interactive/interactive-startup-chat-container.js";
 import { getEditorTheme, getMarkdownTheme, initTheme } from "../src/modes/interactive/theme/theme.js";
 
 beforeAll(() => initTheme("dark", false));
@@ -548,6 +549,211 @@ describe("InteractiveMode collapsed burst notice groups", () => {
 		} finally {
 			host.dispose();
 		}
+	});
+
+	test("full-body custom renderer clicks reach the renderer first without collapsing in both main and embedded transcripts", () => {
+		const runMain = (grouped: boolean) => {
+			const invoked: string[] = [];
+			const box = new StartupChatContainer();
+			box.releaseStartupOutput();
+			const mode = {
+				...makeMode(() => []),
+				chatContainer: box,
+				toolOutputExpanded: true,
+				session: {
+					extensionRunner: {
+						getMarkdownTransformers: () => [],
+						getMessageRenderer: () => (message: CustomMessage) => {
+							const id = String(
+								(message.details as { message?: { id?: string } } | undefined)?.message?.id ?? "unknown",
+							);
+							return Object.assign(new Text(`renderer action ${id}`, 1, 0), {
+								handleMouse: () => ({
+									handled: true,
+									whenSingleClick: () => {
+										invoked.push(id);
+									},
+								}),
+							});
+						},
+						getEntryRenderer: () => undefined,
+					},
+					modelRuntime: { getModel: () => undefined },
+				},
+			};
+			for (let i = 0; i < (grouped ? 2 : 1); i += 1) {
+				const msg: CustomMessage = {
+					role: "custom",
+					customType: "intercom_message",
+					display: true,
+					content: `info ${i}`,
+					timestamp: i + 1,
+					details: {
+						from: { id: "s", name: "peer" },
+						message: { id: `note-${i}`, timestamp: i + 1, content: { text: `info ${i}` } },
+					},
+				};
+				mode.addMessageToChat(msg);
+			}
+			const width = 100;
+			const lines = renderLines(box, width);
+			for (let i = 0; i < (grouped ? 2 : 1); i += 1) {
+				const y = lines.findIndex((line) => line.includes(`renderer action note-${i}`));
+				assert.ok(y >= 0, lines.join("\n"));
+				const click = box.handleMouse({
+					type: "click",
+					button: "left",
+					clicks: 1,
+					x: 3,
+					y,
+					screenX: 3,
+					screenY: y,
+					width,
+					height: lines.length,
+					shift: false,
+					alt: false,
+					ctrl: false,
+				});
+				assert.ok(click?.handled);
+				click?.whenSingleClick?.();
+			}
+			const afterClick = renderLines(box, width);
+			assert.ok(
+				afterClick.some((line) => line.includes("renderer action note-0")),
+				afterClick.join("\n"),
+			);
+			if (grouped) {
+				assert.ok(
+					afterClick.some((line) => line.includes("renderer action note-1")),
+					afterClick.join("\n"),
+				);
+				const headerY = afterClick.findIndex((line) => line.includes("▾ 2 messages"));
+				assert.ok(headerY >= 0, afterClick.join("\n"));
+				const headerClick = box.handleMouse({
+					type: "click",
+					button: "left",
+					clicks: 1,
+					x: 3,
+					y: headerY,
+					screenX: 3,
+					screenY: headerY,
+					width,
+					height: afterClick.length,
+					shift: false,
+					alt: false,
+					ctrl: false,
+				});
+				headerClick?.whenSingleClick?.();
+				assert.ok(renderLines(box, width).some((line) => line.includes("▸ 2 messages")));
+			}
+			return invoked;
+		};
+
+		assert.deepEqual(runMain(false), ["note-0"]);
+		assert.deepEqual(runMain(true), ["note-0", "note-1"]);
+
+		const runEmbedded = (grouped: boolean) => {
+			const invoked: string[] = [];
+			const host = new ChatSessionHost({
+				style: themedChatHostStyle(),
+				editorTheme: getEditorTheme(),
+				getChatRenderSettings: () => ({
+					toolOutputExpanded: true,
+					getCustomMessageRenderer: () => (message: CustomMessage) => {
+						const id = String(
+							(message.details as { message?: { id?: string } } | undefined)?.message?.id ?? "unknown",
+						);
+						return Object.assign(new Text(`embedded action ${id}`, 1, 0), {
+							handleMouse: () => ({
+								handled: true,
+								whenSingleClick: () => {
+									invoked.push(id);
+								},
+							}),
+						});
+					},
+				}),
+			});
+			try {
+				for (let i = 0; i < (grouped ? 2 : 1); i += 1) {
+					host.applyAgentEvent({
+						type: "message_start",
+						message: {
+							role: "custom",
+							customType: "intercom_message",
+							display: true,
+							content: `info ${i}`,
+							timestamp: i + 1,
+							details: {
+								from: { id: "s", name: "peer" },
+								message: { id: `emb-${i}`, timestamp: i + 1, content: { text: `info ${i}` } },
+							},
+						},
+					});
+				}
+				const width = 100;
+				const body = host.renderBody(width, 20).map((line) => stripTerminalSequences(line));
+				for (let i = 0; i < (grouped ? 2 : 1); i += 1) {
+					const y = body.findIndex((line) => line.includes(`embedded action emb-${i}`));
+					assert.ok(y >= 0, body.join("\n"));
+					const click = host.handleBodyClick({
+						type: "click",
+						button: "left",
+						clicks: 1,
+						x: 3,
+						y,
+						screenX: 3,
+						screenY: y,
+						width,
+						height: 20,
+						shift: false,
+						alt: false,
+						ctrl: false,
+					});
+					assert.ok(click?.handled);
+					click?.whenSingleClick?.();
+				}
+				const afterBody = host.renderBody(width, 20).map((line) => stripTerminalSequences(line));
+				assert.ok(
+					afterBody.some((line) => line.includes("embedded action emb-0")),
+					afterBody.join("\n"),
+				);
+				if (grouped) {
+					assert.ok(
+						afterBody.some((line) => line.includes("embedded action emb-1")),
+						afterBody.join("\n"),
+					);
+					const headerY = afterBody.findIndex((line) => line.includes("▾ 2 messages"));
+					assert.ok(headerY >= 0, afterBody.join("\n"));
+					const headerClick = host.handleBodyClick({
+						type: "click",
+						button: "left",
+						clicks: 1,
+						x: 3,
+						y: headerY,
+						screenX: 3,
+						screenY: headerY,
+						width,
+						height: 20,
+						shift: false,
+						alt: false,
+						ctrl: false,
+					});
+					headerClick?.whenSingleClick?.();
+					const collapsedBody = host.renderBody(width, 20).map((line) => stripTerminalSequences(line));
+					assert.ok(
+						collapsedBody.some((line) => line.includes("▸ 2 messages")),
+						collapsedBody.join("\n"),
+					);
+				}
+				return invoked;
+			} finally {
+				host.dispose();
+			}
+		};
+
+		assert.deepEqual(runEmbedded(false), ["emb-0"]);
+		assert.deepEqual(runEmbedded(true), ["emb-0", "emb-1"]);
 	});
 });
 
