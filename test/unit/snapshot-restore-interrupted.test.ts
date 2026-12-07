@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
 	chmodSync,
@@ -31,6 +31,7 @@ import {
 	readChainMarker,
 	readRestoreMarker,
 	resolveWorktreeStateDir,
+	tempOwnerName,
 	writeRestoreMarker,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import { localImageUntouched } from "../../packages/coding-agent/src/core/snapshots/restore.js";
@@ -1010,6 +1011,27 @@ describe("a released worktree's image never hides files written into its folder"
 		const forced = await restoreSnapshot({ cwd: workC, chain: CHAIN, force: true, ...env.common });
 		assert.equal(forced.status, "restored");
 		assert.equal(env.mount.mounted.has(resolve(workC)), true);
+	});
+});
+
+describe("temporary images a killed restore left beside the worktree's image", () => {
+	test("are removed by the next restore when the process that made them has ended, and kept while it runs", async () => {
+		const env = await behindHeadWorktree();
+		const tag = (await tempOwnerName()).split("-")[1]!;
+		const ended = spawnSync(process.execPath, ["-e", ""]).pid!;
+		const folder = dirname(env.imageB);
+		const leftovers = [
+			`.atomic-restore-stage-${ended}-${tag}-left.img`,
+			`.atomic-restore-discard-${ended}-${tag}-left.img`,
+		];
+		const running = `.atomic-restore-stage-${process.pid}-${tag}-running.img`;
+		for (const name of [...leftovers, running]) writeFileSync(join(folder, name), "left behind");
+
+		const done = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+
+		assert.equal(done.status, "restored");
+		for (const name of leftovers) assert.equal(existsSync(join(folder, name)), false, name);
+		assert.equal(existsSync(join(folder, running)), true);
 	});
 });
 

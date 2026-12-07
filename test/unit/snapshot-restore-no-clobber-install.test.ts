@@ -365,6 +365,31 @@ describe("a restore installs the new image only where nothing else is at its pat
 		},
 	);
 
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"an image path that can't be looked at is refused without mounting a worktree that wasn't mounted",
+		async () => {
+			const env = await behindHead();
+			const folder = dirname(env.imageB);
+			const controller = env.common.snapshots.mountController;
+			await controller.unmount({ imagePath: env.imageB, mountPoint: env.workB, format: "xfs-raw" });
+			const unmount = controller.unmount.bind(controller);
+			controller.unmount = async (request) => {
+				await unmount(request);
+				chmodSync(folder, 0o000);
+			};
+			try {
+				const error = await refusal(restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }));
+				assert.ok(
+					error.message.startsWith(`Cannot stat target image "${env.imageB}" before swap: EACCES`),
+					error.message,
+				);
+				assert.equal(mountedByFolder.has(resolve(env.workB)), false);
+			} finally {
+				chmodSync(folder, 0o700);
+			}
+		},
+	);
+
 	test("a different file put at the image's path while the restore checked it is kept, and the worktree isn't mounted again", async () => {
 		const env = await behindHead();
 		const before = readFileSync(env.imageB);
