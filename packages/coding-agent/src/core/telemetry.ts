@@ -1,26 +1,34 @@
 import { randomBytes } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
-import { lstat, mkdir, open, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { type BigIntStats, constants as fsConstants } from "node:fs";
+import { lstat, open, unlink } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { ENV_TELEMETRY, getEnvValue, VERSION_ADOPTION_ENDPOINT } from "../config.js";
-import { getPiUserAgent } from "../utils/pi-user-agent.js";
+import { parseJsonFileContent } from "../utils/json.ts";
+import { createModuleRequire } from "../utils/module-require.js";
+import { getPiUserAgent } from "../utils/pi-user-agent.ts";
 import { isDevVersion } from "../utils/version-check.ts";
 import { isOfflineModeEnabled } from "./package-manager-env.ts";
 import { renameReplacingAsync } from "./rename-retry.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import { settingsInternals } from "./settings-manager-internals.ts";
 import { globalSettingsDirectoryOf } from "./settings-storage.ts";
+import { type BoundDirectory, bindDirectory, isSameDirectory } from "./snapshot-storage/bound-directory.js";
+import { assertPrivateStateFolder, ensurePrivateStateFolder } from "./snapshots/private-state.js";
 
 const DEFAULT_RATE_LIMIT_BACKOFF_MS = 60 * 60 * 1000;
 const DEFAULT_SERVER_ERROR_BACKOFF_MS = 15 * 60 * 1000;
 const MIN_RETRY_AFTER_MS = 1_000;
 const MAX_BACKOFF_MS = 24 * 60 * 60 * 1000;
 const ADOPTION_PING_TIMEOUT_MS = 5_000;
-const MAX_BACKOFF_FILE_BYTES = 1024;
+const MAX_STATE_FILE_BYTES = 4096;
+const MAX_SETTINGS_READ_BYTES = 1024 * 1024;
+const MAX_REPORTED_VERSIONS = 64;
+const MAX_VERSION_LENGTH = 64;
 const MAX_TRACKED_AGENT_DIRS = 256;
-const MAX_TRACKED_VERSIONS_PER_INSTALL = 64;
 const MAX_BACKOFF_FAILURES = 16;
-const BACKOFF_FILE_NAME = "version-adoption-backoff.json";
+const STATE_LOCK_WAIT_MS = 2_000;
+const STATE_FILE_NAME = "version-adoption-state.json";
+const STATE_LOCK_NAME = "version-adoption-state.lock";
 
 interface BackoffRecord {
 	readonly recordedAtMs: number;
@@ -28,13 +36,67 @@ interface BackoffRecord {
 	readonly failures: number;
 }
 
+interface PersistedTelemetryState {
+	readonly reportedVersions: readonly string[];
+	readonly backoff?: BackoffRecord;
+}
+
 interface ManagerTelemetryState {
 	readonly attemptedVersions: Set<string>;
 	backoff?: BackoffRecord;
 }
 
+interface DirIdentity {
+	readonly path: string;
+	readonly dev: bigint;
+	readonly ino: bigint;
+	readonly birthtimeNs: bigint;
+}
+
+interface TrustedCacheDirectory {
+	readonly path: string;
+	readonly agentDirPath: string;
+	readonly bound: BoundDirectory;
+	readonly agentIdentity: DirIdentity;
+	readonly cacheBirthtimeNs: bigint;
+	isStillBound(): Promise<boolean>;
+	release(): Promise<void>;
+}
+
+interface NativeAdvisoryLock {
+	release(): void;
+}
+
+interface NativeAdvisoryLocker {
+	tryAdvisoryLockAsync(path: string, waitMs: number): Promise<NativeAdvisoryLock | null>;
+}
+
+type PersistedStateReadResult =
+	| { readonly status: "ok"; readonly state: PersistedTelemetryState }
+	| { readonly status: "missing" }
+	| { readonly status: "corrupt-regular" }
+	| { readonly status: "untrusted" };
+
+type DiskConsentState = "opt-in" | "opt-out" | "unset";
+
 const managerStates = new WeakMap<object, ManagerTelemetryState>();
 const agentDirAttemptedVersions = new Map<string, Set<string>>();
+const agentDirQueues = new Map<string, Promise<void>>();
+let nativeLocker: NativeAdvisoryLocker | null | undefined;
+
+function getNativeLocker(): NativeAdvisoryLocker | null {
+	if (nativeLocker !== undefined) return nativeLocker;
+	try {
+		const binding = createModuleRequire(import.meta.url)("@bastani/atomic-natives") as Partial<NativeAdvisoryLocker>;
+		nativeLocker =
+			typeof binding.tryAdvisoryLockAsync === "function"
+				? { tryAdvisoryLockAsync: (path, waitMs) => binding.tryAdvisoryLockAsync!(path, waitMs) }
+				: null;
+	} catch {
+		nativeLocker = null;
+	}
+	return nativeLocker;
+}
 
 function isTruthyEnvFlag(value: string | undefined): boolean {
 	if (!value) return false;
@@ -44,8 +106,9 @@ function isTruthyEnvFlag(value: string | undefined): boolean {
 export function isInstallTelemetryEnabled(
 	settingsManager: SettingsManager,
 	telemetryEnv: string | undefined = getEnvValue(ENV_TELEMETRY),
+	settingValue: boolean = settingsManager.getEnableInstallTelemetry(),
 ): boolean {
-	return telemetryEnv !== undefined ? isTruthyEnvFlag(telemetryEnv) : settingsManager.getEnableInstallTelemetry();
+	return telemetryEnv !== undefined ? isTruthyEnvFlag(telemetryEnv) : settingValue;
 }
 
 function getManagerState(settingsManager: object): ManagerTelemetryState {
@@ -72,15 +135,69 @@ function getAttemptedVersions(settingsManager: object, agentDir: string | undefi
 }
 
 function recordAttemptedVersion(attempted: Set<string>, version: string): void {
-	if (attempted.size >= MAX_TRACKED_VERSIONS_PER_INSTALL) {
+	if (attempted.size >= MAX_REPORTED_VERSIONS) {
 		const oldest = attempted.values().next().value;
 		if (oldest !== undefined) attempted.delete(oldest);
 	}
 	attempted.add(version);
 }
 
+function appendReportedVersion(existing: readonly string[], version: string): string[] {
+	const next = existing.filter((entry) => entry !== version);
+	next.push(version);
+	if (next.length > MAX_REPORTED_VERSIONS) {
+		return next.slice(next.length - MAX_REPORTED_VERSIONS);
+	}
+	return next;
+}
+
 function fileSettingsAgentDir(settingsManager: SettingsManager): string | undefined {
 	return globalSettingsDirectoryOf(settingsInternals(settingsManager).storage);
+}
+
+function withAgentDirQueue<T>(agentDir: string, task: () => Promise<T>): Promise<T> {
+	const previous = agentDirQueues.get(agentDir) ?? Promise.resolve();
+	const run = previous.then(task, task);
+	const tail = run.then(
+		() => undefined,
+		() => undefined,
+	);
+	agentDirQueues.set(agentDir, tail);
+	void tail.finally(() => {
+		if (agentDirQueues.get(agentDir) === tail) {
+			agentDirQueues.delete(agentDir);
+		}
+	});
+	return run;
+}
+
+function currentPosixUid(): bigint | undefined {
+	if (process.platform === "win32" || typeof process.getuid !== "function") return undefined;
+	return BigInt(process.getuid());
+}
+
+function currentPosixGid(): bigint | undefined {
+	if (process.platform === "win32" || typeof process.getgid !== "function") return undefined;
+	return BigInt(process.getgid());
+}
+
+function isOwnedByCurrentUser(uid: bigint): boolean {
+	const current = currentPosixUid();
+	return current === undefined || uid === current;
+}
+
+function isSafePosixFileMode(stat: BigIntStats): boolean {
+	if (process.platform === "win32") return true;
+	if ((stat.mode & 0o002n) !== 0n) return false;
+	if ((stat.mode & 0o020n) !== 0n) {
+		const gid = currentPosixGid();
+		return gid !== undefined && stat.gid === gid;
+	}
+	return true;
+}
+
+function sameFileIdentity(left: { dev: bigint; ino: bigint }, right: { dev: bigint; ino: bigint }): boolean {
+	return left.dev === right.dev && left.ino === right.ino;
 }
 
 function isValidBackoffRecord(value: unknown): value is BackoffRecord {
@@ -98,6 +215,32 @@ function isValidBackoffRecord(value: unknown): value is BackoffRecord {
 		candidate.backoffUntilMs > candidate.recordedAtMs &&
 		candidate.backoffUntilMs - candidate.recordedAtMs <= MAX_BACKOFF_MS
 	);
+}
+
+function parsePersistedState(value: unknown): PersistedTelemetryState | undefined {
+	if (typeof value !== "object" || value === null) return undefined;
+	const candidate = value as Record<string, unknown>;
+	if (candidate.reportedVersions !== undefined) {
+		if (!Array.isArray(candidate.reportedVersions)) return undefined;
+		const seen = new Set<string>();
+		const reportedVersions: string[] = [];
+		for (const item of candidate.reportedVersions) {
+			if (typeof item !== "string") return undefined;
+			const trimmed = item.trim();
+			if (!trimmed || trimmed.length > MAX_VERSION_LENGTH) return undefined;
+			if (!seen.has(trimmed)) {
+				seen.add(trimmed);
+				reportedVersions.push(trimmed);
+			}
+		}
+		if (reportedVersions.length > MAX_REPORTED_VERSIONS) return undefined;
+		if (candidate.backoff !== undefined && !isValidBackoffRecord(candidate.backoff)) return undefined;
+		return candidate.backoff !== undefined ? { reportedVersions, backoff: candidate.backoff } : { reportedVersions };
+	}
+	if (isValidBackoffRecord(candidate)) {
+		return { reportedVersions: [], backoff: candidate };
+	}
+	return undefined;
 }
 
 function isBackoffActive(record: BackoffRecord | undefined, nowMs: number): boolean {
@@ -151,109 +294,367 @@ function posixNonBlockFlag(): number {
 	return process.platform !== "win32" && typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0;
 }
 
-function posixDirectoryFlag(): number {
-	return process.platform !== "win32" && typeof fsConstants.O_DIRECTORY === "number" ? fsConstants.O_DIRECTORY : 0;
+function errnoCode(error: unknown): string | undefined {
+	return typeof error === "object" && error !== null && "code" in error
+		? String((error as NodeJS.ErrnoException).code)
+		: undefined;
 }
 
-async function verifyRealDirectory(dirPath: string): Promise<boolean> {
-	const dirFlag = posixDirectoryFlag();
-	const noFollow = posixNoFollowFlag();
-	if (dirFlag === 0 || noFollow === 0) {
-		try {
-			const stat = await lstat(dirPath);
-			return stat.isDirectory() && !stat.isSymbolicLink();
-		} catch {
-			return false;
-		}
-	}
-	let handle: Awaited<ReturnType<typeof open>> | undefined;
+async function openTrustedCacheDirectory(agentDir: string): Promise<TrustedCacheDirectory | undefined> {
+	const resolvedAgentDir = resolve(agentDir);
+	const cacheDir = join(resolvedAgentDir, "cache");
 	try {
-		handle = await open(dirPath, fsConstants.O_RDONLY | dirFlag | noFollow);
-		return true;
+		await ensurePrivateStateFolder(cacheDir);
+		if (!(await assertPrivateStateFolder(resolvedAgentDir))) return undefined;
 	} catch {
-		return false;
+		return undefined;
+	}
+
+	let agentStat: BigIntStats;
+	let bound: BoundDirectory | undefined;
+	try {
+		agentStat = await lstat(resolvedAgentDir, { bigint: true });
+		if (agentStat.isSymbolicLink() || !agentStat.isDirectory()) return undefined;
+		bound = await bindDirectory(cacheDir);
+	} catch {
+		return undefined;
+	}
+	if (!bound) return undefined;
+
+	let cacheStat: BigIntStats;
+	try {
+		cacheStat = await lstat(bound.path, { bigint: true });
+		if (!isSameDirectory(bound, cacheStat)) {
+			await bound.release();
+			return undefined;
+		}
+		if (!(await assertPrivateStateFolder(bound.path))) {
+			await bound.release();
+			return undefined;
+		}
+	} catch {
+		await bound.release();
+		return undefined;
+	}
+
+	const pinnedAgent: DirIdentity = {
+		path: resolvedAgentDir,
+		dev: agentStat.dev,
+		ino: agentStat.ino,
+		birthtimeNs: agentStat.birthtimeNs,
+	};
+	const cacheBirthtimeNs = cacheStat.birthtimeNs;
+	const activeBound = bound;
+
+	return {
+		path: activeBound.path,
+		agentDirPath: resolvedAgentDir,
+		bound: activeBound,
+		agentIdentity: pinnedAgent,
+		cacheBirthtimeNs,
+		async isStillBound(): Promise<boolean> {
+			try {
+				const [agentNow, cacheNow] = await Promise.all([
+					lstat(pinnedAgent.path, { bigint: true }),
+					lstat(activeBound.path, { bigint: true }),
+				]);
+				if (
+					agentNow.isSymbolicLink() ||
+					!agentNow.isDirectory() ||
+					!sameFileIdentity(pinnedAgent, agentNow) ||
+					agentNow.birthtimeNs !== pinnedAgent.birthtimeNs
+				) {
+					return false;
+				}
+				return isSameDirectory(activeBound, cacheNow) && cacheNow.birthtimeNs === cacheBirthtimeNs;
+			} catch {
+				return false;
+			}
+		},
+		release(): Promise<void> {
+			return activeBound.release();
+		},
+	};
+}
+
+async function withBoundStateLock<T>(trusted: TrustedCacheDirectory, task: () => Promise<T>): Promise<T | undefined> {
+	const locker = getNativeLocker();
+	let lock: NativeAdvisoryLock | null = null;
+	if (locker) {
+		const lockPath = join(trusted.path, STATE_LOCK_NAME);
+		try {
+			const existing = await lstat(lockPath, { bigint: true });
+			if (
+				existing.isSymbolicLink() ||
+				!existing.isFile() ||
+				(process.platform !== "win32" && !isOwnedByCurrentUser(existing.uid))
+			) {
+				return undefined;
+			}
+		} catch (error) {
+			if (errnoCode(error) !== "ENOENT") return undefined;
+		}
+		if (!(await trusted.isStillBound())) return undefined;
+		try {
+			lock = await locker.tryAdvisoryLockAsync(lockPath, STATE_LOCK_WAIT_MS);
+		} catch {
+			return undefined;
+		}
+		if (!lock) return undefined;
+	}
+	try {
+		if (!(await trusted.isStillBound())) return undefined;
+		return await task();
 	} finally {
-		await handle?.close().catch(() => undefined);
+		try {
+			lock?.release();
+		} catch {}
 	}
 }
 
-async function readPersistedBackoff(agentDir: string): Promise<BackoffRecord | undefined> {
-	const cacheDir = join(agentDir, "cache");
-	if (!(await verifyRealDirectory(cacheDir))) return undefined;
-	const filePath = join(cacheDir, BACKOFF_FILE_NAME);
+async function readBoundRegularFile(
+	trusted: TrustedCacheDirectory,
+	filePath: string,
+	maxBytes: number,
+): Promise<
+	| { readonly status: "ok"; readonly text: string }
+	| { readonly status: "missing" }
+	| { readonly status: "oversized-regular" }
+	| { readonly status: "untrusted" }
+> {
 	const noFollow = posixNoFollowFlag();
 	if (noFollow === 0) {
 		try {
-			const linkStat = await lstat(filePath);
-			if (!linkStat.isFile() || linkStat.isSymbolicLink()) return undefined;
-		} catch {
-			return undefined;
+			const preStat = await lstat(filePath, { bigint: true });
+			if (preStat.isSymbolicLink() || !preStat.isFile()) return { status: "untrusted" };
+		} catch (error) {
+			return errnoCode(error) === "ENOENT" ? { status: "missing" } : { status: "untrusted" };
 		}
 	}
 	let handle: Awaited<ReturnType<typeof open>> | undefined;
 	try {
 		handle = await open(filePath, fsConstants.O_RDONLY | noFollow | posixNonBlockFlag());
-		const stat = await handle.stat();
-		if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_BACKOFF_FILE_BYTES) return undefined;
-		const buffer = Buffer.alloc(MAX_BACKOFF_FILE_BYTES + 1);
+	} catch (error) {
+		return errnoCode(error) === "ENOENT" ? { status: "missing" } : { status: "untrusted" };
+	}
+	try {
+		const [handleStat, pathStat, stillBound] = await Promise.all([
+			handle.stat({ bigint: true }),
+			lstat(filePath, { bigint: true }),
+			trusted.isStillBound(),
+		]);
+		if (
+			!stillBound ||
+			pathStat.isSymbolicLink() ||
+			!pathStat.isFile() ||
+			!handleStat.isFile() ||
+			!sameFileIdentity(pathStat, handleStat)
+		) {
+			return { status: "untrusted" };
+		}
+		if (
+			process.platform !== "win32" &&
+			(!isOwnedByCurrentUser(handleStat.uid) ||
+				!isOwnedByCurrentUser(pathStat.uid) ||
+				!isSafePosixFileMode(handleStat))
+		) {
+			return { status: "untrusted" };
+		}
+		if (handleStat.size <= 0n || handleStat.size > BigInt(maxBytes)) {
+			return { status: "oversized-regular" };
+		}
+		const buffer = Buffer.alloc(maxBytes + 1);
 		const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-		if (bytesRead <= 0 || bytesRead > MAX_BACKOFF_FILE_BYTES) return undefined;
-		const parsed: unknown = JSON.parse(buffer.subarray(0, bytesRead).toString("utf8"));
-		return isValidBackoffRecord(parsed) ? parsed : undefined;
+		const [afterStat, stillBoundAfter] = await Promise.all([
+			lstat(filePath, { bigint: true }),
+			trusted.isStillBound(),
+		]);
+		if (
+			!stillBoundAfter ||
+			afterStat.isSymbolicLink() ||
+			!afterStat.isFile() ||
+			!sameFileIdentity(afterStat, handleStat)
+		) {
+			return { status: "untrusted" };
+		}
+		if (bytesRead <= 0 || bytesRead > maxBytes) {
+			return { status: "oversized-regular" };
+		}
+		return { status: "ok", text: buffer.subarray(0, bytesRead).toString("utf8") };
 	} catch {
-		return undefined;
+		return { status: "untrusted" };
 	} finally {
-		await handle?.close().catch(() => undefined);
+		await handle.close().catch(() => undefined);
 	}
 }
 
-async function writePersistedBackoff(agentDir: string, record: BackoffRecord): Promise<void> {
-	const cacheDir = join(agentDir, "cache");
-	const targetPath = join(cacheDir, BACKOFF_FILE_NAME);
-	const tempPath = join(cacheDir, `${BACKOFF_FILE_NAME}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
-	let handle: Awaited<ReturnType<typeof open>> | undefined;
-	let createdTemp = false;
+async function readPersistedState(trusted: TrustedCacheDirectory): Promise<PersistedStateReadResult> {
+	const filePath = join(trusted.path, STATE_FILE_NAME);
+	const raw = await readBoundRegularFile(trusted, filePath, MAX_STATE_FILE_BYTES);
+	if (raw.status === "missing") return { status: "missing" };
+	if (raw.status === "untrusted") return { status: "untrusted" };
+	if (raw.status === "oversized-regular") return { status: "corrupt-regular" };
 	try {
-		await mkdir(cacheDir, { recursive: true, mode: 0o700 });
-		if (!(await verifyRealDirectory(cacheDir))) return;
+		const parsed: unknown = JSON.parse(raw.text);
+		const state = parsePersistedState(parsed);
+		return state ? { status: "ok", state } : { status: "corrupt-regular" };
+	} catch {
+		return { status: "corrupt-regular" };
+	}
+}
+
+async function writePersistedState(trusted: TrustedCacheDirectory, state: PersistedTelemetryState): Promise<boolean> {
+	const targetPath = join(trusted.path, STATE_FILE_NAME);
+	try {
+		const targetStat = await lstat(targetPath, { bigint: true });
+		if (
+			targetStat.isSymbolicLink() ||
+			!targetStat.isFile() ||
+			(process.platform !== "win32" && !isOwnedByCurrentUser(targetStat.uid))
+		) {
+			return false;
+		}
+	} catch (error) {
+		if (errnoCode(error) !== "ENOENT") return false;
+	}
+	if (!(await trusted.isStillBound())) return false;
+
+	const tempPath = join(trusted.path, `${STATE_FILE_NAME}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+	let handle: Awaited<ReturnType<typeof open>> | undefined;
+	let tempIdentity: { dev: bigint; ino: bigint } | undefined;
+	try {
 		handle = await open(
 			tempPath,
 			fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | posixNoFollowFlag(),
 			0o600,
 		);
-		createdTemp = true;
-		await handle.writeFile(JSON.stringify(record), "utf8");
+		const [handleStat, pathStat, stillBound] = await Promise.all([
+			handle.stat({ bigint: true }),
+			lstat(tempPath, { bigint: true }),
+			trusted.isStillBound(),
+		]);
+		if (
+			!stillBound ||
+			pathStat.isSymbolicLink() ||
+			!pathStat.isFile() ||
+			!handleStat.isFile() ||
+			!sameFileIdentity(pathStat, handleStat) ||
+			(process.platform !== "win32" && !isOwnedByCurrentUser(handleStat.uid))
+		) {
+			return false;
+		}
+		tempIdentity = { dev: handleStat.dev, ino: handleStat.ino };
+		if (process.platform !== "win32") {
+			await handle.chmod(0o600);
+		}
+		const payload = JSON.stringify(state);
+		if (Buffer.byteLength(payload, "utf8") > MAX_STATE_FILE_BYTES) {
+			return false;
+		}
+		await handle.writeFile(payload, "utf8");
 		await handle.close();
 		handle = undefined;
+
+		const [tempAfter, stillBoundBeforeRename] = await Promise.all([
+			lstat(tempPath, { bigint: true }),
+			trusted.isStillBound(),
+		]);
+		if (
+			!stillBoundBeforeRename ||
+			tempAfter.isSymbolicLink() ||
+			!tempAfter.isFile() ||
+			!sameFileIdentity(tempAfter, tempIdentity)
+		) {
+			return false;
+		}
+		try {
+			const targetBeforeRename = await lstat(targetPath, { bigint: true });
+			if (
+				targetBeforeRename.isSymbolicLink() ||
+				!targetBeforeRename.isFile() ||
+				(process.platform !== "win32" && !isOwnedByCurrentUser(targetBeforeRename.uid))
+			) {
+				return false;
+			}
+		} catch (error) {
+			if (errnoCode(error) !== "ENOENT") return false;
+		}
+
 		await renameReplacingAsync(tempPath, targetPath);
-		createdTemp = false;
+		tempIdentity = undefined;
+		return true;
 	} catch {
+		return false;
+	} finally {
 		await handle?.close().catch(() => undefined);
-		if (createdTemp) {
-			await unlink(tempPath).catch(() => undefined);
+		if (tempIdentity !== undefined && (await trusted.isStillBound())) {
+			try {
+				const currentTemp = await lstat(tempPath, { bigint: true });
+				if (!currentTemp.isSymbolicLink() && currentTemp.isFile() && sameFileIdentity(currentTemp, tempIdentity)) {
+					await unlink(tempPath).catch(() => undefined);
+				}
+			} catch {}
 		}
 	}
 }
 
-async function clearPersistedBackoff(agentDir: string): Promise<void> {
-	const cacheDir = join(agentDir, "cache");
-	if (!(await verifyRealDirectory(cacheDir))) return;
-	const filePath = join(cacheDir, BACKOFF_FILE_NAME);
+async function readTrustedSettingsOptOut(trusted: TrustedCacheDirectory): Promise<DiskConsentState> {
+	const settingsPath = join(trusted.agentDirPath, "settings.json");
+	const raw = await readBoundRegularFile(trusted, settingsPath, MAX_SETTINGS_READ_BYTES);
+	if (raw.status === "missing") return "unset";
+	if (raw.status !== "ok") return "opt-out";
 	try {
-		const linkStat = await lstat(filePath);
-		if (!linkStat.isFile() || linkStat.isSymbolicLink()) return;
-		await unlink(filePath);
+		const parsed = parseJsonFileContent(raw.text) as Record<string, unknown>;
+		if (typeof parsed.enableInstallTelemetry === "boolean") {
+			return parsed.enableInstallTelemetry ? "opt-in" : "opt-out";
+		}
+		return "unset";
 	} catch {
-		return;
+		return "opt-out";
 	}
 }
 
+async function updatePersistedBackoff(
+	agentDir: string,
+	version: string,
+	update: (existing: PersistedTelemetryState) => PersistedTelemetryState,
+): Promise<void> {
+	await withAgentDirQueue(agentDir, async () => {
+		const trusted = await openTrustedCacheDirectory(agentDir);
+		if (!trusted) return;
+		try {
+			await withBoundStateLock(trusted, async () => {
+				const readResult = await readPersistedState(trusted);
+				if (readResult.status === "untrusted") return;
+				const current: PersistedTelemetryState =
+					readResult.status === "ok" ? readResult.state : { reportedVersions: appendReportedVersion([], version) };
+				const next = update(current);
+				await writePersistedState(trusted, next);
+			});
+		} finally {
+			await trusted.release();
+		}
+	});
+}
+
 function dispatchAdoptionFetch(
+	settingsManager: SettingsManager,
 	version: string,
 	state: ManagerTelemetryState,
 	agentDir: string | undefined,
 	priorFailures: number,
+	settingAllowed: boolean,
 ): void {
+	if (isOfflineModeEnabled()) return;
+	if (
+		!isInstallTelemetryEnabled(
+			settingsManager,
+			undefined,
+			settingAllowed && settingsManager.getEnableInstallTelemetry(),
+		)
+	)
+		return;
+
 	void fetch(`${VERSION_ADOPTION_ENDPOINT}?version=${encodeURIComponent(version)}`, {
 		headers: {
 			"User-Agent": getPiUserAgent(version),
@@ -282,14 +683,19 @@ function dispatchAdoptionFetch(
 				};
 				state.backoff = record;
 				if (agentDir !== undefined) {
-					await writePersistedBackoff(agentDir, record);
+					await updatePersistedBackoff(agentDir, version, (current) => ({
+						reportedVersions: appendReportedVersion(current.reportedVersions, version),
+						backoff: record,
+					}));
 				}
 				return;
 			}
 			if (status >= 200 && status < 300) {
 				state.backoff = undefined;
 				if (agentDir !== undefined) {
-					await clearPersistedBackoff(agentDir);
+					await updatePersistedBackoff(agentDir, version, (current) => ({
+						reportedVersions: appendReportedVersion(current.reportedVersions, version),
+					}));
 				}
 			}
 		})
@@ -297,27 +703,77 @@ function dispatchAdoptionFetch(
 }
 
 async function dispatchFileBackedAdoptionPing(
+	settingsManager: SettingsManager,
 	version: string,
 	state: ManagerTelemetryState,
 	agentDir: string,
 ): Promise<void> {
-	const persisted = await readPersistedBackoff(agentDir);
-	const now = Date.now();
-	if (persisted && isBackoffActive(persisted, now)) {
-		state.backoff = persisted;
-		return;
-	}
-	if (isBackoffActive(state.backoff, now)) {
-		return;
-	}
-	const priorFailures = Math.max(
-		carryForwardFailureCount(persisted, now),
-		carryForwardFailureCount(state.backoff, now),
-	);
-	if (priorFailures === 0) {
-		state.backoff = undefined;
-	}
-	dispatchAdoptionFetch(version, state, agentDir, priorFailures);
+	const decision = await withAgentDirQueue(agentDir, async () => {
+		const trusted = await openTrustedCacheDirectory(agentDir);
+		if (!trusted) return undefined;
+		try {
+			return await withBoundStateLock(trusted, async () => {
+				if (isOfflineModeEnabled()) return undefined;
+				const envTelemetry = getEnvValue(ENV_TELEMETRY);
+				let settingAllowed = settingsManager.getEnableInstallTelemetry();
+				if (envTelemetry !== undefined) {
+					if (!isTruthyEnvFlag(envTelemetry)) return undefined;
+				} else {
+					const diskConsent = await readTrustedSettingsOptOut(trusted);
+					if (diskConsent === "opt-out") return undefined;
+					if (diskConsent === "opt-in") {
+						settingAllowed = settingsManager.getEnableInstallTelemetry();
+					}
+					if (!settingAllowed) return undefined;
+				}
+
+				const readResult = await readPersistedState(trusted);
+				if (readResult.status === "untrusted") return undefined;
+				const current: PersistedTelemetryState =
+					readResult.status === "ok" ? readResult.state : { reportedVersions: [] };
+
+				if (current.reportedVersions.includes(version)) {
+					return undefined;
+				}
+
+				const now = Date.now();
+				if (current.backoff && isBackoffActive(current.backoff, now)) {
+					state.backoff = current.backoff;
+					return undefined;
+				}
+				if (isBackoffActive(state.backoff, now)) {
+					return undefined;
+				}
+
+				const priorFailures = Math.max(
+					carryForwardFailureCount(current.backoff, now),
+					carryForwardFailureCount(state.backoff, now),
+				);
+				if (priorFailures === 0) {
+					state.backoff = undefined;
+				}
+
+				const nextState: PersistedTelemetryState =
+					current.backoff !== undefined
+						? {
+								reportedVersions: appendReportedVersion(current.reportedVersions, version),
+								backoff: current.backoff,
+							}
+						: {
+								reportedVersions: appendReportedVersion(current.reportedVersions, version),
+							};
+				const persisted = await writePersistedState(trusted, nextState);
+				if (!persisted) return undefined;
+
+				return { priorFailures, settingAllowed };
+			});
+		} finally {
+			await trusted.release();
+		}
+	});
+
+	if (!decision) return;
+	dispatchAdoptionFetch(settingsManager, version, state, agentDir, decision.priorFailures, decision.settingAllowed);
 }
 
 export function sendVersionAdoptionPing(settingsManager: SettingsManager, version: string): void {
@@ -330,7 +786,7 @@ export function sendVersionAdoptionPing(settingsManager: SettingsManager, versio
 	}
 
 	const normalizedVersion = version.trim();
-	if (!normalizedVersion || isDevVersion(normalizedVersion)) {
+	if (!normalizedVersion || normalizedVersion.length > MAX_VERSION_LENGTH || isDevVersion(normalizedVersion)) {
 		return;
 	}
 
@@ -357,9 +813,16 @@ export function sendVersionAdoptionPing(settingsManager: SettingsManager, versio
 		if (priorFailures === 0) {
 			state.backoff = undefined;
 		}
-		dispatchAdoptionFetch(normalizedVersion, state, undefined, priorFailures);
+		dispatchAdoptionFetch(
+			settingsManager,
+			normalizedVersion,
+			state,
+			undefined,
+			priorFailures,
+			settingsManager.getEnableInstallTelemetry(),
+		);
 		return;
 	}
 
-	void dispatchFileBackedAdoptionPing(normalizedVersion, state, agentDir);
+	void dispatchFileBackedAdoptionPing(settingsManager, normalizedVersion, state, agentDir);
 }

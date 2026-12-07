@@ -102,7 +102,7 @@ export {
 	MissingSessionCwdError,
 } from "../../core/session-cwd.ts";
 export { type SessionContext, SessionManager } from "../../core/session-manager.ts";
-export { recordLastChangelogVersion } from "../../core/settings-manager-core.ts";
+export { type ChangelogVersionRecordResult, recordLastChangelogVersion } from "../../core/settings-manager-core.ts";
 export { BUILTIN_SLASH_COMMANDS, BUNDLED_EXTENSION_SLASH_COMMANDS } from "../../core/slash-commands.js";
 export type { SourceInfo } from "../../core/source-info.ts";
 export { isInstallTelemetryEnabled, sendVersionAdoptionPing } from "../../core/telemetry.ts";

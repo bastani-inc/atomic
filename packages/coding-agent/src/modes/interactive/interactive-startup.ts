@@ -41,6 +41,7 @@ import { InteractiveModeBase, seedStartupInput } from "./interactive-mode-base.t
 import {
 	APP_NAME,
 	APP_TITLE,
+	type ChangelogVersionRecordResult,
 	type Container,
 	checkForNewPiVersion,
 	composeStartupIdentity,
@@ -56,6 +57,7 @@ import {
 	getEntriesForVersion,
 	getMarkdownTheme,
 	getNewEntries,
+	isInstallTelemetryEnabled,
 	type MarkdownTheme,
 	needsChangelogPreload,
 	normalizeChangelogLinks,
@@ -836,14 +838,18 @@ InteractiveModeBase.prototype.getChangelogForDisplay = function (this: Interacti
 	}
 
 	const recordAndReportVersion = (version: string): void => {
+		const dispatch = (result: ChangelogVersionRecordResult): void => {
+			if (!result.transitioned) return;
+			if (isOfflineModeEnabled()) return;
+			if (!isInstallTelemetryEnabled(this.settingsManager, undefined, result.enableInstallTelemetry)) return;
+			this.reportInstallTelemetry(version);
+		};
 		const recorded = recordLastChangelogVersion(this.settingsManager, version);
-		if (typeof recorded === "boolean") {
-			if (recorded) this.reportInstallTelemetry(version);
+		if ("then" in recorded) {
+			void recorded.then(dispatch);
 			return;
 		}
-		void recorded.then((persisted) => {
-			if (persisted) this.reportInstallTelemetry(version);
-		});
+		dispatch(recorded);
 	};
 
 	const lastVersion = this.settingsManager.getLastChangelogVersion();

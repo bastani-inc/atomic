@@ -181,6 +181,10 @@ export class SettingsManager {
 	}
 
 	private mergeEffectiveSettings(): Settings {
+		return this.mergeEffectiveSettingsFrom(this.globalSettings);
+	}
+
+	private mergeEffectiveSettingsFrom(globalSettings: Settings): Settings {
 		let project = this.projectSettings;
 		if (this.approvedProjectEdits?.size) {
 			// Ignore just the approved folder's fields that the user already changed. Neither file changes scope;
@@ -203,7 +207,7 @@ export class SettingsManager {
 		}
 		return this.overrides.reduce(
 			(settings, overrides) => deepMergeSettings(settings, overrides),
-			deepMergeSettings(this.globalSettings, project),
+			deepMergeSettings(globalSettings, project),
 		);
 	}
 
@@ -1119,24 +1123,31 @@ export class SettingsManager {
 		return drained;
 	}
 
-	private persistLastChangelogVersion(version: string): boolean | Promise<boolean> {
+	private persistLastChangelogVersion(
+		version: string,
+	): ChangelogVersionRecordResult | Promise<ChangelogVersionRecordResult> {
 		if (this.globalSettingsLoadError) {
 			this.globalSettings.lastChangelogVersion = version;
 			this.dropOverride("lastChangelogVersion");
 			this.settings = this.mergeEffectiveSettings();
-			return false;
+			return { transitioned: false, enableInstallTelemetry: false };
 		}
 		if (!(this.storage instanceof FileSettingsStorage)) {
 			this.globalSettings.lastChangelogVersion = version;
 			this.markModified("lastChangelogVersion");
 			this.save();
-			return true;
+			return {
+				transitioned: true,
+				enableInstallTelemetry:
+					typeof this.settings.enableInstallTelemetry === "boolean" ? this.settings.enableInstallTelemetry : true,
+			};
 		}
 		this.globalSettings.lastChangelogVersion = version;
 		this.dropOverride("lastChangelogVersion");
 		this.settings = this.mergeEffectiveSettings();
-		return new Promise<boolean>((resolve) => {
+		return new Promise<ChangelogVersionRecordResult>((resolve) => {
 			let transitioned = false;
+			let lockedEnableInstallTelemetry = false;
 			const makePersist =
 				(held: ReadonlySet<SettingsKey>) =>
 				(currentPrimary: string | undefined): string | undefined => {
@@ -1145,6 +1156,21 @@ export class SettingsManager {
 						return undefined;
 					}
 					const { raw, saved, migrated } = SettingsManager.readSavedFile(currentPrimary);
+					const lockedGlobal: Settings = { ...this.globalSettings };
+					if (Object.hasOwn(migrated, "enableInstallTelemetry")) {
+						if (typeof migrated.enableInstallTelemetry === "boolean") {
+							lockedGlobal.enableInstallTelemetry = migrated.enableInstallTelemetry;
+						} else {
+							delete lockedGlobal.enableInstallTelemetry;
+						}
+					} else if (this.storage.getFieldOrigin?.("global", "enableInstallTelemetry") === "primary") {
+						delete lockedGlobal.enableInstallTelemetry;
+					}
+					const lockedEffective = this.mergeEffectiveSettingsFrom(lockedGlobal);
+					lockedEnableInstallTelemetry =
+						typeof lockedEffective.enableInstallTelemetry === "boolean"
+							? lockedEffective.enableInstallTelemetry
+							: true;
 					if (migrated.lastChangelogVersion === version) {
 						transitioned = false;
 						return undefined;
@@ -1158,7 +1184,10 @@ export class SettingsManager {
 					);
 				};
 			this.enqueueWrite("global", ["lastChangelogVersion"], makePersist, (succeeded) => {
-				resolve(succeeded && transitioned);
+				resolve({
+					transitioned: succeeded && transitioned,
+					enableInstallTelemetry: succeeded && lockedEnableInstallTelemetry,
+				});
 			});
 		});
 	}
@@ -1175,12 +1204,30 @@ export class SettingsManager {
 	}
 }
 
-export function recordLastChangelogVersion(manager: SettingsManager, version: string): boolean | Promise<boolean> {
+export interface ChangelogVersionRecordResult {
+	readonly transitioned: boolean;
+	readonly enableInstallTelemetry: boolean;
+}
+
+export function recordLastChangelogVersion(
+	manager: SettingsManager,
+	version: string,
+): ChangelogVersionRecordResult | Promise<ChangelogVersionRecordResult> {
 	if (!(manager instanceof SettingsManager)) {
 		(manager as { setLastChangelogVersion(value: string): void }).setLastChangelogVersion(version);
-		return true;
+		return {
+			transitioned: true,
+			enableInstallTelemetry:
+				typeof (manager as { getEnableInstallTelemetry?(): boolean }).getEnableInstallTelemetry === "function"
+					? (manager as { getEnableInstallTelemetry(): boolean }).getEnableInstallTelemetry()
+					: true,
+		};
 	}
 	return (
-		manager as unknown as { persistLastChangelogVersion(value: string): boolean | Promise<boolean> }
+		manager as unknown as {
+			persistLastChangelogVersion(
+				value: string,
+			): ChangelogVersionRecordResult | Promise<ChangelogVersionRecordResult>;
+		}
 	).persistLastChangelogVersion(version);
 }

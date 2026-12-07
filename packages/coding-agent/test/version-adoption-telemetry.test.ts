@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+	chmodSync,
 	existsSync,
 	lstatSync,
 	mkdirSync,
@@ -650,12 +651,12 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 		assert.equal(fetchMock.mock.calls.length, 3);
 	});
 
-	it("persists 429 backoff across restarts, escalates failure count, clears on 2xx, and ignores symlinks or bogus files", async () => {
+	it("persists durable reported versions and 429 backoff across restarts, escalates failure count, clears backoff on 2xx, and refuses symlinks or unsafe directories", async () => {
 		const agentDir = join(tempDir!, "file-backoff-agent");
 		const cwd = join(tempDir!, "file-backoff-cwd");
 		mkdirSync(agentDir, { recursive: true });
 		mkdirSync(cwd, { recursive: true });
-		const backoffPath = join(agentDir, "cache", "version-adoption-backoff.json");
+		const statePath = join(agentDir, "cache", "version-adoption-state.json");
 
 		const fetchMock = vi
 			.fn<typeof fetch>()
@@ -668,59 +669,220 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 		reportInstallTelemetry({ settingsManager: firstManager }, "4.0.1");
 		await vi.waitFor(() => {
 			assert.equal(fetchMock.mock.calls.length, 1);
-			assert.equal(existsSync(backoffPath), true);
+			assert.equal(existsSync(statePath), true);
+			const saved = JSON.parse(readFileSync(statePath, "utf8")) as {
+				reportedVersions: string[];
+				backoff?: { failures: number };
+			};
+			assert.deepEqual(saved.reportedVersions, ["4.0.1"]);
+			assert.equal(saved.backoff?.failures, 1);
 		});
 
 		const secondManager = SettingsManager.create(cwd, agentDir);
 		reportInstallTelemetry({ settingsManager: secondManager }, "4.0.2");
-		await new Promise((resolve) => setTimeout(resolve, 30));
+		await new Promise((resolve) => setTimeout(resolve, 40));
 		assert.equal(fetchMock.mock.calls.length, 1);
 
 		writeFileSync(
-			backoffPath,
-			JSON.stringify({ recordedAtMs: Date.now() - 10_000, backoffUntilMs: Date.now() - 1_000, failures: 1 }),
+			statePath,
+			JSON.stringify({
+				reportedVersions: ["4.0.1"],
+				backoff: { recordedAtMs: Date.now() - 10_000, backoffUntilMs: Date.now() - 1_000, failures: 1 },
+			}),
 		);
 		const thirdManager = SettingsManager.create(cwd, agentDir);
 		reportInstallTelemetry({ settingsManager: thirdManager }, "4.0.3");
 		await vi.waitFor(() => {
 			assert.equal(fetchMock.mock.calls.length, 2);
-			const persisted = JSON.parse(readFileSync(backoffPath, "utf8")) as {
-				recordedAtMs: number;
-				backoffUntilMs: number;
-				failures: number;
+			const persisted = JSON.parse(readFileSync(statePath, "utf8")) as {
+				reportedVersions: string[];
+				backoff?: { recordedAtMs: number; backoffUntilMs: number; failures: number };
 			};
-			assert.equal(persisted.failures, 2);
-			assert.equal(persisted.backoffUntilMs - persisted.recordedAtMs, 2 * 60 * 60 * 1000);
+			assert.deepEqual(persisted.reportedVersions, ["4.0.1", "4.0.3"]);
+			assert.equal(persisted.backoff?.failures, 2);
+			assert.equal(
+				(persisted.backoff?.backoffUntilMs ?? 0) - (persisted.backoff?.recordedAtMs ?? 0),
+				2 * 60 * 60 * 1000,
+			);
 		});
 
-		writeFileSync(backoffPath, "x".repeat(2048));
+		writeFileSync(statePath, "x".repeat(5000));
 		const fourthManager = SettingsManager.create(cwd, agentDir);
 		reportInstallTelemetry({ settingsManager: fourthManager }, "4.0.4");
 		await vi.waitFor(() => {
 			assert.equal(fetchMock.mock.calls.length, 3);
-			assert.equal(existsSync(backoffPath), false);
+			const persisted = JSON.parse(readFileSync(statePath, "utf8")) as {
+				reportedVersions: string[];
+				backoff?: unknown;
+			};
+			assert.deepEqual(persisted.reportedVersions, ["4.0.4"]);
+			assert.equal(persisted.backoff, undefined);
 		});
 
 		if (process.platform !== "win32") {
 			const symlinkAgentDir = join(tempDir!, "symlink-agent");
 			mkdirSync(join(symlinkAgentDir, "cache"), { recursive: true });
-			const outside = join(tempDir!, "outside-backoff.json");
-			writeFileSync(
-				outside,
-				JSON.stringify({ recordedAtMs: Date.now(), backoffUntilMs: Date.now() + 600_000, failures: 1 }),
-			);
-			const linkPath = join(symlinkAgentDir, "cache", "version-adoption-backoff.json");
+			const outside = join(tempDir!, "outside-state.json");
+			const outsidePayload = JSON.stringify({
+				reportedVersions: [],
+				backoff: { recordedAtMs: Date.now(), backoffUntilMs: Date.now() + 600_000, failures: 1 },
+			});
+			writeFileSync(outside, outsidePayload);
+			const linkPath = join(symlinkAgentDir, "cache", "version-adoption-state.json");
 			symlinkSync(outside, linkPath);
 			const symlinkFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
 			vi.spyOn(globalThis, "fetch").mockImplementation(symlinkFetch);
 			const symlinkManager = SettingsManager.create(cwd, symlinkAgentDir);
 			reportInstallTelemetry({ settingsManager: symlinkManager }, "4.0.5");
-			await vi.waitFor(() => {
-				assert.equal(symlinkFetch.mock.calls.length, 1);
-			});
-			await new Promise((resolve) => setTimeout(resolve, 20));
-			assert.equal(existsSync(outside), true);
+			await new Promise((resolve) => setTimeout(resolve, 40));
+			assert.equal(symlinkFetch.mock.calls.length, 0);
+			assert.equal(readFileSync(outside, "utf8"), outsidePayload);
 			assert.equal(lstatSync(linkPath).isSymbolicLink(), true);
+
+			const symlinkCacheAgentDir = join(tempDir!, "symlink-cache-agent");
+			mkdirSync(symlinkCacheAgentDir, { recursive: true });
+			const outsideCacheDir = join(tempDir!, "outside-cache");
+			mkdirSync(outsideCacheDir, { recursive: true });
+			symlinkSync(outsideCacheDir, join(symlinkCacheAgentDir, "cache"));
+			const cacheLinkFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
+			vi.spyOn(globalThis, "fetch").mockImplementation(cacheLinkFetch);
+			const cacheLinkManager = SettingsManager.create(cwd, symlinkCacheAgentDir);
+			reportInstallTelemetry({ settingsManager: cacheLinkManager }, "4.0.6");
+			await new Promise((resolve) => setTimeout(resolve, 40));
+			assert.equal(cacheLinkFetch.mock.calls.length, 0);
+			assert.equal(existsSync(join(outsideCacheDir, "version-adoption-state.json")), false);
+
+			const writableAgentDir = join(tempDir!, "world-writable-agent");
+			mkdirSync(writableAgentDir, { recursive: true });
+			chmodSync(writableAgentDir, 0o777);
+			const writableFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
+			vi.spyOn(globalThis, "fetch").mockImplementation(writableFetch);
+			const writableManager = SettingsManager.create(cwd, writableAgentDir);
+			reportInstallTelemetry({ settingsManager: writableManager }, "4.0.7");
+			await new Promise((resolve) => setTimeout(resolve, 40));
+			assert.equal(writableFetch.mock.calls.length, 0);
+			chmodSync(writableAgentDir, 0o700);
 		}
+	});
+
+	it("honors a newly persisted enableInstallTelemetry opt-out on a stale settings manager while keeping ATOMIC_TELEMETRY=1 override", async () => {
+		const agentDir = join(tempDir!, "stale-optout-agent");
+		const cwd = join(tempDir!, "stale-optout-cwd");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(cwd, { recursive: true });
+
+		const staleManager = SettingsManager.create(cwd, agentDir);
+		assert.equal(staleManager.getEnableInstallTelemetry(), true);
+
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ enableInstallTelemetry: false }, null, 2));
+
+		const host = freshHost(staleManager);
+		assert.equal(await getChangelogForDisplay(host), undefined);
+		await staleManager.flush();
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		assert.equal(host.reportInstallTelemetry.mock.calls.length, 0);
+		const savedAfterOptOut = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8")) as Record<
+			string,
+			unknown
+		>;
+		assert.equal(savedAfterOptOut.enableInstallTelemetry, false);
+		assert.equal(savedAfterOptOut.lastChangelogVersion, VERSION);
+
+		const directFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
+		vi.spyOn(globalThis, "fetch").mockImplementation(directFetch);
+		reportInstallTelemetry({ settingsManager: staleManager }, "5.0.1");
+		await new Promise((resolve) => setTimeout(resolve, 40));
+		assert.equal(directFetch.mock.calls.length, 0);
+
+		const overrideAgentDir = join(tempDir!, "stale-override-agent");
+		mkdirSync(overrideAgentDir, { recursive: true });
+		const staleOverrideManager = SettingsManager.create(cwd, overrideAgentDir);
+		writeFileSync(
+			join(overrideAgentDir, "settings.json"),
+			JSON.stringify({ enableInstallTelemetry: false }, null, 2),
+		);
+		vi.stubEnv("ATOMIC_TELEMETRY", "1");
+		const overrideHost = freshHost(staleOverrideManager);
+		assert.equal(await getChangelogForDisplay(overrideHost), undefined);
+		await staleOverrideManager.flush();
+		await vi.waitFor(() => {
+			assert.equal(overrideHost.reportInstallTelemetry.mock.calls.length, 1);
+		});
+	});
+
+	it("rechecks process opt-out before dispatching an async file-backed ping", async () => {
+		const agentDir = join(tempDir!, "async-optout-agent");
+		const cwd = join(tempDir!, "async-optout-cwd");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(cwd, { recursive: true });
+
+		const fetchMock = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
+
+		const manager = SettingsManager.create(cwd, agentDir);
+		reportInstallTelemetry({ settingsManager: manager }, "5.1.1");
+		vi.stubEnv("ATOMIC_TELEMETRY", "0");
+		await new Promise((resolve) => setTimeout(resolve, 40));
+		assert.equal(fetchMock.mock.calls.length, 0);
+	});
+
+	it("survives mixed-version switching (1.2.4 -> 1.2.3 -> 1.2.4) across fresh module loads without a second ping for 1.2.4", async () => {
+		const agentDir = join(tempDir!, "mixed-version-agent");
+		const cwd = join(tempDir!, "mixed-version-cwd");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(cwd, { recursive: true });
+
+		const pingedVersions: string[] = [];
+		const fetchMock = vi.fn((input: RequestInfo | URL) => {
+			const parsed = new URL(fetchUrl(input));
+			pingedVersions.push(parsed.searchParams.get("version") ?? "");
+			return Promise.resolve(new Response(null, { status: 204 }));
+		});
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
+
+		const runFreshProcess = async (version: string, changelogText: string): Promise<string | undefined> => {
+			writeChangelog(changelogText);
+			vi.resetModules();
+			const { SettingsManager: FreshSettingsManager } = await import("../src/core/settings-manager.js");
+			const { sendVersionAdoptionPing: freshSend } = await import("../src/core/telemetry.ts");
+			const {
+				getEntriesForVersion: freshGetEntriesForVersion,
+				getNewEntries: freshGetNewEntries,
+				parseChangelog: freshParseChangelog,
+			} = await import("../src/utils/changelog.ts");
+			const { recordLastChangelogVersion: freshRecord } = await import("../src/core/settings-manager-core.ts");
+
+			const mgr = FreshSettingsManager.create(cwd, agentDir);
+			const lastVersion = mgr.getLastChangelogVersion();
+			let shouldRecord = false;
+			if (!lastVersion) {
+				shouldRecord = true;
+			} else {
+				const entries = freshParseChangelog(changelogFixture.path);
+				const newEntries = freshGetNewEntries(entries, lastVersion, version);
+				if (freshGetEntriesForVersion(newEntries, version).length > 0) {
+					shouldRecord = true;
+				}
+			}
+			if (shouldRecord) {
+				const recorded = await freshRecord(mgr, version);
+				if (recorded.transitioned && recorded.enableInstallTelemetry) {
+					freshSend(mgr, version);
+				}
+			}
+			await mgr.flush();
+			await new Promise((resolve) => setTimeout(resolve, 40));
+			return mgr.getLastChangelogVersion();
+		};
+
+		assert.equal(await runFreshProcess("1.2.4", "## [1.2.4]\n\n- newer\n\n## [1.2.3]\n\n- older\n"), "1.2.4");
+		assert.deepEqual(pingedVersions, ["1.2.4"]);
+
+		assert.equal(await runFreshProcess("1.2.3", "## [1.2.3]\n\n- older\n"), "1.2.4");
+		assert.deepEqual(pingedVersions, ["1.2.4"]);
+
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ lastChangelogVersion: "1.2.3" }, null, 2));
+		assert.equal(await runFreshProcess("1.2.4", "## [1.2.4]\n\n- newer\n\n## [1.2.3]\n\n- older\n"), "1.2.4");
+		assert.deepEqual(pingedVersions, ["1.2.4"]);
 	});
 });

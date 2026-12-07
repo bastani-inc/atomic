@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, expect, test } from "vitest";
-import { type ChangelogEntry, getChangelogHighlights, normalizeChangelogLinks } from "../src/utils/changelog.ts";
+import {
+	type ChangelogEntry,
+	getChangelogHighlights,
+	getNewEntries,
+	normalizeChangelogLinks,
+	parseChangelogContent,
+} from "../src/utils/changelog.ts";
 
 const entry: ChangelogEntry = {
 	major: 0,
@@ -83,5 +89,16 @@ describe("getChangelogHighlights", () => {
 
 	test("returns the whole body when the entry has no sections (#3804)", () => {
 		assert.equal(getChangelogHighlights(withContent("## [0.79.0]\n\nOnly a summary.\n")), "Only a summary.");
+	});
+});
+
+describe("getNewEntries", () => {
+	test("does not treat a downgrade whose newer lastVersion is absent from the older changelog as an upgrade", () => {
+		const entries = parseChangelogContent("## [1.2.3] - 2026-06-01\n\n- Older release.\n");
+		assert.deepEqual(getNewEntries(entries, "1.2.4", "1.2.3"), []);
+		assert.deepEqual(
+			getNewEntries(entries, "1.2.2", "1.2.3").map((e) => e.version),
+			["1.2.3"],
+		);
 	});
 });
