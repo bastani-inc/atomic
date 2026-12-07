@@ -107,7 +107,8 @@ describe("files the subagents package rewrites while other processes may read th
 		assert.equal(seen.torn, 0, `the reader found the file empty or half written ${seen.torn} times`);
 	}, 30_000);
 
-	it.skipIf(process.platform === "win32")(
+	// Root writes into a read-only folder, and Windows' read-only attribute does not stop new files in a folder.
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 		"a file that cannot be staged beside its target is not written in place",
 		async () => {
 			const dir = temporaryDirectory();
