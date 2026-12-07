@@ -16,6 +16,7 @@ import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import {
 	attachImageReadOnly,
+	type BackingFileStatStamp,
 	readBackingFileStamp,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
 import {
@@ -1275,7 +1276,7 @@ posixDescribe("what the built-in macOS controller says is mounted", () => {
 		assert.equal(ended.status, 0);
 		const gone = ended.pid!;
 		fakes.respond("hdiutil", { stdout: hdiutilInfo([{ path: image, mountPoint: folder, processId: gone }]) });
-		const record = async (chain: string, imagePath: string, mountPoint: string, stampOf = image) =>
+		const record = async (chain: string, imagePath: string, mountPoint: string, stampOf: string | null = image) =>
 			writeChainMarker(dirname(image), {
 				version: 2,
 				worktreeId: "wt-0123456789abcdef01234567",
@@ -1289,7 +1290,9 @@ posixDescribe("what the built-in macOS controller says is mounted", () => {
 				mountPoint,
 				imageFormat: "apfs-sparseimage",
 				imageBytes: 1024,
-				imageStamp: await readBackingFileStamp(stampOf),
+				// A record can hold anything; null stands for a stamp that isn't one.
+				imageStamp:
+					stampOf === null ? (null as unknown as BackingFileStatStamp) : await readBackingFileStamp(stampOf),
 				updatedAt: "2026-12-07T05:00:00.000Z",
 			});
 		// The worktree's record beside its image names its chain, which the message passes on.
@@ -1322,11 +1325,13 @@ posixDescribe("what the built-in macOS controller says is mounted", () => {
 			["chain-other", other, folder, image],
 			["chain-other", image, join(dirname(folder), "elsewhere"), image],
 			["chain-other", image, folder, other],
+			["chain-other", image, folder, null],
 			["chain\nother", image, folder, image],
 			["-chain", image, folder, image],
 		] as const) {
 			await record(chain, imagePath, mountPoint, stampOf);
 			assert.equal((await rejection(darwin.mountedImagePath!(folder))).message, expected("CHAIN_ID"));
+			assert.equal((await rejection(darwin.unmount({ ...ctx, force: true }))).message, expected("CHAIN_ID"));
 		}
 		const recordFile = join(dirname(image), "chain.json");
 		const elsewhere = join(dirname(image), "chain-elsewhere.json");
@@ -1334,6 +1339,7 @@ posixDescribe("what the built-in macOS controller says is mounted", () => {
 		renameSync(recordFile, elsewhere);
 		symlinkSync(elsewhere, recordFile);
 		assert.equal((await rejection(darwin.mountedImagePath!(folder))).message, expected("CHAIN_ID"));
+		assert.ok(!fakes.callsTo("hdiutil").some(([op]) => op === "detach"));
 
 		// While that process runs, the worktree is mounted as before.
 		fakes.respond("hdiutil", { stdout: hdiutilInfo([{ path: image, mountPoint: folder, processId: process.pid }]) });

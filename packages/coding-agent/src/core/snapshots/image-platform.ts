@@ -5917,7 +5917,8 @@ async function macOsFolderShows(mountPoint: string, signal?: AbortSignal): Promi
 						? {
 								kind: "unreadable",
 								volume,
-								...(await macOsWorktreeChain(image, target)),
+								// Only a hint for the message: failing to find it never changes what the folder shows.
+								...(await macOsWorktreeChain(image, target).catch(() => ({}))),
 								...unreadable,
 							}
 						: { kind: "volume", volume };
@@ -5950,14 +5951,24 @@ async function macOsFolderShows(mountPoint: string, signal?: AbortSignal): Promi
  */
 async function macOsWorktreeChain(imagePath: string, mountPoint: string): Promise<{ readonly chain?: string }> {
 	const marker = await readChainMarkerNoFollow(dirname(imagePath)).catch(() => undefined);
-	const stamp = marker?.imageStamp;
-	if (marker === undefined || typeof marker.mountPoint !== "string" || stamp === undefined) return {};
+	const stamp: unknown = marker?.imageStamp;
+	if (
+		marker === undefined ||
+		typeof marker.mountPoint !== "string" ||
+		typeof stamp !== "object" ||
+		stamp === null ||
+		typeof (stamp as { dev?: unknown }).dev !== "string" ||
+		typeof (stamp as { ino?: unknown }).ino !== "string"
+	) {
+		return {};
+	}
+	const { dev, ino } = stamp as { readonly dev: string; readonly ino: string };
 	const image = await realpath(imagePath).catch(() => undefined);
 	if (image === undefined || (await realpath(marker.imagePath).catch(() => undefined)) !== image) return {};
 	const folder = await realFolderPath(mountPoint);
 	if (folder === undefined || (await realFolderPath(marker.mountPoint)) !== folder) return {};
 	const st = await lstat(image, { bigint: true }).catch(() => undefined);
-	if (st === undefined || st.dev.toString() !== stamp.dev || st.ino.toString() !== stamp.ino) return {};
+	if (st === undefined || st.dev.toString() !== dev || st.ino.toString() !== ino) return {};
 	// A chain ID that starts with "-" or "." would read as an option or a folder on the command line it is put in.
 	return /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/u.test(marker.chain) ? { chain: marker.chain } : {};
 }
