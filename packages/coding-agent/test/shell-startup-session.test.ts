@@ -132,6 +132,59 @@ describe.runIf(process.platform !== "win32")("a session's commands and the user'
 		assert.equal(second.output, "ok");
 	});
 
+	const SH_NOTE =
+		"Note: commands run without the aliases, functions and PATH from your shell's startup files because they run in sh, and Atomic loads startup files only for bash and zsh. To fix this, see https://docs.bastani.ai/shell-aliases#troubleshooting.";
+
+	test("! gives a command with no output just the note, with no stream to write to", async () => {
+		harness = await createHarness({ cwd: sandbox, settings: { shellPath: "/bin/sh", loadShellStartupFiles: true } });
+
+		const result = await harness.session.executeBash("true");
+
+		assert.equal(result.output, `${SH_NOTE}\n`);
+	});
+
+	test("! puts the note on the line after output that ends its own line", async () => {
+		harness = await createHarness({ cwd: sandbox, settings: { shellPath: "/bin/sh", loadShellStartupFiles: true } });
+
+		const result = await harness.session.executeBash("echo ok");
+
+		assert.equal(result.output, `ok\n${SH_NOTE}\n`);
+	});
+
+	test("! gives the line about a missing name and the note about skipped aliases each a line", async () => {
+		fakePython3();
+		bashrc("alias rm='rm -i'\nalias testpy=test-python3\n");
+		harness = await createHarness({ cwd: sandbox, settings: { loadShellStartupFiles: true } });
+
+		const result = await harness.session.executeBash("env testpy");
+
+		const line =
+			"`testpy` is an alias for `test-python3` in your interactive shell; aliases expand only at the start of a command the shell reads, not after `sudo`, `xargs` or `timeout`, or in a new shell, so run `test-python3` there instead.";
+		const note =
+			"Note: Atomic skipped these aliases from your bash startup files because they would prompt and commands can't answer: rm='rm -i'.";
+		// env's own words differ between systems; Atomic's two lines follow them, each on its own line.
+		assert.ok(result.output.endsWith(`\n${line}\n${note}\n`), result.output);
+	});
+
+	test("! with operations of its own runs the command as given, without the startup files", async () => {
+		bashrc("alias hi='echo hi'\n");
+		harness = await createHarness({ cwd: sandbox, settings: { loadShellStartupFiles: true } });
+		const commands: string[] = [];
+
+		const result = await harness.session.executeBash("hi", undefined, {
+			operations: {
+				exec: async (command) => {
+					commands.push(command);
+					return { exitCode: 1 };
+				},
+			},
+		});
+
+		assert.deepEqual(commands, ["hi"]);
+		assert.equal(result.exitCode, 1);
+		assert.equal(result.output, "");
+	});
+
 	test("what a startup file prints reaches neither the result nor the session's history", async () => {
 		bashrc("echo SECRET-MARKER-$((6*7))\necho SECRET-MARKER-err >&2\nalias hi='echo hi'\n");
 		harness = await createHarness({ cwd: sandbox, settings: { loadShellStartupFiles: true } });
