@@ -21,6 +21,7 @@ const overrides = vi.hoisted(() => ({
 	lstatUidPath: undefined as string | undefined,
 	lstatUid: undefined as number | undefined,
 	onLstatRecord: undefined as (() => void) | undefined,
+	onAfterRecordStat: undefined as (() => void) | undefined,
 }));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -61,7 +62,22 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 		}
 		return res;
 	}) as typeof actual.lstat;
-	return { ...actual, readFile, lstat };
+	const open = (async (...args: Parameters<typeof actual.open>) => {
+		const handle = await actual.open(...args);
+		const path = typeof args[0] === "string" ? args[0] : undefined;
+		if (path?.endsWith("/image") && overrides.onAfterRecordStat !== undefined) {
+			const hook = overrides.onAfterRecordStat;
+			overrides.onAfterRecordStat = undefined;
+			const origStat = handle.stat.bind(handle);
+			handle.stat = (async (...statArgs: Parameters<typeof handle.stat>) => {
+				const st = await origStat(...statArgs);
+				hook();
+				return st;
+			}) as typeof handle.stat;
+		}
+		return handle;
+	}) as typeof actual.open;
+	return { ...actual, readFile, lstat, open };
 });
 
 import { detachStaleLogReplayCopy } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
@@ -78,6 +94,7 @@ afterEach(() => {
 	overrides.lstatUidPath = undefined;
 	overrides.lstatUid = undefined;
 	overrides.onLstatRecord = undefined;
+	overrides.onAfterRecordStat = undefined;
 	vi.restoreAllMocks();
 	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -202,6 +219,23 @@ describe.skipIf(process.platform !== "linux")("reclaiming a stale log-replay cop
 		const { staging, marker } = setupStaleMount();
 		const record = join(staging, "image");
 		writeFileSync(record, `${overrides.backingContent!.trim()}\n${" ".repeat(70 * 1024)}`, { mode: 0o600 });
+
+		const error = await detachStaleLogReplayCopy(staging).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		assert.equal(error, undefined);
+		assert.equal(existsSync(marker), false);
+	});
+
+	test("rejects an image record that grows past 64 KiB after handle.stat without running umount", async () => {
+		const { staging, marker } = setupStaleMount();
+		const record = join(staging, "image");
+		const copy = overrides.backingContent!.trim();
+		writeFileSync(record, `${copy}\n`, { mode: 0o600 });
+		overrides.onAfterRecordStat = () => {
+			writeFileSync(record, `${copy}\n${" ".repeat(64 * 1024)}`, { mode: 0o600 });
+		};
 
 		const error = await detachStaleLogReplayCopy(staging).then(
 			() => undefined,

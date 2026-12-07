@@ -1558,7 +1558,15 @@ export async function detachStaleLogReplayCopy(staging: string): Promise<void> {
 		);
 		const recordStat = await handle.stat();
 		if (!recordStat.isFile() || recordStat.size > MAX_LOG_REPLAY_RECORD_BYTES) return;
-		expected = (await handle.readFile("utf8")).trim();
+		const buf = Buffer.allocUnsafe(MAX_LOG_REPLAY_RECORD_BYTES + 1);
+		let total = 0;
+		while (total < buf.length) {
+			const { bytesRead } = await handle.read(buf, total, buf.length - total, total);
+			if (bytesRead === 0) break;
+			total += bytesRead;
+		}
+		if (total > MAX_LOG_REPLAY_RECORD_BYTES) return;
+		expected = buf.subarray(0, total).toString("utf8").trim();
 	} catch {
 		return;
 	} finally {
