@@ -5,7 +5,7 @@ import { delimiter, join } from "node:path";
 
 /**
  * A stand-in for the Windows storage commands the worktree snapshot scripts call (`Get-DiskImage`, `Mount-DiskImage`,
- * `Get-Partition`, `Add-PartitionAccessPath`, `icacls.exe`, `diskpart.exe`, ...), run by PowerShell 7 (`pwsh`) on any
+ * `Get-Partition` and its CIM class, `Add-PartitionAccessPath`, `icacls.exe`, `diskpart.exe`, ...), run by PowerShell 7 (`pwsh`) on any
  * operating system. The scripts run unchanged against a small JSON model of disks, partitions and attached images,
  * so a test can check what a script decides (its exit code, what it prints) and what it asks Windows to do (every
  * call is logged), without an Administrator shell or a real VHDX.
@@ -217,9 +217,24 @@ function global:Remove-PartitionAccessPath {
   Save-FakeState $s
 }
 function global:Get-CimInstance {
-  [CmdletBinding()] param([string]$ClassName)
+  [CmdletBinding()] param([string]$Namespace, [string]$ClassName, [string]$Filter)
   $s = Read-FakeState
+  if ($ClassName -eq 'MSFT_Partition') {
+    if (Assert-FakeOk 'Get-Partition' $PSCmdlet) { return }
+    foreach ($d in $s.disks) { if (Test-FakeDiskPresent $s $d) { foreach ($p in $d.partitions) { ConvertTo-FakePartition $d $p } } }
+    return
+  }
+  if ($ClassName -eq 'MSFT_Disk') {
+    $number = if ($Filter -match 'Number = (\d+)') { [int]$Matches[1] } else { $null }
+    foreach ($d in $s.disks) { if ((Test-FakeDiskPresent $s $d) -and ($null -eq $number -or $d.Number -eq $number)) { ConvertTo-FakeDisk $d } }
+    return
+  }
   foreach ($p in $s.processes) { [pscustomobject]$p }
+}
+function global:Get-CimAssociatedInstance {
+  [CmdletBinding()] param($InputObject, [string]$ResultClassName)
+  $path = @($InputObject.AccessPaths | Where-Object { $_ -like '\\?\Volume{*' }) | Select-Object -First 1
+  if ($path) { [pscustomobject]@{ Path = $path; DriveType = 3; FileSystem = 'NTFS' } }
 }
 function global:icacls.exe {
   Write-FakeCall 'icacls.exe' $args

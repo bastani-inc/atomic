@@ -3345,7 +3345,8 @@ export async function snapshotStatusInternal(
 	const agentDir = options.agentDir ?? getAgentDir();
 	const env = options.env ?? process.env;
 	const imageFormat = platformImageFormat();
-	const turnEnd = await turnEndSnapshotSupport({
+	// Whether turn-end saves work here can take Windows a PowerShell start to tell, so it runs alongside the rest.
+	const turnEndAnswer = turnEndSnapshotSupport({
 		cwd,
 		agentDir,
 		env,
@@ -3375,6 +3376,7 @@ export async function snapshotStatusInternal(
 			sdk: options.snapshots,
 			rpc: options.rpc,
 		});
+		const turnEnd = await turnEndAnswer;
 		return {
 			on: request.on,
 			active: false,
@@ -3498,6 +3500,7 @@ export async function snapshotStatusInternal(
 			: undefined;
 	const configError = storageErr ? { code: storageErr.code, message: storageErr.message } : undefined;
 
+	const turnEnd = await turnEndAnswer;
 	const effectiveChain = config.chain ?? markerChain ?? options.defaultChain;
 	const effectiveChainSource = config.chain !== undefined ? config.chainSource : "default";
 

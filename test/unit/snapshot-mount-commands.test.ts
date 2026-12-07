@@ -855,7 +855,7 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 		const script = lastScript();
 		assert.ok(script.includes("$target = 'C:\\images\\it''s\\mnt'"), script);
 		assert.ok(script.includes("$img = 'C:\\images\\it''s\\test.vhdx'"), script);
-		assert.ok(script.includes("Get-Partition") && script.includes("Get-DiskImage -ImagePath $img"), script);
+		assert.ok(script.includes("MSFT_Partition") && script.includes("Get-DiskImage -ImagePath $img"), script);
 		respond("powershell.exe", { code: 1, stdout: "folder:empty\nimage:detached\n" });
 		assert.deepEqual(await readWindowsAttachment(imagePath, mountPoint), {
 			folderMounted: undefined,
