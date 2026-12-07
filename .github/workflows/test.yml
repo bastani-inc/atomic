@@ -597,19 +597,23 @@ jobs:
           # Docker accepts connections on a published port as soon as the container starts, before the server in it
           # listens, and closes them while it can't reach that server. A TCP connect therefore passes at once, and
           # Azurite (a Node.js server) can still be starting when the tests send their first request. Wait until each
-          # emulator answers an HTTP request, with any status.
+          # emulator answers an HTTP request, with any status, for at most 90 seconds in all; past that the step fails
+          # with the emulators' logs.
+          deadline=$((SECONDS + 90))
           for port in 19100 19200 19300; do
-            ready=
-            for i in $(seq 1 60); do
+            while :; do
               status=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 2 "http://127.0.0.1:$port/" || true)
-              case $status in [1-5][0-9][0-9]) ready=1; break ;; esac
+              case $status in [1-5][0-9][0-9]) break ;; esac
+              if [ "$SECONDS" -ge "$deadline" ]; then
+                echo "::error::The emulator on port $port did not answer HTTP within 90 seconds" >&2
+                for name in atomic-ci-azurite atomic-ci-minio atomic-ci-gcs; do
+                  echo "--- docker logs $name" >&2
+                  docker logs --tail 50 "$name" >&2 || true
+                done
+                exit 1
+              fi
               sleep 0.5
             done
-            if [ -z "$ready" ]; then
-              echo "Emulator port $port did not answer HTTP" >&2
-              for name in atomic-ci-azurite atomic-ci-minio atomic-ci-gcs; do docker logs --tail 20 "$name" >&2 || true; done
-              exit 1
-            fi
           done
       # Run the adapter conformance matrix, the PostgreSQL adapter, Intercom and multi-node resume tests, the Intercom
       # outbox claim tests directly and through PgBouncer, forks on PostgreSQL, and the snapshot storage conformance
