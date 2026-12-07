@@ -871,10 +871,13 @@ interface ManifestLayerRef {
 
 /**
  * The generation a v3 or v4 manifest (`raw`) describes and the layers it names: a v4 manifest's `layers`, or a v3
- * manifest's `diff`. `undefined` for anything else; a layer that isn't well formed is left out.
+ * manifest's `diff`. Only canonical content-addressed chunk keys (`data/sha256/<hex64>`) are accepted, matching what
+ * the collector marks. When `verifiedManifestKey` is given, `generation` is returned only when the manifest's embedded
+ * `snapshotId` names that exact key. `undefined` for anything else; malformed layers are left out.
  */
 export function manifestLayerRefs(
 	raw: Uint8Array,
+	verifiedManifestKey?: string,
 ): { readonly generation?: SnapshotGenerationRef; readonly layers: readonly ManifestLayerRef[] } | undefined {
 	let manifest: {
 		readonly version?: unknown;
@@ -899,22 +902,30 @@ export function manifestLayerRefs(
 			readonly chunks?: unknown;
 		};
 		if (typeof rawBdiffSha256 !== "string" || !SHA256_HEX.test(rawBdiffSha256) || !Array.isArray(chunks)) continue;
-		const dataKeys = chunks
-			.map((chunk) => (chunk as { readonly dataKey?: unknown } | null)?.dataKey)
-			.filter((key): key is string => typeof key === "string");
+		const dataKeys: string[] = [];
+		for (const chunk of chunks) {
+			const rawKey = (chunk as { readonly dataKey?: unknown } | null)?.dataKey;
+			if (typeof rawKey !== "string") continue;
+			if (sha256FromDataObjectKey(rawKey) !== undefined) {
+				dataKeys.push(rawKey);
+			} else if (SHA256_HEX.test(rawKey)) {
+				dataKeys.push(dataObjectKey(rawKey));
+			}
+		}
 		layers.push({ rawBdiffSha256, dataKeys });
 	}
 	const { chain, generation, snapshotId } = manifest;
-	return {
-		...(typeof chain === "string" &&
+	const manifestKey = canonicalManifestKey(snapshotId);
+	const validGeneration =
+		typeof chain === "string" &&
 		chain.length > 0 &&
 		typeof generation === "number" &&
 		Number.isSafeInteger(generation) &&
 		generation >= 1 &&
-		typeof snapshotId === "string" &&
-		snapshotId.length > 0
-			? { generation: { chain, generation, snapshotId } }
-			: {}),
+		manifestKey !== undefined &&
+		(verifiedManifestKey === undefined || manifestKey === verifiedManifestKey);
+	return {
+		...(validGeneration ? { generation: { chain, generation, snapshotId: snapshotId as string } } : {}),
 		layers,
 	};
 }
@@ -1431,63 +1442,106 @@ export async function collectSnapshotStoreGarbage(
 		const candidateList = [...candidates.values()];
 		const candidateKeys = candidateList.map((c) => c.key);
 		const prunableManifestList = [...prunableManifestCandidates.values()];
-		// The layers the kept generations name, by identity, and which kept generations name each.
-		const keptBy = new Map<string, Map<string, SnapshotGenerationRef>>();
-		const keptDataKeys = new Map<string, Set<string>>();
-		for (const key of reachableChainManifests) {
+		const allCandidateDropManifests = [...prunableManifestList.map((m) => m.key), ...excludedManifests];
+		const droppedCandidateLayerIds = new Set<string>();
+		for (const key of allCandidateDropManifests) {
 			const raw = manifestPayloadCache.get(key)?.raw;
-			const refs = raw === undefined ? undefined : manifestLayerRefs(raw);
-			if (refs?.generation === undefined) continue;
-			const gen = refs.generation;
-			const genKey = `${gen.chain}\0${gen.generation}\0${gen.snapshotId}`;
-			for (const layer of refs.layers) {
-				let named = keptBy.get(layer.rawBdiffSha256);
-				if (named === undefined) {
-					named = new Map();
-					keptBy.set(layer.rawBdiffSha256, named);
-				}
-				named.set(genKey, gen);
-				let keys = keptDataKeys.get(layer.rawBdiffSha256);
-				if (keys === undefined) {
-					keys = new Set();
-					keptDataKeys.set(layer.rawBdiffSha256, keys);
-				}
-				for (const dataKey of layer.dataKeys) keys.add(dataKey);
+			if (raw === undefined) continue;
+			for (const layer of manifestLayerRefs(raw, key)?.layers ?? []) {
+				droppedCandidateLayerIds.add(layer.rawBdiffSha256);
 			}
 		}
-		const dataObjectSizes = new Map(dataObjects.map((obj) => [obj.key, obj.size]));
-		const keptLayersOf = (droppedManifestKeys: Iterable<string>): SnapshotKeptLayer[] => {
-			const kept = new Map<string, SnapshotKeptLayer>();
-			for (const key of droppedManifestKeys) {
+
+		// Index reachable kept layers only for layers named by dropped/excluded manifests (no work when nothing drops).
+		const keptBy = new Map<string, Map<string, SnapshotGenerationRef>>();
+		const keptStoredKeys = new Map<string, Set<string>>();
+		const neededCanonicalByStored = new Map<string, string>();
+		if (droppedCandidateLayerIds.size > 0) {
+			for (const key of reachableChainManifests) {
 				const raw = manifestPayloadCache.get(key)?.raw;
-				for (const layer of (raw === undefined ? undefined : manifestLayerRefs(raw))?.layers ?? []) {
-					const named = keptBy.get(layer.rawBdiffSha256);
-					if (named === undefined || kept.has(layer.rawBdiffSha256)) continue;
-					const dataKeys = keptDataKeys.get(layer.rawBdiffSha256) ?? new Set(layer.dataKeys);
-					const chunkSizes = new Map<string, number>();
-					let storedBytes = 0;
-					for (const dataKey of dataKeys) {
-						const key = storedName(dataKey);
-						if (chunkSizes.has(key)) continue;
-						const size = dataObjectSizes.get(key) ?? 0;
-						chunkSizes.set(key, size);
-						storedBytes += size;
+				const refs = raw === undefined ? undefined : manifestLayerRefs(raw, key);
+				if (refs?.generation === undefined) continue;
+				const gen = refs.generation;
+				const genKey = `${gen.chain}\0${gen.generation}\0${gen.snapshotId}`;
+				for (const layer of refs.layers) {
+					if (!droppedCandidateLayerIds.has(layer.rawBdiffSha256)) continue;
+					let named = keptBy.get(layer.rawBdiffSha256);
+					if (named === undefined) {
+						named = new Map();
+						keptBy.set(layer.rawBdiffSha256, named);
 					}
-					const entry: SnapshotKeptLayer = {
-						rawBdiffSha256: layer.rawBdiffSha256,
-						storedBytes,
-						keptBy: [...named.values()].sort(
-							(a, b) =>
-								a.chain.localeCompare(b.chain) ||
-								a.generation - b.generation ||
-								a.snapshotId.localeCompare(b.snapshotId),
-						),
-					};
-					keptLayerChunkSizes.set(entry, chunkSizes);
-					kept.set(layer.rawBdiffSha256, entry);
+					named.set(genKey, gen);
+					let keys = keptStoredKeys.get(layer.rawBdiffSha256);
+					if (keys === undefined) {
+						keys = new Set();
+						keptStoredKeys.set(layer.rawBdiffSha256, keys);
+					}
+					for (const dataKey of layer.dataKeys) {
+						const storedKey = storedName(dataKey);
+						if (!liveKeys.has(storedKey)) continue;
+						keys.add(storedKey);
+						neededCanonicalByStored.set(storedKey, dataKey);
+					}
 				}
 			}
-			return [...kept.values()].sort((a, b) => a.rawBdiffSha256.localeCompare(b.rawBdiffSha256));
+		}
+
+		const chunkSizeByKey = new Map<string, number>();
+		if (neededCanonicalByStored.size > 0) {
+			for (const obj of dataObjects) {
+				if (neededCanonicalByStored.has(obj.key)) chunkSizeByKey.set(obj.key, obj.size);
+			}
+			// Chunks uploaded after Step 3's data scan and discovered in Mark Pass 2 aren't in dataObjects;
+			// resolve their exact stored sizes via store.head before any destructive delete runs.
+			const missing = [...neededCanonicalByStored.entries()].filter(([storedKey]) => !chunkSizeByKey.has(storedKey));
+			if (missing.length > 0) {
+				await runBoundedPool(
+					missing,
+					DEFAULT_PUBLISH_CONCURRENCY,
+					options.signal,
+					async ([storedKey, canonicalKey], _, signal) => {
+						const meta = await store.head(canonicalKey, { signal }).catch(() => undefined);
+						if (meta !== undefined) chunkSizeByKey.set(storedKey, meta.size);
+					},
+				);
+			}
+		}
+
+		const keptLayersOf = (droppedManifestKeys: Iterable<string>): SnapshotKeptLayer[] => {
+			if (keptBy.size === 0) return [];
+			const droppedIds = new Set<string>();
+			for (const key of droppedManifestKeys) {
+				const raw = manifestPayloadCache.get(key)?.raw;
+				if (raw === undefined) continue;
+				for (const layer of manifestLayerRefs(raw, key)?.layers ?? []) {
+					if (keptBy.has(layer.rawBdiffSha256)) droppedIds.add(layer.rawBdiffSha256);
+				}
+			}
+			const kept: SnapshotKeptLayer[] = [];
+			for (const rawBdiffSha256 of droppedIds) {
+				const named = keptBy.get(rawBdiffSha256)!;
+				const storedKeys = keptStoredKeys.get(rawBdiffSha256) ?? new Set<string>();
+				const chunkSizes = new Map<string, number>();
+				let storedBytes = 0;
+				for (const storedKey of storedKeys) {
+					const size = chunkSizeByKey.get(storedKey) ?? 0;
+					chunkSizes.set(storedKey, size);
+					storedBytes += size;
+				}
+				const entry: SnapshotKeptLayer = {
+					rawBdiffSha256,
+					storedBytes,
+					keptBy: [...named.values()].sort(
+						(a, b) =>
+							a.chain.localeCompare(b.chain) ||
+							a.generation - b.generation ||
+							a.snapshotId.localeCompare(b.snapshotId),
+					),
+				};
+				keptLayerChunkSizes.set(entry, chunkSizes);
+				kept.push(entry);
+			}
+			return kept.sort((a, b) => a.rawBdiffSha256.localeCompare(b.rawBdiffSha256));
 		};
 
 		if (dryRun) {

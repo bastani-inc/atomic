@@ -457,6 +457,167 @@ describe("collecting stacked generations", () => {
 		);
 	});
 
+	test("ignores non-canonical chunk keys and kept manifests whose embedded snapshotId disagrees with their manifest key", async () => {
+		const store = newStore();
+		const next = random(23);
+		const base = chunkOf(randomBytes(next, 64));
+		const chain = new Chain(store, "c1", base);
+		const gen1 = await chain.save(next);
+		const realChunk = gen1.stack[0]!.chunks[0]!;
+		const rawBdiffSha256 = gen1.stack[0]!.rawBdiffSha256;
+
+		const directKeyed = `data/keyed/${"a".repeat(64)}`;
+		const directKeyedBytes = randomBytes(next, 99);
+		await store.putIfAbsent(directKeyed, directKeyedBytes, {
+			sha256: sha256Bytes(directKeyedBytes),
+			size: directKeyedBytes.byteLength,
+		});
+
+		const m2Obj = {
+			version: 4,
+			chain: "c1",
+			generation: 2,
+			snapshotId: "snap-c1-2",
+			createdAt: "2026-12-07T00:00:00.000Z",
+			os: "linux",
+			arch: "x64",
+			imageFormat: "xfs-raw",
+			base: {
+				baseId: "base-test",
+				baseRawSha256: base.dataSha256,
+				compactKey: base.dataKey,
+				compactSha256: base.dataSha256,
+				compactBytes: base.dataBytes,
+				imageBytes: 1024 * 1024,
+			},
+			layers: [
+				{
+					generation: 1,
+					snapshotId: gen1.snapshotId,
+					against: "base",
+					chunkSizeBytes: 1024,
+					chunks: [
+						{
+							bucket: 0,
+							ranges: [],
+							dataKey: realChunk.dataKey,
+							dataSha256: realChunk.dataSha256,
+							dataBytes: realChunk.dataBytes,
+							encoding: "none",
+						},
+						{
+							bucket: 1,
+							ranges: [],
+							dataKey: directKeyed,
+							dataSha256: sha256Bytes(directKeyedBytes),
+							dataBytes: directKeyedBytes.byteLength,
+							encoding: "none",
+						},
+					],
+					rangeCount: 2,
+					diffDataBytes: realChunk.dataBytes + directKeyedBytes.byteLength,
+					storedBytes: realChunk.dataBytes + directKeyedBytes.byteLength,
+					rawBdiffSha256,
+					imageBytes: 1024 * 1024,
+				},
+			],
+			targetRawSha256: base.dataSha256,
+			blobs: [base.dataKey, realChunk.dataKey],
+			history: [],
+		};
+		const m2Bytes = new TextEncoder().encode(JSON.stringify(m2Obj));
+		await publishSnapshot(store, {
+			snapshotId: "snap-c1-2",
+			blobs: [],
+			manifestBytes: m2Bytes,
+			chain: {
+				chainId: "c1",
+				writerId: "test",
+				baseFingerprint: "b".repeat(64),
+				expectedHeadGeneration: 1,
+			},
+		});
+
+		const forgedObj = { ...m2Obj, chain: "forged", generation: 1, snapshotId: "snap-spoofed" };
+		const forgedBytes = new TextEncoder().encode(JSON.stringify(forgedObj));
+		await publishSnapshot(store, {
+			snapshotId: "snap-forged-real",
+			blobs: [],
+			manifestBytes: forgedBytes,
+			chain: {
+				chainId: "forged",
+				writerId: "test",
+				baseFingerprint: "b".repeat(64),
+				expectedHeadGeneration: 0,
+			},
+		});
+
+		const result = await collect(store);
+
+		assert.deepEqual(result.keptLayers, [
+			{
+				rawBdiffSha256,
+				storedBytes: realChunk.dataBytes,
+				keptBy: [{ chain: "c1", generation: 2, snapshotId: "snap-c1-2" }],
+			},
+		]);
+		assert.equal(keptLayersStoredBytes(result.keptLayers ?? []), realChunk.dataBytes);
+	});
+
+	test("resolves exact storedBytes for chunks published after the data scan and discovered in mark pass 2", async () => {
+		const next = random(31);
+		const base = chunkOf(randomBytes(next, 64));
+		let onDataList: (() => Promise<void>) | undefined;
+		class LatePublishStore extends LocalSnapshotObjectStore {
+			override async listPage(
+				prefix: string,
+				options?: { readonly cursor?: string; readonly maxKeys?: number; readonly signal?: AbortSignal },
+			) {
+				const page = await super.listPage(prefix, options);
+				if (prefix === "data/sha256/" && onDataList !== undefined) {
+					const hook = onDataList;
+					onDataList = undefined;
+					await hook();
+				}
+				return page;
+			}
+		}
+
+		const store = newStore(LatePublishStore);
+		const chain = new Chain(store, "c1", base);
+		const gen1 = await chain.save(next);
+		const rawBdiffSha256 = gen1.stack[0]!.rawBdiffSha256;
+		// Advance c1 so gen 1 is superseded and prunable.
+		chain.keepGenerations = 1;
+		await chain.save(next, true);
+
+		// A second chain publishes a different chunk layout for the same rawBdiffSha256 right after Step 3's data scan.
+		const lateChunkA = chunkOf(new Uint8Array([1, 2]));
+		const lateChunkB = chunkOf(new Uint8Array([3, 4]));
+		const lateLayer: Layer = {
+			generation: 1,
+			snapshotId: "snap-late-1",
+			against: "base",
+			chunks: [lateChunkA, lateChunkB],
+			rawBdiffSha256,
+		};
+		const lateChain = new Chain(store, "late", base);
+		onDataList = async () => {
+			await lateChain.publish([lateLayer], "snap-late-1");
+		};
+
+		const result = await collect(store);
+
+		assert.deepEqual(result.keptLayers, [
+			{
+				rawBdiffSha256,
+				storedBytes: lateChunkA.dataBytes + lateChunkB.dataBytes,
+				keptBy: [{ chain: "late", generation: 1, snapshotId: "snap-late-1" }],
+			},
+		]);
+		assert.equal(keptLayersStoredBytes(result.keptLayers ?? []), 4);
+	});
+
 	test("keeps an uploading save's layer until its manifest is published, inside the grace period", async () => {
 		const store = newStore();
 		const next = random(3);
