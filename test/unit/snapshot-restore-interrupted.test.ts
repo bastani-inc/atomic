@@ -21,6 +21,7 @@ import {
 	initSnapshotWorktree,
 	prepareSnapshotBaseInternal as prepareSnapshotBase,
 	restoreSnapshot,
+	restoreSnapshotInternal,
 	SnapshotError,
 	type SnapshotMountController,
 	saveSnapshot,
@@ -237,12 +238,28 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 				error instanceof SnapshotError &&
 				error.code === "chain-conflict" &&
 				error.retryable === false &&
-				error.message.includes(`The image at that path is the restored generation 2 of chain "${CHAIN}"`) &&
-				error.message.includes(`your previous image is kept at "${backup}"`),
+				error.message ===
+					`An earlier restore into "${env.imageB}" was interrupted. The image at that path is the restored generation 2 ` +
+						`of chain "${CHAIN}", changed since that restore placed it; your previous image is kept at "${backup}". Keep ` +
+						`the one you want at "${env.imageB}", delete the other, then retry, or pass --force (force: true) to restore ` +
+						`over "${env.imageB}" and delete "${backup}".`,
 		);
 		assert.deepEqual(blockOf(env.imageB, BLOCK * 5), Buffer.alloc(BLOCK, 0x55));
 		assert.deepEqual(readFileSync(backup), backupBytes);
 		assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, backup);
+
+		// Opening a session keeps both and says so, without refusing.
+		const kept = await restoreSnapshotInternal({
+			cwd: env.workB,
+			chain: CHAIN,
+			allowOverwrite: false,
+			...env.common,
+		});
+		assert.equal(kept.status, "conversation-only");
+		if (kept.status !== "conversation-only") return;
+		assert.equal(kept.why, "kept");
+		assert.ok(kept.message.startsWith(`An earlier restore into "${env.imageB}" was interrupted.`), kept.message);
+		assert.deepEqual(readFileSync(backup), backupBytes);
 	});
 
 	test("a forced retry that fails to mount leaves no image aside that no marker names", async () => {
@@ -319,6 +336,27 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 		writeFileSync(join(env.stateDir, "chain.json"), JSON.stringify(marker));
 		return original;
 	}
+
+	test("a file that appeared where an image was moved aside is kept with that image, and both are named", async () => {
+		const env = await behindHeadWorktree();
+		const original = await crashAfterMoveAside(env);
+		writeFileSync(env.imageB, "another program's file\n");
+		const backup = join(dirname(env.imageB), backupsBeside(env.imageB)[0]!);
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+			(error) =>
+				error instanceof SnapshotError &&
+				error.code === "chain-conflict" &&
+				error.message ===
+					`An earlier restore into "${env.imageB}" was interrupted. The image at that path is the restored generation 2 ` +
+						`of chain "${CHAIN}", or a file that appeared there; your previous image is kept at "${backup}". Keep ` +
+						`the one you want at "${env.imageB}", delete the other, then retry, or pass --force (force: true) to restore ` +
+						`over "${env.imageB}" and delete "${backup}".`,
+		);
+		assert.equal(readFileSync(env.imageB, "utf8"), "another program's file\n");
+		assert.deepEqual(readFileSync(backup), original);
+	});
 
 	test("an original that wasn't saved clean is put back, and the retry refuses to replace it", async () => {
 		const env = await behindHeadWorktree();
