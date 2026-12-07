@@ -496,9 +496,13 @@ async function loadSnapshotSettingLayers(options: EffectiveSnapshotConfigOptions
 		allowedSources === undefined || allowedSources.has("global") || allowedSources.has("project");
 	let settings: SettingsManager;
 	if (readDiskSettings) {
-		// Without project snapshot settings the project layer adds nothing here, trusted or not.
+		// Without project snapshot settings the project layer adds nothing here, trusted or not. A project file the
+		// sources leave out isn't opened, not even to see whether it has any.
+		const projectReadable = allowedSources === undefined || allowedSources.has("project");
 		const trusted =
-			(await projectMaySetSnapshots(options.cwd)) && (await projectSettingsTrusted(options.cwd, agentDir, env));
+			projectReadable &&
+			(await projectMaySetSnapshots(options.cwd)) &&
+			(await projectSettingsTrusted(options.cwd, agentDir, env));
 		settings = await SettingsManager.createAsync(options.cwd, agentDir, { projectTrusted: trusted });
 	} else {
 		settings = SettingsManager.inMemory();
