@@ -11,12 +11,12 @@ import {
 	ModelRuntime,
 	prepareSnapshotBase,
 	SessionManager,
-	SNAPSHOT_POINTER_CUSTOM_TYPE,
 	type SnapshotSdkOptions,
 } from "@bastani/atomic";
 import { registerFauxProvider } from "@bastani/atomic-ai/compat";
 import { afterEach, describe, test } from "vitest";
 import { announceSessionSnapshots } from "../../packages/coding-agent/src/core/agent-session-snapshots.js";
+import { SNAPSHOT_POINTER_CUSTOM_TYPE } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import {
 	readChainMarker,
 	resolveWorktreeStateDir,
