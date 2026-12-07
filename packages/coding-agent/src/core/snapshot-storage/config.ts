@@ -472,12 +472,33 @@ export function resolveSnapshotStorageConfig(
 	const onSource: SnapshotConfigSource = onPicked.source === "default" ? "settings" : onPicked.source;
 
 	const storagePicked = pick("storage");
-	const checkedStorage =
-		storagePicked.value !== undefined ? checkSnapshotStorage(storagePicked.value, storagePicked.source) : undefined;
-	const canonicalStorage = checkedStorage?.storage;
-	const storageType = checkedStorage?.storageType;
-	const storageError =
-		checkedStorage !== undefined ? checkedStorage.storageError : on ? storageNotConfiguredError(onSource) : undefined;
+	let canonicalStorage: string | undefined;
+	let storageType: SnapshotStorageKind | undefined;
+	let storageError: SnapshotConfigError | undefined;
+	if (storagePicked.value !== undefined) {
+		const storageSource: SnapshotConfigSource =
+			storagePicked.source === "default" ? "settings" : storagePicked.source;
+		if (typeof storagePicked.value !== "string") {
+			storageError = new SnapshotConfigError({
+				code: "bad-storage-url",
+				source: storageSource,
+				field: "snapshots.storage",
+				summary: "snapshots.storage must be a URL string",
+				hint: `Set snapshots.storage to an az://, s3://, gs://, or file:// URL. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
+			});
+		} else {
+			try {
+				const parsed = parseSnapshotStorageUrl(storagePicked.value, storageSource, "snapshots.storage");
+				canonicalStorage = parsed.canonicalUrl;
+				storageType = parsed.storageType;
+			} catch (error) {
+				if (!(error instanceof SnapshotConfigError)) throw error;
+				storageError = error;
+			}
+		}
+	} else if (on) {
+		storageError = storageNotConfiguredError(onSource);
+	}
 
 	const requireStorage = options.requireStorageWhenEnabled ?? true;
 	if (on && storageError !== undefined && requireStorage) {
@@ -750,20 +771,6 @@ export function resolveSnapshotStorageConfig(
 }
 
 /**
- * The layer test the lenient readers below use: an unreadable source list reads only the RPC, SDK, CLI and environment
- * layers.
- */
-function lenientLayerAllowed(env: NodeJS.ProcessEnv): (source: SnapshotSettingLayer) => boolean {
-	let allowedSources: ReadonlySet<SnapshotSettingLayer> | undefined;
-	try {
-		allowedSources = parseAllowedSettingsSources(env);
-	} catch {
-		allowedSources = new Set<SnapshotSettingLayer>(["rpc", "sdk", "cli", "env"]);
-	}
-	return (source) => allowedSources === undefined || allowedSources.has(source);
-}
-
-/**
  * Whether the highest layer turns snapshots on, read leniently: a value that is not a boolean counts as unset. `status`
  * uses it to say what was asked for even when another snapshot setting does not resolve. Layers excluded by
  * `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES`, or untrusted project settings, are never read; an unreadable source list reads only the
@@ -774,7 +781,14 @@ export function resolveSnapshotsOnRequest(input: SnapshotConfigResolutionInput):
 	readonly source: SnapshotSettingLayer;
 } {
 	const env = input.env ?? process.env;
-	const layerAllowed = lenientLayerAllowed(env);
+	let allowedSources: ReadonlySet<SnapshotSettingLayer> | undefined;
+	try {
+		allowedSources = parseAllowedSettingsSources(env);
+	} catch {
+		allowedSources = new Set<SnapshotSettingLayer>(["rpc", "sdk", "cli", "env"]);
+	}
+	const layerAllowed = (source: SnapshotSettingLayer): boolean =>
+		allowedSources === undefined || allowedSources.has(source);
 	let envOn: boolean | undefined;
 	try {
 		envOn = parseEnvBoolean(env[ENV_SNAPSHOTS], ENV_SNAPSHOTS);
@@ -793,71 +807,6 @@ export function resolveSnapshotsOnRequest(input: SnapshotConfigResolutionInput):
 		if (layerAllowed(source) && typeof value === "boolean") return { on: value, source };
 	}
 	return { on: SETTINGS_DEFAULTS.snapshots.on, source: "default" };
-}
-
-/**
- * `snapshots.storage` as set in `source`, checked: its canonical URL and kind, or why it isn't a storage URL.
- */
-function checkSnapshotStorage(
-	value: unknown,
-	source: SnapshotSettingLayer,
-): {
-	readonly storage?: string;
-	readonly storageType?: SnapshotStorageKind;
-	readonly storageError?: SnapshotConfigError;
-} {
-	const storageSource: SnapshotConfigSource = source === "default" ? "settings" : source;
-	if (typeof value !== "string") {
-		return {
-			storageError: new SnapshotConfigError({
-				code: "bad-storage-url",
-				source: storageSource,
-				field: "snapshots.storage",
-				summary: "snapshots.storage must be a URL string",
-				hint: `Set snapshots.storage to an az://, s3://, gs://, or file:// URL. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
-			}),
-		};
-	}
-	try {
-		const parsed = parseSnapshotStorageUrl(value, storageSource, "snapshots.storage");
-		return { storage: parsed.canonicalUrl, storageType: parsed.storageType };
-	} catch (error) {
-		if (!(error instanceof SnapshotConfigError)) throw error;
-		return { storageError: error };
-	}
-}
-
-/**
- * The storage the highest layer that sets `snapshots.storage` names, checked, read as {@link resolveSnapshotsOnRequest}
- * reads `on`: no other snapshot setting has to resolve. `atomic snapshots on` and `storage` use it to say when another
- * storage applies than the one they saved. A settings file whose `snapshots` value isn't a block sets nothing here.
- */
-export function resolveSnapshotStorageRequest(input: SnapshotConfigResolutionInput): {
-	readonly storage?: string;
-	readonly storageError?: SnapshotConfigError;
-	readonly source: SnapshotSettingLayer;
-} {
-	const env = input.env ?? process.env;
-	const layerAllowed = lenientLayerAllowed(env);
-	const candidates: readonly (readonly [Exclude<SnapshotSettingLayer, "default">, unknown])[] = [
-		["rpc", input.rpc?.storage],
-		["sdk", input.sdk?.storage],
-		["cli", input.cli?.storage],
-		["env", env[ENV_SNAPSHOTS_STORAGE]?.trim() || undefined],
-		["project", input.projectTrusted === true ? input.projectSettings?.storage : undefined],
-		["global", input.globalSettings?.storage],
-	];
-	for (const [source, value] of candidates) {
-		if (layerAllowed(source) && value !== undefined) {
-			const checked = checkSnapshotStorage(value, source);
-			return {
-				...(checked.storage !== undefined ? { storage: checked.storage } : {}),
-				...(checked.storageError !== undefined ? { storageError: checked.storageError } : {}),
-				source,
-			};
-		}
-	}
-	return { source: "default" };
 }
 
 /**
