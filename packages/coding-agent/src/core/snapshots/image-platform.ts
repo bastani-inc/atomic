@@ -5917,7 +5917,7 @@ async function macOsFolderShows(mountPoint: string): Promise<MacOsFolderShows> {
 						? {
 								kind: "unreadable",
 								volume,
-								...(await macOsWorktreeChain(image, volume, target)),
+								...(await macOsWorktreeChain(image, target)),
 								...unreadable,
 							}
 						: { kind: "volume", volume };
@@ -5942,22 +5942,32 @@ async function macOsFolderShows(mountPoint: string): Promise<MacOsFolderShows> {
 }
 
 /**
- * The chain the worktree mounted at `mountPoint` from the image at `imagePath` (real path `volume`) saves to, from the
- * record beside the image: only a record that names this image and this folder, with a chain ID storage accepts.
- * Otherwise none, and the message asks for the chain instead.
+ * The chain the worktree mounted at `mountPoint` from the image at `imagePath` saves to, from the record beside the
+ * image: only a record that names this image, by real path and by the device and file its stamp records, and this
+ * folder, with a chain ID that a command line takes. Otherwise none, and the message asks for the chain instead.
  */
-async function macOsWorktreeChain(
-	imagePath: string,
-	volume: string,
-	mountPoint: string,
-): Promise<{ readonly chain?: string }> {
+async function macOsWorktreeChain(imagePath: string, mountPoint: string): Promise<{ readonly chain?: string }> {
 	const marker = await readChainMarkerNoFollow(dirname(imagePath)).catch(() => undefined);
-	if (typeof marker?.mountPoint !== "string") return {};
-	const { mountPoint: markedFolder, imagePath: markedImage } = marker;
-	if ((await realpath(markedFolder).catch(() => resolve(markedFolder))) !== mountPoint) return {};
-	if ((await realpath(markedImage).catch(() => resolve(markedImage))) !== volume) return {};
-	const chain = marker.chain;
-	return /^[A-Za-z0-9._-]{1,128}$/u.test(chain) && chain !== "." && chain !== ".." ? { chain } : {};
+	const stamp = marker?.imageStamp;
+	if (marker === undefined || typeof marker.mountPoint !== "string" || stamp === undefined) return {};
+	const image = await realpath(imagePath).catch(() => undefined);
+	if (image === undefined || (await realpath(marker.imagePath).catch(() => undefined)) !== image) return {};
+	const folder = await realFolderPath(mountPoint);
+	if (folder === undefined || (await realFolderPath(marker.mountPoint)) !== folder) return {};
+	const st = await lstat(image, { bigint: true }).catch(() => undefined);
+	if (st === undefined || st.dev.toString() !== stamp.dev || st.ino.toString() !== stamp.ino) return {};
+	// A chain ID that starts with "-" or "." would read as an option or a folder on the command line it is put in.
+	return /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/u.test(marker.chain) ? { chain: marker.chain } : {};
+}
+
+/**
+ * The real path of `folder`, found from the folder above it, so a volume mounted there that stopped responding is
+ * never read. Undefined when the folder above can't be resolved.
+ */
+async function realFolderPath(folder: string): Promise<string | undefined> {
+	const path = resolve(folder);
+	const parent = await realpath(dirname(path)).catch(() => undefined);
+	return parent === undefined ? undefined : join(parent, basename(path));
 }
 
 /** The refusal of a detach where Atomic can't tell what a macOS folder shows. */

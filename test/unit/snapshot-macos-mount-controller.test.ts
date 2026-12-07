@@ -14,7 +14,10 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
-import { attachImageReadOnly } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
+import {
+	attachImageReadOnly,
+	readBackingFileStamp,
+} from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
 import {
 	createDefaultMountController,
 	isSnapshotError,
@@ -1252,7 +1255,7 @@ posixDescribe("what the built-in macOS controller says is mounted", () => {
 		assert.equal(ended.status, 0);
 		const gone = ended.pid!;
 		fakes.respond("hdiutil", { stdout: hdiutilInfo([{ path: image, mountPoint: folder, processId: gone }]) });
-		const record = (chain: string, imagePath: string, mountPoint: string) =>
+		const record = async (chain: string, imagePath: string, mountPoint: string, stampOf = image) =>
 			writeChainMarker(dirname(image), {
 				version: 2,
 				worktreeId: "wt-0123456789abcdef01234567",
@@ -1266,6 +1269,7 @@ posixDescribe("what the built-in macOS controller says is mounted", () => {
 				mountPoint,
 				imageFormat: "apfs-sparseimage",
 				imageBytes: 1024,
+				imageStamp: await readBackingFileStamp(stampOf),
 				updatedAt: "2026-12-07T05:00:00.000Z",
 			});
 		// The worktree's record beside its image names its chain, which the message passes on.
@@ -1291,14 +1295,17 @@ posixDescribe("what the built-in macOS controller says is mounted", () => {
 		}
 		assert.ok(!fakes.callsTo("hdiutil").some(([op]) => op === "detach"));
 
-		// A record that names another image or another folder, holds a chain ID storage refuses, or is a link, gives no
-		// chain.
-		for (const [chain, imagePath, mountPoint] of [
-			["chain-other", join(dirname(image), "other.sparseimage"), folder],
-			["chain-other", image, join(dirname(folder), "elsewhere")],
-			["chain\nother", image, folder],
+		// A record that names another image, another folder, or the stamp of another file, holds a chain ID a command line
+		// can't take, or is a link, gives no chain.
+		const other = join(dirname(image), "other.sparseimage");
+		for (const [chain, imagePath, mountPoint, stampOf] of [
+			["chain-other", other, folder, image],
+			["chain-other", image, join(dirname(folder), "elsewhere"), image],
+			["chain-other", image, folder, other],
+			["chain\nother", image, folder, image],
+			["-chain", image, folder, image],
 		] as const) {
-			await record(chain, imagePath, mountPoint);
+			await record(chain, imagePath, mountPoint, stampOf);
 			assert.equal((await rejection(darwin.mountedImagePath!(folder))).message, expected("CHAIN_ID"));
 		}
 		const recordFile = join(dirname(image), "chain.json");
