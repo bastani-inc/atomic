@@ -52,6 +52,17 @@ function probeOnThisThread(file: string, options: VersionProbeOptions): Promise<
 	});
 }
 
+/**
+ * The probe worker's own environment: the process's, without a compile cache. A worker that inherits
+ * `NODE_COMPILE_CACHE` writes that cache as it ends, and a session that leaves a cold cache to its quit must find
+ * nothing written before then. The probe's process gets the caller's environment, as before.
+ */
+function probeWorkerEnvironment(): NodeJS.ProcessEnv {
+	const env: NodeJS.ProcessEnv = { ...process.env, NODE_DISABLE_COMPILE_CACHE: "1" };
+	delete env.NODE_COMPILE_CACHE;
+	return env;
+}
+
 function probeOnWorker(file: string, options: VersionProbeOptions): Promise<VersionProbeResult> {
 	return new Promise((resolvePromise, rejectPromise) => {
 		let settled = false;
@@ -68,6 +79,7 @@ function probeOnWorker(file: string, options: VersionProbeOptions): Promise<Vers
 			worker = new Worker(PROBE_WORKER_SOURCE, {
 				eval: true,
 				execArgv: evalWorkerExecArgv(),
+				env: probeWorkerEnvironment(),
 				workerData: { file, env: { ...options.env }, timeoutMs: options.timeoutMs },
 			});
 		} catch {
