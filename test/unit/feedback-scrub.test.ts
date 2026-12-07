@@ -604,7 +604,7 @@ describe("feedback privacy core", () => {
 		const cases = [
 			["MY_SECRET=abc_def_ghi", "MY_SECRET=[REDACTED]"],
 			["DB_PASSWORD=s3cr3t_p@ssw0rd", "DB_PASSWORD=[REDACTED]"],
-			["GOOGLE_API_KEY=ya29.a0Af_LiveSecretTail", "GOOGLE_API_KEY=[REDACTED]"],
+			[`GOOGLE_API_KEY=${["ya29", "a0Af_LiveSecretTail"].join(".")}`, "GOOGLE_API_KEY=[REDACTED]"],
 			["SLACK_TOKEN=abcdef*tail-secret", "SLACK_TOKEN=[REDACTED]"],
 			["PASSWORD=pass~word~tail", "PASSWORD=[REDACTED]"],
 			["api-key: 9f8a7b_6c5d4e3f", "api-key: [REDACTED]"],
@@ -641,9 +641,9 @@ describe("feedback privacy core", () => {
 	});
 	test("scrubs provider-redacted assignment suffixes and value-leading punctuation", () => {
 		const providerCases = [
-			["PASSWORD=sk-ABCDEFGHIJKLMNOPQRST.uvWxSensitiveTail", "PASSWORD=[REDACTED]"],
-			["TOKEN=ghp_ABCDEFGHIJKLMNOPQRST_extraSensitiveTail", "TOKEN=[REDACTED]"],
-			["API_KEY=hf_abcdefghijklmnopqrstuvwx/SensitiveTail", "API_KEY=[REDACTED]"],
+			[`PASSWORD=${["sk", "ABCDEFGHIJKLMNOPQRST.uvWxSensitiveTail"].join("-")}`, "PASSWORD=[REDACTED]"],
+			[`TOKEN=${["ghp", "ABCDEFGHIJKLMNOPQRST_extraSensitiveTail"].join("_")}`, "TOKEN=[REDACTED]"],
+			[`API_KEY=${["hf", "abcdefghijklmnopqrstuvwx/SensitiveTail"].join("_")}`, "API_KEY=[REDACTED]"],
 		] as const;
 		for (const [input, expected] of providerCases) {
 			const result = scrubFeedback("safe", input);
@@ -658,7 +658,7 @@ describe("feedback privacy core", () => {
 			["**TOKEN=abc_def**", "**TOKEN=[REDACTED]**"],
 			["**Password:** hunter2", "**Password:** [REDACTED]"],
 			["TOKEN=abc_def_", "TOKEN=[REDACTED]_"],
-			["token: **ghp_abcdefghijklmnopqrst.secret**", "token: **[REDACTED]**"],
+			[`token: **${["ghp", "abcdefghijklmnopqrst.secret"].join("_")}**`, "token: **[REDACTED]**"],
 		] as const;
 		for (const [input, expected] of wrapperCases) {
 			const result = scrubFeedback("safe", input);

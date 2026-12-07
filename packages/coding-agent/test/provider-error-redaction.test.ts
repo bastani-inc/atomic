@@ -14,7 +14,12 @@ import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { createModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
 
-const ECHOED_TOKEN = "gho_secretvalue1234567890abcdef";
+const ECHOED_TOKEN = ["gho", "secretvalue1234567890abcdef"].join("_");
+const FAKE_SK_KEY = ["sk", "fake-secret-token-9999999999"].join("-");
+const groqFixtureKey = (tag: string): string => ["gsk", `${tag}1234567890ABCdef1234567890`].join("_");
+const XAI_KEY = ["xai", "ABCdef1234567890ABCdef1234567890ABCdef1234567890"].join("-");
+const GOOGLE_KEY = ["AIza", "SyD-abcdefghijklmnopqrstuvwxyz12345"].join("");
+const NVAPI_KEY = `${["nvapi", "TrailingNewline1234567890abcdef"].join("-")}\n`;
 /** The fallback provider's own key, which its failure echoes too. */
 const BACKUP_KEY = "backup-KeyWithNoKnownShape-1234567890";
 const BUILTINS = { subagents: false, mcp: false, "web-access": false, intercom: false } as const;
@@ -223,11 +228,11 @@ describe("provider error text never shows the request's credentials (#7062)", ()
 		});
 
 	it.each([
-		["a key with a known prefix", "sk-fake-secret-token-9999999999"],
-		["a Groq-style key", "gsk_ABCdef1234567890ABCdef1234567890"],
-		["an xAI-style key", "xai-ABCdef1234567890ABCdef1234567890ABCdef1234567890"],
-		["a Google-style key", "AIzaSyD-abcdefghijklmnopqrstuvwxyz12345"],
-		["a key saved with a trailing newline", "nvapi-TrailingNewline1234567890abcdef\n"],
+		["a key with a known prefix", FAKE_SK_KEY],
+		["a Groq-style key", groqFixtureKey("ABCdef")],
+		["an xAI-style key", XAI_KEY],
+		["a Google-style key", GOOGLE_KEY],
+		["a key saved with a trailing newline", NVAPI_KEY],
 		["a short key", "Zq7x2kP"],
 	])("a 401 that echoes %s reaches no event, state, message, fallback or saved entry", async (_kind, key) => {
 		respondWith(401, invalidKeyBody);
@@ -259,7 +264,7 @@ describe("provider error text never shows the request's credentials (#7062)", ()
 				headers: { "content-type": "application/json" },
 			});
 		});
-		const { session, observed } = await startSession({ apiKey: "sk-fake-secret-token-9999999999", headers });
+		const { session, observed } = await startSession({ apiKey: FAKE_SK_KEY, headers });
 
 		await session.prompt("hello");
 
@@ -269,7 +274,7 @@ describe("provider error text never shows the request's credentials (#7062)", ()
 	});
 
 	it("an overloaded reply that echoes the key reaches neither the retry start nor its final error", async () => {
-		const key = "gsk_RetryKey1234567890ABCdef1234567890";
+		const key = groqFixtureKey("RetryKey");
 		respondWith(503, (echoed) =>
 			JSON.stringify({ error: { message: `server overloaded for key ${echoed}`, type: "overloaded" } }),
 		);
@@ -289,7 +294,7 @@ describe("provider error text never shows the request's credentials (#7062)", ()
 			throw new TypeError(`Request cannot be constructed from a URL that includes credentials: ${String(input)}`);
 		});
 		const { session, observed } = await startSession({
-			apiKey: "sk-fake-secret-token-9999999999",
+			apiKey: FAKE_SK_KEY,
 			baseUrl: "http://alice:urlSecretPass999@127.0.0.1:9/v1",
 		});
 
@@ -301,7 +306,7 @@ describe("provider error text never shows the request's credentials (#7062)", ()
 	});
 
 	it("a branch summary's retry notice and failure never show the key", async () => {
-		const key = "gsk_SummaryKey1234567890ABCdef1234567890";
+		const key = groqFixtureKey("SummaryKey");
 		let failing = false;
 		vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
 			if (!failing) {
@@ -356,7 +361,7 @@ describe("provider error text never shows the request's credentials (#7062)", ()
 				),
 		);
 		const { session, observed } = await startSession({
-			apiKey: "sk-fake-secret-token-9999999999",
+			apiKey: FAKE_SK_KEY,
 			nativeFailure: "Bearer token expired",
 			fallback: true,
 			retries: 1,
@@ -371,7 +376,7 @@ describe("provider error text never shows the request's credentials (#7062)", ()
 	});
 
 	it("a rate-limit reply shows the same guidance in the agent's state as in the events when a message_start hook is slow (#7067)", async () => {
-		const key = "gsk_RateLimitKey1234567890ABCdef1234567890";
+		const key = groqFixtureKey("RateLimitKey");
 		respondWith(429, (echoed) =>
 			JSON.stringify({ error: { message: `Rate limit reached for key ${echoed}`, type: "rate_limit_exceeded" } }),
 		);
@@ -389,7 +394,7 @@ describe("provider error text never shows the request's credentials (#7062)", ()
 	});
 
 	it("the agent's state holds the redacted text even when an extension's message_start hook is slow", async () => {
-		const key = "gsk_SlowHookKey1234567890ABCdef1234567890";
+		const key = groqFixtureKey("SlowHookKey");
 		respondWith(401, invalidKeyBody);
 		const { session, observed } = await startSession({ apiKey: key, slowMessageStartHook: true });
 

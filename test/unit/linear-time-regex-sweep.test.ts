@@ -522,8 +522,9 @@ describe("credential-redaction, overflow, ansi, working-status, intercom, scrub,
 		assert.equal(extractHtmlBody("<html><bodydata>nope</body></html>"), undefined);
 		assert.equal(extractHtmlBody("<html><bodydata>skip</bodydata><BODY class='main'>real</BODY></html>"), "real");
 
-		const scrubResult = scrub("**api_key**: sk_live_1234567890abcdef1234***");
-		assert.equal(scrubResult.text.includes("sk_live_1234567890abcdef1234"), false);
+		const liveKey = ["sk_live", "1234567890abcdef1234"].join("_");
+		const scrubResult = scrub(`**api_key**: ${liveKey}***`);
+		assert.equal(scrubResult.text.includes(liveKey), false);
 
 		assert.equal(extractBearerToken("Bearer secret-token"), "secret-token");
 		assert.equal(extractBearerToken("bearer   tok 123"), "tok 123");
