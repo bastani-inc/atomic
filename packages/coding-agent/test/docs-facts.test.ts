@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1052,6 +1052,37 @@ describe("docs facts check on a small repository", () => {
 				"10 env: `PI_FIXTURE_CRASH` is not read: the source reads only ATOMIC_FIXTURE_CRASH, without the legacy PI_ name.",
 			],
 		);
+	});
+
+	it("gives each snapshots command the flags its own parser names, and each host verb its command's flags", () => {
+		const copy = mkdtempSync(path.join(tmpdir(), "docs-facts-host-"));
+		try {
+			cpSync(root, copy, { recursive: true });
+			writeFileSync(
+				path.join(copy, "packages/coding-agent/src/cli/snapshots-command.ts"),
+				[
+					"const EXPECT_BASE_FLAGS = {",
+					'\t"--expect-base": "baseId",',
+					"} as const;",
+					'const WORKTREE_SUBCOMMANDS: ReadonlySet<string> = new Set(["save"]);',
+					'const HOST_VERBS = new Map(Object.entries({ init: ["init"], save: ["save"], gone: ["nothing"] }));',
+					'if (subcommand === "init") { if (arg in EXPECT_BASE_FLAGS) { EXPECT_BASE_FLAGS[arg]; } if (arg === "--json") {} }',
+					'if (subcommand === "save") { if (arg === "--json") {} }',
+				].join("\n"),
+			);
+			const flags = (name: string) => [...(collected.snapshotFlags.get(name) ?? [])].sort();
+			const collected = collectCodeFacts(copy);
+			// Only the command that reads the constant takes its flags.
+			assert.deepEqual(flags("init"), ["--expect-base", "--json"]);
+			assert.deepEqual(flags("save"), ["--json"]);
+			// A host verb takes its command's flags, and --worktree only where that command takes it.
+			assert.deepEqual(flags("host init"), ["--expect-base", "--json"]);
+			assert.deepEqual(flags("host save"), ["--json", "--worktree"]);
+			// A verb whose command parses no flags gets none.
+			assert.equal(collected.snapshotFlags.has("host gone"), false);
+		} finally {
+			rmSync(copy, { recursive: true, force: true });
+		}
 	});
 });
 
