@@ -3,7 +3,13 @@ import { pathExists } from "../../shared/path-exists.js";
 import type { ResolvedStepBehavior } from "../../shared/settings.js";
 import type { ExtensionConfig, SubagentToolResult } from "../../shared/types.js";
 import { resolveChildCwd } from "../../shared/utils.js";
-import { ensureNamedWorktree, type NamedWorktree, type NamedWorktreeOptions } from "../shared/named-worktree.js";
+import type {
+	NamedWorktree,
+	NamedWorktreeOptions,
+	NamedWorktreeRepoCache,
+	ResolvedNamedWorktreeTarget,
+} from "../shared/named-worktree.js";
+import * as namedWorktree from "../shared/named-worktree.js";
 import { resolveSingleOutputPath } from "../shared/single-output.js";
 import {
 	createWorktrees,
@@ -12,6 +18,7 @@ import {
 	type WorktreeSetup,
 } from "../shared/worktree.js";
 import { missingCwdMessage, resolveRequestedCwd } from "./subagent-executor-cwd.js";
+import { MAX_EAGER_WORKTREE_TASKS } from "./subagent-executor-input.js";
 import { NAMED_WORKTREE, type SubagentParamsLike, type TaskParam } from "./subagent-executor-types.js";
 
 export function buildParallelModeError(message: string): SubagentToolResult {
@@ -135,6 +142,63 @@ export async function launchDirectoryError(
 	return undefined;
 }
 
+function tooManyNamedWorktreesError(params: SubagentParamsLike): SubagentToolResult {
+	return launchError(
+		params,
+		`Too many distinct named worktrees in a single call (more than ${MAX_EAGER_WORKTREE_TASKS}). Reuse a shared named worktree or split across multiple calls.`,
+	);
+}
+
+async function resolveTaskNamedWorktreeTargets(
+	params: SubagentParamsLike,
+	runtimeCwd: string,
+	options: { readonly ignoreResolutionErrors?: boolean } = {},
+): Promise<
+	| { readonly targets: Array<ResolvedNamedWorktreeTarget | undefined>; readonly error?: undefined }
+	| { readonly targets?: undefined; readonly error: SubagentToolResult }
+> {
+	const callCwd = params.cwd ?? runtimeCwd;
+	const tasks = params.tasks ?? [];
+	const topLevel = typeof params.worktree === "object" && params.worktree !== null ? params.worktree : undefined;
+	const repoCache: NamedWorktreeRepoCache = new Map();
+	const distinctTargets = new Set<string>();
+	const targets: Array<ResolvedNamedWorktreeTarget | undefined> = [];
+	for (const task of tasks) {
+		const request = task.worktree ?? topLevel;
+		if (!request) {
+			targets.push(undefined);
+			continue;
+		}
+		const taskCwd = resolveRequestedCwd(callCwd, task.cwd);
+		try {
+			const target = await namedWorktree.resolveNamedWorktreeTarget(taskCwd, request, repoCache);
+			distinctTargets.add(target.key);
+			if (distinctTargets.size > MAX_EAGER_WORKTREE_TASKS) {
+				return { error: tooManyNamedWorktreesError(params) };
+			}
+			targets.push(target);
+		} catch (error) {
+			if (options.ignoreResolutionErrors) {
+				targets.push(undefined);
+				continue;
+			}
+			const detail = error instanceof Error ? error.message : String(error);
+			return { error: launchError(params, `worktree: could not find the repository of ${taskCwd}: ${detail}`) };
+		}
+	}
+	return { targets };
+}
+
+/** Checks whether a launch requests more than {@link MAX_EAGER_WORKTREE_TASKS} distinct named checkouts without creating any. */
+export async function checkNamedWorktreeTargetLimit(
+	params: SubagentParamsLike,
+	runtimeCwd: string,
+): Promise<SubagentToolResult | undefined> {
+	if (!params.tasks?.length) return undefined;
+	const resolved = await resolveTaskNamedWorktreeTargets(params, runtimeCwd, { ignoreResolutionErrors: true });
+	return resolved.error;
+}
+
 export async function prepareNamedWorktrees(
 	params: SubagentParamsLike,
 	runtimeCwd: string,
@@ -144,29 +208,37 @@ export async function prepareNamedWorktrees(
 	if (directoryError) return { error: directoryError };
 	const callCwd = params.cwd ?? runtimeCwd;
 	const tasks = params.tasks ?? [];
-	const topLevel = typeof params.worktree === "object" ? params.worktree : undefined;
+	const topLevel = typeof params.worktree === "object" && params.worktree !== null ? params.worktree : undefined;
 	try {
 		if (tasks.length === 0)
 			return {
 				params: topLevel
-					? withNamedWorktree(params, await ensureNamedWorktree(callCwd, topLevel, options))
+					? withNamedWorktree(params, await namedWorktree.ensureNamedWorktree(callCwd, topLevel, options))
 					: params,
 			};
+		// Resolve canonical checkout identities first so calls above the distinct-checkout cap fail
+		// before creating any checkout, and reuse the exact same identity key for preparation caching.
+		const resolved = await resolveTaskNamedWorktreeTargets(params, runtimeCwd);
+		if (resolved.error) return { error: resolved.error };
 		const { worktree: _topLevel, ...rest } = params;
 		const preparedTasks: TaskParam[] = [];
 		const ensured = new Map<string, NamedWorktree>();
-		for (const task of tasks) {
+		for (let index = 0; index < tasks.length; index++) {
+			const task = tasks[index]!;
 			const request = task.worktree ?? topLevel;
-			if (!request) {
+			const target = resolved.targets[index];
+			if (!request || !target) {
 				preparedTasks.push(task);
 				continue;
 			}
 			const taskCwd = resolveRequestedCwd(callCwd, task.cwd);
-			const key = `${taskCwd}\0${request.branch}\0${request.base ?? ""}\0${request.path ?? ""}`;
-			let worktree = ensured.get(key);
-			if (!worktree) {
-				worktree = await ensureNamedWorktree(taskCwd, request, options);
-				ensured.set(key, worktree);
+			const existing = ensured.get(target.key);
+			let worktree: NamedWorktree;
+			if (existing) {
+				worktree = await namedWorktree.reusePreparedNamedWorktree(existing, taskCwd, target.cwdRelative);
+			} else {
+				worktree = await namedWorktree.ensureNamedWorktree(taskCwd, request, options);
+				ensured.set(target.key, worktree);
 			}
 			preparedTasks.push(withNamedWorktree(task, worktree));
 		}

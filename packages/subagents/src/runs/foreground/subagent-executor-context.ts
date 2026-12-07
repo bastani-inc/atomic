@@ -72,7 +72,6 @@ export async function prepareExecutionContext(input: {
 	const normalized = normalizeRepeatedParallelCounts(
 		params,
 		resolveTopLevelParallelMaxTasks(deps.config.parallel?.maxTasks),
-		ctx.cwd,
 	);
 	if (normalized.error) return { error: normalized.error };
 	const normalizedParams = normalized.params!;

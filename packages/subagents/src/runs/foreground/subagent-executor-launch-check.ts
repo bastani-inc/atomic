@@ -13,7 +13,7 @@ import {
 } from "./subagent-executor-parallel.js";
 import { singleOutputSetupError } from "./subagent-executor-single.js";
 import type { ResolvedExecutorDeps, SubagentParamsLike, TaskParam } from "./subagent-executor-types.js";
-import { launchDirectoryError } from "./subagent-executor-worktree.js";
+import { checkNamedWorktreeTargetLimit, launchDirectoryError } from "./subagent-executor-worktree.js";
 
 /**
  * The error a launch fails with on its own before any child starts, from the same checks its own run makes: its
@@ -36,10 +36,11 @@ export async function launchSetupError(
 	const normalized = normalizeRepeatedParallelCounts(
 		launchParams,
 		resolveTopLevelParallelMaxTasks(deps.config.parallel?.maxTasks),
-		ctx.cwd,
 	);
 	if (normalized.error) return normalized.error;
 	const launch = normalized.params!;
+	const namedWorktreeLimitError = await checkNamedWorktreeTargetLimit(launch, ctx.cwd);
+	if (namedWorktreeLimitError) return namedWorktreeLimitError;
 	const effectiveCwd = launch.cwd ?? ctx.cwd;
 	const scope = resolveExecutionAgentScope(launch.agentScope);
 	const { agents } = await deps.discoverAgents(effectiveCwd, scope, contextAgentDiscoveryOptions(ctx));

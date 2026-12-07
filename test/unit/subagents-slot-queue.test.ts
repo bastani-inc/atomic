@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@bastani/atomic";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
 import { MemorySessionStore } from "../../packages/coding-agent/src/core/storage/session/memory-session-store.js";
 import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
@@ -23,12 +24,14 @@ import {
 	MAX_EXPANDED_TASKS_PER_CALL,
 	normalizeRepeatedParallelCounts,
 } from "../../packages/subagents/src/runs/foreground/subagent-executor-input.js";
+import { prepareNamedWorktrees } from "../../packages/subagents/src/runs/foreground/subagent-executor-worktree.js";
 import {
 	runAgentTask,
 	stopQueuedSubagentChild,
 	subagentRunSchedule,
 	takeStoppedQueuedSubagentChild,
 } from "../../packages/subagents/src/runs/foreground/task-execution.js";
+import * as namedWorktree from "../../packages/subagents/src/runs/shared/named-worktree.js";
 import {
 	composeExecutionSchedulers,
 	createExecutionScheduler,
@@ -50,6 +53,7 @@ import {
 const cleanups: Array<() => Promise<void> | void> = [];
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	resetSharedSubagentSlotPoolForTests();
 	while (cleanups.length > 0) {
 		await cleanups.pop()!();
@@ -784,39 +788,6 @@ describe("automatic subagent admission without fixed default cap", () => {
 			/Too many parallel tasks in a single call/,
 		);
 
-		// Distinct named worktrees above MAX_EAGER_WORKTREE_TASKS reject before checkout creation,
-		// while many tasks sharing one named worktree remain allowed.
-		const manyDistinctNamed = normalizeRepeatedParallelCounts(
-			{
-				tasks: Array.from({ length: MAX_EAGER_WORKTREE_TASKS + 1 }, (_, i) => ({
-					agent: "worker",
-					task: `wt-${i}`,
-					worktree: { branch: `branch-${i}` },
-				})),
-			},
-			Number.POSITIVE_INFINITY,
-			"/tmp",
-		);
-		assert.equal(manyDistinctNamed.error?.isError, true);
-		assert.match(
-			manyDistinctNamed.error?.content[0]?.type === "text" ? manyDistinctNamed.error.content[0].text : "",
-			/Too many distinct named worktrees in a single call/,
-		);
-
-		const sharedNamed = normalizeRepeatedParallelCounts(
-			{
-				worktree: { branch: "shared-wt" },
-				tasks: Array.from({ length: MAX_EAGER_WORKTREE_TASKS + 20 }, (_, i) => ({
-					agent: "worker",
-					task: `shared-${i}`,
-				})),
-			},
-			Number.POSITIVE_INFINITY,
-			"/tmp",
-		);
-		assert.equal(sharedNamed.error, undefined);
-		assert.equal(sharedNamed.params?.tasks?.length, MAX_EAGER_WORKTREE_TASKS + 20);
-
 		// Safe integer overflow check
 		const overflow = normalizeRepeatedParallelCounts(
 			{
@@ -935,26 +906,6 @@ describe("automatic subagent admission without fixed default cap", () => {
 			/Too many parallel tasks in a single call/,
 		);
 
-		// 65 distinct named worktrees on a non-git directory reject BEFORE prepareNamedWorktrees runs.
-		const rejectedDistinctNamed = await executor.execute(
-			"call-prealloc-distinct-named",
-			{
-				tasks: Array.from({ length: MAX_EAGER_WORKTREE_TASKS + 1 }, (_, i) => ({
-					agent: "worker",
-					task: `named-${i}`,
-					worktree: { branch: `wt-distinct-${i}` },
-				})),
-			},
-			new AbortController().signal,
-			undefined,
-			ctx,
-		);
-		assert.equal(rejectedDistinctNamed.isError, true);
-		assert.match(
-			rejectedDistinctNamed.content[0]?.type === "text" ? rejectedDistinctNamed.content[0].text : "",
-			/Too many distinct named worktrees in a single call/,
-		);
-
 		// Explicit parallel.maxTasks above MAX_EXPANDED_TASKS_PER_CALL still cannot bypass the engine's single-call guard.
 		const highQuotaExecutor = makeExecutor({
 			cwd,
@@ -1001,5 +952,117 @@ describe("automatic subagent admission without fixed default cap", () => {
 			`only dispatched children are addressable while queued (${liveTargets.length})`,
 		);
 		gate.resolve();
+	});
+
+	test("named worktree cap counts distinct canonical checkouts, preserves per-child cwds, and prepares each target once", async () => {
+		const repo = mkdtempSync(join(tmpdir(), "atomic-engine-scale-named-wt-"));
+		cleanups.push(() => rmSync(repo, { recursive: true, force: true }));
+		const git = (...args: string[]) =>
+			execFileSync("git", args, {
+				cwd: repo,
+				encoding: "utf8",
+				env: {
+					...process.env,
+					GIT_AUTHOR_NAME: "Test",
+					GIT_AUTHOR_EMAIL: "test@example.com",
+					GIT_COMMITTER_NAME: "Test",
+					GIT_COMMITTER_EMAIL: "test@example.com",
+				},
+			}).trim();
+		git("init", "-q", "-b", "main");
+		const count = MAX_EAGER_WORKTREE_TASKS + 1; // 65
+		for (let i = 0; i < count; i++) {
+			const dir = join(repo, `child-${i}`);
+			mkdirSync(dir, { recursive: true });
+			writeFileSync(join(dir, "README.md"), `child ${i}\n`);
+		}
+		git("add", ".");
+		git("-c", "commit.gpgsign=false", "commit", "-q", "-m", "init subdirs");
+
+		const listWorktreeCount = () =>
+			git("worktree", "list", "--porcelain")
+				.split("\n")
+				.filter((line) => line.startsWith("worktree ")).length;
+
+		const spy = vi.spyOn(namedWorktree, "ensureNamedWorktree");
+
+		// 1. 65 tasks in tracked subdirectories sharing one top-level named worktree -> accepted as 1 checkout with 65 distinct agentCwds.
+		const sharedSubdirs = await prepareNamedWorktrees(
+			{
+				worktree: { branch: "shared" },
+				tasks: Array.from({ length: count }, (_, i) => ({
+					agent: "worker",
+					task: `subdir-${i}`,
+					cwd: `child-${i}`,
+				})),
+			},
+			repo,
+		);
+		assert.equal(sharedSubdirs.error, undefined);
+		assert.equal(spy.mock.calls.length, 1, "shared named worktree prepared exactly once across 65 subdirectories");
+		assert.equal(listWorktreeCount(), 2, "exactly 1 new checkout created on disk");
+		const childCwds = (sharedSubdirs.params?.tasks ?? []).map((t) => t.cwd);
+		assert.equal(new Set(childCwds).size, count, "all 65 tasks retain distinct per-child agentCwds");
+		for (let i = 0; i < count; i++) {
+			assert.ok(childCwds[i]?.endsWith(`child-${i}`), `task ${i} cwd preserves child-${i} (${childCwds[i]})`);
+		}
+
+		// 2. Equivalent explicit target path spellings across 65 tasks -> accepted as 1 checkout, prepared once.
+		spy.mockClear();
+		const repoName = basename(repo);
+		const altSpellings = await prepareNamedWorktrees(
+			{
+				tasks: Array.from({ length: count }, (_, i) => ({
+					agent: "worker",
+					task: `alt-${i}`,
+					...(i % 3 === 0
+						? { worktree: { branch: "alt-shared", path: "./alt-wt" } }
+						: i % 3 === 1
+							? { worktree: { branch: "alt-shared", path: `../${repoName}/alt-wt/` } }
+							: { cwd: `child-${i}`, worktree: { branch: "alt-shared", path: "../alt-wt" } }),
+				})),
+			},
+			repo,
+		);
+		assert.equal(altSpellings.error, undefined);
+		assert.equal(spy.mock.calls.length, 1, "equivalent explicit path spellings collapse to one preparation");
+		assert.equal(listWorktreeCount(), 3, "exactly 1 additional checkout created for alt-shared");
+
+		// 3. Same target checkout with 65 distinct `base` values -> prepared once (guard and cache share the same identity).
+		spy.mockClear();
+		const varyingBase = await prepareNamedWorktrees(
+			{
+				tasks: Array.from({ length: count }, (_, i) => ({
+					agent: "worker",
+					task: `base-${i}`,
+					worktree: { branch: "base-shared", base: i === 0 ? "HEAD" : `ignored-base-${i}` },
+				})),
+			},
+			repo,
+		);
+		assert.equal(varyingBase.error, undefined);
+		assert.equal(spy.mock.calls.length, 1, "differing base values for the same target prepare only once");
+		assert.equal(listWorktreeCount(), 4, "exactly 1 additional checkout created for base-shared");
+
+		// 4. 65 distinct named checkouts -> refused BEFORE calling ensureNamedWorktree even once (0 checkouts created).
+		spy.mockClear();
+		const beforeCount = listWorktreeCount();
+		const overCap = await prepareNamedWorktrees(
+			{
+				tasks: Array.from({ length: count }, (_, i) => ({
+					agent: "worker",
+					task: `distinct-${i}`,
+					worktree: { branch: `wt-distinct-${i}` },
+				})),
+			},
+			repo,
+		);
+		assert.equal(overCap.error?.isError, true);
+		assert.match(
+			overCap.error?.content[0]?.type === "text" ? overCap.error.content[0].text : "",
+			/Too many distinct named worktrees in a single call/,
+		);
+		assert.equal(spy.mock.calls.length, 0, "over-cap distinct checkouts fail before any preparation runs");
+		assert.equal(listWorktreeCount(), beforeCount, "zero checkouts created on disk when over cap");
 	});
 });
