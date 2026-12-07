@@ -41,6 +41,7 @@ function createRuntimeHost() {
 	const session = {
 		sessionManager: { getHeader: () => undefined, getSessionId: () => "session-end-save" },
 		agent: { waitForIdle: async () => {} },
+		_sealQueuedMessages: vi.fn(),
 		state: { messages: [assistantMessage()] },
 		extensionRunner: { hasHandlers: () => false, emit: vi.fn(async () => {}) },
 		bindExtensions: vi.fn(async () => {}),

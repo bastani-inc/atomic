@@ -13,12 +13,14 @@ import {
 	isProtectedStreamingCustomMessage,
 	markCustomMessageDisplayed,
 	protectedReconciliationBatch,
+	queueHeldCustomMessages,
 	recordFailedCustomMessageWrite,
 	refreshFailedCustomMessageWrites,
 	restoreProtectedStreamingCustomMessages,
 } from "./agent-session-persistent-custom-messages.ts";
 import { markQueuedMessageImages, waitForCustomMessagePreparation } from "./agent-session-prompt.ts";
 import {
+	_sealQueuedMessages,
 	abort,
 	interruptTurn,
 	pauseQueuedMessages,
@@ -72,7 +74,7 @@ import {
 import { checkedCustomMessage } from "./session-manager-entries.ts";
 import { settingsWriteOwner } from "./settings-write-ownership.ts";
 import { parseSlashCommand } from "./slash-commands.js";
-import { noteUserMessageOrigin } from "./user-message-origin.js";
+import { noteUserMessageOrigin, runningInputHookOrigin } from "./user-message-origin.js";
 
 const interruptMutationQueues = new WeakMap<AgentSession, Promise<void>>();
 
@@ -464,22 +466,25 @@ export function sendCustomMessage<T = unknown>(
 	message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 	options?: SendMessageOptions,
 ): Promise<void> {
+	// A message an input hook sends while it runs answers the hook's prompt: known when the send starts.
+	const origin = runningInputHookOrigin();
 	// #6113: print mode waits for what an extension command sends before it prints and closes the session.
-	return joinCommandSend(this, () => sendCustomMessageNow.call(this, message, options));
+	return joinCommandSend(this, () => sendCustomMessageNow.call(this, message, options, origin));
 }
 
 async function sendCustomMessageNow<T>(
 	this: AgentSession,
 	message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
-	options?: SendMessageOptions,
+	options: SendMessageOptions | undefined,
+	origin: string | undefined,
 ): Promise<void> {
 	assertSessionOpen(this);
 	const checked = checkedCustomMessage(message);
 	return deliveredMessageTurn(this, () => {
 		const waking = wakeIdleSessionForHeartbeat(this, options);
 		return waking
-			? waking.then(() => admittedCustomMessage.call(this, checked, options))
-			: admittedCustomMessage.call(this, checked, options);
+			? waking.then(() => admittedCustomMessage.call(this, checked, options, origin))
+			: admittedCustomMessage.call(this, checked, options, origin);
 	});
 }
 
@@ -494,7 +499,8 @@ function deliveredMessageTurn<T>(session: AgentSession, deliver: () => Promise<T
 async function admittedCustomMessage<T>(
 	this: AgentSession,
 	message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
-	options?: SendMessageOptions,
+	options: SendMessageOptions | undefined,
+	origin: string | undefined,
 ): Promise<void> {
 	const lifetime = sessionLifetime(this);
 	const appMessage = {
@@ -507,6 +513,7 @@ async function admittedCustomMessage<T>(
 		...(options?.excludeFromContext === true ? { excludeFromContext: true } : {}),
 		...(options?.stageAdmissionKey === undefined ? {} : { stageAdmissionKey: options.stageAdmissionKey }),
 	} satisfies CustomMessage<T> & { stageAdmissionKey?: string };
+	if (origin !== undefined) noteUserMessageOrigin(appMessage, origin);
 	const boundary = this._subagentMessageAdmission;
 	const commit = async (): Promise<void> => {
 		if (boundary && options?.stageAdmissionBarrier) await options.stageAdmissionBarrier();
@@ -530,23 +537,26 @@ export function sendCustomMessages<T = unknown>(
 	messages: Array<Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">>,
 	options?: SendMessagesOptions,
 ): Promise<void> {
-	return joinCommandSend(this, () => sendCustomMessagesNow.call(this, messages, options));
+	const origin = runningInputHookOrigin();
+	return joinCommandSend(this, () => sendCustomMessagesNow.call(this, messages, options, origin));
 }
 
 async function sendCustomMessagesNow<T>(
 	this: AgentSession,
 	messages: Array<Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">>,
-	options?: SendMessagesOptions,
+	options: SendMessagesOptions | undefined,
+	origin: string | undefined,
 ): Promise<void> {
 	assertSessionOpen(this);
 	const checked = messages.map((message) => checkedCustomMessage(message));
-	return deliveredMessageTurn(this, () => admittedCustomMessages.call(this, checked, options));
+	return deliveredMessageTurn(this, () => admittedCustomMessages.call(this, checked, options, origin));
 }
 
 async function admittedCustomMessages<T>(
 	this: AgentSession,
 	messages: Array<Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">>,
-	options?: SendMessagesOptions,
+	options: SendMessagesOptions | undefined,
+	origin: string | undefined,
 ): Promise<void> {
 	const lifetime = sessionLifetime(this);
 	const timestamp = Date.now();
@@ -564,6 +574,7 @@ async function admittedCustomMessages<T>(
 		} satisfies CustomMessage<T> & { stageAdmissionKey?: string };
 	});
 	if (appMessages.length === 0) return;
+	if (origin !== undefined) for (const appMessage of appMessages) noteUserMessageOrigin(appMessage, origin);
 	const boundary = this._subagentMessageAdmission;
 	const commit = async (): Promise<void> => {
 		if (boundary && options?.stageAdmissionBarrier) await options.stageAdmissionBarrier();
@@ -723,6 +734,22 @@ export function _enqueueInterruptCustomMessage<T>(
 	});
 }
 
+/**
+ * Hold an interrupt the paused queue does not start: one its sender asked to keep while the session works is saved as
+ * a held card first, as a held message is, so a session that closes before its pause ends still has it.
+ */
+async function holdInterrupt<T>(
+	session: AgentSession,
+	message: CustomMessage<T>,
+	options: SendMessageOptions | undefined,
+): Promise<void> {
+	if (options?.persistWhenStreaming === true && options.excludeFromContext !== true) {
+		await queueHeldCustomMessages(session, [message as CustomMessage], "steer");
+		return;
+	}
+	session._queueAgentMessage(message, "steer");
+}
+
 async function sendInterruptCustomMessageUnlocked<T>(
 	session: AgentSession,
 	message: CustomMessage<T>,
@@ -747,7 +774,7 @@ async function sendInterruptCustomMessageUnlocked<T>(
 	assertSessionOpen(session);
 	if (lifetime.aborted) throw Object.assign(new Error("Session is closed"), { code: "SessionClosed" });
 	if (session._queuedMessagesPaused || holdsTurnsForDetachedResults(session)) {
-		session._queueAgentMessage(message, "steer");
+		await holdInterrupt(session, message, options);
 		return;
 	}
 	session._abortPreparedRunAtStart = false;
@@ -755,6 +782,11 @@ async function sendInterruptCustomMessageUnlocked<T>(
 	await session._compactBeforeContinuation([message]);
 	assertSessionOpen(session);
 	if (lifetime.aborted) throw Object.assign(new Error("Session is closed"), { code: "SessionClosed" });
+	// A pause that came while the context was checked holds the interrupt too: no turn starts past a pause.
+	if (session._queuedMessagesPaused || holdsTurnsForDetachedResults(session)) {
+		await holdInterrupt(session, message, options);
+		return;
+	}
 	await session.agent.prompt(message);
 	await session.waitForRetry();
 }
@@ -959,6 +991,7 @@ export const agentSessionMessageQueueMethods = {
 	_ensureActiveInterruptQueueHold,
 	_restoreAndClearActiveInterruptQueueHold,
 	pauseQueuedMessages,
+	_sealQueuedMessages,
 	resumeQueuedMessages,
 	_queueAgentMessage,
 	_drainQueuedAgentMessages,

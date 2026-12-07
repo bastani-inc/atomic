@@ -15,6 +15,7 @@ import type { ExtensionContext } from "../src/core/extensions/types.ts";
 import type { CustomMessage } from "../src/core/messages.ts";
 import { awaitBlueprintReady, holdToolsUntilBuilt } from "../src/core/resume/blueprint/barrier.ts";
 import { createStructuredOutputTool } from "../src/core/tools/structured-output.ts";
+import { noteUserMessageOrigin } from "../src/core/user-message-origin.ts";
 import type { SessionShutdownEvent } from "../src/index.ts";
 import { type PrintModeOptions, runPrintMode } from "../src/modes/print-mode.ts";
 
@@ -33,6 +34,7 @@ const RUN_MISSING_ERROR = "WorkflowHeadlessCommandError: run missing";
 type FakeSession = {
 	sessionManager: { getHeader: () => object | undefined; getSessionId: () => string };
 	agent: { waitForIdle: () => Promise<void> };
+	_sealQueuedMessages: () => void;
 	state: { messages: FakeMessage[] };
 	extensionRunner: FakeExtensionRunner;
 	bindExtensions: ReturnType<typeof vi.fn<(bindings: ExtensionBindings) => Promise<void>>>;
@@ -167,6 +169,7 @@ function createRuntimeHost(
 	const session: FakeSession = {
 		sessionManager: { getHeader: () => undefined, getSessionId: () => "print-session" },
 		agent: { waitForIdle: async () => {} },
+		_sealQueuedMessages: () => {},
 		state,
 		extensionRunner,
 		bindExtensions: vi.fn(async (_bindings: ExtensionBindings) => {}),
@@ -203,6 +206,34 @@ function createRuntimeHost(
 afterEach(() => {
 	vi.restoreAllMocks();
 });
+
+/** Shows a run of the agent that shows `messages`; `between` runs after each of them is shown. */
+function showRun(session: FakeSession, messages: readonly object[], between?: (message: object) => void): void {
+	session.emitEvent({ type: "agent_start" } as AgentSessionEvent);
+	for (const message of messages) {
+		session.emitEvent({ type: "message_start", message } as AgentSessionEvent);
+		session.emitEvent({ type: "message_end", message } as AgentSessionEvent);
+		between?.(message);
+	}
+	session.emitEvent({ type: "agent_end", messages } as AgentSessionEvent);
+}
+
+/**
+ * Shows a run that took the prompt `text`, sent with `options`: the prompt's message, marked as the prompt's the way
+ * the session marks it, then `messages`.
+ */
+function showPromptRun(
+	session: FakeSession,
+	text: string,
+	options: unknown,
+	messages: readonly object[],
+	between?: (message: object) => void,
+): void {
+	const prompt = { role: "user", content: [{ type: "text", text }], timestamp: Date.now() };
+	const origin = (options as { originSendId?: string } | undefined)?.originSendId;
+	if (origin !== undefined) noteUserMessageOrigin(prompt, origin);
+	showRun(session, [prompt, ...messages], between);
+}
 
 function captureStdout(): string[] {
 	const stdoutChunks: string[] = [];
@@ -262,11 +293,11 @@ describe("runPrintMode", () => {
 		const stdoutChunks = captureStdout();
 		const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
 		let beforeFinal: unknown;
-		runtimeHost.session.prompt.mockImplementation(async () => {
-			runtimeHost.session.emitEvent({ type: "message_end", message: progress });
-			beforeFinal = stderr.mock.calls.slice();
+		runtimeHost.session.prompt.mockImplementation(async (text, options) => {
 			runtimeHost.session.state.messages.push(final);
-			runtimeHost.session.emitEvent({ type: "message_end", message: final });
+			showPromptRun(runtimeHost.session, text, options, [progress, final], (message) => {
+				if (message === progress) beforeFinal = stderr.mock.calls.slice();
+			});
 		});
 
 		assert.equal(await runPrintModeWithFakeHost(runtimeHost, { mode: "text", initialMessage: "compare" }), 0);
@@ -339,6 +370,37 @@ describe("runPrintMode", () => {
 		assert.deepEqual(errorSpy.mock.calls, [["Response was truncated: the model reached its output token limit."]]);
 	});
 
+	it("prints its prompts' answer only after a turn that was still being prepared when they ended has run", async () => {
+		const answer = createAssistantMessage({ text: "the answer" });
+		const runtimeHost = createRuntimeHost(answer);
+		runtimeHost.session.prompt.mockImplementation(async (text, options) => {
+			showPromptRun(runtimeHost.session, text, options, [answer]);
+		});
+		// A late message's turn is saving its card: the agent is idle, but the session is about to start that turn.
+		let preparing = true;
+		Object.defineProperty(runtimeHost.session, "isStreaming", { get: () => preparing, configurable: true });
+		const held: string[] = [];
+		runtimeHost.session._sealQueuedMessages = () => {
+			held.push("input held");
+		};
+		const stdoutChunks = captureStdout();
+
+		const run = runPrintModeWithFakeHost(runtimeHost, { mode: "text", initialMessage: "What is the answer?" });
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		assert.deepEqual(held, ["input held"], "the run holds new input once its prompts are done");
+		assert.equal(stdoutChunks.join(""), "", "nothing is printed while a turn is still being prepared");
+
+		// That turn was started by a message on its own, made at the same moment: its reply answers that message, not the
+		// run's prompts.
+		const notice = createCustomMessage({ content: "a task finished", display: true });
+		const reply = { ...createAssistantMessage({ text: "the reply in that turn" }), timestamp: answer.timestamp };
+		runtimeHost.session.state.messages.push(notice, reply);
+		showRun(runtimeHost.session, [notice, reply]);
+		preparing = false;
+		assert.equal(await run, 0);
+		assert.equal(stdoutChunks.join(""), "the answer\n");
+	});
+
 	it("prints the answer, then waits for the resumed session's blueprint build before it ends (#4748)", async () => {
 		const runtimeHost = createRuntimeHost(createAssistantMessage({ text: "done" }));
 		const stdoutChunks = captureStdout();
@@ -371,7 +433,7 @@ describe("runPrintMode", () => {
 		});
 
 		expect(exitCode).toBe(0);
-		expect(session.prompt).toHaveBeenCalledWith("Say done", { images });
+		expect(session.prompt).toHaveBeenCalledWith("Say done", { images, originSendId: expect.any(String) });
 		expect(session.extensionRunner.emit).toHaveBeenCalledTimes(1);
 		expect(session.extensionRunner.emit).toHaveBeenCalledWith({ type: "session_shutdown", reason: "quit" });
 	});
@@ -389,8 +451,8 @@ describe("runPrintMode", () => {
 			},
 		];
 		const runtimeHost = createRuntimeHost(message);
-		runtimeHost.session.prompt.mockImplementation(async () => {
-			runtimeHost.session.emitEvent({ type: "message_end", message });
+		runtimeHost.session.prompt.mockImplementation(async (text, options) => {
+			showPromptRun(runtimeHost.session, text, options, [message]);
 		});
 		const stdoutChunks = captureStdout();
 		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -414,7 +476,7 @@ describe("runPrintMode", () => {
 		});
 
 		expect(exitCode).toBe(0);
-		expect(session.prompt).toHaveBeenCalledWith("hello");
+		expect(session.prompt).toHaveBeenCalledWith("hello", { originSendId: expect.any(String) });
 		expect(session.extensionRunner.emit).toHaveBeenCalledTimes(1);
 		expect(session.extensionRunner.emit).toHaveBeenCalledWith({ type: "session_shutdown", reason: "quit" });
 	});
