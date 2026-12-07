@@ -12,11 +12,15 @@ export interface IntercomAttemptResult {
 	structuredContent?: JsonValue;
 }
 
-/** One invocation owns all retries; separate invocations always start fresh. */
+/**
+ * One invocation owns all retries; separate invocations always start fresh. `onRetry` runs each time an attempt will be
+ * made again, before the wait.
+ */
 export async function runIntercomOperation(
 	attempt: (retryToken: string | undefined, signal: AbortSignal, retries: number) => Promise<IntercomAttemptResult>,
 	release: (retryToken: string) => void,
 	signal?: AbortSignal,
+	onRetry?: () => void,
 ): Promise<IntercomAttemptResult> {
 	const deadline = new AbortController();
 	const timer = setTimeout(() => deadline.abort(), RETRY_IDENTITY_TTL_MS);
@@ -48,6 +52,7 @@ export async function runIntercomOperation(
 			}
 			recovering = true;
 			if (retries >= RETRY_IDENTITY_MAX_REUSES || operationSignal.aborted) break;
+			onRetry?.();
 			try {
 				await delay(RECONNECT_DELAYS_MS[retries], undefined, { signal: operationSignal });
 			} catch {
