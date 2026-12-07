@@ -651,7 +651,11 @@ function mapHelperError(op: string, code: string | undefined, message: string | 
 	if (code === "bad-generation") {
 		return new SnapshotError({ code: "chain-conflict", message: detail, retryable: false });
 	}
-	if (code === "image-too-large" || code === "enospc") {
+	// The image holds more data than the helper digests: any machine's helper refuses it, unlike a full disk here.
+	if (code === "image-too-large") {
+		return new SnapshotError({ code: "image-over-limit", message: detail, retryable: false });
+	}
+	if (code === "enospc") {
 		return new SnapshotError({ code: "image-too-large", message: detail, retryable: false });
 	}
 	if (code === "checkpoint-timeout" || code === "busy" || code === "attached") {
