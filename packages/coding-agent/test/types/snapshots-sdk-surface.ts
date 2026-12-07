@@ -50,6 +50,9 @@ export function describeStatus(status: SnapshotStatusReport): string {
 	return `${turnedOn ? "on" : "off"}/${saving ? "saving" : "not saving"}/${status.configError?.code ?? "ok"}`;
 }
 
+// A mount helper's own refusal code, beside Atomic's code for it.
+export const helperCodeOf = (error: SnapshotError): string | undefined => error.toJSON().helperCode ?? error.helperCode;
+
 export function describeFailure(error: unknown): SnapshotErrorCode | undefined {
 	return isSnapshotError(error) ? error.code : error instanceof SnapshotError ? error.code : undefined;
 }

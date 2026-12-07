@@ -29,6 +29,7 @@ import {
 	type PublishSnapshotBlobInput,
 	publishSnapshot,
 	type ResolvedSnapshotStorageConfig,
+	redactStorageSecrets,
 	type SnapshotObjectStore,
 	sha256Bytes,
 	snapshotStorageError,
@@ -396,6 +397,16 @@ export interface InternalRestoreSnapshotOptions extends RestoreSnapshotOptions {
 	 */
 	readonly attachDisk?: boolean;
 	/**
+	 * Set for RPC `rollback_snapshot`: RPC takes no `force`, so a refusal that a detached worktree would avoid names the
+	 * RPC step that detaches it.
+	 */
+	readonly overRpc?: boolean;
+	/**
+	 * With `overRpc`: whether the session's release save saves the chain this rollback reads, in the storage it reads.
+	 * Only then does releasing the worktree and rolling back again work.
+	 */
+	readonly releaseSavesTarget?: boolean;
+	/**
 	 * A memory image to write with this restore (a host restore with `--memory-into`): the one the restored
 	 * generation names, decrypted with the key in `keyFile` into the new folder `into` before the disk is touched.
 	 * `snapshotId`, when given, is the image the caller expects that generation to name.
@@ -493,8 +504,116 @@ export function unconfirmedWorktreeError(
 	chain: string,
 	generation: number,
 	why: string,
-	asked: { readonly rollback?: boolean; readonly generation?: number; readonly snapshotId?: string },
+	asked: {
+		readonly rollback?: boolean;
+		readonly generation?: number;
+		readonly snapshotId?: string;
+		readonly overRpc?: boolean;
+		readonly releaseSavesTarget?: boolean;
+	},
+	/**
+	 * For a worktree a host's controller mounted: whether the controller says it is mounted, which a detach would
+	 * change, or can't say. `keepAtLeast` is set when a release that saves changes would add a generation that the
+	 * `keepGenerations` cap makes drop the one asked for: the cap now, and the least that keeps it.
+	 */
+	host?: {
+		readonly mount: "mounted" | "unknown";
+		readonly keepAtLeast?: { readonly now: number; readonly needed: number };
+		/** The chain the restore reads, which a rollback naming another chain sets apart from the worktree's. */
+		readonly restoreChain?: string;
+		/**
+		 * Whether releasing the worktree, then rolling back again, works: the session's release saves the worktree's own
+		 * chain in the storage it was recorded in, that chain is the one the rollback reads, and no other save has moved
+		 * its head past the worktree's last one (a save would refuse then).
+		 */
+		readonly releaseWorks?: boolean;
+		/** Storage only the session's settings name, which a shell command needs spelled out. */
+		readonly sessionStorage?: string;
+		/**
+		 * The snapshot the restore would apply, which binds a shell command to it whatever chain and storage the shell's
+		 * settings choose: there it either finds that very snapshot or refuses.
+		 */
+		readonly targetSnapshotId?: string;
+		/**
+		 * The storage the worktree was saved to, when the session uses another: a fork from this session saves there and
+		 * finds no base for the worktree's image, so keeping the changes starts by pointing the session back at it.
+		 */
+		readonly worktreeStorage?: string;
+	},
 ): SnapshotError {
+	const refused = `"${mountPoint}" holds a worktree of chain "${chain}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ${why} Nothing was restored.`;
+	const restoreChain = host?.restoreChain ?? chain;
+	// An RPC rollback takes no force. Once its host's controller reports the worktree detached, Atomic rolls back into it,
+	// when the session's release saves the very chain and storage the rollback reads; otherwise the shell's command.
+	if (asked.overRpc === true && asked.rollback === true && host?.mount === "mounted" && host.releaseWorks === true) {
+		const release = `\`save_snapshot\` with \`"reason": "release"\``;
+		const keep = host.keepAtLeast;
+		return new SnapshotError({
+			code: "chain-conflict",
+			message:
+				keep === undefined
+					? `${refused} Its host's controller keeps it mounted, and Atomic rolls back into it once it is detached: send ` +
+						`${release}, which saves any changes and detaches it, then send \`rollback_snapshot\` again.`
+					: `${refused} Its host's controller keeps it mounted, and Atomic rolls back into it once it is detached. ` +
+						`A release that saves changes adds a generation, and with \`snapshots.keepGenerations\` at ${keep.now} that drops ` +
+						`generation ${generation}: raise \`snapshots.keepGenerations\` to at least ${keep.needed}, then send ${release}, ` +
+						`which saves any changes and detaches it, and send \`rollback_snapshot\` again.`,
+			retryable: false,
+		});
+	}
+	const overRpc = asked.overRpc === true && asked.rollback === true;
+	if (overRpc) {
+		// A fork onto a new chain saves the worktree as it is whatever chain the session saves to and wherever its head is,
+		// to the session's storage, and needs the worktree's base there or in the base storage. The worktree's record says
+		// only where it last saved. A storage address with a secret in it is never printed: the message says where it goes.
+		const fork = `\`fork_snapshot\` with \`"newChain": true\``;
+		const worktreeStorage = host?.worktreeStorage;
+		const worktreeStorageShown =
+			worktreeStorage !== undefined && redactStorageSecrets(worktreeStorage) === worktreeStorage;
+		const keepChanges =
+			worktreeStorage === undefined
+				? `${refused} To keep any changes, send ${fork} first, which saves them on a new chain`
+				: `${refused} It last saved to other snapshot storage than this session uses, where a fork from this session may not find its base. ` +
+					`To keep any changes, first send \`set_snapshots\` with \`"storage": ${worktreeStorageShown ? JSON.stringify(worktreeStorage) : '"WORKTREE_STORAGE_URL"'}\` ` +
+					`${worktreeStorageShown ? "" : "(the storage the worktree last saved to) "}and, if it needs one, its \`credential\` ` +
+					`(a base kept in other storage is set with \`snapshots.baseStorage\` in the environment, the settings or the SDK), ` +
+					`then send ${fork}, which saves them on a new chain there, and check that it saved`;
+		// RPC takes no force. Without the very snapshot to name, no shell command is given: one built from the shell's own
+		// settings could reach another snapshot.
+		if (host?.targetSnapshotId === undefined) {
+			return new SnapshotError({
+				code: "chain-conflict",
+				message: `${keepChanges}. RPC takes no \`force\`: discarding them takes a forced rollback with this session's settings, from the SDK or the CLI.`,
+				retryable: false,
+			});
+		}
+		// The command names the snapshot itself, the chain the rollback read, and the storage when only the session's
+		// settings name it. A storage address with a secret in it is never printed: the command then says where it goes.
+		const storageShown =
+			host.sessionStorage !== undefined && redactStorageSecrets(host.sessionStorage) === host.sessionStorage;
+		const forced = [
+			"atomic snapshots rollback",
+			"--snapshot",
+			quoteShellWord(host.targetSnapshotId),
+			"--chain",
+			quoteShellWord(restoreChain),
+			...(host.sessionStorage === undefined
+				? []
+				: ["--storage", storageShown ? quoteShellWord(host.sessionStorage) : "SESSION_STORAGE_URL"]),
+			"--worktree",
+			quoteShellWord(mountPoint),
+			"--force",
+		].join(" ");
+		return new SnapshotError({
+			code: "chain-conflict",
+			message:
+				`${keepChanges}; to discard them and restore generation ${generation} of chain "${restoreChain}", run \`${forced}\` from a shell` +
+				(host.sessionStorage !== undefined && !storageShown
+					? `, where SESSION_STORAGE_URL is the snapshot storage the session uses.`
+					: "."),
+			retryable: false,
+		});
+	}
 	const target =
 		asked.snapshotId !== undefined
 			? ["--snapshot", quoteShellWord(asked.snapshotId)]
@@ -510,13 +629,8 @@ export function unconfirmedWorktreeError(
 		...folder,
 		"--force",
 	].join(" ");
-	return new SnapshotError({
-		code: "chain-conflict",
-		message:
-			`"${mountPoint}" holds a worktree of chain "${chain}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ${why} Nothing was restored. ` +
-			`To keep any changes, save the worktree first; to discard them and restore generation ${generation}, run \`${forced}\` (force: true).`,
-		retryable: false,
-	});
+	const message = `${refused} To keep any changes, save the worktree first; to discard them and restore generation ${generation}, run \`${forced}\` (force: true).`;
+	return new SnapshotError({ code: "chain-conflict", message, retryable: false });
 }
 
 export async function restoreSnapshot(options: RestoreSnapshotOptions): Promise<SnapshotRestoreReport> {
@@ -622,7 +736,13 @@ export async function rollbackSnapshot(options: RollbackSnapshotOptions): Promis
 }
 
 export async function rollbackSnapshotInternal(
-	options: RollbackSnapshotOptions & SnapshotCliLayerOptions & SnapshotSessionChainOptions,
+	options: RollbackSnapshotOptions &
+		SnapshotCliLayerOptions &
+		SnapshotSessionChainOptions & {
+			/** Asked for by RPC `rollback_snapshot` (see `InternalRestoreSnapshotOptions.overRpc`). */
+			readonly overRpc?: boolean;
+			readonly releaseSavesTarget?: boolean;
+		},
 ): Promise<SnapshotRestoreReport> {
 	const target = rollbackTarget(options as { readonly generation?: unknown; readonly snapshotId?: unknown });
 	return restoreSnapshotInternal({
@@ -647,6 +767,8 @@ export async function rollbackSnapshotInternal(
 		...(options.headMustBe !== undefined ? { headMustBe: options.headMustBe } : {}),
 		...(options.expectGeneration !== undefined ? { expectGeneration: options.expectGeneration } : {}),
 		...(options.expectBase !== undefined ? { expectBase: options.expectBase } : {}),
+		...(options.overRpc ? { overRpc: true } : {}),
+		...(options.releaseSavesTarget ? { releaseSavesTarget: true } : {}),
 		rollback: true,
 	});
 }
@@ -1286,12 +1408,43 @@ async function restoreSnapshotAttempt(
 						? await controller.isMounted(mountPoint)
 						: undefined;
 			if (live !== false) {
+				// The head a save checks the worktree's record against, as a save does: it refuses over any other.
+				const releaseWorks =
+					options.releaseSavesTarget === true &&
+					ownChainInStorage(localMarker, config.storage) === chain &&
+					localMarker.generation === headState.head.generation &&
+					localMarker.snapshotId === headState.head.snapshotId &&
+					localMarker.manifestSha256 === headState.head.manifestSha256;
 				throw unconfirmedWorktreeError(
 					mountPoint,
 					localMarker.chain,
 					targetGenNumber,
 					"Atomic has no record of its files to compare with.",
 					options,
+					{
+						mount: live === true ? "mounted" : "unknown",
+						restoreChain: chain,
+						releaseWorks,
+						targetSnapshotId: manifestToApply.snapshotId,
+						...(localMarker.storageUrl !== undefined && localMarker.storageUrl !== config.storage
+							? { worktreeStorage: localMarker.storageUrl }
+							: {}),
+						...(config.storage !== undefined && (config.storageSource === "rpc" || config.storageSource === "sdk")
+							? { sessionStorage: config.storage }
+							: {}),
+						// A release that saves changes publishes the head's next generation of the worktree's chain; the cap
+						// then keeps the newest ones.
+						...(releaseWorks &&
+						config.keepGenerations !== undefined &&
+						targetGenNumber < headState.head.generation - config.keepGenerations + 2
+							? {
+									keepAtLeast: {
+										now: config.keepGenerations,
+										needed: headState.head.generation - targetGenNumber + 2,
+									},
+								}
+							: {}),
+					},
 				);
 			}
 		}
@@ -2136,8 +2289,9 @@ async function restoreSnapshotAttempt(
 			await writeRestoreMarker(stateDir, installedMarker);
 			// The installed image is exactly the head's until the mount writes into it: keep a copy of it as the image the
 			// next save's layer is diffed against (see checkpoint-clone.ts). A rollback has no head for it until it publishes.
-			const linuxCheckpoints = usesBuiltInMount && process.platform === "linux";
-			if (linuxCheckpoints && !isOlderThanHead) {
+			// On macOS an APFS clone of the image is that copy too; where the folder can't clone, none is kept until a save.
+			const keptCheckpoints = usesBuiltInMount && (process.platform === "linux" || process.platform === "darwin");
+			if (keptCheckpoints && !isOlderThanHead) {
 				await bindStackParentBeforeMount({
 					stateDir,
 					imagePath: targetImagePath,
@@ -2387,6 +2541,7 @@ async function restoreSnapshotAttempt(
 							? { expectedGeneration: failure.expectedGeneration }
 							: {}),
 						...(failure.headUpdatedAt !== undefined ? { headUpdatedAt: failure.headUpdatedAt } : {}),
+						...(failure.helperCode !== undefined ? { helperCode: failure.helperCode } : {}),
 						message:
 							`${failure.message} The restored image stays at "${targetImagePath}" because it may have been written to while mounted; ` +
 							`your previous image is kept at "${backupImagePath}". Keep the one you want at "${targetImagePath}", delete the other, then retry.`,

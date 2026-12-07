@@ -180,6 +180,54 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 		assert.equal(checkpoint?.imageId, "disk-1");
 	});
 
+	test("a refusal of the attach keeps the helper's own code, beside the code Atomic maps it to", async () => {
+		const vm = await vmHost();
+		vm.helper.refuse("attach-disk", "other-document", "The disk belongs to another document.");
+		const report = await restoreSnapshotInternal({
+			cwd: vm.sandbox.root,
+			chain: CHAIN,
+			imagePath: join(vm.images, "disk-1.img"),
+			attachDisk: true,
+			expect: RECORD,
+			expectGeneration: 1,
+			...vm.host,
+		});
+		assert.equal(report.status, "conversation-only");
+		if (report.status !== "conversation-only") throw new Error("unreachable");
+		assert.equal(report.error?.code, "io");
+		assert.equal(report.error?.helperCode, "other-document");
+		assert.match(report.message, /The disk belongs to another document\./u);
+	});
+
+	test("a refusal of a save's checkpoint keeps the helper's own code, beside the code Atomic maps it to", async () => {
+		const vm = await vmHost();
+		const restored = await restoreSnapshotInternal({
+			cwd: vm.sandbox.root,
+			chain: CHAIN,
+			imagePath: join(vm.images, "disk-1.img"),
+			attachDisk: true,
+			expect: RECORD,
+			expectGeneration: 1,
+			...vm.host,
+		});
+		assert.equal(restored.status, "restored");
+		writeImageBlock(join(vm.images, "disk-1.img"), BLOCK * 9, 0xc3);
+		vm.helper.refuse("checkpoint", "save-too-large", "The save is over the document's limit.");
+		const saved = await saveSnapshotInternal({
+			cwd: join(vm.slots, "disk-1.root"),
+			chain: CHAIN,
+			imagePath: join(vm.images, "disk-1.img"),
+			turn: "turn-1",
+			headMustBe: 1,
+			...vm.host,
+		});
+		assert.equal(saved.saved, false);
+		if (saved.saved) throw new Error("unreachable");
+		assert.equal(saved.error.code, "io");
+		assert.equal(saved.error.helperCode, "save-too-large");
+		assert.equal(saved.error.toJSON().helperCode, "save-too-large");
+	});
+
 	for (const refusal of [
 		{
 			name: "without the host's record",

@@ -71,6 +71,7 @@ import { createPrivateFolder } from "./private-state.js";
 import {
 	type SnapshotCheckpointContext,
 	SnapshotError,
+	type SnapshotErrorCode,
 	type SnapshotImageDiskSpace,
 	type SnapshotMountContext,
 	type SnapshotMountController,
@@ -849,34 +850,30 @@ interface HelperWireResponse {
 	readonly memory?: unknown;
 }
 
-function mapHelperError(op: string, code: string | undefined, message: string | undefined): SnapshotError {
-	const detail = message || `Mount helper "${op}" failed${code ? ` (${code})` : ""}.`;
-	if (code === "privileges" || code === "permission-denied" || code === "access-denied") {
-		return new SnapshotError({ code: "privileges", message: detail, retryable: false });
+/** The form of a mount helper's refusal code that a `SnapshotError` keeps as `helperCode`. */
+const HELPER_CODE_PATTERN = /^[a-z0-9-]{1,64}$/u;
+
+function mapHelperError(op: string, code: unknown, message: string | undefined): SnapshotError {
+	const known = typeof code === "string" ? code : undefined;
+	const detail = message || `Mount helper "${op}" failed${known ? ` (${known})` : ""}.`;
+	// The helper's own code, whichever of Atomic's codes it maps to, so a host can tell its refusals apart.
+	const helperCode = known !== undefined && HELPER_CODE_PATTERN.test(known) ? { helperCode: known } : {};
+	const refusal = (snapshotCode: SnapshotErrorCode, retryable: boolean): SnapshotError =>
+		new SnapshotError({ code: snapshotCode, message: detail, retryable, ...helperCode });
+	if (known === "privileges" || known === "permission-denied" || known === "access-denied") {
+		return refusal("privileges", false);
 	}
-	if (code === "digest-mismatch" || code === "corrupt" || code === "dirty-log") {
-		return new SnapshotError({ code: "corrupt", message: detail, retryable: false });
+	if (known === "digest-mismatch" || known === "corrupt" || known === "dirty-log") return refusal("corrupt", false);
+	if (known === "not-mounted" || known === "not-found" || known === "not-attached") {
+		return refusal("not-mounted", false);
 	}
-	if (code === "not-mounted" || code === "not-found" || code === "not-attached") {
-		return new SnapshotError({ code: "not-mounted", message: detail, retryable: false });
-	}
-	if (code === "not-adopted") {
-		return new SnapshotError({ code: "wrong-base", message: detail, retryable: false });
-	}
-	if (code === "bad-generation") {
-		return new SnapshotError({ code: "chain-conflict", message: detail, retryable: false });
-	}
+	if (known === "not-adopted") return refusal("wrong-base", false);
+	if (known === "bad-generation") return refusal("chain-conflict", false);
 	// The image holds more data than the helper digests: a helper with the same limit refuses it anywhere, unlike a full disk.
-	if (code === "image-too-large") {
-		return new SnapshotError({ code: "image-over-limit", message: detail, retryable: false });
-	}
-	if (code === "enospc") {
-		return new SnapshotError({ code: "image-too-large", message: detail, retryable: false });
-	}
-	if (code === "checkpoint-timeout" || code === "busy" || code === "attached") {
-		return new SnapshotError({ code: "busy", message: detail, retryable: true });
-	}
-	return new SnapshotError({ code: "io", message: detail, retryable: false });
+	if (known === "image-too-large") return refusal("image-over-limit", false);
+	if (known === "enospc") return refusal("image-too-large", false);
+	if (known === "checkpoint-timeout" || known === "busy" || known === "attached") return refusal("busy", true);
+	return refusal("io", false);
 }
 
 /** The folders a mount helper names images and slots in. It is only ever sent IDs, never a path. */
@@ -2310,6 +2307,16 @@ export function lowDiskSpaceNotice(space: SnapshotImageDiskSpace): string {
 		`The disk holding the worktree image (${space.dir}) has ${free} free, less than ` +
 		`the ${needed} the image may still take. If that disk fills up, the worktree's ` +
 		"writes fail and Atomic stops saving it. Free up space on that disk."
+	);
+}
+
+/** The warning for a save that kept no copy of itself for lack of room (`noRoomForSaveCopy` on its report). */
+export function noRoomForSaveCopyNotice(space: SnapshotImageDiskSpace & { readonly copyBytes: number }): string {
+	const [needed, free] = formatNeededAndFree({ ...space, neededBytes: space.neededBytes + space.copyBytes });
+	return (
+		`Not enough room in ${space.dir} to keep a copy of this save (needs ${needed}, ${free} free), so the next save ` +
+		"stores the whole worktree again instead of only what changed. Free up space there, or set snapshots.imageDir to " +
+		"a folder on a disk with room."
 	);
 }
 
@@ -5271,6 +5278,7 @@ export async function withQuiescedImage<T>(
 			code: "busy",
 			message: `${error.message} (A save without detaching wasn't possible: ${noCopy.message})`,
 			retryable: error.retryable,
+			...(error.helperCode !== undefined ? { helperCode: error.helperCode } : {}),
 			cause: error,
 		});
 		if (isUnnamedHolderRefusal(error)) unnamedHolderRefusals.add(busy);
@@ -5479,6 +5487,7 @@ async function diffBoundedFullCopy<T>(
 			code: "busy",
 			message: `${busy.message} Saving it without detaching it failed too: ${why}`,
 			retryable: true,
+			...(busy.helperCode !== undefined ? { helperCode: busy.helperCode } : {}),
 			cause: cause ?? busy,
 		});
 	const usedBytes = (await lstat(context.imagePath)).blocks * 512;
@@ -5606,6 +5615,7 @@ async function mountAgainAfterDetach(
 				after,
 			),
 			retryable: false,
+			...(error instanceof SnapshotError && error.helperCode !== undefined ? { helperCode: error.helperCode } : {}),
 			cause: error,
 		});
 	}
@@ -5958,6 +5968,7 @@ function withMoreMessage(error: SnapshotError, more: string, cause: unknown = er
 		...(error.headGeneration !== undefined ? { headGeneration: error.headGeneration } : {}),
 		...(error.expectedGeneration !== undefined ? { expectedGeneration: error.expectedGeneration } : {}),
 		...(error.headUpdatedAt !== undefined ? { headUpdatedAt: error.headUpdatedAt } : {}),
+		...(error.helperCode !== undefined ? { helperCode: error.helperCode } : {}),
 		...(cause !== undefined ? { cause } : {}),
 	});
 }

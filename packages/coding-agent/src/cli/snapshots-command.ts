@@ -49,6 +49,7 @@ import {
 	listSnapshotsInternal,
 	lowDiskSpaceNotice,
 	mountedAgainText,
+	noRoomForSaveCopyNotice,
 	prepareSnapshotBaseInternal,
 	publishSnapshotBaseFromHandle,
 	quoteShellWord,
@@ -2487,6 +2488,9 @@ async function runSnapshotsSubcommand(
 				);
 			}
 			if (report.lowDiskSpace) errOut(`Warning: ${lowDiskSpaceNotice(report.lowDiskSpace)}`);
+			if (report.noRoomForSaveCopy) {
+				errOut(`Warning: ${noRoomForSaveCopyNotice(report.noRoomForSaveCopy)}`);
+			}
 			if (report.writtenWhileDetached) errOut(`Warning: ${writtenWhileDetachedNotice(report.writtenWhileDetached)}`);
 			if (report.unprotectedFolder) {
 				errOut(

@@ -25,6 +25,7 @@ import {
 	writeChainMarker,
 	writeRestoreMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { assertPrivateStateFolder } from "../../packages/coding-agent/src/core/snapshots/private-state.js";
 import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.js";
 import { hasCommand, localGroups } from "../helpers/local-groups.js";
 
@@ -175,7 +176,7 @@ afterEach(() => {
 });
 
 function tempRoot(): string {
-	const dir = mkdtempSync(join(tmpdir(), "snap-fs-"));
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "snap-fs-")));
 	roots.push(dir);
 	return dir;
 }
@@ -1153,7 +1154,7 @@ describe.skipIf(process.platform === "win32")("folders on the way that change wh
 				chownSync(stateDir, process.getuid!(), groupsHere.privateGid!);
 				chmodSync(stateDir, 0o775);
 				natives.hasExtendedAttribute = undefined;
-				const message = await refusalMessage(readChainMarker(stateDir));
+				const message = await refusalMessage(assertPrivateStateFolder(stateDir));
 				// A folder its group can write is refused whatever its access control list says, so nothing needs reading.
 				assert.ok(message.includes("because it is group-writable (mode 0775;"), message);
 			} finally {

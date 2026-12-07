@@ -391,49 +391,176 @@ type ResumeProtocolIndex = Pick<
 	| "snapshotHeads"
 	| "snapshotPins"
 >;
+
+/**
+ * The lookup built for one of an index's lists, by key. The next fold of the same list reads it again; a fold that changes
+ * the list takes it from that list and leaves it on the list it produces. A long session's lookups are then built once,
+ * not on every append (#7133). Only the fold that took a lookup changes it, so a lookup always holds exactly the items of
+ * the list it is kept for.
+ */
+const listLookups = new WeakMap<object, Map<string, unknown>>();
+
+/** A list of the previous index that a fold reads by key, and copies only when it changes it. */
+class FoldedList<V, Item> {
+	/** The list's items by key, once the fold has changed the list. */
+	private owned: Map<string, Item> | undefined;
+	/** The items added since the fold took the lookup, while none was changed or deleted. */
+	private added: Item[] | undefined;
+	private result: readonly Item[] | undefined;
+	private readonly previous: readonly Item[];
+	private readonly itemKey: (item: Item) => string;
+	private readonly itemValue: (item: Item) => V;
+	private readonly makeItem: (key: string, value: V) => Item;
+	constructor(
+		previous: readonly Item[],
+		itemKey: (item: Item) => string,
+		itemValue: (item: Item) => V,
+		makeItem: (key: string, value: V) => Item,
+	) {
+		this.previous = previous;
+		this.itemKey = itemKey;
+		this.itemValue = itemValue;
+		this.makeItem = makeItem;
+	}
+	private lookup(): Map<string, Item> {
+		if (this.owned !== undefined) return this.owned;
+		const found = listLookups.get(this.previous) as Map<string, Item> | undefined;
+		if (found !== undefined) return found;
+		const built = new Map(this.previous.map((item) => [this.itemKey(item), item] as const));
+		listLookups.set(this.previous, built);
+		return built;
+	}
+	private own(): Map<string, Item> {
+		if (this.owned === undefined) {
+			this.owned = this.lookup();
+			listLookups.delete(this.previous);
+			this.added = [];
+		}
+		return this.owned;
+	}
+	has(key: string): boolean {
+		return this.lookup().has(key);
+	}
+	set(key: string, value: V): void {
+		const found = this.lookup().get(key);
+		if (found !== undefined && this.itemValue(found) === value) return;
+		const item = this.makeItem(key, value);
+		this.own().set(key, item);
+		if (found !== undefined) this.added = undefined;
+		else this.added?.push(item);
+	}
+	delete(key: string): void {
+		if (!this.has(key)) return;
+		this.own().delete(key);
+		this.added = undefined;
+	}
+	/**
+	 * The folded list, in the order a `Map` of every item keeps: the previous list itself when the fold changed nothing.
+	 * The lookup passes to the list returned, so call this once, when the fold is done.
+	 */
+	list(): readonly Item[] {
+		if (this.result !== undefined) return this.result;
+		if (this.owned === undefined) {
+			this.result = this.previous;
+			return this.result;
+		}
+		const list = this.added === undefined ? Array.from(this.owned.values()) : this.previous.concat(this.added);
+		listLookups.set(list, this.owned);
+		this.result = list;
+		return list;
+	}
+}
+
+/** A list of keys of the previous index, as a fold reads and changes it. */
+function foldedKeys(previous: readonly string[] = []): FoldedList<true, string> {
+	return new FoldedList<true, string>(
+		previous,
+		(key) => key,
+		() => true,
+		(key) => key,
+	);
+}
+
+/** A list of keyed pairs of the previous index, as a fold reads and changes it. */
+function foldedPairs(
+	previous: readonly (readonly [string, number])[] = [],
+): FoldedList<number, readonly [string, number]> {
+	return new FoldedList<number, readonly [string, number]>(
+		previous,
+		([key]) => key,
+		([, value]) => value,
+		(key, value) => [key, value],
+	);
+}
+
+/** A record of the previous index a fold reads, copied the first time the fold changes it. */
+class FoldedRecord<V> {
+	private copy: Record<string, V> | undefined;
+	private readonly previous: Readonly<Record<string, V>>;
+	constructor(previous: Readonly<Record<string, V>> = {}) {
+		this.previous = previous;
+	}
+	/** The record as folded so far: the previous index's own until the fold changes it. */
+	get read(): Readonly<Record<string, V>> {
+		return this.copy ?? this.previous;
+	}
+	/** The fold's own copy, to change. */
+	get write(): Record<string, V> {
+		this.copy ??= { ...this.previous };
+		return this.copy;
+	}
+	delete(key: string): void {
+		if (Object.hasOwn(this.read, key)) delete this.write[key];
+	}
+}
+
+/**
+ * The recovery protocols of an index, folded forward from `previous`. A part the folded entries leave as it was is the
+ * previous index's own in the result, so a fold costs what its entries change, not what the session holds (#7133).
+ */
 class ResumeProtocols {
-	readonly latest: Record<string, readonly number[]>;
-	readonly fields: Record<string, readonly (readonly [number, readonly string[]])[]>;
-	readonly firstChildren: Record<string, number>;
-	readonly childAliases: Record<string, SessionChildAliases>;
-	readonly workflowStarts: Record<string, number>;
+	readonly latest: FoldedRecord<readonly number[]>;
+	readonly fields: FoldedRecord<readonly (readonly [number, readonly string[]])[]>;
+	readonly firstChildren: FoldedRecord<number>;
+	readonly childAliases: FoldedRecord<SessionChildAliases>;
+	readonly workflowStarts: FoldedRecord<number>;
 	readonly admissions: SessionKeyDigests;
-	readonly delivered: Set<string>;
-	readonly deliveryOps: Set<string>;
-	readonly settled: Set<string>;
-	readonly pending: Record<string, number>;
-	readonly parks: Record<string, { seq: number; remaining: readonly string[]; notified: readonly number[] }>;
-	readonly intents: Map<string, number>;
-	readonly snapshotHeads: Record<string, SnapshotHeads>;
-	readonly snapshotPins: Set<string>;
+	readonly delivered: FoldedList<true, string>;
+	readonly deliveryOps: FoldedList<true, string>;
+	readonly settled: FoldedList<true, string>;
+	readonly pending: FoldedRecord<number>;
+	readonly parks: FoldedRecord<{ seq: number; remaining: readonly string[]; notified: readonly number[] }>;
+	readonly intents: FoldedList<number, readonly [string, number]>;
+	readonly snapshotHeads: Readonly<Record<string, SnapshotHeads>>;
+	readonly snapshotPins: readonly string[];
 	constructor(previous?: ResumeProtocolIndex) {
-		this.latest = { ...previous?.latest };
-		this.fields = { ...previous?.fields };
-		this.firstChildren = { ...previous?.firstChildren };
-		this.childAliases = { ...previous?.childAliases };
-		this.workflowStarts = { ...previous?.workflowStarts };
+		this.latest = new FoldedRecord(previous?.latest);
+		this.fields = new FoldedRecord(previous?.fields);
+		this.firstChildren = new FoldedRecord(previous?.firstChildren);
+		this.childAliases = new FoldedRecord(previous?.childAliases);
+		this.workflowStarts = new FoldedRecord(previous?.workflowStarts);
 		this.admissions = new SessionKeyDigests(previous?.admissions);
-		this.delivered = new Set(previous?.delivered ?? []);
-		this.deliveryOps = new Set(previous?.deliveryOps ?? []);
-		this.settled = new Set(previous?.settled ?? []);
-		this.pending = { ...previous?.pending };
-		this.parks = { ...previous?.parks };
-		this.intents = new Map(previous?.intents ?? []);
-		this.snapshotHeads = { ...previous?.snapshotHeads };
-		this.snapshotPins = new Set(previous?.snapshotPins ?? []);
+		this.delivered = foldedKeys(previous?.delivered);
+		this.deliveryOps = foldedKeys(previous?.deliveryOps);
+		this.settled = foldedKeys(previous?.settled);
+		this.pending = new FoldedRecord(previous?.pending);
+		this.parks = new FoldedRecord(previous?.parks);
+		this.intents = foldedPairs(previous?.intents);
+		this.snapshotHeads = previous?.snapshotHeads ?? {};
+		this.snapshotPins = previous?.snapshotPins ?? [];
 	}
 	keepLatest(key: string, seq: number): void {
-		this.latest[key] = [seq];
+		this.latest.write[key] = [seq];
 	}
 	private keepPending(key: string, seq: number): void {
 		if (this.settled.has(key)) return;
-		this.latest[`pending:${key}`] = [...(this.latest[`pending:${key}`] ?? []), seq];
-		this.pending[key] = seq;
+		this.latest.write[`pending:${key}`] = [...(this.latest.read[`pending:${key}`] ?? []), seq];
+		this.pending.write[key] = seq;
 	}
 	private settle(key: string): void {
-		if (!key.startsWith("notice:")) this.settled.add(key);
-		delete this.latest[`pending:${key}`];
-		delete this.pending[key];
+		if (!key.startsWith("notice:")) this.settled.set(key, true);
+		this.latest.delete(`pending:${key}`);
+		this.pending.delete(key);
 	}
 	private completion(entry: SessionEntry, seq: number, data: Record<string, unknown>): void {
 		const completionId = completionIdOf(entry);
@@ -446,11 +573,11 @@ class ResumeProtocols {
 		this.intents.set(completionId, seq);
 		this.settled.delete(`notice:${completionId}`);
 		const task = `${text(data.ownerId) ?? ""}/${text(data.taskId) ?? ""}`;
-		for (const [key, park] of Object.entries(this.parks)) {
+		for (const [key, park] of Object.entries(this.parks.read)) {
 			if (!park.remaining.includes(task)) continue;
 			const remaining = park.remaining.filter((id) => id !== task);
-			if (remaining.length === 0) delete this.parks[key];
-			else this.parks[key] = { ...park, remaining, notified: [...park.notified, seq] };
+			if (remaining.length === 0) this.parks.delete(key);
+			else this.parks.write[key] = { ...park, remaining, notified: [...park.notified, seq] };
 		}
 	}
 	private custom(
@@ -465,12 +592,12 @@ class ResumeProtocols {
 			if (message.expectsReply !== true && typeof message.replyTo === "string")
 				this.keepPending(`reply:${message.replyTo}`, seq);
 		}
-		if (kind === "intercom_session_identity" && !this.latest[`identity-first:${text(data.sessionId) ?? ""}`])
+		if (kind === "intercom_session_identity" && !this.latest.read[`identity-first:${text(data.sessionId) ?? ""}`])
 			this.keepLatest(`identity-first:${text(data.sessionId) ?? ""}`, seq);
 		const validLatest = isLatestProtocol(kind, data, branchActive);
 		if (validLatest) this.keepLatest(`${kind}:${text(data.sessionId) ?? text(data.id) ?? ""}`, seq);
 		if (kind === "subagent-child" && isChildState(data)) this.child(data, seq);
-		if (kind === DELIVERY_OP_TYPE && typeof data.op === "string") this.deliveryOps.add(data.op);
+		if (kind === DELIVERY_OP_TYPE && typeof data.op === "string") this.deliveryOps.set(data.op, true);
 
 		if (branchActive && kind === "intercom_inbox" && typeof record(data.message).id === "string") {
 			const id = String(record(data.message).id);
@@ -500,7 +627,8 @@ class ResumeProtocols {
 			const closed = [data.messageId, ...(Array.isArray(data.messageIds) ? data.messageIds : [])];
 			for (const messageId of closed) if (typeof messageId === "string") this.settle(`inbound:${messageId}`);
 		}
-		updateWorkflowStarts(this.workflowStarts, entry, seq);
+		if (kind === "workflow.run.start" || kind === "workflow.run.end")
+			updateWorkflowStarts(this.workflowStarts.write, entry, seq);
 		if (branchActive && kind === "intercom_reply_wait" && typeof data.toolCallId === "string")
 			this.keepPending(`wait:${data.toolCallId}`, seq);
 		if (kind === "workflow-stage-parked-tasks" && Array.isArray(data.tasks)) {
@@ -508,14 +636,14 @@ class ResumeProtocols {
 				const held = record(task);
 				return `${text(held.ownerId) ?? ""}/${text(held.taskId) ?? ""}`;
 			});
-			if (remaining.length > 0) this.parks[`park:${entry.id}`] = { seq, remaining, notified: [] };
+			if (remaining.length > 0) this.parks.write[`park:${entry.id}`] = { seq, remaining, notified: [] };
 		}
 	}
 	private child(data: Record<string, unknown>, seq: number): void {
 		const key = `${text(record(data.owner).sessionId) ?? ""}:${data.childId}`;
-		if (this.firstChildren[key] === undefined) this.firstChildren[key] = seq;
+		if (this.firstChildren.read[key] === undefined) this.firstChildren.write[key] = seq;
 		const aliasKey = JSON.stringify([text(record(data.owner).sessionId) ?? "", data.childId]);
-		const prev = this.childAliases[aliasKey];
+		const prev = this.childAliases.read[aliasKey];
 		const lastTask = Object.hasOwn(data, "taskId") ? text(data.taskId) : prev?.lastTask;
 		const lastStatus = Object.hasOwn(data, "terminalStatus") ? text(data.terminalStatus) : prev?.lastStatus;
 		if (lastTask !== undefined || lastStatus !== undefined) {
@@ -525,7 +653,7 @@ class ResumeProtocols {
 				if (data.state === "terminal" && lastStatus === "released") released.add(lastTask);
 				else released.delete(lastTask);
 			}
-			this.childAliases[aliasKey] = {
+			this.childAliases.write[aliasKey] = {
 				taskIds: lastTask !== undefined && !ids.includes(lastTask) ? [...ids, lastTask] : ids,
 				releasedTaskIds: [...released],
 				lastTask,
@@ -534,13 +662,13 @@ class ResumeProtocols {
 		}
 		const seen = new Set(Object.keys(data));
 		const kept: (readonly [number, readonly string[]])[] = [[seq, [...seen]]];
-		for (const [at, keys] of [...(this.fields[key] ?? [])].reverse()) {
+		for (const [at, keys] of [...(this.fields.read[key] ?? [])].reverse()) {
 			if (keys.some((k) => !seen.has(k))) {
 				kept.push([at, keys]);
 				for (const k of keys) seen.add(k);
 			}
 		}
-		this.fields[key] = kept.reverse();
+		this.fields.write[key] = kept.reverse();
 	}
 	private card(
 		entry: Extract<SessionEntry, { type: "custom_message" }>,
@@ -562,7 +690,7 @@ class ResumeProtocols {
 			const message = record(data.message);
 			const id = text(message.id);
 			if (id) {
-				this.delivered.add(id);
+				this.delivered.set(id, true);
 				this.settle(`inbox:${id}`);
 				if (message.expectsReply === true && data.historyOnly !== true) this.keepPending(`inbound:${id}`, seq);
 			}
@@ -581,22 +709,23 @@ class ResumeProtocols {
 		if (entry.type === "custom") this.custom(entry, seq, data, branchActive);
 		if (entry.type === "custom_message") this.card(entry, seq, data, branchActive);
 	}
+	/** The folded protocols. Call once, when the fold is done: the lists' lookups pass to the lists it returns. */
 	serialize(): ResumeProtocolIndex {
 		return {
-			latest: this.latest,
-			fields: this.fields,
-			firstChildren: this.firstChildren,
-			childAliases: this.childAliases,
-			workflowStarts: this.workflowStarts,
+			latest: this.latest.read,
+			fields: this.fields.read,
+			firstChildren: this.firstChildren.read,
+			childAliases: this.childAliases.read,
+			workflowStarts: this.workflowStarts.read,
 			admissions: this.admissions.serialize(),
-			delivered: [...this.delivered],
-			deliveryOps: [...this.deliveryOps],
-			settled: [...this.settled],
-			pending: this.pending,
-			parks: this.parks,
-			intents: [...this.intents],
+			delivered: this.delivered.list(),
+			deliveryOps: this.deliveryOps.list(),
+			settled: this.settled.list(),
+			pending: this.pending.read,
+			parks: this.parks.read,
+			intents: this.intents.list(),
 			snapshotHeads: this.snapshotHeads,
-			snapshotPins: [...this.snapshotPins],
+			snapshotPins: this.snapshotPins,
 		};
 	}
 }
@@ -660,7 +789,7 @@ interface StatePositions {
 	lastSettingSeq: number;
 	snapshotRefs: string;
 	lastSnapshotRef: number;
-	readonly snapshotRecords: Record<string, number>;
+	readonly snapshotRecords: Readonly<Record<string, number>>;
 }
 
 function statePositions(previous?: Pick<SessionResumeIndex, keyof StatePositions>): StatePositions {
@@ -672,7 +801,7 @@ function statePositions(previous?: Pick<SessionResumeIndex, keyof StatePositions
 		lastSettingSeq: previous?.lastSettingSeq ?? 0,
 		snapshotRefs: previous?.snapshotRefs ?? "",
 		lastSnapshotRef: previous?.lastSnapshotRef ?? 0,
-		snapshotRecords: { ...previous?.snapshotRecords },
+		snapshotRecords: previous?.snapshotRecords ?? {},
 	};
 }
 

@@ -95,7 +95,7 @@ function fakeMounts(
 	/** The image mounted at each folder. */
 	const images = new Map<string, string>();
 	const calls: string[] = [];
-	const mountFails = { next: false };
+	const mountFails = { next: false as boolean | Error };
 	const busy = { holders: undefined as string | undefined };
 	/** While set, the next unmount waits for it before it detaches anything. */
 	const unmountWaits = { next: undefined as Promise<void> | undefined };
@@ -115,6 +115,7 @@ function fakeMounts(
 		},
 		async mount({ mountPoint, imagePath }: SnapshotMountContext) {
 			calls.push("mount");
+			if (mountFails.next instanceof Error) throw mountFails.next;
 			if (mountFails.next) throw new Error("mount: wrong fs type");
 			mkdirSync(mountPoint, { recursive: true });
 			mounted.add(mountPoint);
@@ -323,6 +324,24 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 			report.error.message,
 		);
 		assert.deepEqual(await generations(), [], "nothing is stored while the worktree is left unmounted");
+	});
+
+	test("keeps a mount helper's refusal code when mounting the worktree again fails", async (context) => {
+		const mock = fakeMounts();
+		const { edit, save, quickCopy } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		edit(8192, 0xbc);
+		mock.mountFails.next = new SnapshotError({
+			code: "io",
+			message: "The slot belongs to another document.",
+			retryable: false,
+			helperCode: "other-document",
+		});
+
+		const report = await save({ reason: "release", keepMounted: true });
+		if (report.saved) throw new Error("a save that could not mount the worktree again reported success");
+		assert.equal(report.error.code, "not-mounted");
+		assert.equal(report.error.helperCode, "other-document");
 	});
 
 	test("a save onto a new chain while the folder is not the mounted worktree gives the worktree's own chain to mount it again", async (context) => {
@@ -955,6 +974,39 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 			// The release left the worktree detached: the engine stays out of the folder.
 			assert.deepEqual((back as { readonly data?: unknown } | undefined)?.data, { returned: false });
 			assert.equal(process.cwd(), dirname(cwd));
+		} finally {
+			await dispose();
+		}
+	});
+
+	test("an RPC step back sent right after a rollback waits for the rollback, from before it looks up the session's chain", async () => {
+		const mock = fakeMounts({ checkpoint: true });
+		const { cwd, edit, root, snapshots, agentDir } = await worktree(mock.controller);
+		const { handler, dispose } = await rpcSession({ root, cwd, agentDir, snapshots, calls: mock.calls });
+		try {
+			edit(8192, 0xe9);
+			assert.ok((await handler({ id: "s1", type: "save_snapshot" } as never))?.success);
+			// The host releases the worktree, as on sleep, so the rollback mounts it again.
+			edit(12288, 0xea);
+			assert.ok((await handler({ id: "s2", type: "save_snapshot", reason: "release" } as never))?.success);
+			for (const name of readdirSync(cwd)) rmSync(join(cwd, name), { recursive: true, force: true });
+			engine.child = true;
+			process.chdir(cwd);
+			const left = await handler({ id: "l", type: "leave_worktree_folder" } as never);
+			assert.deepEqual((left as { readonly data?: unknown } | undefined)?.data, { left: true });
+			const before = mock.calls.length;
+
+			const [rolledBack, back] = await Promise.all([
+				handler({ id: "r", type: "rollback_snapshot", generation: 1 } as never),
+				handler({ id: "b", type: "return_to_worktree_folder" } as never),
+			]);
+
+			const calls = mock.calls.slice(before);
+			assert.ok(rolledBack?.success, JSON.stringify(rolledBack));
+			assert.equal(calls[0], "pause git", JSON.stringify(calls));
+			// The step back waited for the rollback, which mounted the worktree again: the engine is back in its folder.
+			assert.deepEqual((back as { readonly data?: unknown } | undefined)?.data, { returned: true });
+			assert.equal(process.cwd(), cwd);
 		} finally {
 			await dispose();
 		}

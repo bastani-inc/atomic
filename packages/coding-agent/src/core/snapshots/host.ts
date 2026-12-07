@@ -194,6 +194,7 @@ export async function publishSnapshotBaseFromHandle(
 						"Keep a new copy with `atomic snapshots host checkpoint --image IMAGE_PATH`, then publish the handle it prints. " +
 						`The helper said: ${error.message}`,
 					retryable: false,
+					...(error.helperCode !== undefined ? { helperCode: error.helperCode } : {}),
 					cause: error,
 				});
 			},

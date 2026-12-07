@@ -100,6 +100,8 @@ export interface SnapshotErrorInit {
 	readonly expectedGeneration?: number;
 	/** Remote chain head timestamp observed on `chain-conflict`. */
 	readonly headUpdatedAt?: string;
+	/** The mount helper's own refusal code, when the helper refused (see {@link SnapshotError.helperCode}). */
+	readonly helperCode?: string;
 	readonly cause?: unknown;
 }
 
@@ -110,6 +112,21 @@ export class SnapshotError extends Error {
 	readonly headGeneration?: number;
 	readonly expectedGeneration?: number;
 	readonly headUpdatedAt?: string;
+	/**
+	 * When the mount helper refused the request, the code it answered with, exactly as it sent it: lowercase letters,
+	 * digits and dashes, at most 64. `code` maps the known ones onto Atomic's own codes and the rest onto `"io"`;
+	 * `helperCode` keeps the helper's code either way. It's absent when the error didn't come from a helper's refusal, or
+	 * the helper sent no code or one of another form.
+	 *
+	 * @example
+	 * ```typescript
+	 * const report = await saveSnapshot({ cwd: "/srv/pool/slots/planner-1.root" });
+	 * if (!report.saved && report.error.helperCode === "save-too-large") {
+	 *   // report.error.code is "io": the helper's own code says which refusal it was.
+	 * }
+	 * ```
+	 */
+	readonly helperCode?: string;
 
 	constructor(init: SnapshotErrorInit) {
 		super(init.message, init.cause !== undefined ? { cause: init.cause } : undefined);
@@ -128,6 +145,9 @@ export class SnapshotError extends Error {
 		if (init.headUpdatedAt !== undefined) {
 			this.headUpdatedAt = init.headUpdatedAt;
 		}
+		if (init.helperCode !== undefined) {
+			this.helperCode = init.helperCode;
+		}
 	}
 
 	toJSON(): {
@@ -139,6 +159,7 @@ export class SnapshotError extends Error {
 		readonly headGeneration?: number;
 		readonly expectedGeneration?: number;
 		readonly headUpdatedAt?: string;
+		readonly helperCode?: string;
 	} {
 		return {
 			name: this.name,
@@ -149,6 +170,7 @@ export class SnapshotError extends Error {
 			...(this.headGeneration !== undefined ? { headGeneration: this.headGeneration } : {}),
 			...(this.expectedGeneration !== undefined ? { expectedGeneration: this.expectedGeneration } : {}),
 			...(this.headUpdatedAt !== undefined ? { headUpdatedAt: this.headUpdatedAt } : {}),
+			...(this.helperCode !== undefined ? { helperCode: this.helperCode } : {}),
 		};
 	}
 }
@@ -744,6 +766,14 @@ export type SnapshotSaveReport =
 			 * when that disk fills, the worktree's writes fail and Atomic stops saving it.
 			 */
 			readonly lowDiskSpace?: SnapshotImageDiskSpace;
+			/**
+			 * Present when Atomic kept no copy of this save to diff the next save against, because the disk under the
+			 * worktree's image folder didn't have room for it on top of what the image may still take (`neededBytes`): the next
+			 * save stores the whole worktree again as a diff against the base. `copyBytes` is the room keeping the copy
+			 * needed: the size of a new copy, or, for the copy kept since the last save, the bytes this save changed. Only
+			 * where the image folder can't clone files.
+			 */
+			readonly noRoomForSaveCopy?: SnapshotImageDiskSpace & { readonly copyBytes: number };
 			/**
 			 * Present when something was written into the worktree's folder while this save had the image detached.
 			 * Mounting the image again would have hidden it, so it was kept in a new folder next to the worktree (or,

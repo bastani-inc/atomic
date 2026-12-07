@@ -103,6 +103,7 @@ export {
 	type MountHelperFolders,
 	mountHelperImageId,
 	mountHelperSlot,
+	noRoomForSaveCopyNotice,
 	openMountHelperCheckpoint,
 	PINNED_XFS_MKFS_ARGS,
 	platformImageFormat,
