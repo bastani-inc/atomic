@@ -48,13 +48,15 @@ When `compactionModel` names a registered compactor, Atomic sends the current co
 - **No forced request defaults:** Atomic sends `{ messages, query, model }` plus any optional keys you place in `compactionParams`. When `compactionParams` is omitted, Atomic adds no provider-specific fields so the remote API uses its own defaults.
 - **No built-in output cap:** Atomic keeps whatever the endpoint returns. To ask the endpoint for shorter output, set its own parameter in `compactionParams` (for Morph, `compression_ratio`). To reject long responses locally, set `maxTokens` on the compactor model: output exceeding that token estimate falls back to memory compaction. `maxTokens` has no default.
 - **No compaction loops:** If a compactor returns output that still exceeds the automatic threshold, Atomic keeps it and doesn't re-compact before every tool call of the same turn. The next user turn compacts again before its first request. On a provider context overflow, Atomic compacts and retries once; if the retry still overflows, Atomic shows the provider's error.
-- **Filtering and secret redaction:** Images become omission markers, thinking blocks are omitted, role headers are wrapped in `<keepContext>` tags, and excluded messages (such as `!!` shell outputs and display-only extension messages) are skipped. If the endpoint echoes one of the request's credentials, Atomic replaces it with `[redacted]` before saving or displaying the output. In error text and fallback reasons, Atomic removes each credential of 8 or more characters wherever it appears, removes one of 4 to 7 characters only where it stands alone (inside a longer word it stays), and when one is shorter than 4 characters shows only the HTTP status or `error text not shown: the request's credential is too short to hide in it` in place of the request's error text (see [Compactor request contract](/compaction/reference#compactor-request-contract)).
+- **Filtering and secret redaction:**
+  - Images become omission markers, thinking blocks are omitted, role headers are wrapped in `<keepContext>` tags, and excluded messages (`!!` shell outputs, display-only extension messages) are skipped. Any request credential echoed by the endpoint is replaced with `[redacted]` before saving or displaying.
+  - In error text and fallback reasons, credentials of 8+ characters are removed everywhere, 4–7 character credentials are removed where they stand alone, and credentials shorter than 4 characters suppress raw error text in favor of the HTTP status or `error text not shown: the request's credential is too short to hide in it` (see [Compactor request contract](/compaction/reference#compactor-request-contract)).
 
 ## Select a compaction model {#select-a-compaction-model}
 
 Open `/settings` and choose **Compaction model** to switch between **Automatic** ([memory compaction](/compaction/memory-compaction)) and any registered compactor immediately, without `/reload` or restarting.
 
-Both built-in `morph/morph-compactor` and custom compactors from `~/.atomic/agent/models.json` or an extension appear in this searchable picker (authenticated models first; unauthenticated ones show `requires /login <provider>`). The picker updates project settings when a project override already exists, and global settings otherwise.
+Both built-in `morph/morph-compactor` and custom compactors from `~/.atomic/agent/models.json` or an extension appear in this searchable picker (authenticated models first; unauthenticated ones show `requires /login PROVIDER_ID`). The picker updates project settings when a project override already exists, and global settings otherwise.
 
 You can also set `compactionModel` directly in `~/.atomic/agent/settings.json` or a trusted project's `.atomic/settings.json`:
 
@@ -166,7 +168,7 @@ Compaction starts
           output, or exceeds maxTokens     -> Automatic fallback (cleared)
 ```
 
-Atomic prints a one-line notice (`Compaction model not used (<reason>); context cleared instead`) without exposing your API key or sensitive headers. Pressing `Esc` while a compactor request is running also falls back to memory compaction with reason `request aborted`. Taking over with `/compact`, closing the session, or an extension cancelling compaction stops compaction completely.
+Atomic prints a one-line notice (`Compaction model not used (REASON); context cleared instead`) without exposing your API key or sensitive headers. Pressing `Esc` while a compactor request is running also falls back to memory compaction with reason `request aborted`. Taking over with `/compact`, closing the session, or an extension cancelling compaction stops compaction completely.
 
 ## Troubleshoot network and DNS errors
 
