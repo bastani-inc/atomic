@@ -1,12 +1,11 @@
-import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { ENV_OFFLINE, getEnvValue } from "../config.js";
 import { createGitEnvironment } from "../utils/git-env.ts";
+import { readTextFileSync } from "../utils/read-text-file.ts";
 
 function readProcessStartEnvironment(): NodeJS.ProcessEnv | undefined {
 	try {
-		// biome-ignore lint/plugin/text-file-read: /proc/self/environ is this process's own start environment, made by the kernel at each read; nothing rewrites it
-		const data = readFileSync("/proc/self/environ", "utf-8");
+		const data = readTextFileSync("/proc/self/environ");
 		const env: NodeJS.ProcessEnv = {};
 		for (const entry of data.split("\0")) {
 			const idx = entry.indexOf("=");

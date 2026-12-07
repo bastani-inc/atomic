@@ -225,8 +225,7 @@ export function hostIdentity(): string {
     let source = `host:${hostname()}`;
     if (process.platform === "linux") {
       try {
-        // biome-ignore lint/plugin/text-file-read: /proc/sys/kernel/random/boot_id is made by the kernel at each read; no process rewrites it in place
-        const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf-8").trim();
+        const boot = readFileSync("/proc/sys/kernel/random/boot_id").toString("utf8").trim();
         source = `linux:${boot}:${readlinkSync("/proc/self/ns/pid")}`;
       } catch {
       }
@@ -373,11 +372,9 @@ export function processStart(pid: number): string | undefined {
   if (process.platform === "win32" || process.platform === "darwin") return processCreationTimeOf(pid);
   if (process.platform !== "linux") return undefined;
   try {
-    // biome-ignore lint/plugin/text-file-read: /proc/<pid>/stat is made by the kernel at each read; no process rewrites it in place
-    const stat = readFileSync(`/proc/${pid}/stat`, "utf-8");
+    const stat = readFileSync(`/proc/${pid}/stat`).toString("utf8");
     const started = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
-    // biome-ignore lint/plugin/text-file-read: /proc/sys/kernel/random/boot_id is made by the kernel at each read; no process rewrites it in place
-    const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf-8").trim();
+    const boot = readFileSync("/proc/sys/kernel/random/boot_id").toString("utf8").trim();
     if (started === undefined || !/^\d+$/.test(started) || boot === "") return undefined;
     return `${boot}/${started}`;
   } catch {

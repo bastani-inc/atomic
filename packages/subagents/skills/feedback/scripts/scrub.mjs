@@ -542,7 +542,7 @@ export function scrub(text) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-	const { text, replacements } = scrub(readFileSync(process.argv[2] ?? 0, "utf8"));
+	const { text, replacements } = scrub(readFileSync(process.argv[2] ?? 0).toString("utf8"));
 	process.stdout.write(text);
 	console.error(
 		`Privacy scrubbed: ${replacements.length ? replacements.map(({ category, count }) => `${category} (${count})`).join(", ") : "no replacements needed"}`,

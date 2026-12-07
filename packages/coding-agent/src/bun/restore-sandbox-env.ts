@@ -6,7 +6,7 @@
  * the environment from `/proc/self/environ`.
  */
 
-import { readFileSync } from "node:fs";
+import { readTextFileSync } from "../utils/read-text-file.ts";
 
 /**
  * Restore environment variables from `/proc/self/environ` when running
@@ -19,8 +19,7 @@ export function restoreSandboxEnv(): void {
 	if (Object.keys(process.env).length > 0) return;
 
 	try {
-		// biome-ignore lint/plugin/text-file-read: /proc/self/environ is this process's own start environment, made by the kernel at each read; nothing rewrites it
-		const data = readFileSync("/proc/self/environ", "utf-8");
+		const data = readTextFileSync("/proc/self/environ");
 		for (const entry of data.split("\0")) {
 			const idx = entry.indexOf("=");
 			if (idx > 0) {

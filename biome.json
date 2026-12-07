@@ -29,6 +29,7 @@
 			"packages/intercom/**/*.ts",
 			"packages/web-access/**/*.ts",
 			"packages/mcp/**/*.ts",
+			"packages/storage-postgres/*.js",
 			"packages/*/test/**/*.ts",
 			"packages/coding-agent/examples/**/*.ts",
 			"test/**/*.ts",
@@ -40,7 +41,7 @@
 			"!**/binaries/**/*",
 			"!**/*.generated.ts",
 			"!**/models.generated.ts",
-			"!packages/subagents/skills/**/*",
+			"packages/subagents/skills/**/*.mjs",
 			"!packages/coding-agent/test/fixtures/**/*",
 			"!test/unit/fixtures/**/*",
 			"!test/fixtures/**/*",
@@ -49,7 +50,13 @@
 	},
 	"overrides": [
 		{
-			"includes": ["packages/intercom/**", "packages/web-access/**", "packages/mcp/**"],
+			"includes": [
+				"packages/intercom/**",
+				"packages/web-access/**",
+				"packages/mcp/**",
+				"packages/storage-postgres/**",
+				"packages/subagents/skills/**"
+			],
 			"linter": { "rules": { "preset": "none", "style": { "useConst": "off" } } },
 			"formatter": { "enabled": false },
 			"assist": { "enabled": false }
