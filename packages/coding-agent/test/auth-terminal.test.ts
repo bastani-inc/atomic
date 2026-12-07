@@ -217,6 +217,100 @@ describe("auth terminal secrets", () => {
 		assert.equal(await secret, "x");
 	});
 
+	// A terminal can deliver a key's escape sequence and typed input in one read, and split a sequence over two reads.
+	// On Windows a console behind ConPTY turned a stray cursor report into F3, which arrived in one read with the pasted
+	// key and its Enter (#6960).
+	for (const [what, reads, expected] of [
+		["a Linux console function key before it, in one read", ["\u001b[[Csk-synthetic-6960\r"], "sk-synthetic-6960"],
+		["a Linux console Page Up before it, in one read", ["\u001b[[5~sk-page\r"], "sk-page"],
+		["an arrow key before it, in one read", ["\u001b[Dsk-arrow\r"], "sk-arrow"],
+		["an application-mode function key before it, in one read", ["\u001bORsk-ss3\r"], "sk-ss3"],
+		["bracketed paste markers around it, in one read", ["\u001b[200~sk-pasted\u001b[201~\r"], "sk-pasted"],
+		["a modified arrow key inside it, in one read", ["sk-\u001b[1;5Cmid\r"], "sk-mid"],
+		["Alt with an arrow key inside it, in one read", ["sk-\u001b\u001b[Dalt\r"], "sk-alt"],
+		["a bracketed paste marker split over two reads", ["\u001b[20", "0~sk-test\u001b[201~\r"], "sk-test"],
+		["Alt with an arrow key split over two reads", ["\u001b\u001b", "[Dsk-test\r"], "sk-test"],
+		["an arrow key split after its ESC", ["sk-\u001b", "[Dmid\r"], "sk-mid"],
+		["an arrow key split inside its parameters", ["sk-\u001b[1;5", "Cmid\r"], "sk-mid"],
+	] as const) {
+		test(`keeps the secret typed with ${what}`, async () => {
+			const { input, controller, terminal } = setup();
+			const secret = terminal.secret("API key: ", controller.signal);
+			for (const read of reads) input.write(read);
+			// A prompt that dropped the Enter still waits; this one ends it with what it kept.
+			input.write("\r");
+			assert.equal(await secret, expected);
+		});
+	}
+
+	test("keeps the character after an ESC that starts no key sequence, typed with Alt or pasted, and drops the ESC as it drops other control characters", async () => {
+		const { input, controller, terminal } = setup();
+		const secret = terminal.secret("API key: ", controller.signal);
+		input.write("sk-\u001bxalt\r");
+		input.write("\r");
+		assert.equal(await secret, "sk-xalt");
+	});
+
+	test("keeps a bracketed paste's characters and drops the control characters in it", async () => {
+		const { input, controller, terminal } = setup();
+		const secret = terminal.secret("API key: ", controller.signal);
+		input.write("\u001b[200~sk-\u001bpa\tste\u001b[201~\r");
+		input.write("\r");
+		assert.equal(await secret, "sk-paste");
+	});
+
+	test("the Escape key is ignored and a later read is typed as it is, even when it would continue a key's sequence", async () => {
+		const { input, controller, terminal } = setup();
+		const secret = terminal.secret("API key: ", controller.signal);
+		input.write("sk-\u001b");
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		input.write("Opass\r");
+		assert.equal(await secret, "sk-Opass");
+	});
+
+	test("a bracketed paste whose end marker is split after its ESC ends however late the rest arrives", async () => {
+		const { input, controller, terminal } = setup();
+		const secret = terminal.secret("API key: ", controller.signal);
+		input.write("\u001b[200~sk-paste\u001b");
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		input.write("[201~\r");
+		const outcome = await Promise.race([
+			secret,
+			new Promise((resolve) => setTimeout(() => resolve("still waiting"), 1_000)),
+		]);
+		assert.equal(outcome, "sk-paste");
+	});
+
+	for (const [what, opener] of [
+		["a bracketed paste", "\u001b[200~sk-"],
+		["a terminal report", "sk-\u001b]11;rgb:00/00/00"],
+	] as const) {
+		test(`Ctrl+C during ${what} whose end has not arrived still interrupts the login`, async () => {
+			const { input, controller, interrupt, terminal } = setup();
+			const secret = terminal.secret("API key: ", controller.signal);
+			input.write(opener);
+			input.write("\u0003");
+			const outcome = await Promise.race([
+				secret.then(
+					() => "resolved",
+					(error) => (error === controller.signal.reason ? "interrupted" : error),
+				),
+				new Promise((resolve) => setTimeout(() => resolve("still waiting"), 1_000)),
+			]);
+			assert.equal(outcome, "interrupted");
+			assert.equal(interrupt.mock.calls.length, 1);
+		});
+	}
+
+	test("Ctrl+C after an unfinished key sequence still interrupts the login", async () => {
+		const { input, controller, interrupt, terminal } = setup();
+		const secret = terminal.secret("API key: ", controller.signal);
+		input.write("sk-\u001b[1;\u0003");
+		input.write("test\r");
+		await assert.rejects(secret, (error) => error === controller.signal.reason);
+		assert.equal(interrupt.mock.calls.length, 1);
+	});
+
 	test("Ctrl+C interrupts the login and rejects with the abort reason", async () => {
 		const { input, stdout, controller, interrupt, terminal } = setup();
 		const secret = terminal.secret("API key: ", controller.signal);
