@@ -1892,15 +1892,23 @@ export class SessionManager {
 				}
 				return false;
 			},
-			flush: () =>
-				this.runAppend(async () => {
+			flush: () => {
+				if (this.turnWrites !== hold) return Promise.resolve();
+				// A hold that staged nothing, and has no write on its way, releases at once. Waiting behind the session's other
+				// saves here would hold the turn's request back for writes it doesn't depend on (#7133).
+				if (hold.entries.length === 0 && hold.inFlight === undefined) {
+					this.turnWrites = undefined;
+					return Promise.resolve();
+				}
+				return this.runAppend(async () => {
 					if (this.turnWrites !== hold) return;
 					try {
 						if (hold.entries.length > 0) await this.writeTurnEntries(hold, []);
 					} finally {
 						if (this.turnWrites === hold) this.turnWrites = undefined;
 					}
-				}),
+				});
+			},
 		};
 	}
 

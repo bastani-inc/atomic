@@ -109,6 +109,35 @@ describe("SessionManager.holdTurnWrites and pre-request batching (#7133)", () =>
 		assert.equal(reopened.getLeafId(), userId);
 	});
 
+	it("a flush of a hold that staged nothing doesn't wait for the session's other saves, so the request isn't held back", async () => {
+		class GatedStore extends MemorySessionStore {
+			gate: Promise<void> | undefined;
+			override async append(sessionId: string, entries: readonly SessionEntry[], options: SessionWriteOptions) {
+				await this.gate;
+				return super.append(sessionId, entries, options);
+			}
+		}
+		const store = new GatedStore();
+		const manager = await SessionManager.create(store, "/project");
+		await manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
+		const hold = manager.holdTurnWrites();
+		// Another save of the session, such as a subagent's record, is still on its way to a slow store.
+		const released = Promise.withResolvers<void>();
+		store.gate = released.promise;
+		const other = manager.appendCustomEntry("subagent-child", { state: "terminal" });
+		const timer = Promise.withResolvers<"timed out">();
+		const timeout = setTimeout(() => timer.resolve("timed out"), 2_000);
+		try {
+			const first = await Promise.race([hold.flush().then(() => "flushed" as const), timer.promise]);
+			assert.equal(first, "flushed", "the flush waited for a save it had nothing to do with");
+		} finally {
+			clearTimeout(timeout);
+			released.resolve();
+		}
+		const otherId = await other;
+		assert.ok(manager.getEntries().some((entry) => entry.id === otherId));
+	});
+
 	it("leaves a clean pre-turn prefix in the store when the process stops before flush", async () => {
 		const store = new FaultingCountingStore();
 		const manager = await SessionManager.create(store, "/project");
