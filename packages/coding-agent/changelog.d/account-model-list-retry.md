@@ -1,3 +1,0 @@
-### Changed
-
-- When Atomic can't fetch a GitHub Copilot account's model list (such as `HTTP 503` or no network) and no list was saved before, it no longer picks one of Copilot's built-in models for you, where #4627 kept them all in use: a model the account may not have would fail at the provider anyway. The built-in models stay available to choose, and a turn without a chosen model stops with "Atomic couldn't read your GitHub Copilot model list (…); it retries on your next message." A failed read is never kept: your next message, opening `/model`, and `atomic --list-models` read the list again, and the first read that succeeds restores the account's models without a restart.

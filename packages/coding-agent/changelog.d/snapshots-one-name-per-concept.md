@@ -1,3 +1,0 @@
-### Breaking Changes
-
-- Since 0.11.0-alpha.1, listing a chain's generations is `listSnapshots` (`ListSnapshotsOptions`, `RpcClient.listSnapshots`), as the CLI's `snapshots list` and RPC's `list_snapshots` say. A rollback names its target with exactly one of `generation` (a whole number of 1 or more) or `snapshotId` (a non-empty string) instead of `to`, in `rollbackSnapshot`, RPC `rollback_snapshot` and `RpcClient.rollbackSnapshot`; `to`, both fields or neither is refused with `invalid-setting` before anything runs. `atomic snapshots rollback` refuses `--generation` together with `--snapshot` instead of picking one ([#7514](https://github.com/bastani-inc/atomic/pull/7514))
