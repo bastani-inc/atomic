@@ -139,7 +139,7 @@ Follow these rules to keep track of a subagent:
 - **Store `childId`, not `taskId`.** `status`, `pause`, `quit`, and `resume` all take the `childId`.
 - **Refresh `taskId` before you wait again.** After a `wait` returns a settled result, and after a wake, a `resume`, or a restart, call `status` with the `childId` and replace the stored `taskId` with the one it returns.
 - **Check `status` before you resume or relaunch.** A settled result for an earlier `taskId` doesn't mean the subagent stopped: a wake may already run it under a newer task. Resume a subagent only when `status` shows `resumable: true` and its work still needs doing. A `released` subagent wakes by itself, so leave it. Never launch a second subagent for the same work.
-- **Expect `wait` to report one run.** A `wait` on an earlier `taskId` reports that run's own result. It never follows the subagent to a newer task.
+- **Expect `wait` to report one run.** A `wait` on an earlier `taskId` reports that run's own result. It never follows the subagent to a newer task. When the subagent already runs again, a settled script `wait` adds `currentTaskId` and `currentState`, and the main session gets a notice that names the new `taskId` and the one it replaces (see [Released subagents](/subagents#released-subagents)).
 
 The following script reads where each stored subagent stands now and saves its current `taskId`:
 
