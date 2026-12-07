@@ -427,12 +427,11 @@ async function runtimeWithSavedArrival(arrival: Message, context: { hasUI: boole
 	};
 }
 
-test("resume does not replay a message a busy non-interactive recipient already refused (#3761)", async () => {
-	const runtime = await runtimeWithSavedArrival(message("refused"), { hasUI: false });
+test("a busy recipient without a UI shows a saved arrival at its next step instead of refusing it", async () => {
+	const runtime = await runtimeWithSavedArrival(message("busy-headless"), { hasUI: false });
 	try {
 		await runtime.handle();
-		assert.deepEqual(runtime.shown, [], "a busy non-interactive recipient refuses without showing the message");
-		assert.deepEqual(unconsumedIntercomInbox(runtime.branch), []);
+		assert.deepEqual(runtime.shown, ["busy-headless"], "the session reads the message instead of refusing it");
 	} finally {
 		await runtime.close();
 	}

@@ -119,7 +119,7 @@ import { retryStableDelivery } from "./stable-delivery-retry.js";
 import type { IntercomConnectReason, IntercomExtensionTestOverrides } from "./intercom-test-seams.js";
 import { INTERCOM_STARTUP_JOIN_EVENT, type IntercomStartupJoinRequest, startupJoinFromEnv } from "./startup-join.js";
 import { admitActiveSessionInbound } from "./active-session-admission.js";
-import { createInboundDeliveryFailureHandler } from "./inbound-delivery-failure.js";
+import { createInboundDeliveryFailureHandler, InboundAdmissionRefusal } from "./inbound-delivery-failure.js";
 import { DEFAULT_GROUP, explicitHomeGroup, normalizeGroups, resolveHomeGroup } from "./group.js";
 import { getIntercomDirPath } from "./broker/paths.js";
 import { type BrokerRouting, queryBrokerRouting } from "./broker/broker-routing.js";
@@ -776,7 +776,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     if (!isIdle) {
       // A main session that stays busy may never be idle: what has waited the bound goes in at its next step.
       const waited = pendingIdleMessages.takeQueuedBy(performance.now() - BUSY_SESSION_WAIT_BOUND_MS);
-      if (waited.length > 0) await deliverToBusySession(waited, ctx, generation);
+      if (waited.length > 0) await deliverToBusySession(waited, ctx, generation).catch(() => {});
       if (pendingIdleMessages.size > 0) scheduleInboundFlush(INBOUND_IDLE_RETRY_MS);
       return;
     }
@@ -805,7 +805,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
             Promise.resolve(),
           ),
       isCurrent: () => Boolean(getLiveContext(ctx, generation)),
-    }).catch(() => {});
+    });
   }
   /**
    * One sender's messages reach the session in the order they arrived: before a message from `from` is admitted at
@@ -899,7 +899,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
             return;
           }
           const liveContext = getLiveContext(runtimeContext, generation);
-          if (liveContext) await handleIncomingMessage(liveContext, from, bounded, channel, place);
+          if (liveContext) await handleIncomingMessage(liveContext, from, bounded, channel, place, receiver);
           else place.cancel();
         })
         .catch(() => {
@@ -1001,8 +1001,11 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     channel?: "supervisor",
     // The place this message took in the admission line when it arrived; one is taken now when absent.
     arrival?: AdmissionPlace,
+    // The client the message arrived on; a failure reply to its sender goes out on that client only.
+    receiver?: IntercomClient,
   ): void | Promise<void> {
     const messageGeneration = runtimeGeneration;
+    const receivingClient = receiver ?? client;
     const liveContext = getLiveContext(ctx, messageGeneration);
     if (!liveContext) {
       arrival?.cancel();
@@ -1010,7 +1013,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     }
     const place = arrival ?? inboundOrder.reserve();
     return place
-      .run(() => admitIncomingMessage(liveContext, from, message, channel, messageGeneration))
+      .run(() => admitIncomingMessage(liveContext, from, message, channel, messageGeneration, receivingClient))
       .then((admitted) => admitted.done);
   }
   /**
@@ -1024,6 +1027,8 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     message: Message,
     channel: "supervisor" | undefined,
     messageGeneration: number,
+    /** The client the message arrived on; a failure reply to its sender goes out on that client only. */
+    receivingClient: IntercomClient | null,
     /** #5999: admitted again after this subagent's first turn started, as the deferral below schedules it. */
     deferred = false,
   ): Promise<Admitted> {
@@ -1046,6 +1051,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
             { ...message, heldWhilePaused: undefined },
             channel,
             messageGeneration,
+            receivingClient,
             true,
           ),
         ),
@@ -1127,7 +1133,9 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
       reservation,
       tracker: replyTracker,
       replyContext,
+      receivingClient,
       currentClient: () => client,
+      isCurrent: () => Boolean(getLiveContext(liveContext, messageGeneration)),
       // Only a failure reply to the sender commits here; the message itself is never shown.
       commit: () => {
         void durableInbox.handledWithoutCard(message.id);
@@ -1167,7 +1175,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     try {
       const activeContext = getLiveContext(liveContext, messageGeneration);
       if (!activeContext) {
-        release(new Error("Intercom session retired before inbound delivery"));
+        release(new InboundAdmissionRefusal("Intercom session retired before inbound delivery"));
         return {};
       }
       // #4751: the reply to an ask starts a turn when idle and otherwise arrives after the current tool call.
@@ -1182,23 +1190,10 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
       // model-queue insertion then yield its waits, never the child execution.
       if (!activeContext.isIdle() && !activeContext.getAgentTaskHost?.().hasActiveTaskWaits) {
         if (!activeContext.hasUI) {
-          const activeClient = client;
-          if (!message.replyTo && activeClient?.isConnected()) {
-            try {
-              const refusal = "Message not accepted: recipient was busy in non-interactive mode. Its task was not interrupted.";
-              const result = await activeClient.send(from.id, {
-                text: refusal,
-                replyTo: message.id,
-                replyError: refusal,
-              });
-              if (result.delivered && getLiveContext(liveContext, messageGeneration)) {
-                replyTracker.markReplied(message.id);
-              }
-            } catch {
-              // Best-effort reply; keep the busy non-interactive session running either way.
-            }
-          }
-          await durableInbox.handledWithoutCard(message.id);
+          // A run without a UI ends when its prompts do, so it has no idle moment to wait for: the message is saved now
+          // and read at its next step, as one an interactive session kept waiting past the bound is (#7328).
+          await admitEarlierFromSender(from, messageGeneration);
+          await deliverToBusySession([entry], activeContext, messageGeneration);
           commit();
           return {};
         }

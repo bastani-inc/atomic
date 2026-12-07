@@ -323,11 +323,55 @@ test("a reply within the foreground budget is returned inline and never repeated
 	assert.equal(asker.cards(/quick answer/).length, 0);
 });
 
+test("a subagent's ask to its busy main session without a UI is read at the main's next step and can be answered", async () => {
+	const main = await started({ name: "main-headless", hasUI: false });
+	await main.busy();
+	const childName = "headless-main-child-1";
+	const child = await started({
+		name: childName,
+		subagentPolicy: {
+			intercom: {
+				orchestratorTarget: "main-headless",
+				runId: "headless-run",
+				agent: "worker",
+				index: 0,
+				sessionName: childName,
+			},
+		},
+	});
+
+	const asked = await child.call({
+		action: "ask",
+		to: "main-headless",
+		message: "which port?",
+		wait: { kind: "background" },
+	});
+	assert.equal(asked.isError, false, asked.content[0]?.text);
+	await questionArrives(main, "which port\\?");
+	const [card] = main.cards(/which port\?/);
+	// Saved while the main session works, and read at its next step.
+	assert.deepEqual(card?.options, {
+		triggerTurn: true,
+		persistWhenStreaming: true,
+		stageAdmissionKeys: [`intercom:${String(asked.details.askId)}`],
+	});
+	assert.equal(child.cards(/failed|busy in non-interactive mode/).length, 0, "the ask is not refused");
+
+	const replied = await main.call({ action: "reply", to: childName, message: "port 8080" });
+	assert.equal(replied.isError, false, replied.content[0]?.text);
+	await until(() => child.cards(/port 8080/).length > 0, "the subagent receives the answer");
+});
+
 test("a refused ask comes back as a failed-ask message (#4751)", async () => {
 	const asker = await started({ name: "asker-refused" });
-	// A busy non-interactive session refuses the question without interrupting its task.
-	const recipient = await started({ name: "recipient-refused", hasUI: false });
-	await recipient.busy();
+	// A subagent whose run no longer takes messages refuses the question.
+	await started({
+		name: "recipient-refused",
+		subagentPolicy: {
+			executionEnded: new AbortController().signal,
+			messageAdmission: { isOpen: () => false, run: (deliver: () => void) => deliver() },
+		},
+	});
 
 	const asked = await asker.call({
 		action: "ask",
@@ -342,7 +386,7 @@ test("a refused ask comes back as a failed-ask message (#4751)", async () => {
 	}, "the refusal arrives as a failed-ask message");
 	assert.ok(card?.content?.startsWith(`Your ask ${String(asked.details.askId)} to recipient-refused failed`));
 	assert.match(card?.content ?? "", /> can you look\?/);
-	assert.match(card?.content ?? "", /recipient was busy in non-interactive mode/);
+	assert.match(card?.content ?? "", /Subagent could not admit intercom ask: Subagent execution is terminal/);
 	assert.match((await asker.call({ action: "pending" })).content[0]?.text ?? "", /No unresolved/);
 });
 

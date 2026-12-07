@@ -148,6 +148,8 @@ class AgentSessionBase {
 	readonly _pendingInterruptDeliveries: number = 0;
 	protected _activeInterruptQueueHold: InterruptQueueHold | undefined = undefined;
 	protected _queuedMessagesPaused = false;
+	/** The session's host takes no more turns: its queue stays paused, and nothing resumes it. */
+	protected _queuedMessagesSealed = false;
 	protected _queuedMessagesPauseAbortBoundary: Promise<void> | undefined = undefined;
 	/**
 	 * Text of a queued steering/follow-up message the agent loop already admitted

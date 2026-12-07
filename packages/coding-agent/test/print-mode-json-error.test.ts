@@ -31,6 +31,7 @@ function createRuntimeHost(message: AssistantMessage) {
 	const session = {
 		sessionManager: { getHeader: () => undefined, getSessionId: () => "json-error" },
 		agent: { waitForIdle: async () => {} },
+		_sealQueuedMessages: vi.fn(),
 		state: { messages: [message] },
 		extensionRunner,
 		bindExtensions: vi.fn(async () => {}),
