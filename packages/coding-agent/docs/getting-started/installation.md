@@ -205,7 +205,7 @@ Installing with npm, pnpm, or Bun isn't recommended. If you installed Atomic thr
     </Tabs>
   </Step>
   <Step title="Verify the switch">
-    Open a new terminal and run `atomic --version`. Confirm that it prints the installed version number. Your settings and sessions in `~/.atomic/` stay in place.
+    Open a new terminal and confirm that `atomic` resolves to the native launcher (`command -v atomic` on macOS, Linux, and WSL prints `~/.local/bin/atomic`; `Get-Command atomic` in Windows PowerShell prints `%LOCALAPPDATA%\atomic\bin\atomic.cmd`). Then run `atomic --version` and confirm that it prints the installed version number. Your settings and sessions in `~/.atomic/` stay in place.
   </Step>
 </Steps>
 
@@ -329,8 +329,8 @@ Check these fixes if an install or update fails:
 - **Update can't confirm the new version:** Retry `atomic update`. If `atomic` no longer starts or fails again, rerun the [native installer](#release-archive).
 - **Install directory isn't writable:** Run `atomic update` as the operating-system account that owns the installation.
 - **Permission denied in `~/.atomic`:** If Atomic exits with "Atomic can't create", "can't open", or "can't write to" a path in `~/.atomic`, your account lacks write access (for example after running Atomic as root with `sudo -E` or `sudo env HOME=$HOME`).
-  - Run the `chmod` or `sudo chown -R` command printed in the error, then start Atomic again.
-  - Atomic doesn't print a command if `~/.atomic` is a symlink, a symlink inside it points outside `~/.atomic`, or another account owns your home folder; ask whoever manages that folder for access.
+  - Run the command printed in the error (for example `chmod` or `sudo chown -R` on macOS and Linux, or `icacls` in PowerShell on Windows), then start Atomic again.
+  - Atomic doesn't print a command if `~/.atomic` is a symlink, the failing path follows a symlink outside `~/.atomic`, or another account owns your home folder; ask whoever manages that folder for access.
   - On a read-only file system, set the environment variable named in the error to a folder on a writable file system.
 - **`atomic --version` still prints the old version after updating:** Check which binary your shell resolves (`command -v atomic` on macOS/Linux, or `Get-Command atomic` in PowerShell) and put the updated launcher directory earlier on `PATH`.
 - **Archive update unsupported:** If your current version doesn't support archive updates (including after downgrading to `0.10.18`) or you unpacked an archive manually, rerun the [native installer](#release-archive). If another package manager installed Atomic, update through that tool or [configure a custom update command](/reference/cli#custom-update-command).

@@ -130,7 +130,7 @@ Check these common causes if sign-in fails or models don't appear:
 
 - **`/model` shows no models:** Confirm you finished `/login` or exported the provider's environment variable in the same shell. Run `atomic auth check --provider PROVIDER_ID` to see whether Atomic detects the credential and why it isn't ready.
 - **Browser callback fails over SSH or remote host:** Pass `--no-browser` to `atomic auth login PROVIDER_ID`, or paste the browser's final redirect URL into the `/login` prompt.
-- **Provider still appears signed in after `/logout`:** Check your shell environment variables (`env | grep _API_KEY`) and `~/.atomic/agent/models.json`. `/logout` removes only saved entries in `auth.json`.
+- **Provider still appears signed in after `/logout`:** Check whether the provider's API-key environment variable is set in your shell without printing its value (for example `test -n "$ANTHROPIC_API_KEY" && echo set` on macOS and Linux, or `Test-Path Env:ANTHROPIC_API_KEY` in Windows PowerShell) and check `~/.atomic/agent/models.json`. `/logout` removes only saved entries in `auth.json`.
 
 ## Next steps
 
