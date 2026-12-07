@@ -59,6 +59,7 @@ import {
 	validateImageManifestV3,
 	validateImageManifestV4,
 } from "./capture.js";
+import { bindIdleReferenceAfterWake, bindStackParentBeforeMount } from "./checkpoint-clone.js";
 import { sha256FileStreaming } from "./compression.js";
 import {
 	assertExpectedGeneration,
@@ -2061,6 +2062,22 @@ async function restoreSnapshotAttempt(
 				installedStamp: await markImageClean(targetImagePath),
 			};
 			await writeRestoreMarker(stateDir, installedMarker);
+			// The installed image is exactly the head's until the mount writes into it: keep a copy of it as the image the
+			// next save's layer is diffed against (see checkpoint-clone.ts). A rollback has no head for it until it publishes.
+			const linuxCheckpoints = usesBuiltInMount && process.platform === "linux";
+			if (linuxCheckpoints && !isOlderThanHead) {
+				await bindStackParentBeforeMount({
+					stateDir,
+					imagePath: targetImagePath,
+					head: {
+						chain,
+						generation: headState.head.generation,
+						snapshotId: headState.head.snapshotId,
+						manifestSha256: headState.head.manifestSha256,
+					},
+					signal: options.signal,
+				});
+			}
 
 			let finalSnapshotId = headState.head.snapshotId;
 			let finalManifestSha256 = headState.head.manifestSha256;
@@ -2353,6 +2370,23 @@ async function restoreSnapshotAttempt(
 				updatedAt: isOlderThanHead ? restoreTimeIso : manifestToApply.createdAt,
 			});
 			await registerMountBinding(config.imageDir, mountPoint, worktreeId, config);
+			// A copy of the mounted image, to tell whether anything was written since (what the mount wrote included).
+			if (linuxCheckpoints) {
+				await bindIdleReferenceAfterWake({
+					stateDir,
+					imagePath: targetImagePath,
+					mountPoint,
+					format: localFormat,
+					head: {
+						chain,
+						generation: finalGeneration,
+						snapshotId: finalSnapshotId,
+						manifestSha256: finalManifestSha256,
+					},
+					controller,
+					signal: options.signal,
+				});
+			}
 			// The previous image is deleted only once the chain marker durably records the restored one, and only while
 			// its name still holds the file moved aside; otherwise restore.json keeps naming it, so the next open reports it.
 			let backupKept = false;

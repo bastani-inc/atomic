@@ -235,6 +235,38 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		assert.equal(manifestLayers(await manifestOf(t.store, next.snapshotId)).length, 3);
 	}, 120_000);
 
+	test("each wake, write and save cycle adds one layer, and a save right after a wake makes no generation", async () => {
+		const t = await setUp("atomic-stack-wake-xfs-");
+		const first = t.mount("wt-0");
+		await t.init(first, "wake");
+		// Mounting a woken image rewrites about 2 MB of XFS log, which the next save's layer carries: a file that
+		// stays keeps one diff against the base large enough that five wakes don't start the stack over.
+		writeFileSync(join(first, "keep.bin"), Buffer.alloc(16 * 1024 * 1024, 0x30));
+		writeFileSync(join(first, "cycle-0.txt"), "0\n");
+		const ids = [(await t.a.save(first, "wake", "release")).snapshotId];
+		for (let cycle = 1; cycle <= 5; cycle += 1) {
+			const wt = t.mount(`wt-${cycle}`);
+			const woke = await restoreSnapshot({ cwd: wt, chain: "wake", ...t.a.common });
+			assert.equal(woke.status, "restored", JSON.stringify(woke));
+			assert.equal(readFileSync(join(wt, `cycle-${cycle - 1}.txt`), "utf8"), `${cycle - 1}\n`);
+			const idle = await t.a.save(wt, "wake");
+			assert.equal(idle.unchanged, true, `the save right after wake ${cycle} is unchanged`);
+			assert.equal(idle.snapshotId, ids.at(-1));
+			writeFileSync(join(wt, `cycle-${cycle}.txt`), `${cycle}\n`);
+			const saved = await t.a.save(wt, "wake", "release");
+			ids.push(saved.snapshotId);
+			const layers = manifestLayers(await manifestOf(t.store, saved.snapshotId));
+			assert.equal(layers.length, cycle + 1, `cycle ${cycle} adds one layer`);
+		}
+		await assertGenerationsRebuild(t.store, ids, t.prepared.localBasePath, join(t.root, "rebuilt"));
+		const last = t.mount("wt-last");
+		const woke = await restoreSnapshot({ cwd: last, chain: "wake", ...t.a.common });
+		assert.equal(woke.status, "restored", JSON.stringify(woke));
+		for (let cycle = 0; cycle <= 5; cycle += 1) {
+			assert.equal(readFileSync(join(last, `cycle-${cycle}.txt`), "utf8"), `${cycle}\n`);
+		}
+	}, 300_000);
+
 	test("a kept copy bound to another snapshot of the head's generation is never stacked on", async () => {
 		const t = await setUp("atomic-stack-sid-xfs-");
 		const wt = t.mount("wt");
