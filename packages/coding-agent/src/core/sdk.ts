@@ -800,7 +800,8 @@ async function constructAgentSession(
 	const isPreparePayloadReadonly = (): boolean =>
 		!hasUntrustedContextTransform &&
 		!extensionRunnerRef.current?.hasHandlers("before_provider_request") &&
-		!extensionRunnerRef.current?.hasHandlers("context");
+		!extensionRunnerRef.current?.hasHandlers("context") &&
+		!extensionRunnerRef.current?.hasHandlers("context_with_system");
 	const onPayload: NonNullable<ModelRuntimeSimpleStreamOptions["onPayload"]> = (payload, model) =>
 		preparePayload(payload, model);
 	(onPayload as unknown as Record<symbol, () => boolean>)[READONLY_PAYLOAD_HOOK] = isPreparePayloadReadonly;

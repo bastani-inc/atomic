@@ -787,6 +787,35 @@ describe("provider conversion cache read-only payload hook predicate in createAg
 			withContextExt.session.dispose();
 		}
 
+		const contextWithSystemExtResult = await createTestExtensionsResult(
+			[
+				(api) => {
+					api.on("context_with_system", (event) => ({ messages: event.messages }));
+				},
+			],
+			cwd,
+		);
+		const withContextWithSystemExt = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			sessionManager: SessionManager.inMemory(cwd),
+			settingsManager: SettingsManager.inMemory(),
+			authStorage: AuthStorage.inMemory(),
+			resourceLoader: createTestResourceLoader({ extensionsResult: contextWithSystemExtResult }),
+			builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
+			noTools: "builtin",
+		});
+		try {
+			const hook = withContextWithSystemExt.session.agent.onPayload as unknown as Record<
+				symbol,
+				(() => boolean) | undefined
+			>;
+			expect(typeof hook?.[readonlyKey]).toBe("function");
+			expect(hook[readonlyKey]!()).toBe(false);
+		} finally {
+			withContextWithSystemExt.session.dispose();
+		}
+
 		const withCustomTransform = await createAgentSession({
 			cwd,
 			agentDir: cwd,
