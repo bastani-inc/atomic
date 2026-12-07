@@ -185,26 +185,34 @@ export function withChatGptCodexTransportRouting<TOptions extends StreamOptions>
 	const onPayload = options.onPayload;
 	const tier = usesFirstPartyCodexRouting(model) ? getModelFastRoute(model)?.serviceTier : undefined;
 	const routedModel = resolveUpstreamModelId(model);
+	const wrappedOnPayload: NonNullable<StreamOptions["onPayload"]> = async (payload, requestModel) => {
+		const replacement = await onPayload?.(payload, requestModel);
+		const finalPayload = replacement === undefined ? payload : replacement;
+		deleteHeader(headers, CODEX_FAST_ROUTE_HEADER);
+		clearCodexFastRouteRequestMarker(headers);
+		if (tier) {
+			setHeader(headers, CODEX_FAST_ROUTE_HEADER, `model=${routedModel};tier=${tier}`);
+		} else {
+			for (const [name, value] of Object.entries(headers)) {
+				if (name.toLowerCase() === "originator" && value === CODEX_FAST_ROUTE_ORIGINATOR) delete headers[name];
+			}
+		}
+		markCodexFastRouteRequest(headers, tier !== undefined);
+		updateCodexWebSocketRoutingState(model, routedModel, options, tier, closeWebSocketSessions);
+		return finalPayload;
+	};
+	const readonlyKey = Symbol.for("atomic.ai.readonly-payload-hook@1");
+	if (onPayload !== undefined) {
+		const innerPredicate = (onPayload as unknown as Record<symbol, unknown>)[readonlyKey];
+		if (typeof innerPredicate === "function") {
+			(wrappedOnPayload as unknown as Record<symbol, unknown>)[readonlyKey] = innerPredicate;
+		}
+	}
 	return {
 		...options,
 		headers,
 		fetch: wrapCodexFastRouteFetch(options.fetch ?? globalThis.fetch),
-		onPayload: async (payload, requestModel) => {
-			const replacement = await onPayload?.(payload, requestModel);
-			const finalPayload = replacement === undefined ? payload : replacement;
-			deleteHeader(headers, CODEX_FAST_ROUTE_HEADER);
-			clearCodexFastRouteRequestMarker(headers);
-			if (tier) {
-				setHeader(headers, CODEX_FAST_ROUTE_HEADER, `model=${routedModel};tier=${tier}`);
-			} else {
-				for (const [name, value] of Object.entries(headers)) {
-					if (name.toLowerCase() === "originator" && value === CODEX_FAST_ROUTE_ORIGINATOR) delete headers[name];
-				}
-			}
-			markCodexFastRouteRequest(headers, tier !== undefined);
-			updateCodexWebSocketRoutingState(model, routedModel, options, tier, closeWebSocketSessions);
-			return finalPayload;
-		},
+		onPayload: wrappedOnPayload,
 	} as TOptions;
 }
 

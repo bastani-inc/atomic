@@ -2,6 +2,7 @@ import type * as NodeZlib from "node:zlib";
 import { type LongTimeout, setLongTimeout } from "@bastani/atomic-timers";
 import type { Tool as OpenAITool, ResponseInput, ResponseStreamEvent } from "openai/resources/responses/responses.js";
 
+import { isReadonlyPayloadHook, markUseConversionCache, splitLeadingSystemRun } from "../internal/conversion-cache.ts";
 import { clampThinkingLevel } from "../models.ts";
 import { registerSessionResourceCleanup } from "../session-resources.ts";
 import type {
@@ -57,6 +58,8 @@ import {
 	transportFetch,
 } from "../utils/tls-certificate.ts";
 import {
+	getCurrentSystemMessage,
+	getCurrentTools,
 	getDeclaredTools,
 	getInitialSystemMessage,
 	normalizeContext,
@@ -239,7 +242,6 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 	options?: OpenAICodexResponsesOptions,
 ): AssistantMessageEventStream => {
 	const stream = new AssistantMessageEventStream();
-	const normalizedContext = resolveRequestTranscript(context, model.compat?.supportsMidConvoSystemMessages);
 
 	(async () => {
 		const output: AssistantMessage = {
@@ -275,19 +277,18 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 			}
 
 			const accountId = extractAccountId(apiKey);
-			const grammarToolInputProperties = createGrammarToolInputProperties(
-				getDeclaredTools(normalizedContext.messages),
-				model.compat?.supportsOpenAIGrammarTools ?? false,
-			);
+			const grammarToolInputProperties =
+				model.compat?.supportsOpenAIGrammarTools === true
+					? createGrammarToolInputProperties(
+							model.compat?.supportsMidConvoSystemMessages
+								? getDeclaredTools(context.messages)
+								: getCurrentTools(context.messages),
+							true,
+						)
+					: new Map<string, string>();
 			const cacheSessionId = options?.cacheRetention === "none" ? undefined : options?.sessionId;
 			const codexSessionId = clampOpenAIPromptCacheKey(cacheSessionId);
-			let body = buildRequestBody(
-				model,
-				normalizedContext,
-				reasoningOptions,
-				codexSessionId,
-				grammarToolInputProperties,
-			);
+			let body = buildRequestBody(model, context, reasoningOptions, codexSessionId, grammarToolInputProperties);
 			const nextBody = await options?.onPayload?.(body, model);
 			if (nextBody !== undefined) {
 				body = nextBody as RequestBody;
@@ -648,16 +649,30 @@ function buildRequestBody(
 			supportsToolSearch,
 		}),
 	);
-	const messages = convertResponsesMessages(model, context, CODEX_TOOL_CALL_PROVIDERS, {
+	const supportsMidConvo = model.compat?.supportsMidConvoSystemMessages ?? false;
+	const convertOptions = {
 		includeSystemPrompt: false,
 		grammarToolInputProperties,
-		supportsMidConvoSystemMessages: model.compat?.supportsMidConvoSystemMessages ?? false,
+		supportsMidConvoSystemMessages: supportsMidConvo,
 		supportsAdditionalTools,
 		supportsToolSearch,
 		toolOptions: { supportsStrictMode, supportsOpenAIGrammarTools },
-	});
+	};
+	const messages = convertResponsesMessages(
+		model,
+		context,
+		CODEX_TOOL_CALL_PROVIDERS,
+		isReadonlyPayloadHook(options?.onPayload) ? markUseConversionCache(convertOptions) : convertOptions,
+	);
 
-	const initialSystemMessage = getInitialSystemMessage(context.messages);
+	const split = splitLeadingSystemRun(context.messages, supportsMidConvo);
+	const initialSystemMessage = split
+		? supportsMidConvo
+			? getInitialSystemMessage(context.messages)
+			: split.cut > 0
+				? getCurrentSystemMessage(context.messages.slice(0, split.cut))
+				: undefined
+		: getInitialSystemMessage(resolveRequestTranscript(context, supportsMidConvo).messages);
 	const instructions = initialSystemMessage ? getSystemMessageText(initialSystemMessage) : "";
 	const body: RequestBody = {
 		// A fast variant keeps its canonical `-fast` id on the model object — that is the identity the

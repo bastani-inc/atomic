@@ -1,3 +1,4 @@
+import { preserveReadonlyPayloadHook } from "../internal/conversion-cache.ts";
 import type { StreamOptions } from "../types.ts";
 import { ProviderWaitTimeoutError, withProviderTimeout } from "./provider-waits/timeout.ts";
 import { StreamDeadlineError, type StreamDeadlineHandle } from "./stream-deadline.ts";
@@ -30,9 +31,10 @@ export function withBoundedProviderHooks<T extends StreamOptions | undefined>(
 				throw error;
 			}
 		});
+	const guardedPayload = guard("onPayload", options.onPayload, options.timeoutMs);
 	return {
 		...options,
-		onPayload: guard("onPayload", options.onPayload, options.timeoutMs),
+		onPayload: guardedPayload ? preserveReadonlyPayloadHook(guardedPayload, options.onPayload) : undefined,
 		onResponse: guard("onResponse", options.onResponse, options.timeoutMs),
 		onProviderStreamEvent: guard(
 			"onProviderStreamEvent",
