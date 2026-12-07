@@ -1,7 +1,7 @@
 import type { Stats } from "node:fs";
-import { realpath, stat } from "node:fs/promises";
+import { lstat, realpath, stat } from "node:fs/promises";
 import { userInfo } from "node:os";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ENV_AGENT_DIR, ENV_SESSION_DIR, getAgentDir, getEnvValue, getUserConfigDirs } from "../config.js";
 
 /** The operating system errors that mean Atomic may not write where it keeps its state. */
@@ -45,7 +45,8 @@ interface Refusal {
 
 /**
  * The first refusal of a file or folder in `error`'s cause chain: an OS error that names its path, or a native
- * module's OS error under a storage error that names its file (the `location` the session store reports).
+ * module's OS error under a storage error that names its file (the `location` the session store reports). The native
+ * error is read only from a cause below that storage error, whose own message spells out the file name.
  */
 function refusalOf(error: unknown): Refusal | undefined {
 	let location: string | undefined;
@@ -55,12 +56,15 @@ function refusalOf(error: unknown): Refusal | undefined {
 		if (typeof code === "string" && Object.hasOwn(REFUSALS, code) && typeof path === "string") {
 			return { code, path, syscall: typeof syscall === "string" ? syscall : undefined };
 		}
+		if (location !== undefined) {
+			// The OS error ends the native message; a file name that happens to contain one isn't it.
+			const number = /\(os error (\d+)\)$/.exec(current.message.replaceAll(location, "").trimEnd())?.[1];
+			if (number !== undefined && Object.hasOwn(NATIVE_REFUSALS, number)) {
+				return { code: NATIVE_REFUSALS[number], path: location, syscall: undefined };
+			}
+		}
 		const where = (current as { location?: unknown }).location;
 		if (location === undefined && typeof where === "string" && isAbsolute(where)) location = where;
-		const number = /\(os error (\d+)\)/.exec(current.message)?.[1];
-		if (location !== undefined && number !== undefined && Object.hasOwn(NATIVE_REFUSALS, number)) {
-			return { code: NATIVE_REFUSALS[number], path: location, syscall: undefined };
-		}
 		current = current.cause;
 	}
 	return undefined;
@@ -74,7 +78,7 @@ interface StateRoot {
 	readonly chosenBy: string;
 }
 
-/** Atomic's state folders, the most specific first: the session and agent folders variables set, then `~/.atomic`. */
+/** Atomic's state folders: the session and agent folders when variables set them, and `~/.atomic` (and `~/.pi`). */
 function stateRoots(): StateRoot[] {
 	const sessionDir = getEnvValue(ENV_SESSION_DIR);
 	return [
@@ -90,13 +94,17 @@ function within(root: string, path: string): boolean {
 	return rest === "" || (rest !== ".." && !rest.startsWith(`..${sep}`) && !isAbsolute(rest));
 }
 
-/** `path` itself when it exists, else the nearest folder above it that does, with what `stat` says of it. */
+/**
+ * `path` itself when it exists, else the nearest folder above it that does, with what `stat` says of it. A link whose
+ * target can't be reached is where the refusal is, with nothing known of what it leads to.
+ */
 async function refusingEntry(path: string): Promise<{ readonly path: string; readonly stats: Stats | undefined }> {
 	let current = path;
 	for (;;) {
 		try {
 			return { path: current, stats: await stat(current) };
 		} catch {
+			if ((await isLink(current)) === true) return { path: current, stats: undefined };
 			const parent = dirname(current);
 			if (parent === current) return { path: current, stats: undefined };
 			current = parent;
@@ -104,13 +112,52 @@ async function refusingEntry(path: string): Promise<{ readonly path: string; rea
 	}
 }
 
-/** Where `path` really is, with every link on the way followed, or `path` itself when that can't be found. */
-async function realLocation(path: string): Promise<string> {
+/** Where `path` really is, with every link on the way followed, or undefined when that can't be found. */
+async function realLocation(path: string): Promise<string | undefined> {
 	try {
 		return await realpath(path);
 	} catch {
-		return path;
+		return undefined;
 	}
+}
+
+/** Whether `path` is itself a link, or undefined when there's nothing there. */
+async function isLink(path: string): Promise<boolean | undefined> {
+	try {
+		return (await lstat(path)).isSymbolicLink();
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Where a state folder really is, when commands may change what is in it: it exists and isn't itself a link, so its
+ * real location is a folder of that name in the real location of the folder above it.
+ */
+async function realStateFolder(root: StateRoot): Promise<string | undefined> {
+	if ((await isLink(root.path)) !== false) return undefined;
+	const real = await realLocation(root.path);
+	const parent = await realLocation(dirname(root.path));
+	// `path.relative` compares without letter case on Windows.
+	return real !== undefined && parent !== undefined && relative(join(parent, basename(root.path)), real) === ""
+		? real
+		: undefined;
+}
+
+/** The variables that may have chosen a path in all of `roots`, once each. */
+function choosers(roots: readonly StateRoot[]): string[] {
+	return [...new Set(roots.map((root) => root.chosenBy))];
+}
+
+/**
+ * "set A to …" when one variable chose the folders that hold the path. When folders several variables choose hold it,
+ * the path alone doesn't say which chose it, so none is named as the one to change.
+ */
+function moveAdvice(roots: readonly StateRoot[], where: string): string {
+	const names = choosers(roots);
+	return names.length === 1
+		? `set ${names[0]} to ${where}`
+		: `set ${names.join(" or ")}, whichever chose this path, to ${where}; it is inside a folder each of them chooses`;
 }
 
 function posixQuote(text: string): string {
@@ -137,44 +184,58 @@ function grantCommand(entry: string, stats: Stats | undefined): string {
  * unwritable `~/.atomic`), or undefined for any other failure, including a refusal elsewhere: what Atomic couldn't do,
  * why, and how to fix it.
  *
- * A command is offered only for where the refusal really is, every link followed: an entry inside the state folder, or
- * the account's own folder the state folder would be made in. Taking back what another account owns, often root after
- * Atomic ran as root with your HOME kept, is offered only for `~/.atomic`, the folder Atomic makes itself.
+ * A command is offered only for where the refusal really is, every link followed, and only through a state folder that
+ * isn't itself a link: an entry the account owns inside it, or the account's own folder a missing state folder would
+ * be made in. Taking back what another account owns, often root after Atomic ran as root with your HOME kept, is
+ * offered only for `~/.atomic` itself, in a home folder the account owns. A path no command may change gets who to ask.
  */
 export async function stateFolderRefusalMessage(error: unknown): Promise<string | undefined> {
 	const refusal = refusalOf(error);
 	if (!refusal) return undefined;
 	const path = resolve(refusal.path);
-	const root = stateRoots().find((candidate) => within(candidate.path, path));
-	if (root === undefined) return undefined;
+	const roots = stateRoots().filter((candidate) => within(candidate.path, path));
+	if (roots.length === 0) return undefined;
 	const action =
 		refusal.syscall === "mkdir" ? "create" : refusal.syscall && WRITES.has(refusal.syscall) ? "write to" : "open";
 	const first = `Error: Atomic can't ${action} ${refusal.path}: ${REFUSALS[refusal.code]}`;
 	if (refusal.code === "EROFS") {
-		return `${first}.\nTo fix it, set ${root.chosenBy} to a folder on a writable file system.`;
+		return `${first}.\nTo fix it, ${moveAdvice(roots, "a folder on a writable file system")}.`;
 	}
 	const entry = await refusingEntry(path);
 	const real = await realLocation(entry.path);
-	const realRoot = await realLocation(root.path);
+	const where = entry.path === path ? "" : `, because your account can't write in ${real ?? entry.path}`;
 	const yours = process.platform === "win32" || entry.stats?.uid === process.getuid?.();
-	let fix: string;
-	if (within(realRoot, real) && yours) {
-		fix = grantCommand(real, entry.stats);
-	} else if (within(realRoot, real) && root.chosenBy === HOME_VARIABLE) {
-		fix = `run: sudo chown -R "$(id -un)" ${posixQuote(realRoot)}`;
-	} else if (
-		process.platform !== "win32" &&
-		yours &&
-		entry.path === dirname(root.path) &&
-		real === (await realLocation(dirname(root.path)))
-	) {
-		// The state folder doesn't exist yet and the account's own folder above it refuses it: change only that folder.
-		fix = grantCommand(real, entry.stats);
-	} else {
-		const instead =
-			root.chosenBy === HOME_VARIABLE ? "" : `, or set ${root.chosenBy} to a folder your account can write`;
-		fix = `ask whoever manages ${real} to let your account write there${instead}.`;
+	return `${first}${where}.\nTo fix it, ${await fixFor(roots, entry, real, yours)}`;
+}
+
+async function fixFor(
+	roots: readonly StateRoot[],
+	entry: { readonly path: string; readonly stats: Stats | undefined },
+	real: string | undefined,
+	yours: boolean,
+): Promise<string> {
+	for (const root of roots) {
+		const folder = await realStateFolder(root);
+		if (real === undefined || folder === undefined || !within(folder, real)) continue;
+		if (yours) return grantCommand(real, entry.stats);
+		const home = dirname(root.path);
+		if (root.chosenBy === HOME_VARIABLE && (await stat(home).catch(() => undefined))?.uid === process.getuid?.()) {
+			return `run: sudo chown -R "$(id -un)" ${posixQuote(folder)}`;
+		}
 	}
-	const where = entry.path === path ? "" : `, because your account can't write in ${real}`;
-	return `${first}${where}.\nTo fix it, ${fix}`;
+	for (const root of roots) {
+		// The state folder doesn't exist yet and the account's own folder above it refuses it: change only that folder.
+		const missing = (await isLink(root.path)) === undefined;
+		const parent = await realLocation(dirname(root.path));
+		const own = process.platform !== "win32" && yours && missing;
+		if (own && parent !== undefined && real === parent && entry.path === dirname(root.path)) {
+			return grantCommand(parent, entry.stats);
+		}
+	}
+	const named = choosers(roots).filter((name) => name !== HOME_VARIABLE);
+	const instead =
+		named.length === 1 && choosers(roots).length === 1
+			? `, or set ${named[0]} to a folder your account can write`
+			: "";
+	return `ask whoever manages ${real ?? entry.path} to let your account write there${instead}.`;
 }

@@ -140,6 +140,20 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 			accessSync(journal, constants.R_OK | constants.W_OK);
 		});
 
+		it("doesn't take an OS error spelled in the session store's file name for the driver's error", async () => {
+			chmodSync(atomicHome, 0o755);
+			const journal = join(atomicHome, "workflows", "main (os error 13).sqlite");
+			const driver = Object.assign(new Error("database disk image is malformed"), { code: "SQLITE_CORRUPT" });
+			const storage = Object.assign(
+				new Error(`Storage unavailable: node-sqlite at ${journal}: database disk image is malformed`, {
+					cause: driver,
+				}),
+				{ name: "StorageUnavailableError", adapter: "node-sqlite", location: journal },
+			);
+
+			await assert.rejects(startupFailure(storage), storage);
+		});
+
 		it("offers no command for a folder a link in the state folder leads out to", async () => {
 			chmodSync(atomicHome, 0o755);
 			const outside = mkdtempSync(join(tmpdir(), "atomic outside "));
@@ -158,6 +172,59 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 			} finally {
 				chmodSync(outside, 0o755);
 				rmSync(outside, { recursive: true, force: true });
+			}
+		});
+	},
+);
+
+describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+	"a startup whose state folder is itself a link",
+	() => {
+		let home: string;
+		let atomicHome: string;
+
+		beforeEach(() => {
+			home = mkdtempSync(join(tmpdir(), "atomic home it's "));
+			vi.stubEnv("HOME", home);
+			atomicHome = join(home, ".atomic");
+		});
+
+		afterEach(() => {
+			vi.unstubAllEnvs();
+			rmSync(home, { recursive: true, force: true });
+		});
+
+		it("offers no command for the folder another account owns that the link leads to", async () => {
+			// root owns /etc on Linux and macOS.
+			symlinkSync("/etc", atomicHome);
+			const refusal = mkdirFailure(join(atomicHome, "agent"));
+			assert.equal(refusal?.code, "EACCES");
+
+			const { printed, code } = await startupFailure(refusal);
+
+			assert.equal(code, 1);
+			const text = printed.join("\n");
+			assert.doesNotMatch(text, /\brun\b/, text);
+			assert.ok(text.includes(`ask whoever manages ${realpathSync("/etc")}`), text);
+		});
+
+		it("offers no command when where the link leads can't be resolved", async () => {
+			const locked = join(home, "locked");
+			mkdirSync(locked);
+			symlinkSync(join(locked, "state"), atomicHome);
+			chmodSync(locked, 0o000);
+			try {
+				const refusal = mkdirFailure(join(atomicHome, "agent"));
+				assert.equal(refusal?.code, "EACCES");
+
+				const { printed, code } = await startupFailure(refusal);
+
+				assert.equal(code, 1);
+				const text = printed.join("\n");
+				assert.doesNotMatch(text, /\brun\b/, text);
+				assert.ok(text.includes(`ask whoever manages ${atomicHome}`), text);
+			} finally {
+				chmodSync(locked, 0o755);
 			}
 		});
 	},
@@ -228,6 +295,29 @@ describe("a startup on a read-only file system", () => {
 		assert.ok(
 			printed.join("\n").includes("To fix it, set ATOMIC_CODING_AGENT_DIR to a folder on a writable file system."),
 			printed.join("\n"),
+		);
+	});
+
+	it("names no one variable when the folders of two hold the refused path", async () => {
+		const sessionDir = join(tmpdir(), "read-only volume");
+		const agentDir = join(sessionDir, "agent");
+		vi.stubEnv("ATOMIC_CODING_AGENT_SESSION_DIR", sessionDir);
+		vi.stubEnv("ATOMIC_CODING_AGENT_DIR", agentDir);
+		const settings = join(agentDir, "settings.json");
+		const refusal = Object.assign(new Error(`EROFS: read-only file system, open '${settings}'`), {
+			code: "EROFS",
+			syscall: "open",
+			path: settings,
+		});
+
+		const { printed, code } = await startupFailure(refusal);
+
+		assert.equal(code, 1);
+		const text = printed.join("\n");
+		assert.doesNotMatch(text, /set ATOMIC_CODING_AGENT_(SESSION_)?DIR to/, text);
+		assert.ok(
+			text.includes("ATOMIC_CODING_AGENT_SESSION_DIR or ATOMIC_CODING_AGENT_DIR, whichever chose this path"),
+			text,
 		);
 	});
 });
