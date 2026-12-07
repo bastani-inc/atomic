@@ -208,7 +208,11 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 	/** How the session sees what is mounted: a controller that reports the image mounted at a folder, or one with no way to check. */
 	type Mounts = "controller" | "controller-without-check" | "atomic-own";
 
-	async function handlerFor(cwd: string, mounts: Mounts = "controller", withGitWatching = true) {
+	async function handlerFor(
+		cwd: string,
+		mounts: Mounts = "controller",
+		options: { readonly duringAddedShutdown?: () => Promise<void>; readonly withGitWatching?: boolean } = {},
+	) {
 		const imageDir = tempDir("atomic-engine-folder-images-");
 		const agentDir = tempDir("atomic-engine-folder-agent-");
 		const mountController: SnapshotMountController = {
@@ -236,9 +240,10 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 				},
 			},
 			(atomic) => {
-				atomic.on("session_shutdown", () => {
+				atomic.on("session_shutdown", async () => {
 					hooks.push("added");
 					addedRanIn.push(process.cwd());
+					await options.duringAddedShutdown?.();
 				});
 			},
 		];
@@ -291,7 +296,7 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 			getSession: () => session,
 			rebindSession: async () => {},
 			output: () => {},
-			...(withGitWatching
+			...((options.withGitWatching ?? true)
 				? { gitWatching: { pause: () => watching.push("pause"), resume: () => watching.push("resume") } }
 				: {}),
 		});
@@ -444,6 +449,29 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 		},
 	);
 
+	test("once a quit has started, the engine takes no more snapshot commands, so none detaches the worktree under its shutdown hooks", async () => {
+		state.engine = true;
+		const { folder, inside } = worktree();
+		const sent: { handle?: (command: never) => Promise<unknown>; answer?: unknown } = {};
+		const { handle, hooks, quit, imagePath } = await handlerFor(folder, "controller", {
+			duringAddedShutdown: async () => {
+				sent.answer = await sent.handle?.({ id: "s", type: "save_snapshot" } as never);
+			},
+		});
+		sent.handle = handle as never;
+		state.marker = { imagePath, chain: "c" };
+		state.mountedImage = imagePath;
+		process.chdir(inside);
+		assert.deepEqual(dataOf(await handle({ id: "l", type: "leave_worktree_folder" })), { left: true });
+
+		await quit();
+
+		assert.deepEqual([...hooks].sort(), ["added", "own"]);
+		const answer = sent.answer as { readonly success?: boolean; readonly error?: string } | undefined;
+		assert.equal(answer?.success, false, JSON.stringify(answer));
+		assert.match(String(answer?.error), /quitting/u);
+	});
+
 	test('an engine whose "come back" request never arrives gets back into the worktree itself before the hooks run', async () => {
 		state.engine = true;
 		for (const after of ["mounted again", "not mounted", "mounted, but its folder is gone"] as const) {
@@ -542,7 +570,7 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 	test("an engine with no git watching to stop still steps out of the worktree and back", async () => {
 		state.engine = true;
 		const { parent, folder, inside } = worktree();
-		const { handle, imagePath } = await handlerFor(folder, "controller", false);
+		const { handle, imagePath } = await handlerFor(folder, "controller", { withGitWatching: false });
 		state.marker = { imagePath, chain: "c" };
 		state.mountedImage = imagePath;
 		process.chdir(inside);

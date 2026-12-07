@@ -807,6 +807,91 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 		}
 	});
 
+	test("an RPC release save stops git watching and leaves it stopped, as it leaves the worktree detached, whatever the controller", async (context) => {
+		for (const options of [{ noMountQuery: true }, { checkpoint: true }] as const) {
+			const mock = fakeMounts(options);
+			const { cwd, edit, quickCopy, root, snapshots, agentDir } = await worktree(mock.controller);
+			if (quickCopy && !("checkpoint" in options)) context.skip();
+			const { handler, dispose } = await rpcSession({ root, cwd, agentDir, snapshots, calls: mock.calls });
+			try {
+				edit(8192, 0xf6);
+				const before = mock.calls.length;
+
+				const released = await handler({ id: "r", type: "save_snapshot", reason: "release" } as never);
+
+				const calls = mock.calls.slice(before);
+				assert.ok(released?.success, JSON.stringify(released));
+				assert.equal(mock.mounted.has(cwd), false, JSON.stringify(options));
+				assert.equal(calls[0], "pause git", JSON.stringify({ options, calls }));
+				assert.equal(calls.at(-1), "unmount", JSON.stringify({ options, calls }));
+				assert.ok(!calls.includes("resume git"), JSON.stringify({ options, calls }));
+			} finally {
+				await dispose();
+			}
+		}
+	});
+
+	test("an RPC fork with newChain false, which restores into the session's folder, runs with git watching stopped", async (context) => {
+		const mock = fakeMounts();
+		const { cwd, edit, quickCopy, root, snapshots, agentDir } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		const { handler, dispose } = await rpcSession({ root, cwd, agentDir, snapshots, calls: mock.calls });
+		try {
+			edit(8192, 0xf7);
+			assert.ok((await handler({ id: "s", type: "save_snapshot" } as never))?.success);
+			// Without newChain a fork only copies a stored generation: nothing in the folder changes.
+			let before = mock.calls.length;
+			await handler({ id: "c", type: "fork_snapshot", chain: "doc-stored" } as never);
+			assert.deepEqual(mock.calls.slice(before), []);
+			before = mock.calls.length;
+
+			// The fork's restore refuses here, over a worktree on another chain; it is still one that may detach it.
+			await handler({ id: "f", type: "fork_snapshot", newChain: false, chain: "doc-copy" } as never);
+
+			const calls = mock.calls.slice(before);
+			assert.equal(calls[0], "pause git", JSON.stringify(calls));
+			assert.equal(calls.at(-1), "resume git", JSON.stringify(calls));
+		} finally {
+			await dispose();
+		}
+	});
+
+	test("a check that the worktree is mounted again that never gets an answer doesn't hold up the next one", async (context) => {
+		const mock = fakeMounts();
+		const { cwd, edit, quickCopy, root, snapshots, agentDir } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		const { handler, dispose } = await rpcSession({ root, cwd, agentDir, snapshots, calls: mock.calls });
+		// The 10 seconds Atomic waits for an answer pass at once here.
+		const realSetTimeout = globalThis.setTimeout;
+		const waits = vi
+			.spyOn(globalThis, "setTimeout")
+			.mockImplementation(((callback: () => void, ms?: number) =>
+				realSetTimeout(callback, ms === 10_000 ? 20 : ms)) as typeof setTimeout);
+		try {
+			edit(8192, 0xf8);
+			assert.ok((await handler({ id: "s1", type: "save_snapshot" } as never))?.success);
+			edit(12288, 0xf9);
+			mock.mountFails.next = true;
+			assert.equal((await handler({ id: "f", type: "save_snapshot" } as never))?.success, false);
+			mock.mountFails.next = false;
+
+			// The next command's check asks the controller, which never answers.
+			mock.mountCheckWaits.next = new Promise<void>(() => {});
+			assert.ok((await handler({ id: "l1", type: "list_snapshots" } as never))?.success);
+			await new Promise((resolve) => realSetTimeout(resolve, 100));
+			for (const name of readdirSync(cwd)) rmSync(join(cwd, name), { recursive: true, force: true });
+			await restoreSnapshot({ cwd: dirname(cwd), chain: "doc", into: cwd, snapshots, agentDir, env: {} });
+			const before = mock.calls.length;
+
+			assert.ok((await handler({ id: "l2", type: "list_snapshots" } as never))?.success);
+
+			await vi.waitFor(() => assert.deepEqual(mock.calls.slice(before), ["resume git"]));
+		} finally {
+			waits.mockRestore();
+			await dispose();
+		}
+	});
+
 	test("git watching a failed save left stopped starts again once the worktree is mounted from another image", async (context) => {
 		const mock = fakeMounts({ reportsImage: true });
 		const { cwd, edit, quickCopy, root, snapshots, agentDir } = await worktree(mock.controller);
