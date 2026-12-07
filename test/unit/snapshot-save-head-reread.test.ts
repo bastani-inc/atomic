@@ -33,6 +33,10 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 			faults.beforeStat?.(String(path));
 			return (actual.stat as (...args: unknown[]) => unknown)(path, ...rest);
 		}) as typeof actual.stat,
+		lstat: (async (path: Parameters<typeof actual.lstat>[0], ...rest: unknown[]) => {
+			faults.beforeStat?.(String(path));
+			return (actual.lstat as (...args: unknown[]) => unknown)(path, ...rest);
+		}) as typeof actual.lstat,
 		open: (async (path: Parameters<typeof actual.open>[0], ...rest: unknown[]) => {
 			const failure = faults.failNextOpen;
 			if (failure !== undefined && String(path) === failure.path) {
