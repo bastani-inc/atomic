@@ -1549,6 +1549,7 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 			status: "conversation-only",
 			why: "snapshots-off",
 			message: restoreMessage,
+			error: { code: "snapshots-off", message: restoreMessage, retryable: false },
 		});
 
 		assert.deepEqual(await cli(ws, ["rollback", "--chain", "c1", "--generation", "1"], { env }), {

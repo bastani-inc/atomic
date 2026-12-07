@@ -674,6 +674,18 @@ function errorPayload(error: unknown): Record<string, unknown> & {
 	};
 }
 
+/**
+ * A restore or rollback report as `--json` prints it: one that ends `conversation-only` (exit 1) always carries an
+ * error, so a script reads every failure the same way. A report with no error of its own, such as snapshots turned
+ * off, gets one named by why it ended.
+ */
+function withReportedError<
+	T extends { readonly status: string; readonly why?: string; readonly message?: string; readonly error?: unknown },
+>(report: T): T {
+	if (report.status !== "conversation-only" || report.error !== undefined) return report;
+	return { ...report, error: { code: report.why ?? "error", message: report.message ?? "", retryable: false } };
+}
+
 /** What a command had done when the storage throttled it until Atomic gave up. */
 const THROTTLED_OUTCOME: Readonly<Partial<Record<string, string>>> = {
 	save: "Nothing was saved.",
@@ -3319,7 +3331,7 @@ async function runSnapshotsSubcommand(
 			const stopped = reportIfStopped(asJson);
 			if (stopped !== undefined) return stopped;
 			if (asJson) {
-				out(cliJson(report));
+				out(cliJson(withReportedError(report)));
 				return report.status === "conversation-only" ? 1 : 0;
 			}
 			if (report.status === "restored") {
@@ -3779,7 +3791,7 @@ async function runSnapshotsSubcommand(
 		}
 		if (!attachDisk) warnUnprotectedFolder(resolve(intoDir ?? context.cwd), errOut);
 		if (asJson) {
-			out(cliJson(report));
+			out(cliJson(withReportedError(report)));
 			return report.status === "conversation-only" ? 1 : 0;
 		}
 		switch (report.status) {

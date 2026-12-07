@@ -106,4 +106,29 @@ describe("every --json error has the same fields", () => {
 			assert.equal(typeof printed.error.retryable, "boolean", name);
 		}
 	});
+
+	test("a restore or rollback that ends without restoring, with no error of its own, reports one named by why it ended", async () => {
+		const m = machine();
+		const cases = [
+			["restore", "--no-snapshots", "--chain", "c", "--into", join(m.root, "r"), "--json"],
+			["rollback", "--no-snapshots", "--chain", "c", "--generation", "1", "--json"],
+		];
+		for (const args of cases) {
+			const { code, out } = await m.run(args);
+			assert.equal(code, 1, args.join(" "));
+			const printed = JSON.parse(out.join("\n")) as {
+				readonly status: string;
+				readonly why: string;
+				readonly message: string;
+				readonly error: Record<string, unknown>;
+			};
+			assert.equal(printed.status, "conversation-only", args.join(" "));
+			assert.equal(printed.why, "snapshots-off", args.join(" "));
+			assert.deepEqual(
+				printed.error,
+				{ code: "snapshots-off", message: printed.message, retryable: false },
+				args.join(" "),
+			);
+		}
+	});
 });
