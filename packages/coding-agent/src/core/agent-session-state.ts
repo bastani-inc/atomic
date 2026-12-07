@@ -212,15 +212,6 @@ export async function recordExplicitToolDeactivations(session: AgentSession, mes
 
 export async function recordToolOrigins(session: AgentSession, message?: SystemMessage): Promise<void> {
 	if (session._toolOriginsChecked && !message?.toolsAdded?.length) return;
-	if (
-		typeof session.getActiveToolNames !== "function" ||
-		typeof session.sessionManager?.getBranch !== "function" ||
-		typeof session.sessionManager?.appendCustomEntry !== "function" ||
-		!session._toolDefinitions ||
-		!session._baseToolDefinitions
-	) {
-		return;
-	}
 	const recorded = recordedToolLoadout(session);
 	const candidates = new Set<string>([
 		...session.getActiveToolNames(),
