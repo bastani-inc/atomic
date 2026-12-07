@@ -151,8 +151,11 @@ export class LocalAgentViewPort implements AgentViewPort {
 	 * the next update sends an event when the status differs from it too.
 	 */
 	private answeredKey: string | undefined;
-	/** What an Esc on its way took out of the subagent's queue, until its answer (see {@link AgentViewStatus.takingBack}). */
-	private takingBack: AgentViewStatus["queued"] | undefined;
+	/**
+	 * What each Esc on its way took out of the subagent's queue, oldest first, until its own answer (see
+	 * {@link AgentViewStatus.takingBack}). A second Esc can start before the first answers: each keeps what it took.
+	 */
+	private readonly takingBack: AgentViewStatus["queued"][] = [];
 	private listChanged = false;
 	private readonly requestRenderOf: () => void;
 	private readonly unsubscribeSource: () => void;
@@ -237,12 +240,14 @@ export class LocalAgentViewPort implements AgentViewPort {
 	pause() {
 		// What Esc takes back leaves the subagent's queue at once, and comes back only with Esc's answer, once the turn has
 		// ended: until then the status lists it as taking back, so an engine lost meanwhile still has it somewhere.
-		const queued = this.readStatus().queued;
-		const taking = queued.steering.length > 0 || queued.followUp.length > 0 ? queued : undefined;
-		if (taking === undefined) return this.steeringPort.pause();
-		this.takingBack = taking;
+		// The subagent's own queue: an earlier Esc still on its way already took what it lists as taking back.
+		const queued = this.page.viewStatus(this.agentKey).queued;
+		if (queued.steering.length === 0 && queued.followUp.length === 0) return this.steeringPort.pause();
+		const taking = { steering: [...queued.steering], followUp: [...queued.followUp] };
+		this.takingBack.push(taking);
 		return this.steeringPort.pause().finally(() => {
-			if (this.takingBack === taking) this.takingBack = undefined;
+			const index = this.takingBack.indexOf(taking);
+			if (index !== -1) this.takingBack.splice(index, 1);
 		});
 	}
 
@@ -321,7 +326,14 @@ export class LocalAgentViewPort implements AgentViewPort {
 	private readStatus(): AgentViewStatus {
 		const status = this.page.viewStatus(this.agentKey);
 		const shown = !status.gone && this.isDismissed?.(status.taskId) === true ? { ...status, gone: true } : status;
-		return this.takingBack === undefined ? shown : { ...shown, takingBack: this.takingBack };
+		if (this.takingBack.length === 0) return shown;
+		return {
+			...shown,
+			takingBack: {
+				steering: this.takingBack.flatMap((taking) => taking.steering),
+				followUp: this.takingBack.flatMap((taking) => taking.followUp),
+			},
+		};
 	}
 
 	private dispose(): void {
