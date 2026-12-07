@@ -73,7 +73,7 @@ import {
 } from "./subagent-child-card-state.js";
 import { type ChildTargetHold, childHoldKey, holdChildTargets, takeEarlyChildHold } from "./subagent-child-hold.js";
 import { describeLostSubagentChild } from "./subagent-child-lost.js";
-import { type ChildOwnerAPI, subagentChildOwnerOperations } from "./subagent-child-owner.js";
+import { type ChildOwnerAPI, restoredPathOf, subagentChildOwnerOperations } from "./subagent-child-owner.js";
 import {
 	bindSubagentChildHeldToolResults,
 	clearSubagentChildHeldNotices,
@@ -692,18 +692,6 @@ async function rediscoverAgent(
  */
 function launchIntercomGroup(record: SubagentChildRecord, ctx: ExtensionContext): string | undefined {
 	return record.inherited ? record.intercomGroup : (record.intercomGroup ?? inheritedIntercomGroup(ctx));
-}
-
-const RESTORED_PATH = Symbol.for("atomic.subagents/restored-path@1");
-type RestoredPathOf = (path: string) => Promise<string>;
-
-/**
- * `path` under the restores of the sessions and runs the current work belongs to, as Atomic gives the shipped extension
- * how to read them; loaded any other way, the extension sees no restores.
- */
-function restoredPathOf(api: object): RestoredPathOf {
-	const restoredPath = (api as { readonly [RESTORED_PATH]?: RestoredPathOf })[RESTORED_PATH];
-	return typeof restoredPath === "function" ? restoredPath : async (path) => resolve(path);
 }
 
 /** The restores an earlier version recorded with the child's launch, leaving out anything a damaged record holds. */
