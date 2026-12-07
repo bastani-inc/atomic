@@ -3026,7 +3026,7 @@ function trimTrailingChar(value: string, charCode: number): string {
 	return end === value.length ? value : value.slice(0, end);
 }
 
-function psEscapeSingle(value: string): string {
+export function psEscapeSingle(value: string): string {
 	return `'${value.replace(/'/gu, "''")}'`;
 }
 
@@ -4501,6 +4501,56 @@ function windowsHolders(stdout: string): string[] {
 		if (/^\d+$/u.test(pid) && !byPid.has(pid)) byPid.set(pid, `${holderName(name)} (pid ${pid})`);
 	}
 	return [...byPid.values()];
+}
+
+/**
+ * PowerShell that positively queries whether `imagePath` is currently attached (`ATTACHED` or `DETACHED`) via
+ * `Get-DiskImage`, failing closed on non-elevated callers, missing/null `Attached`, or any CIM/Storage error (never
+ * inferring detached from file absence alone).
+ */
+export function windowsImageAttachmentStateScript(imagePath: string): string {
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		WINDOWS_ADMINISTRATOR_GUARD,
+		`$img = ${psEscapeSingle(imagePath)}`,
+		"$di = Get-DiskImage -ImagePath $img",
+		"if ($null -eq $di -or $null -eq $di.Attached) { throw ('Could not determine attach state for: ' + $img) }",
+		"if ($di.Attached -eq $true) { Write-Output 'ATTACHED' } elseif ($di.Attached -eq $false) { Write-Output 'DETACHED' } else { throw ('Unexpected attach state for: ' + $img) }",
+	].join("; ");
+}
+
+/**
+ * Positively queries Windows for whether `imagePath` is currently attached: returns `"detached"` only on a confirmed
+ * `DETACHED` (`Attached -eq $false`) readback from `Get-DiskImage`, `"attached"` on `ATTACHED`, and `"unknown"` on any
+ * elevation failure, CIM/PowerShell error, or unexpected output.
+ */
+export async function checkWindowsImageAttachmentState(
+	imagePath: string,
+	signal?: AbortSignal,
+	platform: NodeJS.Platform = process.platform,
+): Promise<"detached" | "attached" | "unknown"> {
+	if (platform !== "win32") return "detached";
+	try {
+		const res = await runCommandAsync(
+			"powershell.exe",
+			[
+				"-NoProfile",
+				"-NonInteractive",
+				"-ExecutionPolicy",
+				"Bypass",
+				"-Command",
+				`${windowsImageAttachmentStateScript(imagePath)}; exit 0`,
+			],
+			{ signal },
+		);
+		if (res.exitCode !== 0) return "unknown";
+		const answer = res.stdout.trim().split(/\r?\n/u).at(-1)?.trim() ?? "";
+		if (answer === "DETACHED") return "detached";
+		if (answer === "ATTACHED") return "attached";
+		return "unknown";
+	} catch {
+		return "unknown";
+	}
 }
 
 /**

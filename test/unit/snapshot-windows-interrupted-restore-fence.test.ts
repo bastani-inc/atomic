@@ -1,0 +1,419 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	truncateSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { afterEach, describe, test, vi } from "vitest";
+import {
+	runCommandAsync as actualRunCommandAsync,
+	type CommandResult,
+	checkWindowsImageAttachmentState,
+	readBackingFileStamp,
+	windowsImageAttachmentStateScript,
+} from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
+import {
+	initSnapshotWorktree,
+	isSnapshotError,
+	prepareSnapshotBase,
+	restoreSnapshot,
+	restoreSnapshotInternal,
+	SnapshotError,
+	type SnapshotMountContext,
+	type SnapshotMountController,
+	saveSnapshot,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
+import {
+	readRestoreMarker,
+	resolveWorktreeStateDir,
+	writeRestoreMarker,
+} from "../../packages/coding-agent/src/core/snapshots/markers.js";
+
+const mockState = vi.hoisted(() => ({
+	win32Mode: false,
+	attachmentAnswer: "unknown" as "detached" | "attached" | "unknown",
+	psHandler: undefined as ((script: string) => CommandResult | Promise<CommandResult>) | undefined,
+	mountHook: undefined as ((ctx: SnapshotMountContext) => Promise<void> | void) | undefined,
+	unmountHook: undefined as ((ctx: SnapshotMountContext) => Promise<void> | void) | undefined,
+	unmountCalls: 0,
+}));
+
+vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", async (importOriginal) => {
+	const actual =
+		await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/image-platform.js")>();
+	return {
+		...actual,
+		platformImageFormat: (...args: Parameters<typeof actual.platformImageFormat>) =>
+			mockState.win32Mode ? "vhdx-ntfs" : actual.platformImageFormat(...args),
+		assignWorktreeImageIdentity: (async (...args: Parameters<typeof actual.assignWorktreeImageIdentity>) =>
+			mockState.win32Mode
+				? undefined
+				: actual.assignWorktreeImageIdentity(...args)) as typeof actual.assignWorktreeImageIdentity,
+		checkWindowsImageAttachmentState: (async (
+			imagePath: string,
+			signal?: AbortSignal,
+			platform?: NodeJS.Platform,
+		) => {
+			if (mockState.psHandler !== undefined) {
+				const res = await mockState.psHandler(actual.windowsImageAttachmentStateScript(imagePath));
+				if (res.exitCode !== 0) return "unknown";
+				const line = res.stdout.trim().split(/\r?\n/u).at(-1)?.trim() ?? "";
+				if (line === "DETACHED") return "detached";
+				if (line === "ATTACHED") return "attached";
+				return "unknown";
+			}
+			if (mockState.win32Mode) return mockState.attachmentAnswer;
+			return await actual.checkWindowsImageAttachmentState(imagePath, signal, platform);
+		}) as typeof actual.checkWindowsImageAttachmentState,
+		resolveMountController: (opts: Parameters<typeof actual.resolveMountController>[0]) => {
+			if (mockState.win32Mode && opts.mountController === undefined && !opts.mountHelper) {
+				return {
+					async prepareMountPoint(mountPoint: string) {
+						mkdirSync(mountPoint, { recursive: true });
+					},
+					async mount(ctx: SnapshotMountContext) {
+						mkdirSync(ctx.mountPoint, { recursive: true });
+						await mockState.mountHook?.(ctx);
+					},
+					async unmount(ctx: SnapshotMountContext) {
+						mockState.unmountCalls += 1;
+						await mockState.unmountHook?.(ctx);
+					},
+					async isMounted() {
+						return false;
+					},
+				} satisfies SnapshotMountController;
+			}
+			return actual.resolveMountController(opts);
+		},
+		runCommandAsync: (async (command: string, args: readonly string[], options?: unknown) => {
+			if (mockState.psHandler !== undefined && command.toLowerCase().endsWith("powershell.exe")) {
+				const cmdIdx = args.indexOf("-Command");
+				const script = cmdIdx >= 0 ? (args[cmdIdx + 1] ?? "") : "";
+				return await mockState.psHandler(script);
+			}
+			return await actual.runCommandAsync(command, args, options as Parameters<typeof actual.runCommandAsync>[2]);
+		}) as typeof actual.runCommandAsync,
+	};
+});
+
+const elevatedWindows = process.platform === "win32" && spawnSync("net", ["session"], { stdio: "ignore" }).status === 0;
+const tempDirs: string[] = [];
+const cleanups: (() => Promise<void>)[] = [];
+
+afterEach(async () => {
+	mockState.win32Mode = false;
+	mockState.attachmentAnswer = "unknown";
+	mockState.psHandler = undefined;
+	mockState.mountHook = undefined;
+	mockState.unmountHook = undefined;
+	mockState.unmountCalls = 0;
+	while (cleanups.length > 0) await cleanups.pop()!().catch(() => {});
+	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+describe("Windows interrupted-restore attachment ownership fence", () => {
+	test("attachment state probe fails closed without SilentlyContinue, Test-Path shortcuts, or bare executables", async () => {
+		const script = windowsImageAttachmentStateScript("C:\\images\\wt-1\\worktree.vhdx");
+		assert.ok(script.includes("NOTADMIN"), "requires administrator check");
+		assert.ok(script.includes("Get-DiskImage -ImagePath $img"), "queries Get-DiskImage directly");
+		assert.ok(!/SilentlyContinue/iu.test(script), "never suppresses CIM/Storage errors");
+		assert.ok(!/Test-Path/iu.test(script), "never infers detached from file absence");
+		assert.ok(!/\.exe\b/iu.test(script), "spawns no bare executables");
+		assert.ok(script.includes("Write-Output 'ATTACHED'"));
+		assert.ok(script.includes("Write-Output 'DETACHED'"));
+
+		// Positive DETACHED readback only on exact exit 0 + DETACHED.
+		mockState.psHandler = () => ({ exitCode: 0, stdout: "DETACHED\n", stderr: "" });
+		assert.equal(await checkWindowsImageAttachmentState("C:\\img.vhdx", undefined, "win32"), "detached");
+
+		mockState.psHandler = () => ({ exitCode: 0, stdout: "ATTACHED\n", stderr: "" });
+		assert.equal(await checkWindowsImageAttachmentState("C:\\img.vhdx", undefined, "win32"), "attached");
+
+		// Non-admin, CIM failure, empty stdout, or unexpected output all map to unknown.
+		for (const result of [
+			{ exitCode: 9, stdout: "NOTADMIN\n", stderr: "" },
+			{ exitCode: 1, stdout: "", stderr: "CIM failure" },
+			{ exitCode: 0, stdout: "", stderr: "" },
+			{ exitCode: 0, stdout: "False\n", stderr: "" },
+		]) {
+			mockState.psHandler = () => result;
+			assert.equal(await checkWindowsImageAttachmentState("C:\\img.vhdx", undefined, "win32"), "unknown");
+		}
+	});
+
+	test("retry after a failed restore preserves image and marker when attached or unknown (even with --force), and recovers only after positive detached readback", async () => {
+		const root = mkdtempSync(join(tmpdir(), "atomic-win-interrupted-fence-"));
+		tempDirs.push(root);
+		const storeDir = join(root, "store");
+		const agentDir = join(root, "agent");
+		mkdirSync(storeDir, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		const imageSizeBytes = 16 * 1024 * 1024;
+		const snapshots = {
+			on: true,
+			storage: pathToFileURL(storeDir).href,
+			baseCacheDir: join(root, "bases"),
+			imageDir: join(root, "images"),
+			imageSizeBytes,
+		};
+
+		// Set up a VHDX chain (gen 1) using an in-memory controller.
+		const mounted = new Set<string>();
+		const setupController: SnapshotMountController = {
+			async createImage({ imagePath, sizeBytes }) {
+				writeFileSync(imagePath, Buffer.alloc(4096, 1));
+				truncateSync(imagePath, sizeBytes);
+			},
+			async mount({ mountPoint }) {
+				mkdirSync(mountPoint, { recursive: true });
+				mounted.add(mountPoint);
+			},
+			async unmount({ mountPoint }) {
+				mounted.delete(mountPoint);
+			},
+			async isMounted(mountPoint) {
+				return mounted.has(mountPoint);
+			},
+		};
+		mockState.win32Mode = true;
+		const setupCommon = { snapshots, agentDir, env: {}, mountController: setupController };
+		const prepared = await prepareSnapshotBase({
+			imageSizeBytes,
+			setup: (mp) => writeFileSync(join(mp, "hello.txt"), "gen1\n"),
+			...setupCommon,
+		});
+		const wt1 = join(root, "wt1");
+		await initSnapshotWorktree({ cwd: wt1, baseId: prepared.base.baseId, chain: "c-fence", ...setupCommon });
+		const saved = await saveSnapshot({ cwd: wt1, chain: "c-fence", reason: "release", ...setupCommon });
+		assert.equal(saved.saved, true);
+
+		// First restore into wt2: installs worktree.vhdx and writes installed restore.json, then mount fails and
+		// rollback unmount fails (simulating an unconfirmed/busy attachment where installedStamp remains unchanged).
+		const wt2 = join(root, "wt2");
+		const { stateDir: wt2State } = await resolveWorktreeStateDir(snapshots.imageDir, wt2);
+		const wt2Image = join(wt2State, "worktree.vhdx");
+		let preInstallUnmounted = false;
+		mockState.mountHook = () => {
+			throw new SnapshotError({ code: "mount-mismatch", message: "simulated mount failure", retryable: false });
+		};
+		mockState.unmountHook = () => {
+			if (!preInstallUnmounted) {
+				preInstallUnmounted = true;
+				return;
+			}
+			throw new Error("rollback unmount busy");
+		};
+		const winCommon = { snapshots, agentDir, env: {} };
+		const firstRes = await restoreSnapshot({ cwd: wt2, chain: "c-fence", ...winCommon });
+		assert.equal(firstRes.status, "conversation-only");
+		assert.equal(firstRes.why, "error");
+		const preservedMarker = await readRestoreMarker(wt2State);
+		assert.equal(preservedMarker?.phase, "installed", "first call preserves installed restore.json");
+		assert.equal(existsSync(wt2Image), true, "first call preserves installed image");
+		const imageStampAfterFirst = await readBackingFileStamp(wt2Image);
+		assert.equal(
+			imageStampAfterFirst.ino,
+			preservedMarker?.installedStamp?.ino,
+			"backing stamp matches installedStamp (the exact condition main treated as permission to unmount+unlink)",
+		);
+
+		// Retry 1 (without --force, Windows reports ATTACHED): refuses without unmounting or deleting.
+		mockState.mountHook = undefined;
+		mockState.unmountHook = undefined;
+		mockState.unmountCalls = 0;
+		mockState.attachmentAnswer = "attached";
+		const retryAttached = await restoreSnapshot({ cwd: wt2, chain: "c-fence", ...winCommon }).then(
+			() => assert.fail("expected chain-conflict refusal when attached"),
+			(e: unknown) => e,
+		);
+		assert.ok(isSnapshotError(retryAttached) && retryAttached.code === "chain-conflict");
+		assert.match(retryAttached.message, /still attached/u);
+		assert.match(retryAttached.message, /Get-DiskImage/u);
+		assert.ok(!/Dismount-DiskImage/u.test(retryAttached.message), "no detach shortcut in refusal text");
+		assert.equal(mockState.unmountCalls, 0, "retry never calls controller.unmount while attached");
+		assert.equal(existsSync(wt2Image), true, "image preserved");
+		assert.ok(await readRestoreMarker(wt2State), "restore.json preserved");
+
+		// Retry 2 (WITH --force, Windows reports ATTACHED): STILL refuses without unmounting or deleting.
+		mockState.unmountCalls = 0;
+		const retryAttachedForce = await restoreSnapshot({
+			cwd: wt2,
+			chain: "c-fence",
+			force: true,
+			...winCommon,
+		}).then(
+			() => assert.fail("expected refusal even with --force when attached"),
+			(e: unknown) => e,
+		);
+		assert.ok(isSnapshotError(retryAttachedForce) && retryAttachedForce.code === "chain-conflict");
+		assert.equal(mockState.unmountCalls, 0, "retry never calls controller.unmount even with --force");
+		assert.equal(existsSync(wt2Image), true);
+		assert.ok(await readRestoreMarker(wt2State));
+
+		// Retry 3 (WITH --force, Windows reports unknown / CIM failure): STILL refuses, no detach or delete shortcut.
+		mockState.unmountCalls = 0;
+		mockState.attachmentAnswer = "unknown";
+		const retryUnknownForce = await restoreSnapshot({
+			cwd: wt2,
+			chain: "c-fence",
+			force: true,
+			...winCommon,
+		}).then(
+			() => assert.fail("expected refusal even with --force when unknown"),
+			(e: unknown) => e,
+		);
+		assert.ok(isSnapshotError(retryUnknownForce) && retryUnknownForce.code === "chain-conflict");
+		assert.match(retryUnknownForce.message, /unknown attachment state/u);
+		assert.match(retryUnknownForce.message, /Get-DiskImage/u);
+		assert.ok(!/Dismount-DiskImage/u.test(retryUnknownForce.message), "no detach shortcut on unknown state");
+		assert.ok(!/running `atomic snapshots .*--force`/u.test(retryUnknownForce.message), "no --force delete shortcut");
+		assert.equal(mockState.unmountCalls, 0);
+		assert.equal(existsSync(wt2Image), true);
+		assert.ok(await readRestoreMarker(wt2State));
+
+		// Retry 4 (session auto-open allowOverwrite: false with unknown state): returns kept without touching anything.
+		mockState.unmountCalls = 0;
+		const autoOpen = await restoreSnapshotInternal({
+			cwd: wt2,
+			chain: "c-fence",
+			allowOverwrite: false,
+			...winCommon,
+		});
+		assert.equal(autoOpen.status, "conversation-only");
+		assert.equal(autoOpen.why, "kept");
+		assert.equal(mockState.unmountCalls, 0);
+		assert.equal(existsSync(wt2Image), true);
+		assert.ok(await readRestoreMarker(wt2State));
+
+		// Retry 5 (positive DETACHED readback): removes the untouched interrupted replacement WITHOUT calling
+		// controller.unmount during interrupted-restore cleanup, and restores cleanly!
+		mockState.unmountCalls = 0;
+		mockState.attachmentAnswer = "detached";
+		const recovered = await restoreSnapshot({ cwd: wt2, chain: "c-fence", ...winCommon });
+		assert.equal(recovered.status, "restored");
+		assert.equal(await readRestoreMarker(wt2State), undefined, "restore.json cleared once recovered");
+	});
+});
+
+describe.runIf(elevatedWindows)("Windows real VHDX interrupted-restore attachment fence", () => {
+	test("preserves an installed VHDX attached read-only (unchanged stamp) even with --force, and recovers once detached", async () => {
+		const root = realpathSync.native(mkdtempSync(join(tmpdir(), "atomic-win-real-fence-")));
+		tempDirs.push(root);
+		const storeDir = join(root, "store");
+		const agentDir = join(root, "agent");
+		mkdirSync(storeDir, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		const snapshots = {
+			on: true,
+			storage: pathToFileURL(storeDir).href,
+			baseCacheDir: join(root, "bases"),
+			imageDir: join(root, "images"),
+			imageSizeBytes: 256 * 1024 * 1024,
+		};
+		const common = { snapshots, agentDir, env: {} };
+		const prepared = await prepareSnapshotBase({
+			imageSizeBytes: 256 * 1024 * 1024,
+			setup: (mp) => writeFileSync(join(mp, "README.md"), "base\n"),
+			...common,
+		});
+		const wt1 = join(root, "wt1");
+		const wt2 = join(root, "wt2");
+		cleanups.push(async () => {
+			await saveSnapshot({ cwd: wt2, chain: "real-fence", reason: "release", ...common }).catch(() => undefined);
+			await saveSnapshot({ cwd: wt1, chain: "real-fence", reason: "release", ...common }).catch(() => undefined);
+		});
+
+		await initSnapshotWorktree({ cwd: wt1, baseId: prepared.base.baseId, chain: "real-fence", ...common });
+		writeFileSync(join(wt1, "file.txt"), "saved-from-wt1\n");
+		const saved = await saveSnapshot({ cwd: wt1, chain: "real-fence", reason: "release", ...common });
+		assert.equal(saved.saved, true);
+
+		// Restore wt2 once, then detach it to simulate an interrupted installed restore at wt2's image path.
+		const first = await restoreSnapshot({ cwd: wt2, chain: "real-fence", ...common });
+		assert.equal(first.status, "restored");
+		const rel = await saveSnapshot({ cwd: wt2, chain: "real-fence", reason: "release", ...common });
+		assert.equal(rel.saved, true);
+
+		const { stateDir: wt2State } = await resolveWorktreeStateDir(snapshots.imageDir, wt2);
+		const wt2Image = join(wt2State, "worktree.vhdx");
+		const installedStamp = await readBackingFileStamp(wt2Image);
+		// Remove chain.json so finishedButNotCleaned is false, and plant installed restore.json with exact installedStamp.
+		rmSync(join(wt2State, "chain.json"), { force: true });
+		await writeRestoreMarker(wt2State, {
+			version: 2,
+			chain: "real-fence",
+			snapshotId: saved.snapshotId,
+			generation: 1,
+			targetImagePath: wt2Image,
+			installedStamp,
+			phase: "installed",
+			startedAt: new Date().toISOString(),
+		});
+
+		// Attach wt2Image READ-ONLY: the file's backing stamp stays 100% identical to installedStamp!
+		const attachRo = await actualRunCommandAsync("powershell.exe", [
+			"-NoProfile",
+			"-NonInteractive",
+			"-ExecutionPolicy",
+			"Bypass",
+			"-Command",
+			`Mount-DiskImage -ImagePath '${wt2Image.replace(/'/gu, "''")}' -Access ReadOnly -NoDriveLetter | Out-Null; (Get-DiskImage -ImagePath '${wt2Image.replace(/'/gu, "''")}').Attached`,
+		]);
+		assert.equal(attachRo.exitCode, 0, attachRo.stderr);
+		assert.equal(attachRo.stdout.trim(), "True");
+		cleanups.push(async () => {
+			await actualRunCommandAsync("powershell.exe", [
+				"-NoProfile",
+				"-NonInteractive",
+				"-ExecutionPolicy",
+				"Bypass",
+				"-Command",
+				`Dismount-DiskImage -ImagePath '${wt2Image.replace(/'/gu, "''")}' -ErrorAction SilentlyContinue | Out-Null`,
+			]);
+		});
+
+		// Even with force: true, positive Get-DiskImage readback sees ATTACHED and preserves both VHDX and restore.json.
+		await assert.rejects(
+			restoreSnapshot({ cwd: wt2, chain: "real-fence", force: true, ...common }),
+			(e: unknown) => isSnapshotError(e) && e.code === "chain-conflict" && /still attached/u.test(e.message),
+		);
+		assert.equal(existsSync(wt2Image), true, "attached VHDX was never unlinked");
+		assert.ok(await readRestoreMarker(wt2State), "restore.json was preserved");
+		const stillAttached = await actualRunCommandAsync("powershell.exe", [
+			"-NoProfile",
+			"-NonInteractive",
+			"-ExecutionPolicy",
+			"Bypass",
+			"-Command",
+			`(Get-DiskImage -ImagePath '${wt2Image.replace(/'/gu, "''")}').Attached`,
+		]);
+		assert.equal(stillAttached.stdout.trim(), "True", "live attachment was never detached");
+
+		// Now detach wt2Image; retry sees positive DETACHED readback and restores wt2 cleanly.
+		const detach = await actualRunCommandAsync("powershell.exe", [
+			"-NoProfile",
+			"-NonInteractive",
+			"-ExecutionPolicy",
+			"Bypass",
+			"-Command",
+			`Dismount-DiskImage -ImagePath '${wt2Image.replace(/'/gu, "''")}' | Out-Null; (Get-DiskImage -ImagePath '${wt2Image.replace(/'/gu, "''")}').Attached`,
+		]);
+		assert.equal(detach.exitCode, 0, detach.stderr);
+		assert.equal(detach.stdout.trim(), "False");
+
+		const recovered = await restoreSnapshot({ cwd: wt2, chain: "real-fence", ...common });
+		assert.equal(recovered.status, "restored");
+		assert.equal(readFileSync(join(wt2, "file.txt"), "utf8"), "saved-from-wt1\n");
+		assert.equal(await readRestoreMarker(wt2State), undefined);
+	}, 600_000);
+});

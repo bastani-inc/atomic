@@ -80,6 +80,7 @@ import {
 	assignWorktreeImageIdentity,
 	type BackingFileStatStamp,
 	backingFileUnchanged,
+	checkWindowsImageAttachmentState,
 	defaultMountHelperImagePath,
 	detachStaleLogReplayCopy,
 	imageExtensionForFormat,
@@ -90,6 +91,7 @@ import {
 	mountHelperImageId,
 	platformImageFormat,
 	prepareMountFolder,
+	psEscapeSingle,
 	quoteShellWord,
 	readBackingFileStamp,
 	resolveMountController,
@@ -995,6 +997,40 @@ function interruptedDiskRestoreKept(marker: WorktreeRestoreMarker, held: HeldIma
 }
 
 /**
+ * Refusal when an interrupted built-in Windows VHDX restore left an `installed` restore marker and positive readback
+ * cannot confirm the image is detached (`attached` or `unknown`): Atomic never detaches, deletes, or overwrites the
+ * image or marker (even with `--force`), and never offers a detach or deletion shortcut on unknown attachment state.
+ */
+function interruptedWindowsRestoreAttachmentKept(options: {
+	readonly targetImagePath: string;
+	readonly backupPath: string | undefined;
+	readonly record: string;
+	readonly marker: WorktreeRestoreMarker;
+	readonly state: "attached" | "unknown";
+}): SnapshotError {
+	const { targetImagePath, backupPath, record, marker, state } = options;
+	const stateDesc =
+		state === "attached"
+			? "is still attached"
+			: "has an unknown attachment state (Windows could not confirm it is detached)";
+	const backupNote = backupPath !== undefined ? `, your previous image at "${backupPath}",` : "";
+	const guidance =
+		state === "unknown"
+			? `Check whether Windows has "${targetImagePath}" attached (for example with \`Get-DiskImage -ImagePath ${psEscapeSingle(targetImagePath)}\` in an administrator PowerShell) ` +
+				`and verify who owns it before taking any action; once confirmed detached, keep any image you want to preserve and retry.`
+			: `Verify who owns the live attachment of "${targetImagePath}" (for example with \`Get-DiskImage -ImagePath ${psEscapeSingle(targetImagePath)}\` in an administrator PowerShell) ` +
+				`and copy aside any changes you want to keep before detaching it; once confirmed detached, retry.`;
+	return new SnapshotError({
+		code: "chain-conflict",
+		message:
+			`An earlier restore of generation ${marker.generation} of chain "${marker.chain}" placed "${targetImagePath}", which ${stateDesc}. ` +
+			`Atomic kept "${targetImagePath}"${backupNote} and its restore record at "${record}" unchanged, without detaching, replacing, or deleting anything (even with --force). ` +
+			guidance,
+		retryable: false,
+	});
+}
+
+/**
  * Moves an interrupted restore's backup back to the target, never replacing anything there. When it is the image the
  * worktree's last clean save recorded, unchanged, the chain marker is stamped again so it still counts as clean
  * (moving a file changes its change time, not its bytes).
@@ -1631,6 +1667,11 @@ async function restoreSnapshotAttempt(
 		}
 		let targetImageExists = Boolean(targetImageStat?.isFile());
 
+		const usesBuiltInMount =
+			options.mountController === undefined &&
+			options.snapshots?.mountController === undefined &&
+			!config.mountHelper;
+
 		// An interrupted restore into this target: only the backup its own marker names is ever moved, never replacing
 		// anything there; what can't be settled is kept and named, and no marker stands in for the dirty guards below.
 		const boundMarker = boundRestoreMarker(pendingRestoreMarker, targetImagePath);
@@ -1672,6 +1713,51 @@ async function restoreSnapshotAttempt(
 					return { status: "conversation-only", why: "kept", message: kept.message };
 				}
 				throw kept;
+			} else if (
+				targetImageExists &&
+				boundMarker.phase === "installed" &&
+				usesBuiltInMount &&
+				localFormat === "vhdx-ntfs"
+			) {
+				// A file stamp does not establish attachment ownership on Windows: require positive detached readback
+				// before touching the installed image, and preserve both the image and restore.json whenever attached
+				// or unknown (even with --force).
+				const attachState = await checkWindowsImageAttachmentState(targetImagePath, options.signal, "win32");
+				if (attachState !== "detached") {
+					const kept = interruptedWindowsRestoreAttachmentKept({
+						targetImagePath,
+						backupPath,
+						record: restoreMarkerPath(stateDir),
+						marker: boundMarker,
+						state: attachState,
+					});
+					if (options.allowOverwrite === false) {
+						return { status: "conversation-only", why: "kept", message: kept.message };
+					}
+					throw kept;
+				}
+				const installedStamp = boundMarker.installedStamp;
+				const ownReplacement =
+					installedStamp !== undefined &&
+					backingFileUnchanged(installedStamp, await readBackingFileStamp(targetImagePath));
+				if (ownReplacement) {
+					await unlink(targetImagePath);
+					targetImageExists = false;
+				} else if (backupPath) {
+					if (options.force !== true) {
+						const kept = interruptedRestoreKept(
+							targetImagePath,
+							backupPath,
+							boundMarker,
+							snapshotOptionWords(callerSurface(options)).force,
+						);
+						if (options.allowOverwrite === false) {
+							return { status: "conversation-only", why: "kept", message: kept.message };
+						}
+						throw kept;
+					}
+					discardedBackupPath = backupPath;
+				}
 			} else if (targetImageExists) {
 				const installedStamp = boundMarker.phase === "installed" ? boundMarker.installedStamp : undefined;
 				let ownReplacement =
@@ -2221,10 +2307,6 @@ async function restoreSnapshotAttempt(
 			// decide, read through a private read-only attach after the unmount, so a write that lands before the
 			// unmount is in what the check reads. The mounted worktree itself is never made read-only. Other mounts
 			// keep the stamp check.
-			const usesBuiltInMount =
-				options.mountController === undefined &&
-				options.snapshots?.mountController === undefined &&
-				!config.mountHelper;
 			// A virtual machine's disk is never detached on the way to a restore: the helper detaches one only by its
 			// image ID, and the disk it holds there may be one a host still needs, such as the disk kept after a failed
 			// sleep. If the helper holds one, its attach-disk refuses below, and the restore puts the previous image back.
