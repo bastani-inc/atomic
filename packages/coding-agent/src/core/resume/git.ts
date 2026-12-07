@@ -10,6 +10,7 @@ import { createGitEnvironment } from "../../utils/git-env.ts";
 import { isGitProvisionError } from "../../utils/git-errors.ts";
 import { type HostChildProcess, spawnHostProcess } from "../../utils/host-spawn.ts";
 import { pathExists } from "../../utils/path-exists.ts";
+import { isSafeExternalProcessGroupId, signalProcessGroup } from "../../utils/process-group-signal.js";
 import { DEFAULT_WINDOWS_CWD_TIMEOUT_MS, resolveSafeWindowsWorkingDirectoryAsync } from "../../utils/windows-cwd.js";
 import { asyncScope } from "../async-scope.ts";
 import { redactUrlCredentials } from "../error-contract.ts";
@@ -179,12 +180,13 @@ const PROCESS_TREE_POLL_MS = 5;
 
 function killChild(child: HostChildProcess, detached: boolean): void {
 	if (detached && child.pid !== undefined) {
+		if (!isSafeExternalProcessGroupId(child.pid)) return;
 		try {
-			process.kill(-child.pid, "SIGKILL");
+			if (signalProcessGroup(child.pid, "SIGKILL") === "signalled") return;
 		} catch {
-			// The group is already gone, or cannot be signalled: the child itself is all that is left to kill.
-			child.kill("SIGKILL");
+			// The group cannot be signalled: the child itself is all that is left to kill.
 		}
+		child.kill("SIGKILL");
 		return;
 	}
 	child.kill("SIGKILL");

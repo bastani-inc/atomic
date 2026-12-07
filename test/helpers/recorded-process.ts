@@ -11,6 +11,10 @@ import {
 	readProcessCreationTime,
 	readProcessStartToken,
 } from "../../packages/coding-agent/src/core/process-start-token.js";
+import {
+	isSafeExternalProcessGroupId,
+	signalProcessGroup,
+} from "../../packages/coding-agent/src/utils/process-group-signal.js";
 import { sleep } from "./runtime.js";
 
 /** Where a process's start can be read, so that a pid is never taken for a later process given the same pid. */
@@ -71,8 +75,16 @@ export async function signalRecordedProcess(
 	{ group = false }: { readonly group?: boolean } = {},
 ): Promise<boolean> {
 	if (!(await stillRuns(recorded))) return false;
+	if (group) {
+		try {
+			return signalProcessGroup(recorded.pid, signal) === "signalled";
+		} catch {
+			return false;
+		}
+	}
+	if (!isSafeExternalProcessGroupId(recorded.pid)) return false;
 	try {
-		process.kill(group ? -recorded.pid : recorded.pid, signal);
+		process.kill(recorded.pid, signal);
 		return true;
 	} catch {
 		return false;

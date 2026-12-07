@@ -22,6 +22,7 @@ import {
 	spawnContainedProcess,
 	spawnHostProcess,
 } from "../src/utils/host-spawn.ts";
+import { signalProcessGroup } from "../src/utils/process-group-signal.js";
 
 const node = process.execPath;
 
@@ -202,7 +203,7 @@ describe.each(BACKENDS)("host processes started through %s", (backend) => {
 			const grandchild = await new Promise<number>((resolve) =>
 				child.stdout?.once("data", (chunk: Buffer) => resolve(Number(chunk.toString("utf8")))),
 			);
-			process.kill(-child.pid!, "SIGKILL");
+			assert.equal(signalProcessGroup(child.pid, "SIGKILL"), "signalled");
 			assert.equal((await result).signal, "SIGKILL");
 			await waitGone(grandchild);
 			assert.equal(running(grandchild), false, "the child the process started was in its group");
@@ -241,7 +242,7 @@ test.skipIf(process.platform !== "linux")(
 			);
 			await exited;
 			assert.equal(running(child.pid!), true, "the exited process is not reaped while its output is still open");
-			process.kill(-child.pid!, "SIGKILL");
+			assert.equal(signalProcessGroup(child.pid, "SIGKILL"), "signalled");
 			await closed;
 			await waitGone(grandchild);
 			assert.equal(running(grandchild), false);

@@ -16,6 +16,7 @@ import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, test } from "vitest";
+import { signalProcessGroup } from "../../packages/coding-agent/src/utils/process-group-signal.js";
 import { moduleDir, readStreamText, sleep, spawnProcess, spawnSyncCollect } from "../helpers/runtime.js";
 
 const scripts = resolve(moduleDir(import.meta.url), "../../packages/subagents/skills/tmux/scripts");
@@ -472,7 +473,7 @@ trap interrupt DEBUG
 		);
 		await until(() => captures() > 0);
 		// A terminal sends Ctrl-C to its whole foreground process group.
-		process.kill(-(child.pid as number), "SIGINT");
+		assert.equal(signalProcessGroup(child.pid, "SIGINT"), "signalled");
 		const [stdout] = await output;
 		await child.exited;
 		assert.equal(child.signalCode, "SIGINT");
@@ -490,7 +491,7 @@ trap interrupt DEBUG
 		);
 		await until(() => captures() > 0);
 		const killedAt = performance.now();
-		process.kill(-(child.pid as number), "SIGKILL");
+		assert.equal(signalProcessGroup(child.pid, "SIGKILL"), "signalled");
 		await output;
 		const openFor = performance.now() - killedAt;
 		await child.exited;

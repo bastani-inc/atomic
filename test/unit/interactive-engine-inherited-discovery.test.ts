@@ -3,6 +3,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "vitest";
+import {
+	isSafeExternalProcessGroupId,
+	signalProcessGroup,
+} from "../../packages/coding-agent/src/utils/process-group-signal.js";
 import { type RecordedProcess, recordProcess, stillRuns } from "../helpers/recorded-process.js";
 import {
 	bunExecutable,
@@ -30,9 +34,12 @@ const INHERITED_REPORT_TIMEOUT_MS = 30_000;
 async function killEngineProcessGroup(engine: RecordedProcess): Promise<void> {
 	// #6125: only while its pid still names the engine the host reported.
 	if (!(await stillRuns(engine))) return;
+	if (!isSafeExternalProcessGroupId(engine.pid)) return;
+	let groupSignalled = false;
 	try {
-		process.kill(-engine.pid, "SIGKILL");
-	} catch {
+		groupSignalled = signalProcessGroup(engine.pid, "SIGKILL") === "signalled";
+	} catch {}
+	if (!groupSignalled) {
 		try {
 			process.kill(engine.pid, "SIGKILL");
 		} catch {}

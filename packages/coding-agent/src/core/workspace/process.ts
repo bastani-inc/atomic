@@ -1,5 +1,10 @@
 import { type LongTimeout, setLongTimeoutAt } from "@bastani/atomic-timers";
 import { type HostChildProcess, spawnHostProcess } from "../../utils/host-spawn.ts";
+import {
+	isProcessGroupAlive,
+	isSafeExternalProcessGroupId,
+	signalProcessGroup,
+} from "../../utils/process-group-signal.js";
 import * as shellUtils from "../../utils/shell.ts";
 import * as processTreeContainment from "../process-tree-containment.ts";
 
@@ -27,10 +32,6 @@ export interface WorkspaceProcessRun {
 export type WorkspaceProcessOutcome =
 	| { readonly kind: "exited"; readonly stdout: string; readonly stderr: string; readonly status: number | null }
 	| { readonly kind: "not-started"; readonly error: Error & { readonly code?: string } };
-
-function errnoCode(error: unknown): unknown {
-	return (error as { readonly code?: unknown }).code;
-}
 
 function holdDescendantsStatus(pid: number): processTreeContainment.ProcessDescendantsHold {
 	if (processTreeContainment.holdProcessDescendantsResult !== undefined) {
@@ -92,23 +93,18 @@ function terminate(
 		stopWindowsTree(child, tree, state);
 		return;
 	}
-	if (child.pid === undefined) return;
+	if (child.pid === undefined || !isSafeExternalProcessGroupId(child.pid)) return;
 	try {
-		process.kill(-child.pid, "SIGTERM");
-	} catch (error) {
-		if (errnoCode(error) !== "ESRCH") child.kill("SIGTERM");
+		signalProcessGroup(child.pid, "SIGTERM");
+	} catch {
+		child.kill("SIGTERM");
 	}
 }
 
 /** Whether a process of the group `pid` leads still runs on POSIX. */
 function groupRunning(pid: number): boolean {
 	if (!OWN_PROCESS_GROUP) return false;
-	try {
-		process.kill(-pid, 0);
-		return true;
-	} catch (error) {
-		return errnoCode(error) === "EPERM";
-	}
+	return isProcessGroupAlive(pid);
 }
 
 /**
