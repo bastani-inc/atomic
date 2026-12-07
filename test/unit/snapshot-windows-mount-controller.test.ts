@@ -1158,19 +1158,20 @@ controllerTest("attaching a Windows worktree image read-only to check it", () =>
 		return { ...w, folder };
 	}
 
-	test("attaches the image read-only at the folder, and the returned function takes it away again", async () => {
+	test("attaches the image read-only at the folder, and its detach takes it away again", async () => {
 		const w = await detached();
 
-		const detach = await attachImageReadOnly(w.image, "vhdx-ntfs", w.folder);
+		const attached = await attachImageReadOnly(w.image, "vhdx-ntfs", w.folder);
 
+		assert.equal(attached.root, w.folder);
 		assert.deepEqual(w.standIn.callsTo("Mount-DiskImage"), [[w.image, "Access=ReadOnly"]]);
 		assert.deepEqual(folderPaths(w), [VOLUME, `${w.folder}\\`]);
-		await detach();
+		await attached.detach();
 		assert.deepEqual(w.standIn.read().attached, []);
 		assert.deepEqual(folderPaths(w), [VOLUME]);
 	});
 
-	test("refuses an image that is attached already, with what PowerShell said, and leaves it attached", async () => {
+	test("refuses an image that is attached already, as attached by another program, and leaves it attached", async () => {
 		const w = await detached();
 		w.standIn.update((model) => {
 			model.attached.push(w.image);
@@ -1178,22 +1179,23 @@ controllerTest("attaching a Windows worktree image read-only to check it", () =>
 
 		const error = await rejection(attachImageReadOnly(w.image, "vhdx-ntfs", w.folder));
 
-		assert.ok(error.message.startsWith(`Read-only attach failed for "${w.image}": `), error.message);
-		assert.ok(error.message.endsWith(`The image is attached already: ${w.image}`), error.message);
+		assert.equal(error.code, "busy");
+		assert.match(error.message, /is attached by another program/u);
+		assert.deepEqual(w.standIn.callsTo("Mount-DiskImage"), []);
 		assert.deepEqual(w.standIn.read().attached, [w.image]);
 	});
 
-	test("reports a detach that fails with what PowerShell said", async () => {
+	test("stops with busy on a detach that fails, with what PowerShell said", async () => {
 		const w = await detached();
-		const detach = await attachImageReadOnly(w.image, "vhdx-ntfs", w.folder);
+		const attached = await attachImageReadOnly(w.image, "vhdx-ntfs", w.folder);
 		w.standIn.update((model) => {
 			model.fail["Dismount-DiskImage"] = "The device is not ready.";
 		});
 
-		const error = await rejection(detach());
+		const error = await rejection(attached.detach());
 
-		assert.ok(error.message.startsWith(`Detaching "${w.image}" failed: `), error.message);
-		assert.ok(error.message.endsWith("The device is not ready."), error.message);
+		assert.equal(error.code, "busy");
+		assert.ok(error.message.includes("couldn't detach it again: The device is not ready."), error.message);
 	});
 
 	test("does nothing when stopped before it starts", async () => {
@@ -1219,7 +1221,7 @@ controllerTest("attaching a Windows worktree image read-only to check it", () =>
 		assert.deepEqual(folderPaths(w), [VOLUME]);
 	});
 
-	test("has no read-only attach for Linux images", async () => {
+	test.skipIf(process.platform === "linux")("has no read-only attach for Linux images elsewhere", async () => {
 		const w = await detached();
 
 		await assert.rejects(attachImageReadOnly(w.image, "xfs-raw", w.folder), {

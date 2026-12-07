@@ -1110,13 +1110,24 @@ posixDescribe("the disks the built-in macOS controller finds attached for an ima
 });
 
 posixDescribe("attaching a macOS worktree image read-only to check it", () => {
-	test("attaches the image read-only at the folder, and the returned function detaches it", async () => {
+	/** A detached image and the empty folder a check attaches it at, as a release makes them. */
+	function checkWorld() {
 		const dir = makeTempDir();
 		const image = join(dir, "wt.sparseimage");
+		writeFileSync(image, "");
 		const folder = join(dir, "check");
+		mkdirSync(folder);
+		return { image, folder };
+	}
+	/** `hdiutil info -plist` listing no attached image. */
+	const NOTHING_ATTACHED = { stdout: "<plist><dict><key>images</key><array/></dict></plist>\n" };
 
-		const detach = await attachImageReadOnly(image, "apfs-sparseimage", folder);
-		await detach();
+	test("attaches the image read-only at the folder, and its detach takes it away again", async () => {
+		const { image, folder } = checkWorld();
+
+		const attached = await attachImageReadOnly(image, "apfs-sparseimage", folder);
+		assert.equal(attached.root, folder);
+		await attached.detach();
 
 		assert.deepEqual(fakes.callsTo("hdiutil"), [
 			["attach", "-readonly", "-nobrowse", "-noverify", "-mountpoint", folder, image],
@@ -1125,10 +1136,12 @@ posixDescribe("attaching a macOS worktree image read-only to check it", () => {
 	});
 
 	test("detaches whatever a failed attach left, and reports what hdiutil said", async () => {
-		const dir = makeTempDir();
-		const image = join(dir, "wt.sparseimage");
-		const folder = join(dir, "check");
-		fakes.queue("hdiutil", [{ code: 1, stdout: "hdiutil: attach failed - image not recognized\n" }]);
+		const { image, folder } = checkWorld();
+		fakes.queue("hdiutil", [
+			{ code: 1, stdout: "hdiutil: attach failed - image not recognized\n" },
+			{ code: 0 },
+			NOTHING_ATTACHED,
+		]);
 
 		const error = await rejection(attachImageReadOnly(image, "apfs-sparseimage", folder));
 
@@ -1136,15 +1149,21 @@ posixDescribe("attaching a macOS worktree image read-only to check it", () => {
 			error.message,
 			`hdiutil attach -readonly failed for "${image}": hdiutil: attach failed - image not recognized`,
 		);
-		assert.deepEqual(fakes.callsTo("hdiutil").at(-1), ["detach", "-force", folder]);
+		assert.deepEqual(fakes.callsTo("hdiutil").slice(1), [
+			["detach", folder],
+			["info", "-plist"],
+		]);
 	});
 
 	test("prefers what hdiutil wrote to its error output", async () => {
-		const dir = makeTempDir();
-		const image = join(dir, "wt.sparseimage");
-		fakes.queue("hdiutil", [{ code: 1, stdout: "attaching…\n", stderr: "hdiutil: attach failed - Resource busy\n" }]);
+		const { image, folder } = checkWorld();
+		fakes.queue("hdiutil", [
+			{ code: 1, stdout: "attaching…\n", stderr: "hdiutil: attach failed - Resource busy\n" },
+			{ code: 0 },
+			NOTHING_ATTACHED,
+		]);
 
-		const error = await rejection(attachImageReadOnly(image, "apfs-sparseimage", join(dir, "check")));
+		const error = await rejection(attachImageReadOnly(image, "apfs-sparseimage", folder));
 
 		assert.equal(
 			error.message,
@@ -1153,23 +1172,20 @@ posixDescribe("attaching a macOS worktree image read-only to check it", () => {
 	});
 
 	test("a stopped attach still detaches the folder", async () => {
-		const dir = makeTempDir();
-		const folder = join(dir, "check");
+		const { image, folder } = checkWorld();
 
-		await assert.rejects(attachImageReadOnly(join(dir, "wt.sparseimage"), "apfs-sparseimage", folder, stopped()));
+		await assert.rejects(attachImageReadOnly(image, "apfs-sparseimage", folder, stopped()));
 
-		assert.deepEqual(fakes.callsTo("hdiutil"), [["detach", "-force", folder]]);
+		assert.deepEqual(fakes.callsTo("hdiutil"), [["detach", folder]]);
 	});
 
-	test("forces a detach hdiutil refuses, and reports one it can't force", async () => {
-		const dir = makeTempDir();
-		const image = join(dir, "wt.sparseimage");
-		const folder = join(dir, "check");
-		const detach = await attachImageReadOnly(image, "apfs-sparseimage", folder);
+	test("forces a detach hdiutil refuses, and stops with busy when it can't force one", async () => {
+		const { image, folder } = checkWorld();
+		const attached = await attachImageReadOnly(image, "apfs-sparseimage", folder);
 		fakes.clearCalls();
 
 		fakes.queue("hdiutil", [{ code: 16, stderr: BUSY }, { code: 0 }]);
-		await detach();
+		await attached.detach();
 		assert.deepEqual(fakes.callsTo("hdiutil"), [
 			["detach", folder],
 			["detach", "-force", folder],
@@ -1179,17 +1195,23 @@ posixDescribe("attaching a macOS worktree image read-only to check it", () => {
 			{ code: 16, stderr: BUSY },
 			{ code: 1, stdout: "hdiutil: detach failed - no such disk\n" },
 		]);
-		const error = await rejection(detach());
-		assert.equal(
+		const error = await rejection(attached.detach());
+		assert.equal(error.code, "busy");
+		assert.ok(
+			error.message.includes(
+				`couldn't detach it again: hdiutil detach -force failed: hdiutil: detach failed - no such disk. `,
+			),
 			error.message,
-			`hdiutil could not detach the read-only check of "${image}" at "${folder}": hdiutil: detach failed - no such disk`,
 		);
 
 		fakes.queue("hdiutil", [
 			{ code: 16, stderr: BUSY },
 			{ code: 1, stdout: "ignored\n", stderr: "hdiutil: detach failed - Resource busy\n" },
 		]);
-		const busy = await rejection(detach());
-		assert.ok(busy.message.endsWith(": hdiutil: detach failed - Resource busy"), busy.message);
+		const busy = await rejection(attached.detach());
+		assert.ok(
+			busy.message.includes(": hdiutil detach -force failed: hdiutil: detach failed - Resource busy."),
+			busy.message,
+		);
 	});
 });

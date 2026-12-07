@@ -205,10 +205,22 @@ export async function readListingToRecord(
 	fixedAt: ClockReading,
 	options: { readonly os?: NodeJS.Platform; readonly signal?: AbortSignal } = {},
 ): Promise<string | undefined> {
+	return (await readListingAt(mountPoint, fixedAt, options)).toRecord;
+}
+
+/**
+ * One walk of the worktree mounted at `mountPoint`, read after `fixedAt`: its listing digest, to compare with a
+ * recorded one, and the digest to record (`readListingToRecord`), `undefined` when that can't be recorded.
+ */
+export async function readListingAt(
+	mountPoint: string,
+	fixedAt: ClockReading,
+	options: { readonly os?: NodeJS.Platform; readonly signal?: AbortSignal } = {},
+): Promise<{ readonly digest: string; readonly toRecord: string | undefined }> {
 	const listing = await readWorktreeListing(mountPoint, options);
 	const threshold = BigInt(Math.floor(fixedAt.wallMs - CHANGE_TIME_MARGIN_MS)) * 1_000_000n;
-	if (listing.newestCtimeNs >= threshold || (await wallClockMovedBack(fixedAt))) return undefined;
-	return listing.digest;
+	const changedSince = listing.newestCtimeNs >= threshold || (await wallClockMovedBack(fixedAt));
+	return { digest: listing.digest, toRecord: changedSince ? undefined : listing.digest };
 }
 
 /**

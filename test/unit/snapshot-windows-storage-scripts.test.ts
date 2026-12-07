@@ -3,11 +3,10 @@ import { existsSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
-	windowsAttachReadOnlyScript,
 	windowsCreateImageScript,
-	windowsDetachReadOnlyScript,
 	windowsMountImageScript,
 	windowsPrepareMountPointScript,
+	windowsReadOnlyCheckSessionScript,
 	windowsSettleNewImageScript,
 	windowsUnmountImageScript,
 	windowsVerifyMountScript,
@@ -886,27 +885,51 @@ pwshTest("the Windows script that attaches a worktree image at its folder", () =
 	});
 });
 
-pwshTest("the Windows scripts that attach a worktree image read-only for a check", () => {
+pwshTest("the Windows session that attaches a worktree image read-only for a check", () => {
 	const FOLDER = "C:\\atomic\\check\\ro";
+	/** The session's input for a check at `FOLDER`: the folder (Base64 of its UTF-8 bytes), then `next` lines. */
+	const input = (...next: string[]) => [Buffer.from(FOLDER, "utf8").toString("base64"), ...next, ""].join("\n");
+	const runSession = (standIn: WindowsStorageStandIn, stdin: string) =>
+		standIn.run(windowsReadOnlyCheckSessionScript(), { ATOMIC_CHECK_IMAGE: IMG }, stdin);
 
-	test("attaches read-only without a drive letter and shows the data partition at the folder", () => {
+	test("attaches read-only without a drive letter, shows the data partition at the folder, and detaches when told", () => {
 		const standIn = standInWith(withImage);
-		const res = standIn.run(windowsAttachReadOnlyScript(IMG, FOLDER));
+		const res = runSession(standIn, input("detach"));
 		assert.equal(res.exitCode, 0, res.stderr);
+		assert.deepEqual(lines(res.stdout), ["ATOMIC_CHECK_READY", "ATOMIC_CHECK_ATTACHED", "ATOMIC_CHECK_DETACHED"]);
 		assert.deepEqual(standIn.callsTo("Mount-DiskImage"), [[IMG, "Access=ReadOnly"]]);
 		assert.deepEqual(standIn.callsTo("Add-PartitionAccessPath"), [["3", "2", `${FOLDER}\\`]]);
+		assert.deepEqual(standIn.callsTo("Remove-PartitionAccessPath"), [["3", "2", `${FOLDER}\\`]]);
 		assert.deepEqual(standIn.callsTo("Set-Disk"), [], "it never asks Windows to change the disk");
+		assert.deepEqual(standIn.read().attached, []);
 	});
 
-	test("refuses an image that is attached already", () => {
+	test("detaches by itself when its input ends while the image is attached", () => {
+		const standIn = standInWith(withImage);
+		const res = runSession(standIn, input());
+		assert.deepEqual(lines(res.stdout), ["ATOMIC_CHECK_READY", "ATOMIC_CHECK_ATTACHED", "ATOMIC_CHECK_DETACHED"]);
+		assert.deepEqual(standIn.read().attached, []);
+	});
+
+	test("attaches nothing when its input ends before it is given a folder", () => {
+		const standIn = standInWith(withImage);
+		const res = runSession(standIn, "");
+		assert.equal(res.exitCode, 0, res.stderr);
+		assert.deepEqual(lines(res.stdout), ["ATOMIC_CHECK_READY"]);
+		assert.deepEqual(standIn.callsTo("Mount-DiskImage"), []);
+	});
+
+	test("refuses an image that is attached already, and leaves it attached", () => {
 		const standIn = standInWith((model) => {
 			withImage(model);
 			model.attached.push(IMG);
 		});
-		const res = standIn.run(windowsAttachReadOnlyScript(IMG, FOLDER));
+		const res = runSession(standIn, input());
 		assert.notEqual(res.exitCode, 0);
+		assert.deepEqual(lines(res.stdout), ["ATOMIC_CHECK_READY", "ATOMIC_CHECK_ATTACHED_ELSEWHERE"]);
 		assert.match(res.stderr, /The image is attached already: C:\\atomic\\images\\wt\.vhdx/u);
 		assert.deepEqual(standIn.callsTo("Mount-DiskImage"), []);
+		assert.deepEqual(standIn.read().attached, [IMG]);
 	});
 
 	test("refuses and detaches an image Windows attached offline", () => {
@@ -915,8 +938,9 @@ pwshTest("the Windows scripts that attach a worktree image read-only for a check
 			const disk = model.disks[0];
 			if (disk) disk.IsOffline = true;
 		});
-		const res = standIn.run(windowsAttachReadOnlyScript(IMG, FOLDER));
+		const res = runSession(standIn, input());
 		assert.notEqual(res.exitCode, 0);
+		assert.deepEqual(lines(res.stdout), ["ATOMIC_CHECK_READY", "ATOMIC_CHECK_NOT_ATTACHED"]);
 		assert.match(res.stderr, /Windows attached the image offline: C:\\atomic\\images\\wt\.vhdx/u);
 		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), [[IMG]]);
 		assert.deepEqual(standIn.callsTo("Set-Disk"), []);
@@ -933,7 +957,7 @@ pwshTest("the Windows scripts that attach a worktree image read-only for a check
 				{ PartitionNumber: 3, Guid: "{P3}", Type: "IFS", Size: 2048, AccessPaths: [OUR_VOLUME] },
 			];
 		});
-		const res = standIn.run(windowsAttachReadOnlyScript(IMG, FOLDER));
+		const res = runSession(standIn, input("detach"));
 		assert.equal(res.exitCode, 0, res.stderr);
 		assert.deepEqual(standIn.callsTo("Add-PartitionAccessPath"), [["3", "3", `${FOLDER}\\`]]);
 	});
@@ -945,43 +969,60 @@ pwshTest("the Windows scripts that attach a worktree image read-only for a check
 			if (disk)
 				disk.partitions = [{ PartitionNumber: 1, Guid: "{R3}", Type: "Reserved", Size: 1024, AccessPaths: [] }];
 		});
-		const res = standIn.run(windowsAttachReadOnlyScript(IMG, FOLDER));
+		const res = runSession(standIn, input());
 		assert.notEqual(res.exitCode, 0);
+		assert.deepEqual(lines(res.stdout), ["ATOMIC_CHECK_READY", "ATOMIC_CHECK_NOT_ATTACHED"]);
 		assert.match(res.stderr, /No data partition found in VHDX/u);
 		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), [[IMG]]);
 	});
 
-	test("doesn't detach an image it didn't manage to attach", () => {
+	test("doesn't detach an image it didn't manage to attach, and gives no outcome", () => {
 		const standIn = standInWith((model) => {
 			withImage(model);
 			model.fail["Mount-DiskImage"] = "The file is in use.";
 		});
-		const res = standIn.run(windowsAttachReadOnlyScript(IMG, FOLDER));
+		const res = runSession(standIn, input());
 		assert.notEqual(res.exitCode, 0);
+		assert.deepEqual(lines(res.stdout), ["ATOMIC_CHECK_READY"]);
 		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), []);
 	});
 
 	test("the detach removes only the check folder's path, then detaches", () => {
 		const standIn = standInWith((model) => {
 			withImage(model);
-			model.attached.push(IMG);
-			model.disks[0]?.partitions[1]?.AccessPaths.push(`${FOLDER}\\`, "C:\\keep\\");
+			model.disks[0]?.partitions[1]?.AccessPaths.push("C:\\keep\\");
 		});
-		const res = standIn.run(windowsDetachReadOnlyScript(IMG, FOLDER));
+		const res = runSession(standIn, input("detach"));
 		assert.equal(res.exitCode, 0, res.stderr);
 		assert.deepEqual(standIn.callsTo("Remove-PartitionAccessPath"), [["3", "2", `${FOLDER}\\`]]);
 		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), [[IMG]]);
 		assert.deepEqual(standIn.read().attached, []);
 	});
 
-	test("the detach still detaches an image whose disk Windows no longer lists", () => {
+	test("the detach still detaches the image when the folder's path can't be removed", () => {
 		const standIn = standInWith((model) => {
-			model.images[IMG] = 3;
+			withImage(model);
+			model.fail["Remove-PartitionAccessPath"] = "Access is denied.";
 		});
-		const res = standIn.run(windowsDetachReadOnlyScript(IMG, FOLDER));
+		const res = runSession(standIn, input("detach"));
 		assert.equal(res.exitCode, 0, res.stderr);
-		assert.deepEqual(standIn.callsTo("Remove-PartitionAccessPath"), []);
+		assert.deepEqual(lines(res.stdout), ["ATOMIC_CHECK_READY", "ATOMIC_CHECK_ATTACHED", "ATOMIC_CHECK_DETACHED"]);
 		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), [[IMG]]);
+		assert.deepEqual(standIn.read().attached, []);
+	});
+
+	test("reports an image Windows still shows attached after the detach", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			model.stuckAttached.push(IMG);
+		});
+		const res = runSession(standIn, input("detach"));
+		assert.notEqual(res.exitCode, 0);
+		assert.deepEqual(lines(res.stdout), [
+			"ATOMIC_CHECK_READY",
+			"ATOMIC_CHECK_ATTACHED",
+			"ATOMIC_CHECK_LEFT_ATTACHED",
+		]);
 	});
 });
 

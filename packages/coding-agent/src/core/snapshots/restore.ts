@@ -18,8 +18,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { chmod, link, lstat, mkdir, mkdtemp, rename, rm, rmdir, unlink } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, link, lstat, mkdir, mkdtemp, rename, rm, unlink } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { snapshotOptionWords } from "../snapshot-storage/errors.js";
 import {
@@ -65,6 +64,7 @@ import {
 } from "./capture.js";
 import { bindStackParentBeforeMount } from "./checkpoint-clone.js";
 import { sha256FileStreaming } from "./compression.js";
+import { checkLeftAttached, detachedImageShowsListing } from "./detached-image.js";
 import {
 	assertExpectedGeneration,
 	assertExpectedSnapshotBase,
@@ -76,7 +76,6 @@ import {
 	assertImageHostRoom,
 	assertMountHelperTarget,
 	assignWorktreeImageIdentity,
-	attachImageReadOnly,
 	type BackingFileStatStamp,
 	backingFileUnchanged,
 	defaultMountHelperImagePath,
@@ -149,7 +148,6 @@ import {
 	type SnapshotRestoreReport,
 	type SnapshotSdkOptions,
 	toSnapshotError,
-	type WorktreeImageFormat,
 } from "./types.js";
 import { readClock, readListingToRecord, worktreeMatchesRecordedListing } from "./worktree-changes.js";
 
@@ -166,51 +164,6 @@ export function localImageUntouched(
 ): boolean {
 	if (recorded === undefined || live === undefined) return false;
 	return filesUnchanged ? sameBackingFile(recorded, live) : backingFileUnchanged(recorded, live);
-}
-
-/**
- * The stamp of the detached Windows or macOS image at `imagePath` when its files show it is untouched although its stamp
- * moved (detaching rewrites the image's own bookkeeping): attached read-only at a private folder, it shows exactly the
- * listing `expectedDigest`, it is the file `expectedFile` names (same device and inode), the attach left it unchanged,
- * and the detach is confirmed. `undefined` whenever that can't be shown, so the caller keeps its stricter rule. An
- * aborted `signal` rejects with its reason once the check is cleaned up.
- */
-export async function detachedImageShowsListing(
-	imagePath: string,
-	format: WorktreeImageFormat,
-	expectedDigest: string | undefined,
-	expectedFile: Pick<BackingFileStatStamp, "dev" | "ino"> | undefined,
-	signal: AbortSignal | undefined,
-): Promise<BackingFileStatStamp | undefined> {
-	if (format !== "apfs-sparseimage" && format !== "vhdx-ntfs") return undefined;
-	if (expectedDigest === undefined || expectedFile === undefined) return undefined;
-	signal?.throwIfAborted();
-	const before = await readBackingFileStamp(imagePath).catch(() => undefined);
-	if (before === undefined || before.dev !== expectedFile.dev || before.ino !== expectedFile.ino) return undefined;
-	const folder = await mkdtemp(join(tmpdir(), "atomic-restore-check-"));
-	let shown = false;
-	let cleanedUp = false;
-	try {
-		const detach = await attachImageReadOnly(imagePath, format, folder, signal);
-		try {
-			shown = await worktreeMatchesRecordedListing(folder, expectedDigest, { signal });
-		} finally {
-			// Throws unless the detach is confirmed, and then nothing below counts the image as untouched.
-			await detach();
-		}
-		// Only an empty folder that is no longer a mount point can be removed.
-		await rmdir(folder);
-		cleanedUp = true;
-	} catch {
-		shown = false;
-	} finally {
-		if (!cleanedUp) await rmdir(folder).catch(() => {});
-	}
-	signal?.throwIfAborted();
-	if (!shown || !cleanedUp) return undefined;
-	const after = await readBackingFileStamp(imagePath).catch(() => undefined);
-	if (after === undefined || !sameBackingFile(before, after) || after.mtimeNs !== before.mtimeNs) return undefined;
-	return after;
 }
 
 const PROGRESS_HEARTBEAT_MS = 4000;
@@ -2182,8 +2135,10 @@ async function restoreSnapshotAttempt(
 				if (!localImageUntouched(localMarker?.imageStamp, flushedStamp, filesUnchangedAtUnmount)) {
 					// Detaching on Windows and macOS rewrites the image's own bookkeeping, so there the files decide, read
 					// from a private read-only attach of the detached image.
+					let leftAttached: string | undefined;
 					const shownUntouched =
 						usesBuiltInMount &&
+						localFormat !== "xfs-raw" &&
 						localMarker !== undefined &&
 						localMarker.chain === chain &&
 						resolve(localMarker.imagePath) === resolve(targetImagePath)
@@ -2193,11 +2148,14 @@ async function restoreSnapshotAttempt(
 									localMarker.worktreeListingDigest,
 									localMarker.imageStamp,
 									options.signal,
-								)
+								).catch((error: unknown) => {
+									leftAttached = checkLeftAttached(error);
+									return undefined;
+								})
 							: undefined;
 					if (shownUntouched === undefined) {
 						return await abortKeepLocal(
-							`Local worktree image "${targetImagePath}" had uncommitted writes flushed on unmount or changed during staging; keeping local files unchanged. ${keepLocalAdvice(chain, mountPoint, options)}`,
+							`Local worktree image "${targetImagePath}" had uncommitted writes flushed on unmount or changed during staging; keeping local files unchanged. ${leftAttached !== undefined ? `${leftAttached} ` : ""}${keepLocalAdvice(chain, mountPoint, options)}`,
 						);
 					}
 					checkedStamp = shownUntouched;
@@ -2359,7 +2317,9 @@ async function restoreSnapshotAttempt(
 			let skippedUnacknowledged: number | undefined;
 
 			// Puts the previous image back, `false` when it can't be sure the restored image is still untouched (it
-			// stays, the previous image stays aside, and restore.json keeps naming both).
+			// stays, the previous image stays aside, and restore.json keeps naming both). A read-only check it left
+			// attached is named in the error the restore fails with.
+			let rollbackLeftAttached: string | undefined;
 			const rollbackLocalSwap = async (): Promise<boolean> => {
 				const installedStamp = installedMarker.installedStamp!;
 				// Mounting writes bookkeeping into the image, so on the built-in Linux mount the files decide, under the
@@ -2390,14 +2350,17 @@ async function restoreSnapshotAttempt(
 						// Detaching on Windows and macOS rewrites the image's own bookkeeping: there its files decide, read
 						// from a private read-only attach, against the listing read right after it was mounted.
 						const shown =
-							usesBuiltInMount && !fenced
+							usesBuiltInMount && localFormat !== "xfs-raw" && !fenced
 								? await detachedImageShowsListing(
 										targetImagePath,
 										localFormat,
 										mountedListing,
 										installedStamp,
 										options.signal,
-									)
+									).catch((error: unknown) => {
+										rollbackLeftAttached = checkLeftAttached(error);
+										return undefined;
+									})
 								: undefined;
 						if (shown === undefined) return false;
 						checkedFile = shown;
@@ -2579,7 +2542,9 @@ async function restoreSnapshotAttempt(
 					}
 				}
 			} catch (mountOrCasErr) {
-				if (!(await rollbackLocalSwap()) && backupImagePath) {
+				const rolledBack = await rollbackLocalSwap();
+				const stillAttached = rollbackLeftAttached !== undefined ? ` ${rollbackLeftAttached}` : "";
+				if (!rolledBack && backupImagePath) {
 					const failure = toSnapshotError(mountOrCasErr);
 					throw new SnapshotError({
 						code: failure.code,
@@ -2592,7 +2557,22 @@ async function restoreSnapshotAttempt(
 						...(failure.helperCode !== undefined ? { helperCode: failure.helperCode } : {}),
 						message:
 							`${failure.message} The restored image stays at "${targetImagePath}" because it may have been written to while mounted; ` +
-							`your previous image is kept at "${backupImagePath}". Keep the one you want at "${targetImagePath}", delete the other, then retry.`,
+							`your previous image is kept at "${backupImagePath}". Keep the one you want at "${targetImagePath}", delete the other, then retry.${stillAttached}`,
+						retryable: false,
+						cause: mountOrCasErr,
+					});
+				}
+				if (stillAttached !== "") {
+					const failure = toSnapshotError(mountOrCasErr);
+					throw new SnapshotError({
+						code: failure.code,
+						...(failure.conflict !== undefined ? { conflict: failure.conflict } : {}),
+						...(failure.headGeneration !== undefined ? { headGeneration: failure.headGeneration } : {}),
+						...(failure.expectedGeneration !== undefined
+							? { expectedGeneration: failure.expectedGeneration }
+							: {}),
+						...(failure.headUpdatedAt !== undefined ? { headUpdatedAt: failure.headUpdatedAt } : {}),
+						message: `${failure.message}${stillAttached}`,
 						retryable: false,
 						cause: mountOrCasErr,
 					});

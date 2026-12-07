@@ -6,6 +6,7 @@
 	},
 	"internalEnv": {
 		"ATOMIC_BUNDLED_BUILD": "Internal, not for users: the release build sets it in the compiled binary.",
+		"ATOMIC_CHECK_IMAGE": "Internal, not for users: Atomic passes the worktree image path to the PowerShell process that checks the detached image read-only.",
 		"ATOMIC_CODING_AGENT": "Internal, not for users: Atomic sets it to true in its own process and reads it to tell when it runs from the release launcher.",
 		"ATOMIC_DEBUG_SETTING": "Internal, not for users: Atomic passes the debug setting to its child processes with it; users set ATOMIC_DEBUG.",
 		"ATOMIC_HOST_STORAGE_ADAPTERS": "Internal, not for users: a process passes the storage adapters it loaded to the processes it starts.",

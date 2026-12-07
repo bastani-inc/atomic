@@ -18,6 +18,7 @@ import {
 	programFolders,
 	windowsPowerShell,
 } from "../../packages/coding-agent/src/core/snapshots/host-tools.js";
+import { WindowsReadOnlyCheckSession } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import { isSnapshotError, runCommandAsync } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { windowsAccountLabel } from "../../packages/coding-agent/src/core/snapshots/private-state.js";
 
@@ -159,6 +160,28 @@ describe("the folders Windows programs are looked for in", () => {
 	});
 });
 
+describe.skipIf(process.platform === "win32")("the read-only check's PowerShell session, off Windows", () => {
+	test("runs only a powershell.exe from PATH's absolute folders, never one in the current folder", async () => {
+		const repo = makeTempDir();
+		const marker = join(makeTempDir(), "ran-from-the-repo");
+		program(repo, "powershell.exe", "repo", marker);
+		const previousPath = process.env.PATH;
+		// `.` names the current folder, and comes first; no other folder on PATH has a powershell.exe.
+		process.env.PATH = `.:${makeTempDir()}`;
+		process.chdir(repo);
+		let session: WindowsReadOnlyCheckSession;
+		try {
+			session = await WindowsReadOnlyCheckSession.start(join(repo, "image.vhdx"));
+		} finally {
+			process.env.PATH = previousPath;
+		}
+
+		assert.equal(await session.attach(join(repo, "check")), undefined);
+		assert.equal(session.errorText, "powershell.exe isn't installed.");
+		assert.equal(existsSync(marker), false, "the powershell.exe in the current folder never ran");
+	});
+});
+
 describe.skipIf(process.platform !== "win32")("PowerShell, as the snapshot code runs it on Windows", () => {
 	/** A `powershell.exe` in `folder` that isn't PowerShell: it prints the account name instead. */
 	function impostor(folder: string): void {
@@ -177,6 +200,24 @@ describe.skipIf(process.platform !== "win32")("PowerShell, as the snapshot code 
 		assert.equal((await runCommandAsync("powershell.exe", args)).stdout.trim(), "real-powershell");
 		// The account names Windows gives through PowerShell too.
 		assert.equal(await windowsAccountLabel("S-1-5-32-544"), "BUILTIN\\Administrators, S-1-5-32-544");
+	});
+
+	test("the read-only check's session is Windows' own, never a powershell.exe on PATH or in the folder Atomic runs in", async () => {
+		const repo = makeTempDir();
+		impostor(repo);
+		const previousPath = process.env.PATH;
+		process.env.PATH = `${repo};${previousPath ?? ""}`;
+		process.chdir(repo);
+		let session: WindowsReadOnlyCheckSession;
+		try {
+			session = await WindowsReadOnlyCheckSession.start(join(repo, "no-such-image.vhdx"));
+		} finally {
+			process.env.PATH = previousPath;
+		}
+		// PowerShell runs the check's script, which can't attach an image that isn't there and says why on its error
+		// output; the impostor prints only the account name, on its standard output.
+		assert.equal(await session.attach(join(repo, "check")), undefined);
+		assert.notEqual(session.errorText, "", "PowerShell ran the check's script");
 	});
 
 	test("a program found only in the current folder is missing", async () => {

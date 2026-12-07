@@ -6,7 +6,7 @@
  * volume shows given by the test.
  */
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
@@ -24,7 +24,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/worktree-changes.js", as
 	return { ...real, worktreeMatchesRecordedListing: async () => listing.matches };
 });
 
-const { detachedImageShowsListing } = await import("../../packages/coding-agent/src/core/snapshots/restore.js");
+const { detachedImageShowsListing } = await import("../../packages/coding-agent/src/core/snapshots/detached-image.js");
 
 const DIGEST = "d".repeat(64);
 const roots: string[] = [];
@@ -78,7 +78,18 @@ async function image(
 					'printf "%s" "$folder" > "$ATOMIC_TEST_FOLDER_FILE"',
 					`if [ "$1" = attach ]; then ${steps.attach ?? "exit 0"}; else ${steps.detach ?? "exit 0"}; fi`,
 				].join("\n")
-			: "exit 0";
+			: [
+					// The Windows check's PowerShell session: ready, read the folder, attached; read the next line, detached.
+					'case "$*" in',
+					"*ATOMIC_CHECK_READY*)",
+					"  echo ATOMIC_CHECK_READY",
+					"  IFS= read -r line || exit 0",
+					"  echo ATOMIC_CHECK_ATTACHED",
+					"  IFS= read -r next",
+					"  echo ATOMIC_CHECK_DETACHED",
+					"  ;;",
+					"esac",
+				].join("\n");
 	writeFileSync(join(bin, tool), `#!/bin/sh\necho "$*" >> "$ATOMIC_TEST_CALLS"\n${script}\nexit 0\n`);
 	chmodSync(join(bin, tool), 0o755);
 	previousEnv ??= {
@@ -107,7 +118,7 @@ describe.skipIf(process.platform === "win32")("whether a detached image shows it
 	test("a Windows image is checked through its own read-only attach, as a macOS one is", async () => {
 		const at = await image("powershell.exe");
 		assert.deepEqual(await detachedImageShowsListing(at.path, "vhdx-ntfs", DIGEST, at.stamp, undefined), at.stamp);
-		assert.equal(at.calls().length, 2, "one attach and one detach");
+		assert.equal(at.calls().length, 1, "one PowerShell session attached and detached the image");
 	});
 
 	test("nothing is attached for a worktree that recorded no listing or no image file", async () => {
@@ -142,12 +153,10 @@ describe.skipIf(process.platform === "win32")("whether a detached image shows it
 		// The detach says it is done but leaves a file behind, so the folder is no empty, unmounted folder.
 		const at = await image("hdiutil", { detach: 'touch "$folder/left-behind"' });
 		assert.equal(await check(at), undefined);
-		// The check's own folder in the system's temporary folder, left behind with the file in it.
+		// The check's own folder beside the image, left behind with the file in it.
 		const folder = at.folder();
-		assert.equal(dirname(folder), tmpdir());
-		assert.match(basename(folder), /^atomic-restore-check-/u);
-		rmSync(join(folder, "left-behind"));
-		rmdirSync(folder);
+		assert.equal(dirname(folder), at.root);
+		assert.match(basename(folder), /^\.atomic-image-check-/u);
 	});
 
 	test("is no when the image file was written, replaced or removed while it was checked", async () => {
