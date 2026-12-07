@@ -50,7 +50,7 @@ The package exports the following native modules and helpers:
 - **Advisory file locks and atomic renames:** `AdvisoryLock`, `tryAdvisoryLock()`, `tryAdvisoryLockAsync()`, `trySharedAdvisoryLock()`, `trySharedAdvisoryLockAsync()`, `renameNoReplace()`, and `renameNoReplaceAsync()` coordinate cross-process file access.
 - **Runtime and OS helpers:** `nativeVersion()`, `pendingStdinInput()`, `signalIgnored()`, `watchSessionEnd()`, and Windows directory security, file-pinning, and monotonic clock helpers.
 - **Panic output buffering:** `setPanicOutput("buffer")` keeps Rust panic-hook output from non-JavaScript threads off stderr while a TUI owns the terminal, and `takePanicMessages()` collects those messages. `setPanicOutput("stderr")` (default) prints them directly as Rust does.
-- **Abort-time panic flush:** Panics on a JavaScript thread (or panics Rust can't unwind) still print, flushing buffered messages to stderr first. On Windows, if a destructor panics during unwind and aborts in the C++ runtime, flushing waits at most two seconds so a blocked stderr doesn't hang exit.
+- **Abort-time panic flush:** Panics on a JavaScript thread (or panics Rust can't unwind) still print, flushing buffered messages to stderr first. On Windows, if a destructor panics during unwind and aborts in the C++ runtime, flushing is best effort: Atomic tries to flush the buffer and waits at most two seconds, so a blocked stderr doesn't hang exit.
 
 ## Supported platforms
 
