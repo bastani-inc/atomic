@@ -4,6 +4,7 @@ import { afterEach, test, vi } from "vitest";
 import {
 	DurableEndedQueue,
 	type DurableEndedQueueHost,
+	ENDED_QUEUE_MARKER_WAIT_MS,
 	ENDED_QUEUE_OPEN_WAIT_ENV,
 	ENDED_QUEUE_OPEN_WAIT_MS,
 	ENDED_QUEUE_TOTAL_WAIT_MS,
@@ -235,4 +236,38 @@ test("a store that opens while the broker writes the marker that gives it up is 
 	assert.equal(closed, true, "the store that opened too late is closed");
 	assert.equal(queue.durable, false);
 	assert.notEqual(queue.storeId, "late-store");
+});
+
+test("a marker the disk never finishes writing holds the decision for a bounded time, then the queue is kept in memory", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	cleanups.push(() => {
+		vi.useRealTimers();
+	});
+	const logs: string[] = [];
+	const queue = new DurableEndedQueue({
+		routingStarted: () => undefined,
+		storeCodeLoaded: () => Promise.resolve(),
+		openStore: async () => new Promise<never>(() => {}),
+		retireStore: () => new Promise<void>(() => {}),
+		budget: new EndedChildWakeBudget(),
+		delivered: () => "unknown",
+		log: (text) => logs.push(text),
+	});
+	cleanups.push(() => queue.close());
+	let decided = false;
+	void queue
+		.decide(() => {})
+		.then(() => {
+			decided = true;
+		});
+
+	await vi.advanceTimersByTimeAsync(ENDED_QUEUE_OPEN_WAIT_MS + ENDED_QUEUE_MARKER_WAIT_MS - 1);
+	assert.equal(decided, false, "the decision waits for the marker within the bound");
+	await vi.advanceTimersByTimeAsync(1);
+	assert.equal(decided, true, "and no longer");
+	assert.equal(queue.durable, false);
+	assert.ok(
+		logs.some((line) => line.includes("marking their store as given up took longer")),
+		logs.join("\n"),
+	);
 });

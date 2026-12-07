@@ -2625,11 +2625,11 @@ class IntercomBroker {
       await store.close().catch(() => {});
       return undefined;
     }
-    if (retire && this.holdsIntercomDirectory()) rmSync(marker, { force: true });
+    if (retire && this.ownsEndedQueueRecords()) rmSync(marker, { force: true });
     // This broker holds the store now: recorded at once, without the store's write lock, so the next broker can tell it
     // replaced this one (a write to the store can wait on another process's lock, or fail).
     try {
-      if (!this.holdsIntercomDirectory()) throw new Error("its Intercom directory was removed");
+      if (!this.ownsEndedQueueRecords()) throw new Error("its Intercom directory is no longer this broker's");
       writeFileSync(this.endedQueueHolderRecord(), JSON.stringify({ storeId: store.id, pid: String(process.pid) }), {
         mode: 0o600,
       });

@@ -32,6 +32,13 @@ import type {
  * shared `storage`, it counts from when multi-node routing has started: the store opens in its database.
  */
 export const ENDED_QUEUE_OPEN_WAIT_MS = 2_000;
+
+/**
+ * How long a broker that gave its store up waits for the marker that says so before it tells its sessions their messages
+ * are kept in memory: the marker's write runs off the broker's thread, and a disk that never finishes it must not hold
+ * the sends waiting on that decision for good.
+ */
+export const ENDED_QUEUE_MARKER_WAIT_MS = 5_000;
 /**
  * Test-only override of {@link ENDED_QUEUE_OPEN_WAIT_MS} for the decision at the first registration, in milliseconds. A
  * longer wait also lengthens {@link ENDED_QUEUE_TOTAL_WAIT_MS} to it, so it holds while routing starts too.
@@ -407,12 +414,24 @@ export class DurableEndedQueue {
 			} catch (error) {
 				written = Promise.reject(error);
 			}
-			void written
-				.catch(() => {})
-				.finally(() => {
-					transitionToReady();
-					resolveDecided();
-				});
+			// Within a bound: a disk that never finishes the marker's write does not hold the sends waiting on this decision
+			// for good. Past it, or when the write failed, the queue is kept in memory all the same, as when the synchronous
+			// write failed: the failure is logged by the host.
+			let bound: ReturnType<typeof setTimeout> | undefined;
+			const deadline = new Promise<void>((resolve) => {
+				bound = setTimeout(() => {
+					this.host.log(
+						`Intercom broker keeps messages for subagents that ended in memory only: marking their store as given up took longer than ${ENDED_QUEUE_MARKER_WAIT_MS} ms`,
+					);
+					resolve();
+				}, ENDED_QUEUE_MARKER_WAIT_MS);
+				bound.unref();
+			});
+			void Promise.race([written.catch(() => {}), deadline]).finally(() => {
+				clearTimeout(bound);
+				transitionToReady();
+				resolveDecided();
+			});
 		};
 		const wait = (ms: number) => {
 			const timer = setTimeout(() => {
