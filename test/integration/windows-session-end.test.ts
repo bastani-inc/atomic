@@ -23,15 +23,6 @@ const ENDLESS_HANDLER_WORK_MS = 10 * CLI_TIMEOUT_MS;
 const SESSION_ENDED_EXIT_CODE = 0xc000013a;
 /** How long Windows waits for a program at the end of the session before it says the program keeps it waiting. */
 const WINDOWS_SESSION_END_WAIT_MS = 5_000;
-/** The longest Atomic's own shutdown runs once Windows says the session ends. */
-const CONSOLE_CLOSED_SHUTDOWN_MS = WINDOWS_SESSION_END_WAIT_MS - 1_000;
-/**
- * Headroom on a loaded Windows runner for timer scheduling, ending the engine, and writing the shutdown record at exit.
- * Kept strictly below the 6 s lost-terminal bound (`ENGINE_SHUTDOWN_GRACE_MS + 1_000`) so dropping the session-end
- * bound still fails. Post-JS process teardown (`ExitProcess` after `WM_ENDSESSION` has already returned) can push
- * `exitedAfterMs` past 5 s under load while Windows itself only waits for `heldMs` (< 5 s).
- */
-const EXIT_HEADROOM_MS = 1_500;
 /** WS_EX_APPWINDOW: a window with it gets a taskbar button even when it is not visible. */
 const WS_EX_APPWINDOW = 0x40000;
 /** Longer than a killed process takes to be gone, however loaded the machine. */
@@ -132,9 +123,10 @@ export default (pi) => {
 }
 
 /**
- * Atomic ended itself within its 4 s session-end shutdown bound (with headroom for timer and exit-handler work under
- * load, strictly below the 6 s lost-terminal bound), and its window returned from WM_ENDSESSION(TRUE) within Windows's
- * 5 s wait.
+ * Atomic reached its own JS exit (`process.once("exit")` writing the host shutdown phase record) within Windows's 5 s
+ * wait counted from when `WM_ENDSESSION(TRUE)` was sent — including notice delivery, any synchronous pre-phase work,
+ * the 4 s shutdown bound, and killing child processes, while excluding post-JS Windows `ExitProcess` teardown that can
+ * take seconds on a loaded CI runner after `WM_ENDSESSION` has already returned (`heldMs < 5 s`).
  */
 function assertExitedWithinBound(ended: EndedSession): void {
 	assert.notEqual(ended.run.exitedAfterMs, undefined, "Atomic did not exit before the wait expired");
@@ -144,9 +136,10 @@ function assertExitedWithinBound(ended: EndedSession): void {
 		shutdown,
 		`Atomic did not end itself: it exited ${ended.run.exitedAfterMs} ms after the session ended, ${session ? `${session.durationMs} ms into its session, after its shutdown began` : "before its shutdown began"}`,
 	);
+	const jsExitedAfterMs = Date.parse(shutdown.at) + shutdown.durationMs - ended.run.sentAtEpochMs;
 	assert.ok(
-		shutdown.durationMs < CONSOLE_CLOSED_SHUTDOWN_MS + EXIT_HEADROOM_MS,
-		`Atomic exited ${shutdown.durationMs} ms after its shutdown began (${ended.run.exitedAfterMs} ms after the session ended, window held ${ended.run.heldMs} ms)`,
+		jsExitedAfterMs < WINDOWS_SESSION_END_WAIT_MS,
+		`Atomic reached JS exit ${jsExitedAfterMs.toFixed(1)} ms after the session ended (shutdown phase ${shutdown.durationMs} ms, OS exit ${ended.run.exitedAfterMs} ms, window held ${ended.run.heldMs} ms)`,
 	);
 	assert.ok(ended.run.heldMs < WINDOWS_SESSION_END_WAIT_MS, `the window kept Windows waiting ${ended.run.heldMs} ms`);
 }

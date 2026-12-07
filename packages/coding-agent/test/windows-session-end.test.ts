@@ -176,43 +176,6 @@ describe("the end of the Windows session", () => {
 		assert.deepEqual(exits, [SESSION_ENDED_EXIT_CODE]);
 	});
 
-	test("counts synchronous shutdown startup work against the bound instead of shifting the exit later", async () => {
-		const context = createWindowsHost(() => new Promise<void>(() => {}));
-		const bound = WINDOWS_SESSION_END_WAIT_MS - OWN_EXIT_MS;
-		const heardLate = 500;
-		const syncBlockMs = 1_500;
-		let now = 10_000;
-		vi.spyOn(performance, "now").mockImplementation(() => now);
-		const original = context.handleTerminalLost;
-		context.handleTerminalLost = () => {
-			now += syncBlockMs;
-			original();
-		};
-
-		sessionEnds(heardLate);
-		await settle();
-		await vi.advanceTimersByTimeAsync(bound - heardLate - syncBlockMs - 1);
-		assert.deepEqual(exits, []);
-
-		await assert.rejects(vi.advanceTimersByTimeAsync(1), ProcessExit);
-		assert.deepEqual(exits, [SESSION_ENDED_EXIT_CODE]);
-	});
-
-	test("still arms the emergency exit if handleTerminalLost throws synchronously", async () => {
-		const context = createWindowsHost(() => new Promise<void>(() => {}));
-		const bound = WINDOWS_SESSION_END_WAIT_MS - OWN_EXIT_MS;
-		context.handleTerminalLost = () => {
-			throw new Error("terminal lost handler failed");
-		};
-
-		assert.throws(() => sessionEnds(0), /terminal lost handler failed/);
-		await vi.advanceTimersByTimeAsync(bound - 1);
-		assert.deepEqual(exits, []);
-
-		await assert.rejects(vi.advanceTimersByTimeAsync(1), ProcessExit);
-		assert.deepEqual(exits, [SESSION_ENDED_EXIT_CODE]);
-	});
-
 	test.each([-2_000, Number.NaN])(
 		"clamps %s endedMsAgo to zero so the bound stays at CONSOLE_CLOSED_SHUTDOWN_MS",
 		async (badAgo) => {

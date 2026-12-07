@@ -21,6 +21,8 @@ export interface EndedSessionRun {
 	readonly ranAfterCancel: boolean;
 	/** How long the window held WM_ENDSESSION(TRUE) before it answered or its process was gone. */
 	readonly heldMs: number;
+	/** UTC epoch milliseconds right before WM_ENDSESSION(TRUE) was sent. */
+	readonly sentAtEpochMs: number;
 	/** The program's exit status, read through its process handle, or `undefined` if it outlived the wait. */
 	readonly exitCode: number | undefined;
 	/** How long after WM_ENDSESSION(TRUE) was sent the program exited, by the operating system's record of its exit. */
@@ -201,6 +203,7 @@ try {
   $result.ranAfterCancel = -not [AtomicEndedSession]::WaitForExit(500)
   # WM_ENDSESSION(TRUE): the sign-out goes ahead.
   $sentAt = [DateTime]::UtcNow.ToFileTimeUtc()
+  $result.sentAtEpochMs = ($sentAt / 10000) - 11644473600000
   $clock = [Diagnostics.Stopwatch]::StartNew()
   [void][AtomicEndedSession]::Send(0x16, 1, [uint32]$params.timeoutMs)
   $result.heldMs = $clock.ElapsedMilliseconds
