@@ -54,6 +54,7 @@ function steeredChat(queued: string[], overrides: Partial<ChatSessionHostOpts> =
 		{ style, editorTheme, isStreaming: () => true, steering, ...overrides },
 		{
 			renderEntry: (): Component => ({ render: () => [], invalidate: () => {} }),
+			redrawKept: () => {},
 			transcriptCacheKey: () => "",
 		},
 	);
