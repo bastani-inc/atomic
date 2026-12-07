@@ -2,6 +2,20 @@
 
 A mutation-testing re-score of #7043's changes at a9d57172 left these mutants alive in the RPC files. Each one below was applied by hand and the focused tests run; every other survivor in these files is killed by a test. None of them can change behaviour. Line:column numbers are a9d57172's.
 
+A later re-score at e66416c9cb numbers nine of them differently in rpc-command-handler.ts; each was applied again by hand on main, and the reasons below still hold:
+
+| a9d57172 | e66416c9cb |
+| --- | --- |
+| 947:15 | 1147:15 |
+| 948:14 | 1148:14 |
+| 958:15 | 1158:15 |
+| 959:14 | 1159:14 |
+| 1014:14 | 1214:14 |
+| 1015:14 | 1215:14 |
+| 1016:14 | 1216:14 |
+| 1018:26 | 1218:26 |
+| 1019:9 | 1219:9 |
+
 ## packages/coding-agent/src/modes/rpc/rpc-error-decoding.ts
 
 - 63:8, 64:8, 67:8, 70:8 `assertRpcSuccess`: changing `response.errorDetails.<field> !== undefined` to `true` can't change behaviour because it only adds `<field>: undefined` to the `SnapshotError` init, and the `SnapshotError` constructor sets `conflict`, `headGeneration`, `expectedGeneration` and `headUpdatedAt` only when they are defined.
