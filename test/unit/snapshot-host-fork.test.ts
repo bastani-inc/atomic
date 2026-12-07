@@ -376,7 +376,7 @@ describe.skipIf(process.platform === "win32")("a host fork", () => {
 		assert.deepEqual(pool.helper.ops, []);
 	});
 
-	test("keeps its image when the helper refuses the attach, says nothing holds it, and forks again once it's deleted", async () => {
+	test("keeps its image when the helper refuses the attach, says to check nothing else holds it, and forks again once it's deleted", async () => {
 		const pool = await forkHost();
 		const fork = () =>
 			hostForkSnapshot({
@@ -391,8 +391,9 @@ describe.skipIf(process.platform === "win32")("a host fork", () => {
 		assert.equal(refused.helperCode, "bad-record");
 		assert.match(
 			refused.message,
-			/The mount helper refused the image, so nothing holds it: Atomic left it at ".*w1\.img"/u,
+			/The mount helper refused the image, which shows only that this fork didn't attach it: Atomic left it at ".*w1\.img"/u,
 		);
+		assert.match(refused.message, /Check that nothing else holds it before you delete it/u);
 		assert.ok(existsSync(pool.image("w1")), "the image stays");
 		// Following the advice: the image goes, and the corrected fork runs.
 		rmSync(pool.image("w1"));
