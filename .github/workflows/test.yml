@@ -2,6 +2,7 @@ name: Tests
 
 env:
   PREK_DISABLE_INSTALL: "1"
+  ATOMIC_TELEMETRY: "0"
 
 permissions:
   contents: read

@@ -1,5 +1,8 @@
 name: macOS tests
 
+env:
+  ATOMIC_TELEMETRY: "0"
+
 # Maintainer-only: no pull-request trigger. It runs chosen test files on macOS against the ref it is dispatched on.
 # test.yml runs the root unit and integration suites on macOS for every pull request; this covers the coding-agent
 # suite, the native Rust tests and single files. See docs/ci.md ("macOS test dispatch").

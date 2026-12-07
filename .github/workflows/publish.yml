@@ -588,6 +588,8 @@ jobs:
         run: ./scripts/build-binaries.sh --skip-deps --platform linux-x64
       - name: Smoke Linux release archive
         shell: bash
+        env:
+          ATOMIC_TELEMETRY: "0"
         run: |
           set -euo pipefail
           smoke="$RUNNER_TEMP/atomic-linux-smoke"
@@ -684,6 +686,8 @@ jobs:
         run: ./scripts/build-binaries.sh --use-staged-natives --skip-install --offline-model-data --platform windows-x64
       - name: Smoke Windows release archive
         shell: pwsh
+        env:
+          ATOMIC_TELEMETRY: "0"
         run: |
           $ErrorActionPreference = "Stop"
           $smoke = Join-Path $env:RUNNER_TEMP "atomic-windows-smoke"

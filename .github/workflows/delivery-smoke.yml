@@ -1,5 +1,8 @@
 name: Delivery smoke
 
+env:
+  ATOMIC_TELEMETRY: "0"
+
 # Builds the release archive for linux-x64, windows-x64 and darwin-arm64 the way the release-archive jobs do, runs the
 # delivery smoke on each archive's binary, and fails when a delivery or memory guarantee breaks: shell notices, steers
 # and Intercom messages arrive once and in order, the engine's memory stays flat, and history searches stay off the

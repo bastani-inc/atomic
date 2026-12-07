@@ -1,10 +1,20 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import { VERSION, VERSION_ADOPTION_ENDPOINT } from "../src/config.js";
-import { SettingsManager } from "../src/core/settings-manager.js";
+import { FileSettingsStorage, SettingsManager } from "../src/core/settings-manager.js";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.js";
 import { engineLaunch } from "../src/modes/interactive-engine/engine-prewarm.ts";
 import { preloadChangelog } from "../src/utils/changelog.js";
@@ -12,8 +22,36 @@ import { getPiUserAgent } from "../src/utils/pi-user-agent.js";
 import { applyOfflineEnvironment } from "../src/utils/startup-environment.ts";
 
 const VERSION_ADOPTION_ORIGIN = "https://atomic-version-adoption.bastani-atomic.workers.dev/v1/version-adoption";
+const RELEASE_VERSION = "1.2.3";
 
 const changelogFixture = vi.hoisted(() => ({ path: "" }));
+const renameHook = vi.hoisted(() => ({ afterRename: undefined as (() => void) | undefined }));
+const boundReleaseHook = vi.hoisted(() => ({
+	wrapRelease: undefined as ((release: () => Promise<void>) => () => Promise<void>) | undefined,
+}));
+
+vi.mock("../src/core/rename-retry.ts", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../src/core/rename-retry.ts")>();
+	return {
+		...actual,
+		renameReplacingAsync: async (...args: Parameters<typeof actual.renameReplacingAsync>) => {
+			await actual.renameReplacingAsync(...args);
+			renameHook.afterRename?.();
+		},
+	};
+});
+
+vi.mock("../src/core/snapshot-storage/bound-directory.js", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../src/core/snapshot-storage/bound-directory.js")>();
+	return {
+		...actual,
+		bindDirectory: async (...args: Parameters<typeof actual.bindDirectory>) => {
+			const bound = await actual.bindDirectory(...args);
+			if (!bound || !boundReleaseHook.wrapRelease) return bound;
+			return { ...bound, release: boundReleaseHook.wrapRelease(bound.release) };
+		},
+	};
+});
 
 vi.mock("../src/modes/interactive/interactive-mode-deps.js", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("../src/modes/interactive/interactive-mode-deps.js")>();
@@ -74,15 +112,18 @@ function writeChangelog(content: string): void {
 }
 
 let tempDir: string | undefined;
+const SAVED_ENV_KEYS = ["ATOMIC_TELEMETRY", "PI_TELEMETRY", "ATOMIC_OFFLINE", "PI_OFFLINE"] as const;
+let savedEnv: Partial<Record<(typeof SAVED_ENV_KEYS)[number], string | undefined>> = {};
 
 beforeEach(() => {
 	tempDir = mkdtempSync(join(tmpdir(), "version-adoption-"));
 	changelogFixture.path = join(tempDir, "CHANGELOG.md");
 	writeChangelog("# Changelog\n\n## [Unreleased]\n");
-	delete process.env.ATOMIC_TELEMETRY;
-	delete process.env.PI_TELEMETRY;
-	delete process.env.ATOMIC_OFFLINE;
-	delete process.env.PI_OFFLINE;
+	savedEnv = {};
+	for (const key of SAVED_ENV_KEYS) {
+		savedEnv[key] = process.env[key];
+		delete process.env[key];
+	}
 });
 
 afterEach(() => {
@@ -90,14 +131,16 @@ afterEach(() => {
 	vi.unstubAllEnvs();
 	vi.restoreAllMocks();
 	changelogFixture.path = "";
+	renameHook.afterRename = undefined;
+	boundReleaseHook.wrapRelease = undefined;
 	if (tempDir) {
 		rmSync(tempDir, { recursive: true, force: true });
 		tempDir = undefined;
 	}
-	delete process.env.ATOMIC_TELEMETRY;
-	delete process.env.PI_TELEMETRY;
-	delete process.env.ATOMIC_OFFLINE;
-	delete process.env.PI_OFFLINE;
+	for (const key of SAVED_ENV_KEYS) {
+		if (savedEnv[key] === undefined) delete process.env[key];
+		else process.env[key] = savedEnv[key];
+	}
 });
 
 describe("version-adoption telemetry", () => {
@@ -231,7 +274,10 @@ describe("version-adoption opt-outs", () => {
 	it("skips when enableInstallTelemetry is false", () => {
 		const fetchMock = vi.fn();
 		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
-		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory({ enableInstallTelemetry: false }) }, VERSION);
+		reportInstallTelemetry(
+			{ settingsManager: SettingsManager.inMemory({ enableInstallTelemetry: false }) },
+			RELEASE_VERSION,
+		);
 		assert.equal(fetchMock.mock.calls.length, 0);
 	});
 
@@ -239,7 +285,7 @@ describe("version-adoption opt-outs", () => {
 		vi.stubEnv("ATOMIC_TELEMETRY", value);
 		const fetchMock = vi.fn();
 		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
-		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, VERSION);
+		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, RELEASE_VERSION);
 		assert.equal(fetchMock.mock.calls.length, 0);
 	});
 
@@ -247,7 +293,10 @@ describe("version-adoption opt-outs", () => {
 		vi.stubEnv("ATOMIC_TELEMETRY", value);
 		const fetchMock = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
 		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
-		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory({ enableInstallTelemetry: false }) }, VERSION);
+		reportInstallTelemetry(
+			{ settingsManager: SettingsManager.inMemory({ enableInstallTelemetry: false }) },
+			RELEASE_VERSION,
+		);
 		assert.equal(fetchMock.mock.calls.length, 1);
 	});
 
@@ -255,7 +304,7 @@ describe("version-adoption opt-outs", () => {
 		vi.stubEnv("PI_TELEMETRY", "0");
 		const fetchMock = vi.fn();
 		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
-		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, VERSION);
+		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, RELEASE_VERSION);
 		assert.equal(fetchMock.mock.calls.length, 0);
 	});
 
@@ -265,12 +314,15 @@ describe("version-adoption opt-outs", () => {
 
 		vi.stubEnv("ATOMIC_TELEMETRY", "0");
 		vi.stubEnv("PI_TELEMETRY", "1");
-		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, VERSION);
+		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, RELEASE_VERSION);
 		assert.equal(fetchMock.mock.calls.length, 0);
 
 		vi.stubEnv("ATOMIC_TELEMETRY", "1");
 		vi.stubEnv("PI_TELEMETRY", "0");
-		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory({ enableInstallTelemetry: false }) }, VERSION);
+		reportInstallTelemetry(
+			{ settingsManager: SettingsManager.inMemory({ enableInstallTelemetry: false }) },
+			RELEASE_VERSION,
+		);
 		assert.equal(fetchMock.mock.calls.length, 1);
 	});
 
@@ -279,7 +331,16 @@ describe("version-adoption opt-outs", () => {
 		vi.stubEnv("ATOMIC_TELEMETRY", "1");
 		const fetchMock = vi.fn();
 		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
-		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, VERSION);
+		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, RELEASE_VERSION);
+		assert.equal(fetchMock.mock.calls.length, 0);
+	});
+
+	it("skips dev placeholder version 0.0.0 and empty versions even when ATOMIC_TELEMETRY=1", () => {
+		vi.stubEnv("ATOMIC_TELEMETRY", "1");
+		const fetchMock = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
+		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, "0.0.0");
+		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, "  ");
 		assert.equal(fetchMock.mock.calls.length, 0);
 	});
 
@@ -312,7 +373,9 @@ describe("version-adoption nonblocking failure", () => {
 				}),
 		);
 		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
-		assert.doesNotThrow(() => reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, VERSION));
+		assert.doesNotThrow(() =>
+			reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, RELEASE_VERSION),
+		);
 		assert.equal(settled, false);
 		assert.equal(fetchMock.mock.calls.length, 1);
 		const requested = new URL(fetchUrl(fetchMock.mock.calls[0]![0]));
@@ -330,7 +393,9 @@ describe("version-adoption nonblocking failure", () => {
 		try {
 			const fetchMock = vi.fn(() => Promise.reject(new Error("network down")));
 			vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
-			assert.doesNotThrow(() => reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, VERSION));
+			assert.doesNotThrow(() =>
+				reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, RELEASE_VERSION),
+			);
 			await Promise.resolve();
 			await Promise.resolve();
 			assert.equal(fetchMock.mock.calls.length, 1);
@@ -366,7 +431,9 @@ describe("version-adoption nonblocking failure", () => {
 			vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
 			vi.useFakeTimers();
 			installFakeTimerAbortTimeout();
-			assert.doesNotThrow(() => reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, VERSION));
+			assert.doesNotThrow(() =>
+				reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, RELEASE_VERSION),
+			);
 			await vi.advanceTimersByTimeAsync(5000);
 			await Promise.resolve();
 			await Promise.resolve();
@@ -388,13 +455,15 @@ describe("version-adoption nonblocking failure", () => {
 			try {
 				const fetchMock = vi.fn(() => Promise.resolve(new Response(null, { status })));
 				vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
-				assert.doesNotThrow(() => reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, VERSION));
+				assert.doesNotThrow(() =>
+					reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, RELEASE_VERSION),
+				);
 				await Promise.resolve();
 				await Promise.resolve();
 				assert.equal(fetchMock.mock.calls.length, 1);
 				assert.equal(
 					fetchUrl(fetchMock.mock.calls[0]![0]),
-					`${VERSION_ADOPTION_ORIGIN}?version=${encodeURIComponent(VERSION)}`,
+					`${VERSION_ADOPTION_ORIGIN}?version=${encodeURIComponent(RELEASE_VERSION)}`,
 				);
 				assert.deepEqual(reasons, []);
 			} finally {
@@ -402,4 +471,608 @@ describe("version-adoption nonblocking failure", () => {
 			}
 		},
 	);
+});
+
+describe("version-adoption deduplication, persistence, and backoff", () => {
+	it("sends at most one ping per version on the same install", () => {
+		const fetchMock = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
+		const settingsManager = SettingsManager.inMemory();
+
+		reportInstallTelemetry({ settingsManager }, "1.2.3");
+		reportInstallTelemetry({ settingsManager }, "1.2.3");
+		reportInstallTelemetry({ settingsManager }, "1.2.3");
+
+		assert.equal(fetchMock.mock.calls.length, 1);
+	});
+
+	it("skips pings when global settings failed to load so broken settings cannot repeat every launch", async () => {
+		const agentDir = join(tempDir!, "corrupt-agent");
+		const cwd = join(tempDir!, "corrupt-cwd");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(cwd, { recursive: true });
+		writeFileSync(join(agentDir, "settings.json"), "{ invalid json");
+
+		const fetchMock = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
+
+		const settingsManager = SettingsManager.create(cwd, agentDir);
+		assert.ok(settingsManager.getGlobalSettingsLoadError());
+
+		const host = freshHost(settingsManager);
+		assert.equal(await getChangelogForDisplay(host), undefined);
+		await settingsManager.flush();
+		assert.equal(host.reportInstallTelemetry.mock.calls.length, 0);
+
+		reportInstallTelemetry({ settingsManager }, "1.2.3");
+		assert.equal(fetchMock.mock.calls.length, 0);
+	});
+
+	it("skips pings when recording lastChangelogVersion to disk fails", async () => {
+		const agentDir = join(tempDir!, "unwritable-agent");
+		const cwd = join(tempDir!, "unwritable-cwd");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(cwd, { recursive: true });
+		const storage = new FileSettingsStorage(cwd, agentDir);
+		vi.spyOn(storage, "withPrimaryWriteLockAsync").mockRejectedValue(new Error("EACCES: permission denied"));
+
+		const settingsManager = SettingsManager.fromStorage(storage);
+		const host = freshHost(settingsManager);
+		assert.equal(await getChangelogForDisplay(host), undefined);
+		await settingsManager.flush();
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		assert.equal(host.reportInstallTelemetry.mock.calls.length, 0);
+	});
+
+	it("sends at most one ping across two concurrent file-backed fresh launches sharing one agentDir", async () => {
+		const agentDir = join(tempDir!, "race-agent");
+		const cwd = join(tempDir!, "race-cwd");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(cwd, { recursive: true });
+
+		const firstSettings = SettingsManager.create(cwd, agentDir);
+		const secondSettings = SettingsManager.create(cwd, agentDir);
+		const firstHost = freshHost(firstSettings);
+		const secondHost = freshHost(secondSettings);
+
+		await Promise.all([getChangelogForDisplay(firstHost), getChangelogForDisplay(secondHost)]);
+		await Promise.all([firstSettings.flush(), secondSettings.flush()]);
+		await vi.waitFor(() => {
+			assert.equal(
+				firstHost.reportInstallTelemetry.mock.calls.length + secondHost.reportInstallTelemetry.mock.calls.length,
+				1,
+			);
+		});
+	});
+
+	it("backs off exponentially on HTTP 429 without Retry-After and suppresses pings during the window", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-12-07T08:00:00Z"));
+		installFakeTimerAbortTimeout();
+		const fetchMock = vi.fn(() => Promise.resolve(new Response(null, { status: 429 })));
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
+		const settingsManager = SettingsManager.inMemory();
+
+		reportInstallTelemetry({ settingsManager }, "1.2.3");
+		await vi.advanceTimersByTimeAsync(0);
+		assert.equal(fetchMock.mock.calls.length, 1);
+
+		await vi.advanceTimersByTimeAsync(59 * 60 * 1000);
+		reportInstallTelemetry({ settingsManager }, "1.2.4");
+		assert.equal(fetchMock.mock.calls.length, 1);
+
+		await vi.advanceTimersByTimeAsync(60 * 1000);
+		reportInstallTelemetry({ settingsManager }, "1.2.5");
+		await vi.advanceTimersByTimeAsync(0);
+		assert.equal(fetchMock.mock.calls.length, 2);
+
+		await vi.advanceTimersByTimeAsync(119 * 60 * 1000);
+		reportInstallTelemetry({ settingsManager }, "1.2.6");
+		assert.equal(fetchMock.mock.calls.length, 2);
+
+		await vi.advanceTimersByTimeAsync(60 * 1000);
+		reportInstallTelemetry({ settingsManager }, "1.2.7");
+		await vi.advanceTimersByTimeAsync(0);
+		assert.equal(fetchMock.mock.calls.length, 3);
+	});
+
+	it("honors Retry-After seconds and HTTP-date headers clamped to 24 hours", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-12-07T08:00:00Z"));
+		installFakeTimerAbortTimeout();
+		const responses = [
+			new Response(null, { status: 429, headers: { "Retry-After": "120" } }),
+			new Response(null, { status: 429, headers: { "Retry-After": "Mon, 07 Dec 2026 08:05:00 GMT" } }),
+			new Response(null, { status: 429, headers: { "Retry-After": "999999999" } }),
+			new Response(null, { status: 204 }),
+		];
+		const fetchMock = vi.fn(() => Promise.resolve(responses.shift() ?? new Response(null, { status: 204 })));
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
+		const settingsManager = SettingsManager.inMemory();
+
+		reportInstallTelemetry({ settingsManager }, "2.0.1");
+		await vi.advanceTimersByTimeAsync(0);
+		assert.equal(fetchMock.mock.calls.length, 1);
+
+		await vi.advanceTimersByTimeAsync(119_000);
+		reportInstallTelemetry({ settingsManager }, "2.0.2");
+		assert.equal(fetchMock.mock.calls.length, 1);
+
+		await vi.advanceTimersByTimeAsync(1_000);
+		reportInstallTelemetry({ settingsManager }, "2.0.3");
+		await vi.advanceTimersByTimeAsync(0);
+		assert.equal(fetchMock.mock.calls.length, 2);
+
+		await vi.advanceTimersByTimeAsync(179_000);
+		reportInstallTelemetry({ settingsManager }, "2.0.4");
+		assert.equal(fetchMock.mock.calls.length, 2);
+
+		await vi.advanceTimersByTimeAsync(1_000);
+		reportInstallTelemetry({ settingsManager }, "2.0.5");
+		await vi.advanceTimersByTimeAsync(0);
+		assert.equal(fetchMock.mock.calls.length, 3);
+
+		await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000 - 1_000);
+		reportInstallTelemetry({ settingsManager }, "2.0.6");
+		assert.equal(fetchMock.mock.calls.length, 3);
+
+		await vi.advanceTimersByTimeAsync(1_000);
+		reportInstallTelemetry({ settingsManager }, "2.0.7");
+		await vi.advanceTimersByTimeAsync(0);
+		assert.equal(fetchMock.mock.calls.length, 4);
+	});
+
+	it("backs off for 15 minutes on HTTP 5xx and expires backoff when the clock jumps backwards", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-12-07T08:00:00Z"));
+		installFakeTimerAbortTimeout();
+		const fetchMock = vi.fn(() => Promise.resolve(new Response(null, { status: 503 })));
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
+		const settingsManager = SettingsManager.inMemory();
+
+		reportInstallTelemetry({ settingsManager }, "3.0.1");
+		await vi.advanceTimersByTimeAsync(0);
+		assert.equal(fetchMock.mock.calls.length, 1);
+
+		await vi.advanceTimersByTimeAsync(14 * 60 * 1000);
+		reportInstallTelemetry({ settingsManager }, "3.0.2");
+		assert.equal(fetchMock.mock.calls.length, 1);
+
+		vi.setSystemTime(new Date("2026-12-07T07:00:00Z"));
+		reportInstallTelemetry({ settingsManager }, "3.0.3");
+		await vi.advanceTimersByTimeAsync(0);
+		assert.equal(fetchMock.mock.calls.length, 2);
+	});
+
+	it("falls back to exponential backoff when Retry-After is invalid or non-positive", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-12-07T08:00:00Z"));
+		installFakeTimerAbortTimeout();
+		const responses = [
+			new Response(null, { status: 429, headers: { "Retry-After": "-10" } }),
+			new Response(null, { status: 429, headers: { "Retry-After": "0" } }),
+			new Response(null, { status: 204 }),
+		];
+		const fetchMock = vi.fn(() => Promise.resolve(responses.shift() ?? new Response(null, { status: 204 })));
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
+		const settingsManager = SettingsManager.inMemory();
+
+		reportInstallTelemetry({ settingsManager }, "2.5.1");
+		await vi.advanceTimersByTimeAsync(0);
+		assert.equal(fetchMock.mock.calls.length, 1);
+
+		await vi.advanceTimersByTimeAsync(59 * 60 * 1000);
+		reportInstallTelemetry({ settingsManager }, "2.5.2");
+		assert.equal(fetchMock.mock.calls.length, 1);
+
+		await vi.advanceTimersByTimeAsync(60 * 1000);
+		reportInstallTelemetry({ settingsManager }, "2.5.3");
+		await vi.advanceTimersByTimeAsync(0);
+		assert.equal(fetchMock.mock.calls.length, 2);
+
+		await vi.advanceTimersByTimeAsync(119 * 60 * 1000);
+		reportInstallTelemetry({ settingsManager }, "2.5.4");
+		assert.equal(fetchMock.mock.calls.length, 2);
+
+		await vi.advanceTimersByTimeAsync(60 * 1000);
+		reportInstallTelemetry({ settingsManager }, "2.5.5");
+		await vi.advanceTimersByTimeAsync(0);
+		assert.equal(fetchMock.mock.calls.length, 3);
+	});
+
+	it("persists durable reported versions and 429 backoff across restarts, escalates failure count, clears backoff on 2xx, and refuses symlinks or unsafe directories", async () => {
+		const agentDir = join(tempDir!, "file-backoff-agent");
+		const cwd = join(tempDir!, "file-backoff-cwd");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(cwd, { recursive: true });
+		const statePath = join(agentDir, "cache", "version-adoption-state.json");
+
+		const fetchMock = vi
+			.fn<typeof fetch>()
+			.mockResolvedValueOnce(new Response(null, { status: 429, headers: { "Retry-After": "120" } }))
+			.mockResolvedValueOnce(new Response(null, { status: 429 }))
+			.mockResolvedValueOnce(new Response(null, { status: 204 }));
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
+
+		const firstManager = SettingsManager.create(cwd, agentDir);
+		reportInstallTelemetry({ settingsManager: firstManager }, "4.0.1");
+		await vi.waitFor(() => {
+			assert.equal(fetchMock.mock.calls.length, 1);
+			assert.equal(existsSync(statePath), true);
+			const saved = JSON.parse(readFileSync(statePath, "utf8")) as {
+				reportedVersions: string[];
+				backoff?: { failures: number };
+			};
+			assert.deepEqual(saved.reportedVersions, ["4.0.1"]);
+			assert.equal(saved.backoff?.failures, 1);
+		});
+
+		const secondManager = SettingsManager.create(cwd, agentDir);
+		reportInstallTelemetry({ settingsManager: secondManager }, "4.0.2");
+		await new Promise((resolve) => setTimeout(resolve, 40));
+		assert.equal(fetchMock.mock.calls.length, 1);
+
+		writeFileSync(
+			statePath,
+			JSON.stringify({
+				reportedVersions: ["4.0.1"],
+				backoff: { recordedAtMs: Date.now() - 10_000, backoffUntilMs: Date.now() - 1_000, failures: 1 },
+			}),
+		);
+		const thirdManager = SettingsManager.create(cwd, agentDir);
+		reportInstallTelemetry({ settingsManager: thirdManager }, "4.0.3");
+		await vi.waitFor(() => {
+			assert.equal(fetchMock.mock.calls.length, 2);
+			const persisted = JSON.parse(readFileSync(statePath, "utf8")) as {
+				reportedVersions: string[];
+				backoff?: { recordedAtMs: number; backoffUntilMs: number; failures: number };
+			};
+			assert.deepEqual(persisted.reportedVersions, ["4.0.1", "4.0.3"]);
+			assert.equal(persisted.backoff?.failures, 2);
+			assert.equal(
+				(persisted.backoff?.backoffUntilMs ?? 0) - (persisted.backoff?.recordedAtMs ?? 0),
+				2 * 60 * 60 * 1000,
+			);
+		});
+
+		writeFileSync(statePath, "x".repeat(5000));
+		const fourthManager = SettingsManager.create(cwd, agentDir);
+		reportInstallTelemetry({ settingsManager: fourthManager }, "4.0.4");
+		await vi.waitFor(() => {
+			assert.equal(fetchMock.mock.calls.length, 3);
+			const persisted = JSON.parse(readFileSync(statePath, "utf8")) as {
+				reportedVersions: string[];
+				backoff?: unknown;
+			};
+			assert.deepEqual(persisted.reportedVersions, ["4.0.4"]);
+			assert.equal(persisted.backoff, undefined);
+		});
+
+		if (process.platform !== "win32") {
+			const symlinkAgentDir = join(tempDir!, "symlink-agent");
+			mkdirSync(join(symlinkAgentDir, "cache"), { recursive: true });
+			const outside = join(tempDir!, "outside-state.json");
+			const outsidePayload = JSON.stringify({
+				reportedVersions: [],
+				backoff: { recordedAtMs: Date.now(), backoffUntilMs: Date.now() + 600_000, failures: 1 },
+			});
+			writeFileSync(outside, outsidePayload);
+			const linkPath = join(symlinkAgentDir, "cache", "version-adoption-state.json");
+			symlinkSync(outside, linkPath);
+			const symlinkFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
+			vi.spyOn(globalThis, "fetch").mockImplementation(symlinkFetch);
+			const symlinkManager = SettingsManager.create(cwd, symlinkAgentDir);
+			reportInstallTelemetry({ settingsManager: symlinkManager }, "4.0.5");
+			await new Promise((resolve) => setTimeout(resolve, 40));
+			assert.equal(symlinkFetch.mock.calls.length, 0);
+			assert.equal(readFileSync(outside, "utf8"), outsidePayload);
+			assert.equal(lstatSync(linkPath).isSymbolicLink(), true);
+
+			const symlinkCacheAgentDir = join(tempDir!, "symlink-cache-agent");
+			mkdirSync(symlinkCacheAgentDir, { recursive: true });
+			const outsideCacheDir = join(tempDir!, "outside-cache");
+			mkdirSync(outsideCacheDir, { recursive: true });
+			symlinkSync(outsideCacheDir, join(symlinkCacheAgentDir, "cache"));
+			const cacheLinkFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
+			vi.spyOn(globalThis, "fetch").mockImplementation(cacheLinkFetch);
+			const cacheLinkManager = SettingsManager.create(cwd, symlinkCacheAgentDir);
+			reportInstallTelemetry({ settingsManager: cacheLinkManager }, "4.0.6");
+			await new Promise((resolve) => setTimeout(resolve, 40));
+			assert.equal(cacheLinkFetch.mock.calls.length, 0);
+			assert.equal(existsSync(join(outsideCacheDir, "version-adoption-state.json")), false);
+
+			const writableAgentDir = join(tempDir!, "world-writable-agent");
+			mkdirSync(writableAgentDir, { recursive: true });
+			chmodSync(writableAgentDir, 0o777);
+			const writableFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
+			vi.spyOn(globalThis, "fetch").mockImplementation(writableFetch);
+			const writableManager = SettingsManager.create(cwd, writableAgentDir);
+			reportInstallTelemetry({ settingsManager: writableManager }, "4.0.7");
+			await new Promise((resolve) => setTimeout(resolve, 40));
+			assert.equal(writableFetch.mock.calls.length, 0);
+			chmodSync(writableAgentDir, 0o700);
+
+			const writableStateAgentDir = join(tempDir!, "world-writable-state-file-agent");
+			mkdirSync(join(writableStateAgentDir, "cache"), { recursive: true });
+			const writableStatePath = join(writableStateAgentDir, "cache", "version-adoption-state.json");
+			writeFileSync(writableStatePath, JSON.stringify({ reportedVersions: [] }));
+			chmodSync(writableStatePath, 0o666);
+			const writableStateFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
+			vi.spyOn(globalThis, "fetch").mockImplementation(writableStateFetch);
+			const writableStateManager = SettingsManager.create(cwd, writableStateAgentDir);
+			reportInstallTelemetry({ settingsManager: writableStateManager }, "4.0.8");
+			await new Promise((resolve) => setTimeout(resolve, 40));
+			assert.equal(writableStateFetch.mock.calls.length, 0);
+			chmodSync(writableStatePath, 0o600);
+
+			const writableSettingsAgentDir = join(tempDir!, "world-writable-settings-file-agent");
+			mkdirSync(writableSettingsAgentDir, { recursive: true });
+			const writableSettingsPath = join(writableSettingsAgentDir, "settings.json");
+			writeFileSync(writableSettingsPath, JSON.stringify({ enableInstallTelemetry: true }));
+			chmodSync(writableSettingsPath, 0o666);
+			const writableSettingsFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
+			vi.spyOn(globalThis, "fetch").mockImplementation(writableSettingsFetch);
+			const writableSettingsManager = SettingsManager.create(cwd, writableSettingsAgentDir);
+			reportInstallTelemetry({ settingsManager: writableSettingsManager }, "4.0.9");
+			await new Promise((resolve) => setTimeout(resolve, 40));
+			assert.equal(writableSettingsFetch.mock.calls.length, 0);
+			chmodSync(writableSettingsPath, 0o600);
+		}
+	});
+
+	it("honors a newly persisted enableInstallTelemetry opt-out on a stale settings manager while keeping ATOMIC_TELEMETRY=1 override", async () => {
+		const agentDir = join(tempDir!, "stale-optout-agent");
+		const cwd = join(tempDir!, "stale-optout-cwd");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(cwd, { recursive: true });
+
+		const staleManager = SettingsManager.create(cwd, agentDir);
+		assert.equal(staleManager.getEnableInstallTelemetry(), true);
+
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ enableInstallTelemetry: false }, null, 2));
+
+		const host = freshHost(staleManager);
+		assert.equal(await getChangelogForDisplay(host), undefined);
+		await staleManager.flush();
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		assert.equal(host.reportInstallTelemetry.mock.calls.length, 0);
+		const savedAfterOptOut = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8")) as Record<
+			string,
+			unknown
+		>;
+		assert.equal(savedAfterOptOut.enableInstallTelemetry, false);
+		assert.equal(savedAfterOptOut.lastChangelogVersion, VERSION);
+
+		const directFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
+		vi.spyOn(globalThis, "fetch").mockImplementation(directFetch);
+		reportInstallTelemetry({ settingsManager: staleManager }, "5.0.1");
+		await new Promise((resolve) => setTimeout(resolve, 40));
+		assert.equal(directFetch.mock.calls.length, 0);
+
+		const overrideAgentDir = join(tempDir!, "stale-override-agent");
+		mkdirSync(overrideAgentDir, { recursive: true });
+		const staleOverrideManager = SettingsManager.create(cwd, overrideAgentDir);
+		writeFileSync(
+			join(overrideAgentDir, "settings.json"),
+			JSON.stringify({ enableInstallTelemetry: false }, null, 2),
+		);
+		vi.stubEnv("ATOMIC_TELEMETRY", "1");
+		const overrideHost = freshHost(staleOverrideManager);
+		assert.equal(await getChangelogForDisplay(overrideHost), undefined);
+		await staleOverrideManager.flush();
+		await vi.waitFor(() => {
+			assert.equal(overrideHost.reportInstallTelemetry.mock.calls.length, 1);
+		});
+	});
+
+	it("rechecks disk consent after the state write, catching mid-flight disk opt-outs and disappearing env overrides", async () => {
+		const agentDir = join(tempDir!, "midflight-disk-optout-agent");
+		const cwd = join(tempDir!, "midflight-disk-optout-cwd");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(cwd, { recursive: true });
+
+		const fetchMock = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
+
+		let renameRan = false;
+		renameHook.afterRename = () => {
+			renameRan = true;
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ enableInstallTelemetry: false }, null, 2));
+		};
+		const manager = SettingsManager.create(cwd, agentDir);
+		reportInstallTelemetry({ settingsManager: manager }, "5.1.1");
+		await vi.waitFor(() => assert.equal(renameRan, true));
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		assert.equal(fetchMock.mock.calls.length, 0);
+
+		const overrideDropDir = join(tempDir!, "midflight-override-drop-agent");
+		mkdirSync(overrideDropDir, { recursive: true });
+		writeFileSync(join(overrideDropDir, "settings.json"), JSON.stringify({ enableInstallTelemetry: false }, null, 2));
+		const overrideDropManager = SettingsManager.create(cwd, overrideDropDir);
+		vi.stubEnv("ATOMIC_TELEMETRY", "1");
+		let overrideRenameRan = false;
+		renameHook.afterRename = () => {
+			overrideRenameRan = true;
+			delete process.env.ATOMIC_TELEMETRY;
+		};
+		reportInstallTelemetry({ settingsManager: overrideDropManager }, "5.1.2");
+		await vi.waitFor(() => assert.equal(overrideRenameRan, true));
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		assert.equal(fetchMock.mock.calls.length, 0);
+
+		const offlineCancelDir = join(tempDir!, "midflight-offline-cancel-agent");
+		mkdirSync(offlineCancelDir, { recursive: true });
+		const offlineCancelManager = SettingsManager.create(cwd, offlineCancelDir);
+		let offlineRenameRan = false;
+		renameHook.afterRename = () => {
+			offlineRenameRan = true;
+			vi.stubEnv("ATOMIC_OFFLINE", "1");
+		};
+		reportInstallTelemetry({ settingsManager: offlineCancelManager }, "5.1.3");
+		await vi.waitFor(() => assert.equal(offlineRenameRan, true));
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		assert.equal(fetchMock.mock.calls.length, 0);
+		renameHook.afterRename = undefined;
+		vi.stubEnv("ATOMIC_OFFLINE", undefined);
+
+		const releaseOrderDir = join(tempDir!, "release-order-agent");
+		mkdirSync(releaseOrderDir, { recursive: true });
+		const events: string[] = [];
+		const orderedFetch = vi.fn(() => {
+			events.push("fetch");
+			return Promise.resolve(new Response(null, { status: 204 }));
+		});
+		vi.spyOn(globalThis, "fetch").mockImplementation(orderedFetch);
+		let finishRelease!: () => void;
+		const releaseGate = new Promise<void>((resolve) => {
+			finishRelease = resolve;
+		});
+		boundReleaseHook.wrapRelease = (origRelease) => async () => {
+			events.push("release-start");
+			boundReleaseHook.wrapRelease = undefined;
+			await releaseGate;
+			await origRelease();
+		};
+		const releaseOrderManager = SettingsManager.create(cwd, releaseOrderDir);
+		reportInstallTelemetry({ settingsManager: releaseOrderManager }, "5.1.4");
+		await vi.waitFor(() => {
+			assert.deepEqual(events, ["fetch", "release-start"]);
+		});
+		finishRelease();
+	});
+
+	it("does not let an earlier overlapping 2xx response clear a newer active 429 backoff", async () => {
+		let resolveFirst!: (response: Response) => void;
+		const firstPromise = new Promise<Response>((resolve) => {
+			resolveFirst = resolve;
+		});
+		const responses = [
+			firstPromise,
+			Promise.resolve(new Response(null, { status: 429, headers: { "Retry-After": "300" } })),
+		];
+		const fetchMock = vi.fn(() => responses.shift() ?? Promise.resolve(new Response(null, { status: 204 })));
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
+
+		const memManager = SettingsManager.inMemory();
+		reportInstallTelemetry({ settingsManager: memManager }, "6.0.1");
+		reportInstallTelemetry({ settingsManager: memManager }, "6.0.2");
+		await Promise.resolve();
+		await Promise.resolve();
+		assert.equal(fetchMock.mock.calls.length, 2);
+
+		resolveFirst(new Response(null, { status: 204 }));
+		await Promise.resolve();
+		await Promise.resolve();
+
+		reportInstallTelemetry({ settingsManager: memManager }, "6.0.3");
+		assert.equal(fetchMock.mock.calls.length, 2);
+
+		const agentDir = join(tempDir!, "out-of-order-agent");
+		const cwd = join(tempDir!, "out-of-order-cwd");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(cwd, { recursive: true });
+		const statePath = join(agentDir, "cache", "version-adoption-state.json");
+
+		let resolveFileFirst!: (response: Response) => void;
+		const fileFirstPromise = new Promise<Response>((resolve) => {
+			resolveFileFirst = resolve;
+		});
+		const fileResponses = [
+			fileFirstPromise,
+			Promise.resolve(new Response(null, { status: 429, headers: { "Retry-After": "300" } })),
+		];
+		const fileFetch = vi.fn(() => fileResponses.shift() ?? Promise.resolve(new Response(null, { status: 204 })));
+		vi.spyOn(globalThis, "fetch").mockImplementation(fileFetch);
+
+		const fileManager = SettingsManager.create(cwd, agentDir);
+		reportInstallTelemetry({ settingsManager: fileManager }, "6.1.1");
+		reportInstallTelemetry({ settingsManager: fileManager }, "6.1.2");
+		await vi.waitFor(() => {
+			assert.equal(fileFetch.mock.calls.length, 2);
+			const saved = JSON.parse(readFileSync(statePath, "utf8")) as { backoff?: { failures: number } };
+			assert.equal(saved.backoff?.failures, 1);
+		});
+
+		resolveFileFirst(new Response(null, { status: 204 }));
+		await new Promise((resolve) => setTimeout(resolve, 40));
+
+		const afterLateSuccess = JSON.parse(readFileSync(statePath, "utf8")) as {
+			reportedVersions: string[];
+			backoff?: { failures: number; backoffUntilMs: number };
+		};
+		assert.equal(afterLateSuccess.backoff?.failures, 1);
+		assert.ok((afterLateSuccess.backoff?.backoffUntilMs ?? 0) > Date.now());
+
+		const nextManager = SettingsManager.create(cwd, agentDir);
+		reportInstallTelemetry({ settingsManager: nextManager }, "6.1.3");
+		await new Promise((resolve) => setTimeout(resolve, 40));
+		assert.equal(fileFetch.mock.calls.length, 2);
+	});
+
+	it("survives mixed-version switching (1.2.4 -> 1.2.3 -> 1.2.4) across fresh module loads without a second ping for 1.2.4", async () => {
+		const agentDir = join(tempDir!, "mixed-version-agent");
+		const cwd = join(tempDir!, "mixed-version-cwd");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(cwd, { recursive: true });
+
+		const pingedVersions: string[] = [];
+		const fetchMock = vi.fn((input: RequestInfo | URL) => {
+			const parsed = new URL(fetchUrl(input));
+			pingedVersions.push(parsed.searchParams.get("version") ?? "");
+			return Promise.resolve(new Response(null, { status: 204 }));
+		});
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
+
+		const runFreshProcess = async (version: string, changelogText: string): Promise<string | undefined> => {
+			writeChangelog(changelogText);
+			vi.resetModules();
+			const { SettingsManager: FreshSettingsManager } = await import("../src/core/settings-manager.js");
+			const { sendVersionAdoptionPing: freshSend } = await import("../src/core/telemetry.ts");
+			const {
+				getEntriesForVersion: freshGetEntriesForVersion,
+				getNewEntries: freshGetNewEntries,
+				parseChangelog: freshParseChangelog,
+			} = await import("../src/utils/changelog.ts");
+			const { recordLastChangelogVersion: freshRecord } = await import("../src/core/settings-manager-core.ts");
+
+			const mgr = FreshSettingsManager.create(cwd, agentDir);
+			const lastVersion = mgr.getLastChangelogVersion();
+			let shouldRecord = false;
+			if (!lastVersion) {
+				shouldRecord = true;
+			} else {
+				const entries = freshParseChangelog(changelogFixture.path);
+				const newEntries = freshGetNewEntries(entries, lastVersion, version);
+				if (freshGetEntriesForVersion(newEntries, version).length > 0) {
+					shouldRecord = true;
+				}
+			}
+			if (shouldRecord) {
+				const recorded = await freshRecord(mgr, version);
+				if (recorded.transitioned && recorded.enableInstallTelemetry) {
+					freshSend(mgr, version);
+				}
+			}
+			await mgr.flush();
+			return mgr.getLastChangelogVersion();
+		};
+
+		const statePath = join(agentDir, "cache", "version-adoption-state.json");
+		assert.equal(await runFreshProcess("1.2.4", "## [1.2.4]\n\n- newer\n\n## [1.2.3]\n\n- older\n"), "1.2.4");
+		await vi.waitFor(() => {
+			assert.deepEqual(pingedVersions, ["1.2.4"]);
+			assert.equal(existsSync(statePath), true);
+		});
+
+		assert.equal(await runFreshProcess("1.2.3", "## [1.2.3]\n\n- older\n"), "1.2.4");
+		assert.deepEqual(pingedVersions, ["1.2.4"]);
+
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ lastChangelogVersion: "1.2.3" }, null, 2));
+		assert.equal(await runFreshProcess("1.2.4", "## [1.2.4]\n\n- newer\n\n## [1.2.3]\n\n- older\n"), "1.2.4");
+
+		assert.equal(await runFreshProcess("1.2.5", "## [1.2.5]\n\n- newest\n\n## [1.2.4]\n\n- newer\n"), "1.2.5");
+		await vi.waitFor(() => {
+			assert.deepEqual(pingedVersions, ["1.2.4", "1.2.5"]);
+		});
+	});
 });
