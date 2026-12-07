@@ -198,13 +198,14 @@ function registerHeldMarker(
 	markers: SessionOpenMarkerStore,
 	sessionId: string,
 	releaseClaim: (() => Promise<void>) | undefined,
-): { readonly marker: HeldMarker; readonly release: () => Promise<void> } {
+): { readonly marker: HeldMarker; readonly release: () => Promise<void>; readonly reused: boolean } {
 	let sessions = held.get(markers);
 	if (sessions === undefined) {
 		sessions = new Map();
 		held.set(markers, sessions);
 	}
 	let marker = sessions.get(sessionId);
+	const reused = marker !== undefined;
 	if (marker === undefined) {
 		marker = { markers, sessionId, holds: 0, ready: Promise.resolve(), failed: false };
 		sessions.set(sessionId, marker);
@@ -237,14 +238,14 @@ function registerHeldMarker(
 		if (held.get(markers)?.has(sessionId)) return;
 		await markers.remove(sessionId, ownToken()).catch(() => {});
 	};
-	return { marker: holding, release };
+	return { marker: holding, release, reused };
 }
 
 function refreshMarkers(): void {
 	for (const sessions of held.values()) {
 		for (const marker of sessions.values()) {
-			// Best effort: a marker that cannot be kept only lets another process delete the session.
-			marker.markers.put(marker.sessionId, ownMarker()).catch(() => {});
+			// Best effort for background heartbeats, while recording failure so a later awaited admission renews it.
+			startMarkerPut(marker);
 		}
 	}
 }
@@ -292,10 +293,12 @@ export async function acquireSessionOpenMarker(
 	if (options.store?.openMarkers === undefined && !VALID_SESSION_ID.test(sessionId))
 		return releaseClaim ?? (async () => {});
 	const markers = markersFor(options.store, agentDir);
-	const { marker, release } = registerHeldMarker(markers, sessionId, releaseClaim);
+	const { marker, release, reused } = registerHeldMarker(markers, sessionId, releaseClaim);
 	try {
-		if (marker.failed) startMarkerPut(marker);
-		await marker.ready;
+		// Re-establish a reused process-local hold under the current fence so a new reader never relies on an old
+		// publication whose background heartbeat renewals may have failed or expired remotely.
+		const pending = reused || marker.failed ? startMarkerPut(marker) : marker.ready;
+		await pending;
 		return release;
 	} catch (error) {
 		await release();

@@ -8,7 +8,11 @@ import { runStorageCommand } from "../../packages/coding-agent/src/cli/storage-c
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
 import { admitSessionManagerOpen } from "../../packages/coding-agent/src/core/session-manager-core.js";
 import type { SessionEntry } from "../../packages/coding-agent/src/core/session-manager-types.js";
-import { sessionOpenProcessMarker } from "../../packages/coding-agent/src/core/session-open-markers.js";
+import {
+	acquireSessionOpenMarker,
+	holdSessionOpenMarker,
+	sessionOpenProcessMarker,
+} from "../../packages/coding-agent/src/core/session-open-markers.js";
 import { POSTGRES_ADAPTER_PACKAGE } from "../../packages/coding-agent/src/core/storage/selection.js";
 import { completeSessionForkStream } from "../../packages/coding-agent/src/core/storage/session/branch-fork-source.js";
 import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
@@ -1110,6 +1114,258 @@ describe.skipIf(postgresSkipReason !== undefined)("atomic storage cleanup --trim
 			const verify = await SqlSessionStore.open(await scope.open());
 			assert.deepEqual((await verify.load("unmigrated")).entries, before);
 			await verify.close();
+		});
+	});
+
+	test("blocks ALTER TABLE DISABLE TRIGGER on session_open while an active trim batch holds its fence", async () => {
+		await withPostgresDatabase(async (scope) => {
+			const store = await SqlSessionStore.open(await scope.open());
+			await saveSession(store, "fenced");
+			await saveSession(store, "z-after");
+			const beforeZAfter = (await store.load("z-after")).entries;
+
+			const gateKey = 78410402;
+			const control = rawClient(scope);
+			const maintenance = rawClient(scope);
+			await control.connect();
+			await maintenance.connect();
+			let released = false;
+			const release = async () => {
+				if (released) return;
+				released = true;
+				await control.query("COMMIT");
+			};
+			try {
+				await control.query(`SET search_path TO "${STORE_SCHEMA}"`);
+				await control.query(`
+					CREATE FUNCTION pause_disable_fence_trim() RETURNS trigger LANGUAGE plpgsql AS $$
+					BEGIN
+						IF NEW.session_id = 'fenced' AND NEW.seq = 2 THEN
+							PERFORM pg_catalog.pg_advisory_xact_lock_shared(${gateKey});
+						END IF;
+						RETURN NEW;
+					END $$;
+					CREATE TRIGGER pause_disable_fence_trim_tr BEFORE UPDATE ON session_entries
+						FOR EACH ROW EXECUTE FUNCTION pause_disable_fence_trim();
+				`);
+				await control.query("BEGIN");
+				await control.query(`SELECT pg_catalog.pg_advisory_xact_lock(${gateKey})`);
+
+				const trimDb = await scope.open();
+				const trim = toolOutputTrimStep(90).run({ database: trimDb, prefix: "" });
+				trim.catch(() => {});
+				await vi.waitFor(
+					async () => {
+						const probe = rawClient(scope);
+						await probe.connect();
+						try {
+							const { rows } = await probe.query<{ waiting: string }>(
+								`SELECT count(*)::text AS waiting FROM pg_locks
+								 WHERE locktype = 'advisory' AND NOT granted AND mode = 'ShareLock'`,
+							);
+							assert.ok(Number(rows[0]?.waiting ?? 0) >= 1);
+						} finally {
+							await probe.end();
+						}
+					},
+					{ timeout: 10_000, interval: 50 },
+				);
+
+				// Ordinary marker writes on unrelated sessions are not blocked by ROW EXCLUSIVE on session_open.
+				assert.equal(
+					await settlesWithin(
+						store.openMarkers.put("unrelated-open", sessionOpenProcessMarker()),
+						COMPLETES_IN_MS,
+					),
+					true,
+					"ROW EXCLUSIVE on session_open still permits ordinary marker writes for unrelated sessions",
+				);
+
+				// Disabling the trigger takes SHARE ROW EXCLUSIVE, which conflicts with trim's ROW EXCLUSIVE lock.
+				const disabling = maintenance.query(
+					`ALTER TABLE "${STORE_SCHEMA}".session_open DISABLE TRIGGER session_open_trim_fence`,
+				);
+				assert.equal(
+					await settlesWithin(disabling, STILL_WAITING_MS),
+					false,
+					"ALTER TABLE DISABLE TRIGGER waits until the active trim batch commits",
+				);
+
+				await release();
+				await disabling;
+				// Once `fenced` committed and maintenance disabled the trigger, the next session (`z-after`) in the
+				// same cleanup run fails closed on the disabled trigger and trims nothing of `z-after`.
+				await assert.rejects(trim, /missing the open-session trim fence trigger/i);
+				assert.match(
+					textOf((await store.load("fenced")).entries.find((entry) => entry.id === "fenced-long")!),
+					NOTE,
+				);
+				assert.deepEqual((await store.load("z-after")).entries, beforeZAfter);
+			} finally {
+				await release().catch(() => {});
+				await maintenance.end();
+				await control.end();
+				await store.close();
+			}
+		});
+	});
+
+	test("re-establishes a reused open marker after failed renewals before admitting a new reader", async () => {
+		await withPostgresDatabase(async (scope) => {
+			const store = await SqlSessionStore.open(await scope.open());
+			await saveSession(store, "reused");
+
+			// Take an initial process-local hold and wait for its first publication to commit.
+			const releaseFirst = holdSessionOpenMarker("reused", { store, agentDir });
+			await vi.waitFor(async () => assert.ok((await store.openMarkers.list("reused")).length === 1), {
+				timeout: 5_000,
+				interval: 20,
+			});
+
+			// Simulate missed remote renewals / remote expiry removing the row from session_open while the process-local
+			// hold still exists.
+			const admin = rawClient(scope);
+			await admin.connect();
+			try {
+				await admin.query(`DELETE FROM "${STORE_SCHEMA}".session_open WHERE session_id = 'reused'`);
+			} finally {
+				await admin.end();
+			}
+			assert.equal((await store.openMarkers.list("reused")).length, 0);
+
+			// If marker renewal fails, reusing the hold for an awaited open must fail closed.
+			const origPut = store.openMarkers.put.bind(store.openMarkers);
+			store.openMarkers.put = async () => {
+				throw new Error("renewal refused");
+			};
+			try {
+				await assert.rejects(acquireSessionOpenMarker("reused", { store, agentDir }), /renewal refused/);
+			} finally {
+				store.openMarkers.put = origPut;
+			}
+
+			// While a trim holds the exclusive open lock on `reused`, a new awaited open reusing the hold must wait
+			// for the lock and republish the marker before returning.
+			const holder = rawClient(scope);
+			await holder.connect();
+			let released = false;
+			const releaseHolder = async () => {
+				if (released) return;
+				released = true;
+				await holder.query("COMMIT");
+			};
+			try {
+				await holder.query("BEGIN");
+				await holder.query(`SET LOCAL search_path TO "${STORE_SCHEMA}"`);
+				await holder.query(`SELECT pg_catalog.pg_advisory_xact_lock(${openLockKey("reused")})`);
+
+				const reopening = acquireSessionOpenMarker("reused", { store, agentDir });
+				assert.equal(
+					await settlesWithin(reopening, STILL_WAITING_MS),
+					false,
+					"reused marker admission waits for the exclusive open lock rather than trusting stale ready",
+				);
+				await releaseHolder();
+				const releaseSecond = await reopening;
+				try {
+					assert.equal((await store.openMarkers.list("reused")).length, 1, "marker republished into session_open");
+					const trimDb = await scope.open();
+					const blocked = await toolOutputTrimStep(90).run({ database: trimDb, prefix: "" });
+					assert.equal(blocked.count, 0);
+					assert.equal(blocked.inUse, 1);
+				} finally {
+					await releaseSecond();
+				}
+			} finally {
+				await releaseHolder().catch(() => {});
+				await holder.end();
+				await releaseFirst();
+				await store.close();
+			}
+		});
+	});
+
+	test("refuses (exit 2) on PostgreSQL when sessions schema_version is below 3", async () => {
+		await withPostgresDatabase(async (scope) => {
+			const store = await SqlSessionStore.open(await scope.open());
+			await saveSession(store, "old");
+			const before = (await store.load("old")).entries;
+			await store.close();
+
+			const admin = rawClient(scope);
+			await admin.connect();
+			try {
+				await admin.query(`UPDATE "${STORE_SCHEMA}".session_meta SET schema_version = 2`);
+			} finally {
+				await admin.end();
+			}
+
+			const named = namedStorage(scope);
+			const refused = await cleanup(named, ["--trim-tool-output", "90", "--yes"]);
+			assert.equal(refused.code, 2, refused.err);
+			assert.match(refused.err, /schema version is 2.*requires 3 or newer.*0\.11\.0/i);
+
+			const verify = await SqlSessionStore.open(await scope.open());
+			assert.deepEqual((await verify.load("old")).entries, before);
+			await verify.close();
+		});
+	});
+
+	test("refuses (exit 2, naming session and build) while any live session_open row is older than 0.11.0, and proceeds once upgraded or stale", async () => {
+		await withPostgresDatabase(async (scope) => {
+			const store = await SqlSessionStore.open(await scope.open());
+			await saveSession(store, "idle-target");
+			await saveSession(store, "other-session");
+			const before = (await store.load("idle-target")).entries;
+			const named = namedStorage(scope);
+
+			const admin = rawClient(scope);
+			await admin.connect();
+			const insertMarker = async (
+				sessionId: string,
+				token: string,
+				build: string | null,
+				schemaVersion: number | null,
+				ageOffsetMs = 0,
+			) => {
+				await admin.query(
+					`INSERT INTO "${STORE_SCHEMA}".session_open (session_id, token, pid, host, heartbeat_at, schema_version, build)
+					 VALUES ($1, $2, 999999, 'remote-host', (floor(extract(epoch from clock_timestamp()) * 1000))::bigint - $3, $4, $5)
+					 ON CONFLICT(session_id, token) DO UPDATE SET heartbeat_at = excluded.heartbeat_at, schema_version = excluded.schema_version, build = excluded.build`,
+					[sessionId, token, ageOffsetMs, schemaVersion, build],
+				);
+			};
+			try {
+				for (const [build, schemaVer, expectedText] of [
+					["0.10.31", 2, /other-session \(build 0\.10\.31/],
+					["0.11.0-alpha.1", 3, /other-session \(build 0\.11\.0-alpha\.1/],
+					["0.11.0-alpha.2", 3, /other-session \(build 0\.11\.0-alpha\.2/],
+					[null, 3, /other-session \(build earlier than 0\.11\.0/],
+				] as const) {
+					await admin.query(`DELETE FROM "${STORE_SCHEMA}".session_open`);
+					await insertMarker("other-session", "old-tok", build, schemaVer, 0);
+					const refused = await cleanup(named, ["--trim-tool-output", "90", "--yes"]);
+					assert.equal(refused.code, 2, `build=${String(build)} err=${refused.err}`);
+					assert.match(refused.err, expectedText);
+					assert.match(refused.err, /Upgrade every machine that opens this store to 0\.11\.0/);
+					assert.deepEqual((await store.load("idle-target")).entries, before);
+				}
+
+				// A stale remote marker from an older build is ignored; a live 0.11.0 marker only marks its own session
+				// in use and allows trimming idle sessions.
+				await admin.query(`DELETE FROM "${STORE_SCHEMA}".session_open`);
+				await insertMarker("stale-old", "stale-tok", "0.11.0-alpha.2", 3, 120_000);
+				await insertMarker("other-session", "new-tok", "0.11.0", 3, 0);
+				const ok = await cleanup(named, ["--trim-tool-output", "90", "--yes", "--json"]);
+				assert.equal(ok.code, 0, ok.err);
+				const report = JSON.parse(ok.out) as { trimmedToolOutput: Record<string, number> };
+				assert.equal(report.trimmedToolOutput.sessions, 1);
+				assert.equal(report.trimmedToolOutput.results, 2);
+				assert.equal(report.trimmedToolOutput.sessionsInUse, 1);
+			} finally {
+				await admin.end();
+				await store.close();
+			}
 		});
 	});
 });

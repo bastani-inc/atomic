@@ -25,6 +25,48 @@ const TRIM_BATCH_BYTES = 16 * 1024 * 1024;
 const TRIM_LOCK_WAIT_MS = 30_000;
 /** How many times a batch retries when new sharing forks appear before its row lock settles. */
 const MAX_READER_RETRIES = 16;
+/** Minimum sessions schema version required before trimming tool output on PostgreSQL (locks out 0.10.x clients). */
+const MIN_POSTGRES_TRIM_SCHEMA_VERSION = 3;
+
+/** Refusal raised when a PostgreSQL store is not safe to trim (older schema, live pre-0.11.0 client, or missing trigger). */
+export class ToolOutputTrimRefusedError extends Error {
+	readonly reason: "older-schema" | "older-build" | "missing-fence";
+
+	constructor(reason: "older-schema" | "older-build" | "missing-fence", message: string, options?: ErrorOptions) {
+		super(message, options);
+		this.name = "ToolOutputTrimRefusedError";
+		this.reason = reason;
+	}
+}
+
+/**
+ * Whether an open-session marker comes from a build older than 0.11.0 (including `0.11.0-alpha.1/2` and builds with no
+ * recorded version or `schema_version < 3`). Local development builds (`0.0.0`) with `schema_version >= 3` are allowed.
+ */
+export function isBuildOlderThanPostgresTrim(
+	build: string | null | undefined,
+	schemaVersion: number | bigint | null | undefined,
+): boolean {
+	if (
+		schemaVersion === null ||
+		schemaVersion === undefined ||
+		Number(schemaVersion) < MIN_POSTGRES_TRIM_SCHEMA_VERSION
+	)
+		return true;
+	if (build === null || build === undefined || build.trim() === "") return true;
+	const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(build.trim());
+	if (match === null) return true;
+	const major = Number(match[1]);
+	const minor = Number(match[2]);
+	const patch = Number(match[3]);
+	const prerelease = match[4];
+	// Local development checkouts run with package version 0.0.0 (already gated on schema_version >= 3 above).
+	if (major === 0 && minor === 0 && patch === 0 && prerelease === undefined) return false;
+	if (major !== 0) return major < 0;
+	if (minor !== 11) return minor < 11;
+	if (patch === 0 && prerelease !== undefined) return true;
+	return false;
+}
 
 type Tables = ReturnType<typeof tablesOf>;
 /**
@@ -113,7 +155,10 @@ export function toolOutputTrimStep(
 			prefix: context.prefix,
 			searchIndex: undefined,
 		};
-		if (write && dialect.name === "postgres") await ensurePostgresOpenTrimFence(database, place);
+		if (dialect.name === "postgres") {
+			await assertPostgresTrimCompatible(database, place);
+			if (write) await ensurePostgresOpenTrimFence(database, place);
+		}
 		// A session made after the cutoff holds no entry older than it.
 		const sessions = await database.all<SqliteRow & { id: string }>(
 			`SELECT id FROM ${tables.sessions} WHERE created_at < ? ORDER BY id`,
@@ -304,16 +349,18 @@ async function trimSession(
 			const readers = await readForkReaders(tx, place, sessionId);
 			if (readers.some((reader) => !targetSet.has(reader))) return { kind: "retry-readers", readers };
 			if (!(await tableExists(tx, place.dialect, place.tables.open))) return { kind: "in-use" };
-			// Hold ACCESS SHARE on session_open while verifying the trigger is active, so it cannot be dropped or
-			// disabled before this batch commits and every compatible older client writing session_open is fenced.
-			await tx.get(`SELECT 1 FROM ${place.tables.open} WHERE false`);
+			// Hold ROW EXCLUSIVE on session_open while verifying the trigger is enabled: ROW EXCLUSIVE allows ordinary
+			// concurrent SELECT/INSERT/UPDATE/DELETE marker operations while conflicting with SHARE ROW EXCLUSIVE
+			// (ALTER TABLE ... DISABLE TRIGGER / DROP TRIGGER), so maintenance cannot disable the fence mid-batch.
+			await tx.exec(`LOCK TABLE ${place.tables.open} IN ROW EXCLUSIVE MODE`);
 			if (!(await hasActiveSessionOpenTrimFence(tx, place.dialect, place.tables.open)))
-				throw new Error(openTrimFenceMissingMessage(place.tables.open));
+				throw new ToolOutputTrimRefusedError("missing-fence", openTrimFenceMissingMessage(place.tables.open));
 			const affected = [...new Set([sessionId, ...readers])].sort();
 			for (const id of affected) {
 				const lock = postgresSessionOpenExclusiveLock(place.tables.open, id);
 				await tx.get(lock.sql, ...lock.params);
 			}
+			await assertPostgresTrimCompatible(tx, place);
 			if (await readInUse(tx, place, affected)) return { kind: "in-use" };
 			if (place.searchIndex === undefined && (await tableExists(tx, place.dialect, place.searchState)))
 				return { kind: "index" };
@@ -339,7 +386,63 @@ async function trimSession(
 
 /** Error raised when PostgreSQL lacks the open-marker trim fence trigger that protects mixed-version stores. */
 function openTrimFenceMissingMessage(openTable: string): string {
-	return `This PostgreSQL store is missing the open-session trim fence trigger on ${openTable} and this role can't install it; run "atomic storage migrate" as the schema owner before trimming tool output.`;
+	return `This PostgreSQL store is missing the open-session trim fence trigger on ${openTable} and this role can't install it; run "atomic storage migrate" as the schema owner before trimming tool output. Nothing changed.`;
+}
+
+/**
+ * Verifies a PostgreSQL store is safe to trim: requires sessions `schema_version >= 3` (which locks out 0.10.x
+ * clients) and refuses while any live `session_open` row reports a build older than `0.11.0` (including
+ * `0.11.0-alpha.1/2` or missing build metadata).
+ */
+async function assertPostgresTrimCompatible(executor: SqliteExecutor, place: TrimPlace): Promise<void> {
+	const { tables, dialect } = place;
+	const versionRow = (await tableExists(executor, dialect, tables.meta))
+		? await executor.get<SqliteRow & { version: number | bigint | null }>(
+				`SELECT max(schema_version) AS version FROM ${tables.meta}`,
+			)
+		: undefined;
+	const schemaVersion = versionRow?.version == null ? undefined : Number(versionRow.version);
+	if (schemaVersion === undefined || schemaVersion < MIN_POSTGRES_TRIM_SCHEMA_VERSION) {
+		throw new ToolOutputTrimRefusedError(
+			"older-schema",
+			`Cannot trim tool output on PostgreSQL while sessions schema version is ${schemaVersion ?? "unknown"} (requires ${MIN_POSTGRES_TRIM_SCHEMA_VERSION} or newer). Upgrade every machine that opens this store to 0.11.0 and run "atomic storage migrate" before trimming tool output on PostgreSQL. Nothing changed.`,
+		);
+	}
+	if (!(await tableExists(executor, dialect, tables.open))) return;
+	const rows = await executor.all<
+		SqliteRow & {
+			session_id: string;
+			token: string;
+			pid: number | bigint;
+			host: string;
+			age_ms: number | bigint;
+			schema_version: number | bigint | null;
+			build: string | null;
+		}
+	>(
+		`SELECT session_id, token, pid, host, ${dialect.nowMs} - heartbeat_at AS age_ms, schema_version, build
+		 FROM ${tables.open}
+		 ORDER BY session_id, host, pid`,
+	);
+	const older: string[] = [];
+	for (const row of rows) {
+		if (!isBuildOlderThanPostgresTrim(row.build, row.schema_version)) continue;
+		const live = await sessionOpenMarkerRuns({
+			token: row.token,
+			pid: Number(row.pid),
+			host: row.host,
+			ageMs: Number(row.age_ms),
+		});
+		if (!live) continue;
+		const label = row.build && row.build.trim() !== "" ? row.build.trim() : "earlier than 0.11.0";
+		older.push(`${row.session_id} (build ${label}, pid ${Number(row.pid)} on ${row.host})`);
+	}
+	if (older.length > 0) {
+		throw new ToolOutputTrimRefusedError(
+			"older-build",
+			`Cannot trim tool output on PostgreSQL while an older Atomic build has a session open: ${older.join(", ")}. Upgrade every machine that opens this store to 0.11.0 before trimming tool output on PostgreSQL. Nothing changed.`,
+		);
+	}
 }
 
 /**
@@ -359,10 +462,10 @@ async function ensurePostgresOpenTrimFence(database: SqliteDatabase, place: Trim
 			{ retryTransientFailures: true, lockWaitMs: TRIM_LOCK_WAIT_MS },
 		);
 	} catch (cause) {
-		throw new Error(openTrimFenceMissingMessage(place.tables.open), { cause });
+		throw new ToolOutputTrimRefusedError("missing-fence", openTrimFenceMissingMessage(place.tables.open), { cause });
 	}
 	if (!(await hasActiveSessionOpenTrimFence(database, place.dialect, place.tables.open)))
-		throw new Error(openTrimFenceMissingMessage(place.tables.open));
+		throw new ToolOutputTrimRefusedError("missing-fence", openTrimFenceMissingMessage(place.tables.open));
 }
 
 /**

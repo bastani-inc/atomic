@@ -1417,6 +1417,16 @@ async function cleanUpPostgresSessions(
 			...(resolved.steps === undefined ? {} : { steps: resolved.steps }),
 			...(selection.prefix === undefined ? {} : { prefix: selection.prefix }),
 		});
+	} catch (caught) {
+		if (caught instanceof Error && caught.name === "ToolOutputTrimRefusedError") {
+			const reason = (caught as { readonly reason?: string }).reason;
+			output.diagnostic(caught.message);
+			return output.finish(STORAGE_CLEANUP_EXIT_CODES.usage, {
+				kind: "refused",
+				...(reason === undefined ? {} : { reason }),
+			});
+		}
+		throw caught;
 	} finally {
 		await opened.close();
 	}
