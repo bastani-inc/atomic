@@ -498,6 +498,26 @@ describe("a worktree whose save was killed while it had the image detached", () 
 		assert.equal(saved.generation, 2);
 		assert.deepEqual(readImageSlice(env.imageA, BLOCK * 7), Buffer.alloc(BLOCK, 0x77));
 	});
+
+	test("the restore that mounts it again makes its folder first when the folder is gone", async () => {
+		const env = await savedChain();
+		// Like mount(8), the stand-in mount needs the folder to exist.
+		const mount = env.mock.controller.mount.bind(env.mock.controller);
+		env.mock.controller.mount = async (context) => {
+			if (!existsSync(context.mountPoint)) throw new Error(`mount point ${context.mountPoint} does not exist`);
+			await mount(context);
+		};
+		writeImageBlock(env.imageA, BLOCK * 7, 0x77);
+		env.mock.mounted.delete(env.mountA);
+		rmSync(env.mountA, { recursive: true });
+
+		const again = await restoreSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+
+		assert.equal(again.status, "current");
+		if (again.status !== "current") throw new Error("unreachable");
+		assert.deepEqual(again.mountedAgain, { unsavedChanges: true });
+		assert.equal(env.mock.mounted.get(env.mountA), env.imageA);
+	});
 });
 
 describe("saving with an explicit base image", () => {

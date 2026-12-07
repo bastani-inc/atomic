@@ -358,6 +358,7 @@ describe.skipIf(process.platform === "win32")("a helper that attaches a private 
 		assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
 		assert.notEqual(readFileSync(host.image("planner-1"))[BLOCK * 4], 0xaa);
 		await detachSnapshotImage({ imagePath: host.image("planner-1"), ...host.common });
+		const requestsBefore = host.helper.requests.length;
 
 		// The slot held a worktree Atomic set up, so the wake says so with force.
 		const report = await restoreSnapshotInternal({
@@ -372,6 +373,7 @@ describe.skipIf(process.platform === "win32")("a helper that attaches a private 
 		});
 		assert.equal(report.status, "restored", report.status === "conversation-only" ? report.message : "");
 		// The helper attaches what was saved, not the image the slot had before.
+		assert.deepEqual(host.helper.ops.slice(requestsBefore), ["detach", "attach"]);
 		assert.equal(readFileSync(host.image("planner-1"))[BLOCK * 4], 0xaa);
 		assert.equal(readFileSync(host.attachedCopy("planner-1"))[BLOCK * 4], 0xaa);
 	});
@@ -585,6 +587,32 @@ describe.skipIf(process.platform === "win32")("what the host keeps away from the
 			...host.common,
 		});
 		assert.equal(opened.status === "conversation-only" ? opened.why : opened.status, "kept");
+	});
+
+	test("a forced restore over a slot whose image holds the head makes no folder at the slot", async () => {
+		const host = await hostWithHelper();
+		await initSnapshotWorktree({
+			cwd: host.slot("planner-1"),
+			baseId: host.prepared.base.baseId,
+			chain: "chain-a",
+			...host.common,
+		});
+		writeImageBlock(host.image("planner-1"), BLOCK * 4, 0xaa);
+		const saved = await saveSnapshotInternal({ cwd: host.slot("planner-1"), ...host.common });
+		assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+		const restored = await restoreSnapshotInternal({ cwd: host.slot("planner-2"), chain: "chain-a", ...host.common });
+		assert.equal(restored.status, "restored", restored.status === "conversation-only" ? restored.message : "");
+		await detachSnapshotImage({ imagePath: host.image("planner-2"), ...host.common });
+
+		const forced = await restoreSnapshotInternal({
+			cwd: host.slot("planner-2"),
+			chain: "chain-a",
+			force: true,
+			...host.common,
+		});
+		assert.equal(forced.status, "restored", forced.status === "conversation-only" ? forced.message : "");
+		assert.deepEqual(host.helper.requests.at(-1), { op: "attach", imageId: "planner-2", slot: "planner-2" });
+		assert.equal(existsSync(host.slot("planner-2")), false);
 	});
 
 	test("save refuses a worktree outside the slots folder before anything is stored, even a new base", async () => {
