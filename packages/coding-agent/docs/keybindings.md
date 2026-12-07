@@ -295,7 +295,7 @@ The following table lists agent-panel and `/tasks` navigation shortcuts:
 | `app.agents.chord` | `ctrl+x` | Starts a background-work chord in the main chat. |
 | `app.agents.stopAll` | `ctrl+k` | After the chord key, stops all background subagents and shells (press twice to confirm). |
 | `app.tasks.open` | None | Reserved for opening the task list. Unbound and inactive; use `/tasks` instead. |
-| `app.tasks.input` | `i` | In `/tasks`, opens the input box to type a line into the selected interactive (`pty: true`) shell. Its row, its output and its detail page show the key as `i input`. A shell run without `pty: true` takes no input. |
+| `app.tasks.input` | `i` | In `/tasks`, opens the input box to type a line into the selected interactive (`pty: true`) shell. Its row, its output, and its detail page show the key as `i input`. A shell run without `pty: true` takes no input. |
 | `app.tasks.openWaited` | `alt+w` | Opens the output of the shell a waiting subagent waits on, while viewing that subagent or from its `/tasks` row. |
 
 On macOS, `Alt+W` requires your terminal to send Option as Meta (enable **Use Option as Meta key** in Terminal.app, set Option to **Esc+** in iTerm2, set `macos-option-as-alt` in Ghostty, or set `macos_option_as_alt both` in kitty). Otherwise remap `app.tasks.openWaited`. Because `app.tasks.openWaited` takes priority while you view a waiting subagent or its `/tasks` row, avoid binding `alt+w` to another editor action.
@@ -356,7 +356,8 @@ The following mouse interactions work across the fullscreen TUI:
 
 - **Expandable blocks:** Single-click any expandable block (title, preview, `... +N lines`, or its inline `(ctrl+o to expand)` hint) to expand or collapse that block on `main` or a subagent. This includes grouped-call summaries, finished-agent cards, `!` shell blocks, Intercom messages, task notices, skill blocks, branch summaries, and compaction boundaries. Single clicks wait 0.5 seconds after release so double-clicks, triple-clicks, and drags select text without folding blocks; clicking a link opens the link. A block keeps its clicked state until `Ctrl+O` resets every block together (thinking blocks expand or collapse separately with `Ctrl+T`).
 - **Key hints:** Click a key hint under the prompt, at the bottom of `/tasks`, in dialogs or pickers, in the `?` overlay, or inside notices to trigger that key for the active view. In multi-key hints (`pgup/pgdn scroll`, `↑↓ select`, `1-4 pick`), click the specific key; clicking the trailing label triggers the last key. Slash-command hints such as `/tasks to manage` run the command while preserving your prompt draft, and empty-prompt keys (`?`, `↓`) work when clicked even if the editor holds text. Dragging across a hint selects text; hints behind an open dialog stay inactive.
-- **Mouse wheel and selection:** The mouse wheel scrolls the region under the pointer (and scrolls the transcript when over the editor or footer). Hold `Alt` while scrolling to move five times as far when your terminal forwards Alt with wheel events. While scrolled up, the active turn's opening prompt stays pinned at the top, and a centered pill above the editor reads `↓ jump to bottom · ctrl+end`, or `↓ N new messages · ctrl+end` once messages arrive. Click the pill or press `ctrl+end` to return to the end. Viewed subagent transcripts and `/tasks` shell views scroll independently without moving `main`. A selection stays on the text you selected while its view scrolls, and the copy on release includes rows that scrolled out of view while you held the button (see [Mouse, trackpad, and text selection](/terminal-setup#mouse-trackpad-and-text-selection)).
+- **Mouse wheel and scrolling:** The mouse wheel scrolls the region under the pointer (and scrolls the transcript when over the editor or footer). Hold `Alt` while scrolling to move five times as far when your terminal forwards Alt with wheel events. While scrolled up, the active turn's opening prompt stays pinned at the top, and a centered pill above the editor reads `↓ jump to bottom · ctrl+end` (or `↓ N new messages · ctrl+end` after messages arrive). Click the pill or press `ctrl+end` to return to the end. Viewed subagent transcripts and `/tasks` shell views scroll independently without moving `main`.
+- **Text selection while scrolling:** A selection stays anchored to the text you selected while its view scrolls, and the copy on release includes rows that scrolled out of view while you held the button. See [Mouse, trackpad, and text selection](/terminal-setup#mouse-trackpad-and-text-selection).
 - **Auto-copy and Windows right-click paste:** Drag to select characters, double-click for a word or path, and triple-click for a line. Selection copies automatically unless `fullscreenCopyOnSelect` is `false`. On native Windows, pressing the secondary mouse button pastes clipboard text into the focused component, except inside VS Code's integrated terminal (`TERM_PROGRAM=vscode`). See [Clipboard and mouse behavior](/terminal-setup#clipboard-and-mouse-behavior).
 
 ### Dialog controls (`ask_user_question`)
@@ -407,7 +408,7 @@ The following configuration adds `Alt+H/J/K/L` cursor movement and word jumps wh
 }
 ```
 
-## Troubleshooting
+## Troubleshoot keybindings {#troubleshooting}
 
 Use the following checks when a shortcut doesn't respond as configured:
 
