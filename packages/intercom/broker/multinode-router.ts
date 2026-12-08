@@ -5318,7 +5318,7 @@ export class MultiNodeRouter {
 					} catch (error) {
 						// Uncertain local fence or shared write: retain in `unpublishedAwayRoutes` so the lease marker
 						// stays advertised and bounded retry reconciles without skipping remaining asks.
-						let stillDormant = true;
+						let stillDormant: boolean;
 						try {
 							stillDormant = this.host.pendingQuestions.isDormant(question);
 						} catch {
