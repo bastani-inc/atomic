@@ -1,5 +1,6 @@
 import { ProcessTerminal, replaceControlCharacters, ScrollView, TuiAltScreen, VStack } from "@bastani/atomic-tui";
 import { loadStartupFailureRedaction } from "../../cli/settings-startup.ts";
+import { startupFailureClaimed, untilNoStartupFailure } from "../../cli/startup-failures.ts";
 import { reportDebugAsync } from "../../core/debug.ts";
 import { markEventLoopStartupComplete } from "../../core/event-loop-monitor.ts";
 import { rememberKeptOutput } from "../../core/kept-terminal-output.ts";
@@ -314,10 +315,26 @@ InteractiveModeBase.prototype.init = function (this: InteractiveModeBase): Promi
 	return startup;
 };
 
-async function initialize(this: InteractiveModeBase): Promise<void> {
-	if (this.options.holdTuiForStartupTrust) await holdTuiForStartupTrust(this);
+/**
+ * The one place the session takes the handling of failures over from startup, and with it the terminal, which its
+ * interface starts on afterwards: never while a failure is being reported. The check is the last thing before the
+ * takeover, with no wait between them, so a failure claimed during any earlier wait (the project trust decision among
+ * them) is still reported on the screen it owns. Returns what to wait for instead, while one is (#8016).
+ */
+function handOffToSession(mode: InteractiveModeBase): Promise<void> | undefined {
+	if (startupFailureClaimed()) return untilNoStartupFailure();
 	releaseStartupShellSignals();
-	this.registerSignalHandlers();
+	mode.registerSignalHandlers();
+	return undefined;
+}
+
+async function initialize(this: InteractiveModeBase): Promise<void> {
+	// A failure reported meanwhile ends Atomic: the session must not take the screen its report is printed on (#8016).
+	// No trust prompt either while a failure is being reported (#8016).
+	if (startupFailureClaimed()) await untilNoStartupFailure();
+	if (this.options.holdTuiForStartupTrust) await holdTuiForStartupTrust(this);
+	const reporting = handOffToSession(this);
+	if (reporting !== undefined) await reporting;
 	// A decision-model setting refused later ends Atomic through the startup report, which prints only once this is
 	// loaded; it is loaded already when the early editor showed (#8016).
 	void loadStartupFailureRedaction().catch(() => {});

@@ -463,3 +463,26 @@ test("a trust prompt in the interface opens on the choice that trusts and saves 
 
 	assert.equal(await answer, "Do not trust (this session only)");
 });
+
+test("a failure claimed while startup waits for project trust keeps the session from taking failures and the terminal (#8016)", async () => {
+	const decision = deferred();
+	startup.trustSettled.mockReturnValue(decision.promise);
+	const { mode, start } = createMode({ holdTuiForStartupTrust: true });
+	// What the CLI's entry shares with the modules that start the session, as its handler leaves it once it took a failure.
+	const holder = globalThis as { [key: symbol]: unknown };
+	const key = Symbol.for("atomic.startup-failures");
+	const previous = holder[key];
+	try {
+		holder[key] = { claimed: false };
+		void mode.init();
+		await flush();
+		(holder[key] as { claimed: boolean }).claimed = true;
+		decision.resolve();
+		for (let turn = 0; turn < 20; turn++) await flush();
+
+		assert.equal(mode.registerSignalHandlers.mock.calls.length, 0, "the session took failures over");
+		assert.equal(start.mock.calls.length, 0, "the session's interface started");
+	} finally {
+		holder[key] = previous;
+	}
+});

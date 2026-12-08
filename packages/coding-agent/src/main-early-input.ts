@@ -1,3 +1,4 @@
+import { startupFailureClaimed } from "./cli/startup-failures.ts";
 import { recordTimeSinceReset } from "./core/timings.ts";
 import { createModuleRequire } from "./utils/module-require.js";
 
@@ -257,6 +258,8 @@ function removeProcessListener(
 }
 
 export function startEarlyInputCapture(options: StartEarlyInputCaptureOptions): EarlyInputCapture | undefined {
+	// Not once a failure is being reported: Atomic exits once it is printed, and the terminal stays as it is (#8016).
+	if (startupFailureClaimed()) return undefined;
 	if (options.enabled && startupShell?.active) return captureBehindStartupShell(options);
 	const handedBack = startupShellInput;
 	startupShellInput = undefined;
