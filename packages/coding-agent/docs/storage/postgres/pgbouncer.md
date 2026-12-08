@@ -4,7 +4,11 @@ sidebarTitle: "PgBouncer"
 description: "Run PgBouncer in transaction mode between Atomic and PostgreSQL when agent processes exceed the server's connection limit, with TLS, SCRAM auth, pool sizing, and checks."
 ---
 
-This guide is for operators and developers running Atomic against a shared PostgreSQL server whose `max_connections` limit can't accommodate every agent process directly. By the end of this page, you can configure PgBouncer in transaction mode, keep instant Intercom wake-ups working with `listenUrl`, and verify connection pooling on every host.
+This guide is for operators and developers who run Atomic against a shared PostgreSQL server. The `max_connections` limit of that server cannot hold all agent processes directly. With this page, you can do these tasks:
+
+- Configure PgBouncer in transaction mode.
+- Keep instant Intercom wake-ups working with `listenUrl`.
+- Verify connection pooling on all hosts.
 
 For initial PostgreSQL setup and single-server tuning, see [PostgreSQL setup](/storage/postgres) and [Tune PostgreSQL for many agents](/storage/postgres/tuning).
 
@@ -12,8 +16,8 @@ For initial PostgreSQL setup and single-server tuning, see [PostgreSQL setup](/s
 
 Before you configure PgBouncer, confirm you have:
 
-- A working Atomic PostgreSQL database set up with `atomic_owner` and `atomic_runtime` roles (see [PostgreSQL setup](/storage/postgres)).
-- PgBouncer (1.21 or later for prepared statements and the sample `pgbouncer.ini` in this guide; 1.24 or later enables prepared statements by default; older versions work with prepared statements disabled).
+- A working Atomic PostgreSQL database with `atomic_owner` and `atomic_runtime` roles. See [PostgreSQL setup](/storage/postgres).
+- PgBouncer. Use 1.21 or later for prepared statements and the sample `pgbouncer.ini` in this guide. 1.24 or later enables prepared statements by default. Older versions work with prepared statements disabled.
 - One of the following authentication setups: PostgreSQL superuser access (to create the `auth_query` lookup function), a static PgBouncer `auth_file`, or a managed provider's built-in pooler.
 - Transport Layer Security (TLS) certificates for PgBouncer and PostgreSQL.
 
@@ -36,29 +40,35 @@ Every Atomic process counts against PostgreSQL's `max_connections` (see [Count t
 - **Agent process:** up to `maxConnections + readerMaxConnections`.
 - **Intercom broker:** up to `maxConnections + readerMaxConnections + 1` (for wake-ups).
 
-If PostgreSQL can't spare at least `maxConnections: 2` per process across your fleet, deploy PgBouncer.
+If PostgreSQL cannot spare at least `maxConnections: 2` per process across your fleet, deploy PgBouncer.
 
-**Example:** Suppose 150 CI runners each run one agent and one Intercom broker (300 processes, 150 brokers) against a server with `max_connections = 300`, three reserved administrator slots, and 10 non-Atomic clients (287 slots available). Even at `maxConnections: 1` and `readerMaxConnections: 0`, the fleet needs `300 + 150 = 450` connections. With PgBouncer, all 300 processes connect to PgBouncer, the 150 brokers hold one direct wake-up connection each (`287 − 150 = 137` slots left), and PgBouncer multiplexes all 300 processes over an 85-connection server pool (`80 + 5` reserve, totaling 235 server connections).
+**Example:** 150 CI runners each run one agent and one Intercom broker (300 processes, 150 brokers). The server has `max_connections = 300`, three reserved administrator slots, and 10 non-Atomic clients (287 slots available). With the smallest settings, `maxConnections: 1` and `readerMaxConnections: 0`, the fleet still needs `300 + 150 = 450` connections.
+
+With PgBouncer, these values apply:
+
+- All 300 processes connect to PgBouncer.
+- The 150 brokers hold one direct wake-up connection each (`287 − 150 = 137` slots left).
+- PgBouncer multiplexes all 300 processes over an 85-connection server pool (`80 + 5` reserve). In total, there are 235 server connections.
 
 ## How Atomic works with PgBouncer
 
-**Transaction mode.** Run PgBouncer with `pool_mode = transaction`. PgBouncer lends a PostgreSQL backend connection to a client for one transaction and returns it to the pool as soon as the transaction commits or rolls back. Atomic scopes every session setting (`search_path`, timeouts) and advisory lock to the transaction, so nothing depends on pinning a backend connection between transactions.
+**Transaction mode.** Run PgBouncer with `pool_mode = transaction`. PgBouncer lends a PostgreSQL backend connection to a client for one transaction. It returns the connection to the pool immediately when the transaction commits or rolls back. Atomic limits all session settings (`search_path`, timeouts) and advisory locks to the transaction. As a result, nothing needs a pinned backend connection between transactions.
 
 <Warning>
 Never use `pool_mode = statement` with Atomic—statement pooling breaks multi-statement transactions.
 </Warning>
 
-**Direct wake-ups with `listenUrl`.** Intercom brokers receive instant message notices through PostgreSQL `LISTEN`/`NOTIFY`, which requires a persistent backend connection that transaction pooling can't maintain. Point `listenUrl` directly at PostgreSQL so each broker opens one direct `atomic-listen` connection while all other queries flow through PgBouncer.
+**Direct wake-ups with `listenUrl`.** Intercom brokers receive instant message notices through PostgreSQL `LISTEN`/`NOTIFY`, which requires a persistent backend connection that transaction pooling cannot maintain. Point `listenUrl` directly at PostgreSQL so each broker opens one direct `atomic-listen` connection while all other queries flow through PgBouncer.
 
-If you omit `listenUrl`, Atomic detects the pooler and falls back to polling wake-up hints every 0.5 seconds (instead of instant notifications with a 5-second hint poll and 30-second backup outbox scan). Messages still arrive, at slightly higher latency and query volume.
+If you omit `listenUrl`, Atomic detects the pooler, and polls wake-up hints every 0.5 seconds. It does not use instant notifications with a 5-second hint poll and a 30-second backup outbox scan. Messages still arrive, at slightly higher latency and query volume.
 
 **Prepared statements.** PostgreSQL plans a prepared statement once and reuses the plan. PgBouncer 1.21 and later tracks prepared statements across transaction pooling when `max_prepared_statements > 0` (PgBouncer 1.24 and later defaults this to `200`). Atomic probes PgBouncer on its first connection and configures prepared statements automatically:
 
 - **PgBouncer 1.21 or later with `max_prepared_statements > 0`:** enabled automatically.
 - **Older PgBouncer, `max_prepared_statements = 0`, Supavisor, or unknown poolers:** disabled automatically to avoid missing-statement errors.
-- **Pooler on a port other than `6432` or `6543`:** Atomic also detects poolers that issue their own cancel keys (such as PgBouncer), but a pooler on another port that doesn't might go undetected—set `listenUrl` or `maxPreparedStatements: 0`.
+- **Pooler on a port other than `6432` or `6543`:** Atomic also detects poolers that issue their own cancel keys, such as PgBouncer. But Atomic can fail to detect a pooler on a different port that does not. Then set `listenUrl` or `maxPreparedStatements: 0`.
 
-Setting `maxPreparedStatements` explicitly overrides auto-detection (`0` forces off, `256` forces on). If PgBouncer's `max_prepared_statements` is later lowered to `0` at runtime, Atomic retries the failed query once and disables prepared statements for the remainder of the process.
+Setting `maxPreparedStatements` explicitly overrides auto-detection (`0` forces off, `256` forces on). The `max_prepared_statements` of PgBouncer can decrease to `0` later at runtime. Then Atomic tries the failed query again one time, and disables prepared statements for the remaining life of the process.
 
 The following diagram shows how agent queries route through PgBouncer while broker wake-ups connect directly to PostgreSQL:
 
@@ -68,7 +78,7 @@ Intercom brokers ──> PgBouncer :6432 ──> PostgreSQL :5432
                  └── wake-ups (listenUrl) ─────> PostgreSQL :5432
 ```
 
-## Set up PostgreSQL
+## Prepare PostgreSQL {#set-up-postgresql}
 
 Configure PostgreSQL connection limits, a password-lookup role, and host-based access rules before starting PgBouncer.
 
@@ -80,7 +90,7 @@ Size PostgreSQL's `max_connections` (requires a server restart) to cover the fol
 - One wake-up connection per Intercom broker (when using `listenUrl`)
 - Administrators, monitoring, and other applications
 
-Cap `atomic_runtime` so a runaway fleet can't exhaust administrator slots. The cap includes both PgBouncer's pooled connections for `atomic_runtime` and direct broker wake-up connections (for the 150-runner example: `85 + 150 = 235`, plus margin):
+Cap `atomic_runtime` so a runaway fleet cannot exhaust administrator slots. The cap includes both PgBouncer's pooled connections for `atomic_runtime` and direct broker wake-up connections (for the 150-runner example: `85 + 150 = 235`, plus margin):
 
 ```sql
 ALTER ROLE atomic_runtime CONNECTION LIMIT 250;
@@ -114,7 +124,7 @@ GRANT EXECUTE ON FUNCTION pgbouncer.get_auth(text) TO pgbouncer_auth;
 
 Replace `AUTH_ROLE_PASSWORD` with a strong password reserved for the `pgbouncer_auth` role.
 
-`SECURITY DEFINER` lets `pgbouncer_auth` look up only the allowlisted non-superuser roles without direct access to `pg_authid`. List every role Atomic machines sign in as, and keep `RETURNS TABLE`—a scalar or record null row causes PgBouncer to log `auth_query response contained null user name`. Password changes made with `ALTER ROLE` take effect immediately without reloading PgBouncer. Verify Salted Challenge Response Authentication Mechanism (SCRAM) encoding with `SHOW password_encoding;` (`scram-sha-256`).
+With `SECURITY DEFINER`, `pgbouncer_auth` can find only the allowlisted non-superuser roles, without direct access to `pg_authid`. List every role Atomic machines sign in as, and keep `RETURNS TABLE`—a scalar or record null row causes PgBouncer to log `auth_query response contained null user name`. Password changes made with `ALTER ROLE` take effect immediately without reloading PgBouncer. Verify Salted Challenge Response Authentication Mechanism (SCRAM) encoding with `SHOW password_encoding;` (`scram-sha-256`).
 
 ### Who may connect
 
@@ -204,7 +214,9 @@ Replace `AUTH_ROLE_PASSWORD` with the password you set for `pgbouncer_auth` in P
 
 Size each PgBouncer pool parameter as follows:
 
-- **`default_pool_size`:** Server connections PgBouncer opens for `atomic_runtime`. Never exceed PostgreSQL's remaining capacity (`max_connections` minus reserved slots, broker wake-ups, other clients, and `reserve_pool_size`—132 in the 150-runner example). Start near 2× server CPU cores (for example `32` on a 16-core server; `80` in the preceding configuration assumes about 40 cores) and raise only if `cl_waiting > 0` in `SHOW POOLS` while PostgreSQL CPU has headroom. Higher network latency between agents and PostgreSQL requires a slightly larger pool.
+- **`default_pool_size`:** Server connections PgBouncer opens for `atomic_runtime`. Never go above the remaining capacity of PostgreSQL. This is `max_connections` minus reserved slots, broker wake-ups, other clients, and `reserve_pool_size`. It is 132 in the 150-runner example.
+
+  Start near 2× server CPU cores, for example `32` on a 16-core server. `80` in the preceding configuration assumes approximately 40 cores. Increase it only if `cl_waiting > 0` in `SHOW POOLS` while PostgreSQL CPU has free capacity. Higher network latency between agents and PostgreSQL requires a slightly larger pool.
 - **`reserve_pool_size`:** Burst slots lent after a client waits `reserve_pool_timeout` seconds.
 - **`max_db_connections`:** Hard cap on total server connections for `atomic` (`default_pool_size + reserve_pool_size`).
 - **`max_client_conn`:** Client connections accepted by PgBouncer. Set well above `processes × (maxConnections + readerMaxConnections)`, and raise the OS open-file limit (`ulimit -n` / `LimitNOFILE`) above `max_client_conn`.
@@ -235,7 +247,7 @@ To raise the limit on systemd hosts, complete these steps:
    systemctl daemon-reload && systemctl restart pgbouncer
    ```
 
-If PgBouncer runs on the PostgreSQL host and connects through `127.0.0.1`, PostgreSQL's certificate typically doesn't include `127.0.0.1`. Set `server_tls_sslmode = verify-ca`, or connect by using the hostname on the server certificate.
+If PgBouncer runs on the PostgreSQL host and connects through `127.0.0.1`, PostgreSQL's certificate typically does not include `127.0.0.1`. Set `server_tls_sslmode = verify-ca`, or connect by using the hostname on the server certificate.
 
 ## Configure Atomic
 
@@ -262,7 +274,7 @@ Complete these steps on each agent machine:
     ```
   </Step>
   <Step title="Add listenUrl to ~/.atomic/agent/settings.json">
-    Because `atomic storage join` doesn't set `listenUrl`, add the direct PostgreSQL endpoint:
+    Because `atomic storage join` does not set `listenUrl`, add the direct PostgreSQL endpoint:
 
     ```bash
     jq '.storage.options.listenUrl =
@@ -301,7 +313,7 @@ The resulting `~/.atomic/agent/settings.json` entry matches the following shape 
 
 Replace `TOKEN_FILE` with the `storage-token.*` filename written by `atomic storage join`.
 
-Atomic verifies the certificate and hostname of both PgBouncer and PostgreSQL; append `?sslrootcert=CA_CERT_PATH` if signed by a private certificate authority (CA), where `CA_CERT_PATH` is the path to your root certificate (see [TLS](/storage/postgres#tls)).
+Atomic verifies the certificate and hostname of PgBouncer and PostgreSQL. If a private certificate authority (CA) signed them, append `?sslrootcert=CA_CERT_PATH`. `CA_CERT_PATH` is the path to your root certificate. See [TLS](/storage/postgres#tls).
 
 In TypeScript SDK hosts, pass the equivalent options to `openPostgresDatabase()`:
 
@@ -365,7 +377,7 @@ Atomic wraps PgBouncer and PostgreSQL connection failures in `StorageUnavailable
 | `too many connections for role "atomic_runtime"` | Role `CONNECTION LIMIT` is below PgBouncer's pool plus broker wake-ups. | Raise `CONNECTION LIMIT` or lower `default_pool_size`. |
 | `sorry, too many clients already` | PostgreSQL `max_connections` is too low for pool plus wake-ups plus other clients. | Raise `max_connections` or lower `default_pool_size` and `max_db_connections`. |
 | `prepared statement "atomic_…" does not exist` | Prepared statements forced on behind a pooler that drops them, or `max_prepared_statements` was zeroed at runtime. | Set `max_prepared_statements > 0` in PgBouncer 1.21 or later, or set `maxPreparedStatements: 0` in Atomic. |
-| `unsupported startup parameter: PARAMETER_NAME` | Another client sent a startup parameter PgBouncer doesn't forward (Atomic sends only `application_name`). | Add that parameter to `ignore_startup_parameters` (never add `application_name`). |
+| `unsupported startup parameter: PARAMETER_NAME` | Another client sent a startup parameter PgBouncer does not forward (Atomic sends only `application_name`). | Add that parameter to `ignore_startup_parameters` (never add `application_name`). |
 | `bouncer config error` / `auth_query response contained null user name` | `pgbouncer.get_auth` returned a null row for an unknown role. | Declare with `RETURNS TABLE` as in [A role for password lookups](#a-role-for-password-lookups). |
 | `kernel file descriptor limit: 1024` | Service `LimitNOFILE` is below `max_client_conn`. | Raise `LimitNOFILE` (see [Start PgBouncer](#start-pgbouncer)). |
 
@@ -378,9 +390,9 @@ The following table lists pooled endpoints, direct wake-up endpoints, and prepar
 | **Supabase** | Supavisor transaction mode on port `6543` | Direct host on port `5432` | Leave `maxPreparedStatements` unset (auto-disabled behind Supavisor) |
 | **Neon** | `-pooler` host (PgBouncer transaction mode) | Same host without `-pooler` | Auto-detected |
 | **Azure Flexible Server** | Built-in PgBouncer (`pgbouncer.enabled`) on port `6432` | Same host on port `5432` | Auto-detected |
-| **Amazon RDS Proxy** | Proxy endpoint (port `5432`) | DB instance endpoint | Set `maxPreparedStatements: 0` explicitly (port `5432` doesn't auto-detect a pooler) |
+| **Amazon RDS Proxy** | Proxy endpoint (port `5432`) | DB instance endpoint | Set `maxPreparedStatements: 0` explicitly (port `5432` does not auto-detect a pooler) |
 
-## What's next
+## Next steps
 
 Explore these related guides for more PostgreSQL deployment details:
 

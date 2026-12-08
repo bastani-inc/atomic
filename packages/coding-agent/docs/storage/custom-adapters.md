@@ -4,9 +4,13 @@ sidebarTitle: "Custom adapters"
 description: "Build, package, configure, and test custom SQL or SessionStore storage adapters for Atomic."
 ---
 
-This guide is for developers who connect Atomic to a database it doesn't support out of the box. By the end of this page, you can select an installed adapter, write an adapter around your own SQLite-compatible driver or `SessionStore`, and run the adapter conformance suite against it.
+This guide is for developers who connect Atomic to a database that it does not support by default. With this page, you can do these tasks:
 
-A **storage adapter** is a JavaScript or TypeScript module that connects Atomic to a database backend it doesn't support out of the box. Atomic's own [PostgreSQL](/storage/postgres) support is implemented as an adapter; only local SQLite, JSONL, and in-memory stores are built in.
+- Select an installed adapter.
+- Write an adapter around your own SQLite-compatible driver or `SessionStore`.
+- Run the adapter conformance suite against it.
+
+A **storage adapter** is a JavaScript or TypeScript module that connects Atomic to a database backend it does not support out of the box. Atomic's own [PostgreSQL](/storage/postgres) support is implemented as an adapter; only local SQLite, JSONL, and in-memory stores are built in.
 
 Choose the adapter hook that fits your database:
 
@@ -38,11 +42,11 @@ Adapter modules execute code with Atomic's full OS privileges. Project-level sto
 
 Match installation method to how you open the adapter:
 
-- **Direct SDK handles (`{ kind: "database", database }`):** install the adapter in your app with `npm install`, call its opener (such as `openPostgresDatabase()`), and pass the handle to `sessionStore: { kind: "database", database, prefix? }` or `SqlSessionStore.open(database, { prefix? })`. See [SDK session storage](/sdk/storage).
-- **Adapter-resolved selections (`{ kind: "adapter", module }`, `settings.json`, or `ATOMIC_STORAGE`):** install in user scope with `atomic install npm:PACKAGE` (without `-l`), where `PACKAGE` is the adapter's npm package, or register a local package directory with `--extension DIR` or `DefaultResourceLoader({ additionalExtensionPaths })`.
+- **Direct SDK handles (`{ kind: "database", database }`):** install the adapter in your app with `npm install`. Call its opener, such as `openPostgresDatabase()`. Give the handle to `sessionStore: { kind: "database", database, prefix? }` or `SqlSessionStore.open(database, { prefix? })`. See [SDK session storage](/sdk/storage).
+- **Adapter-resolved selections (`{ kind: "adapter", module }`, `settings.json`, or `ATOMIC_STORAGE`):** install in user scope with `atomic install npm:PACKAGE`, without `-l`. `PACKAGE` is the npm package of the adapter. Or register a local package directory with `--extension DIR` or `DefaultResourceLoader({ additionalExtensionPaths })`.
 
 <Note>
-**Packaging imports:** Adapters can import `@bastani/atomic/storage` and `@bastani/atomic` directly in both npm installs and standalone binaries—both in the adapter entry file and in any ES module or TypeScript file it imports relatively (`.ts`, `.mjs`, or `.js` under `"type": "module"`). CommonJS files outside the entry file resolve from `node_modules`. Declare `@bastani/atomic` in `peerDependencies`, never `dependencies`.
+**Packaging imports:** Adapters can import `@bastani/atomic/storage` and `@bastani/atomic` directly in npm installs and standalone binaries. This is true in the adapter entry file. It is also true in all ES module or TypeScript files that the entry file imports relatively: `.ts`, `.mjs`, or `.js` under `"type": "module"`. CommonJS files outside the entry file resolve from `node_modules`. Declare `@bastani/atomic` in `peerDependencies`, never `dependencies`.
 </Note>
 
 ### Options, secrets, and lifecycle
@@ -79,7 +83,7 @@ Install with `atomic install npm:@example/atomic-mydb` and reference it by packa
 
 A bare package name selects the first listed adapter. For multi-adapter packages, select `PACKAGE/FILE_STEM`, where `FILE_STEM` is the adapter's filename without its extension, such as `@example/atomic-mydb/mydb-adapter`.
 
-Host applications can expose an adapter without installing it globally by passing the package directory with `--extension DIR` or `DefaultResourceLoader({ additionalExtensionPaths: [packageRoot] })` before opening storage, then referencing `"@example/app"` or `"@example/app/FILE_STEM"`.
+Host applications can expose an adapter without a global install. Before you open storage, give the package directory with `--extension DIR` or `DefaultResourceLoader({ additionalExtensionPaths: [packageRoot] })`. Then refer to `"@example/app"` or `"@example/app/FILE_STEM"`.
 
 Resolution order for bare adapter package names:
 
@@ -110,7 +114,7 @@ Wrap any SQLite-compatible (or PostgreSQL-dialect) driver into a `SqliteDatabase
 | `dialect` | `StorageDialect` spoken by the backend (`sqliteDialect` when omitted, or `postgresDialect` from `@bastani/atomic/storage`). |
 | `batch(statements, options?)` | Runs `{ sql, params }[]` atomically in a single write request (`options`: `{ lockWaitMs?, priority? }`). Provide only when the driver sends the whole batch in one round trip. |
 | `redact(text)` | Strips secrets from diagnostic locations and error text. Build one with `redactSecrets(secrets)` to cover raw, URI-encoded, and decoded forms. |
-| `transientFailure(failure)` | Classifies retryable driver errors from structured fields (never message text) into `{ code, outcome: "not-applied" \| "unknown", hop?: { name, failure } }`. Set `outcome: "not-applied"` only when the database couldn't have changed; set `hop` when an intermediate proxy failed before reaching the server. |
+| `transientFailure(failure)` | Classifies retryable driver errors from structured fields (never message text) into `{ code, outcome: "not-applied" \| "unknown", hop?: { name, failure } }`. Set `outcome: "not-applied"` only when the database could not have changed; set `hop` when an intermediate proxy failed before reaching the server. |
 | `lockBusy(failure)` | Recognizes a `batch()` write-lock contention error that wrote nothing; Atomic retries outside its queue with randomized backoff up to `lockWaitMs`. |
 | `payloadLimits` | `{ value?: number; response?: number }` byte limits reported in `StoragePayloadTooLargeError`. |
 | `notifications` | `StorageNotifications` (`notify`, `listen`, `state`, optional `send`) for push wake-ups such as PostgreSQL `LISTEN`/`NOTIFY`. |
@@ -128,21 +132,31 @@ Wrap any SQLite-compatible (or PostgreSQL-dialect) driver into a `SqliteDatabase
 When Atomic calls `beginTransaction(options)`, `options` (`SqliteDriverTransactionOptions`) specifies how to lock and pipeline the transaction:
 
 - **`concurrency` (`TransactionConcurrency`, always set):**
-  - `{ kind: "serial", domain?: string }` (default): runs as the sole writer for the whole database (when `domain` is absent) or for a named scope `domain` (a store passes a prefixed table name so independent domains or prefixes run in parallel on `concurrentTransactions` drivers).
+  - `{ kind: "serial", domain?: string }` (default): runs as the only writer for the full database when `domain` is absent, or for a named scope `domain`. A store gives a prefixed table name. As a result, independent domains or prefixes run in parallel on `concurrentTransactions` drivers.
   - `{ kind: "fenced", audit, excludesSerial?: boolean }`: runs under `READ COMMITTED` and locks only the rows the body touches; with `excludesSerial: true`, also excludes whole-database `serial` transactions. SQLite drivers treat both kinds as `BEGIN IMMEDIATE`.
 - **`readOnly`:** Opens a consistent read snapshot without taking a write lock. On `concurrentTransactions` drivers, a read-only transaction resolves after its reads finish and commits in the background (`close()` awaits it).
 - **`lockWaitMs`:** Per-transaction lock wait override.
-- **`relaxedDurability`:** When `true` (never set on read-only transactions), the write is repeatable and losing it in a server crash is harmless (such as a lease heartbeat), so the driver may acknowledge commit before flushing to disk (for example `synchronous_commit = off` on PostgreSQL).
-- **Pipelining hints (`leading`, `leadingOnly`, `onCommit`, `lockIfLeadingFinds`):** On `pipelinedTransactions` drivers, Atomic may supply initial statements in `leading` to send alongside `BEGIN` (or commit immediately behind them when `leadingOnly: true`, calling `onCommit?.()` right before writing `COMMIT` so any later connection drop keeps `outcome: "unknown"`). `lockIfLeadingFinds` lets a `serial` domain transaction acquire locks in its first leading read only if a row matches. If any pipelined statement fails, `commit()` must fail so nothing commits.
+- **`relaxedDurability`:** When `true`, the write is repeatable, and its loss in a server crash causes no damage. An example is a lease heartbeat. Then the driver can acknowledge the commit before it flushes to disk, for example with `synchronous_commit = off` on PostgreSQL. It is never set on read-only transactions.
+- **Pipelining hints (`leading`, `leadingOnly`, `onCommit`, `lockIfLeadingFinds`):** On `pipelinedTransactions` drivers, Atomic can give initial statements in `leading` to send with `BEGIN`. When `leadingOnly: true`, the driver commits immediately behind them. It calls `onCommit?.()` immediately before it writes `COMMIT`. As a result, a later connection drop keeps `outcome: "unknown"`. `lockIfLeadingFinds` lets a `serial` domain transaction acquire locks in its first leading read only if a row matches. If any pipelined statement fails, `commit()` must fail so nothing commits.
 
 ### Facade guarantees, retries, and queue bounds
 
-`createSqliteDatabase` automatically copies `Uint8Array` bindings on call, rejects NUL (`U+0000`) strings with `StorageInvalidTextError`, converts safe-range integers to `number`, expires transaction handles after they settle, wraps unclassified driver errors in `StorageUnavailableError` (redacted), and rejects failed rollbacks with `StorageRollbackError`.
+`createSqliteDatabase` automatically does these actions:
 
-- **Transient retries:** Recognized transient failures reject with `StorageTransientError`. Statements and batches that failed before writing make up to `STORAGE_TRANSIENT_RETRY_ATTEMPTS` (**5**) total attempts—1 initial attempt plus up to 4 retries—starting at 250 ms with exponential backoff and up to 20% jitter. Writes with `outcome: "unknown"` never retry automatically.
+- It copies `Uint8Array` bindings on call.
+- It rejects NUL (`U+0000`) strings with `StorageInvalidTextError`.
+- It converts safe-range integers to `number`.
+- It expires transaction handles after they settle.
+- It wraps unclassified driver errors in `StorageUnavailableError`, redacted.
+- It rejects failed rollbacks with `StorageRollbackError`.
+
+- **Transient retries:** Recognized transient failures reject with `StorageTransientError`. Statements and batches that failed before they wrote make a maximum of `STORAGE_TRANSIENT_RETRY_ATTEMPTS` (**5**) attempts in total. This is 1 initial attempt, and a maximum of 4 retries. Retries start at 250 ms, with exponential backoff and a maximum of 20% jitter. Writes with `outcome: "unknown"` never retry automatically.
 - **Transaction retries:** Transactions re-run their callback only when called with `{ retryTransientFailures: true }` (use only for side-effect-free callbacks; non-boolean values throw `StorageConfigError`). The first retry on a database emits a one-time process warning.
-- **Call queue scheduling:** Without `concurrentTransactions`, calls execute one at a time. With `concurrentTransactions`, a call waits only for earlier unfinished calls it conflicts with: standalone statements/batches and whole-database `serial` transactions (no `domain`) conflict with all calls; `serial` transactions with a `domain` conflict only with matching domains (and whole-database calls); read-only transactions wait for earlier writes but run in parallel with other reads and later writes.
-- **Stuck-call bounds:** While an active call stalls without settling, queued priority batches (`{ priority: true }`) fail after `STORAGE_PRIORITY_CALL_MAX_WAIT_MS` (10 seconds) and ordinary queued calls fail after `STORAGE_QUEUED_CALL_MAX_WAIT_MS` (60 seconds). These calls didn't run and return `StorageTransientError` (`code: "call-queue-stalled"`, `outcome: "not-applied"`, `attempts: 0`). With `concurrentTransactions`, only calls blocked behind the stalled call fail.
+- **Call queue scheduling:** Without `concurrentTransactions`, calls run one at a time. With `concurrentTransactions`, a call waits only for earlier unfinished calls that it conflicts with:
+  - Standalone statements/batches, and whole-database `serial` transactions (no `domain`), conflict with all calls.
+  - `serial` transactions with a `domain` conflict only with matching domains, and with whole-database calls.
+  - Read-only transactions wait for earlier writes, but run in parallel with other reads and later writes.
+- **Stuck-call bounds:** While an active call stalls without settling, queued priority batches (`{ priority: true }`) fail after `STORAGE_PRIORITY_CALL_MAX_WAIT_MS` (10 seconds) and ordinary queued calls fail after `STORAGE_QUEUED_CALL_MAX_WAIT_MS` (60 seconds). These calls did not run and return `StorageTransientError` (`code: "call-queue-stalled"`, `outcome: "not-applied"`, `attempts: 0`). With `concurrentTransactions`, only calls blocked behind the stalled call fail.
 - **WAL helper for local SQLite files:** Call `switchToWriteAheadLog(exec, busyTimeoutMs)` from `@bastani/atomic/storage` to enable WAL with retries on `SQLITE_BUSY` and Windows `SQLITE_IOERR_TRUNCATE` (up to `min(5000, busyTimeoutMs)` ms).
 
 You can also implement `SqliteDatabase` directly. Either way, validate your implementation with the [conformance suite](#adapter-conformance).
@@ -265,7 +279,9 @@ import type {
 // }
 ```
 
-When `query.seqs` is provided, return only entries at those sequence numbers so `history://` search fetches matches and surrounding context in a single call (returning the whole `[fromSeq, toSeq]` range remains valid but reads more). Return freshly owned UTF-8 buffers for `rawChunks` rather than falling back to whole-session `load()`. Atomic may hand a buffer that a chunk fills whole to a worker thread, which leaves it empty in your process, so never keep, cache, or return the same buffer again.
+When `query.seqs` is given, return only entries at those sequence numbers. As a result, `history://` search gets matches and surrounding context in a single call. A return of the full `[fromSeq, toSeq]` range is still valid, but reads more.
+
+Return new, owned UTF-8 buffers for `rawChunks`. Do not fall back to whole-session `load()`. Atomic can give a buffer that a chunk fills completely to a worker thread. This leaves the buffer empty in your process. For this reason, never keep, cache, or return the same buffer again.
 
 #### Optional capability hooks
 
@@ -275,21 +291,21 @@ When `query.seqs` is provided, return only entries at those sequence numbers so 
 | `openMarkers` (`SessionOpenMarkerStore`) | Cross-host open-session tracking (`put`, `remove`, `list`) for delete protection and upgrade gating; falls back to local agent-dir files when omitted. |
 | `chatRecords` | Reader-only chat metadata (such as subagent child records) stored outside the conversation tree. |
 | `searchIndex` (`SessionSearchIndex`) | Indexed full-text search backing `history://` queries. |
-| `listPage(query)` (`SessionPageQuery` → `SessionPage \| undefined`) | One page of non-internal sessions, latest activity first, after a position or at an offset, with the total in scope; with `match`, only the sessions that may hold a match. Resolve `undefined` when you can't order a scope that way: `history://sessions` then lists the scope with `list`. Without `listPage`, it lists every session of the scope on each call. |
-| `matchSessions(sessionIds, match, signal?)` (→ `Map<string, SessionMatchVerdict> \| undefined`) | What your search index tells of each named session you hold: `{ mayMatch, indexed }`. `mayMatch: false` lets a search pass the session over; a session you leave out of the map, such as one you don't hold, is searched; `undefined` means you can't tell, and every session is searched. A search for a pattern with literals the index can use (not a multi-line pattern) asks it whenever it doesn't page a scope of more than 2,048 sessions with `listPage`. |
+| `listPage(query)` (`SessionPageQuery` → `SessionPage \| undefined`) | One page of non-internal sessions, latest activity first, after a position or at an offset, with the total in scope; with `match`, only the sessions that may hold a match. Resolve `undefined` when you cannot order a scope that way: `history://sessions` then lists the scope with `list`. Without `listPage`, it lists every session of the scope on each call. |
+| `matchSessions(sessionIds, match, signal?)` (→ `Map<string, SessionMatchVerdict> \| undefined`) | What your search index tells of each named session you hold: `{ mayMatch, indexed }`. `mayMatch: false` lets a search pass the session over; a session you leave out of the map, such as one you do not hold, is searched; `undefined` means you cannot tell, and every session is searched. A search for a pattern with literals the index can use (not a multi-line pattern) asks it whenever it does not page a scope of more than 2,048 sessions with `listPage`. |
 | `createFork(header, entries, source, location?)` | Optimized or receipt-preserving fork creation (return `undefined` to fall back to standard copying). |
 | `updateHeader(header, options)` | Update session header metadata in place (rotates `epoch`) without rewriting entries. |
 | `releaseSession(sessionId)` | Advisory hint that no live handle holds the session, allowing in-memory stores to spill history to disk until reopened. |
 
 #### Search index catch-up hooks
 
-A `searchIndex` can also implement these optional methods. Together they let interactive sessions index what they save, catch up the sessions that the index doesn't cover yet in the background, and let `atomic storage index` report and finish the work. Each one enables one part; the table says what happens without it.
+A `searchIndex` can also implement these optional methods. With them, interactive sessions index what they save. Sessions that the index does not cover yet get indexed in the background. `atomic storage index` can report and finish the work. Each one enables one part; the table says what happens without it.
 
 | Method | Purpose | When omitted |
 | --- | --- | --- |
-| `backlog(format, page?)` | One page of the sessions whose index doesn't reach their last entry, in id order. | Nothing is caught up in the background, and `atomic storage index` and `atomic storage index status` say that the store keeps no search index. |
+| `backlog(format, page?)` | One page of the sessions whose index does not reach their last entry, in id order. | Nothing is caught up in the background, and `atomic storage index` and `atomic storage index status` say that the store keeps no search index. |
 | `summary(format)` | How many sessions and entries the index covers. | `atomic storage index` and `atomic storage index status` say that the store keeps no search index. |
-| `watchWrites(watcher)` | Tells the watcher of each committed write, of each session opened with `readResume`, and of the store closing. | Entries aren't indexed as they're saved. |
+| `watchWrites(watcher)` | Tells the watcher of each committed write, of each session opened with `readResume`, and of the store closing. | Entries are not indexed as they are saved. |
 | `claimBackfill(holder, ttlMs)`, `renewBackfill(holder, ttlMs)`, `releaseBackfill(holder)` | A lease that lets one process at a time, across every process sharing the store, catch up the index. Each index write checks the lease in its own transaction. | No background catch-up runs. |
 | `backfillLeased()` | Whether a process holds the lease now. | Status reports `backgroundIndexing: "unknown"`. |
 | `markBackfillPaused(holder, paused, ttlMs)` | Records, only while `holder` holds the live lease, that its catch-up waits for its session to stop saving, or with `paused` false removes its own record. | The catch-up still waits, but status reports it as `running`. |
@@ -320,7 +336,7 @@ Stores implementing only `load()` still work, but implementing these methods avo
 
 - **Epochs:** Keep `epoch` constant across `append()` calls, rotate it on `replace()`, `updateHeader()`, or recreation, and reject writes with a mismatched `epoch` using `SessionConflictError`.
 - **Read-only and estimated summaries:** Mark read-only stores so cleanup writes are skipped, and set `estimated: true` on `SessionSummary` when metadata is unindexed.
-- **Forks and cloning:** `/fork`, `/clone`, and `SessionManager.forkFrom()` stream entries in pages (same-store forks copy all branches; cross-store forks copy active context and set `parentInOtherStore: true`; see [`/tree`, `/fork`, and `/clone`](/sessions#tree-fork-and-clone)).
+- **Forks and cloning:** `/fork`, `/clone`, and `SessionManager.forkFrom()` stream entries in pages. Same-store forks copy all branches. Cross-store forks copy active context, and set `parentInOtherStore: true`. See [`/tree`, `/fork`, and `/clone`](/sessions#tree-fork-and-clone).
 
 ## Adapter conformance
 
@@ -337,11 +353,11 @@ registerSqliteDatabaseConformance({ describe, it }, "my adapter", withSubject);
 registerSqliteConnectionConformance({ describe, it }, "my adapter connections", withConnections);
 ```
 
-- `withSubject` creates a fresh database per test and passes `{ database, reopen, withRollbackFailure }` to the callback, cleaning up afterward (`reopen()` closes and reopens the persistent database; `withRollbackFailure(error, callback)` injects a rollback failure). Verifies parameter binding, 64-bit integer precision, binary snapshots, NUL rejection, transaction ordering/expiration, commit/rollback errors, reopen persistence, and close semantics.
+- `withSubject` makes a new database for each test, and gives `{ database, reopen, withRollbackFailure }` to the callback. It removes the database after the test. `reopen()` closes and opens the persistent database again. `withRollbackFailure(error, callback)` injects a rollback failure. The suite verifies parameter binding, 64-bit integer precision, binary snapshots, NUL rejection, transaction ordering/expiration, commit/rollback errors, reopen persistence, and close semantics.
 - `withConnections` (for multi-connection adapters) opens two handles on one fresh database and closes both afterward. Verifies concurrent write queuing and event-loop responsiveness.
 
 Helper utilities exported from `@bastani/atomic/storage`:
 
-- `validateStoragePrefix(prefix, dialect?)`: validates optional table prefixes (ASCII letters, digits, `_`; can't start with `sqlite_`, case-insensitively). Passing `"postgres"` also enforces lowercase and `POSTGRES_MAX_STORAGE_PREFIX_LENGTH` (24).
+- `validateStoragePrefix(prefix, dialect?)`: validates optional table prefixes (ASCII letters, digits, `_`; cannot start with `sqlite_`, case-insensitively). Passing `"postgres"` also enforces lowercase and `POSTGRES_MAX_STORAGE_PREFIX_LENGTH` (24).
 - `renderStorageIdentifiers("sessions", names, prefix)`: returns a frozen map of table names with the `session_` prefix applied.
 - `assertStorageSchemaVersion(domain, found, supported)`: throws `StorageSchemaVersionError` when stored and supported versions mismatch.
