@@ -121,7 +121,7 @@ import { defaultSessionDatabasePathAsync } from "./storage/file-identity.js";
 import { validateProcessStorageAsync } from "./storage/process-selection.js";
 import { selectStorageAsync } from "./storage/selection.js";
 import { MemorySessionStore } from "./storage/session/memory-session-store.js";
-import { admitSessionManagerOpen } from "./storage/session/session-open-fence.js";
+import { admitSessionManagerOpen, releaseSessionManagerReadHold } from "./storage/session/session-open-fence.js";
 import type { SessionStore } from "./storage/session/types.js";
 import { setUsageObservationStore, usageObservationStore } from "./storage/session/usage-observations.js";
 import { migrateDecisionModelSettings } from "./structured-output/resolver.js";
@@ -314,6 +314,8 @@ function createScopedSession(
 					const failures = await rollbackFactoryAcquisitions();
 					if (acquisition.store) {
 						try {
+							// A resume's open mark that the session's admission did not take over goes before its store closes.
+							if (options.sessionManager) await releaseSessionManagerReadHold(options.sessionManager);
 							await acquisition.store.close();
 						} catch (cause) {
 							failures.push(cause);

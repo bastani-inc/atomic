@@ -30,6 +30,7 @@ import { ownedSessionManagerStores } from "./core/session-lifecycle-work.ts";
 import { historyLoadingMessage, type SessionLoadPhase } from "./core/session-load-events.js";
 import { assertValidSessionId, SessionManager } from "./core/session-manager.ts";
 import { classifiedWorkflowMetadata } from "./core/session-manager-classification.ts";
+
 import { createSessionId } from "./core/session-manager-validation.ts";
 import { acquireSessionOpenMarker, assertSessionNotOpenElsewhere } from "./core/session-open-markers.js";
 import {
@@ -43,6 +44,10 @@ import type { DefaultProjectTrust, SettingsManager } from "./core/settings-manag
 import { type StorageSelection, storageSelectionKey } from "./core/storage/provider.js";
 import { MemorySessionStore } from "./core/storage/session/memory-session-store.js";
 import { describeSessionParentRepairs } from "./core/storage/session/parent-links.js";
+import {
+	openSessionManagerKeepingReadHold,
+	releaseSessionManagerReadHold,
+} from "./core/storage/session/session-open-fence.js";
 import { findMostRecentResumable } from "./core/storage/session/session-summary.js";
 import type { SessionRecordHeader, SessionStore } from "./core/storage/session/types.js";
 import { timeStep } from "./core/timings.ts";
@@ -324,17 +329,33 @@ async function forkSessionOrExit(
 	}
 }
 
+/**
+ * Opens a saved session for this process to run. With `keepReadHoldFor`, the agent directory of the session's
+ * admission in this process, the read's open mark stays for that admission, which then takes it over without a round
+ * trip (see `openSessionKeepingReadHold`).
+ */
+function openSessionToRun(store: SessionStore, sessionId: string, keepReadHoldFor: string | undefined) {
+	return keepReadHoldFor === undefined
+		? SessionManager.open(store, sessionId, undefined, { history: "tail" })
+		: openSessionManagerKeepingReadHold<SessionManager, typeof SessionManager>(
+				SessionManager,
+				store,
+				sessionId,
+				keepReadHoldFor,
+				{ history: "tail" },
+			);
+}
+
 async function openSessionOrExit(
 	sessionId: string,
 	store: SessionStore,
 	progress?: SessionOpeningProgress,
 	reserve?: ReserveCliSession,
+	keepReadHoldFor?: string,
 ): Promise<SessionManager> {
 	await reserve?.(sessionId, store);
 	try {
-		return await timeStep("session read", "resume", () =>
-			SessionManager.open(store, sessionId, undefined, { history: "tail" }),
-		);
+		return await timeStep("session read", "resume", () => openSessionToRun(store, sessionId, keepReadHoldFor));
 	} catch (error) {
 		progress?.pause();
 		const message = error instanceof Error ? error.message : String(error);
@@ -443,6 +464,7 @@ export async function createSessionManager(
 	progress?: SessionOpeningProgress,
 	reserve?: ReserveCliSession,
 	storeOpensLater = false,
+	keepReadHoldFor?: string,
 ): Promise<SessionManager> {
 	validateImportFlags(parsed);
 	const storageOptions = {
@@ -471,8 +493,9 @@ export async function createSessionManager(
 		probed = opened.probed;
 		return opened.store;
 	});
+	let manager: SessionManager | undefined;
 	try {
-		const manager = await createSessionManagerWithStore(
+		manager = await createSessionManagerWithStore(
 			parsed,
 			cwd,
 			settingsManager,
@@ -480,12 +503,15 @@ export async function createSessionManager(
 			progress,
 			reserve,
 			probed,
+			keepReadHoldFor,
 		);
 		if (store !== sessionStore) ownedSessionManagerStores.set(manager, store);
 		const selected = await selectSessionStorageWithSettingsAsync(cwd, storageOptions);
 		if (!("load" in selected)) initialStorageKeys.set(manager, storageSelectionKey(selected, getAgentDir()));
 		return manager;
 	} catch (error) {
+		// The session's open mark goes before its store closes: a closed store cannot remove it.
+		if (manager !== undefined) await releaseSessionManagerReadHold(manager);
 		if (store !== sessionStore) await closeFailedStore(store, error);
 		throw error;
 	}
@@ -560,6 +586,7 @@ async function createSessionManagerWithStore(
 	progress?: SessionOpeningProgress,
 	reserve?: ReserveCliSession,
 	probed?: ProbedHeader,
+	keepReadHoldFor?: string,
 ): Promise<SessionManager> {
 	if (parsed.import !== undefined) {
 		const manager = await SessionManager.importFromJsonl(
@@ -610,13 +637,15 @@ async function createSessionManagerWithStore(
 
 		switch (resolved.type) {
 			case "local":
-				return openSessionOrExit(resolved.id, store, progress, reserve);
+				return openSessionOrExit(resolved.id, store, progress, reserve, keepReadHoldFor);
 
 			case "global": {
-				const opened = await openSessionOrExit(resolved.id, store, progress, reserve);
+				const opened = await openSessionOrExit(resolved.id, store, progress, reserve, keepReadHoldFor);
 				if (!existsSync(resolved.cwd)) {
 					return opened;
 				}
+				// The opened session does not run here, whatever the answer: its open mark goes before the question.
+				await releaseSessionManagerReadHold(opened);
 				progress?.pause();
 				console.log(chalk.yellow(`Session found in different project: ${resolved.cwd}`));
 				const shouldFork = await confirmStartupQuestion("Fork this session into current directory?");
@@ -656,7 +685,7 @@ async function createSessionManagerWithStore(
 				return exitOpeningSession(progress);
 			}
 			progress?.phase("Reading saved history");
-			return openSessionOrExit(selected.id, store, progress, reserve);
+			return openSessionOrExit(selected.id, store, progress, reserve, keepReadHoldFor);
 		} finally {
 			stopThemeWatcher();
 		}
@@ -668,15 +697,13 @@ async function createSessionManagerWithStore(
 		);
 		if (recent === undefined) return createProvisionalSession(store, cwd, undefined, reserve);
 		await reserve?.(recent.id, store);
-		return timeStep("session read", "resume", () =>
-			SessionManager.open(store, recent.id, undefined, { history: "tail" }),
-		);
+		return timeStep("session read", "resume", () => openSessionToRun(store, recent.id, keepReadHoldFor));
 	}
 
 	if (parsed.sessionId !== undefined) {
 		const existingSession = await findLocalSessionByExactId(parsed.sessionId, cwd, store);
 		if (existingSession) {
-			return openSessionOrExit(existingSession.id, store, progress, reserve);
+			return openSessionOrExit(existingSession.id, store, progress, reserve, keepReadHoldFor);
 		}
 		progress?.pause();
 		console.error(chalk.yellow(`No session found with id '${parsed.sessionId}'; creating a new session.`));
@@ -725,12 +752,17 @@ export async function openSessionInCurrentCwdOrExit(
 ): Promise<SessionManager> {
 	switch (choice) {
 		case "continue":
+			// The session is read again for its new cwd, under a mark of its own: the first read's mark goes first.
+			await releaseSessionManagerReadHold(sessionManager);
 			return sessionManager.openSessionById(sessionManager.getSessionId(), issue.fallbackCwd, undefined, {
 				history: "tail",
 			});
 		case "fork":
+			// The original session does not run here: its open mark goes before the fork.
+			await releaseSessionManagerReadHold(sessionManager);
 			return forkIntoCurrentCwd(sessionManager, issue.fallbackCwd, progress, reserve);
 		case undefined:
+			await releaseSessionManagerReadHold(sessionManager);
 			process.exit(0);
 	}
 }
@@ -863,6 +895,11 @@ export interface OpenCliSessionOptions {
 	 * background: true for an interactive terminal, whose session moves there once the TUI is up.
 	 */
 	readonly storeOpensLater?: boolean;
+	/**
+	 * Whether this process admits the resumed session itself (`createAgentSession` with the same agent directory): the
+	 * read's open mark then stays for that admission, which takes it over without a round trip.
+	 */
+	readonly keepReadHold?: boolean;
 }
 
 export interface OpenedCliSession {
@@ -936,6 +973,7 @@ export async function openCliSession(
 			progress,
 			reserveClaim,
 			options.storeOpensLater === true,
+			options.keepReadHold === true ? options.agentDir : undefined,
 		);
 	const sessionManager = await (progress !== undefined &&
 	(resuming || parsed.fork !== undefined || parsed.sessionId !== undefined || parsed.import !== undefined)
@@ -952,6 +990,8 @@ export async function openCliSession(
 	});
 	const owned = options.sessionStorage === undefined || !("load" in options.sessionStorage);
 	const release = async (failure?: unknown) => {
+		// The session's open mark goes before its store closes: a closed store cannot remove it.
+		await releaseSessionManagerReadHold(sessionManager);
 		await releaseClaim?.();
 		if (owned) await closeStoreAfter(sessionManager.getSessionStore(), failure);
 	};
@@ -973,11 +1013,16 @@ export async function openCliSession(
 		await release();
 		return "cancelled";
 	}
+	// A session that the preparation replaced does not run: its open mark goes now.
+	if (prepared.sessionManager !== sessionManager) await releaseSessionManagerReadHold(sessionManager);
 	return {
 		sessionManager: prepared.sessionManager,
 		notices: [...prepared.notices, ...parentHistoryNotices(prepared.sessionManager)],
 		reserveClaim,
+		// The caller releases the claim once the session runs, or when its start fails: a mark the session's start did
+		// not take over goes first, before anything closes the store.
 		releaseClaim: async () => {
+			await releaseSessionManagerReadHold(prepared.sessionManager);
 			await releaseClaim?.();
 		},
 	};

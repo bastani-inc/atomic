@@ -14,7 +14,12 @@ import {
 } from "../../packages/coding-agent/src/core/session-open-markers.js";
 import { POSTGRES_ADAPTER_PACKAGE } from "../../packages/coding-agent/src/core/storage/selection.js";
 import { completeSessionForkStream } from "../../packages/coding-agent/src/core/storage/session/branch-fork-source.js";
-import { admitSessionManagerOpen } from "../../packages/coding-agent/src/core/storage/session/session-open-fence.js";
+import {
+	admitSessionManagerOpen,
+	openSessionManagerKeepingReadHold,
+	releaseSessionManagerReadHold,
+	sqlSessionStoreOpenInfo,
+} from "../../packages/coding-agent/src/core/storage/session/session-open-fence.js";
 import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
 import { toolOutputTrimStep } from "../../packages/coding-agent/src/core/storage/session/tool-output-trim-step.js";
 import { indexSessionHistory } from "../../packages/coding-agent/src/core/tools/history-indexer.js";
@@ -972,6 +977,155 @@ describe.skipIf(postgresSkipReason !== undefined)("atomic storage cleanup --trim
 			await store.close();
 		});
 	});
+
+	test("a read that keeps its open mark for the admission skips a trim in the gap, and the admission takes the mark over", async () => {
+		await withPostgresDatabase(async (scope) => {
+			const store = await SqlSessionStore.open(await scope.open());
+			await saveSession(store, "kept");
+			const manager = await openSessionManagerKeepingReadHold<SessionManager, typeof SessionManager>(
+				SessionManager,
+				store,
+				"kept",
+				agentDir,
+				{ history: "tail" },
+			);
+			assert.match(
+				textOf(manager.getEntries().find((entry: SessionEntry) => entry.id === "kept-long")!),
+				/MIDDLEWORD/,
+			);
+			assert.equal((await store.openMarkers.list("kept")).length, 1, "the read's mark stays");
+
+			// A trim in the gap between the read and the admission sees the mark and skips the session.
+			const trimDb = await scope.open();
+			const gap = await toolOutputTrimStep(90).run({ database: trimDb, prefix: "" });
+			assert.equal(gap.count, 0);
+			assert.equal(gap.inUse, 1);
+
+			const release = await admitSessionManagerOpen(manager, agentDir);
+			try {
+				assert.match(
+					textOf(manager.getEntries().find((entry: SessionEntry) => entry.id === "kept-long")!),
+					/MIDDLEWORD/,
+				);
+				assert.equal((await store.openMarkers.list("kept")).length, 1, "the admission holds the same mark");
+				assert.equal((await toolOutputTrimStep(90).run({ database: trimDb, prefix: "" })).inUse, 1);
+			} finally {
+				await release();
+			}
+			assert.deepEqual(await store.openMarkers.list("kept"), [], "closing the session removes the mark");
+
+			// A resume that stops before the admission removes the mark before its store closes.
+			const stopped = await openSessionManagerKeepingReadHold<SessionManager, typeof SessionManager>(
+				SessionManager,
+				store,
+				"kept",
+				agentDir,
+				{ history: "tail" },
+			);
+			assert.equal((await store.openMarkers.list("kept")).length, 1);
+			await releaseSessionManagerReadHold(stopped);
+			assert.deepEqual(await store.openMarkers.list("kept"), []);
+			await store.close();
+		});
+	});
+
+	test("an admission whose kept mark the database's clock calls stale puts it again and reloads a trim", async () => {
+		await withPostgresDatabase(async (scope) => {
+			const store = await SqlSessionStore.open(await scope.open());
+			await saveSession(store, "aged");
+			const manager = await openSessionManagerKeepingReadHold<SessionManager, typeof SessionManager>(
+				SessionManager,
+				store,
+				"aged",
+				agentDir,
+				{ history: "tail" },
+			);
+			// The database's clock says the mark is older than any trim counts (the row names another host, so the trim judges
+			// it by its heartbeat, not by this process): a trim in the gap goes ahead.
+			const raw = rawClient(scope);
+			await raw.connect();
+			try {
+				await raw.query(
+					`UPDATE "${STORE_SCHEMA}".session_open SET heartbeat_at = heartbeat_at - 3600000, host = 'another-host'
+					WHERE session_id = $1`,
+					["aged"],
+				);
+			} finally {
+				await raw.end();
+			}
+			const trimDb = await scope.open();
+			assert.equal((await toolOutputTrimStep(90).run({ database: trimDb, prefix: "" })).count, 2);
+
+			const release = await admitSessionManagerOpen(manager, agentDir);
+			try {
+				const reloaded = manager.getEntries().find((entry: SessionEntry) => entry.id === "aged-long")!;
+				assert.match(textOf(reloaded), NOTE);
+				assert.doesNotMatch(textOf(reloaded), /MIDDLEWORD/);
+				assert.equal((await toolOutputTrimStep(90).run({ database: trimDb, prefix: "" })).inUse, 1);
+			} finally {
+				await release();
+			}
+			await store.close();
+		});
+	});
+
+	for (const isolation of ["read committed", "repeatable read"]) {
+		test(`an admission's check waits for a trim batch in flight and then reads its revision (default ${isolation})`, async () => {
+			await withPostgresDatabase(async (scope) => {
+				const setupDb = await scope.open();
+				const setup = await SqlSessionStore.open(setupDb);
+				await saveSession(setup, "racing-admission");
+				await setup.close();
+				await setupDb.close();
+				// A database whose transactions default to another isolation level, for connections opened from now on: the
+				// check sets its own.
+				await scope.admin.exec(`ALTER DATABASE ${scope.name} SET default_transaction_isolation = '${isolation}'`);
+				const database = await scope.open();
+				const shown = await database.get<{ default_transaction_isolation: string }>(
+					"SHOW default_transaction_isolation",
+				);
+				assert.equal(shown?.default_transaction_isolation, isolation);
+				const store = await SqlSessionStore.open(database);
+				const marker = sessionOpenProcessMarker();
+				await store.openMarkers.put("racing-admission", marker);
+				const info = sqlSessionStoreOpenInfo(store)!;
+				const before = (await info.readAdmission!("racing-admission", marker.token)).revision;
+
+				// A trim batch holds the session's open lock exclusively and has changed the revision, not yet committed.
+				const trim = rawClient(scope);
+				await trim.connect();
+				let committed = false;
+				try {
+					await trim.query("BEGIN");
+					await trim.query(`SET LOCAL search_path TO "${STORE_SCHEMA}"`);
+					await trim.query(`SELECT pg_catalog.pg_advisory_xact_lock(${openLockKey("racing-admission")})`);
+					await trim.query("UPDATE session_sessions SET revision = 'trimmed-in-flight' WHERE id = $1", [
+						"racing-admission",
+					]);
+					const checking = info.readAdmission!("racing-admission", marker.token);
+					assert.equal(
+						await settlesWithin(checking, STILL_WAITING_MS),
+						false,
+						"the check waits for the trim batch",
+					);
+					await trim.query("COMMIT");
+					committed = true;
+					const checked = await checking;
+					assert.notEqual(checked.revision, before);
+					assert.equal(
+						checked.revision,
+						"trimmed-in-flight",
+						"the check reads the revision the trim batch committed",
+					);
+					assert.ok(checked.markAgeMs !== undefined && checked.markAgeMs >= 0);
+				} finally {
+					if (!committed) await trim.query("ROLLBACK").catch(() => {});
+					await trim.end();
+					await store.close();
+				}
+			});
+		});
+	}
 
 	test("database trigger fences compatible older clients writing session_open directly without an explicit lock", async () => {
 		await withPostgresDatabase(async (scope) => {

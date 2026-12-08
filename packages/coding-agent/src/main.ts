@@ -1447,6 +1447,8 @@ export async function main(argv: string[], options?: MainOptions) {
 				engineEnv.child === "1" && engineEnv.hostPid !== undefined ? Number(engineEnv.hostPid) : undefined,
 			progress: startupProgress,
 			storeOpensLater: appMode === "interactive" && engineEnv.child !== "1",
+			// This process creates the session's runtime, whose admission takes the read's open mark over.
+			keepReadHold: true,
 		});
 		stopAnnouncingWaits?.();
 		if (opened === "cancelled") {
@@ -1514,6 +1516,8 @@ export async function main(argv: string[], options?: MainOptions) {
 				const message = new MissingSessionCwdError(missingSessionCwdIssue).message;
 				if (jsonStartupProgress) await jsonStartupProgress.beforeExit(message);
 				console.error(chalk.red(message));
+				// The exit skips `finally`: the session's open mark and claim go first.
+				await startupClaim?.releaseClaim();
 				process.exit(1);
 			}
 		}
@@ -1524,6 +1528,8 @@ export async function main(argv: string[], options?: MainOptions) {
 				if (jsonStartupProgress) await jsonStartupProgress.beforeExit(message);
 				console.error(chalk.red(`Error: ${message}`));
 				startupEarlyInputCapture?.consume();
+				// The exit skips `finally`: the session's open mark and claim go first.
+				await startupClaim?.releaseClaim();
 				process.exit(1);
 			}
 		}

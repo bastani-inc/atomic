@@ -87,7 +87,11 @@ import {
 	validateSessionFileEntries,
 } from "./session-manager-validation.ts";
 import * as sessionOpenMarkers from "./session-open-markers.js";
-import { assertSessionNotOpenElsewhere, holdSessionOpenMarker } from "./session-open-markers.js";
+import {
+	assertSessionNotOpenElsewhere,
+	holdSessionOpenMarker,
+	sessionOpenProcessMarker,
+} from "./session-open-markers.js";
 import { listSessionStore } from "./session-store-list.js";
 import {
 	assertSessionBlobStore,
@@ -147,7 +151,12 @@ import {
 	type SessionParentRepair,
 	warnDamagedHistoryLinks,
 } from "./storage/session/parent-links.js";
-import { ADMIT_SESSION_MANAGER_OPEN, sqlSessionStoreOpenInfo } from "./storage/session/session-open-fence.js";
+import {
+	ADMIT_SESSION_MANAGER_OPEN,
+	OPEN_SESSION_KEEPING_READ_HOLD,
+	RELEASE_SESSION_READ_HOLD,
+	sqlSessionStoreOpenInfo,
+} from "./storage/session/session-open-fence.js";
 import {
 	addEntryToHistoryTotals,
 	EMPTY_SESSION_HISTORY_TOTALS,
@@ -342,6 +351,79 @@ interface OpenedSessionFence {
 }
 const openedSessionFences = new WeakMap<SessionManager, OpenedSessionFence>();
 
+/**
+ * How long a read's open mark is kept for the admission that follows, and how fresh, by the database's clock, the
+ * admission needs that mark to take it over without a put: a quarter of the time after which another host stops
+ * counting a mark whose heartbeat stopped.
+ */
+const READ_HOLD_WINDOW_MS = 15_000;
+
+/** The open-mark hold of a read, kept for the admission that follows (see `OPEN_SESSION_KEEPING_READ_HOLD`). */
+interface KeptReadHold {
+	/** `performance.now()` just before the read's mark was put: never later than its put. */
+	readonly startedMono: number;
+	/** `Date.now()` at the same moment. */
+	readonly startedWall: number;
+	readonly release: () => Promise<void>;
+}
+interface PendingReadHold extends KeptReadHold {
+	readonly store: SessionStore;
+	readonly sessionId: string;
+	readonly agentDir: string;
+	readonly deadline: ReturnType<typeof setTimeout>;
+}
+
+/**
+ * Whether the read's put of `hold` is younger than {@link READ_HOLD_WINDOW_MS} by both the monotonic clock and the wall
+ * clock. Only a filter: an older hold is not worth the admission's check, which the database's clock decides.
+ */
+function readHoldInWindow(hold: KeptReadHold): boolean {
+	const mono = performance.now() - hold.startedMono;
+	const wall = Date.now() - hold.startedWall;
+	return mono >= 0 && mono < READ_HOLD_WINDOW_MS && wall >= 0 && wall < READ_HOLD_WINDOW_MS;
+}
+const pendingReadHolds = new WeakMap<SessionManager, PendingReadHold>();
+/** A read hold's release that runs (its deadline's): a later release waits for it before its store closes. */
+const releasingReadHolds = new WeakMap<SessionManager, Promise<void>>();
+
+/** Takes `manager`'s pending read hold, if it has one, so that nothing else releases it. */
+function takePendingReadHold(manager: SessionManager): PendingReadHold | undefined {
+	const pending = pendingReadHolds.get(manager);
+	if (pending === undefined) return undefined;
+	pendingReadHolds.delete(manager);
+	clearTimeout(pending.deadline);
+	return pending;
+}
+
+/**
+ * Releases the read's open-mark hold that `manager` kept for its admission, or waits for that release when it already
+ * runs. A resume that stops before the admission calls it before it closes the store: a release on a closed store
+ * cannot remove the mark.
+ */
+function releaseReadHold(manager: SessionManager): Promise<void> {
+	const pending = takePendingReadHold(manager);
+	if (pending === undefined) return releasingReadHolds.get(manager) ?? Promise.resolve();
+	const releasing = pending.release().finally(() => {
+		if (releasingReadHolds.get(manager) === releasing) releasingReadHolds.delete(manager);
+	});
+	releasingReadHolds.set(manager, releasing);
+	return releasing;
+}
+
+/** What a read that keeps its open-mark hold for the admission fills in: see `OPEN_SESSION_KEEPING_READ_HOLD`. */
+interface ReadHoldKeeper {
+	readonly agentDir: string;
+	hold?: KeptReadHold;
+}
+
+/** Whether this build's `session-open-markers` module acquires markers (see {@link acquireOpenMarkerIfAvailable}). */
+function openMarkerAcquireAvailable(): boolean {
+	return (
+		(sessionOpenMarkers as Partial<Pick<typeof sessionOpenMarkers, "acquireSessionOpenMarker">>)
+			.acquireSessionOpenMarker !== undefined
+	);
+}
+
 /** Acquires and awaits the open marker when this build's `session-open-markers` module provides it (safe across in-place updates). */
 function acquireOpenMarkerIfAvailable(
 	sessionId: string,
@@ -393,11 +475,13 @@ async function readStoredSession(
 	store: SessionStore,
 	sessionId: string,
 	options: SessionOpenOptions | undefined,
+	keep?: ReadHoldKeeper,
 ): Promise<OpenedSession>;
 async function readStoredSession(
 	store: SessionStore,
 	sessionId: string,
 	options: SessionOpenOptions | undefined,
+	keep?: ReadHoldKeeper,
 ): Promise<OpenedSession> {
 	const info = sqlSessionStoreOpenInfo(store);
 	const read = async (): Promise<OpenedSession> => {
@@ -432,11 +516,25 @@ async function readStoredSession(
 	if (store.openMarkers === undefined || info?.isReadOnly === true) return read();
 	// Fence the read against concurrent tool-output trims: the open marker commits before any entry is read (waiting
 	// for an active trim batch on this session or any sharing parent to finish) and blocks new trims while reading.
-	const release = await acquireOpenMarkerIfAvailable(sessionId, { store });
+	// A hold is kept only where this build acquires the mark itself, not where an in-place update left no acquire.
+	const keeping = keep !== undefined && openMarkerAcquireAvailable();
+	const startedMono = performance.now();
+	const startedWall = Date.now();
+	const release = await acquireOpenMarkerIfAvailable(
+		sessionId,
+		keep === undefined ? { store } : { store, agentDir: keep.agentDir },
+	);
+	let kept = false;
 	try {
-		return await read();
+		const opened = await read();
+		if (keeping) {
+			// The hold goes on to the admission that follows, which takes the mark over (ADMIT_SESSION_MANAGER_OPEN).
+			keep.hold = { startedMono, startedWall, release };
+			kept = true;
+		}
+		return opened;
 	} finally {
-		await release();
+		if (!kept) await release();
 	}
 }
 
@@ -1419,14 +1517,56 @@ export class SessionManager {
 	 * session becomes usable, fails closed on marker write error, and reloads if a trim changed its revision since open).
 	 */
 	async [ADMIT_SESSION_MANAGER_OPEN](agentDir = getAgentDir()): Promise<() => Promise<void>> {
-		if (!this.isPersisted()) return async () => {};
+		const pending = takePendingReadHold(this);
+		if (!this.isPersisted()) {
+			await pending?.release();
+			return async () => {};
+		}
 		const store = this.store;
 		const info = sqlSessionStoreOpenInfo(store);
-		if (store.openMarkers === undefined || info?.isReadOnly === true) return async () => {};
+		if (store.openMarkers === undefined || info?.isReadOnly === true) {
+			await pending?.release();
+			return async () => {};
+		}
 		const sessionId = this.sessionId;
-		const release = await acquireOpenMarkerIfAvailable(sessionId, { store, agentDir });
+		const fence = openedSessionFences.get(this);
+		if (
+			pending !== undefined &&
+			pending.store === store &&
+			pending.sessionId === sessionId &&
+			pending.agentDir === agentDir &&
+			info?.readAdmission !== undefined &&
+			fence !== undefined &&
+			readHoldInWindow(pending)
+		) {
+			// One statement: the revision, and the age of this process's mark by the database's clock, which trims judge
+			// it by. A mark that is there and fresh still counts for them, so the admission's hold joins it without a put;
+			// the read's hold goes after it, so the mark stays. Trims and other writers in the gap still show as a revision
+			// other than the read's.
+			let checked: Awaited<ReturnType<NonNullable<typeof info.readAdmission>>>;
+			try {
+				checked = await info.readAdmission(sessionId, sessionOpenProcessMarker().token);
+			} catch (error) {
+				await pending.release();
+				throw error;
+			}
+			const markAge = checked.markAgeMs;
+			if (markAge !== undefined && markAge >= 0 && markAge < READ_HOLD_WINDOW_MS) {
+				const release = holdSessionOpenMarker(sessionId, { store, agentDir });
+				await pending.release();
+				try {
+					if (checked.revision !== undefined && checked.revision !== fence.revision) await fence.reload();
+					return release;
+				} catch (error) {
+					await release();
+					throw error;
+				}
+			}
+		}
+		const release = await acquireOpenMarkerIfAvailable(sessionId, { store, agentDir }).finally(() =>
+			pending?.release(),
+		);
 		try {
-			const fence = openedSessionFences.get(this);
 			if (fence !== undefined && info !== undefined) {
 				const currentRevision = await info.readRevision(sessionId);
 				if (currentRevision !== undefined && currentRevision !== fence.revision) await fence.reload();
@@ -3971,6 +4111,71 @@ export class SessionManager {
 		);
 	}
 
+	/**
+	 * `open` of a session in `store`. With `keepReadHoldFor`, an agent directory, the read's open-mark hold is taken for
+	 * it and kept for the admission that follows, until `READ_HOLD_WINDOW_MS` passes; see `ADMIT_SESSION_MANAGER_OPEN`.
+	 */
+	private static openStored(
+		store: SessionStore,
+		sessionId: string,
+		cwdOverride: string | undefined,
+		options: SessionOpenOptions | undefined,
+		keepReadHoldFor?: string,
+	): Promise<SessionManager> {
+		return openInProcess(storeSessionKey(store, sessionId), async (forWrite) => {
+			const keep: ReadHoldKeeper | undefined =
+				keepReadHoldFor !== undefined && !forWrite ? { agentDir: keepReadHoldFor } : undefined;
+			const opened = await readStoredSession(store, sessionId, options, keep);
+			try {
+				const header = openedHeader(opened);
+				if (header.id !== sessionId) throw new SessionIdMismatchError(sessionId, header.id);
+				const manager = new SessionManager(
+					store,
+					cwdOverride ?? header.cwd,
+					store instanceof JsonlSessionStore ? store.descriptor.location : "",
+				);
+				manager.restoreOpened(
+					opened,
+					store instanceof JsonlSessionStore ? await store.findFile(sessionId) : undefined,
+				);
+				if (manager.sessionFile) manager.sessionDir = dirname(manager.sessionFile);
+				if (!forWrite) noteOpenedInProcess(manager);
+				const hold = keep?.hold;
+				if (hold !== undefined) {
+					keep!.hold = undefined;
+					// A session nothing admits in time gives its hold back, and its admission then puts the mark again.
+					const deadline = setTimeout(() => void releaseReadHold(manager).catch(() => {}), READ_HOLD_WINDOW_MS);
+					deadline.unref?.();
+					pendingReadHolds.set(manager, { ...hold, store, sessionId, agentDir: keep!.agentDir, deadline });
+				}
+				return manager;
+			} finally {
+				await keep?.hold?.release();
+			}
+		});
+	}
+
+	/**
+	 * @internal The CLI's live resume (`OPEN_SESSION_KEEPING_READ_HOLD`): `open` of a session in `store` that keeps the
+	 * read's open-mark hold, taken for `agentDir`, for the admission that follows in this process with the same
+	 * `agentDir` (see `ADMIT_SESSION_MANAGER_OPEN`). The hold goes back after `READ_HOLD_WINDOW_MS` if nothing admits the
+	 * session, or at once through `RELEASE_SESSION_READ_HOLD`.
+	 */
+	static [OPEN_SESSION_KEEPING_READ_HOLD](
+		store: SessionStore,
+		sessionId: string,
+		agentDir: string,
+		cwdOverride?: string,
+		options?: SessionOpenOptions,
+	): Promise<SessionManager> {
+		return SessionManager.openStored(store, sessionId, cwdOverride, options, agentDir);
+	}
+
+	/** @internal Releases the read's open-mark hold kept for this session's admission, if any; see above. */
+	[RELEASE_SESSION_READ_HOLD](): Promise<void> {
+		return releaseReadHold(this);
+	}
+
 	/** Resolve the selected stored branch even when an earlier clear has retired its first kept span. */
 	private async contextBranch(leafId: string): Promise<SessionEntry[]> {
 		const { resume } = await readStoredSession(this.store, this.sessionId, { leafId });
@@ -4182,27 +4387,8 @@ export class SessionManager {
 		cwdOverride?: string,
 		options?: SessionOpenOptions,
 	): Promise<SessionManager> {
-		if (typeof pathOrStore !== "string") {
-			const store = pathOrStore;
-			const sessionId = directoryOrId!;
-			return openInProcess(storeSessionKey(store, sessionId), async (forWrite) => {
-				const opened = await readStoredSession(store, sessionId, options);
-				const header = openedHeader(opened);
-				if (header.id !== sessionId) throw new SessionIdMismatchError(sessionId, header.id);
-				const manager = new SessionManager(
-					store,
-					cwdOverride ?? header.cwd,
-					store instanceof JsonlSessionStore ? store.descriptor.location : "",
-				);
-				manager.restoreOpened(
-					opened,
-					store instanceof JsonlSessionStore ? await store.findFile(sessionId) : undefined,
-				);
-				if (manager.sessionFile) manager.sessionDir = dirname(manager.sessionFile);
-				if (!forWrite) noteOpenedInProcess(manager);
-				return manager;
-			});
-		}
+		if (typeof pathOrStore !== "string")
+			return SessionManager.openStored(pathOrStore, directoryOrId!, cwdOverride, options);
 		const path = resolvePath(pathOrStore);
 		return openInProcess(sessionFileKey(path), async (forWrite) => {
 			const { store, opened } = await openSessionFileWindow(path, cwdOverride, options);
