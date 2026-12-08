@@ -975,7 +975,7 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 		assert.doesNotMatch(changedResult.message, /sudo umount/u);
 		assert.match(changedResult.message, /\/dev\/loop7/u);
 
-		// 4. Native scan EEXIST (duplicate loop) -> fails closed detached, no mount -o loop fallback.
+		// 4. Native scan EEXIST (duplicate/incompatible loop) -> fails closed detached, no mount -o loop fallback.
 		setupPrivileged();
 		state.nativeMountResult = {
 			mounted: false,
@@ -989,6 +989,45 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 		});
 		assert.equal(state.mountCalls.length, 0, "must never fall back to mount -o loop on duplicate loop");
 		assert.match(dupResult.message, /loop device \/dev\/loop5 already backs this image/u);
+
+		// 4b. Native open_mount_point ELOOP -> truthful mount-point error (does not blame the image), no fallback.
+		setupPrivileged();
+		state.nativeMountResult = {
+			mounted: false,
+			code: "ELOOP",
+			stage: "open_mount_point",
+			message: "cannot open mount point '/worktrees/a/wt': Too many levels of symbolic links",
+			fallbackEligible: false,
+		};
+		const badMntResult = await remountAfterFailedRelease(controller, context, origErr, {
+			expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
+		});
+		assert.equal(state.mountCalls.length, 0);
+		assert.match(badMntResult.message, /mount point "\/worktrees\/a\/wt" is not a real directory/u);
+
+		// 4c. Non-root account with ambient CAP_SYS_ADMIN (no disk group) hitting EACCES on /dev/loop* while sudo is
+		// available -> falls back cleanly to sudo -n mount -o loop + post-mount verification.
+		if (process.getuid?.() !== 0) {
+			setupPrivileged();
+			state.sudoAvailable = true;
+			state.nativeMountResult = {
+				mounted: false,
+				code: "EACCES",
+				stage: "scan",
+				message: "cannot open /dev/loop0 to inspect loop devices: Permission denied",
+				fallbackEligible: false,
+			};
+			state.losetupQueue = [
+				{ exitCode: 0, stdout: "" },
+				{ exitCode: 0, stdout: "9:0 1001 0 0 0\n" },
+			];
+			const eaccesSudoOk = await remountAfterFailedRelease(controller, context, origErr, {
+				expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
+			});
+			assert.equal(eaccesSudoOk.message, origErr.message);
+			assert.equal(state.mountCalls.length, 1);
+			assert.equal(state.mountCalls[0]?.[0], "/usr/bin/sudo", "non-root EACCES with sudo falls back via sudo");
+		}
 
 		// 5. Privileged fallback eligible (no /dev/loop-control & no usable visible node -> ENODEV) ->
 		// runs /usr/bin/mount -o loop + post-mount verification DIRECTLY WITHOUT SUDO!

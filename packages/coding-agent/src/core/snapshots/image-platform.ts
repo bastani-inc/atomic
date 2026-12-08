@@ -3752,19 +3752,19 @@ export async function clearWorktreeWriteErrors(
 	for (const dir of dirs) await unlink(join(dir, writeErrorRecordName(imagePath))).catch(() => {});
 }
 
-/** The mount ID and source of the mount at `mountPoint`, from /proc/self/mountinfo; undefined when nothing is mounted there. */
+/** The mount ID, kernel device (`major:minor`), and source of the mount at `mountPoint`, from /proc/self/mountinfo; undefined when nothing is mounted there. */
 async function readLinuxMountIdentity(
 	mountPoint: string,
-): Promise<{ readonly id: string; readonly source: string } | undefined> {
+): Promise<{ readonly id: string; readonly device: string; readonly source: string } | undefined> {
 	const target = await realpath(mountPoint).catch(() => resolve(mountPoint));
 	const mountInfo = await readFile("/proc/self/mountinfo", "utf8").catch(() => "");
-	let found: { id: string; source: string } | undefined;
+	let found: { id: string; device: string; source: string } | undefined;
 	for (const line of mountInfo.split("\n")) {
 		const sep = line.indexOf(" - ");
 		if (sep < 0) continue;
 		const left = line.slice(0, sep).split(" ");
 		if (left[4]?.replace(/\\040/gu, " ") !== target) continue;
-		found = { id: left[0] ?? "", source: line.slice(sep + 3).split(" ")[1] ?? "" };
+		found = { id: left[0] ?? "", device: left[2] ?? "", source: line.slice(sep + 3).split(" ")[1] ?? "" };
 	}
 	return found;
 }
@@ -3875,9 +3875,22 @@ async function hasEffectiveLinuxSysAdmin(): Promise<boolean> {
 	return capEff !== undefined && (capEff & CAP_SYS_ADMIN) !== 0n;
 }
 
-async function stopXfsOnFullDisk(mountPoint: string, signal?: AbortSignal, direct = false): Promise<void> {
-	const mounted = await readLinuxMountIdentity(mountPoint);
-	const loop = mounted?.source.match(/^\/dev\/(loop\d+)$/u)?.[1];
+async function stopXfsOnFullDisk(
+	mountPoint: string,
+	signal?: AbortSignal,
+	direct = false,
+	knownLoopDevice?: string,
+): Promise<void> {
+	let loop = knownLoopDevice?.match(/^\/dev\/(loop\d+)$/u)?.[1];
+	if (!loop) {
+		const mounted = await readLinuxMountIdentity(mountPoint);
+		loop = mounted?.source.match(/^\/dev\/(loop\d+)$/u)?.[1];
+		if (!loop && mounted?.source.startsWith("/proc/self/fd/") && mounted.device && /^7:\d+$/u.test(mounted.device)) {
+			const devReal = await realpath(`/sys/dev/block/${mounted.device}`).catch(() => undefined);
+			const sysName = devReal ? basename(devReal) : undefined;
+			if (sysName && /^loop\d+$/u.test(sysName)) loop = sysName;
+		}
+	}
 	if (!loop) return;
 	const setting = `/sys/fs/xfs/${loop}/error/metadata/ENOSPC/max_retries`;
 	// printf is the shell's own command; PATH is set anyway, so the script looks nothing up where sudo left it.
@@ -3992,8 +4005,15 @@ function createLinuxMountController(): SnapshotMountController {
 			// `expectedIdentity` is pinned, match kernel RO loop devices directly against `(dev, ino)`.
 			await assertNoReadOnlyCheckMounted(imagePath, signal, expectedIdentity, effectiveSysAdmin);
 			await mkdir(mountPoint, { recursive: true });
+			let mountedLoopDevice: string | undefined;
 			if (expectedIdentity !== undefined) {
-				await mountLinuxVerifiedRecovery(imagePath, mountPoint, expectedIdentity, signal, effectiveSysAdmin);
+				mountedLoopDevice = await mountLinuxVerifiedRecovery(
+					imagePath,
+					mountPoint,
+					expectedIdentity,
+					signal,
+					effectiveSysAdmin,
+				);
 			} else {
 				// Read-write or not at all: `mount -o loop` arms autoclear and reuses an existing whole-image loop device.
 				await runLinuxPrivileged(
@@ -4003,7 +4023,7 @@ function createLinuxMountController(): SnapshotMountController {
 					signal,
 				);
 			}
-			await stopXfsOnFullDisk(mountPoint, signal, effectiveSysAdmin);
+			await stopXfsOnFullDisk(mountPoint, signal, effectiveSysAdmin, mountedLoopDevice);
 			await clearWorktreeWriteErrors(imagePath);
 			if (typeof process.getuid === "function" && typeof process.getgid === "function" && process.getuid() !== 0) {
 				const uid = process.getuid();
@@ -6257,7 +6277,7 @@ async function mountLinuxVerifiedRecovery(
 	expectedIdentity: FileIdentity,
 	signal: AbortSignal | undefined,
 	effectiveSysAdmin: boolean,
-): Promise<void> {
+): Promise<string | undefined> {
 	if (effectiveSysAdmin) {
 		signal?.throwIfAborted();
 		let nativeMount:
@@ -6290,7 +6310,7 @@ async function mountLinuxVerifiedRecovery(
 				expectedDevice: expectedIdentity.dev.toString(),
 				expectedInode: expectedIdentity.ino.toString(),
 			});
-			if (outcome.mounted) return;
+			if (outcome.mounted) return outcome.loopDevice;
 			if (!outcome.fallbackEligible) {
 				const detail = outcome.message?.trim() || outcome.code || "native loop mount failed";
 				if (outcome.stage === "post_mount_changed") {
@@ -6300,10 +6320,35 @@ async function mountLinuxVerifiedRecovery(
 					(outcome.stage === "open_image" &&
 						outcome.code !== undefined &&
 						NATIVE_IDENTITY_FAILURE_CODES.has(outcome.code)) ||
-					(outcome.stage === "verify" && outcome.code === "ESTALE") ||
-					(outcome.stage === "open_mount_point" && (outcome.code === "ELOOP" || outcome.code === "ENOTDIR"))
+					(outcome.stage === "verify" && outcome.code === "ESTALE")
 				) {
 					throw imageIdentityChangedError(imagePath, mountPoint);
+				}
+				if (outcome.stage === "open_mount_point" && (outcome.code === "ELOOP" || outcome.code === "ENOTDIR")) {
+					throw new SnapshotError({
+						code: "io",
+						message: `The mount point "${mountPoint}" is not a real directory (${detail}), so Atomic left the worktree detached`,
+						retryable: false,
+					});
+				}
+				// Non-root account with ambient CAP_SYS_ADMIN (without CAP_DAC_OVERRIDE/disk group) hitting EACCES on
+				// `/dev/loop*` or `/dev/loop-control` while `sudo -n` is available falls back to the unprivileged sudo
+				// path (never running Node or native code as root).
+				if (
+					(outcome.stage === "scan" || outcome.stage === "loop_control") &&
+					(outcome.code === "EACCES" || outcome.code === "EPERM") &&
+					typeof process.getuid === "function" &&
+					process.getuid() !== 0 &&
+					(await linuxNeedsPrivilegePrefix()) !== null
+				) {
+					await runLinuxPrivileged(
+						"mount",
+						["-w", "-o", "loop,nouuid,nosuid,nodev,noatime", imagePath, mountPoint],
+						`mount "${imagePath}" at "${mountPoint}"`,
+						signal,
+					);
+					await verifyOrRollbackMountedLinuxLoop(imagePath, mountPoint, expectedIdentity, signal);
+					return undefined;
 				}
 				if (outcome.stage === "loop_control" && outcome.code === "EBUSY") {
 					const refusal = await containerLoopMountRefusal(`mount: failed to setup loop device: ${detail}`);
@@ -6338,7 +6383,7 @@ async function mountLinuxVerifiedRecovery(
 			true,
 		);
 		await verifyOrRollbackMountedLinuxLoop(imagePath, mountPoint, expectedIdentity, signal, true);
-		return;
+		return undefined;
 	}
 	await runLinuxPrivileged(
 		"mount",
@@ -6347,6 +6392,7 @@ async function mountLinuxVerifiedRecovery(
 		signal,
 	);
 	await verifyOrRollbackMountedLinuxLoop(imagePath, mountPoint, expectedIdentity, signal);
+	return undefined;
 }
 
 /** The exit status of the check's root shell when it set up a loop device and couldn't free it; it prints the device. */

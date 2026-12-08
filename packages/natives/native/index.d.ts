@@ -1236,9 +1236,10 @@ export interface MountLinuxLoopOptions {
 /** Structured outcome of [`mount_linux_loop_verified`]. */
 export interface MountLinuxLoopOutcome {
   /**
-   * `true` only when the verified file descriptor was attached with `LO_FLAGS_AUTOCLEAR`
-   * (`offset = 0`, `sizelimit = 0`, read-write), verified with zero duplicate loops, mounted
-   * onto `mountPoint`, and confirmed by live `st_dev`, kernel `mnt_id`, and `/proc/self/mountinfo`.
+   * `true` only when the verified file descriptor was attached (or an existing compatible
+   * whole-image RW autoclear loop backing it was pinned and reused) with zero conflicting loops,
+   * mounted onto `mountPoint` via pinned block-device and directory descriptors, and confirmed
+   * by live `st_dev`, kernel `mnt_id`, and `/proc/self/mountinfo`.
    */
   mounted: boolean
   /**
@@ -1247,13 +1248,13 @@ export interface MountLinuxLoopOutcome {
    */
   code?: string
   /**
-   * Pipeline stage where a failure occurred (`open_image`, `scan`, `open_mount_point`,
+   * Pipeline stage where a failure occurred (`open_image`, `open_mount_point`, `scan`,
    * `loop_control`, `configure`, `verify`, `mount`, `post_mount_changed`, `unsupported`).
    */
   stage?: string
   /** Human-readable diagnostic when `mounted` is `false`. */
   message?: string
-  /** Loop block device path (`/dev/loopN`) when mounted or identified during a post-mount check. */
+  /** Loop block device path (`/dev/loopN`) when mounted or identified in a diagnostic. */
   loopDevice?: string
   /**
    * `true` when the caller may fall back to direct `mount -o loop` plus post-mount verification
@@ -1265,7 +1266,8 @@ export interface MountLinuxLoopOutcome {
 
 /**
  * Attaches a verified Linux worktree disk image by pinned file descriptor (`LOOP_CONFIGURE` with
- * `LO_FLAGS_AUTOCLEAR`, `offset = 0`, `sizelimit = 0`, read-write) and mounts it read-write as XFS
+ * `LO_FLAGS_AUTOCLEAR`, `offset = 0`, `sizelimit = 0`, read-write; or reuses a single verified
+ * compatible whole-image RW autoclear loop already holding it) and mounts it read-write as XFS
  * on a worker thread. Returns `code: "ENOSYS"` and `fallbackEligible: true` off Linux.
  */
 export declare function mountLinuxLoopVerified(options: MountLinuxLoopOptions): Promise<MountLinuxLoopOutcome>
