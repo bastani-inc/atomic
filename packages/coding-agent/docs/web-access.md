@@ -47,7 +47,9 @@ The following table compares timeouts, parameter support, and limits across prov
 | **Gemini API** | 60 s | Ignored | Ignored | Fetches full pages in the background | Uses `searchModel` (default `"gemini-3-flash-preview"`). |
 | **Gemini Web** | 60 s | Ignored | Added to search prompt | Fetches full pages in the background | Always uses `"gemini-3-flash-preview"` (ignores `searchModel`). Disabled by default; macOS and Linux only. |
 
-**Gemini Web browser cookies** stay off by default. To enable them, set `"allowBrowserCookies": true` in `~/.atomic/web-search.json`, or export `ATOMIC_ALLOW_BROWSER_COOKIES=1`. The value must be exactly `1`. `true` does not enable it. On macOS, Atomic examines Helium, Chrome, and Arc, in that order. On Linux, it examines Chromium and Chrome. Atomic does not support Gemini Web cookies on Windows. It does not examine Edge, Brave, Vivaldi, or Opera. Override the `"Default"` profile directory with `chromeProfile`.
+**Gemini Web browser cookies** stay off by default. To enable them, set `"allowBrowserCookies": true` in `~/.atomic/web-search.json`, or export `ATOMIC_ALLOW_BROWSER_COOKIES=1`. The value must be exactly `1`. `true` does not enable it.
+
+On macOS, Atomic examines Helium, Chrome, and Arc, in that order. On Linux, it examines Chromium and Chrome. Atomic does not support Gemini Web cookies on Windows. It does not examine Edge, Brave, Vivaldi, or Opera. Override the `"Default"` profile directory with `chromeProfile`.
 
 Environment variables override fields in `~/.atomic/web-search.json`. JSON keys use camelCase (`geminiApiKey`, not `GEMINI_API_KEY`).
 
