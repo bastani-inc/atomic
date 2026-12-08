@@ -4,7 +4,14 @@ sidebarTitle: "Export and import"
 description: "Copy Atomic sessions between stores, machines, and CI runs with atomic storage export and atomic storage import."
 ---
 
-Use this guide if you move Atomic sessions from one store to another, copy them to another machine, or keep them between CI runs. By the end of this page, you can export sessions to portable JSONL files, import them into a supported target store, choose which store each command reads or writes, and redact an export before you share it. To choose a store in the first place, see [Storage](/storage).
+Use this guide if you move Atomic sessions from one store to another, copy them to another machine, or keep them between CI runs. With this page, you can do these tasks:
+
+- Export sessions to portable JSONL files.
+- Import them into a supported target store.
+- Choose the store that each command reads or writes.
+- Redact an export before you share it.
+
+To choose a store at the start, see [Storage](/storage).
 
 `atomic storage export EXPORT_DIR` writes sessions to portable JSONL files (one per session), and `atomic storage import EXPORT_DIR` loads them into a target store. Both commands take a folder and an optional store selection:
 
@@ -18,7 +25,7 @@ atomic storage import EXPORT_DIR \
 
 Both commands also accept an optional `--sessions` compatibility flag, which does nothing, because sessions are all they transfer.
 
-Each exported file is a complete, standalone copy of one session—including every branch, tool output, worktree snapshot, and the full inherited history of any [shared-history fork](/storage#shared-history-forks). Importing writes standalone sessions, so deleting originals never affects imported copies.
+Each exported file is a complete, standalone copy of one session. It includes all branches, tool outputs, worktree snapshots, and the full inherited history of a [shared-history fork](/storage#shared-history-forks). Import writes standalone sessions. As a result, if you delete the originals, the imported copies are not affected.
 
 ## Export folder layout
 
@@ -29,7 +36,7 @@ EXPORT_DIR/
   sessions/ENCODED_SESSION_ID.jsonl   one session per file
 ```
 
-Session IDs are URL-encoded (`encodeURIComponent(id)`) in filenames so IDs containing special characters stay portable. Import reads only `*.jsonl` files in `EXPORT_DIR/sessions` and ignores everything else (including temporary files from an interrupted export). If `EXPORT_DIR/sessions` doesn't exist, import adds nothing.
+Session IDs are URL-encoded (`encodeURIComponent(id)`) in filenames so IDs containing special characters stay portable. Import reads only `*.jsonl` files in `EXPORT_DIR/sessions` and ignores everything else (including temporary files from an interrupted export). If `EXPORT_DIR/sessions` does not exist, import adds nothing.
 
 ## Export sessions
 
@@ -54,7 +61,7 @@ Import matches each file to a session by session ID, then does the following:
 - Sessions present with fewer entries receive the newer entries.
 - Sessions already up to date are skipped.
 
-Importing the same directory twice is safe and idempotent. If a write fails partway through, import exits `1` and lists which sessions succeeded and which didn't (`StorageImportIncompleteError` in the SDK); rerun the same command to finish. Imported sessions work immediately with `--session`, `/resume`, and `history://sessions`.
+Importing the same directory twice is safe and idempotent. If a write fails before it is complete, import exits `1`. It lists the sessions that were successful and the sessions that were not (`StorageImportIncompleteError` in the SDK). To finish, run the same command again. Imported sessions work immediately with `--session`, `/resume`, and `history://sessions`.
 
 ## Choose the store to export from or import into
 
@@ -101,7 +108,7 @@ Export files use session format version 4, the same format as JSONL directories 
 
 Files contain every branch of the session. Tool output and worktree snapshot blobs are embedded once each in base64 and verified by SHA-256 on import.
 
-You can redact secrets (for example replacing a token with `***`) before sharing an export file, provided every line remains valid JSON in its original order and you keep these fields unchanged:
+Before you share an export file, you can redact secrets, for example replace a token with `***`. All lines must stay valid JSON in their original order, and these fields must not change:
 
 - Header: `type`, `version`, `id`, and `createdAt` (`cwd` determines the project).
 - Every entry: `id`, `parentId`, and `type`.
@@ -123,7 +130,7 @@ atomic storage export "$STATE_DIR"
 
 Use `--since` or `--limit` to bound cache size, and resume an imported session with `atomic --session SESSION_ID`.
 
-## What's next
+## Next steps
 
 - [Storage](/storage): choose a store and share it across machines.
 - [Session file format](/session-format): every entry type an export file can hold.

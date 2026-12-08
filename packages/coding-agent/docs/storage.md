@@ -4,7 +4,12 @@ sidebarTitle: "Overview"
 description: "Choose where Atomic keeps sessions and Intercom messages, share one PostgreSQL database across machines, move sessions between stores, and handle storage errors."
 ---
 
-Use this page to choose where Atomic keeps sessions and Intercom messages. It's for developers and operators who run Atomic on one machine, across a team, or in CI. By the end of this page, you can pick a store, share one PostgreSQL database across machines, select a store for a single process, and upgrade or migrate an older store.
+Use this page to choose where Atomic keeps sessions and Intercom messages. It is for developers and operators who run Atomic on one machine, across a team, or in CI. With this page, you can do these tasks:
+
+- Select a store.
+- Share one PostgreSQL database across machines.
+- Select a store for a single process.
+- Upgrade or migrate an older store.
 
 Atomic saves every session—messages, tool output, and small snapshot pointers—in **session storage**. Session storage keeps conversations, [snapshot storage](/worktree-snapshots/cloud-storage) keeps worktree snapshots, and snapshot data never goes into session storage. By default, sessions live in a local SQLite file (`~/.atomic/workflows/journal.sqlite`) and require no setup. Intercom keeps its own local files on each machine until you point machines at a shared database.
 
@@ -64,20 +69,20 @@ Project settings (`.atomic/settings.json`) can choose where a project's sessions
 Sharing Intercom across machines enables **multi-node routing**: an agent on one machine can message an agent on another through the shared database. Atomic runs one Intercom broker per agent directory (usually one per machine or container). See [Running Intercom across machines](/intercom/operations#running-intercom-across-machines) and [Resume sessions on any machine](/guides/resume-on-any-machine).
 
 <Warning>
-- **Never put a local SQLite file on a network drive (NFS/SMB) or synced folder.** File locks don't coordinate safely across hosts and can corrupt the database.
+- **Never put a local SQLite file on a network drive (NFS/SMB) or synced folder.** File locks do not coordinate safely across hosts and can corrupt the database.
 - **Database read access equals full session read access.** A shared session database holds conversations, tool output, snapshot pointers, and Intercom messages in transit. Grant database access only to people and services allowed to read those sessions. Snapshot file data lives separately in [snapshot storage](/worktree-snapshots/cloud-storage) (`snapshots.storage`).
 </Warning>
 
 ### Join a machine to a shared database {#joining-a-machine-to-a-shared-database}
 
-Create the database and roles once with [Set up the database](/storage/postgres#set-up-the-database), then connect each machine with [Join a machine](/storage/postgres#join-a-machine).
+To make the database and roles one time, see [Set up the database](/storage/postgres#set-up-the-database). Then, to connect each machine, see [Join a machine](/storage/postgres#join-a-machine).
 
 `atomic storage join DB_URL` performs four steps:
 
 1. Validates the URL, adapter, and credentials, then runs `SELECT 1` with a 15-second timeout. If any check fails, nothing is written.
 2. Copies `--password-file` into an owner-only file (`~/.atomic/agent/storage-token.TOKEN_ID`, mode `600`). A `--token-file` stays in place and is reread for every new connection.
 3. Writes the top-level `storage` object (and `prefix` if `--prefix` is passed) to `~/.atomic/agent/settings.json`, leaving all other settings untouched.
-4. Reports any environment variable or project setting that overrides the new configuration, and notes if a running Intercom broker still uses the previous store.
+4. Reports environment variables or project settings that override the new configuration. It also tells you if a running Intercom broker still uses the previous store.
 
 The URL must not include a password. Pass exactly one of `--password-file CREDENTIAL_PATH`, `--token-file CREDENTIAL_PATH`, or `--auth azure|aws|gcp`. `atomic storage migrate --db DB_URL` accepts the same authentication flags.
 
@@ -91,11 +96,12 @@ Run `atomic storage status` in your project directory (or `atomic storage status
 
 - the active store and where it came from (environment variable, project settings, global settings, or default);
 - any overridden or ignored selection (such as project settings in an untrusted project);
-- whether the adapter loads (15-second load timeout) and whether the database answers `SELECT 1` (separate 15-second probe timeout), plus the server version on PostgreSQL or library version on SQLite;
-- for sessions on SQLite or PostgreSQL, how much of your history the [history search index](/sessions#history-search-index) covers, and whether a session is catching up the rest now;
+- if the adapter loads (15-second load timeout), and if the database answers `SELECT 1` (separate 15-second probe timeout);
+- the server version on PostgreSQL, or the library version on SQLite;
+- for sessions on SQLite or PostgreSQL, how much of your history the [history search index](/sessions#history-search-index) covers, and if a session indexes the rest now;
 - the local Intercom broker state, active session count, multi-node routing status, and peer brokers sharing the database.
 
-`atomic storage status` is read-only: it never creates files, directories, or tables, and opens local SQLite files read-only. It exits `1` when settings are unreadable, a selection is invalid, an adapter fails to load, or a database doesn't answer. Interactive sessions also warn at startup if the shared `storage` adapter fails to load.
+`atomic storage status` is read-only: it never creates files, directories, or tables, and opens local SQLite files read-only. It exits `1` when settings are unreadable, a selection is invalid, an adapter fails to load, or a database does not answer. Interactive sessions also warn at startup if the shared `storage` adapter fails to load.
 
 ## Select storage per process {#selecting-storage-per-process}
 
@@ -141,7 +147,13 @@ Interaction rules:
 - Combining a non-empty `ATOMIC_CODING_AGENT_SESSION_DIR` with `ATOMIC_SESSIONS_STORAGE`, `--storage`, or `--storage-file` fails startup with `StorageConfigError` (`conflicting-overrides`). Unset one of them or pass a session flag.
 - Relative `path`, `dir`, and `secrets.file` values resolve against the [storage home](#storage-home). Relative adapter paths resolve from the agent directory. Relative `--storage-file` paths resolve from the current working directory. Empty environment variables count as unset.
 
-Atomic validates `--storage`, `--storage-file`, `ATOMIC_STORAGE`, and `ATOMIC_SESSIONS_STORAGE` before any session starts, even when a higher-precedence selection wins. Invalid JSON, unknown fields, unreadable files, libSQL selections, or removed team-profile variables (`ATOMIC_PROFILE`, `ATOMIC_TEAM_*`) stop the CLI with exit code `1` and make the SDK throw `StorageConfigError`. Error messages name the variable or flag, never a secret.
+Atomic validates `--storage`, `--storage-file`, `ATOMIC_STORAGE`, and `ATOMIC_SESSIONS_STORAGE` before any session starts, even when a higher-precedence selection wins. These problems stop the CLI with exit code `1`, and make the SDK throw `StorageConfigError`:
+
+- Invalid JSON, unknown fields, or unreadable files.
+- libSQL selections.
+- Removed team-profile variables (`ATOMIC_PROFILE`, `ATOMIC_TEAM_*`).
+
+Error messages name the variable or flag, never a secret.
 
 ### Keep credentials safe {#keeping-credentials-safe}
 
@@ -164,16 +176,30 @@ Relative paths in storage settings (`path`, `dir`, `secrets.file`), relative `--
 
 An older layout stored a custom agent directory's session database in its parent directory. When an older profile upgrades, Atomic handles legacy parent stores as follows:
 
-- **Parent-store claim:** Profiles with their own database keep theirs. Otherwise, the first upgraded profile that finds an existing parent session database continues using it (printing a one-time notice) and records itself in `.atomic-storage-parent-owner` by path and `.atomic-storage-owner-id`; relative `secrets.file` paths also fall back to an existing file in the parent directory. To share one local store across profiles intentionally, use absolute paths.
-- **Shared or large directories:** A profile never takes over a parent store in a directory shared with other users (world-writable or sticky, such as `/tmp`) or containing more than 50,000 entries. An existing `.atomic-storage-parent-owner` claim is still honored, but isn't recreated after deletion.
+- **Parent-store claim:** Profiles with their own database keep theirs. If a profile has no database, these rules apply:
+  - The first upgraded profile that finds an existing parent session database continues to use it, and shows a one-time notice.
+  - It records itself in `.atomic-storage-parent-owner` by path and `.atomic-storage-owner-id`.
+  - Relative `secrets.file` paths also fall back to an existing file in the parent directory.
+
+  To share one local store across profiles intentionally, use absolute paths.
+- **Shared or large directories:** A profile never claims a parent store in these directories:
+  - A directory shared with other users: world-writable or sticky, such as `/tmp`.
+  - A directory that contains more than 50,000 entries.
+
+  An existing `.atomic-storage-parent-owner` claim is still honored, but is not recreated after deletion.
 - **Tracking moved profiles:** Each start records the profile's location in `~/.atomic/agent/storage-owners` so moved or renamed profiles are found immediately (copies get their own ID). When a fallback scan of the parent directory is needed, Atomic checks at most 50,000 entries for at most 1 second:
-  - **Owner missing:** If no entry matches the claimed profile, Atomic records that in `.atomic-storage-parent-owner` so later starts skip scanning while the parent directory stays the same directory (copied directories rescan, a returning profile under another name uses the store on its next start, and read-only directories keep the result in memory until an entry changes).
-  - **Scan capped:** Past 50,000 entries or 1 second, the profile uses its own store. Atomic records the stop in the claim to skip rescanning for a day unless the claim changes or the directory is copied (caching in memory if read-only) and warns at most once a day per claim (tracked in `~/.atomic/agent/storage-notices` and logged in [debug mode](/development#debugging)).
+  - **Owner missing:** If no entry matches the claimed profile, Atomic records that in `.atomic-storage-parent-owner`. As a result, later starts skip the scan while the parent directory stays the same directory. These exceptions apply:
+    - Copied directories scan again.
+    - A profile that returns with a different name uses the store on its next start.
+    - Read-only directories keep the result in memory until an entry changes.
+  - **Scan capped:** After 50,000 entries or 1 second, the profile uses its own store.
+    - Atomic records the stop in the claim. As a result, it does not scan again for a day, unless the claim changes or the directory is copied. For a read-only directory, Atomic keeps the result in memory.
+    - Atomic shows a warning a maximum of one time each day for each claim. It tracks this in `~/.atomic/agent/storage-notices`, and logs it in [debug mode](/development#debugging).
   - **Skipping `/tmp` scans:** Delete `.atomic-storage-parent-owner` if its profile is gone, or replace its contents with the profile's new absolute path.
 
 `atomic storage status` never creates a missing agent directory. A read-only agent directory works as long as the storage home is writable.
 
-On Linux and macOS, Atomic creates the agent directory, `~/.atomic`, and SQLite store folders with mode `700` so other accounts and group members can't modify them (even under Ubuntu's default `002` umask). Atomic creates the agent directory when a session starts or a setting is saved (never on `--help` or `atomic storage status`). Existing folders keep their mode; to tighten permissions on an existing folder, run `chmod g-w FOLDER` (or `chmod go-w FOLDER` if other accounts can write it).
+On Linux and macOS, Atomic makes the agent directory, `~/.atomic`, and SQLite store folders with mode `700`. As a result, other accounts and group members cannot change them, also with the default `002` umask of Ubuntu. Atomic creates the agent directory when a session starts or a setting is saved (never on `--help` or `atomic storage status`). Existing folders keep their mode; to tighten permissions on an existing folder, run `chmod g-w FOLDER` (or `chmod go-w FOLDER` if other accounts can write it).
 
 ## Locks in the agent directory
 
@@ -188,7 +214,7 @@ Agent-directory locks work only between processes on one machine accessing the s
 Give each machine or container its own directory with `ATOMIC_CODING_AGENT_DIR`, and share state through a [PostgreSQL database](#sharing-storage-across-hosts).
 </Warning>
 
-If Atomic warns that it can't open or remove a lock file (such as `settings.json.lock.takeover.lock`), another user usually owns it—often from a previous `sudo` run. Fix ownership or delete the lock file (for example, `sudo chown $USER ~/.atomic/agent/settings.json.lock.takeover.lock`). Until resolved, Atomic takes over a stale lock after 10 seconds.
+If Atomic warns that it cannot open or remove a lock file (such as `settings.json.lock.takeover.lock`), another user usually owns it—often from a previous `sudo` run. Fix ownership or delete the lock file (for example, `sudo chown $USER ~/.atomic/agent/settings.json.lock.takeover.lock`). Until you correct it, Atomic takes control of a stale lock after 10 seconds.
 
 ## Tune for many concurrent agents {#tuning-for-many-concurrent-agents}
 
@@ -207,13 +233,20 @@ Write concurrency depends on the store:
 <div id="session-file-format-and-redaction" />
 <div id="persisting-sessions-between-ci-runs" />
 
-`atomic storage export` writes sessions to portable JSONL files, one per session, and `atomic storage import` loads them into a target store, within the limits that [Choose the store to export from or import into](/storage/export-import#choose-the-store-to-export-from-or-import-into) describes. Use them to move sessions between stores or machines, or to keep sessions between CI runs. See [Export and import sessions](/storage/export-import).
+`atomic storage export` writes sessions to portable JSONL files, one for each session. `atomic storage import` loads them into a target store. Both work within the limits that [Choose the store to export from or import into](/storage/export-import#choose-the-store-to-export-from-or-import-into) describes. Use them to move sessions between stores or machines, or to keep sessions between CI runs. See [Export and import sessions](/storage/export-import).
 
-The sections that this page used to hold are on that page: [Export folder layout](/storage/export-import#export-folder-layout), [Export sessions](/storage/export-import#export-sessions), [Import sessions](/storage/export-import#import-sessions), [Choose the store to export from or import into](/storage/export-import#choose-the-store-to-export-from-or-import-into), [Export file format and redaction](/storage/export-import#export-file-format-and-redaction), and [Keep sessions between CI runs](/storage/export-import#keep-sessions-between-ci-runs).
+The sections that this page held before are now on that page:
+
+- [Export folder layout](/storage/export-import#export-folder-layout)
+- [Export sessions](/storage/export-import#export-sessions)
+- [Import sessions](/storage/export-import#import-sessions)
+- [Choose the store to export from or import into](/storage/export-import#choose-the-store-to-export-from-or-import-into)
+- [Export file format and redaction](/storage/export-import#export-file-format-and-redaction)
+- [Keep sessions between CI runs](/storage/export-import#keep-sessions-between-ci-runs)
 
 ## Move off libSQL {#moving-off-libsql}
 
-Atomic 0.10.11 removed libSQL support (Turso, self-hosted `sqld`, and libSQL `file:` databases). To migrate existing sessions to PostgreSQL or local SQLite, export them with `0.10.11-alpha.2` (the last release that reads every libSQL schema, including stores upgraded for [shared-history forks](#shared-history-forks)) and import them with your current release. Forks retain their full history and worktree snapshots keep their content.
+Atomic 0.10.11 removed libSQL support (Turso, self-hosted `sqld`, and libSQL `file:` databases). To migrate existing sessions to PostgreSQL or local SQLite, export them with `0.10.11-alpha.2`. Then import them with your current release. `0.10.11-alpha.2` is the last release that reads all libSQL schemas, including stores upgraded for [shared-history forks](#shared-history-forks). Forks retain their full history and worktree snapshots keep their content.
 
 Before you start:
 
@@ -254,7 +287,7 @@ Before you start:
     ```
   </Step>
   <Step title="Import into PostgreSQL or local SQLite">
-    **To move to PostgreSQL**, [set up the database](/storage/postgres#set-up-the-database), join it, and import by name:
+    **To move to PostgreSQL**, prepare the database (see [Set up the database](/storage/postgres#set-up-the-database)), join it, and import by name:
 
     ```bash
     (umask 077; printf 'Runtime password: '; read -rs password; printf '\n'; printf '%s' "$password" > ~/atomic-db-password)
@@ -290,15 +323,15 @@ Long sessions, large pasted logs, and inline images work across every session st
 Search indexing limits differ by search surface:
 
 - **`/resume` picker search** indexes up to **65,536 characters** (64K UTF-16 code units) per user or assistant message so session listings stay compact.
-- **`history://` search** indexes entries of up to **8,388,608 characters** (8M characters) of rendered text, and a search reads any larger entry directly. The index splits an entry longer than **65,536 characters** (UTF-16 code units), such as a long tool output, into parts of 262,144 characters, so it holds each distinct three-character sequence of the entry once per part. The part size is how the index divides a long entry, not a limit on what you can store or search.
+- **`history://` search** indexes entries of up to **8,388,608 characters** (8M characters) of rendered text, and a search reads any larger entry directly. The index splits an entry longer than **65,536 characters** (UTF-16 code units), such as a long tool output, into parts of 262,144 characters. As a result, it holds each distinct three-character sequence of the entry one time in each part. The part size is how the index divides a long entry, not a limit on what you can store or search.
 
-If a single database value still exceeds the backend's limit (~1 GB per value on local SQLite and PostgreSQL), the write fails with `StoragePayloadTooLargeError` (not retryable). Reduce the value size or raise the limit on a custom backend.
+A single database value can still be larger than the limit of the backend: approximately 1 GB for each value on local SQLite and PostgreSQL. Then the write fails with `StoragePayloadTooLargeError`, which is not retryable. Reduce the value size or raise the limit on a custom backend.
 
 For what happens to pre-0.11.0 worktree snapshots in existing session databases, see [Pre-0.11.0 Git-format snapshot data](#pre-0110-git-format-snapshot-data).
 
 ## Upgrade older stores {#upgrading-older-stores}
 
-Some Atomic releases perform one-way store layout upgrades that earlier versions can't read:
+Some Atomic releases perform one-way store layout upgrades that earlier versions cannot read:
 
 - **Large session entries:** Saving a session entry over 1 MiB on Atomic 0.9.88 or later upgrades the store; older releases then fail with `StorageSchemaVersionError`.
 - **Shared-history forks:** Atomic 0.10.11+ upgrades stores for [shared-history forks](#shared-history-forks) when no earlier release has an open session on the store. See [Older Atomic versions](#older-atomic-versions).
@@ -307,9 +340,9 @@ Upgrade all machines sharing a database together.
 
 ### Pre-0.11.0 Git-format snapshot data {#pre-0110-git-format-snapshot-data}
 
-Atomic 0.11.0 moves worktree snapshots to external object storage (`snapshots.storage`) using disk-image blockdiff. Snapshot data no longer lives in SQLite or PostgreSQL, and worktree snapshots stay off by default after upgrading until you configure `snapshots.storage` and turn them on.
+Atomic 0.11.0 moves worktree snapshots to external object storage (`snapshots.storage`) using disk-image blockdiff. Snapshot data is no longer in SQLite or PostgreSQL. After an upgrade, worktree snapshots stay off by default until you configure `snapshots.storage` and turn them on.
 
-Old Git-format `worktree_snapshot` entries in existing session stores are lazily replaced in place with lightweight tombstones after your first prompt without affecting conversations. Unreferenced legacy blobs sweep automatically after sessions stay unchanged for 24 hours (measured from the sweep's mark on the database server's clock for PostgreSQL and the local machine's clock for SQLite) plus a grace period. Manage snapshot storage with `atomic snapshots storage` and `atomic snapshots cleanup` (the retired `atomic storage move-snapshot-chunks` command is no longer needed).
+After your first prompt, Atomic lazily replaces old Git-format `worktree_snapshot` entries in existing session stores with lightweight tombstones. Conversations are not affected. Atomic removes unreferenced legacy blobs automatically after sessions stay unchanged for 24 hours, plus a grace period. The 24 hours start at the mark of the sweep. For PostgreSQL, Atomic uses the clock of the database server. For SQLite, it uses the clock of the local machine. Manage snapshot storage with `atomic snapshots storage` and `atomic snapshots cleanup` (the retired `atomic storage move-snapshot-chunks` command is no longer needed).
 
 ### Return free space to the disk
 
@@ -319,21 +352,23 @@ The cleanup of pre-0.11.0 snapshot data can free hundreds of megabytes this way.
 
 #### How cleanup works on SQLite
 
-- **The first cleanup of an older store is a one-time rewrite.** SQLite's `VACUUM` copies the store without its free pages and switches it to SQLite's incremental auto-vacuum mode. Atomic can't open the store until the rewrite finishes, so the command needs every other Atomic session and command that uses the store closed. It says how long the rewrite might take before it starts.
+- **The first cleanup of an older store is a one-time rewrite.** SQLite's `VACUUM` copies the store without its free pages and switches it to SQLite's incremental auto-vacuum mode. Atomic cannot open the store until the rewrite finishes, so the command needs every other Atomic session and command that uses the store closed. It says how long the rewrite might take before it starts.
 - **Every later cleanup runs while sessions keep the store open.** It returns free pages in small steps, each a short write, so sessions keep working meanwhile. Stores that Atomic creates are already in incremental mode, so their cleanups run this way from the start.
-- **The trade-off:** in incremental mode SQLite keeps a page map that takes about 0.1% of the file and adds a little work to each write, and steps that move pages can leave a table's pages out of order in the file.
+- **The trade-off:** in incremental mode, SQLite keeps a page map that takes approximately 0.1% of the file. The map adds a little work to each write. Steps that move pages can leave the pages of a table out of order in the file.
 
 #### Before you begin
 
 On Linux and macOS, every cleanup verifies that no other account can swap the store file while cleanup writes:
 
-- **Directory ownership and permissions:** The store's folder and every ancestor folder along its resolved path must be owned by you or root, with no group or other write access unless the sticky bit is set (such as `/tmp`). Run `chmod g-w FOLDER` to fix a group-writable folder created under umask `002` (Atomic creates its own folders with mode `700`; see [Storage home](#storage-home)).
-- **File, symlink, and macOS ACL checks:** The store file and every symlink leading to it must be owned by you or root. On macOS, no access control entry may grant another account permission to add, remove, or rename entries in those folders, or to delete the store file or any symlink to it.
+- **Directory ownership and permissions:** You or root must own the folder of the store, and all ancestor folders on its resolved path. They must have no group or other write access, unless the sticky bit is set (such as `/tmp`). Run `chmod g-w FOLDER` to fix a group-writable folder created under umask `002` (Atomic creates its own folders with mode `700`; see [Storage home](#storage-home)).
+- **File, symlink, and macOS ACL checks:** The store file and every symlink leading to it must be owned by you or root. On macOS, no access control entry can give a different account permission to do these actions:
+  - Add, remove, or rename entries in those folders.
+  - Delete the store file, or a symlink to it.
 
 For the one-time rewrite of an older store, also make sure that:
 
 - No other Atomic session or command uses the store. Quit those sessions with `/quit`.
-- The disk has room for two copies of the store's data, plus 10% and 64 MB per copy: one copy in SQLite's temporary directory and one beside the store. When both are on the same disk, that disk needs both copies. SQLite's temporary directory is the first writable directory of `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp`, and the working directory, or the system's temporary directory on Windows.
+- The disk has space for two copies of the data of the store, plus 10% and 64 MB for each copy. One copy is in the temporary directory of SQLite, and one is next to the store. When both are on the same disk, that disk needs both copies. SQLite's temporary directory is the first writable directory of `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp`, and the working directory, or the system's temporary directory on Windows.
 
 A dry run checks the folders and both conditions for you.
 
@@ -352,7 +387,7 @@ A dry run checks the folders and both conditions for you.
    This operation would free approximately 15.1 GB of disk space.
    ```
 
-   When running the cleanup now would be refused, the report ends with lines starting with `It would be refused now:` naming what to fix first (open processes, low disk space, or a writable ancestor folder). The line before them says how much the cleanup would free after the blocker is fixed.
+   If Atomic would refuse the cleanup now, the report ends with lines that start with `It would be refused now:`. These lines name what to correct first: open processes, low disk space, or a writable ancestor folder. The line before them says how much the cleanup would free after the blocker is fixed.
 
 2. Run the cleanup:
 
@@ -375,17 +410,17 @@ The command changes nothing when it refuses, so you can run it again after you f
 | Exit code | Meaning | What to do |
 | --- | --- | --- |
 | `0` | Done, or nothing to clean up. A dry run also exits `0`. | Nothing. |
-| `1` | The cleanup didn't finish: the disk filled up during the rewrite, so SQLite undid it; a process outside Atomic was still reading the store, so its write-ahead log (`-wal` file) still holds the old pages; or other sessions kept the store busy for 10 seconds, so free space is left (the message says how much). | Free disk space, wait for that reader to finish, or wait until the store is less busy, then run the same command again. |
+| `1` | The cleanup did not finish: the disk filled up during the rewrite, so SQLite undid it; a process outside Atomic was still reading the store, so its write-ahead log (`-wal` file) still holds the old pages; or other sessions kept the store busy for 10 seconds, so free space is left (the message says how much). | Free disk space, wait for that reader to finish, or wait until the store is less busy, then run the same command again. |
 | `2` | The arguments are invalid. | Check them with `atomic storage --help`. |
 | `3` | Refused: another account could change the store's folder or a folder above it (the message names the folder and the fix); or, before the rewrite, other Atomic processes have the store open (the message names their process IDs), the disk lacks room, another process is writing to the store, or this system has no file locks to tell whether the store is in use. | Fix what the message names, then run the same command again. |
 
-If you stop a cleanup, for example with Ctrl+C, the store stays valid: a rewrite that hasn't finished leaves the store as it was, and online steps that finished stay done.
+If you stop a cleanup, for example with Ctrl+C, the store stays valid. A rewrite that did not finish leaves the store as it was. Online steps that finished stay done.
 
-After the one-time rewrite, you don't need to close sessions again: run `atomic storage cleanup` whenever Atomic says it freed space, or whenever the store has grown more than you want.
+After the one-time rewrite, you do not need to close sessions again. Run `atomic storage cleanup` when Atomic says that it freed space, or when the store is larger than you want.
 
 #### Trim old tool output
 
-Tool output is most of what a long session store holds: the full text of every command, file read, and search a session ran. `atomic storage cleanup --trim-tool-output DAYS` shortens each tool result older than `DAYS` days to its first and last part (about 4,000 characters each) with a note showing how many characters were removed. The cleanup that follows returns freed space to disk on SQLite, or makes it reusable for later writes on PostgreSQL.
+Tool output is most of what a long session store holds: the full text of every command, file read, and search a session ran. `atomic storage cleanup --trim-tool-output DAYS` shortens each tool result older than `DAYS` days to its first and last part, approximately 4,000 characters each. A note shows how many characters were removed. The cleanup that follows returns freed space to disk on SQLite, or makes it reusable for later writes on PostgreSQL.
 
 The following stay as they were:
 
@@ -394,12 +429,14 @@ The following stay as they were:
 - Tool results newer than `DAYS` days, and tool output of about 16,000 characters or less.
 - Sessions a running Atomic session has open, and sessions whose entries a running fork reads. The report counts them as in use.
 
-A trim can't be undone. A `history://` search still finds what each trimmed result kept, but not what was removed.
+A trim cannot be undone. A `history://` search still finds what each trimmed result kept, but not what was removed.
 
 Store compatibility for `--trim-tool-output`:
 
 - **SQLite and PostgreSQL:** Supported. On PostgreSQL, the trailing `VACUUM (ANALYZE)` makes freed space reusable for later writes.
-- **PostgreSQL 0.11.0 requirement:** Upgrade every machine using the store to 0.11.0 first, then run `atomic storage migrate` as the owner role, which installs the fence the trim needs (see [Before you run migrate](/storage/postgres#before-you-run-migrate)). If cleanup detects an older schema, a missing fence, or a pre-0.11.0 open session before trimming, it refuses with exit code `3` and changes nothing; if one appears mid-run, it stops with exit code `1`, reports what was trimmed (`kind: "stopped"` in `--json`), and leaves later sessions untouched.
+- **PostgreSQL 0.11.0 requirement:** First, upgrade all machines that use the store to 0.11.0. Then run `atomic storage migrate` as the owner role. It installs the fence that the trim needs. See [Before you run migrate](/storage/postgres#before-you-run-migrate).
+  - Before the trim, cleanup can find an older schema, a missing fence, or an open session from before 0.11.0. Then it refuses with exit code `3`, and changes nothing.
+  - If one of these appears during the run, cleanup stops with exit code `1`. It reports what was trimmed (`kind: "stopped"` in `--json`), and does not change later sessions.
 - **JSONL and in-memory:** Refused with exit code `3` and no changes.
 
 1. See what it would trim. A dry run changes nothing:
@@ -426,9 +463,9 @@ Store compatibility for `--trim-tool-output`:
 
 #### PostgreSQL
 
-On PostgreSQL, `atomic storage cleanup` runs a plain `VACUUM (ANALYZE)` on Atomic's tables. Plain `VACUUM` makes deleted row space reusable while other sessions keep reading and writing, and returns empty trailing pages to disk (concurrent writes can slow slightly, as during PostgreSQL autovacuum).
+On PostgreSQL, `atomic storage cleanup` runs a plain `VACUUM (ANALYZE)` on Atomic's tables. Plain `VACUUM` makes deleted row space reusable while other sessions continue to read and write. It returns empty trailing pages to disk. Concurrent writes can be a little slower, as during PostgreSQL autovacuum.
 
-Atomic skips tables held by another `VACUUM` or schema change, and tables your database role lacks permission to vacuum (table owner, database owner, superuser, or PostgreSQL 17+ `MAINTAIN`). Atomic never runs `VACUUM FULL`, which locks each table during rewrite. A dry run reports how many tables would be vacuumed and their size without changing anything.
+Atomic skips tables that a different `VACUUM` or schema change holds. It also skips tables that your database role does not have permission to vacuum. That permission comes from table owner, database owner, superuser, or PostgreSQL 17+ `MAINTAIN`. Atomic never runs `VACUUM FULL`, which locks each table during rewrite. A dry run reports how many tables would be vacuumed and their size without changing anything.
 
 <Warning>
 After a crash, **never** delete a SQLite `-wal` file by hand—doing so can lose committed data or corrupt the database. Open the database with Atomic or SQLite first so WAL recovery completes cleanly.
@@ -451,8 +488,8 @@ How much a fork stores depends on how you create it. The following table shows w
 Every kind of fork also has these properties:
 
 - **Zero setup on SQLite:** Handled automatically. On PostgreSQL, run `atomic storage migrate` once as the owner role (see [Older Atomic versions](#older-atomic-versions)).
-- **Independent copy semantics:** A fork shows the parent's history up to the fork point only. Later edits or deletes on the parent never alter the fork—before modifying shared history, Atomic detaches affected parts for forks, and deleting a parent hides it immediately while retaining shared segments until no fork needs them.
-- **Full copies on export:** Anything that exports a fork out of its store writes a self-contained copy: `/export`, `/share`, `atomic storage export`, and cross-store forks. (`atomic --export EXPORT_FILE` only converts an existing `.jsonl` file on disk to HTML and doesn't read SQLite or PostgreSQL stores.)
+- **Independent copy semantics:** A fork shows the parent's history up to the fork point only. Later edits or deletes on the parent never change the fork. Before Atomic changes shared history, it detaches the affected parts for forks. When you delete a parent, Atomic hides it immediately, but keeps shared segments until no fork needs them.
+- **Full copies on export:** Anything that exports a fork out of its store writes a self-contained copy: `/export`, `/share`, `atomic storage export`, and cross-store forks. (`atomic --export EXPORT_FILE` only converts an existing `.jsonl` file on disk to HTML and does not read SQLite or PostgreSQL stores.)
 
 JSONL directories and in-memory stores always write full copies on fork.
 
@@ -468,27 +505,27 @@ The fork adjusts that context for the child:
 
 The fork stores each entry it adjusts. Leaving out a record changes the link of the entry that follows it, so the fork stores that entry too. How many entries a fork stores depends on how much bookkeeping the parent's context holds.
 
-Most of the fork's work grows with the size of the parent's active context rather than its whole history, so compacting a long parent makes its forks faster. A fork can still read older history, for example a saved tool output that its context names.
+Most of the work of a fork grows with the size of the active context of the parent, not with its full history. As a result, compaction of a long parent makes its forks faster. A fork can still read older history, for example a saved tool output that its context names.
 
 ### Older Atomic versions {#older-atomic-versions}
 
 Shared-history forks require Atomic 0.10.11 (or `0.10.11-alpha.2`) or newer. After a store upgrades, earlier releases refuse to open it with `Unsupported sessions storage schema version 3`.
 
-- Atomic upgrades a store automatically on open when no earlier release has an active session on it across any machine (crashed sessions expire after about a minute). Until then, forks remain full copies so older releases continue working.
-- On PostgreSQL, the least-privilege runtime role can't create the shared-fork tables. Forks stay full copies without error until the owner runs `atomic storage migrate`.
+- Atomic upgrades a store automatically on open when no earlier release has an active session on it, on all machines. Crashed sessions expire after approximately a minute. Until then, forks remain full copies so older releases continue working.
+- On PostgreSQL, the least-privilege runtime role cannot create the shared-fork tables. Forks stay full copies without error until the owner runs `atomic storage migrate`.
 
 To upgrade a shared store cleanly:
 
 1. Upgrade every machine that shares the database to 0.10.11 or later.
 2. On PostgreSQL, run `atomic storage migrate` as the owner role.
 
-To move sessions back to an earlier release after an upgrade, run `atomic storage export` (which writes full copies) and import them into a fresh store with the older release. With [debug mode](/development#debugging) enabled, Atomic logs why an upgrade was deferred.
+To move sessions to an earlier release after an upgrade, run `atomic storage export`, which writes full copies. Then import them into a new store with the older release. With [debug mode](/development#debugging) enabled, Atomic logs why an upgrade was deferred.
 
 ## Workflow data from earlier releases
 
 Releases before 0.10.0 stored workflow runs under `workflows/journal/`, `workflows/pool/`, `workflows/runs/`, and `wf_*` tables. Atomic no longer runs those workflows and leaves their data untouched so downgrading remains safe:
 
-- `atomic storage status`, `migrate`, `export`, and `import` operate on sessions and Intercom only. On PostgreSQL, `atomic storage migrate` still moves existing `wf_*` tables from `public` to `atomic` so a database isn't split across schemas.
+- `atomic storage status`, `migrate`, `export`, and `import` operate on sessions and Intercom only. On PostgreSQL, `atomic storage migrate` still moves existing `wf_*` tables from `public` to `atomic` so a database is not split across schemas.
 - Worktree snapshot garbage collection continues preserving snapshots referenced by old workflow runs.
 - `atomic storage adopt`, `consolidate`, `--workflows`, `--run`, `--unfinished`, `ATOMIC_WORKFLOWS_JOURNAL`, `ATOMIC_WORKFLOW_JOURNAL_PATH`, `workflows.journal`, and `createAgentSession({ journal })` no longer select a store.
 
