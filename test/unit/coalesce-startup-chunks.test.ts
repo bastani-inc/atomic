@@ -513,8 +513,9 @@ console.log(JSON.stringify({ shared, files, kb: Math.round(bytes / 1024), extern
 		// once the trust store's lock-wait error reads its wait in words through atomic-ai's duration formatter (#7467), and
 		// 408 KB once the trust and settings stores resolve their files without reading the folders above them (#7452), and
 		// 412 KB once a read of the trust store without its lock waits for a save that left trust.json missing on Windows
-		// (#4952).
-		assert.ok(elig.kb <= 414, `expected startup-shell-eligibility <= 414 KB, got ${elig.kb} KB`);
+		// (#4952), and 418 KB once the CLI's entry reports a failure nothing handles while an interactive session starts
+		// (#8016).
+		assert.ok(elig.kb <= 420, `expected startup-shell-eligibility <= 420 KB, got ${elig.kb} KB`);
 
 		const shell = audit("modes/interactive/startup-shell.js");
 		assert.equal(

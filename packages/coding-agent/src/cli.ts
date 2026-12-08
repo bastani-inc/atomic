@@ -11,6 +11,7 @@
  */
 // First: an older Node.js stops here with a message naming the version Atomic needs.
 import "./node-version-check.ts";
+import { handleStartupFailures } from "./cli/startup-failures.ts";
 import { APP_NAME, getPackageDir, VERSION } from "./config.js";
 import { installLifecycleTraceFromEnv, markLifecycleTiming } from "./core/lifecycle-timings.ts";
 import { engineHeapRuntimeArgsForHost } from "./modes/interactive-engine/engine-heap.ts";
@@ -64,6 +65,10 @@ process.title = APP_NAME;
 process.env[`${APP_NAME.toUpperCase()}_CODING_AGENT`] = "true";
 process.env.AI_AGENT = ATOMIC_AI_AGENT;
 process.emitWarning = (() => {}) as typeof process.emitWarning;
+
+// An interactive session's start reports a failure nothing else handles itself, redacted, until the session's
+// interface handles failures (#8016).
+if (!engineChild && isPlainInteractiveSessionInvocation(args, terminal)) handleStartupFailures();
 
 if (args[0] === "--version" || args[0] === "-v") {
 	console.log(VERSION);
@@ -131,7 +136,7 @@ if (heapArgs.length > 0) {
 							import("./modes/interactive/startup-shell.ts"),
 							import("./cli/settings-startup.ts"),
 						]);
-						shell.startStartupShell(plan, startupFailures.exitOnUnhandledStartupFailure);
+						shell.startStartupShell(plan);
 						void startupFailures.loadStartupFailureRedaction().catch(() => {});
 						// While it shows, the rest loads in stages with turns of the event loop between, so it keeps
 						// answering keys: one import would run the whole module graph without a turn.

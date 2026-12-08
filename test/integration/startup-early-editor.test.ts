@@ -613,6 +613,56 @@ for (const runtime of RUNTIMES)
 		REAL_CLI_TEST_TIMEOUT_MS,
 	);
 
+for (const runtime of RUNTIMES)
+	for (const failure of FAILURES)
+		test(
+			`on ${runtime[0]}, when ${failure} as Atomic starts, before the early editor shows, the error is printed redacted and Atomic exits with 1`,
+			async () => {
+				const dir = makeTempDirectory("atomic-early-editor-entry-");
+				roots.push(dir);
+				const preload = join(dir, "fail-at-start.cjs");
+				// Right after Atomic's entry has run, before it waits for anything: the entry replaces process.emitWarning, and
+				// the failure comes once its code up to its first wait has run.
+				writeFileSync(
+					preload,
+					`if (!process.argv.some((arg) => arg.startsWith("--internal-engine"))) {
+	let emitWarning = process.emitWarning;
+	Object.defineProperty(process, "emitWarning", {
+		configurable: true,
+		get: () => emitWarning,
+		set(value) {
+			emitWarning = value;
+			queueMicrotask(() => {
+				const error = new Error("THE FAILURE password=" + ["START", "PASSWORD"].join("-"));
+				if (${JSON.stringify(failure === FAILURES[0])}) Promise.reject(error);
+				else throw error;
+			});
+		},
+	});
+}
+`,
+				);
+				const [name, executable] = runtime;
+				const program = startCli(["--approve"], {}, undefined, {
+					executable: executable(),
+					args: [name === "Bun" ? "--preload" : "--require", preload],
+				});
+				const exit = (await program.exited) as PtyExit;
+				assert.equal(exit.timedOut, false);
+				assert.equal(exit.exitCode, 1);
+				const output = program.output();
+				assert.ok(!output.includes("❯"), "the early editor did not show");
+				const lines = await normalScreenLines(output, 100, 30);
+				assert.ok(
+					lines.some((line) => line.startsWith("Error: THE FAILURE password=")),
+					`the error is shown:\n${lines.join("\n")}`,
+				);
+				assert.doesNotMatch(output, /START-PASSWORD/, "no password is written to the terminal");
+				assert.deepEqual(runtimeReport(lines), [], `the runtime did not report it:\n${lines.join("\n")}`);
+			},
+			REAL_CLI_TEST_TIMEOUT_MS,
+		);
+
 // Bun has no module hooks that run when Atomic's own files load, which this needs: it runs on Node.js only.
 for (const [capture, ordinaryOutputFirst] of [
 	["waits behind the early editor", false],

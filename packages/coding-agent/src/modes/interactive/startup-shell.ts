@@ -24,6 +24,11 @@ import {
 	type TuiAltScreen,
 	VStack,
 } from "@bastani/atomic-tui";
+import {
+	beforeStartupFailureReport,
+	releaseStartupFailures,
+	startupFailuresHandled,
+} from "../../cli/startup-failures.ts";
 import { ENV_HARDWARE_CURSOR, getEnvValue } from "../../config.js";
 import { KEYBINDINGS, KeybindingsManager } from "../../core/keybindings.ts";
 import { SETTINGS_DEFAULTS } from "../../core/settings-defaults.ts";
@@ -32,7 +37,6 @@ import {
 	type PendingTerminalOutputGuard,
 } from "../../core/terminal-output-guard.ts";
 import { applyEarlyInputChunk, type EarlyInputState, linkStartupShell } from "../../main-early-input.ts";
-import { hasUnhandledRejectionOwner, shouldThrowUnhandledRejection } from "../../utils/unhandled-rejections.ts";
 import { CustomEditor } from "./components/custom-editor.ts";
 import { isPhysicalCtrlC } from "./interactive-key-identity.ts";
 import { createFullscreenTui, createProcessTerminal } from "./interactive-tui.ts";
@@ -322,7 +326,7 @@ class StartupShell {
 		// Atomic has reported it.
 		const abortForFailure = () => {
 			if (guarded === undefined || (guarded.state !== "painting" && guarded.state !== "holding")) return;
-			if (releaseStartupFailures !== undefined) endStartupShellForExit();
+			if (startupFailuresHandled()) endStartupShellForExit();
 			else abortStartupShell();
 		};
 		process.on("uncaughtExceptionMonitor", abortForFailure);
@@ -356,38 +360,6 @@ class StartupShell {
 
 let shell: StartupShell | undefined;
 let outputGuard: PendingTerminalOutputGuard | undefined;
-/** Removes the handlers of failures nothing else handles while Atomic starts (see `handleStartupFailures`). */
-let releaseStartupFailures: (() => void) | undefined;
-
-/**
- * From the moment the early editor shows until the session's interface takes over, an exception nothing catches or a
- * rejected promise nothing handles ends Atomic as a failed startup does: the early editor gives the terminal back,
- * then the error is printed, redacted, on the screen the user returns to, and Atomic exits with status 1. Left to the runtime,
- * the error is written while the early editor holds the terminal's alternate screen, and Bun writes a rejection there
- * without telling any listener, so leaving that screen erases it (#8016). A rejection another listener handles, or
- * one the runtime's `--unhandled-rejections` mode keeps alive, is left as it is.
- */
-function handleStartupFailures(exitOnFailure: (error: unknown) => Promise<never>): () => void {
-	let failing = false;
-	const fail = (error: unknown) => {
-		// The first failure is the one reported; this handler stays to keep the process running until it is printed.
-		if (failing) return;
-		failing = true;
-		endStartupShellForExit();
-		void exitOnFailure(error);
-	};
-	const onRejection = (reason: unknown, rejected: Promise<unknown>) => {
-		if (hasUnhandledRejectionOwner(onRejection, rejected, reason) || !shouldThrowUnhandledRejection(reason)) return;
-		fail(reason);
-	};
-	process.on("uncaughtException", fail);
-	process.on("unhandledRejection", onRejection);
-	return () => {
-		process.off("uncaughtException", fail);
-		process.off("unhandledRejection", onRejection);
-	};
-}
-
 /** The output guard the early editor installed for the session's interface to start, once; undefined without one. */
 export function takeStartupOutputGuard(): PendingTerminalOutputGuard | undefined {
 	const guard = outputGuard;
@@ -395,11 +367,8 @@ export function takeStartupOutputGuard(): PendingTerminalOutputGuard | undefined
 	return guard;
 }
 
-/**
- * Shows the early editor for the session this process starts. Until the session's interface takes over, a failure
- * nothing else handles ends Atomic through `exitOnFailure` once the early editor has given the terminal back.
- */
-export function startStartupShell(plan: StartupShellPlan, exitOnFailure: (error: unknown) => Promise<never>): void {
+/** Shows the early editor for the session this process starts. */
+export function startStartupShell(plan: StartupShellPlan): void {
 	if (shell !== undefined) return;
 	try {
 		shell = new StartupShell(plan);
@@ -408,7 +377,9 @@ export function startStartupShell(plan: StartupShellPlan, exitOnFailure: (error:
 		return;
 	}
 	const started = shell;
-	releaseStartupFailures ??= handleStartupFailures(exitOnFailure);
+	// A failure that ends Atomic while it starts gives the terminal back first, so its report is printed where the user
+	// sees it (#8016).
+	beforeStartupFailureReport(endStartupShellForExit);
 	linkStartupShell({
 		get active() {
 			return started.state === "painting" || started.state === "holding";
@@ -449,8 +420,7 @@ export async function whenStartupShellCanHandOver(): Promise<void> {
 /** The session's interface handles signals and failures from here on, while the early editor may still draw. */
 export function releaseStartupShellSignals(): void {
 	shell?.releaseSignals();
-	releaseStartupFailures?.();
-	releaseStartupFailures = undefined;
+	releaseStartupFailures();
 }
 
 /** Ends the early editor for the session's interface, which takes the terminal and the prompt (see `handOver`). */
