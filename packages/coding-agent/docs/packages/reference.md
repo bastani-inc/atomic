@@ -126,7 +126,7 @@ Remote packages passed with `-e` (`--extension`) install into a private user-own
 3. `<tmpdir>/atomic-<owner>/extensions` (where `<owner>` is your uid or sanitized account name).
 4. A fresh owner-only temporary directory reused for the current process if the preceding paths cannot be trusted.
 
-Atomic refuses symlinked, shared, or other-user-owned cache directories. Unpinned npm specs, and branch or tag Git refs, refresh on start and `/reload`. Offline or on an error, Atomic uses cached copies. Exact `@1.2.3` npm pins and checked-out Git commit hashes skip network refresh. A commit hash has 7 to 64 hex characters, and matches `HEAD`.
+Atomic refuses symlinked, shared, or other-user-owned cache directories. Unpinned npm specs, and branch or tag Git refs, refresh on start and `/reload`. Offline or on an error, Atomic uses cached copies. Exact `@1.2.3` npm pins, and checked-out Git commit hashes of 7 to 64 hex characters that match `HEAD`, skip network refresh.
 
 ### Resource precedence order
 
@@ -143,6 +143,6 @@ When multiple sources declare a skill, prompt template, or theme with the same n
 
 Note these special cases:
 
-- Explicit CLI flags (`--skill`, `--prompt-template`, and `--theme`) apply last. A CLI path can override an existing or bundled resource with the same name. For this, give `--no-skills` (`-ns`), `--no-prompt-templates` (`-np`), or `--no-themes`.
+- Explicit CLI flags (`--skill`, `--prompt-template`, and `--theme`) apply last. To make a CLI path override an existing or bundled resource with the same name, give `--no-skills` (`-ns`), `--no-prompt-templates` (`-np`), or `--no-themes`.
 - For prompt templates, an inherited legacy `.pi` template yields to a bundled template with the same name.
 - For extensions, `-e` flags load before configured and auto-discovered extensions.

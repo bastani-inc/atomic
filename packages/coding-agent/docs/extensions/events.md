@@ -6,7 +6,7 @@ description: "Reference for extension lifecycle events, payloads, handler chaini
 
 <div id="events" />
 
-Use this reference to find all Atomic extension lifecycle events, its payload shape, handler execution order, and return contract. Subscribe with `atomic.on(event, handler)`; every call returns an unsubscribe function `() => void` to detach the listener before reload or shutdown.
+Use this reference to find all Atomic extension lifecycle events, their payload shapes, handler execution order, and return contracts. Subscribe with `atomic.on(event, handler)`; every call returns an unsubscribe function `() => void` to detach the listener before reload or shutdown.
 
 To learn extension layout and custom tools, see [Write an extension](/extensions/authoring). For `ExtensionContext` properties and `ExtensionAPI` methods, see [Extension API reference](/extensions/api-reference).
 
@@ -189,7 +189,11 @@ Replace the following:
 - `THEMES_DIR`: the path to a directory of themes to add.
 
 <Note>
-Interactive startup can need to ask if you trust a project. Then user, global, and CLI `-e` extensions start first, and get `session_start` and `resources_discover`. As a result, they can take part in `project_trust`. After trust is granted, project extensions load, receive `session_start`, and `resources_discover` runs again for the full set. Already-started extensions do not receive a second `session_start`. If a `resources_discover` handler fails both passes with the same error, Atomic reports it once (Atomic reports different handlers separately). Non-interactive startup resolves trust before running the normal lifecycle.
+Interactive startup can need to ask if you trust a project. Then user, global, and CLI `-e` extensions start first, and get `session_start` and `resources_discover`. As a result, they can take part in `project_trust`.
+
+After trust is granted, project extensions load, receive `session_start`, and `resources_discover` runs again for the full set. Already-started extensions do not receive a second `session_start`.
+
+If a `resources_discover` handler fails both passes with the same error, Atomic reports it once (Atomic reports different handlers separately). Non-interactive startup resolves trust before running the normal lifecycle.
 </Note>
 
 ## Session events
@@ -737,7 +741,9 @@ atomic.on("provider_stream_event", (event) => {
 });
 ```
 
-Chunks are raw provider data, and are not redacted. The error chunk of a provider can repeat request details, such as the API key. For this reason, do not log or forward them. This event is notification-only and is not persisted to the session; cache-warming requests do not emit it. Atomic awaits handlers in stream order, so keep them fast. Custom providers using `streamSimple` emit this event only when they call `options.onProviderStreamEvent`. See [`debug-provider.ts`](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/debug-provider.ts).
+Chunks are raw provider data, and are not redacted. The error chunk of a provider can repeat request details, such as the API key. For this reason, do not log or forward them.
+
+This event is notification-only and is not persisted to the session; cache-warming requests do not emit it. Atomic awaits handlers in stream order, so keep them fast. Custom providers using `streamSimple` emit this event only when they call `options.onProviderStreamEvent`. See [`debug-provider.ts`](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/debug-provider.ts).
 
 ## Model events
 
