@@ -1051,10 +1051,14 @@ export class ScrollableComponentViewport implements Component {
 	 * The component the last frame drew on frame row `row`, the row inside that component, and the width it was laid
 	 * out at. Undefined for the pinned prompt row, the jump-to-latest row and rows past the content.
 	 */
-	componentAtRow(
-		row: number,
-	):
-		| { readonly component: Component; readonly row: number; readonly stackRow: number; readonly width: number }
+	componentAtRow(row: number):
+		| {
+				readonly component: Component;
+				readonly row: number;
+				readonly stackRow: number;
+				readonly contentRows: number;
+				readonly width: number;
+		  }
 		| undefined {
 		const paint = this.lastPaint;
 		if (paint === undefined) return undefined;
@@ -1068,7 +1072,13 @@ export class ScrollableComponentViewport implements Component {
 			if (stackRow < rows)
 				return component === undefined
 					? undefined
-					: { component, row: stackRow, stackRow: absStackRow, width: this.lastWidth };
+					: {
+							component,
+							row: stackRow,
+							stackRow: absStackRow,
+							contentRows: paint.contentRows,
+							width: this.lastWidth,
+						};
 			stackRow -= rows;
 		}
 		return undefined;

@@ -1406,4 +1406,88 @@ describe("ChatMessageEntry & LiveChatEntriesController notice grouping", () => {
 			host.dispose();
 		}
 	});
+
+	test("embedded ChatSessionHost reveals members when expanding a near-bottom group while scrolled with both pinned prompt and jump-to-bottom overlays", () => {
+		const host = new ChatSessionHost({
+			style: themedChatHostStyle(),
+			editorTheme: getEditorTheme(),
+			getChatRenderSettings: () => ({ toolOutputExpanded: false }),
+		});
+		const width = 100;
+		const height = 9;
+		const render = () => host.renderBody(width, height).map((line) => stripTerminalSequences(line));
+		try {
+			for (let i = 1; i < 13; i += 1) {
+				host.applyAgentEvent({
+					type: "message_start",
+					message: { role: "user", content: `Front prompt ${i}`, timestamp: i },
+				});
+			}
+			for (let i = 1; i <= 4; i += 1) {
+				host.applyAgentEvent({
+					type: "message_start",
+					message: doneMsg(i, `pinned-emb-member-${i}`),
+				});
+			}
+			for (let i = 31; i < 41; i += 1) {
+				host.applyAgentEvent({
+					type: "message_start",
+					message: { role: "user", content: `Later prompt ${i}`, timestamp: i },
+				});
+			}
+			render();
+			let before: string[] | undefined;
+			for (let s = 1; s <= 60; s += 1) {
+				host.scrollBodyTo(s);
+				const rows = render();
+				if (
+					rows[0]?.includes("↑") &&
+					rows[height - 2]?.includes("▸ 4 finished") &&
+					rows[height - 1]?.includes("jump to bottom")
+				) {
+					before = rows;
+					break;
+				}
+			}
+			assert.ok(
+				before,
+				"scrolled host displays pinned prompt on row 0, collapsed group on row H-2, jump pill on row H-1",
+			);
+
+			const y = height - 2;
+			const click = host.handleBodyClick({
+				type: "click",
+				button: "left",
+				clicks: 1,
+				x: 4,
+				y,
+				screenX: 4,
+				screenY: y,
+				width,
+				height,
+				shift: false,
+				alt: false,
+				ctrl: false,
+			});
+			assert.ok(click?.handled && click.whenSingleClick);
+			click.whenSingleClick();
+
+			const after = render();
+			assert.ok(
+				after.some((line) => line.includes("▾ 4 finished")),
+				after.join("\n"),
+			);
+			assert.ok(
+				after.some((line) => line.includes("pinned-emb-member-1")),
+				after.join("\n"),
+			);
+			assert.ok(
+				after.some((line) => line.includes("pinned-emb-member-4")),
+				after.join("\n"),
+			);
+			assert.ok(after[height - 1]?.includes("jump to bottom"), after.join("\n"));
+		} finally {
+			host.dispose();
+		}
+	});
 });

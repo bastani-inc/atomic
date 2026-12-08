@@ -267,6 +267,13 @@ export interface ExpandRevealInput {
 	readonly beforeBodyRows: number;
 	readonly growth: number;
 	readonly wasFollowingEnd: boolean;
+	/**
+	 * True for viewports where the pinned prompt and jump indicator consume viewport rows (shrinking painted content
+	 * rows) rather than overlaying the first and last stack rows.
+	 */
+	readonly insetOverlays?: boolean;
+	/** Actual painted content row count for `insetOverlays` viewports when already scrolled up. */
+	readonly contentRows?: number;
 }
 
 export type ExpandRevealAction =
@@ -278,24 +285,42 @@ export type ExpandRevealAction =
 /**
  * Decide how a transcript viewport should adjust after clicking to expand a block or group.
  *
- * Mid-viewport headers (`rowsBelowAnchor >= 2`) stay directly under the pointer. When the clicked header sits on
- * the bottom two rows of the viewport, holding `scrollTop` would hide revealed rows off-screen and place the jump
- * indicator over the header: keep following the end when the expanded content fits, or scroll the header just below
- * any pinned prompt so both the toggle and revealed rows remain visible and clickable.
+ * Mid-viewport headers stay directly under the pointer. When the clicked header sits at the bottom edge of the
+ * unobstructed content region, holding `scrollTop` would hide revealed rows off-screen or place the jump indicator
+ * over the header: keep following the end when the expanded content fits, or scroll the header up so both the toggle
+ * and revealed rows remain visible and clickable.
  */
 export function computeExpandRevealAction(input: ExpandRevealInput): ExpandRevealAction {
-	const { viewportHeight, scrollTop, anchorRow, beforeBodyRows, growth, wasFollowingEnd } = input;
+	const {
+		viewportHeight,
+		scrollTop,
+		anchorRow,
+		beforeBodyRows,
+		growth,
+		wasFollowingEnd,
+		insetOverlays = false,
+		contentRows,
+	} = input;
 	if (viewportHeight <= 0) {
 		return wasFollowingEnd ? { kind: "hold", targetTop: scrollTop } : { kind: "none" };
 	}
-	const rowsBelowAnchor = scrollTop + viewportHeight - 1 - anchorRow;
-	if (rowsBelowAnchor >= 2) {
+	const indicatorRows = viewportHeight > 1 ? 1 : 0;
+	const scrolledInsetContent = Math.max(1, viewportHeight - indicatorRows - (viewportHeight > 3 ? 1 : 0));
+	const heldInsetContent = Math.max(
+		1,
+		viewportHeight - indicatorRows - (scrollTop > 0 && viewportHeight - indicatorRows > 2 ? 1 : 0),
+	);
+	const rowsBelowIfHeld = insetOverlays
+		? (wasFollowingEnd ? scrollTop + heldInsetContent - 1 : scrollTop + (contentRows ?? scrolledInsetContent) - 1) -
+			anchorRow
+		: scrollTop + viewportHeight - 2 - anchorRow;
+	if (rowsBelowIfHeld >= 1) {
 		return wasFollowingEnd ? { kind: "hold", targetTop: scrollTop } : { kind: "none" };
 	}
-	const topReserve = viewportHeight >= 4 ? 1 : 0;
+	const topReserve = insetOverlays ? 0 : viewportHeight >= 4 ? 1 : 0;
 	const safeGrowth = Math.max(0, growth);
 	if (wasFollowingEnd) {
-		if (rowsBelowAnchor + 1 + safeGrowth <= viewportHeight) return { kind: "follow-end" };
+		if (scrollTop + viewportHeight - anchorRow + safeGrowth <= viewportHeight) return { kind: "follow-end" };
 		return {
 			kind: "scroll",
 			targetTop: Math.max(scrollTop, anchorRow - topReserve),
@@ -303,7 +328,8 @@ export function computeExpandRevealAction(input: ExpandRevealInput): ExpandRevea
 		};
 	}
 	const revealedEnd = anchorRow + Math.max(1, beforeBodyRows) + safeGrowth;
-	const targetTop = Math.max(scrollTop, Math.min(revealedEnd - (viewportHeight - 1), anchorRow - topReserve));
+	const visibleSpan = insetOverlays ? scrolledInsetContent : viewportHeight - 1;
+	const targetTop = Math.max(scrollTop, Math.min(revealedEnd - visibleSpan, anchorRow - topReserve));
 	return targetTop > scrollTop ? { kind: "scroll", targetTop, disableFollow: false } : { kind: "none" };
 }
 
