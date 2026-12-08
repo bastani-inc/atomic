@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -17,6 +18,7 @@ import { createMessageReader, writeMessage } from "../../packages/intercom/broke
 import {
 	getBrokerAwayAsksPath,
 	getBrokerDeliveredMessagesKeyPath,
+	getBrokerDeliveredMessagesPath,
 	getBrokerSocketPath,
 } from "../../packages/intercom/broker/paths.js";
 import { getJitiCliPath } from "../../packages/intercom/broker/spawn.js";
@@ -329,55 +331,89 @@ test(
 	SCENARIO_TIMEOUT_MS,
 );
 
+/**
+ * Waits until the broker has finished handing on its start lock in the background so staging/trash renames inside
+ * `agentDir/intercom` do not race directory removal.
+ */
+async function startLockHandedOn(agentDir: string): Promise<void> {
+	const directory = join(agentDir, "intercom");
+	await vi.waitFor(
+		() => {
+			const names = readdirSync(directory);
+			assert.ok(
+				!names.some((name) => /^broker\.sock\.replace\.lock\.(staging|trash)-/.test(name)),
+				"still handing on",
+			);
+			const generations = names.filter((name) => /^broker\.sock\.replace\.lock\.gen\d+$/.test(name));
+			assert.equal(generations.length, 1, "the start lock is not handed on yet");
+			const [generation] = generations;
+			assert.ok(generation !== undefined);
+			assert.equal(readFileSync(join(directory, generation, "owner"), "utf8"), "released\n", "not released yet");
+		},
+		{ timeout: BROKER_WAIT_MS, interval: 20 },
+	);
+}
+
 test(
 	"a broker whose Intercom directory is removed and made again while the first registration's files are made ready writes nothing into the new one",
 	async ({ skip }) => {
 		// An agent directory whose path is too long for a Unix socket in it: the broker's socket is elsewhere (as a Windows
 		// pipe always is), so the broker still serves once its Intercom directory is gone.
 		const { root, agentDir, socketPath } = await startBroker({}, `agent-${"d".repeat(96)}`);
+		await startLockHandedOn(agentDir);
 		const first = await connected(socketPath);
 		const firstFrames = frames(first);
-		const now = Date.now();
-		writeMessage(first, {
-			type: "register",
-			session: {
-				name: "first",
-				cwd: root,
-				model: "test/model",
-				pid: process.pid,
-				startedAt: now,
-				lastActivity: now,
-			},
-		});
-		// The broker took the registration up and began making the files ready: it makes the delivery-record key first, on
-		// its own thread, before the thread that writes the files starts.
-		await vi.waitFor(() => assert.ok(existsSync(getBrokerDeliveredMessagesKeyPath(agentDir))), {
-			timeout: BROKER_WAIT_MS,
-			interval: 5,
-		});
-		// While the files are made ready, the directory goes, and a later broker makes it again under the same path.
-		const directory = join(agentDir, "intercom");
 		try {
-			// Tried again for about a second on every platform; only Windows needs it, as it refuses to remove a file a process
-			// holds open, or a folder a file was just made in, until the thread making the files lets go of each one.
-			rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
-		} catch (error) {
-			const code = (error as NodeJS.ErrnoException).code;
-			if (process.platform !== "win32" || (code !== "EPERM" && code !== "EBUSY" && code !== "ENOTEMPTY"))
-				throw error;
-			// A file in it stayed open throughout (the broker's thread, or another process such as a scanner): on Windows the
-			// directory cannot go, so there is no new directory to check.
-			first.destroy();
-			skip(`Windows kept the directory: ${code}`);
-		}
-		mkdirSync(directory);
+			const now = Date.now();
+			writeMessage(first, {
+				type: "register",
+				session: {
+					name: "first",
+					cwd: root,
+					model: "test/model",
+					pid: process.pid,
+					startedAt: now,
+					lastActivity: now,
+				},
+			});
+			// The broker took the registration up and finished creating the delivery-record authority files on its own thread
+			// (removing the `.creating` marker) before launching the worker threads that prepare the SQLite files.
+			const keyPath = getBrokerDeliveredMessagesKeyPath(agentDir);
+			const storagePath = getBrokerDeliveredMessagesPath(agentDir);
+			const creatingPath = `${storagePath}.creating`;
+			await vi.waitFor(
+				() => {
+					assert.ok(existsSync(keyPath), "delivery-record key exists");
+					assert.ok(existsSync(storagePath), "delivery-record file exists");
+					assert.equal(existsSync(creatingPath), false, "authority creation finished");
+				},
+				{ timeout: BROKER_WAIT_MS, interval: 5 },
+			);
+			// While the files are made ready, the directory goes, and a later broker makes it again under the same path.
+			const directory = join(agentDir, "intercom");
+			try {
+				// Use async rm (Node's synchronous binding.rmSync can return without removing the directory if an entry
+				// vanishes mid-walk) with retries for Windows transient locks while the preparation threads let go.
+				await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+			} catch (error) {
+				const code = (error as NodeJS.ErrnoException).code;
+				if (process.platform !== "win32" || (code !== "EPERM" && code !== "EBUSY" && code !== "ENOTEMPTY"))
+					throw error;
+				// A file in it stayed open throughout (the broker's thread, or another process such as a scanner): on Windows the
+				// directory cannot go, so there is no new directory to check.
+				skip(`Windows kept the directory: ${code}`);
+			}
+			assert.equal(existsSync(directory), false, "the Intercom directory was removed");
+			mkdirSync(directory);
 
-		await vi.waitFor(() => assert.ok(firstFrames.received.some((frame) => frame.type === "registered")), {
-			timeout: BROKER_WAIT_MS,
-			interval: 20,
-		});
-		assert.deepEqual(readdirSync(directory), [], "the broker wrote into a directory it did not create");
-		first.destroy();
+			await vi.waitFor(() => assert.ok(firstFrames.received.some((frame) => frame.type === "registered")), {
+				timeout: BROKER_WAIT_MS,
+				interval: 20,
+			});
+			assert.deepEqual(readdirSync(directory), [], "the broker wrote into a directory it did not create");
+		} finally {
+			first.destroy();
+		}
 	},
 	SCENARIO_TIMEOUT_MS,
 );
