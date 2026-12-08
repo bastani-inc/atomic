@@ -112,6 +112,7 @@ import { createSessionId } from "./session-manager-validation.ts";
 import { prepareSessionOpenMarkers } from "./session-open-markers.js";
 import { registerStartupRollback, rollbackStartup } from "./session-startup-rollback.ts";
 import { resolveSessionStore } from "./session-storage.js";
+import { sessionStoreBinding, sessionStoreMove } from "./session-store-binding.ts";
 import { SettingsManager } from "./settings-manager.ts";
 import { applyToolModifiers, getToolListError, isToolModifier } from "./settings-merge.js";
 import { ownedSettingsManagers } from "./settings-write-ownership.ts";
@@ -455,6 +456,10 @@ async function constructAgentSession(
 	}
 	const sessionMemoryLookup = prepareSessionMemoryGuideline();
 	setUsageObservationStore(modelRuntime, usageObservationStore(sessionManager.getSessionStore()));
+	sessionStoreBinding(sessionManager)?.watch((state) => {
+		if (state.status === "open")
+			setUsageObservationStore(modelRuntime, usageObservationStore(sessionManager.getSessionStore()));
+	});
 
 	if (workspace !== undefined && persistInitialState) await recordSessionWorkspace(sessionManager, workspace);
 
@@ -759,6 +764,9 @@ async function constructAgentSession(
 		first?: OpeningRequest,
 		receiveWire?: (wire: ForkReplayWire) => void,
 	) => {
+		// A turn's tools read and write the store this session is still moving to: the request waits for that move.
+		const moving = sessionStoreMove(sessionManager);
+		if (moving !== undefined) await moving;
 		const sourceMessages = lastConvertedLlmMessages;
 		const pair = first && physicalForkHeader(sessionManager) === first.header ? first.pair : undefined;
 		const hook: ForkReplayHook | undefined = pair ? {} : undefined;

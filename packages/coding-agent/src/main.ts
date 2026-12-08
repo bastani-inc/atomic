@@ -70,6 +70,7 @@ import {
 	projectSettingsChooseSessionStorage,
 	takeEngineSessionStorageArg,
 } from "./core/session-storage.js";
+import { sessionStoreBinding } from "./core/session-store-binding.ts";
 import { deduplicateDiagnostics } from "./core/settings-diagnostics.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
 import { setCliSnapshotFlags } from "./core/snapshots/index.js";
@@ -1466,6 +1467,7 @@ export async function main(argv: string[], options?: MainOptions) {
 			hostClaimPid:
 				engineEnv.child === "1" && engineEnv.hostPid !== undefined ? Number(engineEnv.hostPid) : undefined,
 			progress: startupProgress,
+			storeOpensLater: appMode === "interactive" && engineEnv.child !== "1",
 		});
 		stopAnnouncingWaits?.();
 		if (opened === "cancelled") {
@@ -1592,6 +1594,8 @@ export async function main(argv: string[], options?: MainOptions) {
 		await startupClaim?.releaseClaim();
 	}
 	markLifecycleTiming("runtime-created");
+	// A new session's store opened alongside startup; it can take the session now that startup's own writes are done.
+	sessionStoreBinding(sessionManager)?.allowMove();
 	// The session's database is open by now; a connection thread started for it that nothing took is not needed.
 	ThreadConnection.releaseSpare();
 	startupRuntime = runtime;
