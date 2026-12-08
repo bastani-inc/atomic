@@ -192,19 +192,30 @@ const CODING_AGENT = SHARDED_SUITES[2]!;
  */
 const SHARD_COUNTS = [2, 3, 9, 12];
 
-async function suiteSpecifications(suite: ShardedSuite, shard: string) {
-	const vitest = await createVitest("test", {
-		watch: false,
-		run: true,
-		...(suite.root === undefined ? {} : { root: join(repository, suite.root) }),
-		...(suite.projects === undefined ? {} : { project: [...suite.projects] }),
-		shard,
-	});
+async function suiteSpecifications(
+	suite: ShardedSuite,
+	shard: string,
+	options: { readonly skipReleaseGates?: boolean } = {},
+) {
+	const previousSkipReleaseGates = process.env.ATOMIC_TEST_SKIP_RELEASE_GATES;
+	if (options.skipReleaseGates) process.env.ATOMIC_TEST_SKIP_RELEASE_GATES = "1";
+	else delete process.env.ATOMIC_TEST_SKIP_RELEASE_GATES;
+	let vitest: Awaited<ReturnType<typeof createVitest>> | undefined;
 	try {
+		vitest = await createVitest("test", {
+			watch: false,
+			run: true,
+			...(suite.root === undefined ? {} : { root: join(repository, suite.root) }),
+			...(suite.projects === undefined ? {} : { project: [...suite.projects] }),
+			shard,
+		});
 		return { vitest, specifications: await vitest.globTestSpecifications() };
 	} catch (error) {
-		await vitest.close();
+		await vitest?.close();
 		throw error;
+	} finally {
+		if (previousSkipReleaseGates === undefined) delete process.env.ATOMIC_TEST_SKIP_RELEASE_GATES;
+		else process.env.ATOMIC_TEST_SKIP_RELEASE_GATES = previousSkipReleaseGates;
 	}
 }
 
@@ -323,6 +334,43 @@ test(
 		} finally {
 			await vitest.close();
 		}
+	},
+	REAL_VITEST_TIMEOUT_MS,
+);
+
+test(
+	"when release gates are skipped on a pull request, the remaining integration files still run in exactly one shard",
+	async () => {
+		const count = 3;
+		const shards: string[][] = [];
+		let all: string[] = [];
+		for (let index = 1; index <= count; index++) {
+			const { vitest, specifications } = await suiteSpecifications(INTEGRATION, `${index}/${count}`, {
+				skipReleaseGates: true,
+			});
+			try {
+				const sequencer = new vitest.config.sequence.sequencer(vitest);
+				all = specifications.map((specification) => specification.moduleId).sort();
+				shards.push((await sequencer.shard([...specifications])).map((specification) => specification.moduleId));
+			} finally {
+				await vitest.close();
+			}
+		}
+		assert.ok(all.length > count, "the integration suite globbed no files with release gates skipped");
+		assert.equal(
+			all.some((file) => file.endsWith("in-place-update-e2e.test.ts")),
+			false,
+			"release-gate packing files are excluded when ATOMIC_TEST_SKIP_RELEASE_GATES=1",
+		);
+		assert.ok(
+			all.some((file) => file.endsWith("interactive-event-loop-guard.test.ts")),
+			"the interactive event-loop guard stays sharded",
+		);
+		assert.ok(
+			shards.every((shard) => shard.length > 0),
+			`a shard of ${count} has no files`,
+		);
+		assert.deepEqual(shards.flat().sort(), all, "every remaining integration file ran in exactly one shard");
 	},
 	REAL_VITEST_TIMEOUT_MS,
 );
