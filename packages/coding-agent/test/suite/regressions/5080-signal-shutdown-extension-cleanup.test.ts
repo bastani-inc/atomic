@@ -287,7 +287,8 @@ test("unrelated uncaught EIO and ENOTTY restore the terminal and report a crash 
 				const handler = process.listeners("uncaughtException")[0] as (error: Error) => void;
 				assert.throws(() => handler(error), /exit 1$/);
 				assert.equal(stop.mock.calls.length, 1);
-				assert.ok(report.mock.calls.some(([value]) => value === error));
+				// Printed redacted, as text (#8016).
+				assert.ok(report.mock.calls.some(([value]) => String(value).includes(error.message)));
 				assert.ok(report.mock.calls.some(([value]) => String(value).includes(hint)));
 			}
 		}
