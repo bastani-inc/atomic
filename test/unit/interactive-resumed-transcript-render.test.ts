@@ -1066,6 +1066,39 @@ function mouse(terminal: RecordingTerminal, kind: "press" | "drag" | "release", 
 	terminal.input(`\x1b[<${button};${column + 1};${row + 1}${kind === "release" ? "m" : "M"}`);
 }
 
+test("a copy that starts inside a saved group leaves the chat's rows of that group in their group (#8017)", async () => {
+	const steps: Record<number, SavedStep> = {
+		30: { call: { id: "call-a", name: "read", args: { path: "a.txt" } } },
+		31: { result: { id: "call-a", name: "read", text: "a body" } },
+		32: { call: { id: "call-b", name: "read", args: { path: "b.txt" } } },
+		33: { result: { id: "call-b", name: "read", text: "b body" } },
+	};
+	const { mode, tui, transcript, terminal } = await openResumedSession(0);
+	const copies = recordCopies(tui);
+	await appendSavedHistory(mode.sessionManager, 60, steps);
+	mode.renderInitialMessages();
+	// Expanded, each call of the group is drawn on its own, so a selection can start at the second.
+	mode.toggleToolOutputExpansion();
+	transcript.scrollToStart();
+	let screen = await settle(tui, (lines) => lines.some((line) => line.includes("P-001")));
+	for (let i = 0; i < 200 && !screen.slice(0, ROWS - 6).some((line) => line.includes("Read(b.txt)")); i++) {
+		transcript.scrollBy(1);
+		screen = await settle(tui, () => true);
+	}
+	mouse(terminal, "press", 3, rowOf(screen, "Read(b.txt)"));
+	const end = rowOf(screen, "P-034");
+	mouse(terminal, "drag", 30, end);
+	mouse(terminal, "release", 30, end);
+	for (let i = 0; i < 400 && copies.length === 0; i++) await nextTurn();
+	assert.equal(copies.length, 1, "the release did not copy");
+	tui.resetTextSelection();
+	mode.toggleToolOutputExpansion();
+	tui.renderNow();
+	const held = stripTerminalSequences(mode.chatContainer.render(COLUMNS).join("\n"));
+	assert.equal(held.match(/Read 2 files/g)?.length, 1, held);
+	assert.doesNotMatch(held, /Read 1 file/, "the second call is still drawn in its group");
+});
+
 test("copies saved rows a jump released before they were ever selected, as when every page stayed mounted (#5593)", async () => {
 	const copy = async (jump: boolean) => {
 		// Two saved pages, so the newer one is read while scrolling down from the first.

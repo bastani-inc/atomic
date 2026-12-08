@@ -2060,8 +2060,11 @@ function savedChatComponents(
 			else addTranscriptStep(mode, step, false, true);
 			layout?.paint(step.kind === "cost" ? step : step.entry, scratch, index);
 			const drawn = scratch.children.slice(index);
+			// A copy draws its own rows into its own groups; a row it reuses keeps the place the chat gave it.
 			const row =
-				step.kind === "entry" && step.entry.kind === "tool" ? drawn.find(isGroupedToolComponent) : undefined;
+				step.kind === "entry" && step.entry.kind === "tool" && !(copy && kept)
+					? drawn.find(isGroupedToolComponent)
+					: undefined;
 			if (row && step.kind === "entry" && step.entry.kind === "tool")
 				grouping.tracker.bind(step.entry.toolCallId, groupedRowSink(row, step.entry), row);
 			if (key) {
