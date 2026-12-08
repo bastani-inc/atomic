@@ -194,7 +194,7 @@ Messages from one sender always arrive in order, whether delivered immediately, 
 
 Sending or asking a completed or failed subagent resumes it automatically. The call returns immediately with the message queued, the launching session resumes the subagent, and the subagent receives the message as its next prompt. Messages to a paused or quit subagent wait in a queue with no time limit until the launching session continues it.
 
-Queued messages survive broker restarts and deliver once in order. Delivery can become impossible. The subagent was cancelled, the launching session ended, or the launching session was not available for seven consecutive days. Then the sender gets one delivery failure. See [Messages that resume a finished subagent](/intercom/reference#messages-that-resume-a-finished-subagent).
+Queued messages survive broker restarts and deliver once in order. Delivery can become impossible. This occurs when the subagent was cancelled, the launching session ended, or the launching session was not available for seven consecutive days. Then the sender gets one delivery failure. See [Messages that resume a finished subagent](/intercom/reference#messages-that-resume-a-finished-subagent).
 
 A subagent whose run is ending refuses a message that arrives too late without interrupting its work. Refusals keep the reply thread. An `ask` gets a failed-ask message, or an inline error while it waits. A `send` delivers an **Intercom delivery failed** notice with a `Sent:` timestamp, and does not start a standalone turn.
 

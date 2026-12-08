@@ -683,7 +683,11 @@ Release and rehydration follow these rules:
   - Each `rehydrate()` loads the same context again. As a result, when you release and rehydrate a session many times, the JavaScript heap of the engine does not grow.
 
   One exception: shared `services` keep the first session that loaded their extensions. Create that session first and keep it open, as `runtime.session` is.
-- **In-memory store spilling:** A directly constructed `new MemorySessionStore()` keeps released session history in RAM. A memory store that you open through `resolveSessionStore(cwd, { agentDir, sessionStore: { kind: "memory" } })` enables disk spilling. It spills to private owner-only files (`0700`/`0600`) under `<agentDir>/released-history/`, with integrity checks. Missing or corrupt files cause `SessionSpillError`. See [Storage errors](/storage#storage-errors). Atomic removes spill files on exit, and on restart after crashes. Hosts that run in worker threads must close stores before `worker.terminate()`. Custom stores can implement `releaseSession(id)`, `readEntryRange(id, query)`, and `readForkWindow(id, entryId)`.
+- **In-memory store spilling:** A directly constructed `new MemorySessionStore()` keeps released session history in RAM. A memory store that you open through `resolveSessionStore(cwd, { agentDir, sessionStore: { kind: "memory" } })` enables disk spilling:
+  - It spills to private owner-only files (`0700`/`0600`) under `<agentDir>/released-history/`, with integrity checks. Missing or corrupt files cause `SessionSpillError`. See [Storage errors](/storage#storage-errors).
+  - Atomic removes spill files on exit, and on restart after crashes.
+
+  Hosts that run in worker threads must close stores before `worker.terminate()`. Custom stores can implement `releaseSession(id)`, `readEntryRange(id, query)`, and `readForkWindow(id, entryId)`.
 
 Release and wake errors throw `AgentRehydrateError` (guards `isAgentRehydrateError`, `isAgentReleaseConfigError`, `isRetryableAgentRehydrateError`; cross-process `serializeAgentRehydrateError` and `rehydrateAgentRehydrateError`). The following table lists every error code:
 

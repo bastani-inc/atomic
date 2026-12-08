@@ -77,7 +77,9 @@ RPC mode exchanges three kinds of JSON Lines frames over stdin and stdout:
 
 Every command accepts an optional `id` string for request correlation. When you include `id`, the matching response echoes the same `id`.
 
-A saved default `provider/model` can name a provider that is still not supported after startup. Then the process stays alive. `prompt` returns a correlated error with the configuration diagnostic before it emits an event. Non-prompt commands such as `get_available_models` keep working. To clear the error state, use a successful explicit `set_model`, or a `cycle_model` that changes to a different available model. An unchanged or `null` cycle does not clear it. Supported providers with an unknown model or missing credentials fall back automatically.
+A saved default `provider/model` can name a provider that is still not supported after startup. Then the process stays alive. `prompt` returns a correlated error with the configuration diagnostic before it emits an event. Non-prompt commands such as `get_available_models` keep working.
+
+To clear the error state, use a successful explicit `set_model`, or a `cycle_model` that changes to a different available model. An unchanged or `null` cycle does not clear it. Supported providers with an unknown model or missing credentials fall back automatically.
 
 On compacted or branched sessions, `get_entries` and `get_tree` return the loaded context window, while `get_fork_messages` still includes prompts from older branches using short picker labels. Use [`get_history_page`](/rpc/protocol#get_history_page) (following `nextCursor`) and [`get_history_chunk`](/rpc/protocol#get_history_chunk) to read older entries and oversized items.
 
@@ -137,7 +139,7 @@ The following RPC commands manage worktree snapshots for the active session:
 
 Atomic streams three snapshot events over stdout:
 
-- `snapshot_saved`. It can have an optional `notice`, one time for each session. Atomic adds the notice when free disk space decreases below `lowDiskSpace`, or when a save detached the worktree from below the shell that started Atomic.
+- `snapshot_saved`. It can have an optional `notice`. Atomic adds a notice one time for each session when free disk space decreases below `lowDiskSpace`. It also adds a notice each time a save detaches the worktree while the shell that started Atomic is in it. The save that ends the session does not add this notice.
 - `snapshot_save_failed`. Atomic emits it one time for each error code. It has an optional `notice`, and `report.error` with `code`, `message`, `retryable`, and an optional `conflict`.
 - `snapshot_restored`. Atomic emits it one time for each session, after you subscribe. It has the open restore report, and an optional `notice`.
 
