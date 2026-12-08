@@ -96,6 +96,13 @@ Track test failures and edge cases in `issues.md`. Use a debugging subagent for 
   Put internal design, debugging, tests, and verification notes in repository docs or the PR. Put user-visible performance changes in the package changelog.
 - Apply the bundled [technical-documentation skill](packages/subagents/skills/technical-documentation/SKILL.md) (`skill://technical-documentation`, or `/skill:technical-documentation`) when writing, auditing, or revising user-facing documentation (hosted guides, READMEs, and examples).
   Follow Atomic's local conventions in this file and [`packages/coding-agent/docs/.agents/context/DESIGN.md`](packages/coding-agent/docs/.agents/context/DESIGN.md) first, then the skill's structure, voice, procedure, and verification rules.
+- Write user-facing docs in Simplified Technical English (ASD-STE100) and follow the technical-documentation skill. When the two rules are different, use the stricter rule:
+  - Write a maximum of 20 words in a procedure sentence and 25 words in a descriptive sentence.
+  - Write one instruction in each sentence. Write each step as a command, for example "Run `atomic update`."
+  - Use the active voice. Put a condition before the instruction.
+  - Do not use phrasal verbs ("set up", "turn on") or contractions ("don't").
+  - Use one term for each concept, and use the same term in all the docs.
+  - Keep the exact words of UI text, error messages, commands, and code samples that you quote.
 - Link to [Orchestration](packages/coding-agent/docs/orchestration.md) for multi-step agent work.
   Link to [conversion to skills](packages/coding-agent/docs/orchestration/migrating-workflows.md) for old workflow files, not the retired TypeScript API.
 - Edit targeted Markdown fixes directly. For a broad refresh, use the [release-docs skill](.agents/skills/release-docs/SKILL.md) on a clean feature branch.

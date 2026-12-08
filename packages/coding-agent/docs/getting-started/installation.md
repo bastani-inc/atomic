@@ -4,19 +4,19 @@ sidebarTitle: "Install Atomic"
 description: "Install Atomic with the native installer, verify your setup, update or uninstall Atomic, and configure Git."
 ---
 
-This guide installs Atomic with the native installer, verifies that `atomic` runs from your terminal, and covers updates, Git setup, package-manager alternatives, and uninstallation. To connect a model provider after installing, see [Authenticate a provider](/getting-started/authentication).
+Use this guide to install Atomic with the native installer and to make sure that `atomic` runs from your terminal. The guide also tells you how to update Atomic, configure Git, use a package manager, and uninstall Atomic. To connect a model provider after the install, see [Authenticate a provider](/getting-started/authentication).
 
 ## Before you begin
 
-Confirm the following prerequisites before installing Atomic:
+Make sure that you have these prerequisites:
 
-- **macOS, Linux, or Windows Subsystem for Linux (WSL):** `curl` and `tar` available in your shell.
+- **macOS, Linux, or Windows Subsystem for Linux (WSL):** `curl` and `tar` in your shell.
 - **Windows:** PowerShell.
-- **Git (recommended):** Git 2.30.0 or newer is required for worktrees, Git packages, and the branch indicator. If your machine lacks a recent Git, Atomic downloads a verified portable copy automatically.
+- **Git (recommended):** Worktrees, Git packages, and the branch indicator need Git 2.30.0 or newer. If your machine does not have a recent Git, Atomic automatically downloads a verified portable copy.
 
 ## Install with the native installer {#release-archive}
 
-Open a terminal and run the command for your operating system. If you use WSL, run the macOS, Linux, and WSL command inside your WSL terminal:
+Open a terminal and run the command for your operating system. If you use WSL, run the macOS, Linux, and WSL command in your WSL terminal:
 
 <Tabs>
   <Tab title="macOS, Linux, WSL">
@@ -35,32 +35,32 @@ Open a terminal and run the command for your operating system. If you use WSL, r
   </Tab>
 </Tabs>
 
-The installer downloads the matching GitHub release archive, verifies its SHA-256 checksum, and installs it into a versioned directory. Keep the installed directory intact.
+The installer downloads the correct GitHub release archive and verifies its SHA-256 checksum. Then it installs the archive into a directory for that version. Do not change the files in the installed directory.
 
-The following table shows the default locations and `PATH` behavior per platform:
+The following table shows the default locations and the `PATH` behavior for each platform:
 
 | Platform | Default install directory | Default launcher | `PATH` behavior |
 | --- | --- | --- | --- |
-| macOS / Linux / WSL | `~/.local/share/atomic` | `~/.local/bin/atomic` | Never edits shell rc files; prints a copy-paste `export PATH=...` (or `fish_add_path`) command if missing. |
-| Windows | `%LOCALAPPDATA%\atomic` | `ATOMIC_INSTALL_DIR\bin\atomic.cmd` (default `%LOCALAPPDATA%\atomic\bin\atomic.cmd`) | Adds the bin directory to User `PATH` if missing and prompts you to open a new terminal. |
+| macOS, Linux, and WSL | `~/.local/share/atomic` | `~/.local/bin/atomic` | Does not edit shell rc files. If the launcher directory is not on `PATH`, shows an `export PATH=...` command (or a `fish_add_path` command) for you to copy. |
+| Windows | `%LOCALAPPDATA%\atomic` | `ATOMIC_INSTALL_DIR\bin\atomic.cmd` (default `%LOCALAPPDATA%\atomic\bin\atomic.cmd`) | If the bin directory is not on the user `PATH`, adds it and tells you to open a new terminal. |
 
-After the installer finishes, [verify the install](#verify-the-install).
+After the installer completes, [verify the install](#verify-the-install).
 
 <Accordion title="Installer options, version pinning, and forced reinstalls">
 
-Customize the native installer with CLI flags or environment variables:
+To change how the native installer works, use these CLI flags or environment variables:
 
 | Option or variable | Behavior |
 | --- | --- |
-| `ATOMIC_VERSION`, `--ref RELEASE_TAG`, `-r RELEASE_TAG`, `--ref=RELEASE_TAG` (Unix), `-Ref RELEASE_TAG` (Windows) | Pin an exact release tag (`MAJOR.MINOR.PATCH` or `MAJOR.MINOR.PATCH-alpha.REVISION`). CLI flags override `ATOMIC_VERSION`; if GitHub returns a different tag, the installer stops before downloading. |
-| `ATOMIC_INSTALL_DIR` | Override the install root (default `~/.local/share/atomic` on macOS and Linux, `%LOCALAPPDATA%\atomic` on Windows). Relative paths resolve from the starting directory and can't equal or sit inside the launcher path. |
-| `ATOMIC_BIN_DIR` | Override the launcher directory. Defaults to `~/.local/bin` on macOS and Linux (unchanged if `ATOMIC_INSTALL_DIR` changes) and `ATOMIC_INSTALL_DIR\bin` on Windows. Can't sit inside `current` or `versions`. Paths containing `:` (Unix) or `;` (Windows) can't be added as one `PATH` entry, so the installer prints direct-run instructions instead. |
-| `ATOMIC_FORCE_INSTALL=1`, `--force` (Unix), `-Force` (Windows) | Reinstall even when the target version is already installed and healthy. Only exact `"1"` enables `ATOMIC_FORCE_INSTALL` (`true` and `yes` don't). |
-| `GITHUB_TOKEN`, `GH_TOKEN` | Optional token for authenticated GitHub API fallback if rate-limited (`GITHUB_TOKEN` wins over `GH_TOKEN`). `curl` and GNU `wget` pass the token through a protected temporary file rather than process arguments; BusyBox `wget` works without a token or when redirects bypass the API. |
-| `NO_COLOR` | Any value (including an empty string) switches output to plain text without color or progress bars. Plain mode also activates when stdout isn't a TTY, `CI` is set, or Unix `TERM` is unset or `dumb`. |
-| `ATOMIC_INSTALL_LOCK_TIMEOUT` | Seconds a concurrent installer waits for another install into the same directory before failing (default `1800`, 30 minutes). |
+| `ATOMIC_VERSION`, `--ref RELEASE_TAG`, `-r RELEASE_TAG`, `--ref=RELEASE_TAG` (Unix), `-Ref RELEASE_TAG` (Windows) | Pins an exact release tag (`MAJOR.MINOR.PATCH` or `MAJOR.MINOR.PATCH-alpha.REVISION`). The CLI flags override `ATOMIC_VERSION`. If GitHub returns a different tag, the installer stops before the download. |
+| `ATOMIC_INSTALL_DIR` | Overrides the install root. The default is `~/.local/share/atomic` on macOS and Linux, and `%LOCALAPPDATA%\atomic` on Windows. A relative path starts from the current directory. The install root cannot be the launcher path or be in the launcher path. |
+| `ATOMIC_BIN_DIR` | Overrides the launcher directory. The default is `~/.local/bin` on macOS and Linux, and `ATOMIC_INSTALL_DIR\bin` on Windows. On macOS and Linux, a change to `ATOMIC_INSTALL_DIR` does not change this default. The launcher directory cannot be in `current` or `versions`. The installer cannot add a path that contains `:` (Unix) or `;` (Windows) as one `PATH` entry. For such a path, it shows how to run the launcher directly. |
+| `ATOMIC_FORCE_INSTALL=1`, `--force` (Unix), `-Force` (Windows) | Installs again, also when the target version is installed and healthy. Only the exact value `"1"` enables `ATOMIC_FORCE_INSTALL`. The values `true` and `yes` do not enable it. |
+| `GITHUB_TOKEN`, `GH_TOKEN` | An optional token. The installer uses it for the authenticated GitHub API fallback when GitHub limits the request rate. If you set both, `GITHUB_TOKEN` has priority. `curl` and GNU `wget` read the token from a protected temporary file, not from process arguments. BusyBox `wget` works without a token, or when redirects do not use the API. |
+| `NO_COLOR` | Any value, also an empty string, makes the output plain text with no colors or progress bars. Plain mode also starts when stdout is not a TTY, when `CI` is set, or when the Unix `TERM` is unset or `dumb`. |
+| `ATOMIC_INSTALL_LOCK_TIMEOUT` | The number of seconds that an installer waits for a different install into the same directory. After this time, the installer fails. The default is `1800` (30 minutes). |
 
-To pin an exact release version, run:
+To pin an exact release version, run this command:
 
 <Tabs>
   <Tab title="macOS, Linux, WSL">
@@ -79,7 +79,7 @@ To pin an exact release version, run:
   </Tab>
 </Tabs>
 
-To force a reinstall, run:
+To install the same version again, run this command:
 
 <Tabs>
   <Tab title="macOS, Linux, WSL">
@@ -89,7 +89,7 @@ To force a reinstall, run:
       | sh -s -- --force
     ```
 
-    Or set `ATOMIC_FORCE_INSTALL=1`:
+    You can also set `ATOMIC_FORCE_INSTALL=1`:
 
     ```bash
     curl -fsSL \
@@ -104,7 +104,7 @@ To force a reinstall, run:
     ))) -Force
     ```
 
-    Or set `ATOMIC_FORCE_INSTALL=1`:
+    You can also set `ATOMIC_FORCE_INSTALL=1`:
 
     ```powershell
     $env:ATOMIC_FORCE_INSTALL = "1"
@@ -115,52 +115,54 @@ To force a reinstall, run:
   </Tab>
 </Tabs>
 
-**Reruns and safe switches:** If the target version is already installed and healthy, the installer skips downloading, prints the install path and `PATH` guidance, and exits `0`. Pinned reruns make no network request; unpinned reruns check for the latest tag. If any required file is missing or damaged, the installer runs a repair install while keeping the previous version usable until the final switch.
+**Runs after the first install:** If the target version is installed and healthy, the installer does not download it again. It shows the install path and the `PATH` guidance, and exits with `0`. A pinned run does not send a network request. An unpinned run checks for the latest tag. If a necessary file is missing or damaged, the installer repairs the install. The previous version stays usable until the final switch.
 
 </Accordion>
 
 ### Verify the install
 
-Open a new terminal and run:
+Open a new terminal and run this command:
 
 ```bash
 atomic --version
 ```
 
-Confirm that it prints the installed version number. If your shell can't find `atomic`, run the `PATH` command printed by the installer and open a new terminal.
+Make sure that the command shows the installed version number. If your shell cannot find `atomic`, run the `PATH` command that the installer showed. Then open a new terminal.
 
 <Tip>
-**Linux and SSH clipboard support:** To copy text with `/copy` or fullscreen selection on Linux, install `wl-clipboard` (Wayland) or `xclip` / `xsel` (X11). Over SSH or headless Linux, Atomic forwards clipboard writes automatically using OSC 52. See [Clipboard and OSC 52](/terminal-setup#clipboard-and-osc-52).
+**Clipboard on Linux and over SSH:** On Linux, `/copy` and text selection in fullscreen mode need a clipboard tool. Install `wl-clipboard` (Wayland), or `xclip` or `xsel` (X11). Over SSH or on headless Linux, Atomic sends clipboard writes automatically through OSC 52. For more information, see [Clipboard and OSC 52](/terminal-setup#clipboard-and-osc-52).
 </Tip>
 
 ### Update a native install {#update-a-release-archive-install}
 
-To update a native install to the latest stable release and confirm the new version, run:
+To update a native install to the latest stable release, run these commands. The second command shows the new version:
 
 ```bash
 atomic update
 atomic --version
 ```
 
-A successful update prints a line like `Updated atomic from 0.10.19-alpha.1 to 0.10.19`. The second command shows the version new sessions use. Already-open sessions stay on the previous version; to reopen your latest project session on the new version, exit Atomic and run `atomic --continue`.
+A successful update shows a line such as `Updated atomic from 0.10.19-alpha.1 to 0.10.19`. The version that `atomic --version` shows is the version that new sessions use. Sessions that are open stay on the previous version. To open your latest project session on the new version, exit Atomic and run `atomic --continue`.
 
-The following commands handle common update tasks:
+Use these commands for frequent update tasks:
 
 | Goal | Command |
 | --- | --- |
 | Update Atomic and all installed packages | `atomic update --all` |
-| Include prereleases (previews of upcoming stable releases) | `atomic update --prerelease` |
-| Install a specific release | `atomic update --version RELEASE_TAG` (replace `RELEASE_TAG` with a [published version](https://github.com/bastani-inc/atomic/releases) that has an archive for your platform, without a `v` prefix, for example `0.10.19-alpha.1`) |
+| Include prereleases (previews of the next stable releases) | `atomic update --prerelease` |
+| Install a specific release | `atomic update --version RELEASE_TAG` |
 
-Running `atomic update` without `--version` never downgrades a prerelease to an older stable release. To switch back, pass `--version` explicitly (for example `atomic update --version 0.10.18`). The oldest supported archive is `0.8.30-alpha.1`, or `0.9.11-alpha.11` on Alpine and other musl-based Linux distributions.
+Replace `RELEASE_TAG` with a [published version](https://github.com/bastani-inc/atomic/releases) that has an archive for your platform. Do not use a `v` prefix, for example `0.10.19-alpha.1`.
+
+If you do not give `--version`, `atomic update` does not change a prerelease to an older stable release. To return to an older version, give `--version`, for example `atomic update --version 0.10.18`. The oldest archive that you can install is `0.8.30-alpha.1`. On Alpine and other musl-based Linux distributions, the oldest archive is `0.9.11-alpha.11`.
 
 ### Alpine and musl Linux archives {#alpine-and-musl-linux-archives}
 
-The shell installer detects Alpine (`/etc/alpine-release`) automatically and downloads `atomic-linux-x64-musl.tar.gz` or `atomic-linux-arm64-musl.tar.gz`. Keep the complete extracted archive intact—including its bundled `libgcc` and `libstdc++` libraries—so stock Alpine runs without extra C++ runtime packages.
+The shell installer finds Alpine automatically through `/etc/alpine-release`. On Alpine, it downloads `atomic-linux-x64-musl.tar.gz` or `atomic-linux-arm64-musl.tar.gz`. Keep all of the extracted archive, also its `libgcc` and `libstdc++` libraries. With these libraries, Atomic runs on a standard Alpine install with no extra C++ runtime packages.
 
 ## Switch to the native installer {#switch-to-the-native-installer}
 
-Installing with npm, pnpm, or Bun isn't recommended. If you installed Atomic through a package manager, move to the native installer:
+Use the native installer, not npm, pnpm, or Bun. If you installed Atomic through a package manager, do these steps to change to the native installer:
 
 <Steps>
   <Step title="Run the native installer">
@@ -184,7 +186,7 @@ Installing with npm, pnpm, or Bun isn't recommended. If you installed Atomic thr
     </Tabs>
   </Step>
   <Step title="Remove the old global package">
-    Uninstall the global package with the manager you originally used:
+    Uninstall the global package with the package manager that you used for the install:
 
     <Tabs>
       <Tab title="npm">
@@ -205,17 +207,22 @@ Installing with npm, pnpm, or Bun isn't recommended. If you installed Atomic thr
     </Tabs>
   </Step>
   <Step title="Verify the switch">
-    Open a new terminal and confirm that `atomic` resolves to the native launcher—`command -v atomic` on macOS, Linux, and WSL prints `~/.local/bin/atomic` by default, and `(Get-Command atomic).Source` in Windows PowerShell prints `%LOCALAPPDATA%\atomic\bin\atomic.cmd` by default (or the launcher inside your custom `ATOMIC_BIN_DIR` / `ATOMIC_INSTALL_DIR` override). Then run `atomic --version` and confirm that it prints the installed version number. Your settings and sessions in `~/.atomic/` stay in place.
+    Open a new terminal. Then make sure that `atomic` is the native launcher:
+
+    - On macOS, Linux, and WSL, run `command -v atomic`. By default, it shows `~/.local/bin/atomic`.
+    - In Windows PowerShell, run `(Get-Command atomic).Source`. By default, it shows `%LOCALAPPDATA%\atomic\bin\atomic.cmd`.
+
+    If you set `ATOMIC_BIN_DIR` or `ATOMIC_INSTALL_DIR`, the command shows the launcher in that directory. Then run `atomic --version` and make sure that it shows the installed version number. Your settings and sessions in `~/.atomic/` do not change.
   </Step>
 </Steps>
 
 ## Advanced installation options {#advanced-installation-options}
 
-Use these options if you need a package-manager installation or want to verify your Node.js runtime requirements.
+Use these options to install with a package manager. They also tell you which Node.js version Atomic needs.
 
 ### Package managers {#package-managers}
 
-You can install Atomic as a global package with npm, pnpm, or Bun, though the native installer is recommended for faster startup and self-updates:
+You can install Atomic as a global package with npm, pnpm, or Bun. The native installer is better, because Atomic starts faster and can update itself. To install with a package manager, run the command for your package manager:
 
 <Tabs>
   <Tab title="npm">
@@ -235,123 +242,131 @@ You can install Atomic as a global package with npm, pnpm, or Bun, though the na
   </Tab>
 </Tabs>
 
-Keep these package-manager requirements in mind:
+These requirements apply to package-manager installs:
 
-- To update a global package-manager install, rerun the same command with `@latest` appended to `@bastani/atomic`.
-- npm lifecycle scripts aren't required; you can pass `--ignore-scripts`.
-- Keep optional dependencies enabled so your package manager installs the native package for your platform (`@bastani/atomic-natives-PLATFORM`, for example `@bastani/atomic-natives-linux-x64-gnu`).
+- To update a global package-manager install, run the same command again with `@latest` after `@bastani/atomic`.
+- Atomic does not need the npm lifecycle scripts. You can add `--ignore-scripts`.
+- Keep optional dependencies enabled. Your package manager uses them to install the native package for your platform, `@bastani/atomic-natives-PLATFORM`. An example is `@bastani/atomic-natives-linux-x64-gnu`.
 
 ### Node.js version {#nodejs-version}
 
-Package-manager installs (including `bun add -g`) run on **Node.js 24.20.0 or newer** by default. To run a package-manager install on Bun instead, use `bun --bun` with **Bun 1.4.5 or newer**. Installing Bun on its own doesn't change which runtime `atomic` uses.
+By default, package-manager installs run on **Node.js 24.20.0 or newer**. This includes `bun add -g`. To run a package-manager install on Bun, use `bun --bun` with **Bun 1.4.5 or newer**. If you only install Bun, `atomic` continues to use Node.js.
 
 <Note>
-Node.js 24.20.0 fixes both an upstream SQLite WAL-reset bug that could corrupt Atomic's session database on releases earlier than 24.15.0 and an IPv6 TLS proxy bug affecting 24.17.0 through 24.19.0.
+Node.js 24.20.0 fixes two upstream bugs. A SQLite WAL-reset bug in releases before 24.15.0 could corrupt Atomic's session database. An IPv6 TLS proxy bug affected releases 24.17.0 through 24.19.0.
 </Note>
 
-To check your Node.js version, run:
+To check your Node.js version, run this command:
 
 ```bash
 node --version
 ```
 
-If it is older than `v24.20.0`, Atomic stops at startup. Install the latest Node.js 24 LTS release from [nodejs.org](https://nodejs.org/en/download) or a version manager (`nvm install 24`, `fnm install 24`, or `mise use -g node@24`), then rerun your package-manager install command.
+If the version is older than `v24.20.0`, Atomic stops at startup. Install the latest Node.js 24 LTS release from [nodejs.org](https://nodejs.org/en/download), or with a version manager: `nvm install 24`, `fnm install 24`, or `mise use -g node@24`. Then run your package-manager install command again.
 
 ### Package manager troubleshooting {#package-manager-troubleshooting}
 
-- **Missing optional native package:** Don't disable optional dependencies (`npm install --omit=optional`, `pnpm install --no-optional`, or `bun install --omit=optional`) in a project. Without your platform's native package, Atomic stops at startup and names the missing package. Reinstall without those flags. Global `npm install -g` still pulls transitive optional native packages even with `--omit=optional`.
-- **Older Linux lockfiles:** On Linux, `npm ci` from an older lockfile lacking C-library tags can install both glibc and musl native packages. Atomic loads the matching one automatically.
-- **Mismatched native module after an update:** Atomic refuses to start if its native module comes from a different release. If you updated Atomic while it was running, restart it; otherwise, reinstall. For native-binding diagnostics, see [Diagnostics and debugging](/development).
+- **The optional native package is missing:** In a project, do not disable optional dependencies with `npm install --omit=optional`, `pnpm install --no-optional`, or `bun install --omit=optional`. If the native package for your platform is missing, Atomic stops at startup and shows the name of the missing package. Install again without those flags. A global `npm install -g` still installs transitive optional native packages, also with `--omit=optional`.
+- **Older Linux lockfiles:** On Linux, `npm ci` with an older lockfile that has no C-library tags can install both the glibc and the musl native packages. Atomic automatically loads the correct one.
+- **The native module does not match after an update:** If the native module is from a different release, Atomic does not start. If you updated Atomic while it ran, restart it. If not, install it again. For diagnostics of the native binding, see [Diagnostics and debugging](/development).
 
 ## Runtime details
 
-Native installs bundle and run on Bun. Package-manager installs use [Node.js by default](#nodejs-version). Run `atomic storage status` to inspect your local session storage setup and SQLite version.
+Native installs include Bun and run on Bun. Package-manager installs use [Node.js by default](#nodejs-version). To see your local session storage configuration and the SQLite version, run `atomic storage status`.
 
 ## Configure Git {#git}
 
-Atomic requires **Git 2.30.0 or newer** for worktrees, Git packages, and the footer branch indicator. Atomic uses the first `git` found in an absolute `PATH` directory (never the working directory) when that binary is 2.30.0 or newer. Otherwise, Atomic downloads a SHA-256-verified portable Git into `~/.atomic/agent/bin/git/` automatically.
+Worktrees, Git packages, and the branch indicator in the footer need **Git 2.30.0 or newer**. Atomic uses the first `git` in an absolute `PATH` directory, if that `git` is 2.30.0 or newer. Atomic never uses a `git` from the working directory. If that `git` is missing or older than 2.30.0, Atomic automatically downloads a portable Git into `~/.atomic/agent/bin/git/`. Atomic verifies the SHA-256 checksum of the download.
 
-To inspect or control Git selection:
+To see or control which Git Atomic uses, do one of these steps:
 
-- Run `/tools` inside Atomic to see which Git binary is active and why.
-- Set `ATOMIC_OFFLINE=1` to disable automatic downloads (an already-cached portable Git still works).
+- To see which Git binary is active and why, run `/tools` in Atomic.
+- To stop automatic downloads, set `ATOMIC_OFFLINE=1`. A portable Git that Atomic downloaded before continues to work.
 
 <Accordion title="Install Git manually and platform notes">
 
-- **Version capabilities:** Git 2.33+ enables SDK workspace bindings and immediate error detection if creating a named subagent worktree is interrupted. Git 2.36+ supports restoring worktree snapshots whose paths contain line breaks.
-- **Portable Git platforms:** Portable Git is available for macOS (x64, arm64), Linux with glibc 2.34+ (x64, arm64, armv7), and Windows (x64, arm64, x86). Atomic downloads it at interactive startup or on the first Git package install or update, and updates it when a release pins a newer copy.
-- **Portable Git on `PATH`:** If no `git` is on `PATH`, the `bash` tool prepends portable Git so agents can run `git`. If an older system `git` is on `PATH`, your shell keeps it while Atomic uses portable Git internally. Close running Atomic sessions before deleting `~/.atomic/agent/bin/git/`.
-- **HTTPS certificates with portable Git:** Linux uses its bundled CA file (overridable with `GIT_SSL_CAINFO`, which wins over `http.sslCAInfo`) and requires system `libcurl` (for example `apt install libcurl4`) for HTTPS clones and fetches. macOS uses system trust, and Windows uses the Windows certificate store.
+- **Version capabilities:** Git 2.33 or newer enables SDK workspace bindings. It also lets Atomic find an error immediately if a named subagent worktree is interrupted during its creation. Git 2.36 or newer can restore worktree snapshots whose paths contain line breaks.
+- **Portable Git platforms:** Portable Git is available for macOS (x64, arm64), Linux with glibc 2.34 or newer (x64, arm64, armv7), and Windows (x64, arm64, x86). Atomic downloads it at interactive startup, or on the first install or update of a Git package. When a release pins a newer copy, Atomic updates it.
+- **Portable Git on `PATH`:** If no `git` is on `PATH`, the `bash` tool puts portable Git first on `PATH`. Then agents can run `git`. If an older system `git` is on `PATH`, your shell continues to use it, and Atomic uses portable Git internally. Before you delete `~/.atomic/agent/bin/git/`, close all Atomic sessions.
+- **HTTPS certificates with portable Git:** On Linux, portable Git uses its bundled CA file. You can override this file with `GIT_SSL_CAINFO`, which has priority over `http.sslCAInfo`. For HTTPS clones and fetches, Linux also needs the system `libcurl`, for example `apt install libcurl4`. macOS uses the system trust store. Windows uses the Windows certificate store.
 
-If no suitable Git is installed and portable download is unavailable, install Git for your system (run Linux package-manager commands as root):
+If no correct Git is installed and the portable download is not available, install Git for your system. On Linux, run the package-manager commands as root:
 
 | System | Install command |
 | --- | --- |
 | macOS | `xcode-select --install` |
 | Windows | `winget install --id Git.Git -e --source winget` |
-| Ubuntu 22.04+, Debian, and derivatives | `apt-get install git` |
-| Ubuntu earlier than 22.04 | `add-apt-repository ppa:git-core/ppa && apt update && apt install git` |
+| Ubuntu 22.04 or newer, Debian, and derivatives | `apt-get install git` |
+| Ubuntu before 22.04 | `add-apt-repository ppa:git-core/ppa && apt update && apt install git` |
 | Fedora, RHEL, Rocky, Alma, Oracle Linux | `dnf install git` |
-| Amazon Linux 2 / 2023 | `yum install git` / `dnf install git` |
+| Amazon Linux 2 or 2023 | `yum install git` (2) or `dnf install git` (2023) |
 | openSUSE, SLES | `zypper install git` |
 | Arch, Manjaro | `pacman -S git` |
 | Alpine and other musl distributions | `apk add git` |
 | Void, Gentoo, Mageia, NixOS | `xbps-install git`, `emerge --ask --verbose dev-vcs/git`, `urpmi git`, `nix-env -i git` |
 | FreeBSD, OpenBSD, illumos | `pkg install git`, `pkg_add git`, `pkg install developer/versioning/git` |
 
-See [git-scm.com/downloads](https://git-scm.com/downloads) for other systems.
+For other systems, see [git-scm.com/downloads](https://git-scm.com/downloads).
 
 </Accordion>
 
 ## Update while Intercom is running {#updating-while-intercom-is-running}
 
-[Intercom](/intercom) lets Atomic sessions exchange messages. Both the native installer and `atomic update` update Intercom too. If sessions are connected, the update leaves them running and the next session you start on the new version takes over.
+[Intercom](/intercom) lets Atomic sessions send messages to each other. The native installer and `atomic update` also update Intercom. If sessions are connected, the update does not stop them. The next session that you start on the new version takes control.
 
-If the update warns that it couldn't update Intercom, open a new terminal and run `atomic --version`. If it shows the new version, run:
+If the update shows a warning that it could not update Intercom, open a new terminal and run `atomic --version`. If the command shows the new version, run this command:
 
 ```bash
 atomic intercom upgrade
 ```
 
-Run `atomic intercom upgrade` after updating Atomic with a package manager too.
+After you update Atomic with a package manager, also run `atomic intercom upgrade`.
 
 <Accordion title="Upgrade on Windows from 0.10.4 or earlier">
 
-Intercom brokers from 0.10.4 and earlier locked files inside the npm installation folder, which can cause `npm install -g @bastani/atomic` to fail with `EBUSY` on Windows while an older broker runs. Close running Atomic sessions and wait 5 seconds (or run `atomic intercom restart`), then rerun `npm install -g @bastani/atomic`. From 0.10.5 onward, the broker runs outside the installation directory so npm upgrades and uninstalls succeed while sessions run.
+In 0.10.4 and earlier, the Intercom broker locked files in the npm installation folder. On Windows, `npm install -g @bastani/atomic` can then fail with `EBUSY` while an older broker runs. To correct this problem, do these steps:
+
+1. Close all Atomic sessions, and wait 5 seconds. You can also run `atomic intercom restart`.
+2. Run `npm install -g @bastani/atomic` again.
+
+From 0.10.5, the broker runs outside the installation directory. Thus npm upgrades and uninstalls succeed while sessions run.
 
 </Accordion>
 
 ## Troubleshoot installs and updates
 
-Check these fixes if an install or update fails:
+If an install or update fails, examine these causes and fixes:
 
-- **Download failed or checksum mismatch:** Atomic keeps your previous version when a download fails. Check your network connection and retry `atomic update`. If checksum verification fails repeatedly, report the error and the release version.
-- **Update can't confirm the new version:** Retry `atomic update`. If `atomic` no longer starts or fails again, rerun the [native installer](#release-archive).
-- **Install directory isn't writable:** Run `atomic update` as the operating-system account that owns the installation.
-- **Permission denied in `~/.atomic`:** If Atomic exits with "Atomic can't create", "can't open", or "can't write to" a path in `~/.atomic`, your account lacks write access (for example after running Atomic as root with `sudo -E` or `sudo env HOME=$HOME`).
-  - Run the command printed in the error (for example `chmod` or `sudo chown -R` on macOS and Linux, or `icacls` in PowerShell on Windows), then start Atomic again.
-  - Atomic doesn't print a command if `~/.atomic` is a symlink, the failing path follows a symlink outside `~/.atomic`, or another account owns your home folder; ask whoever manages that folder for access.
-  - On a read-only file system, set the environment variable named in the error to a folder on a writable file system.
-- **`atomic --version` still prints the old version after updating:** Check which binary your shell resolves (`command -v atomic` on macOS/Linux, or `Get-Command atomic` in PowerShell) and put the updated launcher directory earlier on `PATH`.
-- **Archive update unsupported:** If your current version doesn't support archive updates (including after downgrading to `0.10.18`) or you unpacked an archive manually, rerun the [native installer](#release-archive). If another package manager installed Atomic, update through that tool or [configure a custom update command](/reference/cli#custom-update-command).
+- **The download failed, or the checksum does not match:** When a download fails, Atomic keeps your previous version. Make sure that your network connection works, and run `atomic update` again. If the checksum verification fails again and again, report the error and the release version.
+- **The update cannot confirm the new version:** Run `atomic update` again. If `atomic` does not start or the update fails again, run the [native installer](#release-archive) again.
+- **You cannot write to the install directory:** Run `atomic update` as the operating-system account that owns the installation.
+- **Permission denied in `~/.atomic`:** Atomic can stop with "Atomic can't create", "can't open", or "can't write to" and a path in `~/.atomic`. This error means that your account cannot write to that path. A frequent cause is a run of Atomic as root with `sudo -E` or `sudo env HOME=$HOME`.
+  - Run the command that the error shows, then start Atomic again. On macOS and Linux, this command is `chmod` or `sudo chown -R`. On Windows, it is `icacls` in PowerShell.
+  - In some cases, Atomic does not show a command. Then ask the person who manages the folder for access. These cases are:
+    - `~/.atomic` is a symlink.
+    - The failed path follows a symlink outside `~/.atomic`.
+    - A different account owns your home folder.
+  - On a read-only file system, set the environment variable that the error names. Set it to a folder on a file system that you can write to.
+- **`atomic --version` still shows the old version after an update:** Find which binary your shell uses. On macOS and Linux, run `command -v atomic`. In PowerShell, run `Get-Command atomic`. Then put the updated launcher directory earlier on `PATH`.
+- **Archive updates are not supported:** This error occurs when your current version does not support archive updates, for example after a downgrade to `0.10.18`. It also occurs when you unpacked an archive manually. In these cases, run the [native installer](#release-archive) again. If a different package manager installed Atomic, update through that tool, or [configure a custom update command](/reference/cli#custom-update-command).
 
 ## Uninstall Atomic {#uninstall}
 
-Remove the Atomic launcher and installation directory for your setup:
+Remove the Atomic launcher and the installation directory for your installation type:
 
 <Tabs>
   <Tab title="Native: macOS, Linux, WSL">
-    Delete `~/.local/share/atomic` and `~/.local/bin/atomic` (or your custom `ATOMIC_INSTALL_DIR` and `ATOMIC_BIN_DIR` launcher).
+    Delete `~/.local/share/atomic` and `~/.local/bin/atomic`. If you set `ATOMIC_INSTALL_DIR` or `ATOMIC_BIN_DIR`, delete those locations.
   </Tab>
   <Tab title="Native: Windows">
-    Delete `%LOCALAPPDATA%\atomic` (or your custom `ATOMIC_INSTALL_DIR`). If you set `ATOMIC_BIN_DIR` to a separate folder, remove `atomic.cmd`, the `atomic-current` folder link, and any Atomic update links named like `.atomic-a1b2c3` from that folder. Remove the folder from your user `PATH` only if no other commands live there.
+    Delete `%LOCALAPPDATA%\atomic`, or your custom `ATOMIC_INSTALL_DIR`. If you set `ATOMIC_BIN_DIR` to a different folder, delete `atomic.cmd` and the `atomic-current` folder link from that folder. Also delete the Atomic update links with names such as `.atomic-a1b2c3`. Remove the folder from your user `PATH` only if the folder contains no other commands.
   </Tab>
   <Tab title="Package manager">
     Run the [uninstall command for your package manager](#switch-to-the-native-installer).
   </Tab>
 </Tabs>
 
-Uninstalling removes only the CLI. Your settings, credentials, and installed packages stay in `~/.atomic/agent/`, and your default SQLite sessions stay in `~/.atomic/workflows/journal.sqlite`, until you delete `~/.atomic/`.
+An uninstall removes only the CLI. Your settings, credentials, and installed packages stay in `~/.atomic/agent/`. Your default SQLite sessions stay in `~/.atomic/workflows/journal.sqlite`. These files stay until you delete `~/.atomic/`.
 
 ## Next steps
 
