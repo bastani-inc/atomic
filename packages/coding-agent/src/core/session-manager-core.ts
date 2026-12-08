@@ -369,13 +369,6 @@ const saveSessionNameIfChanged = Symbol.for("@bastani/atomic/session-manager/sav
  */
 const sessionChangeVersion = Symbol.for("@bastani/atomic/session-manager/change-version@1");
 
-/**
- * Read-only view of the session manager's active branch maintained by {@link SessionHistoryIndex}; see
- * `SessionManager[sessionActiveBranch]`. Not part of the SDK: internal readers that follow a growing branch look it up
- * by this global symbol's key instead of copying the branch array on every read.
- */
-const sessionActiveBranch = Symbol.for("@bastani/atomic/session-manager/active-branch@1");
-
 async function withPriorAnswer(store: SessionStore, resume: SelectedWindow): Promise<SelectedWindow> {
 	const selected = resume.deferredChildren
 		? await (await import("./storage/session/child-reader.js")).resolveDeferredChildren(store, resume)
@@ -1111,14 +1104,6 @@ export class SessionManager {
 	 */
 	[sessionChangeVersion](): number {
 		return this.changeVersion;
-	}
-	/**
-	 * Read-only view of the active branch array maintained by {@link SessionHistoryIndex}. The returned array grows only
-	 * by appending entries at the end while the same branch view stays active; any leaf move, reset, index rebuild, or
-	 * window change produces a new array reference. Callers must not mutate the returned array.
-	 */
-	[sessionActiveBranch](): readonly SessionEntry[] {
-		return this.historyIndex.branch(this.leafId, this.byId, this.branchLinks);
 	}
 	getLastSeq(): number {
 		return this.lastSeq;

@@ -1,5 +1,4 @@
-import type { SessionEntry } from "@bastani/atomic";
-import { IncrementalBranchState, type TrackedBranchSession } from "./branch-tracker.js";
+import type { ExtensionContext, SessionEntry } from "@bastani/atomic";
 import { isMessage, isSessionInfo } from "./broker/client-message-validation.js";
 import type { RestoredIntercomPeer } from "./session-recovery.js";
 import type { Message, SessionInfo } from "./types.js";
@@ -60,80 +59,102 @@ function addConsumedIntercomMessageId(ids: Set<string>, entry: SessionEntry): vo
 	if (typeof id === "string") ids.add(id);
 }
 
-/** What {@link ConsumedIntercomMessages} and {@link SavedIntercomMessages} read of a session. */
-export type ConsumedIntercomMessagesSession = TrackedBranchSession;
+/** What {@link ConsumedIntercomMessages} reads of a session. */
+export type ConsumedIntercomMessagesSession = Pick<ExtensionContext["sessionManager"], "getBranch"> &
+	Partial<Pick<ExtensionContext["sessionManager"], "getSessionId" | "getLeafId" | "hasFullHistory">>;
+
+/**
+ * The session manager's count of changes to its tree, kept under this global symbol and not part of the SDK. It grows
+ * with every change, including a history that replaces the session's with the leaf at the same entry id. A manager
+ * without it (one an in-place update left running) is followed by its leaf alone.
+ */
+const sessionChangeVersion = Symbol.for("@bastani/atomic/session-manager/change-version@1");
+
+function changeVersionOf(session: ConsumedIntercomMessagesSession): number | undefined {
+	const read = (session as unknown as Record<symbol, unknown>)[sessionChangeVersion];
+	return typeof read === "function" ? (read as () => number).call(session) : undefined;
+}
 
 /**
  * {@link consumedIntercomMessageIds} of a session's current branch, kept as the branch grows. A busy session asks for
  * every arriving message, and again when it hands queued ones out; a batch of messages saved together read a long
  * branch whole once per message. With the session's whole history loaded, questions while the session's tree has not
- * changed read nothing. Otherwise only entries appended after the previous read are checked; anything else (the branch
- * moved or reset, a history replaced the session's, or a partly loaded history was loaded further or trimmed) is
- * checked whole. Another session, or the same handle on another session, starts anew.
+ * changed read nothing. Otherwise the branch is read again, and when it still starts with the very entries of the last
+ * read, only the entries after them are checked; anything else (the branch moved or reset, a history replaced the
+ * session's, or a partly loaded history was loaded further or trimmed) is checked whole. Another session, or the same
+ * handle on another session, starts anew.
  */
 export class ConsumedIntercomMessages {
-	private readonly tracker = new IncrementalBranchState<Set<string>>(
-		() => new Set(),
-		(ids, entry) => addConsumedIntercomMessageId(ids, entry),
-	);
+	private last:
+		| {
+				readonly session: ConsumedIntercomMessagesSession;
+				readonly sessionId: string | undefined;
+				readonly fullHistory: boolean | undefined;
+				leafId: string | null | undefined;
+				changeVersion: number | undefined;
+				branch: readonly SessionEntry[];
+				readonly ids: Set<string>;
+		  }
+		| undefined;
 
 	constructor(private readonly session: () => ConsumedIntercomMessagesSession | undefined) {}
-
-	reset(): void {
-		this.tracker.reset();
-	}
 
 	/** The ids; the set is this object's own and changes with later calls. A session that cannot be read shows none. */
 	ids(): ReadonlySet<string> {
 		try {
-			const session = this.session();
-			if (session === undefined) {
-				this.tracker.reset();
-				return new Set();
-			}
-			return this.tracker.read(session);
+			return this.read();
 		} catch {
-			this.tracker.reset();
+			this.last = undefined;
 			return new Set();
 		}
 	}
-}
 
-function addSavedIntercomMessageId(ids: Set<string>, entry: SessionEntry): void {
-	const record = inboxRecord(entry);
-	if (record !== undefined) ids.add(record.message.id);
-}
-
-/**
- * {@link savedIntercomMessageIds} of a session's current branch, kept incrementally as entries are appended so
- * {@link DurableInbox} does not re-scan the entire branch on every arriving message batch.
- */
-export class SavedIntercomMessages {
-	private readonly tracker = new IncrementalBranchState<Set<string>>(
-		() => new Set(),
-		(ids, entry) => addSavedIntercomMessageId(ids, entry),
-	);
-
-	constructor(private readonly session: () => ConsumedIntercomMessagesSession | undefined) {}
-
-	reset(): void {
-		this.tracker.reset();
-	}
-
-	/** The ids; the set is this object's own and changes with later calls. A session that cannot be read shows none. */
-	ids(): ReadonlySet<string> {
-		try {
-			const session = this.session();
-			if (session === undefined) {
-				this.tracker.reset();
-				return new Set();
-			}
-			return this.tracker.read(session);
-		} catch {
-			this.tracker.reset();
+	private read(): ReadonlySet<string> {
+		const session = this.session();
+		if (session === undefined) {
+			this.last = undefined;
 			return new Set();
 		}
+		const sessionId = session.getSessionId?.();
+		const fullHistory = session.hasFullHistory?.();
+		// A host without a leaf read (one an in-place update left running) reads the branch for every question, as before.
+		const leafId = session.getLeafId?.();
+		const changeVersion = changeVersionOf(session);
+		const last = this.last;
+		const same =
+			last !== undefined &&
+			last.session === session &&
+			last.sessionId === sessionId &&
+			last.fullHistory === fullHistory;
+		// A partly loaded history can load further or be trimmed with the leaf where it was.
+		if (
+			same &&
+			fullHistory === true &&
+			leafId !== undefined &&
+			last.leafId === leafId &&
+			last.changeVersion === changeVersion
+		)
+			return last.ids;
+		const branch = session.getBranch();
+		if (same && startsWith(branch, last.branch)) {
+			for (let index = last.branch.length; index < branch.length; index++)
+				addConsumedIntercomMessageId(last.ids, branch[index]!);
+			last.leafId = leafId;
+			last.changeVersion = changeVersion;
+			last.branch = branch;
+			return last.ids;
+		}
+		const ids = consumedIntercomMessageIds(branch);
+		this.last = { session, sessionId, fullHistory, leafId, changeVersion, branch, ids };
+		return ids;
 	}
+}
+
+/** Whether `branch` begins with the very entries of `prefix`, in order. */
+function startsWith(branch: readonly SessionEntry[], prefix: readonly SessionEntry[]): boolean {
+	if (branch.length < prefix.length) return false;
+	for (let index = 0; index < prefix.length; index++) if (branch[index] !== prefix[index]) return false;
+	return true;
 }
 
 /** Ids of saved messages handled without a card: a reply recorded by its waiting ask, or an explicit handled record. */
@@ -185,8 +206,6 @@ export interface DurableInboxOptions {
 	/** False for a session that is not saved (`--no-session`): messages are confirmed without saving them. */
 	readonly durable: () => boolean;
 	readonly entries: () => Iterable<SessionEntry>;
-	/** Optional incremental saved-message id reader; falls back to scanning `entries()` when omitted. */
-	readonly savedIds?: () => ReadonlySet<string>;
 	/** Saves `records` in the session, in order, in one write: all of them or none. */
 	readonly append: (records: readonly IntercomInboxRecord[]) => Promise<void>;
 	readonly appendHandled: (messageId: string) => Promise<void>;
@@ -263,16 +282,12 @@ export class DurableInbox {
 	/** Record that a saved message was handled without a card, so resume does not show it. */
 	async handledWithoutCard(messageId: string): Promise<void> {
 		if (!this.options.durable()) return;
-		if (!this.saved.has(messageId) && !this.readSavedIds().has(messageId)) return;
+		if (!this.saved.has(messageId) && !savedIntercomMessageIds(this.options.entries()).has(messageId)) return;
 		try {
 			await this.options.appendHandled(messageId);
 		} catch {
 			// Unrecorded, the message is shown again on resume rather than lost.
 		}
-	}
-
-	private readSavedIds(): ReadonlySet<string> {
-		return this.options.savedIds ? this.options.savedIds() : savedIntercomMessageIds(this.options.entries());
 	}
 
 	/**
@@ -344,7 +359,7 @@ export class DurableInbox {
 			}
 			return [];
 		}
-		const savedBefore = this.readSavedIds();
+		const savedBefore = savedIntercomMessageIds(this.options.entries());
 		const fresh: WaitingArrival[] = [];
 		const freshIds = new Set<string>();
 		for (const arrival of batch) {

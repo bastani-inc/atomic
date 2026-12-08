@@ -205,13 +205,6 @@ export function admittedIntercomMessageId(message: unknown, ctx: Pick<ExtensionC
   if (custom.customType !== PROTECTED_RECONCILIATION_CUSTOM_TYPE) return intercomMessageId(custom.customType, custom.details);
   const intentEntryId = custom.details?.protectedReconciliationOf;
   if (typeof intentEntryId !== "string") return undefined;
-  const session = ctx.sessionManager as Partial<Pick<ExtensionContext["sessionManager"], "getEntry" | "getEntries">> & {
-    getHistoryWarning?: () => unknown;
-  };
-  const damaged = typeof session.getHistoryWarning === "function" && session.getHistoryWarning() !== undefined;
-  const intent =
-    !damaged && typeof session.getEntry === "function"
-      ? session.getEntry(intentEntryId)
-      : session.getEntries?.().find((entry) => entry.id === intentEntryId);
+  const intent = ctx.sessionManager.getEntries().find((entry) => entry.id === intentEntryId);
   return intent?.type === "custom_message" ? intercomMessageId(intent.customType, intent.details) : undefined;
 }
