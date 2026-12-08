@@ -4,36 +4,36 @@ sidebarTitle: "Task guides"
 description: "Task guides for everyday terminal work, sessions, compaction, subagents, models, and security."
 ---
 
-Use these task guides to accomplish specific goals in Atomic—from daily terminal workflows and session management to multi-agent delegation, model selection, and isolation.
+Use these task guides to do specific tasks in Atomic. They cover daily terminal workflows, session management, delegation to many agents, model selection, and isolation.
 
-New to Atomic? Start with the [Quickstart](/quickstart) to install, sign in, and finish your first task, or read [How Atomic works](/how-atomic-works) for a plain-language overview.
+If you are new to Atomic, start with the [Quickstart](/quickstart). It shows you how to install Atomic, sign in, and do your first task. For a plain-language overview, read [How Atomic works](/how-atomic-works).
 
 ## Use Atomic daily
 
 <Columns cols={2}>
   <Card title="Use interactive mode" href="/usage">
-    Terminal editor, `@` file references, `!` shell commands, message queueing, and prompt history search.
+    Terminal editor, `@` file references, `!` shell commands, message queues, and prompt history search.
   </Card>
   <Card title="Run non-interactively" href="/guides/non-interactive">
-    One-shot prompts with `-p`, piped stdin, JSON event streams, and headless scripting.
+    One-shot prompts with `-p`, stdin through a pipe, JSON event streams, and headless scripts.
   </Card>
   <Card title="Configure Atomic" href="/guides/configuration">
-    Set global defaults in `~/.atomic/agent/settings.json` and override settings per project.
+    Set global defaults in `~/.atomic/agent/settings.json`, and override settings for each project.
   </Card>
   <Card title="Manage sessions" href="/sessions">
     Resume, name, search, branch with `/tree`, fork, clone, and recall past sessions.
   </Card>
   <Card title="Worktree snapshots" href="/worktree-snapshots">
-    Capture and restore Git repository state alongside your session history.
+    Save and restore the state of a Git repository together with your session history.
   </Card>
   <Card title="Resume on any machine" href="/guides/resume-on-any-machine">
-    Share PostgreSQL session storage across hosts and rebuild dependencies with `.atomic/blueprint.yaml`.
+    Share PostgreSQL session storage across hosts, and build dependencies again with `.atomic/blueprint.yaml`.
   </Card>
   <Card title="Manage context and compaction" href="/compaction">
-    Keep long runs within context limits with memory compaction or custom remote compactors.
+    Keep long runs in the context limits with memory compaction or custom remote compactors.
   </Card>
   <Card title="Custom compaction models" href="/compaction/custom-compactors">
-    Use built-in Morph compaction or connect your own remote compactor endpoint with automatic fallback.
+    Use the built-in Morph compaction, or connect your own remote compactor endpoint with automatic fallback.
   </Card>
 </Columns>
 
@@ -41,25 +41,25 @@ New to Atomic? Start with the [Quickstart](/quickstart) to install, sign in, and
 
 <Columns cols={2}>
   <Card title="Orchestrate multi-step work" href="/orchestration">
-    Combine skills, subagents, and verification loops to plan and validate larger tasks.
+    Use skills, subagents, and verification loops together to plan and validate larger tasks.
   </Card>
   <Card title="Run subagents" href="/subagents">
-    Delegate independent work to fresh or forked subagents, isolate edits in worktrees, and control runs.
+    Give independent work to new or forked subagents, isolate edits in worktrees, and control runs.
   </Card>
   <Card title="Background tasks" href="/background-tasks">
-    Launch, inspect, steer, pause, and stop background subagents and shells in `/tasks`.
+    Start, examine, steer, pause, and stop background subagents and shells in `/tasks`.
   </Card>
   <Card title="Coordinate sessions with Intercom" href="/intercom">
-    Message and ask live sessions or sibling subagents on one machine or across a shared database.
+    Send messages and questions to live sessions or sibling subagents, on one machine or through a shared database.
   </Card>
   <Card title="Team and CI setup" href="/guides/team-setup">
-    Share Intercom across a team with PostgreSQL while keeping sessions private, and set up CI runners.
+    Share Intercom across a team with PostgreSQL, keep sessions private, and configure CI runners.
   </Card>
   <Card title="Computer use" href="/computer-use">
-    Automate browsers, native desktop apps, and terminals across macOS, Linux, and Windows.
+    Automate browsers, native desktop apps, and terminals on macOS, Linux, and Windows.
   </Card>
   <Card title="Verification" href="/verification">
-    Reproduce bugs and gather verifiable evidence across terminal, browser, and desktop workflows.
+    Reproduce bugs and collect evidence that others can verify, in terminal, browser, and desktop workflows.
   </Card>
 </Columns>
 
@@ -76,7 +76,7 @@ New to Atomic? Start with the [Quickstart](/quickstart) to install, sign in, and
     Connect subscription logins, API keys, and cloud gateways (Bedrock, Vertex AI, Azure, NIM).
   </Card>
   <Card title="Local models with llama.cpp" href="/llama-cpp">
-    Run local GGUF models with a `llama.cpp` router and manage them with `/llama`.
+    Run local GGUF models with a `llama.cpp` router, and manage them with `/llama`.
   </Card>
 </Columns>
 
@@ -84,16 +84,16 @@ New to Atomic? Start with the [Quickstart](/quickstart) to install, sign in, and
 
 <Columns cols={2}>
   <Card title="Security" href="/security">
-    Review project trust boundaries, OS tool permissions, and credential guarantees.
+    Read about project trust boundaries, OS tool permissions, and credential guarantees.
   </Card>
   <Card title="Containerization" href="/containerization">
-    Isolate Atomic or its tool execution inside Gondolin, Docker, or OpenShell.
+    Isolate Atomic or its tool execution in Gondolin, Docker, or OpenShell.
   </Card>
 </Columns>
 
 ## Build and reference
 
-To extend Atomic, embed it in code, or look up exact flags and schemas, see these sections:
+To extend Atomic, embed it in code, or find exact flags and schemas, see these sections:
 
-- **[Build with Atomic](/build):** Write [skills](/skills), [prompt templates](/prompt-templates), [themes](/themes), [extensions](/extensions), [custom models](/models), [custom providers](/custom-provider), or [Atomic packages](/packages), or embed Atomic with the [TypeScript SDK, RPC, or JSON mode](/programmatic).
-- **[Reference index](/reference):** Look up [CLI options](/reference/cli), [Slash commands](/slash-commands), [Settings](/settings), [Environment variables](/environment-variables), [Keybindings](/keybindings), [Built-in tools](/tools), [Codemode](/codemode), [MCP servers](/mcp-servers), [Web access](/web-access), [Session storage](/storage), [Platform setup](/reference#platform-setup), and [Diagnostics and debugging](/development).
+- **[Build with Atomic](/build):** Write [skills](/skills), [prompt templates](/prompt-templates), [themes](/themes), [extensions](/extensions), [custom models](/models), [custom providers](/custom-provider), or [Atomic packages](/packages). To embed Atomic, use the [TypeScript SDK, RPC, or JSON mode](/programmatic).
+- **[Reference index](/reference):** Find [CLI options](/reference/cli), [Slash commands](/slash-commands), [Settings](/settings), [Environment variables](/environment-variables), [Keybindings](/keybindings), [Built-in tools](/tools), [Codemode](/codemode), [MCP servers](/mcp-servers), [Web access](/web-access), [Session storage](/storage), [Platform setup](/reference#platform-setup), and [Diagnostics and debugging](/development).

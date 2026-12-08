@@ -28,6 +28,19 @@ Follow these rules when editing code in this repository:
 - Keep changes focused and follow the existing TypeScript and package conventions. Leave out build output, generated files, and unrelated formatting.
 - Add or update tests when behavior changes.
 
+## Write the docs
+
+User-facing docs follow the [technical-documentation skill](packages/subagents/skills/technical-documentation/SKILL.md) and Simplified Technical English (ASD-STE100). When the two rules are different, use the stricter rule. Obey these limits:
+
+- Write a maximum of 20 words in a procedure sentence and 25 words in a descriptive sentence.
+- Write one instruction in each sentence. Write each step as a command, for example "Run `atomic update`."
+- Use the active voice. Put a condition before the instruction.
+- Do not use phrasal verbs, such as "set up" or "turn on". Do not use contractions, such as "don't".
+- Use one term for each concept, and use the same term in all the docs.
+- Keep the exact words of UI text, error messages, commands, and code samples that you quote.
+
+Before you open a pull request, [check the docs against the code](#check-docs-against-the-code).
+
 ## Testing and checks
 
 Run the checks that cover your change before opening a pull request. Start with `npm run check` and `npm run test:unit`. For broader changes, run `npm run test:all` for the root unit and integration suites.
