@@ -202,6 +202,12 @@ Use `actions/checkout`, not the Namespace git mirror. CI and release jobs use se
 
 [Namespace cache volumes](https://namespace.so/docs/architecture/storage/cache-volumes#cache-hits-and-misses) are local to each node and replicate in the background. A job can land on a node with an older copy or no copy, even after a warmer succeeds. Jobs must repopulate missing data locally and proceed without a cache hit. Jobs that install npm dependencies still run `npm ci --ignore-scripts` on a cache hit.
 
+### Vitest module cache
+
+The `test.yml` jobs that run Vitest keep the modules that Vitest transforms between runs. Each of these jobs sets `VITEST_FS_MODULE_CACHE_PATH` to a `modules` folder on the job's Namespace cache volume, outside the checkout. Vitest keeps its module cache (`fsModuleCache`) in that folder. Thus a run transforms only the files that changed since the last saved run.
+
+The volume follows the [checkout and cache trust model](#checkout-and-cache-trust-model): only a push to `main` saves it. Vitest makes the key of each cached module from the module's path and content and from the Vitest configuration. When `package-lock.json` changes, Vitest removes the folder and makes a new one, so the folder does not grow without a limit. The folder is one level below the mount of the volume, because Vitest removes the folder itself.
+
 ### Approving fork workflow runs
 
 Open the PR's **Files changed** tab before approving each run from a fork. If it touches `.github/`, wait for maintainer review. Check `runs-on`, label suffixes, triggers and permissions. The committed `blockdiff-xfs` job on GitHub-hosted `ubuntu-24.04` is approved (`permissions: contents: read`, no secrets, no Namespace cache); do not approve a fork run that modifies `blockdiff-xfs`, adds another hosted job, adds a PR workflow, or picks a runner outside the approved Restricted profiles. Restricted access protects the committed configuration, not a workflow that the PR changes to select another runner.

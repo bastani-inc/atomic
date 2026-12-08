@@ -228,11 +228,24 @@ jobs:
         timeout-minutes: 4
         with:
           toolchain: ${{ steps.rust-release.outputs.release }}
-      - name: Configure Namespace dependency and Rust build cache
+      # Vitest keeps the modules that it transforms in a folder on the cache volume of the next step. Thus a run
+      # transforms only the files that changed. Only a push to main saves the volume. The folder is one level below
+      # the mount, because Vitest removes its folder when package-lock.json changes. See "Vitest module cache" in
+      # docs/ci.md.
+      - name: Name the Vitest module cache folder
+        shell: bash
+        run: >-
+          node -e "const path = require('node:path');
+          const volume = path.join(process.env.GITHUB_WORKSPACE, '..', 'vitest-module-cache');
+          console.log('ATOMIC_VITEST_CACHE_VOLUME=' + volume);
+          console.log('VITEST_FS_MODULE_CACHE_PATH=' + path.join(volume, 'modules'))"
+          >> "$GITHUB_ENV"
+      - name: Configure Namespace dependency, Rust build and Vitest module cache
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
           spacectl-version: 0.12.3
           cache: ${{ steps.natives.outputs.cache-hit == 'true' && 'npm' || 'npm,rust' }}
+          path: ${{ env.ATOMIC_VITEST_CACHE_VOLUME }}
       - name: Install dependencies
         run: npm ci --ignore-scripts
       - name: Build @bastani/atomic-schema and @bastani/atomic-telemetry
@@ -485,11 +498,24 @@ jobs:
         timeout-minutes: 4
         with:
           toolchain: ${{ steps.rust-release.outputs.release }}
-      - name: Configure Namespace dependency and Rust build cache
+      # Vitest keeps the modules that it transforms in a folder on the cache volume of the next step. Thus a run
+      # transforms only the files that changed. Only a push to main saves the volume. The folder is one level below
+      # the mount, because Vitest removes its folder when package-lock.json changes. See "Vitest module cache" in
+      # docs/ci.md.
+      - name: Name the Vitest module cache folder
+        shell: bash
+        run: >-
+          node -e "const path = require('node:path');
+          const volume = path.join(process.env.GITHUB_WORKSPACE, '..', 'vitest-module-cache');
+          console.log('ATOMIC_VITEST_CACHE_VOLUME=' + volume);
+          console.log('VITEST_FS_MODULE_CACHE_PATH=' + path.join(volume, 'modules'))"
+          >> "$GITHUB_ENV"
+      - name: Configure Namespace dependency, Rust build and Vitest module cache
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
           spacectl-version: 0.12.3
           cache: ${{ steps.natives.outputs.cache-hit == 'true' && 'npm' || 'npm,rust' }}
+          path: ${{ env.ATOMIC_VITEST_CACHE_VOLUME }}
       - name: Install dependencies
         run: npm ci --ignore-scripts
       - name: Build @bastani/atomic-schema and @bastani/atomic-telemetry
@@ -625,11 +651,24 @@ jobs:
         timeout-minutes: 4
         with:
           toolchain: ${{ steps.rust-release.outputs.release }}
-      - name: Configure Namespace dependency and Rust build cache
+      # Vitest keeps the modules that it transforms in a folder on the cache volume of the next step. Thus a run
+      # transforms only the files that changed. Only a push to main saves the volume. The folder is one level below
+      # the mount, because Vitest removes its folder when package-lock.json changes. See "Vitest module cache" in
+      # docs/ci.md.
+      - name: Name the Vitest module cache folder
+        shell: bash
+        run: >-
+          node -e "const path = require('node:path');
+          const volume = path.join(process.env.GITHUB_WORKSPACE, '..', 'vitest-module-cache');
+          console.log('ATOMIC_VITEST_CACHE_VOLUME=' + volume);
+          console.log('VITEST_FS_MODULE_CACHE_PATH=' + path.join(volume, 'modules'))"
+          >> "$GITHUB_ENV"
+      - name: Configure Namespace dependency, Rust build and Vitest module cache
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
           spacectl-version: 0.12.3
           cache: ${{ steps.natives.outputs.cache-hit == 'true' && 'npm' || 'npm,rust' }}
+          path: ${{ env.ATOMIC_VITEST_CACHE_VOLUME }}
       - name: Install dependencies
         run: npm ci --ignore-scripts
       - name: Build @bastani/atomic-schema and @bastani/atomic-telemetry
@@ -820,11 +859,24 @@ jobs:
         timeout-minutes: 4
         with:
           toolchain: ${{ steps.rust-release.outputs.release }}
-      - name: Configure Namespace dependency and Rust build cache
+      # Vitest keeps the modules that it transforms in a folder on the cache volume of the next step. Thus a run
+      # transforms only the files that changed. Only a push to main saves the volume. The folder is one level below
+      # the mount, because Vitest removes its folder when package-lock.json changes. See "Vitest module cache" in
+      # docs/ci.md.
+      - name: Name the Vitest module cache folder
+        shell: bash
+        run: >-
+          node -e "const path = require('node:path');
+          const volume = path.join(process.env.GITHUB_WORKSPACE, '..', 'vitest-module-cache');
+          console.log('ATOMIC_VITEST_CACHE_VOLUME=' + volume);
+          console.log('VITEST_FS_MODULE_CACHE_PATH=' + path.join(volume, 'modules'))"
+          >> "$GITHUB_ENV"
+      - name: Configure Namespace dependency, Rust build and Vitest module cache
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
           spacectl-version: 0.12.3
           cache: ${{ steps.natives.outputs.cache-hit == 'true' && 'npm' || 'npm,rust' }}
+          path: ${{ env.ATOMIC_VITEST_CACHE_VOLUME }}
       - name: Install dependencies
         run: npm ci --ignore-scripts
       - name: Build @bastani/atomic-schema and @bastani/atomic-telemetry
@@ -980,11 +1032,24 @@ jobs:
         with:
           node-version-file: package.json
           package-manager-cache: false
-      - name: Configure Namespace npm cache
+      # Vitest keeps the modules that it transforms in a folder on the cache volume of the next step. Thus a run
+      # transforms only the files that changed. Only a push to main saves the volume. The folder is one level below
+      # the mount, because Vitest removes its folder when package-lock.json changes. See "Vitest module cache" in
+      # docs/ci.md.
+      - name: Name the Vitest module cache folder
+        shell: bash
+        run: >-
+          node -e "const path = require('node:path');
+          const volume = path.join(process.env.GITHUB_WORKSPACE, '..', 'vitest-module-cache');
+          console.log('ATOMIC_VITEST_CACHE_VOLUME=' + volume);
+          console.log('VITEST_FS_MODULE_CACHE_PATH=' + path.join(volume, 'modules'))"
+          >> "$GITHUB_ENV"
+      - name: Configure Namespace npm and Vitest module cache
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
           spacectl-version: 0.12.3
           cache: npm
+          path: ${{ env.ATOMIC_VITEST_CACHE_VOLUME }}
       - name: Install dependencies
         run: npm ci --ignore-scripts
       - name: Build @bastani/atomic-schema and @bastani/atomic-telemetry
@@ -1321,11 +1386,24 @@ jobs:
         with:
           toolchain: ${{ steps.rust-release.outputs.release }}
           components: rustfmt, clippy
-      - name: Configure Namespace dependency and Rust build cache
+      # Vitest keeps the modules that it transforms in a folder on the cache volume of the next step. Thus a run
+      # transforms only the files that changed. Only a push to main saves the volume. The folder is one level below
+      # the mount, because Vitest removes its folder when package-lock.json changes. See "Vitest module cache" in
+      # docs/ci.md.
+      - name: Name the Vitest module cache folder
+        shell: bash
+        run: >-
+          node -e "const path = require('node:path');
+          const volume = path.join(process.env.GITHUB_WORKSPACE, '..', 'vitest-module-cache');
+          console.log('ATOMIC_VITEST_CACHE_VOLUME=' + volume);
+          console.log('VITEST_FS_MODULE_CACHE_PATH=' + path.join(volume, 'modules'))"
+          >> "$GITHUB_ENV"
+      - name: Configure Namespace dependency, Rust build and Vitest module cache
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
           spacectl-version: 0.12.3
           cache: npm,rust
+          path: ${{ env.ATOMIC_VITEST_CACHE_VOLUME }}
       # These two steps check with the Rust release rust-toolchain.toml pins, the same rustfmt and clippy rustup gives
       # every contributor in this checkout.
       - name: Rust formatting
