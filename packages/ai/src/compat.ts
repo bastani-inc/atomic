@@ -62,13 +62,13 @@ import type {
 } from "./types.ts";
 import { normalizeContext } from "./utils/transcript.ts";
 
-/** @deprecated Static catalog read. Use `getBuiltinModel` from "@bastani/atomic-ai/providers/all" or `Models.getModel()`. */
+/** pi-ai's `getModel`: the same function as `getBuiltinModel` from `@bastani/atomic-ai/providers/all`. */
 export const getModel = getBuiltinModel;
 
-/** @deprecated Static catalog read. Use `getBuiltinModels` from "@bastani/atomic-ai/providers/all" or `Models.getModels()`. */
+/** pi-ai's `getModels`: the same function as `getBuiltinModels` from `@bastani/atomic-ai/providers/all`. */
 export const getModels = getBuiltinModels;
 
-/** @deprecated Static catalog read. Use `getBuiltinProviders` from "@bastani/atomic-ai/providers/all" or `Models.getProviders()`. */
+/** pi-ai's `getProviders`: the same function as `getBuiltinProviders` from `@bastani/atomic-ai/providers/all`. */
 export const getProviders = getBuiltinProviders;
 
 export type ApiStreamFunction = (

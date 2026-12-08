@@ -2,7 +2,7 @@ import { IMAGE_MODELS } from "./models.generated.ts";
 import type { ImageApi, ImageModel } from "./types.ts";
 
 /**
- * Compat reads of the generated catalog restricted to image models. New code
+ * pi-ai's reads of the generated catalog restricted to image models, kept for pi extensions. Atomic's own code
  * uses `Models.getModelOfType("image", ...)` or `getBuiltinImageModel()` from `providers/all`.
  */
 
@@ -33,7 +33,7 @@ function getImageModelsByProvider(): Map<string, Map<string, ImageModel<ImageApi
 	return byProvider;
 }
 
-/** @deprecated Static catalog read. Use `getBuiltinImageModel` from "@bastani/atomic-ai/providers/all" or `Models.getModelOfType("image", ...)`. */
+/** pi-ai's `getImageModel`: reads the built-in catalog, like `getBuiltinImageModel` of `providers/all`. */
 export function getImageModel<TProvider extends BuiltinImageProvider, TModelId extends ImageModelIds<TProvider>>(
 	provider: TProvider,
 	modelId: TModelId,
@@ -43,12 +43,12 @@ export function getImageModel<TProvider extends BuiltinImageProvider, TModelId e
 		?.get(modelId as string) as BuiltinImageModel<TProvider, TModelId>;
 }
 
-/** @deprecated Static catalog read. Use `Models.getProviders()`. */
+/** pi-ai's `getImageProviders`: the built-in providers that have image models. */
 export function getImageProviders(): BuiltinImageProvider[] {
 	return Array.from(getImageModelsByProvider().keys()) as BuiltinImageProvider[];
 }
 
-/** @deprecated Static catalog read. Use `getBuiltinImageModels` from "@bastani/atomic-ai/providers/all" or `Models.getModelsOfType("image")`. */
+/** pi-ai's `getImageModels`: reads the built-in catalog, like `getBuiltinImageModels` of `providers/all`. */
 export function getImageModels<TProvider extends BuiltinImageProvider>(
 	provider: TProvider,
 ): BuiltinImageModel<TProvider, ImageModelIds<TProvider>>[] {
