@@ -1,5 +1,6 @@
 import { Container, getKeybindings, Spacer, Text } from "@bastani/atomic-tui";
-import { APP_NAME } from "../../../config.js";
+import { APP_NAME, getSettingsPath } from "../../../config.js";
+import { shortenHomePath } from "../../../utils/paths.ts";
 import { type TerminalTheme, theme } from "../theme/theme.js";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { keyHint, rawKeyHint } from "./keybinding-hints.js";
@@ -57,7 +58,12 @@ export class FirstTimeSetupComponent extends Container {
 				new Text(
 					theme.fg(
 						"muted",
-						"This choice and a random tracking ID are stored locally in settings.json.\nAtomic does not transmit analytics data in this release. You can change this setting anytime.",
+						[
+							`Atomic stores this choice in ${shortenHomePath(getSettingsPath())}.`,
+							"If you share, Atomic also stores a random tracking ID in that file.",
+							"This release does not send analytics data.",
+							"To change your choice later, edit enableAnalytics in that file.",
+						].join("\n"),
 					),
 					1,
 					0,
