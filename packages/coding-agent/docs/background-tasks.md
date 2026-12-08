@@ -214,7 +214,7 @@ Selecting a subagent swaps the shared chat screen to its live transcript and rou
   - `/copy` copies the last answer of the subagent that you see.
   - `/skill:SKILL_NAME`, prompt templates, and user or project extension commands run in the subagent that you see.
 
-  See [Commands while viewing a subagent](/background-tasks/reference#commands-while-viewing-a-subagent) and [Slash commands](/slash-commands)).
+  See [Commands while viewing a subagent](/background-tasks/reference#commands-while-viewing-a-subagent) and [Slash commands](/slash-commands).
 
 ## Open the task inspector {#open-the-task-inspector}
 

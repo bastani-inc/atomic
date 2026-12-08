@@ -153,7 +153,9 @@ jobs:
 ```
 
 <Tip>
-Store `ATOMIC_DB_PASSWORD` in an encrypted secret and scope it only to the step that runs Atomic. Atomic removes storage `secrets` environment variables from the shell commands and tools that it starts. See [Choose which variables shell commands get](/security#shell-environment). The step scope prevents other workflow steps from seeing the password. On Azure, AWS, or Google Cloud, you can authenticate with the cloud identity of the runner instead of a password. To do this, set `"options": { "auth": "azure-entra" }`, or `"aws-iam"` or `"gcp-iam"`. See [Cloud identities](/storage/postgres#cloud-identities).
+Store `ATOMIC_DB_PASSWORD` in an encrypted secret and scope it only to the step that runs Atomic. Atomic removes storage `secrets` environment variables from the shell commands and tools that it starts. See [Choose which variables shell commands get](/security#shell-environment). The step scope prevents other workflow steps from seeing the password.
+
+On Azure, AWS, or Google Cloud, you can authenticate with the cloud identity of the runner instead of a password. To do this, set `"options": { "auth": "azure-entra" }`, or `"aws-iam"` or `"gcp-iam"`. See [Cloud identities](/storage/postgres#cloud-identities).
 </Tip>
 
 ### Cache dependencies between runs {#caching-between-runs}

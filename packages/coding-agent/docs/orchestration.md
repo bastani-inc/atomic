@@ -99,7 +99,9 @@ A launch response only confirms admission, not success. Wait for the completion 
 Follow these rules when writing codemode orchestration snippets:
 
 - **Batch parallel launches explicitly.** Atomic does not merge separate `tools.subagent()` calls inside one script. Pass `tasks: [...]` to run jobs in parallel.
-- **Wait on the current `taskId` instead of relaunching.** When a later step needs a result immediately, read the current `taskId` of the subagent from `status`. Then give it to `action: "wait"` as `id`. Codemode refuses the legacy `runId` alias. `budgetMs` sets the wait window in milliseconds. The default is `30000` ms. `2000` and `"2000"` both wait a maximum of two seconds. Use a `// @options` comment to set per-script [codemode options](/codemode) such as `timeout_ms`:
+- **Wait on the current `taskId` instead of relaunching.** When a later step needs a result immediately, read the current `taskId` of the subagent from `status`. Then give it to `action: "wait"` as `id`. Codemode refuses the legacy `runId` alias.
+  - `budgetMs` sets the wait window in milliseconds. The default is `30000` ms. `2000` and `"2000"` both wait a maximum of two seconds.
+  - Use a `// @options` comment to set per-script [codemode options](/codemode) such as `timeout_ms`:
 
   ```js
   // @options: {"timeout_ms": 10000}
@@ -145,7 +147,9 @@ Follow these rules to keep track of a subagent:
 - **Store `childId`, not `taskId`.** `status`, `pause`, `quit`, and `resume` all take the `childId`.
 - **Refresh `taskId` before you wait again.** Do this after a `wait` returns a settled result, and after a wake, a `resume`, or a restart. Call `status` with the `childId`, and replace the stored `taskId` with the one that it returns.
 - **Check `status` before you resume or relaunch.** A settled result for an earlier `taskId` does not mean the subagent stopped: a wake may already run it under a newer task. Resume a subagent only when `status` shows `resumable: true` and its work still needs doing. A `released` subagent wakes by itself, so leave it. Never launch a second subagent for the same work.
-- **Expect `wait` to report one run.** A `wait` on an earlier `taskId` reports that run's own result. It never follows the subagent to a newer task. When the subagent already runs again, a settled script `wait` adds `currentTaskId` and `currentState`. A wake or a reopened session can start that newer run. Then the main session also gets a notice that names the new `taskId` and the one that it replaces. See [Released subagents](/subagents#released-subagents). A `resume` you call adds no notice: its result names both task IDs.
+- **Expect `wait` to report one run.** A `wait` on an earlier `taskId` reports that run's own result. It never follows the subagent to a newer task. When the subagent already runs again, a settled script `wait` adds `currentTaskId` and `currentState`.
+  - A wake or a reopened session can start that newer run. Then the main session also gets a notice that names the new `taskId` and the one that it replaces. See [Released subagents](/subagents#released-subagents).
+  - A `resume` that you call adds no notice. Its result names both task IDs.
 
 The following script reads where each stored subagent stands now and saves its current `taskId`:
 
