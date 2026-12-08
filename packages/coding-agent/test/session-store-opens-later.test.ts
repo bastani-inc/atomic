@@ -514,6 +514,45 @@ describe("errors the session shows for a store that failed", () => {
 		assert.equal(state.status, "failed");
 		assert.equal((state as { error: Error }).error.message, "connect failed click <U+202E>oops");
 	});
+
+	test("show no URL's user info that a removed control character hid, in the message or the name", async () => {
+		const hidden = new Error("connect to postgres://atomic_runtime\u000b:hunter2@db.example.com:5432/atomic failed");
+		hidden.name = "postgres://atomic_runtime\u000b:hunter2@db.example.com";
+		const binding = bindSessionStoreLater(controlledManager([{ id: "a" }]), {
+			open: async () => {
+				throw hidden;
+			},
+		});
+		await assert.rejects(binding.ready(), (error: unknown) => {
+			assert.ok(error instanceof Error);
+			assert.doesNotMatch(error.message, /hunter2/);
+			assert.match(error.message, /db\.example\.com:5432\/atomic failed/);
+			assert.doesNotMatch(error.name, /hunter2/);
+			return true;
+		});
+		assert.doesNotMatch(sessionStoreFailureText(hidden), /hunter2/);
+	});
+
+	test("still mark the session unsaved and report it at close when the adapter's error cannot be read", async () => {
+		const unreadable = new Error("never read");
+		Object.defineProperty(unreadable, "message", {
+			get() {
+				throw new Error("the message cannot be read");
+			},
+		});
+		const unsaved: unknown[] = [];
+		const binding = bindSessionStoreLater(controlledManager([{ id: "a" }]), {
+			open: async () => {
+				throw unreadable;
+			},
+			onUnsaved: (error) => unsaved.push(error),
+		});
+		await assert.rejects(binding.ready(), /^Error: The store failed with an error that Atomic cannot show$/);
+		assert.equal(binding.state.status, "failed");
+		await binding.close();
+		assert.equal(unsaved.length, 1);
+		assert.equal((unsaved[0] as Error).message, "The store failed with an error that Atomic cannot show");
+	});
 });
 
 describe("a project move while the startup move is still making its open mark", () => {

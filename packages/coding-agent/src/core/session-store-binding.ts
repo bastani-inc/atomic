@@ -100,7 +100,7 @@ export class SessionStoreBinding {
 
 	/**
 	 * Resolves once the session lives in its selected store. While an open is in flight it waits for that open; after
-	 * a failed one it opens once more. Rejects with the open's own error, with any URL's user info removed, and once the
+	 * a failed one it opens once more. Rejects with the open's own error as the session shows it, and once the
 	 * binding closes.
 	 */
 	ready(): Promise<void> {
@@ -301,27 +301,50 @@ export function sessionStoreMove(manager: object): Promise<void> | undefined {
 	return binding?.state.status === "opening" ? binding.settled() : undefined;
 }
 
+/** What the session shows for a failure whose error cannot be read or turned into text. */
+const UNREADABLE_FAILURE_TEXT = "The store failed with an error that Atomic cannot show";
+
 /**
  * What the binding reports and rejects with for a failure: an error that holds only the failure's text, as
- * {@link sessionStoreFailureText} gives it, and its class name, both made inert for a terminal, so no URL's user info,
- * control sequence, getter or original cause of an error an adapter made reaches anything that shows it. The failure
- * itself is never changed.
+ * {@link sessionStoreFailureText} gives it, and its class name, both as the session shows them, so no URL's user info,
+ * control sequence, getter or original cause of an error an adapter made reaches anything that shows it. A failure
+ * whose error cannot be read is reported with fixed text. The failure itself is never changed.
  */
 function presentableFailure(error: unknown): Error {
-	const shown = new Error(terminalDisplayText(sessionStoreFailureText(error)));
-	const name =
-		error instanceof Error
-			? (Object.getOwnPropertyDescriptor(error, "name")?.value ?? error.constructor?.name)
-			: undefined;
-	if (typeof name === "string" && name !== "") shown.name = terminalDisplayText(redactUrlCredentials(name));
+	const shown = new Error(readOrUndefined(() => sessionStoreFailureText(error)) ?? UNREADABLE_FAILURE_TEXT);
+	const name = readOrUndefined(() => {
+		const value =
+			error instanceof Error
+				? (Object.getOwnPropertyDescriptor(error, "name")?.value ?? error.constructor?.name)
+				: undefined;
+		return typeof value === "string" && value !== "" ? shownText(value) : undefined;
+	});
+	if (name !== undefined) shown.name = name;
 	return shown;
+}
+
+function readOrUndefined<T>(read: () => T): T | undefined {
+	try {
+		return read();
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * `text` as the session shows it: inert for a terminal, and then with the user info of every URL removed, so the
+ * removal runs on the exact text shown, a control character that hid user info included.
+ */
+function shownText(text: string): string {
+	return redactUrlCredentials(terminalDisplayText(redactUrlCredentials(text)));
 }
 
 /**
  * The store's failure as people read it: a configuration error whole, with the fix it names, and any other failure on
- * one line with its cause, such as the connection error a database gave. The user info of any URL in it is removed.
+ * one line with its cause, such as the connection error a database gave. It holds no terminal control sequence and no
+ * URL's user info.
  */
 export function sessionStoreFailureText(error: unknown): string {
-	if (error instanceof StorageConfigError) return redactUrlCredentials(error.message);
-	return redactUrlCredentials(error instanceof Error ? describeStorageFailure(error) : String(error));
+	if (error instanceof StorageConfigError) return shownText(error.message);
+	return shownText(error instanceof Error ? describeStorageFailure(error) : String(error));
 }

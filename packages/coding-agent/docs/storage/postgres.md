@@ -254,7 +254,7 @@ When you resume a session with `--resume`, `--continue`, `--session` or `--fork`
 
 If Atomic cannot connect, the session continues, but Atomic does not save it. The footer shows **Session not saved** and the reason. The chat shows the full error and its fix. Atomic does not save the session to a different store.
 
-To connect again, open `/resume` or use `/new`. If the connection is ready, Atomic saves the session and removes the footer line. If you quit before Atomic saves the session, Atomic shows **This session was not saved** and the reason.
+To connect again, open `/resume` or use `/new`. Atomic removes the footer line only after it saves the session. A connection that is ready again is not always sufficient: if an earlier save stopped after it wrote part of the session to PostgreSQL, Atomic does not write over that record, and the session stays unsaved. If you quit before Atomic saves the session, Atomic shows **This session was not saved** and the reason.
 
 If a save takes about 10 seconds, Atomic shows **Waiting for PostgreSQL to save this session**. If it knows the connection was lost, the notice says it is waiting to reconnect. You'll see another notice about once a minute until the save finishes. In print and `--mode json`, these notices go to stderr. When the save completes, Atomic tells you it saved the changes and continues the session.
 
