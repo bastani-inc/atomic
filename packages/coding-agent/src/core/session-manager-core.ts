@@ -2341,7 +2341,14 @@ export class SessionManager {
 					return parentId !== undefined && parentId !== entry.parentId ? { ...entry, parentId } : entry;
 				})
 			: entries;
-		const resume = sessionResumeOf(this.recordHeader(), linked, this.leafId ?? undefined, undefined, isProxy);
+		const resume = sessionResumeOf(
+			this.recordHeader(),
+			linked,
+			this.leafId ?? undefined,
+			undefined,
+			isProxy,
+			(entry) => this.entrySeqs.get(entry.id),
+		);
 		if (!resume.compaction) return;
 		this.admissionKeys.mergeEncoded(resume.recovery.admissionDigests);
 		const priorRecovery = this.recoveryState;
