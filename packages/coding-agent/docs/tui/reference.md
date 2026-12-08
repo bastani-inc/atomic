@@ -55,7 +55,7 @@ Keep these `ToolBlock` rules in mind:
 - **Records:** `new ToolBlockRecords(records, { preserveConnectors?: boolean })` renders each string or `Component` record with a leading `⎿` connector. Set `preserveConnectors: true` when child lines already carry their own connector formatting.
 - **Markdown inside blocks:** `ToolBlockMarkdown(text)` sanitizes terminal control sequences, renders links as plain text plus URLs (not clickable terminal links), and renders images as `[image]`. The base `Markdown` component from `@bastani/atomic-tui` also accepts per-instance `{ hyperlinks: false, images: false }` in its sixth constructor argument.
 - **Tool renderers:** In `renderCall`, return only the call title; in `renderResult`, return unframed result content (or `ToolBlockRecords` when multiple results need separate connectors). Atomic supplies the state glyph and outer connectors.
-- **MCP headers:** Bundled Model Context Protocol (MCP) tools (`mcp__<server>__<tool>`) render `<server>/<tool>` in the call header before results arrive—including on resumed sessions before the server connects—without opening connections or exposing tool arguments.
+- **MCP headers:** Bundled Model Context Protocol (MCP) tools (`mcp__<server>__<tool>`) render `<server>/<tool>` in the call header before results arrive. This is also true on resumed sessions before the server connects. They do not open connections, or expose tool arguments.
 
 ### Heartbeat blocks (`HeartbeatBlock`)
 
@@ -81,16 +81,16 @@ Each row inside `records` is either a `string` (truncated to width with `…`) o
 ### Experimental: embedded chat host (`ChatSessionHost`)
 
 <Warning>
-`ChatSessionHost` is an experimental internal host exported from `@bastani/atomic` for embedded chats. It isn't yet a guaranteed stable extension API and might change across releases.
+`ChatSessionHost` is an experimental internal host exported from `@bastani/atomic` for embedded chats. It is not yet a guaranteed stable extension API and might change across releases.
 </Warning>
 
 When embedding `ChatSessionHost`, follow these rules:
 
-- Forward the complete object returned by `ctx.ui.getChatRenderSettings()` (which includes `getToolDefinition`, `getCustomMessageRenderer`, and optional `createToolComponent` and `createCustomMessageComponent` factories) instead of copying only `getToolDefinition`, so tool renderers and repaint or expansion settings stay intact.
+- Forward the complete object that `ctx.ui.getChatRenderSettings()` returns. Do not copy only `getToolDefinition`. As a result, tool renderers, and repaint or expansion settings, stay intact. The object includes `getToolDefinition`, `getCustomMessageRenderer`, and optional `createToolComponent` and `createCustomMessageComponent` factories.
 - In custom message renderers, read `options.cwd` for the receiving chat's working directory instead of assuming `process.cwd()`.
 - `host.replaceMessages(messages)` starts a fresh unread baseline; pass `{ preserveUnread: true }` when applying a newer snapshot of the same conversation so unpainted arrivals stay unread.
 - Rows added with `host.appendExtraEntry()` remain in memory until disposal without writing private extension data to disk.
-- By default, Atomic keeps custom extension cards from saved chat history in memory when they scroll offscreen so stateful components aren't lost. If your renderer can recreate a component deterministically from its saved message, set `historyReplayable: true` as an own data property on the component so Atomic can discard and re-render it on demand to save memory.
+- By default, Atomic keeps custom extension cards from saved chat history in memory when they scroll offscreen so stateful components are not lost. Your renderer can make a component again deterministically from its saved message. Then set `historyReplayable: true` as an own data property on the component. As a result, Atomic can discard it, and render it again when necessary, to save memory.
 
 ## Custom component options {#custom-component-options}
 
@@ -101,7 +101,7 @@ The following table lists all options accepted by `ctx.ui.custom(factory, option
 | `handlesCtrlC` | `boolean` | Default `false` (Atomic closes the component on first `Ctrl+C`). Set `true` only if your component handles `Ctrl+C` cleanly itself. |
 | `handlesInternalUiAction` | `boolean` | If `true`, the component claims internal UI actions such as clicking the jump-to-bottom link. |
 | `signal` | `AbortSignal` | Dismisses the component and releases input ownership on abort (resolves `undefined` in CLI TUI; rejects with `signal.reason` in embedded SDK TUI hosts). |
-| `purpose` | `"prompt" \| "navigation"` | Default `"prompt"` (for approvals and required decisions). Pass `"navigation"` for inspection or browsing views: suppresses prompt status events and hides `setWidget()` widgets, the agent panel, and queued previews while mounted inline (overlays don't hide them). |
+| `purpose` | `"prompt" \| "navigation"` | Default `"prompt"` (for approvals and required decisions). Pass `"navigation"` for inspection or browsing views: suppresses prompt status events and hides `setWidget()` widgets, the agent panel, and queued previews while mounted inline (overlays do not hide them). |
 | `blocked` | `{ kind: "question" \| "permission" \| "auth"; message: string }` | Reports Atomic as blocked through [program status](/terminal-setup#program-status). Inline components report blocked while visible; overlays report blocked until `done()` or `signal` abort even when hidden or covered. |
 | `overlay` | `boolean` | If `true`, mounts the component as a floating overlay. |
 | `overlayOptions` | `OverlayOptions \| (() => OverlayOptions)` | Static or dynamic overlay size, anchor, margins, and responsive visibility. |
@@ -109,7 +109,13 @@ The following table lists all options accepted by `ctx.ui.custom(factory, option
 | `deferInlineCustomUiFocus` | `boolean` | Overlay-only. If `true`, keeps pending inline custom UI deferred in the background while the overlay holds focus. |
 | `reserveTranscriptRows` | `boolean` | Overlay-only option for blocking bottom-anchored dialogs (`bottom-left`, `bottom-center`, `bottom-right`; rejects `row` and nonzero `offsetY`). Leaves at least six transcript rows visible above the overlay and extends scrollback. Embed `OVERLAY_ACTIVE_ROW_MARKER` (from `@bastani/atomic`) once per frame in the active row so Atomic windows cropped overlays around it on short terminals. |
 
-Main-chat inline custom UIs share the editor slot: completing an older mount leaves the active one visible, closing the active mount restores the previous pending inline UI, and the main editor returns only after the last inline owner closes. Reserving bottom prompts wait out of view while inline navigation or an overlay with `deferInlineCustomUiFocus` holds input.
+Main-chat inline custom UIs share the editor slot:
+
+- When an older mount completes, the active one stays visible.
+- When the active mount closes, the previous pending inline UI is shown again.
+- The main editor is shown again only after the last inline owner closes.
+
+Reserving bottom prompts wait out of view while inline navigation, or an overlay with `deferInlineCustomUiFocus`, holds input.
 
 Overlays inspecting host inline custom UI state through `ctx.ui.getHostCustomUiState()` or `ctx.ui.onHostCustomUiStateChange()` receive `HostCustomUiState`:
 
@@ -164,13 +170,19 @@ Input handling and rendering follow these contracts:
 - **Async handlers:** Atomic evaluates async `handleInput()` return values when they settle; unhandled inputs fall through to whichever component holds focus when the promise settles.
 - **Pass-through overlays:** A focused overlay without `handleInput` lets fullscreen viewport keys and mouse wheel events scroll the transcript behind it.
 - **Non-overlay mouse behavior:** Focused inline components leave mouse scrolling, scrollbar dragging, and text selection with `@bastani/atomic-tui`.
-- **Line resets:** The TUI appends full Select Graphic Rendition (SGR) and Operating System Command 8 (OSC 8) resets at the end of every rendered line; reapply styles per line or use `wrapTextWithAnsi()`.
+- **Line resets:** The TUI appends full Select Graphic Rendition (SGR) and Operating System Command 8 (OSC 8) resets at the end of each rendered line. Apply styles again on each line, or use `wrapTextWithAnsi()`.
 
 See [`@bastani/atomic-tui` Component interface](/libraries/tui#component-interface) for every base `Component` member (`render`, `renderSized`, `renderOffscreen`, `handleMouse`, `paintedRowKey`, `selectionRows`, `selectionTextMayChangeOnReplay`, `historyReplayable`, `wantsKeyRelease`, `capturesViewportInput`, `invalidate`).
 
 ## Focusable interface (IME support)
 
-Components that display a text cursor and support Chinese, Japanese, and Korean (CJK) and Input Method Editor (IME) input must implement `Focusable` (`focused: boolean`), emit `CURSOR_MARKER` right before `renderFakeCursor(...)`, and—for container dialogs wrapping an `Input` or `Editor`—propagate `focused` down to the child input. See [`@bastani/atomic-tui` Focusable interface](/libraries/tui#focusable-interface-ime-support) for the full implementation pattern.
+Components that show a text cursor, and support Chinese, Japanese, and Korean (CJK) and Input Method Editor (IME) input, must do these steps:
+
+- Implement `Focusable` (`focused: boolean`).
+- Emit `CURSOR_MARKER` immediately before `renderFakeCursor(...)`.
+- For container dialogs that wrap an `Input` or `Editor`, send `focused` down to the child input.
+
+For the full implementation pattern, see [`@bastani/atomic-tui` Focusable interface](/libraries/tui#focusable-interface-ime-support).
 
 ## Keyboard input
 
@@ -190,7 +202,7 @@ The `Theme` object passed to Atomic extension callbacks (`ctx.ui.custom`, `setWi
 
 ### Why pre-baked theme strings go stale
 
-If a component bakes ANSI color codes into a child `Text` string in its constructor and never rebuilds that string on `invalidate()`, the cached child keeps the old theme's ANSI codes even after its render cache clears:
+A component can put ANSI color codes into a child `Text` string in its constructor, and never build that string again on `invalidate()`. Then the cached child keeps the ANSI codes of the old theme, also after its render cache clears:
 
 ```typescript
 import type { Theme } from "@bastani/atomic";
@@ -282,7 +294,7 @@ class ChecklistPanel extends Container {
 }
 ```
 
-Rebuild in `invalidate()` whenever you pre-bake `theme.fg()` or `theme.bg()` into child components, cache `highlightCode()` output, or construct themed child trees in the constructor. You don't need this pattern when passing theme callbacks evaluated during `render()`, using plain layout containers, or computing styled lines fresh inside `render()`.
+Rebuild in `invalidate()` whenever you pre-bake `theme.fg()` or `theme.bg()` into child components, cache `highlightCode()` output, or construct themed child trees in the constructor. You do not need this pattern when passing theme callbacks evaluated during `render()`, using plain layout containers, or computing styled lines fresh inside `render()`.
 
 ## Debug logging {#debug-logging}
 
@@ -363,7 +375,7 @@ Each rendered frame updates `tui.mode` to match the active renderer and invalida
 
 ### Host-native session picker {#host-native-session-picker}
 
-Use `ctx.ui.hostSessionPicker(request)` for responsive session-list navigation and search even while an extension is busy. This capability exists in interactive terminal sessions and is absent in headless Remote Procedure Call (RPC) or print mode; report that limitation instead of building a fallback picker:
+Use `ctx.ui.hostSessionPicker(request)` for responsive session-list navigation and search even while an extension is busy. This capability exists in interactive terminal sessions. It is absent in headless Remote Procedure Call (RPC) or print mode. Report that limitation. Do not build a fallback picker:
 
 ```typescript
 const picker = ctx.ui.hostSessionPicker?.({
@@ -384,13 +396,13 @@ picker.update(await loadMoreRows()); // Merge late rows into the open picker
 const path = await picker.result; // Selected row's path, or undefined on cancel
 ```
 
-Each row renders two lines (`name` or `firstMessage`, then age, message count, and summary). Set `title` and `detail` on rows to override those lines for non-session items such as runs; search matches `title`, `detail`, and the row's other text fields.
+Each row renders two lines (`name` or `firstMessage`, then age, message count, and summary). To override those lines for non-session items, such as runs, set `title` and `detail` on rows. Search matches `title`, `detail`, and the other text fields of the row.
 
-Set `request.title` for the heading (default `Resume session`), and set `variant: "runs"` (default `"sessions"`) for non-session rows so the heading defaults to `Resume run` and Atomic hides session-only filters and path keys. Set `canDelete: false` on a row to disable `Ctrl+D` deletion even when `onDelete` is provided. Keep a row until deletion finishes, then remove it with `update()` or report errors with `error()`; rows can't be selected while deletion is pending.
+Set `request.title` for the heading (default `Resume session`). For non-session rows, set `variant: "runs"` (default `"sessions"`). Then the heading is `Resume run` by default, and Atomic hides session-only filters and path keys. Set `canDelete: false` on a row to disable `Ctrl+D` deletion even when `onDelete` is provided. Keep a row until deletion finishes, then remove it with `update()` or report errors with `error()`; rows cannot be selected while deletion is pending.
 
 ### Host-native input form {#host-native-input-form}
 
-Use `ctx.ui.hostInputForm(request)` for a structured inline form in the editor slot (**Tab** / **Shift+Tab**, arrow keys, configured keybindings, **Enter**, **Esc**, and `Ctrl+C`). The promise rejects with `"The host could not read this input form."` if the host can't read the form:
+Use `ctx.ui.hostInputForm(request)` for a structured inline form in the editor slot (**Tab** / **Shift+Tab**, arrow keys, configured keybindings, **Enter**, **Esc**, and `Ctrl+C`). The promise rejects with `"The host could not read this input form."` if the host cannot read the form:
 
 ```typescript
 try {

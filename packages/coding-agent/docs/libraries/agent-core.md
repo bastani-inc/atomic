@@ -127,7 +127,7 @@ Control how batches of tool calls run through `toolExecution` in `AgentOptions` 
 
 `beforeToolCall` runs after `tool_execution_start` and argument validation (and after assistant `message_end` listeners settle on `Agent`, so `agent.state` already contains the assistant message). It can block execution with `{ block: true, reason }` and attach `terminate: true`. `afterToolCall` runs after tool execution finishes and before `tool_execution_end` and tool-result events.
 
-`afterToolCall` overrides merge field by field (`content`, `details`, `structuredContent`, `isError`, `usage`, and `terminate`) with no deep merge. Returning `content` without `structuredContent` drops the original `structuredContent` so the two can't fall out of sync; pass both to keep `structuredContent`.
+`afterToolCall` overrides merge field by field (`content`, `details`, `structuredContent`, `isError`, `usage`, and `terminate`) with no deep merge. Returning `content` without `structuredContent` drops the original `structuredContent` so the two cannot fall out of sync; pass both to keep `structuredContent`.
 
 Tools, blocked `beforeToolCall` results, and `afterToolCall` overrides can return `terminate: true` to skip the automatic follow-up LLM turn. Early termination takes effect only when every finalized tool result in that batch sets `terminate: true`. The loop also ends the run after a long run of identical failed calls; see [Repeated failures](#repeated-failures).
 
@@ -152,7 +152,7 @@ The following table summarizes the three turn lifecycle hooks:
 
 | Hook | When it runs | Return shape | Use it for |
 | --- | --- | --- | --- |
-| `prepareRequest` | Immediately before every conversational provider request (including the first), after pending messages emit; doesn't poll queues itself. A steer queued while it ran joins the same request: on an `Agent`, every such steer in `"all"` steering mode, and in one-at-a-time mode one when the boundary took no message. The steer emits its message events, and `prepareRequest` runs again for the same request, with `again: true`. This happens at most 3 times per request; a steer queued after the last time waits for the next boundary, as does steering the boundary held back. | `AgentRequestUpdate` (`{ context?, model?, thinkingLevel? }`) or `undefined` | Installing canonical persisted context, model, or thinking level for the request. |
+| `prepareRequest` | Immediately before every conversational provider request (including the first), after pending messages emit; does not poll queues itself. A steer queued while it ran joins the same request: on an `Agent`, every such steer in `"all"` steering mode, and in one-at-a-time mode one when the boundary took no message. The steer emits its message events, and `prepareRequest` runs again for the same request, with `again: true`. This happens at most 3 times per request; a steer queued after the last time waits for the next boundary, as does steering the boundary held back. | `AgentRequestUpdate` (`{ context?, model?, thinkingLevel? }`) or `undefined` | Installing canonical persisted context, model, or thinking level for the request. |
 | `finishTurn` | After the assistant message and all tool results finalize, before `turn_end` (runs on normal, error, and aborted responses). | `{ action: "continue" } \| { action: "end" } \| undefined` | Stopping a run immediately after `turn_end` without polling queues (`"end"`), or guaranteeing one more request on a normal response (`"continue"`), except after a run of identical failed calls (see [Repeated failures](#repeated-failures)). |
 | `prepareNextTurn` / `prepareNextTurnWithContext` | After `turn_end` only when the loop starts another turn, immediately before the next turn begins. | `AgentLoopTurnUpdate` (`{ context?, messages?, model?, thinkingLevel? }`) or `undefined` | Swapping context, model, or thinking level, or appending lifecycle-emitted `messages` between turns (for example, post-turn compaction). |
 
@@ -183,7 +183,7 @@ agent.prepareNextTurnWithContext = async (turn, signal) => {
 
 On `Agent`, `prepareNextTurnWithContext(turn, signal)` receives the completed turn's `PrepareNextTurnContext` (`{ message, toolResults, context, newMessages }`) and takes precedence over `prepareNextTurn(signal)` if both are set. On low-level `agentLoop()`, `AgentLoopConfig.prepareNextTurn(context)` always receives `PrepareNextTurnContext`.
 
-On `finishTurn`, returning `{ action: "continue" }` on a normal response guarantees one more provider request (satisfied by tool results, steering, or follow-up scheduling when present, or a context-only request otherwise). Error and aborted responses remain hard exits, and the loop ignores their `finishTurn` decisions. A turn whose tool calls include the 25th identical failure in a row also ends the run, whatever `finishTurn` returns; see [Repeated failures](#repeated-failures). Don't return `{ action: "continue" }` unconditionally or the loop runs indefinitely.
+On `finishTurn`, if you return `{ action: "continue" }` on a normal response, one more provider request is certain. Tool results, steering, or follow-up scheduling satisfy it when they are present. If not, a context-only request satisfies it. Error and aborted responses remain hard exits, and the loop ignores their `finishTurn` decisions. A turn whose tool calls include the 25th identical failure in a row also ends the run, whatever `finishTurn` returns; see [Repeated failures](#repeated-failures). Do not return `{ action: "continue" }` unconditionally or the loop runs indefinitely.
 
 <Note>
 **Migrating from `shouldStopAfterTurn`:** Replace the removed `shouldStopAfterTurn` hook with `finishTurn`, returning `undefined` on `error` or `aborted` responses and `{ action: "end" }` when you want the run to stop after `turn_end`.
@@ -191,9 +191,9 @@ On `finishTurn`, returning `{ action: "continue" }` on a normal response guarant
 
 ### Continue and queued input
 
-Calling `continue()` on an empty or system-only transcript throws an error without consuming queues. Calling `continue()` on a non-assistant tail continues from the existing context (the loop polls steering messages at startup, while follow-ups wait until the response stops naturally). Pass `{ retryOf: omittedAssistantMessage }` to retry a previously omitted assistant reply under the same logical request ID.
+Calling `continue()` on an empty or system-only transcript throws an error without consuming queues. A call to `continue()` on a non-assistant tail continues from the existing context. The loop polls steering messages at startup. Follow-ups wait until the response stops naturally. Pass `{ retryOf: omittedAssistantMessage }` to retry a previously omitted assistant reply under the same logical request ID.
 
-Because an assistant tail can't be sent directly as a new prompt, `continue()` falls back to one queued steering batch, or else one queued follow-up batch (respecting queue mode):
+An assistant tail cannot go directly as a new prompt. For this reason, `continue()` falls back to one queued steering batch. If there is none, it uses one queued follow-up batch. It obeys the queue mode:
 
 ```typescript
 agent.steer({
@@ -205,7 +205,7 @@ agent.steer({
 await agent.continue();
 ```
 
-Call `await agent.promptQueuedMessages()` to start a turn from queued steering or follow-up messages regardless of what the transcript ends with; it returns `false` without starting a run if both queues are empty.
+To start a turn from queued steering or follow-up messages, call `await agent.promptQueuedMessages()`. This works for all transcript ends. If both queues are empty, it returns `false`, and does not start a run.
 
 ### Event types
 
@@ -321,7 +321,7 @@ const agent = new Agent({
 ```
 
 <Note>
-**No-throw contracts (`StreamFn` and `convertToLlm`):** `StreamFn` must never throw or reject for request, model, or runtime failures—always return an `AssistantMessageEventStream` and report failures through stream `error` events and a final `AssistantMessage` with `stopReason: "error"` or `"aborted"` and `errorMessage`. `convertToLlm` and `transformContext` must also never throw or reject. Call `setDefaultStreamFn(streamFn | undefined)` to register a process-wide fallback `StreamFn` when callers omit `streamFn`.
+**No-throw contracts (`StreamFn` and `convertToLlm`):** `StreamFn` must never throw or reject for request, model, or runtime failures. Always return an `AssistantMessageEventStream`. Report failures through stream `error` events, and a final `AssistantMessage` with `stopReason: "error"` or `"aborted"` and `errorMessage`. `convertToLlm` and `transformContext` must also never throw or reject. Call `setDefaultStreamFn(streamFn | undefined)` to register a process-wide fallback `StreamFn` when callers omit `streamFn`.
 </Note>
 
 ## Manage agent state and methods
@@ -417,9 +417,9 @@ agent.clearFollowUpQueue();
 agent.clearAllQueues();
 ```
 
-In one-at-a-time mode, a queue delivers one message per turn. To deliver several queued messages together in one turn, assign them the same batch token through `queuedMessageBatch` (returning a shared object for messages in one batch, or `undefined` for none).
+In one-at-a-time mode, a queue delivers one message per turn. To deliver many queued messages together in one turn, give them the same batch token through `queuedMessageBatch`. It returns a shared object for messages in one batch, or `undefined` for none.
 
-A one-at-a-time steering or follow-up queue then delivers the head message alongside consecutive queued messages sharing its batch token. `"all"` mode already delivers every queued message, unbatched messages still deliver one at a time, and messages moved forward by `prioritizeQueuedMessage` never batch with unprioritized messages. The following example queues two notes for one turn:
+A one-at-a-time steering or follow-up queue then delivers the head message alongside consecutive queued messages sharing its batch token. `"all"` mode already delivers all queued messages. Unbatched messages still deliver one at a time. Messages that `prioritizeQueuedMessage` moved forward never batch with unprioritized messages. The following example queues two notes for one turn:
 
 ```typescript
 const batches = new WeakMap<object, object>();
@@ -500,7 +500,7 @@ When a tool fails, throw an error or return `{ content, details, structuredConte
 
 ### Repeated failures
 
-When the model repeats a tool call that already failed, with the same tool, the same arguments, and the same error text, the loop adds one line to the end of the failed result's `content`. The line tells the model how many times the call has failed and that the preceding error says what to change. For example, a `read_file` call with the same missing path, made a second time, produces the following output (wrapped here for readability):
+The model can repeat a tool call that already failed, with the same tool, the same arguments, and the same error text. Then the loop adds one line to the end of the `content` of the failed result. The line tells the model how many times the call has failed and that the preceding error says what to change. For example, a `read_file` call with the same missing path, made a second time, produces the following output (wrapped here for readability):
 
 ```text
 ENOENT: no such file or directory, open 'notes.md'
@@ -515,9 +515,9 @@ The wording depends on where the call failed:
 | `prepareArguments` or schema validation | `... The error above says what to change; don't repeat the call unchanged.` | The count is followed by `and was not run`, because rejected arguments never reach `execute()` |
 | Anywhere else: an unknown tool name, a `beforeToolCall` block, `execute()`, or `afterToolCall` | `... The error above says what to change; repeat it unchanged only if something it depends on has changed.` | The same line |
 
-No call is ever skipped. The loop prepares, validates, and runs every call as usual, and adds the line only to a failure that has already happened, so polling a server until it starts keeps working.
+No call is ever skipped. The loop prepares, validates, and runs all calls as usual. It adds the line only to a failure that already occurred. As a result, a poll of a server until it starts continues to work.
 
-After 25 identical failures in a row, the loop ends the run after the tool calls of that response finish, instead of asking the model for another response. The loop still handles the 25th call normally: it runs unless its arguments were rejected. Its result's line says that the agent stopped and what to change. "In a row" means no other tool result and no user message came between the failures. The run ends even when the response's other calls succeed or a `finishTurn` hook asks to continue. For example, a model that keeps polling a server that never starts gets this line on its 25th identical `curl` call (wrapped here for readability):
+After 25 identical failures in a row, the loop ends the run after the tool calls of that response finish. It does not ask the model for a new response. The loop still handles the 25th call normally: it runs unless its arguments were rejected. Its result's line says that the agent stopped and what to change. "In a row" means no other tool result and no user message came between the failures. The run ends even when the response's other calls succeed or a `finishTurn` hook asks to continue. For example, a model that keeps polling a server that never starts gets this line on its 25th identical `curl` call (wrapped here for readability):
 
 ```text
 This exact call failed the same way 25 times in a row, so the agent stopped
@@ -528,10 +528,10 @@ pause.
 
 The loop applies these rules when counting failures:
 
-- **Arguments:** compared as JSON with object keys sorted, so `{ "a": 1, "b": 2 }` and `{ "b": 2, "a": 1 }` match. Each earlier result is compared with the call that issued it, even when a provider reuses a call ID. Arguments that can't be serialized as JSON, such as a `BigInt`, never match, so their failures get no line.
+- **Arguments:** compared as JSON with object keys sorted, so `{ "a": 1, "b": 2 }` and `{ "b": 2, "a": 1 }` match. Each earlier result is compared with the call that issued it, even when a provider reuses a call ID. Arguments that cannot be serialized as JSON, such as a `BigInt`, never match, so their failures get no line.
 - **Error text:** the result's text parts, without an earlier repeated-failure line.
 - **Window:** the transcript's latest 64 tool results, so the count continues across turns and after a session resumes.
-- **Same assistant message:** a call isn't compared with the other calls of its own assistant message. Calls in later messages count them.
+- **Same assistant message:** a call is not compared with the other calls of its own assistant message. Calls in later messages count them.
 - **Not counted:** aborted calls and calls made through `runToolCall()`.
 
 `afterToolCall` sees the result before the line is added. The `tool_execution_end` event and the tool result message include it.
@@ -586,9 +586,9 @@ Replace the following:
 Your proxy server must expose `POST PROXY_URL/api/stream` with the following contract:
 
 - **Request headers:** `Authorization: Bearer AUTH_TOKEN` and `Content-Type: application/json`.
-- **Request JSON body:** `{ model, context, options }`, where `model` is the serialized `Model`, `context` is the `TranscriptContext`, and `options` carries the serializable `SimpleStreamOptions` fields (`temperature`, `samplingParams`, `maxTokens`, `reasoning`, `cacheRetention`, `sessionId`, `disableContinuation`, `headers`, `metadata`, `transport`, `thinkingBudgets`, and `maxRetryDelayMs`).
-- **Error responses:** On non-2xx HTTP responses, `streamProxy()` reads `{ "error": "..." }` from the JSON response body when present (falling back to the HTTP status text) and emits a stream `error` event.
-- **Streaming response (Server-Sent Events (SSE)):** Return newline-delimited `data: <JSON>` lines where each `<JSON>` payload is a `ProxyAssistantMessageEvent` (the same event vocabulary as `AssistantMessageEvent` with `partial` omitted to save bandwidth; `streamProxy()` reconstructs `partial` client-side).
+- **Request JSON body:** `{ model, context, options }`. `model` is the serialized `Model`. `context` is the `TranscriptContext`. `options` has the serializable `SimpleStreamOptions` fields: `temperature`, `samplingParams`, `maxTokens`, `reasoning`, `cacheRetention`, `sessionId`, `disableContinuation`, `headers`, `metadata`, `transport`, `thinkingBudgets`, and `maxRetryDelayMs`.
+- **Error responses:** On non-2xx HTTP responses, `streamProxy()` reads `{ "error": "..." }` from the JSON response body, if it is present. If not, it uses the HTTP status text. Then it emits a stream `error` event.
+- **Streaming response (Server-Sent Events (SSE)):** Return newline-delimited `data: <JSON>` lines. Each `<JSON>` payload is a `ProxyAssistantMessageEvent`. It uses the same event vocabulary as `AssistantMessageEvent`, without `partial`, to save bandwidth. `streamProxy()` builds `partial` again on the client side.
 
 The following table lists every `ProxyAssistantMessageEvent` payload type:
 
@@ -608,7 +608,7 @@ If the server closes the HTTP stream cleanly without sending a terminal `done` o
 
 ## Use the low-level loop directly
 
-Use `agentLoop()` and `agentLoopContinue()` directly when you don't need the stateful `Agent` wrapper:
+Use `agentLoop()` and `agentLoopContinue()` directly when you do not need the stateful `Agent` wrapper:
 
 ```typescript
 import {
@@ -675,10 +675,10 @@ The following table maps common runtime errors to their cause and fix:
 | `Agent is already processing` (`prompt()` throws `...a prompt. Use steer() or followUp()...`; `continue()` and `promptQueuedMessages()` throw `...Wait for completion before continuing.`; `reset()` throws `...Wait for completion before resetting.`) | You called `prompt()`, `continue()`, `promptQueuedMessages()`, or `reset()` while a run was active. | Queue input with `steer()` or `followUp()`, or `await agent.waitForIdle()` first. |
 | `No messages to continue from` | You called `continue()` on an empty or system-only transcript. | Start the conversation with `agent.prompt(...)` instead. |
 | `Cannot continue from message role: assistant` | You called `continue()` when the last message was an assistant reply and both queues were empty. | Send a new prompt with `prompt()`, or queue a message with `steer()` or `followUp()` before calling `continue()`. |
-| Loop never ends when using `finishTurn` | Your `finishTurn` callback returned `{ action: "continue" }` unconditionally. | Return `{ action: "continue" }` only while your stop condition isn't met, and return `undefined` (or `{ action: "end" }`) to stop. |
+| Loop never ends when using `finishTurn` | Your `finishTurn` callback returned `{ action: "continue" }` unconditionally. | Return `{ action: "continue" }` only while your stop condition is not met, and return `undefined` (or `{ action: "end" }`) to stop. |
 | `Connection closed by proxy server before the response completed` | Your proxy SSE endpoint closed the stream without emitting a `done` or `error` event. | Ensure `POST /api/stream` always flushes a terminal `done` or `error` SSE event before closing the response. |
 
-## What's next
+## Next steps
 
 Explore these companion packages to build a complete integration:
 
