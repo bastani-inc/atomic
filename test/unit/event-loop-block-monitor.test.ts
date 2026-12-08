@@ -45,7 +45,10 @@ const CHILD_TEST_TIMEOUT_MS = CHILD_LOAD_TIMEOUT_MS + CHILD_RUN_TIMEOUT_MS + 10_
 /** The line the fixture prints once it has loaded. */
 const LOADED = "event-loop-block-monitor fixture loaded";
 
-/** The monitor has no platform branches, so the tests that start Node and Bun on it run on one platform. */
+/**
+ * The monitor has no platform branch: one long block per runtime checks it on every platform, from the child's start,
+ * its profiler and its log file; the tests that start Node and Bun for the rest of its behaviour run on one platform.
+ */
 const SPAWNS_RUNTIMES = process.platform === "linux";
 
 const RUNTIMES = [
@@ -291,7 +294,7 @@ function blocksNaming(records: readonly LogRecord[], functionName: string): LogR
 }
 
 for (const runtime of RUNTIMES) {
-	describe.runIf(SPAWNS_RUNTIMES)(`the event-loop block diagnostic on ${runtime.name}`, () => {
+	describe(`the event-loop block diagnostic on ${runtime.name}`, () => {
 		test(
 			"records a long block once, with a stack through the function that held the loop, and not a brief one",
 			async () => {
@@ -339,7 +342,7 @@ for (const runtime of RUNTIMES) {
 			CHILD_TEST_TIMEOUT_MS,
 		);
 
-		test(
+		test.runIf(SPAWNS_RUNTIMES)(
 			"counts a block in the phase it ran in when the phase ends in the same task (#5520)",
 			async () => {
 				const log = join(temp, "blocks.jsonl");
@@ -369,7 +372,7 @@ for (const runtime of RUNTIMES) {
 			CHILD_TEST_TIMEOUT_MS,
 		);
 
-		test(
+		test.runIf(SPAWNS_RUNTIMES)(
 			"counts the current block at exit without printing to the terminal (#5377)",
 			async () => {
 				const log = join(temp, "blocks.jsonl");
@@ -393,7 +396,7 @@ for (const runtime of RUNTIMES) {
 		);
 
 		if (runtime.name === "Bun") {
-			test(
+			test.runIf(SPAWNS_RUNTIMES)(
 				"writes to event-loop-blocks.jsonl in the agent directory when no log is named",
 				async () => {
 					const { report } = await runChild(runtime, { ATOMIC_EVENT_LOOP_BLOCK_MS: String(THRESHOLD_MS) });
@@ -406,7 +409,7 @@ for (const runtime of RUNTIMES) {
 				CHILD_TEST_TIMEOUT_MS,
 			);
 
-			test(
+			test.runIf(SPAWNS_RUNTIMES)(
 				"starts nothing and writes nothing while the threshold is unset",
 				async () => {
 					const log = join(temp, "blocks.jsonl");
