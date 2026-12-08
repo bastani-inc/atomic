@@ -3081,10 +3081,13 @@ class IntercomBroker {
     if (this.sharedStorageSetting === undefined) {
       const { openLocalEndedChildQueueStore } = await loadEndedChildQueueStore();
       // Checked before the store creates its file, also once its storage code loaded: the directory may have gone meanwhile.
-      if (!this.holdsIntercomDirectory()) throw new Error("its Intercom directory was removed");
-      store = await openLocalEndedChildQueueStore(getBrokerEndedChildQueuePath(), this.instanceId, retire, continuity, () =>
-        this.holdsIntercomDirectory(),
-      );
+      const directory = this.intercomDirectory;
+      if (directory === undefined || !this.holdsIntercomDirectory()) throw new Error("its Intercom directory was removed");
+      store = await openLocalEndedChildQueueStore(getBrokerEndedChildQueuePath(), this.instanceId, retire, continuity, {
+        path: directory.path,
+        identity: directory.identity,
+        held: () => this.holdsIntercomDirectory(),
+      });
     } else {
       await this.multiNodeFirstAttempt;
       const router = this.multiNode;

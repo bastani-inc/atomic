@@ -1,19 +1,7 @@
-import {
-	close,
-	constants,
-	existsSync,
-	type FSWatcher,
-	open,
-	readdirSync,
-	statSync,
-	unlinkSync,
-	watch,
-	write,
-} from "node:fs";
+import { close, existsSync, type FSWatcher, open, readdirSync, statSync, unlinkSync, watch, write } from "node:fs";
 import {
 	lstat,
 	mkdir,
-	open as openAsync,
 	readdir,
 	readFile,
 	realpath,
@@ -87,6 +75,8 @@ import {
 	type BeginContendedAnswer,
 	type ConnectionAnswer,
 	type ConnectionRequest,
+	type HeldDirectoryIdentity,
+	type HeldOpenHolderAnswer,
 	type LeadAnswer,
 	type LeadRequest,
 	type ReadTransactionRequest,
@@ -179,43 +169,68 @@ function isVanishedTicket(error: unknown): boolean {
 	return isMissingFile(error) || ((error as NodeJS.ErrnoException).code === "EPERM" && platform() === "win32");
 }
 
+type HeldDirectoryGuard = HeldDirectoryIdentity & { readonly held?: () => boolean };
+
+function checkHeld(guard?: HeldDirectoryGuard): boolean {
+	if (guard === undefined) return true;
+	return guard.held === undefined ? true : guard.held();
+}
+
+function heldDirIdentity(guard?: HeldDirectoryGuard): HeldDirectoryIdentity | undefined {
+	if (guard === undefined) return undefined;
+	return { path: guard.path, identity: guard.identity };
+}
+
 /**
  * Creates a sibling side-artifact directory (`-holders`, `-writers`, `-wakes`). When `directoryHeld` is provided,
- * verifies the caller's parent directory is still held and creates only the leaf directory non-recursively so a
- * removed parent directory is never recreated.
+ * runs the directory-identity check and non-recursive `mkdir` together on the connection thread so a removed parent
+ * directory is never recreated and no event-loop I/O is added.
  */
-async function ensureSiblingDirectory(directory: string, directoryHeld?: () => boolean): Promise<void> {
+async function ensureSiblingDirectory(
+	directory: string,
+	directoryHeld?: HeldDirectoryGuard,
+	heldThread?: ThreadConnection,
+): Promise<void> {
 	if (directoryHeld === undefined) {
 		await mkdir(directory, { recursive: true });
 		return;
 	}
-	if (!directoryHeld()) throw new Error(`${dirname(directory)} was removed`);
-	try {
-		await mkdir(directory);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException | undefined)?.code !== "EEXIST") throw error;
-	}
-	if (!directoryHeld()) throw new Error(`${dirname(directory)} was removed`);
+	if (!checkHeld(directoryHeld) || heldThread === undefined) throw new Error(`${dirname(directory)} was removed`);
+	await heldThread.request({ kind: "heldFs", op: "mkdir", dir: heldDirIdentity(directoryHeld)!, target: directory });
+	if (!checkHeld(directoryHeld)) throw new Error(`${dirname(directory)} was removed`);
 }
 
 /**
  * Writes an empty queue entry, making its directory only when it is missing, as it is the first time the database
- * is contended: a writer joining the queue makes no more round trips off the event loop than it must.
+ * is contended: a writer joining the queue makes no more round trips off the event loop than it must. When
+ * `directoryHeld` is provided, checks directory identity on the connection thread immediately before mutating and
+ * never unlinks `path` after hold loss, preserving any replacement directory's files.
  */
-async function writeEntry(path: string, flag: "wx" | "w", directoryHeld?: () => boolean): Promise<void> {
-	if (directoryHeld !== undefined && !directoryHeld()) throw new Error(`${dirname(dirname(path))} was removed`);
-	try {
-		await writeFile(path, "", { flag });
-	} catch (error) {
-		if (!isMissingFile(error)) throw error;
-		await ensureSiblingDirectory(dirname(path), directoryHeld);
-		if (directoryHeld !== undefined && !directoryHeld()) throw new Error(`${dirname(dirname(path))} was removed`);
-		await writeFile(path, "", { flag });
+async function writeEntry(
+	path: string,
+	flag: "wx" | "w",
+	directoryHeld?: HeldDirectoryGuard,
+	heldThread?: ThreadConnection,
+): Promise<void> {
+	if (directoryHeld === undefined) {
+		try {
+			await writeFile(path, "", { flag });
+		} catch (error) {
+			if (!isMissingFile(error)) throw error;
+			await ensureSiblingDirectory(dirname(path));
+			await writeFile(path, "", { flag });
+		}
+		return;
 	}
-	if (directoryHeld !== undefined && !directoryHeld()) {
-		if (flag === "wx") await unlink(path).catch(() => {});
-		throw new Error(`${dirname(dirname(path))} was removed`);
-	}
+	if (!checkHeld(directoryHeld) || heldThread === undefined) throw new Error(`${dirname(dirname(path))} was removed`);
+	await heldThread.request({
+		kind: "heldFs",
+		op: "writeEntry",
+		dir: heldDirIdentity(directoryHeld)!,
+		target: path,
+		flag,
+	});
+	if (!checkHeld(directoryHeld)) throw new Error(`${dirname(dirname(path))} was removed`);
 }
 
 /** A queue entry and when its owner last marked it live, on the database clock. */
@@ -267,7 +282,8 @@ class SqliteWriteQueue {
 	readonly directory: string;
 	private readonly noticeDirectory: string;
 	private readonly degraded: (reason: StorageWriterQueueDegradedReason, cause: unknown) => void;
-	private readonly directoryHeld?: () => boolean;
+	private readonly directoryHeld?: HeldDirectoryGuard;
+	private readonly heldThread?: ThreadConnection;
 	/** Now on the database's clock, in milliseconds, read where the connection runs. */
 	readonly now: () => number | Promise<number>;
 	private observedAt: number | undefined;
@@ -281,13 +297,15 @@ class SqliteWriteQueue {
 		databasePath: string,
 		degraded: (reason: StorageWriterQueueDegradedReason, cause: unknown) => void,
 		now: () => number | Promise<number>,
-		directoryHeld?: () => boolean,
+		directoryHeld?: HeldDirectoryGuard,
+		heldThread?: ThreadConnection,
 	) {
 		this.directory = `${databasePath}-writers`;
 		this.noticeDirectory = `${databasePath}-wakes`;
 		this.degraded = degraded;
 		this.now = now;
 		this.directoryHeld = directoryHeld;
+		this.heldThread = heldThread;
 	}
 
 	/** Marks this process as running now: time from here until its next look at the queue is time it was seen to run. */
@@ -367,21 +385,55 @@ class SqliteWriteQueue {
 
 	/**
 	 * Writes the ticket's release notice, then the ticket, so a writer that finds the ticket can always touch its
-	 * notice. A ticket that cannot be written takes its notice with it; `wx` never takes over another writer's files.
+	 * notice. A ticket that cannot be written takes its notice with it only while the held directory still belongs to
+	 * this caller; `wx` never takes over another writer's files.
 	 */
 	async create(ticket: SqliteWriteTicket, flag: "wx" | "w"): Promise<void> {
-		await writeEntry(ticket.noticePath, flag, this.directoryHeld);
+		await writeEntry(ticket.noticePath, flag, this.directoryHeld, this.heldThread);
 		try {
-			await writeEntry(ticket.path, flag, this.directoryHeld);
+			await writeEntry(ticket.path, flag, this.directoryHeld, this.heldThread);
 			waitingHere.add(ticket.path);
 		} catch (error) {
 			try {
-				await unlink(ticket.noticePath);
+				await this.unlinkEntryPath(ticket.noticePath);
 			} catch (cleanup) {
 				this.removalFailed(cleanup);
 			}
 			throw error;
 		}
+	}
+
+	/** Unlinks one writer-queue path, skipping cleanup once a held directory is lost. */
+	private async unlinkEntryPath(path: string): Promise<void> {
+		if (this.directoryHeld === undefined) {
+			await unlink(path);
+			return;
+		}
+		if (!checkHeld(this.directoryHeld) || this.heldThread === undefined) return;
+		await this.heldThread.request({
+			kind: "heldFs",
+			op: "unlink",
+			dir: heldDirIdentity(this.directoryHeld)!,
+			target: path,
+		});
+	}
+
+	/** Touches a ticket file to keep it live, checking a held directory on the connection thread immediately before `utimes`. */
+	async touchTicket(path: string, timeMs: number): Promise<void> {
+		if (this.directoryHeld === undefined) {
+			const now = new Date(timeMs);
+			await utimes(path, now, now);
+			return;
+		}
+		if (!checkHeld(this.directoryHeld) || this.heldThread === undefined)
+			throw new Error(`${dirname(dirname(path))} was removed`);
+		await this.heldThread.request({
+			kind: "heldFs",
+			op: "utimes",
+			dir: heldDirIdentity(this.directoryHeld)!,
+			target: path,
+			timeMs,
+		});
 	}
 
 	/** A ticket's notice, then the ticket: removed in that order, so no notice outlives its ticket. */
@@ -399,6 +451,7 @@ class SqliteWriteQueue {
 	/** Removes an abandoned entry found while reading the queue. */
 	removeEntry(name: string): void {
 		for (const path of this.entryPaths(name)) {
+			if (this.directoryHeld !== undefined && !checkHeld(this.directoryHeld)) return;
 			try {
 				unlinkSync(path);
 			} catch (error) {
@@ -410,8 +463,9 @@ class SqliteWriteQueue {
 	/** Removes an entry off the event loop: a leaving writer's own, or an abandoned one a waiting writer found. */
 	async removeEntryOffLoop(name: string): Promise<void> {
 		for (const path of this.entryPaths(name)) {
+			if (this.directoryHeld !== undefined && !checkHeld(this.directoryHeld)) return;
 			try {
-				await unlink(path);
+				await this.unlinkEntryPath(path);
 			} catch (error) {
 				if (this.removalFailed(error)) return;
 			}
@@ -428,13 +482,29 @@ class SqliteWriteQueue {
 	 * meanwhile passes the turn to the next one. `except` is the releasing writer's own ticket, still on its way out.
 	 */
 	async wakeNext(except?: string): Promise<void> {
+		if (this.directoryHeld !== undefined && (!checkHeld(this.directoryHeld) || this.heldThread === undefined)) return;
 		if (!(await this.contendedOffLoop())) return;
+		const heldDir = heldDirIdentity(this.directoryHeld);
 		for (const ticket of await this.liveEntriesOffLoop(except)) {
+			if (this.directoryHeld !== undefined && !checkHeld(this.directoryHeld)) return;
+			const target = join(this.noticeDirectory, ticket.name);
 			try {
-				const now = new Date();
-				await utimes(join(this.noticeDirectory, ticket.name), now, now);
+				if (heldDir !== undefined) {
+					await this.heldThread!.request({
+						kind: "heldFs",
+						op: "utimes",
+						dir: heldDir,
+						target,
+						timeMs: Date.now(),
+					});
+				} else {
+					const now = new Date();
+					await utimes(target, now, now);
+				}
 				if (ticket.fresh) return;
 			} catch (error) {
+				if (this.directoryHeld !== undefined && error instanceof Error && error.message.endsWith("was removed"))
+					return;
 				if (!isVanishedTicket(error)) throw error;
 			}
 		}
@@ -491,6 +561,7 @@ class SqliteWriteQueue {
 	 * Entries are read together; the first failure in listing order that is not a vanished entry is thrown.
 	 */
 	private async liveEntriesOffLoop(except?: string): Promise<LiveEntry[]> {
+		if (this.directoryHeld !== undefined && !checkHeld(this.directoryHeld)) return [];
 		let names: string[];
 		try {
 			names = await readdir(this.directory);
@@ -544,9 +615,9 @@ class SqliteWriteTicket {
 	async keepLive(): Promise<boolean> {
 		if (performance.now() - this.refreshed < TICKET_REFRESH_MS) return false;
 		this.refreshed = performance.now();
-		const now = new Date(await this.queue.now());
+		const timeMs = await this.queue.now();
 		try {
-			await utimes(this.path, now, now);
+			await this.queue.touchTicket(this.path, timeMs);
 			return false;
 		} catch (error) {
 			if (!isVanishedTicket(error)) throw error;
@@ -662,15 +733,23 @@ class SqliteHolderRecord {
 	private readonly directory: string;
 	private readonly path: string;
 	private readonly unavailable: (cause: unknown) => void;
-	private readonly directoryHeld?: () => boolean;
+	private readonly directoryHeld?: HeldDirectoryGuard;
+	private readonly heldThread?: ThreadConnection;
+	private workerOwned = false;
 
 	/** `unavailable` records a failure to keep the record, or to remove an exited process's. */
-	constructor(databasePath: string, unavailable: (cause: unknown) => void, directoryHeld?: () => boolean) {
+	constructor(
+		databasePath: string,
+		unavailable: (cause: unknown) => void,
+		directoryHeld?: HeldDirectoryGuard,
+		heldThread?: ThreadConnection,
+	) {
 		this.directory = holderDirectory(databasePath);
 		holderSequence += 1;
 		this.path = join(this.directory, `${process.pid}-${holderSequence}`);
 		this.unavailable = unavailable;
 		this.directoryHeld = directoryHeld;
+		this.heldThread = heldThread;
 	}
 
 	/**
@@ -680,24 +759,34 @@ class SqliteHolderRecord {
 	 */
 	async open(prepared?: Promise<HolderDirectory>): Promise<void> {
 		try {
-			const directory = await (prepared ?? prepareHolderDirectory(this.directory, this.directoryHeld));
+			if (this.directoryHeld !== undefined) {
+				if (!checkHeld(this.directoryHeld) || this.heldThread === undefined)
+					throw new Error(`${dirname(this.directory)} was removed`);
+				const opened = (await this.heldThread.request({
+					kind: "heldFs",
+					op: "openHolder",
+					dir: heldDirIdentity(this.directoryHeld)!,
+					holderDir: this.directory,
+					target: this.path,
+				})) as HeldOpenHolderAnswer;
+				this.workerOwned = true;
+				for (const cause of opened.removalFailures) this.unavailable(cause);
+				if (!checkHeld(this.directoryHeld)) {
+					await this.closeWorkerHolder();
+					throw new Error(`${dirname(this.directory)} was removed`);
+				}
+				return;
+			}
+			const directory = await (prepared ?? prepareHolderDirectory(this.directory));
 			for (const cause of directory.removalFailures) this.unavailable(cause);
 			if (directory.failure !== undefined) throw directory.failure;
-			if (this.directoryHeld !== undefined && !this.directoryHeld())
-				throw new Error(`${dirname(this.directory)} was removed`);
 			this.descriptor = await openFile(this.path, "w");
-			if (this.directoryHeld !== undefined && !this.directoryHeld()) {
-				const descriptor = this.descriptor;
-				this.descriptor = undefined;
-				await closeFile(descriptor).catch(() => {});
-				throw new Error(`${dirname(this.directory)} was removed`);
-			}
 		} catch (cause) {
 			this.unavailable(cause);
 		}
 	}
 
-	/** Open descriptor for writing on the connection thread; undefined once closed or degraded. */
+	/** Open descriptor for writing on the connection thread; undefined for worker-owned, closed, or degraded records. */
 	fd(): number | undefined {
 		return this.descriptor;
 	}
@@ -705,17 +794,38 @@ class SqliteHolderRecord {
 	/** Records a write failure observed on the connection thread, retiring the descriptor immediately. */
 	failed(cause: unknown): void {
 		const descriptor = this.descriptor;
+		const workerOwned = this.workerOwned;
 		this.descriptor = undefined;
 		this.unavailable(cause);
-		if (descriptor === undefined) return;
+		if (descriptor === undefined && !workerOwned) return;
 		this.writes = this.writes.then(async () => {
-			try {
-				await closeFile(descriptor);
-				if (this.directoryHeld === undefined || this.directoryHeld()) await unlink(this.path);
-			} catch {
-				// Already gone; a leftover record of an exited process is ignored and removed by whoever reads it.
-			}
+			if (workerOwned) await this.closeWorkerHolder();
+			else if (descriptor !== undefined) await this.closeAndUnlinkDescriptor(descriptor);
 		});
+	}
+
+	/**
+	 * Closes a worker-opened holder descriptor exclusively on the worker thread. The parent thread never touches
+	 * a worker-opened numeric descriptor (neither writes nor closes), preventing use or double-close of a reused fd.
+	 */
+	private async closeWorkerHolder(): Promise<void> {
+		if (!this.workerOwned) return;
+		this.workerOwned = false;
+		if (this.heldThread === undefined) return;
+		try {
+			await this.heldThread.request({ kind: "heldFs", op: "closeAndUnlinkHolder" });
+		} catch {
+			// Worker thread already closed (its `close` handler closes any open workerHolderFile).
+		}
+	}
+
+	private async closeAndUnlinkDescriptor(descriptor: number): Promise<void> {
+		try {
+			await closeFile(descriptor);
+			await unlink(this.path);
+		} catch {
+			// Already gone; a leftover record of an exited process is ignored and removed by whoever reads it.
+		}
 	}
 
 	/** Waits for any queued write or failure cleanup on this record to finish. */
@@ -738,7 +848,7 @@ class SqliteHolderRecord {
 
 	/** The process, this one or another, whose record says it took the write lock most recently; see `writeLockHolder`. */
 	latestHolder(): Promise<WriteLockHolder | undefined> {
-		return writeLockHolder(this.directory, basename(this.path));
+		return writeLockHolder(this.directory, basename(this.path), this.directoryHeld, this.heldThread);
 	}
 
 	async close(): Promise<void> {
@@ -748,22 +858,33 @@ class SqliteHolderRecord {
 
 	private async remove(): Promise<void> {
 		const descriptor = this.descriptor;
-		if (descriptor === undefined) return;
+		const workerOwned = this.workerOwned;
+		if (descriptor === undefined && !workerOwned) return;
 		this.descriptor = undefined;
-		try {
-			await closeFile(descriptor);
-			if (this.directoryHeld === undefined || this.directoryHeld()) await unlink(this.path);
-		} catch {
-			// Already gone; a leftover record of an exited process is ignored and removed by whoever reads it.
+		if (workerOwned) {
+			await this.closeWorkerHolder();
+			return;
 		}
+		if (descriptor !== undefined) await this.closeAndUnlinkDescriptor(descriptor);
 	}
 
 	/**
 	 * Every record has the same length and is written in place, so a reader never sees a shorter, stale tail. A
-	 * connection without a record, read-only or unable to create one, writes nothing.
+	 * connection without a record, read-only or unable to create one, writes nothing. Worker-owned records route
+	 * writes through the worker thread so a lost worker can never write to a reused parent descriptor.
 	 */
 	private write(record: string): Promise<void> {
 		this.writes = this.writes.then(async () => {
+			if (this.workerOwned) {
+				if (this.heldThread === undefined) return;
+				try {
+					await this.heldThread.request({ kind: "heldFs", op: "writeHolder", record });
+				} catch (cause) {
+					await this.closeWorkerHolder();
+					this.unavailable(cause);
+				}
+				return;
+			}
 			const descriptor = this.descriptor;
 			if (descriptor === undefined) return;
 			try {
@@ -789,12 +910,31 @@ type NativeOpenLocks = Pick<typeof native, "tryAdvisoryLock" | "trySharedAdvisor
 	Partial<Pick<typeof native, "tryAdvisoryLockAsync" | "trySharedAdvisoryLockAsync">>;
 
 interface HeldOpenLock {
-	readonly lock: { release(): void };
+	readonly lock?: { release(): void };
+	readonly workerThread?: ThreadConnection;
 	readonly path: string;
 	readonly target: string;
 }
 
 let nativeOpenLocks: NativeOpenLocks | null | undefined;
+let nativeOpenLocksPath: string | null | undefined;
+
+function openLocksModulePath(): string | null {
+	if (nativeOpenLocksPath === undefined) {
+		try {
+			try {
+				nativeOpenLocksPath = createRequire(import.meta.url).resolve("@bastani/atomic-natives");
+			} catch {
+				nativeOpenLocksPath = createRequire(pathToFileURL(process.execPath).href).resolve(
+					"@bastani/atomic-natives",
+				);
+			}
+		} catch {
+			nativeOpenLocksPath = null;
+		}
+	}
+	return nativeOpenLocksPath;
+}
 
 function openLocks(): NativeOpenLocks | null {
 	if (nativeOpenLocks === undefined) {
@@ -897,14 +1037,17 @@ async function acquireOpenLock(
 	filePath: string | undefined,
 	readOnly: boolean,
 	busyTimeoutMs: number,
-	directoryHeld?: () => boolean,
+	directoryHeld?: HeldDirectoryGuard,
+	heldThread?: ThreadConnection,
 ): Promise<HeldOpenLock | undefined> {
 	const locks = openLocks();
 	if (locks === null || filePath === undefined) return undefined;
+	const heldDir = heldDirIdentity(directoryHeld);
+	const workerNativePath = heldDir !== undefined && heldThread !== undefined ? openLocksModulePath() : null;
 	const started = performance.now();
 	let delay = 5;
 	for (;;) {
-		if (directoryHeld !== undefined && !directoryHeld()) throw new Error(`${dirname(filePath)} was removed`);
+		if (directoryHeld !== undefined && !checkHeld(directoryHeld)) throw new Error(`${dirname(filePath)} was removed`);
 		const target = await resolveOpenLockTarget(filePath, readOnly, directoryHeld === undefined);
 		if (target === undefined) {
 			if (directoryHeld !== undefined) throw new Error(`${dirname(filePath)} was removed`);
@@ -918,26 +1061,53 @@ async function acquireOpenLock(
 			!(await pathExists(`${target}.lock`))
 		)
 			return undefined;
-		if (directoryHeld !== undefined && !directoryHeld()) throw new Error(`${dirname(filePath)} was removed`);
+		if (directoryHeld !== undefined && !checkHeld(directoryHeld)) throw new Error(`${dirname(filePath)} was removed`);
 		let lock: { release(): void } | null = null;
+		let workerAcquired = false;
 		let refusal: unknown;
 		try {
-			lock =
-				locks.trySharedAdvisoryLockAsync === undefined
-					? legacySharedOpenLock(locks, sqliteFilePath(lockPath))
-					: await locks.trySharedAdvisoryLockAsync(sqliteFilePath(lockPath), 0);
+			if (heldDir !== undefined) {
+				if (heldThread === undefined || workerNativePath === null) {
+					throw new Error(`${dirname(filePath)} was removed`);
+				}
+				const outcome = await heldThread.request({
+					kind: "heldAcquireOpenLock",
+					dir: heldDir,
+					lockPath: sqliteFilePath(lockPath),
+					nativePath: workerNativePath,
+				});
+				workerAcquired = outcome === "acquired";
+			} else {
+				lock =
+					locks.trySharedAdvisoryLockAsync === undefined
+						? legacySharedOpenLock(locks, sqliteFilePath(lockPath))
+						: await locks.trySharedAdvisoryLockAsync(sqliteFilePath(lockPath), 0);
+			}
 		} catch (error) {
 			if (readOnly) return undefined;
-			if (directoryHeld !== undefined && isMissingOpenLockDir(error)) {
+			if (directoryHeld !== undefined && (isMissingOpenLockDir(error) || !checkHeld(directoryHeld))) {
 				throw new Error(`${dirname(filePath)} was removed`, { cause: error });
 			}
+			if (error instanceof Error && error.message.endsWith("was removed")) throw error;
 			if (await isPassingOpenLockRefusal(error, lockPath)) refusal = error;
 			else if (!isMissingOpenLockDir(error)) throw error;
 		}
+		if (workerAcquired) {
+			const held: HeldOpenLock = { workerThread: heldThread, path: sqliteFilePath(lockPath), target };
+			if (directoryHeld !== undefined && !checkHeld(directoryHeld)) {
+				await heldThread!.request({ kind: "heldReleaseOpenLock" }).catch(() => {});
+				throw new Error(`${dirname(filePath)} was removed`);
+			}
+			if (readOnly && !(await pathExists(target))) {
+				await releaseOpenLock(held, directoryHeld);
+				return undefined;
+			}
+			return held;
+		}
 		if (lock !== null) {
 			const held: HeldOpenLock = { lock, path: sqliteFilePath(lockPath), target };
-			if (directoryHeld !== undefined && !directoryHeld()) {
-				held.lock.release();
+			if (directoryHeld !== undefined && !checkHeld(directoryHeld)) {
+				lock.release();
 				throw new Error(`${dirname(filePath)} was removed`);
 			}
 			if (readOnly && !(await pathExists(target))) {
@@ -1100,15 +1270,23 @@ export async function sqliteWriterProcesses(path: string): Promise<number[]> {
 	return [...pids].sort((left, right) => left - right);
 }
 
-async function releaseOpenLock(openLock: HeldOpenLock | undefined, directoryHeld?: () => boolean): Promise<void> {
+async function releaseOpenLock(openLock: HeldOpenLock | undefined, directoryHeld?: HeldDirectoryGuard): Promise<void> {
 	if (openLock === undefined) return;
-	openLock.lock.release();
-	if (directoryHeld !== undefined && !directoryHeld()) return;
+	if (openLock.workerThread !== undefined) {
+		try {
+			await openLock.workerThread.request({ kind: "heldReleaseOpenLock" });
+		} catch {
+			// Worker already closed and released its open lock inside `close`.
+		}
+		return;
+	}
+	openLock.lock?.release();
+	if (directoryHeld !== undefined && !checkHeld(directoryHeld)) return;
 	try {
 		const exclusive = (await openLocks()?.tryAdvisoryLockAsync?.(openLock.path, 0)) ?? null;
 		if (exclusive !== null) {
 			try {
-				if (directoryHeld === undefined || directoryHeld()) await rm(openLock.path, { force: true });
+				if (directoryHeld === undefined || checkHeld(directoryHeld)) await rm(openLock.path, { force: true });
 			} finally {
 				exclusive.release();
 			}
@@ -1137,11 +1315,15 @@ interface HolderDirectory {
  * The first steps of opening a holder record in `directory`, which need no record yet: the directory made, and the
  * records of exited processes removed. Never rejects.
  */
-async function prepareHolderDirectory(directory: string, directoryHeld?: () => boolean): Promise<HolderDirectory> {
+async function prepareHolderDirectory(
+	directory: string,
+	directoryHeld?: HeldDirectoryGuard,
+	heldThread?: ThreadConnection,
+): Promise<HolderDirectory> {
 	const removalFailures: unknown[] = [];
 	try {
-		await ensureSiblingDirectory(directory, directoryHeld);
-		await removeExitedHolderRecords(directory, (cause) => removalFailures.push(cause));
+		await ensureSiblingDirectory(directory, directoryHeld, heldThread);
+		await removeExitedHolderRecords(directory, (cause) => removalFailures.push(cause), directoryHeld, heldThread);
 		return { removalFailures };
 	} catch (failure) {
 		return { failure, removalFailures };
@@ -1152,12 +1334,24 @@ async function prepareHolderDirectory(directory: string, directoryHeld?: () => b
  * Removes the records of exited processes, off the event loop. One another connection removed first is gone; any
  * other failure to remove one goes to `failed`, and the rest are still removed.
  */
-async function removeExitedHolderRecords(directory: string, failed: (cause: unknown) => void): Promise<void> {
+async function removeExitedHolderRecords(
+	directory: string,
+	failed: (cause: unknown) => void,
+	directoryHeld?: HeldDirectoryGuard,
+	heldThread?: ThreadConnection,
+): Promise<void> {
+	const heldDir = heldDirIdentity(directoryHeld);
 	for (const name of await readdir(directory)) {
 		const pid = holderPid(name);
 		if (pid === undefined || processAlive(pid)) continue;
+		if (directoryHeld !== undefined && (!checkHeld(directoryHeld) || heldThread === undefined)) return;
+		const target = join(directory, name);
 		try {
-			await unlink(join(directory, name));
+			if (heldDir !== undefined) {
+				await heldThread!.request({ kind: "heldFs", op: "unlink", dir: heldDir, target });
+			} else {
+				await unlink(target);
+			}
 		} catch (error) {
 			if (!isVanishedTicket(error)) failed(error);
 		}
@@ -1173,20 +1367,32 @@ interface LiveHolderRecord {
 }
 
 /** The records of live processes; the records of exited ones are removed. */
-async function liveHolderRecords(directory: string): Promise<LiveHolderRecord[]> {
+async function liveHolderRecords(
+	directory: string,
+	directoryHeld?: HeldDirectoryGuard,
+	heldThread?: ThreadConnection,
+): Promise<LiveHolderRecord[]> {
+	if (directoryHeld !== undefined && !checkHeld(directoryHeld)) return [];
 	let names: string[];
 	try {
 		names = await readdir(directory);
 	} catch {
 		return [];
 	}
+	const heldDir = heldDirIdentity(directoryHeld);
 	const live: LiveHolderRecord[] = [];
 	for (const name of names) {
 		const pid = holderPid(name);
 		if (pid === undefined) continue;
 		if (!processAlive(pid)) {
+			if (directoryHeld !== undefined && (!checkHeld(directoryHeld) || heldThread === undefined)) return live;
+			const target = join(directory, name);
 			try {
-				await unlink(join(directory, name));
+				if (heldDir !== undefined) {
+					await heldThread!.request({ kind: "heldFs", op: "unlink", dir: heldDir, target });
+				} else {
+					await unlink(target);
+				}
 			} catch {
 				// Another connection removed it first.
 			}
@@ -1219,10 +1425,15 @@ type WriteLockHolder = { readonly pid: number; readonly heldMs: number } | { rea
  * record could say so, no process is named; the processes of the other connections trying for the lock, not `own`, are
  * the candidates, one of which may hold it.
  */
-async function writeLockHolder(directory: string, own: string): Promise<WriteLockHolder | undefined> {
+async function writeLockHolder(
+	directory: string,
+	own: string,
+	directoryHeld?: HeldDirectoryGuard,
+	heldThread?: ThreadConnection,
+): Promise<WriteLockHolder | undefined> {
 	let held: { pid: number; since: number } | undefined;
 	const candidates = new Set<number>();
-	for (const record of await liveHolderRecords(directory)) {
+	for (const record of await liveHolderRecords(directory, directoryHeld, heldThread)) {
 		const { pid, heldSince, tryingSince } = record;
 		if (heldSince !== undefined && (held === undefined || heldSince > held.since)) held = { pid, since: heldSince };
 		if (record.name !== own && tryingSince !== undefined) candidates.add(pid);
@@ -1751,7 +1962,7 @@ class NodeSqliteDatabase implements SqliteDatabase {
 	/** This connection's record of when it holds the write lock, named in the error of a writer that gives up. */
 	private readonly holderRecord?: SqliteHolderRecord;
 	private readonly openLock?: HeldOpenLock;
-	private readonly directoryHeld?: () => boolean;
+	private readonly directoryHeld?: HeldDirectoryGuard;
 	private readonly lockUse = new WriteLockUse();
 	/**
 	 * This connection's file, as `fileIdentity` names it, and its part in sharing the file with the process's other
@@ -1785,7 +1996,7 @@ class NodeSqliteDatabase implements SqliteDatabase {
 		groupCommitHoldMs = DEFAULT_GROUP_COMMIT_HOLD_MS,
 		openLock?: HeldOpenLock,
 		fileGate?: { readonly file: string; readonly role: "holds" | "waits" },
-		directoryHeld?: () => boolean,
+		directoryHeld?: HeldDirectoryGuard,
 	) {
 		this.fileGate = fileGate;
 		const openFile =
@@ -1808,17 +2019,20 @@ class NodeSqliteDatabase implements SqliteDatabase {
 		this.openLock = openLock;
 		this.directoryHeld = directoryHeld;
 		this.executor = this.createExecutor(() => true);
+		const heldThread = connection instanceof ThreadConnection ? connection : undefined;
 		if (typeof transactionIdentity === "string") {
 			this.writeQueue = new SqliteWriteQueue(
 				transactionIdentity,
 				(reason, cause) => this.degraded(reason, cause),
 				() => send(connection, { kind: "now" }) as number | Promise<number>,
 				directoryHeld,
+				heldThread,
 			);
 			this.holderRecord = new SqliteHolderRecord(
 				transactionIdentity,
 				(cause) => this.degraded("holder-record-unavailable", cause),
 				directoryHeld,
+				heldThread,
 			);
 		}
 	}
@@ -3112,12 +3326,19 @@ async function openOnOwnThread(
 	path: string,
 	readOnly: boolean,
 	busyTimeoutMs: number,
+	reservedThread?: ThreadConnection,
+	heldDir?: HeldDirectoryIdentity,
 ): Promise<{ readonly connection: ThreadConnection; readonly location: string | null }> {
-	const { connection, location } = await ThreadConnection.open(path, {
+	const options = {
 		readOnly,
 		openAs: sqliteFilePath(path),
 		busyTimeoutMs,
-	});
+		...(heldDir === undefined ? {} : { heldDir }),
+	};
+	const { connection, location } =
+		reservedThread !== undefined
+			? await ThreadConnection.openExisting(reservedThread, path, options)
+			: await ThreadConnection.open(path, options);
 	return { connection, location: ordinarySqlitePath(location) };
 }
 
@@ -3128,42 +3349,22 @@ async function openOnOwnThread(
  *
  * When the file already exists (`EEXIST`), reads its identity with `stat` only: opening and closing a raw descriptor
  * on an existing SQLite file would drop this process's POSIX advisory (`fcntl`) locks on other open connections.
- * Never unlinks `targetFile` by pathname if `directoryHeld()` flips false, preserving any live file a replacement
- * broker initialized.
+ * Never unlinks `targetFile` by pathname if `directoryHeld` is lost, preserving any live file a replacement broker
+ * initialized.
  */
 async function ensureHeldDatabaseFile(
 	targetFile: string,
-	directoryHeld: () => boolean,
+	directoryHeld: HeldDirectoryGuard,
+	heldThread: ThreadConnection,
 ): Promise<{ readonly identity: string | undefined }> {
-	if (!directoryHeld()) throw new Error(`${dirname(targetFile)} was removed`);
-	let identity: string | undefined;
-	try {
-		const handle = await openAsync(targetFile, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL, 0o600);
-		try {
-			if (process.platform !== "win32") await handle.chmod(0o600);
-			const stats = await handle.stat({ bigint: true });
-			if (stats.ino !== 0n) identity = `${stats.dev}:${stats.ino}`;
-		} finally {
-			await handle.close();
-		}
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException | undefined)?.code !== "EEXIST") {
-			if (!directoryHeld()) throw new Error(`${dirname(targetFile)} was removed`, { cause: error });
-			throw error;
-		}
-		try {
-			const stats = await stat(targetFile, { bigint: true });
-			if (stats.ino !== 0n) identity = `${stats.dev}:${stats.ino}`;
-		} catch (statError) {
-			if (!directoryHeld()) throw new Error(`${dirname(targetFile)} was removed`, { cause: statError });
-			throw statError;
-		}
-	}
-	if (!directoryHeld()) throw new Error(`${dirname(targetFile)} was removed`);
-	if (identity !== undefined && (await fileIdentityAsync(targetFile)) !== identity) {
-		throw new Error(`${targetFile} was replaced while opening`);
-	}
-	return { identity };
+	if (!checkHeld(directoryHeld)) throw new Error(`${dirname(targetFile)} was removed`);
+	const rawIdentity = await heldThread.request({
+		kind: "heldEnsureDatabaseFile",
+		dir: heldDirIdentity(directoryHeld)!,
+		targetFile,
+	});
+	if (!checkHeld(directoryHeld)) throw new Error(`${dirname(targetFile)} was removed`);
+	return { identity: typeof rawIdentity === "string" ? rawIdentity : undefined };
 }
 
 export async function openNodeSqliteDatabase(
@@ -3185,11 +3386,12 @@ export async function openNodeSqliteDatabase(
 		 */
 		expectedFile?: { readonly target: string; readonly file: string | undefined };
 		/**
-		 * @internal Predicate proving the caller's parent directory is still the directory it created (`holdDirectory`).
-		 * When set, neither the open nor any side-artifact (`-open.lock`, `-holders`, `-writers`, `-wakes`) creates the
-		 * parent directory recursively, and every open/lock/side-directory step fails closed once this returns `false`.
+		 * @internal Directory hold proving the caller's parent directory is still the directory it created (`holdDirectory`).
+		 * When set with `{ path, identity }`, all open-lock, database-file, holder, and writer-queue mutations check the
+		 * directory identity immediately before mutating on the connection's worker thread. Neither the open nor any
+		 * side-artifact creates the parent directory recursively or unlinks paths after hold loss.
 		 */
-		directoryHeld?: () => boolean;
+		directoryHeld?: HeldDirectoryGuard;
 		/**
 		 * How long one group commit runs queued transactions before it commits them and lets other processes' writers
 		 * take the lock (`DEFAULT_GROUP_COMMIT_HOLD_MS` when omitted). Checked between transactions, so one
@@ -3219,6 +3421,8 @@ export async function openNodeSqliteDatabase(
 	}
 	loadedDatabaseSync ??= Database;
 	const targetFile = sqliteTargetFilePath(path);
+	const heldDir = heldDirIdentity(directoryHeld);
+	let reservedThread: ThreadConnection | undefined;
 	let heldOpenLock: HeldOpenLock | undefined;
 	let connection: SqliteConnection | undefined;
 	let opening: NodeSqliteDatabase | undefined;
@@ -3227,12 +3431,15 @@ export async function openNodeSqliteDatabase(
 		// cleanup` refuses a store in a folder another account, or another member of its group, could change.
 		if (!readOnly && targetFile !== undefined) {
 			if (directoryHeld !== undefined) {
-				if (!directoryHeld()) throw new Error(`${dirname(targetFile)} was removed`);
+				if (!checkHeld(directoryHeld)) throw new Error(`${dirname(targetFile)} was removed`);
 			} else {
 				await mkdir(dirname(targetFile), { recursive: true, mode: 0o700 });
 			}
-		} else if (directoryHeld !== undefined && !directoryHeld()) {
+		} else if (directoryHeld !== undefined && !checkHeld(directoryHeld)) {
 			throw new Error(`${dirname(targetFile ?? path)} was removed`);
+		}
+		if (heldDir !== undefined && !isInMemoryDatabase(path)) {
+			reservedThread = ThreadConnection.take();
 		}
 		// A file that is not there yet, or still empty, is created with incremental auto-vacuum, so `atomic storage cleanup`
 		// can return its free space to the disk while sessions keep it open. SQLite fixes the mode once the first page is
@@ -3248,11 +3455,11 @@ export async function openNodeSqliteDatabase(
 		heldOpenLock =
 			openLockHeld !== undefined
 				? undefined
-				: await acquireOpenLock(targetFile, readOnly, busyTimeoutMs, directoryHeld);
+				: await acquireOpenLock(targetFile, readOnly, busyTimeoutMs, directoryHeld, reservedThread);
 		let openPath = path;
 		let effectiveExpected = expectedFile;
 		if (directoryHeld !== undefined && !readOnly && targetFile !== undefined && !isInMemoryDatabase(path)) {
-			const preparedFile = await ensureHeldDatabaseFile(targetFile, directoryHeld);
+			const preparedFile = await ensureHeldDatabaseFile(targetFile, directoryHeld, reservedThread!);
 			// Windows paths over 240 chars need the `\\?\` plain-path form (`sqliteFilePath`), which SQLite cannot open
 			// via `file:...?mode=rw` without `LongPathsEnabled`; keeping `path` there preserves durable wake queues on
 			// deep Windows directories while still refusing parent directory recreation and failing closed on hold loss.
@@ -3272,15 +3479,16 @@ export async function openNodeSqliteDatabase(
 			readOnly || isInMemoryDatabase(path) || directoryHeld !== undefined ? undefined : heldOpenLock?.target;
 		const holders =
 			likely === undefined ? undefined : { target: likely, ready: prepareHolderDirectory(holderDirectory(likely)) };
-		if (directoryHeld !== undefined && !directoryHeld())
+		if (directoryHeld !== undefined && !checkHeld(directoryHeld))
 			throw new Error(`${dirname(targetFile ?? path)} was removed`);
 		// A file-backed connection runs on a thread of its own, so opening it, waiting for its locks and its synced
 		// commits never hold this thread (#5376).
 		const opened = isInMemoryDatabase(path)
 			? openOnCallerThread(Database, path, readOnly)
-			: await openOnOwnThread(openPath, readOnly, busyTimeoutMs);
+			: await openOnOwnThread(openPath, readOnly, busyTimeoutMs, reservedThread, heldDir);
 		const configured = opened.connection;
 		connection = configured;
+		reservedThread = undefined;
 		const exec = (sql: string) => send(configured, { kind: "exec", sql });
 		const configure = () => {
 			const started = Promise.resolve(
@@ -3315,8 +3523,9 @@ export async function openNodeSqliteDatabase(
 			heldOpenLock !== undefined &&
 			heldOpenLock.target !== identity
 		) {
+			const lockThread = connection instanceof ThreadConnection ? connection : undefined;
 			await releaseOpenLock(heldOpenLock, directoryHeld);
-			heldOpenLock = await acquireOpenLock(identity, readOnly, busyTimeoutMs, directoryHeld);
+			heldOpenLock = await acquireOpenLock(identity, readOnly, busyTimeoutMs, directoryHeld, lockThread);
 		}
 		// An open under a lock the caller holds reaches the very file that lock is for, or fails.
 		if (
@@ -3331,7 +3540,7 @@ export async function openNodeSqliteDatabase(
 				(await fileIdentityAsync(effectiveExpected.target)) !== effectiveExpected.file)
 		)
 			throw new Error(`${path} is no longer the file this open expects`);
-		if (directoryHeld !== undefined && !directoryHeld())
+		if (directoryHeld !== undefined && !checkHeld(directoryHeld))
 			throw new Error(`${dirname(targetFile ?? path)} was removed`);
 		// These checks are of the path, before and after the open. A process that swaps another file in and back around
 		// the open would pass them, but only a process that can rename files in the store's folder can: one that runs as
@@ -3369,7 +3578,7 @@ export async function openNodeSqliteDatabase(
 			readOnly ? undefined : database.openHolderRecord(holders?.target === identity ? holders.ready : undefined),
 		]);
 		if (configuredSettings.status === "rejected") throw configuredSettings.reason;
-		if (directoryHeld !== undefined && !directoryHeld())
+		if (directoryHeld !== undefined && !checkHeld(directoryHeld))
 			throw new Error(`${dirname(targetFile ?? path)} was removed`);
 		return database;
 	} catch (cause) {
@@ -3377,6 +3586,7 @@ export async function openNodeSqliteDatabase(
 			// A database already made closes its connection, its write-lock record and its locks, as `close` does.
 			if (opening !== undefined) await opening.close();
 			else if (connection !== undefined) await send(connection, { kind: "close" });
+			else if (reservedThread !== undefined) await reservedThread.request({ kind: "close" });
 		} catch {
 			// Preserve the opening failure if cleanup also fails.
 		} finally {

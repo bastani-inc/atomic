@@ -16,6 +16,8 @@ const CONNECTION_SOURCE = `
 ${EVAL_WORKER_BUILTIN}
 const { parentPort, workerData } = builtin("node:worker_threads");
 const fs = builtin("node:fs");
+const pathMod = builtin("node:path");
+const { createRequire } = builtin("node:module");
 process.emitWarning = () => {};
 const { DatabaseSync } = builtin("node:sqlite");
 const { statSync } = fs;
@@ -32,6 +34,100 @@ let lastFreed = false;
 let lastHasWaiters;
 let pendingHolderError;
 const HOLDER_FREE = "free " + "0".repeat(15) + "\\n";
+let cachedNatives;
+let heldOpenLock;
+let workerHolderFile;
+
+function loadNatives(nativePath) {
+	if (cachedNatives === undefined) cachedNatives = createRequire(nativePath)(nativePath);
+	return cachedNatives;
+}
+
+function isDirectoryHeld(dir) {
+	if (dir === undefined) return true;
+	try {
+		const stats = fs.statSync(dir.path, { bigint: true });
+		if (!stats.isDirectory()) return false;
+		const id = process.platform === "win32"
+			? stats.dev + ":" + stats.ino + ":" + stats.birthtimeNs
+			: stats.dev + ":" + stats.ino;
+		return id === dir.identity;
+	} catch {
+		return false;
+	}
+}
+
+function requireDirectoryHeld(dir) {
+	if (!isDirectoryHeld(dir)) throw new Error(dir.path + " was removed");
+}
+
+function isMissingCode(error) {
+	return error?.code === "ENOENT" || error?.code === "ENOTDIR";
+}
+
+function isVanishedEntry(error) {
+	return isMissingCode(error) || (error?.code === "EPERM" && process.platform === "win32");
+}
+
+function workerHolderPid(name) {
+	const match = /^(\\d+)-/.exec(name);
+	if (match === null) return undefined;
+	const pid = Number(match[1]);
+	return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+}
+
+function workerProcessAlive(pid) {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return error?.code !== "ESRCH";
+	}
+}
+
+function closeWorkerHolderFile() {
+	const current = workerHolderFile;
+	if (current === undefined) return;
+	workerHolderFile = undefined;
+	if (holderFd === current.fd) holderFd = undefined;
+	try {
+		fs.closeSync(current.fd);
+	} catch {
+		// Already closed or invalid; never retry closing this numeric descriptor.
+	} finally {
+		if (isDirectoryHeld(current.dir)) {
+			try {
+				fs.unlinkSync(current.path);
+			} catch {
+				// Missing or unremovable holder file must never report the descriptor as still open.
+			}
+		}
+	}
+}
+
+function releaseWorkerOpenLock() {
+	const current = heldOpenLock;
+	if (current === undefined) return;
+	heldOpenLock = undefined;
+	current.lock.release();
+	let natives;
+	try {
+		natives = loadNatives(current.nativePath);
+	} catch {
+		return;
+	}
+	if (!isDirectoryHeld(current.dir)) return;
+	try {
+		const exclusive = natives.tryAdvisoryLock(current.path, 0);
+		if (exclusive !== null) {
+			try {
+				if (isDirectoryHeld(current.dir)) fs.rmSync(current.path, { force: true });
+			} finally {
+				exclusive.release();
+			}
+		}
+	} catch {}
+}
 
 function hasWriters(dir) {
 	if (!fs.existsSync(dir)) return false;
@@ -161,8 +257,158 @@ function readFirst(location) {
 }
 
 const handlers = {
+	heldAcquireOpenLock: (request) => {
+		const natives = loadNatives(request.nativePath);
+		requireDirectoryHeld(request.dir);
+		const lock = natives.trySharedAdvisoryLock(request.lockPath, 0);
+		if (lock === null) return "busy";
+		if (!isDirectoryHeld(request.dir)) {
+			lock.release();
+			throw new Error(request.dir.path + " was removed");
+		}
+		if (heldOpenLock !== undefined) {
+			try { heldOpenLock.lock.release(); } catch {}
+		}
+		heldOpenLock = { lock, path: request.lockPath, dir: request.dir, nativePath: request.nativePath };
+		return "acquired";
+	},
+	heldReleaseOpenLock: () => {
+		releaseWorkerOpenLock();
+	},
+	heldEnsureDatabaseFile: (request) => {
+		requireDirectoryHeld(request.dir);
+		let identity;
+		try {
+			const fd = fs.openSync(
+				request.targetFile,
+				fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL,
+				0o600,
+			);
+			try {
+				if (process.platform !== "win32") fs.fchmodSync(fd, 0o600);
+				const stats = fs.fstatSync(fd, { bigint: true });
+				if (stats.ino !== 0n) identity = stats.dev + ":" + stats.ino;
+			} finally {
+				fs.closeSync(fd);
+			}
+		} catch (error) {
+			if (error?.code !== "EEXIST") {
+				if (!isDirectoryHeld(request.dir)) throw new Error(request.dir.path + " was removed");
+				throw error;
+			}
+			try {
+				const stats = fs.statSync(request.targetFile, { bigint: true });
+				if (stats.ino !== 0n) identity = stats.dev + ":" + stats.ino;
+			} catch (statError) {
+				if (!isDirectoryHeld(request.dir)) throw new Error(request.dir.path + " was removed");
+				throw statError;
+			}
+		}
+		requireDirectoryHeld(request.dir);
+		if (identity !== undefined) {
+			let current;
+			try {
+				current = fs.statSync(request.targetFile, { bigint: true });
+			} catch (error) {
+				if (isMissingCode(error)) throw new Error(request.targetFile + " was replaced while opening");
+				throw error;
+			}
+			if (current.ino === 0n || current.dev + ":" + current.ino !== identity) {
+				throw new Error(request.targetFile + " was replaced while opening");
+			}
+		}
+		return identity ?? null;
+	},
+	heldFs: (request) => {
+		const { op, dir } = request;
+		if (op === "mkdir") {
+			requireDirectoryHeld(dir);
+			try {
+				fs.mkdirSync(request.target);
+			} catch (error) {
+				if (error?.code !== "EEXIST") throw error;
+			}
+			requireDirectoryHeld(dir);
+			return undefined;
+		}
+		if (op === "writeEntry") {
+			requireDirectoryHeld(dir);
+			try {
+				fs.writeFileSync(request.target, "", { flag: request.flag });
+			} catch (error) {
+				if (!isMissingCode(error)) throw error;
+				requireDirectoryHeld(dir);
+				try {
+					fs.mkdirSync(pathMod.dirname(request.target));
+				} catch (mkdirError) {
+					if (mkdirError?.code !== "EEXIST") throw mkdirError;
+				}
+				requireDirectoryHeld(dir);
+				fs.writeFileSync(request.target, "", { flag: request.flag });
+			}
+			requireDirectoryHeld(dir);
+			return undefined;
+		}
+		if (op === "unlink") {
+			if (!isDirectoryHeld(dir)) return false;
+			fs.unlinkSync(request.target);
+			return true;
+		}
+		if (op === "utimes") {
+			requireDirectoryHeld(dir);
+			const at = new Date(request.timeMs);
+			fs.utimesSync(request.target, at, at);
+			return true;
+		}
+		if (op === "openHolder") {
+			closeWorkerHolderFile();
+			const removalFailures = [];
+			requireDirectoryHeld(dir);
+			try {
+				fs.mkdirSync(request.holderDir);
+			} catch (error) {
+				if (error?.code !== "EEXIST") throw error;
+			}
+			requireDirectoryHeld(dir);
+			for (const name of fs.readdirSync(request.holderDir)) {
+				const pid = workerHolderPid(name);
+				if (pid === undefined || workerProcessAlive(pid)) continue;
+				if (!isDirectoryHeld(dir)) throw new Error(dir.path + " was removed");
+				try {
+					fs.unlinkSync(pathMod.join(request.holderDir, name));
+				} catch (error) {
+					if (!isVanishedEntry(error)) removalFailures.push(failure(error));
+				}
+			}
+			requireDirectoryHeld(dir);
+			const fd = fs.openSync(request.target, "w");
+			if (!isDirectoryHeld(dir)) {
+				try { fs.closeSync(fd); } catch {}
+				throw new Error(dir.path + " was removed");
+			}
+			workerHolderFile = { fd, path: request.target, dir };
+			holderFd = fd;
+			return { removalFailures };
+		}
+		if (op === "writeHolder") {
+			if (workerHolderFile === undefined) return undefined;
+			fs.writeSync(workerHolderFile.fd, request.record, 0, "utf8");
+			return undefined;
+		}
+		if (op === "closeAndUnlinkHolder") {
+			closeWorkerHolderFile();
+			return undefined;
+		}
+		throw new Error("Unknown heldFs op: " + String(op));
+	},
 	open: (request) => {
+		if (request.heldDir !== undefined) requireDirectoryHeld(request.heldDir);
 		database = new DatabaseSync(request.path, { readOnly: request.readOnly });
+		if (request.heldDir !== undefined && !isDirectoryHeld(request.heldDir)) {
+			database.close();
+			database = undefined;
+			throw new Error(request.heldDir.path + " was removed");
+		}
 		const location = database.location();
 		if (request.readOnly && REFUSES_MISSING_WAL && typeof location === "string" && location.length > 0) {
 			// Its reads wait for another connection's lock as long as the caller's configured reads would.
@@ -226,7 +472,7 @@ const handlers = {
 	// around taking and releasing the lock.
 	begin: (request) => {
 		if (request.writersDir !== undefined) writersDir = request.writersDir;
-		if ("holderFd" in request) holderFd = request.holderFd;
+		if ("holderFd" in request && workerHolderFile === undefined) holderFd = request.holderFd;
 		if (request.checkQueue === true && writersDir !== undefined && hasWriters(writersDir)) {
 			return { contended: true };
 		}
@@ -302,10 +548,12 @@ const handlers = {
 		}
 	},
 	close: () => {
+		closeWorkerHolderFile();
 		prepared.clear();
 		walPath = undefined;
 		database?.close();
 		database = undefined;
+		releaseWorkerOpenLock();
 		globalThis.Bun?.gc?.(true);
 	},
 };
@@ -435,14 +683,79 @@ export interface SequenceRequest {
  */
 export type SequenceAnswer = { readonly repeated: number } | { readonly aborted: true };
 
+/** Directory path and OS identity checked off-thread immediately before and after held-directory mutations. */
+export interface HeldDirectoryIdentity {
+	readonly path: string;
+	readonly identity: string;
+}
+
+/** Off-thread held-directory filesystem operations executed on the connection thread with directory-identity verification. */
+export type HeldFsRequest =
+	| { readonly kind: "heldFs"; readonly op: "mkdir"; readonly dir: HeldDirectoryIdentity; readonly target: string }
+	| {
+			readonly kind: "heldFs";
+			readonly op: "writeEntry";
+			readonly dir: HeldDirectoryIdentity;
+			readonly target: string;
+			readonly flag: "wx" | "w";
+	  }
+	| { readonly kind: "heldFs"; readonly op: "unlink"; readonly dir: HeldDirectoryIdentity; readonly target: string }
+	| {
+			readonly kind: "heldFs";
+			readonly op: "utimes";
+			readonly dir: HeldDirectoryIdentity;
+			readonly target: string;
+			readonly timeMs: number;
+	  }
+	| {
+			readonly kind: "heldFs";
+			readonly op: "openHolder";
+			readonly dir: HeldDirectoryIdentity;
+			readonly holderDir: string;
+			readonly target: string;
+	  }
+	| {
+			readonly kind: "heldFs";
+			readonly op: "writeHolder";
+			readonly record: string;
+	  }
+	| {
+			readonly kind: "heldFs";
+			readonly op: "closeAndUnlinkHolder";
+	  };
+
+/** Answer returned by a `heldFs` `openHolder` request on the connection thread (descriptor remains worker-owned). */
+export interface HeldOpenHolderAnswer {
+	readonly removalFailures: readonly Error[];
+}
+
+interface HeldOpenHolderWire {
+	readonly removalFailures: readonly ConnectionFailure[];
+}
+
 /** What a connection's thread is asked to do; each request is answered once, in the order it was sent. */
 export type ConnectionRequest =
+	| {
+			readonly kind: "heldAcquireOpenLock";
+			readonly dir: HeldDirectoryIdentity;
+			readonly lockPath: string;
+			readonly nativePath: string;
+	  }
+	| { readonly kind: "heldReleaseOpenLock" }
+	| {
+			readonly kind: "heldEnsureDatabaseFile";
+			readonly dir: HeldDirectoryIdentity;
+			readonly targetFile: string;
+	  }
+	| HeldFsRequest
 	| {
 			readonly kind: "open";
 			readonly path: string;
 			readonly readOnly: boolean;
 			/** The connection's busy timeout, set before the open reads anything (see `readFirst`). */
 			readonly busyTimeoutMs?: number;
+			/** Directory identity verified on the worker thread immediately before and after opening SQLite. */
+			readonly heldDir?: HeldDirectoryIdentity;
 	  }
 	| { readonly kind: "exec"; readonly sql: string }
 	| { readonly kind: "run" | "get" | "all"; readonly sql: string; readonly params: readonly SqliteValue[] }
@@ -522,6 +835,7 @@ type ConnectionValue =
 	| readonly RowTable[]
 	| LeadTable
 	| BeginContendedAnswer
+	| HeldOpenHolderWire
 	| { readonly changes: number }
 	| SequenceAnswer
 	| string
@@ -541,6 +855,7 @@ export type ConnectionAnswer =
 	| SqliteRow[][]
 	| LeadAnswer
 	| BeginContendedAnswer
+	| HeldOpenHolderAnswer
 	| { readonly changes: number }
 	| SequenceAnswer
 	| string
@@ -725,7 +1040,12 @@ export class ThreadConnection {
 	 */
 	static async open(
 		path: string,
-		options: { readonly readOnly: boolean; readonly openAs?: string; readonly busyTimeoutMs?: number },
+		options: {
+			readonly readOnly: boolean;
+			readonly openAs?: string;
+			readonly busyTimeoutMs?: number;
+			readonly heldDir?: HeldDirectoryIdentity;
+		},
 	): Promise<{ readonly connection: ThreadConnection; readonly location: string | null }> {
 		const started = spare;
 		spare = undefined;
@@ -738,6 +1058,38 @@ export class ThreadConnection {
 			}
 		}
 		return ThreadConnection.openOn(new ThreadConnection(), path, options);
+	}
+
+	/**
+	 * Takes the pre-started spare thread when available, or creates a fresh connection thread, so held-directory lock
+	 * acquisition and database preparation run on the same worker thread that opens SQLite.
+	 */
+	static take(): ThreadConnection {
+		const started = spare;
+		spare = undefined;
+		if (started !== undefined && started.ended === undefined) return started;
+		return new ThreadConnection();
+	}
+
+	/** Opens SQLite on an already-taken connection thread (releasing its worker open lock on failure). */
+	static async openExisting(
+		connection: ThreadConnection,
+		path: string,
+		options: {
+			readonly readOnly: boolean;
+			readonly openAs?: string;
+			readonly busyTimeoutMs?: number;
+			readonly heldDir?: HeldDirectoryIdentity;
+		},
+	): Promise<{ readonly connection: ThreadConnection; readonly location: string | null }> {
+		const location = await connection.request({
+			kind: "open",
+			path: options.openAs ?? path,
+			readOnly: options.readOnly,
+			...(options.busyTimeoutMs === undefined ? {} : { busyTimeoutMs: options.busyTimeoutMs }),
+			...(options.heldDir === undefined ? {} : { heldDir: options.heldDir }),
+		});
+		return { connection, location: typeof location === "string" ? location : null };
 	}
 
 	/**
@@ -768,7 +1120,12 @@ export class ThreadConnection {
 	private static async openOn(
 		connection: ThreadConnection,
 		path: string,
-		options: { readonly readOnly: boolean; readonly openAs?: string; readonly busyTimeoutMs?: number },
+		options: {
+			readonly readOnly: boolean;
+			readonly openAs?: string;
+			readonly busyTimeoutMs?: number;
+			readonly heldDir?: HeldDirectoryIdentity;
+		},
 	): Promise<{ readonly connection: ThreadConnection; readonly location: string | null }> {
 		try {
 			const location = await connection.request({
@@ -776,6 +1133,7 @@ export class ThreadConnection {
 				path: options.openAs ?? path,
 				readOnly: options.readOnly,
 				...(options.busyTimeoutMs === undefined ? {} : { busyTimeoutMs: options.busyTimeoutMs }),
+				...(options.heldDir === undefined ? {} : { heldDir: options.heldDir }),
 			});
 			return { connection, location: typeof location === "string" ? location : null };
 		} catch (error) {
@@ -796,6 +1154,11 @@ export class ThreadConnection {
 			return answer.then((value) => (value === undefined ? undefined : rowsOf(value as RowTable)[0]));
 		if (request.kind === "all") return answer.then((value) => rowsOf(value as RowTable));
 		if (request.kind === "read") return answer.then((value) => (value as readonly RowTable[]).map(rowsOf));
+		if (request.kind === "heldFs" && request.op === "openHolder")
+			return answer.then((value): HeldOpenHolderAnswer => {
+				const { removalFailures } = value as HeldOpenHolderWire;
+				return { removalFailures: removalFailures.map(connectionError) };
+			});
 		if (request.kind === "lead" || (request.kind === "begin" && request.statements !== undefined))
 			return answer.then((value): LeadAnswer | BeginContendedAnswer | undefined => {
 				if (value === undefined) return undefined;
