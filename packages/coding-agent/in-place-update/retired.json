@@ -36,6 +36,7 @@
 				"captureWorktreeSnapshot",
 				"collectSnapshotGarbage",
 				"computeEnvironmentHash",
+				"currentWorktreeRestoreNotices",
 				"defaultWorktreeSnapshotStoreDir",
 				"degradedRestorePin",
 				"discardDegradedRestore",
@@ -53,6 +54,10 @@
 				"isWorkspaceSnapshotError",
 				"latestSessionSnapshot",
 				"latestSessionSnapshotAsync",
+				"listSnapshotGenerations",
+				"mapPathForCwd",
+				"mapPathForCwdAsync",
+				"mapRestoredPath",
 				"openSessionInWorktree",
 				"removeRestoredWorktree",
 				"resolveWorktreeSnapshotSettings",
@@ -73,6 +78,8 @@
 				"snapshotIndexTables",
 				"unrestoredRecord",
 				"verifyWorktree",
+				"withWorktreeRestoreNotices",
+				"withWorktreeRootMappings",
 				"worktreeNeedsRestore"
 			],
 			"dist/core/storage/index.js": [

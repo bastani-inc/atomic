@@ -87,7 +87,7 @@ import {
 } from "./subagent-child-card-state.js";
 import { type ChildTargetHold, childHoldKey, holdChildTargets, takeEarlyChildHold } from "./subagent-child-hold.js";
 import { describeLostSubagentChild } from "./subagent-child-lost.js";
-import { type ChildOwnerAPI, restoredPathOf, subagentChildOwnerOperations } from "./subagent-child-owner.js";
+import { type ChildOwnerAPI, subagentChildOwnerOperations } from "./subagent-child-owner.js";
 import {
 	bindSubagentChildHeldToolResults,
 	clearSubagentChildHeldNotices,
@@ -1108,10 +1108,7 @@ async function relaunchChild(
 	// A child that never started has no session to reopen; its records say how its launch starts it fresh.
 	const fresh =
 		record.childSessionId === undefined && record.childSessionFile === undefined ? record.launch : undefined;
-	// Where the child worked, after the restores of the session it belongs to: on another machine its own directory may
-	// be gone, and the worktree that was restored for that directory is where it continues.
-	const restored = restoredPathOf(deps.pi);
-	let cwd = await restored(record.cwd);
+	let cwd = resolve(record.cwd);
 	let cwdVerdict: CwdVerdict;
 	let sessionManager: SessionManager | undefined;
 	/** The child's session as it was saved, before restoring it changes anything: where a recorded pause is checked. */
@@ -1142,7 +1139,7 @@ async function relaunchChild(
 		if ("reason" in reopened) return unrestorable(reopened.reason);
 		savedBranch = reopened.sessionManager.getBranch();
 		sessionManager = await continueChildWhereItWorked(ctx, cwd, reopened.sessionManager);
-		cwd = await restored(sessionManager.getCwd());
+		cwd = resolve(sessionManager.getCwd());
 		cwdVerdict = await checkLaunchCwd(cwd);
 		if (cwdVerdict.state === "missing") return unrestorable(`its working directory no longer exists: ${cwd}`);
 		const previousIntercomId = readPreviousIntercomId(sessionManager);

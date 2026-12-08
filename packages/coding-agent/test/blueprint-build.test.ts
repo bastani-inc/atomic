@@ -42,8 +42,8 @@ import {
 	needsRebuild,
 	renderBlueprintContext,
 	runBlueprintBuild,
-	withWorktreeRootMappings,
 } from "../src/core/resume/index.ts";
+import { withWorktreeRootMappings } from "../src/core/resume/path-mapping.ts";
 import { expireStepBudgetOnceStarted, shellSpelling, WORKING_DIRECTORY_COMMAND } from "./helpers/blueprint-fixtures.ts";
 import { shellPath } from "./helpers/hook-commands.ts";
 

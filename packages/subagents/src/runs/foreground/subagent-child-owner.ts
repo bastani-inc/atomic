@@ -1,4 +1,3 @@
-import { resolve } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, registerExtensionContextRetirementEffect } from "@bastani/atomic";
 
 /** The generation-dependent operations a wake or run-control request can still need after an await. */
@@ -115,19 +114,6 @@ export function subagentChildRequestEvents(events: OwnerEvents): Events | undefi
 	return events[currentEvents] ? events[currentEvents]() : events;
 }
 
-const RESTORED_PATH = Symbol.for("atomic.subagents/restored-path@1");
-type RestoredPathOf = (path: string) => Promise<string>;
-type RestoredPathAPI = { readonly [RESTORED_PATH]?: RestoredPathOf };
-
-/**
- * `path` under the restores of the sessions and runs the current work belongs to, as Atomic gives the shipped extension
- * how to read them on its API; loaded any other way, the extension sees no restores.
- */
-export function restoredPathOf(api: object): RestoredPathOf {
-	const restoredPath = (api as RestoredPathAPI)[RESTORED_PATH];
-	return typeof restoredPath === "function" ? restoredPath : async (path) => resolve(path);
-}
-
 /** Keep the same owner across a reload, without retaining its old API or context in a suspended restoration. */
 export function subagentChildOwnerOperations(
 	atomic: ChildOwnerAPI,
@@ -156,10 +142,6 @@ export function subagentChildOwnerOperations(
 			getSessionName: () => live().pi.getSessionName(),
 			get getResourceLoaderInheritanceSnapshot() {
 				return live().pi.getResourceLoaderInheritanceSnapshot;
-			},
-			// How Atomic maps a path under the current work's restores, read from the owner's live API.
-			get [RESTORED_PATH]() {
-				return (live().pi as RestoredPathAPI)[RESTORED_PATH];
 			},
 		},
 	};

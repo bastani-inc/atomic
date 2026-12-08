@@ -138,20 +138,22 @@ export {
 	resumeNotFoundError,
 	withResumeLookupDeadline,
 } from "./not-found.ts";
-export { currentWorktreeRootMappings, mapRestoredPathAsync, type WorktreeRootMapping } from "./path-mapping.ts";
 
-/** @deprecated Leaves the `@bastani/atomic` root in 0.12.0. A host that moves checkouts maps its own paths. */
-export const withWorktreeRootMappings = pathMapping.withWorktreeRootMappings;
-/** @deprecated Leaves the `@bastani/atomic` root in 0.12.0. */
-export const mapPathForCwd = pathMapping.mapPathForCwd;
-/** @deprecated Leaves the `@bastani/atomic` root in 0.12.0. */
-export const mapPathForCwdAsync = pathMapping.mapPathForCwdAsync;
-/** @deprecated Leaves the `@bastani/atomic` root in 0.12.0. */
-export const mapRestoredPath = pathMapping.mapRestoredPath;
-/** @deprecated Leaves the `@bastani/atomic` root in 0.12.0. */
-export const currentWorktreeRestoreNotices = pathMapping.currentWorktreeRestoreNotices;
-/** @deprecated Leaves the `@bastani/atomic` root in 0.12.0. */
-export const withWorktreeRestoreNotices = pathMapping.withWorktreeRestoreNotices;
+/**
+ * @deprecated No replacement needed: since 0.12.0 nothing can set these restores, so this always returns `[]`.
+ * Leaves the `@bastani/atomic` root in 0.13.0.
+ */
+export const currentWorktreeRootMappings = pathMapping.currentWorktreeRootMappings;
+/**
+ * @deprecated A host that moves checkouts maps its own paths, for example with `relative` and `resolve` from
+ * `node:path`. Leaves the `@bastani/atomic` root in 0.13.0.
+ */
+export const mapRestoredPathAsync = pathMapping.mapRestoredPathAsync;
+/**
+ * @deprecated No replacement needed: only `currentWorktreeRootMappings` and `mapRestoredPathAsync` use it. Leaves the
+ * `@bastani/atomic` root in 0.13.0.
+ */
+export type WorktreeRootMapping = pathMapping.WorktreeRootMapping;
 export {
 	checkResumeStoragePreconditions,
 	type ResumePreflightIo,
