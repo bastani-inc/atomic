@@ -122,7 +122,8 @@ test("the command prints run or skip from the changed paths on standard input", 
 	assert.match(skipped.stderr, /none of the 2 changed paths matches a trigger/);
 	const included = run("docs/ci.md\r\npackage-lock.json\r\n", "--event", "pull_request", "--head-ref", "fix/x");
 	assert.equal(included.stdout, "run\n");
-	assert.match(included.stderr, /"package-lock\.json" matches the trigger package-lock\.json/);
+	assert.match(included.stderr, /a changed path matches a trigger/);
+	assert.doesNotMatch(included.stderr, /package-lock/);
 	assert.equal(run("", "--event", "push", "--head-ref", "").stdout, "run\n");
 	assert.equal(spawnSync(process.execPath, [script], { encoding: "utf8" }).status, 2);
 });
@@ -167,19 +168,24 @@ test("with -z, a path that git quotes still reaches the matcher unchanged", (t) 
 	assert.equal(decided.stdout, "run\n");
 });
 
-test("a path with a line break or another control character matches, and the reason escapes it", () => {
+test("a path with a line break matches, and the reason names no path, branch or pattern", () => {
 	const path = "scripts/part-one\npart-two.mjs";
 	assert.equal(matchingTrigger(path), "scripts/**");
 	assert.equal(decide({ event: "pull_request", headRef: "fix/x", changedPaths: ["docs/a\nb.md"] }).run, false);
 	const decided = spawnSync(
 		process.execPath,
+		[script, "decide", "-z", "--event", "pull_request", "--head-ref", "release/::warning::x"],
+		{ input: `docs/ci.md\0${path}\0::error::y\0`, encoding: "utf8" },
+	);
+	assert.equal(decided.stdout, "run\n");
+	assert.equal(decided.stderr, "Release gate tests run: the head branch is a release branch.\n");
+	const matched = spawnSync(
+		process.execPath,
 		[script, "decide", "-z", "--event", "pull_request", "--head-ref", "fix/x"],
 		{
-			input: `docs/ci.md\0${path}\0`,
+			input: `docs/ci.md\0${path}\0::error::y\0`,
 			encoding: "utf8",
 		},
 	);
-	assert.equal(decided.stdout, "run\n");
-	assert.match(decided.stderr, /"scripts\/part-one\\npart-two\.mjs" matches the trigger scripts\/\*\*/);
-	assert.equal(decided.stderr.trimEnd().split("\n").length, 1);
+	assert.equal(matched.stderr, "Release gate tests run: a changed path matches a trigger.\n");
 });

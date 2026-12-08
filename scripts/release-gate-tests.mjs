@@ -46,16 +46,17 @@ export function matchingTrigger(path, triggers = releaseGateTriggers) {
 
 /**
  * Every run except a pull request run includes the release gate tests. A pull request run includes them when its head
- * branch is a release branch, when its changed paths are unknown, or when a changed path matches a trigger.
+ * branch is a release branch, when its changed paths are unknown, or when a changed path matches a trigger. The reason
+ * holds no path, branch or pattern: the runner reads workflow commands anywhere in a log line, and these come from the
+ * pull request.
  */
 export function decide({ event, headRef, changedPaths, triggers = releaseGateTriggers }) {
-	if (event !== "pull_request") return { run: true, reason: `the run is a ${event} run, not a pull request run` };
+	if (event !== "pull_request") return { run: true, reason: "the run is not a pull request run" };
 	if (/^(?:release|prerelease)\//.test(headRef ?? ""))
-		return { run: true, reason: `the head branch ${headRef} is a release branch` };
+		return { run: true, reason: "the head branch is a release branch" };
 	if (changedPaths.length === 0) return { run: true, reason: "the changed paths of the pull request are unknown" };
-	for (const path of changedPaths) {
-		const trigger = matchingTrigger(path, triggers);
-		if (trigger !== undefined) return { run: true, reason: `${JSON.stringify(path)} matches the trigger ${trigger}` };
+	if (changedPaths.some((path) => matchingTrigger(path, triggers) !== undefined)) {
+		return { run: true, reason: "a changed path matches a trigger" };
 	}
 	return { run: false, reason: `none of the ${changedPaths.length} changed paths matches a trigger` };
 }
