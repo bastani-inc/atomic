@@ -757,11 +757,13 @@ function pendingAskStore(asks: PendingAskEntry[], settled: Set<string>): Pending
 		for (const ask of ended) ask.endedAt ??= now;
 		return { status: "listed" as const, asks: ended.map(plainAsk) };
 	};
+	let nextOrder = 1;
+	const orders = new WeakMap<object, number>();
 	return {
-		async record(ask) {
+		async record(ask, options) {
 			if (ask.senderSessionId.length === 0 || ask.targetSessionId.length === 0) return invalid("empty-session-id");
 			if (ask.messageId.length === 0) return invalid("empty-message-id");
-			const exists = asks.some(
+			const existingIndex = asks.findIndex(
 				(entry) =>
 					entry.senderSessionId === ask.senderSessionId &&
 					entry.targetSessionId === ask.targetSessionId &&
@@ -769,9 +771,19 @@ function pendingAskStore(asks: PendingAskEntry[], settled: Set<string>): Pending
 			);
 			if (settled.has(settledKey(ask.senderSessionId, ask.targetSessionId, ask.messageId)))
 				return { status: "settled" };
-			if (exists) return { status: "duplicate" };
-			asks.push(plainAsk(ask));
-			return { status: "recorded" };
+			if (existingIndex >= 0) {
+				if (options?.advanceGeneration === true) {
+					const order = nextOrder++;
+					orders.set(asks[existingIndex]!, order);
+					return { status: "duplicate", order };
+				}
+				return { status: "duplicate" };
+			}
+			const created = plainAsk(ask);
+			const order = nextOrder++;
+			orders.set(created, order);
+			asks.push(created);
+			return options?.advanceGeneration === true ? { status: "recorded", order } : { status: "recorded" };
 		},
 		async matchesReply(route) {
 			return invalidRoute(route) ?? (reverseOf(route) >= 0 ? { status: "match" } : { status: "no-match" });
@@ -788,11 +800,12 @@ function pendingAskStore(asks: PendingAskEntry[], settled: Set<string>): Pending
 		async isSettled(route) {
 			return settled.has(settledKey(route.replyTargetSessionId, route.replySenderSessionId, route.replyTo));
 		},
-		async releaseRoute(route) {
+		async releaseRoute(route, expectedOrder) {
 			const bad = invalidRoute(route);
 			if (bad !== undefined) return bad;
 			const index = reverseOf(route);
 			if (index < 0) return { status: "no-match" };
+			if (expectedOrder !== undefined && orders.get(asks[index]!) !== expectedOrder) return { status: "no-match" };
 			asks.splice(index, 1);
 			return { status: "cleared" };
 		},

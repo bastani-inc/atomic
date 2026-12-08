@@ -961,9 +961,24 @@ export function handleBrokerSend(
 		// the bound passes is refused as retryable, never as unauthorized.
 		let refused = false;
 		let bound: ReturnType<typeof setTimeout> | undefined;
+		let cancelPublishedWait: (() => void) | undefined;
+		const detachSocketClose = (): void => {
+			if (typeof socket.off === "function") socket.off("close", onSocketClose);
+			else if (typeof socket.removeListener === "function") socket.removeListener("close", onSocketClose);
+		};
+		const onSocketClose = (): void => {
+			if (refused) return;
+			refused = true;
+			clearTimeout(bound);
+			cancelPublishedWait?.();
+			cancelPublishedWait = undefined;
+		};
 		const decideAgain = (): void => {
 			if (refused) return;
 			clearTimeout(bound);
+			detachSocketClose();
+			cancelPublishedWait?.();
+			cancelPublishedWait = undefined;
 			handleBrokerSend(
 				socket,
 				clientMessage,
@@ -989,12 +1004,33 @@ export function handleBrokerSend(
 			pendingQuestions.whenAskWritten(target.info.id, fromSession.info.id, message.replyTo, decideAgain)
 		)
 			return;
-		if (
+		let waiting =
 			pendingQuestions.whenRestored(target.info.id, decideAgain) ||
-			pendingQuestions.whenRestored(fromSession.info.id, decideAgain)
-		) {
+			pendingQuestions.whenRestored(fromSession.info.id, decideAgain);
+		if (!waiting && message.replyTo !== undefined) {
+			const publishedWait = pendingQuestions.whenPublished(target.info.id, fromSession.info.id, message.replyTo, decideAgain);
+			if (publishedWait === "full") {
+				write(socket, {
+					type: "delivery_failed",
+					messageId: message.id,
+					attemptId,
+					reason: ROUTE_UNAVAILABLE_REASON,
+					routeUnavailable: true,
+				});
+				return;
+			}
+			if (publishedWait !== undefined) {
+				cancelPublishedWait = publishedWait;
+				if (typeof socket.once === "function") socket.once("close", onSocketClose);
+				waiting = true;
+			}
+		}
+		if (waiting) {
 			bound = setTimeout(() => {
 				refused = true;
+				detachSocketClose();
+				cancelPublishedWait?.();
+				cancelPublishedWait = undefined;
 				write(socket, {
 					type: "delivery_failed",
 					messageId: message.id,

@@ -116,6 +116,12 @@ export interface BrokerMembershipSubject {
 	 * notify the channel every broker of an earlier release listens on. Absent from older brokers.
 	 */
 	readonly ownWakeUpChannel?: true;
+	/**
+	 * #4997: true while this broker still holds locally kept movable away ask routes whose shared write has not landed
+	 * yet (in flight or retrying after a transient error), so peer brokers refuse unmatched replies as retryable
+	 * `route_unavailable` instead of permanently refusing them. Absent on older brokers and once all routes are published.
+	 */
+	readonly unpublishedAwayRoutes?: true;
 }
 
 /** Recipient presence: which broker currently hosts the recipient's socket. */
@@ -673,8 +679,8 @@ export interface ReplyRoute {
 }
 
 export type PendingAskRecordResult =
-	| { readonly status: "recorded" }
-	| { readonly status: "duplicate" }
+	| { readonly status: "recorded"; readonly order?: number }
+	| { readonly status: "duplicate"; readonly order?: number }
 	/** #4997: the ask was answered or failed already (`clearReply`): it is not recorded again. */
 	| { readonly status: "settled" }
 	| InvalidStateInput;
@@ -714,8 +720,17 @@ export type PendingAskRebindResult = { readonly status: "rebound"; readonly asks
  * before its outbox row is marked delivered. A broker that stops between the two leaves the row claimed, so the next
  * claimant redelivers it and records again; `record` answers that repeat with `duplicate`.
  */
+/** #4997: options for recording a shared pending ask route. */
+export interface PendingAskRecordOptions {
+	/**
+	 * When true, a genuinely new publication of an already-present open row advances the row's monotonic `"order"`
+	 * generation so any earlier in-flight or retried withdrawal fenced on the prior generation cannot delete it.
+	 */
+	readonly advanceGeneration?: boolean;
+}
+
 export interface PendingAskStore {
-	record(ask: PendingAsk): Promise<PendingAskRecordResult>;
+	record(ask: PendingAsk, options?: PendingAskRecordOptions): Promise<PendingAskRecordResult>;
 	/** Only the exact reverse route of a recorded ask matches. */
 	matchesReply(route: ReplyRoute): Promise<PendingAskMatchResult>;
 	/**
@@ -725,8 +740,11 @@ export interface PendingAskStore {
 	clearReply(route: ReplyRoute): Promise<PendingAskClearResult>;
 	/** #4997: whether the ask was answered or failed (`clearReply`) within `SETTLED_ASK_RETENTION_MS`. */
 	isSettled(route: ReplyRoute): Promise<boolean>;
-	/** #4997: the ask's route moves to one broker's own routes: it is removed without settling the ask. */
-	releaseRoute(route: ReplyRoute): Promise<PendingAskClearResult>;
+	/**
+	 * #4997: the ask's route moves to one broker's own routes: it is removed without settling the ask. When
+	 * `expectedOrder` is provided, deletes only the row matching that exact `"order"` generation.
+	 */
+	releaseRoute(route: ReplyRoute, expectedOrder?: number): Promise<PendingAskClearResult>;
 	/**
 	 * #4992: a reply to the ask is queued: its route stays, so the reply is still authorized when it is delivered, but
 	 * the ask is answered: `listForTarget` and `listParked` no longer return it, so it does not also fail.

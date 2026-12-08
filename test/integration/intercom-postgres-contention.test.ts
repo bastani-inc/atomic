@@ -322,3 +322,55 @@ test.skipIf(postgresSkipReason !== undefined)(
 		});
 	},
 );
+
+test.skipIf(postgresSkipReason !== undefined)(
+	"republishing an open ask in place advances generation without erasing a concurrent replied mark (#4997)",
+	async () => {
+		await withTransactionPool(async (scope) => {
+			const database = await scope.open({ maxConnections: 2 });
+			const pending = await openSqlPendingAskStore({ database, prefix: "" });
+			const raw = probeClient(scope);
+			await raw.connect();
+			try {
+				const ask = { senderSessionId: "asker", targetSessionId: "replier", messageId: "question-pg-gen" };
+				const route = {
+					replySenderSessionId: ask.targetSessionId,
+					replyTargetSessionId: ask.senderSessionId,
+					replyTo: ask.messageId,
+				};
+				const initial = await pending.record(ask, { advanceGeneration: true });
+				assert.equal(initial.status, "recorded");
+				const where = `sender_session_id = 'asker' AND target_session_id = 'replier' AND message_id = 'question-pg-gen'`;
+				const before = await raw.query<{ order: string }>(
+					`SELECT "order" FROM atomic.intercom_pending_asks WHERE ${where}`,
+				);
+				const oldOrder = Number(before.rows[0]!.order);
+
+				// Hold a row lock so record(advanceGeneration) waits, commit replied = 1 concurrently, then let record finish.
+				await raw.query("BEGIN");
+				await raw.query(`SELECT 1 FROM atomic.intercom_pending_asks WHERE ${where} FOR UPDATE`);
+				const republished = pending.record(ask, { advanceGeneration: true });
+				await sleep(300);
+				await raw.query(`UPDATE atomic.intercom_pending_asks SET replied = 1 WHERE ${where}`);
+				await raw.query("COMMIT");
+
+				const result = await republished;
+				assert.equal(result.status, "duplicate");
+				const after = await raw.query<{ order: string; replied: number | null }>(
+					`SELECT "order", replied FROM atomic.intercom_pending_asks WHERE ${where}`,
+				);
+				const newOrder = Number(after.rows[0]!.order);
+				assert.ok(newOrder > oldOrder, `expected bumped order > ${oldOrder}, got ${newOrder}`);
+				assert.equal(
+					after.rows[0]?.replied == null ? null : Number(after.rows[0].replied),
+					1,
+					"concurrent replied mark committed before republication must be preserved",
+				);
+				assert.equal((await pending.releaseRoute(route, oldOrder)).status, "no-match");
+				assert.deepEqual(await pending.listForTarget("replier"), { status: "listed", asks: [] });
+			} finally {
+				await raw.end();
+			}
+		});
+	},
+);

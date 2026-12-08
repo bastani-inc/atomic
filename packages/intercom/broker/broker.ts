@@ -4,7 +4,7 @@ import "./bounded-stderr-install.js";
 // MUST stay second: it announces the broker's pid before the rest of the module graph loads (see start-announcement.ts).
 import "./announce-on-import.js";
 import net from "net";
-import { chmodSync, existsSync, unlinkSync, mkdirSync, readFileSync, renameSync, rmSync } from "fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync } from "fs";
 import { access, rm, writeFile } from "fs/promises";
 import { hostname } from "os";
 import { dirname } from "path";
@@ -114,6 +114,7 @@ import {
   SHARED_STORAGE_UNAVAILABLE_REASON,
   type SessionIdClaimProgress,
   type SessionIdGrant,
+  type PendingRouteSettlement,
   type UnansweredSessionIdClaim,
 } from "./multinode-router.js";
 import { BROKER_CONNECT_TIMEOUT_MS } from "./registration-bounds.js";
@@ -198,6 +199,7 @@ import {
 	sessionGroups,
 	setSessionGroups,
 } from "./group-membership.js";
+import { ROUTE_UNAVAILABLE_REASON } from "./delivery-failure-reason.js";
 import { replyToList } from "./list-reply.js";
 import {
 	admitsMemberships,
@@ -444,6 +446,10 @@ class IntercomBroker {
    */
   /** #5607: the store of asks for away sessions, once opened: it keeps the multi-node id hand-overs too. */
   private awayAsks: AwayAsks | undefined;
+  /** #4997: whether `awayAsks` was opened durably from disk (vs memory fallback or open failure). */
+  private awayAsksDurable = false;
+  /** #4997: shared-route withdrawals/settlements whose store write failed, persisted across multi-node startup retries. */
+  private readonly pendingRouteSettlements = new Map<string, PendingRouteSettlement>();
 
   private openDeliveredMessages(): DeliveredMessageCache {
     if (this.deliveredMessageCache !== undefined) return this.deliveredMessageCache;
@@ -456,17 +462,22 @@ class IntercomBroker {
         `Intercom broker keeps delivered messages and away asks in memory only: ${busy ?? "its Intercom directory was removed"}`,
       );
     // #4751: what waits for away sessions is kept with the same lifetime as the delivered-message authority.
+    const resolveReturnAddress = (sessionId: string): string | undefined =>
+      this.sessions.get(sessionId)?.registrationReturnAddress ?? this.sessionIdReclaim.retiredReturnAddress(sessionId);
     try {
       // #4829: live asks are written to it too, with their peers' return addresses, so they outlive this broker.
       const awayAsks = new AwayAsks(durable ? getBrokerAwayAsksPath() : undefined, undefined, undefined, durable);
       this.awayAsks = awayAsks;
-      this.pendingQuestions.useAwayStore(
-        awayAsks,
-        (sessionId) =>
-          this.sessions.get(sessionId)?.registrationReturnAddress ?? this.sessionIdReclaim.retiredReturnAddress(sessionId),
-      );
+      this.awayAsksDurable = durable;
+      this.pendingQuestions.useAwayStore(awayAsks, resolveReturnAddress);
     } catch (error) {
       console.error(`Intercom broker keeps away asks in memory only: ${error instanceof Error ? error.message : String(error)}`);
+      // #4997: attach an explicit broker-owned in-memory fallback so later durable recovery (`retryDurableAwayAsks`)
+      // adopts every dormant/held row kept during the fallback window instead of overwriting a lazy index store.
+      const fallback = new AwayAsks();
+      this.awayAsks = fallback;
+      this.awayAsksDurable = false;
+      this.pendingQuestions.useAwayStore(fallback, resolveReturnAddress);
     }
     this.deliveredMessageCache = new DeliveredMessageCache(
       DELIVERED_MESSAGE_TTL_MS,
@@ -478,10 +489,70 @@ class IntercomBroker {
     return this.deliveredMessageCache;
   }
 
+  /**
+   * #4997: retry opening the durable `away-asks.sqlite` store ONLY from the backing-off `startMultiNode` loop (never
+   * from the per-send `deliveredMessages` getter) once any timed-out preparation thread has exited, carrying over any
+   * rows kept in the temporary in-memory fallback store so multi-node routing can recover without restarting.
+   */
+  private retryDurableAwayAsks(): void {
+    if (
+      this.awayAsksDurable ||
+      !this.holdsIntercomDirectory() ||
+      this.storeFilesPreparing ||
+      this.awayFileNotReady !== undefined
+    )
+      return;
+    let awayAsks: AwayAsks | undefined;
+    try {
+      const previous = this.awayAsks;
+      awayAsks = new AwayAsks(getBrokerAwayAsksPath(), undefined, undefined, true);
+      if (previous !== undefined) {
+        awayAsks.adoptFrom(previous);
+        previous.close();
+      }
+      this.awayAsks = awayAsks;
+      this.awayAsksDurable = true;
+      this.pendingQuestions.useAwayStore(
+        awayAsks,
+        (sessionId) =>
+          this.sessions.get(sessionId)?.registrationReturnAddress ?? this.sessionIdReclaim.retiredReturnAddress(sessionId),
+      );
+    } catch (error) {
+      if (awayAsks !== undefined && this.awayAsks !== awayAsks) {
+        try {
+          awayAsks.close();
+        } catch {
+          // Best-effort cleanup of the unopened destination handle; source remains attached.
+        }
+      }
+      console.error(`Intercom broker keeps away asks in memory only: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  /**
+   * #4997: refuse to retire a crashed predecessor or advertise this broker's multi-node lease while a durable
+   * `away-asks.sqlite` exists on disk (or cannot be confirmed absent) without having been read durably.
+   */
+  private requireDurableAwayAsksReadable(): void {
+    if (this.awayAsksDurable || !this.holdsIntercomDirectory()) return;
+    const path = getBrokerAwayAsksPath();
+    try {
+      lstatSync(path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return;
+    }
+    throw new Error(
+      `Durable away-ask store at ${path} could not be read (${this.awayFileNotReady ?? "open failed"}); delaying multi-node routing so peer brokers keep replies retryable`,
+    );
+  }
+
   /** Settles once the files the first registration opens were made ready off the event loop, however that ended. */
   private storesPrepared: Promise<void> | undefined;
   /** Why the files were not ready in time, once making them ready outlasted its wait: they are then never opened. */
   private storeFilesNotReady: string | undefined;
+  /** #4997: why the away-ask file preparation thread still holds it; cleared once that thread exits so startup retries can open it durably. */
+  private awayFileNotReady: string | undefined;
+  private pendingAwayPrepWorkers = 0;
   /** Whether threads are making the files ready now: nothing opens them meanwhile. */
   private storeFilesPreparing = false;
   /** Whether those files are ready (or will be opened as before): frames that need them are handled at once. */
@@ -516,10 +587,18 @@ class IntercomBroker {
       waitMs: storePreparationWaitMs(STORE_PREPARATION_WAIT_MS),
       directory: { path: directory.path, identity: directory.identity },
     };
-    const report = (store: string) => (error: unknown) => {
+    const report = (store: "away-ask" | "delivery-record") => (error: unknown) => {
       const why = error instanceof Error ? error.message : String(error);
       if (error instanceof StoreFilesNotReadyInTime) {
-        this.storeFilesNotReady ??= `its ${store} file was not ready within ${options.waitMs} ms, and the thread making it ready may still hold it`;
+        const reason = `its ${store} file was not ready within ${options.waitMs} ms, and the thread making it ready may still hold it`;
+        this.storeFilesNotReady ??= reason;
+        if (store === "away-ask") {
+          this.awayFileNotReady = reason;
+          this.pendingAwayPrepWorkers += 1;
+          void error.settled.finally(() => {
+            if (--this.pendingAwayPrepWorkers === 0) this.awayFileNotReady = undefined;
+          });
+        }
         return;
       }
       console.error(`Intercom broker could not make its ${store} file ready off its event loop, so it opens it there: ${why}`);
@@ -2398,11 +2477,24 @@ class IntercomBroker {
       });
       return true;
     }
-    this.pendingQuestions.forgetDormant({
+    const ask = {
       messageId: route.questionId,
       senderSessionId: route.askerSessionId,
       targetSessionId: route.replierSessionId,
-    });
+    };
+    // #4997: refuse local released-asker hand-off while the ask is fenced for shared-store transfer.
+    if (this.pendingQuestions.isPublishingDormant(ask)) {
+      this.releasedAskerReplies.restore(route, route.ownerSessionId);
+      writeMessageIfOpen(socket, {
+        type: "delivery_failed",
+        messageId: message.id,
+        ...(attemptId === undefined ? {} : { attemptId }),
+        reason: ROUTE_UNAVAILABLE_REASON,
+        routeUnavailable: true,
+      });
+      return true;
+    }
+    this.pendingQuestions.forgetDormant(ask);
     this.handOffReleasedReply(route, from.info, message, socket, attemptId);
     return true;
   };
@@ -2665,12 +2757,18 @@ class IntercomBroker {
           // loop first, as for the first registration: awaited here, before the router starts, so that the reservations
           // mirrored below and the router's installation still follow each other with no wait between them.
           await this.prepareStores();
+          // #4997: open and verify the durable away-ask store before `MultiNodeRouter.start` so the router never
+          // retires the previous broker's lease or advertises its home while durable away routes remain unread on disk.
+          this.openDeliveredMessages();
+          this.retryDurableAwayAsks();
+          this.requireDurableAwayAsksReadable();
           const opened = await opener.openIntercomBrokerState(source);
           this.openSharedEndedQueue = opened.state.openEndedChildQueue;
           let router: MultiNodeRouter;
           try {
             router = await MultiNodeRouter.start({
               ...opened,
+              pendingRouteSettlements: this.pendingRouteSettlements,
               // #4997: the same across this broker's restarts on this host, as its away-ask store is.
               home: createHash("sha256").update(`${hostname()}\0${INTERCOM_DIR}`).digest("hex").slice(0, 32),
               // #5038: a restarted broker serves the same socket; its previous instance's leases are retired at start.
@@ -2736,10 +2834,7 @@ class IntercomBroker {
               router.restoringReleased(reservation.capability, reservation.ownerSessionId, reservation.gone);
             }
           }
-          // #4997: the asks a crashed or stopped broker left here between two top-level sessions move to the shared
-          // state, as an away session's do, since either session may come back on another broker.
-          // The away store opens with the delivered-message authority, at the first registration otherwise.
-          this.openDeliveredMessages();
+          // #4997: also publish any asks that became dormant while routing was finishing startup.
           void router.publishAwayRoutes(this.pendingQuestions.movableDormant());
           if (this.shuttingDown) await router.close().catch(() => {});
           this.multiNode = router;

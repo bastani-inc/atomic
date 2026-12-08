@@ -483,11 +483,26 @@ export interface MultiNodeRouterOptions {
 	/** #5154: how long a recipient whose end was lost stays gone before its asks fail; `lostRecipientBounds()`. */
 	readonly lostRecipientBounds?: LostRecipientBounds;
 	/**
+	 * #4997: shared-route withdrawals/settlements whose store write failed, optionally owned by the host broker so
+	 * startup retries keep rolling back any route published just before a local restoration or answer.
+	 */
+	readonly pendingRouteSettlements?: Map<string, PendingRouteSettlement>;
+	/**
 	 * #5607: where this broker keeps the hand-overs it gave (held or lapsed) beyond its own run, so the next broker of its
 	 * directory still honours one a session presents after a restart; `undefined` while it has none open. Without it they
 	 * live in memory only.
 	 */
 	readonly handoffs?: () => SavedHandoffStore | undefined;
+}
+
+/** #4997: a shared ask route awaiting withdrawal (`release`) or settlement (`clear`) after local restoration/answer. */
+export interface PendingRouteSettlement {
+	readonly question: PendingQuestion;
+	readonly mode: "release" | "clear";
+	/** #4997: exact shared `"order"` generation captured at the ownership decision for fenced `"release"` calls. */
+	readonly expectedOrder?: number;
+	/** #4997: local per-ask ownership epoch; a newer `publishAwayRoutes` supersedes stale `"release"` entries. */
+	readonly epoch?: number;
 }
 
 /**
@@ -875,6 +890,7 @@ export function isPlainSend(request: {
  * renewals went unanswered): refused as retryable, as a reply whose route may be unreachable is, never for good.
  */
 const UNCERTAIN_ALIAS = "uncertain-alias";
+const UNCERTAIN_ROUTE = "uncertain-route";
 
 /** #5607: an id a session holds as an alias, by the token it owns it with, and whether it is confirmed its own now. */
 interface HeldAlias {
@@ -1055,10 +1071,21 @@ export class MultiNodeRouter {
 	 * `ROUTE_HOLDER_DOWN_WINDOW_MS` but has missed its renewals since, and no broker is back under its home.
 	 */
 	private async routeHolderDown(): Promise<boolean> {
+		if (this.hasUnpublishedAwayRoutes()) return true;
 		const [recent, responsive] = await Promise.all([
 			this.state.leases.listLive("broker", ROUTE_HOLDER_DOWN_WINDOW_MS),
 			this.state.leases.listLive("broker", BROKER_UNRESPONSIVE_AFTER_MS),
 		]);
+		// #4997: a live peer broker still publishing or retrying local away routes may keep this ask's route.
+		if (
+			responsive.some(
+				(lease) =>
+					lease.holderId !== this.brokerId &&
+					lease.subject.kind === "broker" &&
+					lease.subject.unpublishedAwayRoutes === true,
+			)
+		)
+			return true;
 		const homeOf = (lease: LeaseState) => (lease.subject.kind === "broker" ? lease.subject.home : undefined);
 		const answering = new Set(responsive.map((lease) => lease.holderId));
 		const homesBack = new Set(responsive.map(homeOf));
@@ -1095,7 +1122,18 @@ export class MultiNodeRouter {
 			holderOf(deliveryTargetIdentity(request.from)),
 		]);
 		if (askerHolder !== undefined && askerHolder !== this.brokerId && askerHolder === replierHolder) return true;
-		return this.routeHolderDown();
+		if (await this.routeHolderDown()) return true;
+		// #4997: a peer may have finished publishing this route and cleared its lease flag between the initial miss
+		// and the lease check above. Recheck every eligible reply identity (current ID and held alias) before any
+		// permanent refusal; a match keeps the refusal retryable (`route_unavailable`) without authorizing here.
+		if ((await this.state.pendingAsks.matchesReply(route)).status === "match") return true;
+		const alias = this.replyAlias(request);
+		if (
+			alias !== undefined &&
+			(await this.state.pendingAsks.matchesReply({ ...route, replySenderSessionId: alias.id })).status === "match"
+		)
+			return true;
+		return false;
 	}
 
 	/**
@@ -1141,9 +1179,29 @@ export class MultiNodeRouter {
 		request: RemoteSendRequest,
 		asker: { readonly sessionId: string; readonly identity: string },
 	): Promise<void> {
-		if (!(await this.routeMayBeElsewhere(request, asker.sessionId, asker.identity).catch(() => false))) {
-			this.fail(request, UNAUTHORIZED_REPLY_REASON);
-			return;
+		const progress = this.sendProgress.get(request.clientMessage);
+		const clientRemainingMs =
+			progress === undefined
+				? PRESENCE_REGISTRATION_BOUND_MS
+				: Math.max(0, progress.clientDeadlineAt - MIN_WAIT_CLIENT_MARGIN_MS - performance.now());
+		const boundMs = Math.min(PRESENCE_REGISTRATION_BOUND_MS, clientRemainingMs);
+		const elsewhere = this.routeMayBeElsewhere(request, asker.sessionId, asker.identity).catch((error: Error) => {
+			this.report(error);
+			return true;
+		});
+		let bound: ReturnType<typeof setTimeout> | undefined;
+		const expired = new Promise<"expired">((resolve) => {
+			bound = setTimeout(() => resolve("expired"), boundMs);
+			bound.unref?.();
+		});
+		try {
+			const decided = await Promise.race([elsewhere, expired]);
+			if (decided === false) {
+				this.fail(request, UNAUTHORIZED_REPLY_REASON);
+				return;
+			}
+		} finally {
+			clearTimeout(bound);
 		}
 		this.refuseRouteUnavailable(request);
 	}
@@ -1225,6 +1283,22 @@ export class MultiNodeRouter {
 	private checkingHolds: { again: boolean } | undefined;
 	private readonly serials = new Map<string, Promise<void>>();
 	private readonly settling = new Set<Promise<void>>();
+	/** #4997: away routes whose shared write failed transiently, retried with bounded backoff until published. */
+	private readonly unpublishedAwayRoutes = new Map<string, PendingQuestion>();
+	/** #4997: local dormant asks the shared store refused as invalid, so periodic retries do not spin on them. */
+	private readonly invalidAwayRoutes = new Set<string>();
+	/** #4997: shared routes awaiting withdrawal (`release`) or settlement (`clear`) after local restoration or answer. */
+	private readonly pendingRouteSettlements: Map<string, PendingRouteSettlement>;
+	/** #4997: per-ask monotonic local ownership epoch fencing stale queued `"release"` withdrawals; pruned once settled. */
+	private readonly routeEpochs = new Map<string, number>();
+	private nextRouteEpoch = 0;
+	/** #4997: exact shared `"order"` generations published by this broker, captured at publish time for fenced withdrawals. */
+	private readonly publishedOrders = new Map<string, number>();
+	private retryingAwayRoutes = false;
+	private publishingAwayRoutes = 0;
+	private leaseAdvertisesUnpublishedAwayRoutes = false;
+	private awayRouteRetryTimer: ReturnType<typeof setTimeout> | undefined;
+	private awayRouteRetryAttempt = 0;
 	/** Every active pending return-path opening owned by this router (`inflight` and `settleDelivered`), by release handle. */
 	private readonly activeOpenings = new Map<() => void, BrokerConnectedSession>();
 	/**
@@ -1294,6 +1368,7 @@ export class MultiNodeRouter {
 		this.processStartedAt = options.processStartedAt ?? ((pid) => processStartedAt(pid));
 		this.lostBounds = options.lostRecipientBounds ?? lostRecipientBounds();
 		this.handoffStoreOf = options.handoffs ?? (() => undefined);
+		this.pendingRouteSettlements = options.pendingRouteSettlements ?? new Map();
 		for (const map of [this.reservedIds, this.lapsedHandoffs, this.claimingHandoffs])
 			map.changed = (identity) => this.saveHandoffsSoon(identity);
 	}
@@ -1399,6 +1474,10 @@ export class MultiNodeRouter {
 			options,
 			options.hostIdentity === undefined ? await brokerHostIdentity() : options.hostIdentity,
 		);
+		// #4997: publish locally kept movable dormant asks before retiring the previous instance's lease or acquiring
+		// this broker's membership lease, so peer brokers keep returning retryable `route_unavailable` until every
+		// kept route is readable in the shared store.
+		await router.publishStartupAwayRoutes();
 		await router.retirePreviousInstances();
 		const acquired = await router.state.leases.acquire(
 			router.membershipSubject(),
@@ -4737,7 +4816,10 @@ export class MultiNodeRouter {
 		if (this.host.deliveredMessages.lookupForTarget(request.message.id, request.signature, deliveryTargetIdentity(target)) !== "miss")
 			return false;
 		const asker = { sessionId: target.info.id, identity: deliveryTargetIdentity(target) };
-		const elsewhere = this.routeMayBeElsewhere(request, asker.sessionId, asker.identity).catch(() => false);
+		const elsewhere = this.routeMayBeElsewhere(request, asker.sessionId, asker.identity).catch((error: Error) => {
+			this.report(error);
+			return true;
+		});
 		// A shared database that stops answering leaves the reply undecided: it is refused as retryable, once, within the
 		// bound, so neither it nor the sender's later replies wait on that database for good. It authorizes nothing.
 		const remainingMs = Math.max(0, decisionStartedAt + PRESENCE_REGISTRATION_BOUND_MS - performance.now());
@@ -4763,7 +4845,7 @@ export class MultiNodeRouter {
 	private async adoptSharedRouteWithin(
 		request: RemoteSendRequest,
 		target: BrokerConnectedSession,
-	): Promise<RemoteSendRequest | typeof UNCERTAIN_ALIAS> {
+	): Promise<RemoteSendRequest | typeof UNCERTAIN_ALIAS | typeof UNCERTAIN_ROUTE> {
 		const late = { abandoned: false };
 		const adopted = this.adoptSharedRoute(request, target, late);
 		// A reply that must answer an open ask can only be authorized by the shared state when this broker's routes do not
@@ -4782,10 +4864,19 @@ export class MultiNodeRouter {
 			adopted.catch((error: Error) => this.report(error));
 		} catch (error) {
 			this.report(error);
-			// #5607: a reply from a session holding an alias may answer an ask to that alias, which only the database
-			// that failed could show: it is refused as retryable, not for good.
-			if (request.requirePendingReply && this.replyAlias(request) !== undefined && !this.routedHere(request, target))
-				return UNCERTAIN_ALIAS;
+			// #4997, #5607: a reply that must answer an open ask, whose route only the shared database that failed
+			// could show, is refused as retryable (`route_unavailable`), never for good. A retry of a reply already
+			// delivered locally still falls through to the local delivery cache.
+			if (
+				request.requirePendingReply &&
+				!this.routedHere(request, target) &&
+				this.host.deliveredMessages.lookupForTarget(
+					request.message.id,
+					request.signature,
+					deliveryTargetIdentity(target),
+				) === "miss"
+			)
+				return UNCERTAIN_ROUTE;
 		} finally {
 			clearTimeout(bound);
 		}
@@ -4912,57 +5003,84 @@ export class MultiNodeRouter {
 		pending.failDormantForTarget(session.info, reason, "recipient-ended", session.registrationReturnAddress);
 	}
 
-	/**
-	 * #4997: a session that left without ending may come back on another broker, so the asks between it and a session
-	 * here, kept on this broker (durably, before this is called), move to the shared state, where either broker answers
-	 * and settles them. Each stays kept here until its shared route is written, so neither a crash nor a reply in
-	 * between finds no route; one this broker took up meanwhile (its peer came back here, or it was answered or failed
-	 * here) is this broker's alone, and its shared route is settled. One whose write fails stays here, to move later.
-	 */
-	publishAwayRoutes(questions: readonly PendingQuestion[]): Promise<void> {
-		if (questions.length === 0) return Promise.resolve();
-		let finished!: () => void;
-		const publishing = new Promise<void>((resolve) => {
-			finished = resolve;
-		});
-		this.settling.add(publishing);
-		void publishing.finally(() => this.settling.delete(publishing));
-		// One move at a time, so an ask two moves both see kept is written once and dropped here once.
-		this.serial("away-routes", async () => {
-			try {
-				for (const question of questions) {
-					if (!this.host.pendingQuestions.isDormant(question)) continue;
-					const ask = {
-						senderSessionId: question.senderSessionId,
-						targetSessionId: question.targetSessionId,
-						messageId: question.messageId,
-					};
-					const recorded = await this.state.pendingAsks.record(ask);
-					this.storeAnswered();
-					if (recorded.status === "invalid") continue;
-					// #4997: answered or failed on another broker while this one kept its copy: the copy goes.
-					if (recorded.status === "settled") {
-						this.host.pendingQuestions.takeDormant(question);
-						continue;
-					}
-					if (!this.host.pendingQuestions.takeDormant(question)) await this.settleSharedRoute(ask);
-				}
-			} finally {
-				finished();
-			}
-		});
-		return publishing;
+	private hasUnpublishedAwayRoutes(): boolean {
+		return this.unpublishedAwayRoutes.size > 0 || this.publishingAwayRoutes > 0;
 	}
 
-	/** #4997: asks this broker took up again, as both of their peers are here: their shared routes, if any, are settled. */
-	settleRestoredRoutes(questions: readonly PendingQuestion[]): void {
-		for (const question of questions) {
-			void this.settleSharedRoute(question).catch((error: Error) => this.report(error));
+	private clearAwayRouteRetryTimer(): void {
+		if (this.awayRouteRetryTimer !== undefined) {
+			clearTimeout(this.awayRouteRetryTimer);
+			this.awayRouteRetryTimer = undefined;
+		}
+		this.awayRouteRetryAttempt = 0;
+	}
+
+	/** #4997: schedule one bounded exponential-backoff retry for unpublished away routes or pending route settlements. */
+	private scheduleAwayRouteRetry(): void {
+		if (this.closed || this.awayRouteRetryTimer !== undefined) return;
+		const delayMs = Math.min(1_000 * 2 ** this.awayRouteRetryAttempt, BROKER_LEASE_RENEW_INTERVAL_MS);
+		this.awayRouteRetryAttempt = Math.min(this.awayRouteRetryAttempt + 1, 8);
+		this.awayRouteRetryTimer = setTimeout(() => {
+			this.awayRouteRetryTimer = undefined;
+			this.retryUnpublishedAwayRoutes();
+		}, delayMs);
+		this.awayRouteRetryTimer.unref?.();
+	}
+
+	private bumpRouteEpoch(key: string): number {
+		const next = ++this.nextRouteEpoch;
+		this.routeEpochs.set(key, next);
+		return next;
+	}
+
+	private pruneRouteEpoch(key: string, expectedEpoch?: number): void {
+		if (this.pendingRouteSettlements.has(key)) return;
+		if (expectedEpoch === undefined || this.routeEpochs.get(key) === expectedEpoch) {
+			this.routeEpochs.delete(key);
 		}
 	}
 
+	private recordPublishedOrder(key: string, order: number): void {
+		if (this.publishedOrders.has(key)) this.publishedOrders.delete(key);
+		else if (this.publishedOrders.size >= 10_000) {
+			const oldest = this.publishedOrders.keys().next().value;
+			if (oldest !== undefined) this.publishedOrders.delete(oldest);
+		}
+		this.publishedOrders.set(key, order);
+	}
+
+	/** #4997: serialize membership lease subject updates so stale snapshots can never overwrite a newer true marker. */
+	private syncMembershipSubject(force = false): Promise<void> {
+		let done!: () => void;
+		const synced = new Promise<void>((resolve) => {
+			done = resolve;
+		});
+		this.serial("membership-subject", async () => {
+			try {
+				const membership = this.membership;
+				const advertised = this.hasUnpublishedAwayRoutes();
+				if (this.closed || membership === undefined) return;
+				if (!force && advertised === this.leaseAdvertisesUnpublishedAwayRoutes) return;
+				const renewed = await this.state.leases.renew(membership, this.membershipSubject());
+				this.storeAnswered();
+				if (this.membership === membership) {
+					if (renewed.status === "renewed") this.leaseAdvertisesUnpublishedAwayRoutes = advertised;
+					else this.membership = undefined;
+				}
+			} catch (error) {
+				this.report(error);
+				if (!this.closed && this.hasUnpublishedAwayRoutes() !== this.leaseAdvertisesUnpublishedAwayRoutes) {
+					this.scheduleAwayRouteRetry();
+				}
+			} finally {
+				done();
+			}
+		});
+		return synced;
+	}
+
 	/**
-	 * The ask is this broker's own now: its shared route goes, without settling the ask, as the ask may move again. Its
+	 * #4997: release a shared route adopted by this broker in `adoptSharedRoute`, remembering it in `adopted` so its
 	 * answer here settles it in the shared state (`answeredHere`), so no copy of the route is recorded there again.
 	 */
 	private async settleSharedRoute(question: PendingQuestion): Promise<void> {
@@ -4974,6 +5092,389 @@ export class MultiNodeRouter {
 		});
 	}
 
+	/**
+	 * #4997: withdraw (`release`, generation-fenced by exact `expectedOrder` captured at publish time and local `epoch`)
+	 * or permanently settle (`clear`, persisted in `away-asks.sqlite` across restarts) a shared route. Never downgrades
+	 * `"clear"` to `"release"`, and never falls back to an unfenced `"release"` when `expectedOrder` is unknown.
+	 */
+	private async settleOrQueueSharedRoute(
+		question: PendingQuestion,
+		mode: "release" | "clear",
+		expectedOrder?: number,
+		epoch?: number,
+	): Promise<void> {
+		const key = askKey(question);
+		const existing = this.pendingRouteSettlements.get(key);
+		const effectiveMode: "release" | "clear" = existing?.mode === "clear" || mode === "clear" ? "clear" : "release";
+		const route = {
+			replySenderSessionId: question.targetSessionId,
+			replyTargetSessionId: question.senderSessionId,
+			replyTo: question.messageId,
+		};
+		if (effectiveMode === "release") {
+			const effectiveEpoch = epoch ?? existing?.epoch;
+			if (effectiveEpoch !== undefined && this.routeEpochs.get(key) !== effectiveEpoch) {
+				if (existing?.mode === "release") this.pendingRouteSettlements.delete(key);
+				this.pruneRouteEpoch(key);
+				return;
+			}
+			const order = expectedOrder ?? existing?.expectedOrder;
+			if (order === undefined) {
+				if (existing?.mode === "release") this.pendingRouteSettlements.delete(key);
+				this.pruneRouteEpoch(key, effectiveEpoch);
+				return;
+			}
+			this.pendingRouteSettlements.set(key, {
+				question,
+				mode: "release",
+				expectedOrder: order,
+				...(effectiveEpoch === undefined ? {} : { epoch: effectiveEpoch }),
+			});
+			try {
+				this.adopted.add(key);
+				await this.state.pendingAsks.releaseRoute(route, order);
+				this.storeAnswered();
+				const current = this.pendingRouteSettlements.get(key);
+				if (current?.mode === "release" && current.expectedOrder === order) this.pendingRouteSettlements.delete(key);
+				this.pruneRouteEpoch(key, effectiveEpoch);
+			} catch (error) {
+				if (this.membership !== undefined) this.scheduleAwayRouteRetry();
+				throw error;
+			}
+			return;
+		}
+		this.pendingRouteSettlements.set(key, { question, mode: "clear" });
+		this.publishedOrders.delete(key);
+		try {
+			this.host.pendingQuestions.recordPendingSharedSettlement(question, "clear");
+		} catch (error) {
+			// Local journaling failure must never block authoritative shared `clearReply`; in-memory retry stays armed.
+			this.report(error);
+		}
+		try {
+			this.adopted.delete(key);
+			await this.state.pendingAsks.clearReply(route);
+			this.storeAnswered();
+			try {
+				this.host.pendingQuestions.forgetPendingSharedSettlement(question);
+			} catch (error) {
+				this.report(error);
+			}
+			if (this.pendingRouteSettlements.get(key)?.mode === "clear") this.pendingRouteSettlements.delete(key);
+			this.pruneRouteEpoch(key);
+		} catch (error) {
+			if (this.membership !== undefined) this.scheduleAwayRouteRetry();
+			throw error;
+		}
+	}
+
+	/**
+	 * #4997: drain persisted local `"clear"` settlements and publish all locally kept movable/fenced dormant asks
+	 * before this broker retires its previous instance or acquires its membership lease. Each ask is durably fenced
+	 * (`publishing = 1`) in `away-asks.sqlite` BEFORE `pendingAsks.record`, and any transient store failure propagates
+	 * out of `MultiNodeRouter.start` with the fence persisted on disk so local authorization remains denied and the
+	 * predecessor lease stays intact until startup reconciliation succeeds.
+	 */
+	private async publishStartupAwayRoutes(): Promise<void> {
+		for (const persisted of this.host.pendingQuestions.pendingSharedSettlements()) {
+			const key = askKey(persisted.question);
+			this.pendingRouteSettlements.set(key, { question: persisted.question, mode: "clear" });
+		}
+		for (;;) {
+			let progressed = false;
+			for (const entry of [...this.pendingRouteSettlements.values()]) {
+				if (this.closed) return;
+				await this.settleOrQueueSharedRoute(entry.question, entry.mode, entry.expectedOrder, entry.epoch);
+				progressed = true;
+			}
+			const pending = this.host.pendingQuestions
+				.movableDormant()
+				.filter((question) => !this.invalidAwayRoutes.has(askKey(question)));
+			if (pending.length === 0) {
+				if (this.pendingRouteSettlements.size === 0) return;
+				if (!progressed) return;
+				continue;
+			}
+			for (const question of pending) {
+				if (this.closed) return;
+				const key = askKey(question);
+				if (!this.host.pendingQuestions.beginPublishingDormant(question)) continue;
+				const existingSettlement = this.pendingRouteSettlements.get(key);
+				if (existingSettlement?.mode === "release") this.pendingRouteSettlements.delete(key);
+				if (this.routeEpochs.has(key)) this.bumpRouteEpoch(key);
+				const ask = {
+					senderSessionId: question.senderSessionId,
+					targetSessionId: question.targetSessionId,
+					messageId: question.messageId,
+				};
+				const recorded = await this.state.pendingAsks.record(ask, { advanceGeneration: true });
+				this.storeAnswered();
+				if (recorded.status === "invalid") {
+					this.host.pendingQuestions.abortPublishingDormant(question);
+					this.recordInvalidAwayRoute(key);
+					continue;
+				}
+				progressed = true;
+				if (recorded.status === "settled") this.publishedOrders.delete(key);
+				else if (recorded.order !== undefined) this.recordPublishedOrder(key, recorded.order);
+				this.unpublishedAwayRoutes.delete(key);
+				// #4997: shared transfer confirmed ("recorded" | "duplicate" | "settled"): complete via dedicated operation.
+				this.host.pendingQuestions.completePublishingDormant(question);
+				this.pruneRouteEpoch(key);
+			}
+			if (!progressed && this.pendingRouteSettlements.size === 0) return;
+		}
+	}
+
+	private recordInvalidAwayRoute(key: string): void {
+		if (this.invalidAwayRoutes.size >= 1_000) this.invalidAwayRoutes.clear();
+		this.invalidAwayRoutes.add(key);
+		this.unpublishedAwayRoutes.delete(key);
+	}
+
+	/**
+	 * #4997: move locally kept dormant asks between two top-level sessions to shared storage. Each ask is durably fenced
+	 * (`publishing = 1` in `away-asks.sqlite`) BEFORE `pendingAsks.record` so no local restoration, answer, hold, drop,
+	 * or failure can occur while publication is in flight or its outcome is unknown. While any away route is in flight
+	 * or awaiting retry after a transient failure, this broker's membership lease advertises `unpublishedAwayRoutes` so
+	 * peer brokers keep unmatched replies retryable (`route_unavailable`) until publication succeeds.
+	 */
+	publishAwayRoutes(questions: readonly PendingQuestion[]): Promise<void> {
+		if (questions.length === 0) return Promise.resolve();
+		for (const question of questions) {
+			const key = askKey(question);
+			if (this.invalidAwayRoutes.has(key)) continue;
+			// Synchronously invalidate any stale queued `"release"` before enqueuing on `"away-routes"`.
+			let dormant = false;
+			try {
+				dormant = this.host.pendingQuestions.isDormant(question);
+			} catch (error) {
+				this.unpublishedAwayRoutes.set(key, question);
+				this.report(error);
+				continue;
+			}
+			if (dormant) {
+				const existing = this.pendingRouteSettlements.get(key);
+				if (existing?.mode === "release") this.pendingRouteSettlements.delete(key);
+				if (this.routeEpochs.has(key)) this.bumpRouteEpoch(key);
+			}
+		}
+		let finished!: () => void;
+		const publishing = new Promise<void>((resolve) => {
+			finished = resolve;
+		});
+		this.settling.add(publishing);
+		void publishing.finally(() => this.settling.delete(publishing));
+		// One move at a time, serialized with generation-fenced withdrawals on `"away-routes"`.
+		this.serial("away-routes", async () => {
+			let incremented = false;
+			try {
+				const active: PendingQuestion[] = [];
+				for (const question of questions) {
+					const key = askKey(question);
+					if (this.invalidAwayRoutes.has(key)) continue;
+					try {
+						if (!this.host.pendingQuestions.isDormant(question)) {
+							this.unpublishedAwayRoutes.delete(key);
+							continue;
+						}
+						active.push(question);
+					} catch (error) {
+						this.unpublishedAwayRoutes.set(key, question);
+						this.report(error);
+					}
+				}
+				if (active.length === 0) return;
+				this.publishingAwayRoutes += 1;
+				incremented = true;
+				await this.syncMembershipSubject();
+				for (const question of active) {
+					if (this.closed) return;
+					const key = askKey(question);
+					try {
+						// Durably fence (`publishing = 1`) before touching shared state; skip if already taken locally before fence.
+						if (!this.host.pendingQuestions.beginPublishingDormant(question)) {
+							this.unpublishedAwayRoutes.delete(key);
+							continue;
+						}
+						const ask = {
+							senderSessionId: question.senderSessionId,
+							targetSessionId: question.targetSessionId,
+							messageId: question.messageId,
+						};
+						const recorded = await this.state.pendingAsks.record(ask, { advanceGeneration: true });
+						this.storeAnswered();
+						if (recorded.status === "invalid") {
+							this.host.pendingQuestions.abortPublishingDormant(question);
+							this.recordInvalidAwayRoute(key);
+							continue;
+						}
+						if (recorded.status === "settled") this.publishedOrders.delete(key);
+						else if (recorded.order !== undefined) this.recordPublishedOrder(key, recorded.order);
+						this.unpublishedAwayRoutes.delete(key);
+						// Dedicated publish-completion operation removes the fenced (`publishing = 1`) local row.
+						this.host.pendingQuestions.completePublishingDormant(question);
+						this.pruneRouteEpoch(key);
+					} catch (error) {
+						// Uncertain local fence or shared write: retain in `unpublishedAwayRoutes` so the lease marker
+						// stays advertised and bounded retry reconciles without skipping remaining asks.
+						let stillDormant = true;
+						try {
+							stillDormant = this.host.pendingQuestions.isDormant(question);
+						} catch {
+							stillDormant = true;
+						}
+						if (stillDormant) this.unpublishedAwayRoutes.set(key, question);
+						this.report(error);
+					}
+				}
+			} catch (error) {
+				for (const question of questions) {
+					const key = askKey(question);
+					if (!this.invalidAwayRoutes.has(key)) this.unpublishedAwayRoutes.set(key, question);
+				}
+				this.report(error);
+			} finally {
+				try {
+					if (incremented) this.publishingAwayRoutes -= 1;
+					await this.syncMembershipSubject();
+					if (
+						this.unpublishedAwayRoutes.size > 0 ||
+						this.pendingRouteSettlements.size > 0 ||
+						this.hasUnpublishedAwayRoutes() !== this.leaseAdvertisesUnpublishedAwayRoutes
+					)
+						this.scheduleAwayRouteRetry();
+					else this.clearAwayRouteRetryTimer();
+				} catch (error) {
+					this.report(error);
+					this.scheduleAwayRouteRetry();
+				} finally {
+					finished();
+				}
+			}
+		});
+		return publishing;
+	}
+
+	/** #4997: retry any failed away-route publications and pending route settlements without stacking concurrent passes. */
+	private retryUnpublishedAwayRoutes(): void {
+		if (this.closed || this.retryingAwayRoutes) return;
+		const pending = new Map<string, PendingQuestion>();
+		let localReadFailed = false;
+		for (const [key, question] of this.unpublishedAwayRoutes) {
+			if (this.invalidAwayRoutes.has(key)) {
+				this.unpublishedAwayRoutes.delete(key);
+				continue;
+			}
+			try {
+				if (!this.host.pendingQuestions.isDormant(question)) {
+					this.unpublishedAwayRoutes.delete(key);
+					continue;
+				}
+			} catch (error) {
+				localReadFailed = true;
+				this.report(error);
+			}
+			pending.set(key, question);
+		}
+		try {
+			for (const question of this.host.pendingQuestions.movableDormant()) {
+				const key = askKey(question);
+				if (!this.invalidAwayRoutes.has(key)) pending.set(key, question);
+			}
+		} catch (error) {
+			localReadFailed = true;
+			this.report(error);
+		}
+		if (pending.size === 0 && this.pendingRouteSettlements.size === 0) {
+			if (localReadFailed) {
+				this.scheduleAwayRouteRetry();
+			} else if (this.hasUnpublishedAwayRoutes() === this.leaseAdvertisesUnpublishedAwayRoutes) {
+				this.clearAwayRouteRetryTimer();
+			} else {
+				void this.syncMembershipSubject();
+			}
+			return;
+		}
+		this.retryingAwayRoutes = true;
+		let finished!: () => void;
+		const retrying = new Promise<void>((resolve) => {
+			finished = resolve;
+		});
+		this.settling.add(retrying);
+		void retrying.finally(() => this.settling.delete(retrying));
+		this.serial("away-routes", async () => {
+			try {
+				for (const entry of [...this.pendingRouteSettlements.values()]) {
+					if (this.closed) return;
+					try {
+						await this.settleOrQueueSharedRoute(entry.question, entry.mode, entry.expectedOrder, entry.epoch);
+					} catch (error) {
+						this.report(error);
+					}
+				}
+			} finally {
+				finished();
+			}
+		});
+		const publish = pending.size > 0 ? this.publishAwayRoutes([...pending.values()]) : Promise.resolve();
+		void Promise.all([retrying, publish]).finally(() => {
+			this.retryingAwayRoutes = false;
+			if (this.closed) return;
+			if (
+				this.unpublishedAwayRoutes.size > 0 ||
+				this.pendingRouteSettlements.size > 0 ||
+				this.hasUnpublishedAwayRoutes() !== this.leaseAdvertisesUnpublishedAwayRoutes
+			)
+				this.scheduleAwayRouteRetry();
+			else {
+				this.clearAwayRouteRetryTimer();
+				void this.syncMembershipSubject();
+			}
+		});
+	}
+
+	/**
+	 * #4997: asks this broker took up again, as both of their peers are here: withdraw ONLY the exact `"order"`
+	 * generation this broker itself previously published (captured synchronously at decision time without lazily
+	 * reading shared state), so a delayed withdrawal can never read or delete a peer's newer publication.
+	 */
+	settleRestoredRoutes(questions: readonly PendingQuestion[]): void {
+		if (questions.length === 0) return;
+		const scheduled: Array<{
+			readonly question: PendingQuestion;
+			readonly key: string;
+			readonly order: number;
+			readonly epoch: number;
+		}> = [];
+		for (const question of questions) {
+			const key = askKey(question);
+			// Always retain confirmed-answer settlement tracking so answering a restored route locally still clears
+			// any shared copy held or published by a peer, even when no publish-time generation is known to withdraw.
+			this.adopted.add(key);
+			const order = this.publishedOrders.get(key);
+			if (order === undefined) continue;
+			this.publishedOrders.delete(key);
+			const epoch = this.bumpRouteEpoch(key);
+			scheduled.push({ question, key, order, epoch });
+		}
+		if (scheduled.length === 0) return;
+		this.serial("away-routes", async () => {
+			for (const { question, key, order, epoch } of scheduled) {
+				if (this.closed || this.routeEpochs.get(key) !== epoch) {
+					this.pruneRouteEpoch(key);
+					continue;
+				}
+				try {
+					await this.settleOrQueueSharedRoute(question, "release", order, epoch);
+				} catch (error) {
+					this.report(error);
+					this.scheduleAwayRouteRetry();
+				}
+			}
+		});
+	}
+
 	/** #4997: the asks this broker took over from the shared state, until they are answered here. */
 	private readonly adopted = new Set<string>();
 
@@ -4982,17 +5483,12 @@ export class MultiNodeRouter {
 	 * of its route that a stopped broker kept is not recorded again, and its recipient's end fails nothing.
 	 */
 	private answeredHere(question: PendingQuestion): void {
-		if (!this.adopted.delete(askKey(question))) return;
-		const settling = this.state.pendingAsks
-			.clearReply({
-				replySenderSessionId: question.targetSessionId,
-				replyTargetSessionId: question.senderSessionId,
-				replyTo: question.messageId,
-			})
-			.then(() => {
-				this.storeAnswered();
-			})
-			.catch((error: Error) => this.report(error));
+		const key = askKey(question);
+		if (!this.adopted.delete(key) && !this.pendingRouteSettlements.has(key)) return;
+		const settling = this.settleOrQueueSharedRoute(question, "clear").catch((error: Error) => {
+			this.report(error);
+			this.scheduleAwayRouteRetry();
+		});
 		this.settling.add(settling);
 		void settling.finally(() => this.settling.delete(settling));
 	}
@@ -5157,6 +5653,7 @@ export class MultiNodeRouter {
 		});
 		let bound: ReturnType<typeof setTimeout> | undefined;
 		let boundExpired = false;
+		let sending = request;
 		const expired = new Promise<"expired">((resolve) => {
 			bound = setTimeout(() => {
 				boundExpired = true;
@@ -5183,12 +5680,12 @@ export class MultiNodeRouter {
 			const existing = await Promise.race([lookup, expired]);
 			if (existing === "expired") {
 				lookup.catch((error: Error) => this.report(error));
-				let sending = request;
 				if (request.message.replyTo !== undefined) {
 					if (!this.routedHere(request, target)) this.sendOrder.markUnbounded(ticket);
 					const decisionStartedAt = performance.now();
 					const adopted = await this.adoptSharedRouteWithin(request, target);
-					if (adopted === UNCERTAIN_ALIAS) return this.refuseRouteUnavailable(request);
+					if (adopted === UNCERTAIN_ALIAS || adopted === UNCERTAIN_ROUTE)
+						return this.refuseRouteUnavailable(request);
 					// #4997: a reply whose ask's route may be on a broker that is down is refused as retryable here too, not by
 					// the local path's final refusal just because the outbox lookup was slow.
 					if (await this.routeUnreachable(adopted, target, decisionStartedAt)) return;
@@ -5228,12 +5725,11 @@ export class MultiNodeRouter {
 				this.sendOrder.markUnbounded(ticket);
 				if (await this.routeReleasedReply(request, moved, ticket)) return;
 			}
-			let sending = request;
 			if (request.message.replyTo !== undefined) {
 				if (!this.routedHere(request, target)) this.sendOrder.markUnbounded(ticket);
 				const decisionStartedAt = performance.now();
 				const adopted = await this.adoptSharedRouteWithin(request, target);
-				if (adopted === UNCERTAIN_ALIAS) return this.refuseRouteUnavailable(request);
+				if (adopted === UNCERTAIN_ALIAS || adopted === UNCERTAIN_ROUTE) return this.refuseRouteUnavailable(request);
 				if (await this.routeUnreachable(adopted, target, decisionStartedAt)) return;
 				sending = adopted;
 			}
@@ -5555,9 +6051,18 @@ export class MultiNodeRouter {
 	): Promise<RemoteSendRequest | typeof UNCERTAIN_ALIAS | undefined> {
 		const replyTo = request.message.replyTo;
 		if (replyTo === undefined) return undefined;
-		const answers = async (replySenderSessionId: string) =>
-			(await this.state.pendingAsks.matchesReply({ replySenderSessionId, replyTargetSessionId: asker, replyTo }))
-				.status === "match";
+		const answers = async (replySenderSessionId: string) => {
+			if (
+				this.pendingRouteSettlements.get(
+					askKey({ senderSessionId: asker, targetSessionId: replySenderSessionId, messageId: replyTo }),
+				)?.mode === "clear"
+			)
+				return false;
+			return (
+				(await this.state.pendingAsks.matchesReply({ replySenderSessionId, replyTargetSessionId: asker, replyTo }))
+					.status === "match"
+			);
+		};
 		if (await answers(request.from.info.id)) return request;
 		const alias = this.replyAlias(request);
 		if (alias === undefined || !(await answers(alias.id))) return undefined;
@@ -6419,11 +6924,14 @@ export class MultiNodeRouter {
 				this.firstHandedOverAt.delete(messageId);
 				if (delivered.status !== "delivered") return;
 				if (frame.message.replyTo !== undefined) {
-					await this.state.pendingAsks.clearReply({
-						replySenderSessionId: frame.from.id,
-						replyTargetSessionId: recipient.info.id,
-						replyTo: frame.message.replyTo,
-					});
+					await this.settleOrQueueSharedRoute(
+						{
+							senderSessionId: recipient.info.id,
+							targetSessionId: frame.from.id,
+							messageId: frame.message.replyTo,
+						},
+						"clear",
+					);
 				}
 				if (frame.channel === "supervisor") {
 					this.host.supervisorCache.record(frame.message.id, frame.from.id, recipient.info.id);
@@ -6738,6 +7246,7 @@ export class MultiNodeRouter {
 			pid: this.pid,
 			...(this.home === undefined ? {} : { home: this.home }),
 			ownWakeUpChannel: true,
+			...(this.hasUnpublishedAwayRoutes() ? { unpublishedAwayRoutes: true as const } : {}),
 		};
 	}
 
@@ -6792,6 +7301,8 @@ export class MultiNodeRouter {
 		const handlers: Array<(renewed: LeaseRenewResult) => void> = [];
 		const hasMembership = membership !== undefined;
 		if (membership !== undefined) {
+			// Omit `subject` here so `renewMany` only extends `renewed_at` and never overwrites a concurrent
+			// `syncMembershipSubject` update (`unpublishedAwayRoutes: true`) with an older snapshot.
 			batch.push({ lease: membership });
 			handlers.push((renewed) => {
 				this.storeAnswered();
@@ -6849,12 +7360,16 @@ export class MultiNodeRouter {
 			}
 		}
 		if (this.membership === undefined && !membershipRejected) {
+			const advertised = this.hasUnpublishedAwayRoutes();
 			const acquired = await this.state.leases.acquire(
 				this.membershipSubject(),
 				this.brokerId,
 				BROKER_LEASE_STALE_AFTER_MS,
 			);
-			if (acquired.status === "acquired") this.membership = acquired.lease;
+			if (acquired.status === "acquired") {
+				this.membership = acquired.lease;
+				this.leaseAdvertisesUnpublishedAwayRoutes = advertised;
+			}
 		}
 		if (hasError) throw firstError;
 		for (const [session, entry] of missingPresence) {
@@ -6912,11 +7427,16 @@ export class MultiNodeRouter {
 				this.publishReservation(key, pending, true).finally(() => this.pendingPublishRetries.delete(key)),
 			);
 		}
+		this.retryUnpublishedAwayRoutes();
+		if (this.hasUnpublishedAwayRoutes() !== this.leaseAdvertisesUnpublishedAwayRoutes) {
+			void this.syncMembershipSubject();
+		}
 		for (const identity of [...this.heldIdentities]) this.scanIdentity(identity);
 	}
 
 	private async backupPoll(): Promise<void> {
 		this.scanAll();
+		this.retryUnpublishedAwayRoutes();
 		await this.sweepEndedAsks();
 		await this.sweepLostRecipients();
 		await this.checkOutcomes();
@@ -7099,6 +7619,7 @@ export class MultiNodeRouter {
 		for (const initial of this.initialScans.values()) initial.resolve();
 		this.initialScans.clear();
 		for (const timer of this.timers) clearInterval(timer);
+		this.clearAwayRouteRetryTimer();
 		// #5607: the ids an unanswered claim may still bind are given up with all of this broker's (`retireBroker`).
 		for (const use of this.unansweredClaims.values()) use.resolve("kept");
 		this.unansweredClaims.clear();
@@ -7123,6 +7644,11 @@ export class MultiNodeRouter {
 		}
 		this.inflight.clear();
 		this.presence.clear();
+		this.unpublishedAwayRoutes.clear();
+		this.invalidAwayRoutes.clear();
+		this.pendingRouteSettlements.clear();
+		this.routeEpochs.clear();
+		this.publishedOrders.clear();
 		await this.subscription?.close();
 		await this.bus.close();
 		await this.state.close();

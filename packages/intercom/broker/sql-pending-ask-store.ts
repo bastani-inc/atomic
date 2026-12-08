@@ -122,18 +122,73 @@ async function openPendingAskStoreInCatalog({
 
 	return {
 		...(name === "postgres" ? { coordinatesLostSweep: true as const } : {}),
-		async record(ask): Promise<PendingAskRecordResult> {
+		async record(ask, options): Promise<PendingAskRecordResult> {
 			const bad = invalidAsk(ask);
 			if (bad !== undefined) return bad;
 			const params = [ask.senderSessionId, ask.targetSessionId, ask.messageId] as const;
 			return database.transaction(async (tx) => {
 				const done = await tx.get(`SELECT 1 AS found FROM ${settled} WHERE ${reverseRoute}`, ...params);
 				if (done !== undefined) return { status: "settled" } as const;
+				if (options?.advanceGeneration === true && name === "postgres") {
+					// On PostgreSQL, bump `"order"` in place so row locks serialize against concurrent autocommit
+					// `markReplied`/`unmarkEnded`/`endLost` writes instead of overwriting flags via DELETE+INSERT.
+					const bumped = await tx.get<SqliteRow & { order: number | bigint }>(
+						`UPDATE ${table} SET "order" = DEFAULT WHERE ${reverseRoute} RETURNING "order"`,
+						...params,
+					);
+					if (bumped !== undefined) return { status: "duplicate", order: Number(bumped.order) } as const;
+				} else if (options?.advanceGeneration === true) {
+					const existing = await tx.get<
+						SqliteRow & {
+							park_owner: string | null;
+							park_key: string | null;
+							replied: number | null;
+							ended_at: number | bigint | null;
+						}
+					>(`SELECT park_owner, park_key, replied, ended_at FROM ${table} WHERE ${reverseRoute}`, ...params);
+					if (existing !== undefined) {
+						await tx.run(`DELETE FROM ${table} WHERE ${reverseRoute}`, ...params);
+						await tx.run(
+							`INSERT INTO ${table}(sender_session_id, target_session_id, message_id, park_owner, park_key, replied, ended_at)
+							 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+							...params,
+							existing.park_owner,
+							existing.park_key,
+							existing.replied,
+							existing.ended_at === null ? null : Number(existing.ended_at),
+						);
+						const bumped = await tx.get<SqliteRow & { order: number | bigint }>(
+							`SELECT "order" FROM ${table} WHERE ${reverseRoute}`,
+							...params,
+						);
+						return {
+							status: "duplicate",
+							...(bumped === undefined ? {} : { order: Number(bumped.order) }),
+						} as const;
+					}
+				}
 				const { changes } = await tx.run(
 					`INSERT INTO ${table}(sender_session_id, target_session_id, message_id) VALUES (?, ?, ?)
 					 ON CONFLICT DO NOTHING`,
 					...params,
 				);
+				if (options?.advanceGeneration === true) {
+					if (changes === 0 && name === "postgres") {
+						const bumped = await tx.get<SqliteRow & { order: number | bigint }>(
+							`UPDATE ${table} SET "order" = DEFAULT WHERE ${reverseRoute} RETURNING "order"`,
+							...params,
+						);
+						if (bumped !== undefined) return { status: "duplicate", order: Number(bumped.order) } as const;
+					}
+					const inserted = await tx.get<SqliteRow & { order: number | bigint }>(
+						`SELECT "order" FROM ${table} WHERE ${reverseRoute}`,
+						...params,
+					);
+					return {
+						status: changes === 0 ? "duplicate" : "recorded",
+						...(inserted === undefined ? {} : { order: Number(inserted.order) }),
+					} as const;
+				}
 				return changes === 0 ? ({ status: "duplicate" } as const) : ({ status: "recorded" } as const);
 			}, serial);
 		},
@@ -161,10 +216,17 @@ async function openPendingAskStoreInCatalog({
 			if (invalidRoute(route) !== undefined) return false;
 			return (await database.get(`SELECT 1 AS found FROM ${settled} WHERE ${reverseRoute}`, ...reverseParams(route))) !== undefined;
 		},
-		async releaseRoute(route): Promise<PendingAskClearResult> {
+		async releaseRoute(route, expectedOrder): Promise<PendingAskClearResult> {
 			const bad = invalidRoute(route);
 			if (bad !== undefined) return bad;
-			const { changes } = await database.run(`DELETE FROM ${table} WHERE ${reverseRoute}`, ...reverseParams(route));
+			const { changes } =
+				expectedOrder === undefined
+					? await database.run(`DELETE FROM ${table} WHERE ${reverseRoute}`, ...reverseParams(route))
+					: await database.run(
+							`DELETE FROM ${table} WHERE ${reverseRoute} AND "order" = ?`,
+							...reverseParams(route),
+							expectedOrder,
+						);
 			return changes === 0 ? { status: "no-match" } : { status: "cleared" };
 		},
 		async markReplied(route): Promise<PendingAskMarkResult> {
