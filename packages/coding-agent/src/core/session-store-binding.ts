@@ -1,5 +1,5 @@
 import { terminalDisplayText } from "../utils/terminal-text.ts";
-import { redactUrlCredentials } from "./error-contract.js";
+import { redactUrlCredentials } from "./error-contract.ts";
 import { describeStorageFailure, StorageConfigError } from "./storage/errors.js";
 import type { SessionStore } from "./storage/session/types.js";
 
