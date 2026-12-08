@@ -110,6 +110,9 @@ export interface EndedQueueCounted {
 	readonly counting: boolean;
 }
 
+/** Outcome of confirming durable deletion for a single ended-child queue message id. */
+export type EndedQueueRemoveOutcome = "deleted" | "absent" | "retained";
+
 export interface EndedChildQueueStore {
 	/** This store's identity: the same across broker restarts while the store keeps its rows. */
 	readonly id: string;
@@ -142,6 +145,13 @@ export interface EndedChildQueueStore {
 	 * steps that run only while the database is idle; its message counts until it goes.
 	 */
 	remove(messageIds: readonly string[]): Promise<void>;
+	/**
+	 * Remove `messageId` and atomically confirm durable absence in this home's queue table:
+	 * - `"deleted"`: the holder-scoped delete removed the row;
+	 * - `"absent"`: nothing was deleted and a holder-independent check by `(message_id, home)` found no row;
+	 * - `"retained"`: a row remains (e.g. owned by another holder) or the delete/check failed.
+	 */
+	removeConfirmed?(messageId: string): Promise<EndedQueueRemoveOutcome>;
 	/** The messages were handed to their child; they stay until it confirms them. */
 	dispatched(messageIds: readonly string[]): Promise<void>;
 	/**
@@ -358,25 +368,31 @@ class OrderedWrites {
 				}
 				const lockWaitMs = Math.min(this.lockWaitMs, Math.max(1, Math.floor(remainingMs)));
 				let writeStarted = false;
+				let commitAttempted = false;
 				try {
 					const value = await this.database.transaction(
 						async (tx) => {
 							if (this.now() >= deadlineAt) throw new EndedChildQueueDeadlineError();
 							writeStarted = true;
 							const written = await item.write(tx);
-							if (this.now() >= deadlineAt) throw new EndedChildQueueCommitUncertainError();
+							if (this.now() >= deadlineAt) throw new EndedChildQueueDeadlineError();
+							commitAttempted = true;
 							return written;
 						},
 						{ lockWaitMs, concurrency: { kind: "serial", domain: this.domain } },
 					);
 					item.resolve(value);
 				} catch (error) {
-					if (error instanceof EndedChildQueueDeadlineError || error instanceof EndedChildQueueCommitUncertainError) {
+					if (error instanceof EndedChildQueueDeadlineError && !commitAttempted) {
+						item.reject(error);
+						continue;
+					}
+					if (error instanceof EndedChildQueueCommitUncertainError) {
 						item.reject(error);
 						continue;
 					}
 					const refused = refusalOf(error);
-					if (refused instanceof EndedChildQueueFullError) {
+					if (refused instanceof EndedChildQueueFullError && !commitAttempted) {
 						item.reject(refused);
 						continue;
 					}
@@ -1315,6 +1331,37 @@ export async function openSqlEndedChildQueueStore(
 						throw error;
 					},
 				);
+		},
+		async removeConfirmed(messageId) {
+			try {
+				const outcome = await writes.run<EndedQueueRemoveOutcome>(async (tx) => {
+					if (await deleteRow(tx, messageId)) return "deleted";
+					const remaining = await tx.get<SqliteRow>(
+						`SELECT 1 AS found FROM ${queue} WHERE message_id = ? AND home = ? LIMIT 1`,
+						messageId,
+						home,
+					);
+					return remaining === undefined ? "absent" : "retained";
+				});
+				const counted = ledger.get(messageId);
+				if (outcome === "deleted" || outcome === "absent") {
+					if (counted !== undefined && counted.state !== "reserved") ledger.release(messageId);
+					else if (counted === undefined && outcome === "deleted") recountSoon();
+					drained();
+					compactSoon();
+				} else {
+					if (counted !== undefined && counted.state !== "reserved") ledger.mark(messageId, "deleting");
+					recountSoon();
+					retrySoon();
+				}
+				return outcome;
+			} catch {
+				const counted = ledger.get(messageId);
+				if (counted !== undefined && counted.state !== "reserved") ledger.mark(messageId, "deleting");
+				recountSoon();
+				retrySoon();
+				return "retained";
+			}
 		},
 		dispatched(messageIds) {
 			if (messageIds.length === 0) return Promise.resolve();

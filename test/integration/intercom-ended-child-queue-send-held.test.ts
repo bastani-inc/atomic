@@ -509,3 +509,195 @@ test(
 	},
 	DEADLINE_TEST_TIMEOUT_MS,
 );
+
+test(
+	"when post-commit gone cleanup fails to delete the committed row, the broker reports outcome_unknown instead of definitive failure",
+	async () => {
+		const directory = mkdtempSync(join(tmpdir(), "ecq-gone-cleanup-fail-"));
+		tempDirs.push(directory);
+		const shared = join(directory, "shared.sqlite");
+		const insertGate = join(directory, "insert-gate");
+		const failDeleteGate = join(directory, "fail-delete-gate");
+		const host = new Host(shared, undefined, undefined, { insertGate, failDeleteGate });
+
+		await host.start();
+		const childName = "worker-cleanup-fail-1";
+		const ownerSession = await owner(host, "cleanup-fail");
+		await endedChild(host, ownerSession, childName, "completed");
+		const sender = await connect(host, "cleanup-fail-sender");
+
+		writeFileSync(insertGate, "closed");
+		writeFileSync(failDeleteGate, "fail");
+		try {
+			const messageId = randomUUID();
+			const settled = sender.client
+				.send(childName, {
+					text: "cleanup delete fails after commit",
+					messageId,
+					wakeEndedRecipient: true,
+				})
+				.then(
+					(value) => ({ ok: true as const, value }),
+					(error: unknown) => ({ ok: false as const, error }),
+				);
+
+			await vi.waitFor(() => assert.equal(existsSync(`${insertGate}.parked`), true, "store.add() parked"), WAIT);
+
+			// Owner disconnects permanently while store.add() is parked; commit then succeeds as "gone",
+			// and store.remove() fails because failDeleteGate === "fail".
+			await ownerSession.client.disconnect();
+			await untilGone(sender.client, ownerSession.sessionId);
+			writeFileSync(insertGate, "open");
+
+			const outcome = await settled;
+			if (!outcome.ok) throw outcome.error;
+			assert.equal(outcome.value.delivered, false);
+			assert.notEqual(outcome.value.queued, true);
+			assert.equal(
+				outcome.value.reasonCode,
+				"outcome_unknown",
+				"failed post-commit gone cleanup must report outcome_unknown, never definitive failure",
+			);
+			assert.equal(await countQueuedRows(shared, messageId), 1, "committed row still persisted when delete failed");
+		} finally {
+			writeFileSync(failDeleteGate, "ok");
+			writeFileSync(insertGate, "open");
+		}
+	},
+	DEADLINE_TEST_TIMEOUT_MS,
+);
+
+test(
+	"when post-commit gone cleanup resolves as a no-op delete leaving the row retained, the broker reports outcome_unknown",
+	async () => {
+		const directory = mkdtempSync(join(tmpdir(), "ecq-gone-noop-delete-"));
+		tempDirs.push(directory);
+		const shared = join(directory, "shared.sqlite");
+		const insertGate = join(directory, "insert-gate");
+		const failDeleteGate = join(directory, "fail-delete-gate");
+		const host = new Host(shared, undefined, undefined, { insertGate, failDeleteGate });
+
+		await host.start();
+		const childName = "worker-noop-del-1";
+		const ownerSession = await owner(host, "noop-del");
+		await endedChild(host, ownerSession, childName, "completed");
+		const sender = await connect(host, "noop-del-sender");
+
+		writeFileSync(insertGate, "closed");
+		writeFileSync(failDeleteGate, "noop");
+		try {
+			const messageId = randomUUID();
+			const settled = sender.client
+				.send(childName, {
+					text: "noop holder-scoped delete leaves row retained",
+					messageId,
+					wakeEndedRecipient: true,
+				})
+				.then(
+					(value) => ({ ok: true as const, value }),
+					(error: unknown) => ({ ok: false as const, error }),
+				);
+
+			await vi.waitFor(() => assert.equal(existsSync(`${insertGate}.parked`), true, "store.add() parked"), WAIT);
+			await ownerSession.client.disconnect();
+			await untilGone(sender.client, ownerSession.sessionId);
+			writeFileSync(insertGate, "open");
+
+			const outcome = await settled;
+			if (!outcome.ok) throw outcome.error;
+			assert.equal(outcome.value.delivered, false);
+			assert.notEqual(outcome.value.queued, true);
+			assert.equal(
+				outcome.value.reasonCode,
+				"outcome_unknown",
+				"resolved no-op delete leaving row retained must report outcome_unknown",
+			);
+			assert.equal(await countQueuedRows(shared, messageId), 1, "row still retained in SQLite");
+		} finally {
+			writeFileSync(failDeleteGate, "ok");
+			writeFileSync(insertGate, "open");
+		}
+	},
+	DEADLINE_TEST_TIMEOUT_MS,
+);
+
+test(
+	"a foreign-holder or colliding storage-only duplicate messageId reports outcome_unknown without touching the existing row",
+	async () => {
+		const directory = mkdtempSync(join(tmpdir(), "ecq-foreign-dup-"));
+		tempDirs.push(directory);
+		const shared = join(directory, "shared.sqlite");
+		const host = new Host(shared);
+
+		await host.start();
+		const childName = "worker-foreign-dup-1";
+		const ownerSession = await owner(host, "foreign-dup");
+		await endedChild(host, ownerSession, childName, "completed");
+		const sender = await connect(host, "foreign-dup-sender");
+
+		// Pre-seed a foreign-holder row directly in SQLite with the colliding messageId (invisible to queuedIds).
+		const collidingId = randomUUID();
+		const { openNodeSqliteDatabase } = await import("@bastani/atomic/storage");
+		const db = await openNodeSqliteDatabase(shared);
+		try {
+			await db.run(
+				`INSERT INTO ecq_intercom_ended_child_queue(
+					message_id, home, holder, keeper, owner_session_id, owner_host, child_key, child_json, sender_json, bytes, queued_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				collidingId,
+				"foreign-home",
+				"foreign-holder",
+				"foreign-keeper",
+				"foreign-owner",
+				"",
+				"other-child",
+				JSON.stringify({
+					childName: "other-child",
+					group: "other",
+					aliases: [],
+					outcome: "completed",
+					messages: "wake",
+				}),
+				JSON.stringify({
+					info: { id: "foreign-sender", cwd: "/repo", model: "m", pid: 1, startedAt: 1, lastActivity: 1 },
+				}),
+				32,
+				Date.now(),
+			);
+			await db.run(
+				"INSERT INTO ecq_intercom_ended_child_bodies(message_id, request_json) VALUES (?, ?)",
+				collidingId,
+				JSON.stringify({
+					type: "send",
+					to: "other-child",
+					message: { id: collidingId, content: { text: "foreign" } },
+				}),
+			);
+		} finally {
+			await db.close();
+		}
+
+		const result = await sender.client.send(childName, {
+			text: "incoming colliding payload",
+			messageId: collidingId,
+			wakeEndedRecipient: true,
+		});
+		assert.equal(result.delivered, false);
+		assert.notEqual(result.queued, true);
+		assert.equal(result.reasonCode, "outcome_unknown", "storage-only duplicate must fail closed as outcome_unknown");
+		assert.deepEqual(ownerSession.wakes, [], "colliding storage duplicate must never wake owner");
+
+		// Verify the pre-existing foreign row was neither overwritten nor deleted.
+		const verifyDb = await openNodeSqliteDatabase(shared, { readOnly: true });
+		try {
+			const row = await verifyDb.get<{ holder: string; home: string }>(
+				"SELECT holder, home FROM ecq_intercom_ended_child_queue WHERE message_id = ?",
+				collidingId,
+			);
+			assert.deepEqual(row, { holder: "foreign-holder", home: "foreign-home" });
+		} finally {
+			await verifyDb.close();
+		}
+	},
+	DEADLINE_TEST_TIMEOUT_MS,
+);

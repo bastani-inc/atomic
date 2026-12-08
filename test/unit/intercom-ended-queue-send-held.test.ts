@@ -241,17 +241,15 @@ test("DurableEndedQueue.whenRestored, deferForTarget, and untilCounted respect m
 	assert.equal(instantDone, true);
 	assert.ok(ENDED_QUEUE_LOAD_WAIT_MS > 0);
 
-	// 3. settledConfirmed propagates store.remove outcome (true on clean delete, false when remove fails).
-	assert.equal(await queue.settledConfirmed(["m-removed-ok"]), true);
-	let removeShouldFail = true;
-	const failingStore: EndedChildQueueStore = {
+	// 3. settledConfirmed fails closed ("retained") when store lacks removeConfirmed, and propagates tri-state outcomes.
+	assert.equal(await queue.settledConfirmed("m-stub-no-confirm"), "retained");
+	let removeConfirmedOutcome: "deleted" | "absent" | "retained" = "retained";
+	const confirmStore: EndedChildQueueStore = {
 		...store,
-		remove: async () => {
-			if (removeShouldFail) throw new Error("delete failed");
-		},
+		removeConfirmed: async () => removeConfirmedOutcome,
 	};
 	const queue2 = new DurableEndedQueue({
-		openStore: async () => failingStore,
+		openStore: async () => confirmStore,
 		routingStarted: () => undefined,
 		retireStore: () => {},
 		budget: new EndedChildWakeBudget(),
@@ -261,9 +259,11 @@ test("DurableEndedQueue.whenRestored, deferForTarget, and untilCounted respect m
 	});
 	cleanups.push(() => queue2.close());
 	await queue2.decide(() => {});
-	assert.equal(await queue2.settledConfirmed(["m-remove-fail"]), false, "failed delete reports false (uncertain)");
-	removeShouldFail = false;
-	assert.equal(await queue2.settledConfirmed(["m-remove-ok"]), true, "confirmed delete reports true");
+	assert.equal(await queue2.settledConfirmed("m-retained"), "retained");
+	removeConfirmedOutcome = "deleted";
+	assert.equal(await queue2.settledConfirmed("m-deleted"), "deleted");
+	removeConfirmedOutcome = "absent";
+	assert.equal(await queue2.settledConfirmed("m-absent"), "absent");
 });
 
 test("sql ended-child queue enforces lockWaitMs cap, rolls back pre-commit deadline expiry cleanly, and preserves FIFO writes", async () => {
@@ -333,8 +333,8 @@ test("sql ended-child queue enforces lockWaitMs cap, rolls back pre-commit deadl
 		EndedChildQueueDeadlineError,
 	);
 
-	// 2. Write whose SQL execution crosses deadlineAt mid-write rolls back cleanly (zero committed rows) AND reports
-	//    non-retry-safe EndedChildQueueCommitUncertainError while preserving subsequent unexpired FIFO writes.
+	// 2. Write whose SQL execution crosses deadlineAt before outer COMMIT rolls back cleanly (zero committed rows)
+	//    and reports retry-safe EndedChildQueueDeadlineError while preserving subsequent unexpired FIFO writes.
 	delayInsertMessageId = "m-slow-expired";
 	delayInsertMs = 80;
 	const tightDeadline = performance.now() + 40;
@@ -344,7 +344,7 @@ test("sql ended-child queue enforces lockWaitMs cap, rolls back pre-commit deadl
 		store.add(queueEntry("m-valid-after"), undefined, roomyDeadline),
 	]);
 	assert.equal(slowResult.status, "rejected");
-	assert.ok(slowResult.reason instanceof EndedChildQueueCommitUncertainError);
+	assert.ok(slowResult.reason instanceof EndedChildQueueDeadlineError);
 	assert.equal(nextResult.status, "fulfilled");
 	assert.equal(nextResult.value, "added");
 
@@ -411,10 +411,46 @@ test("a short deadline-capped lock wait that times out fails only that send as E
 	assert.equal(await store.add(queueEntry("m-roomy-after-short-lock"), undefined, performance.now() + 5_000), "added");
 });
 
-test("DepartedChildren.admitWake with deadlineAt keeps tentative durable rows invisible until commit and binds post-commit live delivery to exact sessionId", async () => {
-	let resolveWrite!: () => void;
+test("removeConfirmed returns tri-state deleted/absent/retained and catches holder-scoped no-op deletes", async () => {
+	const dir = makeTempDirectory("ecq-remove-confirmed-");
+	cleanups.push(() => removeTempDirectory(dir));
+	const dbPath = join(dir, "queue.sqlite");
+	const database = await openNodeSqliteDatabase(dbPath);
+	cleanups.push(() => database.close());
+
+	const earlierHolder = await openSqlEndedChildQueueStore(
+		{ database, prefix: "" },
+		{ home: "local", holder: "holder-1", ownsDatabase: false },
+	);
+	cleanups.push(() => earlierHolder.close());
+	assert.equal(await earlierHolder.add(queueEntry("m-owned-by-h1")), "added");
+
+	// Non-existent row returns "absent".
+	assert.equal(await earlierHolder.removeConfirmed?.("m-never-existed"), "absent");
+
+	// A second holder opens WITHOUT having completed takeOver yet; its duplicate add resolves "duplicate" and its
+	// holder-scoped removeConfirmed sees changes=0 while holder-1's row still exists -> "retained".
+	const laterHolder = await openSqlEndedChildQueueStore(
+		{ database, prefix: "" },
+		{ home: "local", holder: "holder-2", ownsDatabase: false },
+	);
+	cleanups.push(() => laterHolder.close());
+	assert.equal(await laterHolder.add(queueEntry("m-owned-by-h1")), "duplicate");
+	assert.equal(
+		await laterHolder.removeConfirmed?.("m-owned-by-h1"),
+		"retained",
+		"resolved no-op delete that left earlier holder's row behind must return retained",
+	);
+
+	// Deleting under the actual holder removes the row -> "deleted", and a second check returns "absent".
+	assert.equal(await earlierHolder.removeConfirmed?.("m-owned-by-h1"), "deleted");
+	assert.equal(await earlierHolder.removeConfirmed?.("m-owned-by-h1"), "absent");
+});
+
+test("DepartedChildren.admitWake with deadlineAt keeps tentative durable rows invisible until commit, fails closed on storage-only duplicates, and binds post-commit live delivery to exact sessionId", async () => {
+	let resolveWrite!: (value: "added" | "duplicate") => void;
 	let rejectWrite!: (error: Error) => void;
-	let nextWrite = new Promise<void>((res, rej) => {
+	let nextWrite = new Promise<"added" | "duplicate">((res, rej) => {
 		resolveWrite = res;
 		rejectWrite = rej;
 	});
@@ -443,8 +479,21 @@ test("DepartedChildren.admitWake with deadlineAt keeps tentative durable rows in
 	await assert.rejects(() => adm1.kept, EndedChildQueueDeadlineError);
 	assert.equal(departed.heldSendCount, 0);
 
+	// 1b. Storage-only "duplicate" (same-holder collision or foreign-holder row not in queuedIds) MUST fail closed with
+	//     EndedChildQueueCommitUncertainError without entering commitDurableWake or touching any existing row.
+	nextWrite = new Promise<"added" | "duplicate">((res, rej) => {
+		resolveWrite = res;
+		rejectWrite = rej;
+	});
+	const heldDup = heldSend("m-storage-only-dup");
+	const admDup = departed.admitWake("worker-1", wakeSender(), heldDup, false, false, performance.now() + 5_000);
+	assert.equal(admDup.kind, "committing");
+	resolveWrite("duplicate");
+	await assert.rejects(() => admDup.kept, EndedChildQueueCommitUncertainError);
+	assert.equal(departed.heldSendCount, 0, "storage-only duplicate must not enter departure.queued");
+
 	// 2. When exact authenticated child registers while commit is in flight, post-commit outcome carries exact sessionId.
-	nextWrite = new Promise<void>((res, rej) => {
+	nextWrite = new Promise<"added" | "duplicate">((res, rej) => {
 		resolveWrite = res;
 		rejectWrite = rej;
 	});
@@ -452,7 +501,7 @@ test("DepartedChildren.admitWake with deadlineAt keeps tentative durable rows in
 	const adm2 = departed.admitWake("worker-1", wakeSender(), held2, false, false, performance.now() + 5_000);
 	assert.equal(adm2.kind, "committing");
 	departed.registered("worker-1", new Set(["default"]), "owner-1", "exact-child-session-42");
-	resolveWrite();
+	resolveWrite("added");
 	assert.deepEqual(await adm2.kept, {
 		status: "child_live",
 		childName: "worker-1",
@@ -464,7 +513,7 @@ test("DepartedChildren.admitWake with deadlineAt keeps tentative durable rows in
 	departed.mark("owner-1", [
 		{ childName: "worker-1", group: "default", aliases: [], outcome: "completed", messages: "wake" },
 	]);
-	nextWrite = new Promise<void>((res, rej) => {
+	nextWrite = new Promise<"added" | "duplicate">((res, rej) => {
 		resolveWrite = res;
 		rejectWrite = rej;
 	});
@@ -472,7 +521,7 @@ test("DepartedChildren.admitWake with deadlineAt keeps tentative durable rows in
 	const adm3 = departed.admitWake("worker-1", wakeSender(), held3, false, false, performance.now() + 5_000);
 	assert.equal(adm3.kind, "committing");
 	departed.holdEnded("owner-1", "worker-1", { gone: "session was permanently removed" });
-	resolveWrite();
+	resolveWrite("added");
 	assert.deepEqual(await adm3.kept, {
 		status: "gone",
 		reason: "session was permanently removed",
@@ -482,14 +531,14 @@ test("DepartedChildren.admitWake with deadlineAt keeps tentative durable rows in
 	departed.mark("owner-1", [
 		{ childName: "worker-1", group: "default", aliases: [], outcome: "completed", messages: "wake" },
 	]);
-	nextWrite = new Promise<void>((res, rej) => {
+	nextWrite = new Promise<"added" | "duplicate">((res, rej) => {
 		resolveWrite = res;
 		rejectWrite = rej;
 	});
 	const held4 = heldSend("m-commit-4");
 	const adm4 = departed.admitWake("worker-1", wakeSender(), held4, false, false, performance.now() + 5_000);
 	assert.equal(adm4.kind, "committing");
-	resolveWrite();
+	resolveWrite("added");
 	const outcome = await adm4.kept;
 	assert.equal(outcome.status, "queued");
 	assert.ok(outcome.wake !== undefined, "owner wake emitted strictly after commit");

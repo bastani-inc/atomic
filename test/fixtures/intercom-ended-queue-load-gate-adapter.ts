@@ -8,6 +8,7 @@ interface EndedQueueGates {
 	readonly loadGate?: string;
 	readonly takeOverGate?: string;
 	readonly insertGate?: string;
+	readonly failDeleteGate?: string;
 }
 
 async function parkOnGate(gate: string): Promise<void> {
@@ -73,11 +74,36 @@ function withEndedQueueLoadGate(database: SqliteDatabase, gates: EndedQueueGates
 				await parkOnGate(gates.insertGate);
 			}
 		}
+		if (
+			gates.failDeleteGate !== undefined &&
+			trimmed.startsWith("DELETE FROM ") &&
+			sql.includes("intercom_ended_child_queue")
+		) {
+			const state = (await readFile(gates.failDeleteGate, "utf8").catch(() => "")).trim();
+			if (state === "fail") {
+				throw new Error("simulated post-commit cleanup delete failure");
+			}
+		}
+	};
+	const maybeInterceptNoopDelete = async (sql: string): Promise<boolean> => {
+		if (
+			gates.failDeleteGate === undefined ||
+			!sql.trimStart().startsWith("DELETE FROM ") ||
+			!sql.includes("intercom_ended_child_queue")
+		) {
+			return false;
+		}
+		const state = (await readFile(gates.failDeleteGate, "utf8").catch(() => "")).trim();
+		return state === "noop";
 	};
 	return {
 		descriptor: database.descriptor,
 		exec: (sql) => database.exec(sql),
-		run: async (sql, ...params) => (await maybeParkWrite(sql), database.run(sql, ...params)),
+		run: async (sql, ...params) => {
+			await maybeParkWrite(sql);
+			if (await maybeInterceptNoopDelete(sql)) return { changes: 0 };
+			return database.run(sql, ...params);
+		},
 		get: <T extends SqliteRow>(sql: string, ...params: readonly SqliteValue[]) => database.get<T>(sql, ...params),
 		all: async <T extends SqliteRow>(sql: string, ...params: readonly SqliteValue[]) => (
 			await maybeParkLoad(sql), database.all<T>(sql, ...params)
@@ -87,7 +113,11 @@ function withEndedQueueLoadGate(database: SqliteDatabase, gates: EndedQueueGates
 				// Run read-only queries without holding the single-connection write-transaction mutex while parked.
 				return callback({
 					exec: (sql) => database.exec(sql),
-					run: async (sql, ...params) => (await maybeParkWrite(sql), database.run(sql, ...params)),
+					run: async (sql, ...params) => {
+						await maybeParkWrite(sql);
+						if (await maybeInterceptNoopDelete(sql)) return { changes: 0 };
+						return database.run(sql, ...params);
+					},
 					get: <T extends SqliteRow>(sql: string, ...params: readonly SqliteValue[]) => database.get<T>(sql, ...params),
 					all: async <T extends SqliteRow>(sql: string, ...params: readonly SqliteValue[]) => (
 						await maybeParkLoad(sql), database.all<T>(sql, ...params)
@@ -98,7 +128,11 @@ function withEndedQueueLoadGate(database: SqliteDatabase, gates: EndedQueueGates
 				(tx) =>
 					callback({
 						exec: (sql) => tx.exec(sql),
-						run: async (sql, ...params) => (await maybeParkWrite(sql), tx.run(sql, ...params)),
+						run: async (sql, ...params) => {
+							await maybeParkWrite(sql);
+							if (await maybeInterceptNoopDelete(sql)) return { changes: 0 };
+							return tx.run(sql, ...params);
+						},
 						get: <T extends SqliteRow>(sql: string, ...params: readonly SqliteValue[]) => tx.get<T>(sql, ...params),
 						all: async <T extends SqliteRow>(sql: string, ...params: readonly SqliteValue[]) => (
 							await maybeParkLoad(sql), tx.all<T>(sql, ...params)
@@ -120,8 +154,14 @@ export default {
 			...(typeof options.loadGate === "string" ? { loadGate: options.loadGate } : {}),
 			...(typeof options.takeOverGate === "string" ? { takeOverGate: options.takeOverGate } : {}),
 			...(typeof options.insertGate === "string" ? { insertGate: options.insertGate } : {}),
+			...(typeof options.failDeleteGate === "string" ? { failDeleteGate: options.failDeleteGate } : {}),
 		};
-		if (gates.loadGate !== undefined || gates.takeOverGate !== undefined || gates.insertGate !== undefined) {
+		if (
+			gates.loadGate !== undefined ||
+			gates.takeOverGate !== undefined ||
+			gates.insertGate !== undefined ||
+			gates.failDeleteGate !== undefined
+		) {
 			return withEndedQueueLoadGate(database, gates);
 		}
 		return database;

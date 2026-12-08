@@ -29,6 +29,7 @@ import type {
 	EndedChildQueueStore,
 	EndedQueueCounted,
 	EndedQueueEntry,
+	EndedQueueRemoveOutcome,
 	EndedQueueRow,
 	EndedWakeBudgetEvent,
 } from "./sql-ended-child-queue-store.js";
@@ -781,18 +782,21 @@ export class DurableEndedQueue {
 	}
 
 	/**
-	 * Remove committed rows and report whether durable deletion succeeded (`true` when removed or memory-only, `false`
-	 * when `store.remove` failed so the row may still survive a restart).
+	 * Remove one committed row and report tri-state durable absence:
+	 * - `"deleted"` or `"absent"`: durable absence is proven (memory-only returns `"absent"`);
+	 * - `"retained"`: deletion failed, a holder-scoped delete left a row behind, or the store cannot prove absence.
 	 */
-	async settledConfirmed(messageIds: readonly string[]): Promise<boolean> {
-		const removed = this.store?.remove(messageIds);
-		if (removed === undefined) return true;
-		this.write(removed);
+	async settledConfirmed(messageId: string): Promise<EndedQueueRemoveOutcome> {
+		const store = this.store;
+		if (store === undefined) return "absent";
+		if (store.removeConfirmed === undefined) {
+			this.settled([messageId]);
+			return "retained";
+		}
 		try {
-			await removed;
-			return true;
+			return await store.removeConfirmed(messageId);
 		} catch {
-			return false;
+			return "retained";
 		}
 	}
 

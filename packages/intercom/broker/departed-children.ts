@@ -10,6 +10,7 @@ import {
 	ENDED_CHILD_QUEUE_BYTES_TOTAL_MAX,
 	ENDED_CHILD_WAKE_ANSWER_MS,
 	ENDED_CHILD_WAKE_START_MAX_MS,
+	EndedChildQueueCommitUncertainError,
 	EndedChildQueueFullError,
 	type EndedChildWakeBudget,
 	isMaybeDelivered,
@@ -932,8 +933,11 @@ export class DepartedChildren {
 			if (written !== undefined) {
 				departure.inFlightCount += 1;
 				const committed = written.catch(refusedFull).then(
-					() => {
+					(addResult) => {
 						departure.inFlightCount -= 1;
+						// Fail closed on storage-only duplicates (same-holder or foreign-holder `message_id` collision not
+						// already tracked in `queuedIds`): never hand off the incoming payload or delete the existing row.
+						if (addResult !== "added") throw new EndedChildQueueCommitUncertainError();
 						return this.commitDurableWake(departure, target, sender, held, messages, ownerHolds);
 					},
 					(error: unknown) => {

@@ -3256,13 +3256,13 @@ class IntercomBroker {
       (outcome) => {
         if (outcome.status === "gone") {
           this.endedQueue.takeEarly(held.messageId);
-          // Delete the committed row before reporting definitive failure; if deletion fails or the deadline timer
-          // fires first, report `outcomeUnknown: true` because the committed row could still survive a restart.
-          void this.endedQueue.settledConfirmed([held.messageId]).then((removed) => {
+          // Delete the committed row before reporting definitive failure; report definitive `gone` ONLY on `"deleted"`
+          // or `"absent"`. On `"retained"` (or if deadlineTimer fires first), report `outcomeUnknown: true`.
+          void this.endedQueue.settledConfirmed(held.messageId).then((removal) => {
             clearDeadlineTimer();
             if (answered) return;
             answered = true;
-            if (removed) {
+            if (removal === "deleted" || removal === "absent") {
               writeMessageIfOpen(held.socket, {
                 type: "delivery_failed",
                 messageId: held.messageId,
