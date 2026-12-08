@@ -146,8 +146,14 @@ async function openPendingAskStoreInCatalog({
 	// #4997: asks answered or failed, remembered so a stopped broker's copy of one is not recorded again.
 	const settled = `${storagePrefix}intercom_reply_settled`;
 	await ensureBrokerSchema(database, prefix, "reply-routes", (tx) => tx.exec(replyRoutesSchema(dialect, table, settled)));
-	// Added after `intercom_reply_routes`: tables opened by earlier commits get `held_at` before cutover/sweep run.
-	await addMissingColumns(database, table, { held_at: types.int });
+	// Added after `intercom_reply_routes`: tables opened by earlier commits get `held_at` before cutover/sweep run,
+	// conservatively starting the staleness window for any pre-existing `replied = 1` held rows in the same write.
+	await addMissingColumns(
+		database,
+		table,
+		{ held_at: types.int },
+		`UPDATE ${table} SET held_at = ${nowMs} WHERE replied = 1 AND reply_id IS NULL AND held_at IS NULL`,
+	);
 	// One script, run once: on SQLite it joins the open's single write transaction as the other setups do (#6709).
 	const outboxTable = `${storagePrefix}intercom_outbox`;
 	const knownTable = `${storagePrefix}intercom_known_sessions`;
@@ -440,13 +446,10 @@ async function openPendingAskStoreInCatalog({
 					if (cleared) settledCount++;
 				}
 			}
-			// Routes moved as held by an earlier release (`replied = 1`, no `reply_id`): a row written before `held_at`
-			// existed starts its hold window now (conservative, like outbox `queued_at` backfill). Once the outbox claim
-			// staleness bound has passed, no earlier-release consumer can still hold a renewable claim, so close each
-			// with a tombstone (turning endless retryable refusals into a final answer without admitting another reply).
-			await database.run(
-				`UPDATE ${table} SET held_at = ${nowMs} WHERE replied = 1 AND reply_id IS NULL AND held_at IS NULL`,
-			);
+			// Routes moved as held by an earlier release (`replied = 1`, no `reply_id`): once the outbox claim staleness
+			// bound has passed since cutover (or since `held_at` was added for pre-existing rows), no earlier-release
+			// consumer can still hold a renewable claim, so close each with a tombstone without taking a write lock when
+			// there is nothing to settle.
 			const legacyHeld = await database.all<AskRow>(
 				`SELECT sender_session_id, target_session_id, message_id
 				 FROM ${table}

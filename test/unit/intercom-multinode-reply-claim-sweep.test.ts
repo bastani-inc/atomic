@@ -574,3 +574,32 @@ test("legacy held route (replied = 1) turns from retryable refusal into permanen
 	assert.equal(reasonOf(lateOutcome), UNAUTHORIZED_REPLY_REASON);
 	assert.deepEqual(messageFrames(asker, late.id), []);
 });
+
+test("empty settleTerminalClaims takes no SQLite write lock while another connection holds an open write transaction", async () => {
+	const dir = makeTempDirectory("intercom-sweep-readonly-");
+	cleanups.push(() => removeTempDirectory(dir));
+	const dbPath = join(dir, "shared.sqlite");
+	const dbA = await openNodeSqliteDatabase(dbPath, { lockWaitMs: 50 });
+	cleanups.push(() => dbA.close());
+	const dbB = await openNodeSqliteDatabase(dbPath, { lockWaitMs: 50 });
+	cleanups.push(() => dbB.close());
+	await openSqlOutboxStore({ database: dbA, prefix: "mn_" });
+	const pendingB = await openSqlPendingAskStore({ database: dbB, prefix: "mn_" });
+
+	const writerLocked = Promise.withResolvers<void>();
+	const releaseWriter = Promise.withResolvers<void>();
+	const heldWrite = dbA.transaction(async (tx) => {
+		await tx.run(
+			"INSERT INTO mn_intercom_reply_routes(sender_session_id, target_session_id, message_id) VALUES ('a', 'b', 'q-open')",
+		);
+		writerLocked.resolve();
+		await releaseWriter.promise;
+	});
+	try {
+		await writerLocked.promise;
+		assert.deepEqual(await pendingB.settleTerminalClaims!(), { status: "settled", settled: 0, reopened: 0 });
+	} finally {
+		releaseWriter.resolve();
+		await heldWrite;
+	}
+});
