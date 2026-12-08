@@ -48,9 +48,9 @@ FROM pg_stat_activity
 WHERE backend_type = 'client backend';
 ```
 
-On the database host itself, check `uptime`: if load average sits well under CPU core count while agents feel slow, the workload is waiting on network latency or locks rather than CPU.
+On the database host itself, check `uptime`. The load average can be much lower than the CPU core count while agents are slow. Then the workload waits on network latency or locks, not on CPU.
 
-If agents sharing a database frequently pause while other agents check in or recover unanswered messages, update Atomic on every machine using that database. A busy check-in shouldn't delay unrelated sessions. The improvement also works through PgBouncer in transaction mode and needs no settings change.
+If agents sharing a database frequently pause while other agents check in or recover unanswered messages, update Atomic on every machine using that database. A busy check-in should not delay unrelated sessions. The improvement also works through PgBouncer in transaction mode and needs no settings change.
 
 ## Put the database close to the agents
 
@@ -71,7 +71,7 @@ Each Atomic process opens up to `maxConnections + readerMaxConnections` connecti
 On the server:
 
 - **`max_connections`** (requires restart): set high enough for Atomic's connections (or PgBouncer's server pool), one wake-up connection per broker, and admin/monitoring overhead.
-- **Per-role cap:** cap `atomic_runtime` to PgBouncer's pool plus broker wake-ups plus a safety margin so a fleet surge can't starve administrators (see [Connection limits](/storage/postgres/pgbouncer#connection-limits)).
+- **Per-role cap:** cap `atomic_runtime` to PgBouncer's pool plus broker wake-ups plus a safety margin so a fleet surge cannot starve administrators (see [Connection limits](/storage/postgres/pgbouncer#connection-limits)).
 - **Connection pooler:** deploy [PgBouncer](/storage/postgres/pgbouncer) when fleet demand exceeds `max_connections`.
 
 Inspect `max_connections` and cap the runtime role with the following SQL:
@@ -189,7 +189,7 @@ ORDER BY mean_exec_time DESC
 LIMIT 10;
 ```
 
-Share of total execution time spent waiting on Atomic's advisory locks (`pg_advisory_xact_lock`—a high percentage means agents are contending on the same data rather than waiting on PostgreSQL):
+The share of total execution time that agents wait on the advisory locks of Atomic (`pg_advisory_xact_lock`). A high percentage means that agents compete for the same data, and do not wait on PostgreSQL:
 
 ```sql
 SELECT round(
@@ -243,7 +243,7 @@ Append-only tables like `session_entries` keep PostgreSQL's default autovacuum s
 
 ### Updates that stay on their page
 
-When an updated row version fits on the same 8 KB page and modifies no indexed column, PostgreSQL performs a **Heap-Only Tuple (HOT)** update—skipping index writes and reducing bloat.
+An updated row version can fit on the same 8 KB page and change no indexed column. Then PostgreSQL does a **Heap-Only Tuple (HOT)** update. It skips index writes, and decreases bloat.
 
 `atomic storage migrate` configures this automatically:
 
@@ -268,7 +268,12 @@ WHERE relname IN (
 
 Atomic indexes session history text with a Generalized Inverted Index (GIN) trigram index (`atomic.session_search_trgm` on `atomic.session_search_entries`). Incoming writes land in the GIN pending list (immediately searchable) and merge in bulk.
 
-`atomic storage migrate` sets `gin_pending_list_limit` to **64 MB** (replacing PostgreSQL's 4 MB default or any previous 1 MB limit) so foreground writes rarely trigger an inline merge, and configures autovacuum on `atomic.session_search_entries` to run after every **1,000** inserted rows so pending entries flush regularly. Agents connecting as the index owner also clean the pending list asynchronously in the background; agents connecting as the least-privilege `atomic_runtime` role rely on autovacuum to perform those merges—so **keep autovacuum enabled**. Search indexing doesn't hold session write locks.
+`atomic storage migrate` does these changes:
+
+- It sets `gin_pending_list_limit` to **64 MB**. This replaces the 4 MB default of PostgreSQL, or a previous 1 MB limit. As a result, foreground writes rarely cause an inline merge.
+- It configures autovacuum on `atomic.session_search_entries` to run after every **1,000** inserted rows. As a result, pending entries flush regularly.
+
+Agents that connect as the index owner also clean the pending list asynchronously in the background. Agents that connect as the least-privilege `atomic_runtime` role use autovacuum to do those merges. For this reason, **keep autovacuum enabled**. Search indexing does not hold session write locks.
 
 <Warning>
 Leave `fastupdate = on` on `atomic.session_search_trgm`. Turning `fastupdate` off forces every write straight into the GIN tree and slows search indexing dramatically.
@@ -294,13 +299,15 @@ FROM pgstatginindex('atomic.session_search_trgm');
 
 When a broker sends a cross-host message, it writes a short wake-up hint to `atomic.intercom_wakeups` alongside the durable message in `atomic.intercom_outbox`. Atomic marks `intercom_wakeups` as `UNLOGGED` (either on creation or during `atomic storage migrate`) to eliminate write-ahead log (WAL) writes and disk flushes for ephemeral hints.
 
-Normally, brokers receive `LISTEN/NOTIFY` notifications immediately and poll `intercom_wakeups` every **5 seconds** (or every **0.5 seconds** if `LISTEN/NOTIFY` is unavailable; see [Wake-ups](/storage/postgres#wake-ups)). If PostgreSQL crashes or fails over to a standby, the unlogged `intercom_wakeups` table empties—losing only hints while messages remain safely in `intercom_outbox`. Independently of wake-up hints, every broker scans `intercom_outbox` directly every **30 seconds** as a backup safety net, so every message still arrives within at most 30 seconds.
+Usually, brokers get `LISTEN/NOTIFY` notifications immediately, and poll `intercom_wakeups` every **5 seconds**. If `LISTEN/NOTIFY` is not available, they poll every **0.5 seconds**. See [Wake-ups](/storage/postgres#wake-ups).
+
+If PostgreSQL crashes or fails over to a standby, the unlogged `intercom_wakeups` table becomes empty. Only hints are lost. Messages stay safely in `intercom_outbox`. Independently of wake-up hints, each broker scans `intercom_outbox` directly every **30 seconds** as a backup. As a result, each message still arrives in a maximum of 30 seconds.
 
 ## Compression of large values
 
-`atomic storage migrate` automatically switches large text, JSON, and binary columns (`session_entries`, `session_entry_chunks`, `session_blob_chunks`, `session_chat_v1`, and `intercom_outbox`) from PostgreSQL's default `pglz` compression to **`lz4`** whenever the server supports it (standard in most PostgreSQL 14+ builds).
+When the server supports it, `atomic storage migrate` automatically changes large text, JSON, and binary columns from the default `pglz` compression of PostgreSQL to **`lz4`**. Most PostgreSQL 14+ builds support it. The columns are `session_entries`, `session_entry_chunks`, `session_blob_chunks`, `session_chat_v1`, and `intercom_outbox`.
 
-`lz4` compresses and decompresses roughly 2–4× faster than `pglz`—especially on already-compressed content like images and archives—for only a few percent more disk space on plain text, while avoiding the ~2× storage overhead of disabling compression (`SET STORAGE EXTERNAL`). Existing rows remain readable as-is; subsequent writes use `lz4`. If your server was compiled without `lz4`, `migrate` reports this and leaves columns unchanged.
+`lz4` compresses and decompresses approximately 2–4× faster than `pglz`, especially on content that is already compressed, such as images and archives. On plain text, it uses only a few percent more disk space. It prevents the ~2× storage overhead of disabled compression (`SET STORAGE EXTERNAL`). Existing rows remain readable as-is; subsequent writes use `lz4`. If your server was compiled without `lz4`, `migrate` reports this and leaves columns unchanged.
 
 Check active compression methods on `session_entries` (`NULL` means a value was small enough to store inline uncompressed):
 
@@ -311,7 +318,7 @@ FROM atomic.session_entries GROUP BY 1;
 
 ## Settings you can usually leave alone
 
-- **`synchronous_commit`:** Keep `on` server-wide so crashes can't drop committed session entries or messages. Atomic already sets `synchronous_commit = off` per transaction for repeatable broker lease heartbeats (every 10 seconds), where losing one write is harmless.
+- **`synchronous_commit`:** Keep `on` server-wide so crashes cannot drop committed session entries or messages. Atomic already sets `synchronous_commit = off` per transaction for repeatable broker lease heartbeats (every 10 seconds), where losing one write is harmless.
 - **`wal_compression`:** Keep your server default.
 - **`deadlock_timeout`:** Leave at default; Atomic's expected lock waits use its own timeouts. Keeping `log_lock_waits = on` is helpful for diagnosing long waits.
 
@@ -328,7 +335,14 @@ atomic storage migrate \
 Running `migrate` as the owner role ensures:
 
 - **Fast startup:** Agents open an up-to-date database in a couple of round trips with no schema-init contention.
-- **Owner-only optimizations and lazy objects:** Applies `fillfactor`, autovacuum thresholds, `lz4` compression, search index tuning, unlogged `intercom_wakeups`, the concurrent `snapshot_session_links_anchored` index rebuild (up to a 6-hour statement timeout for large tables without blocking writes), the single-round-trip session append function, and lazily initialized tables (fork staging, chat records, Intercom ended-child queue). Each table tuning `ALTER TABLE` uses a 2-second `lock_timeout` and gracefully skips busy tables without failing the migration—re-run later if any table was skipped.
+- **Owner-only optimizations and lazy objects:** Applies these items:
+  - `fillfactor`, autovacuum thresholds, `lz4` compression, and search index tuning.
+  - Unlogged `intercom_wakeups`.
+  - The concurrent `snapshot_session_links_anchored` index rebuild. It has a maximum 6-hour statement timeout for large tables, and does not block writes.
+  - The single-round-trip session append function.
+  - Lazily initialized tables: fork staging, chat records, and the Intercom ended-child queue.
+
+  Each table tuning `ALTER TABLE` uses a 2-second `lock_timeout`. It skips busy tables, and the migration does not fail. If a table was skipped, run it again later.
 - **Worktree snapshot storage separation:** Starting in Atomic 0.11.0, worktree snapshot data lives in external object storage (`snapshots.storage`), not in PostgreSQL. Pre-0.11.0 `worktree_snapshot` entries and legacy snapshot tables (such as `session_capture_headings` and `snapshot_blobs`) are cleaned up lazily without blocking startup or normal session writes. See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
 
 ## Checklist
@@ -345,7 +359,7 @@ Use the following checklist to verify every tuning step and whether it requires 
 | Run `atomic storage migrate` as owner after every Atomic upgrade | No |
 | Keep autovacuum enabled so search pending lists merge under runtime roles | No |
 
-On managed services (Amazon RDS, Azure Database for PostgreSQL, Google Cloud SQL), adjust server settings through parameter groups or console controls; SQL statements work identically (creating extensions requires the managed admin role).
+On managed services (Amazon RDS, Azure Database for PostgreSQL, Google Cloud SQL), adjust server settings through parameter groups or console controls. SQL statements work identically. To make extensions, you need the managed admin role.
 
 ## Related pages
 

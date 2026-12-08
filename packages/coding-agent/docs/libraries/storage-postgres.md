@@ -1,12 +1,19 @@
 ---
 title: "@bastani/atomic-storage-postgres"
 sidebarTitle: "@bastani/atomic-storage-postgres"
-description: "Connect Atomic CLI or TypeScript SDK apps to PostgreSQL 16+ for shared sessions, worktree snapshots, and Intercom routing with pooling, cloud IAM auth, HTTP proxies, and pooler auto-detection."
+description: "Connect Atomic CLI or TypeScript SDK apps to PostgreSQL 16+ for shared sessions, worktree snapshots, and Intercom routing. Includes pooling, cloud IAM auth, HTTP proxies, and pooler auto-detection."
 ---
 
-Use `@bastani/atomic-storage-postgres`—Atomic's optional PostgreSQL storage adapter—to store sessions, worktree snapshots, and Intercom multi-node routing in one shared [PostgreSQL](https://www.postgresql.org) database across multiple machines or SDK hosts. Unlike the six core libraries in [Standalone libraries](/libraries), Atomic doesn't bundle this storage adapter into `@bastani/atomic`; install it only when you use PostgreSQL.
+Use `@bastani/atomic-storage-postgres`—Atomic's optional PostgreSQL storage adapter—to store sessions, worktree snapshots, and Intercom multi-node routing in one shared [PostgreSQL](https://www.postgresql.org) database across multiple machines or SDK hosts. Unlike the six core libraries in [Standalone libraries](/libraries), Atomic does not bundle this storage adapter into `@bastani/atomic`; install it only when you use PostgreSQL.
 
-This page covers installing the package, connecting from the TypeScript SDK, configuring `PostgresDatabaseOptions`, cloud Identity and Access Management (IAM) auth, Transport Layer Security (TLS), proxies, and CLI setup. For database role creation SQL, migrations, and server administration, see [PostgreSQL setup](/storage/postgres). For all four SDK session stores and `createAgentSessionRuntime()`, see [Configure session storage](/sdk/storage). For repository snapshots, see [Worktree snapshots](/worktree-snapshots).
+This page covers these subjects:
+
+- The package install, and the connection from the TypeScript SDK.
+- `PostgresDatabaseOptions` configuration.
+- Cloud Identity and Access Management (IAM) auth, Transport Layer Security (TLS), and proxies.
+- CLI setup.
+
+For database role creation SQL, migrations, and server administration, see [PostgreSQL setup](/storage/postgres). For all four SDK session stores and `createAgentSessionRuntime()`, see [Configure session storage](/sdk/storage). For repository snapshots, see [Worktree snapshots](/worktree-snapshots).
 
 ## Before you begin
 
@@ -100,20 +107,25 @@ The following table lists every option accepted by `openPostgresDatabase(options
 
 The package exports the following runtime functions, constants, types, and default adapter module:
 
-- **`openPostgresDatabase(options: PostgresDatabaseOptions): Promise<SqliteDatabase>`:** Opens and returns a pooled PostgreSQL-backed `SqliteDatabase` compatible with Atomic's session store APIs. Throws `StorageConfigError` when `url`, `auth`, `schema`, `proxy`, `socket`, or TLS options are invalid or when cloud credentials are unavailable; throws `StorageTransientError` or `StorageUnavailableError` when the server can't be reached.
+- **`openPostgresDatabase(options: PostgresDatabaseOptions): Promise<SqliteDatabase>`:** Opens and returns a pooled PostgreSQL-backed `SqliteDatabase` compatible with Atomic's session store APIs. It throws `StorageConfigError` when `url`, `auth`, `schema`, `proxy`, `socket`, or TLS options are invalid, or when cloud credentials are not available. It throws `StorageTransientError` or `StorageUnavailableError` when it cannot reach the server.
 - **Default constants:** `DEFAULT_MAX_CONNECTIONS` (`8`), `DEFAULT_READER_MAX_CONNECTIONS` (`2`), `DEFAULT_STATEMENT_TIMEOUT_MS` (`30000`), `DEFAULT_CONNECT_TIMEOUT_MS` (`10000`), `DEFAULT_IDLE_TIMEOUT_MS` (`300000`), `SURGE_IDLE_TIMEOUT_MS` (`10000`), `DEFAULT_KEEPALIVE_IDLE_MS` (`60000`), `DEFAULT_MAX_PREPARED_STATEMENTS` (`256`), and `DEFAULT_SCHEMA` (`"atomic"`).
 - **Types:** `PostgresDatabaseOptions`, `PostgresSocketFactory`, and `ProxyTarget`.
 - **Default export:** `StorageAdapterModule` (`{ atomicStorageAdapter: 1, liveSecrets, openDatabase }`) used by Atomic CLI settings and `{ kind: "adapter" }` selections.
 
 <Note>
-**Low-level SQL translation helpers:** The package also exports `numberPlaceholders(sql)` (returns `sql` with positional `?` parameters outside literals, quoted identifiers, and comments numbered `$1`, `$2`, and so on) and `physicalIdentifiers(sql)` (returns `sql` with unquoted identifiers longer than 63 bytes replaced by deterministic PostgreSQL physical names). Standard apps don't need to call these helpers directly; they exist for custom adapters or tooling that translate Atomic SQLite queries to PostgreSQL.
+**Low-level SQL translation helpers:** The package also exports these helpers:
+
+- `numberPlaceholders(sql)` returns `sql` with positional `?` parameters numbered `$1`, `$2`, and so on. It does not number them in literals, quoted identifiers, and comments.
+- `physicalIdentifiers(sql)` returns `sql` with unquoted identifiers longer than 63 bytes replaced by deterministic PostgreSQL physical names.
+
+Standard apps do not need to call these helpers directly. They are for custom adapters or tools that translate Atomic SQLite queries to PostgreSQL.
 </Note>
 
 ## Cloud IAM authentication
 
 On Azure, AWS, and Google Cloud, set `auth` and omit `password` (and `secrets.password` in CLI settings). The adapter loads only the selected cloud provider's SDK on the first connection.
 
-Tokens stay in memory, never appear in settings or errors, time out after 8 seconds, and clear and retry once if the server rejects them (`28P01`, or Azure `28000`). Cloud tokens require TLS (`sslmode=verify-full` or `require`).
+Tokens stay in memory, and never appear in settings or errors. They time out after 8 seconds. If the server rejects them (`28P01`, or Azure `28000`), Atomic clears them and tries again one time. Cloud tokens require TLS (`sslmode=verify-full` or `require`).
 
 The following table lists the supported cloud `auth` modes, optional peer SDKs, CLI install commands, and credential sources:
 
@@ -131,7 +143,9 @@ The adapter applies secure defaults for remote connections and adapts automatica
 
 - **TLS defaults:** When `url` omits `sslmode`, Atomic applies `sslmode=verify-full` for remote hosts (checking `PGHOST` if the URL omits a host). For private certificate authorities (CAs), add `sslrootcert=CA_CERT_PATH` to the URL, where `CA_CERT_PATH` is the path to your CA certificate file. Without `sslrootcert`, `sslmode=require` verifies both certificate and hostname like `verify-full`, which is stricter than libpq. TLS query parameter names are case-sensitive, and unknown `sslmode` values fail immediately.
 - **HTTP `CONNECT` proxies:** When `proxy` is omitted, remote TCP hosts check `https_proxy`/`HTTPS_PROXY`, then `all_proxy`/`ALL_PROXY` (when HTTP or HTTPS), then `http_proxy`/`HTTP_PROXY`, respecting `no_proxy`/`NO_PROXY`. Loopback hosts and Unix socket directories connect directly. Keep `sslmode=verify-full` (or `verify-ca` with a private CA) so TLS runs end to end through the tunnel.
-- **Transaction poolers and wake-ups:** The adapter works with transaction-mode poolers (PgBouncer, Azure port `6432`, Supabase Supavisor, and Neon `-pooler`) with no session-level state. On the first connection, Atomic probes the server: it keeps prepared statements enabled (up to `256`) on direct connections and PgBouncer 1.21+ with `max_prepared_statements > 0`, and disables them automatically behind other transaction poolers. Set `maxPreparedStatements` only to override auto-detection or change the per-connection cap. A process that listens for wake-ups (such as an Intercom broker) opens one extra `LISTEN` connection outside its pools; when `url` goes through a transaction pooler, set `listenUrl` to a direct endpoint or Atomic falls back to polling. See the [PgBouncer guide](/storage/postgres/pgbouncer).
+- **Transaction poolers and wake-ups:** The adapter works with transaction-mode poolers (PgBouncer, Azure port `6432`, Supabase Supavisor, and Neon `-pooler`) with no session-level state. On the first connection, Atomic probes the server. It keeps prepared statements enabled (a maximum of `256`) on direct connections, and on PgBouncer 1.21+ with `max_prepared_statements > 0`. Behind other transaction poolers, it disables them automatically. Set `maxPreparedStatements` only to override auto-detection, or to change the per-connection limit.
+
+  A process that listens for wake-ups, such as an Intercom broker, opens one extra `LISTEN` connection outside its pools. When `url` uses a transaction pooler, set `listenUrl` to a direct endpoint. If not, Atomic falls back to polling. See the [PgBouncer guide](/storage/postgres/pgbouncer).
 
 ## Configure the CLI
 
@@ -202,13 +216,13 @@ The following table maps common errors to their cause and fix:
 | `StorageConfigError` (`conflicting-transport`) | You passed both `proxy` and `socket`. | Choose either `proxy` or a custom `socket` factory, not both. |
 | `StorageConfigError` (`tls-parameter-case`) | Your `url` writes a TLS query parameter (such as `sslmode` or `sslrootcert`) with uppercase letters. | Write `sslmode`, `sslrootcert`, and other TLS parameter names in lowercase. |
 | `StorageConfigError` (`unsupported-sslmode`) | Your `url` sets `sslmode` to an unrecognized value. | Use one of the six supported modes: `disable`, `allow`, `prefer`, `require`, `verify-ca`, or `verify-full`. |
-| `StorageConfigError` (`auth-unavailable`) | The cloud IAM peer SDK isn't installed or returned no credentials within 8 seconds. | Install the matching peer SDK (`@azure/identity`, `@aws-sdk/rds-signer`, or `google-auth-library`) and verify your cloud identity environment. |
+| `StorageConfigError` (`auth-unavailable`) | The cloud IAM peer SDK is not installed or returned no credentials within 8 seconds. | Install the matching peer SDK (`@azure/identity`, `@aws-sdk/rds-signer`, or `google-auth-library`) and verify your cloud identity environment. |
 | `StorageConfigError` (`missing-privilege`, SQLSTATE `42501`) | Your PostgreSQL role lacks a required table, schema, or extension privilege. | Run the exact `GRANT` or `atomic storage migrate` command shown in the error message. |
 | `StorageTransientError` (`40001`, `40P01`, `55P03`, `57014`, or dropped connection) | A lock conflict, statement timeout, or transient network disconnect occurred. | Read-only and unwritten calls retry automatically; handle `StorageTransientError` for idempotent retries or raise `statementTimeoutMs`. |
 | Auth (`28P01`), missing database (`3D000`), or TLS certificate failure | Invalid credentials, nonexistent database, or untrusted CA certificate. | Verify credentials and database name, or pass `sslrootcert=CA_CERT_PATH` (where `CA_CERT_PATH` is your CA certificate file path) for a private CA. |
 
 ## Next steps
 
-- Set up roles, migrations, and cloud identities in the [PostgreSQL operator guide](/storage/postgres).
+- Configure roles, migrations, and cloud identities in the [PostgreSQL operator guide](/storage/postgres).
 - Compare local SQLite, JSONL, in-memory, and PostgreSQL stores in [Configure session storage](/sdk/storage).
 - Explore Atomic's other packages in [Standalone libraries](/libraries).

@@ -4,7 +4,11 @@ sidebarTitle: "Configure storage"
 description: "Configure local SQLite, JSONL, in-memory, and PostgreSQL session storage for createAgentSession(), createAgentSessionRuntime(), and SessionManager."
 ---
 
-This guide is for TypeScript SDK developers choosing where Atomic stores sessions, sharing database pools across sessions, or wiring `createAgentSessionRuntime()` and `SessionManager` with explicit stores. By the end of this page, you can configure any of Atomic's four session storage options, follow safe teardown order, and branch on typed storage errors.
+This guide is for TypeScript SDK developers who choose where Atomic keeps sessions, or share database pools across sessions. It is also for developers who connect `createAgentSessionRuntime()` and `SessionManager` with explicit stores. With this page, you can do these tasks:
+
+- Configure the four session storage options of Atomic.
+- Obey the safe teardown order.
+- Branch on typed storage errors.
 
 For CLI commands, PostgreSQL role administration, migrations, and custom drivers, see [Storage](/storage). For [worktree snapshots](/worktree-snapshots) and cross-machine resume, see [Resume on any machine](/guides/resume-on-any-machine).
 
@@ -30,7 +34,7 @@ Session storage keeps conversations, [snapshot storage](/worktree-snapshots/clou
 
 ### Choose `@bastani/atomic` or `@bastani/atomic/storage`
 
-`@bastani/atomic` re-exports the full `@bastani/atomic/storage` surface, so host apps can import from either entrypoint. Import directly from `@bastani/atomic/storage` in custom storage adapters, scripts, or utilities that only need SQLite handles, path helpers, or storage errors without loading the full agent runtime.
+`@bastani/atomic` re-exports the full `@bastani/atomic/storage` surface, so host apps can import from either entrypoint. Some custom storage adapters, scripts, or utilities need only SQLite handles, path helpers, or storage errors, without the full agent runtime. In these, import directly from `@bastani/atomic/storage`.
 
 ## Configure session storage in `createAgentSession()`
 
@@ -142,11 +146,11 @@ import { createAgentSession, JsonlSessionStore } from "@bastani/atomic";
 
 Atomic offers three in-memory configurations with different release and rehydrate behavior:
 
-- **`SessionManager.inMemory()`:** Creates an ephemeral private session with no external store handle. It can't be released and rehydrated (`not-reopenable`), and combining it with `releaseWhenIdle` rejects immediately in `createAgentSession()`.
+- **`SessionManager.inMemory()`:** Creates an ephemeral private session with no external store handle. It cannot be released and rehydrated (`not-reopenable`), and combining it with `releaseWhenIdle` rejects immediately in `createAgentSession()`.
 - **Caller-owned `new MemorySessionStore()`:** Keeps session history in process RAM across `session.release()` and `runtime.rehydrate()` without writing to disk. You own the store and close it with `await store.close()`.
-- **Disk-spilling memory store through `resolveSessionStore(cwd, { agentDir, sessionStore: { kind: "memory" } })`:** Writes released session history to private owner-only files (`0700`/`0600`) under `<agentDir>/released-history/` to free RAM while idle, cleaning up files on close and process exit (throws `SessionSpillError` if a spill file is missing or corrupt).
+- **Disk-spilling memory store through `resolveSessionStore(cwd, { agentDir, sessionStore: { kind: "memory" } })`:** Writes released session history to private owner-only files (`0700`/`0600`) under `<agentDir>/released-history/`, to free RAM while idle. It removes the files on close and process exit. If a spill file is missing or corrupt, it throws `SessionSpillError`.
 
-Passing `{ kind: "memory" }` or `storage: { memory: true }` directly to `createAgentSession()` creates a session-owned memory store that closes and discards data on `dispose()`, so it can't be rehydrated after release.
+If you give `{ kind: "memory" }` or `storage: { memory: true }` directly to `createAgentSession()`, it makes a session-owned memory store. This store closes and discards data on `dispose()`. As a result, you cannot rehydrate it after release.
 
 The following snippet shows all three in-memory patterns:
 
@@ -223,7 +227,11 @@ To move libSQL or Turso sessions to a supported store, see [Move off libSQL](/st
 
 #### Option A: Caller-owned `openPostgresDatabase()` (recommended)
 
-Use `openPostgresDatabase()` when your SDK host shares one connection pool across sessions. Pass a username-only URL (embedded passwords reject with `credential-in-url`). Supply `password` as a string or an async callback called for each connection opened for secret rotation, or use cloud IAM with `auth: "azure-entra" | "aws-iam" | "gcp-iam"` while omitting `password` (passing both fails with `conflicting-token`):
+Use `openPostgresDatabase()` when your SDK host shares one connection pool across sessions. Give a username-only URL. Embedded passwords reject with `credential-in-url`. Give `password` in one of these ways:
+
+- As a string.
+- As an async callback that Atomic calls for each opened connection, for secret rotation.
+- Use cloud IAM with `auth: "azure-entra" | "aws-iam" | "gcp-iam"`, and omit `password`. If you give both, the call fails with `conflicting-token`.
 
 ```typescript
 import { readFile } from "node:fs/promises";
@@ -322,7 +330,12 @@ try {
 ```
 
 <Warning>
-`{ kind: "adapter" }` doesn't search your app's local `node_modules`. Atomic resolves adapter package names from user-scope packages installed with `atomic install` (`~/.atomic/agent/npm`), directories passed in `DefaultResourceLoader({ additionalExtensionPaths: [packageRoot] })`, or paths relative to `agentDir`. If your app installed `@bastani/atomic-storage-postgres` only with `npm install`, use **Option A** (`openPostgresDatabase()`), install it in user scope (`atomic install npm:@bastani/atomic-storage-postgres`), pass its directory through `additionalExtensionPaths`, or pass a resolved file path (`fileURLToPath(import.meta.resolve(POSTGRES_ADAPTER_PACKAGE))`).
+`{ kind: "adapter" }` does not search your app's local `node_modules`. Atomic resolves adapter package names from user-scope packages installed with `atomic install` (`~/.atomic/agent/npm`), directories passed in `DefaultResourceLoader({ additionalExtensionPaths: [packageRoot] })`, or paths relative to `agentDir`. Your app can install `@bastani/atomic-storage-postgres` only with `npm install`. Then do one of these steps:
+
+- Use **Option A** (`openPostgresDatabase()`).
+- Install it in user scope (`atomic install npm:@bastani/atomic-storage-postgres`).
+- Give its directory through `additionalExtensionPaths`.
+- Give a resolved file path (`fileURLToPath(import.meta.resolve(POSTGRES_ADAPTER_PACKAGE))`).
 </Warning>
 
 ## Wire `createAgentSessionRuntime()` and `SessionManager`
@@ -354,7 +367,9 @@ const allSessions = await SessionManager.listAll(store);
 
 ### Complete runtime recipe with `services` reuse, `release()`, and `rehydrate()`
 
-In a host that sleeps sessions and wakes them on fresh machines—or reuses services across `rehydrate()` calls—reuse the `services` argument passed to your `CreateAgentSessionRuntimeFactory` so rehydrated sessions share the existing `ResourceLoader`, `ModelRuntime`, and `SettingsManager` when `cwd` matches. Tear down resources in strict reverse order: `runtime.dispose()`, then `store.close()`, then `database.close()`:
+A host can put sessions to sleep and wake them on new machines, or use services again across `rehydrate()` calls. In such a host, use the `services` argument of your `CreateAgentSessionRuntimeFactory` again. Then rehydrated sessions share the existing `ResourceLoader`, `ModelRuntime`, and `SettingsManager` when `cwd` matches.
+
+Remove resources in strict reverse order: `runtime.dispose()`, then `store.close()`, then `database.close()`:
 
 ```typescript
 import {
@@ -435,7 +450,7 @@ Follow these ownership rules to prevent handle leaks and write-after-close error
 
 - **Strict close order:** Always close in order: `await runtime.dispose()` (or `await session.dispose()`), then `await store.close()`, then `await database.close()`.
 - **`SqlSessionStore.close()` semantics:** Closing a `SqlSessionStore` leaves the underlying caller-owned `SqliteDatabase` open so other stores can keep using it. Calling `store.close()` a second time throws `StoreClosedError`. (Stores opened by `StorageProvider` wrap `close()` idempotently and close provider-owned databases when the last store closes.)
-- **Avoid implicit store ownership with `SessionManager.create(cwd)`:** Calling `SessionManager.create(cwd)` or `SessionManager.continueRecent(cwd)` without a `SessionStore` resolves and opens an internal store on your behalf, and neither `createAgentSession()` nor `createAgentSessionRuntime()` closes that store on `dispose()`. In long-lived SDK hosts, always open the `SessionStore` explicitly (or pass `sessionStore` or `storage` directly to `createAgentSession()`).
+- **Avoid implicit store ownership with `SessionManager.create(cwd)`:** A call to `SessionManager.create(cwd)` or `SessionManager.continueRecent(cwd)` without a `SessionStore` resolves and opens an internal store for you. `createAgentSession()` and `createAgentSessionRuntime()` do not close that store on `dispose()`. In long-lived SDK hosts, always open the `SessionStore` explicitly (or pass `sessionStore` or `storage` directly to `createAgentSession()`).
 - **Await every write:** Await every `SessionManager` mutation (`appendMessage`, `appendCustomEntry`, `appendSessionInfo`, and related methods). `SessionManager` has no `flush()` method. See [`SessionManager` API](/session-format#sessionmanager-api).
 
 ## Resolve stores with `resolveSessionStore()` and `StorageProvider`
@@ -492,7 +507,7 @@ When `createAgentSession()` selects a session store, the first configured source
 
 1. `sessionManager` (caller-owned `SessionManager`).
 2. `sessionStore` (`SessionStore` instance or tagged `StorageSelection`: `{ kind: "sqlite", path, prefix? }`, `{ kind: "jsonl", dir }`, `{ kind: "memory" }`, `{ kind: "database", database, prefix? }`, or `{ kind: "adapter", module, options?, secrets?, prefix? }`).
-3. `storage` (`settings.json` shape: `{ path, prefix? }`, `{ database, prefix? }`, `{ memory: true }`, or `{ adapter, options?, secrets?, prefix? }`. Doesn't accept `{ dir }`; use `sessionStore: { kind: "jsonl", dir }` for JSONL).
+3. `storage` (`settings.json` shape: `{ path, prefix? }`, `{ database, prefix? }`, `{ memory: true }`, or `{ adapter, options?, secrets?, prefix? }`. Does not accept `{ dir }`; use `sessionStore: { kind: "jsonl", dir }` for JSONL).
 4. Process overrides (`--storage` / `--storage-file`, `ATOMIC_SESSIONS_STORAGE`, `ATOMIC_CODING_AGENT_SESSION_DIR`, then `ATOMIC_STORAGE`; see [Selecting storage per process](/storage#selecting-storage-per-process)).
 5. Settings (`sessions.storage`, then top-level `storage`).
 6. Default local SQLite (`~/.atomic/workflows/journal.sqlite`).
@@ -585,7 +600,7 @@ For the full list of storage error classes and cross-process `serializeStorageEr
 
 ## Test custom storage adapters
 
-If you implement a custom `SqliteDatabase` driver or storage adapter, import `registerSqliteDatabaseConformance()` from `@bastani/atomic/storage/testing` to run Atomic's conformance test suite (parameter binding, binary blobs, transactions, rollbacks, reopening, and typed error contracts) inside your own test runner:
+If you implement a custom `SqliteDatabase` driver or storage adapter, import `registerSqliteDatabaseConformance()` from `@bastani/atomic/storage/testing`. It runs the conformance test suite of Atomic in your own test runner. The suite tests parameter binding, binary blobs, transactions, rollbacks, reopening, and typed error contracts:
 
 ```typescript
 import { describe, it } from "vitest";
@@ -623,9 +638,9 @@ Use the following table to resolve common SDK storage issues:
 | `StorageConfigError` with `credential-in-url` | The PostgreSQL `url` includes a password. | Remove the password from the URL and supply it through `password` or `secrets.password`. |
 | `StorageConfigError` with `conflicting-token` | You passed both `password` and a cloud IAM `auth` mode to `openPostgresDatabase()`. | Omit `password` when setting `auth` to `"azure-entra"`, `"aws-iam"`, or `"gcp-iam"`. |
 | `StoragePrefixError` on PostgreSQL | `prefix` contains uppercase characters or exceeds 24 characters. | Use a lowercase ASCII prefix of 24 characters or fewer. |
-| Adapter module not found with `{ kind: "adapter" }` | `{ kind: "adapter" }` doesn't search your app's local `node_modules`. | Use `openPostgresDatabase()` with `{ kind: "database", database }`, install the adapter with `atomic install`, or pass a resolved file path. |
+| Adapter module not found with `{ kind: "adapter" }` | `{ kind: "adapter" }` does not search your app's local `node_modules`. | Use `openPostgresDatabase()` with `{ kind: "database", database }`, install the adapter with `atomic install`, or pass a resolved file path. |
 | `SessionManager.listAll(process.cwd())` misses SQLite sessions | Passing a string path scans that path as a JSONL directory. | Pass the open `SessionStore` (`SessionManager.listAll(store)`) or omit the argument. |
-| Open SQLite handles or worker threads leak on shutdown | `SessionManager.create(cwd)` opened an internal store that `dispose()` doesn't own. | Open the `SessionStore` explicitly and close `runtime.dispose()`, `store.close()`, and `database.close()` in reverse order. |
+| Open SQLite handles or worker threads leak on shutdown | `SessionManager.create(cwd)` opened an internal store that `dispose()` does not own. | Open the `SessionStore` explicitly and close `runtime.dispose()`, `store.close()`, and `database.close()` in reverse order. |
 
 ## Next steps
 
