@@ -46,7 +46,6 @@ export const SETTINGS_DEFAULTS = {
 	collapseChangelog: false,
 	loadShellStartupFiles: true,
 	debug: false,
-	enableInstallTelemetry: true,
 	enableSkillCommands: true,
 	herdr: {
 		enabled: true,

@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import { VERSION, VERSION_ADOPTION_ENDPOINT } from "../src/config.js";
+import { getClientIdentity } from "../src/core/client-identity.ts";
 import { FileSettingsStorage, SettingsManager } from "../src/core/settings-manager.js";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.js";
 import { engineLaunch } from "../src/modes/interactive-engine/engine-prewarm.ts";
@@ -128,7 +129,12 @@ function reportInstallTelemetry(host: { settingsManager: SettingsManager }, vers
 	fn.call(host, version);
 }
 
-function freshHost(settings: SettingsManager = SettingsManager.inMemory()): ChangelogHost {
+function consent(agentDir: string): void {
+	const path = join(agentDir, "settings.json");
+	if (!existsSync(path)) writeFileSync(path, JSON.stringify({ enableAnalytics: true }));
+}
+
+function freshHost(settings: SettingsManager = SettingsManager.inMemory({ enableAnalytics: true })): ChangelogHost {
 	return {
 		session: { state: { messages: [] } },
 		settingsManager: settings,
@@ -240,7 +246,7 @@ describe("version-adoption telemetry", () => {
 			this: { settingsManager: ReturnType<typeof ReloadedSettingsManager.inMemory> },
 			version: string,
 		) => void;
-		fn.call({ settingsManager: ReloadedSettingsManager.inMemory() }, version);
+		fn.call({ settingsManager: ReloadedSettingsManager.inMemory({ enableAnalytics: true }) }, version);
 
 		assert.equal(fetchMock.mock.calls.length, 1);
 		assert.equal(
@@ -258,8 +264,52 @@ describe("version-adoption telemetry", () => {
 		assert.ok(host.reportInstallTelemetry.mock.calls.some((args) => args.length === 1 && args[0] === VERSION));
 	});
 
+	it("does not ping before the user chooses, or after the user declines analytics", async () => {
+		for (const settings of [SettingsManager.inMemory(), SettingsManager.inMemory({ enableAnalytics: false })]) {
+			const host = freshHost(settings);
+			assert.equal(await getChangelogForDisplay(host), undefined);
+			assert.equal(host.settingsManager.getLastChangelogVersion(), VERSION);
+			assert.equal(host.reportInstallTelemetry.mock.calls.length, 0);
+		}
+	});
+
+	it("lets an explicit enableInstallTelemetry setting override the analytics choice", async () => {
+		const optedIn = freshHost(SettingsManager.inMemory({ enableAnalytics: false, enableInstallTelemetry: true }));
+		await getChangelogForDisplay(optedIn);
+		assert.equal(optedIn.reportInstallTelemetry.mock.calls.length, 1);
+		const optedOut = freshHost(SettingsManager.inMemory({ enableAnalytics: true, enableInstallTelemetry: false }));
+		await getChangelogForDisplay(optedOut);
+		assert.equal(optedOut.reportInstallTelemetry.mock.calls.length, 0);
+	});
+
+	it("follows the saved analytics choice in a file-backed settings file", async () => {
+		for (const [enableAnalytics, pings] of [
+			[true, 1],
+			[false, 0],
+		] as const) {
+			const agentDir = join(tempDir!, `analytics-${enableAnalytics}-agent`);
+			const cwd = join(tempDir!, `analytics-${enableAnalytics}-cwd`);
+			mkdirSync(agentDir, { recursive: true });
+			mkdirSync(cwd, { recursive: true });
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ enableAnalytics }));
+			const settings = SettingsManager.create(cwd, agentDir);
+			const host = freshHost(settings);
+			await getChangelogForDisplay(host);
+			await settings.flush();
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			assert.equal(JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8")).lastChangelogVersion, VERSION);
+			assert.equal(host.reportInstallTelemetry.mock.calls.length, pings);
+		}
+	});
+
+	it("attributes provider requests to Atomic only after the user shares analytics", () => {
+		assert.equal(getClientIdentity(SettingsManager.inMemory()).attribution, null);
+		assert.equal(getClientIdentity(SettingsManager.inMemory({ enableAnalytics: false })).attribution, null);
+		assert.notEqual(getClientIdentity(SettingsManager.inMemory({ enableAnalytics: true })).attribution, null);
+	});
+
 	it("does not ping when the same version is already recorded, including a reinstall that kept settings", async () => {
-		const settings = SettingsManager.inMemory();
+		const settings = SettingsManager.inMemory({ enableAnalytics: true });
 		settings.setLastChangelogVersion(VERSION);
 		const host = freshHost(settings);
 		assert.equal(await getChangelogForDisplay(host), undefined);
@@ -277,7 +327,7 @@ describe("version-adoption telemetry", () => {
 
 	it("pings once on the first interactive launch after an update with changelog entries", async () => {
 		writeChangelog("## [0.0.0]\n\n- current\n\n## [0.0.0-alpha.1]\n\n- previous\n");
-		const settings = SettingsManager.inMemory();
+		const settings = SettingsManager.inMemory({ enableAnalytics: true });
 		settings.setLastChangelogVersion("0.0.0-alpha.1");
 		const host = freshHost(settings);
 		assert.ok(await getChangelogForDisplay(host));
@@ -288,7 +338,7 @@ describe("version-adoption telemetry", () => {
 
 	it("does not ping after an update whose version has no changelog section", async () => {
 		writeChangelog("## [0.0.0-alpha.1]\n\n- previous\n");
-		const settings = SettingsManager.inMemory();
+		const settings = SettingsManager.inMemory({ enableAnalytics: true });
 		settings.setLastChangelogVersion("0.0.0-alpha.1");
 		const host = freshHost(settings);
 		assert.equal(await getChangelogForDisplay(host), undefined);
@@ -306,7 +356,7 @@ describe("version-adoption request shape", () => {
 		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
 
 		const version = "1.2.3+abc";
-		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, version);
+		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory({ enableAnalytics: true }) }, version);
 
 		assert.equal(fetchMock.mock.calls.length, 1);
 		const [input, init] = fetchMock.mock.calls[0]!;
@@ -350,7 +400,7 @@ describe("version-adoption opt-outs", () => {
 		vi.stubEnv("ATOMIC_TELEMETRY", value);
 		const fetchMock = vi.fn();
 		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
-		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, RELEASE_VERSION);
+		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory({ enableAnalytics: true }) }, RELEASE_VERSION);
 		assert.equal(fetchMock.mock.calls.length, 0);
 	});
 
@@ -369,7 +419,7 @@ describe("version-adoption opt-outs", () => {
 		vi.stubEnv("PI_TELEMETRY", "0");
 		const fetchMock = vi.fn();
 		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
-		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, RELEASE_VERSION);
+		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory({ enableAnalytics: true }) }, RELEASE_VERSION);
 		assert.equal(fetchMock.mock.calls.length, 0);
 	});
 
@@ -379,7 +429,7 @@ describe("version-adoption opt-outs", () => {
 
 		vi.stubEnv("ATOMIC_TELEMETRY", "0");
 		vi.stubEnv("PI_TELEMETRY", "1");
-		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, RELEASE_VERSION);
+		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory({ enableAnalytics: true }) }, RELEASE_VERSION);
 		assert.equal(fetchMock.mock.calls.length, 0);
 
 		vi.stubEnv("ATOMIC_TELEMETRY", "1");
@@ -396,7 +446,7 @@ describe("version-adoption opt-outs", () => {
 		vi.stubEnv("ATOMIC_TELEMETRY", "1");
 		const fetchMock = vi.fn();
 		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
-		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, RELEASE_VERSION);
+		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory({ enableAnalytics: true }) }, RELEASE_VERSION);
 		assert.equal(fetchMock.mock.calls.length, 0);
 	});
 
@@ -404,8 +454,8 @@ describe("version-adoption opt-outs", () => {
 		vi.stubEnv("ATOMIC_TELEMETRY", "1");
 		const fetchMock = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
 		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
-		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, "0.0.0");
-		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, "  ");
+		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory({ enableAnalytics: true }) }, "0.0.0");
+		reportInstallTelemetry({ settingsManager: SettingsManager.inMemory({ enableAnalytics: true }) }, "  ");
 		assert.equal(fetchMock.mock.calls.length, 0);
 	});
 
@@ -418,6 +468,7 @@ describe("version-adoption opt-outs", () => {
 		const cwd = join(tempDir!, "invalid-version-cwd");
 		mkdirSync(agentDir, { recursive: true });
 		mkdirSync(cwd, { recursive: true });
+		consent(agentDir);
 		const fileManager = SettingsManager.create(cwd, agentDir);
 		const statePath = join(agentDir, "cache", "version-adoption-state.json");
 
@@ -450,7 +501,7 @@ describe("version-adoption opt-outs", () => {
 		];
 
 		for (const badVersion of invalidVersions) {
-			reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, badVersion);
+			reportInstallTelemetry({ settingsManager: SettingsManager.inMemory({ enableAnalytics: true }) }, badVersion);
 			reportInstallTelemetry({ settingsManager: fileManager }, badVersion);
 		}
 		await new Promise((resolve) => setTimeout(resolve, 40));
@@ -466,7 +517,7 @@ describe("version-adoption opt-outs", () => {
 			["1.2.3-0-1", "1.2.3-0-1"],
 			["1.2.3-0", "1.2.3-0"],
 		];
-		const memManager = SettingsManager.inMemory();
+		const memManager = SettingsManager.inMemory({ enableAnalytics: true });
 		for (const [input] of validCases) {
 			reportInstallTelemetry({ settingsManager: memManager }, input);
 		}
@@ -509,7 +560,10 @@ describe("version-adoption nonblocking failure", () => {
 		);
 		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
 		assert.doesNotThrow(() =>
-			reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, RELEASE_VERSION),
+			reportInstallTelemetry(
+				{ settingsManager: SettingsManager.inMemory({ enableAnalytics: true }) },
+				RELEASE_VERSION,
+			),
 		);
 		assert.equal(settled, false);
 		assert.equal(fetchMock.mock.calls.length, 1);
@@ -529,7 +583,10 @@ describe("version-adoption nonblocking failure", () => {
 			const fetchMock = vi.fn(() => Promise.reject(new Error("network down")));
 			vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
 			assert.doesNotThrow(() =>
-				reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, RELEASE_VERSION),
+				reportInstallTelemetry(
+					{ settingsManager: SettingsManager.inMemory({ enableAnalytics: true }) },
+					RELEASE_VERSION,
+				),
 			);
 			await Promise.resolve();
 			await Promise.resolve();
@@ -567,7 +624,10 @@ describe("version-adoption nonblocking failure", () => {
 			vi.useFakeTimers();
 			installFakeTimerAbortTimeout();
 			assert.doesNotThrow(() =>
-				reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, RELEASE_VERSION),
+				reportInstallTelemetry(
+					{ settingsManager: SettingsManager.inMemory({ enableAnalytics: true }) },
+					RELEASE_VERSION,
+				),
 			);
 			await vi.advanceTimersByTimeAsync(5000);
 			await Promise.resolve();
@@ -591,7 +651,10 @@ describe("version-adoption nonblocking failure", () => {
 				const fetchMock = vi.fn(() => Promise.resolve(new Response(null, { status })));
 				vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
 				assert.doesNotThrow(() =>
-					reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, RELEASE_VERSION),
+					reportInstallTelemetry(
+						{ settingsManager: SettingsManager.inMemory({ enableAnalytics: true }) },
+						RELEASE_VERSION,
+					),
 				);
 				await Promise.resolve();
 				await Promise.resolve();
@@ -612,7 +675,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 	it("sends at most one ping per version on the same install", () => {
 		const fetchMock = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
 		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
-		const settingsManager = SettingsManager.inMemory();
+		const settingsManager = SettingsManager.inMemory({ enableAnalytics: true });
 
 		reportInstallTelemetry({ settingsManager }, "1.2.3");
 		reportInstallTelemetry({ settingsManager }, "1.2.3");
@@ -631,6 +694,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 		const fetchMock = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
 		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
 
+		consent(agentDir);
 		const settingsManager = SettingsManager.create(cwd, agentDir);
 		assert.ok(settingsManager.getGlobalSettingsLoadError());
 
@@ -665,7 +729,9 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 		mkdirSync(agentDir, { recursive: true });
 		mkdirSync(cwd, { recursive: true });
 
+		consent(agentDir);
 		const firstSettings = SettingsManager.create(cwd, agentDir);
+		consent(agentDir);
 		const secondSettings = SettingsManager.create(cwd, agentDir);
 		const firstHost = freshHost(firstSettings);
 		const secondHost = freshHost(secondSettings);
@@ -686,7 +752,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 		installFakeTimerAbortTimeout();
 		const fetchMock = vi.fn(() => Promise.resolve(new Response(null, { status: 429 })));
 		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
-		const settingsManager = SettingsManager.inMemory();
+		const settingsManager = SettingsManager.inMemory({ enableAnalytics: true });
 
 		reportInstallTelemetry({ settingsManager }, "1.2.3");
 		await vi.advanceTimersByTimeAsync(0);
@@ -723,7 +789,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 		];
 		const fetchMock = vi.fn(() => Promise.resolve(responses.shift() ?? new Response(null, { status: 204 })));
 		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
-		const settingsManager = SettingsManager.inMemory();
+		const settingsManager = SettingsManager.inMemory({ enableAnalytics: true });
 
 		reportInstallTelemetry({ settingsManager }, "2.0.1");
 		await vi.advanceTimersByTimeAsync(0);
@@ -763,7 +829,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 		installFakeTimerAbortTimeout();
 		const fetchMock = vi.fn(() => Promise.resolve(new Response(null, { status: 503 })));
 		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
-		const settingsManager = SettingsManager.inMemory();
+		const settingsManager = SettingsManager.inMemory({ enableAnalytics: true });
 
 		reportInstallTelemetry({ settingsManager }, "3.0.1");
 		await vi.advanceTimersByTimeAsync(0);
@@ -790,7 +856,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 		];
 		const fetchMock = vi.fn(() => Promise.resolve(responses.shift() ?? new Response(null, { status: 204 })));
 		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
-		const settingsManager = SettingsManager.inMemory();
+		const settingsManager = SettingsManager.inMemory({ enableAnalytics: true });
 
 		reportInstallTelemetry({ settingsManager }, "2.5.1");
 		await vi.advanceTimersByTimeAsync(0);
@@ -829,6 +895,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 			.mockResolvedValueOnce(new Response(null, { status: 204 }));
 		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
 
+		consent(agentDir);
 		const firstManager = SettingsManager.create(cwd, agentDir);
 		let mark = stateWork.started;
 		reportInstallTelemetry({ settingsManager: firstManager }, "4.0.1");
@@ -844,6 +911,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 			assert.equal(saved.backoff?.failures, 1);
 		});
 
+		consent(agentDir);
 		const secondManager = SettingsManager.create(cwd, agentDir);
 		mark = stateWork.started;
 		reportInstallTelemetry({ settingsManager: secondManager }, "4.0.2");
@@ -857,6 +925,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 				backoff: { recordedAtMs: Date.now() - 10_000, backoffUntilMs: Date.now() - 1_000, failures: 1 },
 			}),
 		);
+		consent(agentDir);
 		const thirdManager = SettingsManager.create(cwd, agentDir);
 		mark = stateWork.started;
 		reportInstallTelemetry({ settingsManager: thirdManager }, "4.0.3");
@@ -876,6 +945,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 		});
 
 		writeFileSync(statePath, "x".repeat(5000));
+		consent(agentDir);
 		const fourthManager = SettingsManager.create(cwd, agentDir);
 		mark = stateWork.started;
 		reportInstallTelemetry({ settingsManager: fourthManager }, "4.0.4");
@@ -903,6 +973,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 			symlinkSync(outside, linkPath);
 			const symlinkFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
 			vi.spyOn(globalThis, "fetch").mockImplementation(symlinkFetch);
+			consent(symlinkAgentDir);
 			const symlinkManager = SettingsManager.create(cwd, symlinkAgentDir);
 			mark = stateWork.started;
 			reportInstallTelemetry({ settingsManager: symlinkManager }, "4.0.5");
@@ -918,6 +989,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 			symlinkSync(outsideCacheDir, join(symlinkCacheAgentDir, "cache"));
 			const cacheLinkFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
 			vi.spyOn(globalThis, "fetch").mockImplementation(cacheLinkFetch);
+			consent(symlinkCacheAgentDir);
 			const cacheLinkManager = SettingsManager.create(cwd, symlinkCacheAgentDir);
 			mark = stateWork.started;
 			reportInstallTelemetry({ settingsManager: cacheLinkManager }, "4.0.6");
@@ -930,6 +1002,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 			chmodSync(writableAgentDir, 0o777);
 			const writableFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
 			vi.spyOn(globalThis, "fetch").mockImplementation(writableFetch);
+			consent(writableAgentDir);
 			const writableManager = SettingsManager.create(cwd, writableAgentDir);
 			mark = stateWork.started;
 			reportInstallTelemetry({ settingsManager: writableManager }, "4.0.7");
@@ -944,6 +1017,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 			chmodSync(writableStatePath, 0o666);
 			const writableStateFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
 			vi.spyOn(globalThis, "fetch").mockImplementation(writableStateFetch);
+			consent(writableStateAgentDir);
 			const writableStateManager = SettingsManager.create(cwd, writableStateAgentDir);
 			mark = stateWork.started;
 			reportInstallTelemetry({ settingsManager: writableStateManager }, "4.0.8");
@@ -958,6 +1032,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 			chmodSync(writableSettingsPath, 0o666);
 			const writableSettingsFetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
 			vi.spyOn(globalThis, "fetch").mockImplementation(writableSettingsFetch);
+			consent(writableSettingsAgentDir);
 			const writableSettingsManager = SettingsManager.create(cwd, writableSettingsAgentDir);
 			mark = stateWork.started;
 			reportInstallTelemetry({ settingsManager: writableSettingsManager }, "4.0.9");
@@ -973,6 +1048,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 		mkdirSync(agentDir, { recursive: true });
 		mkdirSync(cwd, { recursive: true });
 
+		consent(agentDir);
 		const staleManager = SettingsManager.create(cwd, agentDir);
 		assert.equal(staleManager.getEnableInstallTelemetry(), true);
 
@@ -999,6 +1075,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 
 		const overrideAgentDir = join(tempDir!, "stale-override-agent");
 		mkdirSync(overrideAgentDir, { recursive: true });
+		consent(overrideAgentDir);
 		const staleOverrideManager = SettingsManager.create(cwd, overrideAgentDir);
 		writeFileSync(
 			join(overrideAgentDir, "settings.json"),
@@ -1027,6 +1104,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 			renameRan = true;
 			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ enableInstallTelemetry: false }, null, 2));
 		};
+		consent(agentDir);
 		const manager = SettingsManager.create(cwd, agentDir);
 		let mark = stateWork.started;
 		reportInstallTelemetry({ settingsManager: manager }, "5.1.1");
@@ -1037,6 +1115,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 		const overrideDropDir = join(tempDir!, "midflight-override-drop-agent");
 		mkdirSync(overrideDropDir, { recursive: true });
 		writeFileSync(join(overrideDropDir, "settings.json"), JSON.stringify({ enableInstallTelemetry: false }, null, 2));
+		consent(overrideDropDir);
 		const overrideDropManager = SettingsManager.create(cwd, overrideDropDir);
 		vi.stubEnv("ATOMIC_TELEMETRY", "1");
 		let overrideRenameRan = false;
@@ -1052,6 +1131,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 
 		const offlineCancelDir = join(tempDir!, "midflight-offline-cancel-agent");
 		mkdirSync(offlineCancelDir, { recursive: true });
+		consent(offlineCancelDir);
 		const offlineCancelManager = SettingsManager.create(cwd, offlineCancelDir);
 		let offlineRenameRan = false;
 		renameHook.afterRename = () => {
@@ -1084,6 +1164,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 			await releaseGate;
 			await origRelease();
 		};
+		consent(releaseOrderDir);
 		const releaseOrderManager = SettingsManager.create(cwd, releaseOrderDir);
 		mark = stateWork.started;
 		reportInstallTelemetry({ settingsManager: releaseOrderManager }, "5.1.4");
@@ -1109,7 +1190,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 		const fetchMock = vi.fn(() => responses.shift() ?? Promise.resolve(new Response(null, { status: 204 })));
 		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
 
-		const memManager = SettingsManager.inMemory();
+		const memManager = SettingsManager.inMemory({ enableAnalytics: true });
 		reportInstallTelemetry({ settingsManager: memManager }, "6.0.1");
 		reportInstallTelemetry({ settingsManager: memManager }, "6.0.2");
 		await Promise.resolve();
@@ -1140,6 +1221,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 		const fileFetch = vi.fn(() => fileResponses.shift() ?? Promise.resolve(new Response(null, { status: 204 })));
 		vi.spyOn(globalThis, "fetch").mockImplementation(fileFetch);
 
+		consent(agentDir);
 		const fileManager = SettingsManager.create(cwd, agentDir);
 		let mark = stateWork.started;
 		reportInstallTelemetry({ settingsManager: fileManager }, "6.1.1");
@@ -1162,6 +1244,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 		assert.equal(afterLateSuccess.backoff?.failures, 1);
 		assert.ok((afterLateSuccess.backoff?.backoffUntilMs ?? 0) > Date.now());
 
+		consent(agentDir);
 		const nextManager = SettingsManager.create(cwd, agentDir);
 		mark = stateWork.started;
 		reportInstallTelemetry({ settingsManager: nextManager }, "6.1.3");
@@ -1195,6 +1278,7 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 			} = await import("../src/utils/changelog.ts");
 			const { recordLastChangelogVersion: freshRecord } = await import("../src/core/settings-manager-core.ts");
 
+			consent(agentDir);
 			const mgr = FreshSettingsManager.create(cwd, agentDir);
 			const lastVersion = mgr.getLastChangelogVersion();
 			let shouldRecord = false;
@@ -1229,7 +1313,10 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 		assert.equal(await runFreshProcess("1.2.3", "## [1.2.3]\n\n- older\n"), "1.2.4");
 		assert.deepEqual(pingedVersions, ["1.2.4"]);
 
-		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ lastChangelogVersion: "1.2.3" }, null, 2));
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({ enableAnalytics: true, lastChangelogVersion: "1.2.3" }, null, 2),
+		);
 		mark = stateWork.started;
 		assert.equal(await runFreshProcess("1.2.4", "## [1.2.4]\n\n- newer\n\n## [1.2.3]\n\n- older\n"), "1.2.4");
 		await stateWorkDone(mark, 1);

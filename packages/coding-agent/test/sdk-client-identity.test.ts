@@ -108,8 +108,8 @@ describe("createAgentSession client identity", () => {
 		} = {},
 	): Promise<SimpleStreamOptions | undefined> {
 		const settingsManager = SettingsManager.create(cwd, agentDir);
-		if (options.telemetryEnabled === false) {
-			settingsManager.setEnableInstallTelemetry(false);
+		if (options.telemetryEnabled !== undefined) {
+			settingsManager.setEnableInstallTelemetry(options.telemetryEnabled);
 		}
 		if (options.extensionSource) {
 			mkdirSync(join(agentDir, "extensions"), { recursive: true });
@@ -169,7 +169,7 @@ describe("createAgentSession client identity", () => {
 
 	it("identifies Atomic with its own User-Agent and attributes requests to Atomic as a CLI agent", async () => {
 		const model = createModel("openrouter", "https://openrouter.ai/api/v1");
-		const options = await captureOptions(model);
+		const options = await captureOptions(model, { telemetryEnabled: true });
 
 		expect(options?.identity).toEqual({
 			userAgent: { custom: getPiUserAgent(VERSION) },
@@ -213,7 +213,9 @@ describe("createAgentSession client identity", () => {
 
 	it("turns attribution off with the telemetry environment variable", async () => {
 		process.env.ATOMIC_TELEMETRY = "0";
-		const options = await captureOptions(createModel("openrouter", "https://openrouter.ai/api/v1"));
+		const options = await captureOptions(createModel("openrouter", "https://openrouter.ai/api/v1"), {
+			telemetryEnabled: true,
+		});
 
 		expect(options?.identity?.attribution).toBeNull();
 	});
@@ -277,6 +279,7 @@ describe("createAgentSession client identity", () => {
 
 	it("leaves attribution to the identity instead of adding headers itself", async () => {
 		const options = await captureOptions(createModel("openrouter", "https://openrouter.ai/api/v1"), {
+			telemetryEnabled: true,
 			providerHeaders: { "X-Provider": "provider" },
 			requestHeaders: { "X-Request": "request" },
 		});

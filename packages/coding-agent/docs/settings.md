@@ -302,7 +302,7 @@ The following table lists the keys Atomic manages:
 | `firstRunOnboardingStartedVersion` | string | unset | Version when first-run onboarding started |
 | `onboardedVersion` | string | unset | Version when onboarding completed |
 | `lastChangelogVersion` | string | unset | Most recent version whose changelog notice was displayed |
-| `enableAnalytics` | boolean | `false` | Opt-in flag saved during first-run setup (storage only; Atomic doesn't transmit analytics) |
+| `enableAnalytics` | boolean | `false` | Your analytics choice from first-run setup. When `enableInstallTelemetry` is unset, this choice also turns the version-adoption ping on or off. Atomic sends no other analytics data |
 | `trackingId` | string | unset | Locally generated analytics ID when `enableAnalytics` is enabled |
 | `deviceId` | string | unset | Global install ID created when a provider sign-in needs one (project values ignored) |
 
@@ -750,11 +750,12 @@ The following setting controls version-adoption telemetry:
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
-| `enableInstallTelemetry` | boolean | `true` | Send version-adoption ping on first interactive launch (fresh settings or after upgrade with changelog entries) and provider attribution headers; doesn't control update checks |
+| `enableInstallTelemetry` | boolean | unset | Send the version-adoption ping on the first interactive launch (fresh settings, or after an upgrade with changelog entries), and send provider attribution headers. When unset, it follows `enableAnalytics`. It doesn't control update checks |
 
 Atomic controls startup network requests through these mechanisms:
 
-- **Telemetry control and payload:** Disable with `"enableInstallTelemetry": false` or `ATOMIC_TELEMETRY=0`; force on with `ATOMIC_TELEMETRY=1`/`true`/`yes` (`ATOMIC_TELEMETRY` beats legacy `PI_TELEMETRY`). Sends one bodyless `GET https://atomic-version-adoption.bastani-atomic.workers.dev/v1/version-adoption?version=<version>` with `User-Agent: atomic/<version> (<platform>; <runtime>; <arch>)` and no UUID, cookie, auth header, or user content. Separate from `enableAnalytics` and `trackingId`.
+- **Telemetry consent:** Atomic sends the ping only if you share anonymous usage data in first-run setup (`"enableAnalytics": true`). Before you make that choice, Atomic sends no ping. To override the choice, set `"enableInstallTelemetry"` to `true` or `false`. `ATOMIC_TELEMETRY=0` turns the ping off, and `ATOMIC_TELEMETRY=1`/`true`/`yes` turns it on (`ATOMIC_TELEMETRY` beats legacy `PI_TELEMETRY`).
+- **Telemetry payload:** Sends one bodyless `GET https://atomic-version-adoption.bastani-atomic.workers.dev/v1/version-adoption?version=<version>` with `User-Agent: atomic/<version> (<platform>; <runtime>; <arch>)` and no UUID, cookie, auth header, or user content. Atomic never sends `trackingId`.
 - **Telemetry timing and storage:** Fires only in interactive mode on first launch with fresh settings or after upgrading to a release with changelog entries—never on every launch, development `0.0.0` builds, `npm install`, or `-p`/RPC. Failed pings never retry and back off silently on HTTP 429 or 5xx. Atomic stores only UTC date, version, and an aggregate count; Cloudflare processes transient connection metadata (IP, TLS) to serve the request.
 - **Update checks:** Queries `https://registry.npmjs.org/@bastani/atomic/latest`. Disable independently with `ATOMIC_SKIP_VERSION_CHECK=1` (`PI_SKIP_VERSION_CHECK=1`).
 - **Offline mode:** `--offline` or `ATOMIC_OFFLINE=1` (`1`, `true`, or `yes`, falling back to `PI_OFFLINE`; `0` or `false` keeps network checks enabled) disables all startup network requests (update checks, package update checks, version-adoption telemetry, and model catalog refreshes).

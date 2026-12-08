@@ -676,8 +676,7 @@
     },
     "enableInstallTelemetry": {
       "type": "boolean",
-      "description": "Send an anonymous version-adoption ping on eligible interactive launches.",
-      "default": true
+      "description": "Send an anonymous version-adoption ping on eligible interactive launches, and provider attribution headers. When unset, follows enableAnalytics."
     },
     "packages": {
       "type": "array",

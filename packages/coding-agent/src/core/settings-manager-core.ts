@@ -1139,7 +1139,9 @@ export class SettingsManager {
 			return {
 				transitioned: true,
 				enableInstallTelemetry:
-					typeof this.settings.enableInstallTelemetry === "boolean" ? this.settings.enableInstallTelemetry : true,
+					typeof this.settings.enableInstallTelemetry === "boolean"
+						? this.settings.enableInstallTelemetry
+						: installTelemetryFollowsAnalytics(this.globalSettings),
 			};
 		}
 		this.globalSettings.lastChangelogVersion = version;
@@ -1166,11 +1168,20 @@ export class SettingsManager {
 					} else if (this.storage.getFieldOrigin?.("global", "enableInstallTelemetry") === "primary") {
 						delete lockedGlobal.enableInstallTelemetry;
 					}
+					if (Object.hasOwn(migrated, "enableAnalytics")) {
+						if (typeof migrated.enableAnalytics === "boolean") {
+							lockedGlobal.enableAnalytics = migrated.enableAnalytics;
+						} else {
+							delete lockedGlobal.enableAnalytics;
+						}
+					} else if (this.storage.getFieldOrigin?.("global", "enableAnalytics") === "primary") {
+						delete lockedGlobal.enableAnalytics;
+					}
 					const lockedEffective = this.mergeEffectiveSettingsFrom(lockedGlobal);
 					lockedEnableInstallTelemetry =
 						typeof lockedEffective.enableInstallTelemetry === "boolean"
 							? lockedEffective.enableInstallTelemetry
-							: true;
+							: installTelemetryFollowsAnalytics(lockedGlobal);
 					if (migrated.lastChangelogVersion === version) {
 						transitioned = false;
 						return undefined;
@@ -1204,6 +1215,10 @@ export class SettingsManager {
 	}
 }
 
+export function installTelemetryFollowsAnalytics(globalSettings: Pick<Settings, "enableAnalytics">): boolean {
+	return globalSettings.enableAnalytics === true;
+}
+
 export interface ChangelogVersionRecordResult {
 	readonly transitioned: boolean;
 	readonly enableInstallTelemetry: boolean;
@@ -1220,7 +1235,7 @@ export function recordLastChangelogVersion(
 			enableInstallTelemetry:
 				typeof (manager as { getEnableInstallTelemetry?(): boolean }).getEnableInstallTelemetry === "function"
 					? (manager as { getEnableInstallTelemetry(): boolean }).getEnableInstallTelemetry()
-					: true,
+					: false,
 		};
 	}
 	return (

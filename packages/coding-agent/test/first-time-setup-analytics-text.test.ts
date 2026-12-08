@@ -27,4 +27,44 @@ test("the analytics step names the settings file and the key that changes the ch
 	assert.ok(text.includes(join(agentDir, "settings.json")), text);
 	assert.match(text, /edit enableAnalytics in that file/);
 	assert.match(text, /If you share, Atomic also stores a random tracking ID/);
+	assert.match(text, /If you share, Atomic also sends one anonymous version ping/);
+});
+
+test("pressing Enter through the setup declines analytics", () => {
+	setKeybindings(new KeybindingsManager());
+	const submitted: { shareAnalytics: boolean }[] = [];
+	const setup = new FirstTimeSetupComponent({
+		detectedTheme: "dark",
+		onThemePreview: () => {},
+		onSubmit: (result) => submitted.push(result),
+		onCancel: () => {},
+	});
+
+	setup.handleInput("\r");
+	setup.handleInput("\r");
+
+	assert.deepEqual(
+		submitted.map((result) => result.shareAnalytics),
+		[false],
+	);
+});
+
+test("the analytics step shows the settings path as plain text", () => {
+	const agentDir = join(parse(process.cwd()).root, "atomic-first-run-\u001b]0;title\u0007agent");
+	vi.stubEnv("ATOMIC_CODING_AGENT_DIR", agentDir);
+	setKeybindings(new KeybindingsManager());
+	const setup = new FirstTimeSetupComponent({
+		detectedTheme: "dark",
+		onThemePreview: () => {},
+		onSubmit: () => {},
+		onCancel: () => {},
+	});
+
+	setup.handleInput("\r");
+	const pathLine = setup.render(200).find((line) => line.includes("Atomic stores this choice in"));
+
+	assert.ok(pathLine, "the analytics step names the settings file");
+	assert.ok(stripAnsi(pathLine).includes(join(parse(process.cwd()).root, "atomic-first-run-agent")), pathLine);
+	assert.equal(pathLine.includes("]0;title"), false, pathLine);
+	assert.equal(pathLine.includes("\u0007"), false, pathLine);
 });

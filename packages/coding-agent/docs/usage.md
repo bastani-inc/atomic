@@ -20,7 +20,7 @@ Interactive mode shows a setup screen with two steps before the editor when thes
 The setup screen has these steps:
 
 1. **Select a theme:** Select **Dark**, **Light**, or **System (matches your terminal colors)**. Atomic selects the option that matches the terminal appearance that it found. When you move through the options, the theme changes immediately.
-2. **Select an analytics preference:** Opt in to anonymous usage analytics, or opt out. Atomic stores your choice in `settings.json`. If you opt in, Atomic also stores a random local tracking ID. Atomic does not send analytics data.
+2. **Select an analytics preference:** Opt in to anonymous usage analytics, or opt out. Opt-out is the default. Atomic stores your choice in `settings.json`. If you opt in, Atomic also stores a random local tracking ID. If you opt in, Atomic also sends one anonymous [version ping](/settings#telemetry-and-update-checks) after an install or an update. Atomic sends no other analytics data.
 
 To move between options, use `↑` and `↓`, or `j` and `k`. To confirm, press `Enter`. To skip the setup, press `Esc` or `Ctrl+C`. If you skip the setup, Atomic does not write `settings.json`.
 

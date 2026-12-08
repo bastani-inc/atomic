@@ -783,8 +783,8 @@ export const SettingsSchema = Type.Object(
 		),
 		enableInstallTelemetry: Type.Optional(
 			Type.Boolean({
-				description: "Send an anonymous version-adoption ping on eligible interactive launches.",
-				default: SETTINGS_DEFAULTS.enableInstallTelemetry,
+				description:
+					"Send an anonymous version-adoption ping on eligible interactive launches, and provider attribution headers. When unset, follows enableAnalytics.",
 			}),
 		),
 		packages: Type.Optional(
