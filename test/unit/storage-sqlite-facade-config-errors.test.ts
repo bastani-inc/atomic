@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { inspect } from "node:util";
 import { test } from "vitest";
 import {
 	isRetryableStorageError,
@@ -12,18 +13,19 @@ const SECRET = "s3cret-password";
 
 /**
  * What the PostgreSQL adapter throws for a statement the server refused for a missing privilege: a configuration error
- * naming the fix, with the server's error, which may quote the connection, as its cause.
+ * whose hint quotes the server's message, which may quote the connection, with the server's error as its cause.
  */
 function missingPrivilege(): StorageConfigError {
+	const denied = `must be owner of table atomic_open (${SECRET})`;
 	return Object.defineProperty(
 		new StorageConfigError(
 			"sdk",
 			"privileges",
 			"missing-privilege",
-			"Changing Atomic's tables needs their owner: the schema is behind this version of Atomic. Run `atomic storage migrate` as the owner role, then start again.",
+			`Role "atomic_runtime" lacks a privilege PostgreSQL requires: ${denied} (SQLSTATE 42501). Changing Atomic's tables needs their owner: the schema is behind this version of Atomic. Run \`atomic storage migrate\` as the owner role, then start again.`,
 		),
 		"cause",
-		{ value: Object.assign(new Error(`must be owner of table atomic_open (${SECRET})`), { code: "42501" }) },
+		{ value: Object.assign(new Error(denied), { code: "42501" }) },
 	);
 }
 
@@ -56,6 +58,9 @@ function assertConfigurationError(error: unknown): true {
 	assert.ok(!(error instanceof StorageUnavailableError));
 	assert.deepEqual([error.source, error.field, error.reason], ["sdk", "privileges", "missing-privilege"]);
 	assert.match(error.message, /Run `atomic storage migrate` as the owner role/);
+	assert.match(error.hint ?? "", /must be owner of table atomic_open \(\[redacted\]\)/);
+	// Nothing of it names the secret: its message, hint, stack and causes.
+	assert.doesNotMatch(inspect(error, { depth: null }), new RegExp(SECRET));
 	assert.equal(isRetryableStorageError(error), false);
 	const cause = error.cause as Error;
 	assert.match(cause.message, /must be owner of table atomic_open/);
@@ -64,7 +69,7 @@ function assertConfigurationError(error: unknown): true {
 	return true;
 }
 
-test("a configuration error the driver reports fails as one, never as an outage, with its cause redacted (#8016)", async () => {
+test("a configuration error the driver reports fails as one, never as an outage, with its hint and cause redacted (#8016)", async () => {
 	const database = refusingDatabase();
 	try {
 		await assert.rejects(database.exec("CREATE TRIGGER atomic_open_trim_fence"), assertConfigurationError);

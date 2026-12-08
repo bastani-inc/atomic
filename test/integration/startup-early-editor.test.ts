@@ -377,6 +377,8 @@ function startFailingCli(
 	runtime: (typeof RUNTIMES)[number],
 	failure: (typeof FAILURES)[number],
 	shown: string,
+	/** A JavaScript expression for the error. */
+	error = 'new Error("THE FAILURE")',
 ): PtyProgram {
 	const dir = makeTempDirectory("atomic-early-editor-failure-");
 	roots.push(dir);
@@ -391,7 +393,7 @@ function startFailingCli(
 		if (!failed && String(chunk).includes(${JSON.stringify(shown)})) {
 			failed = true;
 			setImmediate(() => {
-				const error = new Error("THE FAILURE");
+				const error = ${error};
 				if (${JSON.stringify(failure === FAILURES[0])}) Promise.reject(error);
 				else throw error;
 			});
@@ -468,6 +470,43 @@ for (const runtime of RUNTIMES)
 			REAL_CLI_TEST_TIMEOUT_MS,
 		);
 	}
+
+/** A database URL with a password in it, as a startup error can quote one. */
+const urlWith = (password: string) => `postgres://atomic:${password}@db.example.com/atomic`;
+const CREDENTIAL_ERRORS = [
+	[
+		"in the hint of a storage configuration error",
+		`Object.assign(new Error("Invalid storage configuration: privileges (missing-privilege). Could not reach ${urlWith("HINT-PASSWORD")}: run atomic storage migrate."), { name: "StorageConfigError", hint: "Could not reach ${urlWith("HINT-PASSWORD")}: run atomic storage migrate." })`,
+		"Could not reach postgres://db.example.com/atomic",
+	],
+	[
+		"in an error it wraps and in a line of its stack",
+		`(() => {
+					const error = new Error("THE FAILURE", { cause: new Error("the pool for ${urlWith("CAUSE-PASSWORD")} closed") });
+					error.stack = "Error: THE FAILURE\\n    at connect (${urlWith("STACK-PASSWORD")})";
+					return error;
+				})()`,
+		"Caused by: Error: the pool for postgres://db.example.com/atomic closed",
+	],
+] as const;
+
+for (const runtime of RUNTIMES)
+	for (const [where, error, shown] of CREDENTIAL_ERRORS)
+		test(
+			`on ${runtime[0]}, a password ${where} that fails Atomic's startup is not printed`,
+			async () => {
+				const program = startFailingCli(runtime, FAILURES[0], "❯", error);
+				const exit = (await program.exited) as PtyExit;
+				assert.equal(exit.timedOut, false);
+				assert.equal(exit.exitCode, 1);
+				const output = program.output();
+				const lines = await normalScreenLines(output, 100, 30);
+				// Rows joined back into the lines the terminal wrapped.
+				assert.ok(lines.join("").includes(shown), `the error is shown without its password:\n${lines.join("\n")}`);
+				assert.doesNotMatch(output, /PASSWORD/, "no password is written to the terminal");
+			},
+			REAL_CLI_TEST_TIMEOUT_MS,
+		);
 
 test(
 	"a startup warning that waits for a key after the prompt showed is shown alone, and nothing of the prompt stays",

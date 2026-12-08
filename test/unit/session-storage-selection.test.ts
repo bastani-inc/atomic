@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
+import { inspect } from "node:util";
 import { test, vi } from "vitest";
 import { parseArgs } from "../../packages/coding-agent/src/cli/args.js";
 import * as sessionPicker from "../../packages/coding-agent/src/cli/session-picker.js";
@@ -136,22 +137,24 @@ test("nearer session and shared storage settings replace the complete selection"
 	assert.deepEqual(settings.storage, { path: "project.sqlite" });
 });
 
-test("a configuration error the store's database reports is named for the selection and keeps its fix (#8016)", async () => {
+test("a configuration error the store's database reports is named for the selection and keeps its fix, redacted (#8016)", async () => {
 	const root = makeTempDirectory("session-config-hint-");
 	try {
 		// A database whose every statement the server refuses for a privilege the role lacks, as PostgreSQL's adapter
-		// reports it. The adapter takes the facade and the error class this test loaded, so they are the same classes.
+		// reports it: its hint quotes the server's message, here with the password the driver redacts. The adapter takes
+		// the facade and the error class this test loaded, so they are the same classes.
 		const fixture = globalThis as { atomic8016?: unknown };
 		fixture.atomic8016 = { StorageConfigError, createSqliteDatabase };
 		const adapter = join(root, "refusing-adapter.mjs");
 		await writeFileEnsuringDir(
 			adapter,
 			`const { StorageConfigError, createSqliteDatabase } = globalThis.atomic8016;
+const denied = "must be owner of table atomic_open (fixture-password)";
 const refuse = () => {
 	throw Object.defineProperty(
-		new StorageConfigError("sdk", "privileges", "missing-privilege", "Run \`atomic storage migrate\` as the owner role, then start again."),
+		new StorageConfigError("sdk", "privileges", "missing-privilege", \`\${denied}. Run \\\`atomic storage migrate\\\` as the owner role, then start again.\`),
 		"cause",
-		{ value: Object.assign(new Error("must be owner of table atomic_open"), { code: "42501" }) },
+		{ value: Object.assign(new Error(denied), { code: "42501" }) },
 	);
 };
 export default {
@@ -159,6 +162,7 @@ export default {
 	openDatabase() {
 		return createSqliteDatabase({
 			descriptor: { adapter: "refusing", location: "db.example.com" },
+			redact: (text) => text.replaceAll("fixture-password", "[redacted]"),
 			execute: refuse,
 			executeMultiple: refuse,
 			beginTransaction: () => ({ execute: refuse, executeMultiple: refuse, commit() {}, rollback() {} }),
@@ -178,12 +182,13 @@ export default {
 				);
 				assert.equal(
 					error.message,
-					"Invalid storage configuration: sessions.storage (missing-privilege). Run `atomic storage migrate` as the owner role, then start again.",
+					"Invalid storage configuration: sessions.storage (missing-privilege). must be owner of table atomic_open ([redacted]). Run `atomic storage migrate` as the owner role, then start again.",
 				);
 				assert.equal(
 					(error.cause as Error).message,
-					"Invalid storage configuration: privileges (missing-privilege). Run `atomic storage migrate` as the owner role, then start again.",
+					"Invalid storage configuration: privileges (missing-privilege). must be owner of table atomic_open ([redacted]). Run `atomic storage migrate` as the owner role, then start again.",
 				);
+				assert.doesNotMatch(inspect(error, { depth: null }), /fixture-password/);
 				return true;
 			},
 		);

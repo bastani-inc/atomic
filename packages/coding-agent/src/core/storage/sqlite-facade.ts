@@ -375,16 +375,30 @@ function redactCause(cause: StorageFailureCause, redact: (text: string) => strin
 }
 
 /**
- * `error`, a configuration error a driver threw, as it is when redacting changes nothing; otherwise a copy with its
- * message and its cause redacted as `redactCause` does.
+ * `error`, a configuration error a driver threw, as it is when redacting changes nothing; otherwise a copy whose text
+ * is redacted: its field, reason and hint, from which a caller may build another message, its message and stack, and
+ * its cause as `redactCause` does. A driver's hint can quote the server's message, as PostgreSQL's does (#8016).
  */
 function redactConfigError(error: StorageConfigError, redact: (text: string) => string): StorageConfigError {
 	const cause = error.cause as StorageFailureCause;
 	const safeCause = redactCause(cause, redact);
+	const field = redact(error.field);
+	const reason = redact(error.reason);
+	const hint = error.hint === undefined ? undefined : redact(error.hint);
 	const message = redact(error.message);
-	if (safeCause === cause && message === error.message) return error;
-	const safe = new StorageConfigError(error.source, error.field, error.reason, error.hint);
+	const stack = error.stack === undefined ? undefined : redact(error.stack);
+	if (
+		safeCause === cause &&
+		field === error.field &&
+		reason === error.reason &&
+		hint === error.hint &&
+		message === error.message &&
+		stack === error.stack
+	)
+		return error;
+	const safe = new StorageConfigError(error.source, field, reason, hint);
 	safe.message = message;
+	safe.stack = stack;
 	Object.defineProperty(safe, "cause", { value: safeCause, configurable: true, writable: true });
 	return safe;
 }

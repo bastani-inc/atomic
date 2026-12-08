@@ -62,6 +62,25 @@ function unexpectedStartupFailure(error: unknown): StartupFailureReport {
 	return { text: lines.join("\n"), code: 1 };
 }
 
+/** The user info of every URL in a text, such as `postgres://atomic:password@`: what it is replaced with. */
+const URL_USER_INFO = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#]*@/giu;
+
+/**
+ * What every startup report passes through before it is printed (#8016). It covers the whole report, so each error of
+ * the chain, its message, hint and stack. Until {@link loadStartupFailureRedaction} has loaded every credential shape
+ * Atomic redacts elsewhere, it removes the user info of URLs, which is where a startup error holds a password.
+ */
+let redactReport: (text: string) => string = (text) => text.replace(URL_USER_INFO, "$1");
+
+/**
+ * Loads the full redaction of startup reports. Not part of this module: it would put its graph on the path of the
+ * early editor's first frame, so startup loads it once that frame is drawn, and a failed startup before it prints.
+ */
+export async function loadStartupFailureRedaction(): Promise<void> {
+	const { redactCredentialShapes } = await import("../utils/credential-redaction.ts");
+	redactReport = redactCredentialShapes;
+}
+
 export interface StartupFailureIo {
 	readonly error: (text: string) => void;
 	readonly exit: (code: number) => never;
@@ -80,7 +99,10 @@ const PROCESS_IO: StartupFailureIo = {
  * unhandled rejections, which prints past the early editor's screen (#8016).
  */
 export async function exitOnStartupFailure(error: unknown, io: StartupFailureIo = PROCESS_IO): Promise<never> {
-	const refused = await stateFolderRefusal(error).catch(() => undefined);
+	const [refused] = await Promise.all([
+		stateFolderRefusal(error).catch(() => undefined),
+		loadStartupFailureRedaction().catch(() => undefined),
+	]);
 	return exitWithReport(error, refused, io);
 }
 
@@ -99,10 +121,16 @@ function exitWithReport(error: unknown, refused: StartupFailureReport | undefine
 	} catch {
 		report = { text: "Error: Atomic failed to start, and the failure could not be read.", code: 1 };
 	}
+	return printAndExit(report, io);
+}
+
+/** Prints `report`, redacted, and exits with its status: every startup report ends here. */
+function printAndExit(report: StartupFailureReport, io: StartupFailureIo): never {
 	try {
-		io.error(chalk.red(report.text));
+		io.error(chalk.red(redactReport(report.text)));
 	} catch {
-		// Exits with the failure's status all the same: what failed is the terminal.
+		// Exits with the failure's status all the same: what failed is the terminal, or the redaction, which then prints
+		// nothing rather than the report unredacted.
 	}
 	return io.exit(report.code);
 }
@@ -130,6 +158,5 @@ export function sessionConflictMessage(error: SessionConflictError): string {
 export function exitOnDecisionConfigError(error: unknown, io: StartupFailureIo = PROCESS_IO): never {
 	const report = knownStartupFailure(error);
 	if (report === undefined) throw error;
-	io.error(chalk.red(report.text));
-	return io.exit(report.code);
+	return printAndExit(report, io);
 }

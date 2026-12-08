@@ -127,11 +127,12 @@ if (heapArgs.length > 0) {
 					.then(async ({ planStartupShell }) => {
 						const plan = planStartupShell(args, process.cwd());
 						if (!plan) return;
-						const [shell, { exitOnUnhandledStartupFailure }] = await Promise.all([
+						const [shell, startupFailures] = await Promise.all([
 							import("./modes/interactive/startup-shell.ts"),
 							import("./cli/settings-startup.ts"),
 						]);
-						shell.startStartupShell(plan, exitOnUnhandledStartupFailure);
+						shell.startStartupShell(plan, startupFailures.exitOnUnhandledStartupFailure);
+						void startupFailures.loadStartupFailureRedaction().catch(() => {});
 						// While it shows, the rest loads in stages with turns of the event loop between, so it keeps
 						// answering keys: one import would run the whole module graph without a turn.
 						if (shell.startupShellTerminal() !== undefined)
