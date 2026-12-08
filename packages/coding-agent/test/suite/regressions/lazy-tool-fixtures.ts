@@ -145,6 +145,7 @@ export function runIntercomFixture<T>(heavySource: string, scriptBody: string): 
 			readFileSync(resolve(repoRoot, "packages/intercom/durable-inbox.ts"), "utf-8"),
 		);
 		for (const file of [
+			"branch-tracker.ts",
 			"detachable-calls.ts",
 			"released-reply-format.ts",
 			"intercom-utils.ts",

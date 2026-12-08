@@ -4,6 +4,7 @@ import { describe, expect, test } from "vitest";
 import {
 	assertToolPairingInvariant,
 	assignMissingToolCallIds,
+	DuplicateToolCallIdCheck,
 	findDuplicateToolCallIds,
 	uniquifyToolCallIds,
 } from "../src/core/context-tool-pairing.ts";
@@ -293,5 +294,121 @@ describe("tool calls with an empty id (#5056)", () => {
 		assignMissingToolCallIds([], message);
 
 		expect(call.id).toBe("");
+	});
+});
+
+describe("incremental duplicate tool-call check", () => {
+	function outcomeOf(fn: () => void): string | null {
+		try {
+			fn();
+			return null;
+		} catch (error) {
+			return error instanceof Error ? error.message : String(error);
+		}
+	}
+
+	test("matches assertToolPairingInvariant across seeded sequences of appends, Kimi reuses, duplicates, truncations and edits", () => {
+		let seed = 1337;
+		const random = (n: number) => {
+			seed = (seed + 0x6d2b79f5) | 0;
+			let t = Math.imul(seed ^ (seed >>> 15), seed | 1);
+			t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+			return ((t ^ (t >>> 14)) >>> 0) % n;
+		};
+		for (let run = 0; run < 20; run++) {
+			const checker = new DuplicateToolCallIdCheck();
+			let messages: AgentMessage[] = [];
+			let nextTs = 1;
+			for (let step = 0; step < 80; step++) {
+				const action = random(12);
+				if (action < 4) {
+					const ids = random(3) === 0 ? ["bash:0", `call-${step}`] : [`call-${step}`];
+					messages = [...messages, assistantWithToolCalls(ids, nextTs++)];
+				} else if (action < 6) {
+					messages = [...messages, toolResult(`call-${Math.max(0, step - 1)}`)];
+				} else if (action === 6) {
+					messages = [...messages, { role: "user", content: `u-${step}`, timestamp: nextTs++ }];
+				} else if (action === 7 && messages.length > 0) {
+					// Occasionally inject a duplicate assistant copy either in-place or at tail, then verify & pop if thrown.
+					const assistants = messages.filter((m) => m.role === "assistant");
+					if (assistants.length > 0) {
+						const target = assistants[random(assistants.length)]!;
+						const copy = random(2) === 0 ? target : { ...target };
+						const candidate = [...messages, copy];
+						expect(outcomeOf(() => checker.assert(candidate))).toBe(
+							outcomeOf(() => assertToolPairingInvariant(candidate)),
+						);
+						continue;
+					}
+				} else if (action === 8 && messages.length > 2) {
+					// Compaction / truncation: drop prefix.
+					messages = messages.slice(random(messages.length - 1) + 1);
+				} else if (action === 9 && messages.length > 1) {
+					// Replace a mid-array element with a new object.
+					const idx = random(messages.length);
+					const copy = messages.slice();
+					copy[idx] = assistantWithToolCalls([`replaced-${step}`], nextTs++);
+					messages = copy;
+				} else if (action === 10) {
+					messages = [
+						...messages,
+						{
+							...assistantWithToolCalls([`excluded-${step}`], nextTs++),
+							excludeFromContext: true,
+						} as AgentMessage,
+					];
+				} else {
+					// Multiple tail messages including an intra-tail duplicate.
+					const a = assistantWithToolCalls([`dup-a-${step}`, `dup-b-${step}`], nextTs++);
+					const candidate = [...messages, a, { ...a }];
+					expect(outcomeOf(() => checker.assert(candidate))).toBe(
+						outcomeOf(() => assertToolPairingInvariant(candidate)),
+					);
+					continue;
+				}
+				expect(outcomeOf(() => checker.assert(messages))).toBe(
+					outcomeOf(() => assertToolPairingInvariant(messages)),
+				);
+			}
+		}
+	});
+
+	test("a rejected tail does not corrupt cached prefix state", () => {
+		const checker = new DuplicateToolCallIdCheck();
+		const a1 = assistantWithToolCalls(["call-1"], 10);
+		const a2 = assistantWithToolCalls(["call-2"], 20);
+		checker.assert([a1]);
+
+		// Tail contains two copies of a2: must throw and leave cached prefix [a1] untouched.
+		expect(() => checker.assert([a1, a2, { ...a2 }])).toThrow(/call-2 appears in more than one assistant message/);
+		// Valid extension [a1, a2] must still succeed afterward.
+		expect(() => checker.assert([a1, a2])).not.toThrow();
+		// Duplicate against original prefix a1 must still throw.
+		expect(() => checker.assert([a1, a2, { ...a1 }])).toThrow(/call-1 appears in more than one assistant message/);
+	});
+
+	test("skips inspecting prior prefix messages on append-only growth", () => {
+		const checker = new DuplicateToolCallIdCheck();
+		let prefixPropertyReads = 0;
+		const prefix: AgentMessage[] = [];
+		for (let i = 0; i < 1_500; i++) {
+			const raw: AgentMessage =
+				i % 2 === 0 ? assistantWithToolCalls([`call-${i}`], i + 1) : toolResult(`call-${i - 1}`);
+			prefix.push(
+				new Proxy(raw, {
+					get(target, prop, receiver) {
+						prefixPropertyReads++;
+						return Reflect.get(target, prop, receiver);
+					},
+				}),
+			);
+		}
+		checker.assert(prefix);
+		expect(prefixPropertyReads).toBeGreaterThan(0);
+
+		prefixPropertyReads = 0;
+		const extended = [...prefix, assistantWithToolCalls(["call-new"], 2_000), toolResult("call-new")];
+		checker.assert(extended);
+		expect(prefixPropertyReads).toBe(0);
 	});
 });
