@@ -12,7 +12,7 @@
  * again at the next turn end, so rotated credentials or a store that comes back are picked up.
  */
 
-import { dirname, resolve } from "node:path";
+import { dirname, isAbsolute, resolve } from "node:path";
 import type { AssistantMessage } from "@bastani/atomic-ai/compat";
 import { getAgentDir } from "../config.js";
 import type { AgentSession } from "./agent-session.js";
@@ -1105,7 +1105,7 @@ async function isImageMountedAt(
 ): Promise<boolean> {
 	if (typeof controller.mountedImagePath === "function") {
 		const mounted = await controller.mountedImagePath(folder);
-		if (mounted === undefined) return false;
+		if (mounted === undefined || !isAbsolute(mounted)) return false;
 		const [actual, expected] = await Promise.all([canonicalWorktreePath(mounted), canonicalWorktreePath(imagePath)]);
 		return worktreeIdForMountPoint(actual) === worktreeIdForMountPoint(expected);
 	}

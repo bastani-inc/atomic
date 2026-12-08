@@ -9,6 +9,7 @@ import {
 	linuxLoopDeviceLetGo,
 	remountAfterFailedRelease,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
+import { tempOwnerTag } from "../../packages/coding-agent/src/core/snapshots/markers.ts";
 import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.ts";
 
 /** Encodes Linux major/minor numbers into a 64-bit `dev_t` matching `deviceNumbers`. */
@@ -1005,28 +1006,80 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 		assert.equal(state.mountCalls.length, 0);
 		assert.match(badMntResult.message, /mount point "\/worktrees\/a\/wt" is not a real directory/u);
 
-		// 4c. Non-root account with ambient CAP_SYS_ADMIN (no disk group) hitting EACCES on /dev/loop* while sudo is
-		// available -> falls back cleanly to sudo -n mount -o loop + post-mount verification.
+		// 4c. Ambiguous non-root account with CAP_SYS_ADMIN alone (without CAP_DAC_OVERRIDE) while sudo IS available ->
+		// conservatively selects the FULL sudo -n path up front (including the privileged pre-mount RO check reclaim &
+		// guard, with zero native calls and zero mid-mount fallback!).
 		if (process.getuid?.() !== 0) {
 			setupPrivileged();
 			state.sudoAvailable = true;
+			// Place a mounted stale read-only check folder beside IMAGE_FILE to verify both linuxCheckMountReads
+			// (losetup) and detachReadOnlyCheck (umount) run under sudo -n before mounting!
+			const ownerTag = await tempOwnerTag();
+			const staleName = `.atomic-image-check-999999-${ownerTag}-stale`;
+			const staleCheckDir = `${imgDir}/${staleName}`;
+			state.readdirMap.set(imgDir, [staleName]);
+			state.realpathMap.set(staleCheckDir, staleCheckDir);
+			state.lstatMap.set(staleCheckDir, { isDirectory: true, dev: LOOP_DEV, ino: 555n });
+			state.lstatMap.set(`${staleCheckDir}/mnt`, errnoError("ENOENT", `${staleCheckDir}/mnt`));
+			state.statMap.set(imgDir, { dev: IMAGE_DEV, ino: 10n });
+			state.readQueue.set("/proc/self/mountinfo", [
+				`21 1 8:1 / / rw - ext4 /dev/sda1 rw\n601 21 7:8 / ${staleCheckDir} ro - xfs /dev/loop8 ro\n`,
+				`21 1 8:1 / / rw - ext4 /dev/sda1 rw\n601 21 7:8 / ${staleCheckDir} ro - xfs /dev/loop8 ro\n`,
+				`21 1 8:1 / / rw - ext4 /dev/sda1 rw\n601 21 7:8 / ${staleCheckDir} ro - xfs /dev/loop8 ro\n`,
+				"21 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+				"21 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+				`21 1 8:1 / / rw - ext4 /dev/sda1 rw\n500 21 7:3 / ${mnt} rw - xfs /dev/loop3 rw\n`,
+			]);
+			state.lstatQueue.set(staleCheckDir, [
+				{ isDirectory: true, dev: LOOP_DEV, ino: 555n },
+				{ isDirectory: true, dev: IMAGE_DEV, ino: 555n },
+				{ isDirectory: true, dev: IMAGE_DEV, ino: 555n },
+				{ isDirectory: true, dev: IMAGE_DEV, ino: 555n },
+			]);
+			state.losetupQueue = [
+				{ exitCode: 0, stdout: "9:0 1001 1\n" },
+				{ exitCode: 0, stdout: "" },
+				{ exitCode: 0, stdout: "9:0 1001 0 0 0\n" },
+			];
+			const sudoPathOk = await remountAfterFailedRelease(controller, context, origErr, {
+				expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
+			});
+			assert.equal(sudoPathOk.message, origErr.message);
+			assert.equal(
+				state.nativeMountCalls.length,
+				0,
+				"ambiguous non-root CAP_SYS_ADMIN with sudo selects full sudo path",
+			);
+			assert.equal(state.mountCalls.length, 1);
+			assert.equal(state.mountCalls[0]?.[0], "/usr/bin/sudo", "mount runs under sudo -n");
+			assert.equal(state.losetupCalls[0]?.[0], "/usr/bin/sudo", "stale RO check losetup runs under sudo -n");
+			assert.equal(state.losetupCalls[1]?.[0], "/usr/bin/sudo", "pre-mount RO loop guard runs under sudo -n");
+			assert.equal(state.umountCalls.length, 1, "stale RO check detached before mount");
+			assert.equal(state.umountCalls[0]?.[0], "/usr/bin/sudo", "stale RO check umount runs under sudo -n");
+
+			// 4d. Hard native scan EACCES (with fallbackEligible: false) on the direct path (no sudo, or CAP_DAC_OVERRIDE)
+			// stays strictly fail-closed and NEVER retries via pathname mount!
+			setupPrivileged();
+			state.sudoAvailable = true;
+			// Effective CAP_SYS_ADMIN | CAP_DAC_OVERRIDE -> direct native path chosen up front.
+			state.readDefault.set("/proc/self/status", "CapEff:\t0000000000200002\nCapBnd:\t0000000000200002\n");
 			state.nativeMountResult = {
 				mounted: false,
 				code: "EACCES",
 				stage: "scan",
-				message: "cannot open /dev/loop0 to inspect loop devices: Permission denied",
+				message: "cannot read /sys/block/loop9/loop/backing_file: Permission denied",
 				fallbackEligible: false,
 			};
-			state.losetupQueue = [
-				{ exitCode: 0, stdout: "" },
-				{ exitCode: 0, stdout: "9:0 1001 0 0 0\n" },
-			];
-			const eaccesSudoOk = await remountAfterFailedRelease(controller, context, origErr, {
+			const hardScanErr = await remountAfterFailedRelease(controller, context, origErr, {
 				expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
 			});
-			assert.equal(eaccesSudoOk.message, origErr.message);
-			assert.equal(state.mountCalls.length, 1);
-			assert.equal(state.mountCalls[0]?.[0], "/usr/bin/sudo", "non-root EACCES with sudo falls back via sudo");
+			assert.equal(state.nativeMountCalls.length, 1);
+			assert.equal(
+				state.mountCalls.length,
+				0,
+				"hard scan refusal (fallbackEligible: false) must NEVER fall back to mount -o loop",
+			);
+			assert.match(hardScanErr.message, /cannot read \/sys\/block\/loop9\/loop\/backing_file/u);
 		}
 
 		// 5. Privileged fallback eligible (no /dev/loop-control & no usable visible node -> ENODEV) ->
@@ -1070,5 +1123,54 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 		assert.equal(missingExportOk.message, origErr.message);
 		assert.equal(state.mountCalls.length, 1);
 		assert.equal(state.mountCalls[0]?.[0], "/usr/bin/mount");
+	});
+
+	test("mountedImagePath resolves native /proc/self/fd/<N> mounts from kernel major:minor, respects live mnt_id stack order, and never exposes proc fd paths or covered rows", async () => {
+		const controller = createDefaultMountController("linux");
+		const mnt = "/worktrees/a/wt";
+		state.realpathMap.set(mnt, mnt);
+		state.realpathMap.set(IMAGE_FILE, IMAGE_FILE);
+		state.realpathMap.set("/sys/dev/block/7:3", "/sys/devices/virtual/block/loop3");
+
+		// 1. Native fd-pinned mount (`/proc/self/fd/25`, device 7:3) with reversed stacked rows (live mnt_id 400
+		//    appears BEFORE lower row 500) -> resolves exact image path via kernel 7:3 sysfs, never returning /proc/self/fd/25.
+		state.readDefault.set(
+			"/proc/self/mountinfo",
+			[
+				"21 1 8:1 / / rw - ext4 /dev/sda1 rw",
+				`400 500 7:3 / ${mnt} rw,nosuid,nodev,noatime - xfs /proc/self/fd/25 rw,nouuid`,
+				`500 21 7:9 / ${mnt} rw - xfs /dev/loop9 rw`,
+			].join("\n"),
+		);
+		state.openMap.set(mnt, { fd: 88, isDirectory: true, dev: LOOP_DEV, ino: 128n });
+		state.readDefault.set("/proc/self/fdinfo/88", "pos:\t0\nflags:\t02004000\nmnt_id:\t400\n");
+		state.readDefault.set("/sys/dev/block/7:3/loop/backing_file", `${IMAGE_FILE}\n`);
+		assert.equal(await controller.mountedImagePath!(mnt), IMAGE_FILE);
+
+		// 2. Native `/proc/self/fd/25` mount whose sysfs backing file is unreadable -> returns non-path sentinel
+		//    `loop-device:7:3` (distinguishes mounted-but-unidentifiable from unmounted `undefined`, never returns /proc/self/fd/25).
+		state.readDefault.set(
+			"/sys/dev/block/7:3/loop/backing_file",
+			errnoError("ENOENT", "/sys/dev/block/7:3/loop/backing_file"),
+		);
+		state.readDefault.set(
+			"/sys/block/loop3/loop/backing_file",
+			errnoError("ENOENT", "/sys/block/loop3/loop/backing_file"),
+		);
+		assert.equal(await controller.mountedImagePath!(mnt), "loop-device:7:3");
+		assert.equal(await controller.isMounted!(mnt), true);
+
+		// 3. Mismatched live mnt_id (999 not matching any row at mnt) -> must NOT fall back to a covered target-path row!
+		state.readDefault.set("/proc/self/fdinfo/88", "pos:\t0\nflags:\t02004000\nmnt_id:\t999\n");
+		assert.equal(await controller.mountedImagePath!(mnt), "mounted-device:unknown");
+
+		// 4. Unreadable live fdinfo -> must NOT fall back to a covered target-path row!
+		state.readDefault.set("/proc/self/fdinfo/88", errnoError("EACCES", "/proc/self/fdinfo/88"));
+		assert.equal(await controller.mountedImagePath!(mnt), "mounted-device:unknown");
+
+		// 5. Confirmed absent mount (no row matches mnt) -> returns undefined.
+		state.readDefault.set("/proc/self/mountinfo", "21 1 8:1 / / rw - ext4 /dev/sda1 rw\n");
+		assert.equal(await controller.mountedImagePath!(mnt), undefined);
+		assert.equal(await controller.isMounted!(mnt), false);
 	});
 });

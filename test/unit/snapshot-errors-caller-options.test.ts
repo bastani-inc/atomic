@@ -185,6 +185,14 @@ describe("snapshot errors name the options of the surface that called", () => {
 			await refusal(() => rollbackSnapshotInternal({ ...asked, generation: 1, surface: "rpc" })),
 			`${busy}.`,
 		);
+
+		// A non-path sentinel (e.g. a native mount whose backing file could not be identified) is refused as
+		// chain-conflict without attempting to canonicalize it as a filesystem path.
+		const unknownController = { ...env.mock.controller, mountedImagePath: async () => "loop-device:7:3" };
+		const unknownRefusal = await refusal(() =>
+			restoreSnapshot({ ...asked, snapshots: { ...env.snapshots, mountController: unknownController } }),
+		);
+		assert.match(unknownRefusal, /backing image could not be identified \("loop-device:7:3"\)/u);
 	});
 
 	test("an RPC fork whose restore refuses names RPC's options, not the SDK's", async () => {

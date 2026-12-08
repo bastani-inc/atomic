@@ -1078,10 +1078,12 @@ mod linux {
 		fn loop_set_status64(&mut self, info: &LoopInfo64) -> io::Result<()>;
 		fn loop_clr_fd(&mut self) -> io::Result<()>;
 		fn loop_get_status64(&mut self) -> io::Result<LoopInfo64>;
+		fn is_sysfs_unbound(&mut self) -> bool;
 	}
 
 	struct KernelLoopOps<'a> {
 		lfd: &'a OwnedFd,
+		loop_name: &'a str,
 	}
 
 	impl LoopConfigureOps for KernelLoopOps<'_> {
@@ -1143,6 +1145,10 @@ mod linux {
 
 		fn loop_get_status64(&mut self) -> io::Result<LoopInfo64> {
 			ioctl_get_status64(self.lfd)
+		}
+
+		fn is_sysfs_unbound(&mut self) -> bool {
+			is_sysfs_loop_unbound(self.loop_name)
 		}
 	}
 
@@ -1216,13 +1222,25 @@ mod linux {
 				let clr_res = ops.loop_clr_fd();
 				let confirmed_clear = match &clr_res {
 					Ok(()) => match ops.loop_get_status64() {
-						Err(st_err) if st_err.raw_os_error() == Some(libc::ENXIO) => Ok(()),
+						Err(st_err) if st_err.raw_os_error() == Some(libc::ENXIO) => {
+							if ops.is_sysfs_unbound() {
+								Ok(())
+							} else {
+								Err("LOOP_CLR_FD was requested and LOOP_GET_STATUS64 returned ENXIO, but sysfs still reports active state so release is not yet confirmed".to_string())
+							}
+						},
 						Ok(st_info)
-							if !loop_info_matches_backing(&st_info, expected_dev, expected_ino) =>
+							if st_info.lo_inode != 0
+								&& (libc::major(st_info.lo_device as libc::dev_t) != 0
+									|| libc::minor(st_info.lo_device as libc::dev_t) != 0)
+								&& !loop_info_matches_backing(&st_info, expected_dev, expected_ino) =>
 						{
 							Ok(())
 						},
-						Ok(_) => Err("loop device still reports this backing file".to_string()),
+						Ok(_) => Err(
+							"loop device still reports this backing file or an unverified zeroed status"
+								.to_string(),
+						),
 						Err(st_err) => {
 							Err(format!("could not verify release via LOOP_GET_STATUS64: {st_err}"))
 						},
@@ -1249,12 +1267,13 @@ mod linux {
 		lfd: OwnedFd,
 		img_fd: &OwnedFd,
 		image_path: &str,
+		loop_name: &str,
 		loop_dev_path: &str,
 		expected_dev: u64,
 		expected_ino: u64,
 	) -> ConfigureAttempt {
 		let outcome = {
-			let mut ops = KernelLoopOps { lfd: &lfd };
+			let mut ops = KernelLoopOps { lfd: &lfd, loop_name };
 			configure_loop_with_ops(
 				&mut ops,
 				img_fd.as_raw_fd(),
@@ -1420,11 +1439,13 @@ mod linux {
 							return fail("loop_control", code, msg, None, false);
 						},
 					};
-					let candidate_path = format!("/dev/loop{loop_num}");
+					let candidate_name = format!("loop{loop_num}");
+					let candidate_path = format!("/dev/{candidate_name}");
 					match configure_loop_from_fd(
 						lfd,
 						&img_fd,
 						image_path,
+						&candidate_name,
 						&candidate_path,
 						expected_dev,
 						expected_ino,
@@ -1899,6 +1920,7 @@ mod linux {
 				set_status_err: Option<i32>,
 				clr_fd_err: Option<i32>,
 				post_clr_status: Result<LoopInfo64, i32>,
+				sysfs_unbound: bool,
 				cleared: usize,
 				configured_flags: Option<u32>,
 				set_status_flags: Option<u32>,
@@ -1937,6 +1959,9 @@ mod linux {
 						Err(e) => Err(io::Error::from_raw_os_error(e)),
 					}
 				}
+				fn is_sysfs_unbound(&mut self) -> bool {
+					self.sysfs_unbound
+				}
 			}
 
 			// 1. Modern kernel: LOOP_CONFIGURE succeeds with LO_FLAGS_AUTOCLEAR.
@@ -1946,6 +1971,7 @@ mod linux {
 				set_status_err: None,
 				clr_fd_err: None,
 				post_clr_status: Err(libc::ENXIO),
+				sysfs_unbound: true,
 				cleared: 0,
 				configured_flags: None,
 				set_status_flags: None,
@@ -1972,6 +1998,7 @@ mod linux {
 				set_status_err: None,
 				clr_fd_err: None,
 				post_clr_status: Err(libc::ENXIO),
+				sysfs_unbound: true,
 				cleared: 0,
 				configured_flags: None,
 				set_status_flags: None,
@@ -1990,13 +2017,14 @@ mod linux {
 			assert_eq!(old_ok.set_status_flags, Some(LO_FLAGS_AUTOCLEAR));
 			assert_eq!(old_ok.cleared, 0);
 
-			// 3. Kernel <5.8 where LOOP_SET_STATUS64 fails AND LOOP_CLR_FD + LOOP_GET_STATUS64 confirm clear.
+			// 3. Kernel <5.8 where LOOP_SET_STATUS64 fails AND LOOP_CLR_FD + ENXIO + sysfs confirm clear.
 			let mut old_fail_cleared = FakeOps {
 				configure_err: Some(libc::EINVAL),
 				set_fd_err: None,
 				set_status_err: Some(libc::EIO),
 				clr_fd_err: None,
 				post_clr_status: Err(libc::ENXIO),
+				sysfs_unbound: true,
 				cleared: 0,
 				configured_flags: None,
 				set_status_flags: None,
@@ -2016,6 +2044,39 @@ mod linux {
 			}
 			assert_eq!(old_fail_cleared.cleared, 1);
 
+			// 3b. Kernel <5.8 where LOOP_CLR_FD returns Ok and LOOP_GET_STATUS64 returns ENXIO, but sysfs
+			// still shows active state (mid-rundown) -> MUST NOT claim "(loop cleared)" on ENXIO alone!
+			let mut old_fail_enxio_active = FakeOps {
+				configure_err: Some(libc::EINVAL),
+				set_fd_err: None,
+				set_status_err: Some(libc::EIO),
+				clr_fd_err: None,
+				post_clr_status: Err(libc::ENXIO),
+				sysfs_unbound: false,
+				cleared: 0,
+				configured_flags: None,
+				set_status_flags: None,
+			};
+			match configure_loop_with_ops(
+				&mut old_fail_enxio_active,
+				9,
+				"/worktrees/a/worktree.img",
+				"/dev/loop4",
+				dev,
+				ino,
+			) {
+				ConfigureOutcome::Hard("EIO", msg) => {
+					assert!(
+						!msg.contains("(loop cleared)"),
+						"must not claim cleared on ENXIO alone: {msg}"
+					);
+					assert!(msg.contains("/dev/loop4"));
+					assert!(msg.contains("not yet confirmed"));
+				},
+				other => panic!("unexpected outcome: {other:?}"),
+			}
+			assert_eq!(old_fail_enxio_active.cleared, 1);
+
 			// 4. Kernel <5.8 where LOOP_SET_STATUS64 fails AND LOOP_CLR_FD fails (EBUSY) ->
 			// MUST NOT claim "(loop cleared)"; must name /dev/loop4 and say may still be attached!
 			let mut old_fail_unclear = FakeOps {
@@ -2024,6 +2085,7 @@ mod linux {
 				set_status_err: Some(libc::EIO),
 				clr_fd_err: Some(libc::EBUSY),
 				post_clr_status: Err(libc::ENXIO),
+				sysfs_unbound: false,
 				cleared: 0,
 				configured_flags: None,
 				set_status_flags: None,
@@ -2057,6 +2119,7 @@ mod linux {
 					lo_inode: ino,
 					..LoopInfo64::default()
 				}),
+				sysfs_unbound: false,
 				cleared: 0,
 				configured_flags: None,
 				set_status_flags: None,
@@ -2077,6 +2140,35 @@ mod linux {
 				other => panic!("unexpected outcome: {other:?}"),
 			}
 
+			// 5b. Kernel <5.8 where LOOP_CLR_FD returned Ok, but LOOP_GET_STATUS64 returned zeroed/malformed
+			// status (lo_device=0, lo_inode=0) -> MUST NOT accept as rebound or claim "(loop cleared)"!
+			let mut old_fail_zero_status = FakeOps {
+				configure_err: Some(libc::EINVAL),
+				set_fd_err: None,
+				set_status_err: Some(libc::EIO),
+				clr_fd_err: None,
+				post_clr_status: Ok(LoopInfo64::default()),
+				sysfs_unbound: false,
+				cleared: 0,
+				configured_flags: None,
+				set_status_flags: None,
+			};
+			match configure_loop_with_ops(
+				&mut old_fail_zero_status,
+				9,
+				"/worktrees/a/worktree.img",
+				"/dev/loop4",
+				dev,
+				ino,
+			) {
+				ConfigureOutcome::Hard("EIO", msg) => {
+					assert!(!msg.contains("(loop cleared)"), "must not accept zeroed status: {msg}");
+					assert!(msg.contains("/dev/loop4"));
+					assert!(msg.contains("may still be attached"));
+				},
+				other => panic!("unexpected outcome: {other:?}"),
+			}
+
 			// 6. LOOP_SET_FD returns EBUSY -> retries loop allocation without calling LOOP_CLR_FD.
 			let mut old_busy = FakeOps {
 				configure_err: Some(libc::ENOTTY),
@@ -2084,6 +2176,7 @@ mod linux {
 				set_status_err: None,
 				clr_fd_err: None,
 				post_clr_status: Err(libc::ENXIO),
+				sysfs_unbound: true,
 				cleared: 0,
 				configured_flags: None,
 				set_status_flags: None,
@@ -2108,6 +2201,7 @@ mod linux {
 				set_status_err: None,
 				clr_fd_err: None,
 				post_clr_status: Err(libc::ENXIO),
+				sysfs_unbound: true,
 				cleared: 0,
 				configured_flags: None,
 				set_status_flags: None,

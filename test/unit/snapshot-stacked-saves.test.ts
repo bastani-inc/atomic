@@ -52,6 +52,7 @@ import {
 	saveSnapshotInternal,
 } from "../../packages/coding-agent/src/core/snapshots/capture.js";
 import {
+	createDefaultMountController,
 	linuxLoopDeviceLetGo,
 	verifyMountedLinuxLoopIdentity,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
@@ -988,8 +989,39 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 			assert.equal(readFileSync(join(wt, "keep.txt"), "utf8"), "keep-on-remount\n");
 			writeFileSync(join(wt, "after-remount.txt"), "writable\n");
 			assert.equal((await t.store.getHead("release-late-happy"))?.head.snapshotId, first.snapshotId);
-			// Verify autoclear is armed on the recovered mount: a follow-up release save must detach cleanly and succeed.
+			// Verify controller.mountedImagePath resolves the recovered mount (even when mounted via /proc/self/fd/<lfd>)
+			// back to the real worktree image, and restoreSnapshot never mistakes it for an unrelated image (chain-conflict).
+			const stateDir = await t.a.stateDir(wt);
+			const marker = await readChainMarker(stateDir);
+			assert.ok(marker?.imagePath !== undefined, "chain marker records image path");
+			const builtIn = createDefaultMountController("linux");
+			assert.equal(
+				await builtIn.mountedImagePath!(wt),
+				realpathSync(marker.imagePath),
+				"mountedImagePath resolves recovered mount back to the real worktree image",
+			);
+			await assert.rejects(
+				restoreSnapshot({ cwd: wt, chain: "release-late-happy", ...t.a.common }),
+				(err: unknown) =>
+					isSnapshotError(err) &&
+					/already holds generation 1 of chain "release-late-happy", and it has unsaved changes/u.test(
+						err.message,
+					) &&
+					!/\/proc\/self\/fd\//u.test(err.message),
+				"restoreSnapshot on a recovered worktree must recognize the same image (never blaming /proc/self/fd)",
+			);
+			// Save while keeping the recovered mount active, then verify restoreSnapshot treats the natively
+			// recovered mount as "current" (exercising restore.ts's same-head mountedImagePath check).
 			failUpload = false;
+			const mountedSave = await t.a.save(wt, "release-late-happy");
+			assert.equal(mountedSave.saved, true);
+			const currentRestore = await restoreSnapshot({ cwd: wt, chain: "release-late-happy", ...t.a.common });
+			assert.equal(
+				currentRestore.status,
+				"current",
+				`restoreSnapshot on a clean natively recovered mount must return current: ${JSON.stringify(currentRestore)}`,
+			);
+			// Verify autoclear is armed on the recovered mount: a follow-up release save must detach cleanly and succeed.
 			const followUp = await t.a.save(wt, "release-late-happy", "release");
 			assert.equal(followUp.saved, true);
 			const afterFollowUp = readFileSync("/proc/self/mountinfo", "utf8");

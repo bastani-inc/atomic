@@ -2114,6 +2114,7 @@ export interface LinuxMountFacts {
 	readonly capBnd?: bigint;
 }
 
+const CAP_DAC_OVERRIDE = 1n << 1n;
 const CAP_SYS_ADMIN = 1n << 21n;
 
 /** How to let a container mount disk images, as Docker, Podman and dev containers take it. */
@@ -2498,7 +2499,7 @@ async function getLinuxMountedBackingImage(mountPoint: string): Promise<string |
 	}
 	try {
 		const mountInfo = await readFile("/proc/self/mountinfo", "utf8");
-		let matchedSource: string | undefined;
+		const rows: Array<{ readonly id: string; readonly device: string; readonly source: string }> = [];
 		for (const line of mountInfo.split("\n")) {
 			if (!line) continue;
 			const sep = line.indexOf(" - ");
@@ -2507,22 +2508,59 @@ async function getLinuxMountedBackingImage(mountPoint: string): Promise<string |
 			const mp = left[4] === undefined ? undefined : mountInfoPath(left[4]);
 			if (mp !== target) continue;
 			const right = line.slice(sep + 3).split(" ");
-			matchedSource = right[1];
+			rows.push({ id: left[0] ?? "", device: left[2] ?? "", source: right[1] ?? "" });
 		}
-		if (!matchedSource) return undefined;
-		const loopMatch = matchedSource.match(/^\/dev\/(loop\d+)$/u);
-		if (loopMatch) {
-			const backingRaw = await readFile(`/sys/block/${loopMatch[1]}/loop/backing_file`, "utf8").catch(
+		if (rows.length === 0) return undefined;
+
+		// Identify the live topmost mount strictly by kernel `mnt_id` from `/proc/self/fdinfo/<fd>`.
+		// Never fall back to an arbitrary target-path row on unreadable or mismatched `mnt_id`, because
+		// a row at `target` may describe a covered mount; report mounted-but-unknown instead.
+		let liveMntId: string | undefined;
+		const liveDir = await open(
+			mountPoint,
+			fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+		).catch(() => undefined);
+		if (liveDir !== undefined) {
+			try {
+				liveMntId = await readMountIdOfFd(liveDir.fd);
+			} finally {
+				await liveDir.close().catch(() => {});
+			}
+		}
+		if (liveMntId === undefined) return "mounted-device:unknown";
+		const matched = rows.find((row) => row.id === liveMntId);
+		if (matched === undefined || matched.source === "") return "mounted-device:unknown";
+
+		// Treat the matched row's kernel `major:minor` as authoritative for loop devices (even when `source`
+		// is `/proc/self/fd/<N>` from a native fd-pinned mount or spells `/dev/loopN`).
+		if (/^7:\d+$/u.test(matched.device)) {
+			let backingRaw = await readFile(`/sys/dev/block/${matched.device}/loop/backing_file`, "utf8").catch(
 				() => undefined,
 			);
+			if (!backingRaw) {
+				const devReal = await realpath(`/sys/dev/block/${matched.device}`).catch(() => undefined);
+				const loopName = devReal ? basename(devReal) : undefined;
+				if (loopName && /^loop\d+$/u.test(loopName)) {
+					backingRaw = await readFile(`/sys/block/${loopName}/loop/backing_file`, "utf8").catch(() => undefined);
+				}
+			}
 			if (backingRaw) {
 				const backing = backingRaw.trim();
 				if (backing.length > 0) {
 					return await realpath(backing).catch(() => resolve(backing));
 				}
 			}
+			// Never return a process-relative `/proc/self/fd/...` string as an image path; distinguish
+			// mounted-but-unidentifiable backing from unmounted (`undefined`) via a non-path sentinel.
+			if (matched.source.startsWith("/proc/")) {
+				return `loop-device:${matched.device}`;
+			}
+			return matched.source;
 		}
-		return matchedSource;
+		if (matched.source.startsWith("/proc/")) {
+			return `mounted-device:${matched.device || "unknown"}`;
+		}
+		return matched.source;
 	} catch {
 		return undefined;
 	}
@@ -3870,9 +3908,20 @@ export async function syncLinuxWorktree(context: SnapshotMountContext, target = 
  * retrying while the host disk is full can leave damaged directory blocks behind. Best effort: kernels without
  * the setting keep their default.
  */
+/**
+ * Whether this process should run Linux loop inspection and native recovery mounts directly without `sudo`.
+ * Uses direct mode when effective `CAP_SYS_ADMIN` is held by uid 0, with effective `CAP_DAC_OVERRIDE`, or when
+ * `sudo -n` is unavailable (for example a non-root container granted `CAP_SYS_ADMIN`). For an ambiguous non-root
+ * account holding `CAP_SYS_ADMIN` without `CAP_DAC_OVERRIDE` while `sudo -n` is available, prefers the full
+ * `sudo -n` path (including the privileged pre-mount read-only guard) with no mid-mount fallback.
+ */
 async function hasEffectiveLinuxSysAdmin(): Promise<boolean> {
 	const capEff = await readLinuxCapability("CapEff");
-	return capEff !== undefined && (capEff & CAP_SYS_ADMIN) !== 0n;
+	if (capEff === undefined || (capEff & CAP_SYS_ADMIN) === 0n) return false;
+	if ((typeof process.getuid === "function" && process.getuid() === 0) || (capEff & CAP_DAC_OVERRIDE) !== 0n) {
+		return true;
+	}
+	return (await linuxNeedsPrivilegePrefix()) === null;
 }
 
 async function stopXfsOnFullDisk(
@@ -6330,25 +6379,6 @@ async function mountLinuxVerifiedRecovery(
 						message: `The mount point "${mountPoint}" is not a real directory (${detail}), so Atomic left the worktree detached`,
 						retryable: false,
 					});
-				}
-				// Non-root account with ambient CAP_SYS_ADMIN (without CAP_DAC_OVERRIDE/disk group) hitting EACCES on
-				// `/dev/loop*` or `/dev/loop-control` while `sudo -n` is available falls back to the unprivileged sudo
-				// path (never running Node or native code as root).
-				if (
-					(outcome.stage === "scan" || outcome.stage === "loop_control") &&
-					(outcome.code === "EACCES" || outcome.code === "EPERM") &&
-					typeof process.getuid === "function" &&
-					process.getuid() !== 0 &&
-					(await linuxNeedsPrivilegePrefix()) !== null
-				) {
-					await runLinuxPrivileged(
-						"mount",
-						["-w", "-o", "loop,nouuid,nosuid,nodev,noatime", imagePath, mountPoint],
-						`mount "${imagePath}" at "${mountPoint}"`,
-						signal,
-					);
-					await verifyOrRollbackMountedLinuxLoop(imagePath, mountPoint, expectedIdentity, signal);
-					return undefined;
 				}
 				if (outcome.stage === "loop_control" && outcome.code === "EBUSY") {
 					const refusal = await containerLoopMountRefusal(`mount: failed to setup loop device: ${detail}`);
