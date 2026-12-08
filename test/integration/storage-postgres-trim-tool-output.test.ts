@@ -1069,45 +1069,63 @@ describe.skipIf(postgresSkipReason !== undefined)("atomic storage cleanup --trim
 		});
 	});
 
-	test("an admission's check waits for a trim batch in flight and then reads the revision that batch wrote", async () => {
-		await withPostgresDatabase(async (scope) => {
-			const store = await SqlSessionStore.open(await scope.open());
-			await saveSession(store, "racing-admission");
-			const marker = sessionOpenProcessMarker();
-			await store.openMarkers.put("racing-admission", marker);
-			const info = sqlSessionStoreOpenInfo(store)!;
-			const before = (await info.readAdmission!("racing-admission", marker.token)).revision;
-
-			// A trim batch holds the session's open lock exclusively and has changed the revision, not yet committed.
-			const trim = rawClient(scope);
-			await trim.connect();
-			let committed = false;
-			try {
-				await trim.query("BEGIN");
-				await trim.query(`SET LOCAL search_path TO "${STORE_SCHEMA}"`);
-				await trim.query(`SELECT pg_catalog.pg_advisory_xact_lock(${openLockKey("racing-admission")})`);
-				await trim.query("UPDATE session_sessions SET revision = 'trimmed-in-flight' WHERE id = $1", [
-					"racing-admission",
-				]);
-				const checking = info.readAdmission!("racing-admission", marker.token);
-				assert.equal(await settlesWithin(checking, STILL_WAITING_MS), false, "the check waits for the trim batch");
-				await trim.query("COMMIT");
-				committed = true;
-				const checked = await checking;
-				assert.notEqual(checked.revision, before);
-				assert.equal(
-					checked.revision,
-					"trimmed-in-flight",
-					"the check reads the revision the trim batch committed",
+	for (const isolation of ["read committed", "repeatable read"]) {
+		test(`an admission's check waits for a trim batch in flight and then reads its revision (default ${isolation})`, async () => {
+			await withPostgresDatabase(async (scope) => {
+				const setupDb = await scope.open();
+				const setup = await SqlSessionStore.open(setupDb);
+				await saveSession(setup, "racing-admission");
+				await setup.close();
+				await setupDb.close();
+				// A database whose transactions default to another isolation level, for connections opened from now on: the
+				// check sets its own.
+				await scope.admin.exec(`ALTER DATABASE ${scope.name} SET default_transaction_isolation = '${isolation}'`);
+				const database = await scope.open();
+				const shown = await database.get<{ default_transaction_isolation: string }>(
+					"SHOW default_transaction_isolation",
 				);
-				assert.ok(checked.markAgeMs !== undefined && checked.markAgeMs >= 0);
-			} finally {
-				if (!committed) await trim.query("ROLLBACK").catch(() => {});
-				await trim.end();
-				await store.close();
-			}
+				assert.equal(shown?.default_transaction_isolation, isolation);
+				const store = await SqlSessionStore.open(database);
+				const marker = sessionOpenProcessMarker();
+				await store.openMarkers.put("racing-admission", marker);
+				const info = sqlSessionStoreOpenInfo(store)!;
+				const before = (await info.readAdmission!("racing-admission", marker.token)).revision;
+
+				// A trim batch holds the session's open lock exclusively and has changed the revision, not yet committed.
+				const trim = rawClient(scope);
+				await trim.connect();
+				let committed = false;
+				try {
+					await trim.query("BEGIN");
+					await trim.query(`SET LOCAL search_path TO "${STORE_SCHEMA}"`);
+					await trim.query(`SELECT pg_catalog.pg_advisory_xact_lock(${openLockKey("racing-admission")})`);
+					await trim.query("UPDATE session_sessions SET revision = 'trimmed-in-flight' WHERE id = $1", [
+						"racing-admission",
+					]);
+					const checking = info.readAdmission!("racing-admission", marker.token);
+					assert.equal(
+						await settlesWithin(checking, STILL_WAITING_MS),
+						false,
+						"the check waits for the trim batch",
+					);
+					await trim.query("COMMIT");
+					committed = true;
+					const checked = await checking;
+					assert.notEqual(checked.revision, before);
+					assert.equal(
+						checked.revision,
+						"trimmed-in-flight",
+						"the check reads the revision the trim batch committed",
+					);
+					assert.ok(checked.markAgeMs !== undefined && checked.markAgeMs >= 0);
+				} finally {
+					if (!committed) await trim.query("ROLLBACK").catch(() => {});
+					await trim.end();
+					await store.close();
+				}
+			});
 		});
-	});
+	}
 
 	test("database trigger fences compatible older clients writing session_open directly without an explicit lock", async () => {
 		await withPostgresDatabase(async (scope) => {

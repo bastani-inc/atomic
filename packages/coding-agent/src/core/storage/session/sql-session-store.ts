@@ -1639,15 +1639,18 @@ export class SqlSessionStore implements SessionStore {
 				let row: AdmissionRow | undefined;
 				if (dialect.name === "postgres") {
 					// The session's open lock first, shared, as a put takes it: a trim batch holds it exclusively until it
-					// commits. The read is a second statement, so in READ COMMITTED its snapshot comes after the lock and sees
-					// that batch's trim. Both go with the transaction's begin and commit in one request.
+					// commits. The read is a later statement, and the transaction is READ COMMITTED whatever the database's
+					// default, so its snapshot comes after the lock and sees that batch's trim. All of it goes with the
+					// transaction's begin and commit in one request.
 					const domain = sessionOpenLockDomain(presence.open, sessionId);
+					const isolation: SqliteStatement = { sql: "SET TRANSACTION ISOLATION LEVEL READ COMMITTED", params: [] };
 					const lock: SqliteStatement = {
 						sql: `SELECT pg_catalog.pg_advisory_xact_lock_shared(${POSTGRES_SCOPED_LOCK_KEY_SQL}) IS NULL AS locked`,
 						params: [domain],
 					};
 					row = await database.transaction(
 						async (tx) => {
+							await tx.run(isolation.sql);
 							await tx.get(lock.sql, ...lock.params);
 							return tx.get<AdmissionRow>(read.sql, ...read.params);
 						},
@@ -1658,7 +1661,7 @@ export class SqlSessionStore implements SessionStore {
 								audit: fencedPath("session-open-marker"),
 								queueDomain: `${domain}:${token}`,
 							},
-							leading: [lock, read],
+							leading: [isolation, lock, read],
 							leadingOnly: true,
 						},
 					);
