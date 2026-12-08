@@ -200,7 +200,9 @@ The following table summarizes every standalone snapshot function exported from 
 #### Save behavior (`full` and `force`)
 
 - **Detaching and `force`:** A manual save where the image folder lacks quick reflink copies (such as ext4) detaches, saves, and remounts. On busy Windows (without VSS) or non-APFS macOS volumes, `force: true` detaches anyway. Open handles break, and writes fail. Copy-based saves (APFS clones, Windows shadow copies) stay mounted. A release save (`reason: "release"` without `keepMounted: true`) still detaches afterward if mounted, and `force` applies to that detach (`force` has no effect on Linux).
-- **`full: true`:** Stores all changes since the base as one diff, and does not stack a layer. It resets the layer stack, also if nothing changed since the last save. As a result, `cleanup` can drop older generations that hold deleted data. See [How saves stack](/worktree-snapshots#how-saves-stack). It erases nothing itself. Deleted blocks stay until the file system trims free space. Other kept generations and chains keep their copies.
+- **`full: true`:** Stores all changes since the base as one diff, and does not stack a layer. It resets the layer stack, also if nothing changed since the last save. As a result, `cleanup` can drop older generations that hold deleted data. See [How saves stack](/worktree-snapshots#how-saves-stack).
+
+  It erases nothing itself. Deleted blocks stay until the file system trims free space. Other kept generations and chains keep their copies.
 
 #### Chain removal (`removeSnapshotChain`)
 
@@ -270,7 +272,12 @@ File timestamps never authorize an overwrite or delete of an image without `forc
   - After a save, this is the idle checkpoint copy.
   - After a wake on a reflink file system, this is the verified pre-mount parent clone. Atomic skips a full file walk. Under a limited freeze, it verifies unchanged state: only `sb_fdblocks`, `sb_crc`, `sb_lsn`, and the internal log of XFS differ.
 - **Atomic's own mount on Linux (outcomes):**
-  - When the image is unchanged, the replace continues without `--force`. Atomic checks again before it unmounts. After it unmounts, it verifies three conditions. No loop device holds the image. The XFS journal is clean. No blocks changed outside the superblock fields and the internal log. Atomic checks an already-detached image again directly against the idle checkpoint, with zero differing blocks.
+  - When the image is unchanged, the replace continues without `--force`. Atomic checks again before it unmounts. After it unmounts, it verifies three conditions:
+    - No loop device holds the image.
+    - The XFS journal is clean.
+    - No blocks changed outside the superblock fields and the internal log.
+
+    Atomic checks an already-detached image again directly against the idle checkpoint, with zero differing blocks.
   - Differing blocks outside those fields refuse as dirty. Causes are user writes, dirty-log recovery, or open-unlinked inode cleanup.
   - A missing verified checkpoint reference refuses with `chain-conflict`, and names save, fork, and `--force`. Causes are a non-reflink file system or a missing binding.
   - If a rollback's head compare-and-swap fails after mounting, both images and `restore.json` stay on disk and are named in the error.
@@ -280,7 +287,7 @@ File timestamps never authorize an overwrite or delete of an image without `forc
   - Detached images compare `imageDigest`. Atomic records it when restore places an image before mount, and when a save detaches to diff. It never records it on mounted checkpoint diffs. Recovery also checks installed file identity.
   - Without a listing or digest, an explicit restore or rollback refuses with `chain-conflict`. It first remounts a detached worktree, so that `save` or `fork --new-chain` can keep it. Recovery keeps both images. Automatic session open keeps the worktree unchanged.
 - **A worktree in a mount helper's slot:** Atomic keeps no file record, and the helper can copy files. For this reason, an explicit restore or rollback into a slot that this machine initialized refuses with `chain-conflict` before it calls the helper. This is also true after an interrupted first restore. Session open keeps it (`why: "kept"`). With `--force`, interrupted-restore recovery deletes the placed replacement only when `image-digest` and installed file identity both match. If not, it keeps both images.
-- **`force` and image `mtime`:** Pass `force: true` (`--force` on CLI) to discard unsaved edits. While the save pauses the worktree, Atomic sets the backing image `mtime` 10 seconds in the past, so that same-second writes advance it. External tools must not depend on image `mtime`.
+- **`force` and image `mtime`:** Pass `force: true` (`--force` on CLI) to discard unsaved edits. While the save pauses the worktree, Atomic sets the backing image `mtime` 10 seconds in the past, so that same-second writes advance it. Do not make external tools depend on image `mtime`.
 
 #### Secret scan, verification, and fencing options
 
@@ -320,7 +327,7 @@ Implement `SnapshotMountController` to override OS image creation, mounting, and
 - `checkImage?({ path?, fd?, imagePath, format, signal? })`: Checks the file system in the copy that a save will diff: the `checkpoint` copy, a frozen clone, or a detached image. It throws to refuse the save. As a result, nothing is published from a damaged file system.
 
   The built-in Linux controller has no such check. It takes all copies that it saves while the worktree is frozen with `fsfreeze`, or after it is unmounted. XFS replays the log of a frozen copy when the restored image is next mounted.
-- `freeze?`, `thaw?`, `createImage?`, `isMounted?`, `mountedImagePath?`: Optional fallback and inspection hooks when `checkpoint` is not implemented (`mountedImagePath(mountPoint)` returns the backing image path or device, or `undefined`). Controllers with only `freeze`/`thaw` still require reflink quick copies. A detaching controller must implement `isMounted`. `mountedImagePath` does not replace it. Without `isMounted` or `mountedImagePath`, Atomic cannot confirm mount state at session end. Then it skips user extension shutdown hooks, with a notice.
+- `freeze?`, `thaw?`, `createImage?`, `isMounted?`, `mountedImagePath?`: Optional fallback and inspection hooks when `checkpoint` is not implemented (`mountedImagePath(mountPoint)` returns the backing image path or device, or `undefined`). Controllers with only `freeze`/`thaw` still require reflink quick copies. Implement `isMounted` in a detaching controller. `mountedImagePath` does not replace it. Without `isMounted` or `mountedImagePath`, Atomic cannot confirm mount state at session end. Then it skips user extension shutdown hooks, with a notice.
 - `attachedDevices?(imagePath)`: Returns the devices that the image is attached as, also when no folder shows its volume. Returns an empty list when it is not attached. Throws when it cannot tell. The built-in controllers read the loop devices' backing files on Linux (`/dev/loop5`), `hdiutil info` on macOS (`/dev/disk5`), and `Get-DiskImage` on Windows. `atomic snapshots status --check` and `on` ask it before they delete their test image. As a result, they do not delete an image that a failed mount left attached.
 - `prepareMountPoint?(mountPoint)`: Makes the folder ready to mount at. Without it, Atomic creates the folder. The built-in Windows controller also removes a mount point whose volume is gone, which a crash or power cut leaves behind.
 - `verifyMountIdentity?(context)`: Called before a save detaches the image. Throws `mount-mismatch` when the folder shows another image's volume. The built-in Windows controller implements it.
@@ -329,7 +336,7 @@ Implement `SnapshotMountController` to override OS image creation, mounting, and
   - **Compared as exact strings:** Atomic never parses a digest and only compares two values your controller returned for the same image, so keep one algorithm and one encoding.
   - **Of exactly that image, detached:** Return `undefined`, unless the digest covers the image at `imagePath` as it is now. Nothing must write to it while you read it, for example while it is attached. A digest your host keeps must be dropped after the image is attached again.
 
-  The following example is a controller whose images change only while mounted. It reads all bytes on each call. For this reason, a real host must return a digest that it already keeps. After a restart, it must ask the OS if the image is attached:
+  The following example is a controller whose images change only while mounted. It reads all bytes on each call. For this reason, in a real host, return a digest that you already keep. After a restart, ask the OS if the image is attached:
 
   ```ts
   import { createHash } from "node:crypto";
@@ -476,7 +483,7 @@ The following table lists every `SnapshotError` code:
 | `no-storage` | `false` | Snapshots are requested on, but `snapshots.storage` is unset on every layer. |
 | `bad-storage-url` | `false` | `snapshots.storage` or `snapshots.baseStorage` failed to parse or uses an unsupported scheme (such as `postgres://` or `sqlite://`). |
 | `credential-in-config` | `false` | A credential, SAS query string, or credential file key was placed in `settings.json` or a storage URL. |
-| `invalid-setting` | `false` | Invalid `snapshots.*` setting, env var, `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` token, encryption key, or runtime option. Also fires when `--image`/`imagePath` is outside `snapshots.imageDir`, goes through a symlink, or (with built-in mounts) lacks the platform extension (`.img`/`.vhdx`/`.sparseimage`), or when reading client-side encrypted storage with a missing or wrong key (naming both key IDs; see [Encryption that can't be applied](/worktree-snapshots/cloud-storage#encryption-that-cant-be-applied-stops-the-save-or-restore)). |
+| `invalid-setting` | `false` | Invalid `snapshots.*` setting, env var, `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` token, encryption key, or runtime option. Also fires when `--image`/`imagePath` is outside `snapshots.imageDir`, goes through a symlink, or (with built-in mounts) lacks the platform extension (`.img`/`.vhdx`/`.sparseimage`), or when reading client-side encrypted storage with a missing or wrong key (naming both key IDs; see [Encryption that cannot be applied](/worktree-snapshots/cloud-storage#encryption-that-cant-be-applied-stops-the-save-or-restore)). |
 | `credentials-missing` | `false` | The configured credential file does not exist (access withdrawn), an optional cloud auth SDK is not installed, or the ambient cloud chain found no identity. |
 | `credentials-invalid` | `false` | The credential file is empty, malformed JSON, wrong `type` for the storage URL, or has a non-ISO-8601 `expiresAt`. |
 | `credentials-expired` | `true` | The host credential remained expired after one reread and retry. |
