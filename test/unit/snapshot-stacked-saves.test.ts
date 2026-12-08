@@ -592,7 +592,7 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 			// 1. Bind imgA, detach it, and rebind the exact same loop device to imgB (retrying if a parallel test grabs
 			//    the freed slot in between): linuxLoopDeviceLetGo must confirm let-go immediately without waiting 10 s.
 			let reusedDev = "";
-			for (let attempt = 0; attempt < 5; attempt += 1) {
+			for (let attempt = 0; attempt < 20; attempt += 1) {
 				const dev = sudo(systemProgram("losetup"), "--find", "--show", imgA);
 				owned.push({ dev, identity: imgAIdentity });
 				detachOwnedAt(owned.length - 1);
