@@ -449,6 +449,7 @@ posixTest(
 
 for (const { continued, credentials, notices } of [
 	{ continued: false, credentials: true, notices: [] },
+	{ continued: false, credentials: false, notices: ["No models available"] },
 	{ continued: true, credentials: false, notices: ["Could not restore model gone-provider/old-model"] },
 ]) {
 	posixTest(
@@ -561,23 +562,25 @@ async function continuedStartupWithSavedExtensionModel(
 	}
 }
 
-posixTest(
-	"isolated startup with deferred engine resources restores a continued session's extension model at eager startup's level, builtinCredentials=false",
-	async () => {
-		const options = { builtinCredentials: false };
-		const eager = await continuedStartupWithSavedExtensionModel("eager", options);
-		const deferred = await continuedStartupWithSavedExtensionModel("deferred", options);
-		assert.deepEqual(
-			{ model: `${eager.modelProvider}/${eager.modelId}`, thinkingLevel: eager.thinkingLevel },
-			{ model: "saved-ext/saved-model", thinkingLevel: "medium" },
-		);
-		assert.deepEqual(
-			{ model: `${deferred.modelProvider}/${deferred.modelId}`, thinkingLevel: deferred.thinkingLevel },
-			{ model: "saved-ext/saved-model", thinkingLevel: "medium" },
-		);
-	},
-	HOST_NOTICE_REPLAY_TIMEOUT_MS,
-);
+for (const builtinCredentials of [true, false]) {
+	posixTest(
+		`isolated startup with deferred engine resources restores a continued session's extension model at eager startup's level, builtinCredentials=${builtinCredentials}`,
+		async () => {
+			const options = { builtinCredentials };
+			const eager = await continuedStartupWithSavedExtensionModel("eager", options);
+			const deferred = await continuedStartupWithSavedExtensionModel("deferred", options);
+			assert.deepEqual(
+				{ model: `${eager.modelProvider}/${eager.modelId}`, thinkingLevel: eager.thinkingLevel },
+				{ model: "saved-ext/saved-model", thinkingLevel: "medium" },
+			);
+			assert.deepEqual(
+				{ model: `${deferred.modelProvider}/${deferred.modelId}`, thinkingLevel: deferred.thinkingLevel },
+				{ model: "saved-ext/saved-model", thinkingLevel: "medium" },
+			);
+		},
+		HOST_NOTICE_REPLAY_TIMEOUT_MS,
+	);
+}
 
 posixTest(
 	"startup passes a continued conversation's saved level, or --thinking, to deferred model selection",
