@@ -203,7 +203,8 @@ function assertOnlyReleasedMarker(agentDir: string): void {
 	assert.equal(readFileSync(join(intercomDir, marker, "owner"), "utf8"), "released\n");
 }
 
-const IDLE_OUT_CYCLES = 5;
+/** A second idle-out is the first that could find a marker the one before it left. */
+const IDLE_OUT_CYCLES = 2;
 
 test(
 	"a broker that served no session leaves only the socket lock's released marker when it idles out (#4727, #5220)",

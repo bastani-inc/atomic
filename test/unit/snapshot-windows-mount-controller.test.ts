@@ -82,13 +82,15 @@ vi.mock("@bastani/atomic-timers", async (importOriginal) => {
 
 // The built-in Windows controller runs here as it runs on Windows, except that `powershell.exe` is PowerShell 7 with a
 // stand-in for the storage commands (see the helper). Windows itself runs the elevated tests in
-// snapshot-platform-images.test.ts.
+// snapshot-platform-images.test.ts. The stand-in behaves the same on every system, so Linux alone runs it.
 function controllerTest(title: string, body: () => void): void {
 	if (process.platform === "win32") {
 		describe.skip(
 			`${title} (skipped on Windows, where the elevated tests in snapshot-platform-images run the controller)`,
 			body,
 		);
+	} else if (process.platform === "darwin") {
+		describe.skip(`${title} (skipped on macOS: Linux runs the same controller against the same stand-in)`, body);
 	} else if (pwshExecutable === undefined) {
 		describe.skip(`${title} (skipped: PowerShell 7, pwsh, isn't on PATH)`, body);
 	} else {

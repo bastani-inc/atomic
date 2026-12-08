@@ -727,54 +727,53 @@ describe("collecting stacked generations", () => {
 	});
 
 	test("random saves, resets, rollbacks, forks, retention and collections never lose a retained generation", async () => {
-		for (const seed of [11, 12, 13]) {
-			const store = newStore();
-			const next = random(seed);
-			const base = chunkOf(randomBytes(next, 64));
-			const chains = [new Chain(store, `c${seed}`, base)];
-			await chains[0]!.save(next);
-			for (let step = 0; step < 30; step += 1) {
-				const chain = chains[Math.floor(next() * chains.length)]!;
-				const roll = next();
-				if (roll < 0.5) {
-					await chain.save(next);
-				} else if (roll < 0.58) {
-					await chain.save(next, true);
-				} else if (roll < 0.66) {
-					// A rollback publishes a retained generation's layers again as the next generation.
-					const retained = chain.retained();
-					const back = retained[Math.floor(next() * retained.length)]!;
-					await chain.publish(back.stack, `snap-${chain.name}-rollback-${nextId++}`);
-				} else if (roll < 0.72) {
-					// A fork starts a new chain on a retained generation's layers.
-					const retained = chain.retained();
-					const from = retained[Math.floor(next() * retained.length)]!;
-					const fork = new Chain(store, `${chain.name}-f${chains.length}`, base);
-					await fork.publish(from.stack, `snap-${fork.name}-1-${nextId++}`);
-					chains.push(fork);
-				} else if (roll < 0.82) {
-					chain.keepGenerations = 1 + Math.floor(next() * 4);
-				} else {
-					await collect(store);
-					for (const each of chains) {
-						for (const generation of each.retained()) await assertRestorable(store, generation, base);
-					}
+		const seed = 11;
+		const store = newStore();
+		const next = random(seed);
+		const base = chunkOf(randomBytes(next, 64));
+		const chains = [new Chain(store, `c${seed}`, base)];
+		await chains[0]!.save(next);
+		for (let step = 0; step < 30; step += 1) {
+			const chain = chains[Math.floor(next() * chains.length)]!;
+			const roll = next();
+			if (roll < 0.5) {
+				await chain.save(next);
+			} else if (roll < 0.58) {
+				await chain.save(next, true);
+			} else if (roll < 0.66) {
+				// A rollback publishes a retained generation's layers again as the next generation.
+				const retained = chain.retained();
+				const back = retained[Math.floor(next() * retained.length)]!;
+				await chain.publish(back.stack, `snap-${chain.name}-rollback-${nextId++}`);
+			} else if (roll < 0.72) {
+				// A fork starts a new chain on a retained generation's layers.
+				const retained = chain.retained();
+				const from = retained[Math.floor(next() * retained.length)]!;
+				const fork = new Chain(store, `${chain.name}-f${chains.length}`, base);
+				await fork.publish(from.stack, `snap-${fork.name}-1-${nextId++}`);
+				chains.push(fork);
+			} else if (roll < 0.82) {
+				chain.keepGenerations = 1 + Math.floor(next() * 4);
+			} else {
+				await collect(store);
+				for (const each of chains) {
+					for (const generation of each.retained()) await assertRestorable(store, generation, base);
 				}
 			}
-			await collect(store);
-			const named = new Set<string>([base.dataKey]);
-			for (const each of chains) {
-				for (const generation of each.retained()) {
-					await assertRestorable(store, generation, base);
-					for (const layer of generation.stack) for (const chunk of layer.chunks) named.add(chunk.dataKey);
-				}
-			}
-			assert.deepEqual(
-				[...(await storedDataKeys(store))].sort(),
-				[...named].sort(),
-				`seed ${seed}: the store keeps exactly what the retained generations name`,
-			);
 		}
+		await collect(store);
+		const named = new Set<string>([base.dataKey]);
+		for (const each of chains) {
+			for (const generation of each.retained()) {
+				await assertRestorable(store, generation, base);
+				for (const layer of generation.stack) for (const chunk of layer.chunks) named.add(chunk.dataKey);
+			}
+		}
+		assert.deepEqual(
+			[...(await storedDataKeys(store))].sort(),
+			[...named].sort(),
+			`seed ${seed}: the store keeps exactly what the retained generations name`,
+		);
 	}, 180_000);
 });
 

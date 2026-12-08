@@ -25,12 +25,18 @@ import {
 	type WindowsStorageStandIn,
 } from "../helpers/windows-storage-stand-in.ts";
 
-// The Windows scripts run unchanged under PowerShell 7 against a stand-in for the storage commands, so these checks run
-// on every operating system that has `pwsh`, elevated or not; the elevated Windows tests in snapshot-platform-images run
-// the scripts against Windows itself.
+// The Windows scripts run unchanged under PowerShell 7 against a stand-in for the storage commands, elevated or not;
+// the elevated Windows tests in snapshot-platform-images run the scripts against Windows itself. The scripts only ever
+// run on Windows, so only Windows runs these checks; the stand-in's own checks run on every system that has `pwsh`.
 function pwshTest(title: string, body: () => void): void {
 	if (pwshExecutable === undefined) describe.skip(`${title} (skipped: PowerShell 7, pwsh, isn't on PATH)`, body);
 	else describe(title, body);
+}
+
+function windowsScriptTest(title: string, body: () => void): void {
+	if (process.platform !== "win32") {
+		describe.skip(`${title} (skipped off Windows: Windows runs the same script against the same stand-in)`, body);
+	} else pwshTest(title, body);
 }
 
 const IMG = "C:\\atomic\\images\\wt.vhdx";
@@ -217,7 +223,7 @@ pwshTest("the stand-in for Windows' storage commands", () => {
 	);
 });
 
-pwshTest("the Windows script that creates a worktree image", () => {
+windowsScriptTest("the Windows script that creates a worktree image", () => {
 	/** A stand-in, the image path asked for, and the new name the image is made under first. */
 	function creation(change: (model: WindowsStorageModel, staged: string) => void = () => {}) {
 		const standIn = standInWith();
@@ -532,7 +538,7 @@ pwshTest("the Windows script that creates a worktree image", () => {
 	});
 });
 
-pwshTest("the Windows script that settles a stopped image creation", () => {
+windowsScriptTest("the Windows script that settles a stopped image creation", () => {
 	const staged = "/never/made/.atomic-new-image-1-test.vhdx";
 	test("answers GONE, touching nothing, when no file was made", () => {
 		const standIn = standInWith();
@@ -590,7 +596,7 @@ pwshTest("the Windows script that settles a stopped image creation", () => {
 	});
 });
 
-pwshTest("the Windows script that detaches a worktree image", () => {
+windowsScriptTest("the Windows script that detaches a worktree image", () => {
 	test("does nothing when the image file doesn't exist yet", () => {
 		const standIn = standInWith();
 		const res = standIn.run(windowsUnmountImageScript(join(standIn.dir, "missing.vhdx"), MP));
@@ -744,7 +750,7 @@ pwshTest("the Windows script that detaches a worktree image", () => {
 	});
 });
 
-pwshTest("the Windows script that prepares a mount folder", () => {
+windowsScriptTest("the Windows script that prepares a mount folder", () => {
 	test("creates the folder when it doesn't exist", () => {
 		const standIn = standInWith();
 		const folder = join(standIn.dir, "repo");
@@ -811,7 +817,7 @@ pwshTest("the Windows script that prepares a mount folder", () => {
 	});
 });
 
-pwshTest("the Windows script that attaches a worktree image at its folder", () => {
+windowsScriptTest("the Windows script that attaches a worktree image at its folder", () => {
 	const expected = { diskGuid: "D3", partitionGuids: ["P3"] };
 
 	test("stops with NOTADMIN and exit 9 before attaching when it doesn't run elevated", () => {
@@ -1062,7 +1068,7 @@ pwshTest("the Windows script that attaches a worktree image at its folder", () =
 	});
 });
 
-pwshTest("the Windows session that attaches a worktree image read-only for a check", () => {
+windowsScriptTest("the Windows session that attaches a worktree image read-only for a check", () => {
 	const FOLDER = "C:\\atomic\\check\\ro";
 	/** The session's input for a check at `FOLDER`: the folder (Base64 of its UTF-8 bytes), then `next` lines. */
 	const input = (...next: string[]) => [Buffer.from(FOLDER, "utf8").toString("base64"), ...next, ""].join("\n");
@@ -1203,7 +1209,7 @@ pwshTest("the Windows session that attaches a worktree image read-only for a che
 	});
 });
 
-pwshTest("the Windows script that checks which volume a worktree folder shows", () => {
+windowsScriptTest("the Windows script that checks which volume a worktree folder shows", () => {
 	test("accepts a folder that shows no volume", () => {
 		const standIn = standInWith(withImage);
 		const res = standIn.run(windowsVerifyMountScript(IMG, MP));
@@ -1248,7 +1254,7 @@ pwshTest("the Windows script that checks which volume a worktree folder shows", 
 	});
 });
 
-pwshTest("the Windows script that reclaims a leftover read-only check folder", () => {
+windowsScriptTest("the Windows script that reclaims a leftover read-only check folder", () => {
 	test("removes the folder's access path, detaches the check image and prints BARE", () => {
 		const standIn = standInWith();
 		const folder = join(standIn.dir, "check");
@@ -1291,7 +1297,7 @@ pwshTest("the Windows script that reclaims a leftover read-only check folder", (
 	});
 });
 
-pwshTest("the Windows script that checks folder and image attachment in one run", () => {
+windowsScriptTest("the Windows script that checks folder and image attachment in one run", () => {
 	test("leaves the folder unanswered when Get-Partition fails, still reports the image and exits 0", () => {
 		const standIn = standInWith();
 		const image = join(standIn.dir, "wt.vhdx");
