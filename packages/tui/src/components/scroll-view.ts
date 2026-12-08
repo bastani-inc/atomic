@@ -43,6 +43,8 @@ export class ScrollView extends Container {
 	private movedSinceLayout: number | undefined = 0;
 	/** Whether an exact jump was asked for since the last layout. */
 	private exactSinceLayout = false;
+	/** Exact scroll row requested past the pre-layout end, held until the next layout measures the new height. */
+	private pendingExactScrollTop: number | undefined;
 	private contentHeight = 0;
 	private currentViewportHeight = 0;
 	private followingEnd: boolean;
@@ -166,14 +168,20 @@ export class ScrollView extends Container {
 	scrollTo(scrollTop: number, options: ScrollViewScrollToOptions = {}): void {
 		const requested = Number.isFinite(scrollTop) ? Math.trunc(scrollTop) : this.currentScrollTop;
 		const maxScrollTop = Math.max(0, this.contentHeight - this.currentViewportHeight);
-		const next = Math.max(0, Math.min(maxScrollTop, requested));
+		const clampedRequested = Math.max(0, requested);
+		const next = Math.min(maxScrollTop, clampedRequested);
+		const pendingPastEnd = options.exact === true && clampedRequested > maxScrollTop;
 		if (options.exact) {
 			this.exactSinceLayout = true;
 			this.movedSinceLayout = undefined;
+			this.pendingExactScrollTop = pendingPastEnd ? clampedRequested : undefined;
+		} else {
+			this.pendingExactScrollTop = undefined;
 		}
-		const nextFollowSuppressedAtEnd = options.disableFollow === true && next === maxScrollTop;
-		const nextFollowingEnd = !nextFollowSuppressedAtEnd && this.followEnd && next === maxScrollTop;
+		const nextFollowSuppressedAtEnd = options.disableFollow === true && (next === maxScrollTop || pendingPastEnd);
+		const nextFollowingEnd = !nextFollowSuppressedAtEnd && !pendingPastEnd && this.followEnd && next === maxScrollTop;
 		if (
+			!pendingPastEnd &&
 			next === this.currentScrollTop &&
 			nextFollowingEnd === this.followingEnd &&
 			nextFollowSuppressedAtEnd === this.followSuppressedAtEnd
@@ -185,13 +193,14 @@ export class ScrollView extends Container {
 		this.currentScrollTop = next;
 		this.followingEnd = nextFollowingEnd;
 		this.followSuppressedAtEnd = nextFollowSuppressedAtEnd;
-		if (moved) this.markScrollbarActivity();
+		if (moved || pendingPastEnd) this.markScrollbarActivity();
 		this.requestRenderCallback?.();
 	}
 
 	scrollBy(lines: number): number {
 		const requested = Number.isFinite(lines) ? Math.trunc(lines) : 0;
 		if (requested === 0) return 0;
+		this.pendingExactScrollTop = undefined;
 		const maxScrollTop = Math.max(0, this.contentHeight - this.currentViewportHeight);
 		const start = this.followingEnd ? maxScrollTop : this.currentScrollTop;
 		const next = Math.max(0, Math.min(maxScrollTop, start + requested));
@@ -208,6 +217,7 @@ export class ScrollView extends Container {
 	}
 
 	scrollToStart(): void {
+		this.pendingExactScrollTop = undefined;
 		const changed =
 			this.currentScrollTop !== 0 ||
 			this.followingEnd !== (this.followEnd && this.contentHeight <= this.currentViewportHeight);
@@ -223,6 +233,7 @@ export class ScrollView extends Container {
 	}
 
 	scrollToEnd(): void {
+		this.pendingExactScrollTop = undefined;
 		const next = Math.max(0, this.contentHeight - this.currentViewportHeight);
 		const changed = this.currentScrollTop !== next || this.followingEnd !== this.followEnd;
 		if (this.currentScrollTop !== next) this.movedSinceLayout = undefined;
@@ -242,6 +253,8 @@ export class ScrollView extends Container {
 		requestRender: () => void,
 		anchoredScrollTop?: number,
 	): void {
+		const pending = this.pendingExactScrollTop;
+		this.pendingExactScrollTop = undefined;
 		this.contentHeight = Math.max(0, Math.floor(contentHeight));
 		this.currentViewportHeight = Math.max(0, Math.floor(viewportHeight));
 		this.requestRenderCallback = requestRender;
@@ -249,7 +262,11 @@ export class ScrollView extends Container {
 		this.exactSinceLayout = false;
 		const maxScrollTop = Math.max(0, this.contentHeight - this.currentViewportHeight);
 		if (this.followingEnd) this.currentScrollTop = maxScrollTop;
-		else this.currentScrollTop = Math.max(0, Math.min(anchoredScrollTop ?? this.currentScrollTop, maxScrollTop));
+		else
+			this.currentScrollTop = Math.max(
+				0,
+				Math.min(anchoredScrollTop ?? pending ?? this.currentScrollTop, maxScrollTop),
+			);
 		if (this.currentScrollTop < maxScrollTop) this.followSuppressedAtEnd = false;
 		if (this.followEnd && this.currentScrollTop === maxScrollTop && !this.followSuppressedAtEnd) {
 			this.followingEnd = true;
@@ -278,4 +295,9 @@ export class ScrollView extends Container {
 	[LAYOUT_NODE](): ScrollLayoutNode {
 		return { type: "scroll", component: this.child, state: this };
 	}
+}
+
+/** @internal Pending exact scroll target held until the next layout measures newly expanded content. */
+export function pendingExactScrollTopOf(view: ScrollView): number | undefined {
+	return (view as unknown as { pendingExactScrollTop?: number }).pendingExactScrollTop;
 }

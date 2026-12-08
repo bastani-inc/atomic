@@ -1,4 +1,4 @@
-import type { ScrollView } from "./components/scroll-view.ts";
+import { pendingExactScrollTopOf, type ScrollView } from "./components/scroll-view.ts";
 import { allocateStackSizes, visibleStackEntries } from "./components/stack.ts";
 import { WindowedContainer, type WindowRows } from "./components/windowed-container.ts";
 import { getLayoutNode } from "./layout-node.ts";
@@ -273,7 +273,7 @@ function layoutWindowedScroll(
 	const moved = scrollView.scrolledSinceLayout;
 	const rows = content.layoutWindow({
 		width: area.contentWidth,
-		top: scrollView.scrollTop,
+		top: pendingExactScrollTopOf(scrollView) ?? scrollView.scrollTop,
 		...(moved === undefined ? {} : { moved }),
 		...(scrollView.jumpedSinceLayout ? { exact: true } : {}),
 		height: area.height,

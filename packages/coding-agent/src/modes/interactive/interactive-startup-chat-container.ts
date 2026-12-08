@@ -5,7 +5,11 @@ import { markLifecycleTiming } from "../../core/lifecycle-timings.ts";
 import { disposeRemoteRenderers } from "../interactive-engine/remote-renderer.ts";
 import { CustomMessageComponent } from "./components/custom-message.ts";
 import { NoticeGroupComponent } from "./components/notice-group-component.ts";
-import { type ContainerMouseResult, handleTranscriptBlockClick } from "./components/transcript-block-clicks.ts";
+import {
+	type ContainerMouseResult,
+	computeExpandRevealAction,
+	handleTranscriptBlockClick,
+} from "./components/transcript-block-clicks.ts";
 import type { Component, Container } from "./interactive-mode-deps.ts";
 
 /**
@@ -94,10 +98,34 @@ export class StartupChatContainer extends WindowedContainer {
 				this,
 				event,
 				() => this.windowLayoutWidth ?? this.renderedWidth,
-				(expanded) => {
-					// The reader opened the block to read it: hold the view instead of following the end past its header.
+				(expanded, context) => {
 					const view = this.transcriptView();
-					if (expanded && view?.isFollowingEnd) view.scrollTo(view.scrollTop, { disableFollow: true });
+					if (!expanded || !view) return;
+					const span = context ? this.windowRowSpan(context.anchorComponent) : undefined;
+					if (!context || !span || view.viewportHeight <= 0) {
+						if (view.isFollowingEnd) view.scrollTo(view.scrollTop, { disableFollow: true });
+						return;
+					}
+					const anchorRow = span.top + context.anchorLocalRow;
+					const rowsBelowAnchor = view.scrollTop + view.viewportHeight - 1 - anchorRow;
+					if (rowsBelowAnchor >= 2) {
+						// The reader opened a mid-viewport block: hold the view instead of following the end past its header.
+						if (view.isFollowingEnd) view.scrollTo(view.scrollTop, { disableFollow: true });
+						return;
+					}
+					const action = computeExpandRevealAction({
+						viewportHeight: view.viewportHeight,
+						scrollTop: view.scrollTop,
+						anchorRow,
+						beforeBodyRows: context.beforeBodyRows,
+						growth: context.growth(),
+						wasFollowingEnd: view.isFollowingEnd,
+					});
+					if (action.kind === "hold") {
+						view.scrollTo(action.targetTop, { disableFollow: true });
+					} else if (action.kind === "scroll") {
+						view.scrollTo(action.targetTop, { disableFollow: action.disableFollow, exact: true });
+					}
 				},
 				(target, click) => {
 					offered = true;

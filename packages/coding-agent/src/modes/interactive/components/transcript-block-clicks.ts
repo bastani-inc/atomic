@@ -260,8 +260,66 @@ export function observeClickExpansion(block: Component, observer: (expanded: boo
  * The blocks a click on row `row` of `container`, drawn at `width`, expands or collapses: among its children or, for a
  * child that is a plain container of blocks, among that child's children.
  */
+export interface ExpandRevealInput {
+	readonly viewportHeight: number;
+	readonly scrollTop: number;
+	readonly anchorRow: number;
+	readonly beforeBodyRows: number;
+	readonly growth: number;
+	readonly wasFollowingEnd: boolean;
+}
+
+export type ExpandRevealAction =
+	| { readonly kind: "none" }
+	| { readonly kind: "follow-end" }
+	| { readonly kind: "hold"; readonly targetTop: number }
+	| { readonly kind: "scroll"; readonly targetTop: number; readonly disableFollow: boolean };
+
+/**
+ * Decide how a transcript viewport should adjust after clicking to expand a block or group.
+ *
+ * Mid-viewport headers (`rowsBelowAnchor >= 2`) stay directly under the pointer. When the clicked header sits on
+ * the bottom two rows of the viewport, holding `scrollTop` would hide revealed rows off-screen and place the jump
+ * indicator over the header: keep following the end when the expanded content fits, or scroll the header just below
+ * any pinned prompt so both the toggle and revealed rows remain visible and clickable.
+ */
+export function computeExpandRevealAction(input: ExpandRevealInput): ExpandRevealAction {
+	const { viewportHeight, scrollTop, anchorRow, beforeBodyRows, growth, wasFollowingEnd } = input;
+	if (viewportHeight <= 0) {
+		return wasFollowingEnd ? { kind: "hold", targetTop: scrollTop } : { kind: "none" };
+	}
+	const rowsBelowAnchor = scrollTop + viewportHeight - 1 - anchorRow;
+	if (rowsBelowAnchor >= 2) {
+		return wasFollowingEnd ? { kind: "hold", targetTop: scrollTop } : { kind: "none" };
+	}
+	const topReserve = viewportHeight >= 4 ? 1 : 0;
+	const safeGrowth = Math.max(0, growth);
+	if (wasFollowingEnd) {
+		if (rowsBelowAnchor + 1 + safeGrowth <= viewportHeight) return { kind: "follow-end" };
+		return {
+			kind: "scroll",
+			targetTop: Math.max(scrollTop, anchorRow - topReserve),
+			disableFollow: true,
+		};
+	}
+	const revealedEnd = anchorRow + Math.max(1, beforeBodyRows) + safeGrowth;
+	const targetTop = Math.max(scrollTop, Math.min(revealedEnd - (viewportHeight - 1), anchorRow - topReserve));
+	return targetTop > scrollTop ? { kind: "scroll", targetTop, disableFollow: false } : { kind: "none" };
+}
+
+/** Context about a toggled block/group so its scroll container can keep revealed rows visible. */
+export interface BlockToggleContext {
+	readonly anchorComponent: Component;
+	readonly anchorLocalRow: number;
+	readonly beforeBodyRows: number;
+	growth(): number;
+}
+
 interface ResolvedClickUnit {
 	readonly blocks: () => readonly ClickExpandableBlock[] | undefined;
+	readonly clickedComponent: ClickExpandableBlock;
+	readonly clickedRow: number;
+	readonly areaStart: number;
 	readonly rowAction?: () => boolean | undefined;
 }
 
@@ -307,6 +365,9 @@ function clickUnitAt(
 		if (prepared === null) return undefined;
 		return {
 			blocks: () => clickUnit(container.children, container.children.indexOf(clickedComponent)),
+			clickedComponent,
+			clickedRow,
+			areaStart: area.start,
 			...(prepared !== undefined
 				? {
 						rowAction: () => {
@@ -325,6 +386,9 @@ function clickUnitAt(
 	if (!isResolvedClickUnit(unit)) return unit;
 	return {
 		blocks: () => (container.children.includes(nested) ? unit.blocks() : undefined),
+		clickedComponent: unit.clickedComponent,
+		clickedRow: unit.clickedRow,
+		areaStart: unit.areaStart,
 		...(unit.rowAction !== undefined
 			? {
 					rowAction: () => (container.children.includes(nested) ? unit.rowAction?.() : undefined),
@@ -348,7 +412,7 @@ export function handleTranscriptBlockClick(
 	container: Container,
 	event: TuiMouseEvent,
 	currentWidth: () => number | undefined,
-	onToggled?: (expanded: boolean) => void,
+	onToggled?: (expanded: boolean, context?: BlockToggleContext) => void,
 	offerRendererClick?: (container: Container, event: TuiMouseEvent) => ContainerMouseResult,
 ): ContainerMouseResult {
 	if (event.type !== "press" && !isSingleLeftClick(event)) return undefined;
@@ -367,19 +431,52 @@ export function handleTranscriptBlockClick(
 	// The click names its blocks where it lands; it toggles them once it settles, so each single click toggles once.
 	const unit = clickUnitAt(container, event.width, event.y, event, offerRendererClick);
 	if (!isResolvedClickUnit(unit)) return unit;
+	const rowSpanOf = (component: Component): number | undefined => {
+		const host = owner as Partial<{ windowRowSpan(c: Component): { top: number; bottom: number } | undefined }>;
+		const span = host.windowRowSpan?.(component);
+		return span === undefined ? undefined : span.bottom - span.top;
+	};
 	return {
 		handled: true,
 		whenSingleClick: () => {
 			if (signal.aborted) return;
+			const width = currentWidth();
 			if (unit.rowAction !== undefined) {
+				const beforeRows =
+					rowSpanOf(unit.clickedComponent) ??
+					(width !== undefined ? unit.clickedComponent.render(width).length : 0);
 				const toggled = unit.rowAction();
-				if (toggled !== undefined) onToggled?.(toggled);
+				if (toggled !== undefined) {
+					onToggled?.(toggled, {
+						anchorComponent: unit.clickedComponent,
+						anchorLocalRow: unit.clickedRow,
+						beforeBodyRows: 1,
+						growth: () =>
+							width === undefined ? 0 : Math.max(0, unit.clickedComponent.render(width).length - beforeRows),
+					});
+				}
 				return;
 			}
-			const width = currentWidth();
 			if (width === undefined) return;
 			const blocks = unit.blocks();
-			if (blocks) toggleClickedBlocks(blocks, width, (expanded) => onToggled?.(expanded), signal);
+			if (!blocks) return;
+			const anchorComponent = blocks[0] ?? unit.clickedComponent;
+			const anchorLocalRow = anchorComponent.clickArea(width)?.start ?? unit.areaStart;
+			const beforeRows = blocks.reduce((sum, block) => sum + (rowSpanOf(block) ?? block.render(width).length), 0);
+			const beforeBodyRows = Math.max(1, beforeRows - anchorLocalRow);
+			toggleClickedBlocks(
+				blocks,
+				width,
+				(expanded) =>
+					onToggled?.(expanded, {
+						anchorComponent,
+						anchorLocalRow,
+						beforeBodyRows,
+						growth: () =>
+							Math.max(0, blocks.reduce((sum, block) => sum + block.render(width).length, 0) - beforeRows),
+					}),
+				signal,
+			);
 		},
 		target: {
 			component: owner,

@@ -99,7 +99,7 @@ import { TaskInspector } from "./task-inspector.js";
 import { renderTaskFooter } from "./task-list.js";
 import { pagedNotices } from "./task-transcript-notices.ts";
 import type { TaskTranscriptEnvironment } from "./task-transcript-page.ts";
-import { isClickedGroup, offerBlockRendererClick } from "./transcript-block-clicks.ts";
+import { computeExpandRevealAction, isClickedGroup, offerBlockRendererClick } from "./transcript-block-clicks.ts";
 import { type AgentTokenMeterSnapshot, type MeteredRunMessage, runInProgress } from "./working-run-meter.ts";
 
 export interface SavedPageHandle {
@@ -916,17 +916,56 @@ export class ChatSessionHost<TExtraEntry extends ChatTranscriptEntryLike = never
 			event,
 		);
 		if (offered) return offered;
-		// The entries are drawn again with the click's expansion.
-		const expandEntries = (entries: readonly ChatSessionHostEntry<TExtraEntry>[], expand: boolean) => {
-			for (const entry of entries) {
-				setExpandedOverride(state, entry, expand);
-				state.entryRevisions.set(entry, (state.entryRevisions.get(entry) ?? 0) + 1);
+		const areaStart = clicked.targetBlock.clickArea(hit.width)?.start ?? 0;
+		const viewportHeight = layout.transcriptRows;
+		const applyWithExpandReveal = (expand: boolean, isMemberRow: boolean, mutate: () => void): void => {
+			if (!expand) {
+				mutate();
+				state.requestRender?.();
+				return;
 			}
 			const first = state.bodyViewport.firstVisibleRow();
-			if (expand && state.bodyViewport.getScrollFromBottom() === 0 && first !== undefined) {
-				state.bodyViewport.scrollTo(first);
+			const wasFollowingEnd = state.bodyViewport.getScrollFromBottom() === 0;
+			const offsetToHeader = isMemberRow ? 0 : Math.max(0, clicked.bodyRow - areaStart);
+			const anchorViewportRow = Math.max(0, event.y - offsetToHeader);
+			const rowsBelowAnchor = viewportHeight - 1 - anchorViewportRow;
+			if (first === undefined || viewportHeight <= 0 || rowsBelowAnchor >= 2) {
+				mutate();
+				if (wasFollowingEnd && first !== undefined) state.bodyViewport.scrollTo(first);
+				state.requestRender?.();
+				return;
+			}
+			const width = state.bodyViewport.paintedContentWidth || hit.width;
+			const beforeTotal = state.transcriptComponent.rowCount(width);
+			mutate();
+			const afterTotal = state.transcriptComponent.rowCount(width);
+			const anchorRow = Math.max(0, hit.stackRow - offsetToHeader);
+			const beforeBodyRows = isMemberRow ? 1 : Math.max(1, clicked.bodyHeight - areaStart);
+			const action = computeExpandRevealAction({
+				viewportHeight,
+				scrollTop: first,
+				anchorRow,
+				beforeBodyRows,
+				growth: Math.max(0, afterTotal - beforeTotal),
+				wasFollowingEnd,
+			});
+			if (action.kind === "hold" || action.kind === "scroll") {
+				state.bodyViewport.scrollTo(action.targetTop);
 			}
 			state.requestRender?.();
+		};
+		// The entries are drawn again with the click's expansion.
+		const expandEntries = (
+			entries: readonly ChatSessionHostEntry<TExtraEntry>[],
+			expand: boolean,
+			isMemberRow = false,
+		) => {
+			applyWithExpandReveal(expand, isMemberRow, () => {
+				for (const entry of entries) {
+					setExpandedOverride(state, entry, expand);
+					state.entryRevisions.set(entry, (state.entryRevisions.get(entry) ?? 0) + 1);
+				}
+			});
 		};
 		// The blocks as drawn may be redrawn by the time the click settles, by another click on them among others: the
 		// entries are asked then how they are drawn and whether they change, and a group always changes as its calls
@@ -1022,13 +1061,10 @@ export class ChatSessionHost<TExtraEntry extends ChatTranscriptEntryLike = never
 						return;
 					if (initialNoticeAction.kind === "expand-group") {
 						if (group.groupExpanded) return;
-						group.groupExpanded = true;
-						group.version += 1;
-						const first = state.bodyViewport.firstVisibleRow();
-						if (state.bodyViewport.getScrollFromBottom() === 0 && first !== undefined) {
-							state.bodyViewport.scrollTo(first);
-						}
-						state.requestRender?.();
+						applyWithExpandReveal(true, false, () => {
+							group.groupExpanded = true;
+							group.version += 1;
+						});
 						return;
 					}
 					if (initialNoticeAction.kind === "collapse-group") {
@@ -1055,7 +1091,7 @@ export class ChatSessionHost<TExtraEntry extends ChatTranscriptEntryLike = never
 					const currentExpanded =
 						expandedOverride(state, entry) ?? state.getChatRenderSettings?.()?.toolOutputExpanded === true;
 					if (currentExpanded !== initialNoticeAction.sawExpanded) return;
-					expandEntries([entry], !currentExpanded);
+					expandEntries([entry], !currentExpanded, true);
 					return;
 				}
 				if (

@@ -1053,17 +1053,22 @@ export class ScrollableComponentViewport implements Component {
 	 */
 	componentAtRow(
 		row: number,
-	): { readonly component: Component; readonly row: number; readonly width: number } | undefined {
+	):
+		| { readonly component: Component; readonly row: number; readonly stackRow: number; readonly width: number }
+		| undefined {
 		const paint = this.lastPaint;
 		if (paint === undefined) return undefined;
 		const contentRow = row - paint.pinRows;
 		if (contentRow < 0 || contentRow >= paint.contentRows) return undefined;
-		let stackRow = paint.start + contentRow;
+		const absStackRow = paint.start + contentRow;
+		let stackRow = absStackRow;
 		for (let index = 0; index < this.lastComponentRowCounts.length; index++) {
 			const rows = this.lastComponentRowCounts[index] ?? 0;
 			const component = this.components[index];
 			if (stackRow < rows)
-				return component === undefined ? undefined : { component, row: stackRow, width: this.lastWidth };
+				return component === undefined
+					? undefined
+					: { component, row: stackRow, stackRow: absStackRow, width: this.lastWidth };
 			stackRow -= rows;
 		}
 		return undefined;
