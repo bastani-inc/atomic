@@ -4,7 +4,7 @@ sidebarTitle: "Use interactive mode"
 description: "Use Atomic's fullscreen terminal interface, editor shortcuts, slash commands, message queue, and session export tools."
 ---
 
-This guide covers everyday coding in Atomic's fullscreen terminal interface: editor shortcuts, `@` file references, `!` shell commands, slash commands, message queueing, and exporting or sharing sessions. For a conceptual overview, see [How Atomic works](/how-atomic-works). For every flag and subcommand, see [CLI reference](/reference/cli).
+This guide is about daily coding in the fullscreen terminal interface of Atomic. It covers editor shortcuts, `@` file references, `!` shell commands, slash commands, the message queue, and session export and sharing. For a conceptual overview, see [How Atomic works](/how-atomic-works). For all flags and subcommands, see the [CLI reference](/reference/cli).
 
 ## Before you begin
 
@@ -12,209 +12,265 @@ Complete [Install Atomic](/getting-started/installation) and [Authenticate a pro
 
 ## First-time setup
 
-On a fresh install (when `ATOMIC_CODING_AGENT_DIR` is unset and `~/.atomic/agent/settings.json` doesn't exist yet), interactive mode shows a two-step **First-Time Setup** screen before the editor:
+Interactive mode shows a setup screen with two steps before the editor when these conditions are true:
 
-1. **Choose a theme:** Pick **Dark**, **Light**, or **System** (matching your detected terminal appearance, with live preview as you move through options).
-2. **Choose an analytics preference:** Opt in or out of anonymous usage analytics. Atomic stores your choice and a local random tracking ID in `settings.json`; it doesn't transmit analytics data.
+- `ATOMIC_CODING_AGENT_DIR` is unset.
+- `~/.atomic/agent/settings.json` does not exist.
 
-Move with `↑` and `↓` (or `j` and `k`), confirm with `Enter`, or press `Esc` or `Ctrl+C` to skip setup without writing `settings.json`.
+The setup screen has these steps:
+
+1. **Select a theme:** Select **Dark**, **Light**, or **System (matches your terminal colors)**. Atomic selects the option that matches the terminal appearance that it found. When you move through the options, the theme changes immediately.
+2. **Select an analytics preference:** Opt in to anonymous usage analytics, or opt out. Atomic stores your choice in `settings.json`. If you opt in, Atomic also stores a random local tracking ID. Atomic does not send analytics data.
+
+To move between options, use `↑` and `↓`, or `j` and `k`. To confirm, press `Enter`. To skip the setup, press `Esc` or `Ctrl+C`. If you skip the setup, Atomic does not write `settings.json`.
 
 ## Understand the screen layout
 
 Atomic divides the terminal into four areas:
 
-- **Startup header:** Key shortcuts plus lists of loaded context files, prompt templates, skills, and extensions. Press `Ctrl+O` to expand source paths. Custom themes don't appear here; pick them in `/settings`.
+- **Startup header:** Key shortcuts, and lists of the loaded context files, prompt templates, skills, and extensions. To show the source paths, press `Ctrl+O`. Custom themes do not appear here. To select a custom theme, use `/settings`.
 - **Transcript:** Your messages, assistant replies, tool calls, tool results, notices, errors, and extension UI.
-- **Editor:** The prompt box where you type. Its border color shows the active thinking level.
-- **Footer:** Token usage, cache usage, cost, and context usage sit above the editor. Below it, Atomic shows the active model, thinking level, working directory, Git branch, and session name while idle—or the interrupt hint while working (`esc to interrupt` on `main`, `esc to pause` while viewing a subagent).
+- **Editor:** The prompt box where you type. The color of its border shows the active thinking level.
+- **Footer:** Token usage, cache usage, cost, and context usage are above the editor. Below the editor, Atomic shows information that depends on the state:
+  - When Atomic is idle, it shows the active model, the thinking level, the working directory, the Git branch, and the session name.
+  - When Atomic works, it shows the interrupt hint: `esc to interrupt` on `main`, or `esc to pause` when you view a subagent.
 
-When background subagents run, the [agent panel](/background-tasks#the-agent-panel) appears below the footer. Select a subagent to swap the transcript and send prompts directly to it. On an empty prompt:
+When background subagents run, the [agent panel](/background-tasks#the-agent-panel) appears below the footer. Select a subagent to show its transcript and to send prompts directly to it. On an empty prompt, you can use these keys:
 
-- Press `↓` to focus the agent panel.
-- Press `←` while viewing a subagent to return to `main`.
-- Press `Ctrl+X Ctrl+K` twice within 3 seconds to stop all background work.
-- Press `?` to see active shortcuts.
+- To focus the agent panel, press `↓`.
+- To go to `main` when you view a subagent, press `←`.
+- To stop all background work, press `Ctrl+X Ctrl+K` two times in 3 seconds.
+- To see the active shortcuts, press `?`.
 
-Built-in overlays such as `/settings`, `/model`, or custom extension views replace the editor temporarily while open.
+Built-in overlays, such as `/settings` and `/model`, and custom extension views replace the editor while they are open.
 
 ### Startup animation and working indicator
 
-The startup animation introduces Atomic on launch; press any key (including `Ctrl+C`) to skip straight to the prompt. Set `quietStartup` to `true` to hide it, or `"header"` to keep it. Non-TTY runs, Apple `Terminal.app`, and `ATOMIC_REDUCED_MOTION=1` skip animation and show the static mark.
+At launch, Atomic shows a startup animation. To skip to the prompt, press any key, also `Ctrl+C`. To hide the animation, set `quietStartup` to `true`. To keep it, set `quietStartup` to `"header"`. Non-TTY runs, the Apple `Terminal.app`, and `ATOMIC_REDUCED_MOTION=1` show the static mark and no animation.
 
-To disable terminal colors and text styles (bold, italic, dim, underline, inverse, strikethrough), set `NO_COLOR` (to any value, including an empty string) or `FORCE_COLOR=0` / `FORCE_COLOR=false`. Setting `FORCE_COLOR` to `1`, `2`, `3`, `true`, or `""` forces color output.
+Terminal text styles are bold, italic, dim, underline, inverse, and strikethrough. To disable colors and these styles, set `NO_COLOR` to any value, also an empty string. You can also set `FORCE_COLOR=0` or `FORCE_COLOR=false`. To force color output, set `FORCE_COLOR` to `1`, `2`, `3`, `true`, or `""`.
 
-While the agent works, `∀` pulses beside a status line showing elapsed time and output tokens. A new run resets the meter; steering keeps the current meter. Retry, fallback, compaction, cancellation, and error notices take priority, and approval prompts hide ordinary status text. Extensions can [customize the working indicator](/tui#pattern-4b-working-indicator-customization).
+While the agent works, `∀` pulses next to a status line. The status line shows the elapsed time and the output tokens. A new run resets the meter. Steering keeps the current meter.
 
-During compaction, `∀` stays still with elapsed time and the cancel key. Afterward, Atomic shows one boundary line—`⚛ Context cleared · 182.0k tokens`, or `⚛ Context compacted · morph/morph-compactor · 182.0k → 21.4k tokens` when a compactor model ran. Press `Ctrl+O` (or click the line) to inspect what was compacted and where the earlier conversation lives in session history.
+Retry, fallback, compaction, cancellation, and error notices have priority. Approval prompts hide the usual status text. Extensions can [customize the working indicator](/tui#pattern-4b-working-indicator-customization).
+
+During compaction, `∀` does not move. The status line shows the elapsed time and the cancel key. After compaction, Atomic shows one boundary line:
+
+- `⚛ Context cleared · 182.0k tokens`, when no compactor model ran.
+- `⚛ Context compacted · morph/morph-compactor · 182.0k → 21.4k tokens`, when a compactor model ran.
+
+To see what Atomic compacted, press `Ctrl+O` or click the line. The details also show where the earlier conversation is in the session history.
 
 ### Interact with the transcript
 
-Use these pointer and scroll interactions while reading the transcript:
+When you read the transcript, you can use these pointer and scroll actions:
 
-- **Expand or collapse one block:** Click any expandable block (tool calls, grouped summaries, `!` shell blocks, finished-agent cards, or compaction boundaries) to toggle it without changing other blocks. Press `Ctrl+O` to toggle all blocks at once.
-- **Inspect grouped agent and task notices:** When two or more routine background notices arrive back to back (completed tasks, resumed subagents, informational Intercom messages, or healthy heartbeats), Atomic folds them into one summary line with per-kind counts and the latest headline, updating it in place as more arrive. Click the summary line to list each notice in arrival order, then click any item to expand its full body, or press `Ctrl+O` to expand every item. Failed tasks, Intercom questions awaiting a reply, delivery errors, interrupts, and alerts always break the group and stay visible on their own.
-- **Follow tool calls that run together:** When the agent runs `read`, `search`, or `find` calls back to back (and `bash` calls in subagent and task chats), Atomic draws them as one summary row from the moment each call starts. The row updates in place, such as `Reading 3 files…` while a call runs and `Read 3 files` once all finish, so the transcript doesn't jump. A single call gets the same one-row summary. Visible assistant text or thinking, another kind of tool call, or a new message starts a new row. A call that fails or moves to the background appears on its own. Click the row or press `Ctrl+O` to see each call.
-- **See images from reads:** A collapsed summary row doesn't draw images. It names them instead, such as `Read 1 image` or `Read 2 files and 1 image`. Click the row or press `Ctrl+O` to see them.
-- **Click key hints:** Click key hints below the prompt, in dialogs, or in `/tasks` to trigger that action without losing your draft.
-- **Scroll and jump back:** Scroll with your mouse wheel, or hold `Alt+wheel` to scroll five times faster when your terminal forwards `Alt` with wheel events. While scrolled up, the current turn's prompt stays pinned at the top, and a pill above the editor reads `↓ jump to bottom · ctrl+end`, or `↓ N new messages · ctrl+end` after messages arrive. Click the pill or press `ctrl+end` to return to the end.
+- **Expand or collapse one block:** Click an expandable block to toggle it. The other blocks do not change. Expandable blocks are tool calls, grouped summaries, `!` shell blocks, cards of finished agents, and compaction boundaries. To toggle all blocks at the same time, press `Ctrl+O`.
+- **Examine grouped agent and task notices:** Two or more routine background notices can arrive one after the other. Examples are completed tasks, resumed subagents, informational Intercom messages, and healthy heartbeats.
+  - Atomic shows these notices as one summary line. The line shows the count for each kind and the latest headline. It updates when more notices arrive.
+  - To list each notice in the order of arrival, click the summary line. To expand the full body of an item, click the item. To expand all items, press `Ctrl+O`.
+  - Some notices always break the group and stay visible separately: failed tasks, Intercom questions that wait for a reply, delivery errors, interrupts, and alerts.
+- **Follow tool calls that run together:** The agent can run `read`, `search`, or `find` calls one after the other. In subagent and task chats, this also applies to `bash` calls.
+  - Atomic shows such calls as one summary row from the start of each call. The row updates in place, so the transcript does not jump. For example, it shows `Reading 3 files…` while a call runs and `Read 3 files` when all calls are complete.
+  - A single call gets the same summary row.
+  - Visible assistant text or thinking, a different kind of tool call, or a new message starts a new row.
+  - A call that fails or moves to the background appears on its own.
+  - To see each call, click the row or press `Ctrl+O`.
+- **See images from reads:** A collapsed summary row does not show images. It names them, for example `Read 1 image` or `Read 2 files and 1 image`. To see the images, click the row or press `Ctrl+O`.
+- **Click key hints:** You can click the key hints below the prompt, in dialogs, and in `/tasks`. A click does the action, and your draft does not change.
+- **Scroll and return to the end:** To scroll, use your mouse wheel. If your terminal sends `Alt` with wheel events, hold `Alt+wheel` to scroll five times faster.
+  - When you scroll up, the prompt of the current turn stays at the top. A pill above the editor shows `↓ jump to bottom · ctrl+end`. After new messages arrive, it shows `↓ N new messages · ctrl+end`.
+  - To go to the end, click the pill or press `ctrl+end`.
 
-See [Transcript scrolling and mouse](/keybindings#transcript-scrolling-and-mouse) for mouse selection, auto-copy, right-click paste, and paging shortcuts.
+For mouse selection, automatic copy, right-click paste, and paging shortcuts, see [Transcript scrolling and mouse](/keybindings#transcript-scrolling-and-mouse).
 
 ## Use editor features
 
-The following table summarizes the most useful editor shortcuts:
+The following table shows the most useful editor shortcuts:
 
 | Task | How to do it |
 | --- | --- |
-| Reference a project file | Type `@` to fuzzy-search files |
-| Complete a path | Press `Tab` |
-| Browse or search prompt history | Press `↑` / `↓` for recent prompts; press `Ctrl+R` to search past prompts and insert a match without sending |
-| Insert a newline | Press `Shift+Enter` or `Ctrl+J` |
-| Attach an image | Paste with `Cmd+V` (macOS), `Ctrl+V` (Linux or tmux on macOS), or `Alt+V` / `Ctrl+V` (Windows and WSL), or drag into supported terminals ([Terminal setup](/terminal-setup)) |
-| Run a shell command and share its output with the model | Type `!COMMAND` |
-| Run a shell command locally without sharing output | Type `!!COMMAND` |
-| Edit your prompt in an external editor | Press `Ctrl+G` (opens `externalEditor`, `$VISUAL`, or `$EDITOR`; falls back to `notepad` on Windows or `nano` on macOS and Linux) |
+| Reference a project file | Type `@` to fuzzy-search files. |
+| Complete a path | Press `Tab`. |
+| Browse or search the prompt history | For recent prompts, press `↑` or `↓`. To search past prompts, press `Ctrl+R`. A match goes into the editor, and Atomic does not send it. |
+| Insert a newline | Press `Shift+Enter` or `Ctrl+J`. |
+| Attach an image | Paste with `Cmd+V` (macOS), `Ctrl+V` (Linux, or tmux on macOS), or `Alt+V` or `Ctrl+V` (Windows and WSL). You can also drag the image into a terminal that supports it ([Terminal setup](/terminal-setup)). |
+| Run a shell command and share its output with the model | Type `!COMMAND`. |
+| Run a shell command on your machine without sharing the output | Type `!!COMMAND`. |
+| Edit your prompt in an external editor | Press `Ctrl+G`. Atomic opens `externalEditor`, `$VISUAL`, or `$EDITOR`. If none is set, it opens `notepad` on Windows, or `nano` on macOS and Linux. |
 
-Key editor behaviors to know:
+Know these editor behaviors:
 
-- **`@` file picker and completion:** Fuzzy-searches project files while respecting `.gitignore` and skipping `.git/`. Paths containing spaces wrap in quotes automatically (for example `@"path with spaces"`). If `fd` isn't available, the picker falls back to single-directory listing. In `@` and `/` menus, `Tab` completes without sending and `Enter` inserts an `@` path or runs a `/` command.
-- **Prompt history (`↑` / `↓` and `Ctrl+R`):** `↑` and `↓` step through up to 100 recent prompts from the current run (collapsing consecutive duplicates) for whichever agent you view. `Ctrl+R` searches saved prompts newest first and deduplicates matches across the session:
-  - For prompt templates and skills (for example `/skill:tdd edge cases`), `Ctrl+R` searches the **unexpanded command you typed** rather than the expanded text.
-  - If an extension rewrites a prompt through the [`input` event](/extensions/events#input), `Ctrl+R` searches the rewritten text while `↑` and `↓` step through what you typed.
-  - While viewing a subagent, `Ctrl+R` searches that subagent's 100-entry editor history instead of the full session store.
-  - Press `Esc` once to clear your search query, and a second time to close search without losing your draft or interrupting the agent. Avoid typing secrets directly into prompts.
-- **Interactive shell commands (`!` and `!!`):** Only one `!` or `!!` command can run at a time; submitting another warns and restores your draft. Native Windows uses PowerShell (`pwsh.exe`, then `powershell.exe`; see [Windows](/windows)), while Linux, macOS, and WSL use Bash. Each command gets the aliases, functions, and `PATH` from your shell's startup files, as in your terminal (see [Use your shell aliases, functions, and PATH](/shell-aliases)). Atomic also adds [`shellCommandPrefix`](/settings#shell) before each command, so match your active shell's syntax. Press `Esc` or `Ctrl+C` to cancel a running command. `!` and `!!` are disabled while viewing a subagent; press `←` on an empty prompt to return to `main`.
-- **Double-Escape (`doubleEscapeAction`):** Pressing `Esc` twice within 500 ms on an empty, idle editor opens `/tree` by default. Change it to `"tree"`, `"fork"`, or `"none"` in [Settings](/settings#interface-and-display).
-- **Suspend or open a subshell:** On macOS, Linux, and WSL, `Ctrl+Z` suspends Atomic and `fg` resumes it. On native Windows, `Alt+Z` opens an interactive PowerShell subshell while background tasks keep running (type `exit` to return), keeping `Ctrl+Z` for editor undo.
+- **`@` file picker and completion:** The picker fuzzy-searches project files. It obeys `.gitignore` and skips `.git/`.
+  - Paths that contain spaces get quotes automatically, for example `@"path with spaces"`.
+  - If `fd` is not available, the picker shows the files of one directory only.
+  - In the `@` and `/` menus, `Tab` completes the item and does not send it. `Enter` inserts an `@` path or runs a `/` command.
+- **Prompt history (`↑`, `↓`, and `Ctrl+R`):** `↑` and `↓` move through a maximum of 100 recent prompts from the current run. They apply to the agent that you view. Consecutive duplicates show as one prompt. `Ctrl+R` searches saved prompts, newest first, and shows each match one time across the session.
+  - For prompt templates and skills, for example `/skill:tdd edge cases`, `Ctrl+R` searches the **unexpanded command that you typed**, not the expanded text.
+  - An extension can rewrite a prompt through the [`input` event](/extensions/events#input). In this case, `Ctrl+R` searches the rewritten text, and `↑` and `↓` show what you typed.
+  - When you view a subagent, `Ctrl+R` searches the editor history of that subagent (100 entries), not the full session store.
+  - To clear your search query, press `Esc` one time. To close the search, press `Esc` a second time. Your draft stays, and the agent continues. Do not type secrets directly into prompts.
+- **Interactive shell commands (`!` and `!!`):** Only one `!` or `!!` command can run at a time. If you send a second command, Atomic shows a warning and puts your draft back in the editor.
+  - Native Windows uses PowerShell: first `pwsh.exe`, then `powershell.exe`. For more information, see [Windows](/windows). Linux, macOS, and WSL use Bash.
+  - Each command gets the aliases, functions, and `PATH` from the startup files of your shell, as in your terminal. For more information, see [Use your shell aliases, functions, and PATH](/shell-aliases).
+  - Atomic also adds [`shellCommandPrefix`](/settings#shell) before each command. As a result, the prefix must use the syntax of your active shell.
+  - To cancel a running command, press `Esc` or `Ctrl+C`.
+  - When you view a subagent, `!` and `!!` are disabled. To go to `main`, press `←` on an empty prompt.
+- **Double-Escape (`doubleEscapeAction`):** By default, two presses of `Esc` in 500 ms on an empty, idle editor open `/tree`. To change this action, set it to `"tree"`, `"fork"`, or `"none"` in [Settings](/settings#interface-and-display).
+- **Suspend Atomic or open a subshell:** On macOS, Linux, and WSL, `Ctrl+Z` suspends Atomic, and `fg` resumes it. On native Windows, `Alt+Z` opens an interactive PowerShell subshell, and background tasks continue to run. To return to Atomic, type `exit`. On Windows, `Ctrl+Z` stays the undo key of the editor.
 
-See [Keybindings](/keybindings) for all shortcuts and customization.
+For all shortcuts and how to customize them, see [Keybindings](/keybindings).
 
 ## Type while Atomic starts {#startup-typing}
 
-You don't need to wait for startup to finish before typing. In interactive mode, typing and editing keys work right away while `Enter`, command shortcuts, and mouse events wait until the session is ready.
+You do not have to wait for the startup to complete before you type. In interactive mode, typing and editing keys work immediately. `Enter`, command shortcuts, and mouse events wait until the session is ready.
 
 <Tip>
-If a startup dialog appears (such as first-time setup, a project trust prompt, `--resume`, or a cross-project fork confirmation), text you typed waits as a draft and never auto-submits or answers the dialog for you. Review the draft and press `Enter` after startup finishes.
+A startup dialog can appear, for example the first-time setup, a project trust prompt, `--resume`, or the confirmation for a fork from a different project. The text that you typed waits as a draft. It never sends itself, and it never answers the dialog for you. After the startup is complete, examine the draft and press `Enter`.
 </Tip>
 
 ## Run everyday slash commands
 
-Type `/` in the editor to open command completion. [Extensions](/extensions) can register custom commands, [skills](/skills) run as `/skill:SKILL_NAME`, and [prompt templates](/prompt-templates) expand as `/TEMPLATE_NAME`.
+To open command completion, type `/` in the editor. [Extensions](/extensions) can register custom commands. [Skills](/skills) run as `/skill:SKILL_NAME`. [Prompt templates](/prompt-templates) expand as `/TEMPLATE_NAME`.
 
-Commands that take no arguments run only when entered by themselves; adding extra text sends the line to the model as a regular message. While viewing a subagent, built-in commands target `main` (confirming destructive actions, refusing `/model` and `/thinking`, and using `/copy` for the viewed subagent's last reply), while skills, templates, and user or project extension commands target the viewed subagent.
+A command that takes no arguments runs only when you enter it alone. If you add more text, Atomic sends the line to the model as a usual message.
 
-The following table lists the everyday commands you use most often:
+When you view a subagent, the target of a command depends on its type:
+
+- Built-in commands go to `main`. Atomic asks you to confirm destructive actions, and it refuses `/model` and `/thinking`. `/copy` copies the last reply of the subagent that you view.
+- Skills, templates, and user or project extension commands go to the subagent that you view.
+
+The following table shows the commands that you use most frequently:
 
 | Command | What it does |
 | --- | --- |
-| `/login [PROVIDER_ID]` | Sign in with a subscription or OAuth account, or save an API key ([Authenticate a provider](/getting-started/authentication)) |
-| `/usage` | Check [subscription usage](/guides/subscription-usage) across signed-in accounts without interrupting a running reply |
-| `/logout [PROVIDER_ID]` | Remove saved credentials from `~/.atomic/agent/auth.json` (leaves environment variables and `models.json` untouched) |
-| `/model [PROVIDER/MODEL]` | Switch models and save your startup default ([Choose a model](/models/choose-a-model)); exact matches switch immediately, and other text pre-filters the picker (`←`/`→` adjust effort, `Tab` toggles scoped or all models) |
-| `/thinking [LEVEL]` | Set the thinking level and save your startup default (rejects levels unsupported by the active model) |
-| `/scoped-models` | Enable, disable, and reorder models for `Ctrl+P` cycling ([`enabledModels`](/settings#enabledmodels)) |
-| `/settings` | Change [theme](/themes), delivery mode, transport, and other [settings](/settings); type to search, press `Enter` or `Space` to toggle or open pickers, and `Esc` clears search before closing |
-| `/resume [SESSION_ID]` | Open a session by exact ID or unique 8-hex prefix, or browse saved sessions when omitted |
-| `/new` | Start a new session |
-| `/name [SESSION_NAME]` | Set the session display name, or print the current name when omitted (warns `Usage: /name <name>` if unnamed) |
-| `/session [snapshot]` | Show session ID, name, token and cache usage, and per-model cost; pass `snapshot` to inspect [worktree snapshots](/worktree-snapshots) and diffs |
-| `/tools` | Show active [tools](/tools) and why other tools are disabled |
-| `/tasks [TASK_ID]` | Inspect [background tasks](/background-tasks) (subagents and shells), or open one task by ID |
-| `/tree` | Browse the session tree and branch from any earlier turn |
-| `/fork` | Start a new session branching from an earlier user message |
-| `/clone` | Copy the active branch into a new session |
-| `/compact [INSTRUCTIONS]` | Clear or compact the context window (requires at least two messages; takes over an active auto-compaction) |
-| `/copy` | Copy the viewed agent's last assistant message to your clipboard |
-| `/export [OUTPUT_PATH]` | Export to HTML (`atomic-session-SESSION_ID.html` in the current directory by default, or named after the JSONL file on JSONL stores), or export to JSONL when `OUTPUT_PATH` ends in `.jsonl` |
-| `/import EXPORT_FILE` | Import an exported `.jsonl` session (asks for confirmation before replacing the current session) |
-| `/share` | Upload `session.jsonl` as a secret GitHub gist using `gh` and print both viewer and gist URLs |
-| `/trust` | Save a [project trust](/security) decision (restart Atomic for a changed decision to apply to the current session) |
-| `/reload` | Reload keybindings, extensions, skills, prompts, themes, context files, `settings.json`, and `models.json` (refused while streaming or compacting) |
-| `/hotkeys` | Show common editor, app, and extension shortcuts (press `?` on an empty prompt or picker for contextual shortcuts) |
-| `/exit`, `/quit` | Exit Atomic |
+| `/login [PROVIDER_ID]` | Signs in with a subscription or an OAuth account, or saves an API key ([Authenticate a provider](/getting-started/authentication)). |
+| `/usage` | Shows the [subscription usage](/guides/subscription-usage) of your signed-in accounts. A running reply continues. |
+| `/logout [PROVIDER_ID]` | Removes saved credentials from `~/.atomic/agent/auth.json`. Environment variables and `models.json` do not change. |
+| `/model [PROVIDER/MODEL]` | Changes the model and saves it as your startup default ([Choose a model](/models/choose-a-model)). An exact match changes the model immediately. Other text filters the picker. In the picker, `←` and `→` change the effort, and `Tab` toggles between scoped models and all models. |
+| `/thinking [LEVEL]` | Sets the thinking level and saves it as your startup default. Atomic refuses levels that the active model does not support. |
+| `/scoped-models` | Enables, disables, and reorders the models for `Ctrl+P` cycling ([`enabledModels`](/settings#enabledmodels)). |
+| `/settings` | Changes the [theme](/themes), the delivery mode, the transport, and other [settings](/settings). Type to search. Press `Enter` or `Space` to toggle a setting or open a picker. `Esc` clears the search first, then closes the view. |
+| `/resume [SESSION_ID]` | Opens a session by exact ID or by a unique 8-hex prefix. With no ID, it shows the saved sessions. |
+| `/new` | Starts a new session. |
+| `/name [SESSION_NAME]` | Sets the display name of the session. With no name, it shows the current name. If the session has no name, it shows `Usage: /name <name>`. |
+| `/session [snapshot]` | Shows the session ID, the name, token and cache usage, and the cost for each model. With `snapshot`, it shows the [worktree snapshots](/worktree-snapshots) and diffs. |
+| `/tools` | Shows the active [tools](/tools), and why other tools are disabled. |
+| `/tasks [TASK_ID]` | Shows the [background tasks](/background-tasks) (subagents and shells), or opens one task by ID. |
+| `/tree` | Shows the session tree. You can branch from an earlier turn. |
+| `/fork` | Starts a new session that branches from an earlier user message. |
+| `/clone` | Copies the active branch into a new session. |
+| `/compact [INSTRUCTIONS]` | Clears or compacts the context window. The session must have a minimum of two messages. This command takes control of an active automatic compaction. |
+| `/copy` | Copies the last assistant message of the agent that you view to your clipboard. |
+| `/export [OUTPUT_PATH]` | Exports the session to HTML or to JSONL. For details, see [Export and share sessions](#exporting-and-sharing-sessions). |
+| `/import EXPORT_FILE` | Imports an exported `.jsonl` session. Atomic asks you to confirm before it replaces the current session. |
+| `/share` | Uploads `session.jsonl` as a secret GitHub gist with `gh`. It shows the viewer URL and the gist URL. |
+| `/trust` | Saves a [project trust](/security) decision. To apply a changed decision to the current session, restart Atomic. |
+| `/reload` | Loads keybindings, extensions, skills, prompts, themes, context files, `settings.json`, and `models.json` again. Atomic refuses it while a reply streams or while compaction runs. |
+| `/hotkeys` | Shows frequent editor, app, and extension shortcuts. For shortcuts that apply to the current view, press `?` on an empty prompt or in a picker. |
+| `/exit`, `/quit` | Exits Atomic. |
 
-Atomic's built-in integrations also register `/agents` ([Run subagents](/subagents)), `/mcp` ([MCP servers](/mcp-servers)), `/intercom` ([Coordinate sessions with Intercom](/intercom)), `/llama` ([Local models with llama.cpp](/llama-cpp)), and `/curator`, `/websearch`, `/search`, `/google-account` ([Web access](/web-access)).
+The built-in integrations of Atomic also register these commands:
 
-For every command and its exact parsing rules, see [Slash commands](/slash-commands).
+- `/agents`: see [Run subagents](/subagents).
+- `/mcp`: see [MCP servers](/mcp-servers).
+- `/intercom`: see [Coordinate sessions with Intercom](/intercom).
+- `/llama`: see [Local models with llama.cpp](/llama-cpp).
+- `/curator`, `/websearch`, `/search`, and `/google-account`: see [Web access](/web-access).
+
+For all commands and their exact parsing rules, see [Slash commands](/slash-commands).
 
 ## Queue and interrupt messages {#message-queue}
 
-Because your terminal stays responsive while the session runs ([How Atomic works](/how-atomic-works)), you can keep typing, steer a turn, queue follow-ups, or cancel work mid-stream.
+Your terminal stays responsive while the session runs ([How Atomic works](/how-atomic-works)). As a result, you can continue to type, steer a turn, queue follow-ups, or cancel work during a stream.
 
-The same shortcuts work on `main` and while viewing a subagent, except `Esc` pauses a viewed subagent instead of interrupting `main`:
+The same shortcuts work on `main` and when you view a subagent. The only difference is `Esc`: it pauses a subagent that you view, and it interrupts `main`.
 
-| Goal | macOS / Linux | Windows / WSL | Effect |
+| Goal | macOS and Linux | Windows and WSL | Effect |
 | --- | --- | --- | --- |
-| Queue a steering message | `Enter` | `Enter` | Runs after the current turn finishes its tool calls |
-| Queue a follow-up message | `Alt+Enter` | `Ctrl+Q` | Runs after the agent finishes all current work |
-| Abort and restore queue | `Esc` | `Esc` | Aborts active or queued work, moves queued messages back into the editor, and pauses until your next ordinary message |
-| Clear, interrupt, or exit | `Ctrl+C` | `Ctrl+C` | Clears editor text first; on an empty editor aborts work and holds queued messages in order; pressing twice within 0.8 s while idle exits |
-| Pull queued messages back | `Alt+Up` | `Alt+Q` | Returns queued messages to the editor without aborting active work or unpausing |
+| Queue a steering message | `Enter` | `Enter` | Runs after the current turn completes its tool calls. |
+| Queue a follow-up message | `Alt+Enter` | `Ctrl+Q` | Runs after the agent completes all current work. |
+| Abort and restore the queue | `Esc` | `Esc` | Aborts active or queued work, and moves queued messages back into the editor. Atomic then pauses until your next usual message. |
+| Clear, interrupt, or exit | `Ctrl+C` | `Ctrl+C` | First clears the editor text. On an empty editor, aborts work and keeps queued messages in order. Two presses in 0.8 s while idle exit Atomic. |
+| Get queued messages back | `Alt+Up` | `Alt+Q` | Puts queued messages back in the editor. Active work continues, and a pause stays. |
 
-Every steering message you queue before the current tool calls finish goes into the agent's next request, in the order you sent them. To send them one request at a time instead, set `steeringMode` to `"one-at-a-time"`. Steering messages always run ahead of follow-ups in submission order, and both run ahead of queued background notices (such as task completions or Intercom messages) so a busy backlog never delays what you typed.
+All steering messages that you queue before the current tool calls are complete go into the next request of the agent. They go in the order that you sent them. To send them one request at a time, set `steeringMode` to `"one-at-a-time"`. Steering messages always run before follow-ups, in the order that you sent them. Both run before queued background notices, such as task completions or Intercom messages. As a result, a large backlog of notices never delays what you typed.
 
-The agent reads a backlog of notices at most 25 per turn, so a message you send while it reads one waits for that turn only. Messages, templates, and skills submitted during compaction or retry waits queue in order until compaction ends or is cancelled, while non-prompt commands such as `/settings`, `/tasks`, and `/model` run right away.
+The agent reads a maximum of 25 notices from a backlog in each turn. As a result, a message that you send while the agent reads a backlog waits for that one turn only. During compaction or a retry wait, Atomic queues messages, templates, and skills in order until the compaction is complete or cancelled. Commands that are not prompts, such as `/settings`, `/tasks`, and `/model`, run immediately.
 
-Interrupts hold only messages still waiting in the queue. A message the agent already started stays in the transcript; if an interrupt cancels its reply before any output arrives, Atomic closes it cleanly instead of stranding it.
+An interrupt keeps only the messages that still wait in the queue. A message that the agent started stays in the transcript. If an interrupt cancels its reply before output arrives, Atomic closes the message correctly, so it does not stay incomplete.
 
-On Windows and WSL, follow-up queueing uses `Ctrl+Q` and dequeue uses `Alt+Q` to avoid Windows Terminal's `Alt+Enter` fullscreen toggle. Configure delivery rules with `steeringMode` and `followUpMode` in [Settings](/settings#message-delivery).
+On Windows and WSL, follow-up queueing uses `Ctrl+Q`, and dequeue uses `Alt+Q`. These keys prevent a conflict with the fullscreen toggle of Windows Terminal (`Alt+Enter`). To configure the delivery rules, use `steeringMode` and `followUpMode` in [Settings](/settings#message-delivery).
 
 ### Interrupt grace period and manual recovery
 
-A normal interrupt asks active work to stop cleanly. Pending tool calls cancel right away. If a running tool call doesn't finish within **10 seconds** (override with [`ATOMIC_TOOL_ABORT_GRACE_MS`](/environment-variables#diagnostics-and-performance)), the turn moves on with an abort notice and ignores late output from that call.
+A usual interrupt asks the active work to stop correctly. Pending tool calls cancel immediately. A running tool call has **10 seconds** to complete. To change this time, set [`ATOMIC_TOOL_ABORT_GRACE_MS`](/environment-variables#diagnostics-and-performance). After this time, the turn continues with an abort notice and ignores late output from that call.
 
 <Note>
-**Recover a stuck dialog or session with `Ctrl+C`:** If a custom extension dialog stops responding, `Ctrl+C` closes it. If the session process stops answering—or a cancel or queue-clear stalls for more than one second—`Ctrl+C` restarts the session process. Recovery never triggers automatically. Check `/tasks` and the transcript before repeating an interrupted action.
+**Recover a dialog or a session that does not respond:** If a custom extension dialog stops responding, `Ctrl+C` closes it. If the session process stops responding, `Ctrl+C` restarts the session process. This also applies when a cancel or a queue clear waits for more than one second. Recovery never starts automatically. Before you do an interrupted action again, check `/tasks` and the transcript.
 </Note>
 
-If sending fails, Atomic restores your unsent text (including pasted content) ahead of anything typed meanwhile and keeps later queued messages in order. See [Application keybindings](/keybindings#application).
+If a send fails, Atomic puts your unsent text, also pasted content, back in the editor. The restored text comes before the text that you typed while Atomic tried to send it. Later queued messages stay in order. For more information, see [Application keybindings](/keybindings#application).
 
 ## Sessions and project instructions
 
-Atomic saves sessions automatically in `~/.atomic/workflows/journal.sqlite` by default, with opt-in JSONL directories and shared PostgreSQL session storage. Resume from the shell with `atomic -c`, `atomic -r`, `atomic --session SESSION_ID`, `atomic --fork SESSION_ID`, `atomic --name "SESSION_NAME"`, `atomic --import EXPORT_FILE`, or run ephemerally with `atomic --no-session`. See [Manage sessions](/sessions), [Manage context and compaction](/compaction), and [CLI session options](/reference/cli#session-options).
+By default, Atomic saves sessions automatically in `~/.atomic/workflows/journal.sqlite`. You can also select JSONL directories or shared PostgreSQL session storage. To resume from the shell, use one of these commands:
 
-Atomic loads project instructions (`AGENTS.override.md`, `AGENTS.md`, or `CLAUDE.md`) automatically for trusted projects and supports `SYSTEM.md` and `APPEND_SYSTEM.md`. See [Add project instructions](/getting-started/project-instructions) or disable them for one run with `--no-context-files` (`-nc`).
+- `atomic -c`
+- `atomic -r`
+- `atomic --session SESSION_ID`
+- `atomic --fork SESSION_ID`
+- `atomic --name "SESSION_NAME"`
+- `atomic --import EXPORT_FILE`
 
-To search or read earlier sessions from inside a conversation, use `history://`. See [Recall earlier work](/sessions#recalling-earlier-work).
+To run without a saved session, use `atomic --no-session`. For more information, see [Manage sessions](/sessions), [Manage context and compaction](/compaction), and [CLI session options](/reference/cli#session-options).
+
+In trusted projects, Atomic loads project instructions (`AGENTS.override.md`, `AGENTS.md`, or `CLAUDE.md`) automatically. Atomic also supports `SYSTEM.md` and `APPEND_SYSTEM.md`. For more information, see [Add project instructions](/getting-started/project-instructions). To disable project instructions for one run, use `--no-context-files` (`-nc`).
+
+To search or read earlier sessions from a conversation, use `history://`. For more information, see [Recall earlier work](/sessions#recalling-earlier-work).
 
 ## Export and share sessions {#exporting-and-sharing-sessions}
 
 Use these commands to export, import, or share saved sessions:
 
-- **Export to HTML or JSONL:** Run `/export [OUTPUT_PATH]`. Without a filename, Atomic writes `atomic-session-SESSION_ID.html` in the current directory (or `atomic-session-FILE_NAME.html`, named after the JSONL file, on JSONL stores). Pass a path ending in `.jsonl` (case-insensitive) to export the active branch as JSONL. Wrap paths containing spaces in matching quotes (`"..."` or `'...'`). In exported HTML, press `T` to toggle thinking blocks, `O` to toggle tool output, and `H` to show hidden custom messages.
-- **Import a JSONL export:** Run `/import EXPORT_FILE`. Atomic asks for confirmation before replacing the current session.
-- **Share with `/share`:** Exports a copy of the session as `session.jsonl` (stripping worktree snapshot contents and large tool-output blobs), uploads it as a secret GitHub gist with `gh`, and prints both:
-  - **`Share URL`:** Opens the gist in `https://bastani.ai/session/` (override with [`ATOMIC_SHARE_VIEWER_URL`](/environment-variables)).
+- **Export to HTML or JSONL:** Run `/export [OUTPUT_PATH]`.
+  - With no filename, Atomic writes `atomic-session-SESSION_ID.html` in the current directory. On JSONL stores, the name comes from the JSONL file: `atomic-session-FILE_NAME.html`.
+  - To export the active branch as JSONL, give a path that ends in `.jsonl`. The extension is not case-sensitive.
+  - If a path contains spaces, put it in matching quotes (`"..."` or `'...'`).
+  - In the exported HTML, use these keys: `T` toggles thinking blocks, `O` toggles tool output, and `H` shows hidden custom messages.
+- **Import a JSONL export:** Run `/import EXPORT_FILE`. Atomic asks you to confirm before it replaces the current session.
+- **Share with `/share`:** This command exports a copy of the session as `session.jsonl`. The copy does not contain worktree snapshot contents or large blobs of tool output. Atomic uploads the copy as a secret GitHub gist with `gh`. Then it shows two URLs:
+  - **`Share URL`:** Opens the gist in `https://bastani.ai/session/`. To use a different viewer, set [`ATOMIC_SHARE_VIEWER_URL`](/environment-variables).
   - **`Gist`:** The raw GitHub gist URL.
 
-`/share` requires the GitHub CLI (`gh`) installed and signed in (`gh auth login`). Press `Esc` or `Ctrl+C` during upload to cancel.
+`/share` needs the GitHub CLI (`gh`). `gh` must be installed and signed in (`gh auth login`). To cancel during the upload, press `Esc` or `Ctrl+C`.
 
 <Warning>
-Treat exported and shared sessions as sensitive. Transcripts can include source code, file paths, and credentials—review a session before sharing it with anyone who has the link.
+Exported and shared sessions are sensitive. Transcripts can contain source code, file paths, and credentials. Examine a session before you share it. All persons who have the link can see the session.
 </Warning>
 
 ## Troubleshoot interactive mode
 
-Check these common fixes if interactive mode behaves unexpectedly:
+If interactive mode does not work as you expect, examine these frequent problems:
 
-- **`!` and `!!` commands are disabled:** You are viewing a subagent transcript. Press `←` on an empty prompt to return to `main`, then run the command.
-- **`/reload` is refused:** Atomic blocks `/reload` while a reply is streaming or compacting. Wait for the turn to settle or press `Esc`, then run `/reload`.
-- **`Alt+Enter` toggles fullscreen on Windows Terminal:** Use `Ctrl+Q` to queue a follow-up and `Alt+Q` to pull queued messages back on Windows and WSL.
-- **Session or extension dialog stops responding:** Press `Ctrl+C` to close a stuck extension dialog or restart a stalled session process, then check `/tasks` before retrying.
+- **`!` and `!!` commands are disabled:** You view the transcript of a subagent. Press `←` on an empty prompt to go to `main`. Then run the command.
+- **Atomic refuses `/reload`:** Atomic blocks `/reload` while a reply streams or while compaction runs. Wait until the turn is complete, or press `Esc`. Then run `/reload`.
+- **`Alt+Enter` toggles fullscreen in Windows Terminal:** On Windows and WSL, use `Ctrl+Q` to queue a follow-up. Use `Alt+Q` to get queued messages back.
+- **A session or an extension dialog stops responding:** Press `Ctrl+C`. This closes a stuck extension dialog, or restarts a session process that stopped. Then check `/tasks` before you try again.
 
 ## Next steps
 
 <Columns cols={2}>
   <Card title="CLI reference" href="/reference/cli">
-    Every flag, subcommand, model-matching rule, and exit code.
+    All flags, subcommands, model-matching rules, and exit codes.
   </Card>
   <Card title="Slash commands" href="/slash-commands">
-    Complete list of built-in and bundled extension slash commands.
+    The complete list of built-in slash commands and the slash commands of bundled extensions.
   </Card>
   <Card title="Keybindings" href="/keybindings">
     All keyboard shortcuts, picker controls, and custom keybindings.
   </Card>
   <Card title="How Atomic works" href="/how-atomic-works">
-    Mental model of the turn loop, responsive UI, and context assembly.
+    The model of the turn loop, the responsive UI, and context assembly.
   </Card>
 </Columns>

@@ -4,9 +4,9 @@ sidebarTitle: "Configure Atomic"
 description: "Locate Atomic's configuration files, set global defaults in settings.json, and override settings per project."
 ---
 
-This guide shows where Atomic stores configuration files, how to create a global `~/.atomic/agent/settings.json`, and how trusted project overrides in `.atomic/settings.json` merge over your global defaults. For the complete list of keys and defaults, see [Settings reference](/settings).
+Use this guide to find the configuration files of Atomic and to make a global `~/.atomic/agent/settings.json` file. The guide also explains how the overrides in `.atomic/settings.json` of a trusted project merge over your global defaults. For the complete list of keys and defaults, see the [Settings reference](/settings).
 
-You can edit either settings file by hand or run `/settings` inside an interactive session to change common options. Both files use strict JSON (no `//` comments and no trailing commas).
+You can edit the settings files manually. To change frequent options, you can also run `/settings` in an interactive session. Both files use strict JSON: no `//` comments and no trailing commas.
 
 ## Before you begin
 
@@ -14,71 +14,71 @@ Complete [Install Atomic](/getting-started/installation) and [Authenticate a pro
 
 ## Decide where each setting belongs
 
-Use the following table to locate the right configuration file, command, or flag:
+Use the following table to find the correct configuration file, command, or flag:
 
 | What you want to configure | Where to put it | Guide |
 | --- | --- | --- |
 | Subscriptions, API keys, and cloud credentials | `/login`, `~/.atomic/agent/auth.json`, or provider environment variables | [Model providers](/providers) |
-| Everyday model selection, thinking defaults, and fallbacks | `/model`, `/scoped-models`, or `settings.json` | [Choose a model](/models/choose-a-model) |
+| Daily model selection, thinking defaults, and fallbacks | `/model`, `/scoped-models`, or `settings.json` | [Choose a model](/models/choose-a-model) |
 | Custom models, local servers, proxies, overrides, and remote compactors | `~/.atomic/agent/models.json` | [Configure custom models](/models) |
 | Persistent preferences, tools, compaction, retries, and themes | `~/.atomic/agent/settings.json` and `.atomic/settings.json` | [Settings reference](/settings) |
 | Local SQLite, JSONL, or shared PostgreSQL session storage | `storage` or `sessions.storage`, or `atomic storage join` | [Session storage](/storage) |
 | Worktree snapshots | `snapshots` in `settings.json` | [Worktree snapshots](/worktree-snapshots) |
 | Keyboard shortcuts | `~/.atomic/agent/keybindings.json` | [Keybindings](/keybindings) |
-| One-run overrides for a single command | CLI flags (`--model`, `--models`, `--tools`, `--storage`) | [CLI reference](/reference/cli) |
+| Overrides for one command | CLI flags (`--model`, `--models`, `--tools`, `--storage`) | [CLI reference](/reference/cli) |
 | Process, CI, terminal, and diagnostic overrides | `ATOMIC_*` environment variables | [Environment variables](/environment-variables) |
 
 <Note>
-Building extensions or embedding Atomic in TypeScript? Extensions can register custom provider APIs and OAuth flows ([Build custom providers](/custom-provider)), and TypeScript hosts can pass settings and session storage programmatically ([Use the TypeScript SDK](/sdk) and [SDK session storage](/sdk/storage)).
+**Extensions and TypeScript hosts:** Extensions can register custom provider APIs and OAuth flows. For more information, see [Build custom providers](/custom-provider). TypeScript hosts can give settings and session storage in code. For more information, see [Use the TypeScript SDK](/sdk) and [SDK session storage](/sdk/storage).
 </Note>
 
 ## Configuration files and directories
 
-Atomic reads configuration from two scopes: global files in your home directory and optional project files inside a trusted repository.
+Atomic reads configuration from two scopes: global files in your home directory, and optional project files in a trusted repository.
 
 ### Global files (`~/.atomic/`)
 
-Set `ATOMIC_CODING_AGENT_DIR` to relocate `~/.atomic/agent/`. On Windows, the default global config folder is `%USERPROFILE%\.atomic\agent\`. When a file doesn't exist in `~/.atomic/agent/`, Atomic checks legacy `~/.pi/agent/` where supported. The following table lists Atomic's global files and directories:
+To use a different location for `~/.atomic/agent/`, set `ATOMIC_CODING_AGENT_DIR`. On Windows, the default global configuration folder is `%USERPROFILE%\.atomic\agent\`. When a file does not exist in `~/.atomic/agent/`, Atomic examines the legacy folder `~/.pi/agent/` where it supports this folder. The following table shows the global files and directories of Atomic:
 
 | Path | Purpose |
 | --- | --- |
-| `~/.atomic/agent/settings.json` | Global preferences, defaults, tools, session storage, snapshots, compaction, and packages ([Settings reference](/settings)) |
-| `~/.atomic/agent/auth.json` | Saved OAuth tokens and API keys from `/login` and `atomic auth login` ([Model providers](/providers)) |
-| `~/.atomic/agent/models.json` | Custom chat, classifier, and compactor models, proxies, and overrides ([Configure custom models](/models)) |
-| `~/.atomic/agent/models-store.json` | Cached provider model catalogs refreshed in the background |
-| `~/.atomic/agent/keybindings.json` | Custom keyboard shortcuts ([Keybindings](/keybindings)) |
-| `~/.atomic/agent/mcp.json` | Global MCP server configurations ([MCP servers](/mcp-servers)) |
-| `~/.atomic/agent/trust.json` | Saved per-project trust decisions ([Project trust](/security#project-trust)) |
-| `~/.atomic/agent/SYSTEM.md`, `APPEND_SYSTEM.md` | Global system prompt replacement or standing instructions ([Add project instructions](/getting-started/project-instructions)) |
-| `~/.atomic/agent/blueprint.yaml` | Global environment setup blueprint for restored worktrees ([Resume on any machine](/guides/resume-on-any-machine)) |
-| `~/.atomic/agent/extensions/`, `skills/`, `prompts/`, `themes/` | User-level extensions, skills, prompt templates, and themes |
-| `~/.atomic/agent/sessions/` | Opt-in JSONL session files when JSONL session storage is selected ([JSONL storage](/storage/jsonl)) |
-| `~/.atomic/agent/snapshot-bases/` | Verified read-only (`0444`) prepared base disk images and stat stamps (`snapshots.baseCacheDir`) |
-| `~/.atomic/agent/snapshot-images/` | Active sparse worktree disk images and local chain and restore markers (`snapshots.imageDir`) |
-| `~/.atomic/agent/snapshot-cache/` | Verified local read-through cache for cloud snapshot storage ([Store snapshots in the cloud](/worktree-snapshots/cloud-storage)) |
-| `~/.atomic/agent/worktree-snapshots/` | Environment blueprint build logs, differential build ledger, and exported `$ENVRC` files ([Resume on any machine](/guides/resume-on-any-machine)) |
-| `~/.atomic/agent/bin/`, `cache/` | Managed helper binaries (`fd`, `rg`) and extension compile cache |
-| `~/.atomic/agent/atomic-debug.log` | Debug event log and `/debug` dumps ([Diagnostics and debugging](/development#debugging)) |
-| `~/.atomic/workflows/journal.sqlite` | Default local SQLite database for session conversations ([SQLite storage](/storage/sqlite)); snapshot data lives in `snapshots.storage` |
-| `~/.atomic/web-search.json` | Web-access search provider settings and shortcuts ([Web access](/web-access)) |
+| `~/.atomic/agent/settings.json` | Global preferences, defaults, tools, session storage, snapshots, compaction, and packages ([Settings reference](/settings)). |
+| `~/.atomic/agent/auth.json` | Saved OAuth tokens and API keys from `/login` and `atomic auth login` ([Model providers](/providers)). |
+| `~/.atomic/agent/models.json` | Custom chat, classifier, and compactor models, proxies, and overrides ([Configure custom models](/models)). |
+| `~/.atomic/agent/models-store.json` | Cached provider model catalogs. Atomic refreshes them in the background. |
+| `~/.atomic/agent/keybindings.json` | Custom keyboard shortcuts ([Keybindings](/keybindings)). |
+| `~/.atomic/agent/mcp.json` | Global MCP server configurations ([MCP servers](/mcp-servers)). |
+| `~/.atomic/agent/trust.json` | Saved trust decisions for each project ([Project trust](/security#project-trust)). |
+| `~/.atomic/agent/SYSTEM.md`, `APPEND_SYSTEM.md` | Global replacement of the system prompt, or global standing instructions ([Add project instructions](/getting-started/project-instructions)). |
+| `~/.atomic/agent/blueprint.yaml` | Global environment setup blueprint for restored worktrees ([Resume on any machine](/guides/resume-on-any-machine)). |
+| `~/.atomic/agent/extensions/`, `skills/`, `prompts/`, `themes/` | Extensions, skills, prompt templates, and themes at the user level. |
+| `~/.atomic/agent/sessions/` | JSONL session files, when you select JSONL session storage ([JSONL storage](/storage/jsonl)). |
+| `~/.atomic/agent/snapshot-bases/` | Verified read-only (`0444`) prepared base disk images and stat stamps (`snapshots.baseCacheDir`). |
+| `~/.atomic/agent/snapshot-images/` | Active sparse worktree disk images, and local chain and restore markers (`snapshots.imageDir`). |
+| `~/.atomic/agent/snapshot-cache/` | Verified local read-through cache for cloud snapshot storage ([Store snapshots in the cloud](/worktree-snapshots/cloud-storage)). |
+| `~/.atomic/agent/worktree-snapshots/` | Build logs of the environment blueprint, the differential build ledger, and exported `$ENVRC` files ([Resume on any machine](/guides/resume-on-any-machine)). |
+| `~/.atomic/agent/bin/`, `cache/` | Managed helper binaries (`fd`, `rg`) and the extension compile cache. |
+| `~/.atomic/agent/atomic-debug.log` | Debug event log and `/debug` dumps ([Diagnostics and debugging](/development#debugging)). |
+| `~/.atomic/workflows/journal.sqlite` | The default local SQLite database for session conversations ([SQLite storage](/storage/sqlite)). Snapshot data is in `snapshots.storage`. |
+| `~/.atomic/web-search.json` | Search provider settings and shortcuts for web access ([Web access](/web-access)). |
 
 ### Project files (`.atomic/` and repository root)
 
-Atomic checks `.atomic/` first, then legacy `.pi/` at lower precedence. The following table lists Atomic's project-level files and whether they require project trust:
+Atomic examines `.atomic/` first. Then it examines the legacy folder `.pi/`, which has a lower precedence. The following table shows the project files of Atomic, and if they need project trust:
 
-| Path | Requires trust | Purpose |
+| Path | Needs trust | Purpose |
 | --- | --- | --- |
-| `.atomic/settings.json` | Yes | Project-specific setting overrides |
-| `.atomic/mcp.json` | Yes | Project MCP servers ([MCP servers](/mcp-servers)) |
-| `.atomic/blueprint.yaml` | Yes | Repository setup blueprint for cross-machine resume ([Resume on any machine](/guides/resume-on-any-machine)) |
-| `.atomic/SYSTEM.md`, `APPEND_SYSTEM.md` | Yes | Project system prompt replacement or appendix ([Add project instructions](/getting-started/project-instructions)) |
-| `.atomic/extensions/`, `skills/`, `prompts/`, `themes/`, `agents/` | Yes | Project-local extensions, skills, templates, themes, and custom subagents (legacy `.atomic/workflows/` is also trust-gated) |
-| `AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md` | Yes | Project instructions at the repo root or subdirectories ([Add project instructions](/getting-started/project-instructions)) |
-| `.atomic/todos/` | No | File-based task items managed by the built-in `todo` tool ([Built-in tools](/tools)) |
+| `.atomic/settings.json` | Yes | Setting overrides for the project. |
+| `.atomic/mcp.json` | Yes | Project MCP servers ([MCP servers](/mcp-servers)). |
+| `.atomic/blueprint.yaml` | Yes | Repository setup blueprint for resume on a different machine ([Resume on any machine](/guides/resume-on-any-machine)). |
+| `.atomic/SYSTEM.md`, `APPEND_SYSTEM.md` | Yes | Project replacement of the system prompt, or an appendix to it ([Add project instructions](/getting-started/project-instructions)). |
+| `.atomic/extensions/`, `skills/`, `prompts/`, `themes/`, `agents/` | Yes | Project extensions, skills, templates, themes, and custom subagents. The legacy `.atomic/workflows/` folder also needs trust. |
+| `AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md` | Yes | Project instructions at the repository root or in subdirectories ([Add project instructions](/getting-started/project-instructions)). |
+| `.atomic/todos/` | No | File-based task items that the built-in `todo` tool manages ([Built-in tools](/tools)). |
 
 ## Create a global settings file {#example}
 
-Add `"$schema"` for editor validation and autocomplete, then set your defaults in `~/.atomic/agent/settings.json`:
+Make the file `~/.atomic/agent/settings.json`. Add `"$schema"` for validation and autocomplete in your editor. Then set your defaults:
 
 ```json
 {
@@ -104,28 +104,33 @@ Add `"$schema"` for editor validation and autocomplete, then set your defaults i
 }
 ```
 
-In this example, `enabledModels` limits startup fallback, `Ctrl+P` cycling, `/model`, and child subagents to authenticated models matching `"claude-*"` or `"gpt-5*"`. Omit it or set `[]` to allow all authenticated models. See [Model scope (`enabledModels`)](/settings#enabledmodels).
+In this example, `enabledModels` limits the models that Atomic uses for startup fallback, `Ctrl+P` cycling, `/model`, and child subagents. Only authenticated models that match `"claude-*"` or `"gpt-5*"` are available. To allow all authenticated models, remove the key or set it to `[]`. For more information, see [Model scope (`enabledModels`)](/settings#enabledmodels).
 
-Run `/reload` inside an open session (or restart Atomic) to apply manual edits to `settings.json`.
+To apply manual edits to `settings.json`, run `/reload` in an open session. You can also restart Atomic.
 
 ## Override settings per project {#project-overrides}
 
 <Warning>
-Project settings in `.atomic/settings.json` (and legacy `.pi/settings.json`) load only after you trust the project. Interactive sessions prompt once; non-interactive runs skip untrusted project settings unless you pass `--approve` (`-a`) or set global `defaultProjectTrust` to `"always"`. See [Project trust](/security#project-trust).
+Project settings in `.atomic/settings.json` and the legacy `.pi/settings.json` load only after you trust the project. Interactive sessions ask you one time. Non-interactive runs skip untrusted project settings. To load them in a non-interactive run, add `--approve` (`-a`), or set the global `defaultProjectTrust` to `"always"`. For more information, see [Project trust](/security#project-trust).
 </Warning>
 
-When a project is trusted, `.atomic/settings.json` merges over `~/.atomic/agent/settings.json` using these rules:
+When a project is trusted, `.atomic/settings.json` merges over `~/.atomic/agent/settings.json`. The merge obeys these rules:
 
-- **Nested objects merge recursively:** Override a single nested key (such as `compaction.reserveTokens`) without repeating its siblings.
-- **`storage` and `sessions.storage` replace as whole objects:** Setting either key in a project file replaces the global object instead of merging fields.
-- **Resource arrays combine across scopes:** `packages`, `extensions`, `skills`, `prompts`, and `themes` combine entries from global and project settings. When both scopes name the same package, the project entry wins. Use `!pattern` or `-exact` exclusions to hide a resource. Setting `"packages": []` in `.atomic/settings.json` clears only a legacy `.pi/settings.json` in the same project, not your global `~/.atomic/agent/settings.json`.
-- **Other arrays and scalars replace global values:** Keys such as `enabledModels`, `fallbackModels`, `npmCommand`, `resume.cache`, and scalar settings replace the global value. Setting `"enabledModels": []` in a project file clears a global model scope for that project.
-- **`defaultTools` supports additive modifiers:** A project `defaultTools` array containing only `+tool` or `-tool` entries layers onto global `defaultTools`. Any plain tool name or `[]` replaces the global list.
-- **Global-only keys ignore project values:** Security-sensitive and host-level keys such as `defaultProjectTrust`, `httpProxy`, and `debug` are read only from global settings (see [Settings reference](/settings) for every global-only key). Project `storage` applies only to sessions—not Intercom multi-node routing—and `atomic update` reads `npmCommand` only from global settings.
+- **Nested objects merge recursively:** You can override one nested key, such as `compaction.reserveTokens`. You do not have to repeat the other keys of that object.
+- **`storage` and `sessions.storage` replace the full object:** If a project file sets one of these keys, the project object replaces the global object. Atomic does not merge their fields.
+- **Resource arrays combine across scopes:** `packages`, `extensions`, `skills`, `prompts`, and `themes` combine the entries from the global and the project settings.
+  - When both scopes name the same package, the project entry has priority.
+  - To hide a resource, use a `!pattern` or `-exact` exclusion.
+  - `"packages": []` in `.atomic/settings.json` clears only a legacy `.pi/settings.json` in the same project. It does not clear your global `~/.atomic/agent/settings.json`.
+- **Other arrays and scalars replace the global values:** Examples are `enabledModels`, `fallbackModels`, `npmCommand`, `resume.cache`, and all scalar settings. For example, `"enabledModels": []` in a project file clears a global model scope for that project.
+- **`defaultTools` supports additive modifiers:** A project `defaultTools` array with only `+tool` or `-tool` entries changes the global `defaultTools` list. A plain tool name, or `[]`, replaces the global list.
+- **Atomic ignores project values for global-only keys:** Atomic reads keys that are sensitive for security or that apply to the host only from the global settings. Examples are `defaultProjectTrust`, `httpProxy`, and `debug`. For all global-only keys, see the [Settings reference](/settings).
+  - The project `storage` key applies only to sessions. It does not apply to Intercom multi-node routing.
+  - `atomic update` reads `npmCommand` only from the global settings.
 
-### Example: adjust tools and skills for one repository
+### Example: change tools and skills for one repository {#example-adjust-tools-and-skills-for-one-repository}
 
-To enable `tool_search`, disable `codemode`, and hide a global skill inside one repository, add `.atomic/settings.json`:
+This example `.atomic/settings.json` enables `tool_search`, disables `codemode`, and hides a global skill in one repository:
 
 ```json
 {
@@ -136,7 +141,7 @@ To enable `tool_search`, disable `codemode`, and hide a global skill inside one 
 
 ### Example: override one nested compaction field
 
-Global `~/.atomic/agent/settings.json`:
+The global `~/.atomic/agent/settings.json` contains these settings:
 
 ```json
 {
@@ -148,7 +153,7 @@ Global `~/.atomic/agent/settings.json`:
 }
 ```
 
-Project `.atomic/settings.json`:
+The project `.atomic/settings.json` contains this override:
 
 ```json
 {
@@ -158,7 +163,7 @@ Project `.atomic/settings.json`:
 }
 ```
 
-Resulting settings for the project:
+These are the settings that apply in the project:
 
 ```json
 {
@@ -172,25 +177,25 @@ Resulting settings for the project:
 
 ## Troubleshoot configuration
 
-Check these causes if a setting doesn't take effect:
+If a setting does not apply, examine these causes:
 
-- **Settings file rejected at startup:** Check for trailing commas or `//` comments—`settings.json` must be strict JSON. Add `"$schema"` at the top so your editor flags syntax and key errors immediately.
-- **Project `.atomic/settings.json` doesn't apply:** Confirm the project is trusted (`/trust` in interactive mode, or `--approve` in print mode), and check that the setting isn't global-only in [Settings reference](/settings).
-- **Unexpected session storage behavior after setting project `storage`:** Remember that `storage` and `sessions.storage` replace as whole objects rather than merging field by field, and project `storage` doesn't change Intercom's multi-node routing. Run `atomic storage status` to inspect which selection won.
+- **Atomic refuses the settings file at startup:** Examine the file for trailing commas or `//` comments. `settings.json` must be strict JSON. Add `"$schema"` at the top, so that your editor shows syntax and key errors immediately.
+- **The project `.atomic/settings.json` does not apply:** Make sure that the project is trusted. Use `/trust` in interactive mode, or `--approve` in print mode. Also make sure that the setting is not global-only in the [Settings reference](/settings).
+- **Session storage does not behave as you expect after you set the project `storage`:** `storage` and `sessions.storage` replace the full object, and Atomic does not merge their fields. Also, the project `storage` does not change the multi-node routing of Intercom. To see which selection applies, run `atomic storage status`.
 
 ## Next steps
 
 <Columns cols={2}>
   <Card title="Settings reference" href="/settings">
-    Every supported key, type, default, and global-only rule.
+    All supported keys, types, defaults, and global-only rules.
   </Card>
   <Card title="Choose a model" href="/models/choose-a-model">
-    Switch models daily, scope cycling, and configure fallbacks.
+    Change models daily, set the model scope for cycling, and configure fallbacks.
   </Card>
   <Card title="Session storage" href="/storage">
-    Choose between local SQLite, JSONL, and shared PostgreSQL for conversations.
+    Select local SQLite, JSONL, or shared PostgreSQL for conversations.
   </Card>
   <Card title="CLI reference" href="/reference/cli">
-    Override configuration for a single run with CLI flags.
+    Override the configuration for one run with CLI flags.
   </Card>
 </Columns>
