@@ -48,7 +48,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, extname, join, parse, posix, relative, resolve } from "node:path";
+import { basename, dirname, extname, join, parse, posix, resolve } from "node:path";
 import { promisify } from "node:util";
 import { createTimeoutSignal, sleepFor } from "@bastani/atomic-timers";
 import { createChildProcessEnvironment } from "../../utils/child-process.ts";
@@ -2595,20 +2595,13 @@ async function resolvePosixMountLookupTarget(
 		const reason = error instanceof Error ? error.message : String(error);
 		if (code !== "ENOENT") {
 			// When the caller is already inside `abs` and an ancestor lost traverse permission (EACCES),
-			// `/proc/self/cwd` still yields the exact kernel-canonical path of the held working directory.
+			// live `/proc/self/cwd` confirms `abs` is a live physical ancestor directory (requiring
+			// non-deleted `realCwd === process.cwd()` and `isSameOrInsidePath(abs, realCwd)` with no suffix rewrite).
 			if (code === "EACCES" && process.platform === "linux") {
 				try {
-					const cwd = process.cwd();
-					if (isSameOrInsidePath(abs, cwd)) {
-						const rel = relative(abs, cwd);
-						const realCwd = await readlink("/proc/self/cwd");
-						if (!realCwd.endsWith(" (deleted)")) {
-							if (rel === "") return { target: realCwd, resolved: true };
-							const suffix = `/${rel}`;
-							if (realCwd.endsWith(suffix) && realCwd.length > suffix.length) {
-								return { target: realCwd.slice(0, -suffix.length), resolved: true };
-							}
-						}
+					const realCwd = await readlink("/proc/self/cwd");
+					if (!realCwd.endsWith(" (deleted)") && realCwd === process.cwd() && isSameOrInsidePath(abs, realCwd)) {
+						return { target: abs, resolved: true };
 					}
 				} catch {
 					// Fall through to unresolved.
