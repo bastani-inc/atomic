@@ -941,7 +941,7 @@ async function acquireOpenLock(
 				throw new Error(`${dirname(filePath)} was removed`);
 			}
 			if (readOnly && !(await pathExists(target))) {
-				await releaseOpenLock(held);
+				await releaseOpenLock(held, directoryHeld);
 				return undefined;
 			}
 			return held;
@@ -1108,7 +1108,7 @@ async function releaseOpenLock(openLock: HeldOpenLock | undefined, directoryHeld
 		const exclusive = (await openLocks()?.tryAdvisoryLockAsync?.(openLock.path, 0)) ?? null;
 		if (exclusive !== null) {
 			try {
-				await rm(openLock.path, { force: true });
+				if (directoryHeld === undefined || directoryHeld()) await rm(openLock.path, { force: true });
 			} finally {
 				exclusive.release();
 			}
@@ -3123,11 +3123,8 @@ async function openOnOwnThread(
 
 /**
  * Ensures `targetFile` exists inside a caller-held directory without creating missing parent directories, returning
- * its file identity so SQLite can open it with `mode=rw` (never creating a stray file inside a replacement directory).
- */
-/**
- * Ensures `targetFile` exists inside a caller-held directory without creating missing parent directories, returning
- * its file identity so SQLite can open it with `mode=rw` without creating a file on its worker thread.
+ * its file identity so SQLite can open it with `mode=rw` without creating a file on its worker thread (or bound by
+ * `expectedFile` on Windows paths over `WINDOWS_SQLITE_PLAIN_PATH_LIMIT`, where SQLite requires the `\\?\` form).
  *
  * When the file already exists (`EEXIST`), reads its identity with `stat` only: opening and closing a raw descriptor
  * on an existing SQLite file would drop this process's POSIX advisory (`fcntl`) locks on other open connections.
@@ -3231,15 +3228,6 @@ export async function openNodeSqliteDatabase(
 		if (!readOnly && targetFile !== undefined) {
 			if (directoryHeld !== undefined) {
 				if (!directoryHeld()) throw new Error(`${dirname(targetFile)} was removed`);
-				if (
-					!isInMemoryDatabase(path) &&
-					process.platform === "win32" &&
-					win32.resolve(targetFile).length > WINDOWS_SQLITE_PLAIN_PATH_LIMIT
-				) {
-					throw new Error(
-						`Cannot open SQLite database at "${targetFile}" in existing-only mode: Windows path exceeds ${WINDOWS_SQLITE_PLAIN_PATH_LIMIT} characters`,
-					);
-				}
 			} else {
 				await mkdir(dirname(targetFile), { recursive: true, mode: 0o700 });
 			}
@@ -3265,7 +3253,12 @@ export async function openNodeSqliteDatabase(
 		let effectiveExpected = expectedFile;
 		if (directoryHeld !== undefined && !readOnly && targetFile !== undefined && !isInMemoryDatabase(path)) {
 			const preparedFile = await ensureHeldDatabaseFile(targetFile, directoryHeld);
-			openPath = `${pathToFileURL(targetFile).href}?mode=rw`;
+			// Windows paths over 240 chars need the `\\?\` plain-path form (`sqliteFilePath`), which SQLite cannot open
+			// via `file:...?mode=rw` without `LongPathsEnabled`; keeping `path` there preserves durable wake queues on
+			// deep Windows directories while still refusing parent directory recreation and failing closed on hold loss.
+			if (process.platform !== "win32" || win32.resolve(targetFile).length <= WINDOWS_SQLITE_PLAIN_PATH_LIMIT) {
+				openPath = `${pathToFileURL(targetFile).href}?mode=rw`;
+			}
 			if (effectiveExpected === undefined && preparedFile.identity !== undefined) {
 				effectiveExpected = {
 					target: heldOpenLock?.target ?? (await databaseRealPath(targetFile)),

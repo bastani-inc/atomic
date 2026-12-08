@@ -294,31 +294,74 @@ test("a stale opener whose hold is lost after file creation refuses without dele
 	}
 });
 
+function longWindowsIntercomPath(base: string): {
+	readonly agentDir: string;
+	readonly intercom: string;
+	readonly path: string;
+} {
+	const targetLen = 248;
+	const fixedLen = join(base, "agent", "intercom", "ended-child-queue.sqlite").length;
+	const segments: string[] = [];
+	let remaining = Math.max(1, targetLen - fixedLen);
+	while (remaining > 0) {
+		const chunk = Math.min(remaining, 40);
+		segments.push("d".repeat(chunk));
+		remaining -= chunk + 1;
+	}
+	const agentDir = join(base, ...segments, "agent");
+	const intercom = join(agentDir, "intercom");
+	const path = join(intercom, "ended-child-queue.sqlite");
+	assert.ok(path.length > 240, `expected Windows path > 240 chars, got ${path.length}`);
+	return { agentDir, intercom, path };
+}
+
 test.runIf(process.platform === "win32")(
-	"refuses a held-directory open over the Windows plain-path limit instead of opening create-capable",
+	"opens a local wake queue durably over the Windows plain-path limit",
 	async () => {
-		const base = directory();
-		const targetLen = 248;
-		const fixedLen = join(base, "intercom", "ended-child-queue.sqlite").length;
-		const segments: string[] = [];
-		let remaining = Math.max(1, targetLen - fixedLen);
-		while (remaining > 0) {
-			const chunk = Math.min(remaining, 40);
-			segments.push("d".repeat(chunk));
-			remaining -= chunk + 1;
-		}
-		const intercom = join(base, ...segments, "intercom");
+		const { intercom, path } = longWindowsIntercomPath(directory());
 		mkdirSync(intercom, { recursive: true, mode: 0o700 });
-		const path = join(intercom, "ended-child-queue.sqlite");
-		assert.ok(path.length > 240, `expected Windows path > 240 chars, got ${path.length}`);
 		const hold = holdDirectory(intercom);
 		assert.ok(hold);
 		try {
-			await assert.rejects(
-				openLocalEndedChildQueueStore(path, "broker-win-long", false, {}, () => hold.held()),
-				/existing-only mode/,
+			const first = await openLocalEndedChildQueueStore(path, "broker-win-long-1", false, {}, () => hold.held());
+			assert.equal(await first.add(entry("m-win-long")), "added");
+			await first.close();
+
+			const second = await openLocalEndedChildQueueStore(path, "broker-win-long-2", false, {}, () => hold.held());
+			opened.push(second);
+			assert.deepEqual(
+				(await second.load()).rows.map((row) => row.messageId),
+				["m-win-long"],
 			);
-			assert.equal(existsSync(path), false, "must not create a database file when refusing a long Windows path");
+		} finally {
+			hold.release();
+		}
+	},
+);
+
+test.runIf(process.platform === "win32")(
+	"does not recreate a removed directory over the Windows plain-path limit",
+	async () => {
+		const { agentDir, intercom, path } = longWindowsIntercomPath(directory());
+		mkdirSync(intercom, { recursive: true, mode: 0o700 });
+		const hold = holdDirectory(intercom);
+		assert.ok(hold);
+		try {
+			let removed = false;
+			const held = () => {
+				const ok = hold.held();
+				if (!removed) {
+					removed = true;
+					rmSync(agentDir, { recursive: true, force: true });
+				}
+				return ok;
+			};
+			await assert.rejects(
+				openLocalEndedChildQueueStore(path, "broker-win-long-rm", false, {}, held),
+				/was removed/,
+			);
+			assert.equal(existsSync(intercom), false, "the removed long Windows Intercom directory must not be recreated");
+			assert.equal(existsSync(agentDir), false, "the removed long Windows agent directory must not be recreated");
 		} finally {
 			hold.release();
 		}
