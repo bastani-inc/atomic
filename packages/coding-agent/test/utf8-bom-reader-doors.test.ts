@@ -1,11 +1,10 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { resolvePackageDirFrom } from "../src/config-package-identity.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { resolveExtensionEntries } from "../src/core/package-manager-resource-files.ts";
-import { migrateAuthJsonConfigValues } from "../src/migrations-config-values.ts";
 
 const temporaryDirectories: string[] = [];
 
@@ -50,26 +49,5 @@ describe("UTF-8 BOM reader doors", () => {
 
 		expect(resolvePackageDirFrom(companionDirectory)).toBe(appDirectory);
 		await expect(resolveExtensionEntries(extensionDirectory)).resolves.toEqual([join(extensionDirectory, "main.ts")]);
-	});
-
-	it("migrates BOM-prefixed credential config values", () => {
-		const directory = temporaryDirectory("migration");
-		const authPath = join(directory, "auth.json");
-		const previous = process.env.ATOMIC_BOM_MIGRATION_KEY;
-		process.env.ATOMIC_BOM_MIGRATION_KEY = "configured";
-		try {
-			writeFileSync(
-				authPath,
-				`\uFEFF${JSON.stringify({ provider: { type: "api_key", key: "ATOMIC_BOM_MIGRATION_KEY" } })}`,
-			);
-
-			expect(migrateAuthJsonConfigValues(directory)).toHaveLength(1);
-			expect(JSON.parse(readFileSync(authPath, "utf-8"))).toEqual({
-				provider: { type: "api_key", key: "$ATOMIC_BOM_MIGRATION_KEY" },
-			});
-		} finally {
-			if (previous === undefined) delete process.env.ATOMIC_BOM_MIGRATION_KEY;
-			else process.env.ATOMIC_BOM_MIGRATION_KEY = previous;
-		}
 	});
 });

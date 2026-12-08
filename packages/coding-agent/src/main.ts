@@ -138,13 +138,7 @@ import {
 	unreadableTrustSettingsDiagnostics,
 } from "./main-stdio.ts";
 import type { MainOptions } from "./main-types.ts";
-import {
-	removeSavedModelRoutingSettings,
-	removeSavedModelRoutingSettingsAsync,
-	runMigrations,
-	runMigrationsAsync,
-	showDeprecationWarnings,
-} from "./migrations.ts";
+import { runMigrations, runMigrationsAsync } from "./migrations.ts";
 import { shouldUseFullscreenTui } from "./modes/interactive/fullscreen-environment.ts";
 import { initTheme, stopThemeWatcher } from "./modes/interactive/theme/global-theme.ts";
 import { createRuntimeForMode } from "./modes/interactive-engine/create-isolated-runtime.ts";
@@ -154,7 +148,7 @@ import { ENGINE_SHUTDOWN_GRACE_MS } from "./modes/rpc/rpc-client-process.js";
 import { isRpcTransportFailure } from "./modes/rpc/rpc-transport-error.ts";
 import { handlePackageCommandParseOutcome, parsePackageCommand } from "./package-manager-cli-parser.ts";
 import { canonicalizePath, canonicalizePathAsync } from "./utils/canonical-path.ts";
-import { deferDeprecationWarnings, loadShownDeprecationNotices } from "./utils/deprecation.js";
+import { deferDeprecationWarnings } from "./utils/deprecation.js";
 import {
 	readInteractiveEngineBootstrap,
 	takeInteractiveEngineBootstrapArg,
@@ -256,7 +250,6 @@ export async function main(argv: string[], options?: MainOptions) {
 		process.exit(1);
 	}
 	const agentDir = getAgentDir();
-	loadShownDeprecationNotices(agentDir);
 	// The interactive engine sends its warnings to the host, which shows them, rather than writing them to its stderr.
 	if (engineEnv.child === "1") deferDeprecationWarnings();
 	// A package command's help or usage mistake, and `config`'s help, usage mistake, or missing terminal, end here,
@@ -280,9 +273,6 @@ export async function main(argv: string[], options?: MainOptions) {
 			return;
 		}
 	}
-	// Before the first settings load, so a removed routing setting is not also reported as ignored. When another process
-	// holds the file, its migration below tries again, and the load's "ignored" warning waits for that.
-	removeSavedModelRoutingSettings(cwd, { retryLater: true });
 	const bootstrapSettingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
 	if (!inheritsDebugSetting()) setDebugSetting(bootstrapSettingsManager.getDebug());
 	applyHttpProxySettings(bootstrapSettingsManager.getGlobalSettings().httpProxy);
@@ -534,7 +524,6 @@ export async function main(argv: string[], options?: MainOptions) {
 	const beginStartupInputCapture = (
 		sessionCwd: string,
 		sessionSelectionComplete = false,
-		deprecationWarningCount = 0,
 	): EarlyInputCapture | undefined =>
 		startEarlyInputCapture({
 			enabled: computeStartupInputCaptureEnabled({
@@ -547,16 +536,13 @@ export async function main(argv: string[], options?: MainOptions) {
 					(resolvedSkillPaths?.length ?? 0) +
 					(resolvedPromptTemplatePaths?.length ?? 0) +
 					(resolvedThemePaths?.length ?? 0),
-				deprecationWarningCount,
 				sessionSelectionComplete,
 			}),
 		});
 	let startupEarlyInputCapture = beginStartupInputCapture(cwd);
 	// Run migrations after computing startup project trust so project-local migrations
 	// cannot read or mutate untrusted project config before approval.
-	const { migratedAuthProviders: migratedProviders, deprecationWarnings } = runMigrations(cwd, {
-		projectTrusted: startupProjectTrusted,
-	});
+	runMigrations(cwd, { projectTrusted: startupProjectTrusted });
 	time("runMigrations");
 
 	const startupSettingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: startupProjectTrusted });
@@ -928,14 +914,7 @@ export async function main(argv: string[], options?: MainOptions) {
 										closeTrustInventory();
 										projectTrustByCwd.set(cwd, trusted);
 										engineLiveness?.trustDecision("projects", cwd, trusted);
-										if (trusted && !initialProjectTrusted) {
-											migrateAfterTrust = true;
-											// Before the project's settings load, so its removed routing settings are not also reported as ignored.
-											await removeSavedModelRoutingSettingsAsync(cwd, {
-												projectTrusted: true,
-												retryLater: true,
-											});
-										}
+										if (trusted && !initialProjectTrusted) migrateAfterTrust = true;
 										// Print, JSON and RPC modes cannot ask, so say what an untrusted project loses (#4223).
 										const ignored = ignoredProjectSettingsWarning(cwd, {
 											trusted,
@@ -1557,7 +1536,7 @@ export async function main(argv: string[], options?: MainOptions) {
 			(hasProjectTrustInputs(sessionCwd) ? projectTrustStore.get(sessionCwd) : true) ??
 			startupDefaultProjectTrust === "always";
 		isolateInteractiveHost &&= storagePinned || selectedProjectTrusted;
-		startupEarlyInputCapture ??= beginStartupInputCapture(sessionCwd, true, deprecationWarnings.length);
+		startupEarlyInputCapture ??= beginStartupInputCapture(sessionCwd, true);
 		autoTrustOnReloadCwd =
 			parsed.projectTrustOverride === undefined && !hasProjectTrustInputs(sessionCwd) ? sessionCwd : undefined;
 
@@ -1625,11 +1604,6 @@ export async function main(argv: string[], options?: MainOptions) {
 	}
 	initTheme(settingsManager.getTheme(), appMode === "interactive");
 	time("initTheme");
-
-	// Show deprecation warnings in interactive mode
-	if (appMode === "interactive" && deprecationWarnings.length > 0) {
-		await showDeprecationWarnings(deprecationWarnings);
-	}
 	startupEarlyInputCapture ??= beginStartupInputCapture(sessionCwd, true);
 
 	const scopedModels = [...session.scopedModels];
@@ -1710,7 +1684,6 @@ export async function main(argv: string[], options?: MainOptions) {
 		});
 		const { InteractiveMode } = await import("./modes/interactive/interactive-mode.ts");
 		const interactiveMode = new InteractiveMode(runtime, {
-			migratedProviders,
 			startupDiagnostics,
 			resumeNotices: [...worktreeRestoreDiagnostics, ...preOpenNotices],
 			modelFallbackMessage,

@@ -95,7 +95,6 @@ export function makeHarness(cwd: string): Harness {
 		config: { parallel: { concurrency: 4, maxTasks: 50 } },
 		tempArtifactsDir: join(cwd, "..", "artifacts"),
 		getSubagentSessionRoot: () => join(cwd, "..", "sessions"),
-		expandTilde: (value) => value,
 		discoverAgents: () => ({ agents: [agent] }),
 		runtime: {
 			runSync: async (_cwd, _agents, name, task, options): Promise<SingleResult> => {

@@ -123,15 +123,15 @@ export function argumentStarts(args: string[]): number[] {
 }
 
 /**
- * Per-run snapshot flags that `atomic` no longer takes, and the variable that sets the same thing for one run. They took
- * a value, often a file path, so the value after one is refused with the flag, never read as a prompt or an `@file`.
+ * Flags `atomic` no longer takes that took a value, often a credential file path. They are refused while the command
+ * line is parsed, with their value, so the value is never read as a prompt or an `@file` and no store opens.
  */
-const SNAPSHOT_VALUE_FLAGS_FOR_VARIABLES: ReadonlyMap<string, string> = new Map([
-	["--snapshots-storage", "ATOMIC_SNAPSHOTS_STORAGE"],
-	["--snapshots-credential-file", "ATOMIC_SNAPSHOTS_CREDENTIAL_FILE"],
-	["--snapshots-base-storage", "ATOMIC_SNAPSHOTS_BASE_STORAGE"],
-	["--snapshots-base-credential-file", "ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE"],
-	["--snapshots-chain", "ATOMIC_SNAPSHOTS_CHAIN"],
+const REMOVED_VALUE_FLAGS: ReadonlySet<string> = new Set([
+	"--snapshots-storage",
+	"--snapshots-credential-file",
+	"--snapshots-base-storage",
+	"--snapshots-base-credential-file",
+	"--snapshots-chain",
 ]);
 
 function parseArgumentList(args: string[], starts: number[]): Args {
@@ -226,14 +226,10 @@ function parseArgumentList(args: string[], starts: number[]): Args {
 			result.snapshotsEnabled = true;
 		} else if (arg === "--no-snapshots") {
 			result.snapshotsEnabled = false;
-		} else if (SNAPSHOT_VALUE_FLAGS_FOR_VARIABLES.has(arg.split("=", 1)[0]!)) {
-			const flag = arg.split("=", 1)[0]!;
+		} else if (REMOVED_VALUE_FLAGS.has(arg.split("=", 1)[0]!)) {
 			const next = args[i + 1];
 			if (!arg.includes("=") && next !== undefined && !next.startsWith("-")) i++;
-			result.diagnostics.push({
-				type: "error",
-				message: `Unknown option: ${flag}. To set it for one run, set ${SNAPSHOT_VALUE_FLAGS_FOR_VARIABLES.get(flag)} instead.`,
-			});
+			result.diagnostics.push({ type: "error", message: `Unknown option: ${arg.split("=", 1)[0]}` });
 		} else if (arg === "--models" && i + 1 < args.length) {
 			result.models = args[++i]
 				.split(",")

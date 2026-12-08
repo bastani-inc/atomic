@@ -203,7 +203,6 @@ test("parallel executor fall-through reports cancelled children instead of inter
 			config: { parallel: { concurrency: 4, maxTasks: 50 } },
 			tempArtifactsDir: join(root, "artifacts"),
 			getSubagentSessionRoot: () => join(root, "sessions"),
-			expandTilde: (value) => value,
 			discoverAgents: () => ({ agents: [sampleAgent()] }),
 			runtime: {
 				runSync: async (_cwd, _agents, agentName, task) => cancelledExecutorResult(agentName, task),
@@ -265,7 +264,6 @@ test("a mixed interrupt and parent-cancelled parallel set keeps recovered cancel
 			config: { parallel: { concurrency: 4, maxTasks: 50 } },
 			tempArtifactsDir: join(root, "artifacts"),
 			getSubagentSessionRoot: () => join(root, "sessions"),
-			expandTilde: (value) => value,
 			discoverAgents: () => ({ agents: [sampleAgent(), { ...sampleAgent(), name: "reviewer" }] }),
 			runtime: {
 				runSync: async (_cwd, _agents, agentName, task) =>
@@ -334,7 +332,6 @@ test("an error whose cause is abort does not hide a sibling user interrupt", asy
 			config: { parallel: { concurrency: 4, maxTasks: 50 } },
 			tempArtifactsDir: join(root, "artifacts"),
 			getSubagentSessionRoot: () => join(root, "sessions"),
-			expandTilde: (value) => value,
 			discoverAgents: () => ({ agents: [sampleAgent(), { ...sampleAgent(), name: "reviewer" }] }),
 			runtime: {
 				runSync: async (_cwd, _agents, agentName, task) =>
@@ -484,7 +481,6 @@ test("parallel executor attributes shared progress.md only to the first progress
 			config: { parallel: { concurrency: 4, maxTasks: 50 } },
 			tempArtifactsDir: join(root, "artifacts"),
 			getSubagentSessionRoot: () => join(root, "sessions"),
-			expandTilde: (value) => value,
 			discoverAgents: () => ({ agents: [{ ...sampleAgent(), defaultProgress: true }] }),
 			runtime: {
 				runSync: async (_cwd, _agents, agentName, task, options) => {
@@ -538,7 +534,6 @@ test("artifacts-disabled parallel cancel cites the surviving shared progress.md"
 			config: { parallel: { concurrency: 4, maxTasks: 50 } },
 			tempArtifactsDir: join(root, "artifacts"),
 			getSubagentSessionRoot: () => join(root, "sessions"),
-			expandTilde: (value) => value,
 			discoverAgents: () => ({ agents: [{ ...sampleAgent(), defaultProgress: true }] }),
 			runtime: {
 				runSync: async (_cwd, _agents, agentName, task, options) => {
@@ -610,7 +605,6 @@ test("parallel cancel cites a precreated progress.md only because the file exist
 			config: { parallel: { concurrency: 4, maxTasks: 50 } },
 			tempArtifactsDir: join(root, "artifacts"),
 			getSubagentSessionRoot: () => join(root, "sessions"),
-			expandTilde: (value) => value,
 			discoverAgents: () => ({ agents: [{ ...sampleAgent(), defaultProgress: true }] }),
 			runtime: {
 				runSync: async (_cwd, _agents, agentName, task, options) => {
@@ -683,7 +677,6 @@ test("parent cancellation still reports worktree diffs from finished siblings", 
 			config: { parallel: { concurrency: 4, maxTasks: 50 } },
 			tempArtifactsDir: join(root, "artifacts"),
 			getSubagentSessionRoot: () => join(root, "sessions"),
-			expandTilde: (value) => value,
 			discoverAgents: () => ({ agents: [sampleAgent()] }),
 			runtime: {
 				runSync: async (_cwd, _agents, agentName, task, options) => {

@@ -1411,7 +1411,7 @@ export function renderSubagentToolCall(args: SubagentParamsLike, theme: Theme, c
 	const burst = getBurstDisplay(context.toolCallId);
 	if (burst && !burst.owner) return new ToolBlockGroup([]);
 	if (args.action) {
-		const target = args.agent || args.id || args.runId || (args.all ? "all" : "");
+		const target = args.agent || args.id || (args.all ? "all" : "");
 		return new Text(
 			`${theme.fg("toolTitle", theme.bold("Agent"))}${theme.fg("text", `(${firstDisplayLine(args.action)}${target ? ` · ${firstDisplayLine(target)}` : ""})`)}`,
 			0,

@@ -126,7 +126,6 @@ function makeExecutor(input: {
 		config: { parallel: input.parallel ?? { concurrency: 4, maxTasks: 50 } },
 		tempArtifactsDir: join(input.cwd, "artifacts"),
 		getSubagentSessionRoot: () => join(input.cwd, "sessions"),
-		expandTilde: (p) => p,
 		discoverAgents: () => ({ agents: input.agents }),
 		runtime: { runSync: input.runSync },
 	};

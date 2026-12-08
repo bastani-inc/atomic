@@ -411,7 +411,6 @@ export interface SubagentChildLaunch {
 	readonly outputPath?: string;
 	readonly outputMode?: OutputMode;
 	readonly maxOutput?: MaxOutputConfig;
-	readonly share?: boolean;
 }
 
 /** The launch data of a child about to wait for a slot in its run; see {@link SubagentChildLaunch}. */
@@ -440,7 +439,6 @@ export function subagentChildLaunch(
 		...(options.outputPath ? { outputPath: options.outputPath } : {}),
 		...(options.outputMode ? { outputMode: options.outputMode } : {}),
 		...(options.maxOutput ? { maxOutput: options.maxOutput } : {}),
-		...(options.share === undefined ? {} : { share: options.share }),
 	};
 }
 

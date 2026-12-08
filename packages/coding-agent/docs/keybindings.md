@@ -47,7 +47,7 @@ Keep the following rules in mind when you edit `keybindings.json`:
 Watch for two behaviors when you edit `keybindings.json`:
 
 - **Unrecognized key strings unbind defaults:** Setting a valid action ID to an unrecognized key string (such as `"bogus"` or `"ctrl+ctrl+p"`) replaces its default keys and unbinds the action with no warning, because the string never matches any keypress.
-- **Legacy names rewrite the file in place:** If your file contains older pre-namespaced action names (such as `cursorUp`, `expandTools`, `app.tasks.inspect`, or `app.tasks.cancel`), Atomic migrates them automatically on startup and rewrites `~/.atomic/agent/keybindings.json` in place (sorting known keys and dropping any legacy key whose namespaced equivalent is already present).
+- **Only current action names bind keys:** Atomic ignores the old action names without a namespace, such as `cursorUp`, `expandTools`, and `app.tasks.inspect`. Change each old name to its current ID, such as `tui.editor.cursorUp`, `app.tools.expand`, `app.list.open`, and `app.list.stop`. For every current ID, see [All actions](#all-actions).
 </Warning>
 
 ## Key format

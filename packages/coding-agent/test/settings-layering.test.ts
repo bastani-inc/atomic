@@ -5,7 +5,7 @@ import { join } from "node:path";
 import lockfile from "proper-lockfile";
 import { afterEach, beforeEach, describe, test } from "vitest";
 import { SettingsManager } from "../src/core/settings-manager.ts";
-import { FileSettingsStorage, InMemorySettingsStorage } from "../src/core/settings-storage.ts";
+import { FileSettingsStorage } from "../src/core/settings-storage.ts";
 
 let root: string;
 let agentDir: string;
@@ -139,36 +139,6 @@ describe("each settings file is validated on its own (#5049)", () => {
 		const manager = globalLayeredManager({ themes: 7 }, { themes: ["./pi-theme.json"] });
 
 		assert.deepEqual(manager.getThemePaths(), ["./pi-theme.json"]);
-	});
-});
-
-describe("legacy keys are migrated per file before layering (#5049)", () => {
-	test(".atomic routerModel wins over .pi decisionModel (#5049)", () => {
-		const manager = projectManager({ routerModel: "a/new" }, { decisionModel: "b/old" });
-		assert.equal(manager.getProjectSettings().decisionModel, "a/new");
-	});
-
-	test(".atomic websockets wins over .pi transport (#5049)", () => {
-		const manager = projectManager({ websockets: true }, { transport: "sse" });
-		assert.equal(manager.getProjectSettings().transport, "websocket");
-	});
-
-	test(".atomic queueMode wins over .pi steeringMode (#5049)", () => {
-		const manager = projectManager({ queueMode: "all" }, { steeringMode: "one-at-a-time" });
-		assert.equal(manager.getProjectSettings().steeringMode, "all");
-	});
-
-	test(".atomic retry.maxDelayMs wins over .pi retry.provider.maxRetryDelayMs (#5049)", () => {
-		const manager = projectManager(
-			{ retry: { maxDelayMs: 5000 } },
-			{ retry: { provider: { maxRetryDelayMs: 1000 } } },
-		);
-		assert.equal(manager.getProjectSettings().retry?.provider?.maxRetryDelayMs, 5000);
-	});
-
-	test("~/.atomic/agent queueMode wins over ~/.pi/agent steeringMode (#5049)", () => {
-		const manager = globalLayeredManager({ queueMode: "all" }, { steeringMode: "one-at-a-time" });
-		assert.equal(manager.getSteeringMode(), "all");
 	});
 });
 
@@ -333,26 +303,6 @@ describe("wrong-typed values are reported again after being fixed (#5049)", () =
 		assert.deepEqual(
 			manager.drainErrors().map(({ invalidKey }) => invalidKey),
 			["extensions"],
-		);
-	});
-});
-
-describe("legacy skills.customDirectories entries are validated (#5049)", () => {
-	test("wrong-typed legacy entries are dropped and reported (#5049)", () => {
-		const storage = new InMemorySettingsStorage();
-		storage.withLock("global", () => JSON.stringify({ skills: { customDirectories: [1, "./a"] } }));
-
-		const manager = SettingsManager.fromStorage(storage);
-
-		assert.deepEqual(manager.getGlobalSettings().skills, ["./a"]);
-		assert.deepEqual(
-			manager.drainErrors().map(({ invalidKey, error }) => ({ invalidKey, message: error.message })),
-			[
-				{
-					invalidKey: "skills.customDirectories[0]",
-					message: '"skills.customDirectories[0]" must be string, not number; ignoring it.',
-				},
-			],
 		);
 	});
 });

@@ -94,7 +94,6 @@ describe("subagent pre-spawn model candidate filtering", () => {
 				runId: "parallel-known-providers",
 				sessionDirForIndex: () => undefined,
 				sessionManagerForIndex: async () => undefined,
-				shareEnabled: false,
 				artifactConfig: {
 					enabled: false,
 					includeInput: false,
@@ -159,7 +158,6 @@ describe("subagent pre-spawn model candidate filtering", () => {
 				runId: "parallel-metadata",
 				sessionDirForIndex: () => undefined,
 				sessionManagerForIndex: async () => undefined,
-				shareEnabled: false,
 				artifactConfig: {
 					enabled: false,
 					includeInput: false,

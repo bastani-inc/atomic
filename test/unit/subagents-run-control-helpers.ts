@@ -428,7 +428,6 @@ export function harness(options: { ownerless?: boolean; answer?: (task: string) 
 		config: {},
 		tempArtifactsDir: join(cwd, "artifacts"),
 		getSubagentSessionRoot: () => join(cwd, "sessions"),
-		expandTilde: (value) => value,
 		discoverAgents: (_cwd, scope) => {
 			if (state.agentDiscoveryError) throw state.agentDiscoveryError;
 			return { agents: state.agentDefined ? discoverInScope(state.agents, scope) : [] };

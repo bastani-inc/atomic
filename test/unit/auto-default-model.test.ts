@@ -29,10 +29,7 @@ import {
 import { Compile } from "typebox/compile";
 import { afterEach, test, vi } from "vitest";
 
-import {
-	clearDeprecationWarningsForTests,
-	setDeprecationWarningSink,
-} from "../../packages/coding-agent/src/utils/deprecation.js";
+import { clearDeprecationWarningsForTests } from "../../packages/coding-agent/src/utils/deprecation.js";
 import { loadAgentsFromDirWithDiagnostics } from "../../packages/subagents/src/agents/agent-loaders.js";
 import { applyAgentConfig } from "../../packages/subagents/src/agents/agent-management-helpers.js";
 import { readMergedSubagentSettings } from "../../packages/subagents/src/agents/agent-overrides.js";
@@ -64,13 +61,6 @@ afterEach(async () => {
 	vi.restoreAllMocks();
 	clearDeprecationWarningsForTests();
 });
-
-/** The console warnings that name a removed routing option. */
-function routingWarnings(warn: { readonly mock: { readonly calls: readonly (readonly unknown[])[] } }): string[] {
-	return warn.mock.calls
-		.map((call) => String(call[0]))
-		.filter((message) => /modelRouting|modelConstraints|taskNeeds|parallelSlot/.test(message));
-}
 
 function tempDir(prefix: string): string {
 	const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -281,7 +271,6 @@ function executorFor(
 		config: { intercomBridge: { mode: "off" }, parallel: { concurrency: 4, maxTasks: 50 } },
 		tempArtifactsDir: join(cwd, "artifacts"),
 		getSubagentSessionRoot: () => join(cwd, "sessions"),
-		expandTilde: (value) => value,
 		discoverAgents: () => ({ agents: [agent] }),
 		runtime: { runSync },
 	});
@@ -370,23 +359,14 @@ test("explicit subagent models are unchanged by the default model", async () => 
 });
 
 for (const mode of LAUNCH_MODES) {
-	test(`a ${mode} launch still passing taskNeeds and modelConstraints runs with them ignored`, async () => {
-		const legacy = {
-			taskNeeds: { work: "coding", difficulty: "hard" },
-			modelConstraints: { allowedModels: ["x/y"] },
-		};
-		const params = prepareSubagentArguments(launchParams(mode, legacy));
-		assert.equal(Compile(SubagentParams).Check(params), true, "the tool schema accepts the call");
-		const f = await launchFixture({
-			agentModel: mode.endsWith("agent") ? "auto" : undefined,
-			settings: WITH_DEFAULT,
-		});
-		const result = await f.call(params as SubagentParamsLike);
-		assert.notEqual(result.isError, true, JSON.stringify(result.content));
-		const options = f.runSync.mock.calls[0]![4];
-		assert.equal(options.modelOverride, `${DEFAULT_ID}:high`);
-		assert.equal(Object.hasOwn(options, "modelConstraints"), false);
-		assert.deepEqual(f.requests, []);
+	test(`a ${mode} launch passing the removed taskNeeds or modelConstraints is refused at the top level and ignored in a task`, () => {
+		const params = prepareSubagentArguments(
+			launchParams(mode, {
+				taskNeeds: { work: "coding", difficulty: "hard" },
+				modelConstraints: { allowedModels: ["x/y"] },
+			}),
+		);
+		assert.equal(Compile(SubagentParams).Check(params), !mode.startsWith("single"));
 	});
 }
 
@@ -419,48 +399,6 @@ test("agent files and agent config updates that still set taskNeeds or modelCons
 	applyAgentConfig(updated, { modelConstraints: { allowedModels: ["x/y"] }, taskNeeds: { work: "coding" } });
 	assert.equal(Object.hasOwn(updated, "modelConstraints"), false);
 	assert.equal(Object.hasOwn(updated, "taskNeeds"), false);
-});
-
-test("subagent calls that still pass modelConstraints or taskNeeds warn once per option, not per call", () => {
-	const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-	for (let call = 0; call < 3; call++) {
-		prepareSubagentArguments({ agent: "worker", task: "Task", modelConstraints: { allowedModels: ["x/y"] } });
-		prepareSubagentArguments({ tasks: [{ agent: "worker", task: "Task", taskNeeds: { work: "coding" } }] });
-	}
-	const warnings = routingWarnings(warn);
-	assert.equal(warnings.length, 2, warnings.join("\n"));
-	assert.ok(warnings.some((message) => message.includes('"modelConstraints"')));
-	assert.ok(warnings.some((message) => message.includes('"taskNeeds"')));
-	for (const message of warnings) assert.match(message, /ignored/);
-	prepareSubagentArguments({ agent: "worker", task: "Task" });
-	assert.equal(routingWarnings(warn).length, 2, "a call without removed fields does not warn");
-});
-
-test("agent files that still set modelConstraints or taskNeeds warn once that the fields are ignored", async () => {
-	const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-	const dir = tempDir("atomic-auto-default-agent-warning-");
-	writeFileSync(
-		join(dir, "legacy.md"),
-		[
-			"---",
-			"name: legacy",
-			"description: Legacy",
-			"model: auto",
-			"modelConstraints:",
-			"  allowedModels:",
-			"    - x/y",
-			"taskNeeds:",
-			"  work: coding",
-			"---",
-			"Body",
-		].join("\n"),
-	);
-	await loadAgentsFromDirWithDiagnostics(dir, "user");
-	await loadAgentsFromDirWithDiagnostics(dir, "user");
-	const warnings = routingWarnings(warn);
-	assert.equal(warnings.length, 2, warnings.join("\n"));
-	assert.ok(warnings.some((message) => message.includes('"modelConstraints"')));
-	assert.ok(warnings.some((message) => message.includes('"taskNeeds"')));
 });
 
 test(
@@ -531,7 +469,7 @@ test(
 // Settings
 // ---------------------------------------------------------------------------------------------------------------
 
-test("saved modelRouting and router settings load without error and are dropped", () => {
+test("saved modelRouting and routerModel settings load without error and change nothing", () => {
 	const root = tempDir("atomic-auto-default-settings-");
 	const agentDir = join(root, "agent");
 	const cwd = join(root, "project");
@@ -548,37 +486,11 @@ test("saved modelRouting and router settings load without error and are dropped"
 	writeFileSync(join(cwd, ".atomic", "settings.json"), JSON.stringify({ modelRouting: ["not-an-object"] }));
 	const manager = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
 	assert.deepEqual(manager.drainErrors(), []);
-	const settings = manager.getSettings();
-	assert.equal(Object.hasOwn(settings, "modelRouting"), false);
-	assert.equal(Object.hasOwn(settings, "routerModel"), false);
-	assert.equal(Object.hasOwn(manager.getProjectSettings(), "modelRouting"), false);
-	assert.equal(settings.theme, "dark", "kept settings survive the migration");
-	assert.equal(manager.getDecisionModel(), "x/y", "the legacy decision-model name still migrates");
+	assert.equal(manager.getSettings().theme, "dark");
+	assert.notEqual(manager.getDecisionModel(), "x/y", "routerModel is not read as the decision model");
 });
 
-test("a modelRouting setting is dropped with one warning that its restrictions no longer apply", async () => {
-	const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-	const root = tempDir("atomic-auto-default-settings-warning-");
-	const agentDir = join(root, "agent");
-	const cwd = join(root, "project");
-	mkdirSync(agentDir, { recursive: true });
-	mkdirSync(join(cwd, ".atomic"), { recursive: true });
-	const saved = { modelRouting: { excludedProviders: ["anthropic"] } };
-	writeFileSync(join(agentDir, "settings.json"), JSON.stringify(saved));
-	writeFileSync(join(cwd, ".atomic", "settings.json"), JSON.stringify(saved));
-	const manager = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
-	await manager.reload();
-	SettingsManager.inMemory(saved as Settings).applyOverrides(saved as Settings);
-	const warnings = routingWarnings(warn);
-	assert.equal(warnings.length, 1, warnings.join("\n"));
-	assert.match(warnings[0]!, /"modelRouting"/);
-	assert.match(warnings[0]!, /no longer limit/);
-	SettingsManager.inMemory({ theme: "dark" });
-	assert.equal(routingWarnings(warn).length, 1, "settings without the key do not warn");
-});
-
-test("saved builtin agent overrides that still set modelConstraints warn once that it is ignored", async () => {
-	const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+test("saved builtin agent overrides that still set modelConstraints load with it ignored", async () => {
 	const file = join(tempDir("atomic-auto-default-override-"), "settings.json");
 	writeFileSync(
 		file,
@@ -589,42 +501,18 @@ test("saved builtin agent overrides that still set modelConstraints warn once th
 		}),
 	);
 	const first = await readMergedSubagentSettings([file]);
-	await readMergedSubagentSettings([file]);
 	assert.equal(first.settings.overrides.worker?.model, "auto");
 	assert.equal(Object.hasOwn(first.settings.overrides.worker!, "modelConstraints"), false);
-	const warnings = routingWarnings(warn);
-	assert.equal(warnings.length, 1, warnings.join("\n"));
-	assert.match(warnings[0]!, /"modelConstraints"/);
 });
 
-test("while a UI owns the terminal, removed-option warnings go to it instead of being written over the screen", async () => {
-	const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-	const shown: string[] = [];
-	const restore = setDeprecationWarningSink((message) => shown.push(message));
-	try {
-		SettingsManager.inMemory({ modelRouting: { excludedProviders: ["x"] } } as Settings);
-		prepareSubagentArguments({ agent: "worker", task: "Task", taskNeeds: { work: "coding" } });
-	} finally {
-		restore();
-	}
-	assert.deepEqual(routingWarnings(warn), [], "nothing is written to the terminal");
-	assert.equal(shown.length, 2, shown.join("\n"));
-	for (const option of ["modelRouting", "taskNeeds"])
-		assert.ok(
-			shown.some((message) => message.includes(`"${option}"`)),
-			option,
-		);
-});
-
-test("SDK settings and overrides carrying modelRouting load and drop it", async () => {
+test("SDK settings and overrides carrying modelRouting load without error", async () => {
 	for (const modelRouting of [{ allowedProviders: ["anthropic"] }, "invalid", ["not-an-object"]]) {
 		const input = { defaultThinkingLevel: "high", modelRouting } as Settings;
 		const manager = SettingsManager.inMemory(input);
 		manager.applyOverrides({ modelRouting } as Settings);
 		assert.deepEqual(manager.drainErrors(), [], JSON.stringify(modelRouting));
-		assert.equal(Object.hasOwn(manager.getSettings(), "modelRouting"), false);
 		assert.equal(manager.getDefaultThinkingLevel(), "high");
 		await manager.reload();
-		assert.equal(Object.hasOwn(manager.getSettings(), "modelRouting"), false);
+		assert.equal(manager.getDefaultThinkingLevel(), "high");
 	}
 });

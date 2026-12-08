@@ -23,10 +23,12 @@ Atomic loads, validates, and saves `settings.json` using these rules:
 - **Durations.** Numeric timeouts, delays, and intervals must be finite and non-negative. Atomic names invalid settings when it loads the file. Retry fields with invalid values fall back to the next settings scope or the default; invalid transport timeouts still stop requests that use them. Options that accept a duration such as `30s` or `"disabled"` keep accepting it.
 - **Automatic startup defaults.** Interactive model or thinking switches (`/model`, `/thinking`, or cycling shortcuts) save `defaultProvider`, `defaultModel`, `defaultThinkingLevel`, and `modelThinkingLevels`. `/scoped-models` saves `enabledModels`. SDK calls, session restores, and automatic fallbacks don't overwrite saved defaults unless you request it.
 - **Editor schema and safe merges.** Add `"$schema": "https://raw.githubusercontent.com/bastani-inc/atomic/main/packages/coding-agent/schemas/settings.schema.json"` for editor completion and validation. Atomic preserves `$schema`, unknown keys (such as extension settings like `subagents.agentOverrides`), symlinks, and concurrent external edits. Saving writes only changed fields to `.atomic` (and only changed keys inside object settings such as `modelThinkingLevels`).
-- **Scope merging and legacy `.pi` files.** Within one scope, `.atomic` overrides `.pi` per file, so legacy `queueMode` in `.atomic` beats `steeringMode` in `.pi`, and setting an array to `[]` in `.atomic` clears the `.pi` array in that scope. Across global and project scopes, `packages`, `extensions`, `skills`, `prompts`, and `themes` combine rather than replace; setting `"packages": []` in `.atomic/settings.json` clears only a legacy `.pi/settings.json` in that project, not global `~/.atomic/agent/settings.json`. Non-resource arrays (`enabledModels`, `fallbackModels`, `npmCommand`, `resume.cache`) replace the global array. Legacy `skills` objects (`{ "enableSkillCommands": ..., "customDirectories": [...] }`) migrate automatically on load.
+- **Scope merging and legacy `.pi` files.** Within one scope, `.atomic` overrides `.pi` for each file. For example, `steeringMode` in `.atomic` overrides `steeringMode` in `.pi`. An array set to `[]` in `.atomic` clears the `.pi` array in that scope. Across global and project scopes, `packages`, `extensions`, `skills`, `prompts`, and `themes` combine and do not replace each other. In a project, `"packages": []` in `.atomic/settings.json` clears only a legacy `.pi/settings.json` in that project, not the global `~/.atomic/agent/settings.json`. Arrays that are not resources (`enabledModels`, `fallbackModels`, `npmCommand`, `resume.cache`) replace the global array.
 
 <Note>
-**Validation and invalid values.** Load-time type checks validate **top-level keys and top-level list entries** (plus deprecated `skills` object fields), ignoring wrong-typed values with a one-time warning without rewriting your file. Wrong-typed fields nested inside object settings (such as `retry.maxRetries`, `compaction.enabled`, `terminal.showImages`, or `search.contextBefore`) don't emit a load-time warning and either fall back to defaults or pass through the setting reader—use `$schema` in your editor to catch nested mistakes.
+**Validation and invalid values.** When Atomic loads settings, it checks the type of **top-level keys and top-level list entries**. Atomic ignores a value of the wrong type and shows a warning one time. Atomic does not change your file.
+
+A field of the wrong type inside an object setting gives no warning at load time. Examples are `retry.maxRetries`, `compaction.enabled`, `terminal.showImages`, and `search.contextBefore`. Atomic uses the default for such a field, or the setting reader gets the value as it is. To find these mistakes, use `$schema` in your editor.
 
 A few settings fail strictly instead of falling back:
 
@@ -314,7 +316,7 @@ The following settings control how queued messages are delivered, which transpor
 | --- | --- | --- | --- |
 | `steeringMode` | string | `"all"` | How many queued steering messages the agent's next request takes: `"all"` takes every one queued by then, in the order sent; `"one-at-a-time"` takes the oldest and leaves the rest for the requests after it |
 | `followUpMode` | string | `"one-at-a-time"` | Follow-up message delivery: `"one-at-a-time"` or `"all"` |
-| `transport` | string | `"auto"` | Multi-transport provider preference: `"auto"`, `"websocket-cached"`, `"websocket"`, or `"sse"` (legacy boolean `websockets` migrates here) |
+| `transport` | string | `"auto"` | Multi-transport provider preference: `"auto"`, `"websocket-cached"`, `"websocket"`, or `"sse"` |
 | `websocketConnectTimeoutMs` | number or string | `15000` | WebSocket handshake timeout (ms, duration string, or `"disabled"`/`0`) |
 | `streamDeadlineMs` | number or string | `300000` | Longest gap without new content after a provider stream opens (ms, a duration such as `"5m"`, or `"disabled"`/`0`). Pings, empty updates, and metadata don't reset the timer |
 
@@ -384,7 +386,7 @@ The following settings control retries and request timeouts:
 | `retry.fallbackOnContentFilter` | boolean | `true` | Advance to next `fallbackModels` entry on content-filter refusals (such as OpenAI HTTP 422 `cyber_policy`); `false` retries on the same model |
 | `retry.provider.timeoutMs` | number | `httpIdleTimeoutMs` | Time limit in ms for request setup and for receiving HTTP response headers after sending. Defaults to `httpIdleTimeoutMs` (10 min). Disabling that setting disables Atomic's default request deadline. Passing `0` times out immediately |
 | `retry.provider.maxRetries` | number | unset | Provider client retries. Most providers default to `0` so agent-level retry controls backoff; Amazon Bedrock keeps AWS SDK defaults when unset, and classifier APIs default to `2` |
-| `retry.provider.maxRetryDelayMs` | number | `60000` (60 seconds) | Longest server-requested retry wait across providers, including Amazon Bedrock. A longer wait advances chat to the next fallback; `0` disables that limit and waits the full time the server requests. The legacy `retry.maxDelayMs` setting migrates here. |
+| `retry.provider.maxRetryDelayMs` | number | `60000` (60 seconds) | Longest server-requested retry wait across providers, including Amazon Bedrock. A longer wait advances chat to the next fallback; `0` disables that limit and waits the full time the server requests. |
 
 <Warning>
 Don't set `retry.provider.timeoutMs` to `0` to disable timeouts. It makes an HTTP request time out immediately; setup still uses the default limit. Leave `retry.provider.timeoutMs` unset and set `httpIdleTimeoutMs` to `0` or `"disabled"` instead. The OpenAI, Azure OpenAI, and Anthropic SDKs still enforce their own request timeout of at most about 24.8 days. If that timeout expires, Atomic treats it as an ordinary transient request failure.
@@ -593,7 +595,7 @@ The following table lists every supported `snapshots.*` setting in `settings.jso
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
-| `snapshots.on` | boolean | `false` | Request worktree snapshots on (`true`) or off (`false`) in `settings.json`. Snapshots run only when valid `snapshots.storage` is also configured. Managed by `atomic snapshots on` and `atomic snapshots off` (which also remove any leftover 0.10.x `snapshots.enabled` key). |
+| `snapshots.on` | boolean | `false` | Request worktree snapshots on (`true`) or off (`false`) in `settings.json`. Snapshots run only when valid `snapshots.storage` is also configured. `atomic snapshots on` and `atomic snapshots off` write this key. |
 | `snapshots.storage` | string | None | Credential-free snapshot storage URL (`az://`, `abfss://`, `https://ACCOUNT.blob.core.windows.net/...`, `https://ACCOUNT.dfs.core.windows.net/...`, `s3://`, `gs://`, or `file://`). Database URLs and URLs carrying credentials are rejected. |
 | `snapshots.baseStorage` | string | None | Optional separate credential-free storage URL for shared read-only prepared repository bases. |
 | `snapshots.chain` | string | None | Optional snapshot chain identifier for worktrees shared across sessions. Inside an `AgentSession`, defaults to the worktree's own chain (its `chain.json`) when it has one, otherwise the session ID (RPC commands that name no chain take the worktree's own only when it was recorded with the storage in use); standalone saves reuse `IMAGE_DIR/WORKTREE_ID/chain.json` or mint a per-worktree `chain-HEX` ID. Avoid setting `snapshots.chain` globally so unrelated repositories don't share one chain. |
@@ -621,9 +623,9 @@ Settings resolve from highest to lowest precedence across surfaces: **RPC** → 
 
 Atomic rejects secrets and host credential paths placed inside `settings.json` (`credential`, `credentials`, `credentialFile`, `baseCredential`, `baseCredentialFile`, `sas`, `sasToken`, `sasUrl`, `accessKey`, `accessKeyId`, `secretAccessKey`, `sessionToken`, `token`, `accessToken`, `password`, `connectionString`, `accountKey`, `encryptionKey`, and `encryption.key`) with `credential-in-config`. Supply short-lived host credentials through `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE` (and `ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE`), CLI flags, SDK options, or RPC `set_snapshots`.
 
-If your `settings.json` contains snapshot or resume settings removed in 0.11.0, Atomic doesn't crash; `atomic snapshots status` prints one plain notice per key naming what replaces it:
+Atomic ignores the snapshot and resume settings that 0.11.0 removed, as it ignores any unknown key. Atomic shows no notice for these settings. If your `settings.json` has one of them, use its replacement:
 
-- **`snapshots.enabled`:** Atomic 0.10's switch is ignored and doesn't turn snapshots on, even if `snapshots.storage` is set. Run `atomic snapshots on --storage URL` (which writes `snapshots.on` and removes `snapshots.enabled`), or delete the key.
+- **`snapshots.enabled`:** The switch of Atomic 0.10 does not enable snapshots, even if `snapshots.storage` is set. Run `atomic snapshots on --storage URL` to write `snapshots.on`. Then remove the old key.
 - **`snapshots.includeUntracked`, `snapshots.includeIgnored`:** Disk-image snapshots capture every file inside the mounted image, including untracked files and build artifacts.
 - **`snapshots.maxFileBytes`, `snapshots.maxSnapshotBytes`:** Set `snapshots.imageSizeBytes` and `snapshots.maxDiffBytes`.
 - **`snapshots.exclude`:** Disk-image snapshots capture the entire image. Keep credentials outside the mounted image and optionally enable `snapshots.encryption`.
@@ -691,7 +693,7 @@ The following settings list the resources to load:
 | --- | --- | --- | --- |
 | `packages` | array | `[]` | npm, git, or local packages (string or object filter form) |
 | `extensions` | string[] | `[]` | Local extension files or directories, and `-builtin:NAME` or `+builtin:NAME` entries that turn a [built-in extension resource](/extensions#built-in-extension-resources) off or on |
-| `skills` | string[] | `[]` | Local skill files or directories (legacy `{ enableSkillCommands, customDirectories }` objects migrate automatically) |
+| `skills` | string[] | `[]` | Local skill files or directories |
 | `prompts` | string[] | `[]` | Local prompt template paths or directories |
 | `themes` | string[] | `[]` | Local theme files or directories |
 | `enableSkillCommands` | boolean | `true` | Register skills as `/skill:<name>` commands |

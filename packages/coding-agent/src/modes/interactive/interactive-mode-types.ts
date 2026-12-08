@@ -21,8 +21,6 @@ export type ExtensionDialogComponent = Component & { dispose?(): void };
  * Options for InteractiveMode initialization.
  */
 export interface InteractiveModeOptions {
-	/** Providers that were migrated to auth.json (shows warning) */
-	migratedProviders?: string[];
 	/** Diagnostics collected before the interactive transcript was initialized. */
 	startupDiagnostics?: AgentSessionRuntimeDiagnostic[];
 	/** Lines about how a resumed session's checkout was prepared, kept with the startup notices across chat rebuilds. */

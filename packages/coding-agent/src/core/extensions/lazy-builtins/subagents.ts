@@ -290,11 +290,6 @@ const SubagentParams = Type.Object(
 					"Required for action='wait' and 'resume', and for 'pause'/'quit' unless all is true; optional for 'status'. status, wait, pause, resume and quit take the child id <runId>:<index> (durable; prefer it); wait, pause, resume and quit also take its Intercom name, a single-child run id, or a task id (it starts with task-). wait on a task id observes only that attempt, and on any other id the child's latest attempt; pause/resume/quit take any task id the child ran as. Not used by launches.",
 			}),
 		),
-		runId: Type.Optional(
-			Type.String({
-				description: "Legacy alias of id for status and pause/resume/quit. Prefer id for new calls.",
-			}),
-		),
 		message: Type.Optional(
 			Type.String({
 				description:
@@ -353,14 +348,6 @@ const SubagentParams = Type.Object(
 		maxOutput: Type.Optional(MaxOutputSchema),
 		artifacts: Type.Optional(Type.Boolean({ description: "Write debug artifacts (default: true)" })),
 		includeProgress: Type.Optional(Type.Boolean({ description: "Include full progress in result (default: false)" })),
-		share: Type.Optional(
-			Type.Boolean({ description: "Has no effect: nothing is uploaded or shared (default: false)" }),
-		),
-		sessionDir: Type.Optional(
-			Type.String({
-				description: "Deprecated and ignored: a subagent's session is always kept in the launching session's store",
-			}),
-		),
 		control: Type.Optional(ControlOverrides),
 		output: Type.Optional(
 			Type.Unsafe({
@@ -412,7 +399,6 @@ const subagentScriptAccess: ToolScriptAccess<{
 	action?: string;
 	id?: string;
 	all?: boolean;
-	runId?: string;
 	budgetMs?: number;
 }> = {
 	description: `Launch specialists with {agent, task?} or {tasks:[{agent,task,count?}, ...], concurrency?}. Launch returns ordered tasks at admission, not completion. Store childId: it names the child for status, wait, pause, quit and resume, also after a restart. taskId names one attempt and a wait by it observes only that attempt; a wait by childId or intercomTarget follows the child's latest attempt. After a settled result, wake, resume or restart, read the current taskId from status with id: childId. Message a child at intercomTarget, never a taskId; intercomGroup is its Intercom group, which you join with a direct intercom call before messaging a group: true child, unless a host-set Intercom reach policy already reaches it. A child keeps running after the script ends and notifies the owning session.
@@ -491,10 +477,9 @@ Inspect definitions with list/get and the configured model catalog with models. 
 			),
 		}),
 	]),
-	refuse({ action, id, all, runId }) {
+	refuse({ action, id, all }) {
 		if (action !== undefined && !SUBAGENT_SCRIPT_ACTIONS.includes(action))
 			return `subagent "${action}" is model-only: call the subagent tool directly, not from a script.`;
-		if (runId !== undefined) return "Use id instead of runId in subagent scripts.";
 		if (all && action !== "pause" && action !== "quit") return "Only pause and quit accept all: true.";
 		if (
 			(action === "wait" || action === "resume" || ((action === "pause" || action === "quit") && !all)) &&
@@ -504,40 +489,6 @@ Inspect definitions with list/get and the configured model catalog with models. 
 		return undefined;
 	},
 };
-
-const EMITTED_KEY = "__atomicDeprecationWarnings";
-const SINK_KEY = "__atomicDeprecationSink";
-const WARN_KEY = "__atomicWarnDeprecation";
-const REMOVED_LAUNCH_FIELDS = ["taskNeeds", "modelConstraints"] as const;
-
-type DeprecationRegistry = typeof globalThis & {
-	[EMITTED_KEY]?: Set<string>;
-	[SINK_KEY]?: (message: string, notice: { once?: string }) => void;
-	[WARN_KEY]?: (message: string, options?: { once?: string }) => void;
-};
-
-function warnRemovedRoutingOption(option: string): void {
-	const message = `"${option}" is ignored: automatic model routing was removed, so "auto" runs your default model and provider or model restrictions no longer limit "auto" or any fallback model.`;
-	const registry = globalThis as DeprecationRegistry;
-	const warn = registry[WARN_KEY];
-	if (warn !== undefined) {
-		warn(message, {});
-		return;
-	}
-	registry[EMITTED_KEY] ??= new Set<string>();
-	if (registry[EMITTED_KEY].has(message)) return;
-	registry[EMITTED_KEY].add(message);
-	const sink = registry[SINK_KEY];
-	if (sink !== undefined) sink(message, {});
-	else console.warn(`Deprecation warning: ${message}`);
-}
-
-function withoutRemovedLaunchFields<T extends object>(value: T): T {
-	if (!REMOVED_LAUNCH_FIELDS.some((field) => Object.hasOwn(value, field))) return value;
-	for (const field of REMOVED_LAUNCH_FIELDS) if (Object.hasOwn(value, field)) warnRemovedRoutingOption(field);
-	const removed: ReadonlySet<string> = new Set(REMOVED_LAUNCH_FIELDS);
-	return Object.fromEntries(Object.entries(value).filter(([key]) => !removed.has(key))) as T;
-}
 
 function withoutLegacyWait<T extends object>(args: T): T {
 	if (!Object.hasOwn(args, "wait")) return args;
@@ -565,20 +516,13 @@ function prepareSubagentArguments(args: unknown): Static<typeof SubagentParams> 
 		);
 	}
 	if (typeof args !== "object" || args === null || Array.isArray(args)) return args as Static<typeof SubagentParams>;
-	const withoutRemovedFields = withoutRemovedLaunchFields(args as { tasks?: unknown });
 	// A task ID with no action reads as a wait, as `action: "wait"` does; an explicit management action keeps its own
 	// meaning. A launch sent with a stray `action: "wait"` and no task ID comes back without the wait fields, and launches.
-	const { id } = withoutRemovedFields as { id?: unknown };
+	const { id } = args as { id?: unknown };
 	const waits = action === "wait" || (action == null && typeof id === "string" && id.trim() !== "");
-	const prepared = waits ? prepareWaitAction(withoutRemovedFields, SUBAGENT_WAIT_ACTION) : withoutRemovedFields;
+	const prepared = waits ? prepareWaitAction(args, SUBAGENT_WAIT_ACTION) : args;
 	if ((prepared as { action?: unknown }).action === "wait") return prepared as Static<typeof SubagentParams>;
-	const params = withoutLegacyWait(prepared);
-	const tasks = Array.isArray(params.tasks)
-		? params.tasks.map((task: unknown) =>
-				typeof task === "object" && task !== null && !Array.isArray(task) ? withoutRemovedLaunchFields(task) : task,
-			)
-		: undefined;
-	return (tasks === undefined ? params : { ...params, tasks }) as Static<typeof SubagentParams>;
+	return withoutLegacyWait(prepared) as Static<typeof SubagentParams>;
 }
 
 function hasSubagentChildRecords(entries: readonly SessionEntry[]): boolean {

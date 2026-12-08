@@ -92,7 +92,6 @@ test("a real foreground subagent inherits its parent’s group and stays outside
 			config: { parallel: { concurrency: 2, maxTasks: 10 } },
 			tempArtifactsDir: join(root, "artifacts"),
 			getSubagentSessionRoot: () => join(root, "sessions"),
-			expandTilde: (path) => path,
 			discoverAgents: () => ({
 				agents: [
 					{

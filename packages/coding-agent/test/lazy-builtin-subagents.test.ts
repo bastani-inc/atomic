@@ -86,12 +86,12 @@ describe("lazy builtin subagents", () => {
 			{ action: "pause", all: true },
 			{ action: "pause" },
 			{ action: "resume", all: true },
-			{ action: "status", runId: "r1" },
+			{ action: "status", id: "r1" },
 		]) {
 			assert.equal(lazyRefuse(sample), eagerRefuse(sample), `refuse mismatch for ${JSON.stringify(sample)}`);
 		}
 
-		// prepareArguments parity (removed actions + legacy wait + removed routing fields)
+		// prepareArguments parity (removed actions + legacy wait)
 		const lazyPrep = lazyExt.tools.get("subagent")!.definition.prepareArguments!;
 		const eagerPrep = eagerExt.tools.get("subagent")!.definition.prepareArguments!;
 		for (const removed of ["kill", "interrupt"]) {
@@ -99,8 +99,8 @@ describe("lazy builtin subagents", () => {
 			assert.throws(() => eagerPrep({ action: removed }), /was removed/i);
 		}
 		assert.deepEqual(
-			lazyPrep({ agent: "worker", task: "hi", wait: { kind: "foreground" }, taskNeeds: ["x"] }),
-			eagerPrep({ agent: "worker", task: "hi", wait: { kind: "foreground" }, taskNeeds: ["x"] }),
+			lazyPrep({ agent: "worker", task: "hi", wait: { kind: "foreground" } }),
+			eagerPrep({ agent: "worker", task: "hi", wait: { kind: "foreground" } }),
 		);
 
 		// Commands & all 5 message renderers parity

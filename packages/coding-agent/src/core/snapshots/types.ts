@@ -15,7 +15,6 @@ import {
 	type SnapshotCredential,
 	type SnapshotCredentialProvider,
 	type SnapshotEncryptionOptions,
-	type SnapshotRemovedSettingNotice,
 	type SnapshotSettingLayer,
 	type SnapshotStorageKind,
 	type SnapshotStorageTuning,
@@ -968,8 +967,6 @@ export interface SnapshotStatusReport {
 		readonly headSnapshotId: string;
 		readonly headUpdatedAt: string;
 	};
-	/** Plain notices for any removed pre-0.11 snapshot or resume settings present in settings files. */
-	readonly removedSettings?: readonly SnapshotRemovedSettingNotice[];
 	readonly credential?: {
 		readonly type: string;
 		readonly expiresAt?: string;

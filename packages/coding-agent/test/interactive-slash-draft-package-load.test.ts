@@ -93,7 +93,6 @@ function fixturePackageCapture(projectTrustOverride: true | undefined): EarlyInp
 		sessionCwd: startupCaptureCwd,
 		resolvedExtensionPathCount: 1,
 		resolvedResourcePathCount: 0,
-		deprecationWarningCount: 0,
 	});
 	return enabled ? { consume: () => ({ text: "", submissions: [] }) } : undefined;
 }

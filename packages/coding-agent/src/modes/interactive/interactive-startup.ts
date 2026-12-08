@@ -715,15 +715,10 @@ InteractiveModeBase.prototype.run = async function (this: InteractiveModeBase): 
 	this.postStartupTimer.unref?.();
 
 	// Show startup warnings
-	const { migratedProviders, startupDiagnostics, resumeNotices, initialMessage, initialImages, initialMessages } =
-		this.options;
+	const { startupDiagnostics, resumeNotices, initialMessage, initialImages, initialMessages } = this.options;
 
 	showSessionNotices(this, startupDiagnostics);
 	showResumeNotices(this, resumeNotices);
-
-	if (migratedProviders && migratedProviders.length > 0) {
-		this.showWarning(`Migrated credentials to auth.json: ${migratedProviders.join(", ")}`);
-	}
 
 	const modelsJsonError = this.session.modelRuntime.getError();
 	if (modelsJsonError) {

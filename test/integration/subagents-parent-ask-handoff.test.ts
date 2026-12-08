@@ -120,7 +120,6 @@ function executor(
 		config: { parallel: { concurrency: 2, maxTasks: 10 } },
 		tempArtifactsDir: join(root, "artifacts"),
 		getSubagentSessionRoot: () => join(root, "sessions"),
-		expandTilde: (value) => value,
 		discoverAgents: () => ({ agents: [worker()] }),
 		runtime,
 	});

@@ -52,7 +52,6 @@ export interface ComputeStartupInputCaptureInput {
 	sessionCwd: string;
 	resolvedExtensionPathCount: number;
 	resolvedResourcePathCount: number;
-	deprecationWarningCount: number;
 	sessionSelectionComplete?: boolean;
 }
 

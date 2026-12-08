@@ -163,7 +163,6 @@ async function launchingParent(name: string) {
 		config: {},
 		tempArtifactsDir: cwd,
 		getSubagentSessionRoot: () => cwd,
-		expandTilde: (value) => value,
 		discoverAgents: () => ({ agents: [worker] }),
 		runtime: {
 			async runSync(_cwd, _agents, agent, task, options): Promise<SingleResult> {

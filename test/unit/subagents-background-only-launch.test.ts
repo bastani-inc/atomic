@@ -147,7 +147,6 @@ function parentWithBlockedChildren(options: { sessionManager?: SessionManager; t
 		config: { parallel: { concurrency: 4, maxTasks: 50 } } as ExecutorDeps["config"],
 		tempArtifactsDir: join(cwd, "artifacts"),
 		getSubagentSessionRoot: () => join(cwd, "sessions"),
-		expandTilde: (value) => value,
 		discoverAgents: async () => ({ agents: [echo] }),
 		runtime: { runSync },
 	});

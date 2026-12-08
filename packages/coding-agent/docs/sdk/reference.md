@@ -1269,7 +1269,6 @@ const runtime = await createAgentSessionRuntime(createRuntime, {
 });
 
 const mode = new InteractiveMode(runtime, {
-  migratedProviders: [],
   modelFallbackMessage: undefined,
   initialMessage: "Hello",
   initialImages: [],

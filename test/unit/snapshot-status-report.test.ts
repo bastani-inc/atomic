@@ -103,8 +103,6 @@ afterEach(() => {
 
 const CHAIN = "status-chain";
 const SOURCES = "ATOMIC_SNAPSHOTS_SETTINGS_SOURCES";
-const REMOVED_SETUP_COMMAND =
-	"`resume.setupCommand` was removed in 0.11.0; move setup commands into `.atomic/blueprint.yaml` (or `~/.atomic/agent/blueprint.yaml`) under `maintenance`.";
 const COULD_NOT_CHECK_QUICK_COPY =
 	"Turn-end snapshots are off: Atomic couldn't check whether the folder that holds this worktree's disk image can make a quick copy. Snapshots are saved when the session sleeps or closes.";
 
@@ -277,52 +275,6 @@ describe("the status report", () => {
 			snapshots: { ...env.snapshots, mountController: notMounted },
 		});
 		assert.equal("notMounted" in gone, false);
-	});
-
-	describe("lists a removed resume.setupCommand", () => {
-		function setup() {
-			const sandbox = createSnapshotSandbox("atomic-status-");
-			const cwd = sandbox.mount("work");
-			mkdirSync(cwd, { recursive: true });
-			return { sandbox, cwd };
-		}
-		const removed = (report: Awaited<ReturnType<typeof snapshotStatus>>) =>
-			(report.removedSettings ?? []).filter((notice) => notice.key === "resume.setupCommand");
-
-		test("from the global settings, unless the global settings are left out", async () => {
-			const { sandbox, cwd } = setup();
-			writeJson(join(sandbox.agentDir, "settings.json"), { resume: { setupCommand: "npm ci" } });
-			const status = (env: NodeJS.ProcessEnv) => snapshotStatus({ cwd, agentDir: sandbox.agentDir, env });
-			const expected = [{ key: "resume.setupCommand", source: "global", message: REMOVED_SETUP_COMMAND }];
-			assert.deepEqual(removed(await status({})), expected);
-			assert.deepEqual(removed(await status({ [SOURCES]: "global" })), expected);
-			assert.deepEqual(removed(await status({ [SOURCES]: "project" })), []);
-		});
-
-		test("only when it is set", async () => {
-			const { sandbox, cwd } = setup();
-			writeJson(join(sandbox.agentDir, "settings.json"), { resume: { other: true } });
-			assert.deepEqual(removed(await snapshotStatus({ cwd, agentDir: sandbox.agentDir, env: {} })), []);
-		});
-
-		test("from a project the settings sources leave in alone", async () => {
-			const { sandbox, cwd } = setup();
-			writeJson(join(cwd, ".atomic", "settings.json"), { resume: { setupCommand: "npm ci" } });
-			new ProjectTrustStore(sandbox.agentDir).set(cwd, true);
-			assert.deepEqual(
-				removed(await snapshotStatus({ cwd, agentDir: sandbox.agentDir, env: { [SOURCES]: "project" } })),
-				[{ key: "resume.setupCommand", source: "project", message: REMOVED_SETUP_COMMAND }],
-			);
-		});
-
-		test("from a trusted project's settings", async () => {
-			const { sandbox, cwd } = setup();
-			writeJson(join(cwd, ".atomic", "settings.json"), { resume: { setupCommand: "npm ci" } });
-			new ProjectTrustStore(sandbox.agentDir).set(cwd, true);
-			assert.deepEqual(removed(await snapshotStatus({ cwd, agentDir: sandbox.agentDir, env: {} })), [
-				{ key: "resume.setupCommand", source: "project", message: REMOVED_SETUP_COMMAND },
-			]);
-		});
 	});
 
 	describe("says whether the worktree is behind its chain's head", () => {

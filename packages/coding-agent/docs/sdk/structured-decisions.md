@@ -185,7 +185,7 @@ The following table lists every `DecisionError` subclass and code:
 When a provider reports a throttle or exhausted quota and supplies retry advice, `DecisionProviderError` preserves that delay as `retryAfterMs` (in milliseconds) even if it exceeded the retry cap. For an exhausted quota, wait for a reset, replenish the account, or switch providers instead of retrying immediately.
 
 <Note>
-Legacy `routerModel` entries in `settings.json` migrate to `decisionModel` automatically (an existing `decisionModel` wins, and Atomic ignores invalid legacy values with a one-time warning). `DecisionConfigError` still recognizes the legacy decode-only code `"renamed-setting"` when rehydrating serialized errors from older processes. See [decisionModel](/settings#decisionmodel).
+Atomic does not read the old `routerModel` setting. Use `decisionModel` instead. `DecisionConfigError` still recognizes the legacy decode-only code `"renamed-setting"` when rehydrating serialized errors from older processes. See [decisionModel](/settings#decisionmodel).
 </Note>
 
 The following example catches `DecisionError` failures and branches on `error.code`:

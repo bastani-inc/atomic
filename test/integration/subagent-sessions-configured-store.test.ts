@@ -399,23 +399,6 @@ test(
 );
 
 test.each(["default SQLite", "JSONL"] as const)(
-	"a subagent launched with a session directory still keeps its session in its parent's %s store",
-	async (kind) => {
-		const cwd = makeTempDirectory("atomic-child-store-dir-");
-		cleanups.push(() => removeTempDirectory(cwd));
-		const chosen = join(cwd, "chosen-sessions");
-		const parent = kind === "JSONL" ? (await jsonlParent(cwd)).manager : undefined;
-		const session = await parentSession(cwd, { sessionDir: chosen }, parent ? { sessionManager: parent } : {});
-
-		const child = await delegate(session);
-		const reopened = await childSessionIn(session.sessionManager.getSessionStore(), child, cwd);
-		assert.ok(JSON.stringify(reopened.getEntries()).includes(CHILD_ANSWER), "its answer is in its session");
-		assert.deepEqual(sessionFilesUnder(chosen), [], "nothing is written to the directory the launch named");
-	},
-	REAL_SUBAGENT_TIMEOUT_MS,
-);
-
-test.each(["default SQLite", "JSONL"] as const)(
 	"a subagent launched in another directory with storage settings of its own keeps its session in its parent's %s store",
 	async (kind) => {
 		const cwd = makeTempDirectory("atomic-child-store-cwd-");

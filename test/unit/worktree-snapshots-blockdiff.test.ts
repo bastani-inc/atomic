@@ -1391,7 +1391,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		assert.equal(skipped.skippedUnacknowledged, 2);
 	});
 
-	test("ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags ignores hostile project and user settings.json, removed pre-0.11 keys emit notices, and blockdiff create never falls back silently", async () => {
+	test("ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags ignores hostile project and user settings.json, and blockdiff create never falls back silently", async () => {
 		const root = makeTempDir("atomic-img-isolation-");
 		const storeDir = join(root, "store");
 		const agentDir = join(root, "agent");
@@ -1428,25 +1428,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 			}),
 		);
 
-		// 1. Without `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES`, `atomic snapshots status` prints plain notices for every removed key.
-		const statusJsonLines: string[] = [];
-		await runSnapshotsCommand(["status", "--json"], {
-			cwd: mountA,
-			agentDir,
-			env: { ...process.env, ATOMIC_SNAPSHOTS_IMAGE_DIR: imageDir, ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: baseCacheDir },
-			stdout: (l) => statusJsonLines.push(l),
-			stderr: () => {},
-		});
-		const statusJson = JSON.parse(statusJsonLines.join("\n")) as {
-			removedSettings?: { key: string; message: string }[];
-		};
-		const removedKeys = new Set((statusJson.removedSettings ?? []).map((r) => r.key));
-		assert.ok(removedKeys.has("snapshots.fullEvery"));
-		assert.ok(removedKeys.has("snapshots.autoCollect"));
-		assert.ok(removedKeys.has("snapshots.pool"));
-		assert.ok(removedKeys.has("resume.setupCommand"));
-
-		// 2. With `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags`, both hostile project and user settings.json are completely ignored.
+		// With `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags`, both hostile project and user settings.json are completely ignored.
 		const mock = createMockMountController();
 		const baseSize = 16 * 1024 * 1024;
 		const envHost: NodeJS.ProcessEnv = {
@@ -1505,7 +1487,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		assert.equal(savedJson.chain, "isolated-chain");
 		assert.equal(savedJson.generation, 1);
 
-		// 3. A diff of unreflinked copies reports a non-empty `fallbackReason` when it falls back to `content`.
+		// A diff of unreflinked copies reports a non-empty `fallbackReason` when it falls back to `content`.
 		const baseFile = join(root, "b.bin");
 		const targetFile = join(root, "t.bin");
 		const diffOut = join(root, "out.bdiff");

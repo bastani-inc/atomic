@@ -102,7 +102,6 @@ function makeExecutor(options: {
 		config: { intercomBridge: { mode: "off" }, parallel: { concurrency: 4, maxTasks: 50 } },
 		tempArtifactsDir: join(options.cwd, "artifacts"),
 		getSubagentSessionRoot: () => join(options.cwd, "sessions"),
-		expandTilde: (value) => value,
 		discoverAgents: () => ({ agents: options.agents }),
 		...(options.runSync ? { runtime: { runSync: options.runSync } } : {}),
 	});

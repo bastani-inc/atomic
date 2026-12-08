@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ThinkingLevel } from "@bastani/atomic-agent-core";
@@ -20,7 +20,7 @@ import { InteractiveMode } from "../src/modes/interactive/interactive-mode.js";
 import { installDeprecationWarningSink } from "../src/modes/interactive/interactive-startup.js";
 import { StartupChatContainer } from "../src/modes/interactive/interactive-startup-chat-container.js";
 import { initTheme } from "../src/modes/interactive/theme/theme.js";
-import { clearDeprecationWarningsForTests } from "../src/utils/deprecation.js";
+import { clearDeprecationWarningsForTests, warnDeprecation } from "../src/utils/deprecation.js";
 import { createInMemoryModelRegistry, getModelRuntime } from "./model-runtime-test-utils.js";
 
 beforeAll(() => initTheme("dark"));
@@ -512,19 +512,9 @@ describe("applyDeferredModelScope", () => {
 });
 
 describe("deprecation warnings during deferred startup", () => {
-	it("keeps a removed-setting warning raised while startup trust is accepted through the chat rebuild", async () => {
-		const root = mkdtempSync(join(tmpdir(), "atomic-deferred-deprecation-"));
+	it("keeps a warning raised while startup trust is accepted through the chat rebuild", async () => {
 		const restore: (() => void)[] = [];
 		try {
-			const cwd = join(root, "project");
-			const agentDir = join(root, "agent");
-			mkdirSync(join(cwd, ".atomic"), { recursive: true });
-			mkdirSync(agentDir, { recursive: true });
-			writeFileSync(
-				join(cwd, ".atomic", "settings.json"),
-				JSON.stringify({ modelRouting: { excludedProviders: ["x"] } }),
-			);
-			const settings = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
 			const mode = Object.create(InteractiveMode.prototype) as InteractiveMode;
 			Object.assign(mode, {
 				chatContainer: new StartupChatContainer(),
@@ -537,9 +527,9 @@ describe("deprecation warnings during deferred startup", () => {
 				deferredStartupPending: true,
 				runtimeHost: {
 					services: { diagnostics: [] },
-					// Accepting startup trust loads the project's settings, whose migration warns about the removed key.
+					// Accepting startup trust loads the project's settings, which may warn about what they hold.
 					completeStartup: async () => {
-						settings.setProjectTrusted(true);
+						warnDeprecation("A warning raised while the project's settings load.");
 						return true;
 					},
 					session: {
@@ -582,12 +572,11 @@ describe("deprecation warnings during deferred startup", () => {
 			await InteractiveMode.prototype.completeDeferredStartup.call(mode);
 
 			const rendered = stripTerminalSequences(mode.chatContainer.render(200).join("\n"));
-			assert.equal(rendered.match(/"modelRouting"/g)?.length ?? 0, 1, rendered);
+			assert.equal(rendered.match(/raised while the project's settings load/g)?.length ?? 0, 1, rendered);
 			assert.equal(warn.mock.calls.length, 0, "nothing is written over the terminal");
 		} finally {
 			for (const undo of restore.reverse()) undo();
 			clearDeprecationWarningsForTests();
-			rmSync(root, { recursive: true, force: true });
 		}
 	});
 });

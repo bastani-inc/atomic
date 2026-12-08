@@ -135,7 +135,6 @@ async function runAgent(
 		config: { parallel: { concurrency: 1, maxTasks: 4 } } as ExecutorDeps["config"],
 		tempArtifactsDir: join(project, "..", "artifacts"),
 		getSubagentSessionRoot: () => join(project, "..", "sessions"),
-		expandTilde: (value) => value,
 		discoverAgents,
 		runtime: {
 			runSync: async (_cwd, _agents, agentName, task) => {

@@ -783,7 +783,6 @@ describe("atomic snapshots status", () => {
 			quickCopy: probe.quickCopy ?? null,
 			quickCopyNote: probe.quickCopyNote ?? null,
 			behind: null,
-			removedSettings: null,
 			credential: null,
 			last: null,
 			imageInOtherFolder: null,
@@ -1062,7 +1061,7 @@ describe("atomic snapshots status", () => {
 		assert.equal(json(badJson).active, false);
 	});
 
-	test("lists removed pre-0.11 settings, the last snapshot, this worktree's chain, and warns when another worktree moved the head", async () => {
+	test("lists the last snapshot and this worktree's chain, and warns when another worktree moved the head", async () => {
 		const ws = newWorkspace("atomic-cli-status-chain-", { forMountHelper: true });
 		const helper = await startMountHelper(ws);
 		const env = {
@@ -1077,37 +1076,12 @@ describe("atomic snapshots status", () => {
 		assert.equal(savedA.code, 0, savedA.out.join("\n"));
 		const first = json<{ snapshotId: string; engine: string }>(savedA);
 
-		writeFileSync(
-			join(ws.agentDir, "settings.json"),
-			JSON.stringify({ resume: { setupCommand: "npm ci" }, snapshots: { fullEvery: 10, graceSeconds: 0 } }),
-		);
 		const status = await cli(ws, ["status"], { env });
 		assert.equal(status.code, 0, status.err.join("\n"));
-		assert.ok(
-			status.out.includes(
-				"Removed setting (snapshots.fullEvery, global): `snapshots.fullEvery` was removed in 0.11.0; with Atomic's own mount on Linux and macOS a save usually adds a layer on the last save and starts a new diff against the base automatically (pass `--full` to `atomic snapshots save` to store one diff against the base).",
-			),
-			status.out.join("\n"),
-		);
-		assert.ok(
-			status.out.includes(
-				"Removed setting (snapshots.graceSeconds, global): `snapshots.graceSeconds` was removed in 0.11.0; pass `--grace <seconds>` to `atomic snapshots cleanup`.",
-			),
-			status.out.join("\n"),
-		);
-		assert.ok(
-			status.out.some((line) => line.startsWith("Removed setting (resume.setupCommand, global): ")),
-			status.out.join("\n"),
-		);
 		const statusJson = json<{
-			removedSettings: { key: string }[];
 			last: { snapshotId: string; savedAt: string; generation: number; baseId: string; engine: string };
 			chain: string;
 		}>(await cli(ws, ["status", "--json"], { env }));
-		assert.deepEqual(
-			statusJson.removedSettings.map((removed) => removed.key),
-			["snapshots.fullEvery", "snapshots.graceSeconds", "resume.setupCommand"],
-		);
 		assert.equal(statusJson.last.snapshotId, first.snapshotId);
 		assert.equal(statusJson.chain, "c1");
 		assert.ok(

@@ -41,7 +41,6 @@ import {
 	readWithoutKeyRefusal,
 	type SnapshotConfigResolutionInput,
 	type SnapshotObjectStore,
-	type SnapshotRemovedSettingNotice,
 	type SnapshotSettingLayer,
 	sha256Bytes,
 	snapshotStorageError,
@@ -5182,34 +5181,6 @@ export async function snapshotStatusInternal(
 		}
 	}
 
-	// Collect any removed pre-0.11 `resume.setupCommand` keys alongside removed `snapshots.*` keys (G1).
-	const removedSettings: SnapshotRemovedSettingNotice[] = [...config.removedSettings];
-	const allowedSources = parseAllowedSettingsSources(env);
-	const checkRemovedResumeKey = async (filePath: string, source: "global" | "project"): Promise<void> => {
-		if (allowedSources !== undefined && !allowedSources.has(source)) return;
-		try {
-			const raw = JSON.parse(await readFile(filePath, "utf8")) as {
-				readonly resume?: { readonly setupCommand?: unknown };
-			};
-			if (raw?.resume && raw.resume.setupCommand !== undefined) {
-				removedSettings.push({
-					key: "resume.setupCommand",
-					source,
-					message:
-						"`resume.setupCommand` was removed in 0.11.0; move setup commands into `.atomic/blueprint.yaml` (or `~/.atomic/agent/blueprint.yaml`) under `maintenance`.",
-				});
-			}
-		} catch {
-			// File absent or unreadable.
-		}
-	};
-	await Promise.all([
-		checkRemovedResumeKey(join(agentDir, "settings.json"), "global"),
-		(await projectSettingsTrusted(cwd, agentDir, env))
-			? checkRemovedResumeKey(join(cwd, ".atomic", "settings.json"), "project")
-			: undefined,
-	]);
-
 	const storageErr = config.storageError
 		? toSnapshotError(config.storageError)
 		: config.storageType === "local" && config.storage !== undefined
@@ -5281,7 +5252,6 @@ export async function snapshotStatusInternal(
 		...(turnEnd.note ? { turnEndNote: turnEnd.note } : {}),
 		...quickCopyFields(turnEnd),
 		...(behind ? { behind } : {}),
-		...(removedSettings.length > 0 ? { removedSettings } : {}),
 		...(config.credentialSummary
 			? { credential: config.credentialSummary }
 			: config.credentialFile

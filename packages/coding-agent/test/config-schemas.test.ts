@@ -516,10 +516,11 @@ describe("settings.json schema", () => {
 				theme: "dark",
 				cacheWarming: "idle",
 				extensionSetting: { enabled: true },
-				queueMode: "all",
-				websockets: true,
-				skills: { enableSkillCommands: true, customDirectories: ["./skills"] },
-				retry: { maxDelayMs: 1000 },
+				steeringMode: "all",
+				transport: "websocket",
+				skills: ["./skills"],
+				enableSkillCommands: true,
+				retry: { provider: { maxRetryDelayMs: 1000 } },
 				decisionModel: "typesafe/jev-latest",
 				compactionModel: "morph/morph-compactor",
 				fallbackModels: ["anthropic/claude-opus-4-8:xhigh"],
@@ -597,17 +598,6 @@ describe("settings.json schema", () => {
 			assert.equal(parseHttpIdleTimeoutMs(value), undefined, value);
 			assert.equal(validator.Check({ streamDeadlineMs: value }), false, value);
 		}
-	});
-
-	it("describes legacy settings migrations accurately", () => {
-		const schema = renderedSchema("settings") as unknown as {
-			properties: {
-				queueMode: { description: string };
-				retry: { properties: { maxDelayMs: { description: string } } };
-			};
-		};
-		assert.ok(schema.properties.retry.properties.maxDelayMs.description.includes("provider.maxRetryDelayMs"));
-		assert.equal(schema.properties.queueMode.description, "Legacy setting migrated to steeringMode.");
 	});
 
 	it("documents every setting in the settings reference", () => {

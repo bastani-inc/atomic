@@ -106,7 +106,6 @@ function harness(root: string, emitter: EventEmitter, gates: readonly Promise<vo
 		config: { intercomBridge: { mode: "always" }, parallel: { concurrency: 4, maxTasks: 50 } },
 		tempArtifactsDir: join(root, "artifacts"),
 		getSubagentSessionRoot: () => join(root, "sessions"),
-		expandTilde: (value) => value,
 		discoverAgents: () => ({ agents: [agent()] }),
 		runtime: {
 			runSync: async (cwd, agents, agentName, task, options) => {

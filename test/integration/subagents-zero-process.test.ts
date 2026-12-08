@@ -108,7 +108,6 @@ function makeExecutor(root: string, gate: Promise<void>) {
 		config: { parallel: { concurrency: 4, maxTasks: 50 } },
 		tempArtifactsDir: join(root, "temp-artifacts"),
 		getSubagentSessionRoot: () => join(root, "sessions"),
-		expandTilde: (value) => value,
 		discoverAgents: () => ({ agents: [worker] }),
 		runtime,
 	});

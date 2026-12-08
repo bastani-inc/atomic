@@ -79,7 +79,6 @@ type SharedField =
 	| "worktree"
 	| "context"
 	| "control"
-	| "sessionDir"
 	| "maxOutput"
 	| "artifacts"
 	| "includeProgress"
@@ -90,7 +89,6 @@ const SHARED_FIELDS: readonly SharedField[] = [
 	"worktree",
 	"context",
 	"control",
-	"sessionDir",
 	"maxOutput",
 	"artifacts",
 	"includeProgress",
@@ -241,9 +239,7 @@ function mergeBurst(items: BurstItem[]): {
 			concurrency: first.concurrency,
 			worktree: first.worktree === true ? true : undefined,
 			context: first.context,
-			share: first.share,
 			control: first.control,
-			sessionDir: first.sessionDir,
 			maxOutput: first.maxOutput,
 			artifacts: first.artifacts,
 			includeProgress: first.includeProgress,

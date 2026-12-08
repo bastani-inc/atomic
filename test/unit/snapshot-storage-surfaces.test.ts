@@ -96,7 +96,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 		assert.equal(untrusted.on, false);
 		assert.equal(untrusted.storage, undefined);
 
-		// SPOT 2: 0.10.31 settings with enabled=true and graceSeconds=0 leave snapshots off, with a notice for each key
+		// SPOT 2: 0.10.31 settings with enabled=true and graceSeconds=0 leave snapshots off
 		const inspected = resolveSnapshotStorageConfig({
 			globalSettings: { enabled: true, graceSeconds: 0 },
 			env: {},
@@ -106,10 +106,6 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 		assert.equal(inspected.on, false);
 		assert.equal(inspected.active, false);
 		assert.equal(inspected.storage, undefined);
-		assert.deepEqual(
-			inspected.removedSettings.map((notice) => notice.key),
-			["snapshots.enabled", "snapshots.graceSeconds"],
-		);
 		assert.throws(
 			() => resolveSnapshotStorageConfig({ globalSettings: { on: true }, env: {}, agentDir: tempDir, cwd: tempDir }),
 			(err: unknown) => err instanceof SnapshotConfigError && err.code === "no-storage",
@@ -138,16 +134,16 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 		);
 	});
 
-	it("parses --snapshots and --no-snapshots, and leaves per-run storage, credential and chain to ATOMIC_SNAPSHOTS_*", () => {
+	it("parses --snapshots and --no-snapshots, and refuses the removed per-run storage, credential and chain flags", () => {
 		const args = parseArgs(["--snapshots"]);
 		assert.equal(args.snapshotsEnabled, true);
 		assert.deepEqual(args.diagnostics, []);
-		for (const [flag, variable] of [
-			["--snapshots-storage", "ATOMIC_SNAPSHOTS_STORAGE"],
-			["--snapshots-credential-file", "ATOMIC_SNAPSHOTS_CREDENTIAL_FILE"],
-			["--snapshots-base-storage", "ATOMIC_SNAPSHOTS_BASE_STORAGE"],
-			["--snapshots-base-credential-file", "ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE"],
-			["--snapshots-chain", "ATOMIC_SNAPSHOTS_CHAIN"],
+		for (const flag of [
+			"--snapshots-storage",
+			"--snapshots-credential-file",
+			"--snapshots-base-storage",
+			"--snapshots-base-credential-file",
+			"--snapshots-chain",
 		]) {
 			// The value these flags took (often a file path) is never read as a prompt or an @file attachment.
 			for (const args of [
@@ -160,7 +156,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 				assert.ok(!parsed.unknownFlags.has(flag.slice(2)), args.join(" "));
 				assert.deepEqual(
 					parsed.diagnostics.map((d) => [d.type, d.message]),
-					[["error", `Unknown option: ${flag}. To set it for one run, set ${variable} instead.`]],
+					[["error", `Unknown option: ${flag}`]],
 					args.join(" "),
 				);
 			}
@@ -613,7 +609,6 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 			assert.equal(hostile.text.stdout, empty.text.stdout);
 			assert.equal(hostile.text.stderr, empty.text.stderr);
 			assert.deepEqual(JSON.parse(hostile.json.stdout), JSON.parse(empty.json.stdout));
-			assert.equal(JSON.parse(empty.json.stdout).removedSettings, null);
 		});
 
 		it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(

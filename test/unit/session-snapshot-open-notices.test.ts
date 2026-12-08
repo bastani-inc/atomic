@@ -171,16 +171,14 @@ describe("the one notice a session shows about its worktree snapshot when it ope
 		assert.equal(event.notice, undefined);
 	});
 
-	test("a leftover 0.10 snapshots.enabled is announced with how to turn snapshots on", async () => {
+	test("a leftover 0.10 snapshots.enabled leaves snapshots off with nothing to tell", async () => {
 		const ws = newWorkspace("atomic-open-notice-legacy-");
 		writeFileSync(join(ws.agentDir, "settings.json"), JSON.stringify({ snapshots: { enabled: true } }));
-		const { session, announced } = await openAndAnnounce(ws);
-		const legacy = (await session.snapshots.status()).removedSettings?.find(
-			(notice) => notice.key === "snapshots.enabled",
-		);
-		assert.ok(legacy, "the old key is listed as removed");
-		assert.equal(onlyAnnouncement(announced).notice, legacy.message);
-		assert.match(legacy.message, /atomic snapshots on/);
+		const { announced } = await openAndAnnounce(ws);
+		const event = onlyAnnouncement(announced);
+		assert.equal(event.report.status, "conversation-only");
+		if (event.report.status === "conversation-only") assert.equal(event.report.why, "snapshots-off");
+		assert.equal(event.notice, undefined);
 	});
 
 	test("snapshots turned off in a session that saved snapshots before say so", async () => {

@@ -121,11 +121,11 @@ export type InteractiveEngineMessage =
 			subagents?: number;
 	  }
 	/**
-	 * A deprecation warning the engine raised, for the host to show as it shows its own: once per message, and with
-	 * `once`, the notice's identity, once across starts. With `level`, it is another message for the user, such as a
-	 * startup diagnostic, shown as an error, a warning or a plain notice.
+	 * A deprecation warning the engine raised, for the host to show as it shows its own: once per message. With
+	 * `level`, it is another message for the user, such as a startup diagnostic, shown as an error, a warning or a plain
+	 * notice.
 	 */
-	| { type: "engine_deprecation_warning"; message: string; once?: string; level?: NoticeLevel }
+	| { type: "engine_deprecation_warning"; message: string; level?: NoticeLevel }
 	/** The status of a subagent the host shows on its main screen (view `viewId`), on every change. */
 	| { type: "engine_agent_view_status"; viewId: string; status: AgentViewStatus }
 	/**
@@ -782,11 +782,10 @@ export function parseInteractiveEngineMessage(line: string): InteractiveEngineMe
 			return typeof value.at === "number" ? { type: value.type, at: value.at } : undefined;
 		case "engine_deprecation_warning":
 			// A level this build does not know leaves the message without one, shown as a warning, rather than lost.
-			return typeof value.message === "string" && (value.once === undefined || typeof value.once === "string")
+			return typeof value.message === "string"
 				? {
 						type: value.type,
 						message: value.message,
-						...(value.once === undefined ? {} : { once: value.once }),
 						...(isNoticeLevel(value.level) ? { level: value.level } : {}),
 					}
 				: undefined;

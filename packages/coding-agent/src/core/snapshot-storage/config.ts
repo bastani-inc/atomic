@@ -82,45 +82,10 @@ export function parseAllowedSettingsSources(
 	return allowed;
 }
 
-export interface SnapshotRemovedSettingNotice {
-	readonly key: string;
-	readonly source: SnapshotSettingLayer;
-	readonly message: string;
-}
-
-const REMOVED_SNAPSHOT_SETTING_MESSAGES: Readonly<Record<string, string>> = {
-	fullEvery:
-		"`snapshots.fullEvery` was removed in 0.11.0; with Atomic's own mount on Linux and macOS a save usually adds a layer on the last save and starts a new diff against the base automatically (pass `--full` to `atomic snapshots save` to store one diff against the base).",
-	autoCollect:
-		"`snapshots.autoCollect` was removed in 0.11.0; run `atomic snapshots cleanup` (for example on a schedule) to reclaim unreferenced storage.",
-	collectIntervalSeconds:
-		"`snapshots.collectIntervalSeconds` was removed in 0.11.0; schedule `atomic snapshots cleanup` externally.",
-	graceSeconds:
-		"`snapshots.graceSeconds` was removed in 0.11.0; pass `--grace <seconds>` to `atomic snapshots cleanup`.",
-	pool: "`snapshots.pool` (including `maxIdlePerRepository`) was removed in 0.11.0; disk-image snapshots manage worktree images under `snapshots.imageDir`.",
-	includeUntracked:
-		"`snapshots.includeUntracked` was removed in 0.11.0; disk-image snapshots capture every file inside the mounted image.",
-	includeIgnored:
-		"`snapshots.includeIgnored` was removed in 0.11.0; disk-image snapshots capture every file inside the mounted image, including build artifacts.",
-	maxFileBytes:
-		"`snapshots.maxFileBytes` was removed in 0.11.0; use `snapshots.imageSizeBytes` and `snapshots.maxDiffBytes` instead.",
-	maxSnapshotBytes: "`snapshots.maxSnapshotBytes` was removed in 0.11.0; use `snapshots.maxDiffBytes` instead.",
-	exclude:
-		"`snapshots.exclude` was removed in 0.11.0; disk-image snapshots capture the whole image. Keep credentials outside the mounted image and optionally enable `snapshots.encryption`.",
-	baseFrom:
-		"`snapshots.baseFrom` was removed in 0.11.0; use `atomic snapshots base create` / `ensure` / `seed` and `snapshots.baseCacheDir` instead.",
-	engine:
-		"`snapshots.engine` was removed in 0.11.0; Atomic picks how a save finds changed blocks for each file system, and `atomic snapshots status` shows which one it uses.",
-};
-
 export type SnapshotSettingLayer = "rpc" | "sdk" | "cli" | "env" | "project" | "global" | "default";
 
 /** The settings.json key that turns worktree snapshots on. Atomic 0.10 never wrote it, so a 0.10 file can't turn them on. */
 export const SNAPSHOTS_ON_SETTING = "on";
-
-/** The removed-setting notice for the 0.10 switch `snapshots.enabled`, which 0.11 ignores in settings.json. */
-export const LEGACY_SNAPSHOTS_ENABLED_MESSAGE =
-	"`snapshots.enabled` is the switch of Atomic 0.10's older snapshots and no longer turns snapshots on. To turn worktree snapshots on, run `atomic snapshots on --storage <url>` (it writes `snapshots.on` and removes this key); otherwise delete the key.";
 
 /** Whether a settings.json `snapshots` value is a block of settings: an object that isn't a list. */
 export function isSnapshotSettingsBlock(raw: unknown): raw is RawSnapshotSettingsInput {
@@ -305,7 +270,6 @@ export interface ResolvedSnapshotStorageConfig {
 	readonly mountHelperImageDir?: string;
 	/** The mount helper's slots folder: it mounts an image at `<mountHelperSlotDir>/<slot>.root`. */
 	readonly mountHelperSlotDir?: string;
-	readonly removedSettings: readonly SnapshotRemovedSettingNotice[];
 	readonly credentialFile?: string;
 	readonly credentialFileSource: SnapshotSettingLayer;
 	readonly credential?: SnapshotCredential | SnapshotCredentialProvider;
@@ -672,25 +636,6 @@ export function resolveSnapshotStorageConfig(
 	const mountHelperImageDir = mountHelperDir("mountHelperImageDir");
 	const mountHelperSlotDir = mountHelperDir("mountHelperSlotDir");
 
-	const removedSettings: SnapshotRemovedSettingNotice[] = [];
-	const collectRemovedFrom = (raw: RawSnapshotSettingsInput | undefined, source: SnapshotSettingLayer): void => {
-		if (raw === undefined) return;
-		for (const [k, msg] of Object.entries(REMOVED_SNAPSHOT_SETTING_MESSAGES)) {
-			if (raw[k] !== undefined) {
-				removedSettings.push({ key: `snapshots.${k}`, source, message: msg });
-			}
-		}
-	};
-	const collectLegacyEnabled = (raw: RawSnapshotSettingsInput | undefined, source: SnapshotSettingLayer): void => {
-		if (raw?.enabled !== undefined) {
-			removedSettings.push({ key: "snapshots.enabled", source, message: LEGACY_SNAPSHOTS_ENABLED_MESSAGE });
-		}
-	};
-	collectLegacyEnabled(globalFile, "global");
-	collectRemovedFrom(globalFile, "global");
-	collectLegacyEnabled(projectFile, "project");
-	collectRemovedFrom(projectFile, "project");
-
 	const credentialFile =
 		typeof credFilePicked.value === "string" && credFilePicked.value.trim() !== ""
 			? resolveSnapshotLocalPath(credFilePicked.value, cwd)
@@ -742,7 +687,6 @@ export function resolveSnapshotStorageConfig(
 		mountHelperSource: mountHelperPicked.source,
 		...(mountHelperImageDir !== undefined ? { mountHelperImageDir } : {}),
 		...(mountHelperSlotDir !== undefined ? { mountHelperSlotDir } : {}),
-		removedSettings,
 		credentialFile,
 		credentialFileSource: credFilePicked.source,
 		credential: credPicked.value as SnapshotCredential | SnapshotCredentialProvider | undefined,

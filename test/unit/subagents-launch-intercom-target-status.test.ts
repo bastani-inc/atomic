@@ -155,7 +155,6 @@ function launcher(
 		config: {},
 		tempArtifactsDir: cwd,
 		getSubagentSessionRoot: () => cwd,
-		expandTilde: (value) => value,
 		discoverAgents: () => ({ agents: [worker] }),
 		runtime: {
 			async runSync(_cwd, _agents, agent, task, runOptions): Promise<SingleResult> {

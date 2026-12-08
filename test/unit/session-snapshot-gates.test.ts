@@ -182,36 +182,15 @@ describe("snapshots are off unless a setting turns them on", () => {
 		await assertOffOnEverySurface(ws);
 	});
 
-	test("a 0.10.31 snapshots.enabled left in settings is ignored: snapshots stay off, nothing is stored, and the old key is listed", async () => {
+	test("a 0.10.31 snapshots.enabled left in settings is ignored: snapshots stay off and nothing is stored", async () => {
 		const ws = newWorkspace("atomic-off-upgrade-enabled-");
 		writeFileSync(
 			join(ws.agentDir, "settings.json"),
 			JSON.stringify({ ...SETTINGS_0_10_31, snapshots: SNAPSHOTS_0_10_31 }),
 		);
-		const session = await assertOffOnEverySurface(
-			ws,
-			"Requested: off (snapshots.enabled from Atomic 0.10 is ignored) · Snapshots: off",
-		);
+		const session = await assertOffOnEverySurface(ws);
 		const status = await session.snapshots.status();
 		assert.equal(status.configError, undefined);
-		const removed = (status.removedSettings ?? []).map((notice) => notice.key);
-		assert.deepEqual(
-			new Set(removed),
-			new Set([
-				"snapshots.enabled",
-				"snapshots.fullEvery",
-				"snapshots.autoCollect",
-				"snapshots.collectIntervalSeconds",
-				"snapshots.graceSeconds",
-				"snapshots.pool",
-				"snapshots.includeUntracked",
-				"snapshots.maxFileBytes",
-				"snapshots.maxSnapshotBytes",
-				"resume.setupCommand",
-			]),
-		);
-		const legacySwitch = status.removedSettings?.find((notice) => notice.key === "snapshots.enabled");
-		assert.match(legacySwitch?.message ?? "", /snapshots on/);
 	});
 
 	test("a 0.10.31 snapshots.enabled stays ignored after snapshot storage is set, so a session still stores nothing", async () => {

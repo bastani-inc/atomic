@@ -327,7 +327,7 @@ Supported options:
 - `storage` (optional string or `null`): credential-free snapshot storage URL (`az://`, `abfss://`, `https://...`, `s3://`, `gs://`, or `file://`), or `null` to clear.
 - `chain` (optional string or `null`): explicit chain key for this session, or `null` to clear.
 - `credential` (optional object): in-memory host-supplied credential (`azure-sas`, `aws-session`, or `gcs-token`). Never written to disk or echoed back.
-- `persist` (optional boolean, default `false`): when `true`, saves `snapshots.on` (removing any leftover 0.10.x `snapshots.enabled` key), `storage`, and `chain` to `settings.json` in `scope` (`"global"` or `"project"`).
+- `persist` (optional boolean, default `false`): when `true`, saves `snapshots.on`, `storage`, and `chain` to `settings.json` in `scope` (`"global"` or `"project"`).
 - `scope` (optional `"global" | "project"`): target settings file when `persist` is `true`.
 
 Returns `data` (`RpcSetSnapshotsResult`) matching `get_state.snapshots`, plus `check` when snapshots are active afterward:

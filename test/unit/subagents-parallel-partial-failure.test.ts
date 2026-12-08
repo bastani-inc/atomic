@@ -121,7 +121,6 @@ function harness(options: { host: boolean; failing: ReadonlySet<number>; pending
 		config: { parallel: { concurrency: 5, maxTasks: 50 } } as ExecutorDeps["config"],
 		tempArtifactsDir: join(cwd, "artifacts"),
 		getSubagentSessionRoot: () => join(cwd, "sessions"),
-		expandTilde: (value) => value,
 		discoverAgents: () => ({ agents: [agent] }),
 		runtime: { runSync },
 	});

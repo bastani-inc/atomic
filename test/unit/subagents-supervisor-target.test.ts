@@ -96,7 +96,6 @@ function launcher(entries: readonly object[], connected?: { readonly as: string;
 		config: {},
 		tempArtifactsDir: cwd,
 		getSubagentSessionRoot: () => cwd,
-		expandTilde: (value) => value,
 		discoverAgents: () => ({ agents: [worker] }),
 		runtime: {
 			async runSync(_cwd, agents, agent, task, options): Promise<SingleResult> {
