@@ -137,6 +137,11 @@ export function sameToolGroupRole(left: ToolGroupRole | undefined, right: ToolGr
 	);
 }
 
+/** Whether `role` draws a group with a call still running, which animates until every call settles. */
+export function isRunningGroup(role: ToolGroupRole): boolean {
+	return role.kind === "head" && role.running === true;
+}
+
 export function toolGroupRoleKey(role: ToolGroupRole | undefined): string {
 	if (role === undefined || role.kind === "standalone") return "standalone";
 	if (role.kind === "hidden") return "hidden";

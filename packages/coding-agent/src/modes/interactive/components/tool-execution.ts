@@ -38,7 +38,7 @@ import {
 	type ToolGroupRole,
 } from "./tool-block.ts";
 import { builtinToolBlockPresentation, formatToolBlockElapsed } from "./tool-block-families.ts";
-import { drawsApartFromGroup, sameToolGroupRole, type ToolGroupHead } from "./tool-group-tracker.ts";
+import { drawsApartFromGroup, isRunningGroup, sameToolGroupRole, type ToolGroupHead } from "./tool-group-tracker.ts";
 import { registerImageHold, ToolImageHold } from "./tool-image-hold.ts";
 import {
 	blockRenderTime,
@@ -514,8 +514,7 @@ export class ToolExecutionComponent extends Container {
 	private needsWorkingClock(): boolean {
 		if (this.disposed) return false;
 		if (this.isPartial) return true;
-		const drawnRole = this.imageHold.drawnRole();
-		if (!this.expanded && drawnRole.kind === "head" && drawnRole.running === true) return true;
+		if (!this.expanded && isRunningGroup(this.imageHold.drawnRole())) return true;
 		if (this.result)
 			return (
 				componentNeedsWorkingClock(this.resultRendererComponent) ||

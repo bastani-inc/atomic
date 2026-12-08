@@ -10,6 +10,7 @@ import {
 import { Container, stripTerminalSequences, Text } from "@bastani/atomic-tui";
 import { afterEach, beforeAll, beforeEach, test, vi } from "vitest";
 import type { SessionEntry } from "../src/core/session-manager.js";
+import { ATOMIC_WORKING_FRAME_MS } from "../src/modes/interactive/components/atomic-working-status.js";
 import { WorkingRunMeter } from "../src/modes/interactive/components/working-run-meter.js";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.js";
 import { getMarkdownTheme, initTheme } from "../src/modes/interactive/theme/theme.js";
@@ -154,6 +155,36 @@ function assertNoDoubleBlankRows(lines: readonly string[]): void {
 	for (let index = 1; index < lines.length; index += 1)
 		assert.ok(lines[index] !== "" || lines[index - 1] !== "", `two blank rows at ${index}:\n${lines.join("\n")}`);
 }
+
+test("a running group animates while a call runs and stops once it settles, even while its row is not drawn (#8017)", async () => {
+	const mode = makeMode(() => []);
+	await streamToolTurn(
+		mode,
+		fauxAssistantMessage(
+			[fauxToolCall("read", { path: "a.ts" }, { id: "a" }), fauxToolCall("read", { path: "b.ts" }, { id: "b" })],
+			{ stopReason: "toolUse" },
+		),
+	);
+	await runTool(mode, "a", "read");
+	await runTool(mode, "b", "read", { finish: false });
+	assert.match(rows(mode, 80).join("\n"), /Reading 2 files…/);
+	mode.ui.requestRender.mockClear();
+	vi.advanceTimersByTime(ATOMIC_WORKING_FRAME_MS * 3);
+	assert.ok(mode.ui.requestRender.mock.calls.length >= 3, "the running group animates");
+	// The last read settles while the group's row is scrolled out of view: nothing draws it.
+	await emit(mode, {
+		type: "tool_execution_end",
+		toolCallId: "b",
+		toolName: "read",
+		result: { content: [{ type: "text", text: "ok" }] },
+		isError: false,
+	});
+	vi.advanceTimersByTime(ATOMIC_WORKING_FRAME_MS);
+	mode.ui.requestRender.mockClear();
+	vi.advanceTimersByTime(ATOMIC_WORKING_FRAME_MS * 5);
+	assert.equal(mode.ui.requestRender.mock.calls.length, 0, "the settled group stopped animating");
+	assert.match(rows(mode, 80).join("\n"), /Read 2 files/);
+});
 
 test("the live main chat groups reads as they run, keeps bash and failures alone, and splits on prose (#5350, #8017)", async () => {
 	const mode = makeMode(() => []);

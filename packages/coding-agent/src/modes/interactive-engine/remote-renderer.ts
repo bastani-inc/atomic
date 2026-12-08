@@ -17,6 +17,7 @@ import type { ToolGroupRole } from "../interactive/components/tool-block.ts";
 import type { ToolExecutionComponent } from "../interactive/components/tool-execution.ts";
 import {
 	drawsApartFromGroup,
+	isRunningGroup,
 	sameToolGroupRole,
 	type ToolGroupHead,
 	toolGroupRoleKey,
@@ -440,9 +441,12 @@ export class RemoteToolExecutionComponent extends RemoteRenderer {
 	}
 	setGroupRole(role: ToolGroupRole): void {
 		if (sameToolGroupRole(this.groupRole, role)) return;
+		const wasRunning = isRunningGroup(this.groupRole);
 		this.groupRole = role;
 		this.imageHold.setRole(role);
 		this.changed();
+		// The engine animates a group it last drew as running until it hears otherwise, also while the row is off-screen.
+		if (wasRunning && !isRunningGroup(role)) queueMicrotask(() => this.sendLatestState());
 	}
 	override setExpanded(expanded: boolean): void {
 		super.setExpanded(expanded);
