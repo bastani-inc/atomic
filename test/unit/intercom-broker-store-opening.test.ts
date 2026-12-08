@@ -380,7 +380,7 @@ test(
 			// (removing the `.creating` marker) before launching the worker threads that prepare the SQLite files.
 			const keyPath = getBrokerDeliveredMessagesKeyPath(agentDir);
 			const storagePath = getBrokerDeliveredMessagesPath(agentDir);
-			const creatingPath = `${storagePath}.creating`;
+			const creatingPath = `${keyPath}.creating`;
 			await vi.waitFor(
 				() => {
 					assert.ok(existsSync(keyPath), "delivery-record key exists");
