@@ -14,18 +14,30 @@
 	"exports": {
 		"@bastani/atomic": {
 			"dist/index.js": [
+				"COMPACTED_OUTPUT_MAX_TOKENS",
+				"COMPACTED_OUTPUT_MAX_TRIGGER_SHARE",
+				"COMPACTOR_COMPRESSION_RATIO",
+				"COMPACTOR_LINE_WIDTH",
 				"DEFAULT_BLOB_GRACE_SECONDS",
 				"DEFAULT_WORKTREE_SNAPSHOT_SETTINGS",
 				"DEGRADED_RESTORE_RETENTION_DAYS",
 				"ENVIRONMENT_INPUT_FILES",
+				"LIBSQL_ADAPTER_PACKAGE",
 				"MemorySnapshotBlobStore",
 				"SETUP_COMMAND_ALIAS",
+				"SHARED_STORAGE_JOIN_HINT",
 				"SNAPSHOT_COLLECTION_BATCH",
 				"SNAPSHOT_COLLECTION_SESSION_DELAY_MS",
 				"SNAPSHOT_DENY_PATTERNS",
 				"SNAPSHOT_IGNORE_FILE",
 				"SNAPSHOT_KEY_FILE_PATTERNS",
 				"SqlSnapshotBlobStore",
+				"TEAM_JOIN_COMMAND",
+				"TEAM_PREFIX_ENV",
+				"TEAM_PROFILE_ENV",
+				"TEAM_TOKEN_ENV",
+				"TEAM_TOKEN_FILE_ENV",
+				"TEAM_URL_ENV",
 				"WorkspaceCollectionError",
 				"WorkspaceDriftError",
 				"WorkspaceGitError",
@@ -35,8 +47,10 @@
 				"canonicalizeWorktreePathAsync",
 				"captureWorktreeSnapshot",
 				"collectSnapshotGarbage",
+				"compactedOutputTokenCap",
 				"computeEnvironmentHash",
 				"currentWorktreeRestoreNotices",
+				"currentWorktreeRootMappings",
 				"defaultWorktreeSnapshotStoreDir",
 				"degradedRestorePin",
 				"discardDegradedRestore",
@@ -52,12 +66,15 @@
 				"isWorkspaceDriftError",
 				"isWorkspaceGitError",
 				"isWorkspaceSnapshotError",
+				"joinTeam",
 				"latestSessionSnapshot",
 				"latestSessionSnapshotAsync",
+				"leaveTeam",
 				"listSnapshotGenerations",
 				"mapPathForCwd",
 				"mapPathForCwdAsync",
 				"mapRestoredPath",
+				"mapRestoredPathAsync",
 				"openSessionInWorktree",
 				"removeRestoredWorktree",
 				"resolveWorktreeSnapshotSettings",
@@ -76,6 +93,7 @@
 				"snapshotBlob",
 				"snapshotBlobHashes",
 				"snapshotIndexTables",
+				"teamProfileSelection",
 				"unrestoredRecord",
 				"verifyWorktree",
 				"withWorktreeRestoreNotices",
@@ -83,12 +101,62 @@
 				"worktreeNeedsRestore"
 			],
 			"dist/core/storage/index.js": [
+				"LIBSQL_ADAPTER_PACKAGE",
 				"MemorySnapshotBlobStore",
+				"SHARED_STORAGE_JOIN_HINT",
 				"SqlSnapshotBlobStore",
-				"snapshotIndexTables"
+				"TEAM_PREFIX_ENV",
+				"TEAM_PROFILE_ENV",
+				"TEAM_TOKEN_ENV",
+				"TEAM_TOKEN_FILE_ENV",
+				"TEAM_URL_ENV",
+				"joinTeam",
+				"leaveTeam",
+				"snapshotIndexTables",
+				"teamProfileSelection"
 			],
 			"dist/core/storage/session/session-resume.js": [
 				"snapshotCutOf"
+			],
+			"dist/core/http-dispatcher.js": [
+				"parseHttpIdleTimeoutMs"
+			],
+			"dist/core/storage/team.js": [
+				"assertTeamAdapterInstalled",
+				"joinTeam",
+				"joinTeamWith",
+				"leaveTeam",
+				"leaveTeamWith",
+				"storageFingerprint"
+			],
+			"dist/cli/storage-command.js": [
+				"LIBSQL_ADAPTER_PACKAGE"
+			],
+			"dist/core/storage/storage-status.js": [
+				"TEAM_PROFILE_SOURCE"
+			],
+			"dist/modes/interactive/interactive-mode.js": [
+				"isApiKeyLoginProvider"
+			],
+			"dist/cli/storage-command.impl.js": [
+				"LIBSQL_ADAPTER_PACKAGE"
+			],
+			"dist/core/storage/storage-status.impl.js": [
+				"TEAM_PROFILE_SOURCE"
+			],
+			"dist/core/storage/team.impl.js": [
+				"assertTeamAdapterInstalled",
+				"joinTeam",
+				"joinTeamWith",
+				"leaveTeam",
+				"leaveTeamWith",
+				"storageFingerprint"
+			]
+		},
+		"@bastani/atomic-ai": {
+			"dist/compat.js": [
+				"PI_ATTRIBUTION",
+				"hasToolRedefinitions"
 			]
 		}
 	}

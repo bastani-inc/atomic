@@ -7,9 +7,6 @@ import { installCodexFastRouteWebSocketIdentity } from "./fast-model-routing-tra
 import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
 import { parseHttpIdleTimeoutMs } from "./settings-duration.js";
 
-/** @deprecated Import from settings-duration instead. */
-export { parseHttpIdleTimeoutMs } from "./settings-duration.js";
-
 export const DEFAULT_HTTP_IDLE_TIMEOUT_MS: number = SETTINGS_DEFAULTS.httpIdleTimeoutMs;
 
 const originalGlobalFetch = globalThis.fetch;

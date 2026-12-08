@@ -2,12 +2,12 @@
  * GitHub Copilot OAuth flow
  */
 
+import { sleepFor } from "@bastani/atomic-timers";
 import { COPILOT_API_VERSION, COPILOT_HEADERS } from "../../api/github-copilot-headers.ts";
 import {
 	GITHUB_COPILOT_INDIVIDUAL_BASE_URL,
 	parseGitHubCopilotAccountModelLists,
 } from "../../providers/github-copilot-account.ts";
-import { sleep } from "../../utils/sleep.ts";
 import { OAuthRefreshRejectedError, parseOAuthErrorBody } from "../oauth-refresh-errors.ts";
 import type { OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
 import { pollOAuthDeviceCodeFlow } from "./device-code.ts";
@@ -113,7 +113,7 @@ async function fetchWithRateLimitRetry(
 		delayMs = Math.max(0, delayMs);
 		if (retryDeadline !== undefined && delayMs >= retryDeadline - Date.now()) return response;
 		await response.body?.cancel();
-		await sleep(delayMs, requestSignal);
+		await sleepFor(delayMs, { signal: requestSignal });
 	}
 }
 

@@ -10,7 +10,6 @@ import {
 	getAttributionHeaders,
 	getIdentityHeaders,
 	mergeClientIdentity,
-	PI_ATTRIBUTION,
 	withClientIdentity,
 } from "../src/utils/identity.ts";
 import { normalizeContext } from "../src/utils/transcript.ts";
@@ -72,8 +71,7 @@ describe("client identity", () => {
 		expect(PI_AI_VERSION).toBe(pkg.version);
 	});
 
-	it("keeps the deprecated PI_ATTRIBUTION name attributing to Atomic", () => {
-		expect(PI_ATTRIBUTION).toBe(ATOMIC_ATTRIBUTION);
+	it("attributes to Atomic", () => {
 		expect(ATOMIC_ATTRIBUTION.url).not.toContain("pi.dev");
 	});
 

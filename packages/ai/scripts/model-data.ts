@@ -116,7 +116,6 @@ export function readModelDataStructure(packageRoot: string): ModelDataStructure 
 	const dataDir = join(providersDir, "data");
 	const providerIds = readModelDataProviderIds(packageRoot);
 	const expectedShards = providerIds.map((providerId) => `${providerId}.models.ts`);
-	if (providerIds.includes("azure")) expectedShards.push("azure-openai-responses.models.ts");
 	expectedShards.sort();
 	const actualShards = readdirSync(providersDir)
 		.filter((entry) => entry.endsWith(".models.ts"))

@@ -23,19 +23,6 @@ export interface AiGatewayBinding {
 	fetch(input: Request | string | URL, init?: RequestInit): Promise<Response>;
 }
 
-/** @deprecated Universal-endpoint surface. No longer used by `createGatewayBindingFetch`. */
-export interface AiGatewayBindingGateway {
-	run(data: AiGatewayUniversalRequestLike, options?: { signal?: AbortSignal }): Promise<Response>;
-}
-
-/** One universal-endpoint request entry, as accepted by `AiGateway.run()`. */
-export interface AiGatewayUniversalRequestLike {
-	provider: string;
-	endpoint: string;
-	headers: Record<string, string>;
-	query: unknown;
-}
-
 /**
  * Placeholder value for auth headers on binding-routed requests. API implementations
  * require an API key or a recognized auth header (`authorization`, `x-api-key`,

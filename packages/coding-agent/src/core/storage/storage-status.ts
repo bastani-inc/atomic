@@ -31,9 +31,6 @@ import { POSTGRES_ADAPTER_PACKAGE, type StorageSettingsSelection, selectStorage 
 
 export type StorageStatusDomain = "sessions" | "intercom";
 
-/** Removed with libSQL support; see libsql-removed.ts for why it is still exported. */
-export { TEAM_PROFILE_SOURCE } from "./libsql-removed.js";
-
 /** How long one database connectivity check may take, from opening the database to the answer of its `SELECT 1`. */
 export const STORAGE_PROBE_TIMEOUT_MS = 15_000;
 

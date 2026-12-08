@@ -560,43 +560,10 @@ export {
 // Cloudflare AI Gateway over the Workers AI binding (no API token; see docs/providers.md)
 export {
 	type AiGatewayBinding,
-	type AiGatewayBindingGateway,
-	type AiGatewayUniversalRequestLike,
 	CLOUDFLARE_GATEWAY_BINDING_AUTH_SENTINEL,
 	createGatewayBindingFetch,
 	type GatewayBindingFetchOptions,
 } from "./core/cloudflare-gateway-binding.ts";
-/** Removed with libSQL support; see `core/storage/libsql-removed.ts` for why it is still exported. */
-export { TEAM_JOIN_COMMAND } from "./core/storage/libsql-removed.js";
-/**
- * @deprecated No longer injected into compactor requests; kept only so running 0.10.x processes survive an in-place
- * update without an ESM missing-export error.
- */
-export const COMPACTOR_COMPRESSION_RATIO = 0.5;
-/**
- * @deprecated Built-in compacted output caps were removed; kept only so running 0.10.x processes survive an in-place
- * update without an ESM missing-export error.
- */
-export const COMPACTED_OUTPUT_MAX_TOKENS = 32_000;
-/**
- * @deprecated Built-in compacted output caps were removed; kept only so running 0.10.x processes survive an in-place
- * update without an ESM missing-export error.
- */
-export const COMPACTED_OUTPUT_MAX_TRIGGER_SHARE = 0.5;
-/**
- * @deprecated Internal framing detail; kept only so running 0.10.x processes survive an in-place update without an ESM
- * missing-export error.
- */
-export const COMPACTOR_LINE_WIDTH = 2_000;
-/**
- * @deprecated Built-in compacted output caps were removed; kept only so running 0.10.x processes survive an in-place
- * update without an ESM missing-export error.
- */
-export function compactedOutputTokenCap(triggerTokens: number, maxOutputTokens = COMPACTED_OUTPUT_MAX_TOKENS): number {
-	const limit =
-		Number.isFinite(maxOutputTokens) && maxOutputTokens > 0 ? maxOutputTokens : COMPACTED_OUTPUT_MAX_TOKENS;
-	return Math.max(0, Math.min(limit, Math.floor(triggerTokens * COMPACTED_OUTPUT_MAX_TRIGGER_SHARE)));
-}
 
 export {
 	type BranchPreparation,

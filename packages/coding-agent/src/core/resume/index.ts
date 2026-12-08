@@ -1,5 +1,3 @@
-import * as pathMapping from "./path-mapping.ts";
-
 export {
 	ACTIONS_GITHUB_BASE_URL_ENV,
 	type ActionFetcher,
@@ -138,22 +136,6 @@ export {
 	resumeNotFoundError,
 	withResumeLookupDeadline,
 } from "./not-found.ts";
-
-/**
- * @deprecated No replacement needed: since 0.12.0 nothing can set these restores, so this always returns `[]`.
- * Leaves the `@bastani/atomic` root in 0.13.0.
- */
-export const currentWorktreeRootMappings = pathMapping.currentWorktreeRootMappings;
-/**
- * @deprecated A host that moves checkouts maps its own paths, for example with `relative` and `resolve` from
- * `node:path`. Leaves the `@bastani/atomic` root in 0.13.0.
- */
-export const mapRestoredPathAsync = pathMapping.mapRestoredPathAsync;
-/**
- * @deprecated No replacement needed: only `currentWorktreeRootMappings` and `mapRestoredPathAsync` use it. Leaves the
- * `@bastani/atomic` root in 0.13.0.
- */
-export type WorktreeRootMapping = pathMapping.WorktreeRootMapping;
 export {
 	checkResumeStoragePreconditions,
 	type ResumePreflightIo,

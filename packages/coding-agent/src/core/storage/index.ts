@@ -40,19 +40,6 @@ export {
 	workflowsStorageDir,
 	workflowsStorageDirAsync,
 } from "./file-identity.js";
-// Removed with libSQL support; see libsql-removed.ts for why they are still exported.
-export {
-	joinTeam,
-	LIBSQL_ADAPTER_PACKAGE,
-	leaveTeam,
-	SHARED_STORAGE_JOIN_HINT,
-	TEAM_PREFIX_ENV,
-	TEAM_PROFILE_ENV,
-	TEAM_TOKEN_ENV,
-	TEAM_TOKEN_FILE_ENV,
-	TEAM_URL_ENV,
-	teamProfileSelection,
-} from "./libsql-removed.js";
 export * from "./migrations.js";
 export {
 	DEFAULT_GROUP_COMMIT_HOLD_MS,

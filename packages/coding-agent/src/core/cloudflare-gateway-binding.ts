@@ -9,8 +9,6 @@
  */
 export {
 	type AiGatewayBinding,
-	type AiGatewayBindingGateway,
-	type AiGatewayUniversalRequestLike,
 	CLOUDFLARE_GATEWAY_BINDING_AUTH_SENTINEL,
 	createGatewayBindingFetch,
 	type GatewayBindingFetchOptions,

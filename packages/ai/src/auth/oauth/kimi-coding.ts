@@ -6,8 +6,8 @@
  * https://api.kimi.com/coding/v1 as an `Authorization: Bearer` header.
  */
 
+import { sleepFor } from "@bastani/atomic-timers";
 import { getProviderEnvValue } from "../../utils/provider-env.ts";
-import { sleep } from "../../utils/sleep.ts";
 import {
 	formatOAuthErrorDetail,
 	isPermanentRefreshRejection,
@@ -217,7 +217,7 @@ function isUnauthorizedRefresh(rejection: OAuthRefreshRejection): boolean {
 async function refreshToken(oauthHost: string, refreshTokenValue: string, signal: AbortSignal): Promise<TokenResponse> {
 	for (let attempt = 0; ; attempt++) {
 		if (attempt > 0) {
-			await sleep(REFRESH_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1), signal);
+			await sleepFor(REFRESH_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1), { signal });
 		}
 		if (signal.aborted) {
 			throw new Error("Kimi Code token refresh aborted");

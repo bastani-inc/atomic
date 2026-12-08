@@ -390,7 +390,6 @@ describe(".sqlite3 and .db3 selectors in read and search", () => {
 		const customBackendSearchTool = createSearchToolDefinition(dir, {
 			operations: {
 				isDirectory: async () => false,
-				readFile: async () => "",
 			},
 		});
 		await assert.rejects(

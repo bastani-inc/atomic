@@ -1256,8 +1256,8 @@ export interface TeamProfileErrorFields {
 }
 
 /**
- * The family of team setup failures (`joinTeam`, `leaveTeam`, `getTeamProfile`, `atomic storage join`,
- * `atomic storage status`) after the inputs were accepted. Branch on `code`, never on the message.
+ * The family of team setup failures (`getTeamProfile`, `atomic storage join`, `atomic storage status`) after the inputs
+ * were accepted. Branch on `code`, never on the message.
  */
 export class TeamProfileError extends StorageError {
 	override readonly name: "TeamProfileError" | "TeamProfileTimeoutError" = "TeamProfileError";

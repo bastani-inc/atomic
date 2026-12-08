@@ -5,12 +5,10 @@ import { join } from "node:path";
 import type { OpenAICompletionsCompat } from "@bastani/atomic-ai/compat";
 import { afterEach, describe, test } from "vitest";
 import { parseConfigCommand } from "../../packages/coding-agent/src/config-command-parser.ts";
-import {
-	applyHttpProxySettings,
-	parseHttpIdleTimeoutMs,
-} from "../../packages/coding-agent/src/core/http-dispatcher.ts";
+import { applyHttpProxySettings } from "../../packages/coding-agent/src/core/http-dispatcher.ts";
 import { ModelRuntime } from "../../packages/coding-agent/src/core/model-runtime.ts";
 import { DefaultPackageManager } from "../../packages/coding-agent/src/core/package-manager.ts";
+import { parseHttpIdleTimeoutMs } from "../../packages/coding-agent/src/core/settings-duration.ts";
 import { SettingsManager } from "../../packages/coding-agent/src/core/settings-manager.ts";
 import { buildSelfUpdatePlan } from "../../packages/coding-agent/src/self-update-plan.ts";
 

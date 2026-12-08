@@ -67,8 +67,6 @@ import { importStorage, sessionsTransferDirectory } from "../core/storage-transf
 import { createGitEnvironment } from "../utils/git-env.ts";
 import { readTextFileSync } from "../utils/read-text-file.ts";
 
-/** Removed with libSQL support; see `core/storage/libsql-removed.ts` for why it is still exported. */
-export { LIBSQL_ADAPTER_PACKAGE } from "../core/storage/libsql-removed.js";
 export { STORAGE_TOKEN_FILE };
 
 const INDEX_BUILD_TIMEOUT_MS = 6 * 60 * 60 * 1000;
