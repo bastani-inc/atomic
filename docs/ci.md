@@ -198,7 +198,7 @@ The test suites use `8x16` profiles on Linux and Windows and `6x14` on macOS. Sm
 
 ### Checkout and cache trust model
 
-Use `actions/checkout`, not the Namespace git mirror. CI and release jobs use separate cache volumes. Only `main` can persist updates to the CI volumes. PRs can read them, but their changes are discarded. Release consumers with `nscloud-cache-exp-do-not-commit` do not write back, including on recovery dispatches.
+Use `actions/checkout`, not the Namespace git mirror. CI and release jobs use separate cache volumes. Only `main` can persist updates to the CI volumes. PRs can read them, but their changes are discarded. In `test.yml`, each job that mounts a cache volume also gets the `nscloud-cache-exp-do-not-commit` label when the run is not a push to `main`. Thus the workflow itself shows that pull request runs and merge queue runs do not write a volume back. Release consumers with `nscloud-cache-exp-do-not-commit` do not write back, including on recovery dispatches.
 
 [Namespace cache volumes](https://namespace.so/docs/architecture/storage/cache-volumes#cache-hits-and-misses) are local to each node and replicate in the background. A job can land on a node with an older copy or no copy, even after a warmer succeeds. Jobs must repopulate missing data locally and proceed without a cache hit. Jobs that install npm dependencies still run `npm ci --ignore-scripts` on a cache hit.
 

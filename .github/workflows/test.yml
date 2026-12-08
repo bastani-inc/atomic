@@ -32,7 +32,9 @@ on:
 # After one shared model-data setup, each suite runs once per OS on the same runner sizes.
 # Running tests in parallel on each machine leaves more Namespace capacity for other PRs and releases.
 # See docs/ci.md for job time limits.
-# Use only Restricted `namespace-profile-atomic-ci-*` profiles, not inline `nscloud-*` labels, for fork safety.
+# Use only Restricted `namespace-profile-atomic-ci-*` profiles, not inline `nscloud-*` runner labels, for fork safety.
+# Each job that mounts a Namespace cache volume also gets the `nscloud-cache-exp-do-not-commit` label when the run is
+# not a push to main, so only a push to main writes a cache volume back (docs/ci.md, "Checkout and cache trust model").
 jobs:
   # Exact-head approval gate (merge_group only): pull requests show no red approvals check while review is pending;
   # when a PR is queued for `main`, this job checks out the rule from the base commit and rejects unapproved entries
@@ -158,7 +160,7 @@ jobs:
             workers: 6
             timeout_minutes: 20
       fail-fast: false
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ github.event_name == 'push' && matrix.runner || fromJSON(format('["{0}", "nscloud-cache-exp-do-not-commit"]', matrix.runner)) }}
     # Based on recent test times plus one setup and room for cold caches (docs/ci.md, "Per-job time limits").
     timeout-minutes: ${{ matrix.timeout_minutes }}
     steps:
@@ -443,7 +445,7 @@ jobs:
             workers: 6
             timeout_minutes: 24
       fail-fast: false
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ github.event_name == 'push' && matrix.runner || fromJSON(format('["{0}", "nscloud-cache-exp-do-not-commit"]', matrix.runner)) }}
     timeout-minutes: ${{ matrix.timeout_minutes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -574,7 +576,7 @@ jobs:
     name: storage-conformance (linux-x64)
     needs: model-data
     if: ${{ !cancelled() && needs.model-data.result == 'success' && !github.event.pull_request.draft }}
-    runs-on: namespace-profile-atomic-ci-linux-amd64-8x16;overrides.cache-tag=bastani-inc.atomic.ci.storage-conformance.linux-amd64
+    runs-on: ${{ github.event_name == 'push' && 'namespace-profile-atomic-ci-linux-amd64-8x16;overrides.cache-tag=bastani-inc.atomic.ci.storage-conformance.linux-amd64' || fromJSON('["namespace-profile-atomic-ci-linux-amd64-8x16;overrides.cache-tag=bastani-inc.atomic.ci.storage-conformance.linux-amd64", "nscloud-cache-exp-do-not-commit"]') }}
     # The existing cap covers the combined suite and cold service setup.
     timeout-minutes: 30
     services:
@@ -801,7 +803,7 @@ jobs:
             fd_target: x86_64-pc-windows-msvc.zip
             fd_sha256: 7edac75ef96b7e9a01ebb251a21ee86ea365a09adcfb865f1ec3346a906153b6
       fail-fast: false
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ github.event_name == 'push' && matrix.runner || fromJSON(format('["{0}", "nscloud-cache-exp-do-not-commit"]', matrix.runner)) }}
     timeout-minutes: ${{ matrix.timeout_minutes }}
     env:
       RIPGREP_VERSION: "15.2.0"
@@ -1014,7 +1016,7 @@ jobs:
             runner: namespace-profile-atomic-ci-windows-amd64-8x16;overrides.cache-tag=bastani-inc.atomic.ci.packages-suite.windows-amd64
             timeout_minutes: 8
       fail-fast: false
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ github.event_name == 'push' && matrix.runner || fromJSON(format('["{0}", "nscloud-cache-exp-do-not-commit"]', matrix.runner)) }}
     timeout-minutes: ${{ matrix.timeout_minutes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1082,7 +1084,7 @@ jobs:
             runner: namespace-profile-atomic-ci-windows-amd64-4x8;overrides.cache-tag=bastani-inc.atomic.ci.release-archive.windows-amd64
             timeout_minutes: 7
       fail-fast: false
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ github.event_name == 'push' && matrix.runner || fromJSON(format('["{0}", "nscloud-cache-exp-do-not-commit"]', matrix.runner)) }}
     # Linux: censored build + remaining packaging/smoke + 50%.
     # Windows: run 34035777039 was cancelled at 244s after successful steps; ceil(244 * 1.5 / 60) = 7.
     timeout-minutes: ${{ matrix.timeout_minutes }}
@@ -1329,7 +1331,7 @@ jobs:
     if: ${{ !cancelled() && needs.model-data.result == 'success' && !github.event.pull_request.draft }}
     # Platform-independent checks run once on Linux. The CI project's native
     # global setup still builds a missing binding, so a cold job needs Rust.
-    runs-on: namespace-profile-atomic-ci-linux-amd64-4x8;overrides.cache-tag=bastani-inc.atomic.ci.static-checks.linux-amd64
+    runs-on: ${{ github.event_name == 'push' && 'namespace-profile-atomic-ci-linux-amd64-4x8;overrides.cache-tag=bastani-inc.atomic.ci.static-checks.linux-amd64' || fromJSON('["namespace-profile-atomic-ci-linux-amd64-4x8;overrides.cache-tag=bastani-inc.atomic.ci.static-checks.linux-amd64", "nscloud-cache-exp-do-not-commit"]') }}
     # Run 34873678170: all steps passed, but 182s finalization hit the 3-minute cap. Add 50% headroom.
     # `npm run check` now also walks the call graph for blocking calls (about 25 s more), so 6 minutes. A cold job
     # also builds the native binding (over 4.5 minutes in run 44226304327) and may retry the Rust install (4 minutes).
