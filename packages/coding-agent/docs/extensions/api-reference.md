@@ -1051,7 +1051,10 @@ In these messages, the placeholders have these meanings:
 - `REASON`: why Atomic removed the saved sign-in.
 - `DURATION`: the timeout of the server in words, such as `30 seconds` or `1m 30s`.
 
-When no grant can help, the second sentence of the `McpServerNotGranted` message tells why: the server comes from the `mcp.json` of the project, or your extension does not come from a package installed in your user settings.
+When no grant can help, the second sentence of the `McpServerNotGranted` message gives one of these reasons:
+
+- The server comes from the `mcp.json` of the project.
+- Your extension does not come from a package installed in your user settings.
 
 A JSON-RPC error from the server carries the server's message, its numeric JSON-RPC `code`, and its `data`, with the credentials Atomic sent removed from each. A network failure carries the network's message and no `code`.
 
