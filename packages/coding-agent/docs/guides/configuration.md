@@ -128,7 +128,7 @@ When a project is trusted, `.atomic/settings.json` merges over `~/.atomic/agent/
   - The project `storage` key applies only to sessions. It does not apply to Intercom multi-node routing.
   - `atomic update` reads `npmCommand` only from the global settings.
 
-### Example: change tools and skills for one repository
+### Example: change tools and skills for one repository {#example-adjust-tools-and-skills-for-one-repository}
 
 This example `.atomic/settings.json` enables `tool_search`, disables `codemode`, and hides a global skill in one repository:
 
