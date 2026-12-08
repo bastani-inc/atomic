@@ -35,6 +35,13 @@ const cases: Array<{ thrown: Thrown; message: string }> = [
 	{ thrown: revoked.proxy, message: "Unprintable JavaScript rejection" },
 	{ thrown: Object.defineProperty(new Error(), "message", { get() { throw new Error("message trap"); } }), message: "Unprintable JavaScript rejection" },
 ];
+/**
+ * One formatter turns every thrown value into the failure's message. The direct path runs every value through it; the
+ * native wake and the fallback timer run the values a plain string conversion would throw on.
+ */
+const conversionTraps = cases.filter(
+	({ thrown }) => typeof thrown === "symbol" || thrown === revoked.proxy || Object.getPrototypeOf(thrown ?? {}) === null,
+);
 const faults: Thrown[] = [];
 const onFault = (reason: Thrown) => {
 	faults.push(reason);
@@ -48,7 +55,7 @@ let count = 0;
 try {
 for (const path of ["direct", "native-wake", "fallback-timer"] as const) {
 	if (process.argv[2] && process.argv[2] !== path) continue;
-	for (const { thrown, message } of cases) {
+	for (const { thrown, message } of path === "direct" ? cases : conversionTraps) {
 		const actor = new native.TaskSupervisor();
 		const scope: native.OwnerScope = { kind: "session", sessionId: randomUUID() };
 		const owner = value(actor.openTaskOwner(actor.bindHostSession(scope), scope));

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import type * as C from "../../packages/coding-agent/src/core/tasks/contracts.js";
 import { TaskSupervisor } from "../../packages/coding-agent/src/core/tasks/supervisor.js";
 import { sleep } from "../helpers/runtime.js";
@@ -99,7 +100,15 @@ for (const cleanupFirst of [true, false]) {
 	if (cleanupFirst) { cleanup.reject(" raw cleanup "); await sleep(0); }
 	const closing = supervisor.closeTaskOwner(owner, "session-close");
 	if (!cleanupFirst) cleanup.reject(" raw cleanup ");
-	const closed = await Promise.race([closing, sleep(CONVERGENCE_BUDGET_MS).then(() => undefined)]);
+	const giveUp = new AbortController();
+	const closed = await Promise.race([
+		closing,
+		delay(CONVERGENCE_BUDGET_MS, undefined, { signal: giveUp.signal }).then(
+			() => undefined,
+			() => undefined,
+		),
+	]);
+	giveUp.abort();
 	assert.ok(closed, "failed cleanup must not wait for the cancelled result");
 	assert.equal(!closed.ok && closed.error.code, "CleanupFailed");
 	if (!closed.ok) assert.match(closed.error.message, / raw cleanup /);
