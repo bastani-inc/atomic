@@ -98,20 +98,23 @@ function withoutBrokenReferences(
 	if (!hasRootCombinator(schema)) return inputSchema;
 	if (!someSchemaReference(inputSchema, (reference) => !DEFINITION_REFERENCE.test(reference))) return inputSchema;
 	const hasReference = (value: unknown) => someSchemaReference(value, () => true);
-	// fromEntries keeps names such as __proto__ as own properties.
-	const opened: AnthropicInputSchema = {
-		type: "object",
-		properties: Object.fromEntries(
-			Object.entries(inputSchema.properties).map(([key, value]) => [key, hasReference(value) ? {} : value]),
-		),
-		required: inputSchema.required,
-	};
-	for (const [key, value] of Object.entries(inputSchema)) {
-		if (OPEN_SCHEMA_KEYS.includes(key)) continue;
-		if (!hasReference(value)) opened[key] = value;
-		else if (key === "additionalProperties") opened[key] = {};
-	}
-	return opened;
+	const rootEntries = Object.entries(inputSchema).flatMap(([key, value]): Array<[string, unknown]> => {
+		if (OPEN_SCHEMA_KEYS.includes(key)) return [];
+		if (!hasReference(value)) return [[key, value]];
+		return key === "additionalProperties" ? [[key, {}]] : [];
+	});
+	// fromEntries defines each key, also __proto__, as an own data property.
+	return Object.fromEntries([
+		["type", "object"],
+		[
+			"properties",
+			Object.fromEntries(
+				Object.entries(inputSchema.properties).map(([key, value]) => [key, hasReference(value) ? {} : value]),
+			),
+		],
+		["required", inputSchema.required],
+		...rootEntries,
+	]) as AnthropicInputSchema;
 }
 
 /**

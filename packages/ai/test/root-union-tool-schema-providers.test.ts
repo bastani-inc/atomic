@@ -507,4 +507,25 @@ describe("Anthropic tool schemas without a root union (#8041)", () => {
 
 		expect(schema).toEqual(parameters);
 	});
+
+	it("keeps a root key named __proto__ as data and drops a root keyword with a reference in a strict Anthropic schema (#8041)", async () => {
+		// JSON.parse makes "__proto__" an own key, as an MCP server's schema has it.
+		const parameters = JSON.parse(
+			'{"type":"object","__proto__":{"description":"own key"},"x-meta":{"$dynamicRef":"#meta"},"properties":{"mode":{"type":"string","$dynamicRef":"#meta"}},"required":["mode"],"anyOf":[{"enum":[{"mode":"fast"}]}]}',
+		) as JsonSchema;
+
+		const { schema, strict } = await sentToolSchema(converterNamed("Anthropic Messages"), {
+			parameters,
+			strict: true,
+			instances: [],
+		});
+
+		expect(strict).toBe(true);
+		expect(Object.hasOwn(schema, "__proto__")).toBe(true);
+		expect(schema).toEqual(
+			JSON.parse(
+				'{"type":"object","properties":{"mode":{}},"required":["mode"],"__proto__":{"description":"own key"},"additionalProperties":false}',
+			),
+		);
+	});
 });
