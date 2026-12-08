@@ -6,7 +6,7 @@ description: "Enable built-in Morph or configure your own remote HTTP compactor 
 
 This guide shows how to enable Atomic's built-in Morph compactor or register your own remote HTTP compactor in `models.json`. Use a custom compaction model when you want a dedicated endpoint to compress active context into a `<compacted-context>` block instead of clearing context outright.
 
-Your full conversation still stays verbatim in session history, and the boundary includes the same history recovery steps as [memory compaction](/compaction/memory-compaction) so the agent can look up anything the compactor left out.
+Your full conversation still stays verbatim in session history. The boundary includes the same history recovery steps as [memory compaction](/compaction/memory-compaction). As a result, the agent can find all information that the compactor did not include.
 
 <Warning>
 A remote compactor receives your active in-context conversation and uses its own provider credentials. Enable a remote compactor only when your policy allows sending session content to that endpoint.
@@ -43,14 +43,17 @@ To enable a remote compactor, make sure you have:
 
 ## How custom compactors work
 
-When `compactionModel` names a registered compactor, Atomic sends the current context window—prior compacted text first, followed by role-labeled user messages, assistant replies, tool calls, tool results, shell outputs, and extension messages—in one HTTP `POST` request:
+When `compactionModel` names a registered compactor, Atomic sends the current context window in one HTTP `POST` request. Prior compacted text comes first. Then come role-labeled user messages, assistant replies, tool calls, tool results, shell outputs, and extension messages:
 
 - **No forced request defaults:** Atomic sends `{ messages, query, model }` plus any optional keys you place in `compactionParams`. When `compactionParams` is omitted, Atomic adds no provider-specific fields so the remote API uses its own defaults.
 - **No built-in output cap:** Atomic keeps whatever the endpoint returns. To ask the endpoint for shorter output, set its own parameter in `compactionParams` (for Morph, `compression_ratio`). To reject long responses locally, set `maxTokens` on the compactor model: output exceeding that token estimate falls back to memory compaction. `maxTokens` has no default.
-- **No compaction loops:** If a compactor returns output that still exceeds the automatic threshold, Atomic keeps it and doesn't re-compact before every tool call of the same turn. The next user turn compacts again before its first request. On a provider context overflow, Atomic compacts and retries once; if the retry still overflows, Atomic shows the provider's error.
+- **No compaction loops:** A compactor can return output that is still larger than the automatic threshold. Then Atomic keeps it, and does not compact again before each tool call of the same turn. The next user turn compacts again before its first request. On a provider context overflow, Atomic compacts and retries once; if the retry still overflows, Atomic shows the provider's error.
 - **Filtering and secret redaction:**
-  - Images become omission markers, thinking blocks are omitted, role headers are wrapped in `<keepContext>` tags, and excluded messages (`!!` shell outputs, display-only extension messages) are skipped. Any request credential echoed by the endpoint is replaced with `[redacted]` before saving or displaying.
-  - In error text and fallback reasons, credentials of 8+ characters are removed everywhere, 4–7 character credentials are removed where they stand alone, and credentials shorter than 4 characters suppress raw error text in favor of the HTTP status or `error text not shown: the request's credential is too short to hide in it` (see [Compactor request contract](/compaction/reference#compactor-request-contract)).
+  - Images become omission markers, and thinking blocks are omitted. Role headers are wrapped in `<keepContext>` tags. Atomic skips excluded messages: `!!` shell outputs, and display-only extension messages. Any request credential echoed by the endpoint is replaced with `[redacted]` before saving or displaying.
+  - In error text and fallback reasons, these rules apply. See [Compactor request contract](/compaction/reference#compactor-request-contract).
+    - Atomic removes credentials of 8+ characters in all locations.
+    - Atomic removes 4–7 character credentials where they stand alone.
+    - Credentials shorter than 4 characters suppress raw error text. Atomic shows the HTTP status, or `error text not shown: the request's credential is too short to hide in it`.
 
 ## Select a compaction model {#select-a-compaction-model}
 
@@ -70,7 +73,7 @@ These rules govern `compactionModel`:
 
 - `"auto"` (lowercase) or `""` selects [memory compaction](/compaction/memory-compaction).
 - Registered compactor IDs match `provider/model` **case-sensitively** (leading and trailing whitespace is trimmed).
-- Compactor models never appear in `/model` and never run as chat models. Changing `compactionModel` doesn't affect [branch summaries](/compaction/branch-summaries).
+- Compactor models never appear in `/model` and never run as chat models. Changing `compactionModel` does not affect [branch summaries](/compaction/branch-summaries).
 
 Compaction never calls chat models or classifiers. At startup, after extensions load, and when you trust a project, Atomic resets any saved chat or classifier `compactionModel` to `"auto"`. Compactor IDs and unknown IDs stay as written; an unknown ID falls back to memory compaction with a notice.
 
@@ -153,7 +156,7 @@ For the exact HTTP payload, header rules, token estimator, and response shape, s
 
 ## Automatic fallback to memory compaction {#automatic-fallback-to-memory-compaction}
 
-Every compactor failure falls back automatically to **Automatic** ([memory compaction](/compaction/memory-compaction)) so an unreachable, unauthenticated, or slow endpoint never stalls your session. Atomic doesn't retry the remote request. If the endpoint reports exhausted quota, the SDK marks that failure as non-retryable; wait for your quota to reset before trying remote compaction again:
+Every compactor failure falls back automatically to **Automatic** ([memory compaction](/compaction/memory-compaction)) so an unreachable, unauthenticated, or slow endpoint never stalls your session. Atomic does not retry the remote request. If the endpoint reports exhausted quota, the SDK marks that failure as non-retryable; wait for your quota to reset before trying remote compaction again:
 
 ```text
 Compaction starts
@@ -172,7 +175,7 @@ Atomic prints a one-line notice (`Compaction model not used (REASON); context cl
 
 ## Troubleshoot network and DNS errors
 
-When Atomic can't reach a compactor server, the fallback notice names the connection failure while switching to memory compaction so you can keep working.
+When Atomic cannot reach a compactor server, the fallback notice names the connection failure while switching to memory compaction so you can keep working.
 
 <Accordion title="Hostname can't be resolved (ENOTFOUND)">
 Atomic prints:
@@ -194,7 +197,7 @@ Compaction model not used (morph/morph-compactor failed: fetch failed: ERR_SSL_T
 Add that domain to your DNS filter's allowlist. Until then, Atomic keeps working with memory compaction.
 </Accordion>
 
-## What's next
+## Next steps
 
 Explore these related guides for wire details and custom model setup:
 

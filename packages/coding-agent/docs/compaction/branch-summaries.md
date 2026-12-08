@@ -4,15 +4,15 @@ sidebarTitle: "Branch summaries"
 description: "Optionally summarize an abandoned conversation branch when switching paths with /tree."
 ---
 
-This guide shows how to carry a summary of an abandoned branch forward when you switch positions with [`/tree`](/sessions#branching-with-tree), and how to skip the summary prompt when you don't want one.
+This guide shows how to keep a summary of an abandoned branch when you change positions with [`/tree`](/sessions#branching-with-tree). It also shows how to skip the summary prompt when you do not want a summary.
 
 <Note>
-Branch summaries are separate from `/compact` and aren't affected by `compactionModel`. Switching branches with `/tree` generates an optional prose summary of the branch you left, whereas compaction uses [memory compaction](/compaction/memory-compaction) or a [custom compaction model](/compaction/custom-compactors) on your active context.
+Branch summaries are separate from `/compact` and are not affected by `compactionModel`. When you change branches with `/tree`, Atomic makes an optional prose summary of the branch that you left. Compaction uses [memory compaction](/compaction/memory-compaction) or a [custom compaction model](/compaction/custom-compactors) on your active context.
 </Note>
 
 ## Before you begin
 
-Have an active session with multiple turns and an authenticated model provider if you want Atomic to generate a summary when you switch branches with `/tree`.
+To let Atomic make a summary when you change branches with `/tree`, you need an active session with many turns, and an authenticated model provider.
 
 ## Summarize when switching branches
 
@@ -34,7 +34,7 @@ To skip this prompt and default to **No summary**, add `branchSummary.skipPrompt
 
 ## How branch summarization works
 
-Atomic collects recent messages from the abandoned branch back to the common ancestor while reserving `branchSummary.reserveTokens` (default `16384`) of headroom from the model's context window (defaulting to `128000` when unknown) for the summary prompt and reply:
+Atomic collects recent messages from the abandoned branch back to the common ancestor. It keeps `branchSummary.reserveTokens` (default `16384`) of the context window of the model free for the summary prompt and reply. When the context window is unknown, Atomic uses `128000`:
 
 ```text
 Tree before navigation:
@@ -57,7 +57,7 @@ Key behaviors:
 
 - **Empty abandoned branch:** If the abandoned branch contains no summarizable messages, Atomic records `"No content to summarize"` without calling the model.
 - **Thinking level and completeness:** Summary calls inherit your session's `thinkingLevel` unless it is `"off"`, and Atomic rejects incomplete summaries instead of saving cut-off text.
-- **File tracking:** Built-in branch summaries keep a cumulative list of read and modified files, carrying forward file lists from earlier built-in branch summaries (extension-supplied summaries aren't parsed for file lists).
+- **File tracking:** Built-in branch summaries keep a cumulative list of read and changed files. They include the file lists from earlier built-in branch summaries. Atomic does not parse extension-supplied summaries for file lists.
 - **Cache-safe requests:** Branch summary requests run without tools and skip prompt cache writes so summarizing an abandoned branch never disturbs prompt caching on your main branch.
 
 ## Troubleshoot branch summaries

@@ -20,7 +20,7 @@ Atomic implements the [Agent Skills specification](https://agentskills.io/specif
 | `license` | No | Ignored | The license name or reference to a bundled license file. Accepted for spec portability. |
 | `compatibility` | No | Ignored | The environment requirements for the skill (spec max 500 characters; not enforced by Atomic). |
 | `metadata` | No | Ignored | An arbitrary key-value mapping. Accepted for spec portability. |
-| `allowed-tools` | No | Ignored | A space-delimited tool list from the Agent Skills spec. Parsed without error; doesn't grant or pre-approve tool permissions in Atomic. |
+| `allowed-tools` | No | Ignored | A space-delimited tool list from the Agent Skills spec. Parsed without error; does not grant or pre-approve tool permissions in Atomic. |
 
 ### Name rules
 
@@ -28,8 +28,8 @@ Skill names follow these constraints:
 
 - Contain 1 to 64 characters.
 - Use lowercase ASCII letters (`a-z`), digits (`0-9`), and hyphens (`-`) only.
-- Don't start or end with a hyphen, and don't contain consecutive hyphens (`--`).
-- Match the parent directory name for portability with the Agent Skills specification (Atomic doesn't warn when `name` differs from the parent directory).
+- Do not start or end with a hyphen, and do not contain consecutive hyphens (`--`).
+- Match the parent directory name for portability with the Agent Skills specification (Atomic does not warn when `name` differs from the parent directory).
 
 Valid names include `pdf-processing`, `data-analysis`, and `code-review`. Invalid names include `PDF-Processing`, `-pdf`, and `pdf--processing`.
 
@@ -60,9 +60,9 @@ Atomic ignores unknown frontmatter fields.
 Missing descriptions and malformed YAML behave differently for `SKILL.md` files compared with other Markdown files:
 
 - If a `SKILL.md` file has a missing, empty, or whitespace-only `description`—or malformed YAML frontmatter—Atomic emits a warning and skips the file.
-- If any other `.md` file (such as `README.md` or a root `.md` file) lacks a valid non-empty string `description` or has malformed frontmatter, Atomic ignores it silently.
+- Atomic silently ignores other `.md` files, such as `README.md` or a root `.md` file, in two cases. The file has no valid non-empty string `description`, or its frontmatter is malformed.
 
-Atomic deduplicates symlinks pointing to the same real file silently. When two or more distinct real files declare the same `name`, Atomic emits collision diagnostics, keeps the first skill in [resource precedence order](/packages/reference#resource-precedence-order) for bare `/skill:<name>`, and generates `@source` qualified aliases for the colliding candidates.
+Atomic deduplicates symlinks pointing to the same real file silently. Two or more different real files can declare the same `name`. Then Atomic emits collision diagnostics. It keeps the first skill in [resource precedence order](/packages/reference#resource-precedence-order) for bare `/skill:<name>`. It makes `@source` qualified aliases for the colliding candidates.
 
 ## Collision qualifiers and expansion
 
@@ -73,7 +73,7 @@ When multiple distinct skill files declare the same `name`, Atomic assigns unamb
 Qualified aliases (`<name>@<qualifier>`) exist only while two or more distinct files share the same skill name. Atomic assigns qualifiers in the following order until every candidate is unique:
 
 1. **Source family:** Uses `project`, `user`, or `builtin` when that family has only one colliding candidate.
-2. **Package name:** If one family has multiple candidates from packages, uses the npm package name without a leading `@` or the Git `owner/repo` path.
+2. **Package name:** One family can have many candidates from packages. Then it uses the npm package name without a leading `@`, or the Git `owner/repo` path.
 3. **Shortest unique parent path:** If multiple candidates remain in the same family, uses the shortest unique parent directory suffix.
 4. **Hash fallback:** If paths still collide, falls back to `<family>-<8-hex-hash>`.
 5. **Cross-family disambiguation:** If two different families produce the same qualifier, prefixes each as `<family>/<qualifier>`.
@@ -82,7 +82,7 @@ Aliases recalculate on `/reload`, so a qualified alias disappears as soon as its
 
 ### Expansion format and error behavior
 
-When a `/skill:<selector>` command expands, Atomic strips the YAML frontmatter and wraps the skill body in a `<skill>` XML block recording the selector, its `skill://` address, a stable candidate ID, and the base folder for relative paths:
+When a `/skill:<selector>` command expands, Atomic removes the YAML frontmatter. It wraps the skill body in a `<skill>` XML block. The block records the selector, its `skill://` address, a stable candidate ID, and the base folder for relative paths:
 
 ```xml
 <skill name="brave-search" location="skill://brave-search" candidate="skill_0123456789abcdef0123">

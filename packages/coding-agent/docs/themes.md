@@ -4,7 +4,11 @@ sidebarTitle: "Create themes"
 description: "Switch built-in terminal themes, follow system light or dark appearance, and author custom JSON themes with hot reload."
 ---
 
-This guide is for developers customizing Atomic's terminal colors. By the end of this page, you can switch built-in palettes, match your terminal's light or dark appearance automatically, and create a custom JSON theme with live hot reload.
+This guide is for developers customizing Atomic's terminal colors. With this page, you can do these tasks:
+
+- Change built-in palettes.
+- Match the light or dark appearance of your terminal automatically.
+- Make a custom JSON theme with live hot reload.
 
 For the complete JSON schema, all 51 required and 3 optional color tokens, color formats, and terminal color modes, see [Theme format reference](/themes/reference).
 
@@ -27,15 +31,15 @@ Atomic ships seven built-in themes:
 - `catppuccin-macchiato`: darker Catppuccin palette.
 - `catppuccin-mocha`: deepest dark Catppuccin palette.
 
-If your terminal doesn't report colors for `system`, Atomic uses ANSI palette colors and faint secondary text.
+If your terminal does not report colors for `system`, Atomic uses ANSI palette colors and faint secondary text.
 
 <Warning>
-Choose a distinct `"name"` for custom themes. The name `system` is reserved, so Atomic ignores any custom theme named `system`. Reusing another built-in name (`dark`, `light`, or `catppuccin-*`) overrides interactive rendering, while `/export` still uses the built-in theme and live hot reload turns off.
+Choose a distinct `"name"` for custom themes. The name `system` is reserved, so Atomic ignores any custom theme named `system`. If you use a different built-in name again (`dark`, `light`, or `catppuccin-*`), your theme overrides interactive rendering. But `/export` still uses the built-in theme, and live hot reload is disabled.
 </Warning>
 
 ## Select a theme
 
-Atomic doesn't have a `/theme` slash command. Choose a theme in `/settings`, pass `--use-theme`, or edit `settings.json` (see [Interface and display settings](/settings#interface-and-display)).
+Atomic does not have a `/theme` slash command. Choose a theme in `/settings`, pass `--use-theme`, or edit `settings.json` (see [Interface and display settings](/settings#interface-and-display)).
 
 To set a single theme, add `"theme"` to `~/.atomic/agent/settings.json` (`%USERPROFILE%\.atomic\agent\settings.json` on Windows) or a trusted project's `.atomic/settings.json`:
 
@@ -45,7 +49,7 @@ To set a single theme, add `"theme"` to `~/.atomic/agent/settings.json` (`%USERP
 }
 ```
 
-To follow your terminal's light or dark appearance automatically, set `"theme"` to `"LIGHT_THEME/DARK_THEME"` with one `/` and non-empty theme names on both sides (Atomic trims surrounding spaces). For example:
+To follow the light or dark appearance of your terminal automatically, set `"theme"` to `"LIGHT_THEME/DARK_THEME"`. Use one `/`, and non-empty theme names on both sides. Atomic trims surrounding spaces. For example:
 
 ```json
 {
@@ -168,13 +172,13 @@ Follow these steps to create a custom theme and confirm live hot reload:
 
 ### Live hot reload
 
-Atomic watches the active custom theme file on disk and reloads it automatically on save (100 ms debounce), falling back to 1-second polling if native file watching isn't available on that path.
+Atomic watches the active custom theme file on disk, and reloads it automatically on save, with a 100 ms debounce. If native file watching is not available on that path, Atomic polls every second.
 
 Hot reload behaves as follows:
 
 - Works for global themes, project themes, package themes, `--theme THEME_PATH` files, and custom themes whose filename differs from their JSON `"name"`.
 - Keeps the last valid theme active if you save invalid JSON mid-edit, then updates on your next valid save.
-- Doesn't run for `system`, built-in theme names, or in-memory `Theme` instances passed through extension `setTheme()`.
+- Does not run for `system`, built-in theme names, or in-memory `Theme` instances passed through extension `setTheme()`.
 
 Theme validation is strict: Atomic rejects unknown top-level keys and unknown properties under `colors`, `workingIndicator`, or `export`, and reports invalid files on startup and `/reload`. Put reusable custom colors in `vars`.
 
@@ -207,7 +211,7 @@ Use these design checks when refining a custom theme:
 - **Light terminals:** Use darker, muted tones to keep long transcripts comfortable to scan.
 - **Color harmony:** Define a small base palette (such as Nord, Gruvbox, or Tokyo Night) in `vars` and reference it across tokens.
 - **Visual coverage:** Test user messages, tool pending, success, and error cards, diffs, Markdown code blocks, and long wrapped lines.
-- **VS Code terminal:** Set `terminal.integrated.minimumContrastRatio` to `1` so VS Code doesn't shift your palette colors.
+- **VS Code terminal:** Set `terminal.integrated.minimumContrastRatio` to `1` so VS Code does not shift your palette colors.
 
 ## Troubleshoot themes {#troubleshooting}
 
@@ -215,7 +219,7 @@ The following table lists common theme errors and how to fix them:
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
-| `Failed to load theme "THEME_NAME": Theme not found: THEME_NAME` (followed by `Fell back to dark theme.`) | Theme file isn't in a discovered location, project isn't trusted, or JSON `"name"` doesn't match. | Check `"name"` inside the JSON file, grant `/trust` for project themes, and run `/reload`. |
+| `Failed to load theme "THEME_NAME": Theme not found: THEME_NAME` (followed by `Fell back to dark theme.`) | Theme file is not in a discovered location, project is not trusted, or JSON `"name"` does not match. | Check `"name"` inside the JSON file, grant `/trust` for project themes, and run `/reload`. |
 | `Circular variable reference detected` or `Variable reference not found` | A token or `vars` entry references itself in a loop or points to a missing `vars` key (or a quoted 256-color number like `"39"`). | Fix the key name in `vars`, break the cycle, or write 256-color indices as unquoted JSON integers (`39`). |
 | Colors appear washed out or gray in 256-color terminals | 24-bit RGB values were quantized to nearby grays, or VS Code shifted contrast. | Use distinct dominant RGB channels for tool backgrounds, set explicit 256-color integers, or check `COLORTERM` (see [Terminal compatibility](/themes/reference#terminal-compatibility)). |
 | No colors render at all | `NO_COLOR` is set or `FORCE_COLOR=0` is in the environment. | Unset `NO_COLOR` and remove `FORCE_COLOR=0` from your shell environment. |

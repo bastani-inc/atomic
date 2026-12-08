@@ -4,9 +4,9 @@ sidebarTitle: "Memory compaction"
 description: "Atomic's default compaction form: clear the active context window with no extra model call and recover exact details from session history on demand."
 ---
 
-This guide explains how **memory compaction**—Atomic's default compaction form—works, how to pin critical rules with `<keepContext>` tags, and how restricted agents recover history without `read` or `search`.
+This guide explains how **memory compaction** works. Memory compaction is the default compaction form of Atomic. The guide also explains how to pin critical rules with `<keepContext>` tags, and how restricted agents recover history without `read` or `search`.
 
-Memory compaction is active whenever `compactionModel` is unset, `""`, or `"auto"`. It needs no setup, sends no extra model call, and requires no tuning parameters. Instead of asking a model to write a lossy summary, Atomic clears the active context window and gives the agent a `Context cleared` pointer to this session's verbatim history (`history://sessions/SESSION_ID`). On the next turn, the agent searches and reads exact earlier entries on demand.
+Memory compaction is active whenever `compactionModel` is unset, `""`, or `"auto"`. It needs no setup, sends no extra model call, and requires no tuning parameters. Atomic does not ask a model to write a lossy summary. It clears the active context window, and gives the agent a `Context cleared` pointer to the verbatim history of this session (`history://sessions/SESSION_ID`). On the next turn, the agent searches and reads exact earlier entries on demand.
 
 ## How memory compaction works
 
@@ -22,7 +22,7 @@ Memory compaction is active whenever `compactionModel` is unset, `""`, or `"auto
     - any `/compact` focus instructions you passed.
   </Step>
   <Step title="Recover exact details on demand">
-    On its next turn, the agent searches that exact session URL first (a plain `history://sessions` search skips the current session), then reads narrow ranges of about 200 entries with `read history://sessions/SESSION_ID:N-M`. It follows continuation URLs when a read stops early and opens full saved tool outputs (`tool-output://` or `artifact://`) when it needs untruncated logs.
+    On its next turn, the agent first searches that exact session URL. A plain `history://sessions` search skips the current session. Then the agent reads narrow ranges of approximately 200 entries with `read history://sessions/SESSION_ID:N-M`. It follows continuation URLs when a read stops early and opens full saved tool outputs (`tool-output://` or `artifact://`) when it needs untruncated logs.
   </Step>
 </Steps>
 
@@ -50,7 +50,7 @@ See [Recall earlier work](/sessions#recalling-earlier-work) for how `history://`
 The boundary instructs the agent to recover information in priority order:
 
 1. Every `<keepContext>` span verbatim and whole by searching the session URL for `keepContext`.
-2. Your goals and latest requests, constraints and prohibitions, key decisions and rationale, important identifiers (branches, worktrees, pull requests, run IDs, file paths, commands), open work, and needed tool results—newest first.
+2. Your goals and latest requests, constraints and prohibitions, and key decisions and rationale. Then important identifiers (branches, worktrees, pull requests, run IDs, file paths, commands), open work, and needed tool results. Newest items come first.
 
 ## Pin critical rules with `<keepContext>` tags
 
@@ -62,7 +62,7 @@ You are researching only. Do not implement code changes.
 </keepContext>
 ```
 
-These tags don't pin text permanently in the context window. Instead, the boundary instructs the agent to search session history for every `<keepContext>` span and read each one verbatim before anything else. Custom compaction models can also honor the tags.
+These tags do not pin text permanently in the context window. Instead, the boundary instructs the agent to search session history for every `<keepContext>` span and read each one verbatim before anything else. Custom compaction models can also honor the tags.
 
 <Tip>
 Put each opening and closing tag on its own line. Tag prohibitions, acceptance criteria, and key identifiers, and keep tagged spans short so recovery stays fast.
@@ -70,9 +70,9 @@ Put each opening and closing tag on its own line. Tag prohibitions, acceptance c
 
 ## Agents without `read` or `search` {#agents-without-read-or-search}
 
-When an agent's tool allowlist omits `read` or `search` (for example a restricted subagent), Atomic automatically provides one read-only tool named `session_history` after its first context clear, or on resume whenever `read` or `search` is absent.
+The tool allowlist of an agent can omit `read` or `search`, for example in a restricted subagent. Then Atomic automatically gives one read-only tool named `session_history`. It does this after the first context clear, or on resume when `read` or `search` is absent.
 
-`session_history` lets the agent search and read narrow entry ranges from its own session without reaching any other session, file, or project, keeping all other tool restrictions intact. For exact parameters and output caps, see [The `session_history` tool](/compaction/reference#the-session_history-tool).
+With `session_history`, the agent can search and read narrow entry ranges from its own session. It cannot reach other sessions, files, or projects. All other tool restrictions stay. For exact parameters and output caps, see [The `session_history` tool](/compaction/reference#the-session_history-tool).
 
 <Note>
 Memory compaction also runs automatically as the fallback whenever a [custom compaction model](/compaction/custom-compactors) is unauthenticated, unreachable, times out, or returns unusable output.

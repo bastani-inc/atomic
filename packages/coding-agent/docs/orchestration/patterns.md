@@ -145,7 +145,7 @@ return r.tasks;
 ```
 
 <Tip>
-`worker` defaults to `context: "fork"`, so pass `context: "fresh"` when you want independent attempts without the main chat's prior reasoning (see [Fresh versus forked context](/subagents#fresh-vs-forked-context)). Named worktrees (`worktree: { branch }`) are permanent and don't symlink `node_modules`, so have competitors install dependencies if needed and remove unused branches and worktrees after the tournament ends.
+`worker` defaults to `context: "fork"`, so pass `context: "fresh"` when you want independent attempts without the main chat's prior reasoning (see [Fresh versus forked context](/subagents#fresh-vs-forked-context)). Named worktrees (`worktree: { branch }`) are permanent, and do not symlink `node_modules`. For this reason, tell competitors to install dependencies if necessary. After the tournament ends, remove unused branches and worktrees.
 </Tip>
 
 Record child IDs, commit SHAs, scores, and completed rounds. If interrupted, check `/tasks` in the original chat before starting another round. If neither candidate passes all required checks, report no winner. To replace the former tournament built-in, ask `/skill:workflow` to save this pattern and your scoring rules as a skill.
@@ -212,12 +212,12 @@ Because `worker` defaults to `context: "fork"`, each slice inherits the main cha
 
 ## Write self-contained subagent prompts
 
-Before you delegate, make each subagent prompt self-contained so it doesn't rely on unspoken assumptions:
+Before you delegate, make each subagent prompt self-contained so it does not rely on unspoken assumptions:
 
-- **Objective and deliverable:** Name the decision or change that depends on the output, exact files to inspect, edit boundaries, and expected output shape (`file:line` citations, output file, or verified commit).
-- **Done criteria:** Name observable outcomes and proof checks rather than effort. Distinguish "checked and found nothing" from "couldn't verify", and rerun key checks in your main session (see [Verify changes with evidence](/verification)).
+- **Objective and deliverable:** Name the decision or change that depends on the output. Name the exact files to examine, and the edit boundaries. Name the expected output shape: `file:line` citations, an output file, or a verified commit.
+- **Done criteria:** Name observable outcomes and proof checks rather than effort. Make a distinction between "checked and found nothing" and "couldn't verify", and rerun key checks in your main session (see [Verify changes with evidence](/verification)).
 - **Stop conditions:** State attempt caps, missing-prerequisite halts, and user-approval gates (such as API breaks, migrations, or publishing) up front. On a failed check, pass the exact observed failure to the next attempt rather than broadening scope.
-- **Fit and isolation:** Confirm a single direct command wouldn't be faster. Give parallel writers distinct worktrees or disjoint files, pass file paths instead of raw transcripts, and save child IDs and commit SHAs before repeating side effects.
+- **Fit and isolation:** Confirm a single direct command would not be faster. Give parallel writers different worktrees or disjoint files. Give file paths, not raw transcripts. Before you repeat side effects, save child IDs and commit SHAs.
 
 For example, this prompt gives a reviewer exact scope, evidence format, and boundaries:
 

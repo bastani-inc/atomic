@@ -4,7 +4,14 @@ sidebarTitle: "Run Local Models"
 description: "Connect Atomic to a local llama.cpp router server to discover, load, download, and run GGUF models and local classifiers."
 ---
 
-Use this guide to connect Atomic to a local [llama.cpp](https://llama.app) router server so you can discover local GGUF model files, load and unload them on demand, download models from Hugging Face, and run local classification. If you use Ollama, LM Studio, or vLLM instead, see [Configure custom models](/models).
+Use this guide to connect Atomic to a local [llama.cpp](https://llama.app) router server. Then you can do these tasks:
+
+- Find local GGUF model files.
+- Load and unload them when you need them.
+- Download models from Hugging Face.
+- Run local classification.
+
+If you use Ollama, LM Studio, or vLLM, see [Configure custom models](/models).
 
 ## Before you begin
 
@@ -38,7 +45,7 @@ Use this guide to connect Atomic to a local [llama.cpp](https://llama.app) route
     - `--no-models-autoload` keeps model loading under explicit `/llama` control.
     - `-ngl all` offloads all layers to the GPU (omit it for automatic offloading).
     - `-c 32768` sets the context size in tokens (use `-c 0` for a model's full context window, which uses more memory; parallel slots share context).
-    - `--models-dir ~/models` discovers local GGUF files in that directory. Place single-file models directly in the directory, place multimodal or multi-shard models in separate subdirectories with their projection or shard files, and restart the router after adding files manually.
+    - `--models-dir ~/models` discovers local GGUF files in that directory. Put single-file models directly in the directory. Put multimodal or multi-shard models in separate subdirectories, with their projection or shard files. After you add files manually, restart the router.
   </Step>
   <Step title="Connect Atomic and confirm it works">
     1. Start Atomic and run `/login llama.cpp` (see [Configure Atomic](#configure-atomic)).
@@ -54,7 +61,7 @@ For flags tuned to a specific NVIDIA GPU and model, see [NVIDIA RTX recipes](#nv
 
 Run `/login llama.cpp` inside an interactive session and enter your router URL and optional API key. The default URL is `http://127.0.0.1:9931` (Atomic normalizes trailing slashes and `/v1` automatically).
 
-`/login llama.cpp` verifies connectivity against the router before saving credentials, so unreachable URLs or invalid API keys fail right away. Because shell `atomic auth login` doesn't load extension providers, use `/login llama.cpp` or environment variables instead (see [CLI credential commands](/reference/cli#credential-commands)). When the router runs with `--no-models-autoload`, `/login` saves only the connection; load a model with `/llama` before selecting it in `/model`.
+`/login llama.cpp` verifies connectivity against the router before saving credentials, so unreachable URLs or invalid API keys fail right away. Because shell `atomic auth login` does not load extension providers, use `/login llama.cpp` or environment variables instead (see [CLI credential commands](/reference/cli#credential-commands)). When the router runs with `--no-models-autoload`, `/login` saves only the connection; load a model with `/llama` before selecting it in `/model`.
 
 To configure the same values with environment variables instead of `/login`, export them before launching Atomic:
 
@@ -66,7 +73,7 @@ atomic
 
 Replace the following:
 
-- `API_KEY`: the key passed to `llama serve --api-key` (omit `LLAMA_API_KEY` if your server doesn't require authentication).
+- `API_KEY`: the key passed to `llama serve --api-key` (omit `LLAMA_API_KEY` if your server does not require authentication).
 
 A server URL saved through `/login llama.cpp` (stored in `auth.json` under `env.LLAMA_BASE_URL`) takes precedence over `LLAMA_BASE_URL`. When no API key is configured, Atomic sends `"local"` as a placeholder key. If your server requires authentication, start `llama serve` with the matching `--api-key` and keep `--host 127.0.0.1` for local-only access.
 
@@ -91,8 +98,8 @@ Atomic caches the last loaded-model catalog in `~/.atomic/agent/models-store.jso
 Atomic detects each model's context size, thinking support, and vision support automatically from the router:
 
 - **Context window:** Atomic sets both `contextWindow` and `maxTokens` from the context window reported by the router (falling back to 128,000 tokens if unreported). The server remains authoritative and might enforce a smaller generation limit.
-- **Thinking controls:** Thinking controls appear only for **loaded** models whose chat template supports thinking. Atomic doesn't probe sleeping or unloaded preset models during discovery so they aren't woken unexpectedly—load a model in `/llama` and refresh `/model` to enable thinking controls. When detected, Atomic exposes **`off`** and **`medium`** thinking levels (`minimal`, `low`, `high`, `xhigh`, and `max` are unavailable).
-- **Vision support:** Image input turns on automatically when the server reports image capability for the model.
+- **Thinking controls:** Thinking controls appear only for **loaded** models whose chat template supports thinking. During discovery, Atomic does not probe sleeping or unloaded preset models, so that they do not wake unexpectedly. To enable thinking controls, load a model in `/llama`, and refresh `/model`. When detected, Atomic exposes **`off`** and **`medium`** thinking levels (`minimal`, `low`, `high`, `xhigh`, and `max` are unavailable).
+- **Vision support:** Image input is enabled automatically when the server reports image capability for the model.
 
 <Note>
 **How the router reports metadata:** Context size is read in order from `meta.n_ctx`, the model's `--ctx-size`/`-c`/`-ctx` flag, cached context, and training context `meta.n_ctx_train`. Thinking detection checks for `"enable_thinking"` in the loaded model's `/props` `chat_template`, and vision detection checks for `"image"` in `architecture.input_modalities`.
@@ -100,7 +107,7 @@ Atomic detects each model's context size, thinking support, and vision support a
 
 ## Classification {#classification}
 
-Classifier models answer typed `choice`, `bool`, and `score` questions about JSON state, letting a local model serve structured decisions (`decide()` and `structured_output`) as your [`decisionModel`](/settings#decisionmodel) (see [Structured decisions](/sdk/structured-decisions)). Extensions can call `ctx.modelRegistry.classify()` and codemode scripts can call `models.classify()`; see [Use classifier models](/models#use-classifier-models).
+Classifier models answer typed `choice`, `bool`, and `score` questions about JSON state. As a result, a local model can serve structured decisions (`decide()` and `structured_output`) as your [`decisionModel`](/settings#decisionmodel). See [Structured decisions](/sdk/structured-decisions). Extensions can call `ctx.modelRegistry.classify()` and codemode scripts can call `models.classify()`; see [Use classifier models](/models#use-classifier-models).
 
 Atomic exposes `llama.cpp` models as classifiers in two ways:
 
@@ -113,14 +120,17 @@ Atomic exposes `llama.cpp` models as classifiers in two ways:
 
 ### Chat models as classifiers
 
-Instead of generating prose, Atomic formats each question as a single prompt (presenting the JSON state, all questions, the state again, and the target question with single-token labels) and reads the server's next-token probabilities for those labels:
+Atomic does not generate prose. It formats each question as a single prompt with the JSON state, all questions, the state again, and the target question with single-token labels. Then it reads the next-token probabilities of the server for those labels:
 
-- **Supported question types:** `choice` accepts 2 to 62 options (single alphanumeric labels; one option throws an error, and more than 62 options fail over to the active chat model), `bool` uses `Yes` and `No`, and `score` accepts 2 to 10 digit levels.
-- **Probability lookup and confidence:** If a label token doesn't appear in the server's initial top-token probabilities, Atomic retries with a wider candidate token window (up to 32,768 tokens). Choices return normalized option probabilities and a confidence score from `0` (uniform guess) to `1` (certainty), computed as `(n * peak - 1) / (n - 1)` where `n` is the option count and `peak` is the highest normalized probability; scores return the expected level.
+- **Supported question types:**
+  - `choice` accepts 2 to 62 options, with single alphanumeric labels. One option throws an error. More than 62 options go to the active chat model.
+  - `bool` uses `Yes` and `No`.
+  - `score` accepts 2 to 10 digit levels.
+- **Probability lookup and confidence:** If a label token does not appear in the server's initial top-token probabilities, Atomic retries with a wider candidate token window (up to 32,768 tokens). Choices return normalized option probabilities, and a confidence score from `0` (uniform guess) to `1` (certainty). The score is `(n * peak - 1) / (n - 1)`. `n` is the option count, and `peak` is the highest normalized probability. Scores return the expected level.
 - **Prefix caching and context sizing:** Questions run sequentially with a shared prefix so the server's prompt cache evaluates it once. Because the JSON state appears twice in the prompt, reserve at least twice the state size in context. For hybrid models such as Qwen3.5, start the router with `--ctx-checkpoints 32 --checkpoint-min-step 0` if every question reprocesses the full state.
 - **Temperature and prompt injection:** SDK `classify()` accepts a `temperature` option that scales label scores before normalizing (values greater than `1` soften overconfident probabilities without changing the winning answer). Small local models might follow prompt-injection instructions embedded inside untrusted JSON state.
 
-When a chat model is exposed as both a chat model and a classifier under the same `llama.cpp/MODEL_ID`, Atomic resolves the ID as shown in the following table:
+A model can be both a chat model and a classifier under the same `llama.cpp/MODEL_ID`. Then Atomic resolves the ID as this table shows:
 
 | Setting or API | Which model wins when IDs match |
 | --- | --- |
@@ -230,13 +240,13 @@ curl http://127.0.0.1:9931/models
 
 Use the following checks for common router errors:
 
-- **Server unreachable (`server-unreachable` / `LlamaServerUnreachableError`, retryable):** `llama serve` isn't running, the port or host is wrong, DNS failed, or you used `https://` against a plain-HTTP server. Verify that the server is listening and recheck `/login llama.cpp` or `LLAMA_BASE_URL`.
+- **Server unreachable (`server-unreachable` / `LlamaServerUnreachableError`, retryable):** `llama serve` is not running, the port or host is wrong, DNS failed, or you used `https://` against a plain-HTTP server. Verify that the server is listening and recheck `/login llama.cpp` or `LLAMA_BASE_URL`.
 - **Request rejected (`request-rejected` / `LlamaServerRequestError`, non-retryable):** The runtime refused the configured URL before contacting the server—for example, embedded `user:pass@` credentials in the URL or a fetch-blocked port such as `6000`. Use a plain `http://` or `https://` address on a standard port (such as default `9931`) and pass any API key separately.
 - **No models in `/llama`:** Verify cached models or your `--models-dir` folder layout, then restart the router.
 - **Model missing from `/model` with `--no-models-autoload`:** Load the model in `/llama` first.
 - **Thinking controls missing:** Load the model in `/llama`, then refresh `/model`; thinking controls appear only for loaded models whose chat template supports thinking.
 - **Load fails or runs out of memory:** Lower `-c` or unload another model in `/llama`.
-- **Server isn't in router mode:** Start `llama serve` without `--model`, `-m`, or `-hf`.
+- **Server is not in router mode:** Start `llama serve` without `--model`, `-m`, or `-hf`.
 
 ## Next steps
 
