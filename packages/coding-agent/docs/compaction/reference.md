@@ -4,7 +4,15 @@ sidebarTitle: "Compaction"
 description: "Reference for compaction parameters, HTTP compactor contract, saved boundary fields, session_history tool, extension hooks, SDK concurrency, error classes, exports, branch summaries, and settings."
 ---
 
-This reference is for extension authors, SDK users, and anyone who runs a remote compactor. It documents Atomic's exact compaction parameters, remote compactor HTTP contract, saved session entry fields, `session_history` tool limits, extension hooks, SDK concurrency rules, typed error classes, package exports, branch summary format, and settings. For conceptual guides and setup steps, see [Manage context and compaction](/compaction), [Use memory compaction](/compaction/memory-compaction), and [Use custom compaction models](/compaction/custom-compactors).
+This reference is for extension authors, SDK users, and anyone who runs a remote compactor. It documents these items:
+
+- The exact compaction parameters of Atomic.
+- The remote compactor HTTP contract.
+- Saved session entry fields, and `session_history` tool limits.
+- Extension hooks, SDK concurrency rules, typed error classes, and package exports.
+- The branch summary format, and settings.
+
+For conceptual guides and setup steps, see [Manage context and compaction](/compaction), [Use memory compaction](/compaction/memory-compaction), and [Use custom compaction models](/compaction/custom-compactors).
 
 ## Parameters
 
@@ -16,9 +24,9 @@ Extension events and compaction results carry one parameter:
 
 Instructions passed to `/compact`, `session.compact({ query })`, `ctx.compact({ query })`, or RPC `compact` are appended to the boundary message after the recovery steps. Automatic compaction passes no custom instructions.
 
-Configure endpoint-specific knobs on each compactor model in [`models.json`](/models#remote-compaction-models) (`compactionParams`, `endpointPath`, `timeoutMs`, `maxTokens`, `headers`) or with [`atomic.registerProvider()`](/custom-provider/api-reference) (`ProviderCompactorModelConfig`), never as top-level `session.compact()` or `settings.json` compaction options (see [Settings](#settings)). When `compactionParams` is omitted, Atomic adds no provider-specific body fields so the remote API applies its own defaults.
+Configure endpoint-specific options on each compactor model: `compactionParams`, `endpointPath`, `timeoutMs`, `maxTokens`, and `headers`. Configure them in [`models.json`](/models#remote-compaction-models), or with [`atomic.registerProvider()`](/custom-provider/api-reference) (`ProviderCompactorModelConfig`). Never configure them as top-level `session.compact()` or `settings.json` compaction options. See [Settings](#settings). When `compactionParams` is omitted, Atomic adds no provider-specific body fields. As a result, the remote API uses its own defaults.
 
-Compacted text from a compactor model or a `session_before_compact` hook has no built-in size cap. Only an explicit `maxTokens` on a compactor model caps its response (estimated by `estimateTextTokens()` at 4 ASCII characters or 1 non-ASCII character per token), and `maxTokens` has no default. The default request timeout is exported from `@bastani/atomic`:
+Compacted text from a compactor model or a `session_before_compact` hook has no built-in size cap. Only an explicit `maxTokens` on a compactor model limits its response. `estimateTextTokens()` estimates the size at 4 ASCII characters or 1 non-ASCII character for each token. `maxTokens` has no default. The default request timeout is exported from `@bastani/atomic`:
 
 | Default | Export | Model override field | Meaning |
 | --- | --- | --- | --- |
@@ -28,24 +36,39 @@ Compacted text from a compactor model or a `session_before_compact` hook has no 
 
 Each compactor provider declares an `api` identifier and `baseUrl` (for example, built-in `morph/morph-compactor` declares `api: "morph-compact"` and `baseUrl: "https://api.morphllm.com/v1"`). Custom compactors in `models.json` or `atomic.registerProvider()` must declare `api` at the provider or model level unless overriding an existing compactor model.
 
-Atomic sends an HTTP `POST` with a JSON body to `BASE_URL` followed by `ENDPOINT_PATH`, the model's `baseUrl` and `endpointPath` (`endpointPath` defaults to `"/compact"`; `""` sends `POST` directly to `baseUrl`):
+Atomic sends an HTTP `POST` with a JSON body to `BASE_URL` followed by `ENDPOINT_PATH`. These are the `baseUrl` and `endpointPath` of the model. `endpointPath` is `"/compact"` by default. `""` sends `POST` directly to `baseUrl`:
 
-- **Message framing (`messages`):** An array of `{ role: "user" | "assistant", content: string }` items produced by `buildCompactorMessages()`. Prior compaction boundaries appear first (labeled `[Previously compacted history]`), followed by remaining LLM-visible messages in order. Each item's `content` begins with a `<keepContext>\nLABEL\n</keepContext>` header, where `LABEL` is one of `[User]`, `[Assistant]`, `[Tool result: TOOL_NAME]` or `[Tool result: TOOL_NAME (error)]`, `[Shell execution]`, `[Extension context: CUSTOM_TYPE]`, or `[Previous branch summary]`; `TOOL_NAME` is the tool's name and `CUSTOM_TYPE` is the message's `customType`. Lines longer than 2,000 characters wrap (`wrapLongLines()`), images become `[Image omitted from text compaction (MIME_TYPE)]` with the image's MIME type, thinking blocks are omitted, and `excludeFromContext` messages are skipped.
-- **Payload precedence:** Atomic copies defined keys from `compactionParams` first, then writes `messages`, `query`, and `model` last so `compactionParams` can't override core fields.
-- **Headers and authentication:** Sends `Content-Type: application/json`, merges resolved provider and model `headers`, and adds `Authorization: Bearer API_KEY`, where `API_KEY` is the model's `apiKey`, when `apiKey` is present and no explicit `Authorization` header is set. Either `apiKey` or at least one custom header satisfies the credential check (`missing-credentials` is thrown only when both are absent).
-- **Credential redaction in errors and output:** Atomic removes the request's credentials from HTTP error excerpts, failure reasons, and compacted output: the API key, the values of `Authorization`, `Proxy-Authorization`, `X-API-Key`, `API-Key`, and `X-Goog-Api-Key`, and values of 8 or more characters of other headers whose name looks like a credential (such as `X-Auth-Token`). In error text, Atomic also removes their JSON-escaped and URL-encoded forms, and removes a credential of 4 to 7 characters only where it stands alone. If a credential is shorter than 4 characters, HTTP errors show only status (such as `HTTP 401`) and network errors show `error text not shown: the request's credential is too short to hide in it`; Atomic's own messages (`malformed response`, `empty output`, `timed out after 2 minutes`) contain no request text and appear as written.
-- **Error body truncation:** On non-2xx HTTP responses, Atomic reads at most **8 KiB** of the response body, redacts secrets, normalizes control characters and whitespace, and truncates the excerpt to **500 characters**.
+- **Message framing (`messages`):** An array of `{ role: "user" | "assistant", content: string }` items produced by `buildCompactorMessages()`. Prior compaction boundaries appear first (labeled `[Previously compacted history]`), followed by remaining LLM-visible messages in order. The `content` of each item starts with a `<keepContext>\nLABEL\n</keepContext>` header. `LABEL` is one of these values:
+  - `[User]` or `[Assistant]`.
+  - `[Tool result: TOOL_NAME]` or `[Tool result: TOOL_NAME (error)]`. `TOOL_NAME` is the name of the tool.
+  - `[Shell execution]`.
+  - `[Extension context: CUSTOM_TYPE]`. `CUSTOM_TYPE` is the `customType` of the message.
+  - `[Previous branch summary]`.
+
+  These rules also apply:
+  - Lines longer than 2,000 characters wrap (`wrapLongLines()`).
+  - Images become `[Image omitted from text compaction (MIME_TYPE)]`, with the MIME type of the image.
+  - Atomic omits thinking blocks, and skips `excludeFromContext` messages.
+- **Payload precedence:** Atomic copies defined keys from `compactionParams` first, then writes `messages`, `query`, and `model` last so `compactionParams` cannot override core fields.
+- **Headers and authentication:** Sends `Content-Type: application/json`, and merges resolved provider and model `headers`. When `apiKey` is present and no explicit `Authorization` header is set, it adds `Authorization: Bearer API_KEY`. `API_KEY` is the `apiKey` of the model. `apiKey`, or one or more custom headers, satisfy the credential check. Atomic throws `missing-credentials` only when both are absent.
+- **Credential redaction in errors and output:** Atomic removes the credentials of the request from HTTP error excerpts, failure reasons, and compacted output:
+  - The API key.
+  - The values of `Authorization`, `Proxy-Authorization`, `X-API-Key`, `API-Key`, and `X-Goog-Api-Key`.
+  - Values of 8 or more characters of other headers whose name looks like a credential, such as `X-Auth-Token`.
+
+  In error text, Atomic also removes their JSON-escaped and URL-encoded forms. It removes a credential of 4 to 7 characters only where it stands alone. If a credential is shorter than 4 characters, HTTP errors show only status, such as `HTTP 401`. Network errors then show `error text not shown: the request's credential is too short to hide in it`. The own messages of Atomic (`malformed response`, `empty output`, `timed out after 2 minutes`) contain no request text, and appear as written.
+- **Error body truncation:** On non-2xx HTTP responses, Atomic reads a maximum of **8 KiB** of the response body. It redacts secrets, normalizes control characters and whitespace, and truncates the excerpt to **500 characters**.
 - **Response parsing:** Joins non-empty `messages[].content` strings when present, otherwise reads `output`. Optional `usage` is saved only when **both** `usage.input_tokens` and `usage.output_tokens` are numbers.
-- **Automatic fallback:** Any failure (missing `baseUrl`, missing credentials, network or HTTP error, timeout, malformed or empty output, output exceeding a configured `maxTokens`, or pressing `Esc` / calling `abortCompaction()`) falls back automatically to memory compaction (`form: "cleared"`) with `fallbackReason` set.
+- **Automatic fallback:** All failures fall back automatically to memory compaction (`form: "cleared"`), with `fallbackReason` set. Failures are a missing `baseUrl` or missing credentials, a network or HTTP error, or a timeout. Malformed or empty output, output larger than a configured `maxTokens`, and `Esc` / `abortCompaction()` are also failures.
 
-Compaction resets Claude's signed reasoning chain, so `thinking` and `redacted_thinking` blocks don't survive a boundary. See [Preserved thinking and model switches](/models/reference#preserved-thinking-and-model-switches) for behavior between boundaries.
+Compaction resets Claude's signed reasoning chain, so `thinking` and `redacted_thinking` blocks do not survive a boundary. See [Preserved thinking and model switches](/models/reference#preserved-thinking-and-model-switches) for behavior between boundaries.
 
 ## Automatic trigger and continuation limits {#automatic-trigger-and-continuation-limits}
 
 Automatic compaction and response continuation follow these limits:
 
 - **Automatic skip condition:** Automatic compaction skips when the system prompt and clear boundary together already reach or exceed the automatic trigger (`systemPrompt + boundary >= trigger`), letting [`fallbackModels`](/settings#fallbackmodels) handle provider overflow.
-- **Completed answer preservation:** An assistant answer that finishes over the automatic threshold stays as the session's last answer so `prompt()`, RPC `get_last_assistant_text`, and `/copy` can read it; Atomic compacts immediately before the next request.
+- **Completed answer preservation:** An assistant answer that finishes over the automatic threshold stays as the last answer of the session. As a result, `prompt()`, RPC `get_last_assistant_text`, and `/copy` can read it. Atomic compacts immediately before the next request.
 - **Overflow recovery:** On a provider context-overflow error, Atomic compacts and retries the interrupted turn at most once per turn.
 - **Truncated responses (`stopReason: "length"`):**
   - Stopped with `length` before the requested output cap: 1 compact-and-retry, or at most 1 direct continuation if nothing can be compacted.
@@ -54,7 +77,7 @@ Automatic compaction and response continuation follow these limits:
 
 ## The `session_history` tool {#the-session_history-tool}
 
-When an agent's tool allowlist omits `read` or `search` (for example a restricted subagent), Atomic registers one read-only tool named `session_history` (`SESSION_HISTORY_TOOL_NAME`) after its first context clear, or on resume whenever `read` or `search` is absent. The following table lists the parameters for `session_history`:
+The tool allowlist of an agent can omit `read` or `search`, for example in a restricted subagent. Then Atomic registers one read-only tool named `session_history` (`SESSION_HISTORY_TOOL_NAME`). It does this after the first context clear of the agent, or on resume when `read` or `search` is absent. The following table lists the parameters for `session_history`:
 
 | Parameter | Type | Behavior |
 | --- | --- | --- |
@@ -64,7 +87,7 @@ When an agent's tool allowlist omits `read` or `search` (for example a restricte
 The `session_history` tool enforces these limits and isolation rules:
 
 - **Limits:** Reads clamp to at most **400 entries** per call (`MAX_READ_ENTRIES`), and output truncates at **50,000 characters** (`MAX_OUTPUT_CHARS`).
-- **Isolation:** `session_history` reaches only `history://sessions/SESSION_ID`, where `SESSION_ID` is its own session's ID, and rejects URLs targeting any other session, file, or project, leaving the agent's other tools unchanged.
+- **Isolation:** `session_history` reaches only `history://sessions/SESSION_ID`. `SESSION_ID` is the ID of its own session. It rejects URLs for other sessions, files, or projects. The other tools of the agent do not change.
 
 ## Persistence and resume {#persistence-and-resume}
 
@@ -122,13 +145,13 @@ The following table describes each saved field:
 | `details.form` | `"cleared"` (no model call) or `"compacted"` (compactor or extension supplied replacement text) |
 | `details.backend` | `"compactor"` or `"extension"`, present only on `"compacted"` boundaries |
 | `details.model` | Compactor ID as `provider/model` when a compactor produced the text |
-| `details.fallbackReason` | Reason a configured compactor wasn't used and context was cleared instead |
+| `details.fallbackReason` | Reason a configured compactor was not used and context was cleared instead |
 | `details.history` | Boundary location in `history://sessions/SESSION_ID`: `rangeUnit: "entries"`, `entriesBefore`, `boundaryEntry`, and `totalEntries` |
 | `details.historyAccess` | `"read-search"` or `"session-history-tool"`. Resumed sessions receive `session_history` whenever `read` or `search` is absent from resumed tools |
 | `details.stats` | Heuristic estimates: `tokensAfter` counts the system prompt and boundary message, `linesBefore` counts replaced context lines, `linesKept` counts compacted lines (`0` on a clear), and `rangeCount` is `0` |
 | `details.backupPath` | Path to the pre-compaction backup (`SESSION_FILE.TIMESTAMP.LABEL.bak`: the session file's path, the time of the backup, and its label; never auto-deleted). Populated only for JSONL stores, never SQLite, PostgreSQL, or memory stores (see [Session storage](/storage)). |
 
-Only `compaction` entries with `details.strategy: "verbatim-lines"` affect active context. Resuming reuses the saved boundary text directly without another model request, and later messages remain ordinary messages. Inactive legacy formats don't reapply historical omissions, so content they hid might reappear on resume.
+Only `compaction` entries with `details.strategy: "verbatim-lines"` affect active context. Resuming reuses the saved boundary text directly without another model request, and later messages remain ordinary messages. Inactive legacy formats do not reapply historical omissions, so content they hid might reappear on resume.
 
 ## Extension hooks
 
@@ -155,7 +178,10 @@ atomic.on("session_before_compact", async (event) => {
 
 `preparation` (`VerbatimCompactionPreparation`) is deep-frozen (mutating it throws `TypeError`):
 
-- `preparation.region` (`NumberedRegion`): the entire active context since the last boundary serialized for hooks—`lines` holds one line per element with role prefixes (`[User]: `, `[Assistant]: `, `[Assistant tool calls]: `, `[Tool result]: `), starting with any prior boundary text; optional `messageSpans` gives `{ role, start, end, previousSummary? }` 1-based line ranges per serialized message; `tokenEstimate` gives its estimated token count.
+- `preparation.region` (`NumberedRegion`): the full active context since the last boundary, serialized for hooks.
+  - `lines` holds one line for each element, with role prefixes (`[User]: `, `[Assistant]: `, `[Assistant tool calls]: `, `[Tool result]: `). It starts with the prior boundary text, if there is one.
+  - Optional `messageSpans` gives `{ role, start, end, previousSummary? }` 1-based line ranges for each serialized message.
+  - `tokenEstimate` gives its estimated token count.
 - `preparation.regionEntryIds`: array of session entry IDs covered by `preparation.region`.
 - `preparation.parameters.query`: `/compact` instructions or the latest user request.
 - `preparation.firstKeptEntryId` (`null`) and `preparation.keptTailMessageCount` (`0`): fixed compatibility fields.
@@ -192,16 +218,16 @@ atomic.on("session_compact_failed", async (event) => {
 });
 ```
 
-`errorMessage` is absent when cancelled. `fromExtension` marks failures after a `session_before_compact` handler supplied replacement text, and no boundary is saved. A compactor endpoint error isn't a compaction failure because Atomic falls back to clearing context and reports `fallbackReason` on `session_compact`.
+`errorMessage` is absent when cancelled. `fromExtension` marks failures after a `session_before_compact` handler supplied replacement text, and no boundary is saved. A compactor endpoint error is not a compaction failure because Atomic falls back to clearing context and reports `fallbackReason` on `session_compact`.
 
 ## SDK concurrency and message queuing {#sdk-concurrency-and-message-queuing}
 
 For `session.compact()` usage and return types, see [Compaction and tree navigation](/sdk#compaction-and-tree-navigation). SDK compaction calls follow these concurrency and queueing rules:
 
 - **Shared manual runs:** Concurrent manual `session.compact()` calls share one run and resolve to the same result. Calling `abortCompaction()` cancels the run for all waiters, or falls back to clearing context if a compactor request is already in flight.
-- **Manual takeover:** A manual compaction call arriving during automatic compaction cancels the automatic work and its continuation, then runs after active work settles (or follows the automatic boundary if it already committed).
+- **Manual takeover:** A manual compaction call that arrives during automatic compaction cancels the automatic work and its continuation. Then it runs after active work settles. If the automatic boundary already committed, it comes after that boundary.
 - **Automatic continuations:** Automatic continuations—including output-cap continuations—belong to the original prompt. Both the `prompt()` promise and `agent_settled` complete only after the full continuation chain finishes.
-- **Waiting messages:** User messages arriving during compaction (typed input, prompt templates, skills, SDK `prompt()`, RPC `prompt`, or extension `sendUserMessage()`) wait in arrival order until compaction ends, then run once. If an earlier waiting message already started a turn, later messages without `streamingBehavior` or `deliverAs` queue behind it as steering.
+- **Waiting messages:** User messages that arrive during compaction wait in arrival order until compaction ends. Then they run one time. These messages are typed input, prompt templates, skills, SDK `prompt()`, RPC `prompt`, or extension `sendUserMessage()`. If an earlier waiting message already started a turn, later messages without `streamingBehavior` or `deliverAs` queue behind it as steering.
 - **Inspecting and clearing queued input:** Waiting messages appear in `getSteeringMessages()`, `getFollowUpMessages()`, and `queue_update` events, and `clearQueue()` returns them without sending them. Before the TUI runs an extension command during compaction, it hands already-typed messages to the session so messages sent by the command run after them.
 - **Turn hooks:** SDK `prepareNextTurn` and `prepareNextTurnWithContext` callbacks receive the rebuilt context after mid-turn compaction. Returning `{ action: "end" }` from `finishTurn` keeps queued input pending until an explicit prompt or continuation, while mid-turn compaction resumes streaming automatically.
 
@@ -219,7 +245,7 @@ The following table lists every `CompactionError` subclass, error code, and retr
 | --- | --- | --- | --- | --- |
 | `CompactionConfigError` | `invalid-setting` | `false` | `source`, `field`, `scope?` | `setCompactionModel()` receives a non-string or whitespace-padded `model`; RPC `set_compaction_model` also validates `scope` (`"global" \| "project"`) and `persist` (`boolean`) at runtime |
 | `CompactionCancelledError` | `cancelled` | `false` | `reason?` | Compaction is cancelled by an abort signal or `session_before_compact` returning `{ cancel: true }` |
-| `CompactionStateError` | `nothing-to-compact`, `pending-tool-call`, `no-model-selected`, `snapshot-failed`, `boundary-not-built` | `false` | `detail?` | `session.compact()` can't run in the current session state |
+| `CompactionStateError` | `nothing-to-compact`, `pending-tool-call`, `no-model-selected`, `snapshot-failed`, `boundary-not-built` | `false` | `detail?` | `session.compact()` cannot run in the current session state |
 | `CompactorFailure` | `missing-base-url`, `missing-credentials`, `request-aborted`, `timeout`, `http-error`, `network-error`, `malformed-response`, `empty-output`, `compactor-failed` | `true` for `timeout`, `network-error`, and HTTP `408`/`429`/`5xx`; `false` otherwise | `status?`, `timeoutMs?`, `model?` | Direct `requestCompactorOutput()` fails (during `session.compact()`, Atomic catches `CompactorFailure` and falls back to clearing context) |
 
 Every `CompactionError` exposes `code`, `hint`, `retryable`, and `fields()`. Use `isCompactionError`, `isCompactionConfigError`, `isCompactionCancelledError`, `isCompactionStateError`, `isCompactorFailure`, `findCompactionError`, and `isRetryableCompactionError` to match errors across realms or cause chains. Use `serializeCompactionError`, `parseSerializedCompactionError`, and `rehydrateCompactionError` to preserve the typed class across worker or RPC boundaries (the RPC client rehydrates `compaction_error` responses automatically).
@@ -327,7 +353,7 @@ Thinking blocks are omitted. Built-in branch summarization truncates every tool 
 Key edge cases in `generateBranchSummary()`:
 
 - **Empty branch:** When no summarizable messages exist in the abandoned segment, `generateBranchSummary()` returns `{ summary: "No content to summarize" }` without calling the model.
-- **Nested branch summaries near the budget:** When walking newest-to-oldest reaches `tokenBudget`, an earlier `branch_summary` entry is still included if `totalTokens < tokenBudget * 0.9` so nested branch context isn't dropped when nearly enough room remains.
+- **Nested branch summaries near the budget:** The walk from newest to oldest can reach `tokenBudget`. Then an earlier `branch_summary` entry is still included if `totalTokens < tokenBudget * 0.9`. As a result, Atomic does not drop nested branch context when almost sufficient space remains.
 - **Replacing the default prompt:** Setting `replaceInstructions: true` alongside `customInstructions` on `GenerateBranchSummaryOptions` replaces the built-in structured summary prompt instead of appending `Additional focus: ...`.
 
 ### Extension hooks for branch summarization {#extension-hooks-for-branch-summarization}
@@ -375,7 +401,7 @@ Configure compaction in `~/.atomic/agent/settings.json` or a trusted project's `
 }
 ```
 
-See [Compaction settings](/settings#compaction) for the complete `compaction` and `branchSummary` settings table, and [Select a compaction model](/compaction/custom-compactors#select-a-compaction-model) for switching between memory compaction (`auto`) and a registered compactor. Setting `"compaction": { "enabled": false }` turns off automatic compaction while keeping manual `/compact` available.
+For the complete `compaction` and `branchSummary` settings table, see [Compaction settings](/settings#compaction). To change between memory compaction (`auto`) and a registered compactor, see [Select a compaction model](/compaction/custom-compactors#select-a-compaction-model). `"compaction": { "enabled": false }` disables automatic compaction. Manual `/compact` stays available.
 
 <Note>
 **Removed settings:** These retired compaction keys are ignored without error if still present in `settings.json` (or passed to `session.compact()`): `compaction.compression_ratio`, `compaction.preserve_recent`, `compaction.keepContextShare`, `compaction.query`, `compaction.planningTimeoutMs`, `compaction.modelOverrides`, `compaction.background`, `compaction.backgroundThresholdPercent`, and `compaction.historyRecall`. Configure endpoint-specific parameters such as `compression_ratio` or `preserve_recent` under `compactionParams` in `models.json` instead.
