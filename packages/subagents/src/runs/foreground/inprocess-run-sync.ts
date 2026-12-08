@@ -321,14 +321,12 @@ async function launchSingleInProcess(
 		).baseModel;
 	const namedBase = namedModel === undefined ? undefined : baseOf(namedModel);
 	const continuesOnOther = namedBase !== undefined && baseOf(launchModel) !== namedBase;
-	const fallbackLevels = agent.fallbackThinkingLevels;
 	const rawCandidates = buildModelCandidates(
 		options.modelOverride ?? agentModel,
 		[...(continuesOnOther && namedModel !== undefined ? [namedModel] : []), ...(agent.fallbackModels ?? [])],
 		options.availableModels,
 		options.preferredModelProvider,
 		namesModel ? undefined : options.currentModel,
-		continuesOnOther && fallbackLevels ? ["", ...fallbackLevels] : fallbackLevels,
 	);
 	let filteredCandidates = filterSpawnableModelCandidates({
 		candidates: rawCandidates,

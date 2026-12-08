@@ -153,12 +153,9 @@ describe("subagent suffix-first reasoning helpers", () => {
 		});
 	});
 
-	test("fallbackThinkingLevels applies positionally only when fallback has no suffix", () => {
+	test("a level on a fallback model applies to that fallback only", () => {
 		assert.deepEqual(
-			buildModelCandidates("claude-sonnet-4", ["gpt-5", "claude-sonnet-4:low"], models, "anthropic", undefined, [
-				"medium",
-				"xhigh",
-			]),
+			buildModelCandidates("claude-sonnet-4", ["gpt-5:medium", "claude-sonnet-4:low"], models, "anthropic"),
 			["anthropic/claude-sonnet-4", "openai/gpt-5:medium", "anthropic/claude-sonnet-4:low"],
 		);
 	});

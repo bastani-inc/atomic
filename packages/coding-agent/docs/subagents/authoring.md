@@ -90,14 +90,13 @@ The following table lists every supported YAML frontmatter field:
 | `defaultReads` | No | Comma-separated string or YAML list | None | Prepends `[Read from: ABS_PATH, ...]` (resolved relative to child `cwd`) to the task prompt so the subagent reads those files with its own tools—never inlines file contents. Applies in parallel `tasks[]` runs (unless overridden by `reads: false` or an array); ignored in single-agent mode (pass `reads` on the call instead). |
 | `defaultProgress` | No | Boolean | `false` | Enables isolated run-scoped `progress.md` tracking in an isolated artifacts directory. Suppressed automatically when the prompt includes read-only phrasing (`review-only`, `no edits`, `do not edit`, `leave files unchanged`) unless `progress: true` is passed at launch. |
 
-### Deprecated and compatibility fields
+### Thinking level and compatibility fields
 
-The following table lists deprecated and compatibility frontmatter fields:
+The following table lists the `thinking` field and a compatibility field:
 
 | Field | Status | Behavior |
 | --- | --- | --- |
-| `thinking` | Deprecated | Deprecated: attach `:effort` directly to `model` instead. Thinking level string; applies only when `model` has no suffix. |
-| `fallbackThinkingLevels` | Deprecated | Deprecated: attach `:effort` directly to each `fallbackModels` entry instead. Index-aligned thinking levels for `fallbackModels`. |
+| `thinking` | Supported | The thinking level of the agent, such as `high`. It applies only when the model candidate has no `:effort` suffix. Use it when the agent has no `model`, or when `model` is `auto`. For a named model, write the level on the model string. |
 | `interactive` | Compatibility no-op | Accepted in frontmatter and preserved across tool-based updates, but not enforced. |
 
 <Warning>
@@ -109,8 +108,8 @@ If you omit `context` on a parallel `tasks` launch and **any** requested agent d
 Atomic parses frontmatter with a strict YAML parser:
 
 - **Quote colons followed by a space.** Write `description: "Deploy: verify staging first"` instead of `description: Deploy: verify staging first`. Invalid YAML (unquoted `: `, duplicate keys, unclosed brackets, or tab-indented lists) skips the entire agent file and records a load diagnostic.
-- **Lists or comma-separated strings.** `tools`, `fallbackModels`, `fallbackThinkingLevels`, `skills`/`skill`, `defaultReads`, and `extensions` accept comma-separated strings (`read, search, bash`), YAML flow lists (`[read, search, bash]`), and YAML block lists.
-- **Extra and legacy keys.** Nested YAML objects are ignored. Unknown scalar or string-array fields survive tool-based updates, while removed legacy fields (`completionGuard`, `maxSubagentDepth`, `modelConstraints`, and `taskNeeds`) are stripped automatically on update.
+- **Lists or comma-separated strings.** `tools`, `fallbackModels`, `skills`/`skill`, `defaultReads`, and `extensions` accept comma-separated strings (`read, search, bash`), YAML flow lists (`[read, search, bash]`), and YAML block lists.
+- **Extra and legacy keys.** Nested YAML objects are ignored. Unknown scalar or string-array fields survive tool-based updates, while removed legacy fields (`completionGuard`, `maxSubagentDepth`, `modelConstraints`, and `taskNeeds`) are stripped automatically on update. An agent file that still has `fallbackThinkingLevels` does not load. Its diagnostic names the fix: write each level on its `fallbackModels` entry, such as `fallbackModels: openai/gpt-5:high`. Keep a level that an entry already has.
 
 ## Tool and MCP allowlists {#tool-and-mcp-allowlists}
 
@@ -207,12 +206,11 @@ Precedence and validation work as follows:
 - **`disableBuiltins` precedence.** Setting `disableBuiltins: true` in user settings disables bundled agents except any agent that also has a user-level `agentOverrides.AGENT_NAME` entry (which re-enables that agent unless it sets `disabled: true`). Setting `disableBuiltins: true` in trusted project settings disables all bundled agents and suppresses all user-level `agentOverrides` unless overridden again in project `agentOverrides`.
 - **Strict validation.** Unlike `config.json` (which drops invalid fields), invalid field types in `subagents.disableBuiltins` or `subagents.agentOverrides` throw an error when loading settings.
 
-`subagents.agentOverrides.AGENT_NAME` supports 12 fields:
+`subagents.agentOverrides.AGENT_NAME` supports 11 fields:
 
 - `model`: `string`, or `false` to clear a built-in's `model: "auto"` so it inherits the launching session's model and thinking level.
 - `fallbackModels`: `string[]`, or `false` to clear.
-- `fallbackThinkingLevels`: Deprecated `string[]`, or `false` to clear.
-- `thinking`: Deprecated `string`, `false` to clear and inherit the launching session's thinking level, or `""` to stop inheriting the launching session's thinking level so the model or settings default applies.
+- `thinking`: `string`. Set `false` to clear it and use the thinking level of the session that starts the agent. Set `""` to stop that, so the model or settings default applies.
 - `systemPromptMode`: `"replace"` or `"append"`.
 - `inheritProjectContext`: `boolean`.
 - `inheritSkills`: `boolean`.

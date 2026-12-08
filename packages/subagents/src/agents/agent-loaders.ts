@@ -100,9 +100,18 @@ function parseAgentFile(
 	source: AgentSource,
 	packageNamespace?: string,
 ): AgentFileParse {
-	const { frontmatter, body, parseError } = parseFrontmatter(content);
+	const { frontmatter, keys, body, parseError } = parseFrontmatter(content);
 	if (parseError !== undefined) {
 		return { diagnostic: { path: filePath, message: parseError } };
+	}
+	if (keys.includes("fallbackThinkingLevels")) {
+		return {
+			diagnostic: {
+				path: filePath,
+				message:
+					"'fallbackThinkingLevels' was removed in Atomic 0.12.0. Write each level on its fallback model instead, for example 'fallbackModels: openai/gpt-5:high, anthropic/claude-haiku-4-5:low'. An entry that already has a level keeps it.",
+			},
+		};
 	}
 
 	// Sequences are legal frontmatter but not valid `name`/`description`
@@ -142,7 +151,6 @@ function parseAgentFile(
 	const defaultReads = parseFrontmatterList(frontmatter.defaultReads);
 	const skills = parseFrontmatterList(frontmatter.skill) ?? parseFrontmatterList(frontmatter.skills);
 	const fallbackModels = parseFrontmatterList(frontmatter.fallbackModels);
-	const fallbackThinkingLevels = parseFrontmatterList(frontmatter.fallbackThinkingLevels);
 	const inheritProjectContext = inheritProjectContextRaw ?? defaultInheritProjectContext(localName);
 	const inheritSkills = inheritSkillsRaw ?? defaultInheritSkills();
 	const systemPromptMode =
@@ -169,7 +177,6 @@ function parseAgentFile(
 		mcpDirectTools: parsedTools.mcpDirectTools,
 		model: frontmatterString(frontmatter.model),
 		fallbackModels,
-		fallbackThinkingLevels,
 		thinking: frontmatterString(frontmatter.thinking),
 		systemPromptMode,
 		inheritProjectContext,

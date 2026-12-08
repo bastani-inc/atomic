@@ -29,7 +29,6 @@ export function defaultInheritSkills(): boolean {
 export interface BuiltinAgentOverrideBase {
 	model?: string;
 	fallbackModels?: string[];
-	fallbackThinkingLevels?: string[];
 	thinking?: string;
 	systemPromptMode: SystemPromptMode;
 	inheritProjectContext: boolean;
@@ -45,7 +44,6 @@ export interface BuiltinAgentOverrideBase {
 export interface BuiltinAgentOverrideConfig {
 	model?: string | false;
 	fallbackModels?: string[] | false;
-	fallbackThinkingLevels?: string[] | false;
 	thinking?: string | false;
 	systemPromptMode?: SystemPromptMode;
 	inheritProjectContext?: boolean;
@@ -72,7 +70,6 @@ export interface AgentConfig {
 	mcpDirectTools?: string[];
 	model?: string;
 	fallbackModels?: string[];
-	fallbackThinkingLevels?: string[];
 	thinking?: string;
 	systemPromptMode: SystemPromptMode;
 	inheritProjectContext: boolean;

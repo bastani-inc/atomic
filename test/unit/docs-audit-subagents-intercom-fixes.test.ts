@@ -128,7 +128,6 @@ describe("agent frontmatter YAML sequences for list fields", () => {
 				"name: comma",
 				"description: comma agent",
 				"fallbackModels: openai/gpt-5-mini, anthropic/claude-haiku-4-5",
-				"fallbackThinkingLevels: low, high",
 				"skills: tdd, tmux",
 				"defaultReads: README.md, AGENTS.md",
 				"extensions: /ext/a.ts, /ext/b.ts",
@@ -140,7 +139,6 @@ describe("agent frontmatter YAML sequences for list fields", () => {
 				"name: flow",
 				"description: flow agent",
 				"fallbackModels: [openai/gpt-5-mini, anthropic/claude-haiku-4-5]",
-				"fallbackThinkingLevels: [low, high]",
 				"skills: [tdd, tmux]",
 				"defaultReads: [README.md, AGENTS.md]",
 				"extensions: [/ext/a.ts, /ext/b.ts]",
@@ -154,9 +152,6 @@ describe("agent frontmatter YAML sequences for list fields", () => {
 				"fallbackModels:",
 				"  - openai/gpt-5-mini",
 				"  - anthropic/claude-haiku-4-5",
-				"fallbackThinkingLevels:",
-				"  - low",
-				"  - high",
 				"skill:",
 				"  - tdd",
 				"  - tmux",
@@ -175,7 +170,6 @@ describe("agent frontmatter YAML sequences for list fields", () => {
 		assert.equal(agents.length, 3);
 		for (const agent of agents) {
 			assert.deepEqual(agent.fallbackModels, ["openai/gpt-5-mini", "anthropic/claude-haiku-4-5"], agent.name);
-			assert.deepEqual(agent.fallbackThinkingLevels, ["low", "high"], agent.name);
 			assert.deepEqual(agent.skills, ["tdd", "tmux"], agent.name);
 			assert.deepEqual(agent.defaultReads, ["README.md", "AGENTS.md"], agent.name);
 			assert.deepEqual(agent.extensions, ["/ext/a.ts", "/ext/b.ts"], agent.name);
@@ -191,7 +185,6 @@ describe("agent frontmatter YAML sequences for list fields", () => {
 				"skill: []",
 				"skills: [agent-browser]",
 				"fallbackModels: []",
-				"fallbackThinkingLevels: []",
 				"defaultReads: []",
 				"extensions: []",
 				"---",
@@ -223,7 +216,6 @@ describe("agent frontmatter YAML sequences for list fields", () => {
 		assert.ok(extArray);
 		assert.deepEqual(extArray.skills, ["agent-browser"]);
 		assert.equal(extArray.fallbackModels, undefined);
-		assert.equal(extArray.fallbackThinkingLevels, undefined);
 		assert.equal(extArray.defaultReads, undefined);
 		assert.deepEqual(extArray.extensions, []);
 
