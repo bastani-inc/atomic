@@ -2,10 +2,19 @@
  * Compile-time contract: the package root doesn't name the session's path mapping. The six path-mapping helpers left
  * the root in 0.12.0, and `PathContinuation`, the shape of the checkouts a session continued in instead, was never
  * public: only the session's own file tools follow it. `currentWorktreeRootMappings`, `mapRestoredPathAsync` and
- * `WorktreeRootMapping` stay. `npm run typecheck` compiles this file.
+ * `WorktreeRootMapping` still work and are deprecated; they leave the root in 0.13.0. `npm run typecheck` compiles this
+ * file, and `npm run check` fails on a `biome-ignore` below that suppresses nothing, as it does once a name loses its
+ * `@deprecated` tag.
  */
 import type * as atomic from "../../src/index.ts";
-import { currentWorktreeRootMappings, mapRestoredPathAsync, type WorktreeRootMapping } from "../../src/index.ts";
+import {
+	// biome-ignore lint/suspicious/noDeprecatedImports: deprecated in 0.12.0, leaves the root in 0.13.0
+	currentWorktreeRootMappings,
+	// biome-ignore lint/suspicious/noDeprecatedImports: deprecated in 0.12.0, leaves the root in 0.13.0
+	mapRestoredPathAsync,
+	// biome-ignore lint/suspicious/noDeprecatedImports: deprecated in 0.12.0, leaves the root in 0.13.0
+	type WorktreeRootMapping,
+} from "../../src/index.ts";
 
 export const mappings: readonly WorktreeRootMapping[] = currentWorktreeRootMappings();
 export const mapped: Promise<string> = mapRestoredPathAsync("/work/repo", mappings);

@@ -5,15 +5,13 @@ import { existsSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from 
 import type * as FsPromises from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
-import {
-	agentWakeDispatcher,
-	currentWorktreeRootMappings,
-	type DetachedToolResult,
-	type ExtensionContext,
-	type WorktreeRootMapping,
-} from "@bastani/atomic";
+import { agentWakeDispatcher, type DetachedToolResult, type ExtensionContext } from "@bastani/atomic";
 import { afterEach, test, vi } from "vitest";
-import { withWorktreeRootMappings } from "../../packages/coding-agent/src/core/resume/path-mapping.js";
+import {
+	currentWorktreeRootMappings,
+	type WorktreeRootMapping,
+	withWorktreeRootMappings,
+} from "../../packages/coding-agent/src/core/resume/path-mapping.js";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
 import { SessionSpillError } from "../../packages/coding-agent/src/core/storage/errors.js";
 import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
