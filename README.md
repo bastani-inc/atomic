@@ -269,14 +269,14 @@ The model-family badges are representative open families, not a closed allowlist
 
 ## Get started
 
-Follow these steps to install Atomic, sign in to a model provider, and run your first session.
+Do these steps to install Atomic, sign in to a model provider, and run your first session.
 
 ### Prerequisites
 
-Before you install Atomic, confirm you have the following:
+Before you install Atomic, make sure that you have these items:
 
 - **Native installer tools:** `curl` and `tar` on macOS, Linux, or Windows Subsystem for Linux (WSL), or PowerShell on Windows.
-- **Model-provider access:** A supported subscription sign-in or an API key.
+- **Model-provider access:** A subscription sign-in that Atomic supports, or an API key.
 
 ### Install
 
@@ -284,27 +284,27 @@ Install the native binary for your platform, or use a global package manager.
 
 #### Native install (recommended)
 
-On macOS, Linux, or inside a WSL terminal, run the following command:
+On macOS, Linux, or in a WSL terminal, run this command:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh
 ```
 
-On Windows, run the following command in PowerShell:
+On Windows, run this command in PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1 | iex
 ```
 
-Confirm that the installation succeeded by opening a new terminal and checking the version:
+To make sure that the installation is correct, open a new terminal and run this command:
 
 ```bash
 atomic --version
 ```
 
-The command prints the installed Atomic version. If your shell can't find `atomic`, follow the installer output to add the install directory to your `PATH`.
+The command shows the installed Atomic version. If your shell cannot find `atomic`, add the install directory to your `PATH`. The installer output tells you how.
 
-If you installed Atomic with npm, pnpm, or Bun, [switch to the native installer](https://docs.bastani.ai/getting-started/installation#switch-to-the-native-installer). For installer flags, updates, and uninstalling, see [Install Atomic](https://docs.bastani.ai/getting-started/installation).
+If you installed Atomic with npm, pnpm, or Bun, [change to the native installer](https://docs.bastani.ai/getting-started/installation#switch-to-the-native-installer). For installer flags, updates, and how to uninstall, see [Install Atomic](https://docs.bastani.ai/getting-started/installation).
 
 ### Authenticate and run
 
@@ -314,15 +314,19 @@ If you installed Atomic with npm, pnpm, or Bun, [switch to the native installer]
    atomic
    ```
 
-2. Sign in to a provider. Atomic supports browser and subscription sign-ins for OpenRouter, ChatGPT Plus/Pro (Codex), OpenAI ChatGPT sign-in, Claude Pro/Max, GitHub Copilot, Kimi Code, Meta (Muse subscription), and xAI, as well as API-key providers. In the Atomic editor, run:
+2. Sign in to a provider. In the Atomic editor, run this command:
 
    ```text
    /login
    ```
 
-   Select your provider and follow the prompts. Claude sign-in from a third-party client uses Anthropic extra usage billed per token rather than Claude plan limits. For provider details, see [Providers and models](./packages/coding-agent/README.md#providers-and-models). Missing a provider? [Open an issue](https://github.com/bastani-inc/atomic/issues/new) or contribute an integration.
+   Select your provider, and do the steps that Atomic shows.
 
-   To authenticate with an API key instead, export the key before starting Atomic:
+   Atomic supports browser and subscription sign-ins for OpenRouter, ChatGPT Plus/Pro (Codex), OpenAI ChatGPT sign-in, Claude Pro/Max, GitHub Copilot, Kimi Code, Meta (Muse subscription), and xAI. It also supports providers that use an API key. For provider details, see [Providers and models](./packages/coding-agent/README.md#providers-and-models). If Atomic does not support your provider, [open an issue](https://github.com/bastani-inc/atomic/issues/new) or contribute an integration.
+
+   > **Note:** When you sign in to Claude from a third-party client, Anthropic bills the usage per token as extra usage. Your Claude plan limits do not apply.
+
+   To authenticate with an API key, export the key before you start Atomic:
 
    ```bash
    export OPENROUTER_API_KEY=API_KEY
@@ -331,23 +335,23 @@ If you installed Atomic with npm, pnpm, or Bun, [switch to the native installer]
 
    Replace the following:
 
-   - `API_KEY`: Your OpenRouter API key.
+   - `API_KEY`: your OpenRouter API key.
 
-   Atomic stores provider credentials in `~/.atomic/agent/auth.json` and creates the file with owner-only permissions where the platform supports them. Confirm that your credentials work by running `atomic auth check --provider openrouter`.
+   Atomic stores provider credentials in `~/.atomic/agent/auth.json`. When the platform supports it, only your user can read or write this file. To make sure that your credentials work, run `atomic auth check --provider openrouter`.
 
-3. Type a prompt in the editor and press **Enter**. To try parallel work, ask Atomic to delegate a review and report what each child found.
+3. Type a prompt in the editor, and press **Enter**. To try parallel work, ask Atomic to give a review to subagents and tell you what each subagent found.
 
-For non-interactive use, pass `-p` with a prompt to print the response and exit:
+To use Atomic without the interactive editor, run `atomic -p` with a prompt. Atomic shows the response and exits:
 
 ```bash
 atomic -p "Summarize src/index.ts"
 ```
 
-> **Warning:** Atomic has no built-in sandbox or command-level shell permission gate. Tools and extensions run with your user permissions. Run autonomous work inside a devcontainer, VM, or remote development machine, not on a host with sensitive data or credentials.
+> **Warning:** Atomic has no built-in sandbox, and it does not ask for permission before each shell command. Tools and extensions run with your user permissions. Run autonomous work in a devcontainer, a VM, or a remote development machine. Do not run it on a host with sensitive data or credentials.
 
 ### Advanced installation options
 
-You can also install Atomic as a global package with npm, pnpm, or Bun, though the native installer is recommended. Package-manager installs use [Node.js 24.20.0 or newer](https://docs.bastani.ai/getting-started/installation#nodejs-version) by default, even if you install with Bun. Run one of the following commands:
+You can also install Atomic as a global package with npm, pnpm, or Bun. The native installer is better. By default, package-manager installs use [Node.js 24.20.0 or newer](https://docs.bastani.ai/getting-started/installation#nodejs-version), also when you install with Bun. Run one of these commands:
 
 ```bash
 npm install -g @bastani/atomic
@@ -355,28 +359,28 @@ npm install -g @bastani/atomic
 # or: bun add -g @bastani/atomic
 ```
 
-npm lifecycle scripts aren't required, so you can pass `--ignore-scripts`. For details, see [Package managers](https://docs.bastani.ai/getting-started/installation#package-managers).
+Atomic does not need npm lifecycle scripts, so you can add `--ignore-scripts`. For details, see [Package managers](https://docs.bastani.ai/getting-started/installation#package-managers).
 
 <details>
 <summary><b>Devcontainer, terminal, and SDK references</b></summary>
 
-Atomic runs in a standard devcontainer or VM. Pass provider credentials through environment variables; for a Docker example using the native installer, see [Containerization](https://docs.bastani.ai/containerization).
+Atomic runs in a standard devcontainer or VM. Give provider credentials to it through environment variables. For a Docker example that uses the native installer, see [Containerization](https://docs.bastani.ai/containerization).
 
-For terminal tuning, safety controls, and programmatic integration, see [Terminal setup](./packages/coding-agent/docs/terminal-setup.md), [Security](./packages/coding-agent/docs/security.md), and [Programmatic usage](./packages/coding-agent/README.md#programmatic-usage).
+For terminal settings, safety controls, and programmatic integration, see [Terminal setup](./packages/coding-agent/docs/terminal-setup.md), [Security](./packages/coding-agent/docs/security.md), and [Programmatic usage](./packages/coding-agent/README.md#programmatic-usage).
 
 </details>
 
 ### Bring your skill stack
 
-If you already have agent skills, point Atomic at their directories or copy them into Atomic's project or user skill locations. Atomic implements the Agent Skills standard, so you can reuse configured Claude Code or Codex skill directories without rewriting them. See [Use skills from other tools](./packages/coding-agent/docs/skills.md#use-skills-from-other-tools).
+If you already have agent skills, add their directories to Atomic. You can also copy them into the project or user skill locations of Atomic. Atomic uses the Agent Skills standard, so you can use your Claude Code or Codex skill directories again with no changes. See [Use skills from other tools](./packages/coding-agent/docs/skills.md#use-skills-from-other-tools).
 
-You can also [run a skill as a workflow](./packages/coding-agent/docs/skills.md#skills-as-workflows) by describing its inputs, parallel steps, and required checks. If you have an earlier Atomic workflow definition, [ask Atomic to convert it into a skill](./packages/coding-agent/docs/orchestration/migrating-workflows.md); the original stays untouched.
+You can also [run a skill as a workflow](./packages/coding-agent/docs/skills.md#skills-as-workflows). To do this, describe its inputs, parallel steps, and necessary checks. If you have an earlier Atomic workflow definition, [ask Atomic to change it into a skill](./packages/coding-agent/docs/orchestration/migrating-workflows.md). The original file does not change.
 
 <a id="migrating-from-another-coding-agent"></a>
 
 ### Migrate from another coding agent
 
-Atomic publishes an agent-readable **[`llms.txt`](https://docs.bastani.ai/llms.txt)**. Ask your coding agent to run the following prompt:
+Atomic publishes an **[`llms.txt`](https://docs.bastani.ai/llms.txt)** file that agents can read. Ask your coding agent to run this prompt:
 
 ```text
 Install and set up Atomic by following https://docs.bastani.ai/llms.txt.
