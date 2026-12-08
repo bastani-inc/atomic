@@ -4,7 +4,9 @@ sidebarTitle: "Codemode"
 description: "Write JavaScript scripts inside Atomic's sandbox to compose tool calls, persist branch state, and call classifier or image models."
 ---
 
-For developers writing or debugging JavaScript scripts that run inside Atomic's `codemode` tool, this reference documents the sandbox globals, tool return shapes, persistent branch storage, classifier and image model calls, and runtime limits. Atomic enables `codemode` by default so the model can chain or parallelize permitted tool calls and return only filtered output. To turn `codemode` on or off, see [Enable or disable codemode](/tools#codemode); to embed the sandbox in your own app, see [`@bastani/atomic-codemode`](/libraries/codemode).
+This reference is for developers who write or debug JavaScript scripts that run in the `codemode` tool of Atomic. It documents the sandbox globals, tool return shapes, persistent branch storage, classifier and image model calls, and runtime limits.
+
+By default, Atomic enables `codemode`. With it, the model can chain permitted tool calls, or run them in parallel, and return only filtered output. To turn `codemode` on or off, see [Enable or disable codemode](/tools#codemode). To embed the sandbox in your own app, see [`@bastani/atomic-codemode`](/libraries/codemode).
 
 <Columns cols={2}>
   <Card title="Enable or disable codemode" href="/tools#codemode">
@@ -46,8 +48,8 @@ Output:
 
 Keep the following script runtime rules in mind:
 
-- **Available built-ins:** Standard ECMAScript built-ins plus `atob`, `btoa`, `DOMException`, `eval`, and `Function` work inside the sandbox. `TextEncoder`, `TextDecoder`, `URL`, `fetch`, `crypto`, `setTimeout`, and all Node or Bun filesystem, network, and process APIs are unavailable—every external interaction goes through `tools` and `models`.
-- **Per-script options directive:** An optional first-line comment sets the output budget and timeout. Place `// @options:` on line 1 followed by JavaScript code; putting it on any later line, using unknown keys, or sending an empty script fails before execution starts.
+- **Available built-ins:** Standard ECMAScript built-ins, and `atob`, `btoa`, `DOMException`, `eval`, and `Function`, work in the sandbox. `TextEncoder`, `TextDecoder`, `URL`, `fetch`, `crypto`, `setTimeout`, and all Node or Bun file system, network, and process APIs are not available. All external interaction uses `tools` and `models`.
+- **Options directive for each script:** An optional comment on the first line sets the output budget and the timeout. Put `// @options:` on line 1, followed by JavaScript code. The script fails before execution starts in these cases: the directive is on a later line, it uses unknown keys, or the script is empty.
 
 The following line sets a 2,000-token output budget and a 60-second deadline:
 
@@ -62,7 +64,7 @@ The following table lists every supported `@options` field:
 | `max_output_tokens` | `10000` | Non-negative safe integer (`0` is accepted; character budget is `max_output_tokens * 4`). Text overflow keeps the start and end and writes full text to a temp file named in the result. Emitted images survive text truncation and keep their `[Image saved to ...]` paths intact. |
 | `timeout_ms` | Unset | Hard deadline in milliseconds for the whole script, including waiting for a worker slot. Must be a positive whole number in JavaScript's safe range; `0`, negative numbers, decimals, or out-of-range values fail before running. Avoid short deadlines when generating images, which can take minutes. |
 
-Every run starts with `Script completed` or `Script failed` plus wall time, followed by text and image items in order. Multiple text items (from `text()` or `return`) are separated by `==> text N/M <==`, and `console.*` output follows in one `<console_output>` block. On failure, partial output appears before `Script error:`. Side effects from completed tool calls aren't rolled back; still-running tool calls are cancelled and unawaited promises are dropped when the script exits.
+Every run starts with `Script completed` or `Script failed` plus wall time, followed by text and image items in order. Multiple text items (from `text()` or `return`) are separated by `==> text N/M <==`, and `console.*` output follows in one `<console_output>` block. On failure, partial output appears before `Script error:`. Side effects from completed tool calls are not rolled back; still-running tool calls are cancelled and unawaited promises are dropped when the script exits.
 
 ## Globals
 
@@ -87,7 +89,12 @@ The following table lists every global available inside a codemode script:
 
 ## Call tools
 
-Atomic exposes every script-callable tool on `tools` under both its normalized JavaScript identifier (non-identifier characters replaced with `_`, such as `tools.mcp__dev_docs__search`) and its raw tool name (`tools["mcp__dev-docs__search"]`). If two tool names normalize to the same identifier, the first registered tool keeps the normalized key. Each method accepts one argument object.
+Atomic makes each tool that scripts can call available on `tools` with two names:
+
+- Its normalized JavaScript identifier, with characters that are not valid in identifiers replaced by `_`, such as `tools.mcp__dev_docs__search`.
+- Its raw tool name, such as `tools["mcp__dev-docs__search"]`.
+
+If two tool names normalize to the same identifier, the first registered tool keeps the normalized key. Each method accepts one argument object.
 
 ### Return values by tool
 
@@ -99,7 +106,7 @@ The following table shows what each tool resolves to inside a codemode script an
 | `bash`, `powershell` (background yield or `action: "wait"`) | Plain `string` | When a command yields to the background (with `wait: { kind: "background" }` or after the default 10-second wait) or is observed with `{ action: "wait", id }`, the call returns a plain string instead of a structured object. Rejects if a waited command stopped on its execution timeout or was cancelled. |
 | `read` (text and URLs) | Plain `string` | Plain LF text with `[Lines S-E of N]` headers on partial reads (`:raw` returns exact bytes). Unselected HTTP(S) URL reads include `URL:`, `Content-Type:`, `Method:` (and optional `Notes:`) followed by `---`; only line-selected URL reads include `URL:`, `Status:`, and `Content-Type:`. |
 | `read` (images) | `{ type: "image", data, mimeType, note }` | Pass directly to `image()` or `models.classify()`. |
-| Model Context Protocol (MCP) tools | `{ content, isError?, structuredContent? }` | Complete untruncated MCP result (`_meta` stripped). Doesn't throw on `isError: true`—check `res.isError`, then read `res.structuredContent` or text blocks in `res.content`. |
+| Model Context Protocol (MCP) tools | `{ content, isError?, structuredContent? }` | Complete untruncated MCP result (`_meta` stripped). Does not throw on `isError: true`—check `res.isError`, then read `res.structuredContent` or text blocks in `res.content`. |
 | `subagent`, `intercom`, other structured tools | Tool-specific structured object | Returns structured results, including structured error objects when the tool defines an output schema. |
 | `edit`, `write`, `find`, `search`, `todo`, `kill`, other text tools | Plain `string` | Rejects with `Error` on failure. |
 
@@ -118,7 +125,7 @@ return textOut;
 
 Use the following patterns when checking tool availability and handling errors:
 
-- **Forwarded error details:** Failed, blocked, or invalid calls reject with `Error` (except structured tools that return `exit_code` or `isError`). When a tool throws an `Error` with extra JSON-serializable own properties (such as `code`, `hint`, or `fields`), Atomic copies those properties onto the `Error` caught in your script. Use `Promise.allSettled()` for independent parallel calls.
+- **Forwarded error details:** Calls that fail, are blocked, or are not valid reject with `Error`. The exception is structured tools that return `exit_code` or `isError`. A tool can throw an `Error` with extra own properties that JSON can serialize, such as `code`, `hint`, or `fields`. Then Atomic copies those properties to the `Error` that your script catches. Use `Promise.allSettled()` for independent parallel calls.
 - **Tool availability:** Accessing an unknown property on `tools` throws with close-match suggestions (for example, `tools.Bash` suggests `tools.bash`). Check availability with `"name" in tools`.
 - **Inline catalog and schema limits:** Inline tool declarations share a 3,000-token budget (`codemode.inlineBudget` in [settings](/settings#tools)); deferred tools stay unlisted, and scripts discover them with `await searchTools()`, `await describeTool()`, `await describeNamespace()`, or `ALL_TOOLS`. Declarations carry each tool's usage instructions. If a tool's input schema exceeds 16,000 characters, `describeTool()` and inline declarations drop constraint annotations first and collapse it to `unknown` if still oversized.
 - **Visibility mode:** `codemode.mode` in [settings](/settings#tools) defaults to `"on"` (direct tools declared alongside codemode). Setting `"only"` hides ordinary direct tools so the model calls them through codemode while keeping active model-only tools (such as `ask_user_question`) top-level.
@@ -129,7 +136,7 @@ Tools without script access (such as `ask_user_question` and `tool_search`) are 
 
 Two tools expose a script-safe subset:
 
-- **`tools.subagent`:** Launches subagents (`{ agent, task }` or `{ tasks }`) and returns each subagent's `childId`, `taskId`, `intercomTarget`, and `intercomGroup` at admission; also supports `status`, bounded `wait`, `pause`, `quit`, `resume`, and agent and model inspection. A script timeout cancels `wait`, not the subagent; admitted subagents keep running after a script returns or throws. See [Subagents from codemode scripts](/subagents#from-codemode-scripts).
+- **`tools.subagent`:** Starts subagents (`{ agent, task }` or `{ tasks }`). At admission, it returns the `childId`, `taskId`, `intercomTarget`, and `intercomGroup` of each subagent. It also supports `status`, bounded `wait`, `pause`, `quit`, `resume`, and agent and model inspection. A script timeout cancels `wait`, not the subagent. Admitted subagents continue to run after a script returns or throws. See [Subagents from codemode scripts](/subagents#from-codemode-scripts).
 - **`tools.intercom`:** Supports `list`, `status`, `pending`, and `send` to an exact target (returning structured results). Call other actions and glob or `subagents:` targets directly. See [Intercom from codemode scripts](/intercom/reference#from-codemode-scripts).
 
 ## Store values
@@ -140,7 +147,7 @@ Keep the following persistence rules and size limits in mind:
 
 - Writes become visible to `load()` immediately inside the same script. They persist to session history only when the script succeeds (including through `exit()`), so values survive resume and stay isolated per session branch. Failed scripts discard uncommitted writes.
 - Keys must be strings. Non-JSON-serializable values (functions, `BigInt`, circular references) throw `TypeError`.
-- Size caps are 262,144 JSON characters per value (`json.length`) and 1,048,576 characters total across all stored entries (`key.length + json.length`). Don't store images; emit them with `image()`, which writes a temp file automatically.
+- Size caps are 262,144 JSON characters per value (`json.length`) and 1,048,576 characters total across all stored entries (`key.length + json.length`). Do not store images; emit them with `image()`, which writes a temp file automatically.
 
 ## Models
 
@@ -149,10 +156,10 @@ Keep the following persistence rules and size limits in mind:
 - **Classifiers:** Answer typed questions about JSON state (and images when supported). Examples include [TypeSafe Jev](/providers#typesafe-jev), [Gemini Decision 1](/providers#gemini-decisions), [OpenAI GPT-6 Luna](/models#use-classifier-models), and [local `llama.cpp` models](/llama-cpp).
 - **Image models:** Generate or edit images. Examples include OpenRouter (`provider: "openrouter"`, IDs such as `google/gemini-2.5-flash-image` and `black-forest-labs/flux.2-pro`, reusing your OpenRouter credential) and OpenAI (`provider: "openai-images"`, such as `gpt-image-2.6-flare`, reusing your [OpenAI API key](/providers#subscription-and-api-key-at-the-same-time)).
 
-Chat models appear in the catalog (with active service-tier pricing) but can't be called from scripts. Neither classifiers nor image models appear in `/model`.
+Chat models appear in the catalog (with active service-tier pricing) but cannot be called from scripts. Neither classifiers nor image models appear in `/model`.
 
 <Note>
-When a forked subagent doesn't declare `codemode` in its own tool list, Atomic might still provide a routing-only `codemode` channel so the child can call its own tools without altering its parent's tool declarations. Those routing-only subagents don't expose `models`.
+A forked subagent can have no `codemode` in its own tool list. Atomic can still give it a routing-only `codemode` channel. Then the child can call its own tools, and the tool declarations of its parent do not change. Those routing-only subagents do not expose `models`.
 </Note>
 
 The following TypeScript declarations describe the `models` global:
@@ -203,15 +210,15 @@ The following table documents every `models` method, its return value, and when 
 
 | Method | Description | Returns | Errors |
 | --- | --- | --- | --- |
-| `getModelsOfType(type, provider?)` | Lists registered catalog models matching `type` and optional `provider`. | Array of `ModelInfo` objects (empty array when none match). | Throws `Error` when `type` isn't `"chat"`, `"image"`, or `"classifier"`, or `provider` isn't a string. |
+| `getModelsOfType(type, provider?)` | Lists registered catalog models matching `type` and optional `provider`. | Array of `ModelInfo` objects (empty array when none match). | Throws `Error` when `type` is not `"chat"`, `"image"`, or `"classifier"`, or `provider` is not a string. |
 | `getAvailableOfType(type, provider?)` | Lists catalog models matching `type` and optional `provider` that have usable credentials in the active session. | Array of `ModelInfo` objects (empty array when none are available). | Throws `Error` on invalid `type` or `provider`. |
-| `getModelOfType(type, provider, id)` | Gets one catalog model by `type`, `provider`, and `id`. | Matching `ModelInfo`, or `undefined` when no model matches. | Throws `Error` when `provider` or `id` isn't a string, or `type` is invalid. |
+| `getModelOfType(type, provider, id)` | Gets one catalog model by `type`, `provider`, and `id`. | Matching `ModelInfo`, or `undefined` when no model matches. | Throws `Error` when `provider` or `id` is not a string, or `type` is invalid. |
 | `classify(model, context)` | Runs a classifier model against `context.state`, optional `context.images`, and `context.questions`. | `ClassifierResult` with `answers` and `stopReason`. Provider errors return `stopReason: "error"`, `errorMessage`, and the transport's `code`, with the request's credentials replaced by `[redacted]`. When a credential is shorter than 4 characters, each of these texts is `error text not shown: the request's credential is too short to hide in it` instead. | Throws `Error` on an invalid model reference, unknown model, or wrong model type (pointing to `models.getAvailableOfType("classifier")`), or on a malformed `context`. |
 | `generateImages(model, context, options?)` | Generates or edits images from `context.input` and optional `ImagesOptions`. | `ImagesResult` with `output` blocks and `stopReason`. Provider errors return `stopReason: "error"`, `errorMessage`, and structured `error`, with the request's credentials replaced by `[redacted]` in both, and any `error.fields` entry whose name holds a credential left out. When a credential is shorter than 4 characters, each text is `error text not shown: the request's credential is too short to hide in it` instead. | Throws `Error` on an invalid model reference, unknown model, or wrong model type (pointing to `models.getAvailableOfType("image")`), or on a malformed `context` or unsupported `options`. |
 
 Keep these calling rules in mind:
 
-- Pass a `ModelInfo` or `{ provider, id }`; Atomic ignores script-supplied `baseUrl` or headers so credentials can't be redirected.
+- Pass a `ModelInfo` or `{ provider, id }`; Atomic ignores script-supplied `baseUrl` or headers so credentials cannot be redirected.
 - Up to 4 model calls run concurrently per script (extra calls queue, so `Promise.all()` is safe). Token usage and cost count toward the session total.
 
 ### Classify
@@ -389,7 +396,10 @@ type ImageBlock = {
 
 #### OpenAI image options and constraints
 
-`ImagesOptions` targets OpenAI's `openai-images` models (OpenRouter models ignore them). For image editing, the first untagged image in `input` is the base image and additional untagged images are references; `role: "markup"` (a same-size transparent PNG overlay) and `role: "mask"` (an alpha mask) are mutually exclusive and require an untagged base image earlier in `input`.
+`ImagesOptions` is for the `openai-images` models of OpenAI. OpenRouter models ignore them. For image editing, these rules apply:
+
+- The first untagged image in `input` is the base image. Additional untagged images are references.
+- `role: "markup"` is a transparent PNG overlay with the same size. `role: "mask"` is an alpha mask. You can use only one of them. Both need an untagged base image earlier in `input`.
 
 The following table lists validation constraints for OpenAI image options:
 
@@ -402,7 +412,7 @@ The following table lists validation constraints for OpenAI image options:
 | `outputFormat: "gif"` | Requires GPT Image 2.6 and text-only input. `frameCount` (`2`–`16`, API default `9`) and `frameDurationMs` (`20`–`2000`, API default `200`, rounded to 10 ms) are valid only with `"gif"`. |
 | `outputFormat: "svg"` | Requires GPT Image 2.6 and text-only input; `n` must be `1` or omitted; `svg` is valid only with `"svg"`. Allow at least `timeout_ms: 180000` (Atomic's own request timeout is at least 10 minutes). |
 
-`{ outputFormat: "svg" }` works without extra options. If an account requires `svg.model` and you omitted `svg`, Atomic retries once with `gpt-6.1-sol` (reported in `result.svgModel`), and retries once without `svg` if rejected as unsupported. Atomic sends an explicit `svg: { model, reasoning }` verbatim without automatic fallback.
+`{ outputFormat: "svg" }` works without extra options. An account can need `svg.model` when you did not give `svg`. Then Atomic tries again one time with `gpt-6.1-sol`, and reports it in `result.svgModel`. If the provider refuses that as not supported, Atomic tries again one time without `svg`. Atomic sends an explicit `svg: { model, reasoning }` verbatim without automatic fallback.
 
 #### Structured errors
 
@@ -423,7 +433,10 @@ The following table lists every `result.error.code` value:
 
 #### Display and save generated images
 
-Call `image(block)` for PNG, JPEG, GIF, and WebP—never print base64 `data` with `text()` or `return` (scripts that generate images without showing any receive a reminder note). `image()` automatically saves a private temp file and prints its path. For SVG (`image/svg+xml`), Atomic automatically saves a private temp `.svg` file (`[SVG saved to <path> (image/svg+xml, <size>)]`), and scripts can inspect the XML with `atob(block.data)`.
+For PNG, JPEG, GIF, and WebP, call `image(block)`. Never show base64 `data` with `text()` or `return`. Scripts that make images and show none get a reminder note.
+
+- `image()` automatically saves a private temp file, and shows its path.
+- For SVG (`image/svg+xml`), Atomic automatically saves a private temp `.svg` file (`[SVG saved to <path> (image/svg+xml, <size>)]`). Scripts can examine the XML with `atob(block.data)`.
 
 The following script generates a raster image through OpenRouter and emits it:
 
@@ -490,7 +503,7 @@ Every codemode script runs under the following sandbox limits:
 - **Hard output caps:** Across `text()`, `image()`, and `console.*`, a script can emit at most 16 MiB (16,777,216 characters) total and 100,000 items. Exceeding either cap stops the script immediately with an uncatchable `RangeError`.
 - **Frozen built-in prototypes:** Standard JavaScript globals and built-in prototypes are frozen before your script starts. Monkey-patching built-in prototypes throws `TypeError`; normal own properties on your own objects (`name`, `message`, `toString`, `toJSON`, and custom keys) work normally.
 - **Worker concurrency:** The default limit is 2 concurrent script workers per Atomic process (override with `ATOMIC_CODEMODE_MAX_WORKERS`). Cancelled workers occupy a slot until they exit. Additional scripts queue in first in, first out (FIFO) order and fail if no slot opens within 60 seconds (or `timeout_ms`).
-- **Deadlocks and nesting:** Waiting on a promise with no pending tool call fails immediately because there are no timers. Scripts can't invoke `codemode` recursively.
+- **Deadlocks and nesting:** Waiting on a promise with no pending tool call fails immediately because there are no timers. Scripts cannot invoke `codemode` recursively.
 
 <Note>
 **Cancellation in standalone binaries:** Stopping a script or hitting `timeout_ms` cancels execution promptly. In the standalone binary release, a single long-running native built-in operation (such as a catastrophic regular expression) finishes before the worker exits.
