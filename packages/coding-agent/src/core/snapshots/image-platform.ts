@@ -3227,8 +3227,15 @@ async function isUndescribedLoopBlocking(entry: string, skipMissingDevNodesForBa
 			const backing = await readLinuxLoopSysfsRecord(`/sys/block/${entry}`, "loop/backing_file");
 			if (backing.kind === "missing") return !(await isLinuxSysfsLoopUnbound(entry));
 			if (backing.kind !== "value") return true;
-			const cleaned = backing.text.trim().replace(/ \(deleted\)$/u, "");
-			if (cleaned === "" || basename(cleaned) === skipMissingDevNodesForBasename) return true;
+			const rawLine = backing.text.endsWith("\n") ? backing.text.slice(0, -1) : backing.text;
+			if (rawLine === "") return true;
+			const withoutDeleted = rawLine.endsWith(" (deleted)") ? rawLine.slice(0, -" (deleted)".length) : rawLine;
+			if (
+				basename(rawLine) === skipMissingDevNodesForBasename ||
+				basename(withoutDeleted) === skipMissingDevNodesForBasename
+			) {
+				return true;
+			}
 			return false;
 		}
 	}
@@ -6074,26 +6081,45 @@ async function readMountIdOfFd(fd: number): Promise<string | undefined> {
 	return /^mnt_id:[ \t]+(\d+)$/mu.exec(info)?.[1];
 }
 
-/** Reads the mount ID of the topmost mount currently covering `mountPoint` in `/proc/self/mountinfo`. */
-async function topMountIdAt(mountPoint: string): Promise<string | undefined> {
-	const mountInfo = await readFile("/proc/self/mountinfo", "utf8").catch(() => undefined);
-	if (mountInfo === undefined) return undefined;
-	const target = await realpath(mountPoint).catch(() => resolve(mountPoint));
-	let mountId: string | undefined;
-	for (const line of mountInfo.split("\n")) {
-		const fields = line.split(" ");
-		if (mountInfoPath(fields[4] ?? "") === target && fields[0] !== undefined && /^\d+$/u.test(fields[0])) {
-			mountId = fields[0];
-		}
+/**
+ * Reopens `mountPoint` (`O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`) while the caller still holds `root`, reads the kernel
+ * `mnt_id:` of the live topmost VFS mount from `/proc/self/fdinfo/<fd>`, reads its `fstat` `st_dev`, and verifies that
+ * exact `(mountId, target)` row exists in `/proc/self/mountinfo` (never relying on mountinfo row order).
+ */
+async function liveMountIdentityAt(
+	mountPoint: string,
+): Promise<{ readonly mountId: string; readonly dev: bigint } | undefined> {
+	const live = await open(
+		mountPoint,
+		fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+	).catch(() => undefined);
+	if (live === undefined) return undefined;
+	try {
+		const [mountId, st, mountInfo] = await Promise.all([
+			readMountIdOfFd(live.fd),
+			live.stat({ bigint: true }),
+			readFile("/proc/self/mountinfo", "utf8").catch(() => undefined),
+		]);
+		if (mountId === undefined || mountInfo === undefined || !st.isDirectory()) return undefined;
+		const target = await realpath(mountPoint).catch(() => resolve(mountPoint));
+		const listed = mountInfo.split("\n").some((line) => {
+			const fields = line.split(" ");
+			return fields[0] === mountId && mountInfoPath(fields[4] ?? "") === target;
+		});
+		return listed ? { mountId, dev: st.dev } : undefined;
+	} catch {
+		return undefined;
+	} finally {
+		await live.close().catch(() => {});
 	}
-	return mountId;
 }
 
 /**
- * Holds `mountPoint` open (`O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`) through kernel verification and confirms the mount
- * instance via kernel `mnt_id` (`/proc/self/fdinfo/<fd>` vs `/proc/self/mountinfo`) on BOTH success and rollback.
- * On mismatch or timeout, unmounts ONLY when `/proc/self/mountinfo` still shows that exact mount ID at `mountPoint`
- * and confirms detachment via strict `lstat` + `/proc/self/mountinfo` (never treating read errors as detached).
+ * Holds `mountPoint` open (`O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`) through kernel verification and confirms the live
+ * topmost mount instance via a fresh `O_DIRECTORY | O_NOFOLLOW` open's kernel `mnt_id` (`/proc/self/fdinfo/<fd>`,
+ * matched by exact ID and path in `/proc/self/mountinfo`) on BOTH success and rollback.
+ * On mismatch or timeout, unmounts ONLY when the live reopened mount still has that exact mount ID and `st_dev`, and
+ * confirms detachment via strict `lstat` + `/proc/self/mountinfo` (never treating read errors as detached).
  */
 async function verifyOrRollbackMountedLinuxLoop(
 	imagePath: string,
@@ -6119,16 +6145,18 @@ async function verifyOrRollbackMountedLinuxLoop(
 			readMountIdOfFd(root.fd),
 			inspectOpenLinuxMountLoopIdentity(root, expectedIdentity, signal),
 		]);
-		const liveMountId = await topMountIdAt(mountPoint);
-		const sameMountInstance = rootMountId !== undefined && liveMountId !== undefined && liveMountId === rootMountId;
+		const live = await liveMountIdentityAt(mountPoint);
+		const sameMountInstance =
+			rootMountId !== undefined &&
+			live !== undefined &&
+			live.mountId === rootMountId &&
+			check.shownDev !== undefined &&
+			live.dev === check.shownDev;
 		if (check.verified && sameMountInstance) return;
 		const { shownDev, devPath } = check;
-		const liveMount = await lstat(mountPoint, { bigint: true }).catch(() => undefined);
-		const stillSameTarget =
-			sameMountInstance && shownDev !== undefined && liveMount !== undefined && liveMount.dev === shownDev;
 		// Release our own open directory fd before calling `umount` so our handle cannot cause EBUSY.
 		await closeRoot();
-		if (!stillSameTarget) {
+		if (!sameMountInstance || shownDev === undefined) {
 			throw unverifiedMountChangedError(
 				imagePath,
 				mountPoint,
