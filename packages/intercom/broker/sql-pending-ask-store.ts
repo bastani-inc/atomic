@@ -146,6 +146,8 @@ async function openPendingAskStoreInCatalog({
 	// #4997: asks answered or failed, remembered so a stopped broker's copy of one is not recorded again.
 	const settled = `${storagePrefix}intercom_reply_settled`;
 	await ensureBrokerSchema(database, prefix, "reply-routes", (tx) => tx.exec(replyRoutesSchema(dialect, table, settled)));
+	// Added after `intercom_reply_routes`: tables opened by earlier commits get `held_at` before cutover/sweep run.
+	await addMissingColumns(database, table, { held_at: types.int });
 	// One script, run once: on SQLite it joins the open's single write transaction as the other setups do (#6709).
 	const outboxTable = `${storagePrefix}intercom_outbox`;
 	const knownTable = `${storagePrefix}intercom_known_sessions`;
@@ -438,13 +440,17 @@ async function openPendingAskStoreInCatalog({
 					if (cleared) settledCount++;
 				}
 			}
-			// Routes moved as held by an earlier release (`replied = 1`, no `reply_id`): once the outbox claim staleness
-			// bound has passed since cutover, no earlier-release consumer can still hold a renewable claim, so close each
+			// Routes moved as held by an earlier release (`replied = 1`, no `reply_id`): a row written before `held_at`
+			// existed starts its hold window now (conservative, like outbox `queued_at` backfill). Once the outbox claim
+			// staleness bound has passed, no earlier-release consumer can still hold a renewable claim, so close each
 			// with a tombstone (turning endless retryable refusals into a final answer without admitting another reply).
+			await database.run(
+				`UPDATE ${table} SET held_at = ${nowMs} WHERE replied = 1 AND reply_id IS NULL AND held_at IS NULL`,
+			);
 			const legacyHeld = await database.all<AskRow>(
 				`SELECT sender_session_id, target_session_id, message_id
 				 FROM ${table}
-				 WHERE replied = 1 AND reply_id IS NULL AND (held_at IS NULL OR held_at <= ${now} - ?)
+				 WHERE replied = 1 AND reply_id IS NULL AND held_at <= ${now} - ?
 				 ORDER BY "order"
 				 LIMIT 500`,
 				legacyHoldMs,
@@ -458,8 +464,7 @@ async function openPendingAskStoreInCatalog({
 				const cleared = await database.transaction(async (tx) => {
 					const { changes } = await tx.run(
 						`DELETE FROM ${table}
-						 WHERE ${reverseRoute} AND replied = 1 AND reply_id IS NULL
-							AND (held_at IS NULL OR held_at <= ${now} - ?)`,
+						 WHERE ${reverseRoute} AND replied = 1 AND reply_id IS NULL AND held_at <= ${now} - ?`,
 						...reverseParams(route),
 						legacyHoldMs,
 					);
@@ -764,7 +769,6 @@ function replyRoutesSchema(dialect: StorageDialect, routes: string, settled: str
 			replied ${types.int},
 			reply_id TEXT,
 			ended_at ${types.int},
-			held_at ${types.int},
 			UNIQUE(sender_session_id, target_session_id, message_id)
 		);
 		CREATE INDEX IF NOT EXISTS ${routes}_target ON ${routes}(target_session_id, "order");
