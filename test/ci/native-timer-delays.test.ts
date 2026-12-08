@@ -153,7 +153,12 @@ except(
 );
 except("tui/src/tui.ts", "delay", "Remaining time within the fixed 16 ms render interval.");
 
-test("configurable native timer calls require the shared deadline helper (#6807)", () => {
+/** Whole-monorepo TypeScript symbol audit (~2,000 files) running beside parallel CI contract builds. */
+const MONOREPO_TIMER_AUDIT_TIMEOUT_MS = 90_000;
+
+test("configurable native timer calls require the shared deadline helper (#6807)", {
+	timeout: MONOREPO_TIMER_AUDIT_TIMEOUT_MS,
+}, () => {
 	const calls = auditNativeTimers();
 	const unmatched = new Set(calls);
 	for (const item of exceptions) {
@@ -202,6 +207,8 @@ test("the guard resolves shadowed constants and detects imported, assigned, and 
 			arm(tick, settings.pollMs);
 			const {setInterval: repeat} = globalThis;
 			repeat(tick, waitMs);
+			setTimeout(tick);
+			await pause();
 			declare const near: 10 | 20;
 			declare const far: 10 | 3_000_000_000;
 			setTimeout(tick, near);
@@ -228,6 +235,10 @@ test("the guard resolves shadowed constants and detects imported, assigned, and 
 				"delay",
 			],
 		);
+		const allOmitted = scanNativeTimers(root, config, ["sample.mts"], true).filter(
+			({ expression }) => expression === "(omitted)",
+		);
+		assert.equal(allOmitted.length, 2);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

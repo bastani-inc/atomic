@@ -10,6 +10,7 @@ const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const CONFIG = resolve(ROOT, "scripts/timer-audit.tsconfig.json");
 const MAX_NATIVE_DELAY = 2_147_483_647;
 const timerNames = new Set(["setTimeout", "setInterval", "timeout"]);
+const VARIABLE_FLAGS = SymbolFlags.BlockScopedVariable | SymbolFlags.FunctionScopedVariable;
 
 /** @typedef {import('typescript/unstable/ast').Node} Node */
 /** @typedef {import('typescript/unstable/sync').Checker} Checker */
@@ -35,13 +36,21 @@ function symbolNode(expression) {
 	return expression;
 }
 
-/** @param {Checker} checker @param {Symbol | undefined} symbol @param {Set<Symbol>} [seen] @returns {number | undefined} */
-function delayPosition(checker, symbol, seen = new Set()) {
-	symbol = dereference(checker, symbol);
-	if (!symbol || seen.has(symbol)) return undefined;
-	seen.add(symbol);
-	if (timerNames.has(symbol.name)) {
-		for (const declaration of symbol.declarations) {
+/** @param {Checker} checker @param {Symbol | undefined} symbol @param {Map<Symbol, number | undefined>} cache @param {Set<Symbol>} [seen] @returns {number | undefined} */
+function delayPosition(checker, symbol, cache, seen = new Set()) {
+	if (!symbol) return undefined;
+	if (cache.has(symbol)) return cache.get(symbol);
+	const target = dereference(checker, symbol);
+	if (!target || seen.has(target)) return undefined;
+	if (cache.has(target)) {
+		const cached = cache.get(target);
+		cache.set(symbol, cached);
+		return cached;
+	}
+	seen.add(target);
+	let result;
+	if (timerNames.has(target.name)) {
+		for (const declaration of target.declarations) {
 			const file = declaration.path.replaceAll("\\", "/");
 			if (
 				!/\/@types\/node\/(?:timers(?:\/|\.d\.ts$)|globals\.d\.ts$|web-globals\/abortcontroller\.d\.ts$)|\/lib\.dom\.d\.ts$|\/lib\.webworker\.d\.ts$/.test(
@@ -49,24 +58,28 @@ function delayPosition(checker, symbol, seen = new Set()) {
 				)
 			)
 				continue;
-			return symbol.name === "timeout" || file.includes("/timers/promises") ? 0 : 1;
+			result = target.name === "timeout" || file.includes("/timers/promises") ? 0 : 1;
+			break;
 		}
 	}
-	const declaration = symbol.valueDeclaration?.resolve();
-	if (declaration && ts.isVariableDeclaration(declaration) && declaration.initializer) {
-		return delayPosition(checker, checker.getSymbolAtLocation(symbolNode(declaration.initializer)), seen);
-	}
-	if (declaration && ts.isBindingElement(declaration) && ts.isObjectBindingPattern(declaration.parent)) {
-		const owner = declaration.parent.parent;
-		if (ts.isVariableDeclaration(owner) && owner.initializer) {
-			const source = checker.getTypeAtLocation(owner.initializer);
-			const member = declaration.propertyName ?? declaration.name;
-			if (source && (ts.isIdentifier(member) || ts.isStringLiteral(member))) {
-				return delayPosition(checker, checker.getPropertyOfType(source, member.text), seen);
+	if (result === undefined && (target.flags & VARIABLE_FLAGS) !== 0) {
+		const declaration = target.valueDeclaration?.resolve();
+		if (declaration && ts.isVariableDeclaration(declaration) && declaration.initializer) {
+			result = delayPosition(checker, checker.getSymbolAtLocation(symbolNode(declaration.initializer)), cache, seen);
+		} else if (declaration && ts.isBindingElement(declaration) && ts.isObjectBindingPattern(declaration.parent)) {
+			const owner = declaration.parent.parent;
+			if (ts.isVariableDeclaration(owner) && owner.initializer) {
+				const source = checker.getTypeAtLocation(owner.initializer);
+				const member = declaration.propertyName ?? declaration.name;
+				if (source && (ts.isIdentifier(member) || ts.isStringLiteral(member))) {
+					result = delayPosition(checker, checker.getPropertyOfType(source, member.text), cache, seen);
+				}
 			}
 		}
 	}
-	return undefined;
+	cache.set(target, result);
+	cache.set(symbol, result);
+	return result;
 }
 
 /** @param {import('typescript/unstable/sync').Type | undefined} type @returns {number[]} */
@@ -144,33 +157,43 @@ export function scanNativeTimers(root, config, files, all = false) {
 			const project = snapshot.getProject(config);
 			if (!project) throw new Error(`Timer guard cannot open ${config}`);
 			const { checker } = project;
-			return files.flatMap((file) => {
+			const calls = [];
+			for (const file of files) {
 				const path = resolve(root, file);
 				const source = project.program.getSourceFile(path);
 				if (!source) throw new Error(`Timer guard cannot read ${file} through ${config}`);
-				const calls = [];
 				walk(source, (node) => {
-					if (ts.isCallExpression(node)) calls.push(node);
+					if (!ts.isCallExpression(node)) return;
+					// Omitted delays are constant (0 ms), so zero-argument calls never report unless `all` is requested.
+					if (!all && node.arguments.length === 0) return;
+					calls.push({ file, source, node });
 				});
-				const symbols = calls.length
-					? checker.getSymbolAtLocation(calls.map((node) => symbolNode(node.expression)))
-					: [];
-				return calls.flatMap((node, i) => {
-					const index = delayPosition(checker, symbols[i]);
-					if (index === undefined) return [];
-					const spread = node.arguments.slice(0, index + 1).find(ts.isSpreadElement);
-					const delay = spread ?? node.arguments[index];
-					const candidates = delay ? values(checker, delay) : [];
-					const constant =
-						!delay ||
-						(candidates.length > 0 && candidates.every((value) => value >= 0 && value <= MAX_NATIVE_DELAY));
-					if (!all && constant) return [];
-					const expression = delay?.getText().replace(/\s+/g, " ") ?? "(omitted)";
-					return [
-						{ file, line: source.getLineAndCharacterOfPosition(node.getStart()).line + 1, expression, constant },
-					];
+			}
+			const symbols = calls.length
+				? checker.getSymbolAtLocation(calls.map(({ node }) => symbolNode(node.expression)))
+				: [];
+			const delayCache = new Map();
+			const results = [];
+			for (let i = 0; i < calls.length; i++) {
+				const { file, source, node } = calls[i];
+				const index = delayPosition(checker, symbols[i], delayCache);
+				if (index === undefined) continue;
+				const spread = node.arguments.slice(0, index + 1).find(ts.isSpreadElement);
+				const delay = spread ?? node.arguments[index];
+				const candidates = delay ? values(checker, delay) : [];
+				const constant =
+					!delay ||
+					(candidates.length > 0 && candidates.every((value) => value >= 0 && value <= MAX_NATIVE_DELAY));
+				if (!all && constant) continue;
+				const expression = delay?.getText().replace(/\s+/g, " ") ?? "(omitted)";
+				results.push({
+					file,
+					line: source.getLineAndCharacterOfPosition(node.getStart()).line + 1,
+					expression,
+					constant,
 				});
-			});
+			}
+			return results;
 		} finally {
 			snapshot.dispose();
 		}
